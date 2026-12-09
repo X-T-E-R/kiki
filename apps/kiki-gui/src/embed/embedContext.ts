@@ -1,9 +1,5 @@
 import { createContext, useContext } from 'react';
 
-import { ApiError } from '@kiki/session-core/transport';
-
-import { isLocalOwnerRequiredError } from '../lib/peerAccess';
-
 export type EmbedMode = 'chat' | 'studio';
 
 export const EmbedModeContext = createContext<EmbedMode | null>(null);
@@ -13,29 +9,40 @@ export function useEmbedMode(): EmbedMode | null {
 }
 
 const HTTP_403_PATTERN = /\bHTTP\s+403\b/i;
+const LOCAL_OWNER_REQUIRED_PATTERN = /local_owner_required/i;
 
 /**
- * Matches HTTP 403 / forbidden responses returned when an embed host proxy
- * intentionally blocks global Kiki read-only endpoints (such as `/api/config`,
- * `/api/plugins`, `/api/providers`, `/api/executors`, `/api/ssh/*`, or
- * `/api/remote-connections`) outside the single embedded session scope.
+ * Matches HTTP 403 / host-forbidden responses returned when an embed host proxy
+ * intentionally blocks global Kiki read-only endpoints outside the single
+ * embedded session scope. Never matches HTTP 401 / bare `AUTH_INVALID_TOKEN`
+ * (`code: 40101`) so expired credentials still surface as real auth failures.
  */
 export function isForbiddenHttpError(error: unknown): boolean {
-  if (isLocalOwnerRequiredError(error)) return true;
-  if (error instanceof ApiError) {
-    return error.code === 403 || error.code === 40301 || HTTP_403_PATTERN.test(error.message);
+  if (typeof error !== 'object' || error === null) return false;
+  const record = error as {
+    readonly status?: unknown;
+    readonly statusCode?: unknown;
+    readonly code?: unknown;
+    readonly reason?: unknown;
+    readonly message?: unknown;
+    readonly msg?: unknown;
+  };
+  if (record.status === 403 || record.statusCode === 403) return true;
+  if (record.status === 401 || record.statusCode === 401) return false;
+  if (record.code === 403 || record.code === 40301 || record.code === '403' || record.code === '40301') {
+    return true;
   }
-  if (typeof error === 'object' && error !== null) {
-    const record = error as { status?: unknown; code?: unknown; message?: unknown };
-    if (record.status === 403) return true;
-    if (record.code === 403 || record.code === 40301 || record.code === '403' || record.code === '40301') {
-      return true;
-    }
-    if (typeof record.message === 'string' && HTTP_403_PATTERN.test(record.message)) {
-      return true;
-    }
+  if (typeof record.reason === 'string' && LOCAL_OWNER_REQUIRED_PATTERN.test(record.reason)) {
+    return true;
   }
-  if (error instanceof Error && HTTP_403_PATTERN.test(error.message)) return true;
+  const text = typeof record.message === 'string'
+    ? record.message
+    : typeof record.msg === 'string'
+      ? record.msg
+      : '';
+  if (LOCAL_OWNER_REQUIRED_PATTERN.test(text) || HTTP_403_PATTERN.test(text)) {
+    return true;
+  }
   return false;
 }
 

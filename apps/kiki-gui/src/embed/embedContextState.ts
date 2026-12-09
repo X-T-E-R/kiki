@@ -220,3 +220,84 @@ export function pruneEmbedQuoteOwnership(
   }
   return changed ? { byKey: nextByKey } : ownership;
 }
+
+export interface EmbedLiveComposerState {
+  readonly draft: string;
+  readonly attachments: readonly ComposerAttachment[];
+  readonly quotes: readonly SelectionQuote[];
+}
+
+/**
+ * Reconcile ownership against the full surviving live composer state after
+ * releasing a submitted turn, preserving ownership for any concurrent items
+ * that were not cleared by the submission.
+ */
+export function pruneEmbedOwnershipForLiveState(
+  ownership: EmbedContextOwnership,
+  live: EmbedLiveComposerState,
+): EmbedContextOwnership {
+  if (ownership.byKey.size === 0) return ownership;
+  const liveAttachments = new Set(live.attachments);
+  const liveQuoteIds = new Set(live.quotes.map((item) => item.id));
+  let changed = false;
+  const nextByKey = new Map<string, EmbedContextEntry>();
+  for (const [key, entry] of ownership.byKey.entries()) {
+    const keptAttachments = entry.attachments.filter((item) => liveAttachments.has(item));
+    const keptQuoteIds = entry.quoteIds.filter((id) => liveQuoteIds.has(id));
+    const keptText = entry.text !== undefined && live.draft.includes(entry.text) ? entry.text : undefined;
+    if (
+      keptAttachments.length !== entry.attachments.length
+      || keptQuoteIds.length !== entry.quoteIds.length
+      || keptText !== entry.text
+    ) {
+      changed = true;
+    }
+    if (keptAttachments.length > 0 || keptQuoteIds.length > 0 || keptText !== undefined) {
+      nextByKey.set(key, {
+        attachments: keptAttachments,
+        quoteIds: keptQuoteIds,
+        text: keptText,
+      });
+    } else {
+      changed = true;
+    }
+  }
+  return changed ? { byKey: nextByKey } : ownership;
+}
+
+/**
+ * Restore embed ownership for any draft, attachment, or quote items recovered
+ * after a failed/cancelled submission while preserving newer concurrent keys.
+ */
+export function restoreEmbedOwnership(
+  current: EmbedContextOwnership,
+  captured: EmbedContextOwnership,
+  live: EmbedLiveComposerState,
+): EmbedContextOwnership {
+  const recovered = pruneEmbedOwnershipForLiveState(captured, live);
+  if (recovered.byKey.size === 0) return current;
+  const nextByKey = new Map<string, EmbedContextEntry>(current.byKey);
+  for (const [key, entry] of recovered.byKey.entries()) {
+    const existing = nextByKey.get(key);
+    if (existing === undefined) {
+      nextByKey.set(key, entry);
+      continue;
+    }
+    const attachmentSet = new Set(existing.attachments);
+    const mergedAttachments = [
+      ...existing.attachments,
+      ...entry.attachments.filter((item) => !attachmentSet.has(item)),
+    ];
+    const quoteSet = new Set(existing.quoteIds);
+    const mergedQuoteIds = [
+      ...existing.quoteIds,
+      ...entry.quoteIds.filter((id) => !quoteSet.has(id)),
+    ];
+    nextByKey.set(key, {
+      attachments: mergedAttachments,
+      quoteIds: mergedQuoteIds,
+      text: existing.text ?? entry.text,
+    });
+  }
+  return { byKey: nextByKey };
+}

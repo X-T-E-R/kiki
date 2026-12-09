@@ -17,15 +17,19 @@ export interface EmbedContextBridge {
 /**
  * Coordinates `kiki-embed:context` messages between `EmbedApp`'s `window`
  * message listener and the currently mounted `SessionView`. Messages arriving
- * before `SessionView` mounts (or during a `kiki-embed:session` switch) are
- * queued and flushed in order the moment the receiver registers.
+ * for the active target session before `SessionView` mounts are queued and
+ * flushed in order once that exact session registers; switching the target
+ * session unconditionally discards any undelivered messages queued for the
+ * previous session so context never leaks across sessions.
  */
 export function createEmbedContextBridge(
   onReceiverReady?: (sessionId: string) => void,
+  initialSessionId?: string,
 ): EmbedContextBridge {
   let receiver: EmbedContextReceiver | null = null;
   let pending: EmbedContextMessage[] = [];
-  let expectedSessionId: string | null = null;
+  let expectedSessionId: string | null =
+    initialSessionId !== undefined && initialSessionId !== '' ? initialSessionId : null;
 
   return {
     dispatch(message) {
@@ -37,6 +41,9 @@ export function createEmbedContextBridge(
     },
 
     registerReceiver(next) {
+      if (expectedSessionId !== null && next.sessionId !== expectedSessionId) {
+        return () => {};
+      }
       receiver = next;
       const queued = pending;
       pending = [];
@@ -52,10 +59,11 @@ export function createEmbedContextBridge(
     },
 
     resetPendingForSession(sessionId) {
-      expectedSessionId = sessionId;
-      if (receiver !== null && receiver.sessionId !== sessionId) {
+      const nextExpected = sessionId === '' ? null : sessionId;
+      if (nextExpected !== expectedSessionId) {
         pending = [];
       }
+      expectedSessionId = nextExpected;
     },
 
     getMountedSessionId() {

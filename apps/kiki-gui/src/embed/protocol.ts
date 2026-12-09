@@ -172,7 +172,11 @@ export function parseEmbedInboundMessage(raw: unknown): EmbedInboundMessage | nu
 }
 
 const ACCEPTED_MIME_SET = new Set<string>(ACCEPTED_IMAGE_MIMES);
-const BASE64_DATA_URL_RE = /^data:([^;,]+);base64,([A-Za-z0-9+/=\s]+)$/u;
+const MAX_BASE64_CHARS = Math.ceil(MAX_IMAGE_BYTES / 3) * 4;
+// Upper bound on raw `dataUrl` string length before scanning (base64 payload + header + line-wrap slack).
+const MAX_EMBED_IMAGE_DATA_URL_CHARS = MAX_BASE64_CHARS + 262_144;
+const MAX_DATA_URL_HEADER_CHARS = 128;
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u;
 
 function decodedBase64Bytes(base64: string): number {
   const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
@@ -181,27 +185,29 @@ function decodedBase64Bytes(base64: string): number {
 
 /** Decode a host-provided image `dataUrl` into a native `ImageAttachment`. */
 export function imageAttachmentFromEmbedImage(image: EmbedContextImage): ImageAttachment | null {
-  const match = BASE64_DATA_URL_RE.exec(image.dataUrl.trim());
-  if (match === null) return null;
+  if (image.dataUrl.length > MAX_EMBED_IMAGE_DATA_URL_CHARS) return null;
+  const trimmed = image.dataUrl.trim();
+  if (!trimmed.startsWith('data:')) return null;
+  const markerIdx = trimmed.indexOf(';base64,');
+  if (markerIdx < 'data:'.length || markerIdx > MAX_DATA_URL_HEADER_CHARS) return null;
+  const dataUrlMime = trimmed.slice('data:'.length, markerIdx).trim().toLowerCase();
+  if (!ACCEPTED_MIME_SET.has(dataUrlMime)) return null;
   const declaredMime = image.mediaType.trim().toLowerCase();
-  const dataUrlMime = match[1]!.trim().toLowerCase();
-  const mediaType = ACCEPTED_MIME_SET.has(declaredMime)
-    ? declaredMime
-    : ACCEPTED_MIME_SET.has(dataUrlMime)
-      ? dataUrlMime
-      : null;
-  if (mediaType === null) return null;
-  const data = match[2]!.replaceAll(/\s+/gu, '');
-  if (data.length === 0 || data.length % 4 !== 0) return null;
+  if (declaredMime !== '' && declaredMime !== dataUrlMime) return null;
+  const data = trimmed.slice(markerIdx + ';base64,'.length).replaceAll(/\s+/gu, '');
+  if (data.length === 0 || data.length > MAX_BASE64_CHARS || !STRICT_BASE64_RE.test(data)) {
+    return null;
+  }
   const size = decodedBase64Bytes(data);
   if (size <= 0 || size > MAX_IMAGE_BYTES) return null;
+  const imageName = image.name?.trim();
   return {
     kind: 'image',
-    name: image.name?.trim() || 'image',
-    mediaType,
+    name: imageName !== undefined && imageName !== '' ? imageName : 'image',
+    mediaType: dataUrlMime,
     data,
     size,
-    previewUrl: `data:${mediaType};base64,${data}`,
+    previewUrl: `data:${dataUrlMime};base64,${data}`,
   };
 }
 
@@ -213,10 +219,12 @@ function fileBaseName(path: string): string {
 
 export function fileMentionFromEmbedFile(file: EmbedContextFile): FileMention {
   const path = file.path.trim();
+  const explicitName = file.name?.trim();
+  const baseName = fileBaseName(path);
   return {
     kind: 'file',
     path,
-    name: file.name?.trim() || fileBaseName(path) || path,
+    name: explicitName !== undefined && explicitName !== '' ? explicitName : baseName !== '' ? baseName : path,
     isDir: file.isDir === true,
   };
 }

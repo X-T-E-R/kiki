@@ -21,8 +21,9 @@ import {
 } from './protocol';
 
 const noop = (): void => {};
+const EMBED_SIDEBAR_CONTEXT = { sidebarOpen: false, toggleSidebar: noop, closeSidebar: noop };
 
-const EmbedActiveSessionContext = createContext<string>('');
+const EmbedActiveSessionContext = createContext('');
 
 export interface EmbedAppProps {
   readonly sessionId: string;
@@ -52,14 +53,17 @@ export function EmbedApp({ sessionId: initialSessionId, mode = 'chat', onThemeCh
   const pendingReadyRef = useRef<string | null>(null);
 
   const [bridge] = useState(() =>
-    createEmbedContextBridge((mountedSessionId) => {
-      if (mountedSessionId !== activeSessionRef.current) return;
-      if (listenerBoundRef.current) {
-        emitEmbedReady(mountedSessionId);
-      } else {
-        pendingReadyRef.current = mountedSessionId;
-      }
-    }),
+    createEmbedContextBridge(
+      (mountedSessionId) => {
+        if (mountedSessionId !== activeSessionRef.current) return;
+        if (listenerBoundRef.current) {
+          emitEmbedReady(mountedSessionId);
+        } else {
+          pendingReadyRef.current = mountedSessionId;
+        }
+      },
+      initialSessionId,
+    ),
   );
 
   const [router] = useState(() => createMemoryRouter(
@@ -69,7 +73,8 @@ export function EmbedApp({ sessionId: initialSessionId, mode = 'chat', onThemeCh
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent<unknown>): void => {
-      if (event.origin !== window.location.origin) return;
+      const origin = window.location.origin;
+      if (origin === '' || origin === 'null' || event.origin !== origin) return;
       const message = parseEmbedInboundMessage(event.data);
       if (message === null) return;
       switch (message.type) {
@@ -132,7 +137,7 @@ function EmbedRoutes() {
     : 'kiki-embed kiki-embed--chat flex h-full overflow-hidden bg-canvas';
 
   return (
-    <SidebarContext.Provider value={{ sidebarOpen: false, toggleSidebar: noop, closeSidebar: noop }}>
+    <SidebarContext.Provider value={EMBED_SIDEBAR_CONTEXT}>
       <NavHistoryBridge>
         <div className={embedClassName} data-embed-mode={mode}>
           <div className="app-stage">

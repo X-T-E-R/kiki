@@ -19,6 +19,7 @@ import {
   resolveSelectedEffort,
 } from '@kiki/session-core/settings';
 
+import { fallbackOnEmbedForbidden, useEmbedMode } from '../../embed/embedContext';
 import { useI18n } from '../../i18n';
 import type {
   KikiConfigPatch,
@@ -145,9 +146,11 @@ export function useModelSwitchFlow({
     }
   }, [modelSwitches.switches]);
 
+  const embedMode = useEmbedMode();
   const configQuery = useQuery({
     queryKey: ['config'],
-    queryFn: () => client.getConfig(),
+    queryFn: (): ReturnType<typeof client.getConfig> =>
+      fallbackOnEmbedForbidden(embedMode, () => client.getConfig(), () => ({ providers: {} })),
     staleTime: 60_000,
     retry: false,
     enabled: rawConfigModelSwitch === undefined,

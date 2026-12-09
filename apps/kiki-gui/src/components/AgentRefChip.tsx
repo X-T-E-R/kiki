@@ -25,6 +25,7 @@ import type { Task } from '@kiki/protocol';
 import type { AgentReference } from '@kiki/transcript';
 import type { I18nKey, I18nParams } from '@kiki/session-core/i18n';
 import { agentRefDelegation, type AgentRefDelegation, type AgentRefRun } from '@kiki/session-core/session';
+import { fallbackOnEmbedForbidden, useEmbedMode } from '../embed/embedContext';
 import { useI18n } from '../i18n';
 import { useOptionalConnection } from '../state/connection';
 import { resolveProfileIcon } from '../lib/profileIcon';
@@ -89,12 +90,13 @@ function runMenuLabel(
  */
 function useOptionalExecutorCatalog() {
   const connection = useOptionalConnection();
+  const embedMode = useEmbedMode();
   const client = connection?.client;
   const scopeId = connection?.scopeId;
   const serverId = connection?.meta?.server_id;
   const query = useQuery({
     queryKey: executorCatalogQueryKey(scopeId ?? '', serverId),
-    queryFn: () => client!.listExecutors(),
+    queryFn: () => fallbackOnEmbedForbidden(embedMode, () => client!.listExecutors(), () => ({ items: [] })),
     enabled: client !== undefined && typeof client.listExecutors === 'function',
     staleTime: 60_000,
     retry: false,

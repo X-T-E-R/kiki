@@ -27,7 +27,9 @@ import {
   applyEmbedContextMessage,
   emptyEmbedContextOwnership,
   pruneEmbedAttachmentOwnership,
+  pruneEmbedOwnershipForLiveState,
   pruneEmbedQuoteOwnership,
+  restoreEmbedOwnership,
 } from './embedContextState';
 import {
   fileMentionFromEmbedFile,
@@ -203,6 +205,40 @@ describe('embed mode, theme & postMessage protocol parsing', () => {
       }),
     ).toBeNull();
 
+    // [B4] Reject MIME spoofing (SVG disguised as PNG) and declared/dataUrl MIME mismatches
+    expect(
+      imageAttachmentFromEmbedImage({
+        mediaType: 'image/png',
+        dataUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
+      }),
+    ).toBeNull();
+    expect(
+      imageAttachmentFromEmbedImage({
+        mediaType: 'image/png',
+        dataUrl: `data:image/jpeg;base64,${ONE_PIXEL_PNG_BASE64}`,
+      }),
+    ).toBeNull();
+
+    // [B4] Reject malformed base64 padding ('====', inline '=') and oversized dataUrl
+    expect(
+      imageAttachmentFromEmbedImage({
+        mediaType: 'image/png',
+        dataUrl: 'data:image/png;base64,====',
+      }),
+    ).toBeNull();
+    expect(
+      imageAttachmentFromEmbedImage({
+        mediaType: 'image/png',
+        dataUrl: 'data:image/png;base64,AA=A',
+      }),
+    ).toBeNull();
+    expect(
+      imageAttachmentFromEmbedImage({
+        mediaType: 'image/png',
+        dataUrl: `data:image/png;base64,${'A'.repeat(14_500_000)}`,
+      }),
+    ).toBeNull();
+
     const quote = quoteFromEmbedQuote('sel-1', 0, {
       id: 'node-9',
       quote: 'Tighten card contrast',
@@ -324,6 +360,157 @@ describe('embed context state transitions & carryover serialization', () => {
     expect(textPart?.type === 'text' ? textPart.text : '').toContain('@src/x.ts');
   });
 
+  it('preserves concurrent ownership on release and restores ownership on failed normal/steer recovery', () => {
+    // Seed key A, capture submission snapshot, then concurrently upsert key B before release
+    const beforeSend = applyEmbedContextMessage(
+      {
+        draft: '',
+        attachments: [],
+        quotes: [],
+        ownership: emptyEmbedContextOwnership(),
+      },
+      {
+        type: 'kiki-embed:context',
+        action: 'upsert',
+        contextKey: 'panel-a',
+        files: [{ path: 'src/a.ts' }],
+        quotes: [{ id: 'qa', quote: 'Quote A' }],
+        text: 'Draft A',
+      },
+    );
+    const capturedOwnership = beforeSend.ownership;
+
+    // Concurrent key B arrives while A is in flight; A's quote clears on release, B stays live
+    const withB = applyEmbedContextMessage(beforeSend, {
+      type: 'kiki-embed:context',
+      action: 'upsert',
+      contextKey: 'panel-b',
+      files: [{ path: 'src/b.ts' }],
+      quotes: [{ id: 'qb', quote: 'Quote B' }],
+    });
+    const afterPartialReleaseLive = {
+      draft: withB.draft,
+      attachments: withB.attachments,
+      quotes: withB.quotes.filter((q) => q.id !== 'embed:panel-a:qa'),
+    };
+    const prunedAfterRelease = pruneEmbedOwnershipForLiveState(withB.ownership, afterPartialReleaseLive);
+    expect(prunedAfterRelease.byKey.has('panel-b')).toBe(true);
+    expect(prunedAfterRelease.byKey.get('panel-a')?.quoteIds).toEqual([]);
+
+    // Full release clears A (draft + attachments + quotes), then send/steer fails and recovers A
+    const afterFullRelease = pruneEmbedOwnershipForLiveState(beforeSend.ownership, {
+      draft: '',
+      attachments: [],
+      quotes: [],
+    });
+    expect(afterFullRelease.byKey.size).toBe(0);
+
+    // Concurrent key B arrives after full release, then A is recovered on failure
+    const liveWithB = applyEmbedContextMessage(
+      {
+        draft: '',
+        attachments: [],
+        quotes: [],
+        ownership: afterFullRelease,
+      },
+      {
+        type: 'kiki-embed:context',
+        action: 'upsert',
+        contextKey: 'panel-b',
+        files: [{ path: 'src/b.ts' }],
+        quotes: [{ id: 'qb', quote: 'Quote B' }],
+      },
+    );
+    const recoveredLive = {
+      draft: beforeSend.draft,
+      attachments: [...beforeSend.attachments, ...liveWithB.attachments],
+      quotes: [...beforeSend.quotes, ...liveWithB.quotes],
+    };
+    const restoredOwnership = restoreEmbedOwnership(
+      liveWithB.ownership,
+      capturedOwnership,
+      recoveredLive,
+    );
+    expect(restoredOwnership.byKey.has('panel-a')).toBe(true);
+    expect(restoredOwnership.byKey.has('panel-b')).toBe(true);
+
+    // Subsequent remove('panel-a') removes recovered A cleanly without touching B
+    const afterRemoveA = applyEmbedContextMessage(
+      { ...recoveredLive, ownership: restoredOwnership },
+      { type: 'kiki-embed:context', action: 'remove', contextKey: 'panel-a' },
+    );
+    expect(afterRemoveA.draft).toBe('');
+    expect(afterRemoveA.attachments.map((item) => item.name)).toEqual(['b.ts']);
+    expect(afterRemoveA.quotes.map((item) => item.quote)).toEqual(['Quote B']);
+  });
+
+  it('prevents cross-session context leaks across cold-boot switches, rapid switches, and stale receiver mounts', () => {
+    // (a) Early context queued for session A -> session switches to B before A mounts -> B gets ZERO messages from A
+    const readyA = vi.fn<(sessionId: string) => void>();
+    const appliedB: string[] = [];
+    const bridgeCold = createEmbedContextBridge(readyA, 'sess-a');
+    bridgeCold.dispatch({
+      type: 'kiki-embed:context',
+      action: 'upsert',
+      contextKey: 'from-a',
+      text: 'Secret A draft',
+    });
+    bridgeCold.resetPendingForSession('sess-b');
+    bridgeCold.registerReceiver({
+      sessionId: 'sess-b',
+      apply: (msg) => { appliedB.push(msg.contextKey ?? 'default'); },
+    });
+    expect(appliedB).toEqual([]);
+    expect(readyA).toHaveBeenCalledExactlyOnceWith('sess-b');
+
+    // (b) Rapid A -> B -> C switches while unmounted discard B's queued context before C mounts
+    const readyC = vi.fn<(sessionId: string) => void>();
+    const appliedC: string[] = [];
+    const bridgeRapid = createEmbedContextBridge(readyC, 'sess-a');
+    bridgeRapid.resetPendingForSession('sess-b');
+    bridgeRapid.dispatch({
+      type: 'kiki-embed:context',
+      action: 'upsert',
+      contextKey: 'from-b',
+      text: 'Transient B draft',
+    });
+    bridgeRapid.resetPendingForSession('sess-c');
+    bridgeRapid.registerReceiver({
+      sessionId: 'sess-c',
+      apply: (msg) => { appliedC.push(msg.contextKey ?? 'default'); },
+    });
+    expect(appliedC).toEqual([]);
+    expect(readyC).toHaveBeenCalledExactlyOnceWith('sess-c');
+
+    // (c) Stale receiver A mounting after target switched to B must NOT steal B's queued context or emit ready
+    const readyStale = vi.fn<(sessionId: string) => void>();
+    const appliedStaleA: string[] = [];
+    const appliedRealB: string[] = [];
+    const bridgeStale = createEmbedContextBridge(readyStale, 'sess-a');
+    bridgeStale.resetPendingForSession('sess-b');
+    bridgeStale.dispatch({
+      type: 'kiki-embed:context',
+      action: 'upsert',
+      contextKey: 'for-b-only',
+      text: 'Only for B',
+    });
+    const staleUnreg = bridgeStale.registerReceiver({
+      sessionId: 'sess-a',
+      apply: (msg) => { appliedStaleA.push(msg.contextKey ?? 'default'); },
+    });
+    expect(appliedStaleA).toEqual([]);
+    expect(readyStale).not.toHaveBeenCalled();
+    expect(bridgeStale.getMountedSessionId()).toBeNull();
+    staleUnreg();
+
+    bridgeStale.registerReceiver({
+      sessionId: 'sess-b',
+      apply: (msg) => { appliedRealB.push(msg.contextKey ?? 'default'); },
+    });
+    expect(appliedRealB).toEqual(['for-b-only']);
+    expect(readyStale).toHaveBeenCalledExactlyOnceWith('sess-b');
+  });
+
   it('queues early context messages in EmbedContextBridge and flushes them once SessionView registers', () => {
     const readySpy = vi.fn<(sessionId: string) => void>();
     const applied: string[] = [];
@@ -364,19 +551,41 @@ describe('embed context state transitions & carryover serialization', () => {
 });
 
 describe('embed-mode 403 resilience & empty healthy transcript', () => {
-  it('swallows HTTP 403 only in embed mode and rethrows non-403 errors everywhere', async () => {
+  it('swallows HTTP 403 only in embed mode and never swallows HTTP 401 AUTH_INVALID_TOKEN (code 40101) or non-403 errors', async () => {
     const forbidden = new ApiError({ code: 40301, msg: 'HTTP 403 forbidden by host proxy', data: null });
+    const localOwnerForbidden = new ApiError({ code: 40101, msg: 'local_owner_required', data: null });
+    const invalidToken401 = new ApiError({ code: 40101, msg: 'Unauthorized', data: null });
+    const bare401 = { code: 40101, msg: 'Unauthorized' };
+    const http401 = { status: 401, code: 40101, msg: 'Unauthorized' };
     const serverError = new ApiError({ code: 500, msg: 'internal server error', data: null });
 
     expect(isForbiddenHttpError(forbidden)).toBe(true);
+    expect(isForbiddenHttpError(localOwnerForbidden)).toBe(true);
     expect(isForbiddenHttpError(new Error('HTTP 403 Forbidden'))).toBe(true);
     expect(isForbiddenHttpError({ status: 403 })).toBe(true);
+    expect(isForbiddenHttpError({ statusCode: 403 })).toBe(true);
+
+    // [B3] Bare HTTP 401 / AUTH_INVALID_TOKEN (40101) must NEVER be swallowed as 403
+    expect(isForbiddenHttpError(invalidToken401)).toBe(false);
+    expect(isForbiddenHttpError(bare401)).toBe(false);
+    expect(isForbiddenHttpError(http401)).toBe(false);
     expect(isForbiddenHttpError(serverError)).toBe(false);
 
     await expect(
       fallbackOnEmbedForbidden('studio', () => Promise.reject(forbidden), () => ({ items: [] })),
     ).resolves.toEqual({ items: [] });
+    await expect(
+      fallbackOnEmbedForbidden('studio', () => Promise.reject(localOwnerForbidden), () => ({ items: [] })),
+    ).resolves.toEqual({ items: [] });
     expect(shouldRetryInEmbed('studio', forbidden, true)).toBe(false);
+
+    await expect(
+      fallbackOnEmbedForbidden('studio', () => Promise.reject(invalidToken401), () => ({ items: [] })),
+    ).rejects.toThrow('Unauthorized');
+    await expect(
+      fallbackOnEmbedForbidden('studio', () => Promise.reject(bare401), () => ({ items: [] })),
+    ).rejects.toEqual(bare401);
+    expect(shouldRetryInEmbed('studio', invalidToken401, true)).toBe(true);
 
     await expect(
       fallbackOnEmbedForbidden('studio', () => Promise.reject(serverError), () => ({ items: [] })),

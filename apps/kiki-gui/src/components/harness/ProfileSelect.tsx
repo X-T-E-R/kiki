@@ -12,6 +12,7 @@ import {
 } from '@kiki/session-core/composer';
 import { errorText } from '@kiki/session-core/i18n';
 
+import { fallbackOnEmbedForbidden, shouldRetryInEmbed, useEmbedMode } from '../../embed/embedContext';
 import { useHost } from '../../host';
 import { ExecutorScheduleControl, familyExecutorId, passthroughScheduleOverrides } from './ExecutorScheduleControl';
 import { useI18n } from '../../i18n';
@@ -305,11 +306,14 @@ export function ProfileSelect({
     return () => { controller.abort(); };
   }, [open, choice.profile_file, serverId, catalogKey, previewProfileFile]);
 
+  const embedMode = useEmbedMode();
   const configQuery = useQuery({
     queryKey: ['config'],
-    queryFn: () => client.getConfig(),
+    queryFn: (): ReturnType<typeof client.getConfig> =>
+      fallbackOnEmbedForbidden(embedMode, () => client.getConfig(), () => ({ providers: {} })),
     enabled: typeof client.getConfig === 'function',
     staleTime: 60_000,
+    retry: (failureCount, error) => shouldRetryInEmbed(embedMode, error, failureCount < 3),
   });
 
   const externalExecutors = useMemo(() => {

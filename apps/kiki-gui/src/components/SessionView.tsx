@@ -21,7 +21,9 @@ import {
   applyEmbedContextMessage,
   emptyEmbedContextOwnership,
   pruneEmbedAttachmentOwnership,
+  pruneEmbedOwnershipForLiveState,
   pruneEmbedQuoteOwnership,
+  restoreEmbedOwnership,
   type EmbedContextOwnership,
 } from '../embed/embedContextState';
 
@@ -3871,6 +3873,7 @@ export function SessionView({
         // back. The wire protocol stays untouched.
         const currentAnnotations = draftSelectionsRef.current;
         const currentEmbedQuotes = embedQuotesRef.current;
+        const currentEmbedOwnership = embedOwnershipRef.current;
         const carry = serializeSelectionCarryover(currentAnnotations, text, options?.presentation, currentEmbedQuotes);
         const content = options?.firstMessage?.submission?.content ?? buildPromptContent(carry.quotedText, composerAttachments, carry.presentation);
         if (content === null || pendingSendRef.current) return;
@@ -3914,28 +3917,64 @@ export function SessionView({
           const sentNowIds = new Set(sentAnnotationsNow.map((annotation) => annotation.id));
           const sentEmbedQuotesNow = currentEmbedQuotes;
           const sentEmbedNowIds = new Set(sentEmbedQuotesNow.map((item) => item.id));
+          const sentEmbedOwnershipNow = currentEmbedOwnership;
           let compositionReleased = false;
           const releaseComposition = () => {
             if (compositionReleased) return;
             compositionReleased = true;
-            if (composerOwnerActive.current && draftRef.current === submittedDraft
-              && JSON.stringify(attachmentsRef.current) === JSON.stringify(composerAttachments)) {
+            const clearingDraftAndAttachments = composerOwnerActive.current
+              && draftRef.current === submittedDraft
+              && JSON.stringify(attachmentsRef.current) === JSON.stringify(composerAttachments);
+            const liveDraft = clearingDraftAndAttachments ? '' : draftRef.current;
+            const liveAttachments = clearingDraftAndAttachments ? [] : attachmentsRef.current;
+            if (clearingDraftAndAttachments) {
               updateDraft('');
+              attachmentsRef.current = [];
               updateAttachments([]);
-              embedOwnershipRef.current = emptyEmbedContextOwnership();
             }
             if (composerOwnerActive.current) {
               setAnnotations((current) => current.filter((annotation) => !sentNowIds.has(annotation.id)));
+              let liveQuotes = embedQuotesRef.current;
               if (sentEmbedNowIds.size > 0) {
-                setEmbedQuotes((current) => {
-                  const next = current.filter((item) => !sentEmbedNowIds.has(item.id));
-                  embedQuotesRef.current = next;
-                  embedOwnershipRef.current = pruneEmbedQuoteOwnership(embedOwnershipRef.current, next);
-                  return next;
-                });
+                liveQuotes = liveQuotes.filter((item) => !sentEmbedNowIds.has(item.id));
+                embedQuotesRef.current = liveQuotes;
+                setEmbedQuotes(liveQuotes);
               }
+              embedOwnershipRef.current = pruneEmbedOwnershipForLiveState(embedOwnershipRef.current, {
+                draft: liveDraft,
+                attachments: liveAttachments,
+                quotes: liveQuotes,
+              });
             } else {
               updateStoredAnnotations(sessionId, (current) => current.filter((item) => !sentNowIds.has(item.id)));
+            }
+          };
+          const restoreNowSubmission = () => {
+            if (composerOwnerActive.current) {
+              setAnnotations((current) => restoreSentAnnotations(current, sentAnnotationsNow));
+              let restoredQuotes = embedQuotesRef.current;
+              if (sentEmbedQuotesNow.length > 0) {
+                const existing = new Set(restoredQuotes.map((item) => item.id));
+                restoredQuotes = [...sentEmbedQuotesNow.filter((item) => !existing.has(item.id)), ...restoredQuotes];
+                embedQuotesRef.current = restoredQuotes;
+                setEmbedQuotes(restoredQuotes);
+              }
+              const recovery = recoverFailedSubmission(draftRef.current, attachmentsRef.current, submittedDraft, composerAttachments);
+              const restoredDraft = recovery !== undefined ? recovery.text : draftRef.current;
+              const restoredAttachments = recovery !== undefined ? recovery.attachments : attachmentsRef.current;
+              if (recovery !== undefined) {
+                updateDraft(recovery.text);
+                attachmentsRef.current = recovery.attachments;
+                updateAttachments(recovery.attachments);
+              }
+              embedOwnershipRef.current = restoreEmbedOwnership(
+                embedOwnershipRef.current,
+                sentEmbedOwnershipNow,
+                { draft: restoredDraft, attachments: restoredAttachments, quotes: restoredQuotes },
+              );
+            } else {
+              recoverSubmittedDraft(sessionId, submittedDraft, composerAttachments);
+              updateStoredAnnotations(sessionId, (current) => restoreSentAnnotations(current, sentAnnotationsNow));
             }
           };
           return controller
@@ -3965,25 +4004,7 @@ export function SessionView({
                 return;
               }
               if (result.outcome === 'failed' || result.outcome === 'cancelled') {
-                if (composerOwnerActive.current) {
-                  setAnnotations((current) => restoreSentAnnotations(current, sentAnnotationsNow));
-                  if (sentEmbedQuotesNow.length > 0) {
-                    setEmbedQuotes((current) => {
-                      const existing = new Set(current.map((item) => item.id));
-                      const next = [...sentEmbedQuotesNow.filter((item) => !existing.has(item.id)), ...current];
-                      embedQuotesRef.current = next;
-                      return next;
-                    });
-                  }
-                  const recovery = recoverFailedSubmission(draftRef.current, attachmentsRef.current, submittedDraft, composerAttachments);
-                  if (recovery !== undefined) {
-                    updateDraft(recovery.text);
-                    updateAttachments(recovery.attachments);
-                  }
-                } else {
-                  recoverSubmittedDraft(sessionId, submittedDraft, composerAttachments);
-                  updateStoredAnnotations(sessionId, (current) => restoreSentAnnotations(current, sentAnnotationsNow));
-                }
+                restoreNowSubmission();
                 pushToast({
                   tone: 'info',
                   text: t(result.outcome === 'cancelled' ? 'sv.submissionRecovery.cancelled' : 'sv.submissionRecovery.failed'),
@@ -4009,25 +4030,7 @@ export function SessionView({
               const reason = error instanceof SendNowError ? error.reason : 'submit';
               if (reason !== 'unknown') {
                 // Nothing reached the turn: the text goes back to its author.
-                if (composerOwnerActive.current) {
-                  setAnnotations((current) => restoreSentAnnotations(current, sentAnnotationsNow));
-                  if (sentEmbedQuotesNow.length > 0) {
-                    setEmbedQuotes((current) => {
-                      const existing = new Set(current.map((item) => item.id));
-                      const next = [...sentEmbedQuotesNow.filter((item) => !existing.has(item.id)), ...current];
-                      embedQuotesRef.current = next;
-                      return next;
-                    });
-                  }
-                  const recovery = recoverFailedSubmission(draftRef.current, attachmentsRef.current, submittedDraft, composerAttachments);
-                  if (recovery !== undefined) {
-                    updateDraft(recovery.text);
-                    updateAttachments(recovery.attachments);
-                  }
-                } else {
-                  recoverSubmittedDraft(sessionId, submittedDraft, composerAttachments);
-                  updateStoredAnnotations(sessionId, (current) => restoreSentAnnotations(current, sentAnnotationsNow));
-                }
+                restoreNowSubmission();
               }
               const cause = error instanceof SendNowError ? error.cause : error;
               const detail = cause instanceof Error ? cause.message : String(cause);
@@ -4081,22 +4084,30 @@ export function SessionView({
         const sentIds = new Set(sentAnnotations.map((annotation) => annotation.id));
         const sentEmbedQuotes = currentEmbedQuotes;
         const sentEmbedQuoteIds = new Set(sentEmbedQuotes.map((item) => item.id));
+        const sentEmbedOwnership = currentEmbedOwnership;
         const restoreCapturedSubmission = () => {
           if (composerOwnerActive.current) {
             setAnnotations((current) => restoreSentAnnotations(current, sentAnnotations));
+            let restoredQuotes = embedQuotesRef.current;
             if (sentEmbedQuotes.length > 0) {
-              setEmbedQuotes((current) => {
-                const existing = new Set(current.map((item) => item.id));
-                const next = [...sentEmbedQuotes.filter((item) => !existing.has(item.id)), ...current];
-                embedQuotesRef.current = next;
-                return next;
-              });
+              const existing = new Set(restoredQuotes.map((item) => item.id));
+              restoredQuotes = [...sentEmbedQuotes.filter((item) => !existing.has(item.id)), ...restoredQuotes];
+              embedQuotesRef.current = restoredQuotes;
+              setEmbedQuotes(restoredQuotes);
             }
             const recovery = recoverFailedSubmission(draftRef.current, attachmentsRef.current, submittedDraft, composerAttachments);
+            const restoredDraft = recovery !== undefined ? recovery.text : draftRef.current;
+            const restoredAttachments = recovery !== undefined ? recovery.attachments : attachmentsRef.current;
             if (recovery !== undefined) {
               updateDraft(recovery.text);
+              attachmentsRef.current = recovery.attachments;
               updateAttachments(recovery.attachments);
             }
+            embedOwnershipRef.current = restoreEmbedOwnership(
+              embedOwnershipRef.current,
+              sentEmbedOwnership,
+              { draft: restoredDraft, attachments: restoredAttachments, quotes: restoredQuotes },
+            );
           } else {
             recoverSubmittedDraft(sessionId, submittedDraft, composerAttachments);
             updateStoredAnnotations(sessionId, (current) => restoreSentAnnotations(current, sentAnnotations));
@@ -4138,22 +4149,28 @@ export function SessionView({
             if (compositionReleased) return;
             compositionReleased = true;
             // Only X's recovered composition leaves; a newer Y stays untouched.
-            if (composerOwnerActive.current && (force || (draftRef.current === submittedDraft
-              && JSON.stringify(attachmentsRef.current) === JSON.stringify(composerAttachments)))) {
+            const clearingDraftAndAttachments = composerOwnerActive.current && (force || (draftRef.current === submittedDraft
+              && JSON.stringify(attachmentsRef.current) === JSON.stringify(composerAttachments)));
+            const liveDraft = clearingDraftAndAttachments ? '' : draftRef.current;
+            const liveAttachments = clearingDraftAndAttachments ? [] : attachmentsRef.current;
+            if (clearingDraftAndAttachments) {
               updateDraft('');
+              attachmentsRef.current = [];
               updateAttachments([]);
-              embedOwnershipRef.current = emptyEmbedContextOwnership();
             }
             if (composerOwnerActive.current) {
               setAnnotations((current) => current.filter((annotation) => !sentIds.has(annotation.id)));
+              let liveQuotes = embedQuotesRef.current;
               if (sentEmbedQuoteIds.size > 0) {
-                setEmbedQuotes((current) => {
-                  const next = current.filter((item) => !sentEmbedQuoteIds.has(item.id));
-                  embedQuotesRef.current = next;
-                  embedOwnershipRef.current = pruneEmbedQuoteOwnership(embedOwnershipRef.current, next);
-                  return next;
-                });
+                liveQuotes = liveQuotes.filter((item) => !sentEmbedQuoteIds.has(item.id));
+                embedQuotesRef.current = liveQuotes;
+                setEmbedQuotes(liveQuotes);
               }
+              embedOwnershipRef.current = pruneEmbedOwnershipForLiveState(embedOwnershipRef.current, {
+                draft: liveDraft,
+                attachments: liveAttachments,
+                quotes: liveQuotes,
+              });
             } else {
               updateStoredAnnotations(sessionId, (current) => current.filter((item) => !sentIds.has(item.id)));
             }
@@ -6247,8 +6264,8 @@ boundExecution,
             attachments={queueEdit?.attachments ?? attachments}
             attachmentScopeKey={queueEdit?.owner}
             onChangeAttachments={queueEdit === null ? updateAttachmentsWithEmbedSync : updateQueueEditAttachments}
-            quotes={embedQuotes.length > 0 ? embedQuotes : undefined}
-            onRemoveQuoteItem={embedQuotes.length > 0 ? handleRemoveEmbedQuote : undefined}
+            quotes={queueEdit === null && embedQuotes.length > 0 ? embedQuotes : undefined}
+            onRemoveQuoteItem={queueEdit === null && embedQuotes.length > 0 ? handleRemoveEmbedQuote : undefined}
             onActivateSkill={handleActivateSkill}
             onSessionAction={runSessionAction}
             onSideQuestion={composerEngine?.fork === false ? undefined : startSideQuestion}
