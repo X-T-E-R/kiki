@@ -9,7 +9,6 @@ import {
   readLayoutPreferences,
   SIDEBAR_MAX_WIDTH,
   SIDEBAR_MIN_WIDTH,
-  writeLayoutPreferences,
 } from '@kiki/session-core/settings';
 
 const PANEL_STORAGE_PREFIX = 'kiki.panels.';
@@ -36,12 +35,4 @@ export function createKikiPanelLayoutStorage(): LayoutStorage {
 export function clampSidebarPanelWidth(widthPx: number): number {
   if (!Number.isFinite(widthPx)) return readLayoutPreferences().sidebarWidth;
   return Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, Math.round(widthPx)));
-}
-
-export function persistSidebarPanelWidth(widthPx: number): void {
-  const clamped = clampSidebarPanelWidth(widthPx);
-  const current = readLayoutPreferences().sidebarWidth;
-  if (clamped !== current) {
-    writeLayoutPreferences({ sidebarWidth: clamped });
-  }
 }

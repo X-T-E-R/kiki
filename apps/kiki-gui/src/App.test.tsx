@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 
-import { act } from 'react';
+import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { Drawer } from '@base-ui/react/drawer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { App, SESSION_FIRST_PAGE_POLL_INTERVAL_MS, isEditableTarget } from './App';
@@ -22,7 +23,10 @@ import { shouldGuardNavigation } from './components/dirtyGuard';
 import { handleGlobalConnectionFrame, refreshSessionAttention } from './state/connection';
 import { writeLayoutPreferences } from '@kiki/session-core/settings';
 
-const appHarness = vi.hoisted(() => ({ connection: null as unknown }));
+const appHarness = vi.hoisted(() => ({
+  connection: null as unknown,
+  stageExtra: null as (() => ReactNode) | null,
+}));
 
 const updateHarness = vi.hoisted(() => ({
   options: null as { hasPendingApproval?: boolean; isDesktop?: boolean } | null,
@@ -59,8 +63,12 @@ vi.mock('./components/SessionView', async (importOriginal) => ({
 }));
 // Keep the real page trigger, App shell and Sidebar; omit unrelated route data.
 vi.mock('./components/UsagePage', () => ({
-  UsagePage: ({ onToggleSidebar }: { onToggleSidebar: () => void }) =>
-    <PageHeader title="Usage" onToggleSidebar={onToggleSidebar} />,
+  UsagePage: ({ onToggleSidebar }: { onToggleSidebar: () => void }) => (
+    <>
+      <PageHeader title="Usage" onToggleSidebar={onToggleSidebar} />
+      {appHarness.stageExtra?.()}
+    </>
+  ),
 }));
 vi.mock('./components/TerminalPanel', () => ({ TerminalPanel: () => null }));
 vi.mock('./lib/skins/useUserSkins', () => ({ useUserSkins: () => {} }));
@@ -291,6 +299,7 @@ describe('App sidebar Escape wiring', () => {
     queryClient.clear();
     container.remove();
     appHarness.connection = null;
+    appHarness.stageExtra = null;
     clearNavHistory();
     localStorage.clear();
     sessionStorage.clear();
@@ -1028,5 +1037,75 @@ describe('App sidebar Escape wiring', () => {
     expect(container.querySelector('.app-stage')).toBe(initialStage);
     await setViewportWidth(1440);
     expect(container.querySelector('.app-stage')).toBe(initialStage);
+  });
+
+  it('keeps desktop drawers inside stage non-nested so Drawer.Backdrop renders, while mobile drawer still activates Drawer.Indent', async () => {
+    let viewportWidth = 1440;
+    const listeners = new Map<string, Set<() => void>>();
+    const evalMedia = (media: string) => {
+      const maxMatch = media.match(/\(max-width:\s*(\d+)px\)/);
+      if (maxMatch) return viewportWidth <= Number(maxMatch[1]);
+      const minMatch = media.match(/\(min-width:\s*(\d+)px\)/);
+      if (minMatch) return viewportWidth >= Number(minMatch[1]);
+      return false;
+    };
+    vi.stubGlobal('matchMedia', (media: string) => ({
+      media,
+      get matches() { return evalMedia(media); },
+      addEventListener: (_event: string, listener: () => void) => {
+        let bucket = listeners.get(media);
+        if (!bucket) {
+          bucket = new Set();
+          listeners.set(media, bucket);
+        }
+        bucket.add(listener);
+      },
+      removeEventListener: (_event: string, listener: () => void) => {
+        listeners.get(media)?.delete(listener);
+      },
+    }));
+    const setViewportWidth = async (nextWidth: number) => {
+      viewportWidth = nextWidth;
+      await act(async () => {
+        for (const bucket of listeners.values()) {
+          for (const listener of bucket) listener();
+        }
+      });
+    };
+
+    let renderDesktopSheet = true;
+    appHarness.stageExtra = () =>
+      renderDesktopSheet ? (
+        <Drawer.Root open>
+          <Drawer.Portal>
+            <Drawer.Backdrop data-test-stage-drawer-backdrop="" />
+            <Drawer.Viewport>
+              <Drawer.Popup data-test-stage-drawer-popup="">Desktop Compact Sheet</Drawer.Popup>
+            </Drawer.Viewport>
+          </Drawer.Portal>
+        </Drawer.Root>
+      ) : null;
+
+    await mountApp();
+    // On desktop, Drawer.Root inside stageNode MUST NOT inherit a nested DialogRootContext:
+    // Drawer.Backdrop must mount and Drawer.Popup must NOT have data-nested.
+    const stageBackdrop = document.querySelector('[data-test-stage-drawer-backdrop]');
+    const stagePopup = document.querySelector('[data-test-stage-drawer-popup]');
+    expect(stageBackdrop).not.toBeNull();
+    expect(stagePopup).not.toBeNull();
+    expect(stagePopup?.hasAttribute('data-nested')).toBe(false);
+
+    // Close the inner sheet, switch to mobile width (<768px), and open the mobile sidebar drawer:
+    // Drawer.Indent must still coordinate via Drawer.Provider and receive data-active.
+    renderDesktopSheet = false;
+    await setViewportWidth(600);
+    await mountApp();
+    const indent = container.querySelector('.kiki-drawer-indent');
+    expect(indent?.hasAttribute('data-inactive')).toBe(true);
+    const openBtn = container.querySelector<HTMLButtonElement>('button[aria-controls="app-sidebar"]');
+    expect(openBtn).not.toBeNull();
+    await act(async () => { openBtn!.click(); });
+    expect(indent?.hasAttribute('data-active')).toBe(true);
+    expect(container.querySelector('[data-sidebar-backdrop]')).not.toBeNull();
   });
 });

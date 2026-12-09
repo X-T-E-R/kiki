@@ -2314,7 +2314,7 @@ const MessageViewRow = memo(function MessageViewRow({
   prev.agentId === next.agentId &&
   rowAgentNamesEqual(prev.node, prev.agentNames, next.agentNames) &&
   rowSenderIdentitiesEqual(prev.node, prev.senderIdentities, next.senderIdentities) &&
-  rowChildBlocksEqual(prev.node, prev.childBlocks, next.childBlocks) &&
+  rowChildBlocksEqual(prev.node, prev.childBlocks, next.childBlocks, prev.forest, next.forest) &&
   rowForestEqual(prev.node, prev.forest, next.forest) &&
   prev.onOpenAgent === next.onOpenAgent &&
   prev.onLocateDispatch === next.onLocateDispatch &&
@@ -2471,12 +2471,16 @@ function captureTranscriptAnchor(
   const scroll = virtualizer.scrollElement;
   const scrollOffset = virtualizer.scrollOffset ?? scroll?.scrollTop ?? 0;
   const item = virtualizer.getVirtualItemForOffset(scrollOffset);
-  const key = typeof item?.key === 'string' ? item.key : undefined;
-  const modelMeta = item !== undefined && virtualNodes !== undefined ? anchorIdentityForNode(virtualNodes[item.index]) : {};
+  const rawItemKey = typeof item?.key === 'string' ? item.key : undefined;
+  const modelNode = item !== undefined && virtualNodes !== undefined ? virtualNodes[item.index] : undefined;
+  const modelNodeMatches =
+    modelNode !== undefined && rawItemKey !== undefined && virtualNodeKey(modelNode) === rawItemKey;
+  const key = virtualNodes === undefined ? rawItemKey : modelNodeMatches ? rawItemKey : undefined;
+  const modelMeta = modelNodeMatches ? anchorIdentityForNode(modelNode) : {};
   const modelAnchor: TranscriptViewportAnchor = {
     atEnd: followingEnd,
     key,
-    offset: item === undefined ? 0 : scrollOffset - item.start,
+    offset: item === undefined || key === undefined ? 0 : scrollOffset - item.start,
     ...modelMeta,
   };
   if (!measured || scroll === null || modelAnchor.atEnd) return modelAnchor;
@@ -2498,8 +2502,24 @@ function captureTranscriptAnchor(
   }
   if (row === undefined) return modelAnchor;
   const rowIndex = Number(row.dataset['index']);
-  const rowKey = virtualizer.options.getItemKey(rowIndex);
-  const rowMeta = virtualNodes !== undefined && Number.isInteger(rowIndex) ? anchorIdentityForNode(virtualNodes[rowIndex]) : {};
+  const domRowKey = row.dataset['rowKey'];
+  const committedNode =
+    virtualNodes !== undefined && Number.isInteger(rowIndex) ? virtualNodes[rowIndex] : undefined;
+  const committedKey = committedNode !== undefined ? virtualNodeKey(committedNode) : undefined;
+  // Prefer the committed DOM row key over virtualizer.options.getItemKey(rowIndex):
+  // during pre-commit useInsertionEffect cleanup on a Process <-> Message or session
+  // swap, setOptions() has already advanced getItemKey to the incoming view's nodes.
+  const rowKey =
+    domRowKey !== undefined && domRowKey !== ''
+      ? domRowKey
+      : committedKey ?? virtualizer.options.getItemKey(rowIndex);
+  const matchedNode =
+    committedNode !== undefined && committedKey === rowKey
+      ? committedNode
+      : typeof rowKey === 'string'
+        ? virtualNodes?.find((node) => virtualNodeKey(node) === rowKey)
+        : undefined;
+  const rowMeta = matchedNode !== undefined ? anchorIdentityForNode(matchedNode) : {};
   const block = [...row.querySelectorAll<HTMLElement>('[data-block-id]')]
     .find((candidate) => candidate.dataset['blockId'] === rowKey);
   return {
@@ -2862,7 +2882,7 @@ const TranscriptRow = memo(
     prev.onRetryPending === next.onRetryPending &&
     rowAgentNamesEqual(prev.node, prev.agentNames, next.agentNames) &&
     rowSenderIdentitiesEqual(prev.node, prev.senderIdentities, next.senderIdentities) &&
-    rowChildBlocksEqual(prev.node, prev.childBlocks, next.childBlocks) &&
+    rowChildBlocksEqual(prev.node, prev.childBlocks, next.childBlocks, prev.forest, next.forest) &&
     rowForestEqual(prev.node, prev.forest, next.forest) &&
     prev.rowActions === next.rowActions &&
     rowLatestFinalAssistantEqual(prev.node, prev.latestFinalAssistantId, next.latestFinalAssistantId) &&
@@ -5430,9 +5450,17 @@ const TranscriptBody = memo(function TranscriptBody({
       instance !== null &&
       instance.scrollElement === scroll;
     const existing = peekTranscriptSessionCache(targetKey);
-    const measured = instance !== null
+    const rawMeasured = instance !== null
       ? captureMeasuredItemSizes(instance, EXCLUDED_SESSION_CACHE_ROW_KEYS)
       : new Map<string, number>();
+    let measured = rawMeasured;
+    if (!sameLiveKey && rawMeasured.size > 0) {
+      const committedKeys = new Set(committed.virtualNodes.map(virtualNodeKey));
+      measured = new Map<string, number>();
+      for (const [key, size] of rawMeasured) {
+        if (committedKeys.has(key)) measured.set(key, size);
+      }
+    }
     const viewportWidth =
       hasLiveBox && scroll.clientWidth > 0
         ? scroll.clientWidth
@@ -5475,8 +5503,12 @@ const TranscriptBody = memo(function TranscriptBody({
   useInsertionEffect(() => () => {
     readingIntentRef.current += 1;
     clearOlderIntent();
-    departingReadingAnchorRef.current = visibleRef.current && scrollRef.current?.isConnected === true && virtualizer.scrollElement === scrollRef.current
-      ? captureTranscriptAnchor(virtualizer, true, virtualNodesRef.current, isFollowingBottom()) : navViewportAnchorRef.current;
+    const committed = committedCacheStateRef.current;
+    const sameKey = committed.key !== null && sessionCacheKeyRef.current === committed.key;
+    departingReadingAnchorRef.current =
+      sameKey && visibleRef.current && scrollRef.current?.isConnected === true && virtualizer.scrollElement === scrollRef.current
+        ? captureTranscriptAnchor(virtualizer, true, committed.virtualNodes, isFollowingBottom())
+        : navViewportAnchorRef.current;
   }, [reading.visitId, virtualizer, isFollowingBottom, clearOlderIntent]);
   // Capture the latest live reading anchor and persist the 16-session LRU cache
   // entry before unmount, cache-key change, or hiding (`visible: true -> false`),
@@ -5486,7 +5518,18 @@ const TranscriptBody = memo(function TranscriptBody({
     return () => {
       const instance = virtualizerRef.current;
       const scroll = scrollRef.current;
+      const committed = committedCacheStateRef.current;
+      const sameKey = sessionCacheKeyRef.current === sessionCacheKey;
+      const committedMatches = committed.key === sessionCacheKey;
+      // Only read the live scroll DOM when the cache key did not swap in place
+      // (same-key hide or unmount): on an in-place Process <-> Message or
+      // session swap, React's bottom-up commitMutationEffects has already
+      // mutated child `[data-row-key]` DOM nodes and `virtualizer.options` to
+      // the incoming view, so we must persist from the departing view's saved
+      // `navViewportAnchorRef` and `lastLaidOutScrollTopRef` instead.
       if (
+        sameKey &&
+        committedMatches &&
         initialScrollDoneRef.current &&
         scroll !== null &&
         scroll.isConnected &&
@@ -5495,8 +5538,9 @@ const TranscriptBody = memo(function TranscriptBody({
         instance.scrollElement === scroll
       ) {
         const following = isFollowingBottom();
-        viewportAnchorRef.current = captureTranscriptAnchor(instance, false, virtualNodesRef.current, following);
-        navViewportAnchorRef.current = captureTranscriptAnchor(instance, true, virtualNodesRef.current, following);
+        const committedNodes = committed.virtualNodes;
+        viewportAnchorRef.current = captureTranscriptAnchor(instance, false, committedNodes, following);
+        navViewportAnchorRef.current = captureTranscriptAnchor(instance, true, committedNodes, following);
         lastLaidOutScrollTopRef.current = scroll.scrollTop;
         if (scroll.clientWidth > 0) {
           viewportWidthRef.current = scroll.clientWidth;

@@ -499,19 +499,72 @@ export function rowSenderIdentitiesEqual(
   return true;
 }
 
+function endedChildBlockEqual(
+  ending: Extract<TranscriptVirtualNode, { kind: 'subagent-ended' }>,
+  prevMap: ReadonlyMap<string, SubagentBlock>,
+  nextMap: ReadonlyMap<string, SubagentBlock>,
+): boolean {
+  const key = ending.dispatchCardId ?? ending.agentId;
+  return prevMap.get(key) === nextMap.get(key);
+}
+
+function subagentSubtreeIds(
+  rootId: string,
+  prevForest: AgentForest | undefined,
+  nextForest: AgentForest | undefined,
+): string[] {
+  const visited = new Set<string>([rootId]);
+  const stack: string[] = [rootId];
+  while (stack.length > 0) {
+    const currentId = stack.pop()!;
+    for (const forest of [prevForest, nextForest]) {
+      const children = forest?.byId[currentId]?.childIds;
+      if (children === undefined) continue;
+      for (const childId of children) {
+        if (!visited.has(childId)) {
+          visited.add(childId);
+          stack.push(childId);
+        }
+      }
+    }
+  }
+  return [...visited];
+}
+
+function subagentChildBlocksEqual(
+  subagentId: string,
+  prevMap: ReadonlyMap<string, SubagentBlock>,
+  nextMap: ReadonlyMap<string, SubagentBlock>,
+  prevForest: AgentForest | undefined,
+  nextForest: AgentForest | undefined,
+): boolean {
+  const ids = subagentSubtreeIds(subagentId, prevForest, nextForest);
+  return ids.every((id) => prevMap.get(id) === nextMap.get(id));
+}
+
 export function rowChildBlocksEqual(
   node: TranscriptVirtualNode | undefined,
   prevMap: ReadonlyMap<string, SubagentBlock>,
   nextMap: ReadonlyMap<string, SubagentBlock>,
+  prevForest?: AgentForest,
+  nextForest?: AgentForest,
 ): boolean {
   if (prevMap === nextMap || node === undefined) return true;
   const inner = node.kind === 'history-fold-member' ? node.member : node;
   if (inner.kind === 'subagent-ended') {
-    return prevMap.get(inner.agentId) === nextMap.get(inner.agentId);
+    return endedChildBlockEqual(inner, prevMap, nextMap);
+  }
+  if (inner.kind === 'subagent') {
+    return subagentChildBlocksEqual(inner.subagentId, prevMap, nextMap, prevForest, nextForest);
+  }
+  if (inner.kind === 'subagent-group') {
+    return inner.members.every((member) =>
+      subagentChildBlocksEqual(member.subagentId, prevMap, nextMap, prevForest, nextForest),
+    );
   }
   if (inner.kind === 'activity-summary') {
     return inner.members.every((member) =>
-      member.kind !== 'subagent-ended' || prevMap.get(member.agentId) === nextMap.get(member.agentId),
+      member.kind !== 'subagent-ended' || endedChildBlockEqual(member, prevMap, nextMap),
     );
   }
   return true;
@@ -525,10 +578,16 @@ export function rowForestEqual(
   if (prevForest === nextForest || node === undefined) return true;
   const inner = node.kind === 'history-fold-member' ? node.member : node;
   if (inner.kind === 'subagent') {
-    return prevForest?.byId[inner.subagentId] === nextForest?.byId[inner.subagentId];
+    return subagentSubtreeIds(inner.subagentId, prevForest, nextForest).every(
+      (id) => prevForest?.byId[id] === nextForest?.byId[id],
+    );
   }
   if (inner.kind === 'subagent-group') {
-    return inner.members.every((member) => prevForest?.byId[member.subagentId] === nextForest?.byId[member.subagentId]);
+    return inner.members.every((member) =>
+      subagentSubtreeIds(member.subagentId, prevForest, nextForest).every(
+        (id) => prevForest?.byId[id] === nextForest?.byId[id],
+      ),
+    );
   }
   if (inner.kind === 'subagent-ended') {
     return prevForest?.byId[inner.agentId] === nextForest?.byId[inner.agentId];
@@ -573,7 +632,7 @@ function sameDispatchedSharedForNode<TRowActions>(
     prev.approvalShortcutHints === next.approvalShortcutHints &&
     rowAgentNamesEqual(node, prev.agentNames, next.agentNames) &&
     rowSenderIdentitiesEqual(node, prev.senderIdentities, next.senderIdentities) &&
-    rowChildBlocksEqual(node, prev.childBlocks, next.childBlocks) &&
+    rowChildBlocksEqual(node, prev.childBlocks, next.childBlocks, prev.forest, next.forest) &&
     rowForestEqual(node, prev.forest, next.forest) &&
     prev.rowActions === next.rowActions &&
     rowLatestFinalAssistantEqual(node, prev.latestFinalAssistantId, next.latestFinalAssistantId) &&

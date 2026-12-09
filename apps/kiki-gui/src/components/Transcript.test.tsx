@@ -58,6 +58,7 @@ import {
   type Block,
   type DisplayNode,
   type SessionViewState,
+  type SubagentBlock,
   type SystemBlock,
   type ToolBlock,
 } from '@kiki/session-core/session';
@@ -797,6 +798,140 @@ describe('AssistantMessage single-root zero-unmount streaming cutover', () => {
     expect(messageCounts.get('msg-1')).toBe(2);
     expect(messageCounts.get('msg-tail')).toBe(2);
     expect(lastQuotedText.get('msg-1')).toBe('Edited quote');
+
+    // 4. F1 regression: rowChildBlocksEqual must invalidate:
+    //    (a) subagent-ended rows keyed by dispatchCardId !== agentId,
+    //    (b) subagent rows when childBlocks.get(subagentId) flips isLatestRun (b1 -> b2)
+    //        while forest.byId[subagentId].status remains 'running',
+    //    (c) parent subagent rows when a nested descendant's childBlocks entry changes.
+    const endedBlock: SystemBlock = {
+      kind: 'system',
+      id: 'ended-note-1',
+      variant: 'task',
+      taskId: 'task-1',
+      turnId: 't1',
+      text: 'ended',
+      createdAt: '2026-01-01T00:00:02Z',
+    };
+    const subagentEndedNode: Extract<DisplayNode, { kind: 'subagent-ended' }> = {
+      kind: 'subagent-ended',
+      id: 'ended:agent-x:run-1',
+      agentId: 'agent-x',
+      turnId: 't1',
+      taskId: 'task-1',
+      outcome: 'completed',
+      dispatchCardId: 'dispatch-run-1',
+      dispatchOnPage: true,
+      note: endedBlock,
+      task: undefined,
+    };
+    const subagentCardRun1: SubagentBlock = subagentBlock({
+      id: 'dispatch-run-1',
+      subagentId: 'agent-x',
+      name: 'Alpha v1',
+      status: 'completed',
+      description: 'First run',
+      startedAt: '2026-01-01T00:00:00Z',
+      endedAt: '2026-01-01T00:00:01Z',
+    });
+    const subagentCardRun1Updated: SubagentBlock = { ...subagentCardRun1, name: 'Alpha v2' };
+    const subagentCardRun2: SubagentBlock = {
+      ...subagentCardRun1,
+      id: 'dispatch-run-2',
+      status: 'running',
+      endedAt: undefined,
+    };
+    const parentSubagent: SubagentBlock = subagentBlock({
+      id: 'dispatch-parent',
+      subagentId: 'agent-parent',
+      name: 'Parent',
+      status: 'running',
+      description: 'Parent run',
+      startedAt: '2026-01-01T00:00:00Z',
+    });
+    const childSubagentV1: SubagentBlock = subagentBlock({
+      id: 'dispatch-child-1',
+      subagentId: 'agent-child',
+      name: 'Nested v1',
+      status: 'running',
+      description: 'Child run',
+      startedAt: '2026-01-01T00:00:00Z',
+    });
+    const childSubagentV2: SubagentBlock = { ...childSubagentV1, name: 'Nested v2', status: 'completed' };
+    const runningForest = buildAgentForest([], [
+      { agentId: 'main', name: 'Main' },
+      { agentId: 'agent-x', parentAgentId: 'main', name: 'Alpha', status: 'running' },
+      { agentId: 'agent-parent', parentAgentId: 'main', name: 'Parent', status: 'running' },
+      { agentId: 'agent-child', parentAgentId: 'agent-parent', name: 'Nested', status: 'running' },
+    ]);
+    const subNodes = [subagentEndedNode, subagentCardRun1, parentSubagent] as const;
+    const { root: f1Root } = makeRoot();
+    const renderSubagentRows = (
+      childBlocks: ReadonlyMap<string, SubagentBlock>,
+      forest = runningForest,
+    ) => renderSettled(
+      f1Root,
+      <TranscriptRowDispatcher
+        virtualItems={makeItems(subNodes)}
+        virtualNodes={subNodes}
+        virtualizer={fakeVirtualizer}
+        previousLastIndex={subNodes.length - 1}
+        onDetach={noop}
+        topEdge={topEdge}
+        blockById={emptyMap}
+        detailLoads={{}}
+        supersededIncidents={supersededLookup}
+        lastWorkOrReplyVirtualIndex={subNodes.length - 1}
+        executionBadges={emptyMap}
+        incompleteTurns={emptySet}
+        closedFoldTurns={emptySet}
+        nonUserTurns={emptySet}
+        noticePlacementContext={noticeCtx}
+        offshootsByBlockId={undefined}
+        shared={{
+          ...sharedProcess,
+          forest,
+          childBlocks,
+        }}
+        renderers={renderers}
+      />,
+    );
+
+    const map1 = new Map<string, SubagentBlock>([
+      ['dispatch-run-1', subagentCardRun1],
+      ['agent-x', subagentCardRun1],
+      ['agent-parent', parentSubagent],
+      ['agent-child', childSubagentV1],
+    ]);
+    await renderSubagentRows(map1);
+    expect(processCounts.get('ended:agent-x:run-1')).toBe(1);
+    expect(processCounts.get('dispatch-run-1')).toBe(1);
+    expect(processCounts.get('dispatch-parent')).toBe(1);
+
+    // (a) Update ONLY dispatch-run-1 entry (dispatchCardId !== agentId): ended row re-renders; parent stays untouched.
+    const map2 = new Map(map1);
+    map2.set('dispatch-run-1', subagentCardRun1Updated);
+    await renderSubagentRows(map2);
+    expect(processCounts.get('ended:agent-x:run-1')).toBe(2);
+    expect(processCounts.get('dispatch-parent')).toBe(1);
+
+    // (b) Resume run-2 arrives: childBlocks.get('agent-x') changes b1 -> b2 while forest stays identical.
+    // Settled card b1 MUST re-render so isLatestRun flips false and reverts from 'running' to 'done'.
+    const map3 = new Map(map2);
+    map3.set('agent-x', subagentCardRun2);
+    await renderSubagentRows(map3);
+    expect(processCounts.get('dispatch-run-1')).toBe(2);
+    expect(processCounts.get('ended:agent-x:run-1')).toBe(2);
+    expect(processCounts.get('dispatch-parent')).toBe(1);
+
+    // (c) Nested descendant childBlocks.get('agent-child') updates: parent subagent row MUST re-render
+    // while unrelated agent-x rows stay untouched.
+    const map4 = new Map(map3);
+    map4.set('agent-child', childSubagentV2);
+    await renderSubagentRows(map4);
+    expect(processCounts.get('dispatch-parent')).toBe(2);
+    expect(processCounts.get('dispatch-run-1')).toBe(2);
+    expect(processCounts.get('ended:agent-x:run-1')).toBe(2);
   });
 
   it('parses GFM constructs (table, strikethrough, task list) as elements', async () => {

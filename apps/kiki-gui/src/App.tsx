@@ -2003,8 +2003,29 @@ function NormalApp() {
       {/* Keep `stageNode` in one invariant React tree position across desktop
           sidebar collapse/expand, 1360px/768px breakpoint crossings, and mobile
           drawer transitions so <Routes>/<ConversationShell>/<Transcript> never
-          unmount and lose scroll position. */}
+          unmount and lose scroll position. Keep <Drawer.Root> as a sibling of
+          <Drawer.Indent> under <Drawer.Provider> so desktop drawers/dialogs
+          inside `stageNode` (e.g. CompactModelSheet) never inherit a nested
+          DialogRootContext that suppresses <Drawer.Backdrop>. */}
       <Drawer.Provider>
+        {!drawerStage ? (
+          <AppRail
+            sessionPanelOpen={desktopSessionPanelOpen}
+            needsYouCount={inboxTriage.allSpacesInbox.needsYouCount}
+            unreadCount={Math.max(0, inboxTriage.allSpacesInbox.total - inboxTriage.allSpacesInbox.needsYouCount)}
+            multiSpaceSources={multiSpace.sources}
+            healthBySpace={multiSpace.healthBySpace}
+            localHomeStatuses={multiSpace.localHomeStatuses}
+            hasMultipleSpaces={effectiveHasMultipleSpaces}
+            forceSingleSpaceFallback={forceSingleSpaceFallback}
+          />
+        ) : null}
+        {drawerStage
+          ? (!sidebarOpen && !sidebarSwiping ? sidebarNode : null)
+          : (!desktopRailActive || desktopSessionPanelOpen ? sidebarNode : null)}
+        <Drawer.Indent className="kiki-drawer-indent h-full">
+          {stageNode}
+        </Drawer.Indent>
         <Drawer.Root
           open={drawerStage && sidebarOpen}
           modal="trap-focus"
@@ -2024,18 +2045,6 @@ function NormalApp() {
           }}
           swipeDirection="left"
         >
-          {!drawerStage ? (
-            <AppRail
-              sessionPanelOpen={desktopSessionPanelOpen}
-              needsYouCount={inboxTriage.allSpacesInbox.needsYouCount}
-              unreadCount={Math.max(0, inboxTriage.allSpacesInbox.total - inboxTriage.allSpacesInbox.needsYouCount)}
-              multiSpaceSources={multiSpace.sources}
-              healthBySpace={multiSpace.healthBySpace}
-              localHomeStatuses={multiSpace.localHomeStatuses}
-              hasMultipleSpaces={effectiveHasMultipleSpaces}
-              forceSingleSpaceFallback={forceSingleSpaceFallback}
-            />
-          ) : null}
           {drawerStage && !sidebarOpen && !quickSwitcherOpen && !shortcutsOpen && workSetup === null ? (
             <Drawer.SwipeArea
               swipeDirection="right"
@@ -2049,12 +2058,6 @@ function NormalApp() {
               className="fixed top-[calc(3rem+var(--kiki-safe-top-inset,0px))] bottom-[calc(5.5rem+var(--kiki-safe-bottom-inset,0px))] left-0 z-30 w-9"
             />
           ) : null}
-          {drawerStage
-            ? (!sidebarOpen && !sidebarSwiping ? sidebarNode : null)
-            : (!desktopRailActive || desktopSessionPanelOpen ? sidebarNode : null)}
-          <Drawer.Indent className="kiki-drawer-indent h-full">
-            {stageNode}
-          </Drawer.Indent>
           {drawerStage ? (
             <Drawer.Portal container={drawerHostEl}>
               <Drawer.Backdrop

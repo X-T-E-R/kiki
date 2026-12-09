@@ -604,4 +604,78 @@ describe('Slice 7: LRU session cache, width/reset guards, and hidden-tab stream 
     expect(scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop).toBeLessThanOrEqual(4);
     clearNavHistory();
   });
+
+  it('persists the departing view committed anchor without corrupting it with incoming view rows on Process <-> Message toggle', async () => {
+    installDomMetrics(900, 480);
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    // Build 20 turns with tool steps so Process view (with tool folds) and Message view
+    // have completely distinct virtualNodes arrays and row counts.
+    const blocks = buildConversation('viewswap', 20);
+    const state = makeState('session-view-swap', blocks);
+
+    const renderView = async (view: 'process' | 'message') => {
+      await act(async () => {
+        root.render(
+          <MemoryRouter>
+            <I18nProvider>
+              <Transcript {...CALLBACKS} state={state} view={view} visible />
+            </I18nProvider>
+          </MemoryRouter>,
+        );
+      });
+    };
+
+    // 1. Mount in Process view and scroll up to a mid-history row.
+    await renderView('process');
+    await flushFrames(2);
+    const scroll = container.querySelector<HTMLElement>('[data-transcript-scroll]')!;
+    await act(async () => {
+      scroll.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }));
+      scroll.scrollTop = 900;
+      scroll.dispatchEvent(new Event('scroll'));
+    });
+    await flushFrames(2);
+
+    // Record the committed Process-view row keys -> turnIds BEFORE toggling to Message view.
+    const processRows = [...container.querySelectorAll<HTMLElement>('[data-transcript-virtual-item]')];
+    const processTurnByKey = new Map<string, string | undefined>();
+    for (const row of processRows) {
+      const key = row.dataset['rowKey'];
+      if (key) {
+        processTurnByKey.set(key, row.querySelector<HTMLElement>('[data-turn-id]')?.dataset['turnId']);
+      }
+    }
+    expect(processTurnByKey.size).toBeGreaterThan(0);
+
+    // 2. Toggle Process -> Message in place on the same mounted Transcript.
+    await renderView('message');
+    await flushFrames(2);
+    const messageRowKeys = new Set(
+      [...container.querySelectorAll<HTMLElement>('[data-transcript-virtual-item]')]
+        .map((el) => el.dataset['rowKey'])
+        .filter((key): key is string => Boolean(key)),
+    );
+
+    // Process cache entry MUST hold Process's exact committed row key & turnId
+    // (never mismatched with Message view's incoming virtualNodes).
+    const processCacheKey = transcriptSessionCacheKey(undefined, 'session-view-swap', 'main', 'process');
+    const cachedProcess = peekTranscriptSessionCache(processCacheKey);
+    expect(cachedProcess).toBeDefined();
+    expect(cachedProcess!.scrollAnchor.atEnd).toBe(false);
+    expect(cachedProcess!.scrollAnchor.key).toBeDefined();
+    expect([...processTurnByKey.keys()]).toContain(cachedProcess!.scrollAnchor.key);
+    expect(messageRowKeys.has(cachedProcess!.scrollAnchor.key!)).toBe(false);
+    expect(cachedProcess!.scrollAnchor.turnId).toBe(processTurnByKey.get(cachedProcess!.scrollAnchor.key!));
+    expect(Math.abs((cachedProcess!.scrollAnchor.scrollTop ?? 0) - 900)).toBeLessThanOrEqual(4);
+
+    // 3. Toggle Message -> Process and verify the reading anchor restores accurately.
+    await renderView('process');
+    await flushFrames(3);
+    const restoredScroll = container.querySelector<HTMLElement>('[data-transcript-scroll]')!;
+    expect(Math.abs(restoredScroll.scrollTop - 900)).toBeLessThanOrEqual(40);
+  });
 });
