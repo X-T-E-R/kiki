@@ -128,6 +128,78 @@ function parseFullEnvelope(raw: Uint8Array, expectedAbi: number): ReplayCheckpoi
   return envelope as ReplayCheckpointEnvelope;
 }
 
+function extractWireSizeFromBytes(bytes: Uint8Array): number | undefined {
+  if (bytes.byteLength === 0) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(textDecoder.decode(bytes));
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const wire = (parsed as { readonly wire?: unknown }).wire;
+    if (wire === null || typeof wire !== 'object' || Array.isArray(wire)) return undefined;
+    const size = (wire as { readonly size?: unknown }).size;
+    return typeof size === 'number' && Number.isFinite(size) && size > 0 ? size : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Reads the persisted checkpoint's recorded prior wire byte size from primary `engine-v1`, cold projection, or compressed archive. */
+export async function readReplayCheckpointPriorWireSize(
+  storage: IFileSystemStorageService,
+  checkpointScope: string,
+): Promise<number | undefined> {
+  const primary = await storage.read(checkpointScope, REPLAY_CHECKPOINT_PRIMARY_KEY).catch(() => undefined);
+  if (primary !== undefined) {
+    const size = extractWireSizeFromBytes(primary);
+    if (size !== undefined) return size;
+  }
+  const projectionBytes = await storage
+    .read(checkpointScope, COLD_CHECKPOINT_PROJECTION_KEY, { recoverMissing: false })
+    .catch(() => undefined);
+  if (projectionBytes !== undefined) {
+    const size = extractWireSizeFromBytes(projectionBytes);
+    if (size !== undefined) return size;
+  }
+  for (const key of [COLD_CHECKPOINT_ARCHIVE_ZST_KEY, COLD_CHECKPOINT_ARCHIVE_GZ_KEY] as const) {
+    const compressed = await storage.read(checkpointScope, key, { recoverMissing: false }).catch(() => undefined);
+    if (compressed === undefined) continue;
+    let raw: Buffer;
+    try {
+      raw = decompressArchiveBytes(compressed, key);
+    } catch {
+      continue;
+    }
+    const size = extractWireSizeFromBytes(raw);
+    if (size !== undefined) return size;
+  }
+  return undefined;
+}
+
+/** Stats the active checkpoint artifact (`engine-v1`, cold projection, or compressed archive) for cache-key validation. */
+export async function statReplayCheckpointArtifact(
+  storage: Pick<IFileSystemStorageService, 'stat'>,
+  checkpointScope: string,
+): Promise<{ readonly key: string; readonly size: number; readonly identity?: string; readonly revision?: string } | undefined> {
+  if (typeof storage.stat !== 'function') return undefined;
+  const keys = [
+    REPLAY_CHECKPOINT_PRIMARY_KEY,
+    COLD_CHECKPOINT_PROJECTION_KEY,
+    COLD_CHECKPOINT_ARCHIVE_ZST_KEY,
+    COLD_CHECKPOINT_ARCHIVE_GZ_KEY,
+  ] as const;
+  for (const key of keys) {
+    const info = await storage.stat(checkpointScope, key).catch(() => undefined);
+    if (info !== undefined) {
+      return {
+        key,
+        size: info.size,
+        identity: info.identity,
+        revision: info.revision,
+      };
+    }
+  }
+  return undefined;
+}
+
 /** Reads a full replay checkpoint envelope from compressed archive storage when `engine-v1` has been slimmed. */
 export async function readArchivedReplayCheckpointEnvelope(
   storage: IFileSystemStorageService,
@@ -412,6 +484,7 @@ export async function slimColdReplayCheckpoint(
     };
   }
 
+  signal?.throwIfAborted();
   const archivePath = join(ckptDir, archiveKey);
   const projectionPath = join(ckptDir, COLD_CHECKPOINT_PROJECTION_KEY);
   await writeFileAtomicDurable(archivePath, compressed);

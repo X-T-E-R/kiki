@@ -15,6 +15,10 @@ export const ColdCompactionConfigSchema = z
     reclaimSparse: z.boolean().default(true),
     zstdLevel: z.number().int().min(1).max(19).default(3),
     segmentBytes: z.number().int().min(262_144).max(67_108_864).default(4_194_304),
+    slimCheckpoints: z.boolean().default(true),
+    slimCheckpointMinAgeDays: z.number().int().min(0).max(3650).default(7),
+    maxSlimCheckpointsPerSweep: z.number().int().min(1).max(1000).default(16),
+    quarantineRetiredRoots: z.boolean().default(true),
   })
   .strict();
 
@@ -40,6 +44,10 @@ const bindings = envBindings(ColdCompactionConfigSchema, {
   reclaimSparse: { env: 'KIKI_COLD_COMPACTION_RECLAIM_SPARSE', parse: booleanFlag },
   zstdLevel: { env: 'KIKI_COLD_COMPACTION_ZSTD_LEVEL', parse: integer },
   segmentBytes: { env: 'KIKI_COLD_COMPACTION_SEGMENT_BYTES', parse: integer },
+  slimCheckpoints: { env: 'KIKI_COLD_COMPACTION_SLIM_CHECKPOINTS', parse: booleanFlag },
+  slimCheckpointMinAgeDays: { env: 'KIKI_COLD_COMPACTION_SLIM_CHECKPOINT_MIN_AGE_DAYS', parse: integer },
+  maxSlimCheckpointsPerSweep: { env: 'KIKI_COLD_COMPACTION_MAX_SLIM_CHECKPOINTS_PER_SWEEP', parse: integer },
+  quarantineRetiredRoots: { env: 'KIKI_COLD_COMPACTION_QUARANTINE_RETIRED_ROOTS', parse: booleanFlag },
 });
 
 registerConfigSection(COLD_COMPACTION_SECTION, ColdCompactionConfigSchema, {

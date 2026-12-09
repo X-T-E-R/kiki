@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtemp, open, rm, stat, utimes, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { gzipSync, zstdCompressSync } from 'node:zlib';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -21,10 +22,16 @@ import { FileStorageService } from '#/persistence/backends/node-fs/fileStorageSe
 import { InMemoryStorageService } from '#/persistence/backends/memory/inMemoryStorageService';
 import { IAppendLogStore } from '#/persistence/interface/appendLogStore';
 import { IFileSystemStorageService, StorageError, StorageErrors } from '#/persistence/interface/storage';
+import {
+  COLD_CHECKPOINT_ARCHIVE_GZ_KEY,
+  COLD_CHECKPOINT_ARCHIVE_ZST_KEY,
+  COLD_CHECKPOINT_PROJECTION_KEY,
+} from '#/session/replayCheckpointArchive';
 import { WIRE_PROTOCOL_VERSION } from '#/wire/migration/migration';
 import { WIRE_JOURNAL_BACKUP_RETENTION, wireJournalBackupKey } from '#/wire/repair';
 import { WireError, WireErrors } from '#/wire/errors';
 import { IWireService } from '#/wire/wire';
+import { CANONICAL_WIRE_RECORD_WARN_BYTES } from '#/wire/wireService';
 import { AGENT_WIRE_RECORD_KEY, type WireRecord } from '#/wire/record';
 import { WIRE_TRANSCRIPT_RECEIPT_KEY, digestWireBytes, parseWireTranscriptReceipt } from '#/wire/transcriptReceipt';
 
@@ -2214,4 +2221,103 @@ describe('WireService flush', () => {
       await rm(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
     }
   }, 30_000);
+
+  it('detects 0-byte or missing wire.jsonl regression from slimmed cold-projection and compressed archive checkpoints', async () => {
+    const encoder = new TextEncoder();
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly key: string;
+      readonly payload: Uint8Array;
+    }> = [
+      {
+        label: 'cold-projection',
+        key: COLD_CHECKPOINT_PROJECTION_KEY,
+        payload: encoder.encode(JSON.stringify({ format: 1, kind: 'cold-projection', wire: { size: 1024 } })),
+      },
+      {
+        label: 'archive-zst',
+        key: COLD_CHECKPOINT_ARCHIVE_ZST_KEY,
+        payload: zstdCompressSync(encoder.encode(JSON.stringify({ format: 1, wire: { size: 2048 } }))),
+      },
+      {
+        label: 'archive-gz',
+        key: COLD_CHECKPOINT_ARCHIVE_GZ_KEY,
+        payload: gzipSync(encoder.encode(JSON.stringify({ format: 1, wire: { size: 4096 } }))),
+      },
+    ];
+
+    for (const item of cases) {
+      const agentScope = `sessions/ws_slim/sess_${item.label}/agents/leaf-1`;
+      const localIx = disposables.add(new TestInstantiationService());
+      const regressedWire = registerTestAgentWire(localIx, agentScope, { log, storage });
+      await storage.write(`${agentScope}/replay-checkpoints`, item.key, item.payload);
+      await storage.write(agentScope, AGENT_WIRE_RECORD_KEY, new Uint8Array(0));
+
+      await expect(regressedWire.seal()).rejects.toMatchObject({
+        code: StorageErrors.codes.STORAGE_CORRUPTED,
+        details: expect.objectContaining({ reason: 'journal_regressed', evidence: 'replay_checkpoint' }),
+      });
+      await expect(collect(regressedWire.readJournal())).rejects.toMatchObject({
+        code: StorageErrors.codes.STORAGE_CORRUPTED,
+        details: expect.objectContaining({ reason: 'journal_regressed', evidence: 'replay_checkpoint' }),
+      });
+    }
+  });
+
+  it('logs structured warning without failing when a canonical wire record exceeds 8 MiB and stays silent at or below 8 MiB', async () => {
+    const warnings: Array<{ readonly message: string; readonly data?: Record<string, unknown> }> = [];
+    const customLogger: ILogService = {
+      ...noopLogger,
+      warn: (message, data) => {
+        warnings.push({ message, data: data as Record<string, unknown> | undefined });
+      },
+    };
+    const scopeName = testWireScope(SCOPE, 'record-size-guard');
+    const localIx = disposables.add(new TestInstantiationService());
+    const guardedWire = registerTestAgentWire(localIx, scopeName, {
+      log,
+      storage,
+      logger: customLogger,
+      telemetry: noopTelemetryService,
+    });
+    await guardedWire.seal();
+
+    const makeSizedRecord = (targetEncodedBytes: number, secretToken: string): WireRecord & { readonly payload: string } => {
+      const shell: WireRecord = { type: 'wire.test.sized', payload: secretToken };
+      const overhead = Buffer.byteLength(`${JSON.stringify(shell)}\n`, 'utf8');
+      const padLen = targetEncodedBytes - overhead;
+      return { type: 'wire.test.sized', payload: `${secretToken}${'a'.repeat(padLen)}` };
+    };
+
+    const exactLimit = makeSizedRecord(CANONICAL_WIRE_RECORD_WARN_BYTES, 'EXACT_SECRET_PATH_C:/Users/example/secret.txt');
+    expect(Buffer.byteLength(`${JSON.stringify(exactLimit)}\n`, 'utf8')).toBe(CANONICAL_WIRE_RECORD_WARN_BYTES);
+    guardedWire.appendRecord(exactLimit);
+    await guardedWire.flush();
+    expect(warnings).toEqual([]);
+
+    const overLimit = makeSizedRecord(CANONICAL_WIRE_RECORD_WARN_BYTES + 1, 'OVER_SECRET_PATH_C:/Users/example/private.txt');
+    expect(Buffer.byteLength(`${JSON.stringify(overLimit)}\n`, 'utf8')).toBe(CANONICAL_WIRE_RECORD_WARN_BYTES + 1);
+    guardedWire.appendRecord(overLimit);
+    await guardedWire.flush();
+
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toEqual({
+      message: 'wire record exceeds recommended byte ceiling',
+      data: {
+        type: 'wire.test.sized',
+        bytes: CANONICAL_WIRE_RECORD_WARN_BYTES + 1,
+        limitBytes: CANONICAL_WIRE_RECORD_WARN_BYTES,
+        agentId: 'test-agent',
+      },
+    });
+    expect(JSON.stringify(warnings[0])).not.toContain('OVER_SECRET_PATH');
+    expect(JSON.stringify(warnings[0])).not.toContain('private.txt');
+
+    const persisted = await collect(guardedWire.readJournal());
+    expect(persisted).toHaveLength(3);
+    const persistedPayload = persisted[2]!['payload'];
+    expect(typeof persistedPayload).toBe('string');
+    expect((persistedPayload as string).startsWith('OVER_SECRET_PATH')).toBe(true);
+    expect((persistedPayload as string).length).toBe(overLimit.payload.length);
+  });
 });

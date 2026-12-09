@@ -37,6 +37,11 @@ import { IAppendLogStore } from '#/persistence/interface/appendLogStore';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import { IBlobStore } from '#/persistence/interface/blobStore';
 import { IFileSystemStorageService } from '#/persistence/interface/storage';
+import {
+  COLD_CHECKPOINT_ARCHIVE_GZ_KEY,
+  COLD_CHECKPOINT_ARCHIVE_ZST_KEY,
+  COLD_CHECKPOINT_PROJECTION_KEY,
+} from '#/session/replayCheckpointArchive';
 import { IEventDispatcher } from '#/state/eventDispatcher';
 import { EventDispatcherService, REPLAY_CHECKPOINT_GROWTH_BYTES } from '#/state/eventDispatcherService';
 import { IWireService, type WireJournalReadOptions } from '#/wire/wire';
@@ -1421,5 +1426,71 @@ describe('replay checkpoint tail', () => {
       type: 'image_url',
       imageUrl: { url: MISSING_MEDIA_PLACEHOLDER },
     });
+  });
+
+  it('removes stale cold checkpoint archive artifacts on incremental checkpoint writes', async () => {
+    const storage = new InMemoryStorageService();
+    const seeded = harness(storage);
+    await seeded.wire.seal();
+    await seeded.dispatcher.restore();
+    for (let i = 0; i < 40; i += 1) {
+      await seeded.dispatcher.dispatchDurably(
+        new ContextAppendMessage({
+          message: message('user', `inc-payload-${i}-${'x'.repeat(4096)}`),
+        }),
+      );
+    }
+
+    await storage.delete(CHECKPOINT_SCOPE, CHECKPOINT_KEY);
+    await storage.write(CHECKPOINT_SCOPE, COLD_CHECKPOINT_PROJECTION_KEY, Buffer.from('{"stale":true}'));
+    await storage.write(CHECKPOINT_SCOPE, COLD_CHECKPOINT_ARCHIVE_ZST_KEY, Buffer.from('stale-zst'));
+    await storage.write(CHECKPOINT_SCOPE, COLD_CHECKPOINT_ARCHIVE_GZ_KEY, Buffer.from('stale-gz'));
+
+    const replay = harness(storage);
+    (replay.dispatcher as unknown as EventDispatcherService).incrementalCheckpointBytes = 64 * 1024;
+
+    let incrementalSaved = false;
+    let sawArchivesClearedAfterIncremental = false;
+    const origSet = replay.docs.set.bind(replay.docs);
+    let setCalls = 0;
+    replay.docs.set = async (scope, key, value, options) => {
+      await origSet(scope, key, value, options);
+      if (scope === CHECKPOINT_SCOPE && key === CHECKPOINT_KEY) {
+        setCalls += 1;
+        if (setCalls === 1) {
+          incrementalSaved = true;
+          await new Promise((r) => setTimeout(r, 0));
+        }
+      }
+    };
+
+    const origDelete = storage.delete.bind(storage);
+    const deletedArchiveKeys: string[] = [];
+    storage.delete = async (scope, key) => {
+      if (scope === CHECKPOINT_SCOPE) {
+        deletedArchiveKeys.push(key);
+        if (incrementalSaved && setCalls === 1) {
+          sawArchivesClearedAfterIncremental = true;
+        }
+      }
+      return origDelete(scope, key);
+    };
+
+    await replay.dispatcher.restore();
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(incrementalSaved).toBe(true);
+    expect(sawArchivesClearedAfterIncremental).toBe(true);
+    expect(deletedArchiveKeys).toEqual(
+      expect.arrayContaining([
+        COLD_CHECKPOINT_PROJECTION_KEY,
+        COLD_CHECKPOINT_ARCHIVE_ZST_KEY,
+        COLD_CHECKPOINT_ARCHIVE_GZ_KEY,
+      ]),
+    );
+    expect(await storage.read(CHECKPOINT_SCOPE, COLD_CHECKPOINT_PROJECTION_KEY)).toBeUndefined();
+    expect(await storage.read(CHECKPOINT_SCOPE, COLD_CHECKPOINT_ARCHIVE_ZST_KEY)).toBeUndefined();
+    expect(await storage.read(CHECKPOINT_SCOPE, COLD_CHECKPOINT_ARCHIVE_GZ_KEY)).toBeUndefined();
+    expect(await storage.read(CHECKPOINT_SCOPE, CHECKPOINT_KEY)).toBeDefined();
   });
 });

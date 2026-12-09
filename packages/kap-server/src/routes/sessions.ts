@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { materializeAdhocModel } from '@kiki/agent-core-v2/session/adhocEndpoint/adhocEndpointRuntime';
 import { readPersistedAgentRuntimeFacts } from '@kiki/agent-core-v2/session/agentRuntimeFacts';
+import {
+  REPLAY_CHECKPOINT_SUBSCOPE,
+  statReplayCheckpointArtifact,
+} from '@kiki/agent-core-v2/session/replayCheckpointArchive';
 import { PersistedGoalReader } from '@kiki/agent-core-v2/agent/goal/goalRead';
 import { DEFAULT_PLAN_CONFIG, PLAN_SECTION, type PlanConfig } from '@kiki/agent-core-v2/features/plan/configSection';
 import { planKey } from '@kiki/agent-core-v2/features/plan/planOps';
@@ -2422,7 +2426,8 @@ function statToken(stat: { readonly size: number; readonly identity?: string; re
   return stat === undefined ? '-' : `${stat.size}:${stat.identity ?? ''}:${stat.revision ?? ''}`;
 }
 
-async function coldSessionArtifactStats(
+/** Computes cache-invalidation revision tokens for a cold session's state, wire, and active checkpoint artifact. */
+export async function coldSessionArtifactStats(
   core: Scope,
   workspaceId: string,
   sessionId: string,
@@ -2443,9 +2448,10 @@ async function coldSessionArtifactStats(
   const [stateStat, wireStat, ckptStat] = await Promise.all([
     statFn(sessionScope, 'state.json').catch(() => undefined),
     statFn(mainScope, 'wire.jsonl').catch(() => undefined),
-    statFn(`${mainScope}/replay-checkpoints`, 'engine-v1').catch(() => undefined),
+    statReplayCheckpointArtifact(storage, `${mainScope}/${REPLAY_CHECKPOINT_SUBSCOPE}`),
   ]);
-  const wireToken = `${statToken(wireStat)}#${statToken(ckptStat)}`;
+  const ckptToken = ckptStat === undefined ? '-' : `${ckptStat.key}:${statToken(ckptStat)}`;
+  const wireToken = `${statToken(wireStat)}#${ckptToken}`;
   return {
     revision: `${state.configGen}#${statToken(stateStat)}#${wireToken}`,
     wireRevision: `${state.configGen}#${wireToken}`,

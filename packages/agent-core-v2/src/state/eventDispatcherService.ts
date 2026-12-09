@@ -733,7 +733,11 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
     }
   }
 
-  private async restoreReplayCheckpoint(): Promise<{ readonly tailByte?: number; readonly upgraded: boolean } | undefined> {
+  private async restoreReplayCheckpoint(): Promise<{
+    readonly tailByte?: number;
+    readonly upgraded: boolean;
+    readonly wire: WireJournalIdentity;
+  } | undefined> {
     const checkpointScope = this.checkpointScope();
     const docs = this.docs.current;
     if (docs === undefined || checkpointScope === undefined || this.wire.journalIdentity === undefined) {
@@ -827,7 +831,7 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
         this.agentState.set(key, key.initial());
         this.metas.set(key, { history: [], checkpoints, nextPatchId: 1 });
       }
-      return { tailByte, upgraded };
+      return { tailByte, upgraded, wire };
     } catch {
       this.resetReplayableState();
       return undefined;
@@ -987,7 +991,9 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
       } else {
         try {
           if (checkpointRestored.tailByte !== undefined) {
-            await phase('journal_tail_replay', () => this.replayJournal(checkpointRestored!.tailByte));
+            await phase('journal_tail_replay', () =>
+              this.replayJournal(checkpointRestored!.tailByte, true, checkpointRestored!.wire),
+            );
           }
           await phase('state_rehydrate', () => this.rehydrateStates(true));
         } catch (error) {
@@ -1110,6 +1116,9 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
           graph,
         };
         await docs.set(checkpointScope, REPLAY_CHECKPOINT_KEY, envelope, { cooperative: true });
+        if (this.storage?.current !== undefined) {
+          await cleanupColdCheckpointArchives(this.storage.current, checkpointScope).catch(() => undefined);
+        }
         return true;
       } catch (error) {
         this.log.current?.warn('incremental replay checkpoint failed; continuing replay', {
@@ -1128,7 +1137,11 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
     }
   }
 
-  private async replayJournal(startByte?: number, allowIncrementalCheckpoint = true): Promise<void> {
+  private async replayJournal(
+    startByte?: number,
+    allowIncrementalCheckpoint = true,
+    knownWire?: WireJournalIdentity,
+  ): Promise<void> {
     let recordIndex = 0;
     const signal = restoreSignal();
     const minCheckpointAdvance = Math.max(
@@ -1141,7 +1154,7 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
       this.checkpointScope() !== undefined &&
       this.wire.journalIdentity !== undefined &&
       this.wire.journalBoundarySha256 !== undefined
-        ? await this.wire.journalIdentity().catch(() => undefined)
+        ? knownWire ?? (await this.wire.journalIdentity().catch(() => undefined))
         : undefined;
     const incrementalEligible =
       initialWire !== undefined &&

@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { chmod, link, lstat, mkdir, open, readdir, readFile, rename, rm, stat, unlink } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, open, readdir, readFile, rename, rm, rmdir, stat, unlink } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
-import { dirname, join, resolve } from 'pathe';
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
+import { dirname, join, relative, resolve } from 'pathe';
 
 import { replaceFileNonDestructive, syncDir, writeFileAtomicDurable } from '#/_base/utils/fs';
 import { ContentAddressedStoreService } from '#/persistence/backends/node-fs/contentAddressedStoreService';
@@ -25,6 +26,7 @@ const QUARANTINE_RETENTION_DAYS = 14;
 const DEFAULT_SLIM_MIN_AGE_DAYS = 30;
 const SQLITE_MAGIC = Buffer.from('SQLite format 3\0', 'ascii');
 const TERMINAL_AGENT_STATUSES = new Set(['completed', 'failed', 'cancelled', 'killed']);
+const QUARANTINE_RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u;
 
 /** Exact allowlist of retired derived storage roots eligible for gated quarantine cleanup. */
 export const RETIRED_STORAGE_ALLOWLIST = [
@@ -44,6 +46,11 @@ export const RETIRED_STORAGE_ALLOWLIST = [
     kind: 'search_index_legacy',
   },
 ] as const;
+
+type RetiredStorageAllowlistEntry = (typeof RETIRED_STORAGE_ALLOWLIST)[number];
+const RETIRED_ALLOWLIST_BY_REL = new Map<string, RetiredStorageAllowlistEntry>(
+  RETIRED_STORAGE_ALLOWLIST.map((entry) => [entry.relativePath, entry]),
+);
 
 /** Aggregate file count and logical/physical byte measurements for one storage bucket. */
 export interface StorageBucketStats {
@@ -202,24 +209,52 @@ export interface StorageSlimCheckpointsReport {
   readonly restoredBytes: number;
 }
 
+interface QuarantineManifestItem {
+  readonly relativePath: string;
+  readonly quarantinePath: string;
+  readonly bytes: number;
+  readonly files: number;
+  readonly successorRelativePath: string;
+  readonly state?: 'planned' | 'quarantined';
+}
+
 interface QuarantineManifest {
   readonly schemaVersion: 1;
   readonly runId: string;
   readonly homeDir: string;
   readonly createdAt: number;
   readonly retentionDays: number;
-  readonly items: readonly {
-    readonly relativePath: string;
-    readonly quarantinePath: string;
-    readonly bytes: number;
-    readonly files: number;
-    readonly successorRelativePath: string;
-  }[];
+  readonly status?: 'in_progress' | 'committed';
+  readonly items: readonly QuarantineManifestItem[];
+}
+
+/** Options controlling bounded leaf-checkpoint slimming for a single locked cold session directory. */
+export interface SessionCheckpointSlimOptions {
+  readonly minAgeDays: number;
+  readonly now?: number;
+  readonly maxCheckpoints?: number;
+  readonly deadlineMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+/** Outcome returned by `slimSessionColdCheckpoints()` for one locked cold session directory. */
+export interface SessionCheckpointSlimResult {
+  readonly scannedCount: number;
+  readonly eligibleCount: number;
+  readonly slimmedCount: number;
+  readonly skippedCount: number;
+  readonly originalBytes: number;
+  readonly slimmedBytes: number;
+  readonly reclaimedBytes: number;
+  readonly budgetExhausted: boolean;
+  readonly blockedByExecutionControl: boolean;
+  readonly nextEligibleAtMs?: number;
 }
 
 interface SessionMetadataShape {
   readonly id?: unknown;
   readonly private?: unknown;
+  readonly ephemeral?: unknown;
   readonly agents?: Readonly<Record<string, {
     readonly type?: unknown;
     readonly status?: unknown;
@@ -366,19 +401,33 @@ async function checkSqliteSuccessorReady(
   }
 }
 
-async function isExecutionControlBlocking(sessionDir: string): Promise<boolean> {
+function isEnoentError(error: unknown): boolean {
+  return error !== null && typeof error === 'object' && (error as NodeJS.ErrnoException).code === 'ENOENT';
+}
+
+/** Returns true when `execution-control.json` indicates active/held execution state or cannot be safely verified as absent/running. */
+export async function isExecutionControlBlocking(sessionDir: string): Promise<boolean> {
   const controlPath = join(sessionDir, 'execution-control.json');
-  const raw = await readFile(controlPath, 'utf8').catch(() => undefined);
-  if (raw === undefined) return false;
+  let raw: string;
   try {
-    const parsed = JSON.parse(raw) as {
+    const info = await lstat(controlPath);
+    if (info.isSymbolicLink() || !info.isFile()) return true;
+    raw = await readFile(controlPath, 'utf8');
+  } catch (error) {
+    if (isEnoentError(error)) return false;
+    return true;
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return true;
+    const doc = parsed as {
       readonly state?: { readonly phase?: unknown };
       readonly requiredAgents?: unknown;
       readonly points?: unknown;
     };
-    if (parsed?.state?.phase !== 'running') return true;
-    if (Array.isArray(parsed.requiredAgents) && parsed.requiredAgents.length > 0) return true;
-    if (parsed.points !== null && typeof parsed.points === 'object' && Object.keys(parsed.points).length > 0) return true;
+    if (doc.state?.phase !== 'running') return true;
+    if (Array.isArray(doc.requiredAgents) && doc.requiredAgents.length > 0) return true;
+    if (doc.points !== null && typeof doc.points === 'object' && Object.keys(doc.points).length > 0) return true;
     return false;
   } catch {
     return true;
@@ -471,12 +520,266 @@ async function readSessionMetadata(sessionDir: string): Promise<SessionMetadataS
   }
 }
 
+function isExplicitPublicNonEphemeral(metadata: SessionMetadataShape | undefined): boolean {
+  return (
+    metadata !== undefined &&
+    typeof metadata.id === 'string' &&
+    metadata.id.length > 0 &&
+    metadata.private === false &&
+    metadata.ephemeral !== true
+  );
+}
+
+function collectDelegators(agents: NonNullable<SessionMetadataShape['agents']>): Set<string> {
+  const set = new Set<string>();
+  for (const entry of Object.values(agents)) {
+    if (typeof entry?.parentAgentId === 'string' && entry.parentAgentId.length > 0) {
+      set.add(entry.parentAgentId);
+    }
+    if (typeof entry?.delegator === 'string' && entry.delegator.length > 0) {
+      set.add(entry.delegator);
+    } else if (
+      entry?.delegator !== null &&
+      typeof entry?.delegator === 'object' &&
+      (entry.delegator as { readonly kind?: unknown }).kind === 'agent' &&
+      typeof (entry.delegator as { readonly agentId?: unknown }).agentId === 'string'
+    ) {
+      set.add((entry.delegator as { readonly agentId: string }).agentId);
+    }
+  }
+  return set;
+}
+
+/** Slims eligible aged terminal leaf subagent checkpoints inside one locked cold session directory within optional count and time bounds. */
+export async function slimSessionColdCheckpoints(
+  sessionDir: string,
+  options: SessionCheckpointSlimOptions,
+): Promise<SessionCheckpointSlimResult> {
+  const signal = options.signal;
+  signal?.throwIfAborted();
+  const now = options.now ?? Date.now();
+  const minAgeMs = Math.max(0, options.minAgeDays) * 86_400_000;
+  const cutoffMs = now - minAgeMs;
+  const blocked = await isExecutionControlBlocking(sessionDir);
+  if (blocked) {
+    return {
+      scannedCount: 0,
+      eligibleCount: 0,
+      slimmedCount: 0,
+      skippedCount: 0,
+      originalBytes: 0,
+      slimmedBytes: 0,
+      reclaimedBytes: 0,
+      budgetExhausted: false,
+      blockedByExecutionControl: true,
+    };
+  }
+  const metadata = await readSessionMetadata(sessionDir);
+  if (!isExplicitPublicNonEphemeral(metadata)) {
+    return {
+      scannedCount: 0,
+      eligibleCount: 0,
+      slimmedCount: 0,
+      skippedCount: 0,
+      originalBytes: 0,
+      slimmedBytes: 0,
+      reclaimedBytes: 0,
+      budgetExhausted: false,
+      blockedByExecutionControl: false,
+    };
+  }
+  const agentsMeta = metadata?.agents ?? {};
+  const delegators = collectDelegators(agentsMeta);
+  const agentsDir = join(sessionDir, 'agents');
+  const agentEntries = await readdir(agentsDir, { withFileTypes: true }).catch(() => []);
+  let scannedCount = 0;
+  let eligibleCount = 0;
+  let slimmedCount = 0;
+  let skippedCount = 0;
+  let originalBytes = 0;
+  let slimmedBytes = 0;
+  let reclaimedBytes = 0;
+  let budgetExhausted = false;
+  let nextEligibleAtMs: number | undefined;
+
+  for (const agentEntry of agentEntries) {
+    signal?.throwIfAborted();
+    if (agentEntry.isSymbolicLink() || !agentEntry.isDirectory()) continue;
+    const agentId = agentEntry.name;
+    const agentDir = join(agentsDir, agentId);
+    const primaryPath = join(agentDir, REPLAY_CHECKPOINT_SUBSCOPE, REPLAY_CHECKPOINT_PRIMARY_KEY);
+    const primaryInfo = await lstat(primaryPath).catch(() => undefined);
+    if (primaryInfo === undefined || primaryInfo.isSymbolicLink() || !primaryInfo.isFile()) continue;
+    scannedCount += 1;
+
+    const agentMeta = agentsMeta[agentId];
+    const isMain = agentId === 'main' || agentMeta?.type === 'main';
+    const hasChildren = delegators.has(agentId);
+    const hasTerminalOutcome =
+      typeof agentMeta?.status === 'string' &&
+      TERMINAL_AGENT_STATUSES.has(agentMeta.status) &&
+      typeof agentMeta?.taskId === 'string' &&
+      agentMeta.taskId.length > 0;
+    if (isMain || hasChildren || !hasTerminalOutcome) {
+      skippedCount += 1;
+      continue;
+    }
+
+    const wireInfo = await lstat(join(agentDir, 'wire.jsonl')).catch(() => undefined);
+    if (wireInfo !== undefined && wireInfo.isSymbolicLink()) {
+      skippedCount += 1;
+      continue;
+    }
+    const latestMtime = Math.max(primaryInfo.mtimeMs, wireInfo?.mtimeMs ?? 0);
+    if (latestMtime > cutoffMs) {
+      const eligibleAt = latestMtime + minAgeMs;
+      nextEligibleAtMs = nextEligibleAtMs === undefined ? eligibleAt : Math.min(nextEligibleAtMs, eligibleAt);
+      skippedCount += 1;
+      continue;
+    }
+
+    if (
+      (options.maxCheckpoints !== undefined && slimmedCount >= options.maxCheckpoints) ||
+      (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs)
+    ) {
+      budgetExhausted = true;
+      break;
+    }
+    if (slimmedCount > 0) {
+      await yieldToEventLoop(undefined, { signal });
+    }
+    eligibleCount += 1;
+    originalBytes += primaryInfo.size;
+    const res = await slimColdReplayCheckpoint(agentDir, LIGHTWEIGHT_STATE_NAMES, REPLAY_ABI_VERSION, signal);
+    if (res.status === 'slimmed') {
+      slimmedCount += 1;
+      slimmedBytes += res.projectionBytes + res.archiveBytes;
+      reclaimedBytes += res.reclaimedBytes;
+    } else {
+      skippedCount += 1;
+    }
+  }
+
+  return {
+    scannedCount,
+    eligibleCount,
+    slimmedCount,
+    skippedCount,
+    originalBytes,
+    slimmedBytes,
+    reclaimedBytes,
+    budgetExhausted,
+    blockedByExecutionControl: false,
+    nextEligibleAtMs,
+  };
+}
+
+function normalizePathForCompare(targetPath: string): string {
+  const normalized = resolve(targetPath).replaceAll('\\', '/').replace(/\/+$/u, '');
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
 function isInsideHome(homeDir: string, targetPath: string): boolean {
-  const normHome = resolve(homeDir).replaceAll('\\', '/').replace(/\/+$/u, '');
-  const normTarget = resolve(targetPath).replaceAll('\\', '/');
-  const lhs = process.platform === 'win32' ? normHome.toLowerCase() : normHome;
-  const rhs = process.platform === 'win32' ? normTarget.toLowerCase() : normTarget;
+  const lhs = normalizePathForCompare(homeDir);
+  const rhs = normalizePathForCompare(targetPath);
   return rhs === lhs || rhs.startsWith(`${lhs}/`);
+}
+
+function isValidQuarantineRunId(runId: unknown): boolean {
+  return (
+    typeof runId === 'string' &&
+    runId.length > 0 &&
+    runId.length <= 128 &&
+    QUARANTINE_RUN_ID_PATTERN.test(runId) &&
+    !runId.includes('..')
+  );
+}
+
+async function hasSymlinkSegmentBetween(baseDir: string, targetPath: string): Promise<boolean> {
+  const resolvedBase = resolve(baseDir);
+  const resolvedTarget = resolve(targetPath);
+  if (!isInsideHome(resolvedBase, resolvedTarget)) return true;
+  const rel = relative(resolvedBase, resolvedTarget).replaceAll('\\', '/');
+  if (rel.length === 0) return false;
+  const segments = rel.split('/').filter((segment) => segment.length > 0);
+  let current = resolvedBase;
+  for (const segment of segments) {
+    current = join(current, segment);
+    try {
+      const info = await lstat(current);
+      if (info.isSymbolicLink()) return true;
+    } catch (error) {
+      if (isEnoentError(error)) return false;
+      return true;
+    }
+  }
+  return false;
+}
+
+async function removeEmptyParentDirsUpTo(startDir: string, stopDir: string): Promise<void> {
+  const stopKey = normalizePathForCompare(stopDir);
+  let current = resolve(startDir);
+  for (;;) {
+    if (!isInsideHome(stopDir, current)) break;
+    try {
+      await rmdir(current);
+    } catch {
+      break;
+    }
+    if (normalizePathForCompare(current) === stopKey) break;
+    const parent = dirname(current);
+    if (normalizePathForCompare(parent) === normalizePathForCompare(current)) break;
+    current = parent;
+  }
+}
+
+type QuarantineEntryValidation =
+  | {
+      readonly ok: true;
+      readonly allowlisted: RetiredStorageAllowlistEntry;
+      readonly expectedTargetPath: string;
+      readonly expectedRunRoot: string;
+      readonly expectedQuarantinePath: string;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: 'invalid_run_id' | 'not_allowlisted' | 'quarantine_path_mismatch' | 'symlink_refused';
+    };
+
+async function resolveAllowlistedQuarantineEntry(
+  homeDir: string,
+  runId: string,
+  entry: Pick<QuarantineManifestItem, 'relativePath' | 'quarantinePath'>,
+): Promise<QuarantineEntryValidation> {
+  if (!isValidQuarantineRunId(runId)) {
+    return { ok: false, reason: 'invalid_run_id' };
+  }
+  const allowlisted = RETIRED_ALLOWLIST_BY_REL.get(entry.relativePath);
+  if (allowlisted === undefined) {
+    return { ok: false, reason: 'not_allowlisted' };
+  }
+  const expectedTargetPath = resolve(homeDir, allowlisted.relativePath);
+  const expectedRunRoot = resolve(homeDir, 'cache', '.quarantine-retired', runId);
+  const expectedQuarantinePath = resolve(expectedRunRoot, allowlisted.relativePath);
+  if (
+    typeof entry.quarantinePath !== 'string' ||
+    normalizePathForCompare(entry.quarantinePath) !== normalizePathForCompare(expectedQuarantinePath)
+  ) {
+    return { ok: false, reason: 'quarantine_path_mismatch' };
+  }
+  if (
+    (await hasSymlinkSegmentBetween(homeDir, expectedQuarantinePath)) ||
+    (await hasSymlinkSegmentBetween(homeDir, expectedTargetPath))
+  ) {
+    return { ok: false, reason: 'symlink_refused' };
+  }
+  return {
+    ok: true,
+    allowlisted,
+    expectedTargetPath,
+    expectedRunRoot,
+    expectedQuarantinePath,
+  };
 }
 
 /** Standalone storage inspection, safe blob deduplication, retired index quarantine, and cold leaf checkpoint slimming service. */
@@ -1045,16 +1348,24 @@ export class StorageGovernanceService {
       return this.purgeExpiredQuarantine(options.apply === true, effectiveDays, signal);
     }
     const apply = options.apply === true;
-    const runId = apply ? `retired-${Date.now()}-${randomUUID().slice(0, 8)}` : undefined;
     const items: CleanRetiredItemResult[] = [];
-    const manifestItems: QuarantineManifest['items'][number][] = [];
+    const plannedCandidates: Array<{
+      readonly entry: RetiredStorageAllowlistEntry;
+      readonly targetPath: string;
+      readonly bytes: number;
+      readonly files: number;
+    }> = [];
     let quarantinedBytes = 0;
 
     for (const entry of RETIRED_STORAGE_ALLOWLIST) {
       signal?.throwIfAborted();
-      const targetPath = join(this.homeDir, entry.relativePath);
+      const targetPath = resolve(this.homeDir, entry.relativePath);
       if (!isInsideHome(this.homeDir, targetPath)) {
         items.push({ relativePath: entry.relativePath, bytes: 0, files: 0, status: 'skipped', reason: 'outside_home' });
+        continue;
+      }
+      if (await hasSymlinkSegmentBetween(this.homeDir, targetPath)) {
+        items.push({ relativePath: entry.relativePath, bytes: 0, files: 0, status: 'skipped', reason: 'symlink_refused' });
         continue;
       }
       const rootInfo = await lstat(targetPath).catch(() => undefined);
@@ -1092,39 +1403,77 @@ export class StorageGovernanceService {
         items.push({ relativePath: entry.relativePath, bytes, files, status: 'planned' });
         continue;
       }
-      const quarantinePath = join(this.homeDir, 'cache', '.quarantine-retired', runId!, entry.relativePath);
-      await mkdir(dirname(quarantinePath), { recursive: true });
-      await rename(targetPath, quarantinePath);
-      quarantinedBytes += bytes;
-      manifestItems.push({
-        relativePath: entry.relativePath,
-        quarantinePath,
-        bytes,
-        files,
-        successorRelativePath: entry.successorRelativePath,
-      });
-      items.push({
-        relativePath: entry.relativePath,
-        bytes,
-        files,
-        status: 'quarantined',
-        quarantinePath,
-      });
+      plannedCandidates.push({ entry, targetPath, bytes, files });
     }
 
+    const runId = apply ? `retired-${Date.now()}-${randomUUID().slice(0, 8)}` : undefined;
     let rollbackManifestPath: string | undefined;
-    if (apply && runId !== undefined && manifestItems.length > 0) {
+    if (apply && runId !== undefined && plannedCandidates.length > 0) {
+      const createdAt = Date.now();
+      const runRoot = resolve(this.homeDir, 'cache', '.quarantine-retired', runId);
+      const manifestItems: QuarantineManifestItem[] = plannedCandidates.map((candidate) => ({
+        relativePath: candidate.entry.relativePath,
+        quarantinePath: resolve(runRoot, candidate.entry.relativePath),
+        bytes: candidate.bytes,
+        files: candidate.files,
+        successorRelativePath: candidate.entry.successorRelativePath,
+        state: 'planned',
+      }));
       rollbackManifestPath = join(this.homeDir, 'store', 'storage-governance', 'quarantine', `${runId}.json`);
       await mkdir(dirname(rollbackManifestPath), { recursive: true });
-      const manifest: QuarantineManifest = {
-        schemaVersion: 1,
-        runId,
-        homeDir: this.homeDir,
-        createdAt: Date.now(),
-        retentionDays: QUARANTINE_RETENTION_DAYS,
-        items: manifestItems,
+      const writeManifest = async (status: 'in_progress' | 'committed', currentItems: readonly QuarantineManifestItem[]) => {
+        const manifest: QuarantineManifest = {
+          schemaVersion: 1,
+          runId,
+          homeDir: this.homeDir,
+          createdAt,
+          retentionDays: QUARANTINE_RETENTION_DAYS,
+          status,
+          items: currentItems,
+        };
+        await writeFileAtomicDurable(rollbackManifestPath!, JSON.stringify(manifest, null, 2));
       };
-      await writeFileAtomicDurable(rollbackManifestPath, JSON.stringify(manifest, null, 2));
+      await writeManifest('in_progress', manifestItems);
+
+      const committedItems: QuarantineManifestItem[] = [];
+      for (let i = 0; i < plannedCandidates.length; i += 1) {
+        signal?.throwIfAborted();
+        const candidate = plannedCandidates[i]!;
+        const manifestEntry = manifestItems[i]!;
+        if (await hasSymlinkSegmentBetween(this.homeDir, manifestEntry.quarantinePath)) {
+          items.push({
+            relativePath: candidate.entry.relativePath,
+            bytes: candidate.bytes,
+            files: candidate.files,
+            status: 'skipped',
+            reason: 'symlink_refused',
+          });
+          continue;
+        }
+        await mkdir(dirname(manifestEntry.quarantinePath), { recursive: true });
+        await rename(candidate.targetPath, manifestEntry.quarantinePath);
+        await syncDir(dirname(manifestEntry.quarantinePath)).catch(() => undefined);
+        await syncDir(dirname(candidate.targetPath)).catch(() => undefined);
+        const movedEntry: QuarantineManifestItem = { ...manifestEntry, state: 'quarantined' };
+        manifestItems[i] = movedEntry;
+        committedItems.push(movedEntry);
+        quarantinedBytes += candidate.bytes;
+        items.push({
+          relativePath: candidate.entry.relativePath,
+          bytes: candidate.bytes,
+          files: candidate.files,
+          status: 'quarantined',
+          quarantinePath: manifestEntry.quarantinePath,
+        });
+        await writeManifest('in_progress', manifestItems);
+      }
+
+      if (committedItems.length > 0) {
+        await writeManifest('committed', committedItems);
+      } else {
+        await unlink(rollbackManifestPath).catch(() => undefined);
+        rollbackManifestPath = undefined;
+      }
     }
 
     return {
@@ -1173,30 +1522,7 @@ export class StorageGovernanceService {
           const sessionScope = `sessions/${wsEntry.name}/${sessionEntry.name}`;
           const executionBlocked = await isExecutionControlBlocking(sessionDir);
           const metadata = await readSessionMetadata(sessionDir);
-          const isExplicitPublic =
-            metadata !== undefined &&
-            typeof metadata.id === 'string' &&
-            metadata.id.length > 0 &&
-            metadata.private === false;
-          const collectDelegators = (agents: NonNullable<SessionMetadataShape['agents']>): Set<string> => {
-            const set = new Set<string>();
-            for (const entry of Object.values(agents)) {
-              if (typeof entry?.parentAgentId === 'string' && entry.parentAgentId.length > 0) {
-                set.add(entry.parentAgentId);
-              }
-              if (typeof entry?.delegator === 'string' && entry.delegator.length > 0) {
-                set.add(entry.delegator);
-              } else if (
-                entry?.delegator !== null &&
-                typeof entry?.delegator === 'object' &&
-                (entry.delegator as { readonly kind?: unknown }).kind === 'agent' &&
-                typeof (entry.delegator as { readonly agentId?: unknown }).agentId === 'string'
-              ) {
-                set.add((entry.delegator as { readonly agentId: string }).agentId);
-              }
-            }
-            return set;
-          };
+          const isExplicitPublic = isExplicitPublicNonEphemeral(metadata);
           const agentsMeta = metadata?.agents ?? {};
           const delegatorIds = collectDelegators(agentsMeta);
           const agentsDir = join(sessionDir, 'agents');
@@ -1233,12 +1559,7 @@ export class StorageGovernanceService {
               }
               try {
                 const lockedMeta = await readSessionMetadata(sessionDir);
-                const lockedPublic =
-                  lockedMeta !== undefined &&
-                  typeof lockedMeta.id === 'string' &&
-                  lockedMeta.id.length > 0 &&
-                  lockedMeta.private === false;
-                if (!lockedPublic) {
+                if (!isExplicitPublicNonEphemeral(lockedMeta)) {
                   skippedCount += 1;
                   continue;
                 }
@@ -1290,11 +1611,7 @@ export class StorageGovernanceService {
             try {
               const lockedBlocked = await isExecutionControlBlocking(sessionDir);
               const lockedMeta = await readSessionMetadata(sessionDir);
-              const lockedPublic =
-                lockedMeta !== undefined &&
-                typeof lockedMeta.id === 'string' &&
-                lockedMeta.id.length > 0 &&
-                lockedMeta.private === false;
+              const lockedPublic = isExplicitPublicNonEphemeral(lockedMeta);
               const lockedAgents = lockedMeta?.agents ?? {};
               const lockedDelegators = collectDelegators(lockedAgents);
               const lockedAgentMeta = lockedAgents[agentId];
@@ -1360,34 +1677,76 @@ export class StorageGovernanceService {
     apply: boolean,
     signal?: AbortSignal,
   ): Promise<StorageCleanRetiredReport> {
-    const manifestPath = join(this.homeDir, 'store', 'storage-governance', 'quarantine', `${runId}.json`);
+    if (!isValidQuarantineRunId(runId)) {
+      throw new Error(`Invalid quarantine run id: ${runId}`);
+    }
+    const manifestPath = resolve(this.homeDir, 'store', 'storage-governance', 'quarantine', `${runId}.json`);
+    if (await hasSymlinkSegmentBetween(this.homeDir, manifestPath)) {
+      throw new Error(`Refusing to read quarantine manifest across symbolic link: ${manifestPath}`);
+    }
     const raw = await readFile(manifestPath, 'utf8');
     const manifest = JSON.parse(raw) as QuarantineManifest;
+    if (manifest.runId !== runId || !Array.isArray(manifest.items)) {
+      throw new Error(`Quarantine manifest mismatch for run id: ${runId}`);
+    }
     const items: CleanRetiredItemResult[] = [];
     let restoredBytes = 0;
     for (const entry of manifest.items) {
       signal?.throwIfAborted();
-      const targetPath = join(this.homeDir, entry.relativePath);
-      if (!isInsideHome(this.homeDir, targetPath) || !isInsideHome(this.homeDir, entry.quarantinePath)) {
-        items.push({ relativePath: entry.relativePath, bytes: entry.bytes, files: entry.files, status: 'skipped', reason: 'outside_home' });
+      const validated = await resolveAllowlistedQuarantineEntry(this.homeDir, runId, entry);
+      if (!validated.ok) {
+        items.push({
+          relativePath: entry.relativePath,
+          bytes: entry.bytes,
+          files: entry.files,
+          status: 'skipped',
+          quarantinePath: entry.quarantinePath,
+          reason: validated.reason,
+        });
         continue;
       }
-      const existingTarget = await lstat(targetPath).catch(() => undefined);
+      const existingTarget = await lstat(validated.expectedTargetPath).catch(() => undefined);
       if (existingTarget !== undefined) {
-        items.push({ relativePath: entry.relativePath, bytes: entry.bytes, files: entry.files, status: 'skipped', reason: 'target_already_exists' });
+        items.push({
+          relativePath: entry.relativePath,
+          bytes: entry.bytes,
+          files: entry.files,
+          status: 'skipped',
+          quarantinePath: validated.expectedQuarantinePath,
+          reason: existingTarget.isSymbolicLink() ? 'symlink_refused' : 'target_already_exists',
+        });
         continue;
       }
-      const existingQuarantine = await lstat(entry.quarantinePath).catch(() => undefined);
+      const existingQuarantine = await lstat(validated.expectedQuarantinePath).catch(() => undefined);
       if (existingQuarantine === undefined) {
         items.push({ relativePath: entry.relativePath, bytes: entry.bytes, files: entry.files, status: 'absent' });
         continue;
       }
-      if (!apply) {
-        items.push({ relativePath: entry.relativePath, bytes: entry.bytes, files: entry.files, status: 'planned', quarantinePath: entry.quarantinePath });
+      if (existingQuarantine.isSymbolicLink()) {
+        items.push({
+          relativePath: entry.relativePath,
+          bytes: entry.bytes,
+          files: entry.files,
+          status: 'skipped',
+          quarantinePath: validated.expectedQuarantinePath,
+          reason: 'symlink_refused',
+        });
         continue;
       }
-      await mkdir(dirname(targetPath), { recursive: true });
-      await rename(entry.quarantinePath, targetPath);
+      if (!apply) {
+        items.push({
+          relativePath: entry.relativePath,
+          bytes: entry.bytes,
+          files: entry.files,
+          status: 'planned',
+          quarantinePath: validated.expectedQuarantinePath,
+        });
+        continue;
+      }
+      await mkdir(dirname(validated.expectedTargetPath), { recursive: true });
+      await rename(validated.expectedQuarantinePath, validated.expectedTargetPath);
+      await syncDir(dirname(validated.expectedTargetPath)).catch(() => undefined);
+      await removeEmptyParentDirsUpTo(dirname(validated.expectedQuarantinePath), validated.expectedRunRoot);
       restoredBytes += entry.bytes;
       items.push({ relativePath: entry.relativePath, bytes: entry.bytes, files: entry.files, status: 'restored' });
     }
@@ -1409,20 +1768,29 @@ export class StorageGovernanceService {
     minAgeDays: number,
     signal?: AbortSignal,
   ): Promise<StorageCleanRetiredReport> {
-    const manifestsDir = join(this.homeDir, 'store', 'storage-governance', 'quarantine');
+    const manifestsDir = resolve(this.homeDir, 'store', 'storage-governance', 'quarantine');
     const names = await readdir(manifestsDir).catch(() => []);
     const cutoff = Date.now() - Math.max(QUARANTINE_RETENTION_DAYS, minAgeDays) * 86_400_000;
     const items: CleanRetiredItemResult[] = [];
     let freedBytes = 0;
     for (const name of names) {
       if (!name.endsWith('.json')) continue;
-      const manifestPath = join(manifestsDir, name);
+      const manifestPath = resolve(manifestsDir, name);
+      if (await hasSymlinkSegmentBetween(this.homeDir, manifestPath)) continue;
       const raw = await readFile(manifestPath, 'utf8').catch(() => undefined);
       if (raw === undefined) continue;
       let manifest: QuarantineManifest;
       try {
         manifest = JSON.parse(raw) as QuarantineManifest;
       } catch {
+        continue;
+      }
+      if (
+        !isValidQuarantineRunId(manifest.runId) ||
+        name !== `${manifest.runId}.json` ||
+        typeof manifest.createdAt !== 'number' ||
+        !Array.isArray(manifest.items)
+      ) {
         continue;
       }
       if (manifest.createdAt > cutoff) {
@@ -1438,11 +1806,11 @@ export class StorageGovernanceService {
         }
         continue;
       }
-      const remainingEntries: QuarantineManifest['items'][number][] = [];
+      const remainingEntries: QuarantineManifestItem[] = [];
       for (const entry of manifest.items) {
         signal?.throwIfAborted();
-        const successor = await checkSqliteSuccessorReady(this.homeDir, entry.successorRelativePath);
-        if (!successor.ready) {
+        const validated = await resolveAllowlistedQuarantineEntry(this.homeDir, manifest.runId, entry);
+        if (!validated.ok) {
           remainingEntries.push(entry);
           items.push({
             relativePath: entry.relativePath,
@@ -1450,7 +1818,43 @@ export class StorageGovernanceService {
             files: entry.files,
             status: 'skipped',
             quarantinePath: entry.quarantinePath,
+            reason: validated.reason,
+          });
+          continue;
+        }
+        const successor = await checkSqliteSuccessorReady(this.homeDir, validated.allowlisted.successorRelativePath);
+        if (!successor.ready) {
+          remainingEntries.push(entry);
+          items.push({
+            relativePath: entry.relativePath,
+            bytes: entry.bytes,
+            files: entry.files,
+            status: 'skipped',
+            quarantinePath: validated.expectedQuarantinePath,
             reason: successor.reason ?? 'successor_not_ready',
+          });
+          continue;
+        }
+        const existingQuarantine = await lstat(validated.expectedQuarantinePath).catch(() => undefined);
+        if (existingQuarantine === undefined) {
+          items.push({
+            relativePath: entry.relativePath,
+            bytes: entry.bytes,
+            files: entry.files,
+            status: 'absent',
+            quarantinePath: validated.expectedQuarantinePath,
+          });
+          continue;
+        }
+        if (existingQuarantine.isSymbolicLink()) {
+          remainingEntries.push(entry);
+          items.push({
+            relativePath: entry.relativePath,
+            bytes: entry.bytes,
+            files: entry.files,
+            status: 'skipped',
+            quarantinePath: validated.expectedQuarantinePath,
+            reason: 'symlink_refused',
           });
           continue;
         }
@@ -1461,27 +1865,27 @@ export class StorageGovernanceService {
             bytes: entry.bytes,
             files: entry.files,
             status: 'planned',
-            quarantinePath: entry.quarantinePath,
+            quarantinePath: validated.expectedQuarantinePath,
           });
           continue;
         }
-        if (!isInsideHome(this.homeDir, entry.quarantinePath)) {
-          remainingEntries.push(entry);
-          continue;
-        }
-        await rm(entry.quarantinePath, { recursive: true, force: true });
+        await rm(validated.expectedQuarantinePath, { recursive: true, force: true });
+        await removeEmptyParentDirsUpTo(dirname(validated.expectedQuarantinePath), validated.expectedRunRoot);
         freedBytes += entry.bytes;
         items.push({
           relativePath: entry.relativePath,
           bytes: entry.bytes,
           files: entry.files,
           status: 'purged',
-          quarantinePath: entry.quarantinePath,
+          quarantinePath: validated.expectedQuarantinePath,
         });
       }
       if (apply) {
         if (remainingEntries.length === 0) {
-          await rm(join(this.homeDir, 'cache', '.quarantine-retired', manifest.runId), { recursive: true, force: true }).catch(() => undefined);
+          const runRoot = resolve(this.homeDir, 'cache', '.quarantine-retired', manifest.runId);
+          if (!(await hasSymlinkSegmentBetween(this.homeDir, runRoot))) {
+            await removeEmptyParentDirsUpTo(runRoot, runRoot);
+          }
           await unlink(manifestPath).catch(() => undefined);
         } else {
           await writeFileAtomicDurable(

@@ -6,21 +6,37 @@ import {
   IAgentProfileService,
   IAgentTokenCountingService,
   IAgentUsageService,
+  IBootstrapService,
+  IFileSystemStorageService,
   ISessionContext,
   ILogService,
   ISessionActivityView,
   ISessionDeliveryService,
   ISessionManager,
   ISessionMetadata,
+  InMemoryStorageService,
   summarizeUsageFacts,
   type SessionUsageSummary,
   type Scope,
 } from '@kiki/agent-core-v2';
+import {
+  COLD_CHECKPOINT_ARCHIVE_GZ_KEY,
+  COLD_CHECKPOINT_ARCHIVE_ZST_KEY,
+  COLD_CHECKPOINT_PROJECTION_KEY,
+  REPLAY_CHECKPOINT_PRIMARY_KEY,
+  REPLAY_CHECKPOINT_SUBSCOPE,
+} from '@kiki/agent-core-v2/session/replayCheckpointArchive';
 
 import { IModelPricingService } from '../src/pricing/modelPricingService';
 import { updateSessionProfile } from '../src/routes/sessionProfile';
 import { PROMOTED_FROM_KEY } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetadata';
-import { resolveSessionFacts, toWireSession, type SessionFacts, type SessionWireFields } from '../src/routes/sessions';
+import {
+  coldSessionArtifactStats,
+  resolveSessionFacts,
+  toWireSession,
+  type SessionFacts,
+  type SessionWireFields,
+} from '../src/routes/sessions';
 
 const fields: SessionWireFields = {
   id: 's1',
@@ -343,5 +359,66 @@ describe('toWireSession harness snapshot', () => {
 
   it('keeps old sessions without a handshake compatible', () => {
     expect(toWireSession(fields, '/tmp/ws', coldFacts).negotiated).toBeUndefined();
+  });
+});
+
+describe('coldSessionArtifactStats archive-aware checkpoint recognition', () => {
+  it('recognizes primary, slimmed cold-projection, and compressed archive checkpoints and invalidates revisions on change', async () => {
+    const storage = new InMemoryStorageService();
+    const bootstrap = { scope: (domain: string) => domain };
+    const services = new Map<unknown, unknown>([
+      [IFileSystemStorageService, storage],
+      [IBootstrapService, bootstrap],
+    ]);
+    const core = {
+      accessor: {
+        get: (id: unknown) => {
+          if (!services.has(id)) throw new Error('missing service');
+          return services.get(id);
+        },
+      },
+    } as unknown as Scope;
+
+    const sessionScope = 'sessions/w1/s1';
+    const mainScope = `${sessionScope}/agents/main`;
+    const ckptScope = `${mainScope}/${REPLAY_CHECKPOINT_SUBSCOPE}`;
+    await storage.write(sessionScope, 'state.json', Buffer.from('{"id":"s1"}'));
+    await storage.write(mainScope, 'wire.jsonl', Buffer.from('{"type":"metadata"}\n'));
+
+    const absent = await coldSessionArtifactStats(core, 'w1', 's1');
+    expect(absent).toBeDefined();
+    expect(absent!.wireRevision.endsWith('#-')).toBe(true);
+
+    await storage.write(ckptScope, REPLAY_CHECKPOINT_PRIMARY_KEY, Buffer.from('{"format":1,"wire":{"size":20}}'));
+    const primary = await coldSessionArtifactStats(core, 'w1', 's1');
+    expect(primary!.wireRevision).toContain(`#${REPLAY_CHECKPOINT_PRIMARY_KEY}:`);
+    expect(primary!.wireRevision).not.toBe(absent!.wireRevision);
+
+    await storage.delete(ckptScope, REPLAY_CHECKPOINT_PRIMARY_KEY);
+    await storage.write(ckptScope, COLD_CHECKPOINT_PROJECTION_KEY, Buffer.from('{"format":1,"kind":"cold-projection"}'));
+    const projected = await coldSessionArtifactStats(core, 'w1', 's1');
+    expect(projected!.wireRevision).toContain(`#${COLD_CHECKPOINT_PROJECTION_KEY}:`);
+    expect(projected!.wireRevision).not.toBe(absent!.wireRevision);
+    expect(projected!.wireRevision).not.toBe(primary!.wireRevision);
+
+    await storage.write(
+      ckptScope,
+      COLD_CHECKPOINT_PROJECTION_KEY,
+      Buffer.from('{"format":1,"kind":"cold-projection","updated":true}'),
+    );
+    const projectedUpdated = await coldSessionArtifactStats(core, 'w1', 's1');
+    expect(projectedUpdated!.wireRevision).not.toBe(projected!.wireRevision);
+
+    await storage.delete(ckptScope, COLD_CHECKPOINT_PROJECTION_KEY);
+    await storage.write(ckptScope, COLD_CHECKPOINT_ARCHIVE_ZST_KEY, Buffer.from('zstd-archive-bytes'));
+    const zstOnly = await coldSessionArtifactStats(core, 'w1', 's1');
+    expect(zstOnly!.wireRevision).toContain(`#${COLD_CHECKPOINT_ARCHIVE_ZST_KEY}:`);
+    expect(zstOnly!.wireRevision).not.toBe(absent!.wireRevision);
+
+    await storage.delete(ckptScope, COLD_CHECKPOINT_ARCHIVE_ZST_KEY);
+    await storage.write(ckptScope, COLD_CHECKPOINT_ARCHIVE_GZ_KEY, Buffer.from('gzip-archive-bytes'));
+    const gzOnly = await coldSessionArtifactStats(core, 'w1', 's1');
+    expect(gzOnly!.wireRevision).toContain(`#${COLD_CHECKPOINT_ARCHIVE_GZ_KEY}:`);
+    expect(gzOnly!.wireRevision).not.toBe(absent!.wireRevision);
   });
 });

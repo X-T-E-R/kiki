@@ -328,6 +328,10 @@ builtin_product_skills = true
 #     reclaim_sparse <- KIKI_COLD_COMPACTION_RECLAIM_SPARSE (custom parse)
 #     zstd_level <- KIKI_COLD_COMPACTION_ZSTD_LEVEL (custom parse)
 #     segment_bytes <- KIKI_COLD_COMPACTION_SEGMENT_BYTES (custom parse)
+#     slim_checkpoints <- KIKI_COLD_COMPACTION_SLIM_CHECKPOINTS (custom parse)
+#     slim_checkpoint_min_age_days <- KIKI_COLD_COMPACTION_SLIM_CHECKPOINT_MIN_AGE_DAYS (custom parse)
+#     max_slim_checkpoints_per_sweep <- KIKI_COLD_COMPACTION_MAX_SLIM_CHECKPOINTS_PER_SWEEP (custom parse)
+#     quarantine_retired_roots <- KIKI_COLD_COMPACTION_QUARANTINE_RETIRED_ROOTS (custom parse)
 # ##########################################################################
 
 [cold_compaction]
@@ -339,6 +343,10 @@ max_sessions_per_sweep = 1
 reclaim_sparse = true
 zstd_level = 3
 segment_bytes = 4194304
+slim_checkpoints = true
+slim_checkpoint_min_age_days = 7
+max_slim_checkpoints_per_sweep = 16
+quarantine_retired_roots = true
 
 # ##########################################################################
 # computerControl (config.toml: computer_control)

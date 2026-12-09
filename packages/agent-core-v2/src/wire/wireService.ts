@@ -22,6 +22,10 @@ import {
 import { coldManifestKey, logicalByteSize, readLogicalBytes } from '#/persistence/coldSegmentLog';
 import { readJsonLinesAsync } from '#/persistence/jsonLines';
 import { IFileSystemStorageService, StorageError, StorageErrors, type StorageReadRange } from '#/persistence/interface/storage';
+import {
+  REPLAY_CHECKPOINT_SUBSCOPE,
+  readReplayCheckpointPriorWireSize,
+} from '#/session/replayCheckpointArchive';
 
 import {
   IWireService,
@@ -68,6 +72,9 @@ import {
 const JOURNAL_HEAD_HASH_HEX_LENGTH = 32;
 const WIRE_DIGEST_BOUNDARY_BYTES = 4096;
 
+/** Recommended UTF-8 byte ceiling (including trailing LF) for a single encoded canonical wire record, matching the search-index skip limit. */
+export const CANONICAL_WIRE_RECORD_WARN_BYTES = 8 * 1024 * 1024;
+
 interface WireRewritePlan {
   readonly hasRecords: boolean;
   readonly prependMetadata: boolean;
@@ -80,6 +87,7 @@ export class WireService extends Service implements IWireService {
   declare readonly _serviceBrand: undefined;
 
   private readonly wireScope: string;
+  private readonly agentId: string;
   private persistQueue: Promise<void> | undefined;
   private pendingRepair:
     | { readonly plan: WireRewritePlan; readonly truncation: AppendLogTruncation }
@@ -141,6 +149,7 @@ export class WireService extends Service implements IWireService {
   ) {
     super();
     this.wireScope = scopeContext.scope();
+    this.agentId = scopeContext.agentId;
     this._register(this.log.acquire(this.wireScope, AGENT_WIRE_RECORD_KEY));
   }
 
@@ -257,19 +266,8 @@ export class WireService extends Service implements IWireService {
     }
   }
 
-  private async readCheckpointPriorSize(): Promise<number | undefined> {
-    try {
-      const bytes = await this.storage.read(`${this.wireScope}/replay-checkpoints`, 'engine-v1');
-      if (bytes === undefined || bytes.byteLength === 0) return undefined;
-      const parsed: unknown = JSON.parse(Buffer.from(bytes).toString('utf8'));
-      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
-      const wire = (parsed as { wire?: unknown }).wire;
-      if (wire === null || typeof wire !== 'object' || Array.isArray(wire)) return undefined;
-      const size = (wire as { size?: unknown }).size;
-      return typeof size === 'number' && Number.isFinite(size) && size > 0 ? size : undefined;
-    } catch {
-      return undefined;
-    }
+  private readCheckpointPriorSize(): Promise<number | undefined> {
+    return readReplayCheckpointPriorWireSize(this.storage, `${this.wireScope}/${REPLAY_CHECKPOINT_SUBSCOPE}`);
   }
 
   private async readSealedReceiptPriorSize(): Promise<number | undefined> {
@@ -1250,6 +1248,14 @@ export class WireService extends Service implements IWireService {
 
   private appendRecordLow(record: WireRecord): void {
     const encodedLine = wireTextEncoder.encode(`${JSON.stringify(record)}\n`);
+    if (encodedLine.byteLength > CANONICAL_WIRE_RECORD_WARN_BYTES) {
+      this.logger.warn('wire record exceeds recommended byte ceiling', {
+        type: record.type,
+        bytes: encodedLine.byteLength,
+        limitBytes: CANONICAL_WIRE_RECORD_WARN_BYTES,
+        agentId: this.agentId,
+      });
+    }
     const isOpen = this.transcriptEpoch?.state === 'open';
     const shouldHash = (isOpen && this.transcriptEpoch?.trusted && this.epochExpectedHash !== undefined) ||
       this.openingAppends !== undefined;

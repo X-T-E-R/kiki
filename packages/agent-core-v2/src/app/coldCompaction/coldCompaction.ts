@@ -11,6 +11,10 @@ export interface ColdCompactionStatus {
   readonly running: boolean;
   readonly sweepsCompleted: number;
   readonly sessionsCompacted: number;
+  readonly checkpointsSlimmed: number;
+  readonly checkpointBytesReclaimed: number;
+  readonly retiredRootsQuarantined: number;
+  readonly retiredBytesQuarantined: number;
   readonly physicalBytesReclaimed: number;
   readonly lastSweepAt?: number;
 }
