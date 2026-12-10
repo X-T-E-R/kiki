@@ -6,9 +6,11 @@ import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import type { StepContextReminderContribution } from '#/app/plugin/extensionSlots';
 import { IPluginExtensionPortRegistryReader } from '#/app/pluginExtensionPorts/pluginExtensionPortRegistry';
 import { IAgentContextInjectorService, type ContextInjectionContext } from '#/agent/contextInjector/contextInjector';
+import { ContextSpliced } from '#/agent/contextMemory/contextEvents';
 import { IAgentProfileService } from '#/agent/profile/profile';
 import { resolveAgentEffectiveTrustTier } from '#/agent/profile/trustTier';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
+import { IEventBus } from '#/app/event/eventBus';
 import { IModelService } from '#/kosong/model/model';
 import { IProviderService } from '#/kosong/provider/provider';
 import { isUntrustedTrustTier } from '#/kosong/provider/trustTier';
@@ -49,6 +51,7 @@ function disclosuresEqual(a: PluginPromptSectionsDisclosure, b: PluginPromptSect
 export class AgentExtensionPortService extends Service implements IAgentExtensionPortService {
   declare readonly _serviceBrand: undefined;
   private readonly reminders = new Map<string, { readonly contribution: StepContextReminderContribution; readonly registration: IDisposable }>();
+  private rearmPending = false;
 
   constructor(
     @IPluginExtensionPortRegistryReader private readonly extensions: IPluginExtensionPortRegistryReader,
@@ -59,9 +62,13 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
     @ISessionMetadata private readonly sessionMetadata: ISessionMetadata,
     @IModelService private readonly modelService: IModelService,
     @IProviderService private readonly providers: IProviderService,
+    @IEventBus eventBus: IEventBus,
     @ref(IAgentLifecycleService) private readonly agentLifecycle?: LiveRef<IAgentLifecycleService>,
   ) {
     super();
+    this._register(eventBus.subscribe(ContextSpliced, (splice) => {
+      if (splice.deleteCount > 0) this.rearmPending = true;
+    }));
     this._register(this.injector.register<PluginPromptSectionsDisclosure>(PLUGIN_PROMPT_SECTIONS_INJECTOR, (context) => this.reconcilePromptSections(context)));
     this.synchronizeReminders();
     this._register(this.extensions.onDidChange(() => this.synchronizeReminders()));
@@ -93,8 +100,9 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
       workspaceRoot: this.session.cwd,
       trustTier,
     };
+    const rearm = context.isCompactionRearm === true || this.rearmPending;
     const retained = context.lastDisclosure ?? {};
-    const previous = context.isCompactionRearm === true ? {} : retained;
+    const previous = rearm ? {} : retained;
     const next: PluginPromptSectionsDisclosure = {};
     const contributions = [...this.extensions.activePromptSections()].toSorted((a, b) =>
       compareSectionKeys(`${a.pluginId}/${a.sectionId}`, `${b.pluginId}/${b.sectionId}`));
@@ -112,6 +120,7 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
       if (body.length === 0) continue;
       next[key] = { body, hostTopology: contribution.hostTopology !== false };
     }
+    this.rearmPending = false;
     if (disclosuresEqual(previous, next) && disclosuresEqual(retained, next)) return undefined;
     const blocks: string[] = [];
     for (const key of Object.keys(next).toSorted(compareSectionKeys)) {

@@ -256,6 +256,29 @@ describe('plugin prompt sections durable injector', () => {
 
     await runWillBeginStepHooks(harness.loop, false);
     expect(injectedTexts(harness.contextMemory)).toHaveLength(2);
+
+    beta = 'beta v3';
+    await runWillBeginStepHooks(harness.loop, false);
+    const beforeTurnBoundaryCompact = harness.contextMemory.get();
+    harness.contextMemory.applyCompaction({
+      summary: 'second compacted summary',
+      compactedCount: beforeTurnBoundaryCompact.length - 1,
+      tokensBefore: 1_200,
+      appendedInjectionCount: 1,
+    });
+    expect(injectedTexts(harness.contextMemory)).toHaveLength(1);
+    expect(injectedTexts(harness.contextMemory)[0]).not.toContain('alpha baseline');
+
+    await runWillBeginStepHooks(harness.loop, true);
+    const afterTurnHeadRearm = injectedTexts(harness.contextMemory);
+    expect(afterTurnHeadRearm).toHaveLength(2);
+    expect(afterTurnHeadRearm[1]).toContain('<plugin_prompt_section plugin="kiki-alpha" section="status">');
+    expect(afterTurnHeadRearm[1]).toContain('alpha baseline');
+    expect(afterTurnHeadRearm[1]).toContain('<plugin_prompt_section plugin="kiki-beta" section="status">');
+    expect(afterTurnHeadRearm[1]).toContain('beta v3');
+
+    await runWillBeginStepHooks(harness.loop, false);
+    expect(injectedTexts(harness.contextMemory)).toHaveLength(2);
   });
 });
 
