@@ -88,6 +88,7 @@ export class SessionMetadata extends Service implements ISessionMetadata {
   private updateQueue: Promise<void> = Promise.resolve();
   private readonly pendingWrites = new Set<Promise<void>>();
   private agentBatch: AgentUpdateBatch | undefined;
+  private pendingRunUpdate: { readonly patch: SessionMetadataWrite; readonly done: Promise<void> } | undefined;
   private createdDocument = false;
   private usageDirty = false;
   private usageTimer: ReturnType<typeof setTimeout> | undefined;
@@ -188,18 +189,16 @@ export class SessionMetadata extends Service implements ISessionMetadata {
   }
 
   private async flushUsageNow(): Promise<void> {
-    if (!this.disposed && this.usageDirty) {
+    await this.enqueueUpdate(async () => {
+      if (this.disposed || !this.usageDirty) return;
       this.usageDirty = false;
       const changed = [...this.deferredChanges];
       this.deferredChanges.clear();
       try {
-        await this.enqueueUpdate(async () => {
-          if (this.disposed) return;
-          const encoded = await this.persist();
-          if (this.disposed) return;
-          this.mirrorToReadModel(encoded);
-          this._onDidChangeMetadata.fire({ changed });
-        });
+        const encoded = await this.persist();
+        if (this.disposed) return;
+        this.mirrorToReadModel(encoded);
+        this._onDidChangeMetadata.fire({ changed });
       } catch (error) {
         this.usageDirty = true;
         for (const key of changed) this.deferredChanges.add(key);
@@ -209,7 +208,7 @@ export class SessionMetadata extends Service implements ISessionMetadata {
         });
         throw error;
       }
-    }
+    });
   }
 
   constructor(
@@ -232,8 +231,9 @@ export class SessionMetadata extends Service implements ISessionMetadata {
     metadataInstances.add(this);
     this.states.contributeState(sessionMetadataDataKey);
     this.scope = ctx.metaScope;
-    this.outcomes = new AgentOutcomeDocuments(store, this.scope, (agentId, error) => {
-      this.log.warn('agent outcome sidecar write failed; retaining the complete inline receipt', {
+    this.outcomes = new AgentOutcomeDocuments(store, this.scope, (agentId, error, operation) => {
+      this.log.warn(operation === 'write' ? 'agent outcome sidecar write failed; retaining the complete inline receipt'
+        : 'agent outcome sidecar read failed; retaining the saved inline preview', {
         sessionId: this.ctx.sessionId, agentId, error: error instanceof Error ? error.message : String(error),
       });
     });
@@ -373,6 +373,20 @@ export class SessionMetadata extends Service implements ISessionMetadata {
         this.deferChanges(Object.keys(patch) as (keyof SessionMeta)[]);
       });
       return this.trackWrite(work);
+    }
+    if (opts?.touchUpdatedAt === false && ('activeRunBootId' in patch || 'activeRunAgentIds' in patch) &&
+      Object.keys(patch).every((key) => key === 'activeRunBootId' || key === 'activeRunAgentIds')) {
+      if (this.pendingRunUpdate !== undefined) {
+        Object.assign(this.pendingRunUpdate.patch, patch);
+        return this.pendingRunUpdate.done;
+      }
+      const merged = { ...patch };
+      const done = this.enqueueUpdate(async () => {
+        if (this.pendingRunUpdate?.patch === merged) this.pendingRunUpdate = undefined;
+        await this.applyUpdate(merged, opts);
+      });
+      this.pendingRunUpdate = { patch: merged, done };
+      return done;
     }
     return this.enqueueUpdate(async () => {
       await this.applyUpdate(patch, opts);
@@ -566,9 +580,10 @@ export class SessionMetadata extends Service implements ISessionMetadata {
         release();
       } };
       this.agentBatch = batch;
-      batch.timer = setTimeout(batch.release, AGENT_UPDATE_WINDOW_MS);
+      batch.timer = setTimeout(release, AGENT_UPDATE_WINDOW_MS);
       const run = this.enqueueUpdate(async () => {
         await batch.ready;
+        batch.release();
         await this.ready;
         const previous = this.data.agents;
         const previousUpdatedAt = this.data.updatedAt;
@@ -605,6 +620,7 @@ export class SessionMetadata extends Service implements ISessionMetadata {
 
   async drain(): Promise<void> {
     if (this.disposed) return;
+    this.pendingRunUpdate = undefined;
     this.agentBatch?.release();
     await this.ready.catch(() => undefined);
     if (!this.initialized) {
@@ -627,6 +643,7 @@ export class SessionMetadata extends Service implements ISessionMetadata {
   }
 
   private enqueueUpdate<T>(work: () => Promise<T>, releaseBatch = true): Promise<T> {
+    this.pendingRunUpdate = undefined;
     if (releaseBatch) this.agentBatch?.release();
     const run = this.updateQueue.then(work, work);
     this.updateQueue = run.then(() => undefined, () => undefined);

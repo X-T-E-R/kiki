@@ -10,7 +10,9 @@ const TRIGRAM_REBUILD_BATCH_SIZE = 64;
 const TRIGRAM_PATCH_BATCH_SIZE = 256;
 const TRIGRAM_MAX_BATCH_BYTES = 16 << 20;
 const TRIGRAM_MAX_FILE_BYTES = 1 << 20;
-const TRIGRAM_FLUSH_DEBOUNCE_MS = 200;
+const TRIGRAM_FLUSH_WINDOW_MS = 2_000;
+const TRIGRAM_MAX_FILES = 20_000;
+const TRIGRAM_MAX_CORPUS_BYTES = 64 << 20;
 
 export function requiredGrepLiteral(pattern: string, literal: boolean): string | undefined {
   if (/[\n\r\0]/u.test(pattern)) return undefined;
@@ -43,20 +45,30 @@ export class WorkspaceTrigramIndex {
   private readonly controller = new AbortController();
   private epoch?: string;
   private revision = -1;
-  private count = 0;
   private generation = 0;
   private flushTimer?: ReturnType<typeof setTimeout>;
   private pending?: Promise<void>;
+  private maintenance?: Promise<void>;
+  private nextMaintenanceAt = 0;
   private latest?: WorkspacePathSnapshot;
   private rebuildRequested = false;
   private readonly updates = new Map<string, WorkspacePathEntry | undefined>();
   private readonly eligibleCache = new WeakMap<WorkspacePathSnapshot, ReadonlySet<string>>();
-  private readonly progressWaiters = new Set<() => void>();
+  private readonly budget = new WeakMap<WorkspacePathSnapshot, number>();
   error?: unknown;
 
   constructor(private readonly root: string, cacheDir: string, private readonly cpu: ICpuWorkerService) {
     const key = createHash('sha256').update(root).digest('hex');
     this.path = join(cacheDir, 'workspace-trigram-v1', `${key}.sqlite`);
+  }
+
+  maintain(): void {
+    if (this.maintenance || Date.now() < this.nextMaintenanceAt) return;
+    this.nextMaintenanceAt = Date.now() + 10 * 60_000;
+    this.maintenance = this.cpu.request<void>({ type: 'workspace.trigram.maintain', path: this.path },
+      { signal: this.controller.signal, priority: 'low' }).catch(error => {
+        if (!this.controller.signal.aborted) this.error = error;
+      }).finally(() => { this.maintenance = undefined; });
   }
 
   dirty(path: string): void {
@@ -65,7 +77,6 @@ export class WorkspaceTrigramIndex {
 
   invalidate(): void {
     this.revision = -1;
-    this.notifyProgress();
   }
 
   reset(): void {
@@ -73,36 +84,23 @@ export class WorkspaceTrigramIndex {
     this.generation += 1;
     this.revision = -1;
     this.epoch = undefined;
-    this.count = 0;
     this.latest = undefined;
     this.rebuildRequested = false;
     this.updates.clear();
     this.dirtyPaths.clear();
-    this.notifyProgress();
   }
 
   reconcile(
     snapshot: WorkspacePathSnapshot,
     patches: readonly (readonly [string, WorkspacePathEntry | undefined])[],
   ): void {
-    let fileCount = 0;
-    for (const entry of snapshot.entries) {
-      if (entry.kind === 'file' && !entry.sensitive) {
-        fileCount += 1;
-      }
-    }
-    if (fileCount < TRIGRAM_MIN_FILES) {
-      this.reset();
-      return;
-    }
-    this.latest = snapshot;
-    this.count = fileCount;
-    if (this.epoch === undefined || this.rebuildRequested) {
+    if (!this.admit(snapshot)) return;
+    if (this.latest === undefined || (this.epoch === undefined && this.pending === undefined)) {
       this.rebuild(snapshot);
       return;
     }
-    this.revision = snapshot.revision;
-    this.notifyProgress();
+    this.latest = snapshot;
+    if (this.epoch !== undefined) this.revision = snapshot.revision;
     if (patches.length === 0) {
       for (const path of this.dirtyPaths) if (!this.updates.has(path)) this.dirtyPaths.delete(path);
       this.scheduleFlushUpdates();
@@ -119,30 +117,44 @@ export class WorkspaceTrigramIndex {
     snapshot: WorkspacePathSnapshot,
     patches: readonly (readonly [string, WorkspacePathEntry | undefined])[],
   ): void {
-    if (patches.length === 0) return;
+    if (!this.admit(snapshot)) return;
+    if (this.latest === undefined) {
+      this.rebuild(snapshot);
+      return;
+    }
+    if (this.epoch === undefined && this.pending === undefined) {
+      this.dirtyPaths.clear();
+      this.updates.clear();
+      return;
+    }
     this.latest = snapshot;
     for (const [path, entry] of patches) {
       this.dirtyPaths.add(path);
       this.updates.set(path, entry?.kind === 'file' && !entry.sensitive ? entry : undefined);
     }
-    if (this.epoch !== undefined && this.revision !== -1) {
-      this.revision = snapshot.revision;
-      this.notifyProgress();
-    }
+    if (this.epoch !== undefined && this.revision !== -1) this.revision = snapshot.revision;
     this.scheduleFlushUpdates();
   }
 
-  private notifyProgress(): void {
-    if (this.progressWaiters.size === 0) return;
-    const waiters = Array.from(this.progressWaiters);
-    this.progressWaiters.clear();
-    for (const wake of waiters) wake();
-  }
-
-  private waitForProgress(): Promise<void> {
-    return new Promise<void>((resolve) => {
-      this.progressWaiters.add(resolve);
-    });
+  private admit(snapshot: WorkspacePathSnapshot): boolean {
+    this.maintain();
+    if (!this.budget.has(snapshot)) {
+      let files = 0;
+      let bytes = 0;
+      for (const entry of snapshot.entries) {
+        if (entry.kind !== 'file' || entry.sensitive) continue;
+        files++;
+        if (entry.size <= TRIGRAM_MAX_FILE_BYTES) bytes += entry.size;
+        if (files > TRIGRAM_MAX_FILES || bytes > TRIGRAM_MAX_CORPUS_BYTES) {
+          files = 0;
+          break;
+        }
+      }
+      this.budget.set(snapshot, files);
+    }
+    if (this.budget.get(snapshot)! >= TRIGRAM_MIN_FILES) return true;
+    this.reset();
+    return false;
   }
 
   private clearFlushTimer(): void {
@@ -156,7 +168,7 @@ export class WorkspaceTrigramIndex {
     this.flushTimer = setTimeout(() => {
       this.flushTimer = undefined;
       this.flushUpdates();
-    }, TRIGRAM_FLUSH_DEBOUNCE_MS);
+    }, TRIGRAM_FLUSH_WINDOW_MS);
     this.flushTimer.unref?.();
   }
 
@@ -166,21 +178,24 @@ export class WorkspaceTrigramIndex {
     const epoch = this.epoch;
     const generation = this.generation;
     this.pending = (async () => {
-      let chunkIndex = 0;
-      while (this.updates.size > 0 && !this.controller.signal.aborted && !this.rebuildRequested && generation === this.generation && this.epoch === epoch && this.revision !== -1) {
-        if (chunkIndex > 0) await yieldToEventLoop();
+      const window = [...this.updates];
+      let offset = 0;
+      while (offset < window.length && !this.controller.signal.aborted && !this.rebuildRequested && generation === this.generation && this.epoch === epoch && this.revision !== -1) {
+        if (offset > 0) await yieldToEventLoop();
         if (this.controller.signal.aborted || this.rebuildRequested || generation !== this.generation || this.epoch !== epoch || this.revision === -1) return;
         const updates: Array<readonly [string, WorkspacePathEntry | undefined]> = [];
         let batchBytes = 0;
-        for (const pair of this.updates) {
+        while (offset < window.length) {
+          const pair = window[offset]!;
           const entry = pair[1];
           const entryBytes = entry !== undefined && entry.size <= TRIGRAM_MAX_FILE_BYTES ? entry.size : 0;
           if (updates.length > 0 && batchBytes + entryBytes > TRIGRAM_MAX_BATCH_BYTES) break;
           updates.push(pair);
+          offset++;
           batchBytes += entryBytes;
           if (updates.length >= TRIGRAM_PATCH_BATCH_SIZE) break;
         }
-        const accepted = await this.cpu.request<boolean>({ type: 'workspace.trigram.update', path: this.path, epoch, root: this.root,
+        const accepted = await this.cpu.request<boolean | undefined>({ type: 'workspace.trigram.update', path: this.path, epoch, root: this.root,
           entries: updates.flatMap(([, entry]) => entry === undefined ? [] : [entry]),
           removed: updates.flatMap(([path, entry]) => entry === undefined ? [path] : []) },
           { signal: this.controller.signal, priority: 'low' });
@@ -188,7 +203,11 @@ export class WorkspaceTrigramIndex {
         if (!accepted) {
           this.revision = -1;
           this.epoch = undefined;
-          this.rebuildRequested = true;
+          this.rebuildRequested = accepted !== false;
+          if (!this.rebuildRequested) {
+            this.updates.clear();
+            this.dirtyPaths.clear();
+          }
           return;
         }
         for (const [path, entry] of updates) {
@@ -197,8 +216,6 @@ export class WorkspaceTrigramIndex {
             this.dirtyPaths.delete(path);
           }
         }
-        chunkIndex += 1;
-        this.notifyProgress();
       }
     })().catch(error => {
       if (generation !== this.generation) return;
@@ -207,7 +224,6 @@ export class WorkspaceTrigramIndex {
       this.epoch = undefined;
     }).finally(() => {
       this.pending = undefined;
-      this.notifyProgress();
       if (this.rebuildRequested && this.latest !== undefined) {
         this.rebuildRequested = false;
         this.rebuild(this.latest);
@@ -220,16 +236,11 @@ export class WorkspaceTrigramIndex {
 
   rebuild(snapshot: WorkspacePathSnapshot): void {
     this.clearFlushTimer();
+    if (!this.admit(snapshot)) return;
     const files = snapshot.entries.filter(entry => entry.kind === 'file' && !entry.sensitive);
-    if (files.length < TRIGRAM_MIN_FILES) {
-      this.reset();
-      return;
-    }
     this.latest = snapshot;
-    this.count = files.length;
     this.revision = -1;
     this.epoch = undefined;
-    this.notifyProgress();
     if (this.pending !== undefined) {
       this.generation += 1;
       this.rebuildRequested = true;
@@ -265,7 +276,6 @@ export class WorkspaceTrigramIndex {
       if (accepted && generation === this.generation && !this.controller.signal.aborted) {
         this.epoch = epoch;
         this.revision = this.latest?.revision ?? snapshot.revision;
-        this.count = files.length;
         for (const path of this.dirtyPaths) if (!this.updates.has(path)) this.dirtyPaths.delete(path);
         this.error = undefined;
       }
@@ -284,6 +294,7 @@ export class WorkspaceTrigramIndex {
   }
 
   async whenReady(): Promise<void> {
+    await this.maintenance;
     if (this.flushTimer !== undefined) {
       this.clearFlushTimer();
       this.flushUpdates();
@@ -301,20 +312,9 @@ export class WorkspaceTrigramIndex {
     const required = requiredGrepLiteral(pattern, literal);
     if (required === undefined || insensitive && /[^\u0000-\u007F]/u.test(required) ||
       this.epoch === undefined || this.revision !== snapshot.revision) return undefined;
-    if (this.flushTimer !== undefined || this.updates.size > 0) {
-      this.clearFlushTimer();
-      this.flushUpdates();
-      while (
-        !this.controller.signal.aborted &&
-        this.epoch !== undefined &&
-        this.revision === snapshot.revision &&
-        (this.updates.size > 0 || this.pending !== undefined)
-      ) {
-        await this.waitForProgress();
-      }
-      if (this.controller.signal.aborted || this.epoch === undefined || this.revision !== snapshot.revision) return undefined;
-    }
-    const limit = Math.min(2000, Math.max(0, Math.ceil(this.count / 4) - 1));
+    const limit = Math.min(2000, Math.ceil((this.budget.get(snapshot) ?? 0) / 4) - 1);
+    if (this.dirtyPaths.size > limit) return undefined;
+    const dirty = [...this.dirtyPaths];
     let paths: readonly string[] | undefined;
     try {
       paths = await this.cpu.request<readonly string[] | undefined>({ type: 'workspace.trigram.query',
@@ -324,23 +324,28 @@ export class WorkspaceTrigramIndex {
       return undefined;
     }
     if (paths === undefined || this.revision !== snapshot.revision) return undefined;
+    const candidates = [...new Set([...paths, ...dirty, ...this.dirtyPaths])];
+    const eligible = this.eligiblePaths(snapshot);
+    const current = candidates.filter(path => eligible.has(path));
+    return current.length > limit ? undefined : current;
+  }
+
+  private eligiblePaths(snapshot: WorkspacePathSnapshot): ReadonlySet<string> {
     let eligible = this.eligibleCache.get(snapshot);
     if (eligible === undefined) {
-      const next = new Set<string>();
+      const paths = new Set<string>();
       for (const entry of snapshot.entries) {
-        if (entry.kind === 'file' && !entry.sensitive) next.add(entry.path);
+        if (entry.kind === 'file' && !entry.sensitive) paths.add(entry.path);
       }
-      this.eligibleCache.set(snapshot, next);
-      eligible = next;
+      eligible = paths;
+      this.eligibleCache.set(snapshot, eligible);
     }
-    const candidates = [...new Set([...paths, ...this.dirtyPaths])].filter(path => eligible.has(path));
-    return candidates.length > limit ? undefined : candidates;
+    return eligible;
   }
 
   async dispose(): Promise<void> {
     this.clearFlushTimer();
     this.controller.abort();
-    this.notifyProgress();
     await this.whenReady();
   }
 }

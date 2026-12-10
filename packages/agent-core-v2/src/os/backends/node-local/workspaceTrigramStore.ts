@@ -1,11 +1,12 @@
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { WorkspacePathEntry } from './workspacePathInventory';
 
 const TRIGRAM_LEASE_TTL_MS = 60_000;
 
 export type WorkspaceTrigramOperation =
+  | { readonly type: 'workspace.trigram.maintain'; readonly path: string }
   | { readonly type: 'workspace.trigram.begin'; readonly path: string; readonly epoch: string; readonly owner?: string }
   | { readonly type: 'workspace.trigram.update'; readonly path: string; readonly epoch: string; readonly root: string; readonly entries: readonly WorkspacePathEntry[]; readonly removed?: readonly string[]; readonly owner?: string }
   | { readonly type: 'workspace.trigram.finish'; readonly path: string; readonly epoch: string; readonly owner?: string }
@@ -32,6 +33,52 @@ function openStore(path: string, readOnly = false): DatabaseSync {
   }
 }
 
+const CACHE_BYTES = 1 << 30;
+const DAY_MS = 86_400_000;
+
+function cacheInventory(dir: string) {
+  let total = 0;
+  const stores = new Map<string, { bytes: number; lastUsed: number; main: boolean }>();
+  if (!existsSync(dir)) return { stores, total };
+  for (const item of readdirSync(dir, { withFileTypes: true })) {
+    const match = /^([a-f0-9]{64}\.sqlite)(?:-(?:wal|shm|journal))?$/u.exec(item.name);
+    if (!item.isFile() || match === null) continue;
+    const stat = statSync(join(dir, item.name), { throwIfNoEntry: false });
+    if (!stat) continue;
+    const name = match[1]!;
+    const store = stores.get(name) ?? { bytes: 0, lastUsed: 0, main: false };
+    store.bytes += stat.size;
+    store.lastUsed = Math.max(store.lastUsed, stat.mtimeMs, stat.atimeMs);
+    store.main ||= name === item.name;
+    stores.set(name, store);
+    total += stat.size;
+  }
+  return { stores, total };
+}
+
+export function pruneWorkspaceTrigramCache(dir: string, maxBytes = CACHE_BYTES): void {
+  const now = Date.now();
+  let { stores, total } = cacheInventory(dir);
+  for (const [name, store] of [...stores].toSorted((a, b) => a[1].lastUsed - b[1].lastUsed)) {
+    const age = now - store.lastUsed;
+    if (age < DAY_MS || (age < 30 * DAY_MS && total <= maxBytes)) break;
+    if (!store.main) continue;
+    const path = join(dir, name);
+    const db = new DatabaseSync(path);
+    try {
+      db.exec('PRAGMA busy_timeout=0; PRAGMA secure_delete=OFF');
+      if (db.prepare('PRAGMA journal_mode=DELETE').get()?.['journal_mode'] !== 'delete') continue;
+      db.exec('BEGIN EXCLUSIVE; DELETE FROM meta; DROP TABLE IF EXISTS content; DROP TABLE IF EXISTS files; COMMIT; VACUUM');
+    } catch (error) {
+      if ((error as { errcode?: number }).errcode !== 5) process.emitWarning(`Workspace trigram cache cleanup: ${String(error)}`);
+      continue;
+    } finally {
+      db.close();
+    }
+    total -= store.bytes - statSync(path).size;
+  }
+}
+
 function toSqliteInt(value: number): number {
   return Number.isFinite(value) ? Math.trunc(value) : 0;
 }
@@ -50,6 +97,10 @@ interface PreparedUpdateEntry {
 
 export function executeWorkspaceTrigram(operation: WorkspaceTrigramOperation, signal?: AbortSignal): boolean | readonly string[] | undefined {
   signal?.throwIfAborted();
+  if (operation.type === 'workspace.trigram.maintain') {
+    pruneWorkspaceTrigramCache(dirname(operation.path));
+    return true;
+  }
   if (operation.type === 'workspace.trigram.query') {
     if (!existsSync(operation.path)) return undefined;
     const db = openStore(operation.path, true);
@@ -78,6 +129,8 @@ export function executeWorkspaceTrigram(operation: WorkspaceTrigramOperation, si
     }
   }
 
+  const dir = dirname(operation.path);
+  if (basename(dir) === 'workspace-trigram-v1' && cacheInventory(dir).total >= CACHE_BYTES) return false;
   const db = openStore(operation.path, false);
   try {
     signal?.throwIfAborted();
@@ -168,7 +221,7 @@ export function executeWorkspaceTrigram(operation: WorkspaceTrigramOperation, si
             item.entry.ino,
             operation.epoch,
             Number(item.text === undefined),
-            Number(item.text !== undefined && /[^\x00-\x7F]/u.test(item.text)),
+            Number(item.text !== undefined && /[^\u0000-\u007F]/u.test(item.text)),
           ) as { id: number };
           remove.run(row.id);
           if (item.text !== undefined) insert.run(row.id, item.text);

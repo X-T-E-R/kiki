@@ -349,7 +349,11 @@ export class AgentLifecycleService extends Disposable implements IAgentLifecycle
       const slot = this.slots.get(agentId);
       if (slot === undefined) return this.startCreate(agentId, opts);
       if (slot.removing !== undefined) {
-        await slot.removing.catch(() => undefined);
+        try {
+          await slot.removing;
+        } catch (error) {
+          if (slot.removing !== undefined) throw error;
+        }
         continue;
       }
       const creating = this.pendingCreate(agentId);
@@ -981,27 +985,26 @@ export class AgentLifecycleService extends Disposable implements IAgentLifecycle
     const handle = slot.handle;
     const creating = slot.creating?.pending;
     slot.handle = undefined;
-    const removal = Promise.resolve().then(() => this.finishRemoval(agentId, handle, creating, mode)).finally(() => {
-      if (slot.removing === removal) slot.removing = undefined;
+    let lateDisposal: Promise<void> | undefined;
+    const clear = () => {
+      slot.removing = undefined;
       this.releaseSlot(agentId, slot);
+    };
+    slot.removing = Promise.resolve().then(async () => {
+      if (creating !== undefined) await creating.then(() => undefined, () => undefined);
+      if (handle !== undefined) await this.doRemove(agentId, handle, mode, pending => { lateDisposal = pending; });
+    }).finally(() => {
+      if (lateDisposal === undefined) clear();
+      else void lateDisposal.then(clear, (error: unknown) => {
+        clear();
+        this.log.warn('agent scope disposal failed', { agentId, error });
+      });
     });
-    slot.removing = removal;
     this.onWillRemoveEmitter.fire(agentId);
-    return removal;
+    return slot.removing;
   }
 
-  private async finishRemoval(
-    agentId: string,
-    handle: IAgentScopeHandle | undefined,
-    creating: Promise<IAgentScopeHandle> | undefined,
-    mode: AgentRemovalMode,
-  ): Promise<void> {
-    if (creating !== undefined) await creating.then(() => undefined, () => undefined);
-    if (handle === undefined) return;
-    await this.doRemove(agentId, handle, mode);
-  }
-
-  private async doRemove(agentId: string, handle: IAgentScopeHandle, mode: AgentRemovalMode): Promise<void> {
+  private async doRemove(agentId: string, handle: IAgentScopeHandle, mode: AgentRemovalMode, onLateDisposal: (pending: Promise<void>) => void): Promise<void> {
     const operationId = randomUUID();
     let callerOutcome: AgentCallerOutcome = 'rejected';
     let cleanupOutcome: AgentCleanupOutcome = 'cleanup_failed';
@@ -1146,12 +1149,15 @@ export class AgentLifecycleService extends Disposable implements IAgentLifecycle
           });
         }
       }, 'cleanup');
-      await collectBounded('dispose', async () => {
+      const disposal = (async () => {
         if (this.inFlightLifecycleOps > 1) await this.yieldIfTurnBudgetExceeded();
         await handle.dispose();
         disposed = true;
-      }, 'cleanup', Date.now() + Math.max(2_000, drainTimeoutMs));
-      if (disposed) this.onDidDisposeEmitter.fire(agentId);
+        this.onDidDisposeEmitter.fire(agentId);
+      })();
+      if (!await collectBounded('dispose', () => disposal, 'cleanup', Date.now() + Math.max(2_000, drainTimeoutMs))) {
+        onLateDisposal(disposal);
+      }
       if (failures.length > 0) {
         const primary = failures.find((failure) => failure.domain === 'persistence') ?? failures[0]!;
         failureDomain = primary.domain;

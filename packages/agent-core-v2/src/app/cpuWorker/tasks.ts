@@ -81,6 +81,7 @@ export async function executeCpuOperation(operation: CpuOperation, signal?: Abor
     case 'workspace.pathFilterPacked': return workspacePathFilterPacked(operation.root, operation.pathsText, signal);
     case 'workspace.path': return workspacePathEntry(operation.root, operation.path, signal);
     case 'workspace.paths': return workspacePathInventory(operation.root, operation.limit, signal);
+    case 'workspace.trigram.maintain':
     case 'workspace.trigram.begin':
     case 'workspace.trigram.update':
     case 'workspace.trigram.finish':

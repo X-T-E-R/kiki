@@ -5,6 +5,11 @@ import { sliceUtf16 } from '#/_base/text/utf16';
 import type { AgentMeta, SessionMeta } from './sessionMetadata';
 
 const PREVIEW_LENGTH = 2048;
+const previewEncoder = new TextEncoder();
+const previewBytes = new Uint8Array(2048);
+const LARGE_PREVIEW_BYTES = 2 * 1024 * 1024;
+const COMPACT_PREVIEW_LENGTH = 512;
+const PREVIEWS_PER_WRITE = 8;
 const OUTCOME_PREFIX = 'agent-outcomes/';
 const OUTCOME_REF_RE = /^agent-outcomes\/[a-f0-9-]+\.json$/;
 const MAX_CACHED_OUTCOMES = 64;
@@ -31,6 +36,13 @@ function isWithinPreview(agent: AgentMeta): boolean {
   return (agent.resultSummary?.length ?? 0) <= PREVIEW_LENGTH && (agent.error?.length ?? 0) <= PREVIEW_LENGTH;
 }
 
+function outcomePreview(value: string | undefined, length = PREVIEW_LENGTH): string | undefined {
+  if (value === undefined || value.length <= PREVIEW_LENGTH) return value;
+  const prefix = sliceUtf16(value, 0, length);
+  const { read } = previewEncoder.encodeInto(prefix, previewBytes);
+  return prefix.slice(0, read);
+}
+
 function outcomeDigest(resultSummary: string | undefined, error: string | undefined): string {
   return createHash('sha256')
     .update(resultSummary ?? '')
@@ -45,6 +57,11 @@ function isValidOutcomeDocument(outcome: OutcomeDocument | undefined): outcome i
     (outcome.resultSummary === undefined || typeof outcome.resultSummary === 'string') &&
     (outcome.error === undefined || typeof outcome.error === 'string')
   );
+}
+
+function matchesPreview(outcome: Pick<OutcomeDocument, 'resultSummary' | 'error'>, preview: AgentMeta): boolean {
+  return (preview.resultSummary === undefined || outcome.resultSummary?.startsWith(preview.resultSummary) === true) &&
+    (preview.error === undefined || outcome.error?.startsWith(preview.error) === true);
 }
 
 /** Reads one saved receipt without materializing the session's other outcomes. Missing sidecars retain the saved preview. */
@@ -68,6 +85,8 @@ export interface ProjectedSessionMeta {
 }
 
 export class AgentOutcomeDocuments {
+  private compactPreviews = false;
+  private readonly legacyPreviewIds: string[] = [];
   private readonly projections = new WeakMap<AgentMeta, StoredAgentMeta>();
   private readonly unhydratedRefs = new WeakMap<AgentMeta, string>();
   private readonly receipts = new Map<string, { readonly digest: string; readonly ref: string }>();
@@ -78,12 +97,13 @@ export class AgentOutcomeDocuments {
   constructor(
     private readonly store: IAtomicDocumentStore,
     private readonly scope: string,
-    private readonly onWriteFailure?: (agentId: string, error: unknown) => void,
+    private readonly onSidecarFailure?: (agentId: string, error: unknown, operation: 'read' | 'write') => void,
   ) {}
 
   prepareLoaded(meta: SessionMeta): SessionMeta {
     if (meta.agents === undefined) return meta;
     const agents: Record<string, AgentMeta> = {};
+    let previewBytes = 0;
     for (const [id, saved] of Object.entries(meta.agents)) {
       const { outcomeRef, ...preview } = saved as StoredAgentMeta;
       if (isValidOutcomeRef(outcomeRef)) {
@@ -91,6 +111,12 @@ export class AgentOutcomeDocuments {
         agents[id] = preview;
         this.projections.set(preview, stored);
         this.unhydratedRefs.set(preview, outcomeRef);
+        if ((preview.resultSummary?.length ?? 0) > COMPACT_PREVIEW_LENGTH || (preview.error?.length ?? 0) > COMPACT_PREVIEW_LENGTH) {
+          this.legacyPreviewIds.push(id);
+          if (previewBytes <= LARGE_PREVIEW_BYTES) {
+            previewBytes += Buffer.byteLength(preview.resultSummary ?? '') + Buffer.byteLength(preview.error ?? '');
+          }
+        }
         continue;
       }
       const clean = outcomeRef === undefined ? saved : preview;
@@ -99,6 +125,8 @@ export class AgentOutcomeDocuments {
         this.projections.set(clean, clean);
       }
     }
+    this.compactPreviews = previewBytes > LARGE_PREVIEW_BYTES;
+    if (!this.compactPreviews) this.legacyPreviewIds.length = 0;
     return { ...meta, agents };
   }
 
@@ -180,6 +208,32 @@ export class AgentOutcomeDocuments {
     return changed ? { ...meta, agents } : meta;
   }
 
+  private async compactSavedPreviews(agents: NonNullable<SessionMeta['agents']>): Promise<Map<string, AgentMeta>> {
+    const compacted = new Map<string, AgentMeta>();
+    for (const id of this.legacyPreviewIds.splice(-PREVIEWS_PER_WRITE)) {
+      const agent = agents[id];
+      const ref = this.refOf(agent);
+      if (agent === undefined || ref === undefined) continue;
+      let full: OutcomeDocument | undefined;
+      try {
+        full = await this.store.get<OutcomeDocument>(this.scope, ref);
+      } catch (error) {
+        this.onSidecarFailure?.(id, error, 'read');
+        continue;
+      }
+      if (!isValidOutcomeDocument(full) || !matchesPreview(full, agent)) continue;
+      const { outcomeRef: _, ...preview } = agent as StoredAgentMeta;
+      for (const key of ['resultSummary', 'error'] as const) {
+        const saved = agent[key];
+        if (saved !== undefined && full[key] !== saved) preview[key] = sliceUtf16(saved, 0, COMPACT_PREVIEW_LENGTH);
+      }
+      this.unhydratedRefs.set(preview, ref);
+      this.projections.set(preview, { ...preview, outcomeRef: ref });
+      compacted.set(id, preview);
+    }
+    return compacted;
+  }
+
   async project(meta: SessionMeta): Promise<ProjectedSessionMeta> {
     if (meta.agents === undefined) {
       return { encoded: meta, resident: meta, sourceAgents: undefined };
@@ -187,8 +241,10 @@ export class AgentOutcomeDocuments {
     const sourceAgents = meta.agents;
     const encodedAgents: Record<string, StoredAgentMeta> = {};
     const residentAgents: Record<string, AgentMeta> = {};
-    let residentChanged = false;
-    for (const [id, agent] of Object.entries(sourceAgents)) {
+    const compacted = this.legacyPreviewIds.length === 0 ? undefined : await this.compactSavedPreviews(sourceAgents);
+    let residentChanged = (compacted?.size ?? 0) !== 0;
+    for (const [id, source] of Object.entries(sourceAgents)) {
+      const agent = compacted?.get(id) ?? source;
       const cached = this.projections.get(agent);
       if (cached !== undefined) {
         encodedAgents[id] = cached;
@@ -229,7 +285,7 @@ export class AgentOutcomeDocuments {
             { cooperative: true },
           );
         } catch (error) {
-          this.onWriteFailure?.(id, error);
+          this.onSidecarFailure?.(id, error, 'write');
           encodedAgents[id] = agent;
           residentAgents[id] = agent;
           continue;
@@ -240,10 +296,11 @@ export class AgentOutcomeDocuments {
       }
       this.rememberOutcome(ref, agent.resultSummary, agent.error);
       const { outcomeRef: _, ...base } = agent as StoredAgentMeta;
+      const length = this.compactPreviews ? COMPACT_PREVIEW_LENGTH : PREVIEW_LENGTH;
       const residentEntry: AgentMeta = {
         ...base,
-        resultSummary: agent.resultSummary === undefined ? undefined : sliceUtf16(agent.resultSummary, 0, PREVIEW_LENGTH),
-        error: agent.error === undefined ? undefined : sliceUtf16(agent.error, 0, PREVIEW_LENGTH),
+        resultSummary: outcomePreview(agent.resultSummary, length),
+        error: outcomePreview(agent.error, length),
       };
       const saved: StoredAgentMeta = { ...residentEntry, outcomeRef: ref };
       this.projections.set(residentEntry, saved);

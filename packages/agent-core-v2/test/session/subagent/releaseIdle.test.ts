@@ -11,6 +11,8 @@ import { IAgentExecutionService } from '#/agent/execution/execution';
 import { IAgentLoopService } from '#/agent/loop/loop';
 import { IAgentProfileService } from '#/agent/profile/profile';
 import { IAgentPromptService } from '#/agent/prompt/prompt';
+import { IAgentStateService } from '#/agent/state/agentState';
+import { autonomousReceiptsKey } from '#/session/subagent/autonomousReceiptOps';
 import { IAgentTaskService } from '#/agent/task/task';
 import { IAgentScopeContext, makeAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
@@ -68,6 +70,7 @@ function fakeAgent(id: string): FakeAgent {
   });
   let promptRuns = 0;
   const services = new Map<unknown, unknown>([
+    [IAgentStateService, { get: (key: typeof autonomousReceiptsKey) => key.initial() }],
     [IAgentScopeContext, makeAgentScopeContext({ agentId: id, agentScope: `agents/${id}` })],
     [IAgentExecutionService, {
       run,

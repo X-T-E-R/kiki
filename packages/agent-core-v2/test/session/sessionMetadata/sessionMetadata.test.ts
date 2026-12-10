@@ -16,6 +16,7 @@ import {
 import { IUsageFactStore } from '#/app/usageFacts/usageFactStore';
 import { ISessionContext, makeSessionContext } from '#/session/sessionContext/sessionContext';
 import { ISessionMetadata, SESSION_META_VERSION } from '#/session/sessionMetadata/sessionMetadata';
+import { readAgentOutcome } from '#/session/sessionMetadata/agentOutcomeStore';
 import { applyPromptMetadataUpdate } from '#/session/sessionMetadata/promptMetadata';
 import { readCommittedAgentRunOutcomes } from '#/agent/task/agentOutcome';
 import {
@@ -353,6 +354,183 @@ describe('SessionMetadata', () => {
     expect((await fresh.read()).agents?.['child']?.resultSummary).toBe(prefix);
     expect((await fresh.readAgentWithOutcome?.('child'))?.resultSummary).toBe(receipt);
     expect((await fresh.readAgentWithOutcome?.('child'))?.error).toBe(receipt);
+  });
+
+  it('bounds new multibyte receipt previews without shortening a saved fallback or a short companion field', async () => {
+    const store = ix.get(IAtomicDocumentStore);
+    const missingRef = 'agent-outcomes/00000000-0000-4000-8000-000000000001.json';
+    const savedPreview = '旧'.repeat(2048);
+    await store.set(META_SCOPE, 'state.json', { id: 's1', version: 2, createdAt: 1, updatedAt: 1,
+      archived: false, custom: {}, isCustomTitle: false,
+      agents: { old: { resultSummary: savedPreview, outcomeRef: missingRef } },
+    });
+    const meta = ix.get(ISessionMetadata);
+    await meta.ready;
+    const prefix = '新'.repeat(682);
+    const receipt = prefix + '🛰'.repeat(1000);
+    const error = '错'.repeat(1024);
+    const labels = { note: 'keep this label inline' };
+    const writes = vi.spyOn(ix.get(IFileSystemStorageService), 'write');
+    const reads = vi.spyOn(store, 'get');
+    await meta.registerAgent('new', { resultSummary: receipt, error, labels });
+    await meta.updateAgent('old', (agent) => ({ ...agent, userLabel: 'renamed' }));
+    expect(reads).not.toHaveBeenCalled();
+    expect(writes.mock.calls.filter(([, key]) => key.startsWith('agent-outcomes/'))).toHaveLength(1);
+    const saved = await store.get<{ agents: Record<string, { resultSummary: string; outcomeRef: string }> }>(META_SCOPE, 'state.json');
+    expect(saved?.agents['old']).toMatchObject({ resultSummary: savedPreview, outcomeRef: missingRef });
+    expect(saved?.agents['new']).toMatchObject({ resultSummary: prefix, error, labels });
+    const fresh = createFreshMetadata(ix);
+    expect((await fresh.readAgentWithOutcome('old'))?.resultSummary).toBe(savedPreview);
+    expect(await fresh.readAgentWithOutcome('new')).toMatchObject({ resultSummary: receipt, error, labels });
+    await store.delete(META_SCOPE, saved!.agents['new']!.outcomeRef);
+    expect(await createFreshMetadata(ix).readAgentWithOutcome('new')).toMatchObject({ resultSummary: prefix, error });
+  });
+
+  it('compacts verified legacy previews incrementally on ordinary writes without losing missing or damaged fallbacks', async () => {
+    const store = ix.get(IAtomicDocumentStore);
+    const storage = ix.get(IFileSystemStorageService);
+    const preview = '中'.repeat(2048);
+    const ref = (i: number) => `agent-outcomes/00000000-0000-4000-8000-${String(i).padStart(12, '0')}.json`;
+    const agents = Object.fromEntries(Array.from({ length: 350 }, (_, i) => [`agent-${i}`, {
+      resultSummary: preview, outcomeRef: ref(i), labels: { role: 'worker' },
+    }]));
+    for (let i = 0; i < 347; i++) await store.set(META_SCOPE, ref(i), { version: 1, resultSummary: preview + i });
+    await store.set(META_SCOPE, ref(347), { version: 1, resultSummary: 'different outcome' });
+    await storage.write(META_SCOPE, ref(348), new TextEncoder().encode('{'));
+    await store.set(META_SCOPE, 'state.json', { id: 's1', version: 2, createdAt: 1, updatedAt: 1,
+      archived: false, custom: {}, isCustomTitle: false, agents });
+    const reads = vi.spyOn(store, 'get');
+    const writes = vi.spyOn(store, 'set');
+    const meta = ix.get(ISessionMetadata);
+    await meta.ready;
+    expect(reads.mock.calls.map(([, key]) => key)).toEqual(['state.json']);
+    await meta.setTitle('updated');
+    const readRefs = reads.mock.calls.map(([, key]) => key).filter((key) => key !== 'state.json');
+    expect(readRefs.length).toBeGreaterThan(0);
+    expect(readRefs.length).toBeLessThanOrEqual(8);
+    expect(writes.mock.calls.map(([, key]) => key)).toEqual(['state.json']);
+    const raw = await store.get<{ agents: typeof agents }>(META_SCOPE, 'state.json');
+    const smaller = Object.entries(raw!.agents).filter(([, row]) => row.resultSummary.length < preview.length);
+    expect(smaller.length).toBeGreaterThan(0);
+    for (const [id, row] of smaller) {
+      expect(row).toMatchObject({ labels: agents[id]!.labels, outcomeRef: agents[id]!.outcomeRef });
+      expect(readRefs).toContain(row.outcomeRef);
+    }
+    for (const i of [347, 348, 349]) expect(raw!.agents[`agent-${i}`]).toEqual(agents[`agent-${i}`]);
+    const fresh = createFreshMetadata(ix);
+    const [id] = smaller[0]!;
+    expect((await fresh.readAgentWithOutcome(id))?.resultSummary).toBe(preview + id.slice(6));
+    expect((await fresh.readAgentWithOutcome('agent-347'))?.resultSummary).toBe('different outcome');
+    await expect(fresh.readAgentWithOutcome('agent-348')).rejects.toMatchObject({ code: 'storage.decode_failed' });
+    expect((await fresh.readAgentWithOutcome('agent-349'))?.resultSummary).toBe(preview);
+    expect((await readAgentOutcome(store, META_SCOPE, raw!.agents['agent-347']!)).resultSummary).toBe('different outcome');
+    await expect(readAgentOutcome(store, META_SCOPE, raw!.agents['agent-348']!)).rejects.toMatchObject({ code: 'storage.decode_failed' });
+  });
+
+  it('commits adjacent active-run updates together on either side of a durable checkpoint', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'metadata-run-updates-'));
+    const storage = new FileStorageService(home);
+    ix.stub(IFileSystemStorageService, storage);
+    const meta = ix.get(ISessionMetadata);
+    const opts = { touchUpdatedAt: false };
+    try {
+      await meta.ready;
+      const write = storage.write.bind(storage);
+      const entered = deferred();
+      const release = deferred();
+      const states: Array<[string | undefined, string[] | undefined, string | undefined]> = [];
+      const bytes: number[] = [];
+      const writing = vi.spyOn(storage, 'write').mockImplementation(async (scope, key, data, options) => {
+        entered.resolve();
+        await release.promise;
+        await write(scope, key, data, options);
+        const persisted = (await storage.read(scope, key))!;
+        const { activeRunBootId, activeRunAgentIds, lastTurnReason } = JSON.parse(new TextDecoder().decode(persisted));
+        states.push([activeRunBootId, activeRunAgentIds, lastTurnReason]);
+        bytes.push(persisted.byteLength);
+      });
+      const receipts: Promise<void>[] = [];
+      for (let i = 0; i < 100; i++) {
+        if (i === 50) receipts.push(meta.update({ lastTurnReason: 'completed' }, opts));
+        receipts.push(meta.update(i === 0 ? { activeRunBootId: 'boot', activeRunAgentIds: ['0'] } :
+          { activeRunAgentIds: [String(i)] }, opts));
+      }
+      let acknowledged = 0;
+      const finished = Promise.all(receipts.map((receipt) => receipt.then(() => { acknowledged++; })));
+      await entered.promise;
+      expect(acknowledged).toBe(0);
+      release.resolve();
+      await finished;
+      console.log('active-run checkpoint I/O', { writes: bytes.length, bytes: bytes.reduce((a, b) => a + b, 0) });
+      expect(states).toHaveLength(3);
+      expect(states).toEqual([['boot', ['49'], undefined], ['boot', ['49'], 'completed'], ['boot', ['99'], 'completed']]);
+      expect(acknowledged).toBe(101);
+
+      const failure = new Error('active-run state write failed');
+      writing.mockRejectedValueOnce(failure);
+      const failed = await Promise.allSettled([meta.update({ activeRunBootId: undefined }, opts),
+        meta.update({ activeRunAgentIds: undefined }, opts)]);
+      expect(failed).toEqual(Array(2).fill({ status: 'rejected', reason: failure }));
+      expect(await createFreshMetadata(ix).read()).toMatchObject({ activeRunBootId: 'boot', activeRunAgentIds: ['99'] });
+      states.length = 0;
+      await Promise.all([
+        meta.update({ activeRunAgentIds: ['before-drain'] }, opts), meta.drain(),
+        meta.update({ activeRunAgentIds: ['before-roster'] }, opts), meta.registerAgent('child', {}),
+        meta.update({ activeRunBootId: undefined, activeRunAgentIds: undefined }, opts),
+      ]);
+      expect(states.map(([boot, ids]) => [boot, ids])).toEqual([
+        ['boot', ['before-drain']], ['boot', ['before-roster']], ['boot', ['before-roster']], [undefined, undefined],
+      ]);
+    } finally {
+      await disposables.dispose();
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it('combines expired roster windows behind slow storage but seals the batch before a run checkpoint', async () => {
+    const meta = ix.get(ISessionMetadata);
+    await meta.ready;
+    vi.useFakeTimers();
+    const storage = ix.get(IFileSystemStorageService);
+    const write = storage.write.bind(storage);
+    const entered = deferred();
+    const release = deferred();
+    const checkpoints: Array<{ agents: Record<string, unknown>; activeRunAgentIds?: string[] }> = [];
+    vi.spyOn(storage, 'write').mockImplementation(async (scope, key, data, options) => {
+      if (key === 'state.json') {
+        checkpoints.push(JSON.parse(new TextDecoder().decode(data)));
+        entered.resolve();
+        await release.promise;
+      }
+      return write(scope, key, data, options);
+    });
+    const first = meta.setTitle('slow write');
+    await entered.promise;
+    const receipts = [meta.registerAgent('a', {})];
+    await vi.advanceTimersByTimeAsync(50);
+    receipts.push(meta.registerAgent('b', {}));
+    await vi.advanceTimersByTimeAsync(50);
+    receipts.push(meta.update({ activeRunBootId: 'boot', activeRunAgentIds: ['a', 'b'] }, { touchUpdatedAt: false }));
+    receipts.push(meta.registerAgent('c', {}));
+    const finished = Promise.all([first, ...receipts, meta.drain()]);
+    expect(checkpoints).toHaveLength(1);
+    release.resolve();
+    await finished;
+    expect(checkpoints.map(({ agents, activeRunAgentIds }) => [Object.keys(agents), activeRunAgentIds])).toEqual([
+      [[], undefined], [['a', 'b'], undefined], [['a', 'b'], ['a', 'b']], [['a', 'b', 'c'], ['a', 'b']],
+    ]);
+  });
+
+  it('drains a pending roster batch and deferred activity in one durable state write', async () => {
+    const meta = ix.get(ISessionMetadata);
+    await meta.ready;
+    const writes = vi.spyOn(ix.get(IFileSystemStorageService), 'write');
+    await meta.update({ activityUpdatedAt: 42 }, { touchUpdatedAt: false, deferPersistence: true });
+    const registered = meta.registerAgent('child', { taskId: 'task' });
+    await meta.drain();
+    await registered;
+    expect(writes.mock.calls.map(([, key]) => key)).toEqual(['state.json']);
+    expect(await createFreshMetadata(ix).read()).toMatchObject({ activityUpdatedAt: 42, agents: { child: { taskId: 'task' } } });
   });
 
   it('preserves the committed outcome when a sidecar write fails', async () => {
@@ -851,7 +1029,7 @@ describe('SessionMetadata', () => {
     await meta.update({ activityUpdatedAt: 123 }, { touchUpdatedAt: false, deferPersistence: true });
     await vi.advanceTimersByTimeAsync(1_000);
     await ticks();
-    expect(changes.at(-1)?.sort()).toEqual(['activityUpdatedAt', 'usage']);
+    expect(changes.at(-1)?.toSorted()).toEqual(['activityUpdatedAt', 'usage']);
     const persisted = await ix.get(IAtomicDocumentStore).get<{ activityUpdatedAt?: number }>(META_SCOPE, 'state.json');
     expect(persisted?.activityUpdatedAt).toBe(123);
   });
@@ -1539,7 +1717,7 @@ describe('SessionMetadata', () => {
       }),
     ]);
 
-    expect(Object.keys((await meta.read()).agents ?? {}).sort()).toEqual([
+    expect(Object.keys((await meta.read()).agents ?? {}).toSorted()).toEqual([
       'agent-0',
       'agent-1',
     ]);

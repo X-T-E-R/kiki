@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { join, resolve } from 'node:path';
 import { workspacePathInventory } from '#/os/backends/node-local/workspacePathInventory';
-import { executeWorkspaceTrigram } from '#/os/backends/node-local/workspaceTrigramStore';
+import { executeWorkspaceTrigram, pruneWorkspaceTrigramCache } from '#/os/backends/node-local/workspaceTrigramStore';
 import { requiredGrepLiteral } from '#/os/backends/node-local/workspaceTrigramIndex';
 
 import { readSearchCursor, writeSearchCursor } from '#/workspace/workspaceFs/internal/searchCursor';
@@ -204,6 +205,39 @@ describe('local workspace search indexes', () => {
       executeWorkspaceTrigram({ type: 'workspace.trigram.update', path, epoch: next, root, entries: entries.filter(entry => entry.path !== 'match.ts') });
       executeWorkspaceTrigram({ type: 'workspace.trigram.finish', path, epoch: next });
       expect(executeWorkspaceTrigram({ type: 'workspace.trigram.query', path, epoch: next, literal: 'Needle', insensitive: false, limit: 10 })).not.toContain('match.ts');
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it('reclaims expired and over-budget trigram pages without unlinking a reader’s database', async () => {
+    await mkdir(resolve('.tmp'), { recursive: true });
+    const root = await mkdtemp(resolve('.tmp', 'trigram-prune-'));
+    const [current, expired, cold, busy] = ['a', 'b', 'c', 'd'].map(key => join(root, key.repeat(64) + '.sqlite')) as [string, string, string, string];
+    try {
+      const epoch = 'ready';
+      executeWorkspaceTrigram({ type: 'workspace.trigram.begin', path: current, epoch });
+      executeWorkspaceTrigram({ type: 'workspace.trigram.finish', path: current, epoch });
+      for (const path of [expired, cold, busy]) await copyFile(current, path);
+      executeWorkspaceTrigram({ type: 'workspace.trigram.query', path: cold, epoch, literal: 'abc', insensitive: false, limit: 1 });
+      const reader = new DatabaseSync(busy, { readOnly: true });
+      try {
+        reader.exec('BEGIN; SELECT * FROM meta');
+        for (const [path, age] of [[expired, 31], [cold, 2], [busy, 31]] as const) {
+          const time = new Date(Date.now() - age * 86_400_000);
+          for (const name of await readdir(root)) {
+            const file = join(root, name);
+            if (file === path || file.startsWith(path + '-')) await utimes(file, time, time);
+          }
+        }
+        const full = (await stat(current)).size;
+        pruneWorkspaceTrigramCache(root);
+        expect((await stat(expired)).size).toBeLessThan(full);
+        expect((await stat(cold)).size).toBe(full);
+        pruneWorkspaceTrigramCache(root, full);
+        expect((await stat(cold)).size).toBeLessThan(full);
+        expect(reader.prepare("SELECT value FROM meta WHERE key='epoch'").get()?.['value']).toBe(epoch);
+        expect((await stat(busy)).size).toBe(full);
+        expect(executeWorkspaceTrigram({ type: 'workspace.trigram.query', path: current, epoch, literal: 'abc', insensitive: false, limit: 1 })).toEqual([]);
+      } finally { reader.close(); }
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 

@@ -3,7 +3,7 @@ import { statSync, watch as realWatch, type FSWatcher, type WatchListener } from
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { ICpuWorkerService } from '#/app/cpuWorker/cpuWorkerService';
 import type { CpuRequestOptions } from '#/app/cpuWorker/host';
@@ -711,7 +711,7 @@ describe('WorkspacePathIndex demand start and coalesced mutations', () => {
     }
   });
 
-  it('coalesces burst trigram updates behind a 200ms timer and flushes cleanly before candidates queries', async () => {
+  it('includes edited paths in searches before the batched index write and falls back outside the corpus budget', async () => {
     const dir = await makeTempDir();
     const root = join(dir, 'repo');
     await mkdir(root, { recursive: true });
@@ -726,8 +726,6 @@ describe('WorkspacePathIndex demand start and coalesced mutations', () => {
       ino: i + 1,
     }));
     const calls: Array<{ type: string; entries?: number; removed?: number }> = [];
-    let releaseBlockedUpdate: (() => void) | undefined;
-    let blockNextUpdate = false;
     const cpu: ICpuWorkerService = {
       _serviceBrand: undefined,
       request: async <T>(operation: unknown) => {
@@ -740,10 +738,6 @@ describe('WorkspacePathIndex demand start and coalesced mutations', () => {
         if (op.type === 'workspace.trigram.begin' || op.type === 'workspace.trigram.finish') return true as T;
         if (op.type === 'workspace.trigram.update') {
           calls.push({ type: op.type, entries: op.entries?.length ?? 0, removed: op.removed?.length ?? 0 });
-          if (blockNextUpdate) {
-            blockNextUpdate = false;
-            await new Promise<void>((resolve) => { releaseBlockedUpdate = resolve; });
-          }
           return true as T;
         }
         if (op.type === 'workspace.trigram.query') {
@@ -762,42 +756,38 @@ describe('WorkspacePathIndex demand start and coalesced mutations', () => {
 
       const snap = index.snapshot()!;
       const nextSnap = { ...snap, revision: snap.revision + 1 };
-      for (let i = 0; i < 5; i += 1) {
-        index.trigram!.patch(nextSnap, `src/file-${i}.ts`, { ...baseEntries[i]!, mtimeMs: 999 + i });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        for (let i = 0; i < 5; i += 1) {
+          if (i === 2) await vi.advanceTimersByTimeAsync(350);
+          index.trigram!.patch(nextSnap, `src/file-${i}.ts`, { ...baseEntries[i]!, mtimeMs: 999 + i });
+        }
+        expect(await index.trigram!.candidates(nextSnap, 'needle', true, false)).toEqual(baseEntries.slice(0, 5).map(entry => entry.path));
+        expect(calls).toEqual([{ type: 'workspace.trigram.query' }]);
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(calls.slice(1)).toEqual([{ type: 'workspace.trigram.update', entries: 5, removed: 0 }]);
+      } finally {
+        vi.useRealTimers();
       }
-      expect(calls).toEqual([]);
+      const superseded = index.trigram!.candidates(nextSnap, 'needle', true, false);
+      index.trigram!.patch({ ...nextSnap, revision: nextSnap.revision + 1 }, baseEntries[0]!.path, baseEntries[0]);
+      expect(await superseded).toBeUndefined();
 
-      await new Promise((resolve) => setTimeout(resolve, 260));
-      expect(calls).toEqual([{ type: 'workspace.trigram.update', entries: 5, removed: 0 }]);
-
-      calls.length = 0;
-      const snap2 = { ...nextSnap, revision: nextSnap.revision + 1 };
-      index.trigram!.patch(snap2, 'src/file-1.ts', { ...baseEntries[1]!, mtimeMs: 2000 });
-      expect(calls).toEqual([]);
-      const hit = await index.trigram!.candidates(snap2, 'needle', true, false);
-      expect(hit).toEqual(['src/file-0.ts']);
-      expect(calls).toEqual([
-        { type: 'workspace.trigram.update', entries: 1, removed: 0 },
-        { type: 'workspace.trigram.query' },
-      ]);
-
-      calls.length = 0;
-      const snap3 = { ...snap2, revision: snap2.revision + 1 };
-      blockNextUpdate = true;
-      index.trigram!.patch(snap3, 'src/file-2.ts', { ...baseEntries[2]!, mtimeMs: 3000 });
-      const supersededQuery = index.trigram!.candidates(snap3, 'needle', true, false);
-      const snap4 = { ...snap3, revision: snap3.revision + 1 };
-      index.trigram!.patch(snap4, 'src/file-3.ts', { ...baseEntries[3]!, mtimeMs: 4000 });
-      expect(await supersededQuery).toBeUndefined();
-      releaseBlockedUpdate?.();
-      await index.trigram!.whenReady();
-
-      calls.length = 0;
-      const snap5 = { ...snap4, revision: snap4.revision + 1 };
-      index.trigram!.patch(snap5, 'src/file-4.ts', { ...baseEntries[4]!, mtimeMs: 5000 });
-      index.trigram!.reset();
-      await new Promise((resolve) => setTimeout(resolve, 260));
-      expect(calls).toEqual([]);
+      for (const entries of [
+        baseEntries.map(entry => ({ ...entry, size: 1 << 20 })),
+        Array.from({ length: 20_001 }, (_, i) => ({ ...baseEntries[0]!, path: `file-${i}` })),
+      ]) {
+        const large = { revision: nextSnap.revision + 1, entries };
+        calls.length = 0;
+        index.trigram!.patchBatch(large, [[entries[0]!.path, entries[0]]]);
+        index.trigram!.reconcile(large, []);
+        await index.trigram!.whenReady();
+        expect(await index.trigram!.candidates(large, 'needle', true, false)).toBeUndefined();
+        expect(calls).toEqual([]);
+        index.trigram!.reconcile(nextSnap, []);
+        await index.trigram!.whenReady();
+        expect(await index.trigram!.candidates(nextSnap, 'needle', true, false)).toEqual(['src/file-0.ts']);
+      }
     } finally {
       await index.dispose();
     }

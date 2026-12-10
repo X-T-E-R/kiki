@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { availableParallelism, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CpuWorkerPool } from '#/app/cpuWorker/host';
 import { runCpuStream } from '#/app/cpuWorker/stream';
@@ -622,39 +623,30 @@ parentPort.on('message', ({ id, operation }) => {
     await workers.close();
   });
 
-  it('retires a bloated warm worker whose retained heapTotalBytes exceeds maxRetainedHeapBytes and keeps healthy warm workers alive', async () => {
+  it('reuses one worker for queued large reads and retires it only after the idle window under heap pressure', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'cpu-pool-heap-retire-'));
     dirs.push(dir);
-    const entry = join(dir, 'heap-entry.mjs');
-    await writeFile(
-      entry,
-      `import { parentPort, threadId } from 'node:worker_threads';
-parentPort.postMessage({ type: 'ready' });
-parentPort.on('message', ({ id, operation }) => {
-  parentPort.postMessage({ id, result: threadId, heapTotalBytes: operation.heapTotalBytes });
-});`,
-    );
-    const workers = new CpuWorkerPool(pathToFileURL(entry), {
-      maxWorkers: 1,
-      warmWorkers: 1,
-      maxRetainedHeapBytes: 100 * 1024 * 1024,
+    const path = join(dir, 'large.txt');
+    const line = 'x'.repeat(1023) + '\n';
+    await writeFile(path, line.repeat(2048));
+    const workers = new CpuWorkerPool(new URL('../../src/app/cpuWorker/bootstrap.mjs', import.meta.url), {
+      maxWorkers: 1, warmWorkers: 1, idleTimeoutMs: 200, maxRetainedHeapBytes: 1,
     });
     pools.push(workers);
-
-    const firstId = await workers.request<number>({ heapTotalBytes: 24 * 1024 * 1024 });
-    const reusedId = await workers.request<number>({ heapTotalBytes: 48 * 1024 * 1024 });
-    expect(reusedId).toBe(firstId);
-    expect(workers.liveWorkerCount).toBe(1);
-
-    const bloatedId = await workers.request<number>({ heapTotalBytes: 256 * 1024 * 1024 });
-    expect(bloatedId).toBe(firstId);
-    await vi.waitFor(() => {
-      expect(workers.liveWorkerCount).toBe(0);
-    }, { timeout: 2_000 });
-
-    const replacementId = await workers.request<number>({ heapTotalBytes: 24 * 1024 * 1024 });
-    expect(replacementId).not.toBe(firstId);
-    expect(workers.liveWorkerCount).toBe(1);
-    await workers.close();
-  });
+    const threads: Worker[] = [];
+    const remember = (worker: Worker): void => { threads.push(worker); };
+    process.on('worker', remember);
+    const terminate = vi.spyOn(Worker.prototype, 'terminate');
+    try {
+      const op = { type: 'file.lineRange', path, options: { startLine: 1, maxLines: 2048 } } satisfies FileLineRangeOperation;
+      const results = await Promise.all(Array.from({ length: 4 }, () => workers.request<string[]>(op)));
+      expect(results.map(lines => lines.length)).toEqual([2048, 2048, 2048, 2048]);
+      expect({ created: threads.length, terminated: terminate.mock.calls.length }).toEqual({ created: 1, terminated: 0 });
+      await vi.waitFor(() => expect(threads[0]!.threadId).toBe(-1), { timeout: 2_000 });
+      expect(terminate).toHaveBeenCalledTimes(1);
+    } finally {
+      process.off('worker', remember);
+      terminate.mockRestore();
+    }
+  }, 30_000);
 });

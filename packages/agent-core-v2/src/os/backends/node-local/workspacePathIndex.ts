@@ -779,6 +779,7 @@ export class WorkspacePathIndex {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
+    this.trigram?.maintain();
     this.ensureWatcher();
     if (this.disposed || this.networkRoot || this.rootDeleted) return;
     const revision = this.revision;

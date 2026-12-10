@@ -1210,7 +1210,7 @@ describe('AgentLifecycleService', () => {
     expect(svc.get('main')).toBeUndefined();
   });
 
-  it('remove awaits asynchronous scope disposal once before emitting onDidDispose', async () => {
+  it.each([false, true])('notifies disposal once and admits a cold replacement after teardown (past deadline: %s)', async (late) => {
     let release!: () => void;
     let started!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -1224,14 +1224,26 @@ describe('AgentLifecycleService', () => {
       await originalDispose();
     });
     const disposed: string[] = [];
-    disposables.add(svc.onDidDispose((agentId) => disposed.push(agentId)));
+    const closed = new Promise<void>((resolve) => {
+      disposables.add(svc.onDidDispose((agentId) => { disposed.push(agentId); resolve(); }));
+    });
     const removal = svc.remove('main');
     const duplicate = svc.remove('main');
     await disposalStarted;
     expect(disposed).toEqual([]);
     expect(dispose).toHaveBeenCalledTimes(1);
-    release();
-    await Promise.all([removal, duplicate]);
+    try {
+      if (late) {
+        const timeout = 'timed out at stage "dispose"';
+        await Promise.all([removal, duplicate].map((result) => expect(result).rejects.toThrow(timeout)));
+        await expect(svc.create({ agentId: 'main' })).rejects.toThrow(timeout);
+      }
+    } finally {
+      release();
+    }
+    if (!late) await Promise.all([removal, duplicate]);
+    await closed;
+    expect(await svc.create({ agentId: 'main' })).not.toBe(handle);
     expect(disposed).toEqual(['main']);
     expect(dispose).toHaveBeenCalledTimes(1);
   });
@@ -1917,7 +1929,7 @@ describe('AgentLifecycleService', () => {
     const serialized = (value: unknown): string => JSON.stringify(value) ?? 'undefined';
     const changedKeys = [...new Set([...Object.keys(before), ...Object.keys(after)])]
       .filter((key) => serialized(before[key as keyof typeof before]) !== serialized(after[key as keyof typeof after]))
-      .sort();
+      .toSorted();
 
     expect(after.modelAlias).toBe('provider/other-model');
     expect(changedKeys).toEqual([

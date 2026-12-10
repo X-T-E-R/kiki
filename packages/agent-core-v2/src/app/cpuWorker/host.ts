@@ -78,6 +78,7 @@ interface Slot {
   retiring?: Promise<number>;
   exited?: Promise<void>;
   idleTimer?: ReturnType<typeof setTimeout>;
+  checkHeapOnIdle?: boolean;
   bootTimer?: ReturnType<typeof setTimeout>;
 }
 
@@ -420,10 +421,6 @@ export class CpuWorkerPool {
       return;
     }
     const live = this.slots.filter((slot) => slot.worker !== undefined && slot.retiring === undefined);
-    if (live.length <= this.warmWorkerFloor) {
-      for (const slot of this.slots) this.clearIdleTimer(slot);
-      return;
-    }
     let warmReserved = live.filter((slot) => slot.active !== undefined || slot.drainingCancel !== undefined).length;
     for (const slot of live) {
       if (slot.active !== undefined || slot.drainingCancel !== undefined) {
@@ -432,29 +429,51 @@ export class CpuWorkerPool {
       }
       if (warmReserved < this.warmWorkerFloor) {
         warmReserved += 1;
-        this.clearIdleTimer(slot);
-        continue;
+        if (!slot.checkHeapOnIdle) {
+          this.clearIdleTimer(slot);
+          continue;
+        }
       }
       if (slot.idleTimer === undefined) {
-        slot.idleTimer = setTimeout(() => { this.onIdleTimeout(slot); }, this.idleTimeoutMs);
+        slot.idleTimer = setTimeout(() => { void this.onIdleTimeout(slot); }, this.idleTimeoutMs);
         slot.idleTimer.unref?.();
       }
     }
   }
 
-  private onIdleTimeout(slot: Slot): void {
-    slot.idleTimer = undefined;
+  private async onIdleTimeout(slot: Slot): Promise<void> {
+    const timer = slot.idleTimer;
     if (
       this.closing !== undefined ||
       slot.active !== undefined ||
       slot.drainingCancel !== undefined ||
       slot.worker === undefined ||
       slot.retiring !== undefined ||
-      this.hasRunnableWaiting(this.activeSlotCount(), this.activeLowSlotCount()) ||
-      this.liveWorkerCount <= this.warmWorkerFloor
+      this.hasRunnableWaiting(this.activeSlotCount(), this.activeLowSlotCount())
     ) {
+      this.clearIdleTimer(slot);
       this.reconcileIdleTimers();
       return;
+    }
+    if (this.liveWorkerCount <= this.warmWorkerFloor) {
+      const worker = slot.worker;
+      let overBudget = false;
+      if (slot.checkHeapOnIdle) {
+        try {
+          const stats = await worker.getHeapStatistics();
+          overBudget = stats.used_heap_size > this.maxRetainedHeapBytes;
+        } catch (error) {
+          if (slot.idleTimer === timer && worker.threadId !== -1) {
+            reportUnexpectedWorkerFailure({ kind: 'error', worker: 'kiki-cpu', threadId: worker.threadId, ...workerErrorFields(error) });
+          }
+        }
+        if (slot.idleTimer !== timer) return;
+        slot.checkHeapOnIdle = false;
+      }
+      if (!overBudget) {
+        this.clearIdleTimer(slot);
+        return;
+      }
     }
     void this.retire(slot);
     this.reconcileIdleTimers();
@@ -507,28 +526,22 @@ export class CpuWorkerPool {
       const draining = slot.drainingCancel;
       if (draining !== undefined && response.id === draining.id) {
         this.clearDrainingCancel(slot);
-        if (this.closing !== undefined || this.shouldRetireForHeap(response.heapTotalBytes)) {
+        if (this.closing !== undefined) {
           void this.retire(slot);
-          this.pump();
           return;
         }
-        worker.unref();
-        this.pump();
-        return;
-      }
-      const pending = slot.active;
-      if (pending === undefined || response.id !== pending.id) return;
-      slot.active = undefined;
-      if ('cancelled' in response) this.settle(pending, new DOMException('CPU operation cancelled', 'AbortError'));
-      else if ('error' in response) this.settle(pending, response.error.payload === undefined
-        ? Object.assign(new Error(response.error.message), { name: response.error.name, code: response.error.code })
-        : fromErrorPayload(response.error.payload));
-      else this.settle(pending, undefined, response.result);
-      if (this.shouldRetireForHeap(response.heapTotalBytes)) {
-        void this.retire(slot);
       } else {
-        worker.unref();
+        const pending = slot.active;
+        if (pending === undefined || response.id !== pending.id) return;
+        slot.active = undefined;
+        if ('cancelled' in response) this.settle(pending, new DOMException('CPU operation cancelled', 'AbortError'));
+        else if ('error' in response) this.settle(pending, response.error.payload === undefined
+          ? Object.assign(new Error(response.error.message), { name: response.error.name, code: response.error.code })
+          : fromErrorPayload(response.error.payload));
+        else this.settle(pending, undefined, response.result);
       }
+      slot.checkHeapOnIdle = this.maxRetainedHeapBytes > 0 && (response.heapTotalBytes ?? 0) > this.maxRetainedHeapBytes;
+      worker.unref();
       this.pump();
     });
     worker.on('error', (cause) => {
@@ -613,10 +626,6 @@ export class CpuWorkerPool {
     this.settle(pending, error);
     this.beginDrainingCancel(slot, pending.id, hardTimeout, pending.options.priority, pending.deadlineAt);
     this.reconcileIdleTimers();
-  }
-
-  private shouldRetireForHeap(heapTotalBytes: number | undefined): boolean {
-    return this.maxRetainedHeapBytes > 0 && typeof heapTotalBytes === 'number' && heapTotalBytes > this.maxRetainedHeapBytes;
   }
 
   private retire(slot: Slot): Promise<number> | undefined {
