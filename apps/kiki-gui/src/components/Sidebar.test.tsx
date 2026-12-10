@@ -3410,6 +3410,12 @@ describe('sidebar secondary navigation', () => {
     expect(container.querySelector('[data-primary-nav] [data-nav-discover]')).toBeNull();
 
     expect(container.querySelector('[data-sidebar-secondary-toggle="expand"]')).not.toBeNull();
+    // The folded child follows its group header instead of sitting above it.
+    const nav = container.querySelector('[data-primary-nav]');
+    const toggle = nav?.querySelector('[data-sidebar-secondary-toggle="expand"]');
+    const active = nav?.querySelector('[data-sidebar-secondary-active]');
+    expect(active).not.toBeNull();
+    expect(toggle!.compareDocumentPosition(active!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it('aggregates secondary badges on the collapsed toggle button', async () => {
