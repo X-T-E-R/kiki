@@ -37,11 +37,6 @@ export interface TurnCacheEnvelopeScope {
   readonly principalKey: string;
 }
 
-export interface TurnCacheExtensionUpdate {
-  readonly index: number;
-  readonly message: Message;
-}
-
 export interface TurnCacheMediaReplacement {
   readonly messageIndex: number;
   readonly partIndex: number;
@@ -73,8 +68,6 @@ export interface TurnCacheEnvelope {
   readonly effectiveThinkingBudget?: number;
   readonly effectiveUsedContextTokens?: number;
   readonly maxContextTokens: number;
-  readonly extensionBaselineText: string;
-  readonly extensionUpdates: readonly TurnCacheExtensionUpdate[];
   readonly projectionPolicy?: ProjectionPolicy;
   readonly mediaReplacements?: readonly TurnCacheMediaReplacement[];
   readonly pluginProjectionStrategy: 'passthrough' | 'tool_result_trailing_text' | 'host_auto_injections' | 'tool_result_appendix';

@@ -645,6 +645,33 @@ describe('Phase 0 + Phase 1 Branch & Merge Foundations', () => {
     expect(cut.cutIndex).toBe(fresh.messages.length);
   });
 
+  it('strips sensitive prompt-section injections from the seed only when the child is untrusted', async () => {
+    const sensitive = textMessage('inj-secret', 'user', 'SECRET HOST TOPOLOGY', {
+      origin: { kind: 'injection', variant: 'plugin_prompt_sections', disclosure: { 'plug/sec': { body: 'SECRET HOST TOPOLOGY', hostTopology: true } } },
+    });
+    const safe = textMessage('inj-safe', 'user', 'safe formatting hint', {
+      origin: { kind: 'injection', variant: 'plugin_prompt_sections', disclosure: { 'plug/fmt': { body: 'safe formatting hint', hostTopology: false } } },
+    });
+    const plain = textMessage('u1', 'user', 'inspect config', { origin: { kind: 'user' } });
+    const sourceHistory: ContextMessage[] = [plain, safe, sensitive];
+    const base = {
+      mode: 'verbatim' as const,
+      sourceAgentId: 'main',
+      sessionId: 'sess-1',
+      epoch: 0,
+      todos: [],
+      estimateText: (t: string) => Math.ceil(t.length / 4),
+    };
+
+    const stripped = await buildBranchSeedMessages({ ...base, sourceHistory, stripSensitivePromptSections: true });
+    const strippedIds = stripped.messages.map((msg) => msg.id);
+    expect(strippedIds).toEqual(['u1', 'inj-safe']);
+
+    const control = await buildBranchSeedMessages({ ...base, sourceHistory });
+    const controlIds = control.messages.map((msg) => msg.id);
+    expect(controlIds).toEqual(['u1', 'inj-safe', 'inj-secret']);
+  });
+
   it('enforces forked permission mode ceiling and durable tool lock / seal state across wire replay', async () => {
     expect(constrainPermissionMode('yolo', 'auto')).toBe('auto');
     expect(constrainPermissionMode('review', 'auto')).toBe('auto');
@@ -1193,7 +1220,7 @@ describe('Phase 0 + Phase 1 Branch & Merge Foundations', () => {
       expect(textBody).not.toContain('Commands run:');
       expect(mainPromptEnqueued).toHaveLength(1);
 
-      branchPendingPrompts.splice(0, branchPendingPrompts.length);
+      branchPendingPrompts.splice(0);
       const secondMergeOut = await mergeExec.execute({
         signal: new AbortController().signal,
         turnId: 2,

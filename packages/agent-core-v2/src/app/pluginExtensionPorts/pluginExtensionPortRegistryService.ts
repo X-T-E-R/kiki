@@ -431,6 +431,19 @@ export class PluginExtensionPortRegistryService extends Disposable implements IP
     return { action: 'pass' };
   }
 
+  activePromptSections(): readonly PromptSectionContribution[] {
+    return this.promptSections.list().map(entry => entry.value);
+  }
+
+  async renderPromptSection(
+    contribution: PromptSectionContribution,
+    context: Parameters<PromptSectionContribution['render']>[0],
+  ): Promise<string | undefined> {
+    const entry = this.promptSections.find(candidate => candidate.value === contribution);
+    if (entry === undefined) return undefined;
+    return this.promptSections.invoke(entry, value => value.render(context), undefined);
+  }
+
   async renderPromptSections(context: Parameters<PromptSectionContribution['render']>[0]): Promise<{ readonly text: string; readonly suppressRuntimeContext: boolean }> {
     const effectiveTier = resolveEffectiveTrustTier({
       modelAlias: context.modelAlias,

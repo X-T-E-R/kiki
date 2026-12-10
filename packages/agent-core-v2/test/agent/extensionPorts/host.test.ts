@@ -56,7 +56,9 @@ describe('Extension ports on the native host', () => {
     ports.registerPromptSection({ pluginId: 'test', sectionId: 'early', order: 1, render: () => 'Early section' });
     ports.registerRequestPolicy('test', snapshot => {
       expect(Object.isFrozen(snapshot.messages)).toBe(true);
-      expect(snapshot.systemPrompt).toContain('Early section\n\nLate section');
+      expect(snapshot.systemPrompt).not.toContain('Early section');
+      expect(JSON.stringify(snapshot.messages)).toContain('Early section');
+      expect(JSON.stringify(snapshot.messages)).toContain('Late section');
       return { sampling: { temperature: 0.3 }, forceFullResponsesInput: true };
     });
     ports.registerStreamTap('test', () => undefined);

@@ -69,6 +69,11 @@ export interface IPluginExtensionPortRegistryReader extends IPluginExtensionPort
   dispatchSettledResponse(snapshot: SettledLLMResponseSnapshot, signal: AbortSignal): Promise<readonly ExtensionPortInvocationError[]>;
   proposeRecovery(snapshot: LoopFailureSnapshot, signal: AbortSignal): Promise<RecoveryProposal>;
   renderPromptSections(context: Parameters<PromptSectionContribution['render']>[0]): Promise<RenderedPromptSections>;
+  activePromptSections(): readonly PromptSectionContribution[];
+  renderPromptSection(
+    contribution: PromptSectionContribution,
+    context: Parameters<PromptSectionContribution['render']>[0],
+  ): Promise<string | undefined>;
   activeStepContextReminders(): readonly StepContextReminderContribution[];
   collectStepContextReminder(contribution: StepContextReminderContribution,
     context: Parameters<StepContextReminderContribution['collect']>[0]): Promise<StepReminderResult>;

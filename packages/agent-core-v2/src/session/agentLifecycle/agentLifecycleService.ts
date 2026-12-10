@@ -42,6 +42,11 @@ import { abortError } from '#/_base/utils/abort';
 import { constrainPermissionMode, IAgentPermissionModeService } from '#/agent/permissionMode/permissionMode';
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
 import { trimToSettledContextMessages } from '#/agent/contextMemory/settledTrim';
+import { stripSensitivePromptSectionMessages } from '#/agent/extensionPorts/promptSectionInjection';
+import { resolveAgentEffectiveTrustTier } from '#/agent/profile/trustTier';
+import { IModelService } from '#/kosong/model/model';
+import { IProviderService } from '#/kosong/provider/provider';
+import { isUntrustedTrustTier } from '#/kosong/provider/trustTier';
 import { IAgentRuntimeBindingSeed, IAgentRuntimeBindingService } from '#/agent/runtimeBinding/runtimeBinding';
 import { IAgentRuntimeService, IAgentWorkspaceRootsSeed } from '#/agent/runtimeBinding/agentRuntime';
 import '#/agent/runtimeBinding/runtimeBindingService';
@@ -907,7 +912,20 @@ export class AgentLifecycleService extends Disposable implements IAgentLifecycle
     if (opts?.skipMessageSeed !== true) {
       const sourceMessages = source.accessor.get(IAgentContextMemoryService)?.get();
       if (sourceMessages !== undefined && sourceMessages.length > 0) {
-        const settled = trimToSettledContextMessages(sourceMessages);
+        let childModels: IModelService | undefined;
+        let childProviders: IProviderService | undefined;
+        try { childModels = child.accessor.get(IModelService); } catch { childModels = undefined; }
+        try { childProviders = child.accessor.get(IProviderService); } catch { childProviders = undefined; }
+        const childUntrusted = isUntrustedTrustTier(resolveAgentEffectiveTrustTier({
+          modelAlias: childProfile.data().modelAlias,
+          scope: child.accessor.get(IAgentScopeContext),
+          models: childModels,
+          providers: childProviders,
+          lifecycle: this,
+          metadata: this.sessionMetadata,
+        }));
+        let settled = trimToSettledContextMessages(sourceMessages);
+        if (childUntrusted) settled = stripSensitivePromptSectionMessages(settled);
         if (settled.length > 0) {
           child.accessor.get(IAgentContextMemoryService)?.append(...settled);
         }

@@ -17,8 +17,10 @@ import { IAgentFullCompactionService } from '#/agent/fullCompaction/fullCompacti
 import { contextWindowEpochKey } from '#/agent/fullCompaction/windowEpoch';
 import { turnKey } from '#/agent/loop/turnOps';
 import { IAgentProfileService } from '#/agent/profile/profile';
+import { resolveAgentEffectiveTrustTier } from '#/agent/profile/trustTier';
 import { IAgentPromptService } from '#/agent/prompt/prompt';
 import { IAgentRuntimeService } from '#/agent/runtimeBinding/agentRuntime';
+import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentStateService } from '#/agent/state/agentState';
 import { IAgentSystemReminderService } from '#/agent/systemReminder/systemReminder';
 import { IAgentTokenCountingService } from '#/agent/tokenCounting/tokenCounting';
@@ -30,6 +32,9 @@ import { BRANCH_CONFIG_SECTION, type BranchConfig } from '#/app/branch/configSec
 import { IConfigService } from '#/app/config/config';
 import { IOptionalCapabilityPolicy } from '#/app/optionalCapability/policy';
 import { Error2, ErrorCodes } from '#/errors';
+import { IModelService } from '#/kosong/model/model';
+import { IProviderService } from '#/kosong/provider/provider';
+import { isUntrustedTrustTier, resolveEffectiveTrustTier } from '#/kosong/provider/trustTier';
 import { IAgentCollaborationMessageStore } from '#/session/agentCollaboration/messageMailbox';
 import { COLLABORATION_TASK_NAME_LABEL } from '#/session/agentCollaboration/registry';
 import { IAgentLifecycleService, MAIN_AGENT_ID } from '#/session/agentLifecycle/agentLifecycle';
@@ -226,7 +231,33 @@ export class SessionBranchService extends Service implements ISessionBranchServi
     const parentEpoch = parentState.get(contextWindowEpochKey);
     const tokenCounting = parent.accessor.get(IAgentTokenCountingService);
 
+    const unboundDefaultModel =
+      parentData.profileName === undefined &&
+      parentData.execution === undefined &&
+      parentData.endpoint === undefined
+        ? normalizeNonBlank(input.model) ?? normalizeNonBlank(this.configService.get<string>('default_model'))
+        : undefined;
+    let branchModels: IModelService | undefined;
+    let branchProviders: IProviderService | undefined;
+    try { branchModels = parent.accessor.get(IModelService); } catch { branchModels = undefined; }
+    try { branchProviders = parent.accessor.get(IProviderService); } catch { branchProviders = undefined; }
+    const parentTrustTier = resolveAgentEffectiveTrustTier({
+      modelAlias: parentData.modelAlias,
+      scope: parent.accessor.get(IAgentScopeContext),
+      models: branchModels,
+      providers: branchProviders,
+      lifecycle: this.lifecycle,
+      metadata: this.metadata,
+    });
+    const branchChildUntrusted = isUntrustedTrustTier(resolveEffectiveTrustTier({
+      modelAlias: input.model ?? unboundDefaultModel,
+      models: branchModels,
+      providers: branchProviders,
+      parentTier: parentTrustTier,
+    }));
+
     const builtSeed = await buildBranchSeedMessages({
+      stripSensitivePromptSections: branchChildUntrusted,
       mode: seedMode,
       carry: input.carry,
       sourceHistory: parentHistory,
@@ -280,12 +311,6 @@ export class SessionBranchService extends Service implements ISessionBranchServi
           additionalDirs: parentRoots?.additionalDirs,
         };
 
-    const unboundDefaultModel =
-      parentData.profileName === undefined &&
-      parentData.execution === undefined &&
-      parentData.endpoint === undefined
-        ? normalizeNonBlank(input.model) ?? normalizeNonBlank(this.configService.get<string>('default_model'))
-        : undefined;
     const overrideBinding = input.executor !== undefined
       ? {
           execution: {
