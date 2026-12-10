@@ -1203,7 +1203,7 @@ describe('AgentLLMRequesterService native tool and shared prompt preparation', (
     expect(inputs[6]?.tools?.map((tool) => tool.name)).toEqual(['WriteRecord']);
   });
 
-  it.each(['compaction', 'clear', 'profile'] as const)('refreshes frozen extension and tool baselines after %s, even within a turn', async (reset) => {
+  it.each(['compaction', 'clear', 'profile'] as const)('refreshes tool baselines after %s while keeping the turn system prompt free of extension state', async (reset) => {
     const inputs: ModelRequestInput[] = [];
     const bindingRevision = { value: 'binding-1' };
     let extension = 'initial extension state';
@@ -1219,9 +1219,11 @@ describe('AgentLLMRequesterService native tool and shared prompt preparation', (
     if (reset === 'clear') eventBus.publish(new ContextSpliced({ start: 0, deleteCount: 1, messages: [] }));
     if (reset === 'profile') bindingRevision.value = 'binding-2';
     await service.request({ source: { type: 'turn', turnId: 1, step: 2 } });
-    expect(inputs[1]?.systemPrompt).toBe('system\n\nnew extension state');
+    expect(inputs[1]?.systemPrompt).toBe('system');
     expect(inputs[1]?.messages).toEqual(history);
     expect(inputs[1]?.tools?.[0]?.description).toBe('new description');
+    await service.request({ source: { type: 'operation', requestKind: 'test' } });
+    expect(inputs[2]?.systemPrompt).toBe('system\n\nnew extension state');
   });
 
   it('refreshes tool prompt overrides between turns without thawing the active turn', async () => {
@@ -1241,7 +1243,7 @@ describe('AgentLLMRequesterService native tool and shared prompt preparation', (
     expect(inputs[3]?.tools?.[0]?.description).toContain('replacement');
   });
 
-  it.each(['anthropic', 'openai', 'openai_responses', 'google-genai'] as const)('keeps extension updates chronological and tool results adjacent on %s', async (protocol) => {
+  it.each(['anthropic', 'openai', 'openai_responses', 'google-genai'] as const)('keeps turn requests byte-stable and tool results adjacent on %s without rendering prompt sections', async (protocol) => {
     const inputs: ModelRequestInput[] = [];
     const contextMessages = structuredClone(history);
     let text = 'Device: Example Phone';
@@ -1261,48 +1263,52 @@ describe('AgentLLMRequesterService native tool and shared prompt preparation', (
     const updated = inputs[1]!;
     expect(updated.systemPrompt).toBe(inputs[0]?.systemPrompt);
     expect(updated.messages.slice(0, original.length)).toEqual(original);
-    expect(updated.messages.map((message) => message.role)).toEqual(['user', 'assistant', 'tool', 'tool', 'user']);
-    expect(updated.messages.at(-1)?.content[0]).toMatchObject({ type: 'text', text: expect.stringContaining('Device: Example Model Code') });
+    expect(updated.messages.map((message) => message.role)).toEqual(['user', 'assistant', 'tool', 'tool']);
     expect(contextMessages).toEqual(original);
     contextMessages.push({ role: 'assistant', content: [{ type: 'text', text: 'done' }], toolCalls: [] });
     await service.request({ source: { type: 'turn', turnId: 1, step: 3 } });
     expect(inputs[2]?.messages.slice(0, updated.messages.length)).toEqual(updated.messages);
-    expect(inputs[2]?.messages).toHaveLength(contextMessages.length + 1);
+    expect(inputs[2]?.messages).toHaveLength(contextMessages.length);
     contextMessages.push({ role: 'user', content: [{ type: 'text', text: 'next turn' }], toolCalls: [] });
     text = 'Device: Example Phone';
     await service.request({ source: { type: 'turn', turnId: 2, step: 1 } });
     expect(inputs[3]?.systemPrompt).toBe(inputs[0]?.systemPrompt);
-    expect(inputs[3]?.messages.slice(0, inputs[2]!.messages.length)).toEqual(inputs[2]?.messages);
-    expect(inputs[3]?.messages.at(-1)?.content[0]).toMatchObject({ type: 'text', text: expect.stringContaining('Device: Example Phone') });
-    expect(inputs[3]?.messages).toHaveLength(contextMessages.length + 2);
-    expect(renderPromptSections).toHaveBeenCalledTimes(4);
+    expect(inputs[3]?.messages).toEqual(contextMessages);
+    expect(renderPromptSections).not.toHaveBeenCalled();
   });
 
-  it('keeps extension reminders before the active step placeholder when it becomes a tool-call response', async () => {
+  it('keeps a fresh prompt cache window byte-identical across turns while prompt section content changes', async () => {
     const inputs: ModelRequestInput[] = [];
-    const contextMessages = structuredClone(history);
     let text = 'initial state';
+    const renderPromptSections = vi.fn(async () => ({ text, suppressRuntimeContext: false }));
+    const names = ['Bash', 'Read', 'Write'];
+    const tools: ToolInfo[] = names.map((name) => ({
+      name, source: 'builtin', description: `${name} tool`,
+      parameters: { type: 'object', properties: { path: { type: 'string' } } },
+    }));
     const { service } = createService(createRequester({ value: 0 }, null, [], inputs), undefined, {
-      contextMessages, extensions: { renderPromptSections: async () => ({ text, suppressRuntimeContext: false }) },
+      tools, extensions: { renderPromptSections },
     });
+    const capture = (input: ModelRequestInput) => [Buffer.from(JSON.stringify(input.tools)), Buffer.from(input.systemPrompt)] as const;
     await service.request({ source: { type: 'turn', turnId: 1, step: 1 } });
-    contextMessages.push({ role: 'assistant', content: [], toolCalls: [], partial: true });
+    const [baseTools, basePrompt] = capture(inputs[0]!);
     text = 'updated state';
-    await service.request({ source: { type: 'turn', turnId: 1, step: 2 } });
-    const prefix = structuredClone(inputs[1]!.messages);
-    contextMessages[1] = { role: 'assistant', content: [], toolCalls: [
-      { type: 'function', id: 'call-result', name: 'Read', arguments: '{}' },
-    ] };
-    contextMessages.push({ role: 'tool', toolCallId: 'call-result', content: [{ type: 'text', text: 'result' }], toolCalls: [] },
-      { role: 'assistant', content: [], toolCalls: [], partial: true });
-    await service.request({ source: { type: 'turn', turnId: 1, step: 3 } });
-    expect(inputs[2]?.messages.slice(0, prefix.length)).toEqual(prefix);
-    expect(inputs[2]?.messages.map((message) => message.role)).toEqual(['user', 'user', 'assistant', 'tool']);
-    expect(inputs[2]?.messages[1]?.content[0]).toMatchObject({ type: 'text', text: expect.stringContaining('updated state') });
-    expect(contextMessages).toHaveLength(4);
+    await service.request({ source: { type: 'turn', turnId: 2, step: 1 } });
+    const [stepTwoTools, stepTwoPrompt] = capture(inputs[1]!);
+    text = 'third state';
+    await service.request({ source: { type: 'turn', turnId: 3, step: 1 } });
+    const [stepThreeTools, stepThreePrompt] = capture(inputs[2]!);
+    expect(stepTwoTools.equals(baseTools)).toBe(true);
+    expect(stepThreeTools.equals(baseTools)).toBe(true);
+    expect(stepTwoPrompt.equals(basePrompt)).toBe(true);
+    expect(stepThreePrompt.equals(basePrompt)).toBe(true);
+    expect(renderPromptSections).not.toHaveBeenCalled();
+    await service.request({ source: { type: 'operation', requestKind: 'test' } });
+    expect(renderPromptSections).toHaveBeenCalledTimes(1);
+    expect(inputs[3]?.systemPrompt).toContain('third state');
   });
 
-  it('records full provider usage against canonical context anchors after request-only extension updates', async () => {
+  it('records full provider usage against canonical context anchors across turns', async () => {
     const inputs: ModelRequestInput[] = [];
     const requester = createRequester({ value: 0 }, null, [], inputs);
     const original = requester.request.bind(requester);
@@ -1327,7 +1333,7 @@ describe('AgentLLMRequesterService native tool and shared prompt preparation', (
     await service.request({ source: { type: 'turn', turnId: 2, step: 1 } });
     expect(tokenCounting.get().measured).toBe(302);
     expect(params[2]?.usedContextTokens).toBe(202);
-    expect(inputs[2]?.messages).toHaveLength(history.length + 1);
+    expect(inputs[2]?.messages).toHaveLength(history.length);
   });
 
   it('surfaces extension activation and removal while leaving operation and explicit prompt overrides live', async () => {
@@ -1340,7 +1346,7 @@ describe('AgentLLMRequesterService native tool and shared prompt preparation', (
     text = 'Extension enabled';
     await service.request({ source: { type: 'turn', turnId: 2, step: 1 } });
     expect(inputs[1]?.systemPrompt).toBe('system');
-    expect(inputs[1]?.messages.at(-1)?.content[0]).toMatchObject({ type: 'text', text: expect.stringContaining(text) });
+    expect(inputs[1]?.messages).toEqual(history);
     await service.request({ source: { type: 'operation', requestKind: 'test' } });
     expect(inputs[2]?.systemPrompt).toBe('system\n\nExtension enabled');
     expect(inputs[2]?.messages).toEqual(history);
@@ -1350,8 +1356,7 @@ describe('AgentLLMRequesterService native tool and shared prompt preparation', (
     text = '';
     await service.request({ source: { type: 'turn', turnId: 2, step: 3 } });
     expect(inputs[4]?.systemPrompt).toBe('system');
-    expect(inputs[4]?.messages.at(-1)?.content[0]).toMatchObject({ type: 'text', text: expect.stringContaining('No extension prompt sections are active.') });
-    expect(inputs[4]?.messages.slice(0, inputs[1]!.messages.length)).toEqual(inputs[1]?.messages);
+    expect(inputs[4]?.messages).toEqual(history);
   });
 
   it('keeps constructed tools[] and system prompt byte-identical across real SSH host CRUD', async () => {

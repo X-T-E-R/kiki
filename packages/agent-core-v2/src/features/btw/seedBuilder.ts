@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 import { createCompactionSummaryMessage, isRealUserInput } from '#/agent/contextMemory/compactionHandoff';
 import { trimToSettledContextMessages } from '#/agent/contextMemory/settledTrim';
+import { stripSensitivePromptSectionMessages } from '#/agent/extensionPorts/promptSectionInjection';
 import type { ContextMessage } from '#/agent/contextMemory/types';
 import { relayFileReads, renderRelay, type RelayInput } from '#/agent/fullCompaction/relayPackage';
 import type { TodoItem } from '#/session/todo/todoItem';
@@ -30,6 +31,7 @@ export interface BuildBranchSeedInput {
   readonly notes?: TodoNotes;
   readonly meta?: NotesMeta;
   readonly todos: readonly TodoItem[];
+  readonly stripSensitivePromptSections?: boolean;
   readonly estimateText: (text: string) => number;
   readonly summarize?: (history: readonly ContextMessage[], compactCount: number) => Promise<string | undefined>;
 }
@@ -92,7 +94,10 @@ export function extractSeedBaseAnchor(
 }
 
 export async function buildBranchSeedMessages(input: BuildBranchSeedInput): Promise<BuiltBranchSeed> {
-  const settled = trimToSettledContextMessages(input.sourceHistory);
+  const sourceHistory = input.stripSensitivePromptSections === true
+    ? stripSensitivePromptSectionMessages(input.sourceHistory)
+    : input.sourceHistory;
+  const settled = trimToSettledContextMessages(sourceHistory);
   const baseAnchor = extractSeedBaseAnchor(settled);
   if (input.mode === 'verbatim') {
     const messages = settled.map((msg) => msg.inheritedSeed === true ? msg : { ...msg, inheritedSeed: true });

@@ -184,7 +184,7 @@ import {
   projectDynamicToolSchemas,
   type RawBridgeCallRecord,
 } from './dynamicToolProjection';
-import { applyExtensionUpdatesSnapshot, PromptCacheWindow } from './promptCacheWindow';
+import { PromptCacheWindow } from './promptCacheWindow';
 import {
   applyMediaReplacements,
   captureMediaReplacements,
@@ -196,7 +196,6 @@ import {
   type TurnCacheEnvelope,
   type TurnCacheEnvelopeScope,
   type TurnCacheEnvelopeSummary,
-  type TurnCacheExtensionUpdate,
 } from './turnCacheEnvelope';
 import {
   hashAdvertisedProfiles,
@@ -269,8 +268,6 @@ interface ColdCompactionFrozenSnapshot {
   readonly maxCompletionTokens?: number;
   readonly thinkingBudgetOverride?: number;
   readonly maxContextTokens: number;
-  readonly extensionBaselineText: string;
-  readonly extensionUpdates: readonly TurnCacheExtensionUpdate[];
   readonly requestIdentityPolicy: ResolvedRequestIdentityPolicy;
   preBaselinePatchCaptured: boolean;
   preBaselinePatch?: PreBaselineRequestPatch;
@@ -293,8 +290,6 @@ interface ResolvedLLMRequest {
   readonly turnKey: string;
   readonly envelopeScope: TurnCacheEnvelopeScope;
   readonly maxContextTokens: number;
-  readonly extensionBaselineText: string;
-  readonly extensionUpdates: readonly TurnCacheExtensionUpdate[];
   readonly anchorApplied: boolean;
   readonly cognitionRevision?: number;
   readonly bindingRevision?: string;
@@ -1220,8 +1215,6 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
           effectiveThinkingBudget,
           effectiveUsedContextTokens: params.usedContextTokens,
           maxContextTokens: request.maxContextTokens,
-          extensionBaselineText: request.extensionBaselineText,
-          extensionUpdates: request.extensionUpdates,
           projectionPolicy: policy,
           mediaReplacements: mediaReplacements && mediaReplacements.length > 0 ? mediaReplacements : undefined,
           pluginProjectionStrategy: projectionDecision.strategy,
@@ -1821,11 +1814,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
           ? hostIdentity.upstreamRequestHeaders
           : hostIdentity.requestHeaders,
       };
-      const projectedMessages = applyExtensionUpdatesSnapshot(
-        matchedEnvelope.extensionUpdates,
-        rawMessages,
-        cacheInheritance?.baseHistoryLength,
-      );
+      const projectedMessages = [...rawMessages];
       const identityProjection = await this.resolveIdentityProjection(
         identity,
         requester,
@@ -1903,8 +1892,6 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
         turnKey: matchedEnvelope.turnKey,
         envelopeScope,
         maxContextTokens: matchedEnvelope.maxContextTokens,
-        extensionBaselineText: matchedEnvelope.extensionBaselineText,
-        extensionUpdates: matchedEnvelope.extensionUpdates,
         anchorApplied: matchedEnvelope.anchorApplied,
         cognitionRevision: matchedEnvelope.cognitionRevision,
         bindingRevision: matchedEnvelope.bindingRevision,
@@ -1960,11 +1947,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
           ? hostIdentity.upstreamRequestHeaders
           : hostIdentity.requestHeaders,
       };
-      const projectedMessages = applyExtensionUpdatesSnapshot(
-        existingCold.extensionUpdates,
-        rawMessages,
-        cacheInheritance?.baseHistoryLength,
-      );
+      const projectedMessages = [...rawMessages];
       const identityProjection = await this.resolveIdentityProjection(
         identity,
         requester,
@@ -2013,8 +1996,6 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
         turnKey: existingCold.turnKey,
         envelopeScope,
         maxContextTokens: existingCold.maxContextTokens,
-        extensionBaselineText: existingCold.extensionBaselineText,
-        extensionUpdates: existingCold.extensionUpdates,
         anchorApplied: false,
         cognitionRevision: cognitionForScope.revision,
         bindingRevision,
@@ -2134,37 +2115,35 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
       );
     }
     const maxContextTokens = baseParams.maxContextTokens ?? resolved.modelCapabilities.max_context_tokens ?? requester.model.maxContextSize;
-    const sections = await this.extensions?.current?.renderPromptSections({
-      sessionId: this.sessionContext.sessionId, agentId: this.agentContext.agentId, workspaceId: this.sessionContext.workspaceId,
-      profileName: this.profile.data().profileName, modelAlias: resolved.modelAlias, workspaceRoot: this.sessionContext.cwd,
-      trustTier: resolveAgentEffectiveTrustTier({
-        modelAlias: resolved.modelAlias,
-        scope: this.agentContext,
-        models: this.modelService,
-        providers: this.providers,
-        lifecycle: this.agentLifecycle?.current,
-        metadata: this.sessionMetadata,
-      }),
-    });
+    const isTurnRequest = overrides.source?.type === 'turn' && overrides.systemPrompt === undefined;
+    const sectionsText = isTurnRequest
+      ? ''
+      : (await this.extensions?.current?.renderPromptSections({
+          sessionId: this.sessionContext.sessionId, agentId: this.agentContext.agentId, workspaceId: this.sessionContext.workspaceId,
+          profileName: this.profile.data().profileName, modelAlias: resolved.modelAlias, workspaceRoot: this.sessionContext.cwd,
+          trustTier: resolveAgentEffectiveTrustTier({
+            modelAlias: resolved.modelAlias,
+            scope: this.agentContext,
+            models: this.modelService,
+            providers: this.providers,
+            lifecycle: this.agentLifecycle?.current,
+            metadata: this.sessionMetadata,
+          }),
+        }))?.text ?? '';
     const windowKey = JSON.stringify([
       this.states.get(contextWindowEpochKey),
       turnConfig === undefined ? this.profile.data().renderGeneration : turnConfig.renderGeneration,
       bindingRevision,
     ]);
     if (this.promptCacheWindow?.key !== windowKey) this.promptCacheWindow = new PromptCacheWindow(windowKey);
-    const extensionProjection = overrides.source?.type === 'turn' && overrides.systemPrompt === undefined
-      ? this.promptCacheWindow.projectExtensions(sections?.text ?? '', messages)
-      : { text: sections?.text ?? '', messages: [...messages] };
-    const extensionSnapshot = overrides.source?.type === 'turn' && overrides.systemPrompt === undefined
-      ? this.promptCacheWindow.snapshotExtensions()
-      : undefined;
+    const requestMessages = [...messages];
     const systemPrompt = anchoredPrompt ?? (overrides.systemPrompt !== undefined
       ? appendSharedPromptField(
           injectDelegationContext(resolvedSystemPrompt, this.profile.data().boundProfile?.promptBase?.delegationSnippet),
           promptFields, promptVariables,
         )
       : resolvedSystemPrompt);
-    const fullSystemPrompt = extensionProjection.text ? `${systemPrompt}\n\n${extensionProjection.text}` : systemPrompt;
+    const fullSystemPrompt = sectionsText ? `${systemPrompt}\n\n${sectionsText}` : systemPrompt;
     const resolvedTools = this.toolsForRequest(overrides, promptFields, promptVariables, this.promptCacheWindow);
 
     let effectiveMaxCompletionTokensParam = budgetParams?.maxCompletionTokens ?? baseParams.maxCompletionTokens;
@@ -2173,7 +2152,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
       const estimatedInputTokens = this.tokenCounting.requestSize({
         systemPrompt: fullSystemPrompt,
         tools: providerVisibleTools(resolvedTools),
-        messages: extensionProjection.messages,
+        messages: requestMessages,
       });
       const effectiveEffort = overrides.thinkingEffort ?? baseParams.thinkingEffort ?? resolved.thinkingLevel;
       const hasAnthropicBudgetThinking =
@@ -2211,8 +2190,6 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
       headers: identityProjection.headers,
       requestIdentity: identityProjection.wire,
     };
-    const extensionBaselineText = extensionSnapshot?.baseline ?? extensionProjection.text;
-    const extensionUpdates = extensionSnapshot?.updates ?? [];
     if (coldFreezeKey !== undefined) {
       if (this.coldCompactionSnapshots.size >= 8) {
         const oldest = this.coldCompactionSnapshots.keys().next().value;
@@ -2233,8 +2210,6 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
         maxCompletionTokens: effectiveMaxCompletionTokensParam,
         thinkingBudgetOverride: coldThinkingBudgetOverride,
         maxContextTokens,
-        extensionBaselineText,
-        extensionUpdates,
         requestIdentityPolicy: requestIdentity,
         preBaselinePatchCaptured: false,
       });
@@ -2251,14 +2226,12 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
       systemPrompt: fullSystemPrompt,
       tools: resolvedTools,
       responseFormat: overrides.responseFormat,
-      messages: extensionProjection.messages,
+      messages: requestMessages,
       contextMessages: [...messages],
       source: overrides.source,
       turnKey,
       envelopeScope,
       maxContextTokens,
-      extensionBaselineText,
-      extensionUpdates,
       anchorApplied: anchoredPrompt !== undefined,
       cognitionRevision: cognition.revision,
       bindingRevision,

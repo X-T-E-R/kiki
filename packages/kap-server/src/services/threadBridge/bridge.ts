@@ -150,7 +150,8 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
   private readonly lifetime = new AbortController();
   private timer?: ReturnType<typeof setInterval>;
   private connectionSubscription?: { dispose(): void };
-  private remoteToolConnectionSignature = '';
+  private remoteToolConnectionSignatures = new Map<string, string>();
+  private readonly toolListLastGood = new Map<string, RemoteBorrowedSpaceCatalog>();
   private readonly threads: IThreadCommunicationService;
   private readonly sessions: ISessionIndex;
   private readonly mailbox: IThreadMailboxStore;
@@ -165,25 +166,61 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     this.changeListeners.add(listener);
     return { dispose: () => { this.changeListeners.delete(listener); } };
   }
-  private computeRemoteToolConnectionSignature(): string {
+  private computeRemoteToolConnectionSignatures(): { signatures: Map<string, string>; eligibility: Map<string, boolean> } {
     const relevantIds = new Set(this.state.outbound.filter((entry) => !entry.grant.revoked).map((entry) => entry.connectionId));
-    if (relevantIds.size === 0) return '';
-    return this.connections.list()
-      .filter((record) => relevantIds.has(record.id))
-      .toSorted((a, b) => a.id.localeCompare(b.id))
-      .map((record) => `${record.id}:${record.enabled ? 1 : 0}:${record.state}:${record.label}:${record.summary?.value.platform ?? ''}:${record.summary?.value.borrowable_tool_count ?? ''}`)
-      .join('|');
+    const linkFolds = new Map<string, string[]>();
+    for (const entry of this.state.outbound) {
+      const fold = `${entry.grant.id}:${entry.grant.revision}:${entry.enabled ? 1 : 0}:${entry.grant.enabled ? 1 : 0}:${entry.grant.revoked ? 1 : 0}:${entry.borrowTools === false ? 0 : 1}:${entry.grant.expiresAt}:${[...entry.grant.operations].toSorted().join(',')}:${entry.grant.sourceScope.workspaceId}/${entry.grant.sourceScope.sessionId ?? '*'}/${entry.grant.targetScope.workspaceId}/${entry.grant.targetScope.sessionId ?? '*'}`;
+      const list = linkFolds.get(entry.connectionId);
+      if (list === undefined) linkFolds.set(entry.connectionId, [fold]);
+      else list.push(fold);
+    }
+    const signatures = new Map<string, string>();
+    const eligibility = new Map<string, boolean>();
+    if (relevantIds.size === 0) return { signatures, eligibility };
+    for (const record of this.connections.list()) {
+      if (!relevantIds.has(record.id)) continue;
+      const eligible = record.enabled && !['disabled', 'authentication_required', 'identity_changed'].includes(record.state);
+      eligibility.set(record.id, eligible);
+      const linkFold = (linkFolds.get(record.id) ?? []).toSorted().join('|');
+      signatures.set(record.id, `${record.id}:${record.enabled ? 1 : 0}:${record.state}:${eligible ? 1 : 0}:${record.label}:${record.summary?.value.platform ?? ''}:${record.summary?.value.borrowable_tool_count ?? ''}#${linkFold}`);
+    }
+    return { signatures, eligibility };
+  }
+  private syncRemoteToolSurface(): boolean {
+    const { signatures: next, eligibility } = this.computeRemoteToolConnectionSignatures();
+    const previous = this.remoteToolConnectionSignatures;
+    const affected = new Set<string>();
+    for (const [id, signature] of next) {
+      if (previous.get(id) !== signature) affected.add(id);
+    }
+    for (const id of previous.keys()) {
+      if (!next.has(id)) affected.add(id);
+    }
+    this.remoteToolConnectionSignatures = next;
+    if (affected.size === 0) return false;
+    for (const id of affected) {
+      const prefix = `${id}|`;
+      for (const key of this.toolListFailedUntil.keys()) {
+        if (key.startsWith(prefix)) this.toolListFailedUntil.delete(key);
+      }
+      if (eligibility.get(id) !== true) {
+        for (const key of this.toolListLastGood.keys()) {
+          if (key.startsWith(prefix)) this.toolListLastGood.delete(key);
+        }
+      }
+    }
+    return true;
   }
   private notifyRemoteTools(): void {
-    this.toolListFailedUntil.clear();
     try {
       remoteSpaceToolCapability(this.core.accessor.get(IRemoteSpaceToolBridgeService)).notifyChanged();
     } catch {}
   }
   private emitChange(): void {
-    this.remoteToolConnectionSignature = this.computeRemoteToolConnectionSignature();
+    const surfaceChanged = this.syncRemoteToolSurface();
     for (const listener of this.changeListeners) listener();
-    this.notifyRemoteTools();
+    if (surfaceChanged) this.notifyRemoteTools();
   }
   async ready(): Promise<void> {
     let rawText: string | undefined;
@@ -220,15 +257,13 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
         }
       }
     }
-    this.remoteToolConnectionSignature = this.computeRemoteToolConnectionSignature();
+    this.remoteToolConnectionSignatures = this.computeRemoteToolConnectionSignatures().signatures;
     spaceThreadCapability(this.threads)[SPACE_THREAD_ROUTER](this);
     try {
       remoteSpaceToolCapability(this.core.accessor.get(IRemoteSpaceToolBridgeService))[REMOTE_SPACE_TOOL_ROUTER](this);
     } catch {}
     this.connectionSubscription = this.connections.onDidChange(() => {
-      const nextSignature = this.computeRemoteToolConnectionSignature();
-      if (nextSignature === this.remoteToolConnectionSignature) return;
-      this.remoteToolConnectionSignature = nextSignature;
+      if (!this.syncRemoteToolSurface()) return;
       this.notifyRemoteTools();
     });
     this.timer = setInterval(() => { void this.retry().catch(() => {}); }, 1000); this.timer.unref();
@@ -1113,11 +1148,21 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
       const scopeKey = `${candidate.connectionId}|${candidate.grant.target.homeId}|${candidate.grant.target.hostId}|${candidate.grant.targetScope.workspaceId}`;
       if (!byScope.has(scopeKey)) byScope.set(scopeKey, candidate);
     }
+    const liveGrantIds = new Set(this.state.outbound.map((entry) => entry.grant.id));
+    for (const key of this.toolListLastGood.keys()) {
+      const grantId = key.split('|').at(-2);
+      if (grantId !== undefined && !liveGrantIds.has(grantId)) this.toolListLastGood.delete(key);
+    }
+    while (this.toolListLastGood.size > 32) {
+      const oldest = this.toolListLastGood.keys().next().value;
+      if (oldest === undefined) break;
+      this.toolListLastGood.delete(oldest);
+    }
     const catalogs = await Promise.all([...byScope.entries()].map(async ([scopeKey, link]): Promise<RemoteBorrowedSpaceCatalog | undefined> => {
       const flightKey = `${scopeKey}|${link.grant.id}|${link.grant.revision}`;
       const failedUntil = this.toolListFailedUntil.get(flightKey);
       if (failedUntil !== undefined) {
-        if (failedUntil > Date.now()) return undefined;
+        if (failedUntil > Date.now()) return this.toolListLastGood.get(flightKey);
         this.toolListFailedUntil.delete(flightKey);
       }
       let flight = this.toolListInFlight.get(flightKey);
@@ -1134,18 +1179,23 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
             }, this.lifetime.signal);
             const parsed = bridgeToolsListResultSchema.parse(raw);
             this.toolListFailedUntil.delete(flightKey);
-            return {
+            const catalog = {
               bridgeId: verified.grant.id,
               connectionId: verified.connectionId,
               spaceLabel: parsed.spaceLabel || record.label,
               platform: parsed.platform,
               tools: parsed.tools,
             };
-          } catch {
+            this.toolListLastGood.delete(flightKey);
+            this.toolListLastGood.set(flightKey, catalog);
+            return catalog;
+          } catch (error) {
             if (!this.lifetime.signal.aborted) {
               this.toolListFailedUntil.set(flightKey, Date.now() + REMOTE_TOOLS_LIST_FAILURE_COOLDOWN_MS);
             }
-            return undefined;
+            const authoritative = error instanceof AdmissionError && error.status < 500 || isError2(error);
+            if (authoritative) this.toolListLastGood.delete(flightKey);
+            return authoritative ? undefined : this.toolListLastGood.get(flightKey);
           } finally {
             if (this.toolListInFlight.get(flightKey) === flight) {
               this.toolListInFlight.delete(flightKey);

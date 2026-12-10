@@ -59,6 +59,8 @@ import {
 import { IAgentLifecycleService, MAIN_AGENT_ID, type AgentRemovalMode } from '#/session/agentLifecycle/agentLifecycle';
 import { ensureMainAgent } from '#/session/agentLifecycle/mainAgent';
 import { IAgentProfileService } from '#/agent/profile/profile';
+import { resolveAgentEffectiveTrustTier } from '#/agent/profile/trustTier';
+import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { ISessionDeliveryService, resolveCreateDeliveryMode } from '#/session/delivery/delivery';
 import { IAgentUsageService } from '#/agent/usage/usage';
 import { isSubagentMeta, labelsFromAgentMeta, subagentParentAgentId, subagentProfileName, subagentWorkspaceRoots } from '#/session/agentLifecycle/subagentMetadata';
@@ -107,6 +109,7 @@ import { repairWireJournal } from '#/wire/repair';
 import { WIRE_TRANSCRIPT_RECEIPT_KEY } from '#/wire/transcriptReceipt';
 import { IModelService } from '#/kosong/model/model';
 import { IProviderService } from '#/kosong/provider/provider';
+import { isUntrustedTrustTier } from '#/kosong/provider/trustTier';
 import { IWorkspaceContext } from '#/workspace/workspaceContext/workspaceContext';
 import { IUserAgentProfileLoader } from '#/workspace/workspaceAgentProfileLoader/userAgentProfileLoader';
 import { IPluginAgentProfileLoader } from '#/workspace/workspaceAgentProfileLoader/pluginAgentProfileLoader';
@@ -1875,7 +1878,16 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
           const mainTodos = readTodoState(mainStates.get(todoKey));
           const mainEpoch = mainStates.get(contextWindowEpochKey);
           const tokenCounting = mainHandle.accessor.get(IAgentTokenCountingService);
+          const forkMainUntrusted = isUntrustedTrustTier(resolveAgentEffectiveTrustTier({
+            modelAlias: mainHandle.accessor.get(IAgentProfileService).data().modelAlias,
+            scope: mainHandle.accessor.get(IAgentScopeContext),
+            models: this.models,
+            providers: this.providers,
+            lifecycle: target.accessor.get(IAgentLifecycleService),
+            metadata: target.accessor.get(ISessionMetadata),
+          }));
           const built = await buildBranchSeedMessages({
+            stripSensitivePromptSections: forkMainUntrusted,
             mode: opts.seed,
             carry: opts.carry,
             sourceHistory: mainContext.get(),

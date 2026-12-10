@@ -14,6 +14,11 @@ export interface ToolAnnouncementEntry {
   readonly description: string;
 }
 
+/** Deterministic UTF-16 code-unit comparator for tool-name ordering; unlike localeCompare it does not depend on host locale. */
+export function compareToolNames(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export function isDynamicToolSchemaMessage(message: ContextMessage): boolean {
   return message.tools !== undefined && message.tools.length > 0;
 }
@@ -163,7 +168,7 @@ export function selectBoundedDeferredTools<T extends ToolAnnouncementEntry>(
     chars += lineChars;
   }
   if (selected.length === tools.length) return { selected: tools, omitted: 0 };
-  selected.sort((a, b) => a.name.localeCompare(b.name));
+  selected.sort((a, b) => compareToolNames(a.name, b.name));
   return { selected, omitted: tools.length - selected.length };
 }
 

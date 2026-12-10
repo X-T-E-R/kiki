@@ -1072,14 +1072,14 @@ export class PluginHostService extends Service implements IPluginHostService {
     const workspaceId = context.workspaceId ?? await this.resolvePluginSessionWorkspaceId(context.sessionId);
     if (this.usage !== undefined) {
       const allowed = await this.usage.allows(workspaceId, pluginId, context.sessionId);
-      if (!allowed) return undefined;
+      if (!allowed) return '';
     }
     const runtime = this.cordis?.current;
     const gate = runtime === undefined
       ? undefined
       : runtime.admissionGateForAgent(context.sessionId, context.agentId)
         ?? runtime.admissionGateForSession(context.sessionId);
-    if (gate?.revoked === true) return undefined;
+    if (gate?.revoked === true) return '';
 
     const cooldownKey = pluginId.toLowerCase();
     const extGeneration = this.extensionGenerations.get(cooldownKey) ?? 0;
@@ -1161,7 +1161,7 @@ export class PluginHostService extends Service implements IPluginHostService {
     if ((this.extensionGenerations.get(cooldownKey) ?? 0) === extGeneration) {
       this.e5TimeoutCooldowns.delete(cooldownKey);
     }
-    return formatPluginPromptContextValue(result.value);
+    return formatPluginPromptContextValue(result.value) ?? '';
   }
 
   private async reconcilePreservedHosts(): Promise<void> {

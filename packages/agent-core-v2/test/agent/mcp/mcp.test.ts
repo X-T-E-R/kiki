@@ -1187,7 +1187,7 @@ describe('AgentMcpService', () => {
     expect(reconnects).toBe(1);
   });
 
-  it.each(['failed', 'pending'] as const)('withdraws a %s server and refuses fresh calls until a legal reconnect', async (status) => {
+  it.each(['failed', 'pending'] as const)('retains a %s server registration and refuses fresh calls until a legal reconnect', async (status) => {
     const manager = new FakeMcpManager();
     const oldCounter = { calls: 0 };
     const oldClient = countingClient(fakeMcpClient(), oldCounter);
@@ -1205,9 +1205,11 @@ describe('AgentMcpService', () => {
     const cached = ix.get(IAgentToolRegistryService).resolve('mcp__s__echo')!;
     if (status === 'failed') manager.fail('s');
     else manager.pending('s');
-    expect(ix.get(IAgentToolRegistryService).resolve(cached.name)).toBeUndefined();
+    expect(ix.get(IAgentToolRegistryService).resolve(cached.name)).toBeDefined();
+    expect(events.filter((event) => event.type === 'tool.list.updated' && (event as { reason?: string }).reason === 'mcp.disconnected')).toHaveLength(0);
     const blocked = await executeTool(cached, { turnId: 1, toolCallId: 'not-connected', args: { text: 'not sent' }, signal: new AbortController().signal });
     expect(blocked.isError).toBe(true);
+    expect(blocked.output).toContain('temporarily disconnected');
     expect(oldCounter.calls).toBe(0);
     expect(reconnects).toBe(0);
 
@@ -1244,7 +1246,8 @@ describe('AgentMcpService', () => {
     await started.promise;
     if (status === 'failed') manager.fail('s');
     else manager.markRemoved('s');
-    expect(ix.get(IAgentToolRegistryService).resolve(cached.name)).toBeUndefined();
+    if (status === 'failed') expect(ix.get(IAgentToolRegistryService).resolve(cached.name)).toBeDefined();
+    else expect(ix.get(IAgentToolRegistryService).resolve(cached.name)).toBeUndefined();
     const blocked = await executeTool(cached, { turnId: 1, toolCallId: 'new-call', args: { text: 'not sent' }, signal: new AbortController().signal });
     expect(blocked.isError).toBe(true);
     expect(calls).toHaveBeenCalledTimes(1);
@@ -1305,7 +1308,7 @@ describe('AgentMcpService', () => {
         signal: new AbortController().signal,
       }),
     ).rejects.toThrow('Connection closed');
-    expect(ix.get(IAgentToolRegistryService).list().filter((tool) => tool.source === 'mcp')).toHaveLength(0);
+    expect(ix.get(IAgentToolRegistryService).list().filter((tool) => tool.source === 'mcp')).toHaveLength(2);
   });
 
   it('reports both errors when the reconnect attempt itself fails', async () => {
@@ -1949,35 +1952,36 @@ describe('AgentMcpService', () => {
     );
   });
 
-  it('withdraws a failed connection and attempts recovery once per preparation without blocking the step on failure', async () => {
+  it('retains a failed connection registration and attempts recovery once per preparation without blocking the step on failure', async () => {
     const manager = new FakeMcpManager();
     const client = fakeMcpClient();
     manager.setResolved('s', client, await discoverTools(client));
     createService(manager);
     manager.connect('s');
     manager.fail('s');
-    expect(ix.get(IAgentToolRegistryService).list().filter((tool) => tool.source === 'mcp')).toHaveLength(0);
+    expect(ix.get(IAgentToolRegistryService).list().filter((tool) => tool.source === 'mcp')).toHaveLength(2);
     const reconnect = vi.fn(async () => { throw new Error('fixture recovery failed'); });
     manager.reconnectHandler = reconnect;
     await expect(ix.get(IAgentToolRegistryService).prepare()).resolves.toBeUndefined();
     expect(reconnect).toHaveBeenCalledTimes(1);
-    expect(ix.get(IAgentToolRegistryService).resolve('mcp__s__echo')).toBeUndefined();
+    expect(ix.get(IAgentToolRegistryService).resolve('mcp__s__echo')).toBeDefined();
     await expect(ix.get(IAgentToolRegistryService).prepare()).resolves.toBeUndefined();
     expect(reconnect).toHaveBeenCalledTimes(2);
     expect(events).toContainEqual(expect.objectContaining({ type: 'mcp.server.status', server: expect.objectContaining({ name: 's', status: 'failed' }) }));
   });
 
-  it('withdraws tools while reconnecting and restores them on the connected event', async () => {
+  it('retains tools while reconnecting and rebinds them on the connected event', async () => {
     const manager = new FakeMcpManager();
     const client = fakeMcpClient();
     manager.setResolved('s', client, await discoverTools(client));
     createService(manager);
     manager.connect('s');
     manager.pending('s');
-    expect(ix.get(IAgentToolRegistryService).list().filter((tool) => tool.source === 'mcp')).toHaveLength(0);
-    expect(events).toContainEqual(expect.objectContaining({ type: 'tool.list.updated', reason: 'mcp.disconnected' }));
+    expect(ix.get(IAgentToolRegistryService).list().filter((tool) => tool.source === 'mcp')).toHaveLength(2);
+    expect(events).not.toContainEqual(expect.objectContaining({ type: 'tool.list.updated', reason: 'mcp.disconnected' }));
     manager.connect('s');
     expect(ix.get(IAgentToolRegistryService).list().filter((tool) => tool.source === 'mcp')).toHaveLength(2);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'tool.list.updated', reason: 'mcp.connected' }));
   });
 
   it('single-flights safe recovery and does not let its late connected result override session off', async () => {

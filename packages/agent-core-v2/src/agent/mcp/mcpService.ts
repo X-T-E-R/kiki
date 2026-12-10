@@ -538,7 +538,10 @@ export class AgentMcpService extends Service implements IAgentMcpService {
       this.registerConnectedMcpServer(entry);
       return;
     }
-    if (entry.status !== 'failed' && entry.status !== 'pending') this.reconnectableServerTools.delete(entry.name);
+    if (entry.status === 'failed' || entry.status === 'pending') {
+      return;
+    }
+    this.reconnectableServerTools.delete(entry.name);
     this.computerSessions.delete(entry.name);
     if (entry.status === 'needs-auth') {
       this.registerNeedsAuthMcpServer(entry);
@@ -653,16 +656,29 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     } });
   }
 
-  private gateSessionCall(serverName: string, computer: boolean, admitCall: (() => Promise<{ release(): void } | undefined>) | undefined): () => Promise<{ release(): void } | undefined> {
+  private gateSessionCall(serverName: string, computer: boolean, admitCall: (() => Promise<{ release(): void } | undefined>) | undefined): {
+    readonly admitCall: () => Promise<{ release(): void } | undefined>;
+    readonly unavailableReason: () => string | undefined;
+  } {
     const available = () => !this.sessionServerOff(serverName) &&
       this.mcpHandle.connectionManager.get(serverName)?.status === 'connected' &&
       (!computer || this.computerAdmitted());
-    return async () => {
-      if (!available()) return undefined;
-      const lease = admitCall === undefined ? { release() {} } : await admitCall();
-      if (available()) return lease;
-      lease?.release();
-      return undefined;
+    return {
+      admitCall: async () => {
+        if (!available()) return undefined;
+        const lease = admitCall === undefined ? { release() {} } : await admitCall();
+        if (available()) return lease;
+        lease?.release();
+        return undefined;
+      },
+      unavailableReason: () => {
+        if (available()) return undefined;
+        const status = this.mcpHandle.connectionManager.get(serverName)?.status;
+        if (!this.sessionServerOff(serverName) && (status === 'failed' || status === 'pending')) {
+          return `MCP server "${serverName}" is temporarily disconnected. It reconnects automatically; retry the call once it is back instead of treating the tool as removed.`;
+        }
+        return undefined;
+      },
     };
   }
 
@@ -772,7 +788,8 @@ export class AgentMcpService extends Service implements IAgentMcpService {
             sessionId: this.sessionContext.sessionId,
             agentId: this.agentScope?.current?.agentId,
             subagentDefault: isEphemeralServer && !inheritEphemeral ? 'opt-in' : undefined,
-            admitCall: callAdmission,
+            admitCall: callAdmission.admitCall,
+            unavailableReason: callAdmission.unavailableReason,
             onUnauthorized: (error, failedClient) =>
               this.mcpHandle.connectionManager.markNeedsAuth(serverName, error, failedClient),
             originalsDir: sessionMediaOriginalsDir(this.sessionContext.sessionDir),
