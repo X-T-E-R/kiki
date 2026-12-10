@@ -12,18 +12,15 @@
  */
 export function formatTokenCount(n: number): string {
   if (!Number.isFinite(n) || n < 0) return '0';
-  if (n >= 1024 * 1024) return `${trimDecimal(n / (1024 * 1024))}M`;
-  if (n >= 1024) {
-    const k = n / 1024;
-    return `${k >= 100 ? Math.round(k) : trimDecimal(k)}k`;
+  if (n < 1024) return String(n);
+  let value = n;
+  for (const unit of 'kMBTPE') {
+    value /= 1024;
+    if (value >= 1024) continue;
+    const rounded = unit === 'k' && value >= 100 ? Math.round(value) : Number(value.toFixed(1));
+    if (rounded < 1024) return `${rounded}${unit}`;
   }
-  return String(n);
-}
-
-/** One decimal place, dropping a redundant ".0" ("1.0" → "1", "1.5" stays). */
-function trimDecimal(v: number): string {
-  const s = v.toFixed(1);
-  return s.endsWith('.0') ? s.slice(0, -2) : s;
+  return n.toExponential(0).replace('e+', 'e');
 }
 
 /**

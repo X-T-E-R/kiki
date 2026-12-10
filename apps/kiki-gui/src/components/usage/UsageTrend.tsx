@@ -8,7 +8,7 @@
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 
-import { formatCostUsd, formatGrouped } from '@kiki/session-core/util';
+import { formatCompactCostUsd, formatCostUsd, formatGrouped } from '@kiki/session-core/util';
 
 import { useI18n } from '../../i18n';
 import { compactIdentifier } from '../../lib/compactIdentifier';
@@ -226,7 +226,7 @@ export function TrendChart({
       ? formatCachePercent(value)
       : metric === 'tokens'
         ? time.formatTokens(value)
-        : formatCostUsd(value);
+        : formatCompactCostUsd(value);
 
   const allowedGranularities = useMemo(
     () => allowedGranularitiesForRange(filters.range, filters.startAt, filters.endAt),
@@ -333,7 +333,7 @@ export function TrendChart({
 
   const axisTickIndices = useMemo(() => {
     if (geometry.points.length === 0) return new Set<number>();
-    const minPxGap = filters.granularity === 'hour' ? 48 : 56;
+    const minPxGap = filters.granularity === 'hour' ? 52 : 60;
     const chosen: number[] = [];
     let lastX = Number.NEGATIVE_INFINITY;
     for (let idx = 0; idx < geometry.points.length; idx += 1) {
@@ -477,6 +477,12 @@ export function TrendChart({
                 </span>
               </div>
               <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] leading-4 text-[var(--kiki-chart-label)] tabular-nums">
+                {metric === 'cost' && !unknownTotal && !bCostUnknown && bCost >= 1000 ? (
+                  <span className="text-ink">{formatCostUsd(bCost)}</span>
+                ) : null}
+                {metric === 'tokens' && !unknownTotal && bTokens >= 1_000_000 ? (
+                  <span className="text-ink">{formatGrouped(bTokens)}</span>
+                ) : null}
                 {metric !== 'cost' ? <span className="text-ink">{unknownTotal || bCostUnknown ? '—' : formatCostUsd(bCost)}</span> : null}
                 {metric !== 'tokens' ? <span className="text-ink">{unknownTotal ? '—' : time.formatTokens(bTokens)}</span> : null}
                 {metric !== 'cache' && bCache !== null ? (
@@ -541,7 +547,7 @@ export function TrendChart({
             {peakIndex >= 0 && peakValue > 0 && geometry.points[peakIndex] !== undefined ? (() => {
               const pPt = geometry.points[peakIndex]!;
               const leftPct = (pPt.x / plotWidth) * 100;
-              const alignClass = leftPct < 10 ? 'translate-x-0' : leftPct > 90 ? '-translate-x-full' : '-translate-x-1/2';
+              const alignClass = leftPct < 14 ? 'translate-x-0' : leftPct > 86 ? '-translate-x-full' : '-translate-x-1/2';
               return (
                 <span
                   aria-hidden
@@ -578,6 +584,7 @@ export function TrendChart({
             {geometry.inProgressPoints[0] !== undefined && geometry.inProgressPoints[0].index !== peakIndex ? (() => {
               const ip = geometry.inProgressPoints[0];
               const leftPct = (ip.x / plotWidth) * 100;
+              const alignClass = leftPct < 14 ? 'translate-x-0' : leftPct > 86 ? '-translate-x-full' : '-translate-x-1/2';
               return (
                 <span
                   aria-hidden
@@ -585,7 +592,7 @@ export function TrendChart({
                     left: `${leftPct}%`,
                     top: `${Math.max(2, ip.yTotal - 17)}px`,
                   }}
-                  className="pointer-events-none absolute z-10 -translate-x-1/2 whitespace-nowrap font-sans text-[12px] leading-4 tracking-normal text-[var(--kiki-chart-label)]"
+                  className={`pointer-events-none absolute z-10 whitespace-nowrap font-sans text-[12px] leading-4 tracking-normal text-[var(--kiki-chart-label)] ${alignClass}`}
                 >
                   {t('usage.trend.inProgress')}
                 </span>
@@ -602,9 +609,15 @@ export function TrendChart({
                 const costUnknownAll = bucket.groups.length > 0 && bucket.groups.every((g) => g.cost_unknown === true) && bucketCost(bucket) === 0;
                 const leftPct = plotWidth > 0 ? (pt.slotLeft / plotWidth) * 100 : 0;
                 const widthPct = plotWidth > 0 ? (pt.slotWidth / plotWidth) * 100 : 100;
+                const bTok = bucketTokens(bucket);
+                const tokenText = tokenUnknown
+                  ? '—'
+                  : bTok >= 1000
+                    ? `${time.formatTokens(bTok)} (${formatGrouped(bTok)})`
+                    : time.formatTokens(bTok);
                 const title = [
                   bucketLabel(bucket, filters.granularity, locale),
-                  `${tokenUnknown ? '—' : time.formatTokens(bucketTokens(bucket))} ${t('usage.col.tokens')}`,
+                  `${tokenText} ${t('usage.col.tokens')}`,
                   tokenUnknown || costUnknownAll ? '—' : formatCostUsd(bucketCost(bucket)),
                   `${t('usage.trend.metric.cache')} ${formatPercent(bucketCacheHit(bucket))}`,
                   ...(pt.isInProgress ? [t('usage.trend.inProgress')] : []),
@@ -660,9 +673,9 @@ export function TrendChart({
               if (!axisTickIndices.has(index)) return null;
               const pt = geometry.points[index]!;
               const leftPct = plotWidth > 0 ? (pt.x / plotWidth) * 100 : 50;
-              const alignClass = leftPct < 6
+              const alignClass = leftPct < 10
                 ? 'translate-x-0 text-left'
-                : leftPct > 94
+                : leftPct > 90
                   ? '-translate-x-full text-right'
                   : '-translate-x-1/2 text-center';
               return (

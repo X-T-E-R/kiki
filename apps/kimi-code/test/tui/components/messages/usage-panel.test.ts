@@ -31,6 +31,7 @@ describe('UsagePanelComponent', () => {
             },
           },
         },
+        sessionCostUsd: 4_140.05,
         contextUsage: 0.25,
         contextTokens: 2500,
         maxContextTokens: 10000,
@@ -47,6 +48,9 @@ describe('UsagePanelComponent', () => {
 
       expect(lines).toContain('Session usage');
       expect(lines).toContain('  kimi  input 2k  output 250  total 2.2k');
+      expect(lines).toContain('  estimated cost  $4.14k');
+      const narrowPanel = new UsagePanelComponent(() => lines, 'primary').render(32).map(strip);
+      expect(narrowPanel.join('\n')).toContain('$4,140.05');
       expect(lines).toContain('Context window');
       expect(lines.join('\n')).toContain('25%');
       expect(lines).toContain('Plan usage');

@@ -455,8 +455,9 @@ describe('UsagePage (V2)', () => {
     expect(container.querySelector('[data-usage-summary-cost]')?.textContent).toContain('3.25');
     cost = 7.5;
     await act(async () => { notify({ sessionId: 'usage-session', agentId: 'main' }); });
-    for (let i = 0; i < 5; i += 1) await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
-    expect(container.querySelector('[data-usage-summary-cost]')?.textContent).toContain('7.50');
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-usage-summary-cost]')?.textContent).toContain('7.50');
+    }, { timeout: 2000 });
     expect(on).toHaveBeenCalledTimes(1);
     off();
     expect(dispose).toHaveBeenCalledTimes(1);
@@ -490,7 +491,7 @@ describe('UsagePage (V2)', () => {
     await act(async () => { items[1]!.click(); });
     await vi.waitFor(() => {
       expect(container.querySelector('[data-location-probe]')?.textContent).toBe('/usage?panel=export');
-    });
+    }, { timeout: 10_000 });
     // Export is a view without a tab: no tab claims to be current.
     expect(container.querySelector('[data-usage-panel][aria-current="page"]')).toBeNull();
     await act(async () => { root.unmount(); });
@@ -612,11 +613,13 @@ describe('UsagePage (V2)', () => {
   it('renders ProviderQuotaPanel when panel=quota', async () => {
     const { container, root } = await renderPage('/usage?panel=quota');
     expect(container.querySelector('[data-usage-panel="quota"]')?.getAttribute('aria-current')).toBe('page');
-    expect(container.querySelector('[data-provider-quota-panel]')).not.toBeNull();
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-provider-quota-panel]')).not.toBeNull();
+    }, { timeout: 10_000 });
     expect(container.querySelector('[data-request-governance]')).toBeNull();
     expect(container.querySelector('[data-usage-filters]')).toBeNull();
     await act(async () => { root.unmount(); });
-  });
+  }, 15_000);
 
   it.each(['realtime', 'limits'] as const)('preserves the %s deep link in the combined Live tab and opens #usage-limits inline for limits', async (panel) => {
     const { container, root } = await renderPage(`/usage?panel=${panel}`);
@@ -1299,8 +1302,11 @@ describe('UsagePage (V2)', () => {
     for (let i = 0; i < 5; i += 1) await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     const row = container.querySelector<HTMLElement>('[data-usage-breakdown-row="k2-thinking"]')!;
     await act(async () => { row.querySelector<HTMLButtonElement>('button[aria-expanded]')!.click(); });
+    const callsBeforeTrace = getUsage.mock.calls.length;
     await act(async () => { row.querySelector<HTMLButtonElement>('[data-usage-source-sessions]')!.click(); });
-    for (let i = 0; i < 5; i += 1) await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    await vi.waitFor(() => {
+      expect(getUsage.mock.calls.length).toBeGreaterThan(callsBeforeTrace);
+    }, { timeout: 10_000 });
     const trace = getUsage.mock.calls.at(-1)![0] as Record<string, unknown>;
     // The row's own axis narrows to its raw value; the page's provider stays,
     // so the trace cannot widen to the same model under another provider.
@@ -1323,8 +1329,11 @@ describe('UsagePage (V2)', () => {
       .find((candidate) => candidate.textContent?.includes('kimi'))!;
     expect(row.dataset['usageBreakdownRow']?.startsWith('provider:')).toBe(true);
     await act(async () => { row.querySelector<HTMLButtonElement>('button[aria-expanded]')!.click(); });
+    const callsBeforeTrace = getUsage.mock.calls.length;
     await act(async () => { row.querySelector<HTMLButtonElement>('[data-usage-source-sessions]')!.click(); });
-    for (let i = 0; i < 5; i += 1) await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    await vi.waitFor(() => {
+      expect(getUsage.mock.calls.length).toBeGreaterThan(callsBeforeTrace);
+    }, { timeout: 10_000 });
     const trace = getUsage.mock.calls.at(-1)![0] as Record<string, unknown>;
     // Provider axis: the row replaces the provider value...
     expect(trace['provider']).toBe('kimi');
@@ -1345,8 +1354,11 @@ describe('UsagePage (V2)', () => {
       .find((candidate) => candidate.textContent?.includes('explore'))!;
     expect(row.dataset['usageBreakdownRow']?.startsWith('profile:')).toBe(true);
     await act(async () => { row.querySelector<HTMLButtonElement>('button[aria-expanded]')!.click(); });
+    const callsBeforeTrace = getUsage.mock.calls.length;
     await act(async () => { row.querySelector<HTMLButtonElement>('[data-usage-source-sessions]')!.click(); });
-    for (let i = 0; i < 5; i += 1) await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    await vi.waitFor(() => {
+      expect(getUsage.mock.calls.length).toBeGreaterThan(callsBeforeTrace);
+    }, { timeout: 10_000 });
     const trace = getUsage.mock.calls.at(-1)![0] as Record<string, unknown>;
     expect(trace['dimension']).toBe('profile');
     expect(trace['profile']).toEqual(['explore']);
@@ -2834,5 +2846,158 @@ describe('UsagePage redesign: multi-select filter bar, KPI metrics & zero defens
     expect(mainCalls().at(-1)?.[0]).toMatchObject({ range: 'this_month', granularity: 'day' });
 
     await act(async () => { root.unmount(); });
+  });
+
+  it('formats billion/trillion tokens and compact USD costs with exact tooltips and sub-details across ring, trend peak, sources and compare', async () => {
+    const day1 = new Date(2026, 8, 1).getTime();
+    const day2 = new Date(2026, 8, 2).getTime();
+    const modelGroup = (
+      tok: ReturnType<typeof tokens>,
+      costUsd: number,
+      opts: { costUnknown?: boolean; tokensUnknown?: boolean } = {},
+    ) => ({
+      key: 'k2-thinking',
+      provider: 'kimi',
+      model_alias: 'k2-thinking',
+      agent_id: null,
+      parent_agent_id: null,
+      profile_name: null,
+      tokens: tok,
+      ...(opts.tokensUnknown ? { tokens_unknown: true } : {}),
+      cost_usd_estimated: costUsd,
+      cost_unknown: opts.costUnknown ?? false,
+    });
+    const bigTokens = { input_other: 1_200_000_000, output: 438_000_000, input_cache_read: 3_000_000_000, input_cache_creation: 0 };
+    const priorTokens = { input_other: 2_000_000_000, output: 100_000_000, input_cache_read: 900_000_000, input_cache_creation: 0 };
+    getUsage.mockImplementation(async (query: Record<string, unknown>) => {
+      if (query['start_at'] !== undefined && Number(query['start_at']) < day1) {
+        return usageResponse({
+          summaryTokens: priorTokens,
+          summaryCost: 2_000,
+          trendBuckets: [{
+            key: '2026-08-25',
+            start_at: day1 - 7 * 86_400_000,
+            end_at: day2 - 7 * 86_400_000,
+            groups: [modelGroup(priorTokens, 2_000)],
+            drilldown: { sessions: [], sessions_truncated: false },
+          }],
+        });
+      }
+      return usageResponse({
+        rangePreset: 'last_7_days',
+        tokensUnknown: true,
+        costUnknown: true,
+        unknownPriceModels: ['unpriced-model'],
+        summaryTokens: bigTokens,
+        summaryCost: 4_140.05,
+        sessions: [{ id: 's-big', title: 'Large run', cost: 4_140.05 }],
+        sessionTokens: bigTokens,
+        trendBuckets: [{
+          key: '2026-09-01',
+          start_at: day1,
+          end_at: day2,
+          groups: [modelGroup(bigTokens, 4_140.05, { costUnknown: true, tokensUnknown: true })],
+          drilldown: { sessions: [], sessions_truncated: false },
+        }],
+      });
+    });
+
+    const { container, root } = await renderPage('/usage?panel=history&range=last_7_days&compare=previous');
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-usage-kpi="tokens"] [data-usage-compare="delta"]')).not.toBeNull();
+    });
+
+    expect(container.querySelector('[data-usage-summary-tokens]')?.textContent).toBe('4.64B');
+    expect(container.querySelector('[data-usage-kpi="tokens"]')?.getAttribute('title')).toContain('4,638,000,000');
+    expect(container.querySelector('[data-usage-exact-tokens]')?.textContent).toBe('4,638,000,000');
+    expect(container.querySelector('[data-usage-kpi="tokens"] [data-usage-accounting-known-subtotal]')).not.toBeNull();
+    expect(container.querySelector('[data-usage-trend-peak]')?.textContent).toBe('4.64B');
+
+    expect(container.querySelector('[data-usage-summary-cost]')?.textContent).toBe('$4.14k');
+    expect(container.querySelector('[data-usage-kpi="cost"]')?.getAttribute('title')).toContain('$4,140.05');
+    const sourceCostCell = container.querySelector('[data-usage-breakdown-cost="k2-thinking"]');
+    expect(sourceCostCell?.textContent).toContain('$4.14k');
+    expect(sourceCostCell?.getAttribute('title')).toBe('$4,140.05');
+    const sourceTokensCell = container.querySelector('[data-usage-breakdown-tokens="k2-thinking"]');
+    expect(sourceTokensCell?.textContent).toContain('4.64B');
+    expect(sourceTokensCell?.getAttribute('title')).toContain('4,638,000,000');
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-trend-metric="cost"]')!.click();
+    });
+    expect(container.querySelector('[data-usage-summary-cost]')?.textContent).toBe('$4.14k');
+    expect(container.querySelector('[data-usage-exact-cost]')?.textContent).toBe('$4,140.05');
+    expect(container.querySelector('[data-usage-kpi="cost"] [data-usage-unpriced-trigger]')).not.toBeNull();
+    expect(container.querySelector('[data-usage-kpi="cost"] [data-usage-compare="delta"]')).not.toBeNull();
+    expect(container.querySelector('[data-usage-trend-peak]')?.textContent).toBe('$4.14k');
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-usage-row-sessions]')!.click();
+    });
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-usage-trace-total]')?.textContent).toContain('$4.14k');
+    });
+    expect(document.body.querySelector('[data-usage-trace-exact-cost]')?.textContent).toBe('$4,140.05 USD');
+    expect(document.body.querySelector('[data-usage-trace-exact-tokens]')?.textContent).toBe('4,638,000,000 Tokens');
+    expect(document.body.querySelector('[data-usage-trace-session-exact-cost="s-big"]')?.textContent).toBe('$4,140.05 USD');
+    const panel = [...document.body.querySelectorAll<HTMLElement>('[data-usage-session-panel]')].at(-1)!;
+    await act(async () => {
+      panel.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-bucket="2026-09-01"]')!.click();
+    });
+    expect(container.querySelector('[data-usage-source-subtotal]')?.textContent).toBe('$4.14k');
+    expect(container.querySelector('[data-usage-source-subtotal]')?.getAttribute('title')).toBe('$4,140.05');
+    expect(container.querySelector('[data-usage-source-tokens]')?.textContent).toBe('4.64B Tokens');
+    expect(container.querySelector('[data-usage-source-tokens]')?.getAttribute('title')).toContain('4,638,000,000');
+    expect(container.querySelector('[data-usage-exact-cost]')?.textContent).toContain('$4,140.05');
+
+    await act(async () => { root.unmount(); });
+
+    const massiveTokens = { input_other: 4_000_000_000_000, output: 1_000_000_000_000, input_cache_read: 5_000_000_000_000, input_cache_creation: 0 };
+    const tinyPriorTokens = { input_other: 1_000, output: 0, input_cache_read: 0, input_cache_creation: 0 };
+    getUsage.mockImplementation(async (query: Record<string, unknown>) => {
+      if (query['start_at'] !== undefined) {
+        return usageResponse({
+          summaryTokens: tinyPriorTokens,
+          summaryCost: 0.01,
+          trendBuckets: [{
+            key: '2026-08-25',
+            start_at: day1 - 7 * 86_400_000,
+            end_at: day2 - 7 * 86_400_000,
+            groups: [modelGroup(tinyPriorTokens, 0.01)],
+            drilldown: { sessions: [], sessions_truncated: false },
+          }],
+        });
+      }
+      return usageResponse({
+        rangePreset: 'last_7_days',
+        summaryTokens: massiveTokens,
+        summaryCost: 1_230_000,
+        trendBuckets: [{
+          key: '2026-09-01',
+          start_at: day1,
+          end_at: day2,
+          groups: [modelGroup(massiveTokens, 1_230_000)],
+          drilldown: { sessions: [], sessions_truncated: false },
+        }],
+      });
+    });
+    const massive = await renderPage('/usage?panel=history&range=last_7_days&compare=previous');
+    await vi.waitFor(() => {
+      expect(massive.container.querySelector('[data-usage-kpi="tokens"] [data-usage-compare="delta"]')?.textContent).toBe('+1.00T%');
+    });
+    expect(massive.container.querySelector('[data-usage-summary-tokens]')?.textContent).toBe('10.0T');
+    expect(massive.container.querySelector('[data-usage-exact-tokens]')?.textContent).toBe('10,000,000,000,000');
+    expect(massive.container.querySelector('[data-usage-summary-cost]')?.textContent).toBe('$1.23M');
+    expect(massive.container.querySelector('[data-usage-kpi="cost"]')?.getAttribute('title')).toContain('$1,230,000.00');
+    const hugeTokenDelta = massive.container.querySelector('[data-usage-kpi="tokens"] [data-usage-compare="delta"]');
+    expect(hugeTokenDelta?.getAttribute('title')).toBe('+999,999,999,900%');
+    const hugeCostDelta = massive.container.querySelector('[data-usage-kpi="cost"] [data-usage-compare="delta"]');
+    expect(hugeCostDelta?.textContent).toBe('+12.3B%');
+    expect(hugeCostDelta?.getAttribute('title')).toBe('+12,299,999,900%');
+    await act(async () => { massive.root.unmount(); });
   });
 });

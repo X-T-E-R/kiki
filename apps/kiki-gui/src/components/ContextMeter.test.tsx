@@ -720,7 +720,7 @@ describe('ContextMeter interaction', () => {
     expect(headerValue()).toBe(expected);
     // Both values update from current context use, not the lifetime usage total.
     await draw(150_000);
-    expect(headerValue()).toBe(effectiveLimit === undefined ? '30% · 150.0k' : '50% · 150.0k');
+    expect(headerValue()).toBe(effectiveLimit === undefined ? '30% · 150k' : '50% · 150k');
     await act(async () => { root.unmount(); });
   });
 
@@ -1081,7 +1081,7 @@ describe('ContextMeter interaction', () => {
     expect(breakdown?.textContent).toContain('System');
     expect(breakdown?.textContent).toContain('12.0k');
     expect(breakdown?.textContent).toContain('Tools');
-    expect(breakdown?.textContent).toContain('8.0k');
+    expect(breakdown?.textContent).toContain('8.00k');
     expect(breakdown?.textContent).toContain('Messages');
     expect(breakdown?.textContent).toContain('60.0k');
     await act(async () => { root.unmount(); });

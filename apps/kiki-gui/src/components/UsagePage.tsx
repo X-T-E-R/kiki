@@ -12,7 +12,7 @@ import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 
 import { ErrorCode } from '@kiki/protocol';
 import { formatBytes } from '@kiki/session-core/composer/media';
-import { formatCostUsd, formatGrouped } from '@kiki/session-core/util';
+import { formatCompactCostUsd, formatCostUsd, formatGrouped } from '@kiki/session-core/util';
 import { useI18n } from '../i18n';
 import { ApiError } from '../lib/client';
 import { compactIdentifier } from '../lib/compactIdentifier';
@@ -267,7 +267,7 @@ function SessionsTab({
     useFlushSync: false,
   });
 
-  const grid = 'grid grid-cols-[1.75rem_minmax(0,1fr)_5.5rem] items-center gap-x-3 sm:grid-cols-[1.75rem_minmax(0,1fr)_8rem_4.5rem_4rem_5rem_5.5rem]';
+  const grid = 'grid grid-cols-[1.75rem_minmax(0,1fr)_5.75rem] items-center gap-x-3 sm:grid-cols-[1.75rem_minmax(0,1fr)_8rem_5.5rem_4rem_5rem_5.75rem]';
 
   const renderSessionRow = (
     item: UsageResponseWire['sessions']['items'][number],
@@ -339,27 +339,35 @@ function SessionsTab({
             </span>
             <span className="mt-1 block text-[11px] text-ink-faint tabular-nums sm:hidden">
               {metric === 'tokens'
-                ? `${unknownTotal ? '—' : formatPercent(cacheHitRateOf(item.usage))} · ${unpricedZero ? '—' : formatCostUsd(item.usage.cost_usd_estimated)} · ${updatedLabel}`
+                ? `${unknownTotal ? '—' : formatPercent(cacheHitRateOf(item.usage))} · ${unpricedZero ? '—' : formatCompactCostUsd(item.usage.cost_usd_estimated)} · ${updatedLabel}`
                 : metric === 'cache'
-                  ? `${unknownTotal ? '—' : time.formatTokens(itemTokens)} · ${unpricedZero ? '—' : formatCostUsd(item.usage.cost_usd_estimated)} · ${updatedLabel}`
+                  ? `${unknownTotal ? '—' : time.formatTokens(itemTokens)} · ${unpricedZero ? '—' : formatCompactCostUsd(item.usage.cost_usd_estimated)} · ${updatedLabel}`
                   : `${unknownTotal ? '—' : time.formatTokens(itemTokens)} · ${unknownTotal ? '—' : formatPercent(cacheHitRateOf(item.usage))} · ${updatedLabel}`}
             </span>
           </span>
           <span className="hidden truncate text-[12px] text-ink-soft sm:block" title={item.workspace_id}>
             {wsDisplay}
           </span>
-          <span data-usage-session-tokens={item.id} className={`${metric === 'tokens' ? 'block text-[13px] text-ink' : 'hidden text-[12px] text-ink-soft sm:block'} text-right tabular-nums`}>
+          <span
+            data-usage-session-tokens={item.id}
+            title={!unknownTotal && itemTokens >= 1000 ? `${formatGrouped(itemTokens)} ${t('usage.col.tokens')}` : undefined}
+            className={`${metric === 'tokens' ? 'inline-flex text-[13px] text-ink' : 'hidden text-[12px] text-ink-soft sm:inline-flex'} items-center justify-end gap-0.5 whitespace-nowrap text-right tabular-nums`}
+          >
             {unknownTotal ? '—' : time.formatTokens(itemTokens)}
             {item.usage.tokens_unknown === true && !unknownTotal ? <KnownSubtotalMarker /> : null}
           </span>
-          <span className={`${metric === 'cache' ? 'block text-[13px] text-ink' : 'hidden text-[12px] text-ink-soft sm:block'} text-right tabular-nums`}>
+          <span className={`${metric === 'cache' ? 'block text-[13px] text-ink' : 'hidden text-[12px] text-ink-soft sm:block'} whitespace-nowrap text-right tabular-nums`}>
             {unknownTotal ? '—' : formatPercent(cacheHitRateOf(item.usage))}
           </span>
-          <span className="hidden text-right text-[12px] text-ink-faint sm:block">
+          <span className="hidden whitespace-nowrap text-right text-[12px] text-ink-faint sm:block">
             {updatedLabel}
           </span>
-          <span data-usage-session-cost={item.id} className={`${metric === 'cost' ? 'block text-[13px] text-ink' : 'hidden text-[12px] text-ink-soft sm:block'} text-right tabular-nums`}>
-            {unpricedZero ? '—' : formatCostUsd(item.usage.cost_usd_estimated)}
+          <span
+            data-usage-session-cost={item.id}
+            title={!unpricedZero && item.usage.cost_usd_estimated >= 1000 ? formatCostUsd(item.usage.cost_usd_estimated) : undefined}
+            className={`${metric === 'cost' ? 'inline-flex text-[13px] text-ink' : 'hidden text-[12px] text-ink-soft sm:inline-flex'} items-center justify-end gap-0.5 whitespace-nowrap text-right tabular-nums`}
+          >
+            {unpricedZero ? '—' : formatCompactCostUsd(item.usage.cost_usd_estimated)}
             {item.usage.cost_unknown ? (
               <KnownSubtotalMarker label={unpricedZero ? t('usage.reliability.costUnknown') : undefined} />
             ) : null}

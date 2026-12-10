@@ -5,7 +5,7 @@ import { Plug } from 'lucide-react';
 
 import type { ModelCatalogItem, ProviderCatalogItem, ProviderPluginInfo } from '@kiki/protocol';
 import { errorText } from '@kiki/session-core/i18n';
-import { formatTokens } from '@kiki/session-core/util';
+import { formatGrouped, formatTokens } from '@kiki/session-core/util';
 
 import { useI18n } from '../../i18n';
 import { usePhoneMode } from '../../lib/layoutHooks';
@@ -103,7 +103,12 @@ function PluginModelRow({
             {item.max_context_size !== undefined ? (
               <>
                 <span aria-hidden>·</span>
-                <span className="shrink-0 tabular-nums">{formatTokens(item.max_context_size)}</span>
+                <span
+                  title={item.max_context_size >= 1000 ? formatGrouped(item.max_context_size) : undefined}
+                  className="shrink-0 whitespace-nowrap tabular-nums"
+                >
+                  {formatTokens(item.max_context_size)}
+                </span>
               </>
             ) : null}
             {efforts !== undefined && efforts.length > 0 && !compact ? (

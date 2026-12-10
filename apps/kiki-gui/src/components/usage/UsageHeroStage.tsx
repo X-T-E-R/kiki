@@ -1,5 +1,5 @@
 import { useMemo, type ReactNode } from 'react';
-import { formatCostUsd, formatGrouped } from '@kiki/session-core/util';
+import { formatCompactCostUsd, formatCostUsd, formatGrouped } from '@kiki/session-core/util';
 import { useI18n } from '../../i18n';
 import {
   bucketLabel,
@@ -118,12 +118,20 @@ export function UsageHeroStage({
   const overallCacheHit = cacheHitRateOf(summary);
   const input = summary.tokens.input_other + summary.tokens.input_cache_read + summary.tokens.input_cache_creation;
 
-  const tokenCompositionTitle = !tokensUnknown && input > 0
+  const tokenCompositionParts = !tokensUnknown
     ? [
-        `${t('usage.tokens.cacheRead')}: ${time.formatTokens(summary.tokens.input_cache_read)}`,
-        `${t('usage.tokens.cacheWrite')}: ${time.formatTokens(summary.tokens.input_cache_creation)}`,
-        `${t('usage.composition.fresh')}: ${time.formatTokens(summary.tokens.input_other)}`,
-      ].join(' · ')
+        ...(totalTokens >= 1000 ? [`${formatGrouped(totalTokens)} ${t('usage.col.tokens')}`] : []),
+        ...(input > 0
+          ? [
+              `${t('usage.tokens.cacheRead')}: ${time.formatTokens(summary.tokens.input_cache_read)}`,
+              `${t('usage.tokens.cacheWrite')}: ${time.formatTokens(summary.tokens.input_cache_creation)}`,
+              `${t('usage.composition.fresh')}: ${time.formatTokens(summary.tokens.input_other)}`,
+            ]
+          : []),
+      ]
+    : [];
+  const tokenCompositionTitle = tokenCompositionParts.length > 0
+    ? tokenCompositionParts.join(' · ')
     : undefined;
 
   const rangeDays = rangeWindow !== null
@@ -152,10 +160,14 @@ export function UsageHeroStage({
   const activity = { turns, requests, hasTurns, hasRequests };
   const perTurnCost = avgCostPerTurn(summary, activity);
 
+  const allCostUnknown =
+    (summary.cost_unknown && summary.cost_usd_estimated === 0 && (totalTokens > 0 || tokensUnknown)) ||
+    (incomplete && tokensUnknown && summary.cost_usd_estimated === 0);
   const blendedPerMillion = !tokensUnknown && totalTokens > 0 && !costUnknown
     ? (summary.cost_usd_estimated / totalTokens) * 1_000_000
     : undefined;
   const costTitleParts = [
+    ...(!allCostUnknown && summary.cost_usd_estimated >= 1000 ? [formatCostUsd(summary.cost_usd_estimated)] : []),
     ...(blendedPerMillion !== undefined ? [t('usage.kpi.blendedPerM', { cost: formatCostUsd(blendedPerMillion) })] : []),
     ...(unpricedCount > 0 ? [tp('usage.kpi.unpricedCount', unpricedCount)] : []),
     ...(perTurnCost !== undefined ? [t('usage.kpi.avgPerTurn', { cost: formatCostUsd(perTurnCost) })] : []),
@@ -163,12 +175,9 @@ export function UsageHeroStage({
   const costTitle = costTitleParts.length > 0 ? costTitleParts.join(' · ') : undefined;
 
   const tokensFormatted = tokensUnknown ? '—' : time.formatTokens(totalTokens);
-  const allCostUnknown =
-    (summary.cost_unknown && summary.cost_usd_estimated === 0 && (totalTokens > 0 || tokensUnknown)) ||
-    (incomplete && tokensUnknown && summary.cost_usd_estimated === 0);
   const costFormatted = allCostUnknown
     ? '—'
-    : formatCostUsd(summary.cost_usd_estimated);
+    : formatCompactCostUsd(summary.cost_usd_estimated);
   const cacheFormatted = tokensUnknown ? '—' : formatCachePercent(overallCacheHit);
 
   const tokensPartialBadge = summary.tokens_unknown === true ? (
@@ -188,12 +197,13 @@ export function UsageHeroStage({
       data-usage-unpriced-trigger
       onClick={onOpenPricing}
       title={[
+        ...(!allCostUnknown && summary.cost_usd_estimated >= 1000 ? [formatCostUsd(summary.cost_usd_estimated)] : []),
         tp('usage.kpi.unpricedCount', unpricedCount),
         t('usage.reliability.setPrices'),
         ...(blendedPerMillion !== undefined ? [t('usage.kpi.blendedPerM', { cost: formatCostUsd(blendedPerMillion) })] : []),
       ].join(' · ')}
       aria-label={`${tp('usage.kpi.unpricedCount', unpricedCount)} · ${t('usage.reliability.setPrices')}`}
-      className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-amber-ink transition-colors hover:bg-amber-card focus-visible:outline-2 focus-visible:outline-selected-ink pointer-coarse:min-h-11 pointer-coarse:min-w-11"
+      className="relative inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-amber-ink transition-colors hover:bg-amber-card focus-visible:outline-2 focus-visible:outline-selected-ink before:pointer-events-auto before:absolute before:-inset-3 before:hidden before:content-[''] pointer-coarse:before:block"
     >
       <Icon name="partial" size={14} />
     </button>
@@ -221,16 +231,37 @@ export function UsageHeroStage({
         const primaryFigure = bUnknown
           ? '—'
           : metric === 'cost'
-            ? (bCostAllUnknown ? '—' : formatCostUsd(bCost))
+            ? (bCostAllUnknown ? '—' : formatCompactCostUsd(bCost))
             : metric === 'cache'
               ? formatCachePercent(bCache)
               : time.formatTokens(bTok);
+        const primaryTitle = bUnknown
+          ? undefined
+          : metric === 'cost'
+            ? (!bCostAllUnknown && bCost >= 1000 ? formatCostUsd(bCost) : undefined)
+            : metric === 'tokens'
+              ? (bTok >= 1000 ? `${formatGrouped(bTok)} ${t('usage.col.tokens')}` : undefined)
+              : undefined;
+        const subtotalCostText = bCostAllUnknown ? '—' : formatCompactCostUsd(bCost);
+        const subtotalTitle = !bCostAllUnknown && bCost >= 1000 ? formatCostUsd(bCost) : undefined;
+        const complementaryTokensText = bUnknown ? '—' : `${time.formatTokens(bTok)} ${t('usage.col.tokens')}`;
+        const complementaryTokensTitle = !bUnknown && bTok >= 1000 ? `${formatGrouped(bTok)} ${t('usage.col.tokens')}` : undefined;
+        const exactDetailText = metric === 'cost'
+          ? (!bCostAllUnknown && bCost >= 1000 ? formatCostUsd(bCost) : undefined)
+          : metric === 'tokens'
+            ? (!bUnknown && bTok >= 1_000_000 ? formatGrouped(bTok) : undefined)
+            : undefined;
         const canExpandHours =
           singleFilters.granularity === 'day' && (bTok > 0 || bCost > 0 || bUnknown);
         return {
           scopeLabel: bucketLabel(selectedBucket, singleFilters.granularity, locale),
           primaryFigure,
-          subtotalCostText: bCostAllUnknown ? '—' : formatCostUsd(bCost),
+          primaryTitle,
+          subtotalCostText,
+          subtotalTitle,
+          complementaryTokensText,
+          complementaryTokensTitle,
+          exactDetailText,
           costUnknown: bCostHasUnknown,
           costAllUnknown: bCostAllUnknown,
           onClear: () => { onSelectBucketKey(null); },
@@ -248,16 +279,8 @@ export function UsageHeroStage({
           dataSummaryAttr: 'data-usage-summary-cost',
           label: t('usage.kpi.estimatedCost'),
           title: costTitle,
-          value: (
-            <span className="flex flex-col items-center leading-tight">
-              <span className="max-w-full truncate">{costFormatted}</span>
-              {costOutcome !== undefined ? (
-                <span className="mt-0.5 font-sans text-[12px] leading-4 font-normal">
-                  <CompareCell outcome={costOutcome} />
-                </span>
-              ) : null}
-            </span>
-          ),
+          value: costFormatted,
+          compare: costOutcome !== undefined ? <CompareCell outcome={costOutcome} /> : undefined,
           valueAction: costUnknownBadge,
         }
       : metric === 'cache'
@@ -266,32 +289,16 @@ export function UsageHeroStage({
             dataSummaryAttr: 'data-usage-summary-cache',
             label: t('usage.kpi.cacheHit'),
             title: t('usage.cacheHitHint'),
-            value: (
-              <span className="flex flex-col items-center leading-tight">
-                <span className="max-w-full truncate">{cacheFormatted}</span>
-                {cacheOutcome !== undefined ? (
-                  <span className="mt-0.5 font-sans text-[12px] leading-4 font-normal">
-                    <CompareCell outcome={cacheOutcome} points />
-                  </span>
-                ) : null}
-              </span>
-            ),
+            value: cacheFormatted,
+            compare: cacheOutcome !== undefined ? <CompareCell outcome={cacheOutcome} points /> : undefined,
           }
         : {
             kpiId: 'tokens' as const,
             dataSummaryAttr: 'data-usage-summary-tokens',
             label: t('usage.kpi.totalTokens'),
             title: tokenCompositionTitle,
-            value: (
-              <span className="flex flex-col items-center leading-tight">
-                <span className="max-w-full truncate">{tokensFormatted}</span>
-                {tokensOutcome !== undefined ? (
-                  <span className="mt-0.5 font-sans text-[12px] leading-4 font-normal">
-                    <CompareCell outcome={tokensOutcome} />
-                  </span>
-                ) : null}
-              </span>
-            ),
+            value: tokensFormatted,
+            compare: tokensOutcome !== undefined ? <CompareCell outcome={tokensOutcome} /> : undefined,
             valueAction: tokensPartialBadge,
           };
 
@@ -364,19 +371,36 @@ export function UsageHeroStage({
       </span>
       {cacheOutcome !== undefined ? <CompareCell outcome={cacheOutcome} points /> : null}
       {cacheSavingsUsd !== undefined ? (
-        <span data-usage-cache-savings className="text-ink tabular-nums">
-          · {t('usage.kpi.cacheSaved', { cost: formatCostUsd(cacheSavingsUsd) })}
+        <span
+          data-usage-cache-savings
+          title={cacheSavingsUsd >= 1000 ? formatCostUsd(cacheSavingsUsd) : undefined}
+          className="text-ink tabular-nums"
+        >
+          · {t('usage.kpi.cacheSaved', { cost: formatCompactCostUsd(cacheSavingsUsd) })}
         </span>
       ) : null}
     </span>
   ) : cacheSavingsUsd !== undefined ? (
-    <span data-usage-cache-savings className="font-sans tracking-normal text-ink tabular-nums">
-      {t('usage.kpi.cacheSaved', { cost: formatCostUsd(cacheSavingsUsd) })}
+    <span
+      data-usage-cache-savings
+      title={cacheSavingsUsd >= 1000 ? formatCostUsd(cacheSavingsUsd) : undefined}
+      className="font-sans tracking-normal text-ink tabular-nums"
+    >
+      {t('usage.kpi.cacheSaved', { cost: formatCompactCostUsd(cacheSavingsUsd) })}
     </span>
   ) : null;
 
   const inputOutputLine = (
-    <span data-usage-summary-input-output className="font-sans tracking-normal tabular-nums">
+    <span
+      data-usage-summary-input-output
+      title={!tokensUnknown && (input >= 1000 || summary.tokens.output >= 1000)
+        ? t('usage.kpi.inputOutput', {
+            input: formatGrouped(input),
+            output: formatGrouped(summary.tokens.output),
+          })
+        : undefined}
+      className="font-sans tracking-normal tabular-nums"
+    >
       {tokensUnknown
         ? '—'
         : [
@@ -401,16 +425,47 @@ export function UsageHeroStage({
     </>
   );
 
+  const ringExactDetail = isScoped
+    ? scopedBucketSummary.exactDetailText !== undefined
+      ? (
+          <span
+            {...(metric === 'cost' ? { 'data-usage-exact-cost': '' } : { 'data-usage-exact-tokens': '' })}
+            className="font-sans tracking-normal text-[var(--kiki-chart-label)] tabular-nums"
+          >
+            {scopedBucketSummary.scopeLabel} {scopedBucketSummary.exactDetailText}
+          </span>
+        )
+      : null
+    : metric === 'cost' && !allCostUnknown && summary.cost_usd_estimated >= 1000
+      ? (
+          <span
+            data-usage-exact-cost
+            className="font-sans tracking-normal text-[var(--kiki-chart-label)] tabular-nums"
+          >
+            {formatCostUsd(summary.cost_usd_estimated)}
+          </span>
+        )
+      : metric === 'tokens' && !tokensUnknown && totalTokens >= 1_000_000
+        ? (
+            <span
+              data-usage-exact-tokens
+              className="font-sans tracking-normal text-[var(--kiki-chart-label)] tabular-nums"
+            >
+              {formatGrouped(totalTokens)}
+            </span>
+          )
+        : null;
+
   const ringSubtitleParts = [
+    ringExactDetail !== null ? { id: 'exact', node: ringExactDetail as ReactNode } : null,
     inlineTokensKpi !== null ? { id: 'tokens', node: inlineTokensKpi as ReactNode } : null,
-    inlineActivityKpi !== null ? { id: 'activity', node: inlineActivityKpi as ReactNode } : null,
     inlineCostKpi !== null ? { id: 'cost', node: inlineCostKpi as ReactNode } : null,
+    inlineActivityKpi !== null ? { id: 'activity', node: inlineActivityKpi as ReactNode } : null,
   ].filter((item): item is { id: string; node: ReactNode } => item !== null);
   const ringSubtitle = (
     <>
-      {ringSubtitleParts.map((part, idx) => (
-        <span key={part.id} className="inline-flex items-center gap-2">
-          {idx > 0 ? <span aria-hidden className="text-hairline-strong">·</span> : null}
+      {ringSubtitleParts.map((part) => (
+        <span key={part.id} className="inline-flex items-center">
           {part.node}
         </span>
       ))}

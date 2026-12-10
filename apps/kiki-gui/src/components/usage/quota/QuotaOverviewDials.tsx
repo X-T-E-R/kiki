@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { errorText, type I18nKey } from '@kiki/session-core/i18n';
+import { formatCompactCostUsd, formatCostUsd, formatTokens } from '@kiki/session-core/util';
 import { useI18n } from '../../../i18n';
 import {
   compactQuotaMeterLabel,
@@ -40,6 +41,8 @@ import {
   SourceAccountSubtitle,
 } from './QuotaSourceRow';
 import { QuotaPaceCaption, QuotaWindowMeter } from './QuotaWindowMeter';
+
+const DECIMAL_TWO = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 export interface EvaluatedProviderMeter {
   readonly meter: ProviderQuotaMeter;
@@ -466,12 +469,32 @@ function ProviderDialCard({
           const m = outerMeter.meter;
           const outerDisplayPct = formatQuotaPercentNumber(outerMeter.remainingPercent);
           const isMoneyHeadline = m.unit === 'money' && m.remaining !== null && innerMeter === undefined;
-          const headline = (() => {
-            if (!isMoneyHeadline || m.remaining === null) return `${outerDisplayPct}%`;
-            const cur = (m.currency ?? m.unit_label ?? '').toUpperCase();
-            const amt = Number.isInteger(m.remaining) ? m.remaining.toFixed(0) : m.remaining.toFixed(2);
-            return cur === 'USD' ? `$${amt}` : cur ? `${amt} ${cur}` : amt;
-          })();
+          const headlineCur = (m.currency ?? m.unit_label ?? '').toUpperCase();
+          const formatCurrencyAmount = (value: number, compact: boolean): string => {
+            if (headlineCur === 'USD') {
+              if (compact) return formatCompactCostUsd(value);
+              return Number.isInteger(value) && value < 1000
+                ? `$${value.toFixed(0)}`
+                : formatCostUsd(value);
+            }
+            const amt = compact
+              ? formatTokens(value)
+              : Number.isInteger(value) && value < 1000
+                ? value.toFixed(0)
+                : DECIMAL_TWO.format(value);
+            if (headlineCur === 'CNY') return `¥${amt}`;
+            if (headlineCur === 'EUR') return `€${amt}`;
+            return headlineCur ? `${amt} ${headlineCur}` : amt;
+          };
+          const exactHeadline = isMoneyHeadline && m.remaining !== null
+            ? formatCurrencyAmount(m.remaining, false)
+            : undefined;
+          const headline = !isMoneyHeadline || m.remaining === null
+            ? `${outerDisplayPct}%`
+            : formatCurrencyAmount(m.remaining, Math.round(m.remaining * 100) >= 100_000);
+          const headlineTitle = exactHeadline !== undefined && headline !== exactHeadline
+            ? exactHeadline
+            : undefined;
           const subtitleText = isMoneyHeadline
             ? `${outerDisplayPct}% · ${normalizedOuter.display}`
             : normalizedOuter.display;
@@ -484,9 +507,11 @@ function ProviderDialCard({
               muted={muted}
               ariaLabel={`${source.label}: ${outerDisplayPct}%`}
               centerContent={(
-                <span className={isMoneyHeadline
-                  ? 'max-w-[80px] truncate font-sans text-[18px] leading-[26px] font-bold tabular-nums text-ink'
-                  : 'font-sans text-[22px] leading-7 font-bold tabular-nums text-ink'}
+                <span
+                  title={headlineTitle}
+                  className={isMoneyHeadline
+                    ? 'pointer-events-auto whitespace-nowrap font-sans text-[18px] leading-[26px] font-bold tabular-nums text-ink'
+                    : 'font-sans text-[22px] leading-7 font-bold tabular-nums text-ink'}
                 >
                   {headline}
                 </span>

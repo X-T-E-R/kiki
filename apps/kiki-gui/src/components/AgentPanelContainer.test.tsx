@@ -695,12 +695,12 @@ it('retains a measured header captured before a streaming revision and a later c
   await act(async () => { harness.emit(); });
   await act(async () => { resolveHeader({ metrics: { main: countedMetrics(1_200, 0.05) } }); });
   await flushRender();
-  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('1.2k');
+  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('1.20k');
   harness.agents['main'] = viewState({ profile: 'new-binding', usage: { total: { inputOther: 20, output: 0, inputCacheRead: 0, inputCacheCreation: 0 } } });
   await act(async () => { harness.emit(); });
   await flushRender();
   expect(headers).toBeGreaterThan(1);
-  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('1.2k');
+  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('1.20k');
   expect(element.querySelector('[data-metrics-counting]')).not.toBeNull();
 });
 
@@ -712,7 +712,7 @@ it.each(['state', 'forest'] as const)('shows %s usage tokens before a cold panel
   const forest = source === 'forest' ? { ...base, byId: { child: { ...base.byId['child']!, usage } } } : base;
   if (source === 'state') harness.agents['child'] = viewState({ usage });
   await render('child', { part: 'overview', forest });
-  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('1.6k');
+  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('1.60k');
   expect(element.querySelector('[data-metrics-counting]')).not.toBeNull();
 });
 
@@ -720,7 +720,7 @@ it('derives a missing total from inclusive input and output metrics', async () =
   getAgentCapabilities.mockResolvedValue({ metrics: { main: { ...countedMetrics(1_600, 0), totalTokens: null,
     inputTokens: 1_400, outputTokens: 200, cacheReadTokens: 300, cacheWriteTokens: 100 } } });
   await render('main', { part: 'overview' });
-  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('1.6k');
+  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('1.60k');
 });
 
 it('shows canonical session tokens as an incomplete tree subtotal while per-agent metrics settle', async () => {
@@ -733,7 +733,7 @@ it('shows canonical session tokens as an incomplete tree subtotal while per-agen
   await act(async () => { element.querySelector<HTMLButtonElement>('[data-usage-scope="tree"]')?.click(); });
   await flushRender();
   expect(harness.sessionUsageAccounting).toHaveBeenCalledWith('session', expect.objectContaining({ signal: expect.any(AbortSignal) }));
-  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('1.6k');
+  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('1.60k');
   expect(element.querySelector('[data-metrics-counting]')).not.toBeNull();
 });
 
@@ -757,18 +757,18 @@ it('keeps canonical session total when a partial per-agent subset arrives and up
   await act(async () => { element.querySelector<HTMLButtonElement>('[data-usage-scope="tree"]')?.click(); });
   await flushRender();
   const tokenSelector = '[data-overview-fact="tokens"]';
-  expect(element.querySelector(tokenSelector)?.textContent).toContain('16k');
+  expect(element.querySelector(tokenSelector)?.textContent).toContain('16.0k');
   expect(element.querySelector(tokenSelector)?.textContent).not.toContain('100');
   expect(element.querySelector('[data-metrics-counting]')).not.toBeNull();
   harness.agents['child'] = viewState({ usage: { total: { inputOther: 18_000, output: 900, inputCacheRead: 0, inputCacheCreation: 0 } } });
   await act(async () => { harness.emit(); });
   await flushRender();
-  expect(element.querySelector(tokenSelector)?.textContent).toContain('19k');
+  expect(element.querySelector(tokenSelector)?.textContent).toContain('19.0k');
   await act(async () => {
     settles.at(-1)?.({ metrics: { child: countedMetrics(17_900, 0.06) } });
   });
   await flushRender();
-  expect(element.querySelector(tokenSelector)?.textContent).toContain('18k');
+  expect(element.querySelector(tokenSelector)?.textContent).toContain('18.0k');
   expect(element.querySelector('[data-metrics-counting]')).toBeNull();
 });
 
@@ -799,7 +799,7 @@ it('paints the overview before a cold settle and then shows the completed tokens
   });
   await flushRender();
   expect(element.querySelector('[data-overview-fact="cost"]')?.textContent).toContain('$0.05');
-  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('1.2k');
+  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('1.20k');
   expect(element.querySelector('[data-usage-scope-incomplete]')).toBeNull();
 });
 
@@ -831,12 +831,12 @@ it('settles only the missing tree agents once, then keeps the total on a local s
   });
   await flushRender();
   expect(element.querySelector('[data-overview-tree-incomplete]')).toBeNull();
-  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('4.6k');
+  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('4.60k');
   expect(element.querySelector('[data-overview-fact="cost"]')?.textContent).toContain('$0.15');
   await act(async () => { element.querySelector<HTMLButtonElement>('[data-usage-scope="agent"]')?.click(); });
   await act(async () => { element.querySelector<HTMLButtonElement>('[data-usage-scope="tree"]')?.click(); });
   expect(getAgentCapabilities).toHaveBeenCalledTimes(readsAfterSwitch);
-  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('4.6k');
+  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('4.60k');
 });
 
 it('aborts a cold settle while hidden and resumes the missing projection on reopen', async () => {
@@ -876,7 +876,7 @@ it('reads the completed cache when an idle panel reopens before the header becom
   await render('main', { part: 'overview', visible: false });
   cacheReady = true;
   await render('main', { part: 'overview', visible: true });
-  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('1.2k');
+  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('1.20k');
   expect(element.querySelector('[data-overview-fact="cost"]')?.textContent).toContain('$0.05');
   expect(settleCalls()).toHaveLength(1);
   expect(getAgentCapabilities.mock.calls.filter((call) => call[0].metrics_settle !== true)).toHaveLength(2);
@@ -992,7 +992,7 @@ it('keeps live usage visible when an old settle is discarded during its initial 
     });
   });
   await flushRender();
-  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('2.4k');
+  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('2.40k');
   expect(element.querySelector('[data-metrics-counting]')).not.toBeNull();
   await act(async () => {
     pending[1]?.({
@@ -1001,7 +1001,7 @@ it('keeps live usage visible when an old settle is discarded during its initial 
     });
   });
   await flushRender();
-  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('2.4k');
+  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('2.40k');
   expect(settleCalls()).toHaveLength(2);
 });
 
@@ -1079,7 +1079,7 @@ it('updates a settled agent when its usage grows and does not scan an unchanged 
     metrics: { main: countedMetrics(1_200, 0.05) },
   });
   await flushRender();
-  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('1.2k');
+  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('1.20k');
 
   harness.agents['main'] = {
     ...harness.agents['main'] as object,
@@ -1096,7 +1096,7 @@ it('updates a settled agent when its usage grows and does not scan an unchanged 
     metrics: { main: countedMetrics(2_400, 0.08) },
   });
   await flushRender();
-  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('2.4k');
+  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('2.40k');
   expect(element.querySelector('[data-overview-fact="cost"]')?.textContent).toContain('$0.08');
 
   const afterUsage = settleCalls().length;
@@ -1105,7 +1105,7 @@ it('updates a settled agent when its usage grows and does not scan an unchanged 
   harness.agents['main'] = { ...harness.agents['main'] as object, profile: 'leader-2' };
   await act(async () => { harness.emit(); });
   await flushRender();
-  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('9k');
+  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('9.00k');
   expect(element.querySelector('[data-overview-fact="cost"]')?.textContent).toContain('$0.20');
   vi.useFakeTimers();
   try {
@@ -1138,7 +1138,7 @@ it('refreshes only the agent whose roster usage changed and keeps the scope loca
   });
   await flushRender();
   await act(async () => { element.querySelector<HTMLButtonElement>('[data-usage-scope="tree"]')?.click(); });
-  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('4.6k');
+  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('4.60k');
   const reads = settleCalls().length;
   const child = forest.byId['child'];
   if (child === undefined) throw new Error('missing child');
@@ -1157,7 +1157,7 @@ it('refreshes only the agent whose roster usage changed and keeps the scope loca
     metrics: { child: countedMetrics(5_000, 0.20) },
   });
   await flushRender();
-  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('6.2k');
+  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('6.20k');
   expect(element.querySelector('[data-overview-fact="cost"]')?.textContent).toContain('$0.25');
   expect(settleCalls()).toHaveLength(reads + 1);
   const withGrand = forestOf(['main', 'child', 'grand']);
@@ -1180,7 +1180,7 @@ it('reads Standard main only until tree demand, then keeps 1210 rows and continu
   expect(settleCalls()).toEqual([]);
   expect(element.querySelector('[data-agent-usage] [data-overview-fact="tokens"]')?.textContent).toContain('100');
   await act(async () => { element.querySelector<HTMLButtonElement>('[data-usage-scope="tree"]')?.click(); });
-  expect(settleCalls()).toEqual([expect.objectContaining({ metrics_agent_ids: ids.filter((id) => id !== 'main').sort() })]);
+  expect(settleCalls()).toEqual([expect.objectContaining({ metrics_agent_ids: ids.filter((id) => id !== 'main').toSorted() })]);
   pending[0]?.({ metrics: Object.fromEntries(ids.filter((id) => id !== 'main').map((id) => [id, {
     ...countedMetrics(id === 'active' ? 20 : 1, 0), usageComplete: id !== 'active', usagePartial: id === 'active',
   }])) });
@@ -1295,13 +1295,13 @@ it('paints this agent, the whole tree, and a roster update from the current over
   expect(settleCalls()).toEqual([]);
   expect(element.querySelector('[data-usage-scope="agent"]')?.getAttribute('aria-checked')).toBe('true');
   expect(element.querySelector('[data-overview-fact="cost"]')?.textContent).toContain('$0.05');
-  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('1.2k');
+  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('1.20k');
   const agentHtml = element.innerHTML;
   await act(async () => { element.querySelector<HTMLButtonElement>('[data-usage-scope="tree"]')?.click(); });
   pending[0]?.({ metrics: { child: countedMetrics(3_400, 0.10) } });
   await flushRender();
   expect(element.querySelector('[data-usage-scope="tree"]')?.getAttribute('aria-checked')).toBe('true');
-  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('4.6k');
+  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('4.60k');
   expect(element.querySelector('[data-overview-fact="cost"]')?.textContent).toContain('$0.15');
   const treeHtml = element.innerHTML;
   const child = forest.byId['child'];
@@ -1315,7 +1315,7 @@ it('paints this agent, the whole tree, and a roster update from the current over
     metrics: { child: countedMetrics(5_000, 0.20) },
   });
   await flushRender();
-  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('6.2k');
+  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('6.20k');
   expect(settleCalls().at(-1)).toMatchObject({ metrics_agent_ids: ['child'] });
   const updatedHtml = element.innerHTML;
 
@@ -1402,7 +1402,7 @@ it('marks the tree scope incomplete with a quiet icon while a child has not repo
   expect(counting?.getAttribute('aria-label')).toBe('统计中');
   expect(counting?.textContent).toBe('');
   expect(element.querySelector('[data-tree-metrics]')).not.toBeNull();
-  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('1.2k');
+  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('1.20k');
   // Back on the agent scope the caveat is gone and the real count returns.
   await act(async () => { element.querySelector<HTMLButtonElement>('[data-usage-scope="agent"]')!.click(); });
   expect(element.querySelector('[data-overview-tree-incomplete]')).toBeNull();
@@ -1423,7 +1423,7 @@ it('shows the tree total when every agent has reported, and no caveat', async ()
   expect(tree().hasAttribute('data-usage-scope-incomplete')).toBe(false);
   await act(async () => { tree().click(); });
   expect(element.querySelector('[data-tree-metrics]')).not.toBeNull();
-  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('4.6k');
+  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('4.60k');
   expect(element.querySelector('[data-overview-fact="cost"]')?.textContent).toContain('$0.15');
   expect(element.querySelector('[data-overview-tree-incomplete]')).toBeNull();
 });
@@ -2095,7 +2095,7 @@ it('updates the selected agent window through serialized subscription ops, inclu
     capture('main-hot', 'main');
     expect(controller.getAgentState('child')?.maxContextTokens).toBe(64_000);
     await render('child', { part: 'overview', forest: forestOf(['main', 'child']) });
-    expect(element.querySelector('[data-overview-context-figures]')?.textContent).toBe('32k / 64k');
+    expect(element.querySelector('[data-overview-context-figures]')?.textContent).toBe('32.0k / 64.0k');
     await publish('child', 'child-model', 128_000);
     expect(meter()?.getAttribute('aria-valuenow')).toBe('25');
     expect(meter()?.getAttribute('aria-valuetext')).toContain('102k');
@@ -2106,7 +2106,7 @@ it('updates the selected agent window through serialized subscription ops, inclu
     await publish('child', 'unknown', 0);
     await render('child', { part: 'overview', forest: forestOf(['main', 'child']) });
     expect(meter()).toBeNull();
-    expect(element.querySelector('[data-overview-context-figures]')?.textContent).toBe('32k');
+    expect(element.querySelector('[data-overview-context-figures]')?.textContent).toBe('32.0k');
     expect(element.querySelector('[data-overview-compact-mark]')).toBeNull();
     capture('child-unknown', 'child');
     await render('main', { part: 'overview', forest: forestOf(['main', 'child']) });
@@ -2236,12 +2236,12 @@ it('continues a dirty source partial even while the header retains its earlier c
     await act(async () => { harness.emit(); });
     await act(async () => { await vi.advanceTimersByTimeAsync(5); });
     expect(attempts).toBe(1);
-    expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('2.4k');
+    expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('2.40k');
     expect(element.querySelector('[data-metrics-counting]')).not.toBeNull();
     await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
     await act(async () => { await vi.advanceTimersByTimeAsync(5); });
     expect(attempts).toBe(2);
-    expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('3.6k');
+    expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('3.60k');
     expect(element.querySelector('[data-metrics-counting]')).toBeNull();
   } finally {
     vi.useRealTimers();
@@ -2258,7 +2258,7 @@ it('renders cold overview context, turns and compactions from persisted panel an
   getAgentCapabilities.mockResolvedValue({ metrics: { main: { ...countedMetrics(180, 0.25),
     contextTokens: 32000, contextLimit: 64000, compactionCount: 3 } } });
   await render('main', { part: 'overview', routed: viewState({ session }) });
-  expect(element.querySelector('[data-overview-context-figures]')?.textContent).toBe('32k / 64k');
+  expect(element.querySelector('[data-overview-context-figures]')?.textContent).toBe('32.0k / 64.0k');
   expect(element.textContent).toContain('7');
   expect(element.textContent).toContain('3');
   expect(element.querySelector('[data-metrics-counting]')).toBeNull();
@@ -2282,7 +2282,7 @@ it('settles visible agents with an undrained roster ref and shows whole-session 
   await act(async () => { element.querySelector<HTMLButtonElement>('[data-usage-scope="tree"]')?.click(); });
   await flushRender();
   expect(getAgentCapabilities.mock.calls.some(([query]) => query.metrics_settle === true && query.metrics_agent_ids.includes('child'))).toBe(true);
-  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('5.2k');
+  expect(element.querySelector('[data-overview-fact="tokens"]')?.textContent).toContain('5.20k');
   expect(element.textContent).toContain('2.50');
   expect(element.textContent).toContain('60%');
   expect(element.querySelector('[data-metrics-counting]')).toBeNull();

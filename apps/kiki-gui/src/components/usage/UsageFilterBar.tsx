@@ -9,7 +9,7 @@ import {
 } from 'react';
 
 import type { ModelCatalogItem, WorkspaceCatalogEntry } from '@kiki/protocol';
-import { formatCostUsd } from '@kiki/session-core/util';
+import { formatCompactCostUsd, formatCostUsd, formatGrouped } from '@kiki/session-core/util';
 
 import { useI18n } from '../../i18n';
 import { usePhoneMode } from '../../lib/layoutHooks';
@@ -287,8 +287,8 @@ export function UsageFilterBar({
   const activeTriggerRef = useRef<HTMLElement | null>(null);
   const chipTriggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const calendarId = `usage-calendar-${useId().replace(/:/g, '')}`;
-  const composerId = `usage-filter-composer-${useId().replace(/:/g, '')}`;
+  const calendarId = `usage-calendar-${useId().replaceAll(/:/g, '')}`;
+  const composerId = `usage-filter-composer-${useId().replaceAll(/:/g, '')}`;
 
   const [observedState, setObservedState] = useState<ObservedScopeFacets>(() => emptyObserved(scopeId));
   const observed = observedState.scopeId === scopeId ? observedState : emptyObserved(scopeId);
@@ -483,7 +483,7 @@ export function UsageFilterBar({
       return a.label.localeCompare(b.label);
     };
 
-    const sorted = [...filtered].sort(rankOption);
+    const sorted = [...filtered].toSorted(rankOption);
     if (needle !== '' || selectedFacet === null || !completeFacets.has(selectedFacet)) {
       return { primaryOptions: sorted, unusedOptions: [] as readonly FacetOption[] };
     }
@@ -774,9 +774,15 @@ export function UsageFilterBar({
                   : undefined;
                 const usageText =
                   usage !== undefined && usage.costUsd > 0
-                    ? formatCostUsd(usage.costUsd)
+                    ? formatCompactCostUsd(usage.costUsd)
                     : usage !== undefined && usage.tokens > 0
                       ? time.formatTokens(usage.tokens)
+                      : undefined;
+                const usageTitle =
+                  usage !== undefined && usage.costUsd >= 1000
+                    ? formatCostUsd(usage.costUsd)
+                    : usage !== undefined && usage.costUsd === 0 && usage.tokens >= 1000
+                      ? `${formatGrouped(usage.tokens)} ${t('usage.col.tokens')}`
                       : undefined;
 
                 return (
@@ -818,7 +824,10 @@ export function UsageFilterBar({
                       </span>
                     ) : null}
                     {usageText !== undefined ? (
-                      <span className="shrink-0 text-[11.5px] text-ink-soft tabular-nums">
+                      <span
+                        title={usageTitle}
+                        className="shrink-0 whitespace-nowrap text-[11.5px] text-ink-soft tabular-nums"
+                      >
                         {usageText}
                       </span>
                     ) : null}

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
+import { formatContextSize } from '../components/modelSelectOptions';
+
 import {
   CONTEXT_WINDOW_PRESETS,
   autoCompactBounds,
@@ -105,10 +107,24 @@ describe('display helpers', () => {
     expect(formatCompactTokens(400_000)).toBe('400k');
     expect(formatCompactTokens(1_048_576)).toBe('1.05M');
     expect(formatCompactTokens(1_000_000)).toBe('1M');
+    expect(formatCompactTokens(999_950)).toBe('1M');
+    expect(formatCompactTokens(999_999_000)).toBe('1.00B');
+    expect(formatCompactTokens(4_638_000_000)).toBe('4.64B');
+    expect(parseCompactInput(formatCompactTokens(4_638_000_000))).toEqual({ kind: 'tokens', tokens: 4_640_000_000 });
+    expect(parseCompactInput('10.0T')).toEqual({ kind: 'tokens', tokens: 10_000_000_000_000 });
+    expect(formatCompactTokens(1_000_000_000_000_000)).toBe('1.00P');
+    expect(parseCompactInput(formatCompactTokens(1_000_000_000_000_000))).toEqual({ kind: 'tokens', tokens: 1_000_000_000_000_000 });
+    expect(parseCompactInput('10P')).toEqual({ kind: 'invalid' });
     expect(shortPercent('72.72727273%')).toBe('72.7%');
     expect(shortPercent('85%')).toBe('85%');
     expect(formatPresetTokens(262_144)).toBe('256k');
     expect(CONTEXT_WINDOW_PRESETS).not.toContain(600_000);
+    expect(formatContextSize(262_144)).toBe('262k');
+    expect(formatContextSize(999_600)).toBe('1M');
+    expect(formatContextSize(1_048_576)).toBe('1M');
+    expect(formatContextSize(1_500_000)).toBe('1.5M');
+    expect(formatContextSize(999_990_000)).toBe('1.00B');
+    expect(formatContextSize(2_500_000_000)).toBe('2.50B');
   });
 
   it('colours the ring against the compaction point', () => {

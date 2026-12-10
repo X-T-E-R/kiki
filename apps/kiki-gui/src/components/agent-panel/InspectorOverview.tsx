@@ -28,6 +28,8 @@
 
 import { memo, type ReactNode } from 'react';
 
+import { formatCompactCostUsd, formatCostUsd, formatGrouped, formatTokens } from '@kiki/session-core/util';
+
 import { useI18n } from '../../i18n';
 import { Icon, Spinner } from '../icons';
 
@@ -62,17 +64,6 @@ export interface InspectorOverviewProps {
   readonly renderLayout?: (body: ReactNode, scopeSwitch: ReactNode) => ReactNode;
 }
 
-function compactTokens(value: number): string {
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(value >= 10_000_000 ? 0 : 1)}M`;
-  if (value >= 1_000) return `${value >= 100_000 ? Math.round(value / 1_000) : (value / 1_000).toFixed(1).replace(/\.0$/, '')}k`;
-  return String(value);
-}
-
-function costText(value: number): string {
-  if (value > 0 && value < 0.01) return '<$0.01';
-  return `$${value.toFixed(2)}`;
-}
-
 function Figure({ value, label, title, tone = 'text-ink', ...data }: {
   value: ReactNode;
   label: string;
@@ -81,7 +72,7 @@ function Figure({ value, label, title, tone = 'text-ink', ...data }: {
 } & { [key: `data-${string}`]: string }) {
   return (
     <div className="min-w-0" title={title} {...data}>
-      <div className={`truncate text-[15px] leading-5 font-normal tabular-nums ${tone}`}>{value}</div>
+      <div className={`whitespace-nowrap text-[15px] leading-5 font-normal tabular-nums ${tone}`}>{value}</div>
       <div className="truncate text-[11.5px] leading-4 text-ink-faint">{label}</div>
     </div>
   );
@@ -166,17 +157,26 @@ export const InspectorOverview = memo(function InspectorOverview({
   );
   const figureCells = [
     shown.costUsd !== undefined
-      ? <Figure key="cost" data-overview-fact="cost" value={costText(shown.costUsd)} label={t('inspector.cost')} title={`$${shown.costUsd.toFixed(4)}`} />
+      ? <Figure
+          key="cost"
+          data-overview-fact="cost"
+          value={formatCompactCostUsd(shown.costUsd)}
+          label={t('inspector.cost')}
+          title={formatCostUsd(shown.costUsd)}
+        />
       : null,
     shown.totalTokens !== undefined
       ? <Figure
           key="tokens"
           data-overview-fact="tokens"
-          value={compactTokens(shown.totalTokens)}
+          value={formatTokens(shown.totalTokens)}
           label={t('inspector.tokens')}
-          title={shown.inputTokens !== undefined && shown.outputTokens !== undefined
-            ? t('inspector.inOut', { input: compactTokens(shown.inputTokens), output: compactTokens(shown.outputTokens) })
-            : tree ? shown.totalTokens.toLocaleString() : undefined}
+          title={[
+            ...(shown.totalTokens >= 1000 ? [formatGrouped(shown.totalTokens)] : []),
+            ...(shown.inputTokens !== undefined && shown.outputTokens !== undefined
+              ? [t('inspector.inOut', { input: formatTokens(shown.inputTokens), output: formatTokens(shown.outputTokens) })]
+              : []),
+          ].join(' · ') || undefined}
         />
       : null,
     shown.cacheRate !== undefined
@@ -191,12 +191,12 @@ export const InspectorOverview = memo(function InspectorOverview({
   const startedTitle = startedAt === undefined ? undefined : t('inspector.sessionAgeTitle', { at: new Date(startedAt).toLocaleString() });
   const contextDetailParts = [
     pct !== undefined ? t('inspector.ofWindow', { pct }) : undefined,
-    compactPoint !== undefined ? t('inspector.compactAt', { point: compactTokens(compactPoint) }) : undefined,
+    compactPoint !== undefined ? t('inspector.compactAt', { point: formatTokens(compactPoint) }) : undefined,
   ].filter((part): part is string => part !== undefined);
   const contextDetail = contextDetailParts.length > 0 ? contextDetailParts.join(' · ') : undefined;
   const contextTitle = [
     contextDetail,
-    compactPoint !== undefined ? t('inspector.compactAtTitle', { point: compactPoint.toLocaleString() }) : undefined,
+    compactPoint !== undefined ? t('inspector.compactAtTitle', { point: formatGrouped(compactPoint) }) : undefined,
   ].filter((part): part is string => part !== undefined).join(' · ') || undefined;
   const workTooltipParts = [...workLine, startedTitle].filter((part): part is string => part !== undefined && part !== '');
   const workTooltip = workTooltipParts.length > 0 ? workTooltipParts.join(' · ') : undefined;
@@ -210,9 +210,9 @@ export const InspectorOverview = memo(function InspectorOverview({
           <div className="flex items-baseline gap-2 text-[12.5px]">
             <span className="text-ink-soft">{t('inspector.context')}</span>
             {/* Stable hook for the rail's context figure styling. */}
-            <span data-overview-context-figures className="ml-auto text-[13px] font-normal text-ink tabular-nums">
-              {compactTokens(contextUsed)}
-              {contextLimit !== undefined ? <span className="font-normal text-ink-faint"> / {compactTokens(contextLimit)}</span> : null}
+            <span data-overview-context-figures className="ml-auto whitespace-nowrap text-[13px] font-normal text-ink tabular-nums">
+              {formatTokens(contextUsed)}
+              {contextLimit !== undefined ? <span className="font-normal text-ink-faint"> / {formatTokens(contextLimit)}</span> : null}
             </span>
           </div>
           {pct !== undefined ? (

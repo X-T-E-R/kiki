@@ -16,7 +16,7 @@ import { useMemo, useState } from 'react';
 import { useInfiniteQuery } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
 
-import { formatCostUsd } from '@kiki/session-core/util';
+import { formatCompactCostUsd, formatCostUsd, formatGrouped } from '@kiki/session-core/util';
 
 import { useI18n } from '../../i18n';
 import { useConnection } from '../../state/connection';
@@ -147,33 +147,61 @@ export function UsageSessionPanel({
             })}
           </p>
         ) : null}
-        {summary !== undefined ? (
-          <dl className="grid grid-cols-2 gap-x-4 gap-y-2 border-y border-hairline py-3 sm:grid-cols-4">
-            <div>
-              <dt className="text-[11.5px] text-ink-faint">{t('usage.sources.windowTotal')}</dt>
-              <dd data-usage-trace-total className="text-[18px] text-ink tabular-nums">
-                {formatCostUsd(summary.cost_usd_estimated)}
-                {summary.cost_unknown ? <KnownSubtotalMarker /> : null}
-              </dd>
+        {summary !== undefined ? (() => {
+          const compactCost = formatCompactCostUsd(summary.cost_usd_estimated);
+          const exactCost = formatCostUsd(summary.cost_usd_estimated);
+          const costCompacted = compactCost !== exactCost;
+          const tokensUnknown = usageTokenTotalIsUnknown(summary);
+          const tokenCount = totalTokensOf(summary);
+          const compactTokens = tokensUnknown ? '—' : time.formatTokens(tokenCount);
+          const exactTokens = tokensUnknown ? undefined : formatGrouped(tokenCount);
+          const tokensCompacted = exactTokens !== undefined && compactTokens !== exactTokens;
+          return (
+            <div className="border-y border-hairline py-3">
+              <dl className="grid grid-cols-2 gap-x-4 gap-y-2 sm:grid-cols-4">
+                <div>
+                  <dt className="text-[11.5px] text-ink-faint">{t('usage.sources.windowTotal')}</dt>
+                  <dd
+                    data-usage-trace-total
+                    title={costCompacted ? `${exactCost} USD` : undefined}
+                    className="whitespace-nowrap text-[18px] text-ink tabular-nums"
+                  >
+                    {compactCost}
+                    {summary.cost_unknown ? <KnownSubtotalMarker /> : null}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-[11.5px] text-ink-faint">{t('usage.card.tokens')}</dt>
+                  <dd
+                    title={tokensCompacted ? `${exactTokens} ${t('usage.col.tokens')}` : undefined}
+                    className="whitespace-nowrap text-[13px] text-ink tabular-nums"
+                  >
+                    {compactTokens}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-[11.5px] text-ink-faint">{t('usage.kpi.cacheHit')}</dt>
+                  <dd className="text-[13px] text-ink tabular-nums">
+                    {tokensUnknown ? '—' : formatPercent(cacheHitRateOf(summary))}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-[11.5px] text-ink-faint">{t('usage.card.sessions')}</dt>
+                  <dd className="text-[13px] text-ink tabular-nums">{first?.sessions.total ?? 0}</dd>
+                </div>
+              </dl>
+              {costCompacted || tokensCompacted ? (
+                <p
+                  data-usage-trace-exact
+                  className="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-[11.5px] text-ink-faint tabular-nums"
+                >
+                  {costCompacted ? <span data-usage-trace-exact-cost>{exactCost} USD</span> : null}
+                  {tokensCompacted ? <span data-usage-trace-exact-tokens>{exactTokens} {t('usage.col.tokens')}</span> : null}
+                </p>
+              ) : null}
             </div>
-            <div>
-              <dt className="text-[11.5px] text-ink-faint">{t('usage.card.tokens')}</dt>
-              <dd className="text-[13px] text-ink tabular-nums">
-                {usageTokenTotalIsUnknown(summary) ? '—' : time.formatTokens(totalTokensOf(summary))}
-              </dd>
-            </div>
-            <div>
-              <dt className="text-[11.5px] text-ink-faint">{t('usage.kpi.cacheHit')}</dt>
-              <dd className="text-[13px] text-ink tabular-nums">
-                {usageTokenTotalIsUnknown(summary) ? '—' : formatPercent(cacheHitRateOf(summary))}
-              </dd>
-            </div>
-            <div>
-              <dt className="text-[11.5px] text-ink-faint">{t('usage.card.sessions')}</dt>
-              <dd className="text-[13px] text-ink tabular-nums">{first?.sessions.total ?? 0}</dd>
-            </div>
-          </dl>
-        ) : null}
+          );
+        })() : null}
         {query.isPending ? (
           <p role="status" className="flex items-center gap-2 text-[13px] text-ink-faint">
             <span className="status-dot-busy h-1.5 w-1.5 rounded-full bg-accent" />
@@ -258,6 +286,13 @@ function SessionTraceRow({
   const { t, time } = useI18n();
   const unknownTotal = usageTokenTotalIsUnknown(item.usage);
   const hasTurns = turns !== undefined && turns.turnIds.length > 0;
+  const compactCost = formatCompactCostUsd(item.usage.cost_usd_estimated);
+  const exactCost = formatCostUsd(item.usage.cost_usd_estimated);
+  const costCompacted = !unknownTotal && compactCost !== exactCost;
+  const tokenCount = totalTokensOf(item.usage);
+  const compactTokens = time.formatTokens(tokenCount);
+  const exactTokens = formatGrouped(tokenCount);
+  const tokensCompacted = !unknownTotal && compactTokens !== exactTokens;
   return (
     <li className="py-2.5">
       <div className="flex items-baseline gap-3">
@@ -269,14 +304,25 @@ function SessionTraceRow({
         >
           <ThreadTitle text={item.title ?? t('sidebar.untitled')} />
         </button>
-        <span className="shrink-0 text-[13px] font-normal text-ink tabular-nums">
-          {unknownTotal ? '—' : formatCostUsd(item.usage.cost_usd_estimated)}
+        <span
+          title={costCompacted ? `${exactCost} USD` : undefined}
+          className="shrink-0 whitespace-nowrap text-[13px] font-normal text-ink tabular-nums"
+        >
+          {unknownTotal ? '—' : compactCost}
         </span>
       </div>
       <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-ink-faint">
         <span className="truncate" title={item.workspace_id}>{workspaceName(item.workspace_id) ?? compactIdentifier(item.workspace_id)}</span>
-        <span className="tabular-nums">
-          {unknownTotal ? '—' : time.formatTokens(totalTokensOf(item.usage))} {t('usage.col.tokens')}
+        {costCompacted ? (
+          <span data-usage-trace-session-exact-cost={item.id} className="tabular-nums">
+            {exactCost} USD
+          </span>
+        ) : null}
+        <span
+          title={tokensCompacted ? `${exactTokens} ${t('usage.col.tokens')}` : undefined}
+          className="tabular-nums"
+        >
+          {unknownTotal ? '—' : compactTokens} {t('usage.col.tokens')}
         </span>
         <span className="tabular-nums">
           {unknownTotal ? '—' : formatPercent(cacheHitRateOf(item.usage))}

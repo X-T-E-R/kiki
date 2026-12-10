@@ -1,16 +1,13 @@
 import { memo } from 'react';
 
 import type { TurnReplyGap, TurnTailInfo } from '@kiki/session-core/session';
+import { formatTokensPerSecond } from '@kiki/session-core/util';
 import { useI18n } from '../../i18n';
 import { RelativeTime } from '../RelativeTime';
 
 function formatLatencySeconds(ms: number): string {
   const seconds = ms / 1000;
   return seconds < 10 ? seconds.toFixed(1).replace(/\.0$/, '') : String(Math.round(seconds));
-}
-
-function formatTokensPerSecond(rate: number): string {
-  return rate >= 10 ? String(Math.round(rate)) : rate.toFixed(1).replace(/\.0$/, '');
 }
 
 export interface TurnFootnoteProps {

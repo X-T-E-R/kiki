@@ -16,10 +16,22 @@ function describeOpen240Arc(cx: number, cy: number, radius: number): string {
   return `M ${start.x.toFixed(3)} ${start.y.toFixed(3)} A ${radius} ${radius} 0 1 1 ${end.x.toFixed(3)} ${end.y.toFixed(3)}`;
 }
 
+function ringPrimaryTextClass(text: string): string {
+  const len = text.length;
+  if (len <= 5) return 'text-[19px] leading-6 sm:text-[22px] sm:leading-7';
+  if (len <= 7) return 'text-[17px] leading-6 sm:text-[20px] sm:leading-7';
+  return 'text-[14.5px] leading-5 sm:text-[17px] sm:leading-6';
+}
+
 export interface ScopedBucketRingSummary {
   readonly scopeLabel: string;
   readonly primaryFigure: string;
+  readonly primaryTitle?: string;
   readonly subtotalCostText: string;
+  readonly subtotalTitle?: string;
+  readonly complementaryTokensText?: string;
+  readonly complementaryTokensTitle?: string;
+  readonly exactDetailText?: string;
   readonly costUnknown?: boolean;
   readonly costAllUnknown?: boolean;
   readonly onClear: () => void;
@@ -48,7 +60,8 @@ export function UsageCompositionRing({
     readonly kpiId: 'tokens' | 'cost' | 'cache';
     readonly dataSummaryAttr: string;
     readonly label: string;
-    readonly value: ReactNode;
+    readonly value: string;
+    readonly compare?: ReactNode;
     readonly valueAction?: ReactNode;
     readonly title?: string;
   };
@@ -64,7 +77,7 @@ export function UsageCompositionRing({
   const size = 188;
   const cx = 94;
   const cy = 94;
-  const rInner = 66;
+  const rInner = 68;
   const rOuter = 82;
   const rMid = (rInner + rOuter) / 2;
   const bandWidth = rOuter - rInner;
@@ -88,7 +101,7 @@ export function UsageCompositionRing({
       className="flex min-w-0 flex-col items-center"
     >
       <div
-        className="relative flex h-[144px] w-[144px] shrink-0 items-center justify-center sm:h-[176px] sm:w-[176px] @min-[800px]/usage:h-[188px] @min-[800px]/usage:w-[188px]"
+        className="relative flex h-[164px] w-[164px] shrink-0 items-center justify-center sm:h-[184px] sm:w-[184px] @min-[800px]/usage:h-[196px] @min-[800px]/usage:w-[196px]"
         onMouseLeave={() => { onHoverKey(null); }}
       >
         <svg
@@ -204,20 +217,26 @@ export function UsageCompositionRing({
           )}
         </svg>
 
-        <div className="pointer-events-none absolute inset-[31px] flex flex-col items-center justify-center text-center sm:inset-[35px] @min-[800px]/usage:inset-[38px]">
+        <div className="pointer-events-none absolute inset-[26px] flex flex-col items-center justify-center text-center sm:inset-[28px] @min-[800px]/usage:inset-[30px]">
           {scopedBucket !== undefined ? (
             <>
               <button
                 type="button"
                 data-usage-clear-bucket
                 onClick={scopedBucket.onClear}
-                className="pointer-events-auto inline-flex min-h-5 max-w-[78px] items-center gap-1 rounded-full bg-ink/[0.06] px-1.5 py-0.5 text-[12px] leading-4 font-normal text-ink transition-colors hover:bg-ink/[0.12] focus-visible:outline-2 focus-visible:outline-selected-ink sm:min-h-6 sm:max-w-[110px] sm:px-2 pointer-coarse:-my-2 pointer-coarse:min-h-11 pointer-coarse:min-w-11"
+                className="pointer-events-auto inline-flex min-h-5 max-w-[96px] items-center gap-1 rounded-full bg-ink/[0.06] px-1.5 py-0.5 text-[12px] leading-4 font-normal text-ink transition-colors hover:bg-ink/[0.12] focus-visible:outline-2 focus-visible:outline-selected-ink sm:min-h-6 sm:max-w-[116px] sm:px-2 pointer-coarse:-my-2 pointer-coarse:min-h-11 pointer-coarse:min-w-11"
               >
                 <span data-usage-source-scope className="truncate">{scopedBucket.scopeLabel}</span>
                 <Icon name="close" size={12} className="shrink-0 text-[var(--kiki-chart-label)]" />
               </button>
-              <div className="mt-0.5 flex max-w-full items-center justify-center gap-0.5">
-                <div className="max-w-full truncate font-sans text-[18px] leading-[26px] font-bold text-ink tabular-nums sm:text-[24px] sm:leading-8">
+              <div
+                title={metric === 'cost' ? undefined : scopedBucket.primaryTitle}
+                className="pointer-events-auto mt-0.5 flex max-w-full items-center justify-center gap-0.5"
+              >
+                <div
+                  {...(metric === 'cost' ? { 'data-usage-source-subtotal': '', title: scopedBucket.primaryTitle } : {})}
+                  className={`whitespace-nowrap font-sans font-bold text-ink tabular-nums ${ringPrimaryTextClass(scopedBucket.primaryFigure)}`}
+                >
                   {scopedBucket.primaryFigure}
                 </div>
                 {metric === 'cost' && scopedBucket.costUnknown ? (
@@ -226,23 +245,36 @@ export function UsageCompositionRing({
                   />
                 ) : null}
               </div>
-              <span
-                data-usage-source-subtotal
-                className="mt-0.5 inline-flex max-w-full items-center gap-0.5 truncate text-[12px] leading-4 font-normal text-ink tabular-nums"
-              >
-                <span className="truncate">{scopedBucket.subtotalCostText}</span>
-                {metric !== 'cost' && scopedBucket.costUnknown ? (
-                  <KnownSubtotalMarker
-                    label={scopedBucket.costAllUnknown ? t('usage.reliability.costUnknown') : undefined}
-                  />
-                ) : null}
-              </span>
+              {metric === 'cost' ? (
+                scopedBucket.complementaryTokensText !== undefined ? (
+                  <span
+                    data-usage-source-tokens
+                    title={scopedBucket.complementaryTokensTitle}
+                    className="pointer-events-auto mt-0.5 inline-flex max-w-full items-center gap-0.5 text-[12px] leading-4 font-normal text-ink tabular-nums"
+                  >
+                    <span className="whitespace-nowrap">{scopedBucket.complementaryTokensText}</span>
+                  </span>
+                ) : null
+              ) : (
+                <span
+                  data-usage-source-subtotal
+                  title={scopedBucket.subtotalTitle}
+                  className="pointer-events-auto mt-0.5 inline-flex max-w-full items-center gap-0.5 text-[12px] leading-4 font-normal text-ink tabular-nums"
+                >
+                  <span className="whitespace-nowrap">{scopedBucket.subtotalCostText}</span>
+                  {scopedBucket.costUnknown ? (
+                    <KnownSubtotalMarker
+                      label={scopedBucket.costAllUnknown ? t('usage.reliability.costUnknown') : undefined}
+                    />
+                  ) : null}
+                </span>
+              )}
             </>
           ) : (
             <div
               data-usage-kpi={periodHero.kpiId}
               title={periodHero.title}
-              className="flex max-w-full flex-col items-center justify-center"
+              className="pointer-events-auto flex max-w-full flex-col items-center justify-center"
             >
               <span className="max-w-full truncate font-sans text-[12px] leading-4 font-normal tracking-normal text-[var(--kiki-chart-label)]">
                 {periodHero.label}
@@ -250,16 +282,21 @@ export function UsageCompositionRing({
               <div className="mt-0.5 flex max-w-full items-center justify-center gap-0.5">
                 <div
                   {...summaryAttrProps}
-                  className="max-w-full truncate font-sans text-[18px] leading-[26px] font-bold text-ink tabular-nums sm:text-[24px] sm:leading-8"
+                  className={`whitespace-nowrap font-sans font-bold text-ink tabular-nums ${ringPrimaryTextClass(periodHero.value)}`}
                 >
                   {periodHero.value}
                 </div>
                 {periodHero.valueAction !== undefined ? (
-                  <span className="pointer-events-auto shrink-0 flex items-center pointer-coarse:-my-2.5 pointer-coarse:-mr-2">
+                  <span className="pointer-events-auto shrink-0 flex items-center">
                     {periodHero.valueAction}
                   </span>
                 ) : null}
               </div>
+              {periodHero.compare !== undefined ? (
+                <div className="mt-0.5 max-w-full whitespace-nowrap font-sans text-[11.5px] leading-4 font-normal">
+                  {periodHero.compare}
+                </div>
+              ) : null}
             </div>
           )}
         </div>

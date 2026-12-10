@@ -8,6 +8,8 @@
 
 import { useMemo, useState, type ReactNode } from 'react';
 
+import { formatCostUsd, formatGrouped } from '@kiki/session-core/util';
+
 import { useI18n } from '../../i18n';
 import { DisclosureChevron, Icon } from '../icons';
 import {
@@ -76,7 +78,7 @@ export function DimensionBreakdown({
       <li
         key={`${depth}:${row.key}`}
         data-usage-breakdown-row={row.key}
-        className="grid grid-cols-[minmax(0,1fr)_5.5rem] items-center gap-x-4 gap-y-1 px-3 py-2 sm:grid-cols-[minmax(0,1fr)_7rem_4.5rem_4.5rem_5.5rem]"
+        className="grid grid-cols-[minmax(0,1fr)_5.75rem] items-center gap-x-4 gap-y-1 px-3 py-2 sm:grid-cols-[minmax(0,1fr)_7rem_5.5rem_4.5rem_5.75rem]"
         style={{ paddingLeft: 12 + depth * 20 }}
       >
         <div className="flex min-w-0 items-center gap-2">
@@ -103,17 +105,19 @@ export function DimensionBreakdown({
         </div>
         <span
           data-usage-breakdown-tokens={row.key}
-          className="hidden text-right text-[12px] text-ink-soft tabular-nums sm:block"
+          title={!tokensTotalUnknown(row) && row.totalTokens >= 1000 ? `${formatGrouped(row.totalTokens)} ${t('usage.col.tokens')}` : undefined}
+          className="hidden whitespace-nowrap text-right text-[12px] text-ink-soft tabular-nums sm:block"
         >
           {tokensTotalUnknown(row) ? '—' : time.formatTokens(row.totalTokens)}
           {row.tokensUnknown && row.totalTokens > 0 ? <KnownSubtotalMarker /> : null}
         </span>
-        <span className="hidden text-right text-[12px] text-ink-soft tabular-nums sm:block">
+        <span className="hidden whitespace-nowrap text-right text-[12px] text-ink-soft tabular-nums sm:block">
           {formatPercent(cacheHit)}
         </span>
         <span
           data-usage-breakdown-cost={row.key}
-          className="text-right text-[13px] font-normal text-ink tabular-nums"
+          title={!tokensTotalUnknown(row) && row.costUsdEstimated >= 1000 ? formatCostUsd(row.costUsdEstimated) : undefined}
+          className="whitespace-nowrap text-right text-[13px] font-normal text-ink tabular-nums"
         >
           {formatCostOrDash(row.costUsdEstimated, tokensTotalUnknown(row))}
           {row.costUnknown ? <Icon name="partial" size={12} className="ml-1 inline-block align-[-1px] text-amber-ink" /> : null}
@@ -123,7 +127,7 @@ export function DimensionBreakdown({
   };
 
   const header = (
-    <div aria-hidden className="grid grid-cols-[minmax(0,1fr)_5.5rem] gap-x-4 px-3 pb-2 text-[11px] text-ink-faint sm:grid-cols-[minmax(0,1fr)_7rem_4.5rem_4.5rem_5.5rem]">
+    <div aria-hidden className="grid grid-cols-[minmax(0,1fr)_5.75rem] gap-x-4 px-3 pb-2 text-[11px] text-ink-faint sm:grid-cols-[minmax(0,1fr)_7rem_5.5rem_4.5rem_5.75rem]">
       <span className="pl-7">{t(`usage.dimension.${dimension}`)}</span>
       <span className="hidden sm:block">{t('usage.col.share')}</span>
       <span className="hidden text-right sm:block">{t('usage.col.tokens')}</span>
@@ -146,6 +150,15 @@ export function DimensionBreakdown({
           const open = expanded.has(row.key);
           const childCost = children.reduce((sum, child) => sum + child.costUsdEstimated, 0);
           const childTokens = sumTokens(children);
+          const childTotalTokens =
+            childTokens.input_other +
+            childTokens.output +
+            childTokens.input_cache_read +
+            childTokens.input_cache_creation;
+          const childRollupTitle = [
+            ...(childCost >= 1000 ? [formatCostUsd(childCost)] : []),
+            ...(childTotalTokens >= 1000 ? [`${formatGrouped(childTotalTokens)} ${t('usage.col.tokens')}`] : []),
+          ].join(' · ') || undefined;
           const control = children.length > 0 ? (
             <button
               type="button"
@@ -167,8 +180,8 @@ export function DimensionBreakdown({
                   className="mb-2 ml-10 inline-flex min-h-7 items-center gap-2 rounded-md px-2 text-[12px] text-ink-soft hover:bg-ink/[0.05] hover:text-ink"
                 >
                   {t('usage.agent.subagents', { count: children.length })}
-                  <span className="text-ink-faint tabular-nums">
-                    {formatCostOrDash(childCost, false)} · {time.formatTokens(childTokens.input_other + childTokens.output + childTokens.input_cache_read + childTokens.input_cache_creation)}
+                  <span title={childRollupTitle} className="text-ink-faint tabular-nums">
+                    {formatCostOrDash(childCost, false)} · {time.formatTokens(childTotalTokens)}
                   </span>
                 </button>
               ) : null}

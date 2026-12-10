@@ -90,14 +90,21 @@ export function QuotaWindowMeter({
   const pctRaw = display.remainingPercent !== undefined
     ? Math.max(0, Math.min(100, display.remainingPercent))
     : undefined;
+  const isUsedReading = display.isUsedAmount === true;
+  const primaryLabel = isUsedReading
+    ? t('usage.quota.value.used', { value: display.primaryText })
+    : display.primaryText;
+  const detailText = display.hoverDetail !== undefined
+    ? (isUsedReading ? t('usage.quota.value.used', { value: display.hoverDetail }) : display.hoverDetail)
+    : undefined;
 
   return (
     <div
       className="space-y-1 text-[12px] leading-4"
       data-quota-meter={meter.id}
       data-quota-low={tier === 'critical' ? 'true' : undefined}
-      data-meter-detail={display.hoverDetail}
-      title={display.hoverDetail ?? normalizedLabel.rawTitle}
+      data-meter-detail={detailText}
+      title={detailText ?? normalizedLabel.rawTitle}
     >
       <div className="flex items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2.5">
@@ -141,7 +148,7 @@ export function QuotaWindowMeter({
         </div>
 
         <span className="flex shrink-0 items-baseline gap-x-2 tabular-nums">
-          <span className={`text-[13px] leading-5 ${primaryTone}`}>{display.primaryText}</span>
+          <span className={`text-[13px] leading-5 ${primaryTone}`}>{primaryLabel}</span>
           {display.secondaryText !== undefined ? (
             <span className="text-[12px] leading-4 text-[var(--kiki-chart-muted)]">{display.secondaryText}</span>
           ) : null}
@@ -155,6 +162,11 @@ export function QuotaWindowMeter({
           ) : null}
         </span>
       </div>
+      {display.compacted === true && display.hoverDetail !== undefined ? (
+        <p data-meter-exact className="text-right font-sans text-[11px] leading-4 text-[var(--kiki-chart-muted)] tabular-nums">
+          {display.hoverDetail}
+        </p>
+      ) : null}
       <QuotaPaceCaption pace={pace} />
       {meter.message ? <p className="font-sans tracking-normal text-[12px] leading-4 text-[var(--kiki-chart-danger-text)]">{meter.message}</p> : null}
     </div>

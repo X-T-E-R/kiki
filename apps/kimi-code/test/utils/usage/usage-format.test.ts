@@ -39,6 +39,16 @@ describe('formatTokenCount', () => {
     expect(formatTokenCount(10_485_760)).toBe('10M');
   });
 
+  it('carries rounded counts through binary units for large tool and agent totals', () => {
+    expect(formatTokenCount(1024 ** 2 - 1)).toBe('1M');
+    expect(formatTokenCount(1024 ** 3 - 1)).toBe('1B');
+    expect(formatTokenCount(1.5 * 1024 ** 3)).toBe('1.5B');
+    expect(formatTokenCount(10 * 1024 ** 4)).toBe('10T');
+    expect(formatTokenCount(1024 ** 5)).toBe('1P');
+    expect(formatTokenCount(1024 ** 6)).toBe('1E');
+    expect(formatTokenCount(Number.MAX_VALUE)).toBe('2e308');
+  });
+
   it('clamps negatives and NaN to 0', () => {
     expect(formatTokenCount(-1)).toBe('0');
     expect(formatTokenCount(Number.NaN)).toBe('0');

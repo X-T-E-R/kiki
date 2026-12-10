@@ -6,6 +6,7 @@
  */
 
 import type { AutoCompactStatus } from '@kiki/protocol';
+import { formatTokens } from '@kiki/session-core/util';
 
 export type AutoCompactSource = AutoCompactStatus['source'];
 export type AutoCompactSaveTarget = 'model' | 'profile' | 'global';
@@ -78,7 +79,15 @@ export type ParsedCompactInput =
   | { readonly kind: 'percent'; readonly percent: number }
   | { readonly kind: 'invalid' };
 
-/** Accepts `400k`, `0.4m`, `400000`, `400,000` and `73%`. */
+const COMPACT_UNIT_FACTOR = {
+  k: 1_000,
+  m: 1_000_000,
+  b: 1_000_000_000,
+  t: 1_000_000_000_000,
+  p: 1_000_000_000_000_000,
+} as const;
+
+/** Accepts `400k`, `0.4m`, `1.2b`, `1p`, `400000`, `400,000` and `73%`. */
 export function parseCompactInput(raw: string): ParsedCompactInput {
   const text = raw.trim().toLowerCase().replaceAll(',', '').replaceAll('_', '').replaceAll(' ', '');
   const percent = /^(\d+(?:\.\d+)?)%$/.exec(text);
@@ -86,9 +95,10 @@ export function parseCompactInput(raw: string): ParsedCompactInput {
     const value = Number(percent[1]);
     return value > 0 && value <= 100 ? { kind: 'percent', percent: value } : { kind: 'invalid' };
   }
-  const tokens = /^(\d+(?:\.\d+)?)(k|m)?$/.exec(text);
+  const tokens = /^(\d+(?:\.\d+)?)(k|m|b|t|p)?$/.exec(text);
   if (tokens === null) return { kind: 'invalid' };
-  const factor = tokens[2] === 'k' ? 1_000 : tokens[2] === 'm' ? 1_000_000 : 1;
+  const unit = tokens[2] as keyof typeof COMPACT_UNIT_FACTOR | undefined;
+  const factor = unit === undefined ? 1 : COMPACT_UNIT_FACTOR[unit];
   const value = Math.round(Number(tokens[1]) * factor);
   return Number.isSafeInteger(value) && value > 0 ? { kind: 'tokens', tokens: value } : { kind: 'invalid' };
 }
@@ -127,10 +137,11 @@ export function formatCompactTokens(count: number): string {
   if (count < 1_000) return String(Math.round(count));
   if (count < 1_000_000) {
     const k = Math.round(count / 100) / 10;
-    return `${Number.isInteger(k) ? k.toFixed(0) : k.toFixed(1)}k`;
+    if (k < 1_000) return `${Number.isInteger(k) ? k.toFixed(0) : k.toFixed(1)}k`;
   }
   const m = Math.round(count / 10_000) / 100;
-  return `${m.toFixed(2).replace(/0+$/, '').replace(/\.$/, '')}M`;
+  if (m < 1_000) return `${m.toFixed(2).replace(/0+$/, '').replace(/\.$/, '')}M`;
+  return formatTokens(count);
 }
 
 /** Display-only share of the usable limit; the server computes the stored value. */

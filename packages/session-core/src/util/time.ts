@@ -43,11 +43,7 @@ export function formatDuration(ms: number, locale: Locale = 'en'): string {
   return translate(locale, 'time.durationDays', { d: Math.floor(hours / 24), h: hours % 24 });
 }
 
-export function formatTokens(count: number): string {
-  if (count < 1000) return String(count);
-  if (count < 1_000_000) return `${(count / 1000).toFixed(1)}k`;
-  return `${(count / 1_000_000).toFixed(2)}M`;
-}
+export { formatTokens } from './usage';
 
 /** "in 5m" style for future instants; 'expired' once past. */
 export function timeUntil(iso: string, locale: Locale = 'en'): string {

@@ -7,6 +7,7 @@
 import type { Component } from '@kiki/pi-tui';
 import { truncateToWidth, visibleWidth } from '@kiki/pi-tui';
 import { formatDuration } from '@kiki/oauth';
+import { formatCompactCostUsd, formatCostUsd } from '@kiki/session-core/util/usage';
 
 import {
   formatTokenCount,
@@ -207,8 +208,10 @@ function buildSessionUsageSection(
       typeof requestCount === 'number' && requestCount > 0
         ? `  ${muted(`(${String(requestCount)} ${requestCount === 1 ? 'request' : 'requests'})`)}`
         : '';
-    const formattedCost = costUsd < 0.01 ? `$${costUsd.toFixed(4)}` : `$${costUsd.toFixed(2)}`;
-    lines.push(`  ${muted('estimated cost')}  ${value(formattedCost)}${reqPart}`);
+    const compactCost = formatCompactCostUsd(costUsd);
+    const detailedCost = formatCostUsd(costUsd);
+    lines.push(`  ${muted('estimated cost')}  ${value(compactCost)}${reqPart}`);
+    if (detailedCost !== compactCost) lines.push(`    ${muted(detailedCost)}`);
   }
 
   if (lines.length === 0) return [muted('  No token usage recorded yet.')];

@@ -7,7 +7,7 @@
 
 import type { ReactNode } from 'react';
 
-import { formatCostUsd } from '@kiki/session-core/util';
+import { formatCompactCostUsd, formatGrouped, formatTokens } from '@kiki/session-core/util';
 
 import { useI18n } from '../../i18n';
 import { compactIdentifier } from '../../lib/compactIdentifier';
@@ -155,7 +155,7 @@ export function formatCachePercent(ratio: number | null): string {
 }
 
 export function formatCostOrDash(cost: number, unknown: boolean): string {
-  return unknown ? '—' : formatCostUsd(cost);
+  return unknown ? '—' : formatCompactCostUsd(cost);
 }
 
 /**
@@ -238,15 +238,25 @@ export function CompareCell({ outcome, points = false }: {
   // never floats in front of an absolute value that has been rounded to 0.
   const rounded = points ? Math.round(scaled * 10) / 10 : Math.round(scaled);
   const flat = rounded === 0;
+  const absRounded = Math.abs(rounded);
+  const sign = flat ? '' : rounded > 0 ? '+' : '−';
+  const compactPercent = !points && absRounded >= 1000;
   const magnitude = points
-    ? `${Math.abs(rounded).toFixed(1)} ${t('usage.compare.points')}`
-    : `${Math.abs(rounded)}%`;
+    ? `${absRounded.toFixed(1)} ${t('usage.compare.points')}`
+    : compactPercent
+      ? `${formatTokens(absRounded)}%`
+      : `${absRounded}%`;
+  const exactTitle = compactPercent ? `${sign}${formatGrouped(absRounded)}%` : undefined;
   const tone = flat
     ? 'text-ink-soft'
     : rounded > 0 ? 'text-amber-ink' : 'text-success';
   return (
-    <span data-usage-compare="delta" className={`text-[12px] leading-4 tabular-nums ${tone}`}>
-      {flat ? '' : rounded > 0 ? '+' : '−'}{magnitude}
+    <span
+      data-usage-compare="delta"
+      title={exactTitle}
+      className={`text-[12px] leading-4 tabular-nums ${tone}`}
+    >
+      {sign}{magnitude}
     </span>
   );
 }

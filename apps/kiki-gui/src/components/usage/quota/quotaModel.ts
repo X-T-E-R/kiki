@@ -1,4 +1,5 @@
 import type { Locale } from '@kiki/session-core/i18n';
+import { formatTokens } from '@kiki/session-core/util';
 import {
   formatHarnessQuotaReading,
   formatQuotaPercentNumber,
@@ -136,19 +137,57 @@ export interface MeterPrimaryDisplay {
   readonly primaryText: string;
   readonly secondaryText?: string;
   readonly hoverDetail?: string;
+  /** True only when primaryText itself expresses consumed/spent usage (never remaining/balance/ratio). */
+  readonly isUsedAmount?: boolean;
+  /** True when primaryText compacted a large numeric amount so UI can expose the exact figure. */
+  readonly compacted?: boolean;
   readonly remainingPercent?: number;
   readonly showBar: boolean;
   readonly exhausted: boolean;
   readonly unknown: boolean;
 }
 
+const DECIMAL_TWO = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const EXACT_NUMBER = new Intl.NumberFormat('en-US', { maximumFractionDigits: 20 });
+
+function shouldCompactMoney(value: number): boolean {
+  return Number.isFinite(value) && Math.round(value * 100) >= 100_000;
+}
+
 function formatMoneyUnit(value: number, currency?: string, unitLabel?: string): string {
-  const fixed = value.toFixed(2);
-  if (currency === 'USD') return `$${fixed}`;
-  if (currency === 'CNY') return `¥${fixed}`;
-  if (currency === 'EUR') return `€${fixed}`;
+  const num = shouldCompactMoney(value) ? formatTokens(value) : value.toFixed(2);
+  if (currency === 'USD') return `$${num}`;
+  if (currency === 'CNY') return `¥${num}`;
+  if (currency === 'EUR') return `€${num}`;
   const unit = currency ?? unitLabel;
-  return unit ? `${fixed} ${unit}` : fixed;
+  return unit ? `${num} ${unit}` : num;
+}
+
+function formatExactMoneyWithUnit(value: number, currency?: string, unitLabel?: string): string {
+  const unit = currency ?? unitLabel;
+  const amt = DECIMAL_TWO.format(value);
+  return unit ? `${amt} ${unit}` : amt;
+}
+
+function formatCompactCount(value: number): { readonly text: string; readonly exact: string; readonly abbreviated: boolean } {
+  const compact = formatTokens(value);
+  if (/[a-zA-Z]/.test(compact)) {
+    return { text: compact, exact: EXACT_NUMBER.format(value), abbreviated: true };
+  }
+  const exact = String(value);
+  return { text: exact, exact, abbreviated: false };
+}
+
+function formatCountReading(
+  value: number,
+  unitLabel: string,
+): { readonly primaryText: string; readonly hoverDetail?: string; readonly compacted?: boolean } {
+  const suffix = unitLabel ? ` ${unitLabel}` : '';
+  const { text, exact, abbreviated } = formatCompactCount(value);
+  if (abbreviated) {
+    return { primaryText: `${text}${suffix}`, hoverDetail: `${exact}${suffix}`, compacted: true };
+  }
+  return { primaryText: `${text}${suffix}` };
 }
 
 /**
@@ -177,8 +216,13 @@ export function meterPrimaryReading(meter: ProviderQuotaMeter, unknownLabel: str
   if (meter.unit === 'money') {
     const remaining = meter.remaining ?? (meter.limit !== null && meter.used !== null ? Math.max(0, meter.limit - meter.used) : null);
     if (meter.limit === null || meter.limit <= 0) {
+      const amount = remaining ?? meter.used;
+      const compacted = amount !== null && shouldCompactMoney(amount);
       return {
-        primaryText: reading.value,
+        primaryText: compacted ? formatMoneyUnit(amount, meter.currency, meter.unit_label) : reading.value,
+        hoverDetail: compacted ? formatExactMoneyWithUnit(amount, meter.currency, meter.unit_label) : undefined,
+        isUsedAmount: remaining === null && meter.used !== null,
+        compacted,
         showBar: false,
         exhausted,
         unknown: false,
@@ -187,10 +231,16 @@ export function meterPrimaryReading(meter: ProviderQuotaMeter, unknownLabel: str
     const primary = remaining !== null
       ? `${formatMoneyUnit(remaining, meter.currency, meter.unit_label)} / ${formatMoneyUnit(meter.limit, meter.currency, meter.unit_label)}`
       : reading.value;
+    const compacted = remaining !== null && (shouldCompactMoney(remaining) || shouldCompactMoney(meter.limit));
+    const unit = meter.currency ?? meter.unit_label;
+    const exactPair = compacted
+      ? `${DECIMAL_TWO.format(remaining)} / ${DECIMAL_TWO.format(meter.limit)}${unit ? ` ${unit}` : ''}`
+      : undefined;
     return {
       primaryText: primary,
       secondaryText: remainingPercent !== undefined ? `${formatQuotaPercentNumber(remainingPercent)}%` : undefined,
-      hoverDetail: reading.kind === 'ratio' ? reading.value : undefined,
+      hoverDetail: exactPair ?? (reading.kind === 'ratio' ? reading.value : undefined),
+      compacted,
       remainingPercent,
       showBar: remainingPercent !== undefined,
       exhausted,
@@ -200,21 +250,34 @@ export function meterPrimaryReading(meter: ProviderQuotaMeter, unknownLabel: str
 
   if (meter.unit === 'credits') {
     if (meter.limit === null || meter.limit <= 0) {
+      const amount = meter.remaining ?? meter.used;
+      const formatted = amount !== null ? formatCountReading(amount, meter.unit_label) : { primaryText: reading.value };
       return {
-        primaryText: reading.value,
+        primaryText: formatted.primaryText,
+        hoverDetail: formatted.hoverDetail,
+        isUsedAmount: meter.remaining === null && meter.used !== null,
+        compacted: formatted.compacted,
         showBar: false,
         exhausted,
         unknown: false,
       };
     }
     const remaining = meter.remaining ?? (meter.used !== null ? Math.max(0, meter.limit - meter.used) : null);
-    const primary = remaining !== null
-      ? `${remaining} / ${meter.limit} ${meter.unit_label}`
+    const remFmt = remaining !== null ? formatCompactCount(remaining) : undefined;
+    const limFmt = formatCompactCount(meter.limit);
+    const compacted = remFmt !== undefined && (remFmt.abbreviated || limFmt.abbreviated);
+    const suffix = meter.unit_label ? ` ${meter.unit_label}` : '';
+    const primary = remFmt !== undefined
+      ? `${remFmt.text} / ${limFmt.text}${suffix}`
       : reading.value;
+    const exactPair = compacted
+      ? `${remFmt.exact} / ${limFmt.exact}${suffix}`
+      : undefined;
     return {
       primaryText: primary,
       secondaryText: remainingPercent !== undefined ? `${formatQuotaPercentNumber(remainingPercent)}%` : undefined,
-      hoverDetail: reading.kind === 'ratio' ? reading.value : undefined,
+      hoverDetail: exactPair ?? (reading.kind === 'ratio' ? reading.value : undefined),
+      compacted,
       remainingPercent,
       showBar: remainingPercent !== undefined,
       exhausted,
@@ -222,11 +285,28 @@ export function meterPrimaryReading(meter: ProviderQuotaMeter, unknownLabel: str
     };
   }
 
+  if (remainingPercent !== undefined) {
+    return {
+      primaryText: `${formatQuotaPercentNumber(remainingPercent)}%`,
+      hoverDetail: reading.kind === 'ratio' ? reading.value : undefined,
+      remainingPercent,
+      showBar: true,
+      exhausted,
+      unknown: false,
+    };
+  }
+
+  const unboundedAmount = meter.unit !== 'percent' ? (meter.remaining ?? meter.used) : null;
+  const formatted = unboundedAmount !== null
+    ? formatCountReading(unboundedAmount, meter.unit_label)
+    : { primaryText: reading.value };
   return {
-    primaryText: remainingPercent !== undefined ? `${formatQuotaPercentNumber(remainingPercent)}%` : reading.value,
-    hoverDetail: remainingPercent !== undefined && reading.kind === 'ratio' ? reading.value : undefined,
+    primaryText: formatted.primaryText,
+    hoverDetail: formatted.hoverDetail,
+    isUsedAmount: meter.remaining === null && meter.used !== null,
+    compacted: formatted.compacted,
     remainingPercent,
-    showBar: remainingPercent !== undefined,
+    showBar: false,
     exhausted,
     unknown: false,
   };

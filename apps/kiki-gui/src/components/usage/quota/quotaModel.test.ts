@@ -85,9 +85,71 @@ describe('quotaModel', () => {
     expect(cappedBalance.primaryText).toBe('$4.10 / $5.00');
     expect(cappedBalance.secondaryText).toBe('82%');
 
-    const pctMeter = meterPrimaryReading(meter({ unit: 'percent', unit_label: '%', currency: undefined, remaining: 62, limit: 100 }), 'Unknown');
+    const pctMeter = meterPrimaryReading(meter({ unit: 'percent', unit_label: '%', currency: undefined, used: 20, remaining: null, limit: 100 }), 'Unknown');
     expect(pctMeter.showBar).toBe(true);
-    expect(pctMeter.primaryText).toBe('62%');
+    expect(pctMeter.primaryText).toBe('80%');
+    expect(pctMeter.isUsedAmount).toBeUndefined();
+
+    const roundedCny = meterPrimaryReading(meter({ unit: 'money', currency: 'CNY', unit_label: 'CNY', limit: 2000, used: 700.001, remaining: null }), 'Unknown');
+    expect(roundedCny.primaryText).toBe('¥1.30k / ¥2.00k');
+    expect(roundedCny.hoverDetail).toBe('1,300.00 / 2,000.00 CNY');
+    expect(roundedCny.isUsedAmount).toBeUndefined();
+    expect(roundedCny.compacted).toBe(true);
+
+    const personalTokens7d = meterPrimaryReading(
+      meter({ id: 'personal-tokens-7d', unit: 'count', unit_label: 'tokens', currency: undefined, used: 4_638_000_000, limit: null, remaining: null }),
+      'Unknown',
+    );
+    expect(personalTokens7d.showBar).toBe(false);
+    expect(personalTokens7d.isUsedAmount).toBe(true);
+    expect(personalTokens7d.primaryText).toBe('4.64B tokens');
+    expect(personalTokens7d.hoverDetail).toBe('4,638,000,000 tokens');
+    expect(personalTokens7d.compacted).toBe(true);
+
+    const openRouterUnlimited = meterPrimaryReading(
+      meter({ id: 'key-limit', unit: 'money', currency: 'USD', unit_label: 'USD', used: 4140.05, limit: null, remaining: null }),
+      'Unknown',
+    );
+    expect(openRouterUnlimited.showBar).toBe(false);
+    expect(openRouterUnlimited.isUsedAmount).toBe(true);
+    expect(openRouterUnlimited.primaryText).toBe('$4.14k');
+    expect(openRouterUnlimited.hoverDetail).toBe('4,140.05 USD');
+    expect(openRouterUnlimited.compacted).toBe(true);
+
+    const largeBalance = meterPrimaryReading(
+      meter({ id: 'large-balance', unit: 'money', currency: 'USD', unit_label: 'USD', used: null, limit: null, remaining: 4140.05 }),
+      'Unknown',
+    );
+    expect(largeBalance.isUsedAmount).toBe(false);
+    expect(largeBalance.primaryText).toBe('$4.14k');
+    expect(largeBalance.hoverDetail).toBe('4,140.05 USD');
+    expect(largeBalance.compacted).toBe(true);
+
+    const fractionalLargeCredits = meterPrimaryReading(
+      meter({ id: 'credits-large-frac', unit: 'credits', unit_label: 'credits', currency: undefined, used: null, limit: null, remaining: 4140.05 }),
+      'Unknown',
+    );
+    expect(fractionalLargeCredits.isUsedAmount).toBe(false);
+    expect(fractionalLargeCredits.primaryText).toBe('4.14k credits');
+    expect(fractionalLargeCredits.hoverDetail).toBe('4,140.05 credits');
+    expect(fractionalLargeCredits.compacted).toBe(true);
+
+    const fractionalSmallCredits = meterPrimaryReading(
+      meter({ id: 'credits-small-frac', unit: 'credits', unit_label: 'credits', currency: undefined, used: null, limit: null, remaining: 12.5 }),
+      'Unknown',
+    );
+    expect(fractionalSmallCredits.primaryText).toBe('12.5 credits');
+    expect(fractionalSmallCredits.hoverDetail).toBeUndefined();
+    expect(fractionalSmallCredits.compacted).toBeUndefined();
+
+    const cappedFractionalCredits = meterPrimaryReading(
+      meter({ id: 'credits-capped-frac', unit: 'credits', unit_label: 'credits', currency: undefined, used: null, limit: 10_000, remaining: 4140.05 }),
+      'Unknown',
+    );
+    expect(cappedFractionalCredits.primaryText).toBe('4.14k / 10.0k credits');
+    expect(cappedFractionalCredits.hoverDetail).toBe('4,140.05 / 10,000 credits');
+    expect(cappedFractionalCredits.isUsedAmount).toBeUndefined();
+    expect(cappedFractionalCredits.compacted).toBe(true);
   });
 
   it('normalizes common English meter labels in zh while preserving raw label in title', () => {

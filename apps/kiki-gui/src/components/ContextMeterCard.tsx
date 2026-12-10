@@ -4,7 +4,7 @@ import { Link } from 'react-router-dom';
 
 import type { CompactSessionResponse, SessionUsageError } from '@kiki/protocol';
 import { compactReceiptOutcome, sessionActionErrorText } from '@kiki/session-core/commands';
-import { formatCostUsd } from '@kiki/session-core/util';
+import { formatCompactCostUsd, formatCostUsd, formatGrouped } from '@kiki/session-core/util';
 import type { ContextBreakdown } from '@kiki/session-core/wire';
 
 import { useI18n } from '../i18n';
@@ -52,12 +52,15 @@ function hasMeasuredSessionUsage(usage: ContextMeterUsage | undefined): boolean 
     || (usage.total_cost_usd ?? 0) > 0;
 }
 
-function TokenRow({ label, value, title }: { label: string; value: number | null; title: string }) {
+function TokenRow({ label, value, title }: { label: string; value: number | null; title?: string }) {
   const { t, time } = useI18n();
   return (
     <div className="flex items-center justify-between gap-3">
       <dt className="text-ink-faint">{label}</dt>
-      <dd className="font-mono text-ink tabular-nums" title={value === null ? t('diagnostics.unknown') : title}>
+      <dd
+        className="whitespace-nowrap font-mono text-ink tabular-nums"
+        title={value === null ? t('diagnostics.unknown') : title ?? (value >= 1000 ? formatGrouped(value) : undefined)}
+      >
         {value === null ? t('diagnostics.unknown') : time.formatTokens(value)}
       </dd>
     </div>
@@ -217,7 +220,10 @@ export function ContextMeterCard({
           >
             <div className="flex items-baseline justify-between gap-3">
               <p className="font-display text-[15px] font-bold text-ink">{t('context.detailsTitle')}</p>
-              <span className="shrink-0 whitespace-nowrap text-[12px] text-ink-soft tabular-nums">
+              <span
+                title={measured && used !== undefined ? `${formatGrouped(used)} / ${formatGrouped(usable)}` : formatGrouped(usable)}
+                className="shrink-0 whitespace-nowrap text-[12px] text-ink-soft tabular-nums"
+              >
                 {measured ? `${label} · ${usedLabel}` : `— · ${time.formatTokens(usable)}`}
               </span>
             </div>
@@ -268,15 +274,30 @@ export function ContextMeterCard({
                   <dl className="min-w-0 flex-1 space-y-1 text-[12px]">
                     <div className="flex items-center justify-between gap-3">
                       <dt className="text-ink-faint">{t('context.used')}</dt>
-                      <dd className="font-mono text-ink tabular-nums">{usedLabel}</dd>
+                      <dd
+                        title={used !== undefined && used >= 1000 ? formatGrouped(used) : undefined}
+                        className="whitespace-nowrap font-mono text-ink tabular-nums"
+                      >
+                        {usedLabel}
+                      </dd>
                     </div>
                     <div className="flex items-center justify-between gap-3">
                       <dt className="text-ink-faint">{t('context.limit')}</dt>
-                      <dd className="font-mono text-ink tabular-nums">{time.formatTokens(limit)}</dd>
+                      <dd
+                        title={limit >= 1000 ? formatGrouped(limit) : undefined}
+                        className="whitespace-nowrap font-mono text-ink tabular-nums"
+                      >
+                        {time.formatTokens(limit)}
+                      </dd>
                     </div>
                     <div className="flex items-center justify-between gap-3">
                       <dt className="text-ink-faint">{t('context.available')}</dt>
-                      <dd className="font-mono text-ink tabular-nums">{remaining !== undefined ? time.formatTokens(remaining) : '—'}</dd>
+                      <dd
+                        title={remaining !== undefined && remaining >= 1000 ? formatGrouped(remaining) : undefined}
+                        className="whitespace-nowrap font-mono text-ink tabular-nums"
+                      >
+                        {remaining !== undefined ? time.formatTokens(remaining) : '—'}
+                      </dd>
                     </div>
                   </dl>
                 </div>
@@ -321,15 +342,18 @@ export function ContextMeterCard({
                 ) : null}
                 {detailUsageError === 'read-failed' || canonicalUsageLoading ? null : detailUsage !== undefined ? (
                   <>
-                    <TokenRow label={t('usage.tokens.input')} value={detailUsage.input_tokens} title={String(detailUsage.input_tokens)} />
-                    <TokenRow label={t('usage.tokens.output')} value={detailUsage.output_tokens} title={String(detailUsage.output_tokens)} />
-                    <TokenRow label={t('usage.tokens.cacheRead')} value={detailUsage.cache_read_tokens} title={String(detailUsage.cache_read_tokens)} />
-                    <TokenRow label={t('usage.tokens.cacheWrite')} value={detailUsage.cache_creation_tokens} title={String(detailUsage.cache_creation_tokens)} />
+                    <TokenRow label={t('usage.tokens.input')} value={detailUsage.input_tokens} />
+                    <TokenRow label={t('usage.tokens.output')} value={detailUsage.output_tokens} />
+                    <TokenRow label={t('usage.tokens.cacheRead')} value={detailUsage.cache_read_tokens} />
+                    <TokenRow label={t('usage.tokens.cacheWrite')} value={detailUsage.cache_creation_tokens} />
                     {detailUsage.total_cost_usd !== null || hasCanonicalIdentity ? (
                       <div className="flex items-center justify-between gap-3 border-t border-hairline pt-1.5">
                         <dt className="text-ink-faint">{t('usage.card.cost')}</dt>
-                        <dd className="font-mono text-ink tabular-nums">
-                          {detailUsage.total_cost_usd === null ? t('diagnostics.unknown') : formatCostUsd(detailUsage.total_cost_usd)}
+                        <dd
+                          title={detailUsage.total_cost_usd !== null && detailUsage.total_cost_usd >= 1000 ? formatCostUsd(detailUsage.total_cost_usd) : undefined}
+                          className="whitespace-nowrap font-mono text-ink tabular-nums"
+                        >
+                          {detailUsage.total_cost_usd === null ? t('diagnostics.unknown') : formatCompactCostUsd(detailUsage.total_cost_usd)}
                           {costUnknown && detailUsage.total_cost_usd !== null ? <KnownSubtotalMarker /> : null}
                         </dd>
                       </div>
@@ -341,7 +365,10 @@ export function ContextMeterCard({
                         }`}
                       >
                         <dt className="text-ink-faint">{t('usage.card.tokens')}</dt>
-                        <dd className="font-mono text-ink tabular-nums">
+                        <dd
+                          title={usageTotal !== null && usageTotal >= 1000 ? formatGrouped(usageTotal) : undefined}
+                          className="whitespace-nowrap font-mono text-ink tabular-nums"
+                        >
                           {usageTotal === null ? t('diagnostics.unknown') : time.formatTokens(usageTotal)}
                         </dd>
                       </div>

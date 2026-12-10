@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 import type { ModelCatalogItem, ProviderCatalogItem } from '@kiki/protocol';
 import type { OAuthMethodStatus } from '@kiki/klient';
 import type { I18nKey } from '@kiki/session-core/i18n';
+import { formatTokens } from '@kiki/session-core/util';
 
 import { fallbackOnEmbedForbidden, shouldRetryInEmbed, useEmbedMode } from '../embed/embedContext';
 import { useConnection } from '../state/connection';
@@ -14,12 +15,14 @@ type Translate = (key: I18nKey, params?: Record<string, string | number>) => str
 
 /** Picker-scale context size: 262144 → "262k", 1048576 → "1M", 1500000 → "1.5M". */
 export function formatContextSize(tokens: number): string {
-  if (tokens >= 1_000_000) {
-    const millions = Math.round(tokens / 100_000) / 10;
-    return `${Number.isInteger(millions) ? millions.toFixed(0) : millions.toFixed(1)}M`;
+  if (tokens < 1_000) return String(tokens);
+  if (tokens < 1_000_000) {
+    const k = Math.round(tokens / 1000);
+    if (k < 1_000) return `${k}k`;
   }
-  if (tokens >= 1000) return `${Math.round(tokens / 1000)}k`;
-  return String(tokens);
+  const millions = Math.round(tokens / 100_000) / 10;
+  if (millions < 1_000) return `${Number.isInteger(millions) ? millions.toFixed(0) : millions.toFixed(1)}M`;
+  return formatTokens(tokens);
 }
 
 /**

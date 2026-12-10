@@ -224,4 +224,16 @@ describe('the overview keeps its restyle hooks addressable', () => {
       expect(fact?.firstElementChild?.tagName).toBe('DIV');
     }
   });
+
+  it('compacts billion-scale tokens and large USD costs while retaining exact values in titles', async () => {
+    const container = await render({
+      figures: { costUsd: 4_140.05, totalTokens: 4_638_000_000, inputTokens: 4_000_000_000, outputTokens: 638_000_000 },
+    });
+    const cost = container.querySelector<HTMLElement>('[data-overview-fact="cost"]')!;
+    const tokens = container.querySelector<HTMLElement>('[data-overview-fact="tokens"]')!;
+    expect(cost.textContent).toContain('$4.14k');
+    expect(cost.title).toBe('$4,140.05');
+    expect(tokens.textContent).toContain('4.64B');
+    expect(tokens.title).toContain('4,638,000,000');
+  });
 });

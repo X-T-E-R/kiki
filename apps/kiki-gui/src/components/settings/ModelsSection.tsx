@@ -33,7 +33,7 @@ import {
   type ProviderModelDraft,
   type RequestIdentityLayerDraft,
 } from '@kiki/session-core/settings';
-import { formatTokens } from '@kiki/session-core/util';
+import { formatGrouped, formatTokens } from '@kiki/session-core/util';
 import { asRecord } from '../../lib/record';
 import { useI18n } from '../../i18n';
 import { useConnection } from '../../state/connection';
@@ -1354,7 +1354,12 @@ function ModelRow({
           <span className="flex min-w-0 items-center gap-1.5 text-[12px] leading-4 text-ink-faint">
             <span className="truncate font-mono text-[11px]">{item.remote_id}</span>
             <span aria-hidden>·</span>
-            <span className="shrink-0 tabular-nums">{formatTokens(item.max_context_size)}</span>
+            <span
+              title={item.max_context_size >= 1000 ? formatGrouped(item.max_context_size) : undefined}
+              className="shrink-0 whitespace-nowrap tabular-nums"
+            >
+              {formatTokens(item.max_context_size)}
+            </span>
             {roles !== undefined && !compact ? (
               <span className="hidden min-w-0 truncate text-ink-soft sm:inline">· {t('st.models.inUseAs', { roles: roles.join('、') })}</span>
             ) : null}

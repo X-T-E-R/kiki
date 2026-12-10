@@ -2221,7 +2221,7 @@ it('renders the agent’s own context meter and cumulative totals in the fullscr
   const usageCard = details?.querySelector('[data-context-usage]');
   expect(usageCard?.textContent).toContain('Agent cumulative');
   expect(usageCard?.textContent).not.toContain('Session cumulative');
-  expect(usageCard?.textContent).toContain('1.2k');
+  expect(usageCard?.textContent).toContain('1.20k');
   expect(usageCard?.textContent).toContain('340');
   // Per-agent projections carry no pricing: the cost row stays hidden rather
   // than reading as $0.00, and a subagent has no compact action.
@@ -2669,12 +2669,14 @@ it('clears the shared promotion pending state across both entries after a failur
     await act(async () => { header.querySelector<HTMLButtonElement>('[data-agent-actions] button')?.click(); });
     expect(header.querySelector<HTMLButtonElement>('[data-agent-promote]')?.disabled).toBe(true);
 
-    await act(async () => { rejectPromote(new Error('disk full')); });
+    const promoteError = new Error('disk full');
+    await act(async () => { rejectPromote(promoteError); });
     await settle();
 
     expect(harness.promoteAgent).toHaveBeenCalledTimes(1);
     expect(harness.pushToast).toHaveBeenCalledExactlyOnceWith({
       tone: 'error',
+      error: promoteError,
       text: translate('en', 'agent.promoteFailed', { detail: 'disk full' }),
     });
     expect(railButton().disabled).toBe(false);

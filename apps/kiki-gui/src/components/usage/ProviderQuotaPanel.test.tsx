@@ -1027,7 +1027,7 @@ describe('ProviderQuotaPanel', () => {
 
     while (resolvers.length > 0) {
       await act(async () => {
-        const batch = resolvers.splice(0, resolvers.length);
+        const batch = resolvers.splice(0);
         batch.forEach((fn) => fn());
         await new Promise((resolve) => setTimeout(resolve, 10));
       });
@@ -1044,7 +1044,7 @@ describe('ProviderQuotaPanel', () => {
     expect(maxInFlight).toBe(4);
     while (resolvers.length > 0) {
       await act(async () => {
-        const batch = resolvers.splice(0, resolvers.length);
+        const batch = resolvers.splice(0);
         batch.forEach((fn) => fn());
         await new Promise((resolve) => setTimeout(resolve, 10));
       });
@@ -1540,5 +1540,156 @@ describe('ProviderQuotaPanel', () => {
     const dial2 = container2.querySelector('[data-quota-dial="provider:axon-fresh"]')!;
     expect(dial2.querySelector('[data-quota-dial-subtitle]')?.textContent).toBe('Kimi K3.1 Pro · 5h');
     expect(dial2.querySelector('[data-quota-pace]')).toBeNull();
+  });
+
+  it('rounds CNY dial titles consistently and compacts large unbounded spent/token meters without conflating used with balance', async () => {
+    show([
+      source({
+        id: 'kiki-quota-cny',
+        provider_id: 'kiki-quota',
+        label: 'Kiki Quota',
+        meters: [
+          meter({
+            id: 'cny-balance',
+            label: 'Remaining balance',
+            unit: 'money',
+            unit_label: 'CNY',
+            currency: 'CNY',
+            used: 700.001,
+            limit: 2000,
+            remaining: 1299.999,
+          }),
+          meter({
+            id: 'personal-tokens-7d',
+            label: 'Personal · 7d tokens',
+            unit: 'count',
+            unit_label: 'tokens',
+            currency: undefined,
+            used: 4_638_000_000,
+            limit: null,
+            remaining: null,
+          }),
+        ],
+      }),
+      source({
+        id: 'openrouter-unlimited',
+        provider_id: 'openrouter',
+        label: 'OpenRouter Key',
+        meters: [
+          meter({
+            id: 'key-limit',
+            label: 'API Key limit',
+            unit: 'money',
+            unit_label: 'USD',
+            currency: 'USD',
+            scope: 'key',
+            used: 4140.05,
+            limit: null,
+            remaining: null,
+          }),
+        ],
+      }),
+      source({
+        id: 'balance-large',
+        provider_id: 'deepseek',
+        label: 'DeepSeek',
+        meters: [
+          meter({
+            id: 'large-balance',
+            label: 'Balance',
+            unit: 'money',
+            unit_label: 'USD',
+            currency: 'USD',
+            used: null,
+            limit: null,
+            remaining: 4140.05,
+          }),
+          meter({
+            id: 'capped-used-only',
+            label: 'Monthly cap',
+            unit: 'money',
+            unit_label: 'CNY',
+            currency: 'CNY',
+            used: 700.001,
+            limit: 2000,
+            remaining: null,
+          }),
+          meter({
+            id: 'pct-used-only',
+            label: '5h window',
+            unit: 'percent',
+            unit_label: '%',
+            currency: undefined,
+            used: 20,
+            limit: 100,
+            remaining: null,
+          }),
+          meter({
+            id: 'credits-frac-large',
+            label: 'Bonus credits',
+            unit: 'credits',
+            unit_label: 'credits',
+            currency: undefined,
+            used: null,
+            limit: null,
+            remaining: 4140.05,
+          }),
+          meter({
+            id: 'credits-frac-small',
+            label: 'Trial credits',
+            unit: 'credits',
+            unit_label: 'credits',
+            currency: undefined,
+            used: null,
+            limit: null,
+            remaining: 12.5,
+          }),
+        ],
+      }),
+    ]);
+
+    const container = await mount();
+
+    const kikiDial = container.querySelector('[data-quota-dial="kiki-quota-cny"]')!;
+    const dialHeadline = kikiDial.querySelector<HTMLElement>('[title="¥1,300.00"]');
+    expect(dialHeadline?.textContent).toBe('¥1.30k');
+    expect(kikiDial.querySelector('[title="¥1,299.00"]')).toBeNull();
+    const cnyRow = kikiDial.querySelector('[data-quota-meter="cny-balance"]')!;
+    expect(cnyRow.textContent).toContain('¥1.30k / ¥2.00k');
+    expect(cnyRow.textContent).not.toContain('Used');
+    expect(cnyRow.querySelector('[data-meter-exact]')?.textContent).toBe('1,300.00 / 2,000.00 CNY');
+
+    const tokensRow = kikiDial.querySelector('[data-quota-meter="personal-tokens-7d"]')!;
+    expect(tokensRow.textContent).toContain('Used 4.64B tokens');
+    expect(tokensRow.getAttribute('data-meter-detail')).toBe('Used 4,638,000,000 tokens');
+    expect(tokensRow.querySelector('[data-meter-exact]')?.textContent).toBe('4,638,000,000 tokens');
+
+    const openRouterRow = container.querySelector('[data-quota-meter="key-limit"]')!;
+    expect(openRouterRow.textContent).toContain('Used $4.14k');
+    expect(openRouterRow.getAttribute('data-meter-detail')).toBe('Used 4,140.05 USD');
+    expect(openRouterRow.querySelector('[data-meter-exact]')?.textContent).toBe('4,140.05 USD');
+
+    const balanceRow = container.querySelector('[data-quota-meter="large-balance"]')!;
+    expect(balanceRow.textContent).toContain('$4.14k');
+    expect(balanceRow.textContent).not.toContain('Used');
+    expect(balanceRow.querySelector('[data-meter-exact]')?.textContent).toBe('4,140.05 USD');
+
+    const cappedUsedOnlyRow = container.querySelector('[data-quota-meter="capped-used-only"]')!;
+    expect(cappedUsedOnlyRow.textContent).toContain('¥1.30k / ¥2.00k');
+    expect(cappedUsedOnlyRow.textContent).not.toContain('Used');
+    expect(cappedUsedOnlyRow.querySelector('[data-meter-exact]')?.textContent).toBe('1,300.00 / 2,000.00 CNY');
+
+    const pctUsedOnlyRow = container.querySelector('[data-quota-meter="pct-used-only"]')!;
+    expect(pctUsedOnlyRow.textContent).toContain('80%');
+    expect(pctUsedOnlyRow.textContent).not.toContain('Used');
+    expect(pctUsedOnlyRow.querySelector('[data-meter-exact]')).toBeNull();
+
+    const creditsFracLargeRow = container.querySelector('[data-quota-meter="credits-frac-large"]')!;
+    expect(creditsFracLargeRow.textContent).toContain('4.14k credits');
+    expect(creditsFracLargeRow.querySelector('[data-meter-exact]')?.textContent).toBe('4,140.05 credits');
+
+    const creditsFracSmallRow = container.querySelector('[data-quota-meter="credits-frac-small"]')!;
+    expect(creditsFracSmallRow.textContent).toContain('12.5 credits');
+    expect(creditsFracSmallRow.querySelector('[data-meter-exact]')).toBeNull();
   });
 });

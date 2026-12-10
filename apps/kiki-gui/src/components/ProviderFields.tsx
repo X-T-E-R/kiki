@@ -60,7 +60,7 @@ import {
   type ProviderDraft,
   type ProviderModelDraft,
 } from '@kiki/session-core/settings';
-import { formatTokens } from '@kiki/session-core/util';
+import { formatGrouped, formatTokens } from '@kiki/session-core/util';
 import { useI18n } from '../i18n';
 import { compactIdentifier } from '../lib/compactIdentifier';
 import { usePhoneMode } from '../lib/layoutHooks';
@@ -685,7 +685,12 @@ function ModelDraftRow({
               </span>
             ) : null;
           })() : null}
-          <span className="shrink-0 text-[11px] tabular-nums text-ink-faint">{formatTokens(model.maxContextSize)}</span>
+          <span
+            title={model.maxContextSize >= 1000 ? formatGrouped(model.maxContextSize) : undefined}
+            className="shrink-0 whitespace-nowrap text-[11px] tabular-nums text-ink-faint"
+          >
+            {formatTokens(model.maxContextSize)}
+          </span>
           <span className="hidden sm:inline-flex"><CapabilityMarks capabilities={model.capabilities} /></span>
           {requestIdentitySummary !== 'inherit' ? (
             <span className="hidden shrink-0 text-[11px] text-ink-faint sm:inline">

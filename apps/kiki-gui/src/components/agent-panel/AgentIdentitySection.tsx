@@ -1,5 +1,6 @@
 import { memo, useId, useState, type ReactNode } from 'react';
 import type { AgentCapabilityTarget } from '@kiki/protocol';
+import { formatCompactCostUsd, formatCostUsd, formatGrouped, formatTokens } from '@kiki/session-core/util';
 import { formatThinkingEffort } from '../../lib/thinkingEffort';
 import { useI18n } from '../../i18n';
 import { resolveProfileIcon } from '../../lib/profileIcon';
@@ -72,13 +73,11 @@ export const AgentIdentitySection = memo(function AgentIdentitySection({
   const unknownLabel = t('agentPanel.unknown');
   const formatNumber = (val: number | null | undefined, suffix = ''): string => {
     if (val === null || val === undefined) return unknownLabel;
-    if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(2)}M${suffix}`;
-    if (val >= 1_000) return `${(val / 1_000).toFixed(1)}k${suffix}`;
-    return `${val}${suffix}`;
+    return `${formatTokens(val)}${suffix}`;
   };
   const formatCost = (val: number | null | undefined): string => {
     if (val === null || val === undefined) return unknownLabel;
-    return `$${val.toFixed(4)}`;
+    return formatCostUsd(val);
   };
 
   const [drawerTarget, setDrawerTarget] = useState<DetailDrawerTarget | null>(null);
@@ -128,14 +127,23 @@ export const AgentIdentitySection = memo(function AgentIdentitySection({
       key: 'tokens',
       label: t('inspector.tokens'),
       value: formatNumber(usage.totalTokens),
-      title: known(usage.inputTokens) && known(usage.outputTokens)
-        ? `${formatNumber(usage.inputTokens)} in · ${formatNumber(usage.outputTokens)} out`
-        : undefined,
+      title: [
+        ...(usage.totalTokens >= 1000 ? [formatGrouped(usage.totalTokens)] : []),
+        ...(known(usage.inputTokens) && known(usage.outputTokens)
+          ? [`${formatNumber(usage.inputTokens)} in · ${formatNumber(usage.outputTokens)} out`]
+          : []),
+      ].join(' · ') || undefined,
       partial: usage.usagePartial === true,
     });
   }
   if (known(usage?.totalCostUsd)) {
-    metricRows.push({ key: 'cost', label: t('inspector.cost'), value: formatCost(usage.totalCostUsd), partial: usage.costPartial === true });
+    metricRows.push({
+      key: 'cost',
+      label: t('inspector.cost'),
+      value: formatCompactCostUsd(usage.totalCostUsd),
+      title: usage.totalCostUsd >= 1000 ? formatCostUsd(usage.totalCostUsd) : undefined,
+      partial: usage.costPartial === true,
+    });
   }
   if (cacheRate !== null) {
     metricRows.push({ key: 'cache', label: t('agentPanel.cacheRate'), value: `${cacheRate}%`, title: cacheTooltip });
@@ -145,8 +153,22 @@ export const AgentIdentitySection = memo(function AgentIdentitySection({
   }
   const treeRows: { key: string; label: string; value: string; title?: string }[] = [];
   if (identity.isMain && treeMetrics !== undefined && (treeMetrics.totalSubagentsCount ?? 0) > 0) {
-    if (known(treeMetrics.totalTokens)) treeRows.push({ key: 'tree-tokens', label: t('agentPanel.treeTokens').replace(/[:：]\s*$/, ''), value: formatNumber(treeMetrics.totalTokens) });
-    if (known(treeMetrics.totalCostUsd)) treeRows.push({ key: 'tree-cost', label: t('agentPanel.treeCost').replace(/[:：]\s*$/, ''), value: formatCost(treeMetrics.totalCostUsd) });
+    if (known(treeMetrics.totalTokens)) {
+      treeRows.push({
+        key: 'tree-tokens',
+        label: t('agentPanel.treeTokens').replace(/[:：]\s*$/, ''),
+        value: formatNumber(treeMetrics.totalTokens),
+        title: treeMetrics.totalTokens >= 1000 ? formatGrouped(treeMetrics.totalTokens) : undefined,
+      });
+    }
+    if (known(treeMetrics.totalCostUsd)) {
+      treeRows.push({
+        key: 'tree-cost',
+        label: t('agentPanel.treeCost').replace(/[:：]\s*$/, ''),
+        value: formatCompactCostUsd(treeMetrics.totalCostUsd),
+        title: treeMetrics.totalCostUsd >= 1000 ? formatCostUsd(treeMetrics.totalCostUsd) : undefined,
+      });
+    }
     if (known(treeMetrics.cacheHitRate)) {
       treeRows.push({
         key: 'tree-cache',
@@ -196,18 +218,21 @@ export const AgentIdentitySection = memo(function AgentIdentitySection({
   const treeScope = scope === 'tree' && treeRows.length > 0;
   const costShort = (val: number | null | undefined): string | undefined => {
     if (!known(val)) return undefined;
-    return val > 0 && val < 0.01 ? '<$0.01' : `$${val.toFixed(2)}`;
+    return formatCompactCostUsd(val);
   };
   const tokensShort = (val: number | null | undefined): string | undefined => {
     if (!known(val)) return undefined;
-    const compact = val >= 1_000_000 ? `${(val / 1_000_000).toFixed(1)}M` : val >= 1_000 ? `${Math.round(val / 1_000)}k` : String(val);
-    return t('inspector.tokensShort', { tokens: compact });
+    return t('inspector.tokensShort', { tokens: formatTokens(val) });
   };
   const facts = treeScope
     ? [
         { key: 'cost', text: costShort(treeMetrics?.totalCostUsd), title: known(treeMetrics?.totalCostUsd) ? formatCost(treeMetrics.totalCostUsd) : undefined },
         { key: 'cache', text: known(treeMetrics?.cacheHitRate) ? t('inspector.cached', { pct: treeMetrics.cacheHitRate }) : undefined, title: treeRows.find((row) => row.key === 'tree-cache')?.title },
-        { key: 'tokens', text: tokensShort(treeMetrics?.totalTokens), title: undefined },
+        {
+          key: 'tokens',
+          text: tokensShort(treeMetrics?.totalTokens),
+          title: known(treeMetrics?.totalTokens) && treeMetrics.totalTokens >= 1000 ? formatGrouped(treeMetrics.totalTokens) : undefined,
+        },
       ]
     : [
         { key: 'cost', text: costShort(usage?.totalCostUsd), title: known(usage?.totalCostUsd) ? formatCost(usage.totalCostUsd) : undefined },
@@ -215,9 +240,12 @@ export const AgentIdentitySection = memo(function AgentIdentitySection({
         {
           key: 'tokens',
           text: tokensShort(usage?.totalTokens),
-          title: known(usage?.inputTokens) && known(usage?.outputTokens)
-            ? `${formatNumber(usage.inputTokens)} in · ${formatNumber(usage.outputTokens)} out`
-            : undefined,
+          title: [
+            ...(known(usage?.totalTokens) && usage.totalTokens >= 1000 ? [formatGrouped(usage.totalTokens)] : []),
+            ...(known(usage?.inputTokens) && known(usage?.outputTokens)
+              ? [`${formatNumber(usage.inputTokens)} in · ${formatNumber(usage.outputTokens)} out`]
+              : []),
+          ].join(' · ') || undefined,
         },
         {
           key: 'compaction',

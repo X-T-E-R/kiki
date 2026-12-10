@@ -6,29 +6,41 @@
  * deterministic, locale-independent formatters.
  */
 
-/**
- * Deterministic USD formatting (no Intl locale drift in tests):
- *   $0.00 · $0.0043 (<$0.01) · $0.432 (<$1) · $12.34 · $1,234.56
- */
+const grouped = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
+const dollars = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+
+export function formatTokens(count: number): string {
+  if (!Number.isFinite(count) || count <= 0) return '0';
+  let value = Number(count.toPrecision(3));
+  if (value < 1000) return String(Math.round(count));
+  for (const unit of 'kMBTPE') {
+    value /= 1000;
+    if (value < 1000) return value.toFixed(value < 10 ? 2 : value < 100 ? 1 : 0) + unit;
+  }
+  return count.toExponential(0).replace('e+', 'e');
+}
+
+/** Deterministic USD amounts with sub-cent precision for small charges. */
 export function formatCostUsd(usd: number): string {
-  const rounded = Math.max(0, usd);
+  const rounded = Number.isFinite(usd) ? Math.max(0, usd) : 0;
   if (rounded === 0) return '$0.00';
   if (rounded < 0.01) return `$${rounded.toFixed(4)}`;
   if (rounded < 1) return `$${rounded.toFixed(3)}`;
-  // Group the integer part of the rounded string so a carried cent
-  // (999.999 → "1000.00") lands in the integer part instead of truncating.
-  const [intPart, cents] = rounded.toFixed(2).split('.');
-  return `$${formatGrouped(Number(intPart))}.${cents}`;
+  return dollars.format(rounded);
+}
+
+export function formatCompactCostUsd(usd: number): string {
+  return Number.isFinite(usd) && usd >= 1000 ? `$${formatTokens(usd)}` : formatCostUsd(usd);
 }
 
 /** Integer with thousands separators, locale-independent: 12,483,201. */
 export function formatGrouped(value: number): string {
-  return Math.round(value).toString().replaceAll(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return grouped.format(value);
 }
 
 /** Compact, locale-independent decode throughput for the turn-tail readout. */
 export function formatTokensPerSecond(value: number): string {
   const rate = Number.isFinite(value) ? Math.max(0, value) : 0;
   if (rate < 10) return (Math.round(rate * 10) / 10).toString();
-  return Math.round(rate).toString();
+  return formatTokens(rate);
 }

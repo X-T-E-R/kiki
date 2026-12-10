@@ -7,7 +7,7 @@
 
 import { useMemo, useState } from 'react';
 
-import { formatCostUsd } from '@kiki/session-core/util';
+import { formatCompactCostUsd, formatCostUsd, formatGrouped } from '@kiki/session-core/util';
 
 import { useI18n } from '../../i18n';
 import { compactIdentifier } from '../../lib/compactIdentifier';
@@ -107,11 +107,11 @@ export function UsageSources({
   const anyCostUnknown = useMemo(() => rows.some((row) => row.costUnknown), [rows]);
   const rowGridClass = showShareCol
     ? prior !== undefined
-      ? 'grid grid-cols-[minmax(0,1fr)_5.75rem] items-center gap-x-3 gap-y-1 px-2 sm:grid-cols-[minmax(0,1fr)_5.25rem_5.25rem_4.25rem_5.75rem] lg:grid-cols-[minmax(0,1fr)_5.25rem_5.25rem_4.25rem_4.5rem_4.5rem_5.75rem]'
-      : 'grid grid-cols-[minmax(0,1fr)_5.75rem] items-center gap-x-3 gap-y-1 px-2 sm:grid-cols-[minmax(0,1fr)_5.25rem_5.25rem_4.25rem_5.75rem]'
+      ? 'grid grid-cols-[minmax(0,1fr)_5.75rem] items-center gap-x-3 gap-y-1 px-2 sm:grid-cols-[minmax(0,1fr)_5.25rem_5.5rem_4.25rem_5.75rem] lg:grid-cols-[minmax(0,1fr)_5.25rem_5.5rem_4.25rem_5.25rem_6.25rem_5.75rem]'
+      : 'grid grid-cols-[minmax(0,1fr)_5.75rem] items-center gap-x-3 gap-y-1 px-2 sm:grid-cols-[minmax(0,1fr)_5.25rem_5.5rem_4.25rem_5.75rem]'
     : prior !== undefined
-      ? 'grid grid-cols-[minmax(0,1fr)_5.75rem] items-center gap-x-3 gap-y-1 px-2 sm:grid-cols-[minmax(0,1fr)_5.25rem_4.75rem_5.75rem] lg:grid-cols-[minmax(0,1fr)_5.25rem_4.75rem_4.5rem_4.5rem_5.75rem]'
-      : 'grid grid-cols-[minmax(0,1fr)_5.75rem] items-center gap-x-3 gap-y-1 px-2 sm:grid-cols-[minmax(0,1fr)_5.25rem_4.75rem_5.75rem]';
+      ? 'grid grid-cols-[minmax(0,1fr)_5.75rem] items-center gap-x-3 gap-y-1 px-2 sm:grid-cols-[minmax(0,1fr)_5.5rem_4.75rem_5.75rem] lg:grid-cols-[minmax(0,1fr)_5.5rem_4.75rem_5.25rem_6.25rem_5.75rem]'
+      : 'grid grid-cols-[minmax(0,1fr)_5.75rem] items-center gap-x-3 gap-y-1 px-2 sm:grid-cols-[minmax(0,1fr)_5.5rem_4.75rem_5.75rem]';
 
   const renderRow = (row: UsageSourceRow) => {
     const unknownTotal = row.tokensUnknown && row.totalTokens === 0;
@@ -249,26 +249,36 @@ export function UsageSources({
 
           <span
             data-usage-breakdown-tokens={row.key}
-            className={`${metric === 'tokens' ? 'block text-[13px] leading-5 font-normal text-ink' : 'hidden text-[12px] leading-4 text-ink sm:block'} text-right tabular-nums`}
+            title={!unknownTotal && row.totalTokens >= 1000 ? `${formatGrouped(row.totalTokens)} ${t('usage.col.tokens')}` : undefined}
+            className={`${metric === 'tokens' ? 'inline-flex text-[13px] leading-5 font-normal text-ink' : 'hidden text-[12px] leading-4 text-ink sm:inline-flex'} items-center justify-end gap-0.5 whitespace-nowrap text-right tabular-nums`}
           >
             {unknownTotal ? '—' : time.formatTokens(row.totalTokens)}
             {row.tokensUnknown && row.totalTokens > 0 ? <KnownSubtotalMarker /> : null}
           </span>
 
-          <span className={`${metric === 'cache' ? 'block text-[13px] leading-5 font-normal text-ink' : 'hidden text-[12px] leading-4 text-ink sm:block'} text-right tabular-nums`}>
+          <span className={`${metric === 'cache' ? 'block text-[13px] leading-5 font-normal text-ink' : 'hidden text-[12px] leading-4 text-ink sm:block'} whitespace-nowrap text-right tabular-nums`}>
             {formatPercent(cacheHit)}
           </span>
 
           {prior !== undefined ? (
             <>
-              <span className="hidden text-right text-[12px] leading-4 text-ink tabular-nums lg:block">
+              <span
+                title={priorRow === undefined
+                  ? undefined
+                  : metric === 'tokens' && priorRow.totalTokens >= 1000
+                    ? `${formatGrouped(priorRow.totalTokens)} ${t('usage.col.tokens')}`
+                    : metric === 'cost' && priorRow.costUsdEstimated >= 1000
+                      ? formatCostUsd(priorRow.costUsdEstimated)
+                      : undefined}
+                className="hidden whitespace-nowrap text-right text-[12px] leading-4 text-ink tabular-nums lg:block"
+              >
                 {priorRow === undefined ? '—' : metric === 'cache'
                   ? formatPercent(cacheHitOf(priorRow))
                   : metric === 'tokens'
                     ? time.formatTokens(priorRow.totalTokens)
-                    : formatCostUsd(priorRow.costUsdEstimated)}
+                    : formatCompactCostUsd(priorRow.costUsdEstimated)}
               </span>
-              <span className="hidden text-right lg:block">
+              <span className="hidden whitespace-nowrap text-right lg:block">
                 {priorOutcome === undefined ? null : <CompareCell outcome={priorOutcome} points={metric === 'cache'} />}
               </span>
             </>
@@ -276,11 +286,14 @@ export function UsageSources({
 
           <span
             data-usage-breakdown-cost={row.key}
-            className={`${metric === 'cost' ? 'inline-flex text-[13px] leading-5 font-normal text-ink' : 'hidden text-[12px] leading-4 text-ink sm:inline-flex'} items-center justify-end gap-0.5 text-right tabular-nums`}
+            title={!(unknownTotal || (row.costUnknown && row.costUsdEstimated === 0 && row.totalTokens > 0)) && row.costUsdEstimated >= 1000
+              ? formatCostUsd(row.costUsdEstimated)
+              : undefined}
+            className={`${metric === 'cost' ? 'inline-flex text-[13px] leading-5 font-normal text-ink' : 'hidden text-[12px] leading-4 text-ink sm:inline-flex'} items-center justify-end gap-0.5 whitespace-nowrap text-right tabular-nums`}
           >
             {unknownTotal || (row.costUnknown && row.costUsdEstimated === 0 && row.totalTokens > 0)
               ? '—'
-              : formatCostUsd(row.costUsdEstimated)}
+              : formatCompactCostUsd(row.costUsdEstimated)}
             {row.costUnknown ? (
               <KnownSubtotalMarker
                 label={row.costUsdEstimated === 0 && (row.totalTokens > 0 || row.tokensUnknown) ? t('usage.reliability.costUnknown') : undefined}
@@ -290,9 +303,9 @@ export function UsageSources({
 
           <p className="col-span-2 -mt-0.5 pl-10 text-[12px] leading-4 text-[var(--kiki-chart-label)] tabular-nums sm:hidden">
             {metric === 'tokens'
-              ? `${share === null ? '—' : formatPercent(share)} · ${row.costUnknown && row.costUsdEstimated === 0 && (row.totalTokens > 0 || row.tokensUnknown) ? '—' : formatCostUsd(row.costUsdEstimated)}`
+              ? `${share === null ? '—' : formatPercent(share)} · ${row.costUnknown && row.costUsdEstimated === 0 && (row.totalTokens > 0 || row.tokensUnknown) ? '—' : formatCompactCostUsd(row.costUsdEstimated)}`
               : metric === 'cache'
-                ? `${unknownTotal ? '—' : time.formatTokens(row.totalTokens)} · ${row.costUnknown && row.costUsdEstimated === 0 && (row.totalTokens > 0 || row.tokensUnknown) ? '—' : formatCostUsd(row.costUsdEstimated)}`
+                ? `${unknownTotal ? '—' : time.formatTokens(row.totalTokens)} · ${row.costUnknown && row.costUsdEstimated === 0 && (row.totalTokens > 0 || row.tokensUnknown) ? '—' : formatCompactCostUsd(row.costUsdEstimated)}`
                 : t('usage.sources.mobileDetail', {
                     share: share === null ? '—' : formatPercent(share),
                     tokens: unknownTotal ? '—' : time.formatTokens(row.totalTokens),
@@ -303,11 +316,21 @@ export function UsageSources({
         {open ? (
           <div id={`usage-source-details-${row.key}`} className="border-t border-dashed border-hairline px-3 py-2.5">
             <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-[12px] leading-4 tabular-nums sm:grid-cols-4">
-              <div><dt className="text-[var(--kiki-chart-label)]">{t('usage.composition.fresh')}</dt><dd className="text-ink">{time.formatTokens(row.tokens.input_other)}</dd></div>
-              <div><dt className="text-[var(--kiki-chart-label)]">{t('usage.tokens.output')}</dt><dd className="text-ink">{time.formatTokens(row.tokens.output)}</dd></div>
-              <div><dt className="text-[var(--kiki-chart-label)]">{t('usage.tokens.cacheRead')}</dt><dd className="text-ink">{time.formatTokens(row.tokens.input_cache_read)}</dd></div>
-              <div><dt className="text-[var(--kiki-chart-label)]">{t('usage.tokens.cacheWrite')}</dt><dd className="text-ink">{time.formatTokens(row.tokens.input_cache_creation)}</dd></div>
+              <div><dt className="text-[var(--kiki-chart-label)]">{t('usage.composition.fresh')}</dt><dd className="text-ink" title={row.tokens.input_other >= 1000 ? formatGrouped(row.tokens.input_other) : undefined}>{time.formatTokens(row.tokens.input_other)}</dd></div>
+              <div><dt className="text-[var(--kiki-chart-label)]">{t('usage.tokens.output')}</dt><dd className="text-ink" title={row.tokens.output >= 1000 ? formatGrouped(row.tokens.output) : undefined}>{time.formatTokens(row.tokens.output)}</dd></div>
+              <div><dt className="text-[var(--kiki-chart-label)]">{t('usage.tokens.cacheRead')}</dt><dd className="text-ink" title={row.tokens.input_cache_read >= 1000 ? formatGrouped(row.tokens.input_cache_read) : undefined}>{time.formatTokens(row.tokens.input_cache_read)}</dd></div>
+              <div><dt className="text-[var(--kiki-chart-label)]">{t('usage.tokens.cacheWrite')}</dt><dd className="text-ink" title={row.tokens.input_cache_creation >= 1000 ? formatGrouped(row.tokens.input_cache_creation) : undefined}>{time.formatTokens(row.tokens.input_cache_creation)}</dd></div>
             </dl>
+            {(!unknownTotal && row.totalTokens >= 1_000_000) || (!(unknownTotal || (row.costUnknown && row.costUsdEstimated === 0 && row.totalTokens > 0)) && row.costUsdEstimated >= 1000) ? (
+              <p className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11.5px] leading-4 text-[var(--kiki-chart-label)] tabular-nums">
+                {!unknownTotal && row.totalTokens >= 1_000_000 ? (
+                  <span>{formatGrouped(row.totalTokens)} {t('usage.col.tokens')}</span>
+                ) : null}
+                {!(unknownTotal || (row.costUnknown && row.costUsdEstimated === 0 && row.totalTokens > 0)) && row.costUsdEstimated >= 1000 ? (
+                  <span>{formatCostUsd(row.costUsdEstimated)}</span>
+                ) : null}
+              </p>
+            ) : null}
             <div className="mt-2.5 flex flex-wrap gap-2">
               {row.filter !== null ? (
                 <button
