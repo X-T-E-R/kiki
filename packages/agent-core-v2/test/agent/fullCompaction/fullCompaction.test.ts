@@ -1670,7 +1670,7 @@ describe('FullCompaction', () => {
     await beginSummarize(ctx, {});
     await firstAttemptFailed.promise;
     const fullCompaction = ctx.get(IAgentFullCompactionService);
-    for (let i = 0; i < 10 && fullCompaction.compacting?.traceId === undefined; i += 1) {
+    for (let i = 0; i < 500 && fullCompaction.compacting?.traceId === undefined; i += 1) {
       await Promise.resolve();
     }
     expect(fullCompaction.compacting?.traceId).toBe('trace-compact-retry');
@@ -3305,6 +3305,77 @@ describe('FullCompaction', () => {
     await ctx.expectResumeMatches();
   }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
 
+  it('does not spiral into repeat proactive compactions after a provider-measured rebase, but still compacts on real growth and recovers overflow', async () => {
+    const compactionsAtCallStart: number[] = [];
+    const finalCallTexts: string[] = [];
+    const tinyBody = 'tiny tool output';
+    const bigBody = `substantive tool output ${'y'.repeat(20_000)}`;
+    let callCount = 0;
+    let toolRuns = 0;
+    const generate: GenerateFn = async (_provider, _system, _tools, history, callbacks) => {
+      compactionsAtCallStart.push(countEvents(ctx.allEvents, 'compaction.started'));
+      callCount += 1;
+      if (callCount === 8) {
+        finalCallTexts.push(...history.flatMap((message) => message.content.flatMap((part) => part.type === 'text' ? [part.text] : [])));
+      }
+      const finishReason = callCount === 2 || callCount === 3 || callCount === 4 ? 'tool_calls' as const : 'completed' as const;
+      if (callCount === 6) throw new APIContextOverflowError(400, 'Context length exceeded', 'req-spiral-overflow');
+      const isCompactionSummary = history.at(-1)?.content.some((part) => part.type === 'text' && part.text.includes('first-person handoff note')) === true;
+      const text = isCompactionSummary
+        ? `Spiral summary ${String(callCount)}.`
+        : callCount === 8 ? 'Turn finished after overflow recovery.' : `step ${String(callCount)} continues`;
+      const call = finishReason === 'tool_calls'
+        ? { type: 'function' as const, id: `spiral-call-${String(callCount)}`, name: 'SpiralWork', arguments: '{}' }
+        : undefined;
+      await callbacks?.onMessagePart?.({ type: 'text', text });
+      if (call !== undefined) await callbacks?.onMessagePart?.({ ...call });
+      return {
+        ...textResult(text),
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text }],
+          toolCalls: call === undefined ? [] : [call],
+        },
+        usage: { inputOther: 220_000, output: 500, inputCacheRead: 0, inputCacheCreation: 0 },
+        finishReason,
+        rawFinishReason: finishReason === 'tool_calls' ? 'tool_calls' : 'stop',
+      };
+    };
+    const ctx = testAgent({ generate });
+    ctx.configure({
+      provider: CATALOGUED_PROVIDER,
+      modelCapabilities: CATALOGUED_MODEL_CAPABILITIES,
+      tools: ['SpiralWork'],
+    });
+    ctx.get(IAgentProfileService).update({ activeToolNames: ['SpiralWork'] });
+    ctx.get(IAgentToolRegistryService).register({
+      name: 'SpiralWork',
+      foregroundPolicy: 'instant',
+      description: 'Perform spiral test work.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      resolveExecution: () => ({
+        approvalRule: 'SpiralWork',
+        execute: async () => {
+          toolRuns += 1;
+          return { output: toolRuns < 3 ? tinyBody : bigBody };
+        },
+      }),
+    });
+    ctx.appendExchange(1, 'old user one', 'old assistant one', 20);
+    ctx.appendExchange(2, 'old user two', 'old assistant two', 220_000);
+    ctx.newEvents();
+
+    await ctx.rpc.prompt({ input: [{ type: 'text', text: 'Run the spiral sequence' }] });
+    const events = await ctx.untilTurnEnd();
+
+    expect(callCount).toBe(8);
+    expect(countEvents(events, 'compaction.completed')).toBe(3);
+    expect(compactionsAtCallStart).toEqual([1, 1, 1, 1, 2, 2, 3, 3]);
+    expect(events).toContainEqual(expect.objectContaining({ event: 'turn.ended', args: expect.objectContaining({ reason: 'completed' }) }));
+    expect(finalCallTexts.some((line) => line.includes('Spiral summary 7.'))).toBe(true);
+    await ctx.expectResumeMatches();
+  }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
+
   it('compacts and retries when the provider reports context overflow', async () => {
     let callCount = 0;
     const inputs: string[][] = [];
@@ -4256,6 +4327,45 @@ describe('FullCompaction', () => {
     expect(setNotes).not.toHaveBeenCalled();
     expect(notes.directives).toBe(' KEEP_OLD_RULE ');
     expect(result.reasonCodes).toContain('notes_directives_budget');
+    await ctx.expectResumeMatches();
+  }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
+
+  it('emits a single deduplicated pending directive review when the model copies legacy oversized candidates', async () => {
+    const constraintAlpha = '"Do not publish until approval." — t5';
+    const noiseItem = (index: number) => `legacy noise-${String(index).padStart(3, '0')} ${'n'.repeat(400)}`;
+    const legacyBlock = Array.from({ length: 30 }, (_, index) => noiseItem(index)).join('\n\n');
+    const copiedBlock = Array.from({ length: 90 }, (_, index) => noiseItem(index)).join('\n\n');
+    const earlierHandoff = [
+      'Earlier handoff body.',
+      '',
+      '## Pending directive review',
+      `${constraintAlpha}\n\n${legacyBlock}`,
+      '',
+      '## Pending directive review',
+      constraintAlpha,
+    ].join('\n');
+    const ctx = testAgent();
+    ctx.configure({ provider: CATALOGUED_PROVIDER, modelCapabilities: CATALOGUED_MODEL_CAPABILITIES });
+    ctx.context.append({ role: 'user', origin: { kind: 'compaction_summary' }, content: [{ type: 'text', text: earlierHandoff }], toolCalls: [], source: { ref: 'legacy-handoff-ref' } });
+    ctx.appendExchange(1, 'old user one', 'old assistant one', 20);
+    ctx.appendExchange(2, 'recent user two', 'recent assistant two', 80);
+    ctx.mockNextResponse({ type: 'text', text: `Continue the task.\n\n## Standing directives\nnewer constraint variant\n\n## Standing directives\n${constraintAlpha}\n\n${copiedBlock}` });
+    await beginSummarize(ctx, {});
+    await ctx.get(IAgentFullCompactionService).compacting!.promise;
+    const text = ctx.compactHistory().at(-1)?.text ?? '';
+    expect(text.isWellFormed()).toBe(true);
+    expect(text.match(/^## Pending directive review[ \t]*$/gm) ?? []).toHaveLength(1);
+    expect(text.match(/^## Pending handoff reviews[ \t]*$/gm) ?? []).toHaveLength(1);
+    const pendingDirective = text.split('## Pending directive review\n')[1]?.split(/^## [^\r\n]+/m)[0] ?? '';
+    const pendingHandoff = text.split('## Pending handoff reviews\n')[1]?.split(/^## [^\r\n]+/m)[0] ?? '';
+    expect(pendingDirective.length + pendingHandoff.length).toBeLessThanOrEqual(32_000);
+    expect(pendingDirective.match(/Do not publish until approval/g) ?? []).toHaveLength(1);
+    expect(pendingDirective.match(/legacy noise-000 /g) ?? []).toHaveLength(1);
+    expect(pendingDirective.match(/newer constraint variant/g) ?? []).toHaveLength(1);
+    expect(text).toContain('legacy-handoff-ref');
+    expect(text).toContain('Automatic promotion skipped: budget');
+    expect(text).toMatch(/omitted pending review item/);
+    expect(text).not.toContain('The complete candidate remains above.');
     await ctx.expectResumeMatches();
   }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
 

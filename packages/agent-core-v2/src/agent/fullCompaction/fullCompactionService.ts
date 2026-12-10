@@ -51,7 +51,7 @@ import { type LoopControl } from '#/agent/loop/configSection';
 import { contextWindowEpochKey } from './windowEpoch';
 import { ContextStrategyOverrideChanged, contextStrategyOverrideKey } from './contextStrategyOps';
 import { evaluateFreshEligibility, type ReasonCode } from './freshEligibility';
-import { relayFileReads, renderLinkedBoardCards, renderPendingReceipts, renderRelay, renderStandingDirectives, type RelayInput } from './relayPackage';
+import { computeStandingDirectives, relayFileReads, renderLinkedBoardCards, renderPendingReceipts, renderRelay, stripPendingDirectiveSections, type RelayInput } from './relayPackage';
 import {
   APIContextOverflowError,
   APIEmptyResponseError,
@@ -837,7 +837,18 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
       return false;
     }
     if (!this.strategy.shouldCompact(this.tokenCountWithPending())) return false;
+    if (this.compactedHistoryLength !== null && !this.repeatCompactionGrowthSatisfied()) return false;
     return this.beginAutoCompaction(throwOnLimit);
+  }
+
+  private repeatCompactionGrowthSatisfied(): boolean {
+    const boundary = this.compactedHistoryLength;
+    if (boundary === null) return true;
+    const suffix = this.context.get().slice(boundary)
+      .filter((message) => message.partial !== true && message.origin?.kind !== 'injection' && message.origin?.kind !== 'compaction_summary');
+    const growth = this.tokenCounting.estimateMessages(suffix);
+    const required = Math.max(1, Math.min(4_000, Math.ceil(0.02 * this.getAutoCompact().tokens)));
+    return growth >= required;
   }
 
   private foldReemittedRemindersIntoCompactionBaseline(): void {
@@ -1586,7 +1597,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
         throw compactionCancelledReason(active);
       }
 
-      const summarizedDirectives = attempt.summary.split(/^## (?:Standing directives|Pending directive review)[ \t]*\r?\n/m)[1]?.split(/^## [^\r\n]+/m)[0]?.trim();
+      const summarizedDirectives = stripPendingDirectiveSections(attempt.summary).candidate || undefined;
       const directiveBudget = summarizedDirectives && summarizedDirectives !== '(none)' ? compactionDirectivesBudget(notes.notes, summarizedDirectives) : undefined;
       if (directiveBudget?.exceeded) reasons.push('notes_directives_budget');
       const summary = withPreservedIndex(this.postProcessSummary(attempt.summary, { ...relayInput, compactCount }));
@@ -1679,12 +1690,14 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     const todos = this.currentTodos();
     const notes = renderTodoNotes(this.todo.getNotes?.(this.scope.agentId)?.notes);
     const receipts = renderPendingReceipts(input);
-    const candidate = withoutFileReadLedgerText(summary).replaceAll(/^## Standing directives[ \t]*$/gm, '## Pending directive review');
-    const extracted = candidate.split(/^## Pending directive review[ \t]*\r?\n/m)[1]?.split(/^## [^\r\n]+/m)[0]?.trim();
+    const stripped = stripPendingDirectiveSections(withoutFileReadLedgerText(summary));
+    const extracted = stripped.candidate || undefined;
     const budget = extracted && extracted !== '(none)' ? compactionDirectivesBudget(input.notes, extracted) : undefined;
-    const notice = extracted ? `Summary candidates have not changed current notes. Reconcile them with original human sources before an explicit TodoList update.${budget?.exceeded ? ` Automatic promotion skipped: budget. Required directives ${budget.sectionChars}/1500 characters, notes total ${budget.totalChars}/7500; notes revision ${input.meta?.rev ?? 0} is unchanged. The complete candidate remains above.` : ''}` : '';
-    return [candidate, notice ? `## Directive review status\n${notice}` : '', todos.length > 0 ? renderTodoList(todos, '## TODO List') : '',
-      notes ? `## Working notes\n${notes}` : '', renderStandingDirectives(input), renderLinkedBoardCards(input),
+    const directives = computeStandingDirectives(input, extracted);
+    const completeCandidate = budget?.exceeded && directives.omittedFreshItems === 0 ? ' The complete candidate remains above.' : '';
+    const notice = extracted ? `Summary candidates have not changed current notes. Reconcile them with original human sources before an explicit TodoList update.${budget?.exceeded ? ` Automatic promotion skipped: budget. Required directives ${budget.sectionChars}/1500 characters, notes total ${budget.totalChars}/7500; notes revision ${input.meta?.rev ?? 0} is unchanged.${completeCandidate}` : ''}` : '';
+    return [stripped.stripped, notice ? `## Directive review status\n${notice}` : '', todos.length > 0 ? renderTodoList(todos, '## TODO List') : '',
+      notes ? `## Working notes\n${notes}` : '', directives.text, renderLinkedBoardCards(input),
       renderMemoryHandoffReferences(input.history.slice(0, input.compactCount)), receipts,
       renderFileReads(relayFileReads(input))].filter(Boolean).join('\n\n');
   }

@@ -152,6 +152,81 @@ describe('relay-v1 zero-model contract', () => {
     expect(result.reasons).toContain('notes_previous_window');
   });
 
+  it('bounds deduplicated pending review sections and charged receipts across renewals of an oversized handoff', () => {
+    const constraintAlpha = '"Do not publish until approval." — t5 (HistoryRead {ref:"human-rule-ref"})';
+    const noiseParagraph = `legacy noise ${'n'.repeat(400)}`;
+    const legacyNoiseBlock = Array.from({ length: 140 }, () => noiseParagraph).join('\n\n');
+    const constraintMonolith = `${constraintAlpha}\n\n${legacyNoiseBlock}`;
+    const constraintTail = `${constraintAlpha}\n\nnewer constraint variant`;
+    const directiveBlocks = [constraintMonolith, constraintMonolith, constraintTail, constraintAlpha];
+    const pendingHandoffLines = Array.from({ length: 80 }, (_, index) =>
+      `- legacy bullet ${index} ${'p'.repeat(200)} HistoryRead {ref:"legacy-bullet-${index}"}`).join('\n');
+    const sourceRows = '- [source 1] HistoryRead {ref:"legacy-bullet-7"}\n- [source 2] HistoryRead {ref:"human-rule-ref"}';
+    const firstGenerationText = [
+      'The conversation so far continued.',
+      '',
+      '## User input since notes',
+      '- t5 (user): Do not publish until approval. · [source 2]',
+      '',
+      '## Pending handoff reviews',
+      'These earlier handoffs have not been explicitly reconciled with notes.',
+      pendingHandoffLines,
+      '- [source 1]',
+      '',
+      '## Pending directive review',
+      directiveBlocks.join('\n\n'),
+      '',
+      '## Source reads',
+      sourceRows,
+    ].join('\n');
+    expect(firstGenerationText.length).toBeGreaterThan(60_000);
+    const summaries: ContextMessage[] = [];
+    for (const ref of ['handoff-g1', 'handoff-g2']) {
+      const parent = summaries.at(-1);
+      const text = parent === undefined ? firstGenerationText : `${parent.content.flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n')}\n\n## Pending directive review\n${constraintTail}`;
+      summaries.push({ role: 'user', origin: { kind: 'compaction_summary' }, content: [{ type: 'text', text }], toolCalls: [], source: { ref } });
+    }
+    const receipts = Array.from({ length: 500 }, (_, index) => ({
+      ...user(`receipt body ${index} ${'r'.repeat(20)}`, { kind: 'task', taskId: `snowball-task-${index}`, status: 'completed', notificationId: `sn-${index}` }),
+      source: { ref: `receipt-ref-${index}` },
+    }));
+    receipts.push({ ...user(`oversized receipt ${'o'.repeat(7_000)}`, { kind: 'task', taskId: 'oversized-task', status: 'completed', notificationId: 'sn-oversize' }), source: { ref: 'oversize-ref' } });
+    const history: ContextMessage[] = [...summaries, ...receipts];
+    const first = renderRelay({ ...input, meta: undefined, history, compactCount: history.length });
+    expect(first.isWellFormed()).toBe(true);
+    const section = (text: string, heading: string): string => text.split(`## ${heading}\n`)[1]?.split(/^## [^\r\n]+/m)[0] ?? '';
+    const pendingDirective = section(first, 'Pending directive review');
+    const pendingHandoff = section(first, 'Pending handoff reviews');
+    const receiptsSection = section(first, 'Peer/agent evidence and pending receipts');
+    expect(first.match(/^## Pending directive review[ \t]*$/gm) ?? []).toHaveLength(1);
+    expect(first.match(/^## Pending handoff reviews[ \t]*$/gm) ?? []).toHaveLength(1);
+    expect(pendingDirective.length).toBeLessThanOrEqual(32_000);
+    expect(input.estimateText(pendingDirective)).toBeLessThanOrEqual(8_000);
+    expect(pendingDirective.length + pendingHandoff.length).toBeLessThanOrEqual(32_000);
+    expect(input.estimateText(pendingDirective + pendingHandoff)).toBeLessThanOrEqual(8_000);
+    expect(receiptsSection.length).toBeLessThanOrEqual(48_000);
+    expect(input.estimateText(receiptsSection)).toBeLessThanOrEqual(12_000);
+    expect(pendingDirective.match(/Do not publish until approval/g) ?? []).toHaveLength(1);
+    expect(pendingDirective.match(/legacy noise/g) ?? []).toHaveLength(1);
+    expect(pendingDirective + pendingHandoff).not.toMatch(/\[source \d+\]/);
+    expect(first.match(/omitted pending receipt/g)?.length).toBeGreaterThan(0);
+    expect(first).toContain('receipt body 499');
+    expect(first.indexOf('receipt body 499')).toBeLessThan(first.indexOf('receipt body 498'));
+    expect(first).not.toContain('o'.repeat(7_000));
+    expect(first).not.toContain('oversized receipt ' + 'o'.repeat(7_000));
+    expect(first).toContain('oversize-ref');
+
+    const renewed = { ...user(first, { kind: 'compaction_summary' }), source: { ref: 'handoff-g3' } };
+    const second = renderRelay({ ...input, meta: undefined, history: [renewed], compactCount: 1 });
+    expect(second.isWellFormed()).toBe(true);
+    expect(second.match(/^## Pending directive review[ \t]*$/gm) ?? []).toHaveLength(1);
+    expect(second.match(/^## Pending handoff reviews[ \t]*$/gm) ?? []).toHaveLength(1);
+    expect(section(second, 'Pending directive review').length + section(second, 'Pending handoff reviews').length).toBeLessThanOrEqual(32_000);
+    expect(second.length).toBeLessThan(60_000);
+    expect(second).toContain('handoff-g3');
+    expect(second).toContain('handoff-g2');
+  });
+
   it('checks complete compaction candidates against section and total budgets without modifying old text', () => {
     const original = { directives: ' KEEP_OLD_RULE ' };
     const candidate = `${'N'.repeat(1500)}\n${original.directives}`;
