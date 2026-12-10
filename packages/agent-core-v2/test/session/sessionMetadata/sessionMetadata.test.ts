@@ -461,7 +461,6 @@ describe('SessionMetadata', () => {
       expect(acknowledged).toBe(0);
       release.resolve();
       await finished;
-      console.log('active-run checkpoint I/O', { writes: bytes.length, bytes: bytes.reduce((a, b) => a + b, 0) });
       expect(states).toHaveLength(3);
       expect(states).toEqual([['boot', ['49'], undefined], ['boot', ['49'], 'completed'], ['boot', ['99'], 'completed']]);
       expect(acknowledged).toBe(101);

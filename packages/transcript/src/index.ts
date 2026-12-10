@@ -16,8 +16,6 @@ export type { AgentState, ApplyResult } from './ops/apply';
 export {
   transcriptValueEquals,
   transcriptResidentValueEquals,
-  transcriptResidentTurnEquals,
-  type ResidentTurnEquivalenceOptions,
 } from './ops/equality';
 export * from './store/agentTranscript';
 export * from './store/agentTranscriptDraft';

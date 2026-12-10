@@ -189,6 +189,7 @@ export class SessionMetadata extends Service implements ISessionMetadata {
   }
 
   private async flushUsageNow(): Promise<void> {
+    if (this.disposed || !this.usageDirty) return;
     await this.enqueueUpdate(async () => {
       if (this.disposed || !this.usageDirty) return;
       this.usageDirty = false;

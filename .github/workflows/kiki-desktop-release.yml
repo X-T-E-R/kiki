@@ -426,7 +426,11 @@ jobs:
             args+=(--notes-file "$notes_file")
             echo "Using release notes from $notes_file"
           else
-            args+=(--generate-notes --notes "Desktop: Windows x64 NSIS (includes CLI), Linux x64 AppImage/deb, macOS Apple Silicon/Intel dmg (unsigned, not notarized). CLI: install.sh bootstrapper, platform-named standalone Linux/macOS executables, and .sha256 checksums; no archives. Android: signed APK for Android 7.0+, adjacent .sha256 and android-receipt.json. npm: kiki-agent (desktop + CLI) or kiki-agent-lite (CLI only), Node.js 24.22.1+ on the 24 line or 26.12.1+. On macOS, see the installation guide for first-open and CLI linking: https://x-t-e-r.github.io/kiki/en/getting-started/installation")
+            macos_note="macOS Apple Silicon/Intel dmg (unsigned, not notarized)"
+            if [ "${{ vars.KIKI_SIGN_MACOS }}" = 'true' ]; then
+              macos_note="macOS Apple Silicon/Intel dmg (signed and notarized)"
+            fi
+            args+=(--generate-notes --notes "Desktop: Windows x64 NSIS (includes CLI), Linux x64 AppImage/deb, ${macos_note}. CLI: install.sh bootstrapper, platform-named standalone Linux/macOS executables, and .sha256 checksums; no archives. Android: signed APK for Android 7.0+, adjacent .sha256 and android-receipt.json. npm: kiki-agent (desktop + CLI) or kiki-agent-lite (CLI only), Node.js 24.22.1+ on the 24 line or 26.12.1+. On macOS, see the installation guide for first-open and CLI linking: https://x-t-e-r.github.io/kiki/en/getting-started/installation")
             echo "No curated notes at $notes_file; generating notes from commits with installation details."
           fi
           if [ "$KIKI_CHANNEL" = 'beta' ]; then
