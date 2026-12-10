@@ -1756,7 +1756,10 @@ export class StorageGovernanceService {
     signal?: AbortSignal,
   ): Promise<StorageCleanRetiredReport> {
     const manifestsDir = resolve(this.homeDir, 'store', 'storage-governance', 'quarantine');
-    const names = await readdir(manifestsDir).catch(() => []);
+    const names = await readdir(manifestsDir).catch((error: unknown) => {
+      if (isEnoentError(error)) return [];
+      throw error;
+    });
     const cutoff = Date.now() - Math.max(QUARANTINE_RETENTION_DAYS, minAgeDays) * 86_400_000;
     const items: CleanRetiredItemResult[] = [];
     let freedBytes = 0;
@@ -1764,13 +1767,12 @@ export class StorageGovernanceService {
       if (!name.endsWith('.json')) continue;
       const manifestPath = resolve(manifestsDir, name);
       if (await hasSymlinkSegmentBetween(this.homeDir, manifestPath)) continue;
-      const raw = await readFile(manifestPath, 'utf8').catch(() => undefined);
-      if (raw === undefined) continue;
       let manifest: QuarantineManifest;
       try {
-        manifest = JSON.parse(raw) as QuarantineManifest;
-      } catch {
-        continue;
+        manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as QuarantineManifest;
+      } catch (error) {
+        if (isEnoentError(error)) continue;
+        throw new Error(`Cannot read quarantine manifest: ${manifestPath}`, { cause: error });
       }
       if (
         !isValidQuarantineRunId(manifest.runId) ||
@@ -1778,7 +1780,7 @@ export class StorageGovernanceService {
         typeof manifest.createdAt !== 'number' ||
         !Array.isArray(manifest.items)
       ) {
-        continue;
+        throw new Error(`Invalid quarantine manifest: ${manifestPath}`);
       }
       if (manifest.createdAt > cutoff) {
         for (const entry of manifest.items) {

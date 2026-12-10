@@ -3512,6 +3512,7 @@ export interface AgentStateSnapshot {
         steeringOnTurn?: boolean;
         steeringOnInput?: boolean;
         steeringIntervalSteps?: number;
+        steeringSameSourceCooldownSteps?: number;
         steeringSources?: Partial<Record<'agent' | 'cron' | 'external' | 'task' | 'skill' | 'thread' | 'room' | 'hook' | 'automation', {
           mode: 'custom' | 'off' | 'inherit';
           custom?: {
@@ -8028,6 +8029,7 @@ export interface AgentStateSnapshot {
               steeringOnTurn?: boolean;
               steeringOnInput?: boolean;
               steeringIntervalSteps?: number;
+              steeringSameSourceCooldownSteps?: number;
               steeringSources?: Partial<Record<'agent' | 'cron' | 'external' | 'task' | 'skill' | 'thread' | 'room' | 'hook' | 'automation', {
                 mode: 'custom' | 'off' | 'inherit';
                 custom?: {

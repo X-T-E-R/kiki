@@ -1,3 +1,5 @@
+export const MAILBOX_SQLITE_APPLICATION_ID = 0x4b4d4231;
+
 export type MailboxWrite<V> =
   | { readonly op: 'set'; readonly key: string; readonly value: V; readonly ttl?: number; readonly expireAt?: number; readonly onlyIfMissing?: boolean }
   | { readonly op: 'del'; readonly key: string };

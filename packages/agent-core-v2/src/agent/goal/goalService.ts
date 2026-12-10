@@ -32,7 +32,7 @@ import { ContinuationStepRequest, MessageStepRequest } from '#/agent/loop/stepRe
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentStateService } from '#/agent/state/agentState';
 import { IAgentSystemReminderService, wrapSystemReminder } from '#/agent/systemReminder/systemReminder';
-import { IAgentTaskService, type AgentTaskInfo } from '#/agent/task/task';
+import { IAgentTaskService, timingBlockerScope } from '#/agent/task/task';
 import { TaskSettlementReady } from '#/agent/task/taskOps';
 import type { ExecutableToolResult } from '#/tool/toolContract';
 import { IAgentPermissionModeService } from '#/agent/permissionMode/permissionMode';
@@ -429,7 +429,7 @@ export class AgentGoalService extends Disposable implements IAgentGoalService {
       return;
     }
     const busy = this.liveTurnId !== undefined || this.pendingContinuation !== undefined ||
-      this.tasks.list(true).some(isGoalBlockingFiniteTask);
+      this.tasks.list(true).some((task) => timingBlockerScope(task) !== undefined);
     if (!busy) {
       this.goalAdmission.clear();
       return;
@@ -1184,10 +1184,9 @@ export class AgentGoalService extends Disposable implements IAgentGoalService {
   }
 
   private isFollowUpReady(state: GoalState): boolean {
-    const active = this.tasks.list(true);
-    if (active.some((task) => task.kind === 'agent')) return false;
-    if ((state.followUpTiming ?? 'subagents_done') === 'subagents_done') return true;
-    return !active.some(isGoalBlockingFiniteTask);
+    const timing = state.followUpTiming ?? 'subagents_done';
+    if (this.tasks.hasTimingBlocker) return !this.tasks.hasTimingBlocker(timing);
+    return !this.tasks.list(true).some((task) => timing === 'subagents_done' ? task.kind === 'agent' : timingBlockerScope(task) !== undefined);
   }
 
   private isActiveGoal(goalId: string): boolean {
@@ -1427,10 +1426,6 @@ export class AgentGoalService extends Disposable implements IAgentGoalService {
 
 function matchesGoal(state: GoalState, goalId: string | undefined): boolean {
   return goalId === undefined || state.goalId === goalId;
-}
-
-function isGoalBlockingFiniteTask(task: AgentTaskInfo): boolean {
-  return task.kind === 'agent' || (task.kind === 'process' && task.lifetime !== 'service');
 }
 
 function isGoalMutationTool(toolName: string, args: unknown): boolean {

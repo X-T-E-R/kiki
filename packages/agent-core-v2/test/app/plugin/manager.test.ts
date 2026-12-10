@@ -125,6 +125,28 @@ describe('PluginManager', () => {
     expect(appPlan.consentRequired).toBe(true);
   });
 
+  it('removes managed code and reinstalls callable contributions without copying dependencies', async () => {
+    const manager = new PluginManager({ kimiHomeDir: home });
+    await cp(resolve(import.meta.dirname, '../../fixtures/plugin-host'), root, { recursive: true });
+    await mkdir(join(root, 'nested', 'node_modules'), { recursive: true });
+    const plan = await manager.preview(root);
+    const installAndCall = async () => {
+      const plugin = await manager.install(root, { fingerprint: plan.fingerprint, consent: true });
+      await expect(stat(join(plugin.root, 'nested', 'node_modules'))).rejects.toMatchObject({ code: 'ENOENT' });
+      const host = new PluginHost(plugin.id, plugin.manifest!.kiki!.entry!, plugin.manifest!.kiki!.tools!);
+      try {
+        const result = await host.execute('fixture_echo', { value: 'available' }, new AbortController().signal);
+        expect(result.output).toContain('available');
+      } finally { await host.stopAndWait(); }
+      return plugin;
+    };
+    const first = await installAndCall();
+    await manager.remove(first.id);
+    expect(manager.get(first.id)).toBeUndefined();
+    await expect(stat(first.root)).rejects.toMatchObject({ code: 'ENOENT' });
+    await installAndCall();
+  }, 15_000);
+
   it('loads installed plugins and exposes summaries, hooks, and commands', async () => {
     const manager = new PluginManager({ kimiHomeDir: home });
     await manager.load();
@@ -985,6 +1007,9 @@ describe('PluginManager renamed installations', () => {
     await expect(manager.install(legacy)).rejects.toThrow(/directory.*exists/i);
     expect(await readFile(join(current, 'kimi.plugin.json'), 'utf8')).toContain('9.0.0');
     expect(await readFile(join(legacy, 'kimi.plugin.json'), 'utf8')).toContain('1.0.0');
+    await manager.remove(id);
+    await expect(stat(legacy)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readFile(join(current, 'kimi.plugin.json'), 'utf8')).toContain('9.0.0');
   });
 
   it('does not swap an unrelated current rollback copy into a migrated legacy install', async () => {

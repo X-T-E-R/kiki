@@ -802,11 +802,11 @@ describe('per-model cognition overlay', () => {
     expect(CognitionConfigSchema.safeParse({ steeringOnTurn: false, steeringOnInput: false, steeringIntervalSteps: 0 }).success).toBe(true);
     expect(CognitionConfigSchema.safeParse({ steeringIntervalSteps: 1_000_000 }).success).toBe(true);
     const raw = { example: { model: 'example', cognition: {
-      steering: 'common.md', steering_on_turn: false, steering_on_input: false, steering_interval_steps: 4,
+      steering: 'common.md', steering_on_turn: false, steering_on_input: false, steering_interval_steps: 4, steering_same_source_cooldown_steps: 0,
       main: { steering: 'main.md', steering_on_input: true, steering_interval_steps: 2 }, independent: 'same',
     } } };
     const parsed = modelsFromToml(raw);
-    expect(parsed).toMatchObject({ example: { cognition: { steeringOnTurn: false, steeringOnInput: false, steeringIntervalSteps: 4,
+    expect(parsed).toMatchObject({ example: { cognition: { steeringOnTurn: false, steeringOnInput: false, steeringIntervalSteps: 4, steeringSameSourceCooldownSteps: 0,
       main: { steeringOnInput: true, steeringIntervalSteps: 2 }, independent: 'same' } } });
     expect(modelsToToml(parsed, {})).toEqual(raw);
   });

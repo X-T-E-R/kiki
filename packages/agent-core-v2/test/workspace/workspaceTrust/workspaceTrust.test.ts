@@ -137,6 +137,19 @@ describe('WorkspaceTrustService', () => {
     expect(await readWorkspaceTrust(docs, root)).toBe(false);
   });
 
+  it('does not trust, migrate or revoke a legacy marker belonging to another root', async () => {
+    const docs = new JsonAtomicDocumentStore(new FileStorageService(homeDir));
+    const root = 'C:/Users/Example/Project';
+    const key = 'wd_project_aba194281633';
+    const other = { root: '/other/project', trustedAt: 1 };
+    await docs.set('workspace-trust', key, other);
+    expect(await createService(root).service.get()).toBe(false);
+    expect(await docs.get('workspace-trust', encodeWorkDirKey(root))).toBeUndefined();
+    await writeWorkspaceTrust(docs, root, 2);
+    await deleteWorkspaceTrust(docs, root);
+    expect(await docs.get('workspace-trust', key)).toEqual(other);
+  });
+
   it('shares one trust key across UNC and drive-letter spelling variants', async () => {
     const docs = new JsonAtomicDocumentStore(new FileStorageService(homeDir));
     await writeWorkspaceTrust(docs, '//server/share/repo', 1);

@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 
 import {
   DeviceCodeTimeoutError,
-  KIMI_CODE_PLATFORM_ID,
   KIMI_CODE_PROVIDER_NAME,
   KimiOAuthToolkit,
   KimiOriginalOAuthService,
@@ -19,6 +18,7 @@ import {
   oauthMethodFor,
   clearManagedKimiCodeConfig,
   fetchManagedKimiCodeModels,
+  planManagedModelRefresh,
   resolveKimiCodeLoginAuth,
   resolveKimiCodeOAuthRef,
   resolveKimiCodeRuntimeAuth,
@@ -283,12 +283,7 @@ export class OAuthService extends Disposable implements IOAuthService {
     };
     this.flows.set(provider, state);
 
-    let resolveDevice!: (auth: DeviceAuthorization) => void;
-    let rejectDevice!: (error: unknown) => void;
-    const deviceReady = new Promise<DeviceAuthorization>((resolve, reject) => {
-      resolveDevice = resolve;
-      rejectDevice = reject;
-    });
+    const { promise: deviceReady, resolve: resolveDevice, reject: rejectDevice } = Promise.withResolvers<DeviceAuthorization>();
 
     this.log.info('oauth startLogin: calling toolkit.login', { provider });
     const loginPromise = this.toolkit.login(provider, {
@@ -651,37 +646,16 @@ export class OAuthService extends Disposable implements IOAuthService {
         return { changed, unchanged, failed };
       }
 
-      const next = structuredClone(current);
-      applyManagedKimiCodeConfig(next, {
-        models,
-        baseUrl: auth.baseUrl,
-        oauthKey: auth.oauthRef.key,
-        oauthHost: auth.oauthRef.oauthHost,
-        preserveDefaultModel: true,
-      });
-      next.providers[KIMI_CODE_PROVIDER_NAME] = { ...next.providers[KIMI_CODE_PROVIDER_NAME], ...provider, oauth: auth.oauthRef };
-      const refreshedAliasKeys = providerRefreshAliasKeys(
-        current,
-        next,
-        KIMI_CODE_PROVIDER_NAME,
-        `${KIMI_CODE_PLATFORM_ID}/`,
-      );
-      restoreProviderAliases(
-        next,
-        preserveUserProviderAliases(current, KIMI_CODE_PROVIDER_NAME, refreshedAliasKeys),
-      );
-      restoreDefaultSelection(next, current.defaultModel, current.thinking?.enabled);
-      clampDanglingDefault(next);
-
-      if (providerModelsEqual(current, next, KIMI_CODE_PROVIDER_NAME, refreshedAliasKeys)) {
+      const plan = planManagedModelRefresh(current, models, auth);
+      if (plan === undefined) {
         unchanged.push(KIMI_CODE_PROVIDER_NAME);
       } else {
-        const { added, removed } = computeChanges(
-          collectModelIdsForAliases(current, refreshedAliasKeys),
-          collectModelIdsForAliases(next, refreshedAliasKeys),
-        );
-        await this.config.replace(PROVIDERS_SECTION, next.providers);
-        await this.config.replace(MODELS_SECTION, next.models ?? {});
+        const { next, catalogChanged, added, removed } = plan;
+        if (catalogChanged) {
+          next.providers[KIMI_CODE_PROVIDER_NAME] = { ...next.providers[KIMI_CODE_PROVIDER_NAME], ...provider, oauth: auth.oauthRef };
+          await this.config.replace(PROVIDERS_SECTION, next.providers);
+          await this.config.replace(MODELS_SECTION, next.models ?? {});
+        }
         await this.config.replace(DEFAULT_MODEL_SECTION, next.defaultModel);
         await this.config.replace(THINKING_SECTION, next.thinking);
         changed.push({
@@ -1070,14 +1044,6 @@ function providerNameFromFlatModel(model: ModelRecord): string | undefined {
   return baseUrl === undefined ? undefined : deriveProviderId(baseUrl);
 }
 
-interface ManagedModel {
-  readonly provider: string;
-  readonly model: string;
-  readonly maxContextSize: number;
-  readonly capabilities?: readonly string[];
-  readonly displayName?: string;
-}
-
 function isOAuthCatalogProvider(
   provider: ProviderConfig | Record<string, unknown> | undefined,
 ): provider is ProviderConfig & { oauth: OAuthRef } {
@@ -1087,153 +1053,6 @@ function isOAuthCatalogProvider(
     isOAuthCatalogVendor(type) &&
     (provider as ProviderConfig).oauth !== undefined
   );
-}
-
-function collectModelIdsForAliases(
-  config: ManagedKimiConfigShape,
-  aliasKeys: ReadonlySet<string>,
-): Set<string> {
-  const ids = new Set<string>();
-  for (const aliasKey of aliasKeys) {
-    const alias = managedModel(config, aliasKey);
-    if (alias !== undefined && alias.model.length > 0) ids.add(alias.model);
-  }
-  return ids;
-}
-
-function providerAliasKeys(config: ManagedKimiConfigShape, providerId: string): Set<string> {
-  const keys = new Set<string>();
-  for (const [alias, model] of Object.entries(config.models ?? {})) {
-    if ((model as ManagedModel).provider === providerId) keys.add(alias);
-  }
-  return keys;
-}
-
-function generatedProviderAliasKeys(
-  config: ManagedKimiConfigShape,
-  providerId: string,
-  aliasPrefix: string,
-): Set<string> {
-  const keys = new Set<string>();
-  for (const [alias, model] of Object.entries(config.models ?? {})) {
-    if ((model as ManagedModel).provider === providerId && alias.startsWith(aliasPrefix)) {
-      keys.add(alias);
-    }
-  }
-  return keys;
-}
-
-function computeChanges(
-  oldIds: Set<string>,
-  newIds: Set<string>,
-): { added: number; removed: number } {
-  let added = 0;
-  for (const id of newIds) {
-    if (!oldIds.has(id)) added++;
-  }
-  let removed = 0;
-  for (const id of oldIds) {
-    if (!newIds.has(id)) removed++;
-  }
-  return { added, removed };
-}
-
-function providerModelsEqual(
-  config: ManagedKimiConfigShape,
-  nextConfig: ManagedKimiConfigShape,
-  providerId: string,
-  aliasKeys: ReadonlySet<string>,
-): boolean {
-  return (
-    providerModelSnapshot(config, providerId, aliasKeys) ===
-    providerModelSnapshot(nextConfig, providerId, aliasKeys)
-  );
-}
-
-function providerModelSnapshot(
-  config: ManagedKimiConfigShape,
-  providerId: string,
-  aliasKeys: ReadonlySet<string>,
-): string {
-  const snapshots: Array<{ alias: string; model: ManagedModel }> = [];
-  for (const alias of aliasKeys) {
-    const model = managedModel(config, alias);
-    if (model === undefined || model.provider !== providerId) continue;
-    snapshots.push({
-      alias,
-      model: {
-        ...model,
-        capabilities:
-          model.capabilities === undefined ? undefined : model.capabilities.toSorted(),
-      },
-    });
-  }
-  snapshots.sort((a, b) => a.alias.localeCompare(b.alias));
-  return JSON.stringify(snapshots);
-}
-
-function providerRefreshAliasKeys(
-  config: ManagedKimiConfigShape,
-  nextConfig: ManagedKimiConfigShape,
-  providerId: string,
-  aliasPrefix: string,
-): Set<string> {
-  const keys = generatedProviderAliasKeys(config, providerId, aliasPrefix);
-  for (const key of providerAliasKeys(nextConfig, providerId)) keys.add(key);
-  return keys;
-}
-
-function preserveUserProviderAliases(
-  config: ManagedKimiConfigShape,
-  providerId: string,
-  refreshedAliasKeys: ReadonlySet<string>,
-): Record<string, ManagedModel> {
-  const preserved: Record<string, ManagedModel> = {};
-  for (const [alias, model] of Object.entries(config.models ?? {})) {
-    const entry = model as ManagedModel;
-    if (entry.provider !== providerId || refreshedAliasKeys.has(alias)) continue;
-    preserved[alias] = structuredClone(entry);
-  }
-  return preserved;
-}
-
-function restoreProviderAliases(
-  config: ManagedKimiConfigShape,
-  aliases: Record<string, ManagedModel>,
-): void {
-  if (Object.keys(aliases).length === 0) return;
-  config.models = {
-    ...config.models,
-    ...aliases,
-  } as ManagedKimiConfigShape['models'];
-}
-
-function restoreDefaultSelection(
-  config: ManagedKimiConfigShape,
-  defaultModel: string | undefined,
-  defaultEnabled: boolean | undefined,
-): void {
-  if (defaultModel === undefined || config.models?.[defaultModel] === undefined) return;
-  config.defaultModel = defaultModel;
-  const capabilities = managedModel(config, defaultModel)?.capabilities ?? [];
-  const enabled = capabilities.includes('always_thinking') ? true : defaultEnabled;
-  if (enabled !== undefined) {
-    config.thinking = { ...config.thinking, enabled };
-  }
-}
-
-function clampDanglingDefault(config: ManagedKimiConfigShape): void {
-  if (config.defaultModel !== undefined && config.models?.[config.defaultModel] === undefined) {
-    config.defaultModel = undefined;
-    config.thinking = undefined;
-  }
-}
-
-function managedModel(
-  config: ManagedKimiConfigShape,
-  alias: string,
-): ManagedModel | undefined {
-  return config.models?.[alias] as ManagedModel | undefined;
 }
 
 class OAuthToolkitService extends KimiOAuthToolkit implements IOAuthToolkit {

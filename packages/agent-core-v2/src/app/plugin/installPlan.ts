@@ -20,8 +20,12 @@ export interface PluginInstallPlan {
   readonly unsupported: readonly string[];
 }
 
-export function isSkippedPluginEntryName(name: string): boolean {
+export function isPluginMetadata(name: string): boolean {
   return name === '.git' || name === '.tmp';
+}
+
+export function isSkippedPluginEntryName(name: string): boolean {
+  return isPluginMetadata(name) || name === 'node_modules';
 }
 
 export async function fingerprintDirectory(root: string, signal?: AbortSignal): Promise<string> {
@@ -33,7 +37,7 @@ export async function fingerprintDirectory(root: string, signal?: AbortSignal): 
     signal?.throwIfAborted();
     for (const entry of entries.toSorted((a, b) => a.name.localeCompare(b.name))) {
       signal?.throwIfAborted();
-      if (isSkippedPluginEntryName(entry.name) || entry.name === 'node_modules') continue;
+      if (isSkippedPluginEntryName(entry.name)) continue;
       if (entry.isSymbolicLink()) throw new Error(`Plugin file is a symbolic link: ${entry.name}`);
       const file = path.join(directory, entry.name);
       if (entry.isDirectory()) yield* walk(file);
@@ -89,6 +93,7 @@ export function contributionNames(manifest: PluginManifest): readonly string[] {
     ...(manifest.kiki?.providerPresets ?? []).map((preset) => `provider:${preset.id}`),
     ...(manifest.kiki?.tools ?? []).map((tool) => `tool:${tool.name}`),
     ...(manifest.kiki?.sessionSources ?? []).map((source) => `session-source:${source.id}`),
+    ...(manifest.kiki?.mediaProviders ?? []).map((provider) => `media-provider:${provider.id}`),
     ...(manifest.kiki?.imAdapters ?? []).map((adapter) => `im-adapter:${adapter.id}`),
     ...(manifest.kiki?.harnessAccountSources ?? []).map((source) => `harness-account-source:${source.id}`),
     ...Object.entries(manifest.kiki?.dependencies ?? {}).map(([id, range]) => `dependency:${id}@${range}`),
@@ -123,6 +128,10 @@ export function buildInstallPlan(
   }
   if (previous !== undefined && JSON.stringify(manifest.kiki?.tools ?? []) !== JSON.stringify(previous.kiki?.tools ?? [])) {
     changes.push('tool definitions changed');
+  }
+  for (const provider of manifest.kiki?.mediaProviders ?? []) {
+    const prior = previous?.kiki?.mediaProviders?.find((item) => item.id === provider.id);
+    if (prior !== undefined && JSON.stringify(prior) !== JSON.stringify(provider)) changes.push(`changed media-provider:${provider.id}`);
   }
   if (previous !== undefined && JSON.stringify(manifest.kiki?.imAdapters ?? []) !== JSON.stringify(previous.kiki?.imAdapters ?? [])) changes.push('IM adapter definitions changed');
   if (previous !== undefined && JSON.stringify(manifest.kiki?.harnessAccountSources ?? []) !== JSON.stringify(previous.kiki?.harnessAccountSources ?? [])) changes.push('harness account source definitions changed');

@@ -651,7 +651,7 @@ describe('AgentProfileService.bind', () => {
 
   it('keeps the live model when an unpinned profile is selected and still applies a pin or an explicit clear', async () => {
     const open = normalizeAgentProfile({ name: 'open', systemPrompt: () => 'OPEN' });
-    const other = normalizeAgentProfile({ name: 'other', systemPrompt: () => 'OTHER' });
+    const other = normalizeAgentProfile({ name: 'other', canSpawnSubagents: true, systemPrompt: () => 'OTHER' });
     const pinned = normalizeAgentProfile({ name: 'pinned', modelAlias: 'mock-pin', systemPrompt: () => 'PINNED' });
     const profiles = [open, other, pinned];
     const catalog: ISessionAgentProfileCatalog = {
@@ -688,12 +688,15 @@ describe('AgentProfileService.bind', () => {
 
     await service.bind({ execution: { executor: 'native', profile: 'other' } });
     expect(service.data()).toMatchObject({
-      profileName: 'other', modelAlias: MOCK_MODEL,
+      profileName: 'other', modelAlias: MOCK_MODEL, canSpawnSubagents: true,
       execution: {
         selection: { executor: 'native', profile: 'other', overrides: { model: MOCK_MODEL } },
         effective: { model: MOCK_MODEL }, sources: { model: 'session' },
       },
     });
+
+    await service.bind({ execution: { executor: 'native', profile: 'other', overrides: { allow_kiki_subagents: false } } });
+    expect(service.data().canSpawnSubagents).toBe(false);
 
     await service.bind({ execution: { executor: 'native', profile: 'pinned' } });
     expect(service.data()).toMatchObject({
@@ -2843,7 +2846,7 @@ describe('AgentProfileService.bind', () => {
     const serialized = (value: unknown): string => JSON.stringify(value) ?? 'undefined';
     const changedKeys = [...new Set([...Object.keys(before), ...Object.keys(after)])]
       .filter((key) => serialized(before[key as keyof typeof before]) !== serialized(after[key as keyof typeof after]))
-      .sort();
+      .toSorted();
 
     expect(after.modelAlias).toBe('other-model');
     expect(changedKeys).toEqual(['modelAlias', 'modelCapabilities', 'routeDetached']);

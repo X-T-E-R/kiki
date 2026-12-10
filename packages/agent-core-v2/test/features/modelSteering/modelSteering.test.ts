@@ -305,6 +305,38 @@ describe('AgentModelSteeringService', () => {
     expect(steeringMessages(memory)).toHaveLength(2);
   });
 
+  it('allows consecutive user corrections with a zero cooldown without periodic replay', async () => {
+    ctx = createTestAgent(homeDirServices(homeDir));
+    await bindModel(true, { steeringSameSourceCooldownSteps: 0, steeringIntervalSteps: 0 });
+    const loop = ctx.get(IAgentLoopService);
+    const memory = ctx.get(IAgentContextMemoryService);
+    for (const text of ['Start', 'Correction']) {
+      memory.append({ role: 'user', content: [{ type: 'text', text }], toolCalls: [], origin: { kind: 'user' } });
+      await runWillBeginStepHooks(loop, false);
+    }
+    await runWillBeginStepHooks(loop, false);
+    expect(steeringMessages(memory)).toHaveLength(2);
+  });
+
+  it('does not replay the other active source before its interval expires', async () => {
+    ctx = createTestAgent(homeDirServices(homeDir));
+    await bindModel(true, { steeringIntervalSteps: 3, steeringSources: {
+      task: { mode: 'custom', custom: { steering: { text: 'TASK CUE' }, steering_interval_steps: 6 } },
+    } });
+    const loop = ctx.get(IAgentLoopService);
+    const memory = ctx.get(IAgentContextMemoryService);
+    memory.append({ role: 'user', content: [{ type: 'text', text: 'Start' }], toolCalls: [], origin: { kind: 'user' } });
+    memory.append({ role: 'user', content: [{ type: 'text', text: 'Done' }], toolCalls: [],
+      origin: { kind: 'task', taskId: 'task', notificationId: 'notice', status: 'completed' } });
+    await runWillBeginStepHooks(loop, true);
+    appendCompletedSteps(memory, 3);
+    await runWillBeginStepHooks(loop, false);
+    appendCompletedSteps(memory, 1);
+    await runWillBeginStepHooks(loop, false);
+    expect(steeringMessages(memory)).toHaveLength(2);
+    expect(steeringMessages(memory).at(-1)!.content).toEqual([{ type: 'text', text: wrapSystemReminder('CLASSIFY THEN ACT') }]);
+  });
+
   it('uses explicit human origins without treating peer or background user-shaped messages as human input', async () => {
     ctx = createTestAgent(homeDirServices(homeDir));
     await bindModel();
@@ -874,7 +906,7 @@ describe('AgentModelSteeringService', () => {
       role: 'user',
       content: [{ type: 'text', text: 'Cron missed patrol 2' }],
       toolCalls: [],
-      origin: { kind: 'cron_missed', jobId: 'patrol', cron: '*/5 * * * *', missedCount: 1, latestScheduledAt: 2 },
+      origin: { kind: 'cron_missed', count: 1 },
     });
     await runWillBeginStepHooks(loop, true);
     expect(steeringMessages(memory)).toHaveLength(2);

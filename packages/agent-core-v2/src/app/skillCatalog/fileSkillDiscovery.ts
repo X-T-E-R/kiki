@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs';
+import pLimit from 'p-limit';
 import { basename, join } from 'pathe';
 
 import { ILogService, type LogPayload } from '#/_base/log/log';
@@ -38,7 +39,7 @@ export async function discoverFileSkills(
   const byDiscoveryKey = new Map<string, SkillDefinition>();
   const skipped: SkippedSkill[] = [];
   const scannedDirectories: string[] = [];
-  const runIo = createConcurrencyLimit(MAX_CONCURRENT_SKILL_IO);
+  const runIo = pLimit(MAX_CONCURRENT_SKILL_IO);
 
   const parse = (input: Omit<Parameters<typeof parseSkill>[0], 'skipped' | 'warn' | 'readFile'>) =>
     parseSkill({
@@ -80,7 +81,10 @@ export async function discoverFileSkills(
       dirents = [...(await runIo(() => fs.readdir(dirPath, { withFileTypes: true })))].toSorted((a, b) =>
         a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
       );
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        warn?.(`Skipping unreadable skill directory at ${dirPath}`, error);
+      }
       return;
     }
     const entries = dirents.map((d) => d.name);
@@ -258,25 +262,6 @@ function hasSubSkillEnabled(skill: SkillDefinition): boolean {
     skill.metadata['hasSubSkill'] === true ||
     nestedFlag
   );
-}
-
-function createConcurrencyLimit(limit: number) {
-  let active = 0;
-  const pending: Array<() => void> = [];
-  return async <T>(operation: () => Promise<T>): Promise<T> => {
-    if (active >= limit) {
-      await new Promise<void>((resolve) => {
-        pending.push(resolve);
-      });
-    }
-    active += 1;
-    try {
-      return await operation();
-    } finally {
-      active -= 1;
-      pending.shift()?.();
-    }
-  };
 }
 
 async function mapConcurrent<T, R>(

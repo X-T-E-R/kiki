@@ -515,6 +515,24 @@ describe('OAuthService', () => {
     expect(configReplace).toHaveBeenCalledWith('defaultModel', 'kimi-code/kimi-k2');
   });
 
+  it.each([undefined, 'personal'])('login with a synced catalog fills only an absent selection (%s)', async (selection) => {
+    stubManagedModelsFetch();
+    toolkit.login.mockResolvedValue({ providerName: OAUTH_PROVIDER, ok: true });
+    const svc = createService();
+    await svc.refreshOAuthProviderModels();
+    const catalogModel = models['kimi-code/kimi-k2']!;
+    models['personal'] = { ...catalogModel, provider: NON_OAUTH_PROVIDER };
+    defaultModel = selection;
+    configReplace.mockClear();
+
+    await expect(svc.startLogin(OAUTH_PROVIDER)).resolves.toMatchObject({ status: 'authenticated' });
+
+    expect(defaultModel).toBe(selection ?? 'kimi-code/kimi-k2');
+    expect(configReplace.mock.calls.map(([section]) => section)).toEqual(
+      selection === undefined ? ['defaultModel', 'thinking'] : [],
+    );
+  });
+
   it('startLogin returns authenticated when model refresh fails on the already-authenticated fast path', async () => {
     const fetchMock = vi.fn().mockRejectedValue(new Error('network disabled in test'));
     vi.stubGlobal('fetch', fetchMock);

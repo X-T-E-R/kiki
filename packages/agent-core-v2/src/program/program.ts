@@ -206,7 +206,7 @@ export class Program {
     };
     try {
       const runtime = generation.lease.runtime;
-      return this.dependencies.createSessionController({
+      const controller = this.dependencies.createSessionController({
         context: this.context,
         fs: runtime.fs!,
         hookWorkspace: { _serviceBrand: undefined, runtime, root: this.context.cwd, trust: generation.trust },
@@ -222,6 +222,8 @@ export class Program {
         acquireWorkspaceReference: this.dependencies.acquireWorkspaceReference,
         onDispose: release,
       });
+      controller.onWillCreateSession((event) => generation.mcp.attachSession(event));
+      return controller;
     } catch (error) {
       release();
       throw error;
@@ -335,7 +337,7 @@ export class Program {
       const watch = own(new WorkspaceFsWatchService(this.context, dirs, runtime.watch!, runtime.fs!));
       const instructions = own(new WorkspaceInstructionsService(this.context, runtime.fs!, runtime.environment, this.dependencies.bootstrap, runtime.watch!, this.dependencies.log, state));
       const mcpConfig = own(new WorkspaceMcpConfigService(this.context, this.dependencies.bootstrap, this.dependencies.plugins, this.dependencies.log, this.dependencies.config, runtime.watch!, runtime.fs!, trust, this.dependencies.configStore, this.dependencies.pluginUsage));
-      const mcp = own(new WorkspaceMcpService(this.context, this.resolver, mcpConfig, this.dependencies.oauth, this.dependencies.log, this.dependencies.telemetry, this.dependencies.identity, this.dependencies.sessionManager, this.dependencies.bootstrap, this.dependencies.plugins, this.dependencies.pluginUsage));
+      const mcp = own(new WorkspaceMcpService(this.context, this.resolver, mcpConfig, this.dependencies.oauth, this.dependencies.log, this.dependencies.telemetry, this.dependencies.identity, this.dependencies.bootstrap, this.dependencies.plugins, this.dependencies.pluginUsage));
       const userAgentProfiles = own(new UserAgentProfileLoaderService(this.dependencies.bootstrap, runtime.fs!, this.dependencies.log, this.dependencies.builtinAgentProfiles, this.context, runtime.watch!, this.dependencies.flags, this.dependencies.agentExecutors, this.dependencies.shippedAgentProfiles, this.dependencies.agentProfiles));
       const pluginAgentProfiles = own(new PluginAgentProfileLoaderService(this.dependencies.plugins, runtime.fs!, this.dependencies.log, userAgentProfiles, this.context, this.dependencies.flags, this.dependencies.agentExecutors, this.dependencies.agentProfiles, this.dependencies.pluginUsage));
       const inheritedAgentProfiles = own(new InheritedAgentProfileLoaderService(this.dependencies.bootstrap, runtime.fs!, this.dependencies.log, userAgentProfiles, this.context, runtime.watch!, this.dependencies.flags, this.dependencies.agentExecutors, this.dependencies.agentProfiles));
@@ -378,7 +380,7 @@ export class Program {
         retired: false,
       };
     } catch (error) {
-      for (const disposable of disposables.reverse()) void disposable.dispose();
+      for (const disposable of disposables.toReversed()) void disposable.dispose();
       lease.dispose();
       throw error;
     }
@@ -419,7 +421,7 @@ export class Program {
   private releaseGeneration(generation: ProgramGeneration): void {
     generation.references -= 1;
     if (generation.references !== 0 || !generation.retired) return;
-    for (const disposable of [...generation.disposables].reverse()) void disposable.dispose();
+    for (const disposable of generation.disposables.toReversed()) void disposable.dispose();
     generation.lease.dispose();
   }
 

@@ -5,14 +5,19 @@
  * 0600 is enforced; corrupted files return undefined rather than throwing.
  */
 
-import { chmodSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, fsyncSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { FileTokenStorage } from '../src/storage';
 import type { TokenInfo } from '../src/types';
+
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  return { ...fs, fsyncSync: vi.fn(fs.fsyncSync) };
+});
 
 function makeTmpDir(): string {
   const dir = join(
@@ -95,6 +100,18 @@ describe('FileTokenStorage', () => {
     await storage.save('kimi-code', sampleToken({ accessToken: 'second' }));
     const loaded = await storage.load('kimi-code');
     expect(loaded?.accessToken).toBe('second');
+  });
+
+  it('keeps the previous token and removes the temporary file if syncing fails', async () => {
+    const original = sampleToken();
+    await storage.save('kimi-code', original);
+    const entries = readdirSync(dir).toSorted();
+    const error = new Error('sync failed');
+    vi.mocked(fsyncSync).mockImplementationOnce(() => { throw error; });
+
+    await expect(storage.save('kimi-code', sampleToken({ accessToken: 'replacement' }))).rejects.toBe(error);
+    expect(await storage.load('kimi-code')).toEqual(original);
+    expect(readdirSync(dir).toSorted()).toEqual(entries);
   });
 
   it('load() returns undefined on corrupt JSON (does not throw)', async () => {

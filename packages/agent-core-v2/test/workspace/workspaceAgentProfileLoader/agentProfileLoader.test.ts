@@ -2665,11 +2665,19 @@ describe('agent profile loaders + session catalog', () => {
         await stack.ready();
         expect(stack.catalog.get('user-only')).toBeDefined();
 
+        const pending = stack.userLoader.reload();
         (stack.userLoader as unknown as { dispose(): void }).dispose();
 
         expect(stack.registry.entries().some((entry) => entry.sourceId === 'user')).toBe(false);
         expect(stack.catalog.get('user-only')).toBeUndefined();
         expect(stack.catalog.get(DEFAULT_AGENT_PROFILE_NAME)).toBeUndefined();
+        const replacement = stack.registry.register({ sourceId: 'user', priority: 1, contribution: { profiles: [] } });
+        try {
+          await pending;
+          expect(stack.registry.entries().some((entry) => entry.sourceId === 'user')).toBe(true);
+        } finally {
+          await replacement.dispose();
+        }
       });
     });
   });

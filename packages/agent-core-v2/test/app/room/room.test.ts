@@ -945,7 +945,7 @@ describe('RoomService', () => {
 
   it('lets an active member finish while manually paused without re-waking others', async () => {
     const { service, calls, release, room: roomPromise } = setup();
-    const room = await roomPromise;
+    const room = await service.update((await roomPromise).id, { budget: { botMessagesPerUserMessage: 1 } });
     await service.postUserMessage(room.id, { text: 'Start the current turn.' });
     await eventually(() => calls.length === 1);
     await service.pause(room.id);
@@ -955,8 +955,12 @@ describe('RoomService', () => {
       text: 'The active turn is complete.',
     });
     expect(activeOutput?.text).toBe('The active turn is complete.');
+    expect(await service.get(room.id)).toMatchObject({ budgetUsed: 1, paused: true, pauseReason: 'manual' });
     expect((await service.log(room.id)).entries.some((entry) => entry.kind === 'message' && entry.text === 'The active turn is complete.')).toBe(true);
     release(calls[0]!.id);
+    await service.drain(room.id);
+    await service.postUserMessage(room.id, { text: 'Not a resume request.' });
+    expect(await service.get(room.id)).toMatchObject({ paused: true, pauseReason: 'manual', pendingWakes: [] });
     await service.drain(room.id);
     expect(calls).toHaveLength(1);
   });

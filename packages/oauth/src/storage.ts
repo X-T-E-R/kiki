@@ -267,17 +267,17 @@ export class FileTokenStorage implements TokenStorage {
     const target = this.pathFor(name);
     const tmp = `${target}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
     const data = Buffer.from(`${JSON.stringify(tokenToWire(token), null, 2)}\n`, 'utf-8');
-    const fd = openSync(tmp, 'w', 0o600);
+    const fd = openSync(tmp, 'wx', 0o600);
     try {
-      let written = 0;
-      while (written < data.length) {
-        written += writeSync(fd, data, written, data.length - written);
+      try {
+        let written = 0;
+        while (written < data.length) {
+          written += writeSync(fd, data, written, data.length - written);
+        }
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
       }
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    try {
       chmodSync(tmp, 0o600);
       renameWithRetrySync(tmp, target);
     } catch (error) {

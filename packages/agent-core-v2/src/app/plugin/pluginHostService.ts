@@ -33,7 +33,8 @@ import { createDecorator, ref, type LiveRef } from '#/_base/di/instantiation';
 import { abortable } from '#/_base/utils/abort';
 import { ILogService } from '#/_base/log/log';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
-import { DisposableStore, type IDisposable, toDisposable } from '#/_base/di/lifecycle';
+import { onUnexpectedError } from '#/_base/errors/unexpectedError';
+import { DisposableStore, type IDisposable, type ISyncDisposable, toDisposable } from '#/_base/di/lifecycle';
 import { Service } from '#/_base/di/service';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { LifecycleScope } from '#/app/scopes';
@@ -167,7 +168,6 @@ export class PluginHostService extends Service implements IPluginHostService {
   private closing = false;
   private shutdown: Promise<void> | undefined;
   private readonly ownSettingsWrites = new Set<string>();
-  private readonly activated = new WeakMap<PluginHost, string>();
   private readonly residentWork = new Set<Promise<void>>();
   private readonly residentLifecycle = new Set<Promise<void>>();
   private readonly residentChains = new Map<string, Promise<void>>();
@@ -301,7 +301,7 @@ export class PluginHostService extends Service implements IPluginHostService {
       })());
     }));
     if (this.llmDirectory !== undefined) {
-      let directorySub: IDisposable | undefined;
+      let directorySub: ISyncDisposable | undefined;
       const bindDirectoryEvents = () => {
         directorySub?.dispose();
         directorySub = this.llmDirectory?.current?.onDidChange(() => {
@@ -388,7 +388,7 @@ export class PluginHostService extends Service implements IPluginHostService {
         await Promise.all(ids.map(async (id) => {
           if (preserved.has(id)) return;
           const host = this.hosts.get(id);
-          if (host !== undefined && host.running && this.activated.has(host)) retiredResidents.add(id);
+          if (host !== undefined && host.running && host.activeSettings !== undefined) retiredResidents.add(id);
           this.hosts.delete(id);
           this.hostSignatures.delete(id);
           await host?.stopAndWait();
@@ -592,22 +592,16 @@ export class PluginHostService extends Service implements IPluginHostService {
               tracked.release();
             }
           },
-          stream: (request: import('@kiki/protocol').PluginLlmStreamRequest, signal?: AbortSignal) => {
-            const self = this;
-            return (async function* () {
-              const tracked = self.trackLlmController(pluginKey, signal);
-              try {
-                const settings = await self.settings.forExecution(info.id);
-                tracked.controller.signal.throwIfAborted();
-                const host = self.getHost(info);
-                for await (const event of host.streamLlmProvider(definition.id, request, settings, dataDir, tracked.controller.signal)) {
-                  yield event;
-                }
-              } finally {
-                tracked.release();
-              }
-            })();
-          },
+          stream: (async function* (this: PluginHostService, request: import('@kiki/protocol').PluginLlmStreamRequest, signal?: AbortSignal) {
+            const tracked = this.trackLlmController(pluginKey, signal);
+            try {
+              const settings = await this.settings.forExecution(info.id);
+              tracked.controller.signal.throwIfAborted();
+              yield* this.getHost(info).streamLlmProvider(definition.id, request, settings, dataDir, tracked.controller.signal);
+            } finally {
+              tracked.release();
+            }
+          }).bind(this),
           forceRefreshAuth: async (signal?: AbortSignal) => {
             const tracked = this.trackLlmController(pluginKey, signal);
             try {
@@ -723,7 +717,7 @@ export class PluginHostService extends Service implements IPluginHostService {
       this.e5TimeoutCooldowns.delete(id);
       const store = this.extensionRegistrations.get(id);
       this.extensionRegistrations.delete(id);
-      store?.dispose();
+      store?.dispose()?.catch(onUnexpectedError);
     }
   }
 
@@ -758,7 +752,7 @@ export class PluginHostService extends Service implements IPluginHostService {
       this.e5TimeoutCooldowns.delete(id);
       const previous = this.extensionRegistrations.get(id);
       this.extensionRegistrations.delete(id);
-      previous?.dispose();
+      previous?.dispose()?.catch(onUnexpectedError);
       if (info === undefined) continue;
       const kiki = info.manifest?.kiki;
       if (kiki === undefined || kiki.tier === 'in-process') continue;
@@ -944,12 +938,12 @@ export class PluginHostService extends Service implements IPluginHostService {
             synthesizedPanelSlotKeys.delete(synthMapKey);
             const synthesizedDisposable = guiSlotDisposables.get(synthesizedKey);
             guiSlotDisposables.delete(synthesizedKey);
-            synthesizedDisposable?.dispose();
+            synthesizedDisposable?.dispose()?.catch(onUnexpectedError);
           }
         }
         const key = `${contribution.slot}:${contribution.id}`;
         const existing = guiSlotDisposables.get(key);
-        existing?.dispose();
+        existing?.dispose()?.catch(onUnexpectedError);
         const disposable = registry.registerGuiSlot(contribution);
         store.add(disposable);
         guiSlotDisposables.set(key, disposable);
@@ -984,7 +978,7 @@ export class PluginHostService extends Service implements IPluginHostService {
         };
         const key = `${descriptor.method} ${descriptor.subpath}`;
         const existing = routeDisposables.get(key);
-        existing?.dispose();
+        existing?.dispose()?.catch(onUnexpectedError);
         const disposable = registry.registerHttpRoute(descriptor, (ctx) => this.invokePluginHttpRoute(info.id, ctx));
         store.add(disposable);
         routeDisposables.set(key, disposable);
@@ -1000,7 +994,7 @@ export class PluginHostService extends Service implements IPluginHostService {
         if (topicDecl.pluginId !== undefined && topicDecl.pluginId.toLowerCase() !== id) continue;
         const descriptor: PluginWsTopicDescriptor = { ...topicDecl, pluginId: info.id };
         const existing = wsTopicDisposables.get(descriptor.topic);
-        existing?.dispose();
+        existing?.dispose()?.catch(onUnexpectedError);
         const disposable = registry.registerWsTopic(descriptor);
         store.add(disposable);
         wsTopicDisposables.set(descriptor.topic, disposable);
@@ -1108,8 +1102,8 @@ export class PluginHostService extends Service implements IPluginHostService {
     if (kikiExt !== undefined && kikiExt.tier !== 'worker-isolate' && kikiExt.tier !== 'in-process') {
       const existingHost = this.hosts.get(info!.id) ?? this.hosts.get(cooldownKey);
       if (kikiExt.activation === 'app') {
-        if (existingHost === undefined || !existingHost.isReady || existingHost.isWarming || !this.activated.has(existingHost)) {
-          if (existingHost === undefined && !this.closing) {
+        if (existingHost === undefined || !existingHost.isReady || existingHost.isWarming || existingHost.activeSettings === undefined) {
+          if (!existingHost?.running && !this.closing) {
             void this.reconcileResidents([info!.id]).catch(() => undefined);
           }
           return undefined;
@@ -1231,10 +1225,9 @@ export class PluginHostService extends Service implements IPluginHostService {
     const results = await Promise.allSettled(prepared.map((item) => this.chainResident(item.info.id, async () => {
       if (this.closing || (!allowDuringChange && (this.globalGate !== undefined || this.gates.has(item.info.id.toLowerCase())))) return;
       const host = this.getHost(item.info);
-      if (!reconfigure && this.activated.has(host) && host.running) return;
+      if (!reconfigure && host.activeSettings !== undefined && host.running) return;
       if (this.closing || this.hosts.get(item.info.id) !== host) return;
       await host.activate(item.settings, this.bootstrap.osHomeDir, path.join(this.bootstrap.homeDir, 'plugins', 'data', item.info.id));
-      if (this.hosts.get(item.info.id) === host) this.activated.set(host, JSON.stringify(item.settings));
     })));
     const rejected = results.find((result) => result.status === 'rejected');
     if (rejected?.status === 'rejected') throw rejected.reason;
@@ -1350,8 +1343,8 @@ export class PluginHostService extends Service implements IPluginHostService {
     const parsed = harnessAccountPrepareInputSchema.safeParse(input);
     if (!parsed.success) throw new Error2(PluginErrors.codes.PLUGIN_LOAD_FAILED, 'Invalid harness account preparation input');
     return this.runHarnessAccountRequest(source, parsed.data.engineId, signal, async (host, sourceId, settings) => {
-      const { connection, release } = await host.prepareHarnessAccount(sourceId, parsed.data, signal, settings);
-      return { connection, release: () => release().catch((error: unknown) => { throw harnessAccountSourceError(source, error); }) };
+      const lease = await host.prepareHarnessAccount(sourceId, parsed.data, signal, settings);
+      return { connection: lease.connection, release: () => lease.release().catch((error: unknown) => { throw harnessAccountSourceError(source, error); }) };
     });
   }
 
@@ -1493,7 +1486,7 @@ export class PluginHostService extends Service implements IPluginHostService {
     const connectionId = definition.connectionSetting === undefined ? undefined : settings[definition.connectionSetting];
     const connection = typeof connectionId === 'string' && connectionId ? this.connections?.get(connectionId) : undefined;
     return { provider: `${info.id}/${definition.id}`, definition, source: info.originalSource ?? info.root, version: info.version,
-      configuration: createHash('sha256').update(JSON.stringify([Object.entries(settings).sort(([a], [b]) => a.localeCompare(b)), connection === undefined ? undefined : { baseUrl: connection.baseUrl, oauth: connection.oauth, apiKey: connection.apiKey, customHeaders: connection.customHeaders }])).digest('hex') };
+      configuration: createHash('sha256').update(JSON.stringify([Object.entries(settings).toSorted(([a], [b]) => a.localeCompare(b)), connection === undefined ? undefined : { baseUrl: connection.baseUrl, oauth: connection.oauth, apiKey: connection.apiKey, customHeaders: connection.customHeaders }])).digest('hex') };
   }
 
   private async resolveMediaConnection(info: PluginInfo, settings: Record<string, unknown>, definition: Pick<MediaProviderDefinition, 'id' | 'connectionSetting'>, context: PluginMediaCallContext): Promise<MediaConnection | undefined> {
@@ -1671,11 +1664,8 @@ export class PluginHostService extends Service implements IPluginHostService {
         if (info.enabled && info.state === 'ok' && info.manifest?.kiki?.activation === 'app') {
           if (this.flags?.enabled(pluginAppLifecycleFlag.id) !== true) throw new Error('App plugin lifecycle is not enabled in this Kiki build');
           const host = this.getHost(info);
-          if (this.activated.get(host) !== JSON.stringify(settings) || !host.running) {
-            const activation = host.activate(settings, this.bootstrap.osHomeDir, path.join(this.bootstrap.homeDir, 'plugins', 'data', info.id))
-              .then(() => {
-                if (this.hosts.get(info.id) === host) this.activated.set(host, JSON.stringify(settings));
-              });
+          if (host.activeSettings !== JSON.stringify(settings) || !host.running) {
+            const activation = host.activate(settings, this.bootstrap.osHomeDir, path.join(this.bootstrap.homeDir, 'plugins', 'data', info.id));
             if (signal === undefined) await activation;
             else await abortable(activation, signal);
           }

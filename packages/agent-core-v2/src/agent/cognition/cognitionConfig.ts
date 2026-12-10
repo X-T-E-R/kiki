@@ -23,7 +23,7 @@ export function selectCognitionConfig(
   const branch = position === 'sub' ? undefined : cognition[position];
   if (branch === 'off') return undefined;
   if (typeof branch === 'object') return branch;
-  const { overlay, steering, steeringOnTurn, steeringOnInput, steeringIntervalSteps, steeringSources, anchor, overlayMode, anchorSteps, anchorScope } = cognition;
-  if ([overlay, steering, steeringOnTurn, steeringOnInput, steeringIntervalSteps, steeringSources, anchor, overlayMode, anchorSteps, anchorScope].every((value) => value === undefined)) return undefined;
-  return { overlay, steering, steeringOnTurn, steeringOnInput, steeringIntervalSteps, steeringSources, anchor, overlayMode, anchorSteps, anchorScope };
+  const { overlay, steering, steeringOnTurn, steeringOnInput, steeringIntervalSteps, steeringSameSourceCooldownSteps, steeringSources, anchor, overlayMode, anchorSteps, anchorScope } = cognition;
+  if ([overlay, steering, steeringOnTurn, steeringOnInput, steeringIntervalSteps, steeringSameSourceCooldownSteps, steeringSources, anchor, overlayMode, anchorSteps, anchorScope].every((value) => value === undefined)) return undefined;
+  return { overlay, steering, steeringOnTurn, steeringOnInput, steeringIntervalSteps, steeringSameSourceCooldownSteps, steeringSources, anchor, overlayMode, anchorSteps, anchorScope };
 }

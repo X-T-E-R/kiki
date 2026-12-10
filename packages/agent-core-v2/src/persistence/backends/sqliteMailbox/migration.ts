@@ -17,7 +17,7 @@ import { convertLegacyMailboxRows, LegacyMailboxImportError, mailboxPeerIndexWri
 import type { AcceptedThreadMessage } from '#/app/threadCommunication/threadMailboxStore';
 import { acquireFileLock, isFileLockActive } from '../node-fs/fileLock';
 import {
-  MAILBOX_SOURCE_NAMES, assertMailboxStartupReadySync, authorityPath, checkLocalHome, inspectSources, installMailboxFence, inventory, inventorySource, isFence, mailboxDirectory, migrationPath,
+  MAILBOX_SOURCE_NAMES, readMailboxStatusSync, authorityPath, checkLocalHome, inspectSources, installMailboxFence, inventory, inventorySource, isFence, mailboxDirectory, migrationPath,
   pathKind, readJson, readMailboxAuthority, recoveryPath, saveJson, syncDirectory, validateMigrationManifest,
   type MailboxAuthority, type MigrationManifest,
 } from './authority';
@@ -57,7 +57,7 @@ class FileMailboxMigrationService implements MailboxMigrationService {
       if (manifest !== undefined) validateMigrationManifest(this.homeDir, manifest);
     } catch (error) {
       if (authority === undefined) throw error;
-      assertMailboxStartupReadySync(this.homeDir);
+      readMailboxStatusSync(this.homeDir);
       return { ...initialStatus(this.homeDir, await inspectSources(this.homeDir)), authority: 'sqlite', phase: 'complete', state: 'complete',
         migrationId: authority.migrationId, databasePath: join(mailboxDirectory(this.homeDir), authority.database), canRollback: false,
         warning: { code: 'mailbox.checkpoint_warning', message: `Historical mailbox upgrade progress needs repair before rollback: ${error instanceof Error ? error.message : String(error)}` } };
@@ -69,11 +69,10 @@ class FileMailboxMigrationService implements MailboxMigrationService {
         return { ...manifest.status, phase: 'rolling_back', state, canCancel: false, canRollback: true };
       }
       if (authority !== undefined) {
-        assertMailboxStartupReadySync(this.homeDir);
-        const db = new CanonicalMailboxDatabase<Document>(join(mailboxDirectory(this.homeDir), authority.database), false, true);
-        try { return { ...manifest.status, authority: 'sqlite', phase: 'complete', state: 'complete', canCancel: false, canRollback: await db.metadata<boolean>('hasNewWrites') !== true }; }
-        finally { await db.close(); }
+        const mailbox = readMailboxStatusSync(this.homeDir);
+        return { ...manifest.status, authority: 'sqlite', phase: 'complete', state: 'complete', canCancel: false, canRollback: mailbox?.hasNewWrites === false };
       }
+      if (manifest.status.authority === 'sqlite' && !manifest.rolledBack) readMailboxStatusSync(this.homeDir);
       const active = await isFileLockActive(join(mailboxDirectory(this.homeDir), 'migration.lock'));
       const cancellation = await readJson<{ migrationId?: string }>(join(mailboxDirectory(this.homeDir), 'cancel.json'));
       const state = active && cancellation?.migrationId === manifest.status.migrationId ? 'cancelling'
@@ -81,12 +80,14 @@ class FileMailboxMigrationService implements MailboxMigrationService {
       return { ...manifest.status, state, canCancel: active && state === 'running' && manifest.cutoverStarted !== true };
     }
     if (authority !== undefined) {
-      assertMailboxStartupReadySync(this.homeDir);
+      readMailboxStatusSync(this.homeDir);
       return { ...initialStatus(this.homeDir, await inspectSources(this.homeDir)), authority: 'sqlite', phase: 'complete', state: 'complete',
         migrationId: authority.migrationId, databasePath: join(mailboxDirectory(this.homeDir), authority.database), canRollback: false,
         warning: { code: 'mailbox.checkpoint_warning', message: 'Historical mailbox upgrade progress is missing; repair it before rollback.' } };
     }
-    return initialStatus(this.homeDir, await inspectSources(this.homeDir));
+    const sources = await inspectSources(this.homeDir);
+    if (!sources.some((source) => source.exists)) readMailboxStatusSync(this.homeDir);
+    return initialStatus(this.homeDir, sources);
   }
 
   migrate(options: MailboxMigrationOptions = {}): Promise<MailboxMigrationStatus> {
@@ -207,7 +208,7 @@ class FileMailboxMigrationService implements MailboxMigrationService {
       }
       await saveJson(markerPath, { ...record, completed: true } satisfies RecoveryCleanupMarker);
       return { ...verified, completed: true };
-    } finally { await closeAll([...locks.reverse().map((held) => () => releaseSourceLock(held)), () => maintenance.close(), () => lease.release()]); }
+    } finally { await closeAll([...locks.toReversed().map((held) => () => releaseSourceLock(held)), () => maintenance.close(), () => lease.release()]); }
   }
 
   rollback(options: MailboxMigrationOptions = {}): Promise<MailboxMigrationStatus> {
@@ -274,7 +275,7 @@ class FileMailboxMigrationService implements MailboxMigrationService {
     } catch (error) {
       if (manifest?.rollbackAuthority !== undefined) await saveJson(migrationPath(this.homeDir), { ...manifest, status: { ...manifest.status, state: 'failed', failure: { code: 'mailbox.rollback_failed', message: error instanceof Error ? error.message : String(error) } } });
       throw error;
-    } finally { await closeAll([() => db?.close(), ...locks.reverse().map((held) => () => releaseSourceLock(held)), () => maintenance.close(), () => lease.release()]); }
+    } finally { await closeAll([() => db?.close(), ...locks.toReversed().map((held) => () => releaseSourceLock(held)), () => maintenance.close(), () => lease.release()]); }
   }
 
   async close(): Promise<void> {
@@ -497,7 +498,7 @@ class FileMailboxMigrationService implements MailboxMigrationService {
       await update(status);
       return status;
     } finally {
-      await closeAll([() => db?.close(), ...locks.reverse().map((held) => () => releaseSourceLock(held)), () => maintenance.close(), () => lease.release()]);
+      await closeAll([() => db?.close(), ...locks.toReversed().map((held) => () => releaseSourceLock(held)), () => maintenance.close(), () => lease.release()]);
     }
   }
 

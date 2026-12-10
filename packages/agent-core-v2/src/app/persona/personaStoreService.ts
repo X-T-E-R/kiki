@@ -312,16 +312,15 @@ export class PersonaStore extends Disposable implements IPersonaStore {
     } catch (error) {
       let cleanupError: unknown;
       if (before?.size === 0) cleanupError = await this.cleanupImportedMemory(id);
+      let failure = 'Persona memory cleanup failed';
       try {
         if (mutated && before !== undefined) await this.restoreOrThrow(id, before, error);
       } catch (rollbackError) {
-        if (cleanupError !== undefined) {
-          throw new Error('Persona rollback and memory cleanup both failed; persona directory may be inconsistent.', { cause: error });
-        }
-        throw rollbackError;
+        if (cleanupError === undefined) throw rollbackError;
+        failure = 'Persona rollback and memory cleanup both failed';
       }
       if (cleanupError !== undefined) {
-        throw new Error('Persona memory cleanup failed; persona directory may be inconsistent.', { cause: error });
+        throw new Error(`${failure}; persona directory may be inconsistent.`, { cause: error });
       }
       throw error;
     }
@@ -518,14 +517,15 @@ export class PersonaStore extends Disposable implements IPersonaStore {
   private async restoreOrThrow(id: string, files: ReadonlyMap<string, Uint8Array>, original: unknown): Promise<void> {
     try {
       await this.restoreFiles(id, files);
+      return;
     } catch (rollbackError) {
       this.log.error('persona rollback failed; persona directory may be inconsistent', {
         id,
         originalError: original,
         rollbackError,
       });
-      throw new Error('Persona rollback also failed; persona directory may be inconsistent.', { cause: original });
     }
+    throw new Error('Persona rollback also failed; persona directory may be inconsistent.', { cause: original });
   }
 
   private async writeAvatarUnlocked(id: string, input: PersonaAvatarInput): Promise<void> {
@@ -557,10 +557,6 @@ export class PersonaStore extends Disposable implements IPersonaStore {
       if (name === undefined || name === 'assets/avatar.png' || name === 'assets/avatar.jpg' || name === 'assets/avatar.webp') continue;
       await this.storage.write(this.scope(id), name, asset.data, { atomic: true });
     }
-  }
-
-  private async writeAssets(id: string, assets: readonly PersonaCardAsset[]): Promise<void> {
-    await this.withLock(id, () => this.writeAssetsUnlocked(id, assets));
   }
 
   private async readAssets(id: string): Promise<readonly PersonaCardAsset[]> {

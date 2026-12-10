@@ -24,6 +24,7 @@ import {
   REPLAY_CHECKPOINT_PRIMARY_KEY,
   REPLAY_CHECKPOINT_SUBSCOPE,
   rehydrateColdReplayCheckpoint,
+  slimColdReplayCheckpoint,
 } from '#/session/replayCheckpointArchive';
 import { REPLAY_ABI_VERSION } from '#/state/eventDispatcherService';
 import { encodeReplayCheckpointGraph } from '#/state/replayCheckpointCodec';
@@ -154,6 +155,18 @@ afterEach(async () => {
 });
 
 describe('ColdCompactionService automated checkpoint slimming and retired-root quarantine', () => {
+  it('distinguishes an unreadable primary from an absent checkpoint', async () => {
+    const agentDir = await makeTempDir('kiki-cc-unreadable-');
+    const slim = () => slimColdReplayCheckpoint(agentDir, new Set(['turn.state']), REPLAY_ABI_VERSION);
+    await expect(slim()).resolves.toMatchObject({ status: 'skipped', reason: 'primary_checkpoint_missing' });
+    const primary = join(agentDir, REPLAY_CHECKPOINT_SUBSCOPE, REPLAY_CHECKPOINT_PRIMARY_KEY);
+    await mkdir(primary, { recursive: true });
+    await expect(slim()).rejects.toMatchObject({ code: 'EISDIR' });
+    await rm(primary, { recursive: true });
+    await writeAgentWithCheckpoint(agentDir, Date.now());
+    await expect(slim()).resolves.toMatchObject({ status: 'slimmed' });
+  });
+
   it('auto-slims leaf subagent checkpoints once they reach min age even after wire compaction already ran earlier, and rehydrates byte-identically', async () => {
     const homeDir = await makeTempDir('kiki-cc-age-');
     const storage = new FileStorageService(homeDir);

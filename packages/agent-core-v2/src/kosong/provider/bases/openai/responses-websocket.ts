@@ -107,6 +107,7 @@ const CODEX_DYNAMIC_CLIENT_METADATA_FIELDS = [
 ] as const;
 const READY_STATE_OPEN = 1;
 const RESPONSE_CREATE = 'response.create';
+type ResponseCreateFrame = RawObject & { type: typeof RESPONSE_CREATE };
 const TERMINAL_WRITE_MARGIN_SECONDS = 15;
 const UNSUPPORTED_CONTROLS = [
   'background',
@@ -671,8 +672,8 @@ function prepareCanonical(
   };
 }
 
-function buildResponseCreate(params: Readonly<Record<string, unknown>>, input?: readonly unknown[]): RawObject {
-  const body: RawObject = { type: RESPONSE_CREATE, ...params };
+function buildResponseCreate(params: Readonly<Record<string, unknown>>, input?: readonly unknown[]): ResponseCreateFrame {
+  const body: ResponseCreateFrame = { type: RESPONSE_CREATE, ...params };
   if (input !== undefined) body['input'] = input;
   return body;
 }
@@ -680,14 +681,6 @@ function buildResponseCreate(params: Readonly<Record<string, unknown>>, input?: 
 function jsonBytes(value: unknown): number | undefined {
   const serialized = exactJson(value);
   return serialized === undefined ? undefined : new TextEncoder().encode(serialized).byteLength;
-}
-
-function frameBytes(body: RawObject): number {
-  const bytes = jsonBytes(body);
-  if (bytes === undefined) {
-    throw new ResponsesWebSocketError('Responses WebSocket request is not JSON serializable.', 'invalid_request');
-  }
-  return bytes;
 }
 
 function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
@@ -1078,7 +1071,7 @@ export class ResponsesWebSocketTransport {
         : buildResponseCreate(params, Array.isArray(params['input']) ? params['input'] : undefined);
       if (useDelta) body['previous_response_id'] = this._baseline!.responseId;
 
-      this._assertFrameWithinLimit(body);
+      const frame = this._serializeFrame(body);
       const activeConnection = connection;
       const onAbort = (): void => {
         this._closeCurrent(activeConnection.socket);
@@ -1091,7 +1084,7 @@ export class ResponsesWebSocketTransport {
       }
 
       sendAttempted = true;
-      activeConnection.socket.send(body as never);
+      activeConnection.socket.sendRaw(frame);
       const primed = await this._primeResponse(activeConnection, params, useDelta, options.signal);
       let finalized = false;
       let started = false;
@@ -1255,12 +1248,14 @@ export class ResponsesWebSocketTransport {
     }
   }
 
-  private _assertFrameWithinLimit(body: RawObject): void {
+  private _serializeFrame(body: ResponseCreateFrame): string {
     const capabilities = this._capabilities;
     if (capabilities === undefined) {
       throw new ResponsesWebSocketError('Responses WebSocket capabilities are unavailable.', 'responses_ws_capabilities_unsupported', { safeHttpFallback: true });
     }
-    const bytes = frameBytes(body);
+    const frame = exactJson(body);
+    if (frame === undefined) throw new ResponsesWebSocketError('Responses WebSocket request is not JSON serializable.', 'invalid_request');
+    const bytes = Buffer.byteLength(frame);
     this._lastFrameBytes = bytes;
     this._lastMaxFrameBytes = capabilities.max_frame_bytes;
     if (bytes > capabilities.max_frame_bytes) {
@@ -1270,6 +1265,7 @@ export class ResponsesWebSocketTransport {
         { safeHttpFallback: true, execution: 'not_executed' },
       );
     }
+    return frame;
   }
 
   private _connectionAgeMs(): number | null {
@@ -1602,8 +1598,7 @@ export class ResponsesWebSocketTransport {
             fullParams,
             Array.isArray(fullParams['input']) ? fullParams['input'] : undefined,
           );
-          this._assertFrameWithinLimit(fullBody);
-          connection.socket.send(fullBody as never);
+          connection.socket.sendRaw(this._serializeFrame(fullBody));
           continue;
         }
         throw error;
@@ -1772,8 +1767,7 @@ export class ResponsesWebSocketTransport {
               fullParams,
               Array.isArray(fullParams['input']) ? fullParams['input'] : undefined,
             );
-            this._assertFrameWithinLimit(fullBody);
-            connection.socket.send(fullBody as never);
+            connection.socket.sendRaw(this._serializeFrame(fullBody));
             continue;
           }
           if (error.safeHttpFallback) {

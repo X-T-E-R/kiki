@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { PassThrough, Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { join } from 'pathe';
-import { describe, expect, it, vi } from 'vitest';
+import { assert, describe, expect, it, vi } from 'vitest';
 
 import { SyncDescriptor } from '#/_base/di/descriptors';
 import { TestInstantiationService } from '#/_base/di/test';
@@ -2206,6 +2206,7 @@ describe('Remote SSH Ego Lite (Topology 1)', () => {
   });
 
   it('builds cross-OS file:// URLs with proper URI encoding regardless of local host OS', () => {
+    expect(egoFileUrl('/remote/scripts/run.mjs', 'win32')).toBe('file:///remote/scripts/run.mjs');
     expect(egoFileUrl('/Users/alice/my scripts/a#1.mjs', 'darwin')).toBe('file:///Users/alice/my%20scripts/a%231.mjs');
     expect(egoFileUrl('C:\\Users\\alice\\dir#2\\run.mjs', 'win32')).toBe('file:///C:/Users/alice/dir%232/run.mjs');
     expect(egoFileUrl('C:/Users/alice/.kiki/tmp/remote-ego/r1/scripts/x.mjs', 'win32')).toBe('file:///C:/Users/alice/.kiki/tmp/remote-ego/r1/scripts/x.mjs');
@@ -2339,6 +2340,7 @@ describe('Remote SSH Ego Lite (Topology 1)', () => {
       const leftoverRemote = [...fakeMac.remoteFiles.keys()].filter((p) => p.includes('.kiki/tmp/remote-ego'));
       expect(leftoverRemote).toEqual([]);
 
+      assert.isDefined(control.releaseAgent);
       await control.releaseAgent(ctx.caller, ctx.sessionDir);
       const afterCleanup = Buffer.from(localFiles.get(join(ctx.sessionDir!, 'browser-ego-spaces.json'))!).toString('utf8');
       expect(JSON.parse(afterCleanup)['sub-1']).toBeUndefined();

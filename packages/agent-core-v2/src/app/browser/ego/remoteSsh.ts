@@ -1,3 +1,4 @@
+import { pathToFileURL } from 'node:url';
 import { basename, join } from 'pathe';
 
 import { abortable } from '#/_base/utils/abort';
@@ -26,31 +27,11 @@ export function isCrossOsAbsolutePath(value: string): boolean {
   return value.startsWith('/') || value.startsWith('\\\\') || /^[A-Za-z]:[\\/]/.test(value);
 }
 
-function encodeUrlSegments(path: string): string {
-  return path.split('/').map((segment) => encodeURIComponent(segment)).join('/');
-}
-
 export function egoFileUrl(file: string, platform: NodeJS.Platform = process.platform): string {
-  const isWindowsPath = platform === 'win32' || /^[A-Za-z]:[\\/]/.test(file) || file.startsWith('\\\\');
-  if (isWindowsPath) {
-    const normalized = file.replaceAll('\\', '/');
-    if (normalized.startsWith('//')) {
-      const withoutPrefix = normalized.slice(2);
-      const slash = withoutPrefix.indexOf('/');
-      const host = slash === -1 ? withoutPrefix : withoutPrefix.slice(0, slash);
-      const rest = slash === -1 ? '' : withoutPrefix.slice(slash + 1);
-      return `file://${host}/${encodeUrlSegments(rest)}`;
-    }
-    if (/^[A-Za-z]:\//.test(normalized)) {
-      const drive = normalized.slice(0, 2);
-      const rest = normalized.slice(3);
-      return `file:///${drive}/${encodeUrlSegments(rest)}`;
-    }
-    const trimmed = normalized.replace(/^\/+/, '');
-    return `file:///${encodeUrlSegments(trimmed)}`;
-  }
-  const trimmed = file.replace(/^\/+/, '');
-  return `file:///${encodeUrlSegments(trimmed)}`;
+  const windows = /^[A-Za-z]:[\\/]/.test(file) || file.startsWith('\\\\') || (platform === 'win32' && file.startsWith('//'));
+  if (windows) return pathToFileURL(file, { windows }).href;
+  const path = platform === 'win32' ? file.replaceAll('\\', '/') : file;
+  return pathToFileURL(path.startsWith('/') ? path : '/' + path, { windows }).href;
 }
 
 export function remoteEgoJoin(...parts: readonly string[]): string {

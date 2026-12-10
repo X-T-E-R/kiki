@@ -294,6 +294,25 @@ describe('ResponsesWebSocketTransport', () => {
     expect(stderr).toBe('');
   }, 15_000);
 
+  it.each([0, 1])('checks the UTF-8 frame size against the advertised limit (%i bytes over)', async (excess) => {
+    const input = [{ type: 'message', role: 'user', content: '星'.repeat(512) }];
+    const params = { model: 'gpt-test', input };
+    const bytes = Buffer.byteLength(JSON.stringify({ type: 'response.create', ...params }));
+    const gateway = await createGateway((_body, socket) => sendCompleted(socket, 'resp_limit', 'done'),
+      v2Capabilities({ max_frame_bytes: bytes - excess }));
+    const transport = new ResponsesWebSocketTransport();
+    try {
+      const stream = transport.create(client(gateway.baseUrl), params, { canonical: canonical(input) });
+      if (excess === 0) {
+        await collect(await stream);
+        expect(Buffer.byteLength(gateway.frames[0]!.wire)).toBe(bytes);
+      } else {
+        await expect(stream).rejects.toMatchObject({ code: 'responses_websocket_frame_too_large' });
+        expect(gateway.frames).toHaveLength(0);
+      }
+    } finally { transport.dispose(); }
+  });
+
   it('waits for capabilities, sends only response.create, and preserves native unknown output items', async () => {
     const signedInput = {
       content: [{ signature: 'opaque-input-signature', text: 'hello', type: 'input_text' }],

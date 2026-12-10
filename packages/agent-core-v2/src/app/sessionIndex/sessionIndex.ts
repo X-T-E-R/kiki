@@ -14,6 +14,11 @@ import type { UsageFactTotals } from '#/agent/usage/usageFact';
 import type { SessionExecutionPhase, SessionInterruptedWork } from '#/session/sessionMetadata/sessionMetadata';
 
 export {
+  CHILD_SESSION_KIND,
+  CHILD_SESSION_KIND_KEY,
+  CREATED_BY_AGENT_ID_KEY,
+  CREATED_BY_SESSION_ID_KEY,
+  PARENT_SESSION_ID_KEY,
   RESERVED_SESSION_GROUP_KEYS,
   SESSION_GROUP_DETACHED_KEY,
   SESSION_GROUP_GENERATION_KEY,
@@ -21,15 +26,6 @@ export {
   SESSION_GROUP_ORIGIN_KEY,
   type SessionGroupOrigin,
 } from './sessionGroup';
-
-export const PARENT_SESSION_ID_KEY = 'parent_session_id';
-
-export const CHILD_SESSION_KIND_KEY = 'child_session_kind';
-
-export const CHILD_SESSION_KIND = 'child';
-
-export const CREATED_BY_SESSION_ID_KEY = 'created_by_session_id';
-export const CREATED_BY_AGENT_ID_KEY = 'created_by_agent_id';
 
 export interface SessionUsageSummary {
   readonly total: TokenUsage;

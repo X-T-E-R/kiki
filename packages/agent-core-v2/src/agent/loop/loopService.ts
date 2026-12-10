@@ -2035,16 +2035,18 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
       const uuids = new Map(pending.flatMap(tool => tool.callUuid === undefined ? [] : [[tool.call.id, tool.callUuid] as const]));
       for (const tool of pending) {
         const { call } = tool;
-        const parsed = parseToolCallArguments(call.arguments);
-        if (tool.wait === undefined && isTruncatingProviderFinishReason(response.providerFinishReason) && (parsed.parseFailed || parsed.repaired === true)) {
-          batches.push({ kind: 'withhold', call, args: parsed.data,
-            output: parsed.truncation === undefined ? UNEXECUTED_TOOL_CALL_OUTPUT
-              : formatToolArgsTruncationRejection(call.name, call.arguments, parsed.truncation, true) });
-        } else {
-          const last = batches.at(-1);
-          if (last?.kind === 'execute') last.tools.push(tool);
-          else batches.push({ kind: 'execute', tools: [tool] });
+        if (tool.wait === undefined && isTruncatingProviderFinishReason(response.providerFinishReason)) {
+          const parsed = parseToolCallArguments(call.arguments);
+          if (parsed.parseFailed || parsed.repaired === true) {
+            batches.push({ kind: 'withhold', call, args: parsed.data,
+              output: parsed.truncation === undefined ? UNEXECUTED_TOOL_CALL_OUTPUT
+                : formatToolArgsTruncationRejection(call.name, call.arguments, parsed.truncation, true) });
+            continue;
+          }
         }
+        const last = batches.at(-1);
+        if (last?.kind === 'execute') last.tools.push(tool);
+        else batches.push({ kind: 'execute', tools: [tool] });
       }
       let processed = 0;
       for (const batch of batches) {

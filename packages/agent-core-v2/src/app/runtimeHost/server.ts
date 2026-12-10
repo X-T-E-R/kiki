@@ -526,12 +526,7 @@ export function createRuntimeServer(
       const created = createServer(onConnection);
       const controller = new AbortController();
       const commitToken = randomUUID();
-      let resolveFlight!: () => void;
-      let rejectFlight!: (error: unknown) => void;
-      const flight = new Promise<void>((resolve, reject) => {
-        resolveFlight = resolve;
-        rejectFlight = reject;
-      });
+      const { promise: flight, resolve: resolveFlight, reject: rejectFlight } = Promise.withResolvers<void>();
       const current: ListenGeneration = {
         server: created,
         controller,

@@ -192,15 +192,9 @@ describe('PersonaStore', () => {
     await store.put(definition);
     faulty.failNextPersonaWrite = true;
     faulty.failRollbackOnPrimary = true;
-    let error: Error | undefined;
-    try {
-      await store.put({ ...definition, name: '更新' });
-    } catch (value) {
-      if (value instanceof Error) error = value;
-    }
-    expect(error).toBeDefined();
-    expect(error!.message).toContain('rollback also failed');
-    expect(error!.cause).toBeInstanceOf(Error);
+    const update = store.put({ ...definition, name: '更新' });
+    await expect(update).rejects.toThrow('rollback also failed');
+    await expect(update).rejects.toHaveProperty('cause', new Error('primary write failed'));
   });
 
   it('cleans partially imported memory and reports cleanup failure', async () => {
@@ -211,14 +205,9 @@ describe('PersonaStore', () => {
     const card = JSON.stringify({ spec: 'chara_card_v3', spec_version: '3.0', data: {
       name: 'Cleanup Bot', description: 'Memory', character_book: { entries: [{ comment: 'fact', content: 'value', constant: true }] },
     } });
-    let error: Error | undefined;
-    try {
-      await store.importCard({ data: card, format: 'json' }, { id: 'cleanup-bot' });
-    } catch (value) {
-      if (value instanceof Error) error = value;
-    }
-    expect(error?.message).toContain('memory cleanup failed');
-    expect(error?.cause).toBeInstanceOf(Error);
+    const imported = store.importCard({ data: card, format: 'json' }, { id: 'cleanup-bot' });
+    await expect(imported).rejects.toThrow('memory cleanup failed');
+    await expect(imported).rejects.toHaveProperty('cause', expect.any(Error));
     expect(logErrors).toEqual(expect.arrayContaining([expect.objectContaining({ message: expect.stringContaining('memory cleanup failed') })]));
   });
 

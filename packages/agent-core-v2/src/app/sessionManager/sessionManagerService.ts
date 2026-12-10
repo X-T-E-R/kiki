@@ -368,7 +368,7 @@ export class SessionManager implements ISessionManager {
       const minimum = overCapacity || overHeap ? config.minIdleMs : config.idleTtlMs;
       if (options?.ignoreIdleTtl !== true && now - idleSince < minimum) {
         const allowYoungOverCapacity =
-          (overCapacity || overHeap) && !this.hasAgedIdleCandidate(sessionId, config.minIdleMs, now);
+          (overCapacity || (overHeap && this.isUnderHostMemoryPressure(config))) && !this.hasAgedIdleCandidate(sessionId, config.minIdleMs, now);
         if (!allowYoungOverCapacity) return this.skipEviction('idle_ttl');
       }
       const generation = entry.generation;
@@ -1086,10 +1086,8 @@ export class SessionManager implements ISessionManager {
 
   private isOverResidentHeap(config: Required<SessionResidencyConfig>): boolean {
     if (config.maxResidentHeapBytes <= 0) return false;
-    const usage = process.memoryUsage();
-    const external = typeof usage.external === 'number' && Number.isFinite(usage.external) ? usage.external : 0;
-    const rss = typeof usage.rss === 'number' && Number.isFinite(usage.rss) ? usage.rss : 0;
-    return Math.max(usage.heapUsed, usage.heapTotal, usage.heapUsed + external, rss) >= config.maxResidentHeapBytes;
+    const { heapUsed, external } = process.memoryUsage();
+    return heapUsed + external >= config.maxResidentHeapBytes;
   }
 
   private isUnderHostMemoryPressure(config: Required<SessionResidencyConfig>): boolean {
@@ -1130,7 +1128,7 @@ export class SessionManager implements ISessionManager {
       await this.residencyReclaim;
       if (this.disposed) return;
       const latest = this.residencyConfig();
-      if (this.sessions.size < latest.maxLiveSessions && !this.isUnderMemoryPressure(latest)) return;
+      if (this.sessions.size < latest.maxLiveSessions) return;
     }
     this.startResidencyReclaim(openingSessionId, true);
     await this.residencyReclaim;
@@ -1144,22 +1142,27 @@ export class SessionManager implements ISessionManager {
 
   private async reclaimIdleResidency(openingSessionId?: string, forAdmission = openingSessionId !== undefined): Promise<void> {
     const config = this.residencyConfig();
+    const targetSize = config.maxLiveSessions - (forAdmission ? 1 : 0);
     const skipped = new Set<string>();
-    while (!this.disposed) {
-      const overHeap = this.isUnderMemoryPressure(config);
-      const overCapacity = forAdmission
-        ? this.sessions.size >= config.maxLiveSessions
-        : this.sessions.size > config.maxLiveSessions;
-      if (!overHeap && !overCapacity) return;
+    for (let remaining = this.sessions.size; remaining > 0 && !this.disposed; remaining--) {
+      const hostPressure = this.isUnderHostMemoryPressure(config);
+      const overCapacity = this.sessions.size > targetSize;
+      if (!overCapacity && !hostPressure && !this.isOverResidentHeap(config)) return;
+      const forceYoung = overCapacity || hostPressure;
       const now = Date.now();
       const idleCandidates = [...this.residency.entries()]
         .filter(([id, entry]) => id !== openingSessionId && !skipped.has(id) && entry.pins === 0 &&
           entry.idleSince !== undefined && this.sessions.has(id) && !this.isEphemeral(id))
         .toSorted((left, right) => left[1].lastAccess - right[1].lastAccess);
-      const candidate = idleCandidates.find(([, entry]) => now - entry.idleSince! >= config.minIdleMs) ?? idleCandidates[0];
+      const candidate = idleCandidates.find(([, entry]) => now - entry.idleSince! >= config.minIdleMs) ??
+        (forceYoung ? idleCandidates[0] : undefined);
       if (candidate === undefined) return;
-      const unloaded = await this.evictIfIdle(candidate[0], { ignoreIdleTtl: true });
-      if (!unloaded) skipped.add(candidate[0]);
+      const unloaded = await this.evictIfIdle(candidate[0], { ignoreIdleTtl: forceYoung });
+      if (unloaded) {
+        if (!overCapacity || this.sessions.size <= targetSize) return;
+      } else {
+        skipped.add(candidate[0]);
+      }
     }
   }
 

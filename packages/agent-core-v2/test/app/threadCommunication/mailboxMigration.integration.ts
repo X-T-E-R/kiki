@@ -19,7 +19,7 @@ let home: string;
 const handles: Array<{ close(): Promise<void> }> = [];
 
 beforeEach(async () => { home = await createTestTempDir(); });
-afterEach(async () => { for (const handle of handles.splice(0).reverse()) await handle.close(); await rm(home, { recursive: true, force: true }); });
+afterEach(async () => { for (const handle of handles.splice(0).toReversed()) await handle.close(); await rm(home, { recursive: true, force: true }); });
 
 async function source(rows = 3): Promise<LegacyClusterFixture> {
   const db = await LegacyClusterFixture.open(join(home, 'store/thread-mailbox-v3'), 2);
@@ -736,27 +736,38 @@ describe('canonical mailbox SQLite migration', () => {
     expect(await readMailboxAuthority(home)).toMatchObject({ migrationId: second.migrationId });
   });
 
-  it('quarantines corrupt authority.json, migration.json, and mailbox SQLite files when no legacy directories exist', async () => {
+  it.each(['database', 'authority', 'schema'] as const)('preserves the selected mailbox after a %s read failure', async (part) => {
     const opened = await openRuntimeMailbox<Record<string, unknown>>(home, { hostId: 'example-owner', epoch: 1 });
+    const value = { kind: 'workspace_override', workspaceId: 'example', enabled: true, updatedAt: 1 };
+    await opened.partitionBatch('', [{ op: 'set', key: 'w/example/override', value }]);
     await opened.close();
-    const auth = (await readMailboxAuthority(home))!;
-    const dbPath = join(mailboxDirectory(home), auth.database);
+    const authority = (await readMailboxAuthority(home))!;
+    const damagedPath = part === 'authority' ? authorityPath(home) : join(mailboxDirectory(home), authority.database);
+    const original = await readFile(damagedPath);
+    const migration = createMailboxMigrationService(home);
+    handles.push(migration);
+    const files = (await readdir(mailboxDirectory(home))).toSorted();
+    expect(await migration.status()).toMatchObject({ state: 'complete', canRollback: false });
+    expect((await readdir(mailboxDirectory(home))).toSorted()).toEqual(files);
+    if (part === 'schema') {
+      const db = new DatabaseSync(damagedPath);
+      try { db.exec('PRAGMA user_version=2'); } finally { db.close(); }
+    } else {
+      await writeFile(damagedPath, 'unreadable mailbox');
+    }
+    const damaged = await readFile(damagedPath);
 
-    await writeFile(dbPath, Buffer.alloc(8192, 0x5a));
-    expect(() => assertMailboxStartupReadySync(home)).not.toThrow();
-    const dirEntriesAfterDb = await readdir(mailboxDirectory(home));
-    expect(dirEntriesAfterDb.some((name) => name.includes('.corrupt-'))).toBe(true);
+    expect(await migration.status()).toMatchObject({ state: 'failed' });
+    await expect(assertMailboxStartupReady(home)).rejects.toMatchObject({ code: 'mailbox.migration_required' });
+    await expect(openRuntimeMailbox(home, { hostId: 'example-owner', epoch: 2 })).rejects.toThrow();
+    expect(await readFile(damagedPath)).toEqual(damaged);
 
-    const reopened = await openRuntimeMailbox<Record<string, unknown>>(home, { hostId: 'example-owner', epoch: 2 });
-    await reopened.close();
-
-    await writeFile(authorityPath(home), '{broken-authority');
-    await writeFile(migrationPath(home), '{broken-migration');
-    await expect(assertMailboxStartupReady(home)).resolves.toBeUndefined();
-    const finalDb = await openRuntimeMailbox<Record<string, unknown>>(home, { hostId: 'example-owner', epoch: 3 });
-    handles.push(finalDb);
-    expect(await readMailboxAuthority(home)).toBeDefined();
-  });
+    await writeFile(damagedPath, original);
+    expect(await readMailboxAuthority(home)).toEqual(authority);
+    const recovered = await openRuntimeMailbox<Record<string, unknown>>(home, { hostId: 'example-owner', epoch: 2 });
+    handles.push(recovered);
+    expect(await recovered.prefix('w/example/')).toMatchObject([{ key: 'w/example/override', value }]);
+  }, 20_000);
 });
 
 function digest(value: unknown): string { return createHash('sha256').update(JSON.stringify(value)).digest('base64url'); }

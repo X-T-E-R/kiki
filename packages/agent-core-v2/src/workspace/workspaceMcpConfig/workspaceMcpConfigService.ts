@@ -36,6 +36,7 @@ export class WorkspaceMcpConfigService extends Disposable implements IWorkspaceM
   private pluginServers = new Map<string, McpServerConfig>();
   private changingPlugins: readonly string[] | null = [];
   private current: Readonly<Record<string, McpServerConfig>> = {};
+  private readonly pendingApply = new Set<string>();
   private readonly inheritedHomeDir: string | undefined;
   private readonly watchDebounce = this._register(new TimeoutTimer());
   private readonly changeEmitter = this._register(new AsyncEmitter<McpServersChangeEvent>());
@@ -68,7 +69,7 @@ export class WorkspaceMcpConfigService extends Disposable implements IWorkspaceM
       this.changingPlugins = event.affected ?? null;
       let reloaded = false;
       const subscription = this.plugins.onDidReload(() => { reloaded = true; });
-      event.waitUntil(this.publishIfChanged().catch((error: unknown) => {
+      event.waitUntil(this.mutate(() => this.publishIfChanged()).catch((error: unknown) => {
         event.reportFailure?.(error);
       }));
       void event.finished.then(async () => {
@@ -214,6 +215,12 @@ export class WorkspaceMcpConfigService extends Disposable implements IWorkspaceM
         includeProject: this.trust.isTrusted(),
         baseSelection: resolveSpaceMcpBaseSelection(this.bootstrap),
       });
+      for (const name of this.fileServers.keys()) {
+        if (!Object.hasOwn(fresh, name)) this.pendingApply.add(name);
+      }
+      for (const name of Object.keys(fresh)) {
+        if (!this.fileServers.has(name)) this.pendingApply.add(name);
+      }
       this.fileServers = new Map(Object.entries(fresh));
       await this.publishIfChanged();
     });
@@ -234,18 +241,22 @@ export class WorkspaceMcpConfigService extends Disposable implements IWorkspaceM
     const remove: string[] = [];
     for (const [name, config] of Object.entries(next)) {
       const previous = this.current[name];
-      if (previous === undefined || fingerprintConfig(previous) !== fingerprintConfig(config)) {
+      if (this.pendingApply.has(name) || previous === undefined || fingerprintConfig(previous) !== fingerprintConfig(config)) {
         upsert[name] = config;
       }
     }
-    for (const name of Object.keys(this.current)) {
+    for (const name of new Set([...Object.keys(this.current), ...this.pendingApply])) {
       if (!Object.hasOwn(next, name)) remove.push(name);
     }
     this.current = next;
     if (Object.keys(upsert).length === 0 && remove.length === 0) return;
     const failures: unknown[] = [];
     await this.changeEmitter.fireAsync({ upsert, remove, reportFailure: (error) => { failures.push(error); } }, NO_ABORT);
-    if (failures.length > 0) throw new AggregateError(failures, 'Workspace MCP application failed');
+    if (failures.length > 0) {
+      for (const name of [...remove, ...Object.keys(upsert)]) this.pendingApply.add(name);
+      throw new AggregateError(failures, 'Workspace MCP application failed');
+    }
+    this.pendingApply.clear();
   }
 }
 

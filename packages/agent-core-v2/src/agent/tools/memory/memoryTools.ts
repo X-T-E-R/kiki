@@ -45,7 +45,6 @@ const writeSchema = z.object({
     expected_revision: memoryCoveredBySchema.shape.expected_revision.describe('Revision of the retained active entry whose full content was checked.'),
   }).optional().describe('For consolidation archive only: the retained same-scope active entry and its latest revision. The store checks this dependency again when applying the retirement.'),
   applicability: z.enum(['portable', 'machine-local']).optional().describe('Set to machine-local for host-specific hardware/path notes that must not sync or surface on other machines; omit or set portable for cross-machine project guidance.'),
-  origin_host_id: z.string().min(1).max(128).optional().describe('Optional explicit host identifier for machine-local entries; automatically populated for the local host when omitted.'),
 }).strict();
 const searchSchema = z.object({
   raw: z.boolean().optional().describe('Return the original receipt with all metadata instead of the compact model view. May be combined with cursor.'),
@@ -181,10 +180,7 @@ export class MemoryWriteTool implements IMemoryWriteTool {
           if (selected.length !== 1) return lookupFailure(selected.length > 1 ? 'ambiguous_target' : found.length > 0 ? 'scope_mismatch' : 'not_found', found);
           scope = selected[0]!.scope;
         }
-        const resolvedOriginHostId =
-          input.applicability === 'machine-local'
-            ? input.origin_host_id ?? currentMemoryHostId(this.instantiation)
-            : input.origin_host_id;
+        const resolvedOriginHostId = input.applicability === 'machine-local' ? currentMemoryHostId(this.instantiation) : undefined;
         const result = await this.store.put({ action: input.action, scope, type: input.type, title: input.title, body: input.body, reason: input.reason,
           id: input.id, expectedRevision: input.expected_revision, operationId: toolCallId === undefined ? undefined : JSON.stringify([this.session.sessionId, turnId, toolCallId]), basis: input.basis, validity: input.validity, covered_by: input.covered_by, signal,
           applicability: input.applicability, origin_host_id: resolvedOriginHostId,

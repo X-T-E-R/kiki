@@ -120,6 +120,7 @@ interface StoredDispatch extends Omit<
   transcriptEnd?: number;
   transcriptTurnId?: number;
   transcriptCursorVersion?: 2;
+  completionMailPending?: true;
   legacyTranscriptStart?: number;
   legacyTranscriptEnd?: number;
   result?: string;
@@ -606,6 +607,18 @@ export class SessionExternalDelegationService
     this.document = await this.store.get<ExternalDelegationDocument>(this.scope, STORE_KEY);
     if (this.document !== undefined) {
       await this.migrateTranscriptBounds(this.document);
+      const pending = Object.values(this.document.dispatches).filter((dispatch) => dispatch.completionMailPending);
+      const replay = async () => {
+        for (const dispatch of pending) {
+          await this.deliverCompletionMail(dispatch).catch((error: unknown) => this.logTerminalizationFailure(dispatch.dispatchId, error));
+        }
+      };
+      if (pending.length > 0 && this.agents.get(MAIN_AGENT_ID) === undefined) {
+        const mainCreated = Event.filter(this.agents.onDidCreate, (handle) => handle.id === MAIN_AGENT_ID);
+        this._register(Event.once(mainCreated)(() => { void replay(); }));
+      } else {
+        await replay();
+      }
       await this.interruptActive('Process restarted');
     }
   }
@@ -1425,6 +1438,9 @@ export class SessionExternalDelegationService
       dispatch.transcriptTurnId = boundary.turnId;
       dispatch.legacyTranscriptEnd = boundary.legacyTranscriptEnd;
     }
+    if (dispatch.target === 'named' && this.agents.get(MAIN_AGENT_ID)?.accessor.get(IAgentProfileService).data().allowKikiSubagents === true) {
+      dispatch.completionMailPending = true;
+    }
     dispatch.status = status;
     dispatch.endedAt = Date.now();
     dispatch.result = result;
@@ -1446,19 +1462,7 @@ export class SessionExternalDelegationService
       await this.captureTranscriptEnd(doc, dispatch, terminalBoundary);
       await published;
       await this.persist();
-      const main = this.agents.get(MAIN_AGENT_ID);
-      if (dispatch.target === 'named' && dispatch.agentId !== undefined &&
-          main?.accessor.get(IAgentProfileService).data().allowKikiSubagents === true) {
-        await this.messaging.send({
-          sourceAgentId: dispatch.agentId,
-          sourceTaskName: dispatch.taskName ?? dispatch.agentId,
-          targetAgentId: MAIN_AGENT_ID,
-          targetTaskName: 'root',
-          content: `Kiki delegation ${dispatchId} ${status}.\n${sliceUtf16(dispatch.result ?? dispatch.error ?? '', 0, 8192)}\nUse kiki_result for the complete receipt.`,
-          idempotencyKey: `harness-completion:${dispatchId}`,
-          idleWake: 'parent',
-        });
-      }
+      if (dispatch.completionMailPending) await this.deliverCompletionMail(dispatch);
     })();
     this.terminalizations.set(dispatchId, terminalization);
     void terminalization.then(
@@ -1469,6 +1473,24 @@ export class SessionExternalDelegationService
       () => this.executionSettled.delete(dispatchId),
     );
     await published;
+  }
+
+  private async deliverCompletionMail(dispatch: StoredDispatch): Promise<void> {
+    const main = this.agents.get(MAIN_AGENT_ID);
+    if (main === undefined) return;
+    if (main.accessor.get(IAgentProfileService).data().allowKikiSubagents === true) {
+      await this.messaging.send({
+        sourceAgentId: dispatch.agentId,
+        sourceTaskName: dispatch.taskName ?? dispatch.agentId,
+        targetAgentId: MAIN_AGENT_ID,
+        targetTaskName: 'root',
+        content: `Kiki delegation ${dispatch.dispatchId} ${dispatch.status}.\n${sliceUtf16(dispatch.result ?? dispatch.error ?? '', 0, 8192)}\nUse kiki_result for the complete receipt.`,
+        idempotencyKey: `harness-completion:${dispatch.dispatchId}`,
+        idleWake: 'parent',
+      });
+    }
+    delete dispatch.completionMailPending;
+    await this.persist();
   }
 
   private async interruptActive(message: string): Promise<void> {

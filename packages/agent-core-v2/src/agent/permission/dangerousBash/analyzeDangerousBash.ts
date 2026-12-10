@@ -1,10 +1,9 @@
 import type { BashParseResult, BashSyntaxNode } from '#/app/bashParser/bashParser';
+import { literalText } from './literalText';
 
 export const DANGEROUS_BASH_PARSE_OPTIONS = { timeoutMs: 500, maxNodes: 10_000 } as const;
 
 const MAX_NESTED_SHELL_DEPTH = 4;
-
-const UNSAFE_OPERAND = /[$`*?[\]~]/;
 
 const SKIPPED_COMMAND_CHILDREN: ReadonlySet<string> = new Set([
   'variable_assignment',
@@ -278,35 +277,4 @@ function dropLaunchWrapperOperands(name: string, args: readonly string[]): strin
     rest = rest.slice(i);
   }
   return rest;
-}
-
-function literalText(node: BashSyntaxNode): string | undefined {
-  switch (node.type) {
-    case 'word': {
-      const raw = node.text;
-      if (UNSAFE_OPERAND.test(raw)) return undefined;
-      const unescaped = raw.replaceAll(/\\(.)/gs, '$1');
-      return UNSAFE_OPERAND.test(unescaped) ? undefined : unescaped;
-    }
-    case 'number':
-      return node.text;
-    case 'raw_string': {
-      if (node.text.length < 2) return undefined;
-      const value = node.text.slice(1, -1);
-      return UNSAFE_OPERAND.test(value) ? undefined : value;
-    }
-    case 'string': {
-      let value = '';
-      for (const child of node.children) {
-        if (child.type === 'string_content') {
-          value += child.text;
-        } else if (child.isNamed) {
-          return undefined;
-        }
-      }
-      return UNSAFE_OPERAND.test(value) ? undefined : value;
-    }
-    default:
-      return undefined;
-  }
 }

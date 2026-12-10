@@ -1,6 +1,6 @@
 import type { GoalSnapshot } from '#/agent/goal/types';
 import { Service } from "#/_base/di/service";
-import { renderPrompt } from "#/_base/utils/render-prompt";
+import { renderPrompt } from "@kiki/agent-profiles/renderPrompt";
 import { IAgentContextInjectorService } from '#/agent/contextInjector/contextInjector';
 import GOAL_ACTIVE_REMINDER from './goal-active-reminder.md?raw';
 import GOAL_BLOCKED_REMINDER from './goal-blocked-reminder.md?raw';

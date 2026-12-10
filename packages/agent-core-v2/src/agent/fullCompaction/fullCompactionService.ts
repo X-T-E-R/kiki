@@ -11,7 +11,7 @@ import { LifecycleScope } from '#/app/scopes';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { ILogService } from '#/_base/log/log';
 import { defineState } from '#/state/state';
-import { renderPrompt } from "#/_base/utils/render-prompt";
+import { renderPrompt } from "@kiki/agent-profiles/renderPrompt";
 import { buildCompactionSummaryText, buildContextCompactionShape, isRealUserInput } from '#/agent/contextMemory/compactionHandoff';
 import { trimToSettledContextMessages } from '#/agent/contextMemory/settledTrim';
 import { IAgentContextMemoryService, type ContextCompactionInput } from '#/agent/contextMemory/contextMemory';
@@ -1046,10 +1046,9 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     const baseInstruction = renderPrompt(compactionInstructionTemplate, { custom_instruction_block: '' }).trimEnd();
     const tokensBefore = this.requestTokens(history);
     const notes = this.todo.getNotes?.(this.scope.agentId) ?? {};
-    const [liveEntries, memoryReferences, linkedBoardCards] = await Promise.all([
+    const [liveEntries, memoryReferences] = await Promise.all([
       this.memorySnapshot.liveSessionEntries(),
       this.memorySnapshot.resolveReferences([notes.notes?.directives, notes.notes?.decided].filter(Boolean).join('\n')),
-      this.readLinkedBoardCards(),
     ]);
     await input.onSummarizing?.();
     const relayInput: RelayInput = {
@@ -1058,7 +1057,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
       sessionId: this.session.sessionId, epoch: this.states.get(contextWindowEpochKey),
       notes: notes.notes, meta: notes.meta, todos: this.currentTodos(),
       estimateText: (text) => this.tokenCounting.estimateText(text),
-      memoryEntries: liveEntries.map((entry) => memoryEntryReference(entry, undefined, this.memorySnapshot.workingSet)), memoryReferences, linkedBoardCards,
+      memoryEntries: liveEntries.map((entry) => memoryEntryReference(entry, undefined, this.memorySnapshot.workingSet)), memoryReferences,
     };
     const startedAt = Date.now();
     const maxAttempts = model.compactionMaxAttempts ?? MAX_COMPACTION_RETRY_ATTEMPTS;
@@ -1300,10 +1299,9 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
       if (requested === 'relay') attemptedStrategy = 'relay';
       const epoch = this.states.get(contextWindowEpochKey);
       const notes = this.todo.getNotes?.(this.scope.agentId) ?? {};
-      const [liveEntries, memoryReferences, linkedBoardCards] = await Promise.all([
+      const [liveEntries, memoryReferences] = await Promise.all([
         this.memorySnapshot.liveSessionEntries(),
         this.memorySnapshot.resolveReferences([notes.notes?.directives, notes.notes?.decided].filter(Boolean).join('\n')),
-        this.readLinkedBoardCards(),
       ]);
       signal.throwIfAborted();
       if (this._compacting !== active) throw compactionCancelledReason(active);
@@ -1314,7 +1312,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
         history: originalHistory, compactCount, agentId: this.scope.agentId,
         sessionId: this.session.sessionId, epoch,
         notes: notes.notes, meta: notes.meta, todos: this.currentTodos(),
-        estimateText: (text) => this.tokenCounting.estimateText(text), memoryEntries, memoryReferences, linkedBoardCards,
+        estimateText: (text) => this.tokenCounting.estimateText(text), memoryEntries, memoryReferences,
         instruction: customInstruction.length > 0 ? customInstruction : undefined,
       };
       let relaySummary: string | undefined;
@@ -1675,10 +1673,6 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
         data.source,
       ), { cause: error, details: toKimiErrorPayload(error).details });
     }
-  }
-
-  private async readLinkedBoardCards(): Promise<NonNullable<RelayInput['linkedBoardCards']>> {
-    return [];
   }
 
   private postProcessSummary(summary: string, input: RelayInput): string {

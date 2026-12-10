@@ -257,7 +257,7 @@ export class RoomService extends Disposable implements IRoomService {
       });
       if (item !== undefined) items.push(item);
     }
-    return items.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id));
+    return items.toSorted((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id));
   }
 
   async get(roomId: string): Promise<RoomDocument | undefined> {
@@ -692,7 +692,7 @@ export class RoomService extends Disposable implements IRoomService {
       await this.appendMessage(roomId, entry);
       await this.documents.set(roomScope(roomId), 'room.json', next);
       this.fire({ roomId, room: next, entry });
-      if (next.budgetUsed >= next.budget.botMessagesPerUserMessage) {
+      if (next.pauseReason !== 'manual' && next.budgetUsed >= next.budget.botMessagesPerUserMessage) {
         const paused: RoomDocument = { ...next, paused: true, pauseReason: 'budget' };
         await this.documents.set(roomScope(roomId), 'room.json', paused);
         await this.appendSystem(roomId, 'budget_exhausted', `Discussion paused after ${paused.budget.botMessagesPerUserMessage} bot messages.`, {

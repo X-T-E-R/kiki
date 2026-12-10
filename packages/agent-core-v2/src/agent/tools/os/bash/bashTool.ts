@@ -37,7 +37,7 @@ import {
 } from '#/tool/output-accumulator';
 import { registerAgentToolService } from '#/agent/toolRegistry/toolContribution';
 import { matchesBashRuleSubject } from '#/tool/bash-rule-match';
-import { renderPrompt } from '#/_base/utils/render-prompt';
+import { renderPrompt } from '@kiki/agent-profiles/renderPrompt';
 import { abortable, userCancellationReason } from '#/_base/utils/abort';
 import bashDescriptionTemplate from './bash.md?raw';
 import { ProcessTask } from './process-task';

@@ -11,11 +11,15 @@ export class MergedMcpConnectionView implements McpConnectionView {
   private readonly sourceHidden = new Set<string>();
   private readonly listeners = new Set<McpStatusListener>();
 
+  private overlayNames: ReadonlySet<string>;
+
   constructor(
     private readonly base: McpConnectionView,
     private readonly overlay: McpConnectionView,
-    private overlayNames: ReadonlySet<string>,
-  ) {}
+    overlayNames: ReadonlySet<string>,
+  ) {
+    this.overlayNames = new Set(overlayNames);
+  }
 
   get oauthService(): McpOAuthService | undefined {
     return this.overlay.oauthService ?? this.base.oauthService;
@@ -23,7 +27,8 @@ export class MergedMcpConnectionView implements McpConnectionView {
 
   list(): readonly McpServerEntry[] {
     const baseEntries = this.base.list().filter((entry) => !this.overlayNames.has(entry.name));
-    return [...baseEntries, ...this.overlay.list()].filter((entry) => !this.isHidden(entry.name));
+    const overlayEntries = this.overlay.list().filter((entry) => this.overlayNames.has(entry.name));
+    return [...baseEntries, ...overlayEntries].filter((entry) => !this.isHidden(entry.name));
   }
 
   get(name: string): McpServerEntry | undefined {
@@ -114,7 +119,18 @@ export class MergedMcpConnectionView implements McpConnectionView {
   }
 
   replaceOverlayNames(names: ReadonlySet<string>): void {
-    this.overlayNames = names;
+    const previous = this.overlayNames;
+    this.overlayNames = new Set(names);
+    for (const name of new Set([...previous, ...names])) {
+      if (previous.has(name) === names.has(name) || this.isHidden(name)) continue;
+      const current = this.owner(name).get(name);
+      if (current !== undefined) {
+        this.emit(current);
+      } else {
+        const old = (previous.has(name) ? this.overlay : this.base).get(name);
+        if (old !== undefined) this.emit({ ...old, status: 'removed', toolCount: 0 });
+      }
+    }
   }
 
   onStatusChange(listener: McpStatusListener): () => void {
@@ -125,7 +141,7 @@ export class MergedMcpConnectionView implements McpConnectionView {
       }
     });
     const unsubscribeOverlay = this.overlay.onStatusChange((entry) => {
-      if (!this.isHidden(entry.name)) listener(entry);
+      if (this.overlayNames.has(entry.name) && !this.isHidden(entry.name)) listener(entry);
     });
     return () => {
       this.listeners.delete(listener);

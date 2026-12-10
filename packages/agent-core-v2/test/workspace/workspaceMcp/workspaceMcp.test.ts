@@ -12,14 +12,13 @@ import type { OAuthClientInformationFull } from '@modelcontextprotocol/sdk/share
 import type { ServiceIdentifier } from '#/_base/di/instantiation';
 import { DisposableStore } from '#/_base/di/lifecycle';
 import { createServices } from '#/_base/di/test';
-import { AsyncEmitter, Emitter } from '#/_base/event';
+import { AsyncEmitter } from '#/_base/event';
 import { ILogService } from '#/_base/log/log';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { IMcpOAuthService } from '#/app/mcpConfig/oauthService';
 import { IPluginService, type PluginChangeEvent } from '#/app/plugin/plugin';
 import type { PluginReloadEvent } from '#/app/plugin/types';
 import { IPluginUsageService } from '#/app/pluginUsage/pluginUsage';
-import { ISessionManager } from '#/app/sessionManager/sessionManager';
 import { ITelemetryService, noopTelemetryService } from '#/app/telemetry/telemetry';
 import type { McpServerConfig } from '#/mcpCore/config-schema';
 import {
@@ -31,7 +30,7 @@ import {
 import { McpOAuthService, type McpOAuthEvent } from '#/mcpCore/oauth/service';
 import { HostProcessService } from '#/os/backends/node-local/hostProcessService';
 import { FakeRuntime } from '#/runtime/fakeRuntime';
-import { ISessionEphemeralMcpServers } from '#/session/mcp/ephemeralMcpServers';
+import { ISessionEphemeralMcpServers, ISessionPluginMcpServers, type SessionPluginMcpServers } from '#/session/mcp/ephemeralMcpServers';
 import { FilteredMcpConnectionView } from '#/session/mcp/filteredConnectionView';
 import { MergedMcpConnectionView } from '#/session/mcp/mergedConnectionView';
 import { ISessionMcpHandle } from '#/session/mcp/sessionMcpHandle';
@@ -58,6 +57,7 @@ import {
   hostProcessPathClass,
   ManualMcpOAuthScheduler,
   startInProcessHttpMcpServer,
+  startInProcessSseMcpServer,
   stdioFixture,
 } from '../../mcpCore/stubs';
 
@@ -78,7 +78,6 @@ describe('WorkspaceMcpService', () => {
   let tunablesFn: Mock<() => McpTunables>;
   let allowsCallFn: (name: string) => Promise<boolean>;
   let configChanges: AsyncEmitter<McpServersChangeEvent>;
-  let assemblyEvents: Emitter<SessionWillCreateEvent>;
   let oauthService: McpOAuthService;
   let oauthScheduler: ManualMcpOAuthScheduler;
   let manager: InstanceType<typeof McpConnectionManager> | undefined;
@@ -91,7 +90,6 @@ describe('WorkspaceMcpService', () => {
     tunablesFn = vi.fn(() => tunablesValue);
     allowsCallFn = async () => true;
     configChanges = disposables.add(new AsyncEmitter<McpServersChangeEvent>());
-    assemblyEvents = disposables.add(new Emitter<SessionWillCreateEvent>());
     oauthScheduler = new ManualMcpOAuthScheduler();
     oauthService = new McpOAuthService({
       store: createMemoryMcpOAuthStore(),
@@ -122,6 +120,7 @@ describe('WorkspaceMcpService', () => {
   function createService(options: {
     plugins?: Partial<IPluginService>;
     usage?: Partial<IPluginUsageService>;
+    isFileServer?: (name: string) => boolean;
   } = {}): IWorkspaceMcpService {
     const ix = createServices(disposables, {
       strict: true,
@@ -140,7 +139,7 @@ describe('WorkspaceMcpService', () => {
           ...options.usage,
         });
         reg.definePartialInstance(IWorkspaceContext, { cwd, workspaceId: 'test-workspace' });
-        reg.defineInstance(IWorkspaceMcpConfigService, mcpConfigStub());
+        reg.defineInstance(IWorkspaceMcpConfigService, { ...mcpConfigStub(), isFileServer: options.isFileServer });
         reg.definePartialInstance(IMcpOAuthService, oauthService);
         reg.defineInstance(ILogService, stubLog());
         reg.defineInstance(ITelemetryService, noopTelemetryService);
@@ -155,9 +154,6 @@ describe('WorkspaceMcpService', () => {
           _serviceBrand: undefined,
           inspect: () => runtime,
           acquire: () => ({ runtime, track: (resource) => resource, dispose: () => {} }),
-        });
-        reg.definePartialInstance(ISessionManager, {
-          onWillCreateSession: assemblyEvents.event,
         });
         registerAgentIdentityStub(reg);
         reg.define(IWorkspaceMcpService, WorkspaceMcpService);
@@ -696,9 +692,11 @@ describe('WorkspaceMcpService', () => {
       servers: Record<string, McpServerConfig>,
       sessionCwd: string,
       workspaceId = 'test-workspace',
+      pluginServers: SessionPluginMcpServers = { allNames: [], enabled: {} },
     ) {
       const seeds = new Map<unknown, unknown>([
         [ISessionEphemeralMcpServers, servers],
+        [ISessionPluginMcpServers, pluginServers],
         [
           ISessionContext,
           makeSessionContext({
@@ -734,7 +732,7 @@ describe('WorkspaceMcpService', () => {
       const servers = { eph: stdioServer() };
       const sessionOverlay = vi.spyOn(service, 'sessionOverlay');
       const { event, contributed, disposers } = willCreateEvent(servers, sessionCwd);
-      assemblyEvents.fire(event);
+      service.attachSession(event);
 
       expect(sessionOverlay).toHaveBeenCalledWith(servers, { stdioCwd: sessionCwd, sessionId: 's1' }, expect.any(FilteredMcpConnectionView));
       const overlay = sessionOverlay.mock.results[0]?.value as ISessionMcpOverlay;
@@ -758,7 +756,7 @@ describe('WorkspaceMcpService', () => {
 
       const sessionOverlay = vi.spyOn(service, 'sessionOverlay');
       const { event, contributed, disposers } = willCreateEvent({}, cwd);
-      assemblyEvents.fire(event);
+      service.attachSession(event);
 
       expect(sessionOverlay).toHaveBeenCalledWith({}, { stdioCwd: cwd, sessionId: 's1' }, expect.any(FilteredMcpConnectionView));
       const overlay = sessionOverlay.mock.results[0]?.value as ISessionMcpOverlay;
@@ -770,6 +768,49 @@ describe('WorkspaceMcpService', () => {
       expect(shutdown).toHaveBeenCalledTimes(1);
       await shutdown.mock.results[0]?.value;
     });
+
+    it('switches a live plugin overlay to its file owner and restores it after file removal', async () => {
+      const name = 'plugin-example:server';
+      const pluginEndpoint = await startInProcessSseMcpServer();
+      disposables.add({ dispose: pluginEndpoint.close });
+      const fileEndpoint = await startInProcessHttpMcpServer();
+      disposables.add({ dispose: fileEndpoint.close });
+      const servers = { [name]: { transport: 'sse', url: pluginEndpoint.url } } satisfies Record<string, McpServerConfig>;
+      let fileOwned = false;
+      const service = createService({
+        isFileServer: (key) => fileOwned && key === name,
+        plugins: { enabledMcpServers: async () => servers },
+      });
+      manager = service.connectionManager();
+      await service.ready;
+      const { event, contributed, disposers } = willCreateEvent({}, cwd, 'test-workspace', { allNames: [name], enabled: servers });
+      service.attachSession(event);
+      const handle = contributed.get(ISessionMcpHandle) as ISessionMcpHandle;
+      try {
+        await handle.ready;
+        const initial = handle.connectionManager.resolved(name)?.client;
+        expect(initial).toBeDefined();
+        const statuses: McpServerStatus[] = [];
+        disposers.push(handle.connectionManager.onStatusChange((entry) => { if (entry.name === name) statuses.push(entry.status); }));
+        fileOwned = true;
+        await configChanges.fireAsync({ upsert: { [name]: { transport: 'http', url: fileEndpoint.url } }, remove: [] }, new AbortController().signal);
+        const shared = manager.resolved(name)?.client;
+        expect(shared).toBeDefined();
+        expect(shared).not.toBe(initial);
+        expect(handle.connectionManager.resolved(name)?.client).toBe(shared);
+        expect(handle.connectionManager.list().filter((entry) => entry.name === name)).toHaveLength(1);
+        expect(statuses.at(-1)).toBe('connected');
+        expect(handle.connectionManager.getRemoteServerUrl(name)).toBe(fileEndpoint.url);
+        fileOwned = false;
+        await configChanges.fireAsync({ upsert: {}, remove: [name] }, new AbortController().signal);
+        expect(manager.get(name)?.status).toBe('removed');
+        const restored = handle.connectionManager.get(name);
+        expect(restored?.status, restored?.error).toBe('connected');
+        expect(handle.connectionManager.getRemoteServerUrl(name)).toBe(pluginEndpoint.url);
+      } finally {
+        for (const dispose of disposers) await dispose();
+      }
+    }, 20_000);
 
     it('ignores a late enabled plugin snapshot after a newer source-off refresh', async () => {
       const reloads = disposables.add(new AsyncEmitter<PluginReloadEvent>());
@@ -792,7 +833,7 @@ describe('WorkspaceMcpService', () => {
       manager = service.connectionManager();
       await service.ready;
       const { event, contributed, disposers } = willCreateEvent({}, cwd);
-      assemblyEvents.fire(event);
+      service.attachSession(event);
       const handle = contributed.get(ISessionMcpHandle) as ISessionMcpHandle;
       await handle.ready;
       try {
@@ -822,7 +863,7 @@ describe('WorkspaceMcpService', () => {
       await service.ready;
       const { event, disposers } = willCreateEvent({ caller: config }, cwd);
       const sessionOverlay = vi.spyOn(service, 'sessionOverlay');
-      assemblyEvents.fire(event);
+      service.attachSession(event);
       const overlay = sessionOverlay.mock.results[0]?.value as ISessionMcpOverlay;
       let finish!: () => void;
       const finished = new Promise<void>((resolve) => { finish = resolve; });
@@ -858,7 +899,7 @@ describe('WorkspaceMcpService', () => {
       await service.ready;
       const { event, disposers } = willCreateEvent({ caller: config }, cwd);
       const sessionOverlay = vi.spyOn(service, 'sessionOverlay');
-      assemblyEvents.fire(event);
+      service.attachSession(event);
       const overlay = sessionOverlay.mock.results[0]?.value as ISessionMcpOverlay;
       try {
         await overlay.handle.ready;
@@ -889,7 +930,7 @@ describe('WorkspaceMcpService', () => {
         cwd,
         'other-workspace',
       );
-      assemblyEvents.fire(event);
+      service.attachSession(event);
 
       expect(sessionOverlay).not.toHaveBeenCalled();
       expect(contributed.size).toBe(0);

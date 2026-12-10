@@ -443,11 +443,11 @@ describe('AgentToolApprovalService', () => {
       expect(recorded[0]?.result).toEqual({ decision: 'rejected' });
     });
 
-    it('always sends an explicit user-configured ask to the user in review mode', async () => {
+    it.each(['user-configured-ask', 'untrusted-tier-guard'])('sends %s to the user in review mode', async (origin) => {
       const review = useReviewer(() => 'allow');
       const broker = useBroker(async () => ({ decision: 'rejected' }));
       const svc = make();
-      await expect(svc.requestToolApproval(makeContext('Bash', { command: 'printf hello' }), ask(), 'user-configured-ask')).resolves.toMatchObject({
+      await expect(svc.requestToolApproval(makeContext('Bash', { command: 'printf hello' }), ask(), origin)).resolves.toMatchObject({
         veto: { output: expect.stringContaining('user rejected') },
       });
       expect(review).not.toHaveBeenCalled();

@@ -665,37 +665,31 @@ export class WorkspaceFsService implements IWorkspaceFsService {
       return response;
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), SUGGEST_TIMEOUT_MS);
-    timer.unref?.();
-    const combined = signal === undefined ? controller.signal : AbortSignal.any([signal, controller.signal]);
+    const timeout = AbortSignal.timeout(SUGGEST_TIMEOUT_MS);
+    const combined = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
+    let resolution: RgResolution | null = null;
     try {
-      let resolution: RgResolution | null = null;
+      resolution = await this.resolveRg();
+    } catch {
+      resolution = null;
+    }
+    signal?.throwIfAborted();
+    let response: FsSuggestResponse;
+    if (resolution !== null) {
       try {
-        resolution = await this.resolveRg();
-      } catch {
-        resolution = null;
-      }
-      signal?.throwIfAborted();
-      let response: FsSuggestResponse;
-      if (resolution !== null) {
-        try {
-          response = await this.suggestWithRg(query, cap, combined, resolution.path);
-        } catch (error) {
-          signal?.throwIfAborted();
-          if (combined.aborted) throw error;
-          this.telemetry.track2('fs_suggest_node_fallback', { reason: 'rg_error' });
-          response = await this.suggestWithNode(query, cap, combined);
-        }
-      } else {
-        this.telemetry.track2('fs_suggest_node_fallback', { reason: 'rg_missing' });
+        response = await this.suggestWithRg(query, cap, combined, resolution.path);
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (combined.aborted) throw error;
+        this.telemetry.track2('fs_suggest_node_fallback', { reason: 'rg_error' });
         response = await this.suggestWithNode(query, cap, combined);
       }
-      signal?.throwIfAborted();
-      return response;
-    } finally {
-      clearTimeout(timer);
+    } else {
+      this.telemetry.track2('fs_suggest_node_fallback', { reason: 'rg_missing' });
+      response = await this.suggestWithNode(query, cap, combined);
     }
+    signal?.throwIfAborted();
+    return response;
   }
 
   private async suggestWithRg(
@@ -842,10 +836,8 @@ export class WorkspaceFsService implements IWorkspaceFsService {
   async grep(req: FsGrepRequest, signal?: AbortSignal): Promise<FsGrepResponse> {
     signal?.throwIfAborted();
     const startedAt = Date.now();
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), GREP_TIMEOUT_MS);
-    timer.unref?.();
-    const combined = signal === undefined ? controller.signal : AbortSignal.any([signal, controller.signal]);
+    const timeout = AbortSignal.timeout(GREP_TIMEOUT_MS);
+    const combined = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
     try {
       const resolution = await this.resolveRg();
       signal?.throwIfAborted();
@@ -861,8 +853,6 @@ export class WorkspaceFsService implements IWorkspaceFsService {
     } catch (error) {
       signal?.throwIfAborted();
       throw error;
-    } finally {
-      clearTimeout(timer);
     }
   }
 

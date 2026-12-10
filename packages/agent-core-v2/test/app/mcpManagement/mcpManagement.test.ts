@@ -38,7 +38,9 @@ import { IHostEnvironment } from '#/os/interface/hostEnvironment';
 import { IHostFileSystem } from '#/os/interface/hostFileSystem';
 import { IHostProcessService } from '#/os/interface/hostProcess';
 import { InMemoryStorageService } from '#/persistence/backends/memory/inMemoryStorageService';
+import { JsonAtomicDocumentStore } from '#/persistence/backends/node-fs/atomicDocumentStore';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
+import { writeWorkspaceTrust } from '#/workspace/workspaceTrust/trustRecord';
 import { IFileSystemStorageService } from '#/persistence/interface/storage';
 import { FakeRuntime } from '#/runtime/fakeRuntime';
 import type { WorkspaceInstance } from '#/workspace/workspaceInstance/workspaceInstance';
@@ -78,7 +80,7 @@ describe('McpManagementService', () => {
   let configReady: Promise<void>;
   let identityReady: Promise<AgentIdentitySnapshot>;
   let identitySnapshot: AgentIdentitySnapshot;
-  let trusted: boolean;
+  let trustDocs: IAtomicDocumentStore;
   let getOrCreate: Mock<IWorkspaceInstanceManager['getOrCreate']>;
   let findContaining: Mock<IWorkspaceInstanceManager['findContaining']>;
   let management: IMcpManagementService;
@@ -96,7 +98,6 @@ describe('McpManagementService', () => {
     configReady = Promise.resolve();
     identitySnapshot = stubAgentIdentity({ slug: 'test-agent' }).current();
     identityReady = Promise.resolve(identitySnapshot);
-    trusted = true;
     getOrCreate = vi.fn<IWorkspaceInstanceManager['getOrCreate']>(async () =>
       ({ id: 'test-workspace' }) as unknown as WorkspaceInstance,
     );
@@ -133,9 +134,7 @@ describe('McpManagementService', () => {
           ready: Promise.resolve(),
         });
         reg.defineInstance(IHostProcessService, hostProcess);
-        reg.definePartialInstance(IAtomicDocumentStore, {
-          get: async <T>() => (trusted ? ({} as T) : undefined),
-        });
+        reg.define(IAtomicDocumentStore, JsonAtomicDocumentStore);
         reg.define(IMcpRegistryService, McpRegistryService);
         reg.defineInstance(IMcpOAuthService, oauth);
         reg.definePartialInstance(IConfigService, {
@@ -159,6 +158,7 @@ describe('McpManagementService', () => {
         reg.define(IMcpManagementService, McpManagementService);
       },
     });
+    trustDocs = ix.get(IAtomicDocumentStore);
     store = ix.get(IMcpConfigStore);
     management = ix.get(IMcpManagementService);
   });
@@ -460,6 +460,7 @@ describe('McpManagementService', () => {
     ])('rejects %s when a trusted project-layer entry is read-only', async (_operation, mutate) => {
       const project = mkdtempSync(join(tmpdir(), 'kimi-mcp-management-read-only-'));
       tempDirs.push(project);
+      await writeWorkspaceTrust(trustDocs, project, 1);
       await mkdir(join(project, '.kiki'), { recursive: true });
       await writeFile(
         join(project, '.kiki', 'mcp.json'),
@@ -667,6 +668,7 @@ describe('McpManagementService', () => {
     it('lists project-layer entries as read-only redacted views when a cwd is given', async () => {
       const project = mkdtempSync(join(tmpdir(), 'kimi-mcp-management-proj-'));
       tempDirs.push(project);
+      await writeWorkspaceTrust(trustDocs, project, 1);
       await mkdir(join(project, '.kiki'), { recursive: true });
       await writeFile(
         join(project, '.kiki', 'mcp.json'),
@@ -708,7 +710,6 @@ describe('McpManagementService', () => {
         'utf8',
       );
       await store.add(stdioServer('user', process.execPath));
-      trusted = false;
 
       const list = await management.listServers({ cwd: project });
 
@@ -893,7 +894,6 @@ describe('McpManagementService', () => {
         }),
         'utf8',
       );
-      trusted = false;
 
       await expect(management.testServer({ name: 'local', cwd: project })).rejects.toMatchObject({
         code: ErrorCodes.MCP_SERVER_NOT_FOUND,
@@ -1112,6 +1112,7 @@ describe('McpManagementService', () => {
     it('includes trusted project-layer entries when cwd is provided', async () => {
       const project = mkdtempSync(join(tmpdir(), 'kimi-mcp-management-inspect-project-'));
       tempDirs.push(project);
+      await writeWorkspaceTrust(trustDocs, project, 1);
       await mkdir(join(project, '.kiki'), { recursive: true });
       await writeFile(
         join(project, '.kiki', 'mcp.json'),
@@ -1284,6 +1285,7 @@ describe('McpManagementService', () => {
     it('resolves a project-layer-only name when cwd is provided', async () => {
       const project = mkdtempSync(join(tmpdir(), 'kimi-mcp-management-resolve-project-'));
       tempDirs.push(project);
+      await writeWorkspaceTrust(trustDocs, project, 1);
       await mkdir(join(project, '.kiki'), { recursive: true });
       await writeFile(
         join(project, '.kiki', 'mcp.json'),
@@ -1363,6 +1365,7 @@ describe('McpManagementService', () => {
     it('begins authorization against the project-layer URL when cwd is provided', async () => {
       const project = mkdtempSync(join(tmpdir(), 'kimi-mcp-management-begin-project-'));
       tempDirs.push(project);
+      await writeWorkspaceTrust(trustDocs, project, 1);
       await mkdir(join(project, '.kiki'), { recursive: true });
       await writeFile(
         join(project, '.kiki', 'mcp.json'),
@@ -1398,6 +1401,7 @@ describe('McpManagementService', () => {
     it('resets credentials for the project-layer URL when cwd is provided', async () => {
       const project = mkdtempSync(join(tmpdir(), 'kimi-mcp-management-reset-project-'));
       tempDirs.push(project);
+      await writeWorkspaceTrust(trustDocs, project, 1);
       await mkdir(join(project, '.kiki'), { recursive: true });
       await writeFile(
         join(project, '.kiki', 'mcp.json'),

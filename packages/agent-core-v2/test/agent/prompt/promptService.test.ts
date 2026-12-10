@@ -4596,7 +4596,7 @@ describe('AgentPromptService', () => {
     const boundaryGate = deferred<void>();
     vi.spyOn(loop, 'atStepBoundary').mockImplementationOnce(async (fn) => {
       await boundaryGate.promise;
-      return fn();
+      return fn(undefined);
     });
 
     const first = await prompt.enqueue({ id: 'wait-1', userMessageId: 'msg-w1', message: message('keep me') });
@@ -4671,7 +4671,7 @@ describe('AgentPromptService', () => {
     const boundaryGate = deferred<void>();
     vi.spyOn(loop, 'atStepBoundary').mockImplementation(async (fn) => {
       await boundaryGate.promise;
-      return fn();
+      return fn(undefined);
     });
 
     const p1 = await prompt.enqueue({ id: 'acc-1', userMessageId: 'msg-acc-1', message: message('passive first') });
@@ -4817,7 +4817,7 @@ describe('AgentPromptService', () => {
 
   it('quarantines only the unknown external_retry prompt while allowing unrelated fresh prompts to run and rejecting non-explicit retries', async () => {
     const { prompt, setExecutor, externalSteer, externalRun, externalTurns, executionControl, eventBus } = harness();
-    const reasonChanges: Array<{ promptId: string; deliveryReason: string | null }> = [];
+    const reasonChanges: Array<Pick<PromptDeliveryReasonChanged, 'promptId' | 'deliveryReason'>> = [];
     eventBus.subscribe(PromptDeliveryReasonChanged, (event) => {
       reasonChanges.push({ promptId: event.promptId, deliveryReason: event.deliveryReason });
     });
@@ -4914,7 +4914,7 @@ describe('AgentPromptService', () => {
       origin: { kind: 'user' },
       input: [{ type: 'text', text: 'unrelated turn' }],
     }));
-    await dispatcher.dispatch(new TurnEnded({ turnId: 1, reason: 'completed', steps: 1 }));
+    await dispatcher.dispatch(new TurnEnded({ turnId: 1, reason: 'completed' }));
     expect(hasUnfinishedTurn(states.get(turnKey))).toBe(true);
 
     await dispatcher.dispatch(new TurnPrompt({
@@ -4922,7 +4922,7 @@ describe('AgentPromptService', () => {
       origin: { kind: 'system_trigger', name: 'interruption_recovery' },
       input: [{ type: 'text', text: 'recover attempt 1' }],
     }));
-    await dispatcher.dispatch(new TurnEnded({ turnId: 2, reason: 'failed', steps: 1 }));
+    await dispatcher.dispatch(new TurnEnded({ turnId: 2, reason: 'failed' }));
     expect(hasUnfinishedTurn(states.get(turnKey))).toBe(true);
 
     await dispatcher.dispatch(new TurnPrompt({
@@ -4930,7 +4930,7 @@ describe('AgentPromptService', () => {
       origin: { kind: 'system_trigger', name: 'interruption_recovery' },
       input: [{ type: 'text', text: 'recover attempt 2' }],
     }));
-    await dispatcher.dispatch(new TurnEnded({ turnId: 3, reason: 'completed', steps: 1 }));
+    await dispatcher.dispatch(new TurnEnded({ turnId: 3, reason: 'completed' }));
     expect(hasUnfinishedTurn(states.get(turnKey))).toBe(false);
 
     prompt.releaseInterruptedCohort();
@@ -5004,7 +5004,7 @@ describe('AgentPromptService', () => {
   it('respects hasTimingBlocker, media finite tasks, service/question exemptions, and TaskRestorationSettled wake (Bug C)', async () => {
     const { prompt, loop, setActiveTasks, eventBus } = harness({ manualTurnResult: true });
     setActiveTasks([
-      { taskId: 'svc-1', description: 'dev server', status: 'running', startedAt: 1, endedAt: null, kind: 'process', lifetime: 'service' },
+      { taskId: 'svc-1', description: 'dev server', status: 'running', startedAt: 1, endedAt: null, kind: 'process', lifetime: 'service', command: 'npm run dev', pid: 42, exitCode: null },
       { taskId: 'q-1', description: 'question', status: 'running', startedAt: 1, endedAt: null, kind: 'question', questionCount: 1 },
     ]);
     const unaffected = await prompt.enqueue({ id: 'tasks-done-clear', message: message('service and question do not block'), appendTiming: 'tasks_done' });

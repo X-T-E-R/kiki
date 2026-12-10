@@ -180,7 +180,7 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
     this.trackedInjectedAt = lastInjectedAt;
     const binding = await this.profile.getCognitionBinding();
     const bindingKey = `${binding.modelAlias}:${binding.position}:${binding.revision}:${binding.contentRevision}`;
-    const { sources: inputSources, hasInput } = this.readInputs(lastInjectedAt);
+    const { sources: inputSources, hasInput, hasUserInput } = this.readInputs(lastInjectedAt);
     if (this.turnSources !== undefined) {
       this.activeSources = this.turnSources;
       this.turnSources = undefined;
@@ -233,9 +233,11 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
       if (intervalOnly) {
         shouldFire = hasIntervalTrigger;
       } else if (isFirstFire || isBindingChanged || isProvenanceSwitch || isNewReceiptTurn) {
-        shouldFire = hasTurnOrInputTrigger || (this.inStep && interval > 0);
+        shouldFire = hasTurnOrInputTrigger || hasIntervalTrigger;
       } else {
-        const cooldown = interval > 0 ? interval : DEFAULT_SAME_SOURCE_STEER_STEPS;
+        const explicitCooldown = source === 'user' && binding.position === 'main' && hasUserInput
+          ? binding.config?.steeringSameSourceCooldownSteps : undefined;
+        const cooldown = explicitCooldown ?? (interval > 0 ? interval : DEFAULT_SAME_SOURCE_STEER_STEPS);
         if (hasTurnOrInputTrigger && stepsSinceLast >= cooldown) {
           shouldFire = true;
         } else if (hasIntervalTrigger) {
@@ -259,12 +261,13 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
     };
   }
 
-  private readInputs(lastInjectedAt: number | null): { sources: Set<SteeringInputSource>; hasInput: boolean } {
+  private readInputs(lastInjectedAt: number | null): { sources: Set<SteeringInputSource>; hasInput: boolean; hasUserInput: boolean } {
     const history = this.context.get();
     const tailIndex = this.observedTail === undefined ? -1 : history.indexOf(this.observedTail);
     const floor = Math.max(tailIndex, lastInjectedAt ?? -1);
     const sources = new Set<SteeringInputSource>();
     let hasInput = false;
+    let hasUserInput = false;
     let completedSubagentInput = false;
     const threadOrigins: PromptOrigin[] = [];
     for (let index = history.length - 1; index > floor; index--) {
@@ -273,6 +276,7 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
       if (message.role !== 'user' || isNonConversationalOrigin(message.origin)) continue;
       if (this.turnId !== undefined && message.source?.turnId !== undefined && message.source.turnId !== this.turnId) continue;
       hasInput = true;
+      hasUserInput ||= hasUserOrigin(message.origin);
       completedSubagentInput ||= this.isCompletedSubagentInput(message.origin);
       threadOrigins.push(...threadInputOrigins(message.origin));
       for (const source of steeringInputSources(message.origin)) sources.add(source);
@@ -282,7 +286,7 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
       this.threadOrigins = threadOrigins;
     }
     this.observedTail = history.at(-1);
-    return { sources, hasInput };
+    return { sources, hasInput, hasUserInput };
   }
 
   private isCompletedSubagentInput(origin: PromptOrigin | undefined): boolean {
@@ -301,6 +305,10 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
       ? origin.source.sessionId === creator
       : origin.kind === 'bridged_peer' && `${origin.source.hostId}:${origin.source.sessionId}` === creator);
   }
+}
+
+function hasUserOrigin(origin: PromptOrigin | undefined): boolean {
+  return origin?.kind === 'user' || (origin?.kind === 'merged' && origin.origins.some(hasUserOrigin));
 }
 
 function threadInputOrigins(origin: PromptOrigin | undefined): PromptOrigin[] {

@@ -25,6 +25,7 @@ import {
   IAgentLifecycleService,
   MAIN_AGENT_ID,
 } from '#/session/agentLifecycle/agentLifecycle';
+import { ISessionActivityView, type SessionActivityChangedEvent } from '#/session/sessionActivity/sessionActivity';
 import { ISessionOutcomeMirror } from '#/session/sessionActivity/sessionOutcomeMirror';
 import { SessionOutcomeMirror } from '#/session/sessionActivity/sessionOutcomeMirrorService';
 
@@ -373,6 +374,28 @@ describe('SessionOutcomeMirror (Session scope)', () => {
     lifecycle.addMain();
     ended('completed');
     expect(writes).toEqual(['failed', 'completed']);
+  });
+
+  it('records pending work without acknowledging interrupted targets', async () => {
+    const changes = disposables.add(new Emitter<SessionActivityChangedEvent>());
+    const state = { busy: true, executing: false, mainTurnActive: false, pendingInteraction: 'none' } as const;
+    const interruptedWork = { interruptedAt: 1, targets: [
+      { agentId: 'branch-1', kind: 'branch', reason: 'branch_interrupted' },
+      { agentId: 'child-2', kind: 'subagent', reason: 'lost_task' },
+    ] } as const;
+    const meta: SessionMeta = { id: 'pending-mail', createdAt: 1, updatedAt: 1, archived: false,
+      interruptedWork, lastRecoveredAt: 0, recoveredLostTaskIds: ['prior'] };
+    const scope = host.child(LifecycleScope.Session, 'pending-mail', [
+      stubPair(ISessionActivityView, { _serviceBrand: undefined, state: () => state, onDidChange: changes.event }),
+      stubPair(ISessionMetadata, {
+        read: async () => meta, snapshot: () => meta,
+        update: async (patch: Partial<SessionMeta>) => { Object.assign(meta, patch); },
+      } as ISessionMetadata),
+    ]);
+    scope.accessor.get(ISessionOutcomeMirror);
+    await tick();
+    changes.fire({ state, cause: 'background' });
+    expect(meta).toMatchObject({ activeRunBootId: expect.any(String), interruptedWork, lastRecoveredAt: 0, recoveredLostTaskIds: ['prior'] });
   });
 
   it('preserves branch-only interruption across restore when main is idle and activeRunBootId is stale', async () => {

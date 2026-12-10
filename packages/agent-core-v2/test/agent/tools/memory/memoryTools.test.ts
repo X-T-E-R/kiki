@@ -7,6 +7,7 @@ import { getAgentToolContributions } from '#/agent/toolRegistry/toolContribution
 import { IMemoryReadTool, IMemorySearchTool, IMemoryWriteTool, MemoryReadTool, MemorySearchTool, MemoryWriteTool } from '#/agent/tools/memory/memoryTools';
 import { ICapabilitySnapshotService } from '#/app/capabilitySnapshot/capabilitySnapshot';
 import { IAgentMemorySnapshot } from '#/app/memory/memorySnapshot';
+import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { IConfigService } from '#/app/config/config';
 import { IMemoryStore } from '#/app/memory/memoryStore';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
@@ -75,13 +76,18 @@ describe('memory maintenance guidance', () => {
   it.each(['pending', 'active'] as const)('returns structured %s write evidence from the stored result with owning and proposed targets', async (status) => {
     const entry = { id: status === 'pending' ? 'm_proposal' : 'm_entry', type: 'feedback' as const, title: 'Guidance', body: 'Stored normalized content.', revision: 'rev-2', status, pinned: false, created: '2026-01-01', updated: '2026-01-02', source: { writer: 'agent' as const }, reason: 'Correction', supersedes: status === 'pending' ? 'm_entry' : undefined, supersedes_revision: status === 'pending' ? 'rev-1' : undefined };
     const outcome = status === 'pending' ? 'pending' as const : 'applied' as const;
-    ix.stub(IMemoryStore, { get: async (scope) => scope.kind === 'global' ? { ...entry, id: 'm_entry', status: 'active', revision: 'rev-1' } : undefined, put: async () => ({ entry, outcome, operationId: 'op-2' }) });
-    const execution = ix.get(IMemoryWriteTool).resolveExecution({ action: 'update', scope: 'global', type: 'feedback', title: 'Guidance', body: 'Complete current rule.', reason: 'Human correction', id: 'm_entry', expected_revision: 'rev-1' });
+    ix.stub(IBootstrapService, { getEnv: (name) => name === 'KIKI_HOST_ID' ? 'test-host' : undefined });
+    ix.stub(IMemoryStore, { get: async (scope) => scope.kind === 'global' ? { ...entry, id: 'm_entry', status: 'active', revision: 'rev-1' } : undefined,
+      put: async (input) => ({ entry: { ...entry, origin_host_id: input.origin_host_id }, outcome, operationId: 'op-2' }) });
+    const update = { action: 'update' as const, scope: 'global' as const, type: 'feedback' as const, title: 'Guidance', body: 'Complete current rule.', reason: 'Human correction', id: 'm_entry', expected_revision: 'rev-1', applicability: 'machine-local' as const };
+    const forged = { ...update, origin_host_id: 'foreign-host' };
+    expect(ix.get(IMemoryWriteTool).resolveExecution(forged)).toMatchObject({ isError: true });
+    const execution = ix.get(IMemoryWriteTool).resolveExecution(update);
     if (!('execute' in execution)) throw new Error('expected write execution');
     const result = await execution.execute({ turnId: 1, toolCallId: 'write', signal: new AbortController().signal });
     const proposedTarget = status === 'pending' ? { scope: 'global', id: 'm_entry', expected_revision: 'rev-1' } : undefined;
     expect(result.memoryReceipt).toEqual({ action: 'update', outcome, id: entry.id, revision: 'rev-2', status, operationId: 'op-2', ownerScope: { kind: 'global' }, target: { scope: 'global', id: entry.id, expected_revision: 'rev-2' }, proposedTarget });
-    expect(JSON.parse(result.output as string)).toMatchObject({ entry: JSON.parse(JSON.stringify(entry)), outcome, owner_scope: { kind: 'global' } });
+    expect(JSON.parse(result.output as string)).toMatchObject({ entry: { ...JSON.parse(JSON.stringify(entry)), origin_host_id: 'test-host' }, outcome, owner_scope: { kind: 'global' } });
     expect(result.isError).not.toBe(true);
   });
 
@@ -92,7 +98,7 @@ describe('memory maintenance guidance', () => {
     const scopes = { type: 'string', enum: ['global', 'workspace', 'persona', 'persona_workspace'] };
     const types = { type: 'string', enum: ['user', 'feedback', 'project', 'reference'] };
     const expected = [
-      [write, ['action', 'reason'], ['action', 'scope', 'id', 'expected_revision', 'type', 'title', 'body', 'reason', 'basis', 'validity', 'covered_by', 'applicability', 'origin_host_id']],
+      [write, ['action', 'reason'], ['action', 'scope', 'id', 'expected_revision', 'type', 'title', 'body', 'reason', 'basis', 'validity', 'covered_by', 'applicability']],
       [search, undefined, ['raw', 'mode', 'query', 'scope', 'type', 'statuses', 'include_superseded', 'page_size', 'cursor']],
       [read, undefined, ['raw', 'id', 'ids', 'scope', 'include_pending']],
     ] as const;

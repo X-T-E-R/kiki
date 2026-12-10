@@ -60,9 +60,8 @@ export class FileProjectLocalConfigService implements IProjectLocalConfigService
       return { projectRoot, configPath, additionalDirs: fileExistingDirs };
     }
 
-    const workspace = cloneRecord(file.raw['workspace']);
-    workspace['additional_dir'] = [...fileExistingDirs, additionalDir];
-    file.raw['workspace'] = workspace;
+    const workspace = file.raw['workspace'];
+    file.raw['workspace'] = { ...(isPlainObject(workspace) ? workspace : {}), additional_dir: [...fileExistingDirs, additionalDir] };
 
     try {
       await this.fs.mkdir(dirname(configPath), { recursive: true });
@@ -169,7 +168,7 @@ async function readProjectLocalToml(fs: IHostFileSystem, configPath: string): Pr
     });
   }
   if (!isPlainObject(raw)) throw new Error2(ErrorCodes.CONFIG_INVALID, `Invalid project local config in ${configPath}`);
-  return { raw: cloneRecord(raw), parsed: parseProjectLocalToml(raw) };
+  return { raw, parsed: parseProjectLocalToml(raw) };
 }
 
 async function resolveAdditionalDir(fs: IHostFileSystem, baseDir: string, dir: string, osHomeDir: string): Promise<string> {
@@ -191,17 +190,7 @@ function resolveAdditionalDirPath(baseDir: string, dir: string, osHomeDir: strin
 }
 
 function normalizeAdditionalDirs(additionalDirs: readonly string[]): string[] {
-  const seen = new Set<string>();
-  const normalizedDirs: string[] = [];
-
-  for (const additionalDir of additionalDirs) {
-    const normalized = normalize(additionalDir);
-    if (seen.has(normalized)) continue;
-    seen.add(normalized);
-    normalizedDirs.push(normalized);
-  }
-
-  return normalizedDirs;
+  return [...new Set(additionalDirs.map((dir) => normalize(dir)))];
 }
 
 function normalizeAdditionalDirInput(additionalDir: string): string {
@@ -241,11 +230,6 @@ function describeProjectLocalValidationError(error: z.ZodError): string {
   }
   if (issue?.path[0] === 'workspace') return 'workspace must be a table';
   return `Invalid project local config: ${error.message}`;
-}
-
-function cloneRecord(value: unknown): Record<string, unknown> {
-  if (!isPlainObject(value)) return {};
-  return JSON.parse(JSON.stringify(value)) as Record<string, unknown>;
 }
 
 function isPathMissing(error: unknown): boolean {

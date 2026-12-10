@@ -13,7 +13,6 @@ import type { IGitService } from '#/app/git/git';
 import type { McpOAuthService } from '#/mcpCore/oauth/service';
 import type { IMcpConfigStore } from '#/app/mcpConfig/configStore';
 import type { IPluginService } from '#/app/plugin/plugin';
-import type { ISessionManager } from '#/app/sessionManager/sessionManager';
 import type { IBuiltinSkillSource } from '#/app/skillCatalog/builtinSkillSource';
 import type { IAppStateService } from '#/app/state/appState';
 import type { ITelemetryService } from '#/app/telemetry/telemetry';
@@ -59,7 +58,6 @@ export interface ProgramDependencies {
   readonly configStore: IMcpConfigStore;
   readonly plugins: IPluginService;
   readonly pluginUsage?: import('#/app/pluginUsage/pluginUsage').IPluginUsageService;
-  readonly sessionManager: LiveRef<ISessionManager>;
   readonly agentProfiles: IAgentProfileRegistry;
   readonly agentExecutors: IAgentExecutorRegistry;
   readonly builtinAgentProfiles: IBuiltinAgentProfileLoader;

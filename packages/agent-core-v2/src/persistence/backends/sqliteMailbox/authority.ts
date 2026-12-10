@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { link, lstat, mkdir, open, readFile, readdir, rename, unlink } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 
 import { mailboxMigrationStatusSchema } from '@kiki/protocol';
 
@@ -10,7 +11,7 @@ import { HomeRuntimeError } from '#/app/runtimeHost/errors';
 import type { MailboxMigrationSource, MailboxMigrationStatus } from '#/app/threadCommunication/mailboxMigration';
 import { acquireFileLock } from '../node-fs/fileLock';
 import { CanonicalMailboxDatabase } from './database';
-import type { MailboxOwner } from './protocol';
+import { MAILBOX_SQLITE_APPLICATION_ID, type MailboxOwner } from './protocol';
 
 export const MAILBOX_SOURCE_NAMES = ['thread-mailbox-v3', 'thread-mailbox-v1', 'agent-collaboration-mailbox-v2'] as const;
 export const MAILBOX_SQLITE_DIRECTORY = 'thread-mailbox-sqlite-v1';
@@ -149,7 +150,7 @@ export async function inventory(homeDir: string, sources: readonly MailboxMigrat
 export async function inventorySource(root: string, source: typeof MAILBOX_SOURCE_NAMES[number]): Promise<readonly SourceFile[]> {
   const result: SourceFile[] = [];
   const visit = async (directory: string): Promise<void> => {
-    for (const name of (await readdir(directory)).sort()) {
+    for (const name of (await readdir(directory)).toSorted()) {
       if (name === 'db.lock' || name.startsWith('db.lock.')) continue;
       const path = join(directory, name);
       const stat = await lstat(path);
@@ -163,9 +164,9 @@ export async function inventorySource(root: string, source: typeof MAILBOX_SOURC
 }
 
 export async function readMailboxAuthority(homeDir: string): Promise<MailboxAuthority | undefined> {
-  const authority = await readJson<MailboxAuthority>(authorityPath(homeDir));
+  const authority = await readJson<unknown>(authorityPath(homeDir));
   if (authority === undefined) return undefined;
-  if (authority.version !== 1 || authority.backend !== 'sqlite' || !/^[a-zA-Z0-9-]+$/.test(authority.migrationId) || authority.database !== `mailbox-${authority.migrationId}.sqlite`) throw new Error('Unsupported canonical mailbox authority; use a compatible Kiki 0.5.x repair version');
+  if (!isValidMailboxAuthorityObject(authority)) throw new HomeRuntimeError('mailbox.migration_required', 'Invalid canonical mailbox authority. Keep the mailbox files and restore a consistent backup.');
   for (const name of MAILBOX_SOURCE_NAMES) {
     if (!await isFence(join(homeDir, 'store', name), authority.migrationId)) throw new Error(`Canonical mailbox legacy fence is missing or changed: ${name}. Stop old Kiki versions and restore the fence before writing.`);
   }
@@ -178,75 +179,12 @@ export function checkLocalHome(homeDir: string): string {
   return resolve(homeDir);
 }
 
-function isMailboxSqliteCorruptionError(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null) return false;
-  const candidate = error as { errcode?: unknown; errstr?: unknown; message?: unknown };
-  if (typeof candidate.errcode === 'number') {
-    const primary = candidate.errcode & 0xff;
-    if (primary === 11 || primary === 26) return true;
-  }
-  if (typeof candidate.errstr === 'string' && /SQLITE_CORRUPT|SQLITE_NOTADB/i.test(candidate.errstr)) return true;
-  if (
-    typeof candidate.message === 'string' &&
-    /database disk image is malformed|file is not a database|malformed database schema|SQLITE_CORRUPT|SQLITE_NOTADB|no such table: metadata|Unsupported canonical mailbox SQLite schema|Unrecognized canonical mailbox database/i.test(
-      candidate.message,
-    )
-  ) {
-    return true;
-  }
-  return false;
-}
-
-function hasLegacyMailboxDirectoriesSync(homeDir: string): boolean {
-  for (const name of MAILBOX_SOURCE_NAMES) {
-    const path = join(homeDir, 'store', name);
-    try {
-      if (lstatSync(path).isDirectory()) return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      throw error;
-    }
-  }
-  return false;
-}
-
-function quarantineFileSync(path: string, stamp: number): void {
-  if (!existsSync(path)) return;
+function readOptionalJsonSync<T>(path: string): T | undefined {
   try {
-    renameSync(path, `${path}.corrupt-${stamp}`);
-  } catch {
-    rmSync(path, { force: true });
-  }
-}
-
-function quarantineCorruptMailboxStateSync(homeDir: string, databasePath?: string): void {
-  if (hasLegacyMailboxDirectoriesSync(homeDir)) return;
-  const stamp = Date.now();
-  const dir = mailboxDirectory(homeDir);
-  quarantineFileSync(authorityPath(homeDir), stamp);
-  quarantineFileSync(migrationPath(homeDir), stamp);
-  if (databasePath !== undefined) {
-    quarantineFileSync(databasePath, stamp);
-    rmSync(`${databasePath}-wal`, { force: true });
-    rmSync(`${databasePath}-shm`, { force: true });
-  }
-  if (existsSync(dir)) {
-    for (const entry of readdirSync(dir)) {
-      if (entry.startsWith('mailbox-') && entry.endsWith('.sqlite')) {
-        const fullPath = join(dir, entry);
-        quarantineFileSync(fullPath, stamp);
-        rmSync(`${fullPath}-wal`, { force: true });
-        rmSync(`${fullPath}-shm`, { force: true });
-      }
-    }
-  }
-  for (const name of MAILBOX_SOURCE_NAMES) {
-    const fencePath = join(homeDir, 'store', name);
-    try {
-      if (lstatSync(fencePath).isFile()) rmSync(fencePath, { force: true });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
+    return JSON.parse(readFileSync(path, 'utf8')) as T;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw new HomeRuntimeError('mailbox.migration_required', `Cannot read canonical mailbox state at ${path}. Keep the mailbox files and restore a consistent backup before starting Kiki.`, { cause: error });
   }
 }
 
@@ -264,13 +202,7 @@ function isValidMailboxAuthorityObject(value: unknown): value is MailboxAuthorit
 
 export async function openRuntimeMailbox<V>(homeDir: string, owner: MailboxOwner): Promise<CanonicalMailboxDatabase<V>> {
   checkLocalHome(homeDir);
-  let authority: MailboxAuthority | undefined;
-  try {
-    authority = await readMailboxAuthority(homeDir);
-  } catch (error) {
-    if (hasLegacyMailboxDirectoriesSync(homeDir)) throw error;
-    quarantineCorruptMailboxStateSync(homeDir);
-  }
+  let authority = await readMailboxAuthority(homeDir);
   const initializeFresh = async (): Promise<MailboxAuthority> => {
     const sources = await inspectSources(homeDir);
     await assertMailboxStartupReady(homeDir);
@@ -310,17 +242,7 @@ export async function openRuntimeMailbox<V>(homeDir: string, owner: MailboxOwner
     return db;
   } catch (error) {
     await db.close();
-    if (!isMailboxSqliteCorruptionError(error) || hasLegacyMailboxDirectoriesSync(homeDir)) throw error;
-    quarantineCorruptMailboxStateSync(homeDir, dbPath);
-    const freshAuthority = await initializeFresh();
-    const freshDb = new CanonicalMailboxDatabase<V>(join(mailboxDirectory(homeDir), freshAuthority.database));
-    try {
-      await freshDb.claimOwner(owner);
-      return freshDb;
-    } catch (freshError) {
-      await freshDb.close();
-      throw freshError;
-    }
+    throw error;
   }
 }
 
@@ -329,52 +251,36 @@ export async function assertMailboxStartupReady(homeDir: string): Promise<void> 
 }
 
 export function assertMailboxStartupReadySync(homeDir: string): void {
+  inspectMailboxStartup(homeDir, (database) => database);
+}
+
+export function readMailboxStatusSync(homeDir: string): { hasNewWrites: boolean } | undefined {
+  return inspectMailboxStartup(homeDir, (database) => {
+    if (lstatSync(database + '-wal', { throwIfNoEntry: false })?.size) {
+      if (!lstatSync(database + '-shm', { throwIfNoEntry: false })?.size) {
+        throw new Error('Mailbox WAL needs its shared-memory index before status can read it without changing the database files.');
+      }
+      return database;
+    }
+    const uri = pathToFileURL(database);
+    uri.searchParams.set('immutable', '1');
+    return uri.href;
+  });
+}
+
+function inspectMailboxStartup(homeDir: string, location: (database: string) => string): { hasNewWrites: boolean } | undefined {
   checkLocalHome(homeDir);
-  const hasLegacyDirs = hasLegacyMailboxDirectoriesSync(homeDir);
-  let manifest: MigrationManifest | undefined;
-  let manifestCorrupt = false;
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(migrationPath(homeDir), 'utf8'));
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-      manifestCorrupt = true;
-    } else {
-      manifest = parsed as MigrationManifest;
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      if (hasLegacyDirs) throw error;
-      manifestCorrupt = true;
-    }
+  const manifest = readOptionalJsonSync<MigrationManifest>(migrationPath(homeDir));
+  if (manifest !== undefined && (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest))) {
+    throw new HomeRuntimeError('mailbox.migration_required', 'Invalid mailbox migration checkpoint. Keep the mailbox files and restore a consistent backup.');
   }
-  if (manifest !== undefined) {
-    if (manifest.rollbackAuthority !== undefined && manifest.rolledBack !== true || manifest.status?.phase === 'rolling_back') {
-      throw new HomeRuntimeError('mailbox.migration_required', `Mailbox rollback is incomplete. Review kiki storage status --home "${homeDir}", then finish kiki storage rollback --home "${homeDir}" before starting Kiki.`);
-    }
+  if (manifest !== undefined && (manifest.rollbackAuthority !== undefined && manifest.rolledBack !== true || manifest.status?.phase === 'rolling_back')) {
+    throw new HomeRuntimeError('mailbox.migration_required', `Mailbox rollback is incomplete. Review kiki storage status --home "${homeDir}", then finish kiki storage rollback --home "${homeDir}" before starting Kiki.`);
   }
-  let authority: MailboxAuthority | undefined;
-  let authorityCorrupt = false;
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(authorityPath(homeDir), 'utf8'));
-    if (isValidMailboxAuthorityObject(parsed)) {
-      authority = parsed;
-    } else if (hasLegacyDirs) {
-      throw migrationRequired(homeDir);
-    } else {
-      authorityCorrupt = true;
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      if (hasLegacyDirs || error instanceof HomeRuntimeError) throw error;
-      authorityCorrupt = true;
-    }
-  }
-  if (authorityCorrupt) {
-    quarantineCorruptMailboxStateSync(homeDir);
-    return;
-  }
+  const authority = readOptionalJsonSync<unknown>(authorityPath(homeDir));
   if (authority !== undefined) {
-    if (manifestCorrupt) {
-      quarantineFileSync(migrationPath(homeDir), Date.now());
+    if (!isValidMailboxAuthorityObject(authority)) {
+      throw new HomeRuntimeError('mailbox.migration_required', 'Invalid canonical mailbox authority. Keep the mailbox files and restore a consistent backup.');
     }
     for (const name of MAILBOX_SOURCE_NAMES) {
       const path = join(homeDir, 'store', name);
@@ -386,40 +292,40 @@ export function assertMailboxStartupReadySync(homeDir: string): void {
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw migrationRequired(homeDir); throw error; }
     let db: DatabaseSync | undefined;
     try {
-      db = new DatabaseSync(database, { readOnly: true });
+      db = new DatabaseSync(location(database), { readOnly: true });
       db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=100');
-      const authRow = db.prepare("SELECT json FROM metadata WHERE key='authority'").get();
+      const header = db.prepare('SELECT application_id, user_version FROM pragma_application_id, pragma_user_version').get();
+      if (header?.['application_id'] !== MAILBOX_SQLITE_APPLICATION_ID || header['user_version'] !== 1) {
+        throw new Error('Unsupported canonical mailbox SQLite schema');
+      }
+      const metadata = db.prepare("SELECT key, json FROM metadata WHERE key IN ('authority', 'hasNewWrites')").all();
+      const authRow = metadata.find((row) => row['key'] === 'authority');
       if (authRow?.['json'] !== '"sqlite"') {
         throw new HomeRuntimeError('mailbox.migration_required', `Mailbox database authority is not active. Review kiki storage status --home "${homeDir}" and finish its recovery action before starting Kiki.`);
       }
-      const checkRow = db.prepare('PRAGMA quick_check(1)').get() as Record<string, unknown> | undefined;
-      const checkValue = checkRow === undefined ? undefined : Object.values(checkRow)[0];
+      const checkValue = db.prepare('PRAGMA quick_check(1)').get()?.['quick_check'];
       if (checkValue !== 'ok') {
-        throw new Error(`SQLITE_CORRUPT: ${String(checkValue ?? 'integrity check failed')}`);
+        throw new Error(typeof checkValue === 'string' ? checkValue : 'Mailbox integrity check failed');
       }
+      return { hasNewWrites: metadata.some((row) => row['key'] === 'hasNewWrites' && row['json'] === 'true') };
     } catch (error) {
-      if (db !== undefined) {
-        try { db.close(); } catch {}
-        db = undefined;
-      }
-      if (error instanceof HomeRuntimeError || !isMailboxSqliteCorruptionError(error) || hasLegacyDirs) {
-        throw error;
-      }
-      quarantineCorruptMailboxStateSync(homeDir, database);
-      return;
+      if (error instanceof HomeRuntimeError) throw error;
+      throw new HomeRuntimeError('mailbox.migration_required', `Cannot verify the canonical mailbox database at ${database}. Keep the database and its WAL and restore a consistent backup before starting Kiki.`, { cause: error });
     } finally {
-      if (db !== undefined) db.close();
+      db?.close();
     }
-    return;
-  }
-  if (manifestCorrupt && !hasLegacyDirs) {
-    quarantineCorruptMailboxStateSync(homeDir);
-    return;
   }
   for (const path of [migrationPath(homeDir), ...MAILBOX_SOURCE_NAMES.map((name) => join(homeDir, 'store', name))]) {
     try { lstatSync(path); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; }
     throw migrationRequired(homeDir);
+  }
+  try {
+    if (readdirSync(mailboxDirectory(homeDir)).some((name) => /^mailbox-.+\.sqlite(?:-wal|-shm)?$/.test(name))) {
+      throw new HomeRuntimeError('mailbox.migration_required', 'Canonical mailbox database files exist without an authority. Keep them and restore a consistent backup.');
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
 }
 

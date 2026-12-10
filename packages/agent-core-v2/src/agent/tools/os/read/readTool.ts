@@ -31,7 +31,7 @@ import { MEDIA_SNIFF_BYTES, detectFileType } from '#/agent/media/file-type';
 import { matchesPathRuleSubject } from '#/tool/rule-match';
 import { makeCarriageReturnsVisible, splitLinesKeepingTerminator, type LineEndingStyle } from '#/_base/text/line-endings';
 import { decodeUtfText, detectTextEncoding, type UtfTextEncoding } from '#/_base/text/encoding';
-import { renderPrompt } from '#/_base/utils/render-prompt';
+import { renderPrompt } from '@kiki/agent-profiles/renderPrompt';
 import {
   IReadTool,
   MAX_BYTES,

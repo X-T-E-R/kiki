@@ -88,34 +88,10 @@ const NODE_HOST_FS_WATCH_RUNTIME: HostFsWatchRuntime = {
   },
 };
 
-interface WatchReadiness {
-  readonly promise: Promise<void>;
-  resolve(): void;
-  reject(error: unknown): void;
-}
-
-function createWatchReadiness(): WatchReadiness {
-  let resolvePromise!: () => void;
-  let rejectPromise!: (error: unknown) => void;
-  let settled = false;
-  const promise = new Promise<void>((resolve, reject) => {
-    resolvePromise = resolve;
-    rejectPromise = reject;
-  });
-  void promise.catch(() => undefined);
-  return {
-    promise,
-    resolve: () => {
-      if (settled) return;
-      settled = true;
-      resolvePromise();
-    },
-    reject: (error) => {
-      if (settled) return;
-      settled = true;
-      rejectPromise(error);
-    },
-  };
+function createWatchReadiness() {
+  const readiness = Promise.withResolvers<void>();
+  void readiness.promise.catch(() => undefined);
+  return readiness;
 }
 
 class HostFsWatchHandle implements IHostFsWatchHandle {

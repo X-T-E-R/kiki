@@ -1260,7 +1260,7 @@ export async function runManagedFfmpeg(
   if (signal.aborted) {
     const abortErr = new Error('The operation was aborted');
     abortErr.name = 'AbortError';
-    return Promise.reject(abortErr);
+    throw abortErr;
   }
   let proc: IHostProcess;
   try {
@@ -1294,12 +1294,7 @@ export async function runManagedFfmpeg(
   let stopping: Promise<void> | undefined;
   let settled = false;
   let stopRequested = false;
-  let resolveFinish: (result: FfmpegRunResult) => void = () => {};
-  let rejectFinish: (error: Error) => void = () => {};
-  const done = new Promise<FfmpegRunResult>((resolve, reject) => {
-    resolveFinish = resolve;
-    rejectFinish = reject;
-  });
+  const { promise: done, resolve: resolveFinish, reject: rejectFinish } = Promise.withResolvers<FfmpegRunResult>();
   const finish = (error?: Error, result?: FfmpegRunResult): void => {
     if (settled) return;
     settled = true;

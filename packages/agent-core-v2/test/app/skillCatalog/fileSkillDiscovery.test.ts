@@ -89,6 +89,21 @@ describe('FileSkillDiscovery', () => {
     expect(result.skills[0]?.source).toBe('project');
   });
 
+  it('warns for an unreadable root but still scans the other roots', async () => {
+    const bad = skillRoot('not-a-directory');
+    await writeFile(bad.path, '');
+    await mkdir(join(root, 'empty'));
+    await writeSkill('skills/commit/SKILL.md', 'name: commit\ndescription: commit changes');
+
+    const result = await discover([skillRoot('missing'), skillRoot('empty'), bad, skillRoot('skills')]);
+
+    expect(result.skills.map((skill) => skill.name)).toEqual(['commit']);
+    expect(warnings).toEqual([{
+      message: expect.stringContaining(bad.path),
+      payload: expect.objectContaining({ code: 'ENOTDIR' }),
+    }]);
+  });
+
   it('returns an empty result when given no roots', async () => {
     const result = await discover([]);
 

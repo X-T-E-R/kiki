@@ -14,7 +14,7 @@ import type { McpServerConfig } from '#/mcpCore/config-schema';
 
 import { downloadZip, extractZip } from './archive';
 import { loadPluginCommand } from './commands';
-import { buildInstallPlan, fingerprintDirectory, isSkippedPluginEntryName, type PluginInstallPlan } from './installPlan';
+import { buildInstallPlan, fingerprintDirectory, isPluginMetadata, isSkippedPluginEntryName, type PluginInstallPlan } from './installPlan';
 import { resolveGithubCommitSha, resolveGithubSource } from './github-resolver';
 import { parseManifest, type ParsedManifestResult } from './manifest';
 import { resolvePluginPrerequisites } from './prerequisites';
@@ -24,6 +24,7 @@ import { readInheritedInstalled, readInstalled, writeInstalled, type InstalledRe
 import type { PluginAgentRoot } from './types';
 import {
   normalizePluginId,
+  PLUGIN_NAME_REGEX,
   type EnabledPluginRequestProjection,
   type EnabledPluginSessionStart,
   type EnabledPluginSystemPrompt,
@@ -306,7 +307,7 @@ export class PluginManager {
       }
       const managedRoot = path.join(this.kimiHomeDir, 'plugins', 'managed', id);
       const installedRoot = this.records.get(id)?.root;
-      if (installedRoot !== undefined && path.resolve(installedRoot) !== path.resolve(managedRoot) &&
+      if ((installedRoot === undefined || path.resolve(installedRoot) !== path.resolve(managedRoot)) &&
         await stat(managedRoot).then(() => true).catch((error: NodeJS.ErrnoException) => {
           if (error.code === 'ENOENT') return false;
           throw error;
@@ -438,12 +439,21 @@ export class PluginManager {
     const current = this.records.get(key);
     if (current === undefined) throw pluginNotFound(id);
     assertMutable(current);
+    const ids = [key, ...Object.keys(RENAMED_PLUGIN_IDS).filter((legacy) => currentPluginId(legacy) === key)].filter((id) => PLUGIN_NAME_REGEX.test(id));
+    const managedDir = path.join(await realpath(this.kimiHomeDir), 'plugins', 'managed');
+    if (ids.includes(path.relative(managedDir, current.root))) {
+      const resolved = await realpath(current.root).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (resolved !== undefined && path.relative(current.root, resolved) === '') {
+        await rm(current.root, { recursive: true, force: true });
+      }
+    }
     const next = new Map(this.records);
     next.delete(key);
     await this.persist(next);
     this.records = next;
     if (deleteData) {
-      const ids = [key, ...Object.keys(RENAMED_PLUGIN_IDS).filter((legacy) => currentPluginId(legacy) === key)];
       for (const dataId of ids) await rm(path.join(this.kimiHomeDir, 'plugins', 'data', dataId), { recursive: true, force: true });
     }
   }
@@ -1009,7 +1019,6 @@ async function clearDirectoryContents(directory: string): Promise<void> {
 
 function isSkippedPluginCopyPath(root: string, candidate: string): boolean {
   const rel = path.relative(root, candidate);
-  if (rel === '' || rel.startsWith('..')) return false;
   return rel.split(/[\\/]/).some(isSkippedPluginEntryName);
 }
 
@@ -1021,7 +1030,7 @@ async function stripSkippedPluginEntries(directory: string): Promise<void> {
   for (const entry of entries) {
     const child = path.join(directory, entry.name);
     if (isSkippedPluginEntryName(entry.name)) {
-      await rm(child, { recursive: true, force: true }).catch(() => undefined);
+      await rm(child, { recursive: true, force: true });
     } else if (entry.isDirectory() && !entry.isSymbolicLink()) {
       await stripSkippedPluginEntries(child);
     }
@@ -1034,8 +1043,9 @@ async function syncDirectoryInPlace(sourceDir: string, targetDir: string): Promi
     readdir(sourceDir, { withFileTypes: true }),
     readdir(targetDir, { withFileTypes: true }),
   ]);
-  const sourceEntries = rawSourceEntries.filter((entry) => !isSkippedPluginEntryName(entry.name));
-  const targetEntries = rawTargetEntries.filter((entry) => !isSkippedPluginEntryName(entry.name));
+  const syncEntry = (entry: { name: string }) => !isPluginMetadata(entry.name);
+  const sourceEntries = rawSourceEntries.filter(syncEntry);
+  const targetEntries = rawTargetEntries.filter(syncEntry);
   const sourceByName = new Map(sourceEntries.map((entry) => [entry.name, entry]));
   for (const targetEntry of targetEntries) {
     const matching = sourceByName.get(targetEntry.name);
@@ -1099,7 +1109,7 @@ async function copyPluginToManagedRoot(
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
       } else if (isWindowsLockError(error)) {
-        await cp(managedRoot, previousRoot, { recursive: true, filter: (src) => !isSkippedPluginCopyPath(managedRoot, src) });
+        await cp(managedRoot, previousRoot, { recursive: true });
         copiedPreviousRoot = true;
       } else {
         throw error;

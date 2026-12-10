@@ -8,7 +8,7 @@ import { kikiChildDefaults } from '#/app/bootstrap/childEnvironment';
 import { IPluginService } from '#/app/plugin/plugin';
 import { IPluginUsageService } from '#/app/pluginUsage/pluginUsage';
 import { IMcpOAuthService } from '#/app/mcpConfig/oauthService';
-import { ISessionManager } from '#/app/sessionManager/sessionManager';
+import type { SessionWillCreateEvent } from '#/workspace/sessionLifecycle/sessionLifecycle';
 import { ITelemetryService } from '#/app/telemetry/telemetry';
 import { IComputerAdmissionService } from '#/mcpCore/computer';
 import type { McpServerConfig } from '#/mcpCore/config-schema';
@@ -52,8 +52,6 @@ export class WorkspaceMcpService extends Disposable implements IWorkspaceMcpServ
   readonly ready: Promise<void>;
   private mutationTail: Promise<void> = Promise.resolve();
   private readonly resolveClientName = (): string | undefined => this.identity.current().slug;
-  private readonly sessionLifecycle: LiveRef<ISessionManager>;
-  private sessionLifecycleAttached = false;
   private changingPlugins: readonly string[] | null = [];
   private readonly pluginSuspensions = new Set<() => Promise<void>>();
   private readonly sessionOverlays = new Map<string, {
@@ -72,14 +70,12 @@ export class WorkspaceMcpService extends Disposable implements IWorkspaceMcpServ
     @ILogService private readonly log: ILogService,
     @ITelemetryService private readonly telemetry: ITelemetryService,
     @IAgentIdentity private readonly identity: IAgentIdentity,
-    @ref(ISessionManager) sessionLifecycle: LiveRef<ISessionManager>,
     @IBootstrapService private readonly bootstrap: IBootstrapService,
     @IPluginService private readonly plugins?: IPluginService,
     @IPluginUsageService private readonly usage?: IPluginUsageService,
     @ref(IComputerAdmissionService) private readonly computerAdmission?: LiveRef<IComputerAdmissionService>,
   ) {
     super();
-    this.sessionLifecycle = sessionLifecycle;
     this.stdioCwd = workspace.cwd;
     this.workspaceId = workspace.workspaceId;
     this.oauthService = oauthService;
@@ -131,54 +127,41 @@ export class WorkspaceMcpService extends Disposable implements IWorkspaceMcpServ
       }));
     }
     this._register({ dispose: this.oauthEventSubscription(this.manager) });
-    this.attachSessionLifecycle();
-    this._register(sessionLifecycle.onDidChange(() => this.attachSessionLifecycle()));
     this.ready = this.initialize().catch((error: unknown) => {
       this.log.error('mcp initial load failed', { error });
     });
   }
 
-  private attachSessionLifecycle(): void {
-    if (this.sessionLifecycleAttached) return;
-    const lifecycle = this.sessionLifecycle.current;
-    if (lifecycle?.onWillCreateSession === undefined) return;
-    this.sessionLifecycleAttached = true;
-    this._register(
-      lifecycle.onWillCreateSession((event) => {
-        if (event.readSeed(ISessionContext).workspaceId !== this.workspaceId) return;
-        let pluginServers: SessionPluginMcpServers = { allNames: [], enabled: {} };
-        try {
-          pluginServers = event.readSeed(ISessionPluginMcpServers) ?? pluginServers;
-        } catch { }
-        const servers = event.readSeed(ISessionEphemeralMcpServers) ?? {};
-        const baseline = this.sessionHandle(pluginServers);
-        const pluginOverlay = Object.fromEntries(
-          Object.entries(pluginServers.enabled).filter(([name]) =>
-            !this.mcpConfig.isFileServer?.(name) && baseline.connectionManager.get(name) === undefined),
-        );
-        const overlayServers = { ...pluginOverlay, ...servers };
-        const sessionId = event.readSeed(ISessionContext).sessionId;
-        const overlay = this.plugins === undefined
-          ? this.sessionOverlay(overlayServers, { stdioCwd: event.readSeed(ISessionContext).cwd, sessionId })
-          : this.sessionOverlay(overlayServers, {
-              stdioCwd: event.readSeed(ISessionContext).cwd,
-              sessionId,
-            }, baseline.connectionManager);
-        overlay.setCallerServers?.(new Set(Object.keys(servers)));
-        this.sessionOverlays.set(sessionId, {
-          overlay,
-          explicit: servers,
-          baseView: baseline.connectionManager,
-          allNames: pluginServers.allNames,
-          refreshRevision: 0,
-        });
-        event.contributeSeed(ISessionMcpHandle, overlay.handle);
-        event.onSessionDispose(() => {
-          this.sessionOverlays.delete(sessionId);
-          return overlay.shutdown();
-        });
-      }),
-    );
+  attachSession(event: SessionWillCreateEvent): void {
+    if (event.readSeed(ISessionContext).workspaceId !== this.workspaceId) return;
+    let pluginServers: SessionPluginMcpServers = { allNames: [], enabled: {} };
+    try {
+      pluginServers = event.readSeed(ISessionPluginMcpServers) ?? pluginServers;
+    } catch { }
+    const servers = event.readSeed(ISessionEphemeralMcpServers) ?? {};
+    const baseline = this.sessionHandle(pluginServers);
+    const pluginOverlay = this.sessionPluginOverlay(pluginServers.enabled, baseline.connectionManager);
+    const overlayServers = { ...pluginOverlay, ...servers };
+    const sessionId = event.readSeed(ISessionContext).sessionId;
+    const overlay = this.plugins === undefined
+      ? this.sessionOverlay(overlayServers, { stdioCwd: event.readSeed(ISessionContext).cwd, sessionId })
+      : this.sessionOverlay(overlayServers, {
+          stdioCwd: event.readSeed(ISessionContext).cwd,
+          sessionId,
+        }, baseline.connectionManager);
+    overlay.setCallerServers?.(new Set(Object.keys(servers)));
+    this.sessionOverlays.set(sessionId, {
+      overlay,
+      explicit: servers,
+      baseView: baseline.connectionManager,
+      allNames: pluginServers.allNames,
+      refreshRevision: 0,
+    });
+    event.contributeSeed(ISessionMcpHandle, overlay.handle);
+    event.onSessionDispose(() => {
+      this.sessionOverlays.delete(sessionId);
+      return overlay.shutdown();
+    });
   }
 
   connectionManager(): McpConnectionManager {
@@ -230,6 +213,7 @@ export class WorkspaceMcpService extends Disposable implements IWorkspaceMcpServ
         if (configuredGlobalNames.has(name)) return isFileServer(name);
         if (callerNames.has(name)) return true;
         if (opts?.sessionId !== undefined && this.plugins !== undefined && this.usage?.enabled()) {
+          if (this.mcpConfig.isFileServer?.(name)) return false;
           const owner = (await this.plugins.mcpServerEntries()).find((entry) => entry.name === name);
           return owner !== undefined && owner.config.enabled !== false &&
             await this.usage.allows(this.workspaceId, owner.pluginId, opts.sessionId);
@@ -296,8 +280,7 @@ export class WorkspaceMcpService extends Disposable implements IWorkspaceMcpServ
         const previousNames = overlayNames;
         const nextNames = new Set(Object.keys(next));
         for (const name of nextNames) admittedOverlayNames.add(name);
-        overlayNames = nextNames;
-        view.replaceOverlayNames(overlayNames);
+        view.replaceOverlayNames(nextNames);
         for (const name of previousNames) {
           if (nextNames.has(name)) continue;
           const config = sessionManager.configOf(name);
@@ -307,6 +290,7 @@ export class WorkspaceMcpService extends Disposable implements IWorkspaceMcpServ
           if (revision !== updateRevision) return;
           view.setSourceEnabled(name, true);
         }
+        overlayNames = nextNames;
         for (const [name, config] of Object.entries(next)) {
           if (!callerNames.has(name) && configuredOverrides.has(name) &&
             baseView instanceof FilteredMcpConnectionView && baseView.isBaselineHidden(name)) {
@@ -409,11 +393,11 @@ export class WorkspaceMcpService extends Disposable implements IWorkspaceMcpServ
     const removeConfiguredServer = (runtimeName: string, source: 'global' | 'plugin'): Promise<void> => {
       if (configuredSources.get(runtimeName) !== source) return Promise.resolve();
       view.setServerEnabled(runtimeName, false);
-      configuredOverrides.delete(runtimeName);
-      configuredSources.delete(runtimeName);
       return mutate(async () => {
         await connect;
         await sessionManager.markRemoved(runtimeName);
+        configuredOverrides.delete(runtimeName);
+        configuredSources.delete(runtimeName);
         configuredGlobalNames.delete(runtimeName);
         configuredOverlayNames.delete(runtimeName);
         overlayNames.delete(runtimeName);
@@ -479,6 +463,13 @@ export class WorkspaceMcpService extends Disposable implements IWorkspaceMcpServ
     return this.changingPlugins === null ? name.startsWith('plugin-') : this.changingPlugins.some((id) => name.startsWith(`plugin-${id}:`));
   }
 
+  private sessionPluginOverlay(enabled: Readonly<Record<string, McpServerConfig>>, base: McpConnectionView): Record<string, McpServerConfig> {
+    return Object.fromEntries(Object.entries(enabled).filter(([name]) => {
+      const status = base.get(name)?.status;
+      return !this.mcpConfig.isFileServer?.(name) && (status === undefined || status === 'removed');
+    }));
+  }
+
   private async refreshSessionOverlay(sessionId: string): Promise<void> {
     const entry = this.sessionOverlays.get(sessionId);
     if (entry === undefined || this.plugins === undefined) return;
@@ -492,7 +483,7 @@ export class WorkspaceMcpService extends Disposable implements IWorkspaceMcpServ
     entry.allNames = Object.keys(all);
     const configuredNames = Object.keys(entry.overlay.configuredServers?.() ?? {});
     const removals = [...new Set([...previousNames, ...configuredNames])]
-      .filter((name) => !Object.hasOwn(all, name))
+      .filter((name) => !Object.hasOwn(all, name) || this.mcpConfig.isFileServer?.(name))
       .map((name) => entry.overlay.removeConfiguredServer?.(name, 'plugin'))
       .filter((removal) => removal !== undefined);
     await Promise.all(removals);
@@ -501,10 +492,7 @@ export class WorkspaceMcpService extends Disposable implements IWorkspaceMcpServ
       !Object.hasOwn(enabled, name) && !this.mcpConfig.isFileServer?.(name),
     ));
     if (entry.baseView instanceof FilteredMcpConnectionView) entry.baseView.replaceHidden(hidden);
-    const pluginOverlay = Object.fromEntries(
-      Object.entries(enabled).filter(([name]) =>
-        !this.mcpConfig.isFileServer?.(name) && this.manager.get(name) === undefined),
-    );
+    const pluginOverlay = this.sessionPluginOverlay(enabled, this.manager);
     await entry.overlay.update?.({
       ...pluginOverlay,
       ...entry.explicit,
@@ -655,6 +643,10 @@ export class WorkspaceMcpService extends Disposable implements IWorkspaceMcpServ
         : [];
       await Promise.all([this.manager.connect(name, config), ...overlays]);
     }
+    const changed = new Set([...change.remove, ...Object.keys(change.upsert)]);
+    await Promise.all([...this.sessionOverlays].filter(([, entry]) =>
+      entry.allNames.some((name) => changed.has(name) && !this.isChangingPluginServer(name)),
+    ).map(([sessionId]) => this.refreshSessionOverlay(sessionId)));
   }
 
   private trackMcpInitialLoad(): void {

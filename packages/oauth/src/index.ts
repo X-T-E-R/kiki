@@ -183,7 +183,7 @@ export { resolveConfiguredProviderApiKey } from './provider-api-key';
 export type { ProviderApiKeyConfig, ResolvedProviderApiKey } from './provider-api-key';
 export { CODEX_MODELS_CACHE_MAX_BYTES, readCodexModelsCache } from './codex-models-cache';
 export type { CodexModelsCache } from './codex-models-cache';
-export { refreshProviderModels } from './refreshProviderModels';
+export { planManagedModelRefresh, refreshProviderModels } from './refreshProviderModels';
 export { probeProviderModels } from './probeProviderModels';
 export type { DraftProviderProbe, DraftProviderProbeResult } from './probeProviderModels';
 export type {

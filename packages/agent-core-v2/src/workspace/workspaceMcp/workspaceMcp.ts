@@ -1,6 +1,7 @@
 import { createDecorator, type ServiceIdentifier } from '#/_base/di/instantiation';
 import type { McpConnectionManager, McpConnectionView } from '#/mcpCore/connection-manager';
 import type { McpServerConfig } from '#/mcpCore/config-schema';
+import type { SessionWillCreateEvent } from '#/workspace/sessionLifecycle/sessionLifecycle';
 import type { ISessionMcpHandle } from '#/session/mcp/sessionMcpHandle';
 
 export interface ISessionMcpOverlay {
@@ -30,6 +31,7 @@ export interface IWorkspaceMcpService {
 
   connectionManager(): McpConnectionManager;
 
+  attachSession(event: SessionWillCreateEvent): void;
   sessionHandle(): ISessionMcpHandle;
 
   sessionOverlay(

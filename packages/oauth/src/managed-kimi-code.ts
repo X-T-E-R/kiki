@@ -224,10 +224,8 @@ interface SelectedDefaultModel {
   readonly thinking: boolean;
 }
 
-function capabilitiesForModel(model: ManagedKimiCodeModelInfo): string[] | undefined {
+export function capabilitiesForModel(model: ManagedKimiCodeModelInfo): string[] | undefined {
   const caps = new Set<string>();
-  // supports_thinking_type is the full three-state declaration and wins over
-  // the legacy supports_reasoning boolean; absent (older servers) falls back.
   switch (model.supportsThinkingType) {
     case 'only':
       caps.add('thinking');
@@ -309,11 +307,6 @@ export function kimiCodeEnvOAuthHost(env: ManagedKimiEnv = process.env): string 
   return env.KIKI_CODE_OAUTH_HOST ?? env.KIKI_OAUTH_HOST;
 }
 
-// Base URLs that share the default `oauth/kimi-code` credential slot.
-const SHARED_DEFAULT_BASE_URLS: readonly string[] = [
-  normalizeEndpoint(DEFAULT_KIMI_CODE_BASE_URL),
-];
-
 export function resolveKimiCodeOAuthKey(options: {
   readonly oauthHost?: string | undefined;
   readonly baseUrl?: string | undefined;
@@ -322,7 +315,7 @@ export function resolveKimiCodeOAuthKey(options: {
   const baseUrl = defaultBaseUrl(options.baseUrl);
   const defaultOauthHost = normalizeEndpoint(DEFAULT_KIMI_CODE_OAUTH_HOST);
 
-  if (oauthHost === defaultOauthHost && SHARED_DEFAULT_BASE_URLS.includes(baseUrl)) {
+  if (oauthHost === defaultOauthHost && baseUrl === normalizeEndpoint(DEFAULT_KIMI_CODE_BASE_URL)) {
     return KIMI_CODE_OAUTH_KEY;
   }
 

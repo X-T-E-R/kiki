@@ -3,6 +3,9 @@ import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SyncDescriptor } from '#/_base/di/descriptors';
+import { TestInstantiationService } from '#/_base/di/test';
+import { ILogService } from '#/_base/log/log';
 import { Emitter } from '#/_base/event';
 import {
   encodeLegacyWorkDirKey,
@@ -12,14 +15,15 @@ import {
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { IConfigService } from '#/app/config/config';
 import { MEMORY_SECTION, MemoryConfigSchema, type MemoryConfig } from '#/app/memory/configSection';
-import { MemoryGardenerService } from '#/app/memory/memoryGardener';
+import { IMemoryGardenerService, MemoryGardenerService } from '#/app/memory/memoryGardener';
 import { MemoryDomainError } from '#/app/memory/memoryMetadata';
-import { MemoryScopes, type MemoryScope } from '#/app/memory/memoryScopes';
-import { MemoryStore, type IMemoryStore } from '#/app/memory/memoryStore';
+import { IMemoryScopes, MemoryScopes, type MemoryScope } from '#/app/memory/memoryScopes';
+import { IMemoryStore, MemoryStore } from '#/app/memory/memoryStore';
 import { ProjectIdentityBindingIndex } from '#/app/memory/projectIdentityBindings';
 import { SqliteMemoryStore } from '#/app/memory/sqliteMemoryStore';
 import { IWorkspacePersistence } from '#/app/workspace/workspacePersistence';
 import type { Workspace } from '#/app/workspace/workspace';
+import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import { JsonAtomicDocumentStore } from '#/persistence/backends/node-fs/atomicDocumentStore';
 import { FileStorageService } from '#/persistence/backends/node-fs/fileStorageService';
 import { SqliteMemoryPersistence } from '#/persistence/backends/sqliteMemory/sqliteMemoryPersistence';
@@ -76,16 +80,19 @@ async function createSqliteHarness(options: HarnessOptions = {}) {
   const persistence = new SqliteMemoryPersistence(bootstrap);
   const scopes = new MemoryScopes(workspaces, storage);
   const store = new SqliteMemoryStore(persistence, scopes);
-  const gardener = new MemoryGardenerService(
-    store,
-    scopes,
-    documents,
-    config,
-    bootstrap,
-    workspaces,
-  );
+  const ix = new TestInstantiationService();
+  const warn = vi.fn();
+  ix.stub(ILogService, { warn });
+  ix.set(IMemoryStore, store);
+  ix.set(IMemoryScopes, scopes);
+  ix.set(IAtomicDocumentStore, documents);
+  ix.set(IConfigService, config);
+  ix.set(IBootstrapService, bootstrap);
+  ix.set(IWorkspacePersistence, workspaces);
+  ix.set(IMemoryGardenerService, new SyncDescriptor(MemoryGardenerService));
+  const gardener = ix.get(IMemoryGardenerService);
   cleanups.push(async () => {
-    await gardener.dispose();
+    await ix.dispose();
     configEmitter.dispose();
     await persistence.close();
     await persistence.dispose();
@@ -101,6 +108,7 @@ async function createSqliteHarness(options: HarnessOptions = {}) {
     scopes,
     store,
     gardener,
+    warn,
     setConfig: async (next: Partial<MemoryConfig>) => {
       currentConfig = MemoryConfigSchema.parse(next);
       configEmitter.fire({ domain: MEMORY_SECTION });
@@ -842,7 +850,7 @@ describe('Module C1 MemoryGardenerService MVP', () => {
     expect(reemergedFinding?.suggested_proposal?.action).toBe('prune');
   });
 
-  it('keeps scheduled weekly scan off by default and runs read-only scan without writes when opted in', async () => {
+  it.each([1, 720])('waits the full %i hours for an opted-in read-only scan', async (hours) => {
     const realSetTimeout = globalThis.setTimeout;
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const harness = await createSqliteHarness({
@@ -853,14 +861,21 @@ describe('Module C1 MemoryGardenerService MVP', () => {
     expect(harness.gardener.lastScheduledScan()).toBeUndefined();
     expect(vi.getTimerCount()).toBe(0);
 
-    await harness.setConfig({ enabled: true, gardener: { enabled: true, interval_hours: 1 } });
+    const cause = new Error('State unavailable');
+    vi.spyOn(harness.documents, 'get').mockRejectedValueOnce(cause);
+    await harness.setConfig({ enabled: true, gardener: { enabled: true, interval_hours: hours } });
+    await vi.waitFor(() => expect(harness.warn).toHaveBeenCalledWith('Failed to read memory gardener schedule', cause));
+    await vi.advanceTimersByTimeAsync(3_600_000);
     for (let i = 0; i < 100 && vi.getTimerCount() === 0; i += 1) {
       await new Promise<void>((resolve) => {
         realSetTimeout(resolve, 10);
       });
     }
     expect(vi.getTimerCount()).toBeGreaterThan(0);
-    await vi.advanceTimersByTimeAsync(3_600_000);
+    const intermediate = Math.min(hours * 3_600_000 - 1, 2_147_483_647);
+    await vi.advanceTimersByTimeAsync(intermediate);
+    expect(harness.gardener.lastScheduledScan()).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(hours * 3_600_000 - intermediate);
     vi.useRealTimers();
     await vi.waitFor(() => {
       expect(harness.gardener.lastScheduledScan()).toBeDefined();

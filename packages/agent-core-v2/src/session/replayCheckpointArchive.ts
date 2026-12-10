@@ -396,7 +396,8 @@ export async function slimColdReplayCheckpoint(
   let rawBytes: Buffer;
   try {
     rawBytes = await readFile(primaryPath);
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     return {
       agentDir,
       status: 'skipped',

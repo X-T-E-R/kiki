@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import { parseFrontmatter } from '@kiki/agent-profiles/frontmatter';
-import { sliceUtf16 } from '#/_base/text/utf16';
+import { descriptionFromBody } from '#/app/skillCatalog/parser';
 
 import type { PluginCommandDef } from './types';
 
@@ -59,15 +59,6 @@ export function expandCommandArguments(body: string, args: string): string {
 
 function nonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined;
-}
-
-function descriptionFromBody(body: string): string {
-  const firstLine = body
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find((line) => line.length > 0);
-  if (firstLine === undefined) return 'No description provided.';
-  return firstLine.length > 240 ? `${sliceUtf16(firstLine, 0, 239)}…` : firstLine;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

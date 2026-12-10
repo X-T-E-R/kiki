@@ -519,7 +519,7 @@ describe('SessionManager', () => {
     const services = createServices(disposables, { additionalServices: reg => {
       reg.definePartialInstance(IWorkspaceInstanceManager, { acquire: async () => ({ instance: workspace, dispose: () => {} }), get: () => workspace });
       reg.definePartialInstance(ISessionIndex, { get: async () => ({ workspaceId: workspace.id, cwd: '/workspace' }) as Awaited<ReturnType<ISessionIndex['get']>> });
-      reg.definePartialInstance(IConfigService, { ready: Promise.resolve(), get: (() => ({ maxConcurrentRestores: 1, maxResidentHeapBytes: heapPressure ? 1 : 0 })) as IConfigService['get'] });
+      reg.definePartialInstance(IConfigService, { ready: Promise.resolve(), get: (() => ({ maxConcurrentRestores: 1, minIdleMs: 0, maxResidentHeapBytes: heapPressure ? 1 : 0 })) as IConfigService['get'] });
       reg.definePartialInstance(IFlagService, { enabled: () => true });
       reg.definePartialInstance(IBootstrapService, { scope: name => name });
       reg.definePartialInstance(IAtomicDocumentStore, { get: (async () => ({ agents: { main: {} } })) as IAtomicDocumentStore['get'] });
@@ -1539,7 +1539,7 @@ describe('SessionManager', () => {
     await aged.dispose();
   });
 
-  it('drops every idle session before a new resume once resident heap is over budget, and keeps a pin', async () => {
+  it('reclaims only one idle session per admission under sustained heap pressure and keeps pinned sessions', async () => {
     const didCreate = new Emitter<SessionCreatedEvent>();
     const didClose = new Emitter<SessionClosedEvent>();
     const unloaded: string[] = [];
@@ -1550,9 +1550,9 @@ describe('SessionManager', () => {
       onDidCloseSession: didClose.event,
       onDidArchiveSession: Event.None,
       onDidForkSession: Event.None,
-      create: async () => {
-        const handle = { id: 'warm' } as unknown as ISessionScopeHandle;
-        didCreate.fire({ sessionId: 'warm', handle, source: 'startup' });
+      create: async ({ sessionId = 'warm' }: { sessionId?: string }) => {
+        const handle = { id: sessionId } as unknown as ISessionScopeHandle;
+        didCreate.fire({ sessionId, handle, source: 'startup' });
         return handle;
       },
       resume: async (sessionId: string) => {
@@ -1580,7 +1580,7 @@ describe('SessionManager', () => {
       { get: async () => ({ workspaceId: workspace.id, cwd: '/workspace' }) } as unknown as ISessionIndex,
       {
         ready: Promise.resolve(),
-        get: () => ({ idleTtlMs: 600_000, minIdleMs: 60_000, maxLiveSessions: 8, maxResidentHeapBytes: 1 }),
+        get: () => ({ idleTtlMs: 600_000, minIdleMs: 0, maxLiveSessions: 8, maxResidentHeapBytes: 1 }),
       } as never,
       { enabled: () => true } as never,
     );
@@ -1591,8 +1591,10 @@ describe('SessionManager', () => {
     expect(unloaded).toEqual([]);
     expect(manager.get('warm')).toBeDefined();
     await pin?.dispose();
-    await manager.resume('older-session');
-    expect(unloaded).toContain('warm');
+    expect(manager.get('old-session')).toBeDefined();
+    await manager.create({ workDir: '/workspace', sessionId: 'older-session' });
+    expect(unloaded).toEqual(['warm']);
+    expect(manager.get('old-session')).toBeDefined();
     expect(manager.get('warm')).toBeUndefined();
     expect(manager.get('older-session')).toBeDefined();
     await manager.dispose();
@@ -1646,7 +1648,7 @@ describe('SessionManager', () => {
       {
         ready: Promise.resolve(),
         get: () => ({
-          idleTtlMs: 600_000, minIdleMs: 60_000, maxLiveSessions: 8,
+          idleTtlMs: 600_000, minIdleMs: 0, maxLiveSessions: 8,
           maxConcurrentRestores: 4, maxResidentHeapBytes: 1,
         }),
       } as never,
@@ -1956,7 +1958,7 @@ describe('SessionManager controller retirement', () => {
     await registry.dispose();
   });
 
-  it('evicts idle sessions when committed heapTotal crosses maxResidentHeapBytes even if heapUsed is lower', async () => {
+  it('keeps idle sessions when committed heapTotal and RSS exceed the budget but heapUsed plus external does not', async () => {
     const didCreate = new Emitter<SessionCreatedEvent>();
     const didClose = new Emitter<SessionClosedEvent>();
     const unloaded: string[] = [];
@@ -2002,20 +2004,20 @@ describe('SessionManager controller retirement', () => {
       { get: async () => ({ workspaceId: workspace.id, cwd: '/workspace' }) } as unknown as ISessionIndex,
       {
         ready: Promise.resolve(),
-        get: () => ({ idleTtlMs: 600_000, minIdleMs: 60_000, maxLiveSessions: 24, maxResidentHeapBytes: budget, sweepIntervalMs: 300_000 }),
+        get: () => ({ idleTtlMs: 600_000, minIdleMs: 0, maxLiveSessions: 24, maxResidentHeapBytes: budget, sweepIntervalMs: 300_000 }),
       } as never,
       { enabled: () => true } as never,
     );
     try {
       await manager.create({ workDir: '/workspace' });
       await manager.resume('incoming');
-      expect(unloaded).toEqual(['idle-warm']);
-      expect(manager.get('idle-warm')).toBeUndefined();
+      expect(unloaded).toEqual([]);
+      expect(manager.get('idle-warm')).toBeDefined();
       expect(manager.get('incoming')).toBeDefined();
 
       await (manager as unknown as { evictOne(): Promise<void> }).evictOne();
-      expect(unloaded).toEqual(['idle-warm', 'incoming']);
-      expect(manager.get('incoming')).toBeUndefined();
+      expect(unloaded).toEqual([]);
+      expect(manager.get('incoming')).toBeDefined();
     } finally {
       memSpy.mockRestore();
       await manager.dispose();
@@ -2068,7 +2070,7 @@ describe('SessionManager controller retirement', () => {
       { get: async () => ({ workspaceId: workspace.id, cwd: '/workspace' }) } as unknown as ISessionIndex,
       {
         ready: Promise.resolve(),
-        get: () => ({ idleTtlMs: 600_000, minIdleMs: 60_000, maxLiveSessions: 24, maxResidentHeapBytes: budget, sweepIntervalMs: 300_000 }),
+        get: () => ({ idleTtlMs: 600_000, minIdleMs: 0, maxLiveSessions: 24, maxResidentHeapBytes: budget, sweepIntervalMs: 300_000 }),
       } as never,
       { enabled: () => true } as never,
     );
@@ -2088,7 +2090,7 @@ describe('SessionManager controller retirement', () => {
     }
   });
 
-  it('prefers aged idle sessions before freshly idle ones under overHeap reclamation and falls back when all are young', async () => {
+  it('reclaims aged idle sessions under process pressure but keeps young ones while host memory is ample', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-04T00:00:00Z'));
     const didCreate = new Emitter<SessionCreatedEvent>();
@@ -2166,6 +2168,8 @@ describe('SessionManager controller retirement', () => {
         get: () => ({ idleTtlMs: 600_000, minIdleMs: 60_000, maxLiveSessions: 24, maxResidentHeapBytes: budget, sweepIntervalMs: 300_000 }),
       } as never,
       { enabled: () => true } as never,
+      undefined,
+      { freeBytes: () => 12 * 1024 ** 3, totalBytes: () => 32 * 1024 ** 3 },
     );
 
     try {
@@ -2183,6 +2187,11 @@ describe('SessionManager controller retirement', () => {
       expect(manager.get('fresh-idle')).toBeDefined();
 
       overHeapBudget = true;
+      await manager.resume('incoming');
+      await (manager as unknown as { evictOne(): Promise<void> }).evictOne();
+      expect(await manager.evictIfIdle('fresh-idle')).toBe(false);
+      expect(unloaded).toEqual(['aged-idle']);
+      vi.advanceTimersByTime(60_000);
       await (manager as unknown as { evictOne(): Promise<void> }).evictOne();
       expect(unloaded).toEqual(['aged-idle', 'fresh-idle']);
       expect(manager.get('fresh-idle')).toBeUndefined();
@@ -2310,7 +2319,7 @@ describe('SessionManager controller retirement', () => {
     }
   });
 
-  it('evicts idle sessions when process rss crosses maxResidentHeapBytes even if heapTotal and heapUsed plus external stay below budget', async () => {
+  it('keeps idle sessions when only RSS exceeds the resident budget', async () => {
     const didCreate = new Emitter<SessionCreatedEvent>();
     const didClose = new Emitter<SessionClosedEvent>();
     const unloaded: string[] = [];
@@ -2356,20 +2365,20 @@ describe('SessionManager controller retirement', () => {
       { get: async () => ({ workspaceId: workspace.id, cwd: '/workspace' }) } as unknown as ISessionIndex,
       {
         ready: Promise.resolve(),
-        get: () => ({ idleTtlMs: 600_000, minIdleMs: 60_000, maxLiveSessions: 24, maxResidentHeapBytes: budget, sweepIntervalMs: 300_000 }),
+        get: () => ({ idleTtlMs: 600_000, minIdleMs: 0, maxLiveSessions: 24, maxResidentHeapBytes: budget, sweepIntervalMs: 300_000 }),
       } as never,
       { enabled: () => true } as never,
     );
     try {
       await manager.create({ workDir: '/workspace' });
       await manager.resume('incoming-rss');
-      expect(unloaded).toEqual(['idle-rss']);
-      expect(manager.get('idle-rss')).toBeUndefined();
+      expect(unloaded).toEqual([]);
+      expect(manager.get('idle-rss')).toBeDefined();
       expect(manager.get('incoming-rss')).toBeDefined();
 
       await (manager as unknown as { evictOne(): Promise<void> }).evictOne();
-      expect(unloaded).toEqual(['idle-rss', 'incoming-rss']);
-      expect(manager.get('incoming-rss')).toBeUndefined();
+      expect(unloaded).toEqual([]);
+      expect(manager.get('incoming-rss')).toBeDefined();
     } finally {
       memSpy.mockRestore();
       await manager.dispose();

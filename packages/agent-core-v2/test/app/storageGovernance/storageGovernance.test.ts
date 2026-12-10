@@ -249,6 +249,24 @@ describe('StorageGovernanceService safety hardening', () => {
     await expect(stat(join(emptyHome, 'store', 'storage-governance', 'quarantine'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  it('distinguishes missing quarantine manifests from a failed read or decode', async () => {
+    const home = await makeTempDir('kiki-sg-purge-');
+    const governance = new StorageGovernanceService(home);
+    const purge = () => governance.cleanRetired({ purgeQuarantine: true, apply: true });
+    expect((await purge()).items).toEqual([]);
+    const parent = join(home, 'store', 'storage-governance');
+    await mkdir(parent, { recursive: true });
+    const dir = join(parent, 'quarantine');
+    await writeFile(dir, '');
+    await expect(purge()).rejects.toMatchObject({ code: 'ENOTDIR' });
+    await rm(dir);
+    await mkdir(dir);
+    const manifest = join(dir, 'bad.json');
+    await writeFile(manifest, '{');
+    await expect(purge()).rejects.toThrow(manifest);
+    expect(await readFile(manifest, 'utf8')).toBe('{');
+  });
+
   it('enforces exact allowlisted run-owned paths and rejects symlinks/unknown entries on restore and purge', async () => {
     const homeDir = await makeTempDir('kiki-sg-allowlist-');
     const workspaceDir = join(homeDir, 'workspaces', 'user-project');

@@ -56,12 +56,8 @@ function globToRegExp(glob: string): RegExp {
 
 export function compileGrepPattern(req: FsGrepRequest): RegExp {
   const flags = req.case_sensitive ? 'g' : 'gi';
-  const body = req.regex ? req.pattern : escapeRegExp(req.pattern);
+  const body = req.regex ? req.pattern : RegExp.escape(req.pattern);
   return new RegExp(body, flags);
-}
-
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 export function stripTrailingNewline(s: string): string {
@@ -170,7 +166,7 @@ function matchSuggestName(name: string, queryLower: string): SuggestMatch | null
   if (positions === null) return null;
   const nameLower = name.toLowerCase();
   const tier = nameLower === queryLower ? 3 : nameLower.startsWith(queryLower) ? 2 : 1;
-  const span = positions[positions.length - 1]! - positions[0]! + 1;
+  const span = positions.at(-1)! - positions[0]! + 1;
   return { tier, span, positions };
 }
 
@@ -209,7 +205,7 @@ function matchSuggestPath(path: string, querySegments: readonly string[]): Sugge
       : lastSeg === pathSegments.length - 1 && lastSegPrefix
         ? 2
         : 1;
-  const span = positions[positions.length - 1]! - positions[0]! + 1;
+  const span = positions.at(-1)! - positions[0]! + 1;
   return { tier, span, positions };
 }
 
@@ -222,7 +218,7 @@ export function evaluateSuggestCandidate(
   if (segments.some((s) => VCS_METADATA_DIRS.has(s.toLowerCase()))) return null;
   if (kind !== 'directory' && isSensitiveFile(relPath)) return null;
   if (!query.showHidden && segments.some((s) => s.startsWith('.'))) return null;
-  const name = segments[segments.length - 1]!;
+  const name = segments.at(-1)!;
   const pathMode = query.pathSegments.length > 0;
   const match = pathMode
     ? matchSuggestPath(relPath, query.pathSegments)
@@ -285,7 +281,7 @@ export class SuggestTopHeap {
   }
 
   drain(): SuggestCandidate[] {
-    return this.heap.slice().sort(compareSuggestCandidates);
+    return this.heap.toSorted(compareSuggestCandidates);
   }
 
   private siftUp(index: number): void {

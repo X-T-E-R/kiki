@@ -88,9 +88,9 @@ export interface PluginHostUnexpectedExit {
 
 function sanitizePluginStderr(text: string): string {
   return text
-    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [redacted]')
-    .replace(/((?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|authorization|password|secret)\s*[:=]\s*["']?)(?!Bearer\b)[^\s"',;}{]{6,}/gi, '$1[redacted]')
-    .replace(/(https?:\/\/|socks5h?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, '$1[redacted]:[redacted]@')
+    .replaceAll(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [redacted]')
+    .replaceAll(/((?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|authorization|password|secret)\s*[:=]\s*["']?)(?!Bearer\b)[^\s"',;}{]{6,}/gi, '$1[redacted]')
+    .replaceAll(/(https?:\/\/|socks5h?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, '$1[redacted]:[redacted]@')
     .trim();
 }
 
@@ -145,6 +145,8 @@ export class PluginHost {
   private ready?: Promise<void>;
   private started = false;
   private activating = false;
+  private activatedSettings?: string;
+
   private exited: Promise<void> = Promise.resolve();
   private idle?: ReturnType<typeof setTimeout>;
   private stopped = false;
@@ -698,6 +700,10 @@ export class PluginHost {
       await this.lifecycleRequest('activate', { settings, userHome, dataDir });
       this.activitySubscription?.dispose();
       this.activitySubscription = this.lifecycle?.observeActivity?.((activity) => this.send({ method: 'app-activity', params: { activity } }));
+      this.activatedSettings = JSON.stringify(settings);
+    } catch (error) {
+      if (this.activatedSettings === undefined && this.child !== undefined) this.terminate(error instanceof Error ? error : new Error(String(error)));
+      throw error;
     } finally {
       this.activating = false;
     }
@@ -812,6 +818,8 @@ export class PluginHost {
       this.send({ id, method: 'source-request', params: { sourceId, action, args, settings } });
     });
   }
+
+  get activeSettings(): string | undefined { return this.activatedSettings; }
 
   get running(): boolean { return this.child !== undefined; }
   get isReady(): boolean { return this.child !== undefined && this.started && !this.stopped; }
@@ -1074,7 +1082,7 @@ export class PluginHost {
   private receiveImChunk(params: { adapterId?: unknown; callId?: unknown; index?: unknown; characters?: unknown; data?: unknown }): void {
     const { adapterId, callId, index, characters, data } = params;
     try {
-      if (typeof adapterId !== 'string' || typeof callId !== 'number' || !Number.isSafeInteger(callId) || typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0 || typeof characters !== 'number' || !Number.isSafeInteger(characters) || characters < 1 || characters > PLUGIN_IM_COMPLETE_LIMITS.serializedChars || typeof data !== 'string' || data.length < 1 || data.length > PLUGIN_IM_COMPLETE_LIMITS.chunkChars) throw new Error('Invalid IM message frame');
+      if (typeof adapterId !== 'string' || typeof callId !== 'number' || !Number.isSafeInteger(callId) || typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0 || typeof characters !== 'number' || !Number.isSafeInteger(characters) || characters < 1 || characters > PLUGIN_IM_COMPLETE_LIMITS.serializedChars || typeof data !== 'string' || data.length === 0 || data.length > PLUGIN_IM_COMPLETE_LIMITS.chunkChars) throw new Error('Invalid IM message frame');
       const listener = this.imListeners.get(adapterId);
       const definition = this.imAdapters.find((item) => item.id === adapterId);
       if (this.stopped || listener === undefined || definition?.inbound !== true) throw new Error('IM adapter is not receiving');
@@ -1112,10 +1120,10 @@ export class PluginHost {
     }
     this.ready = new Promise<void>((resolve, reject) => {
       const native = !path.basename(process.execPath).toLowerCase().startsWith('node');
-      const runner = native && process.versions['electron'] === undefined
-        ? process.env['KIKI_PLUGIN_HOST_RUNNER'] ?? path.join(path.dirname(fileURLToPath(import.meta.url)), 'hostRunner.mjs')
-        : path.join(path.dirname(fileURLToPath(import.meta.url)), 'hostRunner.mjs');
-      const args = native && process.versions['electron'] === undefined
+      const nativeRunner = native && process.versions['electron'] === undefined;
+      const runner = (nativeRunner ? process.env['KIKI_PLUGIN_HOST_RUNNER'] : undefined)
+        ?? fileURLToPath(new URL('hostRunner.mjs', import.meta.url));
+      const args = nativeRunner
         ? ['__plugin_run_node', runner, this.entry]
         : [runner, this.entry];
       const hostCwd = process.platform === 'win32'
@@ -1517,6 +1525,7 @@ export class PluginHost {
       child.unref();
     }
     this.started = false;
+    this.activatedSettings = undefined;
     this.activating = false;
     this.ready = undefined;
   }

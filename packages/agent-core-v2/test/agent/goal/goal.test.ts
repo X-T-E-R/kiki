@@ -1595,6 +1595,20 @@ describe('AgentGoalService core workflow hooks', () => {
     expect(JSON.stringify(context.get().at(-1)?.content)).toContain('TaskWait');
   });
 
+  it.each(['tasks_done', 'subagents_done'] as const)('applies %s timing to running media', async (followUpTiming) => {
+    ctx!.get(IAgentTaskService).registerTask({
+      idPrefix: 'media', kind: 'media', description: 'Render image',
+      start: () => {},
+      toInfo: (base) => ({ ...base, kind: 'media', jobId: 'image' }),
+    }, { detached: true });
+    await goals.createGoal({ objective: 'finish the image', followUpTiming });
+    const turn = makeTurn(1);
+    eventBus.publish(new TurnStarted({ turnId: turn.id, origin: USER_PROMPT_ORIGIN }));
+    await runGoalStep(loopService, turn);
+    endTurn(eventBus, turn);
+    expect(loopService.launches).toHaveLength(followUpTiming === 'tasks_done' ? 0 : 1);
+  });
+
   it('notifies the first finished subagent without a goal continuation while another subagent is running', async () => {
     let settleFirst!: (value: { result: string }) => void;
     let settleSecond!: (value: { result: string }) => void;

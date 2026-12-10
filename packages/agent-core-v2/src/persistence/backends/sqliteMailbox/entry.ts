@@ -5,7 +5,7 @@ import { DatabaseSync, backup, type SQLInputValue } from 'node:sqlite';
 import { parentPort, workerData } from 'node:worker_threads';
 import { isDeepStrictEqual } from 'node:util';
 
-import type { LegacyDeliveryCursor, MailboxOperation, MailboxOwner, MailboxRequest, MailboxResponse, MailboxRow } from './protocol.ts';
+import { MAILBOX_SQLITE_APPLICATION_ID as APPLICATION_ID, type LegacyDeliveryCursor, type MailboxOperation, type MailboxOwner, type MailboxRequest, type MailboxResponse, type MailboxRow } from '#/persistence/backends/sqliteMailbox/protocol';
 
 import { RESOURCE_DEFAULTS } from '#/_base/node/resourceDefaults';
 import { warnIfWorkerHeapLimit } from '#/_base/node/workerHeapPolicy';
@@ -14,7 +14,6 @@ warnIfWorkerHeapLimit(RESOURCE_DEFAULTS.workerHeapMb);
 const port = parentPort;
 if (port === null) throw new Error('Canonical mailbox requires a worker');
 const configuration = workerData as { readonly database: string; readonly create: boolean; readonly readOnly?: boolean };
-const APPLICATION_ID = 0x4b4d4231;
 const DEFAULT_PURGE_EXPIRED_LIMIT = 1024;
 const PERIODIC_PURGE_BATCH_INTERVAL = 64;
 const PERIODIC_PURGE_LIMIT = 256;
@@ -288,7 +287,7 @@ async function execute(operation: MailboxOperation): Promise<unknown> {
       return undefined;
     }
     case 'scan': {
-      const values: SQLInputValue[] = [operation.prefix, `${operation.prefix}\uffff`, operation.after ?? '', Date.now()];
+      const values: SQLInputValue[] = [operation.prefix, `${operation.prefix}\uFFFF`, operation.after ?? '', Date.now()];
       let sql = 'SELECT key,json,expire_at FROM records WHERE key>=? AND key<? AND key>? AND (expire_at=0 OR expire_at>?)';
       if (operation.kind !== undefined) { sql += ' AND kind=?'; values.push(operation.kind); }
       values.push(operation.limit);

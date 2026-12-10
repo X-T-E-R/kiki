@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -50,7 +50,7 @@ import { FileStorageService } from '#/persistence/backends/node-fs/fileStorageSe
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import { IFileSystemStorageService } from '#/persistence/interface/storage';
 
-const fixture = join(dirname(fileURLToPath(import.meta.url)), '../../fixtures/plugin-host');
+const fixture = join(import.meta.dirname, '../../fixtures/plugin-host');
 
 function readyHost(): Promise<PluginHost> {
   return parseManifest(fixture).then((manifest) => {
@@ -598,7 +598,7 @@ describe('PluginHostService extension port bridge', () => {
       usage: host.app.accessor.get(IPluginUsageService),
       dispose: async () => {
         await host.app.accessor.get(IPluginHostService).stopAll();
-        registry.dispose();
+        await registry.dispose();
         await host.dispose();
         await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 25 });
       },
@@ -1210,6 +1210,34 @@ describe('PluginHostService extension port bridge', () => {
       await harness.dispose();
     }
   }, 15_000);
+
+  it('restarts after first activation fails but preserves a healthy resident on failed reconfiguration', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'resident-activation-'));
+    const entry = join(root, 'entry.mjs');
+    const marker = join(root, 'attempts');
+    const host = new PluginHost('resident', entry, [], [], [], { resident: true, updateSettings: async () => {} });
+    try {
+      await writeFile(entry, `
+        import { appendFileSync } from 'node:fs';
+        export function register() {}
+        export function activate({ settings }) {
+          appendFileSync(${JSON.stringify(marker)}, process.pid + '\\n');
+          if (settings.fail) throw new Error('activation refused');
+        }
+      `);
+      await expect(host.activate({ fail: true }, root, root)).rejects.toThrow('activation refused');
+      expect(host.running).toBe(false);
+      await host.activate({}, root, root);
+      await expect(host.activate({ fail: true }, root, root)).rejects.toThrow('activation refused');
+      expect(host.running).toBe(true);
+      const [failed, healthy, reconfigured] = (await readFile(marker, 'utf8')).trim().split('\n');
+      expect(healthy).not.toBe(failed);
+      expect(reconfigured).toBe(healthy);
+    } finally {
+      await host.stopAndWait();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 
   it('bounds hung resident plugin shutdown instead of waiting 15 seconds', async () => {
     const harness = await createExtensionBridgeHarness();

@@ -307,6 +307,18 @@ describe('replay checkpoint tail', () => {
     expect(writes).not.toHaveBeenCalled();
   });
 
+  it('does not rewrite an exactly restored checkpoint until the next change', async () => {
+    const first = await checkpointed();
+    const reopened = harness(first.storage);
+    const writes = vi.spyOn(reopened.docs, 'set');
+    await reopened.dispatcher.restore();
+    await expect(reopened.dispatcher.saveReplayCheckpoint?.()).resolves.toBe(true);
+    expect(writes).not.toHaveBeenCalled();
+    await reopened.dispatcher.dispatch(new ContextAppendMessage({ message: message('user', 'after restore') }));
+    await expect(reopened.dispatcher.saveReplayCheckpoint?.()).resolves.toBe(true);
+    expect(writes).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['default', 'off', 'on'] as const)('migrates legacy rebuild control once and preserves a recorded choice: %s', async (choice) => {
     const legacyKey = defineState('contextRebuild.control', () => ({ enabled: false, rebuilt: [], unsupported: [] }))
       .replayable({ schema: z.object({ enabled: z.boolean(), rebuilt: z.array(z.never()), unsupported: z.array(z.never()) }) })

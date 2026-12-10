@@ -35,6 +35,7 @@ const boundPromptInputsSchema = z.object({
       overlayMode: z.enum(['append', 'prepend', 'wrap', 'persona', 'replace']).optional(),
       anchorSteps: z.number().int().positive().optional(), anchorScope: z.enum(['session', 'turn']).optional(),
       steeringOnTurn: z.boolean().optional(), steeringOnInput: z.boolean().optional(), steeringIntervalSteps: z.number().int().nonnegative().safe().optional(),
+      steeringSameSourceCooldownSteps: z.number().int().nonnegative().safe().optional(),
       steeringSources: modelSteeringSourcesSchema(z.union([z.object({ text: z.string() }).strict(), z.string(), z.array(z.string())])).optional(),
     }).optional(),
     recipe: z.object({ installation_id: z.string(), resolved: z.unknown(), anchorSystem: z.string().optional() }).optional(),

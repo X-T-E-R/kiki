@@ -392,13 +392,18 @@ describe('WorkspaceMcpConfigService', () => {
       onDidChange: change.event, onDidApply: Event.None as IPluginUsageService['onDidApply'] };
     const service = createService(undefined, usage);
     await service.ready;
-    disposables.add(service.onDidChange((event) => {
+    const failed = disposables.add(service.onDidChange((event) => {
       event.waitUntil(Promise.resolve().then(() => { event.reportFailure?.(new Error('Example runtime failure')); }));
     }));
     pluginServers = {};
     const work: Promise<unknown>[] = [];
     change.fire({ workspaceId: 'workspace-a', pluginId: 'example', revision: 1, waitUntil: (promise) => { work.push(promise); } });
     await expect(Promise.all(work)).rejects.toThrow('Workspace MCP application failed');
+    failed.dispose();
+    const retry: Promise<unknown>[] = [];
+    change.fire({ workspaceId: 'workspace-a', pluginId: 'example', revision: 1, waitUntil: (promise) => { retry.push(promise); } });
+    await Promise.all(retry);
+    expect(changes.map((event) => event.remove)).toEqual([['plugin-example-only'], ['plugin-example-only']]);
   });
 
   it('keeps the winning file server when the same-named plugin entry vanishes', async () => {

@@ -262,7 +262,7 @@ export class SessionOutcomeMirror extends Disposable implements ISessionOutcomeM
 
   private syncActivityBootState(busy: boolean): void {
     if (busy) {
-      this.markRunningWork();
+      this.setActiveBootId(currentRuntimeBootId());
       return;
     }
     if (this.lastBootId === currentRuntimeBootId()) {
@@ -272,7 +272,7 @@ export class SessionOutcomeMirror extends Disposable implements ISessionOutcomeM
 
   private currentActiveRunAgentIds(): readonly string[] | undefined {
     if (this.activeRunAgents.size === 0) return undefined;
-    return [...this.activeRunAgents].sort();
+    return [...this.activeRunAgents].toSorted();
   }
 
   private syncActiveRunAgents(): void {
@@ -302,13 +302,13 @@ export class SessionOutcomeMirror extends Disposable implements ISessionOutcomeM
     return list.length > 256 ? list.slice(-256) : list;
   }
 
-  private markRunningWork(startedAgentId?: string): void {
+  private markRunningWork(startedAgentId: string): void {
     const boot = currentRuntimeBootId();
     const activeIds = this.currentActiveRunAgentIds();
     const nextKey = activeIds?.join('\u0000');
     const snapshot = typeof this.metadata.snapshot === 'function' ? this.metadata.snapshot() : undefined;
     const currentInterrupted = snapshot?.interruptedWork;
-    const isChildStart = startedAgentId !== undefined && startedAgentId !== MAIN_AGENT_ID;
+    const isChildStart = startedAgentId !== MAIN_AGENT_ID;
     let nextInterrupted = currentInterrupted;
     let clearedInterrupted = false;
     if (currentInterrupted !== undefined) {

@@ -10,6 +10,7 @@ import type {
 
 import type { SessionSummary } from './sessionIndex';
 import { selectGroupOpener } from './sessionGroup';
+import { compareUnits } from './sidebarOrdering';
 import {
   SESSION_PIN_METADATA_KEY,
   buildSidebarUnitColumns,
@@ -207,7 +208,7 @@ function compareMemberDesc(a: SessionSummary, b: SessionSummary): number {
 
 function deriveGroupTitle(opener: SessionSummary, members: readonly SessionSummary[]): string {
   if (typeof opener.title === 'string' && opener.title.trim().length > 0) return opener.title;
-  const ordered = [...members].sort((a, b) => {
+  const ordered = members.toSorted((a, b) => {
     const ac = a.createdAt > 0 ? a.createdAt : Number.MAX_SAFE_INTEGER;
     const bc = b.createdAt > 0 ? b.createdAt : Number.MAX_SAFE_INTEGER;
     return ac !== bc ? ac - bc : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
@@ -224,7 +225,7 @@ function buildAuthoritativeUnit(
   sort: 'updated_desc' | 'created_desc' | 'title',
   memberLimit: number,
 ): SidebarCompoundUnit<SessionSummary> {
-  const ordered = [...members].sort(compareMemberDesc);
+  const ordered = members.toSorted(compareMemberDesc);
   const maxOwn = ordered.reduce((acc, member) => Math.max(acc, ownTimeOf(member)), 0);
   const maxCreated = ordered.reduce((acc, member) => Math.max(acc, member.createdAt), 0);
   if (typedUnitId.startsWith('g:')) {
@@ -261,20 +262,6 @@ function buildAuthoritativeUnit(
     members: [sole],
     hasMoreMembers: false,
   };
-}
-
-function compareAuthoritativeUnits(
-  a: SidebarCompoundUnit<SessionSummary>,
-  b: SidebarCompoundUnit<SessionSummary>,
-  sort: 'updated_desc' | 'created_desc' | 'title',
-): number {
-  if (sort === 'title') {
-    const at = a.sortText ?? '';
-    const bt = b.sortText ?? '';
-    if (at !== bt) return at < bt ? -1 : 1;
-  }
-  if (a.sortAt !== b.sortAt) return b.sortAt - a.sortAt;
-  return a.typedUnitId < b.typedUnitId ? 1 : a.typedUnitId > b.typedUnitId ? -1 : 0;
 }
 
 export function buildSidebarPageFromSummaries(
@@ -318,7 +305,7 @@ export function buildSidebarPageFromSummaries(
     }
     allUnits.push(unit);
   }
-  allUnits.sort((a, b) => compareAuthoritativeUnits(a, b, options.sort));
+  allUnits.sort((a, b) => compareUnits(a, b, options.sort));
   const emitted: SidebarCompoundUnit<SessionSummary>[] = [];
   let rowCount = 0;
   let hasMore = false;
@@ -359,7 +346,7 @@ export function buildSidebarGroupMembersFromSummaries(
         summary.groupId === options.groupId &&
         summaryMatchesFilter(summary, options.filter, workspaceSet, busySet, needle),
     )
-    .sort(compareMemberDesc);
+    .toSorted(compareMemberDesc);
   if (!membersMatchPin(eligible, options.filter.pinned)) {
     return { memberCount: 0, members: [], hasMore: false };
   }
@@ -428,7 +415,7 @@ export function resolveSidebarUnitsFromSummaries(
     eligibleSessions.add(sessionId);
     units.push(buildAuthoritativeUnit(typedSessionUnitId(sessionId), [found], 'updated_desc', options.memberLimit));
   }
-  units.sort((a, b) => compareAuthoritativeUnits(a, b, 'updated_desc'));
+  units.sort((a, b) => compareUnits(a, b, 'updated_desc'));
   return {
     units,
     missingSessionIds: options.sessionIds.filter((id) => !eligibleSessions.has(id)),

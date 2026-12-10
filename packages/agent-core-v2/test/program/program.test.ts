@@ -53,7 +53,7 @@ function setup(
     },
     {
       agentProfiles: { entries: () => [] },
-      createSessionController: (input: ProgramSessionControllerInput) => ({ dispose: input.onDispose }) as never,
+      createSessionController: (input: ProgramSessionControllerInput) => ({ onWillCreateSession: () => ({ dispose() {} }), dispose: input.onDispose }) as never,
     } as never,
   );
   const create = vi.fn(() => {

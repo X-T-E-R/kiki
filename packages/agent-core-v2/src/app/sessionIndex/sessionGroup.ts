@@ -3,14 +3,18 @@ import { normalize } from 'pathe';
 
 import type { IFileSystemStorageService } from '#/persistence/interface/storage';
 import { FORKED_FROM_KEY, PROMOTED_FROM_KEY } from '#/session/sessionMetadata/sessionMetadata';
+import { compareDeterministicMember } from './sidebarOrdering';
 
-import {
-  CHILD_SESSION_KIND,
-  CHILD_SESSION_KIND_KEY,
-  CREATED_BY_SESSION_ID_KEY,
-  PARENT_SESSION_ID_KEY,
-  type SessionSummary,
-} from './sessionIndex';
+import type { SessionSummary } from './sessionIndex';
+
+export const PARENT_SESSION_ID_KEY = 'parent_session_id';
+
+export const CHILD_SESSION_KIND_KEY = 'child_session_kind';
+
+export const CHILD_SESSION_KIND = 'child';
+
+export const CREATED_BY_SESSION_ID_KEY = 'created_by_session_id';
+export const CREATED_BY_AGENT_ID_KEY = 'created_by_agent_id';
 
 export const SESSION_GROUP_ID_KEY = 'kiki.group_id';
 export const SESSION_GROUP_DETACHED_KEY = 'kiki.group_detached';
@@ -147,16 +151,6 @@ export function legacyLocalParentIdOf(summary: Pick<SessionSummary, 'id' | 'cust
     if (forkedParent !== undefined) return forkedParent;
   }
   return undefined;
-}
-
-function compareDeterministicMember(
-  a: Pick<SessionSummary, 'createdAt' | 'id'>,
-  b: Pick<SessionSummary, 'createdAt' | 'id'>,
-): number {
-  const aCreated = a.createdAt > 0 ? a.createdAt : Number.MAX_SAFE_INTEGER;
-  const bCreated = b.createdAt > 0 ? b.createdAt : Number.MAX_SAFE_INTEGER;
-  if (aCreated !== bCreated) return aCreated - bCreated;
-  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
 export function selectGroupOpener<T extends Pick<SessionSummary, 'id' | 'createdAt' | 'custom'>>(

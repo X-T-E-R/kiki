@@ -2830,13 +2830,20 @@ describe('SessionLifecycleService subagent promotion', () => {
       },
     );
     const originalMaterialize = p.materialize.getMockImplementation();
+    const createPromotedMain = vi.fn(async () => ({
+      id: 'main',
+      accessor: accessor([
+        [IAgentProfileService, { data: () => ({ executorId: 'codex', executorDescriptorRevision: 'r1' }) }],
+        [IEventDispatcher, { dispatch: async () => {} }],
+      ]),
+    }));
     const targetWithExternalCatalog = {
       id: 'promoted',
       dispose: vi.fn(),
       accessor: accessor([
         [ISessionContext, { sessionId: 'promoted' }],
         [ISessionMetadata, { drain: async () => {}, registerAgent: p.registerAgent, update: p.update }],
-        [IAgentLifecycleService, { list: () => [], create: p.createAgent }],
+        [IAgentLifecycleService, { list: () => [], create: createPromotedMain }],
         [ISessionAgentProfileCatalog, {
           ready: Promise.resolve(),
           get: (name: string) => name === 'codex-main' ? { name: 'codex-main', main: true, executor: 'codex' } : undefined,
@@ -2856,13 +2863,6 @@ describe('SessionLifecycleService subagent promotion', () => {
     });
     p.announce.mockImplementation(async () => {
       events.push('announce');
-    });
-    p.createAgent.mockResolvedValue({
-      id: 'main',
-      accessor: accessor([
-        [IAgentProfileService, { data: () => ({ executorId: 'codex', executorDescriptorRevision: 'r1' }) }],
-        [IEventDispatcher, { dispatch: async () => {} }],
-      ]),
     });
     const stagingState = new Set<string>();
     Object.assign(p.fx.service, {
@@ -2935,7 +2935,7 @@ describe('SessionLifecycleService subagent promotion', () => {
       const written = p.rewrite.mock.calls[0]![2] as Array<Record<string, unknown>>;
       expect(written.some((record) => (record['message'] as { id?: string } | undefined)?.id === 'btw-reminder')).toBe(false);
       expect(written.some((record) => (record['message'] as { id?: string } | undefined)?.id === 'other-reminder')).toBe(true);
-      expect(p.createAgent).toHaveBeenCalledWith({
+      expect(createPromotedMain).toHaveBeenCalledWith({
         agentId: 'main',
         copiedIdentity: true,
         binding: expect.objectContaining({

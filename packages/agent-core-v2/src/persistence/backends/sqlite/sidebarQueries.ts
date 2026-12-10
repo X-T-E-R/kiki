@@ -1,3 +1,4 @@
+import { compareDeterministicMember, compareUnits } from '#/app/sessionIndex/sidebarOrdering';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import type {
@@ -83,13 +84,6 @@ function legacyParentOf(doc: StoredSessionDoc): string | undefined {
   return undefined;
 }
 
-function compareDeterministicMember(a: StoredSessionDoc, b: StoredSessionDoc): number {
-  const aCreated = a.createdAt > 0 ? a.createdAt : Number.MAX_SAFE_INTEGER;
-  const bCreated = b.createdAt > 0 ? b.createdAt : Number.MAX_SAFE_INTEGER;
-  if (aCreated !== bCreated) return aCreated - bCreated;
-  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-}
-
 function compareMemberRecencyDesc(a: StoredSessionDoc, b: StoredSessionDoc): number {
   const diff = ownTimeOf(b) - ownTimeOf(a);
   if (diff !== 0) return diff;
@@ -112,7 +106,7 @@ function selectOpener(members: readonly StoredSessionDoc[]): StoredSessionDoc {
 
 function deriveGroupTitle(opener: StoredSessionDoc, members: readonly StoredSessionDoc[]): string {
   if (typeof opener.title === 'string' && opener.title.trim().length > 0) return opener.title;
-  const ordered = [...members].sort(compareDeterministicMember);
+  const ordered = members.toSorted(compareDeterministicMember);
   for (const member of ordered) {
     if (typeof member.title === 'string' && member.title.trim().length > 0) return member.title;
   }
@@ -187,7 +181,7 @@ function buildUnit(
   memberLimit: number,
   recencyField: string,
 ): SidebarCompoundUnit<StoredSessionDoc> {
-  const ordered = [...eligibleMembers].sort(compareMemberRecencyDesc);
+  const ordered = eligibleMembers.toSorted(compareMemberRecencyDesc);
   const maxOwn = ordered.reduce((acc, member) => Math.max(acc, ownTimeOf(member)), 0);
   const maxCreated = ordered.reduce((acc, member) => Math.max(acc, member.createdAt), 0);
   const hasPinned = ordered.some((member) => member.custom?.[PIN_KEY] === true);
@@ -227,20 +221,6 @@ function buildUnit(
     members: [sole],
     hasMoreMembers: false,
   };
-}
-
-function compareUnits(
-  a: SidebarCompoundUnit<StoredSessionDoc>,
-  b: SidebarCompoundUnit<StoredSessionDoc>,
-  sort: 'updated_desc' | 'created_desc' | 'title',
-): number {
-  if (sort === 'title') {
-    const at = a.sortText ?? '';
-    const bt = b.sortText ?? '';
-    if (at !== bt) return at < bt ? -1 : 1;
-  }
-  if (a.sortAt !== b.sortAt) return b.sortAt - a.sortAt;
-  return a.typedUnitId < b.typedUnitId ? 1 : a.typedUnitId > b.typedUnitId ? -1 : 0;
 }
 
 function unitStrictlyAfterCursor(
@@ -653,7 +633,7 @@ export async function executeSidebarGroupMembers(
   }
   const eligible = [...byId.values()]
     .filter((doc) => memberMatchesFilter(doc, query.filter, workspaceSet, busySet, needle))
-    .sort(compareMemberRecencyDesc);
+    .toSorted(compareMemberRecencyDesc);
   if (!unitMatchesPinFilter(eligible, query.filter.pinned)) {
     return { memberCount: 0, members: [], hasMore: false, revision };
   }
@@ -753,7 +733,7 @@ export async function executeSidebarResolveUnits(
     unitsByTypedId.set(typedId, buildUnit(typedId, [doc], 'updated_desc', query.memberLimit, query.recencyField));
   }
 
-  const units = [...unitsByTypedId.values()].sort((a, b) => compareUnits(a, b, 'updated_desc'));
+  const units = [...unitsByTypedId.values()].toSorted((a, b) => compareUnits(a, b, 'updated_desc'));
   const missingSessionIds = query.sessionIds.filter((id) => !eligibleSessionIds.has(id));
   const missingGroupIds = query.groupIds.filter((id) => !eligibleGroupIds.has(id));
   return { units, missingSessionIds, missingGroupIds, revision };

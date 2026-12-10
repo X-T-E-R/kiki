@@ -178,22 +178,19 @@ export async function reviewPermission(
   if ((context.toolCall.name === 'Write' || context.toolCall.name === 'Edit') && policyName === 'sensitive-file-access-ask') return undefined;
   const input = buildReviewerInput(dependencies.memory, dependencies.workspace, context, policyName, policyReason);
   if (input === undefined) return undefined;
-  const controller = new AbortController();
-  const onAbort = (): void => controller.abort();
-  context.signal.addEventListener('abort', onAbort, { once: true });
-  if (context.signal.aborted) controller.abort();
-  const timeout = setTimeout(() => controller.abort(), config.timeoutMs ?? (config.backend === 'jev' ? 4_000 : 8_000));
+  const timeout = AbortSignal.timeout(config.timeoutMs ?? (config.backend === 'jev' ? 4_000 : 8_000));
+  const signal = AbortSignal.any([context.signal, timeout]);
   const diagnostic: {
     -readonly [K in keyof ReviewerDiagnostic]: ReviewerDiagnostic[K]
   } = { inputChars: input.length, prefixChars: config.backend === 'model' ? REVIEW_POLICY.length : 0,
     stage: 'none', latencyMs: 0, outcome: 'unavailable' };
   const startedAt = Date.now();
   try {
-    if (controller.signal.aborted) return undefined;
-    const operation = reviewConfigured(config, input, dependencies, controller.signal, diagnostic);
+    if (signal.aborted) return undefined;
+    const operation = reviewConfigured(config, input, dependencies, signal, diagnostic);
     const verdict = await Promise.race([
       operation,
-      new Promise<undefined>((resolve) => controller.signal.addEventListener('abort', () => resolve(undefined), { once: true })),
+      new Promise<undefined>((resolve) => signal.addEventListener('abort', () => resolve(undefined), { once: true })),
     ]);
     diagnostic.outcome = verdict?.outcome ?? 'unavailable';
     return verdict;
@@ -203,8 +200,6 @@ export async function reviewPermission(
     diagnostic.latencyMs = Date.now() - startedAt;
     dependencies.log?.debug('permission reviewer', diagnostic);
     dependencies.onDiagnostic?.(diagnostic);
-    clearTimeout(timeout);
-    context.signal.removeEventListener('abort', onAbort);
   }
 }
 

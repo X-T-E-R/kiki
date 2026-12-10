@@ -6,8 +6,6 @@ import { join, relative } from 'pathe';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { DisposableStore } from '#/_base/di/lifecycle';
-import { encodeWorkDirKey } from '#/_base/utils/workdir-slug';
-import { canonicalWorkspaceRoot } from '#/_base/utils/paths';
 import { createServices } from '#/_base/di/test';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import {
@@ -23,7 +21,9 @@ import { ErrorCodes } from '#/errors';
 import { HostFileSystem } from '#/os/backends/node-local/hostFsService';
 import { IHostFileSystem } from '#/os/interface/hostFileSystem';
 import { InMemoryStorageService } from '#/persistence/backends/memory/inMemoryStorageService';
+import { JsonAtomicDocumentStore } from '#/persistence/backends/node-fs/atomicDocumentStore';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
+import { writeWorkspaceTrust } from '#/workspace/workspaceTrust/trustRecord';
 import { IFileSystemStorageService } from '#/persistence/interface/storage';
 
 function stdioServer(name: string, command = 'npx'): GlobalMcpServerConfig {
@@ -50,8 +50,7 @@ describe('McpRegistryService', () => {
   let store: IMcpConfigStore;
   let pluginEntries: PluginMcpServerEntry[];
   let pluginError: Error | undefined;
-  let trusted: boolean;
-  let trustedKey: string | undefined;
+  let trustDocs: IAtomicDocumentStore;
   let registry: IMcpRegistryService;
 
   function buildRegistry(spaceBaseHomeDir?: string): IMcpRegistryService {
@@ -70,21 +69,11 @@ describe('McpRegistryService', () => {
           },
         });
         reg.defineInstance(IHostFileSystem, new HostFileSystem());
-        reg.definePartialInstance(IAtomicDocumentStore, {
-          get: async <T>(_scope: string, key: string) => {
-            const wantedKey =
-              trustedKey === undefined
-                ? undefined
-                : encodeWorkDirKey(canonicalWorkspaceRoot(trustedKey));
-            if (!trusted || (wantedKey !== undefined && key !== wantedKey)) {
-              return undefined;
-            }
-            return {} as T;
-          },
-        });
+        reg.define(IAtomicDocumentStore, JsonAtomicDocumentStore);
         reg.define(IMcpRegistryService, McpRegistryService);
       },
     });
+    trustDocs = ix.get(IAtomicDocumentStore);
     store = ix.get(IMcpConfigStore);
     return ix.get(IMcpRegistryService);
   }
@@ -96,8 +85,6 @@ describe('McpRegistryService', () => {
     tempDirs = [home];
     pluginEntries = [];
     pluginError = undefined;
-    trusted = true;
-    trustedKey = undefined;
     registry = buildRegistry();
   });
 
@@ -163,6 +150,7 @@ describe('McpRegistryService', () => {
         mcpServers: { localOnly: { command: 'local-only' } },
       });
 
+      await writeWorkspaceTrust(trustDocs, sub, 1);
       const entries = await registry.list({ cwd: sub });
       const byName = new Map(entries.map((entry) => [entry.name, entry]));
       expect([...byName.keys()].toSorted()).toEqual([
@@ -208,7 +196,6 @@ describe('McpRegistryService', () => {
       pluginEntries = [
         pluginEntry('demo', 'api', { transport: 'stdio', command: 'plugin-only' }),
       ];
-      trusted = false;
 
       const entries = await registry.list({ cwd: sub });
 
@@ -223,7 +210,7 @@ describe('McpRegistryService', () => {
       await writeJson(join(project, '.mcp.json'), {
         mcpServers: { projectOnly: { command: 'project-only' } },
       });
-      trustedKey = project;
+      await writeWorkspaceTrust(trustDocs, project, 1);
 
       const entries = await registry.list({ cwd: sub });
 
@@ -238,7 +225,7 @@ describe('McpRegistryService', () => {
       await writeJson(join(sub, '.kiki', 'mcp.json'), {
         mcpServers: { localOnly: { command: 'local-only' } },
       });
-      trustedKey = sub;
+      await writeWorkspaceTrust(trustDocs, sub, 1);
 
       const entries = await registry.list({ cwd: sub });
 
@@ -253,7 +240,7 @@ describe('McpRegistryService', () => {
       await writeJson(join(project, '.mcp.json'), {
         mcpServers: { relativeOnly: { command: 'relative-only' } },
       });
-      trustedKey = project;
+      await writeWorkspaceTrust(trustDocs, project, 1);
 
       const entries = await registry.list({ cwd: relative(process.cwd(), project) });
 

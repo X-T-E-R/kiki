@@ -2,7 +2,7 @@
   "extends": "../../tsconfig.json",
   "compilerOptions": {
     "experimentalDecorators": true,
-    "lib": ["ES2023", "ES2024.String"]
+    "lib": ["ES2023", "ES2024.Promise", "ES2024.String", "ES2025.RegExp"]
   },
   "include": ["src", "test"]
 }

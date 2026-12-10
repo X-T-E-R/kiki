@@ -69,7 +69,7 @@ import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStor
 import { IFileSystemStorageService } from '#/persistence/interface/storage';
 import { ITelemetryService } from '#/app/telemetry/telemetry';
 import { OrderedHookSlot } from '#/hooks';
-import type { AgentTaskNotificationDeliveryContext } from './task';
+import { timingBlockerScope, type AgentTaskNotificationDeliveryContext } from './task';
 import {
   IAgentTaskService,
   type AgentTaskLoadOptions,
@@ -242,12 +242,6 @@ const ACTIVE_BACKGROUND_TASK_GUIDANCE = [
 
 export function isAgentTaskTerminal(status: AgentTaskStatus): boolean {
   return TERMINAL_STATUSES.has(status);
-}
-
-function timingBlockerScope(info: Pick<AgentTaskInfo, 'kind' | 'lifetime'>): 'agent' | 'finite_task' | undefined {
-  if (info.kind === 'agent') return 'agent';
-  if ((info.kind === 'process' || info.kind === 'media') && info.lifetime !== 'service') return 'finite_task';
-  return undefined;
 }
 
 function coerceTimeoutSettlement(
@@ -929,7 +923,8 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
   }
 
   async findPausedAgentTask(agentId: string, taskId?: string): Promise<AgentTaskInfo | undefined> {
-    const matches = (info: AgentTaskInfo | undefined) => info?.kind === 'agent' && info.agentId === agentId && info.status === 'running';
+    const matches = (info: AgentTaskInfo | undefined) =>
+      info?.kind === 'agent' && info.agentId === agentId && info.status === 'running' && (taskId === undefined || info.taskId === taskId);
     const active = this.list(true).find(matches);
     if (active !== undefined) return active;
     const ghost = [...this.ghosts.values()].find(matches);

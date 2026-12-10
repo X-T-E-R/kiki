@@ -187,7 +187,7 @@ export function promptTextWithoutPromotedAttachments(
       stripped = `${stripped.slice(0, index)}${stripped.slice(end)}`;
     }
   }
-  return stripped.replace(/\n{3,}/g, '\n\n').trim();
+  return stripped.replaceAll(/\n{3,}/g, '\n\n').trim();
 }
 
 export function codexAttachments(parts: readonly ContentPart[]): readonly Record<string, unknown>[] {
@@ -419,12 +419,6 @@ function resourceFileName(uri: string | undefined): string | undefined {
   } catch {
     return segment || undefined;
   }
-}
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : undefined;
 }
 
 function unsupported(type: string): Error2 {

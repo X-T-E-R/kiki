@@ -102,6 +102,7 @@ export abstract class AgentProfileLoaderBase extends Service {
       const loaded = options?.revalidate === true
         ? await runWithAgentFileDiscoveryRevalidation(() => this.load())
         : await this.load();
+      if (this._store.isDisposed) return;
       this.publish(this.withLastGoodEntries(loaded));
       if (validation !== undefined && (loaded.skipped ?? []).some((failure) =>
         validation.sourcePath === undefined || this.matchesFailedPath(validation.sourcePath, new Set([this.pathKey(failure.path)])))) {

@@ -112,6 +112,12 @@ export interface AgentTaskNotificationDeliveryContext {
   readonly signal?: AbortSignal;
 }
 
+export function timingBlockerScope(info: Pick<AgentTaskInfo, 'kind' | 'lifetime'>): 'agent' | 'finite_task' | undefined {
+  if (info.kind === 'agent') return 'agent';
+  if ((info.kind === 'process' || info.kind === 'media') && info.lifetime !== 'service') return 'finite_task';
+  return undefined;
+}
+
 export interface IAgentTaskService {
   readonly _serviceBrand: undefined;
   readonly hooks: Hooks<{ onWillConsumeNotification: AgentTaskNotificationDeliveryContext }>;

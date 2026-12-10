@@ -688,6 +688,28 @@ describe('SessionExternalDelegationService', () => {
     } else expect(sentMessages).toEqual([]);
   });
 
+  it('recovers an eligible terminal dispatch before mailbox acceptance without starting another run', async () => {
+    const main = handles.get('main')!.accessor.get(IAgentProfileService);
+    vi.spyOn(main, 'data').mockReturnValue({ ...main.data(), allowKikiSubagents: true });
+    const service = ix.get(ISessionExternalDelegationService);
+    const send = vi.spyOn(ix.get(IAgentCollaborationMessagingService), 'send').mockRejectedValueOnce(new Error('mailbox unavailable'));
+    const dispatch = await service.dispatch({ authority, target: 'named', taskName: 'recover_mail', profileName: 'coder', message: 'work' });
+    completions[0]!.resolve({ summary: 'original result' });
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(messagesByKey.size).toBe(0);
+
+    for (let i = 0; i < 2; i++) {
+      ix.set(ISessionExternalDelegationService, new SyncDescriptor(SessionExternalDelegationService));
+      await ix.cascade.whenIdle();
+      const restored = ix.get(ISessionExternalDelegationService);
+      expect((await restored.status({ authority, dispatchId: dispatch.dispatchId })).status).toBe('completed');
+      expect(messagesByKey.get(`harness-completion:${dispatch.dispatchId}`)?.message.content).toContain('original result');
+      expect(messagesByKey.size).toBe(1);
+    }
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(runAgentIds).toEqual(['external-child']);
+  });
+
   it('queues idempotent mailbox messages only for an owned named child', async () => {
     const service = ix.get(ISessionExternalDelegationService);
     const dispatch = await service.dispatch({

@@ -282,7 +282,7 @@ function normalizeMetadata(raw: Record<string, unknown>): SkillMetadata {
   return out as SkillMetadata;
 }
 
-function descriptionFromBody(body: string): string {
+export function descriptionFromBody(body: string): string {
   const firstLine = body
     .split(/\r?\n/)
     .map((line) => line.trim())

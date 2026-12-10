@@ -1021,9 +1021,13 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
           `Restore requires compatible state reducers for: ${pluginIds.join(', ')}. Enable the plugins and reopen the agent.`,
           { details: { pluginIds } });
       }
+      const exact = checkpointRestored?.tailByte === undefined && !checkpointRestored?.upgraded ? checkpointRestored : undefined;
+      if (exact !== undefined) {
+        this.savedCheckpoint = { revision: this.liveRevision, wire: exact.wire };
+      }
       this.restorePhase = 'ready';
       await phase('restore_hooks', () => this.hooks.onDidRestore.run({}));
-      if (checkpointRestored === undefined || checkpointRestored.tailByte !== undefined || checkpointRestored.upgraded) {
+      if (exact === undefined) {
         void this.saveReplayCheckpoint().catch(onUnexpectedError);
       }
     } catch (error) {

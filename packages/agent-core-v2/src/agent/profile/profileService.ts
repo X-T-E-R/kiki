@@ -17,7 +17,7 @@ import { composeRecipeLayers, recipeReferences, recipeRevisionContent } from '#/
 import { isRecipeFileReference, resolveRecipeFileLocator } from '#/app/recipes/recipePrimitives';
 import { resolveModelRecipeReference } from '#/app/recipes/recipeReferenceResolution';
 import { snapshotRecipeModelSettings } from '#/app/recipes/recipeModelSettings';
-import type { AgentPromptDiagnostics, ExecutionSchedule, ExecutionSelection, ExecutorInstanceChoice, ExecutorLaunch, ExecutorLaunchPatch } from '@kiki/protocol';
+import type { AgentPromptDiagnostics, ExecutionBinding, ExecutionSchedule, ExecutionSelection, ExecutorInstanceChoice, ExecutorLaunch, ExecutorLaunchPatch } from '@kiki/protocol';
 import { AGENT_EXECUTOR_OVERRIDES_SECTION, type AgentExecutorOverridesConfig } from '#/app/agentExecutor/executorOverrides';
 import { AGENT_EXECUTOR_INSTANCES_SECTION, type AgentExecutorInstances } from '#/app/agentExecutor/executorInstances';
 import { isQuotaExhaustedTurnError, mergeExecutorOptions, resolveExecutorSchedule, winningScheduleChoice, type ScheduleInstanceView } from '#/app/agentExecutor/executorSchedule';
@@ -1362,7 +1362,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       disabledToolGroups: policyProfile?.disabledToolGroups,
       allowParentNotify: input.allowParentNotify,
       executionRestriction: this.profileState.executionRestriction ?? input.executionRestriction,
-      canSpawnSubagents: (role ?? policyProfile)?.canSpawnSubagents === false ? false : execution.effective.allow_kiki_subagents,
+      canSpawnSubagents: executionCanSpawnSubagents((role ?? policyProfile)?.canSpawnSubagents, execution),
       allowedSubagents: (role ?? policyProfile)?.allowedSubagents, preferredSubagents: (role ?? policyProfile)?.preferredSubagents,
       denySubagents: (role ?? policyProfile)?.denySubagents, subagentLeases: (role ?? policyProfile)?.subagentLeases,
       spawnPolicy: input.spawnPolicy, appliedLease: input.lease, dispatchDecision: input.dispatchDecision,
@@ -3393,11 +3393,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     const toolPolicy = effectiveToolBinding(toolPolicyBase, this.profileState.toolOverride, this.profileState.boundProfile);
     const liveMainProfile = this.resolveLiveMainCatalogProfile();
     const canSpawnSubagents = liveMainProfile !== undefined
-      ? (liveMainProfile.canSpawnSubagents === false
-          ? false
-          : this.profileState.execution !== undefined
-            ? this.profileState.execution.effective.allow_kiki_subagents
-            : liveMainProfile.canSpawnSubagents)
+      ? executionCanSpawnSubagents(liveMainProfile.canSpawnSubagents, this.profileState.execution)
       : this.profileState.canSpawnSubagents;
     return {
       endpoint: this.profileState.endpoint,
@@ -4672,6 +4668,12 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     if (this.plugins.hasLoadedSnapshot()) this.frozenPluginSections = resolved;
     return resolved;
   }
+}
+
+function executionCanSpawnSubagents(profileAllows: boolean | undefined, execution: ExecutionBinding | undefined): boolean | undefined {
+  if (profileAllows === false || execution === undefined) return profileAllows;
+  if (execution.selection.executor === 'native' && execution.sources['allow_kiki_subagents'] === 'harness-default') return profileAllows;
+  return execution.effective.allow_kiki_subagents;
 }
 
 function executionSelectionProfile<T extends AgentProfile>(

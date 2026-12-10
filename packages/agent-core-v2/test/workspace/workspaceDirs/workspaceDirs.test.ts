@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -78,6 +78,18 @@ describe('WorkspaceDirsService project-local trust', () => {
     });
     return { dirs: ix.get(IWorkspaceDirs), trust, readText };
   }
+
+  it('preserves TOML dates and workspace fields when persisting another directory', async () => {
+    const config = join(workDir, '.kiki', 'local.toml');
+    await writeFile(config, 'created = 2026-01-02\n[workspace]\nadditional_dir = []\nstart = 13:45:00\n');
+    const { dirs } = createService(true);
+    await dirs.ready;
+    await dirs.addDir({ path: homeDir, persist: true });
+    expect(dirs.additionalDirs).toEqual([homeDir.replaceAll('\\', '/')]);
+    const saved = await readFile(config, 'utf8');
+    expect(saved).toMatch(/^created = 2026-01-02$/m);
+    expect(saved).toMatch(/^start = 13:45:00/m);
+  });
 
   it('does not load untrusted additional_dir or expand ~ on open', async () => {
     const { dirs, readText } = createService(false);

@@ -47,7 +47,7 @@ import {
   isModelAcceptedImageMime,
 } from '#/agent/media/image-format-policy';
 import { matchesPathRuleSubject } from '#/tool/rule-match';
-import { renderPrompt } from '#/_base/utils/render-prompt';
+import { renderPrompt } from '@kiki/agent-profiles/renderPrompt';
 import {
   MAX_MEDIA_BYTES,
   MAX_MEDIA_MEGABYTES,
@@ -219,11 +219,11 @@ function shouldSurfaceVideoUploadError(error: unknown, inlineVideoSupported: boo
 const SMALL_MEDIA_READ_BYTES = 256 * 1024;
 
 async function withSignal<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-  if (signal === undefined) return await promise;
+  if (signal === undefined) return promise;
   if (signal.aborted) {
     throw signal.reason ?? new DOMException('Aborted', 'AbortError');
   }
-  return await new Promise<T>((resolve, reject) => {
+  return new Promise<T>((resolve, reject) => {
     let settled = false;
     const onAbort = (): void => {
       if (settled) return;

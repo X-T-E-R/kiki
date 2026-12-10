@@ -1,9 +1,9 @@
 import { escapeXmlAttr, escapeXmlTags } from '#/_base/utils/xml-escape';
+import { skillArgumentNames } from './parser';
 
 import type {
   SkillCatalog,
   SkillDefinition,
-  SkillMetadata,
   SkillSource,
   SkippedSkill,
 } from './types';
@@ -243,7 +243,7 @@ function expandSkillParameters(
 ): string {
   const tokens = tokenizeArgs(rawArgs);
   const named = new Map((context.argumentNames ?? []).map((name, index) => [name, tokens[index] ?? '']));
-  const names = [...named.keys()].map(escapeRegExp).join('|');
+  const names = [...named.keys()].map((name) => RegExp.escape(name)).join('|');
   const pattern = new RegExp(
     '\\$\\{KIKI_SKILL_DIR\\}|\\$\\{KIKI_SESSION_ID\\}|\\$ARGUMENTS\\[(\\d+)\\]|\\$ARGUMENTS(?![\\w\\[])|\\$(\\d+)(?!\\w)'
       + (names === '' ? '' : `|\\$(${names})(?![\\[\\w])`),
@@ -263,15 +263,6 @@ function expandSkillParameters(
     return `${content}\n\nARGUMENTS: ${escapeXmlTags(rawArgs)}`;
   }
   return content;
-}
-
-function skillArgumentNames(metadata: SkillMetadata): readonly string[] {
-  const value = metadata.arguments;
-  const isValidName = (name: string): boolean =>
-    name.trim() !== '' && !/^\d+$/.test(name);
-  if (typeof value === 'string') return value.split(/\s+/).filter(isValidName);
-  if (!Array.isArray(value)) return [];
-  return value.filter((item): item is string => typeof item === 'string' && isValidName(item));
 }
 
 function pluginSkillKey(pluginId: string, skillName: string): string {
@@ -408,8 +399,4 @@ function tokenizeArgs(raw: string): string[] {
 
   if (hasContent) out.push(current);
   return out;
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
 }

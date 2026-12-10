@@ -441,11 +441,9 @@ async function resolveRecoveredSessionCwd(
 
 async function tryRecoverSessionMetaFromWire(
   storage: IFileSystemStorageService,
-  docs: IAtomicDocumentStore,
   base: string,
   workspaceId: string,
   sessionId: string,
-  quarantineExisting: boolean,
   log?: ILogService,
 ): Promise<Record<string, unknown> | undefined> {
   const mainWireScope = `${base}/agents/main`;
@@ -473,20 +471,15 @@ async function tryRecoverSessionMetaFromWire(
   }
   const updatedAt = Math.max(createdAt, wireMtime > 0 ? wireMtime : createdAt);
   const cwd = await resolveRecoveredSessionCwd(storage, workspaceId, sessionId);
-  if (quarantineExisting) {
-    const corruptBytes = await storage.read(base, META_KEY).catch(() => undefined);
-    if (corruptBytes !== undefined) {
-      await storage.write(base, `${META_KEY}.corrupt-${Date.now()}`, corruptBytes).catch(() => {});
-      await storage.delete(base, META_KEY).catch(() => {});
-    }
-  }
-  const rebuilt: Record<string, unknown> = {
+  log?.warn('session index is using a private wire-only summary for missing or damaged state.json', { path: `${base}/${META_KEY}` });
+  return {
     version: 2,
     id: sessionId,
     ...(cwd !== undefined ? { cwd } : {}),
     createdAt,
     updatedAt,
-    archived: false,
+    private: true,
+    archived: true,
     agents: {
       main: {
         type: 'main',
@@ -494,11 +487,6 @@ async function tryRecoverSessionMetaFromWire(
       },
     },
   };
-  await docs.set(base, META_KEY, rebuilt).catch((writeError) => {
-    log?.warn('session index failed to persist recovered state.json', { path: `${base}/${META_KEY}`, error: String(writeError) });
-  });
-  log?.warn('session index recovered damaged or missing state.json from wire.jsonl', { path: `${base}/${META_KEY}` });
-  return rebuilt;
 }
 
 /** Marker file placed inside a target session directory while fork/promotion staging is in progress. */
@@ -524,7 +512,7 @@ export async function readSessionMetadataResult(
       : await docs.get<unknown>(base, META_KEY);
   } catch (error) {
     if (storage !== undefined && isStorageError(error, StorageErrors.codes.STORAGE_DECODE_FAILED)) {
-      const recovered = await tryRecoverSessionMetaFromWire(storage, docs, base, workspaceId, sessionId, true, log);
+      const recovered = await tryRecoverSessionMetaFromWire(storage, base, workspaceId, sessionId, log);
       if (recovered !== undefined) return { kind: 'found', meta: recovered, path: directPath };
     }
     warnUnreadableMetadata(log, directPath, error);
@@ -533,7 +521,7 @@ export async function readSessionMetadataResult(
   if (current !== undefined) {
     if (isPlainMetaObject(current)) return { kind: 'found', meta: current, path: directPath };
     if (storage !== undefined) {
-      const recovered = await tryRecoverSessionMetaFromWire(storage, docs, base, workspaceId, sessionId, true, log);
+      const recovered = await tryRecoverSessionMetaFromWire(storage, base, workspaceId, sessionId, log);
       if (recovered !== undefined) return { kind: 'found', meta: recovered, path: directPath };
     }
     const shapeError = new StorageError(StorageErrors.codes.STORAGE_DECODE_FAILED, 'Invalid session metadata payload', {
@@ -559,7 +547,7 @@ export async function readSessionMetadataResult(
     return { kind: 'error', error };
   }
   if (storage !== undefined) {
-    const recovered = await tryRecoverSessionMetaFromWire(storage, docs, base, workspaceId, sessionId, false, log);
+    const recovered = await tryRecoverSessionMetaFromWire(storage, base, workspaceId, sessionId, log);
     if (recovered !== undefined) return { kind: 'found', meta: recovered, path: directPath };
   }
   return { kind: 'missing' };

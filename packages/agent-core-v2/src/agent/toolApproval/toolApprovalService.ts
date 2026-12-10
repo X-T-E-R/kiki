@@ -160,6 +160,7 @@ export class AgentToolApprovalService extends Service implements IAgentToolAppro
     const reviewer = this.modeService.mode === 'review'
       && context.permissionAuthority !== 'owner'
       && origin !== 'user-configured-ask'
+      && origin !== 'untrusted-tier-guard'
       && display.kind !== 'external_permission'
       ? await this.review(context, origin, result.reason)
       : undefined;

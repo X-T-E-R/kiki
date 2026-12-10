@@ -2010,10 +2010,10 @@ describe('autonomous child receipt return', () => {
       holdNextFlush = true;
       serviceDone.resolve({ result: 'service exited cleanly' });
       await flushHeld;
-      expect(tasks.hasPendingWakeNotification()).toBe(true);
+      expect(tasks.hasPendingWakeNotification?.()).toBe(true);
 
       releaseFlush.resolve();
-      await vi.waitFor(() => expect(tasks.hasPendingWakeNotification()).toBe(false));
+      await vi.waitFor(() => expect(tasks.hasPendingWakeNotification?.()).toBe(false));
       await ctx.get(IAgentLoopService).settled();
 
       const throwingDone = createControlledPromise<{ result: string }>();
@@ -2034,7 +2034,7 @@ describe('autonomous child receipt return', () => {
       const throwingId = tasks.registerTask(throwingTask, { detached: true });
       throwingDone.resolve({ result: 'boom' });
       await vi.waitFor(() => expect(threwInFireTerminalEffects).toBe(true));
-      await vi.waitFor(() => expect(tasks.hasPendingWakeNotification()).toBe(false));
+      await vi.waitFor(() => expect(tasks.hasPendingWakeNotification?.()).toBe(false));
       await ctx.get(IAgentLoopService).settled();
       expect(tasks.list(false).find((item) => item.taskId === throwingId)?.status).toBe('completed');
     } finally {
@@ -3651,6 +3651,8 @@ describe('interrupted background subagent recovery', () => {
       agentId: 'child-resumed', profileName: 'coder', completion,
     }, 'resumed paused child', new AbortController()), { taskId, detached: true });
     expect(tasks.getTask(taskId)?.terminalNotificationSuppressed).toBeUndefined();
+    expect(await tasks.findPausedAgentTask('child-resumed', 'agent-resumed2')).toBeUndefined();
+    expect((await tasks.findPausedAgentTask('child-resumed', taskId))?.taskId).toBe(taskId);
     completion.resolve({ result: 'fresh resumed receipt' });
     await tasks.wait(taskId);
     await vi.waitFor(() => expect(notifiedCount(ctx)).toBe(1));

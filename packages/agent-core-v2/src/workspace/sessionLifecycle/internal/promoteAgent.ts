@@ -567,7 +567,7 @@ export function retargetPromotedRecords(
   const variantKeys = [...variantMap.keys()].toSorted((a, b) => b.length - a.length);
   const pathPattern = variantKeys.length === 0
     ? undefined
-    : new RegExp(`(?:${variantKeys.map(escapeRegExp).join('|')})(?=[/\\\\"])`, 'gu');
+    : new RegExp(`(?:${variantKeys.map((key) => RegExp.escape(key)).join('|')})(?=[/\\\\"])`, 'gu');
   const forwardKeys: string[] = [];
   const escapedBackKeys: string[] = [];
   for (const key of variantKeys) {
@@ -702,10 +702,6 @@ function pathVariants(from: string, to: string): readonly (readonly [string, str
   const escapedBackFrom = forwardFrom.replaceAll('/', '\\\\');
   const escapedBackTo = forwardTo.replaceAll('/', '\\\\');
   return [[forwardFrom, forwardTo], [escapedBackFrom, escapedBackTo]];
-}
-
-function escapeRegExp(value: string): string {
-  return value.replaceAll(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 }
 
 function loopEvent(record: WireRecord): Record<string, unknown> | undefined {

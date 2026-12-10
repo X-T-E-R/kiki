@@ -18,6 +18,7 @@ import {
   type ManagedKimiConfigShape,
   type ManagedKimiModelAlias,
   type ManagedKimiOAuthRef,
+  type ManagedKimiRuntimeAuth,
 } from './managed-kimi-code';
 import { isManagedKimiCodeBaseUrl } from './managed-usage';
 import {
@@ -484,13 +485,40 @@ function clampDanglingDefault(config: ManagedKimiConfigShape): void {
   }
 }
 
-function clearDefaultThinkingWhenDefaultRemoved(
+export function planManagedModelRefresh(
   config: ManagedKimiConfigShape,
-  previousDefaultModel: string | undefined,
-): void {
-  if (previousDefaultModel !== undefined && config.defaultModel === undefined) {
-    config.thinking = undefined;
+  models: readonly ManagedKimiCodeModelInfo[],
+  auth: ManagedKimiRuntimeAuth,
+) {
+  const next = structuredClone(config);
+  applyManagedKimiCodeConfig(next, {
+    models,
+    baseUrl: auth.baseUrl,
+    oauthKey: auth.oauthRef.key,
+    oauthHost: auth.oauthRef.oauthHost,
+    preserveDefaultModel: true,
+  });
+  const refreshedAliasKeys = providerRefreshAliasKeys(
+    config,
+    next,
+    KIMI_CODE_PROVIDER_NAME,
+    `${KIMI_CODE_PLATFORM_ID}/`,
+  );
+  restoreProviderAliases(
+    next,
+    preserveUserProviderAliases(config, KIMI_CODE_PROVIDER_NAME, refreshedAliasKeys),
+  );
+  restoreDefaultSelection(next, config.defaultModel, config.thinking?.enabled);
+  clampDanglingDefault(next);
+  const catalogChanged = !providerModelsEqual(config, next, KIMI_CODE_PROVIDER_NAME, refreshedAliasKeys);
+  if (!catalogChanged && (config.defaultModel !== undefined || next.defaultModel === undefined)) {
+    return undefined;
   }
+  const changes = computeChanges(
+    collectModelIdsForAliases(config, refreshedAliasKeys),
+    collectModelIdsForAliases(next, refreshedAliasKeys),
+  );
+  return { next, catalogChanged, ...changes };
 }
 
 /**
@@ -558,41 +586,15 @@ export async function refreshProviderModels(
       if (models.length > 0) {
         const fresh = await host.getConfig();
         config = { ...config, defaultModel: fresh.defaultModel, thinking: fresh.thinking };
-        const next = structuredClone(config);
-        applyManagedKimiCodeConfig(next, {
-          models,
-          baseUrl: auth.baseUrl,
-          oauthKey: auth.oauthRef.key,
-          oauthHost: auth.oauthRef.oauthHost,
-          preserveDefaultModel: true,
-        });
-        const refreshedAliasKeys = providerRefreshAliasKeys(
-          config,
-          next,
-          KIMI_CODE_PROVIDER_NAME,
-          `${KIMI_CODE_PLATFORM_ID}/`,
-        );
-        restoreProviderAliases(
-          next,
-          preserveUserProviderAliases(config, KIMI_CODE_PROVIDER_NAME, refreshedAliasKeys),
-        );
-        restoreDefaultSelection(next, config.defaultModel, config.thinking?.enabled);
-        clampDanglingDefault(next);
-        clearDefaultThinkingWhenDefaultRemoved(next, config.defaultModel);
-
-        const sameCatalog = providerModelsEqual(config, next, KIMI_CODE_PROVIDER_NAME, refreshedAliasKeys);
-        const missingDefault = config.defaultModel === undefined && next.defaultModel !== undefined;
-        if (sameCatalog && !missingDefault) {
+        const plan = planManagedModelRefresh(config, models, auth);
+        if (plan === undefined) {
           unchanged.push(KIMI_CODE_PROVIDER_NAME);
         } else {
-          const { added, removed } = computeChanges(
-            collectModelIdsForAliases(config, refreshedAliasKeys),
-            collectModelIdsForAliases(next, refreshedAliasKeys),
-          );
-          if (!sameCatalog) await host.removeProvider(KIMI_CODE_PROVIDER_NAME);
+          const { next, catalogChanged, added, removed } = plan;
+          if (catalogChanged) await host.removeProvider(KIMI_CODE_PROVIDER_NAME);
           config = await host.setConfig({
-            providers: sameCatalog ? config.providers : next.providers,
-            models: sameCatalog ? config.models : next.models,
+            providers: catalogChanged ? next.providers : config.providers,
+            models: catalogChanged ? next.models : config.models,
             defaultModel: next.defaultModel,
             thinking: next.thinking,
           });

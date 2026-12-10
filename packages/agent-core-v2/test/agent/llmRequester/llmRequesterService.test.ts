@@ -10,6 +10,7 @@ import { AnthropicChatProvider } from '#/kosong/provider/bases/anthropic/anthrop
 import { GoogleGenAIChatProvider } from '#/kosong/provider/bases/google-genai/google-genai';
 import { ModelRequesterImpl } from '#/kosong/model/modelRequesterImpl';
 import type { IProtocolAdapterRegistry } from '#/kosong/protocol/protocol';
+import { ProtocolAdapterRegistry } from '#/kosong/provider/protocolAdapterRegistry';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SyncDescriptor } from '#/_base/di/descriptors';
@@ -2657,6 +2658,7 @@ describe('AgentLLMRequesterService interrupted response retry', () => {
     const provider: import('#/kosong/contract/provider').ChatProvider = {
       name: 'mock',
       modelName: 'mock-model',
+      thinkingEffort: null,
       async generate() {
         providerCalls += 1;
         if (providerCalls === 1) {
@@ -2669,10 +2671,11 @@ describe('AgentLLMRequesterService interrupted response retry', () => {
       },
     };
     const model: Model = {
+      ...createRequester({ value: 0 }, null).model,
       id: 'mock-model',
       name: 'mock-model',
       providerName: 'mock',
-      protocol: 'openai-responses',
+      protocol: 'openai_responses',
       providerType: 'openai',
       baseUrl: 'https://api.example.test',
       authProvider: {
@@ -2686,17 +2689,11 @@ describe('AgentLLMRequesterService interrupted response retry', () => {
           return { apiKey: 'tok-1' };
         },
       },
-      capabilities: new Set(),
+      capabilities: { ...capabilities, max_context_tokens: 8192 },
       maxContextSize: 8192,
     };
-    const protocolRegistry: IProtocolAdapterRegistry = {
-      _serviceBrand: undefined,
-      get: () => { throw new Error('unused'); },
-      createChatProvider: () => provider,
-      buildRequestOptions: () => ({}),
-      register: () => ({ dispose() {} }),
-      list: () => [],
-    };
+    const protocolRegistry = new ProtocolAdapterRegistry();
+    vi.spyOn(protocolRegistry, 'createChatProvider').mockReturnValue(provider);
     const requester = new ModelRequesterImpl(model, protocolRegistry);
     const { service } = createService(requester, undefined, {
       retryConfig: { maxAttempts: 4, policies: [{ match: '.*', retry: true, backoff: 1 }] },

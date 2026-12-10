@@ -24,6 +24,7 @@ import { isWorkDirKeyForRoot, workDirKeyAliases } from '#/_base/utils/workdir-sl
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { IConfigService } from '#/app/config/config';
 import { LifecycleScope } from '#/app/scopes';
+import { ILogService } from '#/_base/log/log';
 import { IWorkspacePersistence, type WorkspaceCatalog } from '#/app/workspace/workspacePersistence';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import { MEMORY_SECTION, memoryEnabled, type MemoryConfig } from './configSection';
@@ -467,6 +468,7 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
     @IConfigService private readonly config: IConfigService,
     @IBootstrapService private readonly bootstrap: IBootstrapService,
     @IWorkspacePersistence private readonly workspaces: IWorkspacePersistence,
+    @ILogService private readonly log: ILogService,
   ) {
     super();
     this._register(
@@ -1792,23 +1794,34 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
     }
     if (!memoryEnabled(settings) || settings.gardener?.enabled !== true) return;
     const intervalMs = Math.max(1, settings.gardener.interval_hours ?? 168) * 3_600_000;
-    const state = await this.loadState();
-    if (this.disposed) return;
-    let delayMs: number;
-    if (this.lastScheduledFailureAt !== undefined) {
-      const retryElapsed = Math.max(0, Date.now() - this.lastScheduledFailureAt);
-      const retryInterval = Math.min(intervalMs, FAILED_SCAN_RETRY_MS);
-      delayMs = Math.min(MAX_TIMER_MS, Math.max(1_000, retryInterval - retryElapsed));
-    } else {
-      const lastMs = state.lastScheduledScanAt === undefined ? 0 : Date.parse(state.lastScheduledScanAt);
-      const elapsed = Number.isFinite(lastMs) && lastMs > 0 ? Math.max(0, Date.now() - lastMs) : 0;
-      delayMs = Math.min(MAX_TIMER_MS, Math.max(1_000, intervalMs - elapsed));
+    let state: GardenerPersistedState;
+    try {
+      state = await this.loadState();
+    } catch (error) {
+      if (!this.disposed) {
+        this.log.warn('Failed to read memory gardener schedule', error);
+        this.scheduleTimer = setTimeout(() => void this.reconcileSchedule(), Math.min(intervalMs, FAILED_SCAN_RETRY_MS));
+        this.scheduleTimer.unref?.();
+      }
+      return;
     }
-    this.scheduleTimer = setTimeout(() => {
-      this.scheduleTimer = undefined;
-      void this.runScheduledScan();
-    }, delayMs);
-    this.scheduleTimer.unref?.();
+    if (this.disposed) return;
+    const now = Date.now();
+    const lastScan = Date.parse(state.lastScheduledScanAt ?? '');
+    const start = this.lastScheduledFailureAt ?? (lastScan > 0 ? lastScan : now);
+    const interval = this.lastScheduledFailureAt === undefined ? intervalMs : Math.min(intervalMs, FAILED_SCAN_RETRY_MS);
+    const deadline = Math.max(now + 1_000, Math.min(now, start) + interval);
+    const wake = () => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        this.scheduleTimer = undefined;
+        void this.runScheduledScan();
+      } else {
+        this.scheduleTimer = setTimeout(wake, Math.min(MAX_TIMER_MS, remaining));
+        this.scheduleTimer.unref?.();
+      }
+    };
+    wake();
   }
 
   private async runScheduledScan(): Promise<MemoryGardenerScanResponse | undefined> {
@@ -1834,7 +1847,8 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
           await this.saveState({ ...current, lastScheduledScanAt: report.scanned_at });
         });
         return report;
-      } catch {
+      } catch (error) {
+        this.log.warn('Memory gardener scheduled scan failed', error);
         this.lastScheduledFailureAt = Date.now();
         return undefined;
       } finally {

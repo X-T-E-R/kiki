@@ -1,6 +1,7 @@
 import { isAbsolute, join, normalize } from 'pathe';
 
 import type { BashSyntaxNode } from '#/app/bashParser/bashParser';
+import { literalText } from '#/agent/permission/dangerousBash/literalText';
 
 const LISTING_COMMANDS: ReadonlySet<string> = new Set([
   'ls',
@@ -63,8 +64,6 @@ const TREE_LIKE_ARG_TAKING_OPTIONS: ReadonlySet<string> = new Set([
 ]);
 
 const FIND_GLOBAL_OPTIONS: ReadonlySet<string> = new Set(['-H', '-L', '-P']);
-
-const UNSAFE_OPERAND = /[$`*?[\]~]/;
 
 export function extractBashTargetDirs(
   root: BashSyntaxNode,
@@ -163,37 +162,6 @@ function commandNameAndArgs(command: BashSyntaxNode): {
     }
   }
   return { name: rawName, args, dropped };
-}
-
-function literalText(node: BashSyntaxNode): string | undefined {
-  switch (node.type) {
-    case 'word': {
-      const raw = node.text;
-      if (UNSAFE_OPERAND.test(raw)) return undefined;
-      const unescaped = raw.replaceAll(/\\(.)/gs, '$1');
-      return UNSAFE_OPERAND.test(unescaped) ? undefined : unescaped;
-    }
-    case 'number':
-      return node.text;
-    case 'raw_string': {
-      if (node.text.length < 2) return undefined;
-      const value = node.text.slice(1, -1);
-      return UNSAFE_OPERAND.test(value) ? undefined : value;
-    }
-    case 'string': {
-      let value = '';
-      for (const child of node.children) {
-        if (child.type === 'string_content') {
-          value += child.text;
-        } else if (child.isNamed) {
-          return undefined;
-        }
-      }
-      return UNSAFE_OPERAND.test(value) ? undefined : value;
-    }
-    default:
-      return undefined;
-  }
 }
 
 function dropFlags(args: readonly string[], command: string): string[] {
