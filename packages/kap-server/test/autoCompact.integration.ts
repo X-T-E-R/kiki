@@ -1,9 +1,9 @@
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { AutoCompactStatus, AutoCompactWriteResult } from '@kiki/protocol';
+import type { AutoCompactStatus, AutoCompactWriteResult, ContextStrategyStatus } from '@kiki/protocol';
 import { getLiveSessionById, IAgentLifecycleService, IAgentProfileService, ISessionManager } from '@kiki/agent-core-v2';
 import { autoCompactOverrideKey } from '@kiki/agent-core-v2/agent/fullCompaction/autoCompactOps';
 import { IAgentStateService } from '@kiki/agent-core-v2/agent/state/agentState';
@@ -143,6 +143,37 @@ describe('automatic compaction REST contract', () => {
     const switchedBack = await request<unknown>(`/api/sessions/${id}/profile`, 'POST', { agent_config: { model: 'test' } });
     expect(switchedBack.code, switchedBack.msg).toBe(0);
     expect((await request<AutoCompactStatus>(path)).data).toMatchObject({ source: 'session', tokens: 350_000 });
+  });
+
+  async function findAgentWire(sessionId: string): Promise<string> {
+    const sessionsRoot = join(home, 'sessions');
+    for (const workspace of await readdir(sessionsRoot)) {
+      const wirePath = join(sessionsRoot, workspace, sessionId, 'agents', 'main', 'wire.jsonl');
+      if (await stat(wirePath).then(() => true, () => false)) return wirePath;
+    }
+    throw new Error(`wire.jsonl for session ${sessionId} not found`);
+  }
+
+  it('folds wire-tail overrides appended after the replay checkpoint into cold observe reads', async () => {
+    const id = await create();
+    await server!.core.accessor.get(ISessionManager).close(id);
+    const wirePath = await findAgentWire(id);
+    expect(await readFile(wirePath, 'utf8')).toContain('"type"');
+    const now = Date.now();
+    await appendFile(wirePath, [
+      JSON.stringify({ type: 'auto_compact.override_changed', time: now, modelId: 'test', tokens: 310_000 }),
+      JSON.stringify({ type: 'context_strategy.override_changed', time: now + 1, strategy: 'fresh' }),
+      '',
+    ].join('\n'));
+    await server?.close();
+    server = await startServer({ hostIdentity: TEST_HOST_IDENTITY, host: '127.0.0.1', port: 0, homeDir: home, logLevel: 'silent' });
+    base = `http://127.0.0.1:${server.port}`;
+    const autoCompact = await request<AutoCompactStatus>(`/api/sessions/${id}/agents/main/auto-compact?observe=true`);
+    expect(autoCompact.code, autoCompact.msg).toBe(0);
+    expect(autoCompact.data).toMatchObject({ source: 'session', tokens: 310_000 });
+    const strategy = await request<ContextStrategyStatus>(`/api/sessions/${id}/agents/main/context-strategy?observe=true`);
+    expect(strategy.code, strategy.msg).toBe(0);
+    expect(strategy.data).toMatchObject({ strategy: 'fresh', source: 'session' });
   });
 
   it('keeps a child Agent override separate even when it uses the parent model', async () => {

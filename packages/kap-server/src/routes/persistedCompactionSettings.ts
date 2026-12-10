@@ -142,8 +142,9 @@ async function readPersistedCompactionOverrides(
       const decoder = new TextDecoder();
       let pending = '';
       const foldLine = (line: string) => {
-        const head = new Set(line.slice(0, 96));
-        if (!OVERRIDE_MARKERS.some((marker) => head.has(marker))) return;
+        // oxlint-disable-next-line unicorn/prefer-set-has -- string substring membership, not element membership: a Set stores individual characters, so multi-character markers would never match
+        const head = line.slice(0, 96);
+        if (!OVERRIDE_MARKERS.some((marker) => head.includes(marker))) return;
         let record: unknown;
         try { record = JSON.parse(line); } catch { return; }
         if (!isWireRecord(record)) return;

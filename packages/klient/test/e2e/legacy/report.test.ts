@@ -112,6 +112,10 @@ describe('server-e2e report', () => {
     expect(html).toContain('<div class="time">#1</div>');
     expect(html).toContain('<div class="time">#2</div>');
     expect(html).not.toContain('<div class="time">06:');
+    expect(html).toContain('.report { display: grid; grid-template-columns: minmax(680px, 1fr) minmax(320px, 34vw);');
+    expect(html).toContain('.lane-head { display: grid; grid-template-columns: 38px minmax(0, 1fr) 22px minmax(0, 1fr);');
+    expect(html).toContain('.swim-row { display: grid; grid-template-columns: 38px minmax(0, 1fr) 22px minmax(0, 1fr); align-items: start; min-height: 30px; }');
+    expect(html).toContain('border-radius: 0');
     expect(html).toContain('<li class="swim-row ws lifecycle"');
     expect(html).toContain('class="event-card ws life-event"');
     expect(html).toContain('POST /sessions');
@@ -121,6 +125,16 @@ describe('server-e2e report', () => {
     expect(html).toContain('<span class="event-title">fresh listSessions snapshot</span>');
     expect(html).not.toContain('<span class="event-meta">');
     expect(html).toContain('session_1');
+    expect(html).toContain('scrollIntoView');
+    expect(html).toContain('function setActiveEvent(eventId, options = {})');
+    expect(html).toContain('if (!options.scrollPeer) return;');
+    expect(html).toContain("setActiveEvent(nearest(rows, eventScroll)?.dataset.eventId, { scrollPeer: false });");
+    expect(html).toContain("setActiveEvent(nearest(details, detailScroll)?.dataset.eventId, { scrollPeer: false });");
+    expect(html).toContain("row.addEventListener('click', () => setActiveEvent(row.dataset.eventId, { scrollPeer: true, peer: 'detail' }));");
+    expect(html).toContain("detail.addEventListener('click', () => setActiveEvent(detail.dataset.eventId, { scrollPeer: true, peer: 'timeline' }));");
+    expect(html).not.toContain('syncing');
+    expect(html).not.toContain("if (source === 'timeline')");
+    expect(html).not.toContain("if (source === 'detail')");
     expect(html).not.toContain('WS -- open');
     expect(html).not.toMatch(/<div class="lane lane-right"><button class="event-card ws" type="button">\s*<span class="event-title">WS open<\/span>/);
     expect(html).not.toContain('<details');
