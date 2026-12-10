@@ -7,6 +7,7 @@ import {
   ISessionIndexMirror,
   IWorkspaceAliases,
   IWorkspaceService,
+  isDelegationSeatSession,
   isError2,
   setSessionArchivedBatch,
   type Scope,
@@ -80,6 +81,7 @@ const v2SessionsListQuerySchema = z
     'meta.updated_before': z.coerce.number().int().nonnegative().optional(),
     'meta.archived': z.enum(['true', 'false', 'all']).optional(),
     'meta.private': z.enum(['true', 'false', 'all']).optional(),
+    'meta.delegation_seat': z.enum(['true', 'false', 'all']).optional(),
     sort: v2SortSchema.optional(),
     include: z.string().optional(),
     fields: z.string().optional(),
@@ -159,6 +161,7 @@ interface NormalizedQuery {
   readonly updatedBefore?: number;
   readonly archived: 'true' | 'false' | 'all';
   readonly private: 'true' | 'false' | 'all';
+  readonly delegationSeat: 'true' | 'false' | 'all';
   readonly sort: V2Sort;
   readonly includeGit: boolean;
   readonly pageSize: number;
@@ -291,6 +294,7 @@ function queryFingerprint(query: NormalizedQuery): string {
     query.updatedBefore ?? null,
     query.archived,
     query.private,
+    query.delegationSeat,
     query.sort,
     query.includeGit,
     query.pageSize,
@@ -517,6 +521,7 @@ export function registerV2SessionsRoutes(app: RouteHost, core: Scope): void {
         updatedBefore: raw['meta.updated_before'],
         archived: raw['meta.archived'] ?? 'false',
         private: raw['meta.private'] ?? 'false',
+        delegationSeat: raw['meta.delegation_seat'] ?? 'false',
         sort: raw.sort ?? 'meta.updated_at_desc',
         includeGit: includeDomains(raw.include).includes('git'),
         pageSize: raw.page_size ?? DEFAULT_PAGE_SIZE,
@@ -555,7 +560,7 @@ export function registerV2SessionsRoutes(app: RouteHost, core: Scope): void {
         id: cursor[1], updatedAt: cursor[0], createdAt: cursor[0],
       } as SessionSummary;
       const canonical = query.sort === 'meta.updated_at_desc' && query.archived !== 'true' &&
-        query.private === 'all' && query.updatedAfter === undefined &&
+        query.private === 'all' && query.delegationSeat === 'all' && query.updatedAfter === undefined &&
         query.updatedBefore === undefined && query.statuses === undefined;
       let total: number;
       let candidates: SessionSummary[];
@@ -587,6 +592,7 @@ export function registerV2SessionsRoutes(app: RouteHost, core: Scope): void {
           const matched = page.items.filter((summary) =>
             (query.archived !== 'true' || summary.archived) &&
             (query.private === 'all' || (summary.private === true) === (query.private === 'true')) &&
+            (query.delegationSeat === 'all' || isDelegationSeatSession(summary) === (query.delegationSeat === 'true')) &&
             (query.updatedAfter === undefined || summary.updatedAt >= query.updatedAfter) &&
             (query.updatedBefore === undefined || summary.updatedAt <= query.updatedBefore) &&
             (query.statuses === undefined || query.statuses.includes(mapActivityStatus(factsOf(summary.id), summary.lastTurnReason))),

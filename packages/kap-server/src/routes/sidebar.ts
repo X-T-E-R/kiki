@@ -84,6 +84,7 @@ interface FilterQueryInput {
   readonly archived_only?: boolean;
   readonly include_private?: boolean;
   readonly private_only?: boolean;
+  readonly include_seats?: boolean;
   readonly exclude_empty?: boolean;
   readonly pinned?: boolean;
   readonly q?: string;
@@ -176,6 +177,7 @@ function normalizedFilterFingerprintPayload(
     archivedOnly: query.archived_only === true,
     includePrivate,
     privateOnly: query.private_only === true,
+    includeSeats: query.include_seats === true,
     excludeEmpty: query.exclude_empty === true,
     pinned: query.pinned,
     q: query.q?.trim() || undefined,
@@ -203,6 +205,7 @@ function buildMemberFilter(
     ...(workspaceIds !== undefined ? { workspaceIds } : {}),
     archived,
     privacy,
+    ...(query.include_seats === true ? { seats: 'include' as const } : {}),
     ...(query.exclude_empty === true ? { excludeEmpty: true } : {}),
     ...(query.pinned !== undefined ? { pinned: query.pinned } : {}),
     ...(query.persona !== undefined ? { persona: query.persona } : {}),

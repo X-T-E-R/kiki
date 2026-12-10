@@ -384,7 +384,7 @@ Receiver developers can run the repository's local example with `pnpm exec tsx p
 
 `kiki agents --json` reads the workspace's effective profile catalog and returns `items` and `complete` without creating a conversation or registering a workspace. Use `--workspace <dir>` to inspect another directory.
 
-`kiki dispatch <message>` creates or reuses the CLI delegation seat when starting work. Other delegation commands, including `list`, `interactions`, `status`, `wait`, `result`, `events`, and `transcript`, require an existing seat; if none exists, they return exit code `3` without creating one. Start work with `dispatch` or explicitly create a seat with `--principal kiki-cli` before using them.
+`kiki dispatch <message>` creates or reuses the CLI delegation seat when starting work. Pass `--mode <manual|auto|review|yolo>` to pin the seat's permission mode; without it, the `kiki-cli` seat inherits the host's `default_permission_mode` (falling back to `manual` when none is configured) and follows later host configuration changes until pinned. Other delegation commands, including `list`, `interactions`, `status`, `wait`, `result`, `events`, and `transcript`, require an existing seat; if none exists, they return exit code `3` without creating one. Start work with `dispatch` or explicitly create a seat with `--principal kiki-cli` before using them.
 
 ### `kiki seat`
 
@@ -396,13 +396,15 @@ kiki seat list --json
 kiki seat revoke <seatId>
 ```
 
-The daemon creates or reuses one seat for each workspace and principal pair. The delegation token is returned only by `seat create`; `seat list` contains non-sensitive identity and configuration fields.
+The daemon creates or reuses one seat for each workspace and principal pair. The delegation token is returned only by `seat create`; `seat list` contains non-sensitive identity and configuration fields, including `modeSource` (`explicit` when the mode was pinned with `--mode`, `inherited` when it follows the host default). Without `--mode`, a seat for any principal other than `kiki-cli` runs `manual`; the `kiki-cli` principal inherits the host's `default_permission_mode`.
+
+Each dedicated seat session is hidden from the sidebar and from the default session lists (`GET /api/sessions`, `/api/sidebar/*`, `GET /api/sessions/query`) — it belongs to the external caller, not the interactive GUI, and its approvals are answered through the caller's own channel (`kiki interactions` / `kiki respond` or the MCP client). Direct reads by id still work: open the session by URL, pass `include_seats=true` to the flat list and sidebar endpoints, or `meta.delegation_seat=all` (or `true` for seats only) on `/api/sessions/query`.
 
 `--agent <profile>` binds the seat's main agent to a named profile instead of the default `agent` profile, for example a locked-down profile when the seat serves an unattended integration. The profile is fixed when the seat is first created; asking for a different one later is refused, so revoke the seat and create it again to change it. Named children dispatched through the seat are still limited by that main profile's `allowed_subagents`, `deny_subagents` and `can_spawn_subagents`.
 
 A named-child `dispatch` (the `dispatch` delegation procedure, or `kiki_dispatch` over MCP) may carry an optional `title` of up to 120 characters. It becomes the new child's label in session views such as the agent tree, so an integration can show a readable name (for example the chat a child works) instead of its `task_name`. A child that already exists keeps its label; `title` is not part of the dispatch key's fingerprint.
 
-Seats never exceed the host's permission ceiling for external delegation, which is `manual` unless the daemon runs with `KIKI_EXTERNAL_PERMISSION_CEILING=auto` (or `review`, or `yolo`). Modes rank `manual` < `auto` < `review` < `yolo`, and a seat runs at the lower of its own mode and the ceiling. A seat created with `--mode auto` therefore still surfaces approvals as `interactions` on a host that keeps the default ceiling, and a `--mode review` seat ("review for me": the configured permission reviewer decides approvals first) needs a ceiling of `review` or `yolo`.
+Seats never exceed the host's permission ceiling for external delegation. The ceiling is the first of: a valid `KIKI_EXTERNAL_PERMISSION_CEILING` environment value (an invalid one stops the daemon with a validation error), the host's `default_permission_mode` from `config.toml`, or `manual` when neither is configured. Modes rank `manual` < `auto` < `review` < `yolo`, and a seat runs at the lower of its own mode and the ceiling. A seat created with `--mode auto` therefore still surfaces approvals as `interactions` on a host that keeps the default ceiling, and a `--mode review` seat ("review for me": the configured permission reviewer decides approvals first) needs a ceiling of `review` or `yolo`.
 
 #### Install MCP Configuration
 

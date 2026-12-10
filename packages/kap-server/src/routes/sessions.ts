@@ -23,7 +23,6 @@ import { THINKING_SECTION } from '@kiki/agent-core-v2/app/kosongConfig/configSec
 import type { ThinkingEffort } from '@kiki/agent-core-v2/kosong/contract/provider';
 import { persistedAgentContextLimit } from './persistedAgentContext';
 import { readColdSessionMeta } from '../services/snapshot/coldSessionMeta';
-import { isExternalClientMain } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetadata';
 import { canonicalWorkspaceRoot } from '@kiki/agent-core-v2/_base/utils/paths';
 import { IBotService } from '@kiki/agent-core-v2/app/bot/bot';
 import { IPersonaStore } from '@kiki/agent-core-v2/app/persona/personaStore';
@@ -119,7 +118,7 @@ import {
   type Workspace,
 } from '@kiki/agent-core-v2';
 import { SessionMetaUpdated } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetaEvents';
-import { FORKED_FROM_KEY, forkedFromOf, PROMOTED_FROM_KEY, promotedFromOf } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetadata';
+import { DELEGATION_SEAT_METADATA_KEY, FORKED_FROM_KEY, forkedFromOf, isDelegationSeatSession, isExternalClientMain, PROMOTED_FROM_KEY, promotedFromOf } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetadata';
 import { workspaceRootKey } from '@kiki/agent-core-v2/_base/utils/workdir-slug';
 import { toErrorMessage } from '@kiki/agent-core-v2/_base/errors/errorMessage';
 import {
@@ -235,6 +234,7 @@ const sessionsListQueryCoercion = z
     include_archive: booleanQueryParam,
     include_ephemeral: booleanQueryParam,
     include_private: booleanQueryParam,
+    include_seats: booleanQueryParam,
     exclude_empty: booleanQueryParam,
     archived_only: booleanQueryParam,
     private_only: booleanQueryParam,
@@ -892,6 +892,7 @@ export function registerSessionsRoutes(
           summary.updatedAt > afterCursor.updatedAt ||
           (summary.updatedAt === afterCursor.updatedAt && summary.id > afterCursor.id);
         const matchesSummary = (summary: SessionSummary): Eligible | undefined => {
+          if (raw.include_seats !== true && isDelegationSeatSession(summary)) return undefined;
           if (!sessionMatchesPrivacy(summary.private, raw)) return undefined;
           const cwd = summary.cwd ?? roots.get(summary.workspaceId) ?? (archivedOnly ? '' : undefined);
           if (cwd === undefined) return undefined;
@@ -3112,7 +3113,7 @@ function buildWireMetadata(
 ): { cwd: string; [key: string]: unknown } {
   if (custom === undefined) return { cwd };
   const stripped = stripSessionGroupControls(custom) ?? {};
-  const { goal: _drop, [PROMOTED_FROM_KEY]: _promoted, [FORKED_FROM_KEY]: _forked, ...rest } = stripped as {
+  const { goal: _drop, [PROMOTED_FROM_KEY]: _promoted, [FORKED_FROM_KEY]: _forked, [DELEGATION_SEAT_METADATA_KEY]: _seat, ...rest } = stripped as {
     goal?: unknown;
     [key: string]: unknown;
   };

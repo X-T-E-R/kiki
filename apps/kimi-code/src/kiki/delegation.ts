@@ -14,7 +14,7 @@ import type { Klient } from '@kiki/klient';
 import type { Command } from 'commander';
 
 import { resolveKikiHome } from './home';
-import { createSeatOnConnection, resolveSeatOnConnection } from './seat';
+import { createSeatOnConnection, parseMode, resolveSeatOnConnection, type SeatMode } from './seat';
 import { ensureServer } from './serve';
 
 export const KIKI_CLI_PRINCIPAL = 'kiki-cli';
@@ -42,7 +42,7 @@ export interface DelegationRuntimeDependencies {
   readonly stderr?: Pick<NodeJS.WriteStream, 'write'>;
 }
 
-type ValueKind = 'boolean' | 'integer' | 'json' | 'key-value' | 'string';
+type ValueKind = 'boolean' | 'integer' | 'json' | 'key-value' | 'mode' | 'string';
 
 interface CliPositionalMetadata {
   readonly name: string;
@@ -103,6 +103,7 @@ const CLI_METADATA: readonly CliProcedureMetadata[] = [
       { flags: '--model <alias>', description: 'Bind a model when the named child is first created.', input: 'model_alias' },
       { flags: '--thinking <effort>', description: 'Bind thinking effort when the named child is first created.', input: 'thinking_effort' },
       { flags: '--dispatch-key <key>', description: 'Deduplicate dispatch retries with this key (default: generated).', input: 'dispatch_key' },
+      { flags: '--mode <mode>', description: 'Permission mode for the CLI delegation seat (default: the host default permission mode).', kind: 'mode' },
       { flags: '--wait', description: 'Wait for completion or pending interaction, then read the result if completed.', kind: 'boolean' },
       { flags: '--timeout <seconds>', description: 'Timeout for --wait in seconds; does not cancel the dispatch.', kind: 'integer' },
     ],
@@ -283,7 +284,9 @@ export function registerDelegationCommands(
           ? parseJson
           : option.kind === 'key-value'
             ? collectKeyValue
-            : undefined;
+            : option.kind === 'mode'
+              ? parseMode
+              : undefined;
       if (option.defaultValue === undefined) command.option(option.flags, option.description, parser as never);
       else command.option(option.flags, option.description, parser as never, option.defaultValue);
     }
@@ -348,11 +351,18 @@ interface CliDelegationClient {
   close(): Promise<void>;
 }
 
+function parseSeatModeOption(value: unknown): SeatMode | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') throw new Error('Invalid permission mode.');
+  return parseMode(value);
+}
+
 async function createCliDelegationClient(
   requirement: ProjectedDelegationCommand['sessionRequirement'],
   options: Record<string, unknown>,
   dependencies: DelegationRuntimeDependencies,
 ): Promise<CliDelegationClient> {
+  const mode = parseSeatModeOption(options['mode']);
   const workspace = await canonicalWorkspace(asString(options['workspace']), dependencies.cwd);
   const homeDir = resolveKikiHome(asString(options['home']));
   const connection = await (dependencies.ensureServer ?? ensureServer)({ homeDir, workspace });
@@ -366,10 +376,13 @@ async function createCliDelegationClient(
       close: () => client.close(),
     };
   }
-  const resolveSeat = requirement === 'create'
-    ? dependencies.createSeat ?? createSeatOnConnection
-    : dependencies.resolveSeat ?? resolveSeatOnConnection;
-  const seat = await resolveSeat(connection, { workspace, principal: KIKI_CLI_PRINCIPAL });
+  const seat = requirement === 'create'
+    ? await (dependencies.createSeat ?? createSeatOnConnection)(connection, {
+        workspace,
+        principal: KIKI_CLI_PRINCIPAL,
+        ...(mode !== undefined ? { mode } : {}),
+      })
+    : await (dependencies.resolveSeat ?? resolveSeatOnConnection)(connection, { workspace, principal: KIKI_CLI_PRINCIPAL });
   if (seat === null) throw new Error('CLI delegation seat does not exist; dispatch work or explicitly create a seat first.');
   const client = (dependencies.createSeatKlient ?? createSeatKlient)({
     endpoint: connection.url,

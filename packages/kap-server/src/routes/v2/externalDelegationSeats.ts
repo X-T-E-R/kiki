@@ -21,6 +21,7 @@ const seatViewSchema = z.object({
   principal: z.string().min(1),
   workspace: z.string().min(1),
   mode: modeSchema,
+  modeSource: z.enum(['explicit', 'inherited']).optional(),
   profile: z.string().min(1).optional(),
   model: z.string().min(1).optional(),
   thinking: z.string().min(1).optional(),

@@ -5,10 +5,12 @@ import { join, normalize, resolve } from 'node:path';
 
 import {
   DEFAULT_AGENT_PROFILE_NAME,
+  IConfigService,
   ISessionExternalDelegationProvisionStore,
   type PermissionMode,
   type Scope,
 } from '@kiki/agent-core-v2';
+import { asPermissionMode } from '@kiki/agent-core-v2/session/externalDelegation/permissionCeiling';
 import { ulid } from 'ulid';
 import { z } from 'zod';
 
@@ -16,12 +18,15 @@ import { withSessionOperation } from '../lib/sessionOperationLease';
 import { readPrivateFile, writePrivateFile } from '../services/auth/privateFiles';
 import { ensureExternalDelegationSeatSession } from './externalDelegationAuthority';
 
+const KIKI_CLI_PRINCIPAL = 'kiki-cli';
+
 const seatSchema = z.object({
   seatId: z.string().min(1),
   sessionId: z.string().min(1),
   principal: z.string().min(1),
   workspace: z.string().min(1),
   mode: z.enum(['manual', 'auto', 'review', 'yolo']),
+  modeSource: z.enum(['explicit', 'inherited']).optional(),
   profile: z.string().min(1).optional(),
   model: z.string().min(1).optional(),
   thinking: z.string().min(1).optional(),
@@ -78,12 +83,14 @@ export class ExternalDelegationSeatManager {
       );
       const existing = existingIndex === -1 ? undefined : document.seats[existingIndex];
       const now = Date.now();
+      const requested = this.resolveRequestedMode(input, existing);
       const seat: ExternalDelegationSeatRecord = existing ?? {
         seatId: `seat_${ulid()}`,
         sessionId: `session_seat_${ulid()}`,
         principal: input.principal,
         workspace,
-        mode: input.mode ?? 'manual',
+        mode: requested.mode,
+        modeSource: requested.modeSource,
         profile: input.profile,
         model: input.model,
         thinking: input.thinking,
@@ -112,13 +119,14 @@ export class ExternalDelegationSeatManager {
         profileName: input.profile ?? seat.profile,
         modelAlias: input.model ?? seat.model,
         thinkingEffort: input.thinking ?? seat.thinking,
-        permissionMode: input.mode ?? seat.mode,
+        permissionMode: requested.mode,
         title: input.principal,
       });
       const updated: ExternalDelegationSeatRecord = {
         ...seat,
         workspace: provisioned.workspacePath,
         mode: provisioned.permissionMode,
+        modeSource: requested.modeSource,
         profile: provisioned.profileName ?? seat.profile,
         model: provisioned.modelAlias,
         thinking: provisioned.thinkingEffort,
@@ -221,6 +229,26 @@ export class ExternalDelegationSeatManager {
     return undefined;
   }
 
+  private resolveRequestedMode(
+    input: { readonly principal: string; readonly mode?: PermissionMode },
+    existing: ExternalDelegationSeatRecord | undefined,
+  ): { readonly mode: PermissionMode; readonly modeSource: 'explicit' | 'inherited' } {
+    if (input.mode !== undefined) return { mode: input.mode, modeSource: 'explicit' };
+    if (existing === undefined || existing.modeSource === 'inherited') {
+      return { mode: this.inheritedDefaultMode(input.principal), modeSource: 'inherited' };
+    }
+    if (existing.modeSource === 'explicit') return { mode: existing.mode, modeSource: 'explicit' };
+    if (input.principal === KIKI_CLI_PRINCIPAL) {
+      return { mode: this.inheritedDefaultMode(input.principal), modeSource: 'inherited' };
+    }
+    return { mode: existing.mode, modeSource: 'explicit' };
+  }
+
+  private inheritedDefaultMode(principal: string): PermissionMode {
+    if (principal !== KIKI_CLI_PRINCIPAL) return 'manual';
+    return asPermissionMode(this.core.accessor.get(IConfigService).get<unknown>('defaultPermissionMode')) ?? 'manual';
+  }
+
   private async read(): Promise<{ version: 2; seats: ExternalDelegationSeatRecord[] }> {
     try {
       return documentSchema.parse(JSON.parse((await readPrivateFile(this.filePath)).toString('utf8')));
@@ -255,6 +283,7 @@ function toView(seat: ExternalDelegationSeatRecord): ExternalDelegationSeatView 
     principal: seat.principal,
     workspace: seat.workspace,
     mode: seat.mode,
+    modeSource: seat.modeSource,
     profile: seat.profile,
     model: seat.model,
     thinking: seat.thinking,

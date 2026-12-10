@@ -384,7 +384,7 @@ Vibe 目的端使用 `{ "kind": "vibe", "endpoint": "https://example.com/api/usa
 
 `kiki agents --json` 读取工作区的有效智能体档目录，返回 `items` 和 `complete`，不创建对话，也不注册工作区。使用 `--workspace <目录>` 查看其他目录。
 
-`kiki dispatch <message>` 在启动工作时创建或复用 CLI 委派席位。其他委派命令，包括 `list`、`interactions`、`status`、`wait`、`result`、`events` 和 `transcript`，要求已有席位；没有席位时返回退出码 `3`，不会新建。先通过 `dispatch` 启动工作，或使用 `--principal kiki-cli` 显式创建席位，再使用这些命令。
+`kiki dispatch <message>` 在启动工作时创建或复用 CLI 委派席位。用 `--mode <manual|auto|review|yolo>` 固定席位的权限模式；不传时 `kiki-cli` 席位继承主机的 `default_permission_mode`（未配置时回落到 `manual`），并跟随之后的主机配置变化，直到被固定。其他委派命令，包括 `list`、`interactions`、`status`、`wait`、`result`、`events` 和 `transcript`，要求已有席位；没有席位时返回退出码 `3`，不会新建。先通过 `dispatch` 启动工作，或使用 `--principal kiki-cli` 显式创建席位，再使用这些命令。
 
 ### `kiki seat`
 
@@ -396,13 +396,15 @@ kiki seat list --json
 kiki seat revoke <seatId>
 ```
 
-Daemon 为每组 workspace 和 principal 创建或复用一个席位。Delegation token 只由 `seat create` 返回；`seat list` 仅包含非敏感身份与配置字段。
+Daemon 为每组 workspace 和 principal 创建或复用一个席位。Delegation token 只由 `seat create` 返回；`seat list` 仅包含非敏感身份与配置字段，其中 `modeSource` 标记模式来源（`explicit` 表示用 `--mode` 固定，`inherited` 表示跟随主机默认值）。不传 `--mode` 时，`kiki-cli` 以外 principal 的席位按 `manual` 运行；`kiki-cli` 席位继承主机的 `default_permission_mode`。
+
+每个专用席位会话在侧边栏和默认会话列表（`GET /api/sessions`、`/api/sidebar/*`、`GET /api/sessions/query`）中隐藏——它属于外部调用方而不是交互式 GUI，审批经调用方自身的通道（`kiki interactions` / `kiki respond` 或 MCP 客户端）答复。按 id 直接读取仍然可用：通过 URL 打开会话，或给扁平列表和侧边栏端点传 `include_seats=true`，或在 `/api/sessions/query` 上传 `meta.delegation_seat=all`（传 `true` 则只看席位）。
 
 `--agent <profile>` 把席位的 main agent 绑定到指定 profile，而不是默认的 `agent`，例如为无人值守的集成换上一个收紧了工具的 profile。profile 在席位首次创建时固定；之后请求另一个 profile 会被拒绝，要更换就先撤销席位再重新创建。经席位派发的具名子 Agent 仍受这个 main profile 的 `allowed_subagents`、`deny_subagents` 和 `can_spawn_subagents` 约束。
 
 派发具名子 Agent 时（委派过程 `dispatch`，或 MCP 的 `kiki_dispatch`）可以带一个可选的 `title`，最长 120 个字符。它会成为新建子 Agent 在会话视图（例如 Agent 树）里的显示名，集成方可以显示一个看得懂的名字（比如这个子 Agent 负责的聊天），而不是 `task_name`。已经存在的子 Agent 保留原来的显示名；`title` 不计入派发键的指纹。
 
-席位不会超过本机为外部委派设定的权限上限：除非 daemon 以 `KIKI_EXTERNAL_PERMISSION_CEILING=auto`（或 `review`、`yolo`）启动，上限都是 `manual`。模式从低到高是 `manual` < `auto` < `review` < `yolo`，席位按自身模式和上限中较低的一个运行。所以在保持默认上限的主机上，用 `--mode auto` 创建的席位仍会把审批作为 `interactions` 交给调用方；`--mode review`（「替我审批」：先交给配置的权限审查者）的席位需要 `review` 或 `yolo` 上限。
+席位不会超过本机为外部委派设定的权限上限。上限按以下顺序取第一个命中的来源：有效的 `KIKI_EXTERNAL_PERMISSION_CEILING` 环境变量（无效值会让 daemon 以校验错误停止）、`config.toml` 里主机的 `default_permission_mode`、两者都没有时的 `manual`。模式从低到高是 `manual` < `auto` < `review` < `yolo`，席位按自身模式和上限中较低的一个运行。所以在保持默认上限的主机上，用 `--mode auto` 创建的席位仍会把审批作为 `interactions` 交给调用方；`--mode review`（「替我审批」：先交给配置的权限审查者）的席位需要 `review` 或 `yolo` 上限。
 
 #### 安装 MCP 配置
 

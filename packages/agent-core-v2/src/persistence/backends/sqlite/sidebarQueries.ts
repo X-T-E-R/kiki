@@ -34,7 +34,15 @@ interface StoredSessionDoc {
 }
 
 const PIN_KEY = 'kiki.pinned';
+const DELEGATION_SEAT_KEY = 'kiki.delegationSeat';
+const DELEGATION_SEAT_ID_PREFIX = 'session_seat_';
 const IN_CHUNK_SIZE = 400;
+
+function isDelegationSeatDoc(doc: StoredSessionDoc): boolean {
+  if (doc.id.startsWith(DELEGATION_SEAT_ID_PREFIX)) return true;
+  const stamp = doc.custom?.[DELEGATION_SEAT_KEY];
+  return stamp !== null && typeof stamp === 'object' && !Array.isArray(stamp);
+}
 
 function quote(value: string): string {
   return `'${value.replaceAll("'", "''")}'`;
@@ -136,6 +144,7 @@ function memberMatchesFilter(
   const isPrivate = doc.private === true;
   if (filter.privacy === 'hide' && isPrivate) return false;
   if (filter.privacy === 'only' && !isPrivate) return false;
+  if ((filter.seats ?? 'hide') === 'hide' && isDelegationSeatDoc(doc)) return false;
   if (workspaceSet !== undefined && !workspaceSet.has(doc.workspaceId)) return false;
   if (filter.excludeEmpty === true && (doc.lastPrompt ?? '').length === 0) return false;
   if (filter.persona !== undefined && personaIdOf(doc) !== filter.persona) return false;
@@ -351,6 +360,7 @@ function canUseIndexedUnitWalk(query: SidebarCompoundPageQuery): boolean {
     query.filter.excludeEmpty !== true &&
     query.filter.persona === undefined &&
     query.filter.busy === undefined &&
+    (query.filter.seats ?? 'hide') === 'hide' &&
     (query.filter.query === undefined || query.filter.query.trim().length === 0) &&
     query.filter.pinned !== false
   );

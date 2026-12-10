@@ -233,7 +233,10 @@ export class SessionExternalDelegationService
     @IBootstrapService bootstrap: IBootstrapService,
   ) {
     super();
-    this.permissionCeiling = resolveExternalPermissionCeiling((name) => bootstrap.getEnv(name));
+    this.permissionCeiling = resolveExternalPermissionCeiling(
+      (name) => bootstrap.getEnv(name),
+      this.config.get<unknown>('defaultPermissionMode'),
+    );
     this.scope = session.scope('external-delegation');
     this.sessionId = session.sessionId;
     this.interactionConsumerId = `external-delegation:${this.sessionId}`;

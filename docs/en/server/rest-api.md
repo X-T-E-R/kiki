@@ -419,7 +419,7 @@ Attachment does not copy the vendor transcript or send a prompt. The first promp
 
 To create a persistent private session, send `"private": true` to `POST /api/sessions`. New sessions for a hidden persona default to private unless the request explicitly sets `private` to `false`. To change an existing session, send `{"private": true}` or `{"private": false}` to its profile endpoint.
 
-`GET /api/sessions` excludes private sessions by default. Use `include_private=true` to include them or `private_only=true` to list only private sessions. A `persona` filter includes that persona's private sessions unless `include_private=false` is explicit. `private_only=true` cannot be combined with `include_private=false`.
+`GET /api/sessions` excludes private sessions by default. Use `include_private=true` to include them or `private_only=true` to list only private sessions. A `persona` filter includes that persona's private sessions unless `include_private=false` is explicit. `private_only=true` cannot be combined with `include_private=false`. Dedicated external-delegation seat sessions (`session_seat_*`) are always excluded from this list and the `/api/sidebar/*` surfaces unless `include_seats=true` is passed; direct reads of a seat session by id are unaffected.
 
 Private sessions can be resumed and can read their own history. They are excluded from global search, cross-session history, and usage accounting and exports. Privacy does not encrypt the session on disk or change who can read it through an authorized direct session endpoint.
 
@@ -1164,6 +1164,7 @@ A next-generation session query for list views — filtering, sorting, and field
 | `meta.updated_before` | Only sessions updated before this time (epoch milliseconds) |
 | `meta.archived` | `true` / `false` (default) / `all` |
 | `meta.private` | `true` for private sessions, `false` for non-private sessions (default), or `all` |
+| `meta.delegation_seat` | `true` for external-delegation seat sessions only, `false` excludes them (default), or `all` |
 | `sort` | `meta.updated_at_desc` (default) / `meta.updated_at_asc` / `meta.created_at_desc` |
 | `include` | Comma-separated extra field groups; currently only `git` (branch and PR info, deduplicated per directory and cached for 60 seconds) |
 | `fields` | Comma-separated item projection; currently only `id,archived`, trimming each item to `{ id, archived }` (select-all-matching flows). Not combinable with `include=git` (`40001`) |

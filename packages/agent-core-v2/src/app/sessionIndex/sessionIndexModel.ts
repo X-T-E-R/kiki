@@ -1,10 +1,12 @@
 import type { IQueryStore, WriteOp } from '#/persistence/interface/queryStore';
+import { isDelegationSeatSession } from '#/session/sessionMetadata/sessionMetadata';
 import type { SessionSummary } from './sessionIndex';
 
-export const SESSION_INDEX_STORAGE_VERSION = 8;
+export const SESSION_INDEX_STORAGE_VERSION = 9;
 export const SESSION_INDEX_MANIFEST = `sessionIndex:v${SESSION_INDEX_STORAGE_VERSION}`;
 export const LEGACY_SESSION_INDEX_MANIFEST = 'sessionIndex:v6';
 export const LEGACY_V7_SESSION_INDEX_MANIFEST = 'sessionIndex:v7';
+export const LEGACY_V8_SESSION_INDEX_MANIFEST = 'sessionIndex:v8';
 export const SESSION_INDEX_REVISION = `${SESSION_INDEX_MANIFEST}:revision`;
 
 /** Build a revision-bump op to commit inside the same atomic batch as derived index mutations. */
@@ -136,6 +138,26 @@ export function legacyV7SessionWorkspaceSourcesCollection(generation: number): s
   return `sessionWorkspaceSources:v7:g${generation}`;
 }
 
+export function legacyV8SessionCollection(generation: number): string {
+  return `session:v8:g${generation}`;
+}
+
+export function legacyV8SidebarUnitCollection(generation: number): string {
+  return `sidebarUnit:v8:g${generation}`;
+}
+
+export function legacyV8SessionCountersCollection(generation: number): string {
+  return `sessionCounters:v8:g${generation}`;
+}
+
+export function legacyV8SessionSourcesCollection(generation: number): string {
+  return `sessionSources:v8:g${generation}`;
+}
+
+export function legacyV8SessionWorkspaceSourcesCollection(generation: number): string {
+  return `sessionWorkspaceSources:v8:g${generation}`;
+}
+
 /**
  * The ordered recency column for a generation. Column names are store-wide,
  * so the column is namespaced per generation: two coexisting generations
@@ -196,6 +218,7 @@ export function buildSidebarUnitColumns(
     let maxOwn = -1;
     let hasPinned = false;
     for (const member of members) {
+      if (isDelegationSeatSession(member)) continue;
       if (archivedMode === 'hide' && member.archived) continue;
       if (archivedMode === 'only' && !member.archived) continue;
       const isPrivate = member.private === true;

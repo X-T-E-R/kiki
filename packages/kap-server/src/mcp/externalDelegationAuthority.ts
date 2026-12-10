@@ -1,4 +1,5 @@
 import {
+  DELEGATION_SEAT_METADATA_KEY,
   DEFAULT_AGENT_PROFILE_NAME,
   IAgentLifecycleService,
   IAgentPermissionModeService,
@@ -255,7 +256,20 @@ export async function ensureExternalDelegationSeatSession(
   }
   return withSessionOperation(core, input.sessionId, async (session) => {
     if (session === undefined) throw new Error('External delegation Session is unavailable.');
-    if (input.title !== undefined) await session.accessor.get(ISessionMetadata).setTitle(input.title);
+    const metadata = session.accessor.get(ISessionMetadata);
+    if (input.title !== undefined) await metadata.setTitle(input.title);
+    if (metadata.updateCustom !== undefined) {
+      await metadata.updateCustom(
+        (current) => ({ ...current, [DELEGATION_SEAT_METADATA_KEY]: { principal: input.principalId } }),
+        { touchUpdatedAt: false },
+      );
+    } else {
+      const current = await metadata.read();
+      await metadata.update(
+        { custom: { ...current.custom, [DELEGATION_SEAT_METADATA_KEY]: { principal: input.principalId } } },
+        { touchUpdatedAt: false },
+      );
+    }
     const agent = await ensureMainAgent(session);
     const profile = agent.accessor.get(IAgentProfileService);
     if (input.profileName !== undefined && (profile.data().profileName ?? DEFAULT_AGENT_PROFILE_NAME) !== input.profileName) {

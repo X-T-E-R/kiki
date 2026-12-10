@@ -161,6 +161,69 @@ describe('external delegation seats', () => {
     });
   });
 
+  it('hides the dedicated seat session from default lists but keeps direct reads working', async () => {
+    const base = `http://127.0.0.1:${server!.port}`;
+    const created = await createSeat();
+    expect(created.code).toBe(0);
+    const sessionId = String(created.data['sessionId']);
+    expect(sessionId.startsWith('session_seat_')).toBe(true);
+
+    const listDefault = await authedFetch(server!, base, '/api/sessions');
+    const listDefaultBody = await listDefault.json() as { code: number; data: { items: { id: string }[] } };
+    expect(listDefaultBody.data.items.some((item) => item.id === sessionId)).toBe(false);
+
+    const listIncluded = await authedFetch(server!, base, '/api/sessions?include_seats=true');
+    const listIncludedBody = await listIncluded.json() as { code: number; data: { items: { id: string }[] } };
+    expect(listIncludedBody.data.items.some((item) => item.id === sessionId)).toBe(true);
+
+    const sidebarDefault = await authedFetch(server!, base, '/api/sidebar/sessions');
+    const sidebarDefaultBody = await sidebarDefault.json() as {
+      code: number;
+      data: { units: { kind: string; id: string; members?: { id: string }[] }[] };
+    };
+    const sidebarDefaultIds = sidebarDefaultBody.data.units.flatMap((unit) =>
+      unit.kind === 'session' ? [unit.id] : (unit.members ?? []).map((member) => member.id),
+    );
+    expect(sidebarDefaultIds).not.toContain(sessionId);
+
+    const sidebarIncluded = await authedFetch(server!, base, '/api/sidebar/sessions?include_seats=true');
+    const sidebarIncludedBody = await sidebarIncluded.json() as {
+      code: number;
+      data: { units: { kind: string; id: string; members?: { id: string }[] }[] };
+    };
+    const sidebarIncludedIds = sidebarIncludedBody.data.units.flatMap((unit) =>
+      unit.kind === 'session' ? [unit.id] : (unit.members ?? []).map((member) => member.id),
+    );
+    expect(sidebarIncludedIds).toContain(sessionId);
+
+    const queryDefault = await authedFetch(server!, base, '/api/sessions/query');
+    const queryDefaultBody = await queryDefault.json() as { code: number; data: { items: { id: string }[]; total: number } };
+    expect(queryDefaultBody.data.items.some((item) => item.id === sessionId)).toBe(false);
+
+    const querySeats = await authedFetch(server!, base, '/api/sessions/query?meta.delegation_seat=true');
+    const querySeatsBody = await querySeats.json() as { code: number; data: { items: { id: string }[]; total: number } };
+    expect(querySeatsBody.data.items.map((item) => item.id)).toEqual([sessionId]);
+
+    const direct = await authedFetch(server!, base, `/api/sessions/${encodeURIComponent(sessionId)}`);
+    expect(direct.status).toBe(200);
+  });
+
+  it('lets a kiki-cli seat inherit the configured host default permission mode', async () => {
+    await server?.close();
+    await writeConfigToml(home, `default_permission_mode = "yolo"
+
+${PROMPT_TOML}`);
+    server = await startServer({ hostIdentity: TEST_HOST_IDENTITY, host: '127.0.0.1', port: 0, homeDir: home, logLevel: 'silent' });
+
+    const created = await createSeat({ principal: 'kiki-cli', mode: undefined });
+    expect(created.code).toBe(0);
+    expect(created.data).toMatchObject({ mode: 'yolo', modeSource: 'inherited' });
+
+    const thirdParty = await createSeat({ principal: 'cursor', mode: undefined });
+    expect(thirdParty.code).toBe(0);
+    expect(thirdParty.data).toMatchObject({ mode: 'manual', modeSource: 'inherited' });
+  });
+
   it('binds the seat main agent to the requested profile', async () => {
     await server?.close();
     await writeConfigToml(home, PROMPT_TOML);

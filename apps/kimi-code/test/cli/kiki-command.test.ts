@@ -668,6 +668,66 @@ describe('kiki delegation CLI', () => {
     expect(harness.resolveSeat).not.toHaveBeenCalled();
   });
 
+  it('passes dispatch --mode through to seat creation without joining the wire input', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kiki-commander-test-'));
+    roots.push(root);
+    const workspace = join(root, 'workspace');
+    await writeFile(workspace, '');
+    const calls: { name: string; input: unknown }[] = [];
+    const harness = runtimeHarness(workspace, calls, {
+      dispatch: [{ dispatchId: 'dispatch-1', status: 'queued' }],
+    });
+    const program = new Command();
+    registerDelegationCommands(program, delegationProcedureTable, harness.dependencies);
+
+    await program.parseAsync([
+      'node',
+      'kiki',
+      'dispatch',
+      '--mode',
+      'yolo',
+      '--workspace',
+      workspace,
+      'inspect this',
+    ]);
+
+    expect(harness.createSeat).toHaveBeenCalledTimes(1);
+    expect(harness.createSeat.mock.calls[0]?.[1]).toMatchObject({
+      principal: KIKI_CLI_PRINCIPAL,
+      mode: 'yolo',
+    });
+    expect(calls[0]?.input).not.toHaveProperty('mode');
+  });
+
+  it('omits the seat mode when dispatch does not pass --mode', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kiki-commander-test-'));
+    roots.push(root);
+    const workspace = join(root, 'workspace');
+    await writeFile(workspace, '');
+    const calls: { name: string; input: unknown }[] = [];
+    const harness = runtimeHarness(workspace, calls, {
+      dispatch: [{ dispatchId: 'dispatch-1', status: 'queued' }],
+    });
+    const program = new Command();
+    registerDelegationCommands(program, delegationProcedureTable, harness.dependencies);
+
+    await program.parseAsync(['node', 'kiki', 'dispatch', '--workspace', workspace, 'inspect this']);
+
+    expect(harness.createSeat).toHaveBeenCalledTimes(1);
+    expect(harness.createSeat.mock.calls[0]?.[1]).not.toHaveProperty('mode');
+  });
+
+  it('rejects an invalid dispatch --mode before daemon startup', async () => {
+    const harness = runtimeHarness('unused', [], {});
+    const program = new Command();
+    registerDelegationCommands(program, delegationProcedureTable, harness.dependencies);
+
+    await expect(program.parseAsync(['node', 'kiki', 'dispatch', '--mode', 'bogus', 'inspect this']))
+      .rejects.toMatchObject({ exitCode: KIKI_EXIT.usage });
+    expect(harness.ensure).not.toHaveBeenCalled();
+    expect(harness.createSeat).not.toHaveBeenCalled();
+  });
+
   it('maps positionals and options through the procedure codec into canonical input', () => {
     const commands = projectDelegationCommands(delegationProcedureTable);
     const dispatch = commands.find((entry) => entry.procedure.name === 'dispatch')!;
@@ -907,7 +967,7 @@ async function readCliCatalog(fixture: CliServerFixture): Promise<{
   readonly seats: readonly unknown[];
 }> {
   const [sessions, workspaces, seats] = await Promise.all([
-    readStableData(fixture, '/api/sessions?include_archive=true'),
+    readStableData(fixture, '/api/sessions?include_archive=true&include_seats=true'),
     readStableData(fixture, '/api/workspaces'),
     readStableData(fixture, '/api/external-delegation/seats'),
   ]);

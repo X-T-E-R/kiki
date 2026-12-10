@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
 
-import type { Command } from 'commander';
+import { InvalidArgumentError, type Command } from 'commander';
 
 import { resolveKikiHome } from './home';
 import { ensureServer, type ServerConnection } from './serve';
@@ -22,7 +22,7 @@ export interface SeatConnection {
 interface SeatCreateOptions {
   readonly workspace: string;
   readonly principal: string;
-  readonly mode: SeatMode;
+  readonly mode?: SeatMode;
   readonly agent?: string;
   readonly model?: string;
   readonly thinking?: string;
@@ -37,7 +37,7 @@ export function registerSeatCommand(program: Command): Command {
     .description('Create an external delegation seat bound to a workspace and principal.')
     .requiredOption('--workspace <dir>')
     .requiredOption('--principal <name>')
-    .option('--mode <mode>', '', parseMode, 'manual')
+    .option('--mode <mode>', 'Permission mode for the seat (default: manual; the kiki-cli principal inherits the host default permission mode).', parseMode)
     .option('--agent <profile>', 'Agent profile for the seat main agent; fixed when the seat is first created.')
     .option('--model <alias>')
     .option('--thinking <effort>')
@@ -156,5 +156,5 @@ export async function daemonRequest<T>(
 
 export function parseMode(value: string): SeatMode {
   if (value === 'manual' || value === 'auto' || value === 'review' || value === 'yolo') return value;
-  throw new Error('Invalid permission mode.');
+  throw new InvalidArgumentError(`Invalid permission mode ${JSON.stringify(value)}; expected one of manual, auto, review, or yolo.`);
 }

@@ -122,6 +122,7 @@ export interface SidebarQueryMemberFilter {
   readonly workspaceIds?: readonly string[];
   readonly archived: 'hide' | 'include' | 'only';
   readonly privacy: 'hide' | 'include' | 'only';
+  readonly seats?: 'hide' | 'include';
   readonly pinned?: boolean;
   readonly excludeEmpty?: boolean;
   readonly query?: string;

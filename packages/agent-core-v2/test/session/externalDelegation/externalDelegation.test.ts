@@ -141,6 +141,7 @@ describe('SessionExternalDelegationService', () => {
   let permissionCeilings: Map<string, PermissionMode>;
   let nextCreatedAgentId: string | undefined;
   let bootstrapEnv: Record<string, string | undefined>;
+  let configValues: Record<string, unknown>;
   let provision: ExternalDelegationSessionProvision | undefined;
   let sessionCustom: Record<string, unknown>;
 
@@ -172,6 +173,7 @@ describe('SessionExternalDelegationService', () => {
     permissionCeilings = new Map();
     nextCreatedAgentId = undefined;
     bootstrapEnv = {};
+    configValues = {};
     provision = { version: 1, ownership: 'dedicated' };
     sessionCustom = {};
 
@@ -226,7 +228,7 @@ describe('SessionExternalDelegationService', () => {
     });
     ix.stub(ISessionWorkspaceContext, { _serviceBrand: undefined, workDir: '/workspace', additionalDirs: [] });
     ix.stub(IBootstrapService, { getEnv: (name) => bootstrapEnv[name] });
-    ix.stub(IConfigService, { get: <T>() => undefined as T });
+    ix.stub(IConfigService, { get: <T>(domain: string) => configValues[domain] as T });
     ix.stub(IExternalHooksRunnerService, { fireAndForgetTrigger: async () => [] });
     ix.stub(IModelService, { resolveId: (id: string) => id, list: () => ({ model: {}, 'alternate-model': {} }) });
     ix.stub(IModelCatalog, {
@@ -1105,6 +1107,39 @@ describe('SessionExternalDelegationService', () => {
     });
 
     expect(permissionModes.get('external-child')).toBe('auto');
+    completions[0]!.resolve({ summary: 'done' });
+  });
+
+  it('inherits the host default permission mode as the ceiling when the env is unset', async () => {
+    configValues['defaultPermissionMode'] = 'yolo';
+    permissionModes.set('main', 'yolo');
+    const service = ix.get(ISessionExternalDelegationService);
+    await service.dispatch({
+      authority,
+      target: 'named',
+      taskName: 'inherited_child',
+      profileName: 'coder',
+      message: 'inspect',
+    });
+
+    expect(permissionModes.get('external-child')).toBe('yolo');
+    completions[0]!.resolve({ summary: 'done' });
+  });
+
+  it('lets the env ceiling override the host default permission mode', async () => {
+    configValues['defaultPermissionMode'] = 'yolo';
+    bootstrapEnv['KIKI_EXTERNAL_PERMISSION_CEILING'] = 'manual';
+    permissionModes.set('main', 'yolo');
+    const service = ix.get(ISessionExternalDelegationService);
+    await service.dispatch({
+      authority,
+      target: 'named',
+      taskName: 'env_override_child',
+      profileName: 'coder',
+      message: 'inspect',
+    });
+
+    expect(permissionModes.get('external-child')).toBe('manual');
     completions[0]!.resolve({ summary: 'done' });
   });
 

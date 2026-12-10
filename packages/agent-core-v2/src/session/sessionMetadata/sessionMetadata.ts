@@ -260,6 +260,32 @@ export function isExternalClientMain(meta: Pick<SessionMeta, 'custom'>, agentId:
   return agentId === 'main' && externalClientMetaOf(meta) !== undefined;
 }
 
+export interface DelegationSeatSessionMeta {
+  readonly principal: string;
+}
+
+/** `custom` key stamped on dedicated external-delegation seat sessions. */
+export const DELEGATION_SEAT_METADATA_KEY = 'kiki.delegationSeat';
+
+/** Server-minted id prefix shared by every seat session, including seats predating the metadata stamp. */
+export const DELEGATION_SEAT_SESSION_ID_PREFIX = 'session_seat_';
+
+export function delegationSeatMetaOf(meta: Pick<SessionMeta, 'custom'>): DelegationSeatSessionMeta | undefined {
+  const value = meta.custom?.[DELEGATION_SEAT_METADATA_KEY];
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const candidate = value as Record<string, unknown>;
+  if (typeof candidate['principal'] !== 'string') return undefined;
+  return { principal: candidate['principal'] };
+}
+
+/** True for dedicated external-delegation seat sessions, whether detected via the stamped metadata or the legacy id prefix. */
+export function isDelegationSeatSession(meta: {
+  readonly id: string;
+  readonly custom?: Record<string, unknown>;
+}): boolean {
+  return meta.id.startsWith(DELEGATION_SEAT_SESSION_ID_PREFIX) || delegationSeatMetaOf(meta) !== undefined;
+}
+
 export type SessionMetaPatch = Partial<Omit<SessionMeta, 'id' | 'createdAt' | 'executionPhase'>>;
 
 export type SessionMetadataWrite = SessionMetaPatch & Pick<SessionMeta, 'executionPhase'>;

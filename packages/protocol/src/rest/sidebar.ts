@@ -32,6 +32,7 @@ const sidebarFilterShape = {
   archived_only: sidebarBooleanQueryParam,
   include_private: sidebarBooleanQueryParam,
   private_only: sidebarBooleanQueryParam,
+  include_seats: sidebarBooleanQueryParam,
   exclude_empty: sidebarBooleanQueryParam,
   pinned: sidebarBooleanQueryParam,
   q: z.string().max(500).optional(),

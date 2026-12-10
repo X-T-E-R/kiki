@@ -8,6 +8,8 @@ import type {
   WriteOp,
 } from '#/persistence/interface/queryStore';
 
+import { isDelegationSeatSession } from '#/session/sessionMetadata/sessionMetadata';
+
 import type { SessionSummary } from './sessionIndex';
 import { selectGroupOpener } from './sessionGroup';
 import { compareUnits } from './sidebarOrdering';
@@ -181,6 +183,7 @@ function summaryMatchesFilter(
   const isPrivate = summary.private === true;
   if (filter.privacy === 'hide' && isPrivate) return false;
   if (filter.privacy === 'only' && !isPrivate) return false;
+  if ((filter.seats ?? 'hide') === 'hide' && isDelegationSeatSession(summary)) return false;
   if (workspaceSet !== undefined && !workspaceSet.has(summary.workspaceId)) return false;
   if (filter.excludeEmpty === true && (summary.lastPrompt ?? '').length === 0) return false;
   if (filter.persona !== undefined && personaIdOf(summary) !== filter.persona) return false;

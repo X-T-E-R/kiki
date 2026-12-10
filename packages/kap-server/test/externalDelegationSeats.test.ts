@@ -1,8 +1,8 @@
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { ISessionManager } from '@kiki/agent-core-v2';
+import { IConfigService, ISessionManager } from '@kiki/agent-core-v2';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ExternalDelegationSeatManager } from '../src/mcp/externalDelegationSeats';
@@ -25,10 +25,50 @@ vi.mock('../src/mcp/externalDelegationAuthority', () => ({
 
 let homeDir: string;
 let workspace: string;
+let configValues: Record<string, unknown>;
+
+function seedLegacySeat(input: { readonly principal: string; readonly mode: string }) {
+  const sessionId = `session_seat_legacy_${input.principal}`;
+  mkdirSync(join(homeDir, 'server'), { recursive: true });
+  writeFileSync(
+    join(homeDir, 'server', 'external-delegation-seats.json'),
+    JSON.stringify({
+      version: 2,
+      seats: [{
+        seatId: `seat_legacy_${input.principal}`,
+        sessionId,
+        principal: input.principal,
+        workspace,
+        mode: input.mode,
+        createdAt: 1,
+        updatedAt: 1,
+      }],
+    }),
+  );
+  mocks.documents.set(sessionId, {
+    version: 2,
+    ownership: 'dedicated',
+    principalId: input.principal,
+    delegationToken: `token-${input.principal}`,
+  });
+}
+
+function createCore() {
+  return {
+    accessor: {
+      get: (id: unknown) => {
+        if (id === ISessionManager) return { acquire: mocks.acquire };
+        if (id === IConfigService) return { get: (domain: string) => configValues[domain] };
+        return undefined;
+      },
+    },
+  } as never;
+}
 
 beforeEach(() => {
   homeDir = realpathSync(mkdtempSync(join(tmpdir(), 'kiki-seat-home-')));
   workspace = realpathSync(mkdtempSync(join(tmpdir(), 'kiki-seat-workspace-')));
+  configValues = {};
   mocks.documents.clear();
   mocks.provision.mockImplementation(async (_core, input) => {
     mocks.documents.set(input.sessionId, {
@@ -67,7 +107,7 @@ afterEach(() => {
 describe('ExternalDelegationSeatManager', () => {
   it('creates, persists, reuses, resolves, and revokes a seat', async () => {
     const onWorkspaceServed = vi.fn();
-    const core = { accessor: { get: (id: unknown) => id === ISessionManager ? { acquire: mocks.acquire } : undefined } } as never;
+    const core = createCore();
     const manager = new ExternalDelegationSeatManager(core, homeDir, onWorkspaceServed);
 
     const first = await manager.create({ workspace, principal: 'cursor', mode: 'auto' });
@@ -116,7 +156,7 @@ describe('ExternalDelegationSeatManager', () => {
   });
 
   it('binds the seat main agent to a profile once and refuses to change it', async () => {
-    const core = { accessor: { get: (id: unknown) => id === ISessionManager ? { acquire: mocks.acquire } : undefined } } as never;
+    const core = createCore();
     const manager = new ExternalDelegationSeatManager(core, homeDir, vi.fn());
 
     const first = await manager.create({ workspace, principal: 'integration', mode: 'auto', profile: 'locked-down' });
@@ -131,9 +171,74 @@ describe('ExternalDelegationSeatManager', () => {
       .rejects.toThrow('External delegation seat main agent profile cannot change.');
   });
 
+  it('lets a kiki-cli seat inherit the host default permission mode and re-resolve on reuse', async () => {
+    configValues['defaultPermissionMode'] = 'yolo';
+    const core = createCore();
+    const manager = new ExternalDelegationSeatManager(core, homeDir, vi.fn());
+
+    const first = await manager.create({ workspace, principal: 'kiki-cli' });
+    expect(first).toMatchObject({ mode: 'yolo', modeSource: 'inherited' });
+    expect(mocks.provision).toHaveBeenLastCalledWith(core, expect.objectContaining({ permissionMode: 'yolo' }));
+
+    configValues['defaultPermissionMode'] = 'review';
+    const reused = await manager.create({ workspace, principal: 'kiki-cli' });
+    expect(reused).toMatchObject({ seatId: first.seatId, mode: 'review', modeSource: 'inherited' });
+    expect(mocks.provision).toHaveBeenLastCalledWith(core, expect.objectContaining({ permissionMode: 'review' }));
+
+    delete configValues['defaultPermissionMode'];
+    const fallback = await manager.create({ workspace, principal: 'kiki-cli' });
+    expect(fallback).toMatchObject({ mode: 'manual', modeSource: 'inherited' });
+  });
+
+  it('keeps third-party principals fail-closed manual when the mode is omitted', async () => {
+    configValues['defaultPermissionMode'] = 'yolo';
+    const core = createCore();
+    const manager = new ExternalDelegationSeatManager(core, homeDir, vi.fn());
+
+    const seat = await manager.create({ workspace, principal: 'cursor' });
+    expect(seat).toMatchObject({ mode: 'manual', modeSource: 'inherited' });
+    expect(mocks.provision).toHaveBeenLastCalledWith(core, expect.objectContaining({ permissionMode: 'manual' }));
+  });
+
+  it('pins an explicit mode across reuse even when the host default differs', async () => {
+    configValues['defaultPermissionMode'] = 'yolo';
+    const core = createCore();
+    const manager = new ExternalDelegationSeatManager(core, homeDir, vi.fn());
+
+    const first = await manager.create({ workspace, principal: 'kiki-cli', mode: 'manual' });
+    expect(first).toMatchObject({ mode: 'manual', modeSource: 'explicit' });
+
+    configValues['defaultPermissionMode'] = 'review';
+    const reused = await manager.create({ workspace, principal: 'kiki-cli' });
+    expect(reused).toMatchObject({ mode: 'manual', modeSource: 'explicit' });
+    expect(mocks.provision).toHaveBeenLastCalledWith(core, expect.objectContaining({ permissionMode: 'manual' }));
+  });
+
+  it('self-heals a legacy kiki-cli seat to the inherited host default', async () => {
+    seedLegacySeat({ principal: 'kiki-cli', mode: 'manual' });
+    configValues['defaultPermissionMode'] = 'auto';
+    const core = createCore();
+    const manager = new ExternalDelegationSeatManager(core, homeDir, vi.fn());
+
+    const healed = await manager.create({ workspace, principal: 'kiki-cli' });
+    expect(healed).toMatchObject({ mode: 'auto', modeSource: 'inherited' });
+    expect(mocks.provision).toHaveBeenLastCalledWith(core, expect.objectContaining({ permissionMode: 'auto' }));
+  });
+
+  it('freezes a legacy third-party seat at its stored mode', async () => {
+    seedLegacySeat({ principal: 'cursor', mode: 'auto' });
+    configValues['defaultPermissionMode'] = 'yolo';
+    const core = createCore();
+    const manager = new ExternalDelegationSeatManager(core, homeDir, vi.fn());
+
+    const reused = await manager.create({ workspace, principal: 'cursor' });
+    expect(reused).toMatchObject({ mode: 'auto', modeSource: 'explicit' });
+    expect(mocks.provision).toHaveBeenLastCalledWith(core, expect.objectContaining({ permissionMode: 'auto' }));
+  });
+
   it('finds an existing seat with its true token without provisioning or touching the catalog', async () => {
     const onWorkspaceServed = vi.fn();
-    const core = { accessor: { get: (id: unknown) => id === ISessionManager ? { acquire: mocks.acquire } : undefined } } as never;
+    const core = createCore();
     const manager = new ExternalDelegationSeatManager(core, homeDir, onWorkspaceServed);
     const first = await manager.create({ workspace, principal: 'cursor', mode: 'auto' });
     const catalogPath = join(homeDir, 'server', 'external-delegation-seats.json');

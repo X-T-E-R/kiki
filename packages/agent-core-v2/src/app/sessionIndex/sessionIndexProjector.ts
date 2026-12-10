@@ -11,6 +11,7 @@ import {
   GROUP_ID_INDEX_NAME,
   LEGACY_SESSION_INDEX_MANIFEST,
   LEGACY_V7_SESSION_INDEX_MANIFEST,
+  LEGACY_V8_SESSION_INDEX_MANIFEST,
   PARENT_INDEX_NAME,
   SESSION_INDEX_MANIFEST,
   SESSION_SOURCE_ROOT_KEY,
@@ -26,6 +27,11 @@ import {
   legacyV7SessionSourcesCollection,
   legacyV7SessionWorkspaceSourcesCollection,
   legacyV7SidebarUnitCollection,
+  legacyV8SessionCollection,
+  legacyV8SessionCountersCollection,
+  legacyV8SessionSourcesCollection,
+  legacyV8SessionWorkspaceSourcesCollection,
+  legacyV8SidebarUnitCollection,
   recencyColumn,
   sessionCollection,
   sessionCountersCollection,
@@ -509,6 +515,24 @@ export class SessionIndexProjector {
       } catch (error) {
         log.warn('failed to drop legacy v7 session index generation', {
           generation: legacyV7Manifest.seq,
+          error: String(error),
+        });
+      }
+    }
+
+    const legacyV8Manifest = await queryStore.getCheckpoint(LEGACY_V8_SESSION_INDEX_MANIFEST);
+    if (legacyV8Manifest !== undefined) {
+      try {
+        await Promise.all([
+          queryStore.dropCollection(legacyV8SessionCollection(legacyV8Manifest.seq)),
+          queryStore.dropCollection(legacyV8SidebarUnitCollection(legacyV8Manifest.seq)),
+          queryStore.dropCollection(legacyV8SessionCountersCollection(legacyV8Manifest.seq)),
+          queryStore.dropCollection(legacyV8SessionSourcesCollection(legacyV8Manifest.seq)),
+          queryStore.dropCollection(legacyV8SessionWorkspaceSourcesCollection(legacyV8Manifest.seq)),
+        ]);
+      } catch (error) {
+        log.warn('failed to drop legacy v8 session index generation', {
+          generation: legacyV8Manifest.seq,
           error: String(error),
         });
       }
