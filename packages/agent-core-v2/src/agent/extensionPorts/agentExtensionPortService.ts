@@ -93,7 +93,8 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
       workspaceRoot: this.session.cwd,
       trustTier,
     };
-    const previous = context.lastDisclosure ?? {};
+    const retained = context.lastDisclosure ?? {};
+    const previous = context.isCompactionRearm === true ? {} : retained;
     const next: PluginPromptSectionsDisclosure = {};
     const contributions = [...this.extensions.activePromptSections()].toSorted((a, b) =>
       compareSectionKeys(`${a.pluginId}/${a.sectionId}`, `${b.pluginId}/${b.sectionId}`));
@@ -103,7 +104,7 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
       const rendered = await this.extensions.renderPromptSection(contribution, renderContext);
       step.signal.throwIfAborted();
       if (rendered === undefined) {
-        const kept = previous[key];
+        const kept = retained[key];
         if (kept !== undefined) next[key] = kept;
         continue;
       }
@@ -111,7 +112,7 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
       if (body.length === 0) continue;
       next[key] = { body, hostTopology: contribution.hostTopology !== false };
     }
-    if (disclosuresEqual(previous, next)) return undefined;
+    if (disclosuresEqual(previous, next) && disclosuresEqual(retained, next)) return undefined;
     const blocks: string[] = [];
     for (const key of Object.keys(next).toSorted(compareSectionKeys)) {
       if (previous[key]?.body === next[key]!.body && previous[key]?.hostTopology === next[key]!.hostTopology) continue;
@@ -120,7 +121,7 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
       const sectionId = key.slice(separator + 1);
       blocks.push(`<plugin_prompt_section plugin="${escapeXmlAttribute(pluginId)}" section="${escapeXmlAttribute(sectionId)}">\n${next[key]!.body}\n</plugin_prompt_section>`);
     }
-    for (const key of Object.keys(previous).toSorted(compareSectionKeys)) {
+    for (const key of Object.keys(retained).toSorted(compareSectionKeys)) {
       if (next[key] !== undefined) continue;
       const separator = key.indexOf('/');
       const pluginId = key.slice(0, separator);

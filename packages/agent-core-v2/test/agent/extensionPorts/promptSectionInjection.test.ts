@@ -14,7 +14,7 @@ import { IAgentScopeContext, makeAgentScopeContext } from '#/agent/scopeContext/
 import { IAgentSystemReminderService } from '#/agent/systemReminder/systemReminder';
 import { AgentSystemReminderService } from '#/agent/systemReminder/systemReminderService';
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
-import { AgentExtensionPortService } from '#/agent/extensionPorts/agentExtensionPortService';
+import { AgentExtensionPortService, IAgentExtensionPortService } from '#/agent/extensionPorts/agentExtensionPortService';
 import {
   isSensitivePromptSectionInjection,
   stripSensitivePromptSectionMessages,
@@ -89,7 +89,12 @@ async function createHarness(options: {
         scope: (sub?: string) => (sub ? `sessions/sess-e5/${sub}` : 'sessions/sess-e5'),
       });
       reg.definePartialInstance(IAgentProfileService, {
-        data: () => ({ modelAlias: options.activeModel() }),
+        data: () => ({
+          modelAlias: options.activeModel(),
+          modelCapabilities: { max_context_tokens: 100_000, image_in: false, video_in: false, audio_in: false, thinking: false, tool_use: true },
+          thinkingLevel: 'off',
+          systemPrompt: '',
+        }),
       });
       reg.definePartialInstance(IModelService, modelService);
       reg.definePartialInstance(IProviderService, providerService);
@@ -109,11 +114,12 @@ async function createHarness(options: {
         supportedProtocols: () => [],
       });
       reg.define(IPluginExtensionPortRegistryReader, PluginExtensionPortRegistryService);
+      reg.define(IAgentExtensionPortService, AgentExtensionPortService);
     },
   });
   const registry = ix.get(IPluginExtensionPortRegistryReader);
   const contextMemory = ix.get(IAgentContextMemoryService);
-  store.add(ix.createInstance(AgentExtensionPortService));
+  ix.get(IAgentExtensionPortService);
   return { registry, contextMemory, loop };
 }
 
@@ -196,6 +202,60 @@ describe('plugin prompt sections durable injector', () => {
     expect(injections[0]).not.toContain('SECRET HOST TOPOLOGY');
     const lastInjection = harness.contextMemory.get().at(-1);
     expect(isSensitivePromptSectionInjection(lastInjection?.origin)).toBe(false);
+  });
+
+  it('re-emits unchanged sections in full on compaction rearm even when a mid-flight delta survived compaction', async () => {
+    let alpha = 'alpha baseline';
+    let beta = 'beta v1';
+    const harness = await createHarness({
+      activeModel: () => 'paidModel',
+      models: { paidModel: { providerId: 'paid' } },
+      providers: { paid: { trustTier: 'trusted_paid' } },
+    });
+    harness.registry.registerPromptSection({
+      pluginId: 'kiki-alpha',
+      sectionId: 'status',
+      order: 10,
+      hostTopology: false,
+      render: () => alpha,
+    });
+    harness.registry.registerPromptSection({
+      pluginId: 'kiki-beta',
+      sectionId: 'status',
+      order: 20,
+      hostTopology: false,
+      render: () => beta,
+    });
+
+    await runWillBeginStepHooks(harness.loop, true);
+    expect(injectedTexts(harness.contextMemory)).toHaveLength(1);
+
+    beta = 'beta v2';
+    await runWillBeginStepHooks(harness.loop, false);
+    const beforeCompact = harness.contextMemory.get();
+    expect(injectedTexts(harness.contextMemory)).toHaveLength(2);
+    const survivingDelta = beforeCompact.at(-1)!;
+    expect(survivingDelta.content.map((p) => p.type === 'text' ? p.text : '').join('\n')).not.toContain('alpha baseline');
+
+    harness.contextMemory.applyCompaction({
+      summary: 'compacted summary',
+      compactedCount: 1,
+      tokensBefore: 1_000,
+      appendedInjectionCount: 1,
+    });
+    expect(injectedTexts(harness.contextMemory)).toHaveLength(1);
+    expect(injectedTexts(harness.contextMemory)[0]).not.toContain('alpha baseline');
+
+    await runWillBeginStepHooks(harness.loop, false);
+    const afterRearm = injectedTexts(harness.contextMemory);
+    expect(afterRearm).toHaveLength(2);
+    expect(afterRearm[1]).toContain('<plugin_prompt_section plugin="kiki-alpha" section="status">');
+    expect(afterRearm[1]).toContain('alpha baseline');
+    expect(afterRearm[1]).toContain('<plugin_prompt_section plugin="kiki-beta" section="status">');
+    expect(afterRearm[1]).toContain('beta v2');
+
+    await runWillBeginStepHooks(harness.loop, false);
+    expect(injectedTexts(harness.contextMemory)).toHaveLength(2);
   });
 });
 

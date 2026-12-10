@@ -585,6 +585,7 @@ const HOST_AUTO_INJECTION_VARIANTS = new Set<string>([
   'mesh_context',
   'extension_recovery',
   'extension_prompt_sections',
+  'plugin_prompt_sections',
   'shell_command_backgrounded',
   'image_compression',
 ]);
