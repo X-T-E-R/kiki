@@ -307,6 +307,8 @@ export const personaRoomZh = {
   'room.everyone': '所有人',
   'room.everyoneHint': '唤醒所有成员',
   'room.fromThreads': '拉进新房间',
+  'room.archiveSelected': '归档',
+  'room.archiveSelectedSkipped': '已跳过 {count} 个带工作树或已归档的会话。',
   'room.fromThreadsCount': '把 {count} 个线程拉进新房间',
   'room.group': '房间',
   'room.host': '主持人',

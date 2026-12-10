@@ -307,6 +307,8 @@ export const personaRoomEn = {
   'room.everyone': 'Everyone',
   'room.everyoneHint': 'Wake every member',
   'room.fromThreads': 'Pull into a new room',
+  'room.archiveSelected': 'Archive',
+  'room.archiveSelectedSkipped': 'Skipped {count} sessions that have a worktree or are already archived.',
   'room.fromThreadsCount': 'Pull {count} threads into a new room',
   'room.group': 'Rooms',
   'room.host': 'Host',

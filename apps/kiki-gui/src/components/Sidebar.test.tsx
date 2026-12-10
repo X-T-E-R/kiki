@@ -1937,6 +1937,21 @@ describe('Sidebar session menu location & link group', () => {
     expect(roomRest.createFromThreads).toHaveBeenCalledWith(expect.objectContaining({ sessionIds: ['one', 'two'] }));
   });
 
+  it('extends the selection across the displayed order with Shift and archives the range', async () => {
+    const threads = [session('one'), session('two'), session('three'), session('four')];
+    const { container } = await mount({ sessions: threads, sessionGroups: [{ key: 'today', label: 'Today', items: threads }] });
+    const row = (id: string) => container.querySelector<HTMLButtonElement>(`[data-session-row="${id}"] > button`)!;
+    await act(async () => { row('one').dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })); });
+    await act(async () => { row('three').dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })); });
+    expect(container.querySelectorAll('[data-session-selected]')).toHaveLength(3);
+    const archive = container.querySelector<HTMLButtonElement>('[data-session-selection-archive]');
+    expect(archive).not.toBeNull();
+    await act(async () => { archive!.click(); });
+    await settle();
+    expect(archiveSession.mock.calls.map(([id]) => id)).toEqual(['one', 'two', 'three']);
+    expect(container.querySelector('[data-session-selection]')).toBeNull();
+  });
+
   it('copies the in-app route and the session cwd from the new group', async () => {
     const { container } = await mount(listed());
     const menu = await openSessionMenu(container);

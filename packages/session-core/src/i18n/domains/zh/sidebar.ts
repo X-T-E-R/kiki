@@ -90,6 +90,7 @@ export const sidebarZh = {
   'sidebar.archivedOnly': '仅已归档',
   'sidebar.archiving': '归档中…',
   'sidebar.archivingAria': '正在归档 {title}',
+  'sidebar.archiveUnconfirmed': '服务器未确认归档。',
   'sidebar.backgroundTasks.one': '{count} 个后台任务运行中',
   'sidebar.backgroundTasks.other': '{count} 个后台任务运行中',
   'sidebar.branch.rowAria': '{title}，{parent} 的分支',
