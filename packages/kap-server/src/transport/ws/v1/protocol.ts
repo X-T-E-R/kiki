@@ -1,3 +1,5 @@
+import type { ResyncRequiredReason } from '@kiki/protocol';
+
 export interface ServerHelloPayload {
   ws_connection_id: string;
   protocol_version: number;
@@ -45,19 +47,12 @@ export function buildAck<P>(id: string, code: number, msg: string, payload: P): 
   return { type: 'ack', id, code, msg, payload };
 }
 
-export type ResyncReason =
-  | 'buffer_overflow'
-  | 'session_recreated'
-  | 'epoch_changed'
-  | 'history_rewritten'
-  | 'journal_gap';
-
 export interface ResyncRequiredFrame {
   type: 'resync_required';
   timestamp: string;
   payload: {
     session_id: string;
-    reason: ResyncReason;
+    reason: ResyncRequiredReason;
     current_seq: number;
     epoch?: string;
   };
@@ -65,7 +60,7 @@ export interface ResyncRequiredFrame {
 
 export function buildResyncRequired(
   sessionId: string,
-  reason: ResyncReason,
+  reason: ResyncRequiredReason,
   currentSeq: number,
   epoch?: string,
 ): ResyncRequiredFrame {

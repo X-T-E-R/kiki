@@ -379,7 +379,7 @@ describe('history navigation worker boundaries', () => {
     } finally { await navigation.close(); await rm(home, { recursive: true, force: true }); }
   });
 
-  it('keeps cold tail folding in the worker and retains failure proofs by real resident identity', async () => {
+  it('folds the cold tail in the worker and reuses the navigation index after restart', async () => {
     const home = await mkdtemp(join(tmpdir(), 'history-navigation-canonical-worker-'));
     const wirePath = join(home, 'wire.jsonl');
     let projectedCalls = 0;
@@ -396,19 +396,6 @@ describe('history navigation worker boundaries', () => {
       expect(projectedCalls).toBe(0);
       expect(navigation.canonicalReadReport().projectionRecords).toBeLessThan(13);
       await scanToCompletion(() => navigation.scan(SESSION, AGENT));
-      if (result.status !== 'found') throw new Error('missing canonical turn');
-      const resident = result.entity as import('@kiki/transcript').TranscriptTurn;
-      const mismatched = { ...resident, prompt: 'different resident content' };
-      const signal = new AbortController().signal;
-      const proof = await navigation.prepareResidentProof(SESSION, AGENT, signal);
-      expect(proof).toBeDefined();
-      expect(await proof!.prove(mismatched, signal)).toEqual({ status: 'mismatch' });
-      const pages = navigation.canonicalReadReport().proofPages;
-      expect(await proof!.prove(mismatched, signal)).toEqual({ status: 'mismatch' });
-      expect(navigation.canonicalReadReport()).toMatchObject({ proofPages: pages, proofSkipped: 1 });
-      const verified = await proof!.prove(resident, signal);
-      expect(verified.status).toBe('found');
-      if (verified.status === 'found') expect(verified.snapshot.items[0]).toBe(resident);
       const directory = await navigation.lookupDirectory(WORKSPACE, SESSION, AGENT, 15);
       expect(directory.status).toBe('ok');
       if (directory.status === 'ok') expect(await navigation.readBlocks(directory.ref, 16000)).toMatchObject({ status: 'ok' });

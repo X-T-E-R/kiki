@@ -16,7 +16,7 @@ interface Pending {
 }
 
 const CANONICAL_OPERATIONS = new Set<NavigationRequest['method']>(['readCanonicalEntity', 'readCanonicalTurnHeader',
-  'readCanonicalTurnHeaders', 'lookupToolCall', 'readDurableTurn', 'prepareResidentProof', 'proveResident', 'checkResidentFailure']);
+  'readCanonicalTurnHeaders', 'lookupToolCall', 'readDurableTurn']);
 
 export class HistoryNavigationWorker {
   private worker?: Worker;

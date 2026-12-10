@@ -976,45 +976,6 @@ describe('AgentTranscriptLiveAdapter', () => {
     expect(step.endMessage).toBe('user cancelled');
   });
 
-  it('sets retry on turn.step.retrying and clears it at the terminal upsert', () => {
-    const liveAdapter = new AgentTranscriptLiveAdapter('main');
-    const tx = new AgentTranscript('main');
-    const feed = (event: LiveAdapterBusEvent): void => void tx.apply(liveAdapter.map(event));
-    const step = (): TranscriptTurn['steps'][number] => turnOps('t1', tx.getItems()).steps[0]!;
-
-    feed(ev({ type: 'turn.started', turnId: 1, origin: { kind: 'user' } }));
-    feed(ev({ type: 'turn.step.started', turnId: 1, step: 1 }));
-    feed(
-      ev({
-        type: 'turn.step.retrying',
-        turnId: 1,
-        step: 1,
-        failedAttempt: 1,
-        nextAttempt: 2,
-        maxAttempts: 3,
-        delayMs: 2000,
-        errorName: 'ProviderRateLimitError',
-        errorMessage: '429 too many requests',
-        statusCode: 429,
-      }),
-    );
-
-    expect(step().state).toBe('running');
-    expect(step().retry).toEqual({
-      failedAttempt: 1,
-      nextAttempt: 2,
-      maxAttempts: 3,
-      delayMs: 2000,
-      errorName: 'ProviderRateLimitError',
-      errorMessage: '429 too many requests',
-      statusCode: 429,
-    });
-
-    feed(ev({ type: 'turn.step.completed', turnId: 1, step: 1 }));
-    expect(step().state).toBe('completed');
-    expect(step().retry).toBeUndefined();
-  });
-
   it('fills durationMs / error / accumulated step usage on turn.ended', () => {
     const liveAdapter = new AgentTranscriptLiveAdapter('main');
     const tx = new AgentTranscript('main');

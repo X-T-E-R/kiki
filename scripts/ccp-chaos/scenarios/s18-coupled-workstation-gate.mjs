@@ -23,6 +23,7 @@ import {
   selectRunModeOnMain,
   verifyCssRootZoomAndViewport,
 } from './s18-layout-probe.mjs';
+import { measureFixtureInput, observeSessionViews } from './s16-mobile-heavy-session.mjs';
 import { runComposerSendAndSubagentSyncProbe } from './s18-composer-subagent-probe.mjs';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..', '..');
@@ -311,6 +312,7 @@ export async function runScenarioS18CoupledWorkstationGate({
     layoutAndTimeline: null,
     pagination: null,
     foregroundService: null,
+    sessionViewStages: [],
     serverAEld: null,
     heartbeatWatchdog: null,
     isolatedHomeB: null,
@@ -320,6 +322,7 @@ export async function runScenarioS18CoupledWorkstationGate({
     fatalError: null,
   };
 
+  let stopTiming;
   let browser = null;
   let context = null;
   let serverB = null;
@@ -427,6 +430,7 @@ export async function runScenarioS18CoupledWorkstationGate({
     const liveSet = new Set(postSweepMetrics.liveSessionIds ?? []);
     const evictedIds = materializedIds.filter((sid) => !liveSet.has(sid));
     const foregroundTargets = evictedIds.slice(0, cfg.foregroundService.trials);
+    stopTiming = observeSessionViews(server, [corpus.giantSessionId, ...foregroundTargets], report.sessionViewStages);
     const backgroundTargets = evictedIds.slice(cfg.foregroundService.trials);
     // Keep one resident driver session for ThreadRead calls against evicted background targets
     const threadReadDriverSid = materializedIds.find((sid) => liveSet.has(sid)) ?? materializedIds.at(-1);
@@ -793,13 +797,13 @@ export async function runScenarioS18CoupledWorkstationGate({
       });
 
       try {
+        const openedAt = performance.now();
         await page2.goto(deepLinkFor(server, `/s/${targetSid}`), {
           waitUntil: 'domcontentloaded',
           timeout: 25_000,
         });
         const input = page2.locator('[data-composer-input]').first();
-        await input.waitFor({ state: 'visible', timeout: 15_000 });
-        await sleep(120);
+        const openTiming = await measureFixtureInput(page2, `Materialize nonempty session ${targetSid} turn 1.`, '[', openedAt);
 
         // Verify eviction & restore contention RIGHT BEFORE submit (proving cold open did not eagerly restore!)
         const preSubmitMetrics = await server.metrics(false);
@@ -813,8 +817,8 @@ export async function runScenarioS18CoupledWorkstationGate({
           () => document.querySelectorAll('[data-transcript-scroll] [data-block-id^="agent-frame-"], [data-transcript-scroll] [data-block-id^="assistant-"]').length,
         );
 
-        await input.click({ timeout: 5_000 });
-        await page2.keyboard.insertText(`[CHAOS_SCOPE:s18_fg_${runId}_${t}] ${fgNonce} Foreground interactive admission check.`);
+        await input.focus();
+        await page2.keyboard.insertText(`CHAOS_SCOPE:s18_fg_${runId}_${t}] ${fgNonce} Foreground interactive admission check.`);
         await sleep(40);
 
         const traceLenBefore = twin.getRequestTrace().length;
@@ -879,8 +883,10 @@ export async function runScenarioS18CoupledWorkstationGate({
           trial: t + 1,
           sessionId: targetSid,
           nonce: fgNonce,
+          openTiming,
           verifiedEvictedBeforeSubmit,
           restoreContentionAtSubmit,
+          preSubmitHeapUsedMiB: preSubmitMetrics.heapUsedMiB,
           durablePromptId,
           durableReceiptMs,
           durableQueuePos,
@@ -1577,6 +1583,7 @@ export async function runScenarioS18CoupledWorkstationGate({
   } catch (error) {
     report.fatalError = String(error?.stack ?? error).slice(0, 1200);
   } finally {
+    stopTiming?.();
     stopBgContention = true;
     stopTickProducer = true;
     stopHeartbeat = true;

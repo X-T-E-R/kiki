@@ -7,6 +7,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { NOTE_SECTIONS } from '@kiki/agent-core-v2/session/todo/todoNotes';
 import { RESOURCE_DEFAULTS } from '@kiki/agent-core-v2/_base/node/resourceDefaults';
+import { IAgentScopeContext } from '@kiki/agent-core-v2/agent/scopeContext/scopeContext';
+import { IAppendLogStore } from '@kiki/agent-core-v2/persistence/interface/appendLogStore';
 import { HistoryReadLane } from '../../src/services/transcript/historyReadLane';
 import * as logicalWire from '../../src/services/history/logicalWireRead';
 
@@ -46,8 +48,6 @@ import {
   transcriptResponseSchema,
   transcriptResetPayloadSchema,
   type AgentTranscriptSnapshot,
-  type AppendOp,
-  type FrameUpsertOp,
   type InteractionUpsertOp,
   type TranscriptChangeEvent,
   type TranscriptFrame,
@@ -74,12 +74,10 @@ import {
 } from '../../src/services/transcript/configSection';
 import { readWireRecordsBounded } from '../../src/services/transcript/boundedWireScan';
 import { HistoryNavigation } from '../../src/services/history/historyNavigation';
-import { HistoryNavigationWorker } from '../../src/services/history/worker/host';
 import { RESIDENCY_MAINTENANCE_MAX_CONCURRENT } from '../../src/services/transcript/residencyMaintenance';
 import { HistoryNavigationDb } from '../../src/services/history/historyNavigationDb';
 import { HistoryLocatorStore } from '../../src/services/history/historyLocatorStore';
 import { CanonicalEntityPreparingError } from '../../src/services/history/historyCanonicalReader';
-import { HistoryResidentProof } from '../../src/services/history/historyResidentProof';
 import { registerTranscriptRoutes } from '../../src/routes/transcript';
 import { readColdSessionViewBaseline, readSessionViewCanonicalEntity, readSessionViewTranscriptContent, readSessionViewTranscriptDetail, readSessionViewTranscriptDetails, readSessionViewTranscriptPage, resolveFreshTailResetBaseline } from '../../src/transport/klient/sessionViewReads';
 import { FullCompactionBegin, FullCompactionComplete } from '@kiki/agent-core-v2/agent/fullCompaction/compactionOps';
@@ -91,7 +89,7 @@ import { InMemoryStorageService } from '../../../agent-core-v2/src/persistence/b
 import { FileStorageService } from '../../../agent-core-v2/src/persistence/backends/node-fs/fileStorageService';
 import { AppendLogStore } from '../../../agent-core-v2/src/persistence/backends/node-fs/appendLogStore';
 import { noopTelemetryService } from '../../../agent-core-v2/src/app/telemetry/telemetry';
-import { noopLogger, registerTestAgentWire, stubAgentWire } from '../../../agent-core-v2/test/wire/stubs';
+import { noopLogger, recordingWireLog, registerTestAgentWire, stubAgentScopeContext, stubAgentWire } from '../../../agent-core-v2/test/wire/stubs';
 import { WIRE_TRANSCRIPT_RECEIPT_KEY, digestWireBytes, parseWireTranscriptReceipt } from '../../../agent-core-v2/src/wire/transcriptReceipt';
 import * as transcriptReceipt from '../../../agent-core-v2/src/wire/transcriptReceipt';
 
@@ -332,59 +330,42 @@ describe('TranscriptService projection', () => {
     }
   });
 
-  it.each([1, 2])('verifies a sealed format-%s receipt against short and long UTF-8 wires and rejects truncation, appends or tail edits', async (format) => {
+  it.each([1, 2])('checks the sealed format-%s wire size and final newline, and the format-1 digest', async (format) => {
     const home = await mkdtemp(join(tmpdir(), `transcript-receipt-${format}-`));
     const service = new TranscriptService({ homeDir: home, core: coldCore() });
     const verify = async (path: string) => (service as unknown as {
       verifyWireReceipt(path: string, info: unknown, signal: AbortSignal): Promise<boolean>;
     }).verifyWireReceipt(path, await fsPromises.stat(path), new AbortController().signal);
-    const observedRanges: Array<{ start: number; end: number }> = [];
-    const originalOpenLogicalWire = logicalWire.openLogicalWire;
-    const openSpy = vi.spyOn(logicalWire, 'openLogicalWire').mockImplementation(async (wirePath, signal) => {
-      const opened = await originalOpenLogicalWire(wirePath, signal);
-      if (opened === undefined) return undefined;
-      return {
-        size: opened.size,
-        readAt: (position, length) => {
-          observedRanges.push({ start: position, end: position + length - 1 });
-          return opened.readAt(position, length);
-        },
-        chunks: () => {
-          observedRanges.push({ start: 0, end: opened.size - 1 });
-          return opened.chunks();
-        },
-        close: () => opened.close(),
-      };
-    });
     try {
       const path = join(home, 'wire.jsonl');
       for (const length of [0, 1, 200_000]) {
         const bytes = length === 0 ? Buffer.alloc(0) : Buffer.from(`${JSON.stringify({ type: 'metadata', protocol_version: '1.8' })}\n${
           JSON.stringify({ type: 'context.append_message', text: '中'.repeat(length) })}\n`);
-        const tail = bytes.subarray(Math.max(0, bytes.byteLength - 4096));
         const wire = format === 1
           ? { size: bytes.byteLength, sha256: createHash('sha256').update(bytes).digest('hex') }
-          : { size: bytes.byteLength, tailBytes: tail.byteLength, tailSha256: createHash('sha256').update(tail).digest('hex') };
+          : { size: bytes.byteLength };
         await writeFixtureFile(path, bytes);
         await writeFixtureFile(join(home, WIRE_TRANSCRIPT_RECEIPT_KEY), JSON.stringify({
           format, epoch: `example-${length}`, trusted: true, state: 'sealed', wire,
         }));
-        observedRanges.length = 0;
         expect(await verify(path)).toBe(length > 0);
         if (length === 0) continue;
-        expect(observedRanges)
-          .toEqual([{ start: format === 1 ? 0 : bytes.byteLength - tail.byteLength, end: bytes.byteLength - 1 }]);
         await writeFixtureFile(path, bytes.subarray(0, bytes.byteLength - 2));
         expect(await verify(path)).toBe(false);
         await writeFixtureFile(path, Buffer.concat([bytes, Buffer.from('{}\n')]));
         expect(await verify(path)).toBe(false);
         const changed = Buffer.from(bytes);
-        changed[changed.byteLength - 3]! ^= 1;
+        Buffer.from('文').copy(changed, changed.indexOf('中'));
         await writeFixtureFile(path, changed);
+        expect(await verify(path)).toBe(format === 2);
+        await writeFixtureFile(path, bytes.subarray(0, bytes.length - 1));
+        expect(await verify(path)).toBe(false);
+        bytes[bytes.length - 1] = 0x20;
+        await writeFixtureFile(path, bytes);
         expect(await verify(path)).toBe(false);
       }
     } finally {
-      openSpy.mockRestore(); service.dispose();
+      service.dispose();
       await rm(home, { recursive: true, force: true });
     }
   });
@@ -634,6 +615,18 @@ describe('TranscriptService projection', () => {
 });
 
 describe('TranscriptService live integration', () => {
+  async function readReleasedTurn(service: TranscriptService, agentId: string, turnId: string): Promise<TranscriptTurn> {
+    const signal = AbortSignal.timeout(15_000);
+    for (;;) {
+      try {
+        return await service.readCanonicalEntity('s1', agentId, { kind: 'turn', id: turnId }, signal) as TranscriptTurn;
+      } catch (error) {
+        if (!(error instanceof CanonicalEntityPreparingError)) throw error;
+        signal.throwIfAborted();
+      }
+    }
+  }
+
   class FakeBus {
     private readonly handlers = new Set<(event: Event2<any>) => void>();
     subscribe(cb: (event: Event2<any>) => void): { dispose: () => void } {
@@ -652,6 +645,7 @@ describe('TranscriptService live integration', () => {
   }
 
   class FakeAgents {
+    constructor(private readonly sessionId = 's1') {}
     private readonly handles = new Map<string, FakeAgentHandle>();
     private readonly createHandlers = new Set<(handle: FakeAgentHandle) => void>();
     private readonly disposeHandlers = new Set<(agentId: string) => void>();
@@ -669,8 +663,10 @@ describe('TranscriptService live integration', () => {
       this.disposeHandlers.add(cb);
       return { dispose: () => this.disposeHandlers.delete(cb) };
     }
-    add(id: string, opts?: { loopStatus?: unknown; tasks?: readonly unknown[]; prompts?: { active?: unknown; pending?: readonly unknown[] }; wire?: IWireService }): FakeAgentHandle {
+    add(id: string, opts?: { loopStatus?: unknown; tasks?: readonly unknown[]; prompts?: { active?: unknown; pending?: readonly unknown[] }; wire?: IWireService; log?: IAppendLogStore; scope?: string }): FakeAgentHandle {
       const bus = new FakeBus();
+      const scope = stubAgentScopeContext(opts?.scope ?? `sessions/ws/${this.sessionId}/agents/${id}`);
+      const log = opts?.log ?? recordingWireLog([]);
       const handle: FakeAgentHandle = {
         id,
         bus,
@@ -678,6 +674,8 @@ describe('TranscriptService live integration', () => {
           get: (token: unknown) => {
             if (token === IEventBus) return bus;
             if (token === IWireService) return opts?.wire;
+            if (token === IAgentScopeContext) return scope;
+            if (token === IAppendLogStore) return log;
             if (token === IAgentLoopService) {
               return { status: () => opts?.loopStatus ?? { state: 'idle' } };
             }
@@ -714,6 +712,7 @@ describe('TranscriptService live integration', () => {
   function fakeSession(
     interactions: ISessionInteractionService,
     agents?: FakeAgents,
+    rosterReady = Promise.resolve(),
   ): ISessionScopeHandle {
     return {
       accessor: {
@@ -728,7 +727,7 @@ describe('TranscriptService live integration', () => {
             );
           }
           if (token === ISessionInteractionService) return interactions;
-          if (token === ISessionMetadata) return { ready: Promise.resolve(), snapshot: () => ({ agents: {} }), read: async () => ({ agents: {} }) };
+          if (token === ISessionMetadata) return { ready: rosterReady, snapshot: () => ({ agents: {} }), read: async () => ({ agents: {} }) };
           return undefined;
         },
       },
@@ -767,7 +766,7 @@ describe('TranscriptService live integration', () => {
     return home;
   }
 
-  function fakeCoreWithAgents(interactions: ISessionInteractionService, agents: FakeAgents): Scope {
+  function fakeCoreWithAgents(interactions: ISessionInteractionService, agents: FakeAgents, rosterReady?: Promise<void>): Scope {
     const queryValues = new Map<string, unknown>();
     const queryStore = {
       get: async <T>(collection: string, key: string) => queryValues.get(`${collection}\0${key}`) as T | undefined,
@@ -781,7 +780,7 @@ describe('TranscriptService live integration', () => {
     const sessionLifecycle = {
       onDidCloseSession: () => ({ dispose: () => undefined }),
       onDidArchiveSession: () => ({ dispose: () => undefined }),
-      get: (sid: string) => (sid === 's1' ? fakeSession(interactions, agents) : undefined),
+      get: (sid: string) => (sid === 's1' ? fakeSession(interactions, agents, rosterReady) : undefined),
     };
     const handler = {
       id: 'ws',
@@ -1061,12 +1060,14 @@ describe('TranscriptService live integration', () => {
     }
   });
 
-  it('keeps replayed and live completed turns resident under explicit memory limits without durability clearance', async () => {
+  it('keeps replayed and live completed turns resident when flush fails', async () => {
     const home = await seedWireHome(undefined, true);
     const agents = new FakeAgents();
-    const main = agents.add('main');
+    const failure = new Error('flush failed');
+    const warn = vi.fn();
+    const main = agents.add('main', { wire: stubAgentWire(async () => { throw failure; }) });
     const service = new TranscriptService({
-      homeDir: home,
+      homeDir: home, logger: { warn },
       core: fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents),
       residentLimits: { tailTurns: 1, maxBytes: 1 },
     });
@@ -1080,6 +1081,7 @@ describe('TranscriptService live integration', () => {
         input: [{ type: 'text', text: 'second' }], origin: { kind: 'user' }, time: 3_000,
       }));
       main.bus.emit(ev({ type: 'turn.ended', turnId: 1, reason: 'completed', time: 4_000 }));
+      await vi.waitFor(() => expect(warn).toHaveBeenCalledWith(expect.objectContaining({ error: failure }), 'transcript: durability clearance failed; keeping resident history'));
       expect(transcript.getTurn('t0')?.prompt).toBe('hi');
       expect(transcript.getTurn('t1')?.prompt).toBe('second');
       expect(transcript.residentReport()).toMatchObject({ turns: 2, trimmedTurns: 0, overBudget: true });
@@ -1181,7 +1183,7 @@ describe('TranscriptService live integration', () => {
 
   it('bounds aggregate live history across 220 agents and two sessions without losing old or active turns', async () => {
     const home = await seedWireHome(undefined, true);
-    const rosters = [new FakeAgents(), new FakeAgents()];
+    const rosters = [new FakeAgents('s1'), new FakeAgents('s2')];
     const interactions = rosters.map(() => new SessionInteractionService(new TestSessionStateService()));
     const sessions = rosters.map((agents, index) => fakeSession(interactions[index]!, agents));
     const base = fakeCoreWithAgents(interactions[0]!, rosters[0]!);
@@ -1333,7 +1335,7 @@ describe('TranscriptService live integration', () => {
     }
   });
 
-  it('releases individually proven completed main turns beyond the tail window without trusting missing live facts', async () => {
+  it('releases flushed completed main turns beyond the tail window while keeping the running turn', async () => {
     const home = await seedWireHome(undefined, true);
     const path = join(home, 'sessions/ws/s1/agents/main/wire.jsonl');
     let releaseFlush!: () => void;
@@ -1361,18 +1363,7 @@ describe('TranscriptService live integration', () => {
         await appendFixtureFile(path, records.map(record => JSON.stringify(record)).join('\n') + '\n');
         for (const record of records) main.bus.emit(ev(record));
       }
-      const mismatch = [
-        { type: 'turn.prompt', turnId: 25, promptId: 'different', input: [{ type: 'text', text: 'persisted version' }], origin: { kind: 'user' }, time: 58_000 },
-        { type: 'turn.ended', turnId: 25, reason: 'completed', time: 59_000 },
-      ];
-      await appendFixtureFile(path, mismatch.map(record => JSON.stringify(record)).join('\n') + '\n');
-      main.bus.emit(ev({ ...mismatch[0], input: [{ type: 'text', text: 'unmatched live version' }] }));
-      main.bus.emit(ev(mismatch[1]!));
-      for (const record of [
-        { type: 'turn.prompt', turnId: 26, promptId: 'missing', input: [{ type: 'text', text: 'not persisted' }], origin: { kind: 'user' }, time: 60_000 },
-        { type: 'turn.ended', turnId: 26, reason: 'completed', time: 61_000 },
-        { type: 'turn.prompt', turnId: 27, promptId: 'active', input: [{ type: 'text', text: 'active survives' }], origin: { kind: 'user' }, time: 62_000 },
-      ]) main.bus.emit(ev(record));
+      main.bus.emit(ev({ type: 'turn.prompt', turnId: 27, promptId: 'active', input: [{ type: 'text', text: 'active survives' }], origin: { kind: 'user' }, time: 62_000 }));
       const old = new WeakRef(store.getAgent('main')!.getTurn('t1')!);
       const resident = new WeakRef(store);
       globalThis.gc?.(); heap['loaded'] = process.memoryUsage().heapUsed;
@@ -1380,8 +1371,6 @@ describe('TranscriptService live integration', () => {
       releaseFlush();
       await vi.waitFor(() => expect(store?.getAgent('main')?.getTurn('t1') === undefined).toBe(true), { timeout: 15_000 });
       await vi.waitFor(() => expect(service.memoryReport().residentBytes).toBeLessThan(2 << 20), { timeout: 15_000 });
-      expect(store.getAgent('main')?.getTurn('t25')).toMatchObject({ prompt: 'unmatched live version', state: 'completed' });
-      expect(store.getAgent('main')?.getTurn('t26')).toMatchObject({ prompt: 'not persisted', state: 'completed' });
       expect(store.getAgent('main')?.getTurn('t27')).toMatchObject({ prompt: 'active survives', state: 'running' });
       expect(service.isTranscriptLiveCoverageVerified('s1', 'main')).toBe(false);
       if (globalThis.gc !== undefined) {
@@ -1389,8 +1378,8 @@ describe('TranscriptService live integration', () => {
         expect(old.deref()).toBeUndefined();
       }
       heap['released'] = process.memoryUsage().heapUsed;
-      const reread = await service.readCanonicalEntity('s1', 'main', { kind: 'turn', id: 't1' }, new AbortController().signal);
-      expect((reread as TranscriptTurn)?.prompt).toBe('1:' + 'x'.repeat(512 << 10));
+      const reread = await readReleasedTurn(service, 'main', 't1');
+      expect(reread.prompt).toBe('1:' + 'x'.repeat(512 << 10));
       service.dropSession('s1'); store = undefined;
       await vi.waitFor(() => expect(service.memoryReport().readLane).toMatchObject({ active: 0, queued: 0 }));
       if (globalThis.gc !== undefined) {
@@ -1402,7 +1391,7 @@ describe('TranscriptService live integration', () => {
     } finally { releaseFlush(); service.dispose(); await database.close(); await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }); }
   }, 40_000);
 
-  it('proves and releases a full live native turn with streaming deltas, TodoList, media offload, providerResponseId, and ms drift while still rejecting tampered or running turns', async () => {
+  it('releases a flushed native turn with streaming deltas, TodoList and offloaded media', async () => {
     const home = await seedWireHome(undefined, true);
     const path = join(home, 'sessions/ws/s1/agents/main/wire.jsonl');
     let releaseFlush!: () => void;
@@ -1416,16 +1405,11 @@ describe('TranscriptService live integration', () => {
         isTranscriptLiveEpochVerified: () => false,
       },
     });
-    const warn = vi.fn();
     const service = new TranscriptService({
       homeDir: home,
-      logger: { warn },
       core: fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents),
       residentLimits: { tailTurns: 0, maxBytes: 1 },
     });
-    const database = HistoryNavigationDb.lazy(join(home, 'navigation.sqlite'));
-    const navigation = new HistoryLocatorStore(database, service);
-    service.setHistoryLocatorReader(() => navigation);
     const rawImage = Buffer.from('native-turn-png-bytes-payload');
     const imageBase64 = rawImage.toString('base64');
     const imageDataUri = `data:image/png;base64,${imageBase64}`;
@@ -1504,63 +1488,16 @@ describe('TranscriptService live integration', () => {
       expect(todoFrame?.kind === 'tool' && todoFrame.todoId).toBe('todo');
       expect(todoFrame?.kind === 'tool' && todoFrame.inputText).toBe(JSON.stringify(todoArgs));
 
-      const proof = await navigation.prepareResidentProof('s1', 'main', new AbortController().signal);
-      expect(proof).toBeDefined();
-      const ok = await proof!.prove(residentTurn!, new AbortController().signal);
-      expect(ok.status).toBe('found');
-
-      const tamperedText: TranscriptTurn = {
-        ...residentTurn!,
-        steps: residentTurn!.steps.map((step) => ({
-          ...step,
-          frames: step.frames.map((frame) => frame.kind === 'text' ? { ...frame, text: 'tampered text' } : frame),
-        })),
-      };
-      expect((await proof!.prove(tamperedText, new AbortController().signal)).status).toBe('mismatch');
-
-      const tamperedToolOutput: TranscriptTurn = {
-        ...residentTurn!,
-        steps: residentTurn!.steps.map((step) => ({
-          ...step,
-          frames: step.frames.map((frame) =>
-            frame.kind === 'tool' && frame.toolCallId === 'call-todo' ? { ...frame, output: 'tampered' } : frame),
-        })),
-      };
-      expect((await proof!.prove(tamperedToolOutput, new AbortController().signal)).status).toBe('mismatch');
-
-      const tamperedMedia: TranscriptTurn = {
-        ...residentTurn!,
-        steps: residentTurn!.steps.map((step) => ({
-          ...step,
-          frames: step.frames.map((frame) =>
-            frame.kind === 'tool' && frame.toolCallId === 'call-img'
-              ? { ...frame, output: [{ type: 'image_url', imageUrl: { url: `data:image/png;base64,${Buffer.from('different-bytes').toString('base64')}` } }] }
-              : frame),
-        })),
-      };
-      expect((await proof!.prove(tamperedMedia, new AbortController().signal)).status).toBe('mismatch');
-
-      const missingFrame: TranscriptTurn = {
-        ...residentTurn!,
-        steps: residentTurn!.steps.map((step) => ({ ...step, frames: step.frames.slice(0, -1) })),
-      };
-      expect((await proof!.prove(missingFrame, new AbortController().signal)).status).toBe('mismatch');
-
-      const stillRunning: TranscriptTurn = { ...residentTurn!, state: 'running' };
-      expect((await proof!.prove(stillRunning, new AbortController().signal)).status).toBe('mismatch');
-
       releaseFlush();
       await vi.waitFor(() => expect(store.getAgent('main')?.getTurn('t1')).toBeUndefined(), { timeout: 15_000 });
-      expect(warn).not.toHaveBeenCalledWith(expect.objectContaining({ mismatch: expect.any(Number) }), 'transcript: retaining turns without matching bounded durable proof');
     } finally {
       releaseFlush();
       service.dispose();
-      await database.close();
       await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     }
   }, 30_000);
 
-  it('proves and releases live turns with AgentRun subagent spawns, step retries/interruptions, and promptId-less task wakes after streaming ordinal drift', async () => {
+  it('releases flushed AgentRun and task-wake turns after step retries and interruptions', async () => {
     const home = await seedWireHome(undefined, true);
     const path = join(home, 'sessions/ws/s1/agents/main/wire.jsonl');
     let releaseFlush!: () => void;
@@ -1574,16 +1511,11 @@ describe('TranscriptService live integration', () => {
         isTranscriptLiveEpochVerified: () => false,
       },
     });
-    const warn = vi.fn();
     const service = new TranscriptService({
       homeDir: home,
-      logger: { warn },
       core: fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents),
       residentLimits: { tailTurns: 0, maxBytes: 1 },
     });
-    const database = HistoryNavigationDb.lazy(join(home, 'navigation.sqlite'));
-    const navigation = new HistoryLocatorStore(database, service);
-    service.setHistoryLocatorReader(() => navigation);
 
     const durableRecords: Record<string, unknown>[] = [
       { type: 'turn.prompt', turnId: 1, promptId: 'p1', input: [{ type: 'text', text: 'Delegate work' }], origin: { kind: 'user' }, time: 20_000 },
@@ -1683,38 +1615,19 @@ describe('TranscriptService live integration', () => {
       const agentFrame = turn1!.steps[1]?.frames.find((frame) => frame.kind === 'tool' && frame.toolCallId === 'call-agent');
       expect(agentFrame?.kind === 'tool' && agentFrame.part?.partId).toBe('call-agent-uuid');
 
-      const proof = await navigation.prepareResidentProof('s1', 'main', new AbortController().signal);
-      expect(proof).toBeDefined();
-      expect((await proof!.prove(turn1!, new AbortController().signal)).status).toBe('found');
-      expect((await proof!.prove(turn2!, new AbortController().signal)).status).toBe('found');
-
-      const tamperedTurn1Message: TranscriptTurn = {
-        ...turn1!,
-        message: turn1!.message === undefined ? undefined : { ...turn1!.message, messageId: 'p1-tampered' },
-      };
-      expect((await proof!.prove(tamperedTurn1Message, new AbortController().signal)).status).toBe('mismatch');
-
-      const tamperedTurn2Prompt: TranscriptTurn = {
-        ...turn2!,
-        prompt: 'tampered task prompt',
-      };
-      expect((await proof!.prove(tamperedTurn2Prompt, new AbortController().signal)).status).toBe('mismatch');
-
       releaseFlush();
       await vi.waitFor(() => {
         expect(store.getAgent('main')?.getTurn('t1')).toBeUndefined();
         expect(store.getAgent('main')?.getTurn('t2')).toBeUndefined();
       }, { timeout: 15_000 });
-      expect(warn).not.toHaveBeenCalledWith(expect.objectContaining({ mismatch: expect.any(Number) }), 'transcript: retaining turns without matching bounded durable proof');
     } finally {
       releaseFlush();
       service.dispose();
-      await database.close();
       await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     }
   }, 30_000);
 
-  it('continues a live preview from its resident turn when durable history has not proven it', async () => {
+  it('continues a live preview from its resident turn while coverage is unverified', async () => {
     const home = await seedWireHome(undefined, true);
     const path = join(home, 'sessions/ws/s1/agents/main/wire.jsonl');
     const agents = new FakeAgents();
@@ -1767,15 +1680,13 @@ describe('TranscriptService live integration', () => {
     const ids = ['main', 'child-a', 'child-b'];
     for (const id of ids) gates.set(id, gate());
     const handles = ids.map(id => agents.add(id, { wire: { ...stubAgentWire(), flush: () => gates.get(id)!.promise } }));
-    const warn = vi.fn();
-    const service = new TranscriptService({ homeDir: home, logger: { warn }, residentLimits: { tailTurns: 0, maxBytes: 1 },
+    const service = new TranscriptService({ homeDir: home, residentLimits: { tailTurns: 0, maxBytes: 1 },
       core: fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents),
       opsJournalLimits: { maxAgentBytes: 64 << 10, maxTotalBytes: 64 << 10 } });
     const database = HistoryNavigationDb.lazy(join(home, 'navigation.sqlite'));
     const navigation = new HistoryLocatorStore(database, service);
     service.setHistoryLocatorReader(() => navigation);
     const collect = async () => {
-      spy.mockClear();
       for (let pass = 0; pass < 4; pass++) { await new Promise<void>(resolve => setImmediate(resolve)); globalThis.gc?.(); }
     };
     const body = (agent: string, turn: number, kind: 'prompt' | 'output') => `${agent}:${turn}:${kind}:` + (kind === 'prompt' ? 'p' : 'o').repeat((256 << 10) - `${agent}:${turn}:${kind}:`.length);
@@ -1790,17 +1701,8 @@ describe('TranscriptService live integration', () => {
       await appendFixtureFile(join(home, 'sessions/ws/s1/agents', agent, 'wire.jsonl'), records.map(record => JSON.stringify(record)).join('\n') + '\n');
       for (const record of records) handles[ids.indexOf(agent)]!.bus.emit(ev(record));
     };
-    const samples: { round: number; loadedHeap: number; postGcHeap: number; loadedRss: number; postGcRss: number; residentBytes: number; collected: number; replayBytes: number; proofPages: number }[] = [];
+    const samples: { round: number; loadedHeap: number; postGcHeap: number; loadedRss: number; postGcRss: number; residentBytes: number; collected: number }[] = [];
     const weak: WeakRef<object>[] = [];
-    let secondEntered = false;
-    let releaseSecond!: () => void;
-    const second = new Promise<void>(resolve => { releaseSecond = resolve; });
-    const initialize = HistoryResidentProof.prototype.initialize;
-    const spy = vi.spyOn(HistoryResidentProof.prototype, 'initialize').mockImplementation(async function (this: HistoryResidentProof, signal) {
-      await initialize.call(this, signal);
-      if (this.draft.agentId === 'main' && this.resident.turnId === 't2') { secondEntered = true; await second; }
-    });
-    let midRound: { collected: boolean; heap: number; active: number } | undefined;
     try {
       for (const id of ids.slice(1)) {
         const path = join(home, 'sessions/ws/s1/agents', id, 'wire.jsonl');
@@ -1827,23 +1729,14 @@ describe('TranscriptService live integration', () => {
         await collect();
         const loaded = process.memoryUsage();
         for (const owned of gates.values()) owned.release();
-        if (round === 1) {
-          await vi.waitFor(() => expect(secondEntered).toBe(true));
-          expect(store.getAgent('main')?.getTurn('t1')).toBeDefined();
-          midRound = { collected: false, heap: process.memoryUsage().heapUsed, active: service.memoryReport().readLane.active };
-          console.log('mid-sweep-batch-pending', midRound);
-          expect(midRound.active).toBeGreaterThan(0);
-          releaseSecond();
-        }
         await vi.waitFor(() => expect(ids.every(id => store.getAgent(id)?.getItems().every(item => item.kind !== 'turn'))).toBe(true), { timeout: 15_000 });
         await vi.waitFor(() => expect(service.memoryReport().readLane).toMatchObject({ active: 0, queued: 0 }));
         await collect();
         const released = process.memoryUsage();
         const collected = weak.filter(reference => reference.deref() === undefined).length;
         if (globalThis.gc !== undefined) expect(collected).toBe(weak.length);
-        const proof = navigation.canonicalReadReport();
         samples.push({ round, loadedHeap: loaded.heapUsed, postGcHeap: released.heapUsed, loadedRss: loaded.rss, postGcRss: released.rss,
-          residentBytes: service.memoryReport().residentBytes, collected, replayBytes: proof.replayBytes, proofPages: proof.proofPages });
+          residentBytes: service.memoryReport().residentBytes, collected });
         for (const id of ids) gates.set(id, gate());
       }
       if (globalThis.gc !== undefined) {
@@ -1852,354 +1745,26 @@ describe('TranscriptService live integration', () => {
       }
       let reread = 0;
       for (const id of ids) for (let turn = 1; turn <= 16; turn++) {
-        const entity = await service.readCanonicalEntity('s1', id, { kind: 'turn', id: `t${turn}` }, new AbortController().signal) as TranscriptTurn;
+        const entity = await readReleasedTurn(service, id, `t${turn}`);
         expect(entity.prompt).toBe(body(id, turn, 'prompt'));
         expect(entity.steps).toHaveLength(1);
         expect(entity.steps[0]?.frames).toHaveLength(1);
         expect(entity.steps[0]?.frames[0]).toMatchObject({ kind: 'tool', toolCallId: `c${turn}`, output: body(id, turn, 'output') });
         reread++;
       }
-      const unmatched = [
-        { type: 'turn.prompt', turnId: 100, promptId: 'mismatch', input: [{ type: 'text', text: 'disk fact' }], origin: { kind: 'user' }, time: 300_000 },
-        { type: 'turn.ended', turnId: 100, reason: 'completed', time: 301_000 },
-      ];
-      await appendFixtureFile(join(home, 'sessions/ws/s1/agents/main/wire.jsonl'), unmatched.map(record => JSON.stringify(record)).join('\n') + '\n');
-      handles[0]!.bus.emit(ev({ ...unmatched[0], input: [{ type: 'text', text: 'live unmatched fact' }] }));
-      handles[0]!.bus.emit(ev(unmatched[1]!));
+      await appendTurn('main', 100);
       handles[0]!.bus.emit(ev({ type: 'turn.prompt', turnId: 101, promptId: 'active', input: [{ type: 'text', text: 'active fact' }], origin: { kind: 'user' }, time: 302_000 }));
       for (const owned of gates.values()) owned.release();
-      await vi.waitFor(() => expect(warn).toHaveBeenCalledWith(expect.objectContaining({ mismatch: 1 }), 'transcript: retaining turns without matching bounded durable proof'));
-      expect(store.getAgent('main')?.getTurn('t100')).toMatchObject({ state: 'completed', prompt: 'live unmatched fact' });
+      await vi.waitFor(() => expect(store.getAgent('main')?.getTurn('t100')).toBeUndefined(), { timeout: 10_000 });
       expect(store.getAgent('main')?.getTurn('t101')).toMatchObject({ state: 'running', prompt: 'active fact' });
       expect(reread).toBe(48);
       console.log('multi-agent-resident-plateau', { agents: 3, rounds: 4, turns: 48, payloadBytes: 24 << 20, baseline: { heap: baseline.heapUsed, rss: baseline.rss },
-        samples, midRound, weakReferences: weak.length, reread, gc: globalThis.gc !== undefined, eventLoopDelay: service.memoryReport().eventLoopDelay,
-        proof: navigation.canonicalReadReport(), maxRss: process.resourceUsage().maxRSS * 1024 });
-    } finally { releaseSecond(); spy.mockRestore(); for (const owned of gates.values()) owned.release(); service.dispose(); await database.close(); await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }); }
+        samples, weakReferences: weak.length, reread, gc: globalThis.gc !== undefined, eventLoopDelay: service.memoryReport().eventLoopDelay,
+        maxRss: process.resourceUsage().maxRSS * 1024 });
+    } finally { for (const owned of gates.values()) owned.release(); service.dispose(); await database.close(); await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }); }
   }, 120_000);
 
-  it('counts long derived private index keys even when resident frame IDs are shared and durable IDs are short', async () => {
-    const frameIds = Array.from({ length: 48 }, (_, index) => `${index}:` + 'k'.repeat(100_000));
-    const resident: TranscriptTurn = { kind: 'turn', turnId: 't1', ordinal: 1, state: 'completed', origin: { kind: 'user' }, steps: [{ kind: 'step', stepId: 's1', turnId: 't1', ordinal: 1, state: 'completed',
-      frames: frameIds.map(frameId => ({ kind: 'text', frameId, role: 'assistant', text: 'value' })) }] };
-    const proof = new HistoryResidentProof(resident, 'main');
-    const signal = new AbortController().signal;
-    await proof.initialize(signal);
-    expect(await proof.apply({ type: 'turn.prompt', turnId: 1, promptId: 'p1', input: [{ type: 'text', text: 'long frame IDs' }], origin: { kind: 'user' } }, signal)).toBe(true);
-    expect(await proof.apply({ type: 'context.append_loop_event', event: { type: 'step.begin', turnId: 1, step: 1, uuid: 's1' } }, signal)).toBe(true);
-    let rejectedAt = -1;
-    for (const [index, frameId] of frameIds.entries()) {
-      const accepted = await proof.apply({ type: 'context.append_loop_event', id: `r${index}`, event: { type: 'content.part', turnId: 1, stepUuid: 's1', uuid: frameId, part: { type: 'text', text: 'value' } } }, signal);
-      if (!accepted) { rejectedAt = index; break; }
-    }
-    expect(rejectedAt).toBeGreaterThanOrEqual(0);
-    expect(rejectedAt).toBeLessThan(48);
-    expect(proof.extraBytes()).toBeGreaterThan(8 << 20);
-    expect(proof.draft.residentIndexBytes()).toBeGreaterThan(1 << 20);
-    expect(resident.steps[0]?.frames).toHaveLength(48);
-    console.log('derived-private-index-budget', { rejectedAt, draftIndexBytes: proof.draft.residentIndexBytes(), extraBytes: proof.extraBytes(), ...proof.report() });
-  }, 20_000);
-
-  it('reuses a sub-8MiB wide numeric record with bounded traversal and cancels inside traversal', async () => {
-    const resident: TranscriptTurn = { kind: 'turn', turnId: 't1', ordinal: 1, state: 'completed', origin: { kind: 'user' }, steps: [] };
-    const record = { type: 'context.append_loop_event', event: { type: 'tool.progress', toolCallId: 'call', update: { kind: 'custom', customData: Array.from({ length: 1_000_000 }, () => 0) } } };
-    expect(Buffer.byteLength(JSON.stringify(record))).toBeLessThan(8 << 20);
-    const original = Object.entries;
-    const entries = vi.spyOn(Object, 'entries').mockImplementation(value => {
-      if (Array.isArray(value) && value.length > 100_000) throw new Error('wide_entries_materialized');
-      return original(value);
-    });
-    try {
-      const proof = new HistoryResidentProof(resident, 'main');
-      await proof.initialize(new AbortController().signal);
-      const cancelled = new AbortController();
-      const active = proof.apply(record, cancelled.signal);
-      setImmediate(() => cancelled.abort(new DOMException('Traversal cancelled', 'AbortError')));
-      await expect(active).rejects.toMatchObject({ name: 'AbortError' });
-      expect(proof.snapshot().items).toEqual([]);
-      expect(proof.report().traversalPeakBytes).toBeGreaterThan(0);
-      expect(proof.report().traversalPeakBytes).toBeLessThan(4 << 10);
-      for (const seed of [
-        { type: 'turn.prompt', turnId: 1, promptId: 'p1', input: [{ type: 'text', text: 'wide progress' }], origin: { kind: 'user' } },
-        { type: 'context.append_loop_event', event: { type: 'step.begin', turnId: 1, step: 1, uuid: 's1' } },
-        { type: 'context.append_loop_event', event: { type: 'tool.call', turnId: 1, stepUuid: 's1', toolCallId: 'call', name: 'Read', args: {} } },
-      ]) expect(await proof.apply(seed, new AbortController().signal)).toBe(true);
-      expect(await proof.apply(record, new AbortController().signal)).toBe(false);
-      expect(proof.extraBytes()).toBeGreaterThan(8 << 20);
-      expect(proof.report().traversalPeakBytes).toBeLessThan(4 << 10);
-      expect(record.event.update.customData).toHaveLength(1_000_000);
-      console.log('wide-record-proof-traversal', { recordBytes: Buffer.byteLength(JSON.stringify(record)), traversalPeakBytes: proof.report().traversalPeakBytes, extraBytes: proof.extraBytes() });
-    } finally { entries.mockRestore(); }
-  }, 20_000);
-
-  it('bounds the resident string index before canonical replay without expanding its traversal frontier', async () => {
-    const resident: TranscriptTurn = { kind: 'turn', turnId: 't1', ordinal: 1, state: 'completed', steps: [],
-      origin: { kind: 'user', payload: Array.from({ length: 140_000 }, (_, index) => `value-${index}`) } };
-    const proof = new HistoryResidentProof(resident, 'main');
-    await proof.initialize(new AbortController().signal);
-    expect(proof.extraBytes()).toBeGreaterThan(8 << 20);
-    expect(proof.snapshot().items).toEqual([]);
-    expect((resident.origin.payload as unknown[]).length).toBe(140_000);
-  });
-
-  it('rebases replaced frame workspace instead of retaining cumulative record allocation charges', async () => {
-    const resident: TranscriptTurn = { kind: 'turn', turnId: 't1', ordinal: 1, state: 'completed', origin: { kind: 'user' }, steps: [] };
-    const proof = new HistoryResidentProof(resident, 'main');
-    const signal = new AbortController().signal;
-    await proof.initialize(signal);
-    for (const seed of [
-      { type: 'turn.prompt', turnId: 1, promptId: 'p1', input: [{ type: 'text', text: 'replaced progress' }], origin: { kind: 'user' } },
-      { type: 'context.append_loop_event', event: { type: 'step.begin', turnId: 1, step: 1, uuid: 's1' } },
-      { type: 'context.append_loop_event', event: { type: 'tool.call', turnId: 1, stepUuid: 's1', toolCallId: 'call', name: 'Read', args: {} } },
-    ]) expect(await proof.apply(seed, signal)).toBe(true);
-    const update = (index: number) => ({ type: 'context.append_loop_event', id: `progress-${index}`, event: { type: 'tool.progress', toolCallId: 'call', update: { kind: 'status', text: `${index}:` + 'v'.repeat(4096) } } });
-    for (let index = 0; index < 2000; index++) expect(await proof.apply(update(index), signal)).toBe(true);
-    expect(await proof.reconcileBudget(signal)).toBe(true);
-    expect(proof.extraBytes()).toBeLessThan(1 << 20);
-    expect(proof.snapshot().items[0]).toMatchObject({ steps: [{ frames: [{ toolCallId: 'call', progress: { text: '1999:' + 'v'.repeat(4096) } }] }] });
-    expect(proof.report().reconciliations).toBeLessThan(200);
-    console.log('replaced-frame-proof-state', { records: 2003, extraBytes: proof.extraBytes(), ...proof.report() });
-  }, 20_000);
-
-  it.each([300, 600])('bounds durable dedup state across pages of %s updates to one frame without forgetting duplicate IDs', async (updates) => {
-    const home = await seedWireHome(undefined, true);
-    const path = join(home, 'sessions/ws/s1/agents/main/wire.jsonl');
-    const agents = new FakeAgents();
-    let releaseFlush!: () => void;
-    const flush = new Promise<void>(resolve => { releaseFlush = resolve; });
-    const main = agents.add('main', { wire: { ...stubAgentWire(), flush: async () => flush } });
-    const warn = vi.fn();
-    const service = new TranscriptService({ homeDir: home, logger: { warn }, residentLimits: { tailTurns: 0, maxBytes: 1 },
-      core: fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents),
-      opsJournalLimits: { maxAgentBytes: 64 << 10, maxTotalBytes: 64 << 10 } });
-    const database = HistoryNavigationDb.lazy(join(home, 'navigation.sqlite'));
-    const navigation = new HistoryLocatorStore(database, service);
-    service.setHistoryLocatorReader(() => navigation);
-    const update = (index: number, text = `progress-${index}`) => ({ type: 'context.append_loop_event', id: `${index}:` + 'i'.repeat(8192),
-      event: { type: 'tool.progress', toolCallId: 'call', update: { kind: 'status', text } } });
-    let rejected = false;
-    let acceptedAfterReject = 0;
-    let callsAfterReject = 0;
-    const apply = HistoryResidentProof.prototype.apply;
-    const spy = vi.spyOn(HistoryResidentProof.prototype, 'apply').mockImplementation(async function (this: HistoryResidentProof, record, signal) {
-      if (rejected) callsAfterReject++;
-      const result = await apply.call(this, record, signal);
-      if (rejected && result) acceptedAfterReject++;
-      if (!result) rejected = true;
-      return result;
-    });
-    try {
-      const store = service.forSessionLive('s1')!;
-      await service.whenReady('s1');
-      const records = [
-        { type: 'turn.prompt', turnId: 1, promptId: 'p1', input: [{ type: 'text', text: 'progress history' }], origin: { kind: 'user' }, time: 2000 },
-        { type: 'context.append_loop_event', event: { type: 'step.begin', turnId: 1, step: 1, uuid: 'step' } },
-        { type: 'context.append_loop_event', event: { type: 'tool.call', turnId: 1, stepUuid: 'step', uuid: 'frame', toolCallId: 'call', name: 'Read', args: {} } },
-        { type: 'context.append_loop_event', event: { type: 'tool.result', toolCallId: 'call', result: { output: 'done', isError: false } } },
-        ...Array.from({ length: updates }, (_, index) => update(index)), update(0, 'duplicate must not replace final progress'),
-        { type: 'turn.ended', turnId: 1, reason: 'completed', time: 3000 },
-      ];
-      await appendFixtureFile(path, records.map(record => JSON.stringify(record)).join('\n') + '\n');
-      for (const record of records) main.bus.emit(ev(record));
-      expect(store.getAgent('main')?.getTurn('t1')?.steps[0]?.frames).toHaveLength(1);
-      expect(store.getAgent('main')?.getTurn('t1')?.steps[0]?.frames[0]).toMatchObject({ progress: { text: `progress-${updates - 1}` } });
-      releaseFlush();
-      if (updates === 600) {
-        await vi.waitFor(() => expect(warn).toHaveBeenCalledWith(expect.objectContaining({ overBudget: 1 }), 'transcript: retaining turns without matching bounded durable proof'), { timeout: 10_000 });
-        expect(store.getAgent('main')?.getTurn('t1')).toMatchObject({ state: 'completed' });
-        expect(navigation.canonicalReadReport().proofMaxExtraBytes).toBeGreaterThan(8 << 20);
-      } else {
-        await vi.waitFor(() => expect(store.getAgent('main')?.getTurn('t1')).toBeUndefined());
-        expect(navigation.canonicalReadReport().proofMaxExtraBytes).toBeLessThanOrEqual(8 << 20);
-      }
-      await vi.waitFor(() => expect(service.memoryReport().readLane.active).toBe(0));
-      const proof = navigation.canonicalReadReport();
-      expect(proof.proofPages).toBeGreaterThan(1);
-      expect(proof.proofMaxPageBytes).toBeLessThanOrEqual(8 << 20);
-      const reread = await service.readCanonicalEntity('s1', 'main', { kind: 'turn', id: 't1' }, new AbortController().signal) as TranscriptTurn;
-      expect(reread.steps[0]?.frames).toHaveLength(1);
-      expect(reread.steps[0]?.frames[0]).toMatchObject({ progress: { text: `progress-${updates - 1}` } });
-      expect(callsAfterReject).toBe(0);
-      expect(acceptedAfterReject).toBe(0);
-      if (updates === 600) expect(proof.proofRejectedOrdinal).toBeTypeOf('number');
-      console.log('resident-proof-dedup-budget', { updates, pages: proof.proofPages, maxExtraBytes: proof.proofMaxExtraBytes, maxPageBytes: proof.proofMaxPageBytes,
-        rejectedOrdinal: proof.proofRejectedOrdinal, callsAfterReject, acceptedAfterReject, reconciliations: proof.proofReconciliations });
-    } finally { spy.mockRestore(); releaseFlush(); service.dispose(); await database.close(); await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }); }
-  }, 20_000);
-
-  it('skips unchanged failed proofs after unrelated appends and retries changed source or resident versions', async () => {
-    const home = await seedWireHome(undefined, true);
-    const path = join(home, 'sessions/ws/s1/agents/main/wire.jsonl');
-    const agents = new FakeAgents();
-    const main = agents.add('main', { wire: stubAgentWire() });
-    const warn = vi.fn();
-    const service = new TranscriptService({ homeDir: home, logger: { warn }, residentLimits: { tailTurns: 0, maxBytes: 1 },
-      core: fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents) });
-    const database = HistoryNavigationDb.lazy(join(home, 'navigation.sqlite'));
-    const navigation = new HistoryLocatorStore(database, service);
-    service.setHistoryLocatorReader(() => navigation);
-    const records = (id: number, text: string) => [
-      { type: 'turn.prompt', turnId: id, promptId: `p${id}`, input: [{ type: 'text', text }], origin: { kind: 'user' }, time: id * 2000 },
-      { type: 'turn.ended', turnId: id, reason: 'completed', time: id * 2000 + 1000 },
-    ];
-    const emit = (rows: Record<string, unknown>[]) => { for (const record of rows) main.bus.emit(ev(record)); };
-    const persist = (rows: Record<string, unknown>[]) => appendFixtureFile(path, rows.map(record => JSON.stringify(record)).join('\n') + '\n');
-    try {
-      const store = service.forSessionLive('s1')!;
-      await service.whenReady('s1');
-      await persist(records(1, 'disk'));
-      emit(records(1, 'live'));
-      await vi.waitFor(() => expect(warn).toHaveBeenCalledWith(expect.objectContaining({ mismatch: 1 }), 'transcript: retaining turns without matching bounded durable proof'));
-      const failed = store.getAgent('main')!.getTurn('t1');
-      const before = navigation.canonicalReadReport();
-      await persist(records(2, 'unrelated'));
-      emit(records(2, 'unrelated'));
-      await vi.waitFor(() => expect(store.getAgent('main')?.getTurn('t2')).toBeUndefined());
-      expect(store.getAgent('main')?.getTurn('t1')).toBe(failed);
-      expect(navigation.canonicalReadReport().proofSkipped).toBeGreaterThan(before.proofSkipped);
-      expect(navigation.canonicalReadReport().replays - before.replays).toBe(1);
-      await writeFixtureFile(path, [...records(1, 'live'), ...records(2, 'unrelated')].map(record => JSON.stringify(record)).join('\n') + '\n');
-      await persist(records(3, 'trigger source refresh'));
-      emit(records(3, 'trigger source refresh'));
-      await vi.waitFor(() => expect(store.getAgent('main')?.getTurn('t1')).toBeUndefined());
-      await vi.waitFor(() => expect(store.getAgent('main')?.getTurn('t3')).toBeUndefined());
-      await persist(records(4, 'persisted final'));
-      emit(records(4, 'changed live'));
-      await vi.waitFor(() => expect(store.getAgent('main')?.getTurn('t4')).toMatchObject({ state: 'completed', prompt: 'changed live' }));
-      await vi.waitFor(() => expect(service.memoryReport().readLane.active).toBe(0));
-      const failedAgain = navigation.canonicalReadReport().replays;
-      const transcript = store.getAgent('main')!;
-      transcript.apply([{ op: 'turn.upsert', turn: { ...transcript.getTurn('t4')!, prompt: 'persisted final' } }]);
-      await persist(records(5, 'trigger resident refresh'));
-      emit(records(5, 'trigger resident refresh'));
-      await vi.waitFor(() => expect(store.getAgent('main')?.getTurn('t4')).toBeUndefined());
-      expect(navigation.canonicalReadReport().replays).toBeGreaterThan(failedAgain);
-    } finally { service.dispose(); await database.close(); await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }); }
-  }, 20_000);
-
-  it('skips known-mismatched over-tail turns with zero worker proveResident or checkResidentFailure IPC across appends and retries on source repair or entity change', async () => {
-    const home = await seedWireHome(undefined, true);
-    const path = join(home, 'sessions/ws/s1/agents/main/wire.jsonl');
-    const agents = new FakeAgents();
-    const main = agents.add('main', { wire: stubAgentWire() });
-    const warn = vi.fn();
-    const service = new TranscriptService({
-      homeDir: home,
-      logger: { warn },
-      residentLimits: { tailTurns: 1, maxBytes: 1 << 20 },
-      core: fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents),
-    });
-    const navigation = new HistoryNavigation(join(home, 'navigation.sqlite'), service);
-    service.setHistoryLocatorReader(() => navigation);
-    const workerMethods: string[] = [];
-    const realRequest = HistoryNavigationWorker.prototype.request;
-    const workerSpy = vi.spyOn(HistoryNavigationWorker.prototype, 'request').mockImplementation(function (
-      this: HistoryNavigationWorker,
-      method,
-      args,
-      signal,
-      target,
-    ) {
-      workerMethods.push(method);
-      return realRequest.call(this, method, args, signal, target);
-    });
-    const reportSpy = vi.spyOn(AgentTranscript.prototype, 'residentReport');
-    const records = (id: number, text: string) => [
-      { type: 'turn.prompt', turnId: id, promptId: `p${id}`, input: [{ type: 'text', text }], origin: { kind: 'user' }, time: id * 2000 },
-      { type: 'turn.ended', turnId: id, reason: 'completed', time: id * 2000 + 1000 },
-    ];
-    const emit = (rows: Record<string, unknown>[]) => { for (const record of rows) main.bus.emit(ev(record)); };
-    const persist = (rows: Record<string, unknown>[]) => appendFixtureFile(path, rows.map(record => JSON.stringify(record)).join('\n') + '\n');
-    try {
-      const store = service.forSessionLive('s1')!;
-      await service.whenReady('s1');
-      reportSpy.mockClear();
-      for (const id of [1, 2, 3]) {
-        await persist(records(id, `disk-${id}`));
-        emit(records(id, `live-${id}`));
-      }
-      await persist(records(4, 'tail-4'));
-      emit(records(4, 'tail-4'));
-      await vi.waitFor(() => expect(warn).toHaveBeenCalledWith(
-        expect.objectContaining({ mismatch: 3, notFound: 0, overBudget: 0 }),
-        'transcript: retaining turns without matching bounded durable proof',
-      ), { timeout: 10_000 });
-      await vi.waitFor(() => expect(workerMethods.filter(method => method === 'proveResident')).toHaveLength(4), { timeout: 10_000 });
-      expect(store.getAgent('main')?.getTurn('t0')).toBeUndefined();
-      expect(workerMethods.filter(method => method === 'checkResidentFailure')).toHaveLength(0);
-      expect(reportSpy.mock.calls.length).toBeLessThanOrEqual(2);
-
-      const warnCallsBefore = warn.mock.calls.length;
-      workerMethods.length = 0;
-      reportSpy.mockClear();
-      const transcript = store.getAgent('main')!;
-
-      for (let index = 0; index < 5; index += 1) {
-        const update = { type: 'turn.ended', turnId: 4, reason: 'completed', time: 10_000 + index };
-        await persist([update]);
-        emit([update]);
-        await new Promise<void>(resolve => { setTimeout(resolve, 40); });
-      }
-      for (let index = 0; index < 5; index += 1) {
-        const current = transcript.getTurn('t4')!;
-        transcript.apply([{ op: 'turn.upsert', turn: { ...current } }]);
-        await new Promise<void>(resolve => { setTimeout(resolve, 40); });
-      }
-      await new Promise<void>(resolve => { setTimeout(resolve, 150); });
-      expect(workerMethods.filter(method => method === 'proveResident')).toHaveLength(0);
-      expect(workerMethods.filter(method => method === 'checkResidentFailure')).toHaveLength(0);
-      expect(warn.mock.calls.length).toBe(warnCallsBefore);
-      expect(reportSpy.mock.calls.length).toBeLessThanOrEqual(10);
-
-      const preparesBeforeIdle = workerMethods.filter(method => method === 'prepareResidentProof').length;
-      await new Promise<void>(resolve => { setTimeout(resolve, 150); });
-      expect(workerMethods.filter(method => method === 'prepareResidentProof').length).toBe(preparesBeforeIdle);
-      expect(workerMethods.filter(method => method === 'proveResident')).toHaveLength(0);
-
-      await writeFixtureFile(
-        path,
-        [
-          ...records(1, 'live-1'),
-          ...records(2, 'live-2'),
-          ...records(3, 'live-3'),
-          ...records(4, 'tail-4'),
-          { type: 'turn.ended', turnId: 4, reason: 'completed', time: 10_004 },
-        ].map(record => JSON.stringify(record)).join('\n') + '\n',
-      );
-      await persist(records(5, 'tail-5'));
-      emit(records(5, 'tail-5'));
-      await vi.waitFor(() => {
-        expect(transcript.getTurn('t1')).toBeUndefined();
-        expect(transcript.getTurn('t2')).toBeUndefined();
-        expect(transcript.getTurn('t3')).toBeUndefined();
-        expect(transcript.getTurn('t4')).toBeUndefined();
-      }, { timeout: 10_000 });
-      expect(transcript.getTurn('t5')).toBeDefined();
-
-      await persist(records(6, 'disk-6'));
-      emit(records(6, 'live-6'));
-      await persist(records(7, 'tail-7'));
-      emit(records(7, 'tail-7'));
-      await vi.waitFor(() => expect(warn.mock.calls.length).toBeGreaterThan(warnCallsBefore), { timeout: 10_000 });
-      expect(transcript.getTurn('t6')).toBeDefined();
-      transcript.apply([{ op: 'turn.upsert', turn: { ...transcript.getTurn('t6')!, prompt: 'disk-6' } }]);
-      await persist(records(8, 'tail-8'));
-      emit(records(8, 'tail-8'));
-      await vi.waitFor(() => {
-        expect(transcript.getTurn('t6')).toBeUndefined();
-        expect(transcript.getTurn('t7')).toBeUndefined();
-      }, { timeout: 10_000 });
-      expect(workerMethods.filter(method => method === 'checkResidentFailure')).toHaveLength(0);
-    } finally {
-      workerSpy.mockRestore();
-      reportSpy.mockRestore();
-      service.dispose();
-      await navigation.close();
-      await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
-    }
-  }, 30_000);
-
-  it('releases K proven turns in one residency maintenance pass with a single store release and tool-index rebuild', async () => {
+  it('releases flushed tool turns and keeps the running turn and its tool lookup', async () => {
     const home = await seedWireHome(undefined, true);
     const path = join(home, 'sessions/ws/s1/agents/main/wire.jsonl');
     const agents = new FakeAgents();
@@ -2207,25 +1772,16 @@ describe('TranscriptService live integration', () => {
       let release!: () => void;
       return { promise: new Promise<void>(resolve => { release = resolve; }), release: () => release() };
     };
-    let currentGate = gate();
+    const currentGate = gate();
     const main = agents.add('main', { wire: { ...stubAgentWire(), flush: () => currentGate.promise } });
-    const warn = vi.fn();
     const service = new TranscriptService({
       homeDir: home,
-      logger: { warn },
-      residentLimits: { tailTurns: 1, maxBytes: 1 << 20 },
+      residentLimits: { tailTurns: 0, maxBytes: 1 << 20 },
       core: fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents),
     });
     const database = HistoryNavigationDb.lazy(join(home, 'navigation.sqlite'));
     const navigation = new HistoryLocatorStore(database, service);
     service.setHistoryLocatorReader(() => navigation);
-    const releaseTurnsSpy = vi.spyOn(AgentTranscript.prototype, 'releaseDurableTurns');
-    const releaseHistorySpy = vi.spyOn(AgentTranscript.prototype, 'releaseDurableHistory');
-    const reportSpy = vi.spyOn(AgentTranscript.prototype, 'residentReport');
-    const rebuildToolIndexSpy = vi.spyOn(
-      AgentTranscript.prototype as unknown as { rebuildToolCallIndex: (items: readonly unknown[]) => void },
-      'rebuildToolCallIndex',
-    );
     const turnRecords = (id: number, text: string, ended = true) => [
       { type: 'turn.prompt', turnId: id, promptId: `p${id}`, input: [{ type: 'text', text }], origin: { kind: 'user' }, time: id * 2000 },
       { type: 'context.append_loop_event', event: { type: 'step.begin', turnId: id, step: 1, uuid: `s${id}` } },
@@ -2235,93 +1791,38 @@ describe('TranscriptService live integration', () => {
     ];
     const emit = (rows: Record<string, unknown>[]) => { for (const record of rows) main.bus.emit(ev(record)); };
     const persist = (rows: Record<string, unknown>[]) => appendFixtureFile(path, rows.map(record => JSON.stringify(record)).join('\n') + '\n');
-    let initSpy: ReturnType<typeof vi.spyOn> | undefined;
     try {
       const store = service.forSessionLive('s1')!;
       await service.whenReady('s1');
       const transcript = store.getAgent('main')!;
 
       for (let id = 1; id <= 11; id += 1) {
-        await persist(turnRecords(id, id === 6 ? 'disk-6' : `turn-${id}`));
-        emit(turnRecords(id, id === 6 ? 'live-6' : `turn-${id}`));
+        const rows = turnRecords(id, `turn-${id}`);
+        await persist(rows);
+        emit(rows);
       }
       await persist(turnRecords(12, 'running-12', false));
       emit(turnRecords(12, 'running-12', false));
 
-      releaseTurnsSpy.mockClear();
-      releaseHistorySpy.mockClear();
-      reportSpy.mockClear();
-      rebuildToolIndexSpy.mockClear();
-
       currentGate.release();
       await vi.waitFor(() => {
         expect(transcript.getTurn('t0')).toBeUndefined();
-        for (const id of [1, 2, 3, 4, 5, 7, 8, 9, 10, 11]) {
+        for (let id = 1; id <= 11; id++) {
           expect(transcript.getTurn(`t${id}`)).toBeUndefined();
         }
-        expect(warn).toHaveBeenCalledWith(
-          expect.objectContaining({ mismatch: 1, notFound: 0, overBudget: 0 }),
-          'transcript: retaining turns without matching bounded durable proof',
-        );
       }, { timeout: 15_000 });
-      expect(releaseTurnsSpy).toHaveBeenCalledTimes(1);
-      expect(releaseTurnsSpy.mock.results[0]?.value).toEqual(['t0', 't1', 't2', 't3', 't4', 't5', 't7', 't8', 't9', 't10', 't11']);
-      expect(releaseHistorySpy).toHaveBeenCalledTimes(0);
-      expect(reportSpy).toHaveBeenCalledTimes(1);
-      expect(rebuildToolIndexSpy).toHaveBeenCalledTimes(1);
-      await vi.waitFor(() => expect(service.memoryReport().readLane).toMatchObject({ active: 0, queued: 0 }));
 
-      expect(transcript.getTurn('t6')).toMatchObject({ state: 'completed', prompt: 'live-6' });
       expect(transcript.getTurn('t12')).toMatchObject({ state: 'running', prompt: 'running-12' });
-      for (const id of [1, 2, 3, 4, 5, 7, 8, 9, 10, 11]) {
+      for (let id = 1; id <= 11; id++) {
         expect(transcript.getToolCall(`c${id}`)).toBeUndefined();
       }
-      expect(transcript.getToolCall('c6')?.turnId).toBe('t6');
       expect(transcript.getToolCall('c12')?.turnId).toBe('t12');
 
       const reread = await service.readCanonicalEntity('s1', 'main', { kind: 'turn', id: 't1' }, new AbortController().signal) as TranscriptTurn;
       expect(reread.prompt).toBe('turn-1');
       expect(reread.steps[0]?.frames[0]).toMatchObject({ kind: 'tool', toolCallId: 'c1', output: 'out-1' });
-
-      currentGate = gate();
-      let mutated = false;
-      const realInit = HistoryResidentProof.prototype.initialize;
-      initSpy = vi.spyOn(HistoryResidentProof.prototype, 'initialize').mockImplementation(async function (this: HistoryResidentProof, signal) {
-        await realInit.call(this, signal);
-        if (!mutated && this.resident.turnId === 't14') {
-          mutated = true;
-          const current = transcript.getTurn('t13')!;
-          transcript.apply([{ op: 'turn.upsert', turn: { ...current, prompt: 'mutated-mid-pass' } }]);
-        }
-      });
-
-      await persist([{ type: 'turn.ended', turnId: 12, reason: 'completed', time: 25_000 }]);
-      emit([{ type: 'turn.ended', turnId: 12, reason: 'completed', time: 25_000 }]);
-      for (const id of [13, 14, 15]) {
-        await persist(turnRecords(id, `turn-${id}`));
-        emit(turnRecords(id, `turn-${id}`));
-      }
-      releaseTurnsSpy.mockClear();
-      rebuildToolIndexSpy.mockClear();
-      currentGate.release();
-      await vi.waitFor(() => {
-        expect(mutated).toBe(true);
-        expect(transcript.getTurn('t12')).toBeUndefined();
-        expect(transcript.getTurn('t14')).toBeUndefined();
-      }, { timeout: 15_000 });
-      await vi.waitFor(() => expect(service.memoryReport().readLane).toMatchObject({ active: 0, queued: 0 }));
-      expect(transcript.getTurn('t13')).toMatchObject({ state: 'completed', prompt: 'mutated-mid-pass' });
-      expect(transcript.getTurn('t15')).toMatchObject({ state: 'completed', prompt: 'turn-15' });
-      expect(releaseTurnsSpy).toHaveBeenCalledTimes(1);
-      expect(releaseTurnsSpy.mock.results[0]?.value).toEqual(['t12', 't14']);
-      expect(rebuildToolIndexSpy).toHaveBeenCalledTimes(1);
     } finally {
       currentGate.release();
-      initSpy?.mockRestore();
-      releaseTurnsSpy.mockRestore();
-      releaseHistorySpy.mockRestore();
-      reportSpy.mockRestore();
-      rebuildToolIndexSpy.mockRestore();
       service.dispose();
       await database.close();
       await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
@@ -2330,7 +1831,7 @@ describe('TranscriptService live integration', () => {
 
   it('bounds concurrent residency maintenance globally across many agents and aborts queued and active passes on session close', async () => {
     const home = await seedWireHome(undefined, true);
-    const rosters = [new FakeAgents(), new FakeAgents()];
+    const rosters = [new FakeAgents('s1'), new FakeAgents('s2')];
     const interactions = rosters.map(() => new SessionInteractionService(new TestSessionStateService()));
     const sessions = rosters.map((agents, index) => fakeSession(interactions[index]!, agents));
     const base = fakeCoreWithAgents(interactions[0]!, rosters[0]!);
@@ -2440,57 +1941,7 @@ describe('TranscriptService live integration', () => {
     }
   }, 30_000);
 
-  it.each(['abort', 'rewrite', 'resident', 'close'] as const)('keeps facts when resident proof encounters %s before publication', async (phase) => {
-    const home = await seedWireHome(undefined, true);
-    const path = join(home, 'sessions/ws/s1/agents/main/wire.jsonl');
-    const agents = new FakeAgents();
-    let releaseFlush!: () => void;
-    const flush = new Promise<void>(resolve => { releaseFlush = resolve; });
-    const main = agents.add('main', { wire: { ...stubAgentWire(), flush: async () => flush } });
-    const warn = vi.fn();
-    const service = new TranscriptService({ homeDir: home, logger: { warn }, residentLimits: { tailTurns: 0, maxBytes: 1 },
-      core: fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents) });
-    const database = HistoryNavigationDb.lazy(join(home, 'navigation.sqlite'));
-    const navigation = new HistoryLocatorStore(database, service);
-    service.setHistoryLocatorReader(() => navigation);
-    let entered = false;
-    const abort = new AbortController();
-    const initialize = HistoryResidentProof.prototype.initialize;
-    const spy = vi.spyOn(HistoryResidentProof.prototype, 'initialize').mockImplementationOnce(async function (this: HistoryResidentProof, signal) {
-      await initialize.call(this, signal);
-      entered = true;
-      if (phase === 'abort') abort.abort(new DOMException('Proof cancelled', 'AbortError'));
-      else if (phase === 'close') service.dropSession('s1');
-      else if (phase === 'rewrite') await writeFixtureFile(path, (await fsPromises.readFile(path, 'utf8')).replace('canonical prompt', 'different prompt'));
-      else {
-        const transcript = service.forSessionLive('s1')!.getAgent('main')!;
-        const resident = transcript.getTurn('t1')!;
-        transcript.apply([{ op: 'turn.upsert', turn: { ...resident, prompt: 'new live fact' } }]);
-      }
-    });
-    try {
-      const store = service.forSessionLive('s1')!;
-      await service.whenReady('s1');
-      const records = [
-        { type: 'turn.prompt', turnId: 1, promptId: 'p1', input: [{ type: 'text', text: 'canonical prompt' }], origin: { kind: 'user' }, time: 2000 },
-        { type: 'turn.ended', turnId: 1, reason: 'completed', time: 3000 },
-      ];
-      await appendFixtureFile(path, records.map(record => JSON.stringify(record)).join('\n') + '\n');
-      for (const record of records) main.bus.emit(ev(record));
-      if (phase === 'abort') {
-        let source;
-        do { source = await navigation.prepareResidentProof('s1', 'main', abort.signal); } while (source === undefined);
-        await expect(source.prove(store.getAgent('main')!.getTurn('t1')!, abort.signal)).rejects.toMatchObject({ name: 'AbortError' });
-      } else releaseFlush();
-      await vi.waitFor(() => expect(entered).toBe(true));
-      await vi.waitFor(() => expect(service.memoryReport().readLane).toMatchObject({ active: 0, queued: 0 }));
-      expect(store.getAgent('main')?.getTurn('t1')).toMatchObject({ prompt: phase === 'resident' ? 'new live fact' : 'canonical prompt', state: 'completed' });
-      if (phase === 'close') expect(service.memoryReport().liveSessions).toBe(0);
-      if (phase === 'rewrite') expect(warn).toHaveBeenCalledWith(expect.objectContaining({ error: expect.any(Error) }), 'transcript: durability clearance failed; keeping resident history');
-    } finally { spy.mockRestore(); releaseFlush(); service.dispose(); await database.close(); await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }); }
-  });
-
-  it('proves and releases all 288 frames across bounded pages and rereads the complete turn', async () => {
+  it('releases a flushed 288-frame turn and cold-reads every original tool result', async () => {
     const home = await seedWireHome(undefined, true);
     const path = join(home, 'sessions/ws/s1/agents/main/wire.jsonl');
     let releaseFlush!: () => void;
@@ -2498,8 +1949,7 @@ describe('TranscriptService live integration', () => {
     const agents = new FakeAgents();
     const main = agents.add('main', { wire: { ...stubAgentWire(), flush: async () => flushing,
       verifyTranscriptLiveEpoch: async () => false, isTranscriptLiveEpochVerified: () => false } });
-    const warn = vi.fn();
-    const service = new TranscriptService({ homeDir: home, logger: { warn },
+    const service = new TranscriptService({ homeDir: home,
       core: fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents),
       residentLimits: { tailTurns: 0, maxBytes: 1 << 20 }, opsJournalLimits: { maxAgentBytes: 64 << 10, maxTotalBytes: 64 << 10 } });
     const database = HistoryNavigationDb.lazy(join(home, 'navigation.sqlite'));
@@ -2523,65 +1973,33 @@ describe('TranscriptService live integration', () => {
       ]);
       await append([{ type: 'turn.ended', turnId: 1, reason: 'completed', time: 4_000 }]);
       expect((await fsPromises.stat(path)).size).toBeGreaterThan(8 << 20);
-      const before = navigation.canonicalReadReport();
       const oldTurn = new WeakRef(store.getAgent('main')!.getTurn('t1')!);
       const oldFrame = new WeakRef(store.getAgent('main')!.getTurn('t1')!.steps[0]!.frames[0]!);
-      globalThis.gc?.();
-      const loadedHeap = process.memoryUsage().heapUsed;
       releaseFlush();
       await vi.waitFor(() => expect(store.getAgent('main')?.getTurn('t1')).toBeUndefined(), { timeout: 15_000 });
-      await vi.waitFor(() => expect(service.memoryReport().readLane).toMatchObject({ active: 0, queued: 0 }));
-      const proof = navigation.canonicalReadReport();
-      expect(proof.proofPages).toBeGreaterThan(1);
-      expect(proof.proofMaxPageBytes).toBeLessThanOrEqual(8 << 20);
-      expect(proof.proofMaxExtraBytes).toBeLessThanOrEqual(8 << 20);
-      expect(proof.replayBytes - before.replayBytes).toBeGreaterThan(8 << 20);
-      expect(proof.replayRecords - before.replayRecords).toBeGreaterThan(288);
-      expect(warn).not.toHaveBeenCalledWith(expect.objectContaining({ overBudget: 1 }), 'transcript: retaining turns without matching bounded durable proof');
       if (globalThis.gc !== undefined) {
         for (let pass = 0; pass < 4; pass++) { await new Promise<void>(resolve => setImmediate(resolve)); globalThis.gc(); }
         expect(oldTurn.deref()).toBeUndefined();
         expect(oldFrame.deref()).toBeUndefined();
       }
-      const releasedHeap = process.memoryUsage().heapUsed;
-      const beforePublic = navigation.canonicalReadReport();
-      const reread = await service.readCanonicalEntity('s1', 'main', { kind: 'turn', id: 't1' }, new AbortController().signal) as TranscriptTurn;
+      const reread = await readReleasedTurn(service, 'main', 't1');
       const frames = reread.steps.flatMap(step => step.frames);
       expect(frames).toHaveLength(288);
       for (const [index, frame] of frames.entries()) expect(frame).toMatchObject({ kind: 'tool', toolCallId: `c${index}`, output: output(index) });
-      expect(navigation.canonicalReadReport().replayBytes - beforePublic.replayBytes).toBeGreaterThan(8 << 20);
-      console.log('cumulative-proof-budget', { proofBytes: proof.replayBytes - before.replayBytes,
-        proofRecords: proof.replayRecords - before.replayRecords, publicFrames: frames.length,
-        pages: proof.proofPages, maxPageBytes: proof.proofMaxPageBytes, maxExtraBytes: proof.proofMaxExtraBytes,
-        loadedHeap, releasedHeap, eventLoopDelay: service.memoryReport().eventLoopDelay,
-        maxRss: process.resourceUsage().maxRSS * 1024 });
     } finally { releaseFlush(); service.dispose(); await database.close(); await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }); }
   }, 40_000);
 
-  it.each(['flush', 'proof'] as const)('cancels residency maintenance at %s and releases the closed main store', async (phase) => {
+  it('cancels residency maintenance during flush and releases the closed main store', async () => {
     const home = await seedWireHome(undefined, true);
     const agents = new FakeAgents();
     let started = false;
     let finishFlush!: () => void;
     const flushGate = new Promise<void>(resolve => { finishFlush = resolve; });
     const main = agents.add('main', { wire: { ...stubAgentWire(), flush: async () => {
-      if (phase === 'flush') { started = true; await flushGate; }
+      started = true; await flushGate;
     } } });
     const service = new TranscriptService({ homeDir: home, residentLimits: { tailTurns: 0, maxBytes: 1 },
       core: fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents) });
-    const database = HistoryNavigationDb.lazy(join(home, 'navigation.sqlite'));
-    const navigation = new HistoryLocatorStore(database, service);
-    service.setHistoryLocatorReader(() => navigation);
-    let proofSignal: AbortSignal | undefined;
-    if (phase === 'proof') vi.spyOn(navigation, 'scan').mockImplementation(async (_session, _agent, signal) => {
-      proofSignal = signal;
-      started = true;
-      await new Promise<void>((_resolve, reject) => {
-        signal!.throwIfAborted();
-        signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
-      });
-      return undefined;
-    });
     let store: TranscriptStore | undefined;
     try {
       store = service.forSessionLive('s1')!;
@@ -2592,17 +2010,15 @@ describe('TranscriptService live integration', () => {
       const resident = new WeakRef(store);
       service.dropSession('s1'); store = undefined;
       await vi.waitFor(() => expect(service.memoryReport().readLane).toMatchObject({ active: 0, queued: 0 }));
-      if (phase === 'proof') expect(proofSignal?.aborted).toBe(true);
       if (globalThis.gc !== undefined) {
         for (let pass = 0; pass < 4; pass++) { await new Promise<void>(resolve => setImmediate(resolve)); globalThis.gc(); }
         expect(resident.deref()).toBeUndefined();
       }
       expect(service.memoryReport()).toMatchObject({ liveSessions: 0, residentBytes: 0 });
-      console.log('cancelled-residency-release', { phase, heapAfterDrop: process.memoryUsage().heapUsed, maxRss: process.resourceUsage().maxRSS * 1024 });
-    } finally { finishFlush(); service.dispose(); await database.close(); await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }); }
+    } finally { finishFlush(); service.dispose(); await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }); }
   });
 
-  it('does not repeatedly replay an unverified wire for background residency maintenance', async () => {
+  it('releases flushed turns without replaying an unverified wire', async () => {
     const home = await seedWireHome(undefined, true);
     const path = join(home, 'sessions', 'ws', 's1', 'agents', 'main', 'wire.jsonl');
     await writeFixtureFile(join(dirname(path), WIRE_TRANSCRIPT_RECEIPT_KEY), JSON.stringify({ format: 1, epoch: 'legacy-open', state: 'open', trusted: false }));
@@ -2625,9 +2041,8 @@ describe('TranscriptService live integration', () => {
       ]);
       await appendFixtureFile(path, records.map((record) => JSON.stringify(record)).join('\n') + '\n');
       for (const record of records) main.bus.emit(ev(record));
-      await vi.waitFor(() => expect(verify.mock.calls.length).toBeGreaterThan(1));
+      await vi.waitFor(() => expect(store.getAgent('main')?.getTurn('t1')).toBeUndefined());
       expect(reader).toHaveBeenCalledTimes(1);
-      expect(store.getAgent('main')?.getTurn('t1')).toBeDefined();
       expect(store.getAgent('main')?.snapshot().toolCallCountKnown).toBe(false);
     } finally { service.dispose(); await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }); }
   });
@@ -2881,7 +2296,7 @@ describe('TranscriptService live integration', () => {
     const bytes = await fsPromises.readFile(path);
     await writeFixtureFile(join(dirname(path), WIRE_TRANSCRIPT_RECEIPT_KEY), JSON.stringify({
       format: 2, epoch: 'small-full-history', state: 'sealed', trusted: true,
-      wire: { size: bytes.byteLength, tailBytes: bytes.byteLength, tailSha256: transcriptReceipt.wireTailSha256(bytes) },
+      wire: { size: bytes.byteLength },
     }));
     const agents = new FakeAgents();
     const verify = vi.fn(async () => true);
@@ -2915,7 +2330,7 @@ describe('TranscriptService live integration', () => {
     const bytes = await fsPromises.readFile(path);
     await writeFixtureFile(join(dirname(path), WIRE_TRANSCRIPT_RECEIPT_KEY), JSON.stringify({
       format: 2, epoch: 'small-pages', state: sealed ? 'sealed' : 'open', trusted: sealed,
-      wire: sealed ? { size: bytes.byteLength, tailBytes: bytes.byteLength, tailSha256: transcriptReceipt.wireTailSha256(bytes) } : undefined,
+      wire: sealed ? { size: bytes.byteLength } : undefined,
     }));
     const reader = vi.fn(streamWireRecords);
     const service = new TranscriptService({ homeDir: home, wireRecordReader: reader, core: coldCore() });
@@ -2988,7 +2403,7 @@ describe('TranscriptService live integration', () => {
     } finally { service.dispose(); await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }); }
   });
 
-  it('finishes tail-first live replay before verification and retains the explicit full-history contract', async () => {
+  it('serves the main tail before roster readiness while full history waits for the roster and verification', async () => {
     const home = await seedWireHomeWithTool();
     const path = join(home, 'sessions', 'ws', 's1', 'agents', 'main', 'wire.jsonl');
     await appendFile(path, Array.from({ length: 48 }, (_, turnId) => JSON.stringify({
@@ -2999,15 +2414,19 @@ describe('TranscriptService live integration', () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const verify = vi.fn(async () => { await gate; return false; });
+    const roster = Promise.withResolvers<void>();
     const agents = new FakeAgents();
     const main = agents.add('main', { wire: { ...stubAgentWire(), verifyTranscriptLiveEpoch: verify, isTranscriptLiveEpochVerified: () => false } });
     const service = new TranscriptService({ homeDir: home,
-      core: fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents) });
+      core: fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents, roster.promise) });
     try {
       const store = service.forSessionLive('s1', { tailFirst: true })!;
+      let ready = false;
+      const readyWait = service.whenReady('s1').then(() => { ready = true; });
       const visible = await service.ensureAgentHistory('s1', 'main', { tailFirst: true });
       expect(verify).not.toHaveBeenCalled();
-      expect(visible?.getItems().at(-1)).toMatchObject({ turnId: 't48' });
+      const lastPrompt = 'question 48 ' + 'x'.repeat(48_000);
+      expect(visible?.getItems().at(-1)).toMatchObject({ turnId: 't48', prompt: lastPrompt });
       expect(visible?.snapshot().toolCallCountKnown).toBe(false);
       const cursor = service.getTranscriptCursor('s1', 'main');
       const events: { ops: readonly TranscriptOperation[]; seq: number }[] = [];
@@ -3017,6 +2436,12 @@ describe('TranscriptService live integration', () => {
       expect(events[0]?.seq).toBe(cursor.seq + 1);
       let full: AgentTranscript | undefined;
       const pending = service.ensureAgentHistory('s1', 'main', { fullHistory: true }).then((value) => { full = value; });
+      const reopened = await service.ensureAgentHistory('s1', 'main', { tailFirst: true });
+      expect(reopened?.getTurn('t48')?.prompt).toBe(lastPrompt);
+      expect(ready).toBe(false);
+      expect(verify).not.toHaveBeenCalled();
+      roster.resolve();
+      await readyWait;
       await vi.waitFor(() => expect(verify).toHaveBeenCalled());
       expect(full).toBeUndefined();
       release();
@@ -3026,6 +2451,7 @@ describe('TranscriptService live integration', () => {
       expect(full?.getTurn('t49')).toMatchObject({ prompt: 'live after first screen' });
       expect(new Set(full?.getItems().map((item) => item.kind === 'turn' ? item.turnId : item.kind)).size).toBe(full?.getItems().length);
     } finally {
+      roster.resolve();
       release();
       await service.whenReady('s1');
       service.dispose();
@@ -3073,7 +2499,7 @@ describe('TranscriptService live integration', () => {
     try {
       await wire.seal();
       await wire.beginTranscriptEpoch!();
-      agents.add('child-tamper', { wire });
+      agents.add('child-tamper', { wire, scope, log });
       service.forSessionLive('s1');
       await service.whenReady('s1');
       wire.appendRecord({
@@ -3134,7 +2560,7 @@ describe('TranscriptService live integration', () => {
     try {
       await wire.seal();
       await wire.beginTranscriptEpoch!();
-      const child = agents.add('child-open', { wire });
+      const child = agents.add('child-open', { wire, scope: 'test/open-child', log: wireLog });
       service.forSessionLive('s1');
       await service.whenReady('s1');
       const prompt = {
@@ -3210,7 +2636,7 @@ describe('TranscriptService live integration', () => {
     try {
       await wire.seal();
       await wire.beginTranscriptEpoch!();
-      const child = agents.add('child', { wire });
+      const child = agents.add('child', { wire, scope: 'test/child', log: wireLog });
       const store = service.forSessionLive('s1')!;
       await service.whenReady('s1');
       await service.ensureAgentHistory('s1', 'child');
@@ -3242,19 +2668,12 @@ describe('TranscriptService live integration', () => {
       await writeFixtureFile(join(wireDir, WIRE_TRANSCRIPT_RECEIPT_KEY), acceptance!);
       agents.remove('child');
       expect(store.getAgent('child')).toBeUndefined();
-      expect(service.getUnverifiedAgentSnapshot('s1', 'child')).toMatchObject({
-        complete: false,
-        snapshot: { items: [expect.objectContaining({ kind: 'turn', prompt: 'only in memory' })] },
-      });
-      expect(service.memoryReport()).toMatchObject({ unverifiedResidentAgents: 1 });
       await expect(service.ensureAgentHistory('s1', 'child')).rejects.toThrow('not verified against durable history');
       await expect(service.readColdSnapshot('s1', 'child')).rejects.toThrow('not verified against durable history');
       expect(() => service.getOpsSince('s1', 'child', 0)).toThrow('not verified against durable history');
       expect((await service.getAgentToolCallCounts('s1', ['child'])).has('child')).toBe(false);
       expect(warnings).toContain('transcript: disposed agent wire flush failed; refusing later reads');
       service.dropSession('s1');
-      expect(service.getUnverifiedAgentSnapshot('s1', 'child')).toBeUndefined();
-      expect(service.memoryReport()).toMatchObject({ unverifiedResidentAgents: 0, unverifiedResidentBytes: 0 });
       const reopened = new TranscriptService({ homeDir: home, core: coldCore() });
       try {
         const cold = await reopened.readColdSnapshot('s1', 'child');
@@ -3312,50 +2731,52 @@ describe('TranscriptService live integration', () => {
     }
   });
 
-  it('bounds the unverified quarantine and still rejects reads after an oversized resident turn is released', async () => {
+  it('retains a turn with a record over 8 MiB until flush and cold-reads its complete prompt after release', async () => {
     const home = await seedWireHome();
+    const scope = 'sessions/ws/s1/agents/oversized';
+    const ix = new TestInstantiationService();
+    const storage = new FileStorageService(home);
+    const log = new AppendLogStore(storage);
+    const wire = registerTestAgentWire(ix, scope, { storage, log, logger: noopLogger, telemetry: noopTelemetryService });
     const agents = new FakeAgents();
     agents.add('main');
-    const warnings: string[] = [];
-    const service = new TranscriptService({
-      homeDir: home,
-      core: fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents),
-      logger: { warn: (_details, message) => warnings.push(message) },
-    });
+    const service = new TranscriptService({ homeDir: home, residentLimits: { tailTurns: 0, maxBytes: 1 },
+      core: fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents) });
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
     try {
+      await wire.seal();
+      await wire.beginTranscriptEpoch!();
+      const child = agents.add('oversized', { wire, log, scope });
       const store = service.forSessionLive('s1')!;
       await service.whenReady('s1');
-      const failedWire = stubAgentWire(async () => { throw new Error('append failed'); });
-      const child = agents.add('oversized', { wire: failedWire });
-      child.bus.emit(ev({
-        type: 'turn.prompt', turnId: 0, promptId: 'huge',
-        input: [{ type: 'text', text: 'x'.repeat(2_200_000) }], origin: { kind: 'user' }, time: 1_000,
-      }));
-      child.bus.emit(ev({ type: 'turn.ended', turnId: 0, reason: 'completed', time: 2_000 }));
-      expect(store.getAgent('oversized')?.residentReport().estimatedBytes).toBeGreaterThan(4 << 20);
-      agents.remove('oversized');
-      expect(service.getUnverifiedAgentSnapshot('s1', 'oversized')).toBeUndefined();
-      expect(service.memoryReport()).toMatchObject({ unverifiedResidentAgents: 0, unverifiedResidentBytes: 0 });
-      await expect(service.ensureAgentHistory('s1', 'oversized')).rejects.toThrow('not verified against durable history');
-      expect(warnings).toContain('transcript: unverified resident history exceeds quarantine budget');
-      for (let index = 0; index < 17; index += 1) {
-        const agentId = `small-${index}`;
-        const small = agents.add(agentId, { wire: failedWire });
-        small.bus.emit(ev({
-          type: 'turn.prompt', turnId: 0, promptId: `prompt-${index}`,
-          input: [{ type: 'text', text: 'saved for diagnostics' }], origin: { kind: 'user' }, time: 3_000 + index,
-        }));
-        agents.remove(agentId);
-      }
-      expect(service.memoryReport().unverifiedResidentAgents).toBe(16);
-      expect(service.getUnverifiedAgentSnapshot('s1', 'small-0')).toBeUndefined();
-      expect(service.getUnverifiedAgentSnapshot('s1', 'small-16')).toMatchObject({ complete: false });
-      await expect(service.ensureAgentHistory('s1', 'small-0')).rejects.toThrow('not verified against durable history');
+      await service.ensureAgentHistory('s1', 'oversized');
+      const body = 'begin:' + 'x'.repeat(8 << 20) + ':end';
+      const prompt = { type: 'turn.prompt', turnId: 1, promptId: 'large', origin: { kind: 'user' },
+        input: [{ type: 'text', text: body }], time: 1000 } as const;
+      const ended = { type: 'turn.ended', turnId: 1, reason: 'completed', time: 2000 } as const;
+      const flush = vi.spyOn(wire, 'flush');
+      wire.appendRecord(prompt, async record => { await pending; return record; });
+      child.bus.emit(ev(prompt));
+      wire.appendRecord(ended);
+      child.bus.emit(ev(ended));
+      await vi.waitFor(() => expect(flush).toHaveBeenCalled());
+      expect(store.getAgent('oversized')?.getTurn('t1')?.prompt).toBe(body);
+      release();
+      await vi.waitFor(() => expect(store.getAgent('oversized')?.getTurn('t1')).toBeUndefined(), { timeout: 15_000 });
+      const cold = new TranscriptService({ homeDir: home, core: coldCore() });
+      try {
+        const snapshot = await cold.readColdSnapshot('s1', 'oversized');
+        expect(snapshot?.items.find((item): item is TranscriptTurn => item.kind === 'turn' && item.turnId === 't1')?.prompt).toBe(body);
+      } finally { cold.dispose(); }
     } finally {
+      release();
       service.dispose();
+      await ix.dispose();
+      await log.dispose();
       await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     }
-  });
+  }, 30_000);
 
   it('reads cached historical counts without materializing transcripts and distinguishes missing history', async () => {
     const home = await seedWireHomeWithTool();

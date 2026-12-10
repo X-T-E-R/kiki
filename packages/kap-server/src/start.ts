@@ -883,7 +883,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     ) {
       return;
     }
-    const d24 = /^\/api\/(?:web-access|remote-connections|local-homes|thread-bridges|thread-bridge|usage-export|external-clients|session-access|storage|mesh|sync|desktop)(?:\/|$)/.test(path);
+    const d24 = /^\/api\/(?:debug|web-access|remote-connections|local-homes|thread-bridges|thread-bridge|usage-export|external-clients|session-access|storage|mesh|sync|desktop)(?:\/|$)/.test(path);
     if (opts.disableAuth !== true || d24 || peerGrant(request.headers) !== undefined || peerRequests.has(request.raw)) return authHook(request, reply);
   });
   if (opts.disableAuth === true) {

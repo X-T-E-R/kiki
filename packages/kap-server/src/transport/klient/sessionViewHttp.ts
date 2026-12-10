@@ -304,8 +304,13 @@ export class SessionViewHttpConnection {
         : { seq: snapshot.as_of_seq, epoch: snapshot.epoch };
       cold.signal.throwIfAborted();
       if (this.views.get(id) !== view || this.frames.get(id) !== frame) return;
-      target.finish({ seq: cursor.seq, epoch: cursor.epoch || `cold:${frame.sessionId}` }, data.reconnected === true);
-      recordSessionViewTiming('attach_ready', attachedAt, fields, timing);
+      const epoch = cursor.epoch || `cold:${frame.sessionId}`;
+      const behind = !bootstrap && input.sessionCursor.epoch === epoch && input.sessionCursor.seq < cursor.seq;
+      if (behind) {
+        target.sendControl({ type: 'resync_required', payload: { reason: 'journal_gap', current_seq: cursor.seq, epoch } });
+      }
+      target.finish({ seq: cursor.seq, epoch }, data.reconnected === true);
+      recordSessionViewTiming(behind ? 'attach_resync' : 'attach_ready', attachedAt, fields, timing);
       return;
     }
     const attached = await timeSessionViewPhase('attach_subscribe', fields, () => broadcaster.subscribe(fields.sessionId, target, undefined, input.transcriptGrades, {

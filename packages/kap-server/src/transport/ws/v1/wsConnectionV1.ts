@@ -30,6 +30,7 @@ import {
 import { ulid } from 'ulid';
 import type { RawData, WebSocket } from 'ws';
 
+import { rawDataToString } from '../../../lib/rawDataToString';
 import { withSessionOperation } from '../../../lib/sessionOperationLease';
 import { RemoteConnectionsChanged } from '../../../services/connections/events';
 import type { CredentialValidator } from '../../../services/auth/credentials';
@@ -1357,13 +1358,6 @@ function parseAgentFilter(value: unknown): Record<string, AgentFilter> | undefin
     out[sid] = set;
   }
   return out;
-}
-
-function rawDataToString(data: RawData): string {
-  if (typeof data === 'string') return data;
-  if (Buffer.isBuffer(data)) return data.toString('utf8');
-  if (Array.isArray(data)) return Buffer.concat(data).toString('utf8');
-  return Buffer.from(data as ArrayBuffer).toString('utf8');
 }
 
 interface CoalescableDelta {

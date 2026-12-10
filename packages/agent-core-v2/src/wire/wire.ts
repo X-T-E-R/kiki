@@ -52,10 +52,9 @@ export interface IWireService {
    * Closes the open transcript epoch after its durable flush.
    * A flush or receipt-write failure rejects and leaves the epoch open.
    * When the journal does not match accepted events, the epoch still closes
-   * and the receipt records `trusted: false`. The receipt binds the journal size
-   * and the SHA-256 of its last bytes, not a hash of the whole journal.
-   * A rewrite of bytes before the epoch base and outside that tail is therefore not detected
-   * until the next new base, whether the concurrent append succeeded or failed.
+   * and the receipt records `trusted: false`. The sealed receipt records the
+   * committed journal size, not a content digest. It cannot detect an external
+   * same-size rewrite of a sealed journal.
    */
   sealTranscriptEpoch?(): Promise<void>;
   verifyTranscriptLiveEpoch?(): Promise<boolean>;

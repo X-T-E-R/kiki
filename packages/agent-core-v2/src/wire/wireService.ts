@@ -60,12 +60,10 @@ import {
   type WireRecord,
 } from './record';
 import {
-  WIRE_RECEIPT_TAIL_BYTES,
   WIRE_TRANSCRIPT_RECEIPT_KEY,
   extendWireDigest,
   type WireDigestState,
   parseWireTranscriptReceipt,
-  wireTailSha256,
   type WireTranscriptReceipt,
 } from './transcriptReceipt';
 
@@ -348,10 +346,8 @@ export class WireService extends Service implements IWireService {
           previous = undefined;
         }
         const sealed = previous?.state === 'sealed' && (previous.trusted || previous.reanchor === true) ? previous.wire : undefined;
-        if (previous?.trusted === true && sealed !== undefined && 'sha256' in sealed) this.sealedPrefix = { size: sealed.size, sha256: sealed.sha256 };
-        trusted = sealed !== undefined && base.size === sealed.size &&
-          (!('tailSha256' in sealed) || (sealed.tailBytes <= base.boundary.byteLength &&
-            wireTailSha256(base.boundary.subarray(base.boundary.byteLength - sealed.tailBytes)) === sealed.tailSha256));
+        if (previous?.trusted === true && sealed?.sha256 !== undefined) this.sealedPrefix = { size: sealed.size, sha256: sealed.sha256 };
+        trusted = sealed !== undefined && base.size === sealed.size;
       }
       trusted = trusted && base.size > 0 && endsWithNewline;
       if (trusted) {
@@ -460,13 +456,12 @@ export class WireService extends Service implements IWireService {
     }
     const sealing = this.transcriptEpoch;
     if (sealing?.state !== 'open') throw new Error('Transcript epoch is not open');
-    const tail = digest.boundary.subarray(Math.max(0, digest.boundary.byteLength - WIRE_RECEIPT_TAIL_BYTES));
     const sealed: WireTranscriptReceipt = {
       ...sealing,
       format: 2,
       state: 'sealed',
       trusted: sealing.trusted,
-      wire: { size: digest.state.size, tailBytes: tail.byteLength, tailSha256: wireTailSha256(tail) },
+      wire: { size: digest.state.size },
       reanchor: reanchor && digest.state.size === this.epochExpectedSize && digest.state.endsWithNewline ? true : undefined,
     };
     await this.storage.write(

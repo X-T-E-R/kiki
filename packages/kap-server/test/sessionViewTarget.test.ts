@@ -834,6 +834,25 @@ describe('SessionViewTarget', () => {
     }
   });
 
+  it('requires a shell resync for a lagging cold cursor and acknowledges a current cursor', async () => {
+    const current = { seq: 7, epoch: 'journal-epoch' };
+    const core = { accessor: { get: (id: unknown) => id === ISessionIndex ? { get: async () => ({ id: 's1' }) } : { get: () => undefined } } };
+    const send = vi.fn();
+    const connection = new SessionViewHttpConnection({ getCursor: async () => current, unsubscribe: vi.fn() } as never,
+      send, vi.fn(), { core: core as never, service: {} as never });
+    try {
+      for (const seq of [6, 7]) {
+        connection.receive({ type: 'view_attach', id: 'v1', sessionId: 's1', data: { generation: seq, reconnected: true,
+          input: { sessionCursor: { seq, epoch: current.epoch }, transcriptGrades: { main: 'off' } } } });
+        await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+        expect(send.mock.calls[0]![0].data).toEqual(seq === 6
+          ? { type: 'resyncRequired', reason: 'journal_gap', currentSessionCursor: current, generation: seq }
+          : { type: 'ready', currentSessionCursor: current, reconnected: true, generation: seq });
+        send.mockClear();
+      }
+    } finally { connection.dispose(); }
+  });
+
   it('rejects missing cold sessions with explicit off-only transcript grades', async () => {
     const readColdRoster = vi.fn();
     const readColdPageSnapshot = vi.fn();

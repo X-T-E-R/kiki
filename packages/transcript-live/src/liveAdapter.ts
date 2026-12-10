@@ -42,7 +42,6 @@ import type {
   ShellStarted,
 } from '@kiki/agent-core-v2/agent/shellCommand/shellCommandService';
 import type { SkillActivated } from '@kiki/agent-core-v2/agent/skill/skillOps';
-import type { TurnStepRetrying } from '@kiki/agent-core-v2/agent/stepRetry/stepRetryService';
 import type {
   TaskNotified,
   TaskStarted,
@@ -157,7 +156,6 @@ export type LiveAdapterBusEvent =
   | ({ readonly type: 'turn.step.started' } & TurnStepStarted)
   | ({ readonly type: 'turn.step.completed' } & TurnStepCompleted)
   | ({ readonly type: 'turn.step.interrupted' } & TurnStepInterrupted)
-  | ({ readonly type: 'turn.step.retrying' } & TurnStepRetrying)
   | ({ readonly type: 'assistant.delta' } & AssistantDelta)
   | ({ readonly type: 'thinking.delta' } & ThinkingDelta)
   | ({ readonly type: 'response.attempt.discarded' } & ResponseAttemptDiscarded)
@@ -378,8 +376,6 @@ export class AgentTranscriptLiveAdapter {
         return this.onStepCompleted(event);
       case 'turn.step.interrupted':
         return this.onStepFinished(event);
-      case 'turn.step.retrying':
-        return this.onStepRetrying(event);
       case 'assistant.delta':
         return this.onTextDelta(event, 'assistant');
       case 'thinking.delta':
@@ -771,67 +767,6 @@ export class AgentTranscriptLiveAdapter {
       timing: persisted?.timing ?? prev?.timing,
       endReason: persisted?.endReason ?? event.reason,
       endMessage: event.message ?? persisted?.endMessage,
-    };
-    ops.push({ op: 'step.upsert', turnId, step: this.currentStep });
-    return ops;
-  }
-
-  /**
-   * `turn.step.retrying` — a claimed provider failure is being retried on the
-   * same step. The step stays 'running' with the retry detail on the header;
-   * the terminal step upsert simply carries no `retry`, which clears it
-   * (step.upsert replaces the whole header).
-   */
-  private onStepRetrying(event: {
-    turnId: number;
-    step: number;
-    stepId?: string;
-    failedAttempt: number;
-    nextAttempt: number;
-    maxAttempts: number;
-    delayMs: number;
-    errorName: string;
-    errorMessage: string;
-    statusCode?: number;
-  }): TranscriptOperation[] {
-    const ops: TranscriptOperation[] = [];
-    const turnId = `t${event.turnId}`;
-    const steps = this.lookups?.turnDetails?.(turnId)?.steps;
-    const persisted =
-      (event.stepId === undefined ? undefined : steps?.find((step) => step.stepId === event.stepId)) ??
-      steps?.findLast((step) => step.ordinal === event.step);
-    const matchingCurrent =
-      this.currentStep !== undefined &&
-      this.currentStep.turnId === turnId &&
-      (event.stepId !== undefined ? this.currentStep.stepId === event.stepId : this.currentStep.ordinal === event.step)
-        ? this.currentStep
-        : undefined;
-    const stepId = event.stepId ?? persisted?.stepId ?? matchingCurrent?.stepId ?? `${turnId}.${event.step}`;
-    const prev = matchingCurrent?.stepId === stepId ? matchingCurrent : undefined;
-    let persistedHeader: StepHeader | undefined;
-    if (persisted !== undefined) {
-      const { frames: _frames, ...header } = persisted;
-      void _frames;
-      persistedHeader = header;
-    }
-    this.currentStep = {
-      ...persistedHeader,
-      ...prev,
-      kind: 'step',
-      stepId,
-      turnId,
-      ordinal: event.step,
-      state: 'running',
-      startedAt: persisted?.startedAt ?? prev?.startedAt,
-      retry: {
-        failedAttempt: event.failedAttempt,
-        nextAttempt: event.nextAttempt,
-        maxAttempts: event.maxAttempts,
-        delayMs: event.delayMs,
-        errorName: event.errorName,
-        errorMessage: event.errorMessage,
-        statusCode: event.statusCode,
-      },
     };
     ops.push({ op: 'step.upsert', turnId, step: this.currentStep });
     return ops;

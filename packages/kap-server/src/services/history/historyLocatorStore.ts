@@ -217,7 +217,7 @@ function originalText(record: Record<string, unknown>, part: HistoryNavRow['part
 export type HistoryNavigationSources = Pick<TranscriptService, 'historyWireLocation' | 'detailCacheBudgetBytes' |
   'scheduleHistoryRead' | 'readRetainedColdTurn' | 'readColdWindowTurn' | 'readProjectedColdTurn'>;
 
-export type HistoryLocatorStore = Omit<HistoryLocatorEngine, 'residentCheckpoint' | 'proveResidentCheckpoint' | 'checkResidentFailure'>;
+export type HistoryLocatorStore = Pick<HistoryLocatorEngine, keyof HistoryLocatorEngine>;
 
 export class HistoryLocatorEngine {
   private readonly scanners = new Map<string, Scanner>();
@@ -251,22 +251,6 @@ export class HistoryLocatorEngine {
 
   readDurableTurn(session: string, agent: string, turnId: string, signal: AbortSignal): ReturnType<HistoryCanonicalReader['readDurableTurn']> {
     return this.canonical().readDurableTurn(session, agent, turnId, signal);
-  }
-
-  prepareResidentProof(session: string, agent: string, signal: AbortSignal): ReturnType<HistoryCanonicalReader['prepareResidentProof']> {
-    return this.canonical().prepareResidentProof(session, agent, signal);
-  }
-
-  residentCheckpoint(...args: Parameters<HistoryCanonicalReader['residentCheckpoint']>) {
-    return this.canonical().residentCheckpoint(...args);
-  }
-
-  proveResidentCheckpoint(...args: Parameters<HistoryCanonicalReader['proveResidentCheckpoint']>) {
-    return this.canonical().proveResidentCheckpoint(...args);
-  }
-
-  checkResidentFailure(...args: Parameters<HistoryCanonicalReader['checkResidentFailure']>) {
-    return this.canonical().checkResidentFailure(...args);
   }
 
   readCanonicalTurnHeader(session: string, agent: string, turnId: string, signal?: AbortSignal): ReturnType<HistoryCanonicalReader['readTurnHeader']> {

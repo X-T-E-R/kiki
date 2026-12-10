@@ -60,7 +60,7 @@ function createAppendLogHarness(storage: IFileSystemStorageService): IAppendLogS
 
 function createAgentWireHarness(
   log: IAppendLogStore,
-  storage?: IFileSystemStorageService,
+  storage: IFileSystemStorageService,
 ): IWireService {
   const disposable = new DisposableStore();
   disposables.push(disposable);
@@ -298,8 +298,8 @@ describe('wire record append-log persistence', () => {
 
 describe('WireService seal', () => {
   it('appends the metadata envelope to an empty log', async () => {
-    const { dir, log } = await createFileAppendLogHarness();
-    const svc = createAgentWireHarness(log);
+    const { dir, log, storage } = await createFileAppendLogHarness();
+    const svc = createAgentWireHarness(log, storage);
 
     await svc.seal();
     await log.close();
@@ -313,14 +313,14 @@ describe('WireService seal', () => {
   });
 
   it('is a no-op on a non-empty log', async () => {
-    const { dir, log } = await createFileAppendLogHarness();
+    const { dir, log, storage } = await createFileAppendLogHarness();
     log.append(SCOPE, KEY, {
       type: 'turn.prompt',
       input: [{ type: 'text', text: 'existing' }],
       origin: { kind: 'user' },
     });
     await log.flush();
-    const svc = createAgentWireHarness(log);
+    const svc = createAgentWireHarness(log, storage);
 
     await svc.seal();
     await log.close();
@@ -331,8 +331,8 @@ describe('WireService seal', () => {
   });
 
   it('seals only once across repeated calls', async () => {
-    const { dir, log } = await createFileAppendLogHarness();
-    const svc = createAgentWireHarness(log);
+    const { dir, log, storage } = await createFileAppendLogHarness();
+    const svc = createAgentWireHarness(log, storage);
 
     await svc.seal();
     await svc.seal();
@@ -343,8 +343,8 @@ describe('WireService seal', () => {
   });
 
   it('journal read after seal keeps the sealed log untouched', async () => {
-    const { dir, log } = await createFileAppendLogHarness();
-    const svc = createAgentWireHarness(log);
+    const { dir, log, storage } = await createFileAppendLogHarness();
+    const svc = createAgentWireHarness(log, storage);
 
     await svc.seal();
     await drainJournal(svc);
@@ -394,7 +394,7 @@ describe('WireService migration rewrite', () => {
       return originalWrite(...args);
     };
 
-    const svc = createAgentWireHarness(log);
+    const svc = createAgentWireHarness(log, storage);
     let drained = false;
     const journalPromise = drainJournal(svc).then(() => {
       drained = true;
@@ -419,7 +419,7 @@ describe('WireService migration rewrite', () => {
       throw new Error('disk full');
     };
 
-    const svc = createAgentWireHarness(log);
+    const svc = createAgentWireHarness(log, storage);
 
     await expect(drainJournal(svc)).rejects.toThrow('disk full');
   });
@@ -431,7 +431,7 @@ describe('WireService corruption repair on disk', () => {
     await writeFile(join(dir, SCOPE, KEY), raw);
   }
 
-  it('restores from the valid prefix and heals the file with a byte-identical backup', async () => {
+  it('preserves the entire source when a damaged record precedes a valid suffix', async () => {
     const { dir, log, storage } = await createFileAppendLogHarness();
     const metadata = JSON.stringify({
       type: 'metadata',
@@ -443,15 +443,9 @@ describe('WireService corruption repair on disk', () => {
     await seedCorruptJournal(dir, raw);
     const svc = createAgentWireHarness(log, storage);
 
-    const yielded = await drainJournal(svc);
+    await expect(drainJournal(svc)).rejects.toMatchObject({ code: 'storage.corrupted', details: { interior: true } });
     await log.close();
-
-    expect(yielded).toEqual([
-      { type: 'metadata', protocol_version: WIRE_PROTOCOL_VERSION, created_at: 1 },
-      { type: 'wire.test.kept', time: 2 },
-    ]);
-    expect(await readFile(join(dir, SCOPE, KEY), 'utf8')).toBe(`${metadata}\n${kept}\n`);
-    expect(await readFile(join(dir, SCOPE, `${KEY}.bak`), 'utf8')).toBe(raw);
+    expect(await readFile(join(dir, SCOPE, KEY), 'utf8')).toBe(raw);
   });
 
   it('heals a torn final line left by a disk-full crash', async () => {

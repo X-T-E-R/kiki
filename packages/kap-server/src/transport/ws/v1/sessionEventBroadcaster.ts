@@ -53,7 +53,7 @@ import type {
   Event,
 } from './events';
 import { isVolatileEventType } from './events';
-import { remoteConnectionsChangedPayloadSchema, type SessionCursor, type InFlightTurn, type SnapshotSubagent } from '@kiki/protocol';
+import { remoteConnectionsChangedPayloadSchema, type ResyncRequiredReason, type SessionCursor, type InFlightTurn, type SnapshotSubagent } from '@kiki/protocol';
 import {
   detachGrades,
   filterOpsForGrade,
@@ -128,12 +128,7 @@ import {
   subjectSuppressedByTranscript,
 } from './sessionEventReplay';
 
-export type ResyncReason =
-  | 'buffer_overflow'
-  | 'session_recreated'
-  | 'epoch_changed'
-  | 'history_rewritten'
-  | 'journal_gap';
+export type ResyncReason = ResyncRequiredReason;
 
 export interface BufferedSinceResult {
   events: Array<{ seq: number; envelope: EventEnvelope }>;

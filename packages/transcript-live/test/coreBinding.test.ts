@@ -45,6 +45,8 @@ import { IAgentBlobService } from '@kiki/agent-core-v2/agent/blob/agentBlobServi
 import { PromptOutcomeCommitted } from '@kiki/agent-core-v2/agent/prompt/promptReplay';
 import { FullCompactionBegin, FullCompactionCancel, FullCompactionComplete } from '@kiki/agent-core-v2/agent/fullCompaction/compactionOps';
 import { ContextApplyCompaction } from '@kiki/agent-core-v2/agent/contextMemory/contextEvents';
+import { TurnStepCompleted } from '@kiki/agent-core-v2/agent/loop/turnEvents';
+import { TurnStepRetrying } from '@kiki/agent-core-v2/agent/stepRetry/stepRetryService';
 import { TurnEnded, TurnPrompt } from '@kiki/agent-core-v2/agent/loop/turnOps';
 import { EventBusService } from '@kiki/agent-core-v2/app/event/eventBusService';
 import { EventDispatcherService } from '@kiki/agent-core-v2/state/eventDispatcherService';
@@ -116,6 +118,26 @@ describe('descriptor birth', () => {
 });
 
 describe('bindSessionTranscript', () => {
+  it('shows the retry on the running step and clears it on completion', async () => {
+    const agents = new FakeAgents();
+    const main = agents.add('main');
+    const store = new TranscriptStore('step-retry');
+    const binding = bindSessionTranscript(store, fakeSession(new SessionInteractionService(new TestSessionStateService()), agents));
+    const transcript = store.ensureAgent('main');
+    const retry = {
+      failedAttempt: 1, nextAttempt: 2, maxAttempts: 3, delayMs: 2000,
+      errorName: 'ProviderRateLimitError', errorMessage: '429 too many requests', statusCode: 429,
+    };
+    main.bus.emit(new TurnPrompt({ turnId: 1, promptId: 'p1', input: [{ type: 'text', text: 'start' }], origin: { kind: 'user' } }));
+    main.bus.emit(new TurnStepRetrying({ turnId: 1, step: 1, ...retry }));
+    expect(transcript.getTurn('t1')?.steps[0]).toMatchObject({ state: 'running', retry });
+    main.bus.emit(new TurnStepCompleted({ turnId: 1, step: 1 }));
+    const step = transcript.getTurn('t1')?.steps[0];
+    expect(step?.state).toBe('completed');
+    expect(step?.retry).toBeUndefined();
+    await binding.dispose();
+  });
+
   it('hydrates running compaction from the durable checkpoint and completes the same row without live duplicates', async () => {
     const agents = new FakeAgents();
     const main = agents.add('main');

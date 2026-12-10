@@ -217,7 +217,7 @@ describe('durable observable events', () => {
 });
 
 describe('restore from a corrupted journal', () => {
-  it('folds the valid prefix and heals the journal on disk', async () => {
+  it('refuses an incomplete restore and preserves valid records after interior corruption', async () => {
     const ix = disposables.add(new TestInstantiationService());
     ix.set(IEventBus, new SyncDescriptor(EventBusService));
     const bus = ix.get(IEventBus);
@@ -244,17 +244,10 @@ describe('restore from a corrupted journal', () => {
     });
     const note = (text: string): string =>
       JSON.stringify({ type: 'store-event.note.added', text, time: 2 });
-    const healed = `${metadata}\n${note('kept')}\n`;
-    await storage.write(
-      scope,
-      AGENT_WIRE_RECORD_KEY,
-      new TextEncoder().encode(`${healed}GARBAGE\n${note('dropped')}\n`),
-    );
+    const original = `${metadata}\n${note('kept')}\nGARBAGE\n${note('after corruption')}\n`;
+    await storage.write(scope, AGENT_WIRE_RECORD_KEY, new TextEncoder().encode(original));
 
-    await dispatcher.restore();
-
-    expect(agentState.get(noteKey).notes).toEqual(['kept']);
-    const repaired = await storage.read(scope, AGENT_WIRE_RECORD_KEY);
-    expect(new TextDecoder().decode(repaired)).toBe(healed);
+    await expect(dispatcher.restore()).rejects.toMatchObject({ code: 'storage.corrupted', details: { interior: true } });
+    expect(new TextDecoder().decode(await storage.read(scope, AGENT_WIRE_RECORD_KEY))).toBe(original);
   });
 });

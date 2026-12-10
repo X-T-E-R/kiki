@@ -2229,7 +2229,7 @@ describe('AgentLifecycleService', () => {
     const sealed = parseWireTranscriptReceipt(JSON.parse(Buffer.from(
       (await storage.read(scope, WIRE_TRANSCRIPT_RECEIPT_KEY))!,
     ).toString('utf8')));
-    expect(sealed).toMatchObject({ state: 'sealed', trusted: true, epoch: open?.epoch, wire: { size: expect.any(Number), tailSha256: expect.any(String) } });
+    expect(sealed).toMatchObject({ state: 'sealed', trusted: true, epoch: open?.epoch });
     expect(sealed?.wire?.size).toBeGreaterThan(0);
   });
 
@@ -2264,10 +2264,7 @@ describe('AgentLifecycleService', () => {
     const sealed = parseWireTranscriptReceipt(JSON.parse(Buffer.from(
       (await storage.read(scope, WIRE_TRANSCRIPT_RECEIPT_KEY))!,
     ).toString('utf8')));
-    const tail = Buffer.from(persisted).subarray(Math.max(0, Buffer.byteLength(persisted) - 4096));
-    expect(sealed).toMatchObject({ state: 'sealed', trusted: false, wire: {
-      size: Buffer.byteLength(persisted), tailBytes: tail.byteLength, tailSha256: createHash('sha256').update(tail).digest('hex'),
-    } });
+    expect(sealed).toMatchObject({ state: 'sealed', trusted: false, wire: { size: Buffer.byteLength(persisted) } });
     expect(wire.isTranscriptLiveEpochVerified!()).toBe(false);
     expect(unexpected).toEqual([expect.objectContaining({ message: 'Transcript wire contents do not match accepted events' })]);
     expect(receipts).toContainEqual(expect.objectContaining({

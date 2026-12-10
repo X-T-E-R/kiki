@@ -296,11 +296,6 @@ export class HistoryNavigationDb implements NavigationStore {
     return rows.map(row => ({ turnId, ordinal: row.ordinal, start: row.start_byte, end: row.end_byte,
       digest: Buffer.from(row.digest).toString('hex') }));
   }
-  canonicalTurnRevision(scope: string, turnId: string): string {
-    const row = navigationStatement(this.db, `SELECT ordinal,start_byte,end_byte,hex(digest) AS digest FROM canonical_spans
-      WHERE scope=? AND turn_id=? ORDER BY ordinal DESC LIMIT 1`).get(this.scope(scope), turnId);
-    return row === undefined ? '' : JSON.stringify(row);
-  }
 
   beginSlice(): void {
     if (this.transaction.open) throw new Error('history navigation transaction already active');

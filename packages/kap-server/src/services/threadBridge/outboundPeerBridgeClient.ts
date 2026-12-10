@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { WebSocket, type RawData } from 'ws';
+import { WebSocket } from 'ws';
 import { ErrorCodes, isError2, ThreadMailboxBacklogError } from '@kiki/agent-core-v2';
 import { decodeJsonFrame, encodeJsonFrame, type KlientFrame } from '@kiki/klient/host';
 import { readBoundedJsonBody } from '@kiki/klient/transports/http/bounded-body';
@@ -18,6 +18,7 @@ import {
 } from '@kiki/protocol';
 import { z } from 'zod';
 import { okEnvelope, errEnvelope } from '../../envelope';
+import { rawDataToString } from '../../lib/rawDataToString';
 import { AdmissionError } from '../connections/admission';
 import type { ConnectionLease, RemoteConnectionManager } from '../connections/manager';
 import { peerFetch, pooledPinnedAgent, requirePinnedTls } from '../connections/peerTls';
@@ -249,13 +250,6 @@ function credentialFingerprint(record: RemoteConnection, credential: StoredPeerC
     credential.grantId,
     credential.revision,
   ])).digest('hex');
-}
-
-function rawDataToString(data: RawData): string {
-  if (typeof data === 'string') return data;
-  if (Buffer.isBuffer(data)) return data.toString('utf8');
-  if (Array.isArray(data)) return Buffer.concat(data).toString('utf8');
-  return Buffer.from(data).toString('utf8');
 }
 
 function isEligiblePeerBridgeRecord(record: RemoteConnection): boolean {

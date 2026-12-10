@@ -22,6 +22,7 @@ import {
 import type { FastifyInstance } from 'fastify';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 
+import { rawDataToString } from '../../lib/rawDataToString';
 import { resolveWsPerMessageDeflate } from '../../middleware/wireCompression';
 import { TerminalHttpConnection } from './terminalHttp';
 import { PeerBridgeConnection, type PeerBridgeRegistry } from './peerBridgeSocket';
@@ -583,11 +584,4 @@ function errorPayload(error: unknown): Record<string, unknown> {
     code: 50001,
     msg: error instanceof Error ? error.message : String(error),
   };
-}
-
-function rawDataToString(data: RawData): string {
-  if (typeof data === 'string') return data;
-  if (Buffer.isBuffer(data)) return data.toString('utf8');
-  if (Array.isArray(data)) return Buffer.concat(data).toString('utf8');
-  return Buffer.from(data).toString('utf8');
 }

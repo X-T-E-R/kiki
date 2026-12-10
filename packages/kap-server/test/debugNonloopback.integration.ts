@@ -76,6 +76,21 @@ describe('debug endpoints are not exposed on a non-loopback bind', () => {
     expect(await probeDebug(server)).toBe(404);
   });
 
+  it('requires the local owner for debug routes when legacy authentication is bypassed', async () => {
+    const server = await startServer({
+      hostIdentity: TEST_HOST_IDENTITY, host: '127.0.0.1', port: 0, homeDir: await tmpHome(),
+      logLevel: 'silent', debugEndpoints: true, disableAuth: true,
+    });
+    running.push(server);
+    const url = `http://127.0.0.1:${server.port}/api/debug/channels`;
+    const anonymous = await fetch(url);
+    expect(anonymous.status).toBe(401);
+    const ordinary = await fetch(url, { headers: { authorization: `Bearer ${server.authTokenService.getToken()}` } });
+    expect(ordinary.status).toBe(403);
+    expect(await ordinary.json()).toMatchObject({ code: 40101 });
+    expect(await probeDebug(server)).toBe(200);
+  });
+
   it('mounts the whitelist-free RPC surface on loopback when requested', async () => {
     const home = await tmpHome();
     const server = await startServer({

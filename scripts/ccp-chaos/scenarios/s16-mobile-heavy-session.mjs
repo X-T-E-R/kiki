@@ -1,3 +1,4 @@
+import { channel } from 'node:diagnostics_channel';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -41,6 +42,55 @@ function summarize(values) {
     max: roundMs(sorted.at(-1)),
     mean: roundMs(sum / sorted.length),
   };
+}
+
+const viewTiming = channel('kiki.session-view.timing');
+
+if (process.argv[2] === '--server-worker' && process.send) {
+  let targets = new Set();
+  const forward = (event) => {
+    if (targets.has(event.sessionId)) process.send({ sessionViewTiming: event });
+  };
+  process.on('message', (message) => {
+    if (!message?.sessionViewTargets) return;
+    if (targets.size > 0) viewTiming.unsubscribe(forward);
+    targets = new Set(message.sessionViewTargets);
+    if (targets.size > 0) viewTiming.subscribe(forward);
+  });
+}
+
+export function observeSessionViews(server, sessionIds, stages) {
+  const collect = (event) => {
+    if (sessionIds.includes(event.sessionId)) stages.push(event);
+  };
+  if (server.child) {
+    const onMessage = (message) => { if (message.sessionViewTiming) collect(message.sessionViewTiming); };
+    server.child.on('message', onMessage);
+    server.child.send({ sessionViewTargets: sessionIds });
+    return () => {
+      server.child.off('message', onMessage);
+      if (server.child.connected) server.child.send({ sessionViewTargets: [] });
+    };
+  }
+  viewTiming.subscribe(collect);
+  return () => viewTiming.unsubscribe(collect);
+}
+
+export async function measureFixtureInput(page, bodyText, firstKey, openedAt) {
+  const body = page.locator('[data-transcript-scroll]').getByText(bodyText, { exact: false }).last();
+  await body.waitFor({ state: 'visible', timeout: 60_000 });
+  const { expect } = createRequire(path.join(REPO_ROOT, 'packages/kap-server/package.json'))('playwright/test');
+  await expect(body).toBeInViewport({ timeout: 60_000 });
+  const detailVisibleMs = roundMs(performance.now() - openedAt);
+  const input = page.locator('[data-composer-input]:visible').first();
+  await input.press(firstKey);
+  await page.waitForFunction((key) => {
+    const editor = document.activeElement;
+    return editor?.matches('[data-composer-input]') && (editor.value ?? editor.textContent) === key;
+  }, firstKey, { timeout: 10_000 });
+  const firstKeyEchoMs = roundMs(performance.now() - openedAt);
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  return { detailVisibleMs, firstKeyEchoMs, nextFrameMs: roundMs(performance.now() - openedAt) };
 }
 
 function normalizeUrlPath(rawUrl) {
@@ -184,47 +234,29 @@ export function seedS16MobileHeavyCorpus({
           time: ts,
         }),
       );
-      lines.push(
-        JSON.stringify({
-          type: 'step.started',
-          turnId: t,
-          stepId: `t${t}.1`,
-          time: ts + 10,
-        }),
-      );
-      lines.push(
-        JSON.stringify({
-          type: 'tool.call',
-          turnId: t,
-          stepId: `t${t}.1`,
-          toolCallId: `tc_${sessionId}_${t}`,
-          name: t % 2 === 0 ? 'Grep' : 'Bash',
-          arguments: JSON.stringify({ pattern: `mobile_bottleneck_${t}`, path: 'apps/kiki-gui/src' }),
-          time: ts + 25,
-        }),
-      );
-      lines.push(
-        JSON.stringify({
-          type: 'tool.result',
-          turnId: t,
-          stepId: `t${t}.1`,
-          toolCallId: `tc_${sessionId}_${t}`,
-          isError: isErrorTurn,
-          output: isErrorTurn
-            ? `Error: ETIMEDOUT reading chunk ${t} (simulated dirty error record with CJK 诊断上下文)`
-            : `matched 12 lines in apps/kiki-gui/src/components/Transcript.tsx (${t})`,
-          time: ts + 90,
-        }),
-      );
-      lines.push(
-        JSON.stringify({
-          type: 'text.delta',
-          turnId: t,
-          stepId: `t${t}.1`,
-          text: buildRichCjkMarkdownTurn(t, perTurnPad),
-          time: ts + 140,
-        }),
-      );
+      const stepUuid = `t${t}.1`;
+      const turnId = String(t);
+      const toolCallId = `tc_${sessionId}_${t}`;
+      const appendEvent = (event, offset) => lines.push(JSON.stringify({
+        type: 'context.append_loop_event', event, time: ts + offset,
+      }));
+      appendEvent({ type: 'step.begin', turnId, step: 1, uuid: stepUuid }, 10);
+      appendEvent({
+        type: 'tool.call', turnId, stepUuid, toolCallId, name: t % 2 === 0 ? 'Grep' : 'Bash',
+        args: JSON.stringify({ pattern: `mobile_bottleneck_${t}`, path: 'apps/kiki-gui/src' }),
+      }, 25);
+      appendEvent({
+        type: 'tool.result', toolCallId, result: { isError: isErrorTurn, output: isErrorTurn
+          ? `Error: ETIMEDOUT reading chunk ${t} (simulated dirty error record with CJK 诊断上下文)`
+          : `matched 12 lines in apps/kiki-gui/src/components/Transcript.tsx (${t})` },
+      }, 90);
+      appendEvent({
+        type: 'content.part', turnId, stepUuid,
+        part: { type: 'text', text: buildRichCjkMarkdownTurn(t, perTurnPad) + `
+
+${title} · 第 ${t} 轮完成。` },
+      }, 140);
+      appendEvent({ type: 'step.end', turnId, step: 1, uuid: stepUuid }, 400);
       lines.push(
         JSON.stringify({
           type: 'turn.ended',
@@ -292,10 +324,10 @@ export function seedS16MobileHeavyCorpus({
       path.join(sessionDir, 'state.json'),
       `${JSON.stringify(
         {
-          version: 1,
-          sessionId,
+          version: 2,
+          id: sessionId,
           title,
-          workspaceDir,
+          cwd: workspaceDir,
           createdAt: baseTime,
           updatedAt: now - (subagents > 50 ? 500 : 10_000),
           agents: agentsMap,
@@ -317,7 +349,7 @@ export function seedS16MobileHeavyCorpus({
 
   const primarySession = writeSession({
     sessionId: 'chaos_s16_heavy_main',
-    title: 'S16 Mobile Heavy (520 subagents + CJK/Code)',
+    title: `S16 Mobile Heavy (${subagentCount} subagents + CJK/Code)`,
     turns: primaryTurns,
     subagents: subagentCount,
     targetBytes: targetWireBytes,
@@ -360,6 +392,7 @@ export async function runScenarioS16MobileHeavySession({
   targetWireBytes = null,
   subagentCount = null,
   preseeded = null,
+  profileCpu = false,
   progress = () => {},
 }) {
   const startedAt = performance.now();
@@ -396,6 +429,8 @@ export async function runScenarioS16MobileHeavySession({
     );
   }
 
+  const sessionViewStages = [];
+  const stopTiming = observeSessionViews(server, [seeded.primarySession.sessionId], sessionViewStages);
   let browser = null;
   const pageErrors = [];
   const consoleErrors = [];
@@ -572,7 +607,8 @@ export async function runScenarioS16MobileHeavySession({
     progress('S16 [1/4]: Cold booting GUI from kap-server webAssets under 4x CPU + 40ms/15Mbps mobile emulation...');
     const bootT0 = performance.now();
     await page.goto(`${server.endpoint}/new`, { waitUntil: 'domcontentloaded', timeout: 60_000 });
-    await page.waitForSelector('[data-session-sidebar]', { timeout: 60_000 });
+    const menuBtn = page.locator('[data-sidebar-menu]').first();
+    await menuBtn.waitFor({ state: 'visible', timeout: 60_000 });
     const coldBootToShellMs = roundMs(performance.now() - bootT0);
     await page.waitForTimeout(300);
     const bootLongTasks = await page.evaluate(() => window.__s16Probe.drainLongTasks());
@@ -605,12 +641,10 @@ export async function runScenarioS16MobileHeavySession({
     };
 
     // --- Phase 2: Open Heavy Session (520 subagents + dirty CJK/code wire) with V8 CPU Profiler ---
-    progress('S16 [2/4]: Clicking heavy session (520 subagents) and profiling TTFM, TBT, waterfall, and V8 hotspots...');
-    const menuBtn = page.locator('button[aria-controls="app-sidebar"], [data-sidebar-menu]').first();
-    await menuBtn.waitFor({ state: 'visible', timeout: 15_000 });
+    progress(`S16 [2/4]: Opening heavy session (${seeded.primarySession.subagentCount} subagents) and measuring target content and input...`);
     await menuBtn.click();
-    await page.waitForSelector('aside.app-sidebar.open', { timeout: 15_000 });
-    const heavyRow = page.locator(`[data-session-row="${seeded.primarySession.sessionId}"]`).first();
+    await page.locator('[data-mobile-tab="chats"]').click();
+    const heavyRow = page.locator(`[data-mobile-chat-row="${seeded.primarySession.sessionId}"]`);
     await heavyRow.waitFor({ state: 'visible', timeout: 20_000 });
 
     await page.evaluate(() => window.__s16Probe.resetLongTasks());
@@ -618,20 +652,29 @@ export async function runScenarioS16MobileHeavySession({
     activePhase = 'heavy-open';
     phaseStartMs = performance.now();
 
-    await cdp.send('Profiler.enable');
-    await cdp.send('Profiler.setSamplingInterval', { interval: 2000 });
-    await cdp.send('Profiler.start');
+    if (profileCpu) {
+      await cdp.send('Profiler.enable');
+      await cdp.send('Profiler.setSamplingInterval', { interval: 2000 });
+      await cdp.send('Profiler.start');
+    }
 
     const openT0 = performance.now();
     await heavyRow.click();
     await page.waitForSelector('[data-transcript-scroll] [data-block-id], [data-transcript-scroll] [data-transcript-virtual-item]', {
       timeout: 60_000,
     });
-    const firstMessagePaintMs = roundMs(performance.now() - openT0);
+    const firstVirtualItemMs = roundMs(performance.now() - openT0);
+    const { title, turns } = seeded.primarySession;
+    const openTiming = await measureFixtureInput(page, `${title} · 第 ${turns - 1} 轮完成。`, 'x', openT0);
+    const firstMessagePaintMs = openTiming.nextFrameMs;
+    await page.keyboard.press('Backspace');
     // Wait briefly for follow-up hydration/rail queries to settle so we capture the full blocking tail
     await page.waitForTimeout(800);
-    const { profile: cpuProfile } = await cdp.send('Profiler.stop');
-    await cdp.send('Profiler.disable');
+    let cpuProfile;
+    if (profileCpu) {
+      ({ profile: cpuProfile } = await cdp.send('Profiler.stop'));
+      await cdp.send('Profiler.disable');
+    }
 
     const postOpenPerf = await readCdpPerfMetrics();
     const openLongTasks = await page.evaluate(() => window.__s16Probe.drainLongTasks());
@@ -647,6 +690,9 @@ export async function runScenarioS16MobileHeavySession({
       wireMiB: roundMiB(seeded.primarySession.wireBytes),
       subagentCount: seeded.primarySession.subagentCount,
       firstMessagePaintMs,
+      firstVirtualItemMs,
+      openTiming,
+      sessionViewStages,
       totalBlockingTimeMs: openLongTasks.totalBlockingTimeMs,
       maxLongTaskMs: openLongTasks.maxLongTaskMs,
       longTaskCount: openLongTasks.count,
@@ -679,7 +725,7 @@ export async function runScenarioS16MobileHeavySession({
           encodedKiB: Number((r.encodedBytes / 1024).toFixed(1)),
           durationMs: r.durationMs,
         })),
-      cpuProfileHotspots: summarizeCpuProfile(cpuProfile, 12),
+      cpuProfileHotspots: profileCpu ? summarizeCpuProfile(cpuProfile, 12) : null,
     };
 
     // --- Phase 3: Touch Scroll Jank on Heavy Session (reducedMotion: no-preference) ---
@@ -720,32 +766,33 @@ export async function runScenarioS16MobileHeavySession({
     progress('S16 [4/4]: Running rapid 5-session touch switching...');
     activePhase = 'rapid-switch';
     const switchSamples = [];
+    await page.locator('[data-mobile-chat-back]').click();
     for (const sw of seeded.switchSessions) {
-      const btn = page.locator('button[aria-controls="app-sidebar"], [data-sidebar-menu]').first();
-      await btn.waitFor({ state: 'visible', timeout: 10_000 });
-      await btn.click();
-      await page.waitForSelector('aside.app-sidebar.open', { timeout: 10_000 });
-      const row = page.locator(`[data-session-row="${sw.sessionId}"]`).first();
+      const row = page.locator(`[data-mobile-chat-row="${sw.sessionId}"]`);
       await row.waitFor({ state: 'visible', timeout: 10_000 });
 
       await page.evaluate(() => window.__s16Probe.resetLongTasks());
       phaseStartMs = performance.now();
       const swT0 = performance.now();
       await row.click();
-      await page.waitForURL(new RegExp(`/s/${sw.sessionId}`), { timeout: 20_000 });
+      await page.waitForURL((url) => url.pathname.endsWith(`/${sw.sessionId}`), { timeout: 20_000 });
       await page.waitForSelector('[data-transcript-scroll] [data-block-id], [data-transcript-scroll] [data-transcript-virtual-item]', {
         timeout: 25_000,
       });
-      const swMs = roundMs(performance.now() - swT0);
+      const firstVirtualItemMs = roundMs(performance.now() - swT0);
+      const openTiming = await measureFixtureInput(page, `${sw.title} · 第 ${sw.turns - 1} 轮完成。`, 'x', swT0);
+      const swMs = openTiming.nextFrameMs;
+      await page.keyboard.press('Backspace');
       const swLt = await page.evaluate(() => window.__s16Probe.drainLongTasks());
       const swPerf = await readCdpPerfMetrics();
-      const stickyUnread = await page.evaluate(
-        (sid) => document.querySelector(`[data-session-row="${sid}"]`).dataset.sessionRowState === 'unread',
-        sw.sessionId,
-      );
+      await page.locator('[data-mobile-chat-back]').click();
+      await row.waitFor({ state: 'visible' });
+      const stickyUnread = await row.locator('[data-mobile-chat-unread="1"]').count() > 0;
       switchSamples.push({
         sessionId: sw.sessionId,
         firstMessagePaintMs: swMs,
+        firstVirtualItemMs,
+        openTiming,
         totalBlockingTimeMs: swLt.totalBlockingTimeMs,
         maxLongTaskMs: swLt.maxLongTaskMs,
         jsHeapUsedMiB: swPerf.jsHeapUsedMiB,
@@ -799,6 +846,7 @@ export async function runScenarioS16MobileHeavySession({
       harnessFailures: verdict.harnessFailures,
     };
   } finally {
+    stopTiming();
     await browser?.close().catch(() => undefined);
   }
 }
@@ -877,6 +925,7 @@ if (isCliMain && process.env.KIKI_S16_TSX_READY === '1') {
       targetWireBytes,
       subagentCount,
       preseeded,
+      profileCpu: reportOnly,
       progress: (msg) => console.log(`[s16] ${msg}`),
     });
     if (outJsonPath) {

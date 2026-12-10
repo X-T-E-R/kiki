@@ -181,7 +181,7 @@ describe('WireService seal', () => {
     const sealed = parseWireTranscriptReceipt(JSON.parse(Buffer.from(
       (await storage.read(scope, WIRE_TRANSCRIPT_RECEIPT_KEY))!,
     ).toString('utf8')));
-    expect(sealed).toMatchObject({ format: 2, state: 'sealed', epoch: open?.epoch, trusted: true, wire: { size: expect.any(Number), tailBytes: expect.any(Number), tailSha256: expect.any(String) } });
+    expect(sealed).toMatchObject({ format: 2, state: 'sealed', epoch: open?.epoch, trusted: true, wire: { size: expect.any(Number) } });
     const reopened = registerTestAgentWire(disposables.add(new TestInstantiationService()), scope, {
       log, storage, logger: noopLogger, telemetry: noopTelemetryService,
     });
@@ -457,7 +457,7 @@ describe('WireService seal', () => {
     expect(reads).toBe(2);
   });
 
-  it('never upgrades a legacy wire or an interrupted epoch to complete, and seals only its bounded tail', async () => {
+  it('never upgrades a legacy wire or an interrupted epoch to complete', async () => {
     log.append(testWireScope(SCOPE, KEY), AGENT_WIRE_RECORD_KEY, { type: 'turn.prompt', turnId: 0 });
     await log.flush();
     await wire.seal();
@@ -496,9 +496,8 @@ describe('WireService seal', () => {
         (await storage.read(scope, WIRE_TRANSCRIPT_RECEIPT_KEY))!,
       ).toString('utf8')));
       const observed = Buffer.from((await storage.read(scope, AGENT_WIRE_RECORD_KEY))!);
-      const tail = observed.subarray(Math.max(0, observed.byteLength - 4096));
       expect(sealed).toMatchObject({ state: 'sealed', trusted: false, wire: {
-        size: observed.byteLength, tailBytes: tail.byteLength, tailSha256: createHash('sha256').update(tail).digest('hex'),
+        size: observed.byteLength,
       } });
       expect(Buffer.from((await storage.read(scope, AGENT_WIRE_RECORD_KEY))!).toString('utf8')).toBe(changed);
       expect(await wire.verifyTranscriptLiveEpoch!()).toBe(false);
@@ -964,7 +963,7 @@ describe('WireService seal', () => {
     ).toString('utf8')));
     expect(Buffer.from(persisted!).toString('utf8')).toContain('"type":"turn.prompt"');
     expect(sealed).toMatchObject({
-      state: 'sealed', trusted: true, wire: { size: persisted!.byteLength, tailSha256: expect.any(String) },
+      state: 'sealed', trusted: true, wire: { size: persisted!.byteLength },
     });
     expect(wireReads).toBeGreaterThan(1);
   });
@@ -1071,7 +1070,7 @@ describe('WireService seal', () => {
       expect(receipt).toMatchObject({
         state: 'sealed',
         trusted: true,
-        wire: { size: persisted!.byteLength, tailSha256: expect.any(String) },
+        wire: { size: persisted!.byteLength },
       });
     } finally {
       resetUnexpectedErrorHandler();
