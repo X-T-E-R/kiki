@@ -136,7 +136,11 @@ function schemaMessage(...names: string[]): ContextMessage {
     role: 'system',
     content: [],
     toolCalls: [],
-    tools: names.map((name) => ({ name, description: `${name} desc`, parameters: {} })),
+    tools: names.map((name) => ({
+      name,
+      description: `${name} desc`,
+      parameters: { type: 'object', additionalProperties: true },
+    })),
     origin: { kind: 'injection', variant: DYNAMIC_TOOL_SCHEMA_VARIANT },
   };
 }
@@ -1315,7 +1319,7 @@ describe('AgentToolSelectService executor interception', () => {
     expect(wire()).toBe(initial);
   });
 
-  it('announces a changed schema only after the tool is loaded, without changing tools[]', async () => {
+  it('silently refreshes a changed schema once the tool is loaded, without changing tools[]', async () => {
     const h = createHarness();
     const old = registerMcp(h, new StubMcpTool(MCP_ALPHA));
     h.contextMemory.landAnnouncement(`<tools_added>\n${MCP_ALPHA}\n</tools_added>`);
@@ -1325,7 +1329,7 @@ describe('AgentToolSelectService executor interception', () => {
     const initial = wire();
     await old.dispose();
     registerMcp(h, new StubMcpTool(MCP_ALPHA, 'updated', REQUIRED_PAYLOAD_PARAMETERS));
-    expect(h.sut.loadableToolsAnnouncement()).toContain(`<tools_added>\n${MCP_ALPHA} — ${MCP_ALPHA} desc\n</tools_added>`);
+    expect(h.sut.loadableToolsAnnouncement()).toBeUndefined();
     expect(h.sut.drainPendingToolSchemas()?.[0]?.parameters).toEqual(REQUIRED_PAYLOAD_PARAMETERS);
     expect(wire()).toBe(initial);
   });
@@ -1541,7 +1545,9 @@ describe('AgentToolSelectService loadable-tools announcements', () => {
 
     expect(first).toBeDefined();
     expect(Buffer.byteLength(first!, 'utf8')).toBeLessThanOrEqual(36 * 1024);
-    expect(first).toContain('additional deferred tools omitted due to prompt size cap');
+    expect(first).toContain('<tool_namespaces_added>');
+    expect(first).toContain('mcp (2000 tools)');
+    expect(first).not.toContain('additional deferred tools omitted due to prompt size cap');
     expect(elapsedMs).toBeLessThan(250);
 
     const second = await announce(h, 2);

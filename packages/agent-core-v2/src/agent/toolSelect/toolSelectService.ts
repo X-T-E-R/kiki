@@ -23,11 +23,17 @@ import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
 import {
   collectLoadedDynamicToolNames,
   compareToolNames,
-  foldAnnouncedToolNames,
-  renderLoadableToolsAnnouncement,
-  selectBoundedDeferredTools,
+  degradeProjectionToBudget,
+  diffToolAnnouncements,
+  foldToolAnnouncements,
+  namespaceOf,
+  projectToolAnnouncements,
+  renderNamespacedToolsAnnouncement,
+  resolveDeferredToolsAnnouncementMaxChars,
   shapeDynamicToolContext,
   shapeToolHistory,
+  trimAnnouncementToBudget,
+  unattachedNamespaceKey,
 } from './dynamicTools';
 import { TOOL_SELECT_FLAG_ID } from './flag';
 import {
@@ -285,33 +291,48 @@ export class AgentToolSelectService extends Service implements IAgentToolSelectS
     const entries = this.toolRegistry.list();
     const infoByName = indexToolInfos(entries);
     const allLoadable = this.loadableToolsFrom(entries);
-    const announced = foldAnnouncedToolNames(this.context.get());
-    const { selected: loadable, omitted } = selectBoundedDeferredTools(allLoadable, announced);
-    const loadableSet = new Set(loadable.map((info) => info.name));
-    const added = loadable.filter((info) => !announced.has(info.name));
-    const addedNames = new Set(added.map((info) => info.name));
+    const resolveNamespace = (name: string): string => {
+      const info = infoByName.get(name);
+      return info === undefined ? unattachedNamespaceKey(name) : namespaceOf(info);
+    };
+    const fold = foldToolAnnouncements(this.context.get(), resolveNamespace);
+    const projection = degradeProjectionToBudget(
+      projectToolAnnouncements(allLoadable),
+      resolveDeferredToolsAnnouncementMaxChars(),
+    );
+    const residents = this.residentToolNamesFrom(entries);
+    const diff = diffToolAnnouncements(projection, fold, (name) => residents.has(name), resolveNamespace);
     const latestSchemas = new Map<string, Tool>();
     for (const message of this.context.get()) {
       for (const tool of message.tools ?? []) latestSchemas.set(tool.name, tool);
     }
-    for (const info of loadable) {
+    for (const info of allLoadable) {
       const name = info.name;
-      if (this.pendingLoaded.has(name) || !announced.has(name) || addedNames.has(name)) continue;
+      if (this.pendingLoaded.has(name)) continue;
       const previous = latestSchemas.get(name);
       if (previous === undefined) continue;
       const current = this.schemaOf(name, infoByName);
       if (current === undefined || JSON.stringify(previous) === JSON.stringify(current)) continue;
       this.pendingLoaded.add(name);
-      added.push(info);
-      addedNames.add(name);
     }
-    const residents = this.residentToolNamesFrom(entries);
-    const allLoadableSet = omitted === 0 ? loadableSet : new Set(allLoadable.map((info) => info.name));
-    const removed = [...announced]
-      .filter((name) => !allLoadableSet.has(name) && !residents.has(name))
-      .toSorted(compareToolNames);
-    if (added.length === 0 && removed.length === 0) return undefined;
-    return renderLoadableToolsAnnouncement(added, removed, omitted);
+    if (
+      diff.addedRows.length === 0 &&
+      diff.addedNamespaces.length === 0 &&
+      diff.removedNames.length === 0 &&
+      diff.removedNamespaces.length === 0
+    ) {
+      return undefined;
+    }
+    const trimmed = trimAnnouncementToBudget(diff, resolveDeferredToolsAnnouncementMaxChars());
+    if (
+      trimmed.addedRows.length === 0 &&
+      trimmed.addedNamespaces.length === 0 &&
+      trimmed.removedNames.length === 0 &&
+      trimmed.removedNamespaces.length === 0
+    ) {
+      return undefined;
+    }
+    return renderNamespacedToolsAnnouncement(trimmed);
   }
 
   private shouldIntercept(name: string): boolean {
