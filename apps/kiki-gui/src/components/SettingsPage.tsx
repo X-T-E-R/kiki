@@ -570,7 +570,7 @@ export function SettingsPage({ onToggleSidebar }: { onToggleSidebar: () => void 
     <SettingsFlashContext.Provider value={flashCard?.cardId ?? null}>
     <SettingsWorkspaceScopeContext.Provider value={setWorkspaceScopeName}>
       <WorkspaceDetailNameContext.Provider value={setWorkspaceDetailName}>
-      <header className="relative flex h-12 shrink-0 items-center gap-2 px-4 lg:px-6">
+      <header data-window-chrome-header className="relative flex h-12 shrink-0 items-center gap-2 px-4 lg:px-6">
         <button
           type="button"
           onClick={onToggleSidebar}

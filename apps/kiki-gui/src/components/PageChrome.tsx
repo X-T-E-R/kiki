@@ -157,13 +157,13 @@ export function PageHeader({
   // bar at the 48px Settings and conversations use.
   if (width === undefined) {
     return (
-      <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-x-2 gap-y-2 bg-paper px-4 py-0.5 md:py-2 lg:px-6">
+      <header data-window-chrome-header className="flex min-h-12 shrink-0 flex-wrap items-center gap-x-2 gap-y-2 bg-paper px-4 py-0.5 md:py-2 lg:px-6">
         {content}
       </header>
     );
   }
   return (
-    <header className="flex min-h-12 shrink-0 items-center bg-paper px-4 py-0.5 md:py-2 lg:px-6">
+    <header data-window-chrome-header className="flex min-h-12 shrink-0 items-center bg-paper px-4 py-0.5 md:py-2 lg:px-6">
       <div
         data-page-header-inner={width}
         className={`mx-auto flex w-full ${PAGE_WIDTH[width]} flex-wrap items-center gap-x-2 gap-y-2`}

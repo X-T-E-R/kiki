@@ -9,6 +9,7 @@ import { createRoot } from 'react-dom/client';
 import { createBrowserRouter, RouterProvider } from 'react-router-dom';
 
 import { HostProvider, isDesktopHost } from './host';
+import { installWindowChrome } from './host/windowChrome';
 import { resolveHostAdapter } from './host/resolveHost';
 import { installAppShellCredentialListener } from './lib/appShell';
 import { installDocumentVisibilityMotionGuard } from './lib/motion';
@@ -27,6 +28,7 @@ import { shouldUseMobileShell } from './mobile/mobileShellRoute';
 import './index.css';
 import './styles/motion.css';
 import './styles/new-session.css';
+import './styles/window-chrome.css';
 
 /**
  * Resolve the active space first: in desktop switch mode every space shares one
@@ -212,6 +214,9 @@ async function start(): Promise<void> {
   startSkinSync();
   // Apply device interface zoom (native WebView zoom on desktop, CSS root zoom on web).
   startZoomSync(hostAdapter);
+  // Windows/Linux hide the native title bar; the page header becomes the drag
+  // surface and makes room for the system caption buttons.
+  installWindowChrome();
   installDocumentVisibilityMotionGuard();
 
   // ConnectionProvider consumes/scrubs deep-link credentials before mounting

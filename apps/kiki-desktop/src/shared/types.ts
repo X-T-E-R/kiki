@@ -216,6 +216,7 @@ export type DiscoverConnectionEnvelope =
   | { readonly ok: false; readonly failure: DesktopFailurePayload };
 
 export interface ElectronBridge {
+  readonly platform: NodeJS.Platform;
   discoverConnection(): Promise<LocalConnection | DiscoverConnectionEnvelope | null>;
   cancelStartup(): Promise<void>;
   onBackendStage(cb: (payload: unknown) => void): () => void;
@@ -244,6 +245,7 @@ export interface ElectronBridge {
     getWindowMode(): Promise<DesktopWindowMode | null>;
     openModeWindow(presetId: string): Promise<void>;
     onFocus(cb: () => void): () => void;
+    onFullScreenChanged(cb: (fullScreen: boolean) => void): () => void;
   };
   readonly pluginFocus: {
     read(): Promise<PluginFocusIntent | null>;

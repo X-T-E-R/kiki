@@ -13,6 +13,7 @@ import {
 import {
   applyWindowMenuBarPolicy,
   isAllowedRendererNavigation,
+  resolveWindowChrome,
   shouldBlockRendererAccelerator,
   shouldDisableWindowMenuBar,
   WindowService,
@@ -470,6 +471,18 @@ describe('WindowService and TrayService', () => {
         shift: false,
       }),
     ).toBe(false);
+  });
+
+  it('uses native caption buttons in the GUI header on Windows and Linux, but leaves macOS unchanged', () => {
+    expect(resolveWindowChrome('win32', false)).toEqual({
+      titleBarStyle: 'hidden',
+      titleBarOverlay: { height: 48, color: '#f2efe8', symbolColor: '#1b1a17' },
+    });
+    expect(resolveWindowChrome('linux', true)).toEqual({
+      titleBarStyle: 'hidden',
+      titleBarOverlay: { height: 48, color: '#13191c', symbolColor: '#eeeae2' },
+    });
+    expect(resolveWindowChrome('darwin', true)).toEqual({});
   });
 
   it('disables and removes the native menu bar on Windows/Linux while keeping macOS menu bar intact', () => {
