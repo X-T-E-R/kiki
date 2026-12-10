@@ -1,0 +1,99 @@
+html[data-window-chrome='overlay'] {
+  /* The native rectangle describes the usable area, not the buttons. */
+  --kiki-caption-right: max(0px, calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, calc(100vw - 140px))));
+}
+
+html[data-window-chrome='overlay'] :where(
+  .conversation-header-slot > *,
+  [data-window-chrome-header],
+  [data-room-header],
+  [data-sidebar-header],
+  [data-rail-pinned],
+  [data-preview-head-mode],
+  .app-stage > [data-app-banner]
+) {
+  -webkit-app-region: drag;
+}
+
+html[data-window-chrome='overlay'] :where(
+  .conversation-header-slot > *,
+  [data-window-chrome-header],
+  [data-room-header],
+  [data-sidebar-header],
+  [data-rail-pinned],
+  [data-preview-head-mode],
+  .app-stage > [data-app-banner]
+) :where(
+  a[href], button, input, textarea, select, label, summary,
+  [contenteditable]:not([contenteditable='false']), [draggable='true'], [tabindex],
+  [role='button'], [role='tab'], [role='link'], [role='menuitem']
+),
+html[data-window-chrome='overlay'] :where(
+  [data-sidebar-resizer], [data-rail-resizer], .preview-workspace__resizer, [role='separator']
+) {
+  -webkit-app-region: no-drag;
+}
+
+@media (max-width: 1023px) {
+  /* The narrow inspector is itself fixed. Its transformed wrapper would
+   * otherwise give it a zero-width containing block. */
+  html[data-window-chrome] .conversation-rail-slot > .app-rail-shell {
+    display: contents;
+  }
+}
+
+html[data-window-chrome='overlay']:not([data-window-chrome-leading]) {
+  /* Standalone pages and floating panes can reach the window edge. */
+  & :where([data-window-chrome-header], [data-room-header], .app-stage > [data-app-banner]) {
+    padding-right: max(1.5rem, var(--kiki-caption-right));
+  }
+
+  /* Only the rightmost docked pane loses room to the native buttons. An
+   * overlay pane has its own inset and doesn't reflow the center behind it. */
+  & .conversation-header-slot {
+    padding-right: var(--kiki-caption-right);
+  }
+
+  /* Keep the minimum-width inspector's tabs and close button usable. The
+   * close button bleeds 6px into the normal right gutter. */
+  & .conversation-rail-slot > .app-rail-shell,
+  & .conversation-rail-slot > .app-rail-shell > .app-rail {
+    min-width: max(240px, calc(var(--kiki-caption-right) + 10rem));
+  }
+
+  & [data-rail-pinned] {
+    padding-right: max(1rem, calc(var(--kiki-caption-right) + 0.5rem));
+  }
+
+  & [data-preview-head-mode] {
+    padding-right: max(1rem, var(--kiki-caption-right));
+  }
+
+  @media (min-width: 1024px) {
+    & .conversation-row:has(> .conversation-preview-slot > .preview-workspace:not(.preview-workspace--overlay):not([hidden])) .conversation-header-slot,
+    & .conversation-row:has(> .conversation-rail-slot > .app-rail-shell):not(:has(> .conversation-rail-slot > [data-rail-backdrop])) .conversation-header-slot,
+    & .conversation-row:has(> .conversation-rail-slot > .app-rail-shell):not(:has(> .conversation-rail-slot > [data-rail-backdrop])) .preview-workspace:not([data-preview-fullscreen]) [data-preview-head-mode] {
+      padding-right: revert-layer;
+    }
+  }
+
+  @media (max-width: 639px) {
+    & [data-sidebar-header] {
+      padding-right: var(--kiki-caption-right);
+    }
+  }
+}
+
+/* Some Linux window managers put buttons on the left (or on both ends).
+ * Keep those off the first space-switcher and sidebar controls. */
+html[data-window-chrome='overlay'][data-window-chrome-leading] #root {
+  padding-top: env(titlebar-area-height, 48px);
+}
+
+html[data-window-chrome='overlay'][data-window-chrome-leading] #root::before {
+  position: fixed;
+  inset: 0 var(--kiki-caption-right) auto env(titlebar-area-x, 0px);
+  height: env(titlebar-area-height, 48px);
+  content: '';
+  -webkit-app-region: drag;
+}
