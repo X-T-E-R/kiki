@@ -9,6 +9,7 @@ import {
   imSetupRequestSchema,
   imSetupResultSchema,
   imTargetChannelsSchema,
+  pluginImProviderKindSchema,
   ErrorCode,
 } from '@kiki/protocol';
 
@@ -26,7 +27,8 @@ function routeId(req: FastifyRequest): string {
 
 function instanceRouteId(req: FastifyRequest): string {
   const params = req.params as { id?: unknown };
-  return instanceIdentifier.parse(params.id);
+  const pluginId = pluginImProviderKindSchema.safeParse(params.id);
+  return pluginId.success ? pluginId.data : instanceIdentifier.parse(params.id);
 }
 
 export function registerImSessionRoutes(app: FastifyInstance, bridge: ImSessionBridge): void {

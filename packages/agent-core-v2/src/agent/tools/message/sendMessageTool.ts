@@ -152,6 +152,7 @@ type ExtendedAttachmentReceipt = MessageAttachmentReceipt & {
 type ExtendedReceipt = SendMessageReceipt & {
   readonly voiceOnly?: boolean;
   readonly voiceAppend?: boolean;
+  readonly voiceTtsFallback?: boolean;
 };
 
 function optionalService<T>(instantiation: IInstantiationService, id: ServiceIdentifier<T>): T | undefined {
@@ -229,7 +230,7 @@ export class SendMessageTool implements ISendMessageTool {
       output: JSON.stringify(toWireReceipt(receipt), null, 2),
       note: notes.length > 0 ? `<system>${notes.join(' ')}</system>` : undefined,
       userDeliveryConfirmed: input.end_turn !== false && userDeliveryConfirmed ? true : undefined,
-      stopTurn: input.end_turn === true && userDeliveryConfirmed ? true : undefined,
+      stopTurn: input.end_turn === true && userDeliveryConfirmed && !externalChannelIncomplete(receipt) ? true : undefined,
     };
   }
 
@@ -238,6 +239,7 @@ export class SendMessageTool implements ISendMessageTool {
     const notes = new Set<string>();
     const batch = input.messages!;
     let fullyDelivered = batch.length > 0;
+    let externalIncomplete = false;
     for (let index = 0; index < batch.length; index++) {
       const itemCallId = `${ctx.toolCallId}:item:${index}`;
       if (ctx.signal.aborted) {
@@ -265,6 +267,7 @@ export class SendMessageTool implements ISendMessageTool {
         const receipt = await this.sendOne(itemInput, { ...ctx, toolCallId: itemCallId }, admitted);
         messages.push({ index, ...toWireReceipt(receipt) });
         fullyDelivered = fullyDelivered && confirmedUserDelivery(receipt, itemInput);
+        externalIncomplete = externalIncomplete || externalChannelIncomplete(receipt);
         for (const note of notesForReceipt(receipt)) notes.add(note);
       } catch (error) {
         fullyDelivered = false;
@@ -277,11 +280,12 @@ export class SendMessageTool implements ISendMessageTool {
         break;
       }
     }
+    if (externalIncomplete) notes.delete(MESSAGE_DELIVERY_SENT_GUIDANCE);
     return {
       output: JSON.stringify({ messages }, null, 2),
       note: notes.size > 0 ? `<system>${[...notes].join(' ')}</system>` : undefined,
       userDeliveryConfirmed: input.end_turn !== false && fullyDelivered ? true : undefined,
-      stopTurn: input.end_turn === true && fullyDelivered ? true : undefined,
+      stopTurn: input.end_turn === true && fullyDelivered && !externalIncomplete ? true : undefined,
     };
   }
 
@@ -450,6 +454,7 @@ export class SendMessageTool implements ISendMessageTool {
           errorMessage(error),
         ),
         voiceAppend: true,
+        voiceTtsFallback: true,
       };
     }
     const allAttachments = [...baseAttachments, voiceAttachment];
@@ -1428,10 +1433,21 @@ function confirmedUserDelivery(
     );
 }
 
-function notesForReceipt(receipt: SendMessageReceipt): readonly string[] {
+function incompleteChannel(channel: MessageChannelReceipt, voiceTtsFallback = false): boolean {
+  if (channel.status === 'failed' || channel.status === 'unknown') return true;
+  if (voiceTtsFallback && isConfirmedVoiceAppendPartial(channel)) return false;
+  return channel.status === 'partial' && ((channel.detail ?? '').length > 0 || (channel.unsupported ?? []).length === 0);
+}
+
+function externalChannelIncomplete(receipt: ExtendedReceipt): boolean {
+  return receipt.channels?.some((channel) => channel.channelId !== 'internal' && incompleteChannel(channel, receipt.voiceTtsFallback === true)) === true;
+}
+
+function notesForReceipt(receipt: ExtendedReceipt): readonly string[] {
   const notes: string[] = [];
   if (receipt.channels?.some((channel) => channel.status === 'unknown')) notes.push('Some channel outcomes are unknown. Do not resend automatically; inspect the channel receipt before deciding what to do.');
-  if (receipt.deliveredTo.includes('user') && (receipt.delivery === undefined || receipt.delivery === 'delivered')) notes.push(MESSAGE_DELIVERY_SENT_GUIDANCE);
+  if (receipt.channels?.some((channel) => channel.status !== 'unknown' && incompleteChannel(channel, receipt.voiceTtsFallback === true))) notes.push('Some channels did not receive the whole message; read each failed or partial channel\'s detail before treating it as sent there. If that channel still needs the message, fix what the detail names and resend with channel set to that channel ID.');
+  if (receipt.deliveredTo.includes('user') && (receipt.delivery === undefined || receipt.delivery === 'delivered') && !externalChannelIncomplete(receipt)) notes.push(MESSAGE_DELIVERY_SENT_GUIDANCE);
   return notes;
 }
 

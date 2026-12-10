@@ -33,6 +33,7 @@ export interface IUserMessageRouter {
   readonly _serviceBrand: undefined;
   sendMessage(input: UserMessageInput): Promise<SendMessageReceipt>;
   listChannels?(sessionId: string): Promise<readonly MessageChannelBinding[]>;
+  boundChatId?(sessionId: string): string | undefined;
   allowChannelBorrowing?(): Promise<boolean> | boolean;
 }
 

@@ -1262,6 +1262,7 @@ for await (const line of input) {
         approvedPaths: message.params.approvedPaths ?? [],
         imageIn: message.params.imageIn === true,
         workspaceId: message.params.workspaceId,
+        chatId: message.params.chatId,
         kikiHome: message.params.kikiHome,
         media: {
           generate(input) { return callMedia(message.id, 'generate', input); },

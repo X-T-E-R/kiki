@@ -1,0 +1,16 @@
+{
+  "name": "fixture-im-chat",
+  "version": "1.0.0",
+  "x-kiki": {
+    "engines": { "kiki": "^0.4.3" },
+    "entry": "./entry.mjs",
+    "tools": [{
+      "schemaVersion": 1,
+      "name": "ReadChat",
+      "description": "Report the chat ID observed by the plugin.",
+      "parameters": { "type": "object", "properties": { "chatId": { "type": "string" } } },
+      "accesses": [{ "kind": "all" }],
+      "disclosure": "inline"
+    }]
+  }
+}

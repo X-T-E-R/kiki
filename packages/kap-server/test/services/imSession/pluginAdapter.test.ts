@@ -1,9 +1,11 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { bootstrap, IPluginHostService, IPluginService, logSeed, resolveLoggingConfig } from '@kiki/agent-core-v2';
+import { TEST_HOST_IDENTITY } from '../../helpers/hostIdentity';
 import { PluginHost } from '@kiki/agent-core-v2/app/plugin/host';
 import { parsePluginImEvent } from '@kiki/agent-core-v2/app/plugin/imAdapter';
-import type { IPluginHostService, PluginImAdapterRegistration, PluginImAdapterSink } from '@kiki/agent-core-v2/app/plugin/pluginHostService';
+import type { PluginImAdapterRegistration, PluginImAdapterSink } from '@kiki/agent-core-v2/app/plugin/pluginHostService';
 import { PLUGIN_IM_COMPLETE_LIMITS, pluginImAdapterDefinitionSchema } from '@kiki/protocol';
 import type { PluginImEvent } from '@kiki/protocol';
 import { ImSessionBridge } from '../../../src/services/imSession/bridge';
@@ -110,6 +112,37 @@ function memoryRegistration(id: string, realm: string, accountId = '42', inbound
 }
 
 describe('plugin IM adapter contribution', () => {
+  it('passes the registered service desk policy to its factory and omits it on legacy adapters', async () => {
+    await mkdir(resolve('.tmp/plugin-im-adapter'), { recursive: true });
+    const root = await mkdtemp(resolve('.tmp/plugin-im-adapter/run-'));
+    roots.push(root);
+    const source = join(root, 'plugin');
+    await mkdir(source);
+    const serviceDesk = { autoBind: { personaId: 'support', private: true }, commands: 'off', mobileInteractions: false };
+    const base = { schemaVersion: 1, label: 'Inbox', inbound: true, outbound: false, listenerRealm: 'inbox', maxInboundBytes: 1024, mediaCapabilities: [] };
+    const imAdapters = [{ ...base, id: 'support', serviceDesk }, { ...base, id: 'legacy' }];
+    await writeFile(join(source, 'kimi.plugin.json'), JSON.stringify({ name: 'fixture-desk', version: '1.0.0', 'x-kiki': { engines: { kiki: '*' }, entry: './entry.mjs', imAdapters } }));
+    await writeFile(join(source, 'entry.mjs'), `export function register(api) { for (const definition of ${JSON.stringify(imAdapters)}) api.registerImAdapter(definition, { async start() { return { accountId: definition.id }; }, async stop() {} }); }`);
+    const homeDir = join(root, 'home');
+    const { app } = bootstrap({ homeDir, cwd: root, osHomeDir: root, modelAccountHomeDir: homeDir, env: {}, clientIdentity: TEST_HOST_IDENTITY }, logSeed(resolveLoggingConfig({ homeDir, env: {} })));
+    try {
+      const plugins = app.accessor.get(IPluginService);
+      const hosts = app.accessor.get(IPluginHostService);
+      await hosts.ready;
+      const registry = new PluginImAdapterBridge([]);
+      await registry.attach(hosts, async () => undefined);
+      const plan = await plugins.previewPlugin({ source });
+      await plugins.installPlugin({ source, fingerprint: plan.fingerprint, consent: true });
+      const support = registry.factories.find((factory) => factory.providerKind === 'plugin:fixture-desk/support');
+      const legacy = registry.factories.find((factory) => factory.providerKind === 'plugin:fixture-desk/legacy');
+      expect(support).toHaveProperty('serviceDesk', serviceDesk);
+      expect(legacy).toBeDefined();
+      expect(legacy).not.toHaveProperty('serviceDesk');
+    } finally {
+      await app.dispose();
+    }
+  });
+
   it('retains account-bound receive diagnostics through snapshots and clears only the recovered source/code', async () => {
     const plugin = await fixture('fixture-diagnostic');
     const other = await fixture('fixture-diagnostic-other');

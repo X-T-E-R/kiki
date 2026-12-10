@@ -743,6 +743,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
   };
 
   const app = Fastify({
+    routerOptions: { maxParamLength: 256 },
     loggerInstance: logger,
     disableRequestLogging: true,
     genReqId: (req) => resolveRequestId(req.headers),

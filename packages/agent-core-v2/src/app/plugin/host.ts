@@ -20,7 +20,7 @@ import { AsyncEventQueue } from '#/_base/asyncEventQueue';
 import { parsePluginImEvent, pluginImDeliverySchema, pluginImIdentitySchema, type PluginImConnection } from './imAdapter';
 import { toolContributionSchema, type PluginTool } from './contributions';
 import type { ExecutableToolResult, ToolUpdate } from '#/tool/toolContract';
-import type { ISessionMediaStore } from '#/agent/media/sessionMediaStore';
+import type { PluginExecutionScope } from './pluginHostService';
 import { PluginToolOutput } from './toolOutput';
 import { MAX_UPLOAD_CHUNK_BYTES, PanelStream, type PluginPanelStream } from './panelStream';
 import type { IsolatedPluginInvocation, IsolatedPluginResult } from '#/app/cordisRuntime/cordisRuntime';
@@ -826,7 +826,7 @@ export class PluginHost {
   get isWarming(): boolean { return !this.stopped && (this.activating || (this.ready !== undefined && !this.started)); }
   get hasActiveLeases(): boolean { return this.harnessAccountLeases.size > 0 || this.imListeners.size > 0; }
 
-  async execute(name: string, args: unknown, signal: AbortSignal, onProgress?: (update: ToolUpdate) => void, settings: Record<string, unknown> = {}, scope: { readonly workspaceRoot?: string; readonly approvedPaths?: readonly string[]; readonly imageIn?: boolean; readonly workspaceId?: string; readonly media?: PluginMediaApi; readonly messages?: PluginMessagesApi; readonly models?: import('@kiki/protocol').PluginModelsApi; readonly attachmentStore?: ISessionMediaStore } = {}): Promise<ExecutableToolResult> {
+  async execute(name: string, args: unknown, signal: AbortSignal, onProgress?: (update: ToolUpdate) => void, settings: Record<string, unknown> = {}, scope: PluginExecutionScope = {}): Promise<ExecutableToolResult> {
     if (this.stopped) throw new Error(`Plugin ${this.id} has been unloaded`);
     signal.throwIfAborted();
     await this.start();
@@ -862,7 +862,7 @@ export class PluginHost {
         signal,
         output,
       });
-      this.send({ id: requestId, method: 'execute', params: { name, args, settings, workspaceRoot: scope.workspaceRoot, approvedPaths: scope.approvedPaths, imageIn: scope.imageIn, workspaceId: scope.workspaceId, kikiHome: this.kikiHome } });
+      this.send({ id: requestId, method: 'execute', params: { name, args, settings, workspaceRoot: scope.workspaceRoot, approvedPaths: scope.approvedPaths, imageIn: scope.imageIn, workspaceId: scope.workspaceId, chatId: scope.chatId, kikiHome: this.kikiHome } });
     });
   }
 

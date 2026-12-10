@@ -18,8 +18,10 @@ const snapshot = { policy: { allowed: true, default_enabled: true }, instances: 
 
 it('keeps the id in front of the action colon', async () => {
   const seen: string[] = [];
+  const legacy = { id: 'inst', provider_kind: 'telegram', listening: false, configured: true, adapter: 'stopped' };
+  const instances = [legacy, { ...legacy, id: 'plugin:desk/support', provider_kind: 'plugin:desk/support', service_desk: { replies: 'off' }, service_desk_source: 'adapter' }];
   const bridge = {
-    snapshot: async () => snapshot,
+    snapshot: async () => ({ ...snapshot, instances }),
     check: async (id: string) => { seen.push(`check:${id}`); return { ok: true, account_id: '7' }; },
     setListening: async (id: string, listening: boolean) => { seen.push(`listen:${id}:${String(listening)}`); return snapshot; },
     confirm: async (id: string) => { seen.push(`confirm:${id}`); return snapshot; },
@@ -30,6 +32,7 @@ it('keeps the id in front of the action colon', async () => {
   } as unknown as ImSessionBridge;
   const app = Fastify();
   registerImSessionRoutes(app, bridge);
+  expect((await app.inject({ method: 'GET', url: '/im/sessions' })).json().data.instances).toStrictEqual(instances);
   expect((await app.inject({ method: 'POST', url: '/im/sessions/instances/inst/check', payload: {} })).json().code).toBe(0);
   expect((await app.inject({ method: 'POST', url: '/im/sessions/instances/inst/listen', payload: { listening: true } })).json().code).toBe(0);
   expect((await app.inject({ method: 'DELETE', url: '/im/sessions/instances/inst' })).json().code).toBe(0);

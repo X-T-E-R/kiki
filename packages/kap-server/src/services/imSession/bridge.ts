@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
+import { z } from 'zod';
 import { Error2, ErrorCodes } from '@kiki/agent-core-v2';
+import { imSessionAdmitted } from '@nb-corp/im-bridge-core/imSession';
 import { ImIdentityAlreadyBoundError, ImSessionBridge as CoreImSessionBridge } from '@nb-corp/im-bridge-core/bridge';
 import { MessageRoutingError } from '@nb-corp/im-bridge-core/userMessageRouting';
 
@@ -9,16 +11,21 @@ import type { ImSessionBridgeOptions } from './ports';
 
 export { ImIdentityAlreadyBoundError };
 
-interface StoredBindingSummary {
-  readonly id: string;
-  readonly providerInstanceId: string;
-  readonly providerKind: string;
-  readonly identity: {
-    readonly chatId: string;
-    readonly senderId: string;
-    readonly topicId: string;
-  };
-}
+const storedInstanceAccountSchema = z.object({ id: z.string(), accountId: z.string().optional() });
+const storedBindingSchema = z.object({
+  id: z.string(),
+  providerInstanceId: z.string(),
+  providerKind: z.string(),
+  identity: z.object({ chatId: z.string(), senderId: z.string(), topicId: z.string() }),
+  accountId: z.string().optional(),
+  sessionId: z.string().optional(),
+  enabled: z.boolean().optional(),
+  pendingReanchor: z.boolean().optional(),
+  sessionEnabled: z.boolean().optional(),
+  inputEnabled: z.boolean().optional(),
+  outputEnabled: z.boolean().optional(),
+});
+type StoredBindingSummary = z.infer<typeof storedBindingSchema>;
 
 interface StoredPartialChannel {
   status?: unknown;
@@ -93,43 +100,22 @@ function classifyPartialDetail(
 }
 
 function syncBindingsFromState(parsed: Record<string, unknown>, bindingsByChannelId: Map<string, StoredBindingSummary>): void {
-  const rawBindings = parsed['bindings'];
-  if (!Array.isArray(rawBindings)) return;
   bindingsByChannelId.clear();
+  const rawBindings = parsed['bindings'];
+  if (!Array.isArray(rawBindings) || rawBindings.length === 0) return;
+  const accounts = new Map<string, string | undefined>();
+  const instances = parsed['instances'];
+  for (const instance of Array.isArray(instances) ? instances : []) {
+    const row = storedInstanceAccountSchema.safeParse(instance);
+    if (row.success) accounts.set(row.data.id, row.data.accountId);
+  }
   for (const item of rawBindings) {
-    if (item === null || typeof item !== 'object') continue;
-    const entry = item as Record<string, unknown>;
-    const id = entry['id'];
-    const providerInstanceId = entry['providerInstanceId'];
-    const providerKind = entry['providerKind'];
-    const identity = entry['identity'];
-    if (
-      typeof id !== 'string' ||
-      typeof providerInstanceId !== 'string' ||
-      typeof providerKind !== 'string' ||
-      identity === null ||
-      typeof identity !== 'object'
-    ) {
-      continue;
-    }
-    const idObj = identity as Record<string, unknown>;
-    if (
-      typeof idObj['chatId'] !== 'string' ||
-      typeof idObj['senderId'] !== 'string' ||
-      typeof idObj['topicId'] !== 'string'
-    ) {
-      continue;
-    }
-    bindingsByChannelId.set(`im:${id}`, {
-      id,
-      providerInstanceId,
-      providerKind,
-      identity: {
-        chatId: idObj['chatId'],
-        senderId: idObj['senderId'],
-        topicId: idObj['topicId'],
-      },
-    });
+    const row = storedBindingSchema.safeParse(item);
+    if (!row.success) continue;
+    const binding = row.data;
+    const account = accounts.get(binding.providerInstanceId);
+    if (!accounts.has(binding.providerInstanceId) || (account !== undefined && account !== binding.accountId)) binding.sessionId = undefined;
+    bindingsByChannelId.set(`im:${binding.id}`, binding);
   }
 }
 
@@ -221,6 +207,7 @@ export class ImSessionBridge extends CoreImSessionBridge {
   private readonly readCredential: (instanceId: string) => string | undefined;
   private readonly removeCredential: ((instanceId: string) => Promise<void>) | undefined;
   private readonly ensureBindingsSynced: () => void;
+  private readonly adapterFactories: readonly ImAdapterFactory[];
 
   constructor(options: ImSessionBridgeOptions) {
     const sendTextContext = new AsyncLocalStorage<TextSendOutcomes>();
@@ -230,12 +217,9 @@ export class ImSessionBridge extends CoreImSessionBridge {
     let bindingsSyncedRaw: string | undefined;
     const ensureBindingsSynced = (): void => {
       if (latestRawState === undefined || bindingsSyncedRaw === latestRawState) return;
-      try {
-        const parsed = JSON.parse(latestRawState) as unknown;
-        if (parsed !== null && typeof parsed === 'object') {
-          syncBindingsFromState(parsed as Record<string, unknown>, bindingsByChannelId);
-        }
-      } catch {}
+      const parsed: unknown = JSON.parse(latestRawState);
+      if (parsed !== null && typeof parsed === 'object') syncBindingsFromState(parsed as Record<string, unknown>, bindingsByChannelId);
+      else bindingsByChannelId.clear();
       bindingsSyncedRaw = latestRawState;
     };
     const readCredential = (instanceId: string): string | undefined => {
@@ -359,6 +343,23 @@ export class ImSessionBridge extends CoreImSessionBridge {
     this.readCredential = readCredential;
     this.removeCredential = options.ports.credentials.remove?.bind(options.ports.credentials);
     this.ensureBindingsSynced = ensureBindingsSynced;
+    this.adapterFactories = options.factories;
+  }
+
+  boundChatId(sessionId: string): string | undefined {
+    const policy = this.policy();
+    if (!policy.allowed) return undefined;
+    this.ensureBindingsSynced();
+    let chatId: string | undefined;
+    for (const binding of this.bindingsByChannelId.values()) {
+      if (binding.sessionId !== sessionId || !binding.enabled || binding.pendingReanchor) continue;
+      if (!imSessionAdmitted({ allowed: policy.allowed, defaultEnabled: policy.default_enabled, sessionEnabled: binding.sessionEnabled })) continue;
+      const factory = this.adapterFactories.find((item) => item.providerKind === binding.providerKind);
+      if (factory === undefined || ((factory.inbound === false || binding.inputEnabled === false) && (factory.outbound === false || binding.outputEnabled === false))) continue;
+      if (chatId !== undefined) return undefined;
+      chatId = binding.identity.chatId;
+    }
+    return chatId;
   }
 
   override async removeInstance(instanceId: string): Promise<Awaited<ReturnType<CoreImSessionBridge['removeInstance']>>> {

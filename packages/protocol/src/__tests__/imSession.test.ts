@@ -33,6 +33,17 @@ describe('imInstanceViewSchema connection', () => {
   });
 });
 
+describe('IM service desk snapshot reader', () => {
+  it('preserves account policies without adding keys to legacy instances', () => {
+    const desk = { auto_bind: { workspace: '/srv/support', binding_scope: 'chat', group_policy: { wake: 'mention_or_reply' } }, commands: 'off', replies: 'off', mobile_interactions: false };
+    const instances = [view, { ...view, service_desk: desk, service_desk_source: 'adapter' }, { ...view, service_desk: {}, service_desk_source: 'instance' }];
+    const snapshot = { policy: { allowed: true, default_enabled: true }, instances, discoveries: [], bindings: [], strangers: [], voice_fallbacks: 0 };
+    expect(imSessionSnapshotSchema.parse(snapshot)).toStrictEqual(snapshot);
+    expect(imInstanceViewSchema.safeParse({ ...view, service_desk: { auto_bind: { private: true } } }).success).toBe(false);
+    expect(imInstanceViewSchema.safeParse({ ...view, service_desk_source: 'plugin' }).success).toBe(false);
+  });
+});
+
 describe('IM connection metadata', () => {
   it('accepts finite diagnostic codes and rejects private data and invalid counters', () => {
     const connection_detail = { code: 'api_error', http_status: 200, ret: -2, errcode: 9, failure_count: 3, retry_in_ms: 4000 };

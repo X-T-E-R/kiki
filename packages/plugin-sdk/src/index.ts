@@ -64,6 +64,8 @@ export interface PluginExecutionContext {
   readonly settings: Readonly<Record<string, unknown>>;
   readonly workspaceRoot?: string;
   readonly workspaceId?: string;
+  /** Host-bound IM chat; absent without a unique active binding. Chat-scoped tools must not treat absence as unrestricted access. */
+  readonly chatId?: string;
   /** Kiki data home supplied by hosts supporting plugin protocol 0.4.1 or later. */
   readonly kikiHome?: string;
   readonly approvedPaths: readonly string[];

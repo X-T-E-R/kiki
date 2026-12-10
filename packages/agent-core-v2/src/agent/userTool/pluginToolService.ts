@@ -14,7 +14,8 @@ import {
   type PluginMessageSendInput,
   type PluginMessageSendReceipt,
 } from '@kiki/protocol';
-import { createDecorator } from '#/_base/di/instantiation';
+import { createDecorator, ref, type LiveRef } from '#/_base/di/instantiation';
+import { IUserMessageRouter } from '#/app/bot/userMessageRouting';
 import { IAgentPluginMediaService, mediaInputRefs } from '#/agent/pluginMedia/pluginMedia';
 import { IAgentPluginModels } from '#/agent/pluginModels/pluginModels';
 import { dispose, type IDisposable } from '#/_base/di/lifecycle';
@@ -73,6 +74,7 @@ export class AgentPluginToolService extends Service implements IAgentPluginToolS
     @IAgentToolExecutorService private readonly toolExecutor?: IAgentToolExecutorService,
     @IAtomicTomlDocumentStore private readonly messageDocuments?: IAtomicTomlDocumentStore,
     @IAgentPluginModels private readonly models?: IAgentPluginModels,
+    @ref(IUserMessageRouter) private readonly userRouter?: LiveRef<IUserMessageRouter>,
   ) {
     super();
     this._register(this.plugins.onDidReload((event) => {
@@ -392,6 +394,7 @@ export class AgentPluginToolService extends Service implements IAgentPluginToolS
             approvedPaths,
             imageIn: this.profile.getModelCapabilities().image_in,
             workspaceId: this.session?.workspaceId,
+            chatId: this.session === undefined ? undefined : this.userRouter?.current?.boundChatId?.(this.session.sessionId),
             media: this.media?.api(context.toolCallId, admittedRequest, context.steerSignal, context.signal, context.foregroundStartedAt),
             attachmentStore: this.attachmentStore,
             messages: this.messagesApi(pluginId, context),

@@ -39,6 +39,7 @@ export class PluginImAdapterBridge implements PluginImAdapterSink {
   private factory(entry: PluginImAdapterRegistration): ImAdapterFactory {
     return { providerKind: entry.providerKind, inbound: entry.definition.inbound, outbound: entry.definition.outbound,
       minSendIntervalMs: entry.definition.minSendIntervalMs,
+      ...(entry.definition.serviceDesk === undefined ? {} : { serviceDesk: entry.definition.serviceDesk }),
       mediaCapabilities: () => entry.definition.mediaCapabilities,
       create: () => createAdapter(entry),
     };

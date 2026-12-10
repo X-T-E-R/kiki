@@ -434,7 +434,8 @@ describe('SendMessage completion guidance', () => {
     expect(send.mock.calls[0]?.[0].attachments).toEqual([expect.objectContaining({ kind: 'audio', mimeType: 'audio/mpeg' })]);
     expect(send.mock.calls[1]?.[0].replyTo).toBe('message-1');
     expect(result.note).toContain('Do not resend automatically');
-    expect(result.note).toContain(MESSAGE_DELIVERY_SENT_GUIDANCE);
+    expect(result.note).toContain('read each failed or partial channel');
+    expect(result.note).not.toContain(MESSAGE_DELIVERY_SENT_GUIDANCE);
   });
 
   it('stops unlaunched batch items on cancellation without resending the delivered first item', async () => {
@@ -512,7 +513,7 @@ describe('SendMessage completion guidance', () => {
     await ctx.expectResumeMatches();
   });
 
-  it('ends a final SendMessage batch under implicit bound-output fan-out when each item reaches at least one channel without triggering StopFailure', async () => {
+  it('keeps a final SendMessage batch under implicit bound-output fan-out open when a bound channel failed, so the next step sees the failure details without triggering StopFailure', async () => {
     const stopFailureHook: HookDef = {
       event: 'StopFailure',
       command: nodeCommand('process.stdout.write(JSON.stringify({ hookSpecificOutput: { recovery: { action: "continue", userMessage: "继续" } } }));'),
@@ -575,13 +576,13 @@ describe('SendMessage completion guidance', () => {
           ],
         }),
       });
-      ctx.mockNextProviderResponse({
-        parts: [],
-        error: markProviderEventError(new ChatProviderError('Upstream closed without a terminal event'), 'antigravity_missing_terminal'),
-      });
+      ctx.mockNextResponse({ type: 'text', text: 'Feishu is offline and the legacy channel cannot play voice; the other channels have both items.' });
       const result = await ctx.get(IAgentPromptService).submitAndWait({ input: [{ type: 'text', text: 'Send the final batch.' }] });
       expect(result.state).toBe('completed');
-      expect(ctx.llmCalls).toHaveLength(1);
+      expect(ctx.llmCalls).toHaveLength(2);
+      expect(historyText(1)).toContain('offline_peer');
+      expect(historyText(1)).toContain('read each failed or partial channel');
+      expect(historyText(1)).not.toContain(MESSAGE_DELIVERY_SENT_GUIDANCE);
       expect(trigger.mock.calls.filter(([event]) => event === 'StopFailure')).toHaveLength(0);
       expect(ctx.contextData().history.filter((msg) => msg.origin?.kind === 'system_trigger')).toEqual([]);
       const toolResultMsg = ctx.contextData().history.find((msg) => msg.role === 'tool' && msg.toolCallId === 'send-fanout-batch');
@@ -653,9 +654,9 @@ describe('SendMessage completion guidance', () => {
         enabled: true,
         capabilities: [{ kind: 'file' }],
         send: async ({ toolCallId }) => ({
-          status: idx < 10 ? 'delivered' : 'failed',
-          messageIds: idx < 10 ? [`msg-${toolCallId}-ch-${idx}-${'x'.repeat(80)}`] : undefined,
-          detail: idx < 10 ? `delivered-receipt-${'d'.repeat(80)}` : `offline-peer-${'f'.repeat(80)}`,
+          status: 'delivered',
+          messageIds: [`msg-${toolCallId}-ch-${idx}-${'x'.repeat(80)}`],
+          detail: `delivered-receipt-${'d'.repeat(80)}`,
         }),
       })),
     ];
@@ -726,42 +727,92 @@ describe('SendMessage completion guidance', () => {
     expect(historyText(1)).toContain('Do not resend automatically');
   });
 
-  it('completes end_turn under implicit fan-out when at least one channel is delivered despite a secondary unknown channel, while keeping continuation when no channel delivered or explicit targets are not all delivered', async () => {
-    let mode: 'implicit-delivered-and-unknown' | 'implicit-only-unknown' | 'explicit-partial' | 'explicit-unknown' = 'implicit-delivered-and-unknown';
+  it('completes end_turn under implicit fan-out only when no bound channel besides internal is failed, unknown, or partial beyond unsupported media, and keeps continuation when no channel delivered or explicit targets are not all delivered', async () => {
+    const receipts = {
+      'implicit-all-delivered': [
+        { channelId: 'internal', status: 'delivered' },
+        { channelId: 'im:feishu', status: 'delivered', messageIds: ['fs-1'] },
+      ],
+      'implicit-delivered-and-unknown': [
+        { channelId: 'internal', status: 'delivered' },
+        { channelId: 'im:feishu', status: 'delivered', messageIds: ['fs-1'] },
+        { channelId: 'im:timeout', status: 'unknown', detail: 'transport_timeout' },
+      ],
+      'implicit-delivered-and-failed': [
+        { channelId: 'internal', status: 'delivered' },
+        { channelId: 'im:desk', status: 'failed', detail: 'blocked by the outbound check' },
+      ],
+      'implicit-capability-partial': [
+        { channelId: 'internal', status: 'delivered' },
+        { channelId: 'im:wx', status: 'partial', unsupported: ['voice'] },
+      ],
+      'implicit-refused-partial': [
+        { channelId: 'internal', status: 'delivered' },
+        { channelId: 'im:fs', status: 'partial', unsupported: ['voice'], detail: 'voice_rejected' },
+      ],
+      'implicit-unexplained-partial': [
+        { channelId: 'internal', status: 'delivered' },
+        { channelId: 'im:tg', status: 'partial', messageIds: ['tg-1'] },
+      ],
+      'implicit-internal-partial': [
+        { channelId: 'internal', status: 'partial', unsupported: ['voice'] },
+        { channelId: 'im:feishu', status: 'delivered', messageIds: ['fs-1'] },
+      ],
+      'implicit-only-unknown': [
+        { channelId: 'im:timeout', status: 'unknown', detail: 'transport_timeout' },
+      ],
+      'explicit-partial': [
+        { channelId: 'internal', status: 'delivered' },
+        { channelId: 'im:wx', status: 'partial', unsupported: ['voice'] },
+      ],
+      'explicit-unknown': [
+        { channelId: 'internal', status: 'delivered' },
+        { channelId: 'im:timeout', status: 'unknown', detail: 'transport_timeout' },
+      ],
+    } satisfies Record<string, NonNullable<SendMessageReceipt['channels']>>;
+    let mode: keyof typeof receipts = 'implicit-all-delivered';
     const send = vi.fn(async (input: Parameters<IUserMessageRouter['sendMessage']>[0]): Promise<SendMessageReceipt> => ({
       messageId: `send:${input.toolCallId}`,
       deliveredTo: ['user'],
       delivery: 'delivered',
-      channels: mode === 'implicit-delivered-and-unknown'
-        ? [
-            { channelId: 'internal', status: 'delivered' },
-            { channelId: 'im:feishu', status: 'delivered', messageIds: ['fs-1'] },
-            { channelId: 'im:timeout', status: 'unknown', detail: 'transport_timeout' },
-          ]
-        : mode === 'implicit-only-unknown'
-          ? [
-              { channelId: 'im:timeout', status: 'unknown', detail: 'transport_timeout' },
-            ]
-          : mode === 'explicit-partial'
-            ? [
-                { channelId: 'internal', status: 'delivered' },
-                { channelId: 'im:wx', status: 'partial', unsupported: ['voice'] },
-              ]
-            : [
-                { channelId: 'internal', status: 'delivered' },
-                { channelId: 'im:timeout', status: 'unknown', detail: 'transport_timeout' },
-              ],
+      channels: receipts[mode],
     }));
     await messageAgent(appServices((reg) => reg.definePartialInstance(IUserMessageRouter, { sendMessage: send })));
 
-    expect((await execute({ text: 'Implicit fan-out with secondary unknown.', end_turn: true })).stopTurn).toBe(true);
+    const delivered = await execute({ text: 'Implicit fan-out delivered everywhere.', end_turn: true });
+    expect(delivered.stopTurn).toBe(true);
+    expect(delivered.note).toContain(MESSAGE_DELIVERY_SENT_GUIDANCE);
+    mode = 'implicit-internal-partial';
+    expect((await execute({ text: 'Internal view without voice.', end_turn: true })).stopTurn).toBe(true);
+    mode = 'implicit-capability-partial';
+    const capabilityGap = await execute({ text: 'Bound channel without voice.', end_turn: true });
+    expect(capabilityGap.stopTurn).toBe(true);
+    expect(capabilityGap.note).toContain(MESSAGE_DELIVERY_SENT_GUIDANCE);
+    expect(capabilityGap.note).not.toContain('read each failed or partial channel');
+
+    mode = 'implicit-delivered-and-unknown';
+    expect((await execute({ text: 'Implicit fan-out with secondary unknown.', end_turn: true })).stopTurn).toBeUndefined();
     ctx.mockNextResponse({ type: 'function', id: 'send-implicit-delivered-unknown', name: 'SendMessage', arguments: '{"text":"Implicit fan-out with secondary unknown.","end_turn":true}' });
     ctx.mockNextProviderResponse({
       parts: [],
       error: markProviderEventError(new ChatProviderError('Upstream completed without a usable answer.'), 'antigravity_empty_response'),
     });
     expect((await ctx.get(IAgentPromptService).submitAndWait({ input: [{ type: 'text', text: 'Reply.' }] })).state).toBe('completed');
-    expect(ctx.llmCalls).toHaveLength(1);
+    expect(ctx.llmCalls).toHaveLength(2);
+    expect(historyText(1)).toContain('transport_timeout');
+    expect(historyText(1)).toContain('Do not resend automatically');
+    expect(historyText(1)).not.toContain(MESSAGE_DELIVERY_SENT_GUIDANCE);
+
+    for (const short of ['implicit-delivered-and-failed', 'implicit-refused-partial', 'implicit-unexplained-partial'] as const) {
+      mode = short;
+      const result = await execute({ text: 'Implicit fan-out with a bound channel short.', end_turn: true });
+      expect(result.userDeliveryConfirmed).toBe(true);
+      expect(result.stopTurn).toBeUndefined();
+      expect(result.note).toContain('read each failed or partial channel');
+      expect(result.note).not.toContain(MESSAGE_DELIVERY_SENT_GUIDANCE);
+    }
+    mode = 'implicit-delivered-and-failed';
+    expect((await execute({ messages: [{ text: 'First.' }, { text: 'Last.' }], end_turn: true })).stopTurn).toBeUndefined();
 
     mode = 'implicit-only-unknown';
     expect((await execute({ text: 'Uncertain implicit fan-out.', end_turn: true })).stopTurn).toBeUndefined();
@@ -771,6 +822,32 @@ describe('SendMessage completion guidance', () => {
 
     mode = 'explicit-unknown';
     expect((await execute({ text: 'Explicit channels with unknown.', channels: ['internal', 'im:timeout'], end_turn: true })).stopTurn).toBeUndefined();
+  });
+
+  it('keeps end_turn open and points the model at failed channel details even when the internal view delivered', async () => {
+    let blocked = true;
+    const send = vi.fn(async (input: Parameters<IUserMessageRouter['sendMessage']>[0]): Promise<SendMessageReceipt> => ({
+      messageId: `send:${input.toolCallId}`, deliveredTo: ['user'], delivery: 'delivered',
+      channels: input.channel === 'im:binding'
+        ? [{ channelId: 'im:binding', status: blocked ? 'failed' : 'delivered', detail: blocked ? 'blocked by the outbound check' : undefined }]
+        : [{ channelId: 'internal', status: 'delivered' }, { channelId: 'im:binding', status: 'failed', detail: 'blocked by the outbound check' }],
+    }));
+    await messageAgent(appServices((reg) => { reg.definePartialInstance(IUserMessageRouter, { sendMessage: send }); }));
+    const result = await execute({ text: 'Customer reply.', end_turn: true });
+    expect(JSON.parse(result.output as string)).toMatchObject({ channels: [{ channel_id: 'internal', status: 'delivered' }, { channel_id: 'im:binding', status: 'failed', detail: 'blocked by the outbound check' }] });
+    expect(result.userDeliveryConfirmed).toBe(true);
+    expect(result.stopTurn).toBeUndefined();
+    expect(result.note).toContain('read each failed or partial channel');
+    expect(result.note).not.toContain(MESSAGE_DELIVERY_SENT_GUIDANCE);
+
+    ctx.mockNextResponse({ type: 'function', id: 'send-blocked', name: 'SendMessage', arguments: '{"text":"Customer reply.","end_turn":true}' });
+    ctx.mockNextResponse({ type: 'function', id: 'send-rewritten', name: 'SendMessage', arguments: '{"text":"Rewritten customer reply.","channel":"im:binding","end_turn":true}' });
+    ctx.mockNextResponse({ type: 'text', text: 'Unexpected continuation' });
+    blocked = false;
+    expect((await ctx.get(IAgentPromptService).submitAndWait({ input: [{ type: 'text', text: 'Answer the customer.' }] })).state).toBe('completed');
+    expect(ctx.llmCalls).toHaveLength(2);
+    expect(historyText(1)).toContain('blocked by the outbound check');
+    expect(sendCalls()).toEqual(['send-blocked', 'send-rewritten']);
   });
 
   it('skips tool continuation when SendMessage(end_turn=true) is paired with a successful TodoList update, but continues if TodoList errors', async () => {
@@ -2802,7 +2879,8 @@ describe('SendMessage native TTS synthesis and voice routing', () => {
           { channel_id: fsChannelId, status: 'partial', message_ids: ['m1'], unsupported: ['voice'], detail: 'voice_rejected' },
         ],
       });
-      expect(res.stopTurn).toBe(true);
+      expect(res.userDeliveryConfirmed).toBe(true);
+      expect(res.stopTurn).toBeUndefined();
     } finally {
       await bridge.close();
     }

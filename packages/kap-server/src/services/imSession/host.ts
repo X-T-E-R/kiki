@@ -147,6 +147,7 @@ export async function createImSessionHost(input: {
       _serviceBrand: undefined,
       sendMessage: (message) => bridge.sendUserMessage(message),
       listChannels: (sessionId) => bridge.channelViews(sessionId),
+      boundChatId: (sessionId) => bridge.boundChatId(sessionId),
       allowChannelBorrowing: async () => (await bridge.snapshot()).policy.allow_channel_borrowing ?? false,
     });
     input.core.instantiation.provide(IImMessageHistoryReader, {

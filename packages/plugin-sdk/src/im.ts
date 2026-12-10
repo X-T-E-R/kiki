@@ -10,6 +10,27 @@ export const pluginImMediaCapabilitySchema = z.object({
   rendering: z.string().min(1).max(128).optional(),
 }).strict();
 
+/** Default service desk policy declared by an IM adapter. */
+export const pluginImServiceDeskSchema = z.object({
+  autoBind: z.object({
+    personaId: z.string().min(1).max(256).optional(),
+    workspace: z.string().min(1).max(4096).optional(),
+    private: z.boolean().optional(),
+    bindingScope: z.enum(['sender', 'topic', 'chat']).optional(),
+    groupPolicy: z.object({
+      wake: z.enum(['always', 'mention', 'mention_or_reply', 'senders', 'manual']),
+      prefixes: z.array(z.string().min(1).max(128)).max(16).optional(),
+      senders: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
+    }).strict().optional(),
+  }).strict().refine((template) => template.personaId !== undefined || template.workspace !== undefined, {
+    message: 'Service desk auto-binding needs a personaId or workspace',
+    path: ['personaId'],
+  }).optional(),
+  commands: z.enum(['on', 'off']).optional(),
+  replies: z.enum(['on', 'off']).optional(),
+  mobileInteractions: z.boolean().optional(),
+}).strict();
+
 export const pluginImAdapterDefinitionSchema = z.object({
   schemaVersion: z.literal(1),
   id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/),
@@ -26,12 +47,14 @@ export const pluginImAdapterDefinitionSchema = z.object({
   supportsReply: z.boolean().optional(),
   supportsHistory: z.boolean().optional(),
   mediaCapabilities: z.array(pluginImMediaCapabilitySchema).max(100),
+  serviceDesk: pluginImServiceDeskSchema.optional(),
 }).strict().refine((value) => value.inbound || value.outbound, { message: 'An IM adapter needs an input or output direction' })
   .refine((value) => !value.inbound || value.listenerRealm !== undefined, { message: 'Inbound IM adapters must declare the real protocol/message-source listenerRealm', path: ['listenerRealm'] });
 
 /** One configured platform account, owned by this plugin. Host owns all bindings and sessions. */
 export type PluginImAdapterDefinition = z.infer<typeof pluginImAdapterDefinitionSchema>;
 export type PluginImMediaCapability = z.infer<typeof pluginImMediaCapabilitySchema>;
+export type PluginImServiceDesk = z.infer<typeof pluginImServiceDeskSchema>;
 
 export interface PluginImIdentity {
   readonly chatId: string;

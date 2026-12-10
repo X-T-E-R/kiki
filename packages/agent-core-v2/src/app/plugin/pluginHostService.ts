@@ -90,6 +90,7 @@ export interface PluginMediaCallContext {
 }
 
 export interface PluginExecutionScope {
+  readonly chatId?: string;
   readonly workspaceRoot?: string;
   readonly approvedPaths?: readonly string[];
   readonly imageIn?: boolean;
