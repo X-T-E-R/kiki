@@ -901,11 +901,6 @@ function PrimaryNav({
         <div data-sidebar-secondary-nav className="space-y-px pt-1">
           {sectionCollapsed ? (
             <>
-              {/* The page you are on stays visible even while folded, so the
-                * nav never hides where the reader is. */}
-              {secondaryItems.some(isItemActive) ? (
-                <ul className="space-y-px">{secondaryItems.filter(isItemActive).map(renderNavItem)}</ul>
-              ) : null}
               <button
                 type="button"
                 data-sidebar-secondary-toggle="expand"
@@ -927,6 +922,14 @@ function PrimaryNav({
                   </span>
                 ) : null}
               </button>
+              {/* The page you are on stays visible even while folded, so the
+                * nav never hides where the reader is. It follows the group
+                * header: a folded child must not sit above its own group. */}
+              {secondaryItems.some(isItemActive) ? (
+                <ul data-sidebar-secondary-active className="space-y-px pl-3">
+                  {secondaryItems.filter(isItemActive).map(renderNavItem)}
+                </ul>
+              ) : null}
             </>
           ) : (
             <>
