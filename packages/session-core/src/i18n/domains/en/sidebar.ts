@@ -175,6 +175,7 @@ export const sidebarEn = {
   'sidebar.inbox.state.running': 'Running',
   'sidebar.inbox.undo': 'Undo',
   'sidebar.inbox.wakeNow': 'Wake now',
+  'sidebar.inbox.resize': 'Resize inbox list',
   'sidebar.inbox.working': 'Working',
   'sidebar.indexBuilding': 'Indexing sessions ({indexed}/{total})…',
   'sidebar.indexIncomplete': 'Search limit reached.',
