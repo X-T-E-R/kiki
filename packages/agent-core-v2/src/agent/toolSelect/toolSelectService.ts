@@ -43,7 +43,11 @@ import {
   type LoadToolsResult,
   type ShapedToolEntry,
   type ShapedToolHistory,
+  type ToolNamespaceBrowse,
+  type ToolNamespaceSummary,
+  type ToolSearchMatch,
 } from './toolSelect';
+import { buildToolSearchDocument, rankToolSearch } from './toolSearch';
 
 export const toolSelectPendingLoadedKey = defineState<Set<string>>(
   'toolSelect.pendingLoaded',
@@ -238,7 +242,7 @@ export class AgentToolSelectService extends Service implements IAgentToolSelectS
     }
     return (
       `Tool "${name}" cannot be run through ${CALL_TOOL_NAME}: it is not among the tools that can be loaded now. ` +
-      `Fold the <tools_added> and <tools_removed> announcements to find a current name, then load it with ${SELECT_TOOLS_TOOL_NAME}.`
+      `Search for a current name with ${SELECT_TOOLS_TOOL_NAME}({ query: "keywords" }) or fold the loadable-tools announcements in order, then load it with ${SELECT_TOOLS_TOOL_NAME}.`
     );
   }
 
@@ -333,6 +337,58 @@ export class AgentToolSelectService extends Service implements IAgentToolSelectS
       return undefined;
     }
     return renderNamespacedToolsAnnouncement(trimmed);
+  }
+
+  searchLoadableTools(query: string, namespace?: string): readonly ToolSearchMatch[] {
+    const loadable = this.loadableToolsFrom(this.toolRegistry.list());
+    const scoped = namespace === undefined
+      ? loadable
+      : loadable.filter((info) => namespaceOf(info) === namespace);
+    const infoByName = indexToolInfos(scoped);
+    const documents = scoped.map((info) => buildToolSearchDocument({
+      name: info.name,
+      namespace: namespaceOf(info),
+      displayLabel: info.discovery?.displayLabel,
+      subgroup: info.discovery?.subgroup,
+      description: info.description,
+    }));
+    return rankToolSearch(documents, query).map((hit) => ({
+      name: hit.name,
+      description: infoByName.get(hit.name)?.description ?? '',
+      score: hit.score,
+    }));
+  }
+
+  browseToolNamespace(namespace: string, offset: number, limit: number): ToolNamespaceBrowse | undefined {
+    const members = this.loadableToolsFrom(this.toolRegistry.list()).filter((info) => namespaceOf(info) === namespace);
+    if (members.length === 0) return undefined;
+    const start = Math.max(0, offset);
+    const rows = members.slice(start, start + Math.max(1, limit)).map((info) => ({
+      name: info.name,
+      description: info.description,
+    }));
+    return { rows, total: members.length };
+  }
+
+  listToolNamespaces(): readonly ToolNamespaceSummary[] {
+    const loadable = this.loadableToolsFrom(this.toolRegistry.list());
+    const counts = new Map<string, { count: number; displayLabel?: string }>();
+    for (const info of loadable) {
+      const namespace = namespaceOf(info);
+      const entry = counts.get(namespace) ?? { count: 0 };
+      entry.count += 1;
+      if (entry.displayLabel === undefined && info.discovery?.displayLabel !== undefined) {
+        entry.displayLabel = info.discovery.displayLabel;
+      }
+      counts.set(namespace, entry);
+    }
+    return [...counts.entries()]
+      .toSorted((a, b) => compareToolNames(a[0], b[0]))
+      .map(([namespace, entry]) => ({
+        namespace,
+        toolCount: entry.count,
+        displayLabel: entry.displayLabel,
+      }));
   }
 
   private shouldIntercept(name: string): boolean {

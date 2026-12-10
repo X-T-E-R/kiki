@@ -1102,7 +1102,7 @@ describe('AgentToolSelectService.load', () => {
       output: [
         `Loaded: ${MCP_BETA}. Their schemas arrive with your next step; then call each by its name.`,
         `Already available: ${MCP_ALPHA}`,
-        `Unknown tool: ${MCP_GONE}. Pick from the latest announced tools list.`,
+        `Unknown tool: ${MCP_GONE}. Search with SelectTools({ query: "keywords" }) or browse the namespace directory with SelectTools({}).`,
       ].join('\n'),
     });
   });
@@ -1114,7 +1114,7 @@ describe('AgentToolSelectService.load', () => {
     const unknownOnly = selectTools.resolveExecution({ names: [MCP_GONE] });
     if (unknownOnly.isError === true) throw new Error('expected a runnable execution');
     expect(await unknownOnly.execute(ctx)).toEqual({
-      output: `Unknown tool: ${MCP_GONE}. Pick from the latest announced tools list.`,
+      output: `Unknown tool: ${MCP_GONE}. Search with SelectTools({ query: "keywords" }) or browse the namespace directory with SelectTools({}).`,
       isError: true,
     });
   });
@@ -1274,7 +1274,7 @@ describe('AgentToolSelectService executor interception', () => {
     expect(await selected.execute({ turnId: 1, toolCallId: 'select-1', signal: new AbortController().signal })).toEqual({
       output: [
         'Loaded: browser__agent_browser_snapshot. Their schemas arrive with your next step; then run each through CallTool as {"name": "<tool>", "arguments": {...}}.',
-        'Unknown tool: browser__ego_run. Pick from the latest announced tools list.',
+        'Unknown tool: browser__ego_run. Search with SelectTools({ query: "keywords" }) or browse the namespace directory with SelectTools({}).',
       ].join('\n'),
     });
     expect(h.sut.resolveBridgeCall(wrapper)).toMatchObject({ name: 'browser__agent_browser_snapshot', arguments: '{"ready":true}' });

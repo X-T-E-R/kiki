@@ -342,7 +342,7 @@ describe('progressive tool disclosure end-to-end', () => {
     const firstWire = ctx.llmCalls[0]!;
     expect(historyText(firstWire.history)).not.toContain('<tools_added>');
     expect(historyText(ctx.get(IAgentContextMemoryService).get())).toContain(
-      `Unknown tool: ${MCP_ALPHA}. Pick from the latest announced tools list.`,
+      `Unknown tool: ${MCP_ALPHA}. Search with SelectTools({ query: "keywords" }) or browse the namespace directory with SelectTools({}).`,
     );
     expect(historyText(ctx.get(IAgentContextMemoryService).get())).toContain(
       `Tool "${MCP_ALPHA}" cannot be run through CallTool`,

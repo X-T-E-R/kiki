@@ -22,6 +22,28 @@ export interface ShapedToolHistory {
   readonly sourceIndexes?: readonly number[];
 }
 
+export interface ToolSearchMatch {
+  readonly name: string;
+  readonly description: string;
+  readonly score: number;
+}
+
+export interface ToolBrowseRow {
+  readonly name: string;
+  readonly description: string;
+}
+
+export interface ToolNamespaceBrowse {
+  readonly rows: readonly ToolBrowseRow[];
+  readonly total: number;
+}
+
+export interface ToolNamespaceSummary {
+  readonly namespace: string;
+  readonly toolCount: number;
+  readonly displayLabel?: string;
+}
+
 export interface IAgentToolSelectService {
   readonly _serviceBrand: undefined;
 
@@ -52,6 +74,15 @@ export interface IAgentToolSelectService {
   drainPendingToolSchemas(): readonly Tool[] | undefined;
 
   loadableToolsAnnouncement(): string | undefined;
+
+  /** BM25-ranks active loadable tools against a free-text query, optionally scoped to one namespace. */
+  searchLoadableTools(query: string, namespace?: string): readonly ToolSearchMatch[];
+
+  /** Pages one namespace's active loadable tools by UTF-16 name order; undefined when the namespace has none. */
+  browseToolNamespace(namespace: string, offset: number, limit: number): ToolNamespaceBrowse | undefined;
+
+  /** The namespace directory of active loadable tools for browsing and zero-hit recovery hints. */
+  listToolNamespaces(): readonly ToolNamespaceSummary[];
 }
 
 export const IAgentToolSelectService: ServiceIdentifier<IAgentToolSelectService> =

@@ -514,7 +514,9 @@ export function renderToolAnnouncement(entry: string | ToolAnnouncementEntry): s
   return description.length === 0 ? entry.name : `${entry.name} — ${description}`;
 }
 
-function firstDescriptionSentence(description: string): string {
+/** First whitespace-collapsed sentence of a tool description, capped at 100 UTF-16 code units
+ *  with an ellipsis; shared by announcement rows and SelectTools search/browse rows. */
+export function firstDescriptionSentence(description: string): string {
   const normalized = description.trim().replaceAll(/\s+/gu, ' ');
   const sentence = normalized.match(/^.*?[.!?。！？]/u)?.[0]?.trim() ?? normalized;
   if (sentence.length <= 100) return sentence;
