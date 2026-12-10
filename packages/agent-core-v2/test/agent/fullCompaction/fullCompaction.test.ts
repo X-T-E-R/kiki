@@ -4349,13 +4349,17 @@ describe('FullCompaction', () => {
     ctx.context.append({ role: 'user', origin: { kind: 'compaction_summary' }, content: [{ type: 'text', text: earlierHandoff }], toolCalls: [], source: { ref: 'legacy-handoff-ref' } });
     ctx.appendExchange(1, 'old user one', 'old assistant one', 20);
     ctx.appendExchange(2, 'recent user two', 'recent assistant two', 80);
-    ctx.mockNextResponse({ type: 'text', text: `Continue the task.\n\n## Standing directives\nnewer constraint variant\n\n## Standing directives\n${constraintAlpha}\n\n${copiedBlock}` });
+    ctx.mockNextResponse({ type: 'text', text: `Continue the task.\n\n## Current state\nHalfway through the spiral fix.\n\n## Next steps\nVerify the renewal chain.\n\n## Standing directives\nnewer constraint variant\n\n## Standing directives\n${constraintAlpha}\n\n${copiedBlock}` });
     await beginSummarize(ctx, {});
     await ctx.get(IAgentFullCompactionService).compacting!.promise;
     const text = ctx.compactHistory().at(-1)?.text ?? '';
     expect(text.isWellFormed()).toBe(true);
     expect(text.match(/^## Pending directive review[ \t]*$/gm) ?? []).toHaveLength(1);
     expect(text.match(/^## Pending handoff reviews[ \t]*$/gm) ?? []).toHaveLength(1);
+    expect(text.match(/^## Current state[ \t]*$/gm) ?? []).toHaveLength(1);
+    expect(text).toContain('Halfway through the spiral fix.');
+    expect(text.match(/^## Next steps[ \t]*$/gm) ?? []).toHaveLength(1);
+    expect(text).toContain('Verify the renewal chain.');
     const pendingDirective = text.split('## Pending directive review\n')[1]?.split(/^## [^\r\n]+/m)[0] ?? '';
     const pendingHandoff = text.split('## Pending handoff reviews\n')[1]?.split(/^## [^\r\n]+/m)[0] ?? '';
     expect(pendingDirective.length + pendingHandoff.length).toBeLessThanOrEqual(32_000);

@@ -207,7 +207,7 @@ export function stripPendingDirectiveSections(text: string): { stripped: string;
     const heading = /^## ([^\r\n]*?)[ \t]*\r?$/.exec(line)?.[1];
     if (heading !== undefined) {
       inSection = heading === 'Pending directive review' || heading === 'Standing directives';
-      continue;
+      if (inSection) continue;
     }
     (inSection ? sectionLines : proseLines).push(line);
   }
