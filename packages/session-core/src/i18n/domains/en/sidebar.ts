@@ -90,6 +90,7 @@ export const sidebarEn = {
   'sidebar.archivedOnly': 'Only archived',
   'sidebar.archiving': 'Archiving…',
   'sidebar.archivingAria': 'Archiving {title}',
+  'sidebar.archiveUnconfirmed': 'The server did not confirm the archive.',
   'sidebar.backgroundTasks.one': '{count} background task running',
   'sidebar.backgroundTasks.other': '{count} background tasks running',
   'sidebar.branch.rowAria': '{title}, a branch of {parent}',
