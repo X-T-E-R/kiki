@@ -188,6 +188,7 @@ export const SPACE_SCOPED_STORAGE_KEYS = [
   'kiki.background',
   'kiki.usage.filters.v2',
   'kiki.nb_search.pinned_lanes',
+  'kiki.sidebar.inboxSplit',
   'kiki.sidebar.workspaceGroups',
   'kiki.sidebar.topLevelThreads',
   'kiki.timelineView',
