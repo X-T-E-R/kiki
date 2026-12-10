@@ -4,26 +4,30 @@
  * Layout:
  *   - Top: unheaded FLIP-animated active stream (`needsYou` oldest-first →
  *     `failed`/`cancelled` newest-first → `done`/woken newest-first).
- *   - Empty active stream: generous calm whitespace with a single hairline
- *     check mark + `全部清空` / `All clear`.
- *   - Bottom (`mt-auto`): collapsible `工作中 [N]`, `稍后 [N]`, and subdued
- *     `已归档` drawers (rendered only when populated).
+ *   - A compact `全部清空` / `All clear` when there are no active items.
+ *   - A resizable divider above the collapsible drawers, when populated.
  *   - Scoped keyboard triage (`↑`/`↓`/`Enter`/`e`/`a`/`u`/`Esc`) when active,
  *     not inert, outside editable elements, and with no overlay open.
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 
 import type { UnifiedInboxItem, UnifiedInboxModel } from '@kiki/session-core/sessions';
 import type { SnoozePreset } from '@kiki/session-core/settings';
 
 import { useI18n } from '../../i18n';
+import { usePaneResize } from '../../lib/layoutHooks';
 import { isEditableTarget } from '../../lib/shortcuts';
+import { spaceStorage } from '../../lib/spaceStorage';
 import { anyOverlayOpen } from '../../lib/uiBusy';
 import { useListFlip } from '../../lib/useListFlip';
 import type { MultiSpaceHealth } from '../../lib/useMultiSpaceSessions';
 import { DisclosureChevron, Icon } from '../icons';
 import { SidebarTriageRow } from './SidebarTriageRow';
+
+const SPLIT_KEY = 'kiki.sidebar.inboxSplit';
+const SPLIT_MIN = 32;
+const SPLIT_MAX = 800;
 
 export interface SidebarInboxViewProps {
   readonly inbox: UnifiedInboxModel;
@@ -67,6 +71,33 @@ export function SidebarInboxView({
   const isSpaceOffline = (spaceKey: string) => healthBySpace?.get(spaceKey)?.state === 'offline';
   const { t } = useI18n();
   const activeListRef = useRef<HTMLDivElement>(null);
+  const activePaneRef = useRef<HTMLDivElement>(null);
+  const activePaneId = useId();
+  const [split, setSplit] = useState<number | undefined>(() => {
+    const stored = Number(spaceStorage.getItem(SPLIT_KEY));
+    return stored >= SPLIT_MIN && stored <= SPLIT_MAX ? stored : undefined;
+  });
+  const hasDrawers = inbox.working.length > 0 || inbox.snoozed.length > 0 || inbox.archived.length > 0;
+  const resizable = hasDrawers && inbox.active.length > 0;
+  const resize = usePaneResize({
+    axis: 'vertical',
+    value: split ?? SPLIT_MIN,
+    min: SPLIT_MIN,
+    max: SPLIT_MAX,
+    resolveBounds: (handle) => ({
+      startValue: activePaneRef.current?.offsetHeight,
+      max: Math.min(SPLIT_MAX, (handle.parentElement?.clientHeight ?? SPLIT_MAX + 64) - 64),
+    }),
+    onChange: (value, final) => {
+      const height = Math.round(value);
+      setSplit(height);
+      if (final) spaceStorage.setItem(SPLIT_KEY, String(height));
+    },
+    onReset: () => {
+      setSplit(undefined);
+      spaceStorage.removeItem(SPLIT_KEY);
+    },
+  });
   const [focusedKey, setFocusedKey] = useState<string | undefined>(undefined);
   const [workingOpen, setWorkingOpen] = useState(true);
   const [snoozedOpen, setSnoozedOpen] = useState(false);
@@ -154,7 +185,6 @@ export function SidebarInboxView({
     onUndo,
   ]);
 
-  const hasDrawers = inbox.working.length > 0 || inbox.snoozed.length > 0 || inbox.archived.length > 0;
   const interruptedItems = useMemo(
     () => inbox.active.filter((item) => item.reason === 'interrupted' && item.ref.kind === 'session'),
     [inbox.active],
@@ -165,69 +195,95 @@ export function SidebarInboxView({
       data-sidebar-inbox
       role="region"
       aria-label={t('sidebar.inbox.aria')}
-      className="flex min-h-full flex-col pt-1"
+      className="flex h-full min-h-0 flex-col pt-1"
     >
-      {interruptedItems.length > 0 && onRecoverAllInterrupted !== undefined ? (
-        <div className="mb-1 px-1">
-          <button
-            type="button"
-            data-recover-all-interrupted
-            disabled={recoveringInterrupted}
-            onClick={() => { void onRecoverAllInterrupted(interruptedItems); }}
-            className="flex h-7 w-full items-center justify-between gap-2 rounded-md border border-amber-rule/45 bg-amber-rule/[0.08] px-2 text-left text-[12px] font-normal text-amber-ink transition-colors hover:bg-amber-rule/[0.14] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink disabled:cursor-default disabled:opacity-60"
-          >
-            <span className="flex min-w-0 items-center gap-1.5 truncate">
-              <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-rule" />
-              <span className="truncate">
-                {recoveringInterrupted
-                  ? t('sidebar.inbox.recovering')
-                  : t('sidebar.inbox.recoverAll', { count: interruptedItems.length })}
+      <div
+        id={activePaneId}
+        ref={activePaneRef}
+        className={`shrink-0 overflow-y-auto ${resizable ? 'max-h-[calc(100%_-_4rem)]' : 'max-h-full'}`}
+        style={resizable && split !== undefined ? { height: split } : undefined}
+      >
+        {interruptedItems.length > 0 && onRecoverAllInterrupted !== undefined ? (
+          <div className="mb-1 px-1">
+            <button
+              type="button"
+              data-recover-all-interrupted
+              disabled={recoveringInterrupted}
+              onClick={() => { void onRecoverAllInterrupted(interruptedItems); }}
+              className="flex h-7 w-full items-center justify-between gap-2 rounded-md border border-amber-rule/45 bg-amber-rule/[0.08] px-2 text-left text-[12px] font-normal text-amber-ink transition-colors hover:bg-amber-rule/[0.14] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink disabled:cursor-default disabled:opacity-60"
+            >
+              <span className="flex min-w-0 items-center gap-1.5 truncate">
+                <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-rule" />
+                <span className="truncate">
+                  {recoveringInterrupted
+                    ? t('sidebar.inbox.recovering')
+                    : t('sidebar.inbox.recoverAll', { count: interruptedItems.length })}
+                </span>
               </span>
+            </button>
+          </div>
+        ) : null}
+        {inbox.active.length > 0 ? (
+          <div ref={activeListRef} data-inbox-active-list className="flex flex-col gap-0.5">
+            {inbox.active.map((item) => (
+              <SidebarTriageRow
+                key={item.encodedKey}
+                item={item}
+                bucket="active"
+                active={item.encodedKey === activeConversationKey}
+                focused={item.encodedKey === resolvedFocusedKey}
+                showSpaceLabel={showSpaceLabel}
+                currentSpaceKey={currentSpaceKey}
+                spaceOffline={isSpaceOffline(item.spaceKey)}
+                untitled={untitled}
+                resolveTitle={resolveTitle}
+                onOpen={() => { onOpenItem(item); }}
+                onContextMenu={onContextMenuItem === undefined ? undefined : (x, y) => { onContextMenuItem(item, x, y); }}
+                onSettle={() => { onSettleItem(item); }}
+                onSnooze={(preset) => { onSnoozeItem(item, preset); }}
+                onArchive={() => { onArchiveItem(item); }}
+              />
+            ))}
+          </div>
+        ) : (
+          <div
+            data-inbox-all-clear
+            className="flex min-h-8 items-center gap-1.5 px-2 text-ink-faint"
+          >
+            <span
+              aria-hidden
+              className="flex h-4 w-4 shrink-0 items-center justify-center"
+            >
+              <Icon name="check" size={14} />
             </span>
-          </button>
+            <p className="text-[12.5px] font-normal text-ink-faint">{t('sidebar.inbox.allClear')}</p>
+          </div>
+        )}
+
+      </div>
+      {resizable ? (
+        <div
+          data-sidebar-inbox-resizer
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label={t('sidebar.inbox.resize')}
+          aria-controls={activePaneId}
+          aria-valuemin={split === undefined ? undefined : SPLIT_MIN}
+          aria-valuemax={split === undefined ? undefined : SPLIT_MAX}
+          aria-valuenow={split}
+          tabIndex={0}
+          onPointerDown={resize.startResize}
+          onKeyDown={resize.onKeyDown}
+          onDoubleClick={resize.reset}
+          className="group flex h-3 shrink-0 cursor-row-resize touch-none items-center justify-center focus-visible:outline-2 focus-visible:outline-selected-ink"
+        >
+          <span aria-hidden className="h-px w-full bg-hairline group-hover:bg-selected-ink group-data-[dragging=true]:bg-selected-ink" />
         </div>
       ) : null}
-      {inbox.active.length > 0 ? (
-        <div ref={activeListRef} data-inbox-active-list className="flex flex-col gap-0.5">
-          {inbox.active.map((item) => (
-            <SidebarTriageRow
-              key={item.encodedKey}
-              item={item}
-              bucket="active"
-              active={item.encodedKey === activeConversationKey}
-              focused={item.encodedKey === resolvedFocusedKey}
-              showSpaceLabel={showSpaceLabel}
-              currentSpaceKey={currentSpaceKey}
-              spaceOffline={isSpaceOffline(item.spaceKey)}
-              untitled={untitled}
-              resolveTitle={resolveTitle}
-              onOpen={() => { onOpenItem(item); }}
-              onContextMenu={onContextMenuItem === undefined ? undefined : (x, y) => { onContextMenuItem(item, x, y); }}
-              onSettle={() => { onSettleItem(item); }}
-              onSnooze={(preset) => { onSnoozeItem(item, preset); }}
-              onArchive={() => { onArchiveItem(item); }}
-            />
-          ))}
-        </div>
-      ) : (
-        <div
-          data-inbox-all-clear
-          className="flex flex-1 flex-col items-center justify-center gap-2.5 px-4 py-12 text-center"
-        >
-          <span
-            aria-hidden
-            className="flex h-8 w-8 items-center justify-center rounded-full border border-hairline-strong/80 text-ink-faint"
-          >
-            <Icon name="check" size={14} />
-          </span>
-          <p className="text-[12.5px] font-normal text-ink-faint">{t('sidebar.inbox.allClear')}</p>
-        </div>
-      )}
-
       {hasDrawers ? (
         <div
           data-inbox-drawers
-          className="mt-auto flex flex-col gap-1 border-t border-hairline/60 pt-2.5"
+          className={`flex min-h-0 flex-col gap-1 overflow-y-auto ${resizable ? '' : 'border-t border-hairline/60'}`}
         >
           {inbox.working.length > 0 ? (
             <div data-inbox-drawer="working">
