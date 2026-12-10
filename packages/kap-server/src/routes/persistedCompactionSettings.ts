@@ -1,3 +1,4 @@
+import { LRUCache } from 'lru-cache';
 import {
   agentScopeOf,
   IConfigService,
@@ -49,7 +50,7 @@ interface CompactionOverridesCacheEntry {
 }
 
 interface CompactionOverridesState {
-  readonly cache: Map<string, CompactionOverridesCacheEntry>;
+  readonly cache: LRUCache<string, CompactionOverridesCacheEntry>;
   readonly flights: Map<string, Promise<PersistedCompactionOverrides>>;
 }
 
@@ -58,7 +59,7 @@ const compactionOverridesStates = new WeakMap<Scope, CompactionOverridesState>()
 function compactionOverridesState(core: Scope): CompactionOverridesState {
   let state = compactionOverridesStates.get(core);
   if (state === undefined) {
-    state = { cache: new Map(), flights: new Map() };
+    state = { cache: new LRUCache({ max: COMPACTION_OVERRIDES_CACHE_MAX_ENTRIES }), flights: new Map() };
     compactionOverridesStates.set(core, state);
   }
   return state;
@@ -116,10 +117,9 @@ async function readPersistedCompactionOverrides(
   if (size === undefined) return empty;
   const state = compactionOverridesState(core);
   const versionKey = `${size}:${mtime ?? 0}:${ckptStat.token}`;
-  const cached = state.cache.get(scope);
+  const cached = state.cache.peek(scope);
   if (cached !== undefined && ckptStat.distinguishable && cached.key === versionKey) {
-    state.cache.delete(scope);
-    state.cache.set(scope, cached);
+    state.cache.get(scope);
     return cached.value;
   }
   const flightKey = `${scope}\0${versionKey}`;
@@ -135,21 +135,15 @@ async function readPersistedCompactionOverrides(
       if (size - start > PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET || typeof storage.readStream !== 'function' || start >= size) {
         const result = { autoCompactOverrides, contextStrategyOverride };
         if (ckptStat.distinguishable) {
-          state.cache.delete(scope);
           state.cache.set(scope, { key: versionKey, value: result });
-          while (state.cache.size > COMPACTION_OVERRIDES_CACHE_MAX_ENTRIES) {
-            const oldest = state.cache.keys().next().value;
-            if (oldest === undefined) break;
-            state.cache.delete(oldest);
-          }
         }
         return result;
       }
       const decoder = new TextDecoder();
       let pending = '';
       const foldLine = (line: string) => {
-        const head = line.slice(0, 96);
-        if (!OVERRIDE_MARKERS.some((marker) => head.includes(marker))) return;
+        const head = new Set(line.slice(0, 96));
+        if (!OVERRIDE_MARKERS.some((marker) => head.has(marker))) return;
         let record: unknown;
         try { record = JSON.parse(line); } catch { return; }
         if (!isWireRecord(record)) return;
@@ -190,13 +184,7 @@ async function readPersistedCompactionOverrides(
           readPersistedCheckpointStatToken(storage, scope).catch(() => ({ token: 'untracked', distinguishable: false })),
         ]);
         if (afterSize === size && afterMtime === mtime && afterCkpt.distinguishable && afterCkpt.token === ckptStat.token) {
-          state.cache.delete(scope);
           state.cache.set(scope, { key: versionKey, value: result });
-          while (state.cache.size > COMPACTION_OVERRIDES_CACHE_MAX_ENTRIES) {
-            const oldest = state.cache.keys().next().value;
-            if (oldest === undefined) break;
-            state.cache.delete(oldest);
-          }
         }
       }
       return result;

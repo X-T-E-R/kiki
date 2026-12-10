@@ -388,9 +388,9 @@ export function historyArchiveSeed(getCore: () => Scope, getTranscript: () => Tr
           });
           signal?.throwIfAborted();
           if (page.indexState.state !== 'unavailable' || page.items.length > 0) {
-            const projected: HistorySearchPage = indexedPhrases ? {
+            const projected: HistorySearchPage = indexedPhrases || page.indexState.hasQuarantinedFiles ? {
               ...page, coverage: { complete: page.indexState.state === 'ready' &&
-                page.indexState.stale !== true && page.incomplete === undefined && includeSubagents !== true,
+                page.indexState.stale !== true && !page.indexState.hasQuarantinedFiles && page.incomplete === undefined && includeSubagents !== true,
               domain: 'indexed_text' as const, gaps: [
                 'tool_tail_not_indexed', 'refs_unavailable',
                 includeSubagents ? 'subagents_may_be_unindexed' : undefined,
@@ -401,7 +401,7 @@ export function historyArchiveSeed(getCore: () => Scope, getTranscript: () => Tr
           }
           unavailablePage = page;
         } catch (error) {
-          if (error instanceof GlobalSearchError && error.reason === 'invalid_page_token' && pageToken !== undefined) throw new Error('stale_scan_cursor');
+          if (error instanceof GlobalSearchError && error.reason === 'invalid_page_token' && pageToken !== undefined) throw new Error('stale_scan_cursor', { cause: error });
           if (!(error instanceof GlobalSearchError && error.reason === 'index_unavailable')) throw error;
         }
       }

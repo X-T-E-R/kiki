@@ -34,7 +34,7 @@ import { resolveEffectiveSessionModel, resolveModelDisplayName } from '@kiki/age
 import { loadAgentsMdDetailed } from '@kiki/agent-core-v2/agent/profile/context';
 import { resolveSpaceInheritance } from '@kiki/agent-core-v2/app/bootstrap/spaceInheritance';
 import { ISessionInstructionsProvider } from '@kiki/agent-core-v2/session/sessionInstructions/instructionsProvider';
-import { readSessionCursor } from '../lib/sessionObserver';
+import { readSessionCursor, type SessionCursorSnapshot } from '../lib/sessionObserver';
 import { resolvePeerHomeWorkspace } from '../services/connections/peerWorkspace';
 import { resolveSessionPersonaId } from './sessionPersona';
 import { resolveSessionModelBinding } from '@kiki/agent-core-v2/app/sessionLegacy/sessionLegacyService';
@@ -1038,6 +1038,45 @@ export function registerSessionsRoutes(
   );
   mountRoute(app, ephemeralListRoute);
 
+  async function readSessionView(
+    sessionId: string,
+    requestId: string,
+    ephemeralCursor: () => SessionCursorSnapshot | undefined | Promise<SessionCursorSnapshot | undefined>,
+    indexedView: (summary: SessionSummary) => Promise<readonly [
+      Awaited<ReturnType<typeof resolveSessionBindingFacts>>, SessionCursorSnapshot | undefined,
+    ]>,
+  ) {
+    const manager = core.accessor.get(ISessionManager);
+    const notFound = () => errEnvelope(ErrorCode.SESSION_NOT_FOUND, `session ${sessionId} does not exist`, requestId);
+    if (manager.isEphemeral(sessionId)) {
+      const handle = manager.get(sessionId);
+      if (handle === undefined) return notFound();
+      const ctx = handle.accessor.get(ISessionContext);
+      const [meta, cursor] = await Promise.all([handle.accessor.get(ISessionMetadata).read(), ephemeralCursor()]);
+      return okEnvelope(toWireSession(
+        { ...meta, workspaceId: ctx.workspaceId }, ctx.cwd,
+        resolveSessionFacts(core, sessionId), cursor?.seq, true, toAttentionCursor(cursor),
+      ), requestId);
+    }
+    const summary = await core.accessor.get(ISessionIndex).get(sessionId);
+    if (summary === undefined) return notFound();
+    const cwd = summary.cwd ?? (await core.accessor.get(IWorkspaceService).get(summary.workspaceId))?.root;
+    if (cwd === undefined) {
+      return errEnvelope(ErrorCode.SESSION_NOT_FOUND, `session ${sessionId} has no recoverable cwd`, requestId);
+    }
+    let [facts, cursor] = await indexedView(summary);
+    if (facts.agentConfig?.persona === undefined) {
+      const personaId = resolveSessionPersonaId(core, summary);
+      if (personaId !== undefined) {
+        const snapshot = await core.accessor.get(IPersonaStore).get(personaId);
+        facts = { ...facts, agentConfig: { ...facts.agentConfig, model: facts.agentConfig?.model ?? '', persona: {
+          id: personaId, name: snapshot?.definition.name ?? personaId, avatarUrl: `/api/personas/${encodeURIComponent(personaId)}/avatar`,
+        } } };
+      }
+    }
+    return okEnvelope(toWireSession(summary, cwd, facts, cursor?.seq, false, toAttentionCursor(cursor)), requestId);
+  }
+
   const getRoute = defineRoute(
     {
       method: 'GET',
@@ -1053,72 +1092,13 @@ export function registerSessionsRoutes(
     },
     async (req, reply) => {
       const { session_id } = req.params;
-      const manager = core.accessor.get(ISessionManager);
-      if (manager.isEphemeral(session_id)) {
-        const handle = manager.get(session_id);
-        if (handle === undefined) {
-          reply.send(errEnvelope(ErrorCode.SESSION_NOT_FOUND, `session ${session_id} does not exist`, req.id));
-          return;
-        }
-        const ctx = handle.accessor.get(ISessionContext);
-        const [meta, cursor] = await Promise.all([
-          handle.accessor.get(ISessionMetadata).read(),
-          readSessionCursor(core, broadcaster, session_id),
-        ]);
-        reply.send(okEnvelope(toWireSession(
-          { ...meta, workspaceId: ctx.workspaceId }, ctx.cwd,
-          resolveSessionFacts(core, session_id), cursor?.seq, true, toAttentionCursor(cursor),
-        ), req.id));
-        return;
-      }
-      const summary = await core.accessor.get(ISessionIndex).get(session_id);
-      if (summary === undefined) {
-        reply.send(
-          errEnvelope(ErrorCode.SESSION_NOT_FOUND, `session ${session_id} does not exist`, req.id),
-        );
-        return;
-      }
-      const cwd =
-        summary.cwd ?? (await core.accessor.get(IWorkspaceService).get(summary.workspaceId))?.root;
-      if (cwd === undefined) {
-        reply.send(
-          errEnvelope(
-            ErrorCode.SESSION_NOT_FOUND,
-            `session ${session_id} has no recoverable cwd`,
-            req.id,
-          ),
-        );
-        return;
-      }
-      let [facts, cursor] = await withReplyCloseSignal(
-        reply,
-        (signal) => Promise.all([
+      reply.send(await readSessionView(session_id, req.id,
+        () => readSessionCursor(core, broadcaster, session_id),
+        (summary) => withReplyCloseSignal(reply, (signal) => Promise.all([
           resolveSessionBindingFacts(core, session_id, summary.workspaceId, summary.usage, undefined, signal),
           readSessionCursor(core, broadcaster, session_id, signal, true),
-        ]),
-      );
-      if (facts.agentConfig?.persona === undefined) {
-        const personaId = resolveSessionPersonaId(core, summary);
-        if (personaId !== undefined) {
-          const snapshot = await core.accessor.get(IPersonaStore).get(personaId);
-          facts = { ...facts, agentConfig: { ...facts.agentConfig, model: facts.agentConfig?.model ?? '', persona: {
-            id: personaId, name: snapshot?.definition.name ?? personaId, avatarUrl: `/api/personas/${encodeURIComponent(personaId)}/avatar`,
-          } } };
-        }
-      }
-      reply.send(
-        okEnvelope(
-          toWireSession(
-            summary,
-            cwd,
-            facts,
-            cursor?.seq,
-            false,
-            toAttentionCursor(cursor),
-          ),
-          req.id,
-        ),
-      );
+        ] as const)),
+      ));
     },
   );
   mountRoute(app, getRoute);
@@ -1139,63 +1119,9 @@ export function registerSessionsRoutes(
     async (req, reply) => {
       const { session_id } = req.params;
       const cursor = await broadcaster?.getCursor(session_id);
-      const manager = core.accessor.get(ISessionManager);
-      if (manager.isEphemeral(session_id)) {
-        const handle = manager.get(session_id);
-        if (handle === undefined) {
-          reply.send(errEnvelope(ErrorCode.SESSION_NOT_FOUND, `session ${session_id} does not exist`, req.id));
-          return;
-        }
-        const ctx = handle.accessor.get(ISessionContext);
-        const meta = await handle.accessor.get(ISessionMetadata).read();
-        reply.send(okEnvelope(toWireSession(
-          { ...meta, workspaceId: ctx.workspaceId }, ctx.cwd,
-          resolveSessionFacts(core, session_id), cursor?.seq, true, toAttentionCursor(cursor),
-        ), req.id));
-        return;
-      }
-      const summary = await core.accessor.get(ISessionIndex).get(session_id);
-      if (summary === undefined) {
-        reply.send(
-          errEnvelope(ErrorCode.SESSION_NOT_FOUND, `session ${session_id} does not exist`, req.id),
-        );
-        return;
-      }
-      const cwd =
-        summary.cwd ?? (await core.accessor.get(IWorkspaceService).get(summary.workspaceId))?.root;
-      if (cwd === undefined) {
-        reply.send(
-          errEnvelope(
-            ErrorCode.SESSION_NOT_FOUND,
-            `session ${session_id} has no recoverable cwd`,
-            req.id,
-          ),
-        );
-        return;
-      }
-      let facts = await resolveSessionBindingFacts(core, session_id, summary.workspaceId, summary.usage);
-      if (facts.agentConfig?.persona === undefined) {
-        const personaId = resolveSessionPersonaId(core, summary);
-        if (personaId !== undefined) {
-          const snapshot = await core.accessor.get(IPersonaStore).get(personaId);
-          facts = { ...facts, agentConfig: { ...facts.agentConfig, model: facts.agentConfig?.model ?? '', persona: {
-            id: personaId, name: snapshot?.definition.name ?? personaId, avatarUrl: `/api/personas/${encodeURIComponent(personaId)}/avatar`,
-          } } };
-        }
-      }
-      reply.send(
-        okEnvelope(
-          toWireSession(
-            summary,
-            cwd,
-            facts,
-            cursor?.seq,
-            false,
-            toAttentionCursor(cursor),
-          ),
-          req.id,
-        ),
-      );
+      reply.send(await readSessionView(session_id, req.id, () => cursor, async (summary) => [
+        await resolveSessionBindingFacts(core, session_id, summary.workspaceId, summary.usage), cursor,
+      ]));
     },
   );
   mountRoute(app, getProfileRoute);

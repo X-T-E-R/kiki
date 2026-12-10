@@ -15,6 +15,7 @@
  */
 import { WebSocket as WsWebSocket } from 'ws';
 
+import { liveServerToken } from './live-server.js';
 import { recordReportEvent } from './report.js';
 
 /** Wire frame shape — kept loose because the server adds new event types. */
@@ -71,7 +72,8 @@ export class WsClient {
   async open(): Promise<void> {
     if (this.ws) return;
     await new Promise<void>((resolve, reject) => {
-      const ws = new this.opts.wsImpl(this.opts.url);
+      const token = liveServerToken(this.opts.url);
+      const ws = new this.opts.wsImpl(this.opts.url, token ? { headers: { authorization: `Bearer ${token}` } } : undefined);
       this.ws = ws;
       ws.once('open', () => {
         recordReportEvent(
@@ -187,15 +189,15 @@ export class WsClient {
     try {
       const raw = typeof data === 'string' ? data : String(data);
       frame = JSON.parse(raw) as AnyFrame;
-    } catch (err) {
-      this.opts.logger('warn', 'ws: dropped non-JSON frame', { err: String(err) });
+    } catch (error) {
+      this.opts.logger('warn', 'ws: dropped non-JSON frame', { err: String(error) });
       recordReportEvent(
         {
           kind: 'ws',
           direction: 'in',
           url: this.opts.url,
           message: 'dropped non-JSON frame',
-          error: errorForReport(err),
+          error: errorForReport(error),
         },
         { reportDir: this.opts.reportDir },
       );
@@ -215,8 +217,8 @@ export class WsClient {
     for (const sub of this._subscribers) {
       try {
         sub(frame);
-      } catch (err) {
-        this.opts.logger('warn', 'ws: subscriber threw', { err: String(err) });
+      } catch (error) {
+        this.opts.logger('warn', 'ws: subscriber threw', { err: String(error) });
       }
     }
 
@@ -227,8 +229,8 @@ export class WsClient {
       let matches = false;
       try {
         matches = w.match(frame);
-      } catch (err) {
-        this.opts.logger('warn', 'ws: waiter predicate threw', { err: String(err) });
+      } catch (error) {
+        this.opts.logger('warn', 'ws: waiter predicate threw', { err: String(error) });
       }
       if (matches) {
         this._waiters.splice(i, 1);

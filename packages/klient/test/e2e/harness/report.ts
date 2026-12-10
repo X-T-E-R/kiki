@@ -10,6 +10,8 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 
+import { liveServerFetch } from './live-server.js';
+
 export type ReportEventKind = 'log' | 'http' | 'ws' | 'test-result';
 export type WsDirection = 'in' | 'out' | 'lifecycle';
 
@@ -154,7 +156,7 @@ export async function fetchWithReport(
   init?: Parameters<typeof fetch>[1],
   options?: FetchWithReportOptions,
 ): Promise<Response> {
-  const fetchImpl = options?.fetchImpl ?? fetch;
+  const fetchImpl = options?.fetchImpl ?? liveServerFetch;
   const method = fetchMethod(input, init);
   const url = fetchUrl(input);
   const path = options?.path ?? pathFromUrl(url);

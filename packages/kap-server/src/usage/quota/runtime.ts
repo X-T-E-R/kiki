@@ -343,15 +343,10 @@ export function createProviderQuotaService(core: Scope, fetchImpl: typeof fetch 
         : { action: 'provider_settings', provider: quotaSource.definition.providerId };
       let descriptors: readonly import('@kiki/protocol').PluginProviderQuotaTargetDescriptor[] = [];
       let listFailed = false;
-      const listController = new AbortController();
-      const listTimer = setTimeout(() => listController.abort(), PLUGIN_QUOTA_LIST_TIMEOUT_MS);
-      listTimer.unref();
       try {
-        descriptors = await quotaSource.runtime.listTargets(listController.signal);
+        descriptors = await quotaSource.runtime.listTargets(AbortSignal.timeout(PLUGIN_QUOTA_LIST_TIMEOUT_MS));
       } catch {
         listFailed = true;
-      } finally {
-        clearTimeout(listTimer);
       }
       if (descriptors.length === 0) {
         result.push({

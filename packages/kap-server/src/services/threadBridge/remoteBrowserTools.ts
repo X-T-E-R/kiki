@@ -13,6 +13,7 @@ import {
   type Scope,
 } from '@kiki/agent-core-v2';
 import type { ServiceIdentifier } from '@kiki/agent-core-v2/_base/di/instantiation';
+import { abortable } from '@kiki/agent-core-v2/_base/utils/abort';
 import {
   browserOperationAllowed,
   browserSourceOfConnection,
@@ -27,6 +28,8 @@ import type {
   BridgeToolsCallResult,
   RemoteExportedTool,
 } from '@kiki/protocol';
+import { toInputJsonSchema } from '@kiki/agent-core-v2/tool/input-schema';
+import { z } from 'zod';
 import { AdmissionError } from '../connections/admission';
 import type { RemoteAttachmentCollector } from './remoteToolsHost';
 
@@ -35,15 +38,11 @@ const MAX_REMOTE_SHOT_FILES = 32;
 const MAX_REMOTE_SHOT_BYTES = 11 * 1024 * 1024;
 const SHOT_READ_CHUNK_BYTES = 64 * 1024;
 
-const EGO_RUN_PARAMETERS: Record<string, unknown> = {
-  type: 'object',
-  properties: {
-    script: { type: 'string', minLength: 1 },
-    timeoutMs: { type: 'integer', minimum: 1000, maximum: 600000 },
-  },
-  required: ['script'],
-  additionalProperties: false,
-};
+const remoteEgoInputSchema = z.strictObject({
+  script: z.string().min(1),
+  timeoutMs: z.number().int().min(1_000).max(600_000).optional(),
+});
+const EGO_RUN_PARAMETERS = toInputJsonSchema(remoteEgoInputSchema);
 
 function optionalService<T>(core: Scope, id: ServiceIdentifier<T>): T | undefined {
   try {
@@ -150,16 +149,7 @@ async function discoverEgoBounded(
       timer = setTimeout(() => resolveTimeout([]), REMOTE_EGO_DISCOVERY_TIMEOUT_MS);
       timer.unref?.();
     });
-    const aborted = new Promise<never>((_resolveAbort, rejectAbort) => {
-      if (signal.aborted) {
-        rejectAbort(signal.reason ?? new DOMException('Aborted', 'AbortError'));
-        return;
-      }
-      signal.addEventListener('abort', () => {
-        rejectAbort(signal.reason ?? new DOMException('Aborted', 'AbortError'));
-      }, { once: true });
-    });
-    return await Promise.race([discovery, timeout, aborted]);
+    return await abortable(Promise.race([discovery, timeout]), signal);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
@@ -376,42 +366,30 @@ export async function callRemoteBrowserTool(
       throw new AdmissionError(403, 'bridge_operation_denied');
     }
     targetBrowserId = conn.id;
-    try {
-      const status = await browserControl.status(targetBrowserId);
-      if (status.state !== 'ready' && status.state !== 'running') {
-        const connected = await browserControl.connect(targetBrowserId, signal);
-        if (connected.state !== 'ready' && connected.state !== 'running') {
-          return { isError: true, output: connected.error ?? `Remote Ego Lite connection "${targetBrowserId}" is ${connected.state}` };
-        }
-      }
-    } catch (error) {
-      return mapBrowserError(error);
-    }
   } else if (input.remoteName === 'browser__ego_run') {
     if (!browserOperationAllowed(listed.allowedBrowsers, EGO_LITE_CONNECTION_ID)) {
       throw new AdmissionError(403, 'bridge_operation_denied');
-    }
-    try {
-      const probed = await browserControl.probeDiscovered(true, signal);
-      if (probed.state !== 'ready' && probed.state !== 'running') {
-        return { isError: true, output: probed.error ?? `Remote Ego Lite is ${probed.state}` };
-      }
-    } catch (error) {
-      return mapBrowserError(error);
     }
     targetBrowserId = EGO_LITE_CONNECTION_ID;
   } else {
     throw new AdmissionError(404, 'remote_tool_not_found');
   }
 
-  const script = input.arguments['script'];
-  if (typeof script !== 'string' || script.length === 0) {
-    return { isError: true, output: 'Ego Lite script is required' };
+  const args = remoteEgoInputSchema.safeParse(input.arguments);
+  if (!args.success) return { isError: true, output: args.error.message };
+  try {
+    let status = matched === undefined
+      ? await browserControl.probeDiscovered(true, signal)
+      : await browserControl.status(targetBrowserId);
+    if (matched !== undefined && status.state !== 'ready' && status.state !== 'running') {
+      status = await browserControl.connect(targetBrowserId, signal);
+    }
+    if (status.state !== 'ready' && status.state !== 'running') {
+      return { isError: true, output: status.error ?? `Remote Ego Lite connection "${targetBrowserId}" is ${status.state}` };
+    }
+  } catch (error) {
+    return mapBrowserError(error);
   }
-  const rawTimeout = input.arguments['timeoutMs'];
-  const timeoutMs = typeof rawTimeout === 'number' && Number.isInteger(rawTimeout) && rawTimeout >= 1000 && rawTimeout <= 600000
-    ? rawTimeout
-    : undefined;
 
   const caller = remoteCallerIdentity(core, input);
   const shotDirsToClean = new Set<string>();
@@ -420,7 +398,7 @@ export async function callRemoteBrowserTool(
     const invoked = await browserControl.invoke({
       browser: targetBrowserId,
       tool: 'browser__ego_run',
-      args: timeoutMs === undefined ? { script } : { script, timeoutMs },
+      args: args.data,
       caller: { sessionId: caller.sessionId, agentId: caller.agentId },
       requestContext: remoteRequestContext(caller, input.callId),
     }, signal);

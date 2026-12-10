@@ -14,6 +14,7 @@ import {
 } from '@kiki/agent-core-v2';
 import { IWorkspacePersistence } from '@kiki/agent-core-v2/app/workspace/workspacePersistence';
 import { isSensitiveFile } from '@kiki/agent-core-v2/tool/path-access';
+import { resolveNearestRealpath } from '../../lib/resolveNearestRealpath';
 import { MeshApprovalRejectedError, type MeshService } from './meshService';
 
 const execFileAsync = promisify(execFile);
@@ -179,7 +180,7 @@ export function createInboundMeshExecutor(
           const relPath = (entry as { relativePath?: unknown }).relativePath;
           const contentBase64 = (entry as { contentBase64?: unknown }).contentBase64;
           if (typeof relPath !== 'string' || typeof contentBase64 !== 'string') {
-            throw new Error('Invalid file_sync entry fields');
+            throw new TypeError('Invalid file_sync entry fields');
           }
           const normalized = relPath.replaceAll('\\', '/');
           const segments = normalized.split('/');
@@ -319,23 +320,5 @@ async function assertLeafNotSymlink(dest: string, label: string): Promise<void> 
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
     throw error;
-  }
-}
-
-async function resolveNearestRealpath(target: string): Promise<string> {
-  let cursor = resolve(target);
-  const trailing: string[] = [];
-  for (;;) {
-    try {
-      const resolved = await realpath(cursor);
-      return trailing.length === 0 ? resolved : join(resolved, ...trailing.toReversed());
-    } catch {
-      const parent = dirname(cursor);
-      if (parent === cursor) {
-        return trailing.length === 0 ? cursor : join(cursor, ...trailing.toReversed());
-      }
-      trailing.push(relative(parent, cursor));
-      cursor = parent;
-    }
   }
 }

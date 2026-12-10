@@ -163,6 +163,7 @@ it('retries an in-flight session and quarantines its wire after two indexer cras
     host.snapshot().state === 'ready', 30_000);
   const db = new DatabaseSync(database, { readOnly: true });
   try {
+    expect(host.snapshot().indexerStatus?.hasQuarantinedFiles).toBe(true);
     expect((db.prepare('SELECT strikes FROM file_failures WHERE path=?').get(path) as
       { strikes: number }).strikes).toBe(2);
     expect((db.prepare('SELECT policy FROM files WHERE path=?').get(path) as

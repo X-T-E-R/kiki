@@ -203,15 +203,8 @@ class LineBuffer {
 
   #takeLine(tail: Uint8Array): Uint8Array {
     if (this.#pending.length === 0) return tail;
-    let total = tail.byteLength;
-    for (const part of this.#pending) total += part.byteLength;
-    const line = new Uint8Array(total);
-    let offset = 0;
-    for (const part of this.#pending) {
-      line.set(part, offset);
-      offset += part.byteLength;
-    }
-    line.set(tail, offset);
+    this.#pending.push(tail);
+    const line = Buffer.concat(this.#pending);
     this.#pending.length = 0;
     return line;
   }
@@ -764,16 +757,8 @@ export class AcpProcessClient {
     }
     const queue = new AsyncQueue<NormalizedExecutorEvent>(MAX_EVENT_BACKLOG);
     const requestController = new AbortController();
-    let resolveSettled!: () => void;
-    const settled = new Promise<void>((resolve) => {
-      resolveSettled = resolve;
-    });
-    let resolveTurn!: (result: AcpTurnResult) => void;
-    let rejectTurn!: (error: unknown) => void;
-    const turnDone = new Promise<AcpTurnResult>((resolve, reject) => {
-      resolveTurn = resolve;
-      rejectTurn = reject;
-    });
+    const { promise: settled, resolve: resolveSettled } = Promise.withResolvers<void>();
+    const { promise: turnDone, resolve: resolveTurn, reject: rejectTurn } = Promise.withResolvers<AcpTurnResult>();
     const active: ActiveTurn = {
       queue,
       toolCalls: new Map(),
@@ -824,7 +809,7 @@ export class AcpProcessClient {
           { type: 'text', text: request.prompt },
           ...request.attachments ?? [],
         ];
-        void this.#runTurnPrompt(active, 1, promptBlocks, false);
+        void this.#runTurnPrompt(active, 1, promptBlocks);
         return await turnDone;
       } finally {
         this.#clearHoldTimers(active);
@@ -846,7 +831,7 @@ export class AcpProcessClient {
     active: ActiveTurn,
     sequence: number,
     promptBlocks: readonly import('@agentclientprotocol/sdk').ContentBlock[],
-    allowBusyRetry: boolean,
+    onDecision?: (decision: boolean | 'unknown') => void,
   ): Promise<void> {
     const connection = active.connection;
     const sendOnce = () => connection.agent.request(
@@ -865,7 +850,7 @@ export class AcpProcessClient {
         response = await sendOnce();
       } catch (error) {
         if (
-          allowBusyRetry &&
+          onDecision !== undefined &&
           isAntigravityBusyError(error) &&
           !active.finished &&
           !active.signal.aborted &&
@@ -880,6 +865,7 @@ export class AcpProcessClient {
             active.cancellation !== undefined ||
             active.promptSequence !== sequence
           ) {
+            onDecision(false);
             return;
           }
           response = await sendOnce();
@@ -888,6 +874,8 @@ export class AcpProcessClient {
         }
       }
 
+      const sessionFailure = airSessionFailure(response._meta);
+      onDecision?.(sessionFailure === undefined && response.stopReason !== 'cancelled' ? true : 'unknown');
       if (active.finished) return;
       if (response.usage !== undefined && response.usage !== null) {
         active.promptUsages.set(sequence, response.usage);
@@ -895,7 +883,6 @@ export class AcpProcessClient {
       if (active.promptSequence !== sequence) {
         return;
       }
-      const sessionFailure = airSessionFailure(response._meta);
       if (sessionFailure !== undefined) {
         this.#failTurn(active, sessionFailure);
         return;
@@ -918,6 +905,7 @@ export class AcpProcessClient {
       if (active.finished || active.promptSequence !== sequence) return;
       this.#finalizeTurn(active, sequence);
     } catch (error) {
+      onDecision?.(isDefiniteAcpSteerRefusal(error) || isAntigravityBusyError(error) ? false : 'unknown');
       if (active.finished) return;
       if (active.promptSequence !== sequence && !connection.signal.aborted) {
         return;
@@ -1188,6 +1176,7 @@ export class AcpProcessClient {
     ) {
       return false;
     }
+    let decision: Promise<boolean | 'unknown'>;
     if (this.#isAntigravity() && antigravitySupportsPromptSteering(session.initialize)) {
       for (const block of prompt) {
         if (block.type === 'image' && session.capabilities.promptCapabilities?.image !== true) {
@@ -1208,91 +1197,42 @@ export class AcpProcessClient {
       active.unknownChildHoldSince = undefined;
       active.holdGeneration += 1;
       this.#clearHoldTimers(active);
-      void this.#runTurnPrompt(active, nextSequence, prompt, true);
-      return true;
+      const receipt = Promise.withResolvers<boolean | 'unknown'>();
+      decision = receipt.promise;
+      void this.#runTurnPrompt(active, nextSequence, prompt, receipt.resolve);
+    } else {
+      const steering = objectValue(session.initialize._meta?.['steering']);
+      if (steering?.['supported'] !== true || this.#steeringDetached) return false;
+      decision = connection.agent.request('_session/steering', {
+        sessionId: session.sessionId,
+        prompt,
+        _meta: { steering: { idleBehavior: 'promptRequired' } },
+      }, { cancellationSignal: active.signal }).then((response) => {
+        const outcome = classifyAcpSteerResponse(response);
+        if (outcome === 'startedNewTurn') this.#steeringDetached = true;
+        return outcome === 'unknown' ? 'unknown' : outcome !== 'promptRequired';
+      }, (error: unknown) => {
+        if (isDefiniteAcpSteerRefusal(error)) return false;
+        if (error instanceof RequestError || active.signal.aborted || connection.signal.aborted ||
+            error instanceof AcpClientError || (error instanceof Error && error.name === 'AbortError')) return 'unknown';
+        throw error;
+      });
     }
-    const steering = objectValue(session.initialize._meta?.['steering']);
-    if (steering?.['supported'] !== true || this.#steeringDetached) return false;
-    let foregroundSettled = false;
-    let foregroundOutcome: boolean | 'unknown' = 'unknown';
-    let lateDecisionEmitted = false;
-    const emitLate = (decision: 'delivered' | 'not_delivered'): void => {
-      if (!foregroundSettled || foregroundOutcome !== 'unknown' || lateDecisionEmitted) return;
-      lateDecisionEmitted = true;
-      observer?.onReceipt?.(decision);
-    };
-    const closed = connection.closed.then(() => {
-      throw this.#disconnectError('ACP connection closed during steering');
-    });
-    void closed.catch(() => undefined);
-    const rpcPromise = connection.agent.request('_session/steering', {
-      sessionId: session.sessionId,
-      prompt,
-      _meta: { steering: { idleBehavior: 'promptRequired' } },
-    }, { cancellationSignal: active.signal });
-    void rpcPromise.then(
-      (response) => {
-        const classified = classifyAcpSteerResponse(response);
-        if (classified === 'injected') {
-          emitLate('delivered');
-        } else if (classified === 'startedNewTurn') {
-          this.#steeringDetached = true;
-          emitLate('delivered');
-        } else if (classified === 'promptRequired') {
-          emitLate('not_delivered');
-        }
-      },
-      (error) => {
-        if (isDefiniteAcpSteerRefusal(error)) {
-          emitLate('not_delivered');
-        }
-      },
-    );
-    const timeoutMs = observer?.foregroundTimeoutMs ?? DEFAULT_ACP_STEER_FOREGROUND_TIMEOUT_MS;
-    const foregroundTimeoutSentinel = Symbol('acp-steer-foreground-timeout');
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const foregroundTimeout = new Promise<typeof foregroundTimeoutSentinel>((resolve) => {
-      timer = setTimeout(() => {
-        resolve(foregroundTimeoutSentinel);
-      }, timeoutMs);
+    const timeout = new Promise<'unknown'>((resolve) => {
+      timer = setTimeout(resolve, observer?.foregroundTimeoutMs ?? DEFAULT_ACP_STEER_FOREGROUND_TIMEOUT_MS, 'unknown');
       timer.unref?.();
     });
     try {
-      const response = await Promise.race([rpcPromise, closed, foregroundTimeout]);
-      if (response === foregroundTimeoutSentinel) {
-        foregroundOutcome = 'unknown';
-        return 'unknown';
+      const outcome = await Promise.race([decision, timeout, connection.closed.then(() => 'unknown' as const)]);
+      if (outcome === 'unknown' && observer?.onReceipt !== undefined) {
+        void decision.then((late) => {
+          if (late !== 'unknown') observer.onReceipt?.(late ? 'delivered' : 'not_delivered');
+        }, () => undefined);
       }
-      const classified = classifyAcpSteerResponse(response);
-      if (classified === 'injected') {
-        foregroundOutcome = true;
-        return true;
-      }
-      if (classified === 'startedNewTurn') {
-        this.#steeringDetached = true;
-        foregroundOutcome = true;
-        return true;
-      }
-      if (classified === 'promptRequired') {
-        foregroundOutcome = false;
-        return false;
-      }
-      foregroundOutcome = 'unknown';
-      return 'unknown';
-    } catch (error) {
-      if (isDefiniteAcpSteerRefusal(error)) {
-        foregroundOutcome = false;
-        return false;
-      }
-      if (error instanceof RequestError || active.signal.aborted || connection.signal.aborted ||
-          error instanceof AcpClientError || (error instanceof Error && error.name === 'AbortError')) {
-        foregroundOutcome = 'unknown';
-        return 'unknown';
-      }
-      throw error;
+      return outcome;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
-      foregroundSettled = true;
     }
   }
 
@@ -2343,15 +2283,9 @@ export function grokModelOptions(options: readonly SessionConfigOption[], rawMod
 }
 
 function isAntigravityBusyError(error: unknown): boolean {
-  const candidates: unknown[] = [];
-  if (error instanceof RequestError) {
-    candidates.push(error.message);
-    const data = objectValue(error.data);
-    candidates.push(data?.['message'], data?.['details']);
-  } else if (error instanceof Error) {
-    candidates.push(error.message);
-  }
-  return candidates.some(
+  if (!(error instanceof RequestError)) return false;
+  const data = objectValue(error.data);
+  return [error.message, data?.['message'], data?.['details']].some(
     (value) => typeof value === 'string' && value.trim().startsWith('Agent is already processing'),
   );
 }

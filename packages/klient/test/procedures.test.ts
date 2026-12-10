@@ -134,6 +134,12 @@ describe('external delegation procedures', () => {
     });
   });
 
+  it('exposes the server request ID on delegation failures', async () => {
+    const klient = createSeatKlient({ endpoint: 'http://example.test', token: 'SEAT_TOKEN',
+      fetch: async () => Response.json({ code: 40001, msg: 'refused', request_id: 'seat-failure' }) });
+    await expect(klient.list()).rejects.toMatchObject({ code: 40001, message: 'refused', requestId: 'seat-failure' });
+  });
+
   it('closes the HTTP client idempotently and aborts active calls', async () => {
     let aborted = false;
     const fetchMock = vi.fn<typeof fetch>(async (_input, init) => new Promise<Response>((_resolve, reject) => {

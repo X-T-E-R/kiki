@@ -1161,15 +1161,20 @@ describe('provider HTTP errors', () => {
 
   it('a 400 structure error is retried once with the strict projection, then succeeds (l3 + engine fallback)', async () => {
     const ctx = await newCase(M_OPENAI, 'openai-400-strict');
+    for (const [role, text] of [['user', 'prior question'], ['assistant', 'first fragment'], ['assistant', 'second fragment']] as const) {
+      await ctx.agent.appendImportedContext({ role, content: [{ type: 'text', text }], toolCalls: [] });
+    }
     resetMock(
       queueScript(jsonError(400, "tool_call_id 'call_x' not found"), OK_OPENAI),
     );
 
     await promptAndWait(ctx, [{ type: 'text', text: 'hello' }]);
 
-    // llmRequester recognizes the adjacency rejection and resends with the
-    // strict projection before the loop ever sees an error.
     expect(requests).toHaveLength(2);
+    const assistantContent = (index: number) => openAiMessages(index)
+      .filter(message => message['role'] === 'assistant').map(message => JSON.stringify(message['content']));
+    expect(assistantContent(0)).toEqual([expect.stringContaining('first fragment'), expect.stringContaining('second fragment')]);
+    expect(assistantContent(1)).toEqual([expect.stringMatching(/first fragment.*second fragment/su)]);
     expect(ctx.payloads('prompt.completed')[0]?.['reason']).toBe('completed');
     expect(ctx.payloads('error')).toHaveLength(0);
   }, 30_000);

@@ -1672,6 +1672,11 @@ describe('server-v2 /api prompts', () => {
       content: [{ type: 'text', text: 'durable prompt before corruption' }],
     });
     expect(first.body.code, first.body.msg).toBe(0);
+    const waitForPublication = (promptId: string) => vi.waitFor(async () => {
+      const point = await call('GET', `/api/sessions/${id}/prompts/${promptId}?admission=durable`);
+      expect(point.body).toMatchObject({ code: 0, data: { admission: 'admitted' } });
+    }, { timeout: 5_000 });
+    await waitForPublication('corrupt-recover-p1');
 
     const storage = fixture.server!.core.accessor.get(IFileSystemStorageService);
     const summary = await fixture.server!.core.accessor.get(ISessionIndex).get(id);
@@ -1680,7 +1685,28 @@ describe('server-v2 /api prompts', () => {
     await storage.write(ingressScope, 'index.json', Buffer.from('{broken-index', 'utf8'));
     await storage.write(`${ingressScope}/pages`, '0.json', Buffer.from('{broken-page', 'utf8'));
 
-    const listed = await call<{ ingress?: PromptItemWire[] }>('GET', `/api/sessions/${id}/prompts?admission=durable`);
+    const list = () => call<{ ingress?: PromptItemWire[] }>('GET', `/api/sessions/${id}/prompts?admission=durable`);
+    const write = storage.write.bind(storage);
+    const backup = vi.spyOn(storage, 'write').mockImplementation(async (...args) => {
+      if (args[0] === ingressScope && args[1].startsWith('index.json.corrupt-')) throw new Error('backup write failed');
+      return write(...args);
+    });
+    try {
+      expect((await list()).body.code).not.toBe(0);
+      expect(Buffer.from((await storage.read(ingressScope, 'index.json'))!).toString()).toBe('{broken-index');
+    } finally { backup.mockRestore(); }
+    const listFiles = storage.list.bind(storage);
+    const listing = vi.spyOn(storage, 'list').mockImplementation(async (...args) => {
+      if (args[0] === `${ingressScope}/requests`) throw new Error('request directory unavailable');
+      return listFiles(...args);
+    });
+    try {
+      expect((await list()).body.code).not.toBe(0);
+      expect(Buffer.from((await storage.read(ingressScope, 'index.json'))!).toString()).toBe('{broken-index');
+      expect(Buffer.from((await storage.read(`${ingressScope}/pages`, '0.json'))!).toString()).toBe('{broken-page');
+    } finally { listing.mockRestore(); }
+
+    const listed = await list();
     expect(listed.body.code, listed.body.msg).toBe(0);
     expect(listed.body.data.ingress?.map((item) => item.prompt_id)).toEqual(['corrupt-recover-p1']);
 
@@ -1690,20 +1716,23 @@ describe('server-v2 /api prompts', () => {
       content: [{ type: 'text', text: 'durable prompt after recovery' }],
     });
     expect(second.body.code, second.body.msg).toBe(0);
+    await waitForPublication('corrupt-recover-p2');
 
     const listedAfter = await call<{ ingress?: PromptItemWire[] }>('GET', `/api/sessions/${id}/prompts?admission=durable`);
     expect(listedAfter.body.code, listedAfter.body.msg).toBe(0);
     expect(listedAfter.body.data.ingress?.map((item) => item.prompt_id)).toEqual(['corrupt-recover-p1', 'corrupt-recover-p2']);
 
-    const requestFiles = (await storage.list(`${ingressScope}/requests`)).filter((f) => f.endsWith('.json') && !f.includes('.corrupt-'));
-    expect(requestFiles.length).toBeGreaterThanOrEqual(2);
-    const corruptedReqFile = requestFiles[0]!;
+    const page = await fixture.server!.core.accessor.get(IAtomicDocumentStore).get<{ keys: string[] }>(`${ingressScope}/pages`, '0.json');
+    const corruptedReqFile = `${page!.keys[1]}.json`;
     await storage.write(`${ingressScope}/requests`, corruptedReqFile, Buffer.from('{corrupt-request', 'utf8'));
+    const held = await call<PromptItemWire>('GET', `/api/sessions/${id}/prompts/corrupt-recover-p2?admission=durable`);
+    expect(held.body).toMatchObject({ code: 0, data: { prompt_id: 'corrupt-recover-p2', admission: 'held' } });
     await storage.write(ingressScope, 'index.json', Buffer.from('{broken-index-2', 'utf8'));
 
     const listedHeld = await call<{ ingress?: Array<PromptItemWire & { admission?: string }> }>('GET', `/api/sessions/${id}/prompts?admission=durable`);
     expect(listedHeld.body.code, listedHeld.body.msg).toBe(0);
-    expect(listedHeld.body.data.ingress?.some((item) => item.admission === 'held')).toBe(true);
+    expect(listedHeld.body.data.ingress?.map((item) => item.prompt_id)).toEqual(['corrupt-recover-p1', 'corrupt-recover-p2']);
+    expect(listedHeld.body.data.ingress?.[1]?.admission).toBe('held');
     const reqFilesAfter = await storage.list(`${ingressScope}/requests`);
     expect(reqFilesAfter.some((f) => f.startsWith(`${corruptedReqFile}.corrupt-`))).toBe(true);
 

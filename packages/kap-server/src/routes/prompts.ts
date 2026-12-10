@@ -539,6 +539,7 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
         (promptId) => controller.signal.aborted ? undefined : resolveExternalSettlementFromPrompt(prompt, promptId),
         controller.signal,
       ).catch((error) => {
+        if (controller.signal.aborted) return;
         core.accessor.get(ILogService).warn('failed to reconcile persisted external prompt holds', {
           sessionId,
           agentId: agent.id,

@@ -61,6 +61,7 @@ function toWirePage(page: GlobalSearchPage): SearchMessagesResponse {
       indexed_sessions: page.indexState.indexedSessions,
       total_sessions: page.indexState.totalSessions,
       documents: page.indexState.documents,
+      has_quarantined_files: page.indexState.hasQuarantinedFiles,
       stale: page.indexState.stale,
       degraded: page.indexState.degraded,
       reason: page.indexState.reason,

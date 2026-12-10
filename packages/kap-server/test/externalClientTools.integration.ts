@@ -98,7 +98,12 @@ async function submitted(){return (await readFile(join(root,'submitted.log'),'ut
 describe('script tool access',()=>{
   it('uses only the connection credential, enforces catalog grants and rejects revoked connections',async()=>{
     await setup(['Read']);
-    expect((await request('/tools')).data.tools.map((tool:any)=>tool.name)).toContain('Read');
+    const read = (await request('/tools')).data.tools.find((tool: { name: string }) => tool.name === 'Read');
+    expect(read.inputSchema.properties).toMatchObject({
+      session_ref: { type: 'string' }, idempotency_key: { type: 'string' },
+      arguments: { properties: { path: { type: 'string' } } },
+    });
+    expect(read.inputSchema.properties.arguments.properties).not.toHaveProperty('_kiki');
     expect(await request('/tools/Write:call',{arguments:{path:join(workspace,'denied.txt'),content:'never'},session_ref:ref,idempotency_key:'denied'})).toMatchObject({code:40001,details:{code:'tool_unavailable'}});
     const ownerTokenResponse=await authedFetch(server,base,'/api/external-clients/tools');expect(ownerTokenResponse.status).toBe(401);
     expect((await fetch(`${base}/api/config`,{headers:{authorization:`Bearer ${token}`}})).status).toBe(401);

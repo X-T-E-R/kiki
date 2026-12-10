@@ -60,6 +60,7 @@ import { ulid } from 'ulid';
 import { WebSocket as WsWebSocket } from 'ws';
 
 import { HttpClient } from './http.js';
+import { liveServerFetch } from './live-server.js';
 import { installReverseRpcHandler } from './reverse-rpc.js';
 import { DEFAULT_FRAME_TIMEOUT_MS, waitForSessionBusy } from './wait.js';
 import { type AnyFrame, WsClient } from './ws.js';
@@ -184,7 +185,7 @@ export class DaemonClient {
     this.http = new HttpClient({
       baseUrl: this.baseUrl,
       apiPrefix: this.apiPrefix,
-      fetchImpl: opts.fetchImpl ?? fetch,
+      fetchImpl: opts.fetchImpl ?? liveServerFetch,
       reportDir: this._reportDir,
     });
   }

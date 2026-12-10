@@ -894,7 +894,8 @@ export class GlobalSearchService implements IGlobalSearchService {
         incomplete: result.incomplete,
         indexState: { state: snapshot.state, reason: snapshot.reason,
           indexedSessions: snapshot.indexedSessions, totalSessions: snapshot.totalSessions,
-          documents: snapshot.documents, stale: result.stale || undefined },
+          documents: snapshot.documents, stale: result.stale || undefined,
+          hasQuarantinedFiles: snapshot.indexerStatus?.hasQuarantinedFiles },
         unavailable: snapshot.state === 'unavailable' || undefined,
         source: 'index',
       };

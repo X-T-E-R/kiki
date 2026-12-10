@@ -125,6 +125,7 @@ export interface GlobalSearchIndexState {
    * The results are still valid — just potentially not the freshest.
    */
   readonly stale?: boolean;
+  readonly hasQuarantinedFiles?: boolean;
   /**
    * Set when the last background refresh/sync/reindex FAILED and the page is
    * served from the previous (stale) generation: the error message, for

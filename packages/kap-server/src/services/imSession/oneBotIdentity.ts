@@ -12,9 +12,7 @@ export interface OneBotIdentitySource {
 
 export function oneBotIdentityTransport(base: OneBotTransport = createOneBotWsTransport()): OneBotIdentitySource {
   let accountId: string | undefined;
-  let resolveReady!: () => void;
-  let rejectReady!: (error: unknown) => void;
-  const ready = new Promise<void>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+  const { promise: ready, resolve: resolveReady, reject: rejectReady } = Promise.withResolvers<void>();
   void ready.catch(() => undefined);
   const identify = (value: unknown) => {
     const id = typeof value === 'string' ? value : typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : '';

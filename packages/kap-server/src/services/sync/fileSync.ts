@@ -7,6 +7,7 @@ import type {
   SyncFilesImportInput,
   SyncFilesTransferReceipt,
 } from '@kiki/protocol';
+import { resolveNearestRealpath } from '../../lib/resolveNearestRealpath';
 import { packTarGz, safePortablePath, unpackTarGz } from '../portableSpace/tarArchive';
 
 const CASE_INSENSITIVE_FS = process.platform === 'win32' || process.platform === 'darwin';
@@ -180,24 +181,6 @@ function assertNotForbiddenPath(candidate: string, forbiddenRoots: readonly stri
   for (const forbidden of forbiddenRoots) {
     if (isSameOrDescendant(forbidden, candidate)) {
       throw new SyncPathForbiddenError(`Transfer path '${candidate}' is forbidden`);
-    }
-  }
-}
-
-async function resolveNearestRealpath(target: string): Promise<string> {
-  let cursor = resolve(target);
-  const trailing: string[] = [];
-  for (;;) {
-    try {
-      const resolved = await realpath(cursor);
-      return trailing.length === 0 ? resolved : join(resolved, ...trailing.toReversed());
-    } catch {
-      const parent = dirname(cursor);
-      if (parent === cursor) {
-        return trailing.length === 0 ? cursor : join(cursor, ...trailing.toReversed());
-      }
-      trailing.push(relative(parent, cursor));
-      cursor = parent;
     }
   }
 }

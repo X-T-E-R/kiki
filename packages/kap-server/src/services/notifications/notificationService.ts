@@ -20,7 +20,7 @@ import {
 } from '@nb-corp/nb-im';
 import { ensurePluginDigestReceipts, PluginDigestDelivery, prunePluginDigestReceipts } from './pluginDigestDelivery';
 import { sendProvider } from './providerDelivery';
-import { joinDeliveries } from '../../lib/joinDeliveries';
+import { joinDeliveries } from '@nb-corp/im-bridge-core';
 
 type Settings = NotificationsConfig;
 type RuntimeState = { runtime: Runtime; controller: AbortController; sends: Set<Promise<unknown>>; retirement?: Promise<void> };
@@ -682,10 +682,9 @@ function preflightSqliteOutboxSync(dbPath: string): void {
   try {
     probe = new DatabaseSync(dbPath, { readOnly: true });
     probe.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=100');
-    const row = probe.prepare('PRAGMA quick_check(1)').get() as Record<string, unknown> | undefined;
-    const result = row === undefined ? undefined : Object.values(row)[0];
+    const result = probe.prepare('PRAGMA quick_check(1)').get()?.['quick_check'];
     if (result !== 'ok') {
-      throw new Error(`SQLITE_CORRUPT: ${String(result ?? 'integrity check failed')}`);
+      throw new Error(`SQLITE_CORRUPT: ${typeof result === 'string' ? result : 'integrity check failed'}`);
     }
   } catch (error) {
     if (probe !== undefined) {

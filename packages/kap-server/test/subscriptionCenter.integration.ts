@@ -22,7 +22,7 @@ import {
   toggleSubscriptionScope,
   type PortableSpaceSubscriptionSelection,
 } from '@kiki/protocol';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { encodeAge } from '../src/services/portableSpace/ageCodec';
 import {
   computeWinnerIndex,
@@ -708,9 +708,8 @@ describe('Subscription Center v1 backend, protocol, klient & multi-source invari
     expect(elapsedMs).toBeLessThan(10);
   });
 
-  it('previews and selectively imports the real lab-base-pack.tgz when present on disk', async () => {
-    const labPackPath = 'E:/kiki-wt/.tmp/lab-kiki-pack/lab-base-pack.tgz';
-    if (!existsSync(labPackPath)) return;
+  const labPackPath = 'E:/kiki-wt/.tmp/lab-kiki-pack/lab-base-pack.tgz';
+  it.skipIf(!existsSync(labPackPath))('previews and selectively imports the real lab-base-pack.tgz', async () => {
 
     const { homeDir, klient } = await bootIsolatedServer(true);
     const labBytes = await readFile(labPackPath);
@@ -808,7 +807,8 @@ describe('Subscription Center v1 backend, protocol, klient & multi-source invari
         'enabled = false',
       ];
       if (extraPlugin) {
-        pluginsTomlLines.push('', '[[plugins]]', 'id = "sub-new-remote"', 'enabled = true');
+        pluginsTomlLines.push('', '[[plugins]]', 'id = "sub-new-remote"', 'enabled = true',
+          '', '[[plugins]]', 'id = "kiki-office"', 'enabled = true');
       }
       files.set('extensions.toml', Buffer.from(`${pluginsTomlLines.join('\n')}\n`, 'utf8'));
       files.set('plugins/sub-bundled-demo/kimi.plugin.json', Buffer.from(JSON.stringify({
@@ -905,6 +905,28 @@ describe('Subscription Center v1 backend, protocol, klient & multi-source invari
     const bgSource = sourcesAfterBg.items.find((item) => item.id === sourceId)!;
     expect(bgSource.etag).toBe('"plug-v1"');
     expect(bgSource.needsReconcile).toBe(true);
+
+    const edit = await klient.rest!.portableSpaces.previewSource(sourceId);
+    const previewPlugin = pluginService.previewPlugin.bind(pluginService);
+    let failure = 'offline during selection update';
+    const offline = vi.spyOn(pluginService, 'previewPlugin').mockImplementation((input) => {
+      if (input.source.includes('kiki-office')) return Promise.reject(new Error(failure));
+      return previewPlugin(input);
+    });
+    try {
+      const patched = await klient.rest!.portableSpaces.patchSource(sourceId, {
+        previewToken: edit.previewToken, selection: edit.defaultSelection, cleanupDeselected: false, createBackup: false,
+      });
+      expect(patched.source.pendingOfficialPlugins).toContain('kiki-office');
+      expect(patched.source.lastSyncError).toContain(failure);
+      failure = 'offline during conditional retry';
+      const retry = await klient.rest!.portableSpaces.syncSubscription(sourceId, { force: false }, { view: 'center-v1' });
+      expect(retry).toMatchObject({
+        status: 'not_modified', source: { pendingOfficialPlugins: ['kiki-office'], lastSyncError: expect.stringContaining(failure) },
+      });
+    } finally {
+      offline.mockRestore();
+    }
 
     const removePreview = await klient.rest!.portableSpaces.previewRemoveSource(sourceId);
     await klient.rest!.portableSpaces.removeReviewedSource(sourceId, {

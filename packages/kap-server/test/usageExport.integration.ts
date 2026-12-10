@@ -625,7 +625,12 @@ describe('usage export real source → SQLite outbox → loopback receiver → d
     const d = await destination(f.service, r.endpoint, r.port); await enable(f.service, d.id); const batch = f.store.take(d.id, 200, 1_048_576)!;
     const receipt = r.receiver.apply(batch); for (let i = 0; i < 100; i++) expect(r.receiver.apply(batch).items[0]!.status).toBe('duplicate');
     await f.write(s.id, 'main', [record(T + 1, 5)]); await f.service.scan(true); expect(f.store.take(d.id, 200, 1_048_576)).toEqual(batch);
-    await f.restart(); expect(f.store.take(d.id, 200, 1_048_576)).toEqual(batch); f.store.acknowledge(d.id, receipt, Date.now());
+    const installationKey = f.store.installationKey();
+    await f.service.close();
+    await writeFile(join(f.home, 'export.sqlite.writer.sqlite'), Buffer.alloc(8192, 0x5a));
+    await f.restart();
+    expect(f.store.installationKey()).toBe(installationKey);
+    expect(f.store.take(d.id, 200, 1_048_576)).toEqual(batch); f.store.acknowledge(d.id, receipt, Date.now());
     const lower = f.store.take(d.id, 200, 1_048_576)!; expect(lower.items[0]!.revision).toBe(2); expect(lower.items[0]!.bucket!.tokens.input_other).toBe(5); f.store.acknowledge(d.id, r.receiver.apply(lower), Date.now());
     f.service.withdraw(d.id, true); const deletion = f.store.take(d.id, 200, 1_048_576)!; expect(deletion.items[0]!.operation).toBe('delete'); f.store.acknowledge(d.id, r.receiver.apply(deletion), Date.now());
     expect(r.receiver.apply(lower).items[0]!.status).toBe('stale'); expect(r.receiver.read(deletion.items[0]!.stream_id, deletion.items[0]!.bucket_id)!.operation).toBe('delete');

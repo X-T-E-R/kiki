@@ -214,14 +214,12 @@ async function forwardLocalHomeUpstream(
   resolveRequest: () => Promise<{ readonly upstreamUrl: string; readonly headers: Headers }>,
 ): Promise<unknown> {
   const controller = new AbortController();
-  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let stream: Readable | undefined;
   let streaming = false;
   let cleaned = false;
   const stop = () => {
     if (!reply.raw.writableEnded) {
       controller.abort();
-      void reader?.cancel().catch(() => {});
       stream?.destroy();
     }
   };
@@ -261,27 +259,10 @@ async function forwardLocalHomeUpstream(
     if (contentType.includes('application/x-ndjson') || contentType.includes('text/event-stream')) {
       reply.raw.socket?.setNoDelay(true);
     }
-    const bodyReader = upstream.body.getReader();
-    reader = bodyReader;
-    const responseStream = Readable.from(
-      (async function* () {
-        try {
-          for (;;) {
-            const next = await bodyReader.read();
-            if (next.done) break;
-            yield next.value;
-          }
-        } finally {
-          await bodyReader.cancel().catch(() => {});
-          bodyReader.releaseLock();
-          cleanup();
-        }
-      })(),
-    );
-    stream = responseStream;
-    responseStream.once('close', cleanup);
+    stream = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]);
+    stream.once('close', cleanup);
     streaming = true;
-    return await reply.code(upstream.status).send(responseStream);
+    return await reply.code(upstream.status).send(stream);
   } catch (error) {
     cleanup();
     if (controller.signal.aborted && reply.raw.destroyed) {

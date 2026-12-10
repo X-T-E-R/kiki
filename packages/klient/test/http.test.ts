@@ -971,7 +971,7 @@ describe('http transport', () => {
     });
     await Promise.resolve();
     controller.abort(new Error('caller cancelled'));
-    await expect(call).rejects.toThrow('aborted');
+    await expect(call).rejects.toBe(controller.signal.reason);
     expect(signals[1]?.aborted).toBe(true);
     await channel.close();
   });
@@ -1055,7 +1055,7 @@ describe('http transport', () => {
       await Promise.resolve();
       caller.abort(new Error('caller cancelled'));
       const cancelledFailure = await cancelled;
-      expect(cancelledFailure).toMatchObject({ name: 'AbortError', message: 'body cancelled' });
+      expect(cancelledFailure).toBe(caller.signal.reason);
       expect(signals[0]?.aborted).toBe(true);
 
       const closing = channel.call({}, 'service', 'bodyClosed', [], { timeoutMs: 0 })
@@ -1292,7 +1292,9 @@ describe('http transport', () => {
     let fetchCount = 0;
     const fetchMock = vi.fn((_url: string | URL, init?: RequestInit) => {
       fetchCount += 1;
-      const body = JSON.parse(String(init?.body ?? '{}')) as { calls?: Array<{ id: string }> };
+      const text = init?.body ?? '{}';
+      if (typeof text !== 'string') throw new TypeError('Expected a JSON request body');
+      const body = JSON.parse(text) as { calls?: Array<{ id: string }> };
       return new Promise<Response>((resolve, reject) => {
         init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
         resolveFetch = (res) => resolve(res);

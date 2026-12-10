@@ -278,6 +278,8 @@ describe('server-v2 /api/sessions/{sid}/terminals', () => {
       await subscription.ready;
       const sid = await createSession(work!);
       const other = await createSession(work!);
+      await expect(klient.terminal.createTerminal(sid, { runtime_id: 'missing-runtime' })).rejects.toThrow();
+      expect(processes).toHaveLength(0);
       const term = await klient.terminal.createTerminal(sid, { cols: 100, rows: 30 });
       expect((await klient.terminal.listTerminals(sid)).items.map((item) => item.id)).toEqual([term.id]);
       expect((await klient.terminal.getTerminal(sid, term.id)).cols).toBe(100);

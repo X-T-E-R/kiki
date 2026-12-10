@@ -355,7 +355,7 @@ describe('AcpProcessClient Antigravity 1.5+ steering, usage aggregation, logout,
               sessionId: 'agy-1',
               update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'P1:' } },
             });
-            return await new Promise((resolve) => {
+            return new Promise((resolve) => {
               finishP1 = resolve;
               resolveP1();
             });
@@ -367,7 +367,7 @@ describe('AcpProcessClient Antigravity 1.5+ steering, usage aggregation, logout,
             sessionId: 'agy-1',
             update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'P2:done' } },
           });
-          return await new Promise((resolve) => {
+          return new Promise((resolve) => {
             finishP2 = resolve;
             resolveP2();
           });
@@ -396,16 +396,22 @@ describe('AcpProcessClient Antigravity 1.5+ steering, usage aggregation, logout,
       const eventsPromise = collectEvents(turn.events);
       await p1Started;
 
-      const steered = await client.steer([{ type: 'text', text: 'steer now' }]);
-      expect(steered).toBe(true);
+      const receipts: string[] = [];
+      const steered = client.steer([{ type: 'text', text: 'steer now' }], {
+        foregroundTimeoutMs: 5,
+        onReceipt: (decision) => { receipts.push(decision); },
+      });
+      expect(await steered).toBe('unknown');
       expect(cancelCount).toBe(0);
 
       finishP1({ stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 } });
       await p2Started;
+      expect(receipts).toEqual([]);
 
       finishP2({ stopReason: 'end_turn', usage: { inputTokens: 250, outputTokens: 40, totalTokens: 290 } });
       const [result, events] = await Promise.all([turn.completion, eventsPromise]);
 
+      expect(receipts).toEqual(['delivered']);
       expect(promptCalls).toBe(3);
       expect(cancelCount).toBe(0);
       expect(result.response.usage).toEqual({ inputTokens: 350, outputTokens: 60, totalTokens: 410 });
@@ -628,7 +634,7 @@ describe('AcpProcessClient Antigravity 1.5+ steering, usage aggregation, logout,
             sessionId: 'agy-f2',
             update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'P2:survived' } },
           });
-          return await new Promise((resolve) => {
+          return new Promise((resolve) => {
             finishP2 = resolve;
             resolveP2Started();
           });
@@ -646,7 +652,7 @@ describe('AcpProcessClient Antigravity 1.5+ steering, usage aggregation, logout,
             pendingCalls += 1;
             if (pendingCalls === 1) {
               pendingCheckStarted();
-              return await new Promise<boolean>((resolve) => {
+              return new Promise<boolean>((resolve) => {
                 resolvePendingCheck = resolve;
               });
             }
@@ -665,8 +671,7 @@ describe('AcpProcessClient Antigravity 1.5+ steering, usage aggregation, logout,
       const eventsPromise = collectEvents(turn.events);
       await pendingWaiting;
 
-      const steered = await client.steer([{ type: 'text', text: 'second' }]);
-      expect(steered).toBe(true);
+      const steered = client.steer([{ type: 'text', text: 'second' }]);
       await p2Started;
 
       resolvePendingCheck(false);
@@ -675,6 +680,7 @@ describe('AcpProcessClient Antigravity 1.5+ steering, usage aggregation, logout,
 
       finishP2({ stopReason: 'end_turn', usage: { inputTokens: 200, outputTokens: 35, totalTokens: 235 } });
       const [result, events] = await Promise.all([turn.completion, eventsPromise]);
+      expect(await steered).toBe(true);
       expect(result.response.usage).toEqual({ inputTokens: 300, outputTokens: 50, totalTokens: 350 });
       expect(result.promptUsages).toHaveLength(2);
       const texts = events.filter((e) => e.type === 'message.delta').map((e) => e.content.type === 'text' ? e.content.text : '');

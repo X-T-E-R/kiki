@@ -1578,8 +1578,9 @@ describe('native HTTP response lifecycle', () => {
   });
 
   it('distinguishes a complete malformed document from a server failure envelope', async () => {
-    handler = (response) => response.end('{broken');
-    await expect(channel.rest.meta()).rejects.toMatchObject({ code: 200, message: 'HTTP 200 — non-JSON response' });
+    const requestId = ulid();
+    handler = (response) => response.setHeader('x-request-id', requestId).end('{broken');
+    await expect(channel.rest.meta()).rejects.toMatchObject({ code: 200, message: 'HTTP 200 — non-JSON response', requestId });
     handler = (response) => {
       response.writeHead(500, { 'content-type': 'application/json' });
       response.end(JSON.stringify({ code: 50001, msg: 'upstream failed', request_id: 'server-failure' }));

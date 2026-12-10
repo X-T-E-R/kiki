@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { usageExportDestinationSchema, usageExportItemSchema, usageExportReceiptSchema, type UsageExportBatch, type UsageExportDestination, type UsageExportItem, type UsageExportQueue, type UsageExportReceipt } from '@kiki/protocol';
@@ -47,15 +47,9 @@ function isSqliteCorruptionError(error: unknown): boolean {
 
 function quarantineSqliteDatabaseSync(dbPath: string): void {
   const stamp = Date.now();
-  if (existsSync(dbPath)) {
-    try {
-      renameSync(dbPath, `${dbPath}.corrupt-${stamp}`);
-    } catch {
-      rmSync(dbPath, { force: true });
-    }
+  for (const suffix of ['', '-wal', '-shm']) {
+    if (existsSync(dbPath + suffix)) renameSync(dbPath + suffix, `${dbPath}.corrupt-${stamp}${suffix}`);
   }
-  rmSync(`${dbPath}-wal`, { force: true });
-  rmSync(`${dbPath}-shm`, { force: true });
 }
 
 /** Source staging is connection-local and file-backed; restart rebuilds it. Publication commits durable sources, metadata and outbox revisions in one FULL-synchronous transaction before bounded staging cleanup. */
@@ -79,14 +73,28 @@ export class UsageExportStore {
   }
   constructor(path: string, private readonly legacyDisabled?: boolean) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    const electionPath = `${path}.writer.sqlite`;
     try {
-      this.initDatabases(path);
+      try {
+        this.openElection(electionPath);
+      } catch (error) {
+        if (!isSqliteCorruptionError(error)) throw error;
+        this.election?.close();
+        quarantineSqliteDatabaseSync(electionPath);
+        this.openElection(electionPath);
+      }
+      try {
+        this.openLedger(path);
+      } catch (error) {
+        if (!this.elected || !isSqliteCorruptionError(error)) throw error;
+        this.stmts.clear();
+        this.db?.close();
+        quarantineSqliteDatabaseSync(path);
+        this.openLedger(path);
+      }
     } catch (error) {
-      if (!isSqliteCorruptionError(error)) throw error;
       this.closeHandlesQuietly();
-      quarantineSqliteDatabaseSync(path);
-      quarantineSqliteDatabaseSync(`${path}.writer.sqlite`);
-      this.initDatabases(path);
+      throw error;
     }
   }
   private closeHandlesQuietly(): void {
@@ -100,28 +108,18 @@ export class UsageExportStore {
     }
     this.elected = false;
   }
-  private initDatabases(path: string): void {
-    const electionPath = `${path}.writer.sqlite`;
-    try {
-      this.election = new DatabaseSync(electionPath);
-      this.election.exec('PRAGMA busy_timeout=0');
-    } catch (error) {
-      if (!isSqliteCorruptionError(error)) throw error;
-      if (this.election !== undefined) {
-        try { this.election.close(); } catch {}
-      }
-      quarantineSqliteDatabaseSync(electionPath);
-      this.election = new DatabaseSync(electionPath);
-      this.election.exec('PRAGMA busy_timeout=0');
-    }
-    let writer = false;
+  private openElection(path: string): void {
+    this.election = new DatabaseSync(path);
+    this.election.exec('PRAGMA busy_timeout=0');
     try {
       this.election.exec('BEGIN IMMEDIATE');
-      writer = true;
+      this.elected = true;
     } catch (error) {
       if (isSqliteCorruptionError(error)) throw error;
     }
-    this.elected = writer;
+  }
+  private openLedger(path: string): void {
+    const writer = this.elected;
     this.db = new DatabaseSync(path);
     this.db.exec('PRAGMA busy_timeout=250;');
     if (writer) {

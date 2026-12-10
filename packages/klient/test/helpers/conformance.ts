@@ -517,11 +517,7 @@ export function defineKlientConformance(
       const sub = target.klient.events.on('kosong.providers.changed', (event) => {
         events.push(event);
       });
-      // Give the subscription a wire round-trip (memory is synchronous; ipc
-      // and http's lazy WS need a frame exchange).
-      await new Promise((resolve) => {
-        setTimeout(resolve, 300);
-      });
+      await sub.ready;
 
       const name = '__klient_conformance__';
       try {
@@ -694,10 +690,7 @@ export function defineKlientConformance(
       const sub = target.klient.events.on('kosong.models.changed', (event) => {
         events.push(event);
       });
-      // See kosong.providers.changed above — give the subscription a wire round-trip.
-      await new Promise((resolve) => {
-        setTimeout(resolve, 300);
-      });
+      await sub.ready;
 
       const id = '__klient_conformance__';
       try {

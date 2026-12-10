@@ -20,6 +20,7 @@ import { encodeTerm, encodeTerms } from './terms';
 
 const CHUNK = 1 << 20;
 const MAX_LINE = 8 << 20;
+const QUARANTINE_STRIKES = 2;
 const MAX_BATCH_DOCS = 500;
 const MAX_BATCH_CHARS = 4 << 20;
 const BINARY = /data:[^;\s]+;base64,|[A-Za-z0-9+/]{256,}={0,2}/gi;
@@ -84,6 +85,7 @@ export interface SqliteSyncStatus {
   readonly peakWalBytes: number;
   readonly wireBytesRead: number;
   readonly wireFilesRead: number;
+  readonly hasQuarantinedFiles?: boolean;
   readonly indexedSessions?: number;
   readonly documents?: number;
 }
@@ -194,7 +196,7 @@ export class SqliteSearchIndex {
         db.prepare("INSERT INTO file_failures(path,strikes,error) VALUES(?,1,'indexer exited while indexing') ON CONFLICT(path) DO UPDATE SET strikes=strikes+1,error=excluded.error")
           .run(inflight.v);
         const failure = db.prepare('SELECT strikes FROM file_failures WHERE path=?').get(inflight.v) as { strikes: number };
-        if (failure.strikes >= 2) db.prepare("UPDATE files SET policy='quarantined' WHERE path=?").run(inflight.v);
+        if (failure.strikes >= QUARANTINE_STRIKES) db.prepare("UPDATE files SET policy='quarantined' WHERE path=?").run(inflight.v);
         db.prepare("DELETE FROM meta WHERE k='inflight'").run();
         db.exec('COMMIT');
       } catch (error) { db.exec('ROLLBACK'); throw error; }
@@ -230,6 +232,7 @@ export class SqliteSearchIndex {
     if (this.readOnly || this.countsDirty) this.refreshCounts();
     return { state: this.walStuck ? 'wal_stuck' : 'ready', walBytes,
       peakWalBytes: this.peakWal, wireBytesRead: this.readBytes, wireFilesRead: this.readFiles.size,
+      hasQuarantinedFiles: this.stmt("SELECT 1 FROM files WHERE path IN (SELECT path FROM file_failures WHERE strikes >= ?) AND policy='quarantined' LIMIT 1").get(QUARANTINE_STRIKES) !== undefined,
       indexedSessions: this.cachedSessions, documents: this.cachedDocuments };
   }
 
@@ -573,7 +576,7 @@ export class SqliteSearchIndex {
       return;
     }
     const failure = this.stmt('SELECT strikes FROM file_failures WHERE path=?').get(path) as { strikes: number } | undefined;
-    if (failure && failure.strikes >= 2) {
+    if (failure && failure.strikes >= QUARANTINE_STRIKES) {
       if (!file) db.prepare("INSERT INTO files(session_id,agent_id,path,ino,size,mtime_ms,offset,tail_hash,turn_next,turn_has,step_state,policy) VALUES(?,?,?,?,?,?,0,NULL,0,0,?,'quarantined')")
         .run(session.id, agentId, path, String(st.ino), fileSize, st.mtimeMs, JSON.stringify(EMPTY_STEP));
       else if (file.policy !== 'quarantined') db.prepare("UPDATE files SET policy='quarantined' WHERE id=?").run(file.id);

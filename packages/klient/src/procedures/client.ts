@@ -14,6 +14,7 @@ interface Envelope<T> {
   readonly msg: string;
   readonly data?: T;
   readonly details?: unknown;
+  readonly request_id?: string;
 }
 
 export interface SeatCallOptions {
@@ -70,6 +71,7 @@ export class SeatKlientError extends Error {
     readonly code: number,
     message: string,
     readonly details?: unknown,
+    readonly requestId?: string,
   ) {
     super(message);
     this.name = 'SeatKlientError';
@@ -141,7 +143,7 @@ export function createSeatKlient(options: CreateSeatKlientOptions): SeatKlient {
       const envelope = await readBoundedJsonBody(response, Infinity, controller.signal) as Envelope<unknown>;
       controller.signal.throwIfAborted();
       if (!response.ok || envelope.code !== 0) {
-        throw new SeatKlientError(envelope.code, envelope.msg, envelope.details);
+        throw new SeatKlientError(envelope.code, envelope.msg, envelope.details, envelope.request_id);
       }
       const output = procedure.outputSchema.parse(envelope.data) as DelegationProcedureOutput<Name>;
       if (timeoutMs > 0 && Date.now() - startedAt >= timeoutMs) timeout();

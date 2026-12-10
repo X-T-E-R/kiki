@@ -124,12 +124,7 @@ async function runOwnedOfficeCli(
     if (error !== undefined) rejectFinish(error);
     else resolveFinish(result!);
   };
-  let resolveFinish: (result: OfficeCliRun) => void = () => {};
-  let rejectFinish: (error: Error) => void = () => {};
-  const done = new Promise<OfficeCliRun>((resolve, reject) => {
-    resolveFinish = resolve;
-    rejectFinish = reject;
-  });
+  const { promise: done, resolve: resolveFinish, reject: rejectFinish } = Promise.withResolvers<OfficeCliRun>();
   const afterStop = (result?: OfficeCliRun): void => {
     void stopping!.then(
       () => { finish(preferred, preferred === undefined ? result : undefined); },

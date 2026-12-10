@@ -1,3 +1,4 @@
+/// <reference lib="es2025.regexp" />
 import { readFile, stat } from 'node:fs/promises';
 
 import {
@@ -167,10 +168,6 @@ export function antigravitySecurityWarning(option: PermissionOption): string | u
 
 const PROXIED_MCP_TITLE = /^MCP Tool (?<tool>[A-Za-z0-9_]+)\??$/;
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 export function isAntigravityManagedMcpRequest(
   request: RequestPermissionRequest,
   leasedServerName: string,
@@ -185,7 +182,7 @@ export function isAntigravityManagedMcpRequest(
   if (typeof rawInput?.['CommandLine'] === 'string' || typeof rawInput?.['command_line'] === 'string') {
     return false;
   }
-  const directPattern = new RegExp(`^Run mcp_${escapeRegExp(leasedServerName)}_(?<tool>[A-Za-z0-9_]+)\\??$`);
+  const directPattern = new RegExp(`^Run mcp_${RegExp.escape(leasedServerName)}_(?<tool>[A-Za-z0-9_]+)\\??$`);
   return directPattern.test(title);
 }
 
@@ -316,8 +313,8 @@ export function isCutAntigravityToolText(text: string): boolean {
 
 export function stripAntigravitySystemMessages(text: string): string {
   return text
-    .replace(/<system_message\b[^>]*>[\s\S]*?<\/system_message>/gi, '')
-    .replace(/<system_message\b[^>]*>[\s\S]*$/gi, '');
+    .replaceAll(/<system_message\b[^>]*>[\s\S]*?<\/system_message>/gi, '')
+    .replaceAll(/<system_message\b[^>]*>[\s\S]*$/gi, '');
 }
 
 export function stripAntigravityToolSummary(value: unknown): unknown {

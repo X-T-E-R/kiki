@@ -51,6 +51,7 @@ export async function startStorageMaintenance(input: StorageMaintenanceInput): P
   const { options, homeDir, host, registration, logger } = input;
   const registry = new ConnectionRegistry();
   const audience = new ConnectionAudience(input.admission, input.localOwnerToken, input.validateCredential, () => 'main');
+  const pendingTurnSubscriptions = new Set<(server: RunningServer) => void>();
   let normal: RunningServer | undefined;
   let app: FastifyInstance;
   let web: WebAccess;
@@ -76,6 +77,8 @@ export async function startStorageMaintenance(input: StorageMaintenanceInput): P
         await input.remoteConnections.close();
         input.admission.closeAll();
       }, signal);
+      for (const attach of pendingTurnSubscriptions) attach(normal);
+      pendingTurnSubscriptions.clear();
       void normal.exitReceipt.then((receipt) => { if (!closing) finish(receipt); });
     } catch (error) {
       if (!closing && !app.server.listening) await listen();
@@ -157,6 +160,7 @@ export async function startStorageMaintenance(input: StorageMaintenanceInput): P
   function close(): Promise<void> {
     if (closeFlight !== undefined) return closeFlight;
     closing = true;
+    pendingTurnSubscriptions.clear();
     closeFlight = (async () => {
       try {
         const errors: unknown[] = [];
@@ -190,7 +194,16 @@ export async function startStorageMaintenance(input: StorageMaintenanceInput): P
     subscribeTurnSummary: (listener) => {
       if (normal !== undefined) return normal.subscribeTurnSummary(listener);
       listener({ active: 0, executing: false, pendingInteraction: false });
-      return () => {};
+      let unsubscribe: (() => void) | undefined;
+      const attach = (server: RunningServer) => {
+        unsubscribe = server.subscribeTurnSummary((summary) => {
+          try { listener(summary); }
+          catch (error) { logger.warn({ err: error }, 'turn summary listener failed'); }
+        });
+        if (!pendingTurnSubscriptions.has(attach)) unsubscribe();
+      };
+      pendingTurnSubscriptions.add(attach);
+      return () => { pendingTurnSubscriptions.delete(attach); unsubscribe?.(); unsubscribe = undefined; };
     },
     cancelActiveTurns: () => normal?.cancelActiveTurns() ?? 0,
     close,

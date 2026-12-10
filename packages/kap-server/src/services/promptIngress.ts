@@ -442,13 +442,10 @@ export class PromptIngress {
       try { return await operation(); } finally { await lock.release(); }
     });
   }
-  private async quarantineCorruptDoc(scope: string, key: string): Promise<void> {
+  private async backUpCorruptDoc(scope: string, key: string): Promise<void> {
     const storage = this.core.accessor.get(IFileSystemStorageService);
-    const bytes = await storage.read(scope, key).catch(() => undefined);
-    if (bytes !== undefined) {
-      await storage.write(scope, `${key}.corrupt-${Date.now()}`, bytes).catch(() => {});
-      await storage.delete(scope, key).catch(() => {});
-    }
+    const bytes = await storage.read(scope, key);
+    if (bytes !== undefined) await storage.write(scope, `${key}.corrupt-${Date.now()}`, bytes);
   }
   private isValidEntry(value: unknown): value is Entry {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
@@ -491,7 +488,7 @@ export class PromptIngress {
   private async quarantineRequestAsHeld(target: Target, key: string, ordinal: number): Promise<Entry> {
     const scope = `${target.scope}/prompt-ingress/requests`;
     const fileKey = `${key}.json`;
-    await this.quarantineCorruptDoc(scope, fileKey);
+    await this.backUpCorruptDoc(scope, fileKey);
     let recoveredPayload: PromptSubmission | undefined;
     try {
       const rawPayload = await this.documents().get<unknown>(`${target.scope}/prompt-ingress/payloads`, fileKey);
@@ -503,7 +500,9 @@ export class PromptIngress {
       ) {
         recoveredPayload = rawPayload as PromptSubmission;
       }
-    } catch {}
+    } catch (error) {
+      if (!isStorageError(error, StorageErrors.codes.STORAGE_DECODE_FAILED)) throw error;
+    }
     const promptId = typeof recoveredPayload?.prompt_id === 'string' && recoveredPayload.prompt_id.length > 0
       ? recoveredPayload.prompt_id
       : key;
@@ -543,7 +542,9 @@ export class PromptIngress {
       if (!isStorageError(error, StorageErrors.codes.STORAGE_DECODE_FAILED)) throw error;
     }
     this.core.accessor.get(ILogService).warn('prompt ingress quarantining corrupt request document as held', { scope, key: fileKey });
-    return this.quarantineRequestAsHeld(target, key, fallbackOrdinal ?? 0);
+    if (fallbackOrdinal !== undefined) return this.quarantineRequestAsHeld(target, key, fallbackOrdinal);
+    await this.rebuildIndexAndPages(target);
+    return this.documents().get<Entry>(scope, fileKey);
   }
   private async readIndexOrRebuild(target: Target): Promise<Index> {
     const scope = `${target.scope}/prompt-ingress`;
@@ -555,7 +556,7 @@ export class PromptIngress {
       if (!isStorageError(error, StorageErrors.codes.STORAGE_DECODE_FAILED)) throw error;
     }
     this.core.accessor.get(ILogService).warn('prompt ingress quarantining corrupt index document', { scope, key: INDEX_KEY });
-    await this.quarantineCorruptDoc(scope, INDEX_KEY);
+    await this.backUpCorruptDoc(scope, INDEX_KEY);
     return this.rebuildIndexAndPages(target);
   }
   private async readPageOrRebuild(target: Target, pageNumber: number): Promise<IndexPage | undefined> {
@@ -569,7 +570,7 @@ export class PromptIngress {
       if (!isStorageError(error, StorageErrors.codes.STORAGE_DECODE_FAILED)) throw error;
     }
     this.core.accessor.get(ILogService).warn('prompt ingress quarantining corrupt page document', { scope, key: fileKey });
-    await this.quarantineCorruptDoc(scope, fileKey);
+    await this.backUpCorruptDoc(scope, fileKey);
     await this.rebuildIndexAndPages(target);
     return this.documents().get<IndexPage>(scope, fileKey);
   }
@@ -577,7 +578,7 @@ export class PromptIngress {
     const storage = this.core.accessor.get(IFileSystemStorageService);
     const requestsScope = `${target.scope}/prompt-ingress/requests`;
     const pagesScope = `${target.scope}/prompt-ingress/pages`;
-    const files = await storage.list(requestsScope).catch(() => [] as readonly string[]);
+    const files = await storage.list(requestsScope);
     const pageMap = new Map<number, (string | null)[]>();
     const corruptKeys: string[] = [];
     let maxOrdinal = -1;
@@ -614,12 +615,12 @@ export class PromptIngress {
       const heldEntry = await this.quarantineRequestAsHeld(target, key, maxOrdinal + 1);
       placeEntry(heldEntry);
     }
-    const existingPages = await storage.list(pagesScope).catch(() => [] as readonly string[]);
+    const existingPages = await storage.list(pagesScope);
     for (const filename of existingPages) {
       if (!filename.endsWith('.json') || filename.includes('.corrupt-')) continue;
       const num = Number(filename.slice(0, -'.json'.length));
       if (!pageMap.has(num)) {
-        await storage.delete(pagesScope, filename).catch(() => {});
+        await storage.delete(pagesScope, filename);
       }
     }
     for (const [pageNum, keys] of pageMap) {
@@ -688,7 +689,7 @@ export class PromptIngress {
       await updatePage();
     } catch (error) {
       if (!isStorageError(error, StorageErrors.codes.STORAGE_DECODE_FAILED)) throw error;
-      await this.quarantineCorruptDoc(scope, fileKey);
+      await this.backUpCorruptDoc(scope, fileKey);
       await this.rebuildIndexAndPages(target);
       await updatePage();
     }
@@ -860,9 +861,9 @@ export class PromptIngress {
     const index = await this.readIndexOrRebuild(target);
     const page = await this.readPageOrRebuild(target, pageNumber);
     const items: PromptIngressItem[] = [];
-    for (const key of page?.keys ?? []) {
+    for (const [slot, key] of (page?.keys ?? []).entries()) {
       if (key === null || key === undefined) continue;
-      const entry = await this.read(target, key);
+      const entry = await this.read(target, key, pageNumber * PAGE_SIZE + slot);
       if (entry !== undefined && (allAgents || entry.agentId === agentId)) {
         items.push(await this.item(target, await this.recover(target, entry), false));
       }
@@ -1161,21 +1162,23 @@ export class PromptIngress {
     let target: Target;
     try {
       target = await this.target(sessionId, agentId);
-    } catch {
-      return;
+    } catch (error) {
+      if (isCancelled() || (isError2(error) && (error.code === ErrorCodes.REQUEST_INVALID ||
+        error.code === ErrorCodes.SESSION_NOT_FOUND || error.code === ErrorCodes.AGENT_NOT_FOUND))) return;
+      throw error;
     }
     if (isCancelled()) return;
-    const index = await this.documents().get<Index>(`${target.scope}/prompt-ingress`, INDEX_KEY).catch(() => undefined);
-    if (isCancelled() || index === undefined || index.next <= 0) return;
+    const index = await this.readIndexOrRebuild(target);
+    if (isCancelled() || index.next <= 0) return;
     const totalPages = Math.ceil(index.next / PAGE_SIZE);
     for (let pageNumber = 0; pageNumber < totalPages; pageNumber += 1) {
       if (isCancelled()) return;
-      const page = await this.readPageOrRebuild(target, pageNumber).catch(() => undefined);
+      const page = await this.readPageOrRebuild(target, pageNumber);
       if (isCancelled()) return;
-      for (const key of page?.keys ?? []) {
+      for (const [slot, key] of (page?.keys ?? []).entries()) {
         if (isCancelled()) return;
         if (key === null || key === undefined) continue;
-        const entry = await this.read(target, key).catch(() => undefined);
+        const entry = await this.read(target, key, pageNumber * PAGE_SIZE + slot);
         if (isCancelled()) return;
         if (
           entry === undefined ||

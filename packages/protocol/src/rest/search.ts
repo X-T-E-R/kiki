@@ -50,6 +50,7 @@ export const searchMessagesResponseSchema = /* @__PURE__ */ z.object({
     indexed_sessions: z.number(),
     total_sessions: z.number(),
     documents: z.number(),
+    has_quarantined_files: z.boolean().optional(),
     stale: z.boolean().optional(),
     degraded: z.string().optional(),
     reason: z.enum([

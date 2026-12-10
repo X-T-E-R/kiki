@@ -3,8 +3,8 @@
 # klient e2e docker-run image.
 #
 # This image layers server-e2e defaults on top of the repository server dev
-# image. Source code and node_modules are still provided by bind mounts from
-# scripts/run-docker-e2e.sh, so host edits are picked up without rebuilding.
+# image. The runner stages the current working sources in the container and
+# reuses the workspace's persistent pnpm store.
 #
 # The launcher intentionally does not pass -p/--publish to docker run. The
 # server binds inside the container only, so this workflow can run alongside the
@@ -19,9 +19,9 @@ ENV KIKI_HOME=/data/docker-e2e/kimi-code-home \
     TMPDIR=/data/docker-e2e/tmp \
     TERM=xterm-256color \
     TZ=Asia/Shanghai \
-    npm_config_store_dir=/workspace/kimi-code/node_modules/.pnpm-store \
+    npm_config_store_dir=/data/pnpm-store \
     npm_config_package_import_method=copy
 
-WORKDIR /workspace/kimi-code/packages/klient
+WORKDIR /workspace/klient-e2e
 
 CMD ["bash"]

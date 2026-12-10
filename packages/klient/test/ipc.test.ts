@@ -82,9 +82,7 @@ describe('ipc transport specifics', () => {
     const klient = createKlient({ socketPath });
     await klient.global.env();
     await klient.close();
-    // env() is served from its frozen-snapshot cache after the first call, so
-    // probe the closed channel with an uncached method instead.
-    await expect(klient.global.workspaces.list()).rejects.toThrow('ipc closed');
+    await expect(klient.global.env()).rejects.toThrow('ipc closed');
     await teardown();
   });
 

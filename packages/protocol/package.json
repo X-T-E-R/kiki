@@ -28,6 +28,11 @@
       "import": "./src/agentName.ts",
       "default": "./src/agentName.ts"
     },
+    "./catalogImportRules": {
+      "types": "./src/catalogImportRules.ts",
+      "import": "./src/catalogImportRules.ts",
+      "default": "./src/catalogImportRules.ts"
+    },
     "./pairing": {
       "types": "./src/pairing.ts",
       "import": "./src/pairing.ts",

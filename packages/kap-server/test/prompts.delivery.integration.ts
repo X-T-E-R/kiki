@@ -27,6 +27,7 @@ import {
   promptRetryFor,
   IAtomicDocumentStore,
   IFileSystemStorageService,
+  ILogService,
   IWireService,
   IFileService,
   Error2,
@@ -2674,6 +2675,20 @@ describe('server-v2 /api prompts', () => {
       expect(getLiveSessionById(baseCore.accessor, id)).toBeUndefined();
       expect(steer).toHaveBeenCalledTimes(1);
 
+      const get = documents.get.bind(documents);
+      const read = vi.spyOn(documents, 'get').mockImplementation(async (docScope, key) => {
+        if (docScope === `${scope}/prompt-ingress` && key === 'index.json') throw new Error('prompt index unavailable');
+        return get(docScope, key);
+      });
+      const warn = vi.spyOn(baseCore.accessor.get(ILogService), 'warn');
+      try {
+        await baseCore.accessor.get(ISessionManager).resume(id);
+        await vi.waitFor(() => expect(warn).toHaveBeenCalledWith('failed to reconcile persisted external prompt holds', {
+          sessionId: id, agentId: 'main', error: 'prompt index unavailable',
+        }));
+        expect((await call('GET', `${root}/${steerPromptId}?admission=durable`)).body).toMatchObject({ code: 0, data: { admission: 'held' } });
+      } finally { read.mockRestore(); warn.mockRestore(); }
+      await closeSessionById(baseCore.accessor, id);
       await baseCore.accessor.get(ISessionManager).resume(id);
       await vi.waitFor(async () => {
         const current = await call('GET', `${root}/${steerPromptId}?admission=durable`);

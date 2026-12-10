@@ -521,13 +521,22 @@ not serialized procedure arguments.
 This package also hosts the e2e suites (the retired `server-e2e` package was
 folded in here):
 
-- `test/e2e/legacy/` + `test/e2e/harness/` — the legacy `/api/v1` live suites
-  and their client harness (skip unless `KIKI_SERVER_URL` is set; the v1
-  surface has no in-memory equivalent, so these stay live-server-only).
+- `test/e2e/legacy/` + `test/e2e/harness/` — REST and WebSocket suites for
+  `/api`. Live cases probe `KIKI_SERVER_URL` (default `http://127.0.0.1:58627`).
+  For an isolated authenticated server, set that URL and the server's
+  local-owner token (`<KIKI_HOME>/server.local-owner`) in `KIKI_SERVER_E2E_TOKEN`.
 
-The docker e2e runner (`pnpm --filter @kiki/klient docker:e2e`) runs this whole
-vitest suite inside a container against a container-local server. See
-`AGENTS.md` for the testing rules.
+`pnpm --filter @kiki/klient docker:e2e` uses a server development base image
+(`KIKI_SERVER_E2E_BASE_IMAGE`, default `kimi-server:dev`) with Bash, GNU tar,
+curl, Node, pnpm and the native build toolchain (Rust/Cargo and a C/C++ compiler).
+The runner stages the current Git worktree's tracked and non-ignored files in
+a writable container directory, installs the frozen workspace from its persistent
+pnpm store (fetching missing packages) and builds the workspace packages, then
+starts a container-local daemon and uses its isolated home's local-owner token
+(`<KIKI_HOME>/server.local-owner`, the same credential the server writes for
+trusted loopback clients). For cases that
+need a configured model, supply a test fixture home with
+`KIKI_SERVER_E2E_SEED_KIKI_HOME_HOST`.
 
 ## Scope
 

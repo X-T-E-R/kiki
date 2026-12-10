@@ -5,9 +5,9 @@ import { errEnvelope, okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
 import { parseActionSuffix } from '../routes/action-suffix';
 import { withReplyCloseSignal } from '../procedures/requestSignal';
-import { ExternalClientError } from './contracts';
+import { bridgeInputSchema, ExternalClientError } from './contracts';
 import type { ExternalClientHost } from './host';
-import type { ExternalClientGrant } from '../mcp/externalClientTransport/host';
+import type { ExternalClientGrant, ExternalClientToolDescriptor } from '../mcp/externalClientTransport/host';
 
 const grants = new WeakMap<object, ExternalClientGrant>();
 const base = '/external-clients';
@@ -18,6 +18,7 @@ const callSchema = z
     idempotency_key: z.string().min(1).max(256).optional(),
   })
   .strict();
+const restBridgeSchema = z.toJSONSchema(bridgeInputSchema, { target: 'draft-7', io: 'input' });
 const rangeSchema = z
   .object({
     part: z.coerce.number().int().min(0).optional(),
@@ -26,6 +27,26 @@ const rangeSchema = z
     limit: z.coerce.number().int().min(1).max(256_000).optional(),
   })
   .strict();
+
+function restToolDescriptor(tool: ExternalClientToolDescriptor): ExternalClientToolDescriptor {
+  const { properties, definitions, $defs, propertyNames, ...args } = tool.inputSchema;
+  const argumentProperties = { ...properties as Record<string, unknown> };
+  delete argumentProperties['_kiki'];
+  const publicArgumentNames = { not: { const: '_kiki' } };
+  return {
+    name: tool.name, title: tool.title, annotations: tool.annotations, outputSchema: tool.outputSchema,
+    execution: tool.execution, icons: tool.icons, _meta: tool._meta,
+    description: tool.description?.replaceAll('_kiki.', 'top-level ').replace('in _kiki on future calls', 'at the top level on future calls'),
+    inputSchema: {
+      ...restBridgeSchema, definitions, $defs, required: ['arguments'],
+      properties: {
+        ...restBridgeSchema.properties,
+        arguments: { ...args, properties: argumentProperties,
+          propertyNames: propertyNames === undefined ? publicArgumentNames : { allOf: [propertyNames, publicArgumentNames] } },
+      },
+    },
+  };
+}
 
 export function isExternalClientToolRequest(method: string, path: string): boolean {
   return (
@@ -118,7 +139,7 @@ export function registerExternalClientToolRoutes(
   app.get(
     tools.path,
     tools.options as RouteShorthandOptions,
-    invoke(async (grant) => ({ tools: await host.catalog(grant) })),
+    invoke(async (grant) => ({ tools: (await host.catalog(grant)).map(restToolDescriptor) })),
   );
   const submit = defineRoute(
     {

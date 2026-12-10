@@ -585,11 +585,8 @@ export function createGlobalFacade(scoped: ScopedCaller, scopedStream: ScopedStr
   const call: Caller = (service, method, args, options) => scoped({}, service, method, args, options);
   const streamCall = (service: string, method: string, args: unknown[]) =>
     scopedStream({}, service, method, args);
-  // The bootstrap snapshot is frozen at process start, so the aggregated
-  // env() result can never change — resolve it once and reuse the promise.
-  let envPromise: Promise<KlientEnvInfo> | undefined;
   const env = (): Promise<KlientEnvInfo> => {
-    envPromise ??= Promise.all([
+    return Promise.all([
       ...ENV_SCALAR_PROPERTIES.map((prop) => call('bootstrapService', prop, []) as Promise<string>),
       // The wire surface keeps `clientVersion` (a string); it is sourced from
       // the bootstrap clientIdentity, which replaced the flat scalar.
@@ -601,7 +598,6 @@ export function createGlobalFacade(scoped: ScopedCaller, scopedStream: ScopedStr
       const identity = values.at(-1) as { version: string };
       return { ...scalars, clientVersion: identity.version } as unknown as KlientEnvInfo;
     });
-    return envPromise;
   };
 
   return {

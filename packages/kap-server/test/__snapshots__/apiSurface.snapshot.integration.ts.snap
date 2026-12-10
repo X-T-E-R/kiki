@@ -1738,6 +1738,14 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     ],
     [
       "POST",
+      "/api/memory/gardener:propose",
+    ],
+    [
+      "POST",
+      "/api/memory/gardener:scan",
+    ],
+    [
+      "POST",
       "/api/mesh/inbound/execute",
     ],
     [

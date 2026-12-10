@@ -32,7 +32,7 @@ afterEach(async () => {
   try {
     const closing = server; server = undefined;
     if (closing !== undefined) await closing.close();
-    for (const handle of owned.splice(0).reverse()) await handle.close();
+    for (const handle of owned.splice(0).toReversed()) await handle.close();
     if (home !== undefined) await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     home = undefined;
   } finally { vi.restoreAllMocks(); vi.unstubAllEnvs(); }
@@ -73,6 +73,11 @@ describe('pre-core storage maintenance', () => {
     const originalBootstrap = engine.bootstrap;
     const bootstrap = vi.spyOn(engine, 'bootstrap');
     const { old, base } = await boot();
+    const summaries = vi.fn();
+    const unsubscribe = server!.subscribeTurnSummary(summaries);
+    const retired = vi.fn();
+    server!.subscribeTurnSummary(retired)();
+    expect(summaries).toHaveBeenCalledWith({ active: 0, executing: false, pendingInteraction: false });
     expect(bootstrap).not.toHaveBeenCalled();
     expect((await fetch(`${base}/api/storage`)).status).toBe(401);
     const meta = await (await request(base, '/api/meta')).json() as { data: Record<string, unknown> };
@@ -128,6 +133,16 @@ describe('pre-core storage maintenance', () => {
     expect(server!.port).toBe(port);
     expect(bootstrap).toHaveBeenCalledTimes(3);
     expect((await view(base)).mode).toBe('normal');
+    const core = await until(async () => server!.core, () => true);
+    const session = await core.accessor.get(engine.ISessionManager).create({ workDir: home! });
+    const interactions = session.accessor.get(engine.ISessionInteractionService);
+    const question = interactions.enqueue({ kind: 'question', payload: { questions: [] } });
+    expect(summaries).toHaveBeenLastCalledWith(expect.objectContaining({ pendingInteraction: true }));
+    expect(retired).toHaveBeenCalledTimes(1);
+    unsubscribe();
+    summaries.mockClear();
+    interactions.respond(question.id, { cancelled: true });
+    expect(summaries).not.toHaveBeenCalled();
   });
 
   it.each(['ready', 'plugins'] as const)('settles cancelled IM %s construction and bridge cleanup before allowing retry', async (phase) => {

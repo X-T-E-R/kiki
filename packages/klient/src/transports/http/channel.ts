@@ -328,13 +328,13 @@ export class HttpChannel implements KlientChannel {
       || /\/transcript(?:\/(?:detail|details|ops|user-messages|plan))?$/.test(path)
       || /\/sessions\/[^/]+\/subagents$/.test(path);
     const callOptions = reading ? { ...options, timeoutMs: options.timeoutMs ?? this.readingTimeoutMs() } : options;
-    return this.performFetch(path, callOptions, async (response, acceptRequestId, signal) => {
+    return this.performFetch(path, callOptions, async (response, acceptRequestId, signal, requestId) => {
       if (response.status === 404 && options.allowMissingRoute === true) {
         await response.body?.cancel();
         return undefined as T;
       }
       const maxResponseBytes = options.maxResponseBytes ?? (reading ? SESSION_READ_BODY_BYTES : 4 * 1024 * 1024);
-      const envelope = await this.readEnvelope(response, signal, maxResponseBytes);
+      const envelope = await this.readEnvelope(response, signal, requestId, maxResponseBytes);
       acceptRequestId(envelope.request_id);
       const okCodes = options.okCodes ?? [0];
       if (response.ok === false || !okCodes.includes(envelope.code)) {
@@ -343,7 +343,7 @@ export class HttpChannel implements KlientChannel {
           envelope.msg,
           envelope.details,
           envelope.reason,
-          envelope.request_id,
+          envelope.request_id ?? requestId,
           envelope.data,
         );
       }
@@ -357,13 +357,13 @@ export class HttpChannel implements KlientChannel {
     consume: (response: Response) => Promise<T>,
   ): Promise<T> {
     const requestOptions = options ?? {};
-    return this.performFetch(path, requestOptions, async (response, acceptRequestId, signal) => {
+    return this.performFetch(path, requestOptions, async (response, acceptRequestId, signal, requestId) => {
       const contentType = response.headers.get('content-type') ?? '';
       if ((response.ok || (response.status === 304 && requestOptions.headers?.['if-none-match'] !== undefined)) &&
           !(requestOptions.jsonErrorOnSuccess === true && contentType.includes('json'))) {
         return consume(response);
       }
-      const envelope = await this.readEnvelope(response, signal);
+      const envelope = await this.readEnvelope(response, signal, requestId);
       acceptRequestId(envelope.request_id);
       const okCodes = requestOptions.okCodes ?? [0];
       throw new RPCError(
@@ -371,7 +371,7 @@ export class HttpChannel implements KlientChannel {
         envelope.msg,
         envelope.details,
         envelope.reason,
-        envelope.request_id,
+        envelope.request_id ?? requestId,
         envelope.data,
       );
     });
@@ -380,7 +380,7 @@ export class HttpChannel implements KlientChannel {
   private async performFetch<T>(
     path: string,
     options: HttpRestJsonOptions,
-    consume: (response: Response, acceptRequestId: (value: string | undefined) => void, signal: AbortSignal) => Promise<T>,
+    consume: (response: Response, acceptRequestId: (value: string | undefined) => void, signal: AbortSignal, requestId: string) => Promise<T>,
   ): Promise<T> {
     if (this.closed) throw new Error('http closed');
     if (this.suspended) throw new RPCError(-1, 'Connection blocked pending identity verification', undefined, 'transport.connection_blocked', undefined, undefined, 'transport');
@@ -485,8 +485,9 @@ export class HttpChannel implements KlientChannel {
         ensureCurrent();
         if (timedOutPhase !== undefined) throw timeoutError();
         if (this.closed && controller.signal.aborted) throw new Error('http closed', { cause: error });
+        sourceSignal?.throwIfAborted();
         if (error instanceof RPCError) throw error;
-        throw new RPCError(-1, error instanceof Error ? error.message : 'Connection failed', undefined, 'transport.network', undefined, undefined, 'transport');
+        throw new RPCError(-1, error instanceof Error ? error.message : 'Connection failed', undefined, 'transport.network', requestId, undefined, 'transport');
       }
       if (connection !== this.connection) {
         void response.body?.cancel();
@@ -496,7 +497,7 @@ export class HttpChannel implements KlientChannel {
       phase = 'body';
       if (timedOutPhase !== undefined) throw timeoutError();
       try {
-        const result = await consume(response, acceptRequestId, controller.signal);
+        const result = await consume(response, acceptRequestId, controller.signal, requestId);
         ensureCurrent();
         if (timedOutPhase !== undefined) throw timeoutError();
         return result;
@@ -504,8 +505,9 @@ export class HttpChannel implements KlientChannel {
         ensureCurrent();
         if (timedOutPhase !== undefined) throw timeoutError();
         if (this.closed && controller.signal.aborted) throw new Error('http closed', { cause: error });
+        sourceSignal?.throwIfAborted();
         if (error instanceof TypeError && !controller.signal.aborted) {
-          throw new RPCError(-1, error.message, undefined, 'transport.network', undefined, undefined, 'transport');
+          throw new RPCError(-1, error.message, undefined, 'transport.network', requestId, undefined, 'transport');
         }
         throw error;
       }
@@ -528,16 +530,16 @@ export class HttpChannel implements KlientChannel {
     );
   }
 
-  private async readEnvelope(response: Response, signal?: AbortSignal, maxBytes = 4 * 1024 * 1024): Promise<Envelope<unknown>> {
+  private async readEnvelope(response: Response, signal: AbortSignal, requestId: string, maxBytes = 4 * 1024 * 1024): Promise<Envelope<unknown>> {
     let envelope: Envelope<unknown> | null;
     try {
       envelope = await readBoundedJsonBody(response, maxBytes, signal) as Envelope<unknown> | null;
     } catch (error) {
-      if (isAbortError(error) || signal?.aborted === true || !(error instanceof SyntaxError)) throw error;
-      throw new RPCError(response.status, `HTTP ${response.status} — non-JSON response`);
+      if (isAbortError(error) || signal.aborted || !(error instanceof SyntaxError)) throw error;
+      throw new RPCError(response.status, `HTTP ${response.status} — non-JSON response`, undefined, undefined, requestId);
     }
     if (envelope === null || typeof envelope.code !== 'number' || typeof envelope.msg !== 'string') {
-      throw new RPCError(response.status, `HTTP ${response.status} — non-JSON response`);
+      throw new RPCError(response.status, `HTTP ${response.status} — non-JSON response`, undefined, undefined, requestId);
     }
     return envelope;
   }
@@ -971,7 +973,7 @@ export class HttpChannel implements KlientChannel {
         if (pending.size === 0) return;
         rejectRemaining(() => error instanceof RPCError
           ? error
-          : new RPCError(-1, error instanceof Error ? error.message : 'Connection failed', undefined, 'transport.network', undefined, undefined, 'transport'));
+          : new RPCError(-1, error instanceof Error ? error.message : 'Connection failed', undefined, 'transport.network', requestId, undefined, 'transport'));
         return;
       }
 
@@ -994,7 +996,7 @@ export class HttpChannel implements KlientChannel {
       const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
       if (!response.ok || (contentType.includes('application/json') && !contentType.includes('ndjson'))) {
         try {
-          const envelope = await this.readEnvelope(response, batchController.signal);
+          const envelope = await this.readEnvelope(response, batchController.signal, requestId);
           rejectRemaining(() => new RPCError(
             envelope.code === 0 ? response.status : envelope.code,
             envelope.msg,
@@ -1710,13 +1712,13 @@ class HttpEventSocket {
         const listen = this.listens.get(id);
         if (listen === undefined) return;
         listen.ready = true;
-        for (const sub of [...listen.subscribers]) sub.onReady?.();
+        [...listen.subscribers].forEach((sub) => { sub.onReady?.(); });
         return;
       }
       case 'event': {
         const listen = this.listens.get(id);
         if (listen === undefined) return;
-        for (const sub of [...listen.subscribers]) sub.handler(frame.data);
+        [...listen.subscribers].forEach((sub) => { sub.handler(frame.data); });
         return;
       }
       case 'error': {
@@ -1725,7 +1727,7 @@ class HttpEventSocket {
         this.listens.delete(id);
         if (this.listensByKey.get(listen.key) === listen) this.listensByKey.delete(listen.key);
         const err = frameError(frame);
-        for (const sub of [...listen.subscribers]) sub.onError?.(err, true);
+        [...listen.subscribers].forEach((sub) => { sub.onError?.(err, true); });
         return;
       }
       case 'stream_data':
@@ -1759,7 +1761,7 @@ class HttpEventSocket {
     clearTimeout(this.establishmentTimer);
     for (const listen of this.listens.values()) {
       listen.ready = false;
-      for (const sub of [...listen.subscribers]) sub.onError?.(error, false);
+      [...listen.subscribers].forEach((sub) => { sub.onError?.(error, false); });
     }
     this.sessionViews.disconnected(error);
     this.terminals.disconnected(error);

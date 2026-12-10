@@ -361,21 +361,17 @@ describe('facade routing', () => {
     expect(channel.calls.every((call) => call.service === 'bootstrapService')).toBe(true);
   });
 
-  it('env() resolves once and serves repeats from the cache', async () => {
+  it('env() reads the current bootstrap properties after a failed attempt', async () => {
     const channel = new FakeChannel();
     const klient = createKlientFromChannel(channel);
     channel.result = 'v';
-    channel.results.set('bootstrapService.clientIdentity', {
-      productName: 'v',
-      version: 'v',
-      platform: 'v',
-    });
-    await klient.global.env();
-    expect(channel.calls).toHaveLength(12);
-
-    const again = await klient.global.env();
-    expect(again.platform).toBe('v');
-    expect(channel.calls).toHaveLength(12);
+    const key = 'bootstrapService.clientIdentity';
+    channel.results.set(key, Promise.reject(new Error('disconnected')));
+    await expect(klient.global.env()).rejects.toThrow('disconnected');
+    for (const version of ['first', 'replacement']) {
+      channel.results.set(key, { productName: 'v', version, platform: 'v' });
+      expect((await klient.global.env()).clientVersion).toBe(version);
+    }
   });
 });
 

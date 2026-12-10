@@ -2280,19 +2280,6 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     idleTimer.unref();
   }
 
-  const computeTurnSummary = (): ServerTurnSummary => {
-    let active = 0;
-    let executing = false;
-    let pendingInteraction = false;
-    for (const session of core.accessor.get(ISessionManager).list()) {
-      const state = session.accessor.get(ISessionActivityView).state();
-      if (state.busy) active += 1;
-      if (state.executing === true) executing = true;
-      if (state.pendingInteraction !== 'none') pendingInteraction = true;
-    }
-    return { active, executing, pendingInteraction };
-  };
-
   const subscribeTurnSummary = (listener: (summary: ServerTurnSummary) => void): (() => void) => {
     const manager = core.accessor.get(ISessionManager);
     const sessionWatchers = new Map<string, { dispose(): void | Promise<void> }>();

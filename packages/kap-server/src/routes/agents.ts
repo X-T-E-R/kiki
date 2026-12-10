@@ -1,3 +1,4 @@
+import { LRUCache } from 'lru-cache';
 import { Error2, ErrorCodes, IAgentLifecycleService, IAppendLogStore, IAtomicDocumentStore, IEventService, IFileSystemStorageService, IInstantiationService, IModelService, IPluginUsageService, IProviderService, ISessionContext, ISessionIndex, ISessionManager, ISessionMetadata, IWorkspaceInstanceManager, isError2, loadWorkspaceHookRules, projectHookInspection, projectHookRules, readPersistedHookInspection, SessionCreated, sessionScopeOf, workspacePersistenceScope, type ISessionScopeHandle, type Scope } from '@kiki/agent-core-v2';
 import { effectiveModelConfig, resolveModelProviderId } from '@kiki/agent-core-v2/kosong/model/modelAuth';
 import type { AgentMeta, SessionMeta } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetadata';
@@ -159,7 +160,7 @@ interface CachedHookInspectionEntry {
 }
 
 interface HookInspectionCacheState {
-  readonly cache: Map<string, CachedHookInspectionEntry>;
+  readonly cache: LRUCache<string, CachedHookInspectionEntry>;
   readonly flights: Map<string, Promise<Awaited<ReturnType<typeof readPersistedHookInspection>>>>;
   readonly workspaceFlights: Map<string, Promise<unknown>>;
 }
@@ -169,7 +170,7 @@ const hookInspectionStates = new WeakMap<Scope, HookInspectionCacheState>();
 function hookInspectionState(core: Scope): HookInspectionCacheState {
   let state = hookInspectionStates.get(core);
   if (state !== undefined) return state;
-  state = { cache: new Map(), flights: new Map(), workspaceFlights: new Map() };
+  state = { cache: new LRUCache({ max: PERSISTED_HOOK_CACHE_MAX_ENTRIES }), flights: new Map(), workspaceFlights: new Map() };
   hookInspectionStates.set(core, state);
   const captured = state;
   core.accessor.get(IInstantiationService).onWillDispose(() => {
@@ -195,10 +196,9 @@ async function readCachedPersistedHookInspection(
   ]);
   const resolvedSize = size ?? 0;
   const metaStamp = JSON.stringify(metadata ?? null);
-  const cached = state.cache.get(agentScope);
+  const cached = state.cache.peek(agentScope);
   if (cached !== undefined && cached.size === resolvedSize && cached.mtime === mtime && cached.metaStamp === metaStamp) {
-    state.cache.delete(agentScope);
-    state.cache.set(agentScope, cached);
+    state.cache.get(agentScope);
     return cached.value;
   }
   const flightKey = `${agentScope}\0${resolvedSize}\0${mtime ?? ''}\0${metaStamp}`;
@@ -221,13 +221,7 @@ async function readCachedPersistedHookInspection(
         storage.mtime(agentScope, 'wire.jsonl'),
       ]);
       if ((afterSize ?? 0) === resolvedSize && afterMtime === mtime) {
-        state.cache.delete(agentScope);
         state.cache.set(agentScope, { size: resolvedSize, mtime, metaStamp, value });
-        while (state.cache.size > PERSISTED_HOOK_CACHE_MAX_ENTRIES) {
-          const oldest = state.cache.keys().next().value;
-          if (oldest === undefined) break;
-          state.cache.delete(oldest);
-        }
       }
       return value;
     })

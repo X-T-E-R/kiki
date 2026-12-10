@@ -18,7 +18,7 @@ fi
 workspace_hash="$(printf '%s' "${REPO_ROOT}" | cksum | awk '{print $1}')"
 RUN_ID="${KIKI_SERVER_E2E_RUN_ID:-${workspace_slug}-${workspace_hash}}"
 
-BASE_IMAGE="${KIKI_SERVER_E2E_BASE_IMAGE:-kimi-server-e2e-base:${RUN_ID}}"
+BASE_IMAGE="${KIKI_SERVER_E2E_BASE_IMAGE:-kimi-server:dev}"
 IMAGE="${KIKI_SERVER_E2E_IMAGE:-kimi-server-e2e:${RUN_ID}}"
 CONTAINER="${KIKI_SERVER_E2E_CONTAINER:-kimi-server-e2e-${RUN_ID}}"
 STATE_ROOT="${KIKI_SERVER_E2E_STATE_ROOT:-${HOME}/.kimi-code-server-dev}"
@@ -26,7 +26,7 @@ PORT="${KIKI_SERVER_E2E_PORT:-58627}"
 
 KIKI_HOME_HOST="${KIKI_SERVER_E2E_KIKI_HOME_HOST:-${STATE_ROOT}/docker-e2e/${RUN_ID}/kimi-code-home}"
 KIKI_HOME_CONTAINER="/data/docker-e2e/kimi-code-home"
-SEED_HOME_HOST="${KIKI_SERVER_E2E_SEED_KIKI_HOME_HOST:-${STATE_ROOT}/kimi-home/kimi-code-home}"
+SEED_HOME_HOST="${KIKI_SERVER_E2E_SEED_KIKI_HOME_HOST:-}"
 
 if [[ -n "${KIKI_SERVER_E2E_REPORT_DIR_HOST:-}" ]]; then
   REPORT_DIR_HOST="${KIKI_SERVER_E2E_REPORT_DIR_HOST}"
@@ -41,46 +41,23 @@ REPORT_ROOT_CONTAINER="/data/server-e2e-reports/docker"
 REPORT_DIR_CONTAINER="${REPORT_ROOT_CONTAINER}/${REPORT_DIR_NAME}"
 TMPDIR_CONTAINER="/data/docker-e2e/tmp"
 
-NM_ROOT="${STATE_ROOT}/docker-e2e/${RUN_ID}/nm"
+PNPM_STORE_HOST="${STATE_ROOT}/docker-e2e/${RUN_ID}/nm/root/.pnpm-store"
+mkdir -p "${KIKI_HOME_HOST}" "${REPORT_DIR_HOST}" "${PNPM_STORE_HOST}"
 
-workspace_node_modules=(
-  "root:/workspace/kimi-code/node_modules"
-  "apps_kimi-code:/workspace/kimi-code/apps/kimi-code/node_modules"
-  "apps_kimi-web:/workspace/kimi-code/apps/kimi-web/node_modules"
-  "docs:/workspace/kimi-code/docs/node_modules"
-  "pkg_acp-adapter:/workspace/kimi-code/packages/acp-adapter/node_modules"
-  "pkg_agent-core:/workspace/kimi-code/packages/agent-core/node_modules"
-  "pkg_kap-server:/workspace/kimi-code/packages/kap-server/node_modules"
-  "pkg_server-e2e:/workspace/kimi-code/packages/klient/node_modules"
-  "pkg_kaos:/workspace/kimi-code/packages/kaos/node_modules"
-  "pkg_migration-legacy:/workspace/kimi-code/packages/migration-legacy/node_modules"
-  "pkg_node-sdk:/workspace/kimi-code/packages/node-sdk/node_modules"
-  "pkg_oauth:/workspace/kimi-code/packages/oauth/node_modules"
-  "pkg_protocol:/workspace/kimi-code/packages/protocol/node_modules"
-  "pkg_services:/workspace/kimi-code/packages/services/node_modules"
-)
-
-mkdir -p "${STATE_ROOT}" "${KIKI_HOME_HOST}" "${REPORT_DIR_HOST}" "${NM_ROOT}"
-for mount in "${workspace_node_modules[@]}"; do
-  mkdir -p "${NM_ROOT}/${mount%%:*}"
-done
-
-# Seed only auth/config into the isolated docker-e2e home. Never copy server
-# locks, sessions, uploaded files, or reports from the compose server home.
-if [[ -f "${SEED_HOME_HOST}/config.toml" && ! -f "${KIKI_HOME_HOST}/config.toml" ]]; then
+# Only seed provider settings from an explicitly supplied test fixture home.
+if [[ -n "${SEED_HOME_HOST}" && -f "${SEED_HOME_HOST}/config.toml" && ! -f "${KIKI_HOME_HOST}/config.toml" ]]; then
   cp "${SEED_HOME_HOST}/config.toml" "${KIKI_HOME_HOST}/config.toml"
 fi
-if [[ -d "${SEED_HOME_HOST}/credentials" && ! -d "${KIKI_HOME_HOST}/credentials" ]]; then
+if [[ -n "${SEED_HOME_HOST}" && -d "${SEED_HOME_HOST}/credentials" && ! -d "${KIKI_HOME_HOST}/credentials" ]]; then
   cp -R "${SEED_HOME_HOST}/credentials" "${KIKI_HOME_HOST}/credentials"
 fi
 
 if [[ "${KIKI_SERVER_E2E_SKIP_BUILD:-0}" != "1" ]]; then
-  docker build -t "${BASE_IMAGE}" -f "${REPO_ROOT}/Dockerfile" "${REPO_ROOT}"
   docker build \
     -t "${IMAGE}" \
     -f "${PACKAGE_DIR}/Dockerfile" \
     --build-arg "BASE_IMAGE=${BASE_IMAGE}" \
-    "${REPO_ROOT}"
+    "${PACKAGE_DIR}"
 fi
 
 docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
@@ -88,26 +65,24 @@ docker rm -f "${CONTAINER}" >/dev/null 2>&1 || true
 read -r -d '' container_script <<'EOS' || true
 set -euo pipefail
 
-cd /workspace/kimi-code
+cd /source
+while IFS= read -r -d '' file; do
+  if [[ -f "${file}" || -L "${file}" ]]; then printf '%s\0' "${file}"; fi
+done | tar --null --no-recursion -T - -cf - | tar -C /workspace/klient-e2e -xf -
+cd /workspace/klient-e2e
 mkdir -p "${KIKI_HOME}/server" "${KIKI_SERVER_E2E_REPORT_DIR}" "${TMPDIR}" /data/server-e2e-reports/docker
 rm -f "${KIKI_HOME}/server/lock"
 
-if [[ ! -e /workspace/kimi-code/node_modules/.modules.yaml || ! -e /workspace/kimi-code/packages/klient/node_modules/ws ]]; then
-  echo "[server-e2e:docker] installing pnpm deps"
-  pnpm install --frozen-lockfile
-else
-  echo "[server-e2e:docker] pnpm deps already present"
-fi
+pnpm install --frozen-lockfile --prefer-offline
+pnpm run build:packages
 
 server_log="/data/server-e2e-reports/docker/server.log"
 : > "${server_log}"
 
 echo "[server-e2e:docker] starting server on container-local ${KIKI_SERVER_URL}"
-pnpm dev:server -- \
-  --host 127.0.0.1 \
+pnpm dev:server \
   --port "${KIKI_SERVER_E2E_PORT}" \
   --log-level debug \
-  --debug-endpoints \
   >"${server_log}" 2>&1 &
 server_pid=$!
 
@@ -123,7 +98,10 @@ trap cleanup EXIT INT TERM
 
 ready=0
 for attempt in $(seq 1 90); do
-  if curl -fsS "${KIKI_SERVER_URL}/api/v1/meta" >/tmp/server-meta.json 2>/tmp/server-curl.err; then
+  if [[ -s "${KIKI_HOME}/server.local-owner" ]] &&
+    KIKI_SERVER_E2E_TOKEN="$(<"${KIKI_HOME}/server.local-owner")" &&
+    curl -fsS -H "Authorization: Bearer ${KIKI_SERVER_E2E_TOKEN}" "${KIKI_SERVER_URL}/api/meta" >/tmp/server-meta.json 2>/tmp/server-curl.err; then
+    export KIKI_SERVER_E2E_TOKEN
     ready=1
     echo "[server-e2e:docker] server ready: $(cat /tmp/server-meta.json)"
     break
@@ -143,16 +121,17 @@ if [[ "${ready}" != "1" ]]; then
   exit 1
 fi
 
-cd /workspace/kimi-code/packages/klient
+cd packages/klient
 pnpm test
 EOS
 
 docker_args=(
   run
   --rm
+  --interactive
   --init
   --name "${CONTAINER}"
-  --workdir /workspace/kimi-code/packages/klient
+  --workdir /workspace/klient-e2e
   --env "KIKI_HOME=${KIKI_HOME_CONTAINER}"
   --env "KIKI_SERVER_E2E_PORT=${PORT}"
   --env "KIKI_SERVER_URL=http://127.0.0.1:${PORT}"
@@ -160,20 +139,18 @@ docker_args=(
   --env "TMPDIR=${TMPDIR_CONTAINER}"
   --env "TERM=xterm-256color"
   --env "TZ=Asia/Shanghai"
-  --env "npm_config_store_dir=/workspace/kimi-code/node_modules/.pnpm-store"
+  --env "npm_config_store_dir=/data/pnpm-store"
   --env "npm_config_package_import_method=copy"
-  --volume "${REPO_ROOT}:/workspace/kimi-code:ro"
+  --volume "${REPO_ROOT}:/source:ro"
+  --volume "${PNPM_STORE_HOST}:/data/pnpm-store"
   --volume "${KIKI_HOME_HOST}:${KIKI_HOME_CONTAINER}"
   --volume "${REPORT_ROOT_HOST}:${REPORT_ROOT_CONTAINER}"
 )
 
-for mount in "${workspace_node_modules[@]}"; do
-  docker_args+=(--volume "${NM_ROOT}/${mount%%:*}:${mount#*:}")
-done
-
 echo "[server-e2e:docker] running ${IMAGE} without host port publishing"
 set +e
-docker "${docker_args[@]}" "${IMAGE}" bash -lc "${container_script}"
+git -C "${REPO_ROOT}" ls-files --cached --others --exclude-standard -z |
+  docker "${docker_args[@]}" "${IMAGE}" bash -lc "${container_script}"
 status=$?
 set -e
 

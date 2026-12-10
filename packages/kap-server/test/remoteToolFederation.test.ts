@@ -894,6 +894,14 @@ describe('space bridge zero-workspace pairing, telemetry, and remote tool federa
       expect(modernHttpPayload.code).toBe(0);
       expect(modernHttpPayload.data.result.tools.filter((tool) => tool.kind === 'browser').map((tool) => tool.remoteName)).toEqual(['browser__ego_run']);
 
+      for (const args of [{ timeoutMs: 1 }, { browser: 'other' }]) {
+        const result = await callExportedTool(beta.core, {
+          bridgeId: outboundLink.grant.id, revision: outboundLink.grant.revision, source: sourceRef,
+          remoteName: 'browser__ego_run', arguments: { script: 'console.log(0)', ...args }, callId: 'invalid-ego',
+        }, '*', new AbortController().signal);
+        expect(result.isError).toBe(true);
+      }
+
       const removedNonEgoCall = await fetch(`${betaBase}/api/thread-bridge/tools_call`, {
         method: 'POST',
         headers: {

@@ -1064,11 +1064,6 @@ export class SubscriptionCenterCoordinator {
 
       await this.host.saveBase(recordId, plan.nextRawBaseUnits, hashKey);
       const now = new Date().toISOString();
-      const pendingPlugins = pluginErrors.map((entry) => entry.id);
-      const pluginErrorMsg = pluginErrors.length > 0
-        ? `Official plugin reconciliation pending (${pluginErrors.map((entry) => `${entry.id}: ${entry.message}`).join('; ')})`.slice(0, 1024)
-        : undefined;
-
       const newRecord: PortableSpaceSourceRecord = {
         id: recordId,
         endpoint: snapshot.endpoint,
@@ -1084,9 +1079,8 @@ export class SubscriptionCenterCoordinator {
         autoSync: input.syncPolicy === 'auto',
         etag: sanitizeEtag(snapshot.etag),
         etagOrigin: snapshot.finalOrigin,
-        lastSyncError: pluginErrorMsg,
+        ...pluginReconciliationState(pluginErrors),
         managedIds: plan.nextManagedIds,
-        ...(pendingPlugins.length > 0 ? { pendingOfficialPlugins: pendingPlugins } : {}),
       };
 
       const nextRecords = existing !== undefined
@@ -1246,10 +1240,6 @@ export class SubscriptionCenterCoordinator {
 
         await this.host.saveBase(id, plan.nextRawBaseUnits, hashKey);
         const now = new Date().toISOString();
-        const pendingPlugins = pluginErrors.map((e) => e.id);
-        const pluginErrorMsg = pluginErrors.length > 0
-          ? `Official plugin reconciliation pending (${pluginErrors.map((e) => `${e.id}: ${e.message}`).join('; ')})`.slice(0, 1024)
-          : undefined;
         const updatedRecord: PortableSpaceSourceRecord = {
           ...existing,
           format: snapshot.format,
@@ -1261,9 +1251,8 @@ export class SubscriptionCenterCoordinator {
           lastSyncedAt: now,
           etag: sanitizeEtag(snapshot.etag),
           etagOrigin: snapshot.finalOrigin,
-          lastSyncError: pluginErrorMsg,
+          ...pluginReconciliationState(pluginErrors),
           managedIds: plan.nextManagedIds,
-          pendingOfficialPlugins: pendingPlugins.length > 0 ? pendingPlugins : undefined,
         };
         const nextRecords = records.map((item) => item.id === id ? updatedRecord : applyPeerManagedUpdate(item, plan.peerManagedUpdates));
         const nextAppliedExpectedHashes = wroteLive
@@ -1750,6 +1739,7 @@ export class SubscriptionCenterCoordinator {
         lastCheckedAt: now,
         etag: sanitizeEtag(snapshot.etag) ?? existing.etag,
         etagOrigin: snapshot.finalOrigin ?? existing.etagOrigin,
+        ...pluginReconciliationState(pluginErrors),
         managedIds: plan.nextManagedIds,
       };
       const nextRecords = records.map((item) => item.id === id ? updatedRecord : applyPeerManagedUpdate(item, plan.peerManagedUpdates));
@@ -2173,6 +2163,15 @@ function collectPeerOwnedPluginIds(
     for (const pluginId of pluginIdsFromUnitIds(managedIds)) protectedIds.add(pluginId);
   }
   return protectedIds;
+}
+
+function pluginReconciliationState(errors: readonly OfficialPluginReconcileError[]) {
+  return {
+    pendingOfficialPlugins: errors.length > 0 ? errors.map(({ id }) => id) : undefined,
+    lastSyncError: errors.length > 0
+      ? `Official plugin reconciliation pending (${errors.map(({ id, message }) => `${id}: ${message}`).join('; ')})`.slice(0, 1024)
+      : undefined,
+  };
 }
 
 function collectWinningOfficialPlugins(
