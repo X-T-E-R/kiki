@@ -3,7 +3,7 @@ import type { ToolExecution } from '#/tool/toolContract';
 import { registerAgentToolService } from '#/agent/toolRegistry/toolContribution';
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
 import { CALL_TOOL_NAME, IAgentToolSelectService, SELECT_TOOLS_TOOL_NAME } from '#/agent/toolSelect/toolSelect';
-import { firstDescriptionSentence } from '#/agent/toolSelect/dynamicTools';
+import { firstDescriptionSentence, toolCountLabel } from '#/agent/toolSelect/dynamicTools';
 
 import {
   ISelectToolsTool,
@@ -180,7 +180,7 @@ export class SelectToolsTool implements ISelectToolsTool {
     const lines: string[] = [`Tool namespaces (showing ${offset + 1}..${end} of ${namespaces.length}):`];
     for (const entry of page) {
       const label = entry.displayLabel === undefined ? '' : ` — ${entry.displayLabel}`;
-      lines.push(`${entry.namespace} (${entry.toolCount} tools)${label}`);
+      lines.push(`${entry.namespace} (${toolCountLabel(entry.toolCount)})${label}`);
     }
     const remaining = namespaces.length - end;
     if (remaining > 0) {
@@ -202,7 +202,7 @@ export class SelectToolsTool implements ISelectToolsTool {
     if (summaries.length === 0) return 'none';
     return summaries
       .slice(0, NAMESPACE_HINT_LIMIT)
-      .map((entry) => `${entry.namespace} (${entry.toolCount} tools)`)
+      .map((entry) => `${entry.namespace} (${toolCountLabel(entry.toolCount)})`)
       .join(', ');
   }
 }

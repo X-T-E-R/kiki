@@ -249,6 +249,11 @@ function namespaceSuffix(namespace: string): string {
   return separator >= 0 ? namespace.slice(separator + 1) : namespace;
 }
 
+/** Singular/plural tool-count label shared by namespace summary lines and SelectTools browsing rows. */
+export function toolCountLabel(count: number): string {
+  return count === 1 ? '1 tool' : `${count} tools`;
+}
+
 function renderNamespaceSummaryLine(
   namespace: string,
   members: readonly ToolInfo[],
@@ -276,8 +281,7 @@ function renderNamespaceSummaryLine(
     label = displayLabel;
   }
   const labelText = label === undefined ? '' : ` — ${label}`;
-  const countText = count === 1 ? '1 tool' : `${count} tools`;
-  return `${namespace} (${platformText}${countText}${rollupText})${labelText}`;
+  return `${namespace} (${platformText}${toolCountLabel(count)}${rollupText})${labelText}`;
 }
 
 function buildNamespaceProjection(

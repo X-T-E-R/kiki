@@ -331,6 +331,18 @@ describe('AgentRemoteToolService & progressive disclosure integration', () => {
       disclosure: 'deferred',
       description: '[Remote space: Cloud Runner (Windows)] Open URL in remote runner.',
     });
+    expect(pluginInfo?.discovery).toEqual({
+      namespace: 'remote:lab_workstat',
+      displayLabel: 'Lab Workstation',
+      platform: 'linux',
+      subgroup: 'notes',
+    });
+    expect(mcpInfo?.discovery).toEqual({
+      namespace: 'remote:cloud_runner',
+      displayLabel: 'Cloud Runner',
+      platform: 'win32',
+      subgroup: 'browser',
+    });
 
     const pluginExec = await registry.resolve(pluginToolName)!.resolveExecution({ q: 'hello' });
     const mcpExec = await registry.resolve(mcpToolName)!.resolveExecution({ url: 'https://example.test' });

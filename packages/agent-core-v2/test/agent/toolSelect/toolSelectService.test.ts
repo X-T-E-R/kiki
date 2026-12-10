@@ -47,7 +47,7 @@ import { IAgentToolExecutorService, type ToolExecutionResult } from '#/agent/too
 import { AgentToolExecutorService } from '#/agent/toolExecutor/toolExecutorService';
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
 import { AgentToolRegistryService } from '#/agent/toolRegistry/toolRegistryService';
-import { DYNAMIC_TOOL_SCHEMA_VARIANT, LOADABLE_TOOLS_VARIANT } from '#/agent/toolSelect/dynamicTools';
+import { DEFERRED_TOOLS_ANNOUNCEMENT_MAX_CHARS_ENV, DYNAMIC_TOOL_SCHEMA_VARIANT, LOADABLE_TOOLS_VARIANT } from '#/agent/toolSelect/dynamicTools';
 import { TOOL_SELECT_FLAG_ID } from '#/agent/toolSelect/flag';
 import { IAgentToolSelectService, CALL_TOOL_NAME, SELECT_TOOLS_TOOL_NAME } from '#/agent/toolSelect/toolSelect';
 import { IAgentToolSelectAnnouncementsService } from '#/agent/toolSelect/toolSelectAnnouncements';
@@ -1559,5 +1559,276 @@ describe('AgentToolSelectService loadable-tools announcements', () => {
       alreadyAvailable: [],
       unknown: [],
     });
+  });
+});
+
+describe('AgentToolSelectService namespace tiering and discovery modes', () => {
+  beforeEach(() => {
+    flagEnabled = true;
+  });
+
+  function registerNamespaced(
+    h: Harness,
+    tool: StubMcpTool,
+    namespace: string,
+    extra: { displayLabel?: string; platform?: string; subgroup?: string } = {},
+  ): IDisposable {
+    const registration = h.registry.register(tool, {
+      source: 'mcp',
+      discovery: { namespace, ...extra },
+    });
+    disposables.add(registration);
+    return registration;
+  }
+
+  function described(tool: StubMcpTool, description: string): StubMcpTool {
+    (tool as { description: string }).description = description;
+    return tool;
+  }
+
+  async function runSelect(h: Harness, input: Record<string, unknown>): Promise<{ output: string; isError?: boolean }> {
+    const selectTools = h.ix.createInstance(SelectToolsTool);
+    const execution = selectTools.resolveExecution(input as never);
+    if (execution.isError === true) throw new Error('expected a runnable execution');
+    return execution.execute({ turnId: 1, toolCallId: 'call-1', signal: new AbortController().signal }) as Promise<{ output: string; isError?: boolean }>;
+  }
+
+  it('swaps representation at the 12/13 boundary without false removals and stays silent when unchanged', async () => {
+    const h = createHarness();
+    const registrations: IDisposable[] = [];
+    for (let i = 0; i < 12; i += 1) {
+      registrations.push(registerNamespaced(h, new StubMcpTool(`mcp__big__tool_${String(i).padStart(2, '0')}`), 'mcp:big'));
+    }
+
+    const first = await announce(h);
+    expect(first).toContain('<tools_added>');
+    expect(first).toContain('mcp__big__tool_00 — mcp__big__tool_00 desc');
+    expect(first).not.toContain('<tool_namespaces_added>');
+    expect(await announce(h, 2)).toBeUndefined();
+
+    registrations.push(registerNamespaced(h, new StubMcpTool('mcp__big__tool_12'), 'mcp:big'));
+    const grown = await announce(h, 3);
+    expect(grown).toContain('<tool_namespaces_added>');
+    expect(grown).toContain('mcp:big (13 tools)');
+    expect(grown).not.toContain('<tools_removed>');
+    expect(grown).not.toContain('mcp__big__tool_00 —');
+    expect(await announce(h, 4)).toBeUndefined();
+
+    await registrations[12]!.dispose();
+    const shrunk = await announce(h, 5);
+    expect(shrunk).toContain('<tools_added>');
+    expect(shrunk).toContain('mcp__big__tool_00');
+    expect(shrunk).toContain('mcp__big__tool_11');
+    expect(shrunk).not.toContain('mcp__big__tool_12');
+    expect(shrunk).not.toContain('<tools_removed>');
+    expect(shrunk).not.toContain('<tool_namespaces_removed>');
+    expect(await announce(h, 6)).toBeUndefined();
+  });
+
+  it('collapses a 59-tool remote namespace to one summary line while small plugin namespaces stay inline', async () => {
+    const h = createHarness();
+    const subgroups: Array<[string, number]> = [['kiki_computer', 24], ['browser', 18], ['shell', 17]];
+    let index = 0;
+    for (const [subgroup, count] of subgroups) {
+      for (let i = 0; i < count; i += 1) {
+        registerNamespaced(h, new StubMcpTool(`remote__lab__tool_${String(index).padStart(2, '0')}`), 'remote:lab', {
+          displayLabel: 'Lab Workstation',
+          platform: 'win32',
+          subgroup,
+        });
+        index += 1;
+      }
+    }
+    for (let i = 0; i < 3; i += 1) {
+      registerNamespaced(h, new StubMcpTool(`mcp__notes__note_${i}`), 'plugin:notes');
+    }
+
+    const first = await announce(h);
+    expect(first).toContain('<tool_namespaces_added>');
+    expect(first).toContain(
+      'remote:lab (Windows, 59 tools: kiki_computer×24, browser×18, shell×17) — Remote space "Lab Workstation"',
+    );
+    expect(first).not.toContain('remote__lab__tool_00 —');
+    expect(first).toContain('<tools_added>');
+    expect(first).toContain('mcp__notes__note_0 — mcp__notes__note_0 desc');
+    expect(first).not.toContain('plugin:notes (3 tools)');
+  });
+
+  it('pages a collapsed namespace down to its last tool through browse mode', async () => {
+    const h = createHarness();
+    for (let i = 0; i < 59; i += 1) {
+      registerNamespaced(h, new StubMcpTool(`mcp__big__tool_${String(i).padStart(2, '0')}`), 'mcp:big');
+    }
+
+    const result = await runSelect(h, { namespace: 'mcp:big', offset: 30, limit: 30 });
+    expect(result.isError).toBeUndefined();
+    expect(result.output).toContain('Namespace mcp:big — 59 tools (showing 31..59):');
+    expect(result.output).toContain('mcp__big__tool_30 —');
+    expect(result.output).toContain('mcp__big__tool_58 —');
+    expect(result.output).not.toContain('mcp__big__tool_29 —');
+    expect(result.output).not.toContain('more — SelectTools');
+    expect(result.output).toContain('Load exact names with SelectTools({ names: [...] }) before calling them.');
+  });
+
+  it('searches by keywords and loads the top matches in one hop', async () => {
+    const h = createHarness();
+    registerNamespaced(h, described(new StubMcpTool('mcp__github__create_issue'), 'Create a GitHub issue.'), 'mcp:github');
+    registerNamespaced(h, described(new StubMcpTool('mcp__github__delete_repo'), 'Delete a repository.'), 'mcp:github');
+
+    const result = await runSelect(h, { query: 'create issue' });
+    expect(result.isError).toBeUndefined();
+    expect(result.output).toContain('Search results for "create issue" (all namespaces, 1 hit):');
+    expect(result.output).toContain('mcp__github__create_issue — Create a GitHub issue.');
+    expect(result.output).not.toContain('delete_repo');
+    expect(result.output).toContain('Loaded: mcp__github__create_issue.');
+
+    const declared = await declareSchemas(h);
+    expect(declared?.tools?.map((tool) => tool.name)).toEqual(['mcp__github__create_issue']);
+  });
+
+  it('keeps the hitting latin term of a mixed-language query instead of rejecting it', async () => {
+    const h = createHarness();
+    registerNamespaced(h, described(new StubMcpTool('mcp__shots__screenshot'), 'Take a screenshot of the page.'), 'mcp:shots');
+    registerNamespaced(h, described(new StubMcpTool('mcp__shots__scroll'), 'Scroll the page down.'), 'mcp:shots');
+
+    const result = await runSelect(h, { query: '请截图 screenshot' });
+    expect(result.isError).toBeUndefined();
+    expect(result.output).toContain('mcp__shots__screenshot — Take a screenshot of the page.');
+    expect(result.output).not.toContain('mcp__shots__scroll');
+    expect(result.output).toContain('Loaded: mcp__shots__screenshot.');
+  });
+
+  it('recovers from zero hits with the active namespace directory', async () => {
+    const h = createHarness();
+    registerNamespaced(h, new StubMcpTool('mcp__tiny__ping'), 'mcp:tiny');
+
+    const result = await runSelect(h, { query: 'nonexistentxyzzy' });
+    expect(result.isError).toBe(true);
+    expect(result.output).toContain('No tools matched "nonexistentxyzzy".');
+    expect(result.output).toContain('Active namespaces: mcp:tiny (1 tool)');
+    expect(result.output).toContain('Browse one with SelectTools({ namespace: "id" })');
+  });
+
+  it('keeps a policy-denied tool out of search, browse, directory, and announcements', async () => {
+    const h = createHarness();
+    registerNamespaced(h, described(new StubMcpTool('mcp__sec__hidden'), 'Hidden admin operation.'), 'mcp:sec');
+    registerNamespaced(h, described(new StubMcpTool('mcp__sec__visible'), 'Visible read operation.'), 'mcp:sec');
+    activeToolNames = new Set(['mcp__sec__visible']);
+
+    expect(h.sut.searchLoadableTools('hidden').map((hit) => hit.name)).toEqual([]);
+    expect(h.sut.listToolNamespaces()).toEqual([{ namespace: 'mcp:sec', toolCount: 1, displayLabel: undefined }]);
+    expect(h.sut.browseToolNamespace('mcp:sec', 0, 30)?.rows.map((row) => row.name)).toEqual(['mcp__sec__visible']);
+
+    const first = await announce(h);
+    expect(first).toContain('mcp__sec__visible');
+    expect(first).not.toContain('hidden');
+
+    const result = await runSelect(h, { query: 'hidden' });
+    expect(result.isError).toBe(true);
+    expect(result.output).toContain('No tools matched "hidden".');
+  });
+
+  it('refreshes a hot schema replacement without dragging namespace siblings along', async () => {
+    const h = createHarness();
+    const old = registerMcp(h, new StubMcpTool(MCP_ALPHA));
+    registerMcp(h, new StubMcpTool(MCP_BETA));
+    h.contextMemory.landAnnouncement(`<tools_added>\n${MCP_ALPHA}\n${MCP_BETA}\n</tools_added>`);
+    h.contextMemory.history.push(schemaMessage(MCP_ALPHA, MCP_BETA));
+
+    await old.dispose();
+    registerMcp(h, new StubMcpTool(MCP_ALPHA, 'updated', REQUIRED_PAYLOAD_PARAMETERS));
+    expect(h.sut.loadableToolsAnnouncement()).toBeUndefined();
+    const drained = h.sut.drainPendingToolSchemas();
+    expect(drained?.map((tool) => tool.name)).toEqual([MCP_ALPHA]);
+    expect(drained?.[0]?.parameters).toEqual(REQUIRED_PAYLOAD_PARAMETERS);
+    expect(h.sut.load([MCP_BETA]).alreadyAvailable).toEqual([MCP_BETA]);
+    expect(h.sut.drainPendingToolSchemas()).toBeUndefined();
+  });
+
+  it('rejects an unknown namespace with the active directory hint', async () => {
+    const h = createHarness();
+    registerNamespaced(h, new StubMcpTool('mcp__tiny__ping'), 'mcp:tiny');
+
+    const result = await runSelect(h, { namespace: 'mcp:missing' });
+    expect(result.isError).toBe(true);
+    expect(result.output).toContain('Unknown namespace: mcp:missing.');
+    expect(result.output).toContain('Active namespaces: mcp:tiny (1 tool)');
+  });
+
+  it('pages the namespace directory for an empty call', async () => {
+    const h = createHarness();
+    registerNamespaced(h, new StubMcpTool('mcp__github__create_issue'), 'mcp:github');
+    registerNamespaced(h, new StubMcpTool('mcp__github__delete_repo'), 'mcp:github');
+    registerNamespaced(h, new StubMcpTool('plugin__notes__search'), 'plugin:notes');
+
+    const result = await runSelect(h, {});
+    expect(result.isError).toBeUndefined();
+    expect(result.output).toContain('Tool namespaces (showing 1..2 of 2):');
+    expect(result.output).toContain('mcp:github (2 tools)');
+    expect(result.output).toContain('plugin:notes (1 tool)');
+    expect(result.output).toContain('Browse one with SelectTools({ namespace: "id" }) or search with SelectTools({ query: "keywords" }).');
+  });
+
+  it('rejects combining exact names with a query and blank queries', async () => {
+    const h = createHarness();
+    registerNamespaced(h, new StubMcpTool('mcp__tiny__ping'), 'mcp:tiny');
+
+    const combined = await runSelect(h, { names: ['mcp__tiny__ping'], query: 'ping' });
+    expect(combined.isError).toBe(true);
+    expect(combined.output).toContain('names cannot be combined with query or namespace');
+
+    const blank = await runSelect(h, { query: '   ' });
+    expect(blank.isError).toBe(true);
+    expect(blank.output).toContain('non-whitespace');
+  });
+});
+
+describe('AgentToolSelectService budget degradation', () => {
+  beforeEach(() => {
+    flagEnabled = true;
+  });
+
+  afterEach(() => {
+    delete process.env[DEFERRED_TOOLS_ANNOUNCEMENT_MAX_CHARS_ENV];
+  });
+
+  function registerNamespacedTool(
+    h: Harness,
+    tool: StubMcpTool,
+    namespace: string,
+  ): IDisposable {
+    const registration = h.registry.register(tool, {
+      source: 'mcp',
+      discovery: { namespace },
+    });
+    disposables.add(registration);
+    return registration;
+  }
+
+  it('collapses inline rows and truncates the directory inside a tiny announcement budget', async () => {
+    process.env[DEFERRED_TOOLS_ANNOUNCEMENT_MAX_CHARS_ENV] = '1500';
+    const h = createHarness();
+    for (let n = 0; n < 60; n += 1) {
+      for (let i = 0; i < 4; i += 1) {
+        registerNamespacedTool(h, new StubMcpTool(`mcp__srv${n}__tool_${i}`), `mcp:srv${n}`);
+      }
+    }
+
+    const first = await announce(h);
+    expect(first).toBeDefined();
+    expect(first!.length).toBeLessThanOrEqual(1537);
+    expect(first).toContain('more namespaces active beyond the prompt budget');
+    expect(first).toContain('SelectTools({})');
+    expect(first).not.toContain('mcp__srv59__tool_0');
+
+    let settled: string | undefined;
+    for (let step = 2; step <= 4; step += 1) {
+      settled = await announce(h, step);
+      if (settled !== undefined) expect(settled.length).toBeLessThanOrEqual(1537);
+    }
+    expect(settled).toBeUndefined();
+
+    const deep = h.sut.load(['mcp__srv59__tool_3']);
+    expect(deep).toEqual({ toLoad: ['mcp__srv59__tool_3'], alreadyAvailable: [], unknown: [] });
   });
 });

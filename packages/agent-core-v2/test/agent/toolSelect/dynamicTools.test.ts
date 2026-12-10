@@ -3,11 +3,13 @@ import { describe, expect, it } from 'vitest';
 import {
   collectLoadedDynamicToolNames,
   foldAnnouncedToolNames,
+  foldToolAnnouncements,
   isDynamicToolSchemaMessage,
   isLoadableToolsAnnouncement,
   LOADABLE_TOOLS_VARIANT,
   renderLoadableToolsAnnouncement,
   stripDynamicToolContext,
+  unattachedNamespaceKey,
 } from '#/agent/toolSelect/dynamicTools';
 import type { ContextMessage } from '#/agent/contextMemory/types';
 
@@ -86,6 +88,111 @@ describe('foldAnnouncedToolNames', () => {
   it('is not confused by the guidance sentence in the same message', () => {
     const history = [announcement(['x'], ['y'])];
     expect([...foldAnnouncedToolNames(history)]).toEqual(['x']);
+  });
+});
+
+function namespacedAnnouncement(blocks: {
+  readonly added?: readonly string[];
+  readonly removed?: readonly string[];
+  readonly nsAdded?: readonly string[];
+  readonly nsRemoved?: readonly string[];
+}): ContextMessage {
+  const sections: string[] = [];
+  if (blocks.added !== undefined && blocks.added.length > 0) {
+    sections.push(`<tools_added>\n${blocks.added.join('\n')}\n</tools_added>`);
+  }
+  if (blocks.nsAdded !== undefined && blocks.nsAdded.length > 0) {
+    sections.push(`<tool_namespaces_added>\n${blocks.nsAdded.join('\n')}\n</tool_namespaces_added>`);
+  }
+  if (blocks.nsRemoved !== undefined && blocks.nsRemoved.length > 0) {
+    sections.push(`<tool_namespaces_removed>\n${blocks.nsRemoved.join('\n')}\n</tool_namespaces_removed>`);
+  }
+  if (blocks.removed !== undefined && blocks.removed.length > 0) {
+    sections.push(`<tools_removed>\n${blocks.removed.join('\n')}\n</tools_removed>`);
+  }
+  return {
+    role: 'user',
+    content: [{ type: 'text', text: `<system-reminder>\n${sections.join('\n\n')}\n</system-reminder>` }],
+    toolCalls: [],
+    origin: { kind: 'injection', variant: LOADABLE_TOOLS_VARIANT },
+  };
+}
+
+describe('foldToolAnnouncements namespace supersession', () => {
+  const remoteNamespaceOf = (name: string): string =>
+    name.startsWith('plugin__remote_lab__') ? 'remote:lab' : unattachedNamespaceKey(name);
+
+  it('a namespace summary supersedes its member inline rows without any removal rows', () => {
+    const members = Array.from({ length: 12 }, (_, i) => `plugin__remote_lab__tool_${i}`);
+    const history = [
+      namespacedAnnouncement({ added: members }),
+      namespacedAnnouncement({ nsAdded: ['remote:lab (13 tools: kiki_computer×13) — Remote space "Lab"'] }),
+    ];
+    const fold = foldToolAnnouncements(history, remoteNamespaceOf);
+    expect([...fold.inlineNames]).toEqual([]);
+    expect([...fold.namespaceLines.keys()]).toEqual(['remote:lab']);
+  });
+
+  it('inline rows supersede the namespace summary when it shrinks back below the threshold', () => {
+    const members = Array.from({ length: 12 }, (_, i) => `plugin__remote_lab__tool_${i}`);
+    const history = [
+      namespacedAnnouncement({ nsAdded: ['remote:lab (13 tools) — Remote space "Lab"'] }),
+      namespacedAnnouncement({ added: members }),
+    ];
+    const fold = foldToolAnnouncements(history, remoteNamespaceOf);
+    expect(fold.namespaceLines.size).toBe(0);
+    expect(fold.inlineNames.size).toBe(12);
+  });
+
+  it('member rows of other namespaces survive an unrelated namespace summary', () => {
+    const history = [
+      namespacedAnnouncement({ added: ['mcp__github__create_issue — Create an issue.'] }),
+      namespacedAnnouncement({ nsAdded: ['remote:lab (13 tools) — Remote space "Lab"'] }),
+    ];
+    const fold = foldToolAnnouncements(history, remoteNamespaceOf);
+    expect([...fold.inlineNames]).toEqual(['mcp__github__create_issue']);
+    expect([...fold.namespaceLines.keys()]).toEqual(['remote:lab']);
+  });
+
+  it('unregistered member names resolve to singleton keys and keep their own row lifecycle', () => {
+    const history = [
+      namespacedAnnouncement({ added: ['plugin__gone__tool_a'] }),
+      namespacedAnnouncement({ nsAdded: ['plugin:gone (5 tools)'] }),
+    ];
+    const fold = foldToolAnnouncements(history);
+    expect([...fold.inlineNames]).toEqual(['plugin__gone__tool_a']);
+    expect([...fold.namespaceLines.keys()]).toEqual(['plugin:gone']);
+  });
+
+  it('tool_namespaces_removed drops only the summary line', () => {
+    const history = [
+      namespacedAnnouncement({
+        nsAdded: ['remote:lab (13 tools) — Remote space "Lab"'],
+      }),
+      namespacedAnnouncement({ nsRemoved: ['remote:lab'] }),
+    ];
+    const fold = foldToolAnnouncements(history, remoteNamespaceOf);
+    expect(fold.namespaceLines.size).toBe(0);
+  });
+
+  it('a legacy flat transcript upgrades to a namespace summary in one pass', () => {
+    const members = Array.from({ length: 13 }, (_, i) => `plugin__remote_lab__tool_${i}`);
+    const history = [
+      announcement(members, []),
+      namespacedAnnouncement({ nsAdded: ['remote:lab (13 tools) — Remote space "Lab"'] }),
+    ];
+    const fold = foldToolAnnouncements(history, remoteNamespaceOf);
+    expect(fold.inlineNames.size).toBe(0);
+    expect([...fold.namespaceLines.keys()]).toEqual(['remote:lab']);
+  });
+
+  it('an updated summary line replaces the stale one for the same namespace', () => {
+    const history = [
+      namespacedAnnouncement({ nsAdded: ['remote:lab (13 tools) — Remote space "Lab"'] }),
+      namespacedAnnouncement({ nsAdded: ['remote:lab (14 tools) — Remote space "Lab"'] }),
+    ];
+    const fold = foldToolAnnouncements(history, remoteNamespaceOf);
+    expect(fold.namespaceLines.get('remote:lab')).toBe('remote:lab (14 tools) — Remote space "Lab"');
   });
 });
 
