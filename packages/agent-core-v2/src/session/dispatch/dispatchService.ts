@@ -903,6 +903,7 @@ export class SessionDispatchService implements ISessionDispatchService {
       } catch (error) {
         this.log.warn('resume started but metadata confirmation failed', { operationId: record.operationId, agentId: child.agentId, turnId: handle.turn.id, error });
       }
+      this.resumeRuns.delete(JSON.stringify([child.agentId, record.operationId]));
       return handle;
     } catch (error) {
       const deliveryOutcome = isCodedError(error) ? error.details?.['deliveryOutcome'] : undefined;

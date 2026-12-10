@@ -27,7 +27,7 @@ const patchSchema = z.object({ slot: z.string().regex(recipePatchSlotPattern), s
   if ((value.action === 'remove') === (value.content !== undefined)) ctx.addIssue({ code: 'custom', path: ['content'], message: value.action === 'remove' ? 'remove cannot have content' : 'This action requires content' });
 });
 const optionSchema = z.object({ name: z.string().min(1), description: z.string().optional(), default: z.boolean(), prepend: insertionSchema.optional(), append: insertionSchema.optional(), patch: z.array(patchSchema).max(64).optional() }).strict();
-const cadenceSchema = recipeBranchSchema.pick({ steering_on_turn: true, steering_on_input: true, steering_interval_steps: true });
+const cadenceSchema = recipeBranchSchema.pick({ steering_on_turn: true, steering_on_input: true, steering_interval_steps: true, steering_same_source_cooldown_steps: true });
 const contentSchema = cadenceSchema.extend({
   system: slotSchema.optional(), steering: slotSchema.optional(), parent_steering: slotSchema.optional(),
   steering_sources: modelSteeringSourcesSchema(slotSchema).optional(),
@@ -149,7 +149,7 @@ export function mergeRecipe(parent: RecipeDeclaration, child: RecipeDeclaration)
     system: b.system ?? a.system, steering: b.steering ?? a.steering, parent_steering: b.parent_steering ?? a.parent_steering, anchor: b.anchor ?? a.anchor, fields: { ...a.fields, ...b.fields },
     steering_sources: mergeModelSteeringSources(a.steering_sources, b.steering_sources),
     steering_on_turn: b.steering_on_turn ?? a.steering_on_turn, steering_on_input: b.steering_on_input ?? a.steering_on_input,
-    steering_interval_steps: b.steering_interval_steps ?? a.steering_interval_steps, cadenceOrigins: { ...a.cadenceOrigins, ...b.cadenceOrigins },
+    steering_interval_steps: b.steering_interval_steps ?? a.steering_interval_steps, steering_same_source_cooldown_steps: b.steering_same_source_cooldown_steps ?? a.steering_same_source_cooldown_steps, cadenceOrigins: { ...a.cadenceOrigins, ...b.cadenceOrigins },
   });
   const branch = (a: RecipeDeclaration['main'], b: RecipeDeclaration['main']): RecipeDeclaration['main'] => b === undefined ? a : typeof a === 'object' && typeof b === 'object' ? content(a, b) : b;
   const model = child.model === undefined ? parent.model : typeof child.model === 'object' && typeof parent.model === 'object' ? mergeRecipeModelSettings(parent.model, child.model) : child.model;

@@ -104,7 +104,7 @@ export class WorkspaceFsService implements IWorkspaceFsService {
 
   constructor(
     @IWorkspaceContext workspace: IWorkspaceContext,
-    @IWorkspaceDirs private readonly workspaceDirs: IWorkspaceDirs,
+    @IWorkspaceDirs private readonly workspaceDirs: Pick<IWorkspaceDirs, 'additionalDirs'>,
     @IHostFileSystem private readonly hostFs: IHostFileSystem,
     @IRuntimeResolver private readonly resolver: IRuntimeResolver,
     @ITelemetryService private readonly telemetry: ITelemetryService,

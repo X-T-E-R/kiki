@@ -39,13 +39,11 @@ import {
 } from '@kiki/agent-core-v2/workspace/workspaceFs/fs';
 import { GitService } from '@kiki/agent-core-v2/app/git/gitService';
 import { IBootstrapService } from '@kiki/agent-core-v2/app/bootstrap/bootstrap';
-import type { IWorktreeService } from '@kiki/agent-core-v2/app/git/worktreeModel';
 import { ITemporaryLocalRuntimeResolver, type TemporaryRuntimeLease, type WorkspaceInstanceLease } from '@kiki/agent-core-v2/workspace/workspaceInstance/workspaceInstanceManager';
 import type { RuntimeCapability, RuntimeLease } from '@kiki/agent-core-v2/runtime/runtime';
 import { WorkspaceFsService } from '@kiki/agent-core-v2/workspace/workspaceFs/fsService';
 import { WorkspaceGitService } from '@kiki/agent-core-v2/workspace/workspaceGit/workspaceGitService';
 import type { IWorkspaceContext } from '@kiki/agent-core-v2/workspace/workspaceContext/workspaceContext';
-import type { IWorkspaceDirs } from '@kiki/agent-core-v2/workspace/workspaceDirs/workspaceDirs';
 import { z } from 'zod';
 
 import { errEnvelope, okEnvelope } from '../envelope';
@@ -69,7 +67,7 @@ import { ErrorCode, fsOpenInRequestSchema, fsOpenRequestSchema, fsRevealRequestS
 
 const noRuntimeWorktrees = {
   forPath: async () => undefined,
-} as unknown as IWorktreeService;
+};
 
 const sessionIdAndTailParamSchema = z.object({
   session_id: z.string().min(1),
@@ -145,14 +143,8 @@ function createRuntimeFs(
       persistenceScope: `sessions/${workspaceId}`,
     } satisfies IWorkspaceContext;
     const dirs = {
-      _serviceBrand: undefined,
-      ready: Promise.resolve(),
       additionalDirs: mapped.additionalDirs ?? [],
-      onDidChange: () => ({ dispose: () => {} }),
-      addDir: async () => { throw new Error('runtime fs directories are immutable'); },
-      mergeAdditionalDirs: async () => { throw new Error('runtime fs directories are immutable'); },
-      sessionInfo: () => ({ workDir: mapped.workDir, additionalDirs: mapped.additionalDirs ?? [] }),
-    } as unknown as IWorkspaceDirs;
+    };
     const resolver: IRuntimeResolver = {
       _serviceBrand: undefined,
       inspect: () => lease.runtime,
@@ -173,7 +165,8 @@ function createRuntimeFs(
         const path = canonicalWorkspaceRoot(cwd);
         return path === mappedRoot || path.startsWith(mappedPrefix) ? { id: workspaceId } : undefined;
       },
-    } as unknown as IWorkspaceInstanceManager;
+      get: () => undefined,
+    };
     const git = new WorkspaceGitService(
       workspace,
       {

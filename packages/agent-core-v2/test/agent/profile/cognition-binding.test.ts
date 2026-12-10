@@ -101,7 +101,7 @@ describe('per-model cognition overlay', () => {
 
   function recipe(revision = 'old', temperature = 0.35) {
     return resolvedRecipeSchema.parse({ revision, branches: {
-      main: { system: 'RECIPE MAIN', steering: 'RECIPE MAIN CUE', anchor: { content: 'RECIPE ANCHOR', steps: 1, scope: 'session' }, steering_on_turn: false, steering_on_input: true, steering_interval_steps: 4, fields: { 'tool.read.description': 'RECIPE READ DESCRIPTION' } },
+      main: { system: 'RECIPE MAIN', steering: 'RECIPE MAIN CUE', anchor: { content: 'RECIPE ANCHOR', steps: 1, scope: 'session' }, steering_on_turn: false, steering_on_input: true, steering_interval_steps: 4, steering_same_source_cooldown_steps: 0, fields: { 'tool.read.description': 'RECIPE READ DESCRIPTION' } },
       sub: { system: 'RECIPE SUB', fields: {} }, independent: { fields: {} },
     }, dependencies: [], origins: [], model: { autoCompact: 4096, contextBudget: 8192, parameters: { temperature, topP: 0.8, serviceTier: 'priority', maxCompletionTokens: 1024 }, usage: { independent: { contextBudget: 2048 } } }, model_origins: {} });
   }
@@ -124,7 +124,7 @@ describe('per-model cognition overlay', () => {
     expect(profile.getModelCapabilities().max_context_tokens).toBe(position === 'independent' ? 2048 : 8192);
     if (position === 'main') {
       expect(profile.getPromptFieldSnapshot()?.values['tool.read.description']).toBe('RECIPE READ DESCRIPTION');
-      expect(cognition.config).toMatchObject({ steeringOnTurn: false, steeringOnInput: true, steeringIntervalSteps: 4 });
+      expect(cognition.config).toMatchObject({ steeringOnTurn: false, steeringOnInput: true, steeringIntervalSteps: 4, steeringSameSourceCooldownSteps: 0 });
       const anchor = await ctx.get(IAgentCognitionAnchorService).project({ sourceType: 'turn', turnId: 0, step: 1, hasExplicitSystemPrompt: false });
       expect(anchor).toContain('RECIPE ANCHOR'); expect(anchor).toContain('ROLE HOST BODY'); expect(anchor).toContain('PERSONA BODY'); expect(anchor).toContain('ROOM BODY'); expect(anchor).not.toContain('RECIPE MAIN');
     }

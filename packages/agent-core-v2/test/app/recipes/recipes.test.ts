@@ -329,11 +329,11 @@ describe('Recipe accepted revisions', () => {
     sources.clear(); expect(await service.resolve(installed.installation_id)).toEqual(before);
   });
   it('resolves, merges, copies and exports source modes without discarding dormant custom bodies', async () => {
-    sources.set(parent, { 'recipe.toml': manifest('parent', { steering: { text: 'USER' }, steering_sources: { thread: { mode: 'custom', custom: { steering: { file: 'thread.md' }, steering_on_turn: false, steering_interval_steps: 3 } }, task: { mode: 'inherit' } } }), 'thread.md': 'THREAD FILE' });
+    sources.set(parent, { 'recipe.toml': manifest('parent', { steering: { text: 'USER' }, steering_sources: { thread: { mode: 'custom', custom: { steering: { file: 'thread.md' }, steering_on_turn: false, steering_interval_steps: 3, steering_same_source_cooldown_steps: 2 } }, task: { mode: 'inherit' } } }), 'thread.md': 'THREAD FILE' });
     sources.set(child, { 'recipe.toml': manifest('child', { steering_sources: { thread: { mode: 'off' }, task: { mode: 'custom', custom: { steering: 'off' } } } }, parent) });
     const installed = await install(child);
     const resolved = await service.resolve(installed.installation_id);
-    expect(resolved.branches.main.steering_sources).toEqual({ thread: { mode: 'off', custom: { steering: 'THREAD FILE', steering_on_turn: false, steering_interval_steps: 3 } }, task: { mode: 'custom', custom: { steering: '' } } });
+    expect(resolved.branches.main.steering_sources).toEqual({ thread: { mode: 'off', custom: { steering: 'THREAD FILE', steering_on_turn: false, steering_interval_steps: 3, steering_same_source_cooldown_steps: 2 } }, task: { mode: 'custom', custom: { steering: '' } } });
     const copy = await service.fork({ installation_id: installed.installation_id, mode: 'copy', id: 'copy', name: 'Copy' });
     expect(copy.resolved.branches.main.steering_sources).toEqual(resolved.branches.main.steering_sources);
     const exported = await service.export(copy.summary.installation_id);
@@ -358,14 +358,14 @@ describe('Recipe accepted revisions', () => {
     await expect(service.saveLocal({ installation_id: pinned.installation_id, expected_revision: pinned.revision, files: edited.files })).rejects.toThrow('changed');
   });
   it('reuses model schemas, merges declared parameter leaves, copies settings and cadence, and resets parent model settings without importing credentials', async () => {
-    sources.set(parent, { 'recipe.toml': stringify({ schema_version: 1, id: 'parent', name: 'Parent', version: '1.0.0', model: { auto_compact: 4096, adaptive_thinking: false, parameters: { temperature: 0.2, service_tier: 'priority' }, usage: { main: { context_budget: 8192 }, independent: { context_budget: 4096 } } }, prompts: { steering: { text: 'CUE' }, steering_on_turn: false, steering_on_input: true, steering_interval_steps: 3, fields: { 'tool.read.description': 'RECIPE READ' } } }) });
+    sources.set(parent, { 'recipe.toml': stringify({ schema_version: 1, id: 'parent', name: 'Parent', version: '1.0.0', model: { auto_compact: 4096, adaptive_thinking: false, parameters: { temperature: 0.2, service_tier: 'priority' }, usage: { main: { context_budget: 8192 }, independent: { context_budget: 4096 } } }, prompts: { steering: { text: 'CUE' }, steering_on_turn: false, steering_on_input: true, steering_interval_steps: 3, steering_same_source_cooldown_steps: 0, fields: { 'tool.read.description': 'RECIPE READ' } } }) });
     sources.set(child, { 'recipe.toml': stringify({ schema_version: 1, id: 'child', name: 'Child', version: '1.0.0', extends: { source: parent }, model: { parameters: { temperature: 0.7 } } }) });
     const installed = await install(child);
     const resolved = await service.resolve(installed.installation_id);
     expect(resolved.model).toMatchObject({ autoCompact: 4096, adaptiveThinking: false, parameters: { temperature: 0.7, serviceTier: 'priority' }, usage: { main: { contextBudget: 8192 }, independent: { contextBudget: 4096 } } });
     expect(resolved.model_origins['parameters.temperature']?.source).toBe(child);
     expect(resolved.model_origins['parameters.serviceTier']?.source).toBe(parent);
-    expect(resolved.branches.main).toMatchObject({ steering_on_turn: false, steering_on_input: true, steering_interval_steps: 3, fields: { 'tool.read.description': 'RECIPE READ' } });
+    expect(resolved.branches.main).toMatchObject({ steering_on_turn: false, steering_on_input: true, steering_interval_steps: 3, steering_same_source_cooldown_steps: 0, fields: { 'tool.read.description': 'RECIPE READ' } });
     const copy = await service.fork({ installation_id: installed.installation_id, mode: 'copy', id: 'copy', name: 'Copy' });
     expect(copy.resolved.model).toEqual(resolved.model);
     expect(copy.resolved.branches.main).toEqual(resolved.branches.main);
@@ -385,7 +385,7 @@ describe('Recipe accepted revisions', () => {
     expect(saved.overrides.requestParams.temperature).toBe(0.2);
   });
   it('exports a locally inherited accepted package without mutation and installs it in an empty home', async () => {
-    sources.set(parent, { 'recipe.toml': stringify({ schema_version: 1, id: 'parent', name: 'Parent', version: '2.1.0', model: { parameters: { temperature: 0.2, service_tier: 'priority' }, usage: { independent: { context_budget: 4096 } } }, prompts: { system: { file: 'body.md' }, steering: { text: 'INHERITED CUE' }, steering_interval_steps: 3, independent: 'off' } }), 'body.md': 'INHERITED BODY' });
+    sources.set(parent, { 'recipe.toml': stringify({ schema_version: 1, id: 'parent', name: 'Parent', version: '2.1.0', model: { parameters: { temperature: 0.2, service_tier: 'priority' }, usage: { independent: { context_budget: 4096 } } }, prompts: { system: { file: 'body.md' }, steering: { text: 'INHERITED CUE' }, steering_interval_steps: 3, steering_same_source_cooldown_steps: 0, independent: 'off' } }), 'body.md': 'INHERITED BODY' });
     const installed = await install(parent);
     const local = await service.fork({ installation_id: installed.installation_id, mode: 'copy', id: 'local-parent', name: 'Local parent' });
     const child = await service.fork({ installation_id: local.summary.installation_id, mode: 'extend', id: 'portable', name: 'Portable' });

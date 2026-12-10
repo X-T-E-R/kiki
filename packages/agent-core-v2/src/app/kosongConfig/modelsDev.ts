@@ -1,7 +1,11 @@
+import { adaptBaseUrlForWire, inferOverrideWire, isUsableChatModel } from '@kiki/protocol/catalogImportRules';
+
 import type { ModelCapability } from '#/kosong/contract/capability';
 import type { ProviderType } from '#/kosong/provider/provider';
 
 import { wireHasProtocolThinkingDisable } from '#/kosong/model/thinking';
+
+export { adaptBaseUrlForWire };
 
 export interface ModelsDevModelEntry {
   readonly id?: string;
@@ -69,23 +73,6 @@ type KnownWireType = (typeof KNOWN_WIRE_TYPES)[number];
 
 function isWireType(value: unknown): value is KnownWireType {
   return typeof value === 'string' && (KNOWN_WIRE_TYPES as readonly string[]).includes(value);
-}
-
-function hasEmbeddingMarker(value: string | undefined): boolean {
-  if (value === undefined) return false;
-  const lower = value.toLowerCase();
-  return lower.includes('embedding') || /(?:^|[-_/])embed(?:$|[-_/])/.test(lower);
-}
-
-function isUsableChatModel(model: ModelsDevModelEntry): boolean {
-  const outputModalities = model.modalities?.output;
-  if (outputModalities !== undefined && !outputModalities.includes('text')) return false;
-  if (model.status === 'deprecated' || model.status === 'alpha') return false;
-  return (
-    !hasEmbeddingMarker(model.family) &&
-    !hasEmbeddingMarker(model.id) &&
-    !hasEmbeddingMarker(model.name)
-  );
 }
 
 export type ModelsDevImportInvalidReason =
@@ -172,10 +159,6 @@ export function modelsDevBaseUrl(
   const api = entry.api;
   if (typeof api !== 'string' || api.length === 0 || api.includes('${')) return undefined;
   return adaptBaseUrlForWire(api, wire);
-}
-
-export function adaptBaseUrlForWire(baseUrl: string, wire: ProviderType): string {
-  return wire === 'anthropic' ? baseUrl.replace(/\/v1\/?$/, '') : baseUrl;
 }
 
 function modelsDevEndpointRequired(entry: ModelsDevProviderEntry, wire: ProviderType): boolean {
@@ -320,11 +303,3 @@ function isModelWireProtocol(value: string | undefined): value is ModelWireProto
   return value !== undefined && (MODEL_WIRE_PROTOCOLS as readonly string[]).includes(value);
 }
 
-function inferOverrideWire(npm: string): ProviderType | undefined {
-  const normalized = npm.toLowerCase();
-  if (normalized.includes('anthropic')) return 'anthropic';
-  if (normalized.includes('vertex')) return 'vertexai';
-  if (normalized.includes('google')) return 'google-genai';
-  if (normalized.includes('openai')) return 'openai';
-  return undefined;
-}

@@ -156,6 +156,33 @@ describe('server-v2 /api model/provider catalog', () => {
     expect(await readFile(join(home!, 'a.md'), 'utf8')).toBe(a);
   });
 
+  it('preserves steering_same_source_cooldown_steps 0 through unrelated PATCH edits and restart', async () => {
+    const { modelEntitySchema } = await import('@kiki/protocol');
+    await boot(`${CATALOG_TOML}\n[models.k2.cognition]\nsteering_same_source_cooldown_steps = 0\nsteering_interval_steps = 2\n`);
+    const path = '/api/models/k2';
+    const original = modelEntitySchema.parse((await getJson(path)).body.data);
+    expect(original.cognition?.steering_same_source_cooldown_steps).toBe(0);
+    expect(original.cognition?.steering_interval_steps).toBe(2);
+    const patch = async (body: unknown) => {
+      const response = await fetch(`${base}${path}`, { method: 'PATCH', headers: authHeaders(server!, { 'content-type': 'application/json' }), body: JSON.stringify(body) } as never);
+      return await response.json() as Envelope<unknown>;
+    };
+    const saved = await patch({ base_revision: original.revision, display_name: 'Kimi K2 renamed' });
+    expect(saved.code).toBe(0);
+    const edited = modelEntitySchema.parse(saved.data);
+    expect(edited.cognition?.steering_same_source_cooldown_steps).toBe(0);
+    expect(edited.cognition?.steering_interval_steps).toBe(2);
+    const reread = modelEntitySchema.parse((await getJson(path)).body.data);
+    expect(reread.cognition?.steering_same_source_cooldown_steps).toBe(0);
+    const committed = await readFile(join(home!, 'config.toml'), 'utf8');
+    expect(committed).toContain('steering_same_source_cooldown_steps = 0');
+    await server!.close(); server = undefined; await boot();
+    const reloaded = modelEntitySchema.parse((await getJson(path)).body.data);
+    expect(reloaded.cognition?.steering_same_source_cooldown_steps).toBe(0);
+    expect(reloaded.cognition?.steering_interval_steps).toBe(2);
+    expect(reloaded.display_name).toBe('Kimi K2 renamed');
+  });
+
   it('isolates same-name and same-remote models by full entity id through read, save, runtime cache and restart', async () => {
     await boot(CATALOG_TOML);
     const firstId = 'kimi/shared-model';

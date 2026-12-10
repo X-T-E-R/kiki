@@ -3305,7 +3305,8 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       anchorSteps: branch.anchor?.steps ?? manual?.anchorSteps, anchorScope: branch.anchor?.scope ?? manual?.anchorScope,
       steeringOnTurn: branch.steering_on_turn ?? manual?.steeringOnTurn,
       steeringOnInput: branch.steering_on_input ?? manual?.steeringOnInput,
-      steeringIntervalSteps: branch.steering_interval_steps ?? manual?.steeringIntervalSteps };
+      steeringIntervalSteps: branch.steering_interval_steps ?? manual?.steeringIntervalSteps,
+      steeringSameSourceCooldownSteps: branch.steering_same_source_cooldown_steps ?? manual?.steeringSameSourceCooldownSteps };
     try {
       const nativeSlots = await loadCognitionSlots(this.hostFs, this.bootstrap.homeDir, config, this.hostEnv.pathClass);
       const profileParentSteering = profile?.parentSteering !== undefined && profile.parentSteering.trim().length > 0

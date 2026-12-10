@@ -258,7 +258,10 @@ describe('dispatch resume through model switch and real native run', () => {
     expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ endpoint: record.endpoint }));
     expect(profile.data().endpoint).toEqual(record.endpoint);
     const repeated = await recovered.dispatch.runOnExisting(recovered.child, 'Continue once.', opts);
-    expect(repeated).toBe(run);
+    expect(repeated).not.toBe(run);
+    const replayed = await repeated.started;
+    await replayed.completion;
+    expect(replayed.turn.id).toBe((await run.started).turn.id);
     expect(ctx.llmCalls).toHaveLength(1);
   });
 
@@ -549,7 +552,11 @@ describe('dispatch resume through model switch and real native run', () => {
       expect(after.filter((record) => record.type === 'turn.prompt')).toHaveLength(1);
       expect(after.filter((record) => record.type === 'prompt.launch_committed')).toHaveLength(1);
       expect(after.filter((record) => record.type === 'agent.model_switch')).toHaveLength(identity === 'fresh' ? 2 : 1);
-      expect(await dispatch.runOnExisting(child, prompt, opts)).toBe(run);
+      const replay = await dispatch.runOnExisting(child, prompt, opts);
+      expect(replay).not.toBe(run);
+      const replayed = await replay.started;
+      expect(replayed.turn.id).toBe(handle.turn.id);
+      await expect(replayed.completion).resolves.toMatchObject({ summary: 'Explicit fresh result.' });
       expect(ctx.llmCalls).toHaveLength(1);
     } finally {
       controller.abort();
@@ -680,16 +687,29 @@ describe('dispatch resume through model switch and real native run', () => {
   it('coalesces repeated requests and rejects same ID with different request or binding', async () => {
     const ctx = await host();
     const { dispatch, child, runs } = dispatchFor(ctx);
+    const resumeRunsSize = () => {
+      const entries = Reflect.get(dispatch, 'resumeRuns');
+      if (!(entries instanceof Map)) throw new Error('resumeRuns introspection lost');
+      return entries.size as number;
+    };
     const start = vi.spyOn(runs, 'run');
     ctx.mockNextResponse({ type: 'text', text: 'Single result.' });
     const opts = options('duplicate', { modelAlias: NEW, newWindow: true });
     const [first, second] = await Promise.all([dispatch.runOnExisting(child, 'Continue once', opts), dispatch.runOnExisting(child, 'Continue once', opts)]);
     expect(first).toBe(second);
-    await (await first.started).completion;
-    expect(await dispatch.runOnExisting(child, 'Continue once', opts)).toBe(first);
+    const started = await first.started;
+    expect(resumeRunsSize()).toBe(0);
+    await started.completion;
+    expect(resumeRunsSize()).toBe(0);
+    const replay = await dispatch.runOnExisting(child, 'Continue once', opts);
+    expect(replay).not.toBe(first);
+    const replayed = await replay.started;
+    expect(replayed.turn.id).toBe(started.turn.id);
+    await expect(replayed.completion).resolves.toMatchObject({ summary: 'Single result.' });
+    expect(resumeRunsSize()).toBe(0);
     await expect(dispatch.runOnExisting(child, 'Different prompt', opts)).rejects.toThrow(/different request or binding/);
     await expect(dispatch.runOnExisting(child, 'Continue once', options('duplicate', { modelAlias: NEW, newWindow: false }))).rejects.toThrow(/different request or binding/);
-    expect(start).toHaveBeenCalledTimes(1);
+    expect(start).toHaveBeenCalledTimes(2);
     expect(ctx.get(IAgentStateService).get(contextWindowEpochKey)).toBe(1);
     expect(ctx.llmCalls).toHaveLength(1);
   });
@@ -1059,7 +1079,7 @@ describe('dispatch resume through model switch and real native run', () => {
     expect(run).toHaveBeenCalledTimes(2);
   });
 
-  it('keeps an already-started vendor-default run when metadata confirmation fails', async () => {
+  it('replays an already-started vendor-default run when metadata confirmation fails', async () => {
     const { ctx, dispatch, child, runs } = await defaultExternal();
     const handle = { agentId: CHILD, turn: { id: 42 }, completion: Promise.resolve({ summary: 'Done' }) } as Awaited<ReturnType<ISessionSubagentService['run']>>;
     const run = vi.spyOn(runs, 'run').mockResolvedValue(handle);
@@ -1074,9 +1094,10 @@ describe('dispatch resume through model switch and real native run', () => {
     const first = await dispatch.runOnExisting(child, 'Continue', opts);
     await expect(first.started).resolves.toBe(handle);
     const second = await dispatch.runOnExisting(child, 'Continue', opts);
-    expect(second).toBe(first);
+    expect(second).not.toBe(first);
     await expect(second.started).resolves.toBe(handle);
-    expect(run).toHaveBeenCalledTimes(1);
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(readResumeRecord((await ctx.get(ISessionMetadata).read()).agents![CHILD], opts.operationId!)).toMatchObject({ state: 'started', turnId: 42, externalStart: 'started' });
   });
 
   it.each(['codex-app-server', 'claude-acp', 'agy-cli', 'grok-acp'])('resumes %s native defaults without manufacturing a Kiki model', async (id) => {
@@ -1450,7 +1471,10 @@ describe('dispatch resume after cancellation with deferred task notifications', 
     await ctx.get(IAgentExecutionService).settled();
     expect(handle.agentId).toBe(CHILD);
     expect(start).toHaveBeenCalledTimes(1);
-    expect(await dispatch.runOnExisting(child, 'Continue exactly once', opts)).toBe(first);
+    const replay = await dispatch.runOnExisting(child, 'Continue exactly once', opts);
+    expect(replay).not.toBe(first);
+    expect((await replay.started).turn.id).toBe(handle.turn.id);
+    await (await replay.started).completion;
     expect(ctx.get(IAgentProfileService).getModel()).toBe(OLD);
     expect(ctx.get(IAgentStateService).get(contextWindowEpochKey)).toBe(0);
     expect(ctx.llmCalls).toHaveLength(1);

@@ -16,6 +16,11 @@ const DIFF_MAX_BYTES = 1_048_576;
 const PR_SPAWN_TIMEOUT_MS = 5_000;
 const PULL_REQUEST_TTL_MS = 60_000;
 
+interface GitWorkspaceLookup {
+  findContaining(cwd: string): { readonly id: string } | undefined;
+  get(workspaceId: string): unknown;
+}
+
 export class GitService implements IGitService {
   declare readonly _serviceBrand: undefined;
 
@@ -26,9 +31,9 @@ export class GitService implements IGitService {
 
   constructor(
     @IRuntimeResolver private readonly resolver: IRuntimeResolver,
-    @IWorkspaceInstanceManager private readonly workspaces: IWorkspaceInstanceManager,
+    @IWorkspaceInstanceManager private readonly workspaces: GitWorkspaceLookup,
     @IHostFileSystem private readonly fs: IHostFileSystem,
-    @IWorktreeService private readonly worktrees: IWorktreeService,
+    @IWorktreeService private readonly worktrees: Pick<IWorktreeService, 'forPath'>,
   ) {}
 
   async status(cwd: string, pathFilter?: ReadonlySet<string>): Promise<FsGitStatusResponse> {

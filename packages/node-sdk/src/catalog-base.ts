@@ -1,4 +1,5 @@
 import type { ModelCapability } from '@kiki/agent-core-v2';
+import { adaptBaseUrlForWire, inferOverrideWire, isUsableChatModel } from '@kiki/protocol/catalogImportRules';
 
 import type { ProviderType } from '#/config';
 
@@ -106,27 +107,6 @@ const KNOWN_WIRE_TYPES = [
 
 function isWireType(value: unknown): value is ProviderType {
   return typeof value === 'string' && (KNOWN_WIRE_TYPES as readonly string[]).includes(value);
-}
-
-function hasEmbeddingMarker(value: string | undefined): boolean {
-  if (value === undefined) return false;
-  const lower = value.toLowerCase();
-  return lower.includes('embedding') || /(?:^|[-_/])embed(?:$|[-_/])/.test(lower);
-}
-
-function isUsableChatModel(model: CatalogModelEntry): boolean {
-  const outputModalities = model.modalities?.output;
-  if (outputModalities !== undefined && !outputModalities.includes('text')) return false;
-  // Deprecated models are shut down or scheduled for removal upstream, and
-  // alpha models are pre-release (the reference consumer hides both by
-  // default); do not offer them for new imports. Existing configs are
-  // cleaned up on refresh because the alias is no longer listed upstream.
-  if (model.status === 'deprecated' || model.status === 'alpha') return false;
-  return (
-    !hasEmbeddingMarker(model.family) &&
-    !hasEmbeddingMarker(model.id) &&
-    !hasEmbeddingMarker(model.name)
-  );
 }
 
 /** Why a catalog import cannot proceed at all. */
@@ -266,16 +246,6 @@ export function catalogBaseUrl(
   const api = entry.api;
   if (typeof api !== 'string' || api.length === 0 || api.includes('${')) return undefined;
   return adaptBaseUrlForWire(api, wire);
-}
-
-/**
- * Adapts a base URL to the wire's SDK convention: the Anthropic SDK appends
- * `/v1/messages` itself, so a trailing `/v1` is stripped (otherwise requests
- * land on `/v1/v1/messages`); other wires pass through unchanged. Applied to
- * catalog-declared and user-supplied URLs alike.
- */
-export function adaptBaseUrlForWire(baseUrl: string, wire: ProviderType): string {
-  return wire === 'anthropic' ? baseUrl.replace(/\/v1\/?$/, '') : baseUrl;
 }
 
 /**
@@ -493,11 +463,3 @@ function isModelWireProtocol(value: string | undefined): value is ModelWireProto
   return value !== undefined && (MODEL_WIRE_PROTOCOLS as readonly string[]).includes(value);
 }
 
-function inferOverrideWire(npm: string): ProviderType | undefined {
-  const normalized = npm.toLowerCase();
-  if (normalized.includes('anthropic')) return 'anthropic';
-  if (normalized.includes('vertex')) return 'vertexai';
-  if (normalized.includes('google')) return 'google-genai';
-  if (normalized.includes('openai')) return 'openai';
-  return undefined;
-}

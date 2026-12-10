@@ -416,7 +416,7 @@ const CognitionContentSchema = z.object({
   steeringOnTurn: modelSteeringCadenceSchema.shape.steering_on_turn,
   steeringOnInput: modelSteeringCadenceSchema.shape.steering_on_input,
   steeringIntervalSteps: modelSteeringCadenceSchema.shape.steering_interval_steps,
-  steeringSameSourceCooldownSteps: modelSteeringCadenceSchema.shape.steering_interval_steps,
+  steeringSameSourceCooldownSteps: modelSteeringCadenceSchema.shape.steering_same_source_cooldown_steps,
   steeringSources: modelSteeringSourcesSchema(CognitionPathRefSchema).optional(),
 }).strict();
 const CognitionBranchSchema = z.union([
