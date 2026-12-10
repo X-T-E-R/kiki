@@ -90,7 +90,7 @@ export function createIpcHandlers(services: DesktopServices): IpcHandlerMap {
   const { daemon, windows, notifications, files, prefsAndUpdates, subscribeQueue, spaces } = services;
   const kimiHome = services.kimiHome ?? (process.env['KIMI_HOME']?.trim() || join(homedir(), '.kimi'));
 
-  const prepareTargetSpace = async (homeId: string): Promise<{ readonly homeId: string }> => {
+  const ensureTargetSpaceReady = async (homeId: string) => {
     const space = await spaces.findSpace(homeId);
     const targetPrefs = await prefsAndUpdates.readPrefs(space.path);
     const oauthHomeDir = await resolveDesktopOauthHome({
@@ -99,9 +99,15 @@ export function createIpcHandlers(services: DesktopServices): IpcHandlerMap {
       kimiHome,
       space,
     });
-    daemon.setLogLevel(targetPrefs.logLevel ?? 'warn');
+    const logLevel = targetPrefs.logLevel ?? 'warn';
+    await daemon.ensureSpaceDaemon(space.path, oauthHomeDir, logLevel);
+    return { space, oauthHomeDir, logLevel };
+  };
+
+  const prepareTargetSpace = async (homeId: string) => {
+    const { space, oauthHomeDir, logLevel } = await ensureTargetSpaceReady(homeId);
+    daemon.setLogLevel(logLevel);
     daemon.setTargetHome(space.path, oauthHomeDir);
-    await daemon.discoverConnection();
     spaces.setActiveSpace(space);
     return { homeId: space.homeId };
   };
@@ -363,15 +369,7 @@ export function createIpcHandlers(services: DesktopServices): IpcHandlerMap {
         IPC_SCHEMAS[IPC_CHANNELS.desktopEnsureSpaceReady],
         payload,
       );
-      const space = await spaces.findSpace(homeId);
-      const targetPrefs = await prefsAndUpdates.readPrefs(space.path);
-      const oauthHomeDir = await resolveDesktopOauthHome({
-        homeDir: space.path,
-        prefs: targetPrefs,
-        kimiHome,
-        space,
-      });
-      await daemon.ensureSpaceDaemon(space.path, oauthHomeDir, targetPrefs.logLevel);
+      const { space } = await ensureTargetSpaceReady(homeId);
       return { homeId: space.homeId, ready: true };
     },
     [IPC_CHANNELS.desktopReadMainFleet]: async (payload) => {

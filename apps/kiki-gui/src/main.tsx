@@ -12,7 +12,7 @@ import { HostProvider, isDesktopHost } from './host';
 import { resolveHostAdapter } from './host/resolveHost';
 import { installAppShellCredentialListener } from './lib/appShell';
 import { installDocumentVisibilityMotionGuard } from './lib/motion';
-import { initializeSpaceStorage, activeSpace } from './lib/spaceStorage';
+import { initializeSpaceStorage, activeSpace, readHomeStorageItem } from './lib/spaceStorage';
 import { placeHrefForSpaceKey } from './lib/placeRoutes';
 import { restoreSpaceViewAtBoot } from './lib/spaceViewState';
 import { adoptWindowModeFromHost } from './lib/workModeStartup';
@@ -83,12 +83,7 @@ async function start(): Promise<void> {
     && !window.location.hash.includes('access=');
   if (isPlainWebBoot) {
     const earlyMobileShell = shouldUseMobileShell();
-    let earlyLocale: string | null = null;
-    try {
-      earlyLocale = localStorage.getItem('kiki.locale');
-    } catch {
-      earlyLocale = null;
-    }
+    const earlyLocale = readHomeStorageItem('main', 'kiki.locale');
     const earlyZh = earlyLocale === 'zh'
       || (earlyLocale !== 'en' && typeof navigator !== 'undefined' && /^zh\b/i.test(navigator.language ?? ''));
     void import('./ShellEntry').catch(() => undefined);
@@ -163,12 +158,7 @@ async function start(): Promise<void> {
   // Preload the active shell and active locale dictionary in the same parallel
   // wave as ShellEntry/i18n to eliminate serial RTT hops on mobile cold open.
   const mobileShell = shouldUseMobileShell();
-  let preferredLocale: string | null = null;
-  try {
-    preferredLocale = localStorage.getItem('kiki.locale');
-  } catch {
-    preferredLocale = null;
-  }
+  const preferredLocale = readHomeStorageItem('main', 'kiki.locale');
   const bootZh = preferredLocale === 'zh'
     || (preferredLocale !== 'en' && typeof navigator !== 'undefined' && /^zh\b/i.test(navigator.language ?? ''));
   const [

@@ -144,34 +144,12 @@ function flattenForDelimited(data: CleanTableData): TableData {
   };
 }
 
-function escapeCsvCellFallback(value: string): string {
-  if (/[",\n\r]/.test(value)) return `"${value.replaceAll('"', '""')}"`;
-  return value;
-}
-
 export function formatTableCsv(data: CleanTableData): string {
-  const flat = flattenForDelimited(data);
-  const runtime = getStreamdownRuntime();
-  const body =
-    runtime?.tableDataToCSV !== undefined
-      ? runtime.tableDataToCSV(flat)
-      : [flat.headers, ...flat.rows]
-          .filter((row) => row.length > 0)
-          .map((row) => row.map(escapeCsvCellFallback).join(','))
-          .join('\n');
-  return `${UTF8_BOM}${body}`;
+  return `${UTF8_BOM}${getStreamdownRuntime()!.tableDataToCSV(flattenForDelimited(data))}`;
 }
 
 export function formatTableTsv(data: CleanTableData): string {
-  const flat = flattenForDelimited(data);
-  const runtime = getStreamdownRuntime();
-  if (runtime?.tableDataToTSV !== undefined) {
-    return runtime.tableDataToTSV(flat);
-  }
-  return [flat.headers, ...flat.rows]
-    .filter((row) => row.length > 0)
-    .map((row) => row.map((cell) => cell.replaceAll(/[\t\r\n]+/g, ' ')).join('\t'))
-    .join('\n');
+  return getStreamdownRuntime()!.tableDataToTSV(flattenForDelimited(data));
 }
 
 function escapeMarkdownCell(value: string): string {

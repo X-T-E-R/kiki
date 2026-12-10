@@ -315,7 +315,7 @@ describe('call sites route through the wrapper', () => {
     expect(localStorage.getItem('kiki.space.acme.kiki.background')).toContain('"assist":false');
     expect(localStorage.getItem('kiki.background')).toBeNull();
 
-    const filters = { ...USAGE_FILTER_DEFAULTS, range: 'this_month' as const };
+    const filters = { ...USAGE_FILTER_DEFAULTS, range: 'this_month' as const, granularity: 'day' as const };
     writeStoredUsageFilters(filters);
     expect(readStoredUsageFilters()).toEqual(filters);
     expect(localStorage.getItem('kiki.space.acme.kiki.usage.filters.v2')).not.toBeNull();
@@ -379,8 +379,6 @@ const RAW_STORAGE_ALLOWLIST = new Set<string>([
   'apps/kiki-gui/src/lib/timelineLocate.ts',
   // Global: `kiki.previewPanelWidth`.
   'apps/kiki-gui/src/components/mediaPreview.tsx',
-  // Global: `kiki.railMode`.
-  'apps/kiki-gui/src/components/rail-variants/shell.tsx',
   // Global: `kiki.settingsLists` (sort / density / folded groups of the
   // settings lists; generic buckets, no space-scoped ids).
   'apps/kiki-gui/src/components/settings/list/listState.ts',
@@ -407,9 +405,7 @@ const RAW_STORAGE_ALLOWLIST = new Set<string>([
   // a subspace's own earlier records forward; it never writes that plain key.
   'apps/kiki-gui/src/components/output-layer/outputLayerStore.ts',
   // Global: `kiki.sidebar.personaOrder`.
-  'apps/kiki-gui/src/components/persona/SidebarPersonaSection.tsx',
-  // Global: `kiki.panels.<group>` panel widths.
-  'apps/kiki-gui/src/lib/panelLayoutStorage.ts',
+  'apps/kiki-gui/src/components/persona/personaOrder.tsx',
   // Reads `kiki.space.*` skin backgrounds left by older builds; owns the
   // global skin background key.
   'apps/kiki-gui/src/lib/skins/background.ts',

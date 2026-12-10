@@ -43,6 +43,7 @@ import {
   resetSessionPluginPanelOpenersForTests,
 } from '../lib/pluginPanelPreview';
 import { nestSessionThreads, sessionRelationOf } from '../lib/sessionThreads';
+import { writeDesktopOverride } from '../mobile/mobileShellRoute';
 import { requestSessionSearch } from '../lib/sidebarSearch';
 import { configureSpaceStorage } from '../lib/spaceStorage';
 import { readWorkspaceGroupMemory, writeWorkspaceGroupMemory } from '../lib/sidebarGroupMemory';
@@ -2459,7 +2460,9 @@ describe('Sidebar grouping', () => {
     const items = [needsYou, running, unread, read];
     const { container } = await mount({ sessions: items, sessionGroups: [{ key: 'today', label: 'Today', items }] });
     expect(container.querySelector('[data-session-row="blocked_dot"] [data-sidebar-dot="needs_you"] span')?.className).toContain('bg-attention');
-    expect(container.querySelector('[data-session-row="run"] [data-sidebar-dot="working"] span')?.className).toContain('status-dot-busy');
+    const working = container.querySelector('[data-session-row="run"] [data-sidebar-dot="working"] span');
+    expect(working?.classList.contains('bg-selected-ink')).toBe(true);
+    expect(working?.classList.contains('status-dot-busy')).toBe(false);
     expect(container.querySelector('[data-session-row="unread_done"] [data-sidebar-dot="unread"] span')?.className).toContain('border-ink-soft');
     expect(container.querySelector<HTMLElement>('[data-session-row="read"] [data-sidebar-signal]')!.dataset['sidebarSignal']).toBe('normal');
     expect(container.querySelector('[data-session-row="read"] [data-sidebar-dot]')).toBeNull();
@@ -5246,5 +5249,29 @@ describe('Sidebar railDocked aggregation & t1167 per-space 运行', () => {
     await act(async () => { resolveFirst(); await firstPending; });
     await settle();
     expect(btn.disabled).toBe(false);
+  });
+
+  it('preserves remote space, subagent, and block locator when returning to mobile from the sidebar footer', async () => {
+    writeDesktopOverride(true);
+    const navigated: string[] = [];
+    try {
+      const mounted = await mount({
+        activeSessionId: 'session_s',
+        initialEntries: ['/p/lab/s/session_s/agent/agent_a?block=block_17&desktop=1'],
+        guard: {
+          dirty: false,
+          rawNavigate: (to) => {
+            navigated.push(typeof to === 'string' ? to : typeof to === 'number' ? String(to) : `${to.pathname ?? ''}${to.search ?? ''}`);
+          },
+        },
+        nowMs: FIXTURE_NOW_MS,
+      });
+      const button = mounted.container.querySelector<HTMLButtonElement>('[data-return-mobile-action]');
+      expect(button).not.toBeNull();
+      await act(async () => { button!.click(); });
+      expect(navigated).toEqual(['/m/c/remote%3Alab/session_s?block=block_17&agent=agent_a']);
+    } finally {
+      writeDesktopOverride(false);
+    }
   });
 });

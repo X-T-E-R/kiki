@@ -270,6 +270,7 @@ export function useOlderHistoryPagination(
   const requestOlderAtReadingAnchor = useCallback(async (underfill = false): Promise<boolean> => {
     if (olderInflightRef.current) return false;
     if (!stateRef.current.hasMoreHistory && stateRef.current.olderError === undefined) return false;
+    if (underfill) underfillStartedRef.current = true;
     olderIntentRef.current = false;
     olderInflightRef.current = true;
     setOlderBatchActive(true);
@@ -463,7 +464,6 @@ export function useOlderHistoryPagination(
           ) {
             return;
           }
-          underfillStartedRef.current = true;
           void requestOlderAtReadingAnchor(true);
         });
       });

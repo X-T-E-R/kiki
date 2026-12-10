@@ -11,7 +11,7 @@ import { SessionRouteView } from './SessionView';
 import { SubmissionRecovery } from './SubmissionRecovery';
 import { contentSegmentKey } from './transcriptDetail';
 import { AdmissionLine, AdmissionScope, RESTORE_NOTICE_MS, RESTORE_POLL_MS, useAdmissionScope, useAdmissionView, withAdmissionUserBlocks, withOptimisticUserBlock } from './timeline/AdmissionLine';
-import { preserveSubmission, readUnconfirmedSubmissions, readDraft, writeDraft, resetDraftMemoryForTests, resetComposerMemoryForTests, readComposerState, writeComposerState, createQuote, selectionCarryoverPresentation } from '@kiki/session-core/composer';
+import { qualifyPlaceDraftKey, preserveSubmission, readUnconfirmedSubmissions, readDraft, writeDraft, resetDraftMemoryForTests, resetComposerMemoryForTests, readComposerState, writeComposerState, createQuote, selectionCarryoverPresentation } from '@kiki/session-core/composer';
 import { createViewState, projectAgentTranscriptView, type DurableIngressItem, type UserBlock } from '@kiki/session-core/session';
 import { emptySessionUsage, type PromptItem, type SessionPendingInteraction } from '@kiki/protocol';
 import { ApiError } from '@kiki/session-core/transport';
@@ -20,7 +20,7 @@ const contentRead = {
   beginContentRead() { return { release() {}, retry() {} }; },
   isContentRange() { return false; },
 };
-const fixture = vi.hoisted(() => ({ controller: undefined as object | undefined, autoCompact: true, dependencies: undefined as Promise<void> | undefined, queued: true, partialPrompts: false, structureUnread: false, structureError: false, durableIngress: undefined as readonly DurableIngressItem[] | undefined, acquires: 0, releases: 0, persistenceHints: [] as unknown[], loadEntities: vi.fn(async () => true), loadContent: vi.fn(async () => true), beginRead: vi.fn(), releaseRead: vi.fn(), retryRead: vi.fn(), readMedia: vi.fn(), readPreview: vi.fn(), pushToast: vi.fn(), updateSessionProfile: vi.fn(), live: false }));
+const fixture = vi.hoisted(() => ({ scopeId: undefined as string | undefined, controller: undefined as object | undefined, autoCompact: true, dependencies: undefined as Promise<void> | undefined, queued: true, partialPrompts: false, structureUnread: false, structureError: false, durableIngress: undefined as readonly DurableIngressItem[] | undefined, acquires: 0, releases: 0, persistenceHints: [] as unknown[], loadEntities: vi.fn(async () => true), loadContent: vi.fn(async () => true), beginRead: vi.fn(), releaseRead: vi.fn(), retryRead: vi.fn(), readMedia: vi.fn(), readPreview: vi.fn(), pushToast: vi.fn(), updateSessionProfile: vi.fn(), live: false }));
 vi.mock('../lib/toasts', () => ({ pushToast: fixture.pushToast }));
 /** A snapshot field the header shows, cut in the window — the composer's remainder. */
 const STRUCTURE_REF = { source: { kind: 'snapshot' as const, id: '' }, revision: 'rev-1', path: ['session', 'title'], kind: 'text' as const, offset: 12, total: 40 };
@@ -50,7 +50,7 @@ vi.mock('../state/connection', () => {
     fixture.acquires += 1;
     const controller = create(); return { controller, ready: controller.open(), release: () => { fixture.releases += 1; controller.close(); } };
   } };
-  return { useConnection: () => ({ client, meta: { capabilities: {} }, wsStatus: 'closed' }),
+  return { useConnection: () => ({ client, scopeId: fixture.scopeId, meta: { capabilities: {} }, wsStatus: 'closed' }),
     useOptionalConnection: () => null, useControllerRegistry: () => registry };
 });
 vi.mock('@kiki/session-core/session', async (importOriginal) => {
@@ -123,6 +123,7 @@ vi.mock('./RightRail', () => ({ RightRail: () => null }));
 let root: Root | undefined;
 let container: HTMLDivElement;
 beforeEach(() => {
+  fixture.scopeId = undefined;
   fixture.controller = undefined;
   fixture.dependencies = undefined;
   fixture.queued = true;
@@ -928,7 +929,13 @@ it.each([
 ] as const)('snapshots multiple selections for %s send and preserves new entries after rejection=%s, detached=%s', async (mode, rejected, detached) => {
   const first = createQuote('first passage');
   const second = createQuote('second passage');
-  writeComposerState('session-example', { attachments: [], annotations: [], quotes: [first, second], permissionMode: undefined, planMode: undefined, planGate: undefined, goalObjective: undefined, modelOverride: undefined, effortOverride: undefined });
+  fixture.scopeId = detached ? 'remote:lab' : undefined;
+  const key = qualifyPlaceDraftKey(fixture.scopeId, 'session-example');
+  if (detached) {
+    writeDraft('session-example', 'root draft');
+    writeDraft(key, 'remote draft');
+  }
+  writeComposerState(key, { attachments: [], annotations: [], quotes: [first, second], permissionMode: undefined, planMode: undefined, planGate: undefined, goalObjective: undefined, modelOverride: undefined, effortOverride: undefined });
   let accept!: (value: unknown) => void;
   let reject!: (reason: Error) => void;
   let callbacks!: { onPreservation: (persisted: boolean) => void; onAcknowledged: () => void; content: import('@kiki/protocol').MessageContent[] };
@@ -955,13 +962,17 @@ it.each([
   await act(async () => callbacks.onPreservation(true));
   expect(container.querySelectorAll('[data-composer-notes-pill]')).toHaveLength(0);
   await act(async () => container.querySelector<HTMLButtonElement>('[data-fixture-quote]')!.click());
-  const newer = readComposerState('session-example').annotations![0]!;
+  const newer = readComposerState(key).annotations![0]!;
   if (detached) { await act(async () => root!.unmount()); root = undefined; }
   await act(async () => {
     if (rejected) reject(new Error('Submit refused'));
     else { callbacks.onAcknowledged(); accept(mode === 'now' ? { outcome: 'delivered' } : { status: 'queued', prompt_id: 'submitted-example' }); }
   });
-  const retained = readComposerState('session-example').annotations!;
+  if (detached) {
+    expect(readDraft('session-example')).toBe('root draft');
+    expect(readDraft(key)).toBe(rejected ? 'remote draft' : '');
+  }
+  const retained = readComposerState(key).annotations!;
   expect(retained.map(item => item.id)).toEqual(rejected ? [first.id, second.id, newer.id] : [newer.id]);
   expect(new Set(retained.map(item => item.id)).size).toBe(retained.length);
 });
@@ -1146,11 +1157,13 @@ it('cancels pending queued previews, restores the parked draft and rejects late 
     setComposerInputValue(input(), 'typed queued edit');
     input().dispatchEvent(new Event('input', { bubbles: true }));
     pending[1]!.resolve(preview);
-    await new Promise(resolve => setTimeout(resolve, 20));
+  });
+  await vi.waitFor(async () => {
+    await act(async () => {});
+    expect(container.querySelector('[data-context-tray] img')?.getAttribute('src')).toMatch(/^data:image\/png;base64,/);
   });
   expect(input().value).toBe('typed queued edit');
   expect(confirm().disabled).toBe(false);
-  expect(container.querySelector('[data-context-tray] img')?.getAttribute('src')).toMatch(/^data:image\/png;base64,/);
   await act(async () => confirm().click());
   expect(replaceQueued).toHaveBeenCalledWith('queued-example', 'typed queued edit', content.slice(1), undefined);
   expect(input().value).toBe('parked draft');
@@ -1383,10 +1396,10 @@ describe('live composer mode controls', () => {
 
   it('writes a permission pick immediately while the current turn is busy', async () => {
     await mountLiveComposer();
-    await click('button[aria-label="Approvals"]');
+    await click('[data-mode-select] button[aria-label^="Approvals:"]');
     await click('[data-permission-mode="auto"]');
     expect(fixture.updateSessionProfile).toHaveBeenCalledExactlyOnceWith('session-example', { agent_config: { permission_mode: 'auto' } });
-    expect(container.querySelector('button[aria-label="Approvals"]')?.textContent).toContain('Auto');
+    expect(container.querySelector('[data-mode-select] button[aria-label^="Approvals:"]')?.textContent).toContain('Auto');
     expect(composerInput(container).value).toBe('');
   });
 
@@ -1405,9 +1418,9 @@ describe('live composer mode controls', () => {
   it('rolls back a failed permission write and reports the failure', async () => {
     fixture.updateSessionProfile.mockRejectedValue(new Error('mode write failed'));
     await mountLiveComposer();
-    await click('button[aria-label="Approvals"]');
+    await click('[data-mode-select] button[aria-label^="Approvals:"]');
     await click('[data-permission-mode="auto"]');
-    expect(container.querySelector('button[aria-label="Approvals"]')?.textContent).toContain('Ask every time');
+    expect(container.querySelector('[data-mode-select] button[aria-label^="Approvals:"]')?.textContent).toContain('Ask every time');
     expect(fixture.pushToast).toHaveBeenCalledWith(expect.objectContaining({ tone: 'error', text: expect.stringContaining('mode write failed') }));
   });
 
@@ -1415,15 +1428,15 @@ describe('live composer mode controls', () => {
     let rejectFirst!: (error: Error) => void;
     fixture.updateSessionProfile.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectFirst = reject; }));
     await mountLiveComposer();
-    await click('button[aria-label="Approvals"]');
+    await click('[data-mode-select] button[aria-label^="Approvals:"]');
     await click('[data-permission-mode="auto"]');
-    await click('button[aria-label="Approvals"]');
+    await click('[data-mode-select] button[aria-label^="Approvals:"]');
     await click('[data-permission-mode="yolo"]');
     expect(fixture.updateSessionProfile).toHaveBeenCalledTimes(1);
-    expect(container.querySelector('button[aria-label="Approvals"]')?.textContent).toContain('Full access');
+    expect(container.querySelector('[data-mode-select] button[aria-label^="Approvals:"]')?.textContent).toContain('Full access');
     await act(async () => { rejectFirst(new Error('first write failed')); });
     expect(fixture.updateSessionProfile).toHaveBeenNthCalledWith(2, 'session-example', { agent_config: { permission_mode: 'yolo' } });
-    expect(container.querySelector('button[aria-label="Approvals"]')?.textContent).toContain('Full access');
+    expect(container.querySelector('[data-mode-select] button[aria-label^="Approvals:"]')?.textContent).toContain('Full access');
   });
 
   it('saves the plan gate immediately and rolls a failed change back', async () => {

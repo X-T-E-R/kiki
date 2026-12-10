@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from 'react';
 
 import type {
-  ApprovalDecision,
   DeferredAppendTiming,
   MessageContent,
   PermissionMode,
@@ -17,7 +16,7 @@ import type { KikiClient } from '../../lib/client';
 import { commitPendingConversationOpen } from '../../lib/conversationOpen';
 import { pushActionableModelOrErrorToast } from '../../lib/modelConfigError';
 import { pushToast } from '../../lib/toasts';
-import { useControllerRegistry } from '../../state/connection';
+import { useControllerRegistry, useOptionalConnection } from '../../state/connection';
 
 const NOOP_UNSUBSCRIBE = () => {};
 
@@ -40,7 +39,7 @@ export interface MobileSessionStreamResult {
     readonly now?: boolean;
   }) => Promise<boolean>;
   readonly abort: () => Promise<void>;
-  readonly resolveApproval: (approvalId: string, decision: ApprovalDecision, reason?: string) => Promise<void>;
+  readonly resolveApproval: SessionController['resolveApproval'];
   readonly answerQuestion: (questionId: string, answers: Readonly<Record<string, QuestionAnswer>>) => Promise<void>;
   readonly dismissQuestion: (questionId: string) => Promise<void>;
   readonly regenerateMessage: (userMessageId: string) => Promise<void>;
@@ -55,11 +54,14 @@ export function useMobileSessionStream(
 ): MobileSessionStreamResult {
   const { t } = useI18n();
   const registry = useControllerRegistry();
+  const connection = useOptionalConnection();
+  const scopeId = connection?.client === client ? connection.scopeId :
+    spaceKey === 'local' || spaceKey.startsWith('remote:') ? spaceKey : `local:${spaceKey}`;
   const [loadingOlder, setLoadingOlder] = useState(false);
 
   const createController = useCallback(
-    () => new SessionController(client.sessions, client.sessionView(sessionId), sessionId),
-    [client, sessionId],
+    () => new SessionController(client.sessions, client.sessionView(sessionId), sessionId, { scopeId }),
+    [client, sessionId, scopeId],
   );
   const [controller, setController] = useState<SessionController | null>(null);
   const emptyState = useMemo(() => createViewState(sessionId), [sessionId]);
@@ -116,15 +118,23 @@ export function useMobileSessionStream(
       const trimmed = input.text.trim();
       const hasMedia = input.content?.some((part) => part.type !== 'text') === true;
       if (trimmed === '' && !hasMedia) return false;
+      const canReleaseDraft = (outcome: string | undefined) => {
+        if (outcome !== 'failed' && outcome !== 'cancelled') return true;
+        pushToast({
+          tone: outcome === 'cancelled' ? 'info' : 'error',
+          text: t(outcome === 'cancelled' ? 'sv.submissionRecovery.cancelled' : 'sv.submissionRecovery.failed'),
+        });
+        return false;
+      };
       try {
         if (input.now === true) {
-          await controller.sendPromptNow({
+          const result = await controller.sendPromptNow({
             text: trimmed,
             ...(input.content !== undefined ? { content: [...input.content] } : {}),
           });
-          return true;
+          return canReleaseDraft(result.outcome);
         }
-        await controller.sendPrompt({
+        const result = await controller.sendPrompt({
           text: trimmed,
           ...(input.content !== undefined ? { content: [...input.content] } : {}),
           ...(input.model !== undefined && input.model !== '' ? { model: input.model } : {}),
@@ -135,7 +145,7 @@ export function useMobileSessionStream(
           ...(input.personaGreetingReply === true ? { personaGreetingReply: true } : {}),
           ...(input.skills !== undefined && input.skills.length > 0 ? { skills: [...input.skills] } : {}),
         });
-        return true;
+        return canReleaseDraft(result.admission);
       } catch (error) {
         pushActionableModelOrErrorToast(error, t, onOpenProviderSettings);
         return false;
@@ -153,23 +163,12 @@ export function useMobileSessionStream(
     }
   }, [controller]);
 
-  const resolveApproval = useCallback(
-    async (approvalId: string, decision: ApprovalDecision, reason?: string) => {
-      if (controller === null) return;
-      const feedback = reason?.trim();
-      try {
-        await controller.resolveApproval(
-          approvalId,
-          decision,
-          undefined,
-          undefined,
-          feedback !== undefined && feedback !== '' ? { feedback } : undefined,
-        );
-      } catch (error) {
-        pushToast({ tone: 'error', text: error instanceof Error ? error.message : String(error) });
-      }
+  const resolveApproval = useCallback<SessionController['resolveApproval']>(
+    async (...args) => {
+      if (controller === null) throw new Error(t('transcript.opening'));
+      await controller.resolveApproval(...args);
     },
-    [controller],
+    [controller, t],
   );
 
   const answerQuestion = useCallback(

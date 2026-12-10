@@ -935,7 +935,7 @@ describe('App sidebar Escape wiring', () => {
       cleanup_pending: false,
       member_count: 2,
       members: [
-        sidebarRow('p_home', 'Persona home', '2026-06-01T01:00:00Z', { group_id: 'grp_persona', member_role: 'opener', persona_id: 'xiao-you' }),
+        sidebarRow('p_home', 'Daily', '2026-06-01T01:00:00Z', { last_seq: 0, group_id: 'grp_persona', member_role: 'opener', persona_id: 'xiao-you' }),
         sidebarRow('p_topic', 'Persona side topic', '2026-06-01T02:00:00Z', { group_id: 'grp_persona', member_role: 'member', persona_id: 'xiao-you' }),
       ],
     };
@@ -966,12 +966,12 @@ describe('App sidebar Escape wiring', () => {
         expect(container.querySelector('[data-session-group-key="pinned"] [data-session-row="s_pin_open"]')).not.toBeNull();
         expect(container.querySelector('[data-session-group-key="pinned"] [data-session-row="s_pin_child"]')).not.toBeNull();
         expect(container.querySelector('[data-session-row="p_topic"]')).not.toBeNull();
+        // The persona directory is a deferred read, independent of the session pages.
+        expect(container.querySelector('[data-session-row="p_home"]')).toBeNull();
+        expect(container.querySelector('[data-sidebar-unit-group="grp_persona"]')).toBeNull();
       }, { timeout: 2_000 });
       expect(listSessionsSpy).not.toHaveBeenCalled();
       expect(container.querySelectorAll('[data-sidebar-unit-group]')).toHaveLength(0);
-      // Persona current home is suppressed from session groups; its lone remaining topic unwraps as a standalone row.
-      expect(container.querySelector('[data-session-row="p_home"]')).toBeNull();
-      expect(container.querySelector('[data-sidebar-unit-group="grp_persona"]')).toBeNull();
     } finally {
       conn.meta = originalMeta;
       conn.client.listSessions = originalListSessions;

@@ -22,6 +22,7 @@ import {
   resolveWorkspaceTerm,
   scopeContentHits,
   searchLocal,
+  switcherSessionLabel,
   type LocalSearchWorkspace,
   type LocalSessionMatch,
   type LocalWorkspaceMatch,
@@ -29,7 +30,7 @@ import {
 } from '@kiki/session-core/sessions';
 import type { SearchMessageHit, SearchMessagesResponse } from './client';
 import { useConnection } from '../state/connection';
-import { sanitizeDisplayTitle, useThreadTitleResolver } from './threadTitles';
+import { useThreadTitleResolver } from './threadTitles';
 
 /** Concatenate pages in server order, keeping every page's `items` verbatim —
  * duplicates re-ranked across a page boundary are kept, never collapsed. */
@@ -118,12 +119,11 @@ export function useSessionSearch(input: {
   const scopeKey = scope.join(',');
 
   const resolveTitle = useThreadTitleResolver(input.sessions.map((session) =>
-    sanitizeDisplayTitle(session.title) ?? sanitizeDisplayTitle(session.last_prompt) ?? ''), input.sessions);
+    switcherSessionLabel(session, '')), input.sessions);
   const localSessions = useMemo<LocalSession[]>(
     () =>
       input.sessions.map((session) => {
-        const candidate = sanitizeDisplayTitle(session.title) ?? sanitizeDisplayTitle(session.last_prompt) ?? input.untitled;
-        const resolved = resolveTitle(candidate);
+        const resolved = resolveTitle(switcherSessionLabel(session, input.untitled));
         return {
           id: session.id,
           title: resolved.trim() !== '' ? resolved : input.untitled,

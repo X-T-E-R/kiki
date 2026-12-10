@@ -314,7 +314,7 @@ async function renderInto(node: React.ReactNode): Promise<HTMLDivElement> {
   roots.push(root);
   await act(async () => {
     root.render(
-      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 } } })}>
         <I18nProvider>
           <MemoryRouter>
             {node}
@@ -708,20 +708,21 @@ describe('PluginsSection', () => {
       name: 'ZodError',
       issues: [{ path: ['plugins', 0, 'state'], message: 'Invalid enum value' }],
     });
-    listPlugins.mockRejectedValueOnce(zodError);
+    listPlugins.mockRejectedValue(zodError);
     const invalid = await renderLeaf();
-    await flush();
+    await vi.waitFor(() => expect(invalid.querySelector('[data-plugins-installed-error]')).not.toBeNull());
     expect(invalid.querySelector('[data-plugins-installed-error]')?.textContent).toContain(
       "Couldn't load installed plugins: the server's reply wasn't in the expected format (plugins.0.state: Invalid enum value)",
     );
     expect(invalid.querySelector('[data-settings-retry]')?.textContent).toBe('Retry');
 
-    listPlugins.mockRejectedValueOnce(new Error('list failed'));
+    listPlugins.mockRejectedValue(new Error('list failed'));
     const failed = await renderLeaf();
-    await flush();
+    await vi.waitFor(() => expect(failed.querySelector('[data-settings-retry]')).not.toBeNull());
     expect(failed.querySelector('[data-plugins-installed-error]')?.textContent).toContain("Couldn't load installed plugins: list failed");
+    listPlugins.mockResolvedValue({ plugins: [PLUGIN] });
     await click(failed.querySelector('[data-settings-retry]')!);
-    await flush();
+    await vi.waitFor(() => expect(failed.querySelector('[data-plugin-row="notes"]')).not.toBeNull());
     expect(failed.querySelector('[data-plugins-installed-error]')).toBeNull();
     expect(failed.querySelector('#st-card-plugins [data-plugin-row="notes"]')).not.toBeNull();
   });
@@ -973,11 +974,9 @@ describe('PluginsSection', () => {
   });
 
   it('retries a failed installed-plugin list', async () => {
-    listPlugins
-      .mockRejectedValueOnce(new Error('list failed'))
-      .mockResolvedValueOnce({ plugins: [PLUGIN] });
+    listPlugins.mockRejectedValue(new Error('list failed'));
     const container = await renderView();
-    expect(container.textContent).toContain('list failed');
+    await vi.waitFor(() => expect(container.textContent).toContain('list failed'));
     expect(container.querySelector('[data-plugin-row="notes"]')).toBeNull();
   });
 });

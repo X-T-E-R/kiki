@@ -2,7 +2,7 @@
  * Semantic 3-kind status mark + strict 2-state title weight (`400` `text-ink` vs
  * `text-ink-soft`) for left-sidebar navigation rows:
  *   - `needs_you`: solid vermilion dot (`bg-attention`)
- *   - `working`:   live calm breathing dot (`bg-selected-ink status-dot-busy`)
+ *   - `working`:   solid ink-blue dot (`bg-selected-ink`)
  *   - `unread`:    crisp hollow ring (`border-[1.5px] border-ink-soft`)
  *   - `signal=false` (idle & read): empty 8px slot
  */
@@ -26,7 +26,7 @@ export function sidebarDotKindFromLife(
 
 const DOT_CLASS_BY_KIND: Readonly<Record<SidebarRowDotKind, string>> = {
   needs_you: 'block h-[7px] w-[7px] rounded-full bg-attention',
-  working: 'block h-[7px] w-[7px] rounded-full bg-selected-ink status-dot-busy',
+  working: 'block h-[7px] w-[7px] rounded-full bg-selected-ink',
   unread: 'block h-[7px] w-[7px] rounded-full border-[1.5px] border-ink-soft bg-transparent',
 };
 

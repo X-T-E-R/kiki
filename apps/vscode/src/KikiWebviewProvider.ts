@@ -12,7 +12,7 @@ export class KikiWebviewProvider implements vscode.WebviewViewProvider, vscode.D
 
   constructor(
     private readonly extensionUri: vscode.Uri,
-    private readonly connection: WebviewConnection,
+    private connection: WebviewConnection,
     settings: VscodeIntegrationSettings,
   ) {
     this.bridge = new VscodeHostBridge(connection, settings);
@@ -52,8 +52,10 @@ export class KikiWebviewProvider implements vscode.WebviewViewProvider, vscode.D
     return panel;
   }
 
-  reloadAllWebviews(): void {
-    for (const webview of this.webviews) void this.loadHtml(webview);
+  async reloadAllWebviews(connection: WebviewConnection): Promise<void> {
+    this.connection = connection;
+    this.bridge.updateConnection(connection);
+    await Promise.all(Array.from(this.webviews, (webview) => this.loadHtml(webview)));
   }
 
   private get guiRoot(): vscode.Uri {

@@ -95,7 +95,7 @@ import {
 import { isUndoAnchorOrigin, type TextPresentation, type ContentRef } from '@kiki/transcript';
 import { defaultRangeExtractor, useVirtualizer, type Virtualizer } from '@tanstack/react-virtual';
 
-import type { ApprovalDecision, QuestionAnswer, SessionInterruptedWork, SessionSeedMode } from '@kiki/protocol';
+import type { QuestionAnswer, SessionInterruptedWork, SessionSeedMode } from '@kiki/protocol';
 import { cssZoomFactor } from '../lib/uiZoom';
 import type { TimelineOffshootItem } from './fork/forkLineageModel';
 import { useActiveTranscriptMedia } from './ActiveTranscriptMediaPill';
@@ -1316,7 +1316,7 @@ const ThinkingMessage = memo(function ThinkingMessage({ block }: { block: Thinki
           {t('transcript.thinking')}{block.streaming ? '…' : ''}
         </span>
       }
-      detail={summary === '' ? undefined : <span className="text-ink-faint/80 italic">{summary}</span>}
+      detail={summary === '' ? undefined : <span className="text-ink-faint italic">{summary}</span>}
       expanded={open}
       onToggle={() => { setOpen((value) => !value); }}
     >
@@ -1881,12 +1881,7 @@ const BlockView = memo(function BlockView({
   /** Settled final reply of a completed turn — eligible for `:fork`. */
   canForkReply?: boolean;
   readOnly: boolean;
-  onResolveApproval: (
-    approvalId: string,
-    decision: ApprovalDecision,
-    scope?: 'session',
-    selectedOptionId?: string,
-  ) => Promise<void>;
+  onResolveApproval: SessionController['resolveApproval'];
   onAnswerQuestion: (questionId: string, answers: Record<string, QuestionAnswer>) => Promise<void>;
   onDismissQuestion: (questionId: string) => Promise<void>;
   onCancelQueued?: (promptId: string) => void;
@@ -2057,9 +2052,7 @@ const BlockView = memo(function BlockView({
           block={block}
           originAgentName={originAgentName ?? originFallback}
           showShortcutHints={approvalShortcutHints === true}
-          onResolve={(decision, scope, selectedOptionId) =>
-            onResolveApproval(block.request.approval_id, decision, scope, selectedOptionId)
-          }
+          onResolve={(...args) => onResolveApproval(block.request.approval_id, ...args)}
         />
       );
     case 'question':
@@ -2563,12 +2556,7 @@ type TranscriptRowProps = {
   /** Read state for a turn-gap row (or a fold containing one). */
   gapReadStatus?: 'idle' | 'loading' | 'error';
   onToggleFold: (foldId: string) => void;
-  onResolveApproval: (
-    approvalId: string,
-    decision: ApprovalDecision,
-    scope?: 'session',
-    selectedOptionId?: string,
-  ) => Promise<void>;
+  onResolveApproval: SessionController['resolveApproval'];
   onAnswerQuestion: (questionId: string, answers: Record<string, QuestionAnswer>) => Promise<void>;
   onDismissQuestion: (questionId: string) => Promise<void>;
   onCancelQueued?: (promptId: string) => void;
@@ -3336,12 +3324,7 @@ export interface TranscriptProps {
    */
   connected?: boolean;
   onLoadOlder: (signal?: AbortSignal) => Promise<boolean>;
-  onResolveApproval: (
-    approvalId: string,
-    decision: ApprovalDecision,
-    scope?: 'session',
-    selectedOptionId?: string,
-  ) => Promise<void>;
+  onResolveApproval: SessionController['resolveApproval'];
   onAnswerQuestion: (questionId: string, answers: Record<string, QuestionAnswer>) => Promise<void>;
   onDismissQuestion: (questionId: string) => Promise<void>;
   onCancelQueued?: (promptId: string) => void;
@@ -3555,8 +3538,8 @@ const TranscriptBody = memo(function TranscriptBody({
   const messageLink = useMemo(
     () => (sessionIdForLocate === undefined
       ? undefined
-      : (blockId: string) => messageLinkHref(sessionIdForLocate, agentId, blockId)),
-    [sessionIdForLocate, agentId],
+      : (blockId: string) => messageLinkHref(sessionIdForLocate, agentId, blockId, connection?.scopeId)),
+    [sessionIdForLocate, agentId, connection?.scopeId],
   );
   // The main conversation lists parked prompts in the composer's queue strip;
   // a timeline without that strip (child workspaces or read-only views) keeps
@@ -4941,13 +4924,19 @@ const TranscriptBody = memo(function TranscriptBody({
       if (survived !== undefined) {
         syncContentHeight(virtualizer);
         const offset = virtualizer.getOffsetForIndex(survived.index, 'start')?.[0] ?? 0;
-        const targetOffset = Math.max(0, offset + (survived.exactKey ? anchor.offset : 0));
+        const survivedSize = virtualizer.measurementsCache[survived.index]?.size;
+        const resolvedOffset = survived.exactKey
+          ? (survivedSize !== undefined && survivedSize > 0 && anchor.offset > survivedSize
+            ? Math.max(0, survivedSize - 1)
+            : anchor.offset)
+          : 0;
+        const targetOffset = Math.max(0, offset + resolvedOffset);
         scrollToOffset(targetOffset, { align: 'start' });
         const targetNode = virtualNodesRef.current[survived.index];
         viewportAnchorRef.current = {
           atEnd: false,
           key: virtualNodeKey(targetNode),
-          offset: survived.exactKey ? anchor.offset : 0,
+          offset: resolvedOffset,
           ...anchorIdentityForNode(targetNode),
         };
       }
@@ -5800,7 +5789,7 @@ const TranscriptBody = memo(function TranscriptBody({
   const [blankRetrying, setBlankRetrying] = useState(false);
 
   useEffect(() => {
-    if (!loaded || loadError !== undefined || !visible || readingRestoreFailed !== null) return;
+    if (!loaded || loadError !== undefined || !visible || readingRestoreFailed !== null || emptyAutoLoadDoneKey === emptyAutoLoadKey) return;
     if (timelineBlocks.length > 0 || !state.hasMoreHistory || state.loadingOlder || state.olderError !== undefined || olderBatchActive) return;
     if (emptyAutoLoadRoundsRef.current.key !== emptyAutoLoadKey) {
       emptyAutoLoadRoundsRef.current = { key: emptyAutoLoadKey, rounds: 0 };
@@ -5810,8 +5799,8 @@ const TranscriptBody = memo(function TranscriptBody({
       return;
     }
     emptyAutoLoadRoundsRef.current.rounds += 1;
-    void requestOlderAtReadingAnchor(true).finally(() => {
-      if (stateRef.current.blocks.length > 0 || !stateRef.current.hasMoreHistory || stateRef.current.olderError !== undefined || emptyAutoLoadRoundsRef.current.rounds >= 8) {
+    void requestOlderAtReadingAnchor(true).then((changed) => {
+      if (!changed || stateRef.current.blocks.length > 0 || !stateRef.current.hasMoreHistory || stateRef.current.olderError !== undefined || emptyAutoLoadRoundsRef.current.rounds >= 8) {
         setEmptyAutoLoadDoneKey(emptyAutoLoadKey);
       }
     });

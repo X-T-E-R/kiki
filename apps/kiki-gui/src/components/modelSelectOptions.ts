@@ -158,19 +158,22 @@ function resolveProviderGroupLabel(
 export function useProviderGroupLabel(): (providerId: string) => string {
   const { client } = useConnection();
   const embedMode = useEmbedMode();
+  const embedRetry = embedMode === null
+    ? {}
+    : { retry: (failureCount: number, error: unknown) => shouldRetryInEmbed(embedMode, error, failureCount < 3) };
   const providersQuery = useQuery({
     queryKey: ['providers'],
     queryFn: () => fallbackOnEmbedForbidden(embedMode, () => client.listProviders(), () => ({ items: [] })),
     staleTime: 60_000,
     enabled: typeof client.listProviders === 'function',
-    retry: (failureCount, error) => shouldRetryInEmbed(embedMode, error, failureCount < 3),
+    ...embedRetry,
   });
   const methodsQuery = useQuery({
     queryKey: OAUTH_METHODS_QUERY_KEY,
     queryFn: () => fallbackOnEmbedForbidden(embedMode, () => client.listOAuthMethods(), () => []),
     staleTime: 60_000,
     enabled: typeof client.listOAuthMethods === 'function',
-    retry: (failureCount, error) => shouldRetryInEmbed(embedMode, error, failureCount < 3),
+    ...embedRetry,
   });
   return resolveProviderGroupLabel(providersQuery.data?.items, methodsQuery.data);
 }

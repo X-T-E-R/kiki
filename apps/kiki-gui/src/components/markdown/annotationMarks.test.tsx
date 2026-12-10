@@ -142,7 +142,7 @@ describe('markdown annotation bubble', () => {
     // Exactly one bubble — after the LAST split node (the visual end of the
     // annotated passage), while the interactive mark stays the first.
     expect(bubbles).toHaveLength(1);
-    const lastMark = marks.at(-1)!;
+    const lastMark = marks[marks.length - 1]!;
     expect(
       lastMark.nextElementSibling?.getAttribute('data-annotation-ref'),
     ).toBe('ta-split');

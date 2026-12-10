@@ -535,7 +535,7 @@ export const Rail = memo(function Rail({
     setRailWidthValue(layoutPrefs.railWidth);
   }, [layoutPrefs.railWidth]);
   const railRef = useRef<HTMLElement>(null);
-  const { startResize, reset } = usePaneResize({
+  const { startResize, onKeyDown, reset } = usePaneResize({
     value: railWidthValue,
     min: RAIL_MIN_WIDTH,
     max: RAIL_MAX_WIDTH,
@@ -942,7 +942,14 @@ export const Rail = memo(function Rail({
       <div
         data-rail-resizer
         className="app-rail__resizer hidden lg:block"
-        aria-hidden
+        role="separator"
+        aria-orientation="vertical"
+        aria-label={t('rail.resizeAria')}
+        aria-valuemin={RAIL_MIN_WIDTH}
+        aria-valuemax={RAIL_MAX_WIDTH}
+        aria-valuenow={railWidthValue}
+        tabIndex={0}
+        onKeyDown={onKeyDown}
         title={t('rail.resizeAria')}
         onPointerDown={startResize}
         onDoubleClick={reset}

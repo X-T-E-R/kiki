@@ -42,6 +42,7 @@ export interface BoardAssociatedTodoManager {
 }
 
 export interface BoardAssociatedTodoManagerOptions {
+  readonly scopeId?: string;
   readonly sessionClient?: SessionTransport;
   readonly klient?: {
     readonly session: (sessionId: string) => { readonly view: ConstructorParameters<typeof SessionController>[1] };
@@ -231,6 +232,7 @@ export function createBoardAssociatedTodoManager(options: BoardAssociatedTodoMan
       options.sessionClient,
       options.klient.session(sessionId).view,
       sessionId,
+      { scopeId: options.scopeId },
     );
   });
   return new BoardAssociatedTodoManagerImpl({ registry: options.registry, createController });

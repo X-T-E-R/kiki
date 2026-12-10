@@ -751,13 +751,19 @@ public class KikiShellPlugin: CAPPlugin, CAPBridgedPlugin {
                     self.clearPendingAuthIfCurrent(epoch: expectedEpoch)
                 }
                 guard let token, !token.isEmpty else { return }
-                self.deliveredDocumentNavNonce = expectedNavNonce
                 let script = Self.buildCredentialDeliveryScript(
                     expectedOrigin: targetOrigin,
                     token: token,
                     expectedNavNonce: expectedNavNonce
                 )
-                webView.evaluateJavaScript(script, completionHandler: nil)
+                webView.evaluateJavaScript(script) { result, error in
+                    guard self.currentDocumentNavNonce == expectedNavNonce else { return }
+                    if error == nil, result as? Bool == true {
+                        self.deliveredDocumentNavNonce = expectedNavNonce
+                    } else {
+                        NSLog("Credential delivery was not accepted")
+                    }
+                }
             }
         }
     }

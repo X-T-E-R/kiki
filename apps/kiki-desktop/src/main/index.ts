@@ -90,11 +90,8 @@ import {
   writeWindowState,
   type PersistedWindowState,
 } from '#/main/windowState';
-import { IPC_EVENTS } from '#/shared/ipcChannels';
-import type {
-  DesktopSpace,
-  LocalSpaceSummary,
-} from '#/shared/types';
+import { IPC_CHANNELS, IPC_EVENTS } from '#/shared/ipcChannels';
+import type { LocalSpaceSummary } from '#/shared/types';
 
 declare const __KIKI_DESKTOP_BUILD_ID__: string | undefined;
 declare const __KIKI_DESKTOP_CHANNEL__: string | undefined;
@@ -789,6 +786,7 @@ if (!singleInstanceLock) {
       ? { updaterFeedBaseUrl: resolvedUpdaterConfig.updaterFeedBaseUrl }
       : {}),
     getEnvFeedUrlOverride: () => process.env['KIKI_UPDATE_FEED_URL'],
+    fetchFeed: (url) => autoUpdater.netSession.fetch(url),
     allowInsecureLoopbackFeedOverride: !app.isPackaged,
   });
 
@@ -969,7 +967,7 @@ if (!singleInstanceLock) {
     sendToRenderer(IPC_EVENTS.subscribeUrl, intent.url);
   });
 
-  registerDesktopIpc(
+  const desktopHandlers = registerDesktopIpc(
     ipcMain,
     {
       daemon,
@@ -995,18 +993,9 @@ if (!singleInstanceLock) {
     },
   );
 
-  const switchToSpaceInCurrentWindow = async (space: DesktopSpace): Promise<void> => {
-    const targetPrefs = await prefsAndUpdates.readPrefs(space.path);
-    const oauthHomeDir = await resolveDesktopOauthHome({
-      homeDir: space.path,
-      prefs: targetPrefs,
-      kimiHome,
-      space,
-    });
-    daemon.setLogLevel(targetPrefs.logLevel ?? 'warn');
-    daemon.setTargetHome(space.path, oauthHomeDir);
-    spaces.setActiveSpace(space);
-    await windows.reloadForSwitchedSpace();
+  const openSpace = async (homeId: string): Promise<void> => {
+    await desktopHandlers[IPC_CHANNELS.desktopOpenSpace]({ homeId });
+    if (instanceIdentity.effectiveWindowMode !== 'switch') return;
     await refreshTrayMenu(true);
   };
 
@@ -1098,21 +1087,9 @@ if (!singleInstanceLock) {
           });
         },
         onOpenSpace: (homeId) => {
-          void spaces
-            .findSpace(homeId)
-            .then((space) => {
-              if (instanceIdentity.effectiveWindowMode === 'switch') {
-                return switchToSpaceInCurrentWindow(space);
-              }
-              windows.openSpaceWindow(space.path);
-              return undefined;
-            })
-            .catch((error: unknown) => {
-              dialog.showErrorBox(
-                APP_NAME,
-                error instanceof Error ? error.message : String(error),
-              );
-            });
+          void openSpace(homeId).catch((error: unknown) => {
+            dialog.showErrorBox(APP_NAME, error instanceof Error ? error.message : String(error));
+          });
         },
         onStopSpace: (homeId) => {
           void spaces
@@ -1189,8 +1166,7 @@ if (!singleInstanceLock) {
           instanceIdentity.effectiveWindowMode === 'switch'
         ) {
           void readDesktopSpaceToml(secondArgs.home)
-            .then((targetSpace) => spaces.findSpace(targetSpace?.homeId ?? 'main'))
-            .then((space) => switchToSpaceInCurrentWindow(space))
+            .then((targetSpace) => openSpace(targetSpace?.homeId ?? 'main'))
             .catch(() => windows.showMainWindow());
         } else {
           void windows.showMainWindow();

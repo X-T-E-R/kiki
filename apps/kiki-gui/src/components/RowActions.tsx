@@ -29,6 +29,7 @@ import type { SessionSeedMode } from '@kiki/protocol';
 import { useI18n } from '../i18n';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { useCoarsePointer } from '../lib/layoutHooks';
+import { placeSessionPath } from '../lib/placeRoutes';
 import { pushToast } from '../lib/toasts';
 import { registerOverlay } from '../lib/uiBusy';
 import { unzoomedRect, unzoomedViewport } from '../lib/uiZoom';
@@ -57,10 +58,8 @@ export function useMessageLink(): ((blockId: string) => string) | undefined {
 }
 
 /** `/s/{id}?block=…`, or the agent tab's route for a child timeline. */
-export function messageLinkHref(sessionId: string, agentId: string, blockId: string): string {
-  const base = agentId === 'main'
-    ? `/s/${sessionId}`
-    : `/s/${sessionId}/agent/${encodeURIComponent(agentId)}`;
+export function messageLinkHref(sessionId: string, agentId: string, blockId: string, scopeId?: string): string {
+  const base = placeSessionPath(scopeId, sessionId, agentId === 'main' ? '' : `/agent/${encodeURIComponent(agentId)}`);
   return `${base}?${new URLSearchParams({ block: blockId }).toString()}`;
 }
 

@@ -52,6 +52,7 @@ function makeFakeController(options: {
     getAgentState: () => ({ detailLoads: {} }),
     beginContentRead: () => ({ release: () => {}, retry: () => {} }),
     lookupToolCall,
+    readContentRange: async () => 'range output',
     copyToolCallField: vi.fn(async () => ''),
     copyContentField: vi.fn(async () => ''),
   } as unknown as SessionController;

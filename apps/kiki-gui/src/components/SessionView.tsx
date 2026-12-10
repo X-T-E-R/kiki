@@ -9,7 +9,7 @@ import { randomUuid } from '@kiki/session-core/util';
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Popover } from '@base-ui/react/popover';
-import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
+import { replaceEqualDeep, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useLocation, useMatch, useNavigate, useParams } from 'react-router-dom';
 
 import type { DeferredAppendTiming, MessageContent, PermissionMode, PromptPlanGate, PromptSkillActivation, PromptSubmission, Session, SessionPendingInteraction, SessionSeedMode } from '@kiki/protocol';
@@ -69,15 +69,15 @@ import {
   serializeSelectionCarryover,
   updateStoredAnnotations,
 } from './agent-workspace/useConversationAnnotations';
-import { registerTurnLocateHint, useStableForest, type TranscriptRowActions } from './Transcript';
+import { useRouteTimelineLocator } from './timeline/useRouteTimelineLocator';
+import { useStableForest, type TranscriptRowActions } from './Transcript';
 import { mergeLoadedAttachments } from './RowActions';
 import { Icon } from './icons';
 import { useSidebarContext } from './sidebarContext';
 import { MessageViewContext } from './message/messageViewContext';
 import {
   isMobileAppShellUserAgent,
-  MOBILE_ASSISTANT_PATH,
-  mobileChatPath,
+  normalizeDeepLinkRoute,
   readDesktopOverride,
   writeDesktopOverride,
 } from '../mobile/mobileShellRoute';
@@ -93,6 +93,7 @@ import { ForkLaunchPopover } from './fork/ForkLaunchPopover';
 import { ForkProvenanceMark } from './fork/ForkProvenanceMark';
 import {
   buildSessionForkItems,
+  type ForkListRecord,
   buildSessionForkLineage,
   hasActiveOrMergedBranches,
   type ForkOriginSummary,
@@ -146,6 +147,7 @@ import {
   sendsLegacyControl,
   namesLegacyControl,
   executionSelectionOf,
+  captureSubmissionKey,
   forgetUnconfirmedSubmission,
   sameExecutionChoice,
   isEffortOnlyExecutionChange,
@@ -202,10 +204,9 @@ import { invalidateAgentProfileCatalogs } from '../lib/agentProfileCatalog';
 import { API_CODES, ApiError, isSessionNotFoundMessage, isUnconfirmedTransportError, type ModelSwitchMode, type UpdateAgentGoalInput } from '../lib/client';
 import { isMediaPreviewUnavailable } from './mediaParts';
 import { invalidatePluginQueries } from '../lib/pluginFreshness';
-import { locateInTimeline, locateSpawnTarget, normalizeTurnId } from '../lib/timelineLocate';
+import { locateSpawnTarget } from '../lib/timelineLocate';
 import { activeFindHost } from '../lib/timelineFind';
-import { getReadingSnapshot, timelineSnapshotKey } from '../lib/navViewState';
-import { useNavVisitId } from '../lib/useNavSnapshot';
+import { getCurrentVisit } from '../lib/navHistory';
 import { useTimelineNavigation } from '../lib/useTimelineNavigation';
 import { EphemeralBar, TemporaryMark } from './EphemeralBar';
 import { PrivateMark } from './PrivateSessionOption';
@@ -378,7 +379,7 @@ function useActiveController(
   focusedAgentId?: string,
   persistenceHint?: 'temporary' | 'saved' | 'unknown',
 ): { controller: SessionController | null; leaseReady: boolean } {
-  const { client } = useConnection();
+  const { client, scopeId } = useConnection();
   const registry = useControllerRegistry();
   const [active, setActive] = useState<{ sessionId: string | undefined; controller: SessionController | null; leaseReady: boolean }>({
     sessionId: undefined,
@@ -399,7 +400,7 @@ function useActiveController(
     const lease = registry.acquire(
       sessionId,
       client,
-      () => new SessionController(client.sessions, client.sessionView(sessionId), sessionId),
+      () => new SessionController(client.sessions, client.sessionView(sessionId), sessionId, { scopeId }),
       focusedAgentId ?? MAIN_AGENT_ID,
     );
     const next = lease.controller;
@@ -421,7 +422,7 @@ function useActiveController(
       lease.release();
       setActive({ sessionId: undefined, controller: null, leaseReady: false });
     };
-  }, [client, sessionId, registry]);
+  }, [client, sessionId, registry, scopeId]);
 
   const currentController = active.controller !== null && active.sessionId === sessionId &&
     active.controller.sessionId === sessionId
@@ -505,6 +506,8 @@ const Header = memo(function Header({
 }) {
   const { t, tp } = useI18n();
   const navigate = useNavigate();
+  const location = useLocation();
+  const { spaceKey } = useConnection();
   const [renaming, setRenaming] = useState(false);
   const [promptDetailsOpen, setPromptDetailsOpen] = useState(false);
   const [personaSettingsOpen, setPersonaSettingsOpen] = useState(false);
@@ -693,7 +696,7 @@ const Header = memo(function Header({
               readDesktopOverride() || isMobileAppShellUserAgent() || isNarrow
                 ? () => {
                     writeDesktopOverride(false);
-                    void navigate(session?.id !== undefined ? mobileChatPath('local', session.id) : MOBILE_ASSISTANT_PATH);
+                    void navigate(normalizeDeepLinkRoute(location.pathname + location.search, true, spaceKey));
                   }
                 : undefined
             }
@@ -2390,11 +2393,35 @@ export function SessionView({
   sessions: readonly Session[];
   sidebarBadge?: SidebarBadge;
 }) {
-  const host = useHost();
   const { id } = useParams<{ id: string }>();
-  const sessionId = id!;
+  // The controller needs its own full record. Other conversations contribute
+  // only a possible origin title or an offshoot, never their live work status.
+  const previous = useRef<{ listedSession?: Session; forks: ForkListRecord[] } | undefined>(undefined);
+  const roster = useMemo(() => replaceEqualDeep(previous.current, {
+    listedSession: sessions.find((session) => session.id === id),
+    forks: sessions.map(({ id: rowId, title, archived, forked_from, last_prompt, created_at }) =>
+      forked_from !== undefined && forked_from.session_id === id
+        ? { id: rowId, title, archived, forked_from, last_prompt, created_at }
+        : { id: rowId, title }),
+  }), [sessions, id]);
+  useLayoutEffect(() => { previous.current = roster; }, [roster]);
+  return <SessionWorkspace sessionId={id!} listedSession={roster.listedSession} forks={roster.forks}
+    onToggleSidebar={onToggleSidebar} sidebarBadge={sidebarBadge} />;
+}
+
+const SessionWorkspace = memo(function SessionWorkspace({
+  sessionId, listedSession, forks, onToggleSidebar, sidebarBadge,
+}: {
+  sessionId: string;
+  listedSession?: Session;
+  forks: readonly ForkListRecord[];
+  onToggleSidebar: () => void;
+  sidebarBadge?: SidebarBadge;
+}) {
+  const host = useHost();
   const { client, socket, meta, wsStatus, scopeId, spaceKey, localSpaceKey } = useConnection();
   const sessionDraftKey = useMemo(() => qualifyPlaceDraftKey(scopeId, sessionId), [scopeId, sessionId]);
+  const recoveryKey = useMemo(() => captureSubmissionKey(sessionId, scopeId), [scopeId, sessionId]);
   const { slots, previewPresentation } = useConversationShell();
   const terminalAvailable = terminalCapabilityAvailable(meta.capabilities);
   const { t, tp, locale } = useI18n();
@@ -2410,8 +2437,6 @@ export function SessionView({
   const placeAgentMatch = useMatch('/p/:connectionId/s/:id/agent/:agentId');
   const homePlaceAgentMatch = useMatch('/h/:homeId/s/:id/agent/:agentId');
   const selectedAgentId = placeAgentMatch?.params.agentId ?? homePlaceAgentMatch?.params.agentId ?? localAgentMatch?.params.agentId;
-  const selectedAgentIdRef = useRef(selectedAgentId);
-  selectedAgentIdRef.current = selectedAgentId;
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
   const rebuildOwner = useMemo(() => ({}), [client, scopeId, meta.server_id, meta.started_at, sessionId]);
@@ -2421,36 +2446,7 @@ export function SessionView({
   const lastAmbiguityToastRef = useRef(0);
   const firstMessageRef = useRef<FirstSessionMessageRecord | undefined>(readFirstSessionMessage(scopeId, sessionId));
   const createHandoff = parseSessionCreateHandoff(firstMessageRef.current?.message ?? location.state);
-  // Deep-link locators: /s/{id}?turn=N (search hits, the /usage drilldown)
-  // and ?block={blockId} go through the timeline's one locate entry, which
-  // pages older history in, opens folds, and says so when the place is gone.
-  const locatorParams = new URLSearchParams(location.search);
-  const turnLocator = locatorParams.get('turn');
-  const stepLocator = locatorParams.get('step');
-  const queryLocator = locatorParams.get('q');
-  const blockLocator = locatorParams.get('block');
-  const interactionLocator = locatorParams.get('interaction');
-  const navVisitId = useNavVisitId();
-  useEffect(() => {
-    if (turnLocator === null && blockLocator === null && interactionLocator === null) return;
-    // Returning to a visit with an old ?turn/?block URL restores where the
-    // reader actually was; the URL's first-entry target must not re-claim it.
-    if (navVisitId !== null &&
-      getReadingSnapshot(navVisitId, timelineSnapshotKey(sessionId, selectedAgentIdRef.current ?? MAIN_AGENT_ID)) !== undefined) return;
-    const target = interactionLocator !== null
-      ? { kind: 'interaction' as const, id: interactionLocator }
-      : blockLocator !== null ? { kind: 'block' as const, blockId: blockLocator }
-        : { kind: 'turn' as const, turnId: normalizeTurnId(turnLocator!) };
-    if (target.kind === 'turn' && (stepLocator !== null || queryLocator !== null)) {
-      registerTurnLocateHint(sessionId, selectedAgentId ?? MAIN_AGENT_ID, target.turnId, {
-        stepId: stepLocator ?? undefined,
-        query: queryLocator ?? undefined,
-      });
-    }
-    const controller = new AbortController();
-    void locateInTimeline(target, { sessionId, agentId: selectedAgentId, signal: controller.signal });
-    return () => { controller.abort(); };
-  }, [turnLocator, stepLocator, queryLocator, blockLocator, interactionLocator, sessionId, selectedAgentId, navVisitId]);
+  useRouteTimelineLocator(sessionId, selectedAgentId);
   const initialPromptRef = useRef(createHandoff.initialPrompt);
   const initialSkillRef = useRef(createHandoff.initialSkill);
   const hadInitialHandoffRef = useRef(
@@ -2746,8 +2742,7 @@ export function SessionView({
 
   const queryClient = useQueryClient();
   const cachedSessionRecord = useMemo(() => {
-    const fromProp = sessions.find((item) => item.id === sessionId);
-    if (fromProp !== undefined) return fromProp;
+    if (listedSession !== undefined) return listedSession;
     const direct = queryClient.getQueryData<Session>(['session', sessionId]);
     if (direct !== undefined && direct !== null) return direct;
     for (const [, data] of queryClient.getQueriesData({ queryKey: ['sessions'] })) {
@@ -2755,7 +2750,7 @@ export function SessionView({
       if (hit !== undefined) return hit;
     }
     return undefined;
-  }, [sessions, sessionId, queryClient]);
+  }, [listedSession, sessionId, queryClient]);
   const sessionIdentityQuery = useQuery({
     queryKey: ['session', sessionId],
     queryFn: () => client.getSession(sessionId),
@@ -3162,8 +3157,8 @@ export function SessionView({
   }, [overlayRailOpen, terminalOpen, previewMaximized, closeRail, toggleTerminalPanel]);
 
   useEffect(() => controller?.subscribeInterruptedPrompt((content) => {
-    restorePromptToDraft(sessionId, content);
-  }), [controller, sessionId]);
+    restorePromptToDraft(sessionDraftKey, content);
+  }), [controller, sessionDraftKey]);
 
   // A sidebar-initiated undo rewrites this session's history; resync the open
   // controller so the transcript matches the server.
@@ -3280,7 +3275,6 @@ export function SessionView({
   // Advance this conversation's seen-mark only while its route is visible
   // and focused. Prefer semantic `attention_cursor` over raw `last_seq` so
   // post-turn housekeeping ticks never resurrect unread dots.
-  const listedSession = sessions.find((item) => item.id === sessionId);
   const viewedCursor = useMemo<AttentionCursor | undefined>(() => {
     if (state.session === undefined && listedSession === undefined) return undefined;
     const liveCursor = state.session !== undefined ? sessionAttentionCursor(state.session) : undefined;
@@ -3320,7 +3314,7 @@ export function SessionView({
   // session surface keeps the route, its error and its Retry until that row is
   // gone from the roster.
   const loadError = state.loadError;
-  const sessionStillListed = sessions.some((item) => item.id === sessionId);
+  const sessionStillListed = listedSession !== undefined;
   useEffect(() => {
     if (loadError === undefined || !sessionAbsenceShouldLeaveRoute(loadError, sessionId, sessionPathRef.current, sessionStillListed)) return;
     pushToast({ tone: 'info', text: t('sv.sessionGone') });
@@ -3355,6 +3349,13 @@ export function SessionView({
     queryKey: ['sessions', 'ephemeral'],
     initialPageParam: undefined as string | undefined,
     queryFn: ({ pageParam }) => client.listEphemeralSessions({ before_id: pageParam, page_size: 50 }),
+    select: (data) => {
+      for (const page of data.pages) {
+        const record = page.items.find((item) => item.id === sessionId);
+        if (record !== undefined) return record;
+      }
+      return undefined;
+    },
     getNextPageParam: (page) => page.has_more ? page.next_cursor : undefined,
     enabled: embedMode === null,
     refetchInterval: (query) =>
@@ -3364,13 +3365,9 @@ export function SessionView({
   });
   useEffect(() => {
     if (controller === null) return;
-    const record = knownSession
-      ?? sessions.find((item) => item.id === controller.sessionId)
-      ?? (Array.isArray(ephemeralQuery.data?.pages)
-        ? ephemeralQuery.data.pages.flatMap((page) => (Array.isArray(page?.items) ? page.items : [])).find((item) => item.id === controller.sessionId)
-        : undefined);
+    const record = knownSession ?? ephemeralQuery.data;
     if (record !== undefined) controller.handleSessionRecord(record);
-  }, [controller, knownSession, sessions, ephemeralQuery.data]);
+  }, [controller, knownSession, ephemeralQuery.data]);
 
   const serverDefaultModel = configQuery.data?.default_model;
 
@@ -3946,7 +3943,7 @@ export function SessionView({
                 quotes: liveQuotes,
               });
             } else {
-              updateStoredAnnotations(sessionId, (current) => current.filter((item) => !sentNowIds.has(item.id)));
+              updateStoredAnnotations(recoveryKey, (current) => current.filter((item) => !sentNowIds.has(item.id)));
             }
           };
           const restoreNowSubmission = () => {
@@ -3973,8 +3970,8 @@ export function SessionView({
                 { draft: restoredDraft, attachments: restoredAttachments, quotes: restoredQuotes },
               );
             } else {
-              recoverSubmittedDraft(sessionId, submittedDraft, composerAttachments);
-              updateStoredAnnotations(sessionId, (current) => restoreSentAnnotations(current, sentAnnotationsNow));
+              recoverSubmittedDraft(recoveryKey, submittedDraft, composerAttachments);
+              updateStoredAnnotations(recoveryKey, (current) => restoreSentAnnotations(current, sentAnnotationsNow));
             }
           };
           return controller
@@ -3999,7 +3996,7 @@ export function SessionView({
             })
             .then((result) => {
               if (result.outcome === 'failed' && hasDurableRecord(controller, result.promptId, MAIN_AGENT_ID)) {
-                forgetUnconfirmedSubmission(sessionId, result.promptId, MAIN_AGENT_ID);
+                forgetUnconfirmedSubmission(recoveryKey, result.promptId, MAIN_AGENT_ID);
                 releaseComposition();
                 return;
               }
@@ -4109,8 +4106,8 @@ export function SessionView({
               { draft: restoredDraft, attachments: restoredAttachments, quotes: restoredQuotes },
             );
           } else {
-            recoverSubmittedDraft(sessionId, submittedDraft, composerAttachments);
-            updateStoredAnnotations(sessionId, (current) => restoreSentAnnotations(current, sentAnnotations));
+            recoverSubmittedDraft(recoveryKey, submittedDraft, composerAttachments);
+            updateStoredAnnotations(recoveryKey, (current) => restoreSentAnnotations(current, sentAnnotations));
           }
         };
         pendingRecoveryRef.current = { id: submissionId, restore: restoreCapturedSubmission };
@@ -4172,7 +4169,7 @@ export function SessionView({
                 quotes: liveQuotes,
               });
             } else {
-              updateStoredAnnotations(sessionId, (current) => current.filter((item) => !sentIds.has(item.id)));
+              updateStoredAnnotations(recoveryKey, (current) => current.filter((item) => !sentIds.has(item.id)));
             }
           };
           setPendingSubmission({
@@ -4228,7 +4225,7 @@ export function SessionView({
             if (result.admission === 'failed' && hasDurableRecord(controller, result.prompt_id, MAIN_AGENT_ID)) {
               // Saved but not admitted: the message stays on the timeline as
               // a "not sent" bubble whose retry reuses this id.
-              forgetUnconfirmedSubmission(sessionId, result.prompt_id, MAIN_AGENT_ID);
+              forgetUnconfirmedSubmission(recoveryKey, result.prompt_id, MAIN_AGENT_ID);
               releaseComposition();
               setPendingSubmission((current) => current?.id === submissionId ? undefined : current);
               pendingRecoveryRef.current = undefined;
@@ -4455,6 +4452,7 @@ export function SessionView({
   }, [
     controller,
     client,
+    recoveryKey,
     effectiveModel,
     effectiveEffort,
     pendingProfile,
@@ -5090,6 +5088,7 @@ boundExecution,
         openForkPopover(true);
         return;
       }
+      const sourceVisit = getCurrentVisit()?.visitId;
       setBranchPending(true);
       void (async () => {
         try {
@@ -5101,6 +5100,7 @@ boundExecution,
             title: cleanTask === '' ? undefined : cleanTask.slice(0, 64),
           });
           await controller?.resync();
+          if (!composerOwnerActive.current || getCurrentVisit()?.visitId !== sourceVisit) return;
           const title = cleanTask === '' ? t('branch.tabTitle') : cleanTask.slice(0, 48);
           if (openMode === 'split' && previewRef.current !== null) {
             previewRef.current.openAgentPanel(created.agent_id, title);
@@ -5137,7 +5137,7 @@ boundExecution,
       openAgent,
       openAgentRoute,
       openSession,
-      openProviderSettings: () => { void navigate('/settings/providers'); },
+      openProviderSettings: () => { void navigate(`${placeRoutePrefix(scopeId)}/settings/providers`); },
       sharedRail: {
         open: railOpen,
         toggle: toggleRail,
@@ -5149,6 +5149,7 @@ boundExecution,
     }),
     [
       navigate,
+      scopeId,
       openAgent,
       openAgentRoute,
       openSession,
@@ -5735,8 +5736,8 @@ boundExecution,
     trigger?.click();
   }, [slots.dock]);
   const handleOpenProviderSettings = useCallback(() => {
-    void navigate('/settings/providers');
-  }, [navigate]);
+    void navigate(`${placeRoutePrefix(scopeId)}/settings/providers`);
+  }, [navigate, scopeId]);
   const handleCompactFromError = useCallback(() => {
     handleRetryCompaction('summarize');
   }, [handleRetryCompaction]);
@@ -6001,10 +6002,10 @@ boundExecution,
       buildSessionForkItems({
         currentSessionId: sessionId,
         currentSession: state.session,
-        sessions,
+        sessions: forks,
         untitledLabel: t('sidebar.untitled'),
       }),
-    [sessionId, state.session, sessions, t],
+    [sessionId, state.session, forks, t],
   );
   const hasTimelineBranches = useMemo(
     () => hasActiveOrMergedBranches(forest, waitingBranchAgentIds),
@@ -6720,4 +6721,4 @@ boundExecution,
       />
     </MediaPreviewProvider>
   );
-}
+});

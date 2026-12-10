@@ -19,12 +19,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     log(`Kiki settings migration skipped: ${error instanceof Error ? error.message : String(error)}`);
   }
 
-  const workspacePath = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-  const connection = await ensureDaemon({ workspacePath });
-  const webviewConnection = await resolveWebviewConnection(connection);
-  log(`Attached to Kiki web server at ${connection.url}`);
+  const discover = async () => {
+    const workspacePath = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const connection = await ensureDaemon({ workspacePath });
+    const resolved = await resolveWebviewConnection(connection);
+    log(`Attached to Kiki web server at ${connection.url}`);
+    return resolved;
+  };
 
-  provider = new KikiWebviewProvider(context.extensionUri, webviewConnection, readIntegrationSettings());
+  provider = new KikiWebviewProvider(context.extensionUri, await discover(), readIntegrationSettings());
   context.subscriptions.push(
     provider,
     outputChannel,
@@ -41,7 +44,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       vscode.commands.executeCommand("kiki.webview.focus"),
     ),
     vscode.commands.registerCommand("kiki.showLogs", () => outputChannel?.show()),
-    vscode.commands.registerCommand("kiki.resetKiki", () => provider?.reloadAllWebviews()),
+    vscode.commands.registerCommand("kiki.resetKiki", async () => provider?.reloadAllWebviews(await discover())),
   );
 
   log("Kiki activated");

@@ -386,7 +386,7 @@ describe('switching profile while a turn is running', () => {
 
     await click(profileTrigger(container));
     await settle();
-    await click(profileRow(container, 'agent'));
+    await click(ui(container).querySelector('[data-execution-bare="native"]'));
     expect(profileTrigger(container)?.textContent).toContain('Kiki');
     expect(profileTrigger(container)?.textContent).not.toContain('next message');
 
@@ -515,8 +515,7 @@ describe('switching profile while a turn is running', () => {
 
     await click(profileTrigger(container));
     await settle();
-    // The profile row keeps its stable identity under the engine control.
-    await click(profileRow(container, 'agent'));
+    await click(ui(container).querySelector('[data-execution-bare="native"]'));
 
     // No confirmation for a revert, and no pending state left behind.
     expect(container.querySelector('[role="alertdialog"]')).toBeNull();
@@ -596,7 +595,7 @@ describe('switching profile while a turn is running', () => {
 
     await click(profileTrigger(container));
     await settle();
-    await click(profileRow(container, 'agent'));
+    await click(ui(container).querySelector('[data-execution-bare="native"]'));
     await settle();
     expect(sendButton()?.getAttribute('title')).toBe('Queue this prompt (Enter)');
     expect(ui(container).querySelector('[data-composer-send-now-hint]')?.textContent)
@@ -787,7 +786,7 @@ describe('standalone model switches and dependent messages', () => {
     await click(dialogButton(container, 'Switch at next step'));
     await pickModel(container, 'fixture/third-model');
     await click(dialogButton(container, 'Cancel'));
-    expect(container.querySelector('#composer-execution-select')?.textContent).toContain('fixture/live-model');
+    expect(container.querySelector('#composer-execution-select')?.textContent).toContain('Live');
     expect(container.querySelector('#composer-execution-select')?.textContent).not.toContain('Other');
     expect(fixture.switches).toHaveLength(1);
     await sendNextMessage(container);
@@ -1019,20 +1018,20 @@ describe('same-executor model selection across a profile switch', () => {
     let { container } = await mount();
     await chooseProfile(container, 'pinned');
     if (manual) await chooseEffort(container, 'medium');
-    expect(container.querySelector('#composer-execution-select')?.textContent).toContain(manual ? 'medium' : 'high');
+    expect(container.querySelector('#composer-execution-select')?.textContent).toContain(manual ? 'Medium' : 'High');
     await chooseLiveModel(container);
-    expect(container.querySelector('#composer-execution-select')?.textContent).toContain(manual ? 'medium' : 'low');
+    expect(container.querySelector('#composer-execution-select')?.textContent).toContain(manual ? 'Medium' : 'Low');
     for (const root of roots.splice(0)) await act(async () => { root.unmount(); });
     ({ container } = await mount());
-    expect(container.querySelector('#composer-execution-select')?.textContent).toContain(manual ? 'medium' : 'low');
+    expect(container.querySelector('#composer-execution-select')?.textContent).toContain(manual ? 'Medium' : 'Low');
     for (const root of roots.splice(0)) await act(async () => { root.unmount(); });
     resetComposerMemoryForTests();
     ({ container } = await mount());
     await chooseProfile(container, 'pinned');
     if (manual) await chooseEffort(container, 'medium');
-    expect(container.querySelector('#composer-execution-select')?.textContent).toContain(manual ? 'medium' : 'high');
+    expect(container.querySelector('#composer-execution-select')?.textContent).toContain(manual ? 'Medium' : 'High');
     await chooseLiveModel(container);
-    expect(container.querySelector('#composer-execution-select')?.textContent).toContain(manual ? 'medium' : 'low');
+    expect(container.querySelector('#composer-execution-select')?.textContent).toContain(manual ? 'Medium' : 'Low');
     await sendNextMessage(container);
     const submission = submissionOf(sendPrompt.mock.calls[0]?.[0]);
     expect(submission.model).toBe(liveModel);
@@ -1189,12 +1188,12 @@ describe('effort-only changes stay on the current engine', () => {
     expect(container.textContent).not.toContain('Could not validate choices');
     expect(switchAgentModel).toHaveBeenCalledWith('session-a', 'main', expect.objectContaining({ model: liveModel, thinking: 'high', mode: 'direct' }));
     const trigger = container.querySelector('#composer-execution-select');
-    expect(trigger?.textContent).toContain(liveModel);
-    expect(trigger?.textContent).toContain('medium');
-    expect(trigger?.textContent).not.toContain('high');
+    expect(trigger?.textContent).toContain('Live');
+    expect(trigger?.textContent).toContain('Medium');
+    expect(trigger?.textContent).not.toContain('High');
     expect(container.querySelector('[data-model-switch-pending="direct"]')?.textContent).toContain('high');
     expect(high.getAttribute('aria-checked')).toBe('false');
-    const live = container.querySelector<HTMLButtonElement>('[data-execution-effort="medium"]')!;
+    const live = ui(container).querySelector<HTMLButtonElement>('[data-execution-effort="medium"]')!;
     expect(live.getAttribute('aria-checked')).toBe('true');
     expect(live.className).toContain('bg-panel');
     expect(live.className).not.toContain('text-paper');
@@ -1317,8 +1316,8 @@ describe('effort-only changes stay on the current engine', () => {
     const titles = [...container.querySelectorAll<HTMLElement>('[title]')].map((el) => el.title).join('\n');
     expect(titles).not.toContain('This engine did not report its models.');
     expect(trigger.textContent).toContain('vendor/sonnet');
-    expect(trigger.textContent).toContain('high');
-    expect(trigger.textContent).not.toContain('medium');
+    expect(trigger.textContent).toContain('High');
+    expect(trigger.textContent).not.toContain('Medium');
 
     await sendNextMessage(container);
     expect(sendPrompt).toHaveBeenCalledTimes(1);
@@ -1400,7 +1399,7 @@ describe('live model and effort controls', () => {
     expect(switchAgentModel).toHaveBeenCalledWith('session-a', 'main', expect.objectContaining({ model: 'fixture/live-model', thinking: 'high', mode: 'direct' }));
     expect(sendPrompt).not.toHaveBeenCalled();
     expect(getToasts().some(toast => toast.text.includes('effort binding failed'))).toBe(true);
-    expect(container.querySelector('#composer-execution-select')?.textContent).toContain('medium');
-    expect(container.querySelector('#composer-execution-select')?.textContent).not.toContain('high');
+    expect(container.querySelector('#composer-execution-select')?.textContent).toContain('Medium');
+    expect(container.querySelector('#composer-execution-select')?.textContent).not.toContain('High');
   });
 });

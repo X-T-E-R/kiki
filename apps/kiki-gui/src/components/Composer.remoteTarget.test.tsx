@@ -16,14 +16,15 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { CONNECTION_PROTOCOL } from '@kiki/protocol';
 import { writeSettings } from '@kiki/session-core/settings';
 import { I18nProvider } from '../i18n';
+import { ConnectionContext, type ConnectionValue } from '../state/connection';
 import { Composer } from './Composer';
 
 const listModels = vi.fn();
 const listConnections = vi.fn();
 const connection = { connectionId: null as string | null };
 
-vi.mock('../state/connection', () => ({
-  useConnection: () => ({
+function connectionValue(): ConnectionValue {
+  return {
     connectionId: connection.connectionId,
     localClient: { klient: { rest: { connections: { list: listConnections } } } },
     client: {
@@ -34,8 +35,8 @@ vi.mock('../state/connection', () => ({
       listNamedAgentProfiles: vi.fn().mockResolvedValue({ items: [] }),
       uploadFile: vi.fn(),
     },
-  }),
-}));
+  } as unknown as ConnectionValue;
+}
 vi.mock('../host', () => ({ useHost: () => ({ kind: 'tauri' }) }));
 vi.mock('../host/vscode', () => ({ isVscodeWebview: () => false, vscodeHost: {} }));
 
@@ -82,21 +83,23 @@ async function renderComposer() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   await act(async () => {
     root.render(
-      <QueryClientProvider client={client}>
-        <I18nProvider>
-          <MemoryRouter>
-            <Composer
-              busy={false} disabled={false} value="" onChange={() => {}}
-              model={undefined} defaultModel={undefined} serverDefaultModel="fixture/kiki-pro"
-              modelSource="server-default" agentProfileCatalogMode={{ mode: 'global' }}
-              permissionMode="manual" planMode={false} efforts={undefined} effort={undefined}
-              attachments={[]} onChangeAttachments={() => {}} onChangeModel={() => {}}
-              onChangePermissionMode={() => {}} onChangePlanMode={() => {}} onChangeEffort={() => {}}
-              onSend={() => {}}
-            />
-          </MemoryRouter>
-        </I18nProvider>
-      </QueryClientProvider>,
+      <ConnectionContext.Provider value={connectionValue()}>
+        <QueryClientProvider client={client}>
+          <I18nProvider>
+            <MemoryRouter>
+              <Composer
+                busy={false} disabled={false} value="" onChange={() => {}}
+                model={undefined} defaultModel={undefined} serverDefaultModel="fixture/kiki-pro"
+                modelSource="server-default" agentProfileCatalogMode={{ mode: 'global' }}
+                permissionMode="manual" planMode={false} efforts={undefined} effort={undefined}
+                attachments={[]} onChangeAttachments={() => {}} onChangeModel={() => {}}
+                onChangePermissionMode={() => {}} onChangePlanMode={() => {}} onChangeEffort={() => {}}
+                onSend={() => {}}
+              />
+            </MemoryRouter>
+          </I18nProvider>
+        </QueryClientProvider>
+      </ConnectionContext.Provider>,
     );
   });
   await act(async () => { await Promise.resolve(); });

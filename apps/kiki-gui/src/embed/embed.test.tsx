@@ -289,7 +289,7 @@ describe('embed context state transitions & carryover serialization', () => {
       type: 'kiki-embed:context',
       action: 'upsert',
       contextKey: 'panel-a',
-      files: [{ path: 'src/a-updated.ts' }],
+      files: [{ path: 'README.md' }, { path: 'src/a-updated.ts' }],
       images: [{ name: 'a2.png', mediaType: 'image/png', dataUrl: ONE_PIXEL_PNG_DATA_URL }],
       quotes: [{ id: 'qa', quote: 'Updated finding' }],
       text: 'Inspect panel A v2',
@@ -442,6 +442,89 @@ describe('embed context state transitions & carryover serialization', () => {
     expect(afterRemoveA.draft).toBe('');
     expect(afterRemoveA.attachments.map((item) => item.name)).toEqual(['b.ts']);
     expect(afterRemoveA.quotes.map((item) => item.quote)).toEqual(['Quote B']);
+  });
+
+  it('keeps a shared file attachment alive until every embed context referencing it is removed, while preserving manual files', () => {
+    const manualFile: ComposerAttachment = {
+      kind: 'file',
+      path: 'src/manual.ts',
+      name: 'manual.ts',
+      isDir: false,
+    };
+    const base = {
+      draft: '',
+      attachments: [manualFile],
+      quotes: [],
+      ownership: emptyEmbedContextOwnership(),
+    };
+    const withA = applyEmbedContextMessage(base, {
+      type: 'kiki-embed:context',
+      action: 'upsert',
+      contextKey: 'ctx-a',
+      files: [{ path: 'src/shared.ts' }],
+    });
+    const withAB = applyEmbedContextMessage(withA, {
+      type: 'kiki-embed:context',
+      action: 'upsert',
+      contextKey: 'ctx-b',
+      files: [{ path: 'src/shared.ts' }],
+    });
+    expect(withAB.attachments.map((item) => (item.kind === 'file' ? item.path : item.name))).toEqual([
+      'src/manual.ts',
+      'src/shared.ts',
+    ]);
+
+    // Removing A first keeps shared.ts for B; removing B drops shared.ts while keeping manual.ts
+    const removeAThenB1 = applyEmbedContextMessage(withAB, {
+      type: 'kiki-embed:context',
+      action: 'remove',
+      contextKey: 'ctx-a',
+    });
+    expect(removeAThenB1.attachments.map((item) => (item.kind === 'file' ? item.path : item.name))).toEqual([
+      'src/manual.ts',
+      'src/shared.ts',
+    ]);
+    const removeAThenB2 = applyEmbedContextMessage(removeAThenB1, {
+      type: 'kiki-embed:context',
+      action: 'remove',
+      contextKey: 'ctx-b',
+    });
+    expect(removeAThenB2.attachments.map((item) => (item.kind === 'file' ? item.path : item.name))).toEqual([
+      'src/manual.ts',
+    ]);
+
+    // Reverse order: removing B first keeps shared.ts for A; removing A drops shared.ts
+    const removeBThenA1 = applyEmbedContextMessage(withAB, {
+      type: 'kiki-embed:context',
+      action: 'remove',
+      contextKey: 'ctx-b',
+    });
+    expect(removeBThenA1.attachments.map((item) => (item.kind === 'file' ? item.path : item.name))).toEqual([
+      'src/manual.ts',
+      'src/shared.ts',
+    ]);
+    const removeBThenA2 = applyEmbedContextMessage(removeBThenA1, {
+      type: 'kiki-embed:context',
+      action: 'remove',
+      contextKey: 'ctx-a',
+    });
+    expect(removeBThenA2.attachments.map((item) => (item.kind === 'file' ? item.path : item.name))).toEqual([
+      'src/manual.ts',
+    ]);
+
+    // Upserting an embed context with a path already attached manually never claims or removes the manual attachment
+    const withManualOverlap = applyEmbedContextMessage(base, {
+      type: 'kiki-embed:context',
+      action: 'upsert',
+      contextKey: 'ctx-manual',
+      files: [{ path: 'src/manual.ts' }],
+    });
+    const afterRemoveManualCtx = applyEmbedContextMessage(withManualOverlap, {
+      type: 'kiki-embed:context',
+      action: 'remove',
+      contextKey: 'ctx-manual',
+    });
+    expect(afterRemoveManualCtx.attachments).toEqual([manualFile]);
   });
 
   it('prevents cross-session context leaks across cold-boot switches, rapid switches, and stale receiver mounts', () => {

@@ -134,7 +134,7 @@ export function NbSearchCustomHttpEditor({
 
   return (
     <div className="space-y-3 rounded-lg border border-hairline/80 bg-panel p-3" data-nb-search-custom-http-editor={instanceId}>
-      <p className="text-[12px] font-medium text-ink">{t('st.nbSearch.customHttp.title')}</p>
+      <p className="text-[12px] font-bold text-ink">{t('st.nbSearch.customHttp.title')}</p>
 
       <SettingField label={t('st.nbSearch.customHttp.authMode')} layout="row">
         <SettingsSelect<CustomHttpAuthMode>
@@ -269,7 +269,7 @@ export function NbSearchCustomHttpEditor({
 
         {options.search !== undefined ? (
           <div className="space-y-2 pl-1">
-            <p className="text-[11px] font-medium text-ink-soft">{t('st.nbSearch.customHttp.searchSection')}</p>
+            <p className="text-[11px] font-bold text-ink-soft">{t('st.nbSearch.customHttp.searchSection')}</p>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               <SettingField label={t('st.nbSearch.customHttp.method')} layout="stack">
                 <SettingsSelect<HttpMethod>
@@ -463,7 +463,7 @@ export function NbSearchCustomHttpEditor({
 
         {options.fetch !== undefined ? (
           <div className="space-y-2 pl-1">
-            <p className="text-[11px] font-medium text-ink-soft">{t('st.nbSearch.customHttp.fetchSection')}</p>
+            <p className="text-[11px] font-bold text-ink-soft">{t('st.nbSearch.customHttp.fetchSection')}</p>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               <SettingField label={t('st.nbSearch.customHttp.method')} layout="stack">
                 <SettingsSelect<HttpMethod>

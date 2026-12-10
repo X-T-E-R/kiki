@@ -270,7 +270,7 @@ export function patchSessionWorkChanged(session: Session, change: SessionWorkCha
 
 export function mergeSessionWorkChanged(
   old: SessionListData | undefined,
-  change: SessionWorkChangedPatch,
+  changes: SessionWorkChangedPatch | ReadonlyMap<string, SessionWorkChangedPatch>,
 ): SessionListData | undefined {
   if (old === undefined || old === null || !Array.isArray(old.pages)) return old;
   let pagesChanged = false;
@@ -278,6 +278,8 @@ export function mergeSessionWorkChanged(
     if (!Array.isArray(page?.items)) return page;
     let itemsChanged = false;
     const nextItems = page.items.map((session) => {
+      const change = 'sessionId' in changes ? changes : changes.get(session.id);
+      if (change === undefined) return session;
       const patched = patchSessionWorkChanged(session, change);
       if (patched !== session) itemsChanged = true;
       return patched;

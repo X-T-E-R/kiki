@@ -6,7 +6,8 @@ import { createRoot } from 'react-dom/client';
 
 import { HostProvider, browserHost } from '../host';
 import type { I18nOverrides } from '../i18n';
-import { initializeSpaceStorage } from '../lib/spaceStorage';
+import { installDocumentVisibilityMotionGuard } from '../lib/motion';
+import { initializeSpaceStorage, spaceStorage } from '../lib/spaceStorage';
 import { setWebAccessBootstrap } from '../lib/webAccess';
 import { NB_HUB_SKIN } from './nbHubSkin';
 import {
@@ -74,7 +75,7 @@ async function start(): Promise<void> {
   prepaint(theme);
   const lang = params.get('lang');
   if (lang === 'zh' || lang === 'en') {
-    try { localStorage.setItem('kiki.locale', lang); } catch { /* the default locale still works */ }
+    try { spaceStorage.forHome('main').setItem('kiki.locale', lang); } catch { /* the default locale still works */ }
   }
   // The host already authenticated this browser: connect same-origin, cookie only.
   setWebAccessBootstrap({ kind: 'signed-in' });
@@ -105,6 +106,7 @@ async function start(): Promise<void> {
     }
   };
 
+  installDocumentVisibilityMotionGuard();
   paint(theme);
   appearance.applyAppearanceAttributes({ motion: 'system', proseFont: 'sans', proseFontSize: 15, chatWidth: 'wide' });
   // The conversation first: the overview rail opens only when asked for.

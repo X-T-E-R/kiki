@@ -396,7 +396,7 @@ describe('ProvidersSection unified connections list and folds', () => {
   });
 
   it('shows a failed connection list read with Retry and falls back to Default (unknown) on the status card when default model cannot resolve', async () => {
-    listProviders.mockRejectedValueOnce(new Error('fixture connection list failed'));
+    listProviders.mockRejectedValue(new Error('fixture connection list failed'));
     getConfig.mockResolvedValue({ default_model: '', agent_executors: [] });
     listModels.mockResolvedValue({ items: [] });
     const container = await render(
@@ -406,15 +406,17 @@ describe('ProvidersSection unified connections list and folds', () => {
       </>,
     );
     expect(container.querySelector('[data-ai-status-card]')!.textContent).toContain('Default (unknown)');
-    const card = container.querySelector('#st-card-providers')!;
-    expect(card.textContent).toContain("Couldn't load the connection list: fixture connection list failed");
+    const error = await vi.waitFor(() => {
+      const notice = container.querySelector('[data-providers-read-error]');
+      expect(notice?.textContent).toContain("Couldn't load the connection list: fixture connection list failed");
+      return notice!;
+    });
 
-    listProviders.mockResolvedValueOnce({ items: [API_PROVIDER] });
-    const retry = [...card.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.textContent === 'Retry')!;
+    listProviders.mockResolvedValue({ items: [API_PROVIDER] });
+    const retry = [...error.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.textContent === 'Retry')!;
     expect(retry).toBeDefined();
     await act(async () => { retry.click(); });
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
-    expect(connectionRows(container)).toEqual(['openai-api']);
+    await vi.waitFor(() => expect(connectionRows(container)).toEqual(['openai-api']));
   });
 
   it('searches across connections at >= 8 rows and finds by model display name', async () => {

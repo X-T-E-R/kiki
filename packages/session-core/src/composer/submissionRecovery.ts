@@ -1,9 +1,16 @@
 import { messageContentSchema, type MessageContent } from '@kiki/protocol';
 import { placeTargetHomeOfScope } from './drafts';
-import { spaceStorage, type SpaceStorage } from '../storage/spaceStorage';
+import { activeSpace, spaceStorage, type SpaceStorage } from '../storage/spaceStorage';
 
 export const UNCONFIRMED_SUBMISSIONS_STORAGE_KEY = 'kiki.unconfirmedSubmissions';
 const KEY = UNCONFIRMED_SUBMISSIONS_STORAGE_KEY;
+
+/** Bind late recovery callbacks to the home that owned the session when it opened. */
+export function captureSubmissionKey(sessionId: string, scopeId?: string): string {
+  if (sessionId.startsWith('@space:')) return sessionId;
+  const home = placeTargetHomeOfScope(scopeId) ?? activeSpace()?.homeId ?? 'main';
+  return `@space:${home}/${sessionId}`;
+}
 
 function resolveSubmissionTarget(sessionId: string, scopeId?: string): {
   readonly storage: SpaceStorage;
@@ -63,13 +70,14 @@ export function subscribeUnconfirmedSubmissions(listener: () => void): () => voi
   return () => { unconfirmedListeners.delete(listener); };
 }
 
-export function isSubmissionInFlight(sessionId: string, promptId: string, agentId?: string): boolean {
-  if (agentId !== undefined) return (inFlightSubmissions.get(flightKey(sessionId, agentId, promptId)) ?? 0) > 0;
+export function isSubmissionInFlight(sessionId: string, promptId: string, agentId?: string, scopeId?: string): boolean {
+  const sessionKey = captureSubmissionKey(sessionId, scopeId);
+  if (agentId !== undefined) return (inFlightSubmissions.get(flightKey(sessionKey, agentId, promptId)) ?? 0) > 0;
   for (const [key, count] of inFlightSubmissions) {
     if (count <= 0) continue;
     try {
       const [sid, , pid] = JSON.parse(key) as [string, string, string];
-      if (sid === sessionId && pid === promptId) return true;
+      if (sid === sessionKey && pid === promptId) return true;
     } catch { /* ignore malformed keys */ }
   }
   return false;
@@ -97,7 +105,7 @@ export function preserveSubmission(
   const normalizedInput: UnconfirmedSubmission =
     sessionKey === input.sessionId ? input : { ...input, sessionId: sessionKey };
   const trackFlight = options.inFlight === true;
-  const key = flightKey(input.sessionId, input.agentId, input.promptId);
+  const key = flightKey(captureSubmissionKey(input.sessionId, options.scopeId), input.agentId, input.promptId);
   let flightReleased = !trackFlight;
   const clearFlight = (notify: boolean): void => {
     if (flightReleased) return;

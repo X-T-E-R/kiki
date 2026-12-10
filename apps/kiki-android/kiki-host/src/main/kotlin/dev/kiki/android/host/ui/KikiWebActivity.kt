@@ -180,14 +180,11 @@ class KikiWebActivity : ComponentActivity() {
         val resolvedHost = host ?: KikiHost.resolve(applicationContext).also { host = it }
         val currentMode = resolvedHost.settings.hostMode
         if (currentMode == HostMode.REMOTE_ONLY) {
-            remotePeerShell?.acceptIncomingPairIntent(intent)
+            handleRemoteIntent(remotePeerShell, intent)
             return
         }
         if (currentMode == HostMode.LOCAL_HOST) {
-            val route = intent.getStringExtra(KikiRuntimeService.EXTRA_SESSION_ROUTE)
-            if (!route.isNullOrBlank()) {
-                bridgeHandler?.pushEvent("navigate", buildJsonObject { put("route", route) })
-            }
+            deliverPendingNotificationRoute()
             lifecycleScope.launch {
                 ingestShareIntentIfPresent(intent, resolvedHost)
             }
@@ -240,6 +237,23 @@ class KikiWebActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    private fun deliverPendingNotificationRoute() {
+        if (!pageReadyForEvents) return
+        val bridge = bridgeHandler ?: return
+        val route = intent.getStringExtra(KikiRuntimeService.EXTRA_SESSION_ROUTE) ?: return
+        intent.removeExtra(KikiRuntimeService.EXTRA_SESSION_ROUTE)
+        if (route.isNotBlank()) bridge.pushEvent("navigate", buildJsonObject { put("route", route) })
+    }
+
+    private fun handleRemoteIntent(shell: RemotePeerShell?, incoming: Intent?): Boolean {
+        if (incoming?.action == Intent.ACTION_SEND || incoming?.action == Intent.ACTION_SEND_MULTIPLE) {
+            val message = if (HostStrings.isChinese(this)) "远程模式暂不支持系统分享" else "Sharing to Kiki is not supported in remote mode."
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+            return false
+        }
+        return shell?.acceptIncomingPairIntent(incoming) == true
+    }
+
     private fun activateHostMode(mode: HostMode, incomingIntent: Intent?) {
         val resolvedHost = host ?: KikiHost.resolve(applicationContext).also { host = it }
         val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
@@ -273,7 +287,7 @@ class KikiWebActivity : ComponentActivity() {
                 configureWebViewUserAgent(wv, embeddedLocalHost = false)
                 val shell = ensureRemotePeerShell(resolvedHost, wv)
                 wv.visibility = View.VISIBLE
-                val handledPair = shell.acceptIncomingPairIntent(incomingIntent)
+                val handledPair = handleRemoteIntent(shell, incomingIntent)
                 if (!handledPair && (wv.url.isNullOrBlank() || previousMode != HostMode.REMOTE_ONLY)) {
                     shell.openLauncher()
                 }
@@ -658,6 +672,7 @@ class KikiWebActivity : ComponentActivity() {
                 splashRetryBtn.visibility = View.GONE
                 view.visibility = View.VISIBLE
                 pageReadyForEvents = true
+                deliverPendingNotificationRoute()
                 pushPermissionSnapshot()
                 flushPendingShareBatches()
             }
@@ -676,6 +691,7 @@ class KikiWebActivity : ComponentActivity() {
                 splashRetryBtn.visibility = View.GONE
                 view.visibility = View.VISIBLE
                 pageReadyForEvents = true
+                deliverPendingNotificationRoute()
                 flushPendingShareBatches()
             }
 
@@ -1019,6 +1035,7 @@ class KikiWebActivity : ComponentActivity() {
                 splashRetryBtn.visibility = View.GONE
                 val pair = state.origin to state.localOwnerToken
                 if (loadedOriginAndToken != pair) {
+                    val previousOrigin = loadedOriginAndToken?.first
                     loadedOriginAndToken = pair
                     pageReadyForEvents = false
                     val wv = ensureWebViewCreated()
@@ -1026,13 +1043,12 @@ class KikiWebActivity : ComponentActivity() {
                     bridgeHandler?.bindToOrigin(state.origin)
                     installDocumentStartCredential(wv, state.origin, state.localOwnerToken)
                     val route = intent?.getStringExtra(KikiRuntimeService.EXTRA_SESSION_ROUTE)
-                    val normalizedRoute = normalizeInitialSessionRoute(route)
-                    val initialUrl = if (normalizedRoute != null) {
-                        "${state.origin}$normalizedRoute"
-                    } else {
-                        "${state.origin}/m/assistant"
+                    intent?.removeExtra(KikiRuntimeService.EXTRA_SESSION_ROUTE)
+                    val previousRoute = previousOrigin?.let { origin ->
+                        wv.url?.takeIf { it.startsWith("$origin/m/") }?.removePrefix(origin)
                     }
-                    wv.loadUrl(initialUrl)
+                    val nextRoute = normalizeInitialSessionRoute(route) ?: previousRoute ?: "/m/assistant"
+                    wv.loadUrl("${state.origin}$nextRoute")
                 }
             }
         }

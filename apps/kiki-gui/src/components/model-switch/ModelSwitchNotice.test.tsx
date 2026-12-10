@@ -15,6 +15,11 @@ import type { NoticeBlock } from '@kiki/session-core/session';
 import { I18nProvider } from '../../i18n';
 import { ModelSwitchActionsContext, ModelSwitchNotice } from './ModelSwitchNotice';
 
+import { ModelDisplayProvider } from '../timeline/ModelDisplayContext';
+
+const catalog = ['old', 'new', 'same'].map((name) => ({
+  id: `example/${name}`, remote_id: name, provider_id: 'example', display_name: `example/${name}`,
+}));
 const containers: HTMLDivElement[] = [];
 const roots: Root[] = [];
 
@@ -66,7 +71,7 @@ async function renderNotice(
     root.render(
       <I18nProvider>
         <ModelSwitchActionsContext.Provider value={actions}>
-          <ModelSwitchNotice block={notice} />
+          <ModelDisplayProvider catalog={catalog}><ModelSwitchNotice block={notice} /></ModelDisplayProvider>
         </ModelSwitchActionsContext.Provider>
       </I18nProvider>,
     );
@@ -76,7 +81,7 @@ async function renderNotice(
 
 function actionNames(container: HTMLElement): string[] {
   return Array.from(container.querySelectorAll<HTMLButtonElement>('[data-model-switch-action]'))
-    .map((button) => button.dataset['modelSwitchAction']!);
+    .map((button) => button.dataset['errorAction'] ?? button.dataset['modelSwitchAction']!);
 }
 
 describe('ModelSwitchNotice', () => {
@@ -139,7 +144,9 @@ describe('ModelSwitchNotice', () => {
     expect(container.textContent).toContain('upstream timeout');
     expect(container.querySelector('[data-notice-key]')).not.toBeNull();
     expect(actionNames(container)).toEqual(['retry', 'retry-fresh', 'keep-original']);
-    await act(async () => { container.querySelector<HTMLButtonElement>('[data-model-switch-action="retry-fresh"]')!.click(); });
+    await act(async () => { container.querySelector<HTMLButtonElement>('[data-error-action="retry-fresh"]')!.click(); });
+    expect(retryAsFresh).not.toHaveBeenCalled();
+    await act(async () => { container.querySelector<HTMLButtonElement>('[data-error-confirm-accept="retry-fresh"]')!.click(); });
     expect(retryAsFresh).toHaveBeenCalledWith('op-1');
   });
 
@@ -155,7 +162,7 @@ describe('ModelSwitchNotice', () => {
       retry: vi.fn(),
       pendingOperationId: 'op-1',
     });
-    expect(busy.querySelector<HTMLButtonElement>('[data-model-switch-action="retry"]')!.disabled).toBe(true);
+    expect(busy.querySelector<HTMLButtonElement>('[data-error-action="retry"]')!.disabled).toBe(true);
   });
 
   it('names an unchanged resume separately from effort changes and never claims a same-model switch', async () => {

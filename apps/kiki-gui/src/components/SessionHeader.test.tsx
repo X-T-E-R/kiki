@@ -859,11 +859,13 @@ describe('session header discovery tour guide and dirty guard', () => {
     anchorEl.tabIndex = 0;
     await act(async () => {
       document.body.append(anchorEl);
-      await new Promise((resolve) => setTimeout(resolve, 10));
     });
 
     // Producer must reactively pick up agent-panel without anchors prop!
-    expect(discoveryRef!.view.actions.some((a) => a.kind === 'anchor' && a.id === 'agent-panel')).toBe(true);
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(discoveryRef!.view.actions.some((a) => a.kind === 'anchor' && a.id === 'agent-panel')).toBe(true);
+    });
     await act(async () => {
       actionResult = await discoveryRef!.performAction('agent-panel');
     });
@@ -898,11 +900,13 @@ describe('session header discovery tour guide and dirty guard', () => {
     workspaceBtn.setAttribute('data-anchor', 'workspace-picker');
     await act(async () => {
       document.body.append(workspaceBtn);
-      await new Promise((resolve) => setTimeout(resolve, 10));
     });
 
     // Reactive producer must discover workspace-picker anchor on /new
-    expect(discoveryRef!.view.actions.some((a) => a.kind === 'anchor' && a.id === 'workspace-picker')).toBe(true);
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(discoveryRef!.view.actions.some((a) => a.kind === 'anchor' && a.id === 'workspace-picker')).toBe(true);
+    });
     workspaceBtn.remove();
 
     // Delta 4: Async data loading (empty -> data present) on /cron without data prop!
@@ -942,11 +946,13 @@ describe('session header discovery tour guide and dirty guard', () => {
     await act(async () => {
       document.body.append(cronCard);
       document.body.append(cronAnchor);
-      await new Promise((resolve) => setTimeout(resolve, 10));
     });
 
     // Producer must reactively update: example is replaced by real anchor action!
-    expect(discoveryRef!.view.actions.some((a) => a.kind === 'anchor' && a.id === 'cron-detail')).toBe(true);
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(discoveryRef!.view.actions.some((a) => a.kind === 'anchor' && a.id === 'cron-detail')).toBe(true);
+    });
 
     await act(async () => { root.unmount(); });
     cronCard.remove();

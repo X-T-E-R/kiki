@@ -10,7 +10,7 @@ import { act, useState } from 'react';
 import { getToasts } from '../../lib/toasts';
 import { createRoot, type Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { DirtyGuardContext, useDirtyGuardState, useDirtyReporter } from '../dirtyGuard';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -25,6 +25,7 @@ import { I18nProvider } from '../../i18n';
 import { OriginBadge } from './spaces/OriginBadge';
 import { CreateSpaceDialog } from './spaces/CreateSpaceDialog';
 import { SpacesSection } from './SpacesSection';
+import { SubscriptionsSection } from './SubscriptionsSection';
 import { ConnectionServicesSection } from './ConnectionServicesSection';
 
 const homes = {
@@ -411,7 +412,10 @@ describe('SpacesSection in the main space', () => {
   });
 
   it('opens ExportSpacePanel from SpaceRowMenu Export… on a local space', async () => {
-    await render(<SpacesSection />);
+    await render(<Routes>
+      <Route path="/settings/spaces" element={<SpacesSection />} />
+      <Route path="/settings/subscriptions" element={<SubscriptionsSection />} />
+    </Routes>);
     await click('[data-space-menu="h-acme"]');
     await click('[data-space-menu-item="export"]');
     expect(document.querySelector('[data-portable-export-panel="export"]')).not.toBeNull();
@@ -1381,7 +1385,7 @@ describe('PairSheet pre-consent, toast Switch offer, and Access incoming rows (#
     expect(fingerprintEl.querySelector('[title]')?.getAttribute('title')).toBe(tlsFingerprint);
     const pairUriField = document.querySelector('[data-copy-field="inbound-pair-uri"] code')!;
     expect(pairUriField.textContent).toBe(
-      `kiki://pair?endpoint=${encodeURIComponent('http://192.0.2.20:58627')}&code=K9F2-7X4M&fp=${tlsFingerprint}`,
+      `kiki://pair?endpoint=${encodeURIComponent('https://192.0.2.20:58627')}&code=K9F2-7X4M&fp=${tlsFingerprint}`,
     );
     const qr = document.querySelector<HTMLImageElement>('[data-inbound-qr]')!;
     expect(new URL(qr.dataset['inboundQrUri']!).searchParams.get('fp')).toBe(tlsFingerprint);
@@ -1394,9 +1398,9 @@ describe('PairSheet pre-consent, toast Switch offer, and Access incoming rows (#
     await flush();
     expect(addressButtons[1]?.getAttribute('aria-pressed')).toBe('true');
     expect(pairUriField.textContent).toBe(
-      `kiki://pair?endpoint=${encodeURIComponent('http://198.51.100.30:58627')}&code=K9F2-7X4M&fp=${tlsFingerprint}`,
+      `kiki://pair?endpoint=${encodeURIComponent('https://198.51.100.30:58627')}&code=K9F2-7X4M&fp=${tlsFingerprint}`,
     );
-    expect(new URL(qr.dataset['inboundQrUri']!).searchParams.get('endpoint')).toBe('http://198.51.100.30:58627');
+    expect(new URL(qr.dataset['inboundQrUri']!).searchParams.get('endpoint')).toBe('https://198.51.100.30:58627');
   });
 
   it('shows "Generate code" without gate warning when gate is already on, and includes or excludes tools based on allowTools', async () => {

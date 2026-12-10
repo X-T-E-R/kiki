@@ -759,6 +759,7 @@ body[data-pane-resizing='true'] [data-terminal-panel] {
 }
 
 .app-rail__resizer:hover::after,
+.app-rail__resizer:focus-visible::after,
 .app-rail__resizer[data-dragging='true']::after {
   background-color: color-mix(in srgb, var(--color-selected-ink) 45%, transparent);
 }
@@ -2111,7 +2112,8 @@ div:has(> [data-mobile-composer-dock]) [data-transcript-scroll] {
   transform: translateX(1px);
   font-family: var(--font-mono);
   color: var(--color-accent);
-  animation: kiki-caret-breath var(--kiki-motion-caret, 1100ms) var(--kiki-ease-loop, ease-in-out) infinite;
+  animation: kiki-caret-breath var(--kiki-motion-caret) var(--kiki-ease-loop) infinite;
+  animation-play-state: var(--kiki-loop-play-state, running);
   pointer-events: none;
   user-select: none;
 }
@@ -2291,7 +2293,7 @@ div:has(> [data-mobile-composer-dock]) [data-transcript-scroll] {
   background: transparent;
   border-bottom: 1.5px solid var(--kiki-md-rule-strong, color-mix(in srgb, var(--color-ink) 27%, transparent));
   color: var(--color-ink-soft);
-  font-weight: 600;
+  font-weight: var(--font-weight-bold);
   white-space: nowrap;
 }
 .kiki-md tbody tr {
@@ -2418,7 +2420,6 @@ div:has(> [data-mobile-composer-dock]) [data-transcript-scroll] {
   right: 0;
   height: 28px;
   pointer-events: none;
-  will-change: transform;
   background: linear-gradient(
     90deg,
     transparent 0%,
@@ -2427,7 +2428,7 @@ div:has(> [data-mobile-composer-dock]) [data-transcript-scroll] {
   ) no-repeat 0 0 / 300px 100%;
   animation: kiki-thinking-sweep 2.6s ease-out infinite;
 }
-:root[data-kiki-doc-hidden='true'] .thinking-row[data-streaming='true']::after,
+:root.kiki-motion-inactive .thinking-row[data-streaming='true']::after,
 :is([hidden], details:not([open]) > :not(summary)) .thinking-row[data-streaming='true']::after {
   animation-play-state: paused;
 }
@@ -2741,7 +2742,6 @@ div:has(> [data-mobile-composer-dock]) [data-transcript-scroll] {
   box-shadow: 16px 0 40px -16px rgb(var(--kiki-shadow-ink) / 0.28);
   transform: translate3d(var(--drawer-swipe-movement-x, 0px), 0, 0);
   transition: transform 260ms cubic-bezier(0.32, 0.72, 0, 1);
-  will-change: transform;
   outline: none;
 }
 .kiki-drawer-left[data-starting-style],
@@ -2807,7 +2807,6 @@ div:has(> [data-mobile-composer-dock]) [data-transcript-scroll] {
   padding-bottom: var(--kiki-safe-bottom-inset);
   transform: translate3d(0, calc(var(--drawer-snap-point-offset, 0px) + var(--drawer-swipe-movement-y, 0px)), 0);
   transition: transform 260ms cubic-bezier(0.32, 0.72, 0, 1);
-  will-change: transform;
   outline: none;
 }
 @media (max-width: 639px) {

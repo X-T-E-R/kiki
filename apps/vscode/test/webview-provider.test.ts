@@ -89,6 +89,15 @@ describe("GUI webview carrier", () => {
     expect(webview.html).toContain(`src="vscode-resource:${root.replaceAll("\\", "/")}/media/gui/assets/app.js"`);
     expect(webview.html).toContain(`href="vscode-resource:${root.replaceAll("\\", "/")}/media/gui/assets/app.css"`);
 
+    const replacement = {
+      url: "https://replacement.example.test/forwarded/9000", token: "replacement-token",
+      restOrigin: "https://replacement.example.test", socketOrigin: "wss://replacement.example.test",
+    };
+    await provider.reloadAllWebviews(replacement);
+    expect(webview.html).toContain(`connect-src vscode-webview://test ${replacement.restOrigin} ${replacement.socketOrigin}`);
+    expect(webview.html).not.toContain("remote-tunnel.example.test");
+    expect(webview.html).not.toContain(replacement.token);
+
     await receiveMessage?.({
       channel: "kiki.vscode-host.request",
       id: "connection-1",
@@ -101,8 +110,8 @@ describe("GUI webview carrier", () => {
       ok: true,
       result: {
         config: {
-          url: "https://remote-tunnel.example.test/forwarded/8123",
-          token: "secret-token",
+          url: replacement.url,
+          token: replacement.token,
         },
         persist: false,
       },

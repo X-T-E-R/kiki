@@ -13,6 +13,7 @@
  */
 
 import type { VirtualItem } from '@tanstack/react-virtual';
+import { LRUCache } from 'lru-cache';
 
 import { registerNavHistoryReset } from '../../lib/navHistory';
 import type { TimelineView } from '../message/messageViewMode';
@@ -39,7 +40,7 @@ export interface TranscriptSessionCacheEntry {
   readonly scrollAnchor: TranscriptCachedScrollAnchor;
 }
 
-const sessionCache = new Map<string, TranscriptSessionCacheEntry>();
+const sessionCache = new LRUCache<string, TranscriptSessionCacheEntry>({ max: MAX_CACHED_TRANSCRIPT_SESSIONS });
 
 registerNavHistoryReset(() => {
   sessionCache.clear();
@@ -60,29 +61,17 @@ export function transcriptSessionCacheKey(
 
 /** Read an entry and promote it to most-recently-used. */
 export function getTranscriptSessionCache(key: string): TranscriptSessionCacheEntry | undefined {
-  const entry = sessionCache.get(key);
-  if (entry === undefined) return undefined;
-  sessionCache.delete(key);
-  sessionCache.set(key, entry);
-  return entry;
+  return sessionCache.get(key);
 }
 
 /** Read an entry without changing LRU recency order. */
 export function peekTranscriptSessionCache(key: string): TranscriptSessionCacheEntry | undefined {
-  return sessionCache.get(key);
+  return sessionCache.peek(key);
 }
 
 /** Store an entry as most-recently-used, evicting the least-recently-used beyond 16. */
 export function setTranscriptSessionCache(key: string, entry: TranscriptSessionCacheEntry): void {
-  if (sessionCache.has(key)) {
-    sessionCache.delete(key);
-  }
   sessionCache.set(key, entry);
-  while (sessionCache.size > MAX_CACHED_TRANSCRIPT_SESSIONS) {
-    const oldestKey = sessionCache.keys().next().value;
-    if (oldestKey === undefined) break;
-    sessionCache.delete(oldestKey);
-  }
 }
 
 /**
@@ -102,7 +91,6 @@ export function invalidateTranscriptSessionMeasurements(
     viewportWidth: nextViewportWidth ?? existing.viewportWidth,
     transcriptResetVersion: nextResetVersion ?? existing.transcriptResetVersion,
   };
-  sessionCache.delete(key);
   sessionCache.set(key, updated);
 }
 

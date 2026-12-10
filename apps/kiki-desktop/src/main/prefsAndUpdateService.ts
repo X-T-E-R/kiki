@@ -166,9 +166,14 @@ export function resolveDesktopUpdaterConfig(input: {
 export interface AutoUpdaterDriver {
   autoDownload: boolean;
   allowPrerelease: boolean;
+  allowDowngrade: boolean;
   channel: string | null;
-  setFeedURL(options: { readonly provider: 'generic'; readonly url: string }): void;
+  setFeedURL(options:
+    | { readonly provider: 'generic'; readonly url: string; readonly useMultipleRangeRequest?: boolean }
+    | { readonly provider: 'github'; readonly owner: string; readonly repo: string }
+  ): void;
   checkForUpdates(): Promise<{
+    readonly isUpdateAvailable: boolean;
     readonly updateInfo?: {
       readonly version: string;
       readonly releaseDate?: string;
@@ -185,11 +190,15 @@ export function createElectronUpdaterAdapter(params: {
   readonly distribution: DesktopDistribution;
   readonly updaterFeedBaseUrl?: string;
   readonly getEnvFeedUrlOverride?: () => string | undefined;
+  readonly fetchFeed?: (url: string) => Promise<Response>;
   readonly allowInsecureLoopbackFeedOverride?: boolean;
 }): UpdaterFeedAdapter {
-  const applyChannelAndFeed = (channel: UpdateChannel): void => {
+  const applyChannelAndFeed = async (channel: UpdateChannel): Promise<void> => {
+    const envOverride = params.getEnvFeedUrlOverride?.()?.trim();
+    const official = params.distribution === 'github' && !envOverride;
     params.autoUpdater.allowPrerelease = channel === 'beta';
-    params.autoUpdater.channel = channel === 'beta' ? 'beta' : 'latest';
+    params.autoUpdater.channel = channel === 'beta' && !official ? 'beta' : 'latest';
+    params.autoUpdater.allowDowngrade = false;
     if (params.distribution === 'custom') {
       const customFeedUrl = resolveCustomUpdaterFeedUrl(params.updaterFeedBaseUrl, channel);
       if (customFeedUrl === null) {
@@ -198,7 +207,21 @@ export function createElectronUpdaterAdapter(params: {
       params.autoUpdater.setFeedURL({ provider: 'generic', url: customFeedUrl });
       return;
     }
-    const envOverride = params.getEnvFeedUrlOverride?.()?.trim();
+    if (official) {
+      if (channel === 'stable') {
+        params.autoUpdater.setFeedURL({ provider: 'github', owner: 'X-T-E-R', repo: 'kiki' });
+        return;
+      }
+      const response = await (params.fetchFeed ?? fetch)('https://x-t-e-r.github.io/kiki/updater/beta/latest.json');
+      if (!response.ok) throw new Error(`Cannot check beta updates: HTTP ${response.status}`);
+      const { version } = z.object({ version: z.string().min(1) }).parse(await response.json());
+      params.autoUpdater.setFeedURL({
+        provider: 'generic',
+        url: `https://github.com/X-T-E-R/kiki/releases/download/kiki-v${encodeURIComponent(version)}/`,
+        useMultipleRangeRequest: false,
+      });
+      return;
+    }
     if (envOverride !== undefined && envOverride !== '') {
       const validatedOverride = normalizeUpdaterFeedOverrideUrl(envOverride, {
         allowInsecureLoopback: params.allowInsecureLoopbackFeedOverride === true,
@@ -213,11 +236,11 @@ export function createElectronUpdaterAdapter(params: {
   return {
     async checkForUpdate(channel: UpdateChannel): Promise<DesktopUpdateOffer | null> {
       params.autoUpdater.autoDownload = false;
-      applyChannelAndFeed(channel);
+      await applyChannelAndFeed(channel);
       const result = await params.autoUpdater.checkForUpdates();
       const info = result?.updateInfo;
       const currentVersion = params.getCurrentVersion();
-      if (info === undefined || info.version === currentVersion) return null;
+      if (!result?.isUpdateAvailable || info === undefined || info.version === currentVersion) return null;
       return {
         currentVersion,
         version: info.version,
@@ -225,8 +248,7 @@ export function createElectronUpdaterAdapter(params: {
         notes: typeof info.releaseNotes === 'string' ? info.releaseNotes : undefined,
       };
     },
-    async downloadAndInstall(channel: UpdateChannel): Promise<void> {
-      applyChannelAndFeed(channel);
+    async downloadAndInstall(): Promise<void> {
       await params.autoUpdater.downloadUpdate();
       params.autoUpdater.quitAndInstall();
     },

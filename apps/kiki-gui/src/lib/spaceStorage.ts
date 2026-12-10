@@ -191,6 +191,7 @@ export const SPACE_SCOPED_STORAGE_KEYS = [
   'kiki.sidebar.workspaceGroups',
   'kiki.sidebar.topLevelThreads',
   'kiki.timelineView',
+  'kiki.sessionTriageOutbox',
   // Per-session output-layer view state (preset / view mode), keyed inside the
   // value by session id. A home's sessions are its own, so the map is too.
   'kiki.output-layer.sessions.v1',
@@ -213,9 +214,6 @@ export const GLOBAL_STORAGE_KEYS = [
   'kiki.desktopPrefs',
   'kiki.previewPanelWidth',
   'kiki.terminalPanel.v1',
-  // Device-level rail mode (standard / cockpit); not in §6.4 because it selects UI, not
-  // a space's data. Classified here so the scan stays exhaustive.
-  'kiki.railMode',
   // Device-level settings-list layout (sort / density / folded groups). It
   // selects UI over generic buckets, never a space's own ids, so it stays
   // shared across spaces (`components/settings/list/listState.ts`).
@@ -239,10 +237,7 @@ export const GLOBAL_STORAGE_KEYS = [
   // their keys inside the value are already space-qualified conversation refs.
   'kiki.conversationSeen.v2',
   'kiki.conversationTriage.v1',
-  // Resizable panel widths (`lib/panelLayoutStorage.ts`): a device layout over
-  // generic panel group ids, never a home's own ids.
-  'kiki.panels.',
-  // Sidebar persona order (`components/persona/SidebarPersonaSection.tsx`);
+  // Sidebar persona order (`components/persona/personaOrder.tsx`);
   // device-level UI ordering, stored globally like the rest of the sidebar.
   'kiki.sidebar.personaOrder',
 ] as const;
@@ -280,6 +275,7 @@ export const EXCLUDED_STORAGE_KEYS = [
   // Phone view: this tab chose the desktop workbench over the mobile shell
   // (`mobile/mobileShellRoute.ts`, session storage), a per-tab view choice.
   'kiki.mobile.preferDesktop',
+  'kiki.singleSpacePreview',
   // Phone view: the device's last bound assistant chat per space
   // (`mobile/mobileAssistantStore.ts`); its value is keyed by space inside.
   'kiki.mobile.assistant.v1',

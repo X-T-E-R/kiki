@@ -33,8 +33,8 @@ import { beginExplicitConversationOpen, useConversationSeen } from '../lib/conve
 import { useHostBackBridge, useLayerHistory } from '../lib/layerHistory';
 import { anyOverlayOpen } from '../lib/uiBusy';
 import { useLayoutPreferences, useVisualViewportHeightVar } from '../lib/layoutHooks';
-import { requestScopeNavigation } from '../lib/navScope';
-import { remoteSpaceKey, remoteSpaceScope } from '../lib/remoteConnections';
+import { placeHrefForSpaceKey } from '../lib/placeRoutes';
+import { remoteSpaceKey } from '../lib/remoteConnections';
 import { clearErrorToasts, pushToast } from '../lib/toasts';
 import {
   ALL_SPACE_SCOPE,
@@ -99,8 +99,8 @@ function ChatRouteBridge({
   readonly onOpenVoiceForChat: (onResult: (text: string) => void) => void;
 }) {
   const params = useParams<{ readonly spaceKey: string; readonly sessionId: string }>();
-  const spaceKey = decodeURIComponent(params.spaceKey ?? 'local');
-  const sessionId = decodeURIComponent(params.sessionId ?? '');
+  const spaceKey = params.spaceKey ?? 'local';
+  const sessionId = params.sessionId ?? '';
   const targetClient = resolveClient(spaceKey);
 
   if (sessionId === '') {
@@ -183,13 +183,9 @@ function entriesFromSources(sources: readonly SpaceConversationSource[]): readon
 }
 
 function DesktopSessionRouteRedirect() {
-  const params = useParams<{ readonly connectionId?: string; readonly sessionId?: string }>();
-  const sessionId = decodeURIComponent(params.sessionId ?? '');
-  if (sessionId === '') {
-    return <Navigate to={MOBILE_CHATS_PATH} replace />;
-  }
-  const spaceKey = params.connectionId ? remoteSpaceKey(decodeURIComponent(params.connectionId)) : 'local';
-  return <Navigate to={mobileChatPath(spaceKey, sessionId)} replace />;
+  const location = useLocation();
+  const path = normalizeDeepLinkRoute(location.pathname + location.search, true);
+  return <Navigate to={isMobileChatPath(path) ? path : MOBILE_CHATS_PATH} replace />;
 }
 
 export function MobileAppShell() {
@@ -466,37 +462,18 @@ export function MobileAppShell() {
     [navigate],
   );
 
-  // Carries the thread being read into the workbench; a remote space is activated first.
   const openDesktopWorkbench = useCallback(
     (spaceKey?: string, sessionId?: string) => {
       writeDesktopOverride(true);
-      const route = desktopWorkbenchPath(sessionId);
-      if (spaceKey !== undefined && spaceKey.startsWith('remote:')) {
-        void requestScopeNavigation({
-          ...remoteSpaceScope(spaceKey.slice('remote:'.length)),
-          route,
-          inPlace: true,
-        }).catch(() => { void navigate(route); });
-        return;
-      }
-      void navigate(route);
+      void navigate(desktopWorkbenchPath(sessionId, spaceKey, isMobileChatPath(location.pathname) ? location.search : ''));
     },
-    [navigate],
+    [navigate, location.pathname, location.search],
   );
 
   const openProviderSettings = useCallback(
     (spaceKey?: string) => {
       writeDesktopOverride(true);
-      const route = '/settings/providers';
-      if (spaceKey !== undefined && spaceKey.startsWith('remote:')) {
-        void requestScopeNavigation({
-          ...remoteSpaceScope(spaceKey.slice('remote:'.length)),
-          route,
-          inPlace: true,
-        }).catch(() => { void navigate(route); });
-        return;
-      }
-      void navigate(route);
+      void navigate(placeHrefForSpaceKey(!spaceKey || spaceKey === 'local' ? 'main' : spaceKey, '/settings/providers'));
     },
     [navigate],
   );
@@ -688,6 +665,7 @@ export function MobileAppShell() {
               <Route path="/s/:sessionId/*" element={<DesktopSessionRouteRedirect />} />
               <Route path="/sessions/:sessionId/*" element={<DesktopSessionRouteRedirect />} />
               <Route path="/p/:connectionId/s/:sessionId/*" element={<DesktopSessionRouteRedirect />} />
+              <Route path="/h/:homeId/s/:sessionId/*" element={<DesktopSessionRouteRedirect />} />
               <Route path="*" element={<Navigate to={MOBILE_ASSISTANT_PATH} replace />} />
             </Routes>
           </Drawer.Indent>

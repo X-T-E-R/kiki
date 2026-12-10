@@ -26,17 +26,18 @@ const EXTERNAL_OPEN_SCHEMES = new Set(["http:", "https:", "mailto:"]);
 
 export class VscodeHostBridge {
   private readonly injectedEditorContext = new Map<string, string>();
-  private readonly connection: DaemonConnection;
   private readonly defaultOwner = {};
   private readonly saves = new Map<string, { owner: object; save: StreamSave }>();
   private readonly ownerGenerations = new WeakMap<object, number>();
   private readonly closedOwners = new WeakSet<object>();
 
   constructor(
-    connection: DaemonConnection,
+    private connection: DaemonConnection,
     private settings: VscodeIntegrationSettings,
-  ) {
-    this.connection = { url: connection.url, token: connection.token };
+  ) {}
+
+  updateConnection(connection: DaemonConnection): void {
+    this.connection = connection;
   }
 
   updateSettings(settings: VscodeIntegrationSettings): void {
@@ -77,7 +78,7 @@ export class VscodeHostBridge {
   private async dispatch(request: HostRequest, owner: object): Promise<unknown> {
     switch (request.method) {
       case "connection.discover":
-        return { config: this.connection, persist: false };
+        return { config: { url: this.connection.url, token: this.connection.token }, persist: false };
       case "editor.preparePrompt":
         return this.preparePrompt(request.params);
       case "window.notify":

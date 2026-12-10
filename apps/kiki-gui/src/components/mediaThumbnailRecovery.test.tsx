@@ -119,6 +119,9 @@ describe('thumbnail recovery', () => {
   });
 
   it('retries only the file thumbnail after that image becomes ready in the viewer', async () => {
+    fixture.preview.mockImplementation(async (_session: string, fileId: string) => ({
+      bytes: Uint8Array.from([1, 2, 3]), mime: 'image/png', name: `${fileId}.png`,
+    }));
     await act(async () => {
       root.render(
         <TestShell>
@@ -137,14 +140,15 @@ describe('thumbnail recovery', () => {
       );
     });
     await flush();
+    await act(async () => { container.querySelector('img[alt="broken.png"]')!.dispatchEvent(new Event('error')); });
     const kept = container.querySelector('img[alt="kept.png"]');
     expect(kept).not.toBeNull();
-    expect(container.querySelector('[data-media-broken="read"]')?.getAttribute('title')).toBe('broken.png');
+    expect(container.querySelector('[data-media-broken="decode"][data-media-open]')?.getAttribute('title')).toBe('broken.png');
     expect(previewIds().filter((id) => id === 'broken')).toEqual(['broken']);
     expect(previewIds().filter((id) => id === 'kept')).toEqual(['kept']);
     expect(previewIds().filter((id) => id === 'foreign')).toEqual(['foreign']);
 
-    await act(async () => { container.querySelector<HTMLButtonElement>('[data-media-broken="read"]')!.click(); });
+    await act(async () => { container.querySelector<HTMLButtonElement>('[data-media-broken="decode"][data-media-open]')!.click(); });
     await flush();
     const dialog = [...document.querySelectorAll('[role="dialog"]')].find((node) => node.querySelector('[data-lightbox-viewport]') !== null);
     expect(dialog?.textContent).toContain('1 / 2');

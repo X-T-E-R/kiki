@@ -1,12 +1,17 @@
 import { Drawer } from '@base-ui/react/drawer';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { MemoryRouter, useInRouterContext } from 'react-router-dom';
+import { MemoryRouter, useInRouterContext, useLocation, useNavigate } from 'react-router-dom';
 
 import type { DeferredAppendTiming, PermissionMode, PromptSkillActivation } from '@kiki/protocol';
 import {
+  agentDraftKey,
+  appendToDraft,
   buildPromptContent,
+  readComposerState,
   readDraft,
+  subscribeDraftAppends,
+  writeComposerState,
   writeDraft,
   type ComposerAttachment,
 } from '@kiki/session-core/composer';
@@ -22,6 +27,7 @@ import {
 import { resolveCatalogModel } from '@kiki/session-core/settings';
 import type { ContentRef } from '@kiki/transcript';
 
+import type { AgentWorkspaceNavigation } from '../../components/agent-workspace/AgentWorkspace';
 import { Composer, resolveSelectedEffort } from '../../components/Composer';
 import { useComposerWorking } from '../../components/composerWorking';
 import { Markdown } from '../../components/Markdown';
@@ -29,6 +35,7 @@ import { MediaPreviewProvider } from '../../components/mediaPreview';
 import type { MediaPreviewApi } from '../../components/mediaPreviewContext';
 import { MessageViewContext } from '../../components/message/messageViewContext';
 import { PersonaAvatar, personaAvatarOf } from '../../components/persona/PersonaAvatar';
+import { useRouteTimelineLocator } from '../../components/timeline/useRouteTimelineLocator';
 import { Transcript, useStableForest, type TranscriptRowActions } from '../../components/Transcript';
 import { TranscriptDetailProvider, type TranscriptEntityKind } from '../../components/transcriptDetail';
 import { useI18n } from '../../i18n';
@@ -77,7 +84,7 @@ function buildFallbackConnectionValue(
   spaceKey: string,
   client: KikiClient,
 ): ConnectionValue {
-  if (parent !== null && parent.client === client && parent.spaceKey === spaceKey) {
+  if (parent !== null && parent.client === client) {
     return parent;
   }
   const isRemote = spaceKey.startsWith('remote:');
@@ -91,7 +98,7 @@ function buildFallbackConnectionValue(
     localSpaceKey: parent?.localSpaceKey ?? 'local',
     localScopeId: parent?.localScopeId ?? 'local',
     localServerHomeId: parent?.localServerHomeId,
-    scopeId: spaceKey,
+    scopeId: isRemote || spaceKey === 'local' ? spaceKey : `local:${spaceKey}`,
     connectionRef: remoteId ?? parent?.connectionRef,
     sshLabel: isRemote ? null : (parent?.sshLabel ?? null),
     activateSshProfile: parent?.activateSshProfile ?? noopAsync,
@@ -160,34 +167,74 @@ function MobileChatWorkspaceBody({
     [client, parentConn, spaceKey],
   );
 
-  const draftKey = `${spaceKey}::${sessionId}`;
-  const [draft, setDraft] = useState(() => readDraft(draftKey));
-  const [attachments, setAttachments] = useState<readonly ComposerAttachment[]>([]);
+  const draftKey = agentDraftKey(scopedConnection.scopeId, sessionId, MAIN_AGENT_ID);
+  const activeDraftKey = useRef(draftKey);
+  activeDraftKey.current = draftKey;
+  const [draft, setDraft] = useState(() => ({ text: readDraft(draftKey), revision: 0 }));
+  const refreshDraft = useCallback(() => {
+    const text = readDraft(draftKey);
+    setDraft((prev) => ({ text, revision: prev.revision + 1 }));
+  }, [draftKey]);
+  const [attachments, setAttachments] = useState<readonly ComposerAttachment[]>(() => readComposerState(draftKey).attachments ?? []);
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(
     () => stream.state.permissionMode ?? RECOMMENDED_PERMISSION_MODE,
   );
   const [effortOverride, setEffortOverride] = useState<string | undefined>(undefined);
   const previewRef = useRef<MediaPreviewApi | null>(null);
   const lastRestoredNonceRef = useRef<number | undefined>(undefined);
+  const location = useLocation();
+  const navigate = useNavigate();
+  const workspaceNavigation = useMemo<AgentWorkspaceNavigation>(() => {
+    const openAgentRoute = (agentId: string) => {
+      const params = new URLSearchParams(location.search);
+      params.delete('block');
+      params.delete('turn');
+      params.delete('step');
+      params.delete('q');
+      params.delete('interaction');
+      if (agentId === MAIN_AGENT_ID) params.delete('agent');
+      else params.set('agent', agentId);
+      void navigate({ pathname: location.pathname, search: params.toString() });
+    };
+    return {
+      openAgent: openAgentRoute,
+      openAgentRoute,
+      openSession: () => openAgentRoute(MAIN_AGENT_ID),
+      openProviderSettings: onOpenProviderSettings,
+    };
+  }, [location.pathname, location.search, navigate, onOpenProviderSettings]);
+  const linkedAgent = new URLSearchParams(location.search).get('agent') ?? MAIN_AGENT_ID;
+  useEffect(() => {
+    if (!stream.state.loaded) return;
+    const preview = previewRef.current;
+    if (linkedAgent !== MAIN_AGENT_ID) preview?.openAgentPanel(linkedAgent);
+    else if (preview?.activeAgentPanelId !== undefined) preview.togglePreviewPanel();
+  }, [linkedAgent, sessionId, stream.state.loaded, location.key]);
+  useRouteTimelineLocator(stream.state.loaded ? sessionId : undefined, linkedAgent);
 
   useEffect(() => {
-    setDraft(readDraft(draftKey));
-    setAttachments([]);
-  }, [draftKey]);
+    const legacyKey = `${spaceKey}::${sessionId}`;
+    const legacy = readDraft(legacyKey);
+    if (legacy !== '') {
+      appendToDraft(draftKey, legacy);
+      writeDraft(legacyKey, '');
+    }
+    const sync = () => {
+      refreshDraft();
+      setAttachments(readComposerState(draftKey).attachments ?? []);
+    };
+    sync();
+    return subscribeDraftAppends((key) => { if (key === draftKey) sync(); });
+  }, [draftKey, spaceKey, sessionId, refreshDraft]);
 
   useEffect(() => {
     if (restoreDraft === undefined || restoreDraft.nonce === lastRestoredNonceRef.current) return;
     lastRestoredNonceRef.current = restoreDraft.nonce;
-    setDraft((prev) => {
-      const next = prev.trim() === '' ? restoreDraft.text : `${prev}\n${restoreDraft.text}`;
-      writeDraft(draftKey, next);
-      return next;
-    });
+    appendToDraft(draftKey, restoreDraft.text);
   }, [draftKey, restoreDraft]);
 
   const handleDraftChange = useCallback(
     (next: string) => {
-      setDraft(next);
       writeDraft(draftKey, next);
     },
     [draftKey],
@@ -199,9 +246,17 @@ function MobileChatWorkspaceBody({
         | readonly ComposerAttachment[]
         | ((previous: readonly ComposerAttachment[]) => readonly ComposerAttachment[]),
     ) => {
-      setAttachments((prev) => (typeof next === 'function' ? next(prev) : next));
+      const chrome = readComposerState(draftKey);
+      const items = typeof next === 'function' ? next(chrome.attachments ?? []) : next;
+      writeComposerState(draftKey, {
+        ...chrome, attachments: items, annotations: chrome.annotations ?? [],
+        permissionMode: chrome.permissionMode, planMode: chrome.planMode,
+        planGate: chrome.planGate, goalObjective: chrome.goalObjective,
+        modelOverride: chrome.modelOverride, effortOverride: chrome.effortOverride,
+      });
+      if (activeDraftKey.current === draftKey) setAttachments(items);
     },
-    [],
+    [draftKey],
   );
 
   const state = stream.state;
@@ -280,6 +335,21 @@ function MobileChatWorkspaceBody({
     [messageMode, persona, sessionId],
   );
 
+  const sendComposition = useCallback(async (
+    input: Parameters<typeof stream.sendPrompt>[0],
+    sentAttachments: readonly ComposerAttachment[],
+  ) => {
+    const original = readDraft(draftKey);
+    if (!(await stream.sendPrompt(input))) return;
+    if (readDraft(draftKey) === original) {
+      writeDraft(draftKey, '');
+      if (activeDraftKey.current === draftKey) refreshDraft();
+    }
+    if (sentAttachments.length > 0) {
+      handleAttachmentsChange((items) => items.filter((item) => !sentAttachments.includes(item)));
+    }
+  }, [draftKey, handleAttachmentsChange, refreshDraft, stream]);
+
   const handleSend = useCallback(
     async (
       text: string,
@@ -295,7 +365,7 @@ function MobileChatWorkspaceBody({
       if (content === null) return;
       const textPart = content.find((part) => part.type === 'text');
       const echoText = textPart !== undefined && textPart.type === 'text' ? textPart.text : text;
-      const ok = await stream.sendPrompt({
+      await sendComposition({
         text: echoText,
         content,
         model: selectedModel,
@@ -305,22 +375,16 @@ function MobileChatWorkspaceBody({
         timing: options?.appendTiming,
         skills: options?.skills,
         ...(greeting !== undefined && state.blocks.length === 0 ? { personaGreetingReply: true } : {}),
-      });
-      if (ok) {
-        setDraft('');
-        writeDraft(draftKey, '');
-        setAttachments([]);
-      }
+      }, currentAttachments);
     },
     [
-      draftKey,
       effortOverride,
       greeting,
       permissionMode,
       planMode,
       selectedModel,
       state.blocks.length,
-      stream,
+      sendComposition,
     ],
   );
 
@@ -335,19 +399,14 @@ function MobileChatWorkspaceBody({
       if (content === null) return;
       const textPart = content.find((part) => part.type === 'text');
       const echoText = textPart !== undefined && textPart.type === 'text' ? textPart.text : text;
-      const ok = await stream.sendPrompt({
+      await sendComposition({
         text: echoText,
         content,
         skills,
         now: true,
-      });
-      if (ok) {
-        setDraft('');
-        writeDraft(draftKey, '');
-        setAttachments([]);
-      }
+      }, currentAttachments);
     },
-    [draftKey, stream],
+    [sendComposition],
   );
 
   const rowActions = useMemo<TranscriptRowActions>(
@@ -414,6 +473,7 @@ function MobileChatWorkspaceBody({
         agentForest={forest}
         controller={stream.controller}
         apiRef={previewRef}
+        workspaceNavigation={workspaceNavigation}
       >
         <TranscriptDetailProvider
           controller={stream.controller ?? undefined}
@@ -460,9 +520,7 @@ function MobileChatWorkspaceBody({
                   onRecoverInterruption={onRecoverInterruption}
                   onLoadOlder={stream.loadOlder}
                   onRetryLoad={onRetryLoad}
-                  onResolveApproval={async (approvalId, decision, scope) => {
-                    await stream.resolveApproval(approvalId, decision, scope);
-                  }}
+                  onResolveApproval={stream.resolveApproval}
                   onAnswerQuestion={async (questionId, answers) => {
                     await stream.answerQuestion(questionId, answers);
                   }}
@@ -497,7 +555,9 @@ function MobileChatWorkspaceBody({
                     busy={state.busy}
                     disabled={!state.loaded && state.loadError !== undefined}
                     disabledPlaceholder={t('mobile.chat.composerPlaceholder', { space: placeholderLabel })}
-                    value={draft}
+                    value={draft.text}
+                    valueRevision={draft.revision}
+                    readDraftValue={() => readDraft(draftKey)}
                     onChange={handleDraftChange}
                     model={selectedModel}
                     defaultModel={sessionModel}
@@ -595,9 +655,7 @@ function MobileChatWorkspaceBody({
                                 });
                               });
                           }}
-                          onResolveApproval={async (approvalId, decision) => {
-                            await stream.resolveApproval(approvalId, decision);
-                          }}
+                          onResolveApproval={stream.resolveApproval}
                         />
                       </Suspense>
                     </Drawer.Popup>

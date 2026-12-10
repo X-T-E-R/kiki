@@ -21,7 +21,7 @@ import {
   type NewSessionDraftState,
 } from './NewSessionDraft';
 import { clearPendingNewSessionCapabilities, pendingNewSessionCapabilities, setPendingOptionalChoice, setPendingPluginChoice, type PendingCapabilityScope } from './capabilities/newSessionCapabilities';
-import { readDraft, readComposerState, resetDraftMemoryForTests, resetComposerMemoryForTests, writeDraft, flushDrafts } from '@kiki/session-core/composer';
+import { qualifyPlaceDraftKey, readDraft, readComposerState, resetDraftMemoryForTests, resetComposerMemoryForTests, writeDraft, flushDrafts } from '@kiki/session-core/composer';
 import { readFirstSessionMessage } from '../lib/newSessionCreation';
 import { configureSpaceStorage } from '../lib/spaceStorage';
 import { personaDailyDraftKey, personaDailySettingsKey } from './persona/personaNavigation';
@@ -943,7 +943,8 @@ describe('useNewSessionDraft agent profile scope', () => {
   });
 
   it('hands the confirmed creation to the exact connection scope, not the local draft scope', async () => {
-    scope.id = 'space:example';
+    scope.id = 'local:example';
+    scope.spaceKey = 'example';
     client.listNamedAgentProfiles.mockResolvedValue({ items: [profile('agent')] });
     const queryClient = await renderDraft();
     let state = await settleDraft((value) => !value.agentProfileCatalogPending);
@@ -955,9 +956,11 @@ describe('useNewSessionDraft agent profile scope', () => {
     await act(async () => { await state.send('Start work', []); });
     expect(queryClient.getQueryData(['space-view-target', scope.id, 'session', 'session-new'])).toBe(true);
     expect(queryClient.getQueryData(['space-view-target', 'local', 'session', 'session-new'])).toBeUndefined();
-    expect(readDraft('session-new')).toBe('Start work');
-    expect(readComposerState('session-new').attachments).toEqual([]);
-    expect(navigate).toHaveBeenCalledWith('/s/session-new', expect.objectContaining({
+    const sessionKey = qualifyPlaceDraftKey(scope.id, 'session-new');
+    expect(readDraft(sessionKey)).toBe('Start work');
+    expect(readDraft('session-new')).toBe('');
+    expect(readComposerState(sessionKey).attachments).toEqual([]);
+    expect(navigate).toHaveBeenCalledWith('/h/example/s/session-new', expect.objectContaining({
       state: expect.objectContaining({ createdSession: { id: 'session-new', scopeId: scope.id }, initialPrompt: 'Start work' }),
     }), expect.any(Function));
   });

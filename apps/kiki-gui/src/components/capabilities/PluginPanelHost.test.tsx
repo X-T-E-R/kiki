@@ -15,6 +15,9 @@ const connection = vi.hoisted(() => ({
     baseUrl: 'https://server.example.test/root/',
     getPluginPanelDocument,
     openPluginPanelStream,
+    getPlugin: vi.fn(),
+    installPluginPrerequisite: vi.fn(),
+    callPluginPanelBridge: vi.fn(),
   },
 }));
 
@@ -338,6 +341,35 @@ describe('PluginPanelHost streams', () => {
     expect(isPluginPanelStreamName('1camera')).toBe(false);
     expect(isPluginPanelStreamName('camera/1')).toBe(false);
     expect(isPluginPanelStreamName('a'.repeat(65))).toBe(false);
+  });
+
+  it('only installs a declared executable after confirmation outside the panel', async () => {
+    connection.client.getPlugin.mockResolvedValue({ prerequisites: { items: { items: [{ id: 'preview', kind: 'executable', version: '1.2' }] } } });
+    connection.client.installPluginPrerequisite.mockResolvedValue({ ok: true });
+    const frame = await renderPanel({ html: '<p>panel</p>' });
+    const ask = (id: number) => act(async () => {
+      request(frame, { channel: 'kiki.panel.v1', kind: 'request', id, method: 'plugin.installPrerequisite', prerequisiteId: 'preview', consent: true });
+    });
+    await ask(1);
+    expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain('plugin-id');
+    await act(async () => { document.querySelector<HTMLButtonElement>('[role="alertdialog"] button:not([data-confirm-action])')!.click(); });
+    expect(connection.client.installPluginPrerequisite).not.toHaveBeenCalled();
+    await ask(2);
+    await act(async () => { document.querySelector<HTMLButtonElement>('[data-confirm-action="confirm"]')!.click(); });
+    expect(connection.client.installPluginPrerequisite.mock.calls).toEqual([['plugin-id', 'preview']]);
+  });
+
+  it('drops a regular response when the requesting document reloads', async () => {
+    const pending = Promise.withResolvers<{ result: string }>();
+    connection.client.callPluginPanelBridge.mockReturnValueOnce(pending.promise);
+    const frame = await renderPanel({ html: '<p>panel</p>' }, { sessionId: 'session-a' });
+    const post = vi.spyOn(frame.contentWindow!, 'postMessage');
+    await act(async () => {
+      request(frame, { channel: 'kiki.panel.v1', kind: 'request', id: 4, method: 'session.summary' });
+      frame.dispatchEvent(new Event('load'));
+      pending.resolve({ result: 'previous summary' });
+    });
+    expect(post).not.toHaveBeenCalledWith(expect.objectContaining({ id: 4 }), '*');
   });
 
   it('opens with pinned ids and context, and transfers port2 in the success response', async () => {

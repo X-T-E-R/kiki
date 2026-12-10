@@ -1,6 +1,6 @@
 # Kiki Desktop Agent Guide (`apps/kiki-desktop`)
 
-Electron 44 desktop shell (`@kiki/desktop`, `0.7.0`) supervising a detached uncaged bundled Node 24 (`24.22.1`, ABI `137`, pointer-compression disabled) `kiki-server` daemon (`resources/runtime/node/node.exe` on Windows, `resources/runtime/node/bin/node` on macOS/Linux) and exposing `window.__KIKI_ELECTRON__` (`src/preload/index.ts`) to the shared React UI (`apps/kiki-gui`).
+Electron 44 desktop shell (`@kiki/desktop`) supervising a detached uncaged bundled Node 24 (`24.22.1`, ABI `137`, pointer-compression disabled) `kiki-server` daemon (`resources/runtime/node/node.exe` on Windows, `resources/runtime/node/bin/node` on macOS/Linux) and exposing `window.__KIKI_ELECTRON__` (`src/preload/index.ts`) to the shared React UI (`apps/kiki-gui`).
 
 ## Hard Invariants & Platform Pitfalls
 

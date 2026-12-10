@@ -5,8 +5,10 @@ import { basename, dirname, resolve } from 'node:path';
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
+import semver from 'semver';
+
 const REPOSITORY = 'X-T-E-R/kiki';
-const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
 
 function parseArgs(argv) {
   const values = new Map();
@@ -27,8 +29,12 @@ function required(values, name) {
   return value;
 }
 
+export function parseReleaseVersion(version) {
+  return /^\d/.test(version) && version === version.trim() ? semver.parse(version) : null;
+}
+
 export function assertReleaseVersion(version, tag = `kiki-v${version}`) {
-  if (!SEMVER.test(version)) throw new Error(`Invalid semantic version: ${version}`);
+  if (parseReleaseVersion(version) === null) throw new Error(`Invalid semantic version: ${version}`);
   if (tag !== `kiki-v${version}`) {
     throw new Error(`Release tag must be kiki-v<semver>; expected kiki-v${version}, received ${tag}`);
   }

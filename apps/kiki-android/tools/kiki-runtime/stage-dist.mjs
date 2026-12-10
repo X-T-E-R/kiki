@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { parseArgs as parseNodeArgs } from 'node:util';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -12,30 +13,20 @@ const DEFAULT_DIST_TAR = path.resolve(REPO_ROOT, '..', 'kimi-code', 'dist-androi
 const DEFAULT_ASSETS_OUT = path.join(REPO_ROOT, 'kiki-runtime', 'build', 'generated', 'assets', 'kiki');
 
 function parseArgs(argv) {
-  let tarPath = process.env.KIKI_DIST_TAR?.trim() ? path.resolve(process.env.KIKI_DIST_TAR) : '';
-  let tarPathProvided = Boolean(tarPath);
-  let outDir = DEFAULT_ASSETS_OUT;
-  let forceFallback = false;
-  let requireReal = process.env.KIKI_REQUIRE_REAL_DIST === '1' || process.env.KIKI_REQUIRE_REAL_DIST === 'true';
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === '--tar' && argv[i + 1]) {
-      tarPath = path.resolve(argv[++i]);
-      tarPathProvided = true;
-    } else if (arg.startsWith('--tar=')) {
-      tarPath = path.resolve(arg.slice(6));
-      tarPathProvided = true;
-    } else if (arg === '--out' && argv[i + 1]) {
-      outDir = path.resolve(argv[++i]);
-    } else if (arg.startsWith('--out=')) {
-      outDir = path.resolve(arg.slice(6));
-    } else if (arg === '--fallback') {
-      forceFallback = true;
-    } else if (arg === '--require-real') {
-      requireReal = true;
-    }
-  }
-  return { tarPath, tarPathProvided, outDir, forceFallback, requireReal };
+  const { tokens } = parseNodeArgs({ args: argv, strict: false, tokens: true, options: {
+    tar: { type: 'string' }, out: { type: 'string' }, fallback: { type: 'boolean' }, 'require-real': { type: 'boolean' },
+  } });
+  const values = Object.fromEntries(tokens
+    .filter((token) => token.kind === 'option' && (token.value || token.inlineValue))
+    .map((token) => [token.name, token.value]));
+  const tar = values.tar ?? (process.env.KIKI_DIST_TAR?.trim() ? process.env.KIKI_DIST_TAR : undefined);
+  return {
+    tarPath: tar === undefined ? '' : path.resolve(tar),
+    tarPathProvided: tar !== undefined,
+    outDir: path.resolve(values.out ?? DEFAULT_ASSETS_OUT),
+    forceFallback: tokens.some((t) => t.rawName === '--fallback' && !t.inlineValue),
+    requireReal: tokens.some((t) => t.rawName === '--require-real' && !t.inlineValue) || ['1', 'true'].includes(process.env.KIKI_REQUIRE_REAL_DIST),
+  };
 }
 
 function sha256File(filePath) {

@@ -1059,11 +1059,16 @@ export const Markdown = memo(function Markdown({
   }, [markSignature, plain, pathological, useStreamingPipeline, explicitStreaming, remountNonce, annotationSyncTrigger, selectionCommitTrigger, effectiveMode, documentDirectory, documentPath, plugins, runtime]);
 
   // Streamdown's memo omits components, and its MarkdownParagraph/Li/Heading
-  // wrappers memoize solely on AST node position (ignoring children). Static
-  // documents key on `plugins.math` so inline `$...$` renders `.katex` right
-  // away; streaming documents scope that key per math-bearing block instead so
-  // unrelated frozen prefix blocks never unmount when math loads.
-  const staticRenderKey = `${remountNonce}:${plugins.math === undefined ? '0' : 'm'}:${documentDirectory ?? ''}:${documentPath ?? ''}:${nonInteractiveLinks ? 'ni' : ''}:${variant === 'inline' ? 'in' : ''}`;
+  // wrappers memoize solely on AST node (line, column) bounds (ignoring offsets
+  // and children). Static documents key on `plugins.math` so inline `$...$`
+  // renders `.katex` right away and on `staticTextVersion` so in-place edits
+  // or middle-part hydration that preserve start/end line+column bounds never
+  // freeze stale preview text; streaming documents scope math keys per block.
+  const staticTextVersion = useMemo(
+    () => (plain || pathological || useStreamingPipeline ? '' : sourceTextVersion(normalizedStaticText)),
+    [plain, pathological, useStreamingPipeline, normalizedStaticText],
+  );
+  const staticRenderKey = `${remountNonce}:${staticTextVersion}:${plugins.math === undefined ? '0' : 'm'}:${documentDirectory ?? ''}:${documentPath ?? ''}:${nonInteractiveLinks ? 'ni' : ''}:${variant === 'inline' ? 'in' : ''}`;
   const streamingRenderKey = `${remountNonce}:${documentDirectory ?? ''}:${documentPath ?? ''}:${nonInteractiveLinks ? 'ni' : ''}:${effectivePreserveLineBreaks ? 'br' : ''}:${enableUserTokens ? 'ut' : ''}`;
   const renderers = useMemo<Components>(() => {
     const next: Components = {

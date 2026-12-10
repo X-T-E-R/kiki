@@ -130,7 +130,7 @@ describe('SubagentEndedRow trailing actions', () => {
     // ActivityRow itself keeps 26px on desktop and grows to at least 40px on touch.
     const shell = container.querySelector('[data-activity-toggle]')!;
     expect(shell.className).toContain('min-h-[26px]');
-    expect(shell.className).toContain('pointer-coarse:min-h-10');
+    expect(shell.className).toContain('pointer-coarse:min-h-11');
   });
 
   it('keeps both click targets wired to their entries', async () => {
@@ -348,7 +348,7 @@ describe('SubagentGroupRow settled status counting', () => {
       { agentId: 'dsh_microkernel_eval_opus', parentAgentId: 'main', status: 'idle', error: 'AGY terminal status ERROR' },
       { agentId: 'timeline_expand_summary_clean', parentAgentId: 'main', status: 'completed' },
       { agentId: 'hooks_v2_rich_context', parentAgentId: 'main', status: 'lost' },
-      { agentId: 'blocked_prompt_f1_reviewer', parentAgentId: 'main', status: 'idle' },
+      { agentId: 'blocked_prompt_f1_reviewer', parentAgentId: 'main', status: 'idle', endedAt: '2026-10-27T01:02:00Z' },
     ]);
     await act(async () => {
       root!.render(

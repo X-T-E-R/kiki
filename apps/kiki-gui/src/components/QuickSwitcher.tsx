@@ -21,6 +21,7 @@ import {
   splitByRanges,
   SWITCHER_RECENT_LIMIT,
   SWITCHER_TITLE_MATCH_LIMIT,
+  sanitizeDisplayTitle,
   switcherSessionLabel,
   type MatchRange,
   type SwitcherItem,
@@ -45,7 +46,6 @@ import { useSessionSearch } from '../lib/sessionSearch';
 import { Dialog } from './Dialog';
 import { useGuardedNavigate } from './dirtyGuard';
 import { Icon } from './icons';
-import { sanitizeDisplayTitle } from '../lib/threadTitles';
 import { ThreadTitle } from './ThreadTitle';
 
 const ADVISOR_ACTION = 'memory-advisor-toggle';
@@ -520,7 +520,7 @@ export function QuickSwitcher({
           ) : item.kind === 'session' ? (
             <>
               <span className="truncate text-[13px] leading-5 font-normal text-ink">
-                <ThreadTitle text={sanitizeDisplayTitle(item.title) ?? untitled} />
+                <ThreadTitle text={item.title} />
               </span>
               <span className="flex items-center gap-1.5 text-[12px] text-ink-faint">
                 <span className="truncate">{item.cwd}</span>

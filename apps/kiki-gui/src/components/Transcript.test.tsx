@@ -1488,7 +1488,10 @@ describe('media part deduplication', () => {
         media: [{ kind: 'video', url: 'https://example.test/clip.mp4' }],
       }),
     ]);
-    expect(container.querySelector('video')).not.toBeNull();
+    const play = container.querySelector<HTMLButtonElement>('[data-inline-video-url="https://example.test/clip.mp4"]');
+    expect(play).not.toBeNull();
+    await act(async () => { play!.click(); });
+    expect(container.querySelector('video')?.src).toBe('https://example.test/clip.mp4');
   });
 
   it('resolves a defined reference-style image once and keeps one attachment when a reference-style image remains literal', async () => {
@@ -2699,9 +2702,9 @@ describe('live and event chrome', () => {
       });
       expect(opened).toEqual(['agent-244']);
       expect(row.querySelector('[data-actions-open]')).toBeNull();
-      await act(async () => { click(row.querySelector('[data-activity-toggle]')!); });
-      expect(row.querySelector('[data-actions-open]')).toBeNull();
-      await act(async () => { click(row.querySelector('[data-source-block-id="user-agent-open-tap"]')!); });
+      const body = row.querySelector('[data-source-block-id="user-agent-open-tap"]')!;
+      expect(body.textContent).toBe('start the slice');
+      await act(async () => { click(body); });
       expect(row.querySelector('[data-actions-open]')).not.toBeNull();
       expect(opened).toEqual(['agent-244']);
     } finally {
@@ -2832,10 +2835,9 @@ describe('live and event chrome', () => {
       ],
       { disabled: false, onEditMessage: () => undefined, onRegenerate: () => undefined, onFork: () => undefined },
     );
-    expect(container.querySelector('[data-activity-detail]')?.textContent).toBe(body);
     const row = container.querySelector('[data-block-id="user-thread-edit-1"]')!;
-    await act(async () => { click(row.querySelector('[data-activity-toggle]')!); });
-    expect(container.querySelector('[data-source-block-id="user-thread-edit-1"]')?.textContent).toBe(body);
+    expect(row.querySelector('[data-source-block-id="user-thread-edit-1"]')?.textContent).toBe(body);
+    expect(row.textContent).not.toContain('<thread_refs>');
     await act(async () => {
       flushSync(() => {
         click(row.querySelector('[data-row-action="edit"]')!);
@@ -3120,7 +3122,9 @@ describe('live and event chrome', () => {
         createdAt: '2026-01-01T00:00:00.000Z',
       },
     ]);
-    const row = container.querySelector('[data-activity-row]');
+    const fold = container.querySelector('[data-history-fold] [data-activity-toggle]');
+    if (fold !== null) await act(async () => { click(fold); });
+    const row = container.querySelector('[data-block-id="reminder-1"]');
     expect(row?.textContent).toContain('System reminder');
     expect(row?.textContent).toContain('EnterPlanMode');
     expect(row?.textContent).not.toContain('<tools_added>');
@@ -3145,6 +3149,8 @@ describe('live and event chrome', () => {
         category: { kind: 'progress', triggers: [] },
       },
     ]);
+    const fold = container.querySelector('[data-history-fold] [data-activity-toggle]');
+    if (fold !== null) await act(async () => { click(fold); });
     const renew = container.querySelector<HTMLElement>('[data-reminder-kind="renew"]')!;
     expect(renew.textContent).toContain('Reminder · context renewal ahead');
     expect(renew.textContent).not.toContain('System reminder');
@@ -3705,7 +3711,7 @@ describe('message row actions', () => {
     const link = container.querySelector<HTMLButtonElement>('[data-block-id="assistant-m2-0"] [data-row-action="link"]')!;
     await act(async () => { click(link); });
     expect(writeText).toHaveBeenCalledWith('/s/session_test?block=assistant-m2-0');
-    expect(messageLinkHref('session_x', 'agent/1', 'user-m1')).toBe('/s/session_x/agent/agent%2F1?block=user-m1');
+    expect(messageLinkHref('session_x', 'agent/1', 'user-m1', 'remote:lab')).toBe('/p/lab/s/session_x/agent/agent%2F1?block=user-m1');
   });
 
   it('renders TimelineOffshootRail inline under diverged blocks and exposes onBranchHead on the latest reply only', async () => {
@@ -4474,6 +4480,7 @@ describe('user message body sizing', () => {
     Object.defineProperty(content, 'clientHeight', { value: 100, configurable: true });
     await act(async () => {
       resizeElement(content, 100);
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     });
 
     expect(content.className).toContain('max-h-60');
@@ -4813,7 +4820,6 @@ async function openBoundedController(
     {} as import('@kiki/session-core/transport').SessionTransport,
     view,
     sessionId,
-    { scheduler: { schedule: (callback) => { callback(); return 0; }, cancel() {} } },
   );
   await controller.open();
   controller.handleTranscript({
@@ -4825,6 +4831,7 @@ async function openBoundedController(
     coverage: { kind: 'full', hasMoreOlder: false },
     snapshot,
   });
+  controller.flushFrames();
   return controller;
 }
 
@@ -5732,12 +5739,13 @@ describe('virtualized transcript scrolling', () => {
           expect(hydrateController.contentRefsFor('main', { kind: 'prompt', id: canonicalHydratePrompt.promptId })).toEqual([]),
         );
       });
-      const hydrateRow = r3Hydrate.container.querySelector('[data-block-id="user-um-multipart-hydrate"]')!;
-      const hydrateText = hydrateRow.textContent ?? '';
-      expect(hydrateText).toContain('SHORT_PREFIX_HYDRATE');
-      expect(hydrateText).toContain(middleProtectedWindow);
-      expect(hydrateText).toContain('SHORT_SUFFIX_HYDRATE');
-      expect(hydrateText).not.toContain('<context_hidden_block>');
+      await vi.waitFor(() => {
+        const hydrateText = r3Hydrate.container.querySelector('[data-block-id="user-um-multipart-hydrate"]')?.textContent;
+        expect(hydrateText).toContain('SHORT_PREFIX_HYDRATE');
+        expect(hydrateText).toContain(middleProtectedWindow);
+        expect(hydrateText).toContain('SHORT_SUFFIX_HYDRATE');
+        expect(hydrateText).not.toContain('<context_hidden_block>');
+      });
     } finally {
       hydrateController.close();
     }
@@ -6938,7 +6946,8 @@ describe('virtualized transcript scrolling', () => {
     const before = currentVirtualAnchor(container);
     const mounted = [...container.querySelectorAll<HTMLElement>('[data-transcript-virtual-item]')];
     mounted.forEach((item, index) => {
-      elementHeights.set(item, index % 2 === 0 ? 40 : 280);
+      const isAnchor = item.querySelector(`[data-block-id="${before.blockId}"]`) !== null;
+      elementHeights.set(item, isAnchor || index % 2 === 1 ? 280 : 40);
     });
 
     let nextFrame = 1;
@@ -7177,9 +7186,8 @@ describe('a live process row the reader expanded', () => {
     // Following the end, as the live turn leaves it.
     await setTranscriptScroll(scroll, scroll.scrollHeight - scroll.clientHeight);
     await settleVirtualizer();
-    const clickedAt = scroll.scrollTop;
     const item = toggle()!.closest<HTMLElement>('[data-transcript-virtual-item]')!;
-    const start = virtualItemStart(item);
+    const clickedInset = virtualItemStart(item) - scroll.scrollTop;
     await act(async () => { click(toggle()!); });
     await settleVirtualizer();
     const opened = toggle()!;
@@ -7190,8 +7198,7 @@ describe('a live process row the reader expanded', () => {
     // out of view — unlike an append, which keeps the end pinned.
     await act(async () => { resizeElement(item, 900); await new Promise((resolve) => setTimeout(resolve, 35)); });
     await settleVirtualizer();
-    expect(scroll.scrollTop).toBe(clickedAt);
-    expect(virtualItemStart(item)).toBe(start);
+    expect(virtualItemStart(item) - scroll.scrollTop).toBeCloseTo(clickedInset, 0);
     expect(toggle()).toBe(opened);
     expect(toggle()!.getAttribute('aria-expanded')).toBe('true');
     expect(container.querySelector('[data-block-id="thought-b"]')!.closest('[data-history-fold]')).toBeNull();
@@ -7199,7 +7206,7 @@ describe('a live process row the reader expanded', () => {
     // The turn keeps producing rows after it; none of them may drag the reader.
     await renderSettled(root, virtualTranscript(transcriptState(liveTurn([liveToolRow('tool-b', 't9')]))));
     await settleVirtualizer();
-    expect(scroll.scrollTop).toBe(clickedAt);
+    expect(virtualItemStart(item) - scroll.scrollTop).toBeCloseTo(clickedInset, 0);
     expect(toggle()).toBe(opened);
     expect(toggle()!.getAttribute('aria-expanded')).toBe('true');
     expect(container.querySelector('[data-block-id="thought-b"]')!.closest('[data-history-fold]')).toBeNull();
@@ -7694,13 +7701,15 @@ describe('subagent timeline dual form (G-4)', () => {
     const details = container.querySelector('[data-invocation-tool="call-agent-1"]')!;
     expect(details.textContent).toContain('"background": false');
     expect(details.textContent).toContain('task_id: task-example');
-    expect(details.querySelectorAll('[data-binding-advisories] pre')).toHaveLength(2);
+    const advisories = details.querySelector('[data-binding-advisories]')!;
+    await act(async () => { click(advisories.querySelector('button')!); });
+    expect(advisories.querySelectorAll('div:not(.sr-only) > pre')).toHaveLength(2);
     expect(details.textContent).toContain('"futureField": 42');
     expect(details.querySelector('[data-invocation-output]')?.textContent).toBe(output);
     // The prompt is the input this invocation exists to show, so one expand
-    // puts it on screen verbatim; the advisory list is a separate child object
+    // puts the rendered prose on screen; the advisory list is a separate child object
     // and keeps its own grouping.
-    expect(details.querySelector('[data-invocation-text="prompt"] pre')?.textContent).toBe(prompt);
+    expect(details.querySelector('[data-invocation-text="prompt"] p')?.textContent).toBe('Complete prompt\nwith trailing whitespace');
     expect(details.querySelector('details')).toBeNull();
     expect(details.querySelector('[data-binding-advisories] summary')).toBeNull();
     expect(opened).toEqual([]);
@@ -7725,7 +7734,7 @@ describe('subagent timeline dual form (G-4)', () => {
     expect(body.querySelector('details')).toBeNull();
     expect(body.querySelector('summary')).toBeNull();
     const wells = [...body.querySelectorAll('pre')].map((well) => well.textContent);
-    expect(wells).toContain(message);
+    expect(body.querySelector('[data-invocation-text="message"] p')?.textContent).toBe(message);
     // The other arguments stay readable in the same body, not behind a toggle.
     expect(wells.join('\n')).toContain('"target": "agent-1"');
     // One press, whole body: nothing about the text is left to a second click.
@@ -7735,7 +7744,7 @@ describe('subagent timeline dual form (G-4)', () => {
     await act(async () => { click(container.querySelector('[data-invocation-toggle="send"]')!); });
     expect(container.querySelector('[data-invocation-tool]')).toBeNull();
     await act(async () => { click(container.querySelector('[data-invocation-toggle="send"]')!); });
-    expect([...container.querySelectorAll('[data-invocation-tool="send"] pre')].map((well) => well.textContent)).toContain(message);
+    expect(container.querySelector('[data-invocation-tool="send"] [data-invocation-text="message"] p')?.textContent).toBe(message);
   });
 
   it('labels the input body and keeps each field copyable in one expand', async () => {
@@ -7750,11 +7759,18 @@ describe('subagent timeline dual form (G-4)', () => {
     // The body names the field it is: two text fields in one invocation would
     // otherwise be two anonymous wells.
     const field = body.querySelector('[data-invocation-text="prompt"]')!;
-    expect(field.querySelector('pre')?.textContent).toBe(prompt);
-    // Verbatim copy stays available for both the body and the named field.
-    const fieldCopy = field.querySelector('[data-copy-state]');
-    expect(fieldCopy?.getAttribute('aria-label')).toBe('Copy Prompt');
-    expect(body.querySelector('[data-copy-state]')?.getAttribute('aria-label')).toBe('Copy Input');
+    expect(field.querySelector('p')?.textContent).toBe('Complete prompt\nwith trailing whitespace');
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    try {
+      await act(async () => { click(field.querySelector('button[aria-label="Copy Prompt"]')!); });
+      await act(async () => { click(body.querySelector('button[aria-label="Copy Input"]')!); });
+      expect(writeText.mock.calls.map(([value]) => value)).toEqual([prompt, JSON.stringify(call.args, null, 2)]);
+    } finally {
+      if (descriptor !== undefined) Object.defineProperty(navigator, 'clipboard', descriptor);
+      else Reflect.deleteProperty(navigator, 'clipboard');
+    }
   });
 
   it('matches AgentSend and resume by invocation anchor, not child identity', async () => {
@@ -8393,21 +8409,22 @@ describe('a dispatch card lays out only the descendants it provably created', ()
         },
       ],
     );
-    const container = await renderWithAgents(
-      [
-        lifecycleSubagentBlock('agent-live', {
-          status: 'failed',
-          error: 'stale quota error',
-          model: 'old-route/k3',
-          thinkingEffort: 'low',
-        }),
-      ],
-      [],
+    const container = await renderTranscript([
+      lifecycleSubagentBlock('agent-live', {
+        status: 'failed',
+        error: 'stale quota error',
+        model: 'old-route/k3',
+        thinkingEffort: 'low',
+      }),
+    ], undefined, undefined, {
       forest,
-    );
+      modelCatalog: [{ id: 'new-route/k3-256k', remote_id: 'k3-256k', provider_id: 'new-route', display_name: 'K3 Extended' }],
+    });
     const card = container.querySelector('[data-subagent-id="agent-live"]');
     expect(card?.getAttribute('data-card-form')).toBe('full');
-    expect(card?.textContent).toContain('new-route/k3-256k');
+    expect(card?.querySelector('[data-subagent-model]')?.textContent).toBe('K3 Extended');
+    await act(async () => { click(card!.querySelector('[data-subagent-model-toggle]')!); });
+    expect(card?.querySelector('[data-subagent-model-raw]')?.textContent).toBe('new-route/k3-256k');
     expect(card?.textContent).not.toContain('old-route/k3');
     expect(card?.textContent).not.toContain('stale quota error');
     expect(card?.textContent).toContain('high');
@@ -10209,18 +10226,42 @@ describe('settled history folds and the unified locate entry', () => {
   it('continues a turn locate across a preparing slice without failing the jump', async () => {
     resetTimelineLocatorsForTests();
     const { TranscriptDetailProvider } = await import('./transcriptDetail');
-    const { controller } = await openLiveTranscript();
+    const { controller, flush } = await openLiveTranscript();
     const { root, container } = makeRoot();
-    let state = transcriptState(turnBlocks(3, 'latest'), { sessionId: 'session_preparing_locate', hasMoreHistory: true });
+    const latest: AgentTranscriptSnapshot = {
+      ...userTurnSnapshot(),
+      items: [1, 2, 3].map((ordinal) => {
+        const turnId = `t${ordinal}`;
+        const sample = userTurnSnapshot({
+          promptId: `p-latest-${ordinal}`,
+          userMessageId: `m-latest-${ordinal}`,
+        }).items[0]!;
+        if (sample.kind !== 'turn') return sample;
+        return {
+          ...sample,
+          turnId,
+          ordinal,
+          steps: sample.steps.map((step, sIdx) => ({
+            ...step,
+            stepId: `${turnId}.${sIdx + 1}`,
+            turnId,
+            frames: step.frames.map((frame, fIdx) => ({ ...frame, frameId: `${turnId}-f${fIdx}` })),
+          })),
+        };
+      }),
+    };
+    controller.handleTranscript(resetEvent(agentId, latest, 1, true));
+    flush();
     const render = () => renderSettled(root, (
-      <TranscriptDetailProvider controller={controller} load={async () => false} loads={{}} sessionId="session_preparing_locate" agentId={agentId}>
-        {virtualTranscript(state, async () => false, agentId)}
+      <TranscriptDetailProvider controller={controller} load={async () => false} loads={{}} sessionId="session_test" agentId={agentId}>
+        {virtualTranscript(controller.getAgentState(agentId), async () => false, agentId)}
       </TranscriptDetailProvider>
     ));
     const locateTurn = vi.spyOn(controller, 'locateTurn')
       .mockResolvedValueOnce({ kind: 'preparing', changed: false })
       .mockImplementationOnce(async () => {
-        state = { ...state, blocks: [...turnBlocks(1, 'target'), ...state.blocks], hasMoreHistory: false };
+        controller.handleTranscript(resetEvent(agentId, { ...latest, items: [...olderTurnSnapshot().items, ...latest.items] }, 2));
+        flush();
         await render();
         return { kind: 'advanced', changed: true };
       });
@@ -10229,7 +10270,7 @@ describe('settled history folds and the unified locate entry', () => {
       await settleVirtualizer();
       let outcome: Awaited<ReturnType<typeof locateInTimeline>> | undefined;
       await act(async () => {
-        void locateInTimeline({ kind: 'turn', turnId: 't1' }, { sessionId: 'session_preparing_locate', agentId, notify: false }).then((value) => { outcome = value; });
+        void locateInTimeline({ kind: 'turn', turnId: 't0' }, { sessionId: 'session_test', agentId, notify: false }).then((value) => { outcome = value; });
         await new Promise((resolve) => setTimeout(resolve, 0));
       });
       for (let frame = 0; frame < 150 && outcome === undefined; frame += 1) {
@@ -10237,8 +10278,8 @@ describe('settled history folds and the unified locate entry', () => {
       }
       expect(outcome).toEqual({ status: 'found' });
       expect(locateTurn).toHaveBeenCalledTimes(2);
-      expect(locateTurn).toHaveBeenLastCalledWith(agentId, 't1', expect.any(AbortSignal));
-      expect(container.querySelector('[data-turn-id="t1"]')).not.toBeNull();
+      expect(locateTurn).toHaveBeenLastCalledWith(agentId, 't0', expect.any(AbortSignal));
+      expect(container.querySelector('[data-turn-id="t0"]')).not.toBeNull();
     } finally {
       locateTurn.mockRestore();
       await act(async () => { root.render(null); });
@@ -11135,15 +11176,18 @@ describe('folding the live turn and what the agent looked at (FOLDING.md)', () =
       await renderSettled(root, virtualTranscript(transcriptState(blocks, { busy })));
       const run = container.querySelector('[data-media-run]');
       expect(run?.textContent).toContain('2 images');
-      expect(run?.querySelectorAll('[data-media-thumb]')).toHaveLength(2);
-      expect(run?.querySelector('[data-outcome="failed"]')).not.toBeNull();
+      // The handles have no backing session here: a live row keeps both slots;
+      // the history strip reports the missing originals without empty thumbnails.
+      expect(run?.querySelectorAll('[data-media-thumb]')).toHaveLength(busy ? 2 : 0);
+      if (!busy) expect(run?.textContent).toContain('Original file unavailable');
+      expect(run?.querySelector('[aria-label="failed"]')).not.toBeNull();
     }
   });
 
   it('keeps one thumbnail per canonical result part as the turn settles, including failed calls', async () => {
     const { root, container } = makeRoot();
-    const first = 'data:image/png;base64,iVBORw0KGgo=';
-    const second = 'data:image/png;base64,iVBORw0KGgp=';
+    const first = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jE1cAAAAASUVORK5CYII=';
+    const second = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
     const frames = [
       { kind: 'tool' as const, frameId: 'media-a', toolCallId: 'media-a', name: 'ReadMediaFile', state: 'done' as const,
         attachmentIds: ['media-a.att1', 'media-a.att2'], output: [
@@ -11157,9 +11201,9 @@ describe('folding the live turn and what the agent looked at (FOLDING.md)', () =
         { kind: 'step' as const, stepId: 't1.1', turnId: 't1', ordinal: 1, state: 'completed' as const, frames },
       ] }];
     const attachments = [
-      { attachmentId: 'media-a.att1', mediaType: 'image/png', source: { kind: 'session_media' as const, fileId: 'file-a' } },
-      { attachmentId: 'media-a.att2', mediaType: 'image/png', source: { kind: 'session_media' as const, fileId: 'file-b' } },
-      { attachmentId: 'media-b.att1', mediaType: 'image/png', source: { kind: 'session_media' as const, fileId: 'file-a' } },
+      { attachmentId: 'media-a.att1', mediaType: 'image/png', source: { kind: 'url' as const, url: first } },
+      { attachmentId: 'media-a.att2', mediaType: 'image/gif', source: { kind: 'url' as const, url: second } },
+      { attachmentId: 'media-b.att1', mediaType: 'image/png', source: { kind: 'session_media' as const, fileId: 'missing-original' } },
     ];
     const blocks = agentTranscriptToBlocks({ agent_id: 'main', items, attachments });
     for (const busy of [true, false]) {
@@ -11167,8 +11211,10 @@ describe('folding the live turn and what the agent looked at (FOLDING.md)', () =
       const run = container.querySelector('[data-media-run]');
       expect(run?.getAttribute('data-media-run')).toBe('2');
       expect(run?.textContent).toContain('3 images');
-      expect(run?.querySelectorAll('[data-media-thumb]')).toHaveLength(3);
-      expect(run?.querySelector('[data-outcome="failed"]')).not.toBeNull();
+      expect(run?.querySelectorAll('[data-media-thumb]')).toHaveLength(busy ? 3 : 2);
+      if (!busy) expect(run?.textContent).toContain('Original file unavailable');
+      expect([...run!.querySelectorAll('[data-media-thumb] img')].map((img) => img.getAttribute('src'))).toEqual([first, second]);
+      expect(run?.querySelector('[aria-label="failed"]')).not.toBeNull();
     }
   });
 });
@@ -11206,29 +11252,22 @@ describe('semantic tool cards', () => {
     options: { sessionId?: string; onOpenAgent?: (agentId: string) => void } = {},
   ): Promise<{ container: HTMLDivElement; path: () => string; navState: () => unknown }> {
     const { root, container } = makeRoot();
-    let location = '';
-    let navState: unknown;
-    function Probe() {
-      const current = useLocation();
-      location = `${current.pathname}${current.search}`;
-      navState = current.state;
-      return null;
-    }
-    await act(async () => {
-      flushSync(() => {
-        root.render(
-          <MemoryRouter initialEntries={['/s/session_here']}>
-            <I18nProvider>
-              <MediaPreviewProvider sessionId={options.sessionId ?? 'session_here'}>
-                <ToolCard block={block} onOpenAgent={options.onOpenAgent} />
-              </MediaPreviewProvider>
-            </I18nProvider>
-            <Probe />
-          </MemoryRouter>,
-        );
-      });
-    });
-    return { container, path: () => location, navState: () => navState };
+    const router = createMemoryRouter([{
+      path: '*',
+      element: (
+        <I18nProvider>
+          <MediaPreviewProvider sessionId={options.sessionId ?? 'session_here'}>
+            <ToolCard block={block} onOpenAgent={options.onOpenAgent} />
+          </MediaPreviewProvider>
+        </I18nProvider>
+      ),
+    }], { initialEntries: ['/s/session_here'] });
+    await act(async () => { root.render(<RouterProvider router={router} />); });
+    return {
+      container,
+      path: () => router.state.location.pathname + router.state.location.search,
+      navState: () => router.state.location.state,
+    };
   }
 
   async function expand(container: HTMLElement): Promise<void> {
@@ -11734,8 +11773,8 @@ describe('semantic tool cards', () => {
       expect(copies.every((button) => button.textContent === '')).toBe(true);
       await act(async () => { click(copies[0]!); click(copies[1]!); });
       expect(writeText.mock.calls.map((call) => call[0])).toEqual([JSON.stringify(args, null, 2), JSON.stringify(output, null, 2)]);
-      expect(wells[0]!.querySelector('pre')?.textContent).toBe(JSON.stringify(args, null, 2));
-      expect(wells[1]!.querySelector('pre')?.textContent).toBe(JSON.stringify(output, null, 2));
+      expect(wells[0]?.textContent).toBe(JSON.stringify(args, null, 2));
+      expect(wells[1]?.textContent).toBe(JSON.stringify(output, null, 2));
     } finally {
       if (descriptor !== undefined) Object.defineProperty(navigator, 'clipboard', descriptor);
       else Reflect.deleteProperty(navigator, 'clipboard');

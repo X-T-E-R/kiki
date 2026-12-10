@@ -20,7 +20,7 @@ import { errorText } from '@kiki/session-core/i18n';
 import { useHost } from '../../host';
 import { openExternalUrl } from '../../host/external';
 import { useI18n } from '../../i18n';
-import * as connectionState from '../../state/connection';
+import { useConnection } from '../../state/connection';
 import {
   bridgeBody,
   isPanelRequest,
@@ -30,6 +30,8 @@ import {
   isPluginPanelStreamName,
 } from './pluginPanelBridge';
 import { scopeKey } from './pluginUsage';
+import { ConfirmDialog } from '../ConfirmDialog';
+import { pluginPrerequisites, type PluginPrerequisiteView } from '../../lib/pluginCatalog';
 import { InlineError } from '../controls';
 import { Spinner } from '../icons';
 import { SECONDARY_BUTTON } from '../ui';
@@ -82,11 +84,7 @@ export function PluginPanelHost({
   readonly visible?: boolean;
   readonly className?: string;
 }) {
-  const connection =
-    'useOptionalConnection' in connectionState && typeof connectionState.useOptionalConnection === 'function'
-      ? connectionState.useOptionalConnection()
-      : connectionState.useConnection();
-  const client = connection?.client ?? connectionState.useConnection().client;
+  const { client, scopeId, meta } = useConnection();
   const host = useHost();
   const { t, locale } = useI18n();
   const frameRef = useRef<HTMLIFrameElement>(null);
@@ -97,6 +95,8 @@ export function PluginPanelHost({
     readonly doc: { readonly html: string; readonly url?: string };
   } | null>(null);
   const [loadSeq, setLoadSeq] = useState(0);
+  const [installItem, setInstallItem] = useState<PluginPrerequisiteView | null>(null);
+  const answerInstall = useRef<((approved: boolean) => void) | null>(null);
   const effectiveLabel = label ?? title ?? panelId;
   // Workspace/device-scoped plugin panels (phone, remote desktop, fleet workbench)
   // keep a stable document & stream identity across sessionId updates and receive
@@ -118,19 +118,7 @@ export function PluginPanelHost({
   const streamWorkspaceId = effectiveTarget !== undefined && 'workspace_id' in effectiveTarget
     ? effectiveTarget.workspace_id
     : undefined;
-  const scopeId =
-    connection !== null && connection !== undefined && 'scopeId' in connection && typeof connection.scopeId === 'string'
-      ? connection.scopeId
-      : '';
-  const serverId =
-    connection !== null &&
-    connection !== undefined &&
-    'meta' in connection &&
-    connection.meta !== null &&
-    connection.meta !== undefined &&
-    typeof (connection.meta as { server_id?: unknown }).server_id === 'string'
-      ? (connection.meta as { server_id: string }).server_id
-      : '';
+  const serverId = meta?.server_id ?? '';
   const baseOrigin = client.baseUrl || (typeof window !== 'undefined' ? window.location.origin : '');
   const documentIdentity = `${scopeId}\0${serverId}\0${baseOrigin}\0${pluginId}\0${panelId}\0${stableTargetKey}`;
   const streamIdentity = keepAliveAcrossSessions ? documentIdentity : `${documentIdentity}\0${streamSessionId ?? ''}`;
@@ -194,7 +182,12 @@ export function PluginPanelHost({
       if (frame === null || event.source !== frame.contentWindow || event.origin !== 'null') return;
       if (!isPanelRequest(event.data)) return;
       const request = event.data;
+      const frameWindow = frame.contentWindow;
+      const scope = streamScopeRef.current;
+      const isCurrent = () => frameRef.current === frame && frame.contentWindow === frameWindow
+        && streamScopeRef.current === scope;
       const respond = (ok: boolean, payload: { result?: unknown; error?: string }) => {
+        if (!isCurrent()) return;
         post({ channel: CHANNEL, kind: 'response', id: request.id, ok, ...payload });
       };
       const now = Date.now();
@@ -209,12 +202,6 @@ export function PluginPanelHost({
           respond(false, { error: 'invalid stream' });
           return;
         }
-        const frameWindow = frame.contentWindow;
-        const streamScope = { ...streamScopeRef.current };
-        const isCurrent = () => frameRef.current === frame && frame.contentWindow === frameWindow
-          && streamScopeRef.current.identity === streamScope.identity
-          && streamScopeRef.current.document === streamScope.document
-          && streamScopeRef.current.version === streamScope.version;
         void streamBridgeRef.current!.open({
           client,
           pluginId,
@@ -223,7 +210,7 @@ export function PluginPanelHost({
           context: { session_id: streamSessionId, workspace_id: streamWorkspaceId },
           isCurrent,
           respond: (message, transfer) => isCurrent() && post(message, transfer),
-        }).catch((error: unknown) => { if (isCurrent()) respond(false, { error: errorText(locale, error) }); });
+        }).catch((error: unknown) => respond(false, { error: errorText(locale, error) }));
         return;
       }
       if (request.method === 'plugin.openExternal') {
@@ -235,13 +222,29 @@ export function PluginPanelHost({
         return;
       }
       if (request.method === 'plugin.installPrerequisite') {
-        if (request.consent !== true || typeof request.prerequisiteId !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(request.prerequisiteId)) {
-          respond(false, { error: 'Choose Install to allow downloading this dependency' });
+        const id = request.prerequisiteId;
+        if (typeof id !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(id)) {
+          respond(false, { error: 'Invalid prerequisite' });
           return;
         }
-        void client.installPluginPrerequisite(pluginId, request.prerequisiteId)
-          .then((result) => respond(true, { result }))
-          .catch((error: unknown) => respond(false, { error: errorText(locale, error) }));
+        void client.getPlugin(pluginId).then((info) => {
+          if (!isCurrent()) return;
+          const item = pluginPrerequisites(info, info.manifest).find((p) => p.id === id && p.kind === 'executable');
+          if (item === undefined || answerInstall.current !== null) {
+            respond(false, { error: item === undefined ? 'Unknown prerequisite' : 'Installation confirmation pending' });
+            return;
+          }
+          answerInstall.current = (approved) => {
+            answerInstall.current = null;
+            setInstallItem(null);
+            if (!isCurrent()) return;
+            if (!approved) { respond(false, { error: 'Installation cancelled' }); return; }
+            void client.installPluginPrerequisite(pluginId, id)
+              .then((result) => respond(true, { result }))
+              .catch((error: unknown) => respond(false, { error: errorText(locale, error) }));
+          };
+          setInstallItem(item);
+        }).catch((error: unknown) => respond(false, { error: errorText(locale, error) }));
         return;
       }
       const body = bridgeBody(request, sessionId);
@@ -302,6 +305,7 @@ export function PluginPanelHost({
         && streamScopeRef.current.version === scope.version) {
         streamScopeRef.current = { ...scope, version: scope.version + 1 };
       }
+      answerInstall.current?.(false);
       streamBridgeRef.current?.closeAll();
     };
   }, [streamIdentity, activeDocument]);
@@ -327,25 +331,37 @@ export function PluginPanelHost({
     return null;
   }
   return (
-    <iframe
-      ref={frameRef}
-      title={effectiveLabel}
-      src={activeDocument.url === undefined ? undefined : new URL(activeDocument.url, new URL(client.baseUrl || '/', window.location.href)).toString()}
-      srcDoc={activeDocument.url === undefined ? activeDocument.html : undefined}
-      sandbox="allow-scripts"
-      allow="fullscreen"
-      allowFullScreen
-      referrerPolicy="no-referrer"
-      onLoad={() => {
-        recent.current = [];
-        streamScopeRef.current = { ...streamScopeRef.current, version: streamScopeRef.current.version + 1 };
-        streamBridgeRef.current?.closeAll();
-        setLoadSeq((seq) => seq + 1);
-      }}
-      data-plugin-panel={`${pluginId}:${panelId}`}
-      data-plugin-panel-variant={variant}
-      style={{ colorScheme: 'light' }}
-      className={`${resolvedClassName} block border-0 bg-white`}
-    />
+    <>
+      <iframe
+        ref={frameRef}
+        title={effectiveLabel}
+        src={activeDocument.url === undefined ? undefined : new URL(activeDocument.url, new URL(client.baseUrl || '/', window.location.href)).toString()}
+        srcDoc={activeDocument.url === undefined ? activeDocument.html : undefined}
+        sandbox="allow-scripts"
+        allow="fullscreen"
+        allowFullScreen
+        referrerPolicy="no-referrer"
+        onLoad={() => {
+          recent.current = [];
+          streamScopeRef.current = { ...streamScopeRef.current, version: streamScopeRef.current.version + 1 };
+          streamBridgeRef.current?.closeAll();
+          answerInstall.current?.(false);
+          setLoadSeq((seq) => seq + 1);
+        }}
+        data-plugin-panel={`${pluginId}:${panelId}`}
+        data-plugin-panel-variant={variant}
+        style={{ colorScheme: 'light' }}
+        className={`${resolvedClassName} block border-0 bg-white`}
+      />
+      {installItem !== null && (
+        <ConfirmDialog open stacked tone="default" overlayId="confirm-plugin-prerequisite"
+          title={t('cap.prereq.title', { id: installItem.id })}
+          body={`${pluginId}: ${t('cap.prereq.body', { id: installItem.id, version: installItem.version ?? '' })}`}
+          confirmLabel={t('cap.prereq.action', { id: installItem.id })}
+          onCancel={() => answerInstall.current?.(false)}
+          onConfirm={() => answerInstall.current?.(true)}
+        />
+      )}
+    </>
   );
 }

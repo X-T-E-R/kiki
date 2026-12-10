@@ -355,23 +355,34 @@ export function useSidebarUnitsQuery({
     if (rest === undefined) return undefined;
 
     const controller = new AbortController();
-    const pendingWork = new Map<string, SessionWorkChangedPatch>();
+    let pendingWork = new Map<string, SessionWorkChangedPatch>();
     let workTimer: ReturnType<typeof setTimeout> | undefined;
     let lastWorkFlushAt = 0;
 
-    const applyWorkBatch = (batch: readonly SessionWorkChangedPatch[]) => {
-      if (controller.signal.aborted || batch.length === 0) return;
+    const applyWorkBatch = () => {
+      if (controller.signal.aborted || pendingWork.size === 0) return;
+      const batch = pendingWork;
+      pendingWork = new Map();
       lastWorkFlushAt = Date.now();
+      const missing = new Set(batch.keys());
+      const loaded = queryClient.getQueryData<SidebarUnitPagesData>(listKey);
+      for (const page of loaded?.pages ?? []) {
+        for (const unit of page.units) {
+          if (unit.kind === 'session') missing.delete(unit.row.id);
+          else for (const member of unit.members) missing.delete(member.id);
+          if (missing.size === 0) break;
+        }
+        if (missing.size === 0) break;
+      }
+      for (const id of missing) scheduleResolve(id);
       startTransition(() => {
         queryClient.setQueriesData<SidebarUnitPagesData>({ queryKey: ['sessions', 'sidebar-units'] }, (old) => {
-          let next = old;
-          for (const change of batch) next = patchSidebarUnitWorkChanged(next, change);
-          return next;
+          const next = patchSidebarUnitWorkChanged(old, batch);
+          return next === old ? undefined : next;
         });
         queryClient.setQueriesData<SidebarUnitPagesData>({ queryKey: ['sessions', 'sidebar-units-pinned'] }, (old) => {
-          let next = old;
-          for (const change of batch) next = patchSidebarUnitWorkChanged(next, change);
-          return next;
+          const next = patchSidebarUnitWorkChanged(old, batch);
+          return next === old ? undefined : next;
         });
       });
     };
@@ -384,9 +395,7 @@ export function useSidebarUnitsQuery({
         workTimer = setTimeout(flushWork, typingDelay);
         return;
       }
-      const batch = [...pendingWork.values()];
-      pendingWork.clear();
-      applyWorkBatch(batch);
+      applyWorkBatch();
     };
 
     const dirtySessionIds = new Set<string>();
@@ -496,22 +505,10 @@ export function useSidebarUnitsQuery({
               ? Math.max(0, WORK_CHANGED_BURST_MS - (Date.now() - lastWorkFlushAt))
               : 0;
             const delay = Math.max(typingDelay, burstDelay);
-            if (delay <= 0 && pendingWork.size === 0 && workTimer === undefined) {
-              applyWorkBatch([change]);
-            } else {
-              pendingWork.set(change.sessionId, change);
-              if (workTimer === undefined) workTimer = setTimeout(flushWork, delay);
-            }
-            // If an unloaded session starts working, resolve it once so it surfaces cleanly.
-            const loaded = queryClient.getQueryData<SidebarUnitPagesData>(listKey);
-            const known = loaded?.pages.some((page) =>
-              page.units.some((unit) =>
-                unit.kind === 'session'
-                  ? unit.row.id === change.sessionId
-                  : unit.members.some((m) => m.id === change.sessionId),
-              ),
-            ) ?? false;
-            if (!known) scheduleResolve(change.sessionId);
+            pendingWork.set(change.sessionId, change);
+            if (workTimer !== undefined) return;
+            if (delay <= 0) applyWorkBatch();
+            else workTimer = setTimeout(flushWork, delay);
           }),
           events.on('session.created', (event) => {
             scheduleResolve(event.sessionId);

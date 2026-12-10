@@ -165,6 +165,7 @@ import {
   isMobileAppShellUserAgent,
   MOBILE_ASSISTANT_PATH,
   mobileChatPath,
+  normalizeDeepLinkRoute,
   readDesktopOverride,
   writeDesktopOverride,
 } from '../mobile/mobileShellRoute';
@@ -4982,7 +4983,20 @@ export function Sidebar({
             onClick={() => {
               writeDesktopOverride(false);
               onClose?.();
-              void navigate(activeSessionId !== undefined ? mobileChatPath('local', activeSessionId) : MOBILE_ASSISTANT_PATH);
+              const normalized = normalizeDeepLinkRoute(
+                location.pathname + location.search,
+                true,
+                effectiveLocalSpaceKey === 'main' ? 'local' : effectiveLocalSpaceKey,
+              );
+              const target = normalized.startsWith('/m/')
+                ? normalized
+                : activeSessionId !== undefined
+                  ? mobileChatPath(
+                      connSpaceKey === 'main' ? 'local' : connSpaceKey,
+                      activeSessionId,
+                    )
+                  : MOBILE_ASSISTANT_PATH;
+              void navigate(target);
             }}
             className="row-interactive flex h-9 shrink-0 items-center gap-1.5 px-2.5 text-[12.5px] text-ink-soft hover:text-ink pointer-coarse:h-11"
           >

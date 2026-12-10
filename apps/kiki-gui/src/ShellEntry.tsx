@@ -26,12 +26,7 @@ export function preloadActiveShell(
 const MobileAppShell = lazy(loadMobileShell);
 const DesktopApp = lazy(loadDesktopApp);
 
-/**
- * Route-level code-split entry. `/m/*` and mobile app-shell visits load ONLY
- * `MobileAppShell` without ever downloading or parsing the desktop monoliths
- * (`App.tsx`, `SessionView.tsx`, `Transcript.tsx`, `Composer.tsx`, `Sidebar.tsx`,
- * `RightRail`, `TerminalManager`, `xterm`, `mermaid`, `katex`).
- */
+/** Mobile chat loads the shared Transcript and Composer without loading the desktop App. */
 export function ShellEntry() {
   const location = useLocation();
   const useMobile = shouldUseMobileShell(location);

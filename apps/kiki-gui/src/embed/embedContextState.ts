@@ -101,13 +101,19 @@ export function applyEmbedContextMessage(
 
   if (message.action === 'remove') {
     if (existing === undefined) return snapshot;
-    const ownedAttachments = new Set(existing.attachments);
     const ownedQuoteIds = new Set(existing.quoteIds);
     const nextByKey = new Map(ownership.byKey);
     nextByKey.delete(key);
+    const stillReferenced = new Set<ComposerAttachment>();
+    for (const entry of nextByKey.values()) {
+      for (const item of entry.attachments) stillReferenced.add(item);
+    }
+    const dropAttachments = new Set(
+      existing.attachments.filter((item) => !stillReferenced.has(item)),
+    );
     return {
       draft: existing.text !== undefined ? removeTextSegment(draft, existing.text) : draft,
-      attachments: attachments.filter((item) => !ownedAttachments.has(item)),
+      attachments: attachments.filter((item) => !dropAttachments.has(item)),
       quotes: quotes.filter((item) => !ownedQuoteIds.has(item.id)),
       ownership: { byKey: nextByKey },
     };
@@ -117,7 +123,7 @@ export function applyEmbedContextMessage(
   const previousAttachments = new Set(existing?.attachments ?? []);
   const previousQuoteIds = new Set(existing?.quoteIds ?? []);
 
-  const nextFiles: ComposerAttachment[] = message.files !== undefined
+  const nextFiles = message.files !== undefined
     ? message.files.map(fileMentionFromEmbedFile)
     : existing?.attachments.filter((item) => item.kind === 'file') ?? [];
 
@@ -127,22 +133,36 @@ export function applyEmbedContextMessage(
       .filter((item): item is NonNullable<typeof item> => item !== null)
     : existing?.attachments.filter((item) => item.kind === 'image') ?? [];
 
-  const nextKeyAttachments: readonly ComposerAttachment[] = [...nextFiles, ...nextImages];
-  const nextFilePaths = new Set(
-    nextFiles
-      .filter((item): item is Extract<ComposerAttachment, { kind: 'file' }> => item.kind === 'file')
-      .map((item) => item.path),
+  const otherOwnedAttachments = new Set<ComposerAttachment>();
+  for (const [otherKey, entry] of ownership.byKey.entries()) {
+    if (otherKey === key) continue;
+    for (const item of entry.attachments) otherOwnedAttachments.add(item);
+  }
+  const retainedAttachments = attachments.filter(
+    (item) => !previousAttachments.has(item) || otherOwnedAttachments.has(item),
   );
-
-  // Drop old attachments owned by this key (and avoid duplicate file chips for
-  // the exact same path already replaced by this key), keeping all other keys
-  // and manually added attachments untouched.
-  const retainedAttachments = attachments.filter((item) => {
-    if (previousAttachments.has(item)) return false;
-    if (item.kind === 'file' && nextFilePaths.has(item.path)) return false;
-    return true;
-  });
-  const nextAttachments = [...retainedAttachments, ...nextKeyAttachments];
+  const nextKeyAttachments: ComposerAttachment[] = [];
+  const addedAttachments: ComposerAttachment[] = [];
+  for (const file of nextFiles) {
+    const existingLive = retainedAttachments.find(
+      (item) => item.kind === 'file' && item.path === file.path,
+    ) ?? addedAttachments.find(
+      (item) => item.kind === 'file' && item.path === file.path,
+    );
+    if (existingLive !== undefined) {
+      if (otherOwnedAttachments.has(existingLive) && !nextKeyAttachments.includes(existingLive)) {
+        nextKeyAttachments.push(existingLive);
+      }
+      continue;
+    }
+    addedAttachments.push(file);
+    nextKeyAttachments.push(file);
+  }
+  for (const img of nextImages) {
+    addedAttachments.push(img);
+    nextKeyAttachments.push(img);
+  }
+  const nextAttachments = [...retainedAttachments, ...addedAttachments];
 
   let nextQuotes = quotes;
   let nextKeyQuoteIds: readonly string[] = existing?.quoteIds ?? [];

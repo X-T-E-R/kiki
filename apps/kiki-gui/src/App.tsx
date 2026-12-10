@@ -435,6 +435,7 @@ function NormalApp() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarSwiping, setSidebarSwiping] = useState(false);
   const [drawerHostEl, setDrawerHostEl] = useState<HTMLDivElement | null>(null);
+  const toggleSidebar = useCallback(() => { setSidebarOpen((v) => !v); }, []);
   const closeSidebar = useCallback(() => { setSidebarOpen(false); }, []);
   // Phone keyboard: mirror the visual viewport into the app height chain
   // (index.css consumes --kiki-visual-height on coarse pointers).
@@ -999,11 +1000,9 @@ function NormalApp() {
     inboxActive: activeSidebarMode === 'inbox',
   });
   const sidebarBadge = useMemo<SidebarBadge | undefined>(() => {
-    const current = inboxTriage.inbox;
-    return current.total === 0
-      ? undefined
-      : { total: current.total, needsYou: current.needsYouCount > 0, needsYouCount: current.needsYouCount };
-  }, [inboxTriage.inbox]);
+    const { total, needsYouCount } = inboxTriage.inbox;
+    return total === 0 ? undefined : { total, needsYou: needsYouCount > 0, needsYouCount };
+  }, [inboxTriage.inbox.total, inboxTriage.inbox.needsYouCount]);
   const activePlaceSource = useMemo(
     () =>
       activePlaceRoute !== undefined
@@ -1659,7 +1658,7 @@ function NormalApp() {
                 <SpaceViewState>
                   <SessionRouteView
                     sessionId={activeSessionId}
-                    onToggleSidebar={() => { setSidebarOpen((value) => !value); }}
+                    onToggleSidebar={toggleSidebar}
                     sessions={sessions}
                     sidebarBadge={sidebarBadge}
                   />
@@ -1781,7 +1780,7 @@ function NormalApp() {
                   <SpaceViewState>
                     <SessionRouteView
                       sessionId={activeSessionId}
-                      onToggleSidebar={() => { setSidebarOpen((value) => !value); }}
+                      onToggleSidebar={toggleSidebar}
                       sessions={activePlaceSessions}
                       sidebarBadge={sidebarBadge}
                     />
@@ -1890,7 +1889,7 @@ function NormalApp() {
                   <SpaceViewState>
                     <SessionRouteView
                       sessionId={activeSessionId}
-                      onToggleSidebar={() => { setSidebarOpen((value) => !value); }}
+                      onToggleSidebar={toggleSidebar}
                       sessions={activePlaceSessions}
                       sidebarBadge={sidebarBadge}
                     />
@@ -1984,7 +1983,6 @@ function NormalApp() {
       </div>
   );
 
-  const toggleSidebar = useCallback(() => { setSidebarOpen((v) => !v); }, []);
   const sidebarContextValue = useMemo(
     () => ({ sidebarOpen, toggleSidebar, closeSidebar }),
     [sidebarOpen, toggleSidebar, closeSidebar],
@@ -2137,9 +2135,10 @@ function NormalApp() {
               void queryClient.invalidateQueries({ queryKey: portableSpaceKeys.all });
               if (result.kind === 'commit') {
                 const count = result.commit.appliedIds.length + result.commit.deletedIds.length;
+                const skipped = result.commit.skippedIds.length;
                 const text = result.commit.kind === 'once'
-                  ? t('st.portable.center.importOnceDone', { count })
-                  : t('st.portable.subscribeDone', { name: result.commit.source.label, count });
+                  ? t('st.portable.center.importOnceDone', { count, skipped })
+                  : t('st.portable.subscribeDone', { name: result.commit.source.label, count, skipped });
                 pushToast({
                   tone: 'success',
                   text,

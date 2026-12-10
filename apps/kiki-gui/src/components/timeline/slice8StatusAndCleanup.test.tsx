@@ -3,6 +3,9 @@ import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { ConnectionScope, type ConnectionValue } from '../../state/connection';
+import { KikiClient } from '../../lib/client';
 
 import {
   createViewState,
@@ -246,7 +249,13 @@ describe('Slice 8 — Part B: direct-DOM ElapsedClock with zero 1Hz React re-ren
     }
 
     const { root, container } = mountHost();
-    await renderWithProviders(root, <WorkingHost startedAt={t0} lastResponseAt={t0} />);
+    const queryClient = new QueryClient();
+    const client = new KikiClient({ baseUrl: 'http://example.test', token: '' });
+    const connection = { client, klient: client.klient, scopeId: 'local', spaceKey: 'main' } as ConnectionValue;
+    await renderWithProviders(root,
+      <QueryClientProvider client={queryClient}><ConnectionScope value={connection}>
+        <WorkingHost startedAt={t0} lastResponseAt={t0} />
+      </ConnectionScope></QueryClientProvider>);
     const line = () => container.querySelector('[data-composer-working]')!;
     expect(line().textContent).toContain('Working · 0s');
     expect(hostRenders).toBe(1);

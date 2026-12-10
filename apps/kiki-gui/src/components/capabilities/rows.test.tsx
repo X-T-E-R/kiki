@@ -132,7 +132,12 @@ describe('SkillCard preview', () => {
     client.readBuiltinSkill.mockResolvedValue('# Kiki operations (kiki-ops)\n\nBuilt-in instructions');
     await renderSkill(builtin);
     expect(container.querySelector('[role="link"]')).toBeNull();
-    await viewSkill();
+    const paneWidth = vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(800);
+    try {
+      await viewSkill();
+    } finally {
+      paneWidth.mockRestore();
+    }
     expect(client.readBuiltinSkill).toHaveBeenCalledExactlyOnceWith('kiki-ops');
     expect(client.readHostFile).not.toHaveBeenCalled();
     const tab = container.querySelector('[data-preview-tab="skill:builtin:kiki-ops"]');

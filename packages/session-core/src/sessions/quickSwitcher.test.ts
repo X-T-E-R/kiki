@@ -74,6 +74,15 @@ describe('buildSwitcherItems — empty query', () => {
     expect(items[0]).toMatchObject({ kind: 'session', title: 'fix the flaky test' });
     expect(items[1]).toMatchObject({ kind: 'session', title: 'Untitled' });
   });
+
+  it('matches the displayed title instead of a hidden machine envelope', () => {
+    const sessions = [session('s1', '2026-01-01T00:00:00.000Z', {
+      title: '<user_request>hidden</user_request>', last_prompt: '<Composer> layout fix',
+    })];
+    const search = (query: string) => buildSwitcherItems({ query, sessions, hits: [], untitled: 'Untitled' });
+    expect(search('user_request')).toEqual([]);
+    expect(search('composer')[0]).toMatchObject({ kind: 'session', title: '<Composer> layout fix' });
+  });
 });
 
 describe('buildSwitcherItems — with query', () => {

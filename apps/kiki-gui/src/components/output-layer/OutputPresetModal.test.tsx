@@ -34,8 +34,7 @@ beforeEach(() => {
   fixture.connection = { spaceKey: 'modal-scope', meta: { server_id: 'modal-server' }, client: {
     listModels: vi.fn().mockResolvedValue({ items: [] }),
     listProviders: vi.fn().mockResolvedValue({ items: [{ id: 'existing', type: 'openai' }] }),
-    rest: { outputLayer: { configuration: fixture.configuration, configure: fixture.configure, stream: vi.fn() } },
-  } };
+  }, klient: { rest: { outputLayer: { configuration: fixture.configuration, configure: fixture.configure, stream: vi.fn() } } } };
   outputLayerStore.setConfiguration(serverConfiguration, 'modal-scope:modal-server:__all__');
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   container = document.createElement('div'); document.body.appendChild(container); root = createRoot(container);

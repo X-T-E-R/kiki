@@ -51,12 +51,7 @@ beforeAll(() => {
   }
   Element.prototype.setPointerCapture ??= () => {};
   Element.prototype.releasePointerCapture ??= () => {};
-  const navigatorWithLanguage = Object.create(navigator);
-  Object.defineProperties(navigatorWithLanguage, {
-    language: { value: 'en-US', configurable: true },
-    userAgent: { value: navigator.userAgent, configurable: true },
-  });
-  vi.stubGlobal('navigator', navigatorWithLanguage);
+  vi.spyOn(navigator, 'language', 'get').mockReturnValue('en-US');
   actEnvironment.IS_REACT_ACT_ENVIRONMENT = true;
 });
 
@@ -69,6 +64,7 @@ afterEach(async () => {
 });
 afterAll(() => {
   actEnvironment.IS_REACT_ACT_ENVIRONMENT = false;
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 

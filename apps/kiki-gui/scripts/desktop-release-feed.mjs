@@ -4,7 +4,8 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+import semver from 'semver';
+import { parseReleaseVersion } from './desktop-release-manifest.mjs';
 
 function parseArgs(argv) {
   const values = new Map();
@@ -19,46 +20,12 @@ function parseArgs(argv) {
   return values;
 }
 
-export function parseSemver(version) {
-  const match = version.match(SEMVER);
-  if (!match) return undefined;
-  return {
-    version,
-    major: Number(match[1]),
-    minor: Number(match[2]),
-    patch: Number(match[3]),
-    prerelease: match[4]?.split('.') ?? [],
-  };
-}
-
-export function compareSemver(left, right) {
-  for (const key of ['major', 'minor', 'patch']) {
-    if (left[key] !== right[key]) return left[key] < right[key] ? -1 : 1;
-  }
-  if (left.prerelease.length === 0 || right.prerelease.length === 0) {
-    return left.prerelease.length === right.prerelease.length ? 0 : left.prerelease.length === 0 ? 1 : -1;
-  }
-  const length = Math.max(left.prerelease.length, right.prerelease.length);
-  for (let index = 0; index < length; index += 1) {
-    const a = left.prerelease[index];
-    const b = right.prerelease[index];
-    if (a === undefined || b === undefined) return a === b ? 0 : a === undefined ? -1 : 1;
-    if (a === b) continue;
-    const aNumber = /^\d+$/.test(a);
-    const bNumber = /^\d+$/.test(b);
-    if (aNumber && bNumber) return Number(a) < Number(b) ? -1 : 1;
-    if (aNumber !== bNumber) return aNumber ? -1 : 1;
-    return a < b ? -1 : 1;
-  }
-  return 0;
-}
-
 function releaseCandidate(release) {
   if (release.draft || release.published_at == null) return undefined;
   const tag = typeof release.tag_name === 'string' ? release.tag_name : '';
   if (!tag.startsWith('kiki-v')) return undefined;
-  const semver = parseSemver(tag.slice('kiki-v'.length));
-  if (semver === undefined) return undefined;
+  const semver = parseReleaseVersion(tag.slice('kiki-v'.length));
+  if (semver === null) return undefined;
   const isStable = semver.prerelease.length === 0 && release.prerelease === false;
   const isBeta = semver.prerelease[0] === 'beta' && release.prerelease === true;
   if (!isStable && !isBeta) return undefined;
@@ -69,7 +36,7 @@ function releaseCandidate(release) {
 
 function maximum(candidates) {
   return candidates.reduce(
-    (current, candidate) => current === undefined || compareSemver(candidate.semver, current.semver) > 0 ? candidate : current,
+    (current, candidate) => current === undefined || semver.compare(candidate.semver, current.semver) > 0 ? candidate : current,
     undefined,
   );
 }
@@ -80,7 +47,7 @@ export function selectFeedReleases(releases) {
   const latestBeta = maximum(candidates.filter((candidate) => candidate.isBeta));
   const beta = stable === undefined
     ? latestBeta
-    : latestBeta !== undefined && compareSemver(latestBeta.semver, stable.semver) > 0
+    : latestBeta !== undefined && semver.compare(latestBeta.semver, stable.semver) > 0
       ? latestBeta
       : stable;
   return { stable, beta };
@@ -105,7 +72,7 @@ async function fetchJson(url, fetchImpl, token) {
 }
 
 function assertManifest(manifest, candidate) {
-  if (manifest?.version !== candidate.semver.version) {
+  if (manifest?.version !== candidate.semver.raw) {
     throw new Error(`latest.json version does not match ${candidate.release.tag_name}`);
   }
   const platform = manifest?.platforms?.['windows-x86_64'];

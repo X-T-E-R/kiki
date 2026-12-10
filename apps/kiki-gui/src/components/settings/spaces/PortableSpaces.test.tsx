@@ -741,7 +741,7 @@ describe('PortableSpacesCard & workflows', () => {
       status: 'updated',
       appliedIds: ['config:providers.axon'],
       deletedIds: [],
-      skippedIds: [],
+      skippedIds: ['config:default_model'],
       impact: {
         managedCount: 0,
         deletedIds: [],
@@ -803,6 +803,7 @@ describe('PortableSpacesCard & workflows', () => {
       syncPolicy: 'auto',
     }));
 
+    expect(document.body.textContent).toContain('1 skipped');
     expect(document.querySelector('[data-portable-policy-label="src-url-1"]')?.textContent).toBe('Auto-sync');
     await click('[data-portable-sync-now="src-url-1"]');
     expect(apiMocks.syncSubscription).toHaveBeenCalledWith(

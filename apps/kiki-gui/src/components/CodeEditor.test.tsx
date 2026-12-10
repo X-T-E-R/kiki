@@ -120,6 +120,7 @@ it('keeps a CRLF file clean, preserves breaks on save, and accepts an external r
   const writes: string[] = [];
   const controller = new HostFileEditorController({
     path: '/work/example.txt',
+    local: true,
     readFile: async () => disk.content,
     writeFile: async (_path, text) => {
       writes.push(text);
@@ -128,6 +129,7 @@ it('keeps a CRLF file clean, preserves breaks on save, and accepts an external r
     events: quietEvents(),
   });
   await controller.load();
+  expect(controller.beginEdit()).toBe(true);
   const onChange = vi.fn((text: string) => { controller.setDraft(text); });
   const render = (generation: number, value: string) => renderEditor({
     value,
@@ -183,6 +185,7 @@ it('preserves mixed breaks across edits and restores the loaded bytes when the t
   const writes: string[] = [];
   const controller = new HostFileEditorController({
     path: '/work/example.txt',
+    local: true,
     readFile: async () => disk.content,
     writeFile: async (_path, text) => {
       writes.push(text);
@@ -191,6 +194,7 @@ it('preserves mixed breaks across edits and restores the loaded bytes when the t
     events: quietEvents(),
   });
   await controller.load();
+  expect(controller.beginEdit()).toBe(true);
   const onChange = vi.fn((text: string) => { controller.setDraft(text); });
   const view = await renderEditor({
     value: controller.getState().draft,
@@ -235,6 +239,7 @@ it('saves mixed breaks outside two ranges in one transaction and undo restores t
   const writes: string[] = [];
   const controller = new HostFileEditorController({
     path: '/work/example.txt',
+    local: true,
     readFile: async () => disk.content,
     writeFile: async (_path, text) => {
       writes.push(text);
@@ -243,6 +248,7 @@ it('saves mixed breaks outside two ranges in one transaction and undo restores t
     events: quietEvents(),
   });
   await controller.load();
+  expect(controller.beginEdit()).toBe(true);
   const onChange = vi.fn((text: string) => { controller.setDraft(text); });
   const view = await renderEditor({
     value: controller.getState().draft,

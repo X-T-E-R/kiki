@@ -49,13 +49,14 @@ function view(card: BoardSummary | BoardCard, workspaces: readonly BoardWorkspac
 
 export function TaskBoardContainer({ client, workspaceIds, currentWorkspaceId, currentSessionId, workspaces = [], sessions = [], onOpenSession, onOpenSettings, onCloseBoard, scopeSelection: controlledScope, onScopeSelectionChange, laneLayout }: TaskBoardContainerProps) {
   const { t } = useI18n();
-  const { client: sessionClient, klient } = useConnection();
+  const { client: sessionClient, klient, scopeId } = useConnection();
   const registry = useControllerRegistry();
   const associatedTodoManager = useMemo(() => createBoardAssociatedTodoManager({
     sessionClient: sessionClient.sessions,
     klient,
     registry,
-  }), [sessionClient, klient, registry]);
+    scopeId,
+  }), [sessionClient, klient, registry, scopeId]);
   const controller = useMemo(() => new TaskBoardController(client), [client]);
   const snapshot = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot);
   // Load scope: opening the board from a session reads only that session's

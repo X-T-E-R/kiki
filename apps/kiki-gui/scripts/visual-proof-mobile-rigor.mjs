@@ -486,7 +486,7 @@ const SCENARIOS = [
         await menuBtn.click();
         await guard(page.waitForSelector('aside.app-sidebar.open', { timeout: 0 }));
         await page.waitForTimeout(250);
-        const switcher = page.locator('[data-space-switcher], [data-space-remote]').first();
+        const switcher = page.locator('[data-space-switcher]').first();
         await guard(switcher.waitFor({ state: 'visible', timeout: 0 }));
         await switcher.click();
         await guard(page.waitForSelector('[data-space-switcher-menu]', { timeout: 0 }));
@@ -495,7 +495,7 @@ const SCENARIOS = [
         const snap = await page.evaluate(collectMobileDomSnapshot);
         const shots = [await captureShot(page, outDir, 'app-shell-spaces-sheet')];
 
-        // Inspect both registered spaces from fixtures/spaces.scenario.mjs and drive a real space switch.
+        // Non-desktop shells list other local homes but may only dismiss the current one.
         const spaceCheck = await page.evaluate(() => {
           const menu = document.querySelector('[data-space-switcher-menu]');
           const items = menu ? [...menu.querySelectorAll('[data-space-item], button[role="menuitem"], button')] : [];
@@ -507,32 +507,21 @@ const SCENARIOS = [
           };
         });
 
-        let spaceSwitchAttempted = false;
-        let spaceSwitchSucceeded = false;
-        const targetSpaceBtn = page.locator('[data-space-switcher-menu] button', { hasText: 'ACME confidential' }).first();
-        const activeMainBtn = page.locator('[data-space-switcher-menu] [data-space-switch-item="main"]').first();
-        if ((await targetSpaceBtn.isVisible().catch(() => false)) && (await targetSpaceBtn.isEnabled().catch(() => false))) {
-          spaceSwitchAttempted = true;
-          await targetSpaceBtn.click();
-          await page.waitForTimeout(350);
-          spaceSwitchSucceeded = await page
-            .evaluate(() => {
-              const switcherText = (document.querySelector('[data-space-switcher], [data-space-remote]')?.textContent ?? '').trim();
-              const menuClosed = document.querySelector('[data-space-switcher-menu]') === null;
-              return menuClosed && switcherText.includes('ACME confidential');
-            })
-            .catch(() => false);
-        } else if (await activeMainBtn.isVisible().catch(() => false)) {
-          // Two-Tier SpaceSwitchSheet rule (`!desktop && !isCurrentSpace`):
-          // non-current local homes are listed disabled in non-Electron WebViews while
-          // selecting the active home cleanly closes the sheet.
-          spaceSwitchAttempted = true;
-          await activeMainBtn.click();
-          await page.waitForTimeout(300);
-          spaceSwitchSucceeded = await page
-            .evaluate(() => document.querySelector('[data-space-switcher-menu]') === null)
-            .catch(() => false);
+        const targetSpaceBtn = page.locator('[data-space-switch-item]', { hasText: 'ACME confidential' });
+        const targetSpaceId = await targetSpaceBtn.count() === 1 ? await targetSpaceBtn.getAttribute('data-space-switch-item') : null;
+        const beforeSpaceId = await switcher.getAttribute('data-space-switcher');
+        const spaceSwitchAttempted = targetSpaceId !== null && await targetSpaceBtn.isEnabled();
+        const currentSpaceBtn = page.locator('[data-space-switch-item="main"][aria-current="true"]');
+        const dismissOnly = beforeSpaceId === 'main' && targetSpaceId !== null && !spaceSwitchAttempted && await currentSpaceBtn.isVisible();
+        if (spaceSwitchAttempted || dismissOnly) {
+          await (spaceSwitchAttempted ? targetSpaceBtn : currentSpaceBtn).click();
+          await guard(page.locator('[data-space-switcher-menu]').waitFor({ state: 'detached', timeout: 0 }));
         }
+        if (spaceSwitchAttempted) {
+          await guard(page.locator(`[data-space-switcher="${targetSpaceId}"]`).waitFor({ state: 'attached', timeout: 0 }));
+        }
+        const afterSpaceId = await switcher.getAttribute('data-space-switcher');
+        const spaceSwitchSucceeded = spaceSwitchAttempted && beforeSpaceId !== null && beforeSpaceId !== afterSpaceId && afterSpaceId === targetSpaceId;
 
         const findings = [
           ...evaluateContradictoryUiState({
@@ -553,13 +542,13 @@ const SCENARIOS = [
                 expected: { hasAcme: true, hasThesis: true },
               }]
             : []),
-          ...(!spaceSwitchSucceeded
+          ...(!(spaceSwitchSucceeded || (dismissOnly && afterSpaceId === beforeSpaceId))
             ? [{
                 ruleId: 'APP_SHELL_SPACE_SWITCH_FAILED',
                 severity: 'error',
-                standard: 'Clicking a registered space in app-shell SpaceSwitcher must switch active space cleanly',
-                actual: { spaceSwitchAttempted, spaceSwitchSucceeded, spaceItemCount: snap.spaceItemCount },
-                expected: { spaceSwitchAttempted: true, spaceSwitchSucceeded: true },
+                standard: 'Selecting another space changes the active ID; dismissing the current space preserves it',
+                actual: { beforeSpaceId, afterSpaceId, targetSpaceId, dismissOnly, spaceSwitchAttempted, spaceSwitchSucceeded },
+                expected: { afterSpaceId: dismissOnly ? beforeSpaceId : targetSpaceId },
               }]
             : []),
           ...evaluateTouchTargets(snap.controls, { coarsePointer: snap.media.coarsePointer }),
@@ -575,6 +564,9 @@ const SCENARIOS = [
             spaceItemCount: snap.spaceItemCount,
             hasBackToLocal: snap.hasBackToLocal,
             spaceCheck,
+            beforeSpaceId,
+            afterSpaceId,
+            dismissOnly,
             spaceSwitchAttempted,
             spaceSwitchSucceeded,
           },

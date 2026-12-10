@@ -271,7 +271,7 @@ export function PersonasPage({ onToggleSidebar }: { readonly onToggleSidebar: ()
                       aria-label={t('persona.searchAria')}
                       className="h-8 min-w-0 flex-1 rounded-md border border-hairline bg-paper px-3 text-[13px] text-ink outline-none transition-colors placeholder:text-ink-faint focus:border-accent pointer-coarse:h-11"
                     />
-                  ) : <span className="flex-1 text-[12px] font-medium text-section-ink">{t('persona.listAria')}</span>}
+                  ) : <span className="flex-1 text-[12px] font-bold text-section-ink">{t('persona.listAria')}</span>}
                   <PersonaSortPopover
                     sortBy={personaSortBy}
                     hasCustomOrder={savedOrder.length > 0}

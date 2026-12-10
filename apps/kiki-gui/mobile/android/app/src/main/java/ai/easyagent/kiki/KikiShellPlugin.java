@@ -1129,11 +1129,17 @@ public class KikiShellPlugin extends Plugin {
                     clearActiveAuth();
                     return;
                 }
-                deliveredDocumentNavNonce = expectedNavNonce;
                 if (wsTunnelScript != null) {
                     view.evaluateJavascript(wsTunnelScript, null);
                 }
-                view.evaluateJavascript(buildCredentialDeliveryScript(targetOrigin, token, expectedNavNonce), null);
+                view.evaluateJavascript(buildCredentialDeliveryScript(targetOrigin, token, expectedNavNonce), result -> {
+                    if (!expectedNavNonce.equals(currentDocumentNavNonce)) return;
+                    if ("true".equals(result)) {
+                        deliveredDocumentNavNonce = expectedNavNonce;
+                    } else {
+                        android.util.Log.w("KikiShell", "Credential delivery was not accepted");
+                    }
+                });
             });
         }).start();
     }

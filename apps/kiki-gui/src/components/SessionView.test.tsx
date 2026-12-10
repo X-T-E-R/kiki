@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { renderToStaticMarkup } from 'react-dom/server';
-import { act, useSyncExternalStore } from 'react';
+import { act, useSyncExternalStore, type ReactElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -43,6 +43,21 @@ import { Transcript } from './Transcript';
 import { ContextMeter } from './ContextMeter';
 import { RightRail } from './RightRail';
 import { resolveRunningSubagentTask } from './agent-workspace';
+
+async function renderTranscriptMarkup(node: ReactElement): Promise<string> {
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  try {
+    await act(async () => root.render(<QueryClientProvider client={client}>{node}</QueryClientProvider>));
+    return container.innerHTML;
+  } finally {
+    await act(async () => root.unmount());
+    client.clear();
+    container.remove();
+  }
+}
 
 /** JSON body a stubbed fetch was handed; these fixtures always post serialized strings. */
 function sentJson(init: RequestInit | undefined): unknown {
@@ -112,7 +127,6 @@ import {
   initialBindingStillPending,
   resolveComposerContext,
   sessionAgentProfileWorkspaceId,
-  SessionRouteView,
   shouldClearModeOverride,
   shouldClearPendingProfileOnSendError,
   shouldCloseSessionChromeOnEscape,
@@ -500,18 +514,6 @@ describe('projectUserText', () => {
   it('leaves emails, mid-word slashes, and plain prose untouched', () => {
     expect(render('mail a@b.com or path src/index.ts')).not.toContain('data-ref-chip');
     expect(render('no tokens here')).toBe('no tokens here');
-  });
-});
-
-describe('SessionView route ownership', () => {
-  it('changes the child owner key synchronously on session A to B navigation', () => {
-    const props = { onToggleSidebar: () => {}, sessions: [] };
-    const sessionA = SessionRouteView({ ...props, sessionId: 'session-a' });
-    const sessionB = SessionRouteView({ ...props, sessionId: 'session-b' });
-
-    expect(sessionA.key).toBe('session-a');
-    expect(sessionB.key).toBe('session-b');
-    expect(sessionB.key).not.toBe(sessionA.key);
   });
 });
 
@@ -1722,10 +1724,10 @@ describe('executionPickIsPending', () => {
 });
 
 describe('optimistic submission', () => {
-  it('shows a compact sending status and keeps its slow state in the tooltip', () => {
+  it('shows a compact sending status and keeps its slow state in the tooltip', async () => {
     const state = createViewState('session');
     const pending = { id: 'local-1', text: 'New message', createdAt: '2026-08-23T00:00:00.000Z', slow: false, preserved: true, retryable: false, status: 'sending' as const };
-    const render = (slow: boolean) => renderToStaticMarkup(<MemoryRouter><I18nProvider>
+    const render = (slow: boolean) => renderTranscriptMarkup(<MemoryRouter><I18nProvider>
       <Transcript
         state={{ ...state, loaded: true, transcriptReady: true, blocks: withOptimisticUserBlock(state.blocks, { ...pending, slow }) }}
         onLoadOlder={async () => false}
@@ -1734,15 +1736,16 @@ describe('optimistic submission', () => {
         onDismissQuestion={async () => {}}
       />
     </I18nProvider></MemoryRouter>);
-    expect(render(false)).toContain('data-optimistic-status="sending"');
-    expect(render(false)).toContain('New message');
-    expect(render(true)).toContain('data-optimistic-slow=""');
+    const sending = await render(false);
+    expect(sending).toContain('data-optimistic-status="sending"');
+    expect(sending).toContain('New message');
+    expect(await render(true)).toContain('data-optimistic-slow=""');
     expect(withOptimisticUserBlock(state.blocks, undefined)).toBe(state.blocks);
   });
 
-  it('keeps unknown delivery and held recovery on the message object with an action only when held', () => {
+  it('keeps unknown delivery and held recovery on the message object with an action only when held', async () => {
     const state = createViewState('session');
-    const render = (status: 'offline' | 'server', retryable: boolean) => renderToStaticMarkup(<MemoryRouter><I18nProvider>
+    const render = (status: 'offline' | 'server', retryable: boolean) => renderTranscriptMarkup(<MemoryRouter><I18nProvider>
       <Transcript
         state={{ ...state, loaded: true, transcriptReady: true, blocks: withOptimisticUserBlock(state.blocks, {
           id: 'pending-message', text: 'Needs retry', createdAt: '2026-08-23T00:00:00Z', slow: true,
@@ -1755,14 +1758,14 @@ describe('optimistic submission', () => {
         onRetryPending={() => {}}
       />
     </I18nProvider></MemoryRouter>);
-    const offline = render('offline', true);
+    const offline = await render('offline', true);
     expect(offline).toContain('data-optimistic-status="offline"');
     expect(offline).toContain('data-pending-retry');
     expect(offline).not.toContain('stillSending');
-    const held = render('server', true);
+    const held = await render('server', true);
     expect(held).toContain('data-optimistic-status="server"');
     expect(held).toContain('data-pending-retry');
-    const syncing = render('server', false);
+    const syncing = await render('server', false);
     expect(syncing).toContain('data-optimistic-status="server"');
     expect(syncing).not.toContain('data-pending-retry');
   });
@@ -2485,7 +2488,7 @@ describe('agent tree chrome', () => {
     expect(html).not.toContain('>Main<');
   });
 
-  it('opens a grandchild from a parent detail route via the session-absolute path', () => {
+  it('opens a grandchild from a parent detail route via the session-absolute path', async () => {
     expect(agentDetailPath('sess-1', 'agent-2')).toBe('/s/sess-1/agent/agent-2');
     const opened: string[] = [];
     const grandchild: SubagentBlock = {
@@ -2507,7 +2510,7 @@ describe('agent tree chrome', () => {
       toolCallCount: 0,
       transcript: [],
     };
-    const html = renderToStaticMarkup(
+    const html = await renderTranscriptMarkup(
       <MemoryRouter initialEntries={['/s/sess-1/agent/agent-1']}>
         <I18nProvider>
           <Transcript
@@ -2541,7 +2544,7 @@ describe('agent tree chrome', () => {
     expect(html).toContain('Child');
     expect(html).toContain('Grandchild');
     expect(html).toContain('provider/child-model');
-    expect(html).toContain('effort high');
+    expect(html).toContain('effort High');
     expect(html).toContain('2 tools');
   });
 
@@ -2569,13 +2572,16 @@ describe('agent tree chrome', () => {
     const container = document.createElement('div');
     document.body.append(container);
     const root = createRoot(container);
+    const catalog = ['old-model', 'new-model'].map((name) => ({
+      id: `example/${name}`, remote_id: name, provider_id: 'example', display_name: name,
+    }));
     const subscribeState = (listener: () => void) => controller.subscribe(listener);
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     function Surfaces() {
       const state = useSyncExternalStore(subscribeState, () => controller.getState());
       const forest = controller.getForest()!;
       return <MemoryRouter><QueryClientProvider client={queryClient}><I18nProvider>
-        <Transcript state={state} forest={forest} onOpenAgent={openAgent} onLoadOlder={async () => false}
+        <Transcript state={state} forest={forest} modelCatalog={catalog} onOpenAgent={openAgent} onLoadOlder={async () => false}
           onResolveApproval={async () => {}} onAnswerQuestion={async () => {}} onDismissQuestion={async () => {}} />
         <RightRail state={state} forest={forest} onOpenSubagent={openAgent} onCancelTask={() => {}} />
       </I18nProvider></QueryClientProvider></MemoryRouter>;
@@ -2791,6 +2797,7 @@ describe('agent tree chrome', () => {
       toolCallCount: 5,
       transcript: [],
     };
+    const inspectMain = vi.fn();
     const agentState = {
       ...createViewState('sess-1'),
       todos: [{ title: 'child-only todo', status: 'in_progress' }],
@@ -2809,6 +2816,7 @@ describe('agent tree chrome', () => {
               state={agentState}
               forest={railForest}
               selectedAgentId="agent-2"
+              onInspectMain={inspectMain}
               subagent={{
                 agentId: 'agent-2',
                 block: subagentBlock,
@@ -2842,8 +2850,9 @@ describe('agent tree chrome', () => {
     // The focused agent's own controls.
     expect(html).toContain('data-subagent-context');
     // Focus ownership is explicit: the head reads "Main agent / Reviewer".
-    expect(html).toContain('data-rail-owner-name="Reviewer"');
-    expect(html).toContain('data-inspect-main');
+    expect(container.querySelector('[data-rail-owner-heading]')?.getAttribute('title')).toBe('Reviewer');
+    await act(async () => { container.querySelector<HTMLButtonElement>('[data-inspect-main]')!.click(); });
+    expect(inspectMain).toHaveBeenCalledOnce();
     await act(async () => root.unmount());
     container.remove();
   });
@@ -3041,11 +3050,19 @@ describe('canonical SessionView product gates', () => {
     expect(assistantMessageIdFromBlock(assistant!)).toBe('msg-asst-canonical');
   });
 
-  it('renders subagent cards, row actions, origin-tagged child approval, and turn tail from the transcript chain', () => {
-    const snapshot = capabilityMatrixSnapshot();
+  it('renders subagent cards, row actions, origin-tagged child approval, and turn tail from the transcript chain', async () => {
+    const base = capabilityMatrixSnapshot();
+    const snapshot = { ...base, items: base.items.map(item => item.kind !== 'turn' ? item : {
+      ...item,
+      steps: [...item.steps, {
+        kind: 'step' as const, stepId: 't1.2', turnId: 't1', ordinal: 2, state: 'completed' as const,
+        frames: [{ kind: 'text' as const, frameId: 'final-answer', role: 'assistant' as const, text: 'Finished.',
+          part: { partId: 'part-final', messageId: 'msg-final', revision: 1, provenance: { source: 'engine' as const } } }],
+      }],
+    }) };
     const state = projectAgentTranscriptView(createViewState('sess-1'), 'main', snapshot);
     const forest = sessionAgentForestFromAgentSnapshots(new Map([['main', snapshot], [CHILD_AGENT_ID, snapshot]]));
-    const html = renderToStaticMarkup(
+    const html = await renderTranscriptMarkup(
       <MemoryRouter>
         <I18nProvider>
           <Transcript
@@ -3065,10 +3082,9 @@ describe('canonical SessionView product gates', () => {
         </I18nProvider>
       </MemoryRouter>,
     );
-    // The settled card is process now: it folds into the turn's "Worked" line,
-    // which counts it (the card itself renders once the fold is opened).
     expect(html).toMatch(/data-history-fold="\d+"/);
-    expect(html).toMatch(/1 subagent|派出 1 个子智能体/);
+    expect(html).toContain(`data-subagent-id="${CHILD_AGENT_ID}"`);
+    expect(html).toContain('Protocol map complete.');
     expect(html).toContain('data-row-action="edit"');
     expect(html).toContain('data-row-action="fork"');
     expect(html).toContain('data-row-action="regenerate"');
@@ -3109,17 +3125,6 @@ describe('nested subagent task ownership', () => {
     });
 
     expect(resolved).toEqual({ ownerAgentId: 'agent-a', task: nestedTask });
-  });
-});
-
-describe('recovered-queue hold gate', () => {
-  it('resets recovery controls per session through the route owner key', () => {
-    const noop = () => {};
-    const sessionA = SessionRouteView({ onToggleSidebar: noop, sessions: [], sessionId: 'session-a' });
-    const sessionB = SessionRouteView({ onToggleSidebar: noop, sessions: [], sessionId: 'session-b' });
-    expect(sessionA.key).toBe('session-a');
-    expect(sessionB.key).toBe('session-b');
-    expect(sessionB.key).not.toBe(sessionA.key);
   });
 });
 

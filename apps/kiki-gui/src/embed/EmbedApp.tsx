@@ -95,9 +95,12 @@ export function EmbedApp({ sessionId: initialSessionId, mode = 'chat', onThemeCh
           void router.navigate(`/s/${encodeURIComponent(nextId)}`, { replace: true });
           return;
         }
-        case 'kiki-embed:context':
-          bridge.dispatch(message);
+        case 'kiki-embed:context': {
+          const target = typeof event.data === 'object' && event.data !== null && 'sessionId' in event.data
+            ? event.data.sessionId : undefined;
+          if (target === undefined || target === activeSessionRef.current) bridge.dispatch(message);
           return;
+        }
       }
     };
 

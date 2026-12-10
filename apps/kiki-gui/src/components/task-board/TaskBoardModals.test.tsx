@@ -42,7 +42,9 @@ it('portals new-card forms and grants only the top modal Escape/Tab/focus restor
   await click('Open board');
   await click('New card');
   const overlay = document.querySelector('[data-new-task-modal]')!;
-  expect(overlay.parentElement).toBe(document.body);
+  expect(document.body.contains(overlay)).toBe(true);
+  expect(mount.contains(overlay)).toBe(false);
+  expect(document.querySelector('[aria-label="Board"]')!.contains(overlay)).toBe(false);
   expect(overlay.querySelector('[role="dialog"][aria-modal="true"]')).not.toBeNull();
   const title = overlay.querySelector('input')!;
   expect(document.activeElement).toBe(title);
@@ -92,7 +94,9 @@ it('board/detail/confirmation Escape cancels only the top layer, including after
   await act(async () => root.render(<Harness />));
   await click('Open board'); await click('Detail'); await click('Delete Card');
   const confirm = document.querySelector('[role="alertdialog"]')!;
-  expect(confirm.parentElement!.parentElement).toBe(document.body);
+  expect(document.body.contains(confirm)).toBe(true);
+  expect(mount.contains(confirm)).toBe(false);
+  expect(document.querySelector('[data-task-detail-modal]')!.contains(confirm)).toBe(false);
   const controls = [...confirm.querySelectorAll<HTMLButtonElement>('button')];
   expect(document.activeElement).toBe(controls[0]);
   await press('Tab', true);

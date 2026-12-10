@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { parseArgs as parseNodeArgs } from 'node:util';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -29,26 +30,17 @@ function normalizeSoName(name) {
 }
 
 function parseArgs(argv) {
-  let abis = ['x86_64', 'arm64-v8a'];
-  let outDir = DEFAULT_OUT_DIR;
-  let cacheDir = DEFAULT_CACHE_DIR;
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === '--abi' && argv[i + 1]) {
-      abis = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
-    } else if (arg.startsWith('--abi=')) {
-      abis = arg.slice(6).split(',').map((s) => s.trim()).filter(Boolean);
-    } else if (arg === '--out' && argv[i + 1]) {
-      outDir = path.resolve(argv[++i]);
-    } else if (arg.startsWith('--out=')) {
-      outDir = path.resolve(arg.slice(6));
-    } else if (arg === '--cache' && argv[i + 1]) {
-      cacheDir = path.resolve(argv[++i]);
-    } else if (arg.startsWith('--cache=')) {
-      cacheDir = path.resolve(arg.slice(8));
-    }
-  }
-  return { abis, outDir, cacheDir };
+  const { tokens } = parseNodeArgs({ args: argv, strict: false, tokens: true,
+    options: { abi: { type: 'string' }, out: { type: 'string' }, cache: { type: 'string' } },
+  });
+  const values = Object.fromEntries(tokens
+    .filter((token) => token.kind === 'option' && (token.value || token.inlineValue))
+    .map((token) => [token.name, token.value]));
+  return {
+    abis: (values.abi ?? 'x86_64,arm64-v8a').split(',').map((s) => s.trim()).filter(Boolean),
+    outDir: path.resolve(values.out ?? DEFAULT_OUT_DIR),
+    cacheDir: path.resolve(values.cache ?? DEFAULT_CACHE_DIR),
+  };
 }
 
 function parseLockFile(lockText) {

@@ -298,7 +298,7 @@ export const TimelineErrorCallout = memo(function TimelineErrorCallout({
             className="flex min-h-7 min-w-0 flex-1 cursor-pointer items-center gap-2 text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink pointer-coarse:min-h-11"
           >
             <span aria-hidden className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${dotColor}`} />
-            <span data-error-title className="min-w-0 text-[13px] leading-[20px] font-medium text-ink-soft">
+            <span data-error-title className="min-w-0 text-[13px] leading-[20px] font-bold text-ink-soft">
               {resolvedTitle}
             </span>
             {createdAt !== undefined ? (

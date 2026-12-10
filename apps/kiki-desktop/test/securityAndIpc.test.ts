@@ -84,8 +84,12 @@ describe('host path and URL safety', () => {
     const dotJsDir = join(dirHost, 'folder.js');
     await import('node:fs/promises').then((fs) => fs.mkdir(dotJsDir, { recursive: true }));
     expect(await validateHostPath(dirHost, 'open', process.platform)).toBe(dirHost);
-    expect(await validateHostPath(dotJsDir, 'reveal', 'win32')).toBe(dotJsDir);
-    await expect(validateHostPath(dotJsDir, 'open', 'win32')).rejects.toThrow(/executable/);
+    const windowsJsDir = process.platform === 'win32' ? dotJsDir : 'C:/docs/folder.js';
+    expect(await validateHostPath(windowsJsDir, 'reveal', 'win32')).toBe(windowsJsDir);
+    await expect(validateHostPath(windowsJsDir, 'open', 'win32')).rejects.toThrow(/executable/);
+    if (process.platform !== 'win32') {
+      expect(await validateHostPath(dotJsDir, 'open')).toBe(dotJsDir);
+    }
   });
 
   it('blocks internal webview hosts, document origins, non-http(s)/mailto schemes, and control characters', () => {
@@ -837,16 +841,18 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
       updaterFeedBaseUrl: 'https://example.com/updater',
     });
 
-    const feedCalls: Array<{ readonly provider: 'generic'; readonly url: string }> = [];
+    const feedCalls: Array<Parameters<AutoUpdaterDriver['setFeedURL']>[0]> = [];
     let quitAndInstallCalled = false;
     const fakeAutoUpdater: AutoUpdaterDriver = {
       autoDownload: true,
       allowPrerelease: false,
+      allowDowngrade: true,
       channel: null,
       setFeedURL: (opts) => {
         feedCalls.push(opts);
       },
       checkForUpdates: async () => ({
+        isUpdateAvailable: true,
         updateInfo: {
           version: '0.7.1',
           releaseDate: '2026-11-26T00:00:00.000Z',
@@ -886,6 +892,7 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
     const betaOffer = await customSvc.checkUpdate('beta');
     expect(betaOffer?.version).toBe('0.7.1');
     expect(fakeAutoUpdater.allowPrerelease).toBe(true);
+    expect(fakeAutoUpdater.allowDowngrade).toBe(false);
     expect(fakeAutoUpdater.channel).toBe('beta');
 
     await customSvc.writePrefs({ updateChannel: 'beta' });
@@ -895,8 +902,25 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
       { provider: 'generic', url: 'https://example.com/updater/stable' },
       { provider: 'generic', url: 'https://example.com/updater/beta' },
       { provider: 'generic', url: 'https://example.com/updater/beta' },
-      { provider: 'generic', url: 'https://example.com/updater/beta' },
     ]);
+
+    fakeAutoUpdater.checkForUpdates = async () => ({ isUpdateAvailable: false, updateInfo: { version: '0.6.9' } });
+    expect(await adapter.checkForUpdate('stable')).toBeNull();
+    expect(fakeAutoUpdater.allowDowngrade).toBe(false);
+
+    const official = createElectronUpdaterAdapter({ autoUpdater: fakeAutoUpdater, distribution: 'github', getCurrentVersion: () => '0.7.0' });
+    const fetchIndex = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ version: '0.8.0-beta.2' }));
+    try {
+      await official.checkForUpdate('beta');
+      expect(fetchIndex).toHaveBeenCalledWith('https://x-t-e-r.github.io/kiki/updater/beta/latest.json');
+      expect(feedCalls.at(-1)).toMatchObject({ provider: 'generic', url: 'https://github.com/X-T-E-R/kiki/releases/download/kiki-v0.8.0-beta.2/' });
+      expect(fakeAutoUpdater.channel).toBe('latest');
+      expect(fakeAutoUpdater.allowDowngrade).toBe(false);
+      await official.checkForUpdate('stable');
+      expect(feedCalls.at(-1)).toMatchObject({ provider: 'github' });
+    } finally {
+      fetchIndex.mockRestore();
+    }
 
     const invalidCustomSvc = new PrefsAndUpdateService({
       mainHome: homeDir,
@@ -1019,24 +1043,13 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
       ]),
     );
 
-    const ensuredCalls: Array<{ readonly homeDir: string; readonly oauthHomeDir: string | undefined }> = [];
-    let setTargetHomeCalled = false;
-    const daemonStub = {
-      currentHomeDir: childHome,
-      currentConnection: { url: 'http://127.0.0.1:50001', token: 'child-token' },
-      setTargetHome: () => {
-        setTargetHomeCalled = true;
-      },
-      ensureSpaceDaemon: async (homeDir: string, oauthHomeDir?: string) => {
-        ensuredCalls.push({ homeDir, oauthHomeDir });
-        return { config: { url: 'http://127.0.0.1:50002', token: 'sibling-token' }, persist: false };
-      },
-      readMainRemoteConnections: (mainDir: string) =>
-        new DaemonSupervisor(
-          { nodeBinary: '/opt/kiki/resources/runtime/node/bin/node', serverEntry: '/opt/kiki/server-entry.mjs', homeDir: childHome },
-          { isPidAlive: () => false },
-        ).readMainRemoteConnections(mainDir),
-    } as unknown as DaemonSupervisor;
+    const daemon = new DaemonSupervisor(
+      { nodeBinary: '/opt/kiki/resources/runtime/node/bin/node', serverEntry: '/opt/kiki/server-entry.mjs', homeDir: childHome },
+      { isPidAlive: () => false },
+    );
+    const ensureReady = vi.spyOn(daemon, 'ensureSpaceDaemon').mockResolvedValue({
+      config: { url: 'http://127.0.0.1:50002', token: 'sibling-token' }, persist: false,
+    });
 
     const spaces = new SpaceCatalog(mainHome, mainHome, {
       homeId: 'h-child01',
@@ -1052,7 +1065,7 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
       resolveLaunchExecutable: () => 'C:/Kiki/kiki-desktop.exe',
     });
     const handlers = createIpcHandlers({
-      daemon: daemonStub,
+      daemon,
       windows: {} as unknown as WindowService,
       notifications: {} as unknown as NotificationService,
       files: {} as unknown as FileAndClipboardService,
@@ -1066,9 +1079,9 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
 
     const ensured = await handlers[IPC_CHANNELS.desktopEnsureSpaceReady]({ homeId: 'h-subtext' });
     expect(ensured).toEqual({ homeId: 'h-subtext', ready: true });
-    expect(ensuredCalls).toHaveLength(1);
-    expect(ensuredCalls[0]?.homeDir).toBe(siblingHome);
-    expect(setTargetHomeCalled).toBe(false);
+    expect(ensureReady).toHaveBeenCalledTimes(1);
+    expect(ensureReady.mock.calls[0]?.[0]).toBe(siblingHome);
+    expect(daemon.activeHomeDir).toBe(childHome);
     expect(spaces.getActiveSpace().homeId).toBe('h-child01');
 
     await expect(handlers[IPC_CHANNELS.desktopEnsureSpaceReady]({ homeId: 'h-missing' })).rejects.toThrow(/Unknown space/);
@@ -1081,6 +1094,15 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
     expect(fleet.remoteConnections).toHaveLength(1);
     expect(fleet.remoteConnections[0]).toMatchObject({ id: connId, label: '3090 Box', state: 'offline', activeLeases: 0 });
     expect(fleet.remoteConnections[0]?.['leakedSecret']).toBeUndefined();
+
+    ensureReady.mockRejectedValueOnce(new Error('Sibling daemon failed to start'));
+    await expect(handlers[IPC_CHANNELS.desktopPrepareSpace]({ homeId: 'h-subtext' })).rejects.toThrow('Sibling daemon failed to start');
+    expect(spaces.getActiveSpace().path).toBe(childHome);
+    expect(daemon.activeHomeDir).toBe(childHome);
+
+    await expect(handlers[IPC_CHANNELS.desktopPrepareSpace]({ homeId: 'h-subtext' })).resolves.toEqual({ homeId: 'h-subtext' });
+    expect(spaces.getActiveSpace().path).toBe(siblingHome);
+    expect(daemon.activeHomeDir).toBe(siblingHome);
   });
 
   it('scopes clipboard-read, clipboard-sanitized-write, and notifications strictly to kiki-app://localhost and loopback server origins', () => {
@@ -1289,8 +1311,9 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
     const driver: AutoUpdaterDriver = {
       autoDownload: true,
       allowPrerelease: false,
+      allowDowngrade: true,
       channel: null,
-      setFeedURL: (opts) => { feedUrls.push(opts.url); },
+      setFeedURL: (opts) => { if (opts.provider === 'generic') feedUrls.push(opts.url); },
       checkForUpdates: async () => null,
       downloadUpdate: async () => undefined,
       quitAndInstall: () => undefined,

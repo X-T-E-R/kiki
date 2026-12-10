@@ -151,7 +151,7 @@ afterEach(async () => {
 });
 
 async function renderPage(initialEntry: string) {
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 } } });
   await act(async () => {
     root.render(
       <QueryClientProvider client={queryClient}>
@@ -242,31 +242,16 @@ describe('CapabilitiesPage shelf core, plugin error sanitization, and keyboard a
     const rawZodDump = new Error(
       '[ { "expected": "boolean", "code": "invalid_type", "path": [ 0, "globalEnabled" ], "message": "Invalid input: expected boolean, received undefined" } ]',
     );
-    client.listPlugins
-      .mockRejectedValueOnce(rawZodDump)
-      .mockResolvedValueOnce({
-        plugins: [
-          {
-            id: 'kiki-phone',
-            displayName: 'Kiki Phone',
-            version: '1.0.0',
-            enabled: true,
-            defaultEnabled: false,
-            state: 'ok',
-            hasErrors: false,
-            source: 'local',
-            skillCount: 0,
-            hookCount: 0,
-            mcpServerCount: 0,
-          },
-        ],
-      });
+    client.listPlugins.mockRejectedValue(rawZodDump);
 
     await renderPage('/capabilities');
     await settle();
 
-    const errorBox = container.querySelector('[data-plugins-installed-error]')!;
-    expect(errorBox).not.toBeNull();
+    const errorBox = await vi.waitFor(() => {
+      const box = container.querySelector('[data-plugins-installed-error]');
+      expect(box).not.toBeNull();
+      return box!;
+    });
     const alert = errorBox.querySelector('[role="alert"]')!;
     expect(alert.textContent).toContain("Couldn't load installed plugins: The server returned data Kiki could not read");
     expect(alert.textContent).not.toContain('"invalid_type"');
@@ -280,6 +265,24 @@ describe('CapabilitiesPage shelf core, plugin error sanitization, and keyboard a
     expect(diag.getAttribute('data-open')).toBe('true');
     expect(diag.textContent).toContain('0.globalEnabled: invalid_type (boolean)');
     expect(diag.textContent).not.toContain('"expected"');
+
+    client.listPlugins.mockResolvedValue({
+      plugins: [
+        {
+          id: 'kiki-phone',
+          displayName: 'Kiki Phone',
+          version: '1.0.0',
+          enabled: true,
+          defaultEnabled: false,
+          state: 'ok',
+          hasErrors: false,
+          source: 'local',
+          skillCount: 0,
+          hookCount: 0,
+          mcpServerCount: 0,
+        },
+      ],
+    });
 
     await act(async () => {
       errorBox.querySelector<HTMLButtonElement>('[data-settings-retry]')!.click();

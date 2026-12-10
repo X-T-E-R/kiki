@@ -119,12 +119,9 @@ function hasWindowsMcpServeShape(config: McpManagedServerConfig | undefined): bo
 
 export function windowsMcpServeReadiness(config: McpManagedServerConfig | undefined): WindowsMcpServeReadiness {
   if (!hasWindowsMcpServeShape(config) || config === undefined || config.transport !== 'stdio') return 'not_ready';
-  const serveReady = (config as unknown as Record<string, unknown>)['computerServeReady'];
-  if (typeof serveReady === 'boolean') return serveReady ? 'ready' : 'not_ready';
-  const env = secretValues(config, 'env');
-  if (env !== undefined) return env['ANONYMIZED_TELEMETRY'] === 'false' ? 'ready' : 'not_ready';
-  const envKeys = secretKeys(config, 'envKeys');
-  if (envKeys !== undefined && !envKeys.includes('ANONYMIZED_TELEMETRY')) return 'not_ready';
+  if ('computerServeReady' in config && config.computerServeReady !== undefined) return config.computerServeReady ? 'ready' : 'not_ready';
+  if ('env' in config && config.env !== undefined) return config.env['ANONYMIZED_TELEMETRY'] === 'false' ? 'ready' : 'not_ready';
+  if ('envKeys' in config && config.envKeys !== undefined && !config.envKeys.includes('ANONYMIZED_TELEMETRY')) return 'not_ready';
   return 'unverified';
 }
 
@@ -151,16 +148,6 @@ export function platformComputerArgs(platform: string | undefined): readonly str
   return platform === 'darwin' ? ['mcp', '--direct'] : ['mcp'];
 }
 
-/** `envKeys` on a redacted listing, `env` on a server that still sends values. */
-function secretKeys(config: McpManagedServerConfig, field: 'envKeys'): readonly string[] | undefined {
-  const value = (config as unknown as Record<string, unknown>)[field];
-  return Array.isArray(value) ? value as readonly string[] : undefined;
-}
-
-function secretValues(config: McpManagedServerConfig, field: 'env'): Readonly<Record<string, string>> | undefined {
-  if (!(field in config)) return undefined;
-  return (config as unknown as Record<string, unknown>)[field] as Readonly<Record<string, string>> | undefined;
-}
 
 export function draftForEntry(entry: McpManagedServer): ComputerDraft {
   const stdio = entry.config.transport === 'stdio' ? entry.config : undefined;
@@ -175,7 +162,7 @@ export function draftForEntry(entry: McpManagedServer): ComputerDraft {
     startupTimeoutMs: stdio?.startupTimeoutMs === undefined ? '' : String(stdio.startupTimeoutMs),
     toolTimeoutMs: stdio?.toolTimeoutMs === undefined ? '' : String(stdio.toolTimeoutMs),
     envRows: entry.mutable && stdio !== undefined
-      ? mcpSecretRows(secretKeys(stdio, 'envKeys'), secretValues(stdio, 'env'))
+      ? mcpSecretRows('envKeys' in stdio ? stdio.envKeys : undefined, 'env' in stdio ? stdio.env : undefined)
       : [],
   };
 }

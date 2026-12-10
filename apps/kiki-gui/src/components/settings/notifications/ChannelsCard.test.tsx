@@ -10,6 +10,8 @@ import type { ImProviderKind, ImSessionSnapshot } from '@kiki/protocol';
 import { I18nProvider } from '../../../i18n';
 import { clearToasts, getToasts } from '../../../lib/toasts';
 import { createImSettingsFixture, imChannelSnapshot, imSettingsSnapshot } from '../../../../fixtures/im-channels.fixture';
+import { ConnectionContext, type ConnectionValue } from '../../../state/connection';
+import { IM_KEY } from './imModel';
 import { ChannelsCard } from './ChannelsCard';
 
 let fixture = createImSettingsFixture();
@@ -55,8 +57,8 @@ const notifications = {
   listProviders: async () => [],
   listDeliveries: async () => [],
 };
-vi.mock('../../../state/connection', () => ({
-  useConnection: () => ({
+function connectionValue(): ConnectionValue {
+  return {
     scopeId: 'fixture',
     client: {
       ...fixture.client,
@@ -110,8 +112,8 @@ vi.mock('../../../state/connection', () => ({
         return configState;
       },
     },
-  }),
-}));
+  } as unknown as ConnectionValue;
+}
 
 const empty: ImSessionSnapshot = { policy: { allowed: true, default_enabled: true }, instances: [], bindings: [], discoveries: [], strangers: [], voice_fallbacks: 0 };
 const roots: Root[] = [];
@@ -154,13 +156,15 @@ async function render(width = '1100px') {
   clients.push(client);
   await act(async () => {
     root.render(
-      <MemoryRouter>
-        <QueryClientProvider client={client}>
-          <I18nProvider>
-            <Harness />
-          </I18nProvider>
-        </QueryClientProvider>
-      </MemoryRouter>,
+      <ConnectionContext.Provider value={connectionValue()}>
+        <MemoryRouter>
+          <QueryClientProvider client={client}>
+            <I18nProvider>
+              <Harness />
+            </I18nProvider>
+          </QueryClientProvider>
+        </MemoryRouter>
+      </ConnectionContext.Provider>,
     );
   });
   await act(settle);
@@ -1129,15 +1133,15 @@ describe('ChannelsCard two-way accounts', () => {
     // binding-group starts with binding_scope: 'sender'
     fixture = createImSettingsFixture(state);
     await render(); const container = await openFirstAccount(document.body);
-    const group = binding(container, 'binding-group');
+    const group = () => binding(container, 'binding-group');
     const updateSpy = vi.spyOn(fixture.client.imSessions, 'updateBinding');
 
-    await click(group, '[data-im-binding-options-toggle]');
-    expect(group.querySelector('[data-im-binding-scope="sender"]')?.getAttribute('aria-pressed')).toBe('true');
-    expect(group.querySelector<HTMLButtonElement>('[data-im-binding-scope="topic"]')?.disabled).toBe(true);
+    await click(group(), '[data-im-binding-options-toggle]');
+    expect(group().querySelector('[data-im-binding-scope="sender"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(group().querySelector<HTMLButtonElement>('[data-im-binding-scope="topic"]')?.disabled).toBe(true);
 
     // 1. Expand scope: sender -> chat (SCOPE_RANK 1 -> 3). Runs at once, no modal.
-    await click(group, '[data-im-binding-scope="chat"]');
+    await click(group(), '[data-im-binding-scope="chat"]');
     expect(updateSpy).toHaveBeenCalledTimes(1);
     expect(updateSpy).toHaveBeenLastCalledWith('binding-group', {
       binding_scope: 'chat',
@@ -1162,10 +1166,10 @@ describe('ChannelsCard two-way accounts', () => {
       ...fixture.read(),
       bindings: fixture.read().bindings.map((b) => b.id === 'binding-group' ? { ...b, binding_scope: 'chat', group_policy: { wake: 'mention' } } : b),
     });
-    await act(settle);
+    await act(async () => { await clients.at(-1)!.invalidateQueries({ queryKey: IM_KEY }); });
 
     // 2. Reduce scope: chat -> sender (SCOPE_RANK 3 -> 1). Direct mutation without confirmation dialog
-    await click(group, '[data-im-binding-scope="sender"]');
+    await click(group(), '[data-im-binding-scope="sender"]');
     expect(updateSpy).toHaveBeenCalledTimes(3);
     expect(updateSpy).toHaveBeenLastCalledWith('binding-group', {
       binding_scope: 'sender',
@@ -1176,16 +1180,17 @@ describe('ChannelsCard two-way accounts', () => {
       ...fixture.read(),
       bindings: fixture.read().bindings.map((b) => b.id === 'binding-group' ? { ...b, binding_scope: 'chat', group_policy: { wake: 'mention' } } : b),
     });
-    await act(settle);
-    await click(group, '[data-im-binding-wake="always"]');
+    await act(async () => { await clients.at(-1)!.invalidateQueries({ queryKey: IM_KEY }); });
+    await click(group(), '[data-im-binding-wake="always"]');
     expect(updateSpy).toHaveBeenCalledTimes(4);
     expect(updateSpy).toHaveBeenLastCalledWith('binding-group', {
       group_policy: { wake: 'always' },
     });
-    await click(group, '[data-im-binding-wake="mention"]');
-    group.querySelector<HTMLInputElement>('[data-im-prefixes="data-im-binding"]')!.focus();
-    await input(group, '[data-im-prefixes="data-im-binding"]', 'Kiki:');
-    await act(async () => { group.querySelector<HTMLInputElement>('[data-im-prefixes="data-im-binding"]')!.blur(); await settle(); });
+    await click(group(), '[data-im-binding-wake="mention"]');
+    await vi.waitFor(() => expect(group().querySelector('[data-im-prefixes="data-im-binding"]')).not.toBeNull());
+    group().querySelector<HTMLInputElement>('[data-im-prefixes="data-im-binding"]')!.focus();
+    await input(group(), '[data-im-prefixes="data-im-binding"]', 'Kiki:');
+    await act(async () => { group().querySelector<HTMLInputElement>('[data-im-prefixes="data-im-binding"]')!.blur(); await settle(); });
     expect(updateSpy).toHaveBeenLastCalledWith('binding-group', {
       group_policy: { wake: 'mention', prefixes: ['Kiki:'] },
     });
@@ -1310,43 +1315,43 @@ describe('ChannelsCard two-way accounts', () => {
     const updateSpy = vi.spyOn(fixture.client.imSessions, 'updateBinding');
     await render();
     const container = await openFirstAccount(document.body);
-    const group = binding(container, 'binding-group');
+    const group = () => binding(container, 'binding-group');
 
-    await click(group, '[data-im-binding-options-toggle]');
-    expect(group.querySelector('[data-im-binding-wake="mention"]')?.getAttribute('aria-pressed')).toBe('true');
+    await click(group(), '[data-im-binding-options-toggle]');
+    expect(group().querySelector('[data-im-binding-wake="mention"]')?.getAttribute('aria-pressed')).toBe('true');
 
     // Switch to specific members ('senders'): pre-populates binding's sender ('ou_alice')
-    await click(group, '[data-im-binding-wake="senders"]');
+    await click(group(), '[data-im-binding-wake="senders"]');
     expect(updateSpy).toHaveBeenLastCalledWith('binding-group', {
       group_policy: { wake: 'senders', senders: ['ou_alice'] },
     });
-    expect(group.querySelector('[data-im-sender-chip="ou_alice"]')?.textContent).toContain('Alice');
-    expect(group.querySelector('[data-im-sender-hint="feishu_app"]')?.textContent).toContain('open_id');
+    await vi.waitFor(() => expect(group().querySelector('[data-im-sender-chip="ou_alice"]')?.textContent).toContain('Alice'));
+    expect(group().querySelector('[data-im-sender-hint="feishu_app"]')?.textContent).toContain('open_id');
 
     // Recognized members from discoveries ('ou_bob') and strangers ('ou_carol') appear as quick picks
-    expect(group.querySelector('[data-im-sender-pick="ou_bob"]')?.textContent).toContain('Bob');
-    expect(group.querySelector('[data-im-sender-pick="ou_carol"]')?.textContent).toContain('Carol');
-    await click(group, '[data-im-sender-pick="ou_bob"]');
+    expect(group().querySelector('[data-im-sender-pick="ou_bob"]')?.textContent).toContain('Bob');
+    expect(group().querySelector('[data-im-sender-pick="ou_carol"]')?.textContent).toContain('Carol');
+    await click(group(), '[data-im-sender-pick="ou_bob"]');
     expect(updateSpy).toHaveBeenLastCalledWith('binding-group', {
       group_policy: { wake: 'senders', senders: ['ou_alice', 'ou_bob'] },
     });
 
     // Manual platform ID fallback entry (comma separated)
-    await input(group, '[data-im-sender-input="data-im-binding"]', 'ou_manual_1, ou_manual_2');
-    await click(group, '[data-im-sender-add="data-im-binding"]');
+    await input(group(), '[data-im-sender-input="data-im-binding"]', 'ou_manual_1, ou_manual_2');
+    await click(group(), '[data-im-sender-add="data-im-binding"]');
     expect(updateSpy).toHaveBeenLastCalledWith('binding-group', {
       group_policy: { wake: 'senders', senders: ['ou_alice', 'ou_bob', 'ou_manual_1', 'ou_manual_2'] },
     });
 
     // Collapse and reopen the binding editor to verify persisted state
-    await click(group, '[data-im-binding-options-toggle]');
-    expect(group.querySelector('[data-im-binding-details="binding-group"]')?.hasAttribute('hidden')).toBe(true);
-    await click(group, '[data-im-binding-options-toggle]');
-    expect(group.querySelector('[data-im-binding-wake="senders"]')?.getAttribute('aria-pressed')).toBe('true');
-    expect(group.querySelector('[data-im-sender-chip="ou_manual_1"]')).not.toBeNull();
+    await click(group(), '[data-im-binding-options-toggle]');
+    expect(group().querySelector('[data-im-binding-details="binding-group"]')?.hasAttribute('hidden')).toBe(true);
+    await click(group(), '[data-im-binding-options-toggle]');
+    expect(group().querySelector('[data-im-binding-wake="senders"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(group().querySelector('[data-im-sender-chip="ou_manual_1"]')).not.toBeNull();
 
     // Remove a member and verify edit save
-    await click(group, '[data-im-sender-remove="ou_alice"]');
+    await click(group(), '[data-im-sender-remove="ou_alice"]');
     expect(updateSpy).toHaveBeenLastCalledWith('binding-group', {
       group_policy: { wake: 'senders', senders: ['ou_bob', 'ou_manual_1', 'ou_manual_2'] },
     });

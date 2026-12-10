@@ -82,7 +82,9 @@ describe('AgentRoster busy state', () => {
     const container = await renderRoster(forest);
     const text = container.textContent ?? '';
     expect(text).toContain('composer_v6');
-    expect(text).toContain('Working');
+    const child = container.querySelector('[data-agent-id="child-1"]');
+    expect(child?.getAttribute('data-roster-bucket')).toBe('running');
+    expect(child?.querySelector('[data-agent-status]')?.textContent).toMatch(/^\d+s$/);
     expect(text).not.toContain('Background');
   });
 });

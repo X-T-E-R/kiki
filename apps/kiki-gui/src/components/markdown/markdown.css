@@ -290,7 +290,7 @@
   margin-bottom: 4px;
   font-family: var(--font-sans);
   font-size: 13px;
-  font-weight: 600;
+  font-weight: var(--font-weight-bold);
   line-height: 1.4;
   color: var(--kiki-alert-accent);
 }
@@ -768,7 +768,7 @@
 .kiki-md .kiki-md-card-label {
   font-family: var(--font-sans);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: var(--font-weight-bold);
   color: var(--color-ink-faint);
   overflow-wrap: break-word;
 }

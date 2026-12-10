@@ -80,7 +80,7 @@ async function reconnect({ page, webUrl, fixtureUrl, control, shot }) {
     await page.waitForFunction(() => window.__desktopReconnectProof.discoveries >= 2 && document.querySelector('[data-app-banner] button:not([disabled])'));
     const bannerBefore = await page.locator('[data-app-banner]').evaluate((node) => ({ text: node.textContent, height: node.getBoundingClientRect().height, top: document.querySelector('[data-transcript-scroll]').scrollTop }));
     assert(!bannerBefore.text.includes('No second service'), 'raw production diagnostics belong in details, not the banner');
-    await page.locator('[data-app-banner] button').click();
+    await page.locator('[data-app-banner] [data-banner-details]').click();
     await page.locator('[role="dialog"] pre', { hasText: 'This space still has a starting, draining or unreachable service.' }).waitFor();
     await shot('desktop-reconnect-diagnostic');
     await page.keyboard.press('Escape');

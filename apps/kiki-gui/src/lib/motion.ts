@@ -93,20 +93,16 @@ export function useLifeChanged(markId: string, life: LifeState | undefined): boo
 let visibilityGuardInstalled = false;
 
 /**
- * Mirror `document.visibilityState === 'hidden'` onto `<html data-kiki-doc-hidden>`
- * so infinite compositor animations pause automatically while the window or tab
- * is hidden, preventing idle WebView2 GPU burn.
+ * Pause decorative loops when the document is hidden or its window loses focus.
  */
 export function installDocumentVisibilityMotionGuard(): void {
   if (visibilityGuardInstalled || typeof document === 'undefined') return;
   visibilityGuardInstalled = true;
   const sync = () => {
-    if (document.visibilityState === 'hidden') {
-      document.documentElement.dataset['kikiDocHidden'] = 'true';
-    } else {
-      delete document.documentElement.dataset['kikiDocHidden'];
-    }
+    document.documentElement.classList.toggle('kiki-motion-inactive', document.hidden || !document.hasFocus());
   };
   sync();
   document.addEventListener('visibilitychange', sync);
+  window.addEventListener('blur', sync);
+  window.addEventListener('focus', sync);
 }

@@ -67,8 +67,18 @@ describe('N2 reading snapshots', () => {
     const persisted = sessionStorage.getItem('kiki.navHistory.v1')!;
     expect(persisted).not.toMatch(/private-message|private-token|private-draft|removed/);
     const preview = getReadingSnapshot(visit.visitId, previewSnapshotKey('example'));
-    expect(preview).toEqual({ tabsState: { tabs: [{ kind: 'file', path: '/example.md' }, { kind: 'panel', agentId: 'child', title: undefined }], active: 'panel:child' }, panelOpen: true,
-      positions: { '/example.md': { top: 87, left: undefined }, 'panel:child': { top: 120, left: undefined } } });
+    expect(preview).toEqual({
+      tabsState: {
+        tabs: [
+          { kind: 'resource', resource: { name: 'example.md', type: 'markdown',
+            source: { kind: 'host-file', path: '/example.md' }, origin: { path: '/example.md', trusted: true } } },
+          { kind: 'panel', agentId: 'child', title: undefined },
+        ],
+        active: 'panel:child',
+      },
+      panelOpen: true,
+      positions: { 'file:/example.md': { top: 87, left: undefined }, 'panel:child': { top: 120, left: undefined } },
+    });
     expect(readTimelineSnapshot({ ...reading('row'), anchor: { atEnd: false, offset: Infinity } })).toBeUndefined();
     expect(readPreviewSnapshot({ tabsState: { tabs: [] }, panelOpen: true })?.panelOpen).toBe(false);
   });

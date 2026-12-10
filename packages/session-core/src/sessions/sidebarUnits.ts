@@ -170,8 +170,9 @@ export function compareSidebarUnits(
   return ka === kb ? 0 : kb < ka ? -1 : 1;
 }
 
-function patchSidebarRowWorkChanged(row: SidebarRow, change: SessionWorkChangedPatch): SidebarRow {
-  if (row.id !== change.sessionId) return row;
+function patchSidebarRowWorkChanged(row: SidebarRow, changes: SessionWorkChangedPatch | ReadonlyMap<string, SessionWorkChangedPatch>): SidebarRow {
+  const change = 'sessionId' in changes ? changes : changes.get(row.id);
+  if (change === undefined || row.id !== change.sessionId) return row;
   const attention_cursor = mergeAttentionCursor(row.attention_cursor, change.attention_cursor);
   const nextPending = change.pending_interaction === 'none' ? undefined : change.pending_interaction;
   const nextMainActive = change.main_turn_active ? true : undefined;
@@ -201,7 +202,7 @@ function patchSidebarRowWorkChanged(row: SidebarRow, change: SessionWorkChangedP
 /** Patch status/attention fields in place without reordering units or cloning untouched rows/pages. */
 export function patchSidebarUnitWorkChanged(
   old: SidebarUnitPagesData | undefined,
-  change: SessionWorkChangedPatch,
+  changes: SessionWorkChangedPatch | ReadonlyMap<string, SessionWorkChangedPatch>,
 ): SidebarUnitPagesData | undefined {
   if (old === undefined || old === null || !Array.isArray(old.pages)) return old;
   let pagesChanged = false;
@@ -209,14 +210,14 @@ export function patchSidebarUnitWorkChanged(
     let unitsChanged = false;
     const nextUnits = page.units.map((unit): SidebarUnit => {
       if (unit.kind === 'session') {
-        const nextRow = patchSidebarRowWorkChanged(unit.row, change);
+        const nextRow = patchSidebarRowWorkChanged(unit.row, changes);
         if (nextRow === unit.row) return unit;
         unitsChanged = true;
         return { ...unit, row: nextRow };
       }
       let membersChanged = false;
       const nextMembers = unit.members.map((member) => {
-        const nextMember = patchSidebarRowWorkChanged(member, change);
+        const nextMember = patchSidebarRowWorkChanged(member, changes);
         if (nextMember !== member) membersChanged = true;
         return nextMember;
       });

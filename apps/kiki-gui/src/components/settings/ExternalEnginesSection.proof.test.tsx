@@ -104,7 +104,7 @@ describe('external engine enable proof', () => {
     };
 
     expect([...container.querySelectorAll<HTMLElement>('[data-engine-row]')].map((row) => row.dataset['engineRow']))
-      .toEqual(['codex-app-server', 'missing-acp', 'pending-acp']);
+      .toEqual(['codex-app-server', 'pending-acp', 'missing-acp']);
     expect(container.querySelector('[data-engine-row="codex-app-server"]')?.getAttribute('data-engine-health')).toBe('warning');
     expect(container.querySelector('[data-engine-row="missing-acp"]')?.getAttribute('data-engine-health')).toBe('missing');
 

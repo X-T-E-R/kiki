@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   DESKTOP_OVERRIDE_STORAGE_KEY,
+  desktopWorkbenchPath,
   mobileChatPath,
   normalizeDeepLinkRoute,
   shouldUseMobileShell,
@@ -32,6 +33,17 @@ describe('normalizeDeepLinkRoute', () => {
     expect(normalizeDeepLinkRoute('', true)).toBe('/m/assistant');
     expect(normalizeDeepLinkRoute('/m/c/remote%3Ax/s1', true)).toBe('/m/c/remote%3Ax/s1');
   });
+
+  it.each([['/p/lab', 'remote:lab'], ['/h/study', 'study'], ['', 'local']])(
+    'keeps the agent and block when switching shells from %s',
+    (prefix, spaceKey) => {
+      const desktop = `${prefix}/s/s1/agent/a%2F1?block=b%2F2`;
+      const mobile = normalizeDeepLinkRoute(desktop, true);
+      const [path, search] = mobile.split('?');
+      expect(path).toBe(mobileChatPath(spaceKey, 's1'));
+      expect(desktopWorkbenchPath('s1', spaceKey, search)).toBe(desktop + '&desktop=1');
+    },
+  );
 
   it('leaves desktop routes untouched outside the mobile shell', () => {
     expect(normalizeDeepLinkRoute('/s/abc', false)).toBe('/s/abc');

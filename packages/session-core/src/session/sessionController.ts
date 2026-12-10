@@ -96,7 +96,7 @@ import { isSteerDeliveredBeforeCutTail, isSteerSettled, newSteerPromptId, withPe
 import type { DurableIngressItem, QueuedPromptMeta } from './transcript/types';
 import type { AgentForest, AgentTreeNode } from './agentTree';
 import { messageContentSchema } from '@kiki/protocol';
-import { forgetUnconfirmedSubmission, preserveSubmission } from '../composer/submissionRecovery';
+import { captureSubmissionKey, forgetUnconfirmedSubmission, preserveSubmission } from '../composer/submissionRecovery';
 
 function stampIngressAgent(item: DurableIngressItem, agentId: string): DurableIngressItem {
   if (item.agent_id !== undefined || agentId === MAIN_AGENT_ID) return item;
@@ -533,6 +533,7 @@ export class SendNowError extends Error {
 
 export class SessionController {
   private readonly client: SessionTransport;
+  private readonly submissionKey: string;
   private viewHandle: SessionViewSubscription | undefined;
   private viewAttachPending = false;
   private connectionGeneration: number | undefined;
@@ -683,10 +684,11 @@ export class SessionController {
     client: SessionTransport,
     private readonly view: SessionViewFacade,
     sessionId: string,
-    options: { scheduler?: PublicationScheduler; rewriteResetTimeoutMs?: number; ephemeral?: boolean; persistenceHint?: 'temporary' | 'saved' | 'unknown' } = {},
+    options: { scopeId?: string; scheduler?: PublicationScheduler; rewriteResetTimeoutMs?: number; ephemeral?: boolean; persistenceHint?: 'temporary' | 'saved' | 'unknown' } = {},
   ) {
     this.client = client;
     this.sessionId = sessionId;
+    this.submissionKey = captureSubmissionKey(sessionId, options.scopeId);
     this.ephemeralHint = options.ephemeral;
     this.persistenceHint = options.persistenceHint ?? (options.ephemeral === undefined ? 'unknown' : options.ephemeral ? 'temporary' : 'saved');
     this.scheduler = options.scheduler ?? browserScheduler;
@@ -2674,7 +2676,7 @@ export class SessionController {
   private setDurableIngress(records: readonly DurableIngressItem[]): void {
     for (const record of records) {
       const recordAgent = record.agent_id ?? MAIN_AGENT_ID;
-      if (record.admission !== undefined) forgetUnconfirmedSubmission(this.sessionId, record.prompt_id, recordAgent);
+      if (record.admission !== undefined) forgetUnconfirmedSubmission(this.submissionKey, record.prompt_id, recordAgent);
       if (record.admission === 'failed' || record.admission === 'cancelled' || record.delivery_state === 'failed' || record.delivery_state === 'cancelled' ||
           (record.admission === 'admitted' && record.delivery_state === 'queued')) {
         this.reconcileSteerOutcome(recordAgent, record.prompt_id, this.settledSteerOutcome(recordAgent, record.prompt_id));
@@ -2862,7 +2864,7 @@ export class SessionController {
     }, agentId);
     const admissionRejected = result.admission === 'failed' || result.admission === 'cancelled';
     const targetAgent = (result as DurableIngressItem).agent_id ?? body.agent_id ?? agentId;
-    forgetUnconfirmedSubmission(this.sessionId, promptId, targetAgent);
+    forgetUnconfirmedSubmission(this.submissionKey, promptId, targetAgent);
     const stamped = stampIngressAgent(result, targetAgent);
     if (result.admission !== undefined) {
       this.setDurableIngress([
@@ -5554,7 +5556,7 @@ export class SessionController {
     const content = input.content ?? [{ type: 'text' as const, text: input.text }];
     const promptId = input.promptId ?? newSteerPromptId();
     const durable = this.usesDurableSubmission();
-    const preservation = preserveSubmission({ sessionId: this.sessionId, agentId: MAIN_AGENT_ID, promptId, content, createdAt: new Date().toISOString() }, { persist: durable, inFlight: true });
+    const preservation = preserveSubmission({ sessionId: this.submissionKey, agentId: MAIN_AGENT_ID, promptId, content, createdAt: new Date().toISOString() }, { persist: durable, inFlight: true });
     input.onPreservation?.(preservation.persisted);
     let result: PromptSubmitResult;
     try {
@@ -5870,7 +5872,7 @@ export class SessionController {
       throw error;
     });
     this.clearPendingSteer(agentId, promptId);
-    forgetUnconfirmedSubmission(this.sessionId, promptId, agentId);
+    forgetUnconfirmedSubmission(this.submissionKey, promptId, agentId);
     if (agentId === MAIN_AGENT_ID) {
       this.unprojectedQueueReceipts.delete(promptId);
       this.acceptedSteerContents.delete(promptId);
@@ -6295,7 +6297,7 @@ export class SessionController {
     const content = input.content ?? [{ type: 'text' as const, text: input.text }];
     const projection = projectMessageContent(content);
     const durable = this.usesDurableSubmission();
-    const preservation = preserveSubmission({ sessionId: this.sessionId, agentId, promptId, content, createdAt: new Date().toISOString() }, { persist: durable, inFlight: true });
+    const preservation = preserveSubmission({ sessionId: this.submissionKey, agentId, promptId, content, createdAt: new Date().toISOString() }, { persist: durable, inFlight: true });
     input.onPreservation?.(preservation.persisted);
     this.setPendingSteer(agentId, {
       promptId,

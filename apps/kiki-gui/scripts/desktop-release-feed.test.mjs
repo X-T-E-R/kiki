@@ -2,10 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
-  compareSemver,
   feedRequestHeaders,
   generateUpdaterFeeds,
-  parseSemver,
   selectFeedReleases,
 } from './desktop-release-feed.mjs';
 
@@ -36,10 +34,13 @@ function manifest(version) {
   };
 }
 
-test('compares stable and beta semantic versions', () => {
-  assert.equal(compareSemver(parseSemver('1.3.0'), parseSemver('1.3.0-beta.9')), 1);
-  assert.equal(compareSemver(parseSemver('1.4.0-beta.1'), parseSemver('1.3.9')), 1);
-  assert.equal(compareSemver(parseSemver('1.4.0-beta.10'), parseSemver('1.4.0-beta.2')), 1);
+test('preserves build metadata and compares numeric prereleases when selecting manifests', async () => {
+  const releases = [release('1.4.0-beta.2'), release('1.4.0-beta.10+build.1'), release('v2.0.0')];
+  const feeds = await generateUpdaterFeeds(releases, async () => ({
+    ok: true, json: async () => manifest('1.4.0-beta.10+build.1'),
+  }));
+  assert.equal(feeds.beta.version, '1.4.0-beta.10+build.1');
+  assert.equal(feeds.stable, undefined);
 });
 
 test('publishes documentation without updater feeds before the first release', async () => {

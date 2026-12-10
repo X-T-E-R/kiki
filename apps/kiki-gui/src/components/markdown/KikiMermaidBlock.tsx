@@ -261,7 +261,7 @@ export function KikiMermaidBlock({
               onClick={() => { setMode('diagram'); }}
               className={`inline-flex min-h-6 items-center gap-1 rounded px-2 font-sans text-[11.5px] transition-colors ${
                 mode === 'diagram'
-                  ? 'bg-panel font-medium text-ink shadow-[0_1px_2px_rgb(var(--kiki-shadow-ink)/0.08)]'
+                  ? 'bg-panel text-ink shadow-[0_1px_2px_rgb(var(--kiki-shadow-ink)/0.08)]'
                   : 'text-ink-faint hover:text-ink'
               }`}
             >
@@ -275,7 +275,7 @@ export function KikiMermaidBlock({
               onClick={() => { setMode('code'); }}
               className={`inline-flex min-h-6 items-center gap-1 rounded px-2 font-sans text-[11.5px] transition-colors ${
                 mode === 'code'
-                  ? 'bg-panel font-medium text-ink shadow-[0_1px_2px_rgb(var(--kiki-shadow-ink)/0.08)]'
+                  ? 'bg-panel text-ink shadow-[0_1px_2px_rgb(var(--kiki-shadow-ink)/0.08)]'
                   : 'text-ink-faint hover:text-ink'
               }`}
             >

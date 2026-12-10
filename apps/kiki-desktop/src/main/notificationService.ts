@@ -98,8 +98,9 @@ export class NotificationService extends EventEmitter {
           scope: item.scope,
         });
       }
-    } catch {
-      // Ignore missing or unreadable persisted notification registry.
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT') console.warn('Could not restore desktop notification registry:', code ?? 'invalid registry');
     }
   }
 
@@ -131,7 +132,7 @@ export class NotificationService extends EventEmitter {
       this.persistDirty = false;
       const snapshot = this.buildPersistSnapshot();
       void atomicWriteJson(registryPath, snapshot, { preserveDestinationOnError: true })
-        .catch(() => undefined)
+        .catch((error: NodeJS.ErrnoException) => console.warn('Could not save desktop notification registry:', error.code ?? error.name))
         .finally(() => {
           if (this.persistDirty) {
             flush();

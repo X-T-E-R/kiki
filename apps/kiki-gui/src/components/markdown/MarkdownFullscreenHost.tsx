@@ -157,7 +157,7 @@ function TableFullscreenModal({
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-hairline px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
           <Icon name="table" size={14} className="shrink-0 text-ink-faint" />
-          <span className="truncate font-sans text-[13px] font-semibold text-ink">{title}</span>
+          <span className="truncate font-sans text-[13px] font-bold text-ink">{title}</span>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           <div
@@ -172,7 +172,7 @@ function TableFullscreenModal({
               onClick={() => { setMode('table'); }}
               className={`inline-flex min-h-7 items-center gap-1 rounded px-2 font-sans text-[12px] transition-colors ${
                 mode === 'table'
-                  ? 'bg-panel font-medium text-ink shadow-[0_1px_2px_rgb(var(--kiki-shadow-ink)/0.08)]'
+                  ? 'bg-panel text-ink shadow-[0_1px_2px_rgb(var(--kiki-shadow-ink)/0.08)]'
                   : 'text-ink-faint hover:text-ink'
               }`}
             >
@@ -186,7 +186,7 @@ function TableFullscreenModal({
               onClick={() => { setMode('cards'); }}
               className={`inline-flex min-h-7 items-center gap-1 rounded px-2 font-sans text-[12px] transition-colors ${
                 mode === 'cards'
-                  ? 'bg-panel font-medium text-ink shadow-[0_1px_2px_rgb(var(--kiki-shadow-ink)/0.08)]'
+                  ? 'bg-panel text-ink shadow-[0_1px_2px_rgb(var(--kiki-shadow-ink)/0.08)]'
                   : 'text-ink-faint hover:text-ink'
               }`}
             >
@@ -426,7 +426,7 @@ function MermaidFullscreenModal({
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-hairline px-4 py-2.5">
         <div className="flex items-center gap-2">
           <Icon name="diagram" size={14} className="text-ink-faint" />
-          <span className="font-sans text-[13px] font-semibold text-ink">{t('md.mermaid.modalTitle')}</span>
+          <span className="font-sans text-[13px] font-bold text-ink">{t('md.mermaid.modalTitle')}</span>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           <div className="inline-flex items-center rounded-md border border-hairline bg-paper p-0.5">
@@ -436,7 +436,7 @@ function MermaidFullscreenModal({
               onClick={() => { setViewMode('diagram'); }}
               className={`inline-flex min-h-7 items-center gap-1 rounded px-2 font-sans text-[12px] transition-colors ${
                 viewMode === 'diagram'
-                  ? 'bg-panel font-medium text-ink shadow-[0_1px_2px_rgb(var(--kiki-shadow-ink)/0.08)]'
+                  ? 'bg-panel text-ink shadow-[0_1px_2px_rgb(var(--kiki-shadow-ink)/0.08)]'
                   : 'text-ink-faint hover:text-ink'
               }`}
             >
@@ -449,7 +449,7 @@ function MermaidFullscreenModal({
               onClick={() => { setViewMode('code'); }}
               className={`inline-flex min-h-7 items-center gap-1 rounded px-2 font-sans text-[12px] transition-colors ${
                 viewMode === 'code'
-                  ? 'bg-panel font-medium text-ink shadow-[0_1px_2px_rgb(var(--kiki-shadow-ink)/0.08)]'
+                  ? 'bg-panel text-ink shadow-[0_1px_2px_rgb(var(--kiki-shadow-ink)/0.08)]'
                   : 'text-ink-faint hover:text-ink'
               }`}
             >

@@ -66,8 +66,9 @@ describe('remote scope identity gate', () => {
     expect(test.source.selection).toBe(original);
     expect(test.nativePrepare).not.toHaveBeenCalled();
     expect(prepared.scope).toEqual({ ...scope, serverHomeId: targetHome, connectionRef: id });
-    await prepared.validate('/s/same-session', new AbortController().signal);
-    expect(test.created[0]!.getSession).toHaveBeenCalledWith('same-session');
+    const signal = new AbortController().signal;
+    await prepared.validate('/s/same-session', signal);
+    expect(test.created[0]!.getSession).toHaveBeenCalledWith('same-session', { signal });
     await prepared.commit();
     expect(test.commit).toHaveBeenCalledWith({ config: original.config, persist: false, source: 'remote', scopeId: scope.scopeId,
       connectionId: id, serverHomeId: targetHome }, test.created[0], identity(targetHome));

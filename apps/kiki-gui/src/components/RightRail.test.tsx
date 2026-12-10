@@ -1829,7 +1829,14 @@ describe('RightRail sibling-aware resize clamp', () => {
       vi.spyOn(railAside, 'getBoundingClientRect').mockReturnValue({
         left: 1292, right: 1592, top: 0, bottom: 900, width: 300, height: 900, x: 1292, y: 0, toJSON: () => ({}),
       });
-      const handle = railSlot.querySelector<HTMLElement>('[data-rail-resizer]')!;
+      const handle = railSlot.querySelector<HTMLElement>('[role="separator"][data-rail-resizer]')!;
+      handle.focus();
+      expect(document.activeElement).toBe(handle);
+      await act(async () => {
+        handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+      });
+      expect(railAside.style.getPropertyValue('--kiki-rail-width')).toBe('316px');
+      expect(handle.getAttribute('aria-valuenow')).toBe('316');
       await act(async () => {
         handle.dispatchEvent(new PointerEvent('pointerdown', { button: 0, clientX: 1292, bubbles: true }));
         handle.dispatchEvent(new PointerEvent('pointermove', { clientX: 900, bubbles: true }));

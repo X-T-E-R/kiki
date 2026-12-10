@@ -88,10 +88,13 @@ export interface SessionForkItemsSummary {
 const EMPTY_OFFSHOOTS: readonly TimelineOffshootItem[] = [];
 const EMPTY_BY_BLOCK_ID: ReadonlyMap<string, readonly TimelineOffshootItem[]> = new Map();
 
+export type ForkListRecord = Pick<Session, 'id' | 'title'> &
+  Partial<Pick<Session, 'archived' | 'forked_from' | 'last_prompt' | 'created_at'>>;
+
 export function buildSessionForkItems(input: {
   readonly currentSessionId: string;
   readonly currentSession: Session | undefined;
-  readonly sessions: readonly Session[];
+  readonly sessions: readonly ForkListRecord[];
   readonly untitledLabel: string;
 }): SessionForkItemsSummary {
   const { currentSessionId, currentSession, sessions, untitledLabel } = input;

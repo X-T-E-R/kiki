@@ -161,6 +161,7 @@ describe('TerminalPanel codeFontSize sync', () => {
     expect(term.options['fontSize']).toBe(13);
 
     fit.fit.mockClear();
+    fit.fit.mockImplementation(() => { term.cols = 86; term.rows = 24; });
     resize.mockClear();
 
     await act(async () => {
@@ -169,6 +170,6 @@ describe('TerminalPanel codeFontSize sync', () => {
 
     expect(term.options['fontSize']).toBe(15);
     expect(fit.fit).toHaveBeenCalledTimes(1);
-    expect(resize).toHaveBeenCalledWith('tab-1', 100, 28);
+    expect(resize).toHaveBeenCalledWith('tab-1', 86, 24);
   });
 });

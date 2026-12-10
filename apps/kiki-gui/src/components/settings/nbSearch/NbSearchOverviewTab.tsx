@@ -113,7 +113,7 @@ export function NbSearchOverviewTab({
             className="space-y-1.5 rounded-lg border border-amber-rule/50 bg-amber-card/70 p-3 text-[11.5px] text-amber-ink"
             data-nb-search-compat-warnings
           >
-            <p className="font-medium">{t('st.nbSearch.warnings.title', { count: String(warnings.length) })}</p>
+            <p className="font-bold">{t('st.nbSearch.warnings.title', { count: String(warnings.length) })}</p>
             <p className="text-[11px] text-amber-ink/90">{t('st.nbSearch.warnings.hint')}</p>
             <ul className="space-y-1 pt-0.5 font-mono text-[11px]">
               {warnings.map((warning, index) => (

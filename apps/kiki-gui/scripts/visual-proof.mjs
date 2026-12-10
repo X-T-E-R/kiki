@@ -1889,11 +1889,11 @@ async function scenarioCodexClaudeEngineFacts() {
 }
 
 async function scenarioReconnect() {
-  await selectSession('Fixture: reconnect');
-  await sendPrompt('Start the two-segment stream.');
+  await page.goto(job().link('/s/session_fixture_reconnect'), { waitUntil: 'domcontentloaded' });
+  await sendPrompt('Start the two-segment stream.', 'queue');
   await waitForText('Segment A');
   await page.waitForTimeout(400);
-  await control({ action: 'drop_ws' });
+  await control({ action: 'drop_ws', holdMs: 2500 });
   // 'connecting' → the reconnecting banner; 'closed' → the disconnected
   // variant. Either proves the banner.
   await page.waitForSelector(`text=${S.bannerPattern}`, { timeout: 10_000 });
@@ -1916,8 +1916,7 @@ async function scenarioReconnect() {
   );
   console.log(`[check] segment A occurrences: ${aCount}, segment B occurrences: ${bCount}`);
   if (aCount !== 1 || bCount !== 1) {
-    console.error('[FAIL] duplicated or missing segments after resync');
-    process.exitCode = 1;
+    throw new Error(`Expected one copy of each segment after resync; saw A=${aCount}, B=${bCount}`);
   }
   await shot('reconnect-recovered');
 }
@@ -8549,19 +8548,21 @@ async function scenarioGuiPresetStates() {
         const timing = anim.effect?.getTiming?.();
         return anim.playState === 'running' && timing?.iterations === Infinity;
       }).length;
-      // Verify document-hidden pause guard halts infinite compositor loops.
+      // Verify inactive-document visibility guard halts infinite compositor loops.
       const probe = document.createElement('span');
       probe.className = 'status-dot-busy';
       probe.style.cssText = 'position:fixed;top:0;left:0;width:6px;height:6px;';
       document.body.append(probe);
       const visibleProbeRunning = probe.getAnimations().filter((a) => a.playState === 'running').length;
-      document.documentElement.dataset.kikiDocHidden = 'true';
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+      document.dispatchEvent(new Event('visibilitychange'));
       void probe.offsetHeight;
       const hiddenRunningInfinite = document.getAnimations().filter((anim) => {
         const timing = anim.effect?.getTiming?.();
         return anim.playState === 'running' && timing?.iterations === Infinity;
       }).length;
-      delete document.documentElement.dataset.kikiDocHidden;
+      delete document.hidden;
+      document.dispatchEvent(new Event('visibilitychange'));
       probe.remove();
       resolve({ mutations, layoutShifts, runningInfinite, visibleProbeRunning, hiddenRunningInfinite });
     }, 1200);

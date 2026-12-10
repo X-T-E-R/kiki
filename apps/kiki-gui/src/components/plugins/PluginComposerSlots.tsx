@@ -122,7 +122,7 @@ export async function fetchPluginGuiSlots(
     credentials: connection.config.token.trim() === '' ? 'include' : 'same-origin',
     signal,
   });
-  if (response.status === 404 || response.status === 403 || response.status === 503) return EMPTY_GUI_SLOTS;
+  if (response.status === 404 || response.status === 403) return EMPTY_GUI_SLOTS;
   if (!response.ok) {
     throw new ApiError({
       code: API_CODES.INVALID_RESPONSE,
@@ -153,7 +153,7 @@ export async function fetchPluginGuiSlots(
     });
   }
   const typedEnvelope = envelope as { code: number; msg?: string; data?: unknown };
-  if (typedEnvelope.code === 40301 || typedEnvelope.code === 40401 || typedEnvelope.code === 50301) {
+  if (typedEnvelope.code === 40301 || typedEnvelope.code === 40401) {
     return EMPTY_GUI_SLOTS;
   }
   if (typedEnvelope.code !== 0) {

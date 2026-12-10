@@ -591,7 +591,7 @@ describe('work surfaces — visual proof', () => {
     fixture.response = 'csv';
     await mount(<DocumentTabView source={{ kind: 'workspace', path: 'C:/Documents/vendors.csv' }} sessionId="s1" client={PROOF_CLIENT} />);
     await shoot('preview-csv', 780, 620);
-    expect(container.querySelector('[data-preview-fidelity="source"]')).not.toBeNull();
+    expect(container.querySelector('[data-preview-document][data-format="csv"][data-fidelity="source"]')).not.toBeNull();
     expect(container.textContent).toContain('not as a laid-out page');
   });
 

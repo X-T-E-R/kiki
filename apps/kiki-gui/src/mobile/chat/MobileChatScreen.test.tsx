@@ -8,12 +8,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionViewFacade, SessionViewSignal } from '@kiki/klient/session-view';
 import type { SessionSnapshotResponse } from '@kiki/protocol';
+import { appendToDraft, clearComposerState, readComposerState, readDraft, restorePromptToDraft, writeDraft } from '@kiki/session-core/composer';
+import { SessionController } from '@kiki/session-core/session';
 import { ApiError, API_CODES } from '@kiki/session-core/transport';
 
 import { I18nProvider } from '../../i18n';
 import type { KikiClient } from '../../lib/client';
 import { ControllerRegistryProvider, LiveControllerRegistry } from '../../state/connection';
 import { MobileChatScreen } from './MobileChatScreen';
+
+import './MobileChatWorkspace';
 
 const roots: Root[] = [];
 const containers: HTMLDivElement[] = [];
@@ -42,11 +46,16 @@ function createStubClient(options: {
     agents: [],
     pending_interactions: [],
   };
+  let session = idleSnapshot().session;
   const sessions = {
-    getSession: () => Promise.resolve({ id: 'session_test', title: 'Mobile Test', delivery: 'reply' }),
+    getSession: () => Promise.resolve(session),
   };
   const sessionView = (): SessionViewFacade => ({
-    snapshot: () => options.getSnapshot(),
+    snapshot: async () => {
+      const snapshot = await options.getSnapshot();
+      session = snapshot.session;
+      return snapshot;
+    },
     transcript: {
       page: () => Promise.resolve(emptyTranscriptPage),
       catchUp: () =>
@@ -120,6 +129,215 @@ async function mountMobileChat(client: KikiClient): Promise<HTMLDivElement> {
   return container;
 }
 
+function idleSnapshot(): SessionSnapshotResponse {
+  return {
+    as_of_seq: 1,
+    epoch: 'epoch-1',
+    session: {
+      id: 'session_test',
+      workspace_id: 'wd_test_000000000000',
+      title: 'Recovered Session',
+      created_at: '2026-11-23T00:00:00Z',
+      updated_at: '2026-11-23T00:00:00Z',
+      busy: false,
+      metadata: { cwd: '/repo' },
+      agent_config: { model: '' },
+      usage: {
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_cost_usd: 0,
+        context_tokens: 0,
+        context_limit: 0,
+        turn_count: 0,
+      },
+      permission_rules: [],
+      message_count: 0,
+      last_seq: 0,
+    },
+    messages: { items: [], has_more: false },
+    in_flight_turn: null,
+    pending_approvals: [],
+    pending_questions: [],
+  };
+}
+
+describe('MobileChatScreen drafts', () => {
+  it.each(['failed', 'cancelled', 'admitted'] as const)('clears a submitted draft only on admission: %s', async (admission) => {
+    const content = [
+      { type: 'text' as const, text: 'retain this' },
+      { type: 'file' as const, file_id: 'file-1', name: 'notes.txt', media_type: 'text/plain', size: 8 },
+    ];
+    const receipt = {
+      admission, prompt_id: 'p1', user_message_id: 'u1', status: 'queued' as const,
+      content, created_at: '2026-11-23T00:00:00Z',
+    };
+    const send = vi.spyOn(SessionController.prototype, 'sendPrompt').mockResolvedValue(receipt);
+    const ingress = vi.spyOn(SessionController.prototype, 'getDurableIngress').mockReturnValue([receipt]);
+    try {
+      const container = await mountMobileChat(createStubClient({ getSnapshot: async () => idleSnapshot() }));
+      await vi.waitFor(() => expect(container.querySelector('[data-composer-card]'), container.textContent ?? '').not.toBeNull());
+      await act(async () => { restorePromptToDraft('session_test', content); });
+      await act(async () => { container.querySelector<HTMLButtonElement>('[data-send-ready]')!.click(); });
+      expect(send).toHaveBeenCalledOnce();
+      expect(readDraft('session_test')).toBe(admission === 'admitted' ? '' : 'retain this');
+      expect(readComposerState('session_test').attachments?.map((a) => a.kind)).toEqual(
+        admission === 'admitted' ? [] : ['retained'],
+      );
+    } finally {
+      ingress.mockRestore();
+      send.mockRestore();
+      writeDraft('session_test', '');
+      clearComposerState('session_test');
+    }
+  });
+
+  it('keeps edits and new attachments made while a successful send is pending', async () => {
+    const file = { type: 'file' as const, file_id: 'file-1', name: 'sent.txt', media_type: 'text/plain', size: 8 };
+    const content = [{ type: 'text' as const, text: 'first' }, file];
+    const response = Promise.withResolvers<Awaited<ReturnType<SessionController['sendPrompt']>>>();
+    const send = vi.spyOn(SessionController.prototype, 'sendPrompt').mockReturnValue(response.promise);
+    try {
+      const container = await mountMobileChat(createStubClient({ getSnapshot: async () => idleSnapshot() }));
+      await vi.waitFor(() => expect(container.querySelector('[data-composer-card]'), container.textContent ?? '').not.toBeNull());
+      await act(async () => { restorePromptToDraft('session_test', content); });
+      await act(async () => { container.querySelector<HTMLButtonElement>('[data-send-ready]')!.click(); });
+      expect(send).toHaveBeenCalledOnce();
+      await act(async () => {
+        restorePromptToDraft('session_test', [
+          { type: 'text', text: 'next' }, { ...file, file_id: 'file-2', name: 'new.txt' },
+        ]);
+        response.resolve({
+          admission: 'admitted', prompt_id: 'p1', user_message_id: 'u1', status: 'queued',
+          content, created_at: '2026-11-23T00:00:00Z',
+        });
+      });
+      expect(readDraft('session_test')).toBe('first\n\nnext');
+      expect(readComposerState('session_test').attachments).toMatchObject([{ name: 'new.txt' }]);
+    } finally {
+      send.mockRestore();
+      writeDraft('session_test', '');
+      clearComposerState('session_test');
+    }
+  });
+
+  it('recovers old mobile text and consumes appends to the same session draft as the workbench', async () => {
+    writeDraft('local::session_test', 'unsent');
+    const client = createStubClient({ getSnapshot: async () => idleSnapshot() });
+    const container = await mountMobileChat(client);
+    try {
+      await vi.waitFor(() => expect(container.querySelector('[data-composer-card]'), container.textContent ?? '').not.toBeNull());
+      await act(async () => { appendToDraft('session_test', 'recovered'); });
+      const input = container.querySelector('[data-composer-input]');
+      expect(input instanceof HTMLTextAreaElement ? input.value : input?.textContent).toBe('unsent recovered');
+      expect(readDraft('local::session_test')).toBe('');
+    } finally {
+      writeDraft('session_test', '');
+      writeDraft('local::session_test', '');
+    }
+  });
+});
+
+describe('MobileChatScreen inline approvals', () => {
+  it('retries a rejection with its session scope and note, and submits the chosen external option ID', async () => {
+    let receive!: (signal: SessionViewSignal) => void;
+    const client = createStubClient({
+      getSnapshot: async () => idleSnapshot(),
+      onSubscribe: (listener) => { receive = listener; },
+    });
+    const resolve = vi.fn(async () => {}).mockRejectedValueOnce(new Error('connection lost'));
+    Object.assign(client.sessions, { resolveApproval: resolve });
+    const container = await mountMobileChat(client);
+    await act(async () => {
+      receive({ type: 'transcript', generation: 1, event: {
+        type: 'transcript.reset', session_id: 'session_test', agent_id: 'main', grade: 'delta',
+        cursor: { seq: 1, epoch: 'epoch-1' }, coverage: { kind: 'full', hasMoreOlder: false },
+        snapshot: {
+          items: [], tasks: [], attachments: [], todos: [], prompts: [], meta: {},
+          interactions: [
+            { interactionId: 'write', interactionKind: 'approval', state: 'pending',
+              request: { toolName: 'Write', action: 'Write file' } },
+            { interactionId: 'external', interactionKind: 'approval', state: 'pending',
+              request: { toolName: 'Shell', display: { kind: 'external_permission', summary: 'Run tests',
+                options: [{ id: 'deny', label: 'Decline', kind: 'reject_once' },
+                  { id: 'run-once', label: 'Run once', kind: 'allow_once' }] } } },
+          ],
+        },
+      } });
+    });
+    const card = await vi.waitFor(() => {
+      const el = container.querySelector<HTMLElement>('[data-approval-id="write"]');
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    await act(async () => {
+      card.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+      card.querySelector<HTMLButtonElement>('[data-approval-reject-note]')!.click();
+    });
+    const note = card.querySelector<HTMLInputElement>('[data-approval-note]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(note, 'Keep the file');
+      note.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const reject = card.querySelector<HTMLButtonElement>('[data-approval-reject-send]')!;
+    const expected = { decision: 'rejected', scope: 'session', feedback: 'Keep the file' };
+    await act(async () => { reject.click(); });
+    expect(resolve).toHaveBeenNthCalledWith(1, 'session_test', 'write', expected);
+    expect(card.querySelector('[role="alert"]')).not.toBeNull();
+    expect(reject.disabled).toBe(false);
+    await act(async () => { reject.click(); });
+    expect(resolve).toHaveBeenNthCalledWith(2, 'session_test', 'write', expected);
+    const options = container.querySelectorAll<HTMLButtonElement>('[data-approval-id="external"] [role="radio"]');
+    const choice = [...options].find((button) => button.textContent?.includes('Run once'));
+    expect(choice).toBeDefined();
+    await act(async () => { choice!.click(); });
+    expect(resolve).toHaveBeenNthCalledWith(3, 'session_test', 'external', {
+      decision: 'approved', selected_option_id: 'run-once',
+    });
+  });
+});
+
+describe('MobileChatScreen transcript recovery', () => {
+  it.each(['reply', 'message'] as const)('restores a failed %s prompt into the visible composer', async (delivery) => {
+    const snapshot = idleSnapshot();
+    let receive!: (signal: SessionViewSignal) => void;
+    const container = await mountMobileChat(createStubClient({
+      getSnapshot: async () => ({ ...snapshot, session: { ...snapshot.session, delivery } }),
+      onSubscribe: (listener) => { receive = listener; },
+    }));
+    const text = 'Recover the unsent prompt';
+    try {
+      await act(async () => {
+        receive({ type: 'transcript', generation: 1, event: {
+          type: 'transcript.reset', session_id: 'session_test', agent_id: 'main', grade: 'delta',
+          cursor: { seq: 1, epoch: 'epoch-1' }, coverage: { kind: 'full', hasMoreOlder: false },
+          snapshot: {
+            items: [{ kind: 'marker', markerId: 'model', marker: 'model.switch',
+              payload: { from: 'example/a', to: 'example/b' } }],
+            tasks: [], interactions: [], attachments: [], todos: [], meta: {},
+            prompts: [{ promptId: 'p1', userMessageId: 'u1', status: 'failed',
+              content: [{ type: 'text', text }], createdAt: snapshot.session.created_at }],
+          },
+        } });
+      });
+      const retry = await vi.waitFor(() => {
+        const button = container.querySelector<HTMLButtonElement>('[data-prompt-outcome-retry]');
+        expect(button).not.toBeNull();
+        return button!;
+      });
+      expect(container.querySelector('[data-message-view-row="notice"]') !== null, container.textContent ?? '').toBe(delivery === 'message');
+      expect(retry.closest('[data-mobile-msg="user"]')).not.toBeNull();
+      await act(async () => { retry.click(); });
+      const input = container.querySelector('[data-composer-input]');
+      expect(input instanceof HTMLTextAreaElement ? input.value : input?.textContent).toBe(text);
+      expect(readDraft('session_test')).toBe(text);
+    } finally {
+      writeDraft('session_test', '');
+    }
+  });
+});
+
 describe('MobileChatScreen initial load failures', () => {
   it('replaces loading with an alert and retries transient initial read failures', async () => {
     let attempts = 0;
@@ -128,37 +346,7 @@ describe('MobileChatScreen initial load failures', () => {
       if (attempts === 1) {
         throw new Error('temporary snapshot read failure');
       }
-      return {
-        as_of_seq: 1,
-        epoch: 'epoch-1',
-        session: {
-          id: 'session_test',
-          workspace_id: 'wd_test_000000000000',
-          title: 'Recovered Session',
-          created_at: '2026-11-23T00:00:00Z',
-          updated_at: '2026-11-23T00:00:00Z',
-          busy: false,
-          metadata: { cwd: '/repo' },
-          agent_config: { model: '' },
-          usage: {
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            total_cost_usd: 0,
-            context_tokens: 0,
-            context_limit: 0,
-            turn_count: 0,
-          },
-          permission_rules: [],
-          message_count: 0,
-          last_seq: 0,
-        },
-        messages: { items: [], has_more: false },
-        in_flight_turn: null,
-        pending_approvals: [],
-        pending_questions: [],
-      };
+      return idleSnapshot();
     });
     const container = await mountMobileChat(createStubClient({ getSnapshot }));
 
@@ -302,7 +490,7 @@ describe('MobileChatScreen initial load failures', () => {
     const container = await mountMobileChat(createStubClient({ getSnapshot }));
     await vi.waitFor(
       () => {
-        expect(container.querySelector('[data-composer-card]')).not.toBeNull();
+        expect(container.querySelector('[data-composer-card]'), container.textContent ?? '').not.toBeNull();
       },
       { timeout: 5_000 },
     );

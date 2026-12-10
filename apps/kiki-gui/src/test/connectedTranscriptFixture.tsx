@@ -1,10 +1,14 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { resolve } from 'node:path';
-import { act, useLayoutEffect, type ReactElement, type ReactNode } from 'react';
-import { expect } from 'vitest';
+import { useLayoutEffect, type ReactElement, type ReactNode } from 'react';
 import { browserHost, HostProvider } from '../host';
 import { ConnectionProvider } from '../state/connection';
 import { writeStoredConfig } from '../state/connectionConfig';
+
+function ConnectedSurface({ children, onMount }: { children: ReactNode; onMount: () => void }) {
+  useLayoutEffect(onMount, [onMount]);
+  return children;
+}
 
 export function createConnectedTranscriptFixture() {
   let processHandle: ChildProcess | undefined;
@@ -32,16 +36,9 @@ export function createConnectedTranscriptFixture() {
     start,
     async render(node: ReactNode, paint: (node: ReactElement) => Promise<void>): Promise<void> {
       writeStoredConfig({ url: await start(), token: 'kiki-fixture-token' });
-      let mounted = false;
-      function ConnectedSurface() {
-        useLayoutEffect(() => { mounted = true; }, []);
-        return node;
-      }
-      await paint(<HostProvider host={browserHost}><ConnectionProvider><ConnectedSurface /></ConnectionProvider></HostProvider>);
-      for (let attempt = 0; !mounted && attempt < 100; attempt += 1) {
-        await act(async () => { await new Promise((ready) => setTimeout(ready, 10)); });
-      }
-      expect(mounted).toBe(true);
+      const mounted = Promise.withResolvers<void>();
+      await paint(<HostProvider host={browserHost}><ConnectionProvider><ConnectedSurface onMount={mounted.resolve}>{node}</ConnectedSurface></ConnectionProvider></HostProvider>);
+      await mounted.promise;
     },
     async close(): Promise<void> {
       const child = processHandle;

@@ -7,6 +7,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { clearComposerState, clearStoredDrafts, readComposerState, resetComposerMemoryForTests, resetDraftMemoryForTests, readDraft, writeDraft, writeComposerState, parseSelectionCarryovers, buildAnnotationBlock, type ComposerAttachment, type SelectionAnnotation, type SelectionSourceAnchor } from '@kiki/session-core/composer';
+import { ApiError } from '@kiki/session-core/transport';
 import { SendNowError } from '@kiki/session-core/session';
 import type { AgentTranscriptSnapshot } from '@kiki/transcript';
 import type { MessageContent } from '@kiki/protocol';
@@ -368,7 +369,12 @@ describe('session selection annotations', () => {
       const text = textParts.map((part) => part.text).join('\n');
       const sentPresentation = contentTextPresentation(content, '\n');
       const assertContent = async (row: Element, timeline = true) => {
-        expect(row.textContent).toContain(prose);
+        if (!selections && timeline) {
+          expect(row.querySelector('blockquote')?.textContent?.trim()).toBe('A literal quoted line');
+          expect(row.textContent).toContain('Check this image.');
+        } else {
+          expect(row.textContent).toContain(prose);
+        }
         for (const text of hidden) expect(row.textContent).not.toContain(text);
         expect(row.textContent).not.toContain('Attached file');
         expect(row.querySelector('[data-thread-ref-chip="session_reference"]')?.getAttribute('href')).toBe('/s/session_reference');
@@ -385,6 +391,8 @@ describe('session selection annotations', () => {
           expect(row.querySelector('[data-ref-chip="subagent"]')?.textContent).toBe('@reviewer');
           const media = row.querySelector('[data-user-media]')!;
           expect(media.querySelector('img')?.getAttribute('src')).toBe(`data:image/png;base64,${image}`);
+          const play = media.querySelector<HTMLButtonElement>('[data-inline-video-facade]');
+          if (play !== null) await act(async () => { play.click(); });
           expect(media.querySelector('video')?.getAttribute('src')).toBe('https://example.test/example.mp4');
           expect(media.querySelector('video')?.hasAttribute('controls')).toBe(true);
           expect(media.textContent).toContain('report.txt');
@@ -875,6 +883,9 @@ describe('session selection annotations', () => {
         expect(composerProps().value).toBe('QUEUED TEXT');
         expect(composerProps().queueEditing).toBe(true);
         await act(async () => { container.querySelector<HTMLButtonElement>('[data-switch-b]')!.click(); });
+        expect(composerProps().queueEditing).toBe(false);
+        expect(currentDraft()).not.toBe('QUEUED TEXT');
+        expect(currentAnnotations()).toEqual([]);
         expect(readDraft('session-a')).toBe('ORIGINAL UNSENT DRAFT');
         expect(readComposerState('session-a').annotations).toEqual(parkedSelections);
         expect(queueStub.holds.at(-1)).toMatchObject({ held: false, draft: 'ORIGINAL UNSENT DRAFT', annotations: parkedSelections });
@@ -901,7 +912,7 @@ describe('session selection annotations', () => {
       const captured = submit.calls[0]!.input;
       const yAttachment: ComposerAttachment = { kind: 'retained', name: 'y.txt', content: { type: 'file', file_id: 'y-file', name: 'y.txt', media_type: 'text/plain', size: 2 } };
       await act(async () => { composerProps().onChange('NEW Y'); composerProps().onChangeAttachments([yAttachment]); });
-      await act(async () => { submit.calls[0]!.reject(new Error('offline')); await sent; });
+      await act(async () => { submit.calls[0]!.reject(new ApiError({ code: -1, msg: 'offline', data: null, source: 'transport' })); await sent; });
       // Unknown delivery keeps the captured identity on the pending row: one
       // retry affordance there, and no duplicate toast action beside it.
       expect(getToasts()).toEqual([]);
@@ -919,7 +930,7 @@ describe('session selection annotations', () => {
       expect(composerProps().value).toBe('NEW Y');
       if (retryFails) {
         await act(async () => { submit.calls[1]!.reject(new Error('prompt_id already in use')); });
-        expect(pendingRetry()).not.toBeNull();
+        expect(getToasts().at(-1)?.retry?.run).toBeTypeOf('function');
         expect(currentAnnotations()).toHaveLength(1);
       } else {
         await act(async () => { submit.calls[1]!.resolve(accepted('running')); });
@@ -945,7 +956,9 @@ describe('session selection annotations', () => {
       await act(async () => { submit.calls[0]!.reject(new Error('rejected')); await sent; });
       expect(composerProps().value).toBe('X');
       expect(currentAnnotations()).toHaveLength(1);
-      await act(async () => { pendingRetry()!.click(); });
+      const retry = getToasts().at(-1)?.retry;
+      expect(retry).toBeDefined();
+      await act(async () => { retry!.run(); });
       expect(composerProps().value).toBe('');
       expect(currentAnnotations()).toEqual([]);
       expect(submit.calls[1]!.input?.promptId).toBe(submit.calls[0]!.input?.promptId);

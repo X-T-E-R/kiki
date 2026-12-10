@@ -258,7 +258,7 @@ export function PortableSpacesCard({
           pushToast({ tone: 'info', text });
         } else {
           const count = commit.appliedIds.length + commit.deletedIds.length;
-          const text = t('st.portable.syncUpdated', { name: source.label, count });
+          const text = t('st.portable.syncUpdated', { name: source.label, count, skipped: commit.skippedIds.length });
           setFeedback({ tone: 'success', text });
           pushToast({ tone: 'success', text });
         }
@@ -763,12 +763,12 @@ export function PortableSpacesCard({
       text = t('st.portable.center.updateSaved', { name: result.result.source.label });
     } else if (result.commit.kind === 'once') {
       const count = result.commit.appliedIds.length + result.commit.deletedIds.length;
-      text = t('st.portable.center.importOnceDone', { count });
+      text = t('st.portable.center.importOnceDone', { count, skipped: result.commit.skippedIds.length });
     } else {
       const count = result.commit.appliedIds.length + result.commit.deletedIds.length;
       text = result.commit.status === 'not_modified'
         ? t('st.portable.syncNotModified', { name: result.commit.source.label })
-        : t('st.portable.subscribeDone', { name: result.commit.source.label, count });
+        : t('st.portable.subscribeDone', { name: result.commit.source.label, count, skipped: result.commit.skippedIds.length });
     }
     setFeedback({ tone: 'success', text });
     pushToast({

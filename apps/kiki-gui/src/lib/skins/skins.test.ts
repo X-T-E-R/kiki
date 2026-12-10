@@ -5,7 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { DEFAULT_SPACE_PREFERENCES, type SpaceDetail } from '@kiki/protocol';
+import { DEFAULT_SPACE_PREFERENCES, SKIN_COLOR_TOKENS, type SpaceDetail } from '@kiki/protocol';
 import type { KikiClient } from '../client';
 import { clearSpaceAuthority, configureSpaceAuthority, configureSpacePreferencePorts } from '../spaceAuthority';
 import { skinPrefsSnapshot } from './store';
@@ -75,7 +75,7 @@ describe('built-in skins', () => {
     for (const skin of BUILTIN_SKINS) {
       expect(declaredVariants(skin)).toEqual(['light', 'dark']);
       for (const mode of ['light', 'dark'] as const) {
-        expect(Object.keys(skin.variants[mode]!.colors!)).toHaveLength(36);
+        expect(Object.keys(skin.variants[mode]!.colors!).sort()).toEqual([...SKIN_COLOR_TOKENS].sort());
       }
     }
     expect(findBuiltinSkin(DEFAULT_SKIN_ID)?.variants.dark?.colors?.paper).toBe('#1B2226');

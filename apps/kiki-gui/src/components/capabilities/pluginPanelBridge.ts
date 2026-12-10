@@ -24,7 +24,6 @@ export interface PanelRequest {
   readonly url?: unknown;
   readonly stream?: unknown;
   readonly prerequisiteId?: unknown;
-  readonly consent?: unknown;
   readonly values?: unknown;
 }
 

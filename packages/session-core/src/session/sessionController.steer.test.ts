@@ -1341,6 +1341,7 @@ describe('queued submit acknowledgement before transcript recovery', () => {
     };
     const controller = new SessionController(client as unknown as SessionTransport, view, 'session_test', {
       scheduler: { schedule: (callback: () => void) => { queueMicrotask(callback); return 1; }, cancel: () => {} },
+      scopeId: 'remote:lab',
     });
     await controller.open();
     await deliver(controller, resetEvent('main', {
@@ -1379,9 +1380,19 @@ describe('queued submit acknowledgement before transcript recovery', () => {
         content: [{ type: 'text', text: 'stale backup' }],
         createdAt: '2026-01-01T00:00:04.000Z',
       });
-      expect(readUnconfirmedSubmissions('session_test', 'main').map((item) => item.promptId)).toContain('p-abort-check');
+      controller.setPersistenceHint('saved');
+      const offline = new ApiError({ code: API_CODES.TIMEOUT, msg: 'Response lost', data: null, source: 'transport' });
+      client.submitPrompt.mockRejectedValueOnce(offline);
+      await expect(controller.sendPrompt({ promptId: 'p-abort-check', text: 'remote backup' })).rejects.toBe(offline);
+      expect(client.submitPrompt).toHaveBeenCalledWith('session_test', expect.objectContaining({ prompt_id: 'p-abort-check' }));
+      expect(readUnconfirmedSubmissions('session_test', 'main', 'remote:lab')).toMatchObject([
+        { sessionId: 'session_test', content: [{ type: 'text', text: 'remote backup' }] },
+      ]);
       await controller.abortPrompt('p-abort-check');
-      expect(readUnconfirmedSubmissions('session_test', 'main').map((item) => item.promptId)).not.toContain('p-abort-check');
+      expect(readUnconfirmedSubmissions('session_test', 'main', 'remote:lab')).toEqual([]);
+      expect(readUnconfirmedSubmissions('session_test', 'main')).toMatchObject([
+        { sessionId: 'session_test', content: [{ type: 'text', text: 'stale backup' }] },
+      ]);
     } finally {
       Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
     }

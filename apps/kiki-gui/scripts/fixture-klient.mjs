@@ -666,78 +666,122 @@ export class FixtureKlient {
     }
   }
 
+  executeProcedureCall(body) {
+    const { procedure, params } = codec.parseKlientCallRequest(body);
+    const agentPanelRead =
+      procedure.scope === 'agent' &&
+      procedure.service === 'agentPanelService' &&
+      procedure.method === 'read';
+    const agentPlanStatus =
+      procedure.scope === 'agent' &&
+      procedure.service === 'agentPlanService' &&
+      procedure.method === 'status';
+    const agentModelSwitchCall =
+      procedure.scope === 'agent' &&
+      procedure.service === 'agentPromptService' &&
+      MODEL_SWITCH_METHODS.has(procedure.method);
+    const sessionSideQuestion =
+      procedure.scope === 'session' &&
+      ((procedure.service === 'sessionBtwService' && procedure.method === 'start') ||
+        (procedure.service === 'sessionMetadata' && (procedure.method === 'read' || procedure.method === 'getAgentExecutor')));
+    // Execution pause/resume is a session-scope read+write pair: the same
+    // klient call route admits it, and the per-session state lives on the
+    // fixture session record so a scenario's seed and a GUI pause agree.
+    const sessionExecutionCall =
+      procedure.scope === 'session' &&
+      procedure.service === 'sessionExecutionControl' &&
+      (procedure.method === 'read' || procedure.method === 'pause' || procedure.method === 'cancelPause' || procedure.method === 'resume');
+    // Media: the global surface is core-scoped like every other global
+    // service, but a job's stop and resume belong to the session and agent
+    // that own it, so the agent-scoped pair is admitted here.
+    const agentMediaCall =
+      procedure.scope === 'agent' && procedure.service === 'agentPluginMediaService';
+    // What one conversation holds today: the composer's MCP list reads this
+    // session-merged agent view, retries a server through it, and — where the
+    // build has the session port — reads and writes this conversation's own
+    // selection.
+    const agentMcpCall =
+      procedure.scope === 'agent' &&
+      procedure.service === 'agentMcpService' &&
+      (procedure.method === 'list'
+        || procedure.method === 'reconnect'
+        || procedure.method === 'listMcpSessionCapabilities'
+        || procedure.method === 'setMcpSessionOverride');
+    // Rebuilding context re-reads what the conversation carries, including the
+    // MCP servers enabled since it started. The drawer reads the toggle state
+    // (`control`) and writes it (`setEnabled`) beside the rebuild itself.
+    const contextRebuildCall =
+      procedure.scope === 'agent' &&
+      procedure.service === 'agentContextRebuildService' &&
+      (procedure.method === 'rebuild' || procedure.method === 'control' || procedure.method === 'setEnabled');
+    if (procedure.scope !== 'core' && !agentPanelRead && !agentPlanStatus && !agentModelSwitchCall && !sessionSideQuestion && !agentMediaCall && !agentMcpCall && !contextRebuildCall && !sessionExecutionCall) {
+      throw invalid(`Unsupported fixture procedure scope: ${procedure.scope}`, 40401);
+    }
+    const serviceContract = globalContract[procedure.service];
+    const contract = serviceContract?.[procedure.method];
+    if (contract === undefined || contract.chunk !== undefined) {
+      throw invalid(`Unsupported fixture procedure: ${procedure.service}.${procedure.method}`, 40401);
+    }
+    const input = parse(contract.input, params);
+    const result = this.callGlobal(procedure, input);
+    if (result !== null && typeof result === 'object' && result.__deferred === true) {
+      return { deferred: true, delayMs: result.delayMs, settled: parse(contract.output, result.settled) };
+    }
+    return { deferred: false, settled: parse(contract.output, result) };
+  }
+
   route(res, url, body, method) {
     const server = this.server;
     try {
       if (url.pathname === '/api/klient/call' && method === 'POST') {
-        const { procedure, params } = codec.parseKlientCallRequest(body);
-        const agentPanelRead =
-          procedure.scope === 'agent' &&
-          procedure.service === 'agentPanelService' &&
-          procedure.method === 'read';
-        const agentPlanStatus =
-          procedure.scope === 'agent' &&
-          procedure.service === 'agentPlanService' &&
-          procedure.method === 'status';
-        const agentModelSwitchCall =
-          procedure.scope === 'agent' &&
-          procedure.service === 'agentPromptService' &&
-          MODEL_SWITCH_METHODS.has(procedure.method);
-        const sessionSideQuestion =
-          procedure.scope === 'session' &&
-          ((procedure.service === 'sessionBtwService' && procedure.method === 'start') ||
-            (procedure.service === 'sessionMetadata' && (procedure.method === 'read' || procedure.method === 'getAgentExecutor')));
-        // Execution pause/resume is a session-scope read+write pair: the same
-        // klient call route admits it, and the per-session state lives on the
-        // fixture session record so a scenario's seed and a GUI pause agree.
-        const sessionExecutionCall =
-          procedure.scope === 'session' &&
-          procedure.service === 'sessionExecutionControl' &&
-          (procedure.method === 'read' || procedure.method === 'pause' || procedure.method === 'cancelPause' || procedure.method === 'resume');
-        // Media: the global surface is core-scoped like every other global
-        // service, but a job's stop and resume belong to the session and agent
-        // that own it, so the agent-scoped pair is admitted here.
-        const agentMediaCall =
-          procedure.scope === 'agent' && procedure.service === 'agentPluginMediaService';
-        // What one conversation holds today: the composer's MCP list reads this
-        // session-merged agent view, retries a server through it, and — where the
-        // build has the session port — reads and writes this conversation's own
-        // selection.
-        const agentMcpCall =
-          procedure.scope === 'agent' &&
-          procedure.service === 'agentMcpService' &&
-          (procedure.method === 'list'
-            || procedure.method === 'reconnect'
-            || procedure.method === 'listMcpSessionCapabilities'
-            || procedure.method === 'setMcpSessionOverride');
-        // Rebuilding context re-reads what the conversation carries, including the
-        // MCP servers enabled since it started. The drawer reads the toggle state
-        // (`control`) and writes it (`setEnabled`) beside the rebuild itself.
-        const contextRebuildCall =
-          procedure.scope === 'agent' &&
-          procedure.service === 'agentContextRebuildService' &&
-          (procedure.method === 'rebuild' || procedure.method === 'control' || procedure.method === 'setEnabled');
-        if (procedure.scope !== 'core' && !agentPanelRead && !agentPlanStatus && !agentModelSwitchCall && !sessionSideQuestion && !agentMediaCall && !agentMcpCall && !contextRebuildCall && !sessionExecutionCall) {
-          throw invalid(`Unsupported fixture procedure scope: ${procedure.scope}`, 40401);
-        }
-        const serviceContract = globalContract[procedure.service];
-        const contract = serviceContract?.[procedure.method];
-        if (contract === undefined || contract.chunk !== undefined) {
-          throw invalid(`Unsupported fixture procedure: ${procedure.service}.${procedure.method}`, 40401);
-        }
-        const input = parse(contract.input, params);
-        const result = this.callGlobal(procedure, input);
+        const outcome = this.executeProcedureCall(body);
         // A fixture that wants a call to arrive late says so by returning a
         // marker: the response is written when the timer fires, so the browser
         // genuinely has an open request. That is the only way a synchronous
         // fixture can show an in-flight write — and it is the situation a
         // read-back-as-proof cannot survive.
-        if (result !== null && typeof result === 'object' && result.__deferred === true) {
-          const settled = parse(contract.output, result.settled);
-          setTimeout(() => { server.envelope(res, settled); }, result.delayMs);
+        if (outcome.deferred) {
+          setTimeout(() => { server.envelope(res, outcome.settled); }, outcome.delayMs);
           return true;
         }
-        return server.envelope(res, parse(contract.output, result));
+        return server.envelope(res, outcome.settled);
+      }
+      if (url.pathname === '/api/klient/batch' && method === 'POST') {
+        const calls = Array.isArray(body?.calls) ? body.calls : null;
+        if (calls === null) throw invalid('Invalid klient batch request', 40001);
+        res.writeHead(200, { 'content-type': 'application/x-ndjson; charset=utf-8' });
+        if (calls.length === 0) {
+          res.end();
+          return true;
+        }
+        let remaining = calls.length;
+        const writeEntry = (id, envelope) => {
+          if (!res.writableEnded) res.write(`${JSON.stringify({ id, envelope })}\n`);
+          remaining -= 1;
+          if (remaining === 0 && !res.writableEnded) res.end();
+        };
+        for (const item of calls) {
+          const id = typeof item?.id === 'string' ? item.id : '';
+          try {
+            const outcome = this.executeProcedureCall(item);
+            if (outcome.deferred) {
+              setTimeout(() => {
+                writeEntry(id, { code: 0, msg: 'success', data: outcome.settled, request_id: `batch-${id}` });
+              }, outcome.delayMs);
+            } else {
+              writeEntry(id, { code: 0, msg: 'success', data: outcome.settled, request_id: `batch-${id}` });
+            }
+          } catch (error) {
+            writeEntry(id, {
+              code: error?.code ?? 50001,
+              msg: error instanceof Error ? error.message : String(error),
+              data: null,
+              request_id: `batch-${id}`,
+              ...(error?.details === undefined ? {} : { details: error.details }),
+            });
+          }
+        }
+        return true;
       }
       const contentMatch = /^\/api\/klient\/session-view\/([^/]+)\/transcript\/content$/.exec(url.pathname);
       if (contentMatch !== null) {

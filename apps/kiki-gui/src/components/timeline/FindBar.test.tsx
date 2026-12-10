@@ -371,6 +371,8 @@ describe('find bar in the timeline', () => {
   it('opens the fold and the row a match is hidden in', async () => {
     const off = installSessionShortcut();
     const { container } = await mount(timeline(foldedSession()));
+    const openFold = container.querySelector<HTMLButtonElement>('[data-history-fold-open] [data-activity-toggle]');
+    if (openFold) await act(async () => openFold.click());
     expect(container.querySelector('[data-history-fold-open]')).toBeNull();
     press(document.body, { key: 'f', ctrlKey: true });
     await settle();

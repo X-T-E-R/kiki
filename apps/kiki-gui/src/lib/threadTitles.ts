@@ -2,29 +2,14 @@ import { useCallback, useMemo } from 'react';
 
 import type { Session } from '@kiki/protocol';
 import { findThreadRefs, shortThreadId } from '@kiki/session-core/composer';
+import { sanitizeDisplayTitle } from '@kiki/session-core/sessions';
 
 import { useOptionalConnection } from '../state/connection';
 import { useThreadRefDirectory } from './threadRefs';
 
 const REF_TITLE_LENGTH = 8;
 
-/**
- * Recognized machine tool/XML protocol envelopes (including truncated prefixes)
- * that must never surface as a session's display title. Narrowly anchored at
- * the start of the trimmed string so legitimate human text containing `<`,
- * HTML snippets, or discussing tool names like `ReadMediaFile` is untouched.
- */
-const MACHINE_ENVELOPE_RE =
-  /^(?:<\/?(?:tool_call|function_call|tool_response|tool_result|system-reminder|system_instruction|user_request|task-notification|command-name|command-message|command-args|local-command-[a-z0-9_-]+|antml:function_calls|invoke|parameter|kiki_envelope)\b|\{"(?:tool_call|function_call|tool_use)"\s*:)/i;
-
-/** Returns undefined when `raw` is empty or a recognized machine envelope/prefix. */
-export function sanitizeDisplayTitle(raw: string | undefined): string | undefined {
-  if (raw === undefined) return undefined;
-  const trimmed = raw.trim();
-  if (trimmed === '') return undefined;
-  if (MACHINE_ENVELOPE_RE.test(trimmed)) return undefined;
-  return trimmed;
-}
+export { sanitizeDisplayTitle };
 
 /** Project links without changing the stored title or following title-reference cycles. */
 export function resolveThreadTitle(text: string, titleOf: (id: string) => string | undefined): string {

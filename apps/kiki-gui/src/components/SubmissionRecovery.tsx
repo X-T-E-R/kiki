@@ -101,7 +101,7 @@ export function SubmissionRecovery({
   );
   const visibleItems = state.resyncing
     ? []
-    : items.filter(item => !inFlightPromptIds.has(item.promptId) && !isSubmissionInFlight(sessionId, item.promptId, agentId));
+    : items.filter(item => !inFlightPromptIds.has(item.promptId) && !isSubmissionInFlight(sessionId, item.promptId, agentId, scopeId));
   if (visibleItems.length === 0) return null;
   const settle = (item: UnconfirmedSubmission, restore: boolean) => {
     if (restore) restorePromptToDraft(draftKey ?? sessionId, item.content);

@@ -901,6 +901,7 @@ class FixtureServer {
     this.accountSourceUnavailable = false; // fixture-only failure toggle for plugin account sources
     this.wsInbound = [];
     this.wsOutbound = [];
+    this.wsDropHoldUntil = 0;
     this.http = createServer((req, res) => void this.handleHttp(req, res));
     this.wss = new WebSocketServer({ noServer: true });
     this.klient = new FixtureKlient(this);
@@ -1055,6 +1056,7 @@ class FixtureServer {
     this.engineDiscoveryReads = 0;
     this.wsInbound = [];
     this.wsOutbound = [];
+    this.wsDropHoldUntil = 0;
     console.log(`[fixture] scenario "${name}" loaded (${this.sessions.size} sessions)`);
   }
 
@@ -6295,11 +6297,16 @@ class FixtureServer {
         return this.envelope(res, { last_search: this.lastSearchBody, last_file_upload: this.lastFileUpload, last_fs_write: this.lastFsWrite ?? null });
       case 'ws_log':
         return this.envelope(res, { inbound: this.wsInbound, outbound: this.wsOutbound });
-      case 'drop_ws':
+      case 'drop_ws': {
+        const holdMs = Number(body.holdMs ?? 0);
+        if (Number.isFinite(holdMs) && holdMs > 0) {
+          this.wsDropHoldUntil = Math.max(this.wsDropHoldUntil, Date.now() + holdMs);
+        }
         for (const ws of this.sockets) {
           try { ws.terminate(); } catch { /* closing */ }
         }
         return this.envelope(res, { dropped: this.sockets.size });
+      }
       case 'terminal_gap': {
         const session = this.sessions.get(body.session_id);
         if (session === undefined) return this.envelope(res, null, 40401, 'session.not_found');
@@ -6407,6 +6414,11 @@ class FixtureServer {
   }
 
   handleUpgrade(req, socket, head) {
+    if (Date.now() < this.wsDropHoldUntil) {
+      socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     const path = new URL(req.url ?? '/', 'http://fixture').pathname;
     const remoteWsMatch = /^\/api\/remote-connections\/([^/]+)\/events$/.exec(path);
     const remoteConnId = remoteWsMatch === null ? null : decodeURIComponent(remoteWsMatch[1]);

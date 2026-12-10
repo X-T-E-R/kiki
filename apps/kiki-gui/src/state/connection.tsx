@@ -1521,24 +1521,26 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
     // and a reconnect can carry one this window never saw.
     let offPlugins = subscribePluginFreshness(klient, queryClient);
     let offPersonas = subscribePersonaFreshness(klient, queryClient);
-    const pendingWorkChanges = new Map<string, SessionWorkChangedPatch>();
+    let pendingWorkChanges = new Map<string, SessionWorkChangedPatch>();
     let workChangedTimer: ReturnType<typeof setTimeout> | undefined;
     let lastWorkChangedFlushAt = 0;
     const WORK_CHANGED_BURST_MS = 120;
-    const applyWorkChanges = (batch: readonly SessionWorkChangedPatch[]) => {
-      if (!active || batch.length === 0) return;
+    const applyWorkChanges = () => {
+      if (!active || pendingWorkChanges.size === 0) return;
+      const batch = pendingWorkChanges;
+      pendingWorkChanges = new Map();
       lastWorkChangedFlushAt = Date.now();
       startTransition(() => {
         queryClient.setQueriesData<SessionListData>({ queryKey: ['sessions'] }, (old) => {
-          let next = old;
-          for (const change of batch) next = mergeSessionWorkChanged(next, change);
-          return next;
+          const next = mergeSessionWorkChanged(old, batch);
+          return next === old ? undefined : next;
         });
         queryClient.setQueriesData<Session>({ queryKey: ['thread-ref'] }, (old) => {
-          if (old === undefined) return old;
-          let next = old;
-          for (const change of batch) next = patchSessionWorkChanged(next, change);
-          return next;
+          if (old === undefined) return undefined;
+          const change = batch.get(old.id);
+          if (change === undefined) return undefined;
+          const next = patchSessionWorkChanged(old, change);
+          return next === old ? undefined : next;
         });
       });
     };
@@ -1550,9 +1552,7 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
         workChangedTimer = setTimeout(flushPendingWorkChanges, typingDelay);
         return;
       }
-      const batch = [...pendingWorkChanges.values()];
-      pendingWorkChanges.clear();
-      applyWorkChanges(batch);
+      applyWorkChanges();
     };
     const workChanged = klient.events.on('session.workChanged', (change) => {
       const typingDelay = interactiveInputRemainingMs();
@@ -1560,14 +1560,10 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
         ? Math.max(0, WORK_CHANGED_BURST_MS - (Date.now() - lastWorkChangedFlushAt))
         : 0;
       const delay = Math.max(typingDelay, burstDelay);
-      if (delay <= 0 && pendingWorkChanges.size === 0 && workChangedTimer === undefined) {
-        applyWorkChanges([change]);
-        return;
-      }
       pendingWorkChanges.set(change.sessionId, change);
-      if (workChangedTimer === undefined) {
-        workChangedTimer = setTimeout(flushPendingWorkChanges, delay);
-      }
+      if (workChangedTimer !== undefined) return;
+      if (delay <= 0) applyWorkChanges();
+      else workChangedTimer = setTimeout(flushPendingWorkChanges, delay);
     });
     const offStatus = socket.onStatus((status) => {
       if (!active) return;

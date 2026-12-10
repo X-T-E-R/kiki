@@ -448,7 +448,7 @@ export function NbSearchLanesTab({
             </div>
             {customHttpCreatorOpen ? (
               <div className="space-y-2.5 rounded-lg border border-hairline bg-panel p-3" data-nb-search-custom-http-creator>
-                <p className="text-[12px] font-medium text-ink">{t('st.nbSearch.customHttp.createTitle')}</p>
+                <p className="text-[12px] font-bold text-ink">{t('st.nbSearch.customHttp.createTitle')}</p>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <SettingField layout="stack" label={t('st.nbSearch.customHttp.instanceId')} htmlFor="nb-search-ch-id">
                     <input
