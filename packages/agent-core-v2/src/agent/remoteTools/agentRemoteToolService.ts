@@ -69,6 +69,7 @@ export class AgentRemoteToolService extends Service implements IAgentRemoteToolS
   private readonly refreshes = new Set<Promise<void>>();
   private activeRefreshCount = 0;
   private activeController: AbortController | undefined;
+  private readonly spaceSlugBindings = new Map<string, string>();
   private dirty = true;
   private revision = 0;
   private closing = false;
@@ -149,12 +150,12 @@ export class AgentRemoteToolService extends Service implements IAgentRemoteToolS
           signal,
         });
       } catch {
-        catalogs = [];
+        return;
       }
     }
     if (this.closing || revision !== this.revision) return;
 
-    const wanted = buildWantedTools(catalogs);
+    const wanted = buildWantedTools(catalogs, this.spaceSlugBindings);
     for (const [name, entry] of this.registrations) {
       if (wanted.get(name)?.signature === entry.signature) continue;
       void entry.disposable.dispose();
@@ -292,8 +293,9 @@ export class AgentRemoteToolService extends Service implements IAgentRemoteToolS
 
 function buildWantedTools(
   catalogs: readonly RemoteBorrowedSpaceCatalog[],
+  spaceSlugBindings: Map<string, string>,
 ): Map<string, WantedRemoteTool> {
-  const spaceSlugs = assignSpaceSlugs(catalogs);
+  const spaceSlugs = assignSpaceSlugs(catalogs, spaceSlugBindings);
   const wanted = new Map<string, WantedRemoteTool>();
   for (let i = 0; i < catalogs.length; i += 1) {
     const catalog = catalogs[i]!;
@@ -320,43 +322,60 @@ function buildWantedTools(
   return wanted;
 }
 
-function assignSpaceSlugs(catalogs: readonly RemoteBorrowedSpaceCatalog[]): string[] {
+const MAX_SPACE_SLUG_BINDINGS = 64;
+
+function spaceBindingKey(catalog: RemoteBorrowedSpaceCatalog): string {
+  return `${catalog.bridgeId}|${catalog.connectionId}`;
+}
+
+function assignSpaceSlugs(catalogs: readonly RemoteBorrowedSpaceCatalog[], bindings: Map<string, string>): string[] {
   const baseSlugs = catalogs.map((catalog) => buildBaseSpaceSlug(catalog.spaceLabel));
-  const counts = new Map<string, number>();
-  for (const base of baseSlugs) {
-    counts.set(base, (counts.get(base) ?? 0) + 1);
+  const result: (string | undefined)[] = catalogs.map(() => undefined);
+  const used = new Set<string>(bindings.values());
+  const newcomers: number[] = [];
+  for (let index = 0; index < catalogs.length; index += 1) {
+    const key = spaceBindingKey(catalogs[index]!);
+    const bound = bindings.get(key);
+    if (bound === undefined) {
+      newcomers.push(index);
+      continue;
+    }
+    bindings.delete(key);
+    bindings.set(key, bound);
+    result[index] = bound;
   }
-  const used = new Set<string>();
-  const seenPerBase = new Map<string, number>();
-  return catalogs.map((catalog, index) => {
+  newcomers.sort((a, b) => compareToolNames(spaceBindingKey(catalogs[a]!), spaceBindingKey(catalogs[b]!)));
+  for (const index of newcomers) {
+    const catalog = catalogs[index]!;
+    const key = spaceBindingKey(catalog);
     const base = baseSlugs[index]!;
-    const occurrence = (seenPerBase.get(base) ?? 0) + 1;
-    seenPerBase.set(base, occurrence);
-    if ((counts.get(base) ?? 0) === 1 && !used.has(base)) {
-      used.add(base);
-      return base;
+    let slug = base;
+    if (used.has(slug)) {
+      const hash4 = createHash('sha256')
+        .update(`${catalog.bridgeId}:${catalog.connectionId}`)
+        .digest('hex')
+        .slice(0, 4);
+      slug = `${base}_${hash4}`;
+      let suffix = 2;
+      while (used.has(slug)) {
+        slug = `${base}_${hash4}_${suffix}`;
+        suffix += 1;
+      }
     }
-    if (occurrence === 1 && !used.has(base)) {
-      used.add(base);
-      return base;
-    }
-    const hash4 = createHash('sha256')
-      .update(`${catalog.bridgeId}:${catalog.connectionId}`)
-      .digest('hex')
-      .slice(0, 4);
-    const hashed = `${base}_${hash4}`;
-    if (!used.has(hashed)) {
-      used.add(hashed);
-      return hashed;
-    }
-    let suffix = 2;
-    while (used.has(`${base}_${suffix}`)) {
-      suffix += 1;
-    }
-    const unique = `${base}_${suffix}`;
-    used.add(unique);
-    return unique;
-  });
+    used.add(slug);
+    bindings.set(key, slug);
+    result[index] = slug;
+  }
+  while (bindings.size > MAX_SPACE_SLUG_BINDINGS) {
+    const oldest = bindings.keys().next().value;
+    if (oldest === undefined) break;
+    bindings.delete(oldest);
+  }
+  return result.map((slug) => slug ?? 'space');
+}
+
+function compareToolNames(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 function buildBaseSpaceSlug(spaceLabel: string): string {

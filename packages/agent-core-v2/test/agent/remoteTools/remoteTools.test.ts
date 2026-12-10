@@ -755,4 +755,127 @@ describe('AgentRemoteToolService & progressive disclosure integration', () => {
       }
     }
   });
+
+  it('keeps registrations when listBorrowedTools rejects transiently and still withdraws them on an authoritative empty catalog', async () => {
+    const bridge = ctx.get(IRemoteSpaceToolBridgeService);
+    const capability = remoteSpaceToolCapability(bridge);
+    let listMode: 'catalog' | 'throw' | 'empty' = 'catalog';
+    let listCalls = 0;
+    capability[REMOTE_SPACE_TOOL_ROUTER]({
+      listBorrowedTools: async () => {
+        listCalls += 1;
+        if (listMode === 'throw') throw new Error('socket hangup');
+        if (listMode === 'empty') return [];
+        return [
+          {
+            bridgeId: 'b-retain',
+            connectionId: 'c-retain',
+            spaceLabel: 'Retention Lab',
+            platform: 'linux',
+            tools: [
+              {
+                remoteName: 'plugin:probe:ping',
+                kind: 'plugin',
+                pluginId: 'probe',
+                toolName: 'ping',
+                description: 'Remote ping.',
+              },
+            ],
+          },
+        ];
+      },
+      callBorrowedTool: async () => ({ output: 'pong' }),
+    });
+    await ctx.get(IAgentRemoteToolService).ready();
+
+    const registry = ctx.get(IAgentToolRegistryService);
+    const toolName = 'plugin__remote_retention_la__probe_ping';
+    expect(registry.resolve(toolName)).toBeDefined();
+    const callsBeforeOutage = listCalls;
+
+    listMode = 'throw';
+    capability.notifyChanged();
+    ctx.mockNextResponse({ type: 'text', text: 'outage step' });
+    await ctx.rpc.prompt({ input: [{ type: 'text', text: 'keep going through the outage' }] });
+    await ctx.untilTurnEnd();
+
+    expect(registry.resolve(toolName)).toBeDefined();
+    expect(listCalls).toBeGreaterThan(callsBeforeOutage);
+
+    listMode = 'empty';
+    capability.notifyChanged();
+    ctx.mockNextResponse({ type: 'text', text: 'withdrawn step' });
+    await ctx.rpc.prompt({ input: [{ type: 'text', text: 'catalog now authoritatively empty' }] });
+    await ctx.untilTurnEnd();
+
+    expect(registry.resolve(toolName)).toBeUndefined();
+  });
+
+  it('binds space slugs to connection identity so a dropped duplicate sibling never renames the survivor or steals its bare alias', async () => {
+    const bridge = ctx.get(IRemoteSpaceToolBridgeService);
+    const capability = remoteSpaceToolCapability(bridge);
+    const registry = ctx.get(IAgentToolRegistryService);
+    const catalogFor = (bridgeId: string, connectionId: string): RemoteBorrowedSpaceCatalog => ({
+      bridgeId,
+      connectionId,
+      spaceLabel: 'Lab Workstation',
+      platform: 'linux',
+      tools: [
+        {
+          remoteName: 'plugin:probe:ping',
+          kind: 'plugin',
+          pluginId: 'probe',
+          toolName: 'ping',
+          description: 'Remote ping.',
+        },
+      ],
+    });
+    const keyOf = (bridgeId: string, connectionId: string) => `${bridgeId}|${connectionId}`;
+    const identities = [
+      { bridgeId: 'b-alpha', connectionId: 'conn-a' },
+      { bridgeId: 'b-beta', connectionId: 'conn-b' },
+    ].toSorted((a, b) => (keyOf(a.bridgeId, a.connectionId) < keyOf(b.bridgeId, b.connectionId) ? -1 : 1));
+    const bareWinner = identities[0]!;
+    const hashedSibling = identities[1]!;
+    let active: readonly RemoteBorrowedSpaceCatalog[] = [
+      catalogFor(bareWinner.bridgeId, bareWinner.connectionId),
+      catalogFor(hashedSibling.bridgeId, hashedSibling.connectionId),
+    ];
+    capability[REMOTE_SPACE_TOOL_ROUTER]({
+      listBorrowedTools: async () => active,
+      callBorrowedTool: async () => ({ output: 'pong' }),
+    });
+    await ctx.get(IAgentRemoteToolService).ready();
+
+    const bareName = 'plugin__remote_lab_workstat__probe_ping';
+    const siblingNames = registry
+      .list()
+      .map((entry) => entry.name)
+      .filter((name) => name.startsWith('plugin__remote_lab_workstat') && name.includes('ping'));
+    expect(siblingNames).toContain(bareName);
+    expect(siblingNames).toHaveLength(2);
+    const hashedName = siblingNames.find((name) => name !== bareName)!;
+    expect(hashedName).toMatch(/^plugin__remote_lab_workstat_[0-9a-f]{4}__probe_ping$/);
+
+    active = [catalogFor(bareWinner.bridgeId, bareWinner.connectionId)];
+    capability.notifyChanged();
+    await ctx.get(IAgentRemoteToolService).ready();
+    await ctx.get(IAgentRemoteToolService).ready();
+    expect(registry.resolve(bareName)).toBeDefined();
+    expect(registry.resolve(hashedName)).toBeUndefined();
+
+    active = [
+      catalogFor(hashedSibling.bridgeId, hashedSibling.connectionId),
+      catalogFor(bareWinner.bridgeId, bareWinner.connectionId),
+    ];
+    capability.notifyChanged();
+    await ctx.get(IAgentRemoteToolService).ready();
+    await ctx.get(IAgentRemoteToolService).ready();
+
+    expect(registry.resolve(bareName)).toBeDefined();
+    expect(registry.resolve(hashedName)).toBeDefined();
+    expect(
+      registry.list().filter((entry) => entry.name.startsWith('plugin__remote_lab_workstat') && entry.name.includes('ping')),
+    ).toHaveLength(2);
+  });
 });

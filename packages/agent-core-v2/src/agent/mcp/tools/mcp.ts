@@ -24,6 +24,7 @@ interface McpToolOptions {
   readonly reconnect?: (signal?: AbortSignal) => Promise<MCPClient | undefined>;
   readonly isRemoved?: () => boolean;
   readonly admitCall?: () => Promise<{ release(): void } | undefined>;
+  readonly unavailableReason?: () => string | undefined;
   readonly computerControl?: boolean;
   readonly computerUsagePreference?: () => 'avoid' | 'prefer';
   readonly annotations?: MCPToolAnnotations;
@@ -81,6 +82,8 @@ export function createMcpTool(
         }
         const lease = await options.admitCall?.();
         if (options.admitCall !== undefined && lease === undefined) {
+          const reason = options.unavailableReason?.();
+          if (reason !== undefined) return { isError: true, output: reason };
           return { isError: true, output: `MCP tool "${qualifiedName}" is no longer available in this workspace. Refresh the tool list before calling it again.` };
         }
         try {

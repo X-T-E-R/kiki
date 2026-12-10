@@ -437,6 +437,88 @@ describe('space bridge zero-workspace pairing, telemetry, and remote tool federa
     }
   }, 120_000);
 
+  it('retains borrowed tool catalogs across transient outages and unrelated churn but withdraws them on authoritative revocation', async () => {
+    const root = await mkdtemp(resolve('../..', '.tmp/remote-tools-antiflap-'));
+    roots.push(root);
+    const alphaHome = join(root, 'alpha');
+    const betaHome = join(root, 'beta');
+    const alphaWorkspaceDir = join(root, 'alpha-workspace');
+    await Promise.all([mkdir(alphaHome), mkdir(betaHome), mkdir(alphaWorkspaceDir)]);
+    await writeFile(join(alphaHome, 'config.toml'), 'default_model = "stub"\n');
+    await writeFile(join(betaHome, 'config.toml'), 'default_model = "stub"\n');
+
+    const alpha = await startServer({ homeDir: alphaHome, port: 0, logLevel: 'silent', hostIdentity: TEST_HOST_IDENTITY });
+    const beta = await startServer({ homeDir: betaHome, port: 0, logLevel: 'silent', hostIdentity: TEST_HOST_IDENTITY });
+    servers.push(alpha, beta);
+
+    const alphaClient = createKlient({ endpoint: `http://127.0.0.1:${alpha.port}`, token: alpha.localOwnerToken });
+    const betaClient = createKlient({ endpoint: `http://127.0.0.1:${beta.port}`, token: beta.localOwnerToken });
+    let betaClientOpen = true;
+    try {
+      const betaPluginDir = await createStubPlugin(root, 'beta-camera', 'snap', 'beta-snap');
+      await installAndEnablePlugin(beta, betaPluginDir, 'beta-camera');
+
+      await alphaClient.global.sessions.create({
+        sessionId: 'alpha-main',
+        workDir: alphaWorkspaceDir,
+      });
+
+      const pairCode = await betaClient.rest!.connections.createPairCode({
+        allowBridge: true,
+        bridgeOperations: ['read', 'send', 'wait', 'wake', 'create', 'tools'],
+      });
+      const paired = await alphaClient.rest!.connections.pair({
+        endpoint: formatPairingUri({ endpoint: pairCode.suggestedEndpoints[0]!, code: pairCode.code }),
+        code: pairCode.code,
+        backgroundSummary: true,
+      });
+
+      const alphaSession = await alpha.core.accessor.get(ISessionManager).resume('alpha-main');
+      const alphaWsId = alphaSession!.accessor.get(ISessionContext).workspaceId;
+      const alphaToolBridge = alpha.core.accessor.get(IRemoteSpaceToolBridgeService);
+      const caller = { workspaceId: alphaWsId, sessionId: 'alpha-main' };
+      const listAlpha = () => alphaToolBridge.listBorrowedTools({ caller });
+      const churnSurface = async () => {
+        await alphaClient.rest!.threadBridges.setBorrowTools(outboundLink.grant.id, false);
+        await alphaClient.rest!.threadBridges.setBorrowTools(outboundLink.grant.id, true);
+      };
+
+      const outboundLink = (await alphaClient.rest!.threadBridges.status()).outbound.find((link) => link.connectionId === paired.id)!;
+      await waitFor(listAlpha, (catalogs) => catalogs.some((catalog) => catalog.tools.some((tool) => tool.remoteName === 'plugin__beta_camera__snap')), 30_000);
+      const healthy = await listAlpha();
+      expect(healthy).toHaveLength(1);
+
+      const betaInbound = (await betaClient.rest!.threadBridges.status()).inbound.find((grant) => grant.id === outboundLink.grant.id)!;
+      await betaClient.rest!.threadBridges.setOperations(betaInbound.id, ['read', 'send', 'wait', 'wake', 'create']);
+      await churnSurface();
+      expect(await listAlpha()).toEqual([]);
+
+      await betaClient.rest!.threadBridges.setOperations(betaInbound.id, ['read', 'send', 'wait', 'wake', 'create', 'tools']);
+      await churnSurface();
+      expect(await listAlpha()).toHaveLength(1);
+      expect((await listAlpha())[0]!.tools.map((tool) => tool.remoteName)).toContain('plugin__beta_camera__snap');
+
+      await betaClient.close();
+      betaClientOpen = false;
+      const betaIndex = servers.indexOf(beta);
+      if (betaIndex >= 0) servers.splice(betaIndex, 1);
+      await beta.close();
+
+      await churnSurface();
+      const retained = await listAlpha();
+      expect(retained).toHaveLength(1);
+      expect(retained[0]!.tools.map((tool) => tool.remoteName)).toContain('plugin__beta_camera__snap');
+
+      await churnSurface();
+      const retainedAfterChurn = await listAlpha();
+      expect(retainedAfterChurn).toHaveLength(1);
+      expect(retainedAfterChurn[0]!.tools.map((tool) => tool.remoteName)).toContain('plugin__beta_camera__snap');
+    } finally {
+      await alphaClient.close();
+      if (betaClientOpen) await betaClient.close().catch(() => undefined);
+    }
+  }, 120_000);
+
   it('bootstraps a bridge on syncConnection when initial pairing had requestBridge false', async () => {
     const root = await mkdtemp(resolve('../..', '.tmp/remote-sync-bootstrap-'));
     roots.push(root);
