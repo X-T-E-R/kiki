@@ -2,6 +2,7 @@
  * client-local pin state keyed off the wire `Session.metadata`. */
 
 import type { PageResponse, Session, SessionAttentionCursor, SessionWorkChangedEvent, Workspace } from '@kiki/protocol';
+import { transcriptValueEquals } from '@kiki/transcript';
 
 export type SessionListPage = PageResponse<Session> & { readonly next_cursor?: string };
 
@@ -200,31 +201,9 @@ export function mergeSessionFirstPage(
   return { ...old, pages: [head, ...old.pages.slice(1)] };
 }
 
-function plainValuesEqual(left: unknown, right: unknown): boolean {
-  if (Object.is(left, right)) return true;
-  if (typeof left !== 'object' || left === null || typeof right !== 'object' || right === null) return false;
-  if (Array.isArray(left) || Array.isArray(right)) {
-    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
-    for (let i = 0; i < left.length; i += 1) {
-      if (!plainValuesEqual(left[i], right[i])) return false;
-    }
-    return true;
-  }
-  const leftObj = left as Record<string, unknown>;
-  const rightObj = right as Record<string, unknown>;
-  const leftKeys = Object.keys(leftObj);
-  const rightKeys = Object.keys(rightObj);
-  if (leftKeys.length !== rightKeys.length) return false;
-  for (const key of leftKeys) {
-    if (!Object.prototype.hasOwnProperty.call(rightObj, key)) return false;
-    if (!plainValuesEqual(leftObj[key], rightObj[key])) return false;
-  }
-  return true;
-}
-
 /** Structural equality check for cached `Session` snapshots so redundant polls preserve object identity. */
 export function sessionsEqual(left: Session, right: Session): boolean {
-  return plainValuesEqual(left, right);
+  return transcriptValueEquals(left, right);
 }
 
 /**

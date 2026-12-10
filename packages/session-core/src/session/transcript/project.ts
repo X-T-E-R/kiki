@@ -5942,8 +5942,8 @@ export function projectAgentTranscriptView(
         ? previous.session?.agent_config.plan_mode ?? previous.planMode
         : false,
     queuedPromptIds: keepEqual(previous.queuedPromptIds, queuedPromptIds),
-    promptQueueHold: snapshot.meta.promptQueueHold,
-    queuedPromptMeta,
+    promptQueueHold: keepEqual(previous.promptQueueHold, snapshot.meta.promptQueueHold),
+    queuedPromptMeta: keepEqual(previous.queuedPromptMeta, queuedPromptMeta),
     activePromptId: options.cold === true ? undefined : running?.promptId,
     abortablePromptId: options.cold === true ? undefined : runningTurn === undefined
       ? running?.promptId

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, Profiler, startTransition, Suspense, use, useMemo, useState, type ReactNode } from 'react';
+import React, { act, Profiler, startTransition, Suspense, use, useMemo, useState, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -17,10 +17,12 @@ import {
   createViewState,
   interactiveInputRemainingMs,
   markInteractiveInputActive,
+  projectAgentTranscriptView,
   type Block,
   type SessionController,
   type SessionViewState,
 } from '@kiki/session-core/session';
+import type { AgentTranscriptSnapshot } from '@kiki/transcript';
 import { writeSettings } from '@kiki/session-core/settings';
 import { I18nProvider } from '../i18n';
 import { useConnection } from '../state/connection';
@@ -30,7 +32,7 @@ import { ComposerCodeMirror } from './ComposerCodeMirror';
 import { ComposerInput } from './ComposerInput';
 import { useComposerWorking } from './composerWorking';
 import type { ComposerInputHandle } from '../lib/composerInput';
-import { useAgentTimeline } from './agent-workspace/useAgentTimeline';
+import { isDeferrableStreamUpdate, useAgentTimeline } from './agent-workspace/useAgentTimeline';
 import { useAgentWorkspaceCore } from './agent-workspace/useAgentWorkspaceCore';
 import {
   composerInput,
@@ -2986,24 +2988,60 @@ describe('Composer IME & typing hot-path performance', () => {
     }
   });
 
-  it('L1: useAgentTimeline delivers interruptible streaming updates during typing and commits urgent interactions immediately', async () => {
-    const listeners = new Set<() => void>();
-    let liveState: SessionViewState = {
-      ...createViewState('s_l1_timeline'),
-      loaded: true,
-      transcriptReady: true,
-      busy: true,
-      blocks: [
+  it('L1: useAgentTimeline enters startTransition on real projected streaming deltas during typing and commits urgent interactions synchronously', async () => {
+    const buildSnapshot = (
+      text: string,
+      interactions: AgentTranscriptSnapshot['interactions'] = [],
+    ): AgentTranscriptSnapshot => ({
+      items: [
         {
-          kind: 'assistant',
-          id: 'a-1',
+          kind: 'turn',
           turnId: 't-1',
-          text: 'start',
-          createdAt: '2026-12-06T10:00:00.000Z',
-          streaming: true,
+          ordinal: 1,
+          state: 'running',
+          origin: { kind: 'user' },
+          prompt: 'stream test',
+          startedAt: '2026-12-06T10:00:00.000Z',
+          steps: [
+            {
+              kind: 'step',
+              stepId: 't-1.1',
+              turnId: 't-1',
+              ordinal: 1,
+              state: 'running',
+              frames: [
+                { kind: 'text', frameId: 'f-1', role: 'assistant', text },
+              ],
+            },
+          ],
         },
       ],
-    };
+      tasks: [],
+      interactions,
+      attachments: [],
+      todos: [],
+      prompts: [
+        {
+          promptId: 'p-queued-1',
+          status: 'queued',
+          content: 'queued follow-up',
+          createdAt: '2026-12-06T10:00:00.500Z',
+          queuePosition: 1,
+        },
+      ],
+      meta: {
+        activity: 'turn',
+        promptQueueHold: { reason: 'recovery', count: 1 },
+      },
+    });
+
+    const listeners = new Set<() => void>();
+    const initialProjected = projectAgentTranscriptView(
+      createViewState('s_l1_timeline'),
+      'main',
+      buildSnapshot('start'),
+    );
+    let liveState: SessionViewState = initialProjected;
     const stubController = {
       sessionId: 's_l1_timeline',
       subscribe: (listener: () => void) => {
@@ -3021,16 +3059,16 @@ describe('Composer IME & typing hot-path performance', () => {
 
     let observedText = '';
     let observedPending = 0;
-    function TimelineProbe() {
+    const TimelineProbe = () => {
       const { state, pendingInteractionCount } = useAgentTimeline(stubController, 'main', {
         visible: true,
         sessionId: 's_l1_timeline',
       });
-      const first = state.blocks[0];
-      observedText = first?.kind === 'assistant' ? first.text : '';
+      const assistant = state.blocks.find((block) => block.kind === 'assistant');
+      observedText = assistant?.kind === 'assistant' ? assistant.text : '';
       observedPending = pendingInteractionCount;
       return <div data-l1-text>{observedText}:{observedPending}</div>;
-    }
+    };
 
     const container = document.createElement('div');
     document.body.append(container);
@@ -3042,43 +3080,55 @@ describe('Composer IME & typing hot-path performance', () => {
     expect(observedText).toBe('start');
     expect(observedPending).toBe(0);
 
-    // Pure streaming chunk while typing is active -> delivered via transition cleanly.
-    markInteractiveInputActive(240);
-    await act(async () => {
-      liveState = {
-        ...liveState,
-        blocks: [
-          {
-            kind: 'assistant',
-            id: 'a-1',
-            turnId: 't-1',
-            text: 'start + streamed delta',
-            createdAt: '2026-12-06T10:00:00.000Z',
-            streaming: true,
-          },
-        ],
-      };
-      for (const listener of listeners) listener();
-    });
-    expect(observedText).toBe('start + streamed delta');
+    const transitionSpy = vi.spyOn(React, 'startTransition');
+    try {
+      // Real consecutive projection from `projectAgentTranscriptView` preserves
+      // `queuedPromptMeta` & `promptQueueHold` reference identity, so
+      // `isDeferrableStreamUpdate` returns true and `useAgentTimeline` enters `React.startTransition`.
+      const streamedState = projectAgentTranscriptView(liveState, 'main', buildSnapshot('start + streamed delta'));
+      expect(streamedState.queuedPromptMeta).toBe(liveState.queuedPromptMeta);
+      expect(streamedState.promptQueueHold).toBe(liveState.promptQueueHold);
+      expect(isDeferrableStreamUpdate(liveState, streamedState)).toBe(true);
 
-    // Urgent interactive state change (pending approval) while typing is active -> commits immediately.
-    markInteractiveInputActive(240);
-    await act(async () => {
-      liveState = {
-        ...liveState,
-        pendingInteraction: 'approval',
-        blocks: [
-          ...liveState.blocks,
+      markInteractiveInputActive(240);
+      await act(async () => {
+        liveState = streamedState;
+        for (const listener of listeners) listener();
+      });
+      expect(transitionSpy).toHaveBeenCalledTimes(1);
+      expect(observedText).toBe('start + streamed delta');
+
+      // Real projected urgent interaction (pending approval) while typing is active ->
+      // `isDeferrableStreamUpdate` returns false and commits synchronously without `startTransition`.
+      transitionSpy.mockClear();
+      const approvalState = projectAgentTranscriptView(
+        liveState,
+        'main',
+        buildSnapshot('start + streamed delta', [
           {
-            kind: 'approval',
-            id: 'app-1',
-            resolution: undefined,
-          } as unknown as Block,
-        ],
-      };
-      for (const listener of listeners) listener();
-    });
-    expect(observedPending).toBe(1);
+            interactionId: 'app-1',
+            interactionKind: 'approval',
+            state: 'pending',
+            turnId: 't-1',
+            stepId: 't-1.1',
+            toolCallId: 'call-1',
+            toolName: 'Bash',
+            action: 'Run command',
+            createdAt: '2026-12-06T10:00:01.000Z',
+          } as unknown as AgentTranscriptSnapshot['interactions'][number],
+        ]),
+      );
+      expect(isDeferrableStreamUpdate(liveState, approvalState)).toBe(false);
+
+      markInteractiveInputActive(240);
+      await act(async () => {
+        liveState = approvalState;
+        for (const listener of listeners) listener();
+      });
+      expect(transitionSpy).not.toHaveBeenCalled();
+      expect(observedPending).toBe(1);
+    } finally {
+      transitionSpy.mockRestore();
+    }
   });
 });

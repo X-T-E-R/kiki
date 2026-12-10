@@ -1,4 +1,4 @@
-import { startTransition, useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import {
   createViewState,
@@ -38,7 +38,7 @@ function hasUrgentAppendedBlock(prevBlocks: readonly Block[], nextBlocks: readon
  * or structural transitions (busy/load changes, approvals/questions, user send,
  * queued prompts, resync) always commit synchronously.
  */
-function isDeferrableStreamUpdate(prev: SessionViewState, next: SessionViewState): boolean {
+export function isDeferrableStreamUpdate(prev: SessionViewState, next: SessionViewState): boolean {
   if (
     prev.sessionId !== next.sessionId
     || prev.loaded !== next.loaded
@@ -97,7 +97,7 @@ function useInterruptibleSessionState(
     return subscribe(() => {
       const next = getSnapshot();
       if (interactiveInputRemainingMs() > 0 && isDeferrableStreamUpdate(committedRef.current, next)) {
-        startTransition(() => {
+        React.startTransition(() => {
           commitNext(next);
         });
       } else {

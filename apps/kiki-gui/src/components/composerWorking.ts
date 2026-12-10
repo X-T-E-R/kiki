@@ -516,14 +516,3 @@ export function useComposerWorking({
     [busy, startedAt, lastResponseAtStore],
   );
 }
-
-/** Backwards-compatible wrapper returning only `lastResponseAt`. */
-export function useLastResponseAt(
-  busy: boolean,
-  blocks: readonly Block[],
-  turnStartedAt: number | undefined,
-  scopeKey = 'default',
-  loaded = true,
-): number | undefined {
-  return useComposerWorking({ busy, scopeKey, loaded, blocks, turnStartedAt }).lastResponseAt;
-}
