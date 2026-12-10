@@ -489,8 +489,9 @@ describe('SSH connection gate before tool resolution', () => {
     expect(await f.call('dev')).toBeUndefined();
     expect(await f.announce(undefined, false)).toBeUndefined();
     const added = await f.announce() as { content: string; disclosure: Readonly<Record<string, string>> };
-    expect(added.content).toContain('host: "dev" — Development — tester@dev.example.test:22, platform: not yet probed, shell: not yet probed, connection state: connected, as_of:');
-    expect(added.content).toMatch(/as_of: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z/);
+    expect(added.content).toContain('host: "dev" — Development — tester@dev.example.test:22, platform: not yet probed, shell: not yet probed');
+    expect(added.content).not.toContain('connection state');
+    expect(added.content).not.toContain('as_of');
     expect(added.content).not.toContain('Hidden');
     expect(await f.announce(added.disclosure)).toBeUndefined();
     await f.service.setSessionHosts(() => ({}));
@@ -505,21 +506,36 @@ describe('SSH connection gate before tool resolution', () => {
     expect(await f.call('dev')).toBeUndefined();
     vi.mocked(f.hosts.status).mockReturnValue({ hostId: 'dev', state: 'idle', generation: 0 });
     const added = await f.announce() as { content: string; disclosure: Readonly<Record<string, string>> };
-    expect(added.content).toContain('connection state: not connected (not yet probed), as_of:');
-    expect(added.content).toMatch(/as_of: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z/);
+    expect(added.content).toContain('platform: not yet probed, shell: not yet probed');
+    expect(added.content).not.toContain('connection state');
+    expect(added.content).not.toContain('as_of');
     await f.dispose();
   });
 
-  it('re-discloses a joined host when observed connection state changes', async () => {
+  it('does not re-disclose a joined host when observed connection state changes', async () => {
     const f = await fixture();
     expect(await f.call('dev')).toBeUndefined();
     const connected = await f.announce() as { content: string; disclosure: Readonly<Record<string, string>> };
-    expect(connected.content).toContain('connection state: connected, as_of:');
+    expect(connected.content).toContain('host: "dev"');
     vi.mocked(f.hosts.status).mockReturnValue({ hostId: 'dev', state: 'disconnected', generation: 2 });
-    const disconnected = await f.announce(connected.disclosure) as { content: string; disclosure: Readonly<Record<string, string>> };
-    expect(disconnected.content).toContain('<ssh_hosts_removed>\ndev\n</ssh_hosts_removed>');
-    expect(disconnected.content).toContain('connection state: disconnected, as_of:');
-    expect(disconnected.content).toMatch(/as_of: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z/);
+    expect(await f.announce(connected.disclosure)).toBeUndefined();
+    vi.mocked(f.hosts.status).mockReturnValue({ hostId: 'dev', state: 'ready', generation: 3 });
+    expect(await f.announce(connected.disclosure)).toBeUndefined();
+    expect(f.state.get(sessionSshHostsKey)['dev']).toBeDefined();
+    await f.dispose();
+  });
+
+  it('carries membership forward when target resolution transiently fails and restores the announced line after recovery', async () => {
+    const f = await fixture();
+    expect(await f.call('dev')).toBeUndefined();
+    const added = await f.announce() as { content: string; disclosure: Readonly<Record<string, string>> };
+    expect(added.content).toContain('host: "dev"');
+    const membershipBefore = f.state.get(sessionSshHostsKey)['dev'];
+    vi.mocked(f.hosts.resolveTarget).mockRejectedValueOnce(new Error('ssh config read failed transiently'));
+    expect(await f.announce(added.disclosure)).toBeUndefined();
+    expect(f.state.get(sessionSshHostsKey)['dev']).toBe(membershipBefore);
+    expect(await f.announce(added.disclosure)).toBeUndefined();
+    expect(f.state.get(sessionSshHostsKey)['dev']).toBe(membershipBefore);
     await f.dispose();
   });
 });
@@ -533,9 +549,10 @@ describe('persistent SSH membership and context consumers', () => {
     expect(await f.call('ssh-host-42')).toBeUndefined();
     await f.step();
     expect(textOf(sshInjections(f.context)[0]!)).toContain(
-      'host: "ssh-host-42" — Development — builder@build.example.test:2202, platform: not yet probed, shell: not yet probed, connection state: connected, as_of:');
+      'host: "ssh-host-42" — Development — builder@build.example.test:2202, platform: not yet probed, shell: not yet probed');
     expect(textOf(sshInjections(f.context)[0]!)).toContain(', roots: /srv/project · Build workspace');
-    expect(textOf(sshInjections(f.context)[0]!)).toMatch(/as_of: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z/);
+    expect(textOf(sshInjections(f.context)[0]!)).not.toContain('connection state');
+    expect(textOf(sshInjections(f.context)[0]!)).not.toContain('as_of');
     expect(f.runtime.approveSshTarget).toHaveBeenCalledWith('ssh-host-42', f.state.get(sessionSshHostsKey)['ssh-host-42'],
       expect.any(Function), undefined, expect.any(Function));
   });
@@ -664,7 +681,7 @@ describe('persistent SSH membership and context consumers', () => {
   it('serializes independent host joins without losing either membership', async () => {
     const f = await fixture();
     expect(await Promise.all([f.call('dev'), f.call('synced')])).toEqual([undefined, undefined]);
-    expect(Object.keys(f.state.get(sessionSshHostsKey)).sort()).toEqual(['dev', 'synced']);
+    expect(Object.keys(f.state.get(sessionSshHostsKey)).toSorted()).toEqual(['dev', 'synced']);
     expect((await f.documents.get<{ sshHosts: unknown }>('sessions/session', 'state.json'))?.sshHosts).toEqual(f.state.get(sessionSshHostsKey));
   });
 

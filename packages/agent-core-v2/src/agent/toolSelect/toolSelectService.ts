@@ -22,6 +22,7 @@ import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
 
 import {
   collectLoadedDynamicToolNames,
+  compareToolNames,
   foldAnnouncedToolNames,
   renderLoadableToolsAnnouncement,
   selectBoundedDeferredTools,
@@ -261,13 +262,13 @@ export class AgentToolSelectService extends Service implements IAgentToolSelectS
       }
     });
     const matches = exactMatches.size > 0 ? exactMatches : foldedMatches;
-    return [...matches].toSorted((a, b) => a.localeCompare(b)).slice(0, 5);
+    return [...matches].toSorted(compareToolNames).slice(0, 5);
   }
 
   drainPendingToolSchemas(): readonly Tool[] | undefined {
     if (!this.enabled() || this.pendingLoaded.size === 0) return undefined;
     const infoByName = indexToolInfos(this.toolRegistry.list());
-    const names = [...this.pendingLoaded].toSorted((a, b) => a.localeCompare(b));
+    const names = [...this.pendingLoaded].toSorted(compareToolNames);
     const tools: Tool[] = [];
     for (const name of names) {
       const tool = this.schemaOf(name, infoByName);
@@ -308,7 +309,7 @@ export class AgentToolSelectService extends Service implements IAgentToolSelectS
     const allLoadableSet = omitted === 0 ? loadableSet : new Set(allLoadable.map((info) => info.name));
     const removed = [...announced]
       .filter((name) => !allLoadableSet.has(name) && !residents.has(name))
-      .toSorted((a, b) => a.localeCompare(b));
+      .toSorted(compareToolNames);
     if (added.length === 0 && removed.length === 0) return undefined;
     return renderLoadableToolsAnnouncement(added, removed, omitted);
   }
@@ -384,7 +385,7 @@ export class AgentToolSelectService extends Service implements IAgentToolSelectS
             this.isDynamicallyLoadable(info) &&
             this.toolPolicy.isToolActive(info.name, info.source),
         )
-        .toSorted((a, b) => a.name.localeCompare(b.name)),
+        .toSorted((a, b) => compareToolNames(a.name, b.name)),
     );
   }
 
