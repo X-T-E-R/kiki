@@ -1900,9 +1900,9 @@ function ChildAgentWorkspace({
   });
   const composerWorkingInfo = useMemo(
     () => (composerWorking
-      ? { startedAt: workingTiming.startedAt, lastResponseAt: workingTiming.lastResponseAt }
+      ? { startedAt: workingTiming.startedAt, lastResponseAtStore: workingTiming.lastResponseAtStore }
       : undefined),
-    [composerWorking, workingTiming.startedAt, workingTiming.lastResponseAt],
+    [composerWorking, workingTiming.startedAt, workingTiming.lastResponseAtStore],
   );
   // Difference B (`busyPlainSendMode: 'steer'`): a busy child with a live
   // controller steers on plain send unless a pending submission retry or

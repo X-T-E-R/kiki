@@ -6162,17 +6162,17 @@ boundExecution,
       request: (ref: ContentRef) => { if (ref.source.kind === 'snapshot' && ref.path[0] === 'session') retrySessionRead(); else void controller.loadContentSegment(MAIN_AGENT_ID, ref); },
     } satisfies ContentContinuationHandle;
   }, [controller, state.contentRefs, state.detailLoads, retrySessionRead]);
-  // Governance admission polling lives inside the `<ComposerWorkingLine />`
-  // leaf so 1s active snapshots never re-render `SessionView` or `<Composer />`.
+  // Governance admission polling and 1Hz activity timestamps live inside the
+  // `<ComposerWorkingLine />` leaf so 1s active snapshots never re-render `SessionView` or `<Composer />`.
   const composerWorkingInfo = useMemo(
     () => (composerWorking
       ? {
         startedAt: workingTiming.startedAt,
-        lastResponseAt: workingTiming.lastResponseAt,
+        lastResponseAtStore: workingTiming.lastResponseAtStore,
         continuingCount,
       }
       : undefined),
-    [composerWorking, workingTiming.startedAt, workingTiming.lastResponseAt, continuingCount],
+    [composerWorking, workingTiming.startedAt, workingTiming.lastResponseAtStore, continuingCount],
   );
   // Child routes dock their mailbox composer locally in AgentWorkspace;
   // only main publishes the resident prompt composer to ConversationShell.

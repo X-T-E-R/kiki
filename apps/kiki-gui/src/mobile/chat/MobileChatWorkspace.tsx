@@ -254,10 +254,10 @@ function MobileChatWorkspaceBody({
       composerWorking
         ? {
             startedAt: workingTiming.startedAt,
-            lastResponseAt: workingTiming.lastResponseAt,
+            lastResponseAtStore: workingTiming.lastResponseAtStore,
           }
         : undefined,
-    [composerWorking, workingTiming.lastResponseAt, workingTiming.startedAt],
+    [composerWorking, workingTiming.lastResponseAtStore, workingTiming.startedAt],
   );
 
   const composerContextUsage = useMemo(() => {
@@ -588,10 +588,10 @@ function MobileChatWorkspaceBody({
                             if (typeof client.cancelTask !== 'function') return;
                             void client
                               .cancelTask(sessionId, taskId, ownerAgentId !== undefined ? { agent_id: ownerAgentId } : undefined)
-                              .catch((err: unknown) => {
+                              .catch((error: unknown) => {
                                 pushToast({
                                   tone: 'error',
-                                  text: err instanceof Error ? err.message : String(err),
+                                  text: error instanceof Error ? error.message : String(error),
                                 });
                               });
                           }}

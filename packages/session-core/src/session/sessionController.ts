@@ -145,7 +145,7 @@ const WINDOW_KEEP_TURNS = 40;
 const REWRITE_RESET_TIMEOUT_MS = 10_000;
 const HIDDEN_FRAME_FLUSH_INTERVAL_MS = 1000;
 const VISIBLE_BURST_FLUSH_INTERVAL_MS = 32;
-const INTERACTIVE_TYPING_MAX_DEFER_MS = 1200;
+const INTERACTIVE_TYPING_FLUSH_INTERVAL_MS = 250;
 
 let interactiveInputUntilMs = 0;
 
@@ -1011,8 +1011,8 @@ export class SessionController {
       if (typingRemainingMs > 0) {
         if (this.typingDeferStartAt === 0) this.typingDeferStartAt = now;
         const deferredMs = now - this.typingDeferStartAt;
-        if (deferredMs < INTERACTIVE_TYPING_MAX_DEFER_MS) {
-          remainingBurstCooldown = Math.min(typingRemainingMs, INTERACTIVE_TYPING_MAX_DEFER_MS - deferredMs);
+        if (deferredMs < INTERACTIVE_TYPING_FLUSH_INTERVAL_MS) {
+          remainingBurstCooldown = Math.min(typingRemainingMs, INTERACTIVE_TYPING_FLUSH_INTERVAL_MS - deferredMs);
         }
       } else {
         this.typingDeferStartAt = 0;
@@ -1031,7 +1031,7 @@ export class SessionController {
         const stillTypingMs = interactiveInputRemainingMs();
         if (stillTypingMs > 0) {
           if (this.typingDeferStartAt === 0) this.typingDeferStartAt = Date.now();
-          if (Date.now() - this.typingDeferStartAt < INTERACTIVE_TYPING_MAX_DEFER_MS) {
+          if (Date.now() - this.typingDeferStartAt < INTERACTIVE_TYPING_FLUSH_INTERVAL_MS) {
             this.scheduleFrameFlush();
             return;
           }

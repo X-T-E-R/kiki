@@ -181,6 +181,7 @@ import {
   useExecutePluginSlotAction,
   usePluginGuiSlots,
 } from './plugins/PluginComposerSlots';
+import type { LastResponseAtStore } from './composerWorking';
 
 const ProfileSelect = lazyComponent(() => import('./harness/ProfileSelect').then((m) => m.ProfileSelect));
 const ExecutionSelect = lazyComponent(() => import('./harness/ExecutionSelect').then((m) => m.ExecutionSelect));
@@ -391,6 +392,62 @@ interface ComposerUndoEntry {
 
 /** anything-llm's PromptInput caps its local stack at 100; so does this one. */
 const UNDO_STACK_LIMIT = 100;
+const UNDO_COALESCE_PAUSE_MS = 500;
+
+export interface ComposerUndoEditState {
+  readonly kind: 'insert' | 'delete';
+  readonly cursor: number;
+  readonly at: number;
+}
+
+/**
+ * Coalesce rapid single-character edits into word/pause-granularity undo
+ * entries to avoid cloning multi-KB drafts on every keystroke, starting a fresh
+ * snapshot on multi-char edits, pauses > 500ms, whitespace/newline boundaries,
+ * insert↔delete flips, or cursor jumps.
+ */
+export function classifyUndoCoalescing(
+  prevText: string,
+  nextText: string,
+  cursor: number,
+  lastEdit: ComposerUndoEditState | null,
+  now: number,
+): { readonly coalesce: boolean; readonly nextEdit: ComposerUndoEditState | null } {
+  const delta = nextText.length - prevText.length;
+  if (delta === 1 && cursor >= 1 && cursor <= nextText.length) {
+    const inserted = nextText[cursor - 1] ?? '';
+    const nextEdit: ComposerUndoEditState = { kind: 'insert', cursor, at: now };
+    if (
+      lastEdit !== null
+      && lastEdit.kind === 'insert'
+      && cursor === lastEdit.cursor + 1
+      && now - lastEdit.at <= UNDO_COALESCE_PAUSE_MS
+    ) {
+      if (inserted === '\n') return { coalesce: false, nextEdit };
+      if (/\s/.test(inserted)) {
+        const prevChar = cursor >= 2 ? (prevText[cursor - 2] ?? '') : '';
+        return { coalesce: /\s/.test(prevChar), nextEdit };
+      }
+      return { coalesce: true, nextEdit };
+    }
+    return { coalesce: false, nextEdit };
+  }
+  if (delta === -1 && cursor >= 0 && cursor <= nextText.length) {
+    const deleted = prevText[cursor] ?? '';
+    const nextEdit: ComposerUndoEditState = { kind: 'delete', cursor, at: now };
+    if (
+      lastEdit !== null
+      && lastEdit.kind === 'delete'
+      && (cursor === lastEdit.cursor - 1 || cursor === lastEdit.cursor)
+      && now - lastEdit.at <= UNDO_COALESCE_PAUSE_MS
+      && deleted !== '\n'
+    ) {
+      return { coalesce: true, nextEdit };
+    }
+    return { coalesce: false, nextEdit };
+  }
+  return { coalesce: false, nextEdit: null };
+}
 
 const EMPTY_DRAFT_SKILLS: {
   readonly occurrences: readonly ReturnType<typeof extractSlashSkillTokens>['occurrences'][number][];
@@ -884,7 +941,8 @@ function ComposerFull({
    */
   working?: {
     readonly startedAt?: number | undefined;
-    readonly lastResponseAt: number | undefined;
+    readonly lastResponseAt?: number | undefined;
+    readonly lastResponseAtStore?: LastResponseAtStore | undefined;
     readonly queued?: {
       readonly waitedMs: number;
       readonly modelId?: string;
@@ -1041,6 +1099,7 @@ function ComposerFull({
   const compositionStartTextRef = useRef(initialDraftValue);
   const undoStackRef = useRef<ComposerUndoEntry[]>([]);
   const redoStackRef = useRef<ComposerUndoEntry[]>([]);
+  const lastUndoEditRef = useRef<ComposerUndoEditState | null>(null);
   const lastCursorRef = useRef(0);
   const textareaRef = useRef<ComposerInputHandle>(null);
   const menuRef = useRef<ComposerMenu | null>(null);
@@ -1139,6 +1198,7 @@ function ComposerFull({
       pendingEmitsRef.current.length = 0;
       undoStackRef.current = [];
       redoStackRef.current = [];
+      lastUndoEditRef.current = null;
       lastCursorRef.current = 0;
       composingRef.current = false;
       externalResetDuringCompositionRef.current = false;
@@ -1798,6 +1858,7 @@ function ComposerFull({
     historyIndexRef.current = null;
     undoStackRef.current = [];
     redoStackRef.current = [];
+    lastUndoEditRef.current = null;
   }, [sessionId]);
 
   // Catalog browsing needs no session. Directory drafts use a read-only
@@ -2263,6 +2324,7 @@ function ComposerFull({
    * only undo/redo themselves may push without clearing.
    */
   const pushUndoSnapshot = (snapshot: ComposerUndoEntry) => {
+    lastUndoEditRef.current = null;
     undoStackRef.current.push(snapshot);
     if (undoStackRef.current.length > UNDO_STACK_LIMIT) undoStackRef.current.shift();
     redoStackRef.current = [];
@@ -2401,6 +2463,7 @@ function ComposerFull({
   const undoEdit = () => {
     const entry = undoStackRef.current.pop();
     if (entry === undefined) return;
+    lastUndoEditRef.current = null;
     redoStackRef.current.push({ text: liveTextRef.current, cursor: lastCursorRef.current });
     historyIndexRef.current = null;
     applyTextChange(entry.text, entry.cursor);
@@ -2409,6 +2472,7 @@ function ComposerFull({
   const redoEdit = () => {
     const entry = redoStackRef.current.pop();
     if (entry === undefined) return;
+    lastUndoEditRef.current = null;
     undoStackRef.current.push({ text: liveTextRef.current, cursor: lastCursorRef.current });
     historyIndexRef.current = null;
     applyTextChange(entry.text, entry.cursor);
@@ -4649,7 +4713,19 @@ function ComposerFull({
                 const prevLive = liveTextRef.current;
                 const normalizedNext = normalizeComposerText(nextText);
                 if (normalizedNext !== prevLive) {
-                  pushUndoSnapshot({ text: prevLive, cursor: lastCursorRef.current });
+                  const { coalesce, nextEdit } = classifyUndoCoalescing(
+                    prevLive,
+                    normalizedNext,
+                    cursor,
+                    lastUndoEditRef.current,
+                    Date.now(),
+                  );
+                  if (!coalesce) {
+                    pushUndoSnapshot({ text: prevLive, cursor: lastCursorRef.current });
+                  } else if (redoStackRef.current.length > 0) {
+                    redoStackRef.current = [];
+                  }
+                  lastUndoEditRef.current = nextEdit;
                 }
                 historyIndexRef.current = null;
                 recalledCaretUntouchedRef.current = false;
@@ -5119,6 +5195,7 @@ function ComposerFull({
                     <ComposerWorkingLine
                       startedAt={working.startedAt}
                       lastResponseAt={working.lastResponseAt}
+                      lastResponseAtStore={working.lastResponseAtStore}
                       queued={working.queued}
                       governanceSessionId={variant !== 'subagent' && working.queued === undefined ? sessionId : undefined}
                       sendNowHint={sendNowHint}

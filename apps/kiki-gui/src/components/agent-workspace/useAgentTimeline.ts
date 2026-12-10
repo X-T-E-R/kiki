@@ -1,7 +1,8 @@
-import { useCallback, useId, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
+import { startTransition, useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import {
   createViewState,
+  interactiveInputRemainingMs,
   MAIN_AGENT_ID,
   sessionAgentForest,
   type AgentForest,
@@ -20,6 +21,93 @@ import { useTimelineNavigation } from '../../lib/useTimelineNavigation';
 
 const emptyView = createViewState('');
 const noopSubscribe = () => () => {};
+
+function hasUrgentAppendedBlock(prevBlocks: readonly Block[], nextBlocks: readonly Block[]): boolean {
+  if (nextBlocks.length <= prevBlocks.length) return false;
+  for (let index = prevBlocks.length; index < nextBlocks.length; index += 1) {
+    const kind = nextBlocks[index]?.kind;
+    if (kind === 'user' || kind === 'approval' || kind === 'question') return true;
+  }
+  return false;
+}
+
+/**
+ * Pure streaming delta updates (token appends, tool progress, thinking chunks)
+ * can render inside a low-priority React transition while the user is actively
+ * typing so keystrokes and IME preedits interrupt transcript work. Interactive
+ * or structural transitions (busy/load changes, approvals/questions, user send,
+ * queued prompts, resync) always commit synchronously.
+ */
+function isDeferrableStreamUpdate(prev: SessionViewState, next: SessionViewState): boolean {
+  if (
+    prev.sessionId !== next.sessionId
+    || prev.loaded !== next.loaded
+    || prev.transcriptReady !== next.transcriptReady
+    || prev.busy !== next.busy
+    || prev.pendingInteraction !== next.pendingInteraction
+    || prev.resyncing !== next.resyncing
+    || prev.resyncFailed !== next.resyncFailed
+    || prev.loadError !== next.loadError
+    || prev.queuedPromptIds !== next.queuedPromptIds
+    || prev.queuedPromptMeta !== next.queuedPromptMeta
+    || prev.promptQueueHold !== next.promptQueueHold
+    || prev.abortablePromptId !== next.abortablePromptId
+    || prev.abortableTurnId !== next.abortableTurnId
+    || prev.session?.id !== next.session?.id
+    || prev.session?.main_turn_active !== next.session?.main_turn_active
+  ) {
+    return false;
+  }
+  return !hasUrgentAppendedBlock(prev.blocks, next.blocks);
+}
+
+/**
+ * Subscribe to a `SessionController` snapshot with interruptible concurrent
+ * transitions for pure streaming deltas during active typing, while preserving
+ * immediate synchronous commits for idle updates and interactive state changes.
+ */
+function useInterruptibleSessionState(
+  subscribe: (listener: () => void) => () => void,
+  getSnapshot: () => SessionViewState,
+): SessionViewState {
+  const [storeState, setStoreState] = useState<{
+    readonly getSnapshot: () => SessionViewState;
+    readonly value: SessionViewState;
+  }>(() => ({ getSnapshot, value: getSnapshot() }));
+
+  let value = storeState.value;
+  if (storeState.getSnapshot !== getSnapshot) {
+    const fresh = getSnapshot();
+    value = fresh;
+    setStoreState({ getSnapshot, value: fresh });
+  }
+
+  const committedRef = useRef(value);
+  committedRef.current = value;
+
+  useLayoutEffect(() => {
+    const commitNext = (next: SessionViewState) => {
+      setStoreState((prev) =>
+        Object.is(prev.value, next) && prev.getSnapshot === getSnapshot
+          ? prev
+          : { getSnapshot, value: next },
+      );
+    };
+    commitNext(getSnapshot());
+    return subscribe(() => {
+      const next = getSnapshot();
+      if (interactiveInputRemainingMs() > 0 && isDeferrableStreamUpdate(committedRef.current, next)) {
+        startTransition(() => {
+          commitNext(next);
+        });
+      } else {
+        commitNext(next);
+      }
+    });
+  }, [subscribe, getSnapshot]);
+
+  return value;
+}
 
 /** Pending approvals plus unanswered questions among an agent's blocks. */
 export function countPendingInteractions(blocks: readonly Block[]): number {
@@ -118,7 +206,7 @@ export function useAgentTimeline(
     }
     return emptyView;
   }, [controller, agentId]);
-  const agentLiveState = useSyncExternalStore(subscribeAgent, getAgentSnapshot);
+  const agentLiveState = useInterruptibleSessionState(subscribeAgent, getAgentSnapshot);
 
   const subscribeShell = useCallback(
     (listener: () => void) => {
@@ -142,7 +230,7 @@ export function useAgentTimeline(
     }
     return emptyView;
   }, [controller, explicitSessionState]);
-  const subscribedShellState = useSyncExternalStore(subscribeShell, getShellSnapshot);
+  const subscribedShellState = useInterruptibleSessionState(subscribeShell, getShellSnapshot);
   const shellState = explicitSessionState ?? (agentId === MAIN_AGENT_ID ? agentLiveState : subscribedShellState);
 
   const sessionId = explicitSessionId ?? controller?.sessionId ?? shellState.session?.id ?? shellState.sessionId;

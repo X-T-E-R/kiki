@@ -1,7 +1,7 @@
-import { useCallback, useEffect } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useCallback, useContext, useEffect } from 'react';
+import { QueryClient, QueryClientContext, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { RequestGovernanceSnapshot } from '@kiki/protocol';
-import { useConnection } from '../state/connection';
+import { useConnection, useOptionalConnection } from '../state/connection';
 
 const ACTIVE_POLL_MS = 1000;
 const IDLE_BACKGROUND_POLL_MS = 30_000;
@@ -72,6 +72,10 @@ export function useRequestGovernance(options?: {
   return { snapshot: query.data, stale: query.isError || wsStatus !== 'open', loading: available && query.isPending };
 }
 
+const FALLBACK_QUERY_CLIENT = new QueryClient({
+  defaultOptions: { queries: { retry: false } },
+});
+
 /**
  * Leaf-scoped governance wait projection for `<ComposerWorkingLine />`.
  * Subscribes with a narrow `select` so 1s active polling never re-renders
@@ -81,9 +85,12 @@ export function useSessionGovernanceQueue(
   sessionId: string | undefined,
   options?: { readonly enabled?: boolean },
 ): SessionGovernanceQueuedInfo | undefined {
-  const { client, scopeId } = useConnection();
-  const available = typeof client.getRequestGovernance === 'function';
-  const enabled = available && sessionId !== undefined && (options?.enabled ?? true);
+  const connection = useOptionalConnection();
+  const existingQueryClient = useContext(QueryClientContext);
+  const client = connection?.client;
+  const scopeId = connection?.scopeId ?? 'disconnected';
+  const available = typeof client?.getRequestGovernance === 'function';
+  const enabled = existingQueryClient !== undefined && available && sessionId !== undefined && (options?.enabled ?? true);
   const select = useCallback(
     (snapshot: RequestGovernanceSnapshot): SessionGovernanceQueuedInfo | undefined => {
       if (sessionId === undefined) return undefined;
@@ -98,13 +105,16 @@ export function useSessionGovernanceQueue(
     },
     [sessionId],
   );
-  const query = useQuery({
-    queryKey: ['request-governance', scopeId],
-    queryFn: () => client.getRequestGovernance(),
-    refetchInterval: ACTIVE_POLL_MS,
-    retry: false,
-    enabled,
-    select,
-  });
+  const query = useQuery(
+    {
+      queryKey: ['request-governance', scopeId],
+      queryFn: () => client!.getRequestGovernance(),
+      refetchInterval: ACTIVE_POLL_MS,
+      retry: false,
+      enabled,
+      select,
+    },
+    existingQueryClient ?? FALLBACK_QUERY_CLIENT,
+  );
   return enabled ? query.data : undefined;
 }

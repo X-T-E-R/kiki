@@ -3700,13 +3700,58 @@ describe('Composer undo/redo', () => {
     const { container } = await renderStatefulComposer({ sessionId: 's_redo' });
     const textarea = composerInputOf(container);
 
-    await typeText(textarea, 'a');
-    await typeText(textarea, 'ab');
+    await typeText(textarea, 'hello');
+    await typeText(textarea, 'hello world');
     await pressKey(textarea, { key: 'z', ctrlKey: true });
-    expect(textarea.value).toBe('a');
-    await typeText(textarea, 'ax');
+    expect(textarea.value).toBe('hello');
+    await typeText(textarea, 'hello there');
     await pressKey(textarea, { key: 'z', ctrlKey: true, shiftKey: true });
-    expect(textarea.value).toBe('ax');
+    expect(textarea.value).toBe('hello there');
+  });
+
+  it('coalesces rapid single-character typing into word/pause undo entries while splitting on boundaries and edit flips', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const t0 = new Date('2026-12-05T10:00:00.000Z').getTime();
+    vi.setSystemTime(t0);
+    try {
+      const { container } = await renderStatefulComposer({ sessionId: 's_coalesce' });
+      const textarea = composerInputOf(container);
+
+      // Type "hello world" one ASCII character at a time every 40ms.
+      const phrase = 'hello world';
+      for (let i = 1; i <= phrase.length; i += 1) {
+        vi.setSystemTime(t0 + i * 40);
+        await typeText(textarea, phrase.slice(0, i));
+      }
+      // First Ctrl+Z undoes " world" in one step; second undoes "hello" in one step.
+      await pressKey(textarea, { key: 'z', ctrlKey: true });
+      expect(textarea.value).toBe('hello');
+      await pressKey(textarea, { key: 'z', ctrlKey: true });
+      expect(textarea.value).toBe('');
+      await pressKey(textarea, { key: 'z', ctrlKey: true, shiftKey: true });
+      await pressKey(textarea, { key: 'z', ctrlKey: true, shiftKey: true });
+      expect(textarea.value).toBe('hello world');
+
+      // Pausing > 500ms starts a new undo snapshot even for a single contiguous char.
+      vi.setSystemTime(t0 + 2_000);
+      await typeText(textarea, 'hello world!');
+      vi.setSystemTime(t0 + 2_050);
+      await typeText(textarea, 'hello world!!');
+      await pressKey(textarea, { key: 'z', ctrlKey: true });
+      expect(textarea.value).toBe('hello world');
+
+      // Flipping from insert to delete starts a new snapshot and coalesces consecutive backspaces.
+      vi.setSystemTime(t0 + 2_100);
+      await typeText(textarea, 'hello worldx');
+      vi.setSystemTime(t0 + 2_140);
+      await typeText(textarea, 'hello world');
+      vi.setSystemTime(t0 + 2_180);
+      await typeText(textarea, 'hello worl');
+      await pressKey(textarea, { key: 'z', ctrlKey: true });
+      expect(textarea.value).toBe('hello worldx');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('caps the stack at 100 entries', async () => {
@@ -3715,17 +3760,18 @@ describe('Composer undo/redo', () => {
 
     let value = '';
     for (let index = 0; index < 105; index += 1) {
-      value += 'x';
+      // Multi-char inserts represent distinct undoable edits so each pushes a snapshot.
+      value += 'xy';
       await typeText(textarea, value);
     }
     // 105 pushes, capped at 100: the five oldest snapshots fell off, so the
-    // floor is the state before edit #6 — five characters.
+    // floor is the state before edit #6 — five edits ("xy" * 5).
     for (let index = 0; index < 100; index += 1) {
       await pressKey(textarea, { key: 'z', ctrlKey: true });
     }
-    expect(textarea.value).toBe('xxxxx');
+    expect(textarea.value).toBe('xy'.repeat(5));
     await pressKey(textarea, { key: 'z', ctrlKey: true });
-    expect(textarea.value).toBe('xxxxx');
+    expect(textarea.value).toBe('xy'.repeat(5));
   });
 
   it('snapshots a sent prompt so Ctrl+Z resurrects it', async () => {

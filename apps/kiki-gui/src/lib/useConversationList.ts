@@ -6,6 +6,7 @@ import {
   isPinnedSession,
   mergeConversationItems,
   mergeSessionActivity,
+  sessionsEqual,
   type ConversationWorkspace,
   type SessionListData,
   type SessionSortOrder,
@@ -113,7 +114,8 @@ export function useConversationList(
         }
         startTransition(() => {
           queryClient.setQueriesData<SessionListData>({ queryKey: ['sessions'] }, (old) => mergeSessionActivity(old, fresh));
-          if (queryClient.getQueryData(['session', fresh.id]) !== undefined) {
+          const cachedSession = queryClient.getQueryData<Session>(['session', fresh.id]);
+          if (cachedSession !== undefined && !sessionsEqual(cachedSession, fresh)) {
             queryClient.setQueryData<Session>(['session', fresh.id], fresh);
           }
         });

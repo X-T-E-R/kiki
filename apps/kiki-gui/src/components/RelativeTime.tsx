@@ -115,6 +115,8 @@ export interface ElapsedClockProps {
   readonly formatNow?: (now: number) => string;
   /** Enables direct-DOM 1Hz ticks on the shared seconds clock (paused while `document.hidden`). */
   readonly active?: boolean;
+  /** Optional external subscription that triggers an immediate direct-DOM refresh without re-rendering React. */
+  readonly refreshSubscribe?: (listener: () => void) => () => void;
   readonly className?: string;
   readonly 'aria-hidden'?: boolean | 'true' | 'false';
   readonly 'data-elapsed-clock'?: string | boolean;
@@ -130,6 +132,7 @@ export const ElapsedClock = memo(function ElapsedClock({
   format,
   formatNow,
   active = true,
+  refreshSubscribe,
   className,
   'aria-hidden': ariaHidden,
   'data-elapsed-clock': dataElapsedClock,
@@ -157,13 +160,19 @@ export const ElapsedClock = memo(function ElapsedClock({
   const shouldTick = active && (formatNow !== undefined || startedAt !== undefined);
   useEffect(() => {
     if (!shouldTick) return undefined;
-    return seconds.subscribe(() => {
+    const syncText = () => {
       const el = spanRef.current;
       if (el === null) return;
       const next = computeRef.current(Date.now());
       if (el.textContent !== next) el.textContent = next;
-    });
-  }, [shouldTick]);
+    };
+    const unsubscribeSeconds = seconds.subscribe(syncText);
+    const unsubscribeRefresh = refreshSubscribe?.(syncText);
+    return () => {
+      unsubscribeSeconds();
+      unsubscribeRefresh?.();
+    };
+  }, [shouldTick, refreshSubscribe]);
 
   return (
     <span

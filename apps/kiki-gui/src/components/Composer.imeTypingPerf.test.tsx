@@ -13,7 +13,14 @@ import {
   resetDraftMemoryForTests,
   writeDraft,
 } from '@kiki/session-core/composer';
-import { interactiveInputRemainingMs } from '@kiki/session-core/session';
+import {
+  createViewState,
+  interactiveInputRemainingMs,
+  markInteractiveInputActive,
+  type Block,
+  type SessionController,
+  type SessionViewState,
+} from '@kiki/session-core/session';
 import { writeSettings } from '@kiki/session-core/settings';
 import { I18nProvider } from '../i18n';
 import { useConnection } from '../state/connection';
@@ -21,7 +28,9 @@ import { createConnectedTranscriptFixture } from '../test/connectedTranscriptFix
 import { Composer, isSpecialSyntaxEdit } from './Composer';
 import { ComposerCodeMirror } from './ComposerCodeMirror';
 import { ComposerInput } from './ComposerInput';
+import { useComposerWorking } from './composerWorking';
 import type { ComposerInputHandle } from '../lib/composerInput';
+import { useAgentTimeline } from './agent-workspace/useAgentTimeline';
 import { useAgentWorkspaceCore } from './agent-workspace/useAgentWorkspaceCore';
 import {
   composerInput,
@@ -2805,5 +2814,271 @@ describe('Composer IME & typing hot-path performance', () => {
       switchF3Owner!();
     });
     expect(document.activeElement).toBe(sidebarBtn);
+  });
+
+  it('L2: continuous streaming over several seconds triggers 0 Composer re-renders from useComposerWorking 1Hz updates while ComposerWorkingLine tracks elapsed and quiet age', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    const t0 = new Date('2026-12-06T10:00:00.000Z').getTime();
+    vi.setSystemTime(t0);
+    try {
+      let composerCommits = 0;
+      let setBlocksExternally: ((blocks: readonly Block[]) => void) | null = null;
+
+      const StreamingWorkingShell = () => {
+        const [blocks, setBlocks] = useState<readonly Block[]>([
+          {
+            kind: 'user',
+            id: 'u-stream-1',
+            turnId: 't-stream-1',
+            text: 'stream long answer',
+            createdAt: new Date(t0).toISOString(),
+            promptStatus: 'running',
+          },
+          {
+            kind: 'assistant',
+            id: 'a-stream-1',
+            turnId: 't-stream-1',
+            text: 'chunk-0',
+            createdAt: new Date(t0).toISOString(),
+            streaming: true,
+          },
+        ]);
+        setBlocksExternally = setBlocks;
+
+        const workingTiming = useComposerWorking({
+          busy: true,
+          scopeKey: 's_l2_stream',
+          loaded: true,
+          blocks,
+          turnStartedAt: t0,
+        });
+        const workingInfo = useMemo(
+          () => ({
+            startedAt: workingTiming.startedAt,
+            lastResponseAtStore: workingTiming.lastResponseAtStore,
+          }),
+          [workingTiming.startedAt, workingTiming.lastResponseAtStore],
+        );
+        // Mirror SessionView's `seat = useMemo(...)` memoization around `<Composer />`.
+        const seatComposer = useMemo(
+          () => (
+            <Profiler
+              id="composer-l2"
+              onRender={() => {
+                composerCommits += 1;
+              }}
+            >
+              <Composer
+                sessionId="s_l2_stream"
+                busy={true}
+                working={workingInfo}
+                disabled={false}
+                value=""
+                onChange={() => {}}
+                model={undefined}
+                defaultModel={undefined}
+                serverDefaultModel="fixture/kiki-pro"
+                modelSource="server-default"
+                agentProfileCatalogMode={{ mode: 'disabled' }}
+                permissionMode="manual"
+                planMode={false}
+                efforts={undefined}
+                effort={undefined}
+                attachments={[]}
+                onChangeAttachments={() => {}}
+                onChangeModel={() => {}}
+                onChangePermissionMode={() => {}}
+                onChangePlanMode={() => {}}
+                onChangeEffort={() => {}}
+                onSend={() => {}}
+              />
+            </Profiler>
+          ),
+          [workingInfo],
+        );
+        return <div>{seatComposer}</div>;
+      };
+
+      const container = document.createElement('div');
+      document.body.append(container);
+      containers.push(container);
+      const root = createRoot(container);
+      roots.push(root);
+
+      await renderConnected(root, <StreamingWorkingShell />);
+      for (let i = 0; i < 4; i += 1) await settle();
+
+      const line = () => container.querySelector('[data-composer-working]');
+      expect(line()).not.toBeNull();
+      expect(line()?.getAttribute('data-last-response-at')).toBe(String(t0));
+
+      // Reset commit counter once initial mount has settled.
+      composerCommits = 0;
+
+      const emitStreamChunk = async (sec: number) => {
+        await act(async () => {
+          vi.advanceTimersByTime(1_000);
+          setBlocksExternally!([
+            {
+              kind: 'user',
+              id: 'u-stream-1',
+              turnId: 't-stream-1',
+              text: 'stream long answer',
+              createdAt: new Date(t0).toISOString(),
+              promptStatus: 'running',
+            },
+            {
+              kind: 'assistant',
+              id: 'a-stream-1',
+              turnId: 't-stream-1',
+              text: `chunk-${sec}${'x'.repeat(sec * 20)}`,
+              createdAt: new Date(t0).toISOString(),
+              streaming: true,
+            },
+          ]);
+        });
+      };
+
+      // Stream 5 consecutive seconds of token updates (crossing five 1Hz boundaries).
+      for (let sec = 1; sec <= 5; sec += 1) {
+        await emitStreamChunk(sec);
+      }
+
+      // Zero Composer re-renders across all 5 seconds of 1Hz lastResponseAt updates!
+      expect(composerCommits).toBe(0);
+      expect(line()?.getAttribute('data-last-response-at')).toBe(String(t0 + 5_000));
+      expect(line()?.textContent).toMatch(/5[s秒]/);
+
+      // Pause streaming for 12s -> ComposerWorkingLine ticks quiet-age directly in DOM with 0 Composer re-renders.
+      await act(async () => {
+        vi.advanceTimersByTime(12_000);
+      });
+      expect(composerCommits).toBe(0);
+      expect(line()?.textContent).toMatch(/17\s*[s秒]/);
+      expect(line()?.textContent).toMatch(/12\s*[s秒]/);
+
+      // Resume streaming -> quiet-age clears immediately in DOM, still 0 Composer re-renders.
+      await act(async () => {
+        setBlocksExternally!([
+          {
+            kind: 'user',
+            id: 'u-stream-1',
+            turnId: 't-stream-1',
+            text: 'stream long answer',
+            createdAt: new Date(t0).toISOString(),
+            promptStatus: 'running',
+          },
+          {
+            kind: 'assistant',
+            id: 'a-stream-1',
+            turnId: 't-stream-1',
+            text: 'chunk-resumed',
+            createdAt: new Date(t0).toISOString(),
+            streaming: true,
+          },
+        ]);
+      });
+      expect(composerCommits).toBe(0);
+      expect(line()?.getAttribute('data-last-response-at')).toBe(String(t0 + 17_000));
+      expect(line()?.textContent).not.toMatch(/12\s*[s秒]/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('L1: useAgentTimeline delivers interruptible streaming updates during typing and commits urgent interactions immediately', async () => {
+    const listeners = new Set<() => void>();
+    let liveState: SessionViewState = {
+      ...createViewState('s_l1_timeline'),
+      loaded: true,
+      transcriptReady: true,
+      busy: true,
+      blocks: [
+        {
+          kind: 'assistant',
+          id: 'a-1',
+          turnId: 't-1',
+          text: 'start',
+          createdAt: '2026-12-06T10:00:00.000Z',
+          streaming: true,
+        },
+      ],
+    };
+    const stubController = {
+      sessionId: 's_l1_timeline',
+      subscribe: (listener: () => void) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+      subscribeAgent: (_agentId: string, listener: () => void) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+      getState: () => liveState,
+      getAgentState: () => liveState,
+      getForest: () => ({ roots: [], byId: {}, childrenByParent: {} }),
+    } as unknown as SessionController;
+
+    let observedText = '';
+    let observedPending = 0;
+    function TimelineProbe() {
+      const { state, pendingInteractionCount } = useAgentTimeline(stubController, 'main', {
+        visible: true,
+        sessionId: 's_l1_timeline',
+      });
+      const first = state.blocks[0];
+      observedText = first?.kind === 'assistant' ? first.text : '';
+      observedPending = pendingInteractionCount;
+      return <div data-l1-text>{observedText}:{observedPending}</div>;
+    }
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    containers.push(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await renderConnected(root, <TimelineProbe />);
+    expect(observedText).toBe('start');
+    expect(observedPending).toBe(0);
+
+    // Pure streaming chunk while typing is active -> delivered via transition cleanly.
+    markInteractiveInputActive(240);
+    await act(async () => {
+      liveState = {
+        ...liveState,
+        blocks: [
+          {
+            kind: 'assistant',
+            id: 'a-1',
+            turnId: 't-1',
+            text: 'start + streamed delta',
+            createdAt: '2026-12-06T10:00:00.000Z',
+            streaming: true,
+          },
+        ],
+      };
+      for (const listener of listeners) listener();
+    });
+    expect(observedText).toBe('start + streamed delta');
+
+    // Urgent interactive state change (pending approval) while typing is active -> commits immediately.
+    markInteractiveInputActive(240);
+    await act(async () => {
+      liveState = {
+        ...liveState,
+        pendingInteraction: 'approval',
+        blocks: [
+          ...liveState.blocks,
+          {
+            kind: 'approval',
+            id: 'app-1',
+            resolution: undefined,
+          } as unknown as Block,
+        ],
+      };
+      for (const listener of listeners) listener();
+    });
+    expect(observedPending).toBe(1);
   });
 });

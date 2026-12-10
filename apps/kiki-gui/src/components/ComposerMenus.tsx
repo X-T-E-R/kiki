@@ -26,7 +26,12 @@ import {
   STATUS_SEGMENT_ICON_CLASS,
   STATUS_SEGMENT_SET,
 } from './ComposerControls';
-import { WORKING_QUIET_THRESHOLD_MS, formatWorkingDuration, formatWorkingQuietAgo } from './composerWorking';
+import {
+  WORKING_QUIET_THRESHOLD_MS,
+  formatWorkingDuration,
+  formatWorkingQuietAgo,
+  type LastResponseAtStore,
+} from './composerWorking';
 import { FileGlyph } from './ContextChips';
 import { Icon } from './icons';
 import { ElapsedClock, useNow } from './RelativeTime';
@@ -943,12 +948,14 @@ function EffortGauge({
 export function ComposerWorkingLine({
   startedAt,
   lastResponseAt,
+  lastResponseAtStore,
   queued: explicitQueued,
   governanceSessionId,
   sendNowHint,
 }: {
   readonly startedAt?: number | undefined;
-  readonly lastResponseAt: number | undefined;
+  readonly lastResponseAt?: number | undefined;
+  readonly lastResponseAtStore?: LastResponseAtStore | undefined;
   readonly queued?: {
     readonly waitedMs: number;
     readonly modelId?: string;
@@ -966,6 +973,27 @@ export function ComposerWorkingLine({
   const [detailsOpen, setDetailsOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const workingLineRef = useRef<HTMLParagraphElement>(null);
+  const [storeHasLastResponse, setStoreHasLastResponse] = useState(
+    () => lastResponseAtStore?.read() !== undefined,
+  );
+
+  useEffect(() => {
+    const syncStore = () => {
+      const current = lastResponseAtStore !== undefined ? lastResponseAtStore.read() : lastResponseAt;
+      const el = workingLineRef.current;
+      if (el !== null) {
+        if (current !== undefined) el.setAttribute('data-last-response-at', String(current));
+        else el.removeAttribute('data-last-response-at');
+      }
+      if (lastResponseAtStore !== undefined) {
+        setStoreHasLastResponse(current !== undefined);
+      }
+    };
+    syncStore();
+    if (lastResponseAtStore === undefined) return undefined;
+    return lastResponseAtStore.subscribe(syncStore);
+  }, [lastResponseAtStore, lastResponseAt]);
 
   useEffect(() => {
     if (!detailsOpen) return undefined;
@@ -999,8 +1027,9 @@ export function ComposerWorkingLine({
   const waitedSec = queued !== undefined ? Math.max(1, Math.round(queued.waitedMs / 1000)) : 1;
   const formatWorkingStatus = useCallback(
     (now: number): string => {
+      const effectiveLastResponseAt = lastResponseAtStore !== undefined ? lastResponseAtStore.read() : lastResponseAt;
       const elapsedMs = startedAt === undefined ? undefined : Math.max(0, now - startedAt);
-      const quietMs = lastResponseAt === undefined ? undefined : Math.max(0, now - lastResponseAt);
+      const quietMs = effectiveLastResponseAt === undefined ? undefined : Math.max(0, now - effectiveLastResponseAt);
       if (elapsedMs !== undefined) {
         return quietMs !== undefined && quietMs >= WORKING_QUIET_THRESHOLD_MS
           ? t('composer.workingElapsedLastResponse', {
@@ -1013,16 +1042,18 @@ export function ComposerWorkingLine({
         ? t('composer.workingLastResponse', { ago: formatWorkingQuietAgo(quietMs, t) })
         : t('composer.working');
     },
-    [startedAt, lastResponseAt, t],
+    [startedAt, lastResponseAt, lastResponseAtStore, t],
   );
-  const hasWorkingClock = startedAt !== undefined || lastResponseAt !== undefined;
+  const initialLastResponseAt = lastResponseAtStore !== undefined ? lastResponseAtStore.read() : lastResponseAt;
+  const hasWorkingClock = startedAt !== undefined || lastResponseAt !== undefined || (lastResponseAtStore !== undefined && storeHasLastResponse);
 
   return (
     <div className="relative flex min-w-0 items-center">
       <p
+        ref={workingLineRef}
         data-composer-working
         data-turn-started-at={startedAt}
-        data-last-response-at={lastResponseAt}
+        data-last-response-at={initialLastResponseAt}
         className="anim-enter flex min-w-0 items-center gap-1.5 text-[12px] leading-4 text-ink-faint"
       >
         <span aria-hidden className="status-dot-busy h-1.5 w-1.5 shrink-0 rounded-full bg-ink-soft" />
@@ -1042,6 +1073,7 @@ export function ComposerWorkingLine({
         ) : hasWorkingClock ? (
           <ElapsedClock
             formatNow={formatWorkingStatus}
+            refreshSubscribe={lastResponseAtStore?.subscribe}
             className="min-w-0 truncate tabular-nums"
           />
         ) : (

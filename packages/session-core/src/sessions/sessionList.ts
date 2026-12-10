@@ -200,6 +200,33 @@ export function mergeSessionFirstPage(
   return { ...old, pages: [head, ...old.pages.slice(1)] };
 }
 
+function plainValuesEqual(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (typeof left !== 'object' || left === null || typeof right !== 'object' || right === null) return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i += 1) {
+      if (!plainValuesEqual(left[i], right[i])) return false;
+    }
+    return true;
+  }
+  const leftObj = left as Record<string, unknown>;
+  const rightObj = right as Record<string, unknown>;
+  const leftKeys = Object.keys(leftObj);
+  const rightKeys = Object.keys(rightObj);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (!Object.prototype.hasOwnProperty.call(rightObj, key)) return false;
+    if (!plainValuesEqual(leftObj[key], rightObj[key])) return false;
+  }
+  return true;
+}
+
+/** Structural equality check for cached `Session` snapshots so redundant polls preserve object identity. */
+export function sessionsEqual(left: Session, right: Session): boolean {
+  return plainValuesEqual(left, right);
+}
+
 /**
  * Fold a point-read session back into its loaded page, and only when it is at
  * least as fresh as the row it replaces — a late read that lost the race must
@@ -215,8 +242,10 @@ export function mergeSessionActivity(old: SessionListData | undefined, fresh: Se
       if (session.id !== fresh.id || Date.parse(fresh.updated_at) < Date.parse(session.updated_at)) {
         return session;
       }
+      const merged = retainSessionCursors(fresh, session.last_seq, session.attention_cursor);
+      if (sessionsEqual(session, merged)) return session;
       itemsChanged = true;
-      return retainSessionCursors(fresh, session.last_seq, session.attention_cursor);
+      return merged;
     });
     if (!itemsChanged) return page;
     pagesChanged = true;
@@ -384,7 +413,7 @@ export function adjacentRunningSession(
   currentId: string | undefined,
   direction: 1 | -1,
 ): string | undefined {
-  const running = sessions.filter((session) => sessionIsExecuting(session) === true).sort((a, b) =>
+  const running = sessions.filter((session) => sessionIsExecuting(session) === true).toSorted((a, b) =>
     b.created_at.localeCompare(a.created_at) || a.id.localeCompare(b.id));
   if (running.length === 0) return undefined;
   const index = running.findIndex((session) => session.id === currentId);
@@ -394,7 +423,7 @@ export function adjacentRunningSession(
 
 /** Pinned sessions float to the top (newest-pinned first by `updated_at`). */
 export function arrangePinnedFirst(sessions: readonly Session[]): Session[] {
-  return [...sessions].sort((a, b) => {
+  return [...sessions].toSorted((a, b) => {
     const ap = isPinnedSession(a);
     const bp = isPinnedSession(b);
     if (ap !== bp) return ap ? -1 : 1;

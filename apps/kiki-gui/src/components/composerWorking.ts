@@ -332,9 +332,19 @@ export interface ComposerWorkingInput {
   readonly turnStartedAt: number | undefined;
 }
 
+export interface LastResponseAtStore {
+  readonly read: () => number | undefined;
+  readonly subscribe: (listener: () => void) => () => void;
+}
+
 export interface ComposerWorkingTiming {
   readonly startedAt: number | undefined;
   readonly lastResponseAt: number | undefined;
+  /**
+   * Leaf-scoped activity timestamp store read by `<ComposerWorkingLine />` so
+   * 1Hz streaming updates never re-render parent workspace views or `<Composer />`.
+   */
+  readonly lastResponseAtStore?: LastResponseAtStore;
 }
 
 interface WorkingTracker {
@@ -388,10 +398,32 @@ export function useComposerWorking({
   });
 
   const [fallbackStartedAt, setFallbackStartedAt] = useState<number | undefined>(undefined);
-  const [lastResponseAt, setLastResponseAt] = useState<number | undefined>(undefined);
+  const lastResponseAtRef = useRef<number | undefined>(undefined);
+  const lastResponseListenersRef = useRef<Set<() => void>>(new Set());
+  const lastResponseAtStore = useMemo<LastResponseAtStore>(
+    () => ({
+      read: () => lastResponseAtRef.current,
+      subscribe: (listener) => {
+        lastResponseListenersRef.current.add(listener);
+        return () => {
+          lastResponseListenersRef.current.delete(listener);
+        };
+      },
+    }),
+    [],
+  );
 
   useEffect(() => {
     const tracker = trackerRef.current;
+    const setLastResponse = (
+      nextOrUpdater: number | undefined | ((previous: number | undefined) => number | undefined),
+    ) => {
+      const prev = lastResponseAtRef.current;
+      const next = typeof nextOrUpdater === 'function' ? nextOrUpdater(prev) : nextOrUpdater;
+      if (next === prev) return;
+      lastResponseAtRef.current = next;
+      for (const listener of lastResponseListenersRef.current) listener();
+    };
 
     if (!busy) {
       tracker.scopeKey = scopeKey;
@@ -399,7 +431,7 @@ export function useComposerWorking({
       tracker.seenSignature = undefined;
       tracker.turnStartedAt = undefined;
       setFallbackStartedAt(undefined);
-      setLastResponseAt(undefined);
+      setLastResponse(undefined);
       return;
     }
 
@@ -409,7 +441,7 @@ export function useComposerWorking({
       tracker.seenSignature = undefined;
       tracker.turnStartedAt = undefined;
       setFallbackStartedAt(undefined);
-      setLastResponseAt(undefined);
+      setLastResponse(undefined);
     }
 
     // Wait for the transcript snapshot to hydrate before latching a signature
@@ -430,7 +462,7 @@ export function useComposerWorking({
       tracker.hydrated = true;
       tracker.seenSignature = signature ?? '';
       tracker.turnStartedAt = explicitStart;
-      setLastResponseAt(seeded);
+      setLastResponse(seeded);
       setFallbackStartedAt(derivedStart === undefined ? Date.now() : undefined);
       return;
     }
@@ -441,7 +473,7 @@ export function useComposerWorking({
 
     if (explicitStart !== undefined && tracker.turnStartedAt === undefined) {
       tracker.turnStartedAt = explicitStart;
-      setLastResponseAt((previous) => {
+      setLastResponse((previous) => {
         if (previous !== undefined && previous >= explicitStart) return previous;
         return seeded;
       });
@@ -450,10 +482,10 @@ export function useComposerWorking({
     if (signature !== undefined && signature !== tracker.seenSignature) {
       tracker.seenSignature = signature;
       // The fingerprint moves on every streamed token frame, while the label
-      // reads in whole seconds. Advancing at most once per second keeps a
-      // steady stream from re-rendering the view on every frame.
+      // reads in whole seconds. Advancing at most once per second inside the
+      // leaf store keeps a steady stream from re-rendering parent views at all.
       const now = Date.now();
-      setLastResponseAt((previous) =>
+      setLastResponse((previous) =>
         previous !== undefined && now >= previous && now - previous < LAST_RESPONSE_RESOLUTION_MS
           ? previous
           : now,
@@ -462,18 +494,27 @@ export function useComposerWorking({
     }
 
     if (seeded !== undefined) {
-      setLastResponseAt((previous) => (previous === undefined ? seeded : previous));
+      setLastResponse((previous) => (previous === undefined ? seeded : previous));
     }
   }, [busy, scopeKey, loaded, signature, explicitStart, derivedStart, seededTimestamp]);
 
-  if (!busy) {
-    return { startedAt: undefined, lastResponseAt: undefined };
-  }
-
-  return {
-    startedAt: derivedStart ?? fallbackStartedAt,
-    lastResponseAt,
-  };
+  const startedAt = busy ? (derivedStart ?? fallbackStartedAt) : undefined;
+  return useMemo<ComposerWorkingTiming>(
+    () =>
+      busy
+        ? {
+            startedAt,
+            get lastResponseAt() {
+              return lastResponseAtRef.current;
+            },
+            lastResponseAtStore,
+          }
+        : {
+            startedAt: undefined,
+            lastResponseAt: undefined,
+          },
+    [busy, startedAt, lastResponseAtStore],
+  );
 }
 
 /** Backwards-compatible wrapper returning only `lastResponseAt`. */

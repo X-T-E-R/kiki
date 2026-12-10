@@ -744,25 +744,24 @@ export function ComposerCodeMirror(props: ComposerInputProps) {
       }
       syncNativeImeCaretRect();
     };
+    const syncNativeImeCaretRectIfMoved = () => {
+      if (!view.dom.isConnected || propsRef.current.disabled || !view.hasFocus) return;
+      if (isImeComposing()) {
+        pendingImeResyncAfterComposition = true;
+        return;
+      }
+      const nextRect = readEditorRect();
+      if (rectMoved(lastSyncedRect, nextRect)) {
+        syncNativeImeCaretRect();
+      }
+    };
     const layoutResizeObserver = typeof ResizeObserver === 'function'
-      ? new ResizeObserver(() => {
-          if (!view.dom.isConnected || propsRef.current.disabled || !view.hasFocus) return;
-          if (isImeComposing()) {
-            pendingImeResyncAfterComposition = true;
-            return;
-          }
-          const nextRect = readEditorRect();
-          if (rectMoved(lastSyncedRect, nextRect)) {
-            syncNativeImeCaretRect();
-          }
-        })
+      ? new ResizeObserver(syncNativeImeCaretRectIfMoved)
       : null;
     if (layoutResizeObserver !== null) {
       const observed = new Set<Element>([view.dom]);
-      for (const selector of ['[data-composer-seat]', '.conversation-middle', 'main']) {
-        const ancestor = container.closest(selector);
-        if (ancestor !== null) observed.add(ancestor);
-      }
+      const seat = container.closest('[data-composer-seat]');
+      if (seat !== null) observed.add(seat);
       for (const target of observed) {
         layoutResizeObserver.observe(target);
       }
@@ -772,8 +771,8 @@ export function ComposerCodeMirror(props: ComposerInputProps) {
     window.addEventListener('resize', syncNativeImeCaretRect);
     window.addEventListener('kiki:ime-resync', syncNativeImeCaretRect);
     window.addEventListener(KIKI_ZOOM_CHANGE_EVENT, syncNativeImeCaretRect);
-    visualViewport?.addEventListener('resize', syncNativeImeCaretRect);
-    visualViewport?.addEventListener('scroll', syncNativeImeCaretRect);
+    visualViewport?.addEventListener('resize', syncNativeImeCaretRectIfMoved);
+    visualViewport?.addEventListener('scroll', syncNativeImeCaretRectIfMoved);
     document.addEventListener('visibilitychange', onVisibilityChange);
     syncNativeImeCaretRect();
     return () => {
@@ -788,8 +787,8 @@ export function ComposerCodeMirror(props: ComposerInputProps) {
       window.removeEventListener('resize', syncNativeImeCaretRect);
       window.removeEventListener('kiki:ime-resync', syncNativeImeCaretRect);
       window.removeEventListener(KIKI_ZOOM_CHANGE_EVENT, syncNativeImeCaretRect);
-      visualViewport?.removeEventListener('resize', syncNativeImeCaretRect);
-      visualViewport?.removeEventListener('scroll', syncNativeImeCaretRect);
+      visualViewport?.removeEventListener('resize', syncNativeImeCaretRectIfMoved);
+      visualViewport?.removeEventListener('scroll', syncNativeImeCaretRectIfMoved);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       unregister();
       if (propsRef.current.inputRef.current === handle) {

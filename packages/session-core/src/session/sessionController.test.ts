@@ -17,7 +17,7 @@ import { resolveEffectiveModel } from '../settings/settings';
 import type { SessionEventFrame } from '../wire';
 import type { TranscriptEvent, TranscriptTurn } from '@kiki/transcript';
 
-import { assertSessionWritable, RESYNC_PAUSED_ERROR, SessionController } from './sessionController';
+import { assertSessionWritable, markInteractiveInputActive, RESYNC_PAUSED_ERROR, SessionController } from './sessionController';
 import { effectiveSubagentStatus } from './grouping';
 import { mergeSessionQueueRows, resolveModelSwitchQueueIndex } from './modelSwitchQueue';
 import { turnContentOps } from './transcript/content';
@@ -1881,6 +1881,113 @@ describe('SessionController pipeline', () => {
     } finally {
       controller?.close();
       vi.unstubAllGlobals();
+    }
+  });
+
+  it('smoothly throttles streaming flushes at ~250ms cadence during continuous typing instead of stalling 1.2s', async () => {
+    vi.useFakeTimers();
+    const animationFrames = fakeAnimationFrames();
+    const visibility = visibilityDocument('visible');
+    vi.stubGlobal('requestAnimationFrame', animationFrames.request);
+    vi.stubGlobal('cancelAnimationFrame', animationFrames.cancel);
+    vi.stubGlobal('document', visibility.target);
+
+    let controller: SessionController | undefined;
+    try {
+      ({ controller } = await openController({ defaultScheduler: true }));
+      controller.handleTranscript(asTranscriptEvent({
+        type: 'transcript.reset',
+        agent_id: 'main',
+        seq: 1,
+        snapshot: {
+          items: [
+            {
+              kind: 'turn',
+              turnId: 't1',
+              ordinal: 1,
+              state: 'running',
+              origin: { kind: 'user' },
+              prompt: 'stream',
+              steps: [
+                {
+                  kind: 'step',
+                  stepId: 't1.1',
+                  turnId: 't1',
+                  ordinal: 1,
+                  state: 'running',
+                  frames: [
+                    { kind: 'text', frameId: 'f-stream', role: 'assistant', text: '' },
+                  ],
+                },
+              ],
+            },
+          ],
+          tasks: [],
+          interactions: [],
+          attachments: [],
+          todos: [],
+          prompts: [],
+          meta: { activity: 'turn' },
+        },
+      }));
+      const drainFrames = () => {
+        while (animationFrames.pending() > 0) animationFrames.flushOne();
+      };
+      drainFrames();
+
+      const flushTimes: number[] = [];
+      const startTime = Date.now();
+      controller.subscribe(() => {
+        flushTimes.push(Date.now() - startTime);
+      });
+
+      // Simulate 1,500ms of continuous typing (keystroke every 100ms keeping the
+      // 160ms interactive window warm) while streaming chunks arrive every 50ms.
+      let seq = 2;
+      let text = '';
+      for (let elapsed = 0; elapsed < 1500; elapsed += 50) {
+        if (elapsed % 100 === 0) {
+          markInteractiveInputActive(160);
+        }
+        text += 'x';
+        controller.handleTranscript(asTranscriptEvent({
+          type: 'transcript.ops',
+          agent_id: 'main',
+          seq: seq++,
+          ops: [
+            {
+              op: 'frame.upsert',
+              turnId: 't1',
+              stepId: 't1.1',
+              frame: { kind: 'text', frameId: 'f-stream', role: 'assistant', text },
+            },
+          ],
+        }));
+        vi.advanceTimersByTime(50);
+        drainFrames();
+      }
+      // Let the final typing window expire and flush the remaining tail.
+      vi.advanceTimersByTime(300);
+      drainFrames();
+
+      // Must flush smoothly across the 1,500ms typing window (multiple bounded ~250ms slices,
+      // never a single 1,200ms burst-wall stall and never a 32ms continuous flush storm).
+      const duringTypingFlushes = flushTimes.filter((t) => t <= 1500);
+      expect(duringTypingFlushes.length).toBeGreaterThanOrEqual(4);
+      expect(duringTypingFlushes.length).toBeLessThanOrEqual(8);
+      // First flush yields for the initial typing cadence (>= 200ms) rather than flushing immediately at 0-50ms.
+      expect(duringTypingFlushes[0]).toBeGreaterThanOrEqual(200);
+      // No gap anywhere near the old 1,200ms stall wall.
+      for (let i = 1; i < duringTypingFlushes.length; i += 1) {
+        expect(duringTypingFlushes[i]! - duringTypingFlushes[i - 1]!).toBeLessThanOrEqual(400);
+      }
+      expect(controller.getState().blocks.find((block) => block.kind === 'assistant')).toMatchObject({
+        text,
+      });
+    } finally {
+      controller?.close();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
     }
   });
 

@@ -136,6 +136,29 @@ describe('activity recency', () => {
     expect(sortSessionItems([older, canonical], 'updated-desc').map((entry) => entry.id)).toEqual(['newer', 'older']);
     expect(sortSessionItems([older, newer], 'updated-desc').map((entry) => entry.id)).toEqual(['newer', 'older']);
   });
+  it('preserves list, page, and row reference identity when mergeSessionActivity receives an unchanged snapshot', () => {
+    const existing = session('active', '2026-10-05T12:00:00.000Z', {
+      busy: true,
+      last_seq: 12,
+      attention_cursor: { epoch: 'ep-1', seq: 9 },
+    });
+    const old = data({ items: [existing], has_more: false });
+    const clone = session('active', '2026-10-05T12:00:00.000Z', {
+      busy: true,
+      last_seq: 10, // lower than cached 12 -> retained back to 12
+      attention_cursor: { epoch: 'ep-1', seq: 7 }, // lower than cached 9 -> retained back to 9
+    });
+    expect(mergeSessionActivity(old, clone)).toBe(old);
+
+    const changed = session('active', '2026-10-05T12:00:00.000Z', {
+      busy: false,
+      last_seq: 12,
+      attention_cursor: { epoch: 'ep-1', seq: 9 },
+    });
+    const updated = mergeSessionActivity(old, changed);
+    expect(updated).not.toBe(old);
+    expect(updated?.pages[0]?.items[0]?.busy).toBe(false);
+  });
 });
 
 describe('work_changed cache merge', () => {
@@ -644,7 +667,7 @@ describe('adjacentRunningSession', () => {
   });
   it('uses creation order rather than list order, pins, updates or pending-interaction priority', () => {
     const changed = entries.map((entry) => entry.id === 'b' ? { ...entry, created_at: '2026-10-06', pending_interaction: 'question' as const, metadata: { 'kiki.pinned': true } } : entry);
-    expect(adjacentRunningSession(changed.reverse(), undefined, 1)).toBe('b');
+    expect(adjacentRunningSession(changed.toReversed(), undefined, 1)).toBe('b');
     expect(adjacentRunningSession(changed, 'b', 1)).toBe('a');
   });
   it('reflects completed/newly-running threads and safely handles zero/one candidate', () => {

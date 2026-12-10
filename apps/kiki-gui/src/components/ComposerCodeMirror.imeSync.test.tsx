@@ -90,7 +90,8 @@ describe('ComposerCodeMirror native IME selection-bounds sync', () => {
       const editorRoot = container.querySelector<HTMLElement>('.cm-editor')!;
       expect(observedTargets.some((entry) => entry.target === editorRoot)).toBe(true);
       expect(observedTargets.some((entry) => entry.target === seat)).toBe(true);
-      expect(observedTargets.some((entry) => entry.target === middle)).toBe(true);
+      expect(observedTargets.some((entry) => entry.target === middle)).toBe(false);
+      expect(observedTargets.some((entry) => entry.target === main)).toBe(false);
 
       let rectLeft = 120;
       let rectTop = 400;
@@ -182,6 +183,92 @@ describe('ComposerCodeMirror native IME selection-bounds sync', () => {
       expect(removeSpy).toHaveBeenCalledTimes(1);
       expect(addSpy).toHaveBeenCalledTimes(1);
       expect(onBlur).not.toHaveBeenCalled();
+      // 5) visualViewport scroll must NOT tear down DOM selection when editor rect has not moved,
+      //    and must resync once the editor rect actually shifts.
+      const fakeVisualViewport = new EventTarget();
+      const originalVisualViewport = window.visualViewport;
+      Object.defineProperty(window, 'visualViewport', {
+        configurable: true,
+        value: fakeVisualViewport,
+      });
+      try {
+        // Remount inside a fresh root so the effect binds our fake visualViewport.
+        const vpContainer = document.createElement('div');
+        seat.append(vpContainer);
+        const vpRoot = createRoot(vpContainer);
+        roots.push(vpRoot);
+        const vpInputRef = { current: null as ComposerInputHandle | null };
+        await act(async () => {
+          vpRoot.render(
+            <ComposerCodeMirror
+              inputRef={vpInputRef}
+              value="hello world"
+              ownerKey="ime-sync-vp"
+              references={[]}
+              label="composer"
+              agentId="main"
+              disabled={false}
+              placeholder=""
+              onChange={() => {}}
+              onSelection={() => {}}
+              onKeyDown={() => {}}
+              onFocus={() => {}}
+              onBlur={() => {}}
+              onCompositionStart={() => {}}
+              onCompositionEnd={() => {}}
+              onPaste={() => {}}
+            />,
+          );
+        });
+        await settle();
+        const vpEditorRoot = vpContainer.querySelector<HTMLElement>('.cm-editor')!;
+        let vpRectTop = 420;
+        vi.spyOn(vpEditorRoot, 'getBoundingClientRect').mockImplementation(() => ({
+          x: 120,
+          y: vpRectTop,
+          left: 120,
+          top: vpRectTop,
+          width: 600,
+          height: 48,
+          right: 720,
+          bottom: vpRectTop + 48,
+          toJSON: () => ({}),
+        }));
+        await act(async () => {
+          vpInputRef.current!.focus();
+          vpInputRef.current!.setSelectionRange(5, 5);
+        });
+        await settle();
+        // Establish baseline lastSyncedRect via explicit resync.
+        await act(async () => {
+          window.dispatchEvent(new Event('kiki:ime-resync'));
+        });
+        await settle();
+        removeSpy.mockClear();
+        addSpy.mockClear();
+
+        // Ordinary viewport scroll with unchanged editor rect -> zero selection rebuilds.
+        await act(async () => {
+          fakeVisualViewport.dispatchEvent(new Event('scroll'));
+        });
+        await settle();
+        expect(removeSpy).not.toHaveBeenCalled();
+        expect(addSpy).not.toHaveBeenCalled();
+
+        // Viewport scroll that actually shifts editor rect -> triggers resync.
+        vpRectTop = 260;
+        await act(async () => {
+          fakeVisualViewport.dispatchEvent(new Event('scroll'));
+        });
+        await settle();
+        expect(removeSpy).toHaveBeenCalledTimes(1);
+        expect(addSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        Object.defineProperty(window, 'visualViewport', {
+          configurable: true,
+          value: originalVisualViewport,
+        });
+      }
     } finally {
       vi.stubGlobal('ResizeObserver', OriginalResizeObserver);
     }
