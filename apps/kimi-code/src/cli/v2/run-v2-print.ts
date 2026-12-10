@@ -48,16 +48,13 @@ import {
   writeResumeHint,
 } from '../prompt-render';
 
-type AssistantDelta = AgentEventPayloads['assistant.delta'];
-type ThinkingDelta = AgentEventPayloads['thinking.delta'];
-type ToolCallDelta = AgentEventPayloads['tool.call.delta'];
-type TurnStepRetrying = AgentEventPayloads['turn.step.retrying'];
-type HookResult = AgentEventPayloads['hook.result'];
-type ToolCallStarted = AgentEventPayloads['tool.call.started'];
-type ToolProgress = AgentEventPayloads['tool.progress'];
-type ToolResultEvent = AgentEventPayloads['tool.result'];
+const printEventNames = [
+  'turn.step.started', 'turn.step.interrupted', 'turn.step.retrying', 'assistant.delta',
+  'hook.result', 'thinking.delta', 'tool.call.started', 'tool.call.delta', 'tool.result',
+  'tool.progress', 'turn.ended',
+] as const;
+type PrintEvent = AgentEventPayloads[(typeof printEventNames)[number]];
 type TurnEnded = AgentEventPayloads['turn.ended'];
-type PrintEvent = AgentEventPayloads[keyof AgentEventPayloads];
 type TerminalReceipt = Awaited<ReturnType<AgentHandle['prompt']>>;
 /** Re-check `goalActive` at least this often while waiting for goal turns. */
 const GOAL_WAIT_POLL_MS = 250;
@@ -298,14 +295,9 @@ async function runPrintTurn(
   await waitForPrintOperation(klient.global.auth.ensureReady(await waitForPrintOperation(agent.getModel(), signal)), signal);
   const turnEndings = createPrintTurnEndings();
   const subscriptions: EventSubscription[] = [];
-  const eventNames = [
-    'turn.step.started', 'turn.step.interrupted', 'turn.step.retrying', 'assistant.delta',
-    'hook.result', 'thinking.delta', 'tool.call.started', 'tool.call.delta', 'tool.result',
-    'tool.progress', 'turn.ended',
-  ] as const;
   const errors = agent.events.onError((error) => stderr.write(`Warning: print event delivery failed: ${error.message}\n`));
   try {
-    for (const name of eventNames) {
+    for (const name of printEventNames) {
       subscriptions.push(agent.events.on(name, (event) => {
         dispatchPrintEvent(writer, event, stderr);
         if (event.type === 'turn.ended') turnEndings.push(event);
@@ -399,34 +391,28 @@ function dispatchPrintEvent(
       return;
     case 'turn.step.retrying':
       writer.discardAssistant();
-      writer.writeRetrying(event as unknown as TurnStepRetrying);
+      writer.writeRetrying(event);
       return;
     case 'assistant.delta':
-      writer.writeAssistantDelta((event as unknown as AssistantDelta).delta);
+      writer.writeAssistantDelta(event.delta);
       return;
     case 'hook.result':
-      writer.writeHookResult(event as unknown as HookResult);
+      writer.writeHookResult(event);
       return;
     case 'thinking.delta':
-      writer.writeThinkingDelta((event as unknown as ThinkingDelta).delta);
+      writer.writeThinkingDelta(event.delta);
       return;
-    case 'tool.call.started': {
-      const started = event as unknown as ToolCallStarted;
-      writer.writeToolCall(started.toolCallId, started.name, started.args);
+    case 'tool.call.started':
+      writer.writeToolCall(event.toolCallId, event.name, event.args);
       return;
-    }
-    case 'tool.call.delta': {
-      const delta = event as unknown as ToolCallDelta;
-      writer.writeToolCallDelta(delta.toolCallId, delta.name, delta.argumentsPart);
+    case 'tool.call.delta':
+      writer.writeToolCallDelta(event.toolCallId, event.name, event.argumentsPart);
       return;
-    }
-    case 'tool.result': {
-      const result = event as unknown as ToolResultEvent;
-      writer.writeToolResult(result.toolCallId, result.output);
+    case 'tool.result':
+      writer.writeToolResult(event.toolCallId, event.output);
       return;
-    }
     case 'tool.progress': {
-      const progress = (event as unknown as ToolProgress).update;
+      const progress = event.update;
       if (progress.text !== undefined && progress.text.length > 0) {
         stderr.write(progress.text.endsWith('\n') ? progress.text : `${progress.text}\n`);
       }

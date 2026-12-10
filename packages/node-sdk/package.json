@@ -46,6 +46,10 @@
       "types": "./src/native-fs-watch-error-guard.ts",
       "default": "./src/native-fs-watch-error-guard.ts"
     },
+    "./ensure-lock": {
+      "types": "./src/ensure-lock.ts",
+      "default": "./src/ensure-lock.ts"
+    },
     "./worker-heap-policy": {
       "types": "./src/worker-heap-policy.ts",
       "default": "./src/worker-heap-policy.ts"
@@ -71,6 +75,11 @@
         "types": "./dist/native-fs-watch-error-guard.d.mts",
         "import": "./dist/native-fs-watch-error-guard.mjs",
         "default": "./dist/native-fs-watch-error-guard.mjs"
+      },
+      "./ensure-lock": {
+        "types": "./dist/ensure-lock.d.mts",
+        "import": "./dist/ensure-lock.mjs",
+        "default": "./dist/ensure-lock.mjs"
       },
       "./worker-heap-policy": {
         "types": "./dist/worker-heap-policy.d.mts",

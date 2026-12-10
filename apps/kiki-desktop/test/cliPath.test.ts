@@ -4,19 +4,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { defineTestContract } from '../../../scripts/ccp-chaos/check-test-hygiene.mjs';
-
-defineTestContract({
-  invariant:
-    'Windows NSIS installer and uninstaller preserve arbitrary-length REG_EXPAND_SZ user PATH entries without truncation or environment-variable expansion',
-  mechanism:
-    'Prevents NSIS 1024-char ReadRegStr overflow from wiping user PATH on install or mangling long PATH values on uninstall while keeping fail-closed registry behavior',
-  covers: ['apps/kiki-desktop/build/installer.nsh'],
-  sunset_when:
-    'Physically delete this regression suite only if the Windows NSIS installer hook in installer.nsh is retired',
-  sunset: { kind: 'permanent' },
-  tags: ['installer', 'windows', 'regression'],
-});
 
 const NSH_PATH = path.resolve(import.meta.dirname, '..', 'build', 'installer.nsh');
 

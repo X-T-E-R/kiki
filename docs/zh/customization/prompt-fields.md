@@ -48,7 +48,7 @@ kiki prompt-fields explain delegation.sub.notice --agent reviewer --model fast -
 
 ## Recipe 模型配方
 
-Recipe 把模型调教和可选择的提示词正文打包成可复用配方：提示词字段、system/steering/anchor 正文，以及模型设置。Recipe 默认开启，可在[模型编辑器](../guides/settings.md#模型与-recipe)中使用，也可通过 [客户端 SDK](../server/sdk.md) 的 `global.recipes` 使用。服务端显式设置 `KIKI_EXPERIMENTAL_RECIPES=false` 或 `[experimental] recipes = false` 时仍会关闭；移除该覆盖即可采用默认值。
+Recipe 把模型调教和可选择的提示词正文打包成可复用配方：提示词字段、system/steering/anchor 正文，以及模型设置。Recipe 默认开启，可在[模型编辑器](../guides/settings.md#模型与-recipe)中使用，也可通过 [Recipe REST API](../server/rest-api.md#recipe-与市场) 使用。服务端显式设置 `KIKI_EXPERIMENTAL_RECIPES=false` 或 `[experimental] recipes = false` 时仍会关闭；移除该覆盖即可采用默认值。
 
 用绝对路径创建包目录，其中放入 `recipe.toml`。提示词文件必须是该目录内的 Markdown 相对路径：
 
@@ -87,17 +87,7 @@ steering_interval_steps = 0
 
 包还可携带 [脚本 hooks](./hooks.md#recipe-脚本-hooks)。检查 `preview.hooks`，取得用户明确的安装同意后，才能为含脚本包发送 `consent: true`；不能根据 `consent_required` 自动同意。下例没有脚本，不增加脚本确认。
 
-已有客户端连接时，安装并选择本地包：
-
-```ts
-const preview = await klient.global.recipes.preview({ source: { locator: "/absolute/path/to/example" } });
-const installed = await klient.global.recipes.install({ preview_id: preview.preview_id });
-const model = await klient.global.kosong.readModel("example-model");
-await klient.global.kosong.updateModel("example-model", {
-  recipe: installed.installation_id,
-  base_revision: model.revision,
-});
-```
+要预览并绑定本地包，请按 [Recipe 安装步骤](./recipes.md#安装与选择)在模型编辑器中操作。同页也给出了 Kiki 源码仓库内使用私有 Klient 客户端的示例。
 
 模型的 `recipe` 也可引用本地文件或包目录，例如 `./focus/recipe.toml`。相对路径以声明该引用的配置为基准：继承来的引用仍按主空间配置目录解析，本地覆盖则按当前配置目录解析。绝对路径保持原含义。
 
@@ -105,7 +95,7 @@ Profile 可引用同一已安装包，或一份本地 Recipe 文件，且不改�
 
 模型的 Recipe 可用 `recipe_options = { research = true }` 选择正文选项，profile 的 Recipe 可在 frontmatter 中用 `recipe_options:` 选择；agent 文件的 `model_profiles` 条目也可以声明 `recipe_options`，当实际绑定的模型匹配该条目时覆盖选项（适合只在特定角色+模型组合下开启某项开关，例如为审查角色上的特定模型开启 `parent_steering` 门控）。未写选择时使用选项的 `default`。选择了未知 id 时正文保持不变，只生成配置诊断。在 GUI 中，现有模型编辑器和声明了 Recipe 的 profile 现有编辑位置会把这些选项显示为复选框。
 
-不改变绑定即可查看生效的选项值：REST 使用 `GET /api/recipes/{id}?recipe_options=<经过 URL 编码的 JSON 布尔映射>`，klient API 使用 `klient.global.recipes.get(id, values)`。
+不改变绑定即可查看生效的选项值：REST 使用 `GET /api/recipes/{id}?recipe_options=<经过 URL 编码的 JSON 布尔映射>`。
 
 这不会安装该文件，绑定也不会下载 URL。沿现有 profile Markdown 编辑入口保存，或编辑 profile 文件。直接引用的文件若带脚本 hooks，仍须走现有安装确认；`hooks = "off"` 不贡献脚本。
 
@@ -190,9 +180,9 @@ section 按标题文本完全匹配，标题层级不限；范围从该标题开
 
 完成 `extends` 合并后，目标 slot 必须已声明且不能是 `off`；非法 slot 键、目标缺失或关闭、以及 `content` 带 `when` 或 `unless` 都会报错。开启的 patch 找不到 section，或 section 重复出现时，求值会失败，并在诊断中指出 option id 和 section。插入项自身不能使用 `when` 或 `unless`。
 
-`global.recipes.fork` 可生成独立的 `copy` 或继承父源的 `extend` 子配方；用 `saveLocal` 和 `expected_revision` 校验编辑生成的本地包。已安装包锁定完整依赖链，可离线使用。`follow` 每日检查更新；`pinned` 保留已接受版本。无效更新保留整个上次接受的 revision。HTTPS ZIP 源可选填 `sha256` 校验码并在提供时核对，继承的 ZIP 源也可在 `extends` 中携带。预览与安装接受同一份已检查快照，安装时不再次下载来源。
+`POST /api/recipes:fork` 可生成独立的 `copy` 或继承父源的 `extend` 子配方；用 `POST /api/recipes:save-local` 和 `expected_revision` 校验编辑生成的本地包。已安装包锁定完整依赖链，可离线使用。`follow` 每日检查更新；`pinned` 保留已接受版本。无效更新保留整个上次接受的 revision。HTTPS ZIP 源可选填 `sha256` 校验码并在提供时核对，继承的 ZIP 源也可在 `extends` 中携带。预览与安装接受同一份已检查快照，安装时不再次下载来源。
 
-分享本地定制时，先保存草稿，再调用 `global.recipes.export(installation_id)`。返回 `{ name, revision, files }`：建议的 ZIP 文件名、来源已接受的 revision，以及相对路径文件映射。客户端把这些文件打成 ZIP；继承的正文、模型设置与 cadence 已全部展开，不携带父安装引用，因此另一个 Kiki home 可以独立预览、安装。导出不会创建安装、更改模型、修改原文件或上传内容。重新导入会生成自己的 revision；导出结果中的 `revision` 标识发送方已接受的版本。
+分享本地定制时，先保存草稿，再调用 `GET /api/recipes/{id}/export`。响应的 `data` 包含 `{ name, revision, files }`：建议的 ZIP 文件名、来源已接受的 revision，以及相对路径文件映射。客户端把这些文件打成 ZIP；继承的正文、模型设置与 cadence 已全部展开，不携带父安装引用，因此另一个 Kiki home 可以独立预览、安装。导出不会创建安装、更改模型、修改原文件或上传内容。重新导入会生成自己的 revision；导出结果中的 `revision` 标识发送方已接受的版本。
 
 ## 桌面版设置入口
 

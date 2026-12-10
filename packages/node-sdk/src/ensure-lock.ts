@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { open, readFile, stat, unlink, type FileHandle } from 'node:fs/promises';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -8,14 +8,14 @@ const execFileAsync = promisify(execFile);
 const PROCESS_START_CACHE_TTL_MS = 5_000;
 const PROCESS_START_CACHE = new Map<number, { readonly value: string | undefined; readonly cachedAt: number }>();
 
-export interface EnsureLockPayload {
+interface EnsureLockPayload {
   readonly pid: number;
   readonly startedAtMs: number;
   readonly nonce: string;
   readonly processStartId?: string;
 }
 
-export type ParsedEnsureLock =
+type ParsedEnsureLock =
   | (EnsureLockPayload & { readonly legacy: false })
   | { readonly pid: number; readonly legacy: true };
 
@@ -72,7 +72,7 @@ export async function readProcessStartId(pid: number): Promise<string | undefine
   return value;
 }
 
-export async function createEnsureLockPayload(
+async function createEnsureLockPayload(
   pid: number,
   nowMs: number,
   startIdReader: ProcessStartIdReader = readProcessStartId,
@@ -82,16 +82,12 @@ export async function createEnsureLockPayload(
     pid,
     startedAtMs: nowMs,
     nonce: randomUUID(),
-    ...(processStartId !== undefined ? { processStartId } : {}),
+    processStartId,
   };
 }
 
-export function serializeEnsureLockPayload(payload: EnsureLockPayload): string {
-  return JSON.stringify(payload);
-}
-
-export function parseEnsureLockContent(rawText: string): ParsedEnsureLock | null {
-  const trimmed = rawText.trim();
+export function parseEnsureLockContent(rawText: string | null): ParsedEnsureLock | null {
+  const trimmed = rawText?.trim() ?? '';
   if (trimmed.length === 0) return null;
   if (trimmed.startsWith('{')) {
     try {
@@ -131,17 +127,17 @@ export function parseEnsureLockContent(rawText: string): ParsedEnsureLock | null
   return null;
 }
 
-export async function isEnsureLockStale(params: {
-  readonly rawText: string;
-  readonly mtimeMs: number;
+interface EnsureLockPolicy {
   readonly nowMs: number;
   readonly emptyStaleMs: number;
   readonly hardStaleMs: number;
   readonly isPidAlive: (pid: number) => boolean;
   readonly readProcessStartId?: ProcessStartIdReader;
-}): Promise<boolean> {
-  const parsed = parseEnsureLockContent(params.rawText);
-  const mtimeAgeMs = Math.max(0, params.nowMs - params.mtimeMs);
+}
+
+async function isEnsureLockStale(rawText: string, mtimeMs: number, params: EnsureLockPolicy): Promise<boolean> {
+  const parsed = parseEnsureLockContent(rawText);
+  const mtimeAgeMs = Math.max(0, params.nowMs - mtimeMs);
   if (parsed === null) {
     return mtimeAgeMs >= params.emptyStaleMs;
   }
@@ -160,4 +156,81 @@ export async function isEnsureLockStale(params: {
       ? params.nowMs - parsed.startedAtMs
       : 0;
   return Math.max(mtimeAgeMs, payloadAgeMs) >= params.hardStaleMs;
+}
+
+export async function readEnsureLock(path: string): Promise<string | null> {
+  try {
+    return await readFile(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+export async function removeEnsureLockIfOwned(path: string, owner: string): Promise<boolean> {
+  const current = await readEnsureLock(path);
+  if (current === null) return true;
+  if (current !== owner) return false;
+  try {
+    await unlink(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  return true;
+}
+
+export async function clearStaleEnsureLock(path: string, policy: EnsureLockPolicy): Promise<boolean> {
+  let mtimeMs: number;
+  try {
+    ({ mtimeMs } = await stat(path));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
+    throw error;
+  }
+  const owner = await readEnsureLock(path);
+  if (owner === null) return true;
+  return await isEnsureLockStale(owner, mtimeMs, policy) && await removeEnsureLockIfOwned(path, owner);
+}
+
+export interface EnsureLease {
+  transferTo(pid: number): Promise<void>;
+  retain(): void;
+}
+
+/** Runs with the caller's exclusively created ensure.lock; startup and waiting policy stay with the host. */
+export async function withOwnedEnsureLock<T>(
+  path: string,
+  handle: FileHandle,
+  work: (lease: EnsureLease) => Promise<T>,
+  now = Date.now,
+  readStartId = readProcessStartId,
+): Promise<T> {
+  const ownerFor = async (pid: number) => JSON.stringify(await createEnsureLockPayload(pid, now(), readStartId));
+  let owner = await ownerFor(process.pid);
+  let release = true;
+  try {
+    await handle.writeFile(owner);
+    await handle.sync().catch(() => undefined);
+    await handle.close();
+    return await work({
+      async transferTo(pid) {
+        if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('The starting server has no valid PID');
+        if (await readEnsureLock(path) !== owner) throw new Error('The service startup lease changed ownership');
+        const nextOwner = await ownerFor(pid);
+        const lease = await open(path, 'r+');
+        try {
+          await lease.truncate(0);
+          await lease.write(nextOwner, 0, 'utf8');
+          await lease.sync().catch(() => undefined);
+          owner = nextOwner;
+        } finally {
+          await lease.close();
+        }
+      },
+      retain() { release = false; },
+    });
+  } finally {
+    await handle.close();
+    if (release) await removeEnsureLockIfOwned(path, owner);
+  }
 }

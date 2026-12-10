@@ -4,10 +4,10 @@ outline: 2
 
 # 变更记录
 
-本页记录 Kiki 每个版本的变更内容。
+当前及历次 Kiki 产品版本的发布说明见 [GitHub Releases](https://github.com/X-T-E-R/kiki/releases)。下方保留的是上游 Kimi Code 的历史记录。
 
 ::: tip 说明
-本页早期版本的条目来自上游 Kimi Code 项目，其中出现的命令与变量名反映当时命名。命令的现行名是 `kiki`；环境变量以 [环境变量](../configuration/env-vars.md) 页列出的确切名称为准。
+历史条目沿用当时的命名。命令的现行名是 `kiki`；环境变量以 [环境变量](../configuration/env-vars.md) 页列出的确切名称为准。
 :::
 
 ## 0.37.2（2026-08-19）

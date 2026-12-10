@@ -12,14 +12,14 @@ Kiki 的终端形态在任何现代终端里都能正常运行，Windows Termina
 
 ## 安装桌面版
 
-桌面版内含 Kiki 服务器和 CLI/TUI。Windows 安装包和 Linux deb 会让新终端能运行 `kiki`；AppImage 与 dmg 不会修改终端 `PATH`（系统查找可执行文件的目录列表）。
+Windows 安装包同时提供桌面应用和 `kiki` 命令。macOS 和 Linux 的桌面安装包不安装 `kiki` 命令。
 
 | 平台 | 桌面构建 | 安装后 `kiki` 命令是否可用 |
 | --- | --- | --- |
 | Windows x64 | `Kiki_*_x64-setup.exe` | 是，新开终端后可用 |
-| Linux x64 | `Kiki_*_amd64.deb` / `Kiki_*_amd64.AppImage` | deb：是，但不会覆盖已有的 `/usr/local/bin/kiki`；AppImage：否 |
-| macOS Apple Silicon | `Kiki_*_aarch64.dmg` | 否，需手动链接内置 CLI |
-| macOS Intel | `Kiki_*_x64.dmg` | 否，需手动链接内置 CLI |
+| Linux x64 | `Kiki_*_amd64.deb` / `Kiki_*_amd64.AppImage` | 否；deb 注册的是桌面启动命令 `kiki-desktop` |
+| macOS Apple Silicon | `Kiki_*_aarch64.dmg` | 否 |
+| macOS Intel | `Kiki_*_x64.dmg` | 否 |
 
 macOS 需要 **13.5 或更高版本**；这个下限来自内置运行时，因此无论用哪种方式安装都适用。Intel 与 Apple Silicon 是分开下载的，按你的 Mac 选对应的一个。Linux 桌面构建只有 x64（deb 或 AppImage）；Linux 的 CLI/TUI 另外提供 arm64。
 
@@ -31,12 +31,7 @@ Windows 上，Kiki 的 Bash 工具需要 [Git for Windows](https://gitforwindows
 
 官方 `0.7+` 正式版 macOS dmg 已通过 **Apple Developer ID 签名与公证**，拖入「应用程序」后可直接启动。若安装 `0.6.2` 等旧版本或未签名的本地构建，校验哈希后首次启动时在「应用程序」里按住 Control 键点按 Kiki，选择 **打开** 并确认；若系统仍然阻拦，可运行 `xattr -dr com.apple.quarantine /Applications/Kiki.app` 清除该副本的隔离标记。
 
-dmg 不会把 `kiki` 命令加入 `PATH`。若要在终端使用内置 CLI，先确认 `/usr/local/bin/kiki` 不存在，再依次运行：
-
-```sh
-sudo mkdir -p /usr/local/bin
-sudo ln -s /Applications/Kiki.app/Contents/MacOS/kiki-server /usr/local/bin/kiki
-```
+要在 macOS 或 Linux 终端中运行 `kiki`，请按下方[安装 CLI](#安装-cli)的步骤安装独立可执行文件。
 
 Windows 的 SmartScreen 提示与更新细节见 [Kiki 桌面版](./desktop-app.md)。
 

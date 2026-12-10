@@ -4,10 +4,10 @@ outline: 2
 
 # Changelog
 
-This page documents the changes in each Kiki release.
+For current and past Kiki product releases, see the release notes on [GitHub Releases](https://github.com/X-T-E-R/kiki/releases). The entries below are historical notes from upstream Kimi Code.
 
 ::: tip Note
-Early entries on this page originate from the upstream Kimi Code project and use the naming of their time. The command's current name is `kiki`; for environment variables, the exact names in [Environment variables](../configuration/env-vars.md) are authoritative.
+Historical entries use the names current at the time. The command's current name is `kiki`; for environment variables, the exact names in [Environment variables](../configuration/env-vars.md) are authoritative.
 :::
 
 ## 0.37.2 (2026-08-19)

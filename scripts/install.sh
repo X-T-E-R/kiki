@@ -476,6 +476,7 @@ main() {
   STAGE_PATH="${install_dir%/}/.kiki.tmp.$$"
   cp "$bin_tmp" "$STAGE_PATH"
   chmod 0755 "$STAGE_PATH"
+  installed_version="$("$STAGE_PATH" --version)" || die "downloaded binary failed verification: $STAGE_PATH --version"
   mv -f "$STAGE_PATH" "${install_dir%/}/kiki"
   STAGE_PATH=""
 
@@ -487,7 +488,6 @@ main() {
   PATH="${install_dir%/}:${PATH:-}"
   export PATH
 
-  installed_version="$("$kiki_bin" --version)" || die "installed binary failed verification: $kiki_bin --version"
   printf 'Installed %s -> %s\n' "$installed_version" "$kiki_bin"
   if [ "$in_path" -eq 0 ]; then
     printf 'Add to PATH: export PATH="%s:$PATH"\n' "${install_dir%/}"

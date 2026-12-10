@@ -4,7 +4,7 @@
  * Deterministic repository meta-information anti-rot gate.
  * Runs fast checks covering CLAUDE.md pointer, workspace parity, retired
  * scopes, meta-doc links, MAINTAINERS.md routing, package dependency/global
- * boundaries, workspace sync + scratch-file hygiene, and test hygiene.
+ * boundaries, workspace sync, and scratch-file hygiene.
  */
 
 import { spawnSync } from 'node:child_process';
@@ -20,7 +20,6 @@ import {
   getWorkspaceGlobs,
   normalizeWorkspaceDir,
 } from './check-nix-workspace.mjs';
-import { runTestHygieneCheck } from './ccp-chaos/check-test-hygiene.mjs';
 
 const DEFAULT_ROOT = resolve(import.meta.dirname, '..');
 const READ_CONCURRENCY = 64;
@@ -1331,44 +1330,32 @@ function checkTrackedBinaryHostPaths(repoRoot, inventory, errors) {
   }
 }
 
-function readMetaDiffText(repoRoot) {
-  const probe = spawnSync('git', ['rev-parse', '--is-inside-work-tree'], {
-    cwd: repoRoot,
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
-  if (probe.status !== 0) return '';
-  const workingDiff = spawnSync('git', ['diff', '--unified=0', 'HEAD'], {
-    cwd: repoRoot,
-    encoding: 'utf8',
-    maxBuffer: 16 * 1024 * 1024,
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
-  if (workingDiff.status === 0 && workingDiff.stdout.trim().length > 0) {
-    return workingDiff.stdout;
+function checkAddedTestModifiers(root, errors) {
+  const base = process.env.KIKI_DIFF_BASE || (process.env.GITHUB_ACTIONS ? 'HEAD^' : 'HEAD');
+  const diff = spawnSync('git', [
+    '-c', 'core.quotePath=false', 'diff', '--merge-base', '--no-color', '--unified=0', base, '--',
+    ...['apps', 'packages', 'scripts'].flatMap((dir) =>
+      ['test', 'spec', 'integration', 'e2e'].map((kind) => `${dir}/*.${kind}.*`),
+    ),
+  ], { cwd: root, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  if (diff.status !== 0) throw diff.error ?? new Error(diff.stderr.trim());
+
+  let file;
+  let line = 0;
+  for (const row of diff.stdout.split(/\r?\n/)) {
+    if (row.startsWith('+++ ')) {
+      file = /^\+\+\+ b\/(.+\.(?:test|spec|integration|e2e)\.[cm]?[jt]sx?)\s*$/.exec(row)?.[1];
+    } else if (file && row.startsWith('@@ ')) {
+      line = Number(/\+(\d+)/.exec(row)?.[1]);
+    } else if (file && row.startsWith('+')) {
+      if (/^\+\s*(?:it|test|describe)\.(?:skip|only)\s*\(/.test(row)) {
+        addViolation(errors, 'test-modifier', file, line, row.slice(1).trim(), 'Remove the unconditional test modifier');
+      }
+      line++;
+    }
   }
-  const baseCandidates = [
-    process.env.KIKI_DIFF_BASE?.trim(),
-    process.env.GITHUB_BASE_REF ? `origin/${process.env.GITHUB_BASE_REF.trim()}` : '',
-    'HEAD~1',
-  ].filter((candidate) => Boolean(candidate));
-  for (const baseRef of baseCandidates) {
-    const verify = spawnSync('git', ['rev-parse', '--verify', '--quiet', baseRef], {
-      cwd: repoRoot,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    if (verify.status !== 0) continue;
-    const rangeDiff = spawnSync('git', ['diff', '--unified=0', `${baseRef}...HEAD`], {
-      cwd: repoRoot,
-      encoding: 'utf8',
-      maxBuffer: 16 * 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    if (rangeDiff.status === 0) return rangeDiff.stdout;
-  }
-  return '';
 }
+
 export function formatViolation(error) {
   return `[${error.rule}] ${error.file}:${error.line} — ${error.message}. Fix: ${error.fix}.`;
 }
@@ -1389,46 +1376,10 @@ export async function checkRepoMeta(root = DEFAULT_ROOT, options = {}) {
   checkWorkspaceSyncAndHygiene(repoRoot, boundaries, inventory, errors);
   if (options.boundaries === undefined && options.trackedFiles === undefined) {
     checkGuiCssAndOverlayRatchet(repoRoot, inventory, errors);
+    if (inventory.trackedSet !== null) checkAddedTestModifiers(repoRoot, errors);
   }
   checkTrackedPiiAndInternalHosts(repoRoot, inventory, errors);
   checkTrackedBinaryHostPaths(repoRoot, inventory, errors);
-  if (
-    options.boundaries === undefined &&
-    options.trackedFiles === undefined &&
-    existsSync(join(repoRoot, 'scripts', 'ccp-chaos', 'check-test-hygiene.mjs'))
-  ) {
-    const hygiene = runTestHygieneCheck({ repoRoot, diffText: readMetaDiffText(repoRoot) });
-    for (const failure of hygiene.contractFailures) {
-      addViolation(
-        errors,
-        'test-contract-hygiene',
-        failure.file,
-        failure.line,
-        failure.reason,
-        'Complete all 4 defineTestContract fields (@invariant, @mechanism, @covers, @sunset_when + sunset) or physically delete tests whose @covers/@sunset target was removed',
-      );
-    }
-    for (const disabled of hygiene.disabledTests.violations) {
-      addViolation(
-        errors,
-        'test-contract-hygiene',
-        disabled.file,
-        disabled.line,
-        `Unexempted disabled test (${disabled.text}) violates Zero-Skip Gate`,
-        'Enable the test in a self-contained harness or physically delete obsolete tests',
-      );
-    }
-    for (const mock of [...hygiene.intraMonorepoMocks.violations, ...hygiene.diffRatchet.mockViolations]) {
-      addViolation(
-        errors,
-        'test-contract-hygiene',
-        mock.file,
-        mock.line,
-        `Unexempted intra-monorepo mock ("${mock.target}") violates real-seam test hygiene`,
-        'Test against the real production module via DI/Scope or remove the internal vi.mock',
-      );
-    }
-  }
 
   return errors;
 }

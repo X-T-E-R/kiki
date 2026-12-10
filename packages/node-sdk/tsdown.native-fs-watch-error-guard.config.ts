@@ -1,7 +1,7 @@
 import { defineConfig } from 'tsdown';
 
 const subpathEntries: Record<string, string>[] = [
-  ...['native-fs-watch-error-guard', 'worker-heap-policy', 'proxy'].map(name => ({ [name]: `./src/${name}.ts` })),
+  ...['native-fs-watch-error-guard', 'worker-heap-policy', 'ensure-lock', 'proxy'].map(name => ({ [name]: `./src/${name}.ts` })),
   { logging: './src/logging/index.ts' },
 ];
 

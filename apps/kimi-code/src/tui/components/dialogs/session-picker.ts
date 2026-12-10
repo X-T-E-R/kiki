@@ -16,6 +16,7 @@ import { CURRENT_MARK, SELECT_POINTER } from '#/tui/constant/symbols';
 import { layoutHintLines } from '#/tui/components/dialogs/hint-lines';
 import { currentTheme } from '#/tui/theme';
 import { homeAlias } from '#/tui/utils/home-alias';
+import { formatRelativeTime } from '#/tui/utils/relative-time';
 import { printableChar } from '#/tui/utils/printable-key';
 import { SearchableList } from '#/tui/utils/searchable-list';
 
@@ -29,20 +30,6 @@ export interface SessionRow {
 }
 
 const ELLIPSIS = '…';
-
-function formatRelativeTime(ts: number): string {
-  // SessionSummary timestamps come from filesystem stat `*timeMs`,
-  // so they use the same millisecond unit as `Date.now()`.
-  if (!Number.isFinite(ts) || ts <= 0) return '';
-  const diffSec = Math.floor(Math.max(0, Date.now() - ts) / 1000);
-  if (diffSec < 60) return 'just now';
-  const minutes = Math.floor(diffSec / 60);
-  if (minutes < 60) return `${String(minutes)}m ago`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${String(hours)}h ago`;
-  const days = Math.floor(hours / 24);
-  return `${String(days)}d ago`;
-}
 
 // Truncates from the LEFT (keeps the tail), prefixing an ellipsis when clipped.
 // Paths typically carry the relevant info near the end, so we drop the prefix.

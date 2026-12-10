@@ -246,12 +246,13 @@ describe('ToolCallComponent', () => {
       const collapsed = strip(component.render(100).join('\n'));
       expect(collapsed).toContain('Running a command');
       expect(collapsed).toContain('echo step1');
-      expect(collapsed).toContain('echo step10');
-      expect(collapsed).not.toContain('echo step11');
+      expect(collapsed).toContain('echo step5');
+      expect(collapsed).not.toContain('echo step6');
 
       component.setExpanded(true);
 
       const expanded = strip(component.render(100).join('\n'));
+      expect(expanded).toContain('echo step6');
       expect(expanded).toContain('echo step11');
       expect(expanded).toContain('echo step15');
     });
@@ -274,13 +275,14 @@ describe('ToolCallComponent', () => {
       const out = strip(component.render(100).join('\n'));
       expect(out).toContain('Ran a command');
       expect(out).toContain('$ echo step1');
-      expect(out).toContain('echo step10');
-      expect(out).not.toContain('echo step11');
+      expect(out).toContain('echo step5');
+      expect(out).not.toContain('echo step6');
       expect(out).toContain('done');
       expect(out.split('$ echo step1').length - 1).toBe(1);
 
       component.setExpanded(true);
       const expanded = strip(component.render(100).join('\n'));
+      expect(expanded).toContain('echo step6');
       expect(expanded).toContain('echo step11');
       expect(expanded).toContain('echo step15');
     });
@@ -1688,13 +1690,13 @@ describe('ToolCallComponent', () => {
 
     const out = strip(component.render(100).join('\n'));
     expect(out).toContain('Using Write');
-    // Streaming preview caps at COMMAND_PREVIEW_LINES (10) and shows the tail.
+    // Streaming preview shows the last five lines.
     expect(out).not.toContain('line1');
-    expect(out).not.toContain('line20');
-    expect(out).toContain('line21');
+    expect(out).not.toContain('line25');
+    expect(out).toContain('line26');
     expect(out).toContain('line30');
     // Line numbers should reflect actual file positions.
-    expect(out).toContain('  21');
+    expect(out).toContain('  26');
     expect(out).toContain('  30');
     expect(out).not.toContain('Ctrl+O to expand');
   });
@@ -1786,8 +1788,8 @@ describe('ToolCallComponent', () => {
     );
     const out = strip(component.render(100).join('\n'));
     expect(out).toContain('line1');
-    expect(out).toContain('line10');
-    expect(out).not.toContain('line11');
+    expect(out).toContain('line5');
+    expect(out).not.toContain('line6');
     expect(out).not.toContain('line25');
     expect(out).toContain('Ctrl+O to expand');
   });
@@ -1805,7 +1807,7 @@ describe('ToolCallComponent', () => {
       },
       undefined,
     );
-    expect(strip(component.render(100).join('\n'))).toContain('line25');
+    expect(strip(component.render(100).join('\n'))).toContain('line26');
 
     component.setResult({
       tool_call_id: 'call_write_snap',
@@ -1815,7 +1817,7 @@ describe('ToolCallComponent', () => {
 
     const after = strip(component.render(100).join('\n'));
     expect(after).toContain('line1');
-    expect(after).not.toContain('line25');
+    expect(after).not.toContain('line26');
     expect(after).toContain('Ctrl+O to expand');
   });
 
@@ -1998,7 +2000,8 @@ describe('ToolCallComponent', () => {
 
     const collapsed = strip(component.render(100).join('\n'));
     expect(collapsed).toContain('line1');
-    expect(collapsed).toContain('line10');
+    expect(collapsed).toContain('line5');
+    expect(collapsed).not.toContain('line6');
     expect(collapsed).not.toContain('line25');
     expect(collapsed).toContain('Ctrl+O to expand');
 
@@ -2291,7 +2294,7 @@ describe('ToolCallComponent', () => {
         (tui as unknown as { doRender(): void }).doRender();
       };
       const clearWritesCount = () =>
-        writes.filter((chunk) => chunk.includes('\x1B[2J') || chunk.includes('\x1B[3J')).length;
+        writes.filter((chunk) => chunk.includes('\u001B[2J') || chunk.includes('\u001B[3J')).length;
       return { tui, writes, flush, clearWritesCount };
     }
 

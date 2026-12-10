@@ -3,6 +3,7 @@
   "include": [
     "src/native-fs-watch-error-guard.ts",
     "src/worker-heap-policy.ts",
+    "src/ensure-lock.ts",
     "src/proxy.ts",
     "src/logging/**/*.ts"
   ]

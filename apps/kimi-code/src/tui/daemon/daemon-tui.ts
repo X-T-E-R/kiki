@@ -2409,7 +2409,7 @@ export class DaemonTUI {
       const view = controller.getState();
       if (view.queuedPromptIds.includes(promptId)) return 'queued';
       if (view.activePromptId === promptId) return 'started';
-      const ingress = view.durableIngress.find((item) => item.prompt_id === promptId);
+      const ingress = view.durableIngress?.find((item) => item.prompt_id === promptId);
       if (ingress?.admission === 'held') return 'held';
       if (ingress?.admission === 'failed') return 'failed';
       if (ingress?.admission === 'cancelled') return 'cancelled';

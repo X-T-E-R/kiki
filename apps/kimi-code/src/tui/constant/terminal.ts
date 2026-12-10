@@ -17,6 +17,9 @@ export const TERMINAL_FOCUS_OUT = `${ESC}[O`;
 export const ENABLE_TERMINAL_FOCUS_REPORTING = `${ESC}[?1004h`;
 export const DISABLE_TERMINAL_FOCUS_REPORTING = `${ESC}[?1004l`;
 
+// Release autowrap and the alternate screen on an emergency fullscreen exit.
+export const RESTORE_ALT_SCREEN = `${ESC}[?7h${ESC}[?1049l`;
+
 // Standard OSC 10 (foreground) & OSC 11 (background) color queries. The
 // response regexes intentionally allow a missing leading ESC because terminals
 // can echo replies alongside other raw input, while requiring an OSC terminator

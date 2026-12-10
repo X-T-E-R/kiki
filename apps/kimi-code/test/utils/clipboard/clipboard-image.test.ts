@@ -33,7 +33,7 @@ function fakeClipboard(overrides: Partial<ClipboardModule>): ClipboardModule {
 }
 
 function noMacOsPaths(): { stdout: Buffer; ok: boolean } {
-  return { stdout: Buffer.alloc(0), ok: false };
+  return { stdout: Buffer.alloc(0), ok: true };
 }
 
 describe('readClipboardMedia', () => {
@@ -81,7 +81,7 @@ describe('readClipboardMedia', () => {
       const media = await readClipboardMedia({
         platform: 'darwin',
         clipboard: clip,
-        runCommand: noMacOsPaths,
+        runCommand: async () => { throw new Error('osascript unavailable'); },
       });
 
       expect(media?.kind).toBe('video');
@@ -135,6 +135,52 @@ describe('readClipboardMedia', () => {
     expect(getImageBinary).not.toHaveBeenCalled();
   });
 
+  it('keeps the osascript failure as the cause when native file access also fails', async () => {
+    const clip = fakeClipboard({
+      availableFormats: () => ['public.file-url'],
+      getText: async () => { throw new Error('native pasteboard unavailable'); },
+    });
+    vi.stubEnv('PATH', '');
+    try {
+      await expect(readClipboardMedia({ platform: 'darwin', clipboard: clip }))
+        .rejects.toMatchObject({ name: 'ClipboardMediaError', cause: { code: 'ENOENT', path: 'osascript' } });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('keeps the probe cause for a missing file but still accepts a later readable image', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kimi-code-clip-'));
+    try {
+      const path = join(dir, 'photo.png');
+      const missing = pathToFileURL(join(dir, 'moved.png')).href;
+      const clip = fakeClipboard({
+        availableFormats: () => ['public.file-url', 'public.png'],
+        getText: async () => missing,
+        hasImage: () => true,
+      });
+      const cause = new Error('osascript: pasteboard unavailable');
+      const runCommand = async () => { throw cause; };
+      const read = () => readClipboardMedia({ platform: 'darwin', clipboard: clip, runCommand });
+      await expect(read()).rejects.toMatchObject({ name: 'ClipboardMediaError', cause });
+
+      writeFileSync(path, png(2, 3));
+      const getText = async () => `${missing}\n${pathToFileURL(path).href}`;
+      await expect(readClipboardMedia({ platform: 'darwin', clipboard: { ...clip, getText }, runCommand }))
+        .resolves.toMatchObject({ kind: 'image', bytes: png(2, 3) });
+      expect(clip.getImageBinary).not.toHaveBeenCalled();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns null for plain text without probing for macOS file URLs', async () => {
+    const runCommand = vi.fn(noMacOsPaths);
+    const clip = fakeClipboard({ availableFormats: () => ['public.utf8-plain-text'] });
+    await expect(readClipboardMedia({ platform: 'darwin', clipboard: clip, runCommand })).resolves.toBeNull();
+    expect(runCommand).not.toHaveBeenCalled();
+  });
+
   it('rejects pasted videos larger than 100 MB', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kimi-code-clip-'));
     try {
@@ -178,7 +224,7 @@ describe('readClipboardMedia', () => {
       const media = await readClipboardMedia({
         platform: 'darwin',
         clipboard: clip,
-        runCommand: noMacOsPaths,
+        runCommand: async () => { throw new Error('osascript unavailable'); },
       });
       expect(media).toBeNull();
     } finally {

@@ -1436,7 +1436,8 @@ describe('DaemonTranscriptRenderer', () => {
           summary: undefined,
           error: undefined,
           endedAt: undefined,
-          createdAt: undefined,
+          toolCallCount: 0,
+          transcript: [],
         },
         {
           kind: 'subagent',
@@ -1453,7 +1454,8 @@ describe('DaemonTranscriptRenderer', () => {
           summary: undefined,
           error: undefined,
           endedAt: undefined,
-          createdAt: undefined,
+          toolCallCount: 0,
+          transcript: [],
         },
       ],
       { liveTurnId: '2' },
@@ -2251,7 +2253,7 @@ describe('DaemonTranscriptRenderer', () => {
       {
         prompt_id: 'prompt-held-echo-1',
         user_message_id: 'prompt-held-echo-1',
-        status: 'pending',
+        status: 'blocked',
         content: [{ type: 'text', text: 'Switch to the new test plan now' }],
         created_at: '2026-01-01T00:00:00.000Z',
         admission: 'held',

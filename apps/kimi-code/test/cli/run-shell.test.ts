@@ -55,6 +55,7 @@ const mocks = vi.hoisted(() => {
     harnessTrack: vi.fn(),
     kimiTuiConstructor: vi.fn(),
     daemonDiscover: vi.fn(async () => ({ url: 'http://127.0.0.1:57580', token: 'token' })),
+    screenMode: vi.fn((): 'alt' | 'main' => 'main'),
     tuiClose: vi.fn(),
     tuiStart: vi.fn(),
     tuiGetStartupMcpMs: vi.fn(async () => 0),
@@ -130,7 +131,10 @@ vi.mock('../../src/tui/daemon/workspace-trust', () => ({ runWorkspaceTrustGate: 
 vi.mock('../../src/tui/daemon/daemon-tui', () => ({
   DaemonTUI: class {
     onExit?: () => Promise<void>;
-    readonly state = { ui: { mode: 'regular' as const } };
+    readonly state = {
+      ui: { mode: 'regular' as const },
+      screenController: { getMode: mocks.screenMode, isStarted: () => true },
+    };
     constructor(...args: unknown[]) { mocks.kimiTuiConstructor(this, ...args); }
     start = mocks.tuiStart;
     close = mocks.tuiClose;
@@ -472,7 +476,8 @@ describe('runShell', () => {
     });
   });
 
-  it('flushes diagnostic logs synchronously before exiting on a runtime crash', async () => {
+  it.each(['alt', 'main'] as const)('restores the %s screen and flushes logs on a runtime crash', async (mode) => {
+    mocks.screenMode.mockReturnValue(mode);
     mocks.loadTuiConfig.mockResolvedValue({
       theme: 'dark',
       editorCommand: null,
@@ -511,6 +516,8 @@ describe('runShell', () => {
       // crash handler must force a synchronous flush or the crash reason is
       // lost (regression: uncaughtException logs never reached disk).
       expect(() => handler?.(new Error('boom'))).toThrow(ExitCalled);
+      expect(stdout.text().includes('\x1B[?7h')).toBe(mode === 'alt');
+      expect(stdout.text().includes('\x1B[?1049l')).toBe(mode === 'alt');
       expect(mocks.flushDiagnosticLogsSync).toHaveBeenCalledOnce();
       expect(exitSpy).toHaveBeenCalledWith(1);
       expect(mocks.flushDiagnosticLogsSync.mock.invocationCallOrder[0]!).toBeLessThan(

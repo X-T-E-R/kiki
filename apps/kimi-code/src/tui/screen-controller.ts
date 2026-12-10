@@ -667,8 +667,8 @@ export class ScreenController {
         }
         if (prop === 'stop') {
           return (options?: Parameters<TUI['stop']>[0]): void => {
-            this.started = false;
             this.currentRenderer.stop(options);
+            this.started = false;
           };
         }
         const active = this.currentRenderer as unknown as Record<PropertyKey, unknown>;

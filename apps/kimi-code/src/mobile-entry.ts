@@ -560,8 +560,8 @@ export async function startMobileHost(options: RunMobileHostOptions = {}): Promi
     };
   }
 
-  const entryFile = fileURLToPath(import.meta.url);
-  const bundleDir = options.bundleDir ?? dirname(entryFile);
+  const entryFile = import.meta.filename;
+  const bundleDir = options.bundleDir ?? import.meta.dirname;
   const channel = options.controlChannel ?? resolveDefaultControlChannel(args, env);
   const bootstrap = await channel.readBootstrap();
 
@@ -802,10 +802,10 @@ export function dispatchMobileCliEntry(defaultPlatform: MobileHostPlatform = 'an
   if (cliEntryDispatched) return;
   cliEntryDispatched = true;
   ensureWorkerHeapsPolicy(process.env);
-  const indexerArg = process.argv.findIndex((arg, index) => index > 0 && arg === '__search-indexer');
-  if (indexerArg > 0) {
+  const args = commandArguments(process.argv);
+  if (args[0] === '__search-indexer') {
     void import('@kiki/kap-server/sqlite-indexer-runtime')
-      .then(({ runSqliteIndexerCommand }) => runSqliteIndexerCommand(process.argv[indexerArg + 1] ?? ''))
+      .then(({ runSqliteIndexerCommand }) => runSqliteIndexerCommand(args[1] ?? ''))
       .then(
         () => process.exit(0),
         (error: unknown) => {
@@ -815,7 +815,7 @@ export function dispatchMobileCliEntry(defaultPlatform: MobileHostPlatform = 'an
       );
     return;
   }
-  if (commandArguments(process.argv)[0] === '__plugin_run_node') {
+  if (args[0] === '__plugin_run_node') {
     void import('./android-plugin-runner').catch((error: unknown) => {
       process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
       process.exit(1);

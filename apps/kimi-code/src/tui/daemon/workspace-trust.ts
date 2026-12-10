@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { join, resolve, win32 } from 'node:path';
+import { isAbsolute, join, resolve, win32 } from 'node:path';
 
 import { inspectWorkspaceTrustSources } from '@kiki/node-sdk';
 import { ProcessTerminal, TuiAltScreen, type Terminal } from '@kiki/pi-tui';
@@ -71,8 +71,18 @@ export async function runWorkspaceTrustGate(options: {
 }
 
 export async function isWorkspaceTrusted(homeDir: string, workDir: string): Promise<boolean> {
-  const canonicalKey = workspaceTrustKey(canonicalWorkspaceRoot(workDir));
-  return hasTrustRecord(homeDir, canonicalKey);
+  const root = canonicalWorkspaceRoot(workDir);
+  try {
+    const record = JSON.parse(
+      await readFile(join(homeDir, 'workspace-trust', workspaceTrustKey(root)), 'utf8'),
+    ) as Partial<TrustRecord>;
+    return typeof record.trustedAt === 'number' && typeof record.root === 'string' && (
+      record.root === root ||
+      ((isAbsolute(record.root) || win32.isAbsolute(record.root)) && canonicalWorkspaceRoot(record.root) === root)
+    );
+  } catch {
+    return false;
+  }
 }
 
 export async function trustWorkspace(homeDir: string, workDir: string): Promise<void> {
@@ -107,15 +117,4 @@ export function workspaceTrustKey(workDir: string): string {
   const safeSlug = slug === '' || slug === '.' || slug === '..' ? 'workspace' : slug;
   const hash = createHash('sha256').update(normalized).digest('hex').slice(0, 12);
   return `wd_${safeSlug}_${hash}`;
-}
-
-async function hasTrustRecord(homeDir: string, key: string): Promise<boolean> {
-  try {
-    const record = JSON.parse(
-      await readFile(join(homeDir, 'workspace-trust', key), 'utf8'),
-    ) as Partial<TrustRecord>;
-    return typeof record.root === 'string' && typeof record.trustedAt === 'number';
-  } catch {
-    return false;
-  }
 }

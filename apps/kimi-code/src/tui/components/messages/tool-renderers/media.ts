@@ -17,6 +17,7 @@ import type { Component } from '@kiki/pi-tui';
 import { Text } from '@kiki/pi-tui';
 import chalk from 'chalk';
 
+import { formatBytes } from '../tool-row-format';
 import type { ChipProvider } from './chip';
 import { renderTruncated } from './truncated';
 import type { ResultRenderer } from './types';
@@ -97,12 +98,6 @@ export function parseReadMediaOutput(output: string): ReadMediaSummary | null {
   if (bytes !== undefined) summary.bytes = bytes;
   if (url !== undefined) summary.url = url;
   return summary;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${String(bytes)} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
 function metaSegments(summary: ReadMediaSummary): string[] {

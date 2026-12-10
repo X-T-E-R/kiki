@@ -48,7 +48,7 @@ If your config still carries the old `prompt.shared` and `prompt.tools` keys, mo
 
 ## Recipe model presets
 
-A Recipe packages reusable model tuning and selectable prompt text: prompt fields, system/steering/anchor text, and model settings. Recipes are enabled by default. Use the [model editor](../guides/settings.md#models-and-recipes) or `global.recipes` in the [client SDK](../server/sdk.md). An explicit `KIKI_EXPERIMENTAL_RECIPES=false` or `[experimental] recipes = false` on the server keeps them disabled; remove that override to use the default.
+A Recipe packages reusable model tuning and selectable prompt text: prompt fields, system/steering/anchor text, and model settings. Recipes are enabled by default. Use the [model editor](../guides/settings.md#models-and-recipes) or the [Recipe REST API](../server/rest-api.md#recipes-and-markets). An explicit `KIKI_EXPERIMENTAL_RECIPES=false` or `[experimental] recipes = false` on the server keeps them disabled; remove that override to use the default.
 
 Create an absolute-path package directory containing `recipe.toml`. Prompt files must be Markdown paths inside that directory:
 
@@ -87,17 +87,7 @@ A source in `system`, `steering`, `parent_steering`, `anchor.content`, or the `c
 
 A package may also carry [script hooks](./hooks.md#recipe-script-hooks). Inspect `preview.hooks` and obtain the user's explicit installation consent before sending `consent: true` for a script-bearing package; never set it automatically from `consent_required`. The hook-free example below needs no script confirmation.
 
-To install and select a local package with an already connected client:
-
-```ts
-const preview = await klient.global.recipes.preview({ source: { locator: "/absolute/path/to/example" } });
-const installed = await klient.global.recipes.install({ preview_id: preview.preview_id });
-const model = await klient.global.kosong.readModel("example-model");
-await klient.global.kosong.updateModel("example-model", {
-  recipe: installed.installation_id,
-  base_revision: model.revision,
-});
-```
+To preview and bind a local package, follow [Install and select a Recipe](./recipes.md#install-and-select) in the model editor. That guide also shows how to use the private Klient client from a Kiki checkout.
 
 A model's `recipe` can also reference a local file or package directory, such as `./focus/recipe.toml`. Relative paths resolve from the configuration that declares the reference: an inherited reference stays relative to the base home's configuration, while a local override resolves from the current configuration directory. Absolute paths keep their original meaning.
 
@@ -105,7 +95,7 @@ A profile can reference the same installed package, or a local Recipe file, with
 
 Select text options with `recipe_options = { research = true }` for the model's Recipe, or with `recipe_options:` in profile frontmatter for the profile's Recipe; a `model_profiles` entry in an agent file can also declare `recipe_options` to override options when the bound model matches that entry (useful when an option such as a gated `parent_steering` cue should apply only to a specific role-and-model pair). An omitted selection uses the option's `default`; an unknown selected id leaves text unchanged and reports a configuration diagnostic. In the GUI, the existing model editor and the existing profile editor for a profile with a declared Recipe show these options as checkboxes.
 
-Inspect effective option values without changing a binding with `GET /api/recipes/{id}?recipe_options=<URL-encoded JSON boolean map>` in REST or `klient.global.recipes.get(id, values)` in the klient API.
+Inspect effective option values without changing a binding with `GET /api/recipes/{id}?recipe_options=<URL-encoded JSON boolean map>`.
 
 The file is not installed, and binding does not download a URL. Save through the existing profile Markdown editor or edit the profile file. Script hooks in a directly referenced file still require the existing installation consent; `hooks = "off"` contributes no scripts.
 
@@ -190,9 +180,9 @@ A section matches heading text exactly at any heading level and runs from that h
 
 After `extends` is merged, the target slot must be declared and must not be `off`; an invalid slot key, missing or disabled target, or `content` carrying `when` or `unless` is an error. If an enabled patch cannot find its section or finds it more than once, evaluation fails with the option id and section in the diagnostic. Insertions cannot use `when` or `unless` themselves.
 
-`global.recipes.fork` creates either an independent `copy` or an `extend` child; `saveLocal` edits the resulting local package with an `expected_revision` guard. Installed packages lock the complete dependency chain and work offline. `follow` checks updates daily; `pinned` keeps the accepted revision. Invalid updates leave the whole last accepted revision active. HTTPS ZIP sources accept an optional `sha256` checksum and verify it when provided; an inherited ZIP source can also supply it in `extends`. Preview and install accept the same inspected snapshot, with no second source download at install time.
+`POST /api/recipes:fork` creates either an independent `copy` or an `extend` child; `POST /api/recipes:save-local` edits the resulting local package with an `expected_revision` guard. Installed packages lock the complete dependency chain and work offline. `follow` checks updates daily; `pinned` keeps the accepted revision. Invalid updates leave the whole last accepted revision active. HTTPS ZIP sources accept an optional `sha256` checksum and verify it when provided; an inherited ZIP source can also supply it in `extends`. Preview and install accept the same inspected snapshot, with no second source download at install time.
 
-To share a local customization, save any draft first, then call `global.recipes.export(installation_id)`. It returns `{ name, revision, files }`: a suggested ZIP filename, the accepted source revision, and a relative file map. ZIP the files client-side; inherited text, model settings and cadence are materialized without a parent installation reference, so another Kiki home can preview and install the package independently. Export does not create an installation, change a model, modify source files or upload anything. Importing the package creates its own revision; the export's `revision` identifies what was accepted in the sender's home.
+To share a local customization, save any draft first, then call `GET /api/recipes/{id}/export`. The response’s `data` contains `{ name, revision, files }`: a suggested ZIP filename, the accepted source revision, and a relative file map. ZIP the files client-side; inherited text, model settings and cadence are materialized without a parent installation reference, so another Kiki home can preview and install the package independently. Export does not create an installation, change a model, modify source files or upload anything. Importing the package creates its own revision; the export's `revision` identifies what was accepted in the sender's home.
 
 ## Desktop settings entry point
 

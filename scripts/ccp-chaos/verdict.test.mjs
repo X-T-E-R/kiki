@@ -95,7 +95,7 @@ void describe('v2.3 Harness & Negative Meta-Gates (verdict.test.mjs)', () => {
     try {
       fs.writeFileSync(
         path.join(tmp, 'manifest.json'),
-        JSON.stringify({ runId: 'run_new_999', buildId: 'abc1234', requiredStages: ['hygiene', 'unitTests', 'chaos'] }),
+        JSON.stringify({ runId: 'run_new_999', buildId: 'abc1234', requiredStages: ['unitTests', 'chaos'] }),
       );
       // Stale green chaos-report.json from an earlier run!
       fs.writeFileSync(
@@ -108,7 +108,7 @@ void describe('v2.3 Harness & Negative Meta-Gates (verdict.test.mjs)', () => {
           runId: 'run_new_999',
           buildId: 'abc1234',
           remoteExitCode: 1,
-          stages: { hygiene: { exitCode: 0 }, unitTests: { exitCode: 0 }, chaos: { exitCode: 1 } },
+          stages: { unitTests: { exitCode: 0 }, chaos: { exitCode: 1 } },
         }),
       );
       const res = verifySavedBundle(tmp);
@@ -125,7 +125,7 @@ void describe('v2.3 Harness & Negative Meta-Gates (verdict.test.mjs)', () => {
         receipt: {
           runId: 'run_new_999',
           buildId: 'abc1234',
-          stages: { hygiene: { exitCode: 0 }, unitTests: { exitCode: 0 }, chaos: { exitCode: 1 } },
+          stages: { unitTests: { exitCode: 0 }, chaos: { exitCode: 1 } },
         },
         chaosReport: { runId: 'run_new_999', buildId: 'abc1234', overallPassed: false, skipped: 0 },
       });
@@ -859,7 +859,7 @@ void describe('v2.3 Harness & Negative Meta-Gates (verdict.test.mjs)', () => {
       receipt: {
         runId: 'run_v23_1',
         buildId: 'sha_1234',
-        stages: { hygiene: { exitCode: 0 }, unitTests: { exitCode: 0 }, chaos: { exitCode: 0 } },
+        stages: { unitTests: { exitCode: 0 }, chaos: { exitCode: 0 } },
       },
       chaosReport: {
         runId: 'run_v23_1',
@@ -884,7 +884,7 @@ void describe('v2.3 Harness & Negative Meta-Gates (verdict.test.mjs)', () => {
       receipt: {
         runId: 'run_v23_2',
         buildId: 'sha_expected',
-        stages: { hygiene: { exitCode: 0 }, unitTests: { exitCode: 0 }, chaos: { exitCode: 0 } },
+        stages: { unitTests: { exitCode: 0 }, chaos: { exitCode: 0 } },
       },
       chaosReport: {
         runId: 'run_v23_2',
@@ -899,25 +899,25 @@ void describe('v2.3 Harness & Negative Meta-Gates (verdict.test.mjs)', () => {
   });
 
   void it('Round-2 affirmative evidence & bundle stage/tier binding negative gates', () => {
-    // 1. hygiene-only receipt rejected by verifySavedBundle with EXIT_HARNESS_FAIL
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kiki-verdict-hygiene-only-'));
+    // 1. unit-only receipt rejected by verifySavedBundle with EXIT_HARNESS_FAIL
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kiki-verdict-unit-only-'));
     try {
       fs.writeFileSync(
         path.join(tmp, 'manifest.json'),
-        JSON.stringify({ runId: 'r_hyg', buildId: 'b_hyg', tier: 'v23-smoke', requiredStages: ['hygiene'] }),
+        JSON.stringify({ runId: 'r_unit', buildId: 'b_unit', tier: 'v23-smoke', requiredStages: ['unitTests'] }),
       );
       fs.writeFileSync(
         path.join(tmp, 'run-receipt.json'),
-        JSON.stringify({ runId: 'r_hyg', buildId: 'b_hyg', remoteExitCode: 0, stages: { hygiene: { exitCode: 0 } } }),
+        JSON.stringify({ runId: 'r_unit', buildId: 'b_unit', remoteExitCode: 0, stages: { unitTests: { exitCode: 0 } } }),
       );
       fs.writeFileSync(
         path.join(tmp, 'chaos-report.json'),
-        JSON.stringify({ runId: 'r_hyg', buildId: 'b_hyg', tier: 'v23-smoke', overallPassed: true, skipped: 0 }),
+        JSON.stringify({ runId: 'r_unit', buildId: 'b_unit', tier: 'v23-smoke', overallPassed: true, skipped: 0 }),
       );
-      const rHyg = verifySavedBundle(tmp);
-      assert.equal(rHyg.passed, false);
-      assert.equal(rHyg.exitCode, EXIT_HARNESS_FAIL);
-      assert.ok(rHyg.harnessFailures.some((f) => f.includes('unitTests') || f.includes('chaos')));
+      const unitOnly = verifySavedBundle(tmp);
+      assert.equal(unitOnly.passed, false);
+      assert.equal(unitOnly.exitCode, EXIT_HARNESS_FAIL);
+      assert.ok(unitOnly.harnessFailures.some((f) => f.includes('chaos')));
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -928,7 +928,7 @@ void describe('v2.3 Harness & Negative Meta-Gates (verdict.test.mjs)', () => {
       expectedBuildId: 'b_tier',
       expectedTier: 'v23-full',
       remoteExitCode: 0,
-      receipt: { runId: 'r_tier', buildId: 'b_tier', stages: { hygiene: { exitCode: 0 }, unitTests: { exitCode: 0 }, chaos: { exitCode: 0 } } },
+      receipt: { runId: 'r_tier', buildId: 'b_tier', stages: { unitTests: { exitCode: 0 }, chaos: { exitCode: 0 } } },
       chaosReport: { runId: 'r_tier', buildId: 'b_tier', tier: 'v23-smoke', overallPassed: true, skipped: 0 },
     });
     assert.equal(rTier.passed, false);
@@ -941,7 +941,7 @@ void describe('v2.3 Harness & Negative Meta-Gates (verdict.test.mjs)', () => {
       expectedBuildId: 'b_s13',
       expectedTier: 'v23-smoke',
       remoteExitCode: 0,
-      receipt: { runId: 'r_s13', buildId: 'b_s13', stages: { hygiene: { exitCode: 0 }, unitTests: { exitCode: 0 }, chaos: { exitCode: 0 } } },
+      receipt: { runId: 'r_s13', buildId: 'b_s13', stages: { unitTests: { exitCode: 0 }, chaos: { exitCode: 0 } } },
       chaosReport: {
         runId: 'r_s13',
         buildId: 'b_s13',
@@ -1517,7 +1517,7 @@ void describe('v2.3 Harness & Negative Meta-Gates (verdict.test.mjs)', () => {
       receipt: {
         runId: 'run_s17_ok',
         buildId: 'build_s17_ok',
-        stages: { hygiene: { exitCode: 0 }, unitTests: { exitCode: 0 }, chaos: { exitCode: 0 } },
+        stages: { unitTests: { exitCode: 0 }, chaos: { exitCode: 0 } },
       },
       chaosReport: {
         runId: 'run_s17_ok',
@@ -1529,7 +1529,6 @@ void describe('v2.3 Harness & Negative Meta-Gates (verdict.test.mjs)', () => {
         skipped: 0,
         scenarios: { s17: cleanS17() },
       },
-      hygieneReport: { ok: true, contractFailures: [], unexemptedDisabled: [], unexemptedTreeMocks: [] },
     });
     assert.equal(ccpPass.passed, true, `Expected ccpPass.passed=true, got: ${JSON.stringify(ccpPass)}`);
     assert.equal(ccpPass.exitCode, EXIT_PASS);
@@ -1541,14 +1540,13 @@ void describe('v2.3 Harness & Negative Meta-Gates (verdict.test.mjs)', () => {
       receipt: {
         runId: 'run_s17_ok',
         buildId: 'build_s17_ok',
-        stages: { hygiene: { exitCode: 0 }, unitTests: { exitCode: 0 }, chaos: { exitCode: 0 } },
+        stages: { unitTests: { exitCode: 0 }, chaos: { exitCode: 0 } },
       },
       chaosReport: {
         runId: 'run_s17_ok',
         buildId: 'build_s17_ok',
         overallPassed: true,
       },
-      hygieneReport: { ok: true, contractFailures: [], unexemptedDisabled: [], unexemptedTreeMocks: [] },
     });
     assert.equal(strippedBundle.passed, false);
     assert.equal(strippedBundle.exitCode, EXIT_HARNESS_FAIL);
@@ -1562,7 +1560,7 @@ void describe('v2.3 Harness & Negative Meta-Gates (verdict.test.mjs)', () => {
       receipt: {
         runId: 'run_s17_ok',
         buildId: 'build_s17_ok',
-        stages: { hygiene: { exitCode: 0 }, unitTests: { exitCode: 0 }, chaos: { exitCode: 0 } },
+        stages: { unitTests: { exitCode: 0 }, chaos: { exitCode: 0 } },
       },
       chaosReport: {
         runId: 'run_s17_ok',
@@ -1574,7 +1572,6 @@ void describe('v2.3 Harness & Negative Meta-Gates (verdict.test.mjs)', () => {
         skipped: 0,
         scenarios: { s17: cleanS17() },
       },
-      hygieneReport: { ok: true, contractFailures: [], unexemptedDisabled: [], unexemptedTreeMocks: [] },
     });
     assert.equal(spoofedMatrix.passed, false);
     assert.equal(spoofedMatrix.exitCode, EXIT_HARNESS_FAIL);

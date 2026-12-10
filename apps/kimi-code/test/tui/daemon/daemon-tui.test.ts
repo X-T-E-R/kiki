@@ -1285,10 +1285,10 @@ describe('DaemonTUI commands', () => {
     temporarySessionIds.add('temporary');
     await programStatus.switchSession('temporary');
     programStatus.update({ ...createViewState('temporary'), loaded: true });
-    expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(report.mock.lastCall?.[0]).toMatchObject({ ephemeral: true });
     await programStatus.switchSession('saved');
     programStatus.update({ ...createViewState('saved'), loaded: true });
-    expect(report).toHaveBeenLastCalledWith(expect.objectContaining({ ephemeral: false }));
+    expect(report.mock.lastCall?.[0]).toMatchObject({ ephemeral: false });
     temporarySessionIds.clear();
   });
 
@@ -4852,7 +4852,7 @@ describe('Claude Code parity: single-owner pending queue, passive Enter, atomic 
         { promptId: 'p-1' },
         {
           ...base,
-          blocks: [{ kind: 'user', id: 'u-1', promptId: 'p-1', text: 'with image', steerStatus: 'waiting' }],
+          blocks: [{ kind: 'user', id: 'u-1', promptId: 'p-1', createdAt: '2026-01-01T00:00:00.000Z', text: 'with image', steerStatus: 'waiting' }],
         },
       ),
     ).toBe('active');
@@ -4861,7 +4861,7 @@ describe('Claude Code parity: single-owner pending queue, passive Enter, atomic 
         { promptId: 'p-1' },
         {
           ...base,
-          blocks: [{ kind: 'user', id: 'u-1', promptId: 'p-1', text: 'with image' }],
+          blocks: [{ kind: 'user', id: 'u-1', promptId: 'p-1', createdAt: '2026-01-01T00:00:00.000Z', text: 'with image' }],
         },
       ),
     ).toBe('terminal');

@@ -122,7 +122,7 @@ function latestBlockTurnId(blocks: readonly Block[]): string | undefined {
   for (let i = blocks.length - 1; i >= 0; i -= 1) {
     const block = blocks[i]!;
     const turnId = normalizeTurnId(
-      block.kind === 'subagent' ? (block.parentTurnId ?? block.turnId) : block.turnId,
+      block.kind === 'subagent' ? block.parentTurnId : readBlockTurnId(block),
     );
     if (turnId !== undefined) return turnId;
   }
@@ -133,13 +133,7 @@ function hasPendingNewUserTail(blocks: readonly Block[]): boolean {
   for (let i = blocks.length - 1; i >= 0; i -= 1) {
     const block = blocks[i]!;
     if (block.kind === 'user') {
-      if (
-        block.promptStatus === 'queued' ||
-        block.promptStatus === 'launching' ||
-        block.promptStatus === 'restoring'
-      ) {
-        return true;
-      }
+      if (block.promptStatus === 'queued') return true;
       return normalizeTurnId(block.turnId) === undefined;
     }
     if (block.kind === 'notice' || block.kind === 'system') continue;

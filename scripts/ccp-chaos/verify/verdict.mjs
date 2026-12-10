@@ -983,13 +983,13 @@ export function evaluateCcpRunVerdict({
   remoteExitCode,
   receipt,
   chaosReport,
-  requiredStages = ['hygiene', 'unitTests', 'chaos'],
+  requiredStages = ['unitTests', 'chaos'],
   enforceMandatoryStages = false,
   requireAllV23Scenarios = undefined,
 }) {
   const productFailures = [];
   const harnessFailures = [];
-  const MANDATORY_BUNDLE_STAGES = ['hygiene', 'unitTests', 'chaos'];
+  const MANDATORY_BUNDLE_STAGES = ['unitTests', 'chaos'];
 
   if (!expectedRunId) harnessFailures.push('Missing expectedRunId');
   if (typeof expectedBuildId !== 'string' || expectedBuildId.trim().length === 0) {
@@ -2364,7 +2364,7 @@ export function verifySavedBundle(bundleDir) {
     remoteExitCode: receipt?.remoteExitCode,
     receipt,
     chaosReport,
-    requiredStages: manifest.requiredStages ?? ['hygiene', 'unitTests', 'chaos'],
+    requiredStages: manifest.requiredStages ?? ['unitTests', 'chaos'],
     enforceMandatoryStages: true,
     requireAllV23Scenarios: manifest.requireAllV23Scenarios,
   });

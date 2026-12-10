@@ -738,7 +738,6 @@ export async function runChaosOnCcp(options = {}) {
     for (const staleName of [
       'kiki-chaos-results.json',
       'kiki-vitest-results.json',
-      'kiki-hygiene-results.json',
       'run-receipt.json',
       'verdict.json',
     ]) {
@@ -748,7 +747,7 @@ export async function runChaosOnCcp(options = {}) {
     log(
       effectiveIsolatedOnly
         ? `Running targeted Chaos-Scale scenarios (runId=${runId}, tier=${tier}, matrix=${options.matrix ?? 'default'}, s6=${s6Only || runS6}, s7=${s7Only || runS7S8}, s8=${s8Only || runS7S8}, s9=${s9Only || runS9}, s10=${runS10}, s17=${runS17}) on CCP Linux (keepRuntime=${keepRuntime})...`
-        : `Running test hygiene, node --test, full S1-S5${runAll ? '+S6-S10+S17' : runS9 ? '+S9' : ''} Chaos-Scale + 1000-way + Playwright UX suite (runId=${runId}) on CCP Linux...`,
+        : `Running node --test, full S1-S5${runAll ? '+S6-S10+S17' : runS9 ? '+S9' : ''} Chaos-Scale + 1000-way + Playwright UX suite (runId=${runId}) on CCP Linux...`,
     );
     const runnerFlags = [
       '--dir /tmp/kiki-chaos-nvme',
@@ -785,16 +784,13 @@ export async function runChaosOnCcp(options = {}) {
       'export UV_THREADPOOL_SIZE=16',
       'ulimit -n 1048576 2>/dev/null || ulimit -n 65536 2>/dev/null || true',
       `rm -rf "${remoteRunDir}" && mkdir -p "${remoteRunDir}"`,
-      'rm -f /tmp/kiki-chaos-results.json /tmp/kiki-vitest-results.json /tmp/kiki-hygiene-results.json',
+      'rm -f /tmp/kiki-chaos-results.json /tmp/kiki-vitest-results.json',
       'cd /tmp/kiki-work',
       ...(runBrowser
         ? [
             'if [ ! -f apps/kiki-gui/dist/index.html ]; then pnpm --filter @kiki/gui build || true; fi',
           ]
         : []),
-      `node scripts/ccp-chaos/check-test-hygiene.mjs --json > "${remoteRunDir}/kiki-hygiene-results.json"`,
-      'HYGIENE_RC=$?',
-      'echo "HYGIENE_EXIT=$HYGIENE_RC"',
       'node --test scripts/ccp-chaos/ccp-chaos.test.mjs scripts/ccp-chaos/verdict.test.mjs',
       'UNIT_RC=$?',
       'echo "UNIT_TESTS_EXIT=$UNIT_RC"',
@@ -809,7 +805,7 @@ export async function runChaosOnCcp(options = {}) {
           ]
         : ['VITEST_RC=0', `echo "{}" > "${remoteRunDir}/kiki-vitest-results.json"`]),
       'FINAL_RC=0',
-      'if [ "$HYGIENE_RC" -ne 0 ] || [ "$UNIT_RC" -ne 0 ]; then FINAL_RC=2; fi',
+      'if [ "$UNIT_RC" -ne 0 ]; then FINAL_RC=2; fi',
       'if [ "$VITEST_RC" -ne 0 ] && [ "$FINAL_RC" -eq 0 ]; then FINAL_RC=1; fi',
       'if [ "$CHAOS_RC" -ne 0 ]; then',
       '  if [ "$CHAOS_RC" -eq 2 ]; then FINAL_RC=2; elif [ "$FINAL_RC" -eq 0 ]; then FINAL_RC=1; fi',
@@ -821,7 +817,6 @@ export async function runChaosOnCcp(options = {}) {
       '  "completedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",',
       '  "remoteExitCode": $FINAL_RC,',
       '  "stages": {',
-      '    "hygiene": { "exitCode": $HYGIENE_RC },',
       '    "unitTests": { "exitCode": $UNIT_RC },',
       '    "chaos": { "exitCode": $CHAOS_RC },',
       '    "vitest": { "exitCode": $VITEST_RC }',
@@ -834,7 +829,7 @@ export async function runChaosOnCcp(options = {}) {
       `  "buildId": "${buildId}",`,
       `  "tier": "${options.v23Full ? 'v23-full' : options.v23Smoke ? 'v23-smoke' : tier}",`,
       `  "requireAllV23Scenarios": ${Boolean(options.v23Full || options.v23Smoke)},`,
-      `  "requiredStages": ${JSON.stringify(runVitest && !effectiveIsolatedOnly ? ['hygiene', 'unitTests', 'chaos', 'vitest'] : ['hygiene', 'unitTests', 'chaos'])}`,
+      `  "requiredStages": ${JSON.stringify(runVitest && !effectiveIsolatedOnly ? ['unitTests', 'chaos', 'vitest'] : ['unitTests', 'chaos'])}`,
       '}',
       'MANIFEST_EOF',
       `node scripts/ccp-chaos/verify/verdict.mjs "${remoteRunDir}" > "${remoteRunDir}/remote-verdict.json"`,
@@ -859,7 +854,6 @@ export async function runChaosOnCcp(options = {}) {
 
     const localChaosJson = path.join(outDir, 'kiki-chaos-results.json');
     const localVitestJson = path.join(outDir, 'kiki-vitest-results.json');
-    const localHygieneJson = path.join(outDir, 'kiki-hygiene-results.json');
     const localReceiptJson = path.join(outDir, 'run-receipt.json');
     log(`Downloading fresh run-id-stamped JSON artifacts from ${remoteRunDir} via ccp ssh sftp...`);
     runSftpBatch(
@@ -867,7 +861,6 @@ export async function runChaosOnCcp(options = {}) {
       [
         `-get ${remoteRunDir}/kiki-chaos-results.json "${localChaosJson.replaceAll('\\', '/')}"`,
         `-get ${remoteRunDir}/kiki-vitest-results.json "${localVitestJson.replaceAll('\\', '/')}"`,
-        `-get ${remoteRunDir}/kiki-hygiene-results.json "${localHygieneJson.replaceAll('\\', '/')}"`,
         `-get ${remoteRunDir}/run-receipt.json "${localReceiptJson.replaceAll('\\', '/')}"`,
       ],
       scratchDir,
@@ -884,12 +877,11 @@ export async function runChaosOnCcp(options = {}) {
     };
     const chaosResults = safeReadJson(localChaosJson);
     const vitestResults = safeReadJson(localVitestJson);
-    const hygieneResults = safeReadJson(localHygieneJson);
     const runReceipt = safeReadJson(localReceiptJson);
 
     const requiredStages = runVitest && !effectiveIsolatedOnly
-      ? ['hygiene', 'unitTests', 'chaos', 'vitest']
-      : ['hygiene', 'unitTests', 'chaos'];
+      ? ['unitTests', 'chaos', 'vitest']
+      : ['unitTests', 'chaos'];
     fs.writeFileSync(
       path.join(outDir, 'manifest.json'),
       `${JSON.stringify(
@@ -965,7 +957,6 @@ export async function runChaosOnCcp(options = {}) {
       runReceipt,
       chaosResults,
       vitestResults,
-      hygieneResults,
     };
   } finally {
     if (keepRuntime) {

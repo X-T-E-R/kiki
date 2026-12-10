@@ -277,6 +277,19 @@ it('reclaims a stale JSON ensure.lock past the hard ceiling even if its PID is s
   expect(daemonSpawns()).toHaveLength(1);
 });
 
+it('reports an unreadable ensure.lock instead of treating it as an empty stale lock', async () => {
+  const homeDir = await home();
+  const lock = join(homeDir, 'server', 'ensure.lock');
+  await mkdir(lock, { recursive: true });
+  const controller = new AbortController();
+  mocks.sleep.mockImplementation(async () => { controller.abort(); });
+  await expect(ensureServer({ homeDir, signal: controller.signal })).rejects.toMatchObject({
+    code: expect.stringMatching(/^(?:EISDIR|EACCES|EPERM)$/),
+  });
+  expect(await readdir(lock)).toEqual([]);
+  expect(daemonSpawns()).toHaveLength(0);
+});
+
 it('protects a live child PID lease even with no instance record and allows cancellation without killing that peer', async () => {
   const homeDir = await home();
   await mkdir(join(homeDir, 'server'), { recursive: true });

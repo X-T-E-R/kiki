@@ -10,7 +10,7 @@ import { getTuiConfigPath, loadTuiConfig, TuiConfigParseError } from '#/tui/conf
 import { setMarkdownRenderLatex } from '#/tui/utils/markdown-options';
 import { DAEMON_STARTING_MESSAGE } from '#/tui/constant/kimi-tui';
 import { CHROME_GUTTER } from '#/tui/constant/rendering';
-import { DISABLE_TERMINAL_FOCUS_REPORTING } from '#/tui/constant/terminal';
+import { RESTORE_ALT_SCREEN } from '#/tui/constant/terminal';
 import { DaemonTUI } from '#/tui/daemon/daemon-tui';
 import { discoverDaemon, ensureDaemon, resolveDaemonHome, type DaemonConnection } from '#/tui/daemon/discovery';
 import { runWorkspaceTrustGate } from '#/tui/daemon/workspace-trust';
@@ -142,14 +142,13 @@ export async function runShell(opts: CLIOptions, version: string): Promise<void>
     } catch {
       /* ignore */
     }
-    restoreTerminalModes();
-    // DaemonTUI turns on focus reporting; restoreTerminalModes() does not
-    // turn it off, and a shell left with it on prints `^[[I` on every focus change.
+    const screen = tui.state.screenController;
     try {
-      process.stdout.write(DISABLE_TERMINAL_FOCUS_REPORTING);
+      if (screen.isStarted() && screen.getMode() === 'alt') process.stdout.write(RESTORE_ALT_SCREEN);
     } catch {
       /* ignore — the terminal may already be gone */
     }
+    restoreTerminalModes();
     restoreStty();
     return process.exit(exitCode);
   };

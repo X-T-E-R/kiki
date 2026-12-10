@@ -13,9 +13,11 @@
  *   WSL (image not on Linux cb) -> PowerShell fallback via wslpath
  *
  * Returns `null` when no supported media is available, the format isn't
- * supported, or every fallback fails.
+ * supported. On macOS a failed read reports the underlying error if no fallback succeeds.
  */
 
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { open, readFile, stat, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -57,8 +59,8 @@ export interface ClipboardVideo {
 export type ClipboardMedia = ClipboardImage | ClipboardVideo;
 
 export class ClipboardMediaError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = 'ClipboardMediaError';
   }
 }
@@ -93,6 +95,7 @@ ObjC.import('Foundation');
 const out = [];
 const pb = $.NSPasteboard.generalPasteboard;
 if (String(pb) !== '[id nil]') {
+  let urlError;
   try {
     const options = $.NSMutableDictionary.dictionary;
     options.setObjectForKey($.NSNumber.numberWithBool(true), $.NSPasteboardURLReadingFileURLsOnlyKey);
@@ -103,7 +106,7 @@ if (String(pb) !== '[id nil]') {
       const path = value ? ObjC.unwrap(value) : '';
       if (path) out.push(path);
     }
-  } catch (error) {}
+  } catch (error) { urlError = error; }
 
   if (out.length === 0) {
     try {
@@ -115,7 +118,9 @@ if (String(pb) !== '[id nil]') {
       } else if (files) {
         out.push(String(files));
       }
-    } catch (error) {}
+    } catch (error) {
+      if (urlError) throw urlError;
+    }
   }
 }
 out.join('\n');
@@ -196,38 +201,23 @@ function hasSupportedImageSignature(header: Uint8Array): boolean {
 }
 
 async function readImagePath(path: string): Promise<ClipboardImage | null> {
-  let fileStat: Awaited<ReturnType<typeof stat>>;
-  try {
-    fileStat = await stat(path);
-  } catch {
-    return null;
-  }
+  const fileStat = await stat(path);
   if (!fileStat.isFile() || fileStat.size === 0 || fileStat.size > MAX_IMAGE_BYTES) return null;
 
   const probeLen = Math.min(IMAGE_HEADER_PROBE_BYTES, fileStat.size);
   const header = Buffer.alloc(probeLen);
-  let bytesRead = 0;
+  const handle = await open(path, 'r');
+  let bytesRead: number;
   try {
-    const handle = await open(path, 'r');
-    try {
-      const result = await handle.read(header, 0, probeLen, 0);
-      bytesRead = result.bytesRead;
-    } finally {
-      await handle.close();
-    }
-  } catch {
-    return null;
+    ({ bytesRead } = await handle.read(header, 0, probeLen, 0));
+  } finally {
+    await handle.close();
   }
   if (bytesRead === 0 || !hasSupportedImageSignature(header.subarray(0, bytesRead))) {
     return null;
   }
 
-  let bytes: Buffer;
-  try {
-    bytes = await readFile(path);
-  } catch {
-    return null;
-  }
+  const bytes = await readFile(path);
   if (bytes.length === 0 || bytes.length > MAX_IMAGE_BYTES) return null;
 
   const meta = parseImageMeta(bytes);
@@ -238,12 +228,7 @@ async function readImagePath(path: string): Promise<ClipboardImage | null> {
 async function readVideoPath(path: string): Promise<ClipboardVideo | null> {
   const mimeType = videoMimeFromPath(path);
   if (mimeType === null) return null;
-  let fileStat: Awaited<ReturnType<typeof stat>>;
-  try {
-    fileStat = await stat(path);
-  } catch {
-    return null;
-  }
+  const fileStat = await stat(path);
   if (!fileStat.isFile()) return null;
   if (fileStat.size > MAX_VIDEO_BYTES) {
     throw new ClipboardMediaError(
@@ -265,11 +250,18 @@ async function readMediaPath(path: string): Promise<ClipboardMedia | null> {
   return readImagePath(path);
 }
 
-async function readMediaFromPaths(paths: readonly string[]): Promise<ClipboardMedia | null> {
+async function readMediaFromPaths(paths: readonly string[], probeFailure?: ClipboardMediaError): Promise<ClipboardMedia | null> {
+  let unreadable = false;
   for (const path of paths) {
-    const media = await readMediaPath(path);
-    if (media !== null) return media;
+    try {
+      const media = await readMediaPath(path);
+      if (media !== null) return media;
+    } catch (error) {
+      if (!(error instanceof Error && 'syscall' in error)) throw error;
+      unreadable = true;
+    }
   }
+  if (unreadable && probeFailure !== undefined) throw probeFailure;
   return null;
 }
 
@@ -395,11 +387,14 @@ async function readClipboardImageViaPowerShell(run: RunCommand | RunCommandAsync
   }
 }
 
-async function readClipboardFilePathsViaMacOs(run: RunCommand | RunCommandAsync): Promise<string[]> {
-  const result = await run('osascript', ['-l', 'JavaScript', '-e', MACOS_FILE_PATH_SCRIPT], {
-    timeoutMs: DEFAULT_LIST_TIMEOUT_MS,
-  });
-  if (!result.ok || result.stdout.length === 0) return [];
+async function readClipboardFilePathsViaMacOs(run?: RunCommand | RunCommandAsync): Promise<string[]> {
+  const args = ['-l', 'JavaScript', '-e', MACOS_FILE_PATH_SCRIPT];
+  if (run === undefined) {
+    const { stdout } = await promisify(execFile)('osascript', args, { timeout: DEFAULT_LIST_TIMEOUT_MS });
+    return parseClipboardPaths(stdout);
+  }
+  const result = await run('osascript', args, { timeoutMs: DEFAULT_LIST_TIMEOUT_MS });
+  if (!result.ok) throw new Error('osascript failed');
   return parseClipboardPaths(result.stdout.toString('utf-8'));
 }
 
@@ -427,21 +422,10 @@ async function readClipboardImageViaNative(
 ): Promise<ClipboardImage | null> {
   if (clip === null) return null;
 
-  let hasImage = false;
-  try {
-    hasImage = clip.hasImage();
-  } catch {
-    return null;
-  }
-  if (!hasImage) return null;
-
-  try {
-    const data = await clip.getImageBinary();
-    if (data.length === 0) return null;
-    return { kind: 'image', bytes: Uint8Array.from(data), mimeType: 'image/png' };
-  } catch {
-    return null;
-  }
+  if (!clip.hasImage()) return null;
+  const data = await clip.getImageBinary();
+  if (data.length === 0) return null;
+  return { kind: 'image', bytes: Uint8Array.from(data), mimeType: 'image/png' };
 }
 
 export async function readClipboardMedia(options?: {
@@ -453,7 +437,7 @@ export async function readClipboardMedia(options?: {
 }): Promise<ClipboardMedia | null> {
   const env = options?.env ?? process.env;
   const platform = options?.platform ?? process.platform;
-  const clip = options?.clipboard ?? clipboard;
+  const clip = options?.clipboard === undefined ? clipboard : options.clipboard;
   const run = options?.runCommand ?? runCommandAsync;
 
   // Termux on Android has no desktop clipboard; skip early rather than
@@ -478,29 +462,46 @@ export async function readClipboardMedia(options?: {
       const nativeFileMedia = await readClipboardFileMediaViaNativeText(clip);
       if (nativeFileMedia.media !== null) return nativeFileMedia.media;
       if (nativeFileMedia.lookedFileLike) return null;
-      image = await readClipboardImageViaNative(clip);
+      image = await readClipboardImageViaNative(clip).catch(() => null);
     }
-  } else {
+  } else if (platform === 'darwin') {
     // The osascript probe costs ~0.3 s per paste. Run it only when the
     // clipboard may hold file URLs: the native module lists no formats, or
     // lists a file-like one. Plain text and screenshots skip it.
     const formats = safeAvailableFormats(clip);
-    if (platform === 'darwin' && (formats.length === 0 || formats.some(isFileLikeNativeFormat))) {
-      const fileMedia = await readMediaFromPaths(await readClipboardFilePathsViaMacOs(run));
-      if (fileMedia !== null) return fileMedia;
+    const fileLike = formats.some(isFileLikeNativeFormat);
+    let probeFailure: ClipboardMediaError | undefined;
+    if (formats.length === 0 || fileLike) {
+      let paths: string[] = [];
+      try {
+        paths = await readClipboardFilePathsViaMacOs(options?.runCommand);
+      } catch (error) {
+        probeFailure = new ClipboardMediaError('Could not read file URLs from the macOS clipboard.', { cause: error });
+      }
+      const media = await readMediaFromPaths(paths);
+      if (media !== null) return media;
     }
 
+    try {
+      if (fileLike) {
+        // Finder may also offer a preview icon; only consume the actual file.
+        if (clip?.getText !== undefined) {
+          return await readMediaFromPaths(parseClipboardPaths(await clip.getText()), probeFailure);
+        }
+      } else if (clip !== null) {
+        image = await readClipboardImageViaNative(clip);
+        if (image !== null || probeFailure === undefined) return image;
+      }
+    } catch (error) {
+      if (error instanceof ClipboardMediaError) throw error;
+      throw probeFailure ?? new ClipboardMediaError('Could not read the macOS clipboard.', { cause: error });
+    }
+    if (probeFailure !== undefined) throw probeFailure;
+    return null;
+  } else {
     const nativeFileMedia = await readClipboardFileMediaViaNativeText(clip);
     if (nativeFileMedia.media !== null) return nativeFileMedia.media;
-
-    // Finder exposes file icons/thumbnails as image data. If the clipboard
-    // looks file-like but we could not read a real file path, do not consume
-    // that icon as an image attachment.
-    if (platform === 'darwin' && nativeFileMedia.lookedFileLike) {
-      return null;
-    }
-
-    image = await readClipboardImageViaNative(clip);
+    image = await readClipboardImageViaNative(clip).catch(() => null);
   }
 
   if (image === null) return null;

@@ -1,6 +1,6 @@
 # Kiki 桌面版
 
-Windows 版带签名应用内更新器，macOS 和 Linux 版没有：更新它们需要自己下载新版构建。本页说明两种更新方式、更新期间数据会怎样，以及如何回滚。安装步骤见[安装](./installation.md#安装桌面版)。
+Windows 版支持应用内更新，macOS 和 Linux 版没有：更新它们需要自己下载新版构建。本页说明两种更新方式、更新期间数据会怎样，以及如何回滚。安装步骤见[安装](./installation.md#安装桌面版)。
 
 | 平台 | 安装包 | 更新方式 |
 | --- | --- | --- |
@@ -17,16 +17,11 @@ Windows 安装包没有 Authenticode 签名（Windows 的官方代码签名机�
 
 ## 系统要求与发布通道
 
-Windows 版为当前 Windows 账户安装，无需管理员权限。若系统缺少所需运行时，安装程序会下载 Microsoft Edge WebView2 引导程序（桌面界面渲染所用的微软网页组件）。
+Windows 版安装在当前用户账户下，无需管理员权限。桌面界面使用应用内置的 Electron，无需另装 WebView2。
 
 macOS 需要 **13.5 或更高版本**，这是应用内置运行时的下限。Intel 与 Apple Silicon 分开下载，不是同一个通用应用。Linux 桌面版为 x64（deb 或 AppImage），CLI/TUI 另外提供 arm64。Kiki 并不要求桌面环境，CLI/TUI 在没有显示器的机器上也能使用。
 
-| 通道 | 提供什么 | 更新 feed |
-| --- | --- | --- |
-| Stable | 当前的稳定版构建 | `https://x-t-e-r.github.io/kiki/updater/stable/latest.json` |
-| Beta | 已经过测试、但尚未转正的较新构建 | `https://x-t-e-r.github.io/kiki/updater/beta/latest.json` |
-
-每个 feed 都是更新器读取的 JSON 文件，你不需要手动打开。Stable feed 指向已发布的最高 stable 版本，在首个 stable 发布前内容为空。只有 beta 构建的阶段，beta feed 才有内容；两者都存在之后，beta feed 按 SemVer（语义化版本号的比较规则，即比较主版本、次版本与修订号）指向其中更高的那个，所以选了 Beta 也可能拿到的就是当前稳定版。
+Windows 官方版通过 GitHub Releases 检查更新。**Stable** 通道读取 `latest.yml`，只提供稳定版；**Beta** 通道读取 `beta.yml`，也允许预发布版。
 
 ## 安装与校验
 
@@ -44,7 +39,7 @@ macOS 需要 **13.5 或更高版本**，这是应用内置运行时的下限。I
 4. 确认两串十六进制字符完全相同。
 5. 运行安装程序，然后从 Windows 开始菜单启动 Kiki。
 
-`.sig` asset 是 Tauri 更新签名（Tauri 是桌面版使用的应用框架），供应用内更新器校验。手动安装时不需要它——上面的 `.sha256` 就是手动校验用的文件。
+Pages 上的 `latest.json` 和 Release 中的 `.sig` 供旧版 Tauri 更新器使用。当前 Electron 更新器不读取这两种文件，手动安装也不需要它们。
 
 ## 更新
 

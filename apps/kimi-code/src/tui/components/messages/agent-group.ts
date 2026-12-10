@@ -20,7 +20,7 @@ import { Container, Spacer, Text } from '@kiki/pi-tui';
 
 import { STATUS_BULLET } from '#/tui/constant/symbols';
 import { currentTheme } from '#/tui/theme';
-import { formatTokenCount } from '#/utils/usage/usage-format';
+import { formatElapsed, formatTokens } from './tool-row-format';
 
 import type { ToolCallComponent, ToolCallSubagentSnapshot } from './tool-call';
 
@@ -365,15 +365,4 @@ function maxElapsedSeconds(snapshots: readonly ToolCallSubagentSnapshot[]): numb
     max = max === undefined ? elapsed : Math.max(max, elapsed);
   }
   return max;
-}
-
-function formatElapsed(seconds: number): string {
-  if (seconds < 60) return `${String(seconds)}s`;
-  const minutes = Math.floor(seconds / 60);
-  const remainder = seconds % 60;
-  return `${String(minutes)}m ${String(remainder)}s`;
-}
-
-function formatTokens(n: number): string {
-  return `${formatTokenCount(n)} tok`;
 }

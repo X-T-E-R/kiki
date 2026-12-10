@@ -12,14 +12,14 @@ A terminal with true-color and font ligatures renders the interface more crisply
 
 ## Install the desktop app
 
-The desktop app bundles the Kiki server and CLI/TUI. On Windows and with the Linux deb, installation makes `kiki` available in a new terminal; an AppImage or dmg does not modify your shell's `PATH` (the list of directories searched for executables).
+The Windows installer provides both the desktop app and the `kiki` command. The macOS and Linux desktop bundles do not install the `kiki` command.
 
 | Platform | Desktop bundle | CLI on `PATH` after installation |
 | --- | --- | --- |
 | Windows x64 | `Kiki_*_x64-setup.exe` | Yes, in a new terminal |
-| Linux x64 | `Kiki_*_amd64.deb` / `Kiki_*_amd64.AppImage` | deb: yes unless `/usr/local/bin/kiki` already belongs to another tool; AppImage: no |
-| macOS Apple Silicon | `Kiki_*_aarch64.dmg` | No, link the bundled CLI manually |
-| macOS Intel | `Kiki_*_x64.dmg` | No, link the bundled CLI manually |
+| Linux x64 | `Kiki_*_amd64.deb` / `Kiki_*_amd64.AppImage` | No; the deb registers `kiki-desktop` to launch the app |
+| macOS Apple Silicon | `Kiki_*_aarch64.dmg` | No |
+| macOS Intel | `Kiki_*_x64.dmg` | No |
 
 macOS needs **13.5 or later**; that floor comes from the bundled runtime, so it applies however you install. Intel and Apple Silicon are separate downloads — pick the one matching your Mac. Linux desktop bundles are x64 only (deb or AppImage); the Linux CLI/TUI additionally builds for arm64.
 
@@ -31,12 +31,7 @@ On Windows, Kiki's Bash tools need [Git for Windows](https://gitforwindows.org/)
 
 Official `0.7+` macOS dmg releases are **signed with an Apple Developer ID certificate and notarized**, so they launch directly after dragging Kiki to Applications. For `0.6.2` or unsigned local builds, verify the hash, Control-click the app in Applications, choose **Open** on first launch, and confirm **Open**; if macOS still blocks it, remove the quarantine flag from that copy with `xattr -dr com.apple.quarantine /Applications/Kiki.app`.
 
-The dmg puts no `kiki` command on your `PATH`. To use the bundled CLI from a terminal, first check that `/usr/local/bin/kiki` does not already exist, then run:
-
-```sh
-sudo mkdir -p /usr/local/bin
-sudo ln -s /Applications/Kiki.app/Contents/MacOS/kiki-server /usr/local/bin/kiki
-```
+To run `kiki` in a terminal on macOS or Linux, follow [Install the CLI](#install-the-cli) below to install the standalone executable.
 
 For the Windows SmartScreen prompt and updater details, see [Kiki desktop](./desktop-app.md).
 
@@ -76,7 +71,7 @@ You can also download and verify the standalone executable manually from any `ki
 
 Download the file together with its `<filename>.sha256` companion, compare the two hashes, rename the executable to `kiki`, run `chmod +x kiki`, and put it somewhere on your `PATH`. A standalone executable needs no Node.js. Once the desktop app is installed, `kiki desktop` opens it; without an installation it prints a download link.
 
-With Node.js 24.22.1 or later, or Node.js 26.12.1 or later, you can install from npm instead:
+To install from npm, use Node.js 24.x starting at 24.22.1, or Node.js 26.12.1 or later:
 
 ```sh
 npm install -g kiki-agent       # CLI/TUI and the matching desktop build

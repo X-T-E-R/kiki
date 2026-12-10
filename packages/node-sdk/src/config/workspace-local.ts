@@ -96,17 +96,7 @@ export async function appendWorkspaceAdditionalDir(
 }
 
 export function normalizeAdditionalDirs(additionalDirs: readonly string[]): string[] {
-  const seen = new Set<string>();
-  const normalizedDirs: string[] = [];
-
-  for (const additionalDir of additionalDirs) {
-    const normalized = normalize(additionalDir);
-    if (seen.has(normalized)) continue;
-    seen.add(normalized);
-    normalizedDirs.push(normalized);
-  }
-
-  return normalizedDirs;
+  return [...new Set(additionalDirs.map((dir) => normalize(dir)))];
 }
 
 function getWorkspaceLocalConfigPath(projectRoot: string): string {

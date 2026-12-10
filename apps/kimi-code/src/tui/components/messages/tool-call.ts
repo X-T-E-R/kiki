@@ -37,7 +37,7 @@ import { IncrementalLiveOutputComponent } from '#/tui/utils/incremental-lines';
 import { decodeMcpToolName } from '#/tui/utils/mcp-tool-name';
 import { isRenderCacheEnabled } from '#/tui/utils/render-cache';
 import { parseToolSideChannelNote } from '#/tui/utils/tool-note';
-import { formatTokenCount } from '#/utils/usage/usage-format';
+import { formatBytes, formatElapsed, formatTokens } from './tool-row-format';
 import { PlanBoxComponent } from './plan-box';
 import { BlankLine } from './blank-line';
 import { ellipsizePathMiddle } from './path-ellipsis';
@@ -163,7 +163,7 @@ function str(v: unknown): string {
 
 function formatSubagentContextTokens(contextTokens: number | undefined): string | undefined {
   if (contextTokens === undefined || contextTokens <= 0) return undefined;
-  return `${formatTokenCount(contextTokens)} tok`;
+  return formatTokens(contextTokens);
 }
 
 function usageInputTotal(usage: TokenUsage): number {
@@ -178,20 +178,7 @@ function usageTotal(usage: TokenUsage | undefined): number {
 function formatSubagentTokens(usage: TokenUsage | undefined): string | undefined {
   const total = usageTotal(usage);
   if (total <= 0) return undefined;
-  return `${formatTokenCount(total)} tok`;
-}
-
-function formatByteSize(bytes: number): string {
-  if (bytes < 1024) return `${String(bytes)} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-}
-
-function formatElapsed(seconds: number): string {
-  if (seconds < 60) return `${String(seconds)}s`;
-  const minutes = Math.floor(seconds / 60);
-  const remainder = seconds % 60;
-  return `${String(minutes)}m ${String(remainder)}s`;
+  return formatTokens(total);
 }
 
 function extractApprovedPlan(output: string): string {
@@ -2437,7 +2424,7 @@ export class ToolCallComponent extends Container implements MouseRoutable {
       const elapsedSeconds =
         startedAtMs === undefined ? 0 : Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000));
       const target = filePath.length > 0 ? ` for ${filePath}` : '';
-      const progress = `Preparing changes${target}... ${formatByteSize(bytes)} · ${formatElapsed(
+      const progress = `Preparing changes${target}... ${formatBytes(bytes)} · ${formatElapsed(
         elapsedSeconds,
       )} elapsed`;
       this.addChild(new Text(currentTheme.dim(progress), 2, 0));
@@ -2679,10 +2666,6 @@ function computeLatestActivity(
     if (tail !== undefined) return tail.trim();
   }
   return undefined;
-}
-
-function formatTokens(n: number): string {
-  return `${formatTokenCount(n)} tok`;
 }
 
 function formatActivityLine(

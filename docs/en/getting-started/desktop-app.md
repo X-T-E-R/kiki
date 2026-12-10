@@ -1,6 +1,6 @@
 # Kiki desktop
 
-The Windows build has a signed in-app updater. macOS and Linux builds do not — updating them means downloading the newer bundle yourself. This page covers both, plus what happens to your data during an update and how to roll back. Installation steps are in [Installation](./installation.md#install-the-desktop-app).
+The Windows build supports in-app updates. macOS and Linux builds do not — updating them means downloading the newer bundle yourself. This page covers both, plus what happens to your data during an update and how to roll back. Installation steps are in [Installation](./installation.md#install-the-desktop-app).
 
 | Platform | Bundle | How you update it |
 | --- | --- | --- |
@@ -17,16 +17,11 @@ The Windows installer carries no Authenticode signature (Windows' official code 
 
 ## Requirements and release channels
 
-The Windows build installs for the current Windows account without administrator access. If the machine lacks the required runtime, the installer downloads the Microsoft Edge WebView2 bootstrapper (the Microsoft web component the desktop UI renders in).
+The Windows installer runs under your account without administrator access. The app uses its bundled Electron runtime and does not require WebView2.
 
 macOS needs **13.5 or later**, which is the floor of the runtime bundled inside the app. Intel and Apple Silicon are separate downloads, not one universal app. Linux desktop builds are x64 (deb or AppImage); the CLI/TUI also builds for arm64. Nothing in Kiki requires a desktop — the CLI/TUI runs on a machine with no display.
 
-| Channel | What it offers | Update feed |
-| --- | --- | --- |
-| Stable | The current stable build | `https://x-t-e-r.github.io/kiki/updater/stable/latest.json` |
-| Beta | Newer builds that have been tested but are not stable yet | `https://x-t-e-r.github.io/kiki/updater/beta/latest.json` |
-
-Each feed is a JSON file the updater reads; you never need to open it. The stable feed names the highest published stable version, and it stays empty until the first stable release. While only beta builds exist, the beta feed is the one that has content. Once both exist, the beta feed names whichever of the two is higher by SemVer (Semantic Versioning — the rule that compares major, minor, and patch numbers), so selecting Beta can also hand you the current stable build.
+Official Windows builds check GitHub Releases for updates. **Stable** reads `latest.yml` for stable releases; **Beta** reads `beta.yml` and also allows prereleases.
 
 ## Install and verify
 
@@ -44,7 +39,7 @@ Download from a versioned Release, not from a "latest download" link, so the ins
 4. Check that the two hexadecimal strings match.
 5. Run the installer, then start Kiki from the Windows Start menu.
 
-The `.sig` asset holds the Tauri updater signature (Tauri is the app framework behind the desktop app) that the in-app updater checks. You do not need it for a manual install — the `.sha256` file above is the manual check.
+The `latest.json` feeds on GitHub Pages and the `.sig` release assets are for older Tauri updaters. Neither the current Electron updater nor a manual install needs them.
 
 ## Update
 

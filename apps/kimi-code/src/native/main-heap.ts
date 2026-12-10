@@ -1,10 +1,12 @@
 import { spawn } from 'node:child_process';
 import { totalmem } from 'node:os';
+import { performance } from 'node:perf_hooks';
 import { isSea } from 'node:sea';
 import { getHeapStatistics } from 'node:v8';
 import { computeMainHeapMb } from '@kiki/node-sdk/worker-heap-policy';
 
 let initialized = false;
+export let invocationStartedAtMs = performance.timeOrigin;
 const heapFlag = /--max[-_]old[-_]space[-_]size(?:[-_]percentage)?(?:=|\s|$)/;
 
 export function mainHeapMb(memoryBytes = totalmem(), isElectron = process.versions['electron'] !== undefined): number {
@@ -62,7 +64,9 @@ export function mainHeapEnvironment(env: NodeJS.ProcessEnv, mb = mainHeapMb()): 
 export function initializeMainHeap(): boolean {
   if (initialized) return false;
   initialized = true;
-  const reexecuted = process.env['KIKI_HEAP_REEXEC'] === '1';
+  const parentStart = Number(process.env['KIKI_HEAP_REEXEC']);
+  const reexecuted = Number.isFinite(parentStart) && parentStart > 0;
+  if (reexecuted && parentStart > 1) invocationStartedAtMs = Math.min(parentStart, invocationStartedAtMs);
   delete process.env['KIKI_HEAP_REEXEC'];
   const legacy = legacyHeapOptions(process.argv);
   const explicit = heapFlag.test(`${process.execArgv.join(' ')} ${process.env['NODE_OPTIONS'] ?? ''}`);
@@ -73,7 +77,7 @@ export function initializeMainHeap(): boolean {
   const env = legacy.options.length > 0
     ? { ...process.env, NODE_OPTIONS: `${process.env['NODE_OPTIONS'] ?? ''} ${legacy.options.join(' ')}` }
     : mainHeapEnvironment(process.env, target);
-  env['KIKI_HEAP_REEXEC'] = '1';
+  env['KIKI_HEAP_REEXEC'] = String(invocationStartedAtMs);
   const args = isSea() ? legacy.argv.slice(2) : [...process.execArgv, ...legacy.argv.slice(1)];
   const child = spawn(process.execPath, args, {
     env,

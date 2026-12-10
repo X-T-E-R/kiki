@@ -6,7 +6,7 @@ import { QueueBannerComponent } from '#/tui/components/chrome/queue-banner';
 import { buildFocusedPendingProjection } from '#/tui/daemon/pending-queue';
 
 function stripAnsi(text: string): string {
-  return text.replaceAll(/\x1B\[[0-9;]*m/g, '');
+  return text.replaceAll(/\u001B\[[0-9;]*m/g, '');
 }
 
 describe('buildFocusedPendingProjection & QueueBannerComponent', () => {
@@ -15,19 +15,21 @@ describe('buildFocusedPendingProjection & QueueBannerComponent', () => {
       ...createViewState('session-1'),
       tasks: [
         {
-          taskId: 'sub-1',
+          id: 'sub-1',
+          session_id: 'session-1',
           kind: 'subagent' as const,
           description: 'Worker',
           status: 'running' as const,
-          createdAt: '2026-01-01T00:00:00.000Z',
+          created_at: '2026-01-01T00:00:00.000Z',
         },
         {
-          taskId: 'svc-1',
+          id: 'svc-1',
+          session_id: 'session-1',
           kind: 'bash' as const,
           lifetime: 'service' as const,
           description: 'Dev server',
           status: 'running' as const,
-          createdAt: '2026-01-01T00:00:00.000Z',
+          created_at: '2026-01-01T00:00:00.000Z',
         },
       ],
       queuedPromptIds: ['p-wait-sub', 'p-wait-task', 'p-ready', 'p-ext', 'p-int'],
@@ -74,19 +76,22 @@ describe('buildFocusedPendingProjection & QueueBannerComponent', () => {
       ...createViewState('session-1'),
       tasks: [
         {
-          taskId: 'svc-1',
+          id: 'svc-1',
+          session_id: 'session-1',
           kind: 'bash' as const,
           lifetime: 'service' as const,
           description: 'Dev server',
           status: 'running' as const,
-          createdAt: '2026-01-01T00:00:00.000Z',
+          created_at: '2026-01-01T00:00:00.000Z',
         },
         {
-          taskId: 'q-1',
-          kind: 'question' as const,
+          id: 'q-1',
+          session_id: 'session-1',
+          kind: 'tool' as const,
+          task_kind: 'question' as const,
           description: 'Ask user',
           status: 'running' as const,
-          createdAt: '2026-01-01T00:00:00.000Z',
+          created_at: '2026-01-01T00:00:00.000Z',
         },
       ],
       queuedPromptIds: ['p-tasks', 'p-ext'],

@@ -33,13 +33,16 @@ const VITEST_PROJECTS = new Map([
   ['packages/agent-core-v2', 'agent-core-v2'],
   ['packages/agent-profiles', 'agent-profiles'],
   ['packages/codex-client', '@kiki/codex-client'],
+  ['packages/cordis-runtime', 'cordis-runtime'],
   ['packages/kaos', 'kaos'],
   ['packages/kap-server', 'kap-server'],
   ['packages/klient', 'klient'],
+  ['packages/lexical', 'lexical'],
   ['packages/node-sdk', 'kimi-sdk'],
   ['packages/oauth', 'kimi-oauth'],
   ['packages/protocol', 'protocol'],
   ['packages/session-core', 'session-core'],
+  ['packages/shell-quoting', 'shell-quoting'],
   ['packages/transcript', 'transcript'],
   ['packages/transcript-live', 'transcript-live'],
   ['packages/tree-sitter-bash', 'tree-sitter-bash'],
@@ -253,6 +256,16 @@ function focusedCommands(changes, selected, affected) {
     commands.push(command('affected root Vitest relation', vitestArgs));
   }
   const nativeTests = related.filter(path => /(?:^|\/)[^/]+\.test\.[cm]js$/.test(path));
+  // These apps have local Vitest configs outside the root projects list.
+  for (const dir of ['apps/kiki-desktop', 'apps/kiki-gui/mobile']) {
+    const paths = related.filter(path => path.startsWith(dir + '/') && !nativeTests.includes(path));
+    if (paths.length > 0) {
+      commands.push(command(`${dir} Vitest relation`, [
+        '-C', dir, 'exec', 'vitest', 'related', '--run', '--maxWorkers=2', '--passWithNoTests=false',
+        ...paths.map(path => path.slice(dir.length + 1)),
+      ]));
+    }
+  }
   if (nativeTests.length > 0) {
     commands.push(command('selected node:test files', ['exec', 'node', '--test', '--test-concurrency=2', ...nativeTests]));
   }

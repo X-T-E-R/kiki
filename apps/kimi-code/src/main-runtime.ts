@@ -21,7 +21,8 @@ import { startupTrace } from './utils/startup-trace';
 import type { CLIOptions } from './cli/options';
 import type { MainCommandOutcome } from './main';
 import { OptionConflictError, PromptInputError, validateOptions } from './cli/options';
-import { runPrompt } from './cli/run-prompt';
+import { runPrompt, waitForPrintOperation, withPrintTimeout } from './cli/run-prompt';
+import { invocationStartedAtMs } from './native/main-heap';
 import { runShell } from './cli/run-shell';
 import { formatStartupError } from './cli/startup-error';
 import { runPluginNodeEntry } from './cli/sub/plugin-run-node';
@@ -52,16 +53,21 @@ import { runNativeAssetSmokeIfRequested } from './native/smoke';
 export async function handleMainCommand(
   opts: CLIOptions,
   version: string,
+  startedAtMs = Date.now(),
 ): Promise<MainCommandOutcome> {
   let validated: ReturnType<typeof validateOptions>;
   startupTrace('main:enter');
   try {
     validated = validateOptions(opts);
-    await assertMailboxStartupReady(resolveKikiHome());
     if (validated.uiMode === 'print') {
-      await runPrompt(validated.options, version);
+      const { options } = validated;
+      await withPrintTimeout(options, async (signal) => {
+        await waitForPrintOperation(assertMailboxStartupReady(resolveKikiHome()), signal);
+        await runPrompt(options, version, undefined, signal);
+      }, startedAtMs);
       return { headlessCompleted: true };
     }
+    await assertMailboxStartupReady(resolveKikiHome());
   } catch (error) {
     if (error instanceof OptionConflictError || error instanceof PromptInputError) {
       process.stderr.write(`error${error instanceof PromptInputError && error.code ? ` [${error.code}]` : ''}: ${error.message}\n`);
@@ -76,9 +82,8 @@ export async function handleMainCommand(
 }
 
 export function main(): void {
-  const indexerArg = process.argv.findIndex((arg, index) => index > 0 && arg === '__search-indexer');
-  if (indexerArg > 0) {
-    const path = process.argv[indexerArg + 1];
+  if (process.argv[2] === '__search-indexer') {
+    const path = process.argv[3];
     void runSqliteIndexerCommand(path ?? '').then(
       () => process.exit(0),
       (error: unknown) => { process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`); process.exit(1); },
@@ -196,7 +201,7 @@ function bootstrap(): void {
   const program = createProgram(
     version,
     (opts) => {
-      void handleMainCommand(opts, version)
+      void handleMainCommand(opts, version, invocationStartedAtMs)
         .then(async (outcome) => {
           if (outcome.headlessCompleted) {
             await finalizeHeadlessRun(

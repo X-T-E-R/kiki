@@ -12,7 +12,9 @@ import { runPrompt } from '#/cli/run-prompt';
 import { runShell } from '#/cli/run-shell';
 import { formatStartupError } from '#/cli/startup-error';
 import { registerStorageCommand } from '#/cli/sub/storage';
-import { handleMainCommand, main } from '#/main';
+import { main } from '#/main';
+import { getSourceOwnedAdapterRoot } from '#/native/native-assets';
+import { handleMainCommand } from '#/main-runtime';
 
 const mocks = vi.hoisted(() => {
   const parse = vi.fn();
@@ -81,7 +83,7 @@ vi.mock('../../src/cli/commands', () => ({
 }));
 
 vi.mock('../../src/native/product-docs', () => ({ installKikiDocs: mocks.installKikiDocs }));
-vi.mock('../../src/native/main-heap', () => ({ initializeMainHeap: () => false }));
+vi.mock('../../src/native/main-heap', () => ({ initializeMainHeap: () => false, invocationStartedAtMs: performance.timeOrigin }));
 vi.mock('../../src/native/smoke', () => ({ runNativeAssetSmokeIfRequested: mocks.nativeAssetSmoke }));
 
 vi.mock('../../src/cli/version', async () => {
@@ -106,7 +108,8 @@ vi.mock('../../src/cli/run-shell', () => ({
   runShell: mocks.runShell,
 }));
 
-vi.mock('../../src/cli/run-prompt', () => ({
+vi.mock(import('../../src/cli/run-prompt'), async (importOriginal) => ({
+  ...await importOriginal(),
   runPrompt: mocks.runPrompt,
 }));
 
@@ -263,13 +266,14 @@ describe('main entry command handling', () => {
     expect(process.env['KIKI_SQLITE_INDEXER_SEA']).toBeUndefined();
   });
 
-  it('drops an inherited source-owned adapter root when this process has no bundle of its own', async () => {
+  it('uses only this installation’s source-owned adapter root, including when it has none', async () => {
+    const ownRoot = getSourceOwnedAdapterRoot();
     vi.stubEnv('KIKI_SOURCE_OWNED_ADAPTER_ROOT', 'C:\\inherited\\external-harness');
 
     await main();
     await waitForProgramArgs();
 
-    expect(process.env['KIKI_SOURCE_OWNED_ADAPTER_ROOT']).toBeUndefined();
+    expect(process.env['KIKI_SOURCE_OWNED_ADAPTER_ROOT']).toBe(ownRoot ?? undefined);
   });
 
   it('does not force-exit from the reusable handler in print mode', async () => {
@@ -284,6 +288,13 @@ describe('main entry command handling', () => {
     // or any embedding host. The handler only reports what ran.
     expect(mocks.finalizeHeadlessRun).not.toHaveBeenCalled();
     expect(outcome).toEqual({ headlessCompleted: true });
+  });
+
+  it('rejects before starting a prompt when bootstrap has spent the CLI timeout', async () => {
+    const opts: CLIOptions = { ...defaultOpts(), prompt: 'example', timeout: '1' };
+    mocks.validateOptions.mockReturnValue({ options: opts, uiMode: 'print' });
+    await expect(handleMainCommand(opts, 'test', Date.now() - 1_001)).rejects.toThrow('Print run timed out');
+    expect(mocks.runPrompt).not.toHaveBeenCalled();
   });
 
   it('reports no headless completion for interactive (shell) mode', async () => {
@@ -309,7 +320,7 @@ describe('main entry command handling', () => {
     try {
       expect(await runHandleMainCommand(opts)).toBe(2);
       expect(stderr).toHaveBeenCalledWith(expect.stringContaining('[ENOENT]'));
-      expect(mocks.runPrompt).toHaveBeenCalledExactlyOnceWith(opts, '0.0.1-alpha.2');
+      expect(mocks.runPrompt).toHaveBeenCalledExactlyOnceWith(opts, '0.0.1-alpha.2', undefined, expect.any(AbortSignal));
     } finally {
       stderr.mockRestore();
       await rm(dir, { recursive: true, force: true });

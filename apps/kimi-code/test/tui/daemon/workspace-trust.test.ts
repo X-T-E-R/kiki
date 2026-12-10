@@ -47,7 +47,7 @@ describe('daemon workspace trust', () => {
     const screen = terminal.getScrollBuffer().join('\n');
     expect(screen).toContain('Existing shell output');
     expect(screen).not.toContain('Trust this folder');
-    expect(writes.mock.calls.some(([data]) => data.includes('\x1b[3J'))).toBe(false);
+    expect(writes.mock.calls.some(([data]) => data.includes('\x1B[3J'))).toBe(false);
     session.stop();
   });
 
@@ -61,7 +61,7 @@ describe('daemon workspace trust', () => {
       await terminal.flush();
       expect(terminal.getScrollBuffer().join('\n')).toContain('Trust this folder?');
     });
-    terminal.sendInput('\x1b');
+    terminal.sendInput('\x1B');
     await expect(choice).resolves.toBe(false);
     await terminal.flush();
     expect(terminal.getScrollBuffer().join('\n')).toContain('Shell before Kiki');
@@ -81,6 +81,16 @@ describe('daemon workspace trust', () => {
     await expect(isWorkspaceTrusted(homeDir, 'C:\\Repo\\Project')).resolves.toBe(false);
     await trustWorkspace(homeDir, 'C:\\Repo\\Project');
     await expect(isWorkspaceTrusted(homeDir, 'c:/repo/project/')).resolves.toBe(true);
+
+    const key = workspaceTrustKey('c:/repo/project');
+    await writeFile(join(homeDir, 'workspace-trust', key), JSON.stringify({
+      root: 'C:\\Repo\\Project', trustedAt: Date.now(),
+    }));
+    await expect(isWorkspaceTrusted(homeDir, 'c:/repo/project/')).resolves.toBe(true);
+    await writeFile(join(homeDir, 'workspace-trust', key), JSON.stringify({
+      root: 'c:/other/project', trustedAt: Date.now(),
+    }));
+    await expect(isWorkspaceTrusted(homeDir, 'c:/repo/project/')).resolves.toBe(false);
   });
 
   it('computes the project-only gated MCP list for the trust prompt', async () => {

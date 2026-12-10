@@ -18,12 +18,16 @@ export async function waitForPrintOperation<T>(operation: Promise<T>, signal: Ab
   }
 }
 
-export async function withPrintTimeout<T>(opts: CLIOptions, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+export async function withPrintTimeout<T>(
+  opts: CLIOptions,
+  run: (signal: AbortSignal) => Promise<T>,
+  startedAtMs = Date.now(),
+): Promise<T> {
   const timeoutMs = resolvePrintTimeoutMs(opts.timeout);
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   if (timeoutMs !== undefined) {
-    const deadline = Date.now() + timeoutMs;
+    const deadline = startedAtMs + timeoutMs;
     const arm = (): void => {
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
@@ -35,6 +39,7 @@ export async function withPrintTimeout<T>(opts: CLIOptions, run: (signal: AbortS
     arm();
   }
   try {
+    controller.signal.throwIfAborted();
     return await run(controller.signal);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
@@ -107,12 +112,13 @@ export async function runPrompt(
   opts: CLIOptions,
   version: string,
   io: PromptRunIO = {},
+  signal?: AbortSignal,
 ): Promise<void> {
-  await withPrintTimeout(opts, async (signal) => {
-    const resolved = await waitForPrintOperation(resolvePromptInput(opts), signal);
-    const { runV2Print } = await waitForPrintOperation(import('./v2/run-v2-print'), signal);
-    await runV2Print(resolved, version, io, signal);
-  });
+  if (signal === undefined) return withPrintTimeout(opts, (deadline) => runPrompt(opts, version, io, deadline));
+  signal.throwIfAborted();
+  const resolved = await waitForPrintOperation(resolvePromptInput(opts), signal);
+  const { runV2Print } = await waitForPrintOperation(import('./v2/run-v2-print'), signal);
+  await runV2Print(resolved, version, io, signal);
 }
 
 export function requireConfiguredModel(...models: readonly (string | undefined)[]): string {

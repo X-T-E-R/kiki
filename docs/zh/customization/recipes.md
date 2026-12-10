@@ -19,9 +19,9 @@ Recipe 将可复用的提示词、模型设置和可选脚本 Hook 打包在一�
 
 在使用包的模型或 profile 上选择选项；agent 文件中的 `model_profiles[].recipe_options` 还可以在所选模型匹配该条目时覆盖对应层的选项。省略的选择采用包的默认值；两个模型或两个角色可以使用同一个安装包，同时保留不同选择。更新删掉某个已选 id 时，会忽略它并报告诊断；再次保存前应核对绑定的选项。
 
-要查看某个选择而不保存，用 `klient.global.recipes.get(id, values)`，或 `GET /api/recipes/{id}?recipe_options=<URL 编码的 JSON 布尔映射>`。响应中的 `resolved.option_values` 是生效选项，`resolved.branches` 是展开后的提示词正文。
+要查看选项效果而不保存，先用 `GET /api/recipes` 找到已安装包的 `installation_id`。将该 id 代入 `GET /api/recipes/{id}?recipe_options=<URL 编码的 JSON 布尔映射>`；响应的 `data.resolved.option_values` 是生效选项，`data.resolved.branches` 是展开后的提示词正文。
 
-例如，使用已连接的 [Klient](../server/sdk.md)，将预览过的包应用到一个模型：
+在 Kiki 源码仓库内开发时，如果已有连接到服务的 [Klient](../server/sdk.md)，可以用下面的代码应用配方。`@kiki/klient` 是私有工作区包；普通安装用户请使用上面的模型编辑器或 REST API。
 
 ```ts
 const recipes = klient.global.recipes;
@@ -47,7 +47,7 @@ await klient.global.kosong.updateModel(model.id, {
 
 如果保存因为包已在别处先保存而被拒绝，编辑器会保留你的修改，并提供**载入较新的版本**。你改过的文件保留你的内容，未改动的文件采用较新的副本，下次保存使用较新的修订。
 
-[Recipe API](../server/rest-api.md#recipe-与市场) 提供 `global.recipes.list()` 和 `GET /api/recipes`。每项包含安装 id、显示名称、版本、已接受修订、来源 locator、更新模式和健康状态。`copied_from` 记录 fork 的来源；市场条目通过来源 URL 关联包。
+[Recipe API](../server/rest-api.md#recipe-与市场) 通过 `GET /api/recipes` 列出已安装包。每项包含安装 id、显示名称、版本、已接受修订、来源 locator、更新模式和健康状态。`copied_from` 记录 fork 的来源；市场条目通过来源 URL 关联包。
 
 目录中的可选字段可用于模型选择器和管理列表：
 
@@ -58,7 +58,7 @@ await klient.global.kosong.updateModel(model.id, {
 | `update_available` | 成功检查后发现了其他修订 |
 | `last_error` | 需要处理的更新或修订读取错误 |
 
-`GET /api/models` 和 `klient.global.kosong.listModels()` 还返回每个模型的 `recipe` 与显式 `recipe_options`。`recipe` 引用可能带 `installation:` 前缀；与目录的 `installation_id` 关联时先去掉前缀。展示所选选项摘要时，将模型选择与各选项默认值合并。未绑定或设置为 `off` 的模型会省略这两个字段。
+`GET /api/models` 还返回每个模型的 `recipe` 与显式 `recipe_options`。`recipe` 引用可能带 `installation:` 前缀；与目录的 `installation_id` 关联时先去掉前缀。展示所选选项摘要时，将模型选择与各选项默认值合并。未绑定或设置为 `off` 的模型会省略这两个字段。
 
 目录读取采用已接受的本地快照，不获取包来源。修订无法读取或校验时，条目仍然可见，带 `health: "unavailable"` 和诊断。修复安装或移除该包即可；其他包仍可使用。
 

@@ -1,6 +1,5 @@
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { build } from 'tsdown';
@@ -89,29 +88,17 @@ describe('SEA native package imports', () => {
         },
       });
       const bundle = join(dir, 'out/main.cjs');
+      const promptValue = spawnSync(process.execPath, [bundle, '-p', '__search-indexer', '--help'], { encoding: 'utf8', timeout: 10_000 });
+      expect(promptValue.status).toBe(0);
+      expect(promptValue.stdout).toBe('application-loaded\n');
       const indexed = spawnSync(process.execPath, ['--max-old-space-size=384', bundle, '__search-indexer', 'example.sqlite'], { encoding: 'utf8', timeout: 10_000 });
       expect(indexed.status).toBe(0);
       expect(indexed.stderr).toBe('');
       expect(JSON.parse(indexed.stdout)).toEqual({ indexer: 'example.sqlite' });
-      const exit = vi.fn();
-      const stderr = vi.fn();
-      const stdout = vi.fn();
-      runInNewContext(readFileSync(bundle, 'utf8'), {
-        require: createRequire(import.meta.url),
-        exports: {},
-        console: { log: stdout },
-        process: {
-          argv: [process.execPath, bundle, '__search-indexer'],
-          execArgv: [],
-          env: {},
-          execPath: process.execPath,
-          stderr: { write: stderr },
-          exit,
-        },
-      });
-      await vi.waitFor(() => expect(exit).toHaveBeenCalledExactlyOnceWith(1));
-      expect(stdout).not.toHaveBeenCalled();
-      expect(stderr).toHaveBeenCalledExactlyOnceWith('missing-index-path\n');
+      const missing = spawnSync(process.execPath, [bundle, '__search-indexer'], { encoding: 'utf8', timeout: 10_000 });
+      expect(missing.status).toBe(1);
+      expect(missing.stdout).toBe('');
+      expect(missing.stderr).toBe('missing-index-path\n');
       const normal = spawnSync(process.execPath, [bundle, '--version'], { encoding: 'utf8', timeout: 10_000 });
       expect(normal.status).toBe(0);
       expect(normal.stderr).toBe('');

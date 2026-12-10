@@ -318,21 +318,7 @@ export class DaemonClient implements SessionTransport {
 
   openSessionAccessPresence(holderId: string): SessionAccessPresence {
     const controller = new AbortController();
-    let markReady!: () => void;
-    let rejectReady!: (error: unknown) => void;
-    let readySettled = false;
-    const ready = new Promise<void>((resolve, reject) => {
-      markReady = () => {
-        if (readySettled) return;
-        readySettled = true;
-        resolve();
-      };
-      rejectReady = (error: unknown) => {
-        if (readySettled) return;
-        readySettled = true;
-        reject(error);
-      };
-    });
+    const { promise: ready, resolve: markReady, reject: rejectReady } = Promise.withResolvers<void>();
     const endpoint = `${this.url}/api/session-access/holders/${encodeURIComponent(holderId)}/presence`;
     const headers = { Accept: 'text/event-stream', Authorization: `Bearer ${this.token}` };
     const consumeSseChunk = (buffer: string, chunk: string): string => {

@@ -1,7 +1,7 @@
 import { execFile, spawn, type SpawnOptions } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { closeSync, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { mkdir, open, readdir, readFile, stat, unlink } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, unlink } from 'node:fs/promises';
 import { freemem, setPriority, totalmem } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
@@ -20,13 +20,15 @@ import {
   type RemoteConnection,
 } from '@kiki/protocol';
 import {
-  createEnsureLockPayload,
-  isEnsureLockStale,
+  clearStaleEnsureLock,
   parseEnsureLockContent,
+  readEnsureLock,
   readProcessStartId,
-  serializeEnsureLockPayload,
+  removeEnsureLockIfOwned,
+  withOwnedEnsureLock,
+  type EnsureLease,
   type ProcessStartIdReader,
-} from '#/main/ensureLock';
+} from '@kiki/node-sdk/ensure-lock';
 import { canonicalHomeKey } from '#/main/launchArgs';
 import { filterGuiChildEnv, stripWindowsVerbatimPrefix } from '#/main/releaseRedirect';
 import {
@@ -219,11 +221,6 @@ export interface StopManagedDaemonResult {
   readonly stopped: boolean;
   readonly reason: 'stopped' | 'not-running' | 'external' | 'pending-work';
   readonly pendingWork?: readonly string[];
-}
-
-interface EnsureLease {
-  transferTo(pid: number): Promise<void>;
-  retain(): void;
 }
 
 export function computeDaemonHeapMb(totalMemoryBytes: number): number {
@@ -985,72 +982,18 @@ export class DaemonSupervisor extends EventEmitter {
         }
         if (ready !== null) return ready;
 
-        let info;
-        try {
-          info = await stat(lockPath);
-        } catch (statError) {
-          if ((statError as NodeJS.ErrnoException).code === 'ENOENT') continue;
-          throw statError;
-        }
-
-        const ownerText = await readFile(lockPath, 'utf8').catch(() => '');
-        const stale = await isEnsureLockStale({
-          rawText: ownerText,
-          mtimeMs: info.mtimeMs,
+        const cleared = await clearStaleEnsureLock(lockPath, {
           nowMs: this.now(),
           emptyStaleMs: ENSURE_LOCK_STALE_MS,
           hardStaleMs: this.startupTimeoutMs + ENSURE_LOCK_STALE_MS,
           isPidAlive: this.isPidAlive,
           readProcessStartId: this.readProcessStartId,
         });
-
-        if (stale && (await readFile(lockPath, 'utf8').catch(() => '')) === ownerText) {
-          await unlink(lockPath).catch(() => undefined);
-        } else {
-          await this.sleep(Math.min(100, this.pollIntervalMs), signal);
-        }
+        if (!cleared) await this.sleep(Math.min(100, this.pollIntervalMs), signal);
         continue;
       }
 
-      let owner = serializeEnsureLockPayload(
-        await createEnsureLockPayload(process.pid, this.now(), this.readProcessStartId),
-      );
-      let release = true;
-      try {
-        await handle.writeFile(owner);
-        await handle.sync().catch(() => undefined);
-        await handle.close();
-        return await work({
-          transferTo: async (pid: number) => {
-            if (!Number.isSafeInteger(pid) || pid <= 0) {
-              throw new Error('The starting server has no valid PID');
-            }
-            if ((await readFile(lockPath, 'utf8').catch(() => '')) !== owner) {
-              throw new Error('The service startup lease changed ownership');
-            }
-            const nextOwner = serializeEnsureLockPayload(
-              await createEnsureLockPayload(pid, this.now(), this.readProcessStartId),
-            );
-            const leaseHandle = await open(lockPath, 'r+');
-            try {
-              await leaseHandle.truncate(0);
-              await leaseHandle.write(nextOwner, 0, 'utf8');
-              await leaseHandle.sync().catch(() => undefined);
-              owner = nextOwner;
-            } finally {
-              await leaseHandle.close();
-            }
-          },
-          retain: () => {
-            release = false;
-          },
-        });
-      } finally {
-        await handle.close().catch(() => undefined);
-        if (release && (await readFile(lockPath, 'utf8').catch(() => '')) === owner) {
-          await unlink(lockPath).catch(() => undefined);
-        }
-      }
+      return withOwnedEnsureLock(lockPath, handle, work, this.now, this.readProcessStartId);
     }
   }
 
@@ -1733,9 +1676,9 @@ export class DaemonSupervisor extends EventEmitter {
       }
     }
     const lockPath = join(homeDir, 'server', 'ensure.lock');
-    const lockOwner = parseEnsureLockContent(await readFile(lockPath, 'utf8').catch(() => ''));
-    if (lockOwner?.pid === pid) {
-      await unlink(lockPath).catch(() => undefined);
+    const owner = await readEnsureLock(lockPath);
+    if (owner !== null && parseEnsureLockContent(owner)?.pid === pid) {
+      await removeEnsureLockIfOwned(lockPath, owner);
     }
   }
 
@@ -1773,7 +1716,7 @@ export class DaemonSupervisor extends EventEmitter {
       return true;
     }
     const lockPath = join(homeDir, 'server', 'ensure.lock');
-    const lockOwner = parseEnsureLockContent(await readFile(lockPath, 'utf8').catch(() => ''));
+    const lockOwner = parseEnsureLockContent(await readEnsureLock(lockPath));
     if (lockOwner?.pid !== pid) return false;
     if (!lockOwner.legacy && lockOwner.processStartId !== undefined) {
       const liveStartId = await this.readProcessStartId(pid).catch(() => undefined);
@@ -1822,7 +1765,7 @@ export class DaemonSupervisor extends EventEmitter {
     const managedEntry = this.managedHomes.get(canonicalHomeKey(homeDir));
     const records = await this.readLiveInstanceRecords(homeDir, { ignoreHeartbeatStaleness: true });
     const lockOwner = parseEnsureLockContent(
-      await readFile(join(homeDir, 'server', 'ensure.lock'), 'utf8').catch(() => ''),
+      await readEnsureLock(join(homeDir, 'server', 'ensure.lock')),
     );
     for (const record of records) {
       const recordServerId = record.server_id ?? record.serverId;

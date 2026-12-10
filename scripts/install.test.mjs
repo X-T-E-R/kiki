@@ -327,6 +327,34 @@ void test('tampered SHA-256 fails non-zero and never writes kiki into install-di
   assert.equal(existsSync(mockLog), false);
 });
 
+void test('a candidate that fails --version leaves the installed CLI usable', async (t) => {
+  await mkdir(join(root, '.tmp'), { recursive: true });
+  const scratch = await mkdtemp(join(root, '.tmp/install-sh-upgrade-'));
+  const installDir = join(scratch, 'bin');
+  await mkdir(installDir);
+  const installed = join(installDir, 'kiki');
+  await writeFile(installed, buildMockBinary('kiki previous'), { mode: 0o755 });
+
+  const candidate = Buffer.from('#!/bin/sh\nexit 1\n');
+  const server = createServer((req, res) => {
+    res.end(req.url.endsWith('.sha256') ? sha256Hex(candidate) : candidate);
+  });
+  t.after(async () => {
+    await closeServer(server);
+    await rm(scratch, { recursive: true, force: true });
+  });
+  await listen(server);
+  const result = await runInstaller({
+    scratch, installDir, osName: 'Linux', archName: 'x86_64',
+    args: ['--base-url', `http://127.0.0.1:${server.address().port}`],
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /failed verification/);
+  const previous = await runProcess(resolveSh(), [installed.replaceAll('\\', '/'), '--version']);
+  assert.equal(previous.status, 0);
+  assert.equal(previous.stdout.trim(), 'kiki previous');
+});
+
 void test('--channel beta selects newest non-draft kiki-v0.6.0-beta.1 tag from mock /releases JSON', async (t) => {
   await mkdir(join(root, '.tmp'), { recursive: true });
   const scratch = await mkdtemp(join(root, '.tmp/install-sh-beta-'));

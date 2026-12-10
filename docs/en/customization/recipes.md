@@ -19,9 +19,9 @@ An option has an id, a name, an optional description and a boolean default. Opti
 
 Select options on the model or profile that uses the package; `model_profiles[].recipe_options` in an agent file can also override options for that binding when the selected model matches the entry. Omitted choices use the package defaults; two models or two roles can use the same installation with different choices. An option removed by an update produces a diagnostic and is ignored; review the binding's choices before saving again.
 
-To inspect a choice without saving it, use `klient.global.recipes.get(id, values)` or `GET /api/recipes/{id}?recipe_options=<URL-encoded JSON boolean map>`. The response's `resolved.option_values` contains the effective choices, and `resolved.branches` contains the expanded prompt text.
+To try options without saving them, get the package’s `installation_id` from `GET /api/recipes`. Use that id in `GET /api/recipes/{id}?recipe_options=<URL-encoded JSON boolean map>`. In the response, `data.resolved.option_values` contains the effective choices and `data.resolved.branches` contains the expanded prompt text.
 
-For example, with an already connected [Klient](../server/sdk.md), apply a previewed package to one model:
+If you are developing inside the Kiki checkout and have a connected [Klient](../server/sdk.md), you can apply a package as shown below. `@kiki/klient` is a private workspace package; with an installed copy of Kiki, use the model editor or REST API above.
 
 ```ts
 const recipes = klient.global.recipes;
@@ -47,7 +47,7 @@ New bindings freeze the package revision, selected options, expanded text and mo
 
 If a save is refused because the package was saved elsewhere first, the editor keeps your edits and offers **Load the newer version**. Your changed files keep your words, untouched files take the newer copy, and the next save uses the newer revision.
 
-The [Recipe API](../server/rest-api.md#recipes-and-markets) exposes `global.recipes.list()` and `GET /api/recipes`. Each entry includes its installation id, display name, version, accepted revision, source locator, update mode and health. `copied_from` records a fork's source; market entries associate a package with their source URL.
+The [Recipe API](../server/rest-api.md#recipes-and-markets) lists installed packages at `GET /api/recipes`. Each entry includes its installation id, display name, version, accepted revision, source locator, update mode and health. `copied_from` records a fork's source; market entries associate a package with their source URL.
 
 The optional directory fields support model pickers and management lists:
 
@@ -58,7 +58,7 @@ The optional directory fields support model pickers and management lists:
 | `update_available` | A successful update check found another revision |
 | `last_error` | The update or revision-read failure to resolve |
 
-`GET /api/models` and `klient.global.kosong.listModels()` also return each model's `recipe` and explicit `recipe_options`. A `recipe` reference may start with `installation:`; remove that prefix when joining it to the directory's `installation_id`. For a selected-options summary, combine the model's choices with each option's default. An unbound model or a model set to `off` omits both fields.
+`GET /api/models` also returns each model's `recipe` and explicit `recipe_options`. A `recipe` reference may start with `installation:`; remove that prefix when joining it to the directory's `installation_id`. For a selected-options summary, combine the model's choices with each option's default. An unbound model or a model set to `off` omits both fields.
 
 Directory reads use accepted local snapshots and do not fetch package sources. If a revision cannot be read or validated, its entry remains visible with `health: "unavailable"` and a diagnostic. Repair its installation or remove it; other packages remain usable.
 

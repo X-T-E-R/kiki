@@ -59,12 +59,12 @@ function attachedMcpDecision(argv: readonly string[]): { readonly kind: 'attache
   return mode.attached ? { kind: 'attached' } : { kind: 'main' };
 }
 
-const indexerArg = process.argv.findIndex((arg, index) => index > 0 && arg === '__search-indexer');
+const args = commandArguments(process.argv);
 
 const launching = initializeMainHeap();
-if (!launching && indexerArg > 0) {
+if (!launching && args[0] === '__search-indexer') {
   void import('@kiki/kap-server/sqlite-indexer-runtime')
-    .then(({ runSqliteIndexerCommand }) => runSqliteIndexerCommand(process.argv[indexerArg + 1] ?? ''))
+    .then(({ runSqliteIndexerCommand }) => runSqliteIndexerCommand(args[1] ?? ''))
     .then(
       () => process.exit(0),
       (error: unknown) => {
@@ -72,7 +72,7 @@ if (!launching && indexerArg > 0) {
         process.exit(1);
       },
     );
-} else if (!launching && commandArguments(process.argv)[0] === '__plugin_run_node') {
+} else if (!launching && args[0] === '__plugin_run_node') {
   void import('./plugin-node-entry').catch((error: unknown) => {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     process.exit(1);
