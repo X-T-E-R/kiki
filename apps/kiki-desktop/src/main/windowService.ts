@@ -1,5 +1,6 @@
 import { spawn, type SpawnOptions } from 'node:child_process';
 import { isLoopbackHost } from '@kiki/protocol';
+import type { TitleBarOverlay } from 'electron';
 import { KIKI_APP_ORIGIN } from '#/main/appProtocol';
 import { validateExternalUrl } from '#/main/fileAndClipboardService';
 import { filterGuiChildEnv, resolveChildWorkingDir } from '#/main/releaseRedirect';
@@ -10,6 +11,22 @@ export const WINDOW_BG_DARK = '#1b2226';
 
 export function resolveWindowBackgroundColor(isDark: boolean): string {
   return isDark ? WINDOW_BG_DARK : WINDOW_BG_LIGHT;
+}
+
+export function resolveWindowChrome(
+  platform: NodeJS.Platform,
+  isDark: boolean,
+): { titleBarStyle?: 'hidden'; titleBarOverlay?: TitleBarOverlay } {
+  if (platform !== 'win32' && platform !== 'linux') return {};
+  // Match the GUI's h-12 header and its default canvas/ink tokens.
+  return {
+    titleBarStyle: 'hidden',
+    titleBarOverlay: {
+      height: 48,
+      color: isDark ? '#13191c' : '#f2efe8',
+      symbolColor: isDark ? '#eeeae2' : '#1b1a17',
+    },
+  };
 }
 
 export interface WindowCloseEventLike {

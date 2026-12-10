@@ -90,7 +90,13 @@ function ensureDomFileDropListener(): void {
   );
 }
 
+let windowFullScreen = false;
+ipcRenderer.on(IPC_EVENTS.windowFullScreen, (_event, fullScreen: boolean) => {
+  windowFullScreen = fullScreen;
+});
+
 const bridge: ElectronBridge = {
+  platform: process.platform,
   discoverConnection: () =>
     ipcRenderer.invoke(IPC_CHANNELS.discoverConnection) as Promise<
       LocalConnection | DiscoverConnectionEnvelope | null
@@ -135,6 +141,11 @@ const bridge: ElectronBridge = {
   },
 
   window: {
+    onFullScreenChanged: (cb) => {
+      const unsubscribe = subscribeIpcEvent<boolean>(IPC_EVENTS.windowFullScreen, cb);
+      cb(windowFullScreen);
+      return unsubscribe;
+    },
     showMainWindow: () => ipcRenderer.invoke(IPC_CHANNELS.windowShowMain) as Promise<void>,
     isVisibleAndFocused: () =>
       ipcRenderer.invoke(IPC_CHANNELS.windowIsVisibleAndFocused) as Promise<boolean>,

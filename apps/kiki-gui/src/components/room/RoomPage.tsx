@@ -103,7 +103,7 @@ function RoomShell({ onToggleSidebar, title, children }: { readonly onToggleSide
   const { sidebarOpen } = useSidebarContext();
   return (
     <div className="flex h-full min-h-0 flex-col bg-paper">
-      <header className="flex min-h-12 shrink-0 items-center gap-2 px-4">
+      <header data-window-chrome-header className="flex min-h-12 shrink-0 items-center gap-2 px-4">
         <button
           type="button"
           onClick={onToggleSidebar}

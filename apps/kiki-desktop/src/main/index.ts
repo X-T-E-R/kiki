@@ -77,6 +77,7 @@ import {
   mergeHostResolverRules,
   mergeProxyBypassList,
   resolveWindowBackgroundColor,
+  resolveWindowChrome,
   shouldBlockRendererAccelerator,
   shouldDisableWindowMenuBar,
   tryValidateExternalForNavigation,
@@ -524,6 +525,7 @@ if (!singleInstanceLock) {
         primaryWorkArea,
       );
 
+      const windowChrome = resolveWindowChrome(process.platform, nativeTheme.shouldUseDarkColors);
       const win = new BrowserWindow({
         ...(bounds.x !== undefined && bounds.y !== undefined ? { x: bounds.x, y: bounds.y } : {}),
         width: bounds.width,
@@ -532,6 +534,7 @@ if (!singleInstanceLock) {
         minHeight: 640,
         show: false,
         backgroundColor: resolveWindowBackgroundColor(nativeTheme.shouldUseDarkColors),
+        ...windowChrome,
         autoHideMenuBar: false,
         title: APP_NAME,
         webPreferences: {
@@ -546,6 +549,15 @@ if (!singleInstanceLock) {
       if (bounds.isMaximized) win.maximize();
       if (bounds.isFullScreen) win.setFullScreen(true);
       preHtmlFullScreenStates.set(win, bounds);
+
+      if (windowChrome.titleBarOverlay !== undefined) {
+        const publishFullScreen = () => {
+          win.webContents.send(IPC_EVENTS.windowFullScreen, win.isFullScreen());
+        };
+        win.on('enter-full-screen', publishFullScreen);
+        win.on('leave-full-screen', publishFullScreen);
+        win.webContents.on('dom-ready', publishFullScreen);
+      }
 
       activeBrowserWindow = win;
       const wrapped = wrapBrowserWindow(win);
@@ -670,9 +682,10 @@ if (!singleInstanceLock) {
 
   nativeTheme.on('updated', () => {
     if (activeBrowserWindow !== null && !activeBrowserWindow.isDestroyed()) {
-      activeBrowserWindow.setBackgroundColor(
-        resolveWindowBackgroundColor(nativeTheme.shouldUseDarkColors),
-      );
+      const isDark = nativeTheme.shouldUseDarkColors;
+      activeBrowserWindow.setBackgroundColor(resolveWindowBackgroundColor(isDark));
+      const { titleBarOverlay } = resolveWindowChrome(process.platform, isDark);
+      if (titleBarOverlay !== undefined) activeBrowserWindow.setTitleBarOverlay(titleBarOverlay);
     }
   });
 
