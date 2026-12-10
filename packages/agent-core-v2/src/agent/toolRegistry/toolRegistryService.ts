@@ -7,6 +7,7 @@ import {
   TOOL_FOREGROUND_POLICIES,
   type ExecutableTool,
   type ToolDisclosure,
+  type ToolDiscoveryMetadata,
   type ToolInfo,
   type ToolSource,
 } from '#/tool/toolContract';
@@ -22,6 +23,7 @@ interface ToolEntry {
   readonly tool: ExecutableTool;
   readonly source: ToolSource;
   readonly disclosure?: ToolDisclosure;
+  readonly discovery?: ToolDiscoveryMetadata;
 }
 
 export class AgentToolRegistryService implements IAgentToolRegistryService {
@@ -47,7 +49,7 @@ export class AgentToolRegistryService implements IAgentToolRegistryService {
       );
     }
     const source = options.source ?? 'builtin';
-    const entry: ToolEntry = { tool, source, disclosure: options.disclosure };
+    const entry: ToolEntry = { tool, source, disclosure: options.disclosure, discovery: options.discovery };
     this.unregisterTool(tool.name);
     this.tools.set(tool.name, entry);
 
@@ -60,12 +62,13 @@ export class AgentToolRegistryService implements IAgentToolRegistryService {
 
   list(): readonly ToolInfo[] {
     return [...this.tools.values()]
-      .map(({ tool, source, disclosure }) => ({
+      .map(({ tool, source, disclosure, discovery }) => ({
         name: tool.name,
         description: tool.description,
         parameters: tool.parameters,
         source,
         disclosure,
+        discovery,
       }))
       .toSorted((a, b) => a.name.localeCompare(b.name));
   }

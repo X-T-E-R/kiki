@@ -3,6 +3,7 @@ import { type IDisposable } from '#/_base/di/lifecycle';
 import type {
   ExecutableTool,
   ToolDisclosure,
+  ToolDiscoveryMetadata,
   ToolInfo,
   ToolSource,
 } from '#/tool/toolContract';
@@ -10,6 +11,7 @@ import type {
 export interface ToolRegistrationOptions {
   readonly source?: ToolSource;
   readonly disclosure?: ToolDisclosure;
+  readonly discovery?: ToolDiscoveryMetadata;
 }
 
 export interface ToolReference {

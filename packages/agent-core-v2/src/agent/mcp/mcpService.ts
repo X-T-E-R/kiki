@@ -722,7 +722,10 @@ export class AgentMcpService extends Service implements IAgentMcpService {
       oauthService,
       reconnect: (signal) => this.reconnect(entry.name, signal),
     });
-    const disposable = this._register(this.registry.register(tool, { source: 'mcp' }));
+    const disposable = this._register(this.registry.register(tool, {
+      source: 'mcp',
+      discovery: { namespace: `mcp:${entry.name}` },
+    }));
     this.mcpTools.set(tool.name, { disposable, serverName: entry.name });
     this.mcpToolsByServer.set(entry.name, [tool.name]);
     void this.dispatcher.dispatch(
@@ -804,7 +807,7 @@ export class AgentMcpService extends Service implements IAgentMcpService {
             isRemoved: () =>
               this.mcpHandle.connectionManager.get(serverName)?.status === 'removed',
           }),
-          { source: 'mcp' },
+          { source: 'mcp', discovery: { namespace: `mcp:${serverName}` } },
         ),
       );
       this.mcpTools.set(qualified, { disposable, serverName });

@@ -143,7 +143,11 @@ export class AgentPluginToolService extends Service implements IAgentPluginToolS
         parameters: definition.parameters ?? { type: 'object', properties: {} },
         resolveExecution: (args) => this.resolveExecution(name, pluginId, definition, args),
       };
-      const disposable = this._register(this.registry.register(tool, { source: 'plugin', disclosure: definition.disclosure }));
+      const disposable = this._register(this.registry.register(tool, {
+        source: 'plugin',
+        disclosure: definition.disclosure,
+        discovery: { namespace: `plugin:${pluginId}` },
+      }));
       this.registrations.set(name, { disposable, definition, pluginId });
     }
   }
@@ -428,7 +432,7 @@ function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'undefined';
   if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
   const object = value as Record<string, unknown>;
-  return `{${Object.keys(object).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(object[key])}`).join(',')}}`;
+  return `{${Object.keys(object).toSorted().map((key) => `${JSON.stringify(key)}:${canonicalJson(object[key])}`).join(',')}}`;
 }
 
 function messageCallId(pluginId: string, sessionId: string, agentId: string, toolCallId: string, requestId: string): string {

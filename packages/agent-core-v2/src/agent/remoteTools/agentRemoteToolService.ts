@@ -51,6 +51,7 @@ interface WantedRemoteTool {
   readonly qualifiedName: string;
   readonly description: string;
   readonly signature: string;
+  readonly spaceSlug: string;
 }
 
 interface MaterializedMedia {
@@ -170,6 +171,12 @@ export class AgentRemoteToolService extends Service implements IAgentRemoteToolS
       const disposable = this.registry.register(tool, {
         source: target.tool.kind === 'browser' ? 'builtin' : target.tool.kind,
         disclosure: 'deferred',
+        discovery: {
+          namespace: `remote:${target.spaceSlug}`,
+          displayLabel: target.catalog.spaceLabel,
+          platform: target.catalog.platform,
+          subgroup: target.tool.pluginId ?? target.tool.serverName ?? target.tool.kind,
+        },
       });
       this.registrations.set(name, { disposable, signature: target.signature });
     }
@@ -316,6 +323,7 @@ function buildWantedTools(
         qualifiedName,
         description,
         signature,
+        spaceSlug,
       });
     }
   }

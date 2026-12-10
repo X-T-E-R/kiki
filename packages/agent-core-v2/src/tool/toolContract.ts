@@ -193,12 +193,21 @@ export interface ExecutableTool<Input = unknown> extends Tool {
 export type ToolSource = 'builtin' | 'user' | 'mcp' | 'plugin';
 export type ToolDisclosure = 'inline' | 'deferred';
 
+/** Registration-time provenance grouping a tool into a discovery namespace for progressive disclosure. */
+export interface ToolDiscoveryMetadata {
+  readonly namespace: string;
+  readonly displayLabel?: string;
+  readonly subgroup?: string;
+  readonly platform?: string;
+}
+
 export interface ToolDefinition {
   readonly name: string;
   readonly description: string;
   readonly parameters?: Record<string, unknown>;
   readonly source?: ToolSource;
   readonly disclosure?: ToolDisclosure;
+  readonly discovery?: ToolDiscoveryMetadata;
   readonly info?: Record<string, unknown>;
 }
 
