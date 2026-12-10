@@ -922,6 +922,7 @@ function registerSessionExportServices(
     saveEphemeral: async () => {},
     close: async () => {},
     archive: async () => {},
+    rebindCwd: async () => { throw new Error('rebindCwd should not be called by session export'); },
     restore: async () => options.lifecycleHandle,
     delete: async () => {},
     fork: async () => {

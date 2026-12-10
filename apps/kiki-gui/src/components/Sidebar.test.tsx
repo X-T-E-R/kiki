@@ -86,6 +86,7 @@ const archiveSession = vi.fn<(
 ) => Promise<ArchiveFamilyResponse>>();
 /** A family archive that confirmed exactly one conversation. */
 const archived = (id: string): ArchiveFamilyResponse => ({ archived: true, outcomes: [{ id, ok: true }] });
+const rebindCwd = vi.fn();
 const restoreSession = vi.fn(async () => { throw new Error('not stubbed'); });
 const recoverSession = vi.fn(async (_id: string) => ({ recovered: true }));
 const updateSession = vi.fn(async (_id: string, body: Record<string, unknown>) => ({ id: _id, ...body }));
@@ -132,7 +133,7 @@ vi.mock('../state/connection', () => {
       forkSession: forkSessionMock,
       createBranch: createBranchMock,
       updateSessionProfile,
-      klient: { rest: { rooms: roomRest } },
+      klient: { rest: { rooms: roomRest, sessions: { rebindCwd } } },
     },
     scopeId: connectionScope.id,
     spaceKey: connectionScope.spaceKey,
@@ -1025,6 +1026,28 @@ describe('Sidebar archive feedback', () => {
     if (menu === null) throw new Error('session menu did not open');
     return menu;
   }
+
+  it('changes the working directory from the session menu and reports the outcome', async () => {
+    const target = session('s-rebind');
+    const pickDirectory = vi.fn(async () => '/moved');
+    rebindCwd.mockResolvedValueOnce({ cwd: '/moved', changed: true }).mockRejectedValueOnce(new Error('Folder no longer exists'));
+    const { container } = await mount({
+      sessions: [target],
+      sessionGroups: [{ key: 'today', label: 'Today', items: [target] }],
+    }, { ...browserHost, pickDirectory });
+    const choose = async () => {
+      const menu = await openMenuFor(container, target.id);
+      const entry = menu.querySelector<HTMLButtonElement>('[data-menu-item="rebind-cwd"]');
+      expect(entry?.textContent).toContain('Change working directory');
+      await act(async () => { entry!.click(); });
+    };
+    await choose();
+    expect(pickDirectory).toHaveBeenCalledOnce();
+    expect(rebindCwd).toHaveBeenCalledWith(target.id, { cwd: '/moved' });
+    expect(getToasts()).toContainEqual(expect.objectContaining({ tone: 'success', text: expect.stringContaining('Parent and child sessions are unchanged') }));
+    await choose();
+    expect(getToasts()).toContainEqual(expect.objectContaining({ tone: 'error', text: expect.stringContaining('Folder no longer exists') }));
+  });
 
   it('says the row is archiving at once, keeps it readable, and never asks twice', async () => {
     const target = { ...session('s-target'), title: 'Release notes' };

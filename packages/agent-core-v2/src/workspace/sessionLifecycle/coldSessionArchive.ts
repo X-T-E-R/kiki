@@ -1,5 +1,6 @@
 
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
+import { workspaceRootKey } from '#/_base/utils/workdir-slug';
 
 import type { ServicesAccessor } from '#/_base/di/instantiation';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
@@ -11,7 +12,7 @@ import { preserveReservedSessionGroupKeys } from '#/app/sessionIndex/sessionGrou
 import { buildSessionSummary } from '#/app/sessionIndex/sessionIndexSource';
 import { detachSessionSharedCasAliases } from '#/app/storageGovernance/storageGovernanceService';
 import { IUsageFactStore } from '#/app/usageFacts/usageFactStore';
-import { ErrorCodes, isError2 } from '#/errors';
+import { Error2, ErrorCodes, isError2 } from '#/errors';
 import { IHostFileSystem } from '#/os/interface/hostFileSystem';
 import { IAppendLogStore } from '#/persistence/interface/appendLogStore';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
@@ -20,6 +21,9 @@ import { FORKED_FROM_KEY, PROMOTED_FROM_KEY, type SessionMeta } from '#/session/
 import { normalizeSessionMeta, encodeSessionMeta, withoutAgentStatistics } from '#/session/sessionMetadata/sessionMetadataService';
 
 import { sessionScopeOf, legacySessionMetaScopeOf, workspacePersistenceScope } from './internal/addressing';
+import { subagentWorkspaceRoots } from '#/session/agentLifecycle/subagentMetadata';
+import { readPersistedAgentRuntimeFacts } from '#/session/agentRuntimeFacts';
+import { SessionMetaUpdated } from '#/session/sessionMetadata/sessionMetaEvents';
 import { SessionArchived } from './sessionLifecycleEvents';
 
 export type ColdSessionArchiveOutcome = 'updated' | 'not_found';
@@ -218,6 +222,63 @@ async function applyColdProfilePatch(
   }
   mirror.record(updatedSummary);
   return { kind: 'updated', workspaceId: summary.workspaceId, cwd, meta: nextMeta };
+}
+
+/** Updates only a cold session's cwd. Parent and child sessions retain their cwd. */
+export function rebindColdSessionCwd(
+  accessor: ServicesAccessor,
+  sessionId: string,
+  cwd: string,
+): Promise<{ readonly cwd: string; readonly changed: boolean }> {
+  const { index, docs, storage, bootstrap, mirror, event } = archiveServices(accessor);
+  const manager = accessor.get(ISessionManager);
+  const hostFs = accessor.get(IHostFileSystem);
+  const appendLog = accessor.get(IAppendLogStore);
+  return manager.withLifecycleSerialization(sessionId, async () => {
+    const busy = () => new Error2(ErrorCodes.SESSION_BUSY, 'The session must be unloaded and have no interrupted work before changing its working directory.');
+    if (manager.get(sessionId) !== undefined) throw busy();
+    const summary = await index.get(sessionId);
+    const notFound = () => new Error2(ErrorCodes.SESSION_NOT_FOUND, `Session ${sessionId} does not exist or has no saved state.`);
+    if (summary === undefined) throw notFound();
+    if (summary.interruptedWork !== undefined || summary.activeRunBootId !== undefined ||
+      summary.executionPhase === 'pausing' || summary.executionPhase === 'resuming') throw busy();
+    if (summary.worktree !== undefined) {
+      throw new Error2(ErrorCodes.REQUEST_INVALID, 'A worktree session cannot change its working directory.');
+    }
+    const scope = sessionScopeOf(workspacePersistenceScope(bootstrap.scope('sessions'), summary.workspaceId), sessionId);
+    const legacyScope = legacySessionMetaScopeOf(scope);
+    const direct = await docs.get<SessionMeta>(scope, 'state.json');
+    const raw = direct ?? await docs.get<SessionMeta>(legacyScope, 'state.json');
+    if (raw === undefined) throw notFound();
+    const main = raw.agents?.['main'];
+    const runtime = await readPersistedAgentRuntimeFacts(
+      { docs, storage, appendLog }, summary.workspaceId, sessionId, 'main', main, undefined, { includeControls: true },
+    );
+    const runtimeId = runtime.controls?.runtimeBinding?.runtimeId;
+    if ((runtimeId !== undefined && runtimeId !== 'local') || subagentWorkspaceRoots(main, 'main') !== undefined || raw.custom?.['local_session'] !== undefined) {
+      throw new Error2(ErrorCodes.REQUEST_INVALID, 'A session with a remote runtime or separately configured agent working directory cannot change its working directory.');
+    }
+    if (!isAbsolute(cwd)) throw new Error2(ErrorCodes.REQUEST_INVALID, 'Choose an absolute working directory path.');
+    try {
+      if (!(await hostFs.stat(cwd)).isDirectory) {
+        throw new Error2(ErrorCodes.FS_PATH_NOT_FOUND, 'The working directory must be a directory.');
+      }
+      await hostFs.readdir(cwd);
+    } catch (cause) {
+      if (isError2(cause) && cause.code === ErrorCodes.FS_PATH_NOT_FOUND) throw cause;
+      throw new Error2(ErrorCodes.FS_PATH_NOT_FOUND, 'The working directory does not exist or cannot be read.', { cause });
+    }
+    const currentCwd = raw.cwd ?? summary.cwd;
+    const sameCwd = currentCwd !== undefined && workspaceRootKey(currentCwd) === workspaceRootKey(cwd);
+    const nextCwd = sameCwd ? currentCwd : cwd;
+    const changed = !sameCwd;
+    if (!changed && summary.cwd === nextCwd) return { cwd: nextCwd, changed: false };
+    if (changed) await docs.set(direct === undefined ? legacyScope : scope, 'state.json', { ...raw, cwd: nextCwd }, { cooperative: true });
+    const encoded = encodeSessionMeta(normalizeSessionMeta({ ...raw, cwd: nextCwd }, sessionId));
+    mirror.record(buildSessionSummary({ ...encoded, id: sessionId, workspaceId: summary.workspaceId, cwd: nextCwd }));
+    event.publish(new SessionMetaUpdated({ payload: { sessionId, agentId: 'main', patch: {} } }));
+    return { cwd: nextCwd, changed };
+  });
 }
 
 export type SessionArchiveBatchItemOutcome =
