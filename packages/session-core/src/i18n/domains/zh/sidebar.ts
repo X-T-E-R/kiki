@@ -175,6 +175,7 @@ export const sidebarZh = {
   'sidebar.inbox.state.running': '运行中',
   'sidebar.inbox.undo': '撤销',
   'sidebar.inbox.wakeNow': '立即唤回',
+  'sidebar.inbox.resize': '调整待办列表高度',
   'sidebar.inbox.working': '工作中',
   'sidebar.indexBuilding': '正在建立索引（{indexed}/{total}）…',
   'sidebar.indexIncomplete': '已达到搜索上限。',

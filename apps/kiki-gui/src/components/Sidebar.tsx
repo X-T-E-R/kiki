@@ -4375,7 +4375,7 @@ export function Sidebar({
         ref={listRef}
         onScroll={onListScroll}
         data-session-list-scrolled={listScrolled ? 'true' : undefined}
-        className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2.5 pt-1 pb-2"
+        className="flex min-h-0 flex-1 flex-col overflow-hidden px-2.5 pt-1 pb-2"
         data-session-list
         role="region"
         aria-label={t('sidebar.inbox.aria')}

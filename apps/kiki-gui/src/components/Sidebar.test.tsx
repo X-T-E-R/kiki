@@ -44,7 +44,7 @@ import {
 } from '../lib/pluginPanelPreview';
 import { nestSessionThreads, sessionRelationOf } from '../lib/sessionThreads';
 import { requestSessionSearch } from '../lib/sidebarSearch';
-import { configureSpaceStorage } from '../lib/spaceStorage';
+import { configureSpaceStorage, spaceStorage } from '../lib/spaceStorage';
 import { readWorkspaceGroupMemory, writeWorkspaceGroupMemory } from '../lib/sidebarGroupMemory';
 import { anyOverlayOpen, registerOverlay } from '../lib/uiBusy';
 import { createViewState } from '@kiki/session-core/session';
@@ -4458,6 +4458,34 @@ describe('Sidebar Vibe42 Inbox-Zero, zero-jank pin, triage, 72h cold fold & opti
     expect(mounted.container.querySelector('[data-inbox-row="s-1"]')).not.toBeNull();
   });
 
+  it('splits the inbox stream from its drawers with a persisted, resettable divider', async () => {
+    const done = { ...session('s-done'), title: 'Finished build', last_turn_reason: 'completed' as const, last_seq: 9, updated_at: '2026-10-06T10:30:00Z' };
+    const running = { ...session('s-run'), title: 'Running tests', busy: true, executing: true, last_seq: 3, updated_at: '2026-10-06T11:30:00Z' };
+    const { container } = await mount({
+      sidebarMode: 'inbox',
+      sessions: [done, running],
+      sessionGroups: [{ key: 'today', label: 'Today', items: [done, running] }],
+      nowMs: FIXTURE_NOW_MS,
+    });
+    const divider = container.querySelector<HTMLElement>('[data-sidebar-inbox-resizer]')!;
+    expect(divider.getAttribute('role')).toBe('separator');
+    expect(divider.getAttribute('aria-orientation')).toBe('horizontal');
+
+    // Arrow keys move the split without needing a pointer, and the height is
+    // remembered per space.
+    await act(async () => {
+      divider.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    });
+    const stored = Number(spaceStorage.getItem('kiki.sidebar.inboxSplit'));
+    expect(stored).toBeGreaterThan(0);
+    expect(container.querySelector<HTMLElement>('[data-inbox-active-list]')?.parentElement?.style.height).toBe(`${stored}px`);
+
+    await act(async () => {
+      divider.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    });
+    expect(spaceStorage.getItem('kiki.sidebar.inboxSplit')).toBeNull();
+  });
+
   it('supports snooze (with wake-now), reversible inbox archive (with restore), omits settle on needsYou, and shows All clear when empty', async () => {
     const blocked = { ...session('s-wait'), title: 'Needs approval', pending_interaction: 'approval' as const, last_seq: 4, updated_at: '2026-10-06T11:00:00Z' };
     const done = { ...session('s-done'), title: 'Finished build', last_turn_reason: 'completed' as const, last_seq: 9, updated_at: '2026-10-06T10:30:00Z' };
@@ -4491,6 +4519,9 @@ describe('Sidebar Vibe42 Inbox-Zero, zero-jank pin, triage, 72h cold fold & opti
     expect(container.querySelector('[data-inbox-all-clear]')?.textContent).toContain('All clear');
     expect(container.querySelector('[data-inbox-drawer="working"] [data-inbox-row="s-run"]')).not.toBeNull();
     expect(container.querySelector('[data-inbox-drawer="archived"]')).not.toBeNull();
+    // Once the stream is empty the drawers get the whole pane, so there is
+    // nothing left to split.
+    expect(container.querySelector('[data-sidebar-inbox-resizer]')).toBeNull();
 
     // Expand Snoozed and wake s-wait immediately.
     await act(async () => {
