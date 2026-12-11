@@ -3896,6 +3896,7 @@ const SessionWorkspace = memo(function SessionWorkspace({
             value: currentSessionPersona,
             onChange: handleSessionPersonaChange,
             onSelectExecution: handlePersonaExecutionSelect,
+            allowInlineClear: false,
           }
         : undefined
     ),

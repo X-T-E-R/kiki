@@ -842,6 +842,22 @@ describe('Composer execution control', () => {
     expect(container.querySelector('[data-execution-bare="claude-acp"]')).not.toBeNull();
   });
 
+  it('hides the inline persona clear button when allowInlineClear is false', async () => {
+    const { container } = await renderComposer({
+      ...PROFILE_SELECT_PROPS,
+      personaPick: {
+        value: { id: 'xiao-you', name: '小柚' },
+        onChange: () => {},
+        allowInlineClear: false,
+      },
+    });
+    const chip = container.querySelector('[data-composer-persona-chip="xiao-you"]');
+    expect(chip).not.toBeNull();
+    expect(container.querySelector('[data-composer-persona-clear]')).toBeNull();
+    expect(chip?.className).toContain('pr-1.5');
+    expect(chip?.className).not.toContain('pr-6');
+  });
+
   it('allows picking a persona directly from the profile select menu', async () => {
     const onSelectPersona = vi.fn();
     const onChangeExecution = vi.fn();

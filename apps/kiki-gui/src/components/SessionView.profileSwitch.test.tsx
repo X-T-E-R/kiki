@@ -1686,7 +1686,7 @@ describe('live session bidirectional persona switching through ProfileSelect', (
     expect(getToasts().some((toast) => toast.tone === 'success' && toast.text.includes('妮娅'))).toBe(true);
   });
 
-  it('clears a persona back to a regular thread when clicking the chip clear button', async () => {
+  it('omits the inline chip clear button on existing persona conversations while allowing menu switch back', async () => {
     fixture.session = {
       ...fixture.session!,
       agent_config: {
@@ -1696,11 +1696,15 @@ describe('live session bidirectional persona switching through ProfileSelect', (
       },
     };
     const { container } = await mount();
-    expect(ui(container).querySelector('[data-composer-persona-chip="nia"]')).not.toBeNull();
+    const chip = ui(container).querySelector('[data-composer-persona-chip="nia"]');
+    expect(chip).not.toBeNull();
+    expect(ui(container).querySelector('[data-composer-persona-clear]')).toBeNull();
+    expect(chip?.className).toContain('pr-1.5');
+    expect(chip?.className).not.toContain('pr-6');
 
-    const clearButton = ui(container).querySelector<HTMLButtonElement>('[data-composer-persona-clear]');
-    expect(clearButton).not.toBeNull();
-    await click(clearButton);
+    await click(profileTrigger(container));
+    await settle();
+    await click(ui(container).querySelector<HTMLButtonElement>('[data-execution-bare="native"]'));
     await settle();
 
     expect(updateSessionProfile).toHaveBeenCalledExactlyOnceWith('session-a', {

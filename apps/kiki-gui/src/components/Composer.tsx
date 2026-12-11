@@ -886,6 +886,13 @@ function ComposerFull({
      * followed by `onChangeExecution(next)`.
      */
     readonly onSelectExecution?: (next: ExecutionChoice) => void;
+    /**
+     * Whether the trigger chip shows an inline `×` clear button next to the
+     * persona name. Defaults to `true` for `/new` drafts; live sessions set
+     * `false` so established threads switch via the dropdown menu without a
+     * permanent close button cluttering the toolbar.
+     */
+    readonly allowInlineClear?: boolean;
   };
   onRebuildContext?: () => Promise<{ readonly changed: boolean }>;
   onChangePermissionMode: (mode: PermissionMode) => void;
@@ -3910,7 +3917,7 @@ function ComposerFull({
             name: pickedPersona.name,
             avatar: <PersonaAvatar persona={pickedPersona} size={20} decorative className="!rounded-full" />,
           }}
-          onClearPersona={pickedPersona === undefined ? undefined : () => { personaPick?.onChange(undefined); }}
+          onClearPersona={pickedPersona === undefined || personaPick?.allowInlineClear === false ? undefined : () => { personaPick?.onChange(undefined); }}
           onSelectPersona={personaPick === undefined ? undefined : (id) => {
             personaPick.onChange(id);
           }}
