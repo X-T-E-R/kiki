@@ -31,6 +31,7 @@ import {
 import { interactiveInputRemainingMs } from '@kiki/session-core/session';
 import type { SessionPrivateFilter } from '@kiki/session-core/settings';
 import type { KikiClient } from '../../lib/client';
+import { invalidatePersonaSessionLists } from '../../lib/personaFreshness';
 import { retryRootReadModelDelay, retryRootReadModelQuery } from '../../lib/readModelRetry';
 import { startVisiblePoll } from '../../lib/visiblePoll';
 
@@ -295,9 +296,9 @@ export function useSidebarUnitsQuery({
         queryClient.setQueryData<SidebarUnitPagesData>(listKey, (old) => appendSidebarGroupMembers(old, response));
         queryClient.setQueryData<SidebarUnitPagesData>(pinnedKey, (old) => appendSidebarGroupMembers(old, response));
       });
-    } catch (cause: unknown) {
+    } catch (error: unknown) {
       if (generationSeqRef.current !== capturedGen) return;
-      if (isPageTokenMismatchError(cause)) {
+      if (isPageTokenMismatchError(error)) {
         const resolved = await rest.resolveUnits({ group_ids: [groupId], ...filterQuery }).catch(() => undefined);
         if (resolved !== undefined && generationSeqRef.current === capturedGen) {
           startTransition(() => {
@@ -313,7 +314,7 @@ export function useSidebarUnitsQuery({
         }
         return;
       }
-      const message = cause instanceof Error ? cause.message : String(cause);
+      const message = error instanceof Error ? error.message : String(error);
       setGroupMemberErrors((prev) => new Map(prev).set(groupId, message));
     } finally {
       groupFlightsRef.current.delete(groupId);
@@ -518,6 +519,9 @@ export function useSidebarUnitsQuery({
             scheduleResolve(event.sessionId);
             if (queryClient.getQueryData(['session', event.sessionId]) !== undefined) {
               void queryClient.invalidateQueries({ queryKey: ['session', event.sessionId] });
+            }
+            if (event.patch !== undefined && Object.keys(event.patch).length === 0) {
+              invalidatePersonaSessionLists(queryClient);
             }
           }),
           events.on('personas.changed', () => {

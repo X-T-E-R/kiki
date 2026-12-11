@@ -3125,8 +3125,9 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     };
   }
 
-  private async loadPersonaSnapshot(id: string | undefined): Promise<PersonaSnapshot | undefined> {
+  private async loadPersonaSnapshot(id: string | null | undefined): Promise<PersonaSnapshot | undefined> {
     if (id === undefined) return this.currentPersona;
+    if (id === null) return undefined;
     if (this.personas === undefined) {
       throw new ProfileError(
         ProfileErrors.codes.PERSONA_UNKNOWN,

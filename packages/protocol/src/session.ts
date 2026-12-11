@@ -7,7 +7,7 @@ import {
   promptPlanGateSchema,
   promptThinkingSchema,
 } from './rest/prompt';
-import { personaAvatarDataSchema } from './rest/persona';
+import { personaAvatarDataSchema, personaIdSchema } from './rest/persona';
 import { isoDateTimeSchema } from './time';
 import { workspaceIdSchema } from './workspace';
 import { usageAccountingSnapshotSchema } from './rest/usage';
@@ -93,6 +93,7 @@ export type SessionAgentConfig = z.infer<typeof sessionAgentConfigSchema>;
 export const sessionAgentConfigPartialSchema = /* @__PURE__ */ z.strictObject({
   execution: executionSelectionSchema.optional(),
   model: z.string().optional(),
+  persona: personaIdSchema.nullable().optional(),
   profile: z.string().min(1).optional(),
   thinking: promptThinkingSchema.optional(),
   thinking_effort: promptThinkingSchema.optional(),

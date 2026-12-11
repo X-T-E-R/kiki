@@ -398,7 +398,7 @@ export function ProfileSelect({
   const triggerText = pending ? t('composer.execution.pendingSuffix', { name: baseTriggerText }) : baseTriggerText;
   const showPersona = persona !== undefined && !pending;
 
-  const isNativeSelected = isNativeExecutor(choice.executor) && (choice.profile === undefined || choice.profile === '' || choice.profile === 'agent') && !hasFile;
+  const isNativeSelected = persona === undefined && isNativeExecutor(choice.executor) && (choice.profile === undefined || choice.profile === '' || choice.profile === 'agent') && !hasFile;
 
   const isPassthroughMatching = useCallback((id: string, label: string) => {
     const needle = query.trim().toLowerCase();
@@ -444,7 +444,7 @@ export function ProfileSelect({
   };
 
   const renderProfileRow = (p: NamedAgentProfile) => {
-    const isSelected = choice.profile === p.name && choice.profile_file === undefined;
+    const isSelected = persona === undefined && choice.profile === p.name && choice.profile_file === undefined;
     const pExecutor = profileExecutor(p);
     const pEngine = catalog.find((item) => item.id === pExecutor);
     const pEngineLabel = isNativeExecutor(pExecutor) ? nativeLabel : (pEngine?.label ?? pExecutor);
@@ -550,7 +550,7 @@ export function ProfileSelect({
           }
         }}
         className={showPersona === true
-          ? 'flex h-7 min-w-0 max-w-[min(11rem,100%)] items-center gap-1.5 overflow-hidden rounded-full pr-1.5 pl-1.5 text-[13px] text-ink outline-none transition-colors hover:bg-ink/[0.04] focus-visible:ring-2 focus-visible:ring-selected-ink/40 disabled:opacity-60 pointer-coarse:h-10'
+          ? `flex h-7 min-w-0 max-w-[min(11rem,100%)] items-center gap-1.5 overflow-hidden rounded-full pl-1.5 text-[13px] text-ink outline-none transition-colors hover:bg-ink/[0.04] focus-visible:ring-2 focus-visible:ring-selected-ink/40 disabled:opacity-60 pointer-coarse:h-10 ${onClearPersona !== undefined ? 'pr-6' : 'pr-1.5'}`
           : `${STATUS_SEGMENT_CLASS} max-w-[min(13rem,100%)] overflow-hidden ${pending ? 'pr-5 font-normal text-accent-ink hover:text-accent-ink' : choice.profile !== undefined || choice.profile_file !== undefined ? STATUS_SEGMENT_SET : ''} disabled:cursor-not-allowed disabled:opacity-60`}
       >
         {showPersona === true ? (
@@ -586,11 +586,11 @@ export function ProfileSelect({
           type="button"
           data-composer-persona-clear
           data-composer-persona-clear-id={persona.id}
-          disabled={busy}
+          disabled={disabled}
           aria-label={t('persona.chipRemove', { name: persona.name })}
           title={t('persona.chipRemove', { name: persona.name })}
           onClick={() => { onClearPersona(); }}
-          className="absolute top-1/2 left-[4.25rem] flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-full text-ink-faint transition-colors hover:bg-ink/[0.06] hover:text-ink focus-visible:ring-2 focus-visible:ring-selected-ink/40 focus-visible:outline-none pointer-coarse:h-9 pointer-coarse:w-9"
+          className="absolute top-1/2 right-1 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-full text-ink-faint transition-colors hover:bg-ink/[0.06] hover:text-ink focus-visible:ring-2 focus-visible:ring-selected-ink/40 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 pointer-coarse:h-9 pointer-coarse:w-9"
         >
           <Icon name="close" size={12} />
         </button>
@@ -820,7 +820,7 @@ export function ProfileSelect({
                       if (item.status === 'unavailable' && choice.executor === item.id) {
                         return null;
                       }
-                      const isSelected = choice.executor === item.id && (choice.profile === undefined || choice.profile === '') && !hasFile;
+                      const isSelected = persona === undefined && choice.executor === item.id && (choice.profile === undefined || choice.profile === '') && !hasFile;
                       const usable = item.status !== 'unavailable';
                       const configuration = item.instance?.configuration;
                       const accountSource = configuration?.kind === 'plugin_account' ? configuration.source : undefined;
@@ -957,7 +957,7 @@ export function ProfileSelect({
                         ? boundExecution.profile
                         : undefined;
                       if (!retainedProfile) return null;
-                      const isSelected = !isNativeSelected && choice.profile === retainedProfile && choice.profile_file === undefined;
+                      const isSelected = persona === undefined && !isNativeSelected && choice.profile === retainedProfile && choice.profile_file === undefined;
                       return (
                         <li key={retainedProfile} data-profile-retained={retainedProfile}>
                           <button

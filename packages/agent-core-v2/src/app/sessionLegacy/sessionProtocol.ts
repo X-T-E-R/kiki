@@ -1,4 +1,4 @@
-import { executionBindingSchema, executionSelectionSchema, personaAvatarDataSchema } from '@kiki/protocol';
+import { executionBindingSchema, executionSelectionSchema, personaAvatarDataSchema, personaIdSchema } from '@kiki/protocol';
 import { z } from 'zod';
 
 import { isoDateTimeSchema } from '#/_base/utils/isoDateTime';
@@ -48,6 +48,7 @@ export type SessionAgentConfig = z.infer<typeof sessionAgentConfigSchema>;
 export const sessionAgentConfigPartialSchema = z.strictObject({
   execution: executionSelectionSchema.optional(),
   model: z.string().optional(),
+  persona: personaIdSchema.nullable().optional(),
   profile: z.string().min(1).optional(),
   thinking: promptThinkingSchema.optional(),
   thinking_effort: promptThinkingSchema.optional(),

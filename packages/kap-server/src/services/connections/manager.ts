@@ -133,6 +133,9 @@ function forwardTimeoutMs(operation: ConnectionOperation): number | undefined {
     || operation === 'syncBundleImport'
     || operation === 'syncFilesExport'
     || operation === 'syncFilesImport'
+    || operation === 'usageImportExport'
+    || operation === 'usageImportPut'
+    || operation === 'usageImportDelete'
   ) {
     return SYNC_FORWARD_TIMEOUT_MS;
   }

@@ -215,20 +215,46 @@ export function setLoadError<T extends Pick<SessionViewState, 'version' | 'loade
   return { ...state, loadError: error, loaded: error === undefined ? state.loaded : false, version: state.version + 1 };
 }
 
-export function setSessionRecord(state: SessionViewState, session: Session): SessionViewState {
+export interface SetSessionRecordOptions {
+  /**
+   * True for full point reads (`GET /sessions/{id}`) and mutation receipts
+   * (`POST /sessions/{id}/profile`), where an omitted `agent_config.persona`
+   * means the binding was cleared rather than omitted by a sparse list row.
+   */
+  readonly authoritative?: boolean;
+  /** Keep the existing `agent_config.persona` when an older list poll arrives with stale persona data. */
+  readonly preservePersona?: boolean;
+}
+
+export function setSessionRecord(
+  state: SessionViewState,
+  session: Session,
+  options?: SetSessionRecordOptions,
+): SessionViewState {
+  const authoritative = options?.authoritative === true;
   const previous = state.session?.id === session.id ? state.session : undefined;
   const lastSeq = Math.max(session.last_seq, previous?.last_seq ?? 0, state.cursor.seq);
   const prevConfig = previous?.agent_config;
   const incomingConfig = session.agent_config;
+  const personaValue = authoritative
+    ? incomingConfig.persona
+    : options?.preservePersona === true
+      ? prevConfig?.persona
+      : (incomingConfig.persona ?? prevConfig?.persona);
+  const identityChanged = authoritative && prevConfig !== undefined && (
+    prevConfig.persona?.id !== incomingConfig.persona?.id ||
+    prevConfig.profile !== incomingConfig.profile ||
+    prevConfig.execution?.selection.executor !== incomingConfig.execution?.selection.executor
+  );
   const agentConfig: Session['agent_config'] = prevConfig === undefined
-    ? incomingConfig
+    ? (options?.preservePersona === true ? { ...incomingConfig, persona: undefined } : incomingConfig)
     : {
         ...prevConfig,
         ...incomingConfig,
-        model: incomingConfig.model || prevConfig.model,
-        execution: incomingConfig.execution ?? prevConfig.execution,
-        profile: incomingConfig.profile ?? prevConfig.profile,
-        persona: incomingConfig.persona ?? prevConfig.persona,
+        model: identityChanged ? incomingConfig.model : (incomingConfig.model || prevConfig.model),
+        execution: authoritative ? incomingConfig.execution : (incomingConfig.execution ?? prevConfig.execution),
+        profile: authoritative ? incomingConfig.profile : (incomingConfig.profile ?? prevConfig.profile),
+        persona: personaValue,
         permission_mode: incomingConfig.permission_mode ?? prevConfig.permission_mode,
         plan_mode: incomingConfig.plan_mode ?? prevConfig.plan_mode,
         plan_gate: incomingConfig.plan_gate ?? prevConfig.plan_gate,
@@ -243,9 +269,14 @@ export function setSessionRecord(state: SessionViewState, session: Session): Ses
         context_limit: incomingUsage.context_limit > 0 ? incomingUsage.context_limit : prevUsage.context_limit,
         turn_count: incomingUsage.turn_count > 0 ? incomingUsage.turn_count : prevUsage.turn_count,
       };
-  const model = state.transcriptModel ?? (agentConfig.model || state.model);
-  const syncedAgentConfig = state.transcriptModel !== undefined && agentConfig.model !== state.transcriptModel
-    ? { ...agentConfig, model: state.transcriptModel }
+  const nextTranscriptModel = identityChanged
+    ? (agentConfig.model !== '' ? agentConfig.model : undefined)
+    : state.transcriptModel;
+  const model = identityChanged
+    ? (agentConfig.model !== '' ? agentConfig.model : undefined)
+    : (nextTranscriptModel ?? (agentConfig.model || state.model));
+  const syncedAgentConfig = nextTranscriptModel !== undefined && agentConfig.model !== nextTranscriptModel
+    ? { ...agentConfig, model: nextTranscriptModel }
     : agentConfig;
   const nextSession: Session = {
     ...session,
@@ -255,15 +286,18 @@ export function setSessionRecord(state: SessionViewState, session: Session): Ses
     agent_config: syncedAgentConfig,
     usage,
   };
-  const thinkingEffort = state.transcriptModel !== undefined
-    ? state.thinkingEffort
-    : (syncedAgentConfig.execution?.effective.thinking ?? state.thinkingEffort);
+  const thinkingEffort = identityChanged
+    ? syncedAgentConfig.execution?.effective.thinking
+    : nextTranscriptModel !== undefined
+      ? state.thinkingEffort
+      : (syncedAgentConfig.execution?.effective.thinking ?? state.thinkingEffort);
   return bump(state, {
     session: nextSession,
     model,
+    transcriptModel: nextTranscriptModel,
     thinkingEffort,
     maxContextTokens: model === state.model ? state.maxContextTokens : undefined,
-    profile: syncedAgentConfig.profile ?? state.profile,
+    profile: authoritative ? syncedAgentConfig.profile : (syncedAgentConfig.profile ?? state.profile),
     permissionMode: syncedAgentConfig.permission_mode ?? state.permissionMode,
     planMode: syncedAgentConfig.plan_mode ?? state.planMode,
   });

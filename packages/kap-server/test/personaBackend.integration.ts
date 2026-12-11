@@ -624,4 +624,147 @@ describe('persona backend contracts', () => {
     const afterEnsureList = await request<PersonaSummary[]>('/personas');
     expect(afterEnsureList.data.find((item) => item.id === 'archived-home')?.homeSessionId).toBe(ensured.data.homeSessionId);
   });
+
+  it('switches, rounds-trips and clears persona bindings through agent_config with live and cold projections', async () => {
+    await persona('nia-director');
+    await server.core.accessor.get(IPersonaStore).put({ id: 'nia-fast', name: 'Nia Fast', description: 'You are nia-fast.', modelAlias: 'other' });
+    const session = await create({ persona: undefined, metadata: { cwd: home } });
+    const profileOf = () => server.core.accessor.get(ISessionManager).get(session.id)!.accessor.get(IAgentLifecycleService).get('main')!.accessor.get(IAgentProfileService);
+
+    expect((await request<Session>(`/sessions/${session.id}`)).data.agent_config.persona).toBeUndefined();
+    const set = await request<Session>(`/sessions/${session.id}/profile`, 'POST', { agent_config: { persona: 'nia-fast' } });
+    expect(set.code, set.msg).toBe(0);
+    expect(set.data.agent_config.persona?.id).toBe('nia-fast');
+    expect(profileOf().data()).toMatchObject({ personaId: 'nia-fast', modelAlias: 'other' });
+    expect(profileOf().data().systemPrompt).toContain('You are nia-fast.');
+
+    const switched = await request<Session>(`/sessions/${session.id}/profile`, 'POST', { agent_config: { persona: 'nia-director' } });
+    expect(switched.code, switched.msg).toBe(0);
+    expect(profileOf().data()).toMatchObject({ personaId: 'nia-director', modelAlias: 'stub' });
+    expect(profileOf().data().systemPrompt).toContain('You are nia-director.');
+    expect(profileOf().data().systemPrompt).not.toContain('You are nia-fast.');
+
+    const manager = server.core.accessor.get(ISessionManager);
+    await manager.close(session.id);
+    const cold = await request<Session>(`/sessions/${session.id}`);
+    expect(cold.data.agent_config.persona?.id).toBe('nia-director');
+    const coldQuery = await request<{ items: { id: string; meta: { persona_id?: string } }[] }>('/sessions/query?page_size=50');
+    expect(coldQuery.data.items.find((item) => item.id === session.id)?.meta.persona_id).toBe('nia-director');
+    const directorHeads = await request<Record<string, { total: number }>>('/personas/session-heads?per_persona_limit=1&include_private=true');
+    expect(directorHeads.data['nia-director']?.total).toBe(1);
+    expect(directorHeads.data['nia-fast']).toBeUndefined();
+
+    const cleared = await vi.waitFor(async () => {
+      const attempt = await request<Session>(`/sessions/${session.id}/profile`, 'POST', { agent_config: { persona: null } });
+      if (attempt.code === 40001 && /idle/.test(attempt.msg)) throw new Error('still busy');
+      return attempt;
+    }, { timeout: 10000, interval: 150 });
+    expect(cleared.code, cleared.msg).toBe(0);
+    expect(cleared.data.agent_config.persona).toBeUndefined();
+    expect(profileOf().data().personaId).toBeUndefined();
+    expect(profileOf().data().systemPrompt).not.toContain('You are nia-director.');
+    await manager.close(session.id);
+    const coldCleared = await request<Session>(`/sessions/${session.id}`);
+    expect(coldCleared.data.agent_config.persona).toBeUndefined();
+    const clearedQuery = await request<{ items: { id: string; meta: { persona_id?: string } }[] }>('/sessions/query?page_size=50');
+    expect(clearedQuery.data.items.find((item) => item.id === session.id)?.meta.persona_id).toBeUndefined();
+  });
+
+  it('applies explicit profile, model and thinking as overrides on a persona switch', async () => {
+    const registration = server.core.accessor.get(IAgentProfileRegistry).register({ sourceId: 'persona-switch-fixture', priority: 40,
+      contribution: { profiles: [normalizeAgentProfile({ name: 'custom', definitionId: 'fixture:custom', description: 'Custom style', modelAlias: 'stub', tools: ['Read'], systemPrompt: () => 'Custom work style.' })] },
+    });
+    try {
+      await persona('nia-explicit');
+      const session = await create({ persona: undefined, metadata: { cwd: home } });
+      const applied = await request<Session>(`/sessions/${session.id}/profile`, 'POST', { agent_config: { persona: 'nia-explicit', profile: 'custom', model: 'stub', thinking: 'off' } });
+      expect(applied.code, applied.msg).toBe(0);
+      const profile = server.core.accessor.get(ISessionManager).get(session.id)!.accessor.get(IAgentLifecycleService).get('main')!.accessor.get(IAgentProfileService);
+      expect(applied.data.agent_config.persona?.id).toBe('nia-explicit');
+      expect(profile.data()).toMatchObject({ personaId: 'nia-explicit', profileName: 'custom', modelAlias: 'stub', thinkingLevel: 'off' });
+      expect(profile.data().personaOverrides).toEqual({ profile: 'custom', model: 'stub', thinking: 'off' });
+      expect(profile.data().systemPrompt).toContain('You are nia-explicit.');
+      expect(profile.data().systemPrompt).toContain('Custom work style.');
+    } finally { await registration.dispose(); }
+  });
+
+  it('rejects persona changes while busy, for unknown or archived personas, and on execution or driver bindings', async () => {
+    await persona('busy-target');
+    await server.core.accessor.get(IPersonaStore).put({ id: 'archived-target', name: 'Archived', description: 'You are archived.' });
+    await request('/personas/archived-target:archive', 'POST', { archived: true });
+    const session = await create({ persona: undefined, agent_config: { model: 'stub' }, metadata: { cwd: home } });
+    const agent = server.core.accessor.get(ISessionManager).get(session.id)!.accessor.get(IAgentLifecycleService).get('main')!;
+
+    const missing = await request(`/sessions/${session.id}/profile`, 'POST', { agent_config: { persona: 'missing-persona' } });
+    expect(missing.code).toBe(40425);
+    const archived = await request(`/sessions/${session.id}/profile`, 'POST', { agent_config: { persona: 'archived-target' } });
+    expect(archived.code).toBe(40001);
+    expect(archived.msg).toMatch(/archived/i);
+    const combined = await request(`/sessions/${session.id}/profile`, 'POST', { agent_config: { persona: 'busy-target', execution: { executor: 'native' } } });
+    expect(combined.code).toBe(40001);
+    expect(combined.msg).toMatch(/executor/i);
+
+    agent.accessor.get(IEventBus).publish(new TurnStarted({ turnId: 11, origin: { kind: 'user' } }));
+    const busy = await request(`/sessions/${session.id}/profile`, 'POST', { agent_config: { persona: 'busy-target' } });
+    expect(busy.code).toBe(40001);
+    expect(busy.msg).toMatch(/idle/);
+    const busyClear = await request(`/sessions/${session.id}/profile`, 'POST', { agent_config: { persona: null } });
+    expect(busyClear.code).toBe(40001);
+    expect(busyClear.msg).toMatch(/idle/);
+    agent.accessor.get(IEventBus).publish(new TurnEnded({ turnId: 11, reason: 'cancelled' }));
+    const idle = await request(`/sessions/${session.id}/profile`, 'POST', { agent_config: { persona: 'busy-target' } });
+    expect(idle.code, idle.msg).toBe(0);
+
+    const profile = agent.accessor.get(IAgentProfileService);
+    await profile.bind({ execution: { executor: 'native' } });
+    const executionBound = await request(`/sessions/${session.id}/profile`, 'POST', { agent_config: { persona: null } });
+    expect(executionBound.code).toBe(40001);
+    expect(executionBound.msg).toMatch(/executor/i);
+  });
+
+  it('rejects persona changes on room member conversations', async () => {
+    await persona();
+    await persona('other');
+    const rooms = server.core.accessor.get(IRoomService);
+    const room = await rooms.create({ name: 'Persona switch room', workspace: home, members: [{ personaId: 'example', muted: true }, { personaId: 'other', muted: true }] });
+    const memberId = room.members[0]!.sessionId;
+    const rejected = await request(`/sessions/${memberId}/profile`, 'POST', { agent_config: { persona: 'other' } });
+    expect(rejected.code).toBe(40001);
+    expect(rejected.msg).toMatch(/room/i);
+    const cleared = await request(`/sessions/${memberId}/profile`, 'POST', { agent_config: { persona: null } });
+    expect(cleared.code).toBe(40001);
+  });
+
+  it('accepts agent_config.persona as the creation-time persona alias and rejects conflicting or unknown ids', async () => {
+    await persona();
+    const aliased = await request<Session>('/sessions', 'POST', { agent_config: { persona: 'example' }, metadata: { cwd: home } });
+    expect(aliased.code, aliased.msg).toBe(0);
+    expect(aliased.data.agent_config.persona?.id).toBe('example');
+    const conflict = await request('/sessions', 'POST', { persona: 'example', agent_config: { persona: 'other' }, metadata: { cwd: home } });
+    expect(conflict.code).toBe(40001);
+    const same = await request<Session>('/sessions', 'POST', { persona: 'example', agent_config: { persona: 'example' }, metadata: { cwd: home } });
+    expect(same.code, same.msg).toBe(0);
+    expect(same.data.agent_config.persona?.id).toBe('example');
+    const missing = await request('/sessions', 'POST', { agent_config: { persona: 'missing-persona' }, metadata: { cwd: home } });
+    expect(missing.code).toBe(40425);
+  });
+
+  it('publishes session.meta.updated when switching persona via agent_config', async () => {
+    await persona('nia-live');
+    const session = await create({ persona: undefined, metadata: { cwd: home } });
+    const metaEvents: { sessionId?: string }[] = [];
+    const sub = server.core.accessor.get(IEventService).subscribe((event) => {
+      if (event.type === 'session.meta.updated') {
+        const payload = (event as { payload?: { sessionId?: string } }).payload;
+        metaEvents.push({ sessionId: payload?.sessionId });
+      }
+    });
+    try {
+      const applied = await request<Session>(`/sessions/${session.id}/profile`, 'POST', { agent_config: { persona: 'nia-live' } });
+      expect(applied.code, applied.msg).toBe(0);
+      expect(metaEvents.some((entry) => entry.sessionId === session.id)).toBe(true);
+    } finally {
+      void sub.dispose();
+    }
+  });
 });

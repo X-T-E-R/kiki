@@ -7,6 +7,10 @@ import {
   IAgentPermissionModeService,
   IAgentPlanService,
   IAgentProfileService,
+  IEventService,
+  ISessionActivityView,
+  ISessionMetadata,
+  MAIN_AGENT_ID,
   ProfileError,
   type IAgentScopeHandle,
   type ISessionScopeHandle,
@@ -16,6 +20,8 @@ import type {
   SessionAgentConfigCreate,
   SessionAgentConfigPartial,
 } from '@kiki/agent-core-v2/app/sessionLegacy/sessionProtocol';
+import { IPersonaStore } from '@kiki/agent-core-v2/app/persona/personaStore';
+import { SessionMetaUpdated } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetaEvents';
 
 import { ensureMainAgent } from '../transport/mainAgent';
 
@@ -35,8 +41,67 @@ export async function applySessionAgentConfig(
   const agent = await ensureMainAgent(session);
 
   const profile = agent.accessor.get(IAgentProfileService);
-  const execution = agentConfig.execution ?? ((agentConfig.model !== undefined || requestedThinking !== undefined) && agentConfig.profile === undefined
-    ? profile.data().execution?.selection : undefined);
+  let personaConsumed = false;
+  if (agentConfig.persona !== undefined) {
+    if (agentConfig.execution !== undefined) {
+      throw new Error2(ErrorCodes.REQUEST_INVALID, 'A persona change cannot be combined with an executor selection; apply one change at a time');
+    }
+    const custom = (await session.accessor.get(ISessionMetadata).read()).custom;
+    if (custom?.['room_member_of'] !== undefined) {
+      throw new Error2(ErrorCodes.REQUEST_INVALID, 'Room member personas follow their room membership; update the room instead');
+    }
+    const activity = session.accessor.get(ISessionActivityView);
+    const state = profile.data();
+    if (state.driver === 'external') {
+      throw new Error2(ErrorCodes.REQUEST_INVALID, 'Externally driven conversations manage their persona on the owning client');
+    }
+    if (state.execution !== undefined) {
+      throw new Error2(ErrorCodes.REQUEST_INVALID, 'Conversations bound to an executor selection cannot change persona; clear the executor selection first');
+    }
+    if (agentConfig.persona !== null) {
+      const personas = session.accessor.get(IPersonaStore);
+      if (await personas.get(agentConfig.persona) === undefined) {
+        throw new ProfileError('persona.unknown', `Unknown persona: "${agentConfig.persona}"`, { persona: agentConfig.persona });
+      }
+      if ((await personas.getState(agentConfig.persona))?.archived === true) {
+        throw new Error2(ErrorCodes.REQUEST_INVALID, 'Restore the archived persona before selecting it.');
+      }
+    }
+    const assertIdle = (): void => {
+      if (activity.state().busy) {
+        throw new Error2(ErrorCodes.REQUEST_INVALID, 'Wait for this conversation to become idle before changing its persona.');
+      }
+    };
+    assertIdle();
+    try {
+      await profile.bind({
+        persona: agentConfig.persona,
+        profile: agentConfig.profile ?? undefined,
+        model: agentConfig.model === undefined || agentConfig.model === '' ? undefined : agentConfig.model,
+        thinking: requestedThinking === null ? undefined : requestedThinking,
+        strictThinking: typeof requestedThinking === 'string',
+      }, assertIdle);
+    } catch (error) {
+      if (error instanceof ProfileError && (error as { code?: unknown }).code !== 'persona.unknown') {
+        throw new Error2(ErrorCodes.REQUEST_INVALID, error.message);
+      }
+      throw error;
+    }
+    session.accessor.get(IEventService).publish(
+      new SessionMetaUpdated({
+        payload: {
+          agentId: MAIN_AGENT_ID,
+          sessionId: session.id,
+          patch: {},
+        },
+      }),
+    );
+    personaConsumed = true;
+  }
+  const execution = !personaConsumed
+    ? agentConfig.execution ?? ((agentConfig.model !== undefined || requestedThinking !== undefined) && agentConfig.profile === undefined
+      ? profile.data().execution?.selection : undefined)
+    : undefined;
   let selectionConsumed = false;
   if (execution !== undefined) {
     if (agent.accessor.get(IAgentExecutionService).status().state !== 'idle') {
@@ -49,9 +114,9 @@ export async function applySessionAgentConfig(
     if (permission !== undefined) agent.accessor.get(IAgentPermissionModeService).setMode(permission);
     selectionConsumed = true;
   }
-  let thinkingConsumed = selectionConsumed;
+  let thinkingConsumed = selectionConsumed || personaConsumed;
   const currentProfile = profile.data().profileName ?? DEFAULT_AGENT_PROFILE_NAME;
-  if (!selectionConsumed && agentConfig.profile !== undefined && currentProfile !== agentConfig.profile) {
+  if (!personaConsumed && !selectionConsumed && agentConfig.profile !== undefined && currentProfile !== agentConfig.profile) {
     try {
       const current = profile.data();
       const requestedModel = agentConfig.model === '' ? undefined : agentConfig.model;
@@ -77,10 +142,10 @@ export async function applySessionAgentConfig(
       throw error;
     }
   }
-  if (agentConfig.profile !== undefined && currentProfile === agentConfig.profile && profile.data().personaId !== undefined) {
+  if (!personaConsumed && agentConfig.profile !== undefined && currentProfile === agentConfig.profile && profile.data().personaId !== undefined) {
     profile.update({ personaOverrides: { ...profile.data().personaOverrides, profile: agentConfig.profile } });
   }
-  if (!selectionConsumed && agentConfig.model !== undefined && agentConfig.model !== '') {
+  if (!personaConsumed && !selectionConsumed && agentConfig.model !== undefined && agentConfig.model !== '') {
     await profile.setModel(agentConfig.model);
   }
   if (requestedThinking === null && !thinkingConsumed) {

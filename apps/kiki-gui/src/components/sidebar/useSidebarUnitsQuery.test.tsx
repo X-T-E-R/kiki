@@ -64,7 +64,7 @@ let root: Root;
 
 beforeEach(() => {
   container = document.createElement('div');
-  document.body.appendChild(container);
+  document.body.append(container);
   root = createRoot(container);
 });
 
@@ -264,5 +264,13 @@ describe('useSidebarUnitsQuery', () => {
     // 40922 PAGE_TOKEN_MISMATCH rebases head cleanly.
     await act(async () => { await controller.fetchNextPage(); });
     expect(controller.units.map(typedUnitKey)).toEqual(['s:s_top', 's:s_mid']);
+
+    // Persona switch publishes session.metaUpdated with empty patch -> invalidates persona-session-heads.
+    queryClient.setQueryData(['persona-session-heads', 'scope', 10, 'hide'], { nia: { items: [], total: 0 } });
+    expect(queryClient.getQueryState(['persona-session-heads', 'scope', 10, 'hide'])?.isInvalidated).toBe(false);
+    await act(async () => {
+      handlers.get('session.metaUpdated')?.({ sessionId: 's_top', patch: {} });
+    });
+    expect(queryClient.getQueryState(['persona-session-heads', 'scope', 10, 'hide'])?.isInvalidated).toBe(true);
   });
 });

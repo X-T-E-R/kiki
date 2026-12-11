@@ -2664,12 +2664,24 @@ export class SessionController {
     return this.ephemeralHint === false || this.shell.session?.ephemeral === false;
   }
 
-  handleSessionRecord = (record: Session): void => {
+  private authoritativePersonaUpdatedAt: string | undefined;
+
+  handleSessionRecord = (
+    record: Session,
+    options?: { readonly authoritative?: boolean },
+  ): void => {
     if (record.id !== this.sessionId || this.closed) return;
+    const authoritative = options?.authoritative === true;
     const current = this.shell.session;
-    if (current === undefined || record.updated_at >= current.updated_at) {
+    if (authoritative || current === undefined || record.updated_at >= current.updated_at) {
       if (record.ephemeral !== undefined) this.setEphemeralHint(record.ephemeral);
-      this.setSessionView(setSessionRecord(this.sessionView(), record));
+      if (authoritative) {
+        this.authoritativePersonaUpdatedAt = record.updated_at;
+      }
+      const preservePersona = !authoritative
+        && this.authoritativePersonaUpdatedAt !== undefined
+        && record.updated_at <= this.authoritativePersonaUpdatedAt;
+      this.setSessionView(setSessionRecord(this.sessionView(), record, { authoritative, preservePersona }));
     }
   };
 
@@ -2918,7 +2930,7 @@ export class SessionController {
   async refreshSession(): Promise<void> {
     try {
       const record = await this.client.getSession(this.sessionId);
-      if (!this.closed) this.handleSessionRecord(record);
+      if (!this.closed) this.handleSessionRecord(record, { authoritative: true });
     } catch {
       // Best-effort: the next snapshot/poll repaints the binding regardless.
     }

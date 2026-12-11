@@ -545,9 +545,16 @@ export function registerSessionsRoutes(
             }
             externalConnectionId = externalMark.connectionId;
           }
+          if (body.persona !== undefined && body.agent_config?.persona !== undefined && body.agent_config.persona !== null && body.agent_config.persona !== body.persona) {
+            throw new Error2(ErrorCodes.REQUEST_INVALID, 'Conflicting persona and agent_config.persona values');
+          }
+          const personaId = body.persona ?? (typeof body.agent_config?.persona === 'string' ? body.agent_config.persona : undefined);
           const personaStore = core.accessor.get(IPersonaStore);
-          const persona = body.persona === undefined ? undefined : await personaStore.get(body.persona);
-          const personaState = body.persona === undefined ? undefined : await personaStore.getState(body.persona);
+          const persona = personaId === undefined ? undefined : await personaStore.get(personaId);
+          if (personaId !== undefined && persona === undefined) {
+            throw new ProfileError('persona.unknown', `Unknown persona: "${personaId}"`, { persona: personaId });
+          }
+          const personaState = personaId === undefined ? undefined : await personaStore.getState(personaId);
           if (personaState?.archived === true) {
             throw new Error2(ErrorCodes.REQUEST_INVALID, 'Restore the archived persona before starting a conversation.');
           }
@@ -631,9 +638,9 @@ export function registerSessionsRoutes(
               sourceRoot: worktree.repo.sourceRoot, baseRef: worktree.base.ref,
             },
             mainAgentBinding: externalConnectionId !== undefined
-              ? { driver: 'external', persona: body.persona, profile: body.agent_config?.profile,
+              ? { driver: 'external', persona: personaId, profile: body.agent_config?.profile,
                   execution: body.agent_config?.execution }
-              : body.persona === undefined
+              : personaId === undefined
                 && body.agent_config?.execution === undefined
                 && body.agent_config?.model === undefined
                 && body.agent_config?.profile === undefined
@@ -644,9 +651,9 @@ export function registerSessionsRoutes(
                       ...body.agent_config.execution.overrides,
                       permission_mode: body.agent_config.permission_mode ?? body.agent_config.execution.overrides?.permission_mode,
                     } },
-                    persona: body.persona,
+                    persona: personaId,
                     profile: body.agent_config?.profile
-                      ?? (body.persona === undefined ? DEFAULT_AGENT_PROFILE_NAME : undefined),
+                      ?? (personaId === undefined ? DEFAULT_AGENT_PROFILE_NAME : undefined),
                     model: body.agent_config?.model,
                     thinking: body.agent_config?.thinking,
                     strictThinking: body.agent_config?.thinking !== undefined,
@@ -684,8 +691,8 @@ export function registerSessionsRoutes(
                 };
             await metadata.update({ custom });
           }
-          if (body.persona !== undefined && body.persona_home === true && body.ephemeral !== true) {
-            await core.accessor.get(IBotService).claimHomeSession(body.persona, handle.id).catch((error) => {
+          if (personaId !== undefined && body.persona_home === true && body.ephemeral !== true) {
+            await core.accessor.get(IBotService).claimHomeSession(personaId, handle.id).catch((error) => {
               requestLog(req)?.warn({ session_id: handle.id, error: toErrorMessage(error) }, 'daily chat claim skipped; conversation retained');
             });
           }
@@ -3114,6 +3121,9 @@ function mapSessionError(req: { id: string }, err: unknown): SessionErrorEnvelop
     return { ...errEnvelope(err.code, err.message, requestId), details: err.details };
   }
   if (err instanceof ProfileError) {
+    if ((err as { code?: unknown }).code === 'persona.unknown') {
+      return errEnvelope(ErrorCode.PERSONA_NOT_FOUND, err.message, requestId, err.stack);
+    }
     return errEnvelope(ErrorCode.VALIDATION_FAILED, err.message, requestId, err.stack);
   }
   if (isError2(err)) {

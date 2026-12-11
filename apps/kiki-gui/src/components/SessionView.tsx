@@ -12,7 +12,7 @@ import { Popover } from '@base-ui/react/popover';
 import { replaceEqualDeep, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useLocation, useMatch, useNavigate, useParams } from 'react-router-dom';
 
-import type { DeferredAppendTiming, MessageContent, PermissionMode, PromptPlanGate, PromptSkillActivation, PromptSubmission, Session, SessionPendingInteraction, SessionSeedMode } from '@kiki/protocol';
+import type { DeferredAppendTiming, MessageContent, PermissionMode, PersonaSummary, PromptPlanGate, PromptSkillActivation, PromptSubmission, Session, SessionPendingInteraction, SessionSeedMode } from '@kiki/protocol';
 import type { SelectionQuote } from '@kiki/session-core/composer';
 import { mediaFromContentParts, mediaRefWithAttachmentDetail } from '@kiki/session-core/composer/media';
 import { useEmbedMode } from '../embed/embedContext';
@@ -86,6 +86,7 @@ import { TimelineMenuRows, TimelineViewSwitch } from './message/TimelineViewSwit
 import { PersonaSessionIdentity } from './persona/PersonaSessionIdentity';
 import { PersonaSettingsDialog } from './persona/PersonaSettingsUpdate';
 import { sessionPersonaId } from './persona/personaSessionUtils';
+import { PERSONAS_QUERY_KEY } from './persona/usePersonas';
 import { WorktreeMark } from './WorktreeMark';
 import { PromotedFromMark } from './PromotedFromMark';
 import { BtwFloatingCard } from './fork/BtwFloatingCard';
@@ -3757,11 +3758,170 @@ const SessionWorkspace = memo(function SessionWorkspace({
     }
     setExecutionSwitchConfirm(next);
   }, [applyPendingExecution, boundExecution, cancelPendingExecution, canonicalModel, currentBoundModel, handleEffortChange, pendingExecution, modelOverride, effortOverride, modelTouched, effortTouched, state.blocks, state.hasMoreHistory, state.loaded, t]);
+  const isRoomMemberSession = typeof state.session?.metadata?.['room_member_of'] === 'string';
+  const currentSessionPersona = state.session?.agent_config?.persona;
+  const personaSwitchInFlightRef = useRef(false);
+  const personaSwitchSessionRef = useRef(sessionId);
+  personaSwitchSessionRef.current = sessionId;
+
+  const syncUpdatedSession = useCallback((updated: Session | undefined) => {
+    const validRecord = updated !== undefined && updated !== null && typeof updated === 'object' && 'id' in updated;
+    if (validRecord) {
+      if (typeof controller?.handleSessionRecord === 'function') {
+        controller.handleSessionRecord(updated, { authoritative: true });
+      } else {
+        void controller?.refreshSession();
+      }
+      queryClient.setQueriesData<SessionListData>({ queryKey: ['sessions'] }, (old) =>
+        old === undefined || !Array.isArray(old.pages)
+          ? old
+          : {
+              ...old,
+              pages: old.pages.map((page) => (!Array.isArray(page?.items) ? page : {
+                ...page,
+                items: page.items.map((item) => (item.id === sessionId ? updated : item)),
+              })),
+            },
+      );
+      if (queryClient.getQueryData(['session', sessionId]) !== undefined) {
+        queryClient.setQueryData<Session>(['session', sessionId], updated);
+      }
+      queryClient.setQueriesData<Session>({ queryKey: ['thread-ref'] }, (old) =>
+        old !== undefined && old.id === sessionId ? updated : old,
+      );
+    } else {
+      void controller?.refreshSession();
+    }
+    invalidatePersonaSessionLists(queryClient);
+    void queryClient.invalidateQueries({ queryKey: ['sessions', 'sidebar-units'] });
+    void queryClient.invalidateQueries({ queryKey: ['sessions', 'sidebar-units-pinned'] });
+    void queryClient.invalidateQueries({ queryKey: ['sessions', sessionId, 'persona-settings'] });
+  }, [controller, queryClient, sessionId]);
+
+  useEffect(() => {
+    const events = client.klient?.events;
+    if (events === undefined || typeof events.on !== 'function') return undefined;
+    const subscription = events.on('session.metaUpdated', (event) => {
+      if (event.sessionId !== sessionId) return;
+      if (event.patch === undefined || Object.keys(event.patch).length > 0) return;
+      void controller?.refreshSession();
+      invalidatePersonaSessionLists(queryClient);
+      void queryClient.invalidateQueries({ queryKey: ['sessions', sessionId, 'persona-settings'] });
+    });
+    return () => { subscription.dispose(); };
+  }, [client, controller, queryClient, sessionId]);
+
+  const commitPersonaChange = useCallback(async (
+    agentConfig: { readonly persona: string | null; readonly profile?: string },
+    options?: { readonly toastName?: string; readonly targetProfile?: string; readonly silentToast?: boolean },
+  ): Promise<boolean> => {
+    if (personaSwitchInFlightRef.current) return false;
+    personaSwitchInFlightRef.current = true;
+    const targetSessionId = sessionId;
+    try {
+      const updated = await client.updateSessionProfile(targetSessionId, { agent_config: agentConfig });
+      if (personaSwitchSessionRef.current !== targetSessionId) return false;
+      cancelPendingRuntimeControls();
+      syncUpdatedSession(updated);
+      if (options?.silentToast !== true) {
+        if (agentConfig.persona !== null) {
+          const name = updated?.agent_config?.persona?.name ?? options?.toastName ?? agentConfig.persona;
+          pushToast({ tone: 'success', text: t('persona.switchSuccess', { name }) });
+        } else if (options?.targetProfile !== undefined) {
+          pushToast({ tone: 'success', text: t('persona.clearedWithProfileToast', { profile: options.targetProfile }) });
+        } else {
+          pushToast({ tone: 'success', text: t('persona.clearedToast') });
+        }
+      }
+      return true;
+    } catch (error: unknown) {
+      if (personaSwitchSessionRef.current === targetSessionId) {
+        pushToast({ tone: 'error', text: t('persona.switchFailed', { detail: errorText(locale, error) }) });
+      }
+      return false;
+    } finally {
+      personaSwitchInFlightRef.current = false;
+    }
+  }, [cancelPendingRuntimeControls, client, locale, sessionId, syncUpdatedSession, t]);
+
+  const handleSessionPersonaChange = useCallback((nextPersonaId: string | undefined) => {
+    if (nextPersonaId === currentSessionPersona?.id) return;
+    if (nextPersonaId !== undefined) {
+      if (!isNativeExecutor(boundExecution.executor)) {
+        const engine = executorCatalog.find((item) => item.id === boundExecution.executor)?.label ?? boundExecution.executor;
+        pushToast({
+          tone: 'error',
+          text: t('persona.switchRequiresNative', { engine, native: t('composer.agentDefaultName') }),
+        });
+        return;
+      }
+      const toastName = queryClient
+        .getQueriesData<readonly PersonaSummary[]>({ queryKey: PERSONAS_QUERY_KEY })
+        .flatMap(([, list]) => list ?? [])
+        .find((entry) => entry.id === nextPersonaId)?.name;
+      void commitPersonaChange({ persona: nextPersonaId }, { toastName });
+      return;
+    }
+    void commitPersonaChange({ persona: null });
+  }, [boundExecution.executor, commitPersonaChange, currentSessionPersona?.id, executorCatalog, queryClient, t]);
+
+  const handlePersonaExecutionSelect = useCallback((selection: ExecutionChoice) => {
+    if (isNativeExecutor(selection.executor) && selection.profile_file === undefined) {
+      const namedProfile =
+        selection.profile !== undefined && selection.profile !== '' && selection.profile !== DEFAULT_AGENT_PROFILE
+          ? selection.profile
+          : undefined;
+      void commitPersonaChange(
+        namedProfile !== undefined ? { persona: null, profile: namedProfile } : { persona: null },
+        { targetProfile: namedProfile },
+      );
+      return;
+    }
+    if (state.loaded && !sessionHasStartedConversation(state.blocks, state.hasMoreHistory)) {
+      void commitPersonaChange({ persona: null }, { silentToast: true }).then((cleared) => {
+        if (cleared) applyPendingExecution(selection);
+      });
+      return;
+    }
+    setExecutionSwitchConfirm(selection);
+  }, [applyPendingExecution, commitPersonaChange, state.blocks, state.hasMoreHistory, state.loaded]);
+
+  const sessionPersonaPick = useMemo(
+    () => (
+      !isRoomMemberSession &&
+      externalClient === undefined &&
+      state.session !== undefined &&
+      typeof client.updateSessionProfile === 'function'
+        ? {
+            value: currentSessionPersona,
+            onChange: handleSessionPersonaChange,
+            onSelectExecution: handlePersonaExecutionSelect,
+          }
+        : undefined
+    ),
+    [
+      client,
+      currentSessionPersona,
+      externalClient,
+      handlePersonaExecutionSelect,
+      handleSessionPersonaChange,
+      isRoomMemberSession,
+      state.session,
+    ],
+  );
+
   const confirmExecutionSwitchRun = useCallback(() => {
     if (executionSwitchConfirm === undefined) return;
-    applyPendingExecution(executionSwitchConfirm);
+    const target = executionSwitchConfirm;
     setExecutionSwitchConfirm(undefined);
-  }, [applyPendingExecution, executionSwitchConfirm]);
+    if (currentSessionPersona !== undefined) {
+      void commitPersonaChange({ persona: null }, { silentToast: true }).then((cleared) => {
+        if (cleared) applyPendingExecution(target);
+      });
+      return;
+    }
+    applyPendingExecution(target);
+  }, [applyPendingExecution, commitPersonaChange, currentSessionPersona, executionSwitchConfirm]);
   const refetchAgentProfiles = agentProfilesQuery.refetch;
   const handleContextRebuild = useCallback(async () => {
     const result = await client.rebuildContext(sessionId);
@@ -6294,6 +6454,7 @@ boundExecution,
             onChangeModel={handleModelChange}
             onChangeAgentProfile={handleAgentProfileChange}
             onChangeExecution={handleExecutionChange}
+            personaPick={sessionPersonaPick}
             onRebuildContext={handleContextRebuild}
             onChangePermissionMode={handlePermissionChange}
             onChangePlanMode={handlePlanChange}
@@ -6345,6 +6506,7 @@ boundExecution,
     executionPending,
     composerExecutionGrants,
     handleExecutionChange,
+    sessionPersonaPick,
     cancelPendingExecution,
     permissionMode,
     planMode,

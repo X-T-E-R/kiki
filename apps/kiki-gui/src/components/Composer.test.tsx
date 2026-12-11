@@ -1007,6 +1007,38 @@ describe('Composer execution control', () => {
     expect(onPersona).toHaveBeenCalledWith(undefined);
   });
 
+  it('delegates profile picks while a persona is active through personaPick.onSelectExecution without firing dual callbacks', async () => {
+    const onPersona = vi.fn();
+    const onSelectExecution = vi.fn();
+    const onChangeExecution = vi.fn();
+    const { container } = await renderComposer({
+      ...PROFILE_SELECT_PROPS,
+      onChangeExecution,
+      personaPick: {
+        value: { id: 'xiao-you', name: '小柚' },
+        onChange: onPersona,
+        onSelectExecution,
+      },
+    });
+    await click(await waitForProfileTrigger(container));
+    // While a persona is active, only the persona row is marked selected — not native Kiki.
+    expect(container.querySelector('[data-execution-bare="native"]')?.getAttribute('aria-selected')).toBe('false');
+    expect(container.querySelector('[data-composer-persona-option="xiao-you"] button')?.getAttribute('aria-selected')).toBe('true');
+
+    const row = container.querySelector<HTMLElement>('[data-execution-profile="grok-only"]')!;
+    await click(row);
+    expect(onSelectExecution).toHaveBeenCalledExactlyOnceWith({
+      executor: 'native',
+      profile: 'grok-only',
+      profile_file: undefined,
+      overrides: undefined,
+      external_connection_id: undefined,
+      external_connection_name: undefined,
+    });
+    expect(onPersona).not.toHaveBeenCalled();
+    expect(onChangeExecution).not.toHaveBeenCalled();
+  });
+
   it('shows rebuild context in the ＋ menu and calls it only after confirmation', async () => {
     const onRebuildContext = vi.fn(async () => ({ changed: true }));
     const { container } = await renderComposer({ sessionId: 'session-1', ...PROFILE_SELECT_PROPS, onRebuildContext });

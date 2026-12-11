@@ -1524,11 +1524,11 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     }
     const lease = remoteConnections.lease(record.id);
     const bodyDeadlineMs = operation === 'syncDeviceKey' || operation === 'syncCredentialsMerge' ? 30_000 : 120_000;
-    const callSignal = AbortSignal.any([lease.signal, AbortSignal.timeout(bodyDeadlineMs)]);
+    const bodySignal = AbortSignal.any([lease.signal, AbortSignal.timeout(bodyDeadlineMs)]);
     try {
-      const response = await remoteConnections.forward(record.id, { operation, body, params }, callSignal);
+      const response = await remoteConnections.forward(record.id, { operation, body, params }, lease.signal);
       const limitBytes = operation === 'syncFilesExport' || operation === 'syncFilesImport' ? 96 * 1024 * 1024 : 64 * 1024 * 1024;
-      const parsed = (await readBoundedJsonBody(response, limitBytes, callSignal).catch(() => ({}))) as {
+      const parsed = (await readBoundedJsonBody(response, limitBytes, bodySignal).catch(() => ({}))) as {
         readonly code?: number;
         readonly msg?: string;
         readonly data?: T;

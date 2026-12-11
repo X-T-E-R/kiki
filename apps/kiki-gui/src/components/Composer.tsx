@@ -871,13 +871,21 @@ function ComposerFull({
   /** Profile picked in the select; the parent owns the confirm/pending flow. */
   onChangeAgentProfile?: (name: string) => void;
   /**
-   * /new only: the agent chip also offers personas. A picked persona replaces
-   * the chip's label with its face and name on a paper chip; picking a profile
-   * (or "no persona") clears it. Omit to keep the chip profile-only.
+   * Agent chip persona controls (`/new` draft and live main sessions). A picked
+   * persona replaces the chip's label with its face and name on a paper chip;
+   * picking a profile (or clearing the persona) switches back. Omit for views
+   * that do not allow persona switching (subagents, room seats).
    */
   personaPick?: {
     readonly value: PersonaAvatarData | undefined;
     readonly onChange: (id: string | undefined) => void;
+    /**
+     * Optional atomic handler when the user picks a profile or execution while
+     * a persona is active. Live sessions use this to send a single atomic
+     * `{ persona: null, profile }` request instead of firing `onChange(undefined)`
+     * followed by `onChangeExecution(next)`.
+     */
+    readonly onSelectExecution?: (next: ExecutionChoice) => void;
   };
   onRebuildContext?: () => Promise<{ readonly changed: boolean }>;
   onChangePermissionMode: (mode: PermissionMode) => void;
@@ -3847,9 +3855,9 @@ function ComposerFull({
     onChangeGoalObjective,
   };
 
-  // A picked persona rides the chip (personaPick.value) on /new; the panel
-  // behind it offers both execution profiles and direct persona selection,
-  // while the persona's own manager is reached from its dedicated surface.
+  // A picked persona rides the chip (personaPick.value) on /new and eligible
+  // live main sessions; the panel behind it offers both execution profiles and
+  // direct persona selection.
   const pickedPersona = personaPick?.value;
 
   const contextRatio = contextUsage !== undefined && contextUsage.used !== undefined && contextUsage.limit > 0
@@ -3885,6 +3893,10 @@ function ComposerFull({
           busy={busy}
           disabled={variant === 'subagent' && disabled}
           onChange={(next) => {
+            if (pickedPersona !== undefined && personaPick?.onSelectExecution !== undefined) {
+              personaPick.onSelectExecution(next);
+              return;
+            }
             if (pickedPersona !== undefined) personaPick?.onChange(undefined);
             onChangeExecution(next);
           }}
@@ -3916,6 +3928,15 @@ function ComposerFull({
           busy={busy}
           disabled={variant === 'subagent' && disabled}
           onChange={(next) => {
+            if (
+              pickedPersona !== undefined
+              && next.profile === undefined
+              && next.profile_file === undefined
+              && personaPick?.onSelectExecution !== undefined
+            ) {
+              personaPick.onSelectExecution(next);
+              return;
+            }
             if (next.profile === undefined && next.profile_file === undefined) {
               personaPick?.onChange(undefined);
             }

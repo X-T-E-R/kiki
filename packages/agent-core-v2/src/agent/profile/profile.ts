@@ -291,7 +291,7 @@ export interface BindAgentInput {
   readonly lockedExecutorId?: string;
   readonly toolOverride?: ToolBindingOverride;
   readonly memoryReadContext?: import('#/app/memory/memorySnapshot').MemoryPersonaContext;
-  readonly persona?: string;
+  readonly persona?: string | null;
   readonly personaSnapshot?: import('@kiki/agent-profiles/personaFile').PersonaSnapshot;
   readonly personaOverrides?: NonNullable<ProfileData['personaOverrides']>;
   readonly roomPrompt?: string;

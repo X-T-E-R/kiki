@@ -9615,6 +9615,62 @@ describe('terminal-facing transcript facts', () => {
     expect(afterReverseStale.session?.agent_config.model).toBe('axon-message/gemini-4-carbon');
   });
 
+  it('clears and switches persona authoritatively without sticking old persona or transcriptModel, and blocks stale list polls from resurrecting it', () => {
+    const withPersona = setSessionRecord(createViewState(session.id), {
+      ...session,
+      agent_config: {
+        model: 'persona-a-model',
+        profile: 'agent',
+        persona: { id: 'nia', name: '妮娅' },
+      },
+    });
+    const withTranscriptModel = projectAgentTranscriptView(withPersona, 'main', emptySnapshot({
+      meta: { agent: { model: 'persona-a-model', thinkingEffort: 'high' } },
+    }));
+    expect(withTranscriptModel.session?.agent_config.persona?.id).toBe('nia');
+    expect(withTranscriptModel.model).toBe('persona-a-model');
+
+    // Authoritative clear (persona omitted) drops persona and adopts the new profile/model.
+    const cleared = setSessionRecord(withTranscriptModel, {
+      ...session,
+      agent_config: {
+        model: 'regular-model',
+        profile: 'reviewer',
+      },
+    }, { authoritative: true });
+    expect(cleared.session?.agent_config.persona).toBeUndefined();
+    expect(cleared.session?.agent_config.profile).toBe('reviewer');
+    expect(cleared.profile).toBe('reviewer');
+    expect(cleared.model).toBe('regular-model');
+    expect(cleared.transcriptModel).toBe('regular-model');
+
+    // A stale non-authoritative list poll with preservePersona must not resurrect the cleared persona,
+    // while still adopting fresh non-identity fields like title.
+    const afterStalePoll = setSessionRecord(cleared, {
+      ...session,
+      title: 'Renamed title',
+      agent_config: {
+        model: 'persona-a-model',
+        persona: { id: 'nia', name: '妮娅' },
+      },
+    }, { preservePersona: true });
+    expect(afterStalePoll.session?.agent_config.persona).toBeUndefined();
+    expect(afterStalePoll.session?.title).toBe('Renamed title');
+
+    // Authoritative switch from regular thread to another persona updates persona and model.
+    const switched = setSessionRecord(afterStalePoll, {
+      ...session,
+      agent_config: {
+        model: 'persona-b-model',
+        profile: 'agent',
+        persona: { id: 'xiao-you', name: '小柚' },
+      },
+    }, { authoritative: true });
+    expect(switched.session?.agent_config.persona?.id).toBe('xiao-you');
+    expect(switched.model).toBe('persona-b-model');
+    expect(switched.profile).toBe('agent');
+  });
+
   it('preserves checkpoint-projected planMode across partial cold transcript resets while clearing on live exits', () => {
     const coldShell = applyTranscriptShell(session.id, {
       session: {

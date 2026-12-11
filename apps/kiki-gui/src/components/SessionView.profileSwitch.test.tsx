@@ -30,9 +30,13 @@ import { ConversationShell } from './ConversationShell';
 import { SessionRouteView } from './SessionView';
 import { resolveCompiledGuiStylesheet } from '../testSupport/compiledGuiStylesheet';
 
-const { listNamedAgentProfiles, listModels, sendPrompt, submitPrompt, steerQueued, sendPromptNow, promptResult, fixture, abort, getExecutorModels, switchAgentModel, recoverAgentModelSwitch } = vi.hoisted(() => ({
+const { getConfig, listNamedAgentProfiles, listModels, listExecutors, listPersonas, updateSessionProfile, sendPrompt, submitPrompt, steerQueued, sendPromptNow, promptResult, fixture, abort, getExecutorModels, switchAgentModel, recoverAgentModelSwitch } = vi.hoisted(() => ({
+  getConfig: vi.fn(),
   listNamedAgentProfiles: vi.fn(),
   listModels: vi.fn(),
+  listExecutors: vi.fn(),
+  listPersonas: vi.fn(),
+  updateSessionProfile: vi.fn(),
   sendPrompt: vi.fn(),
   submitPrompt: vi.fn(),
   steerQueued: vi.fn(),
@@ -62,11 +66,14 @@ vi.mock('../host', () => ({ useHost: () => ({ kind: 'browser' }) }));
 vi.mock('../state/connection', () => {
   const client = {
     sessionView: () => ({}),
-    getConfig: () => Promise.resolve({}),
+    getConfig,
     listNamedAgentProfiles,
+    listPersonas,
+    updateSessionProfile,
     getSessionGoal: () => Promise.resolve(null),
     getAgentCapabilities: () => Promise.resolve({ context: 'live', available: false, targets: [] }),
     listModels,
+    listExecutors,
     switchAgentModel,
     recoverAgentModelSwitch,
     listAgentModelSwitches: () => Promise.resolve(fixture.switches),
@@ -111,14 +118,20 @@ vi.mock('@kiki/session-core/session', async (importOriginal) => {
       'session-a',
       { ephemeral: true },
     );
+    private readonly listeners = new Set<() => void>();
     readonly sessionId = 'session-a';
-    readonly subscribe = () => () => {};
+    readonly subscribe = (listener: () => void) => {
+      this.listeners.add(listener);
+      return () => { this.listeners.delete(listener); };
+    };
     readonly subscribeInterruptedPrompt = () => () => {};
-    readonly subscribeAgent = () => () => {};
-    // One state object identity, refreshed only when the fixture changes: a
-    // fresh object per call would re-enter every subscriber on each poll and
-    // spin React's update limit.
-    readonly state = {
+    readonly subscribeAgent = (_agentId: string, listener: () => void) => {
+      this.listeners.add(listener);
+      return () => { this.listeners.delete(listener); };
+    };
+    // One state object identity, refreshed only when the fixture or authoritative record changes:
+    // a fresh object per call would re-enter every subscriber on each poll and spin React's update limit.
+    state: import('@kiki/session-core/session').SessionViewState = {
       ...actual.createViewState('session-a'),
       loaded: true,
       transcriptReady: true,
@@ -141,6 +154,14 @@ vi.mock('@kiki/session-core/session', async (importOriginal) => {
     readonly getState = () => this.state;
     readonly getAgentState = () => this.state;
     setFocusedAgent() {}
+    handleSessionRecord(record: Session, options?: { readonly authoritative?: boolean }) {
+      const next = actual.setSessionRecord(this.state, record, options);
+      this.state = next;
+      fixture.session = next.session;
+      fixture.profile = next.profile ?? 'agent';
+      fixture.model = next.model;
+      for (const listener of this.listeners) listener();
+    }
     // A real switch rebinds the agent, so the session record reports the new
     // profile on the next read. Without this the chip would keep naming the old
     // binding forever, which is a stub artefact rather than product behaviour.
@@ -159,10 +180,14 @@ vi.mock('@kiki/session-core/session', async (importOriginal) => {
       const carried = (input as { execution?: { profile?: string } }).execution?.profile;
       if (carried !== undefined) {
         fixture.profile = carried;
-        this.state.profile = carried;
-        if (this.state.session !== undefined) {
-          this.state.session = { ...this.state.session, agent_config: { ...this.state.session.agent_config, profile: carried } };
-        }
+        this.state = {
+          ...this.state,
+          profile: carried,
+          session: this.state.session === undefined
+            ? undefined
+            : { ...this.state.session, agent_config: { ...this.state.session.agent_config, profile: carried } },
+        };
+        for (const listener of this.listeners) listener();
       }
       return result;
     }
@@ -344,7 +369,40 @@ beforeEach(() => {
     fixture.switches.push({ input, receipt, revision: 0, originalBinding: { model: fixture.model ?? '', thinking: 'medium' }, queueIndex: fixture.switches.length });
     return receipt;
   });
+  getConfig.mockReset().mockResolvedValue({});
   listModels.mockReset().mockResolvedValue({ items: [] });
+  listExecutors.mockReset().mockResolvedValue({
+    items: [{ id: 'native', label: 'Kiki', status: 'ready', capabilities: {} }],
+  });
+  listPersonas.mockReset().mockResolvedValue([
+    { id: 'nia', name: '妮娅', title: '个人管家', job: '协助日常事务', pinned: false, hidden: false, archived: false },
+    { id: 'xiao-you', name: '小柚', title: '研发搭档', job: '代码与架构', pinned: false, hidden: false, archived: false },
+  ]);
+  updateSessionProfile.mockReset().mockImplementation(async (_sessionId: string, body: { agent_config?: { persona?: string | null; profile?: string; model?: string } }) => {
+    const current = fixture.session!;
+    const personasById: Record<string, { id: string; name: string; model: string }> = {
+      nia: { id: 'nia', name: '妮娅', model: 'fixture/nia-model' },
+      'xiao-you': { id: 'xiao-you', name: '小柚', model: 'fixture/xiao-you-model' },
+    };
+    const nextAgentConfig: Session['agent_config'] = { ...current.agent_config };
+    if (body.agent_config?.persona === null) {
+      delete nextAgentConfig.persona;
+      nextAgentConfig.profile = body.agent_config.profile ?? 'agent';
+      nextAgentConfig.model = body.agent_config.profile === 'reviewer' ? 'fixture/reviewer-model' : 'fixture/default-model';
+    } else if (typeof body.agent_config?.persona === 'string') {
+      const target = personasById[body.agent_config.persona];
+      nextAgentConfig.persona = target ? { id: target.id, name: target.name } : { id: body.agent_config.persona, name: body.agent_config.persona };
+      nextAgentConfig.profile = body.agent_config.profile ?? 'agent';
+      nextAgentConfig.model = target?.model ?? 'fixture/default-model';
+    }
+    return {
+      ...current,
+      id: 'session-a',
+      updated_at: '2026-10-20T00:00:01.000Z',
+      last_seq: 1,
+      agent_config: nextAgentConfig,
+    };
+  });
   getExecutorModels.mockReset().mockResolvedValue({
     executor_id: 'claude-acp', source: 'negotiated', provenance: 'acp_negotiation', revision: '1', apply_state: 'ready', observed_at: Date.now(),
     effective: {
@@ -1590,5 +1648,255 @@ describe('live model and effort controls', () => {
     await settle();
     expect(recoverAgentModelSwitch).toHaveBeenCalledWith('session-a', 'main', 'op-bad-effort', 'keep_original');
     expect(ui(container).querySelector('[data-binding-setting="failed"]')).toBeNull();
+  });
+});
+
+describe('live session bidirectional persona switching through ProfileSelect', () => {
+  beforeEach(() => {
+    fixture.busy = false;
+    fixture.profile = 'agent';
+    fixture.model = 'fixture/default-model';
+    fixture.session = {
+      id: 'session-a',
+      workspace_id: 'wd_alpha',
+      title: 'Polling thread',
+      updated_at: '2026-10-20T00:00:00.000Z',
+      last_seq: 1,
+      agent_config: { profile: 'agent', model: 'fixture/default-model' },
+      metadata: {},
+      usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0, total_cost_usd: 0, context_tokens: 0, context_limit: 0, turn_count: 1 },
+    } as unknown as Session;
+  });
+
+  it('switches a regular thread to a persona thread via a single profile update and refreshes the chip', async () => {
+    const { container } = await mount();
+    await click(profileTrigger(container));
+    await settle();
+
+    const niaOption = ui(container).querySelector<HTMLButtonElement>('[data-composer-persona-option="nia"] button');
+    expect(niaOption).not.toBeNull();
+    await click(niaOption);
+    await settle();
+
+    expect(updateSessionProfile).toHaveBeenCalledExactlyOnceWith('session-a', {
+      agent_config: { persona: 'nia' },
+    });
+    expect(ui(container).querySelector('[data-composer-persona-chip="nia"]')).not.toBeNull();
+    expect(profileTrigger(container)?.textContent).toContain('妮娅');
+    expect(getToasts().some((toast) => toast.tone === 'success' && toast.text.includes('妮娅'))).toBe(true);
+  });
+
+  it('clears a persona back to a regular thread when clicking the chip clear button', async () => {
+    fixture.session = {
+      ...fixture.session!,
+      agent_config: {
+        profile: 'agent',
+        model: 'fixture/nia-model',
+        persona: { id: 'nia', name: '妮娅' },
+      },
+    };
+    const { container } = await mount();
+    expect(ui(container).querySelector('[data-composer-persona-chip="nia"]')).not.toBeNull();
+
+    const clearButton = ui(container).querySelector<HTMLButtonElement>('[data-composer-persona-clear]');
+    expect(clearButton).not.toBeNull();
+    await click(clearButton);
+    await settle();
+
+    expect(updateSessionProfile).toHaveBeenCalledExactlyOnceWith('session-a', {
+      agent_config: { persona: null },
+    });
+    expect(ui(container).querySelector('[data-composer-persona-chip]')).toBeNull();
+    expect(profileTrigger(container)?.textContent).toContain('Kiki');
+  });
+
+  it('atomically clears persona and switches to a named profile in a single request without dual-call race', async () => {
+    fixture.session = {
+      ...fixture.session!,
+      agent_config: {
+        profile: 'agent',
+        model: 'fixture/nia-model',
+        persona: { id: 'nia', name: '妮娅' },
+      },
+    };
+    const { container } = await mount();
+    await click(profileTrigger(container));
+    await settle();
+
+    await click(profileRow(container, 'reviewer'));
+    await settle();
+
+    expect(updateSessionProfile).toHaveBeenCalledExactlyOnceWith('session-a', {
+      agent_config: { persona: null, profile: 'reviewer' },
+    });
+    expect(ui(container).querySelector('[data-composer-persona-chip]')).toBeNull();
+    expect(profileTrigger(container)?.textContent).toContain('reviewer');
+    expect(ui(container).querySelector('[role="alertdialog"]')).toBeNull();
+  });
+
+  it('clears a persona back to default Kiki even when its underlying profile is already agent', async () => {
+    fixture.session = {
+      ...fixture.session!,
+      agent_config: {
+        profile: 'agent',
+        model: 'fixture/nia-model',
+        persona: { id: 'nia', name: '妮娅' },
+      },
+    };
+    const { container } = await mount();
+    await click(profileTrigger(container));
+    await settle();
+
+    const nativeRow = ui(container).querySelector<HTMLButtonElement>('[data-execution-bare="native"]');
+    expect(nativeRow?.getAttribute('aria-selected')).toBe('false');
+    await click(nativeRow);
+    await settle();
+
+    expect(updateSessionProfile).toHaveBeenCalledExactlyOnceWith('session-a', {
+      agent_config: { persona: null },
+    });
+    expect(ui(container).querySelector('[data-composer-persona-chip]')).toBeNull();
+  });
+
+  it('switches directly from persona A to persona B in a single request', async () => {
+    fixture.session = {
+      ...fixture.session!,
+      agent_config: {
+        profile: 'agent',
+        model: 'fixture/nia-model',
+        persona: { id: 'nia', name: '妮娅' },
+      },
+    };
+    const { container } = await mount();
+    await click(profileTrigger(container));
+    await settle();
+
+    const xiaoYouOption = ui(container).querySelector<HTMLButtonElement>('[data-composer-persona-option="xiao-you"] button');
+    expect(xiaoYouOption).not.toBeNull();
+    await click(xiaoYouOption);
+    await settle();
+
+    expect(updateSessionProfile).toHaveBeenCalledExactlyOnceWith('session-a', {
+      agent_config: { persona: 'xiao-you' },
+    });
+    expect(ui(container).querySelector('[data-composer-persona-chip="xiao-you"]')).not.toBeNull();
+    expect(profileTrigger(container)?.textContent).toContain('小柚');
+  });
+
+  it('does not expose persona switching or clearing controls on room member sessions', async () => {
+    fixture.session = {
+      ...fixture.session!,
+      agent_config: {
+        profile: 'agent',
+        model: 'fixture/nia-model',
+        persona: { id: 'nia', name: '妮娅' },
+      },
+      metadata: { cwd: '/workspace', room_member_of: 'room-1' },
+    };
+    const { container } = await mount();
+    expect(ui(container).querySelector('[data-composer-persona-clear]')).toBeNull();
+
+    await click(profileTrigger(container));
+    await settle();
+    expect(ui(container).querySelector('[data-composer-persona-option]')).toBeNull();
+    expect(updateSessionProfile).not.toHaveBeenCalled();
+  });
+
+  it('surfaces backend busy errors clearly without swallowing errors or discarding the draft', async () => {
+    fixture.busy = true;
+    updateSessionProfile.mockRejectedValueOnce(new Error('Wait for this conversation to become idle before changing its persona.'));
+    const { container } = await mount();
+    await type('keep this unfinished message', container);
+
+    await click(profileTrigger(container));
+    await settle();
+    const niaOption = ui(container).querySelector<HTMLButtonElement>('[data-composer-persona-option="nia"] button');
+    await click(niaOption);
+    await settle();
+
+    expect(updateSessionProfile).toHaveBeenCalledExactlyOnceWith('session-a', {
+      agent_config: { persona: 'nia' },
+    });
+    expect(getToasts().some((toast) => toast.tone === 'error' && toast.text.includes('Wait for this conversation to become idle'))).toBe(true);
+    expect(composerInput(container)?.value).toBe('keep this unfinished message');
+    expect(ui(container).querySelector('[data-composer-persona-chip]')).toBeNull();
+  });
+
+  it('refuses persona selection with a clear toast instead of sending an invalid combined request when bound to an external executor', async () => {
+    fixture.session = {
+      ...fixture.session!,
+      agent_config: {
+        model: 'vendor/sonnet',
+        execution: {
+          version: 1,
+          selection: { executor: 'claude-acp' },
+          effective: { model: 'vendor/sonnet', thinking: 'medium', permission_mode: 'manual', kiki_context: [], allow_kiki_subagents: false },
+          sources: {},
+          generation: 1,
+        },
+      },
+    };
+    const { container } = await mount();
+    await click(profileTrigger(container));
+    await settle();
+    const niaOption = ui(container).querySelector<HTMLButtonElement>('[data-composer-persona-option="nia"] button');
+    await click(niaOption);
+    await settle();
+
+    expect(updateSessionProfile).not.toHaveBeenCalled();
+    expect(getToasts().some((toast) => toast.tone === 'error' && toast.text.includes('Switch back to'))).toBe(true);
+  });
+
+  it('asks for confirmation before clearing persona when switching a persona thread to an external executor', async () => {
+    fixture.session = {
+      ...fixture.session!,
+      agent_config: {
+        profile: 'agent',
+        model: 'fixture/nia-model',
+        persona: { id: 'nia', name: '妮娅' },
+      },
+    };
+    getConfig.mockResolvedValue({
+      raw: { agent_executor_overrides: { 'claude-acp': { show_in_profile_list: true } } },
+    });
+    listExecutors.mockResolvedValue({
+      items: [
+        { id: 'native', label: 'Kiki', protocol: 'native', status: 'ready', model_binding: 'mapped', thinking_binding: 'mapped' },
+        { id: 'claude-acp', label: 'Claude Code', protocol: 'acp-v1', status: 'ready', version: '2.1.0', model_binding: 'mapped', thinking_binding: 'unavailable', connection: { login_status: 'logged_in', default_args: [] } },
+      ],
+    });
+    const { container } = await mount();
+    await click(profileTrigger(container));
+    await settle();
+
+    // Picking an external executor opens confirmation first without prematurely clearing persona.
+    const externalRow = ui(container).querySelector<HTMLButtonElement>('[data-execution-bare="claude-acp"]');
+    expect(externalRow).not.toBeNull();
+    await click(externalRow);
+    await settle();
+    expect(ui(container).querySelector('[role="alertdialog"]')).not.toBeNull();
+    expect(updateSessionProfile).not.toHaveBeenCalled();
+
+    // Cancelling preserves the persona intact.
+    await click(dialogButton(container, 'Cancel'));
+    await settle();
+    expect(updateSessionProfile).not.toHaveBeenCalled();
+    expect(ui(container).querySelector('[data-composer-persona-chip="nia"]')).not.toBeNull();
+
+    // Confirming clears persona first in a separate request (never combining persona + execution).
+    await click(profileTrigger(container));
+    await settle();
+    await click(ui(container).querySelector<HTMLButtonElement>('[data-execution-bare="claude-acp"]'));
+    await settle();
+    const confirmBtn = [...ui(container).querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')]
+      .find((button) => button.textContent?.trim() !== 'Cancel');
+    await click(confirmBtn);
+    await settle();
+
+    expect(updateSessionProfile).toHaveBeenCalledExactlyOnceWith('session-a', {
+      agent_config: { persona: null },
+    });
+    expect(ui(container).querySelector('[data-composer-persona-chip]')).toBeNull();
+    expect(profileTrigger(container)?.textContent).toContain('next message');
   });
 });
