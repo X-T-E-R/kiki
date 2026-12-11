@@ -56,7 +56,7 @@ export function readResumeRecord(meta: AgentMeta | undefined, operationId: strin
   try {
     record = JSON.parse(raw) as DispatchResumeRecord;
   } catch (error) {
-    throw new Error2(ErrorCodes.STORAGE_DECODE_FAILED, 'The saved resume operation could not be read.', { error });
+    throw new Error2(ErrorCodes.STORAGE_DECODE_FAILED, 'The saved resume operation could not be read.', { cause: error });
   }
   if (record.operationId !== operationId || typeof record.fingerprint !== 'string' || record.request === undefined
     || record.switchInput?.operationId !== operationId || !['accepted', 'ready', 'started'].includes(record.state)) {
