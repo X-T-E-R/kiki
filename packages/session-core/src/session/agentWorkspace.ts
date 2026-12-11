@@ -63,6 +63,31 @@ export interface AgentCapabilities {
   readonly interactions: AgentCapability;
 }
 
+/**
+ * Whether an agent transcript already has conversation history. Tail-paginated
+ * or cron/notification-driven sessions may have no `user` block in the loaded
+ * tail window while still carrying older history (`hasMoreHistory`) or real
+ * conversation/compaction blocks. Plain status notices without compaction or
+ * prior history leave a fresh session unstarted.
+ */
+export function sessionHasStartedConversation(
+  blocks: readonly Block[],
+  hasMoreHistory = false,
+): boolean {
+  if (hasMoreHistory) return true;
+  return blocks.some((block) => {
+    if (block.kind !== 'notice') return true;
+    return (
+      block.compactionPhase !== undefined ||
+      block.compactionHistory !== undefined ||
+      block.compactionMetrics !== undefined ||
+      block.executor?.kind === 'compaction' ||
+      block.externalText !== undefined ||
+      (block.earlierPromptOutcomes !== undefined && block.earlierPromptOutcomes.length > 0)
+    );
+  });
+}
+
 function targetState(source: AgentWorkspaceSource, agentId: string): SessionViewState {
   return agentId === MAIN_AGENT_ID ? source.getState() : source.getAgentState(agentId);
 }

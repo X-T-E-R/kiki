@@ -49,7 +49,7 @@ async function renderDialog(
           open
           fromModel="example/old"
           toModel="example/new"
-          initialMode="direct"
+          initialMode="fresh"
           onConfirm={onConfirm}
           onCancel={onCancel}
           {...props}
@@ -65,11 +65,14 @@ function modeRow(container: HTMLElement, mode: string): HTMLButtonElement {
 }
 
 describe('ModelSwitchDialog', () => {
-  it('offers the three modes with their consequence lines and names both models', async () => {
+  it('offers the three modes with fresh first as default, their consequence lines, and names both models', async () => {
     const { container } = await renderDialog();
     expect(container.textContent).toContain('Switch to example/new');
     expect(container.textContent).toContain('Currently using example/old');
-    expect(modeRow(container, 'direct').getAttribute('aria-checked')).toBe('true');
+    expect(
+      [...container.querySelectorAll<HTMLElement>('[data-model-switch-mode]')].map((el) => el.dataset['modelSwitchMode']),
+    ).toEqual(['fresh', 'direct', 'compact']);
+    expect(modeRow(container, 'fresh').getAttribute('aria-checked')).toBe('true');
     expect(container.textContent).toContain('example/new picks up the current context as-is.');
     expect(container.textContent).toContain('example/old writes a conversation summary for example/new');
     expect(container.textContent).toContain('Keeps todos, memory and subagents');
@@ -77,6 +80,9 @@ describe('ModelSwitchDialog', () => {
 
   it('adds the no-summary line only while the fresh row is selected', async () => {
     const { container } = await renderDialog();
+    expect(container.querySelector('[data-model-switch-fresh-extra]')).not.toBeNull();
+    expect(container.textContent).toContain('Reads the saved task state directly — no call to example/old.');
+    await act(async () => { modeRow(container, 'direct').click(); });
     expect(container.querySelector('[data-model-switch-fresh-extra]')).toBeNull();
     await act(async () => { modeRow(container, 'fresh').click(); });
     expect(container.textContent).toContain('Reads the saved task state directly — no call to example/old.');
@@ -111,16 +117,17 @@ describe('ModelSwitchDialog', () => {
     expect(container.ownerDocument.body.querySelector('[data-model-switch-mode]')).not.toBeNull();
   });
 
-  it('drops the direct row for a same-model switch and renames the panel', async () => {
-    const { container, onConfirm } = await renderDialog({ fromModel: 'example/only', toModel: 'example/only' });
+  it('drops the direct row for a same-model switch, keeps fresh first, and renames the panel', async () => {
+    const { container, onConfirm } = await renderDialog({ fromModel: 'example/only', toModel: 'example/only', initialMode: 'direct' });
     expect(container.textContent).toContain('Continue with a new context');
     expect(container.querySelector('[data-model-switch-mode="direct"]')).toBeNull();
-    expect(container.querySelector('[data-model-switch-mode="compact"]')).not.toBeNull();
-    expect(container.querySelector('[data-model-switch-mode="fresh"]')).not.toBeNull();
+    expect(
+      [...container.querySelectorAll<HTMLElement>('[data-model-switch-mode]')].map((el) => el.dataset['modelSwitchMode']),
+    ).toEqual(['fresh', 'compact']);
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[data-confirm-action="confirm"]')!.click();
     });
-    expect(onConfirm).toHaveBeenCalledWith({ mode: 'compact', remember: false });
+    expect(onConfirm).toHaveBeenCalledWith({ mode: 'fresh', remember: false });
   });
 
   it('reads as queued while the agent is busy, and as an edit when changing a pending switch', async () => {
@@ -179,7 +186,7 @@ describe('ModelSwitchDialog', () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[data-confirm-action="confirm"]')!.click();
     });
-    expect(onConfirm).toHaveBeenCalledWith({ mode: 'direct', remember: false, effort: 'low' });
+    expect(onConfirm).toHaveBeenCalledWith({ mode: 'fresh', remember: false, effort: 'low' });
 
     const silentNone = await renderDialog({ efforts: [] });
     expect(silentNone.container.querySelector('[data-model-switch-effort-none]')).toBeNull();

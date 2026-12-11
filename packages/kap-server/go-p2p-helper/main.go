@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -173,6 +174,32 @@ func filterStunURLs(raw []string) []string {
 	return out
 }
 
+var excludedICEOverlayPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("fd7a:115c:a1e0::/48"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+}
+
+func candidateIPAllowed(ip net.IP, allowLoopback bool) bool {
+	if ip == nil || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return false
+	}
+	if ip.IsLoopback() && !allowLoopback {
+		return false
+	}
+	addr, err := netip.ParseAddr(ip.String())
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, prefix := range excludedICEOverlayPrefixes {
+		if prefix.Contains(addr) {
+			return false
+		}
+	}
+	return true
+}
+
 func (rt *helperRuntime) createPeerConnection(stunURLs []string, allowLoopback bool) (*webrtc.PeerConnection, error) {
 	var se webrtc.SettingEngine
 	se.SetNetworkTypes([]webrtc.NetworkType{
@@ -183,15 +210,11 @@ func (rt *helperRuntime) createPeerConnection(stunURLs []string, allowLoopback b
 
 	enableLoopback := allowLoopback && rt.allowLoopbackEnv
 	se.SetIncludeLoopbackCandidate(enableLoopback)
-	if enableLoopback {
-		se.SetIPFilter(func(ip net.IP) bool {
-			return ip != nil && !ip.IsUnspecified() && !ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast()
-		})
-	} else {
-		se.SetIPFilter(func(ip net.IP) bool {
-			return ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() && !ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast()
-		})
+	ipFilter := func(ip net.IP) bool {
+		return candidateIPAllowed(ip, enableLoopback)
 	}
+	se.SetIPFilter(ipFilter)
+	se.SetRemoteIPFilter(ipFilter)
 
 	api := webrtc.NewAPI(webrtc.WithSettingEngine(se))
 	config := webrtc.Configuration{}

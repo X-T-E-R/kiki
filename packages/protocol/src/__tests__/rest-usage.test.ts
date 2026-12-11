@@ -14,12 +14,19 @@ import {
   isOfficialVibeOrigin,
   sameVibeIngestEndpoint,
   usageExportTargetSchema,
+  usageImportBundleSchema,
+  usageImportExportQuerySchema,
+  usageImportListResponseSchema,
+  usageImportPeerTransferSchema,
+  usageImportSourceIdSchema,
+  usageImportSourceSummarySchema,
   usagePricingQuerySchema,
   usagePricingResponseSchema,
   usagePricingUpdateSchema,
   usageQuerySchema,
   usageResponseSchema,
 } from '../index';
+import { matchConnectionOperation, connectionOperationPath } from '../rest/connection-operations';
 
 function makeBaselineResponse() {
   return {
@@ -244,5 +251,77 @@ describe('usage REST schemas', () => {
     expect(usageExportTargetSchema.safeParse({ kind: 'webhook', endpoint: ' https://example.test/usage', gzip: true, authentication: 'none' }).success).toBe(false);
     expect(collectorHandoffIdentitySchema.safeParse({ apiUrl: `${VIBE_FRIENDS_ORIGIN}\t`, keyFingerprint: '0123456789abcdef', ingest_endpoint: VIBE_FRIENDS_INGEST_ENDPOINT }).success).toBe(false);
     expect(collectorHandoffIdentitySchema.safeParse({ apiUrl: VIBE_FRIENDS_ORIGIN, keyFingerprint: '0123456789abcdef', ingest_endpoint: `${VIBE_FRIENDS_INGEST_ENDPOINT}\n` }).success).toBe(false);
+  });
+
+  it('validates usage import source ids, summaries, queries and bundles', () => {
+    for (const id of ['g4c', 'mac-mini.v42', 'lab_node-1', 'a'.repeat(63)]) {
+      expect(usageImportSourceIdSchema.safeParse(id).success).toBe(true);
+    }
+    for (const id of ['', 'Peers', 'peers', 'a/b', ' space', '.hidden', '-lead', '_lead', 'a'.repeat(64), 'tab\tid']) {
+      expect(usageImportSourceIdSchema.safeParse(id).success).toBe(false);
+    }
+
+    const summary = {
+      source_id: 'g4c', label: 'G4C box', host_id: 'host-1', exported_at: 1, imported_at: 2,
+      session_count: 3, record_count: 4, total_tokens: 5, earliest_at: 10, latest_at: 20, ledger_bytes: 1024,
+    };
+    expect(usageImportSourceSummarySchema.parse(summary)).toEqual(summary);
+    expect(usageImportSourceSummarySchema.parse({ ...summary, host_id: undefined, earliest_at: null, latest_at: null, imported_at: null }))
+      .toEqual({ ...summary, host_id: undefined, earliest_at: null, latest_at: null, imported_at: null });
+    expect(usageImportSourceSummarySchema.safeParse({ ...summary, total_tokens: -1 }).success).toBe(false);
+    expect(usageImportListResponseSchema.parse({ sources: [summary] }).sources).toHaveLength(1);
+
+    expect(usageImportExportQuerySchema.parse({})).toEqual({});
+    expect(usageImportExportQuerySchema.parse({
+      source_id: 'g4c', label: 'G4C box', start_at: '100', end_at: '200',
+      workspace_ids: ['ws-1'], session_ids: ['session-example'], target_workspace_label: 'Lab', anonymize_workspaces: 'true',
+    })).toEqual({
+      source_id: 'g4c', label: 'G4C box', start_at: 100, end_at: 200,
+      workspace_ids: ['ws-1'], session_ids: ['session-example'], target_workspace_label: 'Lab', anonymize_workspaces: true,
+    });
+    expect(usageImportExportQuerySchema.parse({ anonymize_workspaces: 'false' }).anonymize_workspaces).toBe(false);
+    expect(usageImportExportQuerySchema.safeParse({ start_at: 200, end_at: 100 }).success).toBe(false);
+    expect(usageImportExportQuerySchema.safeParse({ workspace_ids: [] }).success).toBe(false);
+    expect(usageImportExportQuerySchema.safeParse({ surprise: 1 }).success).toBe(false);
+
+    const bundle = {
+      version: 1, source_id: 'g4c', label: 'G4C box', host_id: 'host-1', exported_at: 1,
+      session_count: 1, record_count: 2, total_tokens: 300, earliest_at: 10, latest_at: 20,
+      pricing_overrides: { 'proxy/model': { input_cost_per_token: 0, output_cost_per_token: 0.01, currency: 'USD' } },
+      ledger_gzip_base64: 'H4sIAAAAAA',
+    };
+    expect(usageImportBundleSchema.parse(bundle)).toEqual(bundle);
+    expect(usageImportBundleSchema.safeParse({ ...bundle, version: 2 }).success).toBe(false);
+    expect(usageImportBundleSchema.safeParse({ ...bundle, ledger_gzip_base64: '' }).success).toBe(false);
+    expect(usageImportBundleSchema.safeParse({ ...bundle, earliest_at: null }).success).toBe(true);
+    expect(usageImportBundleSchema.safeParse({ ...bundle, pricing_overrides: { 'proxy/model': { input_cost_per_token: NaN, output_cost_per_token: 0, currency: 'USD' } } }).success).toBe(false);
+
+    expect(usageImportPeerTransferSchema.parse({})).toEqual({});
+    expect(usageImportPeerTransferSchema.parse({
+      source_id: 'g4c', label: 'G4C box', anonymize_workspaces: true,
+      start_at: 100, end_at: 200, workspace_ids: ['ws-1'], session_ids: ['session-example'], target_workspace_label: 'Lab',
+    })).toEqual({
+      source_id: 'g4c', label: 'G4C box', anonymize_workspaces: true,
+      start_at: 100, end_at: 200, workspace_ids: ['ws-1'], session_ids: ['session-example'], target_workspace_label: 'Lab',
+    });
+    expect(usageImportPeerTransferSchema.safeParse({ source_id: 'peers' }).success).toBe(false);
+    expect(usageImportPeerTransferSchema.safeParse({ start_at: 200, end_at: 100 }).success).toBe(false);
+    expect(usageImportPeerTransferSchema.safeParse({ surprise: 1 }).success).toBe(false);
+  });
+
+  it('matches usage import connection operations without shadowing peers routes', () => {
+    expect(matchConnectionOperation('GET', '/api/usage/imports')).toEqual({ operation: 'usageImportList', params: {} });
+    expect(matchConnectionOperation('POST', '/api/usage/imports:export')).toEqual({ operation: 'usageImportExport', params: {} });
+    expect(matchConnectionOperation('PUT', '/api/usage/imports/g4c')).toEqual({ operation: 'usageImportPut', params: { sourceId: 'g4c' } });
+    expect(matchConnectionOperation('DELETE', '/api/usage/imports/g4c')).toEqual({ operation: 'usageImportDelete', params: { sourceId: 'g4c' } });
+    expect(matchConnectionOperation('POST', '/api/usage/imports/peers/peer-1/push'))
+      .toEqual({ operation: 'usageImportPeerPush', params: { peerId: 'peer-1' } });
+    expect(matchConnectionOperation('POST', '/api/usage/imports/peers/peer-1/pull'))
+      .toEqual({ operation: 'usageImportPeerPull', params: { peerId: 'peer-1' } });
+    expect(matchConnectionOperation('GET', '/api/usage/imports/g4c')).toBeUndefined();
+    expect(matchConnectionOperation('POST', '/api/usage/imports/peers')).toBeUndefined();
+    expect(matchConnectionOperation('PUT', '/api/usage/imports/peers/peer-1/push')).toBeUndefined();
+    expect(connectionOperationPath('usageImportPut', { sourceId: 'g4c' })).toBe('/api/usage/imports/g4c');
+    expect(connectionOperationPath('usageImportPeerPull', { peerId: 'peer-1' })).toBe('/api/usage/imports/peers/peer-1/pull');
   });
 });

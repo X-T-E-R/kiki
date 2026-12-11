@@ -737,7 +737,9 @@ function ComposerFull({
     readonly thinking?: string | null;
     readonly state: 'applying' | 'next_step' | 'next_message' | 'failed';
     readonly error?: string;
+    readonly busy?: boolean;
     readonly onRetry?: () => void;
+    readonly onDismiss?: () => void;
   };
   /** Controls captured for the next real prompt, not a separate queue item. */
   pendingRuntimeControls?: PendingRuntimeControls;
@@ -3731,9 +3733,10 @@ function ComposerFull({
     }
   };
 
-  const effectiveModel = bindingSetting?.model ?? validatingModel;
-  const statusModel = bindingSetting === undefined ? selectedModel : resolveCatalogModel(models, bindingSetting.model);
-  const statusEffort = bindingSetting?.thinking === null ? statusModel?.default_effort : bindingSetting?.thinking ?? effort;
+  const activeBindingSetting = bindingSetting?.state === 'failed' ? undefined : bindingSetting;
+  const effectiveModel = activeBindingSetting?.model ?? validatingModel;
+  const statusModel = activeBindingSetting === undefined ? selectedModel : resolveCatalogModel(models, activeBindingSetting.model);
+  const statusEffort = activeBindingSetting?.thinking === null ? statusModel?.default_effort : activeBindingSetting?.thinking ?? effort;
   // The status line names the model by its catalog display name (the inherit
   // source and provider live in the picker and the tooltip).
   const modelShortLabel =
@@ -3923,7 +3926,7 @@ function ComposerFull({
           nativeLabel={t('composer.agentDefaultName')}
           models={models}
           modelOptions={modelOptions}
-          currentModel={bindingSetting?.model ?? (externalExecution ? validatingModel : normalizedModel)}
+          currentModel={activeBindingSetting?.model ?? (externalExecution ? validatingModel : normalizedModel)}
           effectiveModel={effectiveModel}
           defaultModel={validateFile ? selectionDefaultModel : (normalizedServerDefaultModel ?? normalizedDefaultModel)}
           boundModel={normalizedDefaultModel}
@@ -3934,7 +3937,10 @@ function ComposerFull({
           onChangeModel={(next) => {
             if (externalExecution) return writeExecutorModel(next);
             const state = projectedProfileModelState(modelProjection, models, next ?? selectionDefaultModel ?? serverDefaultModel, modelSelectionPosition);
-            if (state === 'blocked') return false;
+            if (state === 'blocked') {
+              pushToast({ tone: 'error', text: t('selection.modelMenuBlocked', { source: modelRuleSource }) });
+              return false;
+            }
             return onChangeModel(next);
           }}
           onChangeEffort={onChangeEffort}
@@ -4033,8 +4039,8 @@ function ComposerFull({
           engineLabel={externalExecution && !executorModelWritable ? engineLabel(executorId!, executorId!, executorCatalog) : engine?.label}
           executorLabel={externalExecution ? engineLabel(executorId!, executorId!, executorCatalog) : undefined}
           openSignal={modelMenuSignal}
-          model={bindingSetting?.model ?? (externalExecution ? validatingModel : model)}
-          resolvedModelKey={bindingSetting === undefined ? resolvedModelKey : statusModel?.id}
+          model={activeBindingSetting?.model ?? (externalExecution ? validatingModel : model)}
+          resolvedModelKey={activeBindingSetting === undefined ? resolvedModelKey : statusModel?.id}
           effectiveModel={effectiveModel}
           shortLabel={modelShortLabel}
           modelSource={modelSource}
@@ -4042,7 +4048,10 @@ function ComposerFull({
           onChangeModel={(next) => {
             if (externalExecution) return writeExecutorModel(next);
             const state = projectedProfileModelState(modelProjection, models, next ?? selectionDefaultModel ?? serverDefaultModel, modelSelectionPosition);
-            if (state === 'blocked') return false;
+            if (state === 'blocked') {
+              pushToast({ tone: 'error', text: t('selection.modelMenuBlocked', { source: modelRuleSource }) });
+              return false;
+            }
             return onChangeModel(next);
           }}
           efforts={externalExecution ? executorEfforts : modelThinkingEffortsForDisplay(statusModel?.support_efforts ?? efforts, statusModel !== undefined && catalogModelSupportsEffort(statusModel, 'off'))}
@@ -4056,9 +4065,30 @@ function ComposerFull({
   if (bindingSetting !== undefined) {
     statusSegments.push({
       key: 'binding-setting',
-      node: <span data-binding-setting={bindingSetting.state} className="flex min-w-0 items-center gap-1 text-[11px] text-ink-faint" title={bindingSetting.error}>
-        {t(`modelSwitch.setting.${bindingSetting.state}`)}
-        {bindingSetting.onRetry !== undefined ? <button type="button" className="underline" onClick={bindingSetting.onRetry}>{t('common.retry')}</button> : null}
+      node: <span data-binding-setting={bindingSetting.state} className="flex min-w-0 items-center gap-1.5 text-[11px] text-ink-faint" title={bindingSetting.error}>
+        <span>{t(`modelSwitch.setting.${bindingSetting.state}`)}</span>
+        {bindingSetting.onRetry !== undefined ? (
+          <button
+            type="button"
+            data-binding-setting-retry
+            disabled={bindingSetting.busy}
+            className="cursor-pointer underline hover:text-ink disabled:cursor-default disabled:opacity-50"
+            onClick={bindingSetting.onRetry}
+          >
+            {t('common.retry')}
+          </button>
+        ) : null}
+        {bindingSetting.onDismiss !== undefined ? (
+          <button
+            type="button"
+            data-binding-setting-dismiss
+            disabled={bindingSetting.busy}
+            className="cursor-pointer underline hover:text-ink disabled:cursor-default disabled:opacity-50"
+            onClick={bindingSetting.onDismiss}
+          >
+            {t('modelSwitch.setting.dismiss')}
+          </button>
+        ) : null}
       </span>,
     });
   }

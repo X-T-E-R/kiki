@@ -30,7 +30,7 @@ import { ConversationShell } from './ConversationShell';
 import { SessionRouteView } from './SessionView';
 import { resolveCompiledGuiStylesheet } from '../testSupport/compiledGuiStylesheet';
 
-const { listNamedAgentProfiles, listModels, sendPrompt, submitPrompt, steerQueued, sendPromptNow, promptResult, fixture, abort, getExecutorModels, switchAgentModel } = vi.hoisted(() => ({
+const { listNamedAgentProfiles, listModels, sendPrompt, submitPrompt, steerQueued, sendPromptNow, promptResult, fixture, abort, getExecutorModels, switchAgentModel, recoverAgentModelSwitch } = vi.hoisted(() => ({
   listNamedAgentProfiles: vi.fn(),
   listModels: vi.fn(),
   sendPrompt: vi.fn(),
@@ -41,7 +41,21 @@ const { listNamedAgentProfiles, listModels, sendPrompt, submitPrompt, steerQueue
   abort: vi.fn(),
   getExecutorModels: vi.fn(),
   switchAgentModel: vi.fn(),
-  fixture: { session: undefined as Session | undefined, busy: false, profile: 'agent', model: undefined as string | undefined, switches: [] as import('../lib/client').QueuedModelSwitch[], switchListeners: new Set<(event: import('../lib/client').AgentModelSwitchEvent) => void>(), beginRead: vi.fn(), releaseRead: vi.fn(), retryRead: vi.fn() },
+  recoverAgentModelSwitch: vi.fn(),
+  fixture: {
+    session: undefined as Session | undefined,
+    busy: false,
+    profile: 'agent',
+    model: undefined as string | undefined,
+    thinkingEffort: undefined as string | undefined,
+    blocks: undefined as readonly import('@kiki/session-core/session').Block[] | undefined,
+    hasMoreHistory: false,
+    switches: [] as import('../lib/client').QueuedModelSwitch[],
+    switchListeners: new Set<(event: import('../lib/client').AgentModelSwitchEvent) => void>(),
+    beginRead: vi.fn(),
+    releaseRead: vi.fn(),
+    retryRead: vi.fn(),
+  },
 }));
 
 vi.mock('../host', () => ({ useHost: () => ({ kind: 'browser' }) }));
@@ -54,6 +68,7 @@ vi.mock('../state/connection', () => {
     getAgentCapabilities: () => Promise.resolve({ context: 'live', available: false, targets: [] }),
     listModels,
     switchAgentModel,
+    recoverAgentModelSwitch,
     listAgentModelSwitches: () => Promise.resolve(fixture.switches),
     cancelAgentModelSwitch: async (_sessionId: string, _agentId: string, operationId: string) => {
       fixture.switches = fixture.switches.map(entry => entry.input.operationId === operationId ? { ...entry, queueIndex: -1, receipt: { ...entry.receipt, state: 'cancelled' } } : entry);
@@ -109,17 +124,19 @@ vi.mock('@kiki/session-core/session', async (importOriginal) => {
       transcriptReady: true,
       // A started conversation plus a turn in flight: the two facts that make
       // this the mid-run case rather than a blank session.
-      blocks: [{
+      blocks: fixture.blocks ?? [{
         kind: 'user' as const,
         id: 'user-1',
         text: 'earlier message',
         createdAt: '2026-10-06T00:00:00.000Z',
       }],
+      hasMoreHistory: fixture.hasMoreHistory,
       session: fixture.session,
       busy: fixture.busy,
       abortablePromptId: fixture.busy ? 'prompt-active' : undefined,
       profile: fixture.profile,
       model: fixture.model,
+      thinkingEffort: fixture.thinkingEffort,
     };
     readonly getState = () => this.state;
     readonly getAgentState = () => this.state;
@@ -286,7 +303,10 @@ async function sendNextMessage(container: HTMLElement): Promise<void> {
   // The composer's own send button: a queued send while a turn runs, which is
   // exactly the situation a confirmed switch has to work in.
   const send = [...ui(container).querySelectorAll<HTMLButtonElement>('button')]
-    .find((button) => button.getAttribute('aria-label')?.startsWith('Queue'));
+    .find((button) => {
+      const label = button.getAttribute('aria-label');
+      return label !== null && (label.startsWith('Queue') || label === 'Send message');
+    });
   await click(send);
   await settle();
   await settle();
@@ -311,6 +331,13 @@ beforeEach(() => {
   fixture.retryRead.mockClear();
   fixture.switches = [];
   fixture.switchListeners.clear();
+  fixture.blocks = undefined;
+  fixture.hasMoreHistory = false;
+  fixture.thinkingEffort = undefined;
+  recoverAgentModelSwitch.mockReset().mockImplementation(async (_sessionId: string, _agentId: string, operationId: string) => (
+    fixture.switches.find((entry) => entry.input.operationId === operationId)?.receipt
+      ?? { operationId, agentId: 'main', state: 'failed' as const, fromModel: fixture.model ?? '', toModel: fixture.model ?? '', mode: 'direct' as const }
+  ));
   switchAgentModel.mockReset().mockImplementation(async (_sessionId: string, _agentId: string, input: import('../lib/client').ModelSwitchInput) => {
     const receipt = { operationId: input.operationId, agentId: 'main', state: 'pending' as const,
       fromModel: fixture.model ?? '', toModel: input.model, mode: input.mode };
@@ -655,9 +682,9 @@ describe('standalone model switches and dependent messages', () => {
 
     await click(dialogButton(container, 'Switch at next step'));
     expect(container.querySelector('[role="alertdialog"]')).toBeNull();
-    expect(switchAgentModel).toHaveBeenCalledWith('session-a', 'main', expect.objectContaining({ model: 'fixture/other-model', mode: 'direct' }));
+    expect(switchAgentModel).toHaveBeenCalledWith('session-a', 'main', expect.objectContaining({ model: 'fixture/other-model', mode: 'fresh' }));
     expect(profileTrigger(container)?.textContent).not.toContain('next message');
-    expect(container.querySelector('[data-model-switch-pending="direct"]')?.textContent).toContain('Other');
+    expect(container.querySelector('[data-model-switch-pending="fresh"]')?.textContent).toContain('Other');
     await click(await waitForElement(container, '[data-header-toggle="queue"]'));
     expect((await waitForElement(container, '[data-queue-model-switch]')).textContent).toContain('fixture/other-model');
     expect(container.querySelector('[data-runtime-controls-pending]')).toBeNull();
@@ -1108,7 +1135,7 @@ describe('same-executor model selection across a profile switch', () => {
   });
 });
 
-const EFFORT_SHOT_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..', '.tmp', 'effort-switch-185');
+const EFFORT_SHOT_DIR = join(import.meta.dirname, '..', '..', '..', '..', '.tmp', 'effort-switch-185');
 
 function submissionOf(call: unknown): {
   execution?: { executor?: string; profile?: string; overrides?: { model?: string | null; thinking?: string | null } };
@@ -1378,7 +1405,7 @@ describe('live model and effort controls', () => {
     await click(await waitForElement(container, '#composer-execution-select'));
     await click(await waitForElement(container, '[data-execution-model="fixture/other-model"]'));
     await click(dialogButton(container, 'Switch at next step'));
-    expect(switchAgentModel).toHaveBeenCalledWith('session-a', 'main', expect.objectContaining({ model: 'fixture/other-model', mode: 'direct' }));
+    expect(switchAgentModel).toHaveBeenCalledWith('session-a', 'main', expect.objectContaining({ model: 'fixture/other-model', mode: 'fresh' }));
     expect(sendPrompt).not.toHaveBeenCalled();
     expect(composerInput(container)?.value).toBe('keep this draft');
   });
@@ -1401,5 +1428,167 @@ describe('live model and effort controls', () => {
     expect(getToasts().some(toast => toast.text.includes('effort binding failed'))).toBe(true);
     expect(container.querySelector('#composer-execution-select')?.textContent).toContain('Medium');
     expect(container.querySelector('#composer-execution-select')?.textContent).not.toContain('High');
+  });
+
+  it('opens ModelSwitchDialog on a long tail-paginated session with no user block in window when picking step-5', async () => {
+    fixture.busy = false;
+    fixture.blocks = [
+      { kind: 'notice', id: 'notice-tail', text: 'cron tick', tone: 'neutral' },
+    ];
+    fixture.hasMoreHistory = true;
+    fixture.model = 'axon-message/gemini-4-hydrogen';
+    fixture.thinkingEffort = 'high';
+    listModels.mockResolvedValue({
+      items: [
+        {
+          id: 'axon-message/gemini-4-hydrogen',
+          provider_id: 'axon-message',
+          remote_id: 'gemini-4-hydrogen',
+          display_name: 'Gemini 4 Hydrogen',
+          max_context_size: 128000,
+          support_efforts: ['low', 'medium', 'high', 'xhigh'],
+          default_effort: 'high',
+        },
+        {
+          id: 'axon-message/step-5',
+          provider_id: 'axon-message',
+          remote_id: 'step-5',
+          display_name: 'Step 5',
+          max_context_size: 128000,
+          support_efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+          default_effort: 'high',
+        },
+      ],
+    });
+    const { container } = await mount();
+    await click(await waitForElement(container, '#composer-execution-select'));
+    await click(await waitForElement(container, '[data-execution-model="axon-message/step-5"]'));
+    await settle();
+
+    // Must open ModelSwitchDialog instead of taking the pre-first-message shortcut, with fresh first as default.
+    expect(
+      [...ui(container).querySelectorAll<HTMLElement>('[data-model-switch-mode]')].map((el) => el.dataset['modelSwitchMode']),
+    ).toEqual(['fresh', 'direct', 'compact']);
+    const maxOption = await waitForElement(container, '[data-model-switch-effort="max"]');
+    await click(maxOption);
+    await click(dialogButton(container, 'Switch model'));
+    await settle();
+    expect(switchAgentModel).toHaveBeenCalledWith(
+      'session-a',
+      'main',
+      expect.objectContaining({
+        model: 'axon-message/step-5',
+        thinking: 'max',
+        mode: 'fresh',
+        selectedFromModel: 'axon-message/gemini-4-hydrogen',
+      }),
+    );
+  });
+
+  it('keeps effort local on a pre-first-message session after picking a different model instead of posting against the old bound model', async () => {
+    fixture.busy = false;
+    fixture.blocks = [];
+    fixture.hasMoreHistory = false;
+    fixture.model = 'axon-message/gemini-4-hydrogen';
+    fixture.thinkingEffort = 'high';
+    listModels.mockResolvedValue({
+      items: [
+        {
+          id: 'axon-message/gemini-4-hydrogen',
+          provider_id: 'axon-message',
+          remote_id: 'gemini-4-hydrogen',
+          display_name: 'Gemini 4 Hydrogen',
+          max_context_size: 128000,
+          support_efforts: ['low', 'medium', 'high', 'xhigh'],
+          default_effort: 'high',
+        },
+        {
+          id: 'axon-message/step-5',
+          provider_id: 'axon-message',
+          remote_id: 'step-5',
+          display_name: 'Step 5',
+          max_context_size: 128000,
+          support_efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+          default_effort: 'high',
+        },
+      ],
+    });
+    const { container } = await mount();
+    await click(await waitForElement(container, '#composer-execution-select'));
+    await click(await waitForElement(container, '[data-execution-model="axon-message/step-5"]'));
+    await settle();
+    // Reopen picker and select step-5's max effort.
+    await click(await waitForElement(container, '#composer-execution-select'));
+    await click(await waitForElement(container, '[data-execution-effort="max"]'));
+    await settle();
+
+    // Never sends applyMainEffortSetting against the old bound model (g4h).
+    expect(switchAgentModel).not.toHaveBeenCalled();
+    expect(ui(container).querySelector('#composer-execution-select')?.textContent).toContain('Step 5');
+    expect(ui(container).querySelector('#composer-execution-select')?.textContent).toContain('Max');
+
+    await sendNextMessage(container);
+    expect(sendPrompt).toHaveBeenCalledTimes(1);
+    const submission = submissionOf(sendPrompt.mock.calls[0]?.[0]);
+    expect(submission.model).toBe('axon-message/step-5');
+    expect(submission.thinking).toBe('max');
+  });
+
+  it('does not let a failed config.invalid setting override the displayed binding and dismisses cleanly without doomed retry', async () => {
+    fixture.busy = false;
+    fixture.model = 'axon-message/gemini-4-hydrogen';
+    fixture.thinkingEffort = 'high';
+    fixture.switches = [{
+      input: {
+        operationId: 'op-bad-effort',
+        model: 'axon-message/gemini-4-hydrogen',
+        thinking: 'max',
+        mode: 'direct',
+        intent: 'setting',
+      },
+      revision: 0,
+      placement: 'setting',
+      queueIndex: -1,
+      originalBinding: { model: 'axon-message/gemini-4-hydrogen', thinking: 'high' },
+      receipt: {
+        operationId: 'op-bad-effort',
+        agentId: 'main',
+        state: 'failed',
+        mode: 'direct',
+        fromModel: 'axon-message/gemini-4-hydrogen',
+        toModel: 'axon-message/gemini-4-hydrogen',
+        error: {
+          code: 'config.invalid',
+          message: 'Thinking effort "max" is not supported by the selected model (supported: low, medium, high, xhigh)',
+        },
+      },
+    }];
+    listModels.mockResolvedValue({
+      items: [{
+        id: 'axon-message/gemini-4-hydrogen',
+        provider_id: 'axon-message',
+        remote_id: 'gemini-4-hydrogen',
+        display_name: 'Gemini 4 Hydrogen',
+        max_context_size: 128000,
+        support_efforts: ['low', 'medium', 'high', 'xhigh'],
+        default_effort: 'high',
+      }],
+    });
+    const { container } = await mount();
+    const trigger = await waitForElement(container, '#composer-execution-select');
+    // Real bound model + effort stay displayed; rejected "Max" must not impersonate active binding.
+    expect(trigger.textContent).toContain('Gemini 4 Hydrogen');
+    expect(trigger.textContent).toContain('High');
+    expect(trigger.textContent).not.toContain('Max');
+
+    const status = await waitForElement(container, '[data-binding-setting="failed"]');
+    expect(status.querySelector('[data-binding-setting-retry]')).toBeNull();
+    const dismissButton = status.querySelector<HTMLButtonElement>('[data-binding-setting-dismiss]');
+    expect(dismissButton).not.toBeNull();
+
+    await click(dismissButton);
+    await settle();
+    expect(recoverAgentModelSwitch).toHaveBeenCalledWith('session-a', 'main', 'op-bad-effort', 'keep_original');
+    expect(ui(container).querySelector('[data-binding-setting="failed"]')).toBeNull();
   });
 });

@@ -303,6 +303,166 @@ describe('v42 connection engine and cross-machine stall regressions', () => {
     expect(manager.get(saved.id).state).toBe('reconnecting');
   });
 
+  it('expires the reverse peer_socket fallback after 30s and recovers direct HTTPS without affecting pure reverse peers', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'kiki-conn-reverse-expiry-'));
+    homes.push(home);
+    const manager = new RemoteConnectionManager(home, makeIdentity('reverse-expiry-source'));
+    cleanups.push(() => manager.close());
+    const registry = new PeerBridgeRegistry();
+    manager.setPeerBridgeRegistry(registry);
+    const tls = await loadPeerTlsIdentity(home);
+    const pinnedFingerprint = spkiFingerprint(new X509Certificate(tls.cert).publicKey);
+    const target = makeIdentity('reverse-expiry-target');
+    const grant = 'reverse-expiry-token-123456789012345678901234';
+    const reverseGrantId = makeUuid(60);
+    const reservation = createNetServer();
+    reservation.listen(0, '127.0.0.1');
+    await once(reservation, 'listening');
+    const port = (reservation.address() as { port: number }).port;
+    await new Promise<void>((resolve) => reservation.close(() => resolve()));
+    const directEndpoint = `https://127.0.0.1:${port}`;
+    const saved = await manager.storePeer(
+      {
+        id: makeUuid(61),
+        label: 'Recovered direct peer',
+        endpoint: directEndpoint,
+        pinnedFingerprint,
+        target,
+        credentialRef: makeUuid(61),
+        purposes: ['gui', 'bridge'],
+        reversePeerGrantId: reverseGrantId,
+        enabled: true,
+        backgroundSummary: false,
+        state: 'offline',
+        activeLeases: 0,
+      },
+      { ownerToken: grant, grant, grantId: makeUuid(62), revision: 1 },
+    );
+    const attachReverse = (grantId: string, identity: ConnectionIdentity, delayMs: number) => {
+      let conn!: PeerBridgeConnection;
+      conn = new PeerBridgeConnection(grantId, registry, (frame) => {
+        if (frame.type === 'bridge_request' && typeof frame.id === 'string') {
+          const reqData = frame.data as { operation?: string; body?: { method?: string; path?: string } };
+          if (reqData.operation === 'gui_forward' && reqData.body?.path === '/api/meta') {
+            const reply = () => conn.receive({
+              type: 'bridge_response',
+              id: frame.id,
+              data: {
+                status: 200,
+                envelope: { code: 0, msg: 'OK', data: { server_home_id: identity.homeId, via: 'reverse_peer_socket' } },
+              },
+            });
+            if (delayMs === 0) queueMicrotask(reply);
+            else setTimeout(reply, delayMs);
+          }
+        }
+        return true;
+      });
+      conn.receive({
+        type: 'bridge_attach',
+        id: `attach-${grantId}`,
+        data: { capabilities: [PEER_BRIDGE_CAPABILITY_GUI_FORWARD_V1] },
+      });
+      cleanups.push(async () => { conn.dispose(); });
+      return conn;
+    };
+    attachReverse(reverseGrantId, target, 40);
+    const pureIdentity = makeIdentity('pure-reverse-target');
+    const pureGrantId = makeUuid(63);
+    const pure = await manager.storePeer(
+      {
+        id: makeUuid(64),
+        label: 'Pure reverse peer',
+        endpoint: `peer://${pureGrantId}`,
+        target: pureIdentity,
+        transport: { kind: 'peer_socket', grantId: pureGrantId },
+        reversePeerGrantId: pureGrantId,
+        credentialRef: makeUuid(64),
+        purposes: ['gui'],
+        enabled: true,
+        backgroundSummary: false,
+        state: 'offline',
+        activeLeases: 0,
+      },
+      { ownerToken: grant, grant, grantId: makeUuid(65), revision: 1 },
+    );
+    attachReverse(pureGrantId, pureIdentity, 0);
+    const lease = manager.lease(saved.id);
+    const pureLease = manager.lease(pure.id);
+    cleanups.push(async () => { lease.release(); pureLease.release(); });
+    const forwardVia = async (id: string, signal: AbortSignal) => {
+      const response = await manager.forward(id, { operation: 'meta' }, signal);
+      expect(response.status).toBe(200);
+      const body = await response.json() as { code: number; data: { via: string } };
+      expect(body.code).toBe(0);
+      return body.data.via;
+    };
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const startedAt = Date.now();
+    try {
+      expect(await forwardVia(saved.id, lease.signal)).toBe('reverse_peer_socket');
+      const peer = createHttpsServer({ key: tls.key, cert: tls.cert }, (req, res) => {
+        res.setHeader('content-type', 'application/json');
+        if (req.url === '/api/remote-connections/handshake') {
+          const nonce = String(req.headers['x-kiki-handshake-nonce'] ?? '');
+          const key = createHash('sha256').update(grant).digest('hex');
+          const proof = createHmac('sha256', key)
+            .update(`kiki-handshake-res-v1:${nonce}:${target.homeId}:${target.hostId}`)
+            .digest('hex');
+          res.setHeader('x-kiki-handshake-status', 'approved');
+          res.setHeader('x-kiki-handshake-proof', proof);
+          res.end(JSON.stringify({
+            code: 0,
+            data: {
+              identity: target,
+              serverId: 'reverse-expiry-boot',
+              bootEpoch: 'reverse-expiry-boot',
+              inboundEnabled: true,
+              directEndpoints: [directEndpoint],
+              capabilities: ['tls-spki-pin-v1', 'handshake-mutual-proof-v1'],
+            },
+          }));
+          return;
+        }
+        if (req.url === '/api/meta') {
+          res.end(JSON.stringify({ code: 0, data: { server_home_id: target.homeId, via: 'direct_https' } }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end(JSON.stringify({ code: 404, msg: 'not_found' }));
+      });
+      peer.listen(port, '127.0.0.1');
+      await once(peer, 'listening');
+      cleanups.push(async () => {
+        peer.closeAllConnections();
+        await new Promise<void>((resolve) => peer.close(() => resolve()));
+      });
+      for (const elapsedMs of [5_000, 10_000, 15_000, 20_000, 25_000]) {
+        vi.setSystemTime(startedAt + elapsedMs);
+        expect(await forwardVia(saved.id, lease.signal)).toBe('reverse_peer_socket');
+      }
+      const reverseRttMs = manager.get(saved.id).rttMs;
+      expect(reverseRttMs).toBeGreaterThanOrEqual(35);
+      vi.setSystemTime(startedAt + 30_001);
+      expect(await forwardVia(saved.id, lease.signal)).toBe('direct_https');
+      const recovered = manager.get(saved.id);
+      expect(recovered.activeTransport).toBe('lan');
+      expect(recovered.activeEndpoint).toBe(directEndpoint);
+      expect(recovered.pathSnapshot?.carrier).toBe('lan');
+      expect(recovered.rttMs).toBeLessThan(reverseRttMs!);
+      expect(recovered.pathSnapshot?.rttMs).not.toBe(reverseRttMs);
+      expect(await forwardVia(pure.id, pureLease.signal)).toBe('reverse_peer_socket');
+      vi.setSystemTime(startedAt + 35_001);
+      expect(await forwardVia(pure.id, pureLease.signal)).toBe('reverse_peer_socket');
+      vi.setSystemTime(startedAt + 60_002);
+      expect(await forwardVia(pure.id, pureLease.signal)).toBe('reverse_peer_socket');
+      expect(manager.get(pure.id).activeTransport).toBe('peer_socket');
+      expect(manager.get(pure.id).activeEndpoint).toBe(`peer://${pureGrantId}`);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('enforces v42 SwitchHysteresis, transport classification, wire compression, and reused-socket TimeoutError retry', async () => {
     expect(classifyEndpointTransport('https://100.64.0.42:19918')).toBe('tailscale');
     expect(classifyEndpointTransport('https://192.168.1.20:19918')).toBe('lan');

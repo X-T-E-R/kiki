@@ -26,6 +26,34 @@ func TestFilterStunURLsRejectsTurnAndDuplicates(t *testing.T) {
 	}
 }
 
+func TestCandidateIPAllowedRejectsOverlayAndKeepsDirectNetworks(t *testing.T) {
+	tests := []struct {
+		ip            string
+		allowLoopback bool
+		want          bool
+	}{
+		{ip: "100.94.23.86", want: false},
+		{ip: "fd7a:115c:a1e0::fc01:1756:52610", want: false},
+		{ip: "198.18.121.72", want: false},
+		{ip: "198.19.255.255", want: false},
+		{ip: "192.168.61.139", want: true},
+		{ip: "10.66.60.2", want: true},
+		{ip: "8.8.8.8", want: true},
+		{ip: "127.0.0.1", want: false},
+		{ip: "127.0.0.1", allowLoopback: true, want: true},
+		{ip: "169.254.1.10", want: false},
+		{ip: "0.0.0.0", want: false},
+	}
+	for _, tt := range tests {
+		if got := candidateIPAllowed(net.ParseIP(tt.ip), tt.allowLoopback); got != tt.want {
+			t.Errorf("candidateIPAllowed(%s, %v) = %v, want %v", tt.ip, tt.allowLoopback, got, tt.want)
+		}
+	}
+	if candidateIPAllowed(nil, false) {
+		t.Fatal("nil IP unexpectedly accepted")
+	}
+}
+
 func TestStreamTokenIsOneShot(t *testing.T) {
 	att := &attemptState{id: "a1", role: "initiator", ready: true, localPort: 12345}
 	tokHex, port, err := att.mintStreamToken()

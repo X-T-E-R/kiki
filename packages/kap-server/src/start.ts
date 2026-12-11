@@ -1408,6 +1408,8 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
       externalDelegation,
       externalDelegationState,
       seatManager,
+      usagePeerTransfer: async (peerId, operation, body, params) =>
+        forwardPeerJson(peerId, operation, body, params) as Promise<{ readonly status: number; readonly envelope: { readonly code?: number; readonly msg?: string; readonly data?: unknown } }>,
     },
     webTitle: opts.webTitle,
   });
@@ -1509,8 +1511,12 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
       | 'syncBundleImport'
       | 'syncCredentialsMerge'
       | 'syncFilesExport'
-      | 'syncFilesImport',
+      | 'syncFilesImport'
+      | 'usageImportExport'
+      | 'usageImportPut'
+      | 'usageImportDelete',
     body?: unknown,
+    params?: Record<string, string>,
   ): Promise<{ readonly status: number; readonly envelope: { readonly code?: number; readonly msg?: string; readonly data?: T } }> => {
     const record = resolveOutboundConnection(peerId);
     if (record === undefined) {
@@ -1520,7 +1526,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     const bodyDeadlineMs = operation === 'syncDeviceKey' || operation === 'syncCredentialsMerge' ? 30_000 : 120_000;
     const callSignal = AbortSignal.any([lease.signal, AbortSignal.timeout(bodyDeadlineMs)]);
     try {
-      const response = await remoteConnections.forward(record.id, { operation, body }, callSignal);
+      const response = await remoteConnections.forward(record.id, { operation, body, params }, callSignal);
       const limitBytes = operation === 'syncFilesExport' || operation === 'syncFilesImport' ? 96 * 1024 * 1024 : 64 * 1024 * 1024;
       const parsed = (await readBoundedJsonBody(response, limitBytes, callSignal).catch(() => ({}))) as {
         readonly code?: number;

@@ -75,6 +75,8 @@ export interface DispatchRunOptions {
   readonly endpoint?: import('@kiki/protocol').AdhocEndpointInput;
   readonly endpointSecretRef?: string;
   readonly operationId?: string;
+  /** Internal: set when the operationId was server-generated, meaning no caller can ever retry by id and durable resume records would be unreachable garbage. */
+  readonly ephemeralResumeRecord?: boolean;
   readonly description?: string;
   readonly selectorCall?: DispatchSelectorCall;
   readonly sourceRef?: string;

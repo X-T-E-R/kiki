@@ -422,6 +422,51 @@ describe('normalizeAPIStatusError: 400 body diagnostics', () => {
     expect(normalizeAPIStatusError(400, `400 ${JSON.stringify(body)}`, null, null, null, body).message)
       .toBe('400 antigravity_safety: The upstream response was blocked by a safety policy.');
   });
+
+  it.each([400, 413, 422])('classifies %i with a structured context_length_exceeded nested code as overflow', (statusCode) => {
+    const body = { error: { code: 'context_length_exceeded', message: 'context window exceeded' } };
+    const error = normalizeAPIStatusError(statusCode, `${String(statusCode)} provider rejected`, null, null, null, body);
+    expect(error).toBeInstanceOf(APIContextOverflowError);
+    expect((error as APIContextOverflowError).origin).toBe('upstream');
+    expect(classifyApiError(error).kind).toBe('context_overflow');
+  });
+
+  it('classifies a flat envelope context_length_exceeded code as overflow', () => {
+    const error = normalizeAPIStatusError(400, '400 provider rejected', null, null, null, {
+      code: 'context_length_exceeded',
+      message: 'context window exceeded',
+    });
+    expect(error).toBeInstanceOf(APIContextOverflowError);
+  });
+
+  it('does not treat a context_length_exceeded body string without a structured code as overflow', () => {
+    const error = normalizeAPIStatusError(
+      400,
+      '400 Bad Request',
+      null,
+      null,
+      null,
+      { error: { message: 'some other validation failure' } },
+    );
+    expect(error.constructor).toBe(APIStatusError);
+    expect(error).not.toBeInstanceOf(APIContextOverflowError);
+  });
+
+  it.each([
+    'This endpoint\'s maximum prompt length is 8192 tokens',
+    'context size 65536 exceeded',
+    'Please reduce the length of the input',
+  ])('classifies the vLLM-style message %s as context overflow', (message) => {
+    const error = normalizeAPIStatusError(400, `400 ${message}`);
+    expect(error).toBeInstanceOf(APIContextOverflowError);
+  });
+
+  it('defaults APIContextOverflowError origin to upstream and accepts local_preflight', () => {
+    expect(new APIContextOverflowError(400, 'context length exceeded').origin).toBe('upstream');
+    expect(
+      new APIContextOverflowError(400, 'preflight overflow', null, null, null, 'local_preflight').origin,
+    ).toBe('local_preflight');
+  });
 });
 
 describe('classifyApiError', () => {

@@ -168,11 +168,11 @@ import {
   queuedPromptPreviews,
   resolveRecoverableInterruption,
   sessionAgentForest,
+  sessionHasStartedConversation,
   type SessionViewState,
   type ApprovalBlock,
   type QuestionBlock,
   type AssistantBlock,
-  type Block,
   type SubagentBlock,
   type UserBlock,
 } from '@kiki/session-core/session';
@@ -1743,14 +1743,7 @@ export function resolvePlanGate(
   return override ?? configGate ?? 'free';
 }
 
-/**
- * Send-time resolution for a confirmed profile switch. A switch rides the
- * next prompt as `profile`; model/thinking are withheld so the new profile's
- * own pins apply unless the corresponding control is explicitly selected.
- */
-export function sessionHasStartedConversation(blocks: readonly Block[]): boolean {
-  return blocks.some((block) => block.kind === 'user');
-}
+export { sessionHasStartedConversation };
 
 /**
  * Whether a picked engine counts as a pending switch. A pick restored from
@@ -2668,7 +2661,11 @@ const SessionWorkspace = memo(function SessionWorkspace({
   const executionSwitchConfirm = switchConfirmation?.kind === 'execution' ? switchConfirmation.execution : undefined;
   const modelSwitchDialog = switchConfirmation?.kind === 'model' ? switchConfirmation : undefined;
   const setExecutionSwitchConfirm = useCallback((execution: ExecutionChoice | undefined) => {
-    setSwitchConfirmation(execution === undefined ? undefined : { kind: 'execution', execution });
+    setSwitchConfirmation((current) =>
+      execution === undefined
+        ? current?.kind === 'execution' ? undefined : current
+        : { kind: 'execution', execution },
+    );
   }, []);
   const [modelChoice, setModelChoice] = useState(restoredComposer.modelChoice);
   const [effortChoice, setEffortChoice] = useState(restoredComposer.effortChoice);
@@ -2767,7 +2764,11 @@ const SessionWorkspace = memo(function SessionWorkspace({
   const initialBindingIntentRef = useRef({ model: initialOptionsRef.current.model, thinking: initialOptionsRef.current.thinking });
   const skillBindingChangeRef = useRef<ComposerModelBindingChange | undefined>(undefined);
   const setModelSwitchDialogState = useCallback((dialog: Omit<Extract<NonNullable<typeof switchConfirmation>, { kind: 'model' }>, 'kind'> | undefined) => {
-    setSwitchConfirmation(dialog === undefined ? undefined : { ...dialog, kind: 'model' });
+    setSwitchConfirmation((current) =>
+      dialog === undefined
+        ? current?.kind === 'model' ? undefined : current
+        : { ...dialog, kind: 'model' },
+    );
   }, []);
   const mainTarget = useMemo(() => ({ sessionId, agentId: MAIN_AGENT_ID }), [sessionId]);
   const initialMainAttachments = useMemo(
@@ -2852,7 +2853,7 @@ const SessionWorkspace = memo(function SessionWorkspace({
       const serverDefault = config?.default_model;
       const liveSessionModel = live.model;
       const inherited = activeHarness === undefined ? serverDefault ?? settings.defaultModel : undefined;
-      const started = live.loaded && sessionHasStartedConversation(live.blocks);
+      const started = live.loaded && sessionHasStartedConversation(live.blocks, live.hasMoreHistory);
       const isProfilePending = pendingProfile !== undefined && pendingProfile !== activeBoundProfile;
       const isExecutionPending = isProfilePending || executionPickIsPending(pendingExecution, activeBoundExecution, started);
       const isInitialBindingPending = initialBindingStillPending({
@@ -3382,7 +3383,7 @@ const SessionWorkspace = memo(function SessionWorkspace({
   );
   const profileWorkspaceId = sessionAgentProfileWorkspaceId(state.session);
   const executionBinding = state.session?.agent_config.execution;
-  const conversationStarted = state.loaded && sessionHasStartedConversation(state.blocks);
+  const conversationStarted = state.loaded && sessionHasStartedConversation(state.blocks, state.hasMoreHistory);
   const profilePending = pendingProfile !== undefined && pendingProfile !== boundProfile;
   const executionPending = profilePending || executionPickIsPending(pendingExecution, boundExecution, conversationStarted);
   // Engine names for the confirmation, from the same catalog the panel reads.
@@ -3517,7 +3518,14 @@ const SessionWorkspace = memo(function SessionWorkspace({
     // modelTouched false, so a same-executor switch onto a profile with no pin
     // omitted it from the send while the composer kept showing it.
     const selectsBoundModel = target === currentBoundModel && pendingProfile === undefined && !executionPending;
-    if (selectsBoundModel || harness !== undefined || pendingProfile !== undefined || executionPending || (state.loaded && !sessionHasStartedConversation(state.blocks))) {
+    if (
+      selectsBoundModel ||
+      harness !== undefined ||
+      pendingProfile !== undefined ||
+      executionPending ||
+      currentBoundModel === undefined ||
+      (state.loaded && !sessionHasStartedConversation(state.blocks, state.hasMoreHistory))
+    ) {
       setModelOverride(model);
       setModelChoice({ model: sessionModel, thinking: state.thinkingEffort });
       setModelTouched(true);
@@ -3526,7 +3534,7 @@ const SessionWorkspace = memo(function SessionWorkspace({
     }
     openModelSwitchPanel(target);
     return 'deferred' as const;
-  }, [canonicalModel, currentBoundModel, executionPending, harness, openModelSwitchPanel, pendingProfile, sessionModel, state.blocks, state.loaded, state.thinkingEffort]);
+  }, [canonicalModel, currentBoundModel, executionPending, harness, openModelSwitchPanel, pendingProfile, sessionModel, state.blocks, state.hasMoreHistory, state.loaded, state.thinkingEffort]);
   const persistModeChange = useCallback((
     patch: { permission_mode?: PermissionMode; plan_mode?: boolean; plan_gate?: PromptPlanGate },
     onFailure: () => void,
@@ -3580,15 +3588,26 @@ const SessionWorkspace = memo(function SessionWorkspace({
       }) });
     });
   }, [client, sessionId, t]);
+  const hasUncommittedModelOverride =
+    composerSelection.modelOverride !== undefined &&
+    canonicalModel(composerSelection.modelOverride) !== currentBoundModel;
   const handleEffortChange = useCallback((effort: string | undefined) => {
-    if (pendingProfile !== undefined || executionPending || initialBindingPending || harness !== undefined || currentBoundModel === undefined) {
+    if (
+      pendingProfile !== undefined ||
+      executionPending ||
+      initialBindingPending ||
+      harness !== undefined ||
+      currentBoundModel === undefined ||
+      hasUncommittedModelOverride ||
+      (state.loaded && !sessionHasStartedConversation(state.blocks, state.hasMoreHistory))
+    ) {
       setEffortOverride(effort);
       setEffortChoice({ model: sessionModel, thinking: state.thinkingEffort });
       setEffortTouched(true);
       return;
     }
     void applyMainEffortSetting(modelSwitches.dependency?.input.model ?? currentBoundModel, effort);
-  }, [applyMainEffortSetting, currentBoundModel, executionPending, harness, initialBindingPending, modelSwitches.dependency, pendingProfile, sessionModel, state.thinkingEffort]);
+  }, [applyMainEffortSetting, currentBoundModel, executionPending, harness, hasUncommittedModelOverride, initialBindingPending, modelSwitches.dependency, pendingProfile, sessionModel, state.blocks, state.hasMoreHistory, state.loaded, state.thinkingEffort]);
   // Applying an incoming binding's pins is that binding taking ownership, not
   // the user moving a control, so both flags drop together. Kept as one helper
   // because the two flags are only ever cleared as a pair.
@@ -3637,7 +3656,7 @@ const SessionWorkspace = memo(function SessionWorkspace({
       // reversible composer-control edits and apply at once with an undo toast.
       const before = { profile: pendingProfile, model: modelOverride, effort: effortOverride, modelTouched, effortTouched };
       applyPendingProfile(name);
-      if (state.loaded && !sessionHasStartedConversation(state.blocks)) {
+      if (state.loaded && !sessionHasStartedConversation(state.blocks, state.hasMoreHistory)) {
         pushUndoToast({
           text: t('profile.switched', { profile: name }),
           undoFailedText: t('toast.undoFailed'),
@@ -3651,7 +3670,7 @@ const SessionWorkspace = memo(function SessionWorkspace({
         });
       }
     },
-    [applyPendingProfile, boundProfile, pendingProfile, modelOverride, effortOverride, modelTouched, effortTouched, state.blocks, state.loaded, cancelPendingRuntimeControls, t],
+    [applyPendingProfile, boundProfile, pendingProfile, modelOverride, effortOverride, modelTouched, effortTouched, state.blocks, state.hasMoreHistory, state.loaded, cancelPendingRuntimeControls, t],
   );
 
   // Engine pick. A live session that has already spoken asks once, because the
@@ -3710,7 +3729,7 @@ const SessionWorkspace = memo(function SessionWorkspace({
       && canonicalModel(liveModel) === currentBoundModel) {
       return;
     }
-    if (state.loaded && !sessionHasStartedConversation(state.blocks)) {
+    if (state.loaded && !sessionHasStartedConversation(state.blocks, state.hasMoreHistory)) {
       applyPendingExecution(next);
       return;
     }
@@ -3737,7 +3756,7 @@ const SessionWorkspace = memo(function SessionWorkspace({
       return;
     }
     setExecutionSwitchConfirm(next);
-  }, [applyPendingExecution, boundExecution, cancelPendingExecution, canonicalModel, currentBoundModel, handleEffortChange, pendingExecution, modelOverride, effortOverride, modelTouched, effortTouched, state.blocks, state.loaded, t]);
+  }, [applyPendingExecution, boundExecution, cancelPendingExecution, canonicalModel, currentBoundModel, handleEffortChange, pendingExecution, modelOverride, effortOverride, modelTouched, effortTouched, state.blocks, state.hasMoreHistory, state.loaded, t]);
   const confirmExecutionSwitchRun = useCallback(() => {
     if (executionSwitchConfirm === undefined) return;
     applyPendingExecution(executionSwitchConfirm);

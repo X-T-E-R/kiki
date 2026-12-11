@@ -680,7 +680,16 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
             throw new Error2(ErrorCodes.REQUEST_INVALID, 'Invalid session access model-switch field: agent_id');
           }
           const resolved = await resolvePromptFromSession(core, session, agent_id);
-          reply.send(okEnvelope(await resolved.prompt.switchModel(req.body), req.id));
+          const logContext = { session_id: req.params.session_id, agent_id, operation_id: req.body.operationId, model: req.body.model, mode: req.body.mode };
+          let receipt;
+          try {
+            receipt = await resolved.prompt.switchModel(req.body);
+          } catch (error) {
+            core.accessor.get(ILogService).warn('model switch submission rejected', { ...logContext, outcome: 'rejected', error_code: error instanceof Error2 ? error.code : 'unexpected_error' });
+            throw error;
+          }
+          core.accessor.get(ILogService).info('model switch submission accepted', { ...logContext, outcome: 'accepted', receipt_state: receipt.state });
+          reply.send(okEnvelope(receipt, req.id));
         }, signal),
         req,
       );
@@ -713,14 +722,21 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
         const id = req.params.operation_id;
         const action = req.body;
         let receipt;
-        if (action.action === 'update') receipt = await resolved.prompt.updateModelSwitch({ ...action.input, operationId: id }, action.expectedRevision);
-        else if (action.action === 'cancel') receipt = await resolved.prompt.cancelModelSwitch(id);
-        else if (action.action === 'move' || action.action === 'hold') {
-          if (action.action === 'move') resolved.prompt.move(id, action.targetIndex);
-          else resolved.prompt.setEditHold(id, action.held);
-          receipt = resolved.prompt.getModelSwitch(id);
-        } else receipt = await resolved.prompt.recoverModelSwitch(id, action.action, action.mode);
+        const logContext = { session_id: req.params.session_id, agent_id: req.params.agent_id, operation_id: id, action: action.action };
+        try {
+          if (action.action === 'update') receipt = await resolved.prompt.updateModelSwitch({ ...action.input, operationId: id }, action.expectedRevision);
+          else if (action.action === 'cancel') receipt = await resolved.prompt.cancelModelSwitch(id);
+          else if (action.action === 'move' || action.action === 'hold') {
+            if (action.action === 'move') resolved.prompt.move(id, action.targetIndex);
+            else resolved.prompt.setEditHold(id, action.held);
+            receipt = resolved.prompt.getModelSwitch(id);
+          } else receipt = await resolved.prompt.recoverModelSwitch(id, action.action, action.mode);
+        } catch (error) {
+          core.accessor.get(ILogService).warn('model switch action failed', { ...logContext, outcome: 'rejected', error_code: error instanceof Error2 ? error.code : 'unexpected_error' });
+          throw error;
+        }
         if (receipt === undefined) throw new Error2(ErrorCodes.REQUEST_INVALID, `Unknown model switch ${id}`);
+        core.accessor.get(ILogService).info('model switch action applied', { ...logContext, outcome: 'applied', receipt_state: receipt.state });
         reply.send(okEnvelope(receipt, req.id));
       });
     } catch (error) { sendMappedError(reply, req, error); }

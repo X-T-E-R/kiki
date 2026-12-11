@@ -1856,6 +1856,10 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
         throw new APIContextOverflowError(
           400,
           'Compaction request exceeds the remaining model context window for the required output and thinking budget.',
+          undefined,
+          undefined,
+          undefined,
+          'local_preflight',
         );
       }
       const status: LLMRequestCacheInheritanceStatus =
@@ -2170,6 +2174,10 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
         throw new APIContextOverflowError(
           400,
           'Compaction request exceeds the remaining model context window for the required output and thinking budget.',
+          undefined,
+          undefined,
+          undefined,
+          'local_preflight',
         );
       }
       effectiveMaxCompletionTokensParam = coldBudget.maxCompletionTokens;

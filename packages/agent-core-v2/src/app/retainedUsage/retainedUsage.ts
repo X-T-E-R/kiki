@@ -10,6 +10,32 @@ export const DELETED_PRIVACY_DIR = 'deleted-private-sessions' as const;
 export const RETAINED_USAGE_KEY = 'deleted-sessions-v2.jsonl';
 export const EPHEMERAL_USAGE_KEY = 'ephemeral-totals-v1.jsonl';
 export const OPERATION_USAGE_KEY = 'session-operations-v1.jsonl';
+export const IMPORTED_USAGE_DIR = 'imported-usage' as const;
+export const IMPORTED_USAGE_INDEX_KEY = 'imported-usage-index.json' as const;
+export const IMPORTED_USAGE_TARGET_PREFIX = 'retained:imported' as const;
+export const IMPORTED_USAGE_SESSION_ID_PREFIX = 'imported' as const;
+
+export interface ImportedUsageSourceSummary {
+  readonly sourceId: string;
+  readonly label: string;
+  readonly hostId?: string;
+  readonly exportedAt: number;
+  readonly importedAt: number;
+  readonly sessionCount: number;
+  readonly recordCount: number;
+  readonly totalTokens: number;
+  readonly earliestAt: number | null;
+  readonly latestAt: number | null;
+  readonly ledgerBytes: number;
+}
+
+export interface ImportedUsageLedgerWrite {
+  readonly sourceId: string;
+  readonly label: string;
+  readonly hostId?: string;
+  readonly exportedAt: number;
+  readonly lines: readonly unknown[];
+}
 
 export function deletedPrivacyKey(workspaceId: string, sessionId: string): string {
   return `${Buffer.from(JSON.stringify([workspaceId, sessionId])).toString('base64url')}.json`;
@@ -72,6 +98,8 @@ export interface EphemeralUsageTotal {
   readonly model: string;
   readonly usage: TokenUsage;
   readonly usageKnown?: boolean;
+  readonly provider?: string;
+  readonly modelAlias?: string;
 }
 
 export type RetainedUsageExportEvent =
@@ -85,6 +113,10 @@ export interface IRetainedUsageService {
   readonly _serviceBrand: undefined;
   readonly operationWritesPending?: boolean;
   privateSessions(signal?: AbortSignal): Promise<readonly Pick<SessionSummary, 'id' | 'workspaceId'>[]>;
+  listImportedUsageSources(signal?: AbortSignal): Promise<readonly ImportedUsageSourceSummary[]>;
+  putImportedUsageLedger(write: ImportedUsageLedgerWrite, signal?: AbortSignal): Promise<ImportedUsageSourceSummary>;
+  removeImportedUsageLedger(sourceId: string, signal?: AbortSignal): Promise<boolean>;
+  onDidChangeImportedUsage(listener: () => void): { dispose(): void };
   recordOperation(session: OperationUsageSession, record: OperationUsageRecord): Promise<void>;
   readOperationSummary(workspaceId: string, sessionId: string, query: RetainedUsageListQuery): Promise<{ readonly totals?: UsageFactTotals; readonly revision?: number; readonly complete: boolean }>;
   retainDeletedSession(summary: SessionSummary): Promise<RetainedDeletedSessionUsage>;

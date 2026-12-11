@@ -157,15 +157,18 @@ export class APIStatusError extends ChatProviderError {
 }
 
 export class APIContextOverflowError extends APIStatusError {
+  readonly origin: 'upstream' | 'local_preflight';
   constructor(
     statusCode: number,
     message: string,
     requestId?: string | null,
     retryAfterMs?: number | null,
     traceId?: string | null,
+    origin: 'upstream' | 'local_preflight' = 'upstream',
   ) {
     super(statusCode, message, requestId, retryAfterMs, traceId, CONTEXT_OVERFLOW_ERROR_CODE);
     this.name = 'APIContextOverflowError';
+    this.origin = origin;
   }
 }
 
@@ -1293,6 +1296,9 @@ const CONTEXT_OVERFLOW_MESSAGE_PATTERNS = [
   /context[ _-]?length/,
   /(?:context[ _-]?window.*exceed|exceed.*context[ _-]?window)/,
   /maximum context/,
+  /maximum prompt length/,
+  /context size/,
+  /reduce the length/,
   /exceed(?:ed|s|ing)?\s+(?:the\s+)?max(?:imum)?\s+tokens?/,
   /(?:too many tokens.*(?:prompt|input|context)|(?:prompt|input|context).*too many tokens)/,
   /prompt is too long.*maximum/,
@@ -1905,6 +1911,28 @@ export function isContextOverflowErrorCode(code: string | null | undefined): boo
   return code === 'context_length_exceeded';
 }
 
+function overflowCodeValue(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function hasStructuredContextOverflowCode(body: unknown): boolean {
+  if (typeof body !== 'object' || body === null) return false;
+  const envelope = body as Record<string, unknown>;
+  if (
+    isContextOverflowErrorCode(overflowCodeValue(envelope['code'])) ||
+    isContextOverflowErrorCode(overflowCodeValue(envelope['type']))
+  ) {
+    return true;
+  }
+  const nested = readNestedErrorObject(envelope);
+  if (nested === undefined) return false;
+  const nestedRecord = nested as Record<string, unknown>;
+  return (
+    isContextOverflowErrorCode(overflowCodeValue(nestedRecord['code'])) ||
+    isContextOverflowErrorCode(overflowCodeValue(nestedRecord['type']))
+  );
+}
+
 export function normalizeAPIStatusError(
   statusCode: number,
   message: string,
@@ -1920,7 +1948,8 @@ export function normalizeAPIStatusError(
       : new APIProviderRateLimitError(displayMessage, requestId, retryAfterMs, traceId);
     return attachUpstreamStatusBodyDetails(error, body);
   }
-  if (isContextOverflowStatusError(statusCode, message)) {
+  if (isContextOverflowStatusError(statusCode, message) ||
+    ((statusCode === 400 || statusCode === 413 || statusCode === 422) && hasStructuredContextOverflowCode(body))) {
     return attachUpstreamStatusBodyDetails(
       new APIContextOverflowError(statusCode, displayMessage, requestId, retryAfterMs, traceId),
       body,

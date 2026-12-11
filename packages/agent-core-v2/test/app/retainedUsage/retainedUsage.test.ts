@@ -17,6 +17,9 @@ import {
   RETAINED_USAGE_KEY,
   EPHEMERAL_USAGE_KEY,
   OPERATION_USAGE_KEY,
+  IMPORTED_USAGE_DIR,
+  IMPORTED_USAGE_INDEX_KEY,
+  type ImportedUsageLedgerWrite,
   type RetainedDeletedSessionUsage,
   type RetainedUsageListQuery,
   type RetainedUsageRecord,
@@ -1004,5 +1007,202 @@ describe('RetainedUsageService', () => {
     ).resolves.toEqual([
       expect.objectContaining({ id: 'session-2', workspaceId: 'workspace-2', deleted: true }),
     ]);
+  });
+
+  it('preserves provider and modelAlias attribution through ephemeral retention, export and restart', async () => {
+    const first = build();
+    const sessionScope = 'ephemeral/workspace-1/attributed-source';
+    first.appendLog.append(`${sessionScope}/agents/main`, AGENT_WIRE_RECORD_KEY, {
+      type: 'usage.record',
+      time: 150,
+      model: 'gateway-x/step-5',
+      usage,
+      provider: 'gateway-x',
+      modelAlias: 'gateway-x/step-5',
+      agentId: 'main',
+      turnId: 4,
+      profileName: 'coder',
+    });
+    await first.appendLog.flush();
+
+    await first.service.retainEphemeralUsage!(sessionScope, 'workspace-1');
+
+    const ledger = await fsp.readFile(join(homeDir, 'store/ephemeral-totals-v1.jsonl'), 'utf8');
+    expect(ledger).toContain('"provider":"gateway-x"');
+    expect(ledger).toContain('"modelAlias":"gateway-x/step-5"');
+    expect(ledger).not.toMatch(/turnId|agentId|profileName/);
+
+    const exported = [];
+    for await (const event of first.service.readExportUsage!(true)) if (event.kind === 'ephemeral') exported.push(event.record);
+    expect(exported).toEqual([
+      { workspaceId: 'workspace-1', time: 150, model: 'gateway-x/step-5', usage, provider: 'gateway-x', modelAlias: 'gateway-x/step-5' },
+    ]);
+
+    await first.model.close();
+    const restarted = build();
+    expect((await restarted.service.listEphemeralUsage!(listQuery())).items).toEqual([
+      { workspaceId: 'workspace-1', time: 150, model: 'gateway-x/step-5', usage, provider: 'gateway-x', modelAlias: 'gateway-x/step-5' },
+    ]);
+  });
+
+  describe('imported usage ledgers', () => {
+    function importedTransaction(
+      sessionId: string,
+      workspaceId: string,
+      records: readonly { time: number; model?: string; provider?: string; modelAlias?: string; agentId?: string }[],
+    ): unknown[] {
+      return [
+        { kind: 'session', version: RETAINED_USAGE_VERSION, id: sessionId, workspaceId, recordCount: records.length },
+        {
+          kind: 'meta',
+          title: `[remote] ${workspaceId} · #hash`,
+          createdAt: Math.min(...records.map((record) => record.time)),
+          updatedAt: Math.max(...records.map((record) => record.time)),
+          archived: false,
+          deleted: true,
+          deletedAt: 500,
+          complete: true,
+        },
+        ...records.map((record) => ({
+          kind: 'record',
+          record: {
+            time: record.time,
+            model: record.model ?? 'model-a',
+            usage,
+            provider: record.provider,
+            modelAlias: record.modelAlias,
+            agentId: record.agentId,
+          },
+        })),
+        { kind: 'commit' },
+      ];
+    }
+
+    function ledgerWrite(lines: readonly unknown[], overrides: Partial<ImportedUsageLedgerWrite> = {}): ImportedUsageLedgerWrite {
+      return { sourceId: 'remote-box', label: 'Remote Box', hostId: 'host-1', exportedAt: 400, lines, ...overrides };
+    }
+
+    it('rejects unclosed, orphaned, count-mismatched or malformed ledgers without writing state', async () => {
+      const { service, storage, documents } = build();
+      const valid = importedTransaction('imported:remote-box:abcd', 'ws-remote', [{ time: 150 }]);
+      for (const lines of [
+        [],
+        [{ kind: 'commit' }],
+        valid.slice(0, -1),
+        [...valid.slice(0, 2), { kind: 'record', record: { time: 150, model: 'model-a', usage } }],
+        [{ kind: 'session', version: RETAINED_USAGE_VERSION, id: 'x', workspaceId: 'w', recordCount: 1 }, { kind: 'record', record: { time: 150, model: 'model-a', usage } }, { kind: 'commit' }],
+        valid.map((line) => JSON.parse(JSON.stringify(line).replace('"time":150', '"time":-1'))),
+      ]) {
+        await expect(service.putImportedUsageLedger!(ledgerWrite(lines))).rejects.toMatchObject({ code: 'request.invalid' });
+      }
+      await expect(storage.size('store', IMPORTED_USAGE_INDEX_KEY)).resolves.toBeUndefined();
+      await expect(documents.get('store', IMPORTED_USAGE_INDEX_KEY)).resolves.toBeUndefined();
+      await expect(service.listImportedUsageSources!()).resolves.toEqual([]);
+    });
+
+    it('rejects invalid source ids before touching storage', async () => {
+      const { service } = build();
+      const lines = importedTransaction('imported:x:abcd', 'ws-remote', [{ time: 150 }]);
+      for (const sourceId of ['', 'UPPER', 'a/b', 'peers', ' white']) {
+        await expect(service.putImportedUsageLedger!(ledgerWrite(lines, { sourceId }))).rejects.toMatchObject({ code: 'request.invalid' });
+      }
+    });
+
+    it('imports, lists and re-imports a ledger idempotently while excluding it from deleted exports', async () => {
+      const { service, model } = build();
+      const lines = importedTransaction('imported:remote-box:abcd', 'ws-remote', [
+        { time: 150, provider: 'gateway-x', modelAlias: 'gateway-x/step-5', agentId: 'main' },
+        { time: 160, provider: 'gateway-x', modelAlias: 'gateway-x/step-5', agentId: 'sub_0123456789' },
+      ]);
+      const written = await service.putImportedUsageLedger!(ledgerWrite(lines));
+      expect(written).toMatchObject({
+        sourceId: 'remote-box', label: 'Remote Box', hostId: 'host-1', exportedAt: 400,
+        sessionCount: 1, recordCount: 2, totalTokens: 2 * (usage.inputOther + usage.output + usage.inputCacheRead + usage.inputCacheCreation),
+        earliestAt: 150, latestAt: 160, importedAt: expect.any(Number),
+      });
+      await expect(service.listImportedUsageSources!()).resolves.toHaveLength(1);
+
+      expect((await service.prepareReadModel!(listQuery())).complete).toBe(true);
+      const source = 'retained:imported:remote-box:ws-remote\0imported:remote-box:abcd';
+      const rows = (await model.retained()).filter((row) => row.source === source);
+      expect(rows).toHaveLength(1);
+      expect((await model.read(source)).records).toMatchObject([
+        { time: 150, provider: 'gateway-x', modelAlias: 'gateway-x/step-5' },
+        { time: 160, provider: 'gateway-x', modelAlias: 'gateway-x/step-5' },
+      ]);
+      expect(await listItems(service)).toEqual([]);
+      const exported = [];
+      for await (const event of service.readExportUsage!(true)) if (event.kind === 'session' || event.kind === 'ephemeral') exported.push(event);
+      expect(exported).toEqual([]);
+
+      const progress = await service.readModelImportProgress!();
+      const importedRow = progress.find((row) => row.source === 'retained-ledger:imported-usage/remote-box.jsonl');
+      expect(importedRow).toMatchObject({ complete: true });
+      expect(importedRow!.readBytes).toBe(importedRow!.size);
+
+      const second = await service.putImportedUsageLedger!(ledgerWrite(lines));
+      expect(second.importedAt).toBeGreaterThanOrEqual(written.importedAt);
+      expect((await service.prepareReadModel!(listQuery())).complete).toBe(true);
+      expect((await model.read(source)).records).toHaveLength(2);
+      await expect(service.listImportedUsageSources!()).resolves.toHaveLength(1);
+    });
+
+    it('retires imported rows on remove so deletion leaves no usage residue', async () => {
+      const { service, model, storage, documents } = build();
+      const lines = importedTransaction('imported:remote-box:abcd', 'ws-remote', [{ time: 150 }]);
+      await service.putImportedUsageLedger!(ledgerWrite(lines));
+      expect((await service.prepareReadModel!(listQuery())).complete).toBe(true);
+      const source = 'retained:imported:remote-box:ws-remote\0imported:remote-box:abcd';
+      expect((await model.retained()).some((row) => row.source === source)).toBe(true);
+
+      const fired: number[] = [];
+      const subscription = service.onDidChangeImportedUsage!(() => fired.push(1));
+      await expect(service.removeImportedUsageLedger!('remote-box')).resolves.toBe(true);
+      expect(fired).toHaveLength(1);
+      expect((await model.retained()).some((row) => row.source === source)).toBe(false);
+      expect((await service.listImportedUsageSources!())).toEqual([]);
+      await expect(storage.size('store', `${IMPORTED_USAGE_DIR}/remote-box.jsonl`)).resolves.toBeUndefined();
+      await expect(storage.size('store', `${IMPORTED_USAGE_DIR}/remote-box.jsonl.generation`)).resolves.toBeUndefined();
+      await expect(documents.get('store', IMPORTED_USAGE_INDEX_KEY)).resolves.toBeUndefined();
+      await expect(service.removeImportedUsageLedger!('remote-box')).resolves.toBe(false);
+      subscription.dispose();
+      expect((await service.prepareReadModel!(listQuery())).complete).toBe(true);
+      expect((await service.readModelImportProgress!()).some((row) => row.source.includes('imported-usage'))).toBe(false);
+    });
+
+    it('self-heals a manually deleted ledger file on the next preparation', async () => {
+      const { service, model, storage } = build();
+      const lines = importedTransaction('imported:remote-box:abcd', 'ws-remote', [{ time: 150 }]);
+      await service.putImportedUsageLedger!(ledgerWrite(lines));
+      expect((await service.prepareReadModel!(listQuery())).complete).toBe(true);
+      const source = 'retained:imported:remote-box:ws-remote\0imported:remote-box:abcd';
+      expect((await model.retained()).some((row) => row.source === source)).toBe(true);
+
+      await storage.delete('store', `${IMPORTED_USAGE_DIR}/remote-box.jsonl`);
+      expect((await service.prepareReadModel!(listQuery())).complete).toBe(true);
+      expect((await model.retained()).some((row) => row.source === source)).toBe(false);
+      await expect(service.listImportedUsageSources!()).resolves.toEqual([]);
+    });
+
+    it('re-imports a rewritten ledger and expires rows of sessions dropped upstream', async () => {
+      const { service, model } = build();
+      const firstLines = [
+        ...importedTransaction('imported:remote-box:aaaa', 'ws-remote', [{ time: 150 }]),
+        ...importedTransaction('imported:remote-box:bbbb', 'ws-remote', [{ time: 160 }]),
+      ];
+      await service.putImportedUsageLedger!(ledgerWrite(firstLines));
+      expect((await service.prepareReadModel!(listQuery())).complete).toBe(true);
+      const first = 'retained:imported:remote-box:ws-remote\0imported:remote-box:aaaa';
+      const second = 'retained:imported:remote-box:ws-remote\0imported:remote-box:bbbb';
+      expect((await model.retained()).filter((row) => row.source.startsWith('retained:imported:'))).toHaveLength(2);
+
+      const secondLines = importedTransaction('imported:remote-box:bbbb', 'ws-remote', [{ time: 160 }, { time: 170 }]);
+      await service.putImportedUsageLedger!(ledgerWrite(secondLines));
+      expect((await service.prepareReadModel!(listQuery())).complete).toBe(true);
+      const rows = (await model.retained()).filter((row) => row.source.startsWith('retained:imported:'));
+      expect(rows.map((row) => row.source)).toEqual([second]);
+      expect((await model.read(second)).records).toHaveLength(2);
+      await expect(service.listImportedUsageSources!()).resolves.toMatchObject([{ sessionCount: 1, recordCount: 2 }]);
+    });
   });
 });

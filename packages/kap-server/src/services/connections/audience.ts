@@ -99,7 +99,7 @@ const PEER_SCOPED_EMITTER_RULES: readonly (PeerSubscriptionScopeRule & { service
   { service: 'threadCommunicationService', event: 'onDidChangeMessageDelivery', scope: 'core', workspaceId: 'absent', sessionId: 'absent', agentId: 'absent' },
 ];
 const WEB_RUNTIME_SWITCH_PATH = '/api/runtime-switch';
-const WEB_DENIED_PATH_PATTERN = /^\/api\/(?:debug|desktop|klient\/(?:delegation|context)|external-delegation|thread-bridge|thread-bridges|usage-export|external-clients|session-access|shutdown|mesh|sync)(?:\/|$)/;
+const WEB_DENIED_PATH_PATTERN = /^\/api\/(?:debug|desktop|klient\/(?:delegation|context)|external-delegation|thread-bridge|thread-bridges|usage-export|usage\/imports(?::export)?|external-clients|session-access|shutdown|mesh|sync)(?:\/|$)/;
 export const TERMINAL_CONNECTION_OPERATIONS = new Set(['terminals', 'terminalCreate', 'terminal', 'terminalClose']);
 const PEER_EXECUTE_OPERATIONS = new Set([
   ...TERMINAL_CONNECTION_OPERATIONS,
@@ -124,6 +124,9 @@ const PEER_SYNC_OPERATIONS = new Set([
   'syncFilesImport',
   'syncSessionsExportStream',
   'syncSessionsImportStream',
+  'usageImportExport',
+  'usageImportPut',
+  'usageImportDelete',
 ]);
 const PEER_TRUSTED_PERSONAL_OPERATIONS = new Set([
   'syncFilesExport',

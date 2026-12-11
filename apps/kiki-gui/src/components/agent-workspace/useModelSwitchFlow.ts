@@ -11,6 +11,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 
 import {
+  catalogModelSupportsEffort,
   modelSwitchPreferencesToWire,
   readModelSwitchPreferences,
   rememberModelSwitchChoice,
@@ -18,6 +19,7 @@ import {
   resolveModelSwitchPreferences,
   resolveSelectedEffort,
 } from '@kiki/session-core/settings';
+import type { I18nKey, I18nParams } from '@kiki/session-core/i18n';
 
 import { fallbackOnEmbedForbidden, useEmbedMode } from '../../embed/embedContext';
 import { useI18n } from '../../i18n';
@@ -39,8 +41,33 @@ export interface ModelSwitchCatalogItem {
   readonly id: string;
   readonly remote_id: string;
   readonly provider_id: string;
+  readonly display_name?: string;
   readonly support_efforts?: readonly string[];
   readonly default_effort?: string;
+  readonly capabilities?: readonly string[];
+  readonly effective_capabilities?: readonly string[];
+}
+
+function validateCatalogEffort(
+  catalogItems: readonly ModelSwitchCatalogItem[] | undefined,
+  model: string,
+  effort: string | null | undefined,
+  t: (key: I18nKey, params?: I18nParams) => string,
+): string | undefined {
+  if (effort === undefined || effort === null || effort === '') return undefined;
+  if (catalogItems === undefined || catalogItems.length === 0) return undefined;
+  const targetCatalog = resolveCatalogModel(catalogItems, model);
+  if (targetCatalog === undefined || targetCatalog.support_efforts === undefined) return undefined;
+  if (catalogModelSupportsEffort(targetCatalog, effort)) return undefined;
+  const modelLabel = targetCatalog.display_name ?? targetCatalog.id;
+  if (targetCatalog.support_efforts.length === 0) {
+    return t('modelSwitch.effortUnavailable', { model: modelLabel, effort });
+  }
+  return t('modelSwitch.effortUnsupported', {
+    model: modelLabel,
+    effort,
+    supported: targetCatalog.support_efforts.join(', '),
+  });
 }
 
 export interface ModelSwitchFlowClient {
@@ -118,6 +145,7 @@ export interface UseModelSwitchFlowResult {
   readonly open: (toModel: string, explicitMode?: ModelSwitchMode) => Promise<void>;
   readonly applyEffortSetting: (model: string, effort: string | undefined) => Promise<boolean>;
   readonly noticeActions: ModelSwitchNoticeActions;
+  readonly isOperationDismissed: (operationId: string) => boolean;
 }
 
 export function useModelSwitchFlow({
@@ -176,7 +204,11 @@ export function useModelSwitchFlow({
   );
 
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const inFlightEffortKeyRef = useRef<string | undefined>(undefined);
+  const inFlightOperationRef = useRef<string | undefined>(undefined);
   const [pendingOperationId, setPendingOperationId] = useState<string | undefined>(undefined);
+  const [dismissedOperationIds, setDismissedOperationIds] = useState<ReadonlySet<string>>(() => new Set());
   const [pendingSettingState, setPendingSettingState] = useState<
     (OptimisticBindingSetting & {
       readonly seq: number;
@@ -189,6 +221,7 @@ export function useModelSwitchFlow({
   useEffect(() => {
     pendingSeqRef.current += 1;
     setPendingSettingState(undefined);
+    setDismissedOperationIds(new Set());
   }, [agentId, sessionId]);
 
   useEffect(() => {
@@ -266,6 +299,21 @@ export function useModelSwitchFlow({
 
   const submit = useCallback(
     async (choice: ModelSwitchSubmitChoice) => {
+      const effortError = validateCatalogEffort(catalogItems, choice.toModel, choice.effort, t);
+      if (effortError !== undefined) {
+        pushToast({
+          tone: 'error',
+          text: t(
+            choice.editingOperationId !== undefined
+              ? 'modelSwitch.updateFailed'
+              : 'modelSwitch.submitFailed',
+            { detail: effortError },
+          ),
+        });
+        return;
+      }
+      if (submittingRef.current) return;
+      submittingRef.current = true;
       setSubmitting(true);
       let optimisticSeq: number | undefined;
       try {
@@ -363,6 +411,7 @@ export function useModelSwitchFlow({
         });
         return;
       } finally {
+        submittingRef.current = false;
         setSubmitting(false);
       }
 
@@ -411,6 +460,17 @@ export function useModelSwitchFlow({
   const applyEffortSetting = useCallback(
     async (model: string, effort: string | undefined): Promise<boolean> => {
       const nextThinking = effort === '' ? null : effort ?? null;
+      const effortError = validateCatalogEffort(catalogItems, model, nextThinking, t);
+      if (effortError !== undefined) {
+        pushToast({
+          tone: 'error',
+          text: t('subagent.effortChangeFailed', { detail: effortError }),
+        });
+        return false;
+      }
+      const flightKey = `${model}\u0000${nextThinking ?? ''}`;
+      if (inFlightEffortKeyRef.current === flightKey) return false;
+      inFlightEffortKeyRef.current = flightKey;
       const seq = ++pendingSeqRef.current;
       setPendingSettingState({
         model,
@@ -452,9 +512,13 @@ export function useModelSwitchFlow({
           }),
         });
         return false;
+      } finally {
+        if (inFlightEffortKeyRef.current === flightKey) {
+          inFlightEffortKeyRef.current = undefined;
+        }
       }
     },
-    [agentId, carriedThinking, client, modelSwitches, queryClient, sessionId, t],
+    [agentId, carriedThinking, catalogItems, client, modelSwitches, queryClient, sessionId, t],
   );
 
   const runModelSwitchAction = useCallback(
@@ -462,10 +526,14 @@ export function useModelSwitchFlow({
       operationId: string,
       run: () => Promise<unknown>,
       failureKey: 'modelSwitch.cancelFailed' | 'modelSwitch.recoverFailed',
+      onSettledSuccess?: () => void,
     ) => {
+      if (inFlightOperationRef.current !== undefined) return;
+      inFlightOperationRef.current = operationId;
       setPendingOperationId(operationId);
       void run()
         .then(() => {
+          onSettledSuccess?.();
           modelSwitches.refresh();
         })
         .catch((error: unknown) => {
@@ -477,6 +545,9 @@ export function useModelSwitchFlow({
           });
         })
         .finally(() => {
+          if (inFlightOperationRef.current === operationId) {
+            inFlightOperationRef.current = undefined;
+          }
           setPendingOperationId((current) => (current === operationId ? undefined : current));
         });
     },
@@ -515,6 +586,14 @@ export function useModelSwitchFlow({
           operationId,
           () => client.recoverAgentModelSwitch(sessionId, agentId, operationId, 'retry'),
           'modelSwitch.recoverFailed',
+          () => {
+            setDismissedOperationIds((current) => {
+              if (!current.has(operationId)) return current;
+              const next = new Set(current);
+              next.delete(operationId);
+              return next;
+            });
+          },
         );
       },
       retryAsFresh: (operationId) => {
@@ -522,6 +601,14 @@ export function useModelSwitchFlow({
           operationId,
           () => client.recoverAgentModelSwitch(sessionId, agentId, operationId, 'retry', 'fresh'),
           'modelSwitch.recoverFailed',
+          () => {
+            setDismissedOperationIds((current) => {
+              if (!current.has(operationId)) return current;
+              const next = new Set(current);
+              next.delete(operationId);
+              return next;
+            });
+          },
         );
       },
       keepOriginal: (operationId) => {
@@ -529,10 +616,23 @@ export function useModelSwitchFlow({
           operationId,
           () => client.recoverAgentModelSwitch(sessionId, agentId, operationId, 'keep_original'),
           'modelSwitch.recoverFailed',
+          () => {
+            setDismissedOperationIds((current) => {
+              if (current.has(operationId)) return current;
+              const next = new Set(current);
+              next.add(operationId);
+              return next;
+            });
+          },
         );
       },
     }),
     [agentId, catalogItems, client, modelSwitches.switches, pendingOperationId, runModelSwitchAction, sessionId, setDialog],
+  );
+
+  const isOperationDismissed = useCallback(
+    (operationId: string) => dismissedOperationIds.has(operationId),
+    [dismissedOperationIds],
   );
 
   return {
@@ -545,5 +645,6 @@ export function useModelSwitchFlow({
     open,
     applyEffortSetting,
     noticeActions,
+    isOperationDismissed,
   };
 }

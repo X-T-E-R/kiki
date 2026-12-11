@@ -1,8 +1,11 @@
 import { createHash } from 'node:crypto';
+import { hostname } from 'node:os';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
+import { gunzipSync, gzipSync } from 'node:zlib';
 
 import {
   AGENT_WIRE_RECORD_KEY,
+  Error2,
   ErrorCodes,
   isError2,
   type UsageFact,
@@ -14,20 +17,25 @@ import {
   type UsageReadModelAggregate,
   type UsageReadModelQuote,
   IAppendLogStore,
+  IBootstrapService,
   IFileSystemStorageService,
   ILogService,
   readLogicalBytes,
   IRetainedUsageService,
   ISessionIndex,
+  IWorkspaceService,
   agentScopeOf,
   sessionScopeOf,
   workspacePersistenceScope,
+  IMPORTED_USAGE_SESSION_ID_PREFIX,
+  type ImportedUsageSourceSummary,
   type RetainedUsageRecord,
   type Scope,
   type SessionSummary,
   type TokenUsage,
 } from '@kiki/agent-core-v2';
-import type { UsageAccountingSnapshot, UsageAggregateWire, UsageQuery, UsageResponse, UsageRescanStatus } from '@kiki/protocol';
+import type { UsageAccountingSnapshot, UsageAggregateWire, UsageImportBundle, UsageImportExportQuery, UsageQuery, UsageResponse, UsageRescanStatus } from '@kiki/protocol';
+import { createKimiDeviceId } from '@kiki/oauth';
 
 import { IModelPricingService } from '../pricing/modelPricingService';
 import type { UsageSourceChanges } from './usageSourceTracker';
@@ -797,6 +805,262 @@ export class UsageAggregationService {
     const complete = !this.exportRetainedIncomplete; this.exportRetainedIncomplete = false;
     this.exportCursor = undefined; this.exportSession = undefined; this.exportAtRetained = false; this.exportActiveKeys.clear(); this.exportVerifyBoundary = false;
     return { complete, reason: complete ? null : 'retained-incomplete', sources };
+  }
+
+  async exportImportedUsage(query: UsageImportExportQuery, signal?: AbortSignal): Promise<UsageImportBundle> {
+    const callerSignal = signal ?? new AbortController().signal;
+    const work = this.modelController.signal.aborted ? callerSignal : AbortSignal.any([callerSignal, this.modelController.signal]);
+    const homeDir = this.core.accessor.get(IBootstrapService).homeDir;
+    const hostId = createKimiDeviceId(homeDir);
+    const rawSourceId = query.source_id ?? hostId;
+    const sourceId = /^[a-z0-9][a-z0-9._-]{0,62}$/.test(rawSourceId) && rawSourceId !== 'peers'
+      ? rawSourceId
+      : rawSourceId.toLowerCase().replaceAll(/[^a-z0-9._-]+/g, '-').replace(/^[^a-z0-9]+/, 'x').slice(0, 63);
+    const trimmedLabel = query.label?.trim();
+    const label = (trimmedLabel !== undefined && trimmedLabel.length > 0 ? trimmedLabel : hostname()).slice(0, 80) || 'host';
+    const anonymize = query.anonymize_workspaces === true;
+    const targetLabel = query.target_workspace_label;
+    const startAt = query.start_at;
+    const endAt = query.end_at;
+    const workspaceFilter = query.workspace_ids === undefined ? undefined : new Set(query.workspace_ids);
+    const sessionFilter = query.session_ids === undefined ? undefined : new Set(query.session_ids);
+    const exportedAt = this.now();
+    const baseNames = new Map<string, string>();
+    const anonymizedOrdinals = new Map<string, number>();
+    const workspaceService = this.core.accessor.get(IWorkspaceService);
+    const resolveWorkspaceName = async (rawWorkspaceId: string): Promise<string> => {
+      const saved = baseNames.get(rawWorkspaceId);
+      if (saved !== undefined) return saved;
+      let name = (await workspaceService.findRegisteredById(rawWorkspaceId).catch(() => undefined))?.name?.trim();
+      if (name === undefined || name.length === 0) {
+        const slugMatch = /^wd_(.+)_[0-9a-f]{12}$/.exec(rawWorkspaceId);
+        name = slugMatch?.[1];
+      }
+      if (name === undefined || name.length === 0) name = `ws-${createHash('sha256').update(rawWorkspaceId).digest('hex').slice(0, 6)}`;
+      baseNames.set(rawWorkspaceId, name);
+      return name;
+    };
+    const anonymizeOrdinal = (rawWorkspaceId: string): number => {
+      let ordinal = anonymizedOrdinals.get(rawWorkspaceId);
+      if (ordinal === undefined) {
+        ordinal = anonymizedOrdinals.size + 1;
+        anonymizedOrdinals.set(rawWorkspaceId, ordinal);
+      }
+      return ordinal;
+    };
+    const displayWorkspaceId = async (rawWorkspaceId: string): Promise<string> => {
+      if (targetLabel !== undefined) return `[${label}] ${targetLabel}`;
+      if (anonymize) return `[${label}] Workspace #${anonymizeOrdinal(rawWorkspaceId)}`;
+      return `[${label}] ${await resolveWorkspaceName(rawWorkspaceId)}`;
+    };
+    const importedSessionId = (rawWorkspaceId: string, rawSessionId: string): string =>
+      `${IMPORTED_USAGE_SESSION_ID_PREFIX}:${sourceId}:${createHash('sha256').update(`${rawWorkspaceId}\0${rawSessionId}`).digest('hex').slice(0, 16)}`;
+    const importedAgentId = (rawSessionId: string, rawAgentId: string | undefined): string | undefined => {
+      if (rawAgentId === undefined || rawAgentId === 'main') return rawAgentId;
+      return `sub_${createHash('sha256').update(`${rawSessionId}\0${rawAgentId}`).digest('hex').slice(0, 10)}`;
+    };
+    const sanitizeRecord = (rawSessionId: string, record: RetainedUsageRecord): RetainedUsageRecord => ({
+      time: record.time,
+      model: record.model,
+      usage: { inputOther: record.usage.inputOther, output: record.usage.output, inputCacheRead: record.usage.inputCacheRead, inputCacheCreation: record.usage.inputCacheCreation },
+      ...(record.usageScope !== undefined ? { usageScope: record.usageScope } : {}),
+      ...(record.usageKnown !== undefined ? { usageKnown: record.usageKnown } : {}),
+      ...(record.turnId !== undefined ? { turnId: record.turnId } : {}),
+      ...(record.agentId !== undefined ? { agentId: importedAgentId(rawSessionId, record.agentId) } : {}),
+      ...(record.parentAgentId !== undefined ? { parentAgentId: importedAgentId(rawSessionId, record.parentAgentId) } : {}),
+      ...(record.provider !== undefined ? { provider: record.provider } : {}),
+      ...(record.modelAlias !== undefined ? { modelAlias: record.modelAlias } : {}),
+      ...(record.profileName !== undefined ? { profileName: record.profileName } : {}),
+    });
+    const lines: unknown[] = [];
+    const modelsUsed = new Set<string>();
+    let sessionCount = 0;
+    let recordCount = 0;
+    let totalTokens = 0;
+    let earliestAt: number | null = null;
+    let latestAt: number | null = null;
+    const trackModel = (record: RetainedUsageRecord): void => {
+      modelsUsed.add(record.model);
+      if (record.modelAlias !== undefined) modelsUsed.add(record.modelAlias);
+    };
+    const emitSession = (rawWorkspaceId: string, rawSessionId: string, displayWorkspace: string, titleSuffix: string, metaTimes: { createdAt: number; updatedAt: number; archived: boolean; archivedAt?: number }, records: readonly RetainedUsageRecord[]): void => {
+      if (records.length === 0) return;
+      const id = importedSessionId(rawWorkspaceId, rawSessionId);
+      lines.push({ kind: 'session', version: 1, id, workspaceId: displayWorkspace, recordCount: records.length });
+      lines.push({
+        kind: 'meta',
+        title: `${displayWorkspace} · ${titleSuffix}`,
+        createdAt: metaTimes.createdAt,
+        updatedAt: metaTimes.updatedAt,
+        archived: metaTimes.archived,
+        ...(metaTimes.archivedAt !== undefined ? { archivedAt: metaTimes.archivedAt } : {}),
+        deleted: true,
+        deletedAt: exportedAt,
+        complete: true,
+      });
+      for (const record of records) {
+        lines.push({ kind: 'record', record });
+        trackModel(record);
+      }
+      lines.push({ kind: 'commit' });
+      sessionCount++;
+      recordCount += records.length;
+      for (const record of records) {
+        totalTokens += record.usage.inputOther + record.usage.output + record.usage.inputCacheRead + record.usage.inputCacheCreation;
+        earliestAt = earliestAt === null ? record.time : Math.min(earliestAt, record.time);
+        latestAt = latestAt === null ? record.time : Math.max(latestAt, record.time);
+      }
+    };
+    const acceptRecord = (time: number): boolean => (startAt === undefined || time >= startAt) && (endAt === undefined || time < endAt);
+    const readSessionFacts = async (summary: SessionSummary): Promise<RetainedUsageRecord[] | undefined> => {
+      const storage = this.core.accessor.get(IFileSystemStorageService);
+      const logs = this.core.accessor.get(IAppendLogStore);
+      const facts = this.core.accessor.get(IUsageFactStore);
+      const scope = sessionScopeOf(workspacePersistenceScope('sessions', summary.workspaceId), summary.id);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        work.throwIfAborted();
+        const agents = await storage.list(`${scope}/agents`);
+        const records: RetainedUsageRecord[] = [];
+        let complete = true;
+        for (const agentId of agents) {
+          const source = agentScopeOf(scope, agentId);
+          const [generation, size, mtimeMs] = await Promise.all([logs.generation(source, AGENT_WIRE_RECORD_KEY), storage.size(source, AGENT_WIRE_RECORD_KEY), storage.mtime(source, AGENT_WIRE_RECORD_KEY)]);
+          const covered = await this.synchronizeSource({ source, agentId, generation, size: size ?? 0, mtimeMs: mtimeMs ?? 0 }, work, { maxFacts: Infinity, maxRecords: Infinity, deadlineAt: Infinity });
+          const snapshot = await facts.read(source, undefined, work);
+          for (const record of snapshot.records) records.push(record);
+          complete &&= covered && snapshot.readComplete !== false && snapshot.checkpoint?.offset === (size ?? 0) && snapshot.checkpoint?.generation === generation && await logs.generation(source, AGENT_WIRE_RECORD_KEY) === generation;
+          await yieldToEventLoop(undefined, { signal: work });
+        }
+        if (complete) return records;
+        if (attempt < 2) await new Promise<void>((resolve) => setTimeout(resolve, 250));
+      }
+      return undefined;
+    };
+    const index = this.core.accessor.get(ISessionIndex);
+    let before: string | undefined;
+    for (;;) {
+      work.throwIfAborted();
+      const page = await index.listRecent({ includeArchived: true, limit: INDEX_PAGE_SIZE, before });
+      for (const summary of page.items) {
+        work.throwIfAborted();
+        if (summary.private === true) continue;
+        if (workspaceFilter !== undefined && !workspaceFilter.has(summary.workspaceId)) continue;
+        if (sessionFilter !== undefined && !sessionFilter.has(summary.id)) continue;
+        const facts = await readSessionFacts(summary);
+        if (facts === undefined) {
+          this.core.accessor.get(ILogService).warn('skipping incomplete session in imported usage export', { sessionId: summary.id });
+          continue;
+        }
+        const records = facts.filter((record) => acceptRecord(record.time)).map((record) => sanitizeRecord(summary.id, record));
+        if (records.length === 0) continue;
+        emitSession(summary.workspaceId, summary.id, await displayWorkspaceId(summary.workspaceId), `#${createHash('sha256').update(`${summary.workspaceId}\0${summary.id}`).digest('hex').slice(0, 8)}`, { createdAt: summary.createdAt, updatedAt: summary.updatedAt, archived: summary.archived, ...(summary.archivedAt !== undefined ? { archivedAt: summary.archivedAt } : {}) }, records);
+        await yieldToEventLoop(undefined, { signal: work });
+      }
+      if (page.nextCursor === undefined) break;
+      before = page.nextCursor;
+    }
+    const retained = this.core.accessor.get(IRetainedUsageService);
+    const synthetic = new Map<string, { records: RetainedUsageRecord[]; earliest: number; latest: number }>();
+    const retainSynthetic = (rawWorkspaceId: string, rawSessionId: string, record: RetainedUsageRecord): void => {
+      if (!acceptRecord(record.time)) return;
+      const sanitized = sanitizeRecord(rawSessionId, record);
+      const projected = sanitized.modelAlias === undefined ? { ...sanitized, modelAlias: sanitized.model } : sanitized;
+      const bucket = synthetic.get(rawWorkspaceId) ?? { records: [], earliest: Infinity, latest: 0 };
+      bucket.records.push(projected);
+      bucket.earliest = Math.min(bucket.earliest, record.time);
+      bucket.latest = Math.max(bucket.latest, record.time);
+      synthetic.set(rawWorkspaceId, bucket);
+    };
+    if (retained.readExportUsage !== undefined) {
+      const iterator = retained.readExportUsage(true, work);
+      try {
+        for (;;) {
+          work.throwIfAborted();
+          const event = await iterator.next();
+          if (event.done) break;
+          if (event.value.kind === 'session') {
+            const snapshot = event.value.snapshot;
+            if (!snapshot.complete || snapshot.private === true) continue;
+            if (snapshot.id.startsWith(`${IMPORTED_USAGE_SESSION_ID_PREFIX}:`)) continue;
+            if (workspaceFilter !== undefined && !workspaceFilter.has(snapshot.workspaceId)) continue;
+            if (sessionFilter !== undefined && !sessionFilter.has(snapshot.id)) continue;
+            const records = snapshot.records.filter((record) => acceptRecord(record.time)).map((record) => sanitizeRecord(snapshot.id, record));
+            if (records.length === 0) continue;
+            emitSession(snapshot.workspaceId, snapshot.id, await displayWorkspaceId(snapshot.workspaceId), `#${createHash('sha256').update(`${snapshot.workspaceId}\0${snapshot.id}`).digest('hex').slice(0, 8)}`, { createdAt: snapshot.createdAt, updatedAt: snapshot.updatedAt, archived: snapshot.archived, ...(snapshot.archivedAt !== undefined ? { archivedAt: snapshot.archivedAt } : {}) }, records);
+          } else if (event.value.kind === 'ephemeral') {
+            if (workspaceFilter !== undefined && !workspaceFilter.has(event.value.record.workspaceId)) continue;
+            if (sessionFilter !== undefined) continue;
+            retainSynthetic(event.value.record.workspaceId, 'ephemeral-operations', event.value.record);
+          } else if (event.value.kind === 'operation') {
+            const owning = event.value.session;
+            if (workspaceFilter !== undefined && !workspaceFilter.has(owning.workspaceId)) continue;
+            if (sessionFilter !== undefined && !sessionFilter.has(owning.id)) continue;
+            retainSynthetic(owning.workspaceId, 'ephemeral-operations', event.value.record);
+          }
+        }
+      } finally {
+        await iterator.return(undefined);
+      }
+    }
+    for (const [rawWorkspaceId, bucket] of [...synthetic.entries()].toSorted(([left], [right]) => left.localeCompare(right))) {
+      bucket.records.sort((left, right) => left.time - right.time);
+      const displayWorkspace = await displayWorkspaceId(rawWorkspaceId);
+      emitSession(rawWorkspaceId, 'ephemeral-operations', displayWorkspace, 'Ephemeral/Operations', { createdAt: bucket.earliest, updatedAt: bucket.latest, archived: true }, bucket.records);
+    }
+    if (recordCount === 0) throw new Error2(ErrorCodes.REQUEST_INVALID, 'No local usage records match the export selection');
+    const pricing = await this.core.accessor.get(IModelPricingService).getPricing();
+    const overrides = Object.fromEntries(Object.entries(pricing.overrides).filter(([key]) => modelsUsed.has(key)));
+    const jsonl = lines.map((line) => JSON.stringify(line)).join('\n');
+    return {
+      version: 1,
+      source_id: sourceId,
+      label,
+      host_id: hostId,
+      exported_at: exportedAt,
+      session_count: sessionCount,
+      record_count: recordCount,
+      total_tokens: totalTokens,
+      earliest_at: earliestAt,
+      latest_at: latestAt,
+      pricing_overrides: overrides,
+      ledger_gzip_base64: gzipSync(jsonl).toString('base64'),
+    };
+  }
+
+  async importImportedUsage(bundle: UsageImportBundle, signal?: AbortSignal): Promise<ImportedUsageSourceSummary> {
+    signal?.throwIfAborted();
+    let inflated: string;
+    try {
+      inflated = gunzipSync(Buffer.from(bundle.ledger_gzip_base64, 'base64'), { maxOutputLength: 256 * 1024 * 1024 }).toString('utf8');
+    } catch (error) {
+      throw new Error2(ErrorCodes.REQUEST_INVALID, 'Invalid imported usage ledger payload', { cause: error });
+    }
+    const lines: unknown[] = [];
+    const rows = inflated.split('\n');
+    for (const [index, row] of rows.entries()) {
+      if (row.length === 0) continue;
+      try {
+        lines.push(JSON.parse(row));
+      } catch (error) {
+        throw new Error2(ErrorCodes.REQUEST_INVALID, `Invalid imported usage ledger JSON at line ${index + 1}`, { cause: error });
+      }
+    }
+    const retained = this.core.accessor.get(IRetainedUsageService);
+    if (retained.putImportedUsageLedger === undefined) throw new Error('Imported usage ledgers are not supported by this host');
+    const summary = await retained.putImportedUsageLedger({
+      sourceId: bundle.source_id,
+      label: bundle.label,
+      hostId: bundle.host_id,
+      exportedAt: bundle.exported_at,
+      lines,
+    }, signal);
+    const pricing = this.core.accessor.get(IModelPricingService);
+    const current = await pricing.getPricing();
+    const missing = Object.fromEntries(Object.entries(bundle.pricing_overrides).filter(([key]) => !Object.hasOwn(current.overrides, key)));
+    if (Object.keys(missing).length > 0) {
+      await pricing.setPricing({ overrides: missing });
+    }
+    return summary;
   }
 
   async query(raw: UsageQuery, signal?: AbortSignal): Promise<UsageResponse> {

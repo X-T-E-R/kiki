@@ -30,6 +30,7 @@ const SWITCH_MARGIN_MS = 15;
 const SWITCH_ROUNDS_DEFAULT = 2;
 const SWITCH_ROUNDS_AFTER_NETWORK_CHANGE = 1;
 const NETWORK_CHANGE_WINDOW_MS = 30_000;
+const SLOW_TAILSCALE_RTT_MS = 250;
 const DRAIN_IDLE_MS = 10_000;
 const DRAIN_POLL_MS = 250;
 const DEFAULT_REUSED_SOCKET_HEADERS_TIMEOUT_MS = 5_000;
@@ -1399,9 +1400,19 @@ export function pooledPinnedAgent(
   const routesKey = serializeRoutesKey(resolvedCandidates, p2pDialer?.attemptId);
   const now = Date.now();
   const existing = pooledAgents.get(key);
-  if (existing !== undefined && existing.routesKey === routesKey) {
+  const winner = winningRoutes.get(key);
+  const observedRttMs = observedPaths.get(key)?.rttMs;
+  const directRecoveryDue = winner !== undefined
+    && now - winner.wonAt >= WINNING_ROUTE_TTL_MS
+    && (winner.kind === 'relay'
+      || (winner.transport === 'tailscale' && (observedRttMs ?? winner.rttMs) >= SLOW_TAILSCALE_RTT_MS));
+  if (existing !== undefined && existing.routesKey === routesKey && !directRecoveryDue) {
     existing.lastUsedAt = now;
     return existing.agent;
+  }
+  if (directRecoveryDue) {
+    winningRoutes.delete(key);
+    switchChallenges.delete(key);
   }
   if (existing !== undefined) {
     pooledAgents.delete(key);

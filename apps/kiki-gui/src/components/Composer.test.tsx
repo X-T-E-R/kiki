@@ -5327,6 +5327,31 @@ describe('session SSH stays resident and rides no message', () => {
     expect(container.querySelector('#composer-model-select')?.textContent).toContain('Max');
   });
 
+  it('keeps the real bound model and effort when a binding setting fails and exposes dismiss without a doomed retry', async () => {
+    const onDismiss = vi.fn();
+    listModels.mockResolvedValue({ items: [{ id: 'fixture/kiki-pro', provider_id: 'fixture', remote_id: 'kiki-pro', display_name: 'Kiki Pro', max_context_size: 131072, support_efforts: ['high'], default_effort: 'high' }] });
+    const { container } = await renderComposer({
+      model: 'fixture/kiki-pro',
+      efforts: ['high'],
+      effort: 'high',
+      bindingSetting: {
+        model: 'fixture/kiki-pro',
+        thinking: 'max',
+        state: 'failed',
+        error: 'Thinking effort "max" is not supported',
+        onDismiss,
+      },
+    });
+    for (let index = 0; index < 5; index += 1) await settle();
+    expect(container.querySelector('#composer-model-select')?.textContent).toContain('Kiki Pro');
+    expect(container.querySelector('#composer-model-select')?.textContent).toContain('High');
+    expect(container.querySelector('#composer-model-select')?.textContent).not.toContain('Max');
+    const failed = container.querySelector('[data-binding-setting="failed"]')!;
+    expect(failed.querySelector('[data-binding-setting-retry]')).toBeNull();
+    await click(failed.querySelector('[data-binding-setting-dismiss]')!);
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
   it('names a queued switch in words above the input and keeps the row chip for wide toolbars', async () => {
     listModels.mockResolvedValue({
       items: [{ id: 'fixture/kiki-lite', provider_id: 'fixture', remote_id: 'kiki-lite', display_name: 'Kiki Lite', max_context_size: 131072 }],

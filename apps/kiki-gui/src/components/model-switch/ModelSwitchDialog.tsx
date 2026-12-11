@@ -16,7 +16,7 @@ import { useI18n } from '../../i18n';
 import type { ModelSwitchMode } from '../../lib/client';
 import { ConfirmDialog } from '../ConfirmDialog';
 
-const MODE_ORDER = ['direct', 'compact', 'fresh'] as const satisfies readonly ModelSwitchMode[];
+const MODE_ORDER = ['fresh', 'direct', 'compact'] as const satisfies readonly ModelSwitchMode[];
 const EFFORT_SELECTED_CLASS = 'bg-panel font-normal text-ink shadow-[var(--kiki-sheet-shadow)]';
 const EFFORT_IDLE_CLASS = 'text-ink-soft hover:text-ink';
 

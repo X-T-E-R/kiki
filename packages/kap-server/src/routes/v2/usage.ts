@@ -1,4 +1,4 @@
-import { ErrorCodes, IRequestGovernance, ISessionIndex, isError2, type Scope } from '@kiki/agent-core-v2';
+import { ErrorCodes, IRequestGovernance, ISessionIndex, IRetainedUsageService, isError2, type ImportedUsageSourceSummary, type Scope } from '@kiki/agent-core-v2';
 import {
   agentActivitySnapshotSchema,
   requestGovernanceSnapshotSchema,
@@ -9,9 +9,16 @@ import {
   usagePricingResponseSchema,
   usagePricingUpdateSchema,
   usageRescanStatusSchema,
+  usageImportSourceIdSchema,
+  usageImportSourceSummarySchema,
+  usageImportListResponseSchema,
+  usageImportExportQuerySchema,
+  usageImportBundleSchema,
+  usageImportPeerTransferSchema,
   errEnvelope,
   okEnvelope,
   ErrorCode,
+  type UsageImportSourceSummary,
 } from '@kiki/protocol';
 
 import { IModelPricingService } from '../../pricing/modelPricingService';
@@ -25,7 +32,36 @@ import { withReplyCloseSignal } from '../../procedures/requestSignal';
 
 const detailsSchema = z.array(z.object({ path: z.string(), message: z.string() }));
 
-export function registerV2UsageRoutes(app: RouteHost, core: Scope): void {
+function wireSummary(summary: ImportedUsageSourceSummary): UsageImportSourceSummary {
+  return {
+    source_id: summary.sourceId,
+    label: summary.label,
+    ...(summary.hostId !== undefined ? { host_id: summary.hostId } : {}),
+    exported_at: summary.exportedAt,
+    imported_at: summary.importedAt,
+    session_count: summary.sessionCount,
+    record_count: summary.recordCount,
+    total_tokens: summary.totalTokens,
+    earliest_at: summary.earliestAt,
+    latest_at: summary.latestAt,
+    ledger_bytes: summary.ledgerBytes,
+  };
+}
+
+const sourceIdParamsSchema = z.object({ sourceId: usageImportSourceIdSchema });
+const peerIdParamsSchema = z.object({ peerId: z.string().trim().min(1).max(512) });
+const removedResponseSchema = z.object({ removed: z.boolean() }).strict();
+
+export interface UsageImportPeerTransferOptions {
+  readonly usagePeerTransfer?: (
+    peerId: string,
+    operation: 'usageImportExport' | 'usageImportPut' | 'usageImportDelete',
+    body?: unknown,
+    params?: Record<string, string>,
+  ) => Promise<{ readonly status: number; readonly envelope: { readonly code?: number; readonly msg?: string; readonly data?: unknown } }>;
+}
+
+export function registerV2UsageRoutes(app: RouteHost, core: Scope, transfer: UsageImportPeerTransferOptions = {}): void {
   const realtime = defineRoute({
     method: 'GET', path: '/usage/realtime', success: { data: requestGovernanceSnapshotSchema },
     operationId: 'getRequestGovernance', tags: ['usage'],
@@ -136,4 +172,102 @@ export function registerV2UsageRoutes(app: RouteHost, core: Scope): void {
     reply.send(okEnvelope(await core.accessor.get(IModelPricingService).setPricing(req.body), req.id));
   });
   mountRoute(app, setPricing);
+
+  const invalidUsageImportError = (error: unknown, req: { id: string }, reply: { send(value: unknown): unknown }): boolean => {
+    if (isError2(error) && error.code === ErrorCodes.REQUEST_INVALID) {
+      reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, error.message, req.id));
+      return true;
+    }
+    return false;
+  };
+  const listImports = defineRoute({
+    method: 'GET', path: '/usage/imports', success: { data: usageImportListResponseSchema },
+    operationId: 'usageImportList', tags: ['usage'],
+  }, async (req, reply) => {
+    const retained = core.accessor.get(IRetainedUsageService);
+    const sources = await retained.listImportedUsageSources();
+    reply.send(okEnvelope({ sources: sources.map(wireSummary) }, req.id));
+  });
+  mountRoute(app, listImports);
+  const exportImport = defineRoute({
+    method: 'POST', path: '/usage/imports:export', body: usageImportExportQuerySchema,
+    success: { data: usageImportBundleSchema },
+    errors: { [ErrorCode.VALIDATION_FAILED]: {} },
+    operationId: 'usageImportExport', tags: ['usage'],
+  }, async (req, reply) => {
+    try {
+      const bundle = await withReplyCloseSignal(reply, (signal) => getService().exportImportedUsage(req.body, signal), req);
+      reply.send(okEnvelope(bundle, req.id));
+    } catch (error) {
+      if (invalidUsageImportError(error, req, reply)) return;
+      throw error;
+    }
+  });
+  mountRoute(app, exportImport);
+  const putImport = defineRoute({
+    method: 'PUT', path: '/usage/imports/:sourceId', body: usageImportBundleSchema, params: sourceIdParamsSchema,
+    success: { data: usageImportSourceSummarySchema },
+    errors: { [ErrorCode.VALIDATION_FAILED]: {} },
+    operationId: 'usageImportPut', tags: ['usage'],
+  }, async (req, reply) => {
+    try {
+      if (req.params.sourceId !== req.body.source_id) {
+        reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, `Import source id mismatch: path '${req.params.sourceId}' does not match bundle '${req.body.source_id}'`, req.id));
+        return;
+      }
+      const summary = await withReplyCloseSignal(reply, (signal) => getService().importImportedUsage(req.body, signal), req);
+      reply.send(okEnvelope(wireSummary(summary), req.id));
+    } catch (error) {
+      if (invalidUsageImportError(error, req, reply)) return;
+      throw error;
+    }
+  });
+  mountRoute(app, putImport, { bodyLimit: 64 * 1024 * 1024 });
+  const deleteImport = defineRoute({
+    method: 'DELETE', path: '/usage/imports/:sourceId', params: sourceIdParamsSchema,
+    success: { data: removedResponseSchema },
+    operationId: 'usageImportDelete', tags: ['usage'],
+  }, async (req, reply) => {
+    const removed = await core.accessor.get(IRetainedUsageService).removeImportedUsageLedger(req.params.sourceId);
+    reply.send(okEnvelope({ removed }, req.id));
+  });
+  mountRoute(app, deleteImport);
+  const peerTransfer = (direction: 'push' | 'pull') => defineRoute({
+    method: 'POST', path: `/usage/imports/peers/:peerId/${direction}`, body: usageImportPeerTransferSchema, params: peerIdParamsSchema,
+    success: { data: usageImportSourceSummarySchema },
+    errors: { [ErrorCode.VALIDATION_FAILED]: {}, [ErrorCode.SESSION_NOT_FOUND]: {} },
+    operationId: direction === 'push' ? 'usageImportPeerPush' : 'usageImportPeerPull', tags: ['usage'],
+  }, async (req, reply) => {
+    const forward = transfer.usagePeerTransfer;
+    if (forward === undefined) {
+      reply.send(errEnvelope(ErrorCode.SESSION_NOT_FOUND, 'Peer forwarding is not available on this server', req.id));
+      return;
+    }
+    try {
+      if (direction === 'push') {
+        const bundle = await withReplyCloseSignal(reply, (signal) => getService().exportImportedUsage(req.body, signal), req);
+        const outcome = await forward(req.params.peerId, 'usageImportPut', bundle, { sourceId: bundle.source_id });
+        const parsed = usageImportSourceSummarySchema.safeParse(outcome.envelope.data);
+        if (outcome.status < 200 || outcome.status >= 300 || outcome.envelope.code !== 0 || !parsed.success) {
+          reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, outcome.envelope.msg ?? `Peer import failed with status ${outcome.status}`, req.id));
+          return;
+        }
+        reply.send(okEnvelope(parsed.data, req.id));
+        return;
+      }
+      const outcome = await forward(req.params.peerId, 'usageImportExport', req.body);
+      const bundle = usageImportBundleSchema.safeParse(outcome.envelope.data);
+      if (outcome.status < 200 || outcome.status >= 300 || outcome.envelope.code !== 0 || !bundle.success) {
+        reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, outcome.envelope.msg ?? `Peer export failed with status ${outcome.status}`, req.id));
+        return;
+      }
+      const summary = await withReplyCloseSignal(reply, (signal) => getService().importImportedUsage(bundle.data, signal), req);
+      reply.send(okEnvelope(wireSummary(summary), req.id));
+    } catch (error) {
+      if (invalidUsageImportError(error, req, reply)) return;
+      throw error;
+    }
+  });
+  mountRoute(app, peerTransfer('push'));
+  mountRoute(app, peerTransfer('pull'));
 }

@@ -155,6 +155,22 @@ describe('ModelSwitchNotice', () => {
     expect(actionNames(container)).toEqual(['retry', 'keep-original']);
   });
 
+  it('omits doomed retry actions on deterministic config.invalid errors and keeps keep-original available', async () => {
+    const keepOriginal = vi.fn();
+    const container = await renderNotice(
+      block(
+        { state: 'failed', mode: 'direct', from: 'example/same', to: 'example/same' },
+        { code: 'config.invalid', message: 'Thinking effort "max" is not supported by the selected model' },
+      ),
+      { retry: vi.fn(), retryAsFresh: vi.fn(), keepOriginal },
+    );
+    expect(actionNames(container)).toEqual(['keep-original']);
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-error-action="keep-original"]')!.click();
+    });
+    expect(keepOriginal).toHaveBeenCalledWith('op-1');
+  });
+
   it('states a cancellation plainly and keeps actions disabled while one runs', async () => {
     const cancelled = await renderNotice(block({ state: 'cancelled' }));
     expect(cancelled.textContent).toContain('Cancelled the switch to example/new');

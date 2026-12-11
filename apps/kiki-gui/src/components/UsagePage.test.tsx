@@ -101,7 +101,7 @@ function usageResponse(overrides: {
   };
   incompleteReason?: 'session_cap' | 'record_budget' | 'deadline' | null;
   incompleteSessions?: number;
-  sessions?: { id: string; title?: string; cost?: number }[];
+  sessions?: { id: string; title?: string; cost?: number; workspace_id?: string; deleted?: boolean }[];
   hasMore?: boolean;
   nextPageToken?: string | null;
   trendGroups?: { key: string; cost: number; provider?: string | null; profile?: string | null }[];
@@ -114,12 +114,12 @@ function usageResponse(overrides: {
   const items = (overrides.sessions ?? [{ id: 's_1', title: 'Alpha session', cost: 1.5 }]).map(
     (item) => ({
       id: item.id,
-      workspace_id: 'wd_1',
+      workspace_id: item.workspace_id ?? 'wd_1',
       title: item.title ?? null,
       created_at: 1000,
       updated_at: 2000,
       archived: false,
-      deleted: false,
+      deleted: item.deleted ?? false,
       usage: {
         tokens: overrides.sessionTokens ?? tokens(1000, 500),
         tokens_unknown: overrides.tokensUnknown,
@@ -2999,5 +2999,270 @@ describe('UsagePage redesign: multi-select filter bar, KPI metrics & zero defens
     expect(hugeCostDelta?.textContent).toBe('+12.3B%');
     expect(hugeCostDelta?.getAttribute('title')).toBe('+12,299,999,900%');
     await act(async () => { massive.root.unmount(); });
+  });
+
+  it('renders known model keys instead of unknown model when earlier or all buckets have null model_alias, keeping search and exact-filter contract intact', async () => {
+    const day1 = new Date(2026, 8, 1).getTime();
+    const day2 = new Date(2026, 8, 2).getTime();
+
+    // Case 1: first bucket has null model_alias, second bucket restores raw model_alias attribution.
+    getUsage.mockImplementation(async () =>
+      usageResponse({
+        rangePreset: 'last_7_days',
+        summaryTokens: { input_other: 71_500_000, output: 0, input_cache_read: 0, input_cache_creation: 0 },
+        summaryCost: 43.75,
+        trendBuckets: [
+          {
+            key: '2026-09-01',
+            start_at: day1,
+            end_at: day2,
+            groups: [
+              {
+                key: 'gateway-anthropic/step-5',
+                provider: null,
+                model_alias: null,
+                agent_id: null,
+                parent_agent_id: null,
+                profile_name: null,
+                tokens: { input_other: 1_500_000, output: 0, input_cache_read: 0, input_cache_creation: 0 },
+                cost_usd_estimated: 1.25,
+                cost_unknown: false,
+              },
+            ],
+            drilldown: { sessions: [], sessions_truncated: false },
+          },
+          {
+            key: '2026-09-02',
+            start_at: day2,
+            end_at: day2 + 86_400_000,
+            groups: [
+              {
+                key: 'gateway-anthropic/step-5',
+                provider: 'gateway-anthropic',
+                model_alias: 'gateway-anthropic/step-5',
+                agent_id: null,
+                parent_agent_id: null,
+                profile_name: null,
+                tokens: { input_other: 70_000_000, output: 0, input_cache_read: 0, input_cache_creation: 0 },
+                cost_usd_estimated: 42.5,
+                cost_unknown: false,
+              },
+            ],
+            drilldown: { sessions: [], sessions_truncated: false },
+          },
+        ],
+      }),
+    );
+
+    const mixed = await renderPage('/usage?panel=history&range=last_7_days');
+    const mixedRow = mixed.container.querySelector('[data-usage-breakdown-row="gateway-anthropic/step-5"]');
+    expect(mixedRow).not.toBeNull();
+    expect(mixedRow?.textContent).toContain('gateway-anthropic/step-5');
+    expect(mixedRow?.textContent?.toLowerCase()).not.toContain('unknown model');
+    expect(mixed.container.querySelector('[data-usage-row-filter="gateway-anthropic/step-5"]')).not.toBeNull();
+    await act(async () => { mixed.root.unmount(); });
+
+    // Case 2: every bucket has null model_alias on a non-unknown model key alongside a true unknown row.
+    getUsage.mockImplementation(async () =>
+      usageResponse({
+        rangePreset: 'last_7_days',
+        summaryTokens: { input_other: 71_500_500, output: 0, input_cache_read: 0, input_cache_creation: 0 },
+        summaryCost: 12.2,
+        trendBuckets: [
+          {
+            key: '2026-09-01',
+            start_at: day1,
+            end_at: day2,
+            groups: [
+              {
+                key: 'gateway-anthropic/step-5',
+                provider: null,
+                model_alias: null,
+                agent_id: null,
+                parent_agent_id: null,
+                profile_name: null,
+                tokens: { input_other: 71_500_000, output: 0, input_cache_read: 0, input_cache_creation: 0 },
+                cost_usd_estimated: 12,
+                cost_unknown: false,
+              },
+              {
+                key: 'unknown',
+                provider: null,
+                model_alias: null,
+                agent_id: null,
+                parent_agent_id: null,
+                profile_name: null,
+                tokens: { input_other: 500, output: 0, input_cache_read: 0, input_cache_creation: 0 },
+                cost_usd_estimated: 0.2,
+                cost_unknown: false,
+              },
+            ],
+            drilldown: { sessions: [], sessions_truncated: false },
+          },
+        ],
+      }),
+    );
+
+    const allNull = await renderPage('/usage?panel=history&range=last_7_days');
+    const stepRow = allNull.container.querySelector('[data-usage-breakdown-row="gateway-anthropic/step-5"]');
+    expect(stepRow).not.toBeNull();
+    expect(stepRow?.textContent).toContain('gateway-anthropic/step-5');
+    expect(stepRow?.textContent?.toLowerCase()).not.toContain('unknown model');
+    // Without raw model_alias attribution, no fabricated filter button is offered.
+    expect(allNull.container.querySelector('[data-usage-row-filter="gateway-anthropic/step-5"]')).toBeNull();
+    // Genuine unknown row stays labeled as unknown model with no filter button.
+    const unknownRow = allNull.container.querySelector('[data-usage-breakdown-row="unknown"]');
+    expect(unknownRow?.textContent?.toLowerCase()).toContain('unknown model');
+    expect(allNull.container.querySelector('[data-usage-row-filter="unknown"]')).toBeNull();
+
+    // Source search finds the key-fallback model row cleanly.
+    const searchInput = allNull.container.querySelector<HTMLInputElement>('[data-usage-source-search]')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setter.call(searchInput, 'step-5');
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(allNull.container.querySelector('[data-usage-breakdown-row="gateway-anthropic/step-5"]')).not.toBeNull();
+    expect(allNull.container.querySelector('[data-usage-breakdown-row="unknown"]')).toBeNull();
+
+    await act(async () => { allNull.root.unmount(); });
+  });
+
+  it('renders imported sessions with neutral Imported/已导入 badge, workspace label, and non-navigable rows while keeping regular deleted badges intact', async () => {
+    const day1 = new Date(2026, 8, 1).getTime();
+    const buildFixture = () =>
+      usageResponse({
+        sessions: [
+          {
+            id: 'imported:xxoypc:abcd1234',
+            title: 'Remote imported session',
+            cost: 4.2,
+            workspace_id: '[XXOYpc] EasyAgent',
+            deleted: true,
+          },
+          {
+            id: 's_deleted',
+            title: 'Deleted local session',
+            cost: 1.8,
+            workspace_id: 'wd_1',
+            deleted: true,
+          },
+          {
+            id: 's_live',
+            title: 'Active local session',
+            cost: 0.9,
+            workspace_id: 'wd_1',
+            deleted: false,
+          },
+        ],
+        trendBuckets: [
+          {
+            key: String(day1),
+            start_at: day1,
+            end_at: day1 + 86_400_000,
+            groups: [
+              {
+                key: 'k2-thinking',
+                provider: 'kimi',
+                model_alias: 'k2-thinking',
+                agent_id: null,
+                parent_agent_id: null,
+                profile_name: 'default',
+                tokens: tokens(5000, 2500),
+                cost_usd_estimated: 6.9,
+                cost_unknown: false,
+              },
+            ],
+            drilldown: {
+              sessions: [
+                {
+                  session_id: 'imported:xxoypc:abcd1234',
+                  turn_ids: [1, 2],
+                  turn_count: 2,
+                  turn_ids_truncated: false,
+                  unknown_turn_records: 0,
+                },
+              ],
+              sessions_truncated: false,
+            },
+          },
+        ],
+      });
+    getUsage.mockImplementation(async () => buildFixture());
+
+    // EN locale: Sessions tab
+    const enView = await renderPage('/usage?panel=history&view=sessions');
+    const importedRow = enView.container.querySelector<HTMLElement>('[data-usage-session="imported:xxoypc:abcd1234"]')!;
+    expect(importedRow).not.toBeNull();
+    expect(importedRow.tagName).toBe('DIV');
+    expect(importedRow.textContent).toContain('[XXOYpc] EasyAgent');
+    const importedBadge = importedRow.querySelector<HTMLElement>('[data-usage-session-badge="imported"]')!;
+    expect(importedBadge).not.toBeNull();
+    expect(importedBadge.textContent).toBe('Imported');
+    expect(importedBadge.className).toContain('border-hairline');
+    expect(importedBadge.className).toContain('text-ink-soft');
+    expect(importedBadge.className).not.toContain('text-danger');
+    expect(importedRow.querySelector('[data-usage-session-badge="deleted"]')).toBeNull();
+
+    const deletedRow = enView.container.querySelector<HTMLElement>('[data-usage-session="s_deleted"]')!;
+    expect(deletedRow.tagName).toBe('DIV');
+    const deletedBadge = deletedRow.querySelector<HTMLElement>('[data-usage-session-badge="deleted"]')!;
+    expect(deletedBadge).not.toBeNull();
+    expect(deletedBadge.className).toContain('border-danger/40');
+    expect(deletedBadge.className).toContain('text-danger');
+
+    // Clicking imported or deleted rows does not navigate away from /usage.
+    await act(async () => { importedRow.click(); });
+    expect(enView.container.querySelector('[data-location-probe]')?.textContent).toBe('/usage?panel=history&view=sessions');
+    await act(async () => { deletedRow.click(); });
+    expect(enView.container.querySelector('[data-location-probe]')?.textContent).toBe('/usage?panel=history&view=sessions');
+
+    // Live session remains a clickable button that navigates to /s/:id.
+    const liveRow = enView.container.querySelector<HTMLElement>('[data-usage-session="s_live"]')!;
+    expect(liveRow.tagName).toBe('BUTTON');
+    await act(async () => { liveRow.click(); });
+    expect(enView.container.querySelector('[data-location-probe]')?.textContent).toBe('/s/s_live');
+    await act(async () => { enView.root.unmount(); });
+
+    // ZH locale: Sessions tab + Trace panel (UsageSessionPanel)
+    localStorage.setItem('kiki.locale', 'zh');
+    const zhView = await renderPage('/usage?panel=history');
+    await act(async () => {
+      zhView.container.querySelector<HTMLButtonElement>('[data-usage-row-sessions="k2-thinking"]')!.click();
+    });
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-usage-trace-session="imported:xxoypc:abcd1234"]')).not.toBeNull();
+    });
+    const traceImportedTitle = document.body.querySelector<HTMLElement>('[data-usage-trace-session="imported:xxoypc:abcd1234"]')!;
+    expect(traceImportedTitle.tagName).toBe('SPAN');
+    const traceImportedLi = traceImportedTitle.closest('li')!;
+    expect(traceImportedLi.textContent).toContain('[XXOYpc] EasyAgent');
+    const traceImportedBadge = traceImportedLi.querySelector<HTMLElement>('[data-usage-trace-badge="imported"]')!;
+    expect(traceImportedBadge.textContent).toBe('已导入');
+    expect(traceImportedBadge.className).toContain('border-hairline');
+    expect(traceImportedBadge.className).toContain('text-ink-soft');
+
+    // Expand turn attribution for imported session: turns render as static spans, not navigable buttons.
+    await act(async () => {
+      traceImportedLi.querySelector<HTMLButtonElement>('[data-usage-trace-locate="imported:xxoypc:abcd1234"]')!.click();
+    });
+    const turnChip = traceImportedLi.querySelector<HTMLElement>('[data-usage-trace-turn="1"]')!;
+    expect(turnChip).not.toBeNull();
+    expect(turnChip.tagName).toBe('SPAN');
+    await act(async () => { turnChip.click(); });
+    expect(zhView.container.querySelector('[data-location-probe]')?.textContent).toContain('/usage');
+
+    // Deleted row in trace panel keeps red deleted badge and non-navigable title.
+    const traceDeletedTitle = document.body.querySelector<HTMLElement>('[data-usage-trace-session="s_deleted"]')!;
+    expect(traceDeletedTitle.tagName).toBe('SPAN');
+    const traceDeletedBadge = traceDeletedTitle.closest('li')!.querySelector<HTMLElement>('[data-usage-trace-badge="deleted"]')!;
+    expect(traceDeletedBadge.className).toContain('border-danger/40');
+    expect(traceDeletedBadge.className).toContain('text-danger');
+
+    // Live row in trace panel remains a clickable button.
+    const traceLiveTitle = document.body.querySelector<HTMLElement>('[data-usage-trace-session="s_live"]')!;
+    expect(traceLiveTitle.tagName).toBe('BUTTON');
+
+    await act(async () => { zhView.root.unmount(); });
   });
 });

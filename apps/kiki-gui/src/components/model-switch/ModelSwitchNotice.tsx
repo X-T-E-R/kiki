@@ -2,6 +2,7 @@ import { memo, useContext, useState } from 'react';
 
 import type { I18nKey } from '@kiki/session-core/i18n';
 import type { NoticeBlock } from '@kiki/session-core/session';
+import { isNonRetryableModelSwitchError } from '@kiki/session-core/session/modelSwitchQueue';
 import { useI18n } from '../../i18n';
 import { Icon } from '../icons';
 import { ActivityRow, TimelineDivider } from '../timeline/ActivityRow';
@@ -108,8 +109,9 @@ export const ModelSwitchNotice = memo(function ModelSwitchNotice({
         </div>
       );
     }
+    const nonRetryable = isNonRetryableModelSwitchError(info.error);
     const errorActions: TimelineErrorAction[] = [];
-    if (actions?.retry !== undefined) {
+    if (!nonRetryable && actions?.retry !== undefined) {
       errorActions.push({
         id: 'retry',
         label: t('modelSwitch.action.retry'),
@@ -120,7 +122,7 @@ export const ModelSwitchNotice = memo(function ModelSwitchNotice({
         dataAttr: 'data-model-switch-action',
       });
     }
-    if (actions?.retryAsFresh !== undefined) {
+    if (!nonRetryable && actions?.retryAsFresh !== undefined) {
       errorActions.push({
         id: 'retry-fresh',
         label: t('modelSwitch.action.useFresh'),
@@ -136,7 +138,9 @@ export const ModelSwitchNotice = memo(function ModelSwitchNotice({
         id: 'keep-original',
         label: t('modelSwitch.action.keepOriginal'),
         onClick: () => { actions.keepOriginal?.(info.operationId); },
+        primary: nonRetryable,
         disabled: pendingAction,
+        busy: nonRetryable && pendingAction,
         dataAttr: 'data-model-switch-action',
       });
     }

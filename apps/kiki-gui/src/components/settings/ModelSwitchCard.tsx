@@ -33,7 +33,7 @@ import { SectionCard } from './SectionCard';
 import { SettingField, SettingsBox } from './fields';
 import { FORM_LABEL, SettingsDraftFooter, SettingsSegmented, SettingsSelect } from './SettingsPrimitives';
 
-const MODE_ORDER = ['direct', 'compact', 'fresh'] as const satisfies readonly ModelSwitchMode[];
+const MODE_ORDER = ['fresh', 'direct', 'compact'] as const satisfies readonly ModelSwitchMode[];
 const MODE_LABEL_KEY = {
   direct: 'st.modelSwitch.mode.direct',
   compact: 'st.modelSwitch.mode.compact',

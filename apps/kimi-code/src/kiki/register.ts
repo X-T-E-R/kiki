@@ -16,6 +16,7 @@ import { registerConnectionsCommand } from './connections';
 import { registerSessionAccessCommand } from './sessionAccess';
 import { registerThreadBridgesCommand } from './thread-bridges';
 import { registerUsageExportCommand } from './usage-export';
+import { registerUsageSyncCommand } from './usage-sync';
 import { registerSpaceCommand } from './space';
 import { registerSyncCommand } from './sync';
 
@@ -26,6 +27,7 @@ export function registerKikiCommands(program: Command): void {
   registerSessionAccessCommand(program);
   registerThreadBridgesCommand(program);
   registerUsageExportCommand(program);
+  registerUsageSyncCommand(program);
   registerSpaceCommand(program);
   registerSyncCommand(program);
   const seat = registerSeatCommand(program);

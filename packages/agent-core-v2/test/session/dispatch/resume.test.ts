@@ -2060,6 +2060,23 @@ describe('dispatch resume after cancellation with deferred task notifications', 
       await task.promise.catch(() => {});
     }
   });
+
+  it('persists no durable resume record when the operationId is server-generated', async () => {
+    const ctx = await host();
+    const { dispatch, child } = dispatchFor(ctx);
+    ctx.mockNextResponse({ type: 'text', text: 'Wake summary.' });
+    ctx.mockNextResponse({ type: 'text', text: 'Wake result.' });
+    const run = await dispatch.runOnExisting(child, 'Continue without a caller operation id.',
+      { signal: new AbortController().signal, ownerTurnId: 1 });
+    await (await run.started).completion;
+    const saved = await ctx.get(ISessionMetadata).read();
+    expect(Object.keys(saved.agents?.[CHILD]?.labels ?? {}).filter((key) => key.startsWith('dispatchResume:'))).toHaveLength(0);
+    ctx.mockNextResponse({ type: 'text', text: 'Resume summary.' });
+    ctx.mockNextResponse({ type: 'text', text: 'Resumed result.' });
+    const explicit = await dispatch.runOnExisting(child, 'Continue without a caller operation id.', options('explicit-caller'));
+    await (await explicit.started).completion;
+    expect(readResumeRecord((await ctx.get(ISessionMetadata).read()).agents?.[CHILD], 'explicit-caller')).toBeDefined();
+  });
 });
 
 describe('dispatch resume retention', () => {
@@ -2089,8 +2106,10 @@ describe('dispatch resume retention', () => {
     expect(readResumeRecord(compacted, 'operation-48')).toBeDefined();
   });
 
-  it('preserves accepted, ready, malformed and unproven new records outside the window', () => {
+  it('preserves accepted, ready, malformed and unproven new retryable records outside the window', () => {
     const records = Array.from({ length: 40 }, (_, i) => record(i, {
+      operationId: `resume:operation-${i}`,
+      switchInput: { operationId: `resume:operation-${i}`, model: 'example-model', mode: 'direct' },
       state: i === 0 ? 'accepted' : i === 1 ? 'ready' : 'started',
       retentionVersion: i === 2 ? 1 : undefined,
       createdAt: now - 10 * day,
@@ -2098,21 +2117,35 @@ describe('dispatch resume retention', () => {
     const meta = registry(records);
     meta.labels['dispatchResume:broken'] = '{';
     const compacted = pruneResumeRecords(meta, true, now);
-    for (const i of [0, 1, 2]) expect(readResumeRecord(compacted, `operation-${i}`)).toBeDefined();
+    for (const i of [0, 1, 2]) expect(readResumeRecord(compacted, `resume:operation-${i}`)).toBeDefined();
     expect(compacted.labels?.['dispatchResume:broken']).toBe('{');
-    expect(readResumeRecord(compacted, 'operation-3')).toBeUndefined();
+    expect(readResumeRecord(compacted, 'resume:operation-3')).toBeUndefined();
   });
 
-  it('requires matching canonical outcome proof before pruning a new-format operation', () => {
+  it('requires matching canonical outcome proof before pruning a new-format retryable operation', () => {
     const meta = registry(Array.from({ length: 40 }, (_, i) => record(i, {
+      operationId: `resume:operation-${i}`,
+      switchInput: { operationId: `resume:operation-${i}`, model: 'example-model', mode: 'direct' },
       createdAt: now - 10 * day, retentionVersion: 1,
     })));
-    const bound = bindResumeTask(meta, 'operation-0', 'task-0');
+    const bound = bindResumeTask(meta, 'resume:operation-0', 'task-0');
     const wrong = acknowledgeResumeOutcome(bound, 'task-other', now - 9 * day);
-    expect(pruneResumeRecords(wrong, true, now).labels?.['dispatchResume:operation-0']).toBeDefined();
+    expect(pruneResumeRecords(wrong, true, now).labels?.['dispatchResume:resume:operation-0']).toBeDefined();
     const completed = acknowledgeResumeOutcome(bound, 'task-0', now - 9 * day);
-    expect(readResumeRecord(completed, 'operation-0')?.outcome).toEqual({ taskId: 'task-0', completedAt: now - 9 * day });
-    expect(pruneResumeRecords(completed, false, now).labels?.['dispatchResume:operation-0']).toBeUndefined();
-    expect(pruneResumeRecords(completed, false, now).labels?.['dispatchResume:operation-1']).toBeDefined();
+    expect(readResumeRecord(completed, 'resume:operation-0')?.outcome).toEqual({ taskId: 'task-0', completedAt: now - 9 * day });
+    expect(pruneResumeRecords(completed, false, now).labels?.['dispatchResume:resume:operation-0']).toBeUndefined();
+    expect(pruneResumeRecords(completed, false, now).labels?.['dispatchResume:resume:operation-1']).toBeDefined();
+  });
+
+  it('sweeps server-generated records in any state once quiescent because no caller can retry them', () => {
+    const records = Array.from({ length: 40 }, (_, i) => record(i, {
+      state: i === 0 ? 'accepted' : i === 1 ? 'ready' : 'started',
+      retentionVersion: i < 4 ? 1 : undefined,
+      createdAt: now - 10 * day,
+    }));
+    const compacted = pruneResumeRecords(registry(records), true, now);
+    for (const i of [0, 1, 2, 3]) expect(readResumeRecord(compacted, `operation-${i}`)).toBeUndefined();
+    const active = pruneResumeRecords(registry(records), false, now);
+    for (const i of [0, 1, 2, 3]) expect(readResumeRecord(active, `operation-${i}`)).toBeDefined();
   });
 });

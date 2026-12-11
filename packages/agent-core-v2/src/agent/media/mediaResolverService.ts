@@ -313,13 +313,15 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
           return { type: 'text', text: AUDIO_CORRUPT_TEXT };
         }
         const prepared = ref.fullResolution === true
-          ? { data: rawBytes, mimeType: type }
+          ? { data: rawBytes, mimeType: type, durationSeconds: undefined }
           : await this.prepareInlineAv('audio', rawBytes, type, signal);
         const part: ContentPart = {
           type: 'audio_url',
           audioUrl: {
             url: `data:${prepared.mimeType};base64,${Buffer.from(prepared.data).toString('base64')}`,
             name: file.name,
+            size: prepared.data.length,
+            durationSeconds: prepared.durationSeconds,
           },
         };
         this.resolved.set(cacheKey, part);
@@ -844,10 +846,13 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     if (uploader === undefined) {
       if (!inlineSupported) return { part: videoTag(tagPath), memoize: true };
       const prepared = ref.fullResolution === true
-        ? { data: bytes, mimeType }
+        ? { data: bytes, mimeType, durationSeconds: undefined }
         : await this.prepareInlineAv('video', bytes, mimeType, signal);
       return {
-        part: inlineVideoPart(prepared.data, prepared.mimeType),
+        part: inlineVideoPart(prepared.data, prepared.mimeType, {
+          size: prepared.data.length,
+          durationSeconds: prepared.durationSeconds,
+        }),
         memoize: true,
       };
     }
@@ -869,10 +874,13 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
       if (isVideoUploadUnsupportedError(error)) {
         if (!inlineSupported) return { part: videoTag(tagPath), memoize: true };
         const prepared = ref.fullResolution === true
-          ? { data: bytes, mimeType }
+          ? { data: bytes, mimeType, durationSeconds: undefined }
           : await this.prepareInlineAv('video', bytes, mimeType, signal);
         return {
-          part: inlineVideoPart(prepared.data, prepared.mimeType),
+          part: inlineVideoPart(prepared.data, prepared.mimeType, {
+            size: prepared.data.length,
+            durationSeconds: prepared.durationSeconds,
+          }),
           memoize: true,
         };
       }
@@ -902,7 +910,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     bytes: Uint8Array,
     mimeType: string,
     signal: AbortSignal | undefined,
-  ): Promise<{ readonly data: Uint8Array; readonly mimeType: string }> {
+  ): Promise<{ readonly data: Uint8Array; readonly mimeType: string; readonly durationSeconds?: number }> {
     const budget = resolveAvInlineByteBudget();
     if (bytes.length <= budget) return { data: bytes, mimeType };
     const digest = createHash('sha256').update(bytes).digest('hex');
@@ -919,20 +927,35 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
       if (!validateMediaBytesIntegrity(compressed.data, compressed.mimeType).valid) {
         return { data: bytes, mimeType };
       }
-      await this.writeCachedCompressedAv(cacheKey, compressed.mimeType, compressed.data);
+      await this.writeCachedCompressedAv(cacheKey, compressed.mimeType, compressed.data, compressed.durationSeconds);
     }
-    return { data: compressed.data, mimeType: compressed.mimeType };
+    return { data: compressed.data, mimeType: compressed.mimeType, durationSeconds: compressed.durationSeconds };
   }
 
   private async readCachedCompressedAv(
     cacheKey: string,
-  ): Promise<{ readonly data: Uint8Array; readonly mimeType: string } | undefined> {
+  ): Promise<{ readonly data: Uint8Array; readonly mimeType: string; readonly durationSeconds?: number } | undefined> {
     const raw = await this.blobs.get(AV_COMPRESS_CACHE_SCOPE, blobKey(cacheKey)).catch(() => undefined);
     if (raw === undefined || raw.length === 0) return undefined;
     const sep = raw.indexOf(0x0a);
     if (sep <= 0 || sep >= raw.length - 1) return undefined;
     const mimeType = textDecoder.decode(raw.subarray(0, sep));
     if (!mimeType.startsWith('video/') && !mimeType.startsWith('audio/')) return undefined;
+    if (mimeType === 'v2') {
+      const secondSep = raw.indexOf(0x0a, sep + 1);
+      if (secondSep <= sep + 1 || secondSep >= raw.length - 1) return undefined;
+      const thirdSep = raw.indexOf(0x0a, secondSep + 1);
+      if (thirdSep <= secondSep || thirdSep >= raw.length - 1) return undefined;
+      const innerMime = textDecoder.decode(raw.subarray(sep + 1, secondSep));
+      if (!innerMime.startsWith('video/') && !innerMime.startsWith('audio/')) return undefined;
+      const durationText = textDecoder.decode(raw.subarray(secondSep + 1, thirdSep));
+      const parsedDuration = durationText.length === 0 ? undefined : Number(durationText);
+      const durationSeconds =
+        parsedDuration !== undefined && Number.isFinite(parsedDuration) && parsedDuration > 0
+          ? parsedDuration
+          : undefined;
+      return { mimeType: innerMime, durationSeconds, data: raw.subarray(thirdSep + 1) };
+    }
     return { mimeType, data: raw.subarray(sep + 1) };
   }
 
@@ -940,8 +963,12 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     cacheKey: string,
     mimeType: string,
     data: Uint8Array,
+    durationSeconds: number | undefined,
   ): Promise<void> {
-    const header = textEncoder.encode(`${mimeType}\n`);
+    const durationText = durationSeconds !== undefined && Number.isFinite(durationSeconds) && durationSeconds > 0
+      ? String(durationSeconds)
+      : '';
+    const header = textEncoder.encode(`v2\n${mimeType}\n${durationText}\n`);
     const payload = new Uint8Array(header.length + data.length);
     payload.set(header, 0);
     payload.set(data, header.length);

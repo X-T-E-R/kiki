@@ -1379,7 +1379,7 @@ describe('model prompt identity settings', () => {
 
 describe('ModelSwitchCard', () => {
   const switchConfig = (overrides: Record<string, unknown> = {}) => ({
-    default_mode: 'direct',
+    default_mode: 'fresh',
     confirm: true,
     rules: [],
     ...overrides,
@@ -1431,6 +1431,9 @@ describe('ModelSwitchCard', () => {
       }),
     });
     const container = await renderSwitchCard();
+    expect(
+      [...container.querySelectorAll<HTMLElement>('[data-model-switch-default-mode]')].map((el) => el.dataset['modelSwitchDefaultMode']),
+    ).toEqual(['fresh', 'direct', 'compact']);
     expect(modeButton(container, 'fresh').getAttribute('aria-pressed')).toBe('true');
     expect(container.querySelector<HTMLInputElement>('input[type="checkbox"]')!.checked).toBe(false);
     const ruleRows = container.querySelectorAll('[data-model-switch-rule]');
@@ -1444,11 +1447,11 @@ describe('ModelSwitchCard', () => {
   it('saves a default-mode pick straight away without touching the rule table', async () => {
     const rules = [{ id: 'keep', enabled: true, to_models: ['example/b'], mode: 'compact' }];
     getConfig.mockResolvedValue({ model_switch: switchConfig({ rules }) });
-    patchConfig.mockResolvedValue({ model_switch: switchConfig({ default_mode: 'fresh', rules }) });
+    patchConfig.mockResolvedValue({ model_switch: switchConfig({ default_mode: 'direct', rules }) });
     const container = await renderSwitchCard();
-    await click(modeButton(container, 'fresh'));
+    await click(modeButton(container, 'direct'));
     expect(patchConfig).toHaveBeenCalledExactlyOnceWith({
-      model_switch: { default_mode: 'fresh' },
+      model_switch: { default_mode: 'direct' },
     });
     expect(container.textContent).toContain('Saved');
   });

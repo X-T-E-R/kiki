@@ -11,7 +11,7 @@ import { registerV2ExternalDelegationRoutes } from './v2/externalDelegation';
 import { registerV2ExternalDelegationSeatRoutes } from './v2/externalDelegationSeats';
 import { registerV2McpRoutes } from './v2/mcp';
 import { registerV2SessionsRoutes } from './v2/sessions';
-import { registerV2UsageRoutes } from './v2/usage';
+import { registerV2UsageRoutes, type UsageImportPeerTransferOptions } from './v2/usage';
 
 export interface RegisterApiV2RoutesOptions {
   readonly externalDelegation?: {
@@ -21,6 +21,7 @@ export interface RegisterApiV2RoutesOptions {
   };
   readonly externalDelegationState?: ExternalDelegationState;
   readonly seatManager?: ExternalDelegationSeatManager;
+  readonly usagePeerTransfer?: UsageImportPeerTransferOptions['usagePeerTransfer'];
 }
 
 export async function registerApiV2RouteSet(
@@ -36,7 +37,7 @@ export async function registerApiV2RouteSet(
     : false;
   registerV2SessionsRoutes(api, core);
   registerV2McpRoutes(api, core);
-  registerV2UsageRoutes(api, core);
+  registerV2UsageRoutes(api, core, { usagePeerTransfer: opts.usagePeerTransfer });
   if (seatManager !== undefined && state !== undefined) {
     registerV2ExternalDelegationSeatRoutes(api, seatManager, state);
     registerV2ExternalDelegationRoutes(

@@ -563,6 +563,18 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     }
   }
 
+  private bindUnchanged(payload: ProfileBindPayload): boolean {
+    const state = this.profileState;
+    if (state.profileName === undefined) return false;
+    return canonicalWireEqual(
+      state,
+      foldProfileBind(state, { ...payload, renderGeneration: state.renderGeneration }),
+    ) && canonicalWireEqual(
+      this.states.get(profileActiveToolsKey),
+      foldProfileActiveToolsBind(this.states.get(profileActiveToolsKey), payload),
+    );
+  }
+
   applyBindingSnapshot(snapshot: ProfileBindingSnapshot): void {
     const executionRestriction = this.profileState.executionRestriction ?? snapshot.executionRestriction;
     const allowParentNotify = snapshot.allowParentNotify ?? this.profileState.allowParentNotify;
@@ -577,61 +589,62 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     this.activeProfileDefinitionId = snapshot.profileDefinitionId;
     this.activeToolNamesOverlay = undefined;
     const agentsMdPaths = extractAgentsMdPathsFromSystemPrompt(snapshot.systemPrompt);
-    void this.dispatcher.dispatch(
-      new ProfileBind({
-        endpoint: snapshot.endpoint,
-        driver: snapshot.driver,
-        execution: snapshot.execution,
-        toolOverride: snapshot.toolOverride,
-        memoryReadContext: snapshot.memoryReadContext,
-        executionRestriction,
-        allowParentNotify,
-        personaId: snapshot.personaId,
-        personaRevision: snapshot.personaRevision,
-        personaOverrides: snapshot.personaOverrides,
-        persona,
-        roomPrompt: snapshot.roomPrompt,
-        modelAlias: snapshot.modelAlias,
-        profileName: snapshot.profileName,
-        profileDefinitionId: snapshot.profileDefinitionId,
-        routeId: snapshot.routeId,
-        lockedModelAlias: snapshot.lockedModelAlias,
-        lockedThinkingEffort: snapshot.lockedThinkingEffort,
-        thinkingEffortExplicit: snapshot.thinkingEffortExplicit,
-        executorId: snapshot.executorId,
-        executorProtocol: snapshot.executorProtocol,
-        executorOptions: snapshot.executorOptions,
-        executorPrompt: snapshot.executorPrompt,
-        allowKikiSubagents: snapshot.allowKikiSubagents,
-        injectKikiMcp: snapshot.injectKikiMcp,
-        kikiContext: snapshot.kikiContext,
-        executorDescriptorRevision: snapshot.executorDescriptorRevision,
-        executorLaunch: snapshot.executorLaunch,
-        thinkingEffort: snapshot.thinkingLevel,
-        thinkingEffortAdjusted: snapshot.thinkingEffortAdjusted,
-        bindingAdvisories: snapshot.bindingAdvisories,
-        serviceTier: snapshot.serviceTier,
-        requestParams:
-          snapshot.requestParams === undefined ? undefined : { ...snapshot.requestParams },
-        systemPrompt: snapshot.systemPrompt,
-        environmentDisclosure: snapshot.environmentDisclosure,
-        renderGeneration: snapshot.renderGeneration,
-        agentsMdPaths,
-        activeToolNames: snapshot.toolPolicyBase === undefined ? snapshot.activeToolNames : snapshot.toolPolicyBase.tools,
-        toolAllowPolicies: snapshot.toolPolicyBase === undefined ? snapshot.toolAllowPolicies : snapshot.toolPolicyBase.toolAllowPolicies,
-        disallowedTools: snapshot.toolPolicyBase?.disallowedTools ?? snapshot.disallowedTools ?? [],
-        disabledToolGroups: snapshot.disabledToolGroups,
-        canSpawnSubagents: snapshot.canSpawnSubagents,
-        allowedSubagents: snapshot.allowedSubagents,
-        preferredSubagents: snapshot.preferredSubagents,
-        denySubagents: snapshot.denySubagents,
-        subagentLeases: snapshot.subagentLeases,
-        dispatchDecision: snapshot.dispatchDecision,
-        spawnPolicy: snapshot.spawnPolicy,
-        appliedLease: snapshot.appliedLease,
-        boundProfile: snapshot.boundProfile,
-      }),
-    );
+    const bind = new ProfileBind({
+      endpoint: snapshot.endpoint,
+      driver: snapshot.driver,
+      execution: snapshot.execution,
+      toolOverride: snapshot.toolOverride,
+      memoryReadContext: snapshot.memoryReadContext,
+      executionRestriction,
+      allowParentNotify,
+      personaId: snapshot.personaId,
+      personaRevision: snapshot.personaRevision,
+      personaOverrides: snapshot.personaOverrides,
+      persona,
+      roomPrompt: snapshot.roomPrompt,
+      modelAlias: snapshot.modelAlias,
+      profileName: snapshot.profileName,
+      profileDefinitionId: snapshot.profileDefinitionId,
+      routeId: snapshot.routeId,
+      lockedModelAlias: snapshot.lockedModelAlias,
+      lockedThinkingEffort: snapshot.lockedThinkingEffort,
+      thinkingEffortExplicit: snapshot.thinkingEffortExplicit,
+      executorId: snapshot.executorId,
+      executorProtocol: snapshot.executorProtocol,
+      executorOptions: snapshot.executorOptions,
+      executorPrompt: snapshot.executorPrompt,
+      allowKikiSubagents: snapshot.allowKikiSubagents,
+      injectKikiMcp: snapshot.injectKikiMcp,
+      kikiContext: snapshot.kikiContext,
+      executorDescriptorRevision: snapshot.executorDescriptorRevision,
+      executorLaunch: snapshot.executorLaunch,
+      thinkingEffort: snapshot.thinkingLevel,
+      thinkingEffortAdjusted: snapshot.thinkingEffortAdjusted,
+      bindingAdvisories: snapshot.bindingAdvisories,
+      serviceTier: snapshot.serviceTier,
+      requestParams:
+        snapshot.requestParams === undefined ? undefined : { ...snapshot.requestParams },
+      systemPrompt: snapshot.systemPrompt,
+      environmentDisclosure: snapshot.environmentDisclosure,
+      renderGeneration: snapshot.renderGeneration,
+      agentsMdPaths,
+      activeToolNames: snapshot.toolPolicyBase === undefined ? snapshot.activeToolNames : snapshot.toolPolicyBase.tools,
+      toolAllowPolicies: snapshot.toolPolicyBase === undefined ? snapshot.toolAllowPolicies : snapshot.toolPolicyBase.toolAllowPolicies,
+      disallowedTools: snapshot.toolPolicyBase?.disallowedTools ?? snapshot.disallowedTools ?? [],
+      disabledToolGroups: snapshot.disabledToolGroups,
+      canSpawnSubagents: snapshot.canSpawnSubagents,
+      allowedSubagents: snapshot.allowedSubagents,
+      preferredSubagents: snapshot.preferredSubagents,
+      denySubagents: snapshot.denySubagents,
+      subagentLeases: snapshot.subagentLeases,
+      dispatchDecision: snapshot.dispatchDecision,
+      spawnPolicy: snapshot.spawnPolicy,
+      appliedLease: snapshot.appliedLease,
+      boundProfile: snapshot.boundProfile,
+    });
+    if (!this.bindUnchanged(bind)) {
+      void this.dispatcher.dispatch(bind);
+    }
     this.afterConfigDispatch({
       modelAlias: snapshot.modelAlias,
       profileName: snapshot.profileName,
@@ -990,21 +1003,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       appliedLease: input.lease,
       boundProfile: { ...freezeBoundProfile(profile, assembled.promptBase, endpoint), promptContextPending: input.deferPromptContext === true ? true : undefined },
     };
-    const currentProfileState = this.profileState;
-    const currentActiveTools = this.states.get(profileActiveToolsKey);
-    const preserveUnchanged = input.preserveUnchangedRenderGeneration === true
-      && currentProfileState.profileName !== undefined
-      && currentProfileState.renderGeneration > 0
-      && currentProfileState.execution === undefined
-      && canonicalWireEqual(
-        currentProfileState,
-        foldProfileBind(currentProfileState, { ...bindPayload, renderGeneration: currentProfileState.renderGeneration }),
-      )
-      && canonicalWireEqual(
-        currentActiveTools,
-        foldProfileActiveToolsBind(currentActiveTools, bindPayload),
-      );
-    if (!preserveUnchanged) {
+    if (!this.bindUnchanged(bindPayload)) {
       await this.dispatcher.dispatch(new ProfileBind(bindPayload));
     }
     if (endpoint !== undefined) this.endpointVault.retain(endpoint);
@@ -1347,7 +1346,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     this.promptFieldSnapshot = { values: {}, fields: [] };
     this.promptConfigurationSignature = undefined;
     this.memorySnapshot.configurePersona(undefined);
-    await this.dispatcher.dispatch(new ProfileBind({
+    const executionBind = new ProfileBind({
       execution, bindingAdvisories, executorId: executor.descriptor.id, executorProtocol: executor.descriptor.protocol,
       executorOptions: executor.options, executorDescriptorRevision: executor.descriptor.revision,
       executorLaunch: scheduled.launch,
@@ -1367,7 +1366,10 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       denySubagents: (role ?? policyProfile)?.denySubagents, subagentLeases: (role ?? policyProfile)?.subagentLeases,
       spawnPolicy: input.spawnPolicy, appliedLease: input.lease, dispatchDecision: input.dispatchDecision,
       boundProfile: role === undefined && policyProfile === undefined ? undefined : freezeBoundProfile((role ?? policyProfile)!),
-    }));
+    });
+    if (!this.bindUnchanged(executionBind)) {
+      await this.dispatcher.dispatch(executionBind);
+    }
     if (prior !== undefined && prior.sessionRef !== undefined && prior.executorId !== undefined && prior.descriptorRevision !== undefined) {
       const nextBinding = this.data();
       if (agentExecutorBindingMatches(previousBinding, prior.bindingFingerprint) ||
@@ -1525,7 +1527,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     this.cognitionBinding = undefined;
     this.boundPromptDiagnostics = undefined;
     this.memorySnapshot.configurePersona(this.profileState.memoryReadContext ?? memoryPersonaContext(persona));
-    await this.dispatcher.dispatch(new ProfileBind({
+    const driverBind = new ProfileBind({
       driver: 'external',
       toolOverride,
       memoryReadContext: input.memoryReadContext ?? this.profileState.memoryReadContext,
@@ -1562,7 +1564,10 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       spawnPolicy: input.spawnPolicy,
       appliedLease: input.lease,
       boundProfile: freezeBoundProfile(renderProfile),
-    }));
+    });
+    if (!this.bindUnchanged(driverBind)) {
+      await this.dispatcher.dispatch(driverBind);
+    }
     this.agentsMdReminder.seedInjected([], inspectAgentWorkspaceRoots(this.runtime, this.workspace).workDir);
     this.afterConfigDispatch({
       modelAlias: undefined,
@@ -1721,7 +1726,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     this.activeToolNamesOverlay = undefined;
     this.promptFieldSnapshot = assembled.promptFields;
     this.promptConfigurationSignature = this.promptFieldSignature(profile, alias ?? '', assembled.promptFields);
-    await this.dispatcher.dispatch(new ProfileBind({
+    const executorBind = new ProfileBind({
       toolOverride: mergeToolBindingOverride(this.profileState.toolOverride, input.toolOverride),
       memoryReadContext: input.memoryReadContext ?? this.profileState.memoryReadContext,
       personaId: persona?.definition.id,
@@ -1776,7 +1781,10 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
         permissionMode: profile.permissionMode ?? this.config.get<AgentExecutorOverridesConfig>(AGENT_EXECUTOR_OVERRIDES_SECTION)?.[executor.descriptor.id]?.defaults?.permission_mode,
         permissionModeSource: profile.permissionMode !== undefined ? 'profile' : 'harness-settings',
       },
-    }));
+    });
+    if (!this.bindUnchanged(executorBind)) {
+      await this.dispatcher.dispatch(executorBind);
+    }
     this.personaSnapshot = persona;
     this.memorySnapshot.configurePersona(this.profileState.memoryReadContext ?? memoryPersonaContext(persona));
     this.afterConfigDispatch({
@@ -2091,6 +2099,17 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
         await this.syncBindingMetadata();
       },
     };
+  }
+
+  async validateModelSwitchTarget(alias: string, requestedThinking?: string | null): Promise<void> {
+    await this.catalog.ready;
+    await this.ensureDelegationPosition();
+    if (this.isExternalExecutor) return;
+    const model = this.resolveModelId(alias);
+    const recipe = await this.selectedRecipe(model, false, this.resolveCurrentRoleProfile());
+    const record = this.resolveUsageModel(model, recipe ?? null);
+    if (this.delegationPosition !== 'main') assertSubagentModelNotDenied(this.config, model, this.models);
+    if (typeof requestedThinking === 'string') this.assertThinkingEffortSupported(requestedThinking, record, model);
   }
 
   async prepareModelSwitchBinding(alias: string, requestedThinking?: string | null): Promise<import('./profile').PreparedModelSwitchBinding> {

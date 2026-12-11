@@ -178,7 +178,7 @@ describe('server-v2 /api/config', () => {
 
   it('saves and reloads nested model switch preferences through real REST with snake_case wire and TOML', async () => {
     await boot();
-    expect((await getConfig()).model_switch).toEqual({ default_mode: 'direct', confirm: true, rules: [] });
+    expect((await getConfig()).model_switch).toEqual({ default_mode: 'fresh', confirm: true, rules: [] });
     const preferences = {
       default_mode: 'compact', confirm: true,
       rules: [

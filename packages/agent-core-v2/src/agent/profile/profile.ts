@@ -328,6 +328,13 @@ export interface IAgentProfileService {
   /** Runs the optional guard synchronously before committing a prepared model; throwing prevents the commit. */
   setModel(model: string, assertCurrent?: () => void): Promise<ProfileSetModelResult>;
   prepareModelSwitchBinding(model: string, thinking?: string | null): Promise<PreparedModelSwitchBinding>;
+  /**
+   * Validates that the model/thinking target of a model switch can be resolved against the
+   * current configuration without preparing a binding: unknown or misconfigured models,
+   * subagent-denied models, and unsupported thinking efforts reject with their natural
+   * configuration error. External-executor agents have an opaque model space and validate nothing.
+   */
+  validateModelSwitchTarget(model: string, thinking?: string | null): Promise<void>;
   setEffort(level: string): ProfileSetEffortResult;
   setThinking(level: string): void;
   /** Drops a user effort pin and stores the profile or model default. An execution binding clears through that binding instead. */

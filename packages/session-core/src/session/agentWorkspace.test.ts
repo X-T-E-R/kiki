@@ -5,8 +5,10 @@ import {
   selectAgentCapabilities,
   selectAgentSummary,
   selectAgentTimelineState,
+  sessionHasStartedConversation,
   type AgentWorkspaceSource,
 } from './agentWorkspace';
+import { isNonRetryableModelSwitchError } from './modelSwitchQueue';
 import { createViewState, type SessionViewState } from './transcript';
 
 function source(options: {
@@ -99,5 +101,50 @@ describe('agent workspace selectors', () => {
         expect(capabilities[key]).toEqual({ enabled: false, unavailableReason: 'not-reported' });
       }
     }
+  });
+});
+
+describe('sessionHasStartedConversation', () => {
+  it('stays false for empty or plain-notice fresh sessions without older history', () => {
+    expect(sessionHasStartedConversation([], false)).toBe(false);
+    expect(sessionHasStartedConversation([
+      { kind: 'notice', id: 'n1', text: 'ready', tone: 'neutral' },
+    ], false)).toBe(false);
+  });
+
+  it('returns true when hasMoreHistory is true even with empty or notice-only tail', () => {
+    expect(sessionHasStartedConversation([], true)).toBe(true);
+    expect(sessionHasStartedConversation([
+      { kind: 'notice', id: 'n1', text: 'ready', tone: 'neutral' },
+    ], true)).toBe(true);
+  });
+
+  it('returns true for assistant, tool, system, and compaction tail blocks without user blocks', () => {
+    expect(sessionHasStartedConversation([
+      { kind: 'assistant', id: 'a1', text: 'cron report', streaming: false, createdAt: '2026-12-11T00:00:00.000Z' },
+    ], false)).toBe(true);
+    expect(sessionHasStartedConversation([
+      {
+        kind: 'tool', id: 't1', toolCallId: 'tc-1', name: 'Read', argsText: '{}', args: {},
+        display: undefined, description: undefined, status: 'done', output: 'ok',
+        isError: false, durationMs: 10, progressText: undefined,
+      },
+    ], false)).toBe(true);
+    expect(sessionHasStartedConversation([
+      { kind: 'notice', id: 'c1', text: 'compacted', tone: 'neutral', compactionPhase: 'completed' },
+    ], false)).toBe(true);
+    expect(sessionHasStartedConversation([
+      { kind: 'system', id: 's1', variant: 'cron_job', text: 'tick', createdAt: '2026-12-11T00:00:00.000Z' },
+    ], false)).toBe(true);
+  });
+});
+
+describe('isNonRetryableModelSwitchError', () => {
+  it('flags deterministic validation/config errors and preserves retry for transient failures', () => {
+    expect(isNonRetryableModelSwitchError({ code: 'config.invalid', message: 'unsupported effort' })).toBe(true);
+    expect(isNonRetryableModelSwitchError({ code: 'request.invalid', message: 'bad input' })).toBe(true);
+    expect(isNonRetryableModelSwitchError({ code: 'route.binding_conflict', message: 'conflict' })).toBe(true);
+    expect(isNonRetryableModelSwitchError({ code: 'summary_failed', message: 'timeout' })).toBe(false);
+    expect(isNonRetryableModelSwitchError(undefined)).toBe(false);
   });
 });

@@ -739,6 +739,7 @@ export const usageZh = {
   'usage.sessions.deepLinkChip': '已定位会话',
   'usage.sessions.filtered': '已筛选{field}：{value}。',
   'usage.sessions.hideRaw': '收起原始记录',
+  'usage.sessions.imported': '已导入',
   'usage.sessions.loadFailed': '这些会话未能加载。',
   'usage.sessions.loadMore': '加载更多（{shown}/{total}）',
   'usage.sessions.loadMoreFailed': '继续读取会话',

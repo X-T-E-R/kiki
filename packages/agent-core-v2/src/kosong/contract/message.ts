@@ -49,12 +49,12 @@ export interface ImageURLPart {
 
 export interface AudioURLPart {
   type: 'audio_url';
-  audioUrl: { url: string; id?: string; name?: string; mimeType?: string; size?: number; attachment?: ContentPartAttachment };
+  audioUrl: { url: string; id?: string; name?: string; mimeType?: string; size?: number; attachment?: ContentPartAttachment; durationSeconds?: number };
 }
 
 export interface VideoURLPart {
   type: 'video_url';
-  videoUrl: { url: string; id?: string; name?: string; mimeType?: string; size?: number; attachment?: ContentPartAttachment };
+  videoUrl: { url: string; id?: string; name?: string; mimeType?: string; size?: number; attachment?: ContentPartAttachment; durationSeconds?: number };
 }
 
 export type ContentPart = TextPart | ThinkPart | ImageURLPart | AudioURLPart | VideoURLPart;

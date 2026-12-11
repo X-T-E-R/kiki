@@ -293,17 +293,28 @@ function SessionTraceRow({
   const compactTokens = time.formatTokens(tokenCount);
   const exactTokens = formatGrouped(tokenCount);
   const tokensCompacted = !unknownTotal && compactTokens !== exactTokens;
+  const isImported = item.id.startsWith('imported:');
+  const isNonNavigable = isImported || item.deleted;
   return (
     <li className="py-2.5">
       <div className="flex items-baseline gap-3">
-        <button
-          type="button"
-          data-usage-trace-session={item.id}
-          onClick={onOpen}
-          className="min-w-0 flex-1 truncate text-left text-[13px] text-ink underline-offset-2 transition-colors hover:underline focus-visible:outline-2 focus-visible:outline-selected-ink"
-        >
-          <ThreadTitle text={item.title ?? t('sidebar.untitled')} />
-        </button>
+        {isNonNavigable ? (
+          <span
+            data-usage-trace-session={item.id}
+            className="min-w-0 flex-1 truncate text-left text-[13px] text-ink"
+          >
+            <ThreadTitle text={item.title ?? t('sidebar.untitled')} />
+          </span>
+        ) : (
+          <button
+            type="button"
+            data-usage-trace-session={item.id}
+            onClick={onOpen}
+            className="min-w-0 flex-1 truncate text-left text-[13px] text-ink underline-offset-2 transition-colors hover:underline focus-visible:outline-2 focus-visible:outline-selected-ink"
+          >
+            <ThreadTitle text={item.title ?? t('sidebar.untitled')} />
+          </button>
+        )}
         <span
           title={costCompacted ? `${exactCost} USD` : undefined}
           className="shrink-0 whitespace-nowrap text-[13px] font-normal text-ink tabular-nums"
@@ -331,6 +342,21 @@ function SessionTraceRow({
         {item.archived ? (
           <span className="rounded-full border border-hairline px-1.5">{t('sidebar.archived')}</span>
         ) : null}
+        {isImported ? (
+          <span
+            data-usage-trace-badge="imported"
+            className="rounded-full border border-hairline px-1.5 text-ink-soft"
+          >
+            {t('usage.sessions.imported')}
+          </span>
+        ) : item.deleted ? (
+          <span
+            data-usage-trace-badge="deleted"
+            className="rounded-full border border-danger/40 px-1.5 text-danger"
+          >
+            {t('usage.reliability.deleted.included')}
+          </span>
+        ) : null}
         {item.usage.cost_unknown || item.usage.tokens_unknown === true ? <KnownSubtotalMarker /> : null}
       </div>
       <button
@@ -349,18 +375,28 @@ function SessionTraceRow({
           {/* A busy session can carry hundreds of turns in a week. Showing
               every id turns the locator into a wall of buttons, so the first
               page is offered and the rest counted rather than hidden. */}
-          {turns.turnIds.slice(0, TURN_PAGE).map((turnId) => (
-            <button
-              key={turnId}
-              type="button"
-              data-usage-trace-turn={turnId}
-              onClick={() => { onOpenTurn(turnId); }}
-              title={t('usage.drilldown.turnHint')}
-              className="min-h-8 rounded-md border border-hairline bg-paper px-2 font-mono text-[11px] text-ink-soft tabular-nums transition-colors hover:border-accent hover:text-ink focus-visible:outline-2 focus-visible:outline-selected-ink pointer-coarse:min-h-11"
-            >
-              {t('usage.drilldown.turnId', { id: turnId })}
-            </button>
-          ))}
+          {turns.turnIds.slice(0, TURN_PAGE).map((turnId) =>
+            isNonNavigable ? (
+              <span
+                key={turnId}
+                data-usage-trace-turn={turnId}
+                className="inline-flex min-h-8 items-center rounded-md border border-hairline bg-paper px-2 font-mono text-[11px] text-ink-faint tabular-nums"
+              >
+                {t('usage.drilldown.turnId', { id: turnId })}
+              </span>
+            ) : (
+              <button
+                key={turnId}
+                type="button"
+                data-usage-trace-turn={turnId}
+                onClick={() => { onOpenTurn(turnId); }}
+                title={t('usage.drilldown.turnHint')}
+                className="min-h-8 rounded-md border border-hairline bg-paper px-2 font-mono text-[11px] text-ink-soft tabular-nums transition-colors hover:border-accent hover:text-ink focus-visible:outline-2 focus-visible:outline-selected-ink pointer-coarse:min-h-11"
+              >
+                {t('usage.drilldown.turnId', { id: turnId })}
+              </button>
+            ),
+          )}
           {turns.turnIds.length > TURN_PAGE ? (
             <span data-usage-trace-turns-more className="text-[11.5px] text-ink-faint">
               {t('usage.sessions.moreTurns', { count: turns.turnIds.length - TURN_PAGE })}

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { configResponseSchema, patchConfigRequestSchema } from '../rest/config';
+import { configResponseSchema, modelSwitchConfigSchema, patchConfigRequestSchema } from '../rest/config';
 import {
   modelGenerationMigrationApplyRequestSchema,
   modelGenerationMigrationPreviewSchema,
@@ -79,6 +79,11 @@ describe('config REST protocol', () => {
       .toEqual({ subagent: { default_model: null }, fast_model: null });
     expect(configResponseSchema.parse({ subagent: { defaultModel: 'explore/fast' }, fast_model: 'kimi-code/kimi-k2' }))
       .toMatchObject({ subagent: { defaultModel: 'explore/fast' }, fast_model: 'kimi-code/kimi-k2' });
+    expect(modelSwitchConfigSchema.parse({})).toEqual({
+      default_mode: 'fresh',
+      confirm: true,
+      rules: [],
+    });
   });
 
   it('distinguishes system transport sections, explicit off, omission, and null clears', () => {

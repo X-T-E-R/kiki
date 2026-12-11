@@ -7,11 +7,14 @@ import {
   IBootstrapService,
   IFileSystemStorageService,
   ILogService,
+  IRetainedUsageService,
   ISessionIndexMirror,
   RETAINED_USAGE_SCOPE,
   RETAINED_USAGE_KEY,
   EPHEMERAL_USAGE_KEY,
   OPERATION_USAGE_KEY,
+  IMPORTED_USAGE_DIR,
+  IMPORTED_USAGE_INDEX_KEY,
   type Scope,
 } from '@kiki/agent-core-v2';
 import { onUnexpectedError } from '@kiki/agent-core-v2/_base/errors/unexpectedError';
@@ -74,8 +77,13 @@ export class UsageSourceTracker extends Disposable implements UsageSourceChanges
       commit: async (_position, sessions) => { for (const sessionKey of new Set(sessions)) invalidate({ kind: 'operation', sessionKey }); },
       onError: () => { invalidate({ kind: 'operation' }); },
     }));
+    this._register(core.accessor.get(IRetainedUsageService).onDidChangeImportedUsage(() => { invalidate({ kind: 'retained' }); }));
     this._register(core.accessor.get(IAppendLogStore).onDidWrite(({ scope, key }) => {
       if (scope === retainedScope && (key === RETAINED_USAGE_KEY || key === EPHEMERAL_USAGE_KEY)) {
+        invalidate({ kind: 'retained' });
+        return;
+      }
+      if (scope === `${retainedScope}/${IMPORTED_USAGE_DIR}`) {
         invalidate({ kind: 'retained' });
         return;
       }
@@ -112,7 +120,7 @@ export class UsageSourceTracker extends Disposable implements UsageSourceChanges
           failed(error);
         });
         this._register({ dispose: () => { watcher.close(); } });
-        for (const key of [RETAINED_USAGE_KEY, EPHEMERAL_USAGE_KEY, OPERATION_USAGE_KEY]) {
+        for (const key of [RETAINED_USAGE_KEY, EPHEMERAL_USAGE_KEY, OPERATION_USAGE_KEY, IMPORTED_USAGE_INDEX_KEY]) {
           this._register(watchLedger(retainedScope, key)(() => { invalidate({ kind: key === OPERATION_USAGE_KEY ? 'operation' : 'retained' }); }));
         }
         this.watching = true;

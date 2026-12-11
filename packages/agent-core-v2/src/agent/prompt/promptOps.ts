@@ -6,6 +6,7 @@ import { Event2 } from '#/app/event/event2';
 import { defineState } from '#/state/state';
 import { ContextUndo } from '#/agent/contextMemory/contextEvents';
 import type { ContextMessage } from '#/agent/contextMemory/types';
+import { PromptOutcomeCommitted } from './promptReplay';
 
 const promptAcceptedSchema = z.object({ promptId: z.string().min(1) });
 
@@ -103,6 +104,9 @@ export const promptRetryReceiptKey = defineState('promptRetryReceipt', (): Map<s
   .on(PromptRetryCommitted, (state, event) => {
     if (state.has(event.promptId)) return state;
     state.set(event.promptId, { fingerprint: event.fingerprint, receipt: castDraft(event.receipt) });
+  })
+  .on(PromptOutcomeCommitted, (state, event) => {
+    state.delete(event.terminal.promptId);
   })
   .on(ContextUndo, (state, { replacementPrompt: prompt }) => {
     if (prompt?.retryFingerprint === undefined || state.has(prompt.promptId)) return;

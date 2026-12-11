@@ -151,7 +151,9 @@ export function captureProfileModelMenu<T extends Pick<AgentProfile,
   const identities = resolve(aliases);
   const allowed = profile.allowedModels === undefined ? undefined : resolve(profile.allowedModels);
   const denied = new Set(resolve(profile.denyModels ?? []));
-  const source = `profile:${profile.name}.restrict_models_to_menu`;
+  const source = profile.restrictModelsToMenu === true
+    ? `profile:${profile.name}.restrict_models_to_menu`
+    : `profile:${profile.name}.model_menu`;
   const diagnostics = [...(profile.modelMenuDiagnostics ?? [])];
   if (profile.restrictModelsToMenu === true) {
     if (allowed !== undefined && allowed.length === identities.length && allowed.every((id) => identities.includes(id))) {

@@ -310,7 +310,10 @@ export class ReadMediaFileTool implements AgentTool<ReadMediaFileInput> {
     const compressed = await compressVideoForModel(data, mimeType, { signal });
     if (compressed.changed && !validateMediaBytesIntegrity(compressed.data, compressed.mimeType).valid) {
       return {
-        part: inlineVideoPart(data, mimeType),
+        part: inlineVideoPart(data, mimeType, {
+          size: data.length,
+          durationSeconds: compressed.durationSeconds,
+        }),
         avDelivery: {
           kind: 'untouched',
           byteLength: data.length,
@@ -319,7 +322,10 @@ export class ReadMediaFileTool implements AgentTool<ReadMediaFileInput> {
       };
     }
     return {
-      part: inlineVideoPart(compressed.data, compressed.mimeType),
+      part: inlineVideoPart(compressed.data, compressed.mimeType, {
+        size: compressed.finalByteLength,
+        durationSeconds: compressed.durationSeconds,
+      }),
       avDelivery: {
         kind: compressed.changed ? 'compressed' : 'untouched',
         byteLength: compressed.finalByteLength,
@@ -670,7 +676,7 @@ export class ReadMediaFileTool implements AgentTool<ReadMediaFileInput> {
                 compressed.changed && validateMediaBytesIntegrity(compressed.data, compressed.mimeType).valid;
               const finalAudioBytes = useCompressed ? compressed.data : mediaData;
               const finalAudioMime = useCompressed ? compressed.mimeType : fileType.mimeType;
-              mediaPart = await this.buildAudioPart(finalAudioBytes, finalAudioMime, signal);
+              mediaPart = await this.buildAudioPart(finalAudioBytes, finalAudioMime, signal, compressed.durationSeconds);
               avDelivery = {
                 kind: useCompressed ? 'compressed' : 'untouched',
                 byteLength: finalAudioBytes.length,
@@ -807,13 +813,20 @@ export class ReadMediaFileTool implements AgentTool<ReadMediaFileInput> {
     bytes: Uint8Array,
     mimeType: string,
     signal: AbortSignal | undefined,
+    durationSeconds?: number,
   ): Promise<ContentPart> {
     if (this.blobService?.offloadBytes !== undefined && bytes.byteLength >= 3072) {
       const url = await this.blobService.offloadBytes(mimeType, bytes, { signal });
-      return { type: 'audio_url', audioUrl: { url } };
+      return {
+        type: 'audio_url',
+        audioUrl: { url, size: bytes.byteLength, durationSeconds },
+      };
     }
     const base64 = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
-    return { type: 'audio_url', audioUrl: { url: `data:${mimeType};base64,${base64}` } };
+    return {
+      type: 'audio_url',
+      audioUrl: { url: `data:${mimeType};base64,${base64}`, size: bytes.byteLength, durationSeconds },
+    };
   }
 
   private async maybeDehydratePart(part: ContentPart, signal: AbortSignal | undefined): Promise<ContentPart> {

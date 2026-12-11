@@ -48,6 +48,7 @@ export interface CompressAvResult {
   readonly changed: boolean;
   readonly originalByteLength: number;
   readonly finalByteLength: number;
+  readonly durationSeconds?: number;
 }
 
 let configuredAvRunner: AvCompressRunner | undefined;
@@ -123,8 +124,8 @@ export async function findWinGetFfmpegBinary(localAppData: string): Promise<stri
   }
   const matchingPackages = packageEntries
     .filter((entry) => /ffmpeg/iu.test(entry))
-    .sort()
-    .reverse();
+    .toSorted()
+    .toReversed();
 
   for (const pkg of matchingPackages) {
     const pkgDir = join(packagesDir, pkg);
@@ -136,7 +137,7 @@ export async function findWinGetFfmpegBinary(localAppData: string): Promise<stri
     } catch {
       continue;
     }
-    for (const sub of subEntries.sort().reverse()) {
+    for (const sub of subEntries.toSorted().toReversed()) {
       const candidate = join(pkgDir, sub, 'bin', 'ffmpeg.exe');
       if (await fileExists(candidate)) return candidate;
     }
@@ -228,13 +229,14 @@ async function runFfmpegCommand(
   }
 }
 
-function passthroughResult(bytes: Uint8Array, mimeType: string): CompressAvResult {
+function passthroughResult(bytes: Uint8Array, mimeType: string, durationSeconds?: number): CompressAvResult {
   return {
     data: bytes,
     mimeType,
     changed: false,
     originalByteLength: bytes.length,
     finalByteLength: bytes.length,
+    durationSeconds,
   };
 }
 
@@ -403,18 +405,30 @@ export async function compressVideoForModel(
   const pass1Path = join(workDir, 'out-pass1.mp4');
   const pass2Path = join(workDir, 'out-pass2.mp4');
 
+  let durationSec: number | undefined;
   try {
     await writeFile(inputPath, bytes);
     options.signal?.throwIfAborted();
 
-    const sourceFps = await probeVideoFps(
-      inputPath,
-      binState,
-      options.ffprobePath,
-      runner,
-      options.signal,
-      allowWinGetFallback,
-    );
+    const [sourceFps, probedDuration] = await Promise.all([
+      probeVideoFps(
+        inputPath,
+        binState,
+        options.ffprobePath,
+        runner,
+        options.signal,
+        allowWinGetFallback,
+      ),
+      probeMediaDurationSeconds(
+        inputPath,
+        binState,
+        options.ffprobePath,
+        runner,
+        options.signal,
+        allowWinGetFallback,
+      ).catch(() => undefined),
+    ]);
+    durationSec = probedDuration;
     const pass1Fps =
       sourceFps === undefined ? VIDEO_PASS1_MAX_FPS : Math.max(MIN_VIDEO_FPS, Math.min(sourceFps, VIDEO_PASS1_MAX_FPS));
     const pass2Fps =
@@ -466,20 +480,13 @@ export async function compressVideoForModel(
             changed: true,
             originalByteLength: bytes.length,
             finalByteLength: pass1Bytes.length,
+            durationSeconds: durationSec,
           };
         }
-        return passthroughResult(bytes, mimeType);
+        return passthroughResult(bytes, mimeType, durationSec);
       }
     }
 
-    const durationSec = await probeMediaDurationSeconds(
-      inputPath,
-      binState,
-      options.ffprobePath,
-      runner,
-      options.signal,
-      allowWinGetFallback,
-    );
     const fsCap = Math.max(MIN_FS_CAP_BYTES, byteBudget - VIDEO_PASS2_FS_HEADROOM);
     const pass2VideoArgs: string[] = [
       '-nostdin',
@@ -565,12 +572,13 @@ export async function compressVideoForModel(
         changed: true,
         originalByteLength: bytes.length,
         finalByteLength: best.length,
+        durationSeconds: durationSec,
       };
     }
-    return passthroughResult(bytes, mimeType);
+    return passthroughResult(bytes, mimeType, durationSec);
   } catch (error) {
     if (options.signal?.aborted === true || isAbortError(error)) throw createAbortError();
-    return passthroughResult(bytes, mimeType);
+    return passthroughResult(bytes, mimeType, durationSec);
   } finally {
     await rm(workDir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -605,10 +613,19 @@ export async function compressAudioForModel(
   const mp3Pass2Path = join(workDir, 'out-pass2.mp3');
   const aacPass1Path = join(workDir, 'out-pass1.m4a');
 
+  let durationSec: number | undefined;
   try {
     await writeFile(inputPath, bytes);
     options.signal?.throwIfAborted();
 
+    durationSec = await probeMediaDurationSeconds(
+      inputPath,
+      binState,
+      options.ffprobePath,
+      runner,
+      options.signal,
+      allowWinGetFallback,
+    ).catch(() => undefined);
     let best: { readonly data: Uint8Array; readonly mimeType: string } | undefined;
     let codec: 'libmp3lame' | 'aac' = 'libmp3lame';
 
@@ -678,19 +695,12 @@ export async function compressAudioForModel(
           changed: true,
           originalByteLength: bytes.length,
           finalByteLength: best.data.length,
+          durationSeconds: durationSec,
         };
       }
-      return passthroughResult(bytes, mimeType);
+      return passthroughResult(bytes, mimeType, durationSec);
     }
 
-    const durationSec = await probeMediaDurationSeconds(
-      inputPath,
-      binState,
-      options.ffprobePath,
-      runner,
-      options.signal,
-      allowWinGetFallback,
-    );
     const fsCap = Math.max(MIN_FS_CAP_BYTES, byteBudget - AUDIO_PASS2_FS_HEADROOM);
     const pass2OutPath = codec === 'libmp3lame' ? mp3Pass2Path : join(workDir, 'out-pass2.m4a');
     const pass2Mime = codec === 'libmp3lame' ? 'audio/mpeg' : 'audio/mp4';
@@ -742,12 +752,13 @@ export async function compressAudioForModel(
         changed: true,
         originalByteLength: bytes.length,
         finalByteLength: best.data.length,
+        durationSeconds: durationSec,
       };
     }
-    return passthroughResult(bytes, mimeType);
+    return passthroughResult(bytes, mimeType, durationSec);
   } catch (error) {
     if (options.signal?.aborted === true || isAbortError(error)) throw createAbortError();
-    return passthroughResult(bytes, mimeType);
+    return passthroughResult(bytes, mimeType, durationSec);
   } finally {
     await rm(workDir, { recursive: true, force: true }).catch(() => undefined);
   }

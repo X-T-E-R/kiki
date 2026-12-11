@@ -18,6 +18,7 @@ import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStor
 import { IAppendLogStore } from '#/persistence/interface/appendLogStore';
 import { IFileSystemStorageService, StorageError, type IStorageLock, type StorageFileStat } from '#/persistence/interface/storage';
 import { AGENT_WIRE_RECORD_KEY, type WireRecord } from '#/wire/record';
+import { Error2, ErrorCodes } from '#/errors';
 
 import {
   IRetainedUsageService,
@@ -28,7 +29,12 @@ import {
   RETAINED_USAGE_KEY,
   EPHEMERAL_USAGE_KEY,
   OPERATION_USAGE_KEY,
+  IMPORTED_USAGE_DIR,
+  IMPORTED_USAGE_INDEX_KEY,
+  IMPORTED_USAGE_TARGET_PREFIX,
   operationUsageSource,
+  type ImportedUsageLedgerWrite,
+  type ImportedUsageSourceSummary,
   type OperationUsageSession,
   type OperationUsageRecord,
   type EphemeralUsageTotal,
@@ -88,6 +94,8 @@ const ephemeralUsageSchema = z.object({
   model: z.string(),
   usage: tokenUsageSchema,
   usageKnown: z.boolean().optional(),
+  provider: z.string().optional(),
+  modelAlias: z.string().optional(),
 });
 
 const ephemeralUsageStartSchema = z.object({
@@ -155,6 +163,92 @@ const retainedUsageLedgerCommitSchema = z.object({
 const retainedUsageLedgerKindSchema = z.object({
   kind: z.string(),
 });
+
+const importedUsageIndexEntrySchema = z.object({
+  sourceId: z.string().min(1),
+  label: z.string(),
+  hostId: z.string().optional(),
+  exportedAt: z.number().finite().nonnegative(),
+  importedAt: z.number().finite().nonnegative(),
+  sessionCount: z.number().int().nonnegative(),
+  recordCount: z.number().int().nonnegative(),
+  totalTokens: z.number().int().nonnegative(),
+  earliestAt: z.number().finite().nonnegative().nullable(),
+  latestAt: z.number().finite().nonnegative().nullable(),
+  ledgerBytes: z.number().int().nonnegative(),
+});
+
+const importedUsageIndexSchema = z.object({
+  version: z.literal(1),
+  sources: z.record(z.string(), importedUsageIndexEntrySchema),
+});
+
+type ImportedUsageIndexEntry = z.infer<typeof importedUsageIndexEntrySchema>;
+
+interface ImportedLedgerStats {
+  sessionCount: number;
+  recordCount: number;
+  totalTokens: number;
+  earliestAt: number | null;
+  latestAt: number | null;
+}
+
+function invalidImportedLedger(reason: string): Error2 {
+  return new Error2(ErrorCodes.REQUEST_INVALID, `Invalid imported usage ledger: ${reason}`);
+}
+
+function validateImportedLedger(lines: readonly unknown[]): ImportedLedgerStats {
+  let sessionCount = 0;
+  let recordCount = 0;
+  let totalTokens = 0;
+  let earliestAt: number | null = null;
+  let latestAt: number | null = null;
+  let current: { start: RetainedUsageLedgerStart; meta: boolean; observed: number; valid: boolean } | undefined;
+  const inspectTime = (time: number): void => {
+    earliestAt = earliestAt === null ? time : Math.min(earliestAt, time);
+    latestAt = latestAt === null ? time : Math.max(latestAt, time);
+  };
+  for (const [index, raw] of lines.entries()) {
+    if (raw !== null && typeof raw === 'object' && !Array.isArray(raw) && (raw as { kind?: unknown }).kind === 'session') {
+      if (current !== undefined) throw invalidImportedLedger(`unclosed transaction before line ${index + 1}`);
+      const start = retainedUsageLedgerStartSchema.safeParse(raw);
+      if (!start.success) throw invalidImportedLedger(`invalid session header at line ${index + 1}`);
+      current = { start: start.data, meta: false, observed: 0, valid: true };
+      continue;
+    }
+    if (current === undefined) throw invalidImportedLedger(`orphaned ledger entry at line ${index + 1}`);
+    const transaction = current;
+    if (raw !== null && typeof raw === 'object' && !Array.isArray(raw) && (raw as { kind?: unknown }).kind === 'meta') {
+      if (transaction.meta) throw invalidImportedLedger(`duplicate session meta at line ${index + 1}`);
+      const meta = retainedUsageLedgerMetaSchema.safeParse(raw);
+      if (!meta.success) throw invalidImportedLedger(`invalid session meta at line ${index + 1}`);
+      transaction.meta = true;
+      continue;
+    }
+    if (raw !== null && typeof raw === 'object' && !Array.isArray(raw) && (raw as { kind?: unknown }).kind === 'record') {
+      const parsed = retainedUsageLedgerRecordSchema.safeParse(raw);
+      if (!parsed.success) throw invalidImportedLedger(`invalid usage record at line ${index + 1}`);
+      transaction.observed++;
+      recordCount++;
+      const record = parsed.data.record;
+      totalTokens += record.usage.inputOther + record.usage.output + record.usage.inputCacheRead + record.usage.inputCacheCreation;
+      inspectTime(record.time);
+      continue;
+    }
+    if (raw !== null && typeof raw === 'object' && !Array.isArray(raw) && (raw as { kind?: unknown }).kind === 'commit') {
+      if (!retainedUsageLedgerCommitSchema.safeParse(raw).success) throw invalidImportedLedger(`invalid commit at line ${index + 1}`);
+      if (!transaction.valid || !transaction.meta) throw invalidImportedLedger(`transaction missing session meta at line ${index + 1}`);
+      if (transaction.observed !== transaction.start.recordCount) throw invalidImportedLedger(`record count mismatch at line ${index + 1}`);
+      sessionCount++;
+      current = undefined;
+      continue;
+    }
+    throw invalidImportedLedger(`unrecognized ledger entry at line ${index + 1}`);
+  }
+  if (current !== undefined) throw invalidImportedLedger('unclosed trailing transaction');
+  if (lines.length === 0) throw invalidImportedLedger('ledger is empty');
+  return { sessionCount, recordCount, totalTokens, earliestAt, latestAt };
+}
 
 type RetainedUsageLedgerStart = z.infer<typeof retainedUsageLedgerStartSchema>;
 type RetainedUsageLedgerMeta = z.infer<typeof retainedUsageLedgerMetaSchema>;
@@ -408,30 +502,58 @@ export class RetainedUsageService implements IRetainedUsageService {
       const readBytes = state?.generation === generation ? Math.min(size ?? 0, progress?.offset ?? 0) : 0;
       return { source, size: size ?? 0, readBytes, complete: state?.generation === generation && readBytes === size && state.current === undefined && !state.damaged };
     }));
+    const index = await this.readImportedUsageIndex();
+    for (const entry of Object.values(index.sources)) {
+      signal?.throwIfAborted();
+      const key = `${entry.sourceId}.jsonl`;
+      const source = `retained-ledger:imported-usage/${key}`;
+      const [size, generation, progress] = await Promise.all([
+        this.storage.size(this.importedUsageScope, key), this.appendLog.generation(this.importedUsageScope, key), this.model.progress(source, signal),
+      ]);
+      const state = progress?.parser as RetainedImportState | undefined;
+      const readBytes = state?.generation === generation ? Math.min(size ?? 0, progress?.offset ?? 0) : 0;
+      sources.push({ source, size: size ?? 0, readBytes, complete: state?.generation === generation && readBytes === size && state.current === undefined && !state.damaged });
+    }
     return sources.filter((row) => row.size > 0);
   }
 
   prepareReadModel(query: RetainedUsageListQuery, includeEphemeral = true): Promise<{ complete: boolean; scannedRecords: number; incompleteReason?: RetainedUsageIncompleteReason }> {
     const next = this.importing.then(async () => {
       await this.privateSessions(query.signal);
+      await this.reconcileImportedSources();
       const deleted = await this.importLedger(RETAINED_USAGE_KEY, false, query);
       if (!deleted.complete) return deleted;
       const ephemeral = includeEphemeral ? await this.importLedger(EPHEMERAL_USAGE_KEY, true, { ...query, recordLimit: query.recordLimit - deleted.scannedRecords }) : { complete: true, scannedRecords: 0 };
       if (!ephemeral.complete) return { ...ephemeral, scannedRecords: deleted.scannedRecords + ephemeral.scannedRecords };
       const operations = await this.importOperations({ ...query, recordLimit: query.recordLimit - deleted.scannedRecords - ephemeral.scannedRecords });
-      return { ...operations, scannedRecords: deleted.scannedRecords + ephemeral.scannedRecords + operations.scannedRecords };
+      if (!operations.complete) return { ...operations, scannedRecords: deleted.scannedRecords + ephemeral.scannedRecords + operations.scannedRecords };
+      let scannedRecords = deleted.scannedRecords + ephemeral.scannedRecords + operations.scannedRecords;
+      const index = await this.readImportedUsageIndex();
+      for (const entry of Object.values(index.sources)) {
+        query.signal?.throwIfAborted();
+        const imported = await this.importLedger(`${entry.sourceId}.jsonl`, false, { ...query, recordLimit: query.recordLimit - scannedRecords }, {
+          scope: this.importedUsageScope,
+          ledgerSource: `retained-ledger:imported-usage/${entry.sourceId}.jsonl`,
+          targetPrefix: `${IMPORTED_USAGE_TARGET_PREFIX}:${entry.sourceId}`,
+        });
+        scannedRecords += imported.scannedRecords;
+        if (!imported.complete) return { ...imported, scannedRecords };
+      }
+      return { complete: true, scannedRecords };
     });
     this.importing = next.then(() => undefined, () => undefined);
     return next;
   }
 
-  private async importLedger(key: string, ephemeral: boolean, query: RetainedUsageListQuery): Promise<{ complete: boolean; scannedRecords: number; incompleteReason?: RetainedUsageIncompleteReason }> {
+  private async importLedger(key: string, ephemeral: boolean, query: RetainedUsageListQuery, options?: { scope?: string; ledgerSource?: string; targetPrefix?: string }): Promise<{ complete: boolean; scannedRecords: number; incompleteReason?: RetainedUsageIncompleteReason }> {
     query.signal?.throwIfAborted();
-    await this.appendLog.flush(this.storeScope, key);
-    const source = `retained-ledger:${key}`;
+    const scope = options?.scope ?? this.storeScope;
+    await this.appendLog.flush(scope, key);
+    const source = options?.ledgerSource ?? `retained-ledger:${key}`;
+    const targetPrefix = options?.targetPrefix;
     const [storedSize, storedMtime, generation, progress] = await Promise.all([
-      this.storage.size(this.storeScope, key), this.storage.mtime(this.storeScope, key),
-      this.appendLog.generation(this.storeScope, key), this.model.progress(source, query.signal),
+      this.storage.size(scope, key), this.storage.mtime(scope, key),
+      this.appendLog.generation(scope, key), this.model.progress(source, query.signal),
     ]);
     const size = storedSize ?? 0;
     const mtimeMs = storedMtime ?? 0;
@@ -457,14 +579,14 @@ export class RetainedUsageService implements IRetainedUsageService {
     }
     let reason = remaining();
     if (reason !== undefined) return { complete: false, scannedRecords, incompleteReason: reason };
-    for await (const raw of this.appendLog.read<unknown>(this.storeScope, key, { signal: query.signal, startOffset: offset, endOffset: size, chunkBytes: RETAINED_READ_CHUNK_BYTES, onPosition: (position) => { offset = position; }, onTruncate: () => { state!.damaged = true; } })) {
+    for await (const raw of this.appendLog.read<unknown>(scope, key, { signal: query.signal, startOffset: offset, endOffset: size, chunkBytes: RETAINED_READ_CHUNK_BYTES, onPosition: (position) => { offset = position; }, onTruncate: () => { state!.damaged = true; } })) {
       query.signal?.throwIfAborted();
       const kind = raw !== null && typeof raw === 'object' ? (raw as { kind?: unknown }).kind : undefined;
       const start = ephemeral ? ephemeralUsageStartSchema.safeParse(raw) : retainedUsageLedgerStartSchema.safeParse(raw);
       if (start.success || kind === 'record' || kind === undefined) scannedRecords++;
       if (start.success) {
         if (state.current !== undefined) {
-          const nextSource = ephemeral ? `retained:ephemeral:${(start.data as z.infer<typeof ephemeralUsageStartSchema>).sourceId}` : `retained:deleted:${(start.data as RetainedUsageLedgerStart).workspaceId}\0${(start.data as RetainedUsageLedgerStart).id}`;
+          const nextSource = ephemeral ? `retained:ephemeral:${(start.data as z.infer<typeof ephemeralUsageStartSchema>).sourceId}` : targetPrefix !== undefined ? `${targetPrefix}:${(start.data as RetainedUsageLedgerStart).workspaceId}\0${(start.data as RetainedUsageLedgerStart).id}` : `retained:deleted:${(start.data as RetainedUsageLedgerStart).workspaceId}\0${(start.data as RetainedUsageLedgerStart).id}`;
           if (state.current.source !== nextSource) state.damaged = true;
         }
         records = []; reset = true;
@@ -473,7 +595,7 @@ export class RetainedUsageService implements IRetainedUsageService {
           state.current = { source: `retained:ephemeral:${header.sourceId}`, transactionId: header.sourceId, count: header.recordCount, observed: 0, valid: true };
         } else {
           const header = start.data as RetainedUsageLedgerStart;
-          state.current = { source: `retained:deleted:${header.workspaceId}\0${header.id}`, count: header.recordCount, observed: 0, valid: true, header };
+          state.current = { source: targetPrefix !== undefined ? `${targetPrefix}:${header.workspaceId}\0${header.id}` : `retained:deleted:${header.workspaceId}\0${header.id}`, count: header.recordCount, observed: 0, valid: true, header };
         }
       } else if (!ephemeral && kind === 'meta' && state.current !== undefined) {
         const meta = retainedUsageLedgerMetaSchema.safeParse(raw);
@@ -515,10 +637,142 @@ export class RetainedUsageService implements IRetainedUsageService {
     }
     if (expected?.offset !== offset || records.length > 0 || reset
       || state.damaged !== (expected?.parser as RetainedImportState | undefined)?.damaged) await save();
-    const stable = await this.appendLog.generation(this.storeScope, key) === generation;
+    const stable = await this.appendLog.generation(scope, key) === generation;
     const complete = stable && offset === size && state.current === undefined && !state.damaged;
     if (complete) await this.model.settleRetained(source, generation);
     return { complete, scannedRecords };
+  }
+
+  private get importedUsageScope(): string {
+    return `${this.storeScope}/${IMPORTED_USAGE_DIR}`;
+  }
+
+  private readonly importedUsageListeners = new Set<() => void>();
+
+  onDidChangeImportedUsage(listener: () => void): { dispose(): void } {
+    this.importedUsageListeners.add(listener);
+    return { dispose: () => { this.importedUsageListeners.delete(listener); } };
+  }
+
+  private fireImportedUsageChange(): void {
+    for (const listener of Array.from(this.importedUsageListeners)) {
+      try { listener(); } catch (error) { this.log.warn('imported usage listener failed', { error: error instanceof Error ? error.message : String(error) }); }
+    }
+  }
+
+  private async readImportedUsageIndex(): Promise<{ sources: Record<string, ImportedUsageIndexEntry> }> {
+    const raw = await this.documents.get(this.storeScope, IMPORTED_USAGE_INDEX_KEY);
+    if (raw === undefined) return { sources: {} };
+    const parsed = importedUsageIndexSchema.safeParse(raw);
+    if (!parsed.success) {
+      this.log.warn('imported usage index is corrupt; ignoring', {});
+      return { sources: {} };
+    }
+    return parsed.data;
+  }
+
+  private async writeImportedUsageIndex(sources: Record<string, ImportedUsageIndexEntry>): Promise<void> {
+    if (Object.keys(sources).length === 0) await this.documents.delete(this.storeScope, IMPORTED_USAGE_INDEX_KEY);
+    else await this.documents.set(this.storeScope, IMPORTED_USAGE_INDEX_KEY, { version: 1, sources });
+  }
+
+  private async reconcileImportedSources(): Promise<void> {
+    const index = await this.readImportedUsageIndex();
+    let changed = false;
+    const sources = { ...index.sources };
+    for (const entry of Object.values(index.sources)) {
+      const key = `${entry.sourceId}.jsonl`;
+      const size = await this.storage.size(this.importedUsageScope, key);
+      if (size !== undefined) continue;
+      await this.model.abandon(`retained-ledger:imported-usage/${key}`);
+      await this.model.settleRetained(`retained-ledger:imported-usage/${key}`, randomUUID());
+      delete sources[entry.sourceId];
+      changed = true;
+    }
+    if (!changed) return;
+    await this.writeImportedUsageIndex(sources);
+    this.fireImportedUsageChange();
+    this.events.publish(new UsageSettled({ payload: {} }));
+  }
+
+  async listImportedUsageSources(signal?: AbortSignal): Promise<readonly ImportedUsageSourceSummary[]> {
+    signal?.throwIfAborted();
+    const index = await this.readImportedUsageIndex();
+    const rows: ImportedUsageSourceSummary[] = [];
+    for (const entry of Object.values(index.sources).toSorted((a, b) => a.sourceId.localeCompare(b.sourceId))) {
+      signal?.throwIfAborted();
+      const size = await this.storage.size(this.importedUsageScope, `${entry.sourceId}.jsonl`);
+      if (size === undefined) continue;
+      rows.push({
+        sourceId: entry.sourceId,
+        label: entry.label,
+        hostId: entry.hostId,
+        exportedAt: entry.exportedAt,
+        importedAt: entry.importedAt,
+        sessionCount: entry.sessionCount,
+        recordCount: entry.recordCount,
+        totalTokens: entry.totalTokens,
+        earliestAt: entry.earliestAt,
+        latestAt: entry.latestAt,
+        ledgerBytes: size,
+      });
+    }
+    return rows;
+  }
+
+  async putImportedUsageLedger(write: ImportedUsageLedgerWrite, signal?: AbortSignal): Promise<ImportedUsageSourceSummary> {
+    signal?.throwIfAborted();
+    if (!/^[a-z0-9][a-z0-9._-]{0,62}$/.test(write.sourceId) || write.sourceId === 'peers') {
+      throw new Error2(ErrorCodes.REQUEST_INVALID, `Invalid imported usage source id: ${write.sourceId}`);
+    }
+    if (write.label.trim().length === 0 || write.label.length > 80) {
+      throw new Error2(ErrorCodes.REQUEST_INVALID, 'Invalid imported usage label');
+    }
+    const stats = validateImportedLedger(write.lines);
+    const key = `${write.sourceId}.jsonl`;
+    const importedAt = Date.now();
+    await this.appendLog.rewrite(this.importedUsageScope, key, write.lines);
+    const size = await this.storage.size(this.importedUsageScope, key) ?? 0;
+    const index = await this.readImportedUsageIndex();
+    const entry: ImportedUsageIndexEntry = {
+      sourceId: write.sourceId,
+      label: write.label,
+      hostId: write.hostId,
+      exportedAt: write.exportedAt,
+      importedAt,
+      sessionCount: stats.sessionCount,
+      recordCount: stats.recordCount,
+      totalTokens: stats.totalTokens,
+      earliestAt: stats.earliestAt,
+      latestAt: stats.latestAt,
+      ledgerBytes: size,
+    };
+    await this.writeImportedUsageIndex({ ...index.sources, [write.sourceId]: entry });
+    this.fireImportedUsageChange();
+    this.events.publish(new UsageSettled({ payload: {} }));
+    return { ...entry };
+  }
+
+  async removeImportedUsageLedger(sourceId: string, signal?: AbortSignal): Promise<boolean> {
+    signal?.throwIfAborted();
+    const key = `${sourceId}.jsonl`;
+    const ledgerSource = `retained-ledger:imported-usage/${key}`;
+    const index = await this.readImportedUsageIndex();
+    const hadEntry = sourceId in index.sources;
+    const hadFile = await this.storage.size(this.importedUsageScope, key) !== undefined;
+    if (!hadEntry && !hadFile) return false;
+    await this.model.abandon(ledgerSource);
+    await this.model.settleRetained(ledgerSource, randomUUID());
+    if (hadEntry) {
+      const sources = { ...index.sources };
+      delete sources[sourceId];
+      await this.writeImportedUsageIndex(sources);
+    }
+    await this.storage.delete(this.importedUsageScope, key);
+    await this.storage.delete(this.importedUsageScope, `${key}.generation`);
+    this.fireImportedUsageChange();
+    this.events.publish(new UsageSettled({ payload: {} }));
+    return true;
   }
 
   async retainEphemeralUsage(sessionScope: string, workspaceId: string): Promise<void> {
@@ -531,9 +785,9 @@ export class RetainedUsageService implements IRetainedUsageService {
     this.appendLog.append(this.storeScope, EPHEMERAL_USAGE_KEY, {
       kind: 'source', sourceId, recordCount: records.length,
     });
-    for (const { time, model, usage, usageKnown } of records) {
+    for (const { time, model, usage, usageKnown, provider, modelAlias } of records) {
       this.appendLog.append(this.storeScope, EPHEMERAL_USAGE_KEY, {
-        kind: 'record', record: { workspaceId, time, model, usage, usageKnown },
+        kind: 'record', record: { workspaceId, time, model, usage, usageKnown, provider, modelAlias },
       });
     }
     this.appendLog.append(this.storeScope, EPHEMERAL_USAGE_KEY, {
@@ -555,7 +809,7 @@ export class RetainedUsageService implements IRetainedUsageService {
       let offset: number | undefined = 0;
       do {
         const page = await this.model.read(row.source, undefined, offset, 1000, query.signal);
-        for (const fact of page.records) items.push({ workspaceId: row.session.workspaceId, time: fact.time, model: fact.model, usage: fact.usage, usageKnown: fact.usageKnown });
+        for (const fact of page.records) items.push({ workspaceId: row.session.workspaceId, time: fact.time, model: fact.model, usage: fact.usage, usageKnown: fact.usageKnown, provider: fact.provider, modelAlias: fact.modelAlias });
         offset = page.nextOffset;
       } while (offset !== undefined);
     }
@@ -689,7 +943,7 @@ export class RetainedUsageService implements IRetainedUsageService {
     const progress = await this.prepareReadModel(query, false);
     const items: RetainedDeletedSessionUsage[] = [];
     for (const row of await this.model.retained(query.workspaceIds, query.signal)) {
-      if (row.session.ephemeral) continue;
+      if (row.session.ephemeral || row.source.startsWith(`${IMPORTED_USAGE_TARGET_PREFIX}:`)) continue;
       const records: RetainedUsageRecord[] = [];
       let offset: number | undefined = 0;
       do {

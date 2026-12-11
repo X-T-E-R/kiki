@@ -31,6 +31,15 @@ interface VerifiedFileAttachment {
 }
 
 const verifiedFileNotes = new WeakMap<object, VerifiedFileAttachment>();
+const mediaPartSizes = new WeakMap<object, number>();
+
+function sizeOfMediaPart(part: object): number | undefined {
+  return mediaPartSizes.get(part);
+}
+
+function stampMediaSize(part: object, size: number): void {
+  mediaPartSizes.set(part, size);
+}
 
 /**
  * The prompt-media file view of one session: a `file_id` resolves to the
@@ -186,14 +195,19 @@ export async function resolvePromptSessionMediaRefs(
       if (part.type === 'image' && await validateImageDataUrl(`data:${file.mediaType};base64,${data}`) === null) {
         throw new Error2('validation.failed', 'The original image attachment is invalid. Reattach the original image and retry.');
       }
-      resolved.push({ ...part, name: part.name ?? file.name, source: { kind: 'base64', media_type: file.mediaType, data } });
+      const rewritten = { ...part, name: part.name ?? file.name, source: { kind: 'base64', media_type: file.mediaType, data } } as WireContent[number];
+      stampMediaSize(rewritten, size);
+      resolved.push(rewritten);
       changed = true;
       continue;
     }
     if (part.name === undefined) {
-      resolved.push({ ...part, name: file.name });
+      const rewritten = { ...part, name: file.name } as WireContent[number];
+      stampMediaSize(rewritten, file.size);
+      resolved.push(rewritten);
       changed = true;
     } else {
+      stampMediaSize(part, file.size);
       resolved.push(part);
     }
   }
@@ -227,15 +241,15 @@ export function contentToCoreParts(content: WireContent): ContentPart[] {
             },
       );
     }
-    else if (part.type === 'image' && part.source.kind === 'url') parts.push({ type: 'image_url', imageUrl: { url: part.source.url, id: part.source.id, name: part.name } });
-    else if (part.type === 'image' && part.source.kind === 'base64') parts.push({ type: 'image_url', imageUrl: { url: `data:${part.source.media_type};base64,${part.source.data}`, name: part.name } });
-    else if (part.type === 'image' && part.source.kind === 'session_media') parts.push({ type: 'image_url', imageUrl: { url: buildDaemonFileUrl(part.source.file_id), id: part.source.file_id, name: part.name } });
-    else if (part.type === 'video' && part.source.kind === 'url') parts.push({ type: 'video_url', videoUrl: { url: part.source.url, id: part.source.id, name: part.name } });
-    else if (part.type === 'video' && part.source.kind === 'base64') parts.push({ type: 'video_url', videoUrl: { url: `data:${part.source.media_type};base64,${part.source.data}`, name: part.name } });
-    else if (part.type === 'video' && part.source.kind === 'session_media') parts.push({ type: 'video_url', videoUrl: { url: buildDaemonFileUrl(part.source.file_id), id: part.source.file_id, name: part.name } });
-    else if (part.type === 'audio' && part.source.kind === 'url') parts.push({ type: 'audio_url', audioUrl: { url: part.source.url, id: part.source.id, name: part.name } });
-    else if (part.type === 'audio' && part.source.kind === 'base64') parts.push({ type: 'audio_url', audioUrl: { url: `data:${part.source.media_type};base64,${part.source.data}`, name: part.name } });
-    else if (part.type === 'audio' && (part.source.kind === 'session_media' || part.source.kind === 'file')) parts.push({ type: 'audio_url', audioUrl: { url: buildDaemonFileUrl(part.source.file_id), id: part.source.file_id, name: part.name } });
+    else if (part.type === 'image' && part.source.kind === 'url') parts.push({ type: 'image_url', imageUrl: { url: part.source.url, id: part.source.id, name: part.name, size: sizeOfMediaPart(part) } });
+    else if (part.type === 'image' && part.source.kind === 'base64') parts.push({ type: 'image_url', imageUrl: { url: `data:${part.source.media_type};base64,${part.source.data}`, name: part.name, size: sizeOfMediaPart(part) } });
+    else if (part.type === 'image' && part.source.kind === 'session_media') parts.push({ type: 'image_url', imageUrl: { url: buildDaemonFileUrl(part.source.file_id), id: part.source.file_id, name: part.name, size: sizeOfMediaPart(part) } });
+    else if (part.type === 'video' && part.source.kind === 'url') parts.push({ type: 'video_url', videoUrl: { url: part.source.url, id: part.source.id, name: part.name, size: sizeOfMediaPart(part) } });
+    else if (part.type === 'video' && part.source.kind === 'base64') parts.push({ type: 'video_url', videoUrl: { url: `data:${part.source.media_type};base64,${part.source.data}`, name: part.name, size: sizeOfMediaPart(part) } });
+    else if (part.type === 'video' && part.source.kind === 'session_media') parts.push({ type: 'video_url', videoUrl: { url: buildDaemonFileUrl(part.source.file_id), id: part.source.file_id, name: part.name, size: sizeOfMediaPart(part) } });
+    else if (part.type === 'audio' && part.source.kind === 'url') parts.push({ type: 'audio_url', audioUrl: { url: part.source.url, id: part.source.id, name: part.name, size: sizeOfMediaPart(part) } });
+    else if (part.type === 'audio' && part.source.kind === 'base64') parts.push({ type: 'audio_url', audioUrl: { url: `data:${part.source.media_type};base64,${part.source.data}`, name: part.name, size: sizeOfMediaPart(part) } });
+    else if (part.type === 'audio' && (part.source.kind === 'session_media' || part.source.kind === 'file')) parts.push({ type: 'audio_url', audioUrl: { url: buildDaemonFileUrl(part.source.file_id), id: part.source.file_id, name: part.name, size: sizeOfMediaPart(part) } });
   }
   return parts;
 }
@@ -526,7 +540,9 @@ export async function resolvePromptMediaFiles(
       assertMediaFile(file, part.type);
       const attachedPath = await materialize(file, await resolveAttachmentsDir());
       notes.push({ path: attachedPath, name: file.meta.name, mediaType: file.meta.media_type, size: file.meta.size, kind: part.type });
-      items.push({ ...part, name: sanitizeAttachmentName(part.name ?? file.meta.name) });
+      const item = { ...part, name: sanitizeAttachmentName(part.name ?? file.meta.name) };
+      stampMediaSize(item, file.meta.size);
+      items.push(item);
       return { notes, items, changed: true };
     }
 
@@ -549,11 +565,13 @@ export async function resolvePromptMediaFiles(
       const size = wav ? (await stat(wavPath)).size : file.meta.size;
       const audioFormat = wavFormat === undefined ? undefined : describeWavFormat(wavFormat);
       if (wav) notes.push({ path: attachedPath, name, mediaType, size, kind: 'audio', audioFormat });
-      items.push({
+      const item = {
         ...part,
         name: sanitizeAttachmentName(part.name ?? file.meta.name),
         source: part.source.kind === 'file' && options.sessionMedia !== undefined ? { kind: 'session_media', file_id: fileId } : part.source,
-      });
+      } as WireContent[number];
+      stampMediaSize(item, file.meta.size);
+      items.push(item);
       return { notes, items, changed: true };
     }
 
@@ -653,11 +671,13 @@ export async function resolvePromptMediaFiles(
     if (part.source.kind === 'file' && options.sessionMedia !== undefined) await retainSessionMedia(options.sessionMedia, file, undefined, false, store);
     const attachedPath = await materialize(file, await resolveAttachmentsDir());
     notes.push({ path: attachedPath, name: file.meta.name, mediaType: file.meta.media_type, size: file.meta.size, kind: part.type });
-    items.push({
+    const item = {
       type: 'video',
       source: { kind: 'url', url: buildDaemonFileUrl(file.meta.id) },
       name: part.name ?? file.meta.name,
-    });
+    } as WireContent[number];
+    stampMediaSize(item, file.meta.size);
+    items.push(item);
     return { notes, items, changed: true };
   };
 

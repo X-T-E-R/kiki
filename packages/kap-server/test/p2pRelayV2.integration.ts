@@ -17,11 +17,13 @@ import {
   type RelayStatus,
 } from '@kiki/protocol';
 import { buildP2pHelper } from '../scripts/build-p2p-helper.mjs';
+import { P2pCoordinator } from '../src/services/p2p/coordinator';
 import { startServer, type RunningServer } from '../src/start';
 import {
   closePinnedAgents,
   getPeerPathSnapshot,
   peerFetch,
+  setPinnedCandidateRoutes,
 } from '../src/services/connections/peerTls';
 import { loadPeerTlsIdentity, spkiFingerprint } from '../src/services/connections/tlsIdentity';
 import { startKikiRelayServer } from './fixtures/kiki-relay-server.mjs';
@@ -404,6 +406,118 @@ describe('Kiki P2P ICE DataChannel + TLS 1.3 + Relay v2 Policy & Transit', () =>
       await owner.close();
     }
   }, 90_000);
+
+  it('re-probes a recovered direct endpoint after the winning relay route TTL expires', async () => {
+    const relay = await startControlledV2Relay({ nodeId: 'recovery-1', region: 'SG' });
+    const target = await bootServer();
+    const source = await bootServer();
+    const owner = createKlient({ endpoint: serverOrigin(target.server), token: target.server.localOwnerToken });
+    const local = createKlient({ endpoint: serverOrigin(source.server), token: source.server.localOwnerToken });
+
+    try {
+      await ownerApi(target.server, '/api/remote-connections/inbound', { method: 'PUT', body: { enabled: true } });
+      await ownerApi(target.server, '/api/remote-connections/relays/nodes', {
+        method: 'POST',
+        body: { uri: relay.shareUri },
+      });
+      await vi.waitFor(async () => {
+        const st = relayStatusSchema.parse(await ownerApi<RelayStatus>(target.server, '/api/remote-connections/relays'));
+        expect(st.nodes[0]?.connected).toBe(true);
+      }, { timeout: 10_000 });
+
+      const reservation = createHttpServer();
+      reservation.listen(0, '127.0.0.1');
+      await once(reservation, 'listening');
+      const recoveredPort = (reservation.address() as { port: number }).port;
+      await new Promise<void>((resolve) => reservation.close(() => resolve()));
+
+      const issued = await owner.rest!.connections.createPairCode({ allowBridge: false });
+      const paired = await local.rest!.connections.pair({
+        endpoint: 'https://127.0.0.1:1',
+        relayEndpoints: issued.relayEndpoints,
+        code: issued.code,
+        fingerprint: issued.tlsFingerprint,
+        requestBridge: false,
+        backgroundSummary: false,
+      });
+      source.server.remoteConnections.applyRelayPolicyChange({ p2pEnabled: false });
+      const recoveredEndpoint = `https://127.0.0.1:${recoveredPort}`;
+      setPinnedCandidateRoutes(paired.endpoint, paired.pinnedFingerprint!, {
+        directEndpoints: [paired.endpoint, recoveredEndpoint],
+        relayEndpoints: paired.relayEndpoints ?? [],
+      });
+
+      const initial = await peerFetch(`${paired.endpoint}/test`, {}, paired.pinnedFingerprint);
+      await initial.body?.cancel();
+      expect(getPeerPathSnapshot(paired.endpoint, paired.pinnedFingerprint)?.carrier).toBe('relay');
+
+      const tls = await loadPeerTlsIdentity(target.home);
+      const recovered = createHttpsServer({ key: tls.key, cert: tls.cert }, (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.end('recovered-direct');
+      });
+      httpServers.push(recovered);
+      recovered.listen(recoveredPort, '127.0.0.1');
+      await once(recovered, 'listening');
+
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(Date.now() + 5 * 60_000 + 1_000);
+        const upgraded = await peerFetch(`${paired.endpoint}/test`, {}, paired.pinnedFingerprint);
+        expect(upgraded.status).toBe(200);
+        expect(await upgraded.text()).toBe('recovered-direct');
+        expect(getPeerPathSnapshot(paired.endpoint, paired.pinnedFingerprint)?.carrier).toBe('lan');
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      await local.close();
+      await owner.close();
+    }
+  }, 45_000);
+
+  it('rejects a P2P route whose verified probe is slower than the current carrier', async () => {
+    const relay = await startControlledV2Relay({ nodeId: 'slow-p2p-1', region: 'SG', stunPort: 3478 });
+    const target = await bootServer();
+    const source = await bootServer();
+    const owner = createKlient({ endpoint: serverOrigin(target.server), token: target.server.localOwnerToken });
+    const local = createKlient({ endpoint: serverOrigin(source.server), token: source.server.localOwnerToken });
+    const upgradeSpy = vi.spyOn(P2pCoordinator.prototype, 'startOutboundUpgrade');
+
+    try {
+      await ownerApi(target.server, '/api/remote-connections/inbound', { method: 'PUT', body: { enabled: true } });
+      await ownerApi(target.server, '/api/remote-connections/relays/nodes', {
+        method: 'POST',
+        body: { uri: relay.shareUri },
+      });
+      await vi.waitFor(async () => {
+        const st = relayStatusSchema.parse(await ownerApi<RelayStatus>(target.server, '/api/remote-connections/relays'));
+        expect(st.nodes[0]?.connected).toBe(true);
+      }, { timeout: 10_000 });
+
+      const issued = await owner.rest!.connections.createPairCode({ allowBridge: false });
+      const paired = await local.rest!.connections.pair({
+        endpoint: 'https://127.0.0.1:1',
+        relayEndpoints: issued.relayEndpoints,
+        code: issued.code,
+        fingerprint: issued.tlsFingerprint,
+        requestBridge: false,
+        backgroundSummary: false,
+      });
+      const tracked = source.server.remoteConnections.get(paired.id);
+      tracked.rttMs = 1;
+      source.server.remoteConnections.maybeTriggerP2pUpgrade(paired.id);
+      await vi.waitFor(() => expect(upgradeSpy).toHaveBeenCalled(), { timeout: 5_000 });
+      const call = upgradeSpy.mock.results[0]!;
+      const result = await call.value;
+      expect(result).toEqual({ promoted: false, reason: 'p2p_route_slower_than_current' });
+      expect(getPeerPathSnapshot(paired.endpoint, paired.pinnedFingerprint)?.carrier).not.toBe('p2p_ice');
+    } finally {
+      upgradeSpy.mockRestore();
+      await local.close();
+      await owner.close();
+    }
+  }, 45_000);
 
   it('enforces security invariants: TLS 1.3 only (rejects TLS 1.2), rejects unauthenticated/owner-only /p2p/signal, rejects wrong SPKI on p2p_ice, and enforces forceRelay', async () => {
     const home = await mkdtemp(join(tmpdir(), 'kiki-tls13-sec-'));

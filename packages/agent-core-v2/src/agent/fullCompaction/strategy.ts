@@ -1,4 +1,5 @@
 import type { Message } from '#/kosong/contract/message';
+import type { ContextMessage } from '#/agent/contextMemory/types';
 import type { ProfileModelContext } from '#/agent/profile/profile';
 import { DEFAULT_COMPACTION_SOFT_CONTEXT_SIZE } from '#/agent/loop/configSection';
 import type { CompactionSource } from './types';
@@ -32,8 +33,8 @@ export const DEFAULT_COMPACTION_CONFIG: CompactionConfig = {
 export interface CompactionStrategy {
   shouldCompact(usedSize: number): boolean;
   shouldBlock(usedSize: number): boolean;
-  computeCompactCount(messages: readonly Message[], source: CompactionSource, limitToModel?: boolean): number;
-  reduceCompactOnOverflow(messages: readonly Message[]): number;
+  computeCompactCount(messages: readonly ContextMessage[], source: CompactionSource, limitToModel?: boolean): number;
+  reduceCompactOnOverflow(messages: readonly ContextMessage[]): number;
   readonly checkAfterStep: boolean;
   readonly maxCompactionPerTurn: number;
   readonly maxOverflowCompactionAttempts: number;
@@ -56,7 +57,7 @@ export class RuntimeCompactionStrategy implements CompactionStrategy {
     return usedSize >= this.automaticThreshold(model, this.config(model).blockRatio);
   }
 
-  computeCompactCount(messages: readonly Message[], source: CompactionSource, limitToModel = true): number {
+  computeCompactCount(messages: readonly ContextMessage[], source: CompactionSource, limitToModel = true): number {
     const model = this.context();
     const maxSize = source === 'auto' ? this.compactionWindowSize(model) : this.modelWindowSize(model);
     const recentBase = source === 'auto' && this.hasAutoCompact(model)
@@ -65,7 +66,7 @@ export class RuntimeCompactionStrategy implements CompactionStrategy {
     return this.windowDelegate(maxSize, recentBase).computeCompactCount(messages, source, limitToModel);
   }
 
-  reduceCompactOnOverflow(messages: readonly Message[]): number {
+  reduceCompactOnOverflow(messages: readonly ContextMessage[]): number {
     const model = this.context();
     return this.windowDelegate(this.modelWindowSize(model)).reduceCompactOnOverflow(messages);
   }
@@ -175,15 +176,16 @@ export class DefaultCompactionStrategy implements CompactionStrategy {
     return reservedSize > 0 && reservedSize < this.maxSize && usedSize + reservedSize >= this.maxSize;
   }
 
-  computeCompactCount(messages: readonly Message[], source: CompactionSource, limitToModel = true): number {
+  computeCompactCount(messages: readonly ContextMessage[], source: CompactionSource, limitToModel = true): number {
+    const lastSummaryIndex = lastCompactionSummaryIndex(messages);
 
     if (source === 'manual') {
-      for (let i = messages.length - 1; i > 0; i--) {
+      for (let i = messages.length - 1; i > Math.max(0, lastSummaryIndex); i--) {
         if (canSplitAfter(messages, i)) {
           return this.fitCompactCountToWindow(messages, i + 1, limitToModel);
         }
       }
-      return 0;
+      return selfHealCompactCount(messages, lastSummaryIndex);
     }
 
 
@@ -201,7 +203,7 @@ export class DefaultCompactionStrategy implements CompactionStrategy {
       }
       recentSize += this.estimateMessage(m2);
 
-      if (canSplitAfter(messages, splitIndex)) {
+      if (splitIndex > lastSummaryIndex && canSplitAfter(messages, splitIndex)) {
         bestN = splitIndex + 1;
       }
 
@@ -213,18 +215,23 @@ export class DefaultCompactionStrategy implements CompactionStrategy {
       }
     }
 
-    return this.fitCompactCountToWindow(messages, bestN ?? 0, limitToModel);
+    if (bestN === undefined) {
+      return selfHealCompactCount(messages, lastSummaryIndex);
+    }
+
+    return this.fitCompactCountToWindow(messages, bestN, limitToModel);
   }
 
-  reduceCompactOnOverflow(messages: readonly Message[]): number {
+  reduceCompactOnOverflow(messages: readonly ContextMessage[]): number {
     const minReducedSize = Math.max(
       1,
       Math.ceil(this.maxSize * this.config.minOverflowReductionRatio),
     );
+    const floor = Math.max(0, lastCompactionSummaryIndex(messages));
     let reducedSize = 0;
     let bestN: number | undefined;
 
-    for (let i = messages.length - 2; i > 0; i--) {
+    for (let i = messages.length - 2; i > floor; i--) {
       reducedSize += this.estimateMessage(messages[i + 1]!);
       if (canSplitAfter(messages, i)) {
         bestN = i + 1;
@@ -237,7 +244,7 @@ export class DefaultCompactionStrategy implements CompactionStrategy {
   }
 
   private fitCompactCountToWindow(
-    messages: readonly Message[],
+    messages: readonly ContextMessage[],
     compactedCount: number,
     limitToModel = true,
   ): number {
@@ -253,8 +260,9 @@ export class DefaultCompactionStrategy implements CompactionStrategy {
       return compactedCount;
     }
 
+    const minCount = Math.max(1, lastCompactionSummaryIndex(messages) + 2);
     let bestN: number | undefined;
-    for (let n = compactedCount - 1; n > 0; n--) {
+    for (let n = compactedCount - 1; n >= minCount; n--) {
       compactedSize -= this.estimateMessage(messages[n]!);
       if (!canSplitAfter(messages, n - 1)) {
         continue;
@@ -279,6 +287,26 @@ export class DefaultCompactionStrategy implements CompactionStrategy {
   get maxOverflowCompactionAttempts(): number {
     return this.config.maxOverflowCompactionAttempts;
   }
+}
+
+export function lastCompactionSummaryIndex(messages: readonly ContextMessage[]): number {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.origin?.kind === 'compaction_summary') return i;
+  }
+  return -1;
+}
+
+export function countCompactionSummaries(messages: readonly ContextMessage[]): number {
+  let count = 0;
+  for (const message of messages) {
+    if (message.origin?.kind === 'compaction_summary') count += 1;
+  }
+  return count;
+}
+
+function selfHealCompactCount(messages: readonly ContextMessage[], lastSummaryIndex: number): number {
+  if (lastSummaryIndex < 0) return 0;
+  return countCompactionSummaries(messages) >= 2 ? lastSummaryIndex + 1 : 0;
 }
 
 function canSplitAfter(messages: readonly Message[], index: number): boolean {

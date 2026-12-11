@@ -73,6 +73,15 @@ export class SessionCronServiceImpl extends Disposable implements ISessionCronSe
 
   private readonly persistQueues = new Map<string, Promise<void>>();
   private readonly activeChecks = new Map<string, { controller: AbortController; work: Promise<CronScriptResult> }>();
+  private readonly deliveryBackoff = new Map<string, { failures: number; nextAttemptAt: number }>();
+
+  private deferDelivery(id: string, now: number): void {
+    const previous = this.deliveryBackoff.get(id);
+    const failures = (previous?.failures ?? 0) + 1;
+    const delayMs = Math.min(60_000 * 2 ** (failures - 1), 30 * 60_000);
+    this.deliveryBackoff.set(id, { failures, nextAttemptAt: now + delayMs });
+    this.debugLog(`delivery for task ${id} deferred after ${failures} consecutive rejection(s); retrying in ${Math.round(delayMs / 1000)}s`);
+  }
   private stopping = false;
 
   private clocks: ClockSources = SYSTEM_CLOCKS;
@@ -227,6 +236,7 @@ export class SessionCronServiceImpl extends Disposable implements ISessionCronSe
         if (!this.tasks.has(id)) return;
         await this.store.delete(this.ctx.workspaceId, id);
         this.activeChecks.get(id)?.controller.abort('cancelled');
+        this.deliveryBackoff.delete(id);
         const deleted = this.removeByIds([id]);
         this.dispatchCron(new CronDelete({ ids: deleted }));
         removed = deleted.length > 0;
@@ -426,6 +436,8 @@ export class SessionCronServiceImpl extends Disposable implements ISessionCronSe
 
     this.inFlight.add(task.id);
     try {
+      const backoffUntil = this.deliveryBackoff.get(task.id)?.nextAttemptAt;
+      if (!hasTrigger(task) && backoffUntil !== undefined && now < backoffUntil) return;
       const advancedTo = lastDueMs ?? ideal ?? now;
       if (hasTrigger(task)) {
         const claimed = await this.writeIfCurrent(task, { scheduleCursorAt: advancedTo, oneShotClaimed: task.recurring === false ? true : undefined });
@@ -441,7 +453,11 @@ export class SessionCronServiceImpl extends Disposable implements ISessionCronSe
         return;
       }
       const delivered = await this.deliverDue(task, coalescedCount);
-      if (!delivered) return;
+      if (!delivered) {
+        this.deferDelivery(task.id, now);
+        return;
+      }
+      this.deliveryBackoff.delete(task.id);
       if (task.recurring === false) {
         await this.removeTasks([task.id]);
         this.lastSeenAt.delete(task.id);

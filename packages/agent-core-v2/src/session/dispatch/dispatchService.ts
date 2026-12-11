@@ -583,7 +583,7 @@ export class SessionDispatchService implements ISessionDispatchService {
       assertResumeFingerprint(existing.fingerprint, fingerprint);
       return existing.promise;
     }
-    const promise = this.runExistingOnce(child, request, { ...options, operationId });
+    const promise = this.runExistingOnce(child, request, { ...options, operationId, ephemeralResumeRecord: options.operationId === undefined });
     this.resumeRuns.set(key, { fingerprint, promise });
     void promise.catch(() => { this.resumeRuns.delete(key); });
     return promise;
@@ -764,7 +764,7 @@ export class SessionDispatchService implements ISessionDispatchService {
       checkResume();
       const record = saved ?? { operationId, fingerprint, request: originalRequest,
         switchInput: { operationId, mode: 'direct' as const }, state: 'accepted' as const };
-      await writeResumeRecord(this.metadata, child.agentId, { ...record, state: 'ready',
+      if (options.ephemeralResumeRecord !== true) await writeResumeRecord(this.metadata, child.agentId, { ...record, state: 'ready',
         externalStart: (childData.executorId ?? 'native') !== 'native' ? 'not_sent' : undefined });
       const request: AgentRunRequest = originalRequest.kind === 'prompt'
         ? { ...originalRequest, promptId: originalRequest.promptId ?? `resume-prompt:${operationId}` } : originalRequest;
@@ -830,7 +830,7 @@ export class SessionDispatchService implements ISessionDispatchService {
       switchInput: { operationId, model: binding!.model, thinking: binding!.thinking,
         mode: contextMode },
     };
-    if (saved === undefined) await writeResumeRecord(this.metadata, child.agentId, record);
+    if (saved === undefined && options.ephemeralResumeRecord !== true) await writeResumeRecord(this.metadata, child.agentId, record);
     if (record.switchInput.model === undefined) throw new Error2(ErrorCodes.REQUEST_INVALID, 'A model switch requires an explicit bound model.');
     const receipt = await modelSwitch.execute(record.switchInput, {
       binding: binding === undefined ? undefined : { ...binding, assertCurrent: () => { binding.assertCurrent(); assertAdmission(); } },
@@ -858,7 +858,7 @@ export class SessionDispatchService implements ISessionDispatchService {
       }
     }
     assertAdmission();
-    await writeResumeRecord(this.metadata, child.agentId, { ...record, state: 'ready',
+    if (options.ephemeralResumeRecord !== true) await writeResumeRecord(this.metadata, child.agentId, { ...record, state: 'ready',
       externalStart: (childData.executorId ?? 'native') !== 'native' ? 'not_sent' : undefined });
     assertAdmission();
     const request: AgentRunRequest = originalRequest.kind === 'prompt'
@@ -886,9 +886,10 @@ export class SessionDispatchService implements ISessionDispatchService {
   ): Promise<import('#/session/subagent/subagent').AgentRunHandle> {
     let record = initialRecord;
     const external = (child.agent.accessor.get(IAgentProfileService).data().executorId ?? 'native') !== 'native';
+    const persistResumeRecords = options.ephemeralResumeRecord !== true;
     const persistExternalStart = async (externalStart: NonNullable<DispatchResumeRecord['externalStart']>): Promise<void> => {
       const next = { ...record, externalStart };
-      await writeResumeRecord(this.metadata, child.agentId, next);
+      if (persistResumeRecords) await writeResumeRecord(this.metadata, child.agentId, next);
       record = next;
     };
     try {
@@ -898,7 +899,7 @@ export class SessionDispatchService implements ISessionDispatchService {
         onExternalRunNotSent: external ? () => persistExternalStart('not_sent') : undefined,
       });
       try {
-        await writeResumeRecord(this.metadata, child.agentId, { ...record, state: 'started', turnId: handle.turn.id,
+        if (persistResumeRecords) await writeResumeRecord(this.metadata, child.agentId, { ...record, state: 'started', turnId: handle.turn.id,
           externalStart: external ? 'started' : undefined });
       } catch (error) {
         this.log.warn('resume started but metadata confirmation failed', { operationId: record.operationId, agentId: child.agentId, turnId: handle.turn.id, error });

@@ -29,7 +29,7 @@
 // references become '(circular)', and class instances collapse to a '(ClassName)'
 // marker — the wire shape of an entry is the JSON projection of the type here.
 //
-// Index (App: 0 keys · Workspace: 6 keys · Session: 20 keys · Agent: 127 keys)
+// Index (App: 0 keys · Workspace: 6 keys · Session: 20 keys · Agent: 128 keys)
 //   App
 //   Workspace
 //     workspaceDirs.ephemeralDirs          src/workspace/workspaceDirs/workspaceDirsService.ts
@@ -92,6 +92,7 @@
 //     fullCompaction.consecutiveOverflowCompactions   src/agent/fullCompaction/fullCompactionService.ts
 //     fullCompaction.lastCompactedTokenCount          src/agent/fullCompaction/fullCompactionService.ts
 //     fullCompaction.observedMaxContextTokensByModel  src/agent/fullCompaction/fullCompactionService.ts
+//     fullCompaction.provenMaxContextTokensByModel    src/agent/fullCompaction/fullCompactionService.ts
 //     goal                                            src/agent/goal/goalOps.ts
 //     goal.budgetGraceTurns                           src/agent/goal/goalService.ts
 //     goal.countedGoalTurns                           src/agent/goal/goalService.ts
@@ -1521,6 +1522,7 @@ export interface AgentStateSnapshot {
               readonly size: number;
               readonly name?: string;
             };
+            durationSeconds?: number;
           };
         } | /* VideoURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
           type: 'video_url';
@@ -1536,6 +1538,7 @@ export interface AgentStateSnapshot {
               readonly size: number;
               readonly name?: string;
             };
+            durationSeconds?: number;
           };
         })[];
         readonly im?: {
@@ -1916,6 +1919,7 @@ export interface AgentStateSnapshot {
             readonly size: number;
             readonly name?: string;
           };
+          durationSeconds?: number;
         };
       } | /* VideoURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
         type: 'video_url';
@@ -1931,6 +1935,7 @@ export interface AgentStateSnapshot {
             readonly size: number;
             readonly name?: string;
           };
+          durationSeconds?: number;
         };
       })[];
       readonly im?: {
@@ -2239,6 +2244,7 @@ export interface AgentStateSnapshot {
               readonly size: number;
               readonly name?: string;
             };
+            durationSeconds?: number;
           };
         } | /* VideoURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
           type: 'video_url';
@@ -2254,6 +2260,7 @@ export interface AgentStateSnapshot {
               readonly size: number;
               readonly name?: string;
             };
+            durationSeconds?: number;
           };
         })[];
         readonly im?: {
@@ -2572,6 +2579,7 @@ export interface AgentStateSnapshot {
           readonly size: number;
           readonly name?: string;
         };
+        durationSeconds?: number;
       };
     } | /* VideoURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
       type: 'video_url';
@@ -2587,6 +2595,7 @@ export interface AgentStateSnapshot {
           readonly size: number;
           readonly name?: string;
         };
+        durationSeconds?: number;
       };
     })[];
     readonly toolCalls: /* ToolCall — packages/agent-core-v2/src/kosong/contract/message.ts */ {
@@ -2687,6 +2696,7 @@ export interface AgentStateSnapshot {
             readonly size: number;
             readonly name?: string;
           };
+          durationSeconds?: number;
         };
       } | /* VideoURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
         type: 'video_url';
@@ -2702,6 +2712,7 @@ export interface AgentStateSnapshot {
             readonly size: number;
             readonly name?: string;
           };
+          durationSeconds?: number;
         };
       })[];
       readonly im?: {
@@ -3077,6 +3088,7 @@ export interface AgentStateSnapshot {
   'fullCompaction.consecutiveOverflowCompactions': number;
   'fullCompaction.lastCompactedTokenCount': number | null;
   'fullCompaction.observedMaxContextTokensByModel': Map<string, number>;
+  'fullCompaction.provenMaxContextTokensByModel': Map<string, number>;
   // src/agent/fullCompaction/windowEpoch.ts
   // replayable · durable — folds: ContextApplyCompaction, AgentModelSwitch
   'contextWindowEpoch': number;
@@ -3271,6 +3283,7 @@ export interface AgentStateSnapshot {
             readonly size: number;
             readonly name?: string;
           };
+          durationSeconds?: number;
         };
       } | /* VideoURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
         type: 'video_url';
@@ -3286,6 +3299,7 @@ export interface AgentStateSnapshot {
             readonly size: number;
             readonly name?: string;
           };
+          durationSeconds?: number;
         };
       } | /* ToolCall — packages/agent-core-v2/src/kosong/contract/message.ts */ {
         type: 'function';
@@ -3522,6 +3536,7 @@ export interface AgentStateSnapshot {
             steering_on_turn?: boolean;
             steering_on_input?: boolean;
             steering_interval_steps?: number;
+            steering_same_source_cooldown_steps?: number;
           };
         }>>;
       };
@@ -3542,6 +3557,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3551,6 +3567,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3560,6 +3577,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3569,6 +3587,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3578,6 +3597,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3587,6 +3607,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3596,6 +3617,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3605,6 +3627,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3614,6 +3637,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3626,6 +3650,7 @@ export interface AgentStateSnapshot {
               steering_on_turn?: boolean;
               steering_on_input?: boolean;
               steering_interval_steps?: number;
+              steering_same_source_cooldown_steps?: number;
               system?: string;
               steering?: string;
               parent_steering?: string;
@@ -3641,6 +3666,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3650,6 +3676,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3659,6 +3686,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3668,6 +3696,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3677,6 +3706,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3686,6 +3716,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3695,6 +3726,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3704,6 +3736,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3713,6 +3746,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3725,6 +3759,7 @@ export interface AgentStateSnapshot {
               steering_on_turn?: boolean;
               steering_on_input?: boolean;
               steering_interval_steps?: number;
+              steering_same_source_cooldown_steps?: number;
               system?: string;
               steering?: string;
               parent_steering?: string;
@@ -3740,6 +3775,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3749,6 +3785,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3758,6 +3795,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3767,6 +3805,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3776,6 +3815,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3785,6 +3825,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3794,6 +3835,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3803,6 +3845,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3812,6 +3855,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     steering?: string;
                   };
                 };
@@ -3824,6 +3868,7 @@ export interface AgentStateSnapshot {
               steering_on_turn?: boolean;
               steering_on_input?: boolean;
               steering_interval_steps?: number;
+              steering_same_source_cooldown_steps?: number;
               system?: string;
               steering?: string;
               parent_steering?: string;
@@ -3902,6 +3947,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -3911,6 +3957,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -3920,6 +3967,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -3929,6 +3977,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -3938,6 +3987,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -3947,6 +3997,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -3956,6 +4007,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -3965,6 +4017,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -3974,6 +4027,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -3986,6 +4040,7 @@ export interface AgentStateSnapshot {
                   steering_on_turn?: boolean;
                   steering_on_input?: boolean;
                   steering_interval_steps?: number;
+                  steering_same_source_cooldown_steps?: number;
                   system?: string;
                   steering?: string;
                   parent_steering?: string;
@@ -4001,6 +4056,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -4010,6 +4066,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -4019,6 +4076,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -4028,6 +4086,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -4037,6 +4096,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -4046,6 +4106,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -4055,6 +4116,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -4064,6 +4126,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -4073,6 +4136,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -4085,6 +4149,7 @@ export interface AgentStateSnapshot {
                   steering_on_turn?: boolean;
                   steering_on_input?: boolean;
                   steering_interval_steps?: number;
+                  steering_same_source_cooldown_steps?: number;
                   system?: string;
                   steering?: string;
                   parent_steering?: string;
@@ -4100,6 +4165,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -4109,6 +4175,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -4118,6 +4185,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -4127,6 +4195,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -4136,6 +4205,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -4145,6 +4215,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -4154,6 +4225,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -4163,6 +4235,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -4172,6 +4245,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         steering?: string;
                       };
                     };
@@ -4184,6 +4258,7 @@ export interface AgentStateSnapshot {
                   steering_on_turn?: boolean;
                   steering_on_input?: boolean;
                   steering_interval_steps?: number;
+                  steering_same_source_cooldown_steps?: number;
                   system?: string;
                   steering?: string;
                   parent_steering?: string;
@@ -4258,6 +4333,7 @@ export interface AgentStateSnapshot {
           steering_on_turn?: boolean;
           steering_on_input?: boolean;
           steering_interval_steps?: number;
+          steering_same_source_cooldown_steps?: number;
         };
       }>>;
       readonly slots?: {
@@ -4499,6 +4575,7 @@ export interface AgentStateSnapshot {
         readonly size: number;
         readonly name?: string;
       };
+      durationSeconds?: number;
     };
   } | /* VideoURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
     type: 'video_url';
@@ -4514,6 +4591,7 @@ export interface AgentStateSnapshot {
         readonly size: number;
         readonly name?: string;
       };
+      durationSeconds?: number;
     };
   }>;
   // src/agent/media/mediaToolsRegistrar.ts
@@ -8039,6 +8117,7 @@ export interface AgentStateSnapshot {
                   steering_on_turn?: boolean;
                   steering_on_input?: boolean;
                   steering_interval_steps?: number;
+                  steering_same_source_cooldown_steps?: number;
                 };
               }>>;
             };
@@ -8059,6 +8138,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8068,6 +8148,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8077,6 +8158,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8086,6 +8168,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8095,6 +8178,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8104,6 +8188,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8113,6 +8198,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8122,6 +8208,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8131,6 +8218,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8143,6 +8231,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     system?: string;
                     steering?: string;
                     parent_steering?: string;
@@ -8158,6 +8247,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8167,6 +8257,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8176,6 +8267,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8185,6 +8277,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8194,6 +8287,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8203,6 +8297,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8212,6 +8307,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8221,6 +8317,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8230,6 +8327,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8242,6 +8340,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     system?: string;
                     steering?: string;
                     parent_steering?: string;
@@ -8257,6 +8356,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8266,6 +8366,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8275,6 +8376,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8284,6 +8386,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8293,6 +8396,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8302,6 +8406,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8311,6 +8416,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8320,6 +8426,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8329,6 +8436,7 @@ export interface AgentStateSnapshot {
                           steering_on_turn?: boolean;
                           steering_on_input?: boolean;
                           steering_interval_steps?: number;
+                          steering_same_source_cooldown_steps?: number;
                           steering?: string;
                         };
                       };
@@ -8341,6 +8449,7 @@ export interface AgentStateSnapshot {
                     steering_on_turn?: boolean;
                     steering_on_input?: boolean;
                     steering_interval_steps?: number;
+                    steering_same_source_cooldown_steps?: number;
                     system?: string;
                     steering?: string;
                     parent_steering?: string;
@@ -8419,6 +8528,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8428,6 +8538,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8437,6 +8548,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8446,6 +8558,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8455,6 +8568,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8464,6 +8578,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8473,6 +8588,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8482,6 +8598,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8491,6 +8608,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8503,6 +8621,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         system?: string;
                         steering?: string;
                         parent_steering?: string;
@@ -8518,6 +8637,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8527,6 +8647,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8536,6 +8657,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8545,6 +8667,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8554,6 +8677,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8563,6 +8687,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8572,6 +8697,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8581,6 +8707,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8590,6 +8717,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8602,6 +8730,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         system?: string;
                         steering?: string;
                         parent_steering?: string;
@@ -8617,6 +8746,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8626,6 +8756,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8635,6 +8766,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8644,6 +8776,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8653,6 +8786,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8662,6 +8796,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8671,6 +8806,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8680,6 +8816,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8689,6 +8826,7 @@ export interface AgentStateSnapshot {
                               steering_on_turn?: boolean;
                               steering_on_input?: boolean;
                               steering_interval_steps?: number;
+                              steering_same_source_cooldown_steps?: number;
                               steering?: string;
                             };
                           };
@@ -8701,6 +8839,7 @@ export interface AgentStateSnapshot {
                         steering_on_turn?: boolean;
                         steering_on_input?: boolean;
                         steering_interval_steps?: number;
+                        steering_same_source_cooldown_steps?: number;
                         system?: string;
                         steering?: string;
                         parent_steering?: string;
@@ -8775,6 +8914,7 @@ export interface AgentStateSnapshot {
                 steering_on_turn?: boolean;
                 steering_on_input?: boolean;
                 steering_interval_steps?: number;
+                steering_same_source_cooldown_steps?: number;
               };
             }>>;
             readonly slots?: {
@@ -8841,7 +8981,7 @@ export interface AgentStateSnapshot {
   // src/agent/prompt/promptOps.ts
   // replayable · durable — folds: PromptAccepted, ContextUndo
   'promptAdmission': Map<string, true>;
-  // replayable · durable — folds: PromptRetryCommitted, ContextUndo
+  // replayable · durable — folds: PromptRetryCommitted, PromptOutcomeCommitted, ContextUndo
   'promptRetryReceipt': Map<string, {
     readonly fingerprint: string;
     readonly receipt: {
@@ -8909,6 +9049,7 @@ export interface AgentStateSnapshot {
               readonly size: number;
               readonly name?: string;
             };
+            durationSeconds?: number;
           };
         } | /* VideoURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
           type: 'video_url';
@@ -8924,6 +9065,7 @@ export interface AgentStateSnapshot {
               readonly size: number;
               readonly name?: string;
             };
+            durationSeconds?: number;
           };
         })[];
         readonly toolCalls: /* ToolCall — packages/agent-core-v2/src/kosong/contract/message.ts */ {
@@ -9024,6 +9166,7 @@ export interface AgentStateSnapshot {
                 readonly size: number;
                 readonly name?: string;
               };
+              durationSeconds?: number;
             };
           } | /* VideoURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
             type: 'video_url';
@@ -9039,6 +9182,7 @@ export interface AgentStateSnapshot {
                 readonly size: number;
                 readonly name?: string;
               };
+              durationSeconds?: number;
             };
           })[];
           readonly im?: {
@@ -9413,6 +9557,7 @@ export interface AgentStateSnapshot {
   // replayable · durable — folds: PromptEnqueued, PromptSteerAccepted, ContextUndo, PromptReplaced, PromptTimingChanged, PromptLaunchCommitted, TurnPrompt, TurnSteer, PromptSteered, PromptOutcomeCommitted
   'prompt.identity': Map<string, /* PromptIdentity — packages/agent-core-v2/src/agent/prompt/promptReplay.ts */ {
     readonly fingerprint: string;
+    readonly retryFingerprint?: string;
     readonly currentRequest?: /* PromptRequestFingerprint — packages/agent-core-v2/src/agent/prompt/promptReplay.ts */ {
       readonly message: string;
       readonly execution: string;

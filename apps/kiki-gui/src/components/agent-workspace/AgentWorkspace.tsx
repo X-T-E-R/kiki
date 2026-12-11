@@ -47,6 +47,7 @@ import {
   MAIN_AGENT_ID,
   SendNowError,
   sessionAgentForest,
+  sessionHasStartedConversation,
   type AgentForest,
   type AgentTreeNode,
   type SessionController,
@@ -1651,8 +1652,9 @@ function ChildAgentWorkspace({
       ? undefined
       : externalExecutor ? displayModel : resolveCatalogModel(modelsQuery.data?.items ?? [], displayModel)?.id ?? displayModel;
     if (current !== undefined && target === current) return;
-    const hasConversationBlocks = agentLiveState.blocks.some(
-      (block) => block.kind === 'user' || block.kind === 'assistant' || block.kind === 'tool' || block.kind === 'message',
+    const hasConversationBlocks = sessionHasStartedConversation(
+      agentLiveState.blocks,
+      agentLiveState.hasMoreHistory,
     );
     // External executors own their context. Unbound agents or native children
     // without history also have nothing to hand over, so use a plain binding change.

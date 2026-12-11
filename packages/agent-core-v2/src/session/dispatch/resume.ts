@@ -55,8 +55,8 @@ export function readResumeRecord(meta: AgentMeta | undefined, operationId: strin
   let record: DispatchResumeRecord;
   try {
     record = JSON.parse(raw) as DispatchResumeRecord;
-  } catch (cause) {
-    throw new Error2(ErrorCodes.STORAGE_DECODE_FAILED, 'The saved resume operation could not be read.', { cause });
+  } catch (error) {
+    throw new Error2(ErrorCodes.STORAGE_DECODE_FAILED, 'The saved resume operation could not be read.', { error });
   }
   if (record.operationId !== operationId || typeof record.fingerprint !== 'string' || record.request === undefined
     || record.switchInput?.operationId !== operationId || !['accepted', 'ready', 'started'].includes(record.state)) {
@@ -121,7 +121,7 @@ export function acknowledgeResumeOutcome(meta: AgentMeta, taskId: string | undef
   return labels === undefined ? meta : { ...meta, labels };
 }
 
-/** Keeps the newest 32 operations and every operation from the last seven days. A legacy record without outcome proof is removed only when `quiescent` proves that record has no in-flight turn, queued prompt, unfinished task or open reference. */
+/** Keeps the newest 32 operations and every operation from the last seven days. Records whose operationId carries the caller-supplied `resume:` prefix are the retry/idempotence mechanism: they are removed only with task/outcome proof (or, for legacy pre-versioning records, when `quiescent` proves the record has no in-flight turn, queued prompt, unfinished task or open reference). Records without that prefix have server-generated ids that no caller can retry, so any state beyond the newest 32 and the seven-day window is unreachable garbage and may be removed once quiescent. */
 export function pruneResumeRecords(
   meta: AgentMeta,
   quiescent: boolean | ((record: DispatchResumeRecord) => boolean),
@@ -133,12 +133,13 @@ export function pruneResumeRecords(
   const recent = new Set(entries.slice(-32).map(({ key }) => key));
   let labels: Record<string, string> | undefined;
   for (const { key, record } of entries) {
-    if (recent.has(key) || record.state !== 'started') continue;
+    const retryable = record.operationId.startsWith('resume:');
+    if (recent.has(key) || (retryable && record.state !== 'started')) continue;
     const timestamp = record.createdAt ?? record.outcome?.completedAt;
     if (timestamp !== undefined && (!Number.isFinite(timestamp) || timestamp > now - 7 * 24 * 60 * 60_000)) continue;
     const proven = typeof record.taskId === 'string' && record.taskId.length > 0
       && record.outcome?.taskId === record.taskId && Number.isFinite(record.outcome.completedAt);
-    if (!proven && (record.retentionVersion === 1 ||
+    if (!proven && ((retryable && record.retentionVersion === 1) ||
       !(typeof quiescent === 'function' ? quiescent(record) : quiescent))) continue;
     labels ??= { ...meta.labels };
     delete labels[key];

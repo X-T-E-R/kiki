@@ -829,6 +829,7 @@ export function aggregateSourceRows(
   for (const group of trend.flatMap((bucket) => bucket.groups)) {
     const key = usageSourceKey(group, groupBy);
     const display = usageSourceFilterValue(group, groupBy);
+    const filter = sourceFilterFor(key, group, groupBy);
     const entry = rows.get(key) ?? {
       display,
       tokens: { input_other: 0, output: 0, input_cache_read: 0, input_cache_creation: 0 },
@@ -837,8 +838,10 @@ export function aggregateSourceRows(
       costUsdEstimated: 0,
       costUnknown: false,
       modelAliases: new Set<string>(),
-      filter: sourceFilterFor(key, group, groupBy),
+      filter,
     };
+    if (entry.display === null && display !== null) entry.display = display;
+    if (entry.filter === null && filter !== null) entry.filter = filter;
     entry.tokens.input_other += group.tokens.input_other;
     entry.tokens.output += group.tokens.output;
     entry.tokens.input_cache_read += group.tokens.input_cache_read;
@@ -853,7 +856,9 @@ export function aggregateSourceRows(
   return [...rows.entries()]
     .map(([key, entry]) => ({
       key,
-      value: entry.display,
+      value:
+        entry.display ??
+        (groupBy === 'model' && key !== '' && key !== USAGE_SOURCE_KEY_UNKNOWN ? key : null),
       tokens: entry.tokens,
       totalTokens: entry.totalTokens,
       tokensUnknown: entry.tokensUnknown,

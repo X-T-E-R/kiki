@@ -35,6 +35,7 @@ export interface PromptRequestFingerprint {
 /** Keeps the immutable admission hash and field hashes of the latest authorized queued request, without retaining message content. */
 export interface PromptIdentity extends PromptLookup {
   readonly fingerprint: string;
+  readonly retryFingerprint?: string;
   readonly currentRequest?: PromptRequestFingerprint;
 }
 
@@ -76,8 +77,9 @@ export function updatePromptRequestFingerprint(current: PromptRequestFingerprint
     appendTiming: input.appendTiming === undefined ? current.appendTiming : hashValue(input.appendTiming) };
 }
 
-export function matchesPromptIdentity(identity: Pick<PromptIdentity, 'fingerprint' | 'currentRequest'>, input: PromptRequest): boolean {
-  if (identity.fingerprint === promptFingerprint(input)) return true;
+export function matchesPromptIdentity(identity: Pick<PromptIdentity, 'fingerprint' | 'retryFingerprint' | 'currentRequest'>, input: PromptRequest): boolean {
+  const admission = promptFingerprint(input);
+  if (identity.fingerprint === admission || identity.retryFingerprint === admission) return true;
   if (identity.currentRequest === undefined) return false;
   const current = promptRequestFingerprint(input);
   return Object.entries(current).every(([key, value]) => identity.currentRequest?.[key as keyof PromptRequestFingerprint] === value);

@@ -93,6 +93,22 @@ export function pendingModelSwitchChange(input: PendingModelSwitch): 'model' | '
   return input.mode === 'direct' ? 'binding' : input.mode;
 }
 
+const NON_RETRYABLE_MODEL_SWITCH_ERROR_CODES = new Set([
+  'config.invalid',
+  'request.invalid',
+  'route.binding_conflict',
+]);
+
+/**
+ * Whether a failed model/effort switch error is a deterministic validation or
+ * configuration rejection where retrying the identical payload will always fail.
+ */
+export function isNonRetryableModelSwitchError(
+  error: { readonly code?: string; readonly message?: string } | undefined,
+): boolean {
+  return error?.code !== undefined && NON_RETRYABLE_MODEL_SWITCH_ERROR_CODES.has(error.code);
+}
+
 export type QueueQuarantineReason = 'external_retry' | 'interrupted_turn';
 
 export function isQuarantinedDeliveryReason(

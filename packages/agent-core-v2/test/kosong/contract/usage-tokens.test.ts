@@ -87,6 +87,66 @@ describe('estimateTokensForMessage(s)', () => {
     ).toBe(MEDIA_TOKEN_ESTIMATE);
     expect(estimateTokensForContentPart({ type: 'think', think: 'abcd' })).toBe(1);
   });
+
+  it('estimates audio and video by duration when the part carries it', () => {
+    expect(
+      estimateTokensForContentPart({
+        type: 'audio_url',
+        audioUrl: { url: 'kimi-file://f_audio', durationSeconds: 120 },
+      }),
+    ).toBe(3840);
+    expect(
+      estimateTokensForContentPart({
+        type: 'video_url',
+        videoUrl: { url: 'kimi-file://f_video', durationSeconds: 60 },
+      }),
+    ).toBe(15480);
+  });
+
+  it('estimates audio and video by byte size when no duration is known', () => {
+    expect(
+      estimateTokensForContentPart({
+        type: 'audio_url',
+        audioUrl: { url: 'kimi-file://f_audio', size: 1024 * 1024 },
+      }),
+    ).toBe(8192);
+    expect(
+      estimateTokensForContentPart({
+        type: 'video_url',
+        videoUrl: { url: 'kimi-file://f_video', size: 10 * 1024 * 1024 },
+      }),
+    ).toBe(20480);
+    expect(
+      estimateTokensForContentPart({
+        type: 'audio_url',
+        audioUrl: { url: 'kimi-file://f_audio', attachment: { fileId: 'f_audio', mimeType: 'audio/mpeg', size: 512 * 1024 } },
+      }),
+    ).toBe(4096);
+  });
+
+  it('falls back to the flat floor for tiny or unknown-size media', () => {
+    expect(
+      estimateTokensForContentPart({
+        type: 'audio_url',
+        audioUrl: { url: 'https://example.com/audio.mp3' },
+      }),
+    ).toBe(MEDIA_TOKEN_ESTIMATE);
+    expect(
+      estimateTokensForContentPart({
+        type: 'video_url',
+        videoUrl: { url: 'kimi-file://f_video', durationSeconds: 3 },
+      }),
+    ).toBe(MEDIA_TOKEN_ESTIMATE);
+  });
+
+  it('prefers duration over byte size when both are present', () => {
+    expect(
+      estimateTokensForContentPart({
+        type: 'video_url',
+        videoUrl: { url: 'kimi-file://f_video', durationSeconds: 60, size: 10 * 1024 * 1024 },
+      }),
+    ).toBe(15480);
+  });
 });
 
 describe('estimateTokensForTools', () => {

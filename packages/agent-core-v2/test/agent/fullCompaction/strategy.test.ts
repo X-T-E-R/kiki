@@ -1,4 +1,5 @@
 import { type Message } from '#/kosong/contract/message';
+import type { ContextMessage } from '#/agent/contextMemory/types';
 import { describe, expect, it } from 'vitest';
 
 import { UNKNOWN_CAPABILITY } from '#/kosong/contract/capability';
@@ -213,6 +214,72 @@ describe('DefaultCompactionStrategy', () => {
     expect(strategy.shouldCompact(28_000)).toBe(true);
     expect(strategy.shouldBlock(28_000)).toBe(true);
   });
+
+  describe('compaction summary boundary', () => {
+    it('never strands the latest summary when a valid split exists past it', () => {
+      const strategy = testCompactionStrategy();
+      const messages = [
+        summaryMessage('prior summary'),
+        textMessage('assistant', 'after summary assistant'),
+        textMessage('user', 'pending user'),
+      ];
+
+      expect(strategy.computeCompactCount(messages, 'auto')).toBe(2);
+    });
+
+    it('keeps window fitting from shrinking back across the latest summary', () => {
+      const maxSize = 1_000;
+      const strategy = testCompactionStrategy(maxSize);
+      const messages = [
+        textMessage('assistant', `pre ${'x'.repeat(4_000)}`),
+        summaryMessage(`summary ${'x'.repeat(4_000)}`),
+        textMessage('assistant', `post one ${'x'.repeat(400)}`),
+        textMessage('assistant', `post two ${'x'.repeat(400)}`),
+      ];
+
+      const count = strategy.computeCompactCount(messages, 'auto');
+
+      expect(count).toBeGreaterThan(2);
+    });
+
+    it('collapses all stacked summaries when no valid split exists past the last one', () => {
+      const strategy = testCompactionStrategy();
+      const messages = [
+        summaryMessage('first summary'),
+        summaryMessage('second summary'),
+        summaryMessage('third summary'),
+        textMessage('user', 'pending user'),
+      ];
+
+      expect(strategy.computeCompactCount(messages, 'auto')).toBe(3);
+    });
+
+    it('reports nothing compactable when exactly one summary has no valid split past it', () => {
+      const strategy = testCompactionStrategy();
+      const messages = [
+        textMessage('assistant', 'compacted exchange'),
+        summaryMessage('single summary'),
+        textMessage('user', 'pending user'),
+      ];
+
+      expect(strategy.computeCompactCount(messages, 'auto')).toBe(0);
+    });
+
+    it('never reduces overflow compaction back across the latest summary', () => {
+      const strategy = testCompactionStrategy(1_000);
+      const messages = [
+        textMessage('assistant', 'compacted exchange'),
+        summaryMessage(`summary ${'x'.repeat(200)}`),
+        textMessage('assistant', `post ${'x'.repeat(200)}`),
+        textMessage('assistant', `post ${'x'.repeat(200)}`),
+        textMessage('assistant', `post ${'x'.repeat(200)}`),
+      ];
+
+      const reduced = strategy.reduceCompactOnOverflow(messages.slice(0, 4));
+
+      expect(reduced).toBeGreaterThan(2);
+    });
+  });
 });
 
 describe('RuntimeCompactionStrategy', () => {
@@ -335,5 +402,14 @@ function textMessage(role: 'user' | 'assistant', text: string): Message {
     role,
     content: [{ type: 'text', text }],
     toolCalls: [],
+  };
+}
+
+function summaryMessage(text: string): ContextMessage {
+  return {
+    role: 'user',
+    content: [{ type: 'text', text }],
+    toolCalls: [],
+    origin: { kind: 'compaction_summary' },
   };
 }

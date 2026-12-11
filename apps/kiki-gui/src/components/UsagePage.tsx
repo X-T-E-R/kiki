@@ -284,6 +284,87 @@ function SessionsTab({
     const updatedLabel = time.relativeTime(new Date(item.updated_at).toISOString());
     const wsDisplay = workspaceName(item.workspace_id) ?? compactIdentifier(item.workspace_id);
     const fillPct = share > 0 ? Math.max(1.5, Math.min(100, share * 100)) : 0;
+    const isImported = item.id.startsWith('imported:');
+    const isNonNavigable = isImported || item.deleted;
+    const rowCells = (
+      <>
+        <span className={`text-right text-[12px] tabular-nums ${rank <= 3 ? 'text-ink' : 'text-ink-faint'}`}>
+          {rank}
+        </span>
+        <span className="min-w-0">
+          <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span className="min-w-0 truncate text-[13px] text-ink">
+              <ThreadTitle text={item.title ?? t('sidebar.untitled')} />
+            </span>
+            {item.primary_model ? (
+              <span className="shrink-0 rounded bg-ink/[0.05] px-1.5 py-px font-mono text-[10.5px] text-ink-soft">
+                {item.primary_model}
+              </span>
+            ) : null}
+            {profiles.slice(0, 2).map((profile) => (
+              <span key={profile} className="shrink-0 rounded border border-hairline px-1.5 py-px text-[10.5px] text-ink-faint">
+                {profile}
+              </span>
+            ))}
+            {item.archived ? (
+              <span className="shrink-0 rounded-full border border-hairline px-1.5 text-[10.5px] text-ink-faint">{t('sidebar.archived')}</span>
+            ) : null}
+            {isImported ? (
+              <span
+                data-usage-session-badge="imported"
+                className="shrink-0 rounded-full border border-hairline px-1.5 text-[10.5px] text-ink-soft"
+              >
+                {t('usage.sessions.imported')}
+              </span>
+            ) : item.deleted ? (
+              <span
+                data-usage-session-badge="deleted"
+                className="shrink-0 rounded-full border border-danger/40 px-1.5 text-[10.5px] text-danger"
+              >
+                {t('usage.reliability.deleted.included')}
+              </span>
+            ) : null}
+            {item.unknown_price_models.length > 0 ? (
+              <span className="flex shrink-0 text-amber-ink" title={item.unknown_price_models.join(', ')}><Icon name="partial" size={12} /></span>
+            ) : null}
+          </span>
+          <span className="mt-1 block text-[11px] text-ink-faint tabular-nums sm:hidden">
+            {metric === 'tokens'
+              ? `${unknownTotal ? '—' : formatPercent(cacheHitRateOf(item.usage))} · ${unpricedZero ? '—' : formatCompactCostUsd(item.usage.cost_usd_estimated)} · ${updatedLabel}`
+              : metric === 'cache'
+                ? `${unknownTotal ? '—' : time.formatTokens(itemTokens)} · ${unpricedZero ? '—' : formatCompactCostUsd(item.usage.cost_usd_estimated)} · ${updatedLabel}`
+                : `${unknownTotal ? '—' : time.formatTokens(itemTokens)} · ${unknownTotal ? '—' : formatPercent(cacheHitRateOf(item.usage))} · ${updatedLabel}`}
+          </span>
+        </span>
+        <span className="hidden truncate text-[12px] text-ink-soft sm:block" title={item.workspace_id}>
+          {wsDisplay}
+        </span>
+        <span
+          data-usage-session-tokens={item.id}
+          title={!unknownTotal && itemTokens >= 1000 ? `${formatGrouped(itemTokens)} ${t('usage.col.tokens')}` : undefined}
+          className={`${metric === 'tokens' ? 'inline-flex text-[13px] text-ink' : 'hidden text-[12px] text-ink-soft sm:inline-flex'} items-center justify-end gap-0.5 whitespace-nowrap text-right tabular-nums`}
+        >
+          {unknownTotal ? '—' : time.formatTokens(itemTokens)}
+          {item.usage.tokens_unknown === true && !unknownTotal ? <KnownSubtotalMarker /> : null}
+        </span>
+        <span className={`${metric === 'cache' ? 'block text-[13px] text-ink' : 'hidden text-[12px] text-ink-soft sm:block'} whitespace-nowrap text-right tabular-nums`}>
+          {unknownTotal ? '—' : formatPercent(cacheHitRateOf(item.usage))}
+        </span>
+        <span className="hidden whitespace-nowrap text-right text-[12px] text-ink-faint sm:block">
+          {updatedLabel}
+        </span>
+        <span
+          data-usage-session-cost={item.id}
+          title={!unpricedZero && item.usage.cost_usd_estimated >= 1000 ? formatCostUsd(item.usage.cost_usd_estimated) : undefined}
+          className={`${metric === 'cost' ? 'inline-flex text-[13px] text-ink' : 'hidden text-[12px] text-ink-soft sm:inline-flex'} items-center justify-end gap-0.5 whitespace-nowrap text-right tabular-nums`}
+        >
+          {unpricedZero ? '—' : formatCompactCostUsd(item.usage.cost_usd_estimated)}
+          {item.usage.cost_unknown ? (
+            <KnownSubtotalMarker label={unpricedZero ? t('usage.reliability.costUnknown') : undefined} />
+          ) : null}
+        </span>
+      </>
+    );
     return (
       <li
         key={item.id}
@@ -303,76 +384,23 @@ function SessionsTab({
             style={{ width: `${fillPct}%` }}
           />
         ) : null}
-        <button
-          type="button"
-          data-usage-session={item.id}
-          onClick={() => void navigate(`/s/${item.id}`)}
-          className={`${grid} relative w-full rounded-md px-2 py-2.5 text-left transition-colors hover:bg-ink/[0.03] focus-visible:outline-2 focus-visible:outline-selected-ink pointer-coarse:min-h-11`}
-        >
-          <span className={`text-right text-[12px] tabular-nums ${rank <= 3 ? 'text-ink' : 'text-ink-faint'}`}>
-            {rank}
-          </span>
-          <span className="min-w-0">
-            <span className="flex min-w-0 flex-wrap items-center gap-1.5">
-              <span className="min-w-0 truncate text-[13px] text-ink">
-                <ThreadTitle text={item.title ?? t('sidebar.untitled')} />
-              </span>
-              {item.primary_model ? (
-                <span className="shrink-0 rounded bg-ink/[0.05] px-1.5 py-px font-mono text-[10.5px] text-ink-soft">
-                  {item.primary_model}
-                </span>
-              ) : null}
-              {profiles.slice(0, 2).map((profile) => (
-                <span key={profile} className="shrink-0 rounded border border-hairline px-1.5 py-px text-[10.5px] text-ink-faint">
-                  {profile}
-                </span>
-              ))}
-              {item.archived ? (
-                <span className="shrink-0 rounded-full border border-hairline px-1.5 text-[10.5px] text-ink-faint">{t('sidebar.archived')}</span>
-              ) : null}
-              {item.deleted ? (
-                <span className="shrink-0 rounded-full border border-danger/40 px-1.5 text-[10.5px] text-danger">{t('usage.reliability.deleted.included')}</span>
-              ) : null}
-              {item.unknown_price_models.length > 0 ? (
-                <span className="flex shrink-0 text-amber-ink" title={item.unknown_price_models.join(', ')}><Icon name="partial" size={12} /></span>
-              ) : null}
-            </span>
-            <span className="mt-1 block text-[11px] text-ink-faint tabular-nums sm:hidden">
-              {metric === 'tokens'
-                ? `${unknownTotal ? '—' : formatPercent(cacheHitRateOf(item.usage))} · ${unpricedZero ? '—' : formatCompactCostUsd(item.usage.cost_usd_estimated)} · ${updatedLabel}`
-                : metric === 'cache'
-                  ? `${unknownTotal ? '—' : time.formatTokens(itemTokens)} · ${unpricedZero ? '—' : formatCompactCostUsd(item.usage.cost_usd_estimated)} · ${updatedLabel}`
-                  : `${unknownTotal ? '—' : time.formatTokens(itemTokens)} · ${unknownTotal ? '—' : formatPercent(cacheHitRateOf(item.usage))} · ${updatedLabel}`}
-            </span>
-          </span>
-          <span className="hidden truncate text-[12px] text-ink-soft sm:block" title={item.workspace_id}>
-            {wsDisplay}
-          </span>
-          <span
-            data-usage-session-tokens={item.id}
-            title={!unknownTotal && itemTokens >= 1000 ? `${formatGrouped(itemTokens)} ${t('usage.col.tokens')}` : undefined}
-            className={`${metric === 'tokens' ? 'inline-flex text-[13px] text-ink' : 'hidden text-[12px] text-ink-soft sm:inline-flex'} items-center justify-end gap-0.5 whitespace-nowrap text-right tabular-nums`}
+        {isNonNavigable ? (
+          <div
+            data-usage-session={item.id}
+            className={`${grid} relative w-full rounded-md px-2 py-2.5 text-left`}
           >
-            {unknownTotal ? '—' : time.formatTokens(itemTokens)}
-            {item.usage.tokens_unknown === true && !unknownTotal ? <KnownSubtotalMarker /> : null}
-          </span>
-          <span className={`${metric === 'cache' ? 'block text-[13px] text-ink' : 'hidden text-[12px] text-ink-soft sm:block'} whitespace-nowrap text-right tabular-nums`}>
-            {unknownTotal ? '—' : formatPercent(cacheHitRateOf(item.usage))}
-          </span>
-          <span className="hidden whitespace-nowrap text-right text-[12px] text-ink-faint sm:block">
-            {updatedLabel}
-          </span>
-          <span
-            data-usage-session-cost={item.id}
-            title={!unpricedZero && item.usage.cost_usd_estimated >= 1000 ? formatCostUsd(item.usage.cost_usd_estimated) : undefined}
-            className={`${metric === 'cost' ? 'inline-flex text-[13px] text-ink' : 'hidden text-[12px] text-ink-soft sm:inline-flex'} items-center justify-end gap-0.5 whitespace-nowrap text-right tabular-nums`}
+            {rowCells}
+          </div>
+        ) : (
+          <button
+            type="button"
+            data-usage-session={item.id}
+            onClick={() => void navigate(`/s/${item.id}`)}
+            className={`${grid} relative w-full rounded-md px-2 py-2.5 text-left transition-colors hover:bg-ink/[0.03] focus-visible:outline-2 focus-visible:outline-selected-ink pointer-coarse:min-h-11`}
           >
-            {unpricedZero ? '—' : formatCompactCostUsd(item.usage.cost_usd_estimated)}
-            {item.usage.cost_unknown ? (
-              <KnownSubtotalMarker label={unpricedZero ? t('usage.reliability.costUnknown') : undefined} />
-            ) : null}
-          </span>
-        </button>
+            {rowCells}
+          </button>
+        )}
       </li>
     );
   };
@@ -1004,7 +1032,14 @@ export function UsagePage({ onToggleSidebar }: { onToggleSidebar: () => void }) 
     for (const bucket of trend) {
       for (const entry of bucket.groups) {
         const k = usageSourceKey(entry, filters.groupBy);
-        if (!map.has(k)) map.set(k, entry);
+        const existing = map.get(k);
+        if (
+          existing === undefined ||
+          (usageSourceFilterValue(existing, filters.groupBy) === null &&
+            usageSourceFilterValue(entry, filters.groupBy) !== null)
+        ) {
+          map.set(k, entry);
+        }
       }
     }
     return map;

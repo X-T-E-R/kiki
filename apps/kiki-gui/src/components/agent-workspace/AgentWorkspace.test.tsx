@@ -4569,3 +4569,93 @@ it('useModelSwitchFlow exposes optimistic pendingSetting during direct switches,
     text: translate('en', 'subagent.effortChangeFailed', { detail: 'backend offline' }),
   });
 });
+
+it('useModelSwitchFlow validates effort against loaded catalog metadata without blocking unknown models, marks keepOriginal dismissed, and guards double-click recovery', async () => {
+  const refresh = vi.fn();
+  const switchesHandle = {
+    switches: [] as readonly QueuedModelSwitch[],
+    active: undefined,
+    setting: undefined,
+    dependency: undefined,
+    loading: false,
+    error: undefined,
+    refresh,
+  };
+  let resolveRecover!: () => void;
+  const switchClient: ModelSwitchFlowClient = {
+    switchAgentModel: vi.fn().mockResolvedValue({
+      operationId: 'op-ok',
+      agentId: 'main',
+      state: 'completed',
+      mode: 'direct',
+      fromModel: 'fixture/kiki-pro',
+      toModel: 'custom/unlisted-model',
+    }),
+    updateAgentModelSwitch: vi.fn(),
+    cancelAgentModelSwitch: vi.fn(),
+    recoverAgentModelSwitch: vi.fn().mockImplementation(
+      () => new Promise<void>((resolve) => { resolveRecover = resolve; }),
+    ),
+    getConfig: vi.fn().mockResolvedValue({}),
+    patchConfig: vi.fn().mockResolvedValue({}),
+  };
+
+  let flow!: UseModelSwitchFlowResult;
+  function Probe() {
+    flow = useModelSwitchFlow({
+      client: switchClient,
+      sessionId: 'session-validate',
+      agentId: 'main',
+      catalogItems: MODEL_SWITCH_CATALOG,
+      currentModel: 'fixture/kiki-pro',
+      carriedThinking: 'high',
+      switches: switchesHandle,
+      rawConfigModelSwitch: { default_mode: 'direct', confirm: false, rules: [] },
+    });
+    return null;
+  }
+
+  await act(async () => root.render(
+    <QueryClientProvider client={queries}>
+      <I18nProvider>
+        <Probe />
+      </I18nProvider>
+    </QueryClientProvider>,
+  ));
+  await settle();
+  harness.pushToast.mockClear();
+
+  // Unsupported effort for a loaded catalog model fails locally with a toast and never posts.
+  let blocked!: boolean;
+  await act(async () => {
+    blocked = await flow.applyEffortSetting('fixture/kiki-pro', 'max');
+  });
+  expect(blocked).toBe(false);
+  expect(switchClient.switchAgentModel).not.toHaveBeenCalled();
+  expect(harness.pushToast).toHaveBeenCalledWith(expect.objectContaining({
+    tone: 'error',
+    text: expect.stringContaining('max'),
+  }));
+
+  // Unknown models absent from the catalog are NOT blocked.
+  let allowedUnknown!: boolean;
+  await act(async () => {
+    allowedUnknown = await flow.applyEffortSetting('custom/unlisted-model', 'max');
+  });
+  expect(allowedUnknown).toBe(true);
+  expect(switchClient.switchAgentModel).toHaveBeenCalledTimes(1);
+
+  // Rapid double-click on keepOriginal sends only one recover request and marks operation dismissed on success.
+  expect(flow.isOperationDismissed('op-failed')).toBe(false);
+  await act(async () => {
+    flow.noticeActions.keepOriginal?.('op-failed');
+    flow.noticeActions.keepOriginal?.('op-failed');
+  });
+  expect(switchClient.recoverAgentModelSwitch).toHaveBeenCalledTimes(1);
+  await act(async () => {
+    resolveRecover();
+    await Promise.resolve();
+  });
+  await settle();
+  expect(flow.isOperationDismissed('op-failed')).toBe(true);
+});

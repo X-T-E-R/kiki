@@ -18,7 +18,14 @@ export function inlineVideoSupportedForProtocol(protocol: Protocol): boolean {
   return protocol !== 'openai' && protocol !== 'openai_responses';
 }
 
-export function inlineVideoPart(data: Uint8Array, mimeType: string): VideoURLPart {
+export function inlineVideoPart(
+  data: Uint8Array,
+  mimeType: string,
+  extras?: { readonly size?: number; readonly durationSeconds?: number },
+): VideoURLPart {
   const base64 = Buffer.from(data).toString('base64');
-  return { type: 'video_url', videoUrl: { url: `data:${mimeType};base64,${base64}` } };
+  return {
+    type: 'video_url',
+    videoUrl: { url: `data:${mimeType};base64,${base64}`, size: extras?.size, durationSeconds: extras?.durationSeconds },
+  };
 }

@@ -807,7 +807,7 @@ merge_all_available_skills = true
 # ##########################################################################
 
 [model_switch]
-default_mode = "direct"
+default_mode = "fresh"
 confirm = true
 rules = []
 

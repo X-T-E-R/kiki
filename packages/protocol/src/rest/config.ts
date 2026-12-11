@@ -75,7 +75,7 @@ export const modelSwitchRulesSchema = /* @__PURE__ */ z.array(modelSwitchRuleSch
 );
 
 export const modelSwitchConfigSchema = /* @__PURE__ */ z.object({
-  default_mode: modelSwitchModeSchema.default('direct'),
+  default_mode: modelSwitchModeSchema.default('fresh'),
   confirm: z.boolean().default(true),
   rules: modelSwitchRulesSchema.default([]),
 }).strict();

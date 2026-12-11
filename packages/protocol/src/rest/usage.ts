@@ -230,3 +230,68 @@ export const usageRescanStatusSchema = /* @__PURE__ */ z.object({
 });
 
 export type UsageRescanStatus = z.infer<typeof usageRescanStatusSchema>;
+
+export const usageImportSourceIdSchema = /* @__PURE__ */ z
+  .string()
+  .regex(/^[a-z0-9][a-z0-9._-]{0,62}$/)
+  .refine((value) => value !== 'peers', { message: 'peers is a reserved usage import source id' });
+
+export const usageImportSourceSummarySchema = /* @__PURE__ */ z.object({
+  source_id: usageImportSourceIdSchema,
+  label: z.string(),
+  host_id: z.string().optional(),
+  exported_at: z.number().int().nonnegative(),
+  imported_at: z.number().int().nonnegative().nullable(),
+  session_count: z.number().int().nonnegative(),
+  record_count: z.number().int().nonnegative(),
+  total_tokens: z.number().int().nonnegative(),
+  earliest_at: z.number().int().nonnegative().nullable(),
+  latest_at: z.number().int().nonnegative().nullable(),
+  ledger_bytes: z.number().int().nonnegative(),
+}).strict();
+
+export const usageImportListResponseSchema = /* @__PURE__ */ z.object({
+  sources: z.array(usageImportSourceSummarySchema),
+}).strict();
+
+const usageImportBooleanQuerySchema = /* @__PURE__ */ z.preprocess(
+  (value) => (typeof value === 'string' ? value !== 'false' : value),
+  z.boolean(),
+);
+
+export const usageImportExportQuerySchema = /* @__PURE__ */ z.object({
+  source_id: usageImportSourceIdSchema.optional(),
+  label: z.string().trim().min(1).max(80).optional(),
+  start_at: z.coerce.number().int().nonnegative().optional(),
+  end_at: z.coerce.number().int().nonnegative().optional(),
+  workspace_ids: z.array(z.string().trim().min(1).max(512)).min(1).max(1000).optional(),
+  session_ids: z.array(z.string().trim().min(1).max(512)).min(1).max(1000).optional(),
+  target_workspace_label: z.string().trim().min(1).max(200).optional(),
+  anonymize_workspaces: usageImportBooleanQuerySchema.optional(),
+}).strict().superRefine((value, ctx) => {
+  if (value.start_at !== undefined && value.end_at !== undefined && value.start_at >= value.end_at) {
+    ctx.addIssue({ code: 'custom', path: ['end_at'], message: 'end_at must be greater than start_at' });
+  }
+});
+
+export const usageImportBundleSchema = /* @__PURE__ */ z.object({
+  version: z.literal(1),
+  source_id: usageImportSourceIdSchema,
+  label: z.string().trim().min(1).max(80),
+  host_id: z.string().min(1).max(255).optional(),
+  exported_at: z.number().int().nonnegative(),
+  session_count: z.number().int().nonnegative(),
+  record_count: z.number().int().nonnegative(),
+  total_tokens: z.number().int().nonnegative(),
+  earliest_at: z.number().int().nonnegative().nullable(),
+  latest_at: z.number().int().nonnegative().nullable(),
+  pricing_overrides: z.record(z.string().trim().min(1).max(512), modelPriceOverrideSchema),
+  ledger_gzip_base64: z.string().min(1),
+}).strict();
+
+export const usageImportPeerTransferSchema = usageImportExportQuerySchema;
+
+export type UsageImportSourceSummary = z.infer<typeof usageImportSourceSummarySchema>;
+export type UsageImportExportQuery = z.infer<typeof usageImportExportQuerySchema>;
+export type UsageImportBundle = z.infer<typeof usageImportBundleSchema>;
+export type UsageImportPeerTransfer = z.infer<typeof usageImportPeerTransferSchema>;

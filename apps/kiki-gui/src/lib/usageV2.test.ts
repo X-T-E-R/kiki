@@ -546,6 +546,79 @@ describe('aggregateSourceRows', () => {
     );
     expect(rows[0]).toMatchObject({ totalTokens: 7, tokensUnknown: true, costUsdEstimated: 2 });
   });
+
+  it('backfills display value and filter when an earlier bucket had null model_alias for the same model key', () => {
+    const rows = aggregateSourceRows(
+      [
+        bucket(1000, [
+          group({
+            key: 'gateway-anthropic/step-5',
+            provider: null,
+            model_alias: null,
+            tokens: { input_other: 1_500_000, output: 0, input_cache_read: 0, input_cache_creation: 0 },
+            cost_usd_estimated: 1.25,
+          }),
+        ]),
+        bucket(2000, [
+          group({
+            key: 'gateway-anthropic/step-5',
+            provider: 'gateway-anthropic',
+            model_alias: 'gateway-anthropic/step-5',
+            tokens: { input_other: 70_000_000, output: 0, input_cache_read: 0, input_cache_creation: 0 },
+            cost_usd_estimated: 42.5,
+          }),
+        ]),
+      ],
+      'model',
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      key: 'gateway-anthropic/step-5',
+      value: 'gateway-anthropic/step-5',
+      totalTokens: 71_500_000,
+      costUsdEstimated: 43.75,
+      modelAliases: ['gateway-anthropic/step-5'],
+      filter: { field: 'model', value: 'gateway-anthropic/step-5' },
+    });
+  });
+
+  it('falls back to the non-unknown model key for display when every bucket has null model_alias without fabricating a filter', () => {
+    const rows = aggregateSourceRows(
+      [
+        bucket(1000, [
+          group({
+            key: 'gateway-anthropic/step-5',
+            provider: null,
+            model_alias: null,
+            tokens: { input_other: 71_500_000, output: 0, input_cache_read: 0, input_cache_creation: 0 },
+            cost_usd_estimated: 12,
+          }),
+          group({
+            key: 'unknown',
+            provider: null,
+            model_alias: null,
+            tokens: { input_other: 500, output: 0, input_cache_read: 0, input_cache_creation: 0 },
+            cost_usd_estimated: 0.2,
+          }),
+        ]),
+      ],
+      'model',
+    );
+    const step = rows.find((row) => row.key === 'gateway-anthropic/step-5')!;
+    expect(step).toMatchObject({
+      key: 'gateway-anthropic/step-5',
+      value: 'gateway-anthropic/step-5',
+      totalTokens: 71_500_000,
+      filter: null,
+      modelAliases: [],
+    });
+    const unknown = rows.find((row) => row.key === 'unknown')!;
+    expect(unknown).toMatchObject({
+      key: 'unknown',
+      value: null,
+      filter: null,
+    });
+  });
 });
 
 describe('usageSeriesKeys', () => {

@@ -29,12 +29,31 @@ export class ModelSwitchQueueStatus extends Event2<{ operationId: string; receip
   static override readonly schema = z.object({ operationId: z.string().min(1), receipt: z.custom<ModelSwitchReceipt>() });
 }
 
+export const MODEL_SWITCH_TERMINAL_RETENTION = 64;
+
+function evictRetiredModelSwitches(state: Map<string, QueuedModelSwitch>): void {
+  let terminalCount = 0;
+  for (const entry of state.values()) {
+    if (entry.receipt.state === 'failed' || entry.receipt.state === 'cancelled' || entry.receipt.state === 'completed') terminalCount++;
+  }
+  let excess = terminalCount - MODEL_SWITCH_TERMINAL_RETENTION;
+  if (excess <= 0) return;
+  for (const [operationId, entry] of state) {
+    if (excess <= 0) break;
+    if (entry.receipt.state === 'failed' || entry.receipt.state === 'cancelled') {
+      state.delete(operationId);
+      excess--;
+    }
+  }
+}
+
 export const modelSwitchQueueKey = defineState('prompt.modelSwitches', (): Map<string, QueuedModelSwitch> => new Map())
   .replayable({ schema: z.custom<Map<string, QueuedModelSwitch>>() })
   .on(ModelSwitchQueued, (state, event) => { state.set(event.entry.input.operationId, event.entry); })
   .on(ModelSwitchQueueStatus, (state, event) => {
     const entry = state.get(event.operationId);
     if (entry !== undefined) state.set(event.operationId, { ...entry, receipt: event.receipt });
+    evictRetiredModelSwitches(state);
   });
 
 registerEvent2Class(ModelSwitchQueued);

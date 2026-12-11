@@ -489,7 +489,11 @@ export class RemoteConnectionManager {
               undefined,
               dialer,
             );
-            return Math.max(1, Math.round(performance.now() - startedAt));
+            const probeRttMs = Math.max(1, Math.round(performance.now() - startedAt));
+            if (record.rttMs !== undefined && probeRttMs > record.rttMs) {
+              throw new Error('p2p_route_slower_than_current');
+            }
+            return probeRttMs;
           },
           onPromoted: (dialer, probeRttMs) => {
             const live = this.records.find((entry) => entry.id === id);
@@ -1871,7 +1875,6 @@ export class RemoteConnectionManager {
         try {
           const reverseRes = await tryReversePeerSocketForward(deadlineSignal);
           if (reverseRes !== undefined) {
-            this.reversePreferredUntil.set(id, Date.now() + 30_000);
             return reverseRes;
           }
         } catch (reverseError) {

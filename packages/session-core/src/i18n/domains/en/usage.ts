@@ -739,6 +739,7 @@ export const usageEn = {
   'usage.sessions.deepLinkChip': 'Located session',
   'usage.sessions.filtered': 'Filtered to {field} {value}.',
   'usage.sessions.hideRaw': 'Hide the original records',
+  'usage.sessions.imported': 'Imported',
   'usage.sessions.loadFailed': 'These sessions could not be loaded.',
   'usage.sessions.loadMore': 'Load more ({shown} of {total})',
   'usage.sessions.loadMoreFailed': 'Continue loading sessions',

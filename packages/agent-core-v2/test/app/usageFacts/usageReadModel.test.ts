@@ -683,6 +683,55 @@ describe('Usage source read model', () => {
     expect(fracPage2.sessions.map((item) => item.session.id)).toEqual([]);
   });
 
+  it('keeps a single non-null attribution when legacy records lack it, but nulls genuinely conflicting non-null values', async () => {
+    const dayAt = Date.parse('2026-11-25T10:00:00Z');
+    logs.append(SCOPE, 'wire.jsonl', {
+      type: 'usage.record', time: dayAt, model: 'gateway-x/step-5', provider: 'gateway-x', modelAlias: 'gateway-x/step-5',
+      agentId: 'main', turnId: 1, usageKnown: true, usage: usage(600),
+    });
+    logs.append(SCOPE, 'wire.jsonl', {
+      type: 'usage.record', time: dayAt + 60_000, model: 'gateway-x/step-5', provider: 'gateway-x', modelAlias: 'gateway-x/step-5',
+      agentId: 'main', turnId: 2, usageKnown: true, usage: usage(300),
+    });
+    await logs.flush();
+    await facts.summary(SCOPE);
+    await model.catalog(
+      [{ id: 'session', workspaceId: 'example', createdAt: 0, updatedAt: 1, archived: false, deleted: false }],
+      [{ source: SCOPE, workspaceId: 'example', sessionId: 'session' }],
+      true,
+    );
+    const dayQuery: UsageReadModelQuery = { ...query, granularity: 'day' };
+    const groupOf = async () => {
+      const result = await model.query(dayQuery);
+      const group = result.trend[0]?.groups.find((item) => item.key === 'gateway-x/step-5');
+      expect(group).toBeDefined();
+      return group!;
+    };
+    expect(await groupOf()).toMatchObject({ modelAlias: 'gateway-x/step-5', provider: 'gateway-x', usage: usage(900) });
+    const legacySource = 'retained:ephemeral:legacy:1:0';
+    const legacyPublish = {
+      start: 0,
+      checkpoint: { generation: 'legacy-1', offset: 1, size: 1, mtimeMs: 1, boundaryHash: '', valid: true },
+      journalSize: 1,
+      session: { id: legacySource, workspaceId: 'example', createdAt: dayAt, updatedAt: dayAt, archived: false, deleted: true, ephemeral: true, complete: true },
+    };
+    await model.apply({
+      source: legacySource,
+      progress: { batchStart: 0, offset: 1, ordinal: 1 },
+      records: [{ time: dayAt, model: 'gateway-x/step-5', usageKnown: true, usage: usage(50) }],
+      publish: legacyPublish,
+    });
+    expect(await groupOf()).toMatchObject({ modelAlias: 'gateway-x/step-5', provider: 'gateway-x', usage: usage(950) });
+    const conflictSource = 'retained:ephemeral:conflict:1:0';
+    await model.apply({
+      source: conflictSource,
+      progress: { batchStart: 0, offset: 1, ordinal: 1 },
+      records: [{ time: dayAt + 120_000, model: 'gateway-x/step-5', provider: 'other-gateway', modelAlias: 'other-alias', usageKnown: true, usage: usage(25) }],
+      publish: { ...legacyPublish, checkpoint: { ...legacyPublish.checkpoint, generation: 'conflict-1' }, session: { ...legacyPublish.session, id: conflictSource } },
+    });
+    expect(await groupOf()).toMatchObject({ modelAlias: null, provider: null, usage: usage(975) });
+  });
+
   it('retires idle read-only UsageReadModelWorker without retiring writable workers', async () => {
     const database = join(home, 'idle-usage.sqlite');
     const writer = new UsageReadModelWorker(database, true, undefined, 60);

@@ -44,7 +44,7 @@ export function modelSwitchPreferencesToToml(value: unknown, raw: unknown): unkn
 }
 
 registerConfigSection(MODEL_SWITCH_SECTION, ModelSwitchPreferencesConfigSchema, {
-  defaultValue: { defaultMode: 'direct', confirm: true, rules: [] },
+  defaultValue: ModelSwitchPreferencesConfigSchema.parse({}),
   fromToml: modelSwitchPreferencesFromToml,
   toToml: modelSwitchPreferencesToToml,
 });

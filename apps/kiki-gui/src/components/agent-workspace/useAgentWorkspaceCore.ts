@@ -49,6 +49,7 @@ import {
   type ExecutionChoice,
   type PendingComposerSubmission,
 } from '@kiki/session-core/composer';
+import { isNonRetryableModelSwitchError } from '@kiki/session-core/session/modelSwitchQueue';
 import {
   MAIN_AGENT_ID,
   type AgentForest,
@@ -936,13 +937,19 @@ export function useAgentWorkspaceCore(
     if (modelSwitches.setting !== undefined) {
       const setting = modelSwitches.setting;
       const failed = setting.receipt.error !== undefined || setting.receipt.state === 'failed';
-      return {
-        model: setting.input.model,
-        thinking: setting.input.thinking,
-        state: (failed ? 'failed' : execution.busy ? 'next_step' : 'applying') as 'failed' | 'next_step' | 'applying',
-        error: setting.receipt.error?.message,
-        onRetry: failed ? () => modelSwitchFlow.noticeActions.retry?.(setting.input.operationId) : undefined,
-      };
+      if (!failed || !modelSwitchFlow.isOperationDismissed(setting.input.operationId)) {
+        const retryable = failed && !isNonRetryableModelSwitchError(setting.receipt.error);
+        const busy = modelSwitchFlow.noticeActions.pendingOperationId === setting.input.operationId;
+        return {
+          model: setting.input.model,
+          thinking: setting.input.thinking,
+          state: (failed ? 'failed' : execution.busy ? 'next_step' : 'applying') as 'failed' | 'next_step' | 'applying',
+          error: setting.receipt.error?.message,
+          busy,
+          onRetry: retryable ? () => modelSwitchFlow.noticeActions.retry?.(setting.input.operationId) : undefined,
+          onDismiss: failed ? () => modelSwitchFlow.noticeActions.keepOriginal?.(setting.input.operationId) : undefined,
+        };
+      }
     }
     if (modelSwitchFlow.pendingSetting !== undefined) {
       return {
@@ -958,7 +965,7 @@ export function useAgentWorkspaceCore(
       };
     }
     return undefined;
-  }, [modelSwitches.setting, modelSwitchFlow.pendingSetting, execution.busy, execution.externalBindingSetting, modelSwitchFlow.noticeActions]);
+  }, [modelSwitches.setting, modelSwitchFlow.isOperationDismissed, modelSwitchFlow.pendingSetting, execution.busy, execution.externalBindingSetting, modelSwitchFlow.noticeActions]);
 
   const modelSwitchError = useMemo(
     () =>
@@ -1024,7 +1031,7 @@ export function useAgentWorkspaceCore(
     open: modelSwitchFlow.dialog !== undefined,
     fromModel: modelSwitchFlow.dialog?.fromModel ?? '',
     toModel: modelSwitchFlow.dialog?.toModel ?? '',
-    initialMode: modelSwitchFlow.dialog?.initialMode ?? 'direct',
+    initialMode: modelSwitchFlow.dialog?.initialMode ?? 'fresh',
     editing: modelSwitchFlow.dialog?.editingOperationId !== undefined,
     busy: execution.busy,
     submitting: modelSwitchFlow.submitting,

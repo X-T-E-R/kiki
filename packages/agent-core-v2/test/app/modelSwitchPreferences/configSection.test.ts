@@ -38,7 +38,7 @@ describe('model switch config section', () => {
   it('registers defaults without writing the file on read', async () => {
     const { config, storage } = createConfig();
     await config.ready;
-    expect(config.get(MODEL_SWITCH_SECTION)).toEqual({ defaultMode: 'direct', confirm: true, rules: [] });
+    expect(config.get(MODEL_SWITCH_SECTION)).toEqual({ defaultMode: 'fresh', confirm: true, rules: [] });
     expect(await storage.read('', 'config.toml')).toBeUndefined();
   });
 

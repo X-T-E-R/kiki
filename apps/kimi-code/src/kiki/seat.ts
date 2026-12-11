@@ -134,7 +134,7 @@ export function resolveSeatOnConnection(
 
 export async function daemonRequest<T>(
   connection: ServerConnection,
-  method: 'GET' | 'POST' | 'DELETE',
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE',
   path: string,
   body?: unknown,
 ): Promise<T> {

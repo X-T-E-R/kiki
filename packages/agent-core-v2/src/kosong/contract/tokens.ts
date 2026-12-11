@@ -84,6 +84,30 @@ export function estimateTokensForContentParts(parts: readonly ContentPart[]): nu
 }
 
 export const MEDIA_TOKEN_ESTIMATE = 2000;
+export const AUDIO_TOKENS_PER_SECOND = 32;
+export const VIDEO_TOKENS_PER_SECOND = 258;
+
+const AUDIO_TOKENS_PER_KIB = 8;
+const VIDEO_TOKENS_PER_KIB = 2;
+const DATA_URL_PREFIX = /^data:([^;,]*)(;base64)?,/;
+
+function mediaByteLength(part: { readonly url: string; readonly size?: number; readonly attachment?: { readonly size: number } }): number | undefined {
+  if (typeof part.size === 'number' && Number.isFinite(part.size) && part.size > 0) return part.size;
+  if (part.attachment !== undefined && Number.isFinite(part.attachment.size) && part.attachment.size > 0) return part.attachment.size;
+  const match = DATA_URL_PREFIX.exec(part.url);
+  if (match === null) return undefined;
+  const payload = part.url.length - match[0].length;
+  return match[2] === undefined ? payload : Math.floor((payload * 3) / 4);
+}
+
+function estimateAudioVideoTokens(meta: { readonly url: string; readonly size?: number; readonly attachment?: { readonly size: number }; readonly durationSeconds?: number }, tokensPerSecond: number, tokensPerKib: number): number {
+  if (typeof meta.durationSeconds === 'number' && Number.isFinite(meta.durationSeconds) && meta.durationSeconds > 0) {
+    return Math.max(MEDIA_TOKEN_ESTIMATE, Math.ceil(meta.durationSeconds * tokensPerSecond));
+  }
+  const bytes = mediaByteLength(meta);
+  if (bytes === undefined) return MEDIA_TOKEN_ESTIMATE;
+  return Math.max(MEDIA_TOKEN_ESTIMATE, Math.ceil((bytes / 1024) * tokensPerKib));
+}
 
 export function estimateTokensForContentPart(part: ContentPart): number {
   switch (part.type) {
@@ -92,9 +116,11 @@ export function estimateTokensForContentPart(part: ContentPart): number {
     case 'think':
       return estimateTokens(part.think);
     case 'image_url':
-    case 'audio_url':
-    case 'video_url':
       return MEDIA_TOKEN_ESTIMATE;
+    case 'audio_url':
+      return estimateAudioVideoTokens(part.audioUrl, AUDIO_TOKENS_PER_SECOND, AUDIO_TOKENS_PER_KIB);
+    case 'video_url':
+      return estimateAudioVideoTokens(part.videoUrl, VIDEO_TOKENS_PER_SECOND, VIDEO_TOKENS_PER_KIB);
     default: {
       const exhaustive: never = part;
       void exhaustive;

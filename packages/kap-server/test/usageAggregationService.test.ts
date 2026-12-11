@@ -30,6 +30,7 @@ import {
   RETAINED_USAGE_VERSION,
   RETAINED_USAGE_KEY,
   EPHEMERAL_USAGE_KEY,
+  IMPORTED_USAGE_INDEX_KEY,
   OPERATION_USAGE_KEY,
   type EphemeralUsageTotal,
   type RetainedDeletedSessionUsage,
@@ -345,6 +346,10 @@ function fixture(
       complete: true,
       scannedRecords: ephemeral.length,
     }),
+    listImportedUsageSources: async () => [],
+    putImportedUsageLedger: async () => { throw new Error('import is not used'); },
+    removeImportedUsageLedger: async () => false,
+    onDidChangeImportedUsage: () => ({ dispose: () => undefined }),
   };
   let price: number | undefined = 1;
   let priceObserver = () => {};
@@ -1877,6 +1882,7 @@ describe('UsageSourceTracker', () => {
       if (id === IAppendLogStore) return logs;
       if (id === ISessionIndexMirror) return stubSessionIndexMirror();
       if (id === IBootstrapService) return { scope: () => 'store' };
+      if (id === IRetainedUsageService) return { onDidChangeImportedUsage: () => ({ dispose: () => undefined }) };
       if (id === ILogService) return { warn: () => {} };
       throw new Error('unexpected service');
     } } } as unknown as Scope;
@@ -1938,6 +1944,7 @@ describe('UsageSourceTracker', () => {
       if (id === IAppendLogStore) return logs;
       if (id === ISessionIndexMirror) return stubSessionIndexMirror();
       if (id === IBootstrapService) return { scope: () => 'retained-store' };
+      if (id === IRetainedUsageService) return { onDidChangeImportedUsage: () => ({ dispose: () => undefined }) };
       throw new Error('unexpected service');
     } } } as unknown as Scope;
     const tracker = new UsageSourceTracker(core, () => ({ close: () => {}, on: () => {} }));
@@ -1952,7 +1959,7 @@ describe('UsageSourceTracker', () => {
       await logs.rewrite('retained-store', key, []);
       expect(changes).toEqual([{ kind: 'retained' }, { kind: 'retained' }]);
       expect(tracker.ready).toBe(true);
-      expect(watched).toEqual([`retained-store/${RETAINED_USAGE_KEY}`, `retained-store/${EPHEMERAL_USAGE_KEY}`, `retained-store/${OPERATION_USAGE_KEY}`]);
+      expect(watched).toEqual([`retained-store/${RETAINED_USAGE_KEY}`, `retained-store/${EPHEMERAL_USAGE_KEY}`, `retained-store/${OPERATION_USAGE_KEY}`, `retained-store/${IMPORTED_USAGE_INDEX_KEY}`]);
       changes.length = 0;
       await memory.append('retained-store', key, Buffer.from('{}\n'));
       expect(changes).toEqual([{ kind: 'retained' }]);
@@ -1981,6 +1988,7 @@ describe('UsageSourceTracker', () => {
       if (id === IAppendLogStore) return logs;
       if (id === ISessionIndexMirror) return stubSessionIndexMirror();
       if (id === IBootstrapService) return { scope: () => 'retained-store' };
+      if (id === IRetainedUsageService) return { onDidChangeImportedUsage: () => ({ dispose: () => undefined }) };
       throw new Error('unexpected service');
     } } } as unknown as Scope;
     const tracker = new UsageSourceTracker(core, () => ({ close: () => {}, on: () => {} }));
@@ -2017,6 +2025,7 @@ describe('UsageSourceTracker', () => {
         if (id === IAppendLogStore) return { registerProjection: () => ({ dispose() {} }), onDidWrite: writes.event };
         if (id === ISessionIndexMirror) return stubSessionIndexMirror();
         if (id === IBootstrapService) return { scope: () => 'store' };
+        if (id === IRetainedUsageService) return { onDidChangeImportedUsage: () => ({ dispose: () => undefined }) };
         if (id === ILogService) return { warn: () => { warnings++; } };
         throw new Error('unexpected service');
       } } } as unknown as Scope;

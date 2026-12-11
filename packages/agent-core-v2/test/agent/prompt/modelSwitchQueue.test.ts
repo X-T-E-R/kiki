@@ -1562,6 +1562,36 @@ describe('model switch control queue with real engine', () => {
     expect((await records(ctx)).filter((record) => record.type === 'agent.model_switch')).toHaveLength(1);
     expect(ctx.get(IAgentStateService).get(promptQueueKey).order).toHaveLength(0);
   });
+
+  it('rejects an unknown model at admission without persisting or executing', async () => {
+    const ctx = await host();
+    ctx.get(IAgentContextMemoryService).append({ role: 'user', content: [{ type: 'text', text: 'Existing task.' }], toolCalls: [] });
+    const svc = ctx.get(IAgentPromptService);
+    await expect(svc.switchModel({ operationId: 'bogus', model: 'missing/model', mode: 'compact' }))
+      .rejects.toMatchObject({ code: 'config.invalid' });
+    expect(svc.getModelSwitch('bogus')).toBeUndefined();
+    expect(svc.listModelSwitches()).toHaveLength(0);
+    await expect(svc.recoverModelSwitch('bogus', 'retry')).rejects.toMatchObject({ code: 'request.invalid' });
+    expect((await records(ctx)).filter((record) => record.type === 'prompt.model_switch_queued' || record.type === 'prompt.model_switch_status')).toHaveLength(0);
+    expect(ctx.llmCalls).toHaveLength(0);
+  });
+
+  it('retires a failed switch durably as cancelled when keeping the original binding', async () => {
+    const ctx = await host();
+    ctx.get(IAgentContextMemoryService).append({ role: 'user', content: [{ type: 'text', text: 'Existing task.' }], toolCalls: [] });
+    const svc = ctx.get(IAgentPromptService);
+    vi.spyOn(ctx.get(IAgentFullCompactionService), 'prepareSummary').mockRejectedValueOnce(new Error('offline'));
+    expect(await svc.switchModel({ operationId: 'dismissed', model: NEW, mode: 'compact' })).toMatchObject({ state: 'failed' });
+    expect(await svc.recoverModelSwitch('dismissed', 'keep_original')).toMatchObject({ state: 'cancelled' });
+    expect(svc.getModelSwitch('dismissed')).toMatchObject({ state: 'cancelled' });
+    const journal = await records(ctx);
+    const cold = await host();
+    await cold.restore(journal);
+    const restored = cold.get(IAgentPromptService);
+    expect(restored.getModelSwitch('dismissed')).toMatchObject({ state: 'cancelled' });
+    await expect(restored.recoverModelSwitch('dismissed', 'retry')).rejects.toMatchObject({ code: 'request.invalid' });
+    expect(cold.llmCalls).toHaveLength(0);
+  });
 });
 
 describe('prompt identity and recovery boundaries', () => {
@@ -1765,8 +1795,9 @@ describe('model switch recovery actions', () => {
     const svc = ctx.get(IAgentPromptService);
     scripted.mockNextResponse({ type: 'text', text: 'Initial assistant output.' });
     await (await svc.enqueue({ id: 'seed-turn', message: { role: 'user', content: [{ type: 'text', text: 'Start conversation.' }], toolCalls: [] } })).completion;
-    expect(await svc.switchModel({ operationId: 'invalid-compact', model: 'missing/model', mode: 'compact' }))
-      .toMatchObject({ state: 'failed' });
+    await expect(svc.switchModel({ operationId: 'invalid-compact', model: 'missing/model', mode: 'compact' }))
+      .rejects.toMatchObject({ code: 'config.invalid' });
+    expect(svc.getModelSwitch('invalid-compact')).toBeUndefined();
     expect(summaryCalls).toBe(0);
     const input = { operationId: 'slow-compact', model: NEW, mode: 'compact' as const };
     try {

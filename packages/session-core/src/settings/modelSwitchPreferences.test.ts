@@ -15,14 +15,14 @@ const rule = (id: string, patch: Partial<ModelSwitchPreferenceRule> = {}): Model
   id, enabled: true, mode: 'fresh', ...patch,
 });
 const preferences = (rules: readonly ModelSwitchPreferenceRule[] = []): ModelSwitchPreferences => ({
-  defaultMode: 'direct', confirm: true, rules,
+  defaultMode: 'fresh', confirm: true, rules,
 });
 
 const from = 'example/Source-v2';
 const to = 'example/target-v3';
 
 describe('model switch preferences', () => {
-  it('starts with direct, confirmation and no hidden rules; wire conversion preserves nested order and optional fields', () => {
+  it('starts with fresh, confirmation and no hidden rules; wire conversion preserves nested order and optional fields', () => {
     expect(readModelSwitchPreferences()).toEqual(preferences());
     const wire = {
       default_mode: 'compact' as const, confirm: false,
@@ -69,7 +69,7 @@ describe('model switch preferences', () => {
     expect(resolveModelSwitchPreferences({ ...prefs, confirm: false }, from, to).confirm).toBe(false);
     expect(resolveModelSwitchPreferences(preferences([rules[3]!, rules[2]!]), from, to)).toEqual({ mode: 'compact', confirm: false, matchedRuleId: 'second', matchedRuleIndex: 0 });
     expect(resolveModelSwitchPreferences(prefs, from, to, 'direct').mode).toBe('direct');
-    expect(resolveModelSwitchPreferences(preferences([rules[1]!]), from, to)).toMatchObject({ mode: 'direct', confirm: true, matchedRuleId: undefined });
+    expect(resolveModelSwitchPreferences(preferences([rules[1]!]), from, to)).toMatchObject({ mode: 'fresh', confirm: true, matchedRuleId: undefined });
   });
 
   it('remember updates only the first matching rule mode and confirmation without changing defaults or other rules', () => {
@@ -84,13 +84,13 @@ describe('model switch preferences', () => {
   it('remember falls back to defaults while leaving exceptions and the accepted value snapshot unchanged', () => {
     const prefs = preferences([rule('exception', { fromModels: ['other/model'] })]);
     const accepted = resolveModelSwitchPreferences(prefs, from, to, 'compact');
-    const remembered = rememberModelSwitchChoice(prefs, from, to, 'fresh');
-    expect(remembered).toEqual({ ...prefs, defaultMode: 'fresh', confirm: false });
+    const remembered = rememberModelSwitchChoice(prefs, from, to, 'direct');
+    expect(remembered).toEqual({ ...prefs, defaultMode: 'direct', confirm: false });
     expect(remembered.rules).toEqual(prefs.rules);
-    expect(resolveModelSwitchPreferences(remembered, from, to)).toMatchObject({ mode: 'fresh', confirm: false });
+    expect(resolveModelSwitchPreferences(remembered, from, to)).toMatchObject({ mode: 'direct', confirm: false });
     expect(resolveModelSwitchPreferences(remembered, 'other/model', to)).toMatchObject({ mode: 'fresh', confirm: false, matchedRuleId: 'exception' });
     expect(accepted).toMatchObject({ mode: 'compact', confirm: true, matchedRuleId: undefined });
-    expect(prefs.defaultMode).toBe('direct');
+    expect(prefs.defaultMode).toBe('fresh');
   });
 
   it('rejects invalid drafts on serialization rather than writing invalid side lists or duplicate IDs', () => {

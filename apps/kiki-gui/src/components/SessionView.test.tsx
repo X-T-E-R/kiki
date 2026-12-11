@@ -1679,17 +1679,38 @@ describe('nowReceiptDecision', () => {
 });
 
 describe('sessionHasStartedConversation', () => {
-  it('treats a loaded transcript with no user messages as empty', () => {
+  it('treats a loaded transcript with no conversation blocks and no older history as empty', () => {
     expect(sessionHasStartedConversation([])).toBe(false);
+    expect(sessionHasStartedConversation([], false)).toBe(false);
     expect(sessionHasStartedConversation([
       { kind: 'notice', id: 'notice-1', text: 'ready', tone: 'neutral' },
-    ])).toBe(false);
+    ], false)).toBe(false);
   });
 
-  it('treats any user message as a started conversation', () => {
+  it('treats hasMoreHistory as a started conversation even with an empty or notice-only tail', () => {
+    expect(sessionHasStartedConversation([], true)).toBe(true);
+    expect(sessionHasStartedConversation([
+      { kind: 'notice', id: 'notice-1', text: 'ready', tone: 'neutral' },
+    ], true)).toBe(true);
+  });
+
+  it('treats user, assistant, tool, and compaction tail blocks as a started conversation', () => {
     expect(sessionHasStartedConversation([
       { kind: 'user', id: 'user-1', text: 'hello', createdAt: '2026-08-23T00:00:00.000Z' },
     ])).toBe(true);
+    expect(sessionHasStartedConversation([
+      { kind: 'assistant', id: 'asst-1', text: 'scheduled summary', streaming: false, createdAt: '2026-12-11T00:00:00.000Z' },
+    ], false)).toBe(true);
+    expect(sessionHasStartedConversation([
+      {
+        kind: 'tool', id: 'tool-1', toolCallId: 'tc-1', name: 'Read', argsText: '{}', args: {},
+        display: undefined, description: undefined, status: 'done', output: 'ok',
+        isError: false, durationMs: 12, progressText: undefined,
+      },
+    ], false)).toBe(true);
+    expect(sessionHasStartedConversation([
+      { kind: 'notice', id: 'compact-1', text: 'Compacted', tone: 'neutral', compactionPhase: 'completed' },
+    ], false)).toBe(true);
   });
 });
 

@@ -114,6 +114,13 @@ export function renderMemoryWorkingSet(
       totalNonAscii = nextNonAscii;
     }
   }
+  if (selected.length > 1) {
+    const paired = selected.map((entry, index) => ({ entry, unit: selectedUnits[index]! }))
+      .toSorted((a, b) => a.entry.id.localeCompare(b.entry.id));
+    for (const [index, item] of paired.entries()) {
+      selectedUnits[index] = item.unit;
+    }
+  }
   const text = `${header}${selectedUnits.join('\n')}${footer}`;
   const finalTokens = Math.ceil(totalAscii / 4) + totalNonAscii;
   const deadlines = snapshot.entries.filter((entry) => entry.status === 'active' && hostVisible(entry)).flatMap((entry) => entry.validity?.until === undefined ? [] : [Date.parse(entry.validity.until)]).filter((until) => until > now);
