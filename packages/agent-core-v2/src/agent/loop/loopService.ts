@@ -1651,7 +1651,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
           retryYieldSignal: steerSignal,
           thinkingEffort,
           responseFormat: continuationBudget.job?.seed.responseFormat,
-          source: { type: 'turn', turnId, step: currentStep },
+          source: { type: 'turn', turnId, step: currentStep, origin: continuationBudget.job?.seed.origin },
           onRequestAttempt: () => { continuationBudget.deliveryPhase = 'sent_outcome_unknown'; },
           onAttemptRetry: (mode) => {
             streamParts.retryAttempt(mode);
@@ -1796,7 +1796,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
           {
             messages: snapshot,
             retry: 'never',
-            source: { type: 'turn', turnId, step: currentStep },
+            source: { type: 'turn', turnId, step: currentStep, origin: continuationBudget.job?.seed.origin },
             onAttemptRetry: (mode) => {
               streamParts.retryAttempt(mode);
             },

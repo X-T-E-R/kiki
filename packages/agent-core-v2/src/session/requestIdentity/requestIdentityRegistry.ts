@@ -26,6 +26,8 @@ interface TurnIdentity {
   readonly parentTurnId?: string;
   readonly rootTurnId?: string;
   readonly threadId?: string;
+  readonly turnStartedAtUnixMs?: number;
+  readonly turnTrigger?: string;
   turnState?: string;
 }
 
@@ -40,6 +42,10 @@ export interface RequestIdentitySnapshot {
   readonly rootTurnId?: string;
   readonly parentThreadId?: string;
   readonly windowId?: string;
+  readonly windowNumber?: number;
+  readonly contextWindowId?: string;
+  readonly turnStartedAtUnixMs?: number;
+  readonly turnTrigger?: string;
   readonly turnState?: string;
   setTurnState(value: string): void;
 }
@@ -89,8 +95,11 @@ export interface IRequestIdentityRegistry {
     readonly rootTurnKey?: string;
     readonly compactionWindow: number;
     readonly logicalIdKind: 'uuidv7' | 'uuidv4';
+    readonly turnTrigger?: string;
+    readonly inheritedTurnTrigger?: string;
     readonly dimensions?: RequestIdentityDimensions;
   }): Promise<RequestIdentitySnapshot>;
+  turnTrigger?(agentId: string, turnKey: string): string | undefined;
 }
 
 export interface RequestIdentityDimensions {
@@ -132,6 +141,13 @@ export class RequestIdentityRegistry implements IRequestIdentityRegistry {
     @IAtomicDocumentStore private readonly docs: IAtomicDocumentStore,
   ) {}
 
+  turnTrigger(agentId: string, turnKey: string): string | undefined {
+    return (
+      this.turnByAgent.get(agentId)?.get(turnKey)?.turnTrigger ??
+      this.latestTurnByAgent.get(agentId)?.turnTrigger
+    );
+  }
+
   async snapshot(input: {
     readonly agentId: string;
     readonly turnKey: string;
@@ -141,6 +157,8 @@ export class RequestIdentityRegistry implements IRequestIdentityRegistry {
     readonly rootTurnKey?: string;
     readonly compactionWindow: number;
     readonly logicalIdKind: 'uuidv7' | 'uuidv4';
+    readonly turnTrigger?: string;
+    readonly inheritedTurnTrigger?: string;
     readonly dimensions?: RequestIdentityDimensions;
   }): Promise<RequestIdentitySnapshot> {
     const dimensions = input.dimensions ?? ALL_IDENTITY_DIMENSIONS;
@@ -148,11 +166,23 @@ export class RequestIdentityRegistry implements IRequestIdentityRegistry {
       ? await this.installation.get()
       : undefined;
     const identitySeed = installationId ?? this.session.sessionId;
+    const needsCreatedAt =
+      dimensions.sharedSessionIdentity ||
+      dimensions.threadIdentity ||
+      dimensions.agentSessionIdentity ||
+      (dimensions.logicalRequestIdentity && input.logicalIdKind === 'uuidv7');
+    const rawCreatedAt = needsCreatedAt
+      ? await (this.createdAt ??= this.metadata.read().then((meta) => meta.createdAt))
+      : 0;
     const sessionCreatedAt =
-      dimensions.logicalRequestIdentity && input.logicalIdKind === 'uuidv7'
-        ? await (this.createdAt ??= this.metadata.read().then((meta) => meta.createdAt))
-        : 0;
-    const { sharedSessionId, threadId, agentSessionId } = sessionIdentityParts(identitySeed, this.session.sessionId, input.agentId, dimensions);
+      typeof rawCreatedAt === 'number' && Number.isFinite(rawCreatedAt) ? rawCreatedAt : 0;
+    const { sharedSessionId, threadId, agentSessionId } = sessionIdentityParts(
+      identitySeed,
+      this.session.sessionId,
+      input.agentId,
+      dimensions,
+      sessionCreatedAt,
+    );
     const needsTurn =
       dimensions.logicalRequestIdentity || dimensions.turnIndex || dimensions.turnState;
     let turn: TurnIdentity | undefined;
@@ -170,7 +200,10 @@ export class RequestIdentityRegistry implements IRequestIdentityRegistry {
         const parent =
           input.parentAgentId === undefined
             ? undefined
-            : this.latestTurnByAgent.get(input.parentAgentId);
+            : (input.parentTurnKey === undefined
+                ? undefined
+                : this.turnByAgent.get(input.parentAgentId)?.get(input.parentTurnKey)) ??
+              this.latestTurnByAgent.get(input.parentAgentId);
         turn = {
           logicalId: dimensions.logicalRequestIdentity
             ? logicalTurnId(
@@ -210,6 +243,9 @@ export class RequestIdentityRegistry implements IRequestIdentityRegistry {
                 )
               : (parent?.rootTurnId ?? parent?.logicalId),
           threadId,
+          turnStartedAtUnixMs: Date.now(),
+          turnTrigger:
+            input.turnTrigger ?? parent?.turnTrigger ?? input.inheritedTurnTrigger ?? 'user',
         };
         turns.set(input.turnKey, turn);
         this.latestTurnByAgent.set(input.agentId, turn);
@@ -230,15 +266,36 @@ export class RequestIdentityRegistry implements IRequestIdentityRegistry {
           : (this.latestTurnByAgent.get(input.parentAgentId)?.threadId ??
             (input.parentAgentId === 'main'
               ? (sharedSessionId ??
-                stableUuid(identitySeed, this.session.sessionId, 'thread', input.parentAgentId))
-              : stableUuid(
+                stableUuidV7(
+                  sessionCreatedAt,
+                  identitySeed,
+                  this.session.sessionId,
+                  'thread',
+                  input.parentAgentId,
+                ))
+              : stableUuidV7(
+                  sessionCreatedAt,
                   identitySeed,
                   this.session.sessionId,
                   'thread',
                   input.parentAgentId,
                 ))),
       windowId:
-        threadId === undefined ? undefined : `${threadId}:${String(input.compactionWindow + 1)}`,
+        threadId === undefined ? undefined : `${threadId}:${String(input.compactionWindow)}`,
+      windowNumber: threadId === undefined ? undefined : input.compactionWindow,
+      contextWindowId:
+        threadId === undefined
+          ? undefined
+          : stableUuidV7(
+              sessionCreatedAt + input.compactionWindow,
+              identitySeed,
+              this.session.sessionId,
+              'context-window',
+              input.agentId,
+              String(input.compactionWindow),
+            ),
+      turnStartedAtUnixMs: turn?.turnStartedAtUnixMs,
+      turnTrigger: turn?.turnTrigger,
       turnState: turn?.turnState,
       setTurnState: (value) => {
         if (turn === undefined || !dimensions.turnState) return;
@@ -279,12 +336,23 @@ export class RequestIdentityRegistry implements IRequestIdentityRegistry {
   }
 }
 
-function sessionIdentityParts(seed: string, sessionId: string, agentId: string, dimensions: RequestIdentityDimensions) {
-  const sharedSessionId = dimensions.sharedSessionIdentity ? stableUuid(seed, sessionId, 'shared-session') : undefined;
-  const threadId = dimensions.threadIdentity
-    ? (agentId === 'main' ? sharedSessionId : undefined) ?? stableUuid(seed, sessionId, 'thread', agentId)
+function sessionIdentityParts(
+  seed: string,
+  sessionId: string,
+  agentId: string,
+  dimensions: RequestIdentityDimensions,
+  sessionCreatedAt: number,
+) {
+  const sharedSessionId = dimensions.sharedSessionIdentity
+    ? stableUuidV7(sessionCreatedAt, seed, sessionId, 'shared-session')
     : undefined;
-  const agentSessionId = dimensions.agentSessionIdentity ? stableUuid(seed, sessionId, 'agent-session', agentId) : undefined;
+  const threadId = dimensions.threadIdentity
+    ? (agentId === 'main' ? sharedSessionId : undefined) ??
+      stableUuidV7(sessionCreatedAt, seed, sessionId, 'thread', agentId)
+    : undefined;
+  const agentSessionId = dimensions.agentSessionIdentity
+    ? stableUuidV7(sessionCreatedAt, seed, sessionId, 'agent-session', agentId)
+    : undefined;
   return { sharedSessionId, threadId, agentSessionId };
 }
 
@@ -296,23 +364,53 @@ export function operationRequestIdentity(input: {
   readonly turnKey: string;
   readonly logicalIdKind: 'uuidv7' | 'uuidv4';
   readonly turnIndex: boolean;
+  readonly sessionCreatedAt?: number;
+  readonly turnTrigger?: string;
 }): RequestIdentitySnapshot {
   const { installationId, sessionId, agentId, turnKey, logicalIdKind, turnIndex } = input;
-  const parts = sessionIdentityParts(installationId, sessionId, agentId, ALL_IDENTITY_DIMENSIONS);
+  const createdAt =
+    typeof input.sessionCreatedAt === 'number' && Number.isFinite(input.sessionCreatedAt)
+      ? input.sessionCreatedAt
+      : 0;
+  const parts = sessionIdentityParts(
+    installationId,
+    sessionId,
+    agentId,
+    ALL_IDENTITY_DIMENSIONS,
+    createdAt,
+  );
   return {
     ...parts,
     installationId,
-    agentSessionId: turnIndex ? stableUuid(installationId, sessionId, 'operation-agent-session', agentId, turnKey) : parts.agentSessionId,
-    windowId: `${parts.threadId}:1`,
-    logicalId: logicalTurnId(logicalIdKind, turnKey, 0, installationId, sessionId, agentId),
+    agentSessionId: turnIndex
+      ? stableUuidV7(createdAt, installationId, sessionId, 'operation-agent-session', agentId, turnKey)
+      : parts.agentSessionId,
+    windowId: `${parts.threadId}:0`,
+    windowNumber: 0,
+    contextWindowId: stableUuidV7(
+      createdAt,
+      installationId,
+      sessionId,
+      'context-window',
+      agentId,
+      '0',
+    ),
+    logicalId: logicalTurnId(logicalIdKind, turnKey, createdAt, installationId, sessionId, agentId),
     turnIndex: turnIndex ? 1 : undefined,
+    turnStartedAtUnixMs: Date.now(),
+    turnTrigger: input.turnTrigger,
     setTurnState: () => undefined,
   };
 }
 
-function stableUuid(...parts: readonly string[]): string {
+function stableUuidV7(timestampMs: number, ...parts: readonly string[]): string {
   const bytes = createHash('sha256').update(parts.join('\u0000')).digest().subarray(0, 16);
-  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  let time = BigInt(Math.max(0, Math.trunc(timestampMs)));
+  for (let index = 5; index >= 0; index -= 1) {
+    bytes[index] = Number(time & 0xffn);
+    time >>= 8n;
+  }
+  bytes[6] = (bytes[6]! & 0x0f) | 0x70;
   bytes[8] = (bytes[8]! & 0x3f) | 0x80;
   return bytes.toString('hex').replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/u, '$1-$2-$3-$4-$5');
 }

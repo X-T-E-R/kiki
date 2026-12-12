@@ -23,6 +23,7 @@ export const REQUEST_IDENTITY_TEMPLATE_VARIABLES = [
   'stainless_arch',
   'grok_os',
   'grok_arch',
+  'terminal',
 ] as const;
 
 export type RequestIdentityTemplateVariable = (typeof REQUEST_IDENTITY_TEMPLATE_VARIABLES)[number];
@@ -75,7 +76,7 @@ export const REQUEST_IDENTITY_TRACK_SEEDS: readonly RequestIdentityTrackSeed[] =
     id: 'codex_cli',
     npmPackage: '@openai/codex',
     cliCommand: 'codex',
-    builtin: { version: '0.159.2', origin: 'builtin', source_detail: '@openai/codex', at: SEEDED_AT },
+    builtin: { version: '0.177.3', origin: 'builtin', source_detail: '@openai/codex', at: SEEDED_AT },
   },
   {
     id: 'claude_code',
@@ -116,7 +117,7 @@ export const BUILTIN_REQUEST_IDENTITY_PROFILES: readonly RequestIdentityProfile[
     base_preset: 'codex_compatible',
     track: 'codex_cli',
     version: { mode: 'track' },
-    user_agent: 'codex_cli_rs/{version} ({os_type} {os_version}; {arch})',
+    user_agent: 'codex_cli_rs/{version} ({os_type} {os_version}; {arch}) {terminal}',
     headers: [
       { name: 'originator', value: 'codex_cli_rs' },
       { name: 'version', value: '{version}' },
@@ -324,14 +325,35 @@ function templateValues(
     model: context.model,
     os_type: context.platform === 'win32' ? 'Windows' : context.platform === 'darwin' ? 'Mac OS' : context.platform === 'linux' ? 'Linux' : context.platform,
     os_version: context.osRelease,
-    arch: context.arch === 'x64' ? 'x86_64' : context.arch === 'ia32' ? 'x86' : context.arch,
+    arch: context.arch === 'x64' ? 'x86_64' : context.arch === 'arm64' ? 'aarch64' : context.arch === 'ia32' ? 'x86' : context.arch,
     platform: context.platform,
     node_arch: context.arch,
     stainless_os: context.platform === 'win32' ? 'Windows' : context.platform === 'darwin' ? 'MacOS' : context.platform === 'linux' ? 'Linux' : `Other:${context.platform}`,
     stainless_arch: context.arch,
     grok_os: context.platform === 'win32' ? 'windows' : context.platform === 'darwin' ? 'macos' : context.platform,
     grok_arch: context.arch === 'x64' ? 'x86_64' : context.arch === 'arm64' ? 'aarch64' : context.arch,
+    terminal: codexTerminalToken(),
   };
+}
+
+/** Resolves a sanitized Codex-compatible terminal token for User-Agent suffixes. */
+export function codexTerminalToken(env: NodeJS.ProcessEnv = process.env): string {
+  const termProgram = env['TERM_PROGRAM']?.trim();
+  if (termProgram !== undefined && termProgram.length > 0) {
+    const version = env['TERM_PROGRAM_VERSION']?.trim();
+    const raw = version !== undefined && version.length > 0 ? `${termProgram}/${version}` : termProgram;
+    return sanitizeTerminalToken(raw);
+  }
+  const wtSession = env['WT_SESSION']?.trim();
+  if (wtSession !== undefined && wtSession.length > 0) return 'WindowsTerminal';
+  const term = env['TERM']?.trim();
+  if (term !== undefined && term.length > 0) return sanitizeTerminalToken(term);
+  return 'unknown';
+}
+
+function sanitizeTerminalToken(value: string): string {
+  const sanitized = value.replaceAll(/[^A-Za-z0-9._/-]/gu, '_');
+  return sanitized.length > 0 ? sanitized : 'unknown';
 }
 
 export function renderTemplate(template: string, values: Readonly<Record<string, string>>): string {

@@ -219,7 +219,6 @@ export function createOpenAICodexMethod(fetchImpl: typeof fetch = fetch): OAuthD
     const accountId = openaiCodexAccountId(accessToken);
     return {
       originator: 'kiki',
-      'OpenAI-Beta': 'responses=experimental',
       ...(accountId === undefined ? {} : { 'chatgpt-account-id': accountId }),
     };
   };

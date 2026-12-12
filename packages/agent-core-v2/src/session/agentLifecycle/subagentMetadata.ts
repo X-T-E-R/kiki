@@ -6,6 +6,7 @@ const AGENT_WORKSPACE_ROOTS_LABEL = 'agentWorkspaceRoots';
 const REQUEST_IDENTITY_PARENT_TURN_LABEL = 'requestIdentityParentTurn';
 const REQUEST_IDENTITY_ROOT_AGENT_LABEL = 'requestIdentityRootAgent';
 const REQUEST_IDENTITY_ROOT_TURN_LABEL = 'requestIdentityRootTurn';
+const REQUEST_IDENTITY_TURN_TRIGGER_LABEL = 'requestIdentityTurnTrigger';
 
 /** `agentLifecycle` domain — persisted subagent relationship labels: the helpers that record and read
  *  the requester → subagent relationship without making the flat lifecycle registry interpret
@@ -72,13 +73,19 @@ export function requestIdentitySpawnLabels(
   parentAgentId: string,
   parentTurnId: number,
   parentMeta: AgentMeta | undefined,
+  parentTurnTrigger?: string,
 ): Readonly<Record<string, string>> {
+  const inheritedTurnTrigger =
+    parentTurnTrigger ?? parentMeta?.labels?.[REQUEST_IDENTITY_TURN_TRIGGER_LABEL];
   return {
     [REQUEST_IDENTITY_PARENT_TURN_LABEL]: String(parentTurnId),
     [REQUEST_IDENTITY_ROOT_AGENT_LABEL]:
       parentMeta?.labels?.[REQUEST_IDENTITY_ROOT_AGENT_LABEL] ?? parentAgentId,
     [REQUEST_IDENTITY_ROOT_TURN_LABEL]:
       parentMeta?.labels?.[REQUEST_IDENTITY_ROOT_TURN_LABEL] ?? String(parentTurnId),
+    ...(inheritedTurnTrigger === undefined
+      ? {}
+      : { [REQUEST_IDENTITY_TURN_TRIGGER_LABEL]: inheritedTurnTrigger }),
   };
 }
 
@@ -86,14 +93,17 @@ export function requestIdentitySpawnContext(meta: AgentMeta | undefined): {
   readonly parentTurnKey?: string;
   readonly rootAgentId?: string;
   readonly rootTurnKey?: string;
+  readonly inheritedTurnTrigger?: string;
 } {
   const parentTurn = meta?.labels?.[REQUEST_IDENTITY_PARENT_TURN_LABEL];
   const rootAgentId = meta?.labels?.[REQUEST_IDENTITY_ROOT_AGENT_LABEL];
   const rootTurn = meta?.labels?.[REQUEST_IDENTITY_ROOT_TURN_LABEL];
+  const inheritedTurnTrigger = meta?.labels?.[REQUEST_IDENTITY_TURN_TRIGGER_LABEL];
   return {
     parentTurnKey: parentTurn === undefined ? undefined : `turn:${parentTurn}`,
     rootAgentId,
     rootTurnKey: rootTurn === undefined ? undefined : `turn:${rootTurn}`,
+    inheritedTurnTrigger,
   };
 }
 

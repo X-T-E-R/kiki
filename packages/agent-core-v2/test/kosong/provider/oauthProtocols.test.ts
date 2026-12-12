@@ -116,7 +116,7 @@ describe('managed OAuth through the real model request consumers', () => {
       expect(request.headers.get('authorization')).toBe(`Bearer ${refreshed}`);
       expect(request.headers.get('chatgpt-account-id')).toBe('account-example');
       expect(request.headers.get('originator')).toBe('codex_cli_rs');
-      expect(request.headers.get('user-agent')).toMatch(/^codex_cli_rs\/0\.159\.2 /);
+      expect(request.headers.get('user-agent')).toMatch(/^codex_cli_rs\/0\.177\.3 \(Linux 6\.1; x86_64\) .+$/u);
       expect(request.headers.get('session-id')).toBe('session-example');
       expect(request.headers.get('thread-id')).toBe('thread-example');
       const body = await request.json() as Record<string, unknown>;

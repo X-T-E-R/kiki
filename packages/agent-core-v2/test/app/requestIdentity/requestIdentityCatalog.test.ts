@@ -209,8 +209,8 @@ describe('RequestIdentityCatalog preview', () => {
   it('renders the exact values a Codex request sends, marking per-request identifiers', async () => {
     const { catalog } = createCatalog();
     const preview = await catalog.preview({ profile: 'codex', protocol: 'openai_responses', model: 'gpt-example' });
-    expect(preview.version).toBe('0.159.2');
-    expect(preview.headers).toContainEqual(expect.objectContaining({ name: 'User-Agent', value: expect.stringMatching(/^codex_cli_rs\/0\.159\.2 \(Linux .+; x86_64\)$/u), kind: 'static', origin: 'profile' }));
+    expect(preview.version).toBe('0.177.3');
+    expect(preview.headers).toContainEqual(expect.objectContaining({ name: 'User-Agent', value: expect.stringMatching(/^codex_cli_rs\/0\.177\.3 \(Linux .+; x86_64\) .+$/u), kind: 'static', origin: 'profile' }));
     expect(preview.headers).toContainEqual(expect.objectContaining({ name: 'session-id', kind: 'per_request', origin: 'lineage' }));
     expect(preview.params['client_metadata']).toContain('installation_id');
   });
@@ -225,7 +225,7 @@ describe('RequestIdentityCatalog preview', () => {
       sessionId: 's',
       agentId: 'main',
       headers: {
-        'User-Agent': 'codex_cli_rs/0.159.2 (Linux 6.1; x86_64)',
+        'User-Agent': 'codex_cli_rs/0.177.3 (Linux 6.1; x86_64)',
         Authorization: 'Bearer sk-live',
         'x-api-key': 'sk-live',
         Cookie: 'session=1',
@@ -239,7 +239,7 @@ describe('RequestIdentityCatalog preview', () => {
       suppressedUserAgent: false,
     });
     const [observation] = catalog.observations();
-    expect(observation?.headers).toEqual([{ name: 'User-Agent', value: 'codex_cli_rs/0.159.2 (Linux 6.1; x86_64)' }]);
+    expect(observation?.headers).toEqual([{ name: 'User-Agent', value: 'codex_cli_rs/0.177.3 (Linux 6.1; x86_64)' }]);
     expect(observation?.params).toEqual({ service_tier: 'priority' });
     expect(observation?.profile).toBe('codex');
   });
@@ -280,16 +280,16 @@ describe('RequestIdentityCatalog release tracks', () => {
   it('stages an npm release as a candidate and changes nothing until it is applied', async () => {
     const { catalog } = createCatalog({ responses: { [CODEX_NPM]: codexRelease('0.160.0') } });
     const checked = await catalog.checkTrack('codex_cli', 'npm');
-    expect(checked.current.version).toBe('0.159.2');
+    expect(checked.current.version).toBe('0.177.3');
     expect(checked.candidate).toMatchObject({ version: '0.160.0', origin: 'npm', source_detail: '@openai/codex' });
     expect(checked.last_check).toMatchObject({ source: 'npm', ok: true, version: '0.160.0' });
-    expect((await catalog.preview({ profile: 'codex', protocol: 'openai_responses', model: 'm' })).version).toBe('0.159.2');
+    expect((await catalog.preview({ profile: 'codex', protocol: 'openai_responses', model: 'm' })).version).toBe('0.177.3');
 
     await expect(catalog.applyCandidate('codex_cli', '0.161.0')).rejects.toThrow('check again');
     const applied = await catalog.applyCandidate('codex_cli', '0.160.0');
     expect(applied.current).toMatchObject({ version: '0.160.0', origin: 'npm' });
     expect(applied.candidate).toBeNull();
-    expect(applied.history[0]).toMatchObject({ version: '0.159.2', origin: 'builtin' });
+    expect(applied.history[0]).toMatchObject({ version: '0.177.3', origin: 'builtin' });
     expect((await catalog.preview({ profile: 'codex', protocol: 'openai_responses', model: 'm' })).version).toBe('0.160.0');
   });
 
@@ -305,7 +305,7 @@ describe('RequestIdentityCatalog release tracks', () => {
     const rolled = await catalog.rollbackTrack('codex_cli');
     expect(rolled.current.version).toBe('0.160.0');
     const reset = await catalog.resetTrack('codex_cli');
-    expect(reset.current).toMatchObject({ version: '0.159.2', origin: 'builtin' });
+    expect(reset.current).toMatchObject({ version: '0.177.3', origin: 'builtin' });
     expect(reset.history[0]?.version).toBe('0.160.0');
   });
 
@@ -323,7 +323,7 @@ describe('RequestIdentityCatalog release tracks', () => {
     const { catalog } = createCatalog({ responses: { [CODEX_NPM]: codexRelease('0.160.0', 'win32-arm64') } });
     const checked = await catalog.checkTrack('codex_cli', 'npm');
     expect(checked.candidate).toBeNull();
-    expect(checked.current.version).toBe('0.159.2');
+    expect(checked.current.version).toBe('0.177.3');
     expect(checked.last_check).toMatchObject({ ok: false, error: '@openai/codex 0.160.0 is missing the win32-arm64 build' });
   });
 

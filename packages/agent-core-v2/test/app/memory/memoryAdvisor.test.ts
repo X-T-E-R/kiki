@@ -21,7 +21,7 @@ import {
   validateSelectorAnswers,
   type MemorySelectorCall,
 } from '#/app/memory/memorySelector';
-import { memorySelectorBatches } from '#/app/memory/memoryAdvisorCatalog';
+import { memorySelectorBatches, runMemoryAdvice } from '#/app/memory/memoryAdvisorCatalog';
 import type { MemoryRecallEntry } from '#/app/memory/memoryRecall';
 import {
   IAgentLoopService,
@@ -43,7 +43,19 @@ import { IEventBus } from '#/app/event/eventBus';
 import { ILogService } from '#/_base/log/log';
 import { IModelService } from '#/kosong/model/model';
 import { IModelCatalog, type Model } from '#/kosong/model/catalog';
-import { IRequestAdmission } from '#/kosong/model/requestAdmission';
+import { IRequestAdmission, type RequestAttribution } from '#/kosong/model/requestAdmission';
+import { IPluginModelRequests, PluginModelRequests } from '#/app/plugin/pluginModelRequests';
+import { IRequestIdentityCatalog, RequestIdentityCatalog } from '#/app/requestIdentity/requestIdentityCatalog';
+import { IAgentIdentity } from '#/app/agentIdentity/agentIdentity';
+import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
+import { IProviderService } from '#/kosong/provider/provider';
+import { IBootstrapService } from '#/app/bootstrap/bootstrap';
+import { stubBootstrap } from '../bootstrap/stubs';
+import { OpenAIResponsesChatProvider } from '#/kosong/provider/bases/openai/openai-responses';
+import { ModelRequesterImpl } from '#/kosong/model/modelRequesterImpl';
+import { ProtocolAdapterRegistry } from '#/kosong/provider/protocolAdapterRegistry';
+import { IRequestIdentityInstallation } from '#/session/requestIdentity/requestIdentityRegistry';
+import { ISessionIndex } from '#/app/sessionIndex/sessionIndex';
 import { UNKNOWN_CAPABILITY } from '#/kosong/contract/capability';
 import type { ModelRequestParams } from '#/kosong/model/modelRequester';
 
@@ -436,6 +448,9 @@ describe('Memory Advisor lifecycle and snapshot publication', () => {
     const model = () => ({ id: 'chosen', name: 'synthetic-model', providerName: 'example', baseUrl, headers: {}, capabilities: UNKNOWN_CAPABILITY, alwaysThinking: false, authProvider: { getAuth: async () => undefined }, credentialSource: 'none' as const });
     ix.stub(IModelCatalog, { get: () => model() as Model, getConnectionEndpoint: () => ({ ...model(), protocol: 'system_one', defaultModel: 'synthetic-model' }) });
     ix.stub(IRequestAdmission, { acquire: async () => ({ release() {} }) });
+    ix.stub(IPluginModelRequests, { request: (requester, input, signal, params) => requester.request(input, signal, params as typeof params & { readonly attribution: RequestAttribution }) });
+    ix.stub(IRequestIdentityInstallation, { get: async () => 'synthetic-installation' });
+    ix.stub(ISessionIndex, { get: async () => undefined });
     ix.set(IMemorySelector, new SyncDescriptor(MemorySelector));
     const f = fixture({ selector: ix.get(IMemorySelector), protocol: 'system_one', source: kind === 'source' ? { kind: 'connection', connection: 'example' } : undefined, timeout: 5_000 });
     expect(f.settings().advisor?.egress_ack).toEqual([]);
@@ -864,6 +879,9 @@ describe('Advisor governed protocols', () => {
     const release = vi.fn();
     const acquire = vi.fn(async () => ({ release }));
     ix.stub(IRequestAdmission, { acquire });
+    ix.stub(IPluginModelRequests, { request: (requester, input, signal, params) => requester.request(input, signal, params as typeof params & { readonly attribution: RequestAttribution }) });
+    ix.stub(IRequestIdentityInstallation, { get: async () => 'synthetic-installation' });
+    ix.stub(ISessionIndex, { get: async () => undefined });
     ix.set(IMemorySelector, new SyncDescriptor(MemorySelector));
     return { service: ix.get(IMemorySelector), acquire, release, request };
   }
@@ -960,6 +978,171 @@ describe('Advisor governed protocols', () => {
     expect(payload.contract).not.toContain('read|skip');
     expect(params.maxCompletionTokens).toBe(5_696);
   });
+  it('projects Codex memory identity end to end from chat_json through the real provider wire', async () => {
+    const captured: { headers: Record<string, string | string[] | undefined>; body: Record<string, unknown> }[] = [];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        captured.push({ headers: { ...req.headers }, body: JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown> });
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end(`data: ${JSON.stringify({
+          type: 'response.completed',
+          response: {
+            id: 'resp_mem', status: 'completed',
+            output: [{ id: 'msg_1', role: 'assistant', status: 'completed', type: 'message', content: [{ annotations: [], text: '{"answers":[{"handle":"c0","use":"apply"}]}', type: 'output_text' }] }],
+            usage: { input_tokens: 12, output_tokens: 4 },
+          },
+        })}
+
+`);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    disposables.push({ async dispose() { server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); } });
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
+
+    const ix = new TestInstantiationService();
+    disposables.push(ix);
+    ix.stub(IBootstrapService, stubBootstrap('/tmp/kimi-code-memory-wire-test'));
+    ix.stub(IConfigService, { get: <T,>() => undefined as T });
+    const identityDocs = new Map<string, unknown>();
+    ix.stub(IAtomicDocumentStore, {
+      get: async <T,>(_scope: string, key: string) => structuredClone(identityDocs.get(key)) as T | undefined,
+      set: async (_scope: string, key: string, value: unknown) => { identityDocs.set(key, structuredClone(value)); },
+    });
+    ix.set(IRequestIdentityCatalog, new SyncDescriptor(RequestIdentityCatalog));
+    ix.stub(IProviderService, { get: () => ({ requestIdentity: { preset: 'codex_compatible' } }) });
+    ix.stub(IModelService, { resolveId: () => undefined, get: () => undefined });
+    ix.stub(IAgentIdentity, { current: () => ({ displayName: undefined, slug: undefined, outboundUserAgent: 'synthetic-agent', thirdPartyUserAgent: undefined, requestHeaders: {}, upstreamRequestHeaders: {} }) });
+    ix.set(IPluginModelRequests, new SyncDescriptor(PluginModelRequests));
+    ix.stub(IRequestIdentityInstallation, { get: async () => 'inst-memory-e2e' });
+    ix.stub(ISessionIndex, { get: async () => ({ id: 'synthetic-session', workspaceId: workspace, createdAt: 1_700_000_000_000, updatedAt: 1_700_000_000_000, archived: false }) });
+    ix.stub(IRequestAdmission, { acquire: async () => ({ release() {} }) });
+    const model = {
+      id: 'chosen', name: 'gpt-5-codex', providerName: 'fixture', baseUrl,
+      protocol: 'openai_responses', providerType: 'fixture',
+      headers: {}, capabilities: UNKNOWN_CAPABILITY, alwaysThinking: false,
+      authProvider: { getAuth: async () => undefined },
+    } as Model;
+    const provider = new OpenAIResponsesChatProvider({ model: 'gpt-5-codex', apiKey: 'YOUR_API_KEY', baseUrl });
+    const protocolRegistry = new ProtocolAdapterRegistry();
+    disposables.push(protocolRegistry);
+    vi.spyOn(protocolRegistry, 'createChatProvider').mockReturnValue(provider);
+    const requester = new ModelRequesterImpl(model, protocolRegistry);
+    ix.stub(IModelCatalog, { get: () => model, getRequester: () => requester });
+    ix.set(IMemorySelector, new SyncDescriptor(MemorySelector));
+    const service = ix.get(IMemorySelector);
+
+    const call = input('chat_json');
+    const record = vi.fn();
+    expect(await service.call({ ...call, record })).toEqual([{ handle: 'c0', use: 'apply' }]);
+    expect(captured).toHaveLength(1);
+    const { headers, body } = captured[0]!;
+    expect(headers['originator']).toBe('codex_cli_rs');
+    expect(String(headers['user-agent'])).toMatch(/^codex_cli_rs\//u);
+    expect(headers['x-codex-installation-id']).toBe('inst-memory-e2e');
+    expect(headers['x-openai-subagent']).toBe('memory_consolidation');
+    const sessionId = headers['session-id'];
+    expect(String(sessionId)).toMatch(/^[0-9a-f-]{36}$/u);
+    expect(headers['thread-id']).toBeDefined();
+    const canonical = JSON.parse(String(headers['x-codex-turn-metadata'])) as Record<string, unknown>;
+    expect(canonical).toMatchObject({
+      request_kind: 'memory',
+      thread_source: 'memory_consolidation',
+      turn_trigger: 'memory_consolidation',
+    });
+    expect(canonical['turn_id']).toBeDefined();
+    for (const threadKey of ['installation_id', 'session_id', 'thread_id', 'window_id']) {
+      expect(canonical).not.toHaveProperty(threadKey);
+    }
+    const metadata = body['client_metadata'] as Record<string, unknown>;
+    expect(metadata['session_id']).toBe(sessionId);
+    expect(metadata['thread_id']).toBeDefined();
+    expect(metadata['x-codex-window-id']).toBeDefined();
+    expect(metadata['turn_id']).toBeDefined();
+    expect(metadata['x-codex-installation-id']).toBe('inst-memory-e2e');
+    expect(metadata['x-openai-subagent']).toBe('memory_consolidation');
+    expect(metadata['x-codex-turn-metadata']).toBe(String(headers['x-codex-turn-metadata']));
+    expect(body['prompt_cache_key']).toBe(sessionId);
+    expect(record).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ inputOther: 12, output: 4 }), true);
+  });
+  it('keeps one logicalRequestId and one shared waitBudget reference across paginated discover and judge batches', async () => {
+    const attributions: RequestAttribution[] = [];
+    const model = {
+      id: 'chosen', name: 'arbitrary-remote-name', providerName: 'example',
+      baseUrl: 'https://example.test/v1', capabilities: UNKNOWN_CAPABILITY,
+      alwaysThinking: false, headers: {},
+      protocol: 'openai_responses',
+      authProvider: { getAuth: async () => undefined },
+    } as Model;
+    const request = vi.fn(async function* (_input, _signal, params: ModelRequestParams) {
+      attributions.push((params as typeof params & { readonly attribution: RequestAttribution }).attribution);
+      params.onRequestAttempt?.();
+      const payload = JSON.parse(_input.messages[0]!.content[0]!.text) as { stage: string; units: { handle: string }[] };
+      const use = payload.stage === 'discover' ? 'read' : 'apply';
+      const answers = payload.units.map((unit) => ({ handle: unit.handle, use }));
+      yield { type: 'finish' as const, message: { role: 'assistant' as const, content: [{ type: 'text' as const, text: JSON.stringify({ answers }) }], toolCalls: [] } };
+    });
+    const ix = new TestInstantiationService();
+    disposables.push(ix);
+    ix.stub(IBootstrapService, stubBootstrap('/tmp/kimi-code-memory-attribution-test'));
+    ix.stub(IConfigService, { get: <T,>() => undefined as T });
+    const identityDocs = new Map<string, unknown>();
+    ix.stub(IAtomicDocumentStore, {
+      get: async <T,>(_scope: string, key: string) => structuredClone(identityDocs.get(key)) as T | undefined,
+      set: async (_scope: string, key: string, value: unknown) => { identityDocs.set(key, structuredClone(value)); },
+    });
+    ix.set(IRequestIdentityCatalog, new SyncDescriptor(RequestIdentityCatalog));
+    ix.stub(IProviderService, { get: () => ({ requestIdentity: { preset: 'codex_compatible' } }) });
+    ix.stub(IModelService, { resolveId: () => undefined, get: () => undefined });
+    ix.stub(IAgentIdentity, { current: () => ({ displayName: undefined, slug: undefined, outboundUserAgent: 'synthetic-agent', thirdPartyUserAgent: undefined, requestHeaders: {}, upstreamRequestHeaders: {} }) });
+    ix.set(IPluginModelRequests, new SyncDescriptor(PluginModelRequests));
+    ix.stub(IRequestIdentityInstallation, { get: async () => 'inst-attribution' });
+    ix.stub(ISessionIndex, { get: async () => ({ id: 'synthetic-session', workspaceId: workspace, createdAt: 1_700_000_000_000, updatedAt: 1_700_000_000_000, archived: false }) });
+    ix.stub(IRequestAdmission, { acquire: async () => ({ release() {} }) });
+    ix.stub(IModelCatalog, { get: () => model, getRequester: () => ({ model, request }) });
+    ix.set(IMemorySelector, new SyncDescriptor(MemorySelector));
+    const selectorService = ix.get(IMemorySelector);
+    const memoryEntries = [entry('m0'), entry('m1'), entry('m2'), entry('m3')];
+    ix.stub(IMemoryStore, {
+      get: async (scope: unknown, id: string) => memoryEntries.find((item) => item.id === id && JSON.stringify(item.scope) === JSON.stringify(scope)),
+    });
+    const runAttribution: RequestAttribution = {
+      sessionId: 'synthetic-session',
+      agentId: 'main',
+      purpose: 'memory_advice',
+      logicalRequestId: 'logical-run',
+      waitBudget: { waitedMs: 0 },
+    };
+    const config = memoryAdvisorConfigSchema.parse({
+      selector: { protocol: 'chat_json', model: 'chosen' },
+      catalog_page_items: 1,
+      max_catalog_pages: 4,
+      judge_input_tokens: 340,
+    });
+    const advice = await runMemoryAdvice({
+      config,
+      view: { generation: 'g1', entries: [...memoryEntries] },
+      query: 'Synthetic task',
+      fingerprint: 'fingerprint',
+      selector: selectorService,
+      store: ix.get(IMemoryStore),
+      signal: new AbortController().signal,
+      attribution: runAttribution,
+      stats: selectorStats(),
+      status: advisorStatus('ready'),
+      record: () => undefined,
+    });
+    expect(advice.items).toHaveLength(4);
+    expect(attributions.length).toBeGreaterThanOrEqual(3);
+    expect(attributions).toHaveLength(8);
+    for (const captured of attributions) {
+      expect(captured.logicalRequestId).toBe('logical-run');
+      expect(captured.waitBudget).toBe(runAttribution.waitBudget);
+    }
+  });
+
   it('uses System One criteria and probability answers, admission, provider credentials and real usage fields', async () => {
     const f = selector();
     const http = vi.fn(async (_url, init) => {

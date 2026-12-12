@@ -12,6 +12,9 @@ import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { Service } from '#/_base/di/service';
 import { abortable } from '#/_base/utils/abort';
 import { LifecycleScope } from '#/app/scopes';
+import { IPluginModelRequests } from '#/app/plugin/pluginModelRequests';
+import { ISessionIndex } from '#/app/sessionIndex/sessionIndex';
+import { IRequestIdentityInstallation, operationRequestIdentity } from '#/session/requestIdentity/requestIdentityRegistry';
 import { IModelCatalog, type Model } from '#/kosong/model/catalog';
 import { DecisionRequestError, decisionSourceStatus, requestDecision, resolveDecisionSource, resolveLegacyDecisionModel, type DecisionIdentity, type ResolvedDecisionSource } from '#/kosong/model/decision';
 import { IRequestAdmission, type RequestAttribution } from '#/kosong/model/requestAdmission';
@@ -231,6 +234,9 @@ export class MemorySelector extends Service implements IMemorySelector {
   constructor(
     @IModelCatalog private readonly catalog: IModelCatalog,
     @IRequestAdmission private readonly admission: IRequestAdmission,
+    @IPluginModelRequests private readonly pluginRequests: IPluginModelRequests,
+    @IRequestIdentityInstallation private readonly installation: IRequestIdentityInstallation,
+    @ISessionIndex private readonly sessions: ISessionIndex,
   ) {
     super();
   }
@@ -279,11 +285,14 @@ export class MemorySelector extends Service implements IMemorySelector {
     signal.throwIfAborted();
     if (resolved.protocol === 'chat_json') {
       const requester = this.catalog.getRequester(resolved.alias!);
+      const sessionId = input.attribution.sessionId ?? 'standalone:memory_advice';
+      const agentId = input.attribution.agentId ?? 'main';
       let text = '';
       let known = false;
       let attempts = 0;
       try {
-        for await (const event of requester.request(
+        for await (const event of this.pluginRequests.request(
+          requester,
           {
             systemPrompt: systemPolicy,
             tools: [],
@@ -298,6 +307,22 @@ export class MemorySelector extends Service implements IMemorySelector {
               stats.requests++;
               if (attempts++ > 0) stats.retries++;
             },
+          },
+          input.attribution.purpose,
+          {
+            sessionId,
+            agentId,
+            parentAgentId: input.attribution.parentAgentId,
+            snapshot: async ({ turnKey, logicalIdKind, turnIndex }) => operationRequestIdentity({
+              installationId: await this.installation.get(),
+              sessionId,
+              agentId,
+              turnKey,
+              logicalIdKind,
+              turnIndex,
+              sessionCreatedAt: (await this.sessions.get(sessionId))?.createdAt,
+            }),
+            recordUsage: () => undefined,
           },
         )) {
           if (event.type === 'attempt.discarded') {

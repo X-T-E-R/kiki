@@ -155,7 +155,7 @@ export class OutputLayerService implements IOutputLayerService {
       };
       const source = this.modelRequests.request(requester, request, signal, params, 'output_layer', {
         sessionId: input.sessionId, agentId: MAIN_AGENT_ID,
-        snapshot: async ({ turnKey, logicalIdKind, turnIndex }) => operationRequestIdentity({ installationId: await this.installation.get(), sessionId: input.sessionId, agentId: MAIN_AGENT_ID, turnKey, logicalIdKind, turnIndex }),
+        snapshot: async ({ turnKey, logicalIdKind, turnIndex }) => operationRequestIdentity({ installationId: await this.installation.get(), sessionId: input.sessionId, agentId: MAIN_AGENT_ID, turnKey, logicalIdKind, turnIndex, sessionCreatedAt: summary.createdAt }),
         recordUsage: (usage, usageKnown) => this.retainedUsage.recordOperation(summary, { time: Date.now(), model: requester.model.name, agentId: MAIN_AGENT_ID,
           provider: requester.model.providerName, modelAlias: requester.model.id, executorId: 'native', requestKind: 'output_layer', usage, usageKnown }),
       });

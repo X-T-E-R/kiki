@@ -47,6 +47,7 @@ export interface ResponsesRequestTransport {
     baselinePolicyKey?: string;
     canonicalOutput?: (nativeOutput: readonly unknown[]) => ResponsesOutputProjection | undefined;
     onFullInput?: (input: readonly unknown[]) => void;
+    onResponseHeaders?: (headers: Headers) => void;
   }): Promise<AsyncIterable<unknown>>;
   commitResponse(responseId: string, canonicalOutput: readonly unknown[]): void;
   close(): void;

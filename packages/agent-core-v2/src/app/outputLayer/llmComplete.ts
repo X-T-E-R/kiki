@@ -288,6 +288,7 @@ export async function* streamLlmComplete(
           turnKey,
           logicalIdKind,
           turnIndex,
+          sessionCreatedAt: usageSession.createdAt,
         }),
         recordUsage: (usage, usageKnown) => {
           try {

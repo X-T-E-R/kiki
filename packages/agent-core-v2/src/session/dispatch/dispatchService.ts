@@ -68,6 +68,7 @@ import {
   IAgentCollaborationRegistry,
 } from '#/session/agentCollaboration/registry';
 import type { DelegatorRef, AgentMeta } from '#/session/sessionMetadata/sessionMetadata';
+import { IRequestIdentityRegistry } from '#/session/requestIdentity/requestIdentityRegistry';
 import { ISessionMetadata } from '#/session/sessionMetadata/sessionMetadata';
 import { ISessionAgentProfileCatalog } from '#/session/sessionAgentProfileCatalog/sessionAgentProfileCatalog';
 import {
@@ -152,6 +153,7 @@ export class SessionDispatchService implements ISessionDispatchService {
     @ref(IPluginHostService) private readonly pluginHost: LiveRef<IPluginHostService>,
     @IWorkAdmissionService private readonly workAdmission: IWorkAdmissionService,
     @ref(IPluginExtensionPortRegistryReader) private readonly extensions?: LiveRef<IPluginExtensionPortRegistryReader>,
+    @ref(IRequestIdentityRegistry) private readonly requestIdentities?: LiveRef<IRequestIdentityRegistry>,
   ) {}
 
   private readonly capacity = new DispatchCapacity();
@@ -353,6 +355,10 @@ export class SessionDispatchService implements ISessionDispatchService {
               input.requesterAgentId,
               input.parentTurnId,
               requesterMeta,
+              this.requestIdentities?.current?.turnTrigger?.(
+                input.requesterAgentId,
+                `turn:${String(input.parentTurnId)}`,
+              ),
             );
       checkLaunchPolicy(profile.executor);
       const binding = staticBinding ?? await this.resolveAutoBinding(input, target, callerBinding, researchReadonly);

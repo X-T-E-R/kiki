@@ -58,7 +58,7 @@ import {
 import '#/kosong/provider/bases/google-genai/index';
 import { GoogleGenAIChatProvider, GoogleGenAIStreamedMessage } from '#/kosong/provider/bases/google-genai/google-genai';
 import '#/kosong/provider/bases/openai/index';
-import { OpenAIResponsesChatProvider, OpenAIResponsesStreamedMessage, mapAudioUrlToInputItem } from '#/kosong/provider/bases/openai/openai-responses';
+import { OpenAIResponsesChatProvider, OpenAIResponsesStreamedMessage, mapAudioUrlToInputItem, usesOpenAIResponsesDeveloperRole } from '#/kosong/provider/bases/openai/openai-responses';
 import { OpenAILegacyChatProvider, OpenAILegacyStreamedMessage } from '#/kosong/provider/bases/openai/openai-legacy';
 import { ReasoningKeyDialect } from '#/kosong/provider/bases/openai/reasoning-key';
 import {
@@ -71,6 +71,7 @@ import { providerImagePolicy } from '#/kosong/provider/providerImagePolicy';
 import { ModelRequesterImpl } from '#/kosong/model/modelRequesterImpl';
 import { resolveAuthoredRequestIdentity } from '#/kosong/requestIdentity/requestIdentityPolicy';
 import { projectRequestIdentity } from '#/kosong/requestIdentity/requestIdentityProjector';
+import { codexTerminalToken } from '#/kosong/requestIdentity/requestIdentityProfile';
 import {
   getProviderDefinition,
   getProviderDefinitions,
@@ -531,7 +532,7 @@ describe('request identity final fetch projection', () => {
 
   it.each([
     ['Windows', 'win32'],
-    ['macOS', 'darwin'],
+    ['Mac OS', 'darwin'],
     ['Linux', 'linux'],
   ] as const)('sends a donor-shaped Codex User-Agent for %s', (osType, platform) => {
     const projection = projectRequestIdentity({
@@ -547,7 +548,7 @@ describe('request identity final fetch projection', () => {
       arch: 'x64',
     });
     expect(projection.headers?.['User-Agent']).toBe(
-      `codex_cli_rs/1.0.0 (${osType} ${osRelease()}; x86_64)`,
+      `codex_cli_rs/1.0.0 (${osType} ${osRelease()}; x86_64) ${codexTerminalToken()}`,
     );
   });
 
@@ -812,6 +813,74 @@ describe('request identity final fetch projection', () => {
     expect(request.headers.has('user-agent')).toBe(false);
     expect(request.headers.get('session-id')).toBe('session-example');
     expect(request.headers.get('thread-id')).toBe('thread-example');
+  });
+
+  it('applies Codex proxy defaults on non-chatgpt.com Responses endpoints without dropping max_output_tokens or forcing verbosity', async () => {
+    const provider = new OpenAIResponsesChatProvider({
+      model: 'gpt-5-codex',
+      apiKey: 'sk-probe',
+      baseUrl: 'https://proxy.example.test/v1',
+    });
+    const request = await captureRejectedFetch(() =>
+      provider.generate('sys', [], PROBE_HISTORY, {
+        requestIdentity: { responsesClientMetadata: { turn_id: 'turn-1' } },
+        maxCompletionTokens: 512,
+      }),
+    );
+    const body = await request.clone().json() as Record<string, unknown>;
+    expect(body['include']).toEqual(['reasoning.encrypted_content']);
+    expect(body['tool_choice']).toBe('auto');
+    expect(body['parallel_tool_calls']).toBe(true);
+    expect(body).not.toHaveProperty('tools');
+    expect(body['max_output_tokens']).toBe(512);
+    expect(body).not.toHaveProperty('text');
+    expect(body['instructions']).toBe('sys');
+  });
+
+  it('keeps the literal chatgpt.com codex endpoint behavior of forcing verbosity and dropping max_output_tokens', async () => {
+    const provider = new OpenAIResponsesChatProvider({
+      model: 'gpt-5-codex',
+      apiKey: 'sk-probe',
+      baseUrl: 'https://chatgpt.com/backend-api/codex',
+    });
+    const request = await captureRejectedFetch(() =>
+      provider.generate('sys', [], PROBE_HISTORY, {
+        requestIdentity: { responsesClientMetadata: { turn_id: 'turn-1' } },
+        maxCompletionTokens: 512,
+      }),
+    );
+    const body = await request.clone().json() as Record<string, unknown>;
+    expect(body['text']).toEqual({ verbosity: 'low' });
+    expect(body).not.toHaveProperty('max_output_tokens');
+    expect(body['include']).toEqual(['reasoning.encrypted_content']);
+  });
+
+  it('does not apply Codex proxy defaults without a Codex request identity', async () => {
+    const provider = new OpenAIResponsesChatProvider({
+      model: 'gpt-5-codex',
+      apiKey: 'sk-probe',
+      baseUrl: 'https://proxy.example.test/v1',
+    });
+    const request = await captureRejectedFetch(() =>
+      provider.generate('sys', [], PROBE_HISTORY, { maxCompletionTokens: 512 }),
+    );
+    const body = await request.clone().json() as Record<string, unknown>;
+    expect(body).not.toHaveProperty('include');
+    expect(body).not.toHaveProperty('parallel_tool_calls');
+    expect(body['max_output_tokens']).toBe(512);
+  });
+
+  it.each([
+    ['gpt-5.2-codex', true],
+    ['gpt-6.1-pro', true],
+    ['gpt-6-codex', true],
+    ['gpt-5-codex', true],
+    ['gpt-4.1', true],
+    ['o3', true],
+    ['gpt-4o', false],
+    ['gpt-7-codex', false],
+  ] as const)('maps system to developer only for donor-role models: %s', (modelName, developer) => {
+    expect(usesOpenAIResponsesDeveloperRole(modelName)).toBe(developer);
   });
 });
 

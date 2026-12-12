@@ -225,6 +225,8 @@ describe('ChatGPT (Codex) method', () => {
     expect(polled.kind).toBe('success');
     if (polled.kind === 'success') expect(polled.token.refreshToken).toBe('rt-1');
     expect(method.requestHeaders(access)['chatgpt-account-id']).toBe('acct_example');
+    expect(method.requestHeaders(access)).not.toHaveProperty('OpenAI-Beta');
+    expect(method.requestHeaders(access)).not.toHaveProperty('openai-beta');
     expect(method.baseUrlFor(access)).toBe('https://chatgpt.com/backend-api/codex');
   });
 

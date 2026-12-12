@@ -107,10 +107,12 @@ const CODEX_STABLE_TURN_METADATA_FIELDS = [
   'installation_id',
   'window_id',
 ] as const;
+const CODEX_TURN_STATE_HEADER = 'x-codex-turn-state';
 const CODEX_DYNAMIC_CLIENT_METADATA_FIELDS = [
   'turn_id',
   'parent_turn_id',
   'root_turn_id',
+  'x-codex-turn-state',
 ] as const;
 const READY_STATE_OPEN = 1;
 const RESPONSE_CREATE = 'response.create';
@@ -280,7 +282,8 @@ function baseConnectionFingerprint(
 ): string {
   const withoutTurnMetadata: Record<string, string> = {};
   for (const [name, value] of Object.entries(headers)) {
-    if (name.toLowerCase() === CODEX_TURN_METADATA_HEADER) continue;
+    const lowered = name.toLowerCase();
+    if (lowered === CODEX_TURN_METADATA_HEADER || lowered === CODEX_TURN_STATE_HEADER) continue;
     withoutTurnMetadata[name] = value;
   }
   return connectionFingerprint(client, withoutTurnMetadata);
@@ -307,7 +310,7 @@ function canReusePerFrameCodexTurnMetadata(
   for (const field of CODEX_STABLE_TURN_METADATA_FIELDS) {
     const frameValue = frameTurnMetadata[field];
     const handshakeValue = handshakeTurnMetadata === null ? null : handshakeTurnMetadata[field];
-    if (frameValue !== null && frameValue !== handshakeValue) {
+    if (frameValue !== handshakeValue) {
       return false;
     }
   }
@@ -353,6 +356,21 @@ function handshakeHeaders(socket: ResponsesWS): unknown {
   const request = asObject(platformSocket?.['_req']);
   const response = asObject(request?.['res']);
   return response?.['headers'];
+}
+
+function upgradeHeadersAsFetchHeaders(value: unknown): Headers | undefined {
+  const object = asObject(value);
+  if (object === undefined || typeof Headers === 'undefined') return undefined;
+  const entries: [string, string][] = [];
+  for (const [name, header] of Object.entries(object)) {
+    if (typeof header === 'string') {
+      entries.push([name, header]);
+    } else if (Array.isArray(header)) {
+      const strings = header.filter((item): item is string => typeof item === 'string');
+      if (strings.length > 0) entries.push([name, strings.join(', ')]);
+    }
+  }
+  return entries.length === 0 ? undefined : new Headers(entries);
 }
 
 function positiveInteger(value: unknown): value is number {
@@ -808,6 +826,7 @@ export interface ResponsesWebSocketCreateOptions {
   readonly auxiliaryNonCommitting?: boolean;
   readonly canonicalOutput?: OutputProjection;
   readonly onFullInput?: (input: readonly unknown[]) => void;
+  readonly onResponseHeaders?: (headers: Headers) => void;
 }
 
 export class ResponsesWebSocketError extends Error {
@@ -1082,6 +1101,7 @@ export class ResponsesWebSocketTransport {
         baseConnectionKey,
         params,
         options.signal,
+        options.onResponseHeaders,
       );
       if (this._disposed) throw createAbortError();
       if (this._retired) {
@@ -1350,6 +1370,7 @@ export class ResponsesWebSocketTransport {
     baseConnectionKey: string,
     params: Readonly<Record<string, unknown>>,
     signal: AbortSignal | undefined,
+    onResponseHeaders: ((headers: Headers) => void) | undefined,
   ): Promise<ActiveConnection> {
     if (this._shouldPreRotateConnection()) this._closeCurrent();
     const canReuseSocket =
@@ -1517,6 +1538,11 @@ export class ResponsesWebSocketTransport {
         this._handshakeTurnMetadata = handshakeTurnMetadata;
         this._handshakeTurnMetadataRaw = handshakeTurnMetadataRaw;
         this._armConnectionLifetime(socket, capabilities);
+        if (onResponseHeaders !== undefined) {
+          const fetchHeaders = upgradeHeadersAsFetchHeaders(upgradeHeaders) ??
+            upgradeHeadersAsFetchHeaders(handshakeHeaders(socket));
+          if (fetchHeaders !== undefined) onResponseHeaders(fetchHeaders);
+        }
         handedOff = true;
         return { socket, stream, interruptionGeneration: this._interruptionGeneration };
       }

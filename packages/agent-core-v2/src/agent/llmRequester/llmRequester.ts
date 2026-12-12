@@ -8,6 +8,7 @@ import type { TokenUsage } from '#/kosong/contract/usage';
 import type { LLMRequestTrace } from '#/kosong/contract/requestTrace';
 import type { ModelRequestTiming } from '#/kosong/model/modelRequester';
 import type { LogContext } from '#/_base/log/log';
+import type { PromptOrigin } from '#/agent/contextMemory/types';
 
 export type AgentLLMRequestLogFields = Readonly<LogContext>;
 
@@ -16,12 +17,14 @@ export type AgentLLMRequestSource =
       readonly type: 'turn';
       readonly turnId: number;
       readonly step?: number;
+      readonly origin?: PromptOrigin;
       readonly logFields?: AgentLLMRequestLogFields;
     }
   | {
       readonly type: 'operation';
       readonly turnId?: number;
       readonly requestKind?: string;
+      readonly origin?: PromptOrigin;
       readonly logFields?: AgentLLMRequestLogFields;
     };
 
