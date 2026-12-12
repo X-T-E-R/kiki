@@ -161,7 +161,6 @@ export async function streamMediaSourceToSink(
   item: {
     readonly path?: string;
     readonly fileId?: string;
-    readonly originalPath?: string;
     readonly originalFileId?: string;
   },
   client: MediaDownloadClient,
@@ -216,35 +215,20 @@ export async function streamMediaSourceToSink(
 
   const hasOriginalSession =
     item.originalFileId !== undefined && item.originalFileId !== item.fileId && sessionId !== undefined;
-  const hasOriginalPath = item.originalPath !== undefined && item.originalPath !== item.path;
   const hasPrimarySource = (item.fileId !== undefined && sessionId !== undefined) || item.path !== undefined;
 
-  if (hasOriginalSession || hasOriginalPath) {
+  if (hasOriginalSession) {
     let wroteBytes = false;
     const trackedConsume: typeof consume = async (chunk, progress) => {
       if (chunk.byteLength > 0) wroteBytes = true;
       await consume(chunk, progress);
     };
-    let lastError: Error | undefined;
-    const originalAttempts: (() => Promise<void>)[] = [];
-    if (hasOriginalSession) {
-      originalAttempts.push(async () => {
-        await client.downloadSessionMedia(sessionId!, item.originalFileId!, trackedConsume, readOptions);
-      });
+    try {
+      await client.downloadSessionMedia(sessionId!, item.originalFileId!, trackedConsume, readOptions);
+      return;
+    } catch (error) {
+      if (signal?.aborted === true || wroteBytes || !hasPrimarySource) throw error;
     }
-    if (hasOriginalPath) {
-      originalAttempts.push(() => streamSingleHostPath(item.originalPath!, trackedConsume));
-    }
-    for (const attempt of originalAttempts) {
-      try {
-        await attempt();
-        return;
-      } catch (error) {
-        if (signal?.aborted === true || wroteBytes) throw error;
-        lastError = error instanceof Error ? error : new Error(String(error), { cause: error });
-      }
-    }
-    if (!hasPrimarySource && lastError !== undefined) throw lastError;
   }
 
   const hasSessionFile = item.fileId !== undefined && sessionId !== undefined;
@@ -271,7 +255,7 @@ export async function streamMediaSourceToSink(
  * user cancelled the picker, true when the bytes landed.
  */
 export async function saveMediaToDisk(
-  item: { url?: string; path?: string; fileId?: string; originalPath?: string; originalFileId?: string },
+  item: { url?: string; path?: string; fileId?: string; originalFileId?: string },
   downloadName: string,
   host: MediaSaveHost,
   client: MediaDownloadClient | undefined,
@@ -286,7 +270,6 @@ export async function saveMediaToDisk(
   const hasStreamSource =
     client !== undefined &&
     (item.path !== undefined ||
-      item.originalPath !== undefined ||
       ((item.fileId !== undefined || item.originalFileId !== undefined) && sessionId !== undefined));
   if (hasStreamSource) {
     const opened = await imageDownloadStep('write', () => host.openSaveSink !== undefined ? host.openSaveSink(downloadName)
@@ -308,16 +291,26 @@ export async function saveMediaToDisk(
       ));
       return await sink.close();
     } catch (error) {
-      if (!wroteBytes && signal?.aborted !== true && item.url !== undefined && item.fileId === undefined && item.path === undefined) {
+      if (
+        !wroteBytes &&
+        signal?.aborted !== true &&
+        item.url !== undefined &&
+        item.fileId === undefined &&
+        item.path === undefined &&
+        error instanceof ImageDownloadError &&
+        error.stage === 'read'
+      ) {
+        let bytes: Uint8Array | undefined;
         try {
           const response = await fetch(item.url, { signal });
-          if (response.ok) {
-            const bytes = new Uint8Array(await response.arrayBuffer());
-            await sink.write(bytes);
-            return await sink.close();
-          }
+          if (response.ok) bytes = new Uint8Array(await response.arrayBuffer());
         } catch {
-          // Fall through to abort and report the original stream failure.
+          bytes = undefined;
+        }
+        if (bytes !== undefined) {
+          await sink.write(bytes);
+          const closed = await sink.close();
+          return closed;
         }
       }
       await sink.abort().catch(() => {});

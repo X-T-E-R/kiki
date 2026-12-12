@@ -454,7 +454,6 @@ it('preserves uncompressed original_file_id for compressed uploaded and inline b
     expect(uploadProjected.media[0]).toMatchObject({
       kind: 'image',
       originalFileId: upload.id,
-      originalPath: join(tempDir, `${upload.id}-panorama.png`),
     });
     expect(uploadProjected.media[0]?.fileId).not.toBe(upload.id);
 

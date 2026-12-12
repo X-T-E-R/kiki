@@ -804,10 +804,16 @@ export function extractImageCompressionOriginalPaths(text: string | undefined): 
 }
 
 /**
- * Pair pre-compression original file paths (from `image_compression` captions)
- * onto image media refs that lack an explicit original reference, recovering
- * both `originalPath` and (when the basename carries a Kiki `f_<uuid>-` prefix)
- * `originalFileId`.
+ * Recover `originalFileId` on compressed image media from `image_compression`
+ * caption reminders. The caption's recorded host path is never adopted —
+ * mutable host paths cannot stand in for immutable historical bytes — and a
+ * reminder is trusted only when its basename carries the Kiki
+ * `f_<uuid>-<sanitized name>` shape: the uuid is the immutable session-media id
+ * the server materialized the original bytes under, and the trailing sanitized
+ * name must exactly match the media item's own name. Reminders without a uuid,
+ * or without an exact name-bound target, are ignored entirely rather than
+ * paired into the first unclaimed slot, so reordered, mixed or same-named
+ * images never receive another image's original identity.
  */
 export function applyImageCompressionOriginalPaths(
   media: readonly MediaRef[],
@@ -816,38 +822,53 @@ export function applyImageCompressionOriginalPaths(
   if (media.length === 0 || originalPaths.length === 0) return media;
   const items: MediaRef[] = [...media];
   let changed = false;
-  const usedIndices = new Set<number>();
+  const consumedIndices = new Set<number>();
 
+  const reminders: { basename: string; uuidOriginalId: string }[] = [];
   for (const originalPath of originalPaths) {
     const basename = attachmentBasename(originalPath);
     const uuidOriginalId = ATTACHMENT_UUID_FILE_ID_PREFIX_RE.exec(basename)?.[1];
-    const eligible = (item: MediaRef, index: number): boolean => {
-      if (usedIndices.has(index) || item.kind !== 'image') return false;
-      if (item.originalFileId !== undefined || item.originalPath !== undefined) return false;
-      if (matchesAttachmentFileId(item.fileId, basename)) return false;
-      return true;
-    };
+    if (uuidOriginalId !== undefined) reminders.push({ basename, uuidOriginalId });
+  }
+  if (reminders.length === 0) return media;
 
-    let targetIndex = items.findIndex((item, index) => {
-      if (!eligible(item, index) || item.name === undefined) return false;
-      const sanitized = sanitizeNoticeAttachmentName(item.name).toLowerCase();
-      return basename.toLowerCase().endsWith(`-${sanitized}`) || basename.toLowerCase() === sanitized;
-    });
-    if (targetIndex < 0) {
-      targetIndex = items.findIndex(eligible);
+  const live: { basename: string; uuidOriginalId: string }[] = [];
+  for (const reminder of reminders) {
+    const selfIndex = items.findIndex((item, index) =>
+      !consumedIndices.has(index) &&
+      item.kind === 'image' &&
+      item.originalFileId !== undefined &&
+      matchesAttachmentFileId(item.originalFileId, reminder.basename),
+    );
+    if (selfIndex >= 0) {
+      consumedIndices.add(selfIndex);
+    } else {
+      live.push(reminder);
     }
+  }
+
+  for (const reminder of live) {
+    const lowerBasename = reminder.basename.toLowerCase();
+    const targetIndex = items.findIndex((item, index) => {
+      if (consumedIndices.has(index) || item.kind !== 'image') return false;
+      if (item.originalFileId !== undefined) return false;
+      if (item.name === undefined) return false;
+      if (matchesAttachmentFileId(item.fileId, reminder.basename)) return false;
+      const sanitized = sanitizeNoticeAttachmentName(item.name).toLowerCase();
+      return lowerBasename.endsWith(`-${sanitized}`);
+    });
     if (targetIndex < 0) continue;
 
     const existing = items[targetIndex]!;
-    const extractedId = uuidOriginalId ?? extractAttachmentNoticeFileId(basename, existing.name);
-    const originalFileId =
-      extractedId !== undefined && extractedId !== existing.fileId ? extractedId : undefined;
+    if (reminder.uuidOriginalId === existing.fileId) {
+      consumedIndices.add(targetIndex);
+      continue;
+    }
     items[targetIndex] = {
       ...existing,
-      ...(originalFileId !== undefined ? { originalFileId } : {}),
-      originalPath,
+      originalFileId: reminder.uuidOriginalId,
     };
-    usedIndices.add(targetIndex);
+    consumedIndices.add(targetIndex);
     changed = true;
   }
 
@@ -948,15 +969,12 @@ export function mergeMediaWithPresentation(
       const keepCanonicalWithoutHostPath = existing.fileId !== undefined || existing.blobHash !== undefined || existing.detail !== undefined;
       const preferExistingMeta = resolvedKind === 'audio' && isWavNotice && existing.mime !== undefined && existing.mime.toLowerCase() !== 'audio/wav';
       let originalFileId = existing.originalFileId;
-      let originalPath = existing.originalPath;
+      const isDeferredAttachmentSelf = existing.detail !== undefined && existing.fileId === undefined;
       if (resolvedKind === 'image' && notice.path !== undefined && notice.path !== '') {
-        if (originalFileId !== undefined && matchesAttachmentFileId(originalFileId, basename)) {
-          originalPath ??= notice.path;
-        } else if (originalFileId === undefined && !matchesAttachmentFileId(existing.fileId, basename)) {
+        if (originalFileId === undefined && !isDeferredAttachmentSelf && !matchesAttachmentFileId(existing.fileId, basename)) {
           const noticeFileId = extractAttachmentNoticeFileId(basename, notice.name);
           if (noticeFileId !== undefined && noticeFileId !== existing.fileId) {
             originalFileId = noticeFileId;
-            originalPath ??= notice.path;
           }
         }
       }
@@ -968,7 +986,6 @@ export function mergeMediaWithPresentation(
         size: preferExistingMeta ? (existing.size ?? notice.size) : (existing.size ?? notice.size),
         path: keepCanonicalWithoutHostPath ? existing.path : (existing.path ?? notice.path),
         ...(originalFileId !== undefined ? { originalFileId } : {}),
-        ...(originalPath !== undefined ? { originalPath } : {}),
       };
       if (notice.path !== undefined && notice.path !== '') seenStandalonePaths.add(notice.path);
       continue;

@@ -88,12 +88,19 @@ export function computeLightboxThumbWindow(
   return { start, end: Math.min(count, start + maxWindow) };
 }
 
-export function MediaLightbox({ src, name, identity = src ?? 'image', loading = false, failed: sourceFailed = false, onRetry, index = 0, count = 1, thumbnails, onSelect, onClose, sourcePath, linkUrl, outcomeKey, localKikiComputer, remote, mime, size, onSaveOriginal, savedAnnotations, onAnnotationsChange, onAttachAnnotatedImage }: {
+export function MediaLightbox({ src, name, identity = src ?? 'image', loading = false, failed: sourceFailed = false, onRetry, index = 0, count = 1, thumbnails, onSelect, onClose, sourcePath, linkUrl, outcomeKey, localKikiComputer, remote, mime, size, onSaveOriginal, savedAnnotations, onAnnotationsChange, onAttachAnnotatedImage, bitmapReady = true }: {
   src?: string; name?: string; identity?: string; loading?: boolean; failed?: boolean; onRetry?: () => void;
   index?: number; count?: number; thumbnails?: readonly MediaLightboxThumbnail[]; onSelect?: (index: number) => void; onClose: () => void;
   sourcePath?: string; linkUrl?: string; outcomeKey?: string; localKikiComputer?: boolean; remote?: boolean;
   /** What the viewer actually holds, when the caller knows it — never inferred here. */
   mime?: string; size?: number;
+  /**
+   * True only once `src` is the viewer's full-resolved bitmap — the original
+   * bytes or an explicit compressed fallback — rather than a thumbnail
+   * placeholder. Copying and annotating wait for it so their canvas is never
+   * the degraded placeholder image.
+   */
+  bitmapReady?: boolean;
   onSaveOriginal?: (sink: HostSaveSink, signal: AbortSignal, onProgress: (bytes: number, total?: number) => void) => Promise<void>;
   savedAnnotations?: Readonly<Record<string, AnnotationRecord>>;
   onAnnotationsChange?: (updater: (previous: Record<string, AnnotationRecord>) => Record<string, AnnotationRecord>) => void;
@@ -341,7 +348,7 @@ export function MediaLightbox({ src, name, identity = src ?? 'image', loading = 
     }
   };
   const copyImage = async () => {
-    if (src === undefined) return;
+    if (src === undefined || !bitmapReady) return;
     try {
       if (marks.length > 0) {
         const blobPromise = renderAnnotatedImage(
@@ -365,7 +372,7 @@ export function MediaLightbox({ src, name, identity = src ?? 'image', loading = 
     }
   };
   const attachAnnotatedImage = async () => {
-    if (src === undefined || onAttachAnnotatedImage === undefined || marks.length === 0 || attaching) return;
+    if (src === undefined || !bitmapReady || onAttachAnnotatedImage === undefined || marks.length === 0 || attaching) return;
     setSaveFailed(false);
     setAttaching(true);
     try {
@@ -395,7 +402,7 @@ export function MediaLightbox({ src, name, identity = src ?? 'image', loading = 
     localKikiComputer: onKikiComputer,
     revealPath: host.revealPath,
     openPath: host.openPath,
-    canCopyImage: src !== undefined && !loading && !failed && !sourceFailed,
+    canCopyImage: src !== undefined && bitmapReady && !loading && !failed && !sourceFailed,
     canSave: src !== undefined || onSaveOriginal !== undefined,
     annotated: marks.length > 0,
     onCopyImage: copyImage,
@@ -666,7 +673,7 @@ export function MediaLightbox({ src, name, identity = src ?? 'image', loading = 
           <>
             <button
               type="button"
-              disabled={natural === undefined || loading || failed || sourceFailed}
+              disabled={natural === undefined || !bitmapReady || loading || failed || sourceFailed}
               onClick={() => { editStart.current = currentAnnotationRecord; setHistory([]); setEditing(true); }}
               className={controlClass}
             >
@@ -676,7 +683,7 @@ export function MediaLightbox({ src, name, identity = src ?? 'image', loading = 
               <button
                 type="button"
                 data-lightbox-attach-annotated
-                disabled={attaching || src === undefined || loading || failed || sourceFailed}
+                disabled={attaching || src === undefined || !bitmapReady || loading || failed || sourceFailed}
                 onClick={() => { void attachAnnotatedImage(); }}
                 className={`${controlClass} !border-accent !bg-accent font-normal !text-on-accent hover:opacity-90`}
               >

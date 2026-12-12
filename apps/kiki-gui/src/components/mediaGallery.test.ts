@@ -242,10 +242,11 @@ describe('gallery order', () => {
     ]);
   });
 
-  it('attaches originalPath only to full-image downsampled local ReadMediaFile blocks, never to region crops or SSH reads', () => {
+  it('never fabricates original references from tool args or host paths, and preserves an engine-archived blobref original', () => {
     const hashA = '1'.repeat(64);
     const hashB = '2'.repeat(64);
     const hashC = '3'.repeat(64);
+    const originalHash = '4'.repeat(64);
     const downsampledBlock: ToolBlock = {
       kind: 'tool',
       id: 'tool-downsampled',
@@ -266,39 +267,39 @@ describe('gallery order', () => {
       durationMs: undefined,
       progressText: undefined,
     };
-    const cropBlock: ToolBlock = {
+    const sshUriBlock: ToolBlock = {
       kind: 'tool',
-      id: 'tool-crop',
-      toolCallId: 'c-crop',
+      id: 'tool-ssh-uri',
+      toolCallId: 'c-ssh-uri',
       name: 'ReadMediaFile',
       status: 'done',
       argsText: '',
-      args: { path: '/work/big.png', region: { x: 10, y: 10, width: 200, height: 200 } },
+      args: { path: 'ssh://gpu/work/plot.png' },
       display: undefined,
       description: undefined,
       output: [
-        { type: 'text', text: '<image path="/work/big.png">' },
-        { type: 'image_url', imageUrl: { url: `blobref:image/png;${hashB}` } },
+        { type: 'text', text: '<image path="ssh://gpu/work/plot.png">' },
+        { type: 'image_url', imageUrl: { url: `blobref:image/jpeg;${hashB}` } },
         { type: 'text', text: '</image>' },
       ],
-      note: '<system>Showing region (x=10, y=10, width=200, height=200) of the original image (4000x3000 pixels).</system>',
+      note: '<system>host: gpu. The attached image was downsampled to 2000x1500 pixels.</system>',
       isError: false,
       durationMs: undefined,
       progressText: undefined,
     };
-    const sshBlock: ToolBlock = {
+    const archivedBlock: ToolBlock = {
       kind: 'tool',
-      id: 'tool-ssh',
-      toolCallId: 'c-ssh',
+      id: 'tool-archived',
+      toolCallId: 'c-archived',
       name: 'ReadMediaFile',
       status: 'done',
       argsText: '',
-      args: { path: '/remote/big.png', host: 'gpu-1' },
+      args: { path: '/work/big.png' },
       display: undefined,
       description: undefined,
       output: [
-        { type: 'text', text: '<image path="/remote/big.png">' },
-        { type: 'image_url', imageUrl: { url: `blobref:image/jpeg;${hashC}` } },
+        { type: 'text', text: '<image path="/work/big.png">' },
+        { type: 'image_url', imageUrl: { url: `blobref:image/jpeg;${hashC}`, originalFileId: `blobref:main:${originalHash}` } },
         { type: 'text', text: '</image>' },
       ],
       note: '<system>The attached image was downsampled to 2000x1500 pixels.</system>',
@@ -307,16 +308,27 @@ describe('gallery order', () => {
       progressText: undefined,
     };
 
-    const images = blockGalleryImages([downsampledBlock, cropBlock, sshBlock], 'main');
+    const images = blockGalleryImages([downsampledBlock, sshUriBlock, archivedBlock], 'main');
     expect(images).toHaveLength(3);
-    expect(images[0]?.item).toMatchObject({
-      fileId: `blobref:main:${hashA}`,
-      path: undefined,
-      originalPath: '/work/big.png',
-    });
+
+    // A downsampled read never earns a host-path original: the gallery shows
+    // the immutable compressed snapshot alone rather than re-reading whatever
+    // the mutable source path holds today.
+    expect(images[0]?.item.fileId).toBe(`blobref:main:${hashA}`);
+    expect(images[0]?.item.path).toBeUndefined();
+    expect(images[0]?.item.originalFileId).toBeUndefined();
+    expect(images[0]?.item).not.toHaveProperty('originalPath');
+
+    // ssh:// URIs without a host argument and SSH runtime reads are equally
+    // excluded — no local path is ever minted as their original.
     expect(images[1]?.item.fileId).toBe(`blobref:main:${hashB}`);
-    expect(images[1]?.item.originalPath).toBeUndefined();
+    expect(images[1]?.item.originalFileId).toBeUndefined();
+    expect(images[1]?.item).not.toHaveProperty('originalPath');
+
+    // The engine-archived immutable original survives projection as a blobref,
+    // which the session media route serves content-addressed.
     expect(images[2]?.item.fileId).toBe(`blobref:main:${hashC}`);
-    expect(images[2]?.item.originalPath).toBeUndefined();
+    expect(images[2]?.item.originalFileId).toBe(`blobref:main:${originalHash}`);
+    expect(images[2]?.item).not.toHaveProperty('originalPath');
   });
 });

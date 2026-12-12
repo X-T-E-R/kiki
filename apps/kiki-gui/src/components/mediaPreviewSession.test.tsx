@@ -1286,7 +1286,6 @@ describe('Timeline lightbox original image loading', () => {
             kind: 'image',
             fileId: 'f_comp_1',
             originalFileId: 'f_orig_1',
-            originalPath: '/session/attachments/f_orig_1-photo.png',
             name: 'photo.png',
             mime: 'image/jpeg',
             size: compressedJpeg.byteLength,
@@ -1357,23 +1356,28 @@ describe('Timeline lightbox original image loading', () => {
     expect(mocks.readSessionMediaBytes).toHaveBeenCalledWith('session-fallback', 'f_comp_2', expect.anything());
     const fallbackDialog = [...document.body.querySelectorAll('[role="dialog"]')].find((d) => d.querySelector('[data-lightbox-viewport]') !== null);
     expect(fallbackDialog?.querySelector('img')).not.toBeNull();
-    expect(fallbackDialog?.querySelector('[data-lightbox-failed]')).toBeNull();
+    expect(fallbackDialog?.querySelector('[data-lightbox-failure]')).toBeNull();
   });
 
-  it('loads host original for downsampled ReadMediaFile ToolCard in Lightbox with blobref fallback, while keeping region crops strictly on blobref', async () => {
+  it('reads downsampled ReadMediaFile ToolCards strictly from immutable snapshots in the Lightbox, never re-reading the mutable host path', async () => {
     const downsampledJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
     const originalPng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5, 6, 7, 8]);
     const hashDown = 'd'.repeat(64);
-    const hashDeleted = 'f'.repeat(64);
+    const hashOrig = 'b'.repeat(64);
     const hashCrop = 'e'.repeat(64);
     mocks.readSessionMediaPreviewBytes.mockResolvedValue({ bytes: downsampledJpeg, mime: 'image/jpeg' });
-    mocks.readHostFileBytes.mockImplementation(async (path: string) => {
-      if (path === '/work/huge.png') return { bytes: originalPng, mime: 'image/png', name: 'huge.png' };
-      throw new Error(`ENOENT: ${path}`);
+    mocks.readSessionMediaBytes.mockImplementation(async (_sid: string, fid: string) => {
+      if (fid === `blobref:main:${hashOrig}`) return { bytes: originalPng, mime: 'image/png', name: 'huge.png' };
+      return { bytes: downsampledJpeg, mime: 'image/jpeg' };
     });
-    mocks.readSessionMediaBytes.mockResolvedValue({ bytes: downsampledJpeg, mime: 'image/jpeg' });
+    mocks.readHostFileBytes.mockImplementation(async (path: string) => {
+      throw new Error(`host reads must never serve archived snapshots: ${path}`);
+    });
 
-    const downsampledBlock = makeToolBlock({
+    // Case 1: legacy downsampled block without an immutable original reference ->
+    // the sealed downsampled blobref is the only honest image, even though the args
+    // still name a live host path that may have been overwritten since.
+    const legacyBlock = makeToolBlock({
       id: 'tool-rmf-down',
       name: 'ReadMediaFile',
       args: { path: '/work/huge.png' },
@@ -1384,34 +1388,11 @@ describe('Timeline lightbox original image loading', () => {
       ],
       note: '<system>Read image file. The attached image was downsampled to 2000x1500 pixels (image/jpeg, 180.0 KB).</system>',
     });
-    const deletedOriginalBlock = makeToolBlock({
-      id: 'tool-rmf-deleted',
-      name: 'ReadMediaFile',
-      args: { path: '/work/deleted.png' },
-      output: [
-        { type: 'text', text: '<image path="/work/deleted.png">' },
-        { type: 'image_url', imageUrl: { url: `blobref:image/jpeg;${hashDeleted}` } },
-        { type: 'text', text: '</image>' },
-      ],
-      note: '<system>Read image file. The attached image was downsampled to 2000x1500 pixels (image/jpeg, 180.0 KB).</system>',
-    });
-    const cropBlock = makeToolBlock({
-      id: 'tool-rmf-crop',
-      name: 'ReadMediaFile',
-      args: { path: '/work/huge.png', region: { x: 0, y: 0, width: 100, height: 100 } },
-      output: [
-        { type: 'text', text: '<image path="/work/huge.png">' },
-        { type: 'image_url', imageUrl: { url: `blobref:image/png;${hashCrop}` } },
-        { type: 'text', text: '</image>' },
-      ],
-      note: '<system>Showing region (x=0, y=0, width=100, height=100) of the original image.</system>',
-    });
-
     const downRoot = makeRoot();
     await renderSettled(
       downRoot.root,
       <MediaPreviewProvider sessionId="session-rmf" cwd="/work">
-        <ToolCard block={downsampledBlock} agentId="main" />
+        <ToolCard block={legacyBlock} agentId="main" />
       </MediaPreviewProvider>,
     );
     await act(async () => {
@@ -1426,47 +1407,73 @@ describe('Timeline lightbox original image loading', () => {
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(mocks.readHostFileBytes).toHaveBeenCalledWith('/work/huge.png', expect.anything());
-    expect(mocks.readSessionMediaBytes).not.toHaveBeenCalled();
+    expect(mocks.readSessionMediaBytes).toHaveBeenCalledWith('session-rmf', `blobref:main:${hashDown}`, expect.anything());
+    expect(mocks.readHostFileBytes).not.toHaveBeenCalled();
+    const downDialog = [...document.body.querySelectorAll('[role="dialog"]')].find((d) => d.querySelector('[data-lightbox-viewport]') !== null);
+    expect(downDialog?.querySelector('img')).not.toBeNull();
+    expect(downDialog?.querySelector('[data-lightbox-failure]')).toBeNull();
 
     await act(async () => { downRoot.root.unmount(); });
     document.body.querySelectorAll('[role="dialog"]').forEach((d) => { d.remove(); });
 
-    // Deleted host original -> falls back cleanly to saved blobref without error.
-    mocks.readHostFileBytes.mockClear();
+    // Case 2: engine-archived block carries originalFileId -> the Lightbox upgrades to the
+    // immutable original snapshot, still never touching the mutable host path.
     mocks.readSessionMediaBytes.mockClear();
-    const deletedRoot = makeRoot();
+    mocks.readHostFileBytes.mockClear();
+    const archivedBlock = makeToolBlock({
+      id: 'tool-rmf-archived',
+      name: 'ReadMediaFile',
+      args: { path: '/work/huge.png' },
+      output: [
+        { type: 'text', text: '<image path="/work/huge.png">' },
+        { type: 'image_url', imageUrl: { url: `blobref:image/jpeg;${hashDown}`, originalFileId: `blobref:main:${hashOrig}` } },
+        { type: 'text', text: '</image>' },
+      ],
+      note: '<system>Read image file. The attached image was downsampled to 2000x1500 pixels (image/jpeg, 180.0 KB).</system>',
+    });
+    const archivedRoot = makeRoot();
     await renderSettled(
-      deletedRoot.root,
-      <MediaPreviewProvider sessionId="session-rmf-del" cwd="/work">
-        <ToolCard block={deletedOriginalBlock} agentId="main" />
+      archivedRoot.root,
+      <MediaPreviewProvider sessionId="session-rmf-arch" cwd="/work">
+        <ToolCard block={archivedBlock} agentId="main" />
       </MediaPreviewProvider>,
     );
     await act(async () => {
-      deletedRoot.container.querySelector('[data-tool] [data-activity-toggle]')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      archivedRoot.container.querySelector('[data-tool] [data-activity-toggle]')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
       await Promise.resolve();
       await Promise.resolve();
     });
-    const delThumb = deletedRoot.container.querySelector('img');
-    expect(delThumb).not.toBeNull();
+    const archivedThumb = archivedRoot.container.querySelector('img');
+    expect(archivedThumb).not.toBeNull();
     await act(async () => {
-      delThumb?.closest('button')?.click();
-      await Promise.resolve();
+      archivedThumb?.closest('button')?.click();
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(mocks.readHostFileBytes).toHaveBeenCalledWith('/work/deleted.png', expect.anything());
-    expect(mocks.readSessionMediaBytes).toHaveBeenCalledWith('session-rmf-del', `blobref:main:${hashDeleted}`, expect.anything());
-    const delDialog = [...document.body.querySelectorAll('[role="dialog"]')].find((d) => d.querySelector('[data-lightbox-viewport]') !== null);
-    expect(delDialog?.querySelector('img')).not.toBeNull();
-    expect(delDialog?.querySelector('[data-lightbox-failed]')).toBeNull();
+    expect(mocks.readSessionMediaBytes).toHaveBeenCalledWith('session-rmf-arch', `blobref:main:${hashOrig}`, expect.anything());
+    expect(mocks.readHostFileBytes).not.toHaveBeenCalled();
+    const archDialog = [...document.body.querySelectorAll('[role="dialog"]')].find((d) => d.querySelector('[data-lightbox-viewport]') !== null);
+    expect(archDialog?.querySelector('img')).not.toBeNull();
+    expect(archDialog?.querySelector('[data-lightbox-failure]')).toBeNull();
 
-    await act(async () => { deletedRoot.root.unmount(); });
+    await act(async () => { archivedRoot.root.unmount(); });
     document.body.querySelectorAll('[role="dialog"]').forEach((d) => { d.remove(); });
 
-    // Region crop must strictly read blobref, never the full host file!
-    mocks.readHostFileBytes.mockClear();
+    // Case 3: region crops are partial frames and must strictly read their own blobref,
+    // never the full host file nor any archived original.
     mocks.readSessionMediaBytes.mockClear();
+    mocks.readHostFileBytes.mockClear();
+    const cropBlock = makeToolBlock({
+      id: 'tool-rmf-crop',
+      name: 'ReadMediaFile',
+      args: { path: '/work/huge.png', region: { x: 0, y: 0, width: 100, height: 100 } },
+      output: [
+        { type: 'text', text: '<image path="/work/huge.png">' },
+        { type: 'image_url', imageUrl: { url: `blobref:image/png;${hashCrop}` } },
+        { type: 'text', text: '</image>' },
+      ],
+      note: '<system>Showing region (x=0, y=0, width=100, height=100) of the original image.</system>',
+    });
     const cropRoot = makeRoot();
     await renderSettled(
       cropRoot.root,
@@ -1488,6 +1495,136 @@ describe('Timeline lightbox original image loading', () => {
     });
     expect(mocks.readSessionMediaBytes).toHaveBeenCalledWith('session-rmf-crop', `blobref:main:${hashCrop}`, expect.anything());
     expect(mocks.readHostFileBytes).not.toHaveBeenCalled();
+  });
+
+  it('serves a cached secondary host candidate on a 304 revalidation instead of degrading to failure', async () => {
+    const originalMissing = new Uint8Array([1]);
+    const hostPng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    mocks.readSessionMediaPreviewBytes.mockResolvedValue({ bytes: hostPng, mime: 'image/png', etag: '"p"' });
+    mocks.readHostMediaPreviewBytes.mockImplementation(async () => ({ bytes: hostPng, mime: 'image/png', etag: '"hp"' }));
+    mocks.readSessionMediaBytes.mockImplementation(async () => {
+      throw new Error('HTTP 404: original snapshot missing');
+    });
+    let hostReads = 0;
+    mocks.readHostFileBytes.mockImplementation(async (_path: string, options?: { ifNoneMatch?: string }) => {
+      hostReads += 1;
+      if (options?.ifNoneMatch === '"host-etag"') {
+        return { bytes: new Uint8Array(0), mime: 'image/png', etag: '"host-etag"', notModified: true };
+      }
+      return { bytes: hostPng, mime: 'image/png', etag: '"host-etag"' };
+    });
+    void originalMissing;
+
+    // A legacy image whose immutable original is gone: candidates are the missing originalFileId
+    // first and the mutable host path second. The first open caches the host read with its etag;
+    // the second open revalidates, receives 304, and must display the cached bytes.
+    const item: MediaRef = {
+      kind: 'image',
+      originalFileId: 'f_lost_original',
+      path: '/work/out.png',
+      name: 'out.png',
+      mime: 'image/png',
+    };
+    const host = makeRoot();
+    await renderSettled(
+      host.root,
+      <MediaPreviewProvider sessionId="session-304" cwd="/work">
+        <MediaPartList media={[item]} />
+      </MediaPreviewProvider>,
+    );
+    const openLightbox = async () => {
+      await act(async () => {
+        host.container.querySelector('img')?.closest('button')?.click();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      return [...document.body.querySelectorAll('[role="dialog"]')].find((d) => d.querySelector('[data-lightbox-viewport]') !== null);
+    };
+
+    const firstDialog = await openLightbox();
+    expect(mocks.readHostFileBytes).toHaveBeenCalledWith('/work/out.png', expect.not.objectContaining({ ifNoneMatch: '"host-etag"' }));
+    expect(firstDialog?.querySelector('img')?.getAttribute('src')).toMatch(/^blob:/);
+    expect(firstDialog?.querySelector('[data-lightbox-failure]')).toBeNull();
+
+    await act(async () => {
+      const closeButton = firstDialog?.querySelector<HTMLButtonElement>('button[aria-label="Close"]');
+      closeButton?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    document.body.querySelectorAll('[role="dialog"]').forEach((d) => { d.remove(); });
+    const readsBeforeReopen = hostReads;
+
+    const secondDialog = await openLightbox();
+    expect(hostReads).toBeGreaterThan(readsBeforeReopen);
+    expect(mocks.readHostFileBytes).toHaveBeenCalledWith('/work/out.png', expect.objectContaining({ ifNoneMatch: '"host-etag"' }));
+    const secondImage = secondDialog?.querySelector('img');
+    expect(secondImage?.getAttribute('src')).toMatch(/^blob:/);
+    expect(secondDialog?.querySelector('[data-lightbox-failure]')).toBeNull();
+    await act(async () => { host.root.unmount(); });
+  });
+
+  it('disables lightbox copy and annotate until the canonical bitmap resolves instead of copying the thumbnail placeholder', async () => {
+    const compressedJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
+    let resolveOriginal: ((value: { bytes: Uint8Array; mime: string }) => void) | undefined;
+    mocks.readSessionMediaPreviewBytes.mockResolvedValue({ bytes: compressedJpeg, mime: 'image/jpeg', etag: '"p"' });
+    mocks.readSessionMediaBytes.mockImplementation((_sid: string, fid: string) => {
+      if (fid === 'f_gate_orig') {
+        return new Promise((resolve) => { resolveOriginal = resolve; });
+      }
+      return Promise.resolve({ bytes: compressedJpeg, mime: 'image/jpeg' });
+    });
+
+    const gateRoot = makeRoot();
+    await renderSettled(
+      gateRoot.root,
+      <MediaPreviewProvider sessionId="session-gate">
+        <MediaPartList
+          media={[{
+            kind: 'image',
+            fileId: 'f_gate_comp',
+            originalFileId: 'f_gate_orig',
+            name: 'photo.png',
+            mime: 'image/jpeg',
+          }]}
+        />
+      </MediaPreviewProvider>,
+    );
+    await act(async () => {
+      gateRoot.container.querySelector('img')?.closest('button')?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const dialog = [...document.body.querySelectorAll('[role="dialog"]')].find((d) => d.querySelector('[data-lightbox-viewport]') !== null);
+    expect(dialog).toBeDefined();
+
+    // While the original read is still pending, copy is not offered and annotate stays disabled.
+    await act(async () => {
+      dialog?.querySelector('img')?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 8, clientY: 8 }));
+    });
+    expect(document.querySelector('[data-lightbox-image-menu] [data-menu-item="copy-image"]')).toBeNull();
+    const annotateButton = findDialogButton(dialog ?? null, 'Annotate image');
+    if (annotateButton !== undefined) expect(annotateButton.disabled).toBe(true);
+
+    // Close the menu the way an outside click does, without touching React's DOM.
+    await act(async () => {
+      document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      resolveOriginal?.({ bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]), mime: 'image/png' });
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      dialog?.querySelector('img')?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 8, clientY: 8 }));
+    });
+    expect(document.querySelector('[data-lightbox-image-menu] [data-menu-item="copy-image"]')).not.toBeNull();
+    await act(async () => { gateRoot.root.unmount(); });
+    document.body.querySelectorAll('[role="dialog"]').forEach((d) => { d.remove(); });
   });
 });
 

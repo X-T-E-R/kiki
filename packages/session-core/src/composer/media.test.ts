@@ -6,7 +6,6 @@ import {
   FILE_LINK_SENTINEL,
   FILE_TEXT_REFERENCE_SENTINEL,
   documentPreviewFormatOf,
-  enrichDownsampledToolMedia,
   extOf,
   extractToolOutputMedia,
   findFileReferences,
@@ -379,7 +378,7 @@ describe('toolResultMedia', () => {
     expect(toolResultMedia([{ kind: 'image', detail: { agentId: 'agent-a', attachmentId: 'att1' } }], [{ kind: 'image', detail: { agentId: 'agent-b', attachmentId: 'att1' } }], 'agent-a')).toHaveLength(2);
   });
 
-  it('preserves originalFileId and originalPath across toolResultMedia and mediaFromContentParts', () => {
+  it('preserves originalFileId across toolResultMedia and mediaFromContentParts without inventing host paths', () => {
     expect(
       mediaFromContentParts([
         {
@@ -396,68 +395,29 @@ describe('toolResultMedia', () => {
     expect(
       toolResultMedia(
         [{ ...canonical, originalFileId: 'f_orig' }],
-        [{ ...part, originalPath: '/fixtures/orig.png' }],
+        [part],
         'agent-a',
         true,
       ),
     ).toEqual([
-      { ...canonical, path: part.path, originalFileId: 'f_orig', originalPath: '/fixtures/orig.png' },
-    ]);
-  });
-});
-
-describe('enrichDownsampledToolMedia', () => {
-  const hash = 'c'.repeat(64);
-  const blobItem = {
-    kind: 'image' as const,
-    fileId: `blobref:main:${hash}`,
-    blobHash: hash,
-    mime: 'image/jpeg',
-    path: '/workspace/hi-res.png',
-  };
-
-  it('attaches originalPath for full-image downsampled local ReadMediaFile results', () => {
-    const note = '<system>Read image file. Original dimensions: 4000x3000 pixels. The attached image was downsampled to 2000x1500 pixels (image/jpeg, 180.0 KB) to fit model limits.</system>';
-    expect(enrichDownsampledToolMedia([blobItem], { args: { path: '/workspace/hi-res.png' }, note })).toEqual([
-      { ...blobItem, originalPath: '/workspace/hi-res.png' },
+      { ...canonical, path: part.path, originalFileId: 'f_orig' },
     ]);
   });
 
-  it('never attaches originalPath for region crops, SSH remote reads, or untouched reads', () => {
-    const downsampleNote = '<system>The attached image was downsampled to 2000x1500 pixels.</system>';
-    const cropNote = '<system>Showing region (x=10, y=20, width=100, height=100) of the original image (4000x3000 pixels).</system>';
-    const untouchedNote = '<system>Read image file. Mime type: image/png. Size: 1200 bytes. Dimensions: 100x100 pixels.</system>';
-
-    expect(
-      enrichDownsampledToolMedia([blobItem], {
-        args: { path: '/workspace/hi-res.png', region: { x: 10, y: 20, width: 100, height: 100 } },
-        note: downsampleNote,
-      }),
-    ).toBeDefined();
-    expect(
-      enrichDownsampledToolMedia([blobItem], {
-        args: { path: '/workspace/hi-res.png', region: { x: 10, y: 20, width: 100, height: 100 } },
-        note: downsampleNote,
-      })[0]?.originalPath,
-    ).toBeUndefined();
-    expect(
-      enrichDownsampledToolMedia([blobItem], {
-        args: { path: '/workspace/hi-res.png' },
-        note: `${downsampleNote} ${cropNote}`,
-      })[0]?.originalPath,
-    ).toBeUndefined();
-    expect(
-      enrichDownsampledToolMedia([blobItem], {
-        args: { path: '/remote/hi-res.png', host: 'gpu-box' },
-        note: downsampleNote,
-      })[0]?.originalPath,
-    ).toBeUndefined();
-    expect(
-      enrichDownsampledToolMedia([blobItem], {
-        args: { path: '/workspace/hi-res.png' },
-        note: untouchedNote,
-      })[0]?.originalPath,
-    ).toBeUndefined();
+  it('never derives original references from mutable host file paths', () => {
+    const hash = 'c'.repeat(64);
+    const blobItem = {
+      kind: 'image' as const,
+      fileId: `blobref:main:${hash}`,
+      blobHash: hash,
+      mime: 'image/jpeg',
+      path: '/workspace/hi-res.png',
+    };
+    const merged = toolResultMedia([blobItem], [{ kind: 'image', path: '/workspace/hi-res.png' }], 'agent-a');
+    for (const item of merged) {
+      expect(item).not.toHaveProperty('originalFileId');
+      expect(item).not.toHaveProperty('originalPath');
+    }
   });
 });
 

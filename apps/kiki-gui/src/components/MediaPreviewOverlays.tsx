@@ -499,7 +499,6 @@ function GalleryLightbox({
   const remoteBrokered = connection?.connectionSource === 'remote' || client?.isBrokeredRemote === true;
   const preview = useMediaPreview();
   const hostPath = image.item.path === undefined ? undefined : resolveHostPath(image.item.path, preview?.cwd);
-  const originalHostPath = image.item.originalPath === undefined ? undefined : resolveHostPath(image.item.originalPath, preview?.cwd);
   const originalFileId =
     image.item.originalFileId !== undefined && image.item.originalFileId !== image.item.fileId
       ? image.item.originalFileId
@@ -512,7 +511,7 @@ function GalleryLightbox({
     (sessionId !== undefined && typeof (client as { fsRead?: unknown } | undefined)?.fsRead === 'function');
   const hasCanonicalSource =
     (canReadSessionMedia && (image.item.fileId !== undefined || originalFileId !== undefined)) ||
-    (canReadHostMedia && (hostPath !== undefined || originalHostPath !== undefined));
+    (canReadHostMedia && hostPath !== undefined);
   const hasDirectFallbackUrl =
     image.item.fileId === undefined && hostPath === undefined && image.item.url !== undefined;
   const retryAttempt = retry.id === image.id ? retry.attempt : 0;
@@ -537,17 +536,14 @@ function GalleryLightbox({
   const isFailed = src === undefined && hasCanonicalSource && load.status === 'failed';
   const effectiveSourcePath =
     load.status === 'ready'
-      ? (load.resolvedOriginal === true
-          ? (load.resolvedPath ?? originalHostPath ?? hostPath)
-          : (load.resolvedPath ?? hostPath))
-      : (originalHostPath ?? hostPath);
+      ? (load.resolvedPath ?? hostPath)
+      : hostPath;
 
   const onSaveOriginal = useMemo(() => {
     if (hasDirectFallbackUrl && load.status === 'failed') return undefined;
     const hasStreamableSource =
       client !== undefined &&
       (hostPath !== undefined ||
-        originalHostPath !== undefined ||
         (sessionId !== undefined && (image.item.fileId !== undefined || originalFileId !== undefined)));
     if (!hasStreamableSource) return undefined;
     return async (sink: HostSaveSink, signal: AbortSignal, onProgress: (bytes: number, total?: number) => void) => {
@@ -558,7 +554,7 @@ function GalleryLightbox({
       const source =
         load.status === 'ready' && load.resolvedOriginal === false
           ? { path: load.resolvedPath ?? hostPath, fileId: load.resolvedFileId ?? image.item.fileId }
-          : { path: hostPath, fileId: image.item.fileId, originalPath: originalHostPath, originalFileId };
+          : { path: hostPath, fileId: image.item.fileId, originalFileId };
       await streamMediaSourceToSink(
         source,
         client as Parameters<typeof streamMediaSourceToSink>[1],
@@ -567,14 +563,14 @@ function GalleryLightbox({
         { signal, localKikiComputer, workspaceRoot: preview?.cwd, remoteBrokered },
       );
     };
-  }, [client, sessionId, hostPath, originalHostPath, image.item.fileId, originalFileId, hasDirectFallbackUrl, load.status, load.status === 'ready' ? load.resolvedOriginal : undefined, load.status === 'ready' ? load.resolvedPath : undefined, load.status === 'ready' ? load.resolvedFileId : undefined, localKikiComputer, preview?.cwd, remoteBrokered]);
+  }, [client, sessionId, hostPath, image.item.fileId, originalFileId, hasDirectFallbackUrl, load.status, load.status === 'ready' ? load.resolvedOriginal : undefined, load.status === 'ready' ? load.resolvedPath : undefined, load.status === 'ready' ? load.resolvedFileId : undefined, localKikiComputer, preview?.cwd, remoteBrokered]);
 
   const thumbnails = useMemo<readonly MediaLightboxThumbnail[] | undefined>(
     () => (images.length > 1
       ? images.map((entry, entryIndex) => ({
           id: entry.occurrenceId ?? `${entry.id}:${entryIndex}`,
           src: entry.item.url,
-          label: safeImagePreviewName({ name: entry.item.name, path: entry.item.originalPath ?? entry.item.path }),
+          label: safeImagePreviewName({ name: entry.item.name, path: entry.item.path }),
         }))
       : undefined),
     [images],
@@ -605,6 +601,7 @@ function GalleryLightbox({
           size={size}
           loading={isLoading}
           failed={isFailed}
+          bitmapReady={fullSrc !== undefined}
           onRetry={() => { setRetry((current) => ({ id: image.id, attempt: current.id === image.id ? current.attempt + 1 : 1 })); }}
           onSaveOriginal={onSaveOriginal}
           savedAnnotations={savedAnnotations}

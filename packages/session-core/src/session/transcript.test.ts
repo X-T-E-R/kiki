@@ -2344,7 +2344,7 @@ describe('canonical product gates via projectAgentTranscriptView', () => {
       { type: 'image', name: 'image.jpg', source: { kind: 'url', url: 'kimi-file://f_compressed' } },
     ]);
     expect(compressedProjection.media).toEqual([
-      { kind: 'image', fileId: 'f_compressed', name: 'image.jpg', mime: 'image/png', size: 157622 },
+      { kind: 'image', fileId: 'f_compressed', originalFileId: 'f_123', name: 'image.jpg', mime: 'image/png', size: 157622 },
     ]);
 
     const inlineFileId = `inline:main:dDEuYXR0MQ:${'a'.repeat(64)}`;
@@ -2369,7 +2369,7 @@ describe('canonical product gates via projectAgentTranscriptView', () => {
     }));
     const inlineUser = inlineView.blocks.find((block): block is UserBlock => block.kind === 'user');
     expect(inlineUser?.media).toEqual([
-      { kind: 'image', fileId: inlineFileId, name: 'image.png', mime: 'image/png', size: 157622 },
+      { kind: 'image', fileId: inlineFileId, originalFileId: 'f_123', name: 'image.png', mime: 'image/png', size: 157622 },
     ]);
 
     const deferredView = projectAgentTranscriptView(createViewState('session_test'), 'main', emptySnapshot({
@@ -2435,8 +2435,8 @@ describe('canonical product gates via projectAgentTranscriptView', () => {
     }));
     const user = turnProjected.blocks.find((block): block is UserBlock => block.kind === 'user');
     expect(user?.media).toEqual([
-      { kind: 'image', fileId: 'f_comp_1', name: 'shot.png', mime: 'image/png', size: 100 },
-      { kind: 'image', fileId: 'f_comp_2', name: 'shot.png', mime: 'image/png', size: 200 },
+      { kind: 'image', fileId: 'f_comp_1', originalFileId: 'f_1', name: 'shot.png', mime: 'image/png', size: 100 },
+      { kind: 'image', fileId: 'f_comp_2', originalFileId: 'f_2', name: 'shot.png', mime: 'image/png', size: 200 },
       { kind: 'file', ...pdfNotice },
     ]);
   });

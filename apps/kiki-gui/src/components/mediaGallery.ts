@@ -1,5 +1,4 @@
 import {
-  enrichDownsampledToolMedia,
   extractToolOutputMedia,
   resolveFileReference,
   toolResultMedia,
@@ -537,8 +536,7 @@ function toolBlockPrimaryMedia(block: ToolBlock, agentId: string): readonly Medi
   const externalMedia = externalToolOutputMedia(block.output);
   if (externalMedia !== undefined) return externalMedia;
   const outputMedia = block.output === undefined || block.output === null ? undefined : extractToolOutputMedia(block.output)?.media;
-  const resultMedia = toolResultMedia(block.media, outputMedia, agentId, true, block.outputPending === true);
-  return enrichDownsampledToolMedia(resultMedia, { args: block.args, note: block.note });
+  return toolResultMedia(block.media, outputMedia, agentId, true, block.outputPending === true);
 }
 
 function isGalleryImageItem(item: MediaRef): boolean {

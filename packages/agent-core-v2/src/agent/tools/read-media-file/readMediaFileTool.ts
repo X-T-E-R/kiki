@@ -48,6 +48,7 @@ import {
 } from '#/agent/media/image-format-policy';
 import { matchesPathRuleSubject } from '#/tool/rule-match';
 import { renderPrompt } from '@kiki/agent-profiles/renderPrompt';
+import { parseMediaBlobRef } from '#/agent/media/mediaRef';
 import {
   MAX_MEDIA_BYTES,
   MAX_MEDIA_MEGABYTES,
@@ -270,6 +271,7 @@ export class ReadMediaFileTool implements AgentTool<ReadMediaFileInput> {
     private readonly cpuWorker?: ICpuWorkerService,
     private readonly imageLimits?: ImageDeliveryLimits,
     private readonly blobService?: IAgentBlobService,
+    private readonly agentId?: string,
   ) {
     this.description = buildDescription(capabilities);
     this.compressTelemetry =
@@ -763,6 +765,13 @@ export class ReadMediaFileTool implements AgentTool<ReadMediaFileInput> {
           };
           if (compressed.changed) {
             dimensions = { width: compressed.originalWidth, height: compressed.originalHeight };
+            const originalFileId = await this.archiveOriginalImage(mediaData, fileType.mimeType, signal);
+            if (originalFileId !== undefined && mediaPart.type === 'image_url') {
+              mediaPart = {
+                type: 'image_url',
+                imageUrl: { ...mediaPart.imageUrl, originalFileId },
+              };
+            }
           }
         }
       }
@@ -793,6 +802,22 @@ export class ReadMediaFileTool implements AgentTool<ReadMediaFileInput> {
         isError: true,
         output: `Failed to read ${args.path}: ${error instanceof Error ? error.message : String(error)}`,
       };
+    }
+  }
+
+  private async archiveOriginalImage(
+    bytes: Uint8Array,
+    mimeType: string,
+    signal: AbortSignal | undefined,
+  ): Promise<string | undefined> {
+    if (this.blobService?.offloadBytes === undefined || this.agentId === undefined) return undefined;
+    try {
+      const refUrl = await this.blobService.offloadBytes(mimeType, bytes, { signal });
+      const hash = parseMediaBlobRef(refUrl)?.hash;
+      return hash === undefined ? undefined : `blobref:${this.agentId}:${hash}`;
+    } catch {
+      signal?.throwIfAborted();
+      return undefined;
     }
   }
 

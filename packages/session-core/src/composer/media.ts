@@ -31,10 +31,13 @@ export interface MediaRef {
   readonly size?: number;
   /** Canonical session-media or staged-upload id, resolved through the session. */
   readonly fileId?: string;
-  /** Uncompressed original session-media id when `fileId` / `url` holds a compressed copy. */
+  /**
+   * Uncompressed original identity when `fileId` / `url` holds a compressed copy.
+   * Always an immutable reference the session media route can serve — a canonical
+   * session-media id or an agent-scoped `blobref:` — never a mutable host path:
+   * historical bytes must not be replaced by whatever a path happens to hold now.
+   */
   readonly originalFileId?: string;
-  /** Absolute host path to the uncompressed original file when the displayed copy was compressed or downsampled. */
-  readonly originalPath?: string;
   /** Host-persisted attachment source identity for disambiguating identical blobs sent from different directories. */
   readonly sourceId?: string;
   /** Trusted original path recorded by the engine for a SendMessage attachment with source_id. */
@@ -232,7 +235,6 @@ export function toolResultMedia(
         path: item.path ?? part.path,
         fileId,
         originalFileId: item.originalFileId ?? part.originalFileId,
-        originalPath: item.originalPath ?? part.originalPath,
         blobHash,
         detail: hasLoadablePart ? undefined : (item.detail ?? part.detail),
         name: item.name ?? part.name,
@@ -269,7 +271,6 @@ export function toolResultMedia(
       path: kept.path ?? item.path,
       fileId: kept.fileId ?? item.fileId,
       originalFileId: kept.originalFileId ?? item.originalFileId,
-      originalPath: kept.originalPath ?? item.originalPath,
       blobHash: kept.blobHash ?? item.blobHash,
       detail: kept.detail ?? item.detail,
       name: kept.name ?? item.name,
@@ -394,57 +395,6 @@ export function extractToolOutputMedia(output: unknown): ToolOutputMedia | undef
   }
   if (media.length === 0) return undefined;
   return { text: texts.join('\n'), media };
-}
-
-const DOWNSAMPLED_TOOL_NOTE_RE = /The attached image was downsampled to /;
-const REGION_CROP_TOOL_NOTE_RE = /Showing region \(/;
-const NON_HOST_PATH_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
-
-function isHostFilesystemPath(value: string): boolean {
-  const trimmed = value.trim();
-  if (trimmed === '') return false;
-  if (/^[a-zA-Z]:[\\/]/.test(trimmed)) return true;
-  return !NON_HOST_PATH_SCHEME_RE.test(trimmed);
-}
-
-/**
- * Attach `originalPath` to image media produced by a full-image downsampled
- * `ReadMediaFile` call so the lightbox can load the uncompressed source file
- * from disk while timeline thumbnails stay on the saved blob preview.
- * Region crops and SSH remote reads are strictly excluded.
- */
-export function enrichDownsampledToolMedia(
-  media: readonly MediaRef[],
-  context: {
-    readonly args?: unknown;
-    readonly note?: string;
-  },
-): readonly MediaRef[] {
-  if (media.length === 0) return media;
-  const note = context.note;
-  if (note === undefined || !DOWNSAMPLED_TOOL_NOTE_RE.test(note) || REGION_CROP_TOOL_NOTE_RE.test(note)) {
-    return media;
-  }
-  const args =
-    context.args !== null && typeof context.args === 'object' && !Array.isArray(context.args)
-      ? (context.args as Record<string, unknown>)
-      : undefined;
-  if (args?.['region'] !== undefined) return media;
-  if (typeof args?.['host'] === 'string' && args['host'].trim() !== '') return media;
-  const argPath = typeof args?.['path'] === 'string' && isHostFilesystemPath(args['path'])
-    ? args['path'].trim()
-    : undefined;
-  let changed = false;
-  const enriched = media.map((item) => {
-    if (item.kind !== 'image' || item.originalPath !== undefined) return item;
-    const candidate = item.path !== undefined && isHostFilesystemPath(item.path)
-      ? item.path.trim()
-      : argPath;
-    if (candidate === undefined) return item;
-    changed = true;
-    return { ...item, originalPath: candidate };
-  });
-  return changed ? enriched : media;
 }
 
 export * from './fileLinks';

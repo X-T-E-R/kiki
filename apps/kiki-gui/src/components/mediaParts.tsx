@@ -569,17 +569,13 @@ export function useSessionMedia(
   const preview = useMediaPreview();
   const providerOwner = preview?.registerGalleryImage as object | undefined;
   const hostPath = item.path === undefined ? undefined : resolveHostPath(item.path, preview?.cwd);
-  const originalHostPath =
-    !previewOnly && item.kind === 'image' && item.originalPath !== undefined
-      ? resolveHostPath(item.originalPath, preview?.cwd)
-      : undefined;
   const originalFileId =
     !previewOnly && item.kind === 'image' && item.originalFileId !== undefined && item.originalFileId !== item.fileId
       ? item.originalFileId
       : undefined;
   const source = useMemo(
-    () => ({ client, scopeKey, sessionId, fileId: item.fileId, originalFileId, path: hostPath, originalHostPath, attempt }),
-    [client, scopeKey, sessionId, item.fileId, originalFileId, hostPath, originalHostPath, item.mime, item.kind, item.blobHash, previewOnly, attempt],
+    () => ({ client, scopeKey, sessionId, fileId: item.fileId, originalFileId, path: hostPath, attempt }),
+    [client, scopeKey, sessionId, item.fileId, originalFileId, hostPath, item.mime, item.kind, item.blobHash, previewOnly, attempt],
   );
   const [loaded, setLoaded] = useState<{ source: typeof source; load: SessionMediaLoad }>({ source, load: { status: 'loading' } });
   const setLoad = useCallback((load: SessionMediaLoad) => { setLoaded({ source, load }); }, [source]);
@@ -621,14 +617,6 @@ export function useSessionMedia(
           fileId: originalFileId,
           isOriginal: true,
           cacheKey: sessionMediaCacheKey(scopeKey, sessionId, originalFileId, undefined, false, undefined),
-        });
-      }
-      if (originalHostPath !== undefined && originalHostPath !== hostPath) {
-        candidates.push({
-          kind: 'host',
-          path: originalHostPath,
-          isOriginal: true,
-          cacheKey: sessionMediaCacheKey(scopeKey, sessionId, undefined, originalHostPath, false, undefined),
         });
       }
       if (sessionId !== undefined && item.fileId !== undefined) {
@@ -854,8 +842,24 @@ export function useSessionMedia(
       const { promise, storedByClientPreviewCache } = readCandidate(candidate, candidateCached);
       promise.then((result) => {
         if (controller.signal.aborted) return;
-        if (result.notModified === true && candidateCached !== undefined && objectUrl !== undefined) {
+        if (result.notModified === true && candidateCached !== undefined) {
+          if (objectUrl !== undefined) {
+            revokeThumbnail();
+            return;
+          }
+          const cachedMime = effectiveMediaMime(candidateCached.bytes, candidateCached.mime, candidate.mimeHint, item.kind);
+          objectUrl = URL.createObjectURL(new Blob([candidateCached.bytes as BlobPart], { type: cachedMime }));
           revokeThumbnail();
+          setLoad({
+            status: 'ready',
+            bytes: candidateCached.bytes,
+            mime: cachedMime,
+            name: candidateCached.name,
+            url: objectUrl,
+            resolvedOriginal: candidate.isOriginal,
+            resolvedFileId: candidate.fileId,
+            resolvedPath: candidate.path,
+          });
           return;
         }
         const { bytes, mime, name, etag } = result;
@@ -933,7 +937,7 @@ export function useSessionMedia(
       revokeThumbnail();
       revokeObject();
     };
-  }, [attempt, client, enabled, localConnection, preview?.cwd, previewOnly, providerOwner, remoteBrokered, scopeKey, item.blobHash, item.fileId, originalFileId, hostPath, originalHostPath, item.mime, item.kind, item.size, sessionId, setLoad]);
+  }, [attempt, client, enabled, localConnection, preview?.cwd, previewOnly, providerOwner, remoteBrokered, scopeKey, item.blobHash, item.fileId, originalFileId, hostPath, item.mime, item.kind, item.size, sessionId, setLoad]);
 
   return load;
 }
@@ -985,8 +989,7 @@ export function useMessageImageMenu(item: MediaRef, src: string | undefined, lab
     setMenu({ x: event.clientX, y: event.clientY });
   }, []);
   const effectivePath = item.path ?? (item.origin?.trusted ? item.origin.path : undefined);
-  const originalPath = item.originalPath === undefined ? undefined : hostActionPath(item.originalPath, preview?.cwd);
-  const downloadName = imagePreviewDownloadName({ name: item.name, path: originalPath ?? effectivePath });
+  const downloadName = imagePreviewDownloadName({ name: item.name, path: effectivePath });
   const hostPath = effectivePath === undefined ? undefined : hostActionPath(effectivePath, preview?.cwd);
   const onSave = useCallback(async () => {
     try {
@@ -995,7 +998,6 @@ export function useMessageImageMenu(item: MediaRef, src: string | undefined, lab
           url: item.url ?? src,
           path: hostPath,
           fileId: item.fileId,
-          originalPath,
           originalFileId: item.originalFileId,
         },
         downloadName,
@@ -1008,15 +1010,32 @@ export function useMessageImageMenu(item: MediaRef, src: string | undefined, lab
     } catch (error) {
       pushToast({ tone: 'error', text: imageDownloadFailureText(error, t), detail: errorToText(error) });
     }
-  }, [item.url, hostPath, item.fileId, originalPath, item.originalFileId, src, downloadName, host, client, preview?.sessionId, preview?.cwd, localKikiComputer, remoteBrokered, t]);
+  }, [item.url, hostPath, item.fileId, item.originalFileId, src, downloadName, host, client, preview?.sessionId, preview?.cwd, localKikiComputer, remoteBrokered, t]);
   const onCopyImage = useCallback(async () => {
     if (src === undefined) return;
+    const originalFileId = item.originalFileId !== undefined && item.originalFileId !== item.fileId ? item.originalFileId : undefined;
+    const copySrc = async (source: string) => {
+      await copyImageBitmap(source);
+    };
     try {
-      await copyImageBitmap(src);
+      if (originalFileId !== undefined && client !== undefined && preview?.sessionId !== undefined) {
+        let objectUrl: string | undefined;
+        try {
+          const readingOptions = typeof client.readingOptions === 'function' ? client.readingOptions() : { timeoutMs: 30_000 };
+          const original = await client.readSessionMediaBytes(preview.sessionId, originalFileId, readingOptions);
+          const mime = resolveImageMime(original.bytes, original.mime) ?? item.mime ?? 'image/png';
+          objectUrl = URL.createObjectURL(new Blob([original.bytes as BlobPart], { type: mime }));
+          await copySrc(objectUrl);
+        } finally {
+          if (objectUrl !== undefined) URL.revokeObjectURL(objectUrl);
+        }
+      } else {
+        await copySrc(src);
+      }
     } catch (error) {
       pushToast({ tone: 'error', text: imageCopyFailureText(error, t, host.kind), detail: errorToText(error) });
     }
-  }, [src, t, host.kind]);
+  }, [src, t, host.kind, item.originalFileId, item.fileId, item.mime, client, preview?.sessionId]);
   const entries = imageMenuEntries({
     t,
     src,

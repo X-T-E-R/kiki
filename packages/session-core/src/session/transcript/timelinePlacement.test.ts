@@ -494,23 +494,22 @@ describe('0.6.1 resolveModelDisplay (scoped catalog & disambiguation)', () => {
     expect(userBlock?.kind).toBe('user');
     if (userBlock?.kind !== 'user') throw new Error('expected user block');
     expect(userBlock.media).toHaveLength(3);
-    // Legacy compressed upload recovers originalFileId + originalPath from attachment notice
+    // Legacy compressed upload recovers originalFileId from the attachment notice's uuid basename
     expect(userBlock.media?.[0]).toMatchObject({
       fileId: 'f_compressed_legacy',
       originalFileId: origUuid,
-      originalPath: `/session/attachments/${origUuid}-photo.png`,
     });
-    // Uncompressed upload matching fileId must NOT get false originalFileId/originalPath
+    expect(userBlock.media?.[0]).not.toHaveProperty('originalPath');
+    // Uncompressed upload matching fileId must NOT get false originalFileId
     expect(userBlock.media?.[1]).toMatchObject({
       fileId: 'f_small_1',
     });
     expect(userBlock.media?.[1]?.originalFileId).toBeUndefined();
-    expect(userBlock.media?.[1]?.originalPath).toBeUndefined();
-    // Legacy inline base64 compressed image recovers originalPath + originalFileId from sibling image_compression reminder
+    // Legacy inline base64 compressed image recovers originalFileId from the sibling image_compression reminder
     expect(userBlock.media?.[2]).toMatchObject({
       originalFileId: inlineOrigUuid,
-      originalPath: `/session/attachments/${inlineOrigUuid}-pasted.png`,
     });
+    expect(userBlock.media?.[2]).not.toHaveProperty('originalPath');
 
     const toolBlock = projected.blocks.find((block) => block.kind === 'tool');
     expect(toolBlock?.kind).toBe('tool');
