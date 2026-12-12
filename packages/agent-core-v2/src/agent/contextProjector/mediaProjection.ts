@@ -36,8 +36,39 @@ interface MediaContainer {
   readonly id?: string;
 }
 
+const NON_TURN_USER_ORIGINS: ReadonlySet<string> = new Set([
+  'injection',
+  'task',
+  'hook_result',
+  'system_trigger',
+  'retry',
+  'compaction_summary',
+]);
+
+/**
+ * Index of the first message belonging to the current turn: the last canonical
+ * user message, or the first message after the last assistant when no canonical
+ * user exists. Falls back to 0 for autonomous turns with neither, so their
+ * media is never treated as strippable history.
+ */
+export function findCurrentTurnStartIndex(
+  messages: readonly (Message & { readonly origin?: { readonly kind?: string } })[],
+): number {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]!;
+    if (message.role === 'user' && (message.origin?.kind === undefined || !NON_TURN_USER_ORIGINS.has(message.origin.kind))) {
+      return index;
+    }
+    if (message.role === 'assistant') {
+      return Math.min(index + 1, messages.length);
+    }
+  }
+  return 0;
+}
+
 interface MediaStripSnapshotData {
   readonly keys: ReadonlySet<string>;
+  readonly partCount: number;
 }
 
 type MediaContainerKeyCache = Partial<Record<DegradableMediaPart['type'], string>>;
@@ -83,21 +114,28 @@ function mediaStripSnapshotKeys(snapshot: MediaStripSnapshot): ReadonlySet<strin
 
 export function captureMediaStripSnapshot(
   messages: readonly Message[],
-  excludeUrls?: ReadonlySet<string>,
 ): MediaStripSnapshot {
+  const boundary = findCurrentTurnStartIndex(messages);
   const keys = new Set<string>();
-  for (const message of messages) {
+  let partCount = 0;
+  for (const [index, message] of messages.entries()) {
+    if (index >= boundary) break;
     for (const part of message.content) {
       if (!isDegradableMediaPart(part)) continue;
-      if (excludeUrls !== undefined && excludeUrls.has(mediaContainer(part).url)) continue;
+      partCount += 1;
       keys.add(mediaStripKey(part));
     }
   }
-  return Object.freeze({ keys }) as unknown as MediaStripSnapshot;
+  return Object.freeze({ keys, partCount }) as unknown as MediaStripSnapshot;
 }
 
 export function mediaStripSnapshotIsEmpty(snapshot: MediaStripSnapshot): boolean {
   return mediaStripSnapshotKeys(snapshot).size === 0;
+}
+
+/** Number of strippable historical media parts recorded in the snapshot. */
+export function mediaStripSnapshotPartCount(snapshot: MediaStripSnapshot): number {
+  return (snapshot as unknown as MediaStripSnapshotData).partCount;
 }
 
 export function stripMediaPartsBySnapshot(
@@ -105,8 +143,10 @@ export function stripMediaPartsBySnapshot(
   snapshot: MediaStripSnapshot,
 ): readonly Message[] {
   const keys = mediaStripSnapshotKeys(snapshot);
+  const boundary = findCurrentTurnStartIndex(messages);
   let changed = false;
-  const result = messages.map((message) => {
+  const result = messages.map((message, messageIndex) => {
+    if (messageIndex >= boundary) return message;
     let messageChanged = false;
     const content = message.content.map((part): ContentPart => {
       if (!isDegradableMediaPart(part) || !keys.has(mediaStripKey(part))) return part;
@@ -138,24 +178,21 @@ export function degradeOlderMediaParts(
   messages: readonly Message[],
   keepRecent: number,
   placeholders: MediaPlaceholderSet = MEDIA_DEGRADED_PLACEHOLDERS,
-  excludeUrls?: ReadonlySet<string>,
 ): readonly Message[] {
-  const isProtected = (part: ContentPart): boolean =>
-    excludeUrls !== undefined &&
-    isDegradableMediaPart(part) &&
-    excludeUrls.has(mediaContainer(part).url);
+  const boundary = findCurrentTurnStartIndex(messages);
   const mediaCount = messages.reduce(
-    (count, message) =>
-      count + message.content.filter((part) => isDegradableMediaPart(part) && !isProtected(part)).length,
+    (count, message, index) =>
+      index >= boundary ? count : count + message.content.filter(isDegradableMediaPart).length,
     0,
   );
   let toDegrade = Math.max(0, mediaCount - keepRecent);
   if (toDegrade === 0) return messages;
 
-  return messages.map((message) => {
-    if (toDegrade === 0 || !message.content.some((part) => isDegradableMediaPart(part) && !isProtected(part))) return message;
+  return messages.map((message, messageIndex) => {
+    if (messageIndex >= boundary) return message;
+    if (toDegrade === 0 || !message.content.some(isDegradableMediaPart)) return message;
     const content = message.content.map((part): ContentPart => {
-      if (toDegrade === 0 || !isDegradableMediaPart(part) || isProtected(part)) return part;
+      if (toDegrade === 0 || !isDegradableMediaPart(part)) return part;
       toDegrade -= 1;
       return { type: 'text', text: placeholders[part.type] };
     });

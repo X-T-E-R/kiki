@@ -833,11 +833,33 @@ describe('isProviderInvalidMediaError', () => {
     expect(isProviderInvalidMediaError(new APIStatusError(500, 'invalid audio data'))).toBe(false);
   });
 
-  it('walks past a non-media wrapper to a genuine media-rejection cause', () => {
+  it('a genuine media-rejection cause does not override a non-media wrapper in the chain', () => {
     const cause = new APIStatusError(400, 'invalid audio data');
     const wrapper = new APIStatusError(400, 'unsupported content-encoding: dcz');
     (wrapper as { cause?: unknown }).cause = cause;
-    expect(isProviderInvalidMediaError(wrapper)).toBe(true);
+    expect(isProviderInvalidMediaError(wrapper)).toBe(false);
+  });
+
+  it.each([
+    'Invalid audio data in input modality: failed to decode',
+    'invalid audio data; the modality expects wav bytes',
+  ])('media payload rejection mentioning modality without capability negation: %s', (message) => {
+    expect(isProviderInvalidMediaError(new APIStatusError(400, message))).toBe(true);
+  });
+
+  it.each([
+    'the audio modality is not supported for this deployment',
+    'audio modalities are not enabled on this model',
+    'the image modality is unsupported',
+    '415 Unsupported Media Type',
+    'upstream returned status code 415',
+    'http 415 from gateway',
+  ])('capability/status refusal with precise phrasing: %s', (message) => {
+    expect(isProviderInvalidMediaError(new APIStatusError(400, message))).toBe(false);
+  });
+
+  it('a bare 415 numeric mention without http/status framing is not a non-media veto', () => {
+    expect(isProviderInvalidMediaError(new APIStatusError(400, 'invalid audio data: frame 415 corrupt'))).toBe(true);
   });
 
   it('returns false when nothing in the cause chain is a media rejection', () => {

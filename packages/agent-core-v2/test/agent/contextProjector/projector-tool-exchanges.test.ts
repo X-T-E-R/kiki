@@ -363,7 +363,7 @@ describe('projector tool-exchange normalization', () => {
     };
     const canonical = structuredClone(source);
     if (source.origin?.kind !== 'user' || source.origin.im === undefined) throw new Error('expected canonical IM origin');
-    const metadata = JSON.stringify(source.origin.im).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026');
+    const metadata = JSON.stringify(source.origin.im).replaceAll(/</g, '\\u003c').replaceAll(/>/g, '\\u003e').replaceAll(/&/g, '\\u0026');
     for (const projected of [project([source]), projectStrict([source])]) {
       expect(projected[0]?.role).toBe('user');
       const content = projected[0]!.content;
@@ -1087,6 +1087,7 @@ describe('projector tool-exchange normalization', () => {
           imageMessage('data:image/png;base64,OLD2'),
           imageMessage('data:image/png;base64,KEEP1'),
           imageMessage('data:image/png;base64,KEEP2'),
+          user('current turn'),
         ],
         { media: 'degraded' },
       );
@@ -1152,6 +1153,7 @@ describe('projector tool-exchange normalization', () => {
           toolCalls: [],
           origin: { kind: 'user' },
         },
+        user('current turn'),
       ]);
 
       const allParts = projected.flatMap((message) => message.content);
@@ -1171,10 +1173,10 @@ describe('projector tool-exchange normalization', () => {
 
     it('preserves media introduced after the rejected-media snapshot', () => {
       const rejected = imageMessage('data:image/png;base64,OLD', 'old-id');
-      const snapshot = projector.captureMediaStripSnapshot([rejected]);
+      const snapshot = projector.captureMediaStripSnapshot([rejected, user('next prompt')]);
 
       const projected = projectStripped(
-        [rejected, imageMessage('data:image/png;base64,NEW', 'new-id')],
+        [rejected, imageMessage('data:image/png;base64,NEW', 'new-id'), user('current turn')],
         snapshot,
       );
 
@@ -1214,10 +1216,11 @@ describe('projector tool-exchange normalization', () => {
     it('strips a new media container with the same provider-visible identity', () => {
       const snapshot = projector.captureMediaStripSnapshot([
         imageMessage('data:image/png;base64,SAME', 'same-id'),
+        user('rejected prompt'),
       ]);
 
       const projected = projectStripped(
-        [imageMessage('data:image/png;base64,SAME', 'same-id')],
+        [imageMessage('data:image/png;base64,SAME', 'same-id'), user('current turn')],
         snapshot,
       );
 
@@ -1230,10 +1233,10 @@ describe('projector tool-exchange normalization', () => {
 
     it('preserves a matching URL when its provider-visible id is different', () => {
       const url = 'https://example.test/media/image.png';
-      const snapshot = projector.captureMediaStripSnapshot([imageMessage(url, 'old-id')]);
+      const snapshot = projector.captureMediaStripSnapshot([imageMessage(url, 'old-id'), user('rejected prompt')]);
 
       const projected = projectStripped(
-        [imageMessage(url, 'new-id')],
+        [imageMessage(url, 'new-id'), user('current turn')],
         snapshot,
       );
 
@@ -1241,6 +1244,29 @@ describe('projector tool-exchange normalization', () => {
         .flatMap((message) => message.content)
         .find((part) => part.type === 'image_url');
       expect(image).toMatchObject({ imageUrl: { url, id: 'new-id' } });
+    });
+
+    it('never strips current-turn media even when its key matches the snapshot', () => {
+      const url = 'data:image/png;base64,SHARED';
+      const history: ContextMessage[] = [
+        imageMessage(url),
+        user('rejected prompt'),
+        user('current prompt'),
+        {
+          role: 'tool',
+          content: [{ type: 'image_url', imageUrl: { url } }],
+          toolCalls: [],
+          toolCallId: 'c1',
+        },
+      ];
+      const snapshot = projector.captureMediaStripSnapshot(history);
+
+      const projected = projectStripped(history, snapshot);
+
+      const surviving = projected
+        .flatMap((message) => message.content)
+        .filter((part) => part.type === 'image_url');
+      expect(surviving).toHaveLength(1);
     });
   });
 

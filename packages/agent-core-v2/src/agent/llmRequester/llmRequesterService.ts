@@ -23,7 +23,7 @@ import {
   type MediaStripSnapshot,
   type ProjectionPolicy,
 } from '#/agent/contextProjector/contextProjector';
-import { mediaStripSnapshotIsEmpty } from '#/agent/contextProjector/mediaProjection';
+import { captureMediaStripSnapshot, mediaStripSnapshotIsEmpty, mediaStripSnapshotPartCount, MEDIA_DEGRADE_KEEP_RECENT } from '#/agent/contextProjector/mediaProjection';
 import { IAgentTokenCountingService } from '#/agent/tokenCounting/tokenCounting';
 import { wrapSystemReminder } from '#/agent/systemReminder/systemReminder';
 import { IAgentCognitionAnchorService } from '#/agent/cognition/cognitionAnchor';
@@ -785,23 +785,23 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     const matchedEnvelope = request.matchedEnvelope;
     const isReadonlyCompaction = request.cacheInheritance?.requireTextOnly === true;
     const recoveredStrip = this.mediaStripSnapshotForTurn(request.source);
-    const currentTurnMediaUrls = collectCurrentTurnMediaUrls(request.contextMessages);
     let policy: ProjectionPolicy | undefined =
       matchedEnvelope !== undefined
         ? matchedEnvelope.projectionPolicy
         : recoveredStrip !== undefined
           ? { media: { strip: recoveredStrip } }
           : this.isRecoveryTurn(this.mediaDegradedTurns, request.source)
-            ? { media: { degrade: true, ...(currentTurnMediaUrls === undefined ? {} : { keepUrls: currentTurnMediaUrls }) } }
+            ? { media: { degrade: true } }
             : undefined;
     if (request.model.capabilities.audio_in !== true) policy = { ...policy, audio: 'omit_unsupported' };
-    const captureMediaStripPolicy = (): { readonly strip: MediaStripSnapshot; readonly empty: boolean } => {
-      const snapshot = this.projector.captureMediaStripSnapshot(shaped, currentTurnMediaUrls);
+    const captureMediaStripPolicy = (): { readonly strip: MediaStripSnapshot; readonly empty: boolean; readonly partCount: number } => {
+      const snapshot = captureMediaStripSnapshot(shaped);
       const empty = mediaStripSnapshotIsEmpty(snapshot);
-      if (!empty) {
-        this.markMediaStrippedRecoveryTurn(snapshot, request.source);
-      }
-      return { strip: snapshot, empty };
+      return { strip: snapshot, empty, partCount: mediaStripSnapshotPartCount(snapshot) };
+    };
+    const adoptMediaStripPolicy = (captured: { readonly strip: MediaStripSnapshot }): { readonly strip: MediaStripSnapshot } => {
+      this.markMediaStrippedRecoveryTurn(captured.strip, request.source);
+      return { strip: captured.strip };
     };
     let attemptObservedOutput = false;
     let attemptStartedAt = Date.now();
@@ -850,8 +850,8 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
       let projectedMessages = 0;
       const useExactMediaReplacements =
         matchedEnvelope !== undefined &&
-        matchedEnvelope.projectionPolicy?.media === 'degraded' &&
-        policy?.media === 'degraded' &&
+        isDegradedMediaPolicy(matchedEnvelope.projectionPolicy?.media) &&
+        isDegradedMediaPolicy(policy?.media) &&
         matchedEnvelope.mediaReplacements !== undefined;
       const projectionBasePolicy: ProjectionPolicy | undefined = useExactMediaReplacements
         ? { ...policy, media: undefined }
@@ -1440,7 +1440,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
           request,
           signal,
           captureMediaStripPolicy,
-          currentTurnMediaUrls,
+          adoptMediaStripPolicy,
         );
         if (nextPolicy !== undefined) {
           hasRetainedPartialOutput = false;
@@ -1499,8 +1499,8 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     policy: ProjectionPolicy | undefined,
     request: ResolvedLLMRequest,
     signal: AbortSignal | undefined,
-    captureMediaStripPolicy: () => { readonly strip: MediaStripSnapshot; readonly empty: boolean },
-    currentTurnMediaUrls: ReadonlySet<string> | undefined,
+    captureMediaStripPolicy: () => { readonly strip: MediaStripSnapshot; readonly empty: boolean; readonly partCount: number },
+    adoptMediaStripPolicy: (captured: { readonly strip: MediaStripSnapshot }) => { readonly strip: MediaStripSnapshot },
   ): ProjectionPolicy | undefined {
     const raw = unwrapErrorCause(error);
     const provenance = requestDeliveryProvenance(error);
@@ -1518,35 +1518,31 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
       (media === undefined || isDegradedMediaPolicy(media))
     ) {
       signal?.throwIfAborted();
-      if (media === undefined) {
+      const captured = captureMediaStripPolicy();
+      if (captured.empty) return undefined;
+      if (media === undefined && captured.partCount > MEDIA_DEGRADE_KEEP_RECENT) {
         this.log.warn('provider rejected request as too large; resending with degraded media', {
           model: request.model.name,
           ...request.logFields,
         });
         this.markRecoveryTurn(this.mediaDegradedTurns, request.source);
-        return {
-          ...policy,
-          media: {
-            degrade: true,
-            ...(currentTurnMediaUrls === undefined ? {} : { keepUrls: currentTurnMediaUrls }),
-          },
-        };
+        return { ...policy, media: { degrade: true } };
       }
-      const stripped = captureMediaStripPolicy();
-      if (stripped.empty) return undefined;
       this.log.warn(
-        'provider rejected degraded-media request as too large; resending with rejected media stripped',
+        media === undefined
+          ? 'provider rejected request as too large; resending with rejected media stripped'
+          : 'provider rejected degraded-media request as too large; resending with rejected media stripped',
         {
           model: request.model.name,
           ...request.logFields,
         },
       );
-      return { ...policy, media: { strip: stripped.strip } };
+      return { ...policy, media: adoptMediaStripPolicy(captured) };
     }
     if (!isStrippedMediaPolicy(media) && isImageFormatError(raw)) {
       signal?.throwIfAborted();
-      const stripped = captureMediaStripPolicy();
-      if (stripped.empty) return undefined;
+      const captured = captureMediaStripPolicy();
+      if (captured.empty) return undefined;
       this.log.warn(
         'provider rejected an image in the request; resending with rejected media stripped',
         {
@@ -1554,7 +1550,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
           ...request.logFields,
         },
       );
-      return { ...policy, media: { strip: stripped.strip } };
+      return { ...policy, media: adoptMediaStripPolicy(captured) };
     }
     if (policy?.structure === undefined && isRecoverableRequestStructureError(raw)) {
       signal?.throwIfAborted();

@@ -63,10 +63,8 @@ export class AgentContextProjectorService implements IAgentContextProjectorServi
   ): readonly Message[] {
     let projected = this.projectWithTrace(messages, policy);
     const media = policy.media;
-    if (media === 'degraded') {
+    if (media === 'degraded' || (media !== undefined && 'degrade' in media)) {
       projected = degradeOlderMediaParts(projected, MEDIA_DEGRADE_KEEP_RECENT);
-    } else if (media !== undefined && 'degrade' in media) {
-      projected = degradeOlderMediaParts(projected, MEDIA_DEGRADE_KEEP_RECENT, undefined, media.keepUrls);
     } else if (media !== undefined) {
       projected = stripMediaPartsBySnapshot(projected, media.strip);
     } else if (
@@ -81,9 +79,8 @@ export class AgentContextProjectorService implements IAgentContextProjectorServi
 
   captureMediaStripSnapshot(
     messages: readonly ContextMessage[],
-    excludeUrls?: ReadonlySet<string>,
   ): MediaStripSnapshot {
-    return captureMediaStripSnapshot(this.projectWithTrace(messages), excludeUrls);
+    return captureMediaStripSnapshot(messages);
   }
 
   private projectWithTrace(

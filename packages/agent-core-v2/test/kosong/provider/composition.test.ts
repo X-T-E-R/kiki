@@ -5674,7 +5674,7 @@ describe('Responses native input_audio wire encoding', () => {
   }
 
   it('serializes a user-message audio part as a native input_audio block in place', async () => {
-    const provider = new OpenAIResponsesChatProvider({ model: 'gpt-5-codex', apiKey: 'sk-probe' });
+    const provider = new OpenAIResponsesChatProvider({ model: 'gpt-5-codex', apiKey: 'sk-probe', audioIn: true });
     const body = await captureResponsesBody(provider, undefined, audioHistory(`data:audio/mpeg;base64,${VALID_B64}`));
     const input = body['input'] as Array<Record<string, unknown>>;
     const content = input.at(-1)!['content'] as Array<Record<string, unknown>>;
@@ -5696,8 +5696,27 @@ describe('Responses native input_audio wire encoding', () => {
     expect(JSON.stringify(content)).not.toContain('input_audio');
   });
 
-  it('omits unsupported audio containers with a placeholder instead of forging a MIME', async () => {
+  it('omits audio by default when audioIn is not explicitly enabled', async () => {
     const provider = new OpenAIResponsesChatProvider({ model: 'gpt-5-codex', apiKey: 'sk-probe' });
+    const body = await captureResponsesBody(provider, undefined, audioHistory(`data:audio/mpeg;base64,${VALID_B64}`));
+    const input = body['input'] as Array<Record<string, unknown>>;
+    const content = input.at(-1)!['content'] as Array<Record<string, unknown>>;
+    expect(content).toEqual([
+      { type: 'input_text', text: 'transcribe this' },
+      { type: 'input_text', text: '(audio omitted: unsupported or unsendable audio source)' },
+    ]);
+    expect(JSON.stringify(content)).not.toContain('input_audio');
+  });
+
+  it.each([
+    ['length % 4 = 2 unpadded', 'QUJDQUJDQQ'],
+    ['length % 4 = 3 unpadded', 'QUJDQUJDQUE'],
+  ])('rejects non-canonical RFC 4648 base64 with %s', (_label, base64) => {
+    expect(mapAudioUrlToInputItem(`data:audio/wav;base64,${base64}`)).toBeNull();
+  });
+
+  it('omits unsupported audio containers with a placeholder instead of forging a MIME', async () => {
+    const provider = new OpenAIResponsesChatProvider({ model: 'gpt-5-codex', apiKey: 'sk-probe', audioIn: true });
     const body = await captureResponsesBody(provider, undefined, audioHistory(`data:audio/flac;base64,${VALID_B64}`));
     const input = body['input'] as Array<Record<string, unknown>>;
     const content = input.at(-1)!['content'] as Array<Record<string, unknown>>;
@@ -5705,7 +5724,7 @@ describe('Responses native input_audio wire encoding', () => {
   });
 
   it('keeps function_call_output audio in place with call_id and ordering', async () => {
-    const provider = new OpenAIResponsesChatProvider({ model: 'gpt-5-codex', apiKey: 'sk-probe' });
+    const provider = new OpenAIResponsesChatProvider({ model: 'gpt-5-codex', apiKey: 'sk-probe', audioIn: true });
     const wavUrl = `data:audio/wav;base64,${VALID_B64}`;
     const mp3Url = `data:audio/mp3;base64,${VALID_B64}`;
     const history: Message[] = [
@@ -5751,7 +5770,7 @@ describe('Responses native input_audio wire encoding', () => {
   });
 
   it('keeps video parts omitted without forging input_video', async () => {
-    const provider = new OpenAIResponsesChatProvider({ model: 'gpt-5-codex', apiKey: 'sk-probe' });
+    const provider = new OpenAIResponsesChatProvider({ model: 'gpt-5-codex', apiKey: 'sk-probe', audioIn: true });
     const history: Message[] = [
       {
         role: 'user',

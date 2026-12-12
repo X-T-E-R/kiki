@@ -287,16 +287,13 @@ const PROVIDER_INVALID_MEDIA_PATTERNS = [
 ] as const;
 
 const PROVIDER_NON_MEDIA_REJECTION_PATTERNS = [
-  /content-encoding/i,
-  /\bzstd\b/i,
-  /\bdcz\b/i,
-  /\bgzip\b/i,
-  /\bdeflate\b/i,
-  /\b415\b/,
+  /(?:unsupported|invalid|rejected)\s+content-encoding/i,
+  /\b(?:gzip|deflate|zstd|dcz)\b/i,
+  /(?:http|status(?:\s+code)?)\s*415\b/i,
+  /^415\b/,
   /not support audio input/i,
   /audio input (?:is )?not supported/i,
-  /\bmodality\b/i,
-  /modalities/i,
+  /modalit(?:y|ies)\s+(?:is\s+|are\s+)?(?:not\s+(?:supported|enabled)|unsupported)/i,
   /does not support (?:the )?(?:audio|input audio)/i,
   /context length/i,
   /context window/i,
@@ -341,23 +338,29 @@ export function isImageFormatError(error: unknown): boolean {
  * corrupted, malformed, or unsupported media payloads in the request.
  */
 export function isProviderInvalidMediaError(error: unknown): boolean {
+  const chain: object[] = [];
   const visited = new Set<object>();
   let current: unknown = error;
   while (typeof current === 'object' && current !== null && !visited.has(current)) {
     visited.add(current);
-    if (current instanceof APIContextOverflowError || current instanceof APIRequestTooLargeError) {
+    chain.push(current);
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  for (const layer of chain) {
+    if (layer instanceof APIContextOverflowError || layer instanceof APIRequestTooLargeError) {
       return false;
     }
-    if (isImageFormatError(current)) return true;
-    const details = providerErrorMetadata(current);
-    const status = current instanceof APIStatusError
-      ? current.statusCode
-      : (details['statusCode'] ?? details['upstreamStatus']);
-    const combined = serializedProviderErrorText(current);
-    if (PROVIDER_NON_MEDIA_REJECTION_PATTERNS.some((pattern) => pattern.test(combined))) {
-      current = current instanceof Error ? current.cause : undefined;
-      continue;
+    if (PROVIDER_NON_MEDIA_REJECTION_PATTERNS.some((pattern) => pattern.test(serializedProviderErrorText(layer)))) {
+      return false;
     }
+  }
+  for (const layer of chain) {
+    if (isImageFormatError(layer)) return true;
+    const details = providerErrorMetadata(layer);
+    const status = layer instanceof APIStatusError
+      ? layer.statusCode
+      : (details['statusCode'] ?? details['upstreamStatus']);
+    const combined = serializedProviderErrorText(layer);
     const hasInvalidArgument = status === 400 || /\bINVALID_ARGUMENT\b/i.test(combined);
     if (
       hasInvalidArgument &&
@@ -367,7 +370,6 @@ export function isProviderInvalidMediaError(error: unknown): boolean {
     ) {
       return true;
     }
-    current = current instanceof Error ? current.cause : undefined;
   }
   return false;
 }

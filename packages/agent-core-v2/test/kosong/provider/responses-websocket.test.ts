@@ -681,7 +681,7 @@ function sendNativeOutput(socket: WebSocket, id: string, output: readonly RawObj
 
 function productionProvider(baseUrl: string): OpenAIResponsesChatProvider {
   return new OpenAIResponsesChatProvider({
-    model: 'synthetic', apiKey: 'YOUR_API_KEY', baseUrl,
+    model: 'synthetic', apiKey: 'YOUR_API_KEY', baseUrl, audioIn: true,
     responsesWebSocket: { targets: [baseUrl] },
   });
 }
@@ -2141,7 +2141,7 @@ describe('Responses WebSocket v2 retirement', () => {
         webSocketCapabilities: true,
         webSocketCapabilityVersion: 2,
         webSocketFrameBytes: firstFrameBytes,
-        webSocketMaxFrameBytes: 8_388_608,
+        webSocketMaxFrameBytes: 1_048_576,
         webSocketFullInputReason: 'initial',
       });
 
@@ -2205,7 +2205,7 @@ describe('Responses WebSocket v2 retirement', () => {
         webSocketCapabilities: true,
         webSocketCapabilityVersion: 2,
         webSocketFrameBytes: secondFrameBytes,
-        webSocketMaxFrameBytes: 8_388_608,
+        webSocketMaxFrameBytes: 1_048_576,
         webSocketFullInputReason: null,
       });
     } finally { transport.dispose(); }
@@ -2930,6 +2930,44 @@ describe('Responses WebSocket inline-media HTTP fallback routing', () => {
         generate(provider, 'instructions', [], history, undefined, { responsesTransport: transport }),
       ).rejects.toBeDefined();
       expect(gateway.httpRequests).toHaveLength(0);
+    } finally { transport.dispose(); }
+  });
+
+  it('keeps large text-only frames on the websocket even when text starts with data:', async () => {
+    const gateway = await createGateway((_body, socket) => {
+      sendNativeOutput(socket, `resp_ws_${gateway.frames.length}`, responseOutput('ws answer'));
+    }, v2Capabilities({ max_frame_bytes: 32 * 1024 * 1024 }));
+    const transport = new ResponsesWebSocketTransport();
+    try {
+      const provider = productionProvider(gateway.baseUrl);
+      const bigText = `data:text/plain;base64,${'x'.repeat(1_500_000)}`;
+      const history: Message[] = [
+        {
+          role: 'user',
+          content: [{ type: 'text', text: bigText }],
+          toolCalls: [],
+        },
+      ];
+      await generate(provider, 'instructions', [], history, undefined, { responsesTransport: transport });
+      expect(gateway.httpRequests).toHaveLength(0);
+      expect(gateway.frames).toHaveLength(1);
+      const frameBytes = Buffer.byteLength(gateway.frames[0]!.wire, 'utf8');
+      expect(frameBytes).toBeGreaterThan(1024 * 1024);
+      expect(transport.diagnostics()).toMatchObject({
+        transport: 'ws',
+        webSocketFrameBytes: frameBytes,
+        webSocketMaxFrameBytes: 32 * 1024 * 1024,
+      });
+    } finally { transport.dispose(); }
+  });
+
+  it('reports the effective inline-media frame cap in diagnostics', async () => {
+    const { transport } = await audioFallbackScenario(32 * 1024 * 1024, BIG_AUDIO_URL);
+    try {
+      expect(transport.diagnostics()).toMatchObject({
+        webSocketMaxFrameBytes: 1024 * 1024,
+        webSocketFallbackReason: 'responses_websocket_frame_too_large',
+      });
     } finally { transport.dispose(); }
   });
 });

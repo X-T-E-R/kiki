@@ -13,7 +13,7 @@ export interface ProjectionPolicy {
   readonly structure?: 'strict';
   readonly media?:
     | 'degraded'
-    | { readonly degrade: true; readonly keepUrls?: ReadonlySet<string> }
+    | { readonly degrade: true }
     | { readonly strip: MediaStripSnapshot };
   readonly staleHeavyMedia?: 'degrade';
   readonly audio?: 'omit_unsupported';
@@ -37,7 +37,6 @@ export interface IAgentContextProjectorService {
   ): readonly Message[];
   captureMediaStripSnapshot(
     messages: readonly ContextMessage[],
-    excludeUrls?: ReadonlySet<string>,
   ): MediaStripSnapshot;
 }
 

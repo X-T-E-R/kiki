@@ -745,7 +745,7 @@ export async function compressAudioForModel(
         best = {
           data: pass2Bytes,
           mimeType: pass2Mime,
-          truncated: pass2UsedFsCap && pass2Bytes.length >= fsCap,
+          truncated: pass2UsedFsCap,
         };
       }
     } catch (error) {

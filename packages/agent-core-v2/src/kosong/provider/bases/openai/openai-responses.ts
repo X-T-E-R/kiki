@@ -611,7 +611,7 @@ export interface OpenAIResponsesOptions {
   requestCompression?: RequestCompression;
   responsesWebSocket?: ResponsesWebSocketConfig;
   toolMessageConversion?: ToolMessageConversion | undefined;
-  audioIn?: boolean | undefined;
+  audioIn?: boolean;
   clientFactory?: (auth: ProviderRequestAuth) => OpenAI;
   convertError?: (error: unknown) => ChatProviderError | undefined;
 }
@@ -955,7 +955,14 @@ function convertHistoryMessages(
     input.push(...convertMessage(msg, modelName, toolMessageConversion, audioIn));
     if (msg.role === 'tool' && toolMessageConversion === 'extract_text') {
       pendingToolResultMedia.push(
-        ...messageContentToFunctionOutputItems(msg.content.filter(isMediaPart), audioIn),
+        ...msg.content.filter(isMediaPart).flatMap((part): Record<string, unknown>[] => {
+          if (part.type === 'image_url') return [{ type: 'input_image', image_url: part.imageUrl.url }];
+          if (part.type === 'audio_url' && audioIn) {
+            const mapped = mapAudioUrlToInputItem(part.audioUrl.url);
+            return mapped === null ? [] : [mapped];
+          }
+          return [];
+        }),
       );
     }
   }
@@ -1585,7 +1592,7 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
     this._offEffort = options.offEffort;
     this._generationKwargs = {};
     this._toolMessageConversion = options.toolMessageConversion ?? null;
-    this._audioIn = options.audioIn !== false;
+    this._audioIn = options.audioIn === true;
     this._httpClient = options.httpClient;
     this._clientFactory = options.clientFactory;
     this._convertErrorHook = options.convertError;

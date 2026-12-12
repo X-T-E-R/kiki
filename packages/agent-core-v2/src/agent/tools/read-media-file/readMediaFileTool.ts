@@ -676,7 +676,7 @@ export class ReadMediaFileTool implements AgentTool<ReadMediaFileInput> {
                 compressed.changed && validateMediaBytesIntegrity(compressed.data, compressed.mimeType).valid;
               const finalAudioBytes = useCompressed ? compressed.data : mediaData;
               const finalAudioMime = useCompressed ? compressed.mimeType : fileType.mimeType;
-              mediaPart = await this.buildAudioPart(finalAudioBytes, finalAudioMime, signal, compressed.durationSeconds);
+              mediaPart = await this.buildAudioPart(finalAudioBytes, finalAudioMime, signal, compressed.durationSeconds, useCompressed ? compressed.truncated : undefined);
               avDelivery = {
                 kind: useCompressed ? 'compressed' : 'untouched',
                 byteLength: finalAudioBytes.length,
@@ -814,18 +814,19 @@ export class ReadMediaFileTool implements AgentTool<ReadMediaFileInput> {
     mimeType: string,
     signal: AbortSignal | undefined,
     durationSeconds?: number,
+    truncated?: boolean,
   ): Promise<ContentPart> {
     if (this.blobService?.offloadBytes !== undefined && bytes.byteLength >= 3072) {
       const url = await this.blobService.offloadBytes(mimeType, bytes, { signal });
       return {
         type: 'audio_url',
-        audioUrl: { url, size: bytes.byteLength, durationSeconds },
+        audioUrl: { url, size: bytes.byteLength, durationSeconds, truncated },
       };
     }
     const base64 = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
     return {
       type: 'audio_url',
-      audioUrl: { url: `data:${mimeType};base64,${base64}`, size: bytes.byteLength, durationSeconds },
+      audioUrl: { url: `data:${mimeType};base64,${base64}`, size: bytes.byteLength, durationSeconds, truncated },
     };
   }
 

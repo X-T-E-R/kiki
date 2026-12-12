@@ -165,6 +165,32 @@ const history: Message[] = [
   { role: 'user', content: [{ type: 'text', text: 'hello' }], toolCalls: [] },
 ];
 
+function mediaImageMessage(index: number): Message {
+  return {
+    role: 'user',
+    content: [{ type: 'image_url', imageUrl: { url: `data:image/png;base64,HISTORICAL${String(index)}` } }],
+    toolCalls: [],
+  };
+}
+
+function degradeEligibleContext(): Message[] {
+  return [
+    mediaImageMessage(1),
+    mediaImageMessage(2),
+    mediaImageMessage(3),
+    { role: 'assistant', content: [{ type: 'text', text: 'noted' }], toolCalls: [] },
+    { role: 'user', content: [{ type: 'text', text: 'current turn' }], toolCalls: [] },
+  ];
+}
+
+function stripEligibleContext(): Message[] {
+  return [
+    mediaImageMessage(1),
+    { role: 'assistant', content: [{ type: 'text', text: 'noted' }], toolCalls: [] },
+    { role: 'user', content: [{ type: 'text', text: 'current turn' }], toolCalls: [] },
+  ];
+}
+
 type ProjectionKind = 'normal' | 'strict' | 'degraded' | 'stripped';
 
 function classifyProjectionPolicy(policy: ProjectionPolicy | undefined): ProjectionKind {
@@ -250,10 +276,7 @@ afterEach(() => disposables.dispose());
 
 function createService(
   requester: ModelRequester,
-  projector:
-    | (Pick<IAgentContextProjectorService, 'project'> &
-        Partial<Pick<IAgentContextProjectorService, 'captureMediaStripSnapshot'>>)
-    | undefined,
+  projector: Pick<IAgentContextProjectorService, 'project'> | undefined,
   options: {
     readonly thinkingLevel?: ThinkingEffort;
     readonly tokenMeasurementTrusted?: boolean;
@@ -438,7 +461,6 @@ function createService(
     resolveBridgeCall: (call) => call,
     ...options.toolSelect,
   };
-  const testSnapshot = Object.freeze({ keys: new Set(['stub-media-key']) }) as unknown as MediaStripSnapshot;
   const events: Event2[] = [];
   ix.set(IEventBus, new SyncDescriptor(EventBusService));
   const eventBus = ix.get(IEventBus);
@@ -468,10 +490,7 @@ function createService(
       new SyncDescriptor(AgentContextProjectorService),
     );
   } else {
-    ix.stub(IAgentContextProjectorService, {
-      captureMediaStripSnapshot: () => testSnapshot,
-      ...projector,
-    });
+    ix.stub(IAgentContextProjectorService, projector);
   }
   ix.stub(IAgentTokenCountingService, tokenCounting);
   ix.stub(IAgentToolRegistryService, tools);
@@ -1435,6 +1454,7 @@ describe('AgentLLMRequesterService request attribution headers', () => {
       const makeService = (agentId: string, sessionId = 'session-test', identities = registry,
         globalRequestIdentity?: { value: RequestIdentityPolicy | undefined }) => createService(requester, undefined, {
         agentId, sessionId, identityRegistry: identities, globalRequestIdentity,
+        contextMessages: stripEligibleContext(),
       });
       const main = makeService('main');
       const request = async (service: IAgentLLMRequesterService, turnId = 1, step = 1) => {
@@ -1712,6 +1732,7 @@ describe('AgentLLMRequesterService request attribution headers', () => {
     const { service } = createService(requester, undefined, {
       providers: { p: { requestIdentity: { preset: 'codex_compatible' } } },
       identityRegistry: registry,
+      contextMessages: stripEligibleContext(),
     });
 
     await service.request({ source: { type: 'turn', turnId: 1, step: 1 } });
@@ -2910,6 +2931,7 @@ describe('AgentLLMRequesterService infinite retry', () => {
     const requester = createRequester(calls, new APIRequestTooLargeError(413, 'Request Entity Too Large'));
     const { service } = createService(requester, undefined, {
       env: { [KIKI_INFINITE_RETRY_ENV]: '1' },
+      contextMessages: stripEligibleContext(),
     });
 
     await service.request();
@@ -2971,7 +2993,9 @@ describe('AgentLLMRequesterService media-stripped resend', () => {
   it('resends once with the media-stripped projection after an image-format 400', async () => {
     const calls = { value: 0 };
     const projection = recordProjectionCalls();
-    const { service } = createService(createRequester(calls, IMAGE_FORMAT_400), projection.projector);
+    const { service } = createService(createRequester(calls, IMAGE_FORMAT_400), projection.projector, {
+      contextMessages: degradeEligibleContext(),
+    });
 
     const result = await service.request();
 
@@ -2983,7 +3007,9 @@ describe('AgentLLMRequesterService media-stripped resend', () => {
   it('keeps later steps of the same turn on the stripped projection', async () => {
     const calls = { value: 0 };
     const projection = recordProjectionCalls();
-    const { service } = createService(createRequester(calls, IMAGE_FORMAT_400), projection.projector);
+    const { service } = createService(createRequester(calls, IMAGE_FORMAT_400), projection.projector, {
+      contextMessages: degradeEligibleContext(),
+    });
 
     await service.request({ source: { type: 'turn', turnId: 1, step: 1 } });
     expect(calls.value).toBe(2);
@@ -3547,6 +3573,7 @@ describe('AgentLLMRequesterService media-degraded resend', () => {
         }),
       ),
       projection.projector,
+      { contextMessages: degradeEligibleContext() },
     );
 
     const result = await service.request();
@@ -3562,6 +3589,7 @@ describe('AgentLLMRequesterService media-degraded resend', () => {
     const { service } = createService(
       createRequester(calls, BODY_TOO_LARGE_413, [BODY_TOO_LARGE_413]),
       projection.projector,
+      { contextMessages: degradeEligibleContext() },
     );
 
     const result = await service.request({ source: { type: 'turn', turnId: 1, step: 1 } });
@@ -3594,6 +3622,7 @@ describe('AgentLLMRequesterService media-degraded resend', () => {
     const { service } = createService(
       createRequester(calls, edge413, [edge413]),
       projection.projector,
+      { contextMessages: degradeEligibleContext() },
     );
 
     const result = await service.request({ source: { type: 'turn', turnId: 9, step: 1 } });
@@ -3626,6 +3655,7 @@ describe('AgentLLMRequesterService media-degraded resend', () => {
     const { service } = createService(
       createRequester(calls, vetoed413, [vetoed413]),
       projection.projector,
+      { contextMessages: degradeEligibleContext() },
     );
 
     const result = await service.request({ source: { type: 'turn', turnId: 10, step: 1 } });
@@ -3642,6 +3672,7 @@ describe('AgentLLMRequesterService media-degraded resend', () => {
       {
         project: (messages: readonly ContextMessage[]) => messages,
       },
+      { contextMessages: degradeEligibleContext() },
     );
 
     await service.request({ source: { type: 'turn', turnId: 1, step: 1 } });
@@ -3677,7 +3708,13 @@ describe('AgentLLMRequesterService media-degraded resend', () => {
     );
 
     await service.request({
-      messages: [imageMessage(historyUrl, 'history-id'), imageMessage(oldUrl, 'rejected-id')],
+      messages: [
+        imageMessage(historyUrl, 'history-id'),
+        imageMessage('data:image/png;base64,HISTORICAL2', 'history-id-2'),
+        imageMessage('data:image/png;base64,HISTORICAL3', 'history-id-3'),
+        { role: 'assistant', content: [{ type: 'text', text: 'noted' }], toolCalls: [] },
+        imageMessage(oldUrl, 'rejected-id'),
+      ],
       source: { type: 'turn', turnId: 1, step: 1 },
     });
     await service.request({
@@ -3703,6 +3740,7 @@ describe('AgentLLMRequesterService media-degraded resend', () => {
     const { service } = createService(
       createRequester(calls, BODY_TOO_LARGE_413, [BODY_TOO_LARGE_413, BODY_TOO_LARGE_413]),
       projection.projector,
+      { contextMessages: degradeEligibleContext() },
     );
 
     await expect(
@@ -3715,7 +3753,9 @@ describe('AgentLLMRequesterService media-degraded resend', () => {
   it('keeps later steps of the same turn on the degraded projection', async () => {
     const calls = { value: 0 };
     const projection = recordProjectionCalls();
-    const { service } = createService(createRequester(calls, BODY_TOO_LARGE_413), projection.projector);
+    const { service } = createService(createRequester(calls, BODY_TOO_LARGE_413), projection.projector, {
+      contextMessages: degradeEligibleContext(),
+    });
 
     await service.request({ source: { type: 'turn', turnId: 1, step: 1 } });
     expect(calls.value).toBe(2);
@@ -3764,13 +3804,23 @@ describe('AgentLLMRequesterService media-degraded resend', () => {
     );
 
     await service.request({
-      messages: [imageMessage(historyImageUrl, 'history-id'), audioMessage(currentAudioUrl, 'current-id')],
+      messages: [
+        imageMessage(historyImageUrl, 'history-id'),
+        imageMessage('data:image/png;base64,HISTORICALIMAGE2', 'history-id-2'),
+        imageMessage('data:image/png;base64,HISTORICALIMAGE3', 'history-id-3'),
+        { role: 'assistant', content: [{ type: 'text', text: 'noted' }], toolCalls: [] },
+        audioMessage(currentAudioUrl, 'current-id'),
+      ],
       source: { type: 'turn', turnId: 1, step: 1 },
     });
 
     expect(calls.value).toBe(3);
     const firstParts = capturedInputs[0]!.messages.flatMap((message) => message.content);
-    expect(firstParts.filter((part) => part.type === 'image_url').map((part) => part.imageUrl.url)).toEqual([historyImageUrl]);
+    expect(firstParts.filter((part) => part.type === 'image_url').map((part) => part.imageUrl.url)).toEqual([
+      historyImageUrl,
+      'data:image/png;base64,HISTORICALIMAGE2',
+      'data:image/png;base64,HISTORICALIMAGE3',
+    ]);
     expect(firstParts.filter((part) => part.type === 'audio_url').map((part) => part.audioUrl.url)).toEqual([currentAudioUrl]);
     const strippedParts = capturedInputs.at(-1)!.messages.flatMap((message) => message.content);
     expect(strippedParts.filter((part) => part.type === 'image_url')).toEqual([]);
@@ -3778,7 +3828,7 @@ describe('AgentLLMRequesterService media-degraded resend', () => {
     expect(strippedParts.filter((part) => part.type === 'audio_url').map((part) => part.audioUrl.url)).toEqual([currentAudioUrl]);
   });
 
-  it('propagates 413 without a third resend when only current-turn media remains strippable', async () => {
+  it('propagates the first 413 immediately when only current-turn media remains strippable', async () => {
     const calls = { value: 0 };
     const capturedInputs: ModelRequestInput[] = [];
     const currentAudioUrl = 'data:audio/mpeg;base64,CURRENTTURNAUDIO';
@@ -3800,9 +3850,93 @@ describe('AgentLLMRequesterService media-degraded resend', () => {
         source: { type: 'turn', turnId: 1, step: 1 },
       }),
     ).rejects.toBe(BODY_TOO_LARGE_413);
+    expect(calls.value).toBe(1);
+    const sentParts = capturedInputs[0]!.messages.flatMap((message) => message.content);
+    expect(sentParts.filter((part) => part.type === 'audio_url').map((part) => part.audioUrl.url)).toEqual([currentAudioUrl]);
+  });
+
+  it('skips the degraded stage and strips directly when historical media is below the degrade threshold', async () => {
+    const calls = { value: 0 };
+    const capturedInputs: ModelRequestInput[] = [];
+    const { service } = createService(
+      createRequester(calls, BODY_TOO_LARGE_413, [BODY_TOO_LARGE_413], capturedInputs),
+      undefined,
+    );
+    const historyImage: Message = {
+      role: 'user',
+      content: [{ type: 'image_url', imageUrl: { url: 'data:image/png;base64,LONEHISTORY' } }],
+      toolCalls: [],
+    };
+
+    await expect(
+      service.request({
+        messages: [
+          historyImage,
+          { role: 'assistant', content: [{ type: 'text', text: 'noted' }], toolCalls: [] },
+          { role: 'user', content: [{ type: 'text', text: 'current turn' }], toolCalls: [] },
+        ],
+        source: { type: 'turn', turnId: 1, step: 1 },
+      }),
+    ).rejects.toBe(BODY_TOO_LARGE_413);
     expect(calls.value).toBe(2);
-    const degradedParts = capturedInputs.at(-1)!.messages.flatMap((message) => message.content);
-    expect(degradedParts.filter((part) => part.type === 'audio_url').map((part) => part.audioUrl.url)).toEqual([currentAudioUrl]);
+    const resentParts = capturedInputs[1]!.messages.flatMap((message) => message.content);
+    expect(resentParts.filter((part) => part.type === 'image_url')).toEqual([]);
+    expect(resentParts.some((part) => part.type === 'text' && part.text.includes('[image omitted for provider compatibility'))).toBe(true);
+    expect(resentParts.some((part) => part.type === 'text' && part.text.includes('[image omitted: dropped to fit the provider request size limit'))).toBe(false);
+  });
+
+  it('strips only the historical occurrence when the same media url also appears in the current turn', async () => {
+    const calls = { value: 0 };
+    const capturedInputs: ModelRequestInput[] = [];
+    const sharedUrl = 'data:image/png;base64,SHAREDURL';
+    const imageMessage = (id: string): Message => ({
+      role: 'user',
+      content: [{ type: 'image_url', imageUrl: { url: sharedUrl, id } }],
+      toolCalls: [],
+    });
+    const { service } = createService(
+      createRequester(calls, BODY_TOO_LARGE_413, [BODY_TOO_LARGE_413], capturedInputs),
+      undefined,
+    );
+
+    await expect(
+      service.request({
+        messages: [
+          imageMessage('history-copy'),
+          { role: 'assistant', content: [{ type: 'text', text: 'noted' }], toolCalls: [] },
+          imageMessage('current-copy'),
+        ],
+        source: { type: 'turn', turnId: 1, step: 1 },
+      }),
+    ).rejects.toBe(BODY_TOO_LARGE_413);
+    expect(calls.value).toBe(2);
+    const strippedParts = capturedInputs[1]!.messages.flatMap((message) => message.content);
+    expect(strippedParts.filter((part) => part.type === 'image_url').map((part) => part.imageUrl.id)).toEqual(['current-copy']);
+  });
+
+  it('never strips media on autonomous turns without canonical user or assistant messages', async () => {
+    const calls = { value: 0 };
+    const capturedInputs: ModelRequestInput[] = [];
+    const injectedImage: Message & { origin: { kind: string } } = {
+      role: 'user',
+      content: [{ type: 'image_url', imageUrl: { url: 'data:image/png;base64,INJECTED' } }],
+      toolCalls: [],
+      origin: { kind: 'injection' },
+    };
+    const { service } = createService(
+      createRequester(calls, BODY_TOO_LARGE_413, [BODY_TOO_LARGE_413], capturedInputs),
+      undefined,
+    );
+
+    await expect(
+      service.request({
+        messages: [injectedImage],
+        source: { type: 'turn', turnId: 1, step: 1 },
+      }),
+    ).rejects.toBe(BODY_TOO_LARGE_413);
+    expect(calls.value).toBe(1);
+    const sentParts = capturedInputs[0]!.messages.flatMap((message) => message.content);
+    expect(sentParts.filter((part) => part.type === 'image_url')).toHaveLength(1);
   });
 });
 
@@ -3831,6 +3965,7 @@ describe('AgentLLMRequesterService combined recovery projections', () => {
     const { service, dispatcher, records } = createService(
       createRequester(calls, STRUCTURAL_400, [BODY_TOO_LARGE_413, BODY_TOO_LARGE_413]),
       createPolicyRecordingProjector({ policies }),
+      { contextMessages: degradeEligibleContext() },
     );
 
     await service.request({ source: { type: 'turn', turnId: 1, step: 1 } });
@@ -3854,6 +3989,7 @@ describe('AgentLLMRequesterService combined recovery projections', () => {
     const { service } = createService(
       createRequester(calls, STRUCTURAL_400, [IMAGE_FORMAT_400]),
       createPolicyRecordingProjector({ policies }),
+      { contextMessages: degradeEligibleContext() },
     );
 
     await service.request();
@@ -3869,6 +4005,7 @@ describe('AgentLLMRequesterService combined recovery projections', () => {
     const { service } = createService(
       createRequester(calls, BODY_TOO_LARGE_413, [STRUCTURAL_400]),
       createPolicyRecordingProjector({ policies }),
+      { contextMessages: degradeEligibleContext() },
     );
 
     await service.request();
@@ -4027,7 +4164,9 @@ describe('AgentLLMRequesterService trace id', () => {
         throw new APIConnectionError('socket hang up');
       },
     });
-    const { service, telemetryRecords } = createService(requester, passthroughProjector);
+    const { service, telemetryRecords } = createService(requester, passthroughProjector, {
+      contextMessages: stripEligibleContext(),
+    });
     const request = service.start();
     await expect(request.result).rejects.toThrow('socket hang up');
 

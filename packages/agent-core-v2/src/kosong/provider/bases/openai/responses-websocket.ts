@@ -130,24 +130,38 @@ function asObject(value: unknown): RawObject | undefined {
 }
 
 /**
- * Returns true when any string value nested in the frame body starts with
- * `data:`, i.e. the frame carries inline media bytes. Cyclic objects are
- * tolerated through a seen-set even though they are not JSON-serializable.
+ * Returns true when the frame body carries inline media bytes inside a
+ * Responses media content block: an `input_image.image_url` or
+ * `input_audio.audio_url` starting with `data:`, or any `input_file.file_data`
+ * (which is inline base64 by definition). Text fields such as `input_text.text`
+ * or `instructions` never count, even when they start with `data:`.
  */
 export function frameCarriesInlineMedia(body: unknown): boolean {
   const seen = new Set<object>();
   const stack: unknown[] = [body];
   while (stack.length > 0) {
     const current = stack.pop();
-    if (typeof current === 'string') {
-      if (current.startsWith('data:')) return true;
-      continue;
-    }
     if (current === null || typeof current !== 'object') continue;
     if (seen.has(current)) continue;
     seen.add(current);
-    for (const value of Object.values(current)) {
-      stack.push(value);
+    if (Array.isArray(current)) {
+      for (const value of current) stack.push(value);
+      continue;
+    }
+    const record = current as Record<string, unknown>;
+    const type = record['type'];
+    if (
+      (type === 'input_image' || type === 'input_audio') &&
+      typeof record[type === 'input_image' ? 'image_url' : 'audio_url'] === 'string' &&
+      (record[type === 'input_image' ? 'image_url' : 'audio_url'] as string).startsWith('data:')
+    ) {
+      return true;
+    }
+    if (type === 'input_file' && typeof record['file_data'] === 'string' && record['file_data'].length > 0) {
+      return true;
+    }
+    for (const value of Object.values(record)) {
+      if (value !== null && typeof value === 'object') stack.push(value);
     }
   }
   return false;
@@ -1291,7 +1305,7 @@ export class ResponsesWebSocketTransport {
       ? Math.min(LOCAL_INLINE_MEDIA_FRAME_CAP_BYTES, capabilities.max_frame_bytes)
       : capabilities.max_frame_bytes;
     this._lastFrameBytes = bytes;
-    this._lastMaxFrameBytes = capabilities.max_frame_bytes;
+    this._lastMaxFrameBytes = effectiveMaxFrameBytes;
     if (bytes > effectiveMaxFrameBytes) {
       throw new ResponsesWebSocketError(
         'Responses WebSocket response.create frame exceeds the advertised limit.',

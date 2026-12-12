@@ -158,6 +158,33 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
   private readonly memoKeysByUrl = new Map<string, Set<string>>();
   private readonly videoMemoExpiresAt = new Map<string, number>();
   private readonly hostPinnedStatMemo = new Map<string, HostPinnedStatFingerprint>();
+  private readonly responsesAudioMemo = new Map<string, ResponsesAudioOutcome>();
+
+  private async prepareResponsesAudioMemoized(
+    bytes: Uint8Array,
+    mimeType: string,
+    durationSecondsHint: number | undefined,
+    inputTruncated: boolean | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<ResponsesAudioOutcome> {
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    const key = `${digest}\0${mimeType}\0${durationSecondsHint !== undefined ? String(durationSecondsHint) : ''}\0${inputTruncated === true ? '1' : '0'}`;
+    const cached = this.responsesAudioMemo.get(key);
+    if (cached !== undefined) {
+      this.responsesAudioMemo.delete(key);
+      this.responsesAudioMemo.set(key, cached);
+      return cached;
+    }
+    const outcome = await prepareResponsesAudio(bytes, mimeType, durationSecondsHint, inputTruncated, signal);
+    if (!outcome.ok && outcome.rejection === 'unconvertible') return outcome;
+    this.responsesAudioMemo.delete(key);
+    this.responsesAudioMemo.set(key, outcome);
+    if (this.responsesAudioMemo.size > RESPONSES_AUDIO_MEMO_CAPACITY) {
+      const oldest = this.responsesAudioMemo.keys().next().value;
+      if (oldest !== undefined) this.responsesAudioMemo.delete(oldest);
+    }
+    return outcome;
+  }
 
   markMediaPoisoned(urlsOrKeys: Iterable<string>): void {
     for (const urlOrKey of urlsOrKeys) {
@@ -322,14 +349,14 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
         if (rawBytes.length === 0 || !validateMediaBytesIntegrity(rawBytes, type).valid) {
           return { type: 'text', text: AUDIO_CORRUPT_TEXT };
         }
-        const prepared = ref.fullResolution === true
+        const prepared: { readonly data: Uint8Array; readonly mimeType: string; readonly durationSeconds?: number; readonly truncated?: boolean } = ref.fullResolution === true
           ? { data: rawBytes, mimeType: type, durationSeconds: undefined }
           : await this.prepareInlineAv('audio', rawBytes, type, signal);
         let finalData: Uint8Array = prepared.data;
         let finalMime: string = prepared.mimeType;
         let finalDuration: number | undefined = prepared.durationSeconds;
         if (isResponsesAudioTarget(requester)) {
-          const responsesAudio = await prepareResponsesAudio(prepared.data, prepared.mimeType, prepared.durationSeconds, signal);
+          const responsesAudio = await this.prepareResponsesAudioMemoized(prepared.data, prepared.mimeType, prepared.durationSeconds, prepared.truncated, signal);
           if (!responsesAudio.ok) {
             return { type: 'text', text: responsesAudioRejectionText(responsesAudio.rejection) };
           }
@@ -344,6 +371,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
             name: file.name,
             size: finalData.length,
             durationSeconds: finalDuration,
+            ...(prepared.truncated === true ? { truncated: true } : {}),
           },
         };
         this.resolved.set(cacheKey, part);
@@ -398,7 +426,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
       let emittedDuration: number | undefined = part.audioUrl.durationSeconds;
       let bytesChanged = false;
       if (isResponsesAudioTarget(requester)) {
-        const responsesAudio = await prepareResponsesAudio(bytes, mime, part.audioUrl.durationSeconds, signal);
+        const responsesAudio = await this.prepareResponsesAudioMemoized(bytes, mime, part.audioUrl.durationSeconds, part.audioUrl.truncated, signal);
         if (!responsesAudio.ok) {
           return { type: 'text', text: responsesAudioRejectionText(responsesAudio.rejection) };
         }
@@ -430,7 +458,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
       }
       const integrityMime = effectiveMime !== 'audio/octet-stream' ? effectiveMime : mime;
       if (isResponsesAudioTarget(requester)) {
-        const responsesAudio = await prepareResponsesAudio(decoded.bytes, integrityMime, part.audioUrl.durationSeconds, signal);
+        const responsesAudio = await this.prepareResponsesAudioMemoized(decoded.bytes, integrityMime, part.audioUrl.durationSeconds, part.audioUrl.truncated, signal);
         if (!responsesAudio.ok) {
           return { type: 'text', text: responsesAudioRejectionText(responsesAudio.rejection) };
         }
@@ -971,7 +999,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     bytes: Uint8Array,
     mimeType: string,
     signal: AbortSignal | undefined,
-  ): Promise<{ readonly data: Uint8Array; readonly mimeType: string; readonly durationSeconds?: number }> {
+  ): Promise<{ readonly data: Uint8Array; readonly mimeType: string; readonly durationSeconds?: number; readonly truncated?: boolean }> {
     const budget = resolveAvInlineByteBudget();
     if (bytes.length <= budget) return { data: bytes, mimeType };
     const digest = createHash('sha256').update(bytes).digest('hex');
@@ -988,24 +1016,26 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
       if (!validateMediaBytesIntegrity(compressed.data, compressed.mimeType).valid) {
         return { data: bytes, mimeType };
       }
-      await this.writeCachedCompressedAv(cacheKey, compressed.mimeType, compressed.data, compressed.durationSeconds);
+      await this.writeCachedCompressedAv(cacheKey, compressed.mimeType, compressed.data, compressed.durationSeconds, compressed.truncated);
     }
-    return { data: compressed.data, mimeType: compressed.mimeType, durationSeconds: compressed.durationSeconds };
+    return { data: compressed.data, mimeType: compressed.mimeType, durationSeconds: compressed.durationSeconds, ...(compressed.truncated === true ? { truncated: true } : {}) };
   }
 
   private async readCachedCompressedAv(
     cacheKey: string,
-  ): Promise<{ readonly data: Uint8Array; readonly mimeType: string; readonly durationSeconds?: number } | undefined> {
+  ): Promise<{ readonly data: Uint8Array; readonly mimeType: string; readonly durationSeconds?: number; readonly truncated?: boolean } | undefined> {
     const raw = await this.blobs.get(AV_COMPRESS_CACHE_SCOPE, blobKey(cacheKey)).catch(() => undefined);
     if (raw === undefined || raw.length === 0) return undefined;
     const sep = raw.indexOf(0x0a);
     if (sep <= 0 || sep >= raw.length - 1) return undefined;
     const mimeType = textDecoder.decode(raw.subarray(0, sep));
-    if (mimeType === 'v2') {
+    if (mimeType === 'v3') {
       const secondSep = raw.indexOf(0x0a, sep + 1);
       if (secondSep <= sep + 1 || secondSep >= raw.length - 1) return undefined;
       const thirdSep = raw.indexOf(0x0a, secondSep + 1);
       if (thirdSep <= secondSep || thirdSep >= raw.length - 1) return undefined;
+      const fourthSep = raw.indexOf(0x0a, thirdSep + 1);
+      if (fourthSep <= thirdSep || fourthSep >= raw.length - 1) return undefined;
       const innerMime = textDecoder.decode(raw.subarray(sep + 1, secondSep));
       if (!innerMime.startsWith('video/') && !innerMime.startsWith('audio/')) return undefined;
       const durationText = textDecoder.decode(raw.subarray(secondSep + 1, thirdSep));
@@ -1014,10 +1044,10 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
         parsedDuration !== undefined && Number.isFinite(parsedDuration) && parsedDuration > 0
           ? parsedDuration
           : undefined;
-      return { mimeType: innerMime, durationSeconds, data: raw.subarray(thirdSep + 1) };
+      const truncated = textDecoder.decode(raw.subarray(thirdSep + 1, fourthSep)) === '1';
+      return { mimeType: innerMime, durationSeconds, ...(truncated ? { truncated: true } : {}), data: raw.subarray(fourthSep + 1) };
     }
-    if (!mimeType.startsWith('video/') && !mimeType.startsWith('audio/')) return undefined;
-    return { mimeType, data: raw.subarray(sep + 1) };
+    return undefined;
   }
 
   private async writeCachedCompressedAv(
@@ -1025,11 +1055,12 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     mimeType: string,
     data: Uint8Array,
     durationSeconds: number | undefined,
+    truncated: boolean | undefined,
   ): Promise<void> {
     const durationText = durationSeconds !== undefined && Number.isFinite(durationSeconds) && durationSeconds > 0
       ? String(durationSeconds)
       : '';
-    const header = textEncoder.encode(`v2\n${mimeType}\n${durationText}\n`);
+    const header = textEncoder.encode(`v3\n${mimeType}\n${durationText}\n${truncated === true ? '1' : '0'}\n`);
     const payload = new Uint8Array(header.length + data.length);
     payload.set(header, 0);
     payload.set(data, header.length);
@@ -1094,7 +1125,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
       let emittedDuration: number | undefined = part.audioUrl.durationSeconds;
       let bytesChanged = false;
       if (isResponsesAudioTarget(requester)) {
-        const responsesAudio = await prepareResponsesAudio(bytes, mime, part.audioUrl.durationSeconds, signal);
+        const responsesAudio = await this.prepareResponsesAudioMemoized(bytes, mime, part.audioUrl.durationSeconds, part.audioUrl.truncated, signal);
         if (!responsesAudio.ok) {
           return { type: 'text', text: responsesAudioRejectionText(responsesAudio.rejection) };
         }
@@ -1387,15 +1418,27 @@ function responsesAudioRejectionText(rejection: ResponsesAudioRejection): string
   }
 }
 
+const RESPONSES_AUDIO_MEMO_CAPACITY = 4;
+
 async function prepareResponsesAudio(
   bytes: Uint8Array,
   mimeType: string,
   durationSecondsHint: number | undefined,
+  inputTruncated: boolean | undefined,
   signal: AbortSignal | undefined,
 ): Promise<ResponsesAudioOutcome> {
   const mime = normalizeAudioMimeType(mimeType);
   let data = bytes;
-  let emittedMime = mime;
+  const containerMime =
+    mime === 'audio/opus' &&
+    bytes.length >= 4 &&
+    bytes[0] === 0x4f &&
+    bytes[1] === 0x67 &&
+    bytes[2] === 0x67 &&
+    bytes[3] === 0x53
+      ? 'audio/ogg'
+      : mime;
+  let emittedMime = containerMime;
   let durationSeconds = durationSecondsHint;
 
   if (durationSeconds === undefined) {
@@ -1409,14 +1452,18 @@ async function prepareResponsesAudio(
     return { ok: false, rejection: 'too_long' };
   }
 
-  const needsConversion = !RESPONSES_AUDIO_CONTAINER_MIMES.has(mime) || bytes.length > RESPONSES_AUDIO_MAX_BYTES;
+  const needsConversion = !RESPONSES_AUDIO_CONTAINER_MIMES.has(containerMime) || bytes.length > RESPONSES_AUDIO_MAX_BYTES;
   if (needsConversion) {
     const converted = await compressAudioForModel(bytes, mime, { force: true, signal });
     signal?.throwIfAborted();
-    if (!converted.changed || !RESPONSES_AUDIO_CONTAINER_MIMES.has(converted.mimeType)) {
+    if (
+      !converted.changed ||
+      !RESPONSES_AUDIO_CONTAINER_MIMES.has(converted.mimeType) ||
+      !validateMediaBytesIntegrity(converted.data, converted.mimeType).valid
+    ) {
       return { ok: false, rejection: 'unconvertible' };
     }
-    if (converted.truncated === true && durationSeconds === undefined) {
+    if (inputTruncated === true || converted.truncated === true) {
       return { ok: false, rejection: 'truncated_unverifiable' };
     }
     data = converted.data;

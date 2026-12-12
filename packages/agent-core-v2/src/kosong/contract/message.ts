@@ -49,7 +49,7 @@ export interface ImageURLPart {
 
 export interface AudioURLPart {
   type: 'audio_url';
-  audioUrl: { url: string; id?: string; name?: string; mimeType?: string; size?: number; attachment?: ContentPartAttachment; durationSeconds?: number };
+  audioUrl: { url: string; id?: string; name?: string; mimeType?: string; size?: number; attachment?: ContentPartAttachment; durationSeconds?: number; truncated?: boolean };
 }
 
 export interface VideoURLPart {
