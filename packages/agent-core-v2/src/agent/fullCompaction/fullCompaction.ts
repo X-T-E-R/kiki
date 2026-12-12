@@ -12,6 +12,43 @@ export interface FullCompactionInput {
   readonly strategy?: 'summarize' | 'relay';
 }
 
+export type ContextRenewalReadiness =
+  | 'unavailable'
+  | 'too_early'
+  | 'review_required'
+  | 'candidate'
+  | 'busy';
+
+export interface ContextBudgetSnapshot {
+  readonly used_tokens: number | null;
+  readonly measured_tokens: number | null;
+  readonly estimated_tokens: number | null;
+  readonly auto_compact_tokens: number | null;
+  readonly effective_input_tokens: number | null;
+  readonly remaining_tokens: number | null;
+  readonly window_epoch: number;
+  readonly renewal: ContextRenewalReadiness;
+}
+
+export interface ProactiveWindowRenewalRequest {
+  readonly turnId: number;
+  readonly step?: number;
+  readonly toolCallId: string;
+  readonly stepToolCalls?: readonly import('#/kosong/contract/message').ToolCall[];
+}
+
+export type ProactiveWindowRenewalRequestResult =
+  | {
+      readonly status: 'requested';
+      readonly window_epoch: number;
+      readonly notes_revision: number;
+    }
+  | {
+      readonly status: 'rejected';
+      readonly code: string;
+      readonly reason: string;
+    };
+
 export interface FullCompactionTask {
   readonly abortController: AbortController;
   readonly promise: Promise<CompactionResult>;
@@ -60,6 +97,8 @@ export interface IAgentFullCompactionService {
   prepareModelSwitchSummary(history: readonly import('#/agent/contextMemory/types').ContextMessage[], signal: AbortSignal, onSummarizing?: () => void | Promise<void>): Promise<string | undefined>;
   getAutoCompact(): import('./autoCompact').ResolvedAutoCompact;
   getDefaultAutoCompact(): import('./autoCompact').ResolvedAutoCompact;
+  getContextBudget(): ContextBudgetSnapshot;
+  requestProactiveWindowRenewal(request: ProactiveWindowRenewalRequest): ProactiveWindowRenewalRequestResult;
   setAutoCompactOverride(tokens: number | null): void;
   getContextStrategy(): { strategy: 'summarize' | 'auto' | 'fresh'; source: 'session' | 'profile' | 'model' | 'global' | 'default' | 'subagent' | 'executor'; shadow: boolean };
   setContextStrategyOverride(strategy: 'summarize' | 'auto' | 'fresh' | null): void;

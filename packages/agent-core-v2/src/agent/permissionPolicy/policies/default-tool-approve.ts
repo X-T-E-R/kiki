@@ -41,6 +41,7 @@ const DEFAULT_APPROVE_TOOLS = new Set([
 ]);
 
 const DEFAULT_APPROVE_ACTIONS = new Map<string, ReadonlySet<string>>([
+  ['Clock', new Set(['now'])],
   ['Cron', new Set(['list'])],
   ['Goal', new Set(['get', 'create', 'update'])],
 ]);

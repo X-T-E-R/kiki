@@ -40,11 +40,12 @@ export function renderStateReceipt(name: string, value: unknown): string | undef
   }
   if (name === 'TodoList' && Array.isArray(data['changed'])) return join([
     data['unchanged'] === true ? 'No changes.' : join([
-      Array.isArray(data['changed']) && data['changed'].length ? `Updated: ${data['changed'].map(text).join(', ')}.` : '',
-      Array.isArray(data['cleared']) && data['cleared'].length ? `Cleared: ${data['cleared'].map(text).join(', ')}.` : '',
+      Array.isArray(data['changed']) && data['changed'].length > 0 ? `Updated: ${data['changed'].map(text).join(', ')}.` : '',
+      Array.isArray(data['cleared']) && data['cleared'].length > 0 ? `Cleared: ${data['cleared'].map(text).join(', ')}.` : '',
     ], ' '),
-    Object.keys(record(data['todos'])).length ? `Todos: ${details(record(data['todos']))}.` : '',
+    Object.keys(record(data['todos'])).length > 0 ? `Todos: ${details(record(data['todos']))}.` : '',
     data['handoff_reviewed'] === true ? 'Handoff review recorded.' : '',
+    Object.keys(record(data['context'])).length > 0 ? `Context: ${details(record(data['context']))}.` : '',
   ]);
   return undefined;
 }
@@ -79,7 +80,7 @@ export function renderTaskReceipt(name: string, output: string): string | undefi
     const page = plainRecord(chunks.at(-1)!);
     const tasks = chunks.map(plainRecord).filter((task) => task['task_id'] !== undefined);
     return join([
-      tasks.length ? tasks.map(taskSummary).join('\n\n') : 'No background tasks found.',
+      tasks.length > 0 ? tasks.map(taskSummary).join('\n\n') : 'No background tasks found.',
       page['has_more'] === true ? `Next page: ${call(name, { active_only: output.startsWith('active_'), offset: page['next_offset'] })}` : '',
     ], '\n\n');
   }

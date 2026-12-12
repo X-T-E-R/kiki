@@ -295,7 +295,11 @@ export class AgentToolExecutorService implements IAgentToolExecutorService {
         this.log,
       ),
     );
-    const batchOptions = { ...options, signal: AbortSignal.any([options.signal, controller.signal]) };
+    const batchOptions = {
+      ...options,
+      stepToolCalls: options.stepToolCalls ?? calls,
+      signal: AbortSignal.any([options.signal, controller.signal]),
+    };
     const finalizeAbortSignal = options.steerSignal === undefined
       ? batchOptions.signal
       : AbortSignal.any([batchOptions.signal, options.steerSignal]);
@@ -942,6 +946,7 @@ export class AgentToolExecutorService implements IAgentToolExecutorService {
         turnId: options.turnId,
         step: options.step,
         toolCallId: call.toolCall.id,
+        stepToolCalls: options.stepToolCalls,
         trace: options.trace,
         metadata,
         signal: effectiveSignal,

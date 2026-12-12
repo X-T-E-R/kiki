@@ -26,6 +26,8 @@ const STATIC_TOOL_FIELDS = [
   ['ReadMediaFile', 'agent/tools/read-media-file/read-media.md'],
   ['AskUserQuestion', 'agent/tools/ask-user-question/ask-user.md'],
   ['TaskList', 'agent/tools/task/task-list/task-list.md'],
+  ['Clock', 'agent/tools/clock/clock.md'],
+  ['NewContextWindow', 'agent/tools/context-window/new-context-window.md'],
   ['Cron', 'agent/tools/cron/cron.md'],
   ['Goal', 'agent/tools/goal/goal.md'],
   ['CronCreate', 'agent/tools/cron/cron-create/cron-create.md'],

@@ -28,7 +28,12 @@ import type { LLMRequestTrace } from '#/kosong/contract/requestTrace';
 import { MAX_RETRY_AFTER_MS, retryBackoffDelay, sleepForRetry } from '#/_base/utils/retry';
 import { RETRY_SECTION, type RetryConfig } from '#/agent/stepRetry/configSection';
 import { findRetryPolicy, type RetryBindingIdentity } from '#/agent/stepRetry/retryPolicy';
-import { IAgentLoopService, type LoopErrorContext } from '#/agent/loop/loop';
+import { IAgentLoopService, type AfterStepContext, type LoopErrorContext } from '#/agent/loop/loop';
+import { IAgentPromptService } from '#/agent/prompt/prompt';
+import { IAgentSystemReminderService } from '#/agent/systemReminder/systemReminder';
+import { IAgentTaskService } from '#/agent/task/task';
+import { ISessionExecutionControl } from '#/session/executionControl/executionControl';
+import { branchToolLockKey } from '#/features/btw/branchOps';
 import { TurnStarted } from '#/agent/loop/turnEvents';
 import { TurnEnded } from '#/agent/loop/turnOps';
 import { ISessionMetadata } from '#/session/sessionMetadata/sessionMetadata';
@@ -72,10 +77,24 @@ import { IEventDispatcher } from '#/state/eventDispatcher';
 import compactionInstructionTemplate from './compaction-instruction.md?raw';
 import {
   IAgentFullCompactionService,
+  type ContextBudgetSnapshot,
   type FullCompactionInput,
   type FullCompactionTask,
   type PrepareSummaryInput,
+  type ProactiveWindowRenewalRequest,
+  type ProactiveWindowRenewalRequestResult,
 } from './fullCompaction';
+import {
+  PROACTIVE_RENEWAL_REJECTED_VARIANT,
+  ProactiveRenewalRejectedError,
+  buildUnavailableContextBudget,
+  computeProactiveNetReleaseCheck,
+  computeRemainingTokens,
+  evaluateProactiveRenewalPrecheck,
+  isExternalExecutorProfile,
+  normalizePositiveLimit,
+  type PendingProactiveRenewal,
+} from './proactiveRenewal';
 import {
   RuntimeCompactionStrategy,
   countCompactionSummaries,
@@ -130,6 +149,7 @@ type CompactionTelemetryProperties = Pick<
 interface ActiveCompaction extends FullCompactionTask {
   readonly originTurnId?: number;
   readonly overflowRecovery?: { readonly attempt: number };
+  readonly proactiveRenewal?: PendingProactiveRenewal;
   readonly quiescence?: IDisposable;
   trace?: LLMRequestTrace;
   committedResult?: CompactionResult;
@@ -202,6 +222,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
   private _compacting: ActiveCompaction | null = null;
   private pendingManual: CompactionBeginData | null = null;
   private pendingManualBeginTime: number | undefined;
+  private pendingProactiveRenewal: PendingProactiveRenewal | null = null;
   private compactedHistoryLength: number | null = null;
 
   constructor(
@@ -225,6 +246,10 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     @IAgentMemorySnapshot private readonly memorySnapshot: IAgentMemorySnapshot,
     @IInstantiationService private readonly instantiation: IInstantiationService,
     @ref(IPluginExtensionPortRegistryReader) private readonly extensions?: LiveRef<IPluginExtensionPortRegistryReader>,
+    @ref(IAgentPromptService) private readonly prompts?: LiveRef<IAgentPromptService>,
+    @ref(IAgentSystemReminderService) private readonly systemReminders?: LiveRef<IAgentSystemReminderService>,
+    @ref(ISessionExecutionControl) private readonly executionControl?: LiveRef<ISessionExecutionControl>,
+    @ref(IAgentTaskService) private readonly tasks?: LiveRef<IAgentTaskService>,
   ) {
     super();
     this.states.contributeState(contextStrategyOverrideKey);
@@ -257,10 +282,14 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     this._register(
       this.eventBus.subscribe(TurnEnded, () => {
         this.activeTurnId = undefined;
+        this.pendingProactiveRenewal = null;
       }),
     );
     this._register(
-      this.eventBus.subscribe(ContextClear, () => this.resetObservedContextEvidence()),
+      this.eventBus.subscribe(ContextClear, () => {
+        this.pendingProactiveRenewal = null;
+        this.resetObservedContextEvidence();
+      }),
     );
     this._register(
       this.loopService.hooks.onWillBeginStep.register('full-compaction', async (ctx, next) => {
@@ -269,8 +298,8 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
       }),
     );
     this._register(
-      this.loopService.hooks.onDidFinishStep.register('full-compaction', async (_ctx, next) => {
-        await this.afterStep();
+      this.loopService.hooks.onDidFinishStep.register('full-compaction', async (ctx, next) => {
+        await this.afterStep(ctx);
         await next();
       }),
     );
@@ -332,6 +361,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
   }
 
   cancel(): void {
+    this.pendingProactiveRenewal = null;
     if (this.pendingManual !== null) {
       this.pendingManual = null;
       this.pendingManualBeginTime = undefined;
@@ -387,6 +417,190 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
 
   getDefaultAutoCompact(): ResolvedAutoCompact {
     return resolveAutoCompact(this.resolveModelContextWithEffectiveMax(), undefined, () => this.requestTokens([]));
+  }
+
+  getContextBudget(): ContextBudgetSnapshot {
+    const epoch = this.states.get(contextWindowEpochKey);
+    const profileData = this.profile.data();
+    if (isExternalExecutorProfile(profileData)) {
+      return buildUnavailableContextBudget(epoch);
+    }
+    const size = this.tokenCounting.get();
+    const { hasModel, autoCompactTokens, effectiveInputTokens } = this.readBudgetLimits();
+    const remainingTokens = computeRemainingTokens(size.size, autoCompactTokens, effectiveInputTokens);
+    const notesState = this.todo.getNotes?.(this.scope.agentId);
+    const precheck = evaluateProactiveRenewalPrecheck({
+      scope: this.scope,
+      profileData,
+      hasModel,
+      branchToolLocked: this.isBranchToolLocked(),
+      strategyChoice: this.getContextStrategy(),
+      autoCompactTokens,
+      usedTokens: size.size,
+      growthSatisfied: this.proactiveGrowthSatisfied(),
+      busyReason: this.proactiveBusyReason(this.activeTurnId),
+      epoch,
+      history: this.context.get(),
+      notes: notesState?.notes,
+      meta: notesState?.meta,
+    });
+    return {
+      used_tokens: size.size,
+      measured_tokens: size.measured,
+      estimated_tokens: size.estimated,
+      auto_compact_tokens: autoCompactTokens,
+      effective_input_tokens: effectiveInputTokens,
+      remaining_tokens: remainingTokens,
+      window_epoch: epoch,
+      renewal: precheck.ok ? 'candidate' : precheck.readiness,
+    };
+  }
+
+  requestProactiveWindowRenewal(request: ProactiveWindowRenewalRequest): ProactiveWindowRenewalRequestResult {
+    if (request.stepToolCalls !== undefined) {
+      if (request.stepToolCalls.length !== 1 || request.stepToolCalls[0]?.id !== request.toolCallId) {
+        return {
+          status: 'rejected',
+          code: 'not_exclusive_tool_call',
+          reason: 'NewContextWindow must be the only tool call in its step.',
+        };
+      }
+    }
+    if (this.pendingProactiveRenewal !== null) {
+      return {
+        status: 'rejected',
+        code: 'renewal_already_requested',
+        reason: 'A proactive context window renewal is already pending for this step.',
+      };
+    }
+    const epoch = this.states.get(contextWindowEpochKey);
+    const profileData = this.profile.data();
+    const { hasModel, autoCompactTokens } = this.readBudgetLimits();
+    const notesState = this.todo.getNotes?.(this.scope.agentId);
+    const precheck = evaluateProactiveRenewalPrecheck({
+      scope: this.scope,
+      profileData,
+      hasModel,
+      branchToolLocked: this.isBranchToolLocked(),
+      strategyChoice: this.getContextStrategy(),
+      autoCompactTokens,
+      usedTokens: this.tokenCountWithPending(),
+      growthSatisfied: this.proactiveGrowthSatisfied(request.toolCallId),
+      busyReason: this.proactiveBusyReason(request.turnId),
+      epoch,
+      history: this.context.get(),
+      notes: notesState?.notes,
+      meta: notesState?.meta,
+    });
+    if (!precheck.ok) {
+      return {
+        status: 'rejected',
+        code: precheck.code,
+        reason: precheck.reason,
+      };
+    }
+    this.pendingProactiveRenewal = {
+      turnId: request.turnId,
+      step: request.step,
+      toolCallId: request.toolCallId,
+      epoch: precheck.epoch,
+      reviewedMessageId: precheck.reviewedMessageId,
+      notesRev: precheck.notesRev,
+      notesHash: precheck.notesHash,
+    };
+    return {
+      status: 'requested',
+      window_epoch: precheck.epoch,
+      notes_revision: precheck.notesRev,
+    };
+  }
+
+  private readBudgetLimits(): {
+    readonly hasModel: boolean;
+    readonly autoCompactTokens: number | null;
+    readonly effectiveInputTokens: number | null;
+  } {
+    if (!this.profile.hasModel()) {
+      return { hasModel: false, autoCompactTokens: null, effectiveInputTokens: null };
+    }
+    try {
+      const resolved = this.getAutoCompact();
+      return {
+        hasModel: true,
+        autoCompactTokens: normalizePositiveLimit(resolved.tokens),
+        effectiveInputTokens: normalizePositiveLimit(resolved.effectiveMaxContextTokens),
+      };
+    } catch {
+      return { hasModel: false, autoCompactTokens: null, effectiveInputTokens: null };
+    }
+  }
+
+  private isBranchToolLocked(): boolean {
+    return this.states.has(branchToolLockKey) && this.states.get(branchToolLockKey) === true;
+  }
+
+  private proactiveBusyReason(
+    turnId?: number,
+    ignoreActive?: ActiveCompaction,
+  ): { readonly code: string; readonly reason: string } | undefined {
+    if (this._compacting !== null && this._compacting !== ignoreActive) {
+      return { code: 'compaction_active', reason: 'Another compaction is already running.' };
+    }
+    if (this.pendingManual !== null) {
+      return { code: 'manual_compaction_queued', reason: 'A manual compaction is already queued.' };
+    }
+    if (ignoreActive === undefined && this.pendingProactiveRenewal !== null) {
+      return { code: 'renewal_already_requested', reason: 'A proactive context window renewal is already pending for this step.' };
+    }
+    const execControl = this.executionControl?.current;
+    if (execControl?.isPausing() === true || execControl?.isDurablyPaused() === true || execControl?.isHeld() === true) {
+      return { code: 'execution_paused', reason: 'Session execution is pausing or paused.' };
+    }
+    const loopStatus = this.loopService.status();
+    if (loopStatus.executionPaused === true) {
+      return { code: 'execution_paused', reason: 'Agent execution is paused.' };
+    }
+    const prompts = this.prompts?.current;
+    if ((prompts?.listModelSwitches().length ?? 0) > 0) {
+      return { code: 'model_switch_pending', reason: 'A model switch is already pending.' };
+    }
+    if (this.loopService.hasPendingBoundaryRequests?.(turnId) === true) {
+      return { code: 'boundary_request_pending', reason: 'A pending steer or boundary request must be handled first.' };
+    }
+    if (prompts?.hasReadyPending() === true) {
+      return { code: 'pending_input', reason: 'Queued user input is ready to be delivered before renewing the context window.' };
+    }
+    if (
+      this.tasks?.current?.hasPendingWakeNotification?.() === true ||
+      loopStatus.pendingRequestKinds?.includes('task_notification') === true
+    ) {
+      return { code: 'task_notification_pending', reason: 'A background task notification is waiting to be delivered first.' };
+    }
+    return undefined;
+  }
+
+  private proactiveGrowthSatisfied(excludeToolCallId?: string): boolean {
+    const boundary = this.compactedHistoryLength;
+    if (boundary === null) return true;
+    const suffix = this.context.get().slice(boundary).filter((message) => {
+      if (message.partial === true || message.origin?.kind === 'injection' || message.origin?.kind === 'compaction_summary') {
+        return false;
+      }
+      if (excludeToolCallId !== undefined) {
+        if (message.role === 'tool' && message.toolCallId === excludeToolCallId) return false;
+        if (
+          message.role === 'assistant' &&
+          message.toolCalls.length === 1 &&
+          message.toolCalls[0]?.id === excludeToolCallId
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+    const growth = this.tokenCounting.estimateMessages(suffix);
+    const required = Math.max(1, Math.min(4_000, Math.ceil(0.02 * this.getAutoCompact().tokens)));
+    return growth >= required;
   }
 
   setAutoCompactOverride(tokens: number | null): void {
@@ -623,9 +837,14 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     }
   }
 
-  private startCompaction(data: CompactionBeginData, quiescence?: IDisposable, overflowRecovery?: { readonly attempt: number }): boolean {
+  private startCompaction(
+    data: CompactionBeginData,
+    quiescence?: IDisposable,
+    overflowRecovery?: { readonly attempt: number },
+    proactiveRenewal?: PendingProactiveRenewal,
+  ): boolean {
     try {
-      const tokenCount = this.validateCompactionStart(data.source, overflowRecovery !== undefined);
+      const tokenCount = this.validateCompactionStart(data.source, overflowRecovery !== undefined || proactiveRenewal !== undefined);
       if (!this.reserveCompactionSlot(data.source)) {
         const cleanup = quiescence?.dispose();
         if (isPromiseLike(cleanup)) Promise.resolve(cleanup).catch(onUnexpectedError);
@@ -642,6 +861,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
         data.strategy,
         beginEvent.time,
         overflowRecovery,
+        proactiveRenewal,
       );
       this._compacting = active.task;
       active.task.abortController.signal.addEventListener(
@@ -689,6 +909,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     requestedStrategy?: 'summarize' | 'relay',
     beginTime?: number,
     overflowRecovery?: { readonly attempt: number },
+    proactiveRenewal?: PendingProactiveRenewal,
   ): {
     readonly task: ActiveCompaction;
     readonly resolve: (result: CompactionResult) => void;
@@ -710,6 +931,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
         beginTime,
         originTurnId,
         overflowRecovery,
+        proactiveRenewal,
         quiescence,
         requestedStrategy,
         get traceId() {
@@ -726,6 +948,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
   override dispose(): void | Promise<void> {
     this.pendingManual = null;
     this.pendingManualBeginTime = undefined;
+    this.pendingProactiveRenewal = null;
     if (this._compacting !== null && !this._compacting.abortController.signal.aborted) {
       this._compacting.abortController.abort();
     }
@@ -878,6 +1101,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     this.lastCompactedTokenCount = null;
     this.compactedHistoryLength = null;
     this.consecutiveOverflowCompactions = 0;
+    this.pendingProactiveRenewal = null;
   }
 
   private async recoverFromContextOverflow(
@@ -947,6 +1171,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
 
   private async beforeStep(signal: AbortSignal, turnId?: number): Promise<void> {
     this.activeTurnId = turnId;
+    this.pendingProactiveRenewal = null;
     this.captureProvenContextSize();
     await this.runPendingManual();
     this.checkAutoCompaction();
@@ -955,13 +1180,117 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     }
   }
 
-  private async afterStep(): Promise<void> {
+  private async afterStep(ctx: AfterStepContext): Promise<void> {
     this.captureProvenContextSize();
     await this.runPendingManual();
     this.consecutiveOverflowCompactions = 0;
+    const proactive = this.pendingProactiveRenewal;
+    if (proactive !== null) {
+      this.pendingProactiveRenewal = null;
+      await this.consumeProactiveWindowRenewal(proactive, ctx);
+    }
     if (this.strategy.checkAfterStep) {
       this.checkAutoCompaction(false);
     }
+  }
+
+  private async consumeProactiveWindowRenewal(
+    pending: PendingProactiveRenewal,
+    ctx: AfterStepContext,
+  ): Promise<void> {
+    if (ctx.signal.aborted) return;
+    if (pending.turnId !== ctx.turnId) {
+      this.appendProactiveRejectionNotice('turn_mismatch', 'Proactive context window renewal was bound to a different turn.');
+      return;
+    }
+    if (
+      ctx.toolCalls !== undefined &&
+      (ctx.toolCalls.length !== 1 || ctx.toolCalls[0]?.id !== pending.toolCallId)
+    ) {
+      this.appendProactiveRejectionNotice(
+        'not_exclusive_tool_call',
+        'NewContextWindow must be the only tool call in its step.',
+      );
+      return;
+    }
+    const epoch = this.states.get(contextWindowEpochKey);
+    const notesState = this.todo.getNotes?.(this.scope.agentId);
+    if (
+      epoch !== pending.epoch ||
+      notesState?.meta?.rev !== pending.notesRev ||
+      notesState?.meta?.hash !== pending.notesHash ||
+      notesState?.meta?.reviewedMessageId !== pending.reviewedMessageId
+    ) {
+      this.appendProactiveRejectionNotice(
+        'state_drifted_before_commit',
+        'Context window epoch or working notes changed before the renewal boundary.',
+      );
+      return;
+    }
+    const { hasModel, autoCompactTokens } = this.readBudgetLimits();
+    const precheck = evaluateProactiveRenewalPrecheck({
+      scope: this.scope,
+      profileData: this.profile.data(),
+      hasModel,
+      branchToolLocked: this.isBranchToolLocked(),
+      strategyChoice: this.getContextStrategy(),
+      autoCompactTokens,
+      usedTokens: this.tokenCountWithPending(),
+      growthSatisfied: this.proactiveGrowthSatisfied(pending.toolCallId),
+      busyReason: this.proactiveBusyReason(ctx.turnId),
+      epoch,
+      history: this.context.get(),
+      notes: notesState?.notes,
+      meta: notesState?.meta,
+    });
+    if (!precheck.ok) {
+      this.appendProactiveRejectionNotice(precheck.code, precheck.reason);
+      return;
+    }
+    if (this.compactionCountInTurn >= this.strategy.maxCompactionPerTurn) {
+      this.appendProactiveRejectionNotice(
+        'compaction_limit_exceeded',
+        `Compaction limit exceeded (${String(this.strategy.maxCompactionPerTurn)}) for this turn.`,
+      );
+      return;
+    }
+    let started: boolean;
+    try {
+      started = this.startCompaction({ source: 'auto' }, undefined, undefined, pending);
+    } catch (error) {
+      if (isError2(error) && error.code === ErrorCodes.COMPACTION_UNABLE) {
+        this.appendProactiveRejectionNotice('nothing_to_compact', error.message);
+        return;
+      }
+      throw error;
+    }
+    if (!started) {
+      this.appendProactiveRejectionNotice('compaction_limit_exceeded', 'Compaction slot unavailable in this turn.');
+      return;
+    }
+    try {
+      await this.block(ctx.signal, ctx.turnId);
+    } catch (error) {
+      if (error instanceof ProactiveRenewalRejectedError) {
+        this.compactionCountInTurn = Math.max(0, this.compactionCountInTurn - 1);
+        this.appendProactiveRejectionNotice(error.code, error.message);
+        return;
+      }
+      if (ctx.signal.aborted || isAbortError(error)) {
+        throw error;
+      }
+      this.log.error('proactive context window renewal failed', { error });
+      throw error;
+    }
+  }
+
+  private appendProactiveRejectionNotice(code: string, reason: string): void {
+    const reminder = this.systemReminders?.current;
+    if (reminder === undefined) return;
+    reminder.appendSystemReminder(
+      `Proactive context window renewal was rejected (${code}): ${reason} The current context window was kept unchanged.`,
+      { kind: 'injection', variant: PROACTIVE_RENEWAL_REJECTED_VARIANT },
+    );
   }
 
   private checkAutoCompaction(throwOnLimit = true): boolean {
@@ -1065,6 +1394,12 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     } catch (error) {
       if (active.persistBlocked && this._compacting === active) {
         active.phase = 'preparing';
+        throw error;
+      }
+      if (error instanceof ProactiveRenewalRejectedError) {
+        if (this._compacting === active) {
+          this.cancelActive(active, error.message);
+        }
         throw error;
       }
       if (active.abortController.signal.aborted || isAbortError(error)) {
@@ -1426,6 +1761,9 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     const startedAt = Date.now();
     const originalHistory = [...this.context.get()];
     const tokensBefore = this.requestTokens(originalHistory);
+    if (active.proactiveRenewal !== undefined) {
+      return this.runProactiveStrictRelayRound(active, data, originalHistory, tokensBefore, startedAt);
+    }
     let retryCount = 0;
     let requestAttempts = 0;
     let thinkingEffort = this.profile.data().thinkingLevel;
@@ -1875,6 +2213,192 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     }
   }
 
+  private async runProactiveStrictRelayRound(
+    active: ActiveCompaction,
+    data: Readonly<CompactionBeginData>,
+    originalHistory: readonly ContextMessage[],
+    tokensBefore: number,
+    startedAt: number,
+  ): Promise<CompactionResult> {
+    const proactive = active.proactiveRenewal!;
+    const signal = active.abortController.signal;
+    signal.throwIfAborted();
+    await this.hooks.onWillCompact.run(active);
+    signal.throwIfAborted();
+
+    const resolvedModel = this.profile.resolveModelContext();
+    const thinkingEffort = resolvedModel.thinkingLevel;
+    const compactCount = this.strategy.computeCompactCount(originalHistory, 'manual', false);
+    if (compactCount <= 0) {
+      throw new ProactiveRenewalRejectedError('nothing_to_compact', 'No settled messages are available to compact.');
+    }
+
+    const extensions = this.extensions?.current;
+    const guidance = extensions?.hasCompactionPolicies === true ? await this.instantiation.invokeFunction(() => {
+      const model = this.profile.getRuntimeModel(resolvedModel.modelAlias, this.profile.getRecipeModelSettings(resolvedModel.modelAlias));
+      return extensions.buildCompactionGuidance({
+        modelAlias: resolvedModel.modelAlias, protocol: model.protocol, providerType: model.providerType, source: data.source,
+      }, {
+        sessionId: this.session.sessionId, agentId: this.scope.agentId, history: frozenExtensionSnapshot(originalHistory),
+        compactCount, instruction: data.instruction, signal,
+      });
+    }) : undefined;
+    signal.throwIfAborted();
+
+    const epochBeforeAwait = this.states.get(contextWindowEpochKey);
+    const notesBeforeAwait = this.todo.getNotes?.(this.scope.agentId) ?? {};
+    const [liveEntries, memoryReferences] = await Promise.all([
+      this.memorySnapshot.liveSessionEntries(),
+      this.memorySnapshot.resolveReferences([notesBeforeAwait.notes?.directives, notesBeforeAwait.notes?.decided].filter(Boolean).join('\n')),
+    ]);
+    signal.throwIfAborted();
+    if (this._compacting !== active) throw compactionCancelledReason(active);
+
+    const currentHistory = this.context.get();
+    if (!historySafeForProactiveRenewal(currentHistory, originalHistory)) {
+      throw new ProactiveRenewalRejectedError(
+        'context_changed_during_prepare',
+        'New non-injection messages arrived while preparing proactive context window renewal.',
+      );
+    }
+    const busy = this.proactiveBusyReason(proactive.turnId, active);
+    if (busy !== undefined) {
+      throw new ProactiveRenewalRejectedError(busy.code, busy.reason);
+    }
+    const epoch = this.states.get(contextWindowEpochKey);
+    const notes = this.todo.getNotes?.(this.scope.agentId) ?? {};
+    if (
+      epoch !== proactive.epoch ||
+      epoch !== epochBeforeAwait ||
+      notes.meta?.rev !== proactive.notesRev ||
+      notes.meta?.hash !== proactive.notesHash ||
+      notes.meta?.reviewedMessageId !== proactive.reviewedMessageId
+    ) {
+      throw new ProactiveRenewalRejectedError(
+        'state_drifted_before_commit',
+        'Context window epoch or working notes changed while preparing renewal.',
+      );
+    }
+    const { hasModel, autoCompactTokens } = this.readBudgetLimits();
+    const recheck = evaluateProactiveRenewalPrecheck({
+      scope: this.scope,
+      profileData: this.profile.data(),
+      hasModel,
+      branchToolLocked: this.isBranchToolLocked(),
+      strategyChoice: this.getContextStrategy(),
+      autoCompactTokens,
+      usedTokens: this.tokenCountWithPending(),
+      growthSatisfied: this.proactiveGrowthSatisfied(proactive.toolCallId),
+      epoch,
+      history: originalHistory,
+      notes: notes.notes,
+      meta: notes.meta,
+    });
+    if (!recheck.ok) {
+      throw new ProactiveRenewalRejectedError(recheck.code, recheck.reason);
+    }
+
+    const withPreservedIndex = (summary: string): string => guidance?.preservedFileIndexMarkdown === undefined
+      ? summary : `${summary}\n\n${guidance.preservedFileIndexMarkdown}`;
+    const memoryEntries = liveEntries.map((entry) => memoryEntryReference(entry, undefined, this.memorySnapshot.workingSet));
+    const autoCompact = this.getAutoCompact();
+    const relayInput: RelayInput = {
+      threshold: autoCompact.tokens,
+      history: originalHistory,
+      compactCount,
+      agentId: this.scope.agentId,
+      sessionId: this.session.sessionId,
+      epoch,
+      notes: notes.notes,
+      meta: notes.meta,
+      todos: this.currentTodos(),
+      estimateText: (text) => this.tokenCounting.estimateText(text),
+      memoryEntries,
+      memoryReferences,
+    };
+    let relaySummary: string;
+    try {
+      relaySummary = withPreservedIndex(renderRelay(relayInput));
+    } catch (error) {
+      throw new ProactiveRenewalRejectedError(
+        'relay_render_failed',
+        `Failed to render relay package for proactive renewal: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    const requestOverheadTokens = this.requestTokens([]);
+    const projected = buildContextCompactionShape(originalHistory, {
+      summary: relaySummary,
+      compactedCount: compactCount,
+      tokensBefore,
+      requestOverheadTokens,
+    }).tokensAfter;
+    const visibleTools = this.toolSelect.shapeTools(this.toolRegistry.list());
+    const historyToolAvailable = (name: string) => this.toolPolicy.isToolActive(name, 'builtin') &&
+      visibleTools.some((tool) => tool.name === name);
+    const eligibility = evaluateFreshEligibility({
+      history: originalHistory,
+      compactCount,
+      notes: notes.notes,
+      meta: notes.meta,
+      windowEpoch: epoch,
+      strategy: 'auto',
+      threshold: autoCompact.tokens,
+      projectedTokens: projected,
+      historyAvailable: historyToolAvailable('HistoryRead'),
+      historyReadAvailable: historyToolAvailable('HistoryRead'),
+      windowTokens: autoCompact.effectiveMaxContextTokens,
+      outputReserve: autoCompact.reservedContextTokens,
+      tokensBefore,
+      estimateMessage: (message) => this.tokenCounting.estimateMessage(message),
+      estimateText: relayInput.estimateText,
+      sessionId: relayInput.sessionId,
+      agentId: relayInput.agentId,
+    });
+    if (!eligibility.eligible || !eligibility.safe || eligibility.reasons.length > 0) {
+      throw new ProactiveRenewalRejectedError(
+        'eligibility_failed',
+        `Strict relay eligibility check failed: ${eligibility.reasons.join(', ') || 'not eligible'}.`,
+      );
+    }
+
+    const effectiveTokensBefore = Math.max(tokensBefore, this.tokenCountWithPending());
+    const netRelease = computeProactiveNetReleaseCheck(effectiveTokensBefore, projected, autoCompact.tokens);
+    if (!netRelease.ok) {
+      throw new ProactiveRenewalRejectedError(
+        'insufficient_net_release',
+        `Projected net release (${String(netRelease.netRelease)} tokens) is below the required minimum (${String(netRelease.minNetRelease)} tokens, 10% of auto_compact_tokens).`,
+      );
+    }
+
+    const relayReasons = selectionReasons('relay', 'proactive_tool', []);
+    const result = await this.commitCompaction(active, {
+      summary: relaySummary,
+      contextSummary: relaySummary,
+      compactedCount: compactCount,
+      tokensBefore,
+      appendedInjectionCount: countAppendedInjections(this.context.get(), originalHistory.length),
+      requestOverheadTokens,
+      strategy: 'relay',
+      shapeVersion: 1,
+      reasonCodes: relayReasons,
+    });
+    this.telemetry.track2('compaction_finished', {
+      source: data.source,
+      turn_id: active.originTurnId,
+      tokens_before: result.tokensBefore,
+      tokens_after: result.tokensAfter,
+      duration_ms: Date.now() - startedAt,
+      compacted_count: result.compactedCount,
+      retry_count: 0,
+      round: 1,
+      thinking_effort: thinkingEffort,
+      strategy: 'relay',
+      reason_codes: relayReasons,
+    });
+    return result;
+  }
+
   private postProcessSummary(summary: string, input: RelayInput): string {
     const todos = this.currentTodos();
     const notes = renderTodoNotes(this.todo.getNotes?.(this.scope.agentId)?.notes);
@@ -2002,6 +2526,17 @@ function historySafeToCompact(
   return current
     .slice(original.length)
     .every((message) => isRealUserInput(message) || message.origin?.kind === 'injection');
+}
+
+function historySafeForProactiveRenewal(
+  current: readonly ContextMessage[],
+  original: readonly ContextMessage[],
+): boolean {
+  if (current.length < original.length) return false;
+  if (!original.every((message, index) => message === current[index])) return false;
+  return current
+    .slice(original.length)
+    .every((message) => message.origin?.kind === 'injection');
 }
 
 function usageTelemetry(usage: TokenUsage | null): CompactionTelemetryProperties {

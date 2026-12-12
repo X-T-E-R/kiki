@@ -23,6 +23,7 @@ tools:
   - RoomRead
   - RoomAdd
   - TaskWait
+  - Clock
   - Cron
   - MemoryRead
   - MemorySearch
@@ -33,6 +34,7 @@ tools:
   - ReadMediaFile
   - SendMessage
   - TodoList
+  - NewContextWindow
   - Skill
   - WebSearch
   - AgentRun

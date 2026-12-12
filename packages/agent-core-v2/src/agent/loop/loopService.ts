@@ -744,6 +744,16 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
     );
   }
 
+  hasPendingBoundaryRequests(turnId?: number): boolean {
+    if (turnId === undefined) {
+      return this.boundaryRequests.length > 0 || this.steerPreemptHolds.size > 0;
+    }
+    return (
+      this.boundaryRequests.some((request) => request.turnId === turnId) ||
+      (this.steerPreemptHolds.get(turnId)?.size ?? 0) > 0
+    );
+  }
+
   hasQueuedWorkPreventingPausedExit(): boolean {
     const active = this.activeTurnJob;
     const checkpointedTurn = active !== undefined && this.executionControl.resumePoint(this.scope.agentId)?.turnId === active.turn.id;
@@ -1203,7 +1213,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
               throw error;
             }
             const stopped = await this.runAfterStep(runtime.turnId, runtime.turnSignal, step.step, step.step === 1,
-              step.response.usage, reason, step, hasCompletedModelResponse(step.response, reason), runtime);
+              step.response.usage, reason, step, hasCompletedModelResponse(step.response, reason), runtime, step.response.message.toolCalls);
             await this.runBoundaryRequests(runtime.turnId, runtime.turnSignal);
             runtime.lastStopReason = reason;
             if (stopped) return { type: 'completed', steps: runtime.steps, truncated: reason === 'truncated' };
@@ -1880,6 +1890,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
         stepIdentity,
         hasCompletedModelResponse(response, finishReason),
         continuationBudget,
+        response.message.toolCalls,
       );
       if (!silentPostDeliveryTurnEnd && !hookStopTurn && isThinkOnlyCompletion(response)) {
         if (this.llmRequester.supportsAssistantPrefill?.() === false) {
@@ -2069,7 +2080,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
         for await (const toolResult of this.toolExecutor.execute(batch.tools.map(tool => tool.call), {
           signal, taskOwnerSignal: runtime.turnSignal, executionPauseSignal: this.executionControl.pauseSignal(),
           executionWaits: Object.fromEntries(batch.tools.flatMap(tool => tool.wait === undefined ? [] : [[tool.call.id, tool.wait]])),
-          steerSignal, skipUnstartedToolsOnInput: this.skipUnstartedToolsOnInputEnabled(), turnId, step: currentStep, trace,
+          steerSignal, skipUnstartedToolsOnInput: this.skipUnstartedToolsOnInputEnabled(), turnId, step: currentStep, stepToolCalls: response.message.toolCalls, trace,
           onToolBodyStart: () => { runtime.deliveryPhase = 'tools_already_executed'; },
           onToolCall: ({ toolCallId, name, args }) => {
             const callUuid = randomUUID();
@@ -2231,6 +2242,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
     stepIdentity: Pick<BeforeStepContext, 'stepId' | 'logicalStepId' | 'attempt'>,
     modelResponseCompleted?: boolean,
     runtime?: LoopRuntime,
+    toolCalls?: readonly ToolCall[],
   ): Promise<boolean> {
     if (modelResponseCompleted && runtime !== undefined) runtime.thinkingOnlyContinuations = 0;
     const context: AfterStepContext = {
@@ -2242,6 +2254,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
       usage,
       finishReason,
       modelResponseCompleted,
+      toolCalls,
       stopTurn: false,
     };
     try {

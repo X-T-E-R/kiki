@@ -195,8 +195,11 @@ export class SessionTodoService extends Service implements ISessionTodoService {
     const toolPolicy = handle.accessor.get(IAgentToolPolicyService);
     const state = readTodoState(handle.accessor.get(IAgentStateService).get(todoKey));
     const executorId = handle.accessor.get(IAgentProfileService).data().executorId;
-    const threshold = (executorId ?? 'native') === 'native'
-      ? handle.accessor.get(IAgentFullCompactionService).getAutoCompact().tokens
+    const isNative = (executorId ?? 'native') === 'native';
+    const fullCompaction = isNative ? handle.accessor.get(IAgentFullCompactionService) : undefined;
+    const threshold = fullCompaction?.getAutoCompact().tokens;
+    const remainingTokens = typeof fullCompaction?.getContextBudget === 'function'
+      ? fullCompaction.getContextBudget().remaining_tokens
       : undefined;
     const counting = handle.accessor.get(IAgentTokenCountingService);
     const config = handle.accessor.get(IConfigService);
@@ -210,7 +213,7 @@ export class SessionTodoService extends Service implements ISessionTodoService {
     return this.reminderTrackers.get(handle.id)?.evaluate({
       active: toolPolicy.isToolActive(TODO_LIST_TOOL_NAME, 'builtin'),
       history: memory.get(), todos: state.items, notes: state.notes, notesMeta: state.notesMeta,
-      threshold, currentTokens: counting.get().size,
+      threshold, currentTokens: counting.get().size, remainingTokens,
       epoch, remindedEpoch: state.remindedEpoch, clock,
       cadence: config.get<LoopControl>(LOOP_CONTROL_SECTION).continuityCadence,
       humanAuthorized: handle.id === MAIN_AGENT_ID,
