@@ -53,6 +53,7 @@ describe('promptSubmissionSchema', () => {
   it('preserves immediate delivery intent and distinguishes admission from steering', () => {
     const body = { admission: 'durable', delivery_mode: 'steer', prompt_id: 'immediate-example', content: [{ type: 'text', text: 'Apply this note.' }] };
     expect(promptSubmissionSchema.parse(body)).toEqual(body);
+    expect(promptSubmissionSchema.parse({ ...body, delivery_mode: 'queue' })).toEqual({ ...body, delivery_mode: 'queue' });
     expect(promptSubmissionSchema.safeParse({ ...body, delivery_mode: 'unknown' }).success).toBe(false);
     const receipt = {
       prompt_id: body.prompt_id,

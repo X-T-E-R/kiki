@@ -603,9 +603,11 @@ REST 提交的提示词与界面输入一样，在转录中显示为普通用户
 
 #### 使用会话访问令牌提交提示词 {#session-access-prompts}
 
-使用会话访问令牌时，`POST /api/sessions/{session_id}/prompts` 和 `POST /api/sessions/{session_id}/prompts:steer` 的新内容形式沿用现有 submit pipeline，只接受 `content`、`prompt_id`、`metadata` 和 `agent_id`。`content` 可包含不带 `presentation` 的文本块，或 `image_url` 块；其嵌套的 `url` 必须是合法 base64，格式为 `data:image/*;base64,...`。远程 URL、非 image data URL、错误 base64、audio/video 块和 `presentation` 都会被拒绝。`agent_id` 可以省略、设为 `main`，或指向绑定会话中已有的 child 或 branch。已有 owner-only 的 `:steer` `prompt_ids` 请求体保持不变；会话访问令牌只能使用新内容形式。不接受其他顶层字段。特别是 `model`、`thinking`、`permission_mode`、`plan_mode`、`plan_gate`、`profile`、`execution`、`disabled_tools`、`skills`、`goal_*`、`delivery_mode` 和 `admission` 都会返回 HTTP 200、码 `40001`，并指出被拒的字段。会话访问令牌不能携带 `admission` 来请求持久准入；若服务器切换期间准入围栏拒绝该请求，服务端返回 HTTP 200、码 `40950`（`work.admission_fenced`），不会转入等待切换的后备路径。
+使用会话访问令牌时，`POST /api/sessions/{session_id}/prompts` 和 `POST /api/sessions/{session_id}/prompts:steer` 的新内容形式沿用现有 submit pipeline，只接受 `content`、`prompt_id`、`metadata`、`agent_id`、`wait`、`output_schema`、`include_thinking`、`delivery_mode` 和 `preempt_foreground`。`content` 可包含不带 `presentation` 的文本块，或 `image_url` 块；其嵌套的 `url` 必须是合法 base64，格式为 `data:image/*;base64,...`。远程 URL、非 image data URL、错误 base64、audio/video 块和 `presentation` 都会被拒绝。`agent_id` 可以省略、设为 `main`，或指向绑定会话中已有的 child 或 branch。已有 owner-only 的 `:steer` `prompt_ids` 请求体保持不变；会话访问令牌只能使用新内容形式。不接受其他顶层字段。特别是 `model`、`thinking`、`permission_mode`、`plan_mode`、`plan_gate`、`profile`、`execution`、`disabled_tools`、`skills`、`goal_*` 和 `admission` 都会返回 HTTP 200、码 `40001`，并指出被拒的字段。会话访问令牌不能携带 `admission` 来请求持久准入；若服务器切换期间准入围栏拒绝该请求，服务端返回 HTTP 200、码 `40950`（`work.admission_fenced`），不会转入等待切换的后备路径。
 
 令牌提交的提示词（包括通过 `:steer` 提交的新内容）仍是普通用户消息，来源记录包含 `metadata.origin.via = { client, channel }`：`channel` 为 `"owner"` 时表示 owner 渠道会话访问令牌，为 `"terminal"` 时表示终端交接渠道会话访问令牌。通过 `GET /api/sessions/{session_id}/messages` 读取 `via`；转录响应也会投影它。`POST /api/sessions/{session_id}/prompts/{prompt_id}:cancel` 是令牌使用的排队专用别名，不会中止活动轮次。owner-only 的 `:abort` 契约（包括 `?queued_only=true`）保持不变。
+
+`channel` 为 `"terminal"` 的令牌在同时省略 `delivery_mode` 和 `append_timing` 时继承终端的立即发送行为：若目标 agent 已有活跃或正在启动的轮次，提示词会在下一安全步骤插入该轮次，效果等同于显式传入 `delivery_mode: "steer"`。唯一的例外是 main agent 存在活跃 goal 时，省略保持普通排队。显式传入的 `delivery_mode` 始终优先：`"steer"` 请求立即投递，`"queue"` 请求普通排队，与其他所有调用方省略时的行为一致。目标空闲时没有可插入的轮次，提示词会同步启动，响应仍报告 `status: "running"`。这一解析不会改写已保存的请求，因此对同一请求体的幂等重试无论期间忙碌状态如何变化，都会重放原始回执。
 
 提示词列表加上 `?observe=true` 时，只读观察当前主 Agent 正在处理和排队的提示词。未激活的已保存会话或尚未创建的主 Agent 返回 `{ active: null, queued: [] }`，不恢复或创建 Agent。此视图不列出已保存的请求；读取这些请求请使用 `admission=durable`。
 
@@ -645,7 +647,7 @@ REST 提交的提示词与界面输入一样，在转录中显示为普通用户
 
 顶层 `profile`、`model` 与 `thinking` 选择也随提示词保存。与 `model` 一起携带 `model_switch_mode: "direct" | "compact" | "fresh"`，即可将已确认的上下文选择附在同一条消息上：保留当前上下文、先生成摘要，或重建新的上下文窗口。该选择不能同时改变 `profile` 或 `execution`。提示词列表项通过可选的 `runtime_controls` 返回保存的设置，其中模式使用 camelCase `modelSwitchMode`。队列恢复后设置仍保留，不会创建独立的控制队列项；保存的选择或受理回执都不证明真实请求已使用目标模型。
 
-要立即发送新消息，在提交正文中加入 `delivery_mode: "steer"`；省略则保持普通发送。选择持久受理时，服务端会保存这一意图，并在返回 `restoring` 后继续投递，客户端断开也不影响。目标是请求到达时正在运行的轮次。原生投递在等待下一安全步骤时保留原队列项和 ID；若目标轮次在投递前结束，已受理消息优先于普通排队消息启动独立轮次，不插入替换轮次。没有活跃轮次，或 profile、execution、运行控制变更需要独立轮次时，也保留这一优先级。
+要立即发送新消息，在提交正文中加入 `delivery_mode: "steer"`；省略或显式传入 `delivery_mode: "queue"` 则保持普通发送。选择持久受理时，服务端会保存这一意图，并在返回 `restoring` 后继续投递，客户端断开也不影响。目标是请求到达时正在运行的轮次。原生投递在等待下一安全步骤时保留原队列项和 ID；若目标轮次在投递前结束，已受理消息优先于普通排队消息启动独立轮次，不插入替换轮次。没有活跃轮次，或 profile、execution、运行控制变更需要独立轮次时，也保留这一优先级。
 
 立即发送会在安全步骤边界把普通选中提示词追加到活跃轮次。原生提示词携带模型、思考强度或上下文选择时，会在当前模型响应与工具结果完整落入历史后应用选择，随后消费同一条消息一次。绑定提交前取消或摘要失败不会改变绑定与上下文，也不会用旧模型发送该消息。不支持的外部上下文重建会失败，不会悄悄变成直接切换。main agent 的前台子任务等待可以转入后台，子任务不会被取消。
 

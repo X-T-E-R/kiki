@@ -194,7 +194,7 @@ function restrictedPromptField(request: FastifyRequest): string | undefined {
   const body = request.body;
   if (body === null || typeof body !== 'object' || Array.isArray(body)) return 'body';
   const input = body as Record<string, unknown>;
-  for (const field of Object.keys(input)) if (!['content', 'prompt_id', 'metadata', 'agent_id', 'wait', 'output_schema', 'include_thinking'].includes(field)) return field;
+  for (const field of Object.keys(input)) if (!['content', 'prompt_id', 'metadata', 'agent_id', 'wait', 'output_schema', 'include_thinking', 'delivery_mode', 'preempt_foreground'].includes(field)) return field;
   if (!Array.isArray(input['content'])) return 'content';
   for (let index = 0; index < input['content'].length; index += 1) {
     const block = input['content'][index] as Record<string, unknown> | null;

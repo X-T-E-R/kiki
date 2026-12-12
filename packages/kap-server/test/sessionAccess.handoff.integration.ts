@@ -5,7 +5,16 @@ import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import Fastify from 'fastify';
-import { IConfigService, ISessionManager } from '@kiki/agent-core-v2';
+import {
+  getLiveSessionById,
+  IAgentGoalService,
+  IAgentLifecycleService,
+  IAgentLoopService,
+  IAgentProfileService,
+  IAgentPromptService,
+  IConfigService,
+  ISessionManager,
+} from '@kiki/agent-core-v2';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { ExternalClientStore } from '../src/externalClients/store';
@@ -13,6 +22,7 @@ import { registerSessionAccessHandoffRoutes } from '../src/routes/sessionAccessH
 import { SessionAccessHandoff } from '../src/services/sessionAccess/handoff';
 import { startServer, type RunningServer } from '../src/start';
 import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
+import { PROMPT_TOML } from './helpers/promptFixture';
 
 interface Envelope<T> { code: number; msg: string; data: T }
 interface ApiResponse<T> { status: number; body: Envelope<T> }
@@ -197,7 +207,7 @@ beforeEach(async () => {
   vi.stubEnv('KIKI_EXPERIMENTAL_EXTERNAL_CLIENTS', 'true');
   for (const name of externalDelegationEnvNames) vi.stubEnv(name, undefined);
   home = await mkdtemp(join(tmpdir(), 'session-access-handoff-'));
-  await writeFile(join(home, 'config.toml'), '[search]\nenabled = false\n');
+  await writeFile(join(home, 'config.toml'), PROMPT_TOML);
   now = Date.now();
   server = await startServer({
     hostIdentity: TEST_HOST_IDENTITY,
@@ -595,6 +605,199 @@ describe('session access terminal hand-off over the real server', () => {
     } finally {
       handoff.close();
       await app.close();
+    }
+  });
+});
+
+describe('terminal-channel prompt delivery over the real server', () => {
+  interface PromptSubmitData {
+    prompt_id: string;
+    user_message_id?: string;
+    status: 'running' | 'queued' | 'blocked';
+    delivery_state?: string;
+    created_at?: string;
+  }
+
+  async function issueTerminalToken(session_id: string): Promise<{ token: string; release(): Promise<void> }> {
+    const holder_id = newHolderId();
+    const presence = await openPresenceAt(base, holder_id);
+    const ticket = await issueTicket(session_id, holder_id);
+    const issued = successful(await exchange(ticket.ticket, ticket.verifier)) as { token: string; channel?: string };
+    return { token: issued.token, release: () => presence.close() };
+  }
+
+  async function createHeldMain(session_id: string): Promise<void> {
+    const session = getLiveSessionById(server.core.accessor, session_id);
+    expect(session).toBeDefined();
+    const main = await session!.accessor.get(IAgentLifecycleService).create({ agentId: 'main' });
+    await main.accessor.get(IAgentProfileService).bind({ profile: 'agent', model: 'stub' });
+    main.accessor.get(IAgentLoopService).hooks.onWillBeginStep.register('hold-terminal-turn', async (ctx) => {
+      await new Promise<void>((resolve) => {
+        if (ctx.signal.aborted) resolve();
+        else ctx.signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+      ctx.signal.throwIfAborted();
+    }, { before: 'context-injector' });
+  }
+
+  function mainAgentOf(session_id: string) {
+    return getLiveSessionById(server.core.accessor, session_id)!.accessor.get(IAgentLifecycleService).get('main')!;
+  }
+
+  async function submitWithToken<T = PromptSubmitData>(session_id: string, token: string, body: Record<string, unknown>): Promise<ApiResponse<T>> {
+    return requestAt<T>(base, 'POST', `/api/sessions/${session_id}/prompts`, body, { token });
+  }
+
+  it('launches synchronously with status running when the terminal target is idle', async () => {
+    const session_id = await createSession();
+    await createHeldMain(session_id);
+    const terminal = await issueTerminalToken(session_id);
+    try {
+      const submitted = successful(await submitWithToken(session_id, terminal.token, {
+        prompt_id: 'terminal-idle-first', content: [{ type: 'text', text: 'Start work.' }],
+      }));
+      expect(submitted).toMatchObject({ prompt_id: 'terminal-idle-first', status: 'running' });
+      const main = mainAgentOf(session_id);
+      await vi.waitFor(() => expect(main.accessor.get(IAgentLoopService).status().activeTurnId).toBeDefined());
+      expect(main.accessor.get(IAgentPromptService).lookup('terminal-idle-first')?.steerAccepted).not.toBe(true);
+    } finally {
+      await terminal.release();
+    }
+  });
+
+  it('steers into the active turn when the terminal target is busy and delivery_mode is omitted', async () => {
+    const session_id = await createSession();
+    await createHeldMain(session_id);
+    const terminal = await issueTerminalToken(session_id);
+    try {
+      const first = successful(await submitWithToken(session_id, terminal.token, {
+        prompt_id: 'terminal-busy-active', content: [{ type: 'text', text: 'Start the held turn.' }],
+      }));
+      expect(first).toMatchObject({ status: 'running' });
+      const main = mainAgentOf(session_id);
+      await vi.waitFor(() => expect(main.accessor.get(IAgentLoopService).status().activeTurnId).toBeDefined());
+
+      const steered = successful(await submitWithToken(session_id, terminal.token, {
+        prompt_id: 'terminal-busy-send-now', content: [{ type: 'text', text: 'Send now into the active turn.' }],
+      }));
+      expect(['accepted', 'steered', 'started']).toContain(steered.delivery_state);
+      await vi.waitFor(() => expect(main.accessor.get(IAgentPromptService).lookup('terminal-busy-send-now')?.steerAccepted).toBe(true));
+    } finally {
+      await terminal.release();
+    }
+  });
+
+  it('keeps ordinary queue semantics for explicit queue delivery and active goals', async () => {
+    const session_id = await createSession();
+    await createHeldMain(session_id);
+    const terminal = await issueTerminalToken(session_id);
+    try {
+      const first = successful(await submitWithToken(session_id, terminal.token, {
+        prompt_id: 'terminal-queue-active', content: [{ type: 'text', text: 'Start the held turn.' }],
+      }));
+      expect(first).toMatchObject({ status: 'running' });
+      const main = mainAgentOf(session_id);
+      await vi.waitFor(() => expect(main.accessor.get(IAgentLoopService).status().activeTurnId).toBeDefined());
+
+      const explicitQueue = successful(await submitWithToken(session_id, terminal.token, {
+        prompt_id: 'terminal-explicit-queue', delivery_mode: 'queue',
+        content: [{ type: 'text', text: 'Explicit queue never steers.' }],
+      }));
+      expect(explicitQueue).toMatchObject({ prompt_id: 'terminal-explicit-queue', status: 'queued' });
+      expect(explicitQueue.delivery_state).not.toBe('steered');
+      expect(explicitQueue.delivery_state).not.toBe('accepted');
+      expect(main.accessor.get(IAgentPromptService).lookup('terminal-explicit-queue')?.steerAccepted).not.toBe(true);
+
+      const explicitSteer = successful(await submitWithToken(session_id, terminal.token, {
+        prompt_id: 'terminal-explicit-steer', delivery_mode: 'steer', preempt_foreground: false,
+        content: [{ type: 'text', text: 'Explicit steer while busy.' }],
+      }));
+      expect(['accepted', 'steered', 'started']).toContain(explicitSteer.delivery_state);
+      await vi.waitFor(() => expect(main.accessor.get(IAgentPromptService).lookup('terminal-explicit-steer')?.steerAccepted).toBe(true));
+
+      await main.accessor.get(IAgentGoalService).createGoal({ objective: 'Hold the goal for this test.' });
+      const duringGoal = successful(await submitWithToken(session_id, terminal.token, {
+        prompt_id: 'terminal-goal-queue', content: [{ type: 'text', text: 'Omitted mode under an active goal queues.' }],
+      }));
+      expect(duringGoal).toMatchObject({ prompt_id: 'terminal-goal-queue', status: 'queued' });
+      expect(duringGoal.delivery_state).not.toBe('steered');
+      expect(duringGoal.delivery_state).not.toBe('accepted');
+      expect(main.accessor.get(IAgentPromptService).lookup('terminal-goal-queue')?.steerAccepted).not.toBe(true);
+    } finally {
+      await terminal.release();
+    }
+  });
+
+  it('replays the original receipt on an idempotent retry after the resolution state flips without a conflict', async () => {
+    const session_id = await createSession();
+    await createHeldMain(session_id);
+    const terminal = await issueTerminalToken(session_id);
+    try {
+      const first = successful(await submitWithToken(session_id, terminal.token, {
+        prompt_id: 'terminal-retry-active', content: [{ type: 'text', text: 'Start the held turn.' }],
+      }));
+      expect(first).toMatchObject({ status: 'running' });
+      const main = mainAgentOf(session_id);
+      await vi.waitFor(() => expect(main.accessor.get(IAgentLoopService).status().activeTurnId).toBeDefined());
+
+      const content = [{ type: 'text', text: 'Send now, then retry under an active goal.' }];
+      const original = successful(await submitWithToken(session_id, terminal.token, {
+        prompt_id: 'terminal-retry-send-now', content,
+      }));
+      expect(['accepted', 'steered', 'started']).toContain(original.delivery_state);
+      await vi.waitFor(() => expect(main.accessor.get(IAgentPromptService).lookup('terminal-retry-send-now')?.steerAccepted).toBe(true));
+
+      await main.accessor.get(IAgentGoalService).createGoal({ objective: 'Flip the implicit steer resolution off.' });
+      expect(main.accessor.get(IAgentGoalService).getGoal().goal?.status).toBe('active');
+
+      const replay = successful(await submitWithToken(session_id, terminal.token, {
+        prompt_id: 'terminal-retry-send-now', content,
+      }));
+      expect(replay.prompt_id).toBe('terminal-retry-send-now');
+      expect(replay.user_message_id).toBe(original.user_message_id);
+      expect(replay.status).toBe(original.status);
+      expect(replay.created_at).toBe(original.created_at);
+    } finally {
+      await terminal.release();
+    }
+  });
+
+  it('never steers an originally queued prompt on an idempotent retry after the goal clears', async () => {
+    const session_id = await createSession();
+    await createHeldMain(session_id);
+    const terminal = await issueTerminalToken(session_id);
+    try {
+      const first = successful(await submitWithToken(session_id, terminal.token, {
+        prompt_id: 'terminal-reverse-active', content: [{ type: 'text', text: 'Start the held turn.' }],
+      }));
+      expect(first).toMatchObject({ status: 'running' });
+      const main = mainAgentOf(session_id);
+      await vi.waitFor(() => expect(main.accessor.get(IAgentLoopService).status().activeTurnId).toBeDefined());
+
+      await main.accessor.get(IAgentGoalService).createGoal({ objective: 'Queue while this goal is active.' });
+      const content = [{ type: 'text', text: 'Queued under a goal, retried after it clears.' }];
+      const original = successful(await submitWithToken(session_id, terminal.token, {
+        prompt_id: 'terminal-reverse-send-now', content,
+      }));
+      expect(original).toMatchObject({ prompt_id: 'terminal-reverse-send-now', status: 'queued' });
+      expect(original.delivery_state).not.toBe('steered');
+      expect(original.delivery_state).not.toBe('accepted');
+
+      const heldTurnId = main.accessor.get(IAgentLoopService).status().activeTurnId;
+      await main.accessor.get(IAgentGoalService).markComplete({ reason: 'Goal finished without ending the turn.' }, 'user');
+      expect(main.accessor.get(IAgentGoalService).getGoal().goal?.status).not.toBe('active');
+      expect(main.accessor.get(IAgentLoopService).status().activeTurnId).toBe(heldTurnId);
+
+      const replay = successful(await submitWithToken(session_id, terminal.token, {
+        prompt_id: 'terminal-reverse-send-now', content,
+      }));
+      expect(replay.prompt_id).toBe('terminal-reverse-send-now');
+      expect(replay.delivery_state).not.toBe('steered');
+      expect(replay.delivery_state).not.toBe('accepted');
+      expect(main.accessor.get(IAgentPromptService).lookup('terminal-reverse-send-now')?.steerAccepted).not.toBe(true);
+      expect(main.accessor.get(IAgentPromptService).list().pending.some((item) => item.id === 'terminal-reverse-send-now')).toBe(true);
+    } finally {
+      await terminal.release();
     }
   });
 });

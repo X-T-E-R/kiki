@@ -810,7 +810,7 @@ export class PromptIngress {
           return raced;
         }
         const ordinal = index?.next ?? 0;
-        const contentIdentity = `${target.scope}/${agentId}/${createHash('sha256').update(JSON.stringify({ ...body, prompt_id: undefined, admission: undefined })).digest('hex')}`;
+        const contentIdentity = `${target.scope}/${agentId}/${createHash('sha256').update(JSON.stringify({ ...body, prompt_id: undefined, admission: undefined, delivery_mode: body.delivery_mode === 'queue' ? undefined : body.delivery_mode })).digest('hex')}`;
         const duplicate = this.pendingContent.get(contentIdentity);
         const created: Entry = { version: 1, key, ordinal, agentId, body: { prompt_id: body.prompt_id, append_timing: body.append_timing, content: this.preview(content) }, fingerprint,
           createdAt: new Date().toISOString(), owner: this.owner, admission: duplicate !== undefined ? 'held' : waitingSwitch ? 'waiting_switch' : 'restoring', stage: 'restoring',

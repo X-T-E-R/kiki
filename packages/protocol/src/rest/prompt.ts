@@ -84,7 +84,9 @@ export const inlineImagePromptContentSchema = /* @__PURE__ */ z.object({
 
 export const promptSubmissionSchema = /* @__PURE__ */ z.object({
   admission: z.literal('durable').optional(),
-  delivery_mode: z.literal('steer').optional(),
+  // `steer` injects into the active turn at its next safe boundary; `queue` is
+  // the explicit form of the omitted default and never steers.
+  delivery_mode: z.enum(['steer', 'queue']).optional(),
   preempt_foreground: z.boolean().optional(),
   content: z.array(z.union([messageContentSchema, inlineImagePromptContentSchema])).min(1),
   metadata: z.record(z.string(), z.unknown()).optional(),

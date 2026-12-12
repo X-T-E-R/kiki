@@ -343,7 +343,7 @@ describe('server-v2 session access REST integration', () => {
     const forbidden = [
       'model', 'thinking', 'permission_mode', 'plan_mode', 'plan_gate', 'profile', 'execution',
       'disabled_tools', 'skills', 'goal_objective', 'goal_control', 'goal_follow_up_timing',
-      'goal_initial_status', 'delivery_mode', 'admission', 'append_timing', 'after_model_switch',
+      'goal_initial_status', 'admission', 'append_timing', 'after_model_switch',
       'model_switch_mode', 'persona_greeting_reply',
     ];
     for (const field of forbidden) {
@@ -367,6 +367,41 @@ describe('server-v2 session access REST integration', () => {
     });
     expect(otherAgent.body.code).toBe(40001);
     expect(otherAgent.body.msg).toContain('agent_id');
+
+    for (const delivery_mode of ['steer', 'queue'] as const) {
+      const result = await request('POST', `/api/sessions/${sessionId}/prompts`, token.token, {
+        prompt_id: `delivery-${delivery_mode}`, delivery_mode, preempt_foreground: true,
+        content: [{ type: 'text', text: 'Explicit delivery control accepted at the access layer.' }],
+      });
+      expect(result.body.code, `${delivery_mode}: ${result.body.msg}`).toBe(0);
+    }
+    const bogus = await request('POST', `/api/sessions/${sessionId}/prompts`, token.token, {
+      prompt_id: 'delivery-bogus', delivery_mode: 'bogus', content: [{ type: 'text', text: 'Schema still rejects unknown modes.' }],
+    });
+    expect(bogus.body.code).toBe(40001);
+    expect(bogus.body.msg ?? '').not.toContain('Invalid session access prompt field');
+  });
+
+  it('keeps owner-channel and terminal-token queue semantics for explicit queue and omitted delivery_mode on a busy turn', async () => {
+    const sessionId = await fixture.createSession(fixture.home!);
+    await fixture.createHeldMainAgent(sessionId);
+    const token = await issueToken(sessionId, ['read', 'prompt', 'abort']);
+    const first = await request<PromptReceipt>('POST', `/api/sessions/${sessionId}/prompts`, token.token, {
+      prompt_id: 'owner-busy-active', content: [{ type: 'text', text: 'Start the held turn.' }],
+    });
+    expect(first.body).toMatchObject({ code: 0, data: { status: 'running' } });
+    const session = getLiveSessionById(fixture.server!.core.accessor, sessionId)!;
+    const main = session.accessor.get(IAgentLifecycleService).get('main')!;
+    await vi.waitFor(() => expect(main.accessor.get(IAgentLoopService).status().activeTurnId).toBeDefined());
+
+    for (const mode of ['queue', undefined] as const) {
+      const prompt_id = `owner-busy-${mode ?? 'omitted'}`;
+      const body: Record<string, unknown> = { prompt_id, content: [{ type: 'text', text: 'Busy submission stays queued.' }] };
+      if (mode !== undefined) body['delivery_mode'] = mode;
+      const result = await request<PromptReceipt>('POST', `/api/sessions/${sessionId}/prompts`, token.token, body);
+      expect(result.body).toMatchObject({ code: 0, data: { prompt_id, status: 'queued' } });
+    }
+    expect((await request('POST', `/api/sessions/${sessionId}:abort`, token.token, {})).body.code).toBe(0);
   });
 
   it('does not route a fenced token prompt into the existing durable outbox fallback', async () => {

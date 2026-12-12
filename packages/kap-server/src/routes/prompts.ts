@@ -31,6 +31,7 @@ import {
   IAgentPromptService,
   IAgentSkillService,
   IAgentUsageService,
+  IAgentGoalService,
   IEventBus,
   IEventDispatcher,
   IEventService,
@@ -835,8 +836,9 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
     ingressExecution?: PromptIngressExecution,
     requestSignal?: AbortSignal,
   ): Promise<void> {
+    const effectiveDeliveryMode = resolveEffectiveDeliveryMode(core, req);
     try {
-      await core.accessor.get(IWorkAdmissionService).run('rest-prompt', () => executeSubmitAdmitted(req, reply, ingressExecution, requestSignal));
+      await core.accessor.get(IWorkAdmissionService).run('rest-prompt', () => executeSubmitAdmitted(req, reply, effectiveDeliveryMode, ingressExecution, requestSignal));
     } catch (error) {
       if (ingressExecution !== undefined) throw error;
       const bootstrap = core.accessor.get(IBootstrapService);
@@ -845,9 +847,9 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
         try {
           const body = { ...req.body, admission: undefined };
           const live = core.accessor.get(ISessionManager).get(req.params.session_id);
-          const liveAgent = req.body.delivery_mode === 'steer'
+          const liveAgent = effectiveDeliveryMode === 'steer'
             ? live?.accessor.get(IAgentLifecycleService).get(req.body.agent_id ?? MAIN_AGENT_ID) : undefined;
-          const steerTarget = req.body.delivery_mode === 'steer'
+          const steerTarget = effectiveDeliveryMode === 'steer'
             ? { turnId: liveAgent?.accessor.get(IAgentLoopService).status().activeTurnId,
               promptId: liveAgent?.accessor.get(IAgentPromptService).list().active?.id }
             : undefined;
@@ -863,13 +865,14 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
   async function executeSubmitAdmitted(
     req: { id: string; params: { session_id: string }; body: z.infer<typeof promptSubmissionSchema>; query: { receipt?: 'true' } },
     reply: { code?(status: number): { send(payload: unknown): unknown }; send(payload: unknown): unknown },
+    effectiveDeliveryMode: z.infer<typeof promptSubmissionSchema>['delivery_mode'],
     ingressExecution?: PromptIngressExecution,
     requestSignal?: AbortSignal,
   ): Promise<void> {
       const signal = ingressExecution?.signal ?? requestSignal;
       const { session_id } = req.params;
       const live = core.accessor.get(ISessionManager).get(session_id);
-      const liveAgent = req.body.delivery_mode === 'steer'
+      const liveAgent = effectiveDeliveryMode === 'steer'
         ? live?.accessor.get(IAgentLifecycleService).get(req.body.agent_id ?? MAIN_AGENT_ID) : undefined;
       const steerTarget = ingressExecution === undefined
         ? { turnId: liveAgent?.accessor.get(IAgentLoopService).status().activeTurnId,
@@ -943,7 +946,7 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
         }
         if (req.body.admission === 'durable' && ingressExecution === undefined) {
           const body = { ...req.body, admission: undefined };
-          const releasePreempt = preemptLiveDurableSteer(core, live, liveAgent, req.body, steerTarget);
+          const releasePreempt = preemptLiveDurableSteer(core, live, liveAgent, req.body, effectiveDeliveryMode, steerTarget);
           try {
             sendResult(await ingress.submit(session_id, body, promptPayloadFingerprint(body), steerTarget, releasePreempt));
           } catch (error) {
@@ -1018,8 +1021,8 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
         }
         const resolvedContent = preparedMedia === undefined ? submittedContent : preparedMedia.content;
         reservation = reservePrompt(resolved.prompt, req.body.prompt_id, retryPromptId !== undefined || req.query.receipt === 'true', retryFingerprint, {
-          waitForLaunch: req.query.receipt === 'true' || ingressExecution !== undefined || req.body.delivery_mode === 'steer' ? false : undefined,
-          nativeSteer: req.body.delivery_mode === 'steer' && (resolved.profile.data().executorId ?? 'native') === 'native'
+          waitForLaunch: req.query.receipt === 'true' || ingressExecution !== undefined || effectiveDeliveryMode === 'steer' ? false : undefined,
+          nativeSteer: effectiveDeliveryMode === 'steer' && (resolved.profile.data().executorId ?? 'native') === 'native'
             ? { turnId: steerTarget?.turnId, preemptForeground: req.body.preempt_foreground } : undefined,
           contentRanges: preparedMedia?.sourceRanges,
           parentReceiptManaged: resolved.agentId !== MAIN_AGENT_ID,
@@ -1184,7 +1187,8 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
               });
             }
           }
-          if (req.body.delivery_mode !== 'steer') return result;
+          if (replayedSubmission && req.body.delivery_mode === undefined) return result;
+          if (effectiveDeliveryMode !== 'steer') return result;
           const native = nativeSteerState(resolved.prompt, result.prompt_id);
           if (native !== undefined) {
             ingressExecution?.onSteerHandedOff?.();
@@ -1555,10 +1559,11 @@ function preemptLiveDurableSteer(
   live: ISessionScopeHandle | undefined,
   liveAgent: ReturnType<IAgentLifecycleService['get']>,
   body: z.infer<typeof promptSubmissionSchema>,
+  effectiveDeliveryMode: z.infer<typeof promptSubmissionSchema>['delivery_mode'],
   steerTarget: PromptIngressExecution['steerTarget'],
 ): (() => void) | undefined {
   if (body.preempt_foreground === false) return undefined;
-  if (body.delivery_mode !== 'steer' || live === undefined || liveAgent === undefined || steerTarget?.turnId === undefined) return undefined;
+  if (effectiveDeliveryMode !== 'steer' || live === undefined || liveAgent === undefined || steerTarget?.turnId === undefined) return undefined;
   if (live.accessor.get(ISessionContext).ephemeral) return undefined;
   if (core.accessor.get(IWorkAdmissionService).state().operationId !== undefined) return undefined;
   if (body.prompt_id === undefined || body.prompt_id.length > 256) return undefined;
@@ -1586,6 +1591,24 @@ function preemptLiveDurableSteer(
     return undefined;
   }
   return loop.preemptForegroundForInput?.(steerTarget.turnId, 10_000);
+}
+
+function resolveEffectiveDeliveryMode(
+  core: Scope,
+  req: { params: { session_id: string }; body: z.infer<typeof promptSubmissionSchema> },
+): z.infer<typeof promptSubmissionSchema>['delivery_mode'] {
+  if (req.body.delivery_mode !== undefined) return req.body.delivery_mode;
+  if (req.body.append_timing !== undefined) return undefined;
+  if (sessionAccessToken(req)?.channel !== 'terminal') return undefined;
+  const liveAgent = core.accessor.get(ISessionManager).get(req.params.session_id)
+    ?.accessor.get(IAgentLifecycleService).get(req.body.agent_id ?? MAIN_AGENT_ID);
+  if (liveAgent === undefined) return undefined;
+  const queue = liveAgent.accessor.get(IAgentPromptService).list();
+  if (liveAgent.accessor.get(IAgentLoopService).status().activeTurnId === undefined &&
+      queue.active === undefined && queue.launching === undefined) return undefined;
+  if ((req.body.agent_id ?? MAIN_AGENT_ID) === MAIN_AGENT_ID &&
+      liveAgent.accessor.get(IAgentGoalService).getGoal().goal?.status === 'active') return undefined;
+  return 'steer';
 }
 
 function projectPromptList(snapshot: PromptQueueSnapshot) {

@@ -1055,6 +1055,8 @@ describe('server-v2 /api prompts', () => {
         admission: 'restoring', restore_progress: { phase: 'materialize_workspace_profiles', elapsed_ms: expect.any(Number) } } });
       expect((await call('POST', root, { ...body, prompt_id: 'bounded-copy' })).body).toMatchObject({ code: 0, data: {
         admission: 'held', admission_duplicate_of: body.prompt_id } });
+      expect((await call('POST', root, { ...body, prompt_id: 'bounded-queue-copy', delivery_mode: 'queue' })).body).toMatchObject({ code: 0, data: {
+        admission: 'held', admission_duplicate_of: body.prompt_id } });
       expect((await call('POST', root, body)).body).toMatchObject({ code: 0, data: { prompt_id: body.prompt_id } });
       await vi.waitFor(async () => expect((await call('GET', `${root}/${body.prompt_id}?admission=durable`)).body).toMatchObject({ data: {
         admission: 'failed', admission_error: { code: 40901, message: expect.stringContaining('materialize_workspace_profiles') },
