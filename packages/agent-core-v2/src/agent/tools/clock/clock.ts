@@ -15,9 +15,9 @@ export const ClockInputSchema = z.discriminatedUnion('action', [
     action: z.literal('sleep').describe('Wait for a bounded number of seconds while staying interruptible by user steer, queued input, execution pause, cancellation, or background task notifications.'),
     seconds: z
       .number()
-      .int()
-      .min(CLOCK_MIN_SLEEP_SECONDS)
-      .max(CLOCK_MAX_SLEEP_SECONDS)
+      .int('Clock sleep requires an integer number of seconds.')
+      .min(CLOCK_MIN_SLEEP_SECONDS, 'Wait at least 1 second. Use Clock({ action: "now" }) to read the current time.')
+      .max(CLOCK_MAX_SLEEP_SECONDS, 'Clock sleep is capped at 3600 seconds. Use Cron for longer waits or recurring schedules.')
       .describe('Integer wait duration in seconds (1 to 3600). Use action="now" to read the clock, and use Cron for waits longer than one hour.'),
   }).strict(),
 ]);

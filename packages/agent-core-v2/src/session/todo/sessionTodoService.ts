@@ -32,6 +32,7 @@ import { readTodoState, todoKey, ToolsUpdateStore, type TodoState } from './todo
 import { TODO_LIST_TOOL_NAME, type TodoItem } from './todoItem';
 import { hashTodoNotes, mergeTodoNotes, type NotesMeta, type TodoNotes } from './todoNotes';
 import { contextWindowEpochKey } from '#/agent/fullCompaction/windowEpoch';
+import { computeRemainingTokens, isExternalExecutorProfile, normalizePositiveLimit } from '#/agent/fullCompaction/proactiveRenewal';
 import { IAgentFullCompactionService } from '#/agent/fullCompaction/fullCompaction';
 import { IAgentTokenCountingService } from '#/agent/tokenCounting/tokenCounting';
 import { TODO_LIST_REMINDER_VARIANT, TodoListReminderTracker, legacyDirectiveShadow } from './todoListReminder';
@@ -194,14 +195,12 @@ export class SessionTodoService extends Service implements ISessionTodoService {
     const memory = handle.accessor.get(IAgentContextMemoryService);
     const toolPolicy = handle.accessor.get(IAgentToolPolicyService);
     const state = readTodoState(handle.accessor.get(IAgentStateService).get(todoKey));
-    const executorId = handle.accessor.get(IAgentProfileService).data().executorId;
-    const isNative = (executorId ?? 'native') === 'native';
-    const fullCompaction = isNative ? handle.accessor.get(IAgentFullCompactionService) : undefined;
-    const threshold = fullCompaction?.getAutoCompact().tokens;
-    const remainingTokens = typeof fullCompaction?.getContextBudget === 'function'
-      ? fullCompaction.getContextBudget().remaining_tokens
-      : undefined;
+    const profile = handle.accessor.get(IAgentProfileService);
+    const limits = isExternalExecutorProfile(profile.data()) ? undefined : handle.accessor.get(IAgentFullCompactionService).getAutoCompact();
+    const threshold = limits?.tokens;
     const counting = handle.accessor.get(IAgentTokenCountingService);
+    const currentTokens = counting.get().size;
+    const remainingTokens = computeRemainingTokens(currentTokens, normalizePositiveLimit(threshold), normalizePositiveLimit(limits?.effectiveMaxContextTokens));
     const config = handle.accessor.get(IConfigService);
     const settings = config.get<MemoryConfig>(MEMORY_SECTION);
     const clock = handle.accessor.get(IAgentStateService).get(continuityClockKey);
@@ -213,7 +212,7 @@ export class SessionTodoService extends Service implements ISessionTodoService {
     return this.reminderTrackers.get(handle.id)?.evaluate({
       active: toolPolicy.isToolActive(TODO_LIST_TOOL_NAME, 'builtin'),
       history: memory.get(), todos: state.items, notes: state.notes, notesMeta: state.notesMeta,
-      threshold, currentTokens: counting.get().size, remainingTokens,
+      threshold, currentTokens, remainingTokens,
       epoch, remindedEpoch: state.remindedEpoch, clock,
       cadence: config.get<LoopControl>(LOOP_CONTROL_SECTION).continuityCadence,
       humanAuthorized: handle.id === MAIN_AGENT_ID,

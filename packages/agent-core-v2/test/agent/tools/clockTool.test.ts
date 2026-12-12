@@ -3,8 +3,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Emitter } from '#/_base/event';
 import { isAbortError } from '#/_base/utils/abort';
 import { DefaultToolApprovePermissionPolicyService } from '#/agent/permissionPolicy/policies/default-tool-approve';
+import { IAgentPromptService } from '#/agent/prompt/prompt';
+import { runAgentTurn } from '#/session/subagent/runAgentTurn';
 import { PromptQueued } from '#/agent/prompt/promptService';
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
+import { IHostProcessService } from '#/os/interface/hostProcess';
+import { ProcessTask } from '#/agent/tools/os/bash/process-task';
+import { SubagentTask } from '#/agent/tools/agent/subagent-task';
+import { IAgentLoopService } from '#/agent/loop/loop';
 import { IAgentTaskService } from '#/agent/task/task';
 import type { AgentTaskInfo } from '#/agent/task/types';
 import { CLOCK_TOOL_NAME, type ClockNowOutput, type ClockSleepOutput } from '#/agent/tools/clock/clock';
@@ -210,7 +216,7 @@ describe('P0-4 Clock tool (now + interruptible sleep + anti-polling guards)', ()
         currentTime = new Date(currentTime.getTime() + ms);
       },
       activeListenerCount: () => {
-        let total = 0;
+        let total = taskWork.listenerCount + loopWork.listenerCount;
         for (const set of eventListeners.values()) total += set.size;
         return total;
       },
@@ -581,41 +587,14 @@ describe('P0-4 Clock tool (now + interruptible sleep + anti-polling guards)', ()
     expect(observedStep).toBe(0);
   });
 
-  it('wakes on a real background task completion and preserves single delivery without swallowing the notification', async () => {
-    const deliveredNotifications: string[] = [];
+  it.each(['process', 'agent', 'prompt'])('wakes for a %s and delivers exactly one receipt', async (kind) => {
+    const sleeping = Promise.withResolvers<void>();
     let step = 0;
     const ctx = testAgent(
       {
-        generate: async (_provider, _system, _tools, history, callbacks) => {
+        generate: async (_provider, _system, _tools, _history, callbacks) => {
           step += 1;
-          for (const msg of history) {
-            if (msg.role === 'user') {
-              const text = msg.content.map((p) => (p.type === 'text' ? p.text : '')).join('');
-              if (text.includes('background-job-done-marker')) {
-                deliveredNotifications.push(text);
-              }
-            }
-          }
           if (step === 1) {
-            const taskId = ctx.get(IAgentTaskService).allocateTaskId?.('bash') ?? 'bash-12345678';
-            setTimeout(() => {
-              void ctx.get(IAgentTaskService).recordCompletedTask(
-                {
-                  taskId,
-                  kind: 'process',
-                  command: 'build.sh',
-                  pid: 9999,
-                  exitCode: 0,
-                  lifetime: 'finite',
-                  description: 'External build script',
-                  status: 'completed',
-                  startedAt: Date.now() - 50,
-                  endedAt: Date.now(),
-                  detached: true,
-                },
-                'background-job-done-marker',
-              );
-            }, 40);
             const call = toolCall('call-clock-real', CLOCK_TOOL_NAME, { action: 'sleep', seconds: 30 });
             await callbacks?.onMessagePart?.(call);
             return {
@@ -644,14 +623,40 @@ describe('P0-4 Clock tool (now + interruptible sleep + anti-polling guards)', ()
     await ctx.ready;
 
     const tasks = ctx.get(IAgentTaskService);
-
-    await ctx.rpc.prompt({ input: [{ type: 'text', text: 'Wait briefly for completion.' }] });
-    await ctx.untilTurnEnd();
-
-    const deadline = Date.now() + 2000;
-    while (deliveredNotifications.length === 0 && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 25));
+    const original = tasks.hasPendingWakeNotification!.bind(tasks);
+    vi.spyOn(tasks, 'hasPendingWakeNotification').mockImplementation(() => {
+      if (step === 1 && ctx.get(IAgentContextMemoryService).get().at(-1)?.toolCalls.some(call => call.name === 'Clock')) sleeping.resolve();
+      return original();
+    });
+    const input = ctx.rpc.prompt({ input: [{ type: 'text', text: 'Wait briefly for completion.' }] });
+    await sleeping.promise;
+    expect(tasks.list(false)).toHaveLength(0);
+    const marker = 'background-job-done-marker';
+    let taskId: string | undefined;
+    let promptCompletion: Promise<unknown> | undefined;
+    if (kind === 'prompt') {
+      const prompt = await ctx.get(IAgentPromptService).enqueue({ waitForLaunch: false,
+        message: { role: 'user', content: [{ type: 'text', text: marker }], toolCalls: [], origin: { kind: 'user' } } });
+      promptCompletion = prompt.completion;
+    } else if (kind === 'process') {
+      const proc = await ctx.get(IHostProcessService).spawn(process.execPath, ['-e', `console.log('${marker}')`]);
+      taskId = tasks.registerTask(new ProcessTask(proc, 'node', 'External build'), { detached: true });
+    } else {
+      const child = testAgent();
+      activeContexts.push(child);
+      await child.ready;
+      child.mockNextResponse({ type: 'text', text: marker });
+      const controller = new AbortController();
+      const run = await runAgentTurn({ id: 'agent-child', accessor: { get: child.get.bind(child) } },
+        { kind: 'prompt', prompt: 'Report the result.' }, { signal: controller.signal });
+      const completion = run.completion.then(result => ({ result: result.summary }));
+      taskId = tasks.registerTask(new SubagentTask({ agentId: 'agent-child', profileName: 'coder', completion },
+        'Background worker', controller), { detached: true });
     }
+    await input;
+    if (promptCompletion) await promptCompletion;
+    else await ctx.untilTurnEnd();
+    await ctx.get(IAgentLoopService).settled();
 
     const clockToolResult = ctx
       .get(IAgentContextMemoryService)
@@ -661,11 +666,12 @@ describe('P0-4 Clock tool (now + interruptible sleep + anti-polling guards)', ()
     const clockResultText = clockToolResult!.content.map((p) => (p.type === 'text' ? p.text : '')).join('');
     expect(JSON.parse(clockResultText)).toMatchObject({
       status: 'interrupted',
-      reason: 'task_notification',
+      reason: kind === 'prompt' ? 'user_input' : 'task_notification',
       requested_ms: 30_000,
     });
-    expect(tasks.list(false).some((t) => t.description === 'External build script' && t.status === 'completed')).toBe(true);
-    expect(deliveredNotifications.length).toBeGreaterThanOrEqual(1);
-    expect(new Set(deliveredNotifications).size).toBe(1);
+    expect(tasks.list(false)).toMatchObject(kind === 'prompt' ? [] : [{ taskId, kind, status: 'completed' }]);
+    const receipts = ctx.get(IAgentContextMemoryService).get().filter(m => m.role === 'user' &&
+      m.content.some(p => p.type === 'text' && p.text.includes(marker)));
+    expect(receipts).toHaveLength(1);
   });
 });

@@ -15,7 +15,9 @@ export const PROACTIVE_RENEWAL_REJECTED_VARIANT = 'proactive_window_renewal_reje
 
 export interface PendingProactiveRenewal {
   readonly turnId: number;
-  readonly step?: number;
+  readonly step: number;
+  readonly historyLength: number;
+  cancelled?: boolean;
   readonly toolCallId: string;
   readonly epoch: number;
   readonly reviewedMessageId: string;

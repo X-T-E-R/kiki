@@ -1,4 +1,5 @@
 import { ref, type LiveRef } from '#/_base/di/instantiation';
+import { DisposableStore, toDisposable } from '#/_base/di/lifecycle';
 import { abortReason } from '#/_base/utils/abort';
 import { IAgentGoalService } from '#/agent/goal/goal';
 import { IAgentLoopService } from '#/agent/loop/loop';
@@ -23,8 +24,6 @@ import { toInputJsonSchema } from '#/tool/input-schema';
 import type { ExecutableToolContext, ToolExecution, ToolResult } from '#/tool/toolContract';
 
 import {
-  CLOCK_MAX_SLEEP_SECONDS,
-  CLOCK_MIN_SLEEP_SECONDS,
   CLOCK_TOOL_NAME,
   ClockInputSchema,
   IClockTool,
@@ -58,15 +57,9 @@ export class ClockTool implements IClockTool {
   ) {}
 
   resolveExecution(input: ClockInput): ToolExecution {
-    if (typeof input === 'object' && input !== null && 'action' in input && input.action === 'sleep') {
-      const invalidSleep = validateSleepSeconds('seconds' in input ? input.seconds : undefined);
-      if (invalidSleep !== undefined) {
-        return { isError: true, output: invalidSleep };
-      }
-    }
     const parsed = ClockInputSchema.safeParse(input);
     if (!parsed.success) {
-      return { isError: true, output: parsed.error.message };
+      return { isError: true, output: parsed.error.issues.map(issue => issue.message).join(' ') };
     }
     if (parsed.data.action === 'now') {
       return {
@@ -103,10 +96,8 @@ export class ClockTool implements IClockTool {
   }
 
   private async executeSleep(seconds: number, ctx: ExecutableToolContext): Promise<ToolResult> {
-    if (
-      ctx.stepToolCalls !== undefined &&
-      (ctx.stepToolCalls.length !== 1 || ctx.stepToolCalls[0]?.id !== ctx.toolCallId)
-    ) {
+    if (ctx.signal.aborted) throw abortReason(ctx.signal);
+    if (ctx.stepToolCalls?.length !== 1 || ctx.stepToolCalls[0]?.id !== ctx.toolCallId) {
       return {
         isError: true,
         output: 'Clock sleep must be the only tool call in its step. Do not combine Clock sleep with AgentRun, Bash, or other tool calls in the same response.',
@@ -159,102 +150,41 @@ export class ClockTool implements IClockTool {
       };
     };
 
-    return new Promise<ToolResult>((resolve, reject) => {
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const cleanups: Array<() => void> = [];
-
-      const cleanup = (): void => {
-        if (timer !== undefined) {
-          clearTimeout(timer);
-          timer = undefined;
-        }
-        for (const dispose of cleanups.splice(0)) {
-          dispose();
-        }
-      };
-
-      const finishAbort = (): void => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(abortReason(ctx.signal));
-      };
-
-      const finishInterrupted = (reason: ClockSleepInterruptReason): void => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve(buildOutput('interrupted', reason));
-      };
-
-      const finishCompleted = (): void => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve(buildOutput('completed', 'elapsed'));
-      };
-
-      const checkWake = (): boolean => {
-        const wake = this.detectSleepWake(ctx);
-        if (wake === undefined) return false;
-        if (wake.kind === 'abort') {
-          finishAbort();
-        } else {
-          finishInterrupted(wake.reason);
-        }
-        return true;
-      };
-
-      const onWakeEvent = (): void => {
-        checkWake();
-      };
-
-      const addAbortListener = (signal: AbortSignal | undefined): void => {
-        if (signal === undefined) return;
-        signal.addEventListener('abort', onWakeEvent, { once: true });
-        cleanups.push(() => signal.removeEventListener('abort', onWakeEvent));
-      };
-
-      addAbortListener(ctx.signal);
-      addAbortListener(ctx.executionPauseSignal);
-      addAbortListener(ctx.steerSignal);
-
-      const tasks = this.tasks?.current;
-      if (tasks?.onDidChangeWork !== undefined) {
-        const sub = tasks.onDidChangeWork(onWakeEvent);
-        cleanups.push(() => sub.dispose());
+    const listeners = new DisposableStore();
+    const wake = Promise.withResolvers<SleepWake | undefined>();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onWake = (): void => {
+      const reason = this.detectSleepWake(ctx);
+      if (reason) wake.resolve(reason);
+    };
+    try {
+      for (const signal of [ctx.signal, ctx.executionPauseSignal, ctx.steerSignal]) {
+        if (!signal) continue;
+        signal.addEventListener('abort', onWake, { once: true });
+        listeners.add(toDisposable(() => signal.removeEventListener('abort', onWake)));
       }
-      const loop = this.loop?.current;
-      if (loop?.onDidChangeWork !== undefined) {
-        const sub = loop.onDidChangeWork(onWakeEvent);
-        cleanups.push(() => sub.dispose());
-      }
+      this.tasks?.current?.onDidChangeWork?.(onWake, undefined, listeners);
+      this.loop?.current?.onDidChangeWork?.(onWake, undefined, listeners);
       const bus = this.eventBus?.current;
-      if (bus !== undefined) {
-        const subs = [
-          bus.subscribe(PromptQueued, onWakeEvent),
-          bus.subscribe(PromptTimingChanged, onWakeEvent),
-          bus.subscribe(PromptSteerAccepted, onWakeEvent),
-          bus.subscribe(PromptReplaced, onWakeEvent),
-          bus.subscribe(PromptMoved, onWakeEvent),
-          bus.subscribe(PromptDeliveryReasonChanged, onWakeEvent),
-        ];
-        for (const sub of subs) {
-          cleanups.push(() => {
-            void sub.dispose();
-          });
-        }
+      if (bus) {
+        listeners.add(bus.subscribe(PromptQueued, onWake));
+        listeners.add(bus.subscribe(PromptTimingChanged, onWake));
+        listeners.add(bus.subscribe(PromptSteerAccepted, onWake));
+        listeners.add(bus.subscribe(PromptReplaced, onWake));
+        listeners.add(bus.subscribe(PromptMoved, onWake));
+        listeners.add(bus.subscribe(PromptDeliveryReasonChanged, onWake));
       }
-
-      if (checkWake()) return;
-
-      timer = setTimeout(() => {
-        timer = undefined;
-        if (checkWake()) return;
-        finishCompleted();
-      }, requestedMs);
-    });
+      const pending = this.detectSleepWake(ctx);
+      if (pending) wake.resolve(pending);
+      else timer = setTimeout(() => wake.resolve(undefined), requestedMs);
+      const first = await wake.promise;
+      const reason = this.detectSleepWake(ctx) ?? first;
+      if (reason?.kind === 'abort') throw abortReason(ctx.signal);
+      return reason ? buildOutput('interrupted', reason.reason) : buildOutput('completed', 'elapsed');
+    } finally {
+      clearTimeout(timer);
+      await listeners.dispose();
+    }
   }
 
   private detectSleepWake(ctx: ExecutableToolContext): SleepWake | undefined {
@@ -280,44 +210,11 @@ export class ClockTool implements IClockTool {
   }
 }
 
-function validateSleepSeconds(value: unknown): string | undefined {
-  if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value)) {
-    return `Clock sleep requires an integer seconds value between ${String(CLOCK_MIN_SLEEP_SECONDS)} and ${String(CLOCK_MAX_SLEEP_SECONDS)}.`;
-  }
-  if (value === 0) {
-    return 'Clock sleep does not accept seconds: 0. Use Clock({ action: "now" }) to read the current time.';
-  }
-  if (value < CLOCK_MIN_SLEEP_SECONDS) {
-    return `Clock sleep requires seconds >= ${String(CLOCK_MIN_SLEEP_SECONDS)}.`;
-  }
-  if (value > CLOCK_MAX_SLEEP_SECONDS) {
-    return `Clock sleep is capped at ${String(CLOCK_MAX_SLEEP_SECONDS)} seconds (1 hour). Use Cron for longer waits or recurring schedules.`;
-  }
-  return undefined;
-}
-
 function formatLocalTime(date: Date, timezone: string): string {
-  try {
-    const parts = new Intl.DateTimeFormat('en-CA', {
-      timeZone: timezone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false,
-      timeZoneName: 'shortOffset',
-    }).formatToParts(date);
-    const get = (type: Intl.DateTimeFormatPartTypes): string =>
-      parts.find((part) => part.type === type)?.value ?? '';
-    const hour = get('hour') === '24' ? '00' : get('hour');
-    const offset = get('timeZoneName');
-    const formatted = `${get('year')}-${get('month')}-${get('day')} ${hour}:${get('minute')}:${get('second')}`;
-    return offset ? `${formatted} ${offset}` : formatted;
-  } catch {
-    return date.toISOString();
-  }
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZoneName: 'shortOffset',
+  }).format(date);
 }
 
 registerAgentToolService(IClockTool, ClockTool, {

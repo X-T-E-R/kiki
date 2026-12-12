@@ -59,6 +59,16 @@ function afterStepCtx(overrides: {
   };
 }
 
+function appendRenewalResult(ctx: TestAgentContext, toolCallId: string, step: number, isError = false): void {
+  const source = { turnId: 1, step, stepId: `renew-${toolCallId}` };
+  ctx.get(IAgentContextMemoryService).append({
+    role: 'assistant', content: [], toolCalls: [toolCall(toolCallId, NEW_CONTEXT_WINDOW_TOOL_NAME, {})], source,
+  }, {
+    role: 'tool', toolCalls: [], toolCallId, isError, source,
+    content: [{ type: 'text', text: isError ? 'denied' : '{"status":"requested"}' }],
+  });
+}
+
 function largeText(seed: string, repeats: number): string {
   return Array.from({ length: repeats }, (_, index) => `${seed}-${String(index)}`).join(' ');
 }
@@ -308,6 +318,16 @@ describe('P0-3 context budget query and strict proactive window renewal', () => 
     const autoCompact = compaction.getAutoCompact().tokens;
     makeFakeContext(ctx, 2, 10);
 
+    const request = { turnId: 1, step: 1, toolCallId: 'ncw' };
+    setMeasuredTokens(ctx, Math.floor(autoCompact * 0.1));
+    expect(compaction.requestProactiveWindowRenewal(request)).toMatchObject({ code: 'below_threshold' });
+    setMeasuredTokens(ctx, Math.ceil(autoCompact * 0.7));
+    expect(compaction.requestProactiveWindowRenewal(request)).toMatchObject({ code: 'notes_incomplete' });
+    reviewCurrentNotes(ctx, { next: 'Finish' }, false);
+    expect(compaction.requestProactiveWindowRenewal(request)).toMatchObject({ code: 'notes_incomplete' });
+    reviewCurrentNotes(ctx, DEFAULT_REVIEW_NOTES, false);
+    expect(compaction.getContextBudget().renewal).toBe('review_required');
+
     const below70 = Math.ceil(autoCompact * 0.7) - 1;
     setMeasuredTokens(ctx, below70);
     reviewCurrentNotes(ctx);
@@ -415,7 +435,7 @@ describe('P0-3 context budget query and strict proactive window renewal', () => 
     pauseSpy.mockRestore();
 
     const prompts = ctx.get(IAgentPromptService);
-    const msSpy = vi.spyOn(prompts, 'listModelSwitches').mockReturnValue([{ operationId: 'ms-1' } as never]);
+    const msSpy = vi.spyOn(prompts, 'listModelSwitches').mockReturnValue([{ receipt: { state: 'pending' } } as never]);
     expect(compaction.requestProactiveWindowRenewal({ turnId: 1, step: 1, toolCallId: 'call-ms' })).toMatchObject({
       status: 'rejected',
       code: 'model_switch_pending',
@@ -451,6 +471,23 @@ describe('P0-3 context budget query and strict proactive window renewal', () => 
       stepToolCalls: [toolCall('call-ncw-2', NEW_CONTEXT_WINDOW_TOOL_NAME, {})],
     });
     expect(duplicate).toMatchObject({ status: 'rejected', code: 'renewal_already_requested' });
+  });
+
+  it.each(['missing', 'failed', 'wrong_step', 'cancelled', 'different_call'])('keeps the window for a %s tool settlement', async (scenario) => {
+    const ctx = await createNativeMain();
+    const compaction = ctx.get(IAgentFullCompactionService);
+    makeFakeContext(ctx, 6, 300);
+    reviewCurrentNotes(ctx);
+    setMeasuredTokens(ctx, Math.ceil(compaction.getAutoCompact().tokens * 0.78));
+    const call = toolCall('renew', NEW_CONTEXT_WINDOW_TOOL_NAME, {});
+    expect(compaction.requestProactiveWindowRenewal({ turnId: 1, step: 2, toolCallId: call.id, stepToolCalls: [call] }).status).toBe('requested');
+    if (scenario !== 'missing') appendRenewalResult(ctx, scenario === 'different_call' ? 'other' : call.id, 2, scenario === 'failed');
+    if (scenario === 'cancelled') compaction.cancel();
+    await ctx.get(IAgentLoopService).hooks.onDidFinishStep.run(afterStepCtx({
+      turnId: 1, step: scenario === 'wrong_step' ? 3 : 2, toolCalls: [call],
+    }));
+    expect(ctx.get(IAgentStateService).get(contextWindowEpochKey)).toBe(0);
+    expect(ctx.get(IAgentContextMemoryService).get().at(-1)?.origin).toMatchObject({ kind: 'injection', variant: PROACTIVE_RENEWAL_REJECTED_VARIANT });
   });
 
   it('commits strict summary-free relay renewal at step boundary with zero summary LLM calls and preserves notes and constraints', async () => {
@@ -502,6 +539,9 @@ describe('P0-3 context budget query and strict proactive window renewal', () => 
             rawFinishReason: 'tool_calls',
           };
         }
+        expect(ctx.get(IAgentStateService).get(contextWindowEpochKey)).toBe(1);
+        expect(JSON.stringify(history)).toContain('Preserve constraint alpha');
+        expect(JSON.stringify(history)).toContain('Review notes then renew context window cleanly.');
         const text = { type: 'text' as const, text: 'Done in new window.' };
         await callbacks?.onMessagePart?.(text);
         return {
@@ -572,6 +612,7 @@ describe('P0-3 context budget query and strict proactive window renewal', () => 
     });
     expect(req1.status).toBe('requested');
 
+    appendRenewalResult(ctx, 'ncw-err', 3);
     const beforeLen = memory.get().length;
     await loop.hooks.onDidFinishStep.run(afterStepCtx({
       turnId: 1,
@@ -582,6 +623,7 @@ describe('P0-3 context budget query and strict proactive window renewal', () => 
     expect(summaryCalls).toBe(0);
     expect(ctx.get(IAgentStateService).get(contextWindowEpochKey)).toBe(0);
     const afterMessages = memory.get().slice(beforeLen);
+    expect(JSON.stringify(afterMessages)).toContain('tool_error');
     expect(afterMessages.some((m) => m.origin?.kind === 'injection' && m.origin.variant === PROACTIVE_RENEWAL_REJECTED_VARIANT)).toBe(true);
 
     reviewCurrentNotes(ctx);
@@ -601,6 +643,7 @@ describe('P0-3 context budget query and strict proactive window renewal', () => 
       stepToolCalls: [toolCall('ncw-media', NEW_CONTEXT_WINDOW_TOOL_NAME, {})],
     }).status).toBe('requested');
 
+    appendRenewalResult(ctx, 'ncw-media', 5);
     await loop.hooks.onDidFinishStep.run(afterStepCtx({
       turnId: 1,
       step: 5,
@@ -608,6 +651,8 @@ describe('P0-3 context budget query and strict proactive window renewal', () => 
     }));
     expect(summaryCalls).toBe(0);
     expect(ctx.get(IAgentStateService).get(contextWindowEpochKey)).toBe(0);
+
+    expect(JSON.stringify(memory.get().at(-1))).toContain('non_text_result');
 
     const ctxSmallRelease = await createNativeMain({
       maxContextTokens: 8_000,
@@ -630,6 +675,7 @@ describe('P0-3 context budget query and strict proactive window renewal', () => 
       stepToolCalls: [toolCall('ncw-no-release', NEW_CONTEXT_WINDOW_TOOL_NAME, {})],
     }).status).toBe('requested');
 
+    appendRenewalResult(ctxSmallRelease, 'ncw-no-release', 1);
     await ctxSmallRelease.get(IAgentLoopService).hooks.onDidFinishStep.run(afterStepCtx({
       turnId: 1,
       step: 1,
@@ -637,6 +683,7 @@ describe('P0-3 context budget query and strict proactive window renewal', () => 
     }));
     expect(ctxSmallRelease.get(IAgentStateService).get(contextWindowEpochKey)).toBe(0);
     const smallReminder = ctxSmallRelease.get(IAgentContextMemoryService).get().at(-1);
+    expect(JSON.stringify(smallReminder)).toContain('projected_too_large');
     expect(smallReminder?.origin?.kind).toBe('injection');
     expect(smallReminder?.origin?.kind === 'injection' && smallReminder.origin.variant).toBe(PROACTIVE_RENEWAL_REJECTED_VARIANT);
 
@@ -671,6 +718,7 @@ describe('P0-3 context budget query and strict proactive window renewal', () => 
       stepToolCalls: [toolCall('ncw-race', NEW_CONTEXT_WINDOW_TOOL_NAME, {})],
     }).status).toBe('requested');
 
+    appendRenewalResult(ctxRace, 'ncw-race', 1);
     const afterStepPromise = ctxRace.get(IAgentLoopService).hooks.onDidFinishStep.run(afterStepCtx({
       turnId: 1,
       step: 1,
@@ -692,6 +740,24 @@ describe('P0-3 context budget query and strict proactive window renewal', () => 
     const raceMessages = ctxRace.get(IAgentContextMemoryService).get();
     expect(raceMessages.some((m) => m.id === 'late-human')).toBe(true);
     expect(raceMessages.some((m) => m.origin?.kind === 'injection' && m.origin.variant === PROACTIVE_RENEWAL_REJECTED_VARIANT)).toBe(true);
+  });
+
+  it('requires at least 10% release after retaining the real user messages and relay overhead', async () => {
+    const ctx = await createNativeMain();
+    const compaction = ctx.get(IAgentFullCompactionService);
+    const threshold = compaction.getAutoCompact().tokens;
+    makeFakeContext(ctx, 3, 100);
+    reviewCurrentNotes(ctx);
+    setMeasuredTokens(ctx, Math.ceil(threshold * 0.7));
+    const call = toolCall('tight', NEW_CONTEXT_WINDOW_TOOL_NAME, {});
+    expect(compaction.requestProactiveWindowRenewal({ turnId: 1, step: 2, toolCallId: call.id, stepToolCalls: [call] }).status).toBe('requested');
+    appendRenewalResult(ctx, call.id, 2);
+    const counting = ctx.get(IAgentTokenCountingService);
+    const realSize = counting.requestSize.bind(counting);
+    vi.spyOn(counting, 'requestSize').mockImplementation(input => realSize(input) + Math.ceil(threshold * 0.65));
+    await ctx.get(IAgentLoopService).hooks.onDidFinishStep.run(afterStepCtx({ turnId: 1, step: 2, toolCalls: [call] }));
+    expect(ctx.get(IAgentStateService).get(contextWindowEpochKey)).toBe(0);
+    expect(JSON.stringify(ctx.get(IAgentContextMemoryService).get().at(-1))).toContain('insufficient_net_release');
   });
 
   it('recovers a persistence-blocked proactive renewal without running a second renewal', async () => {
@@ -721,6 +787,7 @@ describe('P0-3 context budget query and strict proactive window renewal', () => 
       stepToolCalls: [toolCall('ncw-persist', NEW_CONTEXT_WINDOW_TOOL_NAME, {})],
     }).status).toBe('requested');
 
+    appendRenewalResult(ctx, 'ncw-persist', 1);
     await expect(
       ctx.get(IAgentLoopService).hooks.onDidFinishStep.run(afterStepCtx({
         turnId: 1,
@@ -730,6 +797,7 @@ describe('P0-3 context budget query and strict proactive window renewal', () => 
     ).rejects.toThrow(/Compaction was not durable/);
 
     expect(compaction.isCompacting()).toBe(true);
+    await expect(ctx.get(IAgentLoopService).hooks.onWillBeginStep.run(afterStepCtx({ turnId: 1, step: 2 }))).rejects.toThrow(/Compaction was not durable/);
     expect(compaction.begin({ source: 'auto' })).toBe(true);
     await compaction.compacting?.promise;
     expect(compaction.isCompacting()).toBe(false);
