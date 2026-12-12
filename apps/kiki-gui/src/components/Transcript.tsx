@@ -6135,7 +6135,7 @@ const TranscriptBody = memo(function TranscriptBody({
             data-transcript-virtual-window
             className="absolute top-0 left-0 flex w-full flex-col"
             style={{
-              transform: `translate3d(0, ${virtualWindowStart}px, 0)`,
+              top: `${virtualWindowStart}px`,
               rowGap: `${TRANSCRIPT_ROW_GAP}px`,
             }}
           >
