@@ -2187,7 +2187,7 @@ export async function fetchRemoteModels(probe: RemoteModelsProbe): Promise<Provi
           : status === '404'
             ? 'Model probe endpoint was not found (HTTP 404).'
             : `Model probe request failed (HTTP ${status}).`,
-        { cause: error },
+        { cause: new Error(`HTTP ${status}`) },
       );
     }
     const timedOut = controller.signal.aborted || (error instanceof Error && error.name === 'AbortError');
@@ -2196,7 +2196,7 @@ export async function fetchRemoteModels(probe: RemoteModelsProbe): Promise<Provi
     throw new Error(timedOut
       ? 'Model probe timed out after 15000ms.'
       : 'Could not reach the model endpoint. Check the network or browser CORS settings.',
-    { cause: error });
+    { cause: safeCause });
   } finally {
     clearTimeout(timeout);
   }
