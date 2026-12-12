@@ -124,7 +124,7 @@ export function advanceContinuityClock(state: ContinuityClock, event: TurnPrompt
         materialSubstantial: state.materialSubstantial || material, materialSuccessfulWork: state.materialSuccessfulWork || material,
         materialStepTokens: (state.materialStepTokens ?? 0) + (material ? Math.ceil(text.length / 4) : 0) };
     }
-    if (loop.type === 'tool.call' && ['TaskWait', 'TaskOutput', 'TaskList', 'AgentList', 'TodoList'].includes(loop.name)) {
+    if (loop.type === 'tool.call' && ['TaskWait', 'TaskOutput', 'TaskList', 'AgentList', 'Clock', 'TodoList'].includes(loop.name)) {
       return { ...state, substantial: state.successfulWork === true, stepTokens: state.successfulWork ? state.stepTokens : 0,
         materialSubstantial: state.materialSuccessfulWork === true, materialStepTokens: state.materialSuccessfulWork ? state.materialStepTokens : 0,
         pollingCalls: [...state.pollingCalls, loop.toolCallId] };

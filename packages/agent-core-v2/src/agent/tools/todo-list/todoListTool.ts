@@ -1,6 +1,9 @@
+import { ref, type LiveRef } from '#/_base/di/instantiation';
 import type { ToolExecution } from '#/tool/toolContract';
 import { registerAgentToolService } from '#/agent/toolRegistry/toolContribution';
 import { toInputJsonSchema } from '#/tool/input-schema';
+import { IAgentFullCompactionService, type ContextBudgetSnapshot } from '#/agent/fullCompaction/fullCompaction';
+import { buildUnavailableContextBudget } from '#/agent/fullCompaction/proactiveRenewal';
 import { ISessionTodoService } from '#/session/todo/sessionTodo';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { TODO_LIST_TOOL_NAME, renderTodoList } from '#/session/todo/todoItem';
@@ -18,20 +21,44 @@ export class TodoListTool implements ITodoListTool {
   constructor(
     @ISessionTodoService private readonly todo: ISessionTodoService,
     @IAgentScopeContext private readonly scope: IAgentScopeContext,
+    @ref(IAgentFullCompactionService) private readonly fullCompaction?: LiveRef<IAgentFullCompactionService>,
   ) {}
 
+  private readContextBudget(): ContextBudgetSnapshot | undefined {
+    const service = this.fullCompaction?.current;
+    return typeof service?.getContextBudget === 'function' ? service.getContextBudget() : undefined;
+  }
+
   resolveExecution(args: TodoListInput): ToolExecution {
-    const description = args.todos === undefined
-      ? args.notes === undefined && !args.review_handoff ? 'Reading todo list' : 'Updating working notes'
-      : args.todos.length === 0 ? 'Clearing todo list' : 'Updating todo list';
+    const contextOnly = args.context === true && args.todos === undefined && args.notes === undefined && !args.review_handoff;
+    const description = contextOnly
+      ? 'Checking context budget'
+      : args.todos === undefined
+        ? args.notes === undefined && !args.review_handoff ? 'Reading todo list' : 'Updating working notes'
+        : args.todos.length === 0 ? 'Clearing todo list' : 'Updating todo list';
     return {
       description,
       approvalRule: this.name,
       execute: async (ctx) => {
+        if (contextOnly) {
+          return {
+            isError: false,
+            allowsTurnEndWithSendMessage: true,
+            output: JSON.stringify({
+              context: this.readContextBudget() ?? buildUnavailableContextBudget(),
+            }),
+          };
+        }
         const before = this.todo.getNotes(this.scope.agentId);
         if (args.todos === undefined && args.notes === undefined && !args.review_handoff) {
           const notes = renderTodoNotes(before.notes);
-          return { isError: false, allowsTurnEndWithSendMessage: true, output: `${renderTodoList(this.todo.getTodos(this.scope.agentId))}\nNotes revision: ${before.meta?.rev ?? 0}${notes ? `\n\n## Working notes\n${notes}` : ''}` };
+          const contextBudget = this.readContextBudget();
+          const contextLine = contextBudget === undefined ? '' : `\nContext: ${JSON.stringify(contextBudget)}`;
+          return {
+            isError: false,
+            allowsTurnEndWithSendMessage: true,
+            output: `${renderTodoList(this.todo.getTodos(this.scope.agentId))}\nNotes revision: ${before.meta?.rev ?? 0}${contextLine}${notes ? `\n\n## Working notes\n${notes}` : ''}`,
+          };
         }
         const changed: string[] = [];
         const cleared: string[] = [];
@@ -62,6 +89,7 @@ export class TodoListTool implements ITodoListTool {
         }
         const stored = this.todo.getNotes(this.scope.agentId);
         const todos = args.todos === undefined ? undefined : this.todo.getTodos(this.scope.agentId);
+        const contextBudget = this.readContextBudget() ?? (args.context === true ? buildUnavailableContextBudget() : undefined);
         return { isError: false, allowsTurnEndWithSendMessage: true, output: JSON.stringify({
           changed, cleared, unchanged: changed.length === 0 && cleared.length === 0 && !args.review_handoff,
           notes_revision: stored.meta?.rev ?? 0,
@@ -70,6 +98,7 @@ export class TodoListTool implements ITodoListTool {
           todos: todos === undefined ? undefined : { count: todos.length, pending: todos.filter((item) => item.status === 'pending').length,
             in_progress: todos.filter((item) => item.status === 'in_progress').length, done: todos.filter((item) => item.status === 'done').length },
           handoff_reviewed: args.review_handoff ? true : undefined,
+          context: contextBudget,
         }) };
       },
     };

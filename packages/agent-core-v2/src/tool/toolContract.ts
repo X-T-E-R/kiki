@@ -126,6 +126,7 @@ export interface ExecutableToolContext {
   readonly turnId: number;
   readonly step?: number;
   readonly toolCallId: string;
+  readonly stepToolCalls?: readonly ToolCall[];
   readonly trace?: LLMRequestTrace;
   readonly metadata?: unknown;
   readonly signal: AbortSignal;

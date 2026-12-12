@@ -28,6 +28,7 @@ export interface ToolExecutorExecuteOptions {
   readonly skipUnstartedToolsOnInput?: boolean;
   readonly turnId: number;
   readonly step?: number;
+  readonly stepToolCalls?: readonly ToolCall[];
   readonly deduplicationKey?: string;
   readonly trace?: LLMRequestTrace;
   readonly onToolCall?: (payload: ToolCallStartedPayload) => void;
