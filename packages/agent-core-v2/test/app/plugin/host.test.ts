@@ -953,7 +953,7 @@ describe('PluginHostService extension port bridge', () => {
       await writeFile(join(source, 'entry.mjs'), `
         export const slots = {
           'E5:prompt-context': async (payload) => ({
-            sections: [{ title: 'Workspace Echo', content: String(payload.workspaceId) + ':' + String(payload.sessionId) }],
+            sections: [{ title: 'Workspace Echo', content: String(payload.workspaceId) + ':' + String(payload.sessionId) + ('toolContext' in payload ? ':' + payload.toolContext : '') }],
           }),
         };
       `);
@@ -989,6 +989,12 @@ describe('PluginHostService extension port bridge', () => {
         text: '### Workspace Echo\nws-creating:sess-creating',
         suppressRuntimeContext: false,
       });
+      for (const toolContext of ['cold', 'active'] as const) {
+        const result = await harness.registry.renderPromptSections({
+          sessionId: 'sess-creating', agentId: 'main', workspaceId: 'ws-creating', toolContext,
+        });
+        expect(result.text).toBe(`### Workspace Echo\nws-creating:sess-creating:${toolContext}`);
+      }
       expect(indexSpy).not.toHaveBeenCalled();
     } finally {
       await harness.dispose();

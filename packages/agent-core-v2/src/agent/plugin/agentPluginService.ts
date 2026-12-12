@@ -8,6 +8,10 @@ import {
   IAgentContextInjectorService,
   type ContextInjectionContext,
 } from '#/agent/contextInjector/contextInjector';
+import { capabilitySourceMessage } from '#/agent/contextInjector/capabilityDelta';
+import { ContextSpliced, BranchBase } from '#/agent/contextMemory/contextEvents';
+import type { ContextMessage } from '#/agent/contextMemory/types';
+import { IEventBus } from '#/app/event/eventBus';
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentStateService } from '#/agent/state/agentState';
@@ -67,6 +71,7 @@ export class AgentPluginService extends Service implements IAgentPluginService {
   private readonly pendingPluginChanges = new Map<string, PluginMutation['kind'][]>();
 
   private pendingMutationCatalogChanges = 0;
+  private knownLineage?: boolean;
 
   constructor(
     @IAgentScopeContext private readonly scopeContext: IAgentScopeContext,
@@ -79,12 +84,19 @@ export class AgentPluginService extends Service implements IAgentPluginService {
     @IAgentStateService private readonly states: IAgentStateService,
     @IEventDispatcher private readonly dispatcher: IEventDispatcher,
     @IAgentToolSelectService private readonly toolSelect: IAgentToolSelectService,
+    @IEventBus events: IEventBus,
     @IPluginUsageService usage?: IPluginUsageService,
   ) {
     super();
     this.states.contributeState(pluginSessionStartSnapshotKey);
     if (scopeContext.agentId !== MAIN_AGENT_ID) return;
     this.states.contributeState(pluginSessionStartRefreshPendingKey);
+    this._register(events.subscribe(BranchBase, () => { this.knownLineage = false; }));
+    this._register(events.subscribe(ContextSpliced, (splice) => {
+      if (this.knownLineage !== false && splice.messages.some((message) =>
+        hasForeignHistory(message) || (splice.deleteCount === 0 && message.origin?.kind === 'compaction_summary')
+      )) this.knownLineage = false;
+    }));
     if (usage !== undefined) this._register(usage.onDidChange((event) => {
       if (event.workspaceId !== this.sessionContext.workspaceId ||
         (event.sessionId !== undefined && event.sessionId !== this.sessionContext.sessionId)) return;
@@ -196,21 +208,19 @@ export class AgentPluginService extends Service implements IAgentPluginService {
   private async reconcileSessionStartReminderNow(
     injection: ContextInjectionContext,
   ): Promise<string | undefined> {
+    this.knownLineage ??= !this.scopeContext.isBranch && !this.context.get().some((message) =>
+      message.origin?.kind === 'compaction_summary' || hasForeignHistory(message));
     const forceRefresh = this.refreshPending;
     this.refreshPending = false;
     const desired = await this.resolveDesiredSessionStart(injection, forceRefresh);
     const latest = injection.lastInjection;
     if (desired === undefined) {
-      if (
-        latest === undefined &&
-        (!forceRefresh || !shouldNeutralizePluginSessionStart(this.context.get()))
-      ) {
-        return undefined;
+      if (latest !== undefined) {
+        return systemReminderContent(latest) === NO_ACTIVE_SESSION_STARTS ? undefined : NO_ACTIVE_SESSION_STARTS;
       }
-      if (latest !== undefined && systemReminderContent(latest) === NO_ACTIVE_SESSION_STARTS) {
-        return undefined;
-      }
-      return NO_ACTIVE_SESSION_STARTS;
+      if (!forceRefresh || !this.context.get().some((message) => message.origin?.kind === 'compaction_summary')) return undefined;
+      return this.knownLineage && this.states.get(pluginSessionStartSnapshotKey).history === 'never'
+        ? undefined : NO_ACTIVE_SESSION_STARTS;
     }
     if (latest === undefined) return desired;
     const rendered = systemReminderContent(latest);
@@ -285,16 +295,10 @@ function renderPluginSessionStartReminder(
   return blocks.length > 0 ? blocks.join('\n') : undefined;
 }
 
-function shouldNeutralizePluginSessionStart(
-  history: readonly { readonly origin?: { readonly kind: string; readonly variant?: string } }[],
-): boolean {
-  return history.some((message) => {
-    const kind = message.origin?.kind;
-    if (kind === 'injection') {
-      return message.origin?.variant === SESSION_START_INJECTION_VARIANT;
-    }
-    return kind === 'compaction_summary';
-  });
+function hasForeignHistory(message: ContextMessage): boolean {
+  if (message.inheritedSeed || (message.origin?.kind === 'user' && message.id === undefined)) return true;
+  const source = capabilitySourceMessage(message, SESSION_START_INJECTION_VARIANT);
+  return source !== undefined && systemReminderContent(source) !== NO_ACTIVE_SESSION_STARTS;
 }
 
 function renderSessionStartBlock(

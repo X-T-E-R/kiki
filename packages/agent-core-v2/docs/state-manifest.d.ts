@@ -4690,6 +4690,7 @@ export interface AgentStateSnapshot {
   'pluginSessionStartSnapshot': /* PluginSessionStartSnapshotState — packages/agent-core-v2/src/agent/plugin/agentPluginOps.ts */ {
     readonly initialized: boolean;
     readonly content?: string;
+    readonly history?: 'never' | 'unknown' | 'seen';
   };
   // src/agent/plugin/agentPluginService.ts
   'agentPlugin.sessionStartRefreshPending': boolean;

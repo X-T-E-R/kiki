@@ -1,10 +1,35 @@
+import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { join } from 'pathe';
 import { describe, expect, it } from 'vitest';
 import { castDraft } from 'immer';
+import { createTestTempDir } from '../../helpers/temp';
+import { execEnvServices, homeDirServices, hostEnvironmentServices, permissionModeServices, sessionService, testAgent } from '../../harness';
+import { runWillBeginStepHooks } from '../loop/stubs';
+import { Event } from '#/_base/event';
+import { HostFileSystem } from '#/os/backends/node-local/hostFsService';
+import { IBuiltinAgentProfileLoader } from '#/app/agentProfileCatalog/builtinAgentProfileLoader';
+import { loadAgentsMdForRoots } from '#/agent/profile/context';
+import { IDynamicPromptInjection } from '#/agent/profile/dynamicPrompt';
+import { IAgentProfileService } from '#/agent/profile/profile';
+import { ISessionInstructionsProvider } from '#/session/sessionInstructions/instructionsProvider';
+import { IAgentRuntimeService } from '#/agent/runtimeBinding/agentRuntime';
+import { IAgentsMdDiscoveryService } from '#/agent/agentsMdReminder/agentsMdDiscoveryService';
+import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
+import { ContextApplyCompaction, ContextUndo } from '#/agent/contextMemory/contextEvents';
 import { contextMemoryKey, applyContextCompactionRecord } from '#/agent/contextMemory/contextOps';
-import { ContextUndo } from '#/agent/contextMemory/contextEvents';
-import { expandedStateFolds, type FoldContext } from '#/state/state';
 import type { ContextMessage } from '#/agent/contextMemory/types';
-import { coveredInstructions, instructionKey, instructionVersion, type InstructionFile } from '#/agent/agentsMdReminder/instructionCoverage';
+import { IAgentLoopService } from '#/agent/loop/loop';
+import { IAgentToolExecutorService, type ToolExecutionResult } from '#/agent/toolExecutor/toolExecutor';
+import { IEventDispatcher } from '#/state/eventDispatcher';
+import { expandedStateFolds, type FoldContext } from '#/state/state';
+import {
+  analyzeInstructionCoverage,
+  classifyDiscoveredChain,
+  coveredInstructions,
+  instructionKey,
+  instructionVersion,
+  type InstructionFile,
+} from '#/agent/agentsMdReminder/instructionCoverage';
 
 const file: InstructionFile = { path: '/repo/AGENTS.md', scope: '/repo', runtimeId: 'local', version: instructionVersion('current rule') };
 const key = (entry = file) => `${instructionKey(entry, 'posix')}:${entry.version}`;
@@ -77,4 +102,131 @@ describe('effective full instruction coverage', () => {
     expect(instructionKey(file, 'posix')).not.toBe(instructionKey({ ...file, path: '/Repo/AGENTS.md' }, 'posix'));
     expect(instructionVersion(' current\r\nrule\n')).toBe(instructionVersion('current\nrule'));
   });
+  it('requires full disclosure for the same path on a different host even when content is identical', () => {
+    const remote: InstructionFile = { ...file, runtimeId: 'ssh:example.test' };
+    const coverage = analyzeInstructionCoverage([snapshot(1, [file])], 'posix');
+    expect(classifyDiscoveredChain([{ file: remote, pathClass: 'posix' }], coverage)).toEqual([
+      { kind: 'full', item: { file: remote, pathClass: 'posix' } },
+    ]);
+  });
+  it('reuses Host runtime_snapshot across tools without duplicates or truncation while preserving veto on new scope, partial Read, change, and compaction', async () => {
+    const home = await createTestTempDir();
+    const cwd = await createTestTempDir();
+    const sub = join(cwd, 'packages', 'sub');
+    const readDir = join(cwd, 'packages', 'read-covered');
+    await mkdir(join(cwd, '.git'), { recursive: true });
+    await mkdir(sub, { recursive: true });
+    await mkdir(readDir, { recursive: true });
+    const rootV1 = ['# Root v1', ...Array.from({ length: 80 }, (_, i) => `Root line ${i + 1}`), 'ROOT_V1_END'].join('\n');
+    const rootV2 = ['# Root v2', ...Array.from({ length: 80 }, (_, i) => `Root updated ${i + 1}`), 'ROOT_V2_END'].join('\n');
+    const subV1 = ['# Sub v1', ...Array.from({ length: 80 }, (_, i) => `Sub line ${i + 1}`), 'SUB_V1_END'].join('\n');
+    const readV1 = ['Read rule 1', 'Read rule 2', 'Read rule 3'].join('\n');
+    await writeFile(join(cwd, 'AGENTS.md'), rootV1, 'utf-8');
+    await writeFile(join(sub, 'AGENTS.md'), subV1, 'utf-8');
+    await writeFile(join(readDir, 'AGENTS.md'), readV1, 'utf-8');
+    const fs = new HostFileSystem();
+    const pathClass = process.platform === 'win32' ? 'win32' : 'posix';
+    const loaded = await loadAgentsMdForRoots({ fs, homeDir: home }, home, [cwd]);
+    const agent = testAgent(
+      { cwd, autoConfigure: false },
+      homeDirServices(home),
+      hostEnvironmentServices(home, pathClass),
+      execEnvServices({ hostFs: fs }),
+      permissionModeServices('yolo'),
+      sessionService(ISessionInstructionsProvider, {
+        _serviceBrand: undefined,
+        ready: Promise.resolve(),
+        agentsMd: loaded.content,
+        agentsMdWarning: loaded.warning,
+        agentsMdPaths: loaded.paths,
+        agentsMdFiles: loaded.files,
+        onDidChange: Event.None as Event<void>,
+      }),
+    );
+    const runTool = async (id: string, name: 'Read' | 'Write', args: Record<string, unknown>) => {
+      const results: ToolExecutionResult[] = [];
+      for await (const item of agent.get(IAgentToolExecutorService).execute(
+        [{ id, type: 'function', name, arguments: JSON.stringify(args) }],
+        { turnId: 1, signal: new AbortController().signal },
+      )) {
+        results.push(item);
+      }
+      const res = results[0]!.result;
+      if (res.fileRead !== undefined) {
+        agent.get(IAgentContextMemoryService).append({
+          role: 'tool',
+          content: [],
+          toolCalls: [],
+          toolCallId: id,
+          isError: res.isError,
+          fileRead: res.fileRead,
+        });
+      }
+      return res;
+    };
+    const agentsMdMessages = () =>
+      agent.get(IAgentContextMemoryService).get().filter((m) => m.origin?.kind === 'injection' && m.origin.variant === 'agents_md');
+    try {
+      await agent.ready;
+      agent.get(IDynamicPromptInjection);
+      await agent.get(IAgentProfileService).applyProfile(agent.get(IBuiltinAgentProfileLoader).getDefault());
+      agent.configure();
+      await runWillBeginStepHooks(agent.get(IAgentLoopService));
+      const initialSnapshots = agent
+        .get(IAgentContextMemoryService)
+        .get()
+        .filter((m) => m.origin?.kind === 'injection' && m.origin.variant === 'runtime_snapshot');
+      expect(initialSnapshots).toHaveLength(1);
+      expect(initialSnapshots[0]?.origin).toMatchObject({
+        kind: 'injection',
+        variant: 'runtime_snapshot',
+        disclosure: {
+          revision: 1,
+          instructions: { mode: 'replace', files: [{ version: instructionVersion(rootV1) }] },
+        },
+      });
+      const rootWrite = await runTool('w-root', 'Write', { path: join(cwd, 'ok.ts'), content: 'export const ok = 1;\n' });
+      expect(rootWrite).not.toMatchObject({ isError: true });
+      await runWillBeginStepHooks(agent.get(IAgentLoopService));
+      expect(agentsMdMessages()).toHaveLength(0);
+
+      await runTool('r-full', 'Read', { path: join(readDir, 'AGENTS.md') });
+      const readCoveredWrite = await runTool('w-read', 'Write', { path: join(readDir, 'ok.ts'), content: 'export const r = 1;\n' });
+      expect(readCoveredWrite).not.toMatchObject({ isError: true });
+      await runWillBeginStepHooks(agent.get(IAgentLoopService));
+      expect(agentsMdMessages()).toHaveLength(0);
+
+      const subFirst = await runTool('w-sub-1', 'Write', { path: join(sub, 'a.ts'), content: 'export const a = 1;\n' });
+      expect(subFirst.isError).toBe(true);
+      expect(subFirst.output).toContain('No files were changed');
+      await runWillBeginStepHooks(agent.get(IAgentLoopService));
+      expect(agentsMdMessages()).toHaveLength(1);
+      const subText = JSON.stringify(agentsMdMessages()[0]);
+      expect(subText).toContain('SUB_V1_END');
+      expect(subText).not.toContain('ROOT_V1_END');
+      const subRetry = await runTool('w-sub-2', 'Write', { path: join(sub, 'a.ts'), content: 'export const a = 1;\n' });
+      expect(subRetry.isError).not.toBe(true);
+
+      await writeFile(join(cwd, 'AGENTS.md'), rootV2, 'utf-8');
+      agent.get(IAgentsMdDiscoveryService).invalidate(agent.get(IAgentRuntimeService).inspect(), cwd);
+      await runTool('r-partial', 'Read', { path: join(cwd, 'AGENTS.md'), line_offset: 1, n_lines: 2 });
+      const v2First = await runTool('w-v2-1', 'Write', { path: join(cwd, 'v2.ts'), content: 'export const v2 = 1;\n' });
+      expect(v2First.isError).toBe(true);
+      await runWillBeginStepHooks(agent.get(IAgentLoopService));
+      expect(agentsMdMessages()).toHaveLength(2);
+      expect(JSON.stringify(agentsMdMessages()[1])).toContain('ROOT_V2_END');
+
+      const count = agent.get(IAgentContextMemoryService).get().length;
+      await agent.get(IEventDispatcher).dispatch(new ContextApplyCompaction({ summary: 'compacted', compactedCount: count }));
+      const postCompact = await runTool('w-compact', 'Write', { path: join(cwd, 'after.ts'), content: 'export const c = 1;\n' });
+      expect(postCompact.isError).toBe(true);
+      await runWillBeginStepHooks(agent.get(IAgentLoopService));
+      expect(agentsMdMessages()).toHaveLength(1);
+      expect(JSON.stringify(agentsMdMessages()[0])).toContain('ROOT_V2_END');
+    } finally {
+      await agent.dispose();
+      await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+      await rm(cwd, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
+  }, 30_000);
 });

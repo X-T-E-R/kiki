@@ -6,6 +6,10 @@ import { MessageStepRequest } from '#/agent/loop/stepRequest';
 import { IAgentPromptService } from '#/agent/prompt/prompt';
 import { IAgentProfileService } from '#/agent/profile/profile';
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
+import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
+import { IAgentToolSelectService } from '#/agent/toolSelect/toolSelect';
+import { TOOL_SELECT_FLAG_ENV } from '#/agent/toolSelect/flag';
+import '#/agent/tools/select-tools/selectToolsTool';
 import { IAgentRuntimeService } from '#/agent/runtimeBinding/agentRuntime';
 import { ISessionDispatchService } from '#/session/dispatch/dispatch';
 import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
@@ -18,7 +22,7 @@ import type { ModelRequestParams } from '#/kosong/model/modelRequester';
 import type { PreBaselineRequestPatch, LLMStreamTapObserver } from '#/kosong/contract/extensionHooks';
 
 let ctx: TestAgentContext;
-afterEach(async () => { vi.restoreAllMocks(); await ctx?.dispose(); });
+afterEach(async () => { vi.unstubAllEnvs(); vi.restoreAllMocks(); await ctx?.dispose(); });
 
 function agent(): IPluginExtensionPortRegistryReader {
   ctx = createTestAgent(permissionModeServices('yolo'), { initialConfig: { retry: { maxAttempts: 1 }, loopControl: { maxAttemptsPerStep: 1 } } });
@@ -70,6 +74,57 @@ describe('Extension ports on the native host', () => {
     expect(captured[0]?.streamTaps).toHaveLength(1);
     expect(observed).toHaveBeenCalledOnce();
     expect(observed.mock.calls[0]?.[0]).toMatchObject({ message: { content: [{ type: 'text', text: 'done' }] } });
+  });
+
+  it.each(['pending', 'drained', 'correction', 'disabled'] as const)('renders E5 from the current agent tool context: %s', async (mode) => {
+    vi.stubEnv(TOOL_SELECT_FLAG_ENV, mode === 'disabled' ? '0' : '1');
+    ctx = createTestAgent(permissionModeServices('yolo'));
+    ctx.configure({ provider: { type: 'openai', apiKey: 'test-key', baseUrl: 'https://api.example.test/v1', model: 'mock-openai-model' },
+      tools: ['*'], modelCapabilities: { image_in: false, video_in: false, audio_in: false, thinking: false, tool_use: true, max_context_tokens: 128000, dynamically_loaded_tools: true } });
+    await ctx.ready;
+    const ports = ctx.get(IPluginExtensionPortRegistryReader);
+    const select = ctx.get(IAgentToolSelectService);
+    const memory = ctx.get(IAgentContextMemoryService);
+    const name = 'inspect_display';
+    const namespace = 'plugin:fixture';
+    ctx.get(IAgentToolRegistryService).register({ name, description: 'Inspect display', foregroundPolicy: 'instant',
+      parameters: { type: 'object', properties: {} }, resolveExecution: () => ({ description: name, approvalRule: name, execute: async () => ({ output: 'ok' }) }),
+    }, { source: 'plugin', disclosure: 'deferred', discovery: { namespace } });
+    let target = 'First display';
+    let takeover = true;
+    const registration = ports.registerPromptSection({ pluginId: 'fixture', sectionId: 'current', order: 1,
+      render: ({ toolContext }) => toolContext === 'cold' ? takeover ? 'Human Takeover' : '' : target });
+    const step = async () => {
+      ctx.mockNextResponse({ type: 'text', text: 'done' });
+      expect((await run()).type).toBe('completed');
+      return JSON.stringify(ctx.llmCalls.at(-1)?.history);
+    };
+    if (mode === 'disabled') {
+      expect(await step()).toContain(target);
+      return;
+    }
+    expect(select.browseToolNamespace(namespace, 0, 10)?.total).toBe(1);
+    expect(await step()).toContain('Human Takeover');
+    takeover = false;
+    target = 'Latest display';
+    expect(await step()).toContain('plugin_prompt_section_removed');
+    if (mode === 'correction') select.describeCallToolTarget(name);
+    else {
+      const names = mode === 'pending' ? [name] : select.searchLoadableTools('display', namespace).map((match) => match.name);
+      expect(select.load(names).toLoad).toEqual([name]);
+      expect(select.load(names).alreadyAvailable).toEqual([name]);
+    }
+    if (mode === 'drained') {
+      const tools = select.drainPendingToolSchemas();
+      expect(tools?.map((tool) => tool.name)).toContain(name);
+      memory.append({ role: 'user', content: [], toolCalls: [], tools: [...tools!], origin: { kind: 'injection', variant: 'tool_schemas' } });
+    }
+    expect(await step()).toContain(target);
+    target = 'After compaction';
+    memory.applyCompaction({ summary: 'Summary', compactedCount: memory.get().length, tokensBefore: 500 });
+    expect(await step()).toContain(target);
+    await registration.dispose();
+    expect(await step()).toContain('plugin_prompt_section_removed');
   });
 
   it('reconciles E5 reminders at step heads and withdraws their provider with the registration', async () => {

@@ -6,7 +6,10 @@ import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import type { StepContextReminderContribution } from '#/app/plugin/extensionSlots';
 import { IPluginExtensionPortRegistryReader } from '#/app/pluginExtensionPorts/pluginExtensionPortRegistry';
 import { IAgentContextInjectorService, type ContextInjectionContext } from '#/agent/contextInjector/contextInjector';
-import { ContextSpliced } from '#/agent/contextMemory/contextEvents';
+import { ContextAppendLoopEvent, ContextSpliced } from '#/agent/contextMemory/contextEvents';
+import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
+import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
+import { IAgentToolSelectService, SELECT_TOOLS_TOOL_NAME } from '#/agent/toolSelect/toolSelect';
 import { IAgentProfileService } from '#/agent/profile/profile';
 import { resolveAgentEffectiveTrustTier } from '#/agent/profile/trustTier';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
@@ -52,6 +55,9 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
   declare readonly _serviceBrand: undefined;
   private readonly reminders = new Map<string, { readonly contribution: StepContextReminderContribution; readonly registration: IDisposable }>();
   private rearmPending = false;
+  private readonly activeNamespaces = new Set<string>();
+  private historyUncertain?: boolean;
+  private readonly calledTools = new Set<string>();
 
   constructor(
     @IPluginExtensionPortRegistryReader private readonly extensions: IPluginExtensionPortRegistryReader,
@@ -63,11 +69,20 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
     @IModelService private readonly modelService: IModelService,
     @IProviderService private readonly providers: IProviderService,
     @IEventBus eventBus: IEventBus,
+    @IAgentToolRegistryService private readonly tools: IAgentToolRegistryService,
+    @IAgentContextMemoryService private readonly memory: IAgentContextMemoryService,
+    @ref(IAgentToolSelectService) private readonly toolSelect: LiveRef<IAgentToolSelectService>,
     @ref(IAgentLifecycleService) private readonly agentLifecycle?: LiveRef<IAgentLifecycleService>,
   ) {
     super();
     this._register(eventBus.subscribe(ContextSpliced, (splice) => {
-      if (splice.deleteCount > 0) this.rearmPending = true;
+      if (splice.deleteCount > 0) {
+        this.rearmPending = true;
+        this.historyUncertain = true;
+      }
+    }));
+    this._register(eventBus.subscribe(ContextAppendLoopEvent, ({ event }) => {
+      if (event.type === 'tool.call' && !this.historyUncertain) this.calledTools.add(event.name);
     }));
     this._register(this.injector.register<PluginPromptSectionsDisclosure>(PLUGIN_PROMPT_SECTIONS_INJECTOR, (context) => this.reconcilePromptSections(context)));
     this.synchronizeReminders();
@@ -76,6 +91,26 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
       for (const entry of this.reminders.values()) await entry.registration.dispose();
       this.reminders.clear();
     } });
+  }
+
+  private coldNamespaces(): ReadonlySet<string> {
+    const cold = new Set<string>();
+    const select = this.toolSelect.current;
+    if (this.historyUncertain || !select?.enabled()) return cold;
+    const entries = this.tools.list();
+    const shaped = select.shapeTools(entries);
+    if (!shaped.some((entry) => entry.name === SELECT_TOOLS_TOOL_NAME) || shaped.some((entry) => entry.source === 'mcp')) return cold;
+    const available = new Set(shaped.map((entry) => entry.name));
+    const loadable = new Set(select.listToolNamespaces().map((entry) => entry.namespace));
+    for (const entry of entries) {
+      const namespace = entry.discovery?.namespace;
+      if (entry.source !== 'plugin') continue;
+      if (!namespace?.startsWith('plugin:')) return new Set();
+      if (available.has(entry.name) || this.calledTools.has(entry.name) || entry.disclosure === 'inline') this.activeNamespaces.add(namespace);
+      else if (loadable.has(namespace)) cold.add(namespace);
+    }
+    for (const namespace of this.activeNamespaces) cold.delete(namespace);
+    return cold;
   }
 
   private async reconcilePromptSections(context: ContextInjectionContext<PluginPromptSectionsDisclosure>) {
@@ -104,12 +139,17 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
     const retained = context.lastDisclosure ?? {};
     const previous = rearm ? {} : retained;
     const next: PluginPromptSectionsDisclosure = {};
-    const contributions = [...this.extensions.activePromptSections()].toSorted((a, b) =>
+    const contributions = this.extensions.activePromptSections().filter((entry) => !untrusted || entry.hostTopology === false).toSorted((a, b) =>
       compareSectionKeys(`${a.pluginId}/${a.sectionId}`, `${b.pluginId}/${b.sectionId}`));
+    this.historyUncertain ??= this.agent.isBranch === true || context.lastDisclosure !== undefined || this.memory.get().some((message) =>
+      message.inheritedSeed || message.role === 'assistant' || message.role === 'tool' || message.origin?.kind === 'compaction_summary');
+    const cold = contributions.length === 0 ? undefined : this.coldNamespaces();
     for (const contribution of contributions) {
-      if (untrusted && contribution.hostTopology !== false) continue;
       const key = `${contribution.pluginId}/${contribution.sectionId}`;
-      const rendered = await this.extensions.renderPromptSection(contribution, renderContext);
+      const namespace = `plugin:${contribution.pluginId}`;
+      const toolContext = cold?.has(namespace) ? 'cold' : 'active';
+      if (toolContext === 'active') this.activeNamespaces.add(namespace);
+      const rendered = await this.extensions.renderPromptSection(contribution, { ...renderContext, toolContext });
       step.signal.throwIfAborted();
       if (rendered === undefined) {
         const kept = retained[key];

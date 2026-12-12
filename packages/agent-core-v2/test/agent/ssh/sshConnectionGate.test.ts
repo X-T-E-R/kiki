@@ -17,6 +17,7 @@ import type { ContextMessage } from '#/agent/contextMemory/types';
 import { IAgentSystemReminderService } from '#/agent/systemReminder/systemReminder';
 import { AgentSystemReminderService } from '#/agent/systemReminder/systemReminderService';
 import { IAgentLoopService } from '#/agent/loop/loop';
+import { IAgentProfileService } from '#/agent/profile/profile';
 import { IAgentRuntimeService } from '#/agent/runtimeBinding/agentRuntime';
 import { IAgentPermissionModeService } from '#/agent/permissionMode/permissionMode';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
@@ -52,7 +53,7 @@ afterEach(async () => {
 async function fixture(options: {
   mode?: 'auto' | 'yolo'; agentId?: string; decision?: 'approved' | 'rejected';
   home?: string; records?: readonly SshHostRecord[]; target?: ResolvedSshConfig;
-  restoreMembership?: Promise<void>;
+  restoreMembership?: Promise<void>; untrusted?: boolean;
 } = {}) {
   const home = options.home ?? await mkdtemp(join(tmpdir(), 'kiki-ssh-approval-'));
   if (options.home === undefined) homes.push(home);
@@ -91,6 +92,7 @@ async function fixture(options: {
       if (index >= 0) records.splice(index, 1);
     }),
   } as unknown as ISshHostService;
+  let untrusted = options.untrusted ?? false;
   const disposables = new DisposableStore();
   containers.push(disposables);
   const loop = stubLoopWithHooks();
@@ -106,6 +108,12 @@ async function fixture(options: {
       reg.defineInstance(IAgentToolExecutorService, executor);
       reg.define(IAgentToolRegistryService, AgentToolRegistryService);
       reg.defineInstance(IAgentRuntimeService, runtime);
+      reg.definePartialInstance(IAgentProfileService, {
+        data: () => {
+          if (untrusted) throw new Error('untrusted');
+          return { modelAlias: undefined } as ReturnType<IAgentProfileService['data']>;
+        },
+      });
       reg.definePartialInstance(IAgentPermissionModeService, { mode: options.mode ?? 'auto' });
       reg.definePartialInstance(IAgentScopeContext, { agentId: options.agentId ?? 'main' });
       reg.defineInstance(ISessionApprovalService, approvals);
@@ -150,7 +158,8 @@ async function fixture(options: {
     return announcement({ lastDisclosure: previous, isNewTurn, injectedPositions: [], lastInjectedAt: null });
   };
   const step = (firstStepOfTurn = true) => runWillBeginStepHooks(loop, firstStepOfTurn);
-  return { home, service, state, approvals, hosts, runtime, call, announce, step, context, metadata, documents,
+  const setUntrusted = (value: boolean) => { untrusted = value; };
+  return { home, service, state, approvals, hosts, runtime, call, announce, step, setUntrusted, context, metadata, documents,
     dispose: () => disposables.dispose() };
 }
 
@@ -767,5 +776,131 @@ describe('restored SSH membership boundaries', () => {
     await resumed.step();
     expect(textOf(sshInjections(resumed.context)[0]!)).toContain(`host: "${id}"`);
     expect(resumed.runtime.approveSshTarget).not.toHaveBeenCalled();
+  });
+});
+
+describe('SSH same-fingerprint environment inheritance', () => {
+  it('preserves disclosed platform and shell on a fresh instance across single and consecutive unprobed or failing lease turns', async () => {
+    const first = await fixture({
+      records: [{ id: 'dev', name: 'Development', source: 'kiki', description: 'Line 1\nLine 2, shell: ignored' }],
+    });
+    const probed = new FakeRuntime(
+      { workspaceId: 'workspace', runtimeId: 'ssh:dev', generation: '1' },
+      { environment: { osKind: 'Linux', osVersion: '6.8', shellName: 'bash', shellPath: '/bin/bash' } },
+    );
+    first.runtime.acquireFor = () => ({ runtime: probed, track: (r) => r, dispose: () => {} });
+    expect(await first.call('dev')).toBeUndefined();
+    await first.step();
+    expect(textOf(sshInjections(first.context)[0]!)).toContain('platform: Linux, shell: bash · Line 1\nLine 2, shell: ignored');
+    const history = JSON.parse(JSON.stringify(first.context.get())) as ContextMessage[];
+    probed.dispose();
+    await first.dispose();
+
+    const resumed = await fixture({
+      home: first.home,
+      records: [{ id: 'dev', name: 'Development', source: 'kiki', description: 'Line 1\nLine 2, shell: ignored' }],
+    });
+    const unknownRuntime = new FakeRuntime(
+      { workspaceId: 'workspace', runtimeId: 'ssh:dev', generation: '2' },
+      { environment: { osKind: 'Linux', osVersion: 'unknown', shellName: 'sh', shellPath: '/bin/sh' } },
+    );
+    resumed.runtime.acquireFor = () => ({ runtime: unknownRuntime, track: (r) => r, dispose: () => {} });
+    resumed.context.append(...history, userMessage('Turn 2'));
+    await resumed.step();
+    expect(sshInjections(resumed.context)).toHaveLength(1);
+
+    resumed.runtime.acquireFor = () => { throw new Error('lease unavailable'); };
+    resumed.context.append(userMessage('Turn 3'));
+    await resumed.step();
+    expect(sshInjections(resumed.context)).toHaveLength(1);
+    expect(resumed.approvals.request).not.toHaveBeenCalled();
+    expect(resumed.runtime.approveSshTarget).not.toHaveBeenCalled();
+    unknownRuntime.dispose();
+
+    const changed = new FakeRuntime(
+      { workspaceId: 'workspace', runtimeId: 'ssh:dev', generation: '3' },
+      { environment: { osKind: 'macOS', osVersion: '15.0', shellName: 'sh', shellPath: '/bin/sh' } },
+    );
+    resumed.runtime.acquireFor = () => ({ runtime: changed, track: (r) => r, dispose: () => {} });
+    resumed.context.append(userMessage('Turn 4'));
+    await resumed.step();
+    expect(sshInjections(resumed.context)).toHaveLength(2);
+    const updatedText = textOf(sshInjections(resumed.context).at(-1)!);
+    expect(updatedText).toContain('<ssh_hosts_removed>\ndev\n</ssh_hosts_removed>');
+    expect(updatedText).toContain('<ssh_hosts_added>');
+    expect(updatedText).toContain('platform: macOS, shell: sh');
+
+    resumed.context.append(userMessage('Turn 5'));
+    await resumed.step();
+    expect(sshInjections(resumed.context)).toHaveLength(2);
+    changed.dispose();
+  });
+
+  it('refreshes an already-disclosed host on the next non-first step when a fresh cached probe arrives without disclosing unannounced hosts', async () => {
+    const f = await fixture();
+    expect(await f.call('dev')).toBeUndefined();
+    f.context.append(userMessage('Run on dev'));
+    await f.step(true);
+    expect(sshInjections(f.context)).toHaveLength(1);
+    expect(textOf(sshInjections(f.context)[0]!)).toContain('platform: not yet probed, shell: not yet probed');
+
+    const listCallsBefore = vi.mocked(f.hosts.list).mock.calls.length;
+    await f.step(false);
+    expect(vi.mocked(f.hosts.list).mock.calls.length).toBe(listCallsBefore);
+    expect(sshInjections(f.context)).toHaveLength(1);
+
+    expect(await f.call('synced')).toBeUndefined();
+    const probed = new FakeRuntime(
+      { workspaceId: 'workspace', runtimeId: 'ssh:dev', generation: '1' },
+      { environment: { osKind: 'Linux', osVersion: '6.8', shellName: 'bash', shellPath: '/bin/bash' } },
+    );
+    f.runtime.acquireFor = (host) => {
+      if (host === 'dev') return { runtime: probed, track: (r) => r, dispose: () => {} };
+      throw new Error('not cached');
+    };
+    await f.step(false);
+    expect(sshInjections(f.context)).toHaveLength(2);
+    const midTurn = textOf(sshInjections(f.context).at(-1)!);
+    expect(midTurn).toContain('<ssh_hosts_removed>\ndev\n</ssh_hosts_removed>');
+    expect(midTurn).toContain('platform: Linux, shell: bash');
+    expect(midTurn).not.toContain('host: "synced"');
+    expect(f.state.get(sessionSshHostsKey)['synced']).toBeDefined();
+
+    await f.step(false);
+    expect(sshInjections(f.context)).toHaveLength(2);
+
+    await f.step(true);
+    expect(sshInjections(f.context)).toHaveLength(3);
+    expect(textOf(sshInjections(f.context).at(-1)!)).toContain('host: "synced"');
+    probed.dispose();
+  });
+
+  it('does not resurrect carried environment after compaction clears disclosure or when trust degrades', async () => {
+    const first = await fixture();
+    const probed = new FakeRuntime(
+      { workspaceId: 'workspace', runtimeId: 'ssh:dev', generation: '1' },
+      { environment: { osKind: 'Linux', osVersion: '6.8', shellName: 'bash', shellPath: '/bin/bash' } },
+    );
+    first.runtime.acquireFor = () => ({ runtime: probed, track: (r) => r, dispose: () => {} });
+    expect(await first.call('dev')).toBeUndefined();
+    await first.step();
+    const history = JSON.parse(JSON.stringify(first.context.get())) as ContextMessage[];
+    probed.dispose();
+    await first.dispose();
+
+    const resumed = await fixture({ home: first.home });
+    resumed.context.append(...history);
+    await resumed.step();
+    expect(sshInjections(resumed.context)).toHaveLength(1);
+
+    resumed.context.applyCompaction({ summary: 'Compacted.', compactedCount: resumed.context.get().length, tokensBefore: 500 });
+    await resumed.step(false);
+    expect(sshInjections(resumed.context)).toHaveLength(1);
+    expect(textOf(sshInjections(resumed.context)[0]!)).toContain('platform: not yet probed, shell: not yet probed');
+
+    resumed.setUntrusted(true);
+    await resumed.step(false);
+    expect(sshInjections(resumed.context)).toHaveLength(2);
+    expect(textOf(sshInjections(resumed.context).at(-1)!)).toContain('<ssh_hosts_removed>\ndev\n</ssh_hosts_removed>');
   });
 });

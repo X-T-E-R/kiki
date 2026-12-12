@@ -33,6 +33,10 @@ export function instructionKey(file: Pick<InstructionFile, 'path' | 'runtimeId' 
   return `${file.runtimeId}:${key(file.path)}:${key(file.scope)}`;
 }
 
+function runtimeVersion(file: Pick<InstructionFile, 'runtimeId' | 'version'>): string {
+  return `${file.runtimeId}:${file.version}`;
+}
+
 export function analyzeInstructionCoverage(
   history: readonly ContextMessage[],
   pathClass: 'posix' | 'win32',
@@ -40,13 +44,13 @@ export function analyzeInstructionCoverage(
 ): AnalyzedInstructionCoverage {
   const fullCarriers: Array<{ file: InstructionFile; key: string; position: number; preferSourcePath: boolean }> = [];
   const aliasCarriers: Array<{ alias: InstructionAliasFile; key: string; position: number }> = [];
-  const rawScopeByKey = new Map<string, { version: string; position: number }>();
+  const rawScopeByKey = new Map<string, { runtimeId: string; version: string; position: number }>();
 
   const recordFull = (file: InstructionFile, position: number, preferSourcePath = false) => {
     const key = instructionKey(file, pathClass);
     fullCarriers.push({ file, key, position, preferSourcePath });
     if ((rawScopeByKey.get(key)?.position ?? -2) < position) {
-      rawScopeByKey.set(key, { version: file.version, position });
+      rawScopeByKey.set(key, { runtimeId: file.runtimeId, version: file.version, position });
     }
   };
 
@@ -54,7 +58,7 @@ export function analyzeInstructionCoverage(
     const key = instructionKey(alias, pathClass);
     aliasCarriers.push({ alias, key, position });
     if ((rawScopeByKey.get(key)?.position ?? -2) < position) {
-      rawScopeByKey.set(key, { version: alias.version, position });
+      rawScopeByKey.set(key, { runtimeId: alias.runtimeId, version: alias.version, position });
     }
   };
 
@@ -105,16 +109,17 @@ export function analyzeInstructionCoverage(
   const fullStateByVersion = new Map<string, { position: number; sourcePath: string; preferred: boolean }>();
   for (const carrier of fullCarriers) {
     if (rawScopeByKey.get(carrier.key)?.version !== carrier.file.version) continue;
-    const existing = fullStateByVersion.get(carrier.file.version);
+    const version = runtimeVersion(carrier.file);
+    const existing = fullStateByVersion.get(version);
     if (existing === undefined) {
-      fullStateByVersion.set(carrier.file.version, {
+      fullStateByVersion.set(version, {
         position: carrier.position,
         sourcePath: carrier.file.path,
         preferred: carrier.preferSourcePath,
       });
     } else {
       const takeSource = carrier.preferSourcePath && !existing.preferred;
-      fullStateByVersion.set(carrier.file.version, {
+      fullStateByVersion.set(version, {
         position: Math.max(existing.position, carrier.position),
         sourcePath: takeSource ? carrier.file.path : existing.sourcePath,
         preferred: existing.preferred || carrier.preferSourcePath,
@@ -124,9 +129,10 @@ export function analyzeInstructionCoverage(
 
   for (const entry of aliasCarriers) {
     if (rawScopeByKey.get(entry.key)?.version !== entry.alias.version) continue;
-    const existing = fullStateByVersion.get(entry.alias.version);
+    const version = runtimeVersion(entry.alias);
+    const existing = fullStateByVersion.get(version);
     if (existing !== undefined && entry.position > existing.position) {
-      fullStateByVersion.set(entry.alias.version, {
+      fullStateByVersion.set(version, {
         ...existing,
         position: entry.position,
       });
@@ -140,8 +146,8 @@ export function analyzeInstructionCoverage(
 
   const scopeByKey = new Map<string, { version: string; position: number }>();
   for (const [key, entry] of rawScopeByKey) {
-    if (fullByVersion.has(entry.version)) {
-      scopeByKey.set(key, entry);
+    if (fullByVersion.has(runtimeVersion(entry))) {
+      scopeByKey.set(key, { version: entry.version, position: entry.position });
     }
   }
 
@@ -157,7 +163,7 @@ export function classifyDiscoveredChain<T extends { readonly file: InstructionFi
   for (const item of chain) {
     const key = instructionKey(item.file, item.pathClass);
     const exactScope = coverage.scopeByKey.get(key);
-    const full = coverage.fullByVersion.get(item.file.version);
+    const full = coverage.fullByVersion.get(runtimeVersion(item.file));
 
     if (full === undefined) {
       result.push({ kind: 'full', item });

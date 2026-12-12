@@ -22,7 +22,7 @@ import { IRequestIdentityCatalog } from '#/app/requestIdentity/requestIdentityCa
 import { IConfigService } from '#/app/config/config';
 import { IFlagService } from '#/app/flag/flag';
 import { ICordisRuntimeService, IPluginIsolationPoolService, type IsolatedPluginInvocation, type IsolatedPluginResult } from '#/app/cordisRuntime/cordisRuntime';
-import { IPluginExtensionPortRegistry, type ExtensionSlotId, type PluginHttpRouteHandlerContext, type PluginHttpRouteResult } from './extensionSlots';
+import { IPluginExtensionPortRegistry, type ExtensionSlotId, type PromptSectionContribution, type PluginHttpRouteHandlerContext, type PluginHttpRouteResult } from './extensionSlots';
 import { pluginAppLifecycleFlag } from './flag';
 import { REQUEST_IDENTITY_SECTION } from '#/app/kosongConfig/configSection';
 import { defaultOAuthRequestIdentity, type RequestIdentityPolicy } from '#/kosong/requestIdentity/requestIdentityPolicy';
@@ -1060,14 +1060,7 @@ export class PluginHostService extends Service implements IPluginHostService {
 
   private async renderPluginPromptSection(
     pluginId: string,
-    context: {
-      readonly sessionId: string;
-      readonly agentId: string;
-      readonly workspaceId?: string;
-      readonly profileName?: string;
-      readonly modelAlias?: string;
-      readonly workspaceRoot?: string;
-    },
+    context: Parameters<PromptSectionContribution['render']>[0],
   ): Promise<string | undefined> {
     const workspaceId = context.workspaceId ?? await this.resolvePluginSessionWorkspaceId(context.sessionId);
     if (this.usage !== undefined) {
@@ -1132,6 +1125,7 @@ export class PluginHostService extends Service implements IPluginHostService {
           workspaceRoot: context.workspaceRoot,
           profileName: context.profileName,
           modelAlias: context.modelAlias,
+          ...(context.toolContext === undefined ? {} : { toolContext: context.toolContext }),
         },
         timeoutMs: 3_000,
       });

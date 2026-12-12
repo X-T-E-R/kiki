@@ -7,6 +7,7 @@ import { defineState } from '#/state/state';
 export interface PluginSessionStartSnapshotState {
   readonly initialized: boolean;
   readonly content?: string;
+  readonly history?: 'never' | 'seen' | 'unknown';
 }
 
 const pluginSessionStartSchema = z.object({ content: z.string().nullable() });
@@ -20,10 +21,11 @@ export interface PluginSessionStartEvent extends z.infer<typeof pluginSessionSta
 
 export const pluginSessionStartSnapshotKey = defineState(
   'pluginSessionStartSnapshot',
-  (): PluginSessionStartSnapshotState => ({ initialized: false }),
+  (): PluginSessionStartSnapshotState => ({ initialized: false, history: 'never' }),
 )
   .replayable({ schema: z.custom<PluginSessionStartSnapshotState>() })
-  .on(PluginSessionStartEvent, (_s, e) => ({
+  .on(PluginSessionStartEvent, (s, e) => ({
     initialized: true,
+    history: e.content || s.content ? 'seen' : s.history ?? 'unknown',
     content: e.content ?? undefined,
   }));

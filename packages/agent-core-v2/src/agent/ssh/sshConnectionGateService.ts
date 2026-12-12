@@ -31,6 +31,26 @@ export function sshHostFingerprint(record: SshHostRecord, target: ResolvedSshCon
   return JSON.stringify({ record, target });
 }
 const SSH_TOOLS = new Set(['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'ReadMediaFile']);
+const UNKNOWN_SSH_ENVIRONMENT = ', platform: not yet probed, shell: not yet probed';
+
+function extractCarriedHostLine(
+  carried: string | undefined,
+  fingerprint: string,
+  linePrefix?: string,
+  lineSuffix?: string,
+): string | undefined {
+  if (carried === undefined) return undefined;
+  const separator = carried.lastIndexOf('\n');
+  if (separator <= 0 || carried.slice(separator + 1) !== fingerprint) return undefined;
+  const line = carried.slice(0, separator);
+  if (linePrefix === undefined || lineSuffix === undefined) return line;
+  if (!line.startsWith(linePrefix) || !line.endsWith(lineSuffix)) return undefined;
+  const middle = line.slice(linePrefix.length, line.length - lineSuffix.length);
+  const shellIndex = middle.indexOf(', shell: ');
+  if (shellIndex <= 0 || shellIndex + ', shell: '.length >= middle.length) return undefined;
+  return line;
+}
+
 export const ISshConnectionGateService = createDecorator<SshConnectionGateService>('sshConnectionGateService');
 
 export class SshConnectionGateService extends Disposable {
@@ -62,9 +82,9 @@ export class SshConnectionGateService extends Disposable {
     void this.ready.catch(() => {});
     this._register(executor.registerBeforeResolveTool((context) => this.beforeResolve(context)));
     this._register(injector.register<Readonly<Record<string, string>>>('ssh_hosts', async ({ isNewTurn, lastDisclosure }) => {
-      if (!isNewTurn || this.runtime.nativeSshEnabled?.() !== true) return undefined;
+      if (this.runtime.nativeSshEnabled?.() !== true) return undefined;
+      const previous = lastDisclosure ?? {};
       if (isUntrustedTrustTier(this.effectiveTrustTier())) {
-        const previous = lastDisclosure ?? {};
         const removed = Object.keys(previous);
         if (removed.length === 0) return undefined;
         return {
@@ -72,51 +92,62 @@ export class SshConnectionGateService extends Disposable {
           disclosure: {},
         };
       }
+      if (!isNewTurn && Object.keys(previous).length === 0) return undefined;
       await this.ready;
-      const workspaceId = this.runtime.inspect().identity.workspaceId;
       const joined = state.get(sessionSshHostsKey);
+      const observations = new Map<string, string>();
+      if (!isNewTurn) {
+        let changed = false;
+        for (const [id, carried] of Object.entries(previous)) {
+          const fingerprint = joined[id];
+          if (fingerprint === undefined || extractCarriedHostLine(carried, fingerprint) === undefined) {
+            changed = true;
+            continue;
+          }
+          const environment = this.probeCachedEnvironment(id);
+          if (environment === undefined) continue;
+          observations.set(id, environment);
+          if (environment !== this.approvedEnvironments.get(fingerprint)) changed = true;
+        }
+        if (!changed) return undefined;
+      }
+      const workspaceId = this.runtime.inspect().identity.workspaceId;
+      const listed = await this.hosts.list(workspaceId, this.session.sessionId);
       const current: Record<string, string> = {};
       const lines: Record<string, string> = {};
-      const previousDisclosure = lastDisclosure ?? {};
-      for (const record of await this.hosts.list(workspaceId, this.session.sessionId)) {
+      for (const record of listed) {
         if (joined[record.id] === undefined) continue;
+        if (!isNewTurn && previous[record.id] === undefined) continue;
         let target;
         try {
           target = await this.hosts.resolveTarget(record.id, workspaceId);
         } catch {
           current[record.id] = joined[record.id]!;
-          const carried = previousDisclosure[record.id];
-          if (carried !== undefined) {
-            const separator = carried.lastIndexOf('\n');
-            const carriedFingerprint = separator < 0 ? '' : carried.slice(separator + 1);
-            if (carriedFingerprint === joined[record.id]) lines[record.id] = separator < 0 ? carried : carried.slice(0, separator);
-          }
+          const carriedLine = extractCarriedHostLine(previous[record.id], joined[record.id]!);
+          if (carriedLine !== undefined) lines[record.id] = carriedLine;
           continue;
         }
         try {
-          if (joined[record.id] !== sshHostFingerprint(record, target)) continue;
-          current[record.id] = sshHostFingerprint(record, target);
           const fingerprint = sshHostFingerprint(record, target);
-          let environment = this.approvedEnvironments.get(fingerprint) ?? ', platform: not yet probed, shell: not yet probed';
-          try {
-            const lease = this.runtime.acquireFor?.(record.id, []);
-            if (lease !== undefined) {
-              try {
-                const env = lease.runtime.environment;
-                if (env.osVersion !== 'unknown') {
-                  environment = `, platform: ${env.osKind}, shell: ${env.shellName}`;
-                  this.approvedEnvironments.set(fingerprint, environment);
-                }
-              } finally { lease.dispose(); }
-            }
-          } catch {
+          if (joined[record.id] !== fingerprint) continue;
+          current[record.id] = fingerprint;
+          const prefix = `host: ${JSON.stringify(record.id)} — ${record.name} — ${target.user}@${target.hostname}:${target.port}`;
+          const suffix = `${record.roots ? `, roots: ${record.roots.join(', ')}` : ''}${record.description ? ` · ${record.description}` : ''}`;
+          let environment = isNewTurn ? this.probeCachedEnvironment(record.id) : observations.get(record.id);
+          if (environment !== undefined) {
+            this.approvedEnvironments.set(fingerprint, environment);
+          } else {
+            environment = this.approvedEnvironments.get(fingerprint);
           }
-          lines[record.id] = `host: ${JSON.stringify(record.id)} — ${record.name} — ${target.user}@${target.hostname}:${target.port}${environment}${record.roots ? `, roots: ${record.roots.join(', ')}` : ''}${record.description ? ` · ${record.description}` : ''}`;
+          lines[record.id] = environment !== undefined
+            ? `${prefix}${environment}${suffix}`
+            : extractCarriedHostLine(previous[record.id], fingerprint, `${prefix}, platform: `, suffix)
+              ?? `${prefix}${UNKNOWN_SSH_ENVIRONMENT}${suffix}`;
         } catch {
           continue;
         }
       }
-      const stale = Object.keys(joined).filter((id) => current[id] !== joined[id]);
+      const stale = Object.keys(joined).filter((id) => (isNewTurn || previous[id] !== undefined) && current[id] !== joined[id]);
       if (stale.length > 0 && this.scope.agentId === 'main') {
         await this.setSessionHosts((latest) => Object.fromEntries(Object.entries(latest)
           .filter(([id, fingerprint]) => !stale.includes(id) || fingerprint !== joined[id])));
@@ -125,7 +156,6 @@ export class SshConnectionGateService extends Disposable {
         id,
         `${line}\n${current[id]!}`,
       ]));
-      const previous = lastDisclosure ?? {};
       const removed = Object.keys(previous).filter((id) => disclosure[id] !== previous[id]);
       const added = Object.keys(disclosure).filter((id) => disclosure[id] !== previous[id]);
       if (removed.length === 0 && added.length === 0) return undefined;
@@ -313,6 +343,22 @@ export class SshConnectionGateService extends Disposable {
     this.runtime.approveSshTarget?.(host, snapshot.fingerprint, trustUnknown, credential, keyboardInteractive);
     this.approved.set(host, snapshot.fingerprint);
     return undefined;
+  }
+
+  private probeCachedEnvironment(hostId: string): string | undefined {
+    try {
+      const lease = this.runtime.acquireFor?.(hostId, []);
+      if (lease === undefined) return undefined;
+      try {
+        const env = lease.runtime.environment;
+        if (env.osVersion !== 'unknown') return `, platform: ${env.osKind}, shell: ${env.shellName}`;
+        return undefined;
+      } finally {
+        lease.dispose();
+      }
+    } catch {
+      return undefined;
+    }
   }
 
   private effectiveTrustTier(): ProviderTrustTier {

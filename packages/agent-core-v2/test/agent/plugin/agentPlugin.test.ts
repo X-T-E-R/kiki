@@ -7,6 +7,9 @@ import { SyncDescriptor } from '#/_base/di/descriptors';
 import { AsyncEmitter, Emitter, Event } from '#/_base/event';
 import { IPluginUsageService, type PluginUsageChange } from '#/app/pluginUsage/pluginUsage';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
+import { IAgentStateService } from '#/agent/state/agentState';
+import { IEventDispatcher } from '#/state/eventDispatcher';
+import { PluginSessionStartEvent, pluginSessionStartSnapshotKey } from '#/agent/plugin/agentPluginOps';
 import { IAgentPluginService } from '#/agent/plugin/agentPlugin';
 import { IAgentToolSelectService } from '#/agent/toolSelect/toolSelect';
 import { AgentPluginService } from '#/agent/plugin/agentPluginService';
@@ -68,6 +71,54 @@ describe('AgentPluginService plugin session-start wiring', () => {
   afterEach(async () => {
     if (ctx !== undefined) await ctx.dispose();
     ctx = undefined;
+  });
+
+  it.each(['never', 'seen', 'inherited', 'imported', 'legacy', 'legacy-active'] as const)(
+    'neutralizes only potentially disclosed session starts across repeated compactions: %s', async (lineage) => {
+      ctx = createTestAgent({ autoConfigure: true }, appService(IPluginService, stubPluginService({ sessionStarts: [] })),
+        skillServices(new InMemorySkillCatalog()), agentService(IAgentPluginService, new SyncDescriptor(AgentPluginService)));
+      const plugins = ctx.get(IAgentPluginService);
+      const states = ctx.get(IAgentStateService);
+      const context = ctx.get(IAgentContextMemoryService);
+      await runInjectionBoundary(ctx);
+      if (lineage === 'seen') {
+        await ctx.get(IEventDispatcher).dispatch(new PluginSessionStartEvent({ content: 'Rendered but not delivered' }));
+        await ctx.get(IEventDispatcher).dispatch(new PluginSessionStartEvent({ content: null }));
+      } else if (lineage === 'legacy' || lineage === 'legacy-active') {
+        states.set(pluginSessionStartSnapshotKey, { initialized: true, content: lineage === 'legacy' ? undefined : 'Old' });
+      } else if (lineage !== 'never') {
+        context.append({ role: 'user', content: [{ type: 'text', text: 'Inherited' }], toolCalls: [],
+          origin: lineage === 'inherited' ? { kind: 'compaction_summary' } : USER_PROMPT_ORIGIN,
+          inheritedSeed: lineage === 'inherited' });
+      }
+      for (let index = 0; index < 2; index++) {
+        context.append({ role: 'user', id: `user-${index}`, origin: USER_PROMPT_ORIGIN, content: [{ type: 'text', text: 'Continue' }], toolCalls: [] });
+        context.applyCompaction({ summary: 'Summary', compactedCount: context.get().length, tokensBefore: 800 });
+        await plugins.refreshSessionStartAtSafeBoundary();
+        await plugins.refreshSessionStartAtSafeBoundary();
+        const messages = findPluginSessionStartEventMessages(ctx);
+        expect(messages).toHaveLength(lineage === 'never' ? 0 : 1);
+        if (lineage !== 'never') expect(messageText(messages[0]!)).toContain('no active plugin session starts');
+      }
+      if (lineage === 'legacy') expect(states.get(pluginSessionStartSnapshotKey).history).toBe('unknown');
+      if (lineage === 'seen' || lineage === 'legacy-active') expect(states.get(pluginSessionStartSnapshotKey).history).toBe('seen');
+    },
+  );
+
+  it.each(['standalone', 'capability_delta'])('neutralizes a visible %s even against an empty snapshot', async (carrier) => {
+    ctx = createTestAgent({ autoConfigure: true }, appService(IPluginService, stubPluginService({ sessionStarts: [] })),
+      skillServices(new InMemorySkillCatalog()), agentService(IAgentPluginService, new SyncDescriptor(AgentPluginService)));
+    ctx.get(IAgentPluginService);
+    await runInjectionBoundary(ctx);
+    const part = { variant: 'plugin_session_start', content: 'Old start' };
+    ctx.get(IAgentContextMemoryService).append({ role: 'user', content: [{ type: 'text', text: part.content }], toolCalls: [],
+      origin: carrier === 'standalone' ? { kind: 'injection', variant: part.variant }
+        : { kind: 'injection', variant: 'capability_delta', disclosure: { parts: [part] } } });
+    await runInjectionBoundary(ctx);
+    await runInjectionBoundary(ctx);
+    const messages = findPluginSessionStartEventMessages(ctx);
+    expect(messages).toHaveLength(2);
+    expect(messageText(messages[1]!)).toContain('no active plugin session starts');
   });
 
   it('injects the plugin session-start reminder through the real service registration', async () => {

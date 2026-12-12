@@ -67,6 +67,19 @@ describe('task-linked complete Memory worksets', () => {
     expect(snapshot.advisorRequest?.match(/\[m_example_\d+\]/g)).toHaveLength(20);
   });
 
+  it('adopts notes.next and a new generation without republishing equivalent complete units', async () => {
+    const snapshot = ix.get(IAgentMemorySnapshot);
+    notes = { next: `Review [${unit.id}]` };
+    const initial = await snapshot.refreshIfDirty('Continue');
+    expect(initial).toContain(unit.body);
+    notes = { next: `Publish [${unit.id}]` };
+    view = { generation: '2', entries: [unit] };
+    expect(await snapshot.refreshIfDirty('Continue')).toBeUndefined();
+    expect(snapshot.advisorRequest).toContain(notes.next);
+    expect(snapshot.projectionView?.generation).toBe('2');
+    expect(await snapshot.get()).toBe(initial);
+  });
+
   it('refreshes linked bodies while preserving inactive, expiry, scope, removal and off boundaries', async () => {
     notes = { files: `[${unit.id}]` };
     const snapshot = ix.get(IAgentMemorySnapshot);

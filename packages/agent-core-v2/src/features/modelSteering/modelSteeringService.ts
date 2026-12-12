@@ -10,6 +10,8 @@ import { readCognitionContent } from '#/agent/cognition/cognitionFiles';
 import { loadSteeringSources } from '#/agent/cognition/steeringBinding';
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
 import type { ContextMessage, PromptOrigin } from '#/agent/contextMemory/types';
+import { ContextSpliced } from '#/agent/contextMemory/contextEvents';
+import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentTaskService } from '#/agent/task/task';
 import { IAgentProfileService } from '#/agent/profile/profile';
 import { IAgentLoopService } from '#/agent/loop/loop';
@@ -90,6 +92,19 @@ export function countCoalescedSteps(history: readonly ContextMessage[], startInd
   return steps;
 }
 
+function isAdjacentReceipt(history: readonly ContextMessage[], startIndex: number): boolean {
+  let worked = false;
+  let received = false;
+  for (let index = startIndex; index < history.length; index++) {
+    const message = history[index]!;
+    if (message.origin?.kind === 'injection') continue;
+    if (message.role === 'assistant' && !worked && !received) worked = true;
+    else if (message.role === 'user' && message.origin?.kind === 'task' && worked && !received) received = true;
+    else return false;
+  }
+  return received;
+}
+
 function hasAssistantMessageSince(history: readonly ContextMessage[], startIndex: number): boolean {
   for (let i = Math.max(0, startIndex); i < history.length; i++) {
     if (history[i]!.role === 'assistant') return true;
@@ -111,6 +126,9 @@ function isNonConversationalOrigin(origin: PromptOrigin | undefined): boolean {
 export class AgentModelSteeringService extends Disposable implements IAgentModelSteeringService {
   declare readonly _serviceBrand: undefined;
   private lastStepId: string | undefined;
+  private stepSequence = 0;
+  private lastDefaultReceipt?: { readonly step: number; readonly disclosure: ModelSteeringDisclosure };
+  private turnOrigin?: PromptOrigin;
   private inStep = false;
   private unmaterializedSteps = 0;
   private trackedInjectedAt: number | null | undefined = undefined;
@@ -133,9 +151,15 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
     @IEventBus events: IEventBus,
     @IAgentTaskService private readonly tasks: IAgentTaskService,
     @ISessionMetadata private readonly metadata: ISessionMetadata,
+    @IAgentScopeContext private readonly agent: IAgentScopeContext,
   ) {
     super();
+    this._register(events.subscribe(ContextSpliced, (splice) => {
+      if (splice.deleteCount > 0) this.lastDefaultReceipt = undefined;
+    }));
     this._register(events.subscribe(TurnStarted, (event) => {
+      this.turnOrigin = event.origin;
+      if (event.origin.kind !== 'task') this.lastDefaultReceipt = undefined;
       this.turnId = event.turnId;
       if (event.origin.kind === 'retry') {
         if (this.activeSources.size === 0) {
@@ -153,6 +177,7 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
     this._register(loop.hooks.onWillBeginStep.register('model-steering.cadence', async ({ stepId, signal }, next) => {
       signal.throwIfAborted();
       const uniqueStep = stepId === undefined || stepId !== this.lastStepId;
+      if (uniqueStep) this.stepSequence++;
       this.inStep = uniqueStep;
       this.firedInCurrentStep = false;
       this.lastStepId = stepId;
@@ -173,6 +198,7 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
     isCompactionRearm,
     lastInjectedAt,
     lastDisclosure,
+    lastInjection,
   }: ContextInjectionContext<ModelSteeringDisclosure>): Promise<ContextInjectionResult<ModelSteeringDisclosure> | undefined> {
     if (this.trackedInjectedAt !== undefined && this.trackedInjectedAt !== lastInjectedAt) {
       this.unmaterializedSteps = 0;
@@ -180,7 +206,7 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
     this.trackedInjectedAt = lastInjectedAt;
     const binding = await this.profile.getCognitionBinding();
     const bindingKey = `${binding.modelAlias}:${binding.position}:${binding.revision}:${binding.contentRevision}`;
-    const { sources: inputSources, hasInput, hasUserInput } = this.readInputs(lastInjectedAt);
+    const { sources: inputSources, hasInput, hasUserInput, singleReceipt } = this.readInputs(lastInjectedAt);
     if (this.turnSources !== undefined) {
       this.activeSources = this.turnSources;
       this.turnSources = undefined;
@@ -251,23 +277,40 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
       texts.add(wrapSystemReminder(text));
       emittedSources.push(source);
     }
+    const prior = this.lastDefaultReceipt;
+    if (hasInput || isCompactionRearm) this.lastDefaultReceipt = undefined;
     if (texts.size === 0) return undefined;
+    const disclosure = { bindingKey, sources: emittedSources };
+    if (this.agent.agentId === 'main' && binding.position === 'main' && this.inStep && isNewTurn && !isCompactionRearm &&
+      singleReceipt && emittedSources.length === 1 && emittedSources[0] === 'task' && frozen?.task === undefined &&
+      binding.config?.steeringSources?.task === undefined && binding.config?.steeringOnTurn === undefined &&
+      binding.config?.steeringOnInput === undefined && binding.config?.steeringIntervalSteps === undefined &&
+      binding.config?.steeringSameSourceCooldownSteps === undefined) {
+      if (prior !== undefined && prior.step + 1 === this.stepSequence && prior.disclosure === lastDisclosure &&
+        lastDisclosure.bindingKey === bindingKey && lastInjection?.content.length === 1 &&
+        lastInjection.content[0]?.type === 'text' && texts.has(lastInjection.content[0].text) &&
+        stepsSinceLast === 1 && isAdjacentReceipt(history, sliceStart)) {
+        return undefined;
+      }
+      this.lastDefaultReceipt = { step: this.stepSequence, disclosure };
+    }
     this.firedInCurrentStep = true;
     this.unmaterializedSteps = 0;
     this.trackedInjectedAt = undefined;
     return {
       content: { message: { role: 'user', content: [...texts].map((text) => ({ type: 'text', text })) } },
-      disclosure: { bindingKey, sources: emittedSources },
+      disclosure,
     };
   }
 
-  private readInputs(lastInjectedAt: number | null): { sources: Set<SteeringInputSource>; hasInput: boolean; hasUserInput: boolean } {
+  private readInputs(lastInjectedAt: number | null) {
     const history = this.context.get();
     const tailIndex = this.observedTail === undefined ? -1 : history.indexOf(this.observedTail);
     const floor = Math.max(tailIndex, lastInjectedAt ?? -1);
     const sources = new Set<SteeringInputSource>();
     let hasInput = false;
     let hasUserInput = false;
+    let singleReceipt = false;
     let completedSubagentInput = false;
     const threadOrigins: PromptOrigin[] = [];
     for (let index = history.length - 1; index > floor; index--) {
@@ -275,6 +318,9 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
       if (message.role === 'assistant' && tailIndex < 0) break;
       if (message.role !== 'user' || isNonConversationalOrigin(message.origin)) continue;
       if (this.turnId !== undefined && message.source?.turnId !== undefined && message.source.turnId !== this.turnId) continue;
+      singleReceipt = !hasInput && message.origin?.kind === 'task' &&
+        (this.turnOrigin === undefined || (this.turnOrigin.kind === 'task' && this.turnOrigin.status === 'completed' &&
+          this.turnOrigin.taskId === message.origin.taskId && this.turnOrigin.notificationId === message.origin.notificationId));
       hasInput = true;
       hasUserInput ||= hasUserOrigin(message.origin);
       completedSubagentInput ||= this.isCompletedSubagentInput(message.origin);
@@ -286,7 +332,7 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
       this.threadOrigins = threadOrigins;
     }
     this.observedTail = history.at(-1);
-    return { sources, hasInput, hasUserInput };
+    return { sources, hasInput, hasUserInput, singleReceipt: singleReceipt && completedSubagentInput };
   }
 
   private isCompletedSubagentInput(origin: PromptOrigin | undefined): boolean {

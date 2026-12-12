@@ -114,6 +114,7 @@ export interface PromptSectionContribution {
     readonly modelAlias?: string;
     readonly workspaceRoot?: string;
     readonly trustTier?: ProviderTrustTier;
+    readonly toolContext?: 'cold' | 'active';
   }): string | undefined | Promise<string | undefined>;
 }
 

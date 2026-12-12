@@ -127,6 +127,35 @@ describe('AgentModelSteeringService', () => {
     expect(ctx.llmCalls).toHaveLength(1);
   });
 
+  it.each([
+    { policy: {}, counts: [1, 1, 2, 2] },
+    { policy: { steeringIntervalSteps: 0 }, counts: [1, 2, 3, 4] },
+    { policy: { steeringIntervalSteps: 2 }, counts: [1, 2, 3, 4] },
+    { policy: { steeringIntervalSteps: 4 }, counts: [1, 2, 3, 4] },
+    { policy: { steeringOnTurn: true }, counts: [1, 2, 3, 4] },
+    { policy: { steeringOnInput: true }, counts: [1, 2, 3, 4] },
+    { policy: { steeringSameSourceCooldownSteps: 0 }, counts: [1, 2, 3, 4] },
+    { policy: { steeringSources: { task: { mode: 'inherit' as const } } }, counts: [1, 2, 3, 4] },
+  ])('retains all verified results and skips at most one adjacent default cue: $policy', async ({ policy, counts }) => {
+    ctx = createTestAgent(homeDirServices(homeDir), appServices((reg) => {
+      reg.definePartialInstance(IAgentCollaborationMessageStore, { listPendingAgents: async () => [], nextQueued: async () => undefined });
+    }));
+    await bindModel(true, policy);
+    const tasks = ctx.get(IAgentTaskService);
+    for (const [index, count] of counts.entries()) {
+      const completion = createControlledPromise<{ result: string }>();
+      const id = tasks.registerTask(new SubagentTask({ agentId: `child-${index}`, profileName: 'worker', completion }, 'child', new AbortController()));
+      ctx.mockNextResponse({ type: 'text', text: 'Receipt consumed' });
+      const ended = ctx.untilTurnEnd();
+      completion.resolve({ result: `Result ${index}` });
+      await ended;
+      await ctx.get(IAgentLoopService).settled();
+      expect(tasks.getTask(id)?.receiptVerification).toBe('verified');
+      expect(JSON.stringify(ctx.llmCalls[index]?.history)).toContain(`Result ${index}`);
+      expect(steeringMessages(ctx.context)).toHaveLength(count);
+    }
+  });
+
   it.each(['agent', 'process'] as const)('restores a verified %s receipt without replay and inherits steering only for the child', async (kind) => {
     const persistence = createAgentTaskPersistence(homeDir);
     const taskId = 'agent-example1';

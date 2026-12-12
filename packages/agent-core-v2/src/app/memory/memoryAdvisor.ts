@@ -109,14 +109,12 @@ export class AgentMemoryAdvisor extends Service implements IAgentMemoryAdvisor {
       }),
     );
   }
-  private cancel(clearAdvice = true): void {
+  private cancel(): void {
     this.controller?.abort('aborted');
     this.controller = undefined;
     this.pending = undefined;
-    if (clearAdvice) {
-      this.completed = undefined;
-      this.snapshot.setAdvice?.(undefined);
-    }
+    this.completed = undefined;
+    this.snapshot.setAdvice?.(undefined);
   }
   private reset(): void {
     this.epoch++;
@@ -214,7 +212,11 @@ export class AgentMemoryAdvisor extends Service implements IAgentMemoryAdvisor {
       this.calls = 0;
     }
     const query = this.snapshot.advisorRequest ?? '';
-    if (query.trim() === '') return;
+    if (query.trim() === '') {
+      this.cancel();
+      this.fingerprint = '';
+      return;
+    }
     const fingerprint = JSON.stringify([
       query,
       this.snapshot.advisorRequestIdentity,
@@ -224,7 +226,7 @@ export class AgentMemoryAdvisor extends Service implements IAgentMemoryAdvisor {
       described.destination,
     ]);
     if (fingerprint !== this.fingerprint) {
-      this.cancel(false);
+      this.cancel();
       this.fingerprint = fingerprint;
       if (
         this.calls >= config.max_calls_per_turn ||

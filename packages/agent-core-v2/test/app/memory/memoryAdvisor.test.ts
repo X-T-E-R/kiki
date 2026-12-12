@@ -463,6 +463,25 @@ describe('Memory Advisor lifecycle and snapshot publication', () => {
     expect(f.published()).toBe(renderMemoryWorkingSet({ generation: 'g1', entries: f.entries() }, 'Need advice without literal overlap', 4_000, 1_000).text);
     expect(requests).toEqual(['old', 'new', 'new']);
   });
+  it('publishes the new lexical baseline when completed advice skipped that topic and the new bounded wait expires', async () => {
+    const gate = deferred<Awaited<ReturnType<IMemorySelector['call']>>>();
+    const f = fixture({ mode: 'select', publishRefreshOnly: true, wait: 50,
+      call: async (input) => input.query.startsWith('Need')
+        ? input.units.map((unit) => ({ handle: unit.handle,
+            use: input.stage === 'discover' ? 'read' : unit.text.includes('Lexical baseline') ? 'skip' : 'history' }))
+        : gate.promise,
+    });
+    await f.step();
+    expect(f.published()).toContain('use=history');
+    expect(f.published()).not.toContain('[m_lexical]');
+    const query = 'Review the lexical baseline for tomorrow';
+    f.setQuery(query);
+    await f.step(2);
+    expect(f.advisor.status().state).toBe('pending');
+    expect(f.published()).toContain('[m_lexical]');
+    expect(f.published()).toBe(renderMemoryWorkingSet({ generation: 'g1', entries: f.entries() }, query, 4000, 1000).text);
+    gate.resolve([]);
+  });
   it('drops old advice immediately on request changes and permits only the new single flight', async () => {
     const first = deferred<Awaited<ReturnType<IMemorySelector['call']>>>();
     const f = fixture({
