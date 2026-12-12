@@ -1499,6 +1499,7 @@ export interface AgentStateSnapshot {
             url: string;
             id?: string;
             name?: string;
+            originalFileId?: string;
             mimeType?: string;
             size?: number;
             attachment?: /* ContentPartAttachment — packages/agent-core-v2/src/kosong/contract/message.ts */ {
@@ -1897,6 +1898,7 @@ export interface AgentStateSnapshot {
           url: string;
           id?: string;
           name?: string;
+          originalFileId?: string;
           mimeType?: string;
           size?: number;
           attachment?: /* ContentPartAttachment — packages/agent-core-v2/src/kosong/contract/message.ts */ {
@@ -2223,6 +2225,7 @@ export interface AgentStateSnapshot {
             url: string;
             id?: string;
             name?: string;
+            originalFileId?: string;
             mimeType?: string;
             size?: number;
             attachment?: /* ContentPartAttachment — packages/agent-core-v2/src/kosong/contract/message.ts */ {
@@ -2559,6 +2562,7 @@ export interface AgentStateSnapshot {
         url: string;
         id?: string;
         name?: string;
+        originalFileId?: string;
         mimeType?: string;
         size?: number;
         attachment?: /* ContentPartAttachment — packages/agent-core-v2/src/kosong/contract/message.ts */ {
@@ -2677,6 +2681,7 @@ export interface AgentStateSnapshot {
           url: string;
           id?: string;
           name?: string;
+          originalFileId?: string;
           mimeType?: string;
           size?: number;
           attachment?: /* ContentPartAttachment — packages/agent-core-v2/src/kosong/contract/message.ts */ {
@@ -3265,6 +3270,7 @@ export interface AgentStateSnapshot {
           url: string;
           id?: string;
           name?: string;
+          originalFileId?: string;
           mimeType?: string;
           size?: number;
           attachment?: /* ContentPartAttachment — packages/agent-core-v2/src/kosong/contract/message.ts */ {
@@ -4558,6 +4564,7 @@ export interface AgentStateSnapshot {
       url: string;
       id?: string;
       name?: string;
+      originalFileId?: string;
       mimeType?: string;
       size?: number;
       attachment?: /* ContentPartAttachment — packages/agent-core-v2/src/kosong/contract/message.ts */ {
@@ -9033,6 +9040,7 @@ export interface AgentStateSnapshot {
             url: string;
             id?: string;
             name?: string;
+            originalFileId?: string;
             mimeType?: string;
             size?: number;
             attachment?: /* ContentPartAttachment — packages/agent-core-v2/src/kosong/contract/message.ts */ {
@@ -9151,6 +9159,7 @@ export interface AgentStateSnapshot {
               url: string;
               id?: string;
               name?: string;
+              originalFileId?: string;
               mimeType?: string;
               size?: number;
               attachment?: /* ContentPartAttachment — packages/agent-core-v2/src/kosong/contract/message.ts */ {

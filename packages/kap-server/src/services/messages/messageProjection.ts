@@ -21,9 +21,20 @@ function mapContentPart(part: ContextMessage['content'][number]): MessageContent
     }
     case 'image_url': {
       const ref = parseDaemonFileUrl(part.imageUrl.url);
+      const originalFileId = part.imageUrl.originalFileId;
       return ref !== undefined
-        ? { type: 'image', source: { kind: 'session_media', file_id: ref.fileId }, name: part.imageUrl.name }
-        : { type: 'image', source: { kind: 'url', url: part.imageUrl.url, id: part.imageUrl.id }, name: part.imageUrl.name };
+        ? {
+            type: 'image',
+            source: { kind: 'session_media', file_id: ref.fileId },
+            name: part.imageUrl.name,
+            ...(originalFileId !== undefined && originalFileId !== ref.fileId ? { original_file_id: originalFileId } : {}),
+          }
+        : {
+            type: 'image',
+            source: { kind: 'url', url: part.imageUrl.url, id: part.imageUrl.id },
+            name: part.imageUrl.name,
+            ...(originalFileId !== undefined ? { original_file_id: originalFileId } : {}),
+          };
     }
     case 'audio_url': {
       const ref = parseDaemonFileUrl(part.audioUrl.url);

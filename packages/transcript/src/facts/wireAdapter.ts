@@ -62,6 +62,7 @@ interface PendingSteerMedia {
   readonly kind: 'image' | 'video' | 'audio' | 'file';
   readonly mediaType?: string;
   readonly source?: AttachmentSource;
+  readonly originalFileId?: string;
   readonly name?: string;
   readonly size?: number;
 }
@@ -1794,6 +1795,7 @@ export class TranscriptWireAdapter {
           name: media.name,
           size: media.size,
           source: media.source,
+          originalFileId: media.originalFileId,
           owner: { kind: 'turn', turnId },
         },
       });
@@ -1902,6 +1904,7 @@ export class TranscriptWireAdapter {
             name: media.name,
             size: media.size,
             source: media.source,
+            originalFileId: media.originalFileId,
             owner: { kind: 'frame', turnId, stepId, frameId: steer.promptId },
           },
         });
@@ -2022,6 +2025,7 @@ export class TranscriptWireAdapter {
             name: media.name,
             size: media.size,
             source: media.source,
+            originalFileId: media.originalFileId,
             owner: { kind: 'turn', turnId },
           },
         });
@@ -2157,6 +2161,7 @@ export class TranscriptWireAdapter {
         op: 'attachment.upsert',
         attachment: {
           attachmentId, mediaType: media.mediaType ?? `${media.kind}/*`, name: media.name, size: media.size, source: media.source,
+          originalFileId: media.originalFileId,
           owner: openedTurn !== undefined ? { kind: 'turn', turnId: openedTurn.turnId }
             : turnId === undefined || stepId === undefined ? undefined : { kind: 'frame', turnId, stepId, frameId: messageId },
         },
@@ -2501,6 +2506,7 @@ export class TranscriptWireAdapter {
             name: media.name,
             size: media.size,
             source: media.source,
+            originalFileId: media.originalFileId,
             owner: { kind: 'frame', turnId, stepId, frameId: partId },
           },
         },
@@ -2701,6 +2707,7 @@ export class TranscriptWireAdapter {
           name: item.name,
           size: item.size,
           source: item.source,
+          originalFileId: item.originalFileId,
           owner: { kind: 'frame', turnId: hit.turnId, stepId: hit.stepId, frameId: hit.frame.frameId },
         },
       })),
@@ -3427,15 +3434,23 @@ function mediaOf(value: Readonly<Record<string, unknown>> | undefined): PendingS
     ?? stringOf(resourceLink?.['mimeType']) ?? (kind === undefined ? undefined : `${kind}/*`);
   const fileId = stringOf(attachment?.['fileId']) ?? stringOf(attachment?.['file_id'])
     ?? stringOf(ref?.['fileId']) ?? stringOf(ref?.['file_id']) ?? stringOf(value?.['file_id']);
+  const rawOriginalFileId = kind === 'image'
+    ? stringOf(ref?.['originalFileId']) ?? stringOf(value?.['original_file_id']) ?? stringOf(value?.['originalFileId'])
+    : undefined;
   if (kind === undefined || mimeType === undefined) return undefined;
-  if (fileId !== undefined) return { kind, mediaType: mimeType, source: { kind: 'session_media', fileId }, name, size };
+  if (fileId !== undefined) {
+    const originalFileId = rawOriginalFileId !== undefined && rawOriginalFileId !== fileId ? rawOriginalFileId : undefined;
+    return { kind, mediaType: mimeType, source: { kind: 'session_media', fileId }, originalFileId, name, size };
+  }
   const url = mediaUrlFromPart(value)?.url ?? stringOf(ref?.['url']) ?? stringOf(value?.['uri']) ?? stringOf(resourceLink?.['uri']);
-  if (url === undefined) return { kind, mediaType: mimeType, source: undefined, name, size };
+  if (url === undefined) return { kind, mediaType: mimeType, source: undefined, originalFileId: rawOriginalFileId, name, size };
   const daemonRef = sessionMediaIdFromBlobUrl(url) ?? parseDaemonFileRefFileId(url);
+  const originalFileId = rawOriginalFileId !== undefined && rawOriginalFileId !== daemonRef ? rawOriginalFileId : undefined;
   return {
     kind,
     mediaType: mimeType,
     source: daemonRef === undefined ? { kind: 'url', url } : { kind: 'session_media', fileId: daemonRef },
+    originalFileId,
     name,
     size: size ?? dataUrlSize(url),
   };

@@ -43,7 +43,9 @@ import { MAIN_AGENT_ID, type AgentTurnOutcome } from '../agentTree';
 import { isModelSwitchQueueId, modelSwitchQueueId } from '../modelSwitchQueue';
 import { describeError } from '../../util/errorText';
 import {
+  applyImageCompressionOriginalPaths,
   classifyTranscriptText,
+  extractImageCompressionOriginalPaths,
   isThreadWatchOrigin,
   mergeMediaWithPresentation,
   originFromRecord,
@@ -481,25 +483,42 @@ function mediaFromAttachmentIds(
     // `image/*` is the adapter's placeholder, not a real type.
     const mime = attachment.mediaType.endsWith('/*') ? undefined : attachment.mediaType;
     const extra = { name: attachment.name, mime, size: attachment.size };
+    const attachmentOriginalFileId = kind === 'image' ? attachment.originalFileId : undefined;
     if (source === undefined && attachment.detailRef !== undefined && agentId !== undefined) {
-      media.push({ kind, ...extra, detail: { agentId, attachmentId: attachment.attachmentId } });
+      media.push({
+        kind,
+        ...extra,
+        ...(attachmentOriginalFileId !== undefined ? { originalFileId: attachmentOriginalFileId } : {}),
+        detail: { agentId, attachmentId: attachment.attachmentId },
+      });
       continue;
     }
     if (source?.kind === 'url' && kind !== 'file') {
       // Earlier user messages come back from history as `blobref:` / `kimi-file:`
       // urls; resolve them to session media instead of a dead <img src>.
       const ref = mediaRefFromUrl(kind, source.url, extra);
-      media.push(
-        ref.blobHash !== undefined && agentId !== undefined
-          ? { ...ref, fileId: `blobref:${agentId}:${ref.blobHash}` }
-          : ref,
-      );
+      const resolvedFileId = ref.blobHash !== undefined && agentId !== undefined ? `blobref:${agentId}:${ref.blobHash}` : ref.fileId;
+      const originalFileId =
+        attachmentOriginalFileId !== undefined && attachmentOriginalFileId !== resolvedFileId
+          ? attachmentOriginalFileId
+          : undefined;
+      media.push({
+        ...ref,
+        ...(resolvedFileId !== undefined ? { fileId: resolvedFileId } : {}),
+        ...(originalFileId !== undefined ? { originalFileId } : {}),
+      });
       continue;
     }
+    const fileId = source?.kind === 'file' || source?.kind === 'session_media' ? source.fileId : undefined;
+    const originalFileId =
+      attachmentOriginalFileId !== undefined && attachmentOriginalFileId !== fileId
+        ? attachmentOriginalFileId
+        : undefined;
     media.push({
       kind,
       url: source?.kind === 'url' ? source.url : undefined,
-      fileId: source?.kind === 'file' || source?.kind === 'session_media' ? source.fileId : undefined,
+      fileId,
+      ...(originalFileId !== undefined ? { originalFileId } : {}),
       ...extra,
     });
   }
@@ -509,8 +528,9 @@ function mediaFromAttachmentIds(
 function mediaWithPresentation(
   media: readonly MediaRef[] | undefined,
   presentation: UserBlock['presentation'],
+  text?: string,
 ): readonly MediaRef[] | undefined {
-  const refs = mergeMediaWithPresentation(media, presentation);
+  const refs = mergeMediaWithPresentation(media, presentation, text);
   return refs.length > 0 ? refs : undefined;
 }
 
@@ -4342,7 +4362,7 @@ export function agentTranscriptToBlocks(
               Array.isArray(payload['attachmentIds']) ? payload['attachmentIds'].filter((id): id is string => typeof id === 'string') : undefined,
               attachmentsById,
               response.agent_id,
-            ), presentation),
+            ), presentation, text),
           });
           for (const block of delivery) deliveryBlocks.add(block);
           destination.push(...delivery);
@@ -4387,7 +4407,7 @@ export function agentTranscriptToBlocks(
     const turnPromptId = (item as { readonly promptId?: string }).promptId ?? identity.promptId;
     const turnMedia = mediaWithPresentation(mediaFromAttachmentIds(
       (item as { attachmentIds?: readonly string[] }).attachmentIds, attachmentsById, response.agent_id,
-    ), turnPresentation);
+    ), turnPresentation, item.prompt);
     const promptPending = (item as ContentWindow).contentRefs?.some((ref) => ['prompt', 'presentation', 'origin', 'attachmentIds'].includes(String(ref.path[0]))) === true;
     let projectedTurnPrompt = false;
     let openingPromptIndex: number | undefined;
@@ -4525,7 +4545,7 @@ export function agentTranscriptToBlocks(
                     (frame as { attachmentIds?: readonly string[] }).attachmentIds,
                     attachmentsById,
                     response.agent_id,
-                  ), framePresentation),
+                  ), framePresentation, frame.text),
                 }),
               );
               break;
@@ -4632,6 +4652,7 @@ export function agentTranscriptToBlocks(
               status: frame.state === 'error' ? 'error' : frame.state === 'interrupted' ? 'stopped' : frame.state,
               output: frame.output ?? frame.error,
               outputPending: (frame as ContentWindow).contentRefs?.some((ref) => ref.path[0] === 'output'),
+              note: frame.note,
               media: mediaFromAttachmentIds(
                 (frame as { readonly attachmentIds?: readonly string[] }).attachmentIds,
                 attachmentsById,
@@ -5029,7 +5050,7 @@ export function agentTranscriptToBlocks(
     interactionWindowBounds,
   );
   const withQuestions = reconcileQuestionTaskNotifications(
-    mergeTaskNotifications(placePromptContextAfterUser(withInteractions, response.items)),
+    mergeTaskNotifications(enrichUserMediaFromCompressionReminders(placePromptContextAfterUser(withInteractions, response.items))),
     tasks,
   );
   return mergeResponseThinking(foldConsecutiveMarkerDividers(keepLatestExecutorReadings(withQuestions)));
@@ -5174,6 +5195,63 @@ function placePromptContextAfterUser(blocks: readonly Block[], items: AgentTrans
     moved.add(index);
   }
   return blocks.flatMap((block, index) => moved.has(index) ? [] : [block, ...(afterUser.get(index) ?? [])]);
+}
+
+function enrichUserMediaFromCompressionReminders(blocks: Block[]): Block[] {
+  const compressionSources: { readonly block: SystemReminderBlock | SystemBlock; readonly paths: readonly string[] }[] = [];
+  for (const block of blocks) {
+    const isCompressionReminder =
+      (block.kind === 'system-reminder' && block.variant === 'image_compression') ||
+      (block.kind === 'system' && block.originVariant === 'image_compression');
+    if (!isCompressionReminder) continue;
+    const paths = extractImageCompressionOriginalPaths(block.text);
+    if (paths.length > 0) compressionSources.push({ block, paths });
+  }
+  if (compressionSources.length === 0) return blocks;
+
+  const usersByPrompt = new Map<string, number[]>();
+  const usersByMessage = new Map<string, number[]>();
+  const openingUsers = new Map<string, number>();
+  for (const [index, block] of blocks.entries()) {
+    if (block.kind !== 'user' || block.media === undefined || block.media.length === 0) continue;
+    for (const [id, users] of [[block.promptId, usersByPrompt], [block.userMessageId, usersByMessage]] as const) {
+      if (id === undefined) continue;
+      const indices = users.get(id) ?? [];
+      indices.push(index);
+      users.set(id, indices);
+    }
+    if (block.turnId !== undefined && !openingUsers.has(block.turnId)) {
+      openingUsers.set(block.turnId, index);
+    }
+  }
+
+  const pathsByHost = new Map<number, string[]>();
+  for (const { block, paths } of compressionSources) {
+    let host: number | undefined;
+    if (block.ownerPromptId !== undefined) {
+      const candidates = usersByPrompt.get(block.ownerPromptId) ?? usersByMessage.get(block.ownerPromptId) ?? [];
+      const sameTurn = candidates.filter((candidate) => block.turnId !== undefined && sameTurnId(blockTurnId(blocks[candidate]!), block.turnId));
+      host = candidates.length === 1 ? candidates[0] : sameTurn.length === 1 ? sameTurn[0] : undefined;
+    } else if (block.turnId !== undefined) {
+      host = openingUsers.get(block.turnId);
+    }
+    if (host === undefined) continue;
+    const list = pathsByHost.get(host) ?? [];
+    list.push(...paths);
+    pathsByHost.set(host, list);
+  }
+  if (pathsByHost.size === 0) return blocks;
+
+  let changed = false;
+  const next = blocks.map((block, index): Block => {
+    const paths = pathsByHost.get(index);
+    if (paths === undefined || block.kind !== 'user' || block.media === undefined) return block;
+    const enriched = applyImageCompressionOriginalPaths(block.media, paths);
+    if (enriched === block.media) return block;
+    changed = true;
+    return { ...block, media: enriched };
+  });
+  return changed ? next : blocks;
 }
 
 /**

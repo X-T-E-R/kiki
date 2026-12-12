@@ -18,11 +18,22 @@ export async function materializePromptDaemonRefs(
   for (const part of content) {
     deps.signal?.throwIfAborted();
     const daemonPart = daemonFileRefFromPart(part);
-    if (daemonPart === undefined) continue;
-    await materializeRef(deps, daemonPart.ref.fileId).catch((_error: unknown) => {
-      deps.signal?.throwIfAborted();
-      return undefined;
-    });
+    if (daemonPart !== undefined) {
+      await materializeRef(deps, daemonPart.ref.fileId).catch((_error: unknown) => {
+        deps.signal?.throwIfAborted();
+        return undefined;
+      });
+    }
+    if (
+      part.type === 'image_url' &&
+      part.imageUrl.originalFileId !== undefined &&
+      part.imageUrl.originalFileId !== daemonPart?.ref.fileId
+    ) {
+      await materializeRef(deps, part.imageUrl.originalFileId).catch((_error: unknown) => {
+        deps.signal?.throwIfAborted();
+        return undefined;
+      });
+    }
   }
 }
 

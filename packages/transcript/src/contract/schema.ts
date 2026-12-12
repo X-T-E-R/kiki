@@ -498,6 +498,7 @@ export const attachmentSchema = z.object({
       z.object({ kind: z.literal('session_media'), fileId: z.string() }),
     ])
     .optional(),
+  originalFileId: z.string().optional(),
   owner: transcriptAnchorSchema.optional(),
   placeholder: z.string().optional(),
 });

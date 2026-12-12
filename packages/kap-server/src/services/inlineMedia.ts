@@ -143,7 +143,19 @@ export function projectInlineToolMedia(value: unknown, path: ContentRef['path'],
   const address = Buffer.from(JSON.stringify({ source: frameSource, path: framePath })).toString('base64url');
   const fileId = `inline-content:${agentId}:${address}:${contentRevision(media.url)}`;
   const name = source.kind === 'prompt' ? (value as { name?: unknown }).name : undefined;
-  return { type: media.kind, source: { kind: 'session_media', file_id: fileId }, name: typeof name === 'string' ? name : undefined };
+  const originalFileId = media.kind === 'image'
+    ? typeof (value as { original_file_id?: unknown }).original_file_id === 'string'
+      ? (value as { original_file_id: string }).original_file_id
+      : typeof (value as { imageUrl?: { originalFileId?: unknown } }).imageUrl?.originalFileId === 'string'
+        ? (value as { imageUrl: { originalFileId: string } }).imageUrl.originalFileId
+        : undefined
+    : undefined;
+  return {
+    type: media.kind,
+    source: { kind: 'session_media', file_id: fileId },
+    name: typeof name === 'string' ? name : undefined,
+    ...(originalFileId !== undefined && originalFileId !== fileId ? { original_file_id: originalFileId } : {}),
+  };
 }
 
 export function isInlineMediaAddress(source: ContentSource, path: ContentRef['path']): boolean {

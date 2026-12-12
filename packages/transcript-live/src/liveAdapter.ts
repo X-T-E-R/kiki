@@ -479,6 +479,7 @@ export class AgentTranscriptLiveAdapter {
       kind: 'image' | 'video' | 'audio';
       fileId: string;
       name?: string;
+      originalFileId?: string;
     }[];
   }): TranscriptOperation[] {
     const n = event.turnId;
@@ -503,6 +504,10 @@ export class AgentTranscriptLiveAdapter {
         mediaType: `${input.kind}/*`,
         name: input.name,
         source: { kind: 'session_media', fileId: input.fileId },
+        originalFileId:
+          input.kind === 'image' && input.originalFileId !== undefined && input.originalFileId !== input.fileId
+            ? input.originalFileId
+            : undefined,
         owner: { kind: 'turn', turnId },
       };
       ops.push({ op: 'attachment.upsert', attachment });
@@ -831,6 +836,7 @@ export class AgentTranscriptLiveAdapter {
             name: media.name,
             size: media.size,
             source: media.source,
+            originalFileId: media.originalFileId,
             owner: { kind: 'frame', turnId, stepId: step.stepId, frameId },
           },
         });
@@ -1125,11 +1131,13 @@ export class AgentTranscriptLiveAdapter {
     time?: number;
     toolCallId: string;
     output: unknown;
+    note?: string;
     isError?: boolean;
   }): TranscriptOperation[] {
     const hit = this.adoptToolFrame(event.toolCallId) ?? this.toolFrames.get(event.toolCallId);
     if (hit === undefined) return [];
     const isError = event.isError === true;
+    const note = typeof event.note === 'string' && event.note.trim().length > 0 ? event.note : undefined;
     const media = contentPartMediaList(event.output);
     const attachmentIds = media.length === 0
       ? hit.frame.attachmentIds
@@ -1140,6 +1148,7 @@ export class AgentTranscriptLiveAdapter {
       output: event.output,
       attachmentIds,
       error: isError && typeof event.output === 'string' ? event.output : undefined,
+      note,
       endedAt: event.time === undefined ? nowIso() : epochMsToIso(event.time),
     };
     this.toolFrames.set(event.toolCallId, { ...hit, frame });
@@ -1151,6 +1160,7 @@ export class AgentTranscriptLiveAdapter {
         name: item.name,
         size: item.size,
         source: item.source,
+        originalFileId: item.originalFileId,
         owner: { kind: 'frame', turnId: hit.turnId, stepId: hit.stepId, frameId: hit.frame.frameId },
       },
     }));
@@ -2283,6 +2293,7 @@ function mapTaskKind(kind: string): TranscriptTask['kind'] {
 interface LiveContentMedia {
   readonly mediaType: string;
   readonly source?: AttachmentSource;
+  readonly originalFileId?: string;
   readonly name?: string;
   readonly size?: number;
 }
@@ -2336,12 +2347,17 @@ function contentPartMedia(value: unknown): LiveContentMedia | undefined {
   if (kind === undefined) return undefined;
   const url = mediaUrlFromPart(part)?.url ?? stringValue(nested?.['url']);
   const managedId = fileId ?? (url === undefined ? undefined : sessionMediaIdFromBlobUrl(url) ?? parseDaemonFileRefFileId(url));
+  const rawOriginalFileId = kind === 'image'
+    ? stringValue(nested?.['originalFileId']) ?? stringValue(part['original_file_id']) ?? stringValue(part['originalFileId'])
+    : undefined;
+  const originalFileId = rawOriginalFileId !== undefined && rawOriginalFileId !== managedId ? rawOriginalFileId : undefined;
   const source = managedId === undefined
     ? url === undefined ? undefined : { kind: 'url' as const, url }
     : { kind: 'session_media' as const, fileId: managedId };
   return {
     mediaType: mimeType ?? `${kind}/*`,
     source,
+    originalFileId,
     name: stringValue(metadata?.['name']) ?? stringValue(nested?.['name']) ?? stringValue(part['name']),
     size: numberValue(metadata?.['size']) ?? numberValue(nested?.['size']),
   };

@@ -158,7 +158,12 @@ export function imageDownloadFailureText(error: unknown, t: (key: I18nKey) => st
  * brokered spaces never fail on unwhitelisted `/api/fs:content`.
  */
 export async function streamMediaSourceToSink(
-  item: { readonly path?: string; readonly fileId?: string },
+  item: {
+    readonly path?: string;
+    readonly fileId?: string;
+    readonly originalPath?: string;
+    readonly originalFileId?: string;
+  },
   client: MediaDownloadClient,
   sessionId: string | undefined,
   consume: (chunk: Uint8Array, progress: { bytes: number; totalBytes?: number }) => Promise<void>,
@@ -168,24 +173,22 @@ export async function streamMediaSourceToSink(
   const localKikiComputer = options?.localKikiComputer;
   const workspaceRoot = options?.workspaceRoot;
   const remoteBrokered = options?.remoteBrokered;
-  const hasSessionFile = item.fileId !== undefined && sessionId !== undefined;
   const readOptions = { ...(typeof client.readingOptions === 'function' ? client.readingOptions() : {}), signal };
+  const canUseSessionFs = sessionId !== undefined && typeof client.fsRead === 'function';
 
-  if (hasSessionFile && localKikiComputer === false) {
-    await client.downloadSessionMedia(sessionId!, item.fileId!, consume, readOptions);
-    return;
-  }
-
-  if (item.path !== undefined) {
-    const canUseSessionFs = sessionId !== undefined && typeof client.fsRead === 'function';
+  const streamSingleHostPath = async (
+    targetPath: string,
+    targetConsume: typeof consume,
+    fallbackSessionFileId?: string,
+  ): Promise<void> => {
     const streamWorkspaceBytes = async () => {
       const { bytes } = await readPreviewFileBytes(
         client,
-        item.path!,
+        targetPath,
         { sessionId, workspaceRoot, localKikiComputer, remoteBrokered },
         { signal },
       );
-      await consume(bytes, { bytes: bytes.byteLength, totalBytes: bytes.byteLength });
+      await targetConsume(bytes, { bytes: bytes.byteLength, totalBytes: bytes.byteLength });
     };
 
     if (localKikiComputer === false && canUseSessionFs) {
@@ -194,12 +197,12 @@ export async function streamMediaSourceToSink(
     }
 
     try {
-      await client.downloadHostFile(item.path, consume, readOptions);
+      await client.downloadHostFile(targetPath, targetConsume, readOptions);
       return;
     } catch (error) {
       if (isRemoteUnavailableError(error)) {
-        if (hasSessionFile) {
-          await client.downloadSessionMedia(sessionId!, item.fileId!, consume, readOptions);
+        if (fallbackSessionFileId !== undefined && sessionId !== undefined) {
+          await client.downloadSessionMedia(sessionId, fallbackSessionFileId, targetConsume, readOptions);
           return;
         }
         if (canUseSessionFs) {
@@ -209,6 +212,51 @@ export async function streamMediaSourceToSink(
       }
       throw error;
     }
+  };
+
+  const hasOriginalSession =
+    item.originalFileId !== undefined && item.originalFileId !== item.fileId && sessionId !== undefined;
+  const hasOriginalPath = item.originalPath !== undefined && item.originalPath !== item.path;
+  const hasPrimarySource = (item.fileId !== undefined && sessionId !== undefined) || item.path !== undefined;
+
+  if (hasOriginalSession || hasOriginalPath) {
+    let wroteBytes = false;
+    const trackedConsume: typeof consume = async (chunk, progress) => {
+      if (chunk.byteLength > 0) wroteBytes = true;
+      await consume(chunk, progress);
+    };
+    let lastError: Error | undefined;
+    const originalAttempts: (() => Promise<void>)[] = [];
+    if (hasOriginalSession) {
+      originalAttempts.push(async () => {
+        await client.downloadSessionMedia(sessionId!, item.originalFileId!, trackedConsume, readOptions);
+      });
+    }
+    if (hasOriginalPath) {
+      originalAttempts.push(() => streamSingleHostPath(item.originalPath!, trackedConsume));
+    }
+    for (const attempt of originalAttempts) {
+      try {
+        await attempt();
+        return;
+      } catch (error) {
+        if (signal?.aborted === true || wroteBytes) throw error;
+        lastError = error instanceof Error ? error : new Error(String(error), { cause: error });
+      }
+    }
+    if (!hasPrimarySource && lastError !== undefined) throw lastError;
+  }
+
+  const hasSessionFile = item.fileId !== undefined && sessionId !== undefined;
+
+  if (hasSessionFile && localKikiComputer === false) {
+    await client.downloadSessionMedia(sessionId!, item.fileId!, consume, readOptions);
+    return;
+  }
+
+  if (item.path !== undefined) {
+    await streamSingleHostPath(item.path, consume, hasSessionFile ? item.fileId : undefined);
+    return;
   }
 
   if (hasSessionFile) {
@@ -223,7 +271,7 @@ export async function streamMediaSourceToSink(
  * user cancelled the picker, true when the bytes landed.
  */
 export async function saveMediaToDisk(
-  item: { url?: string; path?: string; fileId?: string },
+  item: { url?: string; path?: string; fileId?: string; originalPath?: string; originalFileId?: string },
   downloadName: string,
   host: MediaSaveHost,
   client: MediaDownloadClient | undefined,
@@ -235,22 +283,43 @@ export async function saveMediaToDisk(
   // the host save sink (the desktop's native save dialog, or the browser's
   // picker/anchor). A bare URL has no canonical source to stream, so it falls
   // through to the same URL fetch the lightbox uses.
-  if ((item.path !== undefined || (item.fileId !== undefined && sessionId !== undefined)) && client !== undefined) {
+  const hasStreamSource =
+    client !== undefined &&
+    (item.path !== undefined ||
+      item.originalPath !== undefined ||
+      ((item.fileId !== undefined || item.originalFileId !== undefined) && sessionId !== undefined));
+  if (hasStreamSource) {
     const opened = await imageDownloadStep('write', () => host.openSaveSink !== undefined ? host.openSaveSink(downloadName)
       : host.saveBlob !== undefined ? Promise.resolve(bufferedSaveSink((blob) => host.saveBlob!(blob, downloadName)))
         : browserSaveSink(downloadName));
     if (opened === null) return false;
     const sink = imageDownloadSink(opened);
+    let wroteBytes = false;
     try {
       await imageDownloadStep('read', () => streamMediaSourceToSink(
         item,
         client,
         sessionId,
-        async (chunk) => { await sink.write(chunk); },
+        async (chunk) => {
+          if (chunk.byteLength > 0) wroteBytes = true;
+          await sink.write(chunk);
+        },
         { signal, ...scope },
       ));
       return await sink.close();
     } catch (error) {
+      if (!wroteBytes && signal?.aborted !== true && item.url !== undefined && item.fileId === undefined && item.path === undefined) {
+        try {
+          const response = await fetch(item.url, { signal });
+          if (response.ok) {
+            const bytes = new Uint8Array(await response.arrayBuffer());
+            await sink.write(bytes);
+            return await sink.close();
+          }
+        } catch {
+          // Fall through to abort and report the original stream failure.
+        }
+      }
       await sink.abort().catch(() => {});
       throw error;
     }

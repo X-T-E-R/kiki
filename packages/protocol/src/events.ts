@@ -857,7 +857,7 @@ export interface TurnStartedEvent {
   /** The prompt record id when the turn was opened by a prompt submission. */
   readonly promptId?: string;
   /** Session-media references carried by the prompt (transcript attachments). */
-  readonly promptAttachments?: readonly { kind: 'image' | 'video' | 'audio'; fileId: string }[];
+  readonly promptAttachments?: readonly { kind: 'image' | 'video' | 'audio'; fileId: string; originalFileId?: string }[];
 }
 
 export interface TurnEndedEvent {
@@ -2158,7 +2158,7 @@ export const turnStartedEventSchema = z.object({
   prompt: z.string().optional(),
   promptId: z.string().optional(),
   promptAttachments: z
-    .array(z.object({ kind: z.enum(['image', 'video', 'audio']), fileId: z.string() }))
+    .array(z.object({ kind: z.enum(['image', 'video', 'audio']), fileId: z.string(), originalFileId: z.string().optional() }))
     .optional(),
 }) satisfies z.ZodType<TurnStartedEvent>;
 

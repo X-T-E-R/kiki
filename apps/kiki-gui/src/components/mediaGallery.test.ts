@@ -241,4 +241,82 @@ describe('gallery order', () => {
       { id: 'main:file:real-5', order: [0, 1, 3] },
     ]);
   });
+
+  it('attaches originalPath only to full-image downsampled local ReadMediaFile blocks, never to region crops or SSH reads', () => {
+    const hashA = '1'.repeat(64);
+    const hashB = '2'.repeat(64);
+    const hashC = '3'.repeat(64);
+    const downsampledBlock: ToolBlock = {
+      kind: 'tool',
+      id: 'tool-downsampled',
+      toolCallId: 'c-down',
+      name: 'ReadMediaFile',
+      status: 'done',
+      argsText: '',
+      args: { path: '/work/big.png' },
+      display: undefined,
+      description: undefined,
+      output: [
+        { type: 'text', text: '<image path="/work/big.png">' },
+        { type: 'image_url', imageUrl: { url: `blobref:image/jpeg;${hashA}` } },
+        { type: 'text', text: '</image>' },
+      ],
+      note: '<system>Read image file. The attached image was downsampled to 2000x1500 pixels (image/jpeg, 180.0 KB).</system>',
+      isError: false,
+      durationMs: undefined,
+      progressText: undefined,
+    };
+    const cropBlock: ToolBlock = {
+      kind: 'tool',
+      id: 'tool-crop',
+      toolCallId: 'c-crop',
+      name: 'ReadMediaFile',
+      status: 'done',
+      argsText: '',
+      args: { path: '/work/big.png', region: { x: 10, y: 10, width: 200, height: 200 } },
+      display: undefined,
+      description: undefined,
+      output: [
+        { type: 'text', text: '<image path="/work/big.png">' },
+        { type: 'image_url', imageUrl: { url: `blobref:image/png;${hashB}` } },
+        { type: 'text', text: '</image>' },
+      ],
+      note: '<system>Showing region (x=10, y=10, width=200, height=200) of the original image (4000x3000 pixels).</system>',
+      isError: false,
+      durationMs: undefined,
+      progressText: undefined,
+    };
+    const sshBlock: ToolBlock = {
+      kind: 'tool',
+      id: 'tool-ssh',
+      toolCallId: 'c-ssh',
+      name: 'ReadMediaFile',
+      status: 'done',
+      argsText: '',
+      args: { path: '/remote/big.png', host: 'gpu-1' },
+      display: undefined,
+      description: undefined,
+      output: [
+        { type: 'text', text: '<image path="/remote/big.png">' },
+        { type: 'image_url', imageUrl: { url: `blobref:image/jpeg;${hashC}` } },
+        { type: 'text', text: '</image>' },
+      ],
+      note: '<system>The attached image was downsampled to 2000x1500 pixels.</system>',
+      isError: false,
+      durationMs: undefined,
+      progressText: undefined,
+    };
+
+    const images = blockGalleryImages([downsampledBlock, cropBlock, sshBlock], 'main');
+    expect(images).toHaveLength(3);
+    expect(images[0]?.item).toMatchObject({
+      fileId: `blobref:main:${hashA}`,
+      path: undefined,
+      originalPath: '/work/big.png',
+    });
+    expect(images[1]?.item.fileId).toBe(`blobref:main:${hashB}`);
+    expect(images[1]?.item.originalPath).toBeUndefined();
+    expect(images[2]?.item.fileId).toBe(`blobref:main:${hashC}`);
+    expect(images[2]?.item.originalPath).toBeUndefined();
+  });
 });

@@ -395,4 +395,126 @@ describe('0.6.1 resolveModelDisplay (scoped catalog & disambiguation)', () => {
     const notices = projected.blocks.filter((block): block is NoticeBlock => block.kind === 'notice');
     expect(notices.map((n) => n.markerKind)).toEqual(['context.clear', 'model.switch']);
   });
+
+  it('projects originalFileId from attachments, recovers historical compressed originals from attachment notices and sibling image_compression reminders, and propagates tool notes', () => {
+    const origUuid = 'f_12345678-1234-1234-1234-123456789abc';
+    const inlineOrigUuid = 'f_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const noticeText = `Attached image "photo.png" (image/png, 4096 bytes): /session/attachments/${origUuid}-photo.png`;
+    const uncompressedNoticeText = 'Attached image "small.png" (image/png, 512 bytes): /session/attachments/f_small_1-small.png';
+    const compressionReminder = `[Image compressed: 4000x3000 PNG -> 2000x1500 JPEG. The uncompressed original is saved at "/session/attachments/${inlineOrigUuid}-pasted.png"; inspect it if fine detail matters.]`;
+
+    const projected = projectAgentTranscriptView(createViewState('session_original_image'), 'main', {
+      items: [
+        {
+          kind: 'turn',
+          turnId: 't1',
+          ordinal: 1,
+          state: 'completed',
+          origin: { kind: 'user' },
+          promptId: 'p-1',
+          prompt: `${noticeText}\n${uncompressedNoticeText}\nLook at these`,
+          presentation: {
+            spans: [
+              {
+                start: 0,
+                end: noticeText.length,
+                kind: 'attachment',
+                attachment: { path: `/session/attachments/${origUuid}-photo.png`, name: 'photo.png', mime: 'image/png', size: 4096 },
+              },
+              {
+                start: noticeText.length + 1,
+                end: noticeText.length + 1 + uncompressedNoticeText.length,
+                kind: 'attachment',
+                attachment: { path: '/session/attachments/f_small_1-small.png', name: 'small.png', mime: 'image/png', size: 512 },
+              },
+            ],
+          },
+          attachmentIds: ['t1.att1', 't1.att2', 't1.att3'],
+          startedAt: '2026-12-13T00:00:00.000Z',
+          endedAt: '2026-12-13T00:00:05.000Z',
+          steps: [
+            {
+              kind: 'step',
+              turnId: 't1',
+              stepId: 't1.s1',
+              ordinal: 1,
+              state: 'completed',
+              frames: [
+                {
+                  kind: 'text',
+                  frameId: 't1.s1.rem',
+                  role: 'user',
+                  text: compressionReminder,
+                  origin: { kind: 'injection', variant: 'image_compression', ownerPromptId: 'p-1' },
+                },
+                {
+                  kind: 'tool',
+                  frameId: 't1.s1.tool1',
+                  toolCallId: 'tc-read-img',
+                  name: 'ReadMediaFile',
+                  state: 'done',
+                  input: { path: '/workspace/huge.png' },
+                  output: [{ type: 'text', text: '<image path="/workspace/huge.png">' }],
+                  note: '<system>The attached image was downsampled to 2000x1500 pixels.</system>',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      tasks: [],
+      interactions: [],
+      attachments: [
+        {
+          attachmentId: 't1.att1',
+          mediaType: 'image/jpeg',
+          name: 'photo.png',
+          source: { kind: 'session_media', fileId: 'f_compressed_legacy' },
+        },
+        {
+          attachmentId: 't1.att2',
+          mediaType: 'image/png',
+          name: 'small.png',
+          source: { kind: 'session_media', fileId: 'f_small_1' },
+        },
+        {
+          attachmentId: 't1.att3',
+          mediaType: 'image/jpeg',
+          name: 'pasted.png',
+          source: { kind: 'url', url: 'data:image/jpeg;base64,/9j/4AAQ' },
+        },
+      ],
+      todos: [],
+      prompts: [],
+      meta: {},
+      hasMoreOlder: false,
+    });
+
+    const userBlock = projected.blocks.find((block) => block.kind === 'user');
+    expect(userBlock?.kind).toBe('user');
+    if (userBlock?.kind !== 'user') throw new Error('expected user block');
+    expect(userBlock.media).toHaveLength(3);
+    // Legacy compressed upload recovers originalFileId + originalPath from attachment notice
+    expect(userBlock.media?.[0]).toMatchObject({
+      fileId: 'f_compressed_legacy',
+      originalFileId: origUuid,
+      originalPath: `/session/attachments/${origUuid}-photo.png`,
+    });
+    // Uncompressed upload matching fileId must NOT get false originalFileId/originalPath
+    expect(userBlock.media?.[1]).toMatchObject({
+      fileId: 'f_small_1',
+    });
+    expect(userBlock.media?.[1]?.originalFileId).toBeUndefined();
+    expect(userBlock.media?.[1]?.originalPath).toBeUndefined();
+    // Legacy inline base64 compressed image recovers originalPath + originalFileId from sibling image_compression reminder
+    expect(userBlock.media?.[2]).toMatchObject({
+      originalFileId: inlineOrigUuid,
+      originalPath: `/session/attachments/${inlineOrigUuid}-pasted.png`,
+    });
+
+    const toolBlock = projected.blocks.find((block) => block.kind === 'tool');
+    expect(toolBlock?.kind).toBe('tool');
+    if (toolBlock?.kind !== 'tool') throw new Error('expected tool block');
+    expect(toolBlock.note).toContain('The attached image was downsampled to 2000x1500 pixels.');
+  });
 });

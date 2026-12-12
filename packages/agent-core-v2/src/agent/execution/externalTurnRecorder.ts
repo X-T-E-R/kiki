@@ -806,15 +806,16 @@ export class ExternalTurnRecorder {
       summarized = true;
     }
     if (summarized) this.losses.add('tool_output_summary_only');
+    const note = summarized
+      ? 'External tool output summarized from external executor content'
+      : undefined;
     this.#context.appendLoopEvent({
       type: 'tool.result',
       toolCallId: tool.namespacedId,
       result: {
         output,
         isError,
-        note: summarized
-          ? 'External tool output summarized from external executor content'
-          : undefined,
+        note,
         errorCode: isError ? event.errorCode : undefined,
       },
       parentUuid: `${this.stepId}:tool:${event.toolCallId}`,
@@ -825,6 +826,7 @@ export class ExternalTurnRecorder {
         turnId: this.turnId,
         toolCallId: tool.namespacedId,
         output,
+        note,
         isError,
         synthetic: true,
       }),

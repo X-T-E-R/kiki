@@ -54,6 +54,8 @@ export const imageContentSchema = /* @__PURE__ */ z.object({
   source: imageSourceSchema,
   // Original filename, when the caller (or the stored media it references) knows one.
   name: z.string().min(1).optional(),
+  // Uncompressed original session media id when `source` holds a Kiki-compressed copy.
+  original_file_id: z.string().min(1).optional(),
 });
 export type ImageContent = z.infer<typeof imageContentSchema>;
 
@@ -105,6 +107,7 @@ const streamAttachmentSchema = /* @__PURE__ */ z.object({
 });
 const streamMediaUrlSchema = /* @__PURE__ */ z.object({
   url: z.string(), id: z.string().optional(), name: z.string().optional(),
+  originalFileId: z.string().optional(),
   mimeType: z.string().optional(), size: z.number().optional(), attachment: streamAttachmentSchema.optional(),
 });
 

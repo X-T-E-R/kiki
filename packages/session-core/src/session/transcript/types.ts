@@ -268,6 +268,8 @@ export interface ToolBlock {
   readonly output: unknown;
   /** The tool output has an unread canonical continuation; its preview is not a receipt. */
   readonly outputPending?: boolean;
+  /** Side-channel system note returned with the tool result (e.g. ReadMediaFile downsample/crop metadata). */
+  readonly note?: string;
   /**
    * Media this call produced, taken from the frame's canonical attachment
    * references. An external harness reports its result bodies as attachment

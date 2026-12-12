@@ -2,6 +2,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
+import { deflateSync } from 'node:zlib';
 
 import { expect, it, vi } from 'vitest';
 
@@ -332,5 +333,158 @@ it('keeps generated prompt context and attachment notices hidden while preservin
   } finally {
     await preparedMedia?.discard();
     if (tempDir !== undefined) await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let index = 0; index < bytes.length; index += 1) {
+    crc ^= bytes[index]!;
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Uint8Array): Buffer {
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(data.byteLength, 0);
+  head.write(type, 4, 'ascii');
+  const body = Buffer.from(data);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([head.subarray(4), body])), 0);
+  return Buffer.concat([head, body, crc]);
+}
+
+function solidRgbPng(width: number, height: number): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const rowSize = 1 + width * 3;
+  const raw = Buffer.alloc(rowSize * height);
+  for (let y = 0; y < height; y += 1) {
+    const rowStart = y * rowSize;
+    raw[rowStart] = 0;
+    for (let x = 0; x < width; x += 1) {
+      const pixel = rowStart + 1 + x * 3;
+      raw[pixel] = 0x33;
+      raw[pixel + 1] = 0x66;
+      raw[pixel + 2] = 0xcc;
+    }
+  }
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', deflateSync(raw)),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+it('preserves uncompressed original_file_id for compressed uploaded and inline base64 images while keeping model inputs compressed', async () => {
+  const candidateRoot = fileURLToPath(new URL('../../../../../', import.meta.url));
+  const scratchRoot = join(candidateRoot, '.tmp');
+  await mkdir(scratchRoot, { recursive: true });
+  const tempDir = await mkdtemp(join(scratchRoot, 'prompt-compressed-original-'));
+  const sessionRecords = new Map<string, { name: string; mediaType: string; bytes: Buffer }>();
+  const sessionMedia: ISessionMediaStore = {
+    _serviceBrand: undefined,
+    pathFor: () => undefined,
+    resolveDisplayPath: async () => undefined,
+    read: async () => undefined,
+    open: vi.fn(async (fileId: string) => {
+      const file = sessionRecords.get(fileId);
+      return file === undefined ? undefined : {
+        name: file.name,
+        mediaType: file.mediaType,
+        size: file.bytes.byteLength,
+        stream: async function* () { yield file.bytes; },
+      };
+    }),
+    materialize: vi.fn(async (input) => {
+      let bytes: Buffer;
+      if (input.data !== undefined) {
+        bytes = Buffer.from(input.data);
+      } else {
+        const chunks: Buffer[] = [];
+        for await (const chunk of input.stream()) chunks.push(Buffer.from(chunk));
+        bytes = Buffer.concat(chunks);
+      }
+      sessionRecords.set(input.fileId, {
+        name: input.name,
+        mediaType: input.mimeType,
+        bytes,
+      });
+      return join(tempDir, input.fileId);
+    }),
+  };
+  let preparedUpload: Awaited<ReturnType<typeof resolvePromptMediaFiles>> | undefined;
+  let preparedInline: Awaited<ReturnType<typeof resolvePromptMediaFiles>> | undefined;
+  try {
+    const oversizedPng = solidRgbPng(2200, 12);
+    const files = mockFileService();
+    const upload = await files.save(Readable.from(oversizedPng), 'panorama.png', { mimeType: 'image/png' });
+
+    preparedUpload = await resolvePromptMediaFiles(
+      [{ type: 'image', source: { kind: 'file', file_id: upload.id }, name: 'panorama.png' }],
+      files,
+      tempDir,
+      { sessionMedia, resolveAttachmentsDir: async () => tempDir },
+    );
+    const uploadImage = preparedUpload.content.find((part) => part.type === 'image');
+    expect(uploadImage?.type).toBe('image');
+    if (uploadImage?.type !== 'image' || uploadImage.source.kind !== 'url') {
+      throw new Error('expected compressed upload url part');
+    }
+    expect(uploadImage.source.url).not.toBe(`kimi-file://${upload.id}`);
+    expect(uploadImage.original_file_id).toBe(upload.id);
+    expect(sessionRecords.get(upload.id)?.bytes).toEqual(oversizedPng);
+
+    const uploadCoreParts = contentToCoreParts(preparedUpload.content);
+    const uploadCoreImage = uploadCoreParts.find((part) => part.type === 'image_url');
+    expect(uploadCoreImage?.type).toBe('image_url');
+    if (uploadCoreImage?.type !== 'image_url') throw new Error('expected image_url core part');
+    expect(uploadCoreImage.imageUrl.url).toBe(uploadImage.source.url);
+    expect(uploadCoreImage.imageUrl.originalFileId).toBe(upload.id);
+
+    const uploadProjected = projectMessageContent(projectPromptContentParts(uploadCoreParts));
+    expect(uploadProjected.media).toHaveLength(1);
+    expect(uploadProjected.media[0]).toMatchObject({
+      kind: 'image',
+      originalFileId: upload.id,
+      originalPath: join(tempDir, `${upload.id}-panorama.png`),
+    });
+    expect(uploadProjected.media[0]?.fileId).not.toBe(upload.id);
+
+    preparedInline = await resolvePromptMediaFiles(
+      [{
+        type: 'image',
+        source: { kind: 'base64', media_type: 'image/png', data: oversizedPng.toString('base64') },
+        name: 'pasted.png',
+      }],
+      files,
+      tempDir,
+      { sessionMedia, resolveAttachmentsDir: async () => tempDir },
+    );
+    const inlineImage = preparedInline.content.find((part) => part.type === 'image');
+    expect(inlineImage?.type).toBe('image');
+    if (inlineImage?.type !== 'image' || inlineImage.source.kind !== 'base64') {
+      throw new Error('expected compressed base64 part');
+    }
+    expect(inlineImage.original_file_id).toMatch(/^f_[0-9a-f-]{36}$/iu);
+    expect(sessionRecords.get(inlineImage.original_file_id!)?.bytes).toEqual(oversizedPng);
+    expect(inlineImage.source.data).not.toBe(oversizedPng.toString('base64'));
+
+    const inlineCoreParts = contentToCoreParts(preparedInline.content);
+    const inlineCoreImage = inlineCoreParts.find((part) => part.type === 'image_url');
+    expect(inlineCoreImage?.type).toBe('image_url');
+    if (inlineCoreImage?.type !== 'image_url') throw new Error('expected inline image_url core part');
+    expect(inlineCoreImage.imageUrl.originalFileId).toBe(inlineImage.original_file_id);
+  } finally {
+    await preparedUpload?.discard();
+    await preparedInline?.discard();
+    await rm(tempDir, { recursive: true, force: true });
   }
 });

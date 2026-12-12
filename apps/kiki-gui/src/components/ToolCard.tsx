@@ -12,7 +12,7 @@ import { memo, useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { ToolInputDisplay } from '@kiki/protocol';
 import type { I18nKey } from '@kiki/session-core/i18n';
 
-import { extractToolOutputMedia, toolResultMedia, type MediaRef } from '@kiki/session-core/composer/media';
+import { enrichDownsampledToolMedia, extractToolOutputMedia, toolResultMedia, type MediaRef } from '@kiki/session-core/composer/media';
 import { findToolCardRendererSlot, resolvePluginLocalizedText } from '@kiki/session-core';
 import { isMemoryToolName, type ToolBlock } from '@kiki/session-core/session';
 import { describeError, extractEditSource, diffStat } from '@kiki/session-core/util';
@@ -435,10 +435,12 @@ function ExternalOutput({ output, agentId, island = false }: { output: unknown; 
 }
 
 /** The result well: engine content parts, canonical result media, or both. */
-function OutputView({ output, media, agentId, outputPending = false, island = false, external = false, superseded = false }: {
+function OutputView({ output, media, args, note, agentId, outputPending = false, island = false, external = false, superseded = false }: {
   output: unknown;
   /** Canonical result media from the frame's own attachment references. */
   media?: readonly MediaRef[];
+  args?: unknown;
+  note?: string;
   agentId: string;
   outputPending?: boolean;
   island?: boolean;
@@ -454,7 +456,10 @@ function OutputView({ output, media, agentId, outputPending = false, island = fa
   const mediaOutput = output === undefined || output === null ? undefined : extractToolOutputMedia(output);
   // A result that carries both the reference and the part reports one file
   // twice; `toolResultMedia` folds them so the well draws each image once.
-  const resultMedia = toolResultMedia(media, mediaOutput?.media, agentId, true, outputPending);
+  const resultMedia = enrichDownsampledToolMedia(
+    toolResultMedia(media, mediaOutput?.media, agentId, true, outputPending),
+    { args, note },
+  );
   const resultList = resultMedia.length > 0 ? <MediaPartList media={resultMedia} agentId={agentId} /> : null;
   if (mediaOutput !== undefined) {
     return (
@@ -727,7 +732,7 @@ ${engineError}`;
         ? undefined
         : time.formatDuration(frameDuration);
   const inputWell = <ToolRecordField block={block} agentId={agentId} field="input" />;
-  const outputWell = <ToolRecordField block={block} agentId={agentId} field="output"><OutputView output={block.output} media={block.media} agentId={agentId} outputPending={block.outputPending} external={external} superseded={superseded} /></ToolRecordField>;
+  const outputWell = <ToolRecordField block={block} agentId={agentId} field="output"><OutputView output={block.output} media={block.media} args={block.args} note={block.note} agentId={agentId} outputPending={block.outputPending} external={external} superseded={superseded} /></ToolRecordField>;
 
   if (semantics !== undefined) {
     // One skeleton for every built-in tool: the verb, what it acted on, the
@@ -850,7 +855,7 @@ ${engineError}`;
                 command={block.display.command}
                 cwd={block.display.cwd}
                 output={
-                  block.output !== undefined ? <OutputView output={block.output} media={block.media} agentId={agentId} outputPending={block.outputPending} island external={external} superseded={superseded} /> : undefined
+                  block.output !== undefined ? <OutputView output={block.output} media={block.media} args={block.args} note={block.note} agentId={agentId} outputPending={block.outputPending} island external={external} superseded={superseded} /> : undefined
                 }
               />
               {/* Controls stay on paper under the island: the command line and

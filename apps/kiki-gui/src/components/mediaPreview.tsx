@@ -171,7 +171,9 @@ function sameGalleryMediaRef(a: MediaRef, b: MediaRef): boolean {
     a === b || (
       a.kind === b.kind &&
       a.fileId === b.fileId &&
+      a.originalFileId === b.originalFileId &&
       a.path === b.path &&
+      a.originalPath === b.originalPath &&
       a.url === b.url &&
       a.name === b.name &&
       a.mime === b.mime &&

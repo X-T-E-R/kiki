@@ -123,6 +123,95 @@ describe('AgentTranscriptLiveAdapter', () => {
     ]);
   });
 
+  it('projects originalFileId on prompt attachments and tool result notes in live and wire adapters', () => {
+    const liveAdapter = new AgentTranscriptLiveAdapter('main');
+    const liveTurnOps = liveAdapter.map(
+      ev({
+        type: 'turn.started',
+        turnId: 1,
+        origin: { kind: 'user' },
+        prompt: 'Check photo',
+        promptAttachments: [
+          { kind: 'image', fileId: 'f_comp', name: 'photo.png', originalFileId: 'f_orig' },
+          { kind: 'image', fileId: 'f_same', name: 'small.png', originalFileId: 'f_same' },
+        ],
+      }),
+    );
+    expect(liveTurnOps).toContainEqual(
+      expect.objectContaining({
+        op: 'attachment.upsert',
+        attachment: expect.objectContaining({
+          attachmentId: 't1.att1',
+          source: { kind: 'session_media', fileId: 'f_comp' },
+          originalFileId: 'f_orig',
+        }),
+      }),
+    );
+    const sameAttachmentOp = liveTurnOps.find(
+      (op) => op.op === 'attachment.upsert' && op.attachment.attachmentId === 't1.att2',
+    );
+    expect(sameAttachmentOp?.op === 'attachment.upsert' ? sameAttachmentOp.attachment.originalFileId : 'missing').toBeUndefined();
+
+    liveAdapter.map(ev({ type: 'turn.step.started', turnId: 1, step: 1 }));
+    liveAdapter.map(
+      ev({
+        type: 'tool.call.started',
+        turnId: 1,
+        toolCallId: 'tc-1',
+        name: 'ReadMediaFile',
+        args: { path: '/work/big.png' },
+      }),
+    );
+    const toolResultOps = liveAdapter.map(
+      ev({
+        type: 'tool.result',
+        turnId: 1,
+        toolCallId: 'tc-1',
+        output: [{ type: 'text', text: '<image path="/work/big.png">' }],
+        note: '<system>The attached image was downsampled to 2000x1500 pixels.</system>',
+      }),
+    );
+    expect(toolResultOps).toContainEqual(
+      expect.objectContaining({
+        op: 'frame.upsert',
+        frame: expect.objectContaining({
+          kind: 'tool',
+          toolCallId: 'tc-1',
+          note: '<system>The attached image was downsampled to 2000x1500 pixels.</system>',
+        }),
+      }),
+    );
+
+    const wireAdapter = new TranscriptWireAdapter('main');
+    const wireFacts = wireAdapter.add({
+      type: 'turn.prompt',
+      turnId: 1,
+      promptId: 'p-wire-1',
+      origin: { kind: 'user' },
+      input: [
+        {
+          type: 'image_url',
+          imageUrl: {
+            url: 'kimi-file://f_comp',
+            id: 'f_comp',
+            name: 'photo.png',
+            originalFileId: 'f_orig',
+          },
+        },
+      ],
+    });
+    const wireAttachmentOps = wireFacts.flatMap((fact) => fact.operations).filter((op) => op.op === 'attachment.upsert');
+    expect(wireAttachmentOps).toContainEqual(
+      expect.objectContaining({
+        op: 'attachment.upsert',
+        attachment: expect.objectContaining({
+          source: { kind: 'session_media', fileId: 'f_comp' },
+          originalFileId: 'f_orig',
+        }),
+      }),
+    );
+  });
+
   it('carries deferred-append timing and revision through the queue lifecycle', () => {
     const liveAdapter = new AgentTranscriptLiveAdapter('main');
     const tx = new AgentTranscript('main');

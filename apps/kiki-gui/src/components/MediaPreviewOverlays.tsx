@@ -499,22 +499,35 @@ function GalleryLightbox({
   const remoteBrokered = connection?.connectionSource === 'remote' || client?.isBrokeredRemote === true;
   const preview = useMediaPreview();
   const hostPath = image.item.path === undefined ? undefined : resolveHostPath(image.item.path, preview?.cwd);
+  const originalHostPath = image.item.originalPath === undefined ? undefined : resolveHostPath(image.item.originalPath, preview?.cwd);
+  const originalFileId =
+    image.item.originalFileId !== undefined && image.item.originalFileId !== image.item.fileId
+      ? image.item.originalFileId
+      : undefined;
   const [retry, setRetry] = useState({ id: image.id, attempt: 0 });
+  const canReadSessionMedia =
+    sessionId !== undefined && typeof (client as { readSessionMediaBytes?: unknown } | undefined)?.readSessionMediaBytes === 'function';
+  const canReadHostMedia =
+    typeof (client as { readHostFileBytes?: unknown } | undefined)?.readHostFileBytes === 'function' ||
+    (sessionId !== undefined && typeof (client as { fsRead?: unknown } | undefined)?.fsRead === 'function');
   const hasCanonicalSource =
-    (sessionId !== undefined && image.item.fileId !== undefined && typeof (client as { readSessionMediaBytes?: unknown } | undefined)?.readSessionMediaBytes === 'function') ||
-    (hostPath !== undefined && (
-      typeof (client as { readHostFileBytes?: unknown } | undefined)?.readHostFileBytes === 'function' ||
-      (sessionId !== undefined && typeof (client as { fsRead?: unknown } | undefined)?.fsRead === 'function')
-    ));
+    (canReadSessionMedia && (image.item.fileId !== undefined || originalFileId !== undefined)) ||
+    (canReadHostMedia && (hostPath !== undefined || originalHostPath !== undefined));
+  const hasDirectFallbackUrl =
+    image.item.fileId === undefined && hostPath === undefined && image.item.url !== undefined;
   const retryAttempt = retry.id === image.id ? retry.attempt : 0;
   const load = useSessionMedia(image.item, sessionId, hasCanonicalSource, false, retryAttempt);
   const bytes = load.status === 'ready' ? load.bytes : undefined;
-  const mime = bytes === undefined ? image.item.mime : resolveImageMime(bytes, load.status === 'ready' ? load.mime : image.item.mime) ?? image.item.mime;
+  const mime =
+    bytes === undefined
+      ? image.item.mime
+      : resolveImageMime(bytes, load.status === 'ready' ? load.mime : image.item.mime) ??
+        (load.status === 'ready' ? load.mime : image.item.mime);
   const typedSrc = useTypedImageUrl(bytes, load.status === 'ready' ? load.mime : undefined);
   const externalSeedSrc = hasCanonicalSource && seededSrc?.startsWith('blob:') === true ? undefined : seededSrc;
   const previewFallbackSrc = load.status === 'failed'
-    ? undefined
-    : (externalSeedSrc ?? (load.status !== 'ready' ? load.thumbnailUrl : undefined));
+    ? (hasDirectFallbackUrl ? image.item.url : undefined)
+    : (externalSeedSrc ?? (load.status !== 'ready' ? (load.thumbnailUrl ?? (hasDirectFallbackUrl ? image.item.url : undefined)) : undefined));
   const fullSrc = hasCanonicalSource
     ? (load.status === 'ready' ? (typedSrc ?? load.url) : undefined)
     : (externalSeedSrc ?? image.item.url);
@@ -522,30 +535,46 @@ function GalleryLightbox({
   const size = load.status === 'ready' ? load.bytes.byteLength : image.item.size;
   const isLoading = src === undefined && hasCanonicalSource && load.status === 'loading';
   const isFailed = src === undefined && hasCanonicalSource && load.status === 'failed';
+  const effectiveSourcePath =
+    load.status === 'ready'
+      ? (load.resolvedOriginal === true
+          ? (load.resolvedPath ?? originalHostPath ?? hostPath)
+          : (load.resolvedPath ?? hostPath))
+      : (originalHostPath ?? hostPath);
 
   const onSaveOriginal = useMemo(() => {
-    if (client === undefined || (hostPath === undefined && (sessionId === undefined || image.item.fileId === undefined))) return undefined;
+    if (hasDirectFallbackUrl && load.status === 'failed') return undefined;
+    const hasStreamableSource =
+      client !== undefined &&
+      (hostPath !== undefined ||
+        originalHostPath !== undefined ||
+        (sessionId !== undefined && (image.item.fileId !== undefined || originalFileId !== undefined)));
+    if (!hasStreamableSource) return undefined;
     return async (sink: HostSaveSink, signal: AbortSignal, onProgress: (bytes: number, total?: number) => void) => {
       const consume = async (chunk: Uint8Array, progress: { bytes: number; totalBytes?: number }) => {
         await sink.write(chunk);
         onProgress(progress.bytes, progress.totalBytes);
       };
+      const source =
+        load.status === 'ready' && load.resolvedOriginal === false
+          ? { path: load.resolvedPath ?? hostPath, fileId: load.resolvedFileId ?? image.item.fileId }
+          : { path: hostPath, fileId: image.item.fileId, originalPath: originalHostPath, originalFileId };
       await streamMediaSourceToSink(
-        { path: hostPath, fileId: image.item.fileId },
+        source,
         client as Parameters<typeof streamMediaSourceToSink>[1],
         sessionId,
         consume,
         { signal, localKikiComputer, workspaceRoot: preview?.cwd, remoteBrokered },
       );
     };
-  }, [client, sessionId, hostPath, image.item.fileId, localKikiComputer, preview?.cwd, remoteBrokered]);
+  }, [client, sessionId, hostPath, originalHostPath, image.item.fileId, originalFileId, hasDirectFallbackUrl, load.status, load.status === 'ready' ? load.resolvedOriginal : undefined, load.status === 'ready' ? load.resolvedPath : undefined, load.status === 'ready' ? load.resolvedFileId : undefined, localKikiComputer, preview?.cwd, remoteBrokered]);
 
   const thumbnails = useMemo<readonly MediaLightboxThumbnail[] | undefined>(
     () => (images.length > 1
       ? images.map((entry, entryIndex) => ({
           id: entry.occurrenceId ?? `${entry.id}:${entryIndex}`,
           src: entry.item.url,
-          label: safeImagePreviewName({ name: entry.item.name, path: entry.item.path }),
+          label: safeImagePreviewName({ name: entry.item.name, path: entry.item.originalPath ?? entry.item.path }),
         }))
       : undefined),
     [images],
@@ -554,7 +583,7 @@ function GalleryLightbox({
   const resolvedName = safeImagePreviewName({
     name: image.item.name,
     metadataName: load.status === 'ready' ? load.name : undefined,
-    path: image.item.path,
+    path: effectiveSourcePath ?? image.item.path,
   });
   const fallbackLabel = imagePreviewLabel({ name: resolvedName }, t('media.image'));
 
@@ -568,7 +597,7 @@ function GalleryLightbox({
           src={src}
           identity={image.id}
           name={resolvedName}
-          sourcePath={hostPath}
+          sourcePath={effectiveSourcePath}
           linkUrl={httpImageLink(image.item.url)}
           outcomeKey={mediaOutcomeKey({ ...image.item, sessionId })}
           localKikiComputer={localKikiComputer}
