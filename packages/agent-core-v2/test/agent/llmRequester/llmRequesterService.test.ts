@@ -29,6 +29,7 @@ import {
 import { AgentContextProjectorService } from '#/agent/contextProjector/contextProjectorService';
 import { AgentMemorySnapshot, IAgentMemorySnapshot } from '#/app/memory/memorySnapshot';
 import { IAgentCognitionAnchorService } from '#/agent/cognition/cognitionAnchor';
+import { LlmRequest, llmRequestTraceKey } from '#/agent/llmRequester/llmRequestOps';
 import {
   AgentLLMRequesterService,
   KIKI_INFINITE_RETRY_ENV,
@@ -305,7 +306,6 @@ function createService(
     readonly promptRefresh?: () => Promise<void>;
     readonly systemPrompt?: () => string;
     readonly tools?: readonly ToolInfo[];
-    readonly advertisedProfiles?: ReadonlyMap<string, { line: string; signature: string }>;
     readonly sectionChanges?: Emitter<ConfigChangedEvent>;
     readonly catalogReads?: { value: number };
     readonly transportModel?: { value: Model };
@@ -402,16 +402,6 @@ function createService(
   const tools = {
     list: () => options.tools ?? [],
     resolve: (name: string) => {
-      if (name === 'AgentRun' && options.advertisedProfiles !== undefined) {
-        return {
-          name: 'AgentRun',
-          foregroundPolicy: 'instant' as const,
-          description: '',
-          parameters: {},
-          resolveExecution: () => ({ isError: true as const, output: 'not used' }),
-          advertisedProfileDescriptions: () => options.advertisedProfiles!,
-        };
-      }
       if (options.realToolSelect) {
         const entry = options.tools?.find((candidate) => candidate.name === name);
         if (entry !== undefined) {
@@ -1104,28 +1094,31 @@ describe('AgentLLMRequesterService native tool and shared prompt preparation', (
     });
   });
 
-  it('records only profiles actually advertised by the request schema and none when AgentRun is absent', async () => {
+  it('stops scraping AgentRun descriptions for live advertisedProfiles while preserving legacy LlmRequest wire replay decoding', async () => {
     const line = '- explore: Scoped evidence';
-    const advertisedProfiles = new Map([
-      ['explore', { line, signature: 'visible-signature' }],
-      ['hidden', { line: '- hidden: Not shown', signature: 'hidden-signature' }],
-    ]);
-    const { service, records } = createService(createRequester({ value: 0 }, null), undefined, {
-      tools: [{ name: 'AgentRun', source: 'builtin', description: `Launch\n${line}`, parameters: {} }], advertisedProfiles,
+    const { service, records, states, dispatcher } = createService(createRequester({ value: 0 }, null), undefined, {
+      tools: [{ name: 'AgentRun', source: 'builtin', description: `Launch\n${line}`, parameters: {} }],
     });
     await service.request({ source: { type: 'turn', turnId: 1, step: 1 } });
     await service.request({ source: { type: 'turn', turnId: 1, step: 2 } });
-    await service.request({ tools: [], source: { type: 'operation', requestKind: 'test' } });
-    await service.request({ source: { type: 'turn', turnId: 2, step: 1 } });
     const requests = records.filter((record) => record.type === 'llm.request');
-    expect(requests[0]?.['advertisedProfiles']).toEqual([{ name: 'explore', line, signature: 'visible-signature' }]);
-    expect(requests[0]?.['advertisedProfilesHash']).toEqual(expect.any(String));
+    expect(requests[0]?.['advertisedProfiles']).toBeUndefined();
+    expect(requests[0]?.['advertisedProfilesHash']).toBeUndefined();
     expect(requests[1]?.['advertisedProfiles']).toBeUndefined();
-    expect(requests[1]?.['advertisedProfilesHash']).toBe(requests[0]?.['advertisedProfilesHash']);
-    expect(requests[2]?.['advertisedProfiles']).toBeUndefined();
-    expect(requests[2]?.['advertisedProfilesHash']).toBeUndefined();
-    expect(requests[3]?.['advertisedProfiles']).toEqual([{ name: 'explore', line, signature: 'visible-signature' }]);
-    expect(requests[3]?.['advertisedProfilesHash']).toBe(requests[0]?.['advertisedProfilesHash']);
+
+    await dispatcher.dispatch(new LlmRequest({
+      kind: 'loop',
+      provider: 'openai',
+      model: 'mock-model',
+      toolSelect: false,
+      systemPromptHash: 'h1',
+      toolsHash: 't1',
+      messageCount: 1,
+      advertisedProfiles: [{ name: 'explore', line, signature: 'legacy-sig' }],
+      advertisedProfilesHash: 'legacy-hash',
+    }));
+    expect(states.get(llmRequestTraceKey).advertisedProfiles).toEqual([{ name: 'explore', line, signature: 'legacy-sig' }]);
+    expect(states.get(llmRequestTraceKey).advertisedProfilesHash).toBe('legacy-hash');
   });
 
   it('deduplicates dynamic systemPrompt bodies across steps while re-emitting on unseen hashes', async () => {
@@ -1149,14 +1142,13 @@ describe('AgentLLMRequesterService native tool and shared prompt preparation', (
     expect(requests[3]?.['systemPrompt']).toBeUndefined();
     expect(requests[3]?.['systemPromptHash']).toBe(requests[0]?.['systemPromptHash']);
   });
-  it.each(['main', 'standalone-child'])('sends lane schema, freshly prepared descriptions and shared guidance once for %s', async (agentId) => {
+  it.each(['main', 'standalone-child'])('sends lane schema, static WebSearch description, custom description and shared guidance once for %s without calling prepareToolDescriptions in requester', async (agentId) => {
     const inputs: ModelRequestInput[] = [];
-    let description = 'not prepared';
-    const prepare = vi.fn(async () => { description = 'Default: exa.search; available sync: gma.research (typed research answer)'; });
+    const prepare = vi.fn(async () => undefined);
     const promptConfig = { value: { variables: { search_guidance: 'Prefer native GMA SSE.' }, overrides: { fields: { 'system.shared': 'ALL_AGENTS', 'tool.web-search.description': 'CUSTOM SEARCH', 'tool.web-search.guidance': '${search_guidance}' } } } };
     const { service } = createService(createRequester({ value: 0 }, null, [], inputs), undefined, {
       agentId, nativeWebSearch: true, promptConfig,
-      nbSearch: { prepareToolDescriptions: prepare, toolDescription: () => description },
+      nbSearch: { prepareToolDescriptions: prepare },
     });
     await service.request({ source: { type: 'turn', turnId: 1, step: 1 } });
     await service.request({ source: { type: 'turn', turnId: 1, step: 2 } });
@@ -1170,11 +1162,11 @@ describe('AgentLLMRequesterService native tool and shared prompt preparation', (
       expect(validate({ action: 'read', job_id: '00000000-0000-4000-8000-000000000001', page_size: 2 })).toBe(true);
       expect(validate({ query: 'example', unknown_field: true })).toBe(false);
       expect(search?.description).toContain('CUSTOM SEARCH');
-      expect(search?.description).toContain('available sync: gma.research');
+      expect(search?.description).toContain('Native nb-search runtime');
       expect(search?.description).toContain('Prefer native GMA SSE.');
       expect(search?.description).not.toContain('not prepared');
     }
-    expect(prepare).toHaveBeenCalledTimes(2);
+    expect(prepare).not.toHaveBeenCalled();
   });
 
   it('omits disabled-tool guidance and preserves explicit overrides while refreshing configured variables next request', async () => {
@@ -5133,7 +5125,7 @@ describe.each([
       await didSend;
       await vi.advanceTimersByTimeAsync(600_001);
       await vi.waitFor(() => { expect(onAttemptRetry).toHaveBeenCalledTimes(1); });
-      await vi.advanceTimersByTimeAsync(1000);
+      await vi.advanceTimersByTimeAsync(5_000);
       expect((await result).message.content).toEqual([{ type: 'text', text: 'recovered' }]);
       expect(sent).toEqual([encoding, encoding]);
       expect(onAttemptRetry).toHaveBeenCalledTimes(1);

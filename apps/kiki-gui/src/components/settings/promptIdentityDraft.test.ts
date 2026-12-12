@@ -76,4 +76,21 @@ describe('prompt identity drafts', () => {
     draft.main.content.mode = '';
     expect(promptIdentityProblem(draft, modelPromptBody, modelPromptProblem)).toBe('promptPair');
   });
+
+  it('preserves anchor_delivery across GUI draft round-trips and protocol validation', () => {
+    const source = {
+      anchor: 'cognition/anchor.md',
+      anchor_steps: 3,
+      anchor_scope: 'turn',
+      anchor_delivery: 'reminder',
+      main: { anchor: 'cognition/main-anchor.md', anchor_delivery: 'replace' },
+    };
+    expect(modelCognitionSchema.safeParse(source).success).toBe(true);
+    const draft = promptIdentityDraft(source, cognitionDraft);
+    expect(draft.common.anchorDelivery).toBe('reminder');
+    expect(draft.main.content.anchorDelivery).toBe('replace');
+    const serialized = clean(promptIdentityBody(draft, cognitionBody));
+    expect(serialized).toEqual(source);
+    expect(modelCognitionSchema.safeParse(serialized).success).toBe(true);
+  });
 });

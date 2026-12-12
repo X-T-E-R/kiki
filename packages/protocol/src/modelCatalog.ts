@@ -449,6 +449,7 @@ const modelCognitionContentSchema = /* @__PURE__ */ z
     overlay_mode: z.enum(['append', 'prepend', 'wrap', 'persona', 'replace']).optional(),
     anchor_steps: z.number().int().min(1).optional(),
     anchor_scope: z.enum(['session', 'turn']).optional(),
+    anchor_delivery: z.enum(['replace', 'reminder']).optional(),
     ...modelSteeringCadenceSchema.shape,
     steering_sources: modelSteeringSourcesWireSchema.optional(),
   })

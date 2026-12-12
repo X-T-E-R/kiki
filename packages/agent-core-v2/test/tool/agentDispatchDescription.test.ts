@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Event } from '#/_base/event';
 import { IAgentProfileService } from '#/agent/profile/profile';
 import { ISubagentTool } from '#/agent/tools/agent/agent';
+import { formatDispatchDirectory } from '#/agent/tools/agent/agentProfileAnnouncementsService';
 import { AGENT_RUN_ADVERTISED_MODELS_LIMIT_ENV } from '#/agent/tools/agent/subagentDescription';
 import { normalizeAgentProfile } from '#/app/agentProfileCatalog/agentProfileCatalog';
 import { IModelService } from '#/kosong/model/model';
@@ -24,7 +25,12 @@ describe('AgentRun dispatch recommendations', () => {
       name: 'worker', description: 'Other worker', modelAlias: 'mock-model', systemPrompt: () => '',
     });
     const parent = normalizeAgentProfile({
-      name: 'agent', description: 'Main agent profile', main: true, systemPrompt: () => '',
+      name: 'agent',
+      description: 'Main agent profile',
+      main: true,
+      preferredSubagents: ['explore'],
+      allowedSubagents,
+      systemPrompt: () => '',
     });
     const catalog = {
       _serviceBrand: undefined,
@@ -48,12 +54,17 @@ describe('AgentRun dispatch recommendations', () => {
     return ctx.get(ISubagentTool);
   }
 
-  function description(allowedSubagents?: readonly string[]): string {
-    return agentRun(allowedSubagents).description;
+  function directoryText(allowedSubagents?: readonly string[]): string {
+    return formatDispatchDirectory(agentRun(allowedSubagents).dispatchDirectorySnapshot());
   }
 
-  it('promotes preferred profiles without hiding nonpreferred permitted targets', () => {
-    const text = description();
+  it('keeps top-level AgentRun description static while promoting preferred profiles in the dynamic directory', () => {
+    const tool = agentRun();
+    expect(tool.description).not.toContain('Preferred explorer');
+    expect(tool.description).not.toContain('Other worker');
+    expect(tool.description).toContain('AgentList({ view: "dispatch" })');
+
+    const text = formatDispatchDirectory(tool.dispatchDirectorySnapshot());
     expect(text).toContain('Available profiles (pass via profile; preferred first):');
     expect(text).toContain('- explore: Preferred explorer');
     expect(text).toContain('- worker: Other worker');
@@ -61,21 +72,23 @@ describe('AgentRun dispatch recommendations', () => {
   });
 
   it('never lists a preset outside a hard allowed set', () => {
-    const text = description(['explore']);
+    const text = directoryText(['explore']);
     expect(text).toContain('Available profiles (pass via profile; preferred first):');
     expect(text).toContain('- explore: Preferred explorer');
     expect(text).not.toContain('- worker: Other worker');
   });
 
-  it('keeps a catalog main profile out of the description and capability projection', () => {
+  it('keeps a catalog main profile out of the description, directory, and capability projection', () => {
     const tool = agentRun();
-    expect(tool.description).toContain('- explore: Preferred explorer');
-    expect(tool.description).not.toContain('- agent: Main agent profile');
+    const dir = formatDispatchDirectory(tool.dispatchDirectorySnapshot());
     expect(tool.description).not.toContain('Main agent profile');
+    expect(dir).toContain('- explore: Preferred explorer');
+    expect(dir).not.toContain('- agent: Main agent profile');
+    expect(dir).not.toContain('Main agent profile');
     expect([...tool.visibleProfileDescriptions().keys()]).toEqual(['explore', 'worker']);
   });
 
-  it('keeps AgentRun description under 8 KiB with 10,000 configured models while prioritizing profile and default aliases', async () => {
+  it('keeps AgentRun static description and first-screen directory under 8 KiB with 10,000 configured models while prioritizing profile and default aliases', async () => {
     const models: Record<string, { provider: string; model: string; maxContextSize: number }> = {};
     for (let i = 0; i < 10_000; i += 1) {
       models[`gw/model-${String(i).padStart(5, '0')}`] = {
@@ -133,21 +146,26 @@ describe('AgentRun dispatch recommendations', () => {
       preferredSubagents: ['explore'],
     });
 
+    const tool = ctx.get(ISubagentTool);
+    const staticBytes = Buffer.byteLength(tool.description, 'utf8');
+    expect(staticBytes).toBeLessThan(8 * 1024);
+    expect(tool.description).not.toContain('gw/model-08888');
+
     const started = performance.now();
-    const desc = ctx.get(ISubagentTool).description;
+    const dir = formatDispatchDirectory(tool.dispatchDirectorySnapshot());
     const elapsedMs = performance.now() - started;
-    const bytes = Buffer.byteLength(desc, 'utf8');
+    const bytes = Buffer.byteLength(dir, 'utf8');
     process.stdout.write(
-      `${JSON.stringify({ stage: 'scale-10k-agent-run-description', bytes, elapsedMs })}\n`,
+      `${JSON.stringify({ stage: 'scale-10k-agent-run-directory', bytes, staticBytes, elapsedMs })}\n`,
     );
 
     expect(bytes).toBeLessThan(8 * 1024);
-    expect(desc).toContain('Model aliases available across the targets above:');
-    expect(desc).toContain('gw/model-08888');
-    expect(desc).toContain('gw/model-09999');
-    expect(desc).toContain('gw/model-09998');
-    expect(desc).toContain('gw/model-09997');
-    expect(desc).toMatch(/\.\.\. and \d+ more configured models/);
+    expect(dir).toContain('Model aliases available across the targets above:');
+    expect(dir).toContain('gw/model-08888');
+    expect(dir).toContain('gw/model-09999');
+    expect(dir).toContain('gw/model-09998');
+    expect(dir).toContain('gw/model-09997');
+    expect(dir).toMatch(/\.\.\. and \d+ more configured models/);
 
     vi.stubEnv(AGENT_RUN_ADVERTISED_MODELS_LIMIT_ENV, '6');
     const compactCtx = createTestAgent(
@@ -167,8 +185,8 @@ describe('AgentRun dispatch recommendations', () => {
         systemPrompt: 'parent',
         preferredSubagents: ['explore'],
       });
-      const compactDesc = compactCtx.get(ISubagentTool).description;
-      const aliasLine = compactDesc.split('\n').find((line) => line.startsWith('Model aliases available across the targets above:'))!;
+      const compactDir = formatDispatchDirectory(compactCtx.get(ISubagentTool).dispatchDirectorySnapshot());
+      const aliasLine = compactDir.split('\n').find((line) => line.startsWith('Model aliases available across the targets above:'))!;
       expect(aliasLine).toContain('gw/model-08888');
       expect(aliasLine).toContain('gw/model-09999');
       expect(aliasLine).toContain('... and 9995 more configured models');
@@ -177,7 +195,7 @@ describe('AgentRun dispatch recommendations', () => {
     }
   });
 
-  it('does not freeze AgentRun description while unbound and refreshes when bound profile switches to scoped private subagents', async () => {
+  it('keeps top-level AgentRun description stable while dynamic directory refreshes when bound profile switches to scoped private subagents', async () => {
     const explore = normalizeAgentProfile({
       name: 'explore', description: 'Built-in explorer', modelAlias: 'mock-model', systemPrompt: () => '',
     });
@@ -231,9 +249,10 @@ describe('AgentRun dispatch recommendations', () => {
     await Promise.resolve();
 
     const tool = ctx.get(ISubagentTool);
-    const unboundDescription = tool.description;
-    expect(unboundDescription).toContain('- explore: Built-in explorer');
-    expect(unboundDescription).not.toContain('ctf-worker');
+    const initialDescription = tool.description;
+    const unboundDir = formatDispatchDirectory(tool.dispatchDirectorySnapshot());
+    expect(unboundDir).toContain('- explore: Built-in explorer');
+    expect(unboundDir).not.toContain('ctf-worker');
 
     ctx.get(IAgentProfileService).applyBindingSnapshot({
       profileName: 'agent',
@@ -241,9 +260,10 @@ describe('AgentRun dispatch recommendations', () => {
       thinkingLevel: 'off',
       systemPrompt: 'agent',
     });
-    const agentDescription = tool.description;
-    expect(agentDescription).toContain('- explore: Built-in explorer');
-    expect(agentDescription).not.toContain('ctf-worker');
+    expect(tool.description).toBe(initialDescription);
+    const agentDir = formatDispatchDirectory(tool.dispatchDirectorySnapshot());
+    expect(agentDir).toContain('- explore: Built-in explorer');
+    expect(agentDir).not.toContain('ctf-worker');
 
     ctx.get(IAgentProfileService).applyBindingSnapshot({
       profileName: 'ctf',
@@ -252,8 +272,9 @@ describe('AgentRun dispatch recommendations', () => {
       allowedSubagents: ['ctf-worker'],
       preferredSubagents: ['ctf-worker'],
     });
-    const ctfDescription = tool.description;
-    expect(ctfDescription).toContain('- ctf-worker: Private CTF execution seat');
-    expect(ctfDescription).not.toContain('- explore: Built-in explorer');
+    expect(tool.description).toBe(initialDescription);
+    const ctfDir = formatDispatchDirectory(tool.dispatchDirectorySnapshot());
+    expect(ctfDir).toContain('- ctf-worker: Private CTF execution seat');
+    expect(ctfDir).not.toContain('- explore: Built-in explorer');
   });
 });

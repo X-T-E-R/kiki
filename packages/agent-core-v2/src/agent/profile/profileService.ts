@@ -3323,6 +3323,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       steering: branch.steering === undefined ? manual?.steering : undefined,
       anchor: branch.anchor === undefined ? manual?.anchor : undefined,
       anchorSteps: branch.anchor?.steps ?? manual?.anchorSteps, anchorScope: branch.anchor?.scope ?? manual?.anchorScope,
+      anchorDelivery: branch.anchor === undefined ? manual?.anchorDelivery : undefined,
       steeringOnTurn: branch.steering_on_turn ?? manual?.steeringOnTurn,
       steeringOnInput: branch.steering_on_input ?? manual?.steeringOnInput,
       steeringIntervalSteps: branch.steering_interval_steps ?? manual?.steeringIntervalSteps,

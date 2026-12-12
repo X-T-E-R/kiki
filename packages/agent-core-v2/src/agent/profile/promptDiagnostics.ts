@@ -94,12 +94,16 @@ export function promptConfigurationChannels(input: {
       reason: !supported ? 'The current executor does not support native cognition.'
         : branch === 'off' ? `Cognition is off for ${position}.`
         : !hasContent ? 'No content is configured in the selected cognition configuration.'
-        : slot === 'anchor' ? 'Within this window, anchor replaces the complete request system prompt, including identity, delegation and shared fields.'
+        : slot === 'anchor'
+          ? selectedCognition?.anchorDelivery === 'reminder'
+            ? 'Within this window, anchor is delivered as a step-head reminder message while preserving the system prompt prefix.'
+            : 'Within this window, anchor replaces the complete request system prompt, including identity, delegation and shared fields.'
         : slot === 'steering' ? 'Sent as a user message after the task prompt on each new turn.'
         : selectedCognition?.overlayMode === 'replace' ? 'Replaces the role system body; delegation and shared fields are still assembled separately.' : undefined,
       sources: sources(selectedCognition?.[slot]),
       anchor_steps: slot === 'anchor' && hasContent ? selectedCognition?.anchorSteps ?? 1 : undefined,
       anchor_scope: slot === 'anchor' && hasContent ? selectedCognition?.anchorScope ?? 'session' : undefined,
+      anchor_delivery: slot === 'anchor' && hasContent ? selectedCognition?.anchorDelivery ?? 'replace' : undefined,
     });
     if (branch !== undefined && branch !== 'same' && hasCognitionContent(input.cognition?.[slot])) channels.push({
       id: `cognition.${slot}:common`, channel: `cognition_${slot}`, state: 'inactive', selection: 'common',

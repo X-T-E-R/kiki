@@ -1,6 +1,6 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { Readable, type Writable } from 'node:stream';
 import { LifecycleScope } from '#/app/scopes';
 import { type IAgentScopeHandle } from '#/_base/di/scope';
@@ -25,6 +25,8 @@ import { IBashTool } from '#/agent/tools/os/bash/bash';
 import { ITaskWaitTool } from '#/agent/tools/task/task-wait/task-wait';
 import { compileToolArgsValidator, validateToolArgs, validateToolArgsWithCoercion, type JsonType } from '#/tool/args-validator';
 import { compactProfileDescriptions } from '#/agent/tools/agent/subagentDescription';
+import { ISubagentTool } from '#/agent/tools/agent/agent';
+import { formatDispatchDirectory } from '#/agent/tools/agent/agentProfileAnnouncementsService';
 import { GENERIC_SUBAGENT_PROFILE } from '#/session/subagent/genericProfile';
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
 import { IAgentTokenCountingService } from '#/agent/tokenCounting/tokenCounting';
@@ -905,40 +907,47 @@ describe('AgentRun tool description', () => {
     return tool!.description;
   }
 
+  function agentDirectory(): string {
+    return formatDispatchDirectory(ctx.get(ISubagentTool).dispatchDirectorySnapshot());
+  }
+
   it('guides idle root to end its turn while preserving subagent dependency handling', () => {
     ctx = createTestAgent();
     const description = agentDescription();
-    expect(description).toContain('Omitting `background` runs in background for main and waits in foreground for subagents');
+    expect(description).toContain('omitting `background` runs in background for main and in-session branches');
     expect(description).toContain('main should do independent work or end its turn while waiting');
-    expect(description).toContain('the task and session continue');
-    expect(description).toContain('automatically detaches into background after 15s');
-    expect(description).toContain('Do not poll TaskWait/TaskOutput/AgentList just to keep a main turn open');
+    expect(description).toContain('auto-detach to background after 15s');
+    expect(description).toContain('instead of polling `TaskWait`, `TaskOutput`, or `AgentList`');
     expect(description).toContain('A subagent must resolve its own dependencies before sending its final receipt');
-    expect(description).toContain('Subagent timeout: 2 hours.');
+    expect(description).toContain('AgentList({ view: "dispatch" })');
+    expect(description).not.toContain('Subagent timeout:');
     expect(description).not.toContain('fixed 2-hour timeout');
     expect(description).not.toContain('Default to a foreground subagent');
+    expect(agentDirectory()).toContain('Subagent timeout: 2 hours.');
   });
 
   it.each([
     [5 * 60 * 60 * 1000, '5 hours'],
     [0, 'unlimited'],
-  ] as const)('renders the effective subagent timeout (%s)', (timeoutMs, label) => {
+  ] as const)('renders the effective subagent timeout (%s) in the dynamic directory while keeping top-level description static', (timeoutMs, label) => {
     ctx = createTestAgent(
       configServices(() => ({ providers: {}, subagent: { timeoutMs, defaultProfile: 'general' } })),
     );
-    expect(agentDescription()).toContain(`Subagent timeout: ${label}.`);
+    expect(agentDescription()).not.toContain(`Subagent timeout: ${label}.`);
+    expect(agentDirectory()).toContain(`Subagent timeout: ${label}.`);
   });
 
-  it('renders one compact capability line per subagent type instead of a tool inventory', () => {
+  it('renders one compact capability line per subagent type in the dynamic directory instead of a tool inventory', () => {
     ctx = createTestAgent();
 
-    const description = agentDescription();
+    const directory = agentDirectory();
 
-    expect(description).toContain('- explore: Read-only leaf for bounded code or source evidence');
-    expect(description).toContain('not implementation or an independent review verdict');
-    expect(description).toContain('- general: Leaf owner for bounded analysis, implementation, verification, research, or writing');
-    expect(description).toContain('decisive evidence, and unresolved integration needs');
-    expect(description).not.toContain('\n  Tools:');
+    expect(directory).toContain('- explore: Read-only leaf for bounded code or source evidence');
+    expect(directory).toContain('not implementation or an independent review verdict');
+    expect(directory).toContain('- general: Leaf owner for bounded analysis, implementation, verification, research, or writing');
+    expect(directory).toContain('decisive evidence, and unresolved integration needs');
+    expect(directory).not.toContain('\n  Tools:');
+    expect(agentDescription()).not.toContain('- explore:');
   });
 
   it('truncates long profile advertisements at a word boundary with an explicit omission marker', () => {
@@ -957,11 +966,12 @@ describe('AgentRun tool description', () => {
     expect(description).toContain('routine progress belongs in the final receipt');
   });
 
-  it('omits AgentNotify while parent notification is disabled', () => {
+  it('reflects AgentNotify availability in the dynamic directory while keeping top-level description static', () => {
     ctx = createTestAgent(
       configServices(() => ({ providers: {}, agents: { notify_parent: false } })),
     );
-    expect(agentDescription()).not.toContain('Subagents may use AgentNotify');
+    expect(agentDirectory()).toContain('AgentNotify: disabled by configuration.');
+    expect(agentDescription()).toContain('Subagents may use AgentNotify');
   });
 
   it.each(['AgentList', 'AgentSend'])('registers %s on the main profile', (toolName) => {
@@ -978,14 +988,14 @@ describe('AgentRun tool description', () => {
       })),
     );
 
-    const description = agentDescription();
+    const directory = agentDirectory();
 
-    expect(description).toContain('- explore: Read-only leaf for bounded code or source evidence');
-    expect(description).toContain('not implementation or an independent review verdict');
-    expect(description).toContain('- general: Leaf owner for bounded analysis, implementation, verification, research, or writing');
-    expect(description).toContain('decisive evidence, and unresolved integration needs');
-    expect(description).not.toContain('\n  Tools:');
-    expect(description).not.toContain('Bash');
+    expect(directory).toContain('- explore: Read-only leaf for bounded code or source evidence');
+    expect(directory).toContain('not implementation or an independent review verdict');
+    expect(directory).toContain('- general: Leaf owner for bounded analysis, implementation, verification, research, or writing');
+    expect(directory).toContain('decisive evidence, and unresolved integration needs');
+    expect(directory).not.toContain('\n  Tools:');
+    expect(directory).not.toContain('Bash');
   });
 
   it('lists a catalog subagent type the caller profile does not activate', async () => {
@@ -1029,10 +1039,10 @@ describe('AgentRun tool description', () => {
     );
 
     await ctx.ready;
-    const description = agentDescription();
+    const directory = agentDirectory();
 
-    expect(description.match(/- teammate: [^\n]*/)?.[0]).toBe('- teammate: Teammate');
-    expect(description).not.toContain('\n  Tools:');
+    expect(directory.match(/- teammate: [^\n]*/)?.[0]).toContain('- teammate: Teammate');
+    expect(directory).not.toContain('\n  Tools:');
   });
 
   it('renders restricted profiles without a per-type tool inventory', () => {
@@ -1066,11 +1076,11 @@ describe('AgentRun tool description', () => {
       catalog as unknown as ISessionAgentProfileCatalog,
     ));
 
-    const description = agentDescription();
+    const directory = agentDirectory();
 
-    expect(description.match(/- restricted: [^\n]*/)?.[0]).toBe('- restricted: Restricted agent');
-    expect(description.match(/- allow-all-except: [^\n]*/)?.[0]).toBe('- allow-all-except: Allow all except one');
-    expect(description).not.toContain('Tools: all');
+    expect(directory.match(/- restricted: [^\n]*/)?.[0]).toContain('- restricted: Restricted agent');
+    expect(directory.match(/- allow-all-except: [^\n]*/)?.[0]).toContain('- allow-all-except: Allow all except one');
+    expect(directory).not.toContain('Tools: all');
   });
 
   it('lists only subagent types allowed by the caller profile', () => {
@@ -1107,10 +1117,10 @@ describe('AgentRun tool description', () => {
       catalog as unknown as ISessionAgentProfileCatalog,
     ));
 
-    const description = agentDescription();
+    const directory = agentDirectory();
 
-    expect(description).toContain('- explore: Explorer');
-    expect(description).not.toContain('- coder: Coder');
+    expect(directory).toContain('- explore: Explorer');
+    expect(directory).not.toContain('- coder: Coder');
   });
 
   it('uses persisted advisory recommendations without filtering legal subagent types', () => {
@@ -1152,13 +1162,13 @@ describe('AgentRun tool description', () => {
       preferredSubagents: ['explore'],
     });
 
-    const description = agentDescription();
+    const directory = agentDirectory();
 
-    expect(description).toContain('- explore: Explorer');
-    expect(description).toContain('- coder: Coder');
+    expect(directory).toContain('- explore: Explorer');
+    expect(directory).toContain('- coder: Coder');
   });
 
-  it('freezes the subagent type list once the profile catalog is ready', async () => {
+  it('keeps top-level AgentRun description static while dynamic directory tracks live catalog updates', async () => {
     const caller: AgentProfile = normalizeAgentProfile({
       name: 'orchestrator',
       description: 'Orchestrator',
@@ -1190,19 +1200,17 @@ describe('AgentRun tool description', () => {
       ISessionAgentProfileCatalog,
       catalog as unknown as ISessionAgentProfileCatalog,
     ));
-    expect(agentDescription()).toContain('- coder: Coder');
+    const initialDescription = agentDescription();
+    expect(agentDirectory()).toContain('- coder: Coder');
+    expect(agentDirectory()).not.toContain('- explore: Explorer');
     await Promise.resolve();
 
-    const frozen = agentDescription();
-    expect(frozen).toContain('- coder: Coder');
-
     profiles.push(explore);
-    const after = agentDescription();
-    expect(after).toBe(frozen);
-    expect(after).not.toContain('- explore: Explorer');
+    expect(agentDescription()).toBe(initialDescription);
+    expect(agentDirectory()).toContain('- explore: Explorer');
   });
 
-  it('reflects the current catalog list in the description before the catalog is ready', async () => {
+  it('reflects the current catalog list in the dynamic directory before the catalog is ready while keeping top-level description static', async () => {
     const caller: AgentProfile = normalizeAgentProfile({
       name: 'orchestrator',
       description: 'Orchestrator',
@@ -1239,28 +1247,34 @@ describe('AgentRun tool description', () => {
       catalog as unknown as ISessionAgentProfileCatalog,
     ));
 
-    expect(agentDescription()).toContain('- coder: Coder');
+    const initialDescription = agentDescription();
+    expect(agentDirectory()).toContain('- coder: Coder');
     profiles.push(explore);
-    expect(agentDescription()).toContain('- explore: Explorer');
+    expect(agentDescription()).toBe(initialDescription);
+    expect(agentDirectory()).toContain('- explore: Explorer');
 
     resolveReady();
     await ready;
   });
 
-  it('renders the available profiles section', () => {
+  it('renders the available profiles section in the dynamic dispatch directory while keeping top-level description static', () => {
     ctx = createTestAgent();
 
-    expect(agentDescription()).toContain('Available profiles (pass via profile; preferred first):');
+    expect(agentDescription()).toContain('AgentList({ view: "dispatch" })');
+    expect(agentDescription()).not.toContain('Available profiles (pass via profile; preferred first):');
+    const dir = ctx.get(ISubagentTool).dispatchDirectorySnapshot();
+    expect(dir.profiles.size).toBeGreaterThan(0);
   });
 
-  it('lists configured aliases and rejects tool-level inheritance without a silent fallback', () => {
+  it('lists configured aliases in the dispatch directory and rejects tool-level inheritance without a silent fallback', () => {
     ctx = createTestAgent({ initialConfig: { models: POOL_MODEL_ENTRIES } });
 
     const description = agentDescription();
+    const dir = ctx.get(ISubagentTool).dispatchDirectorySnapshot();
 
-    expect(description).toContain('Model aliases available across the targets above');
-    expect(description).toContain('provider/fast');
-    expect(description).toContain('provider/smart');
+    expect(dir.modelSummary).toContain('Model aliases available across the targets above');
+    expect(dir.modelSummary).toContain('provider/fast');
+    expect(dir.modelSummary).toContain('provider/smart');
     expect(description).toContain('AgentRun does not accept model_alias: "inherit"');
     expect(description).toContain('specify a concrete configured model');
     expect(description).toContain('use model_alias: "auto" to select once');
@@ -1858,7 +1872,7 @@ describe('AgentRun tool execution contract', () => {
     const catalog = { ...base, get: (name: string) => name === 'explore' ? cheap : base.get(name), list: () => [cheap] };
     const context = createAgentToolContext(lifecycle,
       { initialConfig: { models: POOL_MODEL_ENTRIES } }, sessionService(ISessionAgentProfileCatalog, catalog));
-    expect(agentTool(context).description).toContain('Model aliases available across the targets above: mock-model, provider/fast, provider/smart');
+    expect(context.get(ISubagentTool).dispatchDirectorySnapshot().modelSummary).toContain('Model aliases available across the targets above: mock-model, provider/fast, provider/smart');
     const overridden = await executeAgentTool(context, {
       prompt: 'Inspect the fixture', description: 'Inspect fixture', profile: 'explore', model_alias: 'provider/smart',
     });
@@ -2030,7 +2044,10 @@ describe('AgentRun tool execution contract', () => {
     });
 
     expect(result.isError).not.toBe(true);
-    expect(lifecycle.create).toHaveBeenCalledWith(expect.objectContaining({ workspaceRoots: roots }));
+    expect(lifecycle.create).toHaveBeenCalledWith(expect.objectContaining({ workspaceRoots: {
+      workDir: resolve(roots.workDir).replaceAll(sep, runtime.path.separator),
+      additionalDirs: roots.additionalDirs.map(dir => resolve(dir).replaceAll(sep, runtime.path.separator)),
+    } }));
     expect(context.get(ISessionWorkspaceContext).workDir).toBe(parentCwd);
   });
 
@@ -2081,7 +2098,7 @@ describe('AgentRun tool execution contract', () => {
       {
         kind: 'file',
         operation: 'readwrite',
-        path: args.workDir,
+        path: resolve(args.workDir).replaceAll(sep, runtime.path.separator),
         recursive: true,
         implicitExternal: true,
         workspaceRoot: true,
@@ -2089,7 +2106,7 @@ describe('AgentRun tool execution contract', () => {
       {
         kind: 'file',
         operation: 'readwrite',
-        path: args.additionalDirs[0],
+        path: resolve(args.additionalDirs[0]!).replaceAll(sep, runtime.path.separator),
         recursive: true,
         implicitExternal: true,
         workspaceRoot: true,
@@ -3098,6 +3115,7 @@ describe('AgentRun tool execution contract', () => {
   });
 
   it('registers background subagents with the task manager', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const completion = deferred<{ readonly summary: string }>();
     const lifecycle = createAgentLifecycleStub({
       createAgentIds: ['agent-child'],
@@ -3656,7 +3674,7 @@ describe('AgentRun tool execution contract', () => {
       timeoutMs: MAIN_FOREGROUND_AUTO_DETACH_MS,
     });
     await vi.advanceTimersByTimeAsync(MAIN_FOREGROUND_AUTO_DETACH_MS);
-    expect(context.get(IAgentTaskService).list(false)[0]).toMatchObject({ detached: true, timeoutMs: DEFAULT_SUBAGENT_TIMEOUT_MS });
+    expect(context.get(IAgentTaskService).list(false)[0]).toMatchObject({ detached: true, timeoutMs: DEFAULT_SUBAGENT_TIMEOUT_MS - MAIN_FOREGROUND_AUTO_DETACH_MS });
     const result = await resultPromise;
 
     expect(result.isError).not.toBe(true);
@@ -3668,7 +3686,7 @@ describe('AgentRun tool execution contract', () => {
   });
 
   it('honours the configured subagent timeout over the default', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const lifecycle = createAgentLifecycleStub({
       createAgentIds: ['agent-child'],
       runCompletion: (_agentId, _request, options) =>
@@ -3696,8 +3714,8 @@ describe('AgentRun tool execution contract', () => {
     await vi.advanceTimersByTimeAsync(1000);
     const result = await resultPromise;
 
-    expect(result.isError).not.toBe(true);
-    expect(result.output).toContain('status: running');
+    expect(result.isError).toBe(true);
+    expect(result.output).toContain('Agent timed out after 1 second');
     expect(result.output).toContain('agent_id: agent-child');
   });
 });
@@ -4150,7 +4168,7 @@ describe('Agent tools', () => {
         [wire] prompt.launch_committed     { "launchId": "<uuid-1>", "promptId": "<msg-1>", "revision": 0, "committedAt": "<time>", "time": "<time>" }
         [wire] turn.prompt                 { "turnId": 0, "promptId": "<msg-1>", "input": [ { "type": "text", "text": "Look up moon" } ], "origin": { "kind": "user" }, "managed": true, "parentReceiptManaged": false, "time": "<time>" }
         [emit] turn.prompt                 { "time": "<time>", "turnId": 0, "promptId": "<msg-1>", "input": [ { "type": "text", "text": "Look up moon" } ], "origin": { "kind": "user" }, "managed": true, "parentReceiptManaged": false }
-        [emit] turn.started                { "time": "<time>", "turnId": 0, "origin": { "kind": "user" }, "prompt": "Look up moon", "promptId": "<msg-1>" }
+        [emit] turn.started                { "time": "<time>", "parentReceiptManaged": false, "turnId": 0, "origin": { "kind": "user" }, "prompt": "Look up moon", "promptId": "<msg-1>" }
         [emit] agent.activity.updated      { "time": "<time>", "lifecycle": "ready", "turn": { "turnId": 0, "origin": { "kind": "user" }, "phase": "running", "step": 0, "ending": false, "pendingApprovals": [], "activeToolCalls": [], "since": "<time>" }, "background": [] }
         [emit] prompt.started              { "time": "<time>", "agentId": "main", "promptId": "<msg-1>" }
         [emit] context.append_message      { "time": "<time>", "message": { "role": "user", "content": [ { "type": "text", "text": "Look up moon" } ], "toolCalls": [], "origin": { "kind": "user" }, "id": "<msg-1>", "source": { "turnId": 0, "stepId": "<uuid-2>", "step": 1 } }, "delivery": { "deliveryId": "<dlv-1>", "messageId": "<msg-1>", "turnId": 0, "stepId": "<uuid-2>", "step": 1, "deliveredAt": "<time>", "origin": "user" } }
@@ -4160,6 +4178,9 @@ describe('Agent tools', () => {
         [emit] context.spliced             { "time": "<time>", "start": 1, "deleteCount": 0, "messages": [ { "role": "user", "content": [ { "type": "text", "text": "<auto-mode-enter-reminder>" } ], "toolCalls": [], "origin": { "kind": "injection", "variant": "permission_mode" }, "id": "<msg-2>" } ] }
         [wire] context.append_message      { "message": { "role": "user", "content": [ { "type": "text", "text": "<auto-mode-enter-reminder>" } ], "toolCalls": [], "origin": { "kind": "injection", "variant": "permission_mode" }, "id": "<msg-2>" }, "delivery": { "deliveryId": "<dlv-2>", "messageId": "<msg-2>", "deliveredAt": "<time>", "origin": "injection" }, "time": "<time>" }
         [wire] plugin.session_start        { "content": null, "time": "<time>" }
+        [emit] context.append_message      { "time": "<time>", "message": { "role": "user", "content": [ { "type": "text", "text": "<system-reminder>\\nAgentRun dispatch directory for this caller (replaces any earlier AgentRun directory snapshot):\\nAgentList dispatch lookup: enabled.\\nSubagent timeout: 2 hours.\\nBackground child launch: enabled.\\nAgentNotify: enabled.\\n\\nAvailable profiles (pass via profile; preferred first):\\n- explore: Read-only leaf for bounded code or source evidence; returns cited facts, local mechanisms, and gaps, not implementation or an independent review verdict. [default unavailable: No default model is bound; provide both model_alias and effort]\\n- general: Leaf owner for bounded analysis, implementation, verification, research, or writing; returns the result, decisive evidence, and unresolved integration needs. [default unavailable: No default model is bound; provide both model_alias and effort]\\n- engine:agy-cli: AGY CLI · Native.\\n- engine:antigravity-acp: Google Antigravity ACP · Native.\\n- engine:claude-acp: Claude Code · Native.\\n- engine:cline-acp: Cline · Native.\\n- engine:codebuddy-acp: CodeBuddy · Native.\\n- engine:codex-acp: Codex ACP · Native.\\n15 more profiles omitted; use AgentList({ view: \\"dispatch\\" }) to query or pass an exact name.\\n\\nAvailable routes: (none)\\n\\nModel aliases available across the targets above: mock-model\\n\\nWebSearch capabilities (replaces any earlier WebSearch capability snapshot):\\nConfiguration source unavailable: TEST_SEARCH_NOT_CONFIGURED.\\nDefault search lane: not configured. Select an available lane or preset explicitly.\\nAvailable search lanes:\\n(none)\\nPresets: (none).\\nSearch limits: {\\"max_queries\\":0,\\"max_results\\":0,\\"max_timeout_ms\\":0,\\"max_inline_bytes\\":0}.\\n\\nFetchURL capabilities (replaces any earlier FetchURL capability snapshot):\\nConfiguration source unavailable: TEST_SEARCH_NOT_CONFIGURED.\\nConfigured fetch chains (default representation: markdown):\\n(none)\\nFetch inputs: (none).\\nFetch pipelines:\\n(none)\\nFetch limits: {\\"max_source_bytes\\":0,\\"max_response_bytes\\":0,\\"max_content_chars\\":0,\\"max_redirects\\":0,\\"max_timeout_ms\\":0,\\"max_inline_bytes\\":0}.\\n</system-reminder>" } ], "toolCalls": [], "origin": { "kind": "injection", "variant": "capability_delta", "disclosure": { "parts": [ { "variant": "agent_profile_changes", "content": "AgentRun dispatch directory for this caller (replaces any earlier AgentRun directory snapshot):\\nAgentList dispatch lookup: enabled.\\nSubagent timeout: 2 hours.\\nBackground child launch: enabled.\\nAgentNotify: enabled.\\n\\nAvailable profiles (pass via profile; preferred first):\\n- explore: Read-only leaf for bounded code or source evidence; returns cited facts, local mechanisms, and gaps, not implementation or an independent review verdict. [default unavailable: No default model is bound; provide both model_alias and effort]\\n- general: Leaf owner for bounded analysis, implementation, verification, research, or writing; returns the result, decisive evidence, and unresolved integration needs. [default unavailable: No default model is bound; provide both model_alias and effort]\\n- engine:agy-cli: AGY CLI · Native.\\n- engine:antigravity-acp: Google Antigravity ACP · Native.\\n- engine:claude-acp: Claude Code · Native.\\n- engine:cline-acp: Cline · Native.\\n- engine:codebuddy-acp: CodeBuddy · Native.\\n- engine:codex-acp: Codex ACP · Native.\\n15 more profiles omitted; use AgentList({ view: \\"dispatch\\" }) to query or pass an exact name.\\n\\nAvailable routes: (none)\\n\\nModel aliases available across the targets above: mock-model", "disclosure": { "version": 2, "capabilities": { "canSpawnSubagents": true, "canRunInBackground": true, "timeout": "2 hours", "parentNotifyEnabled": true, "dispatchQueryAvailable": true }, "capabilitiesSignature": "{\\"canSpawnSubagents\\":true,\\"canRunInBackground\\":true,\\"timeout\\":\\"2 hours\\",\\"parentNotifyEnabled\\":true,\\"dispatchQueryAvailable\\":true}", "entries": [ [ "explore", { "line": "- explore: Read-only leaf for bounded code or source evidence; returns cited facts, local mechanisms, and gaps, not implementation or an independent review verdict. [default unavailable: No default model is bound; provide both model_alias and effort]", "signature": "6883d586d3c15545d1ea6d8dd9cacf3598f4159ac793861f382abf1547880599" } ], [ "general", { "line": "- general: Leaf owner for bounded analysis, implementation, verification, research, or writing; returns the result, decisive evidence, and unresolved integration needs. [default unavailable: No default model is bound; provide both model_alias and effort]", "signature": "d4787ae6831713676e0cf8b2d698ba53f48de2b24262a05872f49e6f16c882fd" } ], [ "engine:agy-cli", { "line": "- engine:agy-cli: AGY CLI · Native.", "signature": "b54ed0ad03c4a3566ee3e48fc84bec7b32e26b41478f94cc041ce6d0ea5d179d" } ], [ "engine:antigravity-acp", { "line": "- engine:antigravity-acp: Google Antigravity ACP · Native.", "signature": "a0c2286a91ac45a293dabfaeaf044fd134984db47c040be7fad9f37c32e1a914" } ], [ "engine:claude-acp", { "line": "- engine:claude-acp: Claude Code · Native.", "signature": "a9d1cac02dadae58dc3647a350e23505a9cbe48413e8f29caad9c02b0d75cb61" } ], [ "engine:cline-acp", { "line": "- engine:cline-acp: Cline · Native.", "signature": "40f2b45762cf8e4c940e30b525438cfde6481190c770931aab399423cbc419e9" } ], [ "engine:codebuddy-acp", { "line": "- engine:codebuddy-acp: CodeBuddy · Native.", "signature": "9812fc3a711b8c17826c5d2cff9abf3acd370b16d53becbcb08e62dedbacb33c" } ], [ "engine:codex-acp", { "line": "- engine:codex-acp: Codex ACP · Native.", "signature": "e2b429ee9699e4d50774fb29f70f150bcd3320dd3f3b61ad628f78fa3e526d7e" } ] ], "omittedProfiles": 15, "routes": [], "omittedRoutes": 0, "modelSummary": "Model aliases available across the targets above: mock-model", "modelSignature": "d732672ad85c67d446073102a079ff9b04da7a00e966037f733da9b96f5ad1df" } }, { "variant": "nb_search_capabilities", "content": "WebSearch capabilities (replaces any earlier WebSearch capability snapshot):\\nConfiguration source unavailable: TEST_SEARCH_NOT_CONFIGURED.\\nDefault search lane: not configured. Select an available lane or preset explicitly.\\nAvailable search lanes:\\n(none)\\nPresets: (none).\\nSearch limits: {\\"max_queries\\":0,\\"max_results\\":0,\\"max_timeout_ms\\":0,\\"max_inline_bytes\\":0}.\\n\\nFetchURL capabilities (replaces any earlier FetchURL capability snapshot):\\nConfiguration source unavailable: TEST_SEARCH_NOT_CONFIGURED.\\nConfigured fetch chains (default representation: markdown):\\n(none)\\nFetch inputs: (none).\\nFetch pipelines:\\n(none)\\nFetch limits: {\\"max_source_bytes\\":0,\\"max_response_bytes\\":0,\\"max_content_chars\\":0,\\"max_redirects\\":0,\\"max_timeout_ms\\":0,\\"max_inline_bytes\\":0}.", "disclosure": { "version": 1, "search": "Configuration source unavailable: TEST_SEARCH_NOT_CONFIGURED.\\nDefault search lane: not configured. Select an available lane or preset explicitly.\\nAvailable search lanes:\\n(none)\\nPresets: (none).\\nSearch limits: {\\"max_queries\\":0,\\"max_results\\":0,\\"max_timeout_ms\\":0,\\"max_inline_bytes\\":0}.", "fetch": "Configuration source unavailable: TEST_SEARCH_NOT_CONFIGURED.\\nConfigured fetch chains (default representation: markdown):\\n(none)\\nFetch inputs: (none).\\nFetch pipelines:\\n(none)\\nFetch limits: {\\"max_source_bytes\\":0,\\"max_response_bytes\\":0,\\"max_content_chars\\":0,\\"max_redirects\\":0,\\"max_timeout_ms\\":0,\\"max_inline_bytes\\":0}." } } ] } }, "id": "<msg-3>" }, "delivery": { "deliveryId": "<dlv-3>", "messageId": "<msg-3>", "deliveredAt": "<time>", "origin": "injection" } }
+        [emit] context.spliced             { "time": "<time>", "start": 2, "deleteCount": 0, "messages": [ { "role": "user", "content": [ { "type": "text", "text": "<system-reminder>\\nAgentRun dispatch directory for this caller (replaces any earlier AgentRun directory snapshot):\\nAgentList dispatch lookup: enabled.\\nSubagent timeout: 2 hours.\\nBackground child launch: enabled.\\nAgentNotify: enabled.\\n\\nAvailable profiles (pass via profile; preferred first):\\n- explore: Read-only leaf for bounded code or source evidence; returns cited facts, local mechanisms, and gaps, not implementation or an independent review verdict. [default unavailable: No default model is bound; provide both model_alias and effort]\\n- general: Leaf owner for bounded analysis, implementation, verification, research, or writing; returns the result, decisive evidence, and unresolved integration needs. [default unavailable: No default model is bound; provide both model_alias and effort]\\n- engine:agy-cli: AGY CLI · Native.\\n- engine:antigravity-acp: Google Antigravity ACP · Native.\\n- engine:claude-acp: Claude Code · Native.\\n- engine:cline-acp: Cline · Native.\\n- engine:codebuddy-acp: CodeBuddy · Native.\\n- engine:codex-acp: Codex ACP · Native.\\n15 more profiles omitted; use AgentList({ view: \\"dispatch\\" }) to query or pass an exact name.\\n\\nAvailable routes: (none)\\n\\nModel aliases available across the targets above: mock-model\\n\\nWebSearch capabilities (replaces any earlier WebSearch capability snapshot):\\nConfiguration source unavailable: TEST_SEARCH_NOT_CONFIGURED.\\nDefault search lane: not configured. Select an available lane or preset explicitly.\\nAvailable search lanes:\\n(none)\\nPresets: (none).\\nSearch limits: {\\"max_queries\\":0,\\"max_results\\":0,\\"max_timeout_ms\\":0,\\"max_inline_bytes\\":0}.\\n\\nFetchURL capabilities (replaces any earlier FetchURL capability snapshot):\\nConfiguration source unavailable: TEST_SEARCH_NOT_CONFIGURED.\\nConfigured fetch chains (default representation: markdown):\\n(none)\\nFetch inputs: (none).\\nFetch pipelines:\\n(none)\\nFetch limits: {\\"max_source_bytes\\":0,\\"max_response_bytes\\":0,\\"max_content_chars\\":0,\\"max_redirects\\":0,\\"max_timeout_ms\\":0,\\"max_inline_bytes\\":0}.\\n</system-reminder>" } ], "toolCalls": [], "origin": { "kind": "injection", "variant": "capability_delta", "disclosure": { "parts": [ { "variant": "agent_profile_changes", "content": "AgentRun dispatch directory for this caller (replaces any earlier AgentRun directory snapshot):\\nAgentList dispatch lookup: enabled.\\nSubagent timeout: 2 hours.\\nBackground child launch: enabled.\\nAgentNotify: enabled.\\n\\nAvailable profiles (pass via profile; preferred first):\\n- explore: Read-only leaf for bounded code or source evidence; returns cited facts, local mechanisms, and gaps, not implementation or an independent review verdict. [default unavailable: No default model is bound; provide both model_alias and effort]\\n- general: Leaf owner for bounded analysis, implementation, verification, research, or writing; returns the result, decisive evidence, and unresolved integration needs. [default unavailable: No default model is bound; provide both model_alias and effort]\\n- engine:agy-cli: AGY CLI · Native.\\n- engine:antigravity-acp: Google Antigravity ACP · Native.\\n- engine:claude-acp: Claude Code · Native.\\n- engine:cline-acp: Cline · Native.\\n- engine:codebuddy-acp: CodeBuddy · Native.\\n- engine:codex-acp: Codex ACP · Native.\\n15 more profiles omitted; use AgentList({ view: \\"dispatch\\" }) to query or pass an exact name.\\n\\nAvailable routes: (none)\\n\\nModel aliases available across the targets above: mock-model", "disclosure": { "version": 2, "capabilities": { "canSpawnSubagents": true, "canRunInBackground": true, "timeout": "2 hours", "parentNotifyEnabled": true, "dispatchQueryAvailable": true }, "capabilitiesSignature": "{\\"canSpawnSubagents\\":true,\\"canRunInBackground\\":true,\\"timeout\\":\\"2 hours\\",\\"parentNotifyEnabled\\":true,\\"dispatchQueryAvailable\\":true}", "entries": [ [ "explore", { "line": "- explore: Read-only leaf for bounded code or source evidence; returns cited facts, local mechanisms, and gaps, not implementation or an independent review verdict. [default unavailable: No default model is bound; provide both model_alias and effort]", "signature": "6883d586d3c15545d1ea6d8dd9cacf3598f4159ac793861f382abf1547880599" } ], [ "general", { "line": "- general: Leaf owner for bounded analysis, implementation, verification, research, or writing; returns the result, decisive evidence, and unresolved integration needs. [default unavailable: No default model is bound; provide both model_alias and effort]", "signature": "d4787ae6831713676e0cf8b2d698ba53f48de2b24262a05872f49e6f16c882fd" } ], [ "engine:agy-cli", { "line": "- engine:agy-cli: AGY CLI · Native.", "signature": "b54ed0ad03c4a3566ee3e48fc84bec7b32e26b41478f94cc041ce6d0ea5d179d" } ], [ "engine:antigravity-acp", { "line": "- engine:antigravity-acp: Google Antigravity ACP · Native.", "signature": "a0c2286a91ac45a293dabfaeaf044fd134984db47c040be7fad9f37c32e1a914" } ], [ "engine:claude-acp", { "line": "- engine:claude-acp: Claude Code · Native.", "signature": "a9d1cac02dadae58dc3647a350e23505a9cbe48413e8f29caad9c02b0d75cb61" } ], [ "engine:cline-acp", { "line": "- engine:cline-acp: Cline · Native.", "signature": "40f2b45762cf8e4c940e30b525438cfde6481190c770931aab399423cbc419e9" } ], [ "engine:codebuddy-acp", { "line": "- engine:codebuddy-acp: CodeBuddy · Native.", "signature": "9812fc3a711b8c17826c5d2cff9abf3acd370b16d53becbcb08e62dedbacb33c" } ], [ "engine:codex-acp", { "line": "- engine:codex-acp: Codex ACP · Native.", "signature": "e2b429ee9699e4d50774fb29f70f150bcd3320dd3f3b61ad628f78fa3e526d7e" } ] ], "omittedProfiles": 15, "routes": [], "omittedRoutes": 0, "modelSummary": "Model aliases available across the targets above: mock-model", "modelSignature": "d732672ad85c67d446073102a079ff9b04da7a00e966037f733da9b96f5ad1df" } }, { "variant": "nb_search_capabilities", "content": "WebSearch capabilities (replaces any earlier WebSearch capability snapshot):\\nConfiguration source unavailable: TEST_SEARCH_NOT_CONFIGURED.\\nDefault search lane: not configured. Select an available lane or preset explicitly.\\nAvailable search lanes:\\n(none)\\nPresets: (none).\\nSearch limits: {\\"max_queries\\":0,\\"max_results\\":0,\\"max_timeout_ms\\":0,\\"max_inline_bytes\\":0}.\\n\\nFetchURL capabilities (replaces any earlier FetchURL capability snapshot):\\nConfiguration source unavailable: TEST_SEARCH_NOT_CONFIGURED.\\nConfigured fetch chains (default representation: markdown):\\n(none)\\nFetch inputs: (none).\\nFetch pipelines:\\n(none)\\nFetch limits: {\\"max_source_bytes\\":0,\\"max_response_bytes\\":0,\\"max_content_chars\\":0,\\"max_redirects\\":0,\\"max_timeout_ms\\":0,\\"max_inline_bytes\\":0}.", "disclosure": { "version": 1, "search": "Configuration source unavailable: TEST_SEARCH_NOT_CONFIGURED.\\nDefault search lane: not configured. Select an available lane or preset explicitly.\\nAvailable search lanes:\\n(none)\\nPresets: (none).\\nSearch limits: {\\"max_queries\\":0,\\"max_results\\":0,\\"max_timeout_ms\\":0,\\"max_inline_bytes\\":0}.", "fetch": "Configuration source unavailable: TEST_SEARCH_NOT_CONFIGURED.\\nConfigured fetch chains (default representation: markdown):\\n(none)\\nFetch inputs: (none).\\nFetch pipelines:\\n(none)\\nFetch limits: {\\"max_source_bytes\\":0,\\"max_response_bytes\\":0,\\"max_content_chars\\":0,\\"max_redirects\\":0,\\"max_timeout_ms\\":0,\\"max_inline_bytes\\":0}." } } ] } }, "id": "<msg-3>" } ] }
+        [wire] context.append_message      { "message": { "role": "user", "content": [ { "type": "text", "text": "<system-reminder>\\nAgentRun dispatch directory for this caller (replaces any earlier AgentRun directory snapshot):\\nAgentList dispatch lookup: enabled.\\nSubagent timeout: 2 hours.\\nBackground child launch: enabled.\\nAgentNotify: enabled.\\n\\nAvailable profiles (pass via profile; preferred first):\\n- explore: Read-only leaf for bounded code or source evidence; returns cited facts, local mechanisms, and gaps, not implementation or an independent review verdict. [default unavailable: No default model is bound; provide both model_alias and effort]\\n- general: Leaf owner for bounded analysis, implementation, verification, research, or writing; returns the result, decisive evidence, and unresolved integration needs. [default unavailable: No default model is bound; provide both model_alias and effort]\\n- engine:agy-cli: AGY CLI · Native.\\n- engine:antigravity-acp: Google Antigravity ACP · Native.\\n- engine:claude-acp: Claude Code · Native.\\n- engine:cline-acp: Cline · Native.\\n- engine:codebuddy-acp: CodeBuddy · Native.\\n- engine:codex-acp: Codex ACP · Native.\\n15 more profiles omitted; use AgentList({ view: \\"dispatch\\" }) to query or pass an exact name.\\n\\nAvailable routes: (none)\\n\\nModel aliases available across the targets above: mock-model\\n\\nWebSearch capabilities (replaces any earlier WebSearch capability snapshot):\\nConfiguration source unavailable: TEST_SEARCH_NOT_CONFIGURED.\\nDefault search lane: not configured. Select an available lane or preset explicitly.\\nAvailable search lanes:\\n(none)\\nPresets: (none).\\nSearch limits: {\\"max_queries\\":0,\\"max_results\\":0,\\"max_timeout_ms\\":0,\\"max_inline_bytes\\":0}.\\n\\nFetchURL capabilities (replaces any earlier FetchURL capability snapshot):\\nConfiguration source unavailable: TEST_SEARCH_NOT_CONFIGURED.\\nConfigured fetch chains (default representation: markdown):\\n(none)\\nFetch inputs: (none).\\nFetch pipelines:\\n(none)\\nFetch limits: {\\"max_source_bytes\\":0,\\"max_response_bytes\\":0,\\"max_content_chars\\":0,\\"max_redirects\\":0,\\"max_timeout_ms\\":0,\\"max_inline_bytes\\":0}.\\n</system-reminder>" } ], "toolCalls": [], "origin": { "kind": "injection", "variant": "capability_delta", "disclosure": { "parts": [ { "variant": "agent_profile_changes", "content": "AgentRun dispatch directory for this caller (replaces any earlier AgentRun directory snapshot):\\nAgentList dispatch lookup: enabled.\\nSubagent timeout: 2 hours.\\nBackground child launch: enabled.\\nAgentNotify: enabled.\\n\\nAvailable profiles (pass via profile; preferred first):\\n- explore: Read-only leaf for bounded code or source evidence; returns cited facts, local mechanisms, and gaps, not implementation or an independent review verdict. [default unavailable: No default model is bound; provide both model_alias and effort]\\n- general: Leaf owner for bounded analysis, implementation, verification, research, or writing; returns the result, decisive evidence, and unresolved integration needs. [default unavailable: No default model is bound; provide both model_alias and effort]\\n- engine:agy-cli: AGY CLI · Native.\\n- engine:antigravity-acp: Google Antigravity ACP · Native.\\n- engine:claude-acp: Claude Code · Native.\\n- engine:cline-acp: Cline · Native.\\n- engine:codebuddy-acp: CodeBuddy · Native.\\n- engine:codex-acp: Codex ACP · Native.\\n15 more profiles omitted; use AgentList({ view: \\"dispatch\\" }) to query or pass an exact name.\\n\\nAvailable routes: (none)\\n\\nModel aliases available across the targets above: mock-model", "disclosure": { "version": 2, "capabilities": { "canSpawnSubagents": true, "canRunInBackground": true, "timeout": "2 hours", "parentNotifyEnabled": true, "dispatchQueryAvailable": true }, "capabilitiesSignature": "{\\"canSpawnSubagents\\":true,\\"canRunInBackground\\":true,\\"timeout\\":\\"2 hours\\",\\"parentNotifyEnabled\\":true,\\"dispatchQueryAvailable\\":true}", "entries": [ [ "explore", { "line": "- explore: Read-only leaf for bounded code or source evidence; returns cited facts, local mechanisms, and gaps, not implementation or an independent review verdict. [default unavailable: No default model is bound; provide both model_alias and effort]", "signature": "6883d586d3c15545d1ea6d8dd9cacf3598f4159ac793861f382abf1547880599" } ], [ "general", { "line": "- general: Leaf owner for bounded analysis, implementation, verification, research, or writing; returns the result, decisive evidence, and unresolved integration needs. [default unavailable: No default model is bound; provide both model_alias and effort]", "signature": "d4787ae6831713676e0cf8b2d698ba53f48de2b24262a05872f49e6f16c882fd" } ], [ "engine:agy-cli", { "line": "- engine:agy-cli: AGY CLI · Native.", "signature": "b54ed0ad03c4a3566ee3e48fc84bec7b32e26b41478f94cc041ce6d0ea5d179d" } ], [ "engine:antigravity-acp", { "line": "- engine:antigravity-acp: Google Antigravity ACP · Native.", "signature": "a0c2286a91ac45a293dabfaeaf044fd134984db47c040be7fad9f37c32e1a914" } ], [ "engine:claude-acp", { "line": "- engine:claude-acp: Claude Code · Native.", "signature": "a9d1cac02dadae58dc3647a350e23505a9cbe48413e8f29caad9c02b0d75cb61" } ], [ "engine:cline-acp", { "line": "- engine:cline-acp: Cline · Native.", "signature": "40f2b45762cf8e4c940e30b525438cfde6481190c770931aab399423cbc419e9" } ], [ "engine:codebuddy-acp", { "line": "- engine:codebuddy-acp: CodeBuddy · Native.", "signature": "9812fc3a711b8c17826c5d2cff9abf3acd370b16d53becbcb08e62dedbacb33c" } ], [ "engine:codex-acp", { "line": "- engine:codex-acp: Codex ACP · Native.", "signature": "e2b429ee9699e4d50774fb29f70f150bcd3320dd3f3b61ad628f78fa3e526d7e" } ] ], "omittedProfiles": 15, "routes": [], "omittedRoutes": 0, "modelSummary": "Model aliases available across the targets above: mock-model", "modelSignature": "d732672ad85c67d446073102a079ff9b04da7a00e966037f733da9b96f5ad1df" } }, { "variant": "nb_search_capabilities", "content": "WebSearch capabilities (replaces any earlier WebSearch capability snapshot):\\nConfiguration source unavailable: TEST_SEARCH_NOT_CONFIGURED.\\nDefault search lane: not configured. Select an available lane or preset explicitly.\\nAvailable search lanes:\\n(none)\\nPresets: (none).\\nSearch limits: {\\"max_queries\\":0,\\"max_results\\":0,\\"max_timeout_ms\\":0,\\"max_inline_bytes\\":0}.\\n\\nFetchURL capabilities (replaces any earlier FetchURL capability snapshot):\\nConfiguration source unavailable: TEST_SEARCH_NOT_CONFIGURED.\\nConfigured fetch chains (default representation: markdown):\\n(none)\\nFetch inputs: (none).\\nFetch pipelines:\\n(none)\\nFetch limits: {\\"max_source_bytes\\":0,\\"max_response_bytes\\":0,\\"max_content_chars\\":0,\\"max_redirects\\":0,\\"max_timeout_ms\\":0,\\"max_inline_bytes\\":0}.", "disclosure": { "version": 1, "search": "Configuration source unavailable: TEST_SEARCH_NOT_CONFIGURED.\\nDefault search lane: not configured. Select an available lane or preset explicitly.\\nAvailable search lanes:\\n(none)\\nPresets: (none).\\nSearch limits: {\\"max_queries\\":0,\\"max_results\\":0,\\"max_timeout_ms\\":0,\\"max_inline_bytes\\":0}.", "fetch": "Configuration source unavailable: TEST_SEARCH_NOT_CONFIGURED.\\nConfigured fetch chains (default representation: markdown):\\n(none)\\nFetch inputs: (none).\\nFetch pipelines:\\n(none)\\nFetch limits: {\\"max_source_bytes\\":0,\\"max_response_bytes\\":0,\\"max_content_chars\\":0,\\"max_redirects\\":0,\\"max_timeout_ms\\":0,\\"max_inline_bytes\\":0}." } } ] } }, "id": "<msg-3>" }, "delivery": { "deliveryId": "<dlv-3>", "messageId": "<msg-3>", "deliveredAt": "<time>", "origin": "injection" }, "time": "<time>" }
         [emit] turn.step.started           { "time": "<time>", "turnId": 0, "step": 1, "stepId": "<uuid-2>" }
         [emit] agent.activity.updated      { "time": "<time>", "lifecycle": "ready", "turn": { "turnId": 0, "origin": { "kind": "user" }, "phase": "running", "step": 1, "ending": false, "pendingApprovals": [], "activeToolCalls": [], "since": "<time>" }, "background": [] }
         [emit] context.append_loop_event   { "time": "<time>", "event": { "type": "step.begin", "uuid": "<uuid-2>", "turnId": "0", "step": 1 } }
@@ -4168,10 +4189,10 @@ describe('Agent tools', () => {
         [emit] agent.activity.updated      { "time": "<time>", "lifecycle": "ready", "turn": { "turnId": 0, "origin": { "kind": "user" }, "phase": "streaming", "stream": "assistant", "step": 1, "ending": false, "pendingApprovals": [], "activeToolCalls": [], "since": "<time>" }, "background": [] }
         [emit] tool.call.delta             { "time": "<time>", "turnId": 0, "step": 1, "stepId": "<uuid-2>", "toolCallId": "call_lookup", "name": "Lookup", "argumentsPart": "{\\"query\\":\\"moon\\"}" }
         [emit] agent.activity.updated      { "time": "<time>", "lifecycle": "ready", "turn": { "turnId": 0, "origin": { "kind": "user" }, "phase": "streaming", "stream": "tool_call", "step": 1, "ending": false, "pendingApprovals": [], "activeToolCalls": [], "since": "<time>" }, "background": [] }
-        [wire] usage.record                { "model": "mock-model", "usage": { "inputOther": 196, "output": 16, "inputCacheRead": 0, "inputCacheCreation": 0 }, "usageScope": "turn", "turnId": 0, "agentId": "main", "provider": "test-provider", "modelAlias": "mock-model", "executorId": "native", "usageKnown": true, "time": "<time>" }
-        [emit] agent.status.updated        { "time": "<time>", "usage": { "byModel": { "mock-model": { "inputOther": 196, "output": 16, "inputCacheRead": 0, "inputCacheCreation": 0 } }, "total": { "inputOther": 196, "output": 16, "inputCacheRead": 0, "inputCacheCreation": 0 }, "currentTurn": { "inputOther": 196, "output": 16, "inputCacheRead": 0, "inputCacheCreation": 0 } } }
-        [wire] token_counting.measured     { "length": 3, "tokens": 212, "time": "<time>" }
-        [emit] agent.status.updated        { "time": "<time>", "contextTokens": 212 }
+        [wire] usage.record                { "model": "mock-model", "usage": { "inputOther": 704, "output": 16, "inputCacheRead": 0, "inputCacheCreation": 0 }, "usageScope": "turn", "turnId": 0, "agentId": "main", "provider": "test-provider", "modelAlias": "mock-model", "executorId": "native", "usageKnown": true, "time": "<time>" }
+        [emit] agent.status.updated        { "time": "<time>", "usage": { "byModel": { "mock-model": { "inputOther": 704, "output": 16, "inputCacheRead": 0, "inputCacheCreation": 0 } }, "total": { "inputOther": 704, "output": 16, "inputCacheRead": 0, "inputCacheCreation": 0 }, "currentTurn": { "inputOther": 704, "output": 16, "inputCacheRead": 0, "inputCacheCreation": 0 } } }
+        [wire] token_counting.measured     { "length": 4, "tokens": 720, "time": "<time>" }
+        [emit] agent.status.updated        { "time": "<time>", "contextTokens": 720 }
         [emit] context.append_loop_event   { "time": "<time>", "event": { "type": "content.part", "uuid": "<uuid-3>", "turnId": "0", "step": 1, "stepUuid": "<uuid-2>", "part": { "type": "text", "text": "I will look it up." }, "responseInstanceId": "<uuid-4>" } }
         [wire] context.append_loop_event   { "event": { "type": "content.part", "uuid": "<uuid-3>", "turnId": "0", "step": 1, "stepUuid": "<uuid-2>", "part": { "type": "text", "text": "I will look it up." }, "responseInstanceId": "<uuid-4>" }, "time": "<time>" }
         [emit] tool.call.started           { "time": "<time>", "turnId": 0, "toolCallId": "call_lookup", "name": "Lookup", "args": { "query": "moon" } }
@@ -4187,6 +4208,7 @@ describe('Agent tools', () => {
         messages:
           user: text "Look up moon"
           user: text <auto-mode-enter-reminder>
+          user: text "<system-reminder>\\nAgentRun dispatch directory for this caller (replaces any earlier AgentRun directory snapshot):\\nAgentList dispatch lookup: enabled.\\nSubagent timeout: 2 hours.\\nBackground child launch: enabled.\\nAgentNotify: enabled.\\n\\nAvailable profiles (pass via profile; preferred first):\\n- explore: Read-only leaf for bounded code or source evidence; returns cited facts, local mechanisms, and gaps, not implementation or an independent review verdict. [default unavailable: No default model is bound; provide both model_alias and effort]\\n- general: Leaf owner for bounded analysis, implementation, verification, research, or writing; returns the result, decisive evidence, and unresolved integration needs. [default unavailable: No default model is bound; provide both model_alias and effort]\\n- engine:agy-cli: AGY CLI · Native.\\n- engine:antigravity-acp: Google Antigravity ACP · Native.\\n- engine:claude-acp: Claude Code · Native.\\n- engine:cline-acp: Cline · Native.\\n- engine:codebuddy-acp: CodeBuddy · Native.\\n- engine:codex-acp: Codex ACP · Native.\\n15 more profiles omitted; use AgentList({ view: \\"dispatch\\" }) to query or pass an exact name.\\n\\nAvailable routes: (none)\\n\\nModel aliases available across the targets above: mock-model\\n\\nWebSearch capabilities (replaces any earlier WebSearch capability snapshot):\\nConfiguration source unavailable: TEST_SEARCH_NOT_CONFIGURED.\\nDefault search lane: not configured. Select an available lane or preset explicitly.\\nAvailable search lanes:\\n(none)\\nPresets: (none).\\nSearch limits: {\\"max_queries\\":0,\\"max_results\\":0,\\"max_timeout_ms\\":0,\\"max_inline_bytes\\":0}.\\n\\nFetchURL capabilities (replaces any earlier FetchURL capability snapshot):\\nConfiguration source unavailable: TEST_SEARCH_NOT_CONFIGURED.\\nConfigured fetch chains (default representation: markdown):\\n(none)\\nFetch inputs: (none).\\nFetch pipelines:\\n(none)\\nFetch limits: {\\"max_source_bytes\\":0,\\"max_response_bytes\\":0,\\"max_content_chars\\":0,\\"max_redirects\\":0,\\"max_timeout_ms\\":0,\\"max_inline_bytes\\":0}.\\n</system-reminder>"
       `);
 
       ctx.mockNextResponse({ type: 'text', text: 'The lookup result is moon-result.' });
@@ -4200,25 +4222,25 @@ describe('Agent tools', () => {
         [emit] agent.activity.updated      { "time": "<time>", "lifecycle": "ready", "turn": { "turnId": 0, "origin": { "kind": "user" }, "phase": "running", "step": 1, "ending": false, "pendingApprovals": [], "activeToolCalls": [], "since": "<time>" }, "background": [] }
         [emit] context.append_loop_event   { "time": "<time>", "event": { "type": "tool.result", "parentUuid": "<uuid-5>", "toolCallId": "call_lookup", "result": { "output": "moon-result" } } }
         [wire] context.append_loop_event   { "event": { "type": "tool.result", "parentUuid": "<uuid-5>", "toolCallId": "call_lookup", "result": { "output": "moon-result" } }, "time": "<time>" }
-        [emit] context.append_loop_event   { "time": "<time>", "event": { "type": "step.end", "uuid": "<uuid-2>", "turnId": "0", "step": 1, "finishReason": "tool_use", "usage": { "inputOther": 196, "output": 16, "inputCacheRead": 0, "inputCacheCreation": 0 }, "messageId": "mock-1", "providerFinishReason": "tool_calls", "rawFinishReason": "tool_calls" } }
-        [emit] turn.step.completed         { "time": "<time>", "turnId": 0, "step": 1, "stepId": "<uuid-2>", "usage": { "inputOther": 196, "output": 16, "inputCacheRead": 0, "inputCacheCreation": 0 }, "finishReason": "tool_use", "providerFinishReason": "tool_calls", "rawFinishReason": "tool_calls" }
-        [wire] context.append_loop_event   { "event": { "type": "step.end", "uuid": "<uuid-2>", "turnId": "0", "step": 1, "finishReason": "tool_use", "usage": { "inputOther": 196, "output": 16, "inputCacheRead": 0, "inputCacheCreation": 0 }, "messageId": "mock-1", "providerFinishReason": "tool_calls", "rawFinishReason": "tool_calls" }, "time": "<time>" }
+        [emit] context.append_loop_event   { "time": "<time>", "event": { "type": "step.end", "uuid": "<uuid-2>", "turnId": "0", "step": 1, "finishReason": "tool_use", "usage": { "inputOther": 704, "output": 16, "inputCacheRead": 0, "inputCacheCreation": 0 }, "messageId": "mock-1", "providerFinishReason": "tool_calls", "rawFinishReason": "tool_calls" } }
+        [emit] turn.step.completed         { "time": "<time>", "turnId": 0, "step": 1, "stepId": "<uuid-2>", "usage": { "inputOther": 704, "output": 16, "inputCacheRead": 0, "inputCacheCreation": 0 }, "finishReason": "tool_use", "providerFinishReason": "tool_calls", "rawFinishReason": "tool_calls", "providerMessageId": "mock-1" }
+        [wire] context.append_loop_event   { "event": { "type": "step.end", "uuid": "<uuid-2>", "turnId": "0", "step": 1, "finishReason": "tool_use", "usage": { "inputOther": 704, "output": 16, "inputCacheRead": 0, "inputCacheCreation": 0 }, "messageId": "mock-1", "providerFinishReason": "tool_calls", "rawFinishReason": "tool_calls" }, "time": "<time>" }
         [emit] turn.step.started           { "time": "<time>", "turnId": 0, "step": 2, "stepId": "<uuid-6>" }
         [emit] agent.activity.updated      { "time": "<time>", "lifecycle": "ready", "turn": { "turnId": 0, "origin": { "kind": "user" }, "phase": "running", "step": 2, "ending": false, "pendingApprovals": [], "activeToolCalls": [], "since": "<time>" }, "background": [] }
         [emit] context.append_loop_event   { "time": "<time>", "event": { "type": "step.begin", "uuid": "<uuid-6>", "turnId": "0", "step": 2 } }
         [wire] context.append_loop_event   { "event": { "type": "step.begin", "uuid": "<uuid-6>", "turnId": "0", "step": 2 }, "time": "<time>" }
         [emit] assistant.delta             { "time": "<time>", "turnId": 0, "step": 2, "stepId": "<uuid-6>", "partId": "<uuid-7>", "delta": "The lookup result is moon-result." }
         [emit] agent.activity.updated      { "time": "<time>", "lifecycle": "ready", "turn": { "turnId": 0, "origin": { "kind": "user" }, "phase": "streaming", "stream": "assistant", "step": 2, "ending": false, "pendingApprovals": [], "activeToolCalls": [], "since": "<time>" }, "background": [] }
-        [wire] usage.record                { "model": "mock-model", "usage": { "inputOther": 216, "output": 12, "inputCacheRead": 0, "inputCacheCreation": 0 }, "usageScope": "turn", "turnId": 0, "agentId": "main", "provider": "test-provider", "modelAlias": "mock-model", "executorId": "native", "usageKnown": true, "time": "<time>" }
-        [emit] agent.status.updated        { "time": "<time>", "usage": { "byModel": { "mock-model": { "inputOther": 412, "output": 28, "inputCacheRead": 0, "inputCacheCreation": 0 } }, "total": { "inputOther": 412, "output": 28, "inputCacheRead": 0, "inputCacheCreation": 0 }, "currentTurn": { "inputOther": 412, "output": 28, "inputCacheRead": 0, "inputCacheCreation": 0 } } }
-        [wire] token_counting.measured     { "length": 5, "tokens": 228, "time": "<time>" }
-        [emit] agent.status.updated        { "time": "<time>", "contextTokens": 228 }
+        [wire] usage.record                { "model": "mock-model", "usage": { "inputOther": 724, "output": 12, "inputCacheRead": 0, "inputCacheCreation": 0 }, "usageScope": "turn", "turnId": 0, "agentId": "main", "provider": "test-provider", "modelAlias": "mock-model", "executorId": "native", "usageKnown": true, "time": "<time>" }
+        [emit] agent.status.updated        { "time": "<time>", "usage": { "byModel": { "mock-model": { "inputOther": 1428, "output": 28, "inputCacheRead": 0, "inputCacheCreation": 0 } }, "total": { "inputOther": 1428, "output": 28, "inputCacheRead": 0, "inputCacheCreation": 0 }, "currentTurn": { "inputOther": 1428, "output": 28, "inputCacheRead": 0, "inputCacheCreation": 0 } } }
+        [wire] token_counting.measured     { "length": 6, "tokens": 736, "time": "<time>" }
+        [emit] agent.status.updated        { "time": "<time>", "contextTokens": 736 }
         [emit] context.append_loop_event   { "time": "<time>", "event": { "type": "content.part", "uuid": "<uuid-7>", "turnId": "0", "step": 2, "stepUuid": "<uuid-6>", "part": { "type": "text", "text": "The lookup result is moon-result." }, "responseInstanceId": "<uuid-8>" } }
-        [emit] context.append_loop_event   { "time": "<time>", "event": { "type": "step.end", "uuid": "<uuid-6>", "turnId": "0", "step": 2, "finishReason": "end_turn", "usage": { "inputOther": 216, "output": 12, "inputCacheRead": 0, "inputCacheCreation": 0 }, "messageId": "mock-2", "providerFinishReason": "completed", "rawFinishReason": "stop" } }
-        [emit] turn.step.completed         { "time": "<time>", "turnId": 0, "step": 2, "stepId": "<uuid-6>", "usage": { "inputOther": 216, "output": 12, "inputCacheRead": 0, "inputCacheCreation": 0 }, "finishReason": "end_turn", "providerFinishReason": "completed", "rawFinishReason": "stop" }
+        [emit] context.append_loop_event   { "time": "<time>", "event": { "type": "step.end", "uuid": "<uuid-6>", "turnId": "0", "step": 2, "finishReason": "end_turn", "usage": { "inputOther": 724, "output": 12, "inputCacheRead": 0, "inputCacheCreation": 0 }, "messageId": "mock-2", "providerFinishReason": "completed", "rawFinishReason": "stop" } }
+        [emit] turn.step.completed         { "time": "<time>", "turnId": 0, "step": 2, "stepId": "<uuid-6>", "usage": { "inputOther": 724, "output": 12, "inputCacheRead": 0, "inputCacheCreation": 0 }, "finishReason": "end_turn", "providerFinishReason": "completed", "rawFinishReason": "stop", "providerMessageId": "mock-2" }
         [emit] agent.activity.updated      { "time": "<time>", "lifecycle": "ready", "turn": { "turnId": 0, "origin": { "kind": "user" }, "phase": "running", "step": 2, "ending": false, "pendingApprovals": [], "activeToolCalls": [], "since": "<time>" }, "background": [] }
         [wire] context.append_loop_event   { "event": { "type": "content.part", "uuid": "<uuid-7>", "turnId": "0", "step": 2, "stepUuid": "<uuid-6>", "part": { "type": "text", "text": "The lookup result is moon-result." }, "responseInstanceId": "<uuid-8>" }, "time": "<time>" }
-        [wire] context.append_loop_event   { "event": { "type": "step.end", "uuid": "<uuid-6>", "turnId": "0", "step": 2, "finishReason": "end_turn", "usage": { "inputOther": 216, "output": 12, "inputCacheRead": 0, "inputCacheCreation": 0 }, "messageId": "mock-2", "providerFinishReason": "completed", "rawFinishReason": "stop" }, "time": "<time>" }
+        [wire] context.append_loop_event   { "event": { "type": "step.end", "uuid": "<uuid-6>", "turnId": "0", "step": 2, "finishReason": "end_turn", "usage": { "inputOther": 724, "output": 12, "inputCacheRead": 0, "inputCacheCreation": 0 }, "messageId": "mock-2", "providerFinishReason": "completed", "rawFinishReason": "stop" }, "time": "<time>" }
         [wire] turn.ended                  { "turnId": 0, "reason": "completed", "time": "<time>" }
         [emit] turn.ended                  { "time": "<time>", "turnId": 0, "reason": "completed" }
       `);
@@ -4240,35 +4262,35 @@ describe('Agent tools', () => {
         [emit] prompt.outcome_committed     { "time": "<time>", "terminal": { "promptId": "<msg-1>", "turnId": 0, "state": "completed", "result": { "type": "completed", "steps": 2, "truncated": false } } }
         [wire] prompt.completed             { "promptId": "<msg-1>", "finishedAt": "<time>", "reason": "completed", "time": "<time>" }
         [wire] prompt.outcome_committed     { "terminal": { "promptId": "<msg-1>", "turnId": 0, "state": "completed", "result": { "type": "completed", "steps": 2, "truncated": false } }, "time": "<time>" }
-        [wire] prompt.accepted              { "promptId": "<msg-3>", "time": "<time>" }
-        [emit] prompt.enqueued              { "time": "<time>", "schemaVersion": 1, "promptId": "<msg-3>", "userMessageId": "<msg-3>", "createdAt": "<time>", "message": { "role": "user", "content": [ { "type": "text", "text": "Can you still use Lookup?" } ], "toolCalls": [], "origin": { "kind": "user" }, "id": "<msg-3>" }, "alreadyMaterialized": false, "appendTiming": "agent_idle", "revision": 0, "queueIndex": 0, "retryStatus": "running" }
-        [emit] prompt.submitted             { "time": "<time>", "agentId": "main", "promptId": "<msg-3>", "userMessageId": "<msg-3>", "status": "running", "content": [ { "type": "text", "text": "Can you still use Lookup?" } ], "createdAt": "<time>", "appendTiming": "agent_idle", "revision": 0 }
-        [wire] prompt.enqueued              { "schemaVersion": 1, "promptId": "<msg-3>", "userMessageId": "<msg-3>", "createdAt": "<time>", "message": { "role": "user", "content": [ { "type": "text", "text": "Can you still use Lookup?" } ], "toolCalls": [], "origin": { "kind": "user" }, "id": "<msg-3>" }, "alreadyMaterialized": false, "appendTiming": "agent_idle", "revision": 0, "queueIndex": 0, "retryStatus": "running", "time": "<time>" }
-        [wire] prompt.launch_committed      { "launchId": "<uuid-9>", "promptId": "<msg-3>", "revision": 0, "committedAt": "<time>", "time": "<time>" }
-        [wire] turn.prompt                  { "turnId": 1, "promptId": "<msg-3>", "input": [ { "type": "text", "text": "Can you still use Lookup?" } ], "origin": { "kind": "user" }, "managed": true, "parentReceiptManaged": false, "time": "<time>" }
-        [emit] turn.prompt                  { "time": "<time>", "turnId": 1, "promptId": "<msg-3>", "input": [ { "type": "text", "text": "Can you still use Lookup?" } ], "origin": { "kind": "user" }, "managed": true, "parentReceiptManaged": false }
-        [emit] turn.started                 { "time": "<time>", "turnId": 1, "origin": { "kind": "user" }, "prompt": "Can you still use Lookup?", "promptId": "<msg-3>" }
+        [wire] prompt.accepted              { "promptId": "<msg-4>", "time": "<time>" }
+        [emit] prompt.enqueued              { "time": "<time>", "schemaVersion": 1, "promptId": "<msg-4>", "userMessageId": "<msg-4>", "createdAt": "<time>", "message": { "role": "user", "content": [ { "type": "text", "text": "Can you still use Lookup?" } ], "toolCalls": [], "origin": { "kind": "user" }, "id": "<msg-4>" }, "alreadyMaterialized": false, "appendTiming": "agent_idle", "revision": 0, "queueIndex": 0, "retryStatus": "running" }
+        [emit] prompt.submitted             { "time": "<time>", "agentId": "main", "promptId": "<msg-4>", "userMessageId": "<msg-4>", "status": "running", "content": [ { "type": "text", "text": "Can you still use Lookup?" } ], "createdAt": "<time>", "appendTiming": "agent_idle", "revision": 0 }
+        [wire] prompt.enqueued              { "schemaVersion": 1, "promptId": "<msg-4>", "userMessageId": "<msg-4>", "createdAt": "<time>", "message": { "role": "user", "content": [ { "type": "text", "text": "Can you still use Lookup?" } ], "toolCalls": [], "origin": { "kind": "user" }, "id": "<msg-4>" }, "alreadyMaterialized": false, "appendTiming": "agent_idle", "revision": 0, "queueIndex": 0, "retryStatus": "running", "time": "<time>" }
+        [wire] prompt.launch_committed      { "launchId": "<uuid-9>", "promptId": "<msg-4>", "revision": 0, "committedAt": "<time>", "time": "<time>" }
+        [wire] turn.prompt                  { "turnId": 1, "promptId": "<msg-4>", "input": [ { "type": "text", "text": "Can you still use Lookup?" } ], "origin": { "kind": "user" }, "managed": true, "parentReceiptManaged": false, "time": "<time>" }
+        [emit] turn.prompt                  { "time": "<time>", "turnId": 1, "promptId": "<msg-4>", "input": [ { "type": "text", "text": "Can you still use Lookup?" } ], "origin": { "kind": "user" }, "managed": true, "parentReceiptManaged": false }
+        [emit] turn.started                 { "time": "<time>", "parentReceiptManaged": false, "turnId": 1, "origin": { "kind": "user" }, "prompt": "Can you still use Lookup?", "promptId": "<msg-4>" }
         [emit] agent.activity.updated       { "time": "<time>", "lifecycle": "ready", "turn": { "turnId": 1, "origin": { "kind": "user" }, "phase": "running", "step": 0, "ending": false, "pendingApprovals": [], "activeToolCalls": [], "since": "<time>" }, "background": [] }
-        [emit] prompt.started               { "time": "<time>", "agentId": "main", "promptId": "<msg-3>" }
-        [emit] context.append_message       { "time": "<time>", "message": { "role": "user", "content": [ { "type": "text", "text": "Can you still use Lookup?" } ], "toolCalls": [], "origin": { "kind": "user" }, "id": "<msg-3>", "source": { "turnId": 1, "stepId": "<uuid-10>", "step": 1 } }, "delivery": { "deliveryId": "<dlv-3>", "messageId": "<msg-3>", "turnId": 1, "stepId": "<uuid-10>", "step": 1, "deliveredAt": "<time>", "origin": "user" } }
-        [emit] context.spliced              { "time": "<time>", "start": 5, "deleteCount": 0, "messages": [ { "role": "user", "content": [ { "type": "text", "text": "Can you still use Lookup?" } ], "toolCalls": [], "origin": { "kind": "user" }, "id": "<msg-3>", "source": { "turnId": 1, "stepId": "<uuid-10>", "step": 1 } } ] }
-        [wire] context.append_message       { "message": { "role": "user", "content": [ { "type": "text", "text": "Can you still use Lookup?" } ], "toolCalls": [], "origin": { "kind": "user" }, "id": "<msg-3>", "source": { "turnId": 1, "stepId": "<uuid-10>", "step": 1 } }, "delivery": { "deliveryId": "<dlv-3>", "messageId": "<msg-3>", "turnId": 1, "stepId": "<uuid-10>", "step": 1, "deliveredAt": "<time>", "origin": "user" }, "time": "<time>" }
+        [emit] prompt.started               { "time": "<time>", "agentId": "main", "promptId": "<msg-4>" }
+        [emit] context.append_message       { "time": "<time>", "message": { "role": "user", "content": [ { "type": "text", "text": "Can you still use Lookup?" } ], "toolCalls": [], "origin": { "kind": "user" }, "id": "<msg-4>", "source": { "turnId": 1, "stepId": "<uuid-10>", "step": 1 } }, "delivery": { "deliveryId": "<dlv-4>", "messageId": "<msg-4>", "turnId": 1, "stepId": "<uuid-10>", "step": 1, "deliveredAt": "<time>", "origin": "user" } }
+        [emit] context.spliced              { "time": "<time>", "start": 6, "deleteCount": 0, "messages": [ { "role": "user", "content": [ { "type": "text", "text": "Can you still use Lookup?" } ], "toolCalls": [], "origin": { "kind": "user" }, "id": "<msg-4>", "source": { "turnId": 1, "stepId": "<uuid-10>", "step": 1 } } ] }
+        [wire] context.append_message       { "message": { "role": "user", "content": [ { "type": "text", "text": "Can you still use Lookup?" } ], "toolCalls": [], "origin": { "kind": "user" }, "id": "<msg-4>", "source": { "turnId": 1, "stepId": "<uuid-10>", "step": 1 } }, "delivery": { "deliveryId": "<dlv-4>", "messageId": "<msg-4>", "turnId": 1, "stepId": "<uuid-10>", "step": 1, "deliveredAt": "<time>", "origin": "user" }, "time": "<time>" }
         [emit] turn.step.started            { "time": "<time>", "turnId": 1, "step": 1, "stepId": "<uuid-10>" }
         [emit] agent.activity.updated       { "time": "<time>", "lifecycle": "ready", "turn": { "turnId": 1, "origin": { "kind": "user" }, "phase": "running", "step": 1, "ending": false, "pendingApprovals": [], "activeToolCalls": [], "since": "<time>" }, "background": [] }
         [emit] context.append_loop_event    { "time": "<time>", "event": { "type": "step.begin", "uuid": "<uuid-10>", "turnId": "1", "step": 1 } }
         [wire] context.append_loop_event    { "event": { "type": "step.begin", "uuid": "<uuid-10>", "turnId": "1", "step": 1 }, "time": "<time>" }
         [emit] assistant.delta              { "time": "<time>", "turnId": 1, "step": 1, "stepId": "<uuid-10>", "partId": "<uuid-11>", "delta": "No lookup tool is available." }
         [emit] agent.activity.updated       { "time": "<time>", "lifecycle": "ready", "turn": { "turnId": 1, "origin": { "kind": "user" }, "phase": "streaming", "stream": "assistant", "step": 1, "ending": false, "pendingApprovals": [], "activeToolCalls": [], "since": "<time>" }, "background": [] }
-        [wire] usage.record                 { "model": "mock-model", "usage": { "inputOther": 236, "output": 10, "inputCacheRead": 0, "inputCacheCreation": 0 }, "usageScope": "turn", "turnId": 1, "agentId": "main", "provider": "test-provider", "modelAlias": "mock-model", "executorId": "native", "usageKnown": true, "time": "<time>" }
-        [emit] agent.status.updated         { "time": "<time>", "usage": { "byModel": { "mock-model": { "inputOther": 648, "output": 38, "inputCacheRead": 0, "inputCacheCreation": 0 } }, "total": { "inputOther": 648, "output": 38, "inputCacheRead": 0, "inputCacheCreation": 0 }, "currentTurn": { "inputOther": 236, "output": 10, "inputCacheRead": 0, "inputCacheCreation": 0 } } }
-        [wire] token_counting.measured      { "length": 7, "tokens": 246, "time": "<time>" }
-        [emit] agent.status.updated         { "time": "<time>", "contextTokens": 246 }
+        [wire] usage.record                 { "model": "mock-model", "usage": { "inputOther": 744, "output": 10, "inputCacheRead": 0, "inputCacheCreation": 0 }, "usageScope": "turn", "turnId": 1, "agentId": "main", "provider": "test-provider", "modelAlias": "mock-model", "executorId": "native", "usageKnown": true, "time": "<time>" }
+        [emit] agent.status.updated         { "time": "<time>", "usage": { "byModel": { "mock-model": { "inputOther": 2172, "output": 38, "inputCacheRead": 0, "inputCacheCreation": 0 } }, "total": { "inputOther": 2172, "output": 38, "inputCacheRead": 0, "inputCacheCreation": 0 }, "currentTurn": { "inputOther": 744, "output": 10, "inputCacheRead": 0, "inputCacheCreation": 0 } } }
+        [wire] token_counting.measured      { "length": 8, "tokens": 754, "time": "<time>" }
+        [emit] agent.status.updated         { "time": "<time>", "contextTokens": 754 }
         [emit] context.append_loop_event    { "time": "<time>", "event": { "type": "content.part", "uuid": "<uuid-11>", "turnId": "1", "step": 1, "stepUuid": "<uuid-10>", "part": { "type": "text", "text": "No lookup tool is available." }, "responseInstanceId": "<uuid-12>" } }
-        [emit] context.append_loop_event    { "time": "<time>", "event": { "type": "step.end", "uuid": "<uuid-10>", "turnId": "1", "step": 1, "finishReason": "end_turn", "usage": { "inputOther": 236, "output": 10, "inputCacheRead": 0, "inputCacheCreation": 0 }, "messageId": "mock-3", "providerFinishReason": "completed", "rawFinishReason": "stop" } }
-        [emit] turn.step.completed          { "time": "<time>", "turnId": 1, "step": 1, "stepId": "<uuid-10>", "usage": { "inputOther": 236, "output": 10, "inputCacheRead": 0, "inputCacheCreation": 0 }, "finishReason": "end_turn", "providerFinishReason": "completed", "rawFinishReason": "stop" }
+        [emit] context.append_loop_event    { "time": "<time>", "event": { "type": "step.end", "uuid": "<uuid-10>", "turnId": "1", "step": 1, "finishReason": "end_turn", "usage": { "inputOther": 744, "output": 10, "inputCacheRead": 0, "inputCacheCreation": 0 }, "messageId": "mock-3", "providerFinishReason": "completed", "rawFinishReason": "stop" } }
+        [emit] turn.step.completed          { "time": "<time>", "turnId": 1, "step": 1, "stepId": "<uuid-10>", "usage": { "inputOther": 744, "output": 10, "inputCacheRead": 0, "inputCacheCreation": 0 }, "finishReason": "end_turn", "providerFinishReason": "completed", "rawFinishReason": "stop", "providerMessageId": "mock-3" }
         [emit] agent.activity.updated       { "time": "<time>", "lifecycle": "ready", "turn": { "turnId": 1, "origin": { "kind": "user" }, "phase": "running", "step": 1, "ending": false, "pendingApprovals": [], "activeToolCalls": [], "since": "<time>" }, "background": [] }
         [wire] context.append_loop_event    { "event": { "type": "content.part", "uuid": "<uuid-11>", "turnId": "1", "step": 1, "stepUuid": "<uuid-10>", "part": { "type": "text", "text": "No lookup tool is available." }, "responseInstanceId": "<uuid-12>" }, "time": "<time>" }
-        [wire] context.append_loop_event    { "event": { "type": "step.end", "uuid": "<uuid-10>", "turnId": "1", "step": 1, "finishReason": "end_turn", "usage": { "inputOther": 236, "output": 10, "inputCacheRead": 0, "inputCacheCreation": 0 }, "messageId": "mock-3", "providerFinishReason": "completed", "rawFinishReason": "stop" }, "time": "<time>" }
+        [wire] context.append_loop_event    { "event": { "type": "step.end", "uuid": "<uuid-10>", "turnId": "1", "step": 1, "finishReason": "end_turn", "usage": { "inputOther": 744, "output": 10, "inputCacheRead": 0, "inputCacheCreation": 0 }, "messageId": "mock-3", "providerFinishReason": "completed", "rawFinishReason": "stop" }, "time": "<time>" }
         [wire] turn.ended                   { "turnId": 1, "reason": "completed", "time": "<time>" }
         [emit] turn.ended                   { "time": "<time>", "turnId": 1, "reason": "completed" }
       `);

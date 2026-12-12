@@ -104,6 +104,7 @@ export interface PreparedTurnRequestConfig {
 export interface IAgentLLMRequesterService {
   readonly _serviceBrand: undefined;
 
+  turnCognitionBinding?(turnId: number): Promise<import('#/agent/cognition/cognitionConfig').CognitionBinding>;
   prepareTurnConfig(turnId: number): PreparedTurnRequestConfig | undefined;
   supportsAssistantPrefill?(): boolean;
   invalidatePromptSnapshots(): number;

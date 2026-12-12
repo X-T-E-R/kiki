@@ -26,7 +26,7 @@ import {
 import { captureMediaStripSnapshot, mediaStripSnapshotIsEmpty, mediaStripSnapshotPartCount, MEDIA_DEGRADE_KEEP_RECENT } from '#/agent/contextProjector/mediaProjection';
 import { IAgentTokenCountingService } from '#/agent/tokenCounting/tokenCounting';
 import { wrapSystemReminder } from '#/agent/systemReminder/systemReminder';
-import { IAgentCognitionAnchorService } from '#/agent/cognition/cognitionAnchor';
+import { IAgentCognitionAnchorService, resolveEffectiveCognitionAnchor } from '#/agent/cognition/cognitionAnchor';
 import { IAgentProfileService, type ProfileModelContext } from '#/agent/profile/profile';
 import { resolveAgentEffectiveTrustTier } from '#/agent/profile/trustTier';
 import { injectDelegationContext } from '#/agent/profile/delegationContext';
@@ -34,7 +34,6 @@ import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle'
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentStateService } from '#/agent/state/agentState';
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
-import type { ISubagentTool } from '#/agent/tools/agent/agent';
 import { CALL_TOOL_NAME, IAgentToolSelectService } from '#/agent/toolSelect/toolSelect';
 import { IAgentMediaResolverService } from '#/agent/media/mediaResolver';
 import { IAgentUsageService } from '#/agent/usage/usage';
@@ -45,7 +44,6 @@ import { check429RetryAfterExceeded, findRetryPolicy, noteRetryAfterExceeded, re
 import { IConfigService } from '#/app/config/config';
 import { IEventBus } from '#/app/event/eventBus';
 import { IAgentIdentity } from '#/app/agentIdentity/agentIdentity';
-import { INbSearchService } from '#/app/nbSearch/nbSearch';
 import { PROMPT_SECTION, type PromptConfig } from '#/app/prompt/configSection';
 import {
   appendSharedPromptField,
@@ -199,7 +197,6 @@ import {
   type TurnCacheEnvelopeSummary,
 } from './turnCacheEnvelope';
 import {
-  hashAdvertisedProfiles,
   LlmRequest,
   llmRequestTraceKey,
   LlmToolsSnapshot,
@@ -417,7 +414,6 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     @ISessionMetadata private readonly sessionMetadata: ISessionMetadata,
     @IConfigService private readonly config: IConfigService,
     @IAgentIdentity private readonly identity: IAgentIdentity,
-    @INbSearchService private readonly nbSearch: INbSearchService,
     @IBootstrapService private readonly bootstrap: IBootstrapService,
     @IModelService private readonly modelService: IModelService,
     @IProviderService private readonly providers: IProviderService,
@@ -604,6 +600,15 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
       this.responsesTransportGeneration += 1;
     }
     return { transport: this.responsesTransport, config };
+  }
+
+  async turnCognitionBinding(turnId: number) {
+    const frozen = this.turnConfigs.get(turnId);
+    if (frozen?.promptPrepared && frozen.cognition !== undefined) return frozen.cognition;
+    await this.profile.preparePromptConfiguration();
+    const binding = await this.profile.getCognitionBinding();
+    if (!this.profile.hasProvider()) return binding;
+    return this.getOrCreateTurnConfig(turnId, true).cognition ?? binding;
   }
 
   prepareTurnConfig(turnId: number): PreparedTurnRequestConfig | undefined {
@@ -2037,9 +2042,6 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
       };
     }
 
-    if (overrides.tools === undefined && this.defaultTools().some((tool) => tool.name === 'WebSearch' || tool.name === 'FetchURL')) {
-      await this.nbSearch.prepareToolDescriptions();
-    }
     await this.profile.preparePromptConfiguration();
     const promptConfig = this.config.get<PromptConfig>(PROMPT_SECTION);
     const baseParams = turnConfig?.params ?? this.profile.resolveRequestParams();
@@ -2235,8 +2237,9 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
         preBaselinePatchCaptured: false,
       });
     }
-    const anchorSteps = cognition.config?.anchor === undefined ? undefined : cognition.config.anchorSteps ?? 1;
-    const anchorScope = cognition.config?.anchor === undefined ? undefined : cognition.config.anchorScope ?? 'session';
+    const effectiveAnchor = resolveEffectiveCognitionAnchor(cognition);
+    const anchorSteps = effectiveAnchor?.steps;
+    const anchorScope = effectiveAnchor?.scope;
     const request: ResolvedLLMRequest = {
       requester,
       model: requester.model,
@@ -2421,7 +2424,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
 
   private recordRequest(input: LLMRequestLogInput): void {
     const fields = input.fields ?? {};
-    const { wireTools, tools, hash: toolsHash } = this.toolsetDigest(input.tools);
+    const { tools, hash: toolsHash } = this.toolsetDigest(input.tools);
     const previous = this.previousToolset;
     if (previous !== undefined && previous.hash !== toolsHash) {
       const beforeNames = new Set(previous.tools.map((tool) => tool.name));
@@ -2450,24 +2453,8 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     const modelId =
       input.modelAlias === undefined ? undefined : this.modelService.resolveId(input.modelAlias);
     const modelConfig = modelId === undefined ? undefined : this.modelService.get(modelId);
-    const agentRun = this.tools.resolve('AgentRun') as ISubagentTool | undefined;
-    const advertisedTool = wireTools.find((tool) => tool.name === 'AgentRun');
-    const rawAdvertisedProfiles = advertisedTool !== undefined && typeof agentRun?.advertisedProfileDescriptions === 'function'
-      ? [...agentRun.advertisedProfileDescriptions()].filter(([, entry]) => advertisedTool.description.includes(entry.line))
-        .map(([name, entry]) => ({ name, ...entry })) : undefined;
-    const advertisedProfilesHash = rawAdvertisedProfiles === undefined
-      ? undefined
-      : hashAdvertisedProfiles(rawAdvertisedProfiles);
-    const previousAdvertisedHash = trace.advertisedProfilesHash ??
-      (trace.advertisedProfiles === undefined ? undefined : hashAdvertisedProfiles(trace.advertisedProfiles));
-    const advertisedProfiles = rawAdvertisedProfiles !== undefined &&
-      (kind !== 'loop' || advertisedProfilesHash !== previousAdvertisedHash)
-      ? rawAdvertisedProfiles
-      : undefined;
     const payload: LlmRequestPayload = {
       kind,
-      advertisedProfiles,
-      advertisedProfilesHash,
       provider: input.protocol,
       protocol: input.protocol,
       protocol_source: input.protocolSource,

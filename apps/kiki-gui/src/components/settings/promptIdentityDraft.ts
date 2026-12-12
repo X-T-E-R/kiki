@@ -69,6 +69,7 @@ export interface CognitionDraft {
   anchor: string;
   anchorSteps: string;
   anchorScope: '' | 'session' | 'turn';
+  anchorDelivery: '' | 'replace' | 'reminder';
 }
 export function cognitionDraft(value: unknown): CognitionDraft {
   const source = record(value);
@@ -77,6 +78,7 @@ export function cognitionDraft(value: unknown): CognitionDraft {
     steering: paths(source['steering']), anchor: paths(source['anchor']),
     anchorSteps: typeof source['anchor_steps'] === 'number' ? String(source['anchor_steps']) : text(source['anchor_steps']),
     anchorScope: text(source['anchor_scope']) as CognitionDraft['anchorScope'],
+    anchorDelivery: text(source['anchor_delivery']) as CognitionDraft['anchorDelivery'],
   };
 }
 const pathBody = (value: string): string | string[] | undefined => {
@@ -89,6 +91,7 @@ export function cognitionBody(draft: CognitionDraft) {
     steering: pathBody(draft.steering), anchor: pathBody(draft.anchor),
     anchor_steps: draft.anchorSteps.trim() === '' ? undefined : Number(draft.anchorSteps),
     anchor_scope: draft.anchorScope || undefined,
+    anchor_delivery: draft.anchorDelivery || undefined,
   };
 }
 export function cognitionProblem(draft: CognitionDraft): 'anchorSteps' | undefined {

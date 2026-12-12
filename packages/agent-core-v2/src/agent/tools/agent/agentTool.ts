@@ -51,12 +51,14 @@ import type {
 } from '#/app/agentProfileCatalog/agentProfileCatalog';
 import { ISessionAgentProfileCatalog } from '#/session/sessionAgentProfileCatalog/sessionAgentProfileCatalog';
 import type { AgentProfileCatalogSnapshot } from '#/app/agentProfileCatalog/scopedAgentProfile';
-import { evaluateSubagentDispatchDecision, type SubagentSelectionOrigin } from '#/app/agentProfileCatalog/subagentDispatch';
-import { projectSubagentModelCatalog } from '#/session/subagent/modelCatalogProjection';
+import type { SubagentSelectionOrigin } from '#/app/agentProfileCatalog/subagentDispatch';
 import { ILogService } from '#/_base/log/log';
 import { IConfigService } from '#/app/config/config';
 import { IModelService } from '#/kosong/model/model';
-import { IAgentLifecycleService, MAIN_AGENT_ID } from '#/session/agentLifecycle/agentLifecycle';
+import { IModelCatalog } from '#/kosong/model/catalog';
+import { IProtocolAdapterRegistry } from '#/kosong/protocol/protocol';
+import { IAgentExecutorRegistry } from '#/app/agentExecutor/agentExecutor';
+import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
 import {
   subagentParentAgentId,
   subagentProfileName,
@@ -92,8 +94,6 @@ import {
   resolveDefaultSubagentProfileName,
   resolveDefaultSubagentTarget,
   resolveSubagentTimeoutMs,
-  SUBAGENT_SECTION,
-  type SubagentConfig,
 } from '#/session/subagent/configSection';
 import {
   GENERIC_SUBAGENT_PROFILE,
@@ -116,22 +116,28 @@ import {
 } from './agent';
 import { SubagentTask, type SubagentHandle } from './subagent-task';
 import {
-  compactProfileDescriptions,
-  compactRouteDescriptions,
-  formatAdvertisedModelDescriptions,
-  resolveAgentRunAdvertisedProfilesLimit,
-  resolveAgentRunAdvertisedRoutesLimit,
-} from './subagentDescription';
-
-import AGENT_BACKGROUND_DISABLED_DESCRIPTION from './agent-background-disabled.md?raw';
-import AGENT_BACKGROUND_DESCRIPTION from './agent-background-enabled.md?raw';
+  buildDispatchDirectorySnapshot,
+  queryDispatchDirectory,
+  type AgentDispatchDirectorySnapshot,
+  type DispatchCapabilitiesSummary,
+  type DispatchCatalogQueryInput,
+  type DispatchCatalogQueryOutput,
+} from './dispatchDirectory';
 import AGENT_DESCRIPTION_BASE from './agent.md?raw';
+
+const STATIC_AGENT_RUN_DESCRIPTION = [
+  AGENT_DESCRIPTION_BASE,
+  'Background and foreground execution rules: omitting `background` runs in background for main and in-session branches (delivering results through automatic completion notification) and waits in foreground for subagents, including resume and goal mode. When background task tools (`TaskList`, `TaskOutput`, `TaskStop`) are unavailable for a caller, omitted `background` or `background=true` on main or branch is rejected before launch with no synchronous fallback; pass `background=false` only for a genuine same-turn dependency. Outside active goal mode, main or branch foreground waits auto-detach to background after 15s without stopping the child, and new steer / Send now input releases foreground waits immediately without stopping the child. Outside active goal mode, main should do independent work or end its turn while waiting instead of polling `TaskWait`, `TaskOutput`, or `AgentList`. A subagent must resolve its own dependencies before sending its final receipt.',
+  'When enabled, subagents may use AgentNotify only when their parent must change course before their final result; routine progress belongs in the final receipt.',
+  'allowed_subagents and deny_subagents constrain preset profile/route selection only. Preferred profiles are soft guidance, never permission or automatic fallback. profile_file supplies a new definition directly, not a preset selected by its name; it retains the existing tool, model, workspace and path constraints.',
+  'A profile model menu is non-exhaustive when restrict_models_to_menu is off. When on, only its original default and declared menu can bind, intersected with all other hard constraints. Static selection never falls back to the menu. Route/lease pins and resume model-change confirmation cannot expand this frozen menu.',
+  'Model alias and Thinking effort under each profile are defaults. Omit model_alias and effort to use the target defaults; do not assume they copy your model or effort. AgentRun does not accept model_alias: "inherit". For a new agent, specify a concrete configured model, use model_alias: "auto" to select once, or omit model_alias to follow the profile or global model_selection (static by default). AgentSend and resume without model_alias keep the saved model. Explicit "auto" on resume selects once; a different model needs the usual change confirmation. Caller inheritance configured by a profile, route, or caller lease remains supported. Executable explicit overrides must satisfy allowed_models, deny_models, and allowed_efforts in every scope. Deviations from preferred_models, discouraged_models, preferred_efforts, caller lease pins, or route pins produce binding advisories. Machine deny rules, missing models, unsupported efforts, and executor restrictions remain errors. A model listed for another target is only a recommendation for that target. If no model is bound, provide both model_alias and effort. Effort may be omitted only when the selected model has a resolvable default.',
+  'Current caller dispatch capabilities (spawn permission, background support, timeout, AgentNotify availability), available profiles, routes, default bindings, and model menus are delivered in the latest capability announcement in conversation history. Use `AgentList({ view: "dispatch" })` when available to search or inspect omitted targets and full model menus.',
+].join('\n\n');
 
 const SUBAGENT_TOOL_PARAMETERS = toInputJsonSchema(SubagentToolInputSchema, (schema) => {
   addSubagentBindingSchemaConstraints(schema);
 });
-const PARENT_NOTIFY_DESCRIPTION =
-  'Subagents may use AgentNotify only when the parent must change course before their final result; routine progress belongs in the final receipt.';
 const AGENT_RUN_SLOW_PHASE_MS = 1000;
 export { MAIN_FOREGROUND_AUTO_DETACH_MS };
 const RESUME_FIXED_ARGUMENTS = ['workDir', 'additionalDirs', 'executor_launch'] as const;
@@ -147,6 +153,7 @@ export class SubagentTool implements ISubagentTool {
   declare readonly _serviceBrand: undefined;
   readonly name: string = 'AgentRun';
   readonly foregroundPolicy = 'detachable_task' as const;
+  readonly description: string = STATIC_AGENT_RUN_DESCRIPTION;
 
   readonly parameters: Record<string, unknown> = SUBAGENT_TOOL_PARAMETERS;
 
@@ -157,10 +164,6 @@ export class SubagentTool implements ISubagentTool {
   private readonly resumeExecutions = new Map<string, { readonly fingerprint: string; readonly promise: Promise<ExecutableToolResult> }>();
   private activeBackgroundLaunches = 0;
   private readonly backgroundLaunchQueue: Array<() => void> = [];
-  private catalogReady = false;
-  private frozenDescription: string | undefined;
-  private frozenDescriptionKey: string | undefined;
-  private advertised: ReturnType<ISubagentTool['visibleProfileDescriptions']> = new Map();
 
   constructor(
     @IAgentLifecycleService private readonly lifecycle: IAgentLifecycleService,
@@ -181,6 +184,9 @@ export class SubagentTool implements ISubagentTool {
     @IWorkAdmissionService private readonly workAdmission: IWorkAdmissionService,
     @IAdhocEndpointVault private readonly endpointVault?: IAdhocEndpointVault,
     @ref(IAgentGoalService) private readonly goals?: LiveRef<IAgentGoalService>,
+    @ref(IModelCatalog) private readonly modelCatalog?: LiveRef<IModelCatalog>,
+    @ref(IAgentExecutorRegistry) private readonly executors?: LiveRef<IAgentExecutorRegistry>,
+    @ref(IProtocolAdapterRegistry) private readonly protocols?: LiveRef<IProtocolAdapterRegistry>,
   ) {
     this.callerAgentId = scopeContext.agentId;
     this.isMainCaller = resolveForegroundCallerPolicy({
@@ -194,107 +200,33 @@ export class SubagentTool implements ISubagentTool {
         goals: this.goals?.current,
         toolPolicy: this.toolPolicy,
       }).canRunInBackground;
-    void this.catalog.ready.then(() => {
-      this.catalogReady = true;
-    });
   }
 
-  private descriptionKey(): string | undefined {
+  private dispatchCapabilitiesSummary(): DispatchCapabilitiesSummary {
     const caller = this.profile.data();
-    if (caller.profileName === undefined) return undefined;
-    return JSON.stringify({
-      profileName: caller.profileName,
-      profileDefinitionId: caller.profileDefinitionId,
-      canSpawnSubagents: caller.canSpawnSubagents,
-      allowedSubagents: caller.allowedSubagents,
-      denySubagents: caller.denySubagents,
-      preferredSubagents: caller.preferredSubagents,
+    return {
+      canSpawnSubagents: caller.canSpawnSubagents !== false,
       canRunInBackground: this.canRunInBackground(),
-    });
-  }
-
-  get description(): string {
-    if (!this.catalogReady) return this.buildDescription();
-    const key = this.descriptionKey();
-    if (key === undefined) return this.buildDescription();
-    if (this.frozenDescription !== undefined && this.frozenDescriptionKey === key) {
-      return this.frozenDescription;
-    }
-    this.frozenDescriptionKey = key;
-    this.frozenDescription = this.buildDescription();
-    return this.frozenDescription;
-  }
-
-  private buildDescription(): string {
-    const backgroundDescription = this.canRunInBackground()
-      ? AGENT_BACKGROUND_DESCRIPTION
-      : AGENT_BACKGROUND_DISABLED_DESCRIPTION;
-    const timeoutDescription = formatSubagentTimeoutDescription(
-      resolveSubagentTimeoutMs(this.config),
-    );
-    const agentDescription = isParentNotifyEnabled(
-      this.config.get<AgentsConfig>(AGENTS_SECTION),
-    )
-      ? AGENT_DESCRIPTION_BASE
-      : AGENT_DESCRIPTION_BASE.replace(`\n\n${PARENT_NOTIFY_DESCRIPTION}`, '');
-    let description = `${agentDescription}\n\nSubagent timeout: ${timeoutDescription}.\n\n${backgroundDescription}`;
-    const { caller: own } = this.dispatchCatalog();
-    description += own.canSpawnSubagents === false
-      ? '\n\nThis profile cannot create new subagents (can_spawn_subagents: false). Existing children may still be resumed.'
-      : '\n\nallowed_subagents and deny_subagents constrain preset profile/route selection only. Preferred profiles are soft guidance, never permission or automatic fallback. profile_file supplies a new definition directly, not a preset selected by its name; it retains the existing tool, model, workspace and path constraints.';
-    const targets = this.projectedTargets();
-    const profileLimit = resolveAgentRunAdvertisedProfilesLimit();
-    const routeLimit = resolveAgentRunAdvertisedRoutesLimit();
-    const preferred = targets.profiles.filter((profile) =>
-      evaluateSubagentDispatchDecision(this.catalog, own, profile.name).recommendationStatus === 'preferred');
-    const preferredSet = new Set(preferred);
-    const ordered = [...preferred, ...targets.profiles.filter((profile) => !preferredSet.has(profile))];
-    this.advertised = this.profileDescriptions(ordered.slice(0, profileLimit));
-    const typeLines = compactProfileDescriptions(ordered, profileLimit);
-    if (typeLines) {
-      description += `\n\nAvailable profiles (pass via profile; preferred first):\n${typeLines}`;
-      if (ordered.length > profileLimit) description += `\n${ordered.length - profileLimit} more profiles omitted; use an exact profile name supplied by the user.`;
-    }
-    description += '\n\nA profile model menu is non-exhaustive when restrict_models_to_menu is off. When on, only its original default and declared menu can bind, intersected with all other hard constraints. Static selection never falls back to the menu. Route/lease pins and resume model-change confirmation cannot expand this frozen menu.';
-    const routeLines = compactRouteDescriptions(targets.routes, routeLimit);
-    if (routeLines) {
-      description += `\n\nAvailable routes (pass via route):\n${routeLines}`;
-      if (targets.routes.length > routeLimit) description += `\n${targets.routes.length - routeLimit} more routes omitted; use an exact route id supplied by the user.`;
-    }
-    const priorityAliases = this.collectPriorityModelAliases(own.modelAlias, ordered, targets.routes);
-    const modelLines = formatAdvertisedModelDescriptions(targets.aliases, priorityAliases);
-    if (modelLines !== undefined) description += `\n\n${modelLines}`;
-    return description;
-  }
-
-  private collectPriorityModelAliases(
-    callerModelAlias: string | undefined,
-    profiles: readonly AgentProfile[],
-    routes: readonly AgentProfileRouteCatalogEntry[],
-  ): readonly string[] {
-    const out: string[] = [];
-    const seen = new Set<string>();
-    const add = (alias: string | undefined): void => {
-      if (alias === undefined) return;
-      const trimmed = alias.trim();
-      if (trimmed.length === 0 || trimmed === 'auto' || trimmed === 'inherit') return;
-      const resolved = this.models.resolveId?.(trimmed) ?? trimmed;
-      if (seen.has(resolved)) return;
-      seen.add(resolved);
-      out.push(resolved);
+      timeout: formatSubagentTimeoutDescription(resolveSubagentTimeoutMs(this.config)),
+      parentNotifyEnabled: isParentNotifyEnabled(this.config.get<AgentsConfig>(AGENTS_SECTION)),
+      dispatchQueryAvailable: this.toolPolicy.isToolActive('AgentList'),
     };
-    add(this.models.getDefaultModel?.());
-    add(this.config.get<SubagentConfig | undefined>(SUBAGENT_SECTION)?.defaultModel);
-    add(callerModelAlias);
-    for (const profile of profiles) {
-      add(profile.modelAlias);
-      for (const entry of profile.modelProfiles ?? []) add(entry.alias);
-      for (const preferred of profile.preferredModels ?? []) add(preferred);
+  }
+
+  private capabilityServices() {
+    const modelCatalog = this.modelCatalog?.current;
+    const executors = this.executors?.current;
+    const protocols = this.protocols?.current;
+    if (modelCatalog === undefined || executors === undefined || protocols === undefined) {
+      return undefined;
     }
-    for (const route of routes) {
-      add(route.modelAlias);
-    }
-    return out;
+    return {
+      models: this.models,
+      modelCatalog,
+      config: this.config,
+      executors,
+      protocols,
+    };
   }
 
   dispatchCatalog(): import('./subagentCapabilities').SubagentCapabilityCatalog {
@@ -308,34 +240,26 @@ export class SubagentTool implements ISubagentTool {
     };
   }
 
-  advertisedProfileDescriptions(): ReturnType<ISubagentTool['visibleProfileDescriptions']> { return this.advertised; }
+  private directoryInput() {
+    return {
+      dispatchCatalog: this.dispatchCatalog(),
+      models: this.models,
+      config: this.config,
+      capabilities: this.dispatchCapabilitiesSummary(),
+      capabilityServices: this.capabilityServices(),
+    };
+  }
+
+  dispatchDirectorySnapshot(): AgentDispatchDirectorySnapshot {
+    return buildDispatchDirectorySnapshot(this.directoryInput());
+  }
+
+  queryDispatchDirectory(query: DispatchCatalogQueryInput): DispatchCatalogQueryOutput {
+    return queryDispatchDirectory(this.directoryInput(), query);
+  }
 
   visibleProfileDescriptions(): ReadonlyMap<string, { readonly line: string; readonly signature: string }> {
-    const { caller } = this.dispatchCatalog();
-    const profiles = this.projectedTargets().profiles;
-    const preferred = profiles.filter((profile) => evaluateSubagentDispatchDecision(this.catalog, caller, profile.name).recommendationStatus === 'preferred');
-    const preferredSet = new Set(preferred);
-    const profileLimit = resolveAgentRunAdvertisedProfilesLimit();
-    return this.profileDescriptions([...preferred, ...profiles.filter((profile) => !preferredSet.has(profile))].slice(0, profileLimit));
-  }
-
-  private profileDescriptions(profiles: readonly AgentProfile[]): ReturnType<ISubagentTool['visibleProfileDescriptions']> {
-    return new Map(profiles.map((profile) => {
-      const line = compactProfileDescriptions([profile]);
-      return [profile.name, { line, signature: JSON.stringify({ line, model: profile.modelAlias, menu: profile.modelProfiles,
-        allowed: profile.allowedModels, denied: profile.denyModels, restrictModelsToMenu: profile.restrictModelsToMenu }) }];
-    }));
-  }
-
-  private projectedTargets(): ReturnType<typeof projectSubagentModelCatalog> {
-    const { caller, profiles, routes, snapshot } = this.dispatchCatalog();
-    return projectSubagentModelCatalog(
-      this.catalog,
-      caller,
-      { profiles, routes, snapshot },
-      this.models,
-      this.config,
-    );
+    return this.dispatchDirectorySnapshot().profiles;
   }
 
   private catalogProfiles(): readonly AgentProfile[] {
@@ -412,6 +336,7 @@ export class SubagentTool implements ISubagentTool {
     const capturedLaunchPolicy = this.dispatch.readLaunchPolicy(this.callerAgentId);
     const admission = evaluateDispatchAdmission(capturedLaunchPolicy, input.resume?.trim() ? 'resume' : 'spawn');
     if (!admission.allowed) return { output: admission.reason!, isError: true };
+    if (!input.resume?.trim()) await this.catalog.ready;
     const normalized = await this.withoutRedundantArguments(input);
     const conflict = subagentArgumentConflicts(normalized)[0];
     if (conflict !== undefined) return { output: conflict, isError: true };
@@ -435,7 +360,6 @@ export class SubagentTool implements ISubagentTool {
           ?? resolveDefaultSubagentProfileName(this.config) ?? RESUMED_LABEL;
     const runInBackground = args.background ?? this.isMainCaller;
     const prefix = runInBackground ? 'Launching background' : 'Launching';
-    if (resumeAgentId === undefined || resumeAgentId.length === 0) await this.catalog.ready;
     const snapshot = this.catalog.snapshot?.();
     const runtime = this.runtime.inspect();
     const rawWorkspaceRoots = this.workspaceRoots(runtime, args);

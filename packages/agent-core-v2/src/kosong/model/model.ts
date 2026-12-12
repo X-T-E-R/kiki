@@ -49,6 +49,7 @@ export interface ModelOverride extends ModelParameterDefaults {
 
 export type CognitionPathRef = string | readonly string[];
 export type CognitionSlotContent = CognitionPathRef | { text: string };
+export type CognitionAnchorDelivery = 'replace' | 'reminder';
 
 export interface CognitionContent {
   overlay?: CognitionSlotContent;
@@ -57,6 +58,7 @@ export interface CognitionContent {
   overlayMode?: 'append' | 'prepend' | 'wrap' | 'persona' | 'replace';
   anchorSteps?: number;
   anchorScope?: 'session' | 'turn';
+  anchorDelivery?: CognitionAnchorDelivery;
   steeringOnTurn?: boolean;
   steeringOnInput?: boolean;
   steeringIntervalSteps?: number;

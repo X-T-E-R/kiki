@@ -17,6 +17,10 @@ import {
 } from '#/agent/task/task';
 import type { SubagentTaskInfo } from '#/agent/task/types';
 import { IAgentTokenCountingService } from '#/agent/tokenCounting/tokenCounting';
+import { IAgentToolPolicyService } from '#/agent/toolPolicy/toolPolicy';
+import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
+import { ISubagentTool } from '#/agent/tools/agent/agent';
+import { ISessionAgentProfileCatalog } from '#/session/sessionAgentProfileCatalog/sessionAgentProfileCatalog';
 import {
   COLLABORATION_AGENT_TYPE_LABEL,
   COLLABORATION_TASK_NAME_LABEL,
@@ -66,9 +70,39 @@ export class AgentListTool implements IAgentListTool {
     @IAgentTaskService private readonly tasks: IAgentTaskService,
     @IAgentLifecycleService private readonly lifecycle: IAgentLifecycleService,
     @ref(IConfigService) private readonly config?: LiveRef<IConfigService>,
+    @ref(IAgentToolPolicyService) private readonly toolPolicy?: LiveRef<IAgentToolPolicyService>,
+    @ref(IAgentToolRegistryService) private readonly tools?: LiveRef<IAgentToolRegistryService>,
+    @ref(ISubagentTool) private readonly subagentTool?: LiveRef<ISubagentTool>,
+    @ref(ISessionAgentProfileCatalog) private readonly catalog?: LiveRef<ISessionAgentProfileCatalog>,
   ) {}
 
   resolveExecution(args: AgentListInput): ToolExecution {
+    if (args.view === 'dispatch') {
+      return {
+        description: 'Querying dispatchable subagent targets',
+        accesses: ToolAccesses.none(),
+        approvalRule: this.name,
+        execute: async () => {
+          if (this.toolPolicy?.current?.isToolActive('AgentRun') !== true) {
+            return { output: 'AgentRun is not active for this caller.', isError: true };
+          }
+          await this.catalog?.current?.ready;
+          const agentRun = this.subagentTool?.current;
+          if (agentRun === undefined || this.tools?.current?.resolve('AgentRun') !== agentRun ||
+              !this.toolPolicy.current.isToolActive('AgentRun')) {
+            return { output: 'AgentRun is not available for this caller.', isError: true };
+          }
+          const result = agentRun.queryDispatchDirectory({
+            query: args.query,
+            profile: args.profile,
+            route: args.route,
+            limit: args.limit,
+            offset: args.offset,
+          });
+          return { output: JSON.stringify(result), isError: false };
+        },
+      };
+    }
     return {
       description: 'Listing child agents',
       accesses: ToolAccesses.none(),
