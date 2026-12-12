@@ -1427,6 +1427,9 @@ async function prepareResponsesAudio(
   inputTruncated: boolean | undefined,
   signal: AbortSignal | undefined,
 ): Promise<ResponsesAudioOutcome> {
+  if (inputTruncated === true) {
+    return { ok: false, rejection: 'truncated_unverifiable' };
+  }
   const mime = normalizeAudioMimeType(mimeType);
   let data = bytes;
   const containerMime =
@@ -1463,7 +1466,7 @@ async function prepareResponsesAudio(
     ) {
       return { ok: false, rejection: 'unconvertible' };
     }
-    if (inputTruncated === true || converted.truncated === true) {
+    if (converted.truncated === true) {
       return { ok: false, rejection: 'truncated_unverifiable' };
     }
     data = converted.data;

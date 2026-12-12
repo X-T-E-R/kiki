@@ -1850,6 +1850,56 @@ describe('AgentMediaResolverService openai_responses audio contract', () => {
     });
   });
 
+  it('rejects truncated input that already fits a canonical container without conversion', async () => {
+    const runner = controlledRunner({ durationText: '12\n', pass1Bytes: CONVERTED_MP3_BYTES });
+    setConfiguredAvCompressRunner(runner);
+    const service = resolver(new Map());
+    const truncatedInput = inlineAudio(VALID_MP3_BYTES, 'audio/mpeg', 12);
+    const part = truncatedInput.content[0]!;
+    if (part.type !== 'audio_url') throw new Error('fixture must be audio_url');
+    part.audioUrl.truncated = true;
+
+    const result = firstPart(await service.resolve([truncatedInput], responsesRequester()));
+
+    expect(result).toEqual({
+      type: 'text',
+      text: '[audio omitted: the compressed audio duration is unverifiable]',
+    });
+    expect(runner.mock.calls.filter(([cmd]) => !cmd.includes('ffprobe'))).toHaveLength(0);
+  });
+
+  it('rejects a kimi-file whose -fs truncated compression lands in a canonical container', async () => {
+    const bigFlac = Buffer.concat([FLAC_BYTES, Buffer.alloc(400 * 1024, 0x66)]);
+    const runner = controlledRunner({
+      durationText: 'N/A\n',
+      pass1Bytes: validMp3Padded(300 * 1024),
+      pass2Bytes: validMp3Padded(256 * 1024),
+    });
+    setConfiguredAvInlineByteBudget(100 * 1024);
+    setConfiguredAvCompressRunner(runner);
+    const media = {
+      ...stubMediaStore(),
+      open: vi.fn(async (_id: string, variant?: 'wav') => variant === undefined ? {
+        name: 'voice.flac', mediaType: 'audio/flac', size: bigFlac.length,
+        stream: async function* () { yield bigFlac; },
+      } : undefined),
+    };
+    const service = resolver(new Map(), undefined, media);
+    const message: Message = {
+      role: 'user',
+      toolCalls: [],
+      content: [{ type: 'audio_url', audioUrl: { url: buildKimiFileUrl(FILE_ID), name: 'voice.flac' } }],
+    };
+
+    const result = firstPart(await service.resolve([message], responsesRequester()));
+
+    expect(result).toEqual({
+      type: 'text',
+      text: '[audio omitted: the compressed audio duration is unverifiable]',
+    });
+    expect(runner.mock.calls.some(([, args]) => args.includes('-fs'))).toBe(true);
+  });
+
   it('reuses the memoized responses outcome without re-probing identical bytes', async () => {
     const runner = controlledRunner({ durationText: '5\n' });
     setConfiguredAvCompressRunner(runner);

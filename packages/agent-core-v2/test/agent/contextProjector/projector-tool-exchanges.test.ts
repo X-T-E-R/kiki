@@ -363,7 +363,7 @@ describe('projector tool-exchange normalization', () => {
     };
     const canonical = structuredClone(source);
     if (source.origin?.kind !== 'user' || source.origin.im === undefined) throw new Error('expected canonical IM origin');
-    const metadata = JSON.stringify(source.origin.im).replaceAll(/</g, '\\u003c').replaceAll(/>/g, '\\u003e').replaceAll(/&/g, '\\u0026');
+    const metadata = JSON.stringify(source.origin.im).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e').replaceAll('&', '\\u0026');
     for (const projected of [project([source]), projectStrict([source])]) {
       expect(projected[0]?.role).toBe('user');
       const content = projected[0]!.content;
@@ -1268,6 +1268,49 @@ describe('projector tool-exchange normalization', () => {
         .filter((part) => part.type === 'image_url');
       expect(surviving).toHaveLength(1);
     });
+
+    it('keeps current-turn media behind trailing injections when stripping and degrading a cross-turn shared url', () => {
+      const url = 'blobref:shared-media';
+      const mediaUser = (id: string): ContextMessage => ({
+        role: 'user',
+        content: [{ type: 'image_url', imageUrl: { url, id } }],
+        toolCalls: [],
+        origin: { kind: 'user' },
+      });
+      const trailingInjection: ContextMessage = {
+        role: 'user',
+        content: [
+          { type: 'text', text: '<system-reminder>note</system-reminder>' },
+          { type: 'image_url', imageUrl: { url, id: 'injection-copy' } },
+        ],
+        toolCalls: [],
+        origin: { kind: 'injection', variant: 'system_reminder' },
+      };
+      const history: ContextMessage[] = [
+        mediaUser('hist-a'),
+        mediaUser('hist-b'),
+        mediaUser('hist-c'),
+        mediaUser('hist-d'),
+        user('rejected prompt'),
+        mediaUser('current-copy'),
+        trailingInjection,
+      ];
+      const snapshot = projector.captureMediaStripSnapshot(history);
+
+      const stripped = projectStripped(history, snapshot);
+      const survivingIds = stripped
+        .flatMap((message) => message.content)
+        .filter((part) => part.type === 'image_url')
+        .map((part) => part.imageUrl.id);
+      expect(survivingIds).toEqual(['current-copy', 'injection-copy']);
+
+      const degraded = projector.project(history, { media: 'degraded' });
+      const degradedIds = degraded
+        .flatMap((message) => message.content)
+        .filter((part) => part.type === 'image_url')
+        .map((part) => part.imageUrl.id);
+      expect(degradedIds).toEqual(['hist-c', 'hist-d', 'current-copy', 'injection-copy']);
+    });
   });
 
   describe('project with toolResultAppendix: host_auto_injections policy', () => {
@@ -1725,7 +1768,28 @@ describe('projector tool-exchange normalization', () => {
       ix.set(IAgentContextProjectorService, new SyncDescriptor(AgentContextProjectorService));
       const service = ix.get(IAgentContextProjectorService);
 
-      const projected = service.project(buildHistoryWithMedia());
+      const history: ContextMessage[] = [
+        ...(buildHistoryWithMedia() as ContextMessage[]),
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'reviewed' }],
+          toolCalls: [],
+        },
+        user('analyze this clip'),
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'processing' }],
+          toolCalls: [{ type: 'function', id: 'av1', name: 'ReadMediaFile', arguments: '{}' }],
+        },
+        {
+          role: 'tool',
+          content: [{ type: 'audio_url', audioUrl: { url: 'data:audio/wav;base64,QVVEWA==' } }],
+          toolCalls: [],
+          toolCallId: 'av1',
+        },
+      ];
+
+      const projected = service.project(history);
       expect(projected[0]!.content[1]).toEqual({
         type: 'text',
         text: '[video omitted from older turn to save bandwidth (path: /tmp/clip-1.mp4); call ReadMediaFile again if you need to re-inspect it]',
@@ -1741,6 +1805,10 @@ describe('projector tool-exchange normalization', () => {
       expect(projected[4]!.content[0]).toEqual({
         type: 'video_url',
         videoUrl: { url: 'data:video/mp4;base64,VklEMw==' },
+      });
+      expect(projected[8]!.content[0]).toEqual({
+        type: 'audio_url',
+        audioUrl: { url: 'data:audio/wav;base64,QVVEWA==' },
       });
 
       const keepOne = degradeOlderAudioVideoParts(buildHistoryWithMedia(), 1);

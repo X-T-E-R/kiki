@@ -1523,6 +1523,7 @@ export interface AgentStateSnapshot {
               readonly name?: string;
             };
             durationSeconds?: number;
+            truncated?: boolean;
           };
         } | /* VideoURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
           type: 'video_url';
@@ -1920,6 +1921,7 @@ export interface AgentStateSnapshot {
             readonly name?: string;
           };
           durationSeconds?: number;
+          truncated?: boolean;
         };
       } | /* VideoURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
         type: 'video_url';
@@ -2245,6 +2247,7 @@ export interface AgentStateSnapshot {
               readonly name?: string;
             };
             durationSeconds?: number;
+            truncated?: boolean;
           };
         } | /* VideoURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
           type: 'video_url';
@@ -2580,6 +2583,7 @@ export interface AgentStateSnapshot {
           readonly name?: string;
         };
         durationSeconds?: number;
+        truncated?: boolean;
       };
     } | /* VideoURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
       type: 'video_url';
@@ -2697,6 +2701,7 @@ export interface AgentStateSnapshot {
             readonly name?: string;
           };
           durationSeconds?: number;
+          truncated?: boolean;
         };
       } | /* VideoURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
         type: 'video_url';
@@ -3284,6 +3289,7 @@ export interface AgentStateSnapshot {
             readonly name?: string;
           };
           durationSeconds?: number;
+          truncated?: boolean;
         };
       } | /* VideoURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
         type: 'video_url';
@@ -4576,6 +4582,7 @@ export interface AgentStateSnapshot {
         readonly name?: string;
       };
       durationSeconds?: number;
+      truncated?: boolean;
     };
   } | /* VideoURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
     type: 'video_url';
@@ -9050,6 +9057,7 @@ export interface AgentStateSnapshot {
               readonly name?: string;
             };
             durationSeconds?: number;
+            truncated?: boolean;
           };
         } | /* VideoURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
           type: 'video_url';
@@ -9167,6 +9175,7 @@ export interface AgentStateSnapshot {
                 readonly name?: string;
               };
               durationSeconds?: number;
+              truncated?: boolean;
             };
           } | /* VideoURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
             type: 'video_url';

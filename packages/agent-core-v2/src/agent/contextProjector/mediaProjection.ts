@@ -47,23 +47,25 @@ const NON_TURN_USER_ORIGINS: ReadonlySet<string> = new Set([
 
 /**
  * Index of the first message belonging to the current turn: the last canonical
- * user message, or the first message after the last assistant when no canonical
- * user exists. Falls back to 0 for autonomous turns with neither, so their
- * media is never treated as strippable history.
+ * user message (scanned over the whole list, so tool exchanges of earlier steps
+ * in the same turn never count as history). When no canonical user exists, the
+ * first message after the last assistant; falls back to 0 for autonomous turns
+ * with neither, so their media is never treated as strippable history.
  */
 export function findCurrentTurnStartIndex(
   messages: readonly (Message & { readonly origin?: { readonly kind?: string } })[],
 ): number {
+  let lastAssistantBoundary: number | undefined;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]!;
     if (message.role === 'user' && (message.origin?.kind === undefined || !NON_TURN_USER_ORIGINS.has(message.origin.kind))) {
       return index;
     }
-    if (message.role === 'assistant') {
-      return Math.min(index + 1, messages.length);
+    if (message.role === 'assistant' && lastAssistantBoundary === undefined) {
+      lastAssistantBoundary = Math.min(index + 1, messages.length);
     }
   }
-  return 0;
+  return lastAssistantBoundary ?? 0;
 }
 
 interface MediaStripSnapshotData {
@@ -138,18 +140,37 @@ export function mediaStripSnapshotPartCount(snapshot: MediaStripSnapshot): numbe
   return (snapshot as unknown as MediaStripSnapshotData).partCount;
 }
 
+/**
+ * Reference set of degradable media parts belonging to the current turn, as
+ * computed on the origin-carrying input messages. Projected wire messages drop
+ * `origin`, so protection must be collected here and matched by part identity —
+ * projection pipelines preserve media part object references end to end.
+ */
+export function collectCurrentTurnMediaParts(
+  messages: readonly (Message & { readonly origin?: { readonly kind?: string } })[],
+): ReadonlySet<ContentPart> {
+  const boundary = findCurrentTurnStartIndex(messages);
+  const parts = new Set<ContentPart>();
+  for (const [index, message] of messages.entries()) {
+    if (index < boundary) continue;
+    for (const part of message.content) {
+      if (isDegradableMediaPart(part)) parts.add(part);
+    }
+  }
+  return parts;
+}
+
 export function stripMediaPartsBySnapshot(
   messages: readonly Message[],
   snapshot: MediaStripSnapshot,
+  protectedParts?: ReadonlySet<ContentPart>,
 ): readonly Message[] {
   const keys = mediaStripSnapshotKeys(snapshot);
-  const boundary = findCurrentTurnStartIndex(messages);
   let changed = false;
-  const result = messages.map((message, messageIndex) => {
-    if (messageIndex >= boundary) return message;
+  const result = messages.map((message) => {
     let messageChanged = false;
     const content = message.content.map((part): ContentPart => {
-      if (!isDegradableMediaPart(part) || !keys.has(mediaStripKey(part))) return part;
+      if (!isDegradableMediaPart(part) || protectedParts?.has(part) === true || !keys.has(mediaStripKey(part))) return part;
       changed = true;
       messageChanged = true;
       return { type: 'text', text: MEDIA_STRIPPED_PLACEHOLDERS[part.type] };
@@ -178,21 +199,21 @@ export function degradeOlderMediaParts(
   messages: readonly Message[],
   keepRecent: number,
   placeholders: MediaPlaceholderSet = MEDIA_DEGRADED_PLACEHOLDERS,
+  protectedParts?: ReadonlySet<ContentPart>,
 ): readonly Message[] {
-  const boundary = findCurrentTurnStartIndex(messages);
+  const isUnprotectedDegradable = (part: ContentPart): boolean =>
+    isDegradableMediaPart(part) && protectedParts?.has(part) !== true;
   const mediaCount = messages.reduce(
-    (count, message, index) =>
-      index >= boundary ? count : count + message.content.filter(isDegradableMediaPart).length,
+    (count, message) => count + message.content.filter(isUnprotectedDegradable).length,
     0,
   );
   let toDegrade = Math.max(0, mediaCount - keepRecent);
   if (toDegrade === 0) return messages;
 
-  return messages.map((message, messageIndex) => {
-    if (messageIndex >= boundary) return message;
-    if (toDegrade === 0 || !message.content.some(isDegradableMediaPart)) return message;
+  return messages.map((message) => {
+    if (toDegrade === 0 || !message.content.some(isUnprotectedDegradable)) return message;
     const content = message.content.map((part): ContentPart => {
-      if (toDegrade === 0 || !isDegradableMediaPart(part)) return part;
+      if (toDegrade === 0 || !isDegradableMediaPart(part) || protectedParts?.has(part) === true) return part;
       toDegrade -= 1;
       return { type: 'text', text: placeholders[part.type] };
     });
@@ -245,18 +266,21 @@ function staleHeavyMediaPlaceholder(
 export function degradeOlderAudioVideoParts(
   messages: readonly Message[],
   keepRecent: number = MEDIA_DEGRADE_KEEP_RECENT,
+  protectedParts?: ReadonlySet<ContentPart>,
 ): readonly Message[] {
+  const isUnprotectedHeavy = (part: ContentPart): boolean =>
+    isHeavyMediaPart(part) && protectedParts?.has(part) !== true;
   const heavyCount = messages.reduce(
-    (count, message) => count + message.content.filter(isHeavyMediaPart).length,
+    (count, message) => count + message.content.filter(isUnprotectedHeavy).length,
     0,
   );
   let toDegrade = Math.max(0, heavyCount - keepRecent);
   if (toDegrade === 0) return messages;
 
   return messages.map((message) => {
-    if (toDegrade === 0 || !message.content.some(isHeavyMediaPart)) return message;
+    if (toDegrade === 0 || !message.content.some(isUnprotectedHeavy)) return message;
     const content = message.content.map((part, index): ContentPart => {
-      if (toDegrade === 0 || !isHeavyMediaPart(part)) return part;
+      if (toDegrade === 0 || !isHeavyMediaPart(part) || protectedParts?.has(part) === true) return part;
       toDegrade -= 1;
       return { type: 'text', text: staleHeavyMediaPlaceholder(message.content, index, part) };
     });

@@ -88,7 +88,7 @@
 //   prompt.model_switch_queued             prompt.modelSwitches, prompt.queue                                                                                                                                                                                                                                src/agent/prompt/modelSwitchQueueOps.ts
 //   prompt.model_switch_status             prompt.modelSwitches, prompt.queue                                                                                                                                                                                                                                src/agent/prompt/modelSwitchQueueOps.ts
 //   prompt.moved                           prompt.queue                                                                                                                                                                                                                                                      src/agent/prompt/promptService.ts
-//   prompt.outcome_committed               prompt.identity, prompt.queue                                                                                                                                                                                                                                     src/agent/prompt/promptReplay.ts
+//   prompt.outcome_committed               prompt.identity, prompt.queue, promptRetryReceipt                                                                                                                                                                                                                 src/agent/prompt/promptReplay.ts
 //   prompt.replaced                        prompt.identity, prompt.queue                                                                                                                                                                                                                                     src/agent/prompt/promptService.ts
 //   prompt.retry_committed                 promptRetryReceipt                                                                                                                                                                                                                                                src/agent/prompt/promptOps.ts
 //   prompt.steer_accepted                  prompt.identity                                                                                                                                                                                                                                                   src/agent/prompt/promptService.ts
@@ -1274,7 +1274,7 @@ interface PromptMovedPayload {
 }
 
 /**
- * states: prompt.identity, prompt.queue · blobs: prompt.queue
+ * states: prompt.identity, prompt.queue, promptRetryReceipt · blobs: prompt.queue, promptRetryReceipt
  * owner: src/agent/prompt/promptReplay.ts
  */
 interface PromptOutcomeCommittedPayload {

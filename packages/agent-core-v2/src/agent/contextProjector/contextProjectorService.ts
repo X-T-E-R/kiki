@@ -5,7 +5,7 @@ import { ILogService } from '#/_base/log/log';
 import { defineState } from '#/state/state';
 import type { ContextMessage } from '#/agent/contextMemory/types';
 import { IAgentStateService } from '#/agent/state/agentState';
-import type { Message } from '#/kosong/contract/message';
+import type { ContentPart, Message } from '#/kosong/contract/message';
 import { ITelemetryService } from '#/app/telemetry/telemetry';
 import { IFlagService } from '#/app/flag/flag';
 import { projectCurrentMemory } from '#/app/memory/memoryProjection';
@@ -19,6 +19,7 @@ import {
 import {
   MEDIA_DEGRADE_KEEP_RECENT,
   captureMediaStripSnapshot,
+  collectCurrentTurnMediaParts,
   degradeOlderAudioVideoParts,
   degradeOlderMediaParts,
   omitUnsupportedAudio,
@@ -61,17 +62,21 @@ export class AgentContextProjectorService implements IAgentContextProjectorServi
     messages: readonly ContextMessage[],
     policy: ProjectionPolicy = {},
   ): readonly Message[] {
-    let projected = this.projectWithTrace(messages, policy);
     const media = policy.media;
+    let protectedParts: ReadonlySet<ContentPart> | undefined;
+    if (media !== undefined || policy.staleHeavyMedia === 'degrade' || this.flags?.current?.enabled('degrade_stale_heavy_media') === true) {
+      protectedParts = collectCurrentTurnMediaParts(messages);
+    }
+    let projected = this.projectWithTrace(messages, policy);
     if (media === 'degraded' || (media !== undefined && 'degrade' in media)) {
-      projected = degradeOlderMediaParts(projected, MEDIA_DEGRADE_KEEP_RECENT);
+      projected = degradeOlderMediaParts(projected, MEDIA_DEGRADE_KEEP_RECENT, undefined, protectedParts);
     } else if (media !== undefined) {
-      projected = stripMediaPartsBySnapshot(projected, media.strip);
+      projected = stripMediaPartsBySnapshot(projected, media.strip, protectedParts);
     } else if (
       policy.staleHeavyMedia === 'degrade' ||
       this.flags?.current?.enabled('degrade_stale_heavy_media') === true
     ) {
-      projected = degradeOlderAudioVideoParts(projected, MEDIA_DEGRADE_KEEP_RECENT);
+      projected = degradeOlderAudioVideoParts(projected, MEDIA_DEGRADE_KEEP_RECENT, protectedParts);
     }
     if (policy.audio === 'omit_unsupported') projected = omitUnsupportedAudio(projected);
     return projected;

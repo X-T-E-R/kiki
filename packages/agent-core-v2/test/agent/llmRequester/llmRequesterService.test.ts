@@ -3914,6 +3914,60 @@ describe('AgentLLMRequesterService media-degraded resend', () => {
     expect(strippedParts.filter((part) => part.type === 'image_url').map((part) => part.imageUrl.id)).toEqual(['current-copy']);
   });
 
+  it('keeps current-turn media across multi-step tool exchanges when stripping history on 413', async () => {
+    const calls = { value: 0 };
+    const capturedInputs: ModelRequestInput[] = [];
+    const sharedUrl = 'data:audio/mpeg;base64,SHAREDACROSSTURNS';
+    const currentUserAudio: Message = {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'analyze this audio and read the file' },
+        { type: 'audio_url', audioUrl: { url: sharedUrl } },
+      ],
+      toolCalls: [],
+    };
+    const assistantCall: Message = {
+      role: 'assistant',
+      content: [{ type: 'text', text: 'reading' }],
+      toolCalls: [{ type: 'function', id: 'c1', name: 'Read', arguments: '{}' }],
+    };
+    const toolResultMessage: Message = {
+      role: 'tool',
+      content: [{ type: 'image_url', imageUrl: { url: sharedUrl } }],
+      toolCalls: [],
+      toolCallId: 'c1',
+    };
+    const { service } = createService(
+      createRequester(calls, BODY_TOO_LARGE_413, [BODY_TOO_LARGE_413], capturedInputs, {
+        capabilities: { ...capabilities, audio_in: true },
+      }),
+      undefined,
+    );
+
+    await service.request({
+      messages: [
+        mediaImageMessage(1),
+        mediaImageMessage(2),
+        mediaImageMessage(3),
+        { role: 'assistant', content: [{ type: 'text', text: 'earlier turn done' }], toolCalls: [] },
+        currentUserAudio,
+        assistantCall,
+        toolResultMessage,
+      ],
+      source: { type: 'turn', turnId: 1, step: 2 },
+    });
+
+    expect(calls.value).toBe(3);
+    const strippedParts = capturedInputs.at(-1)!.messages.flatMap((message) => message.content);
+    expect(strippedParts.some((part) => part.type === 'image_url' && part.imageUrl.url.includes('HISTORICAL'))).toBe(false);
+    expect(
+      strippedParts.filter((part) => part.type === 'audio_url').map((part) => part.audioUrl.url),
+    ).toEqual([sharedUrl]);
+    expect(
+      strippedParts.filter((part) => part.type === 'image_url').map((part) => part.imageUrl.url),
+    ).toEqual([sharedUrl]);
+  });
+
   it('never strips media on autonomous turns without canonical user or assistant messages', async () => {
     const calls = { value: 0 };
     const capturedInputs: ModelRequestInput[] = [];
