@@ -30,6 +30,14 @@ export interface McpRegistryQuery {
    * process-global management plane usually omits it.
    */
   readonly cwd?: string;
+  /**
+   * Default (`false`) is the tolerant runtime read view: a corrupt file or a
+   * failing plugin layer degrades to warnings and partial entries so sessions
+   * and panels keep working. `true` restores the fail-closed contract the
+   * management mutation guard relies on: any layer failure rejects the list,
+   * so a write never proceeds against an unknown configuration state.
+   */
+  readonly strict?: boolean;
 }
 
 export interface IMcpRegistryService {

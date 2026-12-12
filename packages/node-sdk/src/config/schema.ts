@@ -359,14 +359,44 @@ const McpServerConfigDiscriminatedSchema = z.discriminatedUnion('transport', [
   McpServerSseConfigSchema,
 ]);
 
-export const McpServerConfigSchema = z.preprocess((raw) => {
+const MCP_TYPE_TRANSPORT_MAP: Readonly<Record<string, 'stdio' | 'http' | 'sse'>> = {
+  stdio: 'stdio',
+  http: 'http',
+  'streamable-http': 'http',
+  streamablehttp: 'http',
+  streamable_http: 'http',
+  sse: 'sse',
+};
+
+// Normalizes cross-harness MCP entry spellings before validation: a string
+// `type` is lowercased and mapped onto `transport` (unknown values pass
+// through verbatim so the union rejects them explicitly instead of guessing),
+// and a boolean `disabled` fills a missing `enabled`. Existing `transport`
+// always wins over `type`; unknown harness keys are left in place and stripped
+// by the object schemas rather than rejected.
+export function normalizeMcpServerEntry(raw: unknown): unknown {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return raw;
   const obj = raw as Record<string, unknown>;
-  if ('transport' in obj) return obj;
-  if (typeof obj['command'] === 'string') return { ...obj, transport: 'stdio' };
-  if (typeof obj['url'] === 'string') return { ...obj, transport: 'http' };
-  return obj;
-}, McpServerConfigDiscriminatedSchema);
+  let out = obj;
+  if (!('transport' in out) && typeof out['type'] === 'string') {
+    const mapped = MCP_TYPE_TRANSPORT_MAP[out['type'].toLowerCase()];
+    out = { ...out, transport: mapped ?? out['type'] };
+  }
+  if (!('transport' in out) && typeof out['command'] === 'string') {
+    out = { ...out, transport: 'stdio' };
+  } else if (!('transport' in out) && typeof out['url'] === 'string') {
+    out = { ...out, transport: 'http' };
+  }
+  if (out['enabled'] === undefined && typeof out['disabled'] === 'boolean') {
+    out = { ...out, enabled: !out['disabled'] };
+  }
+  return out;
+}
+
+export const McpServerConfigSchema = z.preprocess(
+  (raw) => normalizeMcpServerEntry(raw),
+  McpServerConfigDiscriminatedSchema,
+);
 
 export type McpServerConfig = z.infer<typeof McpServerConfigSchema>;
 

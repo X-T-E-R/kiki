@@ -42,6 +42,13 @@ export interface LoadMcpServersInput {
   readonly baseHomeDir?: string;
   readonly includeProject?: boolean;
   readonly baseSelection?: SpaceMcpBaseSelection;
+  /**
+   * Runtime callers pass `true`: a file that cannot be read or parsed degrades
+   * to an empty layer and an invalid entry is skipped, each with a warning in
+   * the detailed result, instead of rejecting the whole load. Omitted keeps
+   * the strict contract (any invalid input throws `config.invalid`).
+   */
+  readonly tolerant?: boolean;
 }
 export interface SpaceMcpBaseSelection {
   readonly follow: boolean;
@@ -60,6 +67,8 @@ export interface LoadMcpServersDetailedResult {
   readonly servers: Record<string, McpServerConfig>;
   /** The file each effective entry was last defined in. */
   readonly origins: Record<string, string>;
+  /** Human-readable degradation notes collected in tolerant mode; empty in strict mode. */
+  readonly warnings: readonly string[];
 }
 
 export async function loadMcpServers(
@@ -77,6 +86,45 @@ export async function loadMcpJsonLayer(
   return readMcpJson(fs, filePath);
 }
 
+/** Tolerant variant of {@link loadMcpJsonLayer} for runtime paths: read/parse
+ *  failures degrade to an empty layer and invalid entries are skipped, with
+ *  human-readable warnings returned alongside. */
+export async function loadMcpJsonLayerTolerant(
+  fs: IHostFileSystem,
+  filePath: string,
+): Promise<{ readonly servers: Record<string, McpServerConfig>; readonly warnings: readonly string[] }> {
+  const warnings: string[] = [];
+  const servers = await readMcpJson(fs, filePath, { tolerant: true, warnings });
+  return { servers, warnings };
+}
+
+/** Tolerant parse of already-loaded `mcp.json` bytes, for readers that must use
+ *  the same storage backend as {@link IMcpConfigStore} instead of the host fs.
+ *  `label` prefixes warnings so callers can report which layer degraded. */
+export function parseMcpJsonTextTolerant(
+  label: string,
+  text: string,
+): { readonly servers: Record<string, McpServerConfig>; readonly warnings: readonly string[] } {
+  const warnings: string[] = [];
+  const warn = (message: string): void => {
+    warnings.push(`${label}: ${message}`);
+  };
+  if (text.trim().length === 0) return { servers: {}, warnings };
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch (error: unknown) {
+    warn(`invalid JSON (${describeError(error)}); skipping this layer`);
+    return { servers: {}, warnings };
+  }
+  try {
+    return { servers: parseMcpJsonServers(data, warn), warnings };
+  } catch (error: unknown) {
+    warn(`invalid MCP server config (${describeError(error)}); skipping this layer`);
+    return { servers: {}, warnings };
+  }
+}
+
 /**
  * {@link loadMcpServers} plus the defining-file origin of every effective
  * entry, for management surfaces that show where a server came from.
@@ -85,15 +133,17 @@ export async function loadMcpServersDetailed(
   input: LoadMcpServersInput,
 ): Promise<LoadMcpServersDetailedResult> {
   const paths = await resolveMcpJsonPaths(input);
+  const warnings: string[] = [];
+  const options: ReadMcpJsonOptions = input.tolerant === true ? { tolerant: true, warnings } : {};
   const baseLayers: readonly [path: string, servers: Record<string, McpServerConfig>][] =
-    paths.base === undefined ? [] : [[paths.base, selectSpaceMcpBase(await readMcpJson(input.fs, paths.base), input.baseSelection)]];
+    paths.base === undefined ? [] : [[paths.base, selectSpaceMcpBase(await readMcpJson(input.fs, paths.base, options), input.baseSelection)]];
   const layers: readonly [path: string, servers: Record<string, McpServerConfig>][] =
     input.includeProject === false
-      ? [[paths.user, await readMcpJson(input.fs, paths.user)]]
+      ? [[paths.user, await readMcpJson(input.fs, paths.user, options)]]
       : await Promise.all([
-          readMcpJson(input.fs, paths.user),
-          readMcpJson(input.fs, paths.projectRoot, { stdioCwdBase: dirname(paths.projectRoot) }),
-          readMcpJson(input.fs, paths.project),
+          readMcpJson(input.fs, paths.user, options),
+          readMcpJson(input.fs, paths.projectRoot, { ...options, stdioCwdBase: dirname(paths.projectRoot) }),
+          readMcpJson(input.fs, paths.project, options),
         ]).then(([user, projectRoot, project]) => [
           [paths.user, user],
           [paths.projectRoot, projectRoot],
@@ -107,11 +157,13 @@ export async function loadMcpServersDetailed(
       origins[name] = path;
     }
   }
-  return { servers, origins };
+  return { servers, origins, warnings };
 }
 
 interface ReadMcpJsonOptions {
   readonly stdioCwdBase?: string;
+  readonly tolerant?: boolean;
+  readonly warnings?: string[];
 }
 
 async function readMcpJson(
@@ -119,11 +171,20 @@ async function readMcpJson(
   filePath: string,
   options: ReadMcpJsonOptions = {},
 ): Promise<Record<string, McpServerConfig>> {
+  const tolerant = options.tolerant === true;
+  const warn = (message: string): void => {
+    options.warnings?.push(`${filePath}: ${message}`);
+  };
+
   let text: string;
   try {
     text = await fs.readText(filePath);
   } catch (error: unknown) {
     if (isFileNotFound(error)) return {};
+    if (tolerant) {
+      warn(`failed to read (${describeError(error)}); skipping this layer`);
+      return {};
+    }
     throw new Error2(
       ErrorCodes.CONFIG_INVALID,
       `Failed to read ${filePath}: ${describeError(error)}`,
@@ -139,6 +200,10 @@ async function readMcpJson(
   try {
     data = JSON.parse(text);
   } catch (error: unknown) {
+    if (tolerant) {
+      warn(`invalid JSON (${describeError(error)}); skipping this layer`);
+      return {};
+    }
     throw new Error2(
       ErrorCodes.CONFIG_INVALID,
       `Invalid JSON in ${filePath}: ${describeError(error)}`,
@@ -149,8 +214,12 @@ async function readMcpJson(
   }
 
   try {
-    return normalizeMcpServers(parseMcpJsonServers(data), options);
+    return normalizeMcpServers(parseMcpJsonServers(data, tolerant ? warn : undefined), options);
   } catch (error: unknown) {
+    if (tolerant) {
+      warn(`invalid MCP server config (${describeError(error)}); skipping this layer`);
+      return {};
+    }
     throw new Error2(
       ErrorCodes.CONFIG_INVALID,
       `Invalid MCP server config in ${filePath}: ${describeError(error)}`,
@@ -161,7 +230,10 @@ async function readMcpJson(
   }
 }
 
-function parseMcpJsonServers(data: unknown): Record<string, McpServerConfig> {
+function parseMcpJsonServers(
+  data: unknown,
+  warn?: (message: string) => void,
+): Record<string, McpServerConfig> {
   if (!isRecord(data)) {
     throw new Error('expected a JSON object');
   }
@@ -171,7 +243,17 @@ function parseMcpJsonServers(data: unknown): Record<string, McpServerConfig> {
     throw new Error('"mcpServers" must be an object');
   }
   return Object.fromEntries(
-    Object.entries(raw).map(([name, value]) => [name, McpServerConfigSchema.parse(value)]),
+    Object.entries(raw).flatMap(([name, value]): readonly [string, McpServerConfig][] => {
+      if (warn !== undefined) {
+        const parsed = McpServerConfigSchema.safeParse(value);
+        if (!parsed.success) {
+          warn(`skipping server "${name}" (${describeError(parsed.error)})`);
+          return [];
+        }
+        return [[name, parsed.data]];
+      }
+      return [[name, McpServerConfigSchema.parse(value)]];
+    }),
   );
 }
 

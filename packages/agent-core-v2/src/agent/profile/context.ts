@@ -242,8 +242,12 @@ export async function loadAgentsMdForRoots(
   }
   const warning = loadWarnings.length > 0 ? loadWarnings.join('\n') : undefined;
   const paths = discovered.map((file) => normalize(file.path));
-  const files = await Promise.all(discovered.map(async (file) => ({ path: normalize(await deps.fs.realpath(file.path)), version: instructionVersion(file.content),
-    scope: basename(dirname(file.path)).toLowerCase() === '.kiki' ? dirname(dirname(file.path)) : dirname(file.path), runtimeId: 'local' })));
+  const files = await Promise.all(discovered.map(async (file) => ({
+    path: normalize(await deps.fs.realpath(file.path).catch(() => file.path)),
+    version: instructionVersion(file.content),
+    scope: basename(dirname(file.path)).toLowerCase() === '.kiki' ? dirname(dirname(file.path)) : dirname(file.path),
+    runtimeId: 'local',
+  })));
   return { content, warning, paths, files, entries: discovered };
 }
 

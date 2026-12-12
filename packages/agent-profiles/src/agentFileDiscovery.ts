@@ -23,7 +23,7 @@ async function mapBounded<T, R>(
   worker: (item: T) => Promise<R>,
 ): Promise<R[]> {
   if (items.length === 0) return [];
-  const results = new Array<R>(items.length);
+  const results = Array.from<R>({ length: items.length });
   let nextIndex = 0;
   const runWorker = async (): Promise<void> => {
     while (nextIndex < items.length) {
@@ -114,6 +114,7 @@ export async function discoverAgentFiles(
         definitionId: agentProfileDefinitionId(canonicalPath),
         contributionRoot,
         warn: (message) => parseWarnings.push(message),
+        allowForeignKeys: root.generic === true,
       });
       return { kind: 'agent', filePath, agent, parseWarnings };
     } catch (error) {

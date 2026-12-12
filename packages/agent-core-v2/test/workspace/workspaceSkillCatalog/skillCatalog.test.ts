@@ -204,6 +204,7 @@ function makeHost(
     stubPair(IConfigService, config),
     stubPair(IPluginService, pluginStub(pluginRoots, pluginReloadEmitter)),
     stubPair(IHostFsWatchService, fsWatchStub()),
+    stubPair(ILogService, stubLog()),
   ]);
   const workspaceHandle = createScopedChildHandle(host.app.instantiation, 'program', 'w1', {
     seeds: [stubPair(IWorkspaceContext, ws)],
@@ -465,6 +466,7 @@ describe('WorkspaceSkillCatalogService', () => {
       stubPair(IConfigService, config),
       stubPair(IPluginService, pluginStub()),
       stubPair(IHostFsWatchService, fsWatchStub()),
+      stubPair(ILogService, stubLog()),
     ]);
     const workspace = host.child('program', 'w1', [stubPair(IWorkspaceContext, ws)]);
 
@@ -502,6 +504,7 @@ describe('WorkspaceSkillCatalogService', () => {
       stubPair(IConfigService, config),
       stubPair(IPluginService, pluginStub()),
       stubPair(IHostFsWatchService, fsWatchStub()),
+      stubPair(ILogService, stubLog()),
     ]);
     const workspace = host.child('program', 'w1', [stubPair(IWorkspaceContext, ws)]);
 
@@ -722,6 +725,7 @@ describe('WorkspaceSkillCatalogService', () => {
       stubPair(IConfigService, configStub()),
       stubPair(IPluginService, pluginStub()),
       stubPair(IHostFsWatchService, fsWatchStub()),
+      stubPair(ILogService, stubLog()),
     ]);
     const workspace = host.child('program', 'w1', [
       stubPair(IWorkspaceContext, ws),
@@ -780,6 +784,7 @@ describe('WorkspaceSkillCatalogService', () => {
       stubPair(IConfigService, configStub()),
       stubPair(IPluginService, pluginService),
       stubPair(IHostFsWatchService, fsWatchStub()),
+      stubPair(ILogService, stubLog()),
     ]);
     const workspace = host.child('program', 'w1', [
       stubPair(IWorkspaceContext, ws),
@@ -807,6 +812,47 @@ describe('WorkspaceSkillCatalogService', () => {
     } finally {
       await host.dispose();
       reloadEmitter.dispose();
+    }
+  });
+
+  it('keeps loading other sources when one skill source fails to load', async () => {
+    const store = new InMemorySkillDiscovery();
+    store.setUserSkills([stubSkill('global-only')]);
+    store.setProjectSkills([stubSkill('project-only')]);
+    const failingSource: IPluginSkillSource = {
+      _serviceBrand: undefined,
+      id: 'plugin',
+      priority: 5,
+      load: async () => {
+        throw new Error('corrupt plugin skill source');
+      },
+    };
+    const ws = workspaceContextStub('/work');
+    const host = createScopedTestHost([
+      stubPair(IFlagService, stubFlag(true)),
+      stubPair(ISkillDiscovery, store),
+      stubPair(IBootstrapService, bootstrapStub),
+      stubPair(IConfigService, configStub()),
+      stubPair(IPluginService, pluginStub()),
+      stubPair(IHostFsWatchService, fsWatchStub()),
+      stubPair(ILogService, stubLog()),
+    ]);
+    const workspace = host.child('program', 'w1', [
+      stubPair(IWorkspaceContext, ws),
+      stubPair(IPluginSkillSource, failingSource),
+    ]);
+
+    try {
+      const catalog = workspace.accessor.get(IWorkspaceSkillCatalog);
+      await expect(catalog.load()).resolves.toBeUndefined();
+      expect(catalog.catalog.getSkill('global-only')).toBeDefined();
+      expect(catalog.catalog.getSkill('project-only')).toBeDefined();
+      expect(catalog.catalog.listSkills().map((skill) => skill.name)).not.toContain('plugin-only');
+
+      const data = catalog.sessionData();
+      await expect(data.ready).resolves.toBeUndefined();
+    } finally {
+      await host.dispose();
     }
   });
 
@@ -841,6 +887,7 @@ describe('WorkspaceSkillCatalogService', () => {
       stubPair(IConfigService, configStub()),
       stubPair(IProviderService, stubProviderService()),
       stubPair(IHostFsWatchService, fsWatchStub()),
+      stubPair(ILogService, stubLog()),
     ]);
     const ws = workspaceContextStub('/work');
     const workspace = host.child('program', 'w1', [
@@ -952,6 +999,7 @@ describe('WorkspaceSkillCatalogService', () => {
       stubPair(IBootstrapService, bootstrapStub),
       stubPair(IConfigService, configStub()),
       stubPair(IHostFsWatchService, watchService),
+      stubPair(ILogService, stubLog()),
     ]);
     const workspace = host.child('program', 'w1', [
       stubPair(IWorkspaceContext, workspaceContextStub(workDir)),
@@ -1103,7 +1151,7 @@ describe('WorkspaceSkillCatalogService', () => {
       await catalog.reloadSources(['user', 'explicit', 'extra', 'plugin']);
       sub.dispose();
 
-      expect([...fired].sort()).toEqual(['explicit', 'extra', 'plugin', 'user']);
+      expect([...fired].toSorted()).toEqual(['explicit', 'extra', 'plugin', 'user']);
       expect(catalog.catalog.getSkill('user-skill')?.description).toBe('v2');
       expect(catalog.catalog.getSkill('extra-skill')?.description).toBe('v2');
       expect(catalog.catalog.getPluginSkill('demo', 'demo-skill')).toBeUndefined();

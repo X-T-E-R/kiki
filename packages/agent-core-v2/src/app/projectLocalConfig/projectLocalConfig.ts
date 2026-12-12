@@ -4,6 +4,8 @@ export interface ProjectAdditionalDirsLoadResult {
   readonly projectRoot: string;
   readonly configPath: string;
   readonly additionalDirs: readonly string[];
+  /** Entries skipped because they no longer exist or are not directories (human-readable). */
+  readonly warnings?: readonly string[];
 }
 
 export interface IProjectLocalConfigService {

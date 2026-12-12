@@ -26,6 +26,13 @@ export interface AgentFileRoot {
   readonly path: string;
   readonly source: AgentFileSource;
   readonly lowPrioritySubdirectories?: readonly string[];
+  /**
+   * Marks a foreign-harness shared root (e.g. `.agents/agents` written for
+   * Claude Code / Cursor / Codex). Files under it parse leniently: unknown
+   * frontmatter keys are ignored instead of fatal, and a lone foreign `model`
+   * key (without endpoint fields) is not treated as an endpoint declaration.
+   */
+  readonly generic?: boolean;
 }
 
 export interface AgentFileDefinition {

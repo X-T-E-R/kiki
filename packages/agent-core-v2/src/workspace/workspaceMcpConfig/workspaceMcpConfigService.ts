@@ -8,7 +8,7 @@ import { TimeoutTimer } from '#/_base/utils/timer';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { resolveSpaceInheritance, resolveSpaceMcpBaseSelection } from '#/app/bootstrap/spaceInheritance';
 import { IConfigService } from '#/app/config/config';
-import { loadMcpServers, resolveMcpJsonPaths } from '#/app/mcpConfig/configLoader';
+import { loadMcpServersDetailed, resolveMcpJsonPaths } from '#/app/mcpConfig/configLoader';
 import { MCP_SECTION, type McpSection } from '#/app/mcpConfig/configSection';
 import { IMcpConfigStore } from '#/app/mcpConfig/configStore';
 import { IPluginService } from '#/app/plugin/plugin';
@@ -142,19 +142,34 @@ export class WorkspaceMcpConfigService extends Disposable implements IWorkspaceM
     await this.config.ready;
     await this.trust.ready;
     const [fileServers, pluginServers] = await Promise.all([
-      loadMcpServers({
-        fs: this.fs,
-        cwd: this.workspace.cwd,
-        homeDir: this.bootstrap.homeDir,
-        baseHomeDir: this.inheritedHomeDir,
-        includeProject: this.trust.isTrusted(),
-        baseSelection: resolveSpaceMcpBaseSelection(this.bootstrap),
+      this.loadFileServers().catch((error: unknown) => {
+        this.log.warn(`mcp file layer initial load failed: ${String(error)}`);
+        return {} as Record<string, McpServerConfig>;
       }),
-      this.plugins.enabledMcpServers(this.workspace.workspaceId),
+      this.plugins.enabledMcpServers(this.workspace.workspaceId).catch((error: unknown) => {
+        this.log.warn(`mcp plugin layer initial load failed: ${String(error)}`);
+        return {} as Record<string, McpServerConfig>;
+      }),
     ]);
     this.fileServers = new Map(Object.entries(fileServers));
     this.pluginServers = new Map(Object.entries(pluginServers));
     this.current = this.merged();
+  }
+
+  private async loadFileServers(): Promise<Record<string, McpServerConfig>> {
+    const detailed = await loadMcpServersDetailed({
+      fs: this.fs,
+      cwd: this.workspace.cwd,
+      homeDir: this.bootstrap.homeDir,
+      baseHomeDir: this.inheritedHomeDir,
+      includeProject: this.trust.isTrusted(),
+      baseSelection: resolveSpaceMcpBaseSelection(this.bootstrap),
+      tolerant: true,
+    });
+    for (const warning of detailed.warnings) {
+      this.log.warn(`mcp config degraded: ${warning}`);
+    }
+    return detailed.servers;
   }
 
   private merged(): Record<string, McpServerConfig> {
@@ -207,14 +222,7 @@ export class WorkspaceMcpConfigService extends Disposable implements IWorkspaceM
   private async reloadFileServers(): Promise<void> {
     await this.ready;
     await this.mutate(async () => {
-      const fresh = await loadMcpServers({
-        fs: this.fs,
-        cwd: this.workspace.cwd,
-        homeDir: this.bootstrap.homeDir,
-        baseHomeDir: this.inheritedHomeDir,
-        includeProject: this.trust.isTrusted(),
-        baseSelection: resolveSpaceMcpBaseSelection(this.bootstrap),
-      });
+      const fresh = await this.loadFileServers();
       for (const name of this.fileServers.keys()) {
         if (!Object.hasOwn(fresh, name)) this.pendingApply.add(name);
       }

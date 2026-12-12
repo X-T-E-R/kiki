@@ -392,6 +392,67 @@ describe('SessionLifecycleService create persistence ownership', () => {
       await disposables.dispose();
     }
   });
+
+  it('still creates the session when plugin MCP enumeration fails', async () => {
+    const failure = new Error('corrupt installed.json');
+    const parent = new InstantiationService();
+    const createChild = parent.createChild.bind(parent);
+    const childSpy = vi.spyOn(parent, 'createChild').mockImplementation((collection, store) => {
+      for (const entry of getScopedServiceDescriptors('session')) {
+        if (collection.get(entry.id) !== undefined) continue;
+        collection.set(entry.id, {
+          get ready() {
+            return Promise.resolve();
+          },
+          snapshot: () => ({ id: 'plugin-mcp-session', createdAt: 0, updatedAt: 0, archived: false }),
+          usage: () => undefined,
+          drain: async () => {},
+          update: async () => {},
+          list: () => [],
+          countPendingBackgroundTasks: () => 0,
+          countLiveTerminals: () => 0,
+          state: () => ({ busy: false, mainTurnActive: false, pendingInteraction: 'none' }),
+          onDidChange: Event.None,
+        });
+      }
+      return createChild(collection, store);
+    });
+    const warnings: string[] = [];
+    const fx = fixture(undefined, undefined, {
+      instantiation: parent,
+      acquireLock: async () => ({ release: async () => {} }),
+      acquireWorkspaceReference: () => ({ dispose: () => {} }),
+    });
+    Object.assign(fx.service, {
+      plugins: {
+        reloadPlugins: async () => {},
+        enabledSystemPrompts: async () => [],
+        enabledSessionStarts: async () => [],
+        enabledMcpServers: async () => {
+          throw failure;
+        },
+      },
+      log: {
+        error: () => {}, info: () => {}, debug: () => {},
+        warn: (message: string) => {
+          warnings.push(message);
+        },
+      },
+    });
+    const created: string[] = [];
+    fx.service.onDidCreateSession((event) => created.push(event.sessionId));
+    try {
+      const handle = await fx.service.create({ sessionId: 'plugin-mcp-session', workDir: '/workspace' });
+      expect(fx.service.get('plugin-mcp-session')).toBe(handle);
+      expect(created).toEqual(['plugin-mcp-session']);
+      expect(warnings.some((message) => message.includes('plugin MCP enumeration degraded'))).toBe(true);
+      expect(warnings.some((message) => message.includes('session plugin MCP enumeration degraded'))).toBe(true);
+    } finally {
+      childSpy.mockRestore();
+      await fx.service.dispose();
+      await parent.dispose();
+    }
+  });
 });
 
 describe('SessionLifecycleService factory ownership', () => {

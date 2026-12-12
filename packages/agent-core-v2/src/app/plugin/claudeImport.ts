@@ -135,7 +135,11 @@ export async function importClaudePlugin(root: string, manifestPath: string, sig
   }
   checkAborted(signal);
   const mcpServers: Record<string, McpServerConfig> = {};
-  const mcpRaw = await readJson(path.join(root, '.mcp.json'), signal);
+  const mcpRaw = await readJson(path.join(root, '.mcp.json'), signal).catch(() => {
+    checkAborted(signal);
+    unsupported.push('.mcp.json');
+    return undefined;
+  });
   checkAborted(signal);
   if (mcpRaw !== undefined) {
     const map = typeof mcpRaw === 'object' && mcpRaw !== null && !Array.isArray(mcpRaw)
@@ -143,10 +147,7 @@ export async function importClaudePlugin(root: string, manifestPath: string, sig
     if (typeof map !== 'object' || map === null || Array.isArray(map)) unsupported.push('.mcp.json');
     else for (const [id, spec] of Object.entries(map)) {
       checkAborted(signal);
-      const value = typeof spec === 'object' && spec !== null && !Array.isArray(spec)
-        ? spec as Record<string, unknown> : {};
-      const { type, ...rest } = value;
-      const parsed = McpServerConfigSchema.safeParse({ ...rest, transport: type === 'http' || type === 'sse' ? type : (value['command'] ? 'stdio' : 'http') });
+      const parsed = McpServerConfigSchema.safeParse(spec);
       if (!NAME.test(id) || !parsed.success) unsupported.push(`mcp:${id}`);
       else mcpServers[id] = parsed.data;
     }

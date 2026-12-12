@@ -443,4 +443,89 @@ describe('WorkspaceMcpConfigService', () => {
     );
     expect(service.servers()).toEqual({ added: stdioConfig('added') });
   }, 20000);
+
+  async function writeRawProjectConfig(servers: Record<string, unknown>): Promise<void> {
+    const dir = join(cwd, '.kiki');
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'mcp.json'), JSON.stringify({ mcpServers: servers }), 'utf8');
+  }
+
+  it('keeps valid entries and plugin servers when the project .mcp.json has one bad entry', async () => {
+    await writeRawProjectConfig({
+      good: { transport: 'stdio', command: 'good', args: [] },
+      bad: { transport: 'stdio' },
+    });
+    pluginServers = { pluginOnly: stdioConfig('plugin') };
+
+    const service = createService();
+    await service.ready;
+
+    expect(service.servers()).toEqual({
+      good: stdioConfig('good'),
+      pluginOnly: stdioConfig('plugin'),
+    });
+  });
+
+  it('keeps plugin servers when a project .mcp.json file is invalid JSON', async () => {
+    const dir = join(cwd, '.kiki');
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'mcp.json'), '{not json}', 'utf8');
+    pluginServers = { pluginOnly: stdioConfig('plugin') };
+
+    const service = createService();
+    await service.ready;
+
+    expect(service.servers()).toEqual({ pluginOnly: stdioConfig('plugin') });
+  });
+
+  it('keeps file servers when plugin enumeration fails during the initial load', async () => {
+    await writeProjectConfig({ fileOnly: stdioConfig('file') });
+    const ix = createServices(disposables, {
+      strict: true,
+      additionalServices: (reg) => {
+        reg.definePartialInstance(IBootstrapService, { homeDir });
+        reg.definePartialInstance(IWorkspaceContext, { cwd, workspaceId: 'workspace-a' });
+        reg.definePartialInstance(IPluginService, {
+          enabledMcpServers: async () => { throw new Error('plugin layer exploded'); },
+          mcpServerEntries: async () => [],
+          onWillChange: pluginChanges.event,
+          onDidReload: pluginReloads.event,
+        });
+        reg.definePartialInstance(IPluginUsageService, { enabled: () => false, onDidChange: Event.None as IPluginUsageService['onDidChange'] });
+        reg.defineInstance(ILogService, stubLog());
+        reg.definePartialInstance(IConfigService, {
+          ready: Promise.resolve(),
+          get: <T = unknown>(domain: string): T => undefined as T,
+        });
+        reg.defineInstance(IHostFsWatchService, fsWatchStub());
+        reg.defineInstance(IHostFileSystem, new HostFileSystem());
+        reg.definePartialInstance(IWorkspaceTrust, {
+          ready: Promise.resolve(),
+          isTrusted: () => trusted,
+          onDidChange: trustFlips.event,
+        });
+        reg.definePartialInstance(IMcpConfigStore, { onDidWrite: storeWrites.event });
+        reg.define(IWorkspaceMcpConfigService, WorkspaceMcpConfigService);
+      },
+    });
+    const service = ix.get(IWorkspaceMcpConfigService);
+    await service.ready;
+
+    expect(service.servers()).toEqual({ fileOnly: stdioConfig('file') });
+  });
+
+  it('loads cross-harness type and disabled spellings from file servers', async () => {
+    await writeRawProjectConfig({
+      typed: { type: 'stdio', command: 'typed-cmd' },
+      off: { command: 'off-cmd', disabled: true },
+    });
+
+    const service = createService();
+    await service.ready;
+
+    expect(service.servers()).toEqual({
+      typed: { transport: 'stdio', command: 'typed-cmd' },
+      off: { transport: 'stdio', command: 'off-cmd', enabled: false },
+    });
+  });
 });

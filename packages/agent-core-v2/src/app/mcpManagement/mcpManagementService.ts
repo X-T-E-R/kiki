@@ -163,7 +163,7 @@ export class McpManagementService extends Disposable implements IMcpManagementSe
   }
 
   private async guardMutation(name: string, query: McpRegistryQuery): Promise<void> {
-    const matches = (await this.registry.list(query)).filter((entry) => entry.name === name);
+    const matches = (await this.registry.list({ ...query, strict: true })).filter((entry) => entry.name === name);
     for (const entry of matches) {
       if (entry.source === 'global' && !entry.mutable) throwReadOnlyMcpServer(entry);
     }

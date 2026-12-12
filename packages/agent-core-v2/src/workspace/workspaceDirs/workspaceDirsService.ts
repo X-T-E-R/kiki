@@ -55,7 +55,11 @@ export class WorkspaceDirsService extends Disposable implements IWorkspaceDirs {
     this.configPath = '';
     this.ready = this.enqueue(async () => {
       await this.trust.ready;
-      await this.reloadFromDisk();
+      try {
+        await this.reloadFromDisk();
+      } catch (error) {
+        this.log.warn(`local.toml initial load degraded: ${String(error)}`);
+      }
       if (this.trust.isTrusted()) this.watchLocalToml();
     });
     this._register(this.trust.onDidChange(({ trusted }) => {
@@ -170,6 +174,9 @@ export class WorkspaceDirsService extends Disposable implements IWorkspaceDirs {
     if (!this.trust.isTrusted()) return;
     this.projectRoot = onDisk.projectRoot;
     this.configPath = onDisk.configPath;
+    for (const warning of onDisk.warnings ?? []) {
+      this.log.warn(`local.toml: ${warning}`);
+    }
     if (this.setFileDirs(onDisk.additionalDirs)) this.onDidChangeEmitter.fire();
   }
 

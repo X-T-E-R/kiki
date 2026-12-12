@@ -41,7 +41,8 @@ export async function describeWorkspaceTrustSources(input: ResolveMcpJsonPathsIn
   };
   const [gatedMcpServers, dirs, instructions, skills, profiles] = await Promise.all([
     inspect('MCP configuration', async () => {
-      const [paths, loaded] = await Promise.all([resolveMcpJsonPaths(input), loadMcpServersDetailed({ ...input, includeProject: true })]);
+      const [paths, loaded] = await Promise.all([resolveMcpJsonPaths(input), loadMcpServersDetailed({ ...input, includeProject: true, tolerant: true })]);
+      for (const warning of loaded.warnings) warnings.push(warning);
       const projectPaths = new Set([paths.projectRoot, paths.project]);
       return Object.entries(loaded.servers)
         .filter(([name, config]) => projectPaths.has(loaded.origins[name] ?? '') && config.enabled !== false)
@@ -64,6 +65,7 @@ export async function describeWorkspaceTrustSources(input: ResolveMcpJsonPathsIn
     agentProfiles: profiles.map((root) => root.path),
   };
   if (instructions?.warning !== undefined) warnings.push(instructions.warning);
+  for (const warning of dirs?.warnings ?? []) warnings.push(warning);
   return {
     gatedMcpServers,
     additionalDirs: dirs?.additionalDirs ?? [],

@@ -36,7 +36,9 @@ export async function userAgentRoots(
     roots[0] = { ...roots[0], lowPrioritySubdirectories: ['builtin'] };
   }
   if (options.genericRoots !== false) {
-    await pushFirstExisting(fs, roots, USER_GENERIC_DIRS, osHomeDir, 'user', warn);
+    for (const dir of USER_GENERIC_DIRS) {
+      if (await pushExistingRoot(fs, roots, join(osHomeDir, dir), 'user', warn, { generic: true })) break;
+    }
   }
   return roots;
 }
@@ -61,7 +63,9 @@ export async function projectAgentRoots(
   const projectRoot = await findProjectRoot(fs, workDir, warn);
   const roots: AgentFileRoot[] = [];
   await pushFirstExisting(fs, roots, PROJECT_BRAND_DIRS, projectRoot, 'project', warn);
-  await pushFirstExisting(fs, roots, PROJECT_GENERIC_DIRS, projectRoot, 'project', warn);
+  for (const dir of PROJECT_GENERIC_DIRS) {
+    if (await pushExistingRoot(fs, roots, join(projectRoot, dir), 'project', warn, { generic: true })) break;
+  }
   return roots;
 }
 
@@ -210,11 +214,12 @@ async function pushExistingRoot(
   dir: string,
   source: AgentFileSource,
   warn?: AgentRootWarn,
+  extra?: { readonly generic?: boolean },
 ): Promise<boolean> {
   try {
     if (!(await isDirectoryPath(fs, dir))) return false;
     const resolved = (await fs.realpath(dir)).replaceAll('\\', '/');
-    if (!out.some((root) => root.path === resolved)) out.push({ path: resolved, source });
+    if (!out.some((root) => root.path === resolved)) out.push({ path: resolved, source, ...extra });
     return true;
   } catch (error) {
     if (isUnavailable(error)) throw error;

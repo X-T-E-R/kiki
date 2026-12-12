@@ -27,15 +27,15 @@ const authStatusesQuerySchema = z.object({
 });
 
 const globalMcpServerConfigSchema = z.discriminatedUnion('transport', [
-  McpServerStdioConfigSchema.extend({ name: serverNameSchema }),
-  McpServerHttpConfigSchema.extend({ name: serverNameSchema }),
-  McpServerSseConfigSchema.extend({ name: serverNameSchema }),
+  McpServerStdioConfigSchema.extend({ name: serverNameSchema }).strict(),
+  McpServerHttpConfigSchema.extend({ name: serverNameSchema }).strict(),
+  McpServerSseConfigSchema.extend({ name: serverNameSchema }).strict(),
 ]);
 
 const mcpServerConfigBodySchema = z.discriminatedUnion('transport', [
-  McpServerStdioConfigSchema,
-  McpServerHttpConfigSchema,
-  McpServerSseConfigSchema,
+  McpServerStdioConfigSchema.strict(),
+  McpServerHttpConfigSchema.strict(),
+  McpServerSseConfigSchema.strict(),
 ]);
 
 const testServerBodySchema = z.object({

@@ -480,3 +480,147 @@ describe('loadMcpServers space inheritance', () => {
     expect(detailed.origins['baseOnly']).toBe(join(resolve(baseHome), 'mcp.json'));
   });
 });
+
+describe('cross-harness MCP entry normalization', () => {
+  it('maps a string type field onto transport for stdio, http, and sse spellings', async () => {
+    const home = makeTempDir();
+    const cwd = makeTempDir();
+    await writeJson(join(home, 'mcp.json'), {
+      mcpServers: {
+        local: { type: 'stdio', command: 'serve-cmd' },
+        streamable: { type: 'streamable-http', url: 'https://mcp.example.com/mcp' },
+        legacy: { type: 'sse', url: 'https://mcp.example.com/sse' },
+      },
+    });
+
+    const servers = await loadMcpServers({ fs, cwd, homeDir: home });
+
+    expect(servers['local']).toEqual({ transport: 'stdio', command: 'serve-cmd' });
+    expect(servers['streamable']).toEqual({ transport: 'http', url: 'https://mcp.example.com/mcp' });
+    expect(servers['legacy']).toEqual({ transport: 'sse', url: 'https://mcp.example.com/sse' });
+  });
+
+  it('keeps an explicit transport authoritative over type', async () => {
+    const home = makeTempDir();
+    const cwd = makeTempDir();
+    await writeJson(join(home, 'mcp.json'), {
+      mcpServers: {
+        pinned: { transport: 'sse', type: 'http', url: 'https://mcp.example.com/sse' },
+      },
+    });
+
+    const servers = await loadMcpServers({ fs, cwd, homeDir: home });
+
+    expect(servers['pinned']).toEqual({ transport: 'sse', url: 'https://mcp.example.com/sse' });
+  });
+
+  it('rejects an unknown type spelling explicitly instead of guessing', async () => {
+    const home = makeTempDir();
+    const cwd = makeTempDir();
+    await writeJson(join(home, 'mcp.json'), {
+      mcpServers: { bad: { type: 'websocket', url: 'wss://mcp.example.com/ws' } },
+    });
+
+    await expect(loadMcpServers({ fs, cwd, homeDir: home })).rejects.toMatchObject({
+      code: ErrorCodes.CONFIG_INVALID,
+    });
+  });
+
+  it('strips foreign harness keys instead of rejecting the entry', async () => {
+    const home = makeTempDir();
+    const cwd = makeTempDir();
+    await writeJson(join(home, 'mcp.json'), {
+      mcpServers: {
+        foreign: {
+          type: 'stdio',
+          command: 'serve-cmd',
+          alwaysAllow: ['read'],
+          autoApprove: true,
+          timeout: 30,
+          inputs: [],
+        },
+      },
+    });
+
+    const servers = await loadMcpServers({ fs, cwd, homeDir: home });
+
+    expect(servers['foreign']).toEqual({ transport: 'stdio', command: 'serve-cmd' });
+  });
+
+  it('maps a boolean disabled flag onto enabled when enabled is absent', async () => {
+    const home = makeTempDir();
+    const cwd = makeTempDir();
+    await writeJson(join(home, 'mcp.json'), {
+      mcpServers: {
+        off: { command: 'off-cmd', disabled: true },
+        on: { command: 'on-cmd', disabled: false },
+        explicit: { command: 'explicit-cmd', disabled: true, enabled: true },
+      },
+    });
+
+    const servers = await loadMcpServers({ fs, cwd, homeDir: home });
+
+    expect(servers['off']).toEqual({ transport: 'stdio', command: 'off-cmd', enabled: false });
+    expect(servers['on']).toEqual({ transport: 'stdio', command: 'on-cmd', enabled: true });
+    expect(servers['explicit']).toEqual({ transport: 'stdio', command: 'explicit-cmd', enabled: true });
+  });
+});
+
+describe('loadMcpServers tolerant mode', () => {
+  it('skips invalid entries per file while keeping valid ones and reports warnings', async () => {
+    const home = makeTempDir();
+    const cwd = makeTempDir();
+    await writeJson(join(home, 'mcp.json'), {
+      mcpServers: {
+        good: { command: 'good-cmd' },
+        bad: { transport: 'stdio' },
+      },
+    });
+
+    const detailed = await loadMcpServersDetailed({ fs, cwd, homeDir: home, tolerant: true });
+
+    expect(detailed.servers).toEqual({ good: { transport: 'stdio', command: 'good-cmd' } });
+    expect(detailed.warnings.some((warning) => warning.includes('bad'))).toBe(true);
+  });
+
+  it('degrades an unreadable JSON file to an empty layer without losing other layers', async () => {
+    const home = makeTempDir();
+    const cwd = makeTempDir();
+    await writeFile(join(home, 'mcp.json'), '{not json}', 'utf-8');
+    await writeJson(join(cwd, '.kiki', 'mcp.json'), {
+      mcpServers: { project: { command: 'project-cmd' } },
+    });
+
+    const detailed = await loadMcpServersDetailed({ fs, cwd, homeDir: home, tolerant: true });
+
+    expect(detailed.servers).toEqual({ project: { transport: 'stdio', command: 'project-cmd' } });
+    expect(detailed.warnings.some((warning) => warning.includes('mcp.json'))).toBe(true);
+  });
+
+  it('keeps rejecting invalid input by default when tolerant is omitted', async () => {
+    const home = makeTempDir();
+    const cwd = makeTempDir();
+    await writeJson(join(home, 'mcp.json'), {
+      mcpServers: {
+        good: { command: 'good-cmd' },
+        bad: { transport: 'stdio' },
+      },
+    });
+
+    await expect(loadMcpServers({ fs, cwd, homeDir: home })).rejects.toMatchObject({
+      code: ErrorCodes.CONFIG_INVALID,
+    });
+  });
+
+  it('returns empty warnings in strict mode', async () => {
+    const home = makeTempDir();
+    const cwd = makeTempDir();
+    await writeJson(join(home, 'mcp.json'), {
+      mcpServers: { good: { command: 'good-cmd' } },
+    });
+
+    const detailed = await loadMcpServersDetailed({ fs, cwd, homeDir: home });
+
+    expect(detailed.warnings).toEqual([]);
+  });
+});

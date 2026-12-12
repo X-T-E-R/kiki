@@ -612,7 +612,9 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     const metaScope = sessionScope;
     const phase = <T>(name: string, action: () => Promise<T>) => timeRestorePhase(this.log, { sessionId: opts.sessionId, workspaceId }, name, action);
     await phase('materialize_config', () => Promise.all([this.config.ready, this.models.ready, this.providers.ready]));
-    await phase('materialize_directories', () => this.workspaceDirs.ready);
+    await phase('materialize_directories', () => this.workspaceDirs.ready.catch((error: unknown) => {
+      this.log.warn(`workspace directories materialization degraded for session ${opts.sessionId}: ${String(error)}`);
+    }));
     await phase('materialize_additional_directories', () => this.workspaceDirs.mergeAdditionalDirs(opts.workDir, opts.additionalDirs ?? []));
     let metadata: ISessionMetadata | undefined;
     let freshLock: IStorageLock | undefined;
@@ -632,8 +634,14 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
         subKey === undefined || subKey === '' ? sessionScope : `${sessionScope}/${subKey}`,
     };
     const [allPluginMcpServers, sessionPluginMcpServers] = await phase('materialize_plugins', () => Promise.all([
-      this.plugins.enabledMcpServers('*'),
-      this.plugins.enabledMcpServers(workspaceId, opts.sessionId),
+      this.plugins.enabledMcpServers('*').catch((error: unknown) => {
+        this.log.warn(`plugin MCP enumeration degraded for session ${opts.sessionId}: ${String(error)}`);
+        return {};
+      }),
+      this.plugins.enabledMcpServers(workspaceId, opts.sessionId).catch((error: unknown) => {
+        this.log.warn(`session plugin MCP enumeration degraded for session ${opts.sessionId}: ${String(error)}`);
+        return {};
+      }),
     ]));
     let workspaceReference: IDisposable | undefined;
     const releaseWorkspaceReference = (): void | Promise<void> => {
@@ -679,7 +687,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
                 if (trigger === undefined || trigger === 'manual' || !this.plugins.hasLoadedSnapshot()) {
                   await this.plugins.reloadPlugins();
                 }
-                await Promise.all([
+                const reloads = await Promise.allSettled([
                   this.workspaceAgentProfileLoader.reload(),
                   this.extraAgentProfileLoader.reload(),
                   this.explicitAgentProfileLoader.reload(),
@@ -688,6 +696,11 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
                   this.workspaceSkillCatalog.reload(),
                   this.workspaceInstructions.reload(),
                 ]);
+                for (const outcome of reloads) {
+                  if (outcome.status === 'rejected') {
+                    this.log.warn(`session context source reload degraded: ${String(outcome.reason)}`);
+                  }
+                }
                 const afterPlugins = JSON.stringify({
                   systemPrompts: await this.plugins.enabledSystemPrompts(workspaceId),
                   sessionStarts: await this.plugins.enabledSessionStarts(workspaceId),

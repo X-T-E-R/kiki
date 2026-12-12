@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { DisposableStore } from '#/_base/di/lifecycle';
 import { createServices } from '#/_base/di/test';
+import { ILogService } from '#/_base/log/log';
+import { stubLog } from '../../_base/log/stubs';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import {
   IMcpConfigStore,
@@ -70,6 +72,7 @@ describe('McpRegistryService', () => {
         });
         reg.defineInstance(IHostFileSystem, new HostFileSystem());
         reg.define(IAtomicDocumentStore, JsonAtomicDocumentStore);
+        reg.defineInstance(ILogService, stubLog());
         reg.define(IMcpRegistryService, McpRegistryService);
       },
     });
@@ -290,15 +293,72 @@ describe('McpRegistryService', () => {
       expect(matches[1]).toMatchObject({ source: 'plugin', mutable: false, origin: 'demo' });
     });
 
-    it('propagates a plugin listing failure instead of reading as not configured', async () => {
+    it('keeps file entries and degrades plugin entries when the plugin layer fails', async () => {
       await store.add(stdioServer('fs'));
       pluginError = new Error('plugin state corrupt');
 
-      await expect(registry.list()).rejects.toThrow('plugin state corrupt');
-      await expect(registry.get('fs')).rejects.toThrow('plugin state corrupt');
-      await expect(registry.resolveRuntimeTarget('fs')).rejects.toThrow('plugin state corrupt');
+      const entries = await registry.list();
+
+      expect(entries.map((entry) => entry.name)).toEqual(['fs']);
+      expect((await registry.get('fs')).name).toBe('fs');
+      expect((await registry.resolveRuntimeTarget('fs'))?.name).toBe('fs');
     });
   });
+
+    it('skips a bad entry in the user mcp.json and keeps the valid ones when no cwd is given', async () => {
+      const storage = new InMemoryStorageService();
+      const ix = createServices(disposables, {
+        additionalServices: (reg) => {
+          reg.defineInstance(IFileSystemStorageService, storage);
+          reg.definePartialInstance(IBootstrapService, { homeDir: home });
+          reg.define(IMcpConfigStore, McpConfigStore);
+          reg.definePartialInstance(IPluginService, { mcpServerEntries: async () => [] });
+          reg.defineInstance(IHostFileSystem, new HostFileSystem());
+          reg.define(IAtomicDocumentStore, JsonAtomicDocumentStore);
+          reg.defineInstance(ILogService, stubLog());
+          reg.define(IMcpRegistryService, McpRegistryService);
+        },
+      });
+      await storage.write('', 'mcp.json', new TextEncoder().encode(JSON.stringify({
+        mcpServers: {
+          good: { command: 'good-cmd' },
+          bad: { transport: 'stdio' },
+        },
+      })));
+
+      const entries = await ix.get(IMcpRegistryService).list();
+
+      expect(entries.map((entry) => entry.name)).toEqual(['good']);
+    });
+
+    it('keeps valid project entries when the user mcp.json is invalid JSON and a cwd is given', async () => {
+      await writeFile(join(home, 'mcp.json'), '{not json}', 'utf8');
+      const { project, sub } = await makeProject();
+      await writeJson(join(project, '.mcp.json'), {
+        mcpServers: { projectOnly: { command: 'project-only' } },
+      });
+      await writeWorkspaceTrust(trustDocs, sub, 1);
+
+      const entries = await registry.list({ cwd: sub });
+
+      expect(entries.map((entry) => entry.name)).toEqual(['projectOnly']);
+    });
+
+    it('skips a bad project entry and keeps cross-harness type spellings when a cwd is given', async () => {
+      const { project, sub } = await makeProject();
+      await writeJson(join(project, '.mcp.json'), {
+        mcpServers: {
+          typed: { type: 'stdio', command: 'typed-cmd' },
+          bad: { transport: 'stdio' },
+        },
+      });
+      await writeWorkspaceTrust(trustDocs, sub, 1);
+
+      const entries = await registry.list({ cwd: sub });
+
+      expect(entries.map((entry) => entry.name)).toEqual(['typed']);
+      expect(entries[0]?.config).toEqual({ transport: 'stdio', command: 'typed-cmd', cwd: project });
+    });
 
   describe('get', () => {
     it('returns the first match on a runtime-name collision (globals list first)', async () => {
@@ -443,6 +503,7 @@ describe('McpRegistryService space inheritance', () => {
         reg.definePartialInstance(IPluginService, { mcpServerEntries: async () => [] });
         reg.defineInstance(IHostFileSystem, new HostFileSystem());
         reg.definePartialInstance(IAtomicDocumentStore, { get: async () => undefined });
+        reg.defineInstance(ILogService, stubLog());
         reg.define(IMcpRegistryService, McpRegistryService);
       },
     });

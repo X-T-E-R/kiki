@@ -98,6 +98,8 @@ export class AgentMcpService extends Service implements IAgentMcpService {
   private readonly sessionServerKeys = new Map<string, string>();
   private readonly sessionOverridesLoaded: Promise<void>;
   private readonly sessionOverridesReady: Promise<void>;
+  private readonly sessionOverridesReadyGuarded: Promise<void>;
+  private readonly mcpReadyGuarded: Promise<void>;
   private overrideWrites: Promise<void> = Promise.resolve();
 
   constructor(
@@ -129,16 +131,23 @@ export class AgentMcpService extends Service implements IAgentMcpService {
         if (isPromiseLike(cleared)) cleared.catch(onUnexpectedError);
       }));
     }
+    this.mcpReadyGuarded = this.mcpHandle.ready.catch((error: unknown) => {
+      onUnexpectedError(error);
+    });
     this.sessionOverrides = mcpHandle.selection?.overrides ?? new Map();
-    this.sessionOverridesLoaded = mcpHandle.selection?.loaded ?? this.loadSessionOverrides();
+    this.sessionOverridesLoaded = reportOnce(mcpHandle.selection?.loaded ?? this.loadSessionOverrides());
     if (mcpHandle.selection !== undefined) mcpHandle.selection.loaded = this.sessionOverridesLoaded;
     this.sessionOverridesReady = this.sessionOverridesLoaded.then(async () => {
       if (this.closing) return;
-      await this.mcpHandle.ready;
+      await this.mcpReadyGuarded;
       if (this.closing) return;
-      await this.restoreSessionOverrides();
+      await this.restoreSessionOverrides().catch((error: unknown) => {
+        onUnexpectedError(error);
+      });
     });
-    void this.sessionOverridesReady.catch(onUnexpectedError);
+    this.sessionOverridesReadyGuarded = this.sessionOverridesReady.catch((error: unknown) => {
+      onUnexpectedError(error);
+    });
     this.states.contributeState(mcpDiscoveryKey);
     this.states.contributeState(mcpMcpToolsByServerKey);
     this.states.contributeState(mcpDiscoveryWritesReadyKey);
@@ -158,7 +167,9 @@ export class AgentMcpService extends Service implements IAgentMcpService {
       this.externalSubscriptions.add(capabilityPolicy.onDidChange(() => { this.reopenComputerSessions(); }));
       this.watchComputerServers(capabilityPolicy);
     }
-    this._register(this.registry.registerPreparation(() => this.prepareCapabilities()));
+    this._register(this.registry.registerPreparation(() => this.prepareCapabilities().catch((error: unknown) => {
+      onUnexpectedError(error);
+    })));
     loop.hooks.onWillBeginStep.register('mcp', async (ctx, next) => {
       await this.waitForInitialLoad(ctx.signal);
       await next();
@@ -197,7 +208,11 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     const document = policy === undefined || typeof policy.load !== 'function'
       ? Promise.resolve()
       : policy.load(this.sessionContext.sessionId).catch(() => undefined);
-    const ready = Promise.all([this.mcpHandle.ready, this.sessionOverridesReady, document]).then(() => undefined);
+    const ready = Promise.all([
+      this.mcpReadyGuarded,
+      this.sessionOverridesReadyGuarded,
+      document,
+    ]).then(() => undefined);
     return signal === undefined ? ready : abortable(ready, signal);
   }
 
@@ -1129,6 +1144,15 @@ function describeMcpLocator(locator: McpServerLocator): string {
   return locator.source === 'global'
     ? `global:${locator.name}`
     : `plugin:${locator.pluginId}:${locator.serverName}`;
+}
+
+function reportOnce(promise: Promise<unknown>): Promise<void> {
+  return promise.then(
+    () => undefined,
+    (error: unknown) => {
+      onUnexpectedError(error);
+    },
+  );
 }
 
 function readSessionOverrides(value: unknown): Record<string, StoredSessionOverride> {

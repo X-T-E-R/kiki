@@ -287,6 +287,7 @@ describe('AgentMcpService', () => {
     isBaselineServer: (name: string) => boolean = () => true,
     options: {
       readonly registryEntries?: readonly McpRegistryEntry[];
+      readonly registryError?: Error;
       readonly store?: IAtomicDocumentStore;
       readonly admitCurrentServers?: () => ReadonlySet<string>;
       readonly sessionId?: string;
@@ -312,7 +313,10 @@ describe('AgentMcpService', () => {
       cwd: options.cwd ?? '/tmp/kimi-code-mcp-test',
     });
     ix.stub(IMcpRegistryService, {
-      list: async () => options.registryEntries ?? [],
+      list: async () => {
+        if (options.registryError !== undefined) throw options.registryError;
+        return options.registryEntries ?? [];
+      },
     } satisfies Partial<IMcpRegistryService>);
     if (options.store !== undefined) ix.stub(IAtomicDocumentStore, options.store);
     ix.stub(IAgentProfileService, {
@@ -611,6 +615,57 @@ describe('AgentMcpService', () => {
     releaseReady();
     await step;
     expect(settled).toBe(true);
+  });
+
+  it('lets the LLM step proceed when the session MCP handle ready rejects', async () => {
+    const manager = new FakeMcpManager();
+    createService(manager, Promise.reject(new Error('mcp bootstrap exploded')));
+
+    const loop = ix.get(IAgentLoopService);
+    const step = loop.hooks.onWillBeginStep.run({
+      turnId: 1,
+      step: 1,
+      firstStepOfTurn: true,
+      signal: new AbortController().signal,
+    });
+
+    await expect(step).resolves.toBeUndefined();
+  });
+
+  it('lets the LLM step proceed when the MCP registry listing fails', async () => {
+    const manager = new FakeMcpManager();
+    createService(manager, Promise.resolve(), () => true, { registryError: new Error('registry exploded') });
+
+    const loop = ix.get(IAgentLoopService);
+    const step = loop.hooks.onWillBeginStep.run({
+      turnId: 1,
+      step: 1,
+      firstStepOfTurn: true,
+      signal: new AbortController().signal,
+    });
+
+    await expect(step).resolves.toBeUndefined();
+  });
+
+  it('still honors an explicit abort while waiting for MCP initialization', async () => {
+    const manager = new FakeMcpManager();
+    const ready = new Promise<void>(() => {});
+    const service = createService(manager, ready);
+
+    const controller = new AbortController();
+    const wait = service.waitForInitialLoad(controller.signal);
+    controller.abort();
+
+    await expect(wait).rejects.toThrow();
+  });
+
+  it('resolves waitForInitialLoad even when both the handle and the registry fail', async () => {
+    const manager = new FakeMcpManager();
+    const service = createService(manager, Promise.reject(new Error('mcp bootstrap exploded')), () => true, {
+      registryError: new Error('registry exploded'),
+    });
+
+    await expect(service.waitForInitialLoad()).resolves.toBeUndefined();
   });
 
   it('resolves through the IAgentMcpService binding with no manager', () => {

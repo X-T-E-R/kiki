@@ -922,9 +922,9 @@ export class SDKRpcClient extends SDKRpcClientBase {
    * cannot deadlock.
    */
   private runSessionAccessAll<T>(sessionIds: readonly string[], work: () => Promise<T>): Promise<T> {
-    const keys = [...new Set(sessionIds)].sort();
+    const keys = [...new Set(sessionIds)].toSorted();
     let chained: () => Promise<T> = work;
-    for (const key of [...keys].reverse()) {
+    for (const key of [...keys].toReversed()) {
       const inner = chained;
       chained = () => this.runSessionAccess(key, inner);
     }
@@ -978,9 +978,12 @@ export class SDKRpcClient extends SDKRpcClientBase {
     name: string,
   ): Promise<void> {
     const fs = this.engineAccessor.get(IHostFileSystem);
+    // Tolerant layering here as well: a corrupt project `.mcp.json` must not
+    // block an otherwise valid user-level write; if a hidden project entry
+    // reappears when the file is fixed, ordinary layer precedence still wins.
     const [withProject, userOnly] = await Promise.all([
-      loadMcpServers({ fs, cwd, homeDir: this.homeDir, includeProject: true }),
-      loadMcpServers({ fs, cwd, homeDir: this.homeDir, includeProject: false }),
+      loadMcpServers({ fs, cwd, homeDir: this.homeDir, includeProject: true, tolerant: true }),
+      loadMcpServers({ fs, cwd, homeDir: this.homeDir, includeProject: false, tolerant: true }),
     ]);
     if (withProject[name] !== undefined && userOnly[name] === undefined) {
       throw new KimiError(

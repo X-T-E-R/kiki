@@ -37,8 +37,14 @@ interface McpConfigFile {
   readonly servers: readonly GlobalMcpServerConfig[];
 }
 
-const CONFIG_SCOPE = '';
-const MCP_CONFIG_KEY = 'mcp.json';
+/** Storage scope the user-level `mcp.json` lives in (the home root). Runtime
+ *  tolerant readers share this with the store so both sides observe the same bytes. */
+export const MCP_CONFIG_STORAGE_SCOPE = '';
+/** Storage key of the user-level `mcp.json` within {@link MCP_CONFIG_STORAGE_SCOPE}. */
+export const MCP_CONFIG_STORAGE_KEY = 'mcp.json';
+
+const CONFIG_SCOPE = MCP_CONFIG_STORAGE_SCOPE;
+const MCP_CONFIG_KEY = MCP_CONFIG_STORAGE_KEY;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8', { ignoreBOM: true });

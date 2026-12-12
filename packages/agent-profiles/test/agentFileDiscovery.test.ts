@@ -261,4 +261,82 @@ describe('discoverAgentFiles', () => {
       await rm(other, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     }
   });
+
+  it('tolerates foreign frontmatter keys and a lone model key in generic roots', async () => {
+    await writeFile(
+      join(root, 'foreign.md'),
+      '---\nname: foreign\ndescription: foreign agent\nmodel: claude-sonnet-4-5\ncolor: blue\npermissionMode: acceptEdits\nmaxTurns: 8\n---\n\nforeign prompt\n',
+    );
+
+    const result = await discoverAgentFiles(hostFs, [{ ...fileRoot(root), generic: true }]);
+
+    expect(result.skipped).toEqual([]);
+    expect(result.agents.map((a) => a.name)).toEqual(['foreign']);
+    expect(result.agents[0]?.endpoint).toBeUndefined();
+    expect(result.agents[0]?.prompt).toBe('foreign prompt');
+  });
+
+  it('keeps endpoint undefined for a lone model key paired with max_context_size in generic roots', async () => {
+    await writeFile(
+      join(root, 'foreign.md'),
+      '---\nname: foreign\ndescription: foreign agent\nmodel: sonnet\nmax_context_size: 200000\n---\n\nforeign prompt\n',
+    );
+
+    const result = await discoverAgentFiles(hostFs, [{ ...fileRoot(root), generic: true }]);
+
+    expect(result.skipped).toEqual([]);
+    expect(result.agents).toHaveLength(1);
+    expect(result.agents[0]?.endpoint).toBeUndefined();
+  });
+
+  it('still rejects foreign keys and lone model keys in non-generic roots', async () => {
+    await writeFile(
+      join(root, 'foreign.md'),
+      '---\nname: foreign\ndescription: foreign agent\nmodel: claude-sonnet-4-5\ncolor: blue\n---\n\nforeign prompt\n',
+    );
+    await writeFile(
+      join(root, 'lone-model.md'),
+      '---\nname: lone-model\ndescription: lone model agent\nmodel: claude-sonnet-4-5\n---\n\nlone prompt\n',
+    );
+
+    const result = await discoverAgentFiles(hostFs, [fileRoot(root)]);
+
+    expect(result.agents).toEqual([]);
+    expect(result.skipped).toHaveLength(2);
+    expect(result.skipped.map((skip) => skip.reason)).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('Unknown frontmatter field'),
+        expect.stringContaining('requires base_url and model'),
+      ]),
+    );
+  });
+
+  it('still applies the endpoint contract to complete endpoint declarations in generic roots', async () => {
+    await writeFile(
+      join(root, 'broken-endpoint.md'),
+      '---\nname: broken-endpoint\ndescription: broken endpoint agent\nbase_url: https://api.example.test/v1\n---\n\nendpoint prompt\n',
+    );
+
+    const result = await discoverAgentFiles(hostFs, [{ ...fileRoot(root), generic: true }]);
+
+    expect(result.agents).toEqual([]);
+    expect(result.skipped).toHaveLength(1);
+    expect(result.skipped[0]?.reason).toContain('requires base_url and model');
+  });
+
+  it('honors complete flat endpoint declarations in generic roots', async () => {
+    await writeFile(
+      join(root, 'endpoint.md'),
+      '---\nname: endpoint-agent\ndescription: endpoint agent\nbase_url: https://api.example.test/v1\nmodel: qwen-test\ncolor: blue\n---\n\nendpoint prompt\n',
+    );
+
+    const result = await discoverAgentFiles(hostFs, [{ ...fileRoot(root), generic: true }]);
+
+    expect(result.skipped).toEqual([]);
+    expect(result.agents).toHaveLength(1);
+    expect(result.agents[0]?.endpoint).toMatchObject({
+      base_url: 'https://api.example.test/v1',
+      model: 'qwen-test',
+    });
+  });
 });

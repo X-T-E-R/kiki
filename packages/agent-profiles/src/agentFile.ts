@@ -35,6 +35,13 @@ export interface ParseAgentFileOptions {
   readonly fallbackDescription?: string;
   readonly forceName?: string;
   readonly forceOverride?: boolean;
+  /**
+   * Lenient parsing for foreign-harness shared roots (`.agents/agents`):
+   * unknown frontmatter keys are ignored, and a lone `model` key without any
+   * endpoint field no longer counts as an endpoint declaration. Only pass
+   * this for generic roots; Kiki-owned surfaces keep the closed-key contract.
+   */
+  readonly allowForeignKeys?: boolean;
 }
 
 export { AGENT_NAME_PATTERN };
@@ -140,11 +147,13 @@ function parseAgentFileTextUnchecked(options: ParseAgentFileOptions): AgentFileD
       `Frontmatter in ${options.path} must be a mapping at the top level`,
     );
   }
-  for (const key of Object.keys(frontmatter)) {
-    if (!AGENT_FILE_KEYS.has(key)) {
-      throw new AgentFileParseError(
-        `Unknown frontmatter field "${key}" in ${options.path}; remove or migrate unsupported keys before loading this closed-key profile`,
-      );
+  if (options.allowForeignKeys !== true) {
+    for (const key of Object.keys(frontmatter)) {
+      if (!AGENT_FILE_KEYS.has(key)) {
+        throw new AgentFileParseError(
+          `Unknown frontmatter field "${key}" in ${options.path}; remove or migrate unsupported keys before loading this closed-key profile`,
+        );
+      }
     }
   }
   if (
@@ -321,13 +330,19 @@ function parseAgentFileTextUnchecked(options: ParseAgentFileOptions): AgentFileD
       `Frontmatter field "system_prompt_mode" in ${options.path} must be replace, prepend, append, or inherit`,
     );
   }
-  const endpointDeclared = ['endpoint', 'base_url', 'provider_type', 'api_key', 'api_key_env', 'model']
-    .some((key) => Object.hasOwn(frontmatter, key));
+  const endpointKeys = options.allowForeignKeys === true
+    ? ['endpoint', 'base_url', 'provider_type', 'api_key', 'api_key_env']
+    : ['endpoint', 'base_url', 'provider_type', 'api_key', 'api_key_env', 'model'];
+  const endpointDeclared = endpointKeys.some((key) => Object.hasOwn(frontmatter, key));
   let endpoint;
-  try {
-    endpoint = normalizeEndpointLayer(frontmatter);
-  } catch {
-    throw new AgentFileParseError(`Invalid endpoint configuration in ${options.path}`);
+  if (options.allowForeignKeys === true && !endpointDeclared) {
+    endpoint = undefined;
+  } else {
+    try {
+      endpoint = normalizeEndpointLayer(frontmatter);
+    } catch {
+      throw new AgentFileParseError(`Invalid endpoint configuration in ${options.path}`);
+    }
   }
   if (endpointDeclared && (endpoint === undefined || endpoint.base_url === undefined || endpoint.model === undefined)) {
     throw new AgentFileParseError(`Profile endpoint in ${options.path} requires base_url and model`);

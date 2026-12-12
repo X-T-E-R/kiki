@@ -138,11 +138,20 @@ export async function readProjectAdditionalDirs(
   const configPath = join(projectRoot, '.kiki', 'local.toml');
   const file = await readProjectLocalToml(fs, configPath);
   const additionalDirs: string[] = [];
+  const warnings: string[] = [];
   for (const dir of normalizeAdditionalDirs(file?.parsed.workspace?.additional_dir ?? [])) {
-    const resolved = await resolveAdditionalDir(fs, projectRoot, dir, osHomeDir);
-    if (!additionalDirs.includes(resolved)) additionalDirs.push(resolved);
+    try {
+      const resolved = await resolveAdditionalDir(fs, projectRoot, dir, osHomeDir);
+      if (!additionalDirs.includes(resolved)) additionalDirs.push(resolved);
+    } catch (error: unknown) {
+      if (error instanceof Error2 && error.code === ErrorCodes.CONFIG_INVALID) {
+        warnings.push(`Skipping additional_dir "${dir}": ${error.message}`);
+        continue;
+      }
+      throw error;
+    }
   }
-  return { projectRoot, configPath, additionalDirs };
+  return { projectRoot, configPath, additionalDirs, warnings };
 }
 
 async function findProjectRoot(fs: IHostFileSystem, workDir: string): Promise<string> {

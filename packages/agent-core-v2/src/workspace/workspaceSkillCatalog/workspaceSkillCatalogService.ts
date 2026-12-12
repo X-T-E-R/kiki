@@ -1,5 +1,6 @@
 import { Disposable } from '#/_base/di/lifecycle';
 import { Emitter, type Event } from '#/_base/event';
+import { ILogService } from '#/_base/log/log';
 import { IConfigService } from '#/app/config/config';
 import { DISABLED_SKILLS_SECTION, disabledSkillNames } from '#/app/skillCatalog/configSection';
 import { defineState } from '#/state/state';
@@ -42,6 +43,7 @@ export class WorkspaceSkillCatalogService extends Disposable implements IWorkspa
     @IWorkspaceRootSkillSource workspace: IWorkspaceRootSkillSource,
     @IPluginSkillSource plugin: IPluginSkillSource,
     @IWorkspaceStateService private readonly states: IWorkspaceStateService,
+    @ILogService private readonly log: ILogService,
     @IConfigService private readonly config?: IConfigService,
   ) {
     super();
@@ -114,7 +116,9 @@ export class WorkspaceSkillCatalogService extends Disposable implements IWorkspa
 
   private async loadAll(): Promise<void> {
     for (const s of this.sources) {
-      await this.loadSource(s);
+      await this.loadSource(s).catch((error: unknown) => {
+        this.log.warn(`skill source "${s.id}" failed to load: ${String(error)}`);
+      });
     }
     this.remerge();
   }
@@ -122,7 +126,9 @@ export class WorkspaceSkillCatalogService extends Disposable implements IWorkspa
   private async reloadSource(id: string): Promise<void> {
     const s = this.sources.find((x) => x.id === id);
     if (!s) return;
-    await this.loadSource(s, true);
+    await this.loadSource(s, true).catch((error: unknown) => {
+      this.log.warn(`skill source "${s.id}" failed to reload: ${String(error)}`);
+    });
   }
 
   private loadSource(source: ISkillSource, fireChange = false): Promise<void> {

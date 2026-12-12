@@ -43,6 +43,7 @@ describe('WorkspaceDirsService project-local trust', () => {
 
   function createService(initiallyTrusted: boolean) {
     let trusted = initiallyTrusted;
+    const warnings: string[] = [];
     const emitter = new Emitter<WorkspaceTrustChange>();
     disposables.add(emitter);
     const trust: IWorkspaceTrust = {
@@ -71,12 +72,16 @@ describe('WorkspaceDirsService project-local trust', () => {
         reg.defineInstance(IWorkspaceTrust, trust);
         reg.defineInstance(IHostFileSystem, fs);
         reg.define(IProjectLocalConfigService, FileProjectLocalConfigService);
-        reg.definePartialInstance(ILogService, { warn: () => {} });
+        reg.definePartialInstance(ILogService, {
+          warn: (message: string) => {
+            warnings.push(message);
+          },
+        });
         reg.definePartialInstance(IHostFsWatchService, { watch: () => ({ ready: Promise.resolve(), onDidChange: Event.None as Event<HostFsChange>, dispose: () => {} }) });
         reg.define(IWorkspaceDirs, WorkspaceDirsService);
       },
     });
-    return { dirs: ix.get(IWorkspaceDirs), trust, readText };
+    return { dirs: ix.get(IWorkspaceDirs), trust, readText, warnings };
   }
 
   it('preserves TOML dates and workspace fields when persisting another directory', async () => {
@@ -127,5 +132,30 @@ describe('WorkspaceDirsService project-local trust', () => {
     expect(dirs.sessionInfo().additionalDirs).toEqual([homeDir, workDir].map((path) => path.replaceAll('\\', '/')));
     await trust.untrust();
     expect(dirs.additionalDirs).toEqual([workDir.replaceAll('\\', '/')]);
+  });
+
+  it('resolves ready and keeps sessions alive when local.toml is invalid TOML', async () => {
+    await writeFile(join(workDir, '.kiki', 'local.toml'), '[workspace\nnot valid toml = [');
+    const { dirs, warnings } = createService(true);
+
+    await dirs.ready;
+    await dirs.sessionInfo().ready;
+
+    expect(dirs.additionalDirs).toEqual([]);
+    expect(warnings.some((message) => message.includes('initial load degraded'))).toBe(true);
+  });
+
+  it('skips additional_dir entries that no longer exist while keeping valid ones', async () => {
+    const missing = join(workDir, 'does-not-exist');
+    await writeFile(
+      join(workDir, '.kiki', 'local.toml'),
+      `[workspace]\nadditional_dir = ["${missing.replaceAll('\\', '/')}", "~"]\n`,
+    );
+    const { dirs, warnings } = createService(true);
+
+    await dirs.ready;
+
+    expect(dirs.additionalDirs).toEqual([homeDir.replaceAll('\\', '/')]);
+    expect(warnings.some((message) => message.includes('Skipping additional_dir') && message.includes('does-not-exist'))).toBe(true);
   });
 });

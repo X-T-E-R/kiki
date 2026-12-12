@@ -122,10 +122,8 @@ async function pushExistingRoot(
   let resolved: string;
   try {
     resolved = await realpath(dir);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
-    throw error;
+  } catch {
+    return false;
   }
   if (!out.some((root) => root.path === resolved)) {
     out.push({ path: resolved, source, scanMode: path.basename(dir) === 'commands' ? 'commands' : undefined });
