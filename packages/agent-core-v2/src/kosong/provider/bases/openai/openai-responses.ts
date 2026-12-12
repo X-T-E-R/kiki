@@ -973,10 +973,12 @@ function convertHistoryMessages(
       pendingToolResultMedia.push(
         ...msg.content.filter(isMediaPart).flatMap((part): Record<string, unknown>[] => {
           if (part.type === 'image_url') return [{ type: 'input_image', image_url: part.imageUrl.url }];
-          if (part.type === 'audio_url' && audioIn) {
+          if (part.type === 'audio_url') {
             if (part.audioUrl.truncated === true) return [{ type: 'input_text', text: TRUNCATED_AUDIO_OMITTED_TEXT }];
-            const mapped = mapAudioUrlToInputItem(part.audioUrl.url);
-            return mapped === null ? [] : [mapped];
+            if (audioIn) {
+              const mapped = mapAudioUrlToInputItem(part.audioUrl.url);
+              return mapped === null ? [] : [mapped];
+            }
           }
           return [];
         }),

@@ -5849,4 +5849,43 @@ describe('Responses native input_audio wire encoding', () => {
     ]);
     expect(JSON.stringify(body)).not.toContain('input_audio');
   });
+
+  it('substitutes truncated audio with the omission placeholder in extract_text pending media even when audioIn is disabled', async () => {
+    const provider = new OpenAIResponsesChatProvider({
+      model: 'gpt-5-codex',
+      apiKey: 'sk-probe',
+      audioIn: false,
+      toolMessageConversion: 'extract_text',
+    });
+    const validMpegUrl = `data:audio/mpeg;base64,${VALID_B64}`;
+    const history: Message[] = [
+      { role: 'user', content: [{ type: 'text', text: 'inspect the clip' }], toolCalls: [] },
+      {
+        role: 'assistant',
+        content: [],
+        toolCalls: [{ type: 'function', id: 'call_audio', name: 'ReadMediaFile', arguments: '{"path":"clip.mp3"}' }],
+      },
+      {
+        role: 'tool',
+        toolCallId: 'call_audio',
+        content: [
+          { type: 'text', text: 'clip transcript: done' },
+          { type: 'audio_url', audioUrl: { url: validMpegUrl, truncated: true } },
+        ],
+        toolCalls: [],
+      },
+    ];
+    const body = await captureResponsesBody(provider, undefined, history);
+    const input = body['input'] as Array<Record<string, unknown>>;
+    const toolOutput = input.find((item) => item['type'] === 'function_call_output')!['output'];
+    expect(toolOutput).toBe('clip transcript: done');
+    const syntheticUser = input.find((item) => item['type'] === 'message' && item['role'] === 'user' &&
+      Array.isArray(item['content']) && (item['content'] as Array<Record<string, unknown>>).length > 1);
+    expect(syntheticUser).toBeDefined();
+    expect(syntheticUser!['content']).toEqual([
+      { type: 'input_text', text: 'Attached media from tool result:' },
+      { type: 'input_text', text: TRUNCATED_AUDIO_OMITTED_TEXT },
+    ]);
+    expect(JSON.stringify(body)).not.toContain('input_audio');
+  });
 });

@@ -964,6 +964,28 @@ describe('identifyPoisonedMediaUrls', () => {
     expect(attribution).toEqual({ persistent: [], isolate: ['https://example.test/clip.ogg'] });
   });
 
+  it('isolates the lone audio attachment when generic processing failure wording accompanies an unsupported format rejection', () => {
+    const error = media400(
+      'Unable to process audio: unsupported audio format',
+      { error: { code: 'INVALID_ARGUMENT', message: 'Unable to process audio: unsupported audio format' } },
+    );
+    const attribution = identifyPoisonedMediaUrls(error, [
+      { urls: ['https://example.test/clip.ogg'], kind: 'audio' },
+    ]);
+    expect(attribution).toEqual({ persistent: [], isolate: ['https://example.test/clip.ogg'] });
+  });
+
+  it('isolates rather than poisons the lone attachment when generic processing failure wording carries only modality evidence', () => {
+    const error = media400(
+      'Could not process audio',
+      { error: { code: 'INVALID_MEDIA', message: 'Could not process audio' } },
+    );
+    const attribution = identifyPoisonedMediaUrls(error, [
+      { urls: ['https://example.test/clip.ogg'], kind: 'audio' },
+    ]);
+    expect(attribution).toEqual({ persistent: [], isolate: ['https://example.test/clip.ogg'] });
+  });
+
   it('persistently poisons the lone attachment on explicit expiry evidence', () => {
     const error = media400(
       'INVALID_MEDIA: the audio file reference has expired and cannot be retrieved.',

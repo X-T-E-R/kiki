@@ -3079,6 +3079,28 @@ describe('AgentLLMRequesterService 400 INVALID_MEDIA self-heal', () => {
     return error;
   }
 
+  function unableToProcessUnsupportedFormat400(withRetryVeto = true): APIStatusError {
+    const error = normalizeAPIStatusError(
+      400,
+      '400 invalid_request_error: Unable to process audio: unsupported audio format. [details={"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"INVALID_MEDIA","domain":"api.example.test"}],"status":"INVALID_ARGUMENT"}]',
+      null,
+      null,
+      null,
+      {
+        error: {
+          type: 'invalid_request_error',
+          code: 'invalid_audio_format',
+          message: 'Unable to process audio: unsupported audio format.',
+        },
+        ...(withRetryVeto ? { retryable: false } : {}),
+      },
+    );
+    if (withRetryVeto) {
+      attachErrorDetails(error, { upstream_retryable: false });
+    }
+    return error;
+  }
+
   function makePoisoningResolver(): IAgentMediaResolverService {
     const poisoned = new Set<string>();
     const omittedText = '[media omitted: rejected by model provider as empty, corrupted, or unsupported]';
@@ -3519,6 +3541,53 @@ describe('AgentLLMRequesterService 400 INVALID_MEDIA self-heal', () => {
       },
     };
     const baseRequester = createRequester(calls, invalidAudioFormat400(), [], undefined, {
+      capabilities: { ...capabilities, audio_in: true },
+    });
+    const capturingRequester: ModelRequester = {
+      ...baseRequester,
+      async *request(input, signal, params) {
+        observedMessages.push(input.messages);
+        yield* baseRequester.request(input, signal, params);
+      },
+    };
+    const { service } = createService(capturingRequester, undefined, {
+      contextMessages: [
+        { role: 'user', toolCalls: [], content: [{ type: 'audio_url', audioUrl: { url: audioUrl } }] },
+      ],
+      mediaResolver: observingResolver,
+    });
+
+    const firstTurn = await service.request({ source: { type: 'turn', turnId: 1, step: 1 } });
+    expect(firstTurn.message.content).toEqual([{ type: 'text', text: 'ok' }]);
+    expect(calls.value).toBe(2);
+    expect(poisonMarks).toEqual([]);
+    expect(observedMessages[0]![0]!.content[0]).toEqual({ type: 'audio_url', audioUrl: { url: audioUrl } });
+    expect(observedMessages[1]![0]!.content[0]).toEqual({
+      type: 'text',
+      text: '[media omitted: rejected by model provider as empty, corrupted, or unsupported]',
+    });
+
+    const secondTurn = await service.request({ source: { type: 'turn', turnId: 2, step: 1 } });
+    expect(secondTurn.message.content).toEqual([{ type: 'text', text: 'ok' }]);
+    expect(calls.value).toBe(3);
+    expect(poisonMarks).toEqual([]);
+    expect(observedMessages[2]![0]!.content[0]).toEqual({ type: 'audio_url', audioUrl: { url: audioUrl } });
+  });
+
+  it('isolates the lone audio attachment for a generic unable-to-process unsupported format rejection and never poisons it across turns', async () => {
+    const audioUrl = 'https://media.example.test/voice-memo.ogg';
+    const calls = { value: 0 };
+    const poisonMarks: string[][] = [];
+    const observedMessages: Array<readonly Message[]> = [];
+    const baseResolver = makePoisoningResolver();
+    const observingResolver: IAgentMediaResolverService = {
+      ...baseResolver,
+      markMediaPoisoned(urls) {
+        poisonMarks.push([...urls]);
+        baseResolver.markMediaPoisoned?.(urls);
+      },
+    };
+    const baseRequester = createRequester(calls, unableToProcessUnsupportedFormat400(), [], undefined, {
       capabilities: { ...capabilities, audio_in: true },
     });
     const capturingRequester: ModelRequester = {

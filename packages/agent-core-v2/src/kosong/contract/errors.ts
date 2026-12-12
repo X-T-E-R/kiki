@@ -441,8 +441,7 @@ const MEDIA_MODALITY_PATTERNS: readonly (readonly [RegExp, 'image' | 'video' | '
 
 const MEDIA_CORRUPTION_EVIDENCE_PATTERNS = [
   /(?:image|video|audio|media)(?:\s+data)?\s+is\s+(?:empty|corrupted|malformed|invalid)/i,
-  /could not (?:process|decode) (?:the |input )?(?:image|video|audio|media)/i,
-  /unable to process (?:the |input )?(?:image|video|audio|media)/i,
+  /could not decode (?:the |input )?(?:image|video|audio|media)/i,
   /failed to decode (?:the )?(?:image|video|audio|media)/i,
   /empty|corrupt|malform/i,
   /expired|no longer available|cannot be retrieved/i,
