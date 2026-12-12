@@ -846,7 +846,7 @@ describe('ReadMediaFileTool', () => {
     const parts = outputParts(withFullResolution);
     expect(parts[1]).toEqual({
       type: 'video_url',
-      videoUrl: { url: `data:video/mp4;base64,${bigVideo.toString('base64')}` },
+      videoUrl: { url: `data:video/mp4;base64,${bigVideo.toString('base64')}`, size: bigVideo.length },
     });
   });
 

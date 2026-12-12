@@ -378,8 +378,9 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
           audioUrl: {
             url: `data:${finalMime};base64,${Buffer.from(finalData).toString('base64')}`,
             name: file.name,
+            mimeType: finalMime,
             size: finalData.length,
-            durationSeconds: finalDuration,
+            ...(finalDuration !== undefined ? { durationSeconds: finalDuration } : {}),
             ...(prepared.truncated === true ? { truncated: true } : {}),
           },
         };

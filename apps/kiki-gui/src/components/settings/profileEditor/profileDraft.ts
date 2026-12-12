@@ -294,7 +294,7 @@ export function spawnConstraintsBody(value: SpawnConstraintsDraft): UpdateNamedA
   };
 }
 
-export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
 
 /** The i18n key naming an effort level; unknown values have none and print raw. */
 export function effortLabelKey(level: string): I18nKey | null {

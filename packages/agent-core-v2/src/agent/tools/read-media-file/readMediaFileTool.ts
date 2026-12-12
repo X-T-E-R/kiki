@@ -303,7 +303,7 @@ export class ReadMediaFileTool implements AgentTool<ReadMediaFileInput> {
     }
     if (fullResolution) {
       return {
-        part: inlineVideoPart(data, mimeType),
+        part: inlineVideoPart(data, mimeType, { size: data.length }),
         avDelivery: { kind: 'full', byteLength: data.length, mimeType },
       };
     }

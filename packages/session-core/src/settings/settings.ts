@@ -1866,7 +1866,7 @@ export const KNOWN_CAPABILITIES = [
   'audio_in',
   'dynamically_loaded_tools',
 ] as const;
-export const KNOWN_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+export const KNOWN_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
 
 /** Trim, drop empties, dedupe — the chip editor's canonical output. */
 export function normalizeTags(values: readonly string[]): string[] {
@@ -2187,7 +2187,7 @@ export async function fetchRemoteModels(probe: RemoteModelsProbe): Promise<Provi
           : status === '404'
             ? 'Model probe endpoint was not found (HTTP 404).'
             : `Model probe request failed (HTTP ${status}).`,
-        { cause: new Error(`HTTP ${status}`) },
+        { cause: error },
       );
     }
     const timedOut = controller.signal.aborted || (error instanceof Error && error.name === 'AbortError');
@@ -2196,7 +2196,7 @@ export async function fetchRemoteModels(probe: RemoteModelsProbe): Promise<Provi
     throw new Error(timedOut
       ? 'Model probe timed out after 15000ms.'
       : 'Could not reach the model endpoint. Check the network or browser CORS settings.',
-    { cause: safeCause });
+    { cause: error });
   } finally {
     clearTimeout(timeout);
   }

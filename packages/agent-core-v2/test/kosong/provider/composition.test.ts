@@ -3034,6 +3034,28 @@ describe('OpenAI reasoning_effort path (issue #1616)', () => {
     expect(body['reasoning']).toEqual({ effort: 'none', summary: 'auto' });
   });
 
+  it('maps the local persistent tier to the Responses wire effort disabled', async () => {
+    const provider = new OpenAIResponsesChatProvider({
+      model: 'gpt-5.5',
+      apiKey: 'sk-probe',
+    });
+
+    const body = await captureResponsesBody(provider, { thinking: { effort: 'persistent' } });
+
+    expect(body['reasoning']).toEqual({ effort: 'disabled', summary: 'auto' });
+  });
+
+  it.each(['xhigh', 'ultra', 'none'] as const)('passes the %s effort through verbatim on the Responses wire', async effort => {
+    const provider = new OpenAIResponsesChatProvider({
+      model: 'gpt-5.5',
+      apiKey: 'sk-probe',
+    });
+
+    const body = await captureResponsesBody(provider, { thinking: { effort } });
+
+    expect(body['reasoning']).toEqual({ effort, summary: 'auto' });
+  });
+
   it('disables the auto-enable entirely once a withThinking hook exists (load-bearing)', async () => {
     const provider = new OpenAILegacyChatProvider({
       model: 'gpt-4.1',

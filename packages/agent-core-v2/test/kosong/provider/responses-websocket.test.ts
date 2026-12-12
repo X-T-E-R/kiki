@@ -772,6 +772,24 @@ describe('production Responses adapter → generate → canonical history → of
     } finally { transport.dispose(); }
   });
 
+  it.each([
+    ['persistent', 'disabled'],
+    ['xhigh', 'xhigh'],
+    ['ultra', 'ultra'],
+  ] as const)('sends the local %s effort as wire effort %s on the response.create frame', async (local, wire) => {
+    const gateway = await createGateway((body, socket) => {
+      if (body['type'] === 'response.create') sendCompleted(socket, 'resp_effort', 'done');
+    });
+    const transport = new ResponsesWebSocketTransport();
+    try {
+      const provider = productionProvider(gateway.baseUrl);
+      await generate(provider, 'synthetic instructions', [], [user('question')], undefined, { responsesTransport: transport, thinking: { effort: local } });
+
+      expect(gateway.frames).toHaveLength(1);
+      expect(gateway.frames[0]?.body['reasoning']).toEqual({ effort: wire, summary: 'auto' });
+    } finally { transport.dispose(); }
+  });
+
   it('sends text and parallel tool-result deltas while retaining native ids/status and opaque reasoning', async () => {
     const outputs = [
       responseOutput('first answer'),

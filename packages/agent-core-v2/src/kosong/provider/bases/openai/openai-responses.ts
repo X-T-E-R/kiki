@@ -1685,7 +1685,7 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
 
     if (reasoningEffort !== undefined) {
       kwargs['reasoning'] = {
-        effort: reasoningEffort,
+        effort: reasoningEffort === 'persistent' ? 'disabled' : reasoningEffort,
         summary: 'auto',
       };
       kwargs['include'] = ['reasoning.encrypted_content'];

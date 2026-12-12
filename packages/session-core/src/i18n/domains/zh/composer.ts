@@ -107,6 +107,8 @@ export const composerZh = {
   'composer.effort.max': '最高',
   'composer.effort.medium': '中',
   'composer.effort.off': '关闭',
+  'composer.effort.persistent': '持久',
+  'composer.effort.ultra': '极致',
   'composer.effort.xhigh': '很高',
   'composer.effortHeading': '思考强度',
   'composer.effortTitle': '思考强度',

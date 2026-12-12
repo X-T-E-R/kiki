@@ -300,7 +300,7 @@ describe('AgentMediaResolverService audio strategy', () => {
     const url = buildKimiFileUrl(FILE_ID);
     const message: Message = { role: 'user', toolCalls: [], content: [{ type: 'audio_url', audioUrl: { url, name: 'voice.amr' } }] };
     expect(firstPart(await service.resolve([message], requester({ audioIn: true })))).toEqual({
-      type: 'audio_url', audioUrl: { url: `data:audio/wav;base64,${bytes.toString('base64')}`, name: 'voice.wav', size: bytes.length },
+      type: 'audio_url', audioUrl: { url: `data:audio/wav;base64,${bytes.toString('base64')}`, name: 'voice.wav', mimeType: 'audio/wav', size: bytes.length },
     });
     expect(firstPart(await service.resolve([message], requester({ audioIn: false })))).toMatchObject({ type: 'text' });
     expect(firstPart([message])).toEqual({ type: 'audio_url', audioUrl: { url, name: 'voice.amr' } });
@@ -344,7 +344,7 @@ describe('AgentMediaResolverService audio strategy', () => {
     };
     expect(firstPart(await service.resolve([daemonMsg], requester({ audioIn: true })))).toEqual({
       type: 'audio_url',
-      audioUrl: { url: `data:audio/wav;base64,${wavB64}`, name: 'clip', size: wavBytes.length },
+      audioUrl: { url: `data:audio/wav;base64,${wavB64}`, name: 'clip', mimeType: 'audio/wav', size: wavBytes.length },
     });
 
     const canonicalInline: Message[] = [{
@@ -635,7 +635,7 @@ describe('AgentMediaResolverService video strategy', () => {
     const secondAudio = await res1.resolve([aMsg], req);
     expect(firstPart(firstAudio)).toEqual({
       type: 'audio_url',
-      audioUrl: { url: `data:audio/mpeg;base64,${compressedAudio.toString('base64')}`, name: 'voice.wav', size: compressedAudio.length },
+      audioUrl: { url: `data:audio/mpeg;base64,${compressedAudio.toString('base64')}`, name: 'voice.wav', mimeType: 'audio/mpeg', size: compressedAudio.length },
     });
     expect(firstPart(secondAudio)).toEqual(firstPart(firstAudio));
     expect(media.open).toHaveBeenCalledTimes(1);
@@ -1905,6 +1905,7 @@ describe('AgentMediaResolverService openai_responses audio contract', () => {
       audioUrl: {
         url: `data:audio/mpeg;base64,${validMp3Padded(256 * 1024).toString('base64')}`,
         name: 'voice.flac',
+        mimeType: 'audio/mpeg',
         size: 256 * 1024,
       },
     });
@@ -1969,6 +1970,7 @@ describe('AgentMediaResolverService openai_responses audio contract', () => {
       audioUrl: {
         url: `data:audio/mpeg;base64,${validMp3Padded(256 * 1024).toString('base64')}`,
         name: 'voice.flac',
+        mimeType: 'audio/mpeg',
         size: 256 * 1024,
         durationSeconds: 12,
       },
