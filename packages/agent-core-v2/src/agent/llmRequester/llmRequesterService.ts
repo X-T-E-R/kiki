@@ -10,6 +10,8 @@ import { defineState } from '#/state/state';
 import {
   IAgentContextMemoryService,
 } from '#/agent/contextMemory/contextMemory';
+import type { PromptOrigin } from '#/agent/contextMemory/types';
+import { TurnStarted } from '#/agent/loop/turnEvents';
 import { contextWindowEpochKey } from '#/agent/fullCompaction/windowEpoch';
 import { ContextSpliced } from '#/agent/contextMemory/contextEvents';
 import { IPluginService } from '#/app/plugin/plugin';
@@ -133,6 +135,7 @@ import {
   preflightRequestIdentityProjection,
   resolveRequestIdentitySessionScope,
   projectRequestIdentity,
+  type CodexRequestKind,
   type RequestIdentityProjection,
 } from '#/kosong/requestIdentity/requestIdentityProjector';
 import { extractErrorSummarySource, extractRedactedErrorSummary } from '#/app/telemetry/errorTelemetrySanitize';
@@ -146,6 +149,7 @@ import {
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import {
   ISessionMetadata,
+  type AgentMeta,
 } from '#/session/sessionMetadata/sessionMetadata';
 import { IEventDispatcher } from '#/state/eventDispatcher';
 import { WarningIssued } from '#/agent/profile/profileOps';
@@ -250,6 +254,7 @@ interface RequestIdentityAttemptContext {
   readonly parentTurnKey?: string;
   readonly rootAgentId?: string;
   readonly rootTurnKey?: string;
+  readonly inheritedTurnTrigger?: string;
   readonly isKimiProvider: boolean;
   readonly hostRequestHeaders: Readonly<Record<string, string>>;
 }
@@ -377,6 +382,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
   private lastTurnEnvelope: TurnCacheEnvelope | undefined;
   private readonly coldCompactionSnapshots = new Map<string, ColdCompactionFrozenSnapshot>();
   private readonly rawBridgeCalls = new Map<string, RawBridgeCallRecord>();
+  private readonly turnOrigins = new Map<number, PromptOrigin>();
 
   armAnthropicResponseCapture(input: AnthropicResponseCaptureInput): AnthropicResponseCaptureStatus {
     if (input?.sessionId !== this.sessionContext.sessionId || input?.agentId !== this.agentContext.agentId) {
@@ -453,6 +459,13 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     this.states.contributeState(llmRequesterMediaStrippedTurnsKey);
     this.states.contributeState(llmRequesterEmittedThinkingEffortWarningsKey);
     this._register(this.eventBus.subscribe(ToolResultEvent, (event) => { this.endpointVault.discard(this.agentContext.agentId, [event.toolCallId]); }));
+    this._register(this.eventBus.subscribe(TurnStarted, (event) => {
+      this.turnOrigins.set(event.turnId, event.origin);
+      if (this.turnOrigins.size > 64) {
+        const oldest = this.turnOrigins.keys().next().value;
+        if (oldest !== undefined) this.turnOrigins.delete(oldest);
+      }
+    }));
     this._register(this.eventBus.subscribe(ContextSpliced, (event) => {
       if (event.deleteCount > 0) {
         this.invalidateTurnCacheEnvelope();
@@ -1664,6 +1677,12 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
           ?.kind === 'compaction_summary',
     ).length;
     const compactionWindow = Math.max(epoch, summaryCount);
+    const codexRequestKind = codexRequestKindForSource(source);
+    const turnOrigin =
+      source?.origin ??
+      (source?.turnId === undefined ? undefined : this.turnOrigins.get(source.turnId));
+    const threadSource = codexThreadSourceForAttempt(identity, codexRequestKind, source);
+    const explicitTurnTrigger = codexTurnTriggerForAttempt(identity, codexRequestKind, turnOrigin);
     const snapshot = hasRequestIdentityDimensions(dimensions)
       ? await this.requestIdentities.snapshot({
           agentId: this.agentContext.agentId,
@@ -1675,6 +1694,8 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
           compactionWindow,
           logicalIdKind:
             identity.policy.lineage.format === 'codex' ? 'uuidv7' : 'uuidv4',
+          turnTrigger: explicitTurnTrigger,
+          inheritedTurnTrigger: identity.inheritedTurnTrigger,
           dimensions,
         })
       : emptyRequestIdentitySnapshot();
@@ -1687,6 +1708,9 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
       rawAgentId: this.agentContext.agentId,
       parentAgentId: identity.parentAgentId,
       subagentKind: identity.subagentKind,
+      requestKind: codexRequestKind,
+      threadSource,
+      turnTrigger: snapshot.turnTrigger ?? explicitTurnTrigger,
       isBranch: identity.isBranch,
       compactionWindow,
       isKimiProvider: identity.isKimiProvider,
@@ -1819,7 +1843,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
       const identity: RequestIdentityAttemptContext = {
         policy: matchedEnvelope.requestIdentityPolicy,
         parentAgentId: subagentParentAgentId(agentMeta),
-        subagentKind: isBranch === true ? undefined : isSubagentMeta(agentMeta) ? 'agent' : undefined,
+        subagentKind: codexSubagentKindForMeta(agentMeta, isBranch, overrides.source),
         isBranch,
         ...requestIdentitySpawnContext(agentMeta),
         isKimiProvider,
@@ -1956,7 +1980,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
       const identity: RequestIdentityAttemptContext = {
         policy: existingCold.requestIdentityPolicy,
         parentAgentId: subagentParentAgentId(agentMeta),
-        subagentKind: isBranch === true ? undefined : isSubagentMeta(agentMeta) ? 'agent' : undefined,
+        subagentKind: codexSubagentKindForMeta(agentMeta, isBranch, overrides.source),
         isBranch,
         ...requestIdentitySpawnContext(agentMeta),
         isKimiProvider,
@@ -2091,7 +2115,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     const identity: RequestIdentityAttemptContext = {
       policy: requestIdentity,
       parentAgentId: subagentParentAgentId(agentMeta),
-      subagentKind: isBranch === true ? undefined : isSubagentMeta(agentMeta) ? 'agent' : undefined,
+      subagentKind: codexSubagentKindForMeta(agentMeta, isBranch, overrides.source),
       isBranch,
       ...requestIdentitySpawnContext(agentMeta),
       isKimiProvider,
@@ -2560,6 +2584,99 @@ class MutableLLMRequestTrace implements LLMRequestTrace {
 function requestIdentityTurnKey(source: AgentLLMRequestSource | undefined): string {
   if (source?.turnId !== undefined) return `turn:${String(source.turnId)}`;
   return `operation:${source?.type === 'operation' ? (source.requestKind ?? 'unknown') : 'unknown'}:${randomUUID()}`;
+}
+
+function codexRequestKindForSource(source: AgentLLMRequestSource | undefined): CodexRequestKind {
+  if (source?.type !== 'operation') return 'turn';
+  if (source.requestKind === 'full_compaction' || source.requestKind === 'compact') return 'compaction';
+  if (
+    source.requestKind === 'memory' ||
+    source.requestKind === 'memory_advice' ||
+    (source.requestKind?.startsWith('memory_') ?? false)
+  ) {
+    return 'memory';
+  }
+  return 'turn';
+}
+
+function codexSubagentKindForMeta(
+  agentMeta: AgentMeta | undefined,
+  isBranch: true | undefined,
+  source: AgentLLMRequestSource | undefined,
+): string | undefined {
+  if (isBranch === true || !isSubagentMeta(agentMeta)) return undefined;
+  const explicitKind = agentMeta?.labels?.['subagentKind'];
+  if (
+    explicitKind === 'compact' ||
+    explicitKind === 'review' ||
+    explicitKind === 'memory_consolidation'
+  ) {
+    return explicitKind;
+  }
+  if (source?.type === 'operation') {
+    if (
+      source.requestKind === 'memory' ||
+      source.requestKind === 'memory_advice' ||
+      (source.requestKind?.startsWith('memory_') ?? false)
+    ) {
+      return 'memory_consolidation';
+    }
+    if (source.requestKind === 'full_compaction' || source.requestKind === 'compact') {
+      return 'compact';
+    }
+    if (source.requestKind === 'review') return 'review';
+  }
+  return 'thread_spawn';
+}
+
+function codexThreadSourceForAttempt(
+  identity: RequestIdentityAttemptContext,
+  requestKind: CodexRequestKind,
+  source: AgentLLMRequestSource | undefined,
+): string {
+  if (requestKind === 'memory') return 'memory_consolidation';
+  if (identity.isBranch === true) return 'tui_side_chat';
+  if (identity.subagentKind !== undefined) return 'subagent';
+  if (source?.type === 'operation' && requestKind !== 'compaction') return 'system';
+  return 'user';
+}
+
+function codexTurnTriggerFromOrigin(origin: PromptOrigin | undefined): string | undefined {
+  if (origin === undefined) return undefined;
+  if (origin.kind === 'cron_job' || origin.kind === 'cron_missed') {
+    return 'automation_cron_scheduled';
+  }
+  if (origin.kind === 'system_trigger') {
+    if (origin.name === 'goal_continuation') return 'goal';
+    if (origin.name === 'memory_consolidation') return 'memory_consolidation';
+    if (origin.name === 'subagent') return undefined;
+    return 'user';
+  }
+  if (origin.kind === 'agent_message') return undefined;
+  if (origin.kind === 'merged') {
+    let fallback: string | undefined;
+    for (const item of origin.origins) {
+      const trigger = codexTurnTriggerFromOrigin(item);
+      if (trigger === 'automation_cron_scheduled') return trigger;
+      if (trigger === 'goal') fallback = trigger;
+      else if (trigger !== undefined && fallback === undefined) fallback = trigger;
+    }
+    return fallback;
+  }
+  return 'user';
+}
+
+function codexTurnTriggerForAttempt(
+  identity: RequestIdentityAttemptContext,
+  requestKind: CodexRequestKind,
+  origin: PromptOrigin | undefined,
+): string | undefined {
+  if (requestKind === 'memory') return 'memory_consolidation';
+  const fromOrigin = codexTurnTriggerFromOrigin(origin);
+  if (identity.subagentKind !== undefined && identity.isBranch !== true) {
+    return fromOrigin;
+  }
+  return fromOrigin ?? 'user';
 }
 
 function isResponsesTransportConfigSection(domain: string): boolean {

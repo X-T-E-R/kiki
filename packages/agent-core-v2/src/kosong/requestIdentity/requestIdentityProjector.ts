@@ -7,7 +7,12 @@ import type { RequestIdentitySnapshot } from '#/session/requestIdentity/requestI
 import { Error2 } from '#/_base/errors/errors';
 import { isGeminiModel } from '#/kosong/contract/modelFamily';
 import { RequestIdentityErrors } from './errors';
-import type { RenderedRequestIdentityProfile } from './requestIdentityProfile';
+import { codexTerminalToken, type RenderedRequestIdentityProfile } from './requestIdentityProfile';
+
+export type CodexRequestKind = 'turn' | 'prewarm' | 'compaction' | 'memory';
+
+const MAX_CODEX_TURN_METADATA_BYTES = 8096;
+const MAX_CODEX_METADATA_STRING_CHARS = 128;
 
 export const SUPPRESS_USER_AGENT_HEADER = 'x-kiki-internal-suppress-user-agent';
 export const SUPPRESS_REQUEST_IDENTITY_HEADER = 'x-kiki-internal-suppress-request-identity';
@@ -29,6 +34,9 @@ export function projectRequestIdentity(input: {
   readonly rawAgentId: string;
   readonly parentAgentId?: string;
   readonly subagentKind?: string;
+  readonly requestKind?: CodexRequestKind;
+  readonly threadSource?: string;
+  readonly turnTrigger?: string;
   readonly isBranch?: boolean;
   readonly compactionWindow?: number;
   readonly isKimiProvider: boolean;
@@ -59,7 +67,15 @@ export function projectRequestIdentity(input: {
             ? sessionIdentity()
             : undefined;
   const headers: Record<string, string> = {};
+  const codexRequestKind: CodexRequestKind = input.requestKind ?? 'turn';
+  const codexSubagentHeader = codexSubagentHeaderValue(input.subagentKind, codexRequestKind);
   if (policy.lineage.format === 'codex') {
+    if (policy.client.installationIdentity === 'persistent_local') {
+      headers['x-codex-installation-id'] = requiredSnapshot(
+        input.snapshot.installationId,
+        'installation identity',
+      );
+    }
     if (policy.lineage.sessionScope !== 'none') {
       headers['session-id'] = sessionIdentity();
     }
@@ -71,8 +87,8 @@ export function projectRequestIdentity(input: {
     if (policy.lineage.parentThread === 'immediate_agent' && input.parentAgentId !== undefined) {
       headers['x-codex-parent-thread-id'] = input.snapshot.parentThreadId ?? input.parentAgentId;
     }
-    if (policy.lineage.subagentMarker === 'enabled' && input.subagentKind !== undefined) {
-      headers['x-openai-subagent'] = 'collab_spawn';
+    if (policy.lineage.subagentMarker === 'enabled' && codexSubagentHeader !== undefined) {
+      headers['x-openai-subagent'] = codexSubagentHeader;
     }
     if (policy.responsesMetadata === 'codex') {
       if (policy.lineage.threadIdentity === 'agent') {
@@ -139,8 +155,8 @@ export function projectRequestIdentity(input: {
   if (input.profile !== undefined && !trueNone) applyProfileHeaders(headers, input.profile, policy);
   let responsesClientMetadata: Record<string, string> | undefined;
   if (policy.responsesMetadata === 'codex') {
-    const canonical = codexTurnMetadata(input);
-    const canonicalJson = JSON.stringify(canonical);
+    const canonical = codexTurnMetadata(input, codexRequestKind);
+    const canonicalJson = boundedCodexTurnMetadataJson(canonical);
     responsesClientMetadata = { 'x-codex-turn-metadata': canonicalJson };
     if (policy.client.installationIdentity === 'persistent_local') {
       responsesClientMetadata['x-codex-installation-id'] = requiredSnapshot(
@@ -168,8 +184,8 @@ export function projectRequestIdentity(input: {
     if (headers['x-codex-parent-thread-id'] !== undefined) {
       responsesClientMetadata['x-codex-parent-thread-id'] = headers['x-codex-parent-thread-id'];
     }
-    if (policy.lineage.subagentMarker === 'enabled' && input.subagentKind !== undefined) {
-      responsesClientMetadata['x-openai-subagent'] = 'collab_spawn';
+    if (policy.lineage.subagentMarker === 'enabled' && codexSubagentHeader !== undefined) {
+      responsesClientMetadata['x-openai-subagent'] = codexSubagentHeader;
     }
     if (policy.lineage.turnAncestry === 'spawn_context' && input.snapshot.parentTurnId !== undefined) {
       responsesClientMetadata['parent_turn_id'] = input.snapshot.parentTurnId;
@@ -254,22 +270,58 @@ function claudeCodeMetadataUserId(
   });
 }
 
-function codexTurnMetadata(input: Parameters<typeof projectRequestIdentity>[0]) {
-  const policy = input.policy;
-  const metadata: Record<string, string> = { request_kind: 'turn' };
-  if (policy.client.installationIdentity === 'persistent_local') {
-    metadata['installation_id'] = requiredSnapshot(
-      input.snapshot.installationId,
-      'installation identity',
-    );
+function codexSubagentHeaderValue(
+  subagentKind: string | undefined,
+  requestKind: CodexRequestKind,
+): string | undefined {
+  if (subagentKind !== undefined) {
+    if (subagentKind === 'thread_spawn' || subagentKind === 'agent') return 'collab_spawn';
+    return subagentKind;
   }
-  if (policy.lineage.sessionScope !== 'none') metadata['session_id'] = requestSessionIdentity(input);
-  if (policy.lineage.threadIdentity === 'agent') {
-    metadata['thread_id'] = requiredSnapshot(input.snapshot.threadId, 'thread identity');
-    metadata['window_id'] = requiredSnapshot(input.snapshot.windowId, 'window identity');
+  if (requestKind === 'memory') return 'memory_consolidation';
+  return undefined;
+}
+
+function defaultCodexThreadSource(
+  input: Parameters<typeof projectRequestIdentity>[0],
+  requestKind: CodexRequestKind,
+): string {
+  if (requestKind === 'memory') return 'memory_consolidation';
+  if (input.isBranch === true) return 'tui_side_chat';
+  if (input.subagentKind !== undefined) return 'subagent';
+  return 'user';
+}
+
+function codexTurnMetadata(
+  input: Parameters<typeof projectRequestIdentity>[0],
+  requestKind: CodexRequestKind,
+): Record<string, string | number | boolean> {
+  const policy = input.policy;
+  const hasThreadIdentity = requestKind !== 'memory';
+  const metadata: Record<string, string | number | boolean> = { request_kind: requestKind };
+  if (hasThreadIdentity) {
+    if (policy.client.installationIdentity === 'persistent_local') {
+      metadata['installation_id'] = requiredSnapshot(
+        input.snapshot.installationId,
+        'installation identity',
+      );
+    }
+    if (policy.lineage.sessionScope !== 'none') metadata['session_id'] = requestSessionIdentity(input);
+    if (policy.lineage.threadIdentity === 'agent') {
+      metadata['thread_id'] = requiredSnapshot(input.snapshot.threadId, 'thread identity');
+      metadata['window_id'] = requiredSnapshot(input.snapshot.windowId, 'window identity');
+      const windowNumber = input.snapshot.windowNumber ?? input.compactionWindow;
+      if (windowNumber !== undefined) metadata['window_number'] = windowNumber;
+      if (input.snapshot.contextWindowId !== undefined) {
+        metadata['context_window_id'] = input.snapshot.contextWindowId;
+      }
+    }
   }
   if (policy.request.logicalId === 'turn') {
     metadata['turn_id'] = requiredSnapshot(input.snapshot.logicalId, 'logical request identity');
+  }
+  if (policy.lineage.parentThread === 'immediate_agent' && input.parentAgentId !== undefined) {
+    metadata['parent_thread_id'] = input.snapshot.parentThreadId ?? input.parentAgentId;
   }
   if (policy.lineage.turnAncestry === 'spawn_context' && input.snapshot.parentTurnId !== undefined) {
     metadata['parent_turn_id'] = input.snapshot.parentTurnId;
@@ -280,7 +332,73 @@ function codexTurnMetadata(input: Parameters<typeof projectRequestIdentity>[0]) 
   if (policy.lineage.subagentMarker === 'enabled' && input.subagentKind !== undefined) {
     metadata['subagent_kind'] = input.subagentKind;
   }
+  metadata['thread_source'] = input.threadSource ?? defaultCodexThreadSource(input, requestKind);
+  metadata['turn_trigger'] =
+    input.turnTrigger ??
+    input.snapshot.turnTrigger ??
+    (requestKind === 'memory' ? 'memory_consolidation' : 'user');
+  if (
+    input.snapshot.turnStartedAtUnixMs !== undefined &&
+    Number.isFinite(input.snapshot.turnStartedAtUnixMs)
+  ) {
+    metadata['turn_started_at_unix_ms'] = Math.trunc(input.snapshot.turnStartedAtUnixMs);
+  }
   return metadata;
+}
+
+function toAsciiJsonString(value: unknown): string {
+  return JSON.stringify(value).replaceAll(/[^\u0020-\u007E]/gu, (ch) => {
+    let escaped = '';
+    for (let index = 0; index < ch.length; index += 1) {
+      escaped += `\\u${ch.charCodeAt(index).toString(16).padStart(4, '0')}`;
+    }
+    return escaped;
+  });
+}
+
+function truncateCodePoints(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value;
+  return Array.from(value).slice(0, maxChars).join('');
+}
+
+function boundedCodexTurnMetadataJson(
+  metadata: Readonly<Record<string, string | number | boolean>>,
+): string {
+  const full = toAsciiJsonString(metadata);
+  if (full.length <= MAX_CODEX_TURN_METADATA_BYTES) return full;
+  const trimmed: Record<string, string | number | boolean> = { ...metadata };
+  for (const key of ['turn_trigger', 'thread_source', 'subagent_kind']) {
+    const value = trimmed[key];
+    if (typeof value === 'string' && value.length > MAX_CODEX_METADATA_STRING_CHARS) {
+      trimmed[key] = truncateCodePoints(value, MAX_CODEX_METADATA_STRING_CHARS);
+    }
+  }
+  let candidate = toAsciiJsonString(trimmed);
+  if (candidate.length <= MAX_CODEX_TURN_METADATA_BYTES) return candidate;
+  for (const key of [
+    'turn_trigger',
+    'subagent_kind',
+    'parent_turn_id',
+    'root_turn_id',
+    'parent_thread_id',
+    'context_window_id',
+    'turn_started_at_unix_ms',
+    'window_number',
+  ]) {
+    if (!Object.hasOwn(trimmed, key)) continue;
+    Reflect.deleteProperty(trimmed, key);
+    candidate = toAsciiJsonString(trimmed);
+    if (candidate.length <= MAX_CODEX_TURN_METADATA_BYTES) return candidate;
+  }
+  for (const key of Object.keys(trimmed)) {
+    const value = trimmed[key];
+    if (typeof value === 'string' && value.length > MAX_CODEX_METADATA_STRING_CHARS) {
+      trimmed[key] = truncateCodePoints(value, MAX_CODEX_METADATA_STRING_CHARS);
+      candidate = toAsciiJsonString(trimmed);
+      if (candidate.length <= MAX_CODEX_TURN_METADATA_BYTES) return candidate;
+    }
+  }
+  return candidate;
 }
 
 function isTrueNone(policy: ResolvedRequestIdentityPolicy): boolean {
@@ -382,18 +500,19 @@ function codexUserAgent(
 ): string {
   const originator = input.policy.client.originator;
   const originatorValue = originator.mode === 'custom' ? originator.value : 'codex_cli_rs';
-  return `${originatorValue}/${input.runtimeVersion} (${codexOsType(input.platform)} ${asciiHeader(release())}; ${codexArch(input.arch)})`;
+  return `${originatorValue}/${input.runtimeVersion} (${codexOsType(input.platform)} ${asciiHeader(release())}; ${codexArch(input.arch)}) ${codexTerminalToken()}`;
 }
 
 function codexOsType(platform: NodeJS.Platform): string {
   if (platform === 'win32') return 'Windows';
-  if (platform === 'darwin') return 'macOS';
+  if (platform === 'darwin') return 'Mac OS';
   if (platform === 'linux') return 'Linux';
   return platform;
 }
 
 function codexArch(arch: string): string {
   if (arch === 'x64') return 'x86_64';
+  if (arch === 'arm64') return 'aarch64';
   if (arch === 'ia32') return 'x86';
   return arch;
 }

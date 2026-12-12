@@ -11,7 +11,10 @@ import { IProtocolAdapterRegistry } from '#/kosong/protocol/protocol';
 import { IProviderService } from '#/kosong/provider/provider';
 import { getProviderDefinition } from '#/kosong/provider/providerDefinition';
 import { defaultOAuthRequestIdentity, type RequestIdentityPolicy } from '#/kosong/requestIdentity/requestIdentityPolicy';
-import { projectRequestIdentity } from '#/kosong/requestIdentity/requestIdentityProjector';
+import {
+  projectRequestIdentity,
+  type CodexRequestKind,
+} from '#/kosong/requestIdentity/requestIdentityProjector';
 import type { RequestIdentitySnapshot } from '#/session/requestIdentity/requestIdentityRegistry';
 import { requestModelWithRetry } from '#/agent/stepRetry/modelRequestRetry';
 import { RETRY_SECTION, type RetryConfig } from '#/agent/stepRetry/configSection';
@@ -55,9 +58,18 @@ export class PluginModelRequests implements IPluginModelRequests {
     const snapshot = await context.snapshot({ turnKey: `${purpose}:${logicalRequestId}`, logicalIdKind: policy.lineage.format === 'codex' ? 'uuidv7' : 'uuidv4', turnIndex: policy.request.turnIndex === 'agent_session' });
     const kimi = model.providerType !== undefined && (this.protocolAdapters?.current?.providerDefinition?.(model.providerType) ?? getProviderDefinition(model.providerType))?.requestIdentityDeviceHeaders === true;
     const host = this.identity.current();
+    const codexRequestKind = codexRequestKindForPurpose(purpose);
+    const subagentKind = codexSubagentKindForPurpose(purpose, context.parentAgentId);
+    const threadSource =
+      codexRequestKind === 'memory'
+        ? 'memory_consolidation'
+        : context.parentAgentId !== undefined
+          ? 'subagent'
+          : 'system';
+    const turnTrigger = codexRequestKind === 'memory' ? 'memory_consolidation' : 'user';
     const projection = projectRequestIdentity({ policy, protocol: model.protocol, model: model.name,
       rawSessionId: context.sessionId, rawAgentId: context.agentId, parentAgentId: context.parentAgentId,
-      subagentKind: context.parentAgentId === undefined ? undefined : 'agent', isKimiProvider: kimi, snapshot,
+      subagentKind, requestKind: codexRequestKind, threadSource, turnTrigger, isKimiProvider: kimi, snapshot,
       runtimeVersion: this.bootstrap.clientIdentity.version, platform: this.bootstrap.platform, arch: this.bootstrap.arch,
       hostRequestHeaders: kimi ? host.upstreamRequestHeaders : host.requestHeaders, profile: this.identities.render(policy, model.name),
     });
@@ -84,6 +96,25 @@ export class PluginModelRequests implements IPluginModelRequests {
       }
     } finally { await recordUsage(); }
   }
+}
+
+function codexRequestKindForPurpose(purpose: string): CodexRequestKind {
+  if (purpose === 'memory' || purpose === 'memory_advice' || purpose.startsWith('memory_')) return 'memory';
+  if (purpose === 'full_compaction' || purpose === 'compact') return 'compaction';
+  return 'turn';
+}
+
+function codexSubagentKindForPurpose(
+  purpose: string,
+  parentAgentId: string | undefined,
+): string | undefined {
+  if (parentAgentId === undefined) return undefined;
+  if (purpose === 'memory' || purpose === 'memory_advice' || purpose.startsWith('memory_')) {
+    return 'memory_consolidation';
+  }
+  if (purpose === 'full_compaction' || purpose === 'compact') return 'compact';
+  if (purpose === 'review') return 'review';
+  return 'thread_spawn';
 }
 
 registerScopedService(LifecycleScope.App, IPluginModelRequests, PluginModelRequests, ScopeActivation.OnDemand, 'pluginModels');

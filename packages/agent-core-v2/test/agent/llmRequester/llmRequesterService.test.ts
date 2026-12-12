@@ -112,6 +112,7 @@ import { IModelCatalog, type Model } from '#/kosong/model/catalog';
 import { IModelService, type ModelRecord } from '#/kosong/model/model';
 import { IProviderService, type ProvidersSection } from '#/kosong/provider/provider';
 import type { RequestIdentityPolicy } from '#/kosong/requestIdentity/requestIdentityPolicy';
+import { codexTerminalToken } from '#/kosong/requestIdentity/requestIdentityProfile';
 import '#/kosong/provider/providers/kimi/kimi.contrib';
 import {
   type ModelRequestEvent,
@@ -535,7 +536,7 @@ function createService(
           agentSessionId: '00000000-0000-4000-8000-000000000003',
           logicalId: '00000000-0000-7000-8000-000000000004',
           turnIndex: 1,
-          windowId: '00000000-0000-4000-8000-000000000002:1',
+          windowId: '00000000-0000-4000-8000-000000000002:0',
           setTurnState: () => undefined,
         };
       },
@@ -1463,7 +1464,7 @@ describe('AgentLLMRequesterService request attribution headers', () => {
       };
       const mainKey = await request(main.service);
       expect(sent).toHaveLength(2);
-      expect(mainKey).toMatch(/^session_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
+      expect(mainKey).toMatch(/^session_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
       expect(sent[0]?.key).toBe(mainKey);
       const child = makeService('agent-0');
       const childKey = await request(child.service);
@@ -1554,8 +1555,8 @@ describe('AgentLLMRequesterService request attribution headers', () => {
       'thread-id': '00000000-0000-4000-8000-000000000002',
       'x-client-request-id': '00000000-0000-4000-8000-000000000002',
       originator: 'codex_cli_rs',
-      'User-Agent': `codex_cli_rs/0.159.2 (Linux ${osRelease()}; x86_64)`,
-      version: '0.159.2',
+      'User-Agent': `codex_cli_rs/0.177.3 (Linux ${osRelease()}; x86_64) ${codexTerminalToken()}`,
+      version: '0.177.3',
     });
     expect(captured[0]?.cacheKey).toBe('00000000-0000-4000-8000-000000000002');
     expect(captured[0]?.requestIdentity?.responsesClientMetadata).toMatchObject({

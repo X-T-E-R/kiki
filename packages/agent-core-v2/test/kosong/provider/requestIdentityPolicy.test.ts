@@ -13,6 +13,7 @@ import {
   type RequestIdentityPolicy,
 } from '#/kosong/requestIdentity/requestIdentityPolicy';
 import { projectRequestIdentity, resolveRequestIdentitySessionScope } from '#/kosong/requestIdentity/requestIdentityProjector';
+import type { RequestIdentitySnapshot } from '#/session/requestIdentity/requestIdentityRegistry';
 
 const SNAPSHOT = {
   installationId: '00000000-0000-4000-8000-000000000001',
@@ -24,7 +25,10 @@ const SNAPSHOT = {
   parentTurnId: '00000000-0000-7000-8000-000000000006',
   rootTurnId: '00000000-0000-7000-8000-000000000007',
   parentThreadId: '00000000-0000-4000-8000-000000000008',
-  windowId: '00000000-0000-4000-8000-000000000003:1',
+  windowId: '00000000-0000-4000-8000-000000000003:0',
+  windowNumber: 0,
+  contextWindowId: '00000000-0000-7000-8000-000000000009',
+  turnStartedAtUnixMs: 1_700_000_000_000,
   setTurnState: () => undefined,
 };
 
@@ -37,7 +41,12 @@ function project(
     pricingModel?: string;
     isBranch?: boolean;
     hostRequestHeaders?: Readonly<Record<string, string>>;
-    snapshot?: typeof SNAPSHOT;
+    snapshot?: RequestIdentitySnapshot;
+    requestKind?: 'turn' | 'prewarm' | 'compaction' | 'memory';
+    threadSource?: string;
+    turnTrigger?: string;
+    subagentKind?: string;
+    main?: boolean;
   } = {},
 ) {
   return projectRequestIdentity({
@@ -48,8 +57,11 @@ function project(
     isBranch: options.isBranch,
     rawSessionId: 'raw-session',
     rawAgentId: 'child',
-    parentAgentId: 'main',
-    subagentKind: 'agent',
+    parentAgentId: options.main === true ? undefined : 'main',
+    subagentKind: options.main === true ? undefined : (options.subagentKind ?? 'thread_spawn'),
+    requestKind: options.requestKind,
+    threadSource: options.threadSource,
+    turnTrigger: options.turnTrigger,
     isKimiProvider: options.isKimiProvider ?? false,
     snapshot: options.snapshot ?? SNAPSHOT,
     runtimeVersion: '1.0.0',
@@ -57,6 +69,10 @@ function project(
     arch: 'x64',
     hostRequestHeaders: options.hostRequestHeaders,
   });
+}
+
+function turnMetadataJson(projection: ReturnType<typeof projectRequestIdentity>): Record<string, unknown> {
+  return JSON.parse(projection.headers?.['x-codex-turn-metadata'] ?? '{}') as Record<string, unknown>;
 }
 
 describe('request identity policy', () => {
@@ -691,5 +707,106 @@ describe('request identity policy', () => {
     });
     expect(none.headers).not.toHaveProperty('X-Example');
     expect(none.params).toBeUndefined();
+  });
+});
+
+describe('codex 0.177.3 wire parity', () => {
+  const codex = { preset: 'codex_compatible' } as const;
+
+  it.each([
+    ['user', { main: true }],
+    ['subagent', {}],
+    ['tui_side_chat', { main: true, isBranch: true as const }],
+    ['memory_consolidation', { main: true, requestKind: 'memory' as const }],
+  ] as const)('derives thread_source %s and request_kind by request shape', (threadSource, options) => {
+    const projection = project(codex, { ...options });
+    const metadata = turnMetadataJson(projection);
+    expect(metadata['thread_source']).toBe(threadSource);
+    expect(metadata['request_kind']).toBe('requestKind' in options ? options.requestKind : 'turn');
+  });
+
+  it('omits thread-level identity keys for memory consolidation requests', () => {
+    const projection = project(codex, { main: true, requestKind: 'memory' });
+    const metadata = turnMetadataJson(projection);
+    expect(metadata['request_kind']).toBe('memory');
+    expect(metadata['thread_source']).toBe('memory_consolidation');
+    expect(metadata['turn_trigger']).toBe('memory_consolidation');
+    expect(metadata).not.toHaveProperty('installation_id');
+    expect(metadata).not.toHaveProperty('session_id');
+    expect(metadata).not.toHaveProperty('thread_id');
+    expect(metadata).not.toHaveProperty('window_id');
+    expect(projection.headers?.['x-openai-subagent']).toBe('memory_consolidation');
+  });
+
+  it('routes x-openai-subagent by subagent kind with thread_spawn collapsing to collab_spawn', () => {
+    expect(project(codex, { subagentKind: 'thread_spawn' }).headers?.['x-openai-subagent']).toBe('collab_spawn');
+    expect(turnMetadataJson(project(codex, { subagentKind: 'thread_spawn' }))['subagent_kind']).toBe('thread_spawn');
+    expect(project(codex, { subagentKind: 'compact' }).headers?.['x-openai-subagent']).toBe('compact');
+    expect(project(codex, { subagentKind: 'review' }).headers?.['x-openai-subagent']).toBe('review');
+    expect(project(codex, { subagentKind: 'memory_consolidation' }).headers?.['x-openai-subagent']).toBe('memory_consolidation');
+    expect(project(codex, { main: true }).headers).not.toHaveProperty('x-openai-subagent');
+    expect(turnMetadataJson(project(codex, { main: true }))).not.toHaveProperty('subagent_kind');
+  });
+
+  it('embeds parent thread identity and turn ancestry inside the turn metadata JSON', () => {
+    const metadata = turnMetadataJson(project(codex, {}));
+    expect(metadata['parent_thread_id']).toBe(SNAPSHOT.parentThreadId);
+    expect(metadata['parent_turn_id']).toBe(SNAPSHOT.parentTurnId);
+    expect(metadata['root_turn_id']).toBe(SNAPSHOT.rootTurnId);
+    expect(metadata['turn_id']).toBe(SNAPSHOT.logicalId);
+    expect(turnMetadataJson(project(codex, { main: true }))).not.toHaveProperty('parent_thread_id');
+  });
+
+  it('emits turn_started_at_unix_ms as a number alongside numeric window_number', () => {
+    const metadata = turnMetadataJson(project(codex, { main: true }));
+    expect(metadata['turn_started_at_unix_ms']).toBe(1_700_000_000_000);
+    expect(typeof metadata['turn_started_at_unix_ms']).toBe('number');
+    expect(metadata['window_number']).toBe(0);
+    expect(typeof metadata['window_number']).toBe('number');
+    expect(metadata['context_window_id']).toBe('00000000-0000-7000-8000-000000000009');
+    expect(metadata['window_id']).toBe('00000000-0000-4000-8000-000000000003:0');
+  });
+
+  it('sends the installation identity through its own header and metadata key', () => {
+    const projection = project(codex, { main: true });
+    expect(projection.headers?.['x-codex-installation-id']).toBe(SNAPSHOT.installationId);
+    expect(turnMetadataJson(projection)['installation_id']).toBe(SNAPSHOT.installationId);
+  });
+
+  it('prefers an explicit turn trigger over the snapshot value and the user fallback', () => {
+    expect(turnMetadataJson(project(codex, { main: true, turnTrigger: 'goal' }))['turn_trigger']).toBe('goal');
+    expect(
+      turnMetadataJson(project(codex, { main: true, snapshot: { ...SNAPSHOT, turnTrigger: 'cron' } }))['turn_trigger'],
+    ).toBe('cron');
+    expect(turnMetadataJson(project(codex, { main: true }))['turn_trigger']).toBe('user');
+  });
+
+  it('escapes non-ASCII turn metadata values as ASCII-only JSON', () => {
+    const projection = project(codex, { main: true, turnTrigger: '用户触发héllo' });
+    const raw = projection.headers?.['x-codex-turn-metadata'] ?? '';
+    expect(raw).toMatch(/^[\u0020-\u007E]*$/u);
+    expect(raw).toContain('\\u');
+    expect(JSON.parse(raw)['turn_trigger']).toBe('用户触发héllo');
+  });
+
+  it('keeps oversized turn metadata within the 8096-byte budget', () => {
+    const projection = project(codex, { main: true, turnTrigger: 'x'.repeat(12_000) });
+    const raw = projection.headers?.['x-codex-turn-metadata'] ?? '';
+    expect(raw.length).toBeLessThanOrEqual(8096);
+    expect(raw).toMatch(/^[\u0020-\u007E]*$/u);
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    expect(parsed['request_kind']).toBe('turn');
+    expect(parsed['turn_id']).toBe(SNAPSHOT.logicalId);
+    if (typeof parsed['turn_trigger'] === 'string') {
+      expect((parsed['turn_trigger'] as string).length).toBeLessThanOrEqual(128);
+    }
+  });
+
+  it('truncates multi-byte astral characters without splitting surrogate pairs', () => {
+    const projection = project(codex, { main: true, turnTrigger: `${'😀'.repeat(200)}tail` });
+    const raw = projection.headers?.['x-codex-turn-metadata'] ?? '';
+    expect(raw).not.toContain('\\udc00');
+    expect(raw).toMatch(/^[\u0020-\u007E]*$/u);
+    expect(() => JSON.parse(raw)).not.toThrow();
   });
 });

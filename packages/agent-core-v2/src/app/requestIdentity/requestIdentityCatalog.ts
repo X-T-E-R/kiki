@@ -653,7 +653,11 @@ const PREVIEW_SNAPSHOT = {
   agentSessionId: '00000000-0000-4000-8000-000000000004',
   logicalId: '00000000-0000-7000-8000-000000000005',
   turnIndex: 1,
-  windowId: '00000000-0000-4000-8000-000000000003:1',
+  windowId: '00000000-0000-4000-8000-000000000003:0',
+  windowNumber: 0,
+  contextWindowId: '00000000-0000-7000-8000-000000000006',
+  turnStartedAtUnixMs: 1_700_000_000_000,
+  turnTrigger: 'user',
   setTurnState: () => undefined,
 };
 

@@ -91,6 +91,7 @@ const gateways: Gateway[] = [];
 async function createGateway(
   onMessage: MessageHandler,
   capabilityHeader: string | null | (() => string) = capabilities,
+  upgradeHeaders?: Readonly<Record<string, string>>,
 ): Promise<Gateway> {
   const httpRequests: RawObject[] = [];
   const httpHeaders: Record<string, string | string[] | undefined>[] = [];
@@ -115,6 +116,9 @@ async function createGateway(
   server.on('headers', (headers) => {
     if (capabilityHeader !== null) {
       headers.push(`X-Responses-WebSocket-Capabilities: ${typeof capabilityHeader === 'function' ? capabilityHeader() : capabilityHeader}`);
+    }
+    if (upgradeHeaders !== undefined) {
+      for (const [name, value] of Object.entries(upgradeHeaders)) headers.push(`${name}: ${value}`);
     }
   });
 
@@ -2197,7 +2201,7 @@ describe('Responses WebSocket v2 retirement', () => {
 
       const secondFrameBytes = Buffer.byteLength(gateway.frames[1]!.wire, 'utf8');
       expect(firstFrameBytes).toBe(213_985);
-      expect(secondFrameBytes).toBe(33_078);
+      expect(secondFrameBytes).toBe(33_082);
       expect(gateway.frames[1]!.wire).not.toContain(historicalImageUrl);
       expect(gateway.frames[1]!.wire).toContain(newToolImageUrl);
       expect(transport.diagnostics()).toMatchObject({
@@ -2211,7 +2215,7 @@ describe('Responses WebSocket v2 retirement', () => {
     } finally { transport.dispose(); }
   });
 
-  it('reuses the socket and previous_response_id delta across turns when codex_turn_metadata_per_frame is true, including omitted stable fields or omitted frame metadata', async () => {
+  it('reuses the socket and previous_response_id delta across turns when codex_turn_metadata_per_frame is true, reopening strictly when stable fields are omitted', async () => {
     const historicalImageUrl = `data:image/png;base64,${Buffer.alloc(120_000, 0x43).toString('base64')}`;
     const outputs: RawObject[][] = [
       [
@@ -2309,8 +2313,8 @@ describe('Responses WebSocket v2 retirement', () => {
       ]);
       const turn1FrameBytes = Buffer.byteLength(gateway.frames[0]!.wire, 'utf8');
       const turn2FrameBytes = Buffer.byteLength(gateway.frames[1]!.wire, 'utf8');
-      expect(turn1FrameBytes).toBe(160_815);
-      expect(turn2FrameBytes).toBe(841);
+      expect(turn1FrameBytes).toBe(160_947);
+      expect(turn2FrameBytes).toBe(973);
       expect(gateway.frames[1]!.wire).not.toContain(historicalImageUrl);
 
       const frame2Metadata = gateway.frames[1]?.body['client_metadata'] as RawObject;
@@ -2342,8 +2346,9 @@ describe('Responses WebSocket v2 retirement', () => {
         },
       });
       expect(third.message.content).toEqual([{ type: 'text', text: 'turn 3 answer' }]);
-      expect(gateway.connections).toHaveLength(1);
-      expect(gateway.frames[2]?.body['previous_response_id']).toBe('resp_turn_1');
+      expect(gateway.connections).toHaveLength(2);
+      expect(gateway.frames[2]?.body['previous_response_id']).toBeUndefined();
+      expect(gateway.frames[2]?.body['input']).toHaveLength(6);
 
       const turn4Headers = { ...turn2Identity.headers };
       delete turn4Headers['x-codex-turn-metadata'];
@@ -2357,7 +2362,7 @@ describe('Responses WebSocket v2 retirement', () => {
         requestIdentity: { responsesClientMetadata: turn4Metadata },
       });
       expect(fourth.message.content).toEqual([{ type: 'text', text: 'turn 4 answer' }]);
-      expect(gateway.connections).toHaveLength(1);
+      expect(gateway.connections).toHaveLength(2);
       expect(gateway.frames[3]?.body['previous_response_id']).toBe('resp_turn_2');
     } finally { transport.dispose(); }
   });
@@ -2369,26 +2374,22 @@ describe('Responses WebSocket v2 retirement', () => {
     const transport = new ResponsesWebSocketTransport();
     try {
       const provider = productionProvider(gateway.baseUrl);
-      const turn1Meta = JSON.stringify({
+      const metaFor = (turnId: string): string => JSON.stringify({
         session_id: 's1',
         thread_id: 't1',
         installation_id: 'i1',
         window_id: 'w1',
-        turn_id: 'turn_1',
+        turn_id: turnId,
       });
-      const turn2Meta = JSON.stringify({
-        session_id: 's1',
-        thread_id: 't1',
-        installation_id: 'i1',
-        window_id: 'w1',
-        turn_id: 'turn_2',
-      });
+      const turn1Meta = metaFor('turn_1');
+      const turn2Meta = metaFor('turn_2');
       const history: Message[] = [user('turn 1')];
       const first = await generate(provider, 'instructions', [], history, undefined, {
         responsesTransport: transport,
         headers: { 'x-codex-turn-metadata': turn1Meta },
         requestIdentity: { responsesClientMetadata: { 'x-codex-turn-metadata': turn1Meta, turn_id: 'turn_1' } },
       });
+      expect(gateway.connections).toHaveLength(1);
 
       history.push(first.message, user('turn 1 step 2 without frame key but same header'));
       const sameHeader = await generate(provider, 'instructions', [], history, undefined, {
@@ -2968,6 +2969,114 @@ describe('Responses WebSocket inline-media HTTP fallback routing', () => {
         webSocketMaxFrameBytes: 1024 * 1024,
         webSocketFallbackReason: 'responses_websocket_frame_too_large',
       });
+    } finally { transport.dispose(); }
+  });
+
+  it('captures x-codex-turn-state from the upgrade response, keeps it out of handshake headers, and preserves the incremental delta', async () => {
+    const gateway = await createGateway((_body, socket) => {
+      sendCompleted(socket, `resp_state_${gateway.frames.length}`, `state answer ${gateway.frames.length}`);
+    }, v2Capabilities({ codex_turn_metadata_per_frame: true }), { 'x-codex-turn-state': 'captured-state-1' });
+    const transport = new ResponsesWebSocketTransport();
+    try {
+      const provider = new OpenAIResponsesChatProvider({
+        model: 'gpt-5-codex',
+        apiKey: 'YOUR_API_KEY',
+        baseUrl: gateway.baseUrl,
+        responsesWebSocket: { targets: [gateway.baseUrl] },
+      });
+      const policy = resolveAuthoredRequestIdentity({ preset: 'codex_compatible' });
+      const identityFor = (logicalId: string, turnState?: string) => projectRequestIdentity({
+        policy,
+        protocol: 'openai_responses',
+        model: 'gpt-5-codex',
+        rawSessionId: 'sess-fixed-1',
+        rawAgentId: 'agent-main',
+        isKimiProvider: false,
+        snapshot: {
+          installationId: 'inst-fixed-1',
+          sharedSessionId: 'sess-shared-fixed-1',
+          threadId: 'thread-fixed-1',
+          windowId: 'thread-fixed-1:0',
+          logicalId,
+          setTurnState: () => {},
+          ...(turnState === undefined ? {} : { turnState }),
+        },
+        runtimeVersion: '0.4.2',
+        platform: 'win32',
+        arch: 'x64',
+      });
+      const history: Message[] = [user('turn 1')];
+      const turn1 = identityFor('turn-uuid-1');
+      await generate(provider, 'codex instructions', [], history, undefined, {
+        responsesTransport: transport,
+        headers: turn1.headers,
+        cacheKey: turn1.cacheKey,
+        requestIdentity: turn1.wire,
+      });
+      expect(gateway.connections).toHaveLength(1);
+      expect(gateway.connections[0]?.headers['x-codex-turn-state']).toBeUndefined();
+      expect(gateway.connections[0]?.headers['openai-beta']).toBe('responses_websockets=2026-02-06');
+      expect(gateway.frames[0]?.body['client_metadata']).not.toHaveProperty('x-codex-turn-state');
+
+      history.push({ role: 'assistant', content: [{ type: 'text', text: 'state answer 1' }], toolCalls: [] }, user('turn 2'));
+      const turn2 = identityFor('turn-uuid-2', 'captured-state-1');
+      await generate(provider, 'codex instructions', [], history, undefined, {
+        responsesTransport: transport,
+        headers: turn2.headers,
+        cacheKey: turn2.cacheKey,
+        requestIdentity: turn2.wire,
+      });
+      expect(gateway.connections).toHaveLength(1);
+      expect(gateway.frames).toHaveLength(2);
+      expect(gateway.frames[1]?.body['previous_response_id']).toBe('resp_state_1');
+      const frame2Metadata = gateway.frames[1]?.body['client_metadata'] as RawObject;
+      expect(frame2Metadata['x-codex-turn-state']).toBe('captured-state-1');
+      expect(transport.diagnostics().webSocketFullInputReason).not.toBe('connection_changed');
+    } finally { transport.dispose(); }
+  });
+
+  it('tolerates upgrade responses without x-codex-turn-state and omits the frame key entirely', async () => {
+    const gateway = await createGateway((_body, socket) => {
+      sendCompleted(socket, `resp_plain_${gateway.frames.length}`, 'plain answer');
+    }, v2Capabilities({ codex_turn_metadata_per_frame: true }));
+    const transport = new ResponsesWebSocketTransport();
+    try {
+      const provider = new OpenAIResponsesChatProvider({
+        model: 'gpt-5-codex',
+        apiKey: 'YOUR_API_KEY',
+        baseUrl: gateway.baseUrl,
+        responsesWebSocket: { targets: [gateway.baseUrl] },
+      });
+      const policy = resolveAuthoredRequestIdentity({ preset: 'codex_compatible' });
+      const identity = projectRequestIdentity({
+        policy,
+        protocol: 'openai_responses',
+        model: 'gpt-5-codex',
+        rawSessionId: 'sess-fixed-1',
+        rawAgentId: 'agent-main',
+        isKimiProvider: false,
+        snapshot: {
+          installationId: 'inst-fixed-1',
+          sharedSessionId: 'sess-shared-fixed-1',
+          threadId: 'thread-fixed-1',
+          windowId: 'thread-fixed-1:0',
+          logicalId: 'turn-uuid-1',
+          setTurnState: () => {},
+        },
+        runtimeVersion: '0.4.2',
+        platform: 'win32',
+        arch: 'x64',
+      });
+      const history: Message[] = [user('turn 1')];
+      await generate(provider, 'codex instructions', [], history, undefined, {
+        responsesTransport: transport,
+        headers: identity.headers,
+        cacheKey: identity.cacheKey,
+        requestIdentity: identity.wire,
+      });
+      expect(gateway.frames).toHaveLength(1);
+      expect(gateway.frames[0]?.body['client_metadata']).not.toHaveProperty('x-codex-turn-state');
+      expect(gateway.connections[0]?.headers['openai-beta']).toBe('responses_websockets=2026-02-06');
     } finally { transport.dispose(); }
   });
 });

@@ -85,7 +85,7 @@ describe('request identity registry', () => {
     const sessionId = 'session-a';
     const registry = createRegistry(store, { sessionId, installationId });
     const conversation = await registry.snapshot({ agentId: 'main', turnKey: 'turn:0', compactionWindow: 0, logicalIdKind: 'uuidv7' });
-    const input = { installationId, sessionId, agentId: 'main', turnKey: 'output_layer:one', logicalIdKind: 'uuidv7' as const, turnIndex: false };
+    const input = { installationId, sessionId, agentId: 'main', turnKey: 'output_layer:one', logicalIdKind: 'uuidv7' as const, turnIndex: false, sessionCreatedAt: 1_700_000_000_000 };
     const operation = operationRequestIdentity(input);
     expect(operation).toMatchObject({ sharedSessionId: conversation.sharedSessionId, threadId: conversation.threadId, agentSessionId: conversation.agentSessionId, windowId: conversation.windowId });
     expect(operation.logicalId).toMatch(/^[a-f0-9-]{14}7[a-f0-9-]{21}$/);
@@ -253,6 +253,10 @@ describe('request identity registry', () => {
       rootTurnId: undefined,
       parentThreadId: undefined,
       windowId: undefined,
+      windowNumber: undefined,
+      contextWindowId: undefined,
+      turnStartedAtUnixMs: undefined,
+      turnTrigger: undefined,
       turnState: undefined,
       setTurnState: expect.any(Function),
     });
@@ -408,7 +412,10 @@ describe('request identity registry', () => {
     expect(continued.turnState).toBe('sticky-state');
     expect(next.logicalId).not.toBe(root.logicalId);
     expect(next.turnIndex).toBe(2);
-    expect(next.windowId).toBe(`${root.threadId}:2`);
+    expect(next.windowId).toBe(`${root.threadId}:1`);
+    expect(root.windowId).toBe(`${root.threadId}:0`);
+    expect(root.windowNumber).toBe(0);
+    expect(next.windowNumber).toBe(1);
     expect(child.sharedSessionId).toBe(root.sharedSessionId);
     expect(child.threadId).not.toBe(root.threadId);
     expect(child.parentThreadId).toBe(root.threadId);

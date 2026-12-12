@@ -755,6 +755,7 @@ const OPENAI_RESPONSES_DEVELOPER_ROLE_MODELS = new Set([
 export function usesOpenAIResponsesDeveloperRole(modelName: string): boolean {
   const normalized = modelName.toLowerCase();
   if (OPENAI_RESPONSES_DEVELOPER_ROLE_MODELS.has(normalized)) return true;
+  if (/^(gpt-5|gpt-6)(?:[.-]|$)/u.test(normalized)) return true;
   for (const cataloguedModel of OPENAI_RESPONSES_DEVELOPER_ROLE_MODELS) {
     if (normalized.startsWith(cataloguedModel + '-')) return true;
   }
@@ -1737,6 +1738,14 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
         createParams['parallel_tool_calls'] ??= true;
         if (tools.length === 0) delete createParams['tools'];
         delete createParams['max_output_tokens'];
+      } else if (
+        options?.requestIdentity?.responsesClientMetadata !== undefined &&
+        options.requestIdentity.suppressIdentity !== true
+      ) {
+        createParams['include'] ??= ['reasoning.encrypted_content'];
+        createParams['tool_choice'] ??= 'auto';
+        createParams['parallel_tool_calls'] ??= true;
+        if (tools.length === 0) delete createParams['tools'];
       }
       if (options?.requestIdentity?.suppressIdentity === true) {
         delete createParams['prompt_cache_key'];
@@ -1760,6 +1769,21 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
         matchesProviderTarget(`${client.baseURL.replace(/\/$/, '')}/responses`, webSocketConfig.targets)) {
         const auth = mergeProviderRequestAuth(options?.auth, options?.headers);
         const headers = finalizeProviderRequestHeaders(mergeRequestHeaders(this._defaultHeaders, undefined, auth?.headers), auth);
+        const codexCompatible = options?.requestIdentity?.responsesClientMetadata !== undefined &&
+          options.requestIdentity.suppressIdentity !== true;
+        if (codexCompatible) {
+          const turnState = headers.get('x-codex-turn-state');
+          if (turnState !== null) {
+            headers.delete('x-codex-turn-state');
+            createParams['client_metadata'] = {
+              ...asRawObject(createParams['client_metadata']),
+              'x-codex-turn-state': turnState,
+            };
+          }
+          if (!headers.has('openai-beta')) {
+            headers.set('openai-beta', 'responses_websockets=2026-02-06');
+          }
+        }
         let fullInput: readonly unknown[] | undefined;
         transportDiagnostics = () => transport.diagnostics?.() ?? {
           transport: 'ws', webSocketCapabilities: null, webSocketCapabilityVersion: null, webSocketConnectionAgeMs: null,
@@ -1777,6 +1801,7 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
             baselinePolicyKey: options?.responsesBaselinePolicyKey,
             canonicalOutput: (output) => projectRepresentableResponseOutput(output, this._model, this._toolMessageConversion, this._audioIn),
             onFullInput: (input) => { fullInput = input; },
+            onResponseHeaders: options?.requestIdentity?.onResponseHeaders,
           });
           return guardRequestDelivery(new OpenAIResponsesStreamedMessage(response, true, this._convertErrorHook,
             options?.responsesAuxiliaryNonCommitting === true
