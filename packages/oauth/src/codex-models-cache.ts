@@ -6,7 +6,7 @@ import type { DiscoveredModel } from './refreshProviderModels';
 /** Largest `models_cache.json` this reader accepts. */
 export const CODEX_MODELS_CACHE_MAX_BYTES = 4 * 1024 * 1024;
 
-const KNOWN_EFFORTS: ReadonlySet<string> = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+const KNOWN_EFFORTS: ReadonlySet<string> = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
 
 /** Models Codex lists in its own picker, read from a local Codex home. */
 export interface CodexModelsCache {

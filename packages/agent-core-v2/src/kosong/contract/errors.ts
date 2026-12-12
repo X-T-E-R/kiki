@@ -376,7 +376,12 @@ export function isProviderInvalidMediaError(error: unknown): boolean {
 
 export interface SentMediaAttachment {
   readonly urls: readonly string[];
-  readonly fromCurrentTurn?: boolean;
+  readonly kind?: 'image' | 'video' | 'audio';
+}
+
+export interface PoisonedMediaAttribution {
+  readonly persistent: readonly string[];
+  readonly isolate: readonly string[];
 }
 
 const STRUCTURED_MEDIA_URL_FIELDS = new Set([
@@ -428,19 +433,65 @@ function collectStructuredErrorUrls(error: unknown): ReadonlySet<string> {
   return urls;
 }
 
+const MEDIA_MODALITY_PATTERNS: readonly (readonly [RegExp, 'image' | 'video' | 'audio'])[] = [
+  [/(?:^|[^a-z0-9])audio(?:[^a-z0-9]|$)/i, 'audio'],
+  [/(?:^|[^a-z0-9])video(?:[^a-z0-9]|$)/i, 'video'],
+  [/(?:^|[^a-z0-9])image(?:[^a-z0-9]|$)/i, 'image'],
+];
+
+const MEDIA_CORRUPTION_EVIDENCE_PATTERNS = [
+  /(?:image|video|audio|media)(?:\s+data)?\s+is\s+(?:empty|corrupted|malformed|invalid)/i,
+  /could not decode (?:the |input )?(?:image|video|audio|media)/i,
+  /failed to decode (?:the )?(?:image|video|audio|media)/i,
+  /empty|corrupt|malform/i,
+  /expired|no longer available|cannot be retrieved/i,
+] as const;
+
+function hasMediaCorruptionEvidence(error: unknown): boolean {
+  const visited = new Set<object>();
+  let current: unknown = error;
+  while (typeof current === 'object' && current !== null && !visited.has(current)) {
+    visited.add(current);
+    const combined = serializedProviderErrorText(current);
+    if (MEDIA_CORRUPTION_EVIDENCE_PATTERNS.some((pattern) => pattern.test(combined))) return true;
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return false;
+}
+
+function extractErrorMediaModality(error: unknown): 'image' | 'video' | 'audio' | undefined {
+  const matched = new Set<'image' | 'video' | 'audio'>();
+  const visited = new Set<object>();
+  let current: unknown = error;
+  while (typeof current === 'object' && current !== null && !visited.has(current)) {
+    visited.add(current);
+    const details = providerErrorMetadata(current);
+    const code = typeof details['upstreamErrorCode'] === 'string' ? details['upstreamErrorCode'] as string : '';
+    const combined = `${serializedProviderErrorText(current)} ${code}`;
+    for (const [pattern, modality] of MEDIA_MODALITY_PATTERNS) {
+      if (pattern.test(combined)) matched.add(modality);
+    }
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return matched.size === 1 ? [...matched][0] : undefined;
+}
+
 /**
  * Attributes a provider invalid-media rejection to the attachment URLs that should
- * be poisoned before retrying. When the provider names specific URLs in structured
- * error details, only those attachments are poisoned. When multiple attachments
- * were sent without structured URL attribution, attachments from earlier turns are
- * poisoned first to preserve freshly validated current-turn uploads; if none are
- * from earlier turns, all remaining attachments in the request are returned.
+ * be retried without. `persistent` names attachments safe to poison durably: exact
+ * structured URL matches the provider pinned, or a lone attachment backed by
+ * explicit corruption or expiry evidence. `isolate` names attachments that only
+ * share the error modality — including format or protocol incompatibilities on a
+ * lone attachment — and must be skipped for this request's retries without being
+ * poisoned for later turns. When neither tier can attribute the rejection, both
+ * lists are empty and the original error must surface unchanged.
  */
 export function identifyPoisonedMediaUrls(
   error: unknown,
   attachments: readonly SentMediaAttachment[],
-): readonly string[] {
-  if (attachments.length === 0 || !isProviderInvalidMediaError(error)) return [];
+): PoisonedMediaAttribution {
+  const empty: PoisonedMediaAttribution = { persistent: [], isolate: [] };
+  if (attachments.length === 0 || !isProviderInvalidMediaError(error)) return empty;
   const collectUnique = (group: readonly SentMediaAttachment[]): string[] => {
     const result = new Set<string>();
     for (const attachment of group) {
@@ -450,17 +501,32 @@ export function identifyPoisonedMediaUrls(
     }
     return [...result];
   };
-  if (attachments.length === 1) return collectUnique(attachments);
   const structuredUrls = collectStructuredErrorUrls(error);
+  const modality = extractErrorMediaModality(error);
+  if (attachments.length === 1) {
+    const only = attachments[0]!;
+    if (structuredUrls.size > 0) {
+      if (only.urls.some((url) => url.length > 0 && structuredUrls.has(url))) {
+        return { persistent: collectUnique(attachments), isolate: [] };
+      }
+      return empty;
+    }
+    if (modality !== undefined && only.kind !== undefined && only.kind !== modality) return empty;
+    if (hasMediaCorruptionEvidence(error)) return { persistent: collectUnique(attachments), isolate: [] };
+    if (modality !== undefined) return { persistent: [], isolate: collectUnique(attachments) };
+    return empty;
+  }
   if (structuredUrls.size > 0) {
     const matched = attachments.filter((attachment) =>
       attachment.urls.some((url) => url.length > 0 && structuredUrls.has(url)),
     );
-    if (matched.length > 0) return collectUnique(matched);
+    if (matched.length > 0) return { persistent: collectUnique(matched), isolate: [] };
   }
-  const earlierTurn = attachments.filter((attachment) => attachment.fromCurrentTurn === false);
-  if (earlierTurn.length > 0) return collectUnique(earlierTurn);
-  return collectUnique(attachments);
+  if (modality !== undefined) {
+    const candidates = attachments.filter((attachment) => attachment.kind === modality);
+    if (candidates.length > 0) return { persistent: [], isolate: collectUnique(candidates) };
+  }
+  return empty;
 }
 
 function explicitDeliveryMark(error: object): 'unknown' | 'executed' | undefined {

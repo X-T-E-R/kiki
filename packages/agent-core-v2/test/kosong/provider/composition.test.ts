@@ -37,7 +37,7 @@ import {
   readProviderEventErrorCode,
   requestDeliveryProvenance,
 } from '#/kosong/contract/errors';
-import type { Message } from '#/kosong/contract/message';
+import { TRUNCATED_AUDIO_OMITTED_TEXT, type Message } from '#/kosong/contract/message';
 import type {
   ChatProvider,
   GenerateOptions,
@@ -3034,6 +3034,28 @@ describe('OpenAI reasoning_effort path (issue #1616)', () => {
     expect(body['reasoning']).toEqual({ effort: 'none', summary: 'auto' });
   });
 
+  it('maps the local persistent tier to the Responses wire effort disabled', async () => {
+    const provider = new OpenAIResponsesChatProvider({
+      model: 'gpt-5.5',
+      apiKey: 'sk-probe',
+    });
+
+    const body = await captureResponsesBody(provider, { thinking: { effort: 'persistent' } });
+
+    expect(body['reasoning']).toEqual({ effort: 'disabled', summary: 'auto' });
+  });
+
+  it.each(['xhigh', 'ultra', 'none'] as const)('passes the %s effort through verbatim on the Responses wire', async effort => {
+    const provider = new OpenAIResponsesChatProvider({
+      model: 'gpt-5.5',
+      apiKey: 'sk-probe',
+    });
+
+    const body = await captureResponsesBody(provider, { thinking: { effort } });
+
+    expect(body['reasoning']).toEqual({ effort, summary: 'auto' });
+  });
+
   it('disables the auto-enable entirely once a withThinking hook exists (load-bearing)', async () => {
     const provider = new OpenAILegacyChatProvider({
       model: 'gpt-4.1',
@@ -5784,5 +5806,86 @@ describe('Responses native input_audio wire encoding', () => {
     const serialized = JSON.stringify(body);
     expect(serialized).not.toContain('input_video');
     expect(serialized).toContain('(video omitted: not supported by this provider)');
+  });
+
+  it('substitutes truncated audio with the omission placeholder in user and tool messages even when audioIn is enabled', async () => {
+    const provider = new OpenAIResponsesChatProvider({ model: 'gpt-5-codex', apiKey: 'sk-probe', audioIn: true });
+    const validMpegUrl = `data:audio/mpeg;base64,${VALID_B64}`;
+    const history: Message[] = [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'transcribe this' },
+          { type: 'audio_url', audioUrl: { url: validMpegUrl, truncated: true } },
+        ],
+        toolCalls: [],
+      },
+      {
+        role: 'assistant',
+        content: [],
+        toolCalls: [{ type: 'function', id: 'call_audio', name: 'ReadMediaFile', arguments: '{"path":"clip.mp3"}' }],
+      },
+      {
+        role: 'tool',
+        toolCallId: 'call_audio',
+        content: [
+          { type: 'text', text: 'clip transcript: ' },
+          { type: 'audio_url', audioUrl: { url: validMpegUrl, truncated: true } },
+        ],
+        toolCalls: [],
+      },
+    ];
+    const body = await captureResponsesBody(provider, undefined, history);
+    const input = body['input'] as Array<Record<string, unknown>>;
+    const userContent = input.find((item) => item['type'] === 'message' && item['role'] === 'user')!['content'] as Array<Record<string, unknown>>;
+    expect(userContent).toEqual([
+      { type: 'input_text', text: 'transcribe this' },
+      { type: 'input_text', text: TRUNCATED_AUDIO_OMITTED_TEXT },
+    ]);
+    const toolOutput = input.find((item) => item['type'] === 'function_call_output')!['output'] as Array<Record<string, unknown>>;
+    expect(toolOutput).toEqual([
+      { type: 'input_text', text: 'clip transcript: ' },
+      { type: 'input_text', text: TRUNCATED_AUDIO_OMITTED_TEXT },
+    ]);
+    expect(JSON.stringify(body)).not.toContain('input_audio');
+  });
+
+  it('substitutes truncated audio with the omission placeholder in extract_text pending media even when audioIn is disabled', async () => {
+    const provider = new OpenAIResponsesChatProvider({
+      model: 'gpt-5-codex',
+      apiKey: 'sk-probe',
+      audioIn: false,
+      toolMessageConversion: 'extract_text',
+    });
+    const validMpegUrl = `data:audio/mpeg;base64,${VALID_B64}`;
+    const history: Message[] = [
+      { role: 'user', content: [{ type: 'text', text: 'inspect the clip' }], toolCalls: [] },
+      {
+        role: 'assistant',
+        content: [],
+        toolCalls: [{ type: 'function', id: 'call_audio', name: 'ReadMediaFile', arguments: '{"path":"clip.mp3"}' }],
+      },
+      {
+        role: 'tool',
+        toolCallId: 'call_audio',
+        content: [
+          { type: 'text', text: 'clip transcript: done' },
+          { type: 'audio_url', audioUrl: { url: validMpegUrl, truncated: true } },
+        ],
+        toolCalls: [],
+      },
+    ];
+    const body = await captureResponsesBody(provider, undefined, history);
+    const input = body['input'] as Array<Record<string, unknown>>;
+    const toolOutput = input.find((item) => item['type'] === 'function_call_output')!['output'];
+    expect(toolOutput).toBe('clip transcript: done');
+    const syntheticUser = input.find((item) => item['type'] === 'message' && item['role'] === 'user' &&
+      Array.isArray(item['content']) && (item['content'] as Array<Record<string, unknown>>).length > 1);
+    expect(syntheticUser).toBeDefined();
+    expect(syntheticUser!['content']).toEqual([
+      { type: 'input_text', text: 'Attached media from tool result:' },
+      { type: 'input_text', text: TRUNCATED_AUDIO_OMITTED_TEXT },
+    ]);
+    expect(JSON.stringify(body)).not.toContain('input_audio');
   });
 });

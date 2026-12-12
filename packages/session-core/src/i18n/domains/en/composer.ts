@@ -107,6 +107,8 @@ export const composerEn = {
   'composer.effort.max': 'Max',
   'composer.effort.medium': 'Medium',
   'composer.effort.off': 'Off',
+  'composer.effort.persistent': 'Persistent',
+  'composer.effort.ultra': 'Ultra',
   'composer.effort.xhigh': 'Very high',
   'composer.effortHeading': 'Depth',
   'composer.effortTitle': 'Thinking effort',

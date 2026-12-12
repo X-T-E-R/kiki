@@ -12,7 +12,7 @@ import { LifecycleScope } from '#/app/scopes';
 import { ITelemetryService } from '#/app/telemetry/telemetry';
 import { ICpuWorkerService } from '#/app/cpuWorker/cpuWorkerService';
 import { IFlagService } from '#/app/flag/flag';
-import type { ContentPart, Message } from '#/kosong/contract/message';
+import { TRUNCATED_AUDIO_OMITTED_TEXT, type ContentPart, type Message } from '#/kosong/contract/message';
 import { decodeValidatedBase64DataUrl } from '#/kosong/contract/dataUrl';
 import {
   normalizeAudioMimeType,
@@ -106,8 +106,6 @@ const RESPONSES_AUDIO_TOO_LARGE_TEXT =
   '[audio omitted: the audio exceeds the provider size limit]';
 const RESPONSES_AUDIO_TOO_LONG_TEXT =
   '[audio omitted: the audio exceeds the provider duration limit]';
-const RESPONSES_AUDIO_TRUNCATED_TEXT =
-  '[audio omitted: the compressed audio duration is unverifiable]';
 const POISONED_MEDIA_TEXT =
   '[media omitted: rejected by model provider as empty, corrupted, or unsupported]';
 const SUPPORTED_AUDIO_MIMES = new Set(Object.values(AUDIO_MIME_BY_SUFFIX));
@@ -257,9 +255,11 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     }
   }
 
-  private isPoisoned(url: string): boolean {
+  private isPoisoned(url: string, isolateUrls?: ReadonlySet<string>): boolean {
+    const key = poisonKey(url);
+    if (isolateUrls?.has(key) === true) return true;
     if (this.poisonedMedia.size === 0) return false;
-    return this.poisonedMedia.has(poisonKey(url));
+    return this.poisonedMedia.has(key);
   }
 
   async resolve(
@@ -267,9 +267,13 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     requester: ModelRequester,
     signal?: AbortSignal,
     headers?: Readonly<Record<string, string>>,
+    isolateUrls?: ReadonlySet<string>,
   ): Promise<readonly Message[]> {
     if (!messages.some(hasResolvableMediaPart)) return messages;
 
+    const isolatedKeys = isolateUrls !== undefined && isolateUrls.size > 0
+      ? new Set([...isolateUrls].map((url) => poisonKey(url)))
+      : undefined;
     let changed = false;
     const out: Message[] = [];
     for (const message of messages) {
@@ -279,8 +283,13 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
       }
       const content: ContentPart[] = [];
       for (const part of message.content) {
+        if (part.type === 'audio_url' && part.audioUrl.truncated === true) {
+          content.push({ type: 'text', text: TRUNCATED_AUDIO_OMITTED_TEXT });
+          changed = true;
+          continue;
+        }
         const rawUrl = mediaPartUrl(part);
-        if (rawUrl !== undefined && this.isPoisoned(rawUrl)) {
+        if (rawUrl !== undefined && this.isPoisoned(rawUrl, isolatedKeys)) {
           content.push({ type: 'text', text: POISONED_MEDIA_TEXT });
           changed = true;
           continue;
@@ -301,7 +310,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
                       ? await this.resolveInlineAudioPart(part, requester, signal)
                       : part;
         const resolvedUrl = mediaPartUrl(resolved);
-        if (resolvedUrl !== undefined && this.isPoisoned(resolvedUrl)) {
+        if (resolvedUrl !== undefined && this.isPoisoned(resolvedUrl, isolatedKeys)) {
           resolved = { type: 'text', text: POISONED_MEDIA_TEXT };
         }
         content.push(resolved);
@@ -369,8 +378,9 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
           audioUrl: {
             url: `data:${finalMime};base64,${Buffer.from(finalData).toString('base64')}`,
             name: file.name,
+            mimeType: finalMime,
             size: finalData.length,
-            durationSeconds: finalDuration,
+            ...(finalDuration !== undefined ? { durationSeconds: finalDuration } : {}),
             ...(prepared.truncated === true ? { truncated: true } : {}),
           },
         };
@@ -1029,7 +1039,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     const sep = raw.indexOf(0x0a);
     if (sep <= 0 || sep >= raw.length - 1) return undefined;
     const mimeType = textDecoder.decode(raw.subarray(0, sep));
-    if (mimeType === 'v3') {
+    if (mimeType === 'v4') {
       const secondSep = raw.indexOf(0x0a, sep + 1);
       if (secondSep <= sep + 1 || secondSep >= raw.length - 1) return undefined;
       const thirdSep = raw.indexOf(0x0a, secondSep + 1);
@@ -1060,7 +1070,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     const durationText = durationSeconds !== undefined && Number.isFinite(durationSeconds) && durationSeconds > 0
       ? String(durationSeconds)
       : '';
-    const header = textEncoder.encode(`v3\n${mimeType}\n${durationText}\n${truncated === true ? '1' : '0'}\n`);
+    const header = textEncoder.encode(`v4\n${mimeType}\n${durationText}\n${truncated === true ? '1' : '0'}\n`);
     const payload = new Uint8Array(header.length + data.length);
     payload.set(header, 0);
     payload.set(data, header.length);
@@ -1414,7 +1424,7 @@ function responsesAudioRejectionText(rejection: ResponsesAudioRejection): string
     case 'too_long':
       return RESPONSES_AUDIO_TOO_LONG_TEXT;
     case 'truncated_unverifiable':
-      return RESPONSES_AUDIO_TRUNCATED_TEXT;
+      return TRUNCATED_AUDIO_OMITTED_TEXT;
   }
 }
 

@@ -51,6 +51,13 @@ describe('thinking effort display order', () => {
     expect(resolveSelectedEffort(raw, undefined, 'max')).toBe('max');
   });
 
+  it('ranks ultra and persistent above max in display order', () => {
+    expect(sortThinkingEffortsForDisplay(['persistent', 'xhigh', 'ultra', 'low', 'max']))
+      .toEqual(['low', 'xhigh', 'max', 'ultra', 'persistent']);
+    expect(sortThinkingEffortsForDisplay(['ultra', 'none', 'persistent', 'minimal']))
+      .toEqual(['none', 'minimal', 'ultra', 'persistent']);
+  });
+
   it('places existing disabled and minimal values before stronger tiers without deduping', () => {
     expect(sortThinkingEffortsForDisplay(['max', 'none', 'low', 'off', 'minimal', 'low']))
       .toEqual(['none', 'off', 'minimal', 'low', 'low', 'max']);

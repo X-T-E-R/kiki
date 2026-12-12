@@ -59,6 +59,9 @@ export interface VideoURLPart {
 
 export type ContentPart = TextPart | ThinkPart | ImageURLPart | AudioURLPart | VideoURLPart;
 
+/** Model-facing substitute for audio flagged as truncated and unsafe to send. */
+export const TRUNCATED_AUDIO_OMITTED_TEXT = '[audio omitted: the compressed audio duration is unverifiable]';
+
 export interface ToolCall {
   type: 'function';
   id: string;

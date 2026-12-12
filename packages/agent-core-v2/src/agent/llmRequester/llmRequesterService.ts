@@ -809,6 +809,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     let malformedFunctionCallRetry = 0;
     let lastAttemptMediaAttachments: readonly SentMediaAttachment[] = [];
     let poisonedMediaRetryCount = 0;
+    let retryIsolatedMediaUrls: ReadonlySet<string> | undefined;
     let lastNonDegradedProjected: readonly Message[] | undefined;
     let hasRetainedPartialOutput = false;
     let isRetryAttempt = false;
@@ -895,6 +896,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
         request.requester,
         signal,
         params.headers,
+        retryIsolatedMediaUrls,
       );
       const targetMessages = projectMessagesForModelTarget(
         projectDynamicToolSchemas(
@@ -912,7 +914,6 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
         projected,
         resolvedMessages,
         targetMessages,
-        collectCurrentTurnMediaUrls(request.contextMessages),
       );
       const input = {
         systemPrompt: request.systemPrompt,
@@ -1317,18 +1318,21 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
           raw instanceof APIRequestTooLargeError &&
           requestDeliveryProvenance(error) !== 'executed' &&
           (policy?.media === undefined || isDegradedMediaPolicy(policy.media));
-        const poisonedMediaUrls =
+        const mediaAttribution =
           poisonedMediaRetryCount < 2 &&
           lastAttemptMediaAttachments.length > 0 &&
           typeof this.mediaResolver.markMediaPoisoned === 'function' &&
           requestDeliveryProvenance(error) !== 'executed' &&
           !attemptObservedOutput
             ? identifyPoisonedMediaUrls(error, lastAttemptMediaAttachments)
-            : [];
-        const canSelfHealInvalidMedia = poisonedMediaUrls.length > 0;
+            : { persistent: [], isolate: [] };
+        const persistentMediaUrls = mediaAttribution.persistent;
+        const isolatedMediaUrls = mediaAttribution.isolate;
+        const canSelfHealInvalidMedia = persistentMediaUrls.length > 0;
+        const canIsolateInvalidMedia = !canSelfHealInvalidMedia && isolatedMediaUrls.length > 0;
         if (source?.type === 'operation' && retryPolicy?.retry === false) attachErrorDetails(error, { retry_policy_veto: true });
         if (retry === 'never' || retryPolicy?.retry === false ||
-          (hasExplicitRetryVeto(error) && !discardRetry && !canDegradeOrStripMedia && !canSelfHealInvalidMedia) ||
+          (hasExplicitRetryVeto(error) && !discardRetry && !canDegradeOrStripMedia && !canSelfHealInvalidMedia && !canIsolateInvalidMedia) ||
           isAbortError(error) || signal?.aborted === true) throw error;
         const retryAfterExceeded = check429RetryAfterExceeded(raw, retryConfig, retryPolicy);
         if (retryAfterExceeded !== undefined) {
@@ -1413,16 +1417,25 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
           }
         }
         params = { ...params, googleContinuationToken: undefined };
-        if (canSelfHealInvalidMedia) {
+        if (canSelfHealInvalidMedia || canIsolateInvalidMedia) {
           poisonedMediaRetryCount += 1;
-          this.mediaResolver.markMediaPoisoned?.(poisonedMediaUrls);
+          if (canSelfHealInvalidMedia) {
+            this.mediaResolver.markMediaPoisoned?.(persistentMediaUrls);
+          } else {
+            retryIsolatedMediaUrls = new Set([...(retryIsolatedMediaUrls ?? []), ...isolatedMediaUrls]);
+          }
           const selfHealDetails: LogContext = {
             model: request.model.name,
-            mediaCount: poisonedMediaUrls.length,
+            mediaCount: canSelfHealInvalidMedia ? persistentMediaUrls.length : isolatedMediaUrls.length,
             retryCount: poisonedMediaRetryCount,
             ...request.logFields,
           };
-          this.log.warn('provider rejected media payload as invalid; poisoning media and retrying', selfHealDetails);
+          this.log.warn(
+            canSelfHealInvalidMedia
+              ? 'provider rejected media payload as invalid; poisoning media and retrying'
+              : 'provider rejected media payload as invalid; isolating same-modality candidates and retrying',
+            selfHealDetails,
+          );
           hasRetainedPartialOutput = false;
           onAttemptRetry?.('discard');
           yieldRetryIfPendingInput(error, 'invalid media retry yielded to pending input', selfHealDetails);
@@ -2862,15 +2875,6 @@ function extractMediaPartUrl(
   return undefined;
 }
 
-const NON_TURN_USER_ORIGINS: ReadonlySet<string> = new Set([
-  'injection',
-  'task',
-  'hook_result',
-  'system_trigger',
-  'retry',
-  'compaction_summary',
-]);
-
 function isDegradedMediaPolicy(media: ProjectionPolicy['media']): boolean {
   return media === 'degraded' || (typeof media === 'object' && media !== null && 'degrade' in media);
 }
@@ -2879,46 +2883,10 @@ function isStrippedMediaPolicy(media: ProjectionPolicy['media']): media is { rea
   return typeof media === 'object' && media !== null && 'strip' in media;
 }
 
-function collectCurrentTurnMediaUrls(
-  contextMessages: readonly (Message & { readonly origin?: { readonly kind?: string } })[],
-): ReadonlySet<string> | undefined {
-  let lastCanonicalUserIndex = -1;
-  let lastAssistantIndex = -1;
-  for (let i = contextMessages.length - 1; i >= 0; i -= 1) {
-    const message = contextMessages[i]!;
-    if (lastAssistantIndex < 0 && message.role === 'assistant') {
-      lastAssistantIndex = i;
-    }
-    if (
-      lastCanonicalUserIndex < 0 &&
-      message.role === 'user' &&
-      (message.origin?.kind === undefined || !NON_TURN_USER_ORIGINS.has(message.origin.kind))
-    ) {
-      lastCanonicalUserIndex = i;
-    }
-    if (lastCanonicalUserIndex >= 0) break;
-  }
-  const startIndex = lastCanonicalUserIndex >= 0
-    ? lastCanonicalUserIndex
-    : lastAssistantIndex >= 0
-      ? lastAssistantIndex + 1
-      : -1;
-  if (startIndex < 0 || startIndex >= contextMessages.length) return undefined;
-  const urls = new Set<string>();
-  for (let i = startIndex; i < contextMessages.length; i += 1) {
-    for (const part of contextMessages[i]!.content) {
-      const media = extractMediaPartUrl(part);
-      if (media !== undefined) urls.add(media.url);
-    }
-  }
-  return urls;
-}
-
 function collectSentMediaAttachments(
   projected: readonly Message[],
   resolvedMessages: readonly Message[],
   targetMessages: readonly Message[],
-  currentTurnSourceUrls?: ReadonlySet<string>,
 ): readonly SentMediaAttachment[] {
   const sourceByResolvedUrl = new Map<string, Set<string>>();
   for (let messageIndex = 0; messageIndex < resolvedMessages.length; messageIndex += 1) {
@@ -2938,50 +2906,27 @@ function collectSentMediaAttachments(
       }
     }
   }
-  let lastUserIndex = -1;
-  for (let i = targetMessages.length - 1; i >= 0; i -= 1) {
-    if (targetMessages[i]!.role === 'user') {
-      lastUserIndex = i;
-      break;
-    }
-  }
-  const byResolvedUrl = new Map<string, { urls: Set<string>; fromCurrentTurn: boolean }>();
+  const byResolvedUrl = new Map<string, { urls: Set<string>; kind: 'image' | 'video' | 'audio' }>();
   for (let messageIndex = 0; messageIndex < targetMessages.length; messageIndex += 1) {
     const targetMessage = targetMessages[messageIndex]!;
-    const fallbackInCurrentTurn = lastUserIndex >= 0 && messageIndex >= lastUserIndex;
     for (const part of targetMessage.content) {
       const targetMedia = extractMediaPartUrl(part);
       if (targetMedia === undefined) continue;
+      const kind = targetMedia.kind === 'image_url' ? 'image' : targetMedia.kind === 'video_url' ? 'video' : 'audio';
       const sources = sourceByResolvedUrl.get(targetMedia.url);
-      let inCurrentTurn: boolean;
-      if (currentTurnSourceUrls !== undefined) {
-        inCurrentTurn = currentTurnSourceUrls.has(targetMedia.url);
-        if (!inCurrentTurn && sources !== undefined) {
-          for (const sourceUrl of sources) {
-            if (currentTurnSourceUrls.has(sourceUrl)) {
-              inCurrentTurn = true;
-              break;
-            }
-          }
-        }
-      } else {
-        inCurrentTurn = fallbackInCurrentTurn;
-      }
       let entry = byResolvedUrl.get(targetMedia.url);
       if (entry === undefined) {
-        entry = { urls: new Set<string>([targetMedia.url]), fromCurrentTurn: inCurrentTurn };
+        entry = { urls: new Set<string>([targetMedia.url]), kind };
         byResolvedUrl.set(targetMedia.url, entry);
-      } else if (inCurrentTurn) {
-        entry.fromCurrentTurn = true;
       }
       if (sources !== undefined) {
         for (const sourceUrl of sources) entry.urls.add(sourceUrl);
       }
     }
   }
-  return [...byResolvedUrl.values()].map(({ urls, fromCurrentTurn }) => ({
+  return [...byResolvedUrl.values()].map(({ urls, kind }) => ({
     urls: [...urls],
-    fromCurrentTurn,
+    kind,
   }));
 }
 

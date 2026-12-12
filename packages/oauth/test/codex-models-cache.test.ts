@@ -18,7 +18,7 @@ describe('readCodexModelsCache', () => {
         {
           slug: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol', visibility: 'list', context_window: 500000,
           default_reasoning_level: 'Medium', input_modalities: ['text', 'image', 'audio'],
-          supported_reasoning_levels: [{ effort: 'low' }, { effort: 'MEDIUM' }, { effort: 'ultra' }, { effort: 'bogus' }],
+          supported_reasoning_levels: [{ effort: 'low' }, { effort: 'MEDIUM' }, { effort: 'ultra' }, { effort: 'PERSISTENT' }, { effort: 'bogus' }],
         },
         { slug: 'hidden-one', visibility: 'hide' },
         { slug: 'gpt-6-luna', visibility: 'list', context_window: -1, default_reasoning_level: 'ultra', supported_reasoning_levels: [{ effort: 'low' }], input_modalities: ['text'] },
@@ -31,7 +31,7 @@ describe('readCodexModelsCache', () => {
     expect(cache?.models).toEqual([
       {
         remoteId: 'gpt-6.2-sol', displayName: 'GPT-6.2-Sol', maxContextSize: 500000, defaultEffort: 'medium',
-        capabilities: ['thinking', 'tool_use', 'image_in', 'audio_in'], supportEfforts: ['low', 'medium', 'ultra'],
+        capabilities: ['thinking', 'tool_use', 'image_in', 'audio_in'], supportEfforts: ['low', 'medium', 'ultra', 'persistent'],
       },
       {
         remoteId: 'gpt-6-luna', displayName: undefined, maxContextSize: undefined, defaultEffort: undefined,

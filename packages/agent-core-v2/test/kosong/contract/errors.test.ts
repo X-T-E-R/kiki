@@ -25,6 +25,7 @@ import {
   isRetryableMalformedFunctionCallError,
   isRetryableMissingTerminalError,
   isProviderInvalidMediaError,
+  identifyPoisonedMediaUrls,
   isStructuredQuotaExhaustedCode,
   markProviderEventError,
   markProviderHttpError,
@@ -867,5 +868,154 @@ describe('isProviderInvalidMediaError', () => {
     const wrapper = new APIStatusError(400, 'the request gzip encoding was rejected');
     (wrapper as { cause?: unknown }).cause = cause;
     expect(isProviderInvalidMediaError(wrapper)).toBe(false);
+  });
+});
+
+describe('identifyPoisonedMediaUrls', () => {
+  const media400 = (message: string, body?: Record<string, unknown>): APIStatusError =>
+    normalizeAPIStatusError(400, message, null, null, null, body);
+
+  it('attributes nothing when a multi-attachment rejection has neither a structured URL nor a modality', () => {
+    const error = media400(
+      'Unable to process input: the file or media data is empty, corrupted, or malformed.',
+      { error: { code: 'INVALID_MEDIA', message: 'Unable to process input.' } },
+    );
+    const attribution = identifyPoisonedMediaUrls(error, [
+      { urls: ['https://example.test/old.png'], kind: 'image' },
+      { urls: ['https://example.test/current.png'], kind: 'image' },
+    ]);
+    expect(attribution).toEqual({ persistent: [], isolate: [] });
+  });
+
+  it('isolates same-modality candidates for a snake_case modality rejection without URLs', () => {
+    const error = media400(
+      'the attachment has an invalid_audio_format; unable to process it.',
+      { error: { code: 'invalid_audio_format', message: 'the attachment has an invalid_audio_format.' } },
+    );
+    const attribution = identifyPoisonedMediaUrls(error, [
+      { urls: ['https://example.test/history-good.png'], kind: 'image' },
+      { urls: ['https://example.test/broken.wav'], kind: 'audio' },
+    ]);
+    expect(attribution).toEqual({ persistent: [], isolate: ['https://example.test/broken.wav'] });
+  });
+
+  it('persistently poisons only the attachments pinned by structured URL fields', () => {
+    const error = media400(
+      'INVALID_MEDIA: failed to decode image.',
+      { error: { code: 'INVALID_MEDIA', url: 'https://example.test/corrupt.png' } },
+    );
+    const attribution = identifyPoisonedMediaUrls(error, [
+      { urls: ['https://example.test/good.png'], kind: 'image' },
+      { urls: ['https://example.test/corrupt.png'], kind: 'image' },
+    ]);
+    expect(attribution).toEqual({ persistent: ['https://example.test/corrupt.png'], isolate: [] });
+  });
+
+  it('refuses to poison the lone attachment when the rejection modality conflicts with it', () => {
+    const error = media400(
+      'the attachment has an invalid_audio_format.',
+      { error: { code: 'invalid_audio_format', message: 'the attachment has an invalid_audio_format.' } },
+    );
+    const attribution = identifyPoisonedMediaUrls(error, [
+      { urls: ['https://example.test/only.png'], kind: 'image' },
+    ]);
+    expect(attribution).toEqual({ persistent: [], isolate: [] });
+  });
+
+  it('persistently poisons the lone attachment when the modality does not conflict', () => {
+    const error = media400(
+      'Unable to process input: the file or media data is empty, corrupted, or malformed.',
+      { error: { code: 'INVALID_MEDIA', message: 'Unable to process input.' } },
+    );
+    const attribution = identifyPoisonedMediaUrls(error, [
+      { urls: ['https://example.test/only.png'], kind: 'image' },
+    ]);
+    expect(attribution).toEqual({ persistent: ['https://example.test/only.png'], isolate: [] });
+  });
+
+  it('returns empty attribution for a non-media rejection even when attachments exist', () => {
+    const error = media400('unsupported content-encoding: dcz');
+    const attribution = identifyPoisonedMediaUrls(error, [
+      { urls: ['https://example.test/only.png'], kind: 'image' },
+    ]);
+    expect(attribution).toEqual({ persistent: [], isolate: [] });
+  });
+
+  it('does not treat a bare generic media word as a modality', () => {
+    const error = media400(
+      'the media data is corrupted and cannot be decoded.',
+      { error: { code: 'INVALID_MEDIA', message: 'the media data is corrupted.' } },
+    );
+    const attribution = identifyPoisonedMediaUrls(error, [
+      { urls: ['https://example.test/a.png'], kind: 'image' },
+      { urls: ['https://example.test/b.png'], kind: 'image' },
+    ]);
+    expect(attribution).toEqual({ persistent: [], isolate: [] });
+  });
+
+  it('isolates the lone audio attachment for an unsupported format rejection without corrupting later turns', () => {
+    const error = media400(
+      'Unsupported audio format',
+      { error: { code: 'INVALID_ARGUMENT', message: 'Unsupported audio format' } },
+    );
+    const attribution = identifyPoisonedMediaUrls(error, [
+      { urls: ['https://example.test/clip.ogg'], kind: 'audio' },
+    ]);
+    expect(attribution).toEqual({ persistent: [], isolate: ['https://example.test/clip.ogg'] });
+  });
+
+  it('isolates the lone audio attachment when generic processing failure wording accompanies an unsupported format rejection', () => {
+    const error = media400(
+      'Unable to process audio: unsupported audio format',
+      { error: { code: 'INVALID_ARGUMENT', message: 'Unable to process audio: unsupported audio format' } },
+    );
+    const attribution = identifyPoisonedMediaUrls(error, [
+      { urls: ['https://example.test/clip.ogg'], kind: 'audio' },
+    ]);
+    expect(attribution).toEqual({ persistent: [], isolate: ['https://example.test/clip.ogg'] });
+  });
+
+  it('isolates rather than poisons the lone attachment when generic processing failure wording carries only modality evidence', () => {
+    const error = media400(
+      'Could not process audio',
+      { error: { code: 'INVALID_MEDIA', message: 'Could not process audio' } },
+    );
+    const attribution = identifyPoisonedMediaUrls(error, [
+      { urls: ['https://example.test/clip.ogg'], kind: 'audio' },
+    ]);
+    expect(attribution).toEqual({ persistent: [], isolate: ['https://example.test/clip.ogg'] });
+  });
+
+  it('persistently poisons the lone attachment on explicit expiry evidence', () => {
+    const error = media400(
+      'INVALID_MEDIA: the audio file reference has expired and cannot be retrieved.',
+      { error: { code: 'INVALID_MEDIA', message: 'the audio file reference has expired and cannot be retrieved.' } },
+    );
+    const attribution = identifyPoisonedMediaUrls(error, [
+      { urls: ['https://example.test/clip.ogg'], kind: 'audio' },
+    ]);
+    expect(attribution).toEqual({ persistent: ['https://example.test/clip.ogg'], isolate: [] });
+  });
+
+  it('does not poison the lone attachment when a structured URL points elsewhere', () => {
+    const error = media400(
+      'INVALID_MEDIA: failed to decode image.',
+      { error: { code: 'INVALID_MEDIA', url: 'https://example.test/other.png' } },
+    );
+    const attribution = identifyPoisonedMediaUrls(error, [
+      { urls: ['https://example.test/only.png'], kind: 'image' },
+    ]);
+    expect(attribution).toEqual({ persistent: [], isolate: [] });
+  });
+
+  it('persistently poisons the lone attachment pinned by its own structured URL', () => {
+    const error = media400(
+      'INVALID_MEDIA: failed to decode image.',
+      { error: { code: 'INVALID_MEDIA', url: 'https://example.test/only.png' } },
+    );
+    const attribution = identifyPoisonedMediaUrls(error, [
+      { urls: ['https://example.test/only.png'], kind: 'image' },
+    ]);
+    expect(attribution).toEqual({ persistent: ['https://example.test/only.png'], isolate: [] });
   });
 });

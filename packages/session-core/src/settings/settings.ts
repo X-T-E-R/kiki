@@ -1866,7 +1866,7 @@ export const KNOWN_CAPABILITIES = [
   'audio_in',
   'dynamically_loaded_tools',
 ] as const;
-export const KNOWN_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+export const KNOWN_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
 
 /** Trim, drop empties, dedupe — the chip editor's canonical output. */
 export function normalizeTags(values: readonly string[]): string[] {

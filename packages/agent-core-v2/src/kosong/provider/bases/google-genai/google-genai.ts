@@ -22,7 +22,7 @@ import {
 } from '#/kosong/contract/errors';
 import { attachErrorDetails, markOpaqueCauseBoundary } from '#/_base/errors/errors';
 import type { Message, StreamedMessagePart, ThinkPart, ToolCall } from '#/kosong/contract/message';
-import { isToolDeclarationOnlyMessage } from '#/kosong/contract/message';
+import { isToolDeclarationOnlyMessage, TRUNCATED_AUDIO_OMITTED_TEXT } from '#/kosong/contract/message';
 import type {
   ChatProvider,
   FinishReason,
@@ -367,7 +367,7 @@ function messageToGoogleGenAI(message: Message): GoogleContent {
         parts.push(convertMediaUrl(part.imageUrl.url, 'image/jpeg'));
         break;
       case 'audio_url':
-        parts.push(convertMediaUrl(part.audioUrl.url, 'audio/mpeg'));
+        parts.push(part.audioUrl.truncated === true ? { text: TRUNCATED_AUDIO_OMITTED_TEXT } : convertMediaUrl(part.audioUrl.url, 'audio/mpeg'));
         break;
       case 'video_url':
         parts.push(convertMediaUrl(part.videoUrl.url, 'video/mp4'));
@@ -431,7 +431,7 @@ function toolMessageToFunctionResponseParts(
         mediaParts.push(convertMediaUrl(part.imageUrl.url, 'image/jpeg'));
         break;
       case 'audio_url':
-        mediaParts.push(convertMediaUrl(part.audioUrl.url, 'audio/mpeg'));
+        mediaParts.push(part.audioUrl.truncated === true ? { text: TRUNCATED_AUDIO_OMITTED_TEXT } : convertMediaUrl(part.audioUrl.url, 'audio/mpeg'));
         break;
       case 'video_url':
         mediaParts.push(convertMediaUrl(part.videoUrl.url, 'video/mp4'));

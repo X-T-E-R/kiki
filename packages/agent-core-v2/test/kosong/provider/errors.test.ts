@@ -25,6 +25,7 @@ import {
   APIProviderOverloadedError,
   APIProviderQuotaExhaustedError,
   APIProviderRateLimitError,
+  APIRequestTooLargeError,
   APIStatusError,
   APITimeoutError,
   ChatProviderError,
@@ -289,6 +290,47 @@ describe('SDK stream error metadata', () => {
       upstreamDetails: {
         message: specificNestedMessage,
       },
+    });
+  });
+
+  describe('explicit upstream retry veto consumption', () => {
+    const gateway502 = (body: Record<string, unknown>, headers: Record<string, string>): OpenAIAPIError =>
+      new OpenAIAPIError(502, body, '502 Bad Gateway', new Headers(headers));
+
+    it('vetoes retry on error.retryable:false alone', () => {
+      const converted = convertOpenAIError(gateway502(
+        { error: { code: 'origin_delivery_unknown', message: 'origin lost the request', retryable: false } },
+        {},
+      ));
+      expect(hasExplicitRetryVeto(converted)).toBe(true);
+      expect(isRetryableGenerateError(converted)).toBe(false);
+    });
+
+    it('vetoes retry on the x-should-retry:false header alone', () => {
+      const converted = convertOpenAIError(gateway502(
+        { error: { code: 'origin_delivery_unknown', message: 'origin lost the request' } },
+        { 'x-should-retry': 'false' },
+      ));
+      expect(hasExplicitRetryVeto(converted)).toBe(true);
+      expect(isRetryableGenerateError(converted)).toBe(false);
+    });
+
+    it('vetoes retry when body and header agree', () => {
+      const converted = convertOpenAIError(gateway502(
+        { error: { code: 'origin_delivery_unknown', message: 'origin lost the request', retryable: false } },
+        { 'x-should-retry': 'false' },
+      ));
+      expect(hasExplicitRetryVeto(converted)).toBe(true);
+      expect(isRetryableGenerateError(converted)).toBe(false);
+    });
+
+    it('keeps a bare 502 without directives retryable', () => {
+      const converted = convertOpenAIError(gateway502(
+        { error: { code: 'origin_delivery_unknown', message: 'origin lost the request' } },
+        {},
+      ));
+      expect(hasExplicitRetryVeto(converted)).toBe(false);
+      expect(isRetryableGenerateError(converted)).toBe(true);
     });
   });
 });
@@ -1032,6 +1074,18 @@ describe.each(['failed', 'error', 'sdk'] as const)('Responses classification pre
       code: 'invalid_encrypted_content', message: 'Request rejected: status_code=429',
     }), true)).catch((error: unknown) => error);
     expect(failure).toMatchObject({ name: 'APIStatusError', statusCode: 400 });
+    expect(isRetryableGenerateError(failure)).toBe(false);
+  });
+
+  it.each([
+    { error: { code: 'request_too_large', type: 'invalid_request_error', message: 'request body too large' } },
+    { error: { code: 'server_error', message: 'failed to create response: status_code=413' } },
+    { error: { code: 'server_error', status: 413, message: 'upstream rejected the request body' } },
+    { error: { code: 'server_error', statusCode: 413, message: 'upstream rejected the request body' } },
+  ])('classifies a 413-semantics stream error as APIRequestTooLargeError ahead of permanent/server_error mapping: %#', async ({ error: wireError }) => {
+    const failure = await consume(new OpenAIResponsesStreamedMessage(source(wireError), true)).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(APIRequestTooLargeError);
+    expect(failure).toMatchObject({ name: 'APIRequestTooLargeError', statusCode: 413 });
     expect(isRetryableGenerateError(failure)).toBe(false);
   });
 

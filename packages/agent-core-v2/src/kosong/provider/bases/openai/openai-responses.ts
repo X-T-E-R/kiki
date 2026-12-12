@@ -8,6 +8,7 @@ import {
   APIProviderOverloadedError,
   APIProviderQuotaExhaustedError,
   APIProviderRateLimitError,
+  APIRequestTooLargeError,
   APIStatusError,
   ChatProviderError,
   ambiguousRequestDelivery,
@@ -36,7 +37,7 @@ import type {
   StreamedMessagePart,
   ToolCall,
 } from '#/kosong/contract/message';
-import { extractText, isToolDeclarationOnlyMessage, isVacuousContentPart } from '#/kosong/contract/message';
+import { extractText, isToolDeclarationOnlyMessage, isVacuousContentPart, TRUNCATED_AUDIO_OMITTED_TEXT } from '#/kosong/contract/message';
 import type {
   ChatProvider,
   FinishReason,
@@ -468,6 +469,13 @@ function errorFromOpenAIResponsesEvent(
   if (isStructuredQuotaExhaustedCode(code) || isStructuredQuotaExhaustedCode(rawType)) {
     return withEventDetails(new APIProviderQuotaExhaustedError(fullMessage, requestId, retryAfterMs, traceId));
   }
+  if (
+    code === 'request_too_large' ||
+    readEmbeddedStatusCode(message) === 413 ||
+    (bodyObj !== null && (readNumberField(bodyObj, 'status') === 413 || readNumberField(bodyObj, 'statusCode') === 413))
+  ) {
+    return withEventDetails(new APIRequestTooLargeError(413, fullMessage, requestId, retryAfterMs, traceId));
+  }
   if (isPermanentResponsesRequestError(code, rawType)) {
     return withEventDetails(new APIStatusError(400, fullMessage, requestId, retryAfterMs, traceId));
   }
@@ -671,6 +679,10 @@ function contentPartsToInputItems(parts: ContentPart[], audioIn: boolean): unkno
         });
         break;
       case 'audio_url': {
+        if (part.audioUrl.truncated === true) {
+          items.push({ type: 'input_text', text: TRUNCATED_AUDIO_OMITTED_TEXT });
+          break;
+        }
         const mapped = audioIn ? mapAudioUrlToInputItem(part.audioUrl.url) : null;
         items.push(mapped ?? { type: 'input_text', text: OMITTED_AUDIO_PLACEHOLDER });
         break;
@@ -708,6 +720,10 @@ function messageContentToFunctionOutputItems(content: ContentPart[], audioIn: bo
         items.push({ type: 'input_image', image_url: part.imageUrl.url });
         break;
       case 'audio_url': {
+        if (part.audioUrl.truncated === true) {
+          items.push({ type: 'input_text', text: TRUNCATED_AUDIO_OMITTED_TEXT });
+          break;
+        }
         const mapped = audioIn ? mapAudioUrlToInputItem(part.audioUrl.url) : null;
         items.push(mapped ?? { type: 'input_text', text: OMITTED_AUDIO_PLACEHOLDER });
         break;
@@ -957,9 +973,12 @@ function convertHistoryMessages(
       pendingToolResultMedia.push(
         ...msg.content.filter(isMediaPart).flatMap((part): Record<string, unknown>[] => {
           if (part.type === 'image_url') return [{ type: 'input_image', image_url: part.imageUrl.url }];
-          if (part.type === 'audio_url' && audioIn) {
-            const mapped = mapAudioUrlToInputItem(part.audioUrl.url);
-            return mapped === null ? [] : [mapped];
+          if (part.type === 'audio_url') {
+            if (part.audioUrl.truncated === true) return [{ type: 'input_text', text: TRUNCATED_AUDIO_OMITTED_TEXT }];
+            if (audioIn) {
+              const mapped = mapAudioUrlToInputItem(part.audioUrl.url);
+              return mapped === null ? [] : [mapped];
+            }
           }
           return [];
         }),
@@ -1677,7 +1696,7 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
 
     if (reasoningEffort !== undefined) {
       kwargs['reasoning'] = {
-        effort: reasoningEffort,
+        effort: reasoningEffort === 'persistent' ? 'disabled' : reasoningEffort,
         summary: 'auto',
       };
       kwargs['include'] = ['reasoning.encrypted_content'];
@@ -1791,6 +1810,10 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
           fallbackTransportDiagnostics = { ...transportDiagnostics(), transport: 'sse' };
           if (fullInput !== undefined) createParams['input'] = fullInput;
           delete createParams['previous_response_id'];
+          if (error.code !== 'responses_ws_capabilities_unsupported' &&
+            fallbackTransportDiagnostics.webSocketCapabilityVersion !== null) {
+            createParams['use_websocket'] = false;
+          }
         }
       }
       transportDiagnostics = fallbackTransportDiagnostics === undefined

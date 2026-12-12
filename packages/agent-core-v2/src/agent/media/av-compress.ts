@@ -16,9 +16,6 @@ const VIDEO_PASS1_MAX_FPS = 2;
 const VIDEO_PASS2_MAX_FPS = 1;
 const MIN_VIDEO_FPS = 0.1;
 const MAX_PROBED_FPS = 240;
-const VIDEO_PASS2_FS_HEADROOM = 256 * 1024;
-const AUDIO_PASS2_FS_HEADROOM = 128 * 1024;
-const MIN_FS_CAP_BYTES = 256 * 1024;
 const VIDEO_PASS2_BUDGET_UTILIZATION = 0.88;
 const AUDIO_PASS2_BUDGET_UTILIZATION = 0.9;
 const MIN_VIDEO_PASS2_KBPS = 32;
@@ -489,7 +486,6 @@ export async function compressVideoForModel(
       }
     }
 
-    const fsCap = Math.max(MIN_FS_CAP_BYTES, byteBudget - VIDEO_PASS2_FS_HEADROOM);
     const pass2VideoArgs: string[] = [
       '-nostdin',
       '-y',
@@ -546,8 +542,6 @@ export async function compressVideoForModel(
         'aac',
         '-b:a',
         '24k',
-        '-fs',
-        String(fsCap),
         pass2Path,
       );
     }
@@ -703,7 +697,6 @@ export async function compressAudioForModel(
       return passthroughResult(bytes, mimeType, durationSec);
     }
 
-    const fsCap = Math.max(MIN_FS_CAP_BYTES, byteBudget - AUDIO_PASS2_FS_HEADROOM);
     const pass2OutPath = codec === 'libmp3lame' ? mp3Pass2Path : join(workDir, 'out-pass2.m4a');
     const pass2Mime = codec === 'libmp3lame' ? 'audio/mpeg' : 'audio/mp4';
     const pass2AudioArgs: string[] = [
@@ -729,9 +722,8 @@ export async function compressAudioForModel(
       );
       pass2AudioArgs.push('-b:a', `${String(targetKbps)}k`, pass2OutPath);
     } else {
-      pass2AudioArgs.push('-b:a', '16k', '-fs', String(fsCap), pass2OutPath);
+      pass2AudioArgs.push('-b:a', '16k', pass2OutPath);
     }
-    const pass2UsedFsCap = durationSec === undefined;
     try {
       await runFfmpegCommand(
         binState,
@@ -745,7 +737,7 @@ export async function compressAudioForModel(
         best = {
           data: pass2Bytes,
           mimeType: pass2Mime,
-          truncated: pass2UsedFsCap,
+          truncated: false,
         };
       }
     } catch (error) {

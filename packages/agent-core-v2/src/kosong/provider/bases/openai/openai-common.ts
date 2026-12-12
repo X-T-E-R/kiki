@@ -27,7 +27,7 @@ import {
   providerStreamErrorDetails,
   throwIfAbortError,
 } from '#/kosong/contract/errors';
-import { extractText } from '#/kosong/contract/message';
+import { extractText, TRUNCATED_AUDIO_OMITTED_TEXT } from '#/kosong/contract/message';
 import type { ContentPart, Message } from '#/kosong/contract/message';
 import type { FinishReason } from '#/kosong/contract/provider';
 import type { Tool } from '#/kosong/contract/tool';
@@ -72,6 +72,7 @@ export function convertContentPart(part: ContentPart): OpenAIContentPart | null 
             : { url: part.imageUrl.url, id: part.imageUrl.id },
       };
     case 'audio_url':
+      if (part.audioUrl.truncated === true) return { type: 'text', text: TRUNCATED_AUDIO_OMITTED_TEXT };
       return {
         type: 'audio_url',
         audio_url:

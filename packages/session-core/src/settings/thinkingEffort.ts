@@ -1,6 +1,6 @@
 const THINKING_EFFORT_DISPLAY_RANK = new Map([
   ['off', 0], ['none', 0], ['minimal', 1], ['low', 2],
-  ['medium', 3], ['high', 4], ['xhigh', 5], ['max', 6],
+  ['medium', 3], ['high', 4], ['xhigh', 5], ['max', 6], ['ultra', 7], ['persistent', 8],
 ]);
 
 /** Sort known intensity slots for display without moving modes or vendor values. */

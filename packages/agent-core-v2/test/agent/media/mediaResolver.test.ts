@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -299,7 +300,7 @@ describe('AgentMediaResolverService audio strategy', () => {
     const url = buildKimiFileUrl(FILE_ID);
     const message: Message = { role: 'user', toolCalls: [], content: [{ type: 'audio_url', audioUrl: { url, name: 'voice.amr' } }] };
     expect(firstPart(await service.resolve([message], requester({ audioIn: true })))).toEqual({
-      type: 'audio_url', audioUrl: { url: `data:audio/wav;base64,${bytes.toString('base64')}`, name: 'voice.wav', size: bytes.length },
+      type: 'audio_url', audioUrl: { url: `data:audio/wav;base64,${bytes.toString('base64')}`, name: 'voice.wav', mimeType: 'audio/wav', size: bytes.length },
     });
     expect(firstPart(await service.resolve([message], requester({ audioIn: false })))).toMatchObject({ type: 'text' });
     expect(firstPart([message])).toEqual({ type: 'audio_url', audioUrl: { url, name: 'voice.amr' } });
@@ -343,7 +344,7 @@ describe('AgentMediaResolverService audio strategy', () => {
     };
     expect(firstPart(await service.resolve([daemonMsg], requester({ audioIn: true })))).toEqual({
       type: 'audio_url',
-      audioUrl: { url: `data:audio/wav;base64,${wavB64}`, name: 'clip', size: wavBytes.length },
+      audioUrl: { url: `data:audio/wav;base64,${wavB64}`, name: 'clip', mimeType: 'audio/wav', size: wavBytes.length },
     });
 
     const canonicalInline: Message[] = [{
@@ -634,7 +635,7 @@ describe('AgentMediaResolverService video strategy', () => {
     const secondAudio = await res1.resolve([aMsg], req);
     expect(firstPart(firstAudio)).toEqual({
       type: 'audio_url',
-      audioUrl: { url: `data:audio/mpeg;base64,${compressedAudio.toString('base64')}`, name: 'voice.wav', size: compressedAudio.length },
+      audioUrl: { url: `data:audio/mpeg;base64,${compressedAudio.toString('base64')}`, name: 'voice.wav', mimeType: 'audio/mpeg', size: compressedAudio.length },
     });
     expect(firstPart(secondAudio)).toEqual(firstPart(firstAudio));
     expect(media.open).toHaveBeenCalledTimes(1);
@@ -1814,7 +1815,7 @@ describe('AgentMediaResolverService openai_responses audio contract', () => {
     });
   });
 
-  it('rejects -fs truncated output when the source duration is unknown', async () => {
+  it('emits complete pass2 output without -fs when the source duration is unknown', async () => {
     const runner = controlledRunner({
       durationText: 'N/A\n',
       pass1Bytes: validMp3Padded(300 * 1024),
@@ -1827,10 +1828,16 @@ describe('AgentMediaResolverService openai_responses audio contract', () => {
     const result = firstPart(await service.resolve([inlineAudio(FLAC_BYTES, 'audio/flac')], responsesRequester()));
 
     expect(result).toEqual({
-      type: 'text',
-      text: '[audio omitted: the compressed audio duration is unverifiable]',
+      type: 'audio_url',
+      audioUrl: {
+        url: `data:audio/mpeg;base64,${validMp3Padded(256 * 1024).toString('base64')}`,
+        size: 256 * 1024,
+        mimeType: 'audio/mpeg',
+      },
     });
-    expect(runner.mock.calls.some(([, args]) => args.includes('-fs'))).toBe(true);
+    expect(runner.mock.calls.some(([, args]) => args.includes('-fs'))).toBe(false);
+    const ffmpegCalls = runner.mock.calls.filter(([cmd]) => !cmd.includes('ffprobe'));
+    expect(ffmpegCalls.length).toBeGreaterThanOrEqual(2);
   });
 
   it('rejects already-truncated input even when the output would convert cleanly', async () => {
@@ -1868,7 +1875,7 @@ describe('AgentMediaResolverService openai_responses audio contract', () => {
     expect(runner.mock.calls.filter(([cmd]) => !cmd.includes('ffprobe'))).toHaveLength(0);
   });
 
-  it('rejects a kimi-file whose -fs truncated compression lands in a canonical container', async () => {
+  it('emits complete kimi-file pass2 output without -fs when the duration is unknown', async () => {
     const bigFlac = Buffer.concat([FLAC_BYTES, Buffer.alloc(400 * 1024, 0x66)]);
     const runner = controlledRunner({
       durationText: 'N/A\n',
@@ -1894,10 +1901,84 @@ describe('AgentMediaResolverService openai_responses audio contract', () => {
     const result = firstPart(await service.resolve([message], responsesRequester()));
 
     expect(result).toEqual({
-      type: 'text',
-      text: '[audio omitted: the compressed audio duration is unverifiable]',
+      type: 'audio_url',
+      audioUrl: {
+        url: `data:audio/mpeg;base64,${validMp3Padded(256 * 1024).toString('base64')}`,
+        name: 'voice.flac',
+        mimeType: 'audio/mpeg',
+        size: 256 * 1024,
+      },
     });
-    expect(runner.mock.calls.some(([, args]) => args.includes('-fs'))).toBe(true);
+    expect(runner.mock.calls.some(([, args]) => args.includes('-fs'))).toBe(false);
+  });
+
+  it('replaces truncated audio with a placeholder on every protocol, not only openai_responses', async () => {
+    const service = resolver(new Map());
+    const truncatedInput = inlineAudio(VALID_MP3_BYTES, 'audio/mpeg', 12);
+    const part = truncatedInput.content[0]!;
+    if (part.type !== 'audio_url') throw new Error('fixture must be audio_url');
+    part.audioUrl.truncated = true;
+
+    for (const req of [responsesRequester(), requester({ protocol: 'openai', providerType: 'kimi', audioIn: true }), requester({ protocol: 'anthropic', providerType: 'anthropic', audioIn: true }), requester({ protocol: 'google-genai', audioIn: true })]) {
+      const result = firstPart(await service.resolve([truncatedInput], req));
+      expect(result).toEqual({
+        type: 'text',
+        text: '[audio omitted: the compressed audio duration is unverifiable]',
+      });
+    }
+  });
+
+  it('ignores legacy v3 compression cache entries and rewrites them as v4', async () => {
+    const bigFlac = Buffer.concat([FLAC_BYTES, Buffer.alloc(400 * 1024, 0x66)]);
+    const bytes = bigFlac;
+    const mime = 'audio/flac';
+    const budget = 100 * 1024;
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    const cacheKey = `audio\0${mime}\0${digest}\0${String(budget)}`;
+    const hashedKey = createHash('sha256').update(cacheKey).digest('hex');
+    const legacyPayload = Buffer.concat([
+      Buffer.from('v3\naudio/mpeg\n12\n1\n', 'utf8'),
+      validMp3Padded(256 * 1024),
+    ]);
+    const blobs = blobStore();
+    await blobs.put('av-compress-cache', hashedKey, legacyPayload);
+
+    const runner = controlledRunner({
+      durationText: '12\n',
+      pass1Bytes: validMp3Padded(256 * 1024),
+    });
+    setConfiguredAvInlineByteBudget(budget);
+    setConfiguredAvCompressRunner(runner);
+    const media = {
+      ...stubMediaStore(),
+      open: vi.fn(async (_id: string, variant?: 'wav') => variant === undefined ? {
+        name: 'voice.flac', mediaType: mime, size: bytes.length,
+        stream: async function* () { yield bytes; },
+      } : undefined),
+    };
+    const service = resolver(new Map(), undefined, media, blobs);
+    const message: Message = {
+      role: 'user',
+      toolCalls: [],
+      content: [{ type: 'audio_url', audioUrl: { url: buildKimiFileUrl(FILE_ID), name: 'voice.flac' } }],
+    };
+
+    const result = firstPart(await service.resolve([message], responsesRequester()));
+
+    expect(result).toEqual({
+      type: 'audio_url',
+      audioUrl: {
+        url: `data:audio/mpeg;base64,${validMp3Padded(256 * 1024).toString('base64')}`,
+        name: 'voice.flac',
+        mimeType: 'audio/mpeg',
+        size: 256 * 1024,
+        durationSeconds: 12,
+      },
+    });
+    expect(runner.mock.calls.filter(([cmd]) => !cmd.includes('ffprobe')).length).toBeGreaterThanOrEqual(1);
+    const rewritten = await blobs.get('av-compress-cache', hashedKey);
+    expect(rewritten).toBeDefined();
+    expect(Buffer.from(rewritten!.subarray(0, 3)).toString('latin1')).toBe('v4\n');
   });
 
   it('reuses the memoized responses outcome without re-probing identical bytes', async () => {

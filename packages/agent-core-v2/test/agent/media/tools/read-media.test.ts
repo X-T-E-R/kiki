@@ -846,7 +846,7 @@ describe('ReadMediaFileTool', () => {
     const parts = outputParts(withFullResolution);
     expect(parts[1]).toEqual({
       type: 'video_url',
-      videoUrl: { url: `data:video/mp4;base64,${bigVideo.toString('base64')}` },
+      videoUrl: { url: `data:video/mp4;base64,${bigVideo.toString('base64')}`, size: bigVideo.length },
     });
   });
 
@@ -871,7 +871,7 @@ describe('ReadMediaFileTool', () => {
     expect(parts[0]).toEqual({ type: 'text', text: '<audio path="/workspace/clip.wav">' });
     expect(parts[1]).toEqual({
       type: 'audio_url',
-      audioUrl: { url: `data:audio/wav;base64,${audio.toString('base64')}` },
+      audioUrl: { url: `data:audio/wav;base64,${audio.toString('base64')}`, size: audio.length },
     });
     expect(parts[2]).toEqual({ type: 'text', text: '</audio>' });
   });
@@ -914,7 +914,7 @@ describe('ReadMediaFileTool', () => {
     expect(noteText(withFullRes)).toContain('local pre-compression skipped');
     expect(outputParts(withFullRes)[1]).toEqual({
       type: 'audio_url',
-      audioUrl: { url: `data:audio/wav;base64,${bigAudio.toString('base64')}` },
+      audioUrl: { url: `data:audio/wav;base64,${bigAudio.toString('base64')}`, size: bigAudio.length },
     });
 
     const empty = await execute(
@@ -937,7 +937,7 @@ describe('ReadMediaFileTool', () => {
     const smallVideo = mp4Buffer();
     const pass1Mp4 = mp4Buffer(568);
     const pass2Mp4 = mp4Buffer(48);
-    const compressedMp3 = Buffer.concat([Buffer.from('ID3\x03\x00\x00'), Buffer.alloc(58, 0xcc)]);
+    const compressedMp3 = Buffer.concat([Buffer.from('ID3\u0003\u0000\u0000'), Buffer.alloc(58, 0xcc)]);
     const runner = vi.fn<AvCompressRunner>(async (cmd, args) => {
       if (cmd.includes('ffprobe')) return { stdout: '30/1\n', stderr: '' };
       const outPath = args.at(-1)!;
@@ -967,7 +967,7 @@ describe('ReadMediaFileTool', () => {
     expect(noteText(videoResult)).toContain('pre-compressed to video/mp4');
     expect(outputParts(videoResult)[1]).toEqual({
       type: 'video_url',
-      videoUrl: { url: `data:video/mp4;base64,${pass2Mp4.toString('base64')}` },
+      videoUrl: { url: `data:video/mp4;base64,${pass2Mp4.toString('base64')}`, size: pass2Mp4.length },
     });
     const ffmpegCalls = runner.mock.calls.filter(([cmd]) => !cmd.includes('ffprobe'));
     expect(ffmpegCalls).toHaveLength(2);
@@ -983,7 +983,7 @@ describe('ReadMediaFileTool', () => {
     expect(noteText(audioResult)).toContain('pre-compressed to audio/mpeg');
     expect(outputParts(audioResult)[1]).toEqual({
       type: 'audio_url',
-      audioUrl: { url: `data:audio/mpeg;base64,${compressedMp3.toString('base64')}` },
+      audioUrl: { url: `data:audio/mpeg;base64,${compressedMp3.toString('base64')}`, size: compressedMp3.length },
     });
 
     const missingFfmpeg: AvCompressRunner = async () => {
@@ -1008,6 +1008,56 @@ describe('ReadMediaFileTool', () => {
     await expect(
       compressVideoForModel(bigVideo, 'video/mp4', { byteBudget: 200, signal: controller.signal }),
     ).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('never truncates pass2 output when the media duration is unknown', async () => {
+    const videoPass1Out = mp4Buffer(568);
+    const videoPass2Out = mp4Buffer(48);
+    const audioPass1Out = Buffer.concat([Buffer.from('ID3\u0003\u0000\u0000'), Buffer.alloc(506, 0xcc)]);
+    const audioPass2Out = Buffer.concat([Buffer.from('ID3\u0003\u0000\u0000'), Buffer.alloc(58, 0xcc)]);
+    const recordedVideoArgs: (readonly string[])[] = [];
+    const recordedAudioArgsList: (readonly string[])[] = [];
+    const runner = vi.fn<AvCompressRunner>(async (cmd, args) => {
+      if (cmd.includes('ffprobe')) return { stdout: 'invalid\n', stderr: '' };
+      const outPath = args.at(-1)!;
+      if (outPath.endsWith('out-pass1.mp4')) {
+        recordedVideoArgs.push(args);
+        await writeFile(outPath, videoPass1Out);
+      } else if (outPath.endsWith('out-pass2.mp4')) {
+        recordedVideoArgs.push(args);
+        await writeFile(outPath, videoPass2Out);
+      } else if (outPath.endsWith('out-pass1.mp3')) {
+        recordedAudioArgsList.push(args);
+        await writeFile(outPath, audioPass1Out);
+      } else if (outPath.endsWith('out-pass2.mp3')) {
+        recordedAudioArgsList.push(args);
+        await writeFile(outPath, audioPass2Out);
+      }
+      return { stdout: '', stderr: '' };
+    });
+    setConfiguredAvInlineByteBudget(200);
+    setConfiguredAvCompressRunner(runner);
+
+    const bigVideo = mp4Buffer(1024);
+    const videoResult = await compressVideoForModel(bigVideo, 'video/mp4', { byteBudget: 200 });
+    expect(videoResult.changed).toBe(true);
+    expect(videoResult.truncated).not.toBe(true);
+    expect(videoResult.data).toEqual(new Uint8Array(videoPass2Out));
+    expect(recordedVideoArgs).toHaveLength(2);
+    for (const args of recordedVideoArgs) {
+      expect(args).not.toContain('-fs');
+    }
+
+    const bigAudio = Buffer.concat([wavBuffer(), Buffer.alloc(1024, 0x22)]);
+    const audioResult = await compressAudioForModel(bigAudio, 'audio/wav', { byteBudget: 200, force: true });
+    expect(audioResult.changed).toBe(true);
+    expect(audioResult.truncated).not.toBe(true);
+    expect(audioResult.data).toEqual(new Uint8Array(audioPass2Out));
+    expect(recordedAudioArgsList.length).toBeGreaterThanOrEqual(2);
+    expect(recordedAudioArgsList.at(-1)![recordedAudioArgsList.at(-1)!.indexOf('-b:a') + 1]).toBe('16k');
+    for (const args of recordedAudioArgsList) {
+      expect(args).not.toContain('-fs');
+    }
   });
 
   it('uses the video uploader when provided', async () => {
@@ -1040,7 +1090,7 @@ describe('ReadMediaFileTool', () => {
     expect(videoUploader).toHaveBeenCalledOnce();
     expect(parts[1]).toEqual({
       type: 'video_url',
-      videoUrl: { url: `data:video/mp4;base64,${mp4Buffer().toString('base64')}` },
+      videoUrl: { url: `data:video/mp4;base64,${mp4Buffer().toString('base64')}`, size: mp4Buffer().length },
     });
   });
 
@@ -1094,7 +1144,7 @@ describe('ReadMediaFileTool', () => {
     const parts = outputParts(result);
     expect(parts[1]).toEqual({
       type: 'video_url',
-      videoUrl: { url: `data:video/mp4;base64,${mp4Buffer().toString('base64')}` },
+      videoUrl: { url: `data:video/mp4;base64,${mp4Buffer().toString('base64')}`, size: mp4Buffer().length },
     });
   });
 
@@ -1111,7 +1161,7 @@ describe('ReadMediaFileTool', () => {
 
     const truncatedWav = await execute(
       makeTool(
-        { '/workspace/truncated.wav': { data: Buffer.from('RIFF\x04\x00\x00\x00WAVE') } },
+        { '/workspace/truncated.wav': { data: Buffer.from('RIFF\u0004\u0000\u0000\u0000WAVE') } },
         capabilities({ audio_in: true }),
       ),
       { path: '/workspace/truncated.wav' },
