@@ -21,7 +21,7 @@ import {
   validateSelectorAnswers,
   type MemorySelectorCall,
 } from '#/app/memory/memorySelector';
-import { memorySelectorBatches } from '#/app/memory/memoryAdvisorCatalog';
+import { memorySelectorBatches, runMemoryAdvice } from '#/app/memory/memoryAdvisorCatalog';
 import type { MemoryRecallEntry } from '#/app/memory/memoryRecall';
 import {
   IAgentLoopService,
@@ -53,7 +53,7 @@ import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { stubBootstrap } from '../bootstrap/stubs';
 import { OpenAIResponsesChatProvider } from '#/kosong/provider/bases/openai/openai-responses';
 import { ModelRequesterImpl } from '#/kosong/model/modelRequesterImpl';
-import type { IProtocolAdapterRegistry } from '#/kosong/protocol/protocol';
+import { ProtocolAdapterRegistry } from '#/kosong/provider/protocolAdapterRegistry';
 import { IRequestIdentityInstallation } from '#/session/requestIdentity/requestIdentityRegistry';
 import { ISessionIndex } from '#/app/sessionIndex/sessionIndex';
 import { UNKNOWN_CAPABILITY } from '#/kosong/contract/capability';
@@ -1007,7 +1007,10 @@ describe('Advisor governed protocols', () => {
       authProvider: { getAuth: async () => undefined },
     } as Model;
     const provider = new OpenAIResponsesChatProvider({ model: 'gpt-5-codex', apiKey: 'YOUR_API_KEY', baseUrl });
-    const requester = new ModelRequesterImpl(model, { createChatProvider: () => provider } as unknown as IProtocolAdapterRegistry);
+    const protocolRegistry = new ProtocolAdapterRegistry();
+    disposables.push(protocolRegistry);
+    vi.spyOn(protocolRegistry, 'createChatProvider').mockReturnValue(provider);
+    const requester = new ModelRequesterImpl(model, protocolRegistry);
     ix.stub(IModelCatalog, { get: () => model, getRequester: () => requester });
     ix.set(IMemorySelector, new SyncDescriptor(MemorySelector));
     const service = ix.get(IMemorySelector);
@@ -1044,6 +1047,81 @@ describe('Advisor governed protocols', () => {
     expect(metadata['x-codex-turn-metadata']).toBe(String(headers['x-codex-turn-metadata']));
     expect(body['prompt_cache_key']).toBe(sessionId);
     expect(record).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ inputOther: 12, output: 4 }), true);
+  });
+  it('keeps one logicalRequestId and one shared waitBudget reference across paginated discover and judge batches', async () => {
+    const attributions: RequestAttribution[] = [];
+    const model = {
+      id: 'chosen', name: 'arbitrary-remote-name', providerName: 'example',
+      baseUrl: 'https://example.test/v1', capabilities: UNKNOWN_CAPABILITY,
+      alwaysThinking: false, headers: {},
+      protocol: 'openai_responses',
+      authProvider: { getAuth: async () => undefined },
+    } as Model;
+    const request = vi.fn(async function* (_input, _signal, params: ModelRequestParams) {
+      attributions.push((params as typeof params & { readonly attribution: RequestAttribution }).attribution);
+      params.onRequestAttempt?.();
+      const payload = JSON.parse(_input.messages[0]!.content[0]!.text) as { stage: string; units: { handle: string }[] };
+      const use = payload.stage === 'discover' ? 'read' : 'apply';
+      const answers = payload.units.map((unit) => ({ handle: unit.handle, use }));
+      yield { type: 'finish' as const, message: { role: 'assistant' as const, content: [{ type: 'text' as const, text: JSON.stringify({ answers }) }], toolCalls: [] } };
+    });
+    const ix = new TestInstantiationService();
+    disposables.push(ix);
+    ix.stub(IBootstrapService, stubBootstrap('/tmp/kimi-code-memory-attribution-test'));
+    ix.stub(IConfigService, { get: <T,>() => undefined as T });
+    const identityDocs = new Map<string, unknown>();
+    ix.stub(IAtomicDocumentStore, {
+      get: async <T,>(_scope: string, key: string) => structuredClone(identityDocs.get(key)) as T | undefined,
+      set: async (_scope: string, key: string, value: unknown) => { identityDocs.set(key, structuredClone(value)); },
+    });
+    ix.set(IRequestIdentityCatalog, new SyncDescriptor(RequestIdentityCatalog));
+    ix.stub(IProviderService, { get: () => ({ requestIdentity: { preset: 'codex_compatible' } }) });
+    ix.stub(IModelService, { resolveId: () => undefined, get: () => undefined });
+    ix.stub(IAgentIdentity, { current: () => ({ displayName: undefined, slug: undefined, outboundUserAgent: 'synthetic-agent', thirdPartyUserAgent: undefined, requestHeaders: {}, upstreamRequestHeaders: {} }) });
+    ix.set(IPluginModelRequests, new SyncDescriptor(PluginModelRequests));
+    ix.stub(IRequestIdentityInstallation, { get: async () => 'inst-attribution' });
+    ix.stub(ISessionIndex, { get: async () => ({ id: 'synthetic-session', workspaceId: workspace, createdAt: 1_700_000_000_000, updatedAt: 1_700_000_000_000, archived: false }) });
+    ix.stub(IRequestAdmission, { acquire: async () => ({ release() {} }) });
+    ix.stub(IModelCatalog, { get: () => model, getRequester: () => ({ model, request }) });
+    ix.set(IMemorySelector, new SyncDescriptor(MemorySelector));
+    const selectorService = ix.get(IMemorySelector);
+    const memoryEntries = [entry('m0'), entry('m1'), entry('m2'), entry('m3')];
+    ix.stub(IMemoryStore, {
+      get: async (scope: unknown, id: string) => memoryEntries.find((item) => item.id === id && JSON.stringify(item.scope) === JSON.stringify(scope)),
+    });
+    const runAttribution: RequestAttribution = {
+      sessionId: 'synthetic-session',
+      agentId: 'main',
+      purpose: 'memory_advice',
+      logicalRequestId: 'logical-run',
+      waitBudget: { waitedMs: 0 },
+    };
+    const config = memoryAdvisorConfigSchema.parse({
+      selector: { protocol: 'chat_json', model: 'chosen' },
+      catalog_page_items: 1,
+      max_catalog_pages: 4,
+      judge_input_tokens: 340,
+    });
+    const advice = await runMemoryAdvice({
+      config,
+      view: { generation: 'g1', entries: [...memoryEntries] },
+      query: 'Synthetic task',
+      fingerprint: 'fingerprint',
+      selector: selectorService,
+      store: ix.get(IMemoryStore),
+      signal: new AbortController().signal,
+      attribution: runAttribution,
+      stats: selectorStats(),
+      status: advisorStatus('ready'),
+      record: () => undefined,
+    });
+    expect(advice.items).toHaveLength(4);
+    expect(attributions.length).toBeGreaterThanOrEqual(3);
+    expect(attributions).toHaveLength(8);
+    for (const captured of attributions) {
+      expect(captured.logicalRequestId).toBe('logical-run');
+      expect(captured.waitBudget).toBe(runAttribution.waitBudget);
+    }
   });
 
   it('uses System One criteria and probability answers, admission, provider credentials and real usage fields', async () => {

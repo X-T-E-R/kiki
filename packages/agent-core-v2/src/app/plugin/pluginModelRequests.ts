@@ -54,7 +54,7 @@ export class PluginModelRequests implements IPluginModelRequests {
     const provider = this.providers.get(model.providerName);
     const record = this.models.get(this.models.resolveId(model.id) ?? model.id);
     const policy = this.identities.resolveLayers(defaultOAuthRequestIdentity(provider), this.config.get<RequestIdentityPolicy | undefined>(REQUEST_IDENTITY_SECTION), provider?.requestIdentity, record?.requestIdentity);
-    const logicalRequestId = crypto.randomUUID();
+    const logicalRequestId = params.attribution?.logicalRequestId ?? crypto.randomUUID();
     const snapshot = await context.snapshot({ turnKey: `${purpose}:${logicalRequestId}`, logicalIdKind: policy.lineage.format === 'codex' ? 'uuidv7' : 'uuidv4', turnIndex: policy.request.turnIndex === 'agent_session' });
     const kimi = model.providerType !== undefined && (this.protocolAdapters?.current?.providerDefinition?.(model.providerType) ?? getProviderDefinition(model.providerType))?.requestIdentityDeviceHeaders === true;
     const host = this.identity.current();
@@ -86,7 +86,7 @@ export class PluginModelRequests implements IPluginModelRequests {
       ...params, headers: projection.headers, requestIdentity: projection.wire,
       cacheKey: params.cacheKey ?? projection.cacheKey, requestParams: { ...params.requestParams, ...projection.params },
       onRequestAttempt: () => { attempted = true; params.onRequestAttempt?.(); },
-      attribution: { logicalRequestId, sessionId: context.sessionId, agentId: context.agentId, parentAgentId: context.parentAgentId, purpose, waitBudget: { waitedMs: 0 } },
+      attribution: { logicalRequestId, sessionId: context.sessionId, agentId: context.agentId, parentAgentId: context.parentAgentId, purpose, waitBudget: params.attribution?.waitBudget ?? { waitedMs: 0 } },
     };
     try {
       for await (const event of requestModelWithRetry(requester, input, signal, requestParams, () => this.config.get<RetryConfig | undefined>(RETRY_SECTION))) {

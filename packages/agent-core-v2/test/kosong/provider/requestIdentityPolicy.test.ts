@@ -812,9 +812,10 @@ describe('codex 0.177.3 wire parity', () => {
     expect(typeof trigger).toBe('string');
     const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u;
     expect(trigger as string).not.toMatch(loneSurrogate);
+    expect((trigger as string).isWellFormed()).toBe(true);
     expect(Array.from(trigger as string)).toHaveLength(128);
     const count = (needle: string) => raw.split(needle).length - 1;
-    expect(count('\\ud83d')).toBe(count('\\ude00'));
-    expect(count('\\ud83d')).toBeGreaterThan(0);
+    expect(count('\\ud83d')).toBe(128);
+    expect(count('\\ude00')).toBe(128);
   });
 });

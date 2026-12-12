@@ -350,7 +350,8 @@ function toAsciiJsonString(value: unknown): string {
   return JSON.stringify(value).replaceAll(/[^\u0020-\u007E]/gu, (ch) => {
     let escaped = '';
     for (let index = 0; index < ch.length; index += 1) {
-      escaped += `\\u${ch.codePointAt(index).toString(16).padStart(4, '0')}`;
+      // oxlint-disable-next-line unicorn/prefer-code-point
+      escaped += `\\u${ch.charCodeAt(index).toString(16).padStart(4, '0')}`;
     }
     return escaped;
   });
