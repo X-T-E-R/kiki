@@ -505,6 +505,7 @@ export const agentPromptChannelSchema = /* @__PURE__ */ z.object({
   sources: z.array(agentPromptSourceSchema).readonly(),
   anchor_steps: z.number().int().positive().optional(),
   anchor_scope: z.enum(['session', 'turn']).optional(),
+  anchor_delivery: z.enum(['replace', 'reminder']).optional(),
 });
 export const agentPromptRequestSchema = /* @__PURE__ */ z.object({
   system_prompt_hash: z.string(),

@@ -243,9 +243,11 @@ describe('AgentModelSteeringService', () => {
       const snapshots = memory.get().filter((message) => message.origin?.kind === 'injection' && message.origin.variant === 'runtime_snapshot');
       expect(snapshots).toHaveLength(1);
       expect(snapshots[0]!.content).toEqual([{ type: 'text', text: expect.stringContaining('## Space') }]);
+      const capabilityDeltas = memory.get().filter((message) => message.origin?.kind === 'injection' && message.origin.variant === 'capability_delta');
       const initialTail = [
         expect.objectContaining({ role: 'user', content: [{ type: 'text', text: 'Initial request' }] }),
         expect.objectContaining({ role: 'user', content: snapshots[0]!.content }),
+        ...capabilityDeltas.map((delta) => expect.objectContaining({ role: 'user', content: delta.content })),
       ];
       if (configured) initialTail.push(expect.objectContaining({ role: 'user', content: [{ type: 'text', text: wrapSystemReminder('CLASSIFY THEN ACT') }] }));
       expect(scripted.calls[0]!.history.slice(-initialTail.length)).toEqual(initialTail);

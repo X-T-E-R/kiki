@@ -3529,6 +3529,7 @@ export interface AgentStateSnapshot {
         overlayMode?: 'replace' | 'persona' | 'append' | 'prepend' | 'wrap';
         anchorSteps?: number;
         anchorScope?: 'session' | 'turn';
+        anchorDelivery?: 'replace' | 'reminder';
         steeringOnTurn?: boolean;
         steeringOnInput?: boolean;
         steeringIntervalSteps?: number;
@@ -8010,6 +8011,7 @@ export interface AgentStateSnapshot {
             };
             anchor_steps?: number;
             anchor_scope?: 'session' | 'turn';
+            anchor_delivery?: 'replace' | 'reminder';
           }[];
           binding_revision?: string;
           disk_revision?: string;
@@ -8112,6 +8114,7 @@ export interface AgentStateSnapshot {
               overlayMode?: 'replace' | 'persona' | 'append' | 'prepend' | 'wrap';
               anchorSteps?: number;
               anchorScope?: 'session' | 'turn';
+              anchorDelivery?: 'replace' | 'reminder';
               steeringOnTurn?: boolean;
               steeringOnInput?: boolean;
               steeringIntervalSteps?: number;

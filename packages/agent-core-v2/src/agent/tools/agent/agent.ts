@@ -48,7 +48,7 @@ export const SubagentToolInputSchema = z.preprocess(
       .string()
       .optional()
       .describe(
-        'One of the available agent profiles (see "Available agent profiles" in this tool description). When omitted, an explicitly configured [subagent].default_profile is used; otherwise the built-in general-purpose subagent prompt is used. An explicitly blank default requires a target.',
+        'One of the available agent profiles (see the latest dispatch capability announcement in conversation history, or query AgentList({ view: "dispatch" }) when available). When omitted, an explicitly configured [subagent].default_profile is used; otherwise the built-in general-purpose subagent prompt is used. An explicitly blank default requires a target.',
       ),
     route: z
       .string()
@@ -191,8 +191,11 @@ export function mainProfileSubagentNotice(profileName: string): string {
 export interface ISubagentTool extends AgentTool<SubagentToolInput> {
   readonly _serviceBrand: undefined;
   dispatchCatalog(): import('./subagentCapabilities').SubagentCapabilityCatalog;
+  dispatchDirectorySnapshot(): import('./dispatchDirectory').AgentDispatchDirectorySnapshot;
+  queryDispatchDirectory(
+    query: import('./dispatchDirectory').DispatchCatalogQueryInput,
+  ): import('./dispatchDirectory').DispatchCatalogQueryOutput;
   visibleProfileDescriptions(): ReadonlyMap<string, { readonly line: string; readonly signature: string }>;
-  advertisedProfileDescriptions(): ReturnType<ISubagentTool['visibleProfileDescriptions']>;
 }
 
 export const ISubagentTool = createDecorator<ISubagentTool>('subagentTool');

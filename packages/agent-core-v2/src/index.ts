@@ -617,6 +617,8 @@ import '#/agent/tools/cron/cron-list/cronListTool';
 export * from '#/agent/tools/cron/cron-delete/cron-delete';
 import '#/agent/tools/cron/cron-delete/cronDeleteTool';
 export * from '#/agent/tools/cron/cronTool';
+export * from '#/agent/tools/clock/clock';
+import '#/agent/tools/clock/clockTool';
 
 import '#/app/shippedAgentProfiles/shippedAgentProfileSourceService';
 import '#/app/shippedAgentProfiles/shippedAgentProfileManagerService';
@@ -980,6 +982,8 @@ export * from '#/session/todo/sessionTodo';
 export * from '#/session/todo/sessionTodoService';
 export * from '#/agent/tools/todo-list/todo-list';
 import '#/agent/tools/todo-list/todoListTool';
+export * from '#/agent/tools/context-window/new-context-window';
+import '#/agent/tools/context-window/newContextWindowTool';
 export * from '#/tool/toolContract';
 export * from '#/tool/bash-rule-match';
 export * from '#/agent/toolExecutor/toolHooks';

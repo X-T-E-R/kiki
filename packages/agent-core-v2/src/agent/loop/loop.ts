@@ -45,6 +45,7 @@ export interface AfterStepContext extends BeforeStepContext {
   readonly usage: TokenUsage;
   readonly finishReason: FinishReason;
   readonly modelResponseCompleted?: boolean;
+  readonly toolCalls?: readonly import('#/kosong/contract/message').ToolCall[];
   stopTurn: boolean;
 }
 
@@ -222,6 +223,8 @@ export interface IAgentLoopService {
   settled(options?: { readonly rejectOnPersistenceFailure?: boolean }): Promise<void>;
 
   hasPendingRequests(): boolean;
+
+  hasPendingBoundaryRequests?(turnId?: number): boolean;
 
   registerLoopErrorHandler(
     handler: LoopErrorHandler,

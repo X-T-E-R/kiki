@@ -126,10 +126,13 @@ export class AgentContextInjectorService extends Service implements IAgentContex
     const priority = (name: string) => name === 'profile_capabilities_changed' || name === 'capabilities_rebuilt' ? -2
       : name === 'runtime_snapshot' ? -1 : name === 'agents_md' ? 1 : 0;
     const entries = [...this.entries].toSorted((a, b) => priority(a.name) - priority(b.name));
-    for (const entry of entries.filter((entry) => !entry.name.startsWith('hook_rule/'))) {
+    for (const entry of entries.filter((entry) => !entry.name.startsWith('hook_rule/') && entry.name !== 'model_steering')) {
       await this.injectEntry(entry, isNewTurn, parts, step, isCompactionRearm);
     }
     this.appendCapabilities(parts);
+    for (const entry of entries.filter((entry) => entry.name === 'model_steering')) {
+      await this.injectEntry(entry, isNewTurn, [], step, isCompactionRearm);
+    }
     for (const entry of entries.filter((entry) => entry.name.startsWith('hook_rule/'))) {
       await this.injectEntry(entry, isNewTurn, [], step, isCompactionRearm);
     }

@@ -21,15 +21,21 @@ import {
 } from '#/tool/toolContract';
 
 import { IFetchURLTool, type FetchURLInput } from './fetch-url';
+import '../web-search/nbSearchCapabilitiesService';
 import DESCRIPTION from './fetch-url.md?raw';
+
+const STATIC_FETCH_URL_RULES = [
+  'Native nb-search runtime; no Skill or CLI prerequisite.',
+  'URL selection: explicit pipeline > first matching user rule > enabled built-in rule > configured fetch chain. Only the selected ordered list is tried; a direct-only rule never adds a paid fallback.',
+  'Inline/file inputs do not use URL routing. Local/inline content stays subject to donor egress restrictions; file scopes do not bypass Kiki path admission.',
+  'Current fetch chains, inputs, pipelines, limits, and URL routing state are delivered in the latest FetchURL capability snapshot in conversation history; availability reflects the last successful probe, not a live provider health check.',
+].join(' ');
 
 export class FetchURLTool implements IFetchURLTool {
   declare readonly _serviceBrand: undefined;
   readonly name = 'FetchURL' as const;
   readonly foregroundPolicy = 'bounded_io' as const;
-  get description(): string {
-    return `${DESCRIPTION}\n\n${this.nbSearch.toolDescription('FetchURL')}`;
-  }
+  readonly description: string = `${DESCRIPTION}\n\n${STATIC_FETCH_URL_RULES}`;
   readonly parameters: Record<string, unknown> = nativeFetchParameters();
 
   constructor(

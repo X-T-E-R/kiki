@@ -762,6 +762,7 @@ merge_all_available_skills = true
     # overlay_mode: "append" | "prepend" | "wrap" | "persona" | "replace"
     # anchor_steps: integer
     # anchor_scope: "session" | "turn"
+    # anchor_delivery: "replace" | "reminder"
     # steering_on_turn: boolean
     # steering_on_input: boolean
     # steering_interval_steps: integer

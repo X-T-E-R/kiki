@@ -17,15 +17,20 @@ import {
 } from '#/tool/toolContract';
 
 import { IWebSearchTool, type WebSearchInput } from './web-search';
+import './nbSearchCapabilitiesService';
 import DESCRIPTION from './web-search.md?raw';
+
+const STATIC_WEB_SEARCH_RULES = [
+  'Native nb-search runtime; no Skill or CLI prerequisite.',
+  'Explicit lane/lanes/preset selection overrides the configured default. Invalid or unavailable selections fail without switching providers.',
+  'Current default lane, ready lanes, presets, and search limits are delivered in the latest WebSearch capability snapshot in conversation history; availability reflects the last successful probe, not a live provider health check.',
+].join(' ');
 
 export class WebSearchTool implements IWebSearchTool {
   declare readonly _serviceBrand: undefined;
   readonly name = 'WebSearch' as const;
   readonly foregroundPolicy = 'bounded_io' as const;
-  get description(): string {
-    return `${DESCRIPTION}\n\n${this.nbSearch.toolDescription('WebSearch')}`;
-  }
+  readonly description: string = `${DESCRIPTION}\n\n${STATIC_WEB_SEARCH_RULES}`;
   readonly parameters: Record<string, unknown> = nativeSearchParameters();
 
   constructor(@INbSearchService private readonly nbSearch: INbSearchService) {}

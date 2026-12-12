@@ -38,6 +38,7 @@ const PASSIVE_META_TOOLS = new Set([
   'TaskOutput',
   'TaskList',
   'AgentList',
+  'Clock',
   'TodoList',
   'MemoryRead',
   'MemorySearch',

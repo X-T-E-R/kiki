@@ -1,3 +1,11 @@
+import { resolveAgentProfileRoute } from '@kiki/agent-profiles/agentProfileRoute';
+import { appService, createTestAgent, InMemoryWireRecordPersistence, sessionServices } from '../../harness';
+import { IAgentLoopService } from '#/agent/loop/loop';
+import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
+import { capabilityDeltaParts } from '#/agent/contextInjector/capabilityDelta';
+import { ISessionAgentProfileCatalog } from '#/session/sessionAgentProfileCatalog/sessionAgentProfileCatalog';
+import { normalizeAgentProfile } from '#/app/agentProfileCatalog/agentProfileCatalog';
+import { ISubagentTool } from '#/agent/tools/agent/agent';
 import Ajv from 'ajv';
 import addFormats from 'ajv-formats';
 import { mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises';
@@ -1045,6 +1053,96 @@ describe('NbSearchService', () => {
       expect(service.toolDescription('FetchURL')).toBe(stableFetch);
     } finally {
       clock.mockRestore();
+    }
+  });
+
+  it('refreshes caller and per-tool capabilities on actual loop requests without changing the tools prefix', async () => {
+    const capabilities = structuredClone(CAPABILITIES);
+    const runtime = { search: vi.fn(), fetch: vi.fn(), capabilities: vi.fn().mockResolvedValue(capabilities) };
+    createRuntimeMock.mockReturnValue(runtime);
+    const service = ix.get(INbSearchService);
+    const persistence = new InMemoryWireRecordPersistence();
+    const parent = normalizeAgentProfile({ name: 'agent', main: true, systemPrompt: () => 'parent' });
+    let worker = normalizeAgentProfile({ name: 'worker', description: 'first role', modelAlias: 'mock-model', systemPrompt: () => '' });
+    let route = { id: 'quick', profile: 'worker', description: 'first route', modelAlias: 'mock-model', overriddenFields: [] };
+    const agent = createTestAgent({ persistence, initialConfig: { models: {
+      alternate: { provider: 'test-provider', model: 'alt', maxContextSize: 128000 },
+    } } }, appService(INbSearchService, service), sessionServices(reg => reg.definePartialInstance(ISessionAgentProfileCatalog, {
+      ready: Promise.resolve(), onDidChange: Event.None as Event<string>, getDefault: () => parent,
+      get: name => [parent, worker].find(profile => profile.name === name), list: () => [parent, worker], listRoutes: () => [route],
+      resolveSelection: input => {
+        const resolved = input.route === undefined ? undefined : resolveAgentProfileRoute({
+          ...route, path: '/routes/quick.md', promptMode: 'inherit', prompt: '',
+        }, worker);
+        return { profile: resolved?.effectiveProfile ?? worker, baseProfile: worker, route: resolved };
+      },
+    })));
+    try {
+      agent.configure({ tools: ['AgentRun', 'WebSearch', 'FetchURL'] });
+      const memory = agent.get(IAgentContextMemoryService);
+      const turn = async () => {
+        const start = memory.get().length;
+        agent.mockNextResponse({ type: 'text', text: 'done' });
+        await agent.rpc.prompt({ input: [{ type: 'text', text: 'inspect' }] });
+        await agent.untilTurnEnd();
+        await vi.waitFor(() => expect(agent.get(IAgentLoopService).status().state).toBe('idle'));
+        return memory.get().slice(start).flatMap(capabilityDeltaParts).map(part => part.content).join('\n');
+      };
+      const reload = () => configChanges.fire({ domain: NB_SEARCH_SECTION, source: 'set', previousValue: {}, value: {} });
+      const first = await turn();
+      expect(first).toContain('first role');
+      expect(first).toContain('first route');
+      expect(first).toContain('exa.search');
+      expect(first).toContain('direct.fetch -> jina.reader');
+      const call = agent.llmCalls[0]!;
+      expect(call.tools?.map(tool => tool.name)).toEqual(expect.arrayContaining(['AgentRun', 'WebSearch', 'FetchURL']));
+      expect(JSON.stringify(call.tools)).not.toMatch(/first role|first route|exa\.search|jina\.reader/);
+      expect(JSON.stringify(call.history)).toContain('first role');
+      const lookup = vi.spyOn(agent.get(ISubagentTool), 'queryDispatchDirectory');
+      worker = normalizeAgentProfile({ name: 'worker', description: 'new role', modelAlias: 'alternate', systemPrompt: () => '' });
+      route = { ...route, description: 'new route', modelAlias: 'alternate' };
+      capabilities.search.default_lane = undefined;
+      capabilities.search.lanes = [];
+      capabilities.search.limits.max_results = 7;
+      reload();
+      const second = await turn();
+      expect(second).toContain('new role');
+      expect(second).toContain('new route');
+      expect(second).toContain('alternate');
+      expect(second).toContain('Available search lanes:\n(none)');
+      expect(second).toContain('"max_results":7');
+      expect(second).not.toContain('FetchURL capabilities');
+      expect(lookup).not.toHaveBeenCalled();
+      const next = agent.llmCalls[1]!;
+      expect(next.systemPrompt).toBe(call.systemPrompt);
+      expect(JSON.stringify(next.tools)).toBe(JSON.stringify(call.tools));
+      expect(next.history.slice(0, call.history.length)).toEqual(call.history);
+      const hashes = persistence.records.filter(row => row.type === 'llm.request').map(row => row['toolsHash']);
+      expect(hashes).toEqual([expect.any(String), hashes[0]]);
+      capabilities.fetch.limits.max_redirects = 2;
+      reload();
+      const third = await turn();
+      expect(third).toContain('"max_redirects":2');
+      expect(third).not.toContain('WebSearch capabilities');
+      expect(await turn()).not.toMatch(/WebSearch capabilities|FetchURL capabilities|AgentRun directory/);
+      runtime.capabilities.mockRejectedValueOnce(new Error('sensitive failure details'));
+      reload();
+      const failed = await turn();
+      expect(failed).toContain('snapshot unavailable');
+      expect(failed).not.toContain('sensitive failure details');
+      reload();
+      expect(await turn()).toContain('direct.fetch -> jina.reader');
+      memory.applyCompaction({ summary: 'new window', compactedCount: memory.get().length, tokensBefore: 1000 });
+      expect(await turn()).toContain('AgentRun dispatch directory');
+      await agent.undoHistory(1);
+      expect(await turn()).toContain('new role');
+      await agent.rpc.setActiveTools({ names: ['WebSearch'] });
+      memory.applyCompaction({ summary: 'search only', compactedCount: memory.get().length, tokensBefore: 1000 });
+      const searchOnly = await turn();
+      expect(searchOnly).toContain('WebSearch capabilities');
+      expect(searchOnly).not.toMatch(/FetchURL capabilities|AgentRun dispatch directory/);
+    } finally {
+      await agent.dispose();
     }
   });
 

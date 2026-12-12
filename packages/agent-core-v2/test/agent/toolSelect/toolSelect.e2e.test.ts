@@ -618,16 +618,19 @@ describe('progressive tool disclosure end-to-end', () => {
     const worker = normalizeAgentProfile({ name: 'hot-worker', systemPrompt: () => 'Work on this task.' });
     catalog.setContribution('hot-profile', { profiles: [worker] }, 50);
     const notices = () => ctx.get(IAgentContextMemoryService).get().filter((message) => capabilitySourceMessage(message, 'agent_profile_changes') !== undefined);
-    expect(notices()).toHaveLength(0);
+    expect(notices()).toHaveLength(1);
+    expect(historyText(notices())).toContain('AgentRun dispatch directory');
+    expect(historyText(notices())).not.toContain('hot-worker');
     ctx.mockNextResponse({ type: 'text', text: 'second' });
     await ctx.rpc.prompt({ input: [{ type: 'text', text: 'second' }] });
     await ctx.untilTurnEnd();
-    expect(notices()).toHaveLength(1);
-    expect(historyText(notices())).toContain('hot-worker');
+    expect(notices()).toHaveLength(2);
+    expect(historyText(notices().slice(1))).toContain('hot-worker');
     const hidden = normalizeAgentProfile({ name: 'hidden-worker', private: true, systemPrompt: () => 'Internal.' });
     catalog.setContribution('hot-profile', { profiles: [worker, hidden] }, 50);
     await ctx.get(IAgentContextInjectorService).reconcileAllAtSafeBoundary();
-    expect(notices()).toHaveLength(1);
+    expect(notices()).toHaveLength(2);
+    expect(historyText(notices())).not.toContain('hidden-worker');
     expect(ctx.llmCalls[1]!.tools).toEqual(ctx.llmCalls[0]!.tools);
   });
 

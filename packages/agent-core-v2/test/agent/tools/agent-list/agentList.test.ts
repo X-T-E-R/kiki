@@ -23,6 +23,16 @@ import {
   COLLABORATION_TASK_NAME_LABEL,
 } from '#/session/agentCollaboration/registry';
 import { SUBAGENT_SECTION, type SubagentConfig } from '#/session/subagent/configSection';
+import { Event } from '#/_base/event';
+import { IAgentToolPolicyService } from '#/agent/toolPolicy/toolPolicy';
+import { ISubagentTool } from '#/agent/tools/agent/agent';
+import type { DispatchCatalogQueryOutput } from '#/agent/tools/agent/dispatchDirectory';
+import {
+  normalizeAgentProfile,
+  type AgentProfileRouteCatalogEntry,
+} from '#/app/agentProfileCatalog/agentProfileCatalog';
+import { ISessionAgentProfileCatalog } from '#/session/sessionAgentProfileCatalog/sessionAgentProfileCatalog';
+import { createTestAgent, sessionServices, type TestAgentContext } from '../../../harness';
 import { executeTool } from '../../../tools/fixtures/execute-tool';
 
 const signal = new AbortController().signal;
@@ -761,5 +771,242 @@ describe('AgentListTool', () => {
     ]);
     expect(raw.agents[0]).not.toHaveProperty('thinking_effort');
     expect(raw.agents[0]).not.toHaveProperty('context_tokens');
+  });
+});
+
+describe('AgentListTool view=dispatch', () => {
+  let ctx: TestAgentContext | undefined;
+
+  afterEach(async () => {
+    await ctx?.dispose();
+    ctx = undefined;
+  });
+
+  function dispatchText(output: unknown): string {
+    if (typeof output !== 'string') throw new TypeError('Expected a JSON dispatch receipt');
+    return output;
+  }
+
+  async function executeDispatch(
+    tool: IAgentListTool,
+    input: Partial<AgentListInput> = {},
+  ) {
+    return executeTool(tool, {
+      turnId: 1,
+      toolCallId: 'call_dispatch',
+      args: { include_finished: false, ...input, view: 'dispatch' },
+      signal,
+    });
+  }
+
+  it('fails closed when AgentRun is inactive or unavailable without scanning session metadata or tasks', async () => {
+    const metadataRead = vi.fn(async () => {
+      throw new Error('metadata.read must not be called in dispatch view');
+    });
+    const tasksList = vi.fn(() => {
+      throw new Error('tasks.list must not be called in dispatch view');
+    });
+
+    for (const active of [false, true]) {
+      const services = disposables.add(new TestInstantiationService());
+      services.stub(IAgentScopeContext, { agentId: 'main' });
+      services.stub(ISessionMetadata, { read: metadataRead });
+      services.stub(IAgentTaskService, { list: tasksList });
+      services.stub(IAgentLifecycleService, { get: () => undefined });
+      services.stub(IAgentToolPolicyService, { isToolActive: () => active });
+      services.set(IAgentListTool, new SyncDescriptor(AgentListTool));
+      const result = await executeDispatch(services.get(IAgentListTool));
+      expect(result.isError).toBe(true);
+      expect(result.output).toContain(active ? 'AgentRun is not available' : 'AgentRun is not active');
+      expect(metadataRead).not.toHaveBeenCalled();
+      expect(tasksList).not.toHaveBeenCalled();
+    }
+  });
+
+  it('enforces caller isolation, hard menu constraints, pagination, exact filters, and strict allowlist projection without leaking secrets', async () => {
+    const parent = normalizeAgentProfile({
+      name: 'agent',
+      description: 'Main orchestrator',
+      main: true,
+      allowedSubagents: ['explore', 'coder', 'locked'],
+      denySubagents: ['coder'],
+      preferredSubagents: ['explore'],
+      systemPrompt: () => 'TOP_SECRET_MAIN_PROMPT',
+    });
+    const explore = normalizeAgentProfile({
+      name: 'explore',
+      description: 'Fast codebase explorer',
+      whenToUse: 'Use for read-only lookups',
+      modelAlias: 'model/fast',
+      thinkingEffort: 'low',
+      sourcePath: '/internal/secret/explore.md',
+      endpoint: {
+        base_url: 'https://secret-internal.example.test/v1',
+        model: 'upstream-secret-model',
+        api_key: 'sk-super-secret-token',
+        api_key_env: 'SECRET_API_KEY_ENV',
+      },
+      systemPrompt: () => 'TOP_SECRET_EXPLORE_PROMPT',
+    });
+    const locked = normalizeAgentProfile({
+      name: 'locked',
+      description: 'Strict menu worker',
+      modelAlias: 'model/fast',
+      restrictModelsToMenu: true,
+      modelProfiles: [{ alias: 'model/fast', when: 'default' }],
+      systemPrompt: () => 'TOP_SECRET_LOCKED_PROMPT',
+    });
+    const coder = normalizeAgentProfile({
+      name: 'coder',
+      description: 'Denied coder profile',
+      modelAlias: 'model/smart',
+      systemPrompt: () => 'TOP_SECRET_CODER_PROMPT',
+    });
+    const forbidden = normalizeAgentProfile({
+      name: 'forbidden',
+      description: 'Outside allowed_subagents',
+      modelAlias: 'model/smart',
+      systemPrompt: () => 'TOP_SECRET_FORBIDDEN_PROMPT',
+    });
+    const privateOther = normalizeAgentProfile({
+      name: 'private-other',
+      description: 'Private profile belonging to another caller',
+      private: true,
+      modelAlias: 'model/smart',
+      systemPrompt: () => 'TOP_SECRET_PRIVATE_PROMPT',
+    });
+    const allProfiles = [parent, explore, locked, coder, forbidden, privateOther];
+    const routes: readonly AgentProfileRouteCatalogEntry[] = [
+      {
+        id: 'explore-fast', overriddenFields: [],
+        profile: 'explore',
+        description: 'Fast explore route',
+        whenToUse: 'Quick read-only scan',
+        modelAlias: 'model/fast',
+        thinkingEffort: 'low',
+      },
+      {
+        id: 'coder-route', overriddenFields: [],
+        profile: 'coder',
+        description: 'Route for denied coder',
+        modelAlias: 'model/smart',
+      },
+    ];
+    const catalog = {
+      _serviceBrand: undefined,
+      ready: Promise.resolve(),
+      onDidChange: Event.None as ISessionAgentProfileCatalog['onDidChange'],
+      get: (name: string) => allProfiles.find((profile) => profile.name === name),
+      getDefault: () => parent,
+      list: () => allProfiles.filter((profile) => profile.private !== true),
+      listRoutes: () => routes,
+      resolveSelection: (input: { readonly profile?: string; readonly route?: string }) => {
+        if (input.route !== undefined) {
+          const route = routes.find((entry) => entry.id === input.route);
+          if (route === undefined) throw new Error(`Unknown route ${input.route}`);
+          const base = allProfiles.find((profile) => profile.name === route.profile)!;
+          return {
+            profile: { ...base, modelAlias: route.modelAlias ?? base.modelAlias, thinkingEffort: route.thinkingEffort ?? base.thinkingEffort },
+            baseProfile: base,
+            route: { ...route, effectiveProfile: base },
+          };
+        }
+        const base = allProfiles.find((profile) => profile.name === input.profile)!;
+        return { profile: base, baseProfile: base };
+      },
+      inspect: () => undefined,
+      load: async () => {},
+      reload: async () => {},
+    };
+
+    ctx = createTestAgent(
+      {
+        initialConfig: {
+          models: {
+            'model/fast': { provider: 'test-provider', model: 'fast', maxContextSize: 128_000 },
+            'model/smart': { provider: 'test-provider', model: 'smart', maxContextSize: 128_000 },
+          },
+        },
+      },
+      sessionServices(reg => reg.definePartialInstance(ISessionAgentProfileCatalog, catalog)),
+    );
+    const metadataReadSpy = vi.spyOn(ctx.get(ISessionMetadata), 'read');
+    const tasksListSpy = vi.spyOn(ctx.get(IAgentTaskService), 'list');
+    ctx.get(IAgentProfileService).applyBindingSnapshot({
+      profileName: 'agent',
+      thinkingLevel: 'off',
+      systemPrompt: 'parent',
+      allowedSubagents: ['explore', 'coder', 'locked'],
+      denySubagents: ['coder'],
+      preferredSubagents: ['explore'],
+    });
+    expect(ctx.get(ISubagentTool)).toBeDefined();
+    const listTool = ctx.get(IAgentListTool);
+
+    const fullResult = await executeDispatch(listTool);
+    expect(fullResult).toMatchObject({ isError: false });
+    expect(metadataReadSpy).not.toHaveBeenCalled();
+    expect(tasksListSpy).not.toHaveBeenCalled();
+
+    const rawText = dispatchText(fullResult.output);
+    const snapshot = ctx.get(ISubagentTool).dispatchDirectorySnapshot();
+    expect(JSON.stringify([...snapshot.profiles, ...snapshot.routes])).not.toContain('secret-internal.example.test');
+    expect(rawText).not.toContain('upstream-secret-model');
+    expect(rawText).not.toContain('TOP_SECRET_');
+    expect(rawText).not.toContain('sk-super-secret-token');
+    expect(rawText).not.toContain('SECRET_API_KEY_ENV');
+    expect(rawText).not.toContain('secret-internal.example.test');
+    expect(rawText).not.toContain('/internal/secret/explore.md');
+
+    const full = JSON.parse(rawText) as DispatchCatalogQueryOutput;
+    expect(full.view).toBe('dispatch');
+    expect(full.caller.can_spawn_subagents).toBe(true);
+    expect(full.profiles.map((entry) => entry.profile)).toEqual(['explore', 'locked']);
+    expect(full.routes.map((entry) => entry.route)).toEqual(['explore-fast']);
+    const lockedItem = full.profiles.find((entry) => entry.profile === 'locked')!;
+    expect(lockedItem.restrict_models_to_menu).toBe(true);
+    expect(lockedItem.effective_model_aliases).toEqual(['model/fast']);
+
+    const paged = JSON.parse(dispatchText((await executeDispatch(listTool, { limit: 1, offset: 1 })).output)) as DispatchCatalogQueryOutput;
+    expect(paged.profiles.map((entry) => entry.profile)).toEqual(['locked']);
+    expect(paged.total_profiles).toBe(2);
+    expect(paged.offset).toBe(1);
+    expect(paged.limit).toBe(1);
+
+    const queried = JSON.parse(dispatchText((await executeDispatch(listTool, { query: 'strict menu' })).output)) as DispatchCatalogQueryOutput;
+    expect(queried.profiles.map((entry) => entry.profile)).toEqual(['locked']);
+    expect(queried.routes).toEqual([]);
+
+    const exactProfile = JSON.parse(dispatchText((await executeDispatch(listTool, { profile: 'explore' })).output)) as DispatchCatalogQueryOutput;
+    expect(exactProfile.profiles.map((entry) => entry.profile)).toEqual(['explore']);
+    expect(exactProfile.routes.map((entry) => entry.route)).toEqual(['explore-fast']);
+
+    const exactRoute = JSON.parse(dispatchText((await executeDispatch(listTool, { route: 'explore-fast' })).output)) as DispatchCatalogQueryOutput;
+    expect(exactRoute.routes.map((entry) => entry.route)).toEqual(['explore-fast']);
+    expect(exactRoute.profiles).toEqual([]);
+  });
+
+  it('returns empty dispatch targets with explicit note when can_spawn_subagents is false', async () => {
+    const parent = normalizeAgentProfile({ name: 'agent', main: true, canSpawnSubagents: false, systemPrompt: () => 'parent' });
+    ctx = createTestAgent(sessionServices(reg => reg.definePartialInstance(ISessionAgentProfileCatalog, {
+      ready: Promise.resolve(), onDidChange: Event.None as Event<string>, get: () => parent, getDefault: () => parent,
+      list: () => [parent], listRoutes: () => [],
+    })));
+    ctx.get(IAgentProfileService).applyBindingSnapshot({
+      profileName: 'agent',
+      thinkingLevel: 'off',
+      systemPrompt: 'parent',
+      canSpawnSubagents: false,
+    });
+    expect(ctx.get(ISubagentTool)).toBeDefined();
+
+    const result = await executeDispatch(ctx.get(IAgentListTool));
+    expect(result.isError).not.toBe(true);
+    const parsed = JSON.parse(dispatchText(result.output)) as DispatchCatalogQueryOutput;
+    expect(parsed.caller.can_spawn_subagents).toBe(false);
+    expect(parsed.profiles).toEqual([]);
+    expect(parsed.routes).toEqual([]);
+    expect(parsed.models).toEqual([]);
+    expect(parsed.note).toContain('can_spawn_subagents: false');
   });
 });

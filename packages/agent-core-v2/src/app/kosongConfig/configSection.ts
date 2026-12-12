@@ -413,6 +413,7 @@ const CognitionContentSchema = z.object({
   overlayMode: z.enum(['append', 'prepend', 'wrap', 'persona', 'replace']).optional(),
   anchorSteps: z.number().int().min(1).optional(),
   anchorScope: z.enum(['session', 'turn']).optional(),
+  anchorDelivery: z.enum(['replace', 'reminder']).optional(),
   steeringOnTurn: modelSteeringCadenceSchema.shape.steering_on_turn,
   steeringOnInput: modelSteeringCadenceSchema.shape.steering_on_input,
   steeringIntervalSteps: modelSteeringCadenceSchema.shape.steering_interval_steps,
