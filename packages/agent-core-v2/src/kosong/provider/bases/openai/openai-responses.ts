@@ -37,7 +37,7 @@ import type {
   StreamedMessagePart,
   ToolCall,
 } from '#/kosong/contract/message';
-import { extractText, isToolDeclarationOnlyMessage, isVacuousContentPart } from '#/kosong/contract/message';
+import { extractText, isToolDeclarationOnlyMessage, isVacuousContentPart, TRUNCATED_AUDIO_OMITTED_TEXT } from '#/kosong/contract/message';
 import type {
   ChatProvider,
   FinishReason,
@@ -679,6 +679,10 @@ function contentPartsToInputItems(parts: ContentPart[], audioIn: boolean): unkno
         });
         break;
       case 'audio_url': {
+        if (part.audioUrl.truncated === true) {
+          items.push({ type: 'input_text', text: TRUNCATED_AUDIO_OMITTED_TEXT });
+          break;
+        }
         const mapped = audioIn ? mapAudioUrlToInputItem(part.audioUrl.url) : null;
         items.push(mapped ?? { type: 'input_text', text: OMITTED_AUDIO_PLACEHOLDER });
         break;
@@ -716,6 +720,10 @@ function messageContentToFunctionOutputItems(content: ContentPart[], audioIn: bo
         items.push({ type: 'input_image', image_url: part.imageUrl.url });
         break;
       case 'audio_url': {
+        if (part.audioUrl.truncated === true) {
+          items.push({ type: 'input_text', text: TRUNCATED_AUDIO_OMITTED_TEXT });
+          break;
+        }
         const mapped = audioIn ? mapAudioUrlToInputItem(part.audioUrl.url) : null;
         items.push(mapped ?? { type: 'input_text', text: OMITTED_AUDIO_PLACEHOLDER });
         break;
@@ -966,6 +974,7 @@ function convertHistoryMessages(
         ...msg.content.filter(isMediaPart).flatMap((part): Record<string, unknown>[] => {
           if (part.type === 'image_url') return [{ type: 'input_image', image_url: part.imageUrl.url }];
           if (part.type === 'audio_url' && audioIn) {
+            if (part.audioUrl.truncated === true) return [{ type: 'input_text', text: TRUNCATED_AUDIO_OMITTED_TEXT }];
             const mapped = mapAudioUrlToInputItem(part.audioUrl.url);
             return mapped === null ? [] : [mapped];
           }
@@ -1799,7 +1808,8 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
           fallbackTransportDiagnostics = { ...transportDiagnostics(), transport: 'sse' };
           if (fullInput !== undefined) createParams['input'] = fullInput;
           delete createParams['previous_response_id'];
-          if (error.code !== 'responses_ws_capabilities_unsupported') {
+          if (error.code !== 'responses_ws_capabilities_unsupported' &&
+            fallbackTransportDiagnostics.webSocketCapabilityVersion !== null) {
             createParams['use_websocket'] = false;
           }
         }

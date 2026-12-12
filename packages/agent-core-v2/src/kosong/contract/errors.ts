@@ -439,6 +439,27 @@ const MEDIA_MODALITY_PATTERNS: readonly (readonly [RegExp, 'image' | 'video' | '
   [/(?:^|[^a-z0-9])image(?:[^a-z0-9]|$)/i, 'image'],
 ];
 
+const MEDIA_CORRUPTION_EVIDENCE_PATTERNS = [
+  /(?:image|video|audio|media)(?:\s+data)?\s+is\s+(?:empty|corrupted|malformed|invalid)/i,
+  /could not (?:process|decode) (?:the |input )?(?:image|video|audio|media)/i,
+  /unable to process (?:the |input )?(?:image|video|audio|media)/i,
+  /failed to decode (?:the )?(?:image|video|audio|media)/i,
+  /empty|corrupt|malform/i,
+  /expired|no longer available|cannot be retrieved/i,
+] as const;
+
+function hasMediaCorruptionEvidence(error: unknown): boolean {
+  const visited = new Set<object>();
+  let current: unknown = error;
+  while (typeof current === 'object' && current !== null && !visited.has(current)) {
+    visited.add(current);
+    const combined = serializedProviderErrorText(current);
+    if (MEDIA_CORRUPTION_EVIDENCE_PATTERNS.some((pattern) => pattern.test(combined))) return true;
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return false;
+}
+
 function extractErrorMediaModality(error: unknown): 'image' | 'video' | 'audio' | undefined {
   const matched = new Set<'image' | 'video' | 'audio'>();
   const visited = new Set<object>();
@@ -458,12 +479,13 @@ function extractErrorMediaModality(error: unknown): 'image' | 'video' | 'audio' 
 
 /**
  * Attributes a provider invalid-media rejection to the attachment URLs that should
- * be retried without. `persistent` names attachments safe to poison durably: a lone
- * non-conflicting attachment, or attachments the provider pinned through structured
- * URL fields. `isolate` names attachments that only share the error modality and must
- * be skipped for this request's retries without being poisoned for later turns. When
- * neither tier can attribute the rejection, both lists are empty and the original
- * error must surface unchanged.
+ * be retried without. `persistent` names attachments safe to poison durably: exact
+ * structured URL matches the provider pinned, or a lone attachment backed by
+ * explicit corruption or expiry evidence. `isolate` names attachments that only
+ * share the error modality — including format or protocol incompatibilities on a
+ * lone attachment — and must be skipped for this request's retries without being
+ * poisoned for later turns. When neither tier can attribute the rejection, both
+ * lists are empty and the original error must surface unchanged.
  */
 export function identifyPoisonedMediaUrls(
   error: unknown,
@@ -480,13 +502,21 @@ export function identifyPoisonedMediaUrls(
     }
     return [...result];
   };
+  const structuredUrls = collectStructuredErrorUrls(error);
   const modality = extractErrorMediaModality(error);
   if (attachments.length === 1) {
     const only = attachments[0]!;
+    if (structuredUrls.size > 0) {
+      if (only.urls.some((url) => url.length > 0 && structuredUrls.has(url))) {
+        return { persistent: collectUnique(attachments), isolate: [] };
+      }
+      return empty;
+    }
     if (modality !== undefined && only.kind !== undefined && only.kind !== modality) return empty;
-    return { persistent: collectUnique(attachments), isolate: [] };
+    if (hasMediaCorruptionEvidence(error)) return { persistent: collectUnique(attachments), isolate: [] };
+    if (modality !== undefined) return { persistent: [], isolate: collectUnique(attachments) };
+    return empty;
   }
-  const structuredUrls = collectStructuredErrorUrls(error);
   if (structuredUrls.size > 0) {
     const matched = attachments.filter((attachment) =>
       attachment.urls.some((url) => url.length > 0 && structuredUrls.has(url)),

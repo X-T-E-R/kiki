@@ -37,7 +37,7 @@ import {
   readProviderEventErrorCode,
   requestDeliveryProvenance,
 } from '#/kosong/contract/errors';
-import type { Message } from '#/kosong/contract/message';
+import { TRUNCATED_AUDIO_OMITTED_TEXT, type Message } from '#/kosong/contract/message';
 import type {
   ChatProvider,
   GenerateOptions,
@@ -5806,5 +5806,47 @@ describe('Responses native input_audio wire encoding', () => {
     const serialized = JSON.stringify(body);
     expect(serialized).not.toContain('input_video');
     expect(serialized).toContain('(video omitted: not supported by this provider)');
+  });
+
+  it('substitutes truncated audio with the omission placeholder in user and tool messages even when audioIn is enabled', async () => {
+    const provider = new OpenAIResponsesChatProvider({ model: 'gpt-5-codex', apiKey: 'sk-probe', audioIn: true });
+    const validMpegUrl = `data:audio/mpeg;base64,${VALID_B64}`;
+    const history: Message[] = [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'transcribe this' },
+          { type: 'audio_url', audioUrl: { url: validMpegUrl, truncated: true } },
+        ],
+        toolCalls: [],
+      },
+      {
+        role: 'assistant',
+        content: [],
+        toolCalls: [{ type: 'function', id: 'call_audio', name: 'ReadMediaFile', arguments: '{"path":"clip.mp3"}' }],
+      },
+      {
+        role: 'tool',
+        toolCallId: 'call_audio',
+        content: [
+          { type: 'text', text: 'clip transcript: ' },
+          { type: 'audio_url', audioUrl: { url: validMpegUrl, truncated: true } },
+        ],
+        toolCalls: [],
+      },
+    ];
+    const body = await captureResponsesBody(provider, undefined, history);
+    const input = body['input'] as Array<Record<string, unknown>>;
+    const userContent = input.find((item) => item['type'] === 'message' && item['role'] === 'user')!['content'] as Array<Record<string, unknown>>;
+    expect(userContent).toEqual([
+      { type: 'input_text', text: 'transcribe this' },
+      { type: 'input_text', text: TRUNCATED_AUDIO_OMITTED_TEXT },
+    ]);
+    const toolOutput = input.find((item) => item['type'] === 'function_call_output')!['output'] as Array<Record<string, unknown>>;
+    expect(toolOutput).toEqual([
+      { type: 'input_text', text: 'clip transcript: ' },
+      { type: 'input_text', text: TRUNCATED_AUDIO_OMITTED_TEXT },
+    ]);
+    expect(JSON.stringify(body)).not.toContain('input_audio');
   });
 });

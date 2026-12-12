@@ -1185,6 +1185,42 @@ describe('production Responses safe HTTP recovery', () => {
     } finally { transport.dispose(); }
   });
 
+  it('omits use_websocket from the HTTP fallback when the WebSocket upgrade is rejected before capability negotiation', async () => {
+    const httpBodies: RawObject[] = [];
+    const http = createServer((request, response) => {
+      if (request.method !== 'POST') {
+        response.writeHead(405).end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      request.on('data', (chunk: Buffer) => { chunks.push(chunk); });
+      request.on('end', () => {
+        httpBodies.push(JSON.parse(Buffer.concat(chunks).toString()) as RawObject);
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        response.end(`data: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_http', status: 'completed', output: responseOutput('HTTP fallback') } })}\n\n`);
+      });
+    });
+    http.on('upgrade', (_request, socket) => {
+      socket.write('HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n');
+      socket.end();
+    });
+    http.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => http.once('listening', () => resolve()));
+    const address = http.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${address.port}/v1`;
+    const transport = new ResponsesWebSocketTransport();
+    try {
+      const result = await generate(productionProvider(baseUrl), 'fresh instructions', [], [user('full question')], undefined, { responsesTransport: transport });
+      expect(result.message.content).toEqual([{ type: 'text', text: 'HTTP fallback' }]);
+      expect(httpBodies).toHaveLength(1);
+      expect(httpBodies[0]).not.toHaveProperty('use_websocket');
+    } finally {
+      transport.dispose();
+      http.closeAllConnections();
+      await new Promise<void>((resolve) => { http.close(() => resolve()); });
+    }
+  });
+
   it.each([1, 2])('uses a 1 MiB frame limit when v%i capabilities omit max_frame_bytes', async version => {
     const advertised = JSON.parse(version === 1 ? capabilities : capabilitiesV2) as RawObject;
     delete advertised['max_frame_bytes'];

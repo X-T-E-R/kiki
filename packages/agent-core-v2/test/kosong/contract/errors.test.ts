@@ -952,4 +952,48 @@ describe('identifyPoisonedMediaUrls', () => {
     ]);
     expect(attribution).toEqual({ persistent: [], isolate: [] });
   });
+
+  it('isolates the lone audio attachment for an unsupported format rejection without corrupting later turns', () => {
+    const error = media400(
+      'Unsupported audio format',
+      { error: { code: 'INVALID_ARGUMENT', message: 'Unsupported audio format' } },
+    );
+    const attribution = identifyPoisonedMediaUrls(error, [
+      { urls: ['https://example.test/clip.ogg'], kind: 'audio' },
+    ]);
+    expect(attribution).toEqual({ persistent: [], isolate: ['https://example.test/clip.ogg'] });
+  });
+
+  it('persistently poisons the lone attachment on explicit expiry evidence', () => {
+    const error = media400(
+      'INVALID_MEDIA: the audio file reference has expired and cannot be retrieved.',
+      { error: { code: 'INVALID_MEDIA', message: 'the audio file reference has expired and cannot be retrieved.' } },
+    );
+    const attribution = identifyPoisonedMediaUrls(error, [
+      { urls: ['https://example.test/clip.ogg'], kind: 'audio' },
+    ]);
+    expect(attribution).toEqual({ persistent: ['https://example.test/clip.ogg'], isolate: [] });
+  });
+
+  it('does not poison the lone attachment when a structured URL points elsewhere', () => {
+    const error = media400(
+      'INVALID_MEDIA: failed to decode image.',
+      { error: { code: 'INVALID_MEDIA', url: 'https://example.test/other.png' } },
+    );
+    const attribution = identifyPoisonedMediaUrls(error, [
+      { urls: ['https://example.test/only.png'], kind: 'image' },
+    ]);
+    expect(attribution).toEqual({ persistent: [], isolate: [] });
+  });
+
+  it('persistently poisons the lone attachment pinned by its own structured URL', () => {
+    const error = media400(
+      'INVALID_MEDIA: failed to decode image.',
+      { error: { code: 'INVALID_MEDIA', url: 'https://example.test/only.png' } },
+    );
+    const attribution = identifyPoisonedMediaUrls(error, [
+      { urls: ['https://example.test/only.png'], kind: 'image' },
+    ]);
+    expect(attribution).toEqual({ persistent: ['https://example.test/only.png'], isolate: [] });
+  });
 });

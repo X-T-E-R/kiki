@@ -3505,6 +3505,53 @@ describe('AgentLLMRequesterService 400 INVALID_MEDIA self-heal', () => {
     expect(poisonMarks).toEqual([]);
   });
 
+  it('isolates the lone audio attachment for a URL-less unsupported format rejection and never poisons it across turns', async () => {
+    const audioUrl = 'https://media.example.test/voice.ogg';
+    const calls = { value: 0 };
+    const poisonMarks: string[][] = [];
+    const observedMessages: Array<readonly Message[]> = [];
+    const baseResolver = makePoisoningResolver();
+    const observingResolver: IAgentMediaResolverService = {
+      ...baseResolver,
+      markMediaPoisoned(urls) {
+        poisonMarks.push([...urls]);
+        baseResolver.markMediaPoisoned?.(urls);
+      },
+    };
+    const baseRequester = createRequester(calls, invalidAudioFormat400(), [], undefined, {
+      capabilities: { ...capabilities, audio_in: true },
+    });
+    const capturingRequester: ModelRequester = {
+      ...baseRequester,
+      async *request(input, signal, params) {
+        observedMessages.push(input.messages);
+        yield* baseRequester.request(input, signal, params);
+      },
+    };
+    const { service } = createService(capturingRequester, undefined, {
+      contextMessages: [
+        { role: 'user', toolCalls: [], content: [{ type: 'audio_url', audioUrl: { url: audioUrl } }] },
+      ],
+      mediaResolver: observingResolver,
+    });
+
+    const firstTurn = await service.request({ source: { type: 'turn', turnId: 1, step: 1 } });
+    expect(firstTurn.message.content).toEqual([{ type: 'text', text: 'ok' }]);
+    expect(calls.value).toBe(2);
+    expect(poisonMarks).toEqual([]);
+    expect(observedMessages[0]![0]!.content[0]).toEqual({ type: 'audio_url', audioUrl: { url: audioUrl } });
+    expect(observedMessages[1]![0]!.content[0]).toEqual({
+      type: 'text',
+      text: '[media omitted: rejected by model provider as empty, corrupted, or unsupported]',
+    });
+
+    const secondTurn = await service.request({ source: { type: 'turn', turnId: 2, step: 1 } });
+    expect(secondTurn.message.content).toEqual([{ type: 'text', text: 'ok' }]);
+    expect(calls.value).toBe(3);
+    expect(poisonMarks).toEqual([]);
+    expect(observedMessages[2]![0]!.content[0]).toEqual({ type: 'audio_url', audioUrl: { url: audioUrl } });
+  });
+
   it('does not loop under KIKI_INFINITE_RETRY when 400 INVALID_MEDIA lacks retryable=false', async () => {
     const mediaCalls = { value: 0 };
     const { service: withMedia } = createService(
