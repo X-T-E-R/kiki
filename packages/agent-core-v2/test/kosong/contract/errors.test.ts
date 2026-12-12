@@ -24,6 +24,7 @@ import {
   isRetryableBufferedRequestError,
   isRetryableMalformedFunctionCallError,
   isRetryableMissingTerminalError,
+  isProviderInvalidMediaError,
   isStructuredQuotaExhaustedCode,
   markProviderEventError,
   markProviderHttpError,
@@ -782,5 +783,67 @@ describe('429 fail-fast primitives: retry-after-ms, x-should-retry, and structur
     expect(error).toBeInstanceOf(APIProviderRateLimitError);
     expect(error).not.toBeInstanceOf(APIProviderQuotaExhaustedError);
     expect(error.details).toMatchObject({ retryAfterMs: 44_083_000 });
+  });
+});
+
+describe('isProviderInvalidMediaError', () => {
+  it.each([
+    'invalid audio data',
+    'audio data is invalid',
+    'invalid_image_format',
+    'could not process the media',
+  ])('detects genuine media payload rejection: %s', (message) => {
+    expect(isProviderInvalidMediaError(new APIStatusError(400, message))).toBe(true);
+  });
+
+  it('detects structured media_type mismatches mentioning media', () => {
+    expect(
+      isProviderInvalidMediaError(
+        new APIStatusError(400, 'media_type mismatch: expected audio/wav but received audio/aac'),
+      ),
+    ).toBe(true);
+  });
+
+  it.each([
+    'unsupported content-encoding: dcz',
+    'content-encoding zstd is not supported by this upstream',
+    'the gzip decoder rejected this request',
+    'upstream does not support audio input',
+    'audio input is not supported',
+    'audio input not supported by this model',
+    'the image modality is not enabled for this deployment',
+    'model does not support input audio',
+    'context length exceeded',
+    'too many tokens in the request',
+    'maximum context window is 200000 tokens',
+    'token limit reached',
+  ])('does not misclassify capability/encoding/capacity rejection: %s', (message) => {
+    expect(isProviderInvalidMediaError(new APIStatusError(400, message))).toBe(false);
+  });
+
+  it('does not misclassify a gateway-wrapped 415 media-type refusal as a media payload error', () => {
+    expect(
+      isProviderInvalidMediaError(
+        new APIStatusError(400, '400 unsupported media type: upstream returned 415 for content-encoding dcz'),
+      ),
+    ).toBe(false);
+  });
+
+  it('ignores non-400 statuses even when the message mentions media', () => {
+    expect(isProviderInvalidMediaError(new APIStatusError(500, 'invalid audio data'))).toBe(false);
+  });
+
+  it('walks past a non-media wrapper to a genuine media-rejection cause', () => {
+    const cause = new APIStatusError(400, 'invalid audio data');
+    const wrapper = new APIStatusError(400, 'unsupported content-encoding: dcz');
+    (wrapper as { cause?: unknown }).cause = cause;
+    expect(isProviderInvalidMediaError(wrapper)).toBe(true);
+  });
+
+  it('returns false when nothing in the cause chain is a media rejection', () => {
+    const cause = new APIStatusError(400, 'unsupported content-encoding: dcz');
+    const wrapper = new APIStatusError(400, 'the request gzip encoding was rejected');
+    (wrapper as { cause?: unknown }).cause = cause;
+    expect(isProviderInvalidMediaError(wrapper)).toBe(false);
   });
 });

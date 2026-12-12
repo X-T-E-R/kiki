@@ -58,7 +58,7 @@ import {
 import '#/kosong/provider/bases/google-genai/index';
 import { GoogleGenAIChatProvider, GoogleGenAIStreamedMessage } from '#/kosong/provider/bases/google-genai/google-genai';
 import '#/kosong/provider/bases/openai/index';
-import { OpenAIResponsesChatProvider, OpenAIResponsesStreamedMessage } from '#/kosong/provider/bases/openai/openai-responses';
+import { OpenAIResponsesChatProvider, OpenAIResponsesStreamedMessage, mapAudioUrlToInputItem } from '#/kosong/provider/bases/openai/openai-responses';
 import { OpenAILegacyChatProvider, OpenAILegacyStreamedMessage } from '#/kosong/provider/bases/openai/openai-legacy';
 import { ReasoningKeyDialect } from '#/kosong/provider/bases/openai/reasoning-key';
 import {
@@ -1914,6 +1914,7 @@ async function captureGoogleBody(
 async function captureResponsesBody(
   provider: ChatProvider,
   options?: GenerateOptions,
+  history: Message[] = PROBE_HISTORY,
 ): Promise<Record<string, unknown>> {
   let captured: Record<string, unknown> | undefined;
   const client = sdkClient(provider) as { responses: { create: unknown } };
@@ -1921,7 +1922,7 @@ async function captureResponsesBody(
     captured = params as Record<string, unknown>;
     return Promise.resolve(responsesEventStream());
   });
-  await drain(await provider.generate('', [], PROBE_HISTORY, options));
+  await drain(await provider.generate('', [], history, options));
   if (captured === undefined) throw new Error('expected responses.create to be called');
   return captured;
 }
@@ -5615,5 +5616,154 @@ describe('Anthropic Message Threads (message-threads-2026-08-12)', () => {
     expect(recorded).toHaveLength(1);
     expect(recorded[0]!.body['thread']).toEqual({ type: 'create' });
     expect(classifyAnthropicThreadError(new Error('non-api'), 'create')).toEqual({ kind: 'passthrough' });
+  });
+});
+
+describe('Responses native input_audio wire encoding', () => {
+  const VALID_B64 = Buffer.from('RIFF-fixture-audio-bytes').toString('base64');
+
+  it.each([
+    ['audio/wav', 'audio/wav'],
+    ['audio/mpeg', 'audio/mpeg'],
+    ['audio/mp4', 'audio/mp4'],
+    ['audio/webm', 'audio/webm'],
+    ['audio/ogg', 'audio/ogg'],
+    ['audio/x-wav', 'audio/wav'],
+    ['audio/wave', 'audio/wav'],
+    ['audio/vnd.wave', 'audio/wav'],
+    ['audio/mp3', 'audio/mpeg'],
+    ['audio/m4a', 'audio/mp4'],
+    ['audio/x-m4a', 'audio/mp4'],
+    ['AUDIO/WAV', 'audio/wav'],
+  ])('maps %s to the canonical input_audio container %s', (inputMime, canonicalMime) => {
+    expect(mapAudioUrlToInputItem(`data:${inputMime};base64,${VALID_B64}`)).toEqual({
+      type: 'input_audio',
+      audio_url: `data:${canonicalMime};base64,${VALID_B64}`,
+    });
+  });
+
+  it.each([
+    `data:audio/wav;base64,${VALID_B64.slice(0, -3)}`,
+    `data:audio/wav;base64,${VALID_B64.slice(0, 2)}=`,
+    `data:audio/wav;base64,${VALID_B64}A`,
+    `data:audio/wav;base64,${VALID_B64.slice(0, -2)}!!`,
+    `data:audio/wav;base64,${VALID_B64}extra=padding`,
+    'data:audio/wav;base64,',
+    `data:audio/flac;base64,${VALID_B64}`,
+    `data:audio/aac;base64,${VALID_B64}`,
+    `data:audio/opus;base64,${VALID_B64}`,
+    `data:audio/wav,${VALID_B64}`,
+    `https://files.example.test/audio.wav`,
+    `kimi-file://audio/file-abc123`,
+    'data:;base64,AAAA',
+  ])('rejects unsendable audio url %s', (url) => {
+    expect(mapAudioUrlToInputItem(url)).toBeNull();
+  });
+
+  function audioHistory(url: string): Message[] {
+    return [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'transcribe this' },
+          { type: 'audio_url', audioUrl: { url } },
+        ],
+        toolCalls: [],
+      },
+    ];
+  }
+
+  it('serializes a user-message audio part as a native input_audio block in place', async () => {
+    const provider = new OpenAIResponsesChatProvider({ model: 'gpt-5-codex', apiKey: 'sk-probe' });
+    const body = await captureResponsesBody(provider, undefined, audioHistory(`data:audio/mpeg;base64,${VALID_B64}`));
+    const input = body['input'] as Array<Record<string, unknown>>;
+    const content = input.at(-1)!['content'] as Array<Record<string, unknown>>;
+    expect(content).toEqual([
+      { type: 'input_text', text: 'transcribe this' },
+      { type: 'input_audio', audio_url: `data:audio/mpeg;base64,${VALID_B64}` },
+    ]);
+  });
+
+  it('omits audio with an explicit placeholder when audioIn is disabled', async () => {
+    const provider = new OpenAIResponsesChatProvider({ model: 'gpt-5-codex', apiKey: 'sk-probe', audioIn: false });
+    const body = await captureResponsesBody(provider, undefined, audioHistory(`data:audio/mpeg;base64,${VALID_B64}`));
+    const input = body['input'] as Array<Record<string, unknown>>;
+    const content = input.at(-1)!['content'] as Array<Record<string, unknown>>;
+    expect(content).toEqual([
+      { type: 'input_text', text: 'transcribe this' },
+      { type: 'input_text', text: '(audio omitted: unsupported or unsendable audio source)' },
+    ]);
+    expect(JSON.stringify(content)).not.toContain('input_audio');
+  });
+
+  it('omits unsupported audio containers with a placeholder instead of forging a MIME', async () => {
+    const provider = new OpenAIResponsesChatProvider({ model: 'gpt-5-codex', apiKey: 'sk-probe' });
+    const body = await captureResponsesBody(provider, undefined, audioHistory(`data:audio/flac;base64,${VALID_B64}`));
+    const input = body['input'] as Array<Record<string, unknown>>;
+    const content = input.at(-1)!['content'] as Array<Record<string, unknown>>;
+    expect(content.at(-1)).toEqual({ type: 'input_text', text: '(audio omitted: unsupported or unsendable audio source)' });
+  });
+
+  it('keeps function_call_output audio in place with call_id and ordering', async () => {
+    const provider = new OpenAIResponsesChatProvider({ model: 'gpt-5-codex', apiKey: 'sk-probe' });
+    const wavUrl = `data:audio/wav;base64,${VALID_B64}`;
+    const mp3Url = `data:audio/mp3;base64,${VALID_B64}`;
+    const history: Message[] = [
+      { role: 'user', content: [{ type: 'text', text: 'process both clips' }], toolCalls: [] },
+      {
+        role: 'assistant',
+        content: [],
+        toolCalls: [
+          { type: 'function', id: 'call_first', name: 'ReadMediaFile', arguments: '{"path":"first.wav"}' },
+          { type: 'function', id: 'call_second', name: 'ReadMediaFile', arguments: '{"path":"second.mp3"}' },
+        ],
+      },
+      {
+        role: 'tool',
+        toolCallId: 'call_first',
+        content: [
+          { type: 'text', text: 'first clip transcript: ' },
+          { type: 'audio_url', audioUrl: { url: wavUrl } },
+          { type: 'text', text: 'end of first' },
+        ],
+        toolCalls: [],
+      },
+      {
+        role: 'tool',
+        toolCallId: 'call_second',
+        content: [{ type: 'audio_url', audioUrl: { url: mp3Url } }],
+        toolCalls: [],
+      },
+    ];
+    const body = await captureResponsesBody(provider, undefined, history);
+    const input = body['input'] as Array<Record<string, unknown>>;
+    const outputs = input.filter((item) => item['type'] === 'function_call_output');
+    expect(outputs.map((item) => item['call_id'])).toEqual(['call_first', 'call_second']);
+    expect(outputs[0]!['output']).toEqual([
+      { type: 'input_text', text: 'first clip transcript: ' },
+      { type: 'input_audio', audio_url: `data:audio/wav;base64,${VALID_B64}` },
+      { type: 'input_text', text: 'end of first' },
+    ]);
+    expect(outputs[1]!['output']).toEqual([
+      { type: 'input_audio', audio_url: `data:audio/mpeg;base64,${VALID_B64}` },
+    ]);
+    expect(JSON.stringify(body)).not.toContain('input_file');
+  });
+
+  it('keeps video parts omitted without forging input_video', async () => {
+    const provider = new OpenAIResponsesChatProvider({ model: 'gpt-5-codex', apiKey: 'sk-probe' });
+    const history: Message[] = [
+      {
+        role: 'user',
+        content: [
+          { type: 'video_url', videoUrl: { url: `data:video/mp4;base64,${VALID_B64}` } },
+        ],
+        toolCalls: [],
+      },
+    ];
+    const body = await captureResponsesBody(provider, undefined, history);
+    const serialized = JSON.stringify(body);
+    expect(serialized).not.toContain('input_video');
+    expect(serialized).toContain('(video omitted: not supported by this provider)');
   });
 });

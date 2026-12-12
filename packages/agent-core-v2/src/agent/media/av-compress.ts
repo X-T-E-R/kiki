@@ -40,6 +40,7 @@ export interface CompressAvOptions {
   readonly timeoutMs?: number;
   readonly runner?: AvCompressRunner;
   readonly allowWinGetFallback?: boolean;
+  readonly force?: boolean;
 }
 
 export interface CompressAvResult {
@@ -49,6 +50,7 @@ export interface CompressAvResult {
   readonly originalByteLength: number;
   readonly finalByteLength: number;
   readonly durationSeconds?: number;
+  readonly truncated?: boolean;
 }
 
 let configuredAvRunner: AvCompressRunner | undefined;
@@ -595,7 +597,7 @@ export async function compressAudioForModel(
 ): Promise<CompressAvResult> {
   options.signal?.throwIfAborted();
   const byteBudget = options.byteBudget ?? resolveAvInlineByteBudget();
-  if (bytes.length === 0 || bytes.length <= byteBudget) {
+  if (bytes.length === 0 || (bytes.length <= byteBudget && options.force !== true)) {
     return passthroughResult(bytes, mimeType);
   }
 
@@ -626,7 +628,7 @@ export async function compressAudioForModel(
       options.signal,
       allowWinGetFallback,
     ).catch(() => undefined);
-    let best: { readonly data: Uint8Array; readonly mimeType: string } | undefined;
+    let best: { readonly data: Uint8Array; readonly mimeType: string; readonly truncated: boolean } | undefined;
     let codec: 'libmp3lame' | 'aac' = 'libmp3lame';
 
     try {
@@ -654,7 +656,7 @@ export async function compressAudioForModel(
       options.signal?.throwIfAborted();
       const pass1Bytes = await readNonEmptyFile(mp3Pass1Path);
       if (pass1Bytes !== undefined) {
-        best = { data: pass1Bytes, mimeType: 'audio/mpeg' };
+        best = { data: pass1Bytes, mimeType: 'audio/mpeg', truncated: false };
       }
     } catch (error) {
       if (options.signal?.aborted === true || isAbortError(error)) throw createAbortError();
@@ -683,12 +685,12 @@ export async function compressAudioForModel(
       options.signal?.throwIfAborted();
       const aacBytes = await readNonEmptyFile(aacPass1Path);
       if (aacBytes !== undefined) {
-        best = { data: aacBytes, mimeType: 'audio/mp4' };
+        best = { data: aacBytes, mimeType: 'audio/mp4', truncated: false };
       }
     }
 
     if (best !== undefined && best.data.length <= byteBudget) {
-      if (best.data.length < bytes.length) {
+      if (best.data.length < bytes.length || options.force === true) {
         return {
           data: best.data,
           mimeType: best.mimeType,
@@ -729,6 +731,7 @@ export async function compressAudioForModel(
     } else {
       pass2AudioArgs.push('-b:a', '16k', '-fs', String(fsCap), pass2OutPath);
     }
+    const pass2UsedFsCap = durationSec === undefined;
     try {
       await runFfmpegCommand(
         binState,
@@ -739,13 +742,17 @@ export async function compressAudioForModel(
       options.signal?.throwIfAborted();
       const pass2Bytes = await readNonEmptyFile(pass2OutPath);
       if (pass2Bytes !== undefined && (best === undefined || pass2Bytes.length < best.data.length)) {
-        best = { data: pass2Bytes, mimeType: pass2Mime };
+        best = {
+          data: pass2Bytes,
+          mimeType: pass2Mime,
+          truncated: pass2UsedFsCap && pass2Bytes.length >= fsCap,
+        };
       }
     } catch (error) {
       if (options.signal?.aborted === true || isAbortError(error)) throw createAbortError();
     }
 
-    if (best !== undefined && best.data.length < bytes.length) {
+    if (best !== undefined && (best.data.length < bytes.length || options.force === true)) {
       return {
         data: best.data,
         mimeType: best.mimeType,
@@ -753,12 +760,51 @@ export async function compressAudioForModel(
         originalByteLength: bytes.length,
         finalByteLength: best.data.length,
         durationSeconds: durationSec,
+        ...(best.truncated ? { truncated: true } : {}),
       };
     }
     return passthroughResult(bytes, mimeType, durationSec);
   } catch (error) {
     if (options.signal?.aborted === true || isAbortError(error)) throw createAbortError();
     return passthroughResult(bytes, mimeType, durationSec);
+  } finally {
+    await rm(workDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/**
+ * Probes the duration of audio bytes with ffprobe, writing them to a temporary file.
+ * Returns undefined when ffprobe is unavailable or the bytes carry no readable duration.
+ */
+export async function probeAudioDurationSeconds(
+  bytes: Uint8Array,
+  mimeType: string,
+  options: CompressAvOptions = {},
+): Promise<number | undefined> {
+  options.signal?.throwIfAborted();
+  if (bytes.length === 0) return undefined;
+  const runner = options.runner ?? configuredAvRunner ?? defaultRunner;
+  const useDefaultRunner = runner === defaultRunner;
+  const allowWinGetFallback =
+    options.allowWinGetFallback ??
+    (useDefaultRunner && process.platform === 'win32' && !hasExplicitFfmpegPath(options.ffmpegPath));
+  const binState = { ffmpegPath: resolveFfmpegPath(options.ffmpegPath, allowWinGetFallback) };
+  const inputExt = mediaExtensionForMime(mimeType) ?? '.bin';
+  const workDir = await mkdtemp(join(tmpdir(), 'kiki-av-probe-'));
+  const inputPath = join(workDir, `input${inputExt}`);
+  try {
+    await writeFile(inputPath, bytes);
+    return await probeMediaDurationSeconds(
+      inputPath,
+      binState,
+      options.ffprobePath,
+      runner,
+      options.signal,
+      allowWinGetFallback,
+    );
+  } catch (error) {
+    if (options.signal?.aborted === true || isAbortError(error)) throw createAbortError();
+    return undefined;
   } finally {
     await rm(workDir, { recursive: true, force: true }).catch(() => undefined);
   }

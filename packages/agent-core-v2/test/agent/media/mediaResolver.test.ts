@@ -70,10 +70,10 @@ const UNFINALIZED_MP4_BYTES = Buffer.concat([
   Buffer.from([0x00, 0x00, 0x00, 0x10, 0x6d, 0x64, 0x61, 0x74, 1, 2, 3, 4, 5, 6, 7, 8]),
 ]);
 const VALID_WAV_BYTES = Buffer.concat([
-  Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt '),
+  Buffer.from('RIFF\u0024\u0000\u0000\u0000WAVEfmt '),
   Buffer.alloc(28),
 ]);
-const VALID_MP3_BYTES = Buffer.from('ID3\x03\x00\x00\x00fake-mp3');
+const VALID_MP3_BYTES = Buffer.from('ID3\u0003\u0000\u0000\u0000fake-mp3');
 const PNG_BYTES = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
   'base64',
@@ -299,7 +299,7 @@ describe('AgentMediaResolverService audio strategy', () => {
     const url = buildKimiFileUrl(FILE_ID);
     const message: Message = { role: 'user', toolCalls: [], content: [{ type: 'audio_url', audioUrl: { url, name: 'voice.amr' } }] };
     expect(firstPart(await service.resolve([message], requester({ audioIn: true })))).toEqual({
-      type: 'audio_url', audioUrl: { url: `data:audio/wav;base64,${bytes.toString('base64')}`, name: 'voice.wav' },
+      type: 'audio_url', audioUrl: { url: `data:audio/wav;base64,${bytes.toString('base64')}`, name: 'voice.wav', size: bytes.length },
     });
     expect(firstPart(await service.resolve([message], requester({ audioIn: false })))).toMatchObject({ type: 'text' });
     expect(firstPart([message])).toEqual({ type: 'audio_url', audioUrl: { url, name: 'voice.amr' } });
@@ -343,7 +343,7 @@ describe('AgentMediaResolverService audio strategy', () => {
     };
     expect(firstPart(await service.resolve([daemonMsg], requester({ audioIn: true })))).toEqual({
       type: 'audio_url',
-      audioUrl: { url: `data:audio/wav;base64,${wavB64}`, name: 'clip' },
+      audioUrl: { url: `data:audio/wav;base64,${wavB64}`, name: 'clip', size: wavBytes.length },
     });
 
     const canonicalInline: Message[] = [{
@@ -370,7 +370,7 @@ describe('AgentMediaResolverService audio strategy', () => {
   });
 
   it('resolves blobref:audio/... to data:audio/...;base64,... when audio_in is true and degrades when false or missing', async () => {
-    const audioBytes = Buffer.from('ID3\x03\x00\x00\x00fake-mp3');
+    const audioBytes = Buffer.from('ID3\u0003\u0000\u0000\u0000fake-mp3');
     const hash = 'a'.repeat(64);
     const blobs = blobStore();
     await blobs.put('agents/main/blobs', hash, audioBytes);
@@ -626,7 +626,7 @@ describe('AgentMediaResolverService video strategy', () => {
     const secondVideo = await res1.resolve([vMsg], req);
     expect(firstPart(firstVideo)).toEqual({
       type: 'video_url',
-      videoUrl: { url: `data:video/mp4;base64,${compressedVideo.toString('base64')}` },
+      videoUrl: { url: `data:video/mp4;base64,${compressedVideo.toString('base64')}`, size: compressedVideo.length },
     });
     expect(firstPart(secondVideo)).toEqual(firstPart(firstVideo));
 
@@ -634,7 +634,7 @@ describe('AgentMediaResolverService video strategy', () => {
     const secondAudio = await res1.resolve([aMsg], req);
     expect(firstPart(firstAudio)).toEqual({
       type: 'audio_url',
-      audioUrl: { url: `data:audio/mpeg;base64,${compressedAudio.toString('base64')}`, name: 'voice.wav' },
+      audioUrl: { url: `data:audio/mpeg;base64,${compressedAudio.toString('base64')}`, name: 'voice.wav', size: compressedAudio.length },
     });
     expect(firstPart(secondAudio)).toEqual(firstPart(firstAudio));
     expect(media.open).toHaveBeenCalledTimes(1);
@@ -652,7 +652,7 @@ describe('AgentMediaResolverService video strategy', () => {
     const fullResVideo = await res1.resolve([videoMessage(`${buildKimiFileUrl(FILE_ID)}?full_resolution=1`)], req);
     expect(firstPart(fullResVideo)).toEqual({
       type: 'video_url',
-      videoUrl: { url: `data:video/mp4;base64,${bigVideo.toString('base64')}` },
+      videoUrl: { url: `data:video/mp4;base64,${bigVideo.toString('base64')}`, size: bigVideo.length },
     });
     expect(runner.mock.calls.filter(([cmd]) => !cmd.includes('ffprobe')).length).toBe(2);
   });
@@ -1583,5 +1583,219 @@ describe('AgentMediaResolverService scoped registration', () => {
     );
 
     expect(firstPart(out)).toEqual({ type: 'image_url', imageUrl: { url: PNG_DATA_URL } });
+  });
+});
+
+describe('AgentMediaResolverService openai_responses audio contract', () => {
+  const FLAC_BYTES = Buffer.concat([Buffer.from('fLaC\u0000\u0000\u0000\u0022', 'latin1'), Buffer.alloc(64, 0x5a)]);
+  const AAC_BYTES = Buffer.concat([Buffer.from([0xff, 0xf1, 0x50, 0x80]), Buffer.alloc(64, 0x33)]);
+  const OPUS_BYTES = Buffer.concat([Buffer.from('OggS\u0000\u0002', 'latin1'), Buffer.alloc(64, 0x42)]);
+  const CONVERTED_MP3_BYTES = VALID_MP3_BYTES;
+  const CONVERTED_M4A_BYTES = makeValidMp4(8);
+
+  function responsesRequester(): ModelRequester {
+    return requester({ protocol: 'openai_responses', providerType: 'openai', audioIn: true });
+  }
+
+  function inlineAudio(bytes: Buffer, mime: string, durationSeconds?: number): Message {
+    return {
+      role: 'user',
+      toolCalls: [],
+      content: [{
+        type: 'audio_url',
+        audioUrl: {
+          url: `data:${mime};base64,${bytes.toString('base64')}`,
+          ...(durationSeconds === undefined ? {} : { durationSeconds }),
+        },
+      }],
+    };
+  }
+
+  function controlledRunner(options: {
+    durationText?: string;
+    failMp3?: boolean;
+    failAll?: boolean;
+    pass1Bytes?: Buffer;
+    pass2Bytes?: Buffer;
+    writeOutputs?: boolean;
+  }): ReturnType<typeof vi.fn<AvCompressRunner>> {
+    return vi.fn<AvCompressRunner>(async (cmd, args) => {
+      if (cmd.includes('ffprobe')) {
+        if (options.failAll === true) throw new Error('spawn ffprobe ENOENT');
+        return { stdout: options.durationText ?? '30\n', stderr: '' };
+      }
+      if (options.failAll === true) throw new Error('spawn ffmpeg ENOENT');
+      const codecIndex = args.indexOf('-c:a');
+      const codec = codecIndex >= 0 ? args[codecIndex + 1] : undefined;
+      if (codec === 'libmp3lame' && options.failMp3 === true) {
+        throw new Error('Unknown encoder libmp3lame');
+      }
+      if (options.writeOutputs === false) return { stdout: '', stderr: '' };
+      const outPath = args.at(-1)!;
+      const isPass2 = outPath.includes('pass2');
+      const payload = isPass2 ? options.pass2Bytes : options.pass1Bytes;
+      if (payload === undefined) return { stdout: '', stderr: '' };
+      await writeFile(outPath, codec === 'aac' && !isPass2 ? CONVERTED_M4A_BYTES : payload);
+      return { stdout: '', stderr: '' };
+    });
+  }
+
+  it.each([
+    ['flac', FLAC_BYTES, 'audio/flac'],
+    ['aac', AAC_BYTES, 'audio/aac'],
+  ])('remuxes raw %s through ffmpeg into a canonical container', async (_name, bytes, mime) => {
+    const runner = controlledRunner({ durationText: '12\n', pass1Bytes: CONVERTED_MP3_BYTES });
+    setConfiguredAvCompressRunner(runner);
+    const service = resolver(new Map());
+
+    const result = firstPart(await service.resolve([inlineAudio(bytes, mime)], responsesRequester()));
+
+    expect(result).toEqual({
+      type: 'audio_url',
+      audioUrl: {
+        url: `data:audio/mpeg;base64,${CONVERTED_MP3_BYTES.toString('base64')}`,
+        size: CONVERTED_MP3_BYTES.length,
+        mimeType: 'audio/mpeg',
+        durationSeconds: 12,
+      },
+    });
+    expect(runner.mock.calls.some(([cmd, args]) => !cmd.includes('ffprobe') && args.includes('libmp3lame'))).toBe(true);
+  });
+
+  it('rejects non-OggS bare opus bytes as corrupt instead of forging a container', async () => {
+    const runner = controlledRunner({ durationText: '12\n', pass1Bytes: CONVERTED_MP3_BYTES });
+    setConfiguredAvCompressRunner(runner);
+    const service = resolver(new Map());
+    const bareOpus = Buffer.alloc(80, 0x42);
+
+    const result = firstPart(await service.resolve([inlineAudio(bareOpus, 'audio/opus')], responsesRequester()));
+
+    expect(result).toEqual({
+      type: 'text',
+      text: '[audio omitted: the file or media data is empty, corrupted, or incomplete]',
+    });
+    expect(runner.mock.calls.filter(([cmd]) => !cmd.includes('ffprobe'))).toHaveLength(0);
+  });
+
+  it('passes Ogg-encapsulated opus through untouched as canonical audio/ogg', async () => {
+    const runner = controlledRunner({ durationText: '5\n' });
+    setConfiguredAvCompressRunner(runner);
+    const service = resolver(new Map());
+    const message = inlineAudio(OPUS_BYTES, 'audio/ogg');
+
+    const result = firstPart(await service.resolve([message], responsesRequester()));
+
+    expect(result).toEqual({
+      type: 'audio_url',
+      audioUrl: { url: `data:audio/ogg;base64,${OPUS_BYTES.toString('base64')}` },
+    });
+    expect(runner.mock.calls.filter(([cmd]) => !cmd.includes('ffprobe'))).toHaveLength(0);
+  });
+
+  it('falls back to the aac audio/mp4 output when libmp3lame is unavailable', async () => {
+    const runner = controlledRunner({ durationText: '12\n', failMp3: true, pass1Bytes: CONVERTED_MP3_BYTES });
+    setConfiguredAvCompressRunner(runner);
+    const service = resolver(new Map());
+
+    const result = firstPart(await service.resolve([inlineAudio(FLAC_BYTES, 'audio/flac')], responsesRequester()));
+
+    expect(result).toEqual({
+      type: 'audio_url',
+      audioUrl: {
+        url: `data:audio/mp4;base64,${CONVERTED_M4A_BYTES.toString('base64')}`,
+        size: CONVERTED_M4A_BYTES.length,
+        mimeType: 'audio/mp4',
+        durationSeconds: 12,
+      },
+    });
+  });
+
+  it('rejects with the unconvertible placeholder when ffmpeg is missing', async () => {
+    const runner = controlledRunner({ failAll: true });
+    setConfiguredAvCompressRunner(runner);
+    const service = resolver(new Map());
+
+    const result = firstPart(await service.resolve([inlineAudio(FLAC_BYTES, 'audio/flac')], responsesRequester()));
+
+    expect(result).toEqual({
+      type: 'text',
+      text: '[audio omitted: the audio format cannot be converted to a container the model accepts]',
+    });
+  });
+
+  it('passes canonical containers through untouched without invoking ffmpeg', async () => {
+    const runner = controlledRunner({ durationText: '5\n' });
+    setConfiguredAvCompressRunner(runner);
+    const service = resolver(new Map());
+    const message = inlineAudio(VALID_WAV_BYTES, 'audio/wav');
+
+    const result = firstPart(await service.resolve([message], responsesRequester()));
+
+    expect(result).toEqual({
+      type: 'audio_url',
+      audioUrl: { url: `data:audio/wav;base64,${VALID_WAV_BYTES.toString('base64')}` },
+    });
+    expect(runner.mock.calls.filter(([cmd]) => !cmd.includes('ffprobe'))).toHaveLength(0);
+  });
+
+  it('rejects audio over the 1200 second duration limit', async () => {
+    const runner = controlledRunner({ durationText: '1250\n' });
+    setConfiguredAvCompressRunner(runner);
+    const service = resolver(new Map());
+
+    const result = firstPart(await service.resolve([inlineAudio(VALID_WAV_BYTES, 'audio/wav')], responsesRequester()));
+
+    expect(result).toEqual({
+      type: 'text',
+      text: '[audio omitted: the audio exceeds the provider duration limit]',
+    });
+    expect(runner.mock.calls.filter(([cmd]) => !cmd.includes('ffprobe'))).toHaveLength(0);
+  });
+
+  it('honors the declared duration hint without probing', async () => {
+    const runner = controlledRunner({ durationText: '12\n' });
+    setConfiguredAvCompressRunner(runner);
+    const service = resolver(new Map());
+
+    const result = firstPart(await service.resolve([inlineAudio(VALID_WAV_BYTES, 'audio/wav', 1300)], responsesRequester()));
+
+    expect(result).toEqual({
+      type: 'text',
+      text: '[audio omitted: the audio exceeds the provider duration limit]',
+    });
+    expect(runner).not.toHaveBeenCalled();
+  });
+
+  it('rejects conversion output that still exceeds the 50 MiB byte limit', async () => {
+    const oversized = Buffer.alloc(60 * 1024 * 1024, 0x61);
+    const runner = controlledRunner({ durationText: '30\n', pass1Bytes: oversized });
+    setConfiguredAvCompressRunner(runner);
+    const service = resolver(new Map());
+
+    const result = firstPart(await service.resolve([inlineAudio(FLAC_BYTES, 'audio/flac')], responsesRequester()));
+
+    expect(result).toEqual({
+      type: 'text',
+      text: '[audio omitted: the audio exceeds the provider size limit]',
+    });
+  });
+
+  it('rejects -fs truncated output when the source duration is unknown', async () => {
+    const runner = controlledRunner({
+      durationText: 'N/A\n',
+      pass1Bytes: Buffer.alloc(300 * 1024, 0x61),
+      pass2Bytes: Buffer.alloc(256 * 1024, 0x62),
+    });
+    setConfiguredAvInlineByteBudget(100 * 1024);
+    setConfiguredAvCompressRunner(runner);
+    const service = resolver(new Map());
+
+    const result = firstPart(await service.resolve([inlineAudio(FLAC_BYTES, 'audio/flac')], responsesRequester()));
+
+    expect(result).toEqual({
+      type: 'text',
+      text: '[audio omitted: the compressed audio duration is unverifiable]',
+    });
+    expect(runner.mock.calls.some(([, args]) => args.includes('-fs'))).toBe(true);
   });
 });

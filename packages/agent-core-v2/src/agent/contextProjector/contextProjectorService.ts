@@ -63,9 +63,13 @@ export class AgentContextProjectorService implements IAgentContextProjectorServi
   ): readonly Message[] {
     let projected = this.projectWithTrace(messages, policy);
     const media = policy.media;
-    if (media === 'degraded') projected = degradeOlderMediaParts(projected, MEDIA_DEGRADE_KEEP_RECENT);
-    else if (media !== undefined) projected = stripMediaPartsBySnapshot(projected, media.strip);
-    else if (
+    if (media === 'degraded') {
+      projected = degradeOlderMediaParts(projected, MEDIA_DEGRADE_KEEP_RECENT);
+    } else if (media !== undefined && 'degrade' in media) {
+      projected = degradeOlderMediaParts(projected, MEDIA_DEGRADE_KEEP_RECENT, undefined, media.keepUrls);
+    } else if (media !== undefined) {
+      projected = stripMediaPartsBySnapshot(projected, media.strip);
+    } else if (
       policy.staleHeavyMedia === 'degrade' ||
       this.flags?.current?.enabled('degrade_stale_heavy_media') === true
     ) {
@@ -75,8 +79,11 @@ export class AgentContextProjectorService implements IAgentContextProjectorServi
     return projected;
   }
 
-  captureMediaStripSnapshot(messages: readonly ContextMessage[]): MediaStripSnapshot {
-    return captureMediaStripSnapshot(this.projectWithTrace(messages));
+  captureMediaStripSnapshot(
+    messages: readonly ContextMessage[],
+    excludeUrls?: ReadonlySet<string>,
+  ): MediaStripSnapshot {
+    return captureMediaStripSnapshot(this.projectWithTrace(messages), excludeUrls);
   }
 
   private projectWithTrace(

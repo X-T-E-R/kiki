@@ -27,6 +27,7 @@ registerProtocolBase({
         maxOutputTokens: config.providerOptions?.defaultMaxTokens,
         offEffort: config.providerOptions?.offEffort,
         convertError: traitConvertError(traits),
+        audioIn: config.capabilities?.audio_in,
       }),
     });
   },

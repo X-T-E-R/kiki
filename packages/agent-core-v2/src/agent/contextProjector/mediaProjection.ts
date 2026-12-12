@@ -83,14 +83,21 @@ function mediaStripSnapshotKeys(snapshot: MediaStripSnapshot): ReadonlySet<strin
 
 export function captureMediaStripSnapshot(
   messages: readonly Message[],
+  excludeUrls?: ReadonlySet<string>,
 ): MediaStripSnapshot {
   const keys = new Set<string>();
   for (const message of messages) {
     for (const part of message.content) {
-      if (isDegradableMediaPart(part)) keys.add(mediaStripKey(part));
+      if (!isDegradableMediaPart(part)) continue;
+      if (excludeUrls !== undefined && excludeUrls.has(mediaContainer(part).url)) continue;
+      keys.add(mediaStripKey(part));
     }
   }
   return Object.freeze({ keys }) as unknown as MediaStripSnapshot;
+}
+
+export function mediaStripSnapshotIsEmpty(snapshot: MediaStripSnapshot): boolean {
+  return mediaStripSnapshotKeys(snapshot).size === 0;
 }
 
 export function stripMediaPartsBySnapshot(
@@ -131,18 +138,24 @@ export function degradeOlderMediaParts(
   messages: readonly Message[],
   keepRecent: number,
   placeholders: MediaPlaceholderSet = MEDIA_DEGRADED_PLACEHOLDERS,
+  excludeUrls?: ReadonlySet<string>,
 ): readonly Message[] {
+  const isProtected = (part: ContentPart): boolean =>
+    excludeUrls !== undefined &&
+    isDegradableMediaPart(part) &&
+    excludeUrls.has(mediaContainer(part).url);
   const mediaCount = messages.reduce(
-    (count, message) => count + message.content.filter(isDegradableMediaPart).length,
+    (count, message) =>
+      count + message.content.filter((part) => isDegradableMediaPart(part) && !isProtected(part)).length,
     0,
   );
   let toDegrade = Math.max(0, mediaCount - keepRecent);
   if (toDegrade === 0) return messages;
 
   return messages.map((message) => {
-    if (toDegrade === 0 || !message.content.some(isDegradableMediaPart)) return message;
+    if (toDegrade === 0 || !message.content.some((part) => isDegradableMediaPart(part) && !isProtected(part))) return message;
     const content = message.content.map((part): ContentPart => {
-      if (toDegrade === 0 || !isDegradableMediaPart(part)) return part;
+      if (toDegrade === 0 || !isDegradableMediaPart(part) || isProtected(part)) return part;
       toDegrade -= 1;
       return { type: 'text', text: placeholders[part.type] };
     });

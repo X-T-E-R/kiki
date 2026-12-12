@@ -168,8 +168,9 @@ const history: Message[] = [
 type ProjectionKind = 'normal' | 'strict' | 'degraded' | 'stripped';
 
 function classifyProjectionPolicy(policy: ProjectionPolicy | undefined): ProjectionKind {
-  if (typeof policy?.media === 'object') return 'stripped';
-  if (policy?.media === 'degraded') return 'degraded';
+  const media = policy?.media;
+  if (typeof media === 'object' && media !== null && 'strip' in media) return 'stripped';
+  if (media === 'degraded' || (typeof media === 'object' && media !== null && 'degrade' in media)) return 'degraded';
   if (policy?.structure === 'strict') return 'strict';
   return 'normal';
 }
@@ -437,7 +438,7 @@ function createService(
     resolveBridgeCall: (call) => call,
     ...options.toolSelect,
   };
-  const testSnapshot = Object.freeze({}) as MediaStripSnapshot;
+  const testSnapshot = Object.freeze({ keys: new Set(['stub-media-key']) }) as unknown as MediaStripSnapshot;
   const events: Event2[] = [];
   ix.set(IEventBus, new SyncDescriptor(EventBusService));
   const eventBus = ix.get(IEventBus);
@@ -3654,9 +3655,10 @@ describe('AgentLLMRequesterService media-degraded resend', () => {
     ).toEqual([undefined, 'media-degraded', 'media-stripped', 'media-stripped']);
   });
 
-  it('keeps new recovery media visible on later snapshot-stripped steps', async () => {
+  it('strips only historical media and keeps current-turn media visible on later snapshot-stripped steps', async () => {
     const calls = { value: 0 };
     const capturedInputs: ModelRequestInput[] = [];
+    const historyUrl = 'data:image/png;base64,HISTORICAL';
     const oldUrl = 'data:image/png;base64,REJECTED';
     const newUrl = 'data:image/png;base64,SMALL';
     const imageMessage = (url: string, id: string): Message => ({
@@ -3675,11 +3677,12 @@ describe('AgentLLMRequesterService media-degraded resend', () => {
     );
 
     await service.request({
-      messages: [imageMessage(oldUrl, 'rejected-id')],
+      messages: [imageMessage(historyUrl, 'history-id'), imageMessage(oldUrl, 'rejected-id')],
       source: { type: 'turn', turnId: 1, step: 1 },
     });
     await service.request({
       messages: [
+        imageMessage(historyUrl, 'history-id'),
         imageMessage(oldUrl, 'rejected-id'),
         imageMessage(newUrl, 'recovery-id'),
       ],
@@ -3691,7 +3694,7 @@ describe('AgentLLMRequesterService media-degraded resend', () => {
       ?.messages.flatMap((message) => message.content)
       .filter((part) => part.type === 'image_url')
       .map((part) => part.imageUrl.url);
-    expect(visibleUrls).toEqual([newUrl]);
+    expect(visibleUrls).toEqual([oldUrl, newUrl]);
   });
 
   it('stops after the media-stripped request also receives 413', async () => {
@@ -3737,6 +3740,70 @@ describe('AgentLLMRequesterService media-degraded resend', () => {
       expect(projection.calls).toEqual(['normal']);
     }
   });
+
+  it('strips only historical media on the 413 strip resend and keeps current-turn audio visible', async () => {
+    const calls = { value: 0 };
+    const capturedInputs: ModelRequestInput[] = [];
+    const historyImageUrl = 'data:image/png;base64,HISTORICALIMAGE';
+    const currentAudioUrl = 'data:audio/mpeg;base64,CURRENTTURNAUDIO';
+    const imageMessage = (url: string, id: string): Message => ({
+      role: 'user',
+      content: [{ type: 'image_url', imageUrl: { url, id } }],
+      toolCalls: [],
+    });
+    const audioMessage = (url: string, id: string): Message => ({
+      role: 'user',
+      content: [{ type: 'audio_url', audioUrl: { url, id } }],
+      toolCalls: [],
+    });
+    const { service } = createService(
+      createRequester(calls, BODY_TOO_LARGE_413, [BODY_TOO_LARGE_413], capturedInputs, {
+        capabilities: { ...capabilities, audio_in: true },
+      }),
+      undefined,
+    );
+
+    await service.request({
+      messages: [imageMessage(historyImageUrl, 'history-id'), audioMessage(currentAudioUrl, 'current-id')],
+      source: { type: 'turn', turnId: 1, step: 1 },
+    });
+
+    expect(calls.value).toBe(3);
+    const firstParts = capturedInputs[0]!.messages.flatMap((message) => message.content);
+    expect(firstParts.filter((part) => part.type === 'image_url').map((part) => part.imageUrl.url)).toEqual([historyImageUrl]);
+    expect(firstParts.filter((part) => part.type === 'audio_url').map((part) => part.audioUrl.url)).toEqual([currentAudioUrl]);
+    const strippedParts = capturedInputs.at(-1)!.messages.flatMap((message) => message.content);
+    expect(strippedParts.filter((part) => part.type === 'image_url')).toEqual([]);
+    expect(strippedParts.some((part) => part.type === 'text' && part.text.includes('[image omitted for provider compatibility'))).toBe(true);
+    expect(strippedParts.filter((part) => part.type === 'audio_url').map((part) => part.audioUrl.url)).toEqual([currentAudioUrl]);
+  });
+
+  it('propagates 413 without a third resend when only current-turn media remains strippable', async () => {
+    const calls = { value: 0 };
+    const capturedInputs: ModelRequestInput[] = [];
+    const currentAudioUrl = 'data:audio/mpeg;base64,CURRENTTURNAUDIO';
+    const audioMessage: Message = {
+      role: 'user',
+      content: [{ type: 'audio_url', audioUrl: { url: currentAudioUrl, id: 'current-id' } }],
+      toolCalls: [],
+    };
+    const { service } = createService(
+      createRequester(calls, BODY_TOO_LARGE_413, [BODY_TOO_LARGE_413], capturedInputs, {
+        capabilities: { ...capabilities, audio_in: true },
+      }),
+      undefined,
+    );
+
+    await expect(
+      service.request({
+        messages: [audioMessage],
+        source: { type: 'turn', turnId: 1, step: 1 },
+      }),
+    ).rejects.toBe(BODY_TOO_LARGE_413);
+    expect(calls.value).toBe(2);
+    const degradedParts = capturedInputs.at(-1)!.messages.flatMap((message) => message.content);
+    expect(degradedParts.filter((part) => part.type === 'audio_url').map((part) => part.audioUrl.url)).toEqual([currentAudioUrl]);
+  });
 });
 
 describe('AgentLLMRequesterService combined recovery projections', () => {
@@ -3772,7 +3839,7 @@ describe('AgentLLMRequesterService combined recovery projections', () => {
     expect(policies).toEqual([
       { audio: 'omit_unsupported' },
       { audio: 'omit_unsupported', structure: 'strict' },
-      { audio: 'omit_unsupported', structure: 'strict', media: 'degraded' },
+      { audio: 'omit_unsupported', structure: 'strict', media: expect.objectContaining({ degrade: true }) },
       { audio: 'omit_unsupported', structure: 'strict', media: { strip: expect.anything() } },
     ]);
     await dispatcher.flush();
@@ -3809,8 +3876,8 @@ describe('AgentLLMRequesterService combined recovery projections', () => {
     expect(calls.value).toBe(3);
     expect(policies).toEqual([
       { audio: 'omit_unsupported' },
-      { audio: 'omit_unsupported', media: 'degraded' },
-      { audio: 'omit_unsupported', structure: 'strict', media: 'degraded' },
+      { audio: 'omit_unsupported', media: expect.objectContaining({ degrade: true }) },
+      { audio: 'omit_unsupported', structure: 'strict', media: expect.objectContaining({ degrade: true }) },
     ]);
   });
 });

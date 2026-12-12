@@ -634,3 +634,48 @@ describe('dictionary response ordering', () => {
     if (misses === 1) expect(observed[0]?.dictionary).toBe(digest(freshBody));
   });
 });
+
+
+describe('oversized request bodies', () => {
+  function oversizedBody(): Buffer {
+    const filler = Buffer.alloc(33 * 1024 * 1024);
+    for (let index = 0; index < filler.length; index += 4096) {
+      filler[index] = (index / 4096) % 251;
+    }
+    return Buffer.concat([
+      Buffer.from('{"model":"model-a","input":"'),
+      filler,
+      Buffer.from('"}'),
+    ]);
+  }
+
+  it('sends an over-cap body as one uncompressed identity pass with exact bytes', async () => {
+    const transport = new RequestDictionaryTransport();
+    const server = fixtureFetch();
+    const oversized = oversizedBody();
+    expect(oversized.length).toBeGreaterThan(32 * 1024 * 1024);
+
+    const response = await transport.fetch(server.fetch, 'https://example.test/v1/responses', requestInit(), oversized);
+
+    expect(response.status).toBe(200);
+    expect(server.calls).toHaveLength(1);
+    expect(server.calls[0]?.encoding).toBeNull();
+    expect(server.calls[0]?.body.equals(oversized)).toBe(true);
+    expect(server.calls[0]?.decoded.equals(oversized)).toBe(true);
+  });
+
+  it('does not retry an oversized identity body after a marked 415', async () => {
+    const transport = new RequestDictionaryTransport();
+    const oversized = oversizedBody();
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      return new Response(null, { status: 415, headers: { 'x-portway-decode-error': '1' } });
+    };
+
+    const response = await transport.fetch(fetchImpl, 'https://example.test/v1/responses', requestInit(), oversized);
+
+    expect(response.status).toBe(415);
+    expect(calls).toBe(1);
+  });
+});

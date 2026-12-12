@@ -2842,3 +2842,94 @@ describe('ResponsesWebSocketTransport turn-boundary pre-rotation hardening', () 
     }
   });
 });
+
+describe('Responses WebSocket inline-media HTTP fallback routing', () => {
+  function audioUser(dataUrl: string, text = 'transcribe'): Message {
+    return {
+      role: 'user',
+      content: [
+        { type: 'text', text },
+        { type: 'audio_url', audioUrl: { url: dataUrl } },
+      ],
+      toolCalls: [],
+    };
+  }
+
+  const BIG_AUDIO_URL = `data:audio/mpeg;base64,${Buffer.alloc(900 * 1024, 0x61).toString('base64')}`;
+  const SMALL_AUDIO_URL = `data:audio/mpeg;base64,${Buffer.alloc(200 * 1024, 0x62).toString('base64')}`;
+
+  async function audioFallbackScenario(maxFrameBytes: number, audioUrl: string): Promise<{
+    gateway: Gateway;
+    transport: ResponsesWebSocketTransport;
+  }> {
+    const gateway = await createGateway((_body, socket) => {
+      sendNativeOutput(socket, `resp_ws_${gateway.frames.length}`, responseOutput('ws answer'));
+    }, v2Capabilities({ max_frame_bytes: maxFrameBytes }));
+    const transport = new ResponsesWebSocketTransport();
+    const provider = productionProvider(gateway.baseUrl);
+    const history: Message[] = [user('first question')];
+    await generate(provider, 'instructions', [], history, undefined, { responsesTransport: transport });
+    history.push(
+      { role: 'assistant', content: [{ type: 'text', text: 'ws answer' }], toolCalls: [] },
+      audioUser(audioUrl),
+    );
+    await generate(provider, 'instructions', [], history, undefined, { responsesTransport: transport });
+    return { gateway, transport };
+  }
+
+  it.each([
+    ['peer limit 960 KiB below the local 1 MiB cap', 960 * 1024],
+    ['peer limit 32 MiB above the local 1 MiB cap', 32 * 1024 * 1024],
+  ])('falls back to HTTP SSE for oversized inline media under %s', async (_label, maxFrameBytes) => {
+    const { gateway, transport } = await audioFallbackScenario(maxFrameBytes, BIG_AUDIO_URL);
+    try {
+      expect(gateway.frames).toHaveLength(1);
+      expect(gateway.httpRequests).toHaveLength(1);
+      const httpBody = gateway.httpRequests[0]!;
+      expect(httpBody).not.toHaveProperty('previous_response_id');
+      const input = httpBody['input'] as RawObject[];
+      const serialized = JSON.stringify(input);
+      expect(serialized).toContain(BIG_AUDIO_URL);
+      expect(serialized).toContain('input_audio');
+      expect(serialized).toContain('first question');
+      const wsOnlyInput = gateway.frames[0]!.body['input'] as unknown[];
+      expect(input.length).toBeGreaterThan((wsOnlyInput).length);
+      expect(transport.diagnostics()).toMatchObject({ webSocketFallbackReason: 'responses_websocket_frame_too_large' });
+    } finally { transport.dispose(); }
+  });
+
+  it('keeps small inline media frames on the websocket', async () => {
+    const { gateway, transport } = await audioFallbackScenario(32 * 1024 * 1024, SMALL_AUDIO_URL);
+    try {
+      expect(gateway.httpRequests).toHaveLength(0);
+      expect(gateway.frames).toHaveLength(2);
+      const deltaInput = gateway.frames[1]!.body['input'] as RawObject[];
+      expect(JSON.stringify(deltaInput)).toContain(SMALL_AUDIO_URL);
+      expect(JSON.stringify(deltaInput)).toContain('input_audio');
+    } finally { transport.dispose(); }
+  });
+
+  it('never replays an ambiguous in-flight failure over HTTP', async () => {
+    const gateway = await createGateway((body, socket) => {
+      if ((body['input'] as unknown[]).some((item) => JSON.stringify(item).includes('big audio'))) {
+        socket.send(JSON.stringify({ type: 'error', status: 500, error: { type: 'server_error', code: 'incomplete_stream', message: 'stream broke mid-response' } }));
+        return;
+      }
+      sendNativeOutput(socket, 'resp_ws_text', responseOutput('ws answer'));
+    }, v2Capabilities({ max_frame_bytes: 32 * 1024 * 1024 }));
+    const transport = new ResponsesWebSocketTransport();
+    try {
+      const provider = productionProvider(gateway.baseUrl);
+      const history: Message[] = [user('first question')];
+      await generate(provider, 'instructions', [], history, undefined, { responsesTransport: transport });
+      history.push(
+        { role: 'assistant', content: [{ type: 'text', text: 'ws answer' }], toolCalls: [] },
+        audioUser(SMALL_AUDIO_URL, 'big audio'),
+      );
+      await expect(
+        generate(provider, 'instructions', [], history, undefined, { responsesTransport: transport }),
+      ).rejects.toBeDefined();
+      expect(gateway.httpRequests).toHaveLength(0);
+    } finally { transport.dispose(); }
+  });
+});

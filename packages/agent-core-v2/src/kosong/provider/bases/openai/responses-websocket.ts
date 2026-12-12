@@ -93,6 +93,13 @@ type PrimedResponse = {
 
 const CAPABILITIES_HEADER = 'x-responses-websocket-capabilities';
 const DEFAULT_MAX_FRAME_BYTES = 1024 * 1024;
+
+/**
+ * Local frame ceiling applied to `response.create` frames that carry inline
+ * `data:` media, regardless of a higher advertised peer limit. Large media
+ * frames ride the HTTP SSE fallback instead of a fragile websocket frame.
+ */
+export const LOCAL_INLINE_MEDIA_FRAME_CAP_BYTES = 1024 * 1024;
 const CODEX_TURN_METADATA_HEADER = 'x-codex-turn-metadata';
 const CODEX_STABLE_TURN_METADATA_FIELDS = [
   'session_id',
@@ -120,6 +127,30 @@ const UNSUPPORTED_CONTROLS = [
 function asObject(value: unknown): RawObject | undefined {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
   return value as RawObject;
+}
+
+/**
+ * Returns true when any string value nested in the frame body starts with
+ * `data:`, i.e. the frame carries inline media bytes. Cyclic objects are
+ * tolerated through a seen-set even though they are not JSON-serializable.
+ */
+export function frameCarriesInlineMedia(body: unknown): boolean {
+  const seen = new Set<object>();
+  const stack: unknown[] = [body];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (typeof current === 'string') {
+      if (current.startsWith('data:')) return true;
+      continue;
+    }
+    if (current === null || typeof current !== 'object') continue;
+    if (seen.has(current)) continue;
+    seen.add(current);
+    for (const value of Object.values(current)) {
+      stack.push(value);
+    }
+  }
+  return false;
 }
 
 function readString(value: unknown): string | undefined {
@@ -1256,9 +1287,12 @@ export class ResponsesWebSocketTransport {
     const frame = exactJson(body);
     if (frame === undefined) throw new ResponsesWebSocketError('Responses WebSocket request is not JSON serializable.', 'invalid_request');
     const bytes = Buffer.byteLength(frame);
+    const effectiveMaxFrameBytes = frameCarriesInlineMedia(body)
+      ? Math.min(LOCAL_INLINE_MEDIA_FRAME_CAP_BYTES, capabilities.max_frame_bytes)
+      : capabilities.max_frame_bytes;
     this._lastFrameBytes = bytes;
     this._lastMaxFrameBytes = capabilities.max_frame_bytes;
-    if (bytes > capabilities.max_frame_bytes) {
+    if (bytes > effectiveMaxFrameBytes) {
       throw new ResponsesWebSocketError(
         'Responses WebSocket response.create frame exceeds the advertised limit.',
         'responses_websocket_frame_too_large',

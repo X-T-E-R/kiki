@@ -286,6 +286,25 @@ const PROVIDER_INVALID_MEDIA_PATTERNS = [
   /invalid (?:image|video|audio|media)(?: data| type| format)?/i,
 ] as const;
 
+const PROVIDER_NON_MEDIA_REJECTION_PATTERNS = [
+  /content-encoding/i,
+  /\bzstd\b/i,
+  /\bdcz\b/i,
+  /\bgzip\b/i,
+  /\bdeflate\b/i,
+  /\b415\b/,
+  /not support audio input/i,
+  /audio input (?:is )?not supported/i,
+  /\bmodality\b/i,
+  /modalities/i,
+  /does not support (?:the )?(?:audio|input audio)/i,
+  /context length/i,
+  /context window/i,
+  /too many tokens/i,
+  /maximum context/i,
+  /token limit/i,
+] as const;
+
 function serializedProviderErrorText(current: object): string {
   const details = providerErrorMetadata(current);
   const message = current instanceof Error ? current.message : '';
@@ -335,6 +354,10 @@ export function isProviderInvalidMediaError(error: unknown): boolean {
       ? current.statusCode
       : (details['statusCode'] ?? details['upstreamStatus']);
     const combined = serializedProviderErrorText(current);
+    if (PROVIDER_NON_MEDIA_REJECTION_PATTERNS.some((pattern) => pattern.test(combined))) {
+      current = current instanceof Error ? current.cause : undefined;
+      continue;
+    }
     const hasInvalidArgument = status === 400 || /\bINVALID_ARGUMENT\b/i.test(combined);
     if (
       hasInvalidArgument &&

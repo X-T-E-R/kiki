@@ -25,6 +25,11 @@ import {
   parseTraceId,
   providerStreamErrorDetails,
 } from '#/kosong/contract/errors';
+import { decodeValidatedBase64DataUrl } from '#/kosong/contract/dataUrl';
+import {
+  normalizeAudioMimeType,
+  RESPONSES_AUDIO_CONTAINER_MIMES,
+} from '#/kosong/contract/audioMime';
 import type {
   ContentPart,
   Message,
@@ -606,6 +611,7 @@ export interface OpenAIResponsesOptions {
   requestCompression?: RequestCompression;
   responsesWebSocket?: ResponsesWebSocketConfig;
   toolMessageConversion?: ToolMessageConversion | undefined;
+  audioIn?: boolean | undefined;
   clientFactory?: (auth: ProviderRequestAuth) => OpenAI;
   convertError?: (error: unknown) => ChatProviderError | undefined;
 }
@@ -645,10 +651,10 @@ function responseFormatToResponsesText(format: ResponseFormat): Record<string, u
   };
 }
 
-const OMITTED_AUDIO_PLACEHOLDER = '(audio omitted: unsupported audio format)';
+const OMITTED_AUDIO_PLACEHOLDER = '(audio omitted: unsupported or unsendable audio source)';
 const OMITTED_VIDEO_PLACEHOLDER = '(video omitted: not supported by this provider)';
 
-function contentPartsToInputItems(parts: ContentPart[]): unknown[] {
+function contentPartsToInputItems(parts: ContentPart[], audioIn: boolean): unknown[] {
   const items: unknown[] = [];
   for (const part of parts) {
     switch (part.type) {
@@ -665,7 +671,7 @@ function contentPartsToInputItems(parts: ContentPart[]): unknown[] {
         });
         break;
       case 'audio_url': {
-        const mapped = mapAudioUrlToInputItem(part.audioUrl.url);
+        const mapped = audioIn ? mapAudioUrlToInputItem(part.audioUrl.url) : null;
         items.push(mapped ?? { type: 'input_text', text: OMITTED_AUDIO_PLACEHOLDER });
         break;
       }
@@ -689,7 +695,7 @@ function contentPartsToOutputItems(parts: ContentPart[]): unknown[] {
   return items;
 }
 
-function messageContentToFunctionOutputItems(content: ContentPart[]): unknown[] {
+function messageContentToFunctionOutputItems(content: ContentPart[], audioIn: boolean): unknown[] {
   const items: unknown[] = [];
   for (const part of content) {
     switch (part.type) {
@@ -702,7 +708,7 @@ function messageContentToFunctionOutputItems(content: ContentPart[]): unknown[] 
         items.push({ type: 'input_image', image_url: part.imageUrl.url });
         break;
       case 'audio_url': {
-        const mapped = mapAudioUrlToInputItem(part.audioUrl.url);
+        const mapped = audioIn ? mapAudioUrlToInputItem(part.audioUrl.url) : null;
         items.push(mapped ?? { type: 'input_text', text: OMITTED_AUDIO_PLACEHOLDER });
         break;
       }
@@ -716,29 +722,20 @@ function messageContentToFunctionOutputItems(content: ContentPart[]): unknown[] 
   return items;
 }
 
-function mapAudioUrlToInputItem(url: string): unknown {
-  if (url.startsWith('data:audio/')) {
-    try {
-      const parts = url.split(',', 2);
-      if (parts.length !== 2 || parts[0] === undefined || parts[1] === undefined) return null;
-      const header = parts[0];
-      const b64 = parts[1];
-      const subtypePart = header.split('/')[1];
-      if (subtypePart === undefined) return null;
-      const [subtypeHead = ''] = subtypePart.split(';');
-      const subtype = subtypeHead.toLowerCase();
-      const ext =
-        subtype === 'mp3' || subtype === 'mpeg' ? 'mp3' : subtype === 'wav' ? 'wav' : null;
-      if (ext === null) return null;
-      return { type: 'input_file', file_data: b64, filename: `inline.${ext}` };
-    } catch {
-      return null;
-    }
-  }
-  if (url.startsWith('http://') || url.startsWith('https://')) {
-    return { type: 'input_file', file_url: url };
-  }
-  return null;
+/**
+ * Maps an inline audio data URL to the native Responses `input_audio` block.
+ * Only canonical container MIME types pass; anything else, any non-data URL,
+ * and invalid base64 return null so the caller can emit an omission placeholder.
+ */
+export function mapAudioUrlToInputItem(url: string): Record<string, unknown> | null {
+  const decoded = decodeValidatedBase64DataUrl(url);
+  if (decoded === null) return null;
+  const mime = normalizeAudioMimeType(decoded.mimeType);
+  if (!RESPONSES_AUDIO_CONTAINER_MIMES.has(mime)) return null;
+  return {
+    type: 'input_audio',
+    audio_url: `data:${mime};base64,${decoded.base64}`,
+  };
 }
 
 const OPENAI_RESPONSES_DEVELOPER_ROLE_MODELS = new Set([
@@ -768,6 +765,7 @@ function convertMessage(
   message: Message,
   modelName: string,
   toolMessageConversion: ToolMessageConversion,
+  audioIn: boolean,
 ): ResponseInputItem[] {
   let role: string = message.role;
   if (usesOpenAIResponsesDeveloperRole(modelName) && role === 'system') {
@@ -784,7 +782,7 @@ function convertMessage(
           ? TOOL_RESULT_MEDIA_PLACEHOLDER
           : text;
     } else {
-      output = messageContentToFunctionOutputItems(message.content);
+      output = messageContentToFunctionOutputItems(message.content, audioIn);
     }
     return [
       {
@@ -810,7 +808,7 @@ function convertMessage(
         });
       } else {
         result.push({
-          content: contentPartsToInputItems(pendingParts),
+          content: contentPartsToInputItems(pendingParts, audioIn),
           role,
           type: 'message',
         });
@@ -870,7 +868,7 @@ function convertMessage(
   return result;
 }
 
-function projectRepresentableResponseOutput(output: readonly unknown[], model: string, toolConversion: ToolMessageConversion): { input: readonly unknown[]; incremental: boolean } | undefined {
+function projectRepresentableResponseOutput(output: readonly unknown[], model: string, toolConversion: ToolMessageConversion, audioIn: boolean): { input: readonly unknown[]; incremental: boolean } | undefined {
   const expected: Message = { role: 'assistant', content: [], toolCalls: [] };
   let incremental = true;
   const append = (part: ContentPart): void => {
@@ -917,7 +915,7 @@ function projectRepresentableResponseOutput(output: readonly unknown[], model: s
       append({ type: 'think', think: text, encrypted: item['encrypted_content'] as string | undefined });
     }
   }
-  return { input: convertMessage(expected, model, toolConversion), incremental };
+  return { input: convertMessage(expected, model, toolConversion, audioIn), incremental };
 }
 
 function convertTool(tool: Tool): ResponseToolParam {
@@ -934,6 +932,7 @@ function convertHistoryMessages(
   history: readonly Message[],
   modelName: string,
   toolMessageConversion: ToolMessageConversion,
+  audioIn: boolean,
 ): unknown[] {
   const input: unknown[] = [];
   const pendingToolResultMedia: unknown[] = [];
@@ -953,10 +952,10 @@ function convertHistoryMessages(
     if (msg.role !== 'tool') {
       flushPendingMedia();
     }
-    input.push(...convertMessage(msg, modelName, toolMessageConversion));
+    input.push(...convertMessage(msg, modelName, toolMessageConversion, audioIn));
     if (msg.role === 'tool' && toolMessageConversion === 'extract_text') {
       pendingToolResultMedia.push(
-        ...messageContentToFunctionOutputItems(msg.content.filter(isMediaPart)),
+        ...messageContentToFunctionOutputItems(msg.content.filter(isMediaPart), audioIn),
       );
     }
   }
@@ -1565,6 +1564,7 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
   private readonly _offEffort: string | undefined;
   private readonly _generationKwargs: OpenAIResponsesGenerationKwargs;
   private readonly _toolMessageConversion: ToolMessageConversion;
+  private readonly _audioIn: boolean;
   private readonly _client: OpenAI | undefined;
   private readonly _httpClient: unknown;
   private readonly _clientFactory: ((auth: ProviderRequestAuth) => OpenAI) | undefined;
@@ -1585,6 +1585,7 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
     this._offEffort = options.offEffort;
     this._generationKwargs = {};
     this._toolMessageConversion = options.toolMessageConversion ?? null;
+    this._audioIn = options.audioIn !== false;
     this._httpClient = options.httpClient;
     this._clientFactory = options.clientFactory;
     this._convertErrorHook = options.convertError;
@@ -1621,7 +1622,7 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
       OPENAI_RESPONSES_TOOL_CALL_ID_POLICY,
     );
     input.push(
-      ...convertHistoryMessages(normalizedHistory, this._model, this._toolMessageConversion),
+      ...convertHistoryMessages(normalizedHistory, this._model, this._toolMessageConversion, this._audioIn),
     );
 
     let kwargs: Record<string, unknown> = { ...this._generationKwargs };
@@ -1767,13 +1768,13 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
             forceFullInput: options?.forceFullResponsesInput,
             auxiliaryNonCommitting: options?.responsesAuxiliaryNonCommitting,
             baselinePolicyKey: options?.responsesBaselinePolicyKey,
-            canonicalOutput: (output) => projectRepresentableResponseOutput(output, this._model, this._toolMessageConversion),
+            canonicalOutput: (output) => projectRepresentableResponseOutput(output, this._model, this._toolMessageConversion, this._audioIn),
             onFullInput: (input) => { fullInput = input; },
           });
           return guardRequestDelivery(new OpenAIResponsesStreamedMessage(response, true, this._convertErrorHook,
             options?.responsesAuxiliaryNonCommitting === true
               ? undefined
-              : (id, message) => transport.commitResponse(id, convertMessage(message, this._model, this._toolMessageConversion)), transportDiagnostics), true);
+              : (id, message) => transport.commitResponse(id, convertMessage(message, this._model, this._toolMessageConversion, this._audioIn)), transportDiagnostics), true);
         } catch (error) {
           if (isAbortError(error)) throw error;
           if (!(error instanceof ResponsesWebSocketError && error.safeHttpFallback)) {
@@ -1782,6 +1783,7 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
           }
           fallbackTransportDiagnostics = { ...transportDiagnostics(), transport: 'sse' };
           if (fullInput !== undefined) createParams['input'] = fullInput;
+          delete createParams['previous_response_id'];
         }
       }
       transportDiagnostics = fallbackTransportDiagnostics === undefined
