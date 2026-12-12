@@ -10,6 +10,7 @@ export interface IAgentMediaResolverService {
     requester: ModelRequester,
     signal?: AbortSignal,
     headers?: Readonly<Record<string, string>>,
+    isolateUrls?: ReadonlySet<string>,
   ): Promise<readonly Message[]>;
 
   markMediaPoisoned?(urlsOrKeys: Iterable<string>): void;

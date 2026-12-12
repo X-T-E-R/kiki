@@ -44,6 +44,8 @@ import {
   throwIfAbortError,
 } from '#/kosong/contract/errors';
 import { attachErrorDetails, Error2, markOpaqueCauseBoundary, readAttachedErrorDetails } from '#/_base/errors/errors';
+import { normalizeAudioMimeType } from '#/kosong/contract/audioMime';
+import { decodeValidatedBase64DataUrl } from '#/kosong/contract/dataUrl';
 import { RequestIdentityErrors } from '#/kosong/requestIdentity/errors';
 import type {
   ContentPart,
@@ -51,7 +53,7 @@ import type {
   StreamedMessagePart,
   ToolCall,
 } from '#/kosong/contract/message';
-import { isToolDeclarationOnlyMessage } from '#/kosong/contract/message';
+import { isToolDeclarationOnlyMessage, TRUNCATED_AUDIO_OMITTED_TEXT } from '#/kosong/contract/message';
 import type {
   ChatProvider,
   FinishReason,
@@ -346,13 +348,6 @@ const OMITTED_MEDIA_PLACEHOLDER = {
   audio_url: '(audio omitted: not supported by this provider)',
 } as const;
 
-const AUDIO_MIME_ALIASES: Readonly<Record<string, string>> = {
-  'audio/x-wav': 'audio/wav',
-  'audio/wave': 'audio/wav',
-  'audio/mp3': 'audio/mpeg',
-  'audio/x-m4a': 'audio/mp4',
-};
-
 const SUPPORTED_B64_AUDIO_TYPES = new Set([
   'audio/mpeg',
   'audio/wav',
@@ -364,11 +359,6 @@ const SUPPORTED_B64_AUDIO_TYPES = new Set([
   'audio/webm',
   'audio/x-ms-wma',
 ]);
-
-function normalizeAudioMimeType(raw: string): string {
-  const base = (raw.split(';', 1)[0] ?? '').trim().toLowerCase();
-  return AUDIO_MIME_ALIASES[base] ?? base;
-}
 
 const SUPPORTED_B64_VIDEO_TYPES = new Set([
   'video/mp4',
@@ -386,21 +376,19 @@ function imageUrlPartToAnthropic(
   acceptedImageMimes: ReadonlySet<string>,
 ): AnthropicImageBlock {
   if (url.startsWith('data:')) {
-    const withoutScheme = url.slice(5);
-    const parts = withoutScheme.split(';base64,', 2);
-    if (parts.length !== 2 || parts[0] === undefined || parts[1] === undefined) {
-      throw new ChatProviderError(`Invalid data URL for image: ${url}`);
+    const decoded = decodeValidatedBase64DataUrl(url);
+    if (decoded === null) {
+      throw new ChatProviderError('Invalid data URL for image.');
     }
-    const mediaType = parts[0];
-    const data = parts[1];
+    const mediaType = decoded.mimeType;
     if (!acceptedImageMimes.has(mediaType)) {
       throw new ChatProviderError(
-        `Unsupported media type for base64 image: ${mediaType}, url: ${url}`,
+        `Unsupported media type for base64 image: ${mediaType}`,
       );
     }
     return {
       type: 'image',
-      source: { type: 'base64', data, media_type: mediaType },
+      source: { type: 'base64', data: decoded.base64, media_type: mediaType },
     };
   }
   return {
@@ -411,21 +399,19 @@ function imageUrlPartToAnthropic(
 
 function videoUrlPartToAnthropic(url: string): AnthropicVideoBlock {
   if (url.startsWith('data:')) {
-    const withoutScheme = url.slice(5);
-    const parts = withoutScheme.split(';base64,', 2);
-    if (parts.length !== 2 || parts[0] === undefined || parts[1] === undefined) {
-      throw new ChatProviderError(`Invalid data URL for video: ${url}`);
+    const decoded = decodeValidatedBase64DataUrl(url);
+    if (decoded === null) {
+      throw new ChatProviderError('Invalid data URL for video.');
     }
-    const mediaType = parts[0];
-    const data = parts[1];
+    const mediaType = decoded.mimeType;
     if (!SUPPORTED_B64_VIDEO_TYPES.has(mediaType)) {
       throw new ChatProviderError(
-        `Unsupported media type for base64 video: ${mediaType}, url: ${url}`,
+        `Unsupported media type for base64 video: ${mediaType}`,
       );
     }
     return {
       type: 'video',
-      source: { type: 'base64', media_type: mediaType, data },
+      source: { type: 'base64', media_type: mediaType, data: decoded.base64 },
     };
   }
 
@@ -437,21 +423,19 @@ function videoUrlPartToAnthropic(url: string): AnthropicVideoBlock {
 
 function audioUrlPartToAnthropic(url: string): AnthropicAudioBlock {
   if (url.startsWith('data:')) {
-    const withoutScheme = url.slice(5);
-    const parts = withoutScheme.split(';base64,', 2);
-    if (parts.length !== 2 || parts[0] === undefined || parts[1] === undefined) {
-      throw new ChatProviderError(`Invalid data URL for audio: ${url}`);
+    const decoded = decodeValidatedBase64DataUrl(url);
+    if (decoded === null) {
+      throw new ChatProviderError('Invalid data URL for audio.');
     }
-    const mediaType = normalizeAudioMimeType(parts[0]);
-    const data = parts[1];
+    const mediaType = normalizeAudioMimeType(decoded.mimeType);
     if (!SUPPORTED_B64_AUDIO_TYPES.has(mediaType)) {
       throw new ChatProviderError(
-        `Unsupported media type for base64 audio: ${mediaType}, url: ${url}`,
+        `Unsupported media type for base64 audio: ${mediaType}`,
       );
     }
     return {
       type: 'audio',
-      source: { type: 'base64', media_type: mediaType, data },
+      source: { type: 'base64', media_type: mediaType, data: decoded.base64 },
     };
   }
 
@@ -492,7 +476,9 @@ function toolResultToBlock(
     } else if (part.type === 'video_url') {
       blocks.push(videoUrlPartToAnthropic(part.videoUrl.url));
     } else if (part.type === 'audio_url') {
-      if (audioIn) {
+      if (part.audioUrl.truncated === true) {
+        blocks.push({ type: 'text', text: TRUNCATED_AUDIO_OMITTED_TEXT });
+      } else if (audioIn) {
         blocks.push(audioUrlPartToAnthropic(part.audioUrl.url));
       } else {
         const placeholder = OMITTED_MEDIA_PLACEHOLDER[part.type];
@@ -595,7 +581,9 @@ function convertMessage(
     } else if (part.type === 'video_url') {
       blocks.push(videoUrlPartToAnthropic(part.videoUrl.url) as unknown as ContentBlockParam);
     } else if (part.type === 'audio_url') {
-      if (audioIn) {
+      if (part.audioUrl.truncated === true) {
+        blocks.push({ type: 'text', text: TRUNCATED_AUDIO_OMITTED_TEXT } satisfies TextBlockParam);
+      } else if (audioIn) {
         blocks.push(audioUrlPartToAnthropic(part.audioUrl.url) as unknown as ContentBlockParam);
       } else {
         const placeholder = OMITTED_MEDIA_PLACEHOLDER[part.type];

@@ -4,7 +4,8 @@ import { release as osRelease } from 'node:os';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { WebSocket, WebSocketServer } from 'ws';
-import { OpenAIResponsesChatProvider } from '#/kosong/provider/bases/openai/openai-responses';
+import { OpenAIResponsesChatProvider, OpenAIResponsesStreamedMessage } from '#/kosong/provider/bases/openai/openai-responses';
+import { Stream as OpenAIStream } from 'openai/core/streaming';
 import { OpenAILegacyChatProvider } from '#/kosong/provider/bases/openai/openai-legacy';
 import { AnthropicChatProvider } from '#/kosong/provider/bases/anthropic/anthropic';
 import { GoogleGenAIChatProvider } from '#/kosong/provider/bases/google-genai/google-genai';
@@ -168,7 +169,7 @@ const history: Message[] = [
 function mediaImageMessage(index: number): Message {
   return {
     role: 'user',
-    content: [{ type: 'image_url', imageUrl: { url: `data:image/png;base64,HISTORICAL${String(index)}` } }],
+    content: [{ type: 'image_url', imageUrl: { url: `data:image/png;base64,${Buffer.from(`HISTORICAL${String(index)}`).toString('base64')}` } }],
     toolCalls: [],
   };
 }
@@ -3056,22 +3057,49 @@ describe('AgentLLMRequesterService 400 INVALID_MEDIA self-heal', () => {
     return error;
   }
 
+  function invalidAudioFormat400(withRetryVeto = true): APIStatusError {
+    const error = normalizeAPIStatusError(
+      400,
+      '400 invalid_request_error: the attachment has an invalid_audio_format; unable to process it. [details={"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"INVALID_MEDIA","domain":"api.example.test"}],"status":"INVALID_ARGUMENT"}]',
+      null,
+      null,
+      null,
+      {
+        error: {
+          type: 'invalid_request_error',
+          code: 'invalid_audio_format',
+          message: 'the attachment has an invalid_audio_format; unable to process it.',
+        },
+        ...(withRetryVeto ? { retryable: false } : {}),
+      },
+    );
+    if (withRetryVeto) {
+      attachErrorDetails(error, { upstream_retryable: false });
+    }
+    return error;
+  }
+
   function makePoisoningResolver(): IAgentMediaResolverService {
     const poisoned = new Set<string>();
+    const omittedText = '[media omitted: rejected by model provider as empty, corrupted, or unsupported]';
     return {
       _serviceBrand: undefined,
       markMediaPoisoned(urlsOrKeys: Iterable<string>): void {
         for (const key of urlsOrKeys) poisoned.add(key);
       },
-      async resolve(messages) {
+      async resolve(messages, _requester, _signal, _headers, isolateUrls) {
+        const omitted = (url: string) => poisoned.has(url) || isolateUrls?.has(url) === true;
         return messages.map((message) => ({
           ...message,
           content: message.content.map((part) => {
-            if (part.type === 'video_url' && poisoned.has(part.videoUrl.url)) {
-              return { type: 'text', text: '[media omitted: rejected by model provider as empty, corrupted, or unsupported]' };
+            if (part.type === 'video_url' && omitted(part.videoUrl.url)) {
+              return { type: 'text', text: omittedText };
             }
-            if (part.type === 'image_url' && poisoned.has(part.imageUrl.url)) {
-              return { type: 'text', text: '[media omitted: rejected by model provider as empty, corrupted, or unsupported]' };
+            if (part.type === 'image_url' && omitted(part.imageUrl.url)) {
+              return { type: 'text', text: omittedText };
+            }
+            if (part.type === 'audio_url' && omitted(part.audioUrl.url)) {
+              return { type: 'text', text: omittedText };
             }
             return part;
           }),
@@ -3161,7 +3189,7 @@ describe('AgentLLMRequesterService 400 INVALID_MEDIA self-heal', () => {
     expect(noMediaCalls.value).toBe(1);
   });
 
-  it('poisons earlier-turn attachments first on unattributed multi-attachment invalid-media 400 (capped at 2 retries), and poisons only the named URL when attributed', async () => {
+  it('rethrows an unattributed multi-attachment invalid-media 400 without poisoning or retrying, and poisons only the named URL when attributed', async () => {
     const oldUrl = 'https://media.example.test/old.png';
     const currentUrl = 'https://media.example.test/current.png';
     const stagedCalls = { value: 0 };
@@ -3191,15 +3219,11 @@ describe('AgentLLMRequesterService 400 INVALID_MEDIA self-heal', () => {
       ],
       mediaResolver: stagedResolver,
     });
-    const stagedTurn = await staged.request({ source: { type: 'turn', turnId: 2, step: 1 } });
-    expect(stagedTurn.message.content).toEqual([{ type: 'text', text: 'ok' }]);
-    expect(stagedCalls.value).toBe(3);
-    expect(stagedPoisoned).toEqual([[oldUrl], [currentUrl]]);
-    expect(stagedObserved[1]![2]!.content[0]).toEqual({ type: 'image_url', imageUrl: { url: currentUrl } });
-    expect(stagedObserved[2]![2]!.content[0]).toEqual({
-      type: 'text',
-      text: '[media omitted: rejected by model provider as empty, corrupted, or unsupported]',
-    });
+    await expect(staged.request({ source: { type: 'turn', turnId: 2, step: 1 } })).rejects.toMatchObject({ statusCode: 400 });
+    expect(stagedCalls.value).toBe(1);
+    expect(stagedPoisoned).toEqual([]);
+    expect(stagedObserved[0]![0]!.content[0]).toEqual({ type: 'image_url', imageUrl: { url: oldUrl } });
+    expect(stagedObserved[0]![2]!.content[0]).toEqual({ type: 'image_url', imageUrl: { url: currentUrl } });
 
     const cappedCalls = { value: 0 };
     const { service: capped } = createService(
@@ -3215,7 +3239,7 @@ describe('AgentLLMRequesterService 400 INVALID_MEDIA self-heal', () => {
       },
     );
     await expect(capped.request({ source: { type: 'turn', turnId: 2, step: 1 } })).rejects.toMatchObject({ statusCode: 400 });
-    expect(cappedCalls.value).toBe(3);
+    expect(cappedCalls.value).toBe(1);
 
     const goodUrl = 'https://media.example.test/good.png';
     const badUrl = 'https://media.example.test/corrupt.png';
@@ -3367,10 +3391,9 @@ describe('AgentLLMRequesterService 400 INVALID_MEDIA self-heal', () => {
       ],
       mediaResolver: proseResolver,
     });
-    const proseTurn = await proseService.request({ source: { type: 'turn', turnId: 1, step: 1 } });
-    expect(proseTurn.message.content).toEqual([{ type: 'text', text: 'ok' }]);
-    expect(proseMentionCalls.value).toBe(2);
-    expect(prosePoisoned).toEqual([goodUrl, badUrl]);
+    await expect(proseService.request({ source: { type: 'turn', turnId: 1, step: 1 } })).rejects.toMatchObject({ statusCode: 400 });
+    expect(proseMentionCalls.value).toBe(1);
+    expect(prosePoisoned).toEqual([]);
 
     const reminderCalls = { value: 0 };
     const reminderPoisoned: string[] = [];
@@ -3402,10 +3425,84 @@ describe('AgentLLMRequesterService 400 INVALID_MEDIA self-heal', () => {
       ],
       mediaResolver: reminderResolver,
     });
-    const reminderTurn = await reminderService.request({ source: { type: 'turn', turnId: 2, step: 1 } });
-    expect(reminderTurn.message.content).toEqual([{ type: 'text', text: 'ok' }]);
-    expect(reminderCalls.value).toBe(2);
-    expect(reminderPoisoned).toEqual([badUrl]);
+    await expect(reminderService.request({ source: { type: 'turn', turnId: 2, step: 1 } })).rejects.toMatchObject({ statusCode: 400 });
+    expect(reminderCalls.value).toBe(1);
+    expect(reminderPoisoned).toEqual([]);
+  });
+
+  it('isolates same-modality candidates for a URL-less modality rejection once per turn and keeps good history intact', async () => {
+    const historyImageUrl = 'https://media.example.test/history-good.png';
+    const badAudioUrl = 'https://media.example.test/broken.wav';
+    const calls = { value: 0 };
+    const poisonMarks: string[][] = [];
+    const observedMessages: Array<readonly Message[]> = [];
+    const baseResolver = makePoisoningResolver();
+    const observingResolver: IAgentMediaResolverService = {
+      ...baseResolver,
+      markMediaPoisoned(urls) {
+        poisonMarks.push([...urls]);
+        baseResolver.markMediaPoisoned?.(urls);
+      },
+    };
+    const baseRequester = createRequester(calls, invalidAudioFormat400(), [], undefined, {
+      capabilities: { ...capabilities, audio_in: true },
+    });
+    const capturingRequester: ModelRequester = {
+      ...baseRequester,
+      async *request(input, signal, params) {
+        observedMessages.push(input.messages);
+        yield* baseRequester.request(input, signal, params);
+      },
+    };
+    const { service } = createService(capturingRequester, undefined, {
+      contextMessages: [
+        { role: 'user', toolCalls: [], content: [{ type: 'image_url', imageUrl: { url: historyImageUrl } }] },
+        { role: 'assistant', toolCalls: [], content: [{ type: 'text', text: 'previous reply' }] },
+        { role: 'user', toolCalls: [], content: [{ type: 'audio_url', audioUrl: { url: badAudioUrl } }] },
+      ],
+      mediaResolver: observingResolver,
+    });
+
+    const firstTurn = await service.request({ source: { type: 'turn', turnId: 1, step: 1 } });
+    expect(firstTurn.message.content).toEqual([{ type: 'text', text: 'ok' }]);
+    expect(calls.value).toBe(2);
+    expect(poisonMarks).toEqual([]);
+    expect(observedMessages[1]![0]!.content[0]).toEqual({ type: 'image_url', imageUrl: { url: historyImageUrl } });
+    expect(observedMessages[1]![2]!.content[0]).toEqual({
+      type: 'text',
+      text: '[media omitted: rejected by model provider as empty, corrupted, or unsupported]',
+    });
+
+    const secondTurn = await service.request({ source: { type: 'turn', turnId: 2, step: 1 } });
+    expect(secondTurn.message.content).toEqual([{ type: 'text', text: 'ok' }]);
+    expect(calls.value).toBe(3);
+    expect(poisonMarks).toEqual([]);
+    expect(observedMessages[2]![0]!.content[0]).toEqual({ type: 'image_url', imageUrl: { url: historyImageUrl } });
+    expect(observedMessages[2]![2]!.content[0]).toEqual({ type: 'audio_url', audioUrl: { url: badAudioUrl } });
+  });
+
+  it('rethrows a modality-conflicting rejection of the lone attachment without retrying or poisoning', async () => {
+    const imageUrl = 'https://media.example.test/only-image.png';
+    const calls = { value: 0 };
+    const poisonMarks: string[][] = [];
+    const baseResolver = makePoisoningResolver();
+    const observingResolver: IAgentMediaResolverService = {
+      ...baseResolver,
+      markMediaPoisoned(urls) {
+        poisonMarks.push([...urls]);
+        baseResolver.markMediaPoisoned?.(urls);
+      },
+    };
+    const { service } = createService(createRequester(calls, invalidAudioFormat400()), undefined, {
+      contextMessages: [
+        { role: 'user', toolCalls: [], content: [{ type: 'image_url', imageUrl: { url: imageUrl } }] },
+      ],
+      mediaResolver: observingResolver,
+    });
+
+    await expect(service.request({ source: { type: 'turn', turnId: 1, step: 1 } })).rejects.toMatchObject({ statusCode: 400 });
+    expect(calls.value).toBe(1);
+    expect(poisonMarks).toEqual([]);
   });
 
   it('does not loop under KIKI_INFINITE_RETRY when 400 INVALID_MEDIA lacks retryable=false', async () => {
@@ -3825,6 +3922,57 @@ describe('AgentLLMRequesterService media-degraded resend', () => {
     const strippedParts = capturedInputs.at(-1)!.messages.flatMap((message) => message.content);
     expect(strippedParts.filter((part) => part.type === 'image_url')).toEqual([]);
     expect(strippedParts.some((part) => part.type === 'text' && part.text.includes('[image omitted for provider compatibility'))).toBe(true);
+    expect(strippedParts.filter((part) => part.type === 'audio_url').map((part) => part.audioUrl.url)).toEqual([currentAudioUrl]);
+  });
+
+  it.each([
+    { name: 'structured request_too_large', error: { type: 'invalid_request_error', code: 'request_too_large', message: 'request body too large' } },
+    { name: 'embedded status_code=413', error: { code: 'server_error', message: 'upstream rejected the request: status_code=413' } },
+  ])('degrades then strips media when an SSE response.failed carries $name without an HTTP status', async ({ error }) => {
+    const sseSource = OpenAIStream.fromSSEResponse(new Response(
+      `event: response.failed\ndata: ${JSON.stringify({
+        type: 'response.failed',
+        response: { id: 'resp_1', status: 'failed', output: [], error },
+      })}\n\n`,
+      { headers: { 'content-type': 'text/event-stream' } },
+    ), new AbortController());
+    const failure = await (async (): Promise<unknown> => {
+      try {
+        for await (const part of new OpenAIResponsesStreamedMessage(sseSource, true)) void part;
+        return undefined;
+      } catch (error: unknown) {
+        return error;
+      }
+    })();
+    expect(failure).toBeInstanceOf(APIRequestTooLargeError);
+    expect(requestDeliveryProvenance(failure)).toBeUndefined();
+
+    const calls = { value: 0 };
+    const capturedInputs: ModelRequestInput[] = [];
+    const historyImageUrl = 'data:image/png;base64,HISTORICALIMAGE';
+    const currentAudioUrl = 'data:audio/mpeg;base64,CURRENTTURNAUDIO';
+    const { service } = createService(
+      createRequester(calls, failure as Error, [failure as Error], capturedInputs, {
+        capabilities: { ...capabilities, audio_in: true },
+      }),
+      undefined,
+    );
+
+    const result = await service.request({
+      messages: [
+        { role: 'user', content: [{ type: 'image_url', imageUrl: { url: historyImageUrl, id: 'history-id' } }], toolCalls: [] },
+        { role: 'user', content: [{ type: 'image_url', imageUrl: { url: 'data:image/png;base64,HISTORICALIMAGE2', id: 'history-id-2' } }], toolCalls: [] },
+        { role: 'user', content: [{ type: 'image_url', imageUrl: { url: 'data:image/png;base64,HISTORICALIMAGE3', id: 'history-id-3' } }], toolCalls: [] },
+        { role: 'assistant', content: [{ type: 'text', text: 'noted' }], toolCalls: [] },
+        { role: 'user', content: [{ type: 'audio_url', audioUrl: { url: currentAudioUrl, id: 'current-id' } }], toolCalls: [] },
+      ],
+      source: { type: 'turn', turnId: 1, step: 1 },
+    });
+
+    expect(result.message.content).toEqual([{ type: 'text', text: 'ok' }]);
+    expect(calls.value).toBe(3);
+    const strippedParts = capturedInputs.at(-1)!.messages.flatMap((message) => message.content);
+    expect(strippedParts.filter((part) => part.type === 'image_url')).toEqual([]);
     expect(strippedParts.filter((part) => part.type === 'audio_url').map((part) => part.audioUrl.url)).toEqual([currentAudioUrl]);
   });
 

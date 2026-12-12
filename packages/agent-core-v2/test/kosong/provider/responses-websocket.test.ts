@@ -1162,6 +1162,7 @@ describe('production Responses safe HTTP recovery', () => {
       expect(gateway.httpRequests[0]?.['input']).toEqual(gateway.frames[0]?.body['input']);
       expect(gateway.httpRequests[0]?.['instructions']).toBe('full instructions');
       expect(gateway.httpRequests[0]).not.toHaveProperty('previous_response_id');
+      expect(gateway.httpRequests[0]?.['use_websocket']).toBe(false);
       expect(transport.diagnostics()).toMatchObject({ webSocketFallbackReason: code });
     } finally { transport.dispose(); }
   });
@@ -1235,6 +1236,7 @@ describe('production Responses safe HTTP recovery', () => {
       ]);
       expect(gateway.httpRequests[0]?.['instructions']).toBe('full instructions');
       expect(gateway.httpRequests[0]).not.toHaveProperty('previous_response_id');
+      expect(gateway.httpRequests[0]?.['use_websocket']).toBe(false);
     } finally { transport.dispose(); }
   });
 
@@ -1691,6 +1693,7 @@ describe('Responses WebSocket v2 retirement', () => {
       expect(gateway.httpRequests).toHaveLength(1);
       expect(gateway.httpRequests[0]?.['previous_response_id']).toBeUndefined();
       expect(gateway.httpRequests[0]?.['instructions']).toBe('fresh instructions');
+      expect(gateway.httpRequests[0]).not.toHaveProperty('use_websocket');
     } finally { transport.dispose(); }
   });
 

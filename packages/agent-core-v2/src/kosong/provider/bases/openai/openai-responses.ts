@@ -8,6 +8,7 @@ import {
   APIProviderOverloadedError,
   APIProviderQuotaExhaustedError,
   APIProviderRateLimitError,
+  APIRequestTooLargeError,
   APIStatusError,
   ChatProviderError,
   ambiguousRequestDelivery,
@@ -467,6 +468,13 @@ function errorFromOpenAIResponsesEvent(
   }
   if (isStructuredQuotaExhaustedCode(code) || isStructuredQuotaExhaustedCode(rawType)) {
     return withEventDetails(new APIProviderQuotaExhaustedError(fullMessage, requestId, retryAfterMs, traceId));
+  }
+  if (
+    code === 'request_too_large' ||
+    readEmbeddedStatusCode(message) === 413 ||
+    (bodyObj !== null && (readNumberField(bodyObj, 'status') === 413 || readNumberField(bodyObj, 'statusCode') === 413))
+  ) {
+    return withEventDetails(new APIRequestTooLargeError(413, fullMessage, requestId, retryAfterMs, traceId));
   }
   if (isPermanentResponsesRequestError(code, rawType)) {
     return withEventDetails(new APIStatusError(400, fullMessage, requestId, retryAfterMs, traceId));
@@ -1791,6 +1799,9 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
           fallbackTransportDiagnostics = { ...transportDiagnostics(), transport: 'sse' };
           if (fullInput !== undefined) createParams['input'] = fullInput;
           delete createParams['previous_response_id'];
+          if (error.code !== 'responses_ws_capabilities_unsupported') {
+            createParams['use_websocket'] = false;
+          }
         }
       }
       transportDiagnostics = fallbackTransportDiagnostics === undefined
