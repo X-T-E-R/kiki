@@ -350,7 +350,7 @@ function toAsciiJsonString(value: unknown): string {
   return JSON.stringify(value).replaceAll(/[^\u0020-\u007E]/gu, (ch) => {
     let escaped = '';
     for (let index = 0; index < ch.length; index += 1) {
-      escaped += `\\u${ch.charCodeAt(index).toString(16).padStart(4, '0')}`;
+      escaped += `\\u${ch.codePointAt(index).toString(16).padStart(4, '0')}`;
     }
     return escaped;
   });
@@ -449,12 +449,14 @@ function requestSessionIdentity(input: Parameters<typeof projectRequestIdentity>
 }
 
 function deriveWindowUuid(baseId: string, compactionWindow: number): string {
-  return deriveUuid(baseId, 'window', String(compactionWindow));
-}
-
-function deriveUuid(...parts: readonly string[]): string {
-  const bytes = createHash('sha256').update(parts.join('\u0000')).digest().subarray(0, 16);
-  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  const bytes = createHash('sha256').update([baseId, 'window', String(compactionWindow)].join('\u0000')).digest().subarray(0, 16);
+  const baseTimestamp = Number.parseInt(baseId.replaceAll('-', '').slice(0, 12), 16);
+  let time = BigInt((Number.isFinite(baseTimestamp) ? baseTimestamp : 0) + Math.max(0, compactionWindow));
+  for (let index = 5; index >= 0; index -= 1) {
+    bytes[index] = Number(time & 0xffn);
+    time >>= 8n;
+  }
+  bytes[6] = (bytes[6]! & 0x0f) | 0x70;
   bytes[8] = (bytes[8]! & 0x3f) | 0x80;
   return bytes.toString('hex').replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/u, '$1-$2-$3-$4-$5');
 }

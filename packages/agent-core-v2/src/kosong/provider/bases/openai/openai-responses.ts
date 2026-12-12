@@ -1771,13 +1771,17 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
         const headers = finalizeProviderRequestHeaders(mergeRequestHeaders(this._defaultHeaders, undefined, auth?.headers), auth);
         const codexCompatible = options?.requestIdentity?.responsesClientMetadata !== undefined &&
           options.requestIdentity.suppressIdentity !== true;
+        let wsCreateParams = createParams;
         if (codexCompatible) {
           const turnState = headers.get('x-codex-turn-state');
           if (turnState !== null) {
             headers.delete('x-codex-turn-state');
-            createParams['client_metadata'] = {
-              ...asRawObject(createParams['client_metadata']),
-              'x-codex-turn-state': turnState,
+            wsCreateParams = {
+              ...createParams,
+              client_metadata: {
+                ...asRawObject(createParams['client_metadata']),
+                'x-codex-turn-state': turnState,
+              },
             };
           }
           if (!headers.has('openai-beta')) {
@@ -1790,7 +1794,7 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
         };
         try {
           options?.onRequestSent?.();
-          const response = await transport.request(createParams, {
+          const response = await transport.request(wsCreateParams, {
             baseUrl: client.baseURL,
             apiKey: requireProviderApiKey('OpenAIResponsesChatProvider', auth, this._apiKey),
             headers: Object.fromEntries(headers),

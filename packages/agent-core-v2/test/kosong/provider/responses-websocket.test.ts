@@ -2962,6 +2962,63 @@ describe('Responses WebSocket inline-media HTTP fallback routing', () => {
     } finally { transport.dispose(); }
   });
 
+  it('keeps x-codex-turn-state frame-only when an oversized frame falls back to HTTP', async () => {
+    const gateway = await createGateway((_body, socket) => {
+      sendNativeOutput(socket, `resp_ts_${gateway.frames.length}`, responseOutput('ws answer'));
+    }, v2Capabilities({ max_frame_bytes: 64 * 1024 }));
+    const transport = new ResponsesWebSocketTransport();
+    try {
+      const provider = productionProvider(gateway.baseUrl);
+      const policy = resolveAuthoredRequestIdentity({ preset: 'codex_compatible' });
+      const identity = projectRequestIdentity({
+        policy,
+        protocol: 'openai_responses',
+        model: 'synthetic',
+        rawSessionId: 'sess-fixed-1',
+        rawAgentId: 'agent-main',
+        isKimiProvider: false,
+        snapshot: {
+          installationId: 'inst-fixed-1',
+          sharedSessionId: 'sess-shared-fixed-1',
+          threadId: 'thread-fixed-1',
+          windowId: 'thread-fixed-1:0',
+          logicalId: 'turn-uuid-1',
+          turnState: 'turn-state-xyz',
+          setTurnState: () => {},
+        },
+        runtimeVersion: '0.4.2',
+        platform: 'win32',
+        arch: 'x64',
+      });
+      const history: Message[] = [user('first question')];
+      const options = {
+        responsesTransport: transport,
+        headers: identity.headers,
+        cacheKey: identity.cacheKey,
+        requestIdentity: identity.wire,
+      };
+      await generate(provider, 'instructions', [], history, undefined, options);
+      expect(gateway.frames).toHaveLength(1);
+      expect((gateway.frames[0]!.body['client_metadata'] as RawObject)['x-codex-turn-state']).toBe('turn-state-xyz');
+
+      history.push(
+        { role: 'assistant', content: [{ type: 'text', text: 'ws answer' }], toolCalls: [] },
+        user(`second question ${'x'.repeat(200 * 1024)}`),
+      );
+      await generate(provider, 'instructions', [], history, undefined, options);
+      expect(gateway.httpRequests).toHaveLength(1);
+      const httpHeaders = gateway.httpHeaders[0]!;
+      const httpBody = gateway.httpRequests[0]!;
+      expect(httpHeaders['x-codex-turn-state']).toBe('turn-state-xyz');
+      expect(httpBody['client_metadata'] as RawObject).not.toHaveProperty('x-codex-turn-state');
+      expect(httpBody).not.toHaveProperty('previous_response_id');
+      const serialized = JSON.stringify(httpBody['input']);
+      expect(serialized).toContain('first question');
+      expect(serialized).toContain('second question');
+      expect(transport.diagnostics()).toMatchObject({ webSocketFallbackReason: 'responses_websocket_frame_too_large' });
+    } finally { transport.dispose(); }
+  });
+
   it('reports the effective inline-media frame cap in diagnostics', async () => {
     const { transport } = await audioFallbackScenario(32 * 1024 * 1024, BIG_AUDIO_URL);
     try {
@@ -2972,7 +3029,7 @@ describe('Responses WebSocket inline-media HTTP fallback routing', () => {
     } finally { transport.dispose(); }
   });
 
-  it('captures x-codex-turn-state from the upgrade response, keeps it out of handshake headers, and preserves the incremental delta', async () => {
+  it('captures x-codex-turn-state from the upgrade response, keeps it out of handshake headers, and scopes it to the turn', async () => {
     const gateway = await createGateway((_body, socket) => {
       sendCompleted(socket, `resp_state_${gateway.frames.length}`, `state answer ${gateway.frames.length}`);
     }, v2Capabilities({ codex_turn_metadata_per_frame: true }), { 'x-codex-turn-state': 'captured-state-1' });
@@ -2985,7 +3042,8 @@ describe('Responses WebSocket inline-media HTTP fallback routing', () => {
         responsesWebSocket: { targets: [gateway.baseUrl] },
       });
       const policy = resolveAuthoredRequestIdentity({ preset: 'codex_compatible' });
-      const identityFor = (logicalId: string, turnState?: string) => projectRequestIdentity({
+      const turnStates = new Map<string, string>();
+      const identityFor = (logicalId: string) => projectRequestIdentity({
         policy,
         protocol: 'openai_responses',
         model: 'gpt-5-codex',
@@ -2998,40 +3056,47 @@ describe('Responses WebSocket inline-media HTTP fallback routing', () => {
           threadId: 'thread-fixed-1',
           windowId: 'thread-fixed-1:0',
           logicalId,
-          setTurnState: () => {},
-          ...(turnState === undefined ? {} : { turnState }),
+          setTurnState: (value) => {
+            if (!turnStates.has(logicalId)) turnStates.set(logicalId, value);
+          },
+          ...(turnStates.has(logicalId) ? { turnState: turnStates.get(logicalId) } : {}),
         },
         runtimeVersion: '0.4.2',
         platform: 'win32',
         arch: 'x64',
       });
+      const requestOptions = (logicalId: string) => {
+        const identity = identityFor(logicalId);
+        return {
+          responsesTransport: transport,
+          headers: identity.headers,
+          cacheKey: identity.cacheKey,
+          requestIdentity: identity.wire,
+        };
+      };
       const history: Message[] = [user('turn 1')];
-      const turn1 = identityFor('turn-uuid-1');
-      await generate(provider, 'codex instructions', [], history, undefined, {
-        responsesTransport: transport,
-        headers: turn1.headers,
-        cacheKey: turn1.cacheKey,
-        requestIdentity: turn1.wire,
-      });
+      await generate(provider, 'codex instructions', [], history, undefined, requestOptions('turn-uuid-1'));
       expect(gateway.connections).toHaveLength(1);
       expect(gateway.connections[0]?.headers['x-codex-turn-state']).toBeUndefined();
       expect(gateway.connections[0]?.headers['openai-beta']).toBe('responses_websockets=2026-02-06');
       expect(gateway.frames[0]?.body['client_metadata']).not.toHaveProperty('x-codex-turn-state');
+      expect(turnStates.get('turn-uuid-1')).toBe('captured-state-1');
 
-      history.push({ role: 'assistant', content: [{ type: 'text', text: 'state answer 1' }], toolCalls: [] }, user('turn 2'));
-      const turn2 = identityFor('turn-uuid-2', 'captured-state-1');
-      await generate(provider, 'codex instructions', [], history, undefined, {
-        responsesTransport: transport,
-        headers: turn2.headers,
-        cacheKey: turn2.cacheKey,
-        requestIdentity: turn2.wire,
-      });
+      history.push({ role: 'assistant', content: [{ type: 'text', text: 'state answer 1' }], toolCalls: [] }, user('turn 1 continued'));
+      await generate(provider, 'codex instructions', [], history, undefined, requestOptions('turn-uuid-1'));
       expect(gateway.connections).toHaveLength(1);
       expect(gateway.frames).toHaveLength(2);
       expect(gateway.frames[1]?.body['previous_response_id']).toBe('resp_state_1');
       const frame2Metadata = gateway.frames[1]?.body['client_metadata'] as RawObject;
       expect(frame2Metadata['x-codex-turn-state']).toBe('captured-state-1');
       expect(transport.diagnostics().webSocketFullInputReason).not.toBe('connection_changed');
+
+      history.push({ role: 'assistant', content: [{ type: 'text', text: 'state answer 2' }], toolCalls: [] }, user('turn 2'));
+      await generate(provider, 'codex instructions', [], history, undefined, requestOptions('turn-uuid-2'));
+      expect(gateway.frames).toHaveLength(3);
+      const frame3Metadata = gateway.frames[2]?.body['client_metadata'] as RawObject;
+      expect(frame3Metadata).not.toHaveProperty('x-codex-turn-state');
+      expect(turnStates.has('turn-uuid-2')).toBe(false);
     } finally { transport.dispose(); }
   });
 

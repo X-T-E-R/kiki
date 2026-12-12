@@ -802,11 +802,19 @@ describe('codex 0.177.3 wire parity', () => {
     }
   });
 
-  it('truncates multi-byte astral characters without splitting surrogate pairs', () => {
-    const projection = project(codex, { main: true, turnTrigger: `${'😀'.repeat(200)}tail` });
+  it('truncates astral characters beyond the 8096-byte budget without lone surrogates in either direction', () => {
+    const projection = project(codex, { main: true, turnTrigger: `${'😀'.repeat(800)}tail` });
     const raw = projection.headers?.['x-codex-turn-metadata'] ?? '';
-    expect(raw).not.toContain('\\udc00');
+    expect(raw.length).toBeLessThanOrEqual(8096);
     expect(raw).toMatch(/^[\u0020-\u007E]*$/u);
-    expect(() => JSON.parse(raw)).not.toThrow();
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const trigger = parsed['turn_trigger'];
+    expect(typeof trigger).toBe('string');
+    const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u;
+    expect(trigger as string).not.toMatch(loneSurrogate);
+    expect(Array.from(trigger as string)).toHaveLength(128);
+    const count = (needle: string) => raw.split(needle).length - 1;
+    expect(count('\\ud83d')).toBe(count('\\ude00'));
+    expect(count('\\ud83d')).toBeGreaterThan(0);
   });
 });

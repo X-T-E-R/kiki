@@ -485,4 +485,58 @@ describe('request identity registry', () => {
     expect(resumed.turnIndex).toBe(1);
     expect(next.turnIndex).toBe(2);
   });
+
+  it('derives deterministic UUIDv7 agent-session window identities aligned across header, cache key and nested metadata', async () => {
+    const v7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+    const projectAtWindow = (snapshot: Awaited<ReturnType<IRequestIdentityRegistry['snapshot']>>, compactionWindow: number) =>
+      projectRequestIdentity({
+        policy: resolveAuthoredRequestIdentity({
+          preset: 'codex_compatible',
+          overrides: { lineage: { sessionScope: 'agent_session' } },
+        }),
+        protocol: 'openai_responses',
+        model: 'gpt-example',
+        rawSessionId: 'session-internal-key',
+        rawAgentId: 'main',
+        isKimiProvider: false,
+        compactionWindow,
+        snapshot,
+        runtimeVersion: '1.0.0',
+        platform: 'linux',
+        arch: 'x64',
+      });
+
+    const store: RegistryStore = {};
+    const snapshot = await createRegistry(store).snapshot({
+      agentId: 'main',
+      turnKey: 'turn:0',
+      compactionWindow: 0,
+      logicalIdKind: 'uuidv7',
+    });
+    const first = projectAtWindow(snapshot, 0);
+    expect(first.cacheKey).toBe(snapshot.agentSessionId);
+    expect(first.headers?.['session-id']).toBe(snapshot.agentSessionId);
+
+    const rotated = [1, 2].map((window) => projectAtWindow(snapshot, window));
+    const [window1, window2] = rotated as [ReturnType<typeof projectAtWindow>, ReturnType<typeof projectAtWindow>];
+    expect(window1.cacheKey).not.toBe(snapshot.agentSessionId);
+    expect(window1.cacheKey).not.toBe(window2.cacheKey);
+    for (const projection of rotated) {
+      expect(projection.cacheKey).toMatch(v7);
+      expect(projection.headers?.['session-id']).toBe(projection.cacheKey);
+      expect(projection.wire?.responsesClientMetadata?.['session_id']).toBe(projection.cacheKey);
+    }
+    const timestampOf = (id: string) => Number.parseInt(id.replaceAll('-', '').slice(0, 12), 16);
+    expect(timestampOf(window2.cacheKey!)).toBeGreaterThan(timestampOf(window1.cacheKey!));
+
+    const rebuilt = await createRegistry(store).snapshot({
+      agentId: 'main',
+      turnKey: 'turn:0',
+      compactionWindow: 0,
+      logicalIdKind: 'uuidv7',
+    });
+    expect(rebuilt.agentSessionId).toBe(snapshot.agentSessionId);
+    expect(projectAtWindow(rebuilt, 1).cacheKey).toBe(window1.cacheKey);
+    expect(projectAtWindow(rebuilt, 2).cacheKey).toBe(window2.cacheKey);
+  });
 });

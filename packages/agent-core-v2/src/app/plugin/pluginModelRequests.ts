@@ -66,7 +66,7 @@ export class PluginModelRequests implements IPluginModelRequests {
         : context.parentAgentId !== undefined
           ? 'subagent'
           : 'system';
-    const turnTrigger = codexRequestKind === 'memory' ? 'memory_consolidation' : 'user';
+    const turnTrigger = codexRequestKind === 'memory' ? 'memory_consolidation' : undefined;
     const projection = projectRequestIdentity({ policy, protocol: model.protocol, model: model.name,
       rawSessionId: context.sessionId, rawAgentId: context.agentId, parentAgentId: context.parentAgentId,
       subagentKind, requestKind: codexRequestKind, threadSource, turnTrigger, isKimiProvider: kimi, snapshot,
