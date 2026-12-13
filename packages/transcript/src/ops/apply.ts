@@ -209,7 +209,9 @@ function applyReset(state: AgentState, op: Extract<TranscriptOperation, { op: 'r
   );
   const todos = stabilizeMap(state.todos, op.snapshot.todos, (value) => value.todoId, preserveExisting, liveWatermark);
   const prompts = stabilizeMap(state.prompts, op.snapshot.prompts, (value) => value.promptId, preserveExisting, liveWatermark);
-  const metaCandidate = preserveExisting ? liveWatermark ? { ...state.meta, ...op.snapshot.meta } : { ...op.snapshot.meta, ...state.meta } : op.snapshot.meta;
+  const rawMeta = preserveExisting ? liveWatermark ? { ...state.meta, ...op.snapshot.meta } : { ...op.snapshot.meta, ...state.meta } : op.snapshot.meta;
+  const branchStartOrdinal = deriveBranchStartOrdinal(items) ?? rawMeta.branchStartOrdinal;
+  const metaCandidate = branchStartOrdinal === rawMeta.branchStartOrdinal ? rawMeta : { ...rawMeta, branchStartOrdinal };
   const meta = transcriptValueEquals(state.meta, metaCandidate) ? state.meta : metaCandidate;
   const toolCallCount = toolCallCountAfterReset(
     state,
@@ -676,17 +678,40 @@ function insertStepOrdered(
   return next;
 }
 
+function deriveBranchStartOrdinal(items: readonly TranscriptItem[]): number | undefined {
+  const base = items.findLastIndex((item) => item.kind === 'marker' && item.marker === 'branch.base');
+  if (base < 0) return undefined;
+  const first = items.find((item, index): item is TranscriptTurn => index > base && item.kind === 'turn');
+  return first?.ordinal;
+}
+
+function metaWithTurnBranchStart(state: AgentState, items: readonly TranscriptItem[], header: TurnHeader): TranscriptMeta {
+  if (state.meta.branchStartOrdinal !== undefined && header.ordinal >= state.meta.branchStartOrdinal) {
+    return state.meta;
+  }
+  const baseIndex = findItemIndex(items, 'branch.base');
+  if (baseIndex < 0) return state.meta;
+  const turnIndex = findItemIndex(items, header.turnId);
+  if (turnIndex <= baseIndex) return state.meta;
+  return { ...state.meta, branchStartOrdinal: header.ordinal };
+}
+
 function applyTurnUpsert(state: AgentState, header: TurnHeader, scratch?: ApplyBatchScratch): ApplyResult {
   const located = findTurn(state.items, header.turnId);
   if (located !== undefined) {
     const next = header.stepsPartial === undefined && located.turn.stepsPartial !== undefined
       ? { ...header, stepsPartial: located.turn.stepsPartial } : header;
     const incoming = mergeContentPreview(located.turn, turnHeaderToTurn(next, located.turn.steps));
-    if (transcriptValueEquals(located.turn, incoming)) return { state, changed: false };
-    return { state: { ...state, items: replaceItemAt(state.items, located.index, incoming, scratch) }, changed: true };
+    const sameTurn = transcriptValueEquals(located.turn, incoming);
+    const meta = metaWithTurnBranchStart(state, state.items, header);
+    if (sameTurn && meta === state.meta) return { state, changed: false };
+    const items = sameTurn ? state.items : replaceItemAt(state.items, located.index, incoming, scratch);
+    return { state: { ...state, items, meta }, changed: true };
   }
+  const items = insertTurn(state.items, turnHeaderToTurn(header, []), scratch);
+  const meta = metaWithTurnBranchStart(state, items, header);
   return {
-    state: { ...state, items: insertTurn(state.items, turnHeaderToTurn(header, []), scratch) },
+    state: { ...state, items, meta },
     changed: true,
   };
 }
@@ -1027,7 +1052,10 @@ function applyItemUpsert(
     items.splice(at, 0, item);
     if (reusable) itemIndexByItems.delete(items);
     else if (scratch !== undefined) scratch.ownedItems = items;
-    return { state: { ...state, items }, changed: true };
+    const meta = item.kind === 'marker' && item.marker === 'branch.base'
+      ? { ...state.meta, branchStartOrdinal: deriveBranchStartOrdinal(items) }
+      : state.meta;
+    return { state: { ...state, items, meta }, changed: true };
   }
   const items = reusable ? (state.items as TranscriptItem[]) : [...state.items];
   items.push(item);
@@ -1037,7 +1065,10 @@ function applyItemUpsert(
   } else if (scratch !== undefined) {
     scratch.ownedItems = items;
   }
-  return { state: { ...state, items }, changed: true };
+  const meta = item.kind === 'marker' && item.marker === 'branch.base'
+    ? { ...state.meta, branchStartOrdinal: undefined }
+    : state.meta;
+  return { state: { ...state, items, meta }, changed: true };
 }
 
 function earlierIsoAt(left?: string, right?: string): string | undefined {
@@ -1208,6 +1239,7 @@ function applyMetaMerge(state: AgentState, meta: TranscriptMetaMerge): ApplyResu
   const agent =
     meta.agent !== undefined ? { ...state.meta.agent, ...meta.agent } : state.meta.agent;
   const next: TranscriptMeta = {
+    branchStartOrdinal: meta.branchStartOrdinal ?? state.meta.branchStartOrdinal,
     goal: meta.goal === null ? undefined : (meta.goal ?? state.meta.goal),
     activity: meta.activity ?? state.meta.activity,
     modes: modes !== undefined && modes.plan === undefined ? undefined : modes,

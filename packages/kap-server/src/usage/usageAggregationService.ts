@@ -39,7 +39,6 @@ import {
 import type { UsageAccountingSnapshot, UsageAggregateWire, UsageImportBundle, UsageImportExportQuery, UsageQuery, UsageResponse, UsageRescanStatus } from '@kiki/protocol';
 import { createKimiDeviceId } from '@kiki/oauth';
 import { readSessionMetadataResult } from '@kiki/agent-core-v2/app/sessionIndex/sessionIndexSource';
-import { z } from 'zod';
 
 import { IModelPricingService } from '../pricing/modelPricingService';
 import type { UsageSourceChanges } from './usageSourceTracker';
@@ -49,7 +48,6 @@ import { readUsageWireTail, usageRecoveryPool, type UsageRecoveryPool, type Wire
 import { parseUsageRangeProjection, projectionFileName, type UsageRangeProjection } from './usageRangeProjection';
 
 const SOURCE_RECHECK_MS = 10 * 60_000;
-const agentRegistrySchema = z.record(z.string(), z.unknown());
 
 const DEFAULT_PAGE_SIZE = 50;
 const INDEX_PAGE_SIZE = 100;
@@ -926,29 +924,30 @@ export class UsageAggregationService {
       const metadata = await readSessionMetadataResult(this.core.accessor.get(IAtomicDocumentStore), 'sessions', summary.workspaceId, summary.id);
       if (metadata.kind === 'error') throw new Error2(ErrorCodes.SESSION_BUSY, 'Usage session metadata unavailable; retry later', { cause: metadata.error });
       if (metadata.kind === 'found' && metadata.meta['private'] === true) return [];
-      const registry = agentRegistrySchema.safeParse(metadata.kind === 'found' ? metadata.meta['agents'] : undefined);
-      const expected = registry.success ? Object.keys(registry.data) : undefined;
+      const rawAgents = metadata.kind === 'found' ? metadata.meta['agents'] : undefined;
+      const expected = rawAgents !== null && typeof rawAgents === 'object' && !Array.isArray(rawAgents) ? Object.keys(rawAgents) : undefined;
       for (let attempt = 0; attempt < 3; attempt++) {
         work.throwIfAborted();
         const agents = await storage.list(`${scope}/agents`);
         const records: RetainedUsageRecord[] = [];
-        let complete = expected === undefined ? agents.length > 0 : expected.every((id) => agents.includes(id));
-        for (const agentId of agents) {
-          const source = agentScopeOf(scope, agentId);
-          const [generation, size, mtimeMs] = await Promise.all([logs.generation(source, AGENT_WIRE_RECORD_KEY), storage.size(source, AGENT_WIRE_RECORD_KEY), storage.mtime(source, AGENT_WIRE_RECORD_KEY)]);
-          if (size === undefined || size === 0 || mtimeMs === undefined || !await this.synchronizeSource({ source, agentId, generation, size, mtimeMs }, work, { maxFacts: Infinity, maxRecords: Infinity, deadlineAt: Infinity })) {
-            complete = false;
-            break;
+        let complete = expected === undefined || expected.every((id) => agents.includes(id));
+        if (complete) {
+          for (const agentId of agents) {
+            const source = agentScopeOf(scope, agentId);
+            const [generation, size, mtimeMs] = await Promise.all([logs.generation(source, AGENT_WIRE_RECORD_KEY), storage.size(source, AGENT_WIRE_RECORD_KEY), storage.mtime(source, AGENT_WIRE_RECORD_KEY)]);
+            if (size === undefined || mtimeMs === undefined || !await this.synchronizeSource({ source, agentId, generation, size, mtimeMs }, work, { maxFacts: Infinity, maxRecords: Infinity, deadlineAt: Infinity })) {
+              complete = false;
+              break;
+            }
+            const snapshot = await facts.read(source, undefined, work);
+            const checkpoint = snapshot.checkpoint;
+            if (snapshot.readComplete === false || !checkpoint?.valid || checkpoint.generation !== generation || checkpoint.offset !== size) {
+              complete = false;
+              break;
+            }
+            for (const record of snapshot.records) records.push(record);
+            await yieldToEventLoop(undefined, { signal: work });
           }
-          const snapshot = await facts.read(source, undefined, work);
-          const checkpoint = snapshot.checkpoint;
-          if (snapshot.readComplete === false || !checkpoint?.valid || checkpoint.offset !== size || checkpoint.size !== size ||
-            checkpoint.mtimeMs !== mtimeMs || checkpoint.generation !== generation || await logs.generation(source, AGENT_WIRE_RECORD_KEY) !== generation) {
-            complete = false;
-            break;
-          }
-          for (const record of snapshot.records) records.push(record);
-          await yieldToEventLoop(undefined, { signal: work });
         }
         if (complete) return records;
         if (attempt < 2) await delay(250, undefined, { signal: work });
@@ -956,7 +955,6 @@ export class UsageAggregationService {
       throw incomplete('session coverage');
     };
     const inventory = await this.core.accessor.get(ISessionIndex).listRecent({ includeArchived: true, signal: work });
-    if (inventory.nextCursor !== undefined) throw incomplete('session inventory');
     const active = new Set<string>();
     for (const summary of inventory.items) {
       work.throwIfAborted();

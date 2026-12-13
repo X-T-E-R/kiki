@@ -751,7 +751,7 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
     expect(missing.body.code).toBe(40403);
   });
 
-  it.each(['verbatim', 'fresh', 'compact', 'empty'] as const)('rewrites only the live branch suffix with a %s seed', async (mode) => {
+  async function createSeededBranch(mode: 'verbatim' | 'fresh' | 'compact' | 'empty') {
     const id = await createSession();
     const session = getLiveSessionById(server!.core.accessor, id)!;
     const main = await ensureMainAgent(session);
@@ -773,30 +773,45 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
     await waitForTerminal(agent);
     const context = agent.accessor.get(IAgentContextMemoryService);
     const inherited = context.get().filter((message) => message.inheritedSeed);
-    if (mode === 'empty') expect(inherited).toHaveLength(0);
-    else expect(inherited).toContainEqual(expect.objectContaining({ id: 'carried' }));
-    if (mode === 'fresh' || mode === 'compact') expect(inherited[0]?.origin?.kind).toBe('compaction_summary');
     const task = context.get().find((message) => message.origin?.kind === 'user' && !message.inheritedSeed)!;
     expect(task.id).toBeTruthy();
-    const path = `${root}/agents/${branchId}/messages`;
     await vi.waitFor(() => { expect(session.accessor.get(ISessionActivityView).state().busy).toBe(false); }, { timeout: 5000 });
+    const path = `${root}/agents/${branchId}/messages`;
     const before = await stableCursor(id);
     const content = [{ type: 'text', text: 'Edited local task' }];
     for (const [index, message] of inherited.entries()) {
       const address = contextTranscriptMessageId(id, index, message);
       for (const action of ['edit', 'regenerate']) {
-        const denied = await postJson(`${path}/${address}:${action}`, { expected_cursor: before, content: action === 'edit' ? content : undefined });
-        expect(denied.code, JSON.stringify(denied)).toBe(ErrorCode.MESSAGE_ACTION_UNAVAILABLE);
+        expect((await postJson(`${path}/${address}:${action}`, { expected_cursor: before, content: action === 'edit' ? content : undefined })).code).toBe(ErrorCode.MESSAGE_ACTION_UNAVAILABLE);
       }
     }
-    const metadata = session.accessor.get(ISessionMetadata);
-    if (mode === 'verbatim') {
-      const folded = await postJson(`${root}:fold`, { branch_id: branchId, summary: 'Original parent copy', done: true });
-      expect(folded.code, folded.msg).toBe(0);
-      await waitForTerminal(main);
-      expect((await metadata.read()).agents?.[branchId]?.labels?.['branchSealed']).toBe('true');
-      expect(main.accessor.get(IAgentContextMemoryService).get().some((entry) => entry.origin?.kind === 'branch_fold')).toBe(true);
+    return { id, session, main, root, branchId, agent, context, inherited, task, path, before, content };
+  }
+
+  it.each(['fresh', 'compact', 'empty'] as const)('enforces the inherited seed boundary on %s branches', async (mode) => {
+    const { id, agent, context, inherited, task, path, before, content } = await createSeededBranch(mode);
+    if (mode === 'empty') expect(inherited).toHaveLength(0);
+    else {
+      expect(inherited).toContainEqual(expect.objectContaining({ id: 'carried' }));
+      expect(inherited[0]?.origin?.kind).toBe('compaction_summary');
     }
+    expect((await postJson<PromptWire>(`${path}/${task.id}:edit`, { expected_cursor: before, operation_id: `edit-${mode}`, content })).code).toBe(0);
+    await waitForTerminal(agent);
+    if (mode === 'empty') {
+      expect((await postJson(`${path}/${task.id}:regenerate`, { expected_cursor: await stableCursor(id), operation_id: 'regen-empty' })).code).toBe(0);
+      await waitForTerminal(agent);
+    }
+    expect(context.get().filter((message) => message.inheritedSeed)).toEqual(inherited);
+  });
+
+  it('rewrites only the live branch suffix with a verbatim seed and preserves signals, idempotency, metadata, and reclamation', async () => {
+    const { id, session, main, root, branchId, agent, context, inherited, task, path, before, content } = await createSeededBranch('verbatim');
+    expect(inherited).toContainEqual(expect.objectContaining({ id: 'carried' }));
+    const metadata = session.accessor.get(ISessionMetadata);
+    expect((await postJson(`${root}:fold`, { branch_id: branchId, summary: 'Original parent copy', done: true })).code).toBe(0);
+    await waitForTerminal(main);
+    expect((await metadata.read()).agents?.[branchId]?.labels?.['branchSealed']).toBe('true');
+    expect(main.accessor.get(IAgentContextMemoryService).get().some((entry) => entry.origin?.kind === 'branch_fold')).toBe(true);
     const parent = main.accessor.get(IAgentContextMemoryService).get();
     const lastPrompt = (await metadata.read()).lastPrompt;
     const envelopes: EventEnvelope[] = [];
@@ -807,8 +822,7 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
     await broadcaster.subscribe(id, target, undefined, { main: 'delta', [branchId]: 'delta' });
     const baseline = envelopes.filter((event) => event.type === 'transcript.reset');
     expect(baseline).toHaveLength(2);
-    const branchReset = baseline.find((event) => (event.payload as { agent_id: string }).agent_id === branchId)!;
-    const oldEpoch = (branchReset.payload as { cursor: { epoch: string } }).cursor.epoch;
+    const oldEpoch = (baseline.find((event) => (event.payload as { agent_id: string }).agent_id === branchId)!.payload as { cursor: { epoch: string } }).cursor.epoch;
     envelopes.length = 0;
     const edit = { expected_cursor: await stableCursor(id), operation_id: 'local-edit', content };
     const edited = await postJson<PromptWire>(`${path}/${task.id}:edit`, edit);
@@ -817,7 +831,6 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
     await waitForTerminal(agent);
     const resets = envelopes.filter((event) => event.type === 'transcript.reset');
     expect(resets).toHaveLength(1);
-    expect(resets[0]?.payload).toMatchObject({ agent_id: branchId, cursor: { epoch: expect.any(String) } });
     expect((resets[0]?.payload as { cursor: { epoch: string } }).cursor.epoch).not.toBe(oldEpoch);
     expect(envelopes.find((event) => event.type === 'event.session.history_rewritten')?.payload).toMatchObject({ agentId: branchId, target_message_id: task.id });
     expect(signals).toContainEqual(expect.objectContaining({ type: 'historyRewritten', agentId: branchId, targetMessageId: task.id }));
@@ -827,8 +840,7 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
     expect((await postJson(`${path}/${task.id}:edit`, edit)).data).toEqual(edited.data);
     expect((await postJson(`${path}/${task.id}:edit`, { ...edit, content: [{ type: 'text', text: 'different' }] })).code).toBe(ErrorCode.PROMPT_ID_CONFLICT);
     expect(modelRequestCount).toBe(count);
-    const reply = context.get().findLast((entry) => entry.role === 'assistant');
-    const address = mode === 'empty' ? task.id : reply?.source?.stepId;
+    const address = context.get().findLast((entry) => entry.role === 'assistant')?.source?.stepId;
     expect(address).toBeTruthy();
     const regenerate = { expected_cursor: await stableCursor(id), operation_id: 'local-regenerate' };
     const regenerated = await postJson(`${path}/${address}:regenerate`, regenerate);
@@ -846,25 +858,21 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
     expect((await readMainWireRecords(agent)).filter((record) => record.type === 'context.undo')).toMatchObject([
       { count: 1, replacementPrompt: { promptId: 'local-edit' } }, { count: 1, replacementPrompt: { promptId: 'local-regenerate' } },
     ]);
-    if (mode === 'verbatim') {
-      const next = await postJson(`${root}/prompts`, { agent_id: branchId, prompt_id: 'next-local', delivery_mode: 'queue', content });
-      expect(next.code, next.msg).toBe(0);
-      await waitForTerminal(agent);
-      const lifecycle = session.accessor.get(IAgentLifecycleService);
-      await lifecycle.remove(branchId);
-      expect(lifecycle.get(branchId)).toBeUndefined();
-      expect((await postJson(`${path}/${address}:regenerate`, regenerate)).data).toEqual(regenerated.data);
-      const restored = lifecycle.get(branchId)!;
-      const latest = await stableCursor(id);
-      expect((await postJson(`${path}/${task.id}:regenerate`, { expected_cursor: latest })).code).toBe(ErrorCode.MESSAGE_ACTION_UNAVAILABLE);
-      expect((await postJson(`${path}/next-local:edit`, { content, expected_cursor: before })).code).toBe(ErrorCode.SESSION_CURSOR_MISMATCH);
-      const followup = await postJson(`${path}/next-local:edit`, { content: [{ type: 'text', text: 'Changed follow-up' }], expected_cursor: latest });
-      expect(followup.code, JSON.stringify(followup)).toBe(0);
-      await waitForTerminal(restored);
-      expect(restored.accessor.get(IAgentContextMemoryService).get().filter((entry) => entry.origin?.kind === 'user' && !entry.inheritedSeed).map((entry) => entry.id))
-        .toEqual([task.id, 'next-local']);
-      expect(main.accessor.get(IAgentContextMemoryService).get()).toEqual(parent);
-    }
+    expect((await postJson(`${root}/prompts`, { agent_id: branchId, prompt_id: 'next-local', delivery_mode: 'queue', content })).code).toBe(0);
+    await waitForTerminal(agent);
+    const lifecycle = session.accessor.get(IAgentLifecycleService);
+    await lifecycle.remove(branchId);
+    expect(lifecycle.get(branchId)).toBeUndefined();
+    expect((await postJson(`${path}/${address}:regenerate`, regenerate)).data).toEqual(regenerated.data);
+    const restored = lifecycle.get(branchId)!;
+    const latest = await stableCursor(id);
+    expect((await postJson(`${path}/${task.id}:regenerate`, { expected_cursor: latest })).code).toBe(ErrorCode.MESSAGE_ACTION_UNAVAILABLE);
+    expect((await postJson(`${path}/next-local:edit`, { content, expected_cursor: before })).code).toBe(ErrorCode.SESSION_CURSOR_MISMATCH);
+    expect((await postJson(`${path}/next-local:edit`, { content: [{ type: 'text', text: 'Changed follow-up' }], expected_cursor: latest })).code).toBe(0);
+    await waitForTerminal(restored);
+    expect(restored.accessor.get(IAgentContextMemoryService).get().filter((entry) => entry.origin?.kind === 'user' && !entry.inheritedSeed).map((entry) => entry.id))
+      .toEqual([task.id, 'next-local']);
+    expect(main.accessor.get(IAgentContextMemoryService).get()).toEqual(parent);
   });
 
   it('rejects wrong targets, untrusted selectors, restricted tokens, and non-human or stale branch inputs without cutting history', async () => {

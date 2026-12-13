@@ -11,7 +11,6 @@ export class SessionViewTarget implements BroadcastTarget {
   private streaming = false;
   private bootstrapPending = false;
   private recoveryRequired = false;
-  private pendingRewrite?: Extract<SessionViewSignal, { type: 'historyRewritten' }>;
   private replaySignals: SessionViewSignal[] = [];
   private liveSignals: SessionViewSignal[] = [];
   private latestSessionCursor: SessionCursor | undefined;
@@ -38,7 +37,6 @@ export class SessionViewTarget implements BroadcastTarget {
     this.streaming = false;
     this.bootstrapPending = bootstrap;
     this.recoveryRequired = false;
-    this.pendingRewrite = undefined;
     this.replaySignals = [];
     this.liveSignals = [];
     this.latestSessionCursor = undefined;
@@ -62,6 +60,10 @@ export class SessionViewTarget implements BroadcastTarget {
     this.bootstrapPending = false;
     const cursor = { seq: snapshot.as_of_seq, epoch: snapshot.epoch };
     this.emitSignal({ type: 'snapshot', snapshot, generation: this.generation });
+    if (this.recoveryRequired) {
+      this.flushSignals();
+      return;
+    }
     const signals = [...this.replaySignals, ...this.liveSignals];
     this.replaySignals = [];
     this.liveSignals = [];
@@ -69,7 +71,7 @@ export class SessionViewTarget implements BroadcastTarget {
       if (signal.type === 'sessionCursorAdvanced' || signal.type === 'historyRewritten') {
         if (signal.cursor.epoch !== cursor.epoch) {
           this.sendControl({ type: 'resync_required', payload: { reason: 'epoch_changed', current_seq: cursor.seq, epoch: cursor.epoch } });
-          continue;
+          break;
         }
         if (signal.type === 'sessionCursorAdvanced' && signal.rosterAgentId === undefined && signal.title === undefined && signal.cursor.seq <= cursor.seq) continue;
         if (signal.type === 'sessionCursorAdvanced' && signal.title !== undefined && signal.cursor.seq < cursor.seq) continue;
@@ -88,15 +90,6 @@ export class SessionViewTarget implements BroadcastTarget {
         this.durableSeen.add(key);
       }
     }
-    if (signal === this.pendingRewrite) this.pendingRewrite = undefined;
-    if (signal.type === 'resyncRequired') {
-      const rewrite = this.pendingRewrite;
-      this.pendingRewrite = undefined;
-      if (signal.reason === 'history_rewritten' && rewrite !== undefined &&
-          rewrite.cursor.epoch === signal.currentSessionCursor.epoch && rewrite.cursor.seq === signal.currentSessionCursor.seq) {
-        this.emitSignal(rewrite);
-      }
-    }
     this.emitSignal(signal);
   }
 
@@ -104,7 +97,10 @@ export class SessionViewTarget implements BroadcastTarget {
     const signals = [...this.replaySignals, ...this.liveSignals];
     this.replaySignals = [];
     this.liveSignals = [];
-    for (const signal of signals) this.publishSignal(signal);
+    for (const signal of signals) {
+      if (this.recoveryRequired) this.emitSignal(signal);
+      else this.publishSignal(signal);
+    }
   }
 
   finish(currentSessionCursor: SessionCursor, reconnected: boolean): void {
@@ -121,7 +117,6 @@ export class SessionViewTarget implements BroadcastTarget {
   send(envelope: EventEnvelope, _delivery?: BroadcastDelivery): void {
     const signal = this.fromEnvelope(envelope);
     if (signal === undefined) return;
-    if (signal.type === 'historyRewritten' && this.attaching) this.pendingRewrite = signal;
     if (this.bootstrapPending) {
       if (signal.type === 'transcript') this.publishSignal(signal);
       else this.liveSignals.push(signal);
@@ -144,8 +139,20 @@ export class SessionViewTarget implements BroadcastTarget {
     const signal: SessionViewSignal = reason.success && cursor.success ? {
       type: 'resyncRequired', reason: reason.data, currentSessionCursor: cursor.data, generation: this.generation,
     } : { type: 'protocolError', detail: 'Invalid session recovery signal', recoverable: true, generation: this.generation };
-    if (this.attaching && !this.streaming) this.liveSignals.push(signal);
-    else this.publishSignal(signal);
+    if (this.bootstrapPending || (this.attaching && !this.streaming)) {
+      const paired = signal.type === 'resyncRequired' && signal.reason === 'history_rewritten'
+        ? this.liveSignals.findLast((entry) => entry.type === 'historyRewritten' &&
+            entry.cursor.epoch === signal.currentSessionCursor.epoch && entry.cursor.seq === signal.currentSessionCursor.seq)
+        : undefined;
+      this.replaySignals = [];
+      this.liveSignals = [
+        ...this.liveSignals.filter((entry) => entry.type === 'transcript'),
+        ...(paired === undefined ? [] : [paired]),
+        signal,
+      ];
+    } else {
+      this.publishSignal(signal);
+    }
   }
 
   private fromEnvelope(envelope: EventEnvelope): SessionViewSignal | undefined {

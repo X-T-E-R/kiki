@@ -143,6 +143,7 @@ export interface PromptQueueHoldMeta {
 }
 
 export interface TranscriptMeta extends ContentWindow {
+  readonly branchStartOrdinal?: number;
   readonly goal?: GoalMeta;
   readonly modes?: ModesMeta;
   readonly activity?: ActivityMeta;

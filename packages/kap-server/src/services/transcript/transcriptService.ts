@@ -157,6 +157,10 @@ const FIRST_SCREEN_WINDOW_MAX_BYTES = 8 << 20;
 const FIRST_SCREEN_CHUNK_BYTES = 512 << 10;
 const LOOP_EVENT_LINE_PREFIX = Buffer.from('{"type":"context.append_loop_event",');
 const APPEND_MESSAGE_LINE_PREFIX = Buffer.from('{"type":"context.append_message",');
+const BRANCH_BASE_LINE_NEEDLE = Buffer.from('"branch.base"');
+const TURN_PROMPT_LINE_NEEDLE = Buffer.from('"turn.prompt"');
+const TURN_BEGIN_LINE_NEEDLE = Buffer.from('"turn_begin"');
+const BRANCH_SCAN_LINE_HEAD_BYTES = 16 * 1024;
 const TURN_ID_KEY_NEEDLE = Buffer.from('"turnId":');
 const ROLE_KEY_NEEDLE = Buffer.from('"role":');
 const HOOK_RESULT_NEEDLE = Buffer.from('"hook_result"');
@@ -1174,6 +1178,7 @@ interface ColdWireWindow {
   payloadEvicted?: boolean;
   headers?: readonly TranscriptTurn[];
   headerAttachments?: AgentTranscriptSnapshot['attachments'];
+  branchStartOrdinal?: number;
   replayState?: TranscriptReplayState;
   navigationProof?: import('../history/historyNavigationProof').HistoryNavigationProof;
   unfinishedTurnIds?: readonly string[];
@@ -4246,7 +4251,7 @@ export class TranscriptService {
             captureReplayState?.(structuredClone(state));
           }
         : captureReplayState;
-    const snapshot = await this.projectColdRecords(
+    let snapshot = await this.projectColdRecords(
       agentId,
       read.records,
       entire,
@@ -4256,6 +4261,13 @@ export class TranscriptService {
       signal,
       preserveOpenTurnIds === undefined ? (meta) => { capturedProjectionMeta = meta; } : undefined,
     );
+    let branchStartOrdinal = snapshot.meta.branchStartOrdinal;
+    if (start > 0 && branchStartOrdinal === undefined && agentId !== MAIN_AGENT_ID) {
+      branchStartOrdinal = await this.resolveColdBranchStartOrdinal(sessionId, agentId, wirePath, start, snapshot, signal);
+      if (branchStartOrdinal !== undefined) {
+        snapshot = { ...snapshot, meta: { ...snapshot.meta, branchStartOrdinal } };
+      }
+    }
     const window: ColdWireWindow = {
       fingerprint,
       witness,
@@ -4269,6 +4281,7 @@ export class TranscriptService {
       records: read.records,
       snapshot,
       bytes: 0,
+      branchStartOrdinal,
       skippedTurnIds: discovered?.skippedTurnIds,
       replayState: capturedReplayState,
       navigationProof: discovered?.navigationProof,
@@ -4649,7 +4662,7 @@ export class TranscriptService {
 
   private async projectColdRecords(agentId: string, records: readonly ColdWireRecord[], sawEntireFile: boolean,
     preserveOpenTurnIds?: () => readonly string[], captureReplayState?: (state: TranscriptReplayState) => void,
-    recovered?: Pick<ColdWireWindow, 'headers' | 'headerAttachments'>, signal?: AbortSignal,
+    recovered?: Pick<ColdWireWindow, 'headers' | 'headerAttachments' | 'branchStartOrdinal'>, signal?: AbortSignal,
     captureProjectionMeta?: (meta: ColdProjectionMeta) => void,
     preserveCompaction?: () => TranscriptFinishPreservation | undefined,
   ): Promise<AgentTranscriptSnapshot> {
@@ -4724,9 +4737,133 @@ export class TranscriptService {
         hasUnfinishedCompaction,
       });
     }
-    const snapshot = settleClosedColdPrompts(rawSnapshot, preserveOpenTurnIds !== undefined);
+    const settled = settleClosedColdPrompts(rawSnapshot, preserveOpenTurnIds !== undefined);
+    const snapshot =
+      settled.meta.branchStartOrdinal === undefined &&
+      recovered?.branchStartOrdinal !== undefined &&
+      !settled.items.some((item) => item.kind === 'marker' && item.marker === 'branch.base')
+        ? { ...settled, meta: { ...settled.meta, branchStartOrdinal: recovered.branchStartOrdinal } }
+        : settled;
     if (!sawEntireFile) return { ...snapshot, toolCallCount: undefined, toolCallCountKnown: false, hasMoreOlder: true };
     return { ...snapshot, toolCallCount: undefined, toolCallCountKnown: false, hasMoreOlder: false };
+  }
+
+  private async resolveColdBranchStartOrdinal(
+    sessionId: string,
+    agentId: string,
+    wirePath: string,
+    beforeOffset: number,
+    snapshot: AgentTranscriptSnapshot,
+    signal: AbortSignal,
+  ): Promise<number | undefined> {
+    if (snapshot.items.some((item) => item.kind === 'marker' && item.marker === 'branch.base')) return undefined;
+    const firstTurn = snapshot.items.find((item): item is TranscriptTurn => item.kind === 'turn');
+    if (firstTurn === undefined) return undefined;
+    let isBranch = false;
+    try {
+      const metadata = getLiveSessionById(this.deps.core.accessor, sessionId)?.accessor.get(ISessionMetadata);
+      const liveAgentMeta = metadata?.peekAgent?.(agentId) ?? metadata?.snapshot().agents?.[agentId];
+      if (liveAgentMeta !== undefined) {
+        if (liveAgentMeta.labels?.['branch'] !== 'true') return undefined;
+        isBranch = true;
+      }
+    } catch {
+      isBranch = false;
+    }
+    if (!isBranch) {
+      const summary = await this.optionalCoreService<ISessionIndex>(ISessionIndex)?.get(sessionId);
+      signal.throwIfAborted();
+      const sessionDir = summary === undefined
+        ? dirname(dirname(dirname(wirePath)))
+        : join(this.deps.homeDir, SESSIONS_ROOT, summary.workspaceId, sessionId);
+      const sessionScope = summary === undefined
+        ? ''
+        : sessionScopeOf(workspacePersistenceScope(SESSIONS_ROOT, summary.workspaceId), sessionId);
+      const docs = summary === undefined ? undefined : this.optionalCoreService<IAtomicDocumentStore>(IAtomicDocumentStore);
+      const meta = await this.readSessionMetaDocument(sessionDir, sessionScope, docs, signal);
+      if (meta?.agents?.[agentId]?.labels?.['branch'] !== 'true') return undefined;
+    }
+    const opened = await openLogicalWire(wirePath, signal);
+    if (opened === undefined) return undefined;
+    const limit = Math.min(beforeOffset, opened.size, COLD_WIRE_WINDOWS_MAX_TOTAL_BYTES);
+    const budget = createYieldBudget();
+    let position = 0;
+    let foundBranchBase = false;
+    const headParts: Buffer[] = [];
+    let headBytes = 0;
+    let truncated = false;
+    const inspectLine = (): number | undefined => {
+      if (headBytes === 0) return undefined;
+      const line = headParts.length === 1 ? headParts[0]! : Buffer.concat(headParts, headBytes);
+      headParts.length = 0;
+      headBytes = 0;
+      const wasTruncated = truncated;
+      truncated = false;
+      if (!foundBranchBase) {
+        if (!wasTruncated && line.includes(BRANCH_BASE_LINE_NEEDLE)) {
+          try {
+            const parsed = JSON.parse(line.toString('utf8')) as { type?: unknown };
+            if (parsed !== null && typeof parsed === 'object' && parsed.type === 'branch.base') foundBranchBase = true;
+          } catch {
+            return undefined;
+          }
+        }
+        return undefined;
+      }
+      if (!line.includes(TURN_PROMPT_LINE_NEEDLE) && !line.includes(TURN_BEGIN_LINE_NEEDLE)) return undefined;
+      let turnId: number | undefined;
+      if (!wasTruncated) {
+        try {
+          const parsed = JSON.parse(line.toString('utf8')) as { type?: unknown; turnId?: unknown };
+          if (parsed === null || typeof parsed !== 'object' || (parsed.type !== 'turn.prompt' && parsed.type !== 'turn_begin')) {
+            return undefined;
+          }
+          if (typeof parsed.turnId === 'number') turnId = parsed.turnId;
+        } catch {
+          return undefined;
+        }
+      } else {
+        const prefix = line.subarray(0, 64);
+        if (!prefix.includes(TURN_PROMPT_LINE_NEEDLE) && !prefix.includes(TURN_BEGIN_LINE_NEEDLE)) return undefined;
+        const turnIdText = extractTurnIdFromBuffer(line, line.length);
+        if (turnIdText !== undefined) turnId = Number.parseInt(turnIdText, 10);
+      }
+      return turnId !== undefined && Number.isSafeInteger(turnId) && turnId >= 0
+        ? Math.min(turnId, firstTurn.ordinal)
+        : firstTurn.ordinal;
+    };
+    try {
+      while (position < limit) {
+        signal.throwIfAborted();
+        const length = Math.min(64 * 1024, limit - position);
+        const raw = await opened.readAt(position, length);
+        signal.throwIfAborted();
+        const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+        let cursor = 0;
+        while (cursor < chunk.length) {
+          const nl = chunk.indexOf(0x0a, cursor);
+          const sliceEnd = nl < 0 ? chunk.length : nl;
+          if (sliceEnd > cursor && !truncated) {
+            const take = Math.min(BRANCH_SCAN_LINE_HEAD_BYTES - headBytes, sliceEnd - cursor);
+            if (take > 0) {
+              headParts.push(Buffer.from(chunk.subarray(cursor, cursor + take)));
+              headBytes += take;
+            }
+            if (sliceEnd - cursor > take) truncated = true;
+          }
+          if (nl < 0) break;
+          const ordinal = inspectLine();
+          if (ordinal !== undefined) return ordinal;
+          cursor = nl + 1;
+        }
+        position += length;
+        await yieldIfTimeBudgetExceeded(budget, signal);
+      }
+      const finalOrdinal = inspectLine();
+      return finalOrdinal ?? (foundBranchBase ? firstTurn.ordinal : undefined);
+    } finally {
+      opened.close();
+    }
   }
 
   private firstScreenRecords(agentId: string, wirePath: string, info: WireFileStat, signal: AbortSignal): Promise<{ start: number; records: ColdWireRecord[]; complete: boolean; skippedTurnIds: string[]; spanMarkers: ScannedSpanMarker[]; toolTurnIds: Array<readonly [string, string]>; navigationProof?: import('../history/historyNavigationProof').HistoryNavigationProof; witness?: WirePrefixWitness; loopBytes: number }> {

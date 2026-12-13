@@ -1,4 +1,4 @@
-import { Error2, ErrorCodes, IAgentLifecycleService, IWorkAdmissionService, MAIN_AGENT_ID, type ISyncDisposable, type Scope } from '@kiki/agent-core-v2';
+import { Error2, ErrorCodes, IWorkAdmissionService, MAIN_AGENT_ID, type ISyncDisposable, type Scope } from '@kiki/agent-core-v2';
 import {
   ErrorCode,
   agentMessageActionParamsSchema,
@@ -189,7 +189,6 @@ function mountActionRoute(app: RouteHost, deps: MessageRouteDeps, scoped: boolea
         lease = await acquireSessionOperation(core, session_id, 'operation', undefined, { priority: 'interactive' });
         const session = lease.handle;
         if (session === undefined) throw new Error2('session.not_found', `session ${session_id} does not exist`);
-        const previousAgent = session.accessor.get(IAgentLifecycleService).get(agentId);
         const target = await retainConversationTarget(core, session, agentId);
         pin = target.pin;
         const { agent } = target;
@@ -199,7 +198,6 @@ function mountActionRoute(app: RouteHost, deps: MessageRouteDeps, scoped: boolea
           reply.send(okEnvelope(projectPromptHandle(replay, agent.id), req.id));
           return;
         }
-        const actionDeps = agent.id !== MAIN_AGENT_ID && agent !== previousAgent ? { ...deps, restoredBranchId: agent.id } : deps;
         if ('content' in body) {
           preparedMedia = await withReplyCloseSignal(reply, (signal) => prepareReplacementMedia(
             core, session, agent, deps.transcriptService, body.content, signal, body.model,
@@ -207,7 +205,7 @@ function mountActionRoute(app: RouteHost, deps: MessageRouteDeps, scoped: boolea
           const handle = await core.accessor.get(IWorkAdmissionService).run(
             'http:messages.edit',
             () => editAndResendMessage(
-              actionDeps,
+              deps,
               session,
               agent,
               parsed.id,
@@ -226,7 +224,7 @@ function mountActionRoute(app: RouteHost, deps: MessageRouteDeps, scoped: boolea
         }
         const handle = await core.accessor.get(IWorkAdmissionService).run(
           'http:messages.regenerate',
-          () => regenerateMessage(actionDeps, session, agent, parsed.id, body),
+          () => regenerateMessage(deps, session, agent, parsed.id, body),
         );
         reply.send(okEnvelope(projectPromptHandle(handle, agent.id), req.id));
       } catch (error) {

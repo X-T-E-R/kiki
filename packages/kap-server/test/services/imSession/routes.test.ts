@@ -355,7 +355,7 @@ it('sets an instance service desk policy over REST and creates one private conve
   }
 });
 
-it.each(['unchanged', 'reset'])('delivers the first customer turn and never resends an interrupted service desk receipt after restart with policy %s', async policyState => {
+it('delivers the first customer turn and never resends an interrupted service desk receipt after restart', async () => {
   const home = await mkdtemp(join(tmpdir(), 'kiki-im-first-turn-'));
   const statePath = join(home, 'im-session-bridge.json');
   const incoming = { eventId: 'first', cursor: 17, kind: 'text' as const, text: 'Where is order 452?', identity: { chatId: 'desk-dm', senderId: 'customer', senderName: 'Customer', topicId: '0', chatKind: 'private' as const } };
@@ -453,16 +453,9 @@ it.each(['unchanged', 'reset'])('delivers the first customer turn and never rese
       expect(JSON.parse(await readFile(statePath, 'utf8')).messageReceipts[key].channels[channel].status).toBe('delivered');
     });
     await server!.close();
-    if (policyState === 'reset') interrupted.instances.find((item: { id: string }) => item.id === id).listening = false;
     await writeFile(statePath, JSON.stringify(interrupted));
     const restarted = await open();
     expect((await restarted.call('GET', '/api/im/sessions')).instances).toMatchObject([{ id, service_desk: policy, service_desk_source: 'instance' }]);
-    if (policyState === 'reset') {
-      await restarted.call('DELETE', `${instance}/service-desk`);
-      expect((await restarted.call('GET', '/api/im/sessions')).instances).toMatchObject([{ id, listening: false, service_desk: { commands: 'off' }, service_desk_source: 'adapter' }]);
-      expect(JSON.parse(await readFile(statePath, 'utf8')).replies[0].open).toBe(true);
-      await restarted.listen(true);
-    }
     await vi.waitFor(async () => {
       expect(JSON.parse(await readFile(statePath, 'utf8')).replies[0].open).toBe(false);
     }, { timeout: 12_000 });
@@ -474,12 +467,55 @@ it.each(['unchanged', 'reset'])('delivers the first customer turn and never rese
     expect(JSON.parse(await readFile(statePath, 'utf8')).messageReceipts[key].channels[channel].status).toBe('unknown');
     expect(await sends()).toHaveLength(1);
     expect(requests).toHaveLength(1);
-    if (policyState === 'unchanged') await restarted.call('DELETE', `${instance}/service-desk`);
+    await restarted.call('DELETE', `${instance}/service-desk`);
     expect((await restarted.call('GET', '/api/im/sessions')).instances).toMatchObject([{ id, service_desk: { commands: 'off' }, service_desk_source: 'adapter' }]);
   } finally {
     await server?.close();
     await new Promise<void>(resolve => provider.close(() => { resolve(); }));
     await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+  }
+});
+
+it('keeps an open fallback receipt from resending when service desk policy is reset before listening resumes', async () => {
+  const id = 'plugin:desk/account';
+  const sessionId = 's-desk';
+  const bindingId = 'b-desk';
+  const identity = { chatId: 'desk-dm', senderId: 'customer', senderName: 'Customer', topicId: '0', chatKind: 'private' as const };
+  const receiptKey = JSON.stringify([sessionId, `service-desk:${sessionId}:turn:0`]);
+  const channel = `im:${bindingId}`;
+  let stored = JSON.stringify({
+    policy: { allowed: true, defaultEnabled: true },
+    instances: [{ id, providerKind: id, listening: false, virtual: true, serviceDesk: { autoBind: { workspace: '/support', private: true }, replies: 'off' } }],
+    bindings: [{ id: bindingId, providerInstanceId: id, providerKind: id, accountId: '42', identity, sessionId, enabled: true, busy: 'queue', reply: 'final', mobileInteractions: true, bindingScope: 'sender' }],
+    replies: [{ bindingId, promptId: `im:${id}:first`, turnId: 0, messageIds: [], lastText: '', fileSent: false, open: true, fallback: true }],
+    messageReceipts: { [receiptKey]: { sessionId, messageId: `service-desk:${sessionId}:turn:0`, createdAt: 1, channels: { [channel]: { status: 'unknown', updatedAt: 1 } } } },
+  });
+  const adapter = new FakeImAdapter(id, '42');
+  const ports: ImSessionPorts = {
+    credentials: { list: () => [{ id, providerId: id, configured: true }], read: () => 'secret', write: async () => undefined, check: async () => ({ ok: true, accountId: '42' }) },
+    sessions: {
+      listPersonas: async () => [], listSessions: async () => [{ id: sessionId, title: 'Support' }],
+      owns: async (value) => value === sessionId, ensureHome: async () => ({ homeSessionId: sessionId }),
+      activity: async () => ({ busy: false, pending: 'none', queueLength: 0 }),
+      submit: async (input) => ({ duplicate: false, promptId: input.promptId, deliveryState: 'pending' }),
+      steer: async () => 'steered', abort: async () => false, saveMedia: async () => [],
+      readVisible: async () => ({ text: 'Order 452 ships today.', done: true, media: [], turn: { key: 'turn:0', finalText: 'Order 452 ships today.', sendMessageCalls: [] } }),
+      listInteractions: async () => ({ approvals: [], questions: [] }),
+      decideApproval: async () => 'decided', decideHostKey: async () => 'decided', answerQuestion: async () => 'answered',
+    },
+    logger: { info() {} }, load: async () => stored, save: async (json) => { stored = json; },
+  };
+  const bridge = new ImSessionBridge({ ports, factories: [{ ...fakeAdapterFactory(adapter), serviceDesk: { commands: 'off' } }], editIntervalMs: 0, now: () => 1_700_000_000_000, wait: async () => undefined });
+  try {
+    const afterReset = await bridge.setServiceDesk(id, null);
+    expect(afterReset.instances).toMatchObject([{ id, listening: false, service_desk: { commands: 'off' }, service_desk_source: 'adapter' }]);
+    expect(JSON.parse(stored).replies[0].open).toBe(true);
+    await bridge.setListening(id, true);
+    await vi.waitFor(() => { expect(JSON.parse(stored).replies[0].open).toBe(false); });
+    expect(adapter.sent).toEqual([]);
+    expect(JSON.parse(stored).messageReceipts[receiptKey].channels[channel].status).toBe('unknown');
+  } finally {
+    await bridge.close();
   }
 });
 

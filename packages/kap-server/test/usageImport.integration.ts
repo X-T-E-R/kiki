@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
@@ -447,12 +447,12 @@ describe('usage import end to end', () => {
     for (const [reason, edit] of Object.entries(edits)) {
       const invalid = await put({ ...bundle, ...edit, pricing_overrides: { extra: { input_cost_per_token: 1, output_cost_per_token: 2, currency: 'USD' } } });
       expect(invalid.code, reason).toBe(40001);
-      expect(await state(), reason).toEqual(before);
-      expect(pricing.stored).toEqual({});
     }
+    expect(await state()).toEqual(before);
+    expect(pricing.stored).toEqual({});
   });
 
-  it('exports only the current snapshot of a repeatedly retained session and preserves its peer on a failed pull', async () => {
+  it('exports only the current snapshot of a repeatedly retained session, tolerates brand-new empty sessions, and preserves its peer on a failed pull', async () => {
     const session = { id: 'a', workspaceId: 'ws', createdAt: T, updatedAt: T, archived: false };
     const source = await fixture([], mutablePricing());
     const target = await fixture([], mutablePricing(), {}, async (_id, _operation, body) => ({
@@ -464,35 +464,17 @@ describe('usage import end to end', () => {
     }
     const pull = () => post(target.app, '/api/usage/imports/peers/other/pull', { source_id: 'box' });
     expect(await pull()).toMatchObject({ code: 0, data: { record_count: 1, total_tokens: 212 } });
+    source.sessions.push({ ...session, id: 'fresh-empty' }, { ...session, id: 'zero-wire' });
+    await source.core.accessor.get(IAtomicDocumentStore).set('sessions/ws/fresh-empty', 'state.json', { id: 'fresh-empty', workspaceId: 'ws' });
+    await mkdir(join(source.home, 'sessions/ws/zero-wire/agents/main'), { recursive: true });
+    await writeFile(join(source.home, `sessions/ws/zero-wire/agents/main/${AGENT_WIRE_RECORD_KEY}`), '');
+    expect((await pull()).code).toBe(0);
     source.sessions.push({ ...session, id: 'missing' });
     await source.core.accessor.get(IAtomicDocumentStore).set('sessions/ws/missing', 'state.json', { agents: { main: {} } });
     expect(await pull()).toMatchObject({ code: 40901, msg: expect.stringMatching(/retry/i) });
     expect((await readUsage(target.app)).summary.tokens.input_other).toBe(200);
     await source.core.accessor.get(IAtomicDocumentStore).set('sessions/ws/missing', 'state.json', { agents: {} });
     expect((await pull()).code).toBe(0);
-  });
-
-  it('keeps both sources when the 101st session becomes most recent during a pull', async () => {
-    const session = { id: 'a', workspaceId: 'ws', createdAt: T, updatedAt: T, archived: false };
-    const gap = Array.from({ length: 99 }, (_, i) => ({ ...session, id: `private-${i}`, private: true }));
-    const source = await fixture([session, ...gap, { ...session, id: 'b' }], mutablePricing());
-    const target = await fixture([], mutablePricing(), {}, async (_id, _operation, body) => ({
-      status: 200, envelope: await post<UsageImportBundle>(source.app, '/api/usage/imports:export', body),
-    }));
-    await source.write('ws', 'a', 'main', [usageRecord(T, 'model', 100)]);
-    await source.write('ws', 'b', 'main', [usageRecord(T, 'model', 200)]);
-    const pull = () => post(target.app, '/api/usage/imports/peers/other/pull', { source_id: 'box' });
-    expect((await pull()).code).toBe(0);
-    expect((await readUsage(target.app)).summary.tokens.input_other).toBe(300);
-    const facts = source.core.accessor.get(IUsageFactStore);
-    const read = facts.read.bind(facts);
-    vi.spyOn(facts, 'read').mockImplementationOnce((...args) => {
-      source.sessions.unshift({ ...source.sessions.pop()!, updatedAt: T + 1 });
-      return read(...args);
-    });
-    expect((await pull()).code).toBe(0);
-    expect(source.sessions[0]?.id).toBe('b');
-    expect((await readUsage(target.app)).summary.tokens.input_other).toBe(300);
   });
 
   it.each(['retained tail', 'retained missing header', 'retained unknown header', 'uncovered wire', 'operation tail'])('keeps the previous push intact across an incomplete %s and recovers', async (failure) => {

@@ -1787,4 +1787,59 @@ describe('TranscriptStore', () => {
     expect(t0?.steps.map((step) => step.stepId)).toEqual(['t0.0', 't0.1', 't0.2', 't0.3', 't0.4', 't0.5']);
     expect(tx2.getItems().filter((item) => item.kind === 'turn').map((item) => item.turnId)).toEqual(['t0', 't1', 't2']);
   });
+
+  it('tracks branchStartOrdinal once at the branch.base boundary across apply, draft, meta.merge, reset, and tail windows', () => {
+    const baseMarker = { kind: 'marker' as const, markerId: 'branch.base', marker: 'branch.base' };
+    const turn = (ordinal: number) => ({
+      kind: 'turn' as const,
+      turnId: `t${ordinal}`,
+      ordinal,
+      state: 'completed' as const,
+      origin: { kind: 'user' as const },
+      prompt: `p${ordinal}`,
+    });
+
+    const live = new AgentTranscript('branch-1');
+    live.apply([
+      { op: 'turn.upsert', turn: turn(0) },
+      { op: 'marker.upsert', item: baseMarker },
+    ]);
+    expect(live.snapshot().meta.branchStartOrdinal).toBeUndefined();
+    live.apply([
+      { op: 'turn.upsert', turn: turn(1) },
+      { op: 'turn.upsert', turn: turn(2) },
+      { op: 'meta.merge', meta: { activity: 'idle' } },
+    ]);
+    expect(live.snapshot().meta.branchStartOrdinal).toBe(1);
+    expect(live.snapshot({ tailTurns: 1 }).meta.branchStartOrdinal).toBe(1);
+    live.replaceItems([{ ...turn(2), steps: [] }], true);
+    expect(live.snapshot().meta.branchStartOrdinal).toBe(1);
+
+    const draft = new AgentTranscriptDraft('branch-1');
+    draft.apply([
+      { op: 'turn.upsert', turn: turn(0) },
+      { op: 'marker.upsert', item: baseMarker },
+      { op: 'turn.upsert', turn: turn(1) },
+      { op: 'turn.upsert', turn: turn(2) },
+      { op: 'meta.merge', meta: { activity: 'idle' } },
+    ]);
+    expect(draft.snapshot().meta.branchStartOrdinal).toBe(1);
+
+    const fromReset = new AgentTranscript('branch-1');
+    fromReset.apply([{
+      op: 'reset',
+      agentId: 'branch-1',
+      snapshot: {
+        items: [{ ...turn(0), steps: [] }, baseMarker, { ...turn(1), steps: [] }, { ...turn(2), steps: [] }],
+        tasks: [],
+        interactions: [],
+        attachments: [],
+        todos: [],
+        prompts: [],
+        meta: {},
+      },
+    }]);
+    expect(fromReset.snapshot().meta.branchStartOrdinal).toBe(1);
+    expect(fromReset.snapshot({ tailTurns: 1 }).meta.branchStartOrdinal).toBe(1);
+  });
 });
