@@ -70,3 +70,5 @@ export const QUEUE_BANNER_MAX_ROWS = 4;
 export const QUEUE_BANNER_NARROW_WIDTH = 60;
 export const QUEUE_BANNER_INDENT = '  ';
 export const DURABLE_STEER_ADMISSION_WAIT_MS = 400;
+// Renew before the engine's five-minute edit hold lapses.
+export const QUEUE_EDIT_RENEW_MS = 60_000;

@@ -6,10 +6,10 @@ import { fileURLToPath } from 'node:url';
 import { getKeybindings, KeybindingsManager, setKeybindings, TUI_KEYBINDINGS, visibleWidth } from '@kiki/pi-tui';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { MessageContent, Session, SessionSnapshotResponse } from '@kiki/protocol';
+import type { MessageContent, PromptItem, PromptSubmission, Session, SessionSnapshotResponse } from '@kiki/protocol';
 import type { SessionViewFacade, SessionViewSignal } from '@kiki/klient/session-view';
 import { filterOpsForGrade, gradeFor, type TranscriptGradeSpec, type TranscriptOpsCatchupResponse, type TranscriptResponse } from '@kiki/transcript';
-import { SendNowError, SessionController } from '@kiki/session-core/session/sessionController';
+import { assertSessionWritable, SendNowError, SessionController } from '@kiki/session-core/session/sessionController';
 import { createViewState } from '@kiki/session-core/session/transcript/types';
 import { API_CODES, ApiError } from '@kiki/session-core/transport';
 
@@ -239,6 +239,7 @@ function driver(
         durableIngress: [],
         todos: [],
         queuedPromptIds: [],
+        queuedPromptMeta: {},
         tasks: [],
       };
       agentStates.set(agentId, entry);
@@ -262,9 +263,16 @@ function driver(
     accelerateSteer: vi.fn<SessionController['accelerateSteer']>().mockResolvedValue({ outcome: 'accepted' }),
     getPendingSteers: vi.fn<SessionController['getPendingSteers']>().mockReturnValue([]),
     abortActive: vi.fn(),
-    abortPrompt: vi.fn(async (promptId: string) => {
-      controllerState.queuedPromptIds = controllerState.queuedPromptIds.filter((id) => id !== promptId);
-      controllerState.blocks = controllerState.blocks.filter(
+    getDurableIngress: () => controllerState.durableIngress,
+    holdQueued: vi.fn<SessionController['holdQueued']>().mockResolvedValue(true),
+    replaceQueued: vi.fn<SessionController['replaceQueued']>().mockResolvedValue(undefined),
+    setQueuedTiming: vi.fn<SessionController['setQueuedTiming']>().mockResolvedValue(undefined),
+    moveQueued: vi.fn<SessionController['moveQueued']>().mockResolvedValue(undefined),
+    clearQueue: vi.fn<SessionController['clearQueue']>().mockResolvedValue({ total: 2, failed: 0 }),
+    abortPrompt: vi.fn(async (promptId: string, agentId = 'main') => {
+      const view = agentId === 'main' ? controllerState : ensureAgentState(agentId);
+      view.queuedPromptIds = view.queuedPromptIds.filter((id) => id !== promptId);
+      view.blocks = view.blocks.filter(
         (block) => !(block['kind'] === 'user' && block['promptId'] === promptId),
       );
       return true;
@@ -272,7 +280,7 @@ function driver(
     readQueuedPromptContent: vi.fn(async (promptId: string) => queuedPromptContents.get(promptId)),
     close: vi.fn(),
     handleSessionRecord: vi.fn(),
-    getForest: vi.fn((): { byId: Record<string, { isBranch: boolean; branchSealed?: boolean }> } | undefined => undefined),
+    getForest: vi.fn((): { byId: Record<string, { isBranch: boolean; branchSealed?: boolean; executorId?: string }> } | undefined => undefined),
     retainAgentView: vi.fn<SessionController['retainAgentView']>(),
     releaseAgentView: vi.fn<SessionController['releaseAgentView']>(),
     getState: vi.fn(() => controllerState),
@@ -305,6 +313,7 @@ function driver(
     controller: typeof controller;
     startupOverridesPending: boolean;
     sideControllers: Set<SessionController>;
+    queueBanner: { render(width: number): string[] };
     imageAttachments: ImageAttachmentStore;
     fileAttachments: Map<number, DaemonFileAttachment>;
     attachmentSettlementLeases: Map<string, { deadlineAt: number }>;
@@ -1900,7 +1909,7 @@ describe('DaemonTUI commands', () => {
   });
 
   async function gradedSession() {
-    const { internal, tui, agentFacade, sessionFacade } = driver();
+    const { internal, tui, agentFacade, sessionFacade, filesFacade } = driver();
     let grades: TranscriptGradeSpec = {};
     let current!: (event: SessionViewSignal) => void;
     const view = sessionFacade.view;
@@ -1911,12 +1920,151 @@ describe('DaemonTUI commands', () => {
       return { ...subscribe(input, listener), setTranscriptGrades: (next) => { grades = next; } };
     });
     internal.client.klient['session'] = () => sessionFacade;
+    Object.assign(internal.client, { listDurableIngress: async () => ({ ingress: [] }) });
     internal.startupOverridesPending = false;
     await internal.openSession('session-1');
     agentFacade.prompt.mockResolvedValue({ turn_id: 7 });
-    return { internal, tui, agentFacade, sessionFacade, signal: (event: SessionViewSignal) => current(event),
+    return { internal, tui, agentFacade, sessionFacade, filesFacade, signal: (event: SessionViewSignal) => { current(event); },
       grade: (id: string) => gradeFor(grades, id) };
   }
+
+  it('receives branch queue slots and shell-only ingress through the real controller', async () => {
+    const { internal, tui, signal, sessionFacade } = await gradedSession();
+    sessionFacade.agents.mockResolvedValue({ side: { labels: { branch: 'true' } } });
+    await internal.handleSlash('/agent-transcript side');
+    const queued = (promptId: string, queuePosition: number) => ({
+      promptId, queuePosition, userMessageId: `m-${promptId}`, status: 'queued' as const,
+      createdAt: '2026-01-01T00:00:00Z', content: [{ type: 'text' as const, text: promptId }],
+    });
+    signal({ type: 'transcript', generation: 0, event: {
+      session_id: 'session-1', agent_id: 'side', type: 'transcript.reset', grade: 'delta',
+      coverage: { kind: 'full', hasMoreOlder: false }, cursor: { epoch: 'epoch-1', seq: 1 },
+      snapshot: {
+        items: [], tasks: [], interactions: [], attachments: [], todos: [],
+        prompts: [queued('before', 0), queued('after', 2)], meta: { modelSwitchQueuePositions: { op: 1 } },
+      },
+    } });
+    const banner = () => plainText(internal.queueBanner.render(80).join('\n'));
+    await vi.waitFor(() => { expect(banner()).toMatch(/before\n.*Model switch.*op\n.*after/u); });
+    const receipt = {
+      prompt_id: 'cold', user_message_id: 'm-cold', status: 'queued', created_at: '2026-01-01T00:00:00Z',
+      content: [{ type: 'text', text: 'restored branch message' }],
+    };
+    internal.client.submitPrompt.mockResolvedValueOnce({ ...receipt, admission: 'restoring' });
+    await internal.handleSlash('/queue restored branch message');
+    expect(internal.client.submitPrompt).toHaveBeenCalledWith('session-1', expect.objectContaining({
+      agent_id: 'side', delivery_mode: 'queue', prompt_id: expect.any(String),
+    }));
+    expect(banner()).toContain('restored branch message');
+    internal.client.submitPrompt.mockResolvedValueOnce({ ...receipt, admission: 'held' });
+    await internal.handleSlash('/queue restored branch message');
+    expect(banner()).not.toContain('restored branch message');
+    expect(transcriptText(tui)).toContain('restored branch message');
+    await internal.handleSlash('/branch main');
+    expect(transcriptText(tui)).not.toContain('restored branch message');
+  });
+
+  async function durableMedia(mode: 'Enter' | 'Ctrl+S' | 'queue' | 'main', admission: 'restoring' | 'held') {
+    const { internal, tui, signal, grade, sessionFacade, filesFacade } = await gradedSession();
+    const { controller } = internal;
+    if (!(controller instanceof SessionController)) throw new Error('Expected a live controller');
+    const agentId = mode === 'main' ? 'main' : 'side';
+    if (agentId === 'side') {
+      sessionFacade.agents.mockResolvedValue({ side: { labels: { branch: 'true' } } });
+      await internal.handleSlash('/agent-transcript side');
+      signal({ type: 'transcript', generation: 0, event: {
+        type: 'transcript.reset', session_id: 'session-1', agent_id: 'side', grade: 'delta',
+        coverage: { kind: 'full', hasMoreOlder: false }, cursor: { epoch: 'epoch-1', seq: 1 },
+        snapshot: {
+          items: [{ kind: 'turn', turnId: 't1', ordinal: 1, state: 'running', origin: { kind: 'user' }, steps: [] }],
+          tasks: [], interactions: [], attachments: [], todos: [], prompts: [], meta: {},
+        },
+      } });
+      await vi.waitFor(() => { expect(controller.getAgentState('side').busy).toBe(true); });
+    }
+    let receipt: PromptItem;
+    const submitPrompt = vi.fn(async (_sessionId: string, body: PromptSubmission) => {
+      receipt = {
+        prompt_id: body.prompt_id!, user_message_id: body.prompt_id!, agent_id: body.agent_id, admission,
+        status: 'queued', created_at: '2026-01-01T00:00:03Z', content: body.content,
+      };
+      return receipt;
+    });
+    Object.assign(internal.client, {
+      submitPrompt, getDurableIngress: async () => receipt, listDurableIngress: async () => ({ ingress: [receipt] }),
+    });
+    const image = internal.imageAttachments.addImage(new Uint8Array(1024 * 1024), 'image/png', 1024, 1024, undefined, 'image-upload');
+    internal.fileAttachments.set(1, { id: 1, fileId: 'file-upload', expiresAt: freshUploadExpiry(), sourcePath: 'input.txt',
+      name: 'input.txt', mediaType: 'text/plain', size: 5, placeholder: '[file #1 input.txt]' });
+    if (mode === 'queue') tui.state.appState.busySubmit = 'queue';
+    tui.state.editor.setText(`inspect ${image.placeholder} [file #1 input.txt]`);
+    tui.state.editor.handleInput(mode === 'Ctrl+S' ? '\u0013' : '\r');
+    await vi.waitFor(() => { expect(controller.getDurableIngress()[0]).toMatchObject({ admission }); });
+    const body = submitPrompt.mock.calls[0]![1];
+    expect(body.admission).toBe('durable');
+    expect(body.agent_id ?? 'main').toBe(agentId);
+    expect(body.delivery_mode ?? 'queue').toBe(mode === 'main' || mode === 'queue' ? 'queue' : 'steer');
+    expect(tui.state.editor.getText()).toBe('');
+    const stored = internal.imageAttachments.get(image.id);
+    expect(stored?.kind === 'image' ? stored.bytes.byteLength : 0).toBe(0);
+    expect(internal.imageAttachments.size()).toBe(0);
+    expect(internal.fileAttachments.size).toBe(0);
+    const promptId = body.prompt_id!;
+    const key = agentId === 'main' ? `prompt:session-1:${promptId}` : JSON.stringify(['session-1', agentId, promptId]);
+    expect(internal.attachmentSettlementLeases.get(key)).toMatchObject({ agentId, promptId, settled: false });
+    if (agentId === 'side') {
+      await internal.handleSlash('/branch main');
+      expect(grade('side')).toBe('delta');
+    }
+    expect(filesFacade.delete).not.toHaveBeenCalled();
+    const publish = async (change: Partial<PromptItem>) => {
+      receipt = { ...receipt, ...change };
+      await controller.refreshDurableIngress();
+      expect(controller.getDurableIngress()).toContainEqual(receipt);
+    };
+    const expectReleased = async () => {
+      await vi.waitFor(() => { expect(internal.attachmentSettlementLeases.size).toBe(0); });
+      expect(filesFacade.delete.mock.calls).toEqual([['image-upload'], ['file-upload']]);
+      expect(grade('side')).toBe('off');
+      await tui.stop();
+    };
+    return { controller, signal, filesFacade, promptId, publish, expectReleased };
+  }
+
+  it('hands durable media from busy Enter to the branch until its canonical steer completes', async () => {
+    const { controller, signal, filesFacade, promptId, publish, expectReleased } = await durableMedia('Enter', 'restoring');
+    await publish({ admission: 'admitted', status: 'running', delivery_state: 'steered' });
+    expect(controller.getPendingSteers('side')[0]?.phase).toBe('waiting');
+    expect(filesFacade.delete).not.toHaveBeenCalled();
+    signal({ type: 'transcript', generation: 0, event: {
+      type: 'transcript.ops', session_id: 'session-1', agent_id: 'side', cursor: { epoch: 'epoch-1', seq: 2 }, through_seq: 2,
+      ops: [
+        { op: 'prompt.upsert', prompt: { promptId, userMessageId: promptId, status: 'completed', createdAt: '2026-01-01T00:00:03Z',
+          finishedAt: '2026-01-01T00:00:04Z', steeredAt: '2026-01-01T00:00:04Z' } },
+        { op: 'step.upsert', turnId: 't1', step: { kind: 'step', stepId: 't1.1', turnId: 't1', ordinal: 1, state: 'running' } },
+        { op: 'frame.upsert', turnId: 't1', stepId: 't1.1', frame: { kind: 'text', frameId: promptId, role: 'user', text: 'inspect',
+          origin: { kind: 'user' }, part: { partId: promptId, messageId: promptId, revision: 0, provenance: { source: 'engine' } } } },
+      ],
+    } });
+    await vi.waitFor(() => {
+      expect(controller.getAgentState('side').blocks).toContainEqual(expect.objectContaining({ kind: 'user', turnId: 't1', userMessageId: promptId }));
+    });
+    await expectReleased();
+  });
+
+  it.each(['Enter', 'Ctrl+S', 'queue'] as const)('settles held durable media on branch-only cancellation after %s', async (mode) => {
+    const { filesFacade, publish, expectReleased } = await durableMedia(mode, 'held');
+    await publish({ agent_id: undefined, admission: 'cancelled' });
+    expect(filesFacade.delete).not.toHaveBeenCalled();
+    await publish({ agent_id: 'side', admission: 'cancelled' });
+    await expectReleased();
+  });
+
+  it('settles ordinary main durable media on a delivery failure without a transcript block', async () => {
+    const { publish, expectReleased } = await durableMedia('main', 'restoring');
+    await publish({ admission: 'admitted', delivery_state: 'failed' });
+    await expectReleased();
+  });
 
   it('streams /btw through the real controller at delta grade and releases only the side view at turn end', async () => {
     const { internal, tui, signal, grade, sessionFacade } = await gradedSession();
@@ -2065,8 +2213,9 @@ describe('DaemonTUI commands', () => {
   });
 
   it('opens an interactive /branch, routes editor input to that branch, and folds back via /merge', async () => {
-    const { internal, controller } = driver();
+    const { internal, controller, sessionFacade } = driver();
 
+    sessionFacade.agents.mockResolvedValue({ 'branch-1': { labels: { branch: 'true' } } });
     controller.getForest.mockReturnValue({ byId: { 'branch-1': { isBranch: true } } });
     await internal.handleSlash('/branch inspect build');
 
@@ -2080,14 +2229,10 @@ describe('DaemonTUI commands', () => {
     expect(controller.setFocusedAgent).toHaveBeenCalledWith('branch-1');
 
     await internal.handleInput('follow-up on branch');
-    expect(internal.client.submitPrompt).toHaveBeenCalledWith(
-      'session-1',
-      expect.objectContaining({
-        agent_id: 'branch-1',
-        content: [{ type: 'text', text: 'follow-up on branch' }],
-      }),
-    );
-    expect(controller.sendPrompt).not.toHaveBeenCalled();
+    expect(controller.sendPrompt).toHaveBeenCalledWith(expect.objectContaining({
+      agentId: 'branch-1', text: 'follow-up on branch',
+    }));
+    expect(internal.client.submitPrompt).not.toHaveBeenCalled();
 
     await internal.handleSlash('/merge concise takeaway');
     expect(internal.client.foldBranch).toHaveBeenCalledWith('session-1', {
@@ -5174,5 +5319,371 @@ describe('Claude Code parity: single-owner pending queue, passive Enter, atomic 
         },
       ),
     ).toBe('terminal');
+  });
+});
+
+describe('native branch queue ownership', () => {
+  function branchDriver() {
+    const ui = driver();
+    const { controllerState, ensureAgentState, sessionFacade, internal } = ui;
+    sessionFacade.agents.mockResolvedValue({
+      side: { labels: { branch: 'true' } },
+      other: { labels: { branch: 'true' } },
+      worker: { labels: {} },
+      external: { labels: { branch: 'true' }, executor: 'external' },
+    });
+    controllerState.queuedPromptIds = ['same'];
+    controllerState.queuedPromptMeta = { same: { content: [{ type: 'text', text: 'main-only' }] } };
+    controllerState.abortableTurnId = 3;
+    const side = ensureAgentState('side');
+    side.busy = true;
+    side.abortableTurnId = 17;
+    side.queuedPromptIds = ['first', 'same'];
+    side.queuedPromptMeta = {
+      first: { queuePosition: 0, content: [{ type: 'text', text: 'branch-first' }] },
+      '\u0000model-switch:op-1': { queuePosition: 1 },
+      same: { queuePosition: 2, content: [{ type: 'text', text: 'branch-last' }] },
+    };
+    const banner = () => plainText(internal.queueBanner.render(100).join('\n'));
+    return { ...ui, side, banner };
+  }
+
+  it('renders the focused drain order and only its own durable receipts, even across same-ID focus changes', async () => {
+    const { internal, controllerState, side, emitAgent, tui, banner } = branchDriver();
+    const receipt = (text: string) => ({
+      prompt_id: 'collision', admission: 'held', created_at: '2026-01-01T00:00:00Z',
+      content: [{ type: 'text', text }],
+    });
+    controllerState.durableIngress = [receipt('main-receipt'), { ...receipt('side-receipt'), agent_id: 'side' },
+      { ...receipt('other-receipt'), agent_id: 'other' }];
+    await internal.handleSlash('/agent-transcript side');
+    expect(banner()).toMatch(/branch-first\n.*Model switch.*op-1\n.*branch-last/u);
+    expect(banner()).not.toContain('main-only');
+    expect(transcriptText(tui)).toContain('side-receipt');
+    expect(transcriptText(tui)).not.toMatch(/main-receipt|other-receipt/u);
+    side.queuedPromptMeta['same'] = { queuePosition: 2, content: [{ type: 'text', text: 'updated' }] };
+    emitAgent('side');
+    expect(banner()).toContain('updated');
+    await internal.handleSlash('/agent-transcript other');
+    expect(banner()).toBe('');
+    expect(transcriptText(tui)).toContain('other-receipt');
+    expect(transcriptText(tui)).not.toContain('side-receipt');
+    await internal.handleSlash('/branch main');
+    emitAgent('side');
+    expect(banner()).toContain('main-only');
+    expect(banner()).not.toContain('updated');
+    expect(transcriptText(tui)).toContain('main-receipt');
+    expect(transcriptText(tui)).not.toContain('side-receipt');
+  });
+
+  it('holds Alt+Up in place, preserves the original attachment and replaces rather than steering a busy branch', async () => {
+    const { internal, controller, queuedPromptContents, tui, banner } = branchDriver();
+    const media = { type: 'image' as const, source: { kind: 'file' as const, file_id: 'branch-image' } };
+    queuedPromptContents.set('same', [{ type: 'text', text: 'complete text' }, media]);
+    await internal.handleSlash('/agent-transcript side');
+    tui.state.editor.handleInput('\u001B[1;3A');
+    await vi.waitFor(() => { expect(tui.state.editor.getText()).toBe('complete text'); });
+    expect(controller.holdQueued).toHaveBeenCalledWith('same', true, 'side');
+    expect(controller.readQueuedPromptContent).toHaveBeenCalledWith('same', expect.any(AbortSignal), 'side');
+    expect(banner()).toContain('keeping 1 attachment');
+    tui.state.editor.setText('revised');
+    tui.state.editor.handleInput('\r');
+    await vi.waitFor(() => { expect(controller.holdQueued).toHaveBeenLastCalledWith('same', false, 'side'); });
+    expect(controller.replaceQueued).toHaveBeenCalledExactlyOnceWith('same', 'revised', [media], undefined, 'side');
+    expect(controller.abortPrompt).not.toHaveBeenCalled();
+    expect(controller.sendPromptNow).not.toHaveBeenCalled();
+    expect(controller.sendPrompt).not.toHaveBeenCalled();
+  });
+
+  it('releases on focus loss, including when the content read is still pending', async () => {
+    const { internal, controller, queuedPromptContents, tui, banner } = branchDriver();
+    queuedPromptContents.set('same', [{ type: 'text', text: 'branch edit' }]);
+    await internal.handleSlash('/agent-transcript side');
+    tui.state.editor.handleInput('\u001B[1;3A');
+    await vi.waitFor(() => { expect(tui.state.editor.getText()).toBe('branch edit'); });
+    await internal.handleSlash('/branch main');
+    expect(controller.holdQueued).toHaveBeenLastCalledWith('same', false, 'side');
+    expect(tui.state.editor.getText()).toBe('');
+    expect(banner()).toContain('main-only');
+    await internal.handleSlash('/agent-transcript side');
+    const read = Promise.withResolvers<readonly MessageContent[]>();
+    controller.readQueuedPromptContent.mockReturnValueOnce(read.promise);
+    tui.state.editor.handleInput('\u001B[1;3A');
+    await vi.waitFor(() => { expect(controller.readQueuedPromptContent).toHaveBeenCalledTimes(2); });
+    await internal.handleSlash('/agent-transcript other');
+    expect(controller.holdQueued.mock.calls).toEqual([
+      ['same', true, 'side'], ['same', false, 'side'], ['same', true, 'side'], ['same', false, 'side'],
+    ]);
+    read.resolve([{ type: 'text', text: 'late edit' }]);
+    await read.promise;
+    expect(tui.state.editor.getText()).toBe('');
+    expect(controller.replaceQueued).not.toHaveBeenCalled();
+  });
+
+  it('accelerates the branch turn and ignores same-ID main ingress during deferred draft admission', async () => {
+    const { internal, controller, controllerState, emitController, tui } = branchDriver();
+    await internal.handleSlash('/agent-transcript side');
+    tui.state.editor.handleInput('\u0013');
+    await vi.waitFor(() => {
+      expect(controller.accelerateSteer).toHaveBeenCalledExactlyOnceWith({
+        agentId: 'side', expectedTurnId: 17, promptIds: ['first', 'same'],
+      });
+    });
+    controllerState.durableIngress = [{ prompt_id: 'draft', admission: 'failed' }];
+    controller.sendPromptNow.mockResolvedValueOnce({ promptId: 'draft', outcome: 'restoring' });
+    tui.state.editor.setText('a deferred prompt');
+    tui.state.editor.handleInput('\u0013');
+    await vi.waitFor(() => { expect(controller.subscribe).toHaveBeenCalled(); });
+    controllerState.durableIngress.push({ prompt_id: 'draft', admission: 'admitted', delivery_state: 'accepted', agent_id: 'side' });
+    emitController();
+    await vi.waitFor(() => {
+      expect(controller.accelerateSteer).toHaveBeenLastCalledWith({
+        agentId: 'side', expectedTurnId: 17, promptIds: ['first', 'same', 'draft'],
+      });
+    });
+  });
+
+  it('keeps busy Enter passive send-now, honors queue mode and settles same-ID media on the submitting agent only', async () => {
+    const { internal, controller, controllerState, side, tui, emitAgent, filesFacade } = branchDriver();
+    const main = internal.imageAttachments.addImage(new Uint8Array([1]), 'image/png', 1, 1, undefined, 'main-upload');
+    await internal.handleInput(`main ${main.placeholder}`);
+    await internal.handleSlash('/agent-transcript side');
+    tui.state.editor.setText('passive steer');
+    tui.state.editor.handleInput('\r');
+    await vi.waitFor(() => {
+      expect(controller.sendPromptNow).toHaveBeenCalledWith(expect.objectContaining({
+        agentId: 'side', text: 'passive steer', preemptForeground: false,
+      }));
+    });
+    expect(controller.accelerateSteer).not.toHaveBeenCalled();
+    tui.state.appState.busySubmit = 'queue';
+    internal.skillCommands.set('review', { commandName: 'review', name: 'review', description: 'Review' });
+    const image = internal.imageAttachments.addImage(new Uint8Array([2]), 'image/png', 1, 1, undefined, 'side-upload');
+    tui.state.editor.setText(`inspect /review ${image.placeholder}`);
+    tui.state.editor.handleInput('\r');
+    await vi.waitFor(() => {
+      expect(controller.sendPrompt).toHaveBeenLastCalledWith(expect.objectContaining({
+        agentId: 'side', promptId: expect.any(String), skills: [{ name: 'review' }],
+        content: [{ type: 'text', text: 'inspect /review ' }, { type: 'image', source: { kind: 'file', file_id: 'side-upload' } }],
+      }));
+    });
+    expect(internal.attachmentSettlementLeases.size).toBe(2);
+    await internal.handleSlash('/branch main');
+    controllerState.blocks = [{ kind: 'user', promptId: 'prompt-1' }];
+    internal.settleAttachmentLeases(controllerState);
+    expect(filesFacade.delete.mock.calls).toEqual([['main-upload']]);
+    side.blocks = [{ kind: 'user', promptId: 'prompt-1' }];
+    emitAgent('side');
+    await vi.waitFor(() => { expect(internal.attachmentSettlementLeases.size).toBe(0); });
+    expect(filesFacade.delete.mock.calls).toEqual([['main-upload'], ['side-upload']]);
+    expect(controller.releaseAgentView).toHaveBeenCalledWith(controller.retainAgentView.mock.calls[0]![0]);
+  });
+
+  function queueSelector(tui: DaemonTUI) {
+    return (label: string) => {
+      const picker = tui.state.editorContainer.children[0]!;
+      const rendered = () => plainText(picker.render(80).join('\n'));
+      expect(rendered()).toContain(label);
+      for (let i = 0; i < 10 && !rendered().includes(`❯ ${label}`); i++) picker.handleInput?.('\u001B[B');
+      expect(rendered()).toContain(`❯ ${label}`);
+      picker.handleInput?.('\r');
+    };
+  }
+
+  it('operates the mounted /queue picker by canonical slot, preserving /queue <prompt> and /unqueue', async () => {
+    const { internal, controller, tui, queuedPromptContents } = branchDriver();
+    await internal.handleSlash('/agent-transcript side');
+    const select = queueSelector(tui);
+    for (const action of ['Move up', 'Wait for tasks', 'Send now']) {
+      await internal.handleSlash('/queue');
+      select('3. branch-last');
+      select(action);
+    }
+    expect(controller.moveQueued).toHaveBeenCalledWith('same', 1, 'side');
+    expect(controller.setQueuedTiming).toHaveBeenCalledWith('same', 'tasks_done', 'side');
+    expect(controller.steerQueued).toHaveBeenCalledWith('same', 'side');
+    await internal.handleSlash('/queue');
+    select('Clear all queued messages');
+    expect(controller.clearQueue).not.toHaveBeenCalled();
+    select('Clear queue');
+    expect(controller.clearQueue).toHaveBeenCalledWith('side');
+    await internal.handleSlash('/queue clear');
+    expect(controller.sendPrompt).toHaveBeenCalledWith(expect.objectContaining({ text: 'clear', agentId: 'side' }));
+    queuedPromptContents.set('same', [{ type: 'text', text: 'withdrawn' }]);
+    await internal.handleSlash('/unqueue');
+    expect(controller.abortPrompt).toHaveBeenCalledWith('same', 'side');
+    expect(tui.state.editor.getText()).toBe('withdrawn');
+  });
+
+  it('blocks queue recall while session cleanup is awaiting staged upload deletion', async () => {
+    const { internal, controller, tui, queuedPromptContents, filesFacade } = branchDriver();
+    await internal.handleSlash('/agent-transcript side');
+    const deletion = Promise.withResolvers<void>();
+    filesFacade.delete.mockReturnValueOnce(deletion.promise);
+    internal.imageAttachments.addImage(new Uint8Array([1]), 'image/png', 1, 1, undefined, 'staged');
+    queuedPromptContents.set('same', [{ type: 'text', text: 'old session' }]);
+    internal.startupOverridesPending = false;
+    const opening = internal.openSession('session-2');
+    await vi.waitFor(() => { expect(filesFacade.delete).toHaveBeenCalledWith('staged'); });
+    tui.state.editor.handleInput('\u001B[1;3A');
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
+    deletion.resolve();
+    await opening;
+    tui.state.editor.setText('new session');
+    tui.state.editor.handleInput('\r');
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
+    expect(controller.replaceQueued).not.toHaveBeenCalled();
+    expect(controller.holdQueued).not.toHaveBeenCalled();
+    expect(controller.readQueuedPromptContent).not.toHaveBeenCalled();
+  });
+
+  it('moves up one engine slot across a switch after a hidden accepted steer', async () => {
+    const { internal, controller, tui, side } = branchDriver();
+    controller.getPendingSteers.mockReturnValue([{ promptId: 'accepted', phase: 'waiting', text: 'steer', createdAt: '2026-01-01T00:00:00Z' }]);
+    side.queuedPromptMeta = {
+      first: { queuePosition: 1, content: [{ type: 'text', text: 'P1' }] },
+      '\u0000model-switch:op-1': { queuePosition: 2 },
+      same: { queuePosition: 3, content: [{ type: 'text', text: 'P2' }] },
+    };
+    await internal.handleSlash('/agent-transcript side');
+    await internal.handleSlash('/queue');
+    const picker = tui.state.editorContainer.children[0]!;
+    picker.handleInput?.('\u001B[B');
+    expect(plainText(picker.render(80).join('\n'))).toMatch(/❯ \d+\. P2/u);
+    picker.handleInput?.('\r');
+    queueSelector(tui)('Move up');
+    expect(controller.moveQueued).toHaveBeenCalledWith('same', 2, 'side');
+  });
+
+  it.each([false, true])('loads saved branch ingress and sets admission only after learning persistence (temporary=%s)', async (temporary) => {
+    const { internal, tui, sessionFacade } = branchDriver();
+    const saved = sessionSnapshot('session-1', 'model-a');
+    const snapshot = Promise.withResolvers<SessionSnapshotResponse>();
+    sessionFacade.view.snapshot = vi.fn(async () => snapshot.promise);
+    internal.client.klient['session'] = () => sessionFacade;
+    const listDurableIngress = vi.fn(async () => ({ ingress: [{
+      prompt_id: 'persisted', agent_id: 'side', admission: 'held', created_at: '2026-01-01T00:00:00Z',
+      content: [{ type: 'text', text: 'saved branch receipt' }],
+    }] }));
+    Object.assign(internal.client, { listDurableIngress });
+    internal.startupOverridesPending = false;
+    const opening = internal.openSession('session-1');
+    await vi.waitFor(() => { expect(sessionFacade.view.snapshot).toHaveBeenCalled(); });
+    expect(listDurableIngress).not.toHaveBeenCalled();
+    snapshot.resolve(temporary ? { ...saved, session: { ...saved.session, ephemeral: true } } : saved);
+    await opening;
+    await internal.handleSlash('/agent-transcript side');
+    internal.client.submitPrompt.mockResolvedValueOnce({ prompt_id: 'new', admission: 'held', content: [{ type: 'text', text: 'follow-up' }] });
+    await internal.handleSlash('/queue follow-up');
+    expect(listDurableIngress.mock.calls.length > 0).toBe(!temporary);
+    expect(transcriptText(tui).includes('saved branch receipt')).toBe(!temporary);
+    expect(internal.client.submitPrompt.mock.calls[0]?.[1].admission).toBe(temporary ? undefined : 'durable');
+  });
+
+  it('does not resurrect restoring receipts when the agent transcript takes ownership', async () => {
+    const { internal, controllerState, side, banner, emitAgent } = branchDriver();
+    controllerState.durableIngress = [{ prompt_id: 'race', agent_id: 'side', admission: 'restoring',
+      content: [{ type: 'text', text: 'cold message' }] }];
+    side.queuedPromptIds = [];
+    side.queuedPromptMeta = {};
+    await internal.handleSlash('/agent-transcript side');
+    expect(banner()).toContain('Preparing');
+    side.queuedPromptIds = ['race'];
+    side.queuedPromptMeta = { race: { content: [{ type: 'text', text: 'cold message' }] } };
+    emitAgent('side');
+    expect(banner()).toContain('Next turn');
+    expect(banner()).not.toContain('Preparing');
+    side.queuedPromptIds = [];
+    side.queuedPromptMeta = {};
+    side.activePromptId = 'race';
+    emitAgent('side');
+    expect(banner()).toBe('');
+    side.activePromptId = undefined;
+    side.blocks = [{ kind: 'user', turnId: 't7', promptId: 'race', text: 'cold message', id: 'u7' }];
+    emitAgent('side');
+    expect(banner()).toBe('');
+  });
+
+  it('releases a held branch prompt once the session recovers from resync after focus loss', async () => {
+    const { internal, controller, tui, queuedPromptContents, controllerState, emitController } = branchDriver();
+    const dispatch = vi.fn();
+    controller.holdQueued.mockImplementation(async (id, held, agentId) => {
+      assertSessionWritable(controllerState);
+      dispatch(id, held, agentId);
+      return true;
+    });
+    queuedPromptContents.set('same', [{ type: 'text', text: 'editing' }]);
+    await internal.handleSlash('/agent-transcript side');
+    tui.state.editor.handleInput('\u001B[1;3A');
+    await vi.waitFor(() => { expect(tui.state.editor.getText()).toBe('editing'); });
+    controllerState.resyncing = true;
+    await internal.handleSlash('/branch main');
+    expect(tui.state.editor.getText()).toBe('');
+    expect(dispatch.mock.calls).toEqual([['same', true, 'side']]);
+    controllerState.resyncing = false;
+    emitController();
+    await vi.waitFor(() => { expect(dispatch).toHaveBeenCalledWith('same', false, 'side'); });
+    emitController();
+    expect(dispatch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['Remove message', 'Clear queue'])('settles only confirmed branch uploads and view leases on %s', async (action) => {
+    const { internal, controller, tui, filesFacade, side } = branchDriver();
+    const select = queueSelector(tui);
+    const main = internal.imageAttachments.addImage(new Uint8Array([1]), 'image/png', 1, 1, undefined, 'main-file');
+    await internal.handleInput(`main ${main.placeholder}`);
+    await internal.handleSlash('/agent-transcript side');
+    side.queuedPromptIds = ['prompt-1', 'racing'];
+    side.queuedPromptMeta = {
+      'prompt-1': { queuePosition: 0, content: [{ type: 'text', text: 'remove me' }] },
+      racing: { queuePosition: 1, content: [{ type: 'text', text: 'started' }] },
+    };
+    const image = internal.imageAttachments.addImage(new Uint8Array([2]), 'image/png', 1, 1, undefined, 'branch-file');
+    await internal.handleInput(`side ${image.placeholder}`);
+    const key = controller.retainAgentView.mock.calls[0]![0];
+    expect(internal.attachmentSettlementLeases.size).toBe(2);
+    await internal.handleSlash('/queue');
+    select(action === 'Remove message' ? '1. remove me' : 'Clear all queued messages');
+    select(action);
+    await vi.waitFor(() => { expect(filesFacade.delete).toHaveBeenCalledExactlyOnceWith('branch-file'); });
+    expect(controller.releaseAgentView).toHaveBeenCalledExactlyOnceWith(key);
+    expect(internal.attachmentSettlementLeases.size).toBe(1);
+    expect(internal.attachmentSettlementLeases.has('prompt:session-1:prompt-1')).toBe(true);
+  });
+
+  it('never expands a staged branch file into a different timeline', async () => {
+    const { internal, controller, tui } = branchDriver();
+    await internal.handleSlash('/agent-transcript side');
+    await internal.handleSlash(`/attach ${import.meta.filename}`);
+    const placeholder = tui.state.editor.getText();
+    await internal.handleSlash('/branch main');
+    await expect(internal.handleInput(placeholder)).rejects.toThrow('another conversation');
+    expect(controller.sendPrompt).not.toHaveBeenCalled();
+    await internal.handleSlash('/agent-transcript side');
+    await internal.handleInput(placeholder);
+    expect(controller.sendPrompt).toHaveBeenCalledWith(expect.objectContaining({
+      agentId: 'side', content: expect.arrayContaining([expect.objectContaining({ type: 'file', file_id: 'file-1' })]),
+    }));
+  });
+
+  it.each(['worker', 'external'])('keeps %s steering-only even when a forest branch flag is stale', async (id) => {
+    const { internal, controller, ensureAgentState, tui, banner } = branchDriver();
+    controller.getForest.mockReturnValue({ byId: { [id]: { isBranch: true } } });
+    const worker = ensureAgentState(id);
+    worker.busy = true;
+    worker.queuedPromptIds = ['same'];
+    await internal.handleSlash(`/agent-transcript ${id}`);
+    expect(banner()).toBe('');
+    tui.state.editor.handleInput('\u001B[1;3A');
+    tui.state.editor.handleInput('\u0013');
+    expect(controller.holdQueued).not.toHaveBeenCalled();
+    expect(controller.accelerateSteer).not.toHaveBeenCalled();
+    tui.state.editor.setText('correction');
+    tui.state.editor.handleInput('\u0013');
+    await vi.waitFor(() => { expect(controller.sendPromptNow).toHaveBeenCalledWith(expect.objectContaining({ agentId: id })); });
+    expect(controller.accelerateSteer).not.toHaveBeenCalled();
+    await internal.handleSlash('/queue later');
+    expect(internal.client.submitPrompt).toHaveBeenCalledWith('session-1', expect.objectContaining({ agent_id: id }));
+    expect(controller.sendPrompt).not.toHaveBeenCalled();
   });
 });

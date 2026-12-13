@@ -119,7 +119,7 @@ const SUPPORTED_COMMANDS = [
   // Keyboard-free equivalents of Esc, Ctrl+O and Ctrl+T, for phone keyboards
   // and terminals without Esc or Ctrl keys.
   command('stop', ['interrupt'], 'Interrupt the running turn (same as Esc)', 'none', undefined, 'none'),
-  command('queue', [], 'Queue a prompt for the next turn without interrupting', 'optional-rest', '<prompt>', 'prompt-mentions'),
+  command('queue', [], 'Queue a prompt, or omit it to manage the current branch queue', 'optional-rest', '[prompt]', 'prompt-mentions'),
   command('unqueue', [], 'Withdraw the last queued message and put it back in the input box', 'none', undefined, 'none'),
   command('mouse', [], 'Toggle SGR mouse reporting or set on/off (same as Alt+M)', 'optional-one', '[on|off]', 'finite'),
   command('screen', ['tui'], 'Switch screen mode between alt (fullscreen) and main (native scrollback)', 'optional-one', '[alt|main]', 'finite'),

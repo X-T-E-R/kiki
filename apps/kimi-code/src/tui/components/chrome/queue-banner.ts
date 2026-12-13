@@ -25,6 +25,8 @@ export type QueueBannerPhase =
   | 'waiting_tool'
   | 'waiting_step'
   | 'queued'
+  | 'model_switch'
+  | 'editing'
   | 'waiting_subagents'
   | 'waiting_tasks'
   | 'needs_review';
@@ -44,6 +46,8 @@ const PHASE_LABELS: Readonly<Record<QueueBannerPhase, string>> = {
   waiting_tool: 'After tool',
   waiting_step: 'After step',
   queued: 'Next turn',
+  model_switch: 'Model switch',
+  editing: 'Editing',
   waiting_subagents: 'After subagents',
   waiting_tasks: 'After tasks',
   needs_review: 'Needs review',
@@ -163,6 +167,8 @@ export class QueueBannerComponent implements Component {
     for (const item of this.items) {
       if (
         item.phase === 'queued' ||
+        item.phase === 'model_switch' ||
+        item.phase === 'editing' ||
         item.phase === 'waiting_subagents' ||
         item.phase === 'waiting_tasks' ||
         item.phase === 'needs_review'
