@@ -117,7 +117,7 @@ export function useConversationQueue(
   const queueProjection = useMemo(
     () =>
       projectSessionQueue({
-        messages: ordinaryQueuedItems.map((item) => ({
+        messages: queuedItems.map((item) => ({
           promptId: item.promptId,
           queuePosition: item.queuePosition,
           appendTiming: item.appendTiming,
@@ -133,7 +133,7 @@ export function useConversationQueue(
         tasks: state.tasks,
         editingItemId: queueEdit?.promptId,
       }),
-    [ordinaryQueuedItems, queuedSwitches, state.queuedPromptMeta, state.tasks, queueEdit?.promptId],
+    [queuedItems, queuedSwitches, state.queuedPromptMeta, state.tasks, queueEdit?.promptId],
   );
   const showQueuePromptContinuation =
     hasPromptContinuation
@@ -158,13 +158,16 @@ export function useConversationQueue(
       (queueProjection.nextToRunId === undefined
         ? undefined
         : ordinaryQueuedItems.find((item) => item.promptId === queueProjection.nextToRunId));
+    const ordinaryIds = heldCronItems.length === 0 ? undefined : new Set(ordinaryQueuedItems.map((item) => item.promptId));
+    const countOrdinary = (rows: typeof queueProjection.review) =>
+      ordinaryIds === undefined ? rows.length : rows.filter((row) => row.kind !== 'message' || ordinaryIds.has(row.itemId)).length;
     return {
       summary: (
         <QueueHeaderSummary
           count={queuedItemCount}
           heldCount={heldCronItems.length}
-          reviewCount={queueProjection.review.length}
-          waitingCount={queueProjection.waiting.length}
+          reviewCount={countOrdinary(queueProjection.review)}
+          waitingCount={countOrdinary(queueProjection.waiting)}
           first={nextItem === undefined ? undefined : {
             text: nextItem.text,
             presentation: nextItem.presentation,
@@ -182,11 +185,9 @@ export function useConversationQueue(
       forceOpen: queueEdit !== null,
       panel: (
         <TranscriptDetailProvider controller={controller ?? undefined} loads={state.detailLoads} contentRefs={state.contentRefs}
-          sessionId={sessionId} agentId={agentId}
-          load={(agentId, kind, id) => controller?.loadTranscriptDetail(agentId, kind, id) ?? Promise.resolve(false)}
-          loadContent={(ref) => controller?.loadContentSegment(agentId, ref) ?? Promise.resolve(false)}>
+          sessionId={sessionId} agentId={agentId}>
         <QueueStrip
-          items={queuedItems} onSendNow={handleSendNowQueued} onRemove={cancelQueued}
+          items={queuedItems} projection={queueProjection} onSendNow={handleSendNowQueued} onRemove={cancelQueued}
           onRemoveAttachment={handleRemoveQueuedAttachment} onEdit={handleStartQueueEdit}
           onMove={handleMoveQueued} onChangeTiming={handleQueuedTiming}
           modelSwitches={modelSwitches.switches}

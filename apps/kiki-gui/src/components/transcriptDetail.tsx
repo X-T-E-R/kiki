@@ -64,7 +64,7 @@ export function TranscriptDetailProvider({
   children,
 }: {
   readonly controller?: SessionController;
-  readonly load: TranscriptDetailApi['load'];
+  readonly load?: TranscriptDetailApi['load'];
   readonly loads: TranscriptDetailApi['loads'];
   /** Absent on read-only surfaces: content rows then render nothing. */
   readonly contentRefs?: readonly ContentRef[];
@@ -82,6 +82,25 @@ export function TranscriptDetailProvider({
     () => sessionId === undefined || agentId === undefined ? undefined : { sessionId, agentId },
     [sessionId, agentId],
   );
+  const effectiveLoad = useCallback<TranscriptDetailApi['load']>(
+    (targetAgentId, kind, id) =>
+      load !== undefined
+        ? load(targetAgentId, kind, id)
+        : controller?.loadTranscriptDetail?.(targetAgentId, kind, id) ?? Promise.resolve(false),
+    [load, controller],
+  );
+  const effectiveLoadContent = useMemo<TranscriptDetailApi['loadContent']>(
+    () => loadContent ?? (controller !== undefined && agentId !== undefined
+      ? (ref) => controller.loadContentSegment?.(agentId, ref) ?? Promise.resolve(false)
+      : undefined),
+    [loadContent, controller, agentId],
+  );
+  const effectiveLoadEntities = useMemo<TranscriptDetailApi['loadEntities']>(
+    () => loadEntities ?? (controller !== undefined && agentId !== undefined
+      ? (kind) => controller.loadTranscriptEntities?.(agentId, kind) ?? Promise.resolve(false)
+      : undefined),
+    [loadEntities, controller, agentId],
+  );
   // Rows below read controller state synchronously during render: another
   // agent's refs and load states, tool-detail frames, body sizes
   // (`contentRefsFor`, `getAgentState`, `isContentRange`, `getToolCallDetail`).
@@ -94,8 +113,17 @@ export function TranscriptDetailProvider({
     controller?.getContentRevision ?? NO_CONTENT_REVISION,
   );
   const value = useMemo(
-    () => ({ controller, load, loads, contentRefs: contentRefs ?? NO_REFS, contentRevision, session, loadContent, loadEntities }),
-    [controller, load, loads, contentRefs, contentRevision, session, loadContent, loadEntities],
+    () => ({
+      controller,
+      load: effectiveLoad,
+      loads,
+      contentRefs: contentRefs ?? NO_REFS,
+      contentRevision,
+      session,
+      loadContent: effectiveLoadContent,
+      loadEntities: effectiveLoadEntities,
+    }),
+    [controller, effectiveLoad, loads, contentRefs, contentRevision, session, effectiveLoadContent, effectiveLoadEntities],
   );
   return <TranscriptDetailContext.Provider value={value}>{children}</TranscriptDetailContext.Provider>;
 }

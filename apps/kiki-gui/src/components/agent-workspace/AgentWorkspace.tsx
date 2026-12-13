@@ -52,7 +52,6 @@ import {
   type UserBlock,
   type SessionViewState,
   type SubagentBlock,
-  type TranscriptDetailKind,
 } from '@kiki/session-core/session';
 import {
   normalizeSelectableModelAlias,
@@ -61,7 +60,7 @@ import {
 
 import { useI18n } from '../../i18n';
 import type { I18nKey } from '@kiki/session-core/i18n';
-import { projectPresentedText, type ContentRef } from '@kiki/transcript';
+import { projectPresentedText } from '@kiki/transcript';
 import { ExternalAgentAttachmentUnsupportedError, NativeChildPromptSendError, isDefinitivePromptRejection } from '../../lib/client';
 import { ModelSwitchDialog } from '../model-switch/ModelSwitchDialog';
 import { ModelSwitchActionsContext } from '../model-switch/ModelSwitchNotice';
@@ -107,7 +106,7 @@ import {
   withOptimisticUserBlock,
   type OptimisticSubmission,
 } from '../timeline/AdmissionLine';
-import { TranscriptDetailProvider, type TranscriptEntityKind } from '../transcriptDetail';
+import { TranscriptDetailProvider } from '../transcriptDetail';
 import { ResyncStatusBanner } from './ResyncStatusBanner';
 import { agentContinuationAvailable, useParentAgentState } from './useAgentTimeline';
 export { agentContinuationAvailable };
@@ -270,25 +269,6 @@ function WorkspaceSurface({
   // The routed agent page keeps its drawer rail at every width; on phoneMode
   // the Inspector opens inside a @base-ui/react/drawer bottom sheet.
   const railAsDrawer = railIsOverlay || !narrowOverlay;
-  const loadDetail = useCallback(
-    (agentId: string, kind: TranscriptDetailKind, id: string) =>
-      controller?.loadTranscriptDetail(agentId, kind, id) ?? Promise.resolve(false),
-    [controller],
-  );
-  // Bounded-content reads stay bound to the agent this workspace renders: the
-  // refs below are that agent's, and a late segment lands in that agent's own
-  // canonical body rather than in whatever the reader switched to.
-  const loadContent = useCallback(
-    (ref: ContentRef) => controller?.loadContentSegment(target.agentId, ref) ?? Promise.resolve(false),
-    [controller, target.agentId],
-  );
-  // A windowed entity collection (the rail's task list, say) reads one page at
-  // a time into the same canonical store; a page never overwrites an entity the
-  // session already holds.
-  const loadEntities = useCallback(
-    (kind: TranscriptEntityKind) => controller?.loadTranscriptEntities(target.agentId, kind) ?? Promise.resolve(false),
-    [controller, target.agentId],
-  );
   const effectiveTimeline = useMemo(
     () =>
       annotations === undefined
@@ -323,13 +303,10 @@ function WorkspaceSurface({
   return (
     <TranscriptDetailProvider
       controller={controller ?? undefined}
-      load={loadDetail}
       loads={timeline.state.detailLoads}
       contentRefs={timeline.state.contentRefs}
       sessionId={target.sessionId}
       agentId={target.agentId}
-      loadContent={loadContent}
-      loadEntities={loadEntities}
     >
       {slots.header !== null ? createPortal(header, slots.header) : null}
       {/* eslint-disable-next-line jsx-a11y/no-static-element-interactions -- timeline right-click menu delegates across transcript messages and selections */}
@@ -851,7 +828,6 @@ export const AgentWorkspace = memo(function AgentWorkspace(props: WorkspaceCompo
       </ExecutorLabelProvider>
     );
   }
-  if (props.embedded && props.transcriptVisible === false) return null;
   return (
     <ExecutorLabelProvider labels={executorLabels}>
       <ChildAgentWorkspace key={agentDraftKey(scopeId, props.target.sessionId, props.target.agentId)} {...props} />
@@ -975,8 +951,6 @@ function ChildAgentWorkspace({
     isAnnotationMutationLocked: () => queueEditRef.current?.loading === true,
     onBeforeFlushUnmount: queueEditor.restoreBeforeUnmount,
     mountHost: 'dock',
-    busyPlainSendMode: 'steer',
-    interactionPlacementMode: 'inline',
     storageKey: draftKey,
     sendScope,
     visible: transcriptVisible,
@@ -1302,12 +1276,12 @@ function ChildAgentWorkspace({
       });
   }, [agentId, branchFoldPending, branchFolding, client, composerOwnerActive, controller, currentBranchFoldCount, headerBusy, locale, navigation, sessionId]);
 
-  const nativeBranch = core.policy.busyPlainSendMode === 'queue';
+  const nativeBranch = !externalExecutor && (selectedNode?.isBranch === true || capabilitiesOwner?.is_branch === true);
   const routedBranch = nativeBranch && !embedded;
   const sendDisabled = !agentKnown || executorId === undefined || (nativeBranch && controller === null);
-  const branchPaused = nativeBranch && (sessionState.resyncing || sessionState.resyncFailed || agentLiveState.resyncing || agentLiveState.resyncFailed);
+  const branchConversationEnabled = nativeBranch && !sendDisabled;
+  const branchPaused = nativeBranch && (agentLiveState.resyncing || agentLiveState.resyncFailed);
   const controlsDisabled = sendDisabled || branchPaused;
-  const writableBranch = nativeBranch && !controlsDisabled;
   const handleComposerSend = async (
     text: string,
     composerAttachments: readonly ComposerAttachment[],
@@ -1905,33 +1879,12 @@ function ChildAgentWorkspace({
     [agentState, agentBlocks, timelineBlocks],
   );
   const { rowActions, canRewrite, loadMessageEditAttachments } = useMessageRewrites(
-    controller, sessionId, agentId, agentState, writableBranch,
+    controller, sessionId, agentId, agentState, branchConversationEnabled,
   );
   const queue = useConversationQueue(target, controller, core, agentState, queueEditor, loadMessageEditAttachments, {
-    enabled: writableBranch, composerBusy: headerBusy, openAgent: navigation.openAgent,
+    enabled: branchConversationEnabled, composerBusy: headerBusy, openAgent: navigation.openAgent,
     hasActionableDurableIngress: childDurableIngress?.some(item => item.admission === 'held' || item.admission === 'failed'),
   });
-  const branchRowActions = useMemo(() => {
-    if (!rowActions || !controller) return undefined;
-    const expectedTurnId = agentState.abortableTurnId;
-    if (expectedTurnId === undefined || agentState.resyncing || agentState.resyncFailed) return rowActions;
-    return {
-      ...rowActions,
-      onAccelerate: (promptId: string) => {
-        const waiting = controller.getPendingSteers(agentId).some(item => item.promptId === promptId && item.phase === 'waiting');
-        if (!waiting) return;
-        void controller.accelerateSteer({ agentId, promptIds: [promptId], expectedTurnId }).then(result => {
-          if (result.outcome === 'unconfirmed') pushToast({ tone: 'info', text: t('transcript.steerUnconfirmed') });
-          else {
-            const notice = sendNowNotice(result.outcome, result.reason);
-            if (notice) pushToast({ tone: notice.tone, text: t(notice.key) });
-          }
-        }).catch((error: unknown) => {
-          pushToast({ tone: 'error', text: t('sv.steerQueuedFailed', { detail: error instanceof Error ? error.message : String(error) }) });
-        });
-      },
-    };
-  }, [rowActions, controller, agentId, agentState.abortableTurnId, agentState.resyncing, agentState.resyncFailed, t]);
   const { composerNeedsYou, interactionPlacement } = useInteractionTray(target, controller, agentState, forest, timelineActions, {
     enabled: routedBranch, permissionMode, onChangePermissionMode: handlePermissionChange,
   });
@@ -2004,25 +1957,9 @@ function ChildAgentWorkspace({
   }, [agentId, canRewrite, nativeBranch, controller, setDraft, t]);
   const dockScopeRef = useRef<HTMLDivElement>(null);
   const { handleQueueEditCancel } = queue;
-  const editOwner = queueEdit?.owner;
   useEffect(() => {
-    if (editOwner === undefined || !embedded) return;
-    const leave = (event: Event) => {
-      const target = event.target;
-      if (target instanceof Node && dockScopeRef.current?.contains(target)) return;
-      if (target instanceof Element && target.closest('[data-base-ui-portal]')) return;
-      handleQueueEditCancel();
-    };
-    const hide = () => { if (document.hidden) handleQueueEditCancel(); };
-    document.addEventListener('visibilitychange', hide);
-    document.addEventListener('focusin', leave);
-    window.addEventListener('blur', handleQueueEditCancel);
-    return () => {
-      document.removeEventListener('visibilitychange', hide);
-      document.removeEventListener('focusin', leave);
-      window.removeEventListener('blur', handleQueueEditCancel);
-    };
-  }, [editOwner, embedded, handleQueueEditCancel]);
+    if (embedded && !transcriptVisible && queueEditRef.current !== null) handleQueueEditCancel();
+  }, [embedded, transcriptVisible, queueEditRef, handleQueueEditCancel]);
   const handleOpenModelPicker = useCallback(() => {
     const root = dockScopeRef.current ?? slots.dock;
     const trigger = root?.querySelector<HTMLButtonElement>(
@@ -2035,7 +1972,7 @@ function ChildAgentWorkspace({
   const chrome = (
     <ActiveDraftKeyProvider sessionId={sessionId} draftKey={draftKey}>
     <MessageViewContext.Provider value={core.messageViewContext}>
-    <InteractionPlacementContext.Provider value={routedBranch ? interactionPlacement : core.interactionPlacement}>
+    <InteractionPlacementContext.Provider value={interactionPlacement}>
     <ModelSwitchActionsContext.Provider value={modelSwitchActions}>
     <AdmissionScope value={childAdmissionScope}>
     <WorkspaceSurface
@@ -2071,8 +2008,8 @@ function ChildAgentWorkspace({
       />}
       timeline={{
         state: timelineState,
-        agentId, onLoadOlder: timelineActions.loadOlder, showQueuedPrompts: !writableBranch,
-        rowActions: branchRowActions,
+        agentId, onLoadOlder: timelineActions.loadOlder, showQueuedPrompts: !branchConversationEnabled,
+        rowActions,
         onResolveApproval: timelineActions.resolveApproval, onAnswerQuestion: timelineActions.answerQuestion,
         onDismissQuestion: timelineActions.dismissQuestion, forest, onOpenAgent: navigation.openAgent,
         onRetryLoad: timelineActions.retryLoad,
@@ -2150,8 +2087,8 @@ function ChildAgentWorkspace({
         ) : null}
         <Composer
           {...core.composerProps}
-          variant="subagent" busy={headerBusy}
-          branchSurface={nativeBranch ? (embedded ? 'embedded' : 'routed') : undefined}
+          variant={nativeBranch ? (embedded ? 'branch-embedded' : 'branch') : 'subagent'}
+          busy={headerBusy}
           header={queue.headerQueueSection && <ComposerHeader queue={queue.headerQueueSection} settled={agentState.loaded} />}
           needsYou={composerNeedsYou}
           queueEditing={queueEdit !== null}

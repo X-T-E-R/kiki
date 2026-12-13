@@ -467,7 +467,6 @@ describe('Composer IME & typing hot-path performance', () => {
       const core = useAgentWorkspaceCore(target, null, {
         mountHost: 'seat',
         busyPlainSendMode: 'queue',
-        interactionPlacementMode: 'tray',
         storageKey: 'session_perf_iso',
         syncInitialDraft: false,
         modelSwitchActive: false,
@@ -675,7 +674,6 @@ describe('Composer IME & typing hot-path performance', () => {
       const core = useAgentWorkspaceCore({ sessionId, agentId: 'main' }, null, {
         mountHost: 'seat',
         busyPlainSendMode: 'queue',
-        interactionPlacementMode: 'tray',
         storageKey: sessionId,
         syncInitialDraft: false,
         modelSwitchActive: false,
@@ -954,8 +952,7 @@ describe('Composer IME & typing hot-path performance', () => {
         const core = useAgentWorkspaceCore(target, null, {
           mountHost: 'seat',
           busyPlainSendMode: 'queue',
-          interactionPlacementMode: 'tray',
-          storageKey,
+            storageKey,
           syncInitialDraft: false,
           modelSwitchActive: false,
           resolveExecution: () => ({
@@ -1619,7 +1616,6 @@ describe('Composer IME & typing hot-path performance', () => {
       const core = useAgentWorkspaceCore(target, null, {
         mountHost: 'seat',
         busyPlainSendMode: 'queue',
-        interactionPlacementMode: 'tray',
         storageKey: sessionId,
         syncInitialDraft: true,
         modelSwitchActive: false,
@@ -1735,7 +1731,6 @@ describe('Composer IME & typing hot-path performance', () => {
       const core = useAgentWorkspaceCore(target, null, {
         mountHost: 'seat',
         busyPlainSendMode: 'queue',
-        interactionPlacementMode: 'tray',
         storageKey: sessionId,
         syncInitialDraft: true,
         modelSwitchActive: false,
@@ -2038,7 +2033,6 @@ describe('Composer IME & typing hot-path performance', () => {
       const core = useAgentWorkspaceCore(target, null, {
         mountHost: 'seat',
         busyPlainSendMode: 'queue',
-        interactionPlacementMode: 'tray',
         storageKey,
         syncInitialDraft: true,
         modelSwitchActive: false,

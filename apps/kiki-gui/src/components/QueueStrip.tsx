@@ -55,6 +55,7 @@ import {
   resolveModelSwitchQueueIndex,
   type ProjectedSessionQueueRow,
   type SessionQueueBand,
+  type SessionQueueProjection,
 } from '@kiki/session-core/session/modelSwitchQueue';
 import { useI18n } from '../i18n';
 import type { QueuedModelSwitch } from '../lib/client';
@@ -271,6 +272,7 @@ function QueuedMessageContent({ item }: { readonly item: QueuedPromptPreview }) 
 
 export function QueueStrip({
   items,
+  projection: providedProjection,
   modelSwitches,
   queuedPromptMeta,
   resolveModelId,
@@ -292,6 +294,8 @@ export function QueueStrip({
   onOpenAgent,
 }: {
   readonly items: readonly QueuedPromptPreview[];
+  /** Shared projection computed by `useConversationQueue` when available. */
+  readonly projection?: SessionQueueProjection;
   readonly promptContinuation?: QueuePromptContinuation;
   /**
    * Agent-reference resolution for the chips in queued messages: the session's
@@ -311,7 +315,7 @@ export function QueueStrip({
   readonly resolveModelId?: (value: string) => string;
   readonly onSendNow: (promptId: string) => Promise<void> | void;
   readonly onRemove: (promptId: string) => Promise<void> | void;
-  readonly onRemoveAttachment?: (promptId: string, index: number) => Promise<void> | void;
+  readonly onRemoveAttachment?: (promptId: string, index: number, attachment?: MediaRef) => Promise<void> | void;
   readonly onClearAll: () => void;
   /**
    * Start the composer round-trip edit for this row. Optional: the row edit
@@ -370,30 +374,33 @@ export function QueueStrip({
   // the pointer currently hovers (resolved back to canonical queueOrder index).
   const [dragId, setDragId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{ readonly targetId: string; readonly placement: 'before' | 'after' } | null>(null);
-  const projection = useMemo(
+  const computedProjection = useMemo(
     () =>
-      projectSessionQueue({
-        messages: items.map((item) => ({
-          promptId: item.promptId,
-          queuePosition: item.queuePosition,
-          appendTiming: item.appendTiming,
-          deliveryReason: item.deliveryReason,
-          steerAccepted: item.steerAccepted,
-        })),
-        switches: (modelSwitches ?? [])
-          .filter((entry) => entry.queueIndex >= 0)
-          .map((entry) => ({
-            operationId: entry.input.operationId,
-            queueIndex: resolveModelSwitchQueueIndex(entry.input.operationId, entry.queueIndex, queuedPromptMeta),
-            state: entry.receipt.state,
-            quarantineReason: entry.quarantineReason,
-          })),
-        tasks: agentRefTasks,
-        editingItemId: editingPromptId,
-        isTimingReady: agentRefTasks === undefined && timingReady !== undefined ? timingReady : undefined,
-      }),
-    [items, modelSwitches, queuedPromptMeta, agentRefTasks, editingPromptId, timingReady],
+      providedProjection !== undefined
+        ? undefined
+        : projectSessionQueue({
+            messages: items.map((item) => ({
+              promptId: item.promptId,
+              queuePosition: item.queuePosition,
+              appendTiming: item.appendTiming,
+              deliveryReason: item.deliveryReason,
+              steerAccepted: item.steerAccepted,
+            })),
+            switches: (modelSwitches ?? [])
+              .filter((entry) => entry.queueIndex >= 0)
+              .map((entry) => ({
+                operationId: entry.input.operationId,
+                queueIndex: resolveModelSwitchQueueIndex(entry.input.operationId, entry.queueIndex, queuedPromptMeta),
+                state: entry.receipt.state,
+                quarantineReason: entry.quarantineReason,
+              })),
+            tasks: agentRefTasks,
+            editingItemId: editingPromptId,
+            isTimingReady: agentRefTasks === undefined && timingReady !== undefined ? timingReady : undefined,
+          }),
+    [providedProjection, items, modelSwitches, queuedPromptMeta, agentRefTasks, editingPromptId, timingReady],
   );
+  const projection = providedProjection ?? computedProjection!;
   const rows = projection.rows;
   const itemById = useMemo(() => new Map(items.map((item) => [item.promptId, item])), [items]);
   const idleIds = useMemo(() => new Set(items.filter((item) => item.originKind === 'cron_job' && !item.steerAccepted && item.cronDeliveryMode === 'idle').map((item) => item.promptId)), [items]);
@@ -781,7 +788,7 @@ export function QueueStrip({
                   type="button"
                   aria-label={`${t('sv.queueRemove')} ${label}`}
                   disabled={pending || editLocked || (item.text.trim() === '' && item.media?.length === 1)}
-                  onClick={() => { run(item.promptId, (id) => onRemoveAttachment(id, mediaIndex)); }}
+                  onClick={() => { run(item.promptId, (id) => onRemoveAttachment(id, mediaIndex, media)); }}
                   className="flex h-4 w-4 items-center justify-center rounded hover:bg-hairline disabled:opacity-40"
                 ><Icon name="close" size={12} /></button>
               ) : null}

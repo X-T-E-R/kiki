@@ -7,6 +7,7 @@ import type { AgentTimelineActions } from './useAgentTimeline';
 import type { AgentWorkspaceTarget } from './useAgentWorkspaceCore';
 
 const EMPTY_TRAY_AGENT_NAMES: ReadonlyMap<string, string> = new Map();
+const INLINE_INTERACTION_PLACEMENT: InteractionPlacement = { inTray: false };
 
 export function useInteractionTray({ sessionId, agentId }: AgentWorkspaceTarget, controller: SessionController | null,
   state: SessionViewState, forest: AgentForest | undefined, actions: AgentTimelineActions,
@@ -53,9 +54,7 @@ export function useInteractionTray({ sessionId, agentId }: AgentWorkspaceTarget,
       // card needs one to know its display arrived whole and to read the rest.
       render: (footer: ReactNode) => (
         <TranscriptDetailProvider controller={controller ?? undefined} loads={state.detailLoads} contentRefs={state.contentRefs}
-          sessionId={sessionId} agentId={agentId}
-          load={(agentId, kind, id) => controller?.loadTranscriptDetail(agentId, kind, id) ?? Promise.resolve(false)}
-          loadContent={(ref) => controller?.loadContentSegment(agentId, ref) ?? Promise.resolve(false)}>
+          sessionId={sessionId} agentId={agentId}>
         <NeedsYouTray
           ref={trayRef}
           placement="card"
@@ -86,8 +85,8 @@ export function useInteractionTray({ sessionId, agentId }: AgentWorkspaceTarget,
     [trayItems],
   );
   const interactionPlacement = useMemo<InteractionPlacement>(
-    () => ({ inTray: true, onReview: reviewPending, pendingItems: pendingInteractionRefs }),
-    [reviewPending, pendingInteractionRefs],
+    () => enabled ? { inTray: true, onReview: reviewPending, pendingItems: pendingInteractionRefs } : INLINE_INTERACTION_PLACEMENT,
+    [enabled, reviewPending, pendingInteractionRefs],
   );
   return { trayItems, composerNeedsYou, interactionPlacement, reviewPending };
 }

@@ -284,7 +284,11 @@ describe('QueueStrip edit round-trip', () => {
     await click(container.querySelector('button[aria-label="Edit queued prompt"]')!);
     expect(onEdit).toHaveBeenCalledExactlyOnceWith('p-media');
     await click(container.querySelector('button[aria-label="Remove first.png"]')!);
-    expect(onRemoveAttachment).toHaveBeenCalledExactlyOnceWith('p-media', 0);
+    expect(onRemoveAttachment).toHaveBeenCalledExactlyOnceWith('p-media', 0, {
+      kind: 'image',
+      url: 'https://example.test/first.png',
+      name: 'first.png',
+    });
   });
 
   it('keeps the last attachment of an attachment-only prompt until its text is edited or the row is removed', async () => {

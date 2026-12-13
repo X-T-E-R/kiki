@@ -702,25 +702,19 @@ export function MediaPreviewProvider({
   const closeTabs = useCallback((action: CloseAction) => {
     const current = tabsStateRef.current;
     const next = applyCloseAction(current, action, cwd);
-    const apply = () => {
-      removeResidentPlugins(affectedPluginKeysByClose(current, action, cwd));
-      setTabsState(next);
-      if (next.tabs.length === 0) {
-        setPanelOpen(false);
-        setPreviewMaximized(false);
-      }
-    };
-    const routed = (tab: PreviewTab) => tab.kind === 'panel' && tab.agentId === routedAgentId;
-    if (!onRoutedAgentClose || !current.tabs.some(routed) || next.tabs.some(routed)) {
-      apply();
-      return;
+    removeResidentPlugins(affectedPluginKeysByClose(current, action, cwd));
+    setTabsState(next);
+    if (next.tabs.length === 0) {
+      setPanelOpen(false);
+      setPreviewMaximized(false);
     }
+    const routed = (tab: PreviewTab) => tab.kind === 'panel' && tab.agentId === routedAgentId;
+    if (!onRoutedAgentClose || !current.tabs.some(routed) || next.tabs.some(routed)) return;
     const active = next.tabs.find((tab) => previewTabKey(tab, cwd) === next.active);
-    dismissLayerThen(confirmClose ? 'preview-close-dirty' : 'preview-tab-picker', () => {
-      apply();
+    dismissLayerThen(() => {
       onRoutedAgentClose(active?.kind === 'panel' ? active.agentId : undefined);
     });
-  }, [cwd, removeResidentPlugins, routedAgentId, onRoutedAgentClose, confirmClose]);
+  }, [cwd, removeResidentPlugins, routedAgentId, onRoutedAgentClose]);
 
   const requestClose = useCallback(
     (action: CloseAction) => {

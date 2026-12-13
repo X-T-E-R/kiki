@@ -94,6 +94,22 @@ it('replaces the underlying agent route only after the tab picker and its closed
   window.history.replaceState(base, '', window.location.pathname);
 });
 
+it('flushes dismissLayerThen callbacks even when the layer is buried under a later route push', async () => {
+  await render(['picker']);
+  await update({ picker: true });
+  const route: HistoryState = { usr: { kikiNav: { visitId: `visit-${visit}-buried` } }, key: `route-${visit}-buried`, idx: visit + 1 };
+  const first = vi.fn();
+  const second = vi.fn();
+  dismissLayerThen(first);
+  dismissLayerThen(second);
+  // Simulate a later route push arriving before the microtask reconcile runs.
+  window.history.pushState(route, '');
+  await settle();
+  expect(first).toHaveBeenCalledTimes(1);
+  expect(second).toHaveBeenCalledTimes(1);
+  expect(state()).toEqual(route);
+});
+
 it('closes the layer on back without traversing again when the owner reacts', async () => {
   await render(['a']);
   await update({ a: true });

@@ -5,6 +5,7 @@ import { randomUuid } from '@kiki/session-core/util';
 import { addAnnotation, buildPromptContent, parseSelectionCarryovers, reconcileEditedThreadRefs,
   retainedAttachmentsFromContent, selectionCarryoverPresentation, readComposerState, writeComposerState,
   writeDraft, type ComposerAttachment, type FileMention, type SelectionAnnotation } from '@kiki/session-core/composer';
+import { mediaFromContentParts, type MediaRef } from '@kiki/session-core/composer/media';
 import { type SessionController, type SessionViewState, type UserBlock } from '@kiki/session-core/session';
 import { useI18n } from '../../i18n';
 import { pushToast } from '../../lib/toasts';
@@ -98,8 +99,40 @@ export function removeQueuedAttachment(
   };
 }
 
-export function withoutQueuedAttachment(content: readonly MessageContent[], attachmentIndex: number): MessageContent[] {
-  return [...removeQueuedAttachment(content, attachmentIndex).media];
+function queuedAttachmentAt(
+  content: readonly MessageContent[],
+  attachmentIndex: number,
+  separator = '\n\n',
+): MediaRef | undefined {
+  const media = content.filter(isQueuedMediaContent);
+  if (attachmentIndex < media.length) {
+    const part = media[attachmentIndex];
+    return part === undefined ? undefined : mediaFromContentParts([part])[0];
+  }
+  const presentation = contentTextPresentation(content, separator);
+  const span = (presentation?.spans ?? []).filter(
+    (entry) => entry.kind === 'attachment' && entry.attachment !== undefined,
+  )[attachmentIndex - media.length];
+  if (span?.attachment === undefined) return undefined;
+  return {
+    kind: 'file',
+    path: span.attachment.path,
+    name: span.attachment.name,
+    mime: span.attachment.mime,
+    size: span.attachment.size,
+  };
+}
+
+function matchesQueuedAttachment(candidate: MediaRef, expected: MediaRef): boolean {
+  if (candidate.kind !== expected.kind) return false;
+  if (expected.fileId !== undefined) return candidate.fileId === expected.fileId;
+  if (expected.blobHash !== undefined) return candidate.blobHash === expected.blobHash;
+  if (expected.url !== undefined) return candidate.url === expected.url;
+  if (expected.path !== undefined) return candidate.path === expected.path;
+  if (expected.name !== undefined && candidate.name !== expected.name) return false;
+  if (expected.mime !== undefined && candidate.mime !== expected.mime) return false;
+  if (expected.size !== undefined && candidate.size !== expected.size) return false;
+  return true;
 }
 
 export function fileMentionFromPathMedia(media: NonNullable<UserBlock['media']>[number]): FileMention | undefined {
@@ -139,9 +172,15 @@ export function useQueueEditState(storageKey: string) {
     writeDraft(storageKey, edit.savedDraft);
     const chrome = readComposerState(storageKey);
     writeComposerState(storageKey, {
-      ...chrome, attachments: chrome.attachments ?? [], annotations: edit.savedAnnotations,
-      permissionMode: chrome.permissionMode, planMode: chrome.planMode, planGate: chrome.planGate,
-      goalObjective: chrome.goalObjective, modelOverride: chrome.modelOverride, effortOverride: chrome.effortOverride,
+      ...chrome,
+      attachments: chrome.attachments ?? [],
+      annotations: edit.savedAnnotations,
+      permissionMode: chrome.permissionMode,
+      planMode: chrome.planMode,
+      planGate: chrome.planGate,
+      goalObjective: chrome.goalObjective,
+      modelOverride: chrome.modelOverride,
+      effortOverride: chrome.effortOverride,
     });
   };
   return { queueEdit, setQueueEdit, queueEditRef, restoreBeforeUnmount };
@@ -149,57 +188,6 @@ export function useQueueEditState(storageKey: string) {
 
 function queueTarget(agentId: string): [] | [string] {
   return agentId === 'main' ? [] : [agentId];
-}
-
-type QueueHold = { owners: number; flight: Promise<void>; unsubscribe?: () => void };
-const queueHolds = new WeakMap<SessionController, Map<string, QueueHold>>();
-
-// A preview may unmount before the session is writable again. Share ownership
-// with its successor and serialize release/acquisition on the same engine slot.
-function retainQueueHold(controller: SessionController, agentId: string, promptId: string,
-  warn: (error?: unknown) => void, releaseFailed: (error: unknown) => void) {
-  const holds = queueHolds.get(controller) ?? new Map<string, QueueHold>();
-  queueHolds.set(controller, holds);
-  const key = JSON.stringify([agentId, promptId]);
-  const hold: QueueHold = holds.get(key) ?? { owners: 0, flight: Promise.resolve() };
-  holds.set(key, hold);
-  hold.owners++;
-  hold.unsubscribe?.();
-  hold.unsubscribe = undefined;
-  const release = () => {
-    if (hold.owners > 0 || holds.get(key) !== hold) return;
-    const state = controller.getState();
-    if (state.resyncing || state.resyncFailed) {
-      hold.unsubscribe ??= controller.subscribe(release);
-      return;
-    }
-    hold.unsubscribe?.();
-    hold.unsubscribe = undefined;
-    hold.flight = controller.holdQueued(promptId, false, ...queueTarget(agentId)).then(() => {
-      if (hold.owners === 0) holds.delete(key);
-    }, error => {
-      if (hold.owners > 0) return;
-      const latest = controller.getState();
-      if (latest.resyncing || latest.resyncFailed) release();
-      else {
-        holds.delete(key);
-        releaseFailed(error);
-      }
-    });
-  };
-  const renew = () => {
-    hold.flight = hold.flight.then(async () => {
-      if (hold.owners > 0 && !await controller.holdQueued(promptId, true, ...queueTarget(agentId))) warn();
-    }).catch(warn);
-  };
-  renew();
-  const timer = setInterval(renew, QUEUE_EDIT_HOLD_RENEW_MS);
-  return () => {
-    clearInterval(timer);
-    if (--hold.owners > 0) return;
-    const flight = hold.flight;
-    void flight.then(() => { if (flight === hold.flight) release(); });
-  };
 }
 
 export function useQueueEditor(
@@ -225,18 +213,24 @@ export function useQueueEditor(
     removalReads.current?.abort();
     removalReads.current = null;
   }, [controller, agentId]);
-  const handleRemoveQueuedAttachment = useCallback(async (promptId: string, attachmentIndex: number) => {
+  const handleRemoveQueuedAttachment = useCallback(async (promptId: string, attachmentIndex: number, expectedAttachment?: MediaRef) => {
     if (controller === null) return;
+    const expected = expectedAttachment ?? queuedItems.find((entry) => entry.promptId === promptId)?.media?.[attachmentIndex];
+    const expectedRevision = controller.getAgentState?.(agentId)?.queuedPromptMeta?.[promptId]?.revision;
     const { signal } = removalReads.current ??= new AbortController();
     try {
       const content = await controller.readQueuedPromptContent(promptId, signal, ...queueTarget(agentId));
       if (signal.aborted || content === undefined) return;
+      const latestRevision = controller.getAgentState?.(agentId)?.queuedPromptMeta?.[promptId]?.revision;
+      if (expectedRevision !== undefined && latestRevision !== undefined && latestRevision !== expectedRevision) return;
+      const target = queuedAttachmentAt(content, attachmentIndex);
+      if (target === undefined || (expected !== undefined && !matchesQueuedAttachment(target, expected))) return;
       const replacement = removeQueuedAttachment(content, attachmentIndex);
       await controller.replaceQueued(promptId, replacement.text, replacement.media, replacement.presentation, ...queueTarget(agentId));
     } catch (error) {
       if (!signal.aborted) pushToast({ tone: 'error', text: t('sv.editQueuedFailed', { detail: error instanceof Error ? error.message : String(error) }) });
     }
-  }, [agentId, controller, t]);
+  }, [agentId, controller, queuedItems, t]);
   // Queue edit round-trip: "edit" parks the queued text in the composer
   // (remembering the in-progress draft, quote and notes); confirm replaces it
   // in place, cancel/remove hand the saved state back.
@@ -335,7 +329,6 @@ export function useQueueEditor(
     const textModified = currentText.trim() !== edit.initialBody.trim();
     const addedAttachments = currentAttachments.filter((a) => !edit.initialAttachments.includes(a));
     const attachmentsModified =
-      addedAttachments.length > 0 ||
       currentAttachments.length !== edit.initialAttachments.length ||
       currentAttachments.some((a, i) => a !== edit.initialAttachments[i]);
     if (textModified || attachmentsModified) {
@@ -435,6 +428,7 @@ export function useQueueEditor(
     if (editHoldPromptId === undefined || controller === null) return;
     let active = true;
     let warned = false;
+    let inFlight: Promise<unknown> = Promise.resolve();
     const warn = (error?: unknown) => {
       if (!active || warned) return;
       warned = true;
@@ -445,14 +439,24 @@ export function useQueueEditor(
           : 'Could not hold the queued prompt; if the current turn finishes it may run, while your edits stay safe.',
       });
     };
-    const release = retainQueueHold(controller, agentId, editHoldPromptId, warn, error => {
-      pushToast({ tone: 'error', text: t('sv.editQueuedFailed', { detail: error instanceof Error ? error.message : String(error) }) });
-    });
+    const hold = () => {
+      if (!active) return;
+      inFlight = controller.holdQueued(editHoldPromptId, true, ...queueTarget(agentId)).then((held) => {
+        if (!held) warn();
+      }, warn);
+    };
+    hold();
+    const renew = setInterval(hold, QUEUE_EDIT_HOLD_RENEW_MS);
     return () => {
       active = false;
-      release();
+      clearInterval(renew);
+      void inFlight.then(() => {
+        if (queueEditRef.current?.promptId !== editHoldPromptId) {
+          void controller.holdQueued(editHoldPromptId, false, ...queueTarget(agentId)).catch(() => undefined);
+        }
+      });
     };
-  }, [controller, agentId, editHoldPromptId, locale, t]);
+  }, [controller, agentId, editHoldPromptId, locale, queueEditRef]);
   return { handleStartQueueEdit, handleRemoveQueuedAttachment, updateQueueEditAttachments, handleQueueEditConfirm,
     handleQueueEditCancel, handleQueueEditRemove };
 }

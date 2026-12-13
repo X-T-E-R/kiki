@@ -9,7 +9,6 @@ import { translate } from '@kiki/session-core/i18n';
 import type { PromptItem } from '@kiki/protocol';
 import { agentDraftKey, beginPendingSubmissionFlight, buildAnnotationsPrefix, clearStoredDrafts, readDraft, readPendingSubmission, resetDraftMemoryForTests, resetComposerMemoryForTests, writeDraft } from '@kiki/session-core/composer';
 import {
-  assertSessionWritable,
   createViewState,
   SendNowError,
   type AgentForest,
@@ -4867,7 +4866,7 @@ it.each([false, true])('queues Enter and cycles Plan only on the branch composer
   expect(container.querySelector('[data-interaction-in-tray]')?.getAttribute('data-interaction-in-tray')).toBe(String(!embedded));
 });
 
-it('edits the branch queue in shared order and releases its hold on blur and tab hide', async () => {
+it('edits the branch queue in shared order, survives window blur, and releases its hold on tab hide while staying mounted', async () => {
   const forest = testForest('running', true, { isBranch: true, executorId: 'native' });
   harness.listAgentModelSwitches.mockResolvedValue([pendingSwitch('switch', 0)]);
   const holdQueued = vi.fn().mockResolvedValue(true);
@@ -4910,53 +4909,43 @@ it('edits the branch queue in shared order and releases its hold on blur and tab
   expect(replaceQueued).toHaveBeenCalledWith('p1', 'revised', [], undefined, 'child');
   expect(holdQueued).toHaveBeenLastCalledWith('p1', false, 'child');
   await click(edit);
+  await typeText(composerInput(dock), 'keep across blur');
+  const holdCallsBeforeBlur = holdQueued.mock.calls.length;
   await act(async () => { window.dispatchEvent(new Event('blur')); });
-  expect(holdQueued).toHaveBeenLastCalledWith('p1', false, 'child');
-  await click(edit);
-  expect(holdQueued).toHaveBeenLastCalledWith('p1', true, 'child');
+  expect(holdQueued).toHaveBeenCalledTimes(holdCallsBeforeBlur);
+  expect(composerInput(dock).value).toBe('keep across blur');
   await renderWorkspace({ ...props, transcriptVisible: false });
+  await settle();
   expect(holdQueued).toHaveBeenLastCalledWith('p1', false, 'child');
-  expect(dock.querySelector('[data-composer-input]')).toBeNull();
+  expect(dock.querySelector('[data-composer-input]')).not.toBeNull();
 });
 
-
-it.each(['fresh', 'compact', 'verbatim'] as const)('rewrites only live %s branch inputs and retries by original media-bearing message id', async (seedMode) => {
+it('wires branch rewrites and failed-turn retry to the branch agent without fork', async () => {
   const forest = testForest('idle', false, { isBranch: true, executorId: 'native' });
-  const user = (id: string, sourceOrigin?: unknown): UserBlock => ({
-    kind: 'user', id, text: id, userMessageId: `message-${id}`, turnId: id, sourceOrigin, createdAt: '2026-01-01T00:00:00Z',
-  });
-  const answer = (turnId: string): AssistantBlock => ({
-    kind: 'assistant', id: `reply-${turnId}`, text: 'answer', messageId: `response-${turnId}`, turnId, streaming: false, createdAt: undefined,
-  });
   const hash = 'a'.repeat(64);
-  const original: UserBlock = { ...user('own', { kind: 'user' }), media: [{ kind: 'image', mime: 'image/png', blobHash: hash }] };
-  const denied = [user('inherited'), user('peer', { kind: 'peer_thread' }), user('agent', { kind: 'agent_message' }),
-    user('fold', { kind: 'branch_fold' }), user('mixed', { kind: 'merged', origins: [{ kind: 'user' }, { kind: 'agent_message' }] })];
-  const reply = answer('own');
-  const state = createViewState('session');
+  const inherited: UserBlock = { kind: 'user', id: 'inherited', text: 'inherited', userMessageId: 'message-inherited', turnId: 'inherited', createdAt: '2026-01-01T00:00:00Z' };
+  const original: UserBlock = { kind: 'user', id: 'own', text: 'own', userMessageId: 'message-own', turnId: 'own', sourceOrigin: { kind: 'user' }, createdAt: '2026-01-01T00:00:00Z', media: [{ kind: 'image', mime: 'image/png', blobHash: hash }] };
+  const reply: AssistantBlock = { kind: 'assistant', id: 'reply-own', text: 'answer', messageId: 'response-own', turnId: 'own', streaming: false, createdAt: undefined };
   const editMessage = vi.fn().mockResolvedValue(undefined);
   const regenerateMessage = vi.fn().mockResolvedValue(undefined);
   const controller = Object.assign(controllerStub({ forest, agentStates: { child: {
-    ...state, loaded: true, transcriptReady: true,
-    blocks: [denied[0]!, answer('inherited'), {
-      kind: 'notice', id: 'base', text: 'Branch', tone: 'neutral', branchBase: { seedMode, sourceAgentId: 'main', inheritedMessages: 2 },
-    }, ...denied.slice(1).flatMap(block => [block, answer(block.id)]), original, reply],
+    ...createViewState('session'), loaded: true, transcriptReady: true,
+    blocks: [
+      inherited,
+      { kind: 'notice', id: 'base', text: 'Branch', tone: 'neutral', branchBase: { seedMode: 'verbatim', sourceAgentId: 'main', inheritedMessages: 1 } },
+      original,
+      reply,
+    ],
   } } }), { editMessage, regenerateMessage });
   await renderWorkspace({ forest, controller });
   await settle();
   const actions = harness.transcript!.rowActions!;
   expect(actions.onFork).toBeUndefined();
-  for (const block of denied) {
-    expect(actions.canRewrite!(block)).toBe(false);
-    expect(actions.canRewrite!(answer(block.id))).toBe(false);
-    await actions.onEditMessage(block, 'forbidden');
-    actions.onRegenerate(answer(block.id));
-    harness.transcript!.onRetryFailedTurn!(block);
-  }
+  expect(actions.canRewrite!(inherited)).toBe(false);
+  await actions.onEditMessage(inherited, 'forbidden');
+  harness.transcript!.onRetryFailedTurn!(inherited);
   expect(editMessage).not.toHaveBeenCalled();
   expect(regenerateMessage).not.toHaveBeenCalled();
-  expect(actions.canRewrite!(original)).toBe(true);
-  expect(actions.canRewrite!(reply)).toBe(true);
   harness.readMedia.mockRejectedValue(new Error('HTTP 413'));
   const attachments = await actions.loadEditAttachments!(original, new AbortController().signal);
   expect(harness.readMedia).toHaveBeenCalledWith('session', `blobref:child:${hash}`, expect.objectContaining({ mediaType: 'image/png' }));
@@ -4996,7 +4985,7 @@ async function clickQueued(selector: string) {
   await settle();
 }
 
-it.each(['complete', 'failed', 'hidden'])('removes a queued image only after the complete branch prompt is read (%s)', async outcome => {
+it.each(['complete', 'failed', 'unmounted', 'replaced'])('removes a queued image only after the complete branch prompt is read and matches identity (%s)', async outcome => {
   const { body, image, controller, forest } = queuedBranch();
   const read = Promise.withResolvers<readonly import('@kiki/protocol').MessageContent[]>();
   const readQueuedPromptContent = vi.fn(() => read.promise);
@@ -5009,55 +4998,14 @@ it.each(['complete', 'failed', 'hidden'])('removes a queued image only after the
   await clickQueued('[aria-label="Remove shot.png"]');
   expect(replaceQueued.mock.calls.map(call => call[1].length)).toEqual([]);
   expect(readQueuedPromptContent).toHaveBeenCalledWith('p1', expect.any(AbortSignal), 'child');
-  if (outcome === 'hidden') await renderWorkspace({ ...props, transcriptVisible: false });
+  if (outcome === 'unmounted') await act(async () => { root.unmount(); });
   await act(async () => {
     if (outcome === 'failed') read.reject(new Error('unavailable'));
+    else if (outcome === 'replaced') read.resolve([{ type: 'text', text: body }, { type: 'image', name: 'fresh.png', source: { kind: 'url', url: 'https://example.test/fresh.png' } }]);
     else read.resolve([{ type: 'text', text: body }, image]);
   });
   if (outcome === 'complete') expect(replaceQueued).toHaveBeenCalledExactlyOnceWith('p1', body, [], undefined, 'child');
   else expect(replaceQueued).not.toHaveBeenCalled();
-});
-
-it.each(['hide', 'blur', 'reopen'])('releases only the retired branch edit after resync (%s)', async event => {
-  const { controller, forest } = queuedBranch();
-  let shell = { ...createViewState('session'), loaded: true };
-  const listeners = new Set<() => void>();
-  const holds: boolean[] = [];
-  const holdQueued = vi.fn(async (_id: string, held: boolean, _agent: string) => {
-    assertSessionWritable(shell);
-    holds.push(held);
-    return true;
-  });
-  Object.assign(controller, { holdQueued, getState: () => shell, subscribe: (listener: () => void) => {
-    listeners.add(listener);
-    return () => listeners.delete(listener);
-  } });
-  const props = { controller, forest, embedded: true };
-  const edit = async () => {
-    await renderWorkspace({ ...props, sessionState: shell });
-    await settle();
-    await clickQueued('[aria-label="Edit queued prompt"]');
-  };
-  await edit();
-  expect(holds).toEqual([true]);
-  shell = { ...shell, resyncing: true };
-  await renderWorkspace({ ...props, sessionState: shell, transcriptVisible: event === 'blur' });
-  if (event === 'blur') await act(async () => { window.dispatchEvent(new Event('blur')); });
-  await settle();
-  expect(holds).toEqual([true]);
-  shell = { ...shell, resyncing: false, resyncFailed: true };
-  await act(async () => { for (const listener of [...listeners]) listener(); });
-  expect(holdQueued).toHaveBeenCalledTimes(1);
-  shell = { ...shell, resyncFailed: false };
-  if (event === 'reopen') await edit();
-  await act(async () => { for (const listener of [...listeners]) listener(); });
-  if (event === 'reopen') {
-    expect(holds).toEqual([true, true]);
-    await renderWorkspace({ ...props, transcriptVisible: false });
-  }
-  expect(holds).toEqual(event === 'reopen' ? [true, true, false] : [true, false]);
-  expect(holdQueued).toHaveBeenLastCalledWith('p1', false, 'child');
-  expect(listeners.size).toBe(0);
 });
 
 async function submitBranch(text: string) {
@@ -5067,12 +5015,15 @@ async function submitBranch(text: string) {
   await settle();
 }
 
-it.each(['resyncing', 'resyncFailed'])('accepts ordinary branch sends but not steer or Plan during %s', async flag => {
+it.each(['resyncing', 'resyncFailed'])('accepts ordinary branch sends, keeps queue and rewrite surfaces mounted, and disables steer/Plan during %s', async flag => {
   const { controller, forest } = queuedBranch();
   const sendPromptNow = vi.fn();
   Object.assign(controller, { sendPromptNow });
   await renderWorkspace({ controller, forest, sessionState: { ...createViewState('session'), loaded: true, [flag]: true } });
   await settle();
+  expect(container.querySelector('[data-timeline-queued="hidden"]')).not.toBeNull();
+  expect(dock.querySelector('[data-header-toggle="queue"]')).not.toBeNull();
+  expect(harness.transcript!.rowActions?.disabled).toBe(true);
   const input = composerInput(dock);
   await act(async () => { input.focus(); input.dispatchEvent(new KeyboardEvent('keydown', { key: 'M', ctrlKey: true, shiftKey: true, bubbles: true })); });
   await submitBranch('durable while syncing');

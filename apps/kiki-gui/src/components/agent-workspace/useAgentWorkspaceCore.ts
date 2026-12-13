@@ -3,17 +3,14 @@
  * `branch`). Owns timeline subscription/actions, draft/attachment/annotation
  * persistence and pending-submission recovery state, durable "Send now" receipt
  * tracking, model switching + dialog props, context auto-compact,
- * `MessageViewContext`, `InteractionPlacementContext` isolation, and unified
- * `Composer` prop assembly.
+ * `MessageViewContext`, and unified `Composer` prop assembly.
  *
- * Three legitimate architectural differences stay explicit on `policy`:
+ * Two architectural differences stay explicit on `policy`:
  * - Difference A (`mountHost`): `'seat'` (main registers into `ConversationShell`
  *   via `useRegisterSeat`) vs `'dock'` (child/branch docks inside `WorkspaceSurface`).
- * - Difference B (`busyPlainSendMode`): `'queue'` (main queues on busy Enter) vs
- *   `'steer'` (worker steers immediately on busy Enter when eligible).
- * - Difference C (`interactionPlacementMode`): `'tray'` (main aggregates in bottom
- *   tray) vs `'inline'` (embedded preview child isolates `{ inTray: false }` so
- *   approvals/questions are never absorbed by the main tray).
+ * - Difference B (`busyPlainSendMode`): `'queue'` (main/branch queues on busy Enter)
+ *   vs `'steer'` (worker steers immediately on busy Enter when eligible); may also
+ *   be resolved dynamically by `resolveExecution`.
  */
 
 import {
@@ -84,7 +81,6 @@ import { fallbackOnEmbedForbidden, shouldRetryInEmbed, useEmbedMode } from '../.
 import { useConnection } from '../../state/connection';
 import { DEFAULT_AGENT_PROFILE, type Composer } from '../Composer';
 import { useSessionHarness, type SessionHarness } from '../harness/sessionHarness';
-import type { InteractionPlacement } from '../Interactions';
 import type { MessageViewContextValue } from '../message/messageViewContext';
 import type { ModelSwitchDialog } from '../model-switch/ModelSwitchDialog';
 import { useModelSwitches, type ModelSwitchesHandle } from '../model-switch/useModelSwitches';
@@ -105,7 +101,6 @@ import {
 
 export type WorkspaceMountHost = 'seat' | 'dock';
 export type BusyPlainSendMode = 'queue' | 'steer';
-export type WorkspaceInteractionPlacementMode = 'tray' | 'inline';
 
 /** The agent identity a workspace renders; always resolved by the shell. */
 export interface AgentWorkspaceTarget {
@@ -181,9 +176,6 @@ export function trackOpenNowReceipt(receipts: Map<string, string | null>, prompt
   }
 }
 
-/** Local inline interaction placement used when a child workspace renders embedded alongside main. */
-export const INLINE_INTERACTION_PLACEMENT: InteractionPlacement = Object.freeze({ inTray: false });
-
 type StoredComposerState = ReturnType<typeof readComposerState>;
 
 export interface WorkspaceAutoCompactInput {
@@ -226,10 +218,8 @@ export interface ChildBindingsPolicy {
 export interface AgentWorkspaceCorePolicy {
   /** Difference A: where `<Composer>` mounts (`'seat'` vs `'dock'`). */
   readonly mountHost: WorkspaceMountHost;
-  /** Difference B: running-turn Enter default (`'queue'` vs `'steer'`). */
-  readonly busyPlainSendMode: BusyPlainSendMode;
-  /** Difference C: approval/question placement scope (`'tray'` vs `'inline'`). */
-  readonly interactionPlacementMode: WorkspaceInteractionPlacementMode;
+  /** Difference B: running-turn Enter default (`'queue'` vs `'steer'`); `resolveExecution` may override. */
+  readonly busyPlainSendMode?: BusyPlainSendMode;
   /** Storage key for draft, attachments, annotations, and pending-submission recovery. */
   readonly storageKey: string;
   /** Scope string matching pending-submission records (defaults to `storageKey`). */
@@ -294,8 +284,6 @@ export interface AgentWorkspaceCorePolicy {
     readonly executorBindingQuery: UseQueryResult<string | null>;
     readonly agentKnown: boolean;
   }) => WorkspaceExecutionResolution;
-  /** Main's tray placement when `interactionPlacementMode === 'tray'`. */
-  readonly trayInteractionPlacement?: InteractionPlacement;
   /** Optional custom handler for `<ModelSwitchDialog onOpenSettings>`. */
   readonly onOpenModelSwitchSettings?: () => void;
 }
@@ -324,10 +312,11 @@ export type SharedWorkspaceComposerProps = Pick<
 >;
 
 export interface AgentWorkspaceCoreResult {
-  readonly policy: Pick<
-    AgentWorkspaceCorePolicy,
-    'mountHost' | 'busyPlainSendMode' | 'interactionPlacementMode' | 'storageKey'
-  >;
+  readonly policy: {
+    readonly mountHost: WorkspaceMountHost;
+    readonly busyPlainSendMode: BusyPlainSendMode;
+    readonly storageKey: string;
+  };
   readonly liveSettings: LiveSettings;
   readonly timeline: AgentTimelineResult;
   readonly modelsQuery: UseQueryResult<ListModelsResponse>;
@@ -365,7 +354,6 @@ export interface AgentWorkspaceCoreResult {
   readonly modelSwitchFlow: UseModelSwitchFlowResult;
   readonly contextAutoCompact: ReturnType<typeof useContextMeterAutoCompact>;
   readonly messageViewContext: MessageViewContextValue;
-  readonly interactionPlacement: InteractionPlacement;
   readonly handleFsSearch: (query: string, page?: FsSearchPageArgs) => ReturnType<ReturnType<typeof useConnection>['client']['fsSearch']>;
   readonly revealOwnSend: (joinsNow: boolean) => void;
   readonly busySendsNow: boolean;
@@ -381,8 +369,7 @@ export function useAgentWorkspaceCore(
   const { sessionId, agentId } = target;
   const {
     mountHost,
-    busyPlainSendMode,
-    interactionPlacementMode,
+    busyPlainSendMode = 'steer',
     storageKey,
     sendScope = storageKey,
     visible = true,
@@ -403,7 +390,6 @@ export function useAgentWorkspaceCore(
     mainProfileCatalog,
     childBindings,
     resolveExecution,
-    trayInteractionPlacement,
     onOpenModelSwitchSettings,
   } = policy;
 
@@ -885,14 +871,6 @@ export function useAgentWorkspaceCore(
     onOpenSession: (targetSessionId) => { void navigate(`/s/${targetSessionId}`); },
   }), [sessionRecord?.agent_config?.persona, sessionRecord?.delivery, sessionId, navigate]);
 
-  const interactionPlacement = useMemo<InteractionPlacement>(
-    () =>
-      interactionPlacementMode === 'inline'
-        ? INLINE_INTERACTION_PLACEMENT
-        : trayInteractionPlacement ?? INLINE_INTERACTION_PLACEMENT,
-    [interactionPlacementMode, trayInteractionPlacement],
-  );
-
   // ---- 7. Shared Composer utilities & unified composerProps (Differences A & B) ----
   const handleFsSearch = useCallback(
     (query: string, page?: FsSearchPageArgs) =>
@@ -1071,7 +1049,6 @@ export function useAgentWorkspaceCore(
     policy: {
       mountHost,
       busyPlainSendMode: execution.busyPlainSendMode ?? busyPlainSendMode,
-      interactionPlacementMode,
       storageKey,
     },
     liveSettings,
@@ -1107,7 +1084,6 @@ export function useAgentWorkspaceCore(
     modelSwitchFlow,
     contextAutoCompact,
     messageViewContext,
-    interactionPlacement,
     handleFsSearch,
     revealOwnSend,
     busySendsNow,

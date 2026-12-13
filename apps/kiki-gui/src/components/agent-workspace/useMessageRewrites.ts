@@ -9,6 +9,15 @@ import { useI18n } from '../../i18n';
 import { pushToast } from '../../lib/toasts';
 import { isMediaPreviewUnavailable } from '../mediaParts';
 import type { TranscriptRowActions } from '../Transcript';
+import { sendNowNotice } from './useAgentWorkspaceCore';
+
+/**
+ * Wire message id behind an assistant row. Canonical frames carry `messageId`;
+ * snapshot-derived block ids still embed it as a fallback.
+ */
+export function resolveAssistantMessageId(block: AssistantBlock): string | undefined {
+  return block.messageId ?? assistantMessageIdFromBlock(block);
+}
 
 function isBranchInput(source: UserBlock['sourceOrigin']): boolean {
   if (source === undefined) return true;
@@ -134,42 +143,51 @@ export function useMessageRewrites(controller: SessionController | null, session
     [agentId, canRewrite, controller, t, locale],
   );
 
-  /**
-   * Wire message id behind an assistant row. Canonical frames carry `messageId`;
-   * snapshot-derived block ids still embed it as a fallback.
-   */
-  const resolveAssistantMessageId = useCallback(
-    async (block: AssistantBlock): Promise<string | undefined> => {
-      return block.messageId ?? assistantMessageIdFromBlock(block);
-    },
-    [],
-  );
-
   const handleRegenerate = useCallback(
     (block: AssistantBlock) => {
       if (controller === null || !canRewrite(block)) return;
-      void (async () => {
-        const messageId = await resolveAssistantMessageId(block);
-        if (messageId === undefined) {
-          pushToast({ tone: 'error', text: t('error.messageActionUnavailable') });
-          return;
-        }
-        if (agentId === MAIN_AGENT_ID) await controller.regenerateMessage(messageId);
-        else await controller.regenerateMessage(messageId, { agentId });
-      })().catch((error: unknown) => {
+      const messageId = resolveAssistantMessageId(block);
+      if (messageId === undefined) {
+        pushToast({ tone: 'error', text: t('error.messageActionUnavailable') });
+        return;
+      }
+      const req = agentId === MAIN_AGENT_ID
+        ? controller.regenerateMessage(messageId)
+        : controller.regenerateMessage(messageId, { agentId });
+      void req.catch((error: unknown) => {
         pushToast({
           tone: 'error', error,
           text: t('action.regenerateFailed', { detail: sessionActionErrorText(locale, error) }),
         });
       });
     },
-    [agentId, canRewrite, controller, resolveAssistantMessageId, t, locale],
+    [agentId, canRewrite, controller, t, locale],
+  );
+
+  const expectedTurnId = state.abortableTurnId;
+  const canAccelerate = controller !== null && expectedTurnId !== undefined && !state.resyncing && !state.resyncFailed;
+  const handleAccelerate = useCallback(
+    (promptId: string) => {
+      if (controller === null || expectedTurnId === undefined) return;
+      const waiting = controller.getPendingSteers(agentId).some((item) => item.promptId === promptId && item.phase === 'waiting');
+      if (!waiting) return;
+      void controller.accelerateSteer({ agentId, promptIds: [promptId], expectedTurnId }).then((result) => {
+        if (result.outcome === 'unconfirmed') pushToast({ tone: 'info', text: t('transcript.steerUnconfirmed') });
+        else {
+          const notice = sendNowNotice(result.outcome, result.reason);
+          if (notice) pushToast({ tone: notice.tone, text: t(notice.key) });
+        }
+      }).catch((error: unknown) => {
+        pushToast({ tone: 'error', text: t('sv.steerQueuedFailed', { detail: error instanceof Error ? error.message : String(error) }) });
+      });
+    },
+    [agentId, controller, expectedTurnId, t],
   );
 
   const disabled = state.busy || state.resyncing || state.resyncFailed;
   const rowActions = useMemo<TranscriptRowActions | undefined>(() => enabled ? {
     disabled, canRewrite, onEditMessage: handleEditMessage, loadEditAttachments: loadMessageEditAttachments,
-    onRegenerate: handleRegenerate,
-  } : undefined, [enabled, disabled, canRewrite, handleEditMessage, loadMessageEditAttachments, handleRegenerate]);
+    onRegenerate: handleRegenerate, onAccelerate: canAccelerate ? handleAccelerate : undefined,
+  } : undefined, [enabled, disabled, canRewrite, handleEditMessage, loadMessageEditAttachments, handleRegenerate, canAccelerate, handleAccelerate]);
   return { rowActions, canRewrite, loadMessageEditAttachments, resolveAssistantMessageId, handleEditMessage, handleRegenerate };
 }

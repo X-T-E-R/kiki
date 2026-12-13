@@ -51,7 +51,7 @@ import type { DraftSkillHandoff } from './NewSessionDraft';
 import type { QueueStrip } from './QueueStrip';
 import { useQueueEditState } from './agent-workspace/useQueueEditor';
 import { useConversationQueue } from './agent-workspace/useConversationQueue';
-import { useMessageRewrites } from './agent-workspace/useMessageRewrites';
+import { resolveAssistantMessageId, useMessageRewrites } from './agent-workspace/useMessageRewrites';
 import { SubmissionRecovery } from './SubmissionRecovery';
 import { AdmissionScope, filterIngressForAgent, useAdmissionScope, withAdmissionUserBlocks, withOptimisticUserBlock } from './timeline/AdmissionLine';
 import { WorkspaceInspector } from './agent-workspace/WorkspaceInspector';
@@ -222,7 +222,7 @@ import {
 // the panel is open, so it loads then instead of with the app.
 const TerminalPanel = lazy(() => import('./TerminalPanel').then((module) => ({ default: module.TerminalPanel })));
 
-export { QUEUE_EDIT_HOLD_RENEW_MS, removeQueuedAttachment, withoutQueuedAttachment, fileMentionFromPathMedia } from './agent-workspace/useQueueEditor';
+export { QUEUE_EDIT_HOLD_RENEW_MS, removeQueuedAttachment, fileMentionFromPathMedia } from './agent-workspace/useQueueEditor';
 
 export async function replaceQueuedPrompt(
   promptId: string,
@@ -2637,12 +2637,10 @@ const SessionWorkspace = memo(function SessionWorkspace({
   // Unified workspace core: owns main's timeline, drafts/attachments/annotations,
   // durable steer receipts, catalog/config/profile queries, model switching,
   // auto-compact, MessageViewContext, and shared Composer/ModelSwitchDialog props.
-  // Explicit policy differences: mountHost='seat', busyPlainSendMode='queue',
-  // interactionPlacementMode='tray'.
+  // Explicit policy differences: mountHost='seat', busyPlainSendMode='queue'.
   const mainCore = useAgentWorkspaceCore(mainTarget, controller, {
     mountHost: 'seat',
     busyPlainSendMode: 'queue',
-    interactionPlacementMode: 'tray',
     storageKey: sessionDraftKey,
     visible: true,
     initialAttachments: initialMainAttachments,
@@ -4693,7 +4691,7 @@ boundExecution,
 
   // ---- message-closure row actions (edit-resend / regenerate / fork) ----
 
-  const { loadMessageEditAttachments, handleEditMessage, resolveAssistantMessageId, handleRegenerate } =
+  const { rowActions: baseRowActions, loadMessageEditAttachments } =
     useMessageRewrites(controller, sessionId, MAIN_AGENT_ID, state);
 
   const handleResumeStopped = useCallback(
@@ -4711,7 +4709,7 @@ boundExecution,
       }
       if (controller === null) return;
       void (async () => {
-        const messageId = await resolveAssistantMessageId(block);
+        const messageId = resolveAssistantMessageId(block);
         if (messageId === undefined) {
           pushToast({ tone: 'error', text: t('error.messageActionUnavailable') });
           return;
@@ -4740,7 +4738,7 @@ boundExecution,
         });
       });
     },
-    [client, controller, locale, queryClient, resolveAssistantMessageId, sessionId, state.promptQueueHold, t],
+    [client, controller, locale, queryClient, sessionId, state.promptQueueHold, t],
   );
 
   const pendingMessageForkRef = useRef(false);
@@ -4754,7 +4752,7 @@ boundExecution,
         const messageId =
           block.kind === 'user'
             ? block.userMessageId
-            : await resolveAssistantMessageId(block);
+            : resolveAssistantMessageId(block);
         if (messageId === undefined) {
           pushToast({ tone: 'error', text: t('error.messageActionUnavailable') });
           return;
@@ -4777,22 +4775,7 @@ boundExecution,
           setForkingMessage(false);
         });
     },
-    [controller, resolveAssistantMessageId, queryClient, navigate, scopeId, t, locale],
-  );
-
-  const transcriptRowActions = useMemo<TranscriptRowActions>(
-    () => ({
-      disabled: state.busy || state.resyncing || state.resyncFailed,
-      onEditMessage: handleEditMessage,
-      loadEditAttachments: loadMessageEditAttachments,
-      onRegenerate: handleRegenerate,
-      onFork: handleForkMessage,
-      forkBusy: forkingMessage,
-      canFork: composerEngine?.fork !== false,
-      // Resume after a user stop re-runs the stopped reply (or releases a recovered pending queue).
-      onResumeStopped: handleResumeStopped,
-    }),
-    [state.busy, state.resyncing, state.resyncFailed, handleEditMessage, loadMessageEditAttachments, handleRegenerate, handleResumeStopped, handleForkMessage, forkingMessage, composerEngine?.fork],
+    [controller, queryClient, navigate, scopeId, t, locale],
   );
 
   const [btwSessionKeys, setBtwSessionKeys] = useState<ReadonlySet<string>>(() => new Set());
@@ -5426,12 +5409,17 @@ boundExecution,
     },
     [startBranch],
   );
-  const transcriptRowActionsWithBranch = useMemo<TranscriptRowActions>(
+  const transcriptRowActions = useMemo<TranscriptRowActions>(
     () => ({
-      ...transcriptRowActions,
+      ...baseRowActions!,
+      onFork: handleForkMessage,
+      forkBusy: forkingMessage,
+      canFork: composerEngine?.fork !== false,
+      // Resume after a user stop re-runs the stopped reply (or releases a recovered pending queue).
+      onResumeStopped: handleResumeStopped,
       onBranchHead: composerEngine?.fork === false ? undefined : handleBranchHead,
     }),
-    [transcriptRowActions, composerEngine?.fork, handleBranchHead],
+    [baseRowActions, handleForkMessage, forkingMessage, composerEngine?.fork, handleResumeStopped, handleBranchHead],
   );
   const searchSubagents = useMemo(() => resolveControllerSubagentSearch(controller), [controller]);
   const composerStatusNotice = useMemo(() => {
@@ -5770,7 +5758,7 @@ boundExecution,
     onRetryPending: retryPendingSubmission,
     forest,
     onOpenAgent: openAgent,
-    rowActions: transcriptRowActionsWithBranch,
+    rowActions: transcriptRowActions,
     offshootsByBlockId: forkLineage.byBlockId,
     onOpenForkSession: openForkSession,
     onOpenBranchAgent: openAgentRoute,
@@ -5791,7 +5779,7 @@ boundExecution,
     mainTimelineActions.loadOlder, mainTimelineActions.resolveApproval,
     mainTimelineActions.answerQuestion, mainTimelineActions.dismissQuestion,
     handleCancelQueuedChips, mainTimelineActions.retryLoad, retryPendingSubmission,
-    forest, openAgent, transcriptRowActionsWithBranch, forkLineage.byBlockId,
+    forest, openAgent, transcriptRowActions, forkLineage.byBlockId,
     openForkSession, openAgentRoute, handleContinueFailedTurn, handleRetryFailedTurn,
     handleRetryCompaction, state.session?.interrupted_work, handleRecoverInterruption,
     recoveringInterruption, showRecoveryHoldBar, modelsQuery.data?.items, scopeId,
