@@ -75,7 +75,15 @@ describe('notification coordinator', () => {
       return undefined;
     } } };
     const noEvents = Event.None as Event<never>;
-    ix.stub(IAgentLifecycleService, { list: () => [main as unknown as IAgentScopeHandle], onDidCreate: noEvents, onDidDispose: noEvents });
+    const otherBus = emitter<AgentActivityUpdated>();
+    const branchBus = emitter<AgentActivityUpdated>();
+    const side = (id: string, events: typeof bus) => ({ id, accessor: { get: (key: unknown) => {
+      if (key === IEventBus) return { subscribe: events.on };
+      if (key === ISessionMetadata) return { peekAgent: () => ({ labels: id === 'branch' ? { branch: 'true', branchInitiator: 'user' } : {} }) };
+      return undefined;
+    } } });
+    const roster = [main, side('child', otherBus), side('branch', branchBus)];
+    ix.stub(IAgentLifecycleService, { list: () => roster as IAgentScopeHandle[], onDidCreate: noEvents, onDidDispose: noEvents });
     const interactions = { listPending: () => [], onDidChangePending: noEvents, onDidResolve: noEvents };
     ix.stub(ISessionInteractionService, interactions);
     ix.set(ISessionActivityView, new SyncDescriptor(SessionActivityView));
@@ -117,6 +125,28 @@ describe('notification coordinator', () => {
       bus.fire(new AgentActivityUpdated(activity));
       await vi.advanceTimersByTimeAsync(5000);
       expect(service.listCompletions()).toEqual([completion]);
+      const branchStart = new AgentActivityUpdated({ lifecycle: 'ready', background: [], turn: { turnId: 1, origin: { kind: 'user' }, phase: 'running', step: 0, ending: false, pendingApprovals: [], activeToolCalls: [], since: 0 } });
+      const branchEnd = new AgentActivityUpdated({ lifecycle: 'ready', background: [], lastTurn: { turnId: 1, reason: 'completed', at: 1 } });
+      otherBus.fire(branchStart);
+      otherBus.fire(branchEnd);
+      states.set(pendingSubagentReceiptsKey, 1);
+      states.set(pendingSubagentReceiptsKey, 0);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(service.listCompletions()).toEqual([completion]);
+      branchBus.fire(branchStart);
+      expect(folded.state().mainTurnActive).toBe(false);
+      states.set(pendingSubagentReceiptsKey, 1);
+      branchBus.fire(branchEnd);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(service.listCompletions()).toEqual([]);
+      states.set(pendingSubagentReceiptsKey, 0);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(service.listCompletions()).toHaveLength(1);
+      expect(service.listCompletions()[0]?.episode_id).not.toBe(completion?.episode_id);
+      branchBus.fire(branchStart);
+      branchBus.fire(new AgentActivityUpdated({ lifecycle: 'ready', background: [], lastTurn: { turnId: 1, reason: 'failed', at: 2 } }));
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(service.listCompletions()).toEqual([]);
     } finally { vi.useRealTimers(); await service.close(); await ix.dispose(); }
   });
 
@@ -703,7 +733,7 @@ describe('per-session notification policy', () => {
         const unitAfter = sidebarAfter.data.units.find((entry) => entry.kind === 'session' && entry.row?.id === sessionId);
         expect(unitAfter?.row?.notifications).toBeUndefined();
       } finally {
-        sub.dispose();
+        await sub.dispose();
       }
     } finally {
       await rm(workDir, { recursive: true, force: true });

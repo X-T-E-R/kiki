@@ -23,10 +23,13 @@ export function readPromptRuntimeControlChanges(accessor: ServicesAccessor, bind
   };
 }
 
+function hasMainOnlyControls(binding: PromptExecutionBinding): boolean {
+  return binding.goalObjective !== undefined || binding.goalFollowUpTiming !== undefined ||
+    binding.goalInitialStatus !== undefined || binding.goalControl !== undefined || binding.personaGreetingReply === true;
+}
+
 export function hasPromptRuntimeControls(binding: PromptExecutionBinding | undefined): boolean {
-  return binding !== undefined && (binding.planMode !== undefined ||
-    binding.goalObjective !== undefined || binding.goalFollowUpTiming !== undefined ||
-    binding.goalInitialStatus !== undefined || binding.goalControl !== undefined || binding.personaGreetingReply === true);
+  return binding !== undefined && (binding.planMode !== undefined || hasMainOnlyControls(binding));
 }
 
 export function validatePromptRuntimeControls(accessor: ServicesAccessor, binding: PromptExecutionBinding | undefined): void {
@@ -37,7 +40,8 @@ export function validatePromptRuntimeControls(accessor: ServicesAccessor, bindin
     throw new Error2(ErrorCodes.REQUEST_INVALID, 'A prompt-bound model switch requires a model and cannot replace its profile or executor.');
   }
   if (!hasPromptRuntimeControls(binding) || binding === undefined) return;
-  if (accessor.get(IAgentScopeContext).agentId !== 'main') {
+  const scope = accessor.get(IAgentScopeContext);
+  if (scope.agentId !== 'main' && (!scope.isBranch || hasMainOnlyControls(binding))) {
     throw new Error2(ErrorCodes.REQUEST_INVALID, 'Prompt runtime controls are only supported by the main agent');
   }
   if (binding.personaGreetingReply === true) preparePersonaGreetingReply(accessor);

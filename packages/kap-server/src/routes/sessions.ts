@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { materializeAdhocModel } from '@kiki/agent-core-v2/session/adhocEndpoint/adhocEndpointRuntime';
 import { readPersistedAgentRuntimeFacts } from '@kiki/agent-core-v2/session/agentRuntimeFacts';
 import {
@@ -323,11 +323,12 @@ const sessionActionRequestSchema = z.preprocess(
     task: z.string().optional(),
     prompt: z.string().optional(),
     model: z.string().min(1).optional(),
-    thinking: z.string().min(1).optional(),
+    thinking: z.string().min(1).nullable().optional(),
     executor: z.string().min(1).optional(),
     cwd: z.string().min(1).optional(),
     tools_locked: z.boolean().optional(),
     branch_id: z.string().min(1).optional(),
+    idempotency_key: z.string().min(1).max(256).optional(),
     summary: z.string().optional(),
     context: z.string().optional(),
     asks: z.array(z.string().min(1)).optional(),
@@ -1139,6 +1140,7 @@ export function registerSessionsRoutes(
       path: '/sessions/{session_id}/profile',
       params: sessionIdParamSchema,
       body: updateSessionProfileRequestSchema,
+      querystring: updateSessionProfileRequestSchema.pick({ agent_id: true }),
       success: { data: sessionSchema },
       errors: {
         [ErrorCode.VALIDATION_FAILED]: { detailsSchema },
@@ -1150,7 +1152,7 @@ export function registerSessionsRoutes(
     async (req, reply) => {
       try {
         const { session_id } = req.params;
-        const { agent_config, delivery, ...profileBody } = req.body;
+        const { agent_config, delivery, agent_id: _agentId, ...profileBody } = req.body;
         const publishMetaUpdated = (fields: { readonly title?: string; readonly private?: boolean }) => {
           const hasCustomTitle = typeof req.body.title === 'string' && req.body.title.trim().length > 0;
           const hasMetadata = req.body.metadata !== undefined;
@@ -1573,7 +1575,7 @@ export function registerSessionsRoutes(
           const body = compactSessionRequestSchema.parse(req.body);
           await withReplyCloseSignal(
             reply,
-            (signal) => withMainAgent(core, parsed.id, async (agent) => {
+            (signal) => withSessionAgent(core, parsed.id, body.agent_id ?? req.query.agent_id, async (agent) => {
               signal.throwIfAborted();
               const compaction = agent.accessor.get(IAgentFullCompactionService);
               const accepted = compaction.begin({ source: 'manual', instruction: normalizeOptional(body.instruction), strategy: body.strategy });
@@ -1590,14 +1592,14 @@ export function registerSessionsRoutes(
           const body = undoSessionRequestSchema.parse(req.body);
           await withReplyCloseSignal(
             reply,
-            (signal) => withMainAgent(core, parsed.id, async (agent) => {
+            (signal) => withSessionAgent(core, parsed.id, body.agent_id ?? req.query.agent_id, async (agent) => {
               signal.throwIfAborted();
               await agent.accessor.get(IAgentConversationUndoService).undo(body.count);
               const history = agent.accessor.get(IAgentContextMemoryService).get();
               requestLog(req)?.info({ session_id: parsed.id, action: 'undo' }, 'session action completed');
               const [summary, status] = await Promise.all([
                 core.accessor.get(ISessionIndex).get(parsed.id),
-                legacy.status(parsed.id),
+                legacy.status(parsed.id, agent.id),
               ]);
               reply.send(okEnvelope({
                 messages: pageUndoMessages(parsed.id, summary?.createdAt ?? 0, history, body.page_size),
@@ -1679,9 +1681,9 @@ export function registerSessionsRoutes(
           const body = foldSessionBranchRequestSchema.parse(req.body);
           await withSessionOperation(core, parsed.id, async (session) => {
             if (session === undefined) throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `session ${parsed.id} does not exist`);
-            await ensureMainAgent(session);
             const folded = await session.accessor.get(ISessionBranchService).foldBranch({
               branchId: body.branch_id,
+              operationId: body.idempotency_key === undefined ? undefined : `rest_${createHash('sha256').update(body.idempotency_key).digest('hex')}`,
               summary: body.summary,
               context: body.context,
               asks: body.asks,
@@ -3003,11 +3005,11 @@ function readSessionUsage(
   }
 }
 
-async function withMainAgent<T>(core: Scope, sessionId: string, work: (agent: IAgentScopeHandle) => Promise<T>, signal?: AbortSignal): Promise<T> {
+async function withSessionAgent<T>(core: Scope, sessionId: string, agentId: string | undefined, work: (agent: IAgentScopeHandle) => Promise<T>, signal?: AbortSignal): Promise<T> {
   return withSessionOperation(core, sessionId, async (session) => {
     signal?.throwIfAborted();
     if (session === undefined) throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `session ${sessionId} does not exist`);
-    return work(await ensureMainAgent(session));
+    return work(await ensureSessionAgent(core, session, agentId));
   }, signal);
 }
 

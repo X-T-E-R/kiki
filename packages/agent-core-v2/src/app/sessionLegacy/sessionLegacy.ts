@@ -22,7 +22,7 @@ export interface SessionWireFields {
 export interface ISessionLegacyService {
   readonly _serviceBrand: undefined;
 
-  status(sessionId: string): Promise<SessionStatusResponse>;
+  status(sessionId: string, agentId?: string): Promise<SessionStatusResponse>;
   goal(sessionId: string): Promise<GoalSnapshot | null>;
 }
 

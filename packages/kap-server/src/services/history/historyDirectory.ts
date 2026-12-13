@@ -20,6 +20,7 @@ import {
   type ScopeSeed,
   type SessionMeta,
 } from '@kiki/agent-core-v2';
+import { resolveAgentSelectorFromMeta } from '@kiki/agent-core-v2/agent/tools/history/historyTools';
 import { descriptorFromMeta } from '@kiki/transcript-live';
 import type {
   AgentDescriptor,
@@ -88,18 +89,7 @@ export function historyDirectorySeed(
       }
       return listDirectory(getCore(), getTranscript, request);
     },
-    resolveAgentId: async (sessionId, selector) => {
-      const trimmed = selector.trim();
-      if (trimmed.length === 0) return undefined;
-      if (trimmed === 'main') return 'main';
-      const read = await readRoster(getCore(), sessionId);
-      if (read === undefined) return undefined;
-      const direct = read.roster.find((item) => item.agentId === trimmed);
-      if (direct !== undefined) return direct.agentId;
-      const lower = trimmed.toLowerCase();
-      const byLabel = read.roster.find((item) => item.label?.toLowerCase() === lower);
-      return byLabel?.agentId;
-    },
+    resolveAgentId: (sessionId, selector) => resolveHistoryAgentId(getCore(), sessionId, selector),
   };
   return [[IHistoryDirectory, directory]];
 }
@@ -274,6 +264,14 @@ async function readTranscript(
   };
 }
 
+export async function resolveHistoryAgentId(core: Scope, sessionId: string, selector: string): Promise<string | undefined> {
+  if (selector === 'main') return selector;
+  const observed = await readSessionObserver(core, sessionId);
+  if (observed === undefined) return undefined;
+  const metadata = observed.live === undefined ? observed.metadata : await observed.live.accessor.get(ISessionMetadata).read();
+  return resolveAgentSelectorFromMeta(metadata?.agents, selector);
+}
+
 async function readRoster(core: Scope, sessionId: string): Promise<RosterRead | undefined> {
   const observed = await readSessionObserver(core, sessionId);
   if (observed === undefined) return undefined;
@@ -343,10 +341,10 @@ function agentsFromRoster(roster: readonly AgentDescriptor[]): HistoryDirectoryA
     seen.add(descriptor.agentId);
     entries.push({
       agentId: descriptor.agentId,
-      name: descriptor.label,
+      name: descriptor.name ?? (descriptor.isBranch ? undefined : descriptor.label),
       parentAgentId: descriptor.parentAgentId,
       kind: descriptor.agentId === 'main' ? 'main' : descriptor.isBranch ? 'branch' : 'subagent',
-      branchTitle: descriptor.isBranch ? descriptor.label : undefined,
+      branchTitle: descriptor.branchTitle,
       branchSeed: descriptor.branchSeed,
       sealed: descriptor.isBranch ? descriptor.branchSealed === true : undefined,
       firstTime: descriptor.createdAt,

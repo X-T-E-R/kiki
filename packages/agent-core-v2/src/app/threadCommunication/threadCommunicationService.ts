@@ -26,6 +26,8 @@ import { Error2, ErrorCodes, fromErrorPayload, isError2, toErrorPayload, type Er
 import { isStorageError, StorageErrors } from '#/persistence/interface/storage';
 import { IAgentLifecycleService, MAIN_AGENT_ID } from '#/session/agentLifecycle/agentLifecycle';
 import { ensureMainAgent } from '#/session/agentLifecycle/mainAgent';
+import { delegatorRef } from '#/session/agentLifecycle/subagentMetadata';
+import { ISessionMetadata } from '#/session/sessionMetadata/sessionMetadata';
 import { ISessionActivityView, type SessionActivityState } from '#/session/sessionActivity/sessionActivity';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import {
@@ -1076,7 +1078,7 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
       const finish = (ok: boolean): void => {
         if (settled) return;
         settled = true;
-        subs.dispose();
+        void subs.dispose();
         signal.removeEventListener('abort', onAbort);
         resolve(ok);
       };
@@ -1326,8 +1328,8 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
             try {
               const readResult = await this.readThread({ caller, thread: target, limit: 1, signal });
               preview = extractTerminalPreview(readResult);
-            } catch (readErr) {
-              previewError = readErr instanceof Error ? readErr.message : String(readErr);
+            } catch (error) {
+              previewError = error instanceof Error ? error.message : String(error);
             }
           }
           if (signal.aborted || this.closing) return { terminated: true };
@@ -1609,6 +1611,19 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
     }
   }
 
+  private async deliveryAgent(session: ISessionScopeHandle, agentId = MAIN_AGENT_ID) {
+    if (agentId === MAIN_AGENT_ID) return ensureMainAgent(session);
+    const lifecycle = session.accessor.get(IAgentLifecycleService);
+    const live = lifecycle.get(agentId);
+    if (live !== undefined) return live;
+    const { agents } = await session.accessor.get(ISessionMetadata).read();
+    if (agents === undefined || !Object.hasOwn(agents, agentId)) {
+      throw new Error2(ErrorCodes.AGENT_NOT_FOUND, `Notification target agent "${agentId}" no longer exists.`);
+    }
+    this.mailboxController.signal.throwIfAborted();
+    return lifecycle.create({ agentId, delegator: delegatorRef(agents[agentId]), requireExisting: true });
+  }
+
   private async deliverClaim(
     claim: ThreadDeliveryClaim,
   ): Promise<SendThreadMessageResult['delivery']> {
@@ -1641,11 +1656,7 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
       }
       this.mailboxController.signal.throwIfAborted();
       const requestedAgentId = message.producer.kind === 'peer_thread' ? message.producer.targetAgentId : undefined;
-      const targetAgent =
-        requestedAgentId !== undefined && requestedAgentId !== MAIN_AGENT_ID
-          ? (session.accessor.get(IAgentLifecycleService).get(requestedAgentId)
-            ?? await waitWithSignal(ensureMainAgent(session), this.mailboxController.signal))
-          : await waitWithSignal(ensureMainAgent(session), this.mailboxController.signal);
+      const targetAgent = await waitWithSignal(this.deliveryAgent(session, requestedAgentId), this.mailboxController.signal);
       this.mailboxController.signal.throwIfAborted();
       prompt = targetAgent.accessor.get(IAgentPromptService);
       const origin: PromptOrigin = message.producer.kind === 'bridged_peer'

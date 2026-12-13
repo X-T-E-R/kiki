@@ -8,7 +8,7 @@ import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import { ISessionMetadata } from '#/session/sessionMetadata/sessionMetadata';
 import { toInputJsonSchema } from '#/tool/input-schema';
 import { ToolAccesses, type AgentTool, type ToolExecution } from '#/tool/toolContract';
-import { classifyHistorySession, historyTargetError, privateHistoryTargetError, resolveAgentSelectorFromMeta } from './historyTools';
+import { classifyHistorySession, historyTargetError, prepareHistorySelector, privateHistoryTargetError, resolveAgentSelectorFromMeta } from './historyTools';
 
 const AgentIdSchema = z.string().regex(/^[A-Za-z0-9._-]{1,128}$/).refine((id) => id !== '.' && id !== '..');
 const AgentSelectorSchema = z.string().trim().min(1).max(128).refine((id) => id !== '.' && id !== '..');
@@ -198,7 +198,6 @@ function cursorInputMismatch(input: HistoryListInput, cursor: HistoryDirectoryCu
   return (input.kind !== undefined && input.kind !== request.kind) ||
     (input.session_id !== undefined && input.session_id !== request.sessionId) ||
     (input.workspace_id !== undefined && input.workspace_id !== request.workspaceId) ||
-    (input.agent_id !== undefined && input.agent_id !== request.agentId) ||
     (input.before_turn !== undefined && input.before_turn !== request.beforeTurn) ||
     (input.after_turn !== undefined && input.after_turn !== request.afterTurn) ||
     (input.at !== undefined && Date.parse(input.at) !== request.at) ||
@@ -261,18 +260,8 @@ export class HistoryListTool implements IHistoryListTool {
 
   async resolveExecution(input: HistoryListInput): Promise<ToolExecution> {
     const cursor = input.cursor === undefined ? undefined : decodeHistoryDirectoryCursor(input.cursor);
-    if (cursor !== undefined) {
-      const sessionForCursor = input.session_id ?? cursor.request.sessionId;
-      const cursorTarget = await classifyHistorySession(this.sessions,
-        { sessionId: this.session.sessionId, workspaceId: this.session.workspaceId }, sessionForCursor, cursor.request.workspaceId);
-      if (cursorTarget.kind === 'private') {
-        return privateHistoryTargetError({ scope: 'session', targetKind: 'cursor',
-          nextCall: { tool: 'HistoryList', arguments: { kind: 'turns' } } });
-      }
-      const resolvedInputAgent = input.agent_id === undefined ? undefined : await this.resolveAgentSelector(sessionForCursor, input.agent_id);
-      if (cursorInputMismatch({ ...input, agent_id: resolvedInputAgent }, cursor)) {
-        throw new Error('HistoryList cursor conflicts with the supplied filters. Pass only cursor to continue.');
-      }
+    if (cursor !== undefined && cursorInputMismatch(input, cursor)) {
+      throw new Error('HistoryList cursor conflicts with the supplied filters. Pass only cursor to continue.');
     }
     const source = cursor?.request;
     const kind = source?.kind ?? input.kind ?? 'turns';
@@ -312,12 +301,11 @@ export class HistoryListTool implements IHistoryListTool {
       return historyTargetError({ code: 'history_target_unavailable', message: 'The requested session is not in the session index. Browse this session without that session_id.', retryable: true,
         scope: 'session', targetKind: 'session', nextCall: { tool: 'HistoryList', arguments: { kind } } });
     }
-    const agentId = rawAgentId === undefined ? undefined : await this.resolveAgentSelector(sessionId, rawAgentId);
     if (classified.kind === 'mismatch') {
       return historyTargetError({ code: 'history_target_unavailable', message: 'The session is indexed in a different workspace. Retry that workspace and session; this call does not read it.', retryable: true,
         scope: 'session', targetKind: 'session', nextCall: { tool: 'HistoryList', arguments: {
           kind, session_id: classified.summary.id, workspace_id: classified.summary.workspaceId,
-          ...(kind === 'turns' && agentId !== undefined ? { agent_id: agentId } : {}),
+          agent_id: rawAgentId,
         } } });
     }
     const workspaceId = classified.workspaceId;
@@ -326,11 +314,17 @@ export class HistoryListTool implements IHistoryListTool {
       return historyTargetError({ code: 'workspace_not_found', message: 'The requested workspace is unavailable; use a real workspace_id or browse the current workspace.', retryable: false,
         scope: 'session', targetKind: 'workspace', nextCall: { tool: 'HistoryList', arguments: { kind } } });
     }
+    const select = await prepareHistorySelector(external?.root, async () => {
+      if (source === undefined) return rawAgentId === undefined ? undefined : this.resolveAgentSelector(sessionId, rawAgentId);
+      if (input.agent_id !== undefined && await this.resolveAgentSelector(sessionId, input.agent_id) !== source.agentId) {
+        throw new Error('HistoryList cursor conflicts with the supplied filters. Pass only cursor to continue.');
+      }
+      return source.agentId;
+    });
     const request: NormalizedList = {
       workspaceId,
       sessionId,
       kind,
-      agentId,
       beforeTurn,
       afterTurn,
       at,
@@ -343,7 +337,8 @@ export class HistoryListTool implements IHistoryListTool {
       description: 'Listing historical transcript directory',
       accesses: external === undefined ? ToolAccesses.none() : ToolAccesses.readFile(external.root, true),
       execute: async (context) => {
-        const page = await this.directory.list({ ...request, signal: context.signal });
+        context.signal.throwIfAborted();
+        const page = await this.directory.list({ ...request, agentId: await select(), signal: context.signal });
         const target = page.target;
         return {
           output: JSON.stringify({

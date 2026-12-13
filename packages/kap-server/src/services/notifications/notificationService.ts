@@ -31,6 +31,7 @@ type Watched = {
   session: ISessionScopeHandle;
   subscriptions: { dispose(): void }[];
   startedAt?: number;
+  branchOnly?: boolean;
   cycle: string;
   questions: Map<string, { timer: ReturnType<typeof setTimeout>; deliveries: string[] }>;
   completion?: ReturnType<typeof setTimeout>;
@@ -526,8 +527,9 @@ export class NotificationService {
   private completeReady(state: Watched): boolean {
     if (this.suppressesWorkComplete(state.session)) return false;
     const activity = state.activity.state();
-    return !activity.busy && !activity.mainTurnActive && activity.pendingInteraction === 'none' &&
-      activity.lastTurnReason === 'completed';
+    const reason = state.branchOnly ? activity.lastUserBranchTurnReason : activity.lastTurnReason;
+    return !activity.busy && !activity.mainTurnActive && !activity.userBranchTurnActive &&
+      activity.pendingInteraction === 'none' && reason === 'completed';
   }
   listCompletions(): readonly { session_id: string; episode_id: string; completed_at: number }[] {
     return [...this.watched.values()].flatMap((state) => !this.suppressesWorkComplete(state.session) && state.completed !== undefined &&
@@ -565,15 +567,19 @@ export class NotificationService {
       }, this.settings.global.question_delay_ms);
     }
     for (const id of state.questions.keys()) if (!pending.some((question) => question.id === id)) this.cancelQuestion(state, id);
-    if (activity.mainTurnActive && state.startedAt === undefined) {
+    if (activity.mainTurnActive) state.branchOnly = false;
+    const active = activity.mainTurnActive || activity.userBranchTurnActive;
+    if (active && state.startedAt === undefined) {
+      state.branchOnly = !activity.mainTurnActive;
       state.startedAt = Date.now();
       state.cycle = randomUUID();
       state.completed = undefined;
     }
     if (!this.completeReady(state)) {
       if (state.completion) { clearTimeout(state.completion); state.completion = undefined; }
-      if (!activity.mainTurnActive && (this.suppressesWorkComplete(state.session) || activity.pendingInteraction !== 'none' ||
-        activity.lastTurnReason === 'failed' || activity.lastTurnReason === 'cancelled')) {
+      const reason = state.branchOnly ? activity.lastUserBranchTurnReason : activity.lastTurnReason;
+      if (!active && (this.suppressesWorkComplete(state.session) || activity.pendingInteraction !== 'none' ||
+        reason === 'failed' || reason === 'cancelled')) {
         state.startedAt = undefined;
         state.completed = undefined;
       }

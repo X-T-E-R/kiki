@@ -420,6 +420,11 @@ export function bindSessionTranscript(
     store.ensureAgent(handle.id, { agentId: handle.id });
     const bus = handle.accessor.get(IEventBus);
     const busD = bus.subscribe((event) => {
+      if (event.type === 'agent.tool_lock_changed' || event.type === 'agent.branch_sealed') {
+        const metadata = session.accessor.get(ISessionMetadata);
+        const meta = metadata.peekAgent?.(handle.id) ?? metadata.snapshot().agents?.[handle.id];
+        if (meta !== undefined) store.describeAgent(descriptorFromMeta(handle.id, meta));
+      }
       const record = event as unknown as TranscriptWireRecord;
       if (replayingAgents.has(handle.id)) {
         bufferedEvents.get(handle.id)?.push(record);
@@ -661,6 +666,8 @@ export function descriptorFromMeta(agentId: string, meta: AgentMeta | undefined)
       type === 'sub' || isBranch === true
         ? resolveSubagentDisplayName(userLabel, meta?.displayName, agentId)
         : undefined,
+    name: labels?.['collaborationTaskName'],
+    branchTitle: isBranch ? meta?.userLabel ?? labels?.['branchTitle'] ?? meta?.displayName : undefined,
     isBranch,
     branchSeed,
     branchInitiator,

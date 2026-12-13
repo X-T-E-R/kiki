@@ -371,7 +371,7 @@ describe('bindSessionTranscript', () => {
             );
           }
           if (token === ISessionInteractionService) return interactions;
-          if (token === ISessionMetadata) return { read: async () => ({ agents: metaAgents }) };
+          if (token === ISessionMetadata) return { read: async () => ({ agents: metaAgents }), peekAgent: (id: string) => metaAgents[id] };
           return undefined;
         },
       },
@@ -683,6 +683,33 @@ describe('bindSessionTranscript', () => {
       display: { kind: 'generic', summary: 'vendor_widget' },
       input: { widgetId: 42 },
     });
+  });
+
+  it('refreshes the complete branch descriptor on lock and seal changes, including during replay', async () => {
+    const agents = new FakeAgents();
+    const branch = agents.add('side');
+    const labels = { branch: 'true', branchInitiator: 'user', branchSeed: 'fresh', toolsLocked: 'false', branchSealed: 'false',
+      branchBaseTurnId: '7', branchBaseMessageId: 'message-7', collaborationTaskName: 'alias' };
+    const meta: AgentMeta = { type: 'main', labels, userLabel: 'Review', delegator: { kind: 'agent', agentId: 'parent' } };
+    const store = new TranscriptStore('branch-session');
+    const binding = bindSessionTranscript(store, fakeSession(new SessionInteractionService(new TestSessionStateService()), agents, { side: meta }));
+    onTestFinished(() => binding.dispose());
+    const descriptor = () => store.agents().find(item => item.agentId === 'side');
+    const expected = { name: 'alias', branchTitle: 'Review', isBranch: true, branchInitiator: 'user', branchSeed: 'fresh',
+      branchBaseTurnId: 7, branchBaseMessageId: 'message-7', parentAgentId: 'parent', delegator: meta.delegator };
+    await vi.waitFor(() => expect(descriptor()).toMatchObject(expected));
+    binding.beginReplay('side');
+    for (const locked of [true, false]) {
+      labels.toolsLocked = String(locked);
+      branch.bus.emit(ev({ type: 'agent.tool_lock_changed', locked }));
+      expect(descriptor()).toMatchObject({ ...expected, toolsLocked: locked });
+    }
+    binding.finishReplay('side');
+    for (const sealed of [true, false]) {
+      labels.branchSealed = String(sealed);
+      branch.bus.emit(ev({ type: 'agent.branch_sealed', sealed }));
+      expect(descriptor()).toMatchObject({ ...expected, branchSealed: sealed || undefined });
+    }
   });
 
   it('publishes birth for a newborn queued live child and preserves it when the same handle identity returns', async () => {
@@ -1420,6 +1447,7 @@ describe('bindSessionTranscript', () => {
       ctx.mockNextResponse({ type: 'text', text: 'Opening answer.' });
       const launch = await ctx.rpc.prompt({ input: [{ type: 'text', text: 'managed opening' }], promptId: 'prompt-real' });
       expect(launch).toMatchObject({ turn_id: 0 });
+      await ctx.untilTurnEnd();
 
       const live = store.getAgent('main')!;
       const turn = live.getTurn('t0')!;
@@ -1477,7 +1505,7 @@ describe('bindSessionTranscript', () => {
       const liveUserFrames = liveFrames.filter((frame) => frame.kind === 'text' && frame.role === 'user');
       const coldUserFrames = coldFrames.filter((frame) => frame.kind === 'text' && frame.role === 'user');
       expect(liveUserFrames).toEqual(coldUserFrames);
-      expect(liveUserFrames).toHaveLength(0);
+      expect(liveUserFrames).toEqual([expect.objectContaining({ delivery: expect.objectContaining({ origin: 'injection' }), text: expect.stringContaining('<system-reminder>') })]);
       await binding.dispose();
     },
   );
@@ -1546,8 +1574,9 @@ describe('bindSessionTranscript', () => {
       expect(turn.state).toBe('completed');
       const allUserFrames = turn.steps.flatMap((step) => step.frames)
         .filter((frame) => frame.kind === 'text' && frame.role === 'user');
-      expect(allUserFrames).toHaveLength(1);
-      const textFrame = allUserFrames[0] as Extract<TranscriptFrame, { kind: 'text' }>;
+      expect(allUserFrames).toHaveLength(2);
+      expect(allUserFrames[0]).toMatchObject({ delivery: { origin: 'injection' }, text: expect.stringContaining('<system-reminder>') });
+      const textFrame = allUserFrames[1] as Extract<TranscriptFrame, { kind: 'text' }>;
       expect(textFrame).toMatchObject({
         frameId: 'mail-mid-turn',
         text: 'Message from agent "worker" (mid-turn):\n\nreal pipeline delivery',
@@ -1580,7 +1609,8 @@ describe('bindSessionTranscript', () => {
       const coldMailboxFrames = cold.getTurn('t0')!.steps
         .flatMap((step) => step.frames)
         .filter((frame) => frame.kind === 'text' && frame.role === 'user' && (frame as { delivery?: { origin?: string } }).delivery?.origin === 'mailbox');
-      expect(coldMailboxFrames).toEqual(allUserFrames);
+      expect(coldMailboxFrames).toEqual([textFrame]);
+      expect(cold.getTurn('t0')!.steps.flatMap(step => step.frames).filter(frame => frame.kind === 'text' && frame.role === 'user')).toEqual(allUserFrames);
       expect(coldMailboxFrames).toHaveLength(1);
 
       const liveBlocks = projectAgentTranscriptView(

@@ -26,6 +26,7 @@ import {
 import type { TurnEndReason } from '#/agent/loop/turnEvents';
 import { IAgentLifecycleService, MAIN_AGENT_ID } from '#/session/agentLifecycle/agentLifecycle';
 import { ISessionInteractionService, type Interaction } from '#/session/interaction/interaction';
+import { ISessionMetadata } from '#/session/sessionMetadata/sessionMetadata';
 import { ISessionStateService } from '#/session/state/sessionState';
 import { pendingSubagentReceiptsKey } from '#/session/subagent/subagent';
 
@@ -65,6 +66,7 @@ export const sessionActivityCurrentKey = defineState<SessionActivityState>('sess
 
 interface AttachedAgentRefs {
   readonly handle: IAgentScopeHandle;
+  readonly userBranch: boolean;
   readonly tasks?: IAgentTaskService;
   readonly view?: IAgentActivityView;
   readonly loop?: IAgentLoopService;
@@ -83,6 +85,8 @@ export class SessionActivityView extends Disposable implements ISessionActivityV
   private readonly agentRefs = new Map<string, AttachedAgentRefs>();
   private readonly workFacts = new Map<string, AgentWorkFacts>();
   private readonly dirtyAgents = new Map<string, AttachedAgentRefs>();
+  private readonly activeUserBranches = new Set<string>();
+  private lastUserBranchTurnReason?: SessionTurnOutcome;
   private busyAgents = 0;
   private executingAgents = 0;
   private cleanupPendingAgents = 0;
@@ -143,6 +147,7 @@ export class SessionActivityView extends Disposable implements ISessionActivityV
     if (isPromiseLike(result)) result.catch(onUnexpectedError);
     this.agentSubscriptions.delete(agentId);
     this.agentRefs.delete(agentId);
+    if (this.activeUserBranches.delete(agentId)) this.lastUserBranchTurnReason = 'cancelled';
     this.dirtyAgents.delete(agentId);
     this.replaceWorkFacts(agentId, undefined);
     if (this.folds.delete(agentId)) this.recompute('agent_lifecycle');
@@ -151,7 +156,11 @@ export class SessionActivityView extends Disposable implements ISessionActivityV
   private attachAgent(handle: IAgentScopeHandle): void {
     if (this.agentSubscriptions.has(handle.id)) return;
     const view = handle.accessor.get(IAgentActivityView) as IAgentActivityView | undefined;
-    this.folds.set(handle.id, foldOf(handle.id, view?.state()));
+    const activity = view?.state();
+    this.folds.set(handle.id, foldOf(handle.id, activity));
+    const labels = handle.id === MAIN_AGENT_ID ? undefined : handle.accessor.get(ISessionMetadata)?.peekAgent?.(handle.id)?.labels;
+    const userBranch = labels?.['branch'] === 'true' && labels['branchInitiator'] === 'user';
+    if (userBranch && activity?.turn?.origin.kind === 'user') this.activeUserBranches.add(handle.id);
     const subscriptions = new DisposableStore();
     this.agentSubscriptions.set(handle.id, subscriptions);
     const lifetime = handle.accessor.get(IInstantiationService);
@@ -160,7 +169,7 @@ export class SessionActivityView extends Disposable implements ISessionActivityV
     const tasks = handle.accessor.get(IAgentTaskService);
     const prompts = handle.accessor.get(IAgentPromptService);
     const state = handle.accessor.get(IAgentStateService);
-    const refs: AttachedAgentRefs = { handle, tasks, view, loop, prompts, execution, state };
+    const refs: AttachedAgentRefs = { handle, userBranch, tasks, view, loop, prompts, execution, state };
     this.agentRefs.set(handle.id, refs);
     this.dirtyAgents.set(handle.id, refs);
     const invalidate = (): void => {
@@ -200,6 +209,10 @@ export class SessionActivityView extends Disposable implements ISessionActivityV
     const previous = this.folds.get(agentId);
     const next = foldOf(agentId, snapshot, previous);
     this.folds.set(agentId, next);
+    if (refs.userBranch) {
+      if (snapshot.turn?.origin.kind === 'user') this.activeUserBranches.add(agentId);
+      else if (this.activeUserBranches.delete(agentId)) this.lastUserBranchTurnReason = mapTurnReason(snapshot.lastTurn?.reason);
+    }
     let cause: SessionActivityCause | undefined;
     if (previous === undefined) cause = 'agent_lifecycle';
     else if (!previous.turnActive && next.turnActive) cause = 'turn_started';
@@ -279,6 +292,8 @@ export class SessionActivityView extends Disposable implements ISessionActivityV
       executing: this.executingAgents > 0,
       cleanupPending: this.cleanupPendingAgents > 0 || undefined,
       mainTurnActive: this.folds.get(MAIN_AGENT_ID)?.turnActive ?? false,
+      userBranchTurnActive: this.activeUserBranches.size > 0 || undefined,
+      lastUserBranchTurnReason: this.lastUserBranchTurnReason,
       pendingInteraction: resolvePendingInteraction(this.interactions.listPending()),
       lastTurnReason: this.folds.get(MAIN_AGENT_ID)?.lastTurnReason,
     };
@@ -316,6 +331,8 @@ function activityEquals(a: SessionActivityState, b: SessionActivityState): boole
     a.executing === b.executing &&
     a.cleanupPending === b.cleanupPending &&
     a.mainTurnActive === b.mainTurnActive &&
+    a.userBranchTurnActive === b.userBranchTurnActive &&
+    a.lastUserBranchTurnReason === b.lastUserBranchTurnReason &&
     a.pendingInteraction === b.pendingInteraction &&
     a.lastTurnReason === b.lastTurnReason
   );

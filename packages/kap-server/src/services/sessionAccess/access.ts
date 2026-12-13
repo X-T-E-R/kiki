@@ -143,7 +143,7 @@ export function registerSessionAccessAdmission(app: FastifyInstance, store: Sess
       const action = /^\/api\/sessions\/[^/:]+:(compact|undo)$/.exec(normalizedPath);
       if (action !== null) {
         const allowed = action[1] === 'compact' ? ['instruction', 'strategy'] : ['count', 'page_size'];
-        const field = restrictedOptionalObjectField(request.body, allowed);
+        const field = restrictedOptionalObjectField(request.body, allowed) ?? restrictedOptionalObjectField(request.query, allowed);
         if (field !== undefined) return reply.send(errEnvelope(40001, `Invalid session access ${action[1]} field: ${field}`, request.id));
       }
     }

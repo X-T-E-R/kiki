@@ -66,6 +66,7 @@ export class AgentBranchGuardService extends Service implements IAgentBranchGuar
     this.agentState.contributeState(branchToolLockKey);
     this.agentState.contributeState(branchSealedKey);
     this.agentState.contributeState(branchCoverageKey);
+    if (!scopeContext.isBranch) return;
     const reviveIfSealed = () => {
       if (this.agentState.get(branchSealedKey) === true) this.revive();
     };

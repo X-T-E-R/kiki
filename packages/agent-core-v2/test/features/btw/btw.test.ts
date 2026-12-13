@@ -19,6 +19,7 @@ import { permissionModeCeilingKey, PermissionSetModeCeiling } from '#/agent/perm
 import { IAgentProfileService } from '#/agent/profile/profile';
 import { IAgentPromptService } from '#/agent/prompt/prompt';
 import { IAgentRuntimeService } from '#/agent/runtimeBinding/agentRuntime';
+import { AgentCollaborationRegistry, IAgentCollaborationRegistry } from '#/session/agentCollaboration/registry';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentStateService } from '#/agent/state/agentState';
 import { IAgentSystemReminderService } from '#/agent/systemReminder/systemReminder';
@@ -169,6 +170,7 @@ function createBranchFoldHarness(ix: TestInstantiationService, initialMeta: Agen
   ix.stub(ISessionMetadata, metadata);
   ix.stub(ISessionContext, { sessionId: 'session-1', workspaceId: 'workspace-1' });
   ix.stub(IConfigService, {});
+  ix.set(IAgentCollaborationRegistry, new SyncDescriptor(AgentCollaborationRegistry));
   ix.set(ISessionBranchService, new SyncDescriptor(SessionBranchService));
   return { service: ix.get(ISessionBranchService), metadata, updateAgent, enqueue, prompt, create, getBranchMeta: () => branchMeta };
 }
@@ -530,6 +532,7 @@ describe('SessionBranchService compact seed cancellation', () => {
     ix.stub(ISessionMetadata, {} as unknown as ISessionMetadata);
     ix.stub(ISessionContext, { sessionId: 'sess-1', workspaceId: 'ws-1' });
     ix.stub(IConfigService, { get: <T>() => undefined as T });
+    ix.set(IAgentCollaborationRegistry, new SyncDescriptor(AgentCollaborationRegistry));
     ix.set(ISessionBranchService, new SyncDescriptor(SessionBranchService));
     const service = ix.get(ISessionBranchService);
     const disposeAgent = (id: string): void => {
@@ -680,15 +683,16 @@ describe('Phase 0 + Phase 1 Branch & Merge Foundations', () => {
     const disposables = new DisposableStore();
     try {
       const storage = new InMemoryStorageService();
-      const buildWireHost = () => {
+      const buildWireHost = (isBranch = true) => {
         const ix = disposables.add(new TestInstantiationService());
-        ix.stub(IFileSystemStorageService, storage);
+        ix.stub(IFileSystemStorageService, isBranch ? storage : new InMemoryStorageService());
         ix.set(IAppendLogStore, new SyncDescriptor(AppendLogStore));
         ix.set(IEventBus, new SyncDescriptor(EventBusService));
         registerTestAgentWire(ix, testWireScope('wire', 'branch-state-test'), {
           log: ix.get(IAppendLogStore),
           eventBus: ix.get(IEventBus),
         });
+        ix.stub(IAgentScopeContext, { ...ix.get(IAgentScopeContext), isBranch });
         const dispatcher = registerTestEventDispatcher(ix);
         const agentState = ix.get(IAgentStateService);
         agentState.contributeState(permissionModeCeilingKey);
@@ -729,6 +733,17 @@ describe('Phase 0 + Phase 1 Branch & Merge Foundations', () => {
         execution: { approvalRule: 'Bash', execute: async () => ({ output: 'ok' }) },
       });
       expect(blockedBash?.veto?.output).toBe(TOOL_CALL_DISABLED_MESSAGE);
+      const ordinary = buildWireHost(false);
+      const ordinaryEvents = stubToolExecutorEvents();
+      ordinary.ix.stub(IAgentToolExecutorService, ordinaryEvents.executor);
+      ordinary.ix.set(IAgentBranchGuardService, new SyncDescriptor(AgentBranchGuardService));
+      ordinary.ix.get(IAgentBranchGuardService);
+      await ordinary.dispatcher.dispatch(new AgentToolLockChanged({ locked: true }));
+      expect(ordinary.agentState.get(branchToolLockKey)).toBe(true);
+      expect(await ordinaryEvents.fireBeforeExecute({
+        turnId: 0, signal: new AbortController().signal, toolCall: bashCall, toolCalls: [bashCall], args: {},
+        execution: { approvalRule: 'Bash', execute: async () => ({ output: 'ok' }) },
+      })).toBeUndefined();
 
       const allowedMergeWhileLocked = await executorEvents.fireBeforeExecute({
         turnId: 0,
@@ -1136,6 +1151,7 @@ describe('Phase 0 + Phase 1 Branch & Merge Foundations', () => {
         release() {},
         load: async () => {},
       });
+      sessionIx.set(IAgentCollaborationRegistry, new SyncDescriptor(AgentCollaborationRegistry));
       sessionIx.set(ISessionBranchService, new SyncDescriptor(SessionBranchService));
       const branchService = sessionIx.get(ISessionBranchService);
 

@@ -25,7 +25,7 @@ export const createSessionOptionsSchema = /* @__PURE__ */ z.object({
   waitForSessionMs: z.number().nonnegative().finite().optional(),
   mainAgentBinding: z.object({
     execution: executionSelectionSchema.optional(),
-    persona: z.string().optional(),
+    persona: z.string().nullable().optional(),
     profile: z.string().optional(), model: z.string().optional(), thinking: z.string().nullable().optional(),
   }).optional(),
   /**

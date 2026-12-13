@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 
 import { createDecorator } from '#/_base/di/instantiation';
+import { Error2, ErrorCodes } from '#/errors';
 import { IWorkspaceService } from '#/app/workspace/workspace';
 import { ISessionIndex, type SessionSummary } from '#/app/sessionIndex/sessionIndex';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
@@ -149,19 +150,30 @@ export interface IHistoryArchive {
   resolveAgentId?(sessionId: string, selector: string): Promise<string | undefined>;
 }
 
+export async function prepareHistorySelector<T>(externalRoot: string | undefined, resolve: () => Promise<T>): Promise<() => Promise<T>> {
+  if (externalRoot !== undefined) return resolve;
+  const local = await resolve();
+  return async () => local;
+}
+
 export function resolveAgentSelectorFromMeta(
   agents: Readonly<Record<string, AgentMeta>> | undefined,
   selector: string,
 ): string | undefined {
-  if (agents === undefined) return undefined;
-  if (Object.hasOwn(agents, selector)) return selector;
-  const byTaskName = Object.entries(agents)
-    .filter(([, meta]) => meta.labels?.[COLLABORATION_TASK_NAME_LABEL] === selector);
-  if (byTaskName.length === 1) return byTaskName[0]![0];
-  if (byTaskName.length > 1) return undefined;
-  const byLabel = Object.entries(agents)
-    .filter(([, meta]) => meta.userLabel === selector || meta.displayName === selector);
-  return byLabel.length === 1 ? byLabel[0]![0] : undefined;
+  const target = selector.trim();
+  if (target === 'main') return target;
+  if (agents === undefined || target === '') return undefined;
+  if (Object.hasOwn(agents, target)) return target;
+  const lower = target.toLowerCase();
+  const entries = Object.entries(agents);
+  const byName = entries.filter(([, meta]) => meta.labels?.[COLLABORATION_TASK_NAME_LABEL]?.toLowerCase() === lower);
+  const matches = byName.length > 0 ? byName : entries.filter(([, meta]) =>
+    (meta.userLabel ?? meta.labels?.['branchTitle'] ?? meta.displayName)?.toLowerCase() === lower);
+  if (matches.length <= 1) return matches[0]?.[0];
+  const candidates = matches.map(([id]) => id);
+  throw new Error2(ErrorCodes.REQUEST_INVALID, `Ambiguous history agent "${target}". Use an agent_id: ${candidates.join(', ')}.`, {
+    details: { selector: target, candidates },
+  });
 }
 
 export const IHistoryArchive = createDecorator<IHistoryArchive>('historyArchive');
@@ -435,9 +447,6 @@ export class HistorySearchTool extends HistoryToolBase implements AgentTool<Sear
       ? decodeSearchCursor(input.cursor) : (() => { try { return decodeSearchCursor(input.cursor); } catch { return undefined; } })();
     const supplied = { ...input, cursor: undefined, raw: undefined };
     const prior = cursor?.request;
-    const mismatch = cursor !== undefined && Object.entries(supplied).some(
-      ([key, value]) => value !== undefined && value !== prior?.[key as keyof SearchInput],
-    );
     const request = prior ?? supplied;
     const scope = request.scope ?? 'session';
     if (request.include_subagents && request.agent_id !== undefined) throw new Error('agent_id and include_subagents are mutually exclusive.');
@@ -464,7 +473,6 @@ export class HistorySearchTool extends HistoryToolBase implements AgentTool<Sear
     if (classified?.kind === 'private') {
       return privateHistoryTargetError({ scope, targetKind: cursor === undefined ? 'session' : 'cursor', nextCall: discovered });
     }
-    const agentId = await this.resolveAgentSelector(sessionId, rawAgentId);
     if (classified?.kind === 'mismatch') {
       return historyTargetError({ code: 'history_target_unavailable', message: 'The session is indexed in a different workspace. Retry that workspace and session; this call does not read it.', retryable: true,
         scope, targetKind: cursor === undefined ? 'session' : 'cursor', nextCall: { tool: 'HistorySearch', arguments: {
@@ -486,12 +494,23 @@ export class HistorySearchTool extends HistoryToolBase implements AgentTool<Sear
         scope, targetKind: 'workspace', nextCall: discovered });
     }
     if (request.source === 'transcript' && sessionId === undefined) throw new Error('source=transcript requires one session.');
+    const filterMismatch = prior !== undefined && Object.entries(supplied).some(
+      ([key, value]) => key !== 'agent_id' && value !== undefined && value !== prior[key as keyof SearchInput],
+    );
+    const select = await prepareHistorySelector(target.externalRoot, async () => {
+      if (filterMismatch) return { agentId: rawAgentId, mismatch: true };
+      const agentId = await this.resolveAgentSelector(sessionId, rawAgentId);
+      const mismatch = prior !== undefined && supplied.agent_id !== undefined &&
+        await this.resolveAgentSelector(sessionId, supplied.agent_id) !== agentId;
+      return { agentId, mismatch };
+    });
     return {
       approvalRule: this.name,
       description: 'Searching history',
       accesses: target.externalRoot === undefined ? ToolAccesses.none() : ToolAccesses.searchTree(target.externalRoot, true),
       execute: async (context) => {
         context.signal.throwIfAborted();
+        const { agentId, mismatch } = await select();
         if (mismatch) return { isError: true, output: JSON.stringify({ scope_used: scope,
           mode_used: request.mode ?? 'auto', target: { workspace_id: target.id, session_id: sessionId,
             agent_id: agentId, all_agents: request.include_subagents === true ? true : undefined }, error: {
@@ -528,7 +547,7 @@ export class HistorySearchTool extends HistoryToolBase implements AgentTool<Sear
           throw error;
         }
         const next = page.pageToken === undefined ? undefined : Buffer.from(JSON.stringify({
-          v: 2, request: { ...request, cursor: undefined }, page: page.pageToken,
+          v: 2, request: { ...request, agent_id: agentId, cursor: undefined }, page: page.pageToken,
         } satisfies SearchCursor)).toString('base64url');
         const hits = (await this.visibleItems(page.items, scope, target.id)).filter(
           (hit) => (hit.turn !== undefined || scope === 'peer' && hit.communication !== undefined) && hit.role !== 'title');
@@ -639,7 +658,8 @@ export class HistoryReadTool extends HistoryToolBase implements AgentTool<z.infe
 
   private async bindRefTarget(ref: string, source: RefTarget, input: {
     readonly workspace_id?: string; readonly session_id?: string; readonly agent_id?: string;
-  }): Promise<{ readonly ok: true; readonly target: { id: string; externalRoot?: string } } |
+  }): Promise<{ readonly ok: true; readonly target: { id: string; externalRoot?: string };
+    readonly checkAgent?: () => Promise<ExecutableToolErrorResult | undefined> } |
     { readonly ok: false; readonly error: ExecutableToolErrorResult }> {
     const summary = await this.sessions.get(source.session);
     if (summary !== undefined && summary.private === true && source.session !== this.session.sessionId) {
@@ -652,24 +672,27 @@ export class HistoryReadTool extends HistoryToolBase implements AgentTool<z.infe
           kind: 'turns', session_id: summary.id, workspace_id: summary.workspaceId, agent_id: source.agent,
         } } }) };
     }
-    const resolvedInputAgent = input.agent_id === undefined ? undefined : await this.resolveAgentSelector(source.session, input.agent_id);
-    const conflicts = input.workspace_id !== undefined && input.workspace_id !== source.workspace ||
-      input.session_id !== undefined && input.session_id !== source.session ||
-      resolvedInputAgent !== undefined && resolvedInputAgent !== source.agent;
-    if (summary !== undefined && conflicts) {
-      return { ok: false, error: historyTargetError({ code: 'history_target_unavailable', message: 'The ref stays bound to its original workspace, session, and agent. Retry with the ref alone.', retryable: true,
-        scope: 'ref', targetKind: 'ref', nextCall: { tool: 'HistoryRead', arguments: { ref } } }) };
-    }
     if (summary === undefined) {
       return { ok: false, error: historyTargetError({ code: 'history_target_unavailable', message: 'The ref session is not in the session index. Discard the ref and browse this session; do not repeat the missing session.', retryable: true,
         scope: 'ref', targetKind: 'ref', nextCall: { tool: 'HistoryList', arguments: { kind: 'turns' } } }) };
+    }
+    const conflict = () => historyTargetError({ code: 'history_target_unavailable', message: 'The ref stays bound to its original workspace, session, and agent. Retry with the ref alone.', retryable: true,
+      scope: 'ref', targetKind: 'ref', nextCall: { tool: 'HistoryRead', arguments: { ref } } });
+    if (input.workspace_id !== undefined && input.workspace_id !== source.workspace ||
+        input.session_id !== undefined && input.session_id !== source.session) {
+      return { ok: false, error: conflict() };
     }
     const target = await this.target(source.workspace);
     if (target === undefined) {
       return { ok: false, error: historyTargetError({ code: 'workspace_not_found', message: 'The ref workspace is unavailable. Browse this workspace and obtain a fresh ref.', retryable: false,
         scope: 'ref', targetKind: 'workspace', nextCall: { tool: 'HistoryList', arguments: { kind: 'turns' } } }) };
     }
-    return { ok: true, target };
+    const selector = input.agent_id;
+    if (selector === undefined || selector === source.agent) return { ok: true, target };
+    const checkAgent = async () => await this.resolveAgentSelector(source.session, selector) === source.agent ? undefined : conflict();
+    if (target.externalRoot !== undefined) return { ok: true, target, checkAgent };
+    const error = await checkAgent();
+    return error === undefined ? { ok: true, target } : { ok: false, error };
   }
 
   private async resolveDirectory(input: z.infer<typeof HistoryReadInputSchema>, ref: string,
@@ -688,7 +711,10 @@ export class HistoryReadTool extends HistoryToolBase implements AgentTool<z.infe
     const maxChars = cursor?.maxChars ?? input.max_chars ?? 6000;
     return { approvalRule: this.name, description: 'Reading historical turn or step blocks',
       accesses: target.externalRoot === undefined ? ToolAccesses.none() : ToolAccesses.readFile(target.externalRoot, true),
-      execute: (context) => this.renderDirectory(ref, maxChars, context.signal, cursor) };
+      execute: async (context) => {
+        context.signal.throwIfAborted();
+        return await bound.checkAgent?.() ?? this.renderDirectory(ref, maxChars, context.signal, cursor);
+      } };
   }
 
   private async resolveRef(input: z.infer<typeof HistoryReadInputSchema>, cursor?: BlockCursor): Promise<ToolExecution> {
@@ -711,6 +737,8 @@ export class HistoryReadTool extends HistoryToolBase implements AgentTool<z.infe
       accesses: target.externalRoot === undefined ? ToolAccesses.none() : ToolAccesses.readFile(target.externalRoot, true),
       execute: async (context) => {
         context.signal.throwIfAborted();
+        const conflict = await bound.checkAgent?.();
+        if (conflict !== undefined) return conflict;
         const read = await this.archive.readRef?.(ref, context.signal);
         context.signal.throwIfAborted();
         if (read?.status === 'navigation_building') {
@@ -828,18 +856,21 @@ export class HistoryReadTool extends HistoryToolBase implements AgentTool<z.infe
     }
     const rawAgentId = input.agent_id ?? selector?.agent ??
       (sessionId === this.session.sessionId ? this.caller.agentId : 'main');
-    const agentId = (await this.resolveAgentSelector(sessionId, rawAgentId))!;
     const stepId = input.step_id ?? selector?.step;
     const maxChars = input.max_chars ?? preparing?.maxChars ?? 6000;
-    const cursorMismatch = selector !== undefined && (selector.session !== sessionId || selector.agent !== agentId ||
+    const filterMismatch = selector !== undefined && (selector.session !== sessionId ||
       selector.turn !== turn || selector.step !== stepId || preparing !== undefined &&
       (preparing.workspace !== target.id || preparing.maxChars !== maxChars));
+    const select = await prepareHistorySelector(target.externalRoot, async () =>
+      filterMismatch ? rawAgentId : (await this.resolveAgentSelector(sessionId, rawAgentId))!);
     return {
       approvalRule: this.name,
       description: 'Reading historical transcript',
       accesses: target.externalRoot === undefined ? ToolAccesses.none() : ToolAccesses.readFile(target.externalRoot, true),
       execute: async (context) => {
-        if (cursorMismatch) return { isError: true, output: JSON.stringify({ error: {
+        context.signal.throwIfAborted();
+        const agentId = await select();
+        if (filterMismatch || selector !== undefined && selector.agent !== agentId) return { isError: true, output: JSON.stringify({ error: {
           code: 'cursor_mismatch', message: 'HistoryRead cursor conflicts with the selector.',
           retryable: true, next_call: { tool: 'HistoryRead', arguments: { session_id: sessionId, agent_id: agentId, turn, step_id: stepId } },
         } }) };

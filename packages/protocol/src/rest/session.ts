@@ -177,7 +177,9 @@ export const exportSessionRequestSchema = /* @__PURE__ */ z
   .strict();
 export type ExportSessionRequest = z.infer<typeof exportSessionRequestSchema>;
 
-export const updateSessionProfileRequestSchema = sessionUpdateSchema;
+export const updateSessionProfileRequestSchema = sessionUpdateSchema.extend({
+  agent_id: z.literal('main', { error: 'Session profiles apply to main only. Use /sessions/{session_id}/agents/{agent_id}/model-switches to switch another agent’s model.' }).optional(),
+});
 export type UpdateSessionProfileRequest = z.infer<typeof updateSessionProfileRequestSchema>;
 
 export const updateSessionProfileResponseSchema = sessionSchema;
@@ -319,6 +321,7 @@ export type SessionWarningsResponse = z.infer<typeof sessionWarningsResponseSche
 export const compactSessionRequestSchema = /* @__PURE__ */ z.preprocess(
   (value) => value === undefined ? {} : value,
   z.object({
+    agent_id: z.string().min(1).optional(),
     instruction: z.string().optional(),
     strategy: z.enum(['summarize', 'relay']).optional(),
   }),
@@ -335,6 +338,7 @@ export type CompactSessionResponse = z.infer<typeof compactSessionResponseSchema
 export const undoSessionRequestSchema = /* @__PURE__ */ z.preprocess(
   (value) => value === undefined ? {} : value,
   z.object({
+    agent_id: z.string().min(1).optional(),
     count: z.number().int().positive().default(1),
     page_size: z.number().int().min(1).max(100).optional(),
   }),

@@ -850,6 +850,8 @@ export const agentDescriptorSchema = z.object({
     ])
     .optional(),
   label: z.string().optional(),
+  name: z.string().optional(),
+  branchTitle: z.string().optional(),
   isBranch: z.boolean().optional(),
   branchSeed: z.enum(['fresh', 'compact', 'verbatim']).optional(),
   branchInitiator: z.enum(['user', 'agent']).optional(),

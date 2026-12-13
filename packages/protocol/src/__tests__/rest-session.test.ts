@@ -189,6 +189,10 @@ describe('session status, compact, undo, and archive schemas', () => {
 
   it('validates compact, undo, and archive/delete session contracts', () => {
     expect(compactSessionRequestSchema.parse({})).toEqual({});
+    expect(compactSessionRequestSchema.parse({ agent_id: 'side' })).toEqual({ agent_id: 'side' });
+    expect(undoSessionRequestSchema.parse({ agent_id: 'side' })).toEqual({ agent_id: 'side', count: 1 });
+    expect(updateSessionProfileRequestSchema.safeParse({ agent_id: 'side', title: 'Wrong target' }).success).toBe(false);
+    expect(updateSessionProfileRequestSchema.safeParse({ agent_id: 'main', title: 'Main' }).success).toBe(true);
     expect(compactSessionRequestSchema.parse(undefined)).toEqual({});
     expect(compactSessionRequestSchema.parse({ instruction: '  focus on decisions  ' })).toEqual({ instruction: '  focus on decisions  ' });
     expect(compactSessionRequestSchema.safeParse({ instruction: 123 }).success).toBe(false);

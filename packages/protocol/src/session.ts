@@ -403,6 +403,7 @@ export type SessionBranchCreate = z.infer<typeof sessionBranchCreateSchema>;
 
 export const sessionBranchFoldSchema = /* @__PURE__ */ z.object({
   branch_id: z.string().min(1),
+  idempotency_key: z.string().min(1).max(256).optional(),
   summary: z.string().optional(),
   context: z.string().optional(),
   asks: z.array(z.string().min(1)).optional(),
