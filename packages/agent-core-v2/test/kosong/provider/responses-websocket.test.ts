@@ -2948,22 +2948,23 @@ describe('Responses WebSocket inline-media HTTP fallback routing', () => {
     } finally { transport.dispose(); }
   });
 
-  it.each([
-    { channel: 'WS', named: false, unsupported: false },
-    { channel: 'WS', named: true, unsupported: false },
-    { channel: 'WS', named: true, unsupported: true },
-    { channel: 'HTTP', named: true, unsupported: false },
-    { channel: 'SSE', named: true, unsupported: false },
-    { channel: 'HTTP', named: true, unsupported: true },
-    { channel: 'SSE', named: true, unsupported: true },
-  ])('attributes $channel audio rejection through the requester: named=$named unsupported=$unsupported', async ({ channel, named, unsupported }) => {
+  it.each(['HTTP', 'SSE', 'WS'].flatMap(channel => [
+    { channel, named: false, message: 'invalid audio data', persistent: false },
+    { channel, named: true, message: 'invalid audio data', persistent: true },
+    { channel, named: true, message: 'failed to decode audio', persistent: true },
+    { channel, named: true, message: 'audio_url has expired', persistent: true },
+    { channel, named: true, message: 'Unsupported audio format: this model only accepts MP3.', persistent: false },
+    { channel, named: true, message: 'Invalid audio format.', details: [{ reason: 'unsupported_audio_format' }], persistent: false },
+    { channel, named: true, message: 'Invalid audio format: expected MP3, got WAV.', persistent: false },
+  ]))('attributes $channel audio rejection through the requester: named=$named $message', async (scenario) => {
+    const { channel, named, message, persistent } = scenario;
+    const details = 'details' in scenario ? scenario.details : undefined;
     const a = 'data:audio/wav;base64,UklGRiwAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQgAAAAAAAAAAAAAAA==';
     const b = 'data:audio/wav;base64,UklGRiwAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQgAAAABAQEBAQEBAQ==';
-    const message = unsupported ? 'Unsupported audio format: this model only accepts MP3.' : 'invalid audio data';
     const frame = {
       type: 'error', status: 400, execution: 'not_executed',
-      headers: channel === 'WS' && !unsupported ? { 'set-cookie': 'synthetic=example', 'content-encoding': 'gzip', 'x-trace-id': 'trace-audio' } : undefined,
-      error: { type: 'invalid_request_error', code: 'invalid_audio_format', message, audio_url: named ? b : undefined },
+      headers: channel === 'WS' ? { 'set-cookie': 'synthetic=example', 'content-encoding': 'gzip', 'x-trace-id': 'trace-audio' } : undefined,
+      error: { type: 'invalid_request_error', code: 'invalid_audio_format', message, details, audio_url: named ? b : undefined },
     };
     const gateway = await createGateway((_body, socket) => {
       if (gateway.frames.length === 1) socket.send(JSON.stringify(frame));
@@ -2990,11 +2991,14 @@ describe('Responses WebSocket inline-media HTTP fallback routing', () => {
       const requests = channel === 'WS' ? gateway.frames.map(({ wire }) => wire) : gateway.httpRequests.map((body) => JSON.stringify(body));
       expect(channel === 'WS' ? gateway.httpRequests : gateway.frames).toHaveLength(0);
       expect(requests.map((wire) => [a, b].filter((url) => wire.includes(url)))).toEqual([
-        [a, b], named ? [a] : [], named && !unsupported ? [a] : [a, b],
+        [a, b], named ? [a] : [], persistent ? [a] : [a, b],
       ]);
       expect(failures).toHaveLength(1);
       if (named) expect(failures[0]).toMatchObject({ payload: { details: { upstreamDetails: { audio_url: expect.stringMatching(/^sha256:/) } } } });
-      if (frame.headers) expect(failures[0]).toMatchObject({ payload: { details: { traceId: 'trace-audio' } } });
+      if (channel === 'WS') {
+        expect(failures[0]).toMatchObject({ payload: { details: { traceId: 'trace-audio' } } });
+        expect(JSON.stringify(failures)).not.toContain('unsupported_audio_format');
+      }
       expect(JSON.stringify(failures)).not.toMatch(/set-cookie|synthetic=example|content-encoding|gzip|data:audio/i);
     } finally {
       transport.dispose();

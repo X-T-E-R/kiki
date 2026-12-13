@@ -458,14 +458,9 @@ function providerMediaRejection(error: unknown) {
 }
 
 /**
- * Attributes a provider invalid-media rejection to the attachment URLs that should
- * be retried without. `persistent` names attachments safe to poison durably: exact
- * structured URL matches the provider pinned, or a lone attachment backed by
- * explicit corruption or expiry evidence. `isolate` names attachments that only
- * share the error modality — including format or protocol incompatibilities on a
- * lone attachment — and must be skipped for this request's retries without being
- * poisoned for later turns. When neither tier can attribute the rejection, both
- * lists are empty and the original error must surface unchanged.
+ * A structured URL identifies the rejected attachment, not the reason for rejection.
+ * Only explicit corruption or expiry without incompatibility warrants `persistent`.
+ * `isolate` skips attachments for this request only. Empty lists leave the error unchanged.
  */
 export function identifyPoisonedMediaUrls(
   error: unknown,
@@ -485,20 +480,21 @@ export function identifyPoisonedMediaUrls(
     return [...result];
   };
   const { urls, modality, incompatible, corrupt } = rejection;
+  const canPersist = !incompatible && corrupt;
   if (urls.size > 0) {
     const matched = attachments.filter((attachment) =>
       attachment.urls.some((url) => url.length > 0 && urls.has(mediaUrlDigest(url))),
     );
     if (matched.length > 0) {
       const selected = collectUnique(matched);
-      return incompatible ? { persistent: [], isolate: selected } : { persistent: selected, isolate: [] };
+      return canPersist ? { persistent: selected, isolate: [] } : { persistent: [], isolate: selected };
     }
     if (attachments.length === 1 || incompatible) return empty;
   }
   if (attachments.length === 1) {
     const only = attachments[0]!;
     if (modality !== undefined && only.kind !== undefined && only.kind !== modality) return empty;
-    if (!incompatible && corrupt) return { persistent: collectUnique(attachments), isolate: [] };
+    if (canPersist) return { persistent: collectUnique(attachments), isolate: [] };
     if (modality !== undefined) return { persistent: [], isolate: collectUnique(attachments) };
     return empty;
   }
