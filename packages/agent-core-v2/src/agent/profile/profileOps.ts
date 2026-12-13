@@ -9,7 +9,8 @@ import { upgradePersistedSubagentPermissions } from '@kiki/agent-profiles/persis
 import type { EnvironmentDisclosureSnapshot } from '#/app/agentProfileCatalog/agentProfileCatalog';
 import type { SpawnConstraints, SubagentLease } from '#/app/agentProfileCatalog/subagentLease';
 import { Event2 } from '#/app/event/event2';
-import type { RequestParams, ServiceTier, ThinkingEffort } from '#/kosong/contract/provider';
+import type { RequestParams } from '@kiki/agent-profiles/agentProfile';
+import type { ServiceTier, ThinkingEffort } from '#/kosong/contract/provider';
 import { defineState } from '#/state/state';
 import { AgentModelSwitch } from '#/agent/modelSwitch/modelSwitchEvent';
 import { TOOL_GROUP_ID_SCHEMA, type ToolGroupId } from '@kiki/agent-profiles/toolGroups';

@@ -133,6 +133,9 @@ function toWireMessage(message: Message): PluginWireMessage {
 
 function toWireGenerationOptions(options: GenerateOptions | undefined): PluginWireGenerationOptions {
   if (options === undefined) return {};
+  const requestParams = Object.fromEntries(Object.entries(options.requestParams ?? {}).filter(
+    (entry): entry is [string, string | number | boolean] => !Array.isArray(entry[1]),
+  ));
   return {
     ...(options.sampling?.temperature !== undefined ? { temperature: options.sampling.temperature } : {}),
     ...(options.sampling?.topP !== undefined ? { topP: options.sampling.topP } : {}),
@@ -142,7 +145,7 @@ function toWireGenerationOptions(options: GenerateOptions | undefined): PluginWi
     ...(options.toolChoice !== undefined ? { toolChoice: options.toolChoice } : {}),
     ...(options.responseFormat !== undefined ? { responseFormat: options.responseFormat } : {}),
     ...(options.serviceTier !== undefined ? { serviceTier: options.serviceTier } : {}),
-    ...(options.requestParams !== undefined && Object.keys(options.requestParams).length > 0 ? { requestParams: { ...options.requestParams } } : {}),
+    ...(Object.keys(requestParams).length > 0 ? { requestParams } : {}),
     ...(options.threadScopeKey !== undefined ? { threadScopeKey: options.threadScopeKey } : {}),
     ...(options.cacheKey !== undefined ? { promptCacheKey: options.cacheKey } : {}),
   };

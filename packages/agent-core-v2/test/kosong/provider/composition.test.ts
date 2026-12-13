@@ -3707,6 +3707,83 @@ function finalizedOutputText(response: OpenAIResponse): string {
     : []).join('');
 }
 
+describe('Responses hosted search', () => {
+  const web = { type: 'web_search' as const, filters: { allowed_domains: ['example.test'] } };
+  const x = { type: 'x_search' as const, from_date: '2026-01-01' };
+  const lookup = { name: 'Lookup', description: 'Local lookup', parameters: { type: 'object' } };
+
+  it.each(['plain', 'codex', 'proxy'])('keeps hosted-only declarations and omits empty tools on %s', async target => {
+    const baseUrl = target === 'codex' ? 'https://chatgpt.com/backend-api/codex' : 'https://example.test/v1';
+    const provider = new OpenAIResponsesChatProvider({ apiKey: 'fixture-only', model: 'fixture', baseUrl });
+    const requestIdentity = target === 'proxy' ? { responsesClientMetadata: {} } : undefined;
+    const hosted = await captureRejectedFetch(() => provider.generate('', [], PROBE_HISTORY, {
+      requestIdentity, toolChoice: 'none', requestParams: { tools: [x, web, { type: 'x_search' }] },
+    }));
+    expect(await hosted.json()).toMatchObject({ tools: [x, web], tool_choice: 'none' });
+    const empty = await captureRejectedFetch(() => provider.generate('', [], PROBE_HISTORY, { requestIdentity }));
+    expect(await empty.json()).not.toHaveProperty('tools');
+  });
+
+  it('keeps the local function on an exact hosted name collision', async () => {
+    const provider = new OpenAIResponsesChatProvider({ apiKey: 'fixture-only', model: 'fixture', baseUrl: 'https://example.test/v1' });
+    const request = await captureRejectedFetch(() => provider.generate('', [{ ...lookup, name: 'web_search' }], PROBE_HISTORY, { requestParams: { tools: [web, x] } }));
+    expect(await request.json()).toMatchObject({ tools: [{ type: 'function', name: 'web_search' }, x] });
+  });
+
+  it('consumes hosted lifecycles over SSE without dispatching them or replaying output-only state as local calls', async () => {
+    const webCall = { type: 'web_search_call', id: 'ws_1', status: 'completed', action: { type: 'search', query: 'query', sources: [] } };
+    const xCall = { type: 'custom_tool_call', id: 'xs_1', call_id: 'xs_call_1', name: 'x_semantic_search', status: 'completed', input: '{"query":"query"}' };
+    const call = { type: 'function_call', id: 'fc_1', call_id: 'local_1', name: 'Lookup', status: 'completed', arguments: '{"n":1}' };
+    const answer = { type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Found it', annotations: [] }] };
+    const events = [
+      { type: 'response.output_item.added', output_index: 0, item: { type: webCall.type, id: webCall.id, status: 'in_progress' } },
+      ...['in_progress', 'searching', 'completed'].map(status => ({ type: `response.web_search_call.${status}`, item_id: webCall.id, output_index: 0 })),
+      { type: 'response.output_item.done', output_index: 0, item: webCall },
+      { type: 'response.output_item.added', output_index: 1, item: { ...xCall, status: 'in_progress', input: '' } },
+      { type: 'response.custom_tool_call_input.delta', item_id: xCall.id, output_index: 1, delta: xCall.input },
+      { type: 'response.custom_tool_call_input.done', item_id: xCall.id, output_index: 1, input: xCall.input },
+      { type: 'response.output_item.done', output_index: 1, item: xCall },
+      { type: 'response.output_text.delta', output_index: 2, item_id: answer.id, delta: 'Found' },
+      { type: 'response.output_item.done', output_index: 2, item: answer },
+      { type: 'response.output_item.added', output_index: 3, item: { ...call, status: 'in_progress', arguments: '' } },
+      { type: 'response.function_call_arguments.delta', item_id: call.id, output_index: 3, delta: '{"n":' },
+      { type: 'response.output_item.done', output_index: 3, item: call },
+      { type: 'response.completed', response: { id: 'resp_search', status: 'completed', output: [webCall, xCall, answer, call] } },
+    ];
+    const bodies: Record<string, unknown>[] = [];
+    const provider = new OpenAIResponsesChatProvider({
+      model: 'grok-4.7', apiKey: 'fixture-only', clientFactory: () => new OpenAI({
+        apiKey: 'fixture-only', baseURL: 'https://example.test/v1', maxRetries: 0,
+        fetch: async (url, init) => {
+          bodies.push(await new Request(url, init).json() as Record<string, unknown>);
+          const stream = bodies.length === 1 ? events : [{ type: 'response.completed', response: { id: 'resp_next', status: 'completed', output: [webCall, xCall, answer] } }];
+          return new Response(stream.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } });
+        },
+      }),
+    });
+    const options = { requestParams: { tools: [web, x, { type: 'web_search' as const }], store: true, temperature: 0.2 } };
+    const dispatched: string[] = [];
+    const onToolCall = (tool: { name: string }) => { dispatched.push(tool.name); };
+    const first = await generate(provider, '', [lookup], PROBE_HISTORY, { onToolCall }, options);
+    expect(first.message.content).toEqual([{ type: 'text', text: 'Found it' }]);
+    expect(first.message.toolCalls).toEqual([{ type: 'function', id: call.call_id, name: call.name, arguments: call.arguments }]);
+    expect(first.diagnostics).toMatchObject({ endSource: 'terminal', terminalToolCalls: 1, emittedToolHeaders: 1 });
+    const second = await generate(provider, '', [lookup], [...PROBE_HISTORY, first.message,
+      { role: 'tool', toolCallId: call.call_id, content: [{ type: 'text', text: 'result' }], toolCalls: [] },
+    ], { onToolCall }, options);
+    expect(dispatched).toEqual(['Lookup']);
+    expect(second.message).toEqual({ role: 'assistant', content: [{ type: 'text', text: 'Found it' }], toolCalls: [] });
+    expect(second.completionAuthority).toBe('normal');
+    for (const body of bodies) expect(body).toMatchObject({ store: false, temperature: 0.2, tools: [{ type: 'function', ...lookup, strict: false }, web, x] });
+    expect(bodies[1]?.['input']).toEqual([
+      ...(bodies[0]!['input'] as unknown[]),
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Found it', annotations: [] }] },
+      { type: 'function_call', name: call.name, call_id: call.call_id, arguments: call.arguments },
+      { type: 'function_call_output', call_id: call.call_id, output: [{ type: 'input_text', text: 'result' }] },
+    ]);
+  });
+});
+
 describe('Responses finalized text', () => {
   it.each(['prefilled', 'delta', 'mixed'] as const)('matches the official SDK final response for %s content', async mode => {
     const events = finalizedTextEvents([['Contract fixture text']], mode);
@@ -3947,7 +4024,8 @@ describe('Responses safe stream diagnostics', () => {
       mode === 'error' ? { type: 'error', code: 'stream_failed', message: 'fixture failure' }
         : { error: { type: 'internal_server_error', code: 'stream_failed', message: 'fixture failure' } },
     ]);
-    expect(payload.name).toBe('ChatProviderError');
+    expect(payload.name).toBe(mode === 'error' ? 'ChatProviderError' : 'APIStatusError');
+    if (mode === 'sdk-error') expect(payload.details).toMatchObject({ statusCode: 500, upstreamErrorType: 'internal_server_error' });
     expect(payload.details?.['streamDiagnostics']).toMatchObject({
       endSource: mode === 'error' ? 'event_error' : 'sdk_error', errorEventCount: mode === 'error' ? 1 : 0,
     });
@@ -3986,7 +4064,8 @@ describe('Responses safe stream diagnostics', () => {
       : { type, response: { ...response, error: { type: 'internal_server_error', code: 'stream_failed', message: 'fixture failure',
           thinking: 'private reasoning', details: [{ reason: 'worker_unavailable', domain: 'example.test' }] } } };
     const payload = await diagnosticFailure([event]);
-    expect(payload).toMatchObject({ name: 'ChatProviderError', code: 'provider.api_error' });
+    expect(payload).toMatchObject({ name: type === 'error' ? 'ChatProviderError' : 'APIStatusError', code: 'provider.api_error' });
+    if (type === 'response.failed') expect(payload.details).toMatchObject({ statusCode: 500, upstreamErrorType: 'internal_server_error' });
     expect(payload.details).toMatchObject({
       errorSource: 'provider_event', upstreamErrorCode: 'stream_failed',
       streamDiagnostics: { endSource: 'event_error', errorEventCount: 1, eventCount: 1, emittedTextChars: 0 },

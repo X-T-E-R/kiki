@@ -3226,7 +3226,11 @@ export interface AgentStateSnapshot {
         readonly serviceTier?: 'default' | 'auto' | 'flex' | 'priority';
         readonly thinkingEffort?: 'off' | 'on' | (string & {});
         readonly maxCompletionTokens?: number;
-        readonly extraRequestParams?: Readonly<Record<string, /* RequestParamValue — packages/agent-core-v2/src/kosong/contract/provider.ts */ boolean | string | number>>;
+        readonly extraRequestParams?: Readonly<Record<string, /* RequestParamValue — packages/agent-core-v2/src/kosong/contract/provider.ts */ boolean | string | number | readonly ({
+          readonly type: 'web_search' | 'x_search';
+        } & Readonly<Record<string, /* TransportJsonValue — packages/agent-core-v2/src/kosong/contract/extensionHooks.ts */ boolean | string | number | readonly (/* TransportJsonValue — recursive (packages/agent-core-v2/src/kosong/contract/extensionHooks.ts) */ unknown)[] | {
+          [key: string]: /* TransportJsonValue — recursive (packages/agent-core-v2/src/kosong/contract/extensionHooks.ts) */ unknown;
+        } | null>>)[]>>;
         readonly deterministicVendorFields?: Readonly<Record<string, /* TransportJsonValue — packages/agent-core-v2/src/kosong/contract/extensionHooks.ts */ boolean | string | number | readonly (/* TransportJsonValue — recursive (packages/agent-core-v2/src/kosong/contract/extensionHooks.ts) */ unknown)[] | {
           [key: string]: /* TransportJsonValue — recursive (packages/agent-core-v2/src/kosong/contract/extensionHooks.ts) */ unknown;
         } | null>>;
@@ -3335,7 +3339,11 @@ export interface AgentStateSnapshot {
         kind: 'api_default';
       };
       readonly headers?: Readonly<Record<string, string>>;
-      readonly requestParams?: Readonly<Record<string, /* RequestParamValue — packages/agent-core-v2/src/kosong/contract/provider.ts */ boolean | string | number>>;
+      readonly requestParams?: Readonly<Record<string, /* RequestParamValue — packages/agent-core-v2/src/kosong/contract/provider.ts */ boolean | string | number | readonly ({
+        readonly type: 'web_search' | 'x_search';
+      } & Readonly<Record<string, /* TransportJsonValue — packages/agent-core-v2/src/kosong/contract/extensionHooks.ts */ boolean | string | number | readonly (/* TransportJsonValue — recursive (packages/agent-core-v2/src/kosong/contract/extensionHooks.ts) */ unknown)[] | {
+        [key: string]: /* TransportJsonValue — recursive (packages/agent-core-v2/src/kosong/contract/extensionHooks.ts) */ unknown;
+      } | null>>)[]>>;
       readonly sampling?: /* SamplingOptions — packages/agent-core-v2/src/kosong/contract/provider.ts */ {
         readonly temperature?: number;
         readonly topP?: number;
@@ -3390,9 +3398,11 @@ export interface AgentStateSnapshot {
           baselinePolicyKey?: string;
           canonicalOutput?: (nativeOutput: readonly unknown[]) => /* ResponsesOutputProjection — packages/agent-core-v2/src/kosong/contract/responsesTransport.ts */ {
             readonly input: readonly unknown[];
+            readonly replayOutput?: readonly unknown[];
             readonly incremental: boolean;
           } | undefined;
           onFullInput?: (input: readonly unknown[]) => void;
+          onResponseHeaders?: (headers: Headers) => void;
         }) => Promise<AsyncIterable<unknown, any, any>>;
         commitResponse: (responseId: string, canonicalOutput: readonly unknown[]) => void;
         close: () => void;
@@ -3422,9 +3432,11 @@ export interface AgentStateSnapshot {
             baselinePolicyKey?: string;
             canonicalOutput?: (nativeOutput: readonly unknown[]) => /* ResponsesOutputProjection — packages/agent-core-v2/src/kosong/contract/responsesTransport.ts */ {
               readonly input: readonly unknown[];
+              readonly replayOutput?: readonly unknown[];
               readonly incremental: boolean;
             } | undefined;
             onFullInput?: (input: readonly unknown[]) => void;
+            onResponseHeaders?: (headers: Headers) => void;
           }) => Promise<AsyncIterable<unknown, any, any>>;
           commitResponse: (responseId: string, canonicalOutput: readonly unknown[]) => void;
           close: () => void;
@@ -5034,7 +5046,7 @@ export interface AgentStateSnapshot {
       readonly message: string;
     }[];
     readonly serviceTier?: 'default' | 'auto' | 'flex' | 'priority';
-    readonly requestParams?: Readonly<Record<string, /* RequestParamValue — packages/agent-core-v2/src/kosong/contract/provider.ts */ boolean | string | number>>;
+    readonly requestParams?: Readonly<Record<string, /* RequestParamValue — packages/agent-profiles/src/agentProfile.ts */ boolean | string | number>>;
     readonly systemPrompt: string;
     readonly environmentDisclosure?: /* EnvironmentDisclosureSnapshot — packages/agent-profiles/src/agentProfile.ts */ {
       readonly cwd: string;
@@ -7177,7 +7189,7 @@ export interface AgentStateSnapshot {
           };
           readonly boundProfile?: /* BoundProfile — recursive (packages/agent-core-v2/src/agent/profile/boundProfile.ts) */ unknown;
           readonly serviceTier?: 'default' | 'auto' | 'flex' | 'priority';
-          readonly requestParams?: Readonly<Record<string, /* RequestParamValue — packages/agent-core-v2/src/kosong/contract/provider.ts */ boolean | string | number>>;
+          readonly requestParams?: Readonly<Record<string, /* RequestParamValue — packages/agent-profiles/src/agentProfile.ts */ boolean | string | number>>;
           readonly environmentDisclosure?: /* EnvironmentDisclosureSnapshot — packages/agent-profiles/src/agentProfile.ts */ {
             readonly cwd: string;
             readonly date: {

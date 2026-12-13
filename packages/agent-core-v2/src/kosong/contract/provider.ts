@@ -11,7 +11,7 @@ export type ServiceTier = 'auto' | 'default' | 'flex' | 'priority';
 
 export type ToolChoice = 'auto' | 'none' | 'required' | { readonly type: 'function'; readonly name: string };
 
-export type RequestParamValue = string | number | boolean;
+export type RequestParamValue = string | number | boolean | readonly ({ readonly type: 'web_search' | 'x_search' } & Readonly<Record<string, TransportJsonValue>>)[];
 export type RequestParams = Readonly<Record<string, RequestParamValue>>;
 
 export type JsonSchemaObject = Record<string, unknown>;

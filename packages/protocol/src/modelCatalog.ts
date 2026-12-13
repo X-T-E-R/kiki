@@ -510,7 +510,17 @@ export const modelPromptOverridesSchema = /* @__PURE__ */ modelPromptOverrideCon
     if (value[position] === 'same' && !hasOverrideContent(value)) ctx.addIssue({ code: 'custom', path: [position], message: 'same requires common files or fields' });
   }
 });
-export const modelRequestParamsSchema = /* @__PURE__ */ z.record(z.string(), z.union([z.string(), z.number(), z.boolean()]));
+export const hostedSearchToolSchema = z.object({ type: z.enum(['web_search', 'x_search']) }).catchall(z.json());
+export const modelRequestParamsSchema = z.record(z.string(), z.union([
+  z.string(), z.number(), z.boolean(), z.array(hostedSearchToolSchema),
+])).superRefine((params, ctx) => {
+  for (const [key, value] of Object.entries(params)) {
+    if (key !== 'tools' && Array.isArray(value)) {
+      ctx.addIssue({ code: 'custom', path: [key], message: 'Only request_params.tools accepts hosted search declarations' });
+    }
+  }
+});
+export type ModelRequestParamsWire = z.infer<typeof modelRequestParamsSchema>;
 export const modelOverridesSchema = /* @__PURE__ */ z.record(z.string(), z.unknown());
 
 /**

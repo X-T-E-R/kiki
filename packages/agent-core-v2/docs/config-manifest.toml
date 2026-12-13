@@ -706,7 +706,7 @@ merge_all_available_skills = true
   # context_strategy: "summarize" | "auto" | "fresh"
   # max_completion_tokens: integer
   # service_tier: "auto" | "default" | "flex" | "priority"
-  # request_params: record<string, string | number | boolean>
+  # request_params: record<string, string | number | boolean | object[]>
   # parameters: object
     # temperature: number | object
     # top_p: number | object
@@ -733,7 +733,7 @@ merge_all_available_skills = true
     # context_strategy: "summarize" | "auto" | "fresh"
     # max_completion_tokens: integer
     # service_tier: "auto" | "default" | "flex" | "priority"
-    # request_params: record<string, string | number | boolean>
+    # request_params: record<string, string | number | boolean | object[]>
   # usage: object
     # main: object
       # thinking_effort: string

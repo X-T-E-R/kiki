@@ -51,7 +51,8 @@ import type {
 import type { Tool } from '#/kosong/contract/tool';
 import { sanitizeTokenCount, type TokenUsage } from '#/kosong/contract/usage';
 import type { RequestCompression } from '#/kosong/contract/requestCompression';
-import type { ResponsesTransportDiagnostics, ResponsesWebSocketConfig } from '#/kosong/contract/responsesTransport';
+import type { ResponsesOutputProjection, ResponsesTransportDiagnostics, ResponsesWebSocketConfig } from '#/kosong/contract/responsesTransport';
+import { hostedSearchTools, isHostedSearchCall, projectHostedSearchCall } from './responses-hosted-search';
 import { ResponsesWebSocketError } from './responses-websocket';
 import { createRequestCompressionFetch, withRequestCompressionDelivery } from '../request-compression';
 import { guardRequestDelivery } from '../request-delivery';
@@ -885,8 +886,9 @@ function convertMessage(
   return result;
 }
 
-function projectRepresentableResponseOutput(output: readonly unknown[], model: string, toolConversion: ToolMessageConversion, audioIn: boolean): { input: readonly unknown[]; incremental: boolean } | undefined {
+function projectRepresentableResponseOutput(output: readonly unknown[], model: string, toolConversion: ToolMessageConversion, audioIn: boolean): ResponsesOutputProjection | undefined {
   const expected: Message = { role: 'assistant', content: [], toolCalls: [] };
+  let replayOutput: unknown[] | undefined;
   let incremental = true;
   const append = (part: ContentPart): void => {
     const last = expected.content.at(-1);
@@ -896,10 +898,17 @@ function projectRepresentableResponseOutput(output: readonly unknown[], model: s
       last.encrypted = part.encrypted;
     } else expected.content.push(part);
   };
-  for (const raw of output) {
+  for (const [index, raw] of output.entries()) {
     const item = asRawObject(raw);
     if (item === null || (item['status'] !== undefined && item['status'] !== 'completed')) return undefined;
     const type = item['type'];
+    if (type === 'web_search_call' || type === 'custom_tool_call') {
+      const hosted = projectHostedSearchCall(item);
+      if (hosted === undefined) return undefined;
+      replayOutput ??= output.slice();
+      replayOutput[index] = hosted;
+      continue;
+    }
     const allowed = type === 'message' ? ['type', 'id', 'status', 'role', 'content']
       : type === 'function_call' ? ['type', 'id', 'status', 'call_id', 'name', 'arguments']
       : type === 'reasoning' ? ['type', 'id', 'status', 'summary', 'encrypted_content'] : [];
@@ -932,7 +941,7 @@ function projectRepresentableResponseOutput(output: readonly unknown[], model: s
       append({ type: 'think', think: text, encrypted: item['encrypted_content'] as string | undefined });
     }
   }
-  return { input: convertMessage(expected, model, toolConversion, audioIn), incremental };
+  return { input: convertMessage(expected, model, toolConversion, audioIn), incremental, replayOutput };
 }
 
 function convertTool(tool: Tool): ResponseToolParam {
@@ -1117,7 +1126,7 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
       (readObjectArrayField(item, 'content') ?? []).some(part =>
         (readStringField(part, 'text')?.length ?? 0) > 0 || (readStringField(part, 'refusal')?.length ?? 0) > 0) ||
       (readObjectArrayField(item, 'summary') ?? []).some(part => (readStringField(part, 'text')?.length ?? 0) > 0);
-    if (!['message', 'reasoning', 'function_call'].includes(String(item['type'])) || item['status'] === 'incomplete') {
+    if (item['status'] === 'incomplete' || (!isHostedSearchCall(item) && !['message', 'reasoning', 'function_call'].includes(String(item['type'])))) {
       this._continuationBlocked = true;
     }
     if ((readObjectArrayField(item, 'content') ?? []).some(part => part['type'] === 'refusal' && (readStringField(part, 'refusal')?.length ?? 0) > 0)) {
@@ -1126,6 +1135,10 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
   }
 
   private _observeStreamOutput(type: string, event: RawObject): void {
+    if (type.startsWith('response.web_search_call.') || type.startsWith('response.custom_tool_call')) {
+      this._observedOutput = true;
+      return;
+    }
     switch (type) {
       case 'response.output_text.delta':
       case 'response.reasoning_summary_text.delta':
@@ -1724,15 +1737,16 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
       const client = this._createClient(
         mergeProviderRequestAuth(options?.auth, options?.headers),
       );
+      const wireTools = [...tools.map(convertTool), ...hostedSearchTools(tools, options?.requestParams?.['tools'])];
       const createParams: Record<string, unknown> = {
         model: this._model,
         input,
-        tools: tools.map((t) => convertTool(t)),
+        tools: wireTools,
         store: false,
         stream: this._stream,
         ...kwargs,
       };
-      if (tools.length > 0 && options?.toolChoice !== undefined) {
+      if (wireTools.length > 0 && options?.toolChoice !== undefined) {
         createParams['tool_choice'] = options.toolChoice;
       }
       if (systemPrompt) {
@@ -1749,13 +1763,13 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
       }
       applyMissingProperties(createParams, options?.deterministicVendorFields);
       applyMissingProperties(createParams, options?.requestParams);
+      if (wireTools.length === 0) delete createParams['tools'];
       if (this._baseUrl === 'https://chatgpt.com/backend-api/codex') {
         createParams['instructions'] ??= 'You are a helpful assistant.';
         createParams['text'] ??= { verbosity: 'low' };
         createParams['include'] ??= ['reasoning.encrypted_content'];
         createParams['tool_choice'] ??= 'auto';
         createParams['parallel_tool_calls'] ??= true;
-        if (tools.length === 0) delete createParams['tools'];
         delete createParams['max_output_tokens'];
       } else if (
         options?.requestIdentity?.responsesClientMetadata !== undefined &&
@@ -1764,7 +1778,6 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
         createParams['include'] ??= ['reasoning.encrypted_content'];
         createParams['tool_choice'] ??= 'auto';
         createParams['parallel_tool_calls'] ??= true;
-        if (tools.length === 0) delete createParams['tools'];
       }
       if (options?.requestIdentity?.suppressIdentity === true) {
         delete createParams['prompt_cache_key'];

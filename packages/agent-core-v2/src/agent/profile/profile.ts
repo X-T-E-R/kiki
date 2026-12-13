@@ -12,7 +12,8 @@ import type {
 } from '#/app/agentProfileCatalog/agentProfileCatalog';
 import type { SpawnConstraints, SubagentLease } from '#/app/agentProfileCatalog/subagentLease';
 import type { ModelCapability } from '#/kosong/contract/capability';
-import type { RequestParams, ServiceTier, ThinkingEffort } from '#/kosong/contract/provider';
+import type { RequestParams } from '@kiki/agent-profiles/agentProfile';
+import type { ServiceTier, ThinkingEffort } from '#/kosong/contract/provider';
 import type { ModelRequestParams } from '#/kosong/model/modelRequester';
 import type { ToolGroupId } from '@kiki/agent-profiles/toolGroups';
 
