@@ -23,15 +23,8 @@ import type {
   MessageContent,
   PromptAbortResponse,
   TurnAbortResponse,
-  PromptMoveRequest,
-  PromptMoveResult,
-  PromptReplaceRequest,
-  PromptReplaceResult,
-  PromptSteerResult,
   PromptSubmission,
   PromptSubmitResult,
-  PromptTimingRequest,
-  PromptTimingResult,
   QuestionDismissResult,
   QuestionResolveRequest,
   QuestionResolveResult,
@@ -494,21 +487,12 @@ export class DaemonClient implements SessionTransport {
     return this.sessions.abortTurn(sessionId, turnId);
   }
 
-  movePrompt(sessionId: string, promptId: string, body: PromptMoveRequest): Promise<PromptMoveResult> {
-    return this.sessions.movePrompt(sessionId, promptId, body);
-  }
-
-  replacePrompt(sessionId: string, promptId: string, body: PromptReplaceRequest): Promise<PromptReplaceResult> {
-    return this.sessions.replacePrompt(sessionId, promptId, body);
-  }
-
-  timingPrompt(sessionId: string, promptId: string, body: PromptTimingRequest): Promise<PromptTimingResult> {
-    return this.sessions.timingPrompt(sessionId, promptId, body);
-  }
-
-  steerPrompt(sessionId: string, promptId: string): Promise<PromptSteerResult> {
-    return this.sessions.steerPrompt(sessionId, promptId);
-  }
+  readonly movePrompt = this.sessions.movePrompt.bind(this.sessions);
+  readonly replacePrompt = this.sessions.replacePrompt.bind(this.sessions);
+  readonly timingPrompt = this.sessions.timingPrompt.bind(this.sessions);
+  readonly holdPrompt = this.sessions.holdPrompt!.bind(this.sessions);
+  readonly steerPrompt = this.sessions.steerPrompt.bind(this.sessions);
+  readonly steerPrompts = this.sessions.steerPrompts!.bind(this.sessions);
 
   resolveApproval(sessionId: string, approvalId: string, body: ApprovalResolveRequest): Promise<ApprovalResolveResult> {
     return this.sessions.resolveApproval(sessionId, approvalId, body);

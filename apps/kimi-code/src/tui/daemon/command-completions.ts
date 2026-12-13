@@ -169,7 +169,7 @@ function listPathCompletions(
         if (filePrefix.length === 0) return !entry.name.startsWith('.');
         return entry.name.toLowerCase().startsWith(filePrefix.toLowerCase());
       })
-      .sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name))
+      .toSorted((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name))
       .slice(0, 30);
 
     return filtered.map((entry) => {
@@ -466,7 +466,7 @@ export function createDaemonArgumentCompletions(
       }));
     }
     if (sub === 'install') {
-      const prev = ctx.priorTokens[ctx.priorTokens.length - 1];
+      const prev = ctx.priorTokens.at(-1);
       if (prev === '--sha256') {
         // Expecting hex digest, not a plugin ID or flag.
         return null;
@@ -492,7 +492,7 @@ export function createDaemonArgumentCompletions(
   hints.set('plugins', (ctx) => {
     const sub = ctx.priorTokens[0]?.toLowerCase();
     if (sub === 'install') {
-      if (ctx.priorTokens[ctx.priorTokens.length - 1] === '--sha256') return '<hex>';
+      if (ctx.priorTokens.at(-1) === '--sha256') return '<hex>';
       return '[--trust] [--sha256 <hex>] <source>';
     }
     if (sub === 'marketplace') return '[source]';
@@ -662,7 +662,7 @@ export function createDaemonArgumentCompletions(
       }));
     }
     if (action === 'temporary' || action === 'persistent') {
-      const prev = ctx.priorTokens[ctx.priorTokens.length - 1];
+      const prev = ctx.priorTokens.at(-1);
       if (prev === '--host' || prev === '--port' || prev === '--public-url') {
         return null;
       }
@@ -686,7 +686,7 @@ export function createDaemonArgumentCompletions(
   });
   hints.set('web', (ctx) => {
     const action = ctx.priorTokens[0]?.toLowerCase();
-    const prev = ctx.priorTokens[ctx.priorTokens.length - 1];
+    const prev = ctx.priorTokens.at(-1);
     if (prev === '--port') return '<port>';
     if (prev === '--host') return '<host>';
     if (prev === '--public-url') return '<url>';
@@ -782,7 +782,7 @@ export function createDaemonArgumentCompletions(
   hints.set('title', () => '[new session title]');
   hints.set('fork', () => '[optional fork title]');
   hints.set('merge', () => '[optional merge summary]');
-  hints.set('queue', () => '<prompt>');
+  hints.set('queue', () => '[prompt]');
   hints.set('btw', () => '<question>');
 
   return { argumentCompleters: completers, argumentHintProviders: hints };

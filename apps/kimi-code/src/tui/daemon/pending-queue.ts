@@ -1,7 +1,11 @@
+import type { SessionController } from '@kiki/session-core/session/sessionController';
 import { latestTurnId } from '@kiki/session-core/session';
 import {
+  isModelSwitchQueueId,
   isQuarantinedDeliveryReason,
+  modelSwitchOperationIdFromQueueId,
   projectSessionQueue,
+  resolveModelSwitchQueueIndex,
 } from '@kiki/session-core/session/modelSwitchQueue';
 import {
   isOrdinaryQueueItem,
@@ -11,6 +15,7 @@ import type { PendingSteer } from '@kiki/session-core/session/transcript/steer';
 import type { Block, SessionViewState, UserBlock } from '@kiki/session-core/session/transcript/types';
 
 import type { QueueBannerItem, QueueBannerPhase } from '#/tui/components/chrome/queue-banner';
+import { DURABLE_STEER_ADMISSION_WAIT_MS } from '#/tui/constant/rendering';
 
 interface PendingQueueEntry {
   readonly promptId: string;
@@ -24,8 +29,15 @@ interface PendingQueueEntry {
   readonly acceleratable: boolean;
 }
 
+interface QueuedEntry extends PendingQueueEntry {
+  readonly canonicalIndex: number;
+  readonly editable: boolean;
+}
+
 export interface FocusedPendingProjection {
   readonly bannerItems: readonly QueueBannerItem[];
+  readonly ingress?: ReturnType<SessionController['getDurableIngress']>;
+  readonly queuedItems: readonly QueuedEntry[];
   readonly bannerOwnedPromptIds: ReadonlySet<string>;
   readonly bannerOwnedUserMessageIds: ReadonlySet<string>;
   readonly recallCandidateId: string | undefined;
@@ -67,8 +79,11 @@ export function buildFocusedPendingProjection(
   focusedAgentId: string,
   view: SessionViewState,
   pendingSteers: readonly PendingSteer[],
+  nativeBranch = false,
+  editing?: { readonly promptId: string; readonly hint: string },
+  ingress?: ReturnType<SessionController['getDurableIngress']>,
 ): FocusedPendingProjection {
-  const isMain = focusedAgentId === 'main';
+  const canManage = focusedAgentId === 'main' || nativeBranch;
   const runningTool = hasVisibleRunningTool(view);
   const recoveryHeld =
     view.promptQueueHold?.reason === 'recovery' && view.promptQueueHold.count > 0;
@@ -111,38 +126,52 @@ export function buildFocusedPendingProjection(
       preview,
       createdAt: steer.createdAt,
       orderIndex: entries.length,
-      withdrawable: isMain && isWaiting && !recoveryHeld,
-      acceleratable: isMain && isWaiting && !recoveryHeld,
+      withdrawable: canManage && isWaiting && !recoveryHeld,
+      acceleratable: canManage && isWaiting && !recoveryHeld,
     });
   }
 
-  if (isMain && Array.isArray(view.queuedPromptIds) && view.queuedPromptIds.length > 0) {
+  const queuedItems: QueuedEntry[] = [];
+  if (canManage && Array.isArray(view.queuedPromptIds)) {
     const queueView =
       view.queuedPromptMeta === undefined ? { ...view, queuedPromptMeta: {} } : view;
     const previews = queuedPromptPreviews(queueView).filter(isOrdinaryQueueItem);
-    const projection = projectSessionQueue({
-      messages: previews.map((item) => ({
-        promptId: item.promptId,
-        queuePosition: item.queuePosition,
-        appendTiming: item.appendTiming,
-        deliveryReason: item.deliveryReason,
-        steerAccepted: item.steerAccepted,
-      })),
-      tasks: view.tasks,
-    });
-    const projectedById = new Map(projection.rows.map((row) => [row.itemId, row]));
+    const byId = new Map(previews.map((item) => [item.promptId, item]));
+    // Switch slots live in metadata, not queuedPromptIds. An older move receipt
+    // may still carry a control ID in the array; the live slot wins over it.
+    const switchIds = new Set([
+      ...Object.keys(queueView.queuedPromptMeta).filter(isModelSwitchQueueId),
+      ...view.queuedPromptIds.filter(isModelSwitchQueueId),
+    ]);
+    const switches = nativeBranch ? [...switchIds].map((id) => {
+      const operationId = modelSwitchOperationIdFromQueueId(id);
+      const index = view.queuedPromptIds.indexOf(id);
+      return {
+        operationId,
+        queueIndex: resolveModelSwitchQueueIndex(operationId, index < 0 ? previews.length : index, queueView.queuedPromptMeta),
+      };
+    }) : [];
+    const projection = projectSessionQueue({ messages: previews, switches, tasks: view.tasks, editingItemId: editing?.promptId });
     const legacyGlobalHold = recoveryHeld && projection.review.length === 0;
-    for (const item of previews) {
+    for (const projected of projection.rows) {
+      if (projected.kind === 'modelSwitch') {
+        queuedItems.push({
+          promptId: projected.id, phase: 'model_switch', preview: projected.itemId,
+          canonicalIndex: projected.canonicalIndex, orderIndex: entries.length + queuedItems.length,
+          editable: false, withdrawable: false, acceleratable: false,
+        });
+        continue;
+      }
+      const item = byId.get(projected.itemId)!;
       if (isSeen(item.promptId, item.userMessageId)) continue;
       markSeen(item.promptId, item.userMessageId);
 
       const isCron = item.originKind === 'cron_job';
-      const projected = projectedById.get(item.promptId);
       const quarantined = isQuarantinedDeliveryReason(item.deliveryReason);
       const phase: QueueBannerPhase =
-        projected?.band === 'review' || quarantined
+        projected.band === 'review' || quarantined
           ? 'needs_review'
-          : projected?.band === 'waiting'
+          : projected.band === 'waiting'
             ? item.appendTiming === 'subagents_done'
               ? 'waiting_subagents'
               : 'waiting_tasks'
@@ -162,20 +191,36 @@ export function buildFocusedPendingProjection(
           : hasAttachment
             ? '[attachment]'
             : 'Queued message…';
-      entries.push({
+      const actionable = !isCron && !legacyGlobalHold && !quarantined;
+      queuedItems.push({
         promptId: item.promptId,
+        canonicalIndex: projected.canonicalIndex,
         userMessageId: item.userMessageId,
         phase,
         preview,
         createdAt: userBlock?.createdAt,
         queuePosition: item.queuePosition,
-        orderIndex: entries.length,
-        withdrawable: !isCron && !legacyGlobalHold && !quarantined,
-        acceleratable: !isCron && !legacyGlobalHold && !quarantined,
+        orderIndex: entries.length + queuedItems.length,
+        editable: actionable && !item.steerAccepted,
+        withdrawable: actionable,
+        acceleratable: actionable,
       });
     }
   }
 
+  if (nativeBranch) {
+    for (const receipt of ingress ?? []) {
+      if (receipt.admission !== 'restoring' && receipt.admission !== 'waiting_switch') continue;
+      if (isSeen(receipt.prompt_id, receipt.user_message_id)) continue;
+      markSeen(receipt.prompt_id, receipt.user_message_id);
+      const text = receipt.content.filter((part) => part.type === 'text').map((part) => part.text).join(' ');
+      entries.push({
+        promptId: receipt.prompt_id, phase: 'preparing', preview: text || '[attachment]',
+        orderIndex: entries.length, withdrawable: false, acceleratable: false,
+      });
+    }
+  }
+  entries.push(...queuedItems);
   const withdrawableEntries = entries.filter((entry) => entry.withdrawable);
   let recallCandidate: PendingQueueEntry | undefined;
   for (const candidate of withdrawableEntries) {
@@ -190,17 +235,21 @@ export function buildFocusedPendingProjection(
     .toSorted(compareSubmissionOrder)
     .map((entry) => entry.promptId);
 
-  const bannerItems: QueueBannerItem[] = entries.map((entry) => ({
+  const bannerItems: QueueBannerItem[] = entries.map((entry) => editing?.promptId === entry.promptId ? {
+    id: entry.promptId, phase: 'editing', preview: editing.hint, recallTarget: true,
+  } : ({
     id: entry.promptId,
     phase: entry.phase,
     preview: entry.preview,
-    withdrawable: entry.withdrawable,
-    acceleratable: entry.acceleratable,
-    recallTarget: entry.promptId === recallCandidateId,
+    withdrawable: !editing && entry.withdrawable,
+    acceleratable: !editing && entry.acceleratable,
+    recallTarget: !editing && entry.promptId === recallCandidateId,
   }));
 
   return {
     bannerItems,
+    ingress,
+    queuedItems,
     bannerOwnedPromptIds: seenPromptIds,
     bannerOwnedUserMessageIds: seenUserMessageIds,
     recallCandidateId,
@@ -248,4 +297,46 @@ export function filterBannerOwnedBlocks(
     filtered.push(block);
   }
   return changed ? filtered : blocks;
+}
+
+export function agentIngress(controller: SessionController, agentId: string) {
+  const records = controller.getDurableIngress();
+  return records.length === 0 ? records : records.filter((item) => (item.agent_id ?? 'main') === agentId);
+}
+
+function draftAdmission(controller: SessionController, agentId: string, promptId: string) {
+  const steer = controller.getPendingSteers(agentId).find((item) => item.promptId === promptId);
+  if (steer?.phase === 'waiting') return 'accepted';
+  if (steer?.phase === 'held') return 'held';
+  const view = agentId === 'main' ? controller.getState() : controller.getAgentState(agentId);
+  if (view.queuedPromptIds.includes(promptId)) return 'queued';
+  if (view.activePromptId === promptId) return 'started';
+  const ingress = agentIngress(controller, agentId).find((item) => item.prompt_id === promptId);
+  if (ingress?.admission === 'held' || ingress?.admission === 'failed' || ingress?.admission === 'cancelled') return ingress.admission;
+  if (ingress?.admission !== 'admitted') return undefined;
+  if (ingress.delivery_state === 'accepted' || ingress.delivery_state === 'steered') return ingress.delivery_state;
+  return ingress.status === 'queued' ? 'queued' : 'started';
+}
+
+export async function waitForDurableDraftAdmission(controller: SessionController, agentId: string, promptId: string) {
+  const inspect = () => draftAdmission(controller, agentId, promptId);
+  const immediate = inspect();
+  if (immediate !== undefined) return immediate;
+  const { resolve, promise } = Promise.withResolvers<ReturnType<typeof draftAdmission>>();
+  const check = () => {
+    const next = inspect();
+    if (next !== undefined) resolve(next);
+  };
+  // Durable ingress is published on the session shell, pending steers on the agent.
+  const unsubscribe = controller.subscribe(check);
+  const unsubscribeAgent = agentId === 'main' ? undefined : controller.subscribeAgent(agentId, check);
+  const timer = setTimeout(() => { resolve(inspect()); }, DURABLE_STEER_ADMISSION_WAIT_MS);
+  timer.unref();
+  try {
+    return await promise;
+  } finally {
+    clearTimeout(timer);
+    unsubscribe();
+    unsubscribeAgent?.();
+  }
 }
