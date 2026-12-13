@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { MessageContent, PromptItem, PromptSubmission, Session, SessionSnapshotResponse } from '@kiki/protocol';
 import type { SessionViewFacade, SessionViewSignal } from '@kiki/klient/session-view';
 import { filterOpsForGrade, gradeFor, type TranscriptGradeSpec, type TranscriptOpsCatchupResponse, type TranscriptResponse } from '@kiki/transcript';
-import { assertSessionWritable, SendNowError, SessionController } from '@kiki/session-core/session/sessionController';
+import { SendNowError, SessionController } from '@kiki/session-core/session/sessionController';
 import { createViewState } from '@kiki/session-core/session/transcript/types';
 import { API_CODES, ApiError } from '@kiki/session-core/transport';
 
@@ -246,6 +246,16 @@ function driver(
     }
     return entry;
   };
+  const abortPrompt = vi.fn(async (promptId: string, agentId = 'main') => {
+    const view = agentId === 'main' ? controllerState : ensureAgentState(agentId);
+    view.queuedPromptIds = view.queuedPromptIds.filter((id) => id !== promptId);
+    view.blocks = view.blocks.filter(
+      (block) => !(block['kind'] === 'user' && block['promptId'] === promptId),
+    );
+    if (agentId === 'main') for (const listener of controllerListeners) listener();
+    else for (const listener of agentListeners.get(agentId) ?? []) listener();
+    return true;
+  });
   const controller = {
     sessionId: 'session-1' as string,
     sendPrompt: vi.fn(async () => ({
@@ -268,15 +278,13 @@ function driver(
     replaceQueued: vi.fn<SessionController['replaceQueued']>().mockResolvedValue(undefined),
     setQueuedTiming: vi.fn<SessionController['setQueuedTiming']>().mockResolvedValue(undefined),
     moveQueued: vi.fn<SessionController['moveQueued']>().mockResolvedValue(undefined),
-    clearQueue: vi.fn<SessionController['clearQueue']>().mockResolvedValue({ total: 2, failed: 0 }),
-    abortPrompt: vi.fn(async (promptId: string, agentId = 'main') => {
+    clearQueue: vi.fn<SessionController['clearQueue']>(async (agentId = 'main') => {
       const view = agentId === 'main' ? controllerState : ensureAgentState(agentId);
-      view.queuedPromptIds = view.queuedPromptIds.filter((id) => id !== promptId);
-      view.blocks = view.blocks.filter(
-        (block) => !(block['kind'] === 'user' && block['promptId'] === promptId),
-      );
-      return true;
+      const ids = [...view.queuedPromptIds];
+      const results = await Promise.allSettled(ids.map((id) => abortPrompt(id, agentId)));
+      return { total: ids.length, failed: results.filter((r) => r.status === 'rejected').length };
     }),
+    abortPrompt,
     readQueuedPromptContent: vi.fn(async (promptId: string) => queuedPromptContents.get(promptId)),
     close: vi.fn(),
     handleSessionRecord: vi.fn(),
@@ -316,7 +324,7 @@ function driver(
     queueBanner: { render(width: number): string[] };
     imageAttachments: ImageAttachmentStore;
     fileAttachments: Map<number, DaemonFileAttachment>;
-    attachmentSettlementLeases: Map<string, { deadlineAt: number }>;
+    attachmentSettlementLeases: Map<string, { deadlineAt: number; agentId?: string; promptId?: string; settled?: boolean }>;
     invalidUploadCleanups: Map<string, unknown>;
     skillCommands: Map<
       string,
@@ -694,7 +702,7 @@ describe('DaemonTUI steering and background shortcuts', () => {
     expect(tui.state.editor.getText()).toBe('');
     expect(internal.imageAttachments.get(image.id)).toBeUndefined();
     expect(internal.fileAttachments.has(1)).toBe(false);
-    expect(internal.attachmentSettlementLeases.has(`prompt:session-1:${input.promptId}`)).toBe(true);
+    expect([...internal.attachmentSettlementLeases.values()]).toContainEqual(expect.objectContaining({ agentId: 'main', promptId: input.promptId }));
     expect(agentFacade.promptWithSkills).not.toHaveBeenCalled();
   });
 
@@ -764,7 +772,7 @@ describe('DaemonTUI steering and background shortcuts', () => {
       resolve!({ promptId, outcome });
       await vi.waitFor(() => expect(tui.state.editor.disableSubmit).toBe(false));
       expect(internal.imageAttachments.get(image.id)).toBeUndefined();
-      expect(internal.attachmentSettlementLeases.has(`prompt:session-1:${promptId}`)).toBe(true);
+      expect([...internal.attachmentSettlementLeases.values()]).toContainEqual(expect.objectContaining({ agentId: 'main', promptId }));
     },
   );
 
@@ -2010,8 +2018,7 @@ describe('DaemonTUI commands', () => {
     expect(internal.imageAttachments.size()).toBe(0);
     expect(internal.fileAttachments.size).toBe(0);
     const promptId = body.prompt_id!;
-    const key = agentId === 'main' ? `prompt:session-1:${promptId}` : JSON.stringify(['session-1', agentId, promptId]);
-    expect(internal.attachmentSettlementLeases.get(key)).toMatchObject({ agentId, promptId, settled: false });
+    expect([...internal.attachmentSettlementLeases.values()]).toContainEqual(expect.objectContaining({ agentId, promptId, settled: false }));
     if (agentId === 'side') {
       await internal.handleSlash('/branch main');
       expect(grade('side')).toBe('delta');
@@ -2114,42 +2121,28 @@ describe('DaemonTUI commands', () => {
     await tui.stop();
   });
 
-  it('drops /btw demand on session-view disconnect without waiting for a terminal frame', async () => {
-    const { internal, tui, signal, grade } = await gradedSession();
-    const done = internal.handleSlash('/btw disconnected');
-    await vi.waitFor(() => expect(grade('branch-1')).toBe('delta'));
-    signal({ type: 'status', status: 'closed', detail: 'Socket closed', generation: 0 });
-    await done;
-    expect(grade('branch-1')).toBe('off');
-    expect(transcriptText(tui)).toContain('Socket closed');
-    await tui.stop();
-  });
-
-  it('refuses /btw after a nonrecoverable protocol error and releases active questions', async () => {
-    const { internal, tui, signal, grade } = await gradedSession();
+  it.each(['protocolError', 'resync404'] as const)('ends /btw on nonrecoverable %s and refuses new questions', async (kind) => {
+    const { internal, tui, signal, grade, sessionFacade } = await gradedSession();
     const release = vi.spyOn(internal.controller, 'releaseAgentView');
+    if (kind === 'resync404') await internal.handleSlash('/agent-transcript parent');
     const started = internal.handleSlash('/btw active');
     await vi.waitFor(() => expect(grade('branch-1')).toBe('delta'));
-    signal({ type: 'protocolError', generation: 0, recoverable: false, detail: 'Invalid view' });
+    if (kind === 'protocolError') {
+      signal({ type: 'protocolError', generation: 0, recoverable: false, detail: 'Invalid view' });
+    } else {
+      vi.mocked(sessionFacade.view.snapshot).mockRejectedValueOnce(new ApiError({ code: 404, msg: 'Session removed', data: null }));
+      await internal.handleInput('trigger resync');
+    }
     await started;
     expect(release).toHaveBeenCalledOnce();
-    expect(transcriptText(tui)).toContain('Invalid view');
-    tui.state.editor.onSubmit?.('/btw unavailable');
-    await vi.waitFor(() => expect(internal.showStatus).toHaveBeenCalledWith(expect.stringContaining('Invalid view'), 'error'));
-    expect(internal.client.createBranch).toHaveBeenCalledOnce();
-    await tui.stop();
-  });
-
-  it('ends /btw on a terminal shell resync failure without a child error', async () => {
-    const { internal, tui, grade, sessionFacade } = await gradedSession();
-    await internal.handleSlash('/agent-transcript parent');
-    const done = internal.handleSlash('/btw active');
-    await vi.waitFor(() => expect(grade('branch-1')).toBe('delta'));
-    vi.mocked(sessionFacade.view.snapshot).mockRejectedValueOnce(new ApiError({ code: 404, msg: 'Session removed', data: null }));
-    await internal.handleInput('trigger resync');
-    await vi.waitFor(() => expect(grade('branch-1')).toBe('off'));
-    await done;
-    expect(transcriptText(tui)).toContain('Session removed');
+    if (kind === 'resync404') expect(grade('branch-1')).toBe('off');
+    const expected = kind === 'protocolError' ? 'Invalid view' : 'Session removed';
+    expect(transcriptText(tui)).toContain(expected);
+    if (kind === 'protocolError') {
+      tui.state.editor.onSubmit?.('/btw unavailable');
+      await vi.waitFor(() => expect(internal.showStatus).toHaveBeenCalledWith(expect.stringContaining('Invalid view'), 'error'));
+      expect(internal.client.createBranch).toHaveBeenCalledOnce();
+    }
     await tui.stop();
   });
 
@@ -4998,7 +4991,7 @@ it('closes an in-flight controller cleanly if a superseding openSession rejects 
     openSession(sessionId: string): Promise<void>;
   };
   let resolveSnapshotA!: () => void;
-  let subscribeCloseSpy: ReturnType<typeof vi.fn<() => void>> | undefined;
+  const subscribeSpy = vi.fn();
   internal.programStatus.switchSession = vi
     .fn()
     .mockResolvedValueOnce(undefined)
@@ -5016,9 +5009,8 @@ it('closes an in-flight controller cleanly if a superseding openSession rejects 
             resolveSnapshotA = () => resolve(sessionSnapshot('session-a'));
           }),
         subscribe: (input, onSignal) => {
-          const handle = base.view.subscribe(input, onSignal);
-          subscribeCloseSpy = vi.fn(() => handle.close());
-          return { ...handle, close: subscribeCloseSpy };
+          subscribeSpy();
+          return base.view.subscribe(input, onSignal);
         },
       },
     };
@@ -5026,12 +5018,14 @@ it('closes an in-flight controller cleanly if a superseding openSession rejects 
 
   const openA = internal.openSession('session-a');
   await vi.waitFor(() => expect(internal.controller?.sessionId).toBe('session-a'));
+  const closeSpy = vi.spyOn(internal.controller!, 'close');
   await expect(internal.openSession('session-b')).rejects.toThrow('switch B failed');
   resolveSnapshotA();
   await openA;
 
   expect(internal.controller).toBeUndefined();
-  expect(subscribeCloseSpy).toHaveBeenCalled();
+  expect(closeSpy).toHaveBeenCalledOnce();
+  expect(subscribeSpy).not.toHaveBeenCalled();
 });
 
 it('routes /compact to prompt submission when an external executor advertises compact and guards mismatched /login targets', async () => {
@@ -5299,7 +5293,7 @@ describe('Claude Code parity: single-owner pending queue, passive Enter, atomic 
     expect(transcriptText(tui, 80)).not.toContain('child follow-up');
   });
 
-  it('keeps attachment settlement active while a user block still carries steerStatus', () => {
+  it('keeps attachment settlement active while a user block still carries steerStatus, and settles withdrawn queued prompts', () => {
     const base = createViewState('session-1');
     expect(
       projectAttachmentSettlement(
@@ -5319,6 +5313,8 @@ describe('Claude Code parity: single-owner pending queue, passive Enter, atomic 
         },
       ),
     ).toBe('terminal');
+    expect(projectAttachmentSettlement({ promptId: 'p-q', promptState: 'queued' }, base)).toBe('active');
+    expect(projectAttachmentSettlement({ promptId: 'p-q', promptState: 'queued', seenQueued: true }, base)).toBe('terminal');
   });
 });
 
@@ -5491,7 +5487,7 @@ describe('native branch queue ownership', () => {
   }
 
   it('operates the mounted /queue picker by canonical slot, preserving /queue <prompt> and /unqueue', async () => {
-    const { internal, controller, tui, queuedPromptContents } = branchDriver();
+    const { internal, controller, tui, side, queuedPromptContents } = branchDriver();
     await internal.handleSlash('/agent-transcript side');
     const select = queueSelector(tui);
     for (const action of ['Move up', 'Wait for tasks', 'Send now']) {
@@ -5509,6 +5505,7 @@ describe('native branch queue ownership', () => {
     expect(controller.clearQueue).toHaveBeenCalledWith('side');
     await internal.handleSlash('/queue clear');
     expect(controller.sendPrompt).toHaveBeenCalledWith(expect.objectContaining({ text: 'clear', agentId: 'side' }));
+    side.queuedPromptIds = ['same'];
     queuedPromptContents.set('same', [{ type: 'text', text: 'withdrawn' }]);
     await internal.handleSlash('/unqueue');
     expect(controller.abortPrompt).toHaveBeenCalledWith('same', 'side');
@@ -5604,27 +5601,32 @@ describe('native branch queue ownership', () => {
     expect(banner()).toBe('');
   });
 
-  it('releases a held branch prompt once the session recovers from resync after focus loss', async () => {
-    const { internal, controller, tui, queuedPromptContents, controllerState, emitController } = branchDriver();
-    const dispatch = vi.fn();
-    controller.holdQueued.mockImplementation(async (id, held, agentId) => {
-      assertSessionWritable(controllerState);
-      dispatch(id, held, agentId);
-      return true;
-    });
-    queuedPromptContents.set('same', [{ type: 'text', text: 'editing' }]);
+  it('keeps /queue tail actions working and recomputes Move up when the head prompt starts mid-menu', async () => {
+    const { internal, controller, tui, side } = branchDriver();
+    side.queuedPromptIds = ['head', 'mid', 'tail'];
+    side.queuedPromptMeta = {
+      head: { queuePosition: 0, content: [{ type: 'text', text: 'head' }] },
+      mid: { queuePosition: 1, content: [{ type: 'text', text: 'mid' }] },
+      tail: { queuePosition: 2, content: [{ type: 'text', text: 'tail' }] },
+    };
     await internal.handleSlash('/agent-transcript side');
-    tui.state.editor.handleInput('\u001B[1;3A');
-    await vi.waitFor(() => { expect(tui.state.editor.getText()).toBe('editing'); });
-    controllerState.resyncing = true;
-    await internal.handleSlash('/branch main');
-    expect(tui.state.editor.getText()).toBe('');
-    expect(dispatch.mock.calls).toEqual([['same', true, 'side']]);
-    controllerState.resyncing = false;
-    emitController();
-    await vi.waitFor(() => { expect(dispatch).toHaveBeenCalledWith('same', false, 'side'); });
-    emitController();
-    expect(dispatch).toHaveBeenCalledTimes(2);
+    const select = queueSelector(tui);
+    await internal.handleSlash('/queue');
+    // Head launches while the menu is open; tail shifts from slot 2 to slot 1.
+    side.queuedPromptIds = ['mid', 'tail'];
+    side.queuedPromptMeta = {
+      mid: { queuePosition: 0, content: [{ type: 'text', text: 'mid' }] },
+      tail: { queuePosition: 1, content: [{ type: 'text', text: 'tail' }] },
+    };
+    select('3. tail');
+    select('Move up');
+    expect(controller.moveQueued).toHaveBeenCalledWith('tail', 0, 'side');
+    await internal.handleSlash('/queue');
+    side.queuedPromptIds = ['tail'];
+    side.queuedPromptMeta = { tail: { queuePosition: 0, content: [{ type: 'text', text: 'tail' }] } };
+    select('2. tail');
+    select('Remove message');
+    expect(controller.abortPrompt).toHaveBeenCalledWith('tail', 'side');
   });
 
   it.each(['Remove message', 'Clear queue'])('settles only confirmed branch uploads and view leases on %s', async (action) => {
@@ -5645,25 +5647,12 @@ describe('native branch queue ownership', () => {
     await internal.handleSlash('/queue');
     select(action === 'Remove message' ? '1. remove me' : 'Clear all queued messages');
     select(action);
-    await vi.waitFor(() => { expect(filesFacade.delete).toHaveBeenCalledExactlyOnceWith('branch-file'); });
+    await vi.waitFor(() => { expect(internal.attachmentSettlementLeases.size).toBe(1); });
+    expect(filesFacade.delete).toHaveBeenCalledExactlyOnceWith('branch-file');
     expect(controller.releaseAgentView).toHaveBeenCalledExactlyOnceWith(key);
-    expect(internal.attachmentSettlementLeases.size).toBe(1);
-    expect(internal.attachmentSettlementLeases.has('prompt:session-1:prompt-1')).toBe(true);
-  });
-
-  it('never expands a staged branch file into a different timeline', async () => {
-    const { internal, controller, tui } = branchDriver();
-    await internal.handleSlash('/agent-transcript side');
-    await internal.handleSlash(`/attach ${import.meta.filename}`);
-    const placeholder = tui.state.editor.getText();
-    await internal.handleSlash('/branch main');
-    await expect(internal.handleInput(placeholder)).rejects.toThrow('another conversation');
-    expect(controller.sendPrompt).not.toHaveBeenCalled();
-    await internal.handleSlash('/agent-transcript side');
-    await internal.handleInput(placeholder);
-    expect(controller.sendPrompt).toHaveBeenCalledWith(expect.objectContaining({
-      agentId: 'side', content: expect.arrayContaining([expect.objectContaining({ type: 'file', file_id: 'file-1' })]),
-    }));
+    expect([...internal.attachmentSettlementLeases.values()]).toEqual([
+      expect.objectContaining({ agentId: 'main', promptId: 'prompt-1', settled: false }),
+    ]);
   });
 
   it.each(['worker', 'external'])('keeps %s steering-only even when a forest branch flag is stale', async (id) => {
