@@ -3,9 +3,11 @@ import { describe, expect, it } from 'vitest';
 import {
   foldAppendMessage,
   foldLoopEvent,
+  foldLoopEventSilent,
   type LoopRecordedEvent,
 } from '#/agent/contextMemory/loopEventFold';
 import type { ContextMessage } from '#/agent/contextMemory/types';
+import { project, projectStrict } from '#/agent/contextProjector/projection';
 
 describe('loop-event fold parity', () => {
   function appendAll(
@@ -40,6 +42,18 @@ describe('loop-event fold parity', () => {
       note: m.note,
     }));
   }
+
+  it.each([foldLoopEvent, foldLoopEventSilent])('projects hosted search from a committed step through %s', fold => {
+    const responsesHostedSearch = [{ origin: 'scope', call: { type: 'custom_tool_call', name: 'x_search', input: '{}', call_id: 'c1' } }];
+    let state: readonly ContextMessage[] = [{ role: 'user', content: [{ type: 'text', text: 'question' }], toolCalls: [] }];
+    state = fold(state, { type: 'step.begin', uuid: 's1' });
+    state = fold(state, { type: 'content.part', stepUuid: 's1', part: { type: 'text', text: 'answer' } });
+    expect(state[1]?.responsesHostedSearch).toBeUndefined();
+    state = fold(state, { type: 'step.end', uuid: 's1', finishReason: 'end_turn', responsesHostedSearch });
+    for (const projectMessages of [project, projectStrict]) {
+      expect(projectMessages(structuredClone(state))[1]).toMatchObject({ role: 'assistant', responsesHostedSearch, toolCalls: [] });
+    }
+  });
 
   it('revises split provider user text without adding another user message', () => {
     const first: ContextMessage = { role: 'user', id: 'external-user', providerMessageId: 'vendor-user', content: [{ type: 'text', text: 'hello ' }], toolCalls: [], origin: { kind: 'unknown' } };

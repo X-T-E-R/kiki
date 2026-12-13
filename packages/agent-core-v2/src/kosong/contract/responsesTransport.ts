@@ -9,6 +9,7 @@ export interface ResponsesTransportSelection {
 
 export interface ResponsesOutputProjection {
   readonly input: readonly unknown[];
+  readonly replayOutput?: readonly unknown[];
   readonly incremental: boolean;
 }
 

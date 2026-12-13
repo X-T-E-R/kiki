@@ -797,7 +797,10 @@ function isRetryableProviderFailure(error: unknown, mode: 'generation' | 'interr
   while (typeof current === 'object' && current !== null && !visited.has(current)) {
     visited.add(current);
     const details = providerErrorMetadata(current);
-    if (mode === 'buffered' ? details['retry_policy_veto'] === true || details['compaction_stream_filtered'] === true : details['retry'] === false || details['upstream_retryable'] === false) return false;
+    if (mode === 'buffered') {
+      if (details['server_tool_executed'] === true) return false;
+      if (details['retry_policy_veto'] === true || details['compaction_stream_filtered'] === true) return false;
+    } else if (details['retry'] === false || details['upstream_retryable'] === false) return false;
     if (details['upstream_retryable'] === true) explicitUpstreamRetry = true;
     if (mode === 'generation' && details['request_output'] === 'observed') return false;
     const code = details['upstreamErrorCode'];

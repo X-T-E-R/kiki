@@ -33,6 +33,7 @@ export type LoopRecordedEvent =
       readonly messageId?: string;
       readonly providerFinishReason?: FinishReason;
       readonly rawFinishReason?: string;
+      readonly responsesHostedSearch?: ContextMessage['responsesHostedSearch'];
     }
   | {
       readonly type: 'content.part';
@@ -74,7 +75,7 @@ export interface LoopEventFoldSink {
   appendOpenContent(part: ContentPart): void;
   appendOpenToolCall(call: ToolCall, source?: ContextMessageSource): void;
   dropOpenAssistant(): void;
-  sealOpenAssistant(): void;
+  sealOpenAssistant(search?: ContextMessage['responsesHostedSearch']): void;
   pushToolMessage(message: ContextMessage, time: number | undefined, source?: ContextMessageSource): void;
   pushMessage(message: ContextMessage, time: number | undefined): void;
 }
@@ -124,13 +125,13 @@ function createLoopEventFoldWithState(
     pending.clear();
     flushDeferred();
   };
-  const settleOpen = (time: number | undefined): void => {
+  const settleOpen = (time: number | undefined, search?: ContextMessage['responsesHostedSearch']): void => {
     if (openStepUuid === undefined) return;
     closePending(time);
-    if (!openHasToolCalls && openVacuous) {
+    if (!openHasToolCalls && openVacuous && !search?.length) {
       sink.dropOpenAssistant();
     } else {
-      sink.sealOpenAssistant();
+      sink.sealOpenAssistant(search);
     }
     openStepUuid = undefined;
   };
@@ -172,7 +173,7 @@ function createLoopEventFoldWithState(
             }
             return;
           }
-          settleOpen(time);
+          settleOpen(time, acceptsOpenStep(event.uuid) ? event.responsesHostedSearch : undefined);
           flushDeferred();
           return;
         }
@@ -354,10 +355,11 @@ function createMutableSilentFoldSink(initial: readonly ContextMessage[]): Immuta
       current.splice(openIndex, 1);
       openIndex = -1;
     },
-    sealOpenAssistant: () => {
+    sealOpenAssistant: (search) => {
       if (openIndex === -1) return;
       const open = current[openIndex]! as { partial?: true };
       delete open.partial;
+      if (search !== undefined) current[openIndex]!.responsesHostedSearch = search;
       openIndex = -1;
     },
     pushToolMessage: (message, _time, source) => {
@@ -427,8 +429,8 @@ function createImmutableFoldSink(initial: readonly ContextMessage[]): ImmutableF
       current = [...current.slice(0, openIndex), ...current.slice(openIndex + 1)];
       openIndex = -1;
     },
-    sealOpenAssistant: () => {
-      updateOpen((message) => ({ ...message, partial: undefined }));
+    sealOpenAssistant: (search) => {
+      updateOpen((message) => ({ ...message, partial: undefined, responsesHostedSearch: search }));
       openIndex = -1;
     },
     pushToolMessage: (message, _time, source) => {

@@ -2161,6 +2161,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
       messageId: event.messageId,
       providerFinishReason: event.providerFinishReason,
       rawFinishReason: event.rawFinishReason,
+      responsesHostedSearch: event.responsesHostedSearch,
     });
   }
 
@@ -2221,6 +2222,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
       messageId: response.providerMessageId,
       providerFinishReason: response.providerFinishReason,
       rawFinishReason: response.rawFinishReason,
+      responsesHostedSearch: response.message.responsesHostedSearch,
     });
     this.emitStepCompleted(
       turnId,

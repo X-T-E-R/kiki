@@ -62,6 +62,7 @@ import addFormats from 'ajv-formats';
 import { IAgentToolSelectService } from '#/agent/toolSelect/toolSelect';
 import { AgentToolSelectService } from '#/agent/toolSelect/toolSelectService';
 import { IAgentToolPolicyService } from '#/agent/toolPolicy/toolPolicy';
+import { isToolActive, type ToolActivationPolicy } from '#/agent/toolPolicy/evaluate';
 import { IAgentToolExecutorService } from '#/agent/toolExecutor/toolExecutor';
 import { IFlagService } from '#/app/flag/flag';
 import { IAgentMediaResolverService } from '#/agent/media/mediaResolver';
@@ -89,7 +90,10 @@ import {
   APIStatusError,
   ChatProviderError,
   ambiguousRequestDelivery,
+  hasExplicitRetryVeto,
   isRetryableGenerateError,
+  isRetryableRequestInterruption,
+  isRetryableUncommittedStreamOverloadError,
   markProviderEventError,
   normalizeAPIStatusError,
   noteExecutedRequestDelivery,
@@ -310,6 +314,7 @@ function createService(
     readonly promptRefresh?: () => Promise<void>;
     readonly systemPrompt?: () => string;
     readonly tools?: readonly ToolInfo[];
+    readonly toolPolicy?: ToolActivationPolicy;
     readonly sectionChanges?: Emitter<ConfigChangedEvent>;
     readonly catalogReads?: { value: number };
     readonly transportModel?: { value: Model };
@@ -572,12 +577,12 @@ function createService(
     ix.get(IAgentStateService).set(contextMemoryKey, (options.contextMessages ?? history) as ContextMessage[]);
     ix.set(IAgentTokenCountingService, new SyncDescriptor(AgentTokenCountingService));
   }
+  ix.stub(IAgentToolPolicyService, {
+    isToolActive: (name, source) => isToolActive(options.toolPolicy ?? {}, name, source),
+    isToolActiveForDisclosure: (name, source) => isToolActive(options.toolPolicy ?? {}, name, source),
+  });
   if (options.realToolSelect) {
     ix.stub(IFlagService, { enabled: () => true });
-    ix.stub(IAgentToolPolicyService, {
-      isToolActive: () => true,
-      isToolActiveForDisclosure: () => true,
-    });
     ix.stub(IAgentToolExecutorService, {
       registerUnavailableToolDescriber: () => toDisposable(() => {}),
       registerMissingToolDescriber: () => toDisposable(() => {}),
@@ -4976,6 +4981,78 @@ describe('AgentLLMRequesterService production delivery provenance', () => {
       server.closeAllConnections();
       await new Promise<void>((resolve) => { server.close(() => resolve()); });
     }
+  });
+});
+
+describe('Agent Responses hosted search', () => {
+  const web = { type: 'web_search' as const };
+  const x = { type: 'x_search' as const };
+  const answer = { type: 'response.completed', response: { id: 'resp', status: 'completed', output: [
+    { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok', annotations: [] }] },
+  ] } };
+
+  async function runSearch(events: unknown[], toolPolicy?: ToolActivationPolicy) {
+    const bodies: Record<string, unknown>[] = [];
+    const server = createServer((request, response) => {
+      let body = '';
+      request.setEncoding('utf8').on('data', chunk => { body += chunk; });
+      request.on('end', () => {
+        bodies.push(JSON.parse(body));
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        response.end((bodies.length === 1 ? events : [answer]).map(event => `data: ${JSON.stringify(event)}\n\n`).join(''));
+      });
+    });
+    await new Promise<void>(resolve => { server.listen(0, '127.0.0.1', resolve); });
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+    const model = createRequester({ value: 0 }, null, [], undefined, {
+      protocol: 'openai_responses', baseUrl, requestParams: { tools: [web, x], seed: 42 },
+      authProvider: { getAuth: async () => ({ apiKey: 'YOUR_API_KEY' }) },
+    }).model;
+    const registry = disposables.add(new ProtocolAdapterRegistry());
+    vi.spyOn(registry, 'createChatProvider').mockReturnValue(new OpenAIResponsesChatProvider({ model: model.name, baseUrl, apiKey: 'YOUR_API_KEY' }));
+    try {
+      const { service } = createService(new ModelRequesterImpl(model, registry), undefined, {
+        toolPolicy, retryConfig: { maxAttempts: 2, retryPartialResponses: true, policies: [{ match: '.*', retry: true, backoff: 1 }] },
+      });
+      const onAttemptRetry = vi.fn();
+      const result = await service.request({ source: { type: 'turn', turnId: 1, step: 1 }, onAttemptRetry }, undefined, AbortSignal.timeout(4_000))
+        .then(value => ({ value, error: undefined }), (error: unknown) => ({ value: undefined, error }));
+      if (bodies.length === 0) throw new Error('The agent did not send a Responses request', { cause: result.error });
+      return { ...result, bodies, onAttemptRetry };
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => { server.close(() => resolve()); });
+    }
+  }
+
+  it.each([
+    { name: 'unrestricted', policy: undefined, expected: [web, x] },
+    { name: 'empty allowlist', policy: { tools: [] }, expected: undefined },
+    { name: 'explicit deny', policy: { disallowedTools: ['web_search'] }, expected: [x] },
+    { name: 'nested allowlist', policy: { tools: ['*'], toolAllowPolicies: [['web_search']] }, expected: [web] },
+  ])('applies $name to hosted-only search at agent dispatch', async ({ policy, expected }) => {
+    const { value, bodies } = await runSearch([answer], policy);
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]?.['tools']).toEqual(expected);
+    expect(bodies[0]?.['seed']).toBe(42);
+    expect(value?.message.content).toEqual([{ type: 'text', text: 'ok' }]);
+  });
+
+  describe.each([
+    { type: 'web_search_call', id: 'ws1', action: { type: 'search', query: 'q' }, status: 'completed' },
+    { type: 'custom_tool_call', id: 'xs1', call_id: 'call1', name: 'x_keyword_search', input: '{}', status: 'completed' },
+  ])('$type execution', item => {
+    it.each(['EOF', 'server_error'])('vetoes replay after %s even if partial responses can retry', async mode => {
+      const events: unknown[] = [{ type: 'response.output_item.done', output_index: 0, item }];
+      if (mode === 'server_error') events.push({ type: 'error', code: 'server_error', message: 'transient server error' });
+      const { error, bodies, onAttemptRetry } = await runSearch(events);
+      expect(bodies).toHaveLength(1);
+      expect(onAttemptRetry).not.toHaveBeenCalled();
+      expect(requestDeliveryProvenance(error)).toBe('executed');
+      expect(hasExplicitRetryVeto(error)).toBe(true);
+      expect(isRetryableRequestInterruption(error)).toBe(false);
+      expect(isRetryableUncommittedStreamOverloadError(error)).toBe(false);
+    });
   });
 });
 

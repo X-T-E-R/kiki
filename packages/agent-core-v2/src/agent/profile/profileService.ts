@@ -7,7 +7,7 @@ import { assertEndpointSourceTrusted } from '#/session/adhocEndpoint/endpointCon
 import { IWorkspaceService } from '#/app/workspace/workspace';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import { IRequestAdmission } from '#/kosong/model/requestAdmission';
-import { captureProfileModelMenu, normalizeAgentProfile } from '@kiki/agent-profiles/agentProfile';
+import { captureProfileModelMenu, normalizeAgentProfile, type RequestParams } from '@kiki/agent-profiles/agentProfile';
 import { isNativeTarget } from '@kiki/agent-profiles/nativeTarget';
 import { resolveNativeTargetBinding } from '#/session/subagent/nativeTargetBinding';
 import { loadSteeringSources } from '#/agent/cognition/steeringBinding';
@@ -55,7 +55,6 @@ import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { defineState } from '#/state/state';
 import { UNKNOWN_CAPABILITY, type ModelCapability } from '#/kosong/contract/capability';
 import {
-  type RequestParams,
   type SamplingOptions,
   type ServiceTier,
   type ThinkingEffort,

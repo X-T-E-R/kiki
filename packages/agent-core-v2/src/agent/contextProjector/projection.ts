@@ -194,7 +194,7 @@ function pairBlocks(
     }
 
     const content = projectedContent(message, onAnomaly);
-    if (message.toolCalls.length === 0 && !hasDeclaredTools(message)) {
+    if (message.toolCalls.length === 0 && !hasDeclaredTools(message) && !message.responsesHostedSearch?.length) {
       if (content.length === 0) {
         blocks.push({ kind: 'boundary' });
         continue;
@@ -362,6 +362,8 @@ function mergeConsecutiveAssistantMessages(
         ...previous,
         content: [...previous.content, ...message.content],
         toolCalls: [...previous.toolCalls, ...message.toolCalls],
+        responsesHostedSearch: message.responsesHostedSearch === undefined ? previous.responsesHostedSearch
+          : [...(previous.responsesHostedSearch ?? []), ...message.responsesHostedSearch],
       };
       onAnomaly?.({ kind: 'consecutive_assistants_merged' });
       continue;
@@ -549,6 +551,7 @@ function toWireMessage(message: ContextMessage, content: ContentPart[]): Message
     toolCallId: message.toolCallId,
     partial: message.partial,
     tools: message.tools,
+    responsesHostedSearch: message.responsesHostedSearch,
   };
 }
 

@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { text } from 'node:stream/consumers';
 
 import { describe, expect, it, vi } from 'vitest';
 import { AnthropicChatProvider } from '#/kosong/provider/bases/anthropic/anthropic';
@@ -335,7 +336,10 @@ describe('ModelRequesterImpl request execution', () => {
         } };
       } } }) as unknown as OpenAI,
     });
-    const requester = new ModelRequesterImpl({ ...modelWith(staticAuth()), serviceTier: 'priority' }, registryReturning(provider));
+    const requester = new ModelRequesterImpl({
+      ...modelWith(staticAuth()), protocol: 'openai_responses', serviceTier: 'priority',
+      requestParams: { tools: [{ type: 'web_search' }, { type: 'x_search' }] },
+    }, registryReturning(provider));
     await collect(requester.request(INPUT, undefined, {
       serviceTier: 'flex', sampling: { temperature: 0.4, topP: 0.8 },
       maxCompletionTokens: 500, maxContextTokens: 1200, usedContextTokens: 1000,
@@ -343,8 +347,17 @@ describe('ModelRequesterImpl request execution', () => {
     }));
     expect(payload).toMatchObject({
       model: 'example-model', service_tier: 'flex', temperature: 0.4, top_p: 0.8,
-      max_output_tokens: 200, seed: 42,
+      max_output_tokens: 200, seed: 42, tools: [{ type: 'web_search' }, { type: 'x_search' }],
     });
+  });
+
+  it('keeps hosted search declarations off other protocols when a model changes protocol', async () => {
+    const provider = new FakeChatProvider();
+    const requester = new ModelRequesterImpl({
+      ...modelWith(staticAuth()), protocol: 'openai', requestParams: { seed: 42, tools: [{ type: 'web_search' }] },
+    }, registryReturning(provider));
+    await collect(requester.request(INPUT));
+    expect(provider.calls[0]?.options?.requestParams).toEqual({ seed: 42 });
   });
 
   it('shapes ChatGPT Codex Responses requests without carrying public API output limits', async () => {
@@ -548,12 +561,12 @@ describe('ModelRequesterImpl request execution', () => {
 
   it.each([false, undefined])('respects an HTTP 401 retryable=%s through the real Messages SDK before forcing auth refresh', async (retryable) => {
     const requests: Array<{ body: string; apiKey: string | undefined }> = [];
-    const server = createServer(async (request, response) => {
-      const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(Buffer.from(chunk));
-      requests.push({ body: Buffer.concat(chunks).toString('utf8'), apiKey: request.headers['x-api-key'] as string | undefined });
-      response.writeHead(401, { 'Content-Type': 'application/json', Connection: 'close' });
-      response.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'Example auth rejection', retryable } }));
+    const server = createServer((request, response) => {
+      text(request).then(body => {
+        requests.push({ body, apiKey: request.headers['x-api-key'] as string | undefined });
+        response.writeHead(401, { 'Content-Type': 'application/json', Connection: 'close' });
+        response.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'Example auth rejection', retryable } }));
+      }).catch(error => response.destroy(error));
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     try {
@@ -1023,7 +1036,7 @@ describe('stream tap cancellation failure', () => {
 });
 
 describe('dynamic protocol adapter generations', () => {
-  it('isolates dynamic provider and custom base registrations between registry instances', () => {
+  it('isolates dynamic provider and custom base registrations between registry instances', async () => {
     const appOne = new ProtocolAdapterRegistry();
     const appTwo = new ProtocolAdapterRegistry();
     const pluginId = 'example.plugin';
@@ -1055,8 +1068,7 @@ describe('dynamic protocol adapter generations', () => {
       expect(appOne.createChatProvider(config)).toBe(providerOne);
       expect(appTwo.createChatProvider(config)).toBe(providerTwo);
     } finally {
-      appOne.dispose();
-      appTwo.dispose();
+      await Promise.all([appOne.dispose(), appTwo.dispose()]);
     }
   });
 
@@ -1106,8 +1118,8 @@ describe('dynamic protocol adapter generations', () => {
       const secondProvider = new FakeChatProvider();
       secondProvider.handler = async () => streamOf([{ type: 'text', text: 'generation two' }]);
       const secondHandles = register(2, secondProvider);
-      firstHandles.providerHandle.dispose();
-      firstHandles.baseHandle.dispose();
+      await firstHandles.providerHandle.dispose();
+      await firstHandles.baseHandle.dispose();
       expect(registry.generationOfProvider(providerId, 'openai')).toBe(2);
       expect(registry.createChatProvider(config)).toBe(secondProvider);
 
@@ -1123,8 +1135,8 @@ describe('dynamic protocol adapter generations', () => {
       });
       expect(secondProvider.calls).toHaveLength(1);
 
-      secondHandles.providerHandle.dispose();
-      secondHandles.baseHandle.dispose();
+      await secondHandles.providerHandle.dispose();
+      await secondHandles.baseHandle.dispose();
       expect(registry.generationOfProvider(providerId, 'openai')).toBe(0);
       const withdrawnFailure = await collect(reboundRequester.request(INPUT)).catch((error: unknown) => error);
       expect(withdrawnFailure).toMatchObject({ message: expect.stringMatching(/rebind required/i) });
@@ -1132,7 +1144,7 @@ describe('dynamic protocol adapter generations', () => {
       expect(secondProvider.calls).toHaveLength(1);
       expect(baseGenerations).toEqual([1, 1, 2, 2]);
     } finally {
-      registry.dispose();
+      await registry.dispose();
     }
   });
 });

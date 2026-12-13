@@ -1,5 +1,5 @@
 import { PromptOverridesSchema } from '@kiki/agent-profiles/promptOverrides';
-import { modelBehaviorConfigSchema, modelSteeringCadenceSchema, modelSteeringSourcesSchema, recipeOptionValuesSchema } from '@kiki/protocol';
+import { modelBehaviorConfigSchema, modelRequestParamsSchema, modelSteeringCadenceSchema, modelSteeringSourcesSchema, recipeOptionValuesSchema } from '@kiki/protocol';
 import { OAuthRefSchema } from '#/kosong/provider/oauthRef';
 import { z } from 'zod';
 
@@ -369,7 +369,7 @@ const ModelBaseSchema = z.object({
   contextStrategy: z.enum(['summarize', 'auto', 'fresh']).optional(),
   maxCompletionTokens: z.number().int().min(1).optional(),
   serviceTier: z.enum(['auto', 'default', 'flex', 'priority']).optional(),
-  requestParams: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
+  requestParams: modelRequestParamsSchema.optional(),
   parameters: GenerationParametersSchema.optional(),
   images: ImagePolicyConfigSchema.optional(),
 });

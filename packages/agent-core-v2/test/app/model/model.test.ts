@@ -1,3 +1,4 @@
+import { parse } from 'smol-toml';
 import { describe, expect, it } from 'vitest';
 
 import { ConfigRegistry } from '#/app/config/configService';
@@ -212,6 +213,26 @@ describe('models config section', () => {
 });
 
 describe('models TOML transforms', () => {
+  it('round trips hosted search tools only at the model request_params.tools boundary', () => {
+    const raw = parse(`
+      [models."grok-4.7"]
+      provider = "example"
+      model = "grok-4.7"
+      [models."grok-4.7".request_params]
+      temperature = 0.2
+      tools = [{ type = "web_search", filters = { allowed_domains = ["example.test"] } }, { type = "x_search", from_date = "2026-01-01" }]
+    `)['models'];
+    const models = ModelsSectionSchema.parse(modelsFromToml(raw));
+    expect(modelsToToml(models, {})).toEqual(raw);
+    expect(effectiveModelConfig(models['grok-4.7']!).requestParams).toEqual({
+      temperature: 0.2,
+      tools: [{ type: 'web_search', filters: { allowed_domains: ['example.test'] } }, { type: 'x_search', from_date: '2026-01-01' }],
+    });
+    for (const requestParams of [{ other: [{ type: 'web_search' }] }, { tools: [{ type: 'function', name: 'Injected' }] }, { tools: ['x_search'] }]) {
+      expect(ModelsSectionSchema.safeParse({ example: { requestParams } }).success).toBe(false);
+    }
+  });
+
   it('round trips an explicit pricing model independently of the upstream model id', () => {
     const toml = { local: { provider: 'proxy', model: 'remote', pricing_model: 'canonical' } };
     const parsed = modelsFromToml(toml);

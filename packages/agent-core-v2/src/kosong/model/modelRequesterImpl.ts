@@ -229,6 +229,9 @@ export class ModelRequesterImpl implements ModelRequester {
     if (isApiDefault(configured?.temperature)) delete modelRequestParams['temperature'];
     if (isApiDefault(configured?.topP)) delete modelRequestParams['top_p'];
     const rawRequestParams = { ...modelRequestParams, ...params?.requestParams };
+    if (this.model.protocol !== 'openai_responses' && Array.isArray(rawRequestParams['tools'])) {
+      delete rawRequestParams['tools'];
+    }
     const serviceTier = params?.serviceTier ?? configured?.serviceTier ?? this.model.serviceTier;
     if (isApiDefault(serviceTier)) delete rawRequestParams['service_tier'];
     let requestStartedAt = Date.now();

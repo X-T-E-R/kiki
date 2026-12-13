@@ -1778,10 +1778,10 @@ export class ResponsesWebSocketTransport {
           if (terminal !== undefined) {
             const peerClosed = !socketReady(connection.socket);
             const nativeInput: unknown[] | undefined = Array.isArray(fullParams['input']) ? fullParams['input'] : undefined;
-            const prefix = completion === undefined || nativeInput === undefined
-              ? undefined : [...nativeInput, ...completion.output];
             const projectedOutput = completion === undefined ? undefined
               : outputProjection === undefined ? { input: completion.output, incremental: true } : outputProjection(completion.output);
+            const prefix = completion === undefined || nativeInput === undefined
+              ? undefined : [...nativeInput, ...(projectedOutput?.replayOutput ?? completion.output)];
             const canonicalPrefix = outputProjection === undefined && canonical.input !== undefined && completion !== undefined
               ? [...canonical.input, ...completion.output] : undefined;
             const stateBytes = prefix === undefined ? undefined : jsonBytes(prefix);

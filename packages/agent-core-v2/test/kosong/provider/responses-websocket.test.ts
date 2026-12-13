@@ -1353,6 +1353,79 @@ describe('production Responses safe HTTP recovery', () => {
 });
 
 describe('production Responses lineage commitment', () => {
+  it('replays hosted search once on a new v2 connection with fresh Grok turn headers', async () => {
+    const web = { type: 'web_search_call', id: 'ws_1', status: 'completed', action: { type: 'search', query: 'query' } };
+    const x = { type: 'custom_tool_call', id: 'xs_1', call_id: 'xs_call_1', name: 'x_search', input: '{}' };
+    const gateway = await createGateway((_body, socket) => {
+      if (gateway.frames.length === 1) sendNativeOutput(socket, 'resp_first', [web, { ...x, status: 'completed' }, ...responseOutput('answer')]);
+      else sendCompleted(socket, 'resp_second', 'sources');
+    }, capabilitiesV2);
+    const transport = new ResponsesWebSocketTransport();
+    const headers = (index: number) => ({ 'x-grok-req-id': `request-${index}`, 'x-grok-turn-idx': String(index), 'x-grok-session-id': 'session', 'x-grok-conv-id': 'conversation' });
+    try {
+      const provider = productionProvider(gateway.baseUrl);
+      const options = { responsesTransport: transport, threadScopeKey: 'session\0main', requestParams: { tools: [{ type: 'web_search' as const }, { type: 'x_search' as const }] } };
+      const first = await generate(provider, '', [], [user('question')], undefined, { ...options, headers: headers(1) });
+      const history = [user('question'), structuredClone(first.message), user('sources?')];
+      await generate(provider, '', [], history, undefined, { ...options, headers: headers(2) });
+      expect(gateway.connections).toHaveLength(2);
+      expect(gateway.connections[1]?.headers).toMatchObject(headers(2));
+      expect(gateway.frames[1]?.body).not.toHaveProperty('previous_response_id');
+      expect(gateway.frames[1]?.body['input']).toMatchObject([{ role: 'user' }, web, x, { role: 'assistant' }, { role: 'user' }]);
+      await generate(provider, '', [], history, undefined, { ...options, headers: { ...headers(3), 'x-grok-session-id': 'other' } });
+      expect(gateway.frames[2]?.body['input']).toMatchObject([{ role: 'user' }, { role: 'assistant' }, { role: 'user' }]);
+    } finally { transport.dispose(); }
+  });
+
+  it.each(['state miss', 'HTTP fallback'])('continues hosted search with a delta and projects safe input on %s', async mode => {
+    const web = { type: 'web_search_call', id: 'ws_1', status: 'completed', action: { type: 'search', query: 'q', sources: [] } };
+    const x = { type: 'custom_tool_call', id: 'xs_1', call_id: 'xs_call_1', name: 'x_keyword_search', input: '{"query":"q"}' };
+    const call = { type: 'function_call', id: 'fc_1', status: 'completed', call_id: 'call_1', name: 'Lookup', arguments: '{}' };
+    const finds = ['find', 'find_in_page'].map((type, index) => ({ type: 'web_search_call', id: `find_${index}`, status: 'completed', action: { type, url: 'https://example.test/', pattern: 'keyword' } }));
+    const output = [web, ...finds, { ...x, status: 'completed', created_by: 'server' }, call];
+    const gateway = await createGateway((_body, socket) => {
+      if (gateway.frames.length === 1) sendNativeOutput(socket, 'resp_hosted', output);
+      else if (mode === 'HTTP fallback') sendUnsupportedUpstream(socket);
+      else if (gateway.frames.length === 2) sendStateMiss(socket);
+      else sendCompleted(socket, 'resp_next', 'recovered');
+    });
+    const transport = new ResponsesWebSocketTransport();
+    try {
+      const provider = productionProvider(gateway.baseUrl);
+      const options = { responsesTransport: transport, requestParams: { tools: [{ type: 'web_search' as const }, { type: 'x_search' as const }] } };
+      const tools = [{ name: 'Lookup', description: 'Lookup', parameters: { type: 'object' } }];
+      const history = [user('question')];
+      const first = await generate(provider, '', tools, history, undefined, options);
+      expect(first.message.toolCalls.map(item => item.id)).toEqual(['call_1']);
+      history.push(first.message, { role: 'tool', toolCallId: 'call_1', content: [{ type: 'text', text: 'result' }], toolCalls: [] });
+      const next = await generate(provider, '', tools, history, undefined, options);
+      expect(next.message.content).toEqual([{ type: 'text', text: mode === 'HTTP fallback' ? 'HTTP fallback' : 'recovered' }]);
+      const delta = [{ type: 'function_call_output', call_id: 'call_1', output: [{ type: 'input_text', text: 'result' }] }];
+      expect(gateway.frames[1]?.body).toMatchObject({ previous_response_id: 'resp_hosted', input: delta });
+      const full = mode === 'HTTP fallback' ? gateway.httpRequests[0] : gateway.frames[2]?.body;
+      expect(full).not.toHaveProperty('previous_response_id');
+      expect(full?.['tools']).toEqual([{ type: 'function', ...tools[0], strict: false }, ...options.requestParams.tools]);
+      expect(full?.['input']).toEqual([...(gateway.frames[0]!.body['input'] as unknown[]), web, ...finds, x, call, ...delta]);
+    } finally { transport.dispose(); }
+  });
+
+  it('does not replay malformed hosted output or arbitrary custom calls in a full rebase', async () => {
+    const output = [...responseOutput('answer'),
+      { type: 'web_search_call', id: 'ws_1', status: 'completed', action: { type: 'invalid' } },
+      { type: 'custom_tool_call', name: 'x_search', input: { query: 'invalid' } },
+      { type: 'custom_tool_call', name: 'unrelated', call_id: 'not_local', input: 'bad' },
+    ];
+    const gateway = await createGateway((_body, socket) => sendNativeOutput(socket, 'resp_hosted', output));
+    const transport = new ResponsesWebSocketTransport();
+    try {
+      const provider = productionProvider(gateway.baseUrl);
+      const first = await generate(provider, '', [], [user('q')], undefined, { responsesTransport: transport });
+      await generate(provider, '', [], [user('q'), first.message, user('next')], undefined, { responsesTransport: transport, forceFullResponsesInput: true });
+      expect(gateway.frames[1]?.body['previous_response_id']).toBeUndefined();
+      expect((gateway.frames[1]?.body['input'] as RawObject[]).map(item => item['role'])).toEqual(['user', 'assistant', 'user']);
+    } finally { transport.dispose(); }
+  });
+
   it('does not resend full history when a trusted state miss explicitly denies retry', async () => {
     const gateway = await createGateway((_body, socket) => {
       if (gateway.frames.length === 1) sendCompleted(socket, 'resp_first', 'first');

@@ -2,10 +2,14 @@ import type { AgentModelParameters, AgentModelProfile, AgentModelPromptContent, 
 import { selectPromptIdentityContent, type PromptDelegationPosition } from './promptOverrides';
 import { renderPrompt } from './renderPrompt';
 
-export function mergeModelParameters(
-  ...layers: readonly (AgentModelParameters | undefined)[]
-): AgentModelParameters {
-  const defined = layers.filter((layer): layer is AgentModelParameters => layer !== undefined);
+type ModelParameterLayer = Omit<AgentModelParameters, 'requestParams'> & {
+  readonly requestParams?: Readonly<import('@kiki/protocol').ModelRequestParamsWire>;
+};
+
+export function mergeModelParameters(...layers: readonly (AgentModelParameters | undefined)[]): AgentModelParameters;
+export function mergeModelParameters(...layers: readonly (ModelParameterLayer | undefined)[]): ModelParameterLayer;
+export function mergeModelParameters(...layers: readonly (ModelParameterLayer | undefined)[]): ModelParameterLayer {
+  const defined = layers.filter(layer => layer !== undefined);
   const minimum = (key: 'contextBudget' | 'maxCompletionTokens'): number | undefined => {
     const values = defined.flatMap((layer) => layer[key] === undefined ? [] : [layer[key]!]);
     return values.length === 0 ? undefined : Math.min(...values);

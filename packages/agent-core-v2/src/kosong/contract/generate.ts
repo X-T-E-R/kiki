@@ -1,5 +1,5 @@
 import { toolCallIngress } from './toolCallIngress';
-import { APIEmptyResponseError, APITimeoutError, createAbortError, isAbortError, noteExecutedRequestDelivery, readProviderEventErrorCode } from './errors';
+import { APIEmptyResponseError, APITimeoutError, createAbortError, isAbortError, noteConfirmedRequestExecution, noteExecutedRequestDelivery, readProviderEventErrorCode } from './errors';
 import { attachErrorDetails, Error2 } from '#/_base/errors/errors';
 import type { StreamTapAbortControl } from './extensionHooks';
 import { LLM_EXTENSION_ERROR_CODES } from './extensionErrors';
@@ -322,6 +322,10 @@ export async function generate(
         ? watchdog.timeoutError
         : error;
     flushPending();
+    if (stream.hostedToolExecuted) {
+      noteConfirmedRequestExecution(resolvedError);
+      attachErrorDetails(resolvedError, { server_tool_executed: true });
+    }
     if (stream.thinkingOnlyRecoveryBlocked === true) attachErrorDetails(resolvedError, { retry: false });
     if (typeof resolvedError === 'object' && resolvedError !== null && stream.usage !== null) generateFailureUsage.set(resolvedError, stream.usage);
     if (typeof resolvedError === 'object' && resolvedError !== null && stream.continuationToken !== undefined && !isAbortError(resolvedError)) {

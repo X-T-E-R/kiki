@@ -79,6 +79,11 @@ export interface ToolCallPart {
 
 export type StreamedMessagePart = ContentPart | ToolCall | ToolCallPart;
 
+export interface ResponsesHostedSearchEntry {
+  readonly origin: string;
+  readonly call: Readonly<Record<string, unknown>>;
+}
+
 export interface Message {
   readonly role: Role;
   readonly name?: string;
@@ -87,6 +92,7 @@ export interface Message {
   readonly toolCallId?: string;
   readonly partial?: boolean;
   readonly tools?: readonly Tool[];
+  responsesHostedSearch?: readonly ResponsesHostedSearchEntry[];
 }
 
 export function isContentPart(part: StreamedMessagePart): part is ContentPart {
