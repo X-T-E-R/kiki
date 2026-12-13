@@ -1526,7 +1526,7 @@ describe('model switch control queue with real engine', () => {
     expect((await records(ctx)).filter((record) => record.type === 'prompt.launch_committed' && record['promptId'] === 'dependent')).toHaveLength(1);
   });
 
-  it.each(['keep_original', 'retry'] as const)('preserves failed switch recovery for %s live and on replay under retirement pressure', async action => {
+  it.each(['keep_original', 'retry'] as const)('preserves failed switch recovery for %s live and on replay across completed switches', async action => {
     const failure = deferred<void>();
     const scripted = createScriptedGenerate();
     let offline = true;
@@ -1549,17 +1549,10 @@ describe('model switch control queue with real engine', () => {
     failure.resolve();
     await vi.waitFor(() => expect(svc.getModelSwitch('X')?.state).toBe('failed'));
     offline = false;
-    const fail = vi.spyOn(ctx.get(IAgentFullCompactionService), 'prepareSummary').mockRejectedValue(new Error('offline'));
-    for (let i = 0; i < 65; i++) {
-      expect((await svc.switchModel({ operationId: `retired-${i}`, model: NEW, mode: 'compact' })).state).toBe('failed');
-    }
-    fail.mockRestore();
     const cold = await host();
     await cold.restore(await records(ctx));
     for (const current of [ctx, cold]) {
       const prompts = current.get(IAgentPromptService);
-      expect(prompts.getModelSwitch('retired-0')).toBeUndefined();
-      expect(prompts.getModelSwitch('retired-64')?.state).toBe('failed');
       expect(prompts.getModelSwitch('X')?.state).toBe('failed');
       const handle = await prompts.enqueue(input);
       expect(handle.state).toBe('pending');
@@ -1570,7 +1563,6 @@ describe('model switch control queue with real engine', () => {
       prompts.resumeRecoveredQueue();
       expect((await handle.completion).state).toBe('completed');
       expect(prompts.getModelSwitch('X')?.state).toBe(result.state);
-      if (action === 'keep_original') expect(prompts.getModelSwitch('retired-1')).toBeUndefined();
       expect(current.get(IAgentProfileService).getModel()).toBe(action === 'retry' ? NEW : OLD);
       expect((await records(current)).filter(record => record.type === 'prompt.launch_committed' && record['promptId'] === 'P')).toHaveLength(1);
     }

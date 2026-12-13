@@ -8,7 +8,7 @@ import { LifecycleScope } from '#/app/scopes';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { IEventService } from '#/app/event/event';
 import { UsageSettled } from '#/agent/usage/usageEvents';
-import { usageFactTotalsSchema, type UsageFact } from '#/agent/usage/usageFact';
+import { type UsageFact } from '#/agent/usage/usageFact';
 import { IUsageReadModel, type UsageImportProgress, type UsageReadModelSession } from '#/persistence/interface/usageReadModel';
 import type { SessionMeta } from '#/session/sessionMetadata/sessionMetadata';
 import type { SessionSummary } from '#/app/sessionIndex/sessionIndex';
@@ -21,7 +21,18 @@ import { IFileSystemStorageService, StorageError, type IStorageLock, type Storag
 import { AGENT_WIRE_RECORD_KEY, type WireRecord } from '#/wire/record';
 import { Error2, ErrorCodes } from '#/errors';
 
-import { parseImportedUsageIndex, parseImportedUsageLedger } from './importedUsageLedger';
+import {
+  parseImportedUsageIndex,
+  parseImportedUsageLedger,
+  retainedDeletedSessionUsageHeaderSchema,
+  retainedDeletedSessionUsageMetaSchema,
+  retainedUsageLedgerCommitSchema,
+  retainedUsageLedgerMetaSchema,
+  retainedUsageLedgerRecordSchema,
+  retainedUsageLedgerStartSchema,
+  retainedUsageRecordSchema,
+  tokenUsageSchema,
+} from './importedUsageLedger';
 import {
   IRetainedUsageService,
   RETAINED_USAGE_VERSION,
@@ -49,35 +60,6 @@ import {
 } from './retainedUsage';
 
 const RETAINED_READ_CHUNK_BYTES = 64 * 1024;
-
-const tokenUsageSchema = z.object({
-  inputOther: z.number().finite().nonnegative(),
-  output: z.number().finite().nonnegative(),
-  inputCacheRead: z.number().finite().nonnegative(),
-  inputCacheCreation: z.number().finite().nonnegative(),
-});
-
-const sessionUsageSummarySchema = z.object({
-  total: tokenUsageSchema,
-  byModel: z.record(z.string(), tokenUsageSchema).optional(),
-  wireComplete: z.literal(true).optional(),
-  accounting: usageFactTotalsSchema.optional(),
-});
-
-const retainedUsageRecordSchema = z.object({
-  time: z.number().finite().nonnegative(),
-  model: z.string(),
-  usage: tokenUsageSchema,
-  usageScope: z.enum(['session', 'turn']).optional(),
-  turnId: z.number().int().nonnegative().optional(),
-  agentId: z.string().optional(),
-  parentAgentId: z.string().optional(),
-  provider: z.string().optional(),
-  modelAlias: z.string().optional(),
-  profileName: z.string().optional(),
-  executorId: z.string().optional(),
-  usageKnown: z.boolean().optional(),
-});
 
 const operationUsageSchema = z.object({
   version: z.literal(1),
@@ -121,46 +103,6 @@ type EphemeralUsageEvent =
   | { kind: 'record'; record: EphemeralUsageTotal }
   | { kind: 'commit'; sourceId: string }
   | { kind: 'incomplete'; reason?: RetainedUsageIncompleteReason };
-
-const retainedDeletedSessionUsageHeaderSchema = z.object({
-  version: z.literal(RETAINED_USAGE_VERSION),
-  id: z.string(),
-  workspaceId: z.string(),
-});
-
-const retainedDeletedSessionUsageMetaSchema = z.object({
-  cwd: z.string().optional(),
-  title: z.string().optional(),
-  lastPrompt: z.string().optional(),
-  createdAt: z.number().finite().nonnegative(),
-  updatedAt: z.number().finite().nonnegative(),
-  archived: z.boolean(),
-  archivedAt: z.number().finite().nonnegative().optional(),
-  custom: z.record(z.string(), z.unknown()).optional(),
-  lastTurnReason: z.enum(['completed', 'cancelled', 'failed']).optional(),
-  usage: sessionUsageSummarySchema.optional(),
-  deleted: z.literal(true),
-  deletedAt: z.number().finite().nonnegative(),
-  complete: z.boolean(),
-});
-
-const retainedUsageLedgerStartSchema = retainedDeletedSessionUsageHeaderSchema.extend({
-  kind: z.literal('session'),
-  recordCount: z.number().int().nonnegative(),
-});
-
-const retainedUsageLedgerMetaSchema = retainedDeletedSessionUsageMetaSchema.extend({
-  kind: z.literal('meta'),
-});
-
-const retainedUsageLedgerRecordSchema = z.object({
-  kind: z.literal('record'),
-  record: retainedUsageRecordSchema,
-});
-
-const retainedUsageLedgerCommitSchema = z.object({
-  kind: z.literal('commit'),
-});
 
 const retainedUsageLedgerKindSchema = z.object({
   kind: z.string(),

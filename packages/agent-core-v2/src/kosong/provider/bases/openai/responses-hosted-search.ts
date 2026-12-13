@@ -42,17 +42,35 @@ export function projectHostedSearchCall(item: Record<string, unknown>) {
   return hostedSearchInput.safeParse(item).data;
 }
 
-export function hostedSearchOrigin(model: string, baseUrl: string, apiKey: string | null | undefined, headers: Headers, thread?: string, cacheKey?: string): string {
-  const stableHeaders = Array.from(headers).filter(([name]) => name !== 'x-grok-req-id' && name !== 'x-grok-turn-idx');
-  return createHash('sha256').update(JSON.stringify([model, baseUrl, apiKey, stableHeaders, thread, cacheKey])).digest('hex');
+const HOSTED_SEARCH_ORIGIN_HEADERS = [
+  'chatgpt-account-id',
+  'openai-organization',
+  'openai-project',
+  'session-id',
+  'thread-id',
+  'x-grok-conv-id',
+  'x-grok-session-id',
+] as const;
+
+export function hostedSearchOrigin(model: string, baseUrl: string, headers: Headers, thread?: string, cacheKey?: string): string {
+  const stableHeaders: [string, string][] = [];
+  for (const name of HOSTED_SEARCH_ORIGIN_HEADERS) {
+    const value = headers.get(name);
+    if (value !== null) stableHeaders.push([name, value]);
+  }
+  return createHash('sha256').update(JSON.stringify([model, baseUrl, stableHeaders, thread, cacheKey])).digest('hex');
 }
 
-const persistedSearch = z.array(z.object({ origin: z.string(), call: hostedSearchInput }));
+const persistedSearchEntry = z.object({ origin: z.string(), call: hostedSearchInput });
 
 export function hostedSearchHistory(message: Message, origin: string) {
-  if (message.role !== 'assistant' || message.partial || !message.responsesHostedSearch) return [];
-  const items = persistedSearch.safeParse(message.responsesHostedSearch).data;
-  return items?.filter(item => item.origin === origin).map(item => item.call) ?? [];
+  if (message.role !== 'assistant' || message.partial || !Array.isArray(message.responsesHostedSearch)) return [];
+  const calls: z.infer<typeof hostedSearchInput>[] = [];
+  for (const raw of message.responsesHostedSearch) {
+    const item = persistedSearchEntry.safeParse(raw).data;
+    if (item?.origin === origin) calls.push(item.call);
+  }
+  return calls;
 }
 
 export function hostedSearchTools(tools: readonly Tool[], declarations: unknown) {

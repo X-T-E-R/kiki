@@ -3814,7 +3814,7 @@ describe('Responses hosted search', () => {
 });
 
 describe('Responses committed hosted search', () => {
-  it('replays the committed SSE answer with its searches only on the original thread, model and account', async () => {
+  it('replays committed searches across token refreshes while isolating thread, model and account headers', async () => {
     const web = { type: 'web_search_call', id: 'ws_1', status: 'completed', action: { type: 'search', query: 'q' } };
     const x = { type: 'custom_tool_call', id: 'xs_1', call_id: 'call_x', name: 'x_search', input: '{"query":"q"}' };
     const answer = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Answer', annotations: [] }] };
@@ -3829,15 +3829,22 @@ describe('Responses committed hosted search', () => {
         },
       }),
     });
-    const options = { threadScopeKey: 'session-1\0main', auth: { apiKey: 'fixture-first' } };
+    const options = { threadScopeKey: 'session-1\0main', auth: { apiKey: 'fixture-first' }, headers: { 'openai-organization': 'org-a', 'x-client-request-id': 'req-1' } };
     const first = await generate(provider('grok-4.7'), '', [], PROBE_HISTORY, undefined, options);
     expect(JSON.stringify(first.message)).not.toContain('fixture-first');
     expect(JSON.stringify(first.message)).not.toContain('output-only');
-    const history: Message[] = [...PROBE_HISTORY, structuredClone(first.message), { role: 'user', content: [{ type: 'text', text: 'Sources?' }], toolCalls: [] }];
-    await generate(provider('grok-4.7'), '', [], history, undefined, options);
-    expect(inputs[1]).toEqual([...inputs[0]!, web, x, answer, { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Sources?' }] }]);
+    const mixedMessage: Message = {
+      ...structuredClone(first.message),
+      responsesHostedSearch: [
+        ...(first.message.responsesHostedSearch ?? []),
+        { origin: 'any', call: { type: 'web_search_call', id: 'ws_future', status: 'completed', action: { type: 'future_action' } } },
+      ],
+    };
+    const history: Message[] = [...PROBE_HISTORY, mixedMessage, { role: 'user', content: [{ type: 'text', text: 'Sources?' }], toolCalls: [] }];
+    await generate(provider('grok-4.7'), '', [], history, undefined, { ...options, auth: { apiKey: 'fixture-refreshed' }, headers: { 'openai-organization': 'org-a', 'x-client-request-id': 'req-2' } });
+    expect(inputs[1]).toEqual([...inputs[0]!, web, x, answer, { role: 'user', content: [{ type: 'input_text', text: 'Sources?' }], type: 'message' }]);
     await generate(provider('grok-4.7'), '', [], history, undefined, { ...options, threadScopeKey: 'session-2\0main' });
-    await generate(provider('grok-4.7'), '', [], history, undefined, { ...options, auth: { apiKey: 'fixture-second' } });
+    await generate(provider('grok-4.7'), '', [], history, undefined, { ...options, headers: { 'openai-organization': 'org-b' } });
     await generate(provider('different'), '', [], history, undefined, options);
     for (const input of inputs.slice(2)) expect(input).toEqual([...inputs[0]!, answer, inputs[1]!.at(-1)]);
   });

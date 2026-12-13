@@ -59,7 +59,32 @@ export class PromptRetryCommitted extends Event2<z.infer<typeof promptRetryCommi
 }
 export interface PromptRetryCommitted extends z.infer<typeof promptRetryCommittedSchema> {}
 
-type PromptRetryState = Map<string, { readonly fingerprint: string; readonly receipt: PromptRetryReceipt }>;
+export const PROMPT_RETRY_TERMINAL_RETENTION = 32;
+const PROMPT_RETRY_FULL_TERMINAL_RETENTION = 4;
+
+type PromptRetryEntry = {
+  readonly fingerprint: string;
+  readonly receipt: PromptRetryReceipt;
+  readonly settled?: true;
+};
+
+type PromptRetryState = Map<string, PromptRetryEntry>;
+
+function evictSettledRetryReceipts(state: PromptRetryState): void {
+  const settled: string[] = [];
+  const settledFull: string[] = [];
+  for (const [id, entry] of state) {
+    if (entry.settled !== true) continue;
+    settled.push(id);
+    if (entry.receipt.message !== undefined) settledFull.push(id);
+  }
+  const droppedFull = Math.max(0, settledFull.length - PROMPT_RETRY_FULL_TERMINAL_RETENTION);
+  for (let i = 0; i < droppedFull; i++) state.delete(settledFull[i]!);
+  let overflow = settled.length - droppedFull - PROMPT_RETRY_TERMINAL_RETENTION;
+  for (let i = 0; overflow > 0 && i < settled.length; i++) {
+    if (state.delete(settled[i]!)) overflow--;
+  }
+}
 
 async function transformRetryState(state: PromptRetryState, transform: PartsTransformer): Promise<PromptRetryState> {
   let updated: PromptRetryState | undefined;
@@ -86,7 +111,7 @@ async function transformRetryState(state: PromptRetryState, transform: PartsTran
 
 export const promptRetryReceiptKey = defineState('promptRetryReceipt', (): PromptRetryState => new Map())
   .replayable({
-    schema: z.map(z.string(), z.object({ fingerprint: z.string(), receipt: promptRetryReceiptSchema })),
+    schema: z.map(z.string(), z.object({ fingerprint: z.string(), receipt: promptRetryReceiptSchema, settled: z.literal(true).optional() })),
     blobs: {
       dehydrate: async (record, transform) => {
         if (record.type === 'prompt.enqueued') {
@@ -115,17 +140,30 @@ export const promptRetryReceiptKey = defineState('promptRetryReceipt', (): Promp
     }
   })
   .on(PromptOutcomeCommitted, (state, event) => {
-    const receipt = state.get(event.terminal.promptId)?.receipt;
-    const message = receipt?.message;
-    if (!receipt || message?.origin?.kind !== 'user' || message.origin.agentRefContext !== undefined || receipt.userMessageId !== event.terminal.promptId) return;
-    const offset = message.origin.skillActivations?.length ?? 0;
-    receipt.origin = message.origin;
-    receipt.resolvedParts = receipt.contentRanges?.map(({ index, start, end }) => ({
-      index, content: message.content.slice(offset + start, offset + end),
-    }));
-    delete receipt.message;
-    delete receipt.execution;
-    delete receipt.deferredDisabledTools;
+    const id = event.terminal.promptId;
+    const entry = state.get(id);
+    if (entry === undefined) return;
+    const receipt = entry.receipt;
+    const message = receipt.message;
+    const retainFullMessage = message !== undefined && (
+      (receipt.userMessageId !== undefined && receipt.userMessageId !== id) ||
+      (message.origin?.kind === 'user' && message.origin.agentRefContext !== undefined)
+    );
+    if (!retainFullMessage) {
+      if (message !== undefined) {
+        if (message.origin !== undefined) receipt.origin = message.origin;
+        const offset = message.origin?.kind === 'user' ? (message.origin.skillActivations?.length ?? 0) : 0;
+        receipt.resolvedParts = receipt.contentRanges?.map(({ index, start, end }) => ({
+          index, content: message.content.slice(offset + start, offset + end),
+        }));
+      }
+      delete receipt.message;
+      delete receipt.execution;
+      delete receipt.deferredDisabledTools;
+    }
+    state.delete(id);
+    state.set(id, { fingerprint: entry.fingerprint, receipt, settled: true });
+    evictSettledRetryReceipts(state);
   })
   .on(ContextUndo, (state, { replacementPrompt: prompt }) => {
     if (prompt?.retryFingerprint === undefined || state.has(prompt.promptId)) return;

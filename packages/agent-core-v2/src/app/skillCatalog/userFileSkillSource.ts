@@ -1,6 +1,7 @@
-import { createDecorator, type ServiceIdentifier } from '#/_base/di/instantiation';
+import { createDecorator, ref, type LiveRef, type ServiceIdentifier } from '#/_base/di/instantiation';
 import { Disposable } from '#/_base/di/lifecycle';
 import { Emitter, type Event } from '#/_base/event';
+import { ILogService } from '#/_base/log/log';
 import { LifecycleScope } from '#/app/scopes';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
@@ -21,6 +22,7 @@ import { SKILL_SOURCE_PRIORITY, type ISkillSource, type SkillContribution } from
 
 export interface IUserFileSkillSource extends ISkillSource {
   readonly _serviceBrand: undefined;
+  load(warn?: (message: string) => void): Promise<SkillContribution>;
 }
 
 export const IUserFileSkillSource: ServiceIdentifier<IUserFileSkillSource> =
@@ -41,6 +43,7 @@ export class UserFileSkillSource extends Disposable implements IUserFileSkillSou
     @IBootstrapService private readonly bootstrap: IBootstrapService,
     @IConfigService private readonly config: IConfigService,
     @IHostFsWatchService fsWatch: IHostFsWatchService,
+    @ref(ILogService) private readonly logRef?: LiveRef<ILogService>,
   ) {
     super();
     this._register(
@@ -71,8 +74,9 @@ export class UserFileSkillSource extends Disposable implements IUserFileSkillSou
     }
   }
 
-  async load(warn?: (message: string) => void): Promise<SkillContribution> {
+  async load(warnOverride?: (message: string) => void): Promise<SkillContribution> {
     await this.watchReady;
+    const warn = warnOverride ?? ((message: string) => this.logRef?.current?.warn(`skill source "${this.id}": ${message}`));
     if ((this.bootstrap.args.skillDirs?.length ?? 0) > 0) {
       return { skills: [] };
     }

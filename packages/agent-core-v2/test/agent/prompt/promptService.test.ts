@@ -50,6 +50,7 @@ import {
   type PromptEnqueuedPayload,
 } from '#/agent/prompt/promptService';
 import { PromptOutcomeCommitted } from '#/agent/prompt/promptReplay';
+import { PROMPT_RETRY_TERMINAL_RETENTION, PromptRetryCommitted, promptRetryReceiptKey } from '#/agent/prompt/promptOps';
 import {
   IAgentProfileService,
   type BindAgentInput,
@@ -5106,5 +5107,62 @@ describe('AgentPromptService', () => {
     await vi.waitFor(() => expect(third.prompt.list().active?.id).toBe('appended-b'));
     third.loop.settleActive();
     await appendedB.completion;
+  });
+
+  it('strips non-rewrite terminal retry receipts and bounds settled retry receipt retention', async () => {
+    const { dispatcher, states } = harness();
+    const commit = async (promptId: string, receiptMessage: ContextMessage, userMessageId = promptId) => {
+      await dispatcher.dispatch(new PromptRetryCommitted({
+        promptId,
+        fingerprint: `fp-${promptId}`,
+        receipt: {
+          status: 'queued',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          appendTiming: 'agent_idle',
+          revision: 0,
+          userMessageId,
+          message: receiptMessage,
+          execution: { model: 'example/m' },
+          deferredDisabledTools: ['Bash'],
+        },
+      }));
+    };
+    const settle = async (promptId: string) => {
+      await dispatcher.dispatch(new PromptOutcomeCommitted({
+        terminal: { promptId, state: 'completed' },
+      }));
+    };
+
+    await commit('pending-keep', message('still pending'));
+    await commit('peer-1', peerMessage('peer-1', 'from peer'));
+    await settle('peer-1');
+    const peerEntry = states.get(promptRetryReceiptKey).get('peer-1');
+    expect(peerEntry?.settled).toBe(true);
+    expect(peerEntry?.receipt.message).toBeUndefined();
+    expect(peerEntry?.receipt.execution).toBeUndefined();
+    expect(peerEntry?.receipt.deferredDisabledTools).toBeUndefined();
+    expect(peerEntry?.receipt.origin).toEqual(peerMessage('peer-1', 'from peer').origin);
+
+    for (let i = 0; i < 6; i++) {
+      await commit(`rewrite-${i}`, message(`rewrite ${i}`), `logical-${i}`);
+      await settle(`rewrite-${i}`);
+    }
+    const afterRewrites = states.get(promptRetryReceiptKey);
+    expect(afterRewrites.has('rewrite-0')).toBe(false);
+    expect(afterRewrites.has('rewrite-1')).toBe(false);
+    expect(afterRewrites.get('rewrite-5')?.receipt.message?.content).toEqual([{ type: 'text', text: 'rewrite 5' }]);
+
+    for (let i = 0; i < PROMPT_RETRY_TERMINAL_RETENTION + 4; i++) {
+      await commit(`user-${i}`, message(`user ${i}`));
+      await settle(`user-${i}`);
+    }
+    const finalState = states.get(promptRetryReceiptKey);
+    expect(finalState.has('pending-keep')).toBe(true);
+    expect(finalState.get('pending-keep')?.receipt.message).toBeDefined();
+    expect(finalState.has('peer-1')).toBe(false);
+    expect(finalState.has('user-0')).toBe(false);
+    expect(finalState.has(`user-${PROMPT_RETRY_TERMINAL_RETENTION + 3}`)).toBe(true);
+    const settledCount = [...finalState.values()].filter((entry) => entry.settled === true).length;
+    expect(settledCount).toBe(PROMPT_RETRY_TERMINAL_RETENTION);
   });
 });

@@ -2341,7 +2341,8 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
   }
 
   restoreDefaultThinking(): void {
-    if (this.profileState.execution !== undefined) return;
+    const existingExecution = this.profileState.execution;
+    if (existingExecution !== undefined && existingExecution.selection.executor !== 'native') return;
     const external = this.isExternalExecutor;
     const modelAlias = this.modelAlias;
     if (!external && modelAlias === undefined) return;
@@ -2350,18 +2351,38 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     const profileModelThinking = !external && modelAlias !== undefined
       ? resolveModelProfileEntry(profile?.modelProfiles, modelAlias, resolveId)?.thinkingEffort
       : undefined;
-    const requestedThinking = resolveMainThinkingCandidate({
-      personaThinking: this.currentPersona?.definition.thinkingEffort,
-      routeLockedThinking: this.profileState.lockedThinkingEffort,
-      profileThinking: resolveProfileThinkingDefault(profile, modelAlias ?? '', resolveId),
-    });
+    const nativeDefaults = existingExecution === undefined
+      ? undefined
+      : this.config.get<AgentExecutorOverridesConfig>(AGENT_EXECUTOR_OVERRIDES_SECTION)?.['native']?.defaults;
+    const executionProfile = this.activeProfile ?? (this.profileState.boundProfile !== undefined
+      ? normalizeAgentProfile({ ...this.profileState.boundProfile, systemPrompt: () => '' })
+      : undefined);
+    const nextExecution = existingExecution === undefined ? undefined : resolveSelectedExecutionBinding(
+      existingExecution.selection,
+      { model: modelAlias !== existingExecution.effective.model ? modelAlias : undefined, thinking: null },
+      nativeDefaults,
+      executionProfile,
+      existingExecution,
+      { model: this.nativeEngineDefaultModel(), thinkingFor: (model) => this.nativeEngineDefaultThinking(model) },
+    );
+    const requestedThinking = nextExecution !== undefined
+      ? nextExecution.effective.thinking
+      : resolveMainThinkingCandidate({
+          personaThinking: this.currentPersona?.definition.thinkingEffort,
+          routeLockedThinking: this.profileState.lockedThinkingEffort,
+          profileThinking: resolveProfileThinkingDefault(profile, modelAlias ?? '', resolveId),
+        });
     const effort = external
       ? requestedThinking ?? 'off'
       : this.resolveThinkingEffort(requestedThinking, this.tryResolveRawModel(), true);
-    const thinkingSource = this.profileState.lockedThinkingEffort !== undefined ? 'route-default' as const
-      : profileModelThinking !== undefined ? 'model-profile-default' as const
-        : requestedThinking !== undefined ? 'profile-default' as const
-          : 'model-default' as const;
+    const thinkingSource = nextExecution !== undefined
+      ? nextExecution.sources['thinking'] === 'profile' ? 'profile-default' as const
+        : nextExecution.sources['thinking'] === 'harness-settings' ? 'config-default' as const
+          : 'model-default' as const
+      : this.profileState.lockedThinkingEffort !== undefined ? 'route-default' as const
+        : profileModelThinking !== undefined ? 'model-profile-default' as const
+          : requestedThinking !== undefined ? 'profile-default' as const
+            : 'model-default' as const;
     const explicit = external ? requestedThinking !== undefined : thinkingSource !== 'model-default';
     const previousEffort = this.thinkingLevel;
     const personaOverrides = this.profileState.personaId === undefined
@@ -2373,6 +2394,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       thinkingEffortExplicit: explicit,
       thinkingEffortAdjusted: false,
       personaOverrides,
+      ...(nextExecution !== undefined ? { execution: nextExecution } : {}),
     });
     this.refreshCurrentBindingAdvisories(
       { source: 'resume-existing', requestedValue: modelAlias },

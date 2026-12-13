@@ -8980,49 +8980,46 @@ export interface AgentStateSnapshot {
   'profile.emittedToolPatternWarnings': Set<string>;
   // src/agent/prompt/modelSwitchQueueOps.ts
   // replayable · durable — folds: ModelSwitchQueued, ModelSwitchQueueStatus
-  'prompt.modelSwitches': /* ModelSwitchQueueState — packages/agent-core-v2/src/agent/prompt/modelSwitchQueueOps.ts */ {
-    entries: Map<string, /* QueuedModelSwitch — packages/agent-core-v2/src/agent/prompt/modelSwitchQueueOps.ts */ {
-      readonly input: /* ModelSwitchInput — packages/agent-core-v2/src/agent/modelSwitch/modelSwitch.ts */ {
-        readonly operationId: string;
-        readonly model: string;
-        readonly mode: /* ModelSwitchMode — packages/agent-core-v2/src/agent/modelSwitch/modelSwitch.ts */ 'direct' | 'compact' | 'fresh';
-        readonly thinking?: string | null;
-        readonly selectedFromModel?: string;
-        readonly intent?: 'setting';
-      };
-      readonly receipt: /* ModelSwitchReceipt — packages/agent-core-v2/src/agent/modelSwitch/modelSwitch.ts */ {
-        readonly operationId: string;
-        readonly agentId: string;
-        readonly state: 'cancelled' | 'completed' | 'failed' | 'pending' | 'preparing';
-        readonly fromModel: string;
-        readonly toModel: string;
-        readonly mode: /* ModelSwitchMode — packages/agent-core-v2/src/agent/modelSwitch/modelSwitch.ts */ 'direct' | 'compact' | 'fresh';
-        readonly binding?: {
-          readonly model: string;
-          readonly thinking: string;
-        };
-        readonly windowEpoch?: number;
-        readonly summaryGenerated?: boolean;
-        readonly notice?: string;
-        readonly error?: {
-          readonly code: string;
-          readonly message: string;
-        };
-      };
-      readonly revision: number;
-      readonly originalBinding: {
+  'prompt.modelSwitches': Map<string, /* QueuedModelSwitch — packages/agent-core-v2/src/agent/prompt/modelSwitchQueueOps.ts */ {
+    readonly input: /* ModelSwitchInput — packages/agent-core-v2/src/agent/modelSwitch/modelSwitch.ts */ {
+      readonly operationId: string;
+      readonly model: string;
+      readonly mode: /* ModelSwitchMode — packages/agent-core-v2/src/agent/modelSwitch/modelSwitch.ts */ 'direct' | 'compact' | 'fresh';
+      readonly thinking?: string | null;
+      readonly selectedFromModel?: string;
+      readonly intent?: 'setting';
+    };
+    readonly receipt: /* ModelSwitchReceipt — packages/agent-core-v2/src/agent/modelSwitch/modelSwitch.ts */ {
+      readonly operationId: string;
+      readonly agentId: string;
+      readonly state: 'cancelled' | 'completed' | 'failed' | 'pending' | 'preparing';
+      readonly fromModel: string;
+      readonly toModel: string;
+      readonly mode: /* ModelSwitchMode — packages/agent-core-v2/src/agent/modelSwitch/modelSwitch.ts */ 'direct' | 'compact' | 'fresh';
+      readonly binding?: {
         readonly model: string;
         readonly thinking: string;
       };
-      readonly placement?: 'setting';
-    }>;
-    dependencies: Map<string, string>;
-  };
+      readonly windowEpoch?: number;
+      readonly summaryGenerated?: boolean;
+      readonly notice?: string;
+      readonly error?: {
+        readonly code: string;
+        readonly message: string;
+      };
+    };
+    readonly revision: number;
+    readonly originalBinding: {
+      readonly model: string;
+      readonly thinking: string;
+    };
+    readonly placement?: 'setting';
+  }>;
   // src/agent/prompt/promptOps.ts
   // replayable · durable — folds: PromptAccepted, ContextUndo
   'promptAdmission': Map<string, true>;
   // replayable · durable — folds: PromptRetryCommitted, PromptOutcomeCommitted, ContextUndo
-  'promptRetryReceipt': /* PromptRetryState — packages/agent-core-v2/src/agent/prompt/promptOps.ts */ Map<string, {
+  'promptRetryReceipt': /* PromptRetryState — packages/agent-core-v2/src/agent/prompt/promptOps.ts */ Map<string, /* PromptRetryEntry — packages/agent-core-v2/src/agent/prompt/promptOps.ts */ {
     readonly fingerprint: string;
     readonly receipt: {
       status: 'running' | 'blocked' | 'queued';
@@ -10007,6 +10004,7 @@ export interface AgentStateSnapshot {
         end: number;
       }[];
     };
+    readonly settled?: true;
   }>;
   // src/agent/prompt/promptService.ts
   // replayable · durable — folds: PromptEnqueued, PromptSteerAccepted, ContextUndo, PromptReplaced, PromptTimingChanged, PromptLaunchCommitted, TurnPrompt, TurnSteer, PromptSteered, PromptOutcomeCommitted

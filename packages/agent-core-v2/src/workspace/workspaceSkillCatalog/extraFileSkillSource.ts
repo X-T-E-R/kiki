@@ -1,6 +1,7 @@
-import { createDecorator, type ServiceIdentifier } from '#/_base/di/instantiation';
+import { createDecorator, ref, type LiveRef, type ServiceIdentifier } from '#/_base/di/instantiation';
 import { Disposable } from '#/_base/di/lifecycle';
 import { Emitter, type Event } from '#/_base/event';
+import { ILogService } from '#/_base/log/log';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { IConfigService } from '#/app/config/config';
 import {
@@ -36,6 +37,7 @@ export class ExtraFileSkillSource extends Disposable implements IExtraFileSkillS
     @IConfigService private readonly config: IConfigService,
     @IWorkspaceContext private readonly workspace: IWorkspaceContext,
     @IBootstrapService private readonly bootstrap: IBootstrapService,
+    @ref(ILogService) private readonly logRef?: LiveRef<ILogService>,
   ) {
     super();
     this._register(
@@ -45,9 +47,10 @@ export class ExtraFileSkillSource extends Disposable implements IExtraFileSkillS
     );
   }
 
-  async load(warn?: (message: string) => void): Promise<SkillContribution> {
+  async load(): Promise<SkillContribution> {
     await this.config.ready;
     const extraSkillDirs = this.config.get<ExtraSkillDirsConfig>(EXTRA_SKILL_DIRS_SECTION) ?? [];
+    const warn = (message: string) => this.logRef?.current?.warn(`skill source "${this.id}": ${message}`);
     return this.discovery.discover(
       await configuredRoots(extraSkillDirs, this.workspace.cwd, this.bootstrap.osHomeDir, 'extra', warn),
     );

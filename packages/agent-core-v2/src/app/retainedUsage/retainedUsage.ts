@@ -29,8 +29,17 @@ export interface ImportedUsageSourceSummary {
   readonly ledgerBytes: number;
 }
 
-export interface ImportedUsageLedgerWrite extends Omit<ImportedUsageSourceSummary, 'importedAt' | 'ledgerBytes'> {
+export interface ImportedUsageLedgerWrite {
+  readonly sourceId: string;
+  readonly label: string;
+  readonly hostId?: string;
+  readonly exportedAt: number;
   readonly lines: readonly unknown[];
+  readonly sessionCount?: number;
+  readonly recordCount?: number;
+  readonly totalTokens?: number;
+  readonly earliestAt?: number | null;
+  readonly latestAt?: number | null;
 }
 
 export function deletedPrivacyKey(workspaceId: string, sessionId: string): string {

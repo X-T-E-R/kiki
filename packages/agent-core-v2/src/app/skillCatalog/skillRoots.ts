@@ -153,9 +153,8 @@ async function resolveRoot(dir: string, warn?: SkillRootsOptions['warn']): Promi
   } catch (error) {
     const failure = toHostFsError(error, { path: dir, op: 'realpath' });
     if (failure.code === OsFsErrors.codes.OS_FS_NOT_FOUND || failure.code === OsFsErrors.codes.OS_FS_NOT_DIRECTORY) return undefined;
-    if (warn === undefined) throw error;
     const errno = failure.details?.['errno'];
-    warn(`realpath failed for ${dir} (${typeof errno === 'string' ? errno : failure.code})`);
+    warn?.(`realpath failed for ${dir} (${typeof errno === 'string' ? errno : failure.code})`);
     return undefined;
   }
 }

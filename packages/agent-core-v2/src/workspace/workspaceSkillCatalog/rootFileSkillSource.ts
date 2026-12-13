@@ -1,6 +1,7 @@
-import { createDecorator, type ServiceIdentifier } from '#/_base/di/instantiation';
+import { createDecorator, ref, type LiveRef, type ServiceIdentifier } from '#/_base/di/instantiation';
 import { Disposable, DisposableStore } from '#/_base/di/lifecycle';
 import { Emitter, type Event } from '#/_base/event';
+import { ILogService } from '#/_base/log/log';
 import { TimeoutTimer } from '#/_base/utils/timer';
 import { subtreeWatchFilter } from '#/_base/utils/paths';
 import { IConfigService } from '#/app/config/config';
@@ -48,6 +49,7 @@ export class WorkspaceRootSkillSource extends Disposable implements IWorkspaceRo
     @IConfigService private readonly config: IConfigService,
     @IBootstrapService private readonly bootstrap: IBootstrapService,
     @IHostFsWatchService private readonly fsWatch: IHostFsWatchService,
+    @ref(ILogService) private readonly logRef?: LiveRef<ILogService>,
   ) {
     super();
     this._register(
@@ -57,7 +59,13 @@ export class WorkspaceRootSkillSource extends Disposable implements IWorkspaceRo
     );
   }
 
-  async load(warn?: (message: string) => void): Promise<SkillContribution> {
+  async load(): Promise<SkillContribution> {
+    const warnings = new Set<string>();
+    const warn = (message: string): void => {
+      if (warnings.has(message)) return;
+      warnings.add(message);
+      this.logRef?.current?.warn(`skill source "${this.id}": ${message}`);
+    };
     if (this.watchSignature === undefined) await this.updateProjectSkillRootWatch([], warn);
     if ((this.bootstrap.args.skillDirs?.length ?? 0) > 0) {
       return { skills: [] };

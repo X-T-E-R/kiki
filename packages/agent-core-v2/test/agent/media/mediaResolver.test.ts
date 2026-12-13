@@ -1789,21 +1789,14 @@ describe('AgentMediaResolverService openai_responses audio contract', () => {
     expect(runner.mock.calls.filter(([cmd]) => !cmd.includes('ffprobe'))).toHaveLength(0);
   });
 
-  it('rejects the same 21-minute 64 kbps MP3 with missing, N/A and restored ffprobe without caching an unknown duration', async () => {
-    const service = resolver(new Map());
-    const silentFrame = Buffer.alloc(288);
-    silentFrame.write('fff388c4000000034800000000', 'hex');
-    const message = inlineAudio(Buffer.alloc(10_080_000, silentFrame), 'audio/mpeg');
-    for (const [options, reason] of [
-      [{ failAll: true }, 'duration is unverifiable'],
-      [{ durationText: 'N/A\n' }, 'duration is unverifiable'],
-      [{ durationText: '1260\n' }, 'exceeds the provider duration limit'],
-    ] as const) {
+  it('allows valid small audio when ffprobe is unavailable or returns N/A and caches the memoized pass', async () => {
+    for (const options of [{ failAll: true }, { durationText: 'N/A\n' }] as const) {
+      const service = resolver(new Map());
       const runner = controlledRunner(options);
       setConfiguredAvCompressRunner(runner);
-      const rejected = firstPart(await service.resolve([message], responsesRequester()));
-      expect(rejected.type).toBe('text');
-      expect(rejected).toMatchObject({ text: expect.stringContaining(reason) });
+      const message = inlineAudio(VALID_MP3_BYTES, 'audio/mpeg');
+      expect(firstPart(await service.resolve([message], responsesRequester()))).toEqual(message.content[0]);
+      expect(firstPart(await service.resolve([message], responsesRequester()))).toEqual(message.content[0]);
       expect(runner).toHaveBeenCalledTimes(1);
     }
   });
@@ -1819,13 +1812,10 @@ describe('AgentMediaResolverService openai_responses audio contract', () => {
     expect(runner).toHaveBeenCalledTimes(1);
   });
 
-  it.each([
-    ['N/A', 'duration is unverifiable'],
-    ['1200.01', 'exceeds the provider duration limit'],
-  ])('rejects a transcoded MP3 with final duration %s', async (mp3DurationText, reason) => {
-    setConfiguredAvCompressRunner(controlledRunner({ durationText: 'N/A', mp3DurationText, pass1Bytes: CONVERTED_MP3_BYTES }));
+  it('rejects a transcoded MP3 whose measured duration exceeds 1200 seconds', async () => {
+    setConfiguredAvCompressRunner(controlledRunner({ durationText: 'N/A', mp3DurationText: '1200.01', pass1Bytes: CONVERTED_MP3_BYTES }));
     const result = firstPart(await resolver(new Map()).resolve([inlineAudio(FLAC_BYTES, 'audio/flac')], responsesRequester()));
-    expect(result).toMatchObject({ type: 'text', text: expect.stringContaining(reason) });
+    expect(result).toMatchObject({ type: 'text', text: expect.stringContaining('exceeds the provider duration limit') });
   });
 
   it('honors the declared duration hint without probing', async () => {

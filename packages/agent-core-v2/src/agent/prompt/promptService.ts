@@ -88,7 +88,7 @@ import {
   type SteerPayload,
 } from './prompt';
 import { IAgentModelSwitchService, type ModelSwitchInput, type ModelSwitchReceipt } from '#/agent/modelSwitch/modelSwitch';
-import { ModelSwitchQueued, ModelSwitchQueueStatus, modelSwitchQueueKey, setSwitchDependency } from './modelSwitchQueueOps';
+import { ModelSwitchQueued, ModelSwitchQueueStatus, modelSwitchQueueKey } from './modelSwitchQueueOps';
 import { matchesPromptIdentity, promptFingerprint, promptRequestFingerprint, updatePromptRequestFingerprint, PromptOutcomeCommitted, type PromptIdentity, type PromptLookup } from './promptReplay';
 import { promptMetadataTextFromContentParts } from './promptMetadataText';
 import { promptLaunchFailure } from './promptFailure';
@@ -475,22 +475,6 @@ async function transformPromptQueueState(
   }
   return changed ? { ...state, entries } : state;
 }
-
-modelSwitchQueueKey
-  .on(PromptEnqueued, (state, event) => setSwitchDependency(state, event.promptId, event.execution?.afterModelSwitch))
-  .on(ContextUndo, (state, { replacementPrompt }) => {
-    if (replacementPrompt) setSwitchDependency(state, replacementPrompt.promptId, replacementPrompt.execution?.afterModelSwitch);
-  })
-  .on(PromptReplaced, (state, event) => {
-    if (event.execution !== undefined) setSwitchDependency(state, event.promptId, event.execution.afterModelSwitch);
-  })
-  .on(PromptLaunchCommitted, (state, event) => setSwitchDependency(state, event.promptId))
-  .on(PromptOutcomeCommitted, (state, event) => setSwitchDependency(state, event.terminal.promptId))
-  .on(PromptAborted, (state, event) => setSwitchDependency(state, event.promptId))
-  .on(PromptCompleted, (state, event) => setSwitchDependency(state, event.promptId))
-  .on(PromptSteered, (state, event) => {
-    for (const id of event.promptIds) setSwitchDependency(state, id);
-  });
 
 export const promptQueueKey = defineState(
   'prompt.queue',
@@ -1063,7 +1047,7 @@ export class AgentPromptService implements IAgentPromptService {
       try { this.attachRecordWorkAdmission(record, 'restored-prompt', true); }
       catch { return; }
     }
-    for (const entry of this.states.get(modelSwitchQueueKey).entries.values()) {
+    for (const entry of this.states.get(modelSwitchQueueKey).values()) {
       if (entry.receipt.state !== 'pending' && entry.receipt.state !== 'preparing') continue;
       if (this.isModelSwitchQuarantined(entry.input.operationId)) continue;
       try { this.admitModelSwitch(entry.input.operationId, true); }
@@ -1100,7 +1084,7 @@ export class AgentPromptService implements IAgentPromptService {
   }
 
   getModelSwitch(operationId: string): ModelSwitchReceipt | undefined {
-    const entry = this.states.get(modelSwitchQueueKey).entries.get(operationId);
+    const entry = this.states.get(modelSwitchQueueKey).get(operationId);
     if (entry === undefined) return undefined;
     if (this.switchFlight?.operationId === operationId) return this.switchFlight.receipt;
     if (entry.receipt.state === 'preparing' || entry.receipt.state === 'completed') return entry.receipt;
@@ -1108,7 +1092,7 @@ export class AgentPromptService implements IAgentPromptService {
   }
 
   listModelSwitches(): ReturnType<IAgentPromptService['listModelSwitches']> {
-    return [...this.states.get(modelSwitchQueueKey).entries.values()].map((entry) => ({
+    return [...this.states.get(modelSwitchQueueKey).values()].map((entry) => ({
       ...entry, receipt: this.getModelSwitch(entry.input.operationId) ?? entry.receipt,
       queueIndex: this.queueOrder.indexOf(modelSwitchQueueId(entry.input.operationId)),
       quarantineReason: this.interruptedCohortSwitchIds.has(entry.input.operationId) ? 'interrupted_turn' : undefined,
@@ -1127,7 +1111,7 @@ export class AgentPromptService implements IAgentPromptService {
       if (input.intent === 'setting' && input.mode !== 'direct') {
         throw new Error2(ErrorCodes.REQUEST_INVALID, 'Only a direct binding change can be applied as a setting.');
       }
-      const existing = this.states.get(modelSwitchQueueKey).entries.get(input.operationId);
+      const existing = this.states.get(modelSwitchQueueKey).get(input.operationId);
       if (existing !== undefined) {
         if (existing.input.model !== input.model || existing.input.mode !== input.mode || existing.input.thinking !== input.thinking || existing.input.intent !== input.intent) {
           throw new Error2(ErrorCodes.REQUEST_INVALID, 'This operationId already belongs to another model switch.');
@@ -1138,7 +1122,7 @@ export class AgentPromptService implements IAgentPromptService {
       await this.profile.validateModelSwitchTarget(input.model, input.thinking);
       const placement = input.intent === 'setting' && this.queueOrder.length === 0 ? 'setting' as const : undefined;
       if (placement === 'setting') {
-        for (const entry of this.states.get(modelSwitchQueueKey).entries.values()) {
+        for (const entry of this.states.get(modelSwitchQueueKey).values()) {
           if (entry.placement !== 'setting' || this.getModelSwitch(entry.input.operationId)?.state !== 'pending') continue;
           await this.dispatcher.dispatch(new ModelSwitchQueueStatus({ operationId: entry.input.operationId, receipt: { ...entry.receipt, state: 'cancelled' } }));
         }
@@ -1211,7 +1195,7 @@ export class AgentPromptService implements IAgentPromptService {
   }
 
   private requireModelSwitch(operationId: string) {
-    const entry = this.states.get(modelSwitchQueueKey).entries.get(operationId);
+    const entry = this.states.get(modelSwitchQueueKey).get(operationId);
     if (entry === undefined) throw new Error2(ErrorCodes.REQUEST_INVALID, `Model switch ${operationId} does not exist.`);
     return entry;
   }
@@ -1343,7 +1327,7 @@ export class AgentPromptService implements IAgentPromptService {
             signal: flight.controller.signal,
             boundary,
             onSummarizing: summarizing === undefined ? undefined : async (prepared) => {
-              const current = this.states.get(modelSwitchQueueKey).entries.get(operationId);
+              const current = this.states.get(modelSwitchQueueKey).get(operationId);
               if (current !== undefined && prepared.toModel !== current.receipt.toModel) {
                 await this.dispatcher.dispatch(new ModelSwitchQueued({
                   entry: { ...current, receipt: prepared },
@@ -1980,7 +1964,7 @@ export class AgentPromptService implements IAgentPromptService {
       active: this.active === undefined ? undefined : snapshot(this.active),
       pending: this.pending.map((item) => ({ ...snapshot(item), queueIndex: this.queueOrder.indexOf(item.id),
         deliveryState: this.lookup(item.id)?.steerAccepted ? 'accepted' : undefined })),
-      modelSwitches: this.states.get(modelSwitchQueueKey).entries.size === 0 ? undefined : this.listModelSwitches(),
+      modelSwitches: this.states.get(modelSwitchQueueKey).size === 0 ? undefined : this.listModelSwitches(),
       launching: this.launchingPrompt === undefined ? undefined : snapshot(this.launchingPrompt.record),
       hold: this.queueHold(),
     };
@@ -1988,7 +1972,7 @@ export class AgentPromptService implements IAgentPromptService {
 
   hasQueuedWork(): boolean {
     if (this.queueOrder.length > 0) return true;
-    for (const { receipt } of this.states.get(modelSwitchQueueKey).entries.values()) {
+    for (const { receipt } of this.states.get(modelSwitchQueueKey).values()) {
       if (receipt.state === 'pending' || receipt.state === 'preparing') return true;
     }
     return false;
@@ -1998,7 +1982,7 @@ export class AgentPromptService implements IAgentPromptService {
     if (this.restoredDormant) return false;
     if (this.switchFlight !== undefined) return true;
     if (this.pending.some((item) => !this.isPromptQuarantined(item))) return true;
-    for (const entry of this.states.get(modelSwitchQueueKey).entries.values()) {
+    for (const entry of this.states.get(modelSwitchQueueKey).values()) {
       if ((entry.receipt.state === 'pending' || entry.receipt.state === 'preparing') &&
           !this.isModelSwitchQuarantined(entry.input.operationId)) {
         return true;
@@ -2031,7 +2015,7 @@ export class AgentPromptService implements IAgentPromptService {
     const existingPrompt = this.pending.find((item) => item.id === existingReady);
     if (existingPrompt === undefined) {
       const switchId = existingReady.startsWith(MODEL_SWITCH_QUEUE_PREFIX) ? existingReady.slice(MODEL_SWITCH_QUEUE_PREFIX.length) : undefined;
-      const entry = switchId === undefined ? undefined : this.states.get(modelSwitchQueueKey).entries.get(switchId);
+      const entry = switchId === undefined ? undefined : this.states.get(modelSwitchQueueKey).get(switchId);
       return entry?.placement !== 'setting';
     }
     const existingCronPriority = existingPrompt.message.origin?.kind === 'cron_job' &&
@@ -2055,7 +2039,7 @@ export class AgentPromptService implements IAgentPromptService {
   }
 
   private nextReadyQueueId(): string | undefined {
-    const setting = [...this.states.get(modelSwitchQueueKey).entries.values()].find(entry =>
+    const setting = [...this.states.get(modelSwitchQueueKey).values()].find(entry =>
       entry.placement === 'setting' && (entry.receipt.state === 'pending' || entry.receipt.state === 'preparing') &&
       (!this.isModelSwitchQuarantined(entry.input.operationId) || this.immediateModelSwitchIds.has(entry.input.operationId)));
     if (setting !== undefined) return modelSwitchQueueId(setting.input.operationId);
@@ -2129,7 +2113,7 @@ export class AgentPromptService implements IAgentPromptService {
   }
 
   setEditHold(promptId: string, held: boolean): void {
-    if (!this.pending.some((item) => item.id === promptId) && this.states.get(modelSwitchQueueKey).entries.has(promptId)) promptId = modelSwitchQueueId(promptId);
+    if (!this.pending.some((item) => item.id === promptId) && this.states.get(modelSwitchQueueKey).has(promptId)) promptId = modelSwitchQueueId(promptId);
     if (!held) {
       if (this.editHold?.promptId !== promptId) return;
       this.releaseEditHold();
@@ -2215,7 +2199,7 @@ export class AgentPromptService implements IAgentPromptService {
 
   private isQueuedModelSwitch(id: string): boolean {
     if (!id.startsWith(MODEL_SWITCH_QUEUE_PREFIX)) return false;
-    const entry = this.states.get(modelSwitchQueueKey).entries.get(id.slice(MODEL_SWITCH_QUEUE_PREFIX.length));
+    const entry = this.states.get(modelSwitchQueueKey).get(id.slice(MODEL_SWITCH_QUEUE_PREFIX.length));
     return entry?.receipt.state === 'pending' || entry?.receipt.state === 'preparing';
   }
 
@@ -2355,7 +2339,7 @@ export class AgentPromptService implements IAgentPromptService {
     const queueIndex = new Map(persisted.order.map((id, index) => [id, index]));
     this.pending.sort((left, right) =>
       (queueIndex.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (queueIndex.get(right.id) ?? Number.MAX_SAFE_INTEGER));
-    for (const entry of this.states.get(modelSwitchQueueKey).entries.values()) {
+    for (const entry of this.states.get(modelSwitchQueueKey).values()) {
       if (entry.receipt.state !== 'pending' && entry.receipt.state !== 'preparing') continue;
       if (interruptedTurn) {
         this.interruptedCohortSwitchIds.add(entry.input.operationId);
@@ -3544,7 +3528,7 @@ export class AgentPromptService implements IAgentPromptService {
     this.syncEditHold();
     if (!this.restoredDormant) return;
     const hasPendingNonQuarantined = this.pending.some((item) => !this.isPromptQuarantined(item)) ||
-      [...this.states.get(modelSwitchQueueKey).entries.values()].some((entry) =>
+      [...this.states.get(modelSwitchQueueKey).values()].some((entry) =>
         (entry.receipt.state === 'pending' || entry.receipt.state === 'preparing') &&
         !this.isModelSwitchQuarantined(entry.input.operationId));
     if (!hasPendingNonQuarantined && this.recoveryFlight === undefined) {
@@ -3684,7 +3668,7 @@ export class AgentPromptService implements IAgentPromptService {
       if (existingReceipt !== undefined && existingReceipt.fingerprint !== retryFingerprint) {
         throw new Error2(ErrorCodes.PROMPT_ID_CONFLICT, `prompt_id '${promptId}' is already in use`);
       }
-      if (existingReceipt === undefined && this.states.get(promptAdmissionKey).has(promptId)) {
+      if (existingReceipt === undefined && this.states.get(promptAdmissionKey).has(promptId) && !this.states.get(promptIdentityKey).has(promptId)) {
         throw new Error2(
           ErrorCodes.PROMPT_ID_CONFLICT,
           `prompt_id '${promptId}' was accepted without a replayable receipt; inspect the child before resubmitting`,

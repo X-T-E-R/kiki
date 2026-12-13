@@ -500,7 +500,7 @@ export function isReleasable(handle: IAgentScopeHandle): boolean {
     const promptService = handle.accessor.get(IAgentPromptService);
     if (promptService.hasQueuedWork() || promptService.hasActivePendingWork()) return false;
     const prompts = promptService.list();
-    if (prompts.active !== undefined || prompts.launching !== undefined || prompts.pending.length > 0) return false;
+    if (prompts.active !== undefined || prompts.launching !== undefined) return false;
     if (handle.accessor.get(IAgentTaskService).list(true).length > 0) return false;
     return true;
   } catch {

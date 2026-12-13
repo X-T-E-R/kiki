@@ -1,4 +1,5 @@
-import { createDecorator, type ServiceIdentifier } from '#/_base/di/instantiation';
+import { createDecorator, ref, type LiveRef, type ServiceIdentifier } from '#/_base/di/instantiation';
+import { ILogService } from '#/_base/log/log';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { configuredRoots } from '#/app/skillCatalog/skillRoots';
 import { ISkillDiscovery } from '#/app/skillCatalog/skillDiscovery';
@@ -26,13 +27,15 @@ export class ExplicitFileSkillSource implements IExplicitFileSkillSource {
     @ISkillDiscovery private readonly discovery: ISkillDiscovery,
     @IWorkspaceContext private readonly workspace: IWorkspaceContext,
     @IBootstrapService private readonly bootstrap: IBootstrapService,
+    @ref(ILogService) private readonly logRef?: LiveRef<ILogService>,
   ) {}
 
-  async load(warn?: (message: string) => void): Promise<SkillContribution> {
+  async load(): Promise<SkillContribution> {
     const explicitDirs = this.bootstrap.args.skillDirs ?? [];
     if (explicitDirs.length === 0) {
       return { skills: [] };
     }
+    const warn = (message: string) => this.logRef?.current?.warn(`skill source "${this.id}": ${message}`);
     return this.discovery.discover(
       await configuredRoots(explicitDirs, this.workspace.cwd, this.bootstrap.osHomeDir, 'user', warn),
     );

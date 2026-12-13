@@ -38,7 +38,6 @@ export interface McpRegistryQuery {
    * so a write never proceeds against an unknown configuration state.
    */
   readonly strict?: boolean;
-  readonly onPluginLayerFailure?: () => void;
 }
 
 export interface IMcpRegistryService {

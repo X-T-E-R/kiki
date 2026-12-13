@@ -987,11 +987,7 @@ describe('identifyPoisonedMediaUrls', () => {
   });
 
   it.each([
-    'Invalid audio format: audio_url must be non-empty',
     'Unable to process audio: malformed request',
-    'Unable to process audio: session expired',
-    'Unable to process audio: corrupt request headers',
-    'Invalid audio format: model no longer available',
     'Audio file is invalid for this model: unsupported audio format.',
   ])('only isolates ambiguous request failures: %s', (message) => {
     const error = media400(message, { error: { code: 'invalid_audio_format', message } });
@@ -999,14 +995,8 @@ describe('identifyPoisonedMediaUrls', () => {
   });
 
   it.each([
-    'Invalid audio format: audio_url must be non-empty',
-    'Unable to process audio: malformed request',
-    'Audio file is invalid for this model: unsupported audio format.',
     'Invalid audio data: this model only accepts MP3.',
     'This model does not support audio input.',
-    'Invalid audio format: WAV is not supported by this model.',
-    'Invalid audio data: this model does not support WAV.',
-    'Invalid audio format: audio_url must be a string.',
     'media_type mismatch: expected audio/wav but received audio/aac',
   ])('isolates only the named URL on incompatible requests: %s', (message) => {
     const error = media400(message, { error: { code: 'invalid_audio_format', message, audio_url: 'b' } });

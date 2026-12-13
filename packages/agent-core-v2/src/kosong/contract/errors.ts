@@ -264,61 +264,26 @@ const IMAGE_FORMAT_PROVIDER_MESSAGE_PATTERNS = [
   /invalid data url for image/,
 ] as const;
 
-const IMAGE_FORMAT_STATUS_MESSAGE_PATTERNS = [
-  /unsupported image (?:url|format|type)/,
-  /does not represent a valid image/,
-  /could not (?:process|decode) (?:the |input )?image/,
-  /unable to process (?:the |input )?image/,
-  /failed to decode (?:the )?image/,
-  /invalid image(?: data| type| format)?/,
-] as const;
-
 const MEDIA_TYPE_FIELD_PATTERN = /(?:media|mime)_?type/;
 
-const MEDIA_CORRUPTION_EVIDENCE_PATTERNS = [
+const MEDIA_CORRUPTION_PATTERNS = [
   /\binvalid (?:image|video|audio|media) (?:data|bytes)\b/i,
   /\b(?:image|video|audio|media)(?:\s+(?:data|file|bytes))?\s+is\s+(?:empty|corrupt(?:ed)?|malformed|invalid)\b/i,
   /\b(?:could not|failed to) decode (?:the )?(?:input )?(?:image|video|audio|media)\b/i,
   /\b(?:image|video|audio|media)(?:[ _](?:file(?: reference)?|url|uri|reference))?\s+(?:(?:is|has)\s+)?(?:expired|no longer available|cannot be retrieved)\b/i,
 ] as const;
 
-const PROVIDER_INVALID_MEDIA_PATTERNS = [
-  ...MEDIA_CORRUPTION_EVIDENCE_PATTERNS,
-  /\binvalid_media\b/i,
-  /could not process (?:the |input )?(?:image|video|audio|media)/i,
-  /unable to process (?:the |input )?(?:image|video|audio|media)/i,
-  /invalid_(?:image|video|audio|media)_format/i,
-  /does not represent a valid (?:image|video|audio|media)/i,
-  /unsupported (?:image|video|audio|media) (?:url|format|type)/i,
-  /invalid (?:image|video|audio|media)(?: data| type| format)?/i,
-] as const;
+const MEDIA_REJECTION_PATTERN =
+  /\b(?:invalid_media|invalid_(?:image|video|audio|media)_format|(?:unsupported|invalid) (?:image|video|audio|media)(?: (?:url|format|type|data|bytes))?|does not represent a valid (?:image|video|audio|media)|(?:could not|unable to|failed to) (?:process|decode) (?:the |input )?(?:image|video|audio|media))\b/i;
 
-const PROVIDER_NON_MEDIA_REJECTION_PATTERNS = [
-  /(?:unsupported|invalid|rejected)\s+content-encoding/i,
-  /\b(?:gzip|deflate|zstd|dcz)\b/i,
-  /(?:http|status(?:\s+code)?)\s*415\b/i,
-  /^415\b/,
-  /context length/i,
-  /context window/i,
-  /too many tokens/i,
-  /maximum context/i,
-  /token limit/i,
-] as const;
+const NON_MEDIA_REJECTION_PATTERN =
+  /(?:unsupported|invalid|rejected)\s+content-encoding|\b(?:gzip|deflate|zstd|dcz)\b|(?:^|(?:http|status(?:\s+code)?)\s*)415\b|context (?:length|window)|too many tokens|maximum context|token limit/i;
 
-const MEDIA_CAPABILITY_REJECTION_PATTERNS = [
-  /not support audio input/i,
-  /audio input (?:is )?not supported/i,
-  /modalit(?:y|ies)\s+(?:is\s+|are\s+)?(?:not\s+(?:supported|enabled)|unsupported)/i,
-  /does not support (?:the )?(?:audio|input audio)/i,
-] as const;
+const MEDIA_CAPABILITY_PATTERN =
+  /(?:not|does not) support (?:the )?(?:audio|input audio)|audio input (?:is )?not supported|modalit(?:y|ies)\s+(?:is\s+|are\s+)?(?:not\s+(?:supported|enabled)|unsupported)/i;
 
-const MEDIA_INCOMPATIBILITY_PATTERNS = [
-  /\bunsupported[ _](?:(?:image|video|audio|media|mime)[ _])?(?:format|type|codec|encoding|url)\b/i,
-  /\b(?:not supported|does not (?:support|accept)|incompatible|invalid for this model|only (?:accepts?|supports?))\b/i,
-  /\b(?:media|mime)[ _]?type mismatch\b/i,
-  /\b(?:malformed (?:request|payload)|(?:missing|unknown|unexpected|required) (?:field|parameter))\b/i,
-  /\b(?:audio|image|video|media)[ _]?url\b["'`]? (?:is required|must be|should be|expected)\b/i,
-] as const;
+const MEDIA_INCOMPATIBILITY_PATTERN =
+  /\b(?:unsupported[ _](?:(?:image|video|audio|media|mime)[ _])?(?:format|type|codec|encoding|url)|not supported|does not (?:support|accept)|incompatible|invalid for this model|only (?:accepts?|supports?)|(?:media|mime)[ _]?type mismatch|malformed (?:request|payload)|(?:audio|image|video|media)[ _]?url["'`]? (?:is required|must be|should be|expected))\b/i;
 
 function serializedProviderErrorText(current: object, details: Readonly<Record<string, unknown>>): string {
   const message = current instanceof Error ? current.message : '';
@@ -339,8 +304,8 @@ export function isImageFormatError(error: unknown): boolean {
     if (error.statusCode !== 400) return false;
     const lowerMessage = error.message.toLowerCase();
     return (
-      IMAGE_FORMAT_STATUS_MESSAGE_PATTERNS.some((pattern) => pattern.test(lowerMessage)) ||
-      (MEDIA_TYPE_FIELD_PATTERN.test(lowerMessage) && lowerMessage.includes('image'))
+      lowerMessage.includes('image') &&
+      (MEDIA_REJECTION_PATTERN.test(lowerMessage) || MEDIA_TYPE_FIELD_PATTERN.test(lowerMessage))
     );
   }
   if (error instanceof ChatProviderError) {
@@ -434,7 +399,7 @@ function providerMediaRejection(error: unknown) {
     const code = readProviderErrorIdentifier(details['upstreamErrorCode']);
     const type = readProviderErrorIdentifier(details['upstreamErrorType']);
     const combined = `${serializedProviderErrorText(current, details)} ${code ?? ''} ${type ?? ''}`;
-    if (PROVIDER_NON_MEDIA_REJECTION_PATTERNS.some((pattern) => pattern.test(combined))) return undefined;
+    if (NON_MEDIA_REJECTION_PATTERN.test(combined)) return undefined;
     for (const field of providerMediaUrlDetails(details['upstreamDetails'])) {
       for (const url of Object.values(field)) urls.add(url);
     }
@@ -443,11 +408,13 @@ function providerMediaRejection(error: unknown) {
     }
     const status = current instanceof APIStatusError ? current.statusCode : details['statusCode'] ?? details['upstreamStatus'];
     const badRequest = status === 400 || /\bINVALID_ARGUMENT\b/i.test(combined);
-    capability ||= MEDIA_CAPABILITY_REJECTION_PATTERNS.some((pattern) => pattern.test(combined));
-    incompatible ||= MEDIA_INCOMPATIBILITY_PATTERNS.some((pattern) => pattern.test(combined));
-    corrupt ||= MEDIA_CORRUPTION_EVIDENCE_PATTERNS.some((pattern) => pattern.test(combined));
+    const hasCorruption = MEDIA_CORRUPTION_PATTERNS.some((pattern) => pattern.test(combined));
+    capability ||= MEDIA_CAPABILITY_PATTERN.test(combined);
+    incompatible ||= MEDIA_INCOMPATIBILITY_PATTERN.test(combined);
+    corrupt ||= hasCorruption;
     invalid ||= isImageFormatError(current) || (badRequest && (
-      PROVIDER_INVALID_MEDIA_PATTERNS.some((pattern) => pattern.test(combined)) ||
+      hasCorruption ||
+      MEDIA_REJECTION_PATTERN.test(combined) ||
       (MEDIA_TYPE_FIELD_PATTERN.test(combined.toLowerCase()) && /\b(?:image|video|audio|media)\b/i.test(combined)) ||
       ((capability || incompatible) && urls.size > 0)
     ));

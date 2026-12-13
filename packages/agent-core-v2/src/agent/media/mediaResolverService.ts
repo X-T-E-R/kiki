@@ -175,7 +175,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
       return cached;
     }
     const outcome = await prepareResponsesAudio(bytes, mimeType, durationSecondsHint, inputTruncated, signal);
-    if (!outcome.ok && (outcome.rejection === 'unconvertible' || outcome.rejection === 'unknown_duration')) return outcome;
+    if (!outcome.ok && outcome.rejection === 'unconvertible') return outcome;
     this.responsesAudioMemo.delete(key);
     this.responsesAudioMemo.set(key, outcome);
     if (this.responsesAudioMemo.size > RESPONSES_AUDIO_MEMO_CAPACITY) {
@@ -1405,11 +1405,10 @@ type ResponsesAudioRejection =
   | 'unconvertible'
   | 'too_large'
   | 'too_long'
-  | 'unknown_duration'
   | 'truncated_unverifiable';
 
 type ResponsesAudioOutcome =
-  | { readonly ok: true; readonly data: Uint8Array; readonly mimeType: string; readonly durationSeconds: number }
+  | { readonly ok: true; readonly data: Uint8Array; readonly mimeType: string; readonly durationSeconds?: number }
   | { readonly ok: false; readonly rejection: ResponsesAudioRejection };
 
 function responsesAudioRejectionText(rejection: ResponsesAudioRejection): string {
@@ -1420,8 +1419,6 @@ function responsesAudioRejectionText(rejection: ResponsesAudioRejection): string
       return RESPONSES_AUDIO_TOO_LARGE_TEXT;
     case 'too_long':
       return RESPONSES_AUDIO_TOO_LONG_TEXT;
-    case 'unknown_duration':
-      return '[audio omitted: the audio duration is unverifiable; check ffprobe or supply a file with a readable duration]';
     case 'truncated_unverifiable':
       return TRUNCATED_AUDIO_OMITTED_TEXT;
   }
@@ -1485,9 +1482,8 @@ async function prepareResponsesAudio(
   if (durationSeconds === undefined) {
     durationSeconds = await probeAudioDurationSeconds(data, emittedMime, { signal });
     signal?.throwIfAborted();
-    if (durationSeconds === undefined) return { ok: false, rejection: 'unknown_duration' };
   }
-  if (durationSeconds > RESPONSES_AUDIO_MAX_DURATION_SECONDS) {
+  if (durationSeconds !== undefined && durationSeconds > RESPONSES_AUDIO_MAX_DURATION_SECONDS) {
     return { ok: false, rejection: 'too_long' };
   }
   return { ok: true, data, mimeType: emittedMime, durationSeconds };
