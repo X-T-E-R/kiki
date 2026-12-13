@@ -4,7 +4,7 @@ import { resolveKikiHome } from '#/app/bootstrap/bootstrap';
 import { findGitWorkTree } from '#/app/git/workTree';
 import { resolvePath } from '#/_base/utils/paths';
 import { ErrorCodes, Error2 } from '#/errors';
-import { McpServerConfigSchema, type McpServerConfig } from '#/mcpCore/config-schema';
+import { describeMcpSchemaError, McpServerConfigSchema, type McpServerConfig } from '#/mcpCore/config-schema';
 import type { IHostFileSystem } from '#/os/interface/hostFileSystem';
 import { OsFsErrors, HostFsError } from '#/os/interface/hostFsErrors';
 
@@ -113,14 +113,14 @@ export function parseMcpJsonTextTolerant(
   let data: unknown;
   try {
     data = JSON.parse(text);
-  } catch (error: unknown) {
-    warn(`invalid JSON (${describeError(error)}); skipping this layer`);
+  } catch {
+    warn('invalid JSON; skipping this layer');
     return { servers: {}, warnings };
   }
   try {
     return { servers: parseMcpJsonServers(data, warn), warnings };
-  } catch (error: unknown) {
-    warn(`invalid MCP server config (${describeError(error)}); skipping this layer`);
+  } catch {
+    warn('invalid MCP server config; skipping this layer');
     return { servers: {}, warnings };
   }
 }
@@ -199,25 +199,19 @@ async function readMcpJson(
   let data: unknown;
   try {
     data = JSON.parse(text);
-  } catch (error: unknown) {
+  } catch {
     if (tolerant) {
-      warn(`invalid JSON (${describeError(error)}); skipping this layer`);
+      warn('invalid JSON; skipping this layer');
       return {};
     }
-    throw new Error2(
-      ErrorCodes.CONFIG_INVALID,
-      `Invalid JSON in ${filePath}: ${describeError(error)}`,
-      {
-        cause: error,
-      },
-    );
+    throw new Error2(ErrorCodes.CONFIG_INVALID, `Invalid JSON in ${filePath}`);
   }
 
   try {
     return normalizeMcpServers(parseMcpJsonServers(data, tolerant ? warn : undefined), options);
   } catch (error: unknown) {
     if (tolerant) {
-      warn(`invalid MCP server config (${describeError(error)}); skipping this layer`);
+      warn('invalid MCP server config; skipping this layer');
       return {};
     }
     throw new Error2(
@@ -244,15 +238,12 @@ function parseMcpJsonServers(
   }
   return Object.fromEntries(
     Object.entries(raw).flatMap(([name, value]): readonly [string, McpServerConfig][] => {
-      if (warn !== undefined) {
-        const parsed = McpServerConfigSchema.safeParse(value);
-        if (!parsed.success) {
-          warn(`skipping server "${name}" (${describeError(parsed.error)})`);
-          return [];
-        }
-        return [[name, parsed.data]];
-      }
-      return [[name, McpServerConfigSchema.parse(value)]];
+      const parsed = McpServerConfigSchema.safeParse(value);
+      if (parsed.success) return [[name, parsed.data]];
+      const reason = `server "${name}" (${describeMcpSchemaError(parsed.error)})`;
+      if (warn === undefined) throw new Error(reason);
+      warn(`skipping ${reason}`);
+      return [];
     }),
   );
 }

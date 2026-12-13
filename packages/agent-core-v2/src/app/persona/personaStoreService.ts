@@ -231,6 +231,18 @@ export class PersonaStore extends Disposable implements IPersonaStore {
     return state;
   }
 
+  async releaseHomeSession(id: string, sessionId: string): Promise<void> {
+    assertPersonaId(id);
+    const released = await this.withLock(id, async () => {
+      const current = await this.readState(id);
+      if (current.homeSessionId !== sessionId) return false;
+      const { homeSessionId: _home, ...next } = current;
+      await this.writeJson(id, STATE_FILE, next, 8 * 1024);
+      return true;
+    });
+    if (released) this.changeEmitter.fire();
+  }
+
   async getState(id: string): Promise<PersonaState> {
     assertPersonaId(id);
     if (await this.get(id) === undefined) throw new Error(`Persona not found: ${id}`);

@@ -36,7 +36,7 @@ import { createMcpAuthTool } from '#/agent/mcp/tools/auth';
 import { createMcpTool } from '#/agent/mcp/tools/mcp';
 import { IAgentRuntimeService, inspectAgentWorkspaceRoots } from '#/agent/runtimeBinding/agentRuntime';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
-import { ISessionMcpHandle } from '#/session/mcp/sessionMcpHandle';
+import { ISessionMcpHandle, type SessionMcpSelection } from '#/session/mcp/sessionMcpHandle';
 import { ISessionEphemeralMcpInherit, ISessionEphemeralMcpServers } from '#/session/mcp/ephemeralMcpServers';
 import { ISessionWorkspaceContext } from '#/session/workspaceContext/workspaceContext';
 import type { McpServerEntry } from '#/mcpCore/connection-manager';
@@ -94,11 +94,10 @@ export class AgentMcpService extends Service implements IAgentMcpService {
   private readonly pendingDiscoveries: Array<() => void> = [];
   private readonly refreshErrors = new Map<string, string>();
   private readonly reconnectableServerTools = new Map<string, readonly string[]>();
-  private readonly sessionOverrides: Map<string, Exclude<McpSessionOverrideValue, 'inherit'>>;
-  private readonly sessionServerKeys = new Map<string, string>();
-  private readonly sessionOverridesLoaded: Promise<void>;
-  private readonly sessionOverridesReady: Promise<void>;
-  private readonly sessionOverridesReadyGuarded: Promise<void>;
+  private readonly selection: SessionMcpSelection;
+  private sessionServerKeys?: ReadonlyMap<string, string>;
+  private selectionReady?: Promise<void>;
+  private pluginCatalogPending = false;
   private readonly mcpReadyGuarded: Promise<void>;
   private overrideWrites: Promise<void> = Promise.resolve();
 
@@ -118,6 +117,7 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     @IConfigService private readonly configService: IConfigService,
     @IMcpRegistryService private readonly serverRegistry: IMcpRegistryService,
     @ref(IAgentToolPolicyService) private readonly toolPolicy: LiveRef<IAgentToolPolicyService>,
+    @ref(IAtomicDocumentStore) private readonly documents: LiveRef<IAtomicDocumentStore>,
     @ref(IComputerAdmissionService) private readonly computerAdmission?: LiveRef<IComputerAdmissionService>,
     @ref(IAgentScopeContext) private readonly agentScope?: LiveRef<IAgentScopeContext>,
     @ref(ISessionEphemeralMcpServers) private readonly ephemeralMcpServers?: LiveRef<Readonly<Record<string, McpServerConfig>>>,
@@ -134,24 +134,13 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     this.mcpReadyGuarded = this.mcpHandle.ready.catch((error: unknown) => {
       onUnexpectedError(error);
     });
-    this.sessionOverrides = mcpHandle.selection?.overrides ?? new Map();
-    this.sessionOverridesLoaded = reportOnce(mcpHandle.selection?.loaded ?? this.loadSessionOverrides());
-    if (mcpHandle.selection !== undefined) mcpHandle.selection.loaded = this.sessionOverridesLoaded;
-    this.sessionOverridesReady = this.sessionOverridesLoaded.then(async () => {
-      if (this.closing) return;
-      await this.mcpReadyGuarded;
-      if (this.closing) return;
-      await this.restoreSessionOverrides().catch((error: unknown) => {
-        onUnexpectedError(error);
-      });
-    });
-    this.sessionOverridesReadyGuarded = this.sessionOverridesReady.catch((error: unknown) => {
-      onUnexpectedError(error);
-    });
+    this.selection = mcpHandle.selection ?? { overrides: new Map() };
+    if (mcpHandle.selection === undefined && this.documents.current === undefined) this.sessionServerKeys = new Map();
     this.states.contributeState(mcpDiscoveryKey);
     this.states.contributeState(mcpMcpToolsByServerKey);
     this.states.contributeState(mcpDiscoveryWritesReadyKey);
     this.attachMcpTools();
+    void this.ensureSessionSelection();
     if (this.configService.onDidSectionChange !== undefined) {
       this.externalSubscriptions.add(this.configService.onDidSectionChange((event) => {
         if (this.closing || event.domain !== COMPUTER_CONFIG_SECTION) return;
@@ -210,7 +199,7 @@ export class AgentMcpService extends Service implements IAgentMcpService {
       : policy.load(this.sessionContext.sessionId).catch(() => undefined);
     const ready = Promise.all([
       this.mcpReadyGuarded,
-      this.sessionOverridesReadyGuarded,
+      this.ensureSessionSelection(),
       document,
     ]).then(() => undefined);
     return signal === undefined ? ready : abortable(ready, signal);
@@ -241,7 +230,7 @@ export class AgentMcpService extends Service implements IAgentMcpService {
   }
 
   resolved(name: string) {
-    return this.mcpHandle.connectionManager.resolved(name);
+    return this.sessionServerOff(name) ? undefined : this.mcpHandle.connectionManager.resolved(name);
   }
 
   getRemoteServerUrl(name: string) {
@@ -274,10 +263,10 @@ export class AgentMcpService extends Service implements IAgentMcpService {
   }
 
   async listMcpSessionCapabilities(): Promise<readonly McpSessionCapability[]> {
-    await this.sessionOverridesLoaded;
+    await this.ensureOverridesLoaded();
     const registry = this.serverRegistry;
     if (registry === undefined) return [];
-    const catalog = await registry.list({ cwd: this.workspaceCwd() });
+    const catalog = await this.readSessionCatalog(registry);
     const effective = effectiveEntries(catalog);
     return catalog.map((entry) => this.toSessionCapability(entry, effective.get(entry.name)));
   }
@@ -290,13 +279,14 @@ export class AgentMcpService extends Service implements IAgentMcpService {
 
   async refreshCapabilities(): Promise<void> {
     await this.waitForInitialLoad();
+    await this.ensureOverridesLoaded();
     const registry = this.serverRegistry;
     if (registry !== undefined) {
-      const catalog = await registry.list({ cwd: this.workspaceCwd() });
+      const catalog = await this.readSessionCatalog(registry);
       this.updateSessionServerKeys(catalog);
       const effective = effectiveEntries(catalog);
       for (const entry of catalog) {
-        const override = this.sessionOverrides.get(mcpLocatorKey(toMcpLocator(entry)));
+        const override = this.selection.overrides.get(mcpLocatorKey(toMcpLocator(entry)));
         if (!sameRegistryEntry(entry, effective.get(entry.name))) continue;
         if (override === 'off') {
           this.mcpHandle.setServerEnabled?.(entry.name, false);
@@ -334,8 +324,9 @@ export class AgentMcpService extends Service implements IAgentMcpService {
 
   private async applyMcpSessionOverride(input: McpSessionOverride): Promise<McpSessionCapability> {
     await this.waitForInitialLoad();
+    await this.ensureOverridesLoaded();
     const registry = this.requireServerRegistry();
-    const catalog = await registry.list({ cwd: this.workspaceCwd() });
+    const catalog = await this.readSessionCatalog(registry);
     this.updateSessionServerKeys(catalog);
     const selected = catalog.find((entry) => sameMcpLocator(toMcpLocator(entry), input.locator));
     if (selected === undefined) {
@@ -399,16 +390,64 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     }
   }
 
-  private updateSessionServerKeys(catalog: readonly McpRegistryEntry[]): void {
-    this.sessionServerKeys.clear();
-    for (const entry of effectiveEntries(catalog).values()) {
-      this.sessionServerKeys.set(entry.name, mcpLocatorKey(toMcpLocator(entry)));
+  private ensureOverridesLoaded(): Promise<void> {
+    if (this.selection.loaded !== undefined) return this.selection.loaded;
+    const load = this.loadSessionOverrides().catch((error: unknown) => {
+      if (this.selection.loaded === load) this.selection.loaded = undefined;
+      throw error;
+    });
+    this.selection.loaded = load;
+    return load;
+  }
+
+  private ensureSessionSelection(): Promise<void> {
+    if (this.closing) return Promise.resolve();
+    return this.selectionReady ??= this.restoreSessionOverrides().catch((error: unknown) => {
+      this.selectionReady = undefined;
+      onUnexpectedError(error);
+    });
+  }
+
+  private async readSessionCatalog(registry: IMcpRegistryService): Promise<readonly McpRegistryEntry[]> {
+    try {
+      return await registry.list({
+        cwd: this.workspaceCwd(),
+        onPluginLayerFailure: () => {
+          if (this.closing) return;
+          this.pluginCatalogPending = true;
+          this.selectionReady = undefined;
+          for (const name of this.mcpToolsByServer.keys()) {
+            if (this.unresolvedPlugin(name)) this.unregisterMcpServer(name);
+          }
+        },
+      });
+    } catch (error) {
+      if (!this.closing) {
+        this.sessionServerKeys = undefined;
+        this.selectionReady = undefined;
+        for (const name of this.mcpToolsByServer.keys()) this.unregisterMcpServer(name);
+      }
+      throw error;
     }
   }
 
+  private updateSessionServerKeys(catalog: readonly McpRegistryEntry[]): void {
+    const keys = new Map<string, string>();
+    for (const entry of effectiveEntries(catalog).values()) {
+      keys.set(entry.name, mcpLocatorKey(toMcpLocator(entry)));
+    }
+    this.sessionServerKeys = keys;
+  }
+
+  private unresolvedPlugin(name: string): boolean {
+    return this.pluginCatalogPending && name.startsWith('plugin-') &&
+      !this.sessionServerKeys?.get(name)?.startsWith('global:');
+  }
+
   private sessionServerOff(name: string): boolean {
+    if (this.sessionServerKeys === undefined || this.unresolvedPlugin(name)) return true;
     const key = this.sessionServerKeys.get(name);
-    return key !== undefined && this.sessionOverrides.get(key) === 'off';
+    return key === undefined ? unmappedServerOff(name, this.selection.overrides) : this.selection.overrides.get(key) === 'off';
   }
 
   private async loadSessionOverrides(): Promise<void> {
@@ -417,18 +456,24 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     if (store === undefined || sessionId === undefined) return;
     const persisted = await store.get<unknown>(SESSION_MCP_OVERRIDES_SCOPE, sessionId);
     for (const [key, value] of Object.entries(readSessionOverrides(persisted))) {
-      this.sessionOverrides.set(key, value);
+      this.selection.overrides.set(key, value);
     }
   }
 
   private async restoreSessionOverrides(): Promise<void> {
+    await Promise.all([this.ensureOverridesLoaded(), this.mcpReadyGuarded]);
     if (this.closing) return;
-    const catalog = await this.serverRegistry.list({ cwd: this.workspaceCwd() });
+    const withheld = this.sessionServerKeys === undefined || this.pluginCatalogPending;
+    const catalog = await this.readSessionCatalog(this.serverRegistry);
     if (this.closing) return;
     this.updateSessionServerKeys(catalog);
+    if (this.selectionReady !== undefined) this.pluginCatalogPending = false;
+    if (withheld) {
+      for (const entry of this.list()) this.handleMcpServerStatusChange(entry);
+    }
     const effective = effectiveEntries(catalog);
     for (const entry of catalog) {
-      const override = this.sessionOverrides.get(mcpLocatorKey(toMcpLocator(entry)));
+      const override = this.selection.overrides.get(mcpLocatorKey(toMcpLocator(entry)));
       if (override === undefined || !sameRegistryEntry(entry, effective.get(entry.name))) continue;
       if (override === 'on') await this.enableSessionServer(entry);
       else {
@@ -445,8 +490,8 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     const store = this.atomicDocumentStore();
     const sessionId = this.sessionContext.sessionId;
     if (store === undefined || sessionId === undefined) {
-      if (override === 'inherit') this.sessionOverrides.delete(key);
-      else this.sessionOverrides.set(key, override);
+      if (override === 'inherit') this.selection.overrides.delete(key);
+      else this.selection.overrides.set(key, override);
       return;
     }
     const next = await store.update<unknown>(SESSION_MCP_OVERRIDES_SCOPE, sessionId, (current) => {
@@ -455,18 +500,15 @@ export class AgentMcpService extends Service implements IAgentMcpService {
       else values[key] = override;
       return values;
     });
-    this.sessionOverrides.clear();
+    this.selection.overrides.clear();
     for (const [storedKey, storedValue] of Object.entries(readSessionOverrides(next))) {
-      this.sessionOverrides.set(storedKey, storedValue);
+      this.selection.overrides.set(storedKey, storedValue);
     }
   }
 
   private atomicDocumentStore(): IAtomicDocumentStore | undefined {
-    try {
-      return this.instantiation.invokeFunction((accessor) => accessor.get(IAtomicDocumentStore));
-    } catch {
-      return undefined;
-    }
+    if (this.mcpHandle.selection === undefined) return this.documents.current;
+    return this.instantiation.invokeFunction((accessor) => accessor.get(IAtomicDocumentStore));
   }
 
   private requireServerRegistry(): IMcpRegistryService {
@@ -481,7 +523,7 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     effective?: McpRegistryEntry,
   ): McpSessionCapability {
     const locator = toMcpLocator(entry);
-    const override = this.sessionOverrides.get(mcpLocatorKey(locator)) ?? 'inherit';
+    const override = this.selection.overrides.get(mcpLocatorKey(locator)) ?? 'inherit';
     const managerEntry = sameRegistryEntry(entry, effective)
       ? this.mcpHandle.connectionManager.get(entry.name)
       : undefined;
@@ -530,7 +572,7 @@ export class AgentMcpService extends Service implements IAgentMcpService {
   }
 
   private handleMcpServerStatusChange(entry: McpServerEntry): void {
-    if (this.closing) return;
+    if (this.closing || this.sessionServerKeys === undefined || this.unresolvedPlugin(entry.name)) return;
     if (!this.mcpHandle.isBaselineServer(entry.name)) return;
     if (this.sessionServerOff(entry.name)) {
       this.reconnectableServerTools.delete(entry.name);
@@ -576,6 +618,7 @@ export class AgentMcpService extends Service implements IAgentMcpService {
   private reopenComputerSessions(): void {
     if (this.closing) return;
     for (const [serverName, session] of this.computerSessions) {
+      if (this.sessionServerOff(serverName)) continue;
       const registered = this.registerMcpServer(serverName, session.client, session.tools, session.rawTools, session.enabledNames, session.admitCall);
       void this.dispatcher.dispatch(new ToolListUpdated({
         reason: registered.registered.length > 0 ? 'mcp.connected' : 'mcp.disconnected',
@@ -940,7 +983,7 @@ export function createSessionMcpToolPredicate(
   }
   return (serverName, toolName, discoveredEnabledNames) => {
     if (!known.has(serverName)) {
-      if (overrides?.get(`global:${encodeURIComponent(serverName)}`) === 'off') return false;
+      if (unmappedServerOff(serverName, overrides)) return false;
       return discoveredEnabledNames.includes(toolName);
     }
     const selected = effective.get(serverName);
@@ -1044,6 +1087,16 @@ const SESSION_MCP_OVERRIDES_SCOPE = 'session-mcp-overrides';
 
 type StoredSessionOverride = Exclude<McpSessionOverrideValue, 'inherit'>;
 
+function unmappedServerOff(name: string, overrides?: ReadonlyMap<string, McpSessionOverrideValue>): boolean {
+  if (overrides === undefined) return false;
+  if (overrides.get(mcpLocatorKey({ source: 'global', name })) === 'off') return true;
+  const separator = name.indexOf(':');
+  if (!name.startsWith('plugin-') || separator < 0) return false;
+  return overrides.get(mcpLocatorKey({
+    source: 'plugin', pluginId: name.slice('plugin-'.length, separator), serverName: name.slice(separator + 1),
+  })) === 'off';
+}
+
 function mcpLocatorKey(locator: McpServerLocator): string {
   return locator.source === 'global'
     ? `global:${encodeURIComponent(locator.name)}`
@@ -1144,15 +1197,6 @@ function describeMcpLocator(locator: McpServerLocator): string {
   return locator.source === 'global'
     ? `global:${locator.name}`
     : `plugin:${locator.pluginId}:${locator.serverName}`;
-}
-
-function reportOnce(promise: Promise<unknown>): Promise<void> {
-  return promise.then(
-    () => undefined,
-    (error: unknown) => {
-      onUnexpectedError(error);
-    },
-  );
 }
 
 function readSessionOverrides(value: unknown): Record<string, StoredSessionOverride> {

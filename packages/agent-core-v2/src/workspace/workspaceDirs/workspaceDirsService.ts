@@ -60,17 +60,13 @@ export class WorkspaceDirsService extends Disposable implements IWorkspaceDirs {
       } catch (error) {
         this.log.warn(`local.toml initial load degraded: ${String(error)}`);
       }
-      if (this.trust.isTrusted()) this.watchLocalToml();
     });
     this._register(this.trust.onDidChange(({ trusted }) => {
       if (!trusted) {
         this.fileDirs = [];
         this.onDidChangeEmitter.fire();
       }
-      void this.enqueue(async () => {
-        await this.reloadFromDisk();
-        if (this.trust.isTrusted()) this.watchLocalToml();
-      }).catch((error) => {
+      void this.enqueue(() => this.reloadFromDisk()).catch((error) => {
         this.log.warn(`local.toml trust reload failed: ${String(error)}`);
       });
     }));
@@ -170,10 +166,13 @@ export class WorkspaceDirsService extends Disposable implements IWorkspaceDirs {
       if (this.setFileDirs([])) this.onDidChangeEmitter.fire();
       return;
     }
-    const onDisk = await this.localConfig.readAdditionalDirs(this.workspace.cwd);
+    const onDisk = await this.localConfig.readAdditionalDirs(this.workspace.cwd, async (projectRoot, configPath) => {
+      if (!this.trust.isTrusted()) return;
+      this.projectRoot = projectRoot;
+      this.configPath = configPath;
+      await this.watchLocalToml();
+    });
     if (!this.trust.isTrusted()) return;
-    this.projectRoot = onDisk.projectRoot;
-    this.configPath = onDisk.configPath;
     for (const warning of onDisk.warnings ?? []) {
       this.log.warn(`local.toml: ${warning}`);
     }
@@ -192,7 +191,7 @@ export class WorkspaceDirsService extends Disposable implements IWorkspaceDirs {
     return !sameStringList(before, this.additionalDirs);
   }
 
-  private watchLocalToml(): void {
+  private async watchLocalToml(): Promise<void> {
     if (this.watchingLocalToml) return;
     try {
       const handle = this.fsWatch.watch(this.projectRoot, {
@@ -200,7 +199,6 @@ export class WorkspaceDirsService extends Disposable implements IWorkspaceDirs {
         ignored: subtreeWatchFilter(this.projectRoot, [this.configPath]),
         signal: true,
       });
-      this.watchingLocalToml = true;
       this._register(handle);
       this._register(
         handle.onDidChange(() => {
@@ -211,6 +209,8 @@ export class WorkspaceDirsService extends Disposable implements IWorkspaceDirs {
           }, WATCH_DEBOUNCE_MS);
         }),
       );
+      await handle.ready;
+      this.watchingLocalToml = true;
     } catch (error) {
       this.log.warn(`cannot watch project-local config ${this.configPath}: ${String(error)}`);
     }

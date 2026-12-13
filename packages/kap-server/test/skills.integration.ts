@@ -1,4 +1,5 @@
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { promises as fs } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -9,6 +10,7 @@ import {
   IAgentProfileService,
   IAgentPromptService,
   IAgentSkillService,
+  ILogService,
   IModelCatalogMutationService,
   ISessionManager,
   ISessionSkillCatalog,
@@ -210,6 +212,29 @@ describe('server-v2 /api skills', () => {
   });
 
   describe('GET /api/skills draft catalog', () => {
+    it('keeps global draft commands available after a skill root realpath failure', async () => {
+      const broken = join(home!, 'skills').replaceAll('\\', '/');
+      await seedExplicitSkill(broken, 'broken');
+      await mkdir(join(home!, 'commands'), { recursive: true });
+      await writeFile(join(home!, 'commands', 'notes.md'), 'Discuss these notes.');
+      const warn = vi.spyOn(server!.core.accessor.get(ILogService), 'warn');
+      const resolve = vi.spyOn(fs, 'realpath').mockImplementation(async (path) => {
+        if (path === broken) throw Object.assign(new Error('read failure'), { code: 'EIO' });
+        return realpath(path);
+      });
+      try {
+        const listed = await getJson<{ skills: SkillWire[] }>('/api/skills');
+        expect(listed.body.code, listed.body.msg).toBe(0);
+        expect(listed.body.data.skills.map((skill) => skill.name)).toContain('notes');
+        const warnings = warn.mock.calls.map(([message]) => message).filter((message) => message.includes(broken));
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]).toMatch(/realpath.*EIO/);
+      } finally {
+        resolve.mockRestore();
+        warn.mockRestore();
+      }
+    });
+
     it('lists global user skills and commands before there is a workspace or session', async () => {
       await seedExplicitSkill(join(home!, 'skills'), 'global-review');
       await mkdir(join(home!, 'commands'), { recursive: true });

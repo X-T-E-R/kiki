@@ -24,5 +24,5 @@ export interface ISkillSource {
   readonly id: string;
   readonly priority: number;
   readonly onDidChange?: Event<void>;
-  load(): Promise<SkillContribution>;
+  load(warn?: (message: string) => void): Promise<SkillContribution>;
 }

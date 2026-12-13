@@ -83,6 +83,7 @@ export class McpRegistryService implements IMcpRegistryService {
     const pluginEntries = strict
       ? await this.plugins.mcpServerEntries()
       : await this.plugins.mcpServerEntries().catch((error: unknown) => {
+          query.onPluginLayerFailure?.();
           this.logRef.current?.warn(`mcp registry plugin layer failed: ${String(error)}`);
           return [];
         });

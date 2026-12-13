@@ -98,4 +98,8 @@ export const McpServerConfigSchema = z.preprocess(
 
 export type McpServerConfig = z.infer<typeof McpServerConfigSchema>;
 
+export function describeMcpSchemaError(error: z.ZodError): string {
+  return error.issues.map(({ path, code }) => `${path.join('.') || 'server'}: ${code}`).join('; ');
+}
+
 

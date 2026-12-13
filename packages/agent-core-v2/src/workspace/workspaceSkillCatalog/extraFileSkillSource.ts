@@ -45,11 +45,11 @@ export class ExtraFileSkillSource extends Disposable implements IExtraFileSkillS
     );
   }
 
-  async load(): Promise<SkillContribution> {
+  async load(warn?: (message: string) => void): Promise<SkillContribution> {
     await this.config.ready;
     const extraSkillDirs = this.config.get<ExtraSkillDirsConfig>(EXTRA_SKILL_DIRS_SECTION) ?? [];
     return this.discovery.discover(
-      await configuredRoots(extraSkillDirs, this.workspace.cwd, this.bootstrap.osHomeDir, 'extra'),
+      await configuredRoots(extraSkillDirs, this.workspace.cwd, this.bootstrap.osHomeDir, 'extra', warn),
     );
   }
 }

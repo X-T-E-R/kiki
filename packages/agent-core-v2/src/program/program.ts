@@ -189,6 +189,7 @@ export class Program {
           this.context.cwd,
           this.dependencies.bootstrap.osHomeDir,
           'extra',
+          (message) => this.dependencies.log.warn(message),
         ),
       ),
     ]);

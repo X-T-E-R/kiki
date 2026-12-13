@@ -71,7 +71,7 @@ export class UserFileSkillSource extends Disposable implements IUserFileSkillSou
     }
   }
 
-  async load(): Promise<SkillContribution> {
+  async load(warn?: (message: string) => void): Promise<SkillContribution> {
     await this.watchReady;
     if ((this.bootstrap.args.skillDirs?.length ?? 0) > 0) {
       return { skills: [] };
@@ -82,7 +82,7 @@ export class UserFileSkillSource extends Disposable implements IUserFileSkillSou
           [this.bootstrap.args.userSkillDir],
           this.bootstrap.cwd,
           this.bootstrap.osHomeDir,
-          'user',
+          'user', warn,
         ),
       );
     }
@@ -92,7 +92,7 @@ export class UserFileSkillSource extends Disposable implements IUserFileSkillSou
     const inheritance = resolveSpaceInheritance(this.bootstrap);
     return this.discovery.discover(
       await userRoots(this.bootstrap.homeDir, this.bootstrap.osHomeDir, {
-        mergeAllAvailableSkills,
+        mergeAllAvailableSkills, warn,
         genericRoots: inheritance.genericRoots,
         inheritedHomeDir: inheritance.skills ? inheritance.baseHomeDir : undefined,
       }),

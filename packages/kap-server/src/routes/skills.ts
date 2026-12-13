@@ -579,12 +579,19 @@ async function listGlobalSkills(core: Scope): Promise<readonly SkillDefinition[]
   const bootstrap = core.accessor.get(IBootstrapService);
   const config = core.accessor.get(IConfigService);
   await config.ready;
-  const discovery = new RuntimeSkillDiscovery(core.accessor.get(ILogService), core.accessor.get(IHostFileSystem));
+  const log = core.accessor.get(ILogService);
+  const discovery = new RuntimeSkillDiscovery(log, core.accessor.get(IHostFileSystem));
+  const warnings = new Set<string>();
+  const warn = (message: string) => {
+    if (warnings.has(message)) return;
+    warnings.add(message);
+    log.warn(message);
+  };
   const [builtin, user, explicit, extra] = await Promise.all([
     core.accessor.get(IBuiltinSkillSource).load(),
-    core.accessor.get(IUserFileSkillSource).load(),
-    configuredRoots(bootstrap.args.skillDirs ?? [], bootstrap.cwd, bootstrap.osHomeDir, 'user').then((roots) => discovery.discover(roots)),
-    configuredRoots(config.get<ExtraSkillDirsConfig>(EXTRA_SKILL_DIRS_SECTION) ?? [], bootstrap.cwd, bootstrap.osHomeDir, 'extra').then((roots) => discovery.discover(roots)),
+    core.accessor.get(IUserFileSkillSource).load(warn),
+    configuredRoots(bootstrap.args.skillDirs ?? [], bootstrap.cwd, bootstrap.osHomeDir, 'user', warn).then((roots) => discovery.discover(roots)),
+    configuredRoots(config.get<ExtraSkillDirsConfig>(EXTRA_SKILL_DIRS_SECTION) ?? [], bootstrap.cwd, bootstrap.osHomeDir, 'extra', warn).then((roots) => discovery.discover(roots)),
   ]);
   const catalog = new InMemorySkillCatalog();
   catalog.setDisabledSkills(disabledSkillNames(config));

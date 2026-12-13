@@ -1,8 +1,9 @@
+import { promises as fs } from 'node:fs';
 import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 
 import { join } from 'pathe';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createScopedTestHost, stubPair } from '#/_base/di/test';
 import { createScopedChildHandle } from '#/_base/di/scope';
@@ -52,10 +53,12 @@ import { ExtraFileSkillSource, IExtraFileSkillSource } from '#/workspace/workspa
 import { IWorkspaceRootSkillSource, WorkspaceRootSkillSource } from '#/workspace/workspaceSkillCatalog/rootFileSkillSource';
 import { IPluginSkillSource, PluginSkillSource } from '#/workspace/workspaceSkillCatalog/pluginSkillSource';
 import { ISkillDiscovery } from '#/app/skillCatalog/skillDiscovery';
-import { FileSkillDiscovery } from '#/app/skillCatalog/fileSkillDiscovery';
+import { discoverFileSkills, FileSkillDiscovery } from '#/app/skillCatalog/fileSkillDiscovery';
 import type { SkillRoot } from '#/app/skillCatalog/types';
 import { ILogService } from '#/_base/log/log';
 import { HostFsWatchService } from '#/os/backends/node-local/hostFsWatchService';
+import { HostFileSystem } from '#/os/backends/node-local/hostFsService';
+import { RuntimeSkillDiscovery } from '#/workspace/workspaceSkillCatalog/runtimeSkillDiscovery';
 
 import { stubBootstrap } from '../../app/bootstrap/stubs';
 import { stubFlag } from '../../app/flag/stubs';
@@ -271,6 +274,33 @@ describe('WorkspaceSkillCatalogService', () => {
     registerScopedService('program', IPluginSkillSource, PluginSkillSource);
     registerScopedService(LifecycleScope.App, IAppStateService, AppStateService);
     registerScopedService('program', IWorkspaceStateService, WorkspaceStateService);
+  });
+
+  it.each(['EACCES', 'EIO'])('diagnoses a failed realpath (%s) once while loading other project skills', async (code) => {
+    await withSkillCatalogWorkspace(async ({ workDir }) => {
+      const broken = join(workDir, '.kiki/skills');
+      const good = join(workDir, '.agents/skills/good');
+      await mkdir(good, { recursive: true });
+      await writeFile(join(good, 'SKILL.md'), '---\nname: good\ndescription: Available skill\n---\nAvailable');
+      const resolve = vi.spyOn(fs, 'realpath').mockImplementation(async (path) => {
+        if (path === broken) throw Object.assign(new Error('permission'), { code });
+        return realpath(path);
+      });
+      const { host, workspace } = makeHost({ _serviceBrand: undefined, discover: discoverFileSkills }, workspaceContextStub(workDir));
+      try {
+        const warn = vi.spyOn(host.app.accessor.get(ILogService), 'warn');
+        const catalog = workspace.accessor.get(IWorkspaceSkillCatalog);
+        await catalog.load();
+        expect(catalog.catalog.getSkill('good')?.description).toBe('Available skill');
+        const messages = warn.mock.calls.map(([message]) => message).filter((message) => message.includes(broken));
+        expect(messages).toHaveLength(1);
+        expect(messages[0]).toContain('realpath');
+        expect(messages[0]).toContain(code);
+      } finally {
+        resolve.mockRestore();
+        await host.dispose();
+      }
+    });
   });
 
   it('merges global and project skills; project wins on name collision', async () => {
@@ -910,6 +940,7 @@ describe('WorkspaceSkillCatalogService', () => {
               root: managedRoot,
               source: 'local-path',
               enabled: true,
+              defaultEnabled: true,
               installedAt: '2026-01-01T00:00:00.000Z',
               updatedAt: '2026-01-01T00:00:00.000Z',
             },
@@ -1189,7 +1220,7 @@ describe('WorkspaceSkillCatalogService', () => {
       stubPair(IConfigService, configStub()),
       stubPair(IPluginService, pluginStub()),
       stubPair(ILogService, stubLog()),
-      stubPair(ISkillDiscovery, new FileSkillDiscovery(stubLog())),
+      stubPair(ISkillDiscovery, new RuntimeSkillDiscovery(stubLog(), new HostFileSystem())),
       stubPair(IHostFsWatchService, new HostFsWatchService()),
     ]);
     const workspace = host.child('program', 'w1', [

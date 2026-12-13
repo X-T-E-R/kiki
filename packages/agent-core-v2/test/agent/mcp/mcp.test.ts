@@ -23,7 +23,15 @@ import { UNKNOWN_CAPABILITY } from '#/kosong/contract/capability';
 import { ITelemetryService } from '#/app/telemetry/telemetry';
 import type { McpConnectionManager, McpServerEntry } from '#/mcpCore/connection-manager';
 import { IMcpRegistryService, type McpRegistryEntry } from '#/app/mcpRegistry/mcpRegistry';
+import { McpRegistryService } from '#/app/mcpRegistry/mcpRegistryService';
+import { IBootstrapService } from '#/app/bootstrap/bootstrap';
+import { IMcpConfigStore } from '#/app/mcpConfig/configStore';
+import { IPluginService } from '#/app/plugin/plugin';
+import { IHostFileSystem } from '#/os/interface/hostFileSystem';
+import { HostFileSystem } from '#/os/backends/node-local/hostFsService';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
+import { IFileSystemStorageService } from '#/persistence/interface/storage';
+import { InMemoryStorageService } from '#/persistence/backends/memory/inMemoryStorageService';
 import { IOptionalCapabilityPolicy } from '#/app/optionalCapability/policy';
 import { IAgentMcpService } from '#/agent/mcp/mcp';
 import { AgentMcpService, readPersistedSessionMcpToolPredicate } from '#/agent/mcp/mcpService';
@@ -269,6 +277,7 @@ describe('AgentMcpService', () => {
     ix.stub(IAgentToolResultTruncationService, stubToolResultTruncationService());
     ix.stub(IAgentLoopService, stubLoopWithHooks());
     ix.set(IAgentStateService, new AgentStateService());
+    ix.set(IFileSystemStorageService, new InMemoryStorageService());
     wire = registerTestAgentWire(ix, 'mcp-test', {
       eventBus: ix.get(IEventBus),
       log: recordingWireLog([], (record) => {
@@ -287,8 +296,10 @@ describe('AgentMcpService', () => {
     isBaselineServer: (name: string) => boolean = () => true,
     options: {
       readonly registryEntries?: readonly McpRegistryEntry[];
+      readonly pluginEntries?: IPluginService['mcpServerEntries'];
       readonly registryError?: Error;
-      readonly store?: IAtomicDocumentStore;
+      readonly store?: Partial<IAtomicDocumentStore>;
+      readonly selection?: ISessionMcpHandle['selection'];
       readonly admitCurrentServers?: () => ReadonlySet<string>;
       readonly sessionId?: string;
       readonly cwd?: string;
@@ -300,6 +311,7 @@ describe('AgentMcpService', () => {
       _serviceBrand: undefined,
       ready,
       connectionManager: view,
+      selection: options.selection,
       isBaselineServer,
       admitCurrentServers: options.admitCurrentServers ?? (() => new Set(manager.list().map((entry) => entry.name))),
       setServerEnabled: (name, enabled) => view.setServerEnabled(name, enabled),
@@ -319,6 +331,13 @@ describe('AgentMcpService', () => {
       },
     } satisfies Partial<IMcpRegistryService>);
     if (options.store !== undefined) ix.stub(IAtomicDocumentStore, options.store);
+    if (options.pluginEntries !== undefined) {
+      ix.stub(IBootstrapService, { homeDir: '/fixture/home' });
+      ix.stub(IMcpConfigStore, { path: '/fixture/home/mcp.json' });
+      ix.stub(IPluginService, { mcpServerEntries: options.pluginEntries });
+      ix.set(IHostFileSystem, new HostFileSystem());
+      ix.set(IMcpRegistryService, new SyncDescriptor(McpRegistryService));
+    }
     ix.stub(IAgentProfileService, {
       getModelProviderType: () => profileProviderType,
       data: () => ({ modelCapabilities: UNKNOWN_CAPABILITY, thinkingLevel: '', systemPrompt: '' }),
@@ -645,6 +664,103 @@ describe('AgentMcpService', () => {
     });
 
     await expect(step).resolves.toBeUndefined();
+  });
+
+  it.each(['document', 'registry'])('isolates connected servers on %s failure and retries without bypassing off', async (failure) => {
+    const manager = new FakeMcpManager();
+    const counter = { calls: 0 };
+    const client = countingClient(fakeMcpClient(), counter);
+    for (const name of ['saved', 'active']) {
+      manager.setResolved(name, client, await discoverTools(client));
+      manager.connect(name);
+    }
+    let failing = true;
+    const get = vi.fn().mockImplementation(async () => {
+      if (failing && failure === 'document') throw new Error('document unavailable');
+      return { 'global:saved': 'off' };
+    });
+    const selection: NonNullable<ISessionMcpHandle['selection']> = { overrides: new Map() };
+    const service = createService(manager, Promise.resolve(), () => true, {
+      selection, store: { get }, registryEntries: [registryEntry('saved'), registryEntry('active')],
+      get registryError() { return failing && failure === 'registry' ? new Error('registry unavailable') : undefined; },
+    });
+    const registry = ix.get(IAgentToolRegistryService);
+    disposables.add(registry.register({ name: 'Local', description: 'local', parameters: { type: 'object' },
+      foregroundPolicy: 'instant', resolveExecution: () => ({ approvalRule: 'Local', execute: async () => ({ output: 'ok' }) }) }));
+    const signal = new AbortController().signal;
+    const step = (step: number) => ix.get(IAgentLoopService).hooks.onWillBeginStep.run({ turnId: 1, step, firstStepOfTurn: step === 1, signal });
+    const run = async (name: string) => {
+      const results = [];
+      for await (const item of ix.get(IAgentToolExecutorService).execute([
+        { type: 'function', id: name, name, arguments: '{"text":"hello"}' },
+      ], { turnId: 1, signal })) results.push(item.result);
+      return results[0];
+    };
+    expect.soft(registry.resolve('mcp__saved__echo')).toBeUndefined();
+    expect.soft(service.resolved('saved')).toBeUndefined();
+    await step(1);
+    manager.connect('saved');
+    expect.soft(registry.resolve('mcp__saved__echo')).toBeUndefined();
+    expect.soft(await run('mcp__saved__echo')).toMatchObject({ isError: true });
+    expect.soft(await run('Local')).toMatchObject({ output: 'ok' });
+    expect.soft(counter.calls).toBe(0);
+    if (failure === 'document') expect.soft(selection.loaded).toBeUndefined();
+    failing = false;
+    await step(2);
+    expect(registry.resolve('mcp__saved__echo')).toBeUndefined();
+    expect(await run('mcp__saved__echo')).toMatchObject({ isError: true });
+    expect(counter.calls).toBe(0);
+    expect(await run('mcp__active__echo')).toMatchObject({ output: 'hello' });
+    expect(counter.calls).toBe(1);
+    expect(await service.listMcpSessionCapabilities()).toMatchObject([{ override: 'off' }, { override: 'inherit' }]);
+    if (failure === 'registry') {
+      const cached = registry.resolve('mcp__active__echo')!;
+      failing = true;
+      await expect(service.refreshCapabilities()).rejects.toThrow('registry unavailable');
+      expect(registry.resolve('mcp__active__echo')).toBeUndefined();
+      expect(service.resolved('active')).toBeUndefined();
+      await expect(executeTool(cached, { turnId: 1, toolCallId: 'cached', args: { text: 'hidden' }, signal }))
+        .resolves.toMatchObject({ isError: true });
+      expect(counter.calls).toBe(1);
+      failing = false;
+      await step(3);
+      expect(await run('mcp__active__echo')).toMatchObject({ output: 'hello' });
+      expect(registry.resolve('mcp__saved__echo')).toBeUndefined();
+    }
+  });
+
+  it('withholds plugin tools when the real registry returns a partial catalog and retries the layer', async () => {
+    const manager = new FakeMcpManager();
+    const counter = { calls: 0 };
+    const client = countingClient(fakeMcpClient(), counter);
+    const name = 'plugin-demo:api';
+    for (const server of [name, 'plugin-demo:good', 'local']) {
+      manager.setResolved(server, client, await discoverTools(client));
+      manager.connect(server);
+    }
+    let failing = true;
+    const pluginEntries = vi.fn(async () => {
+      if (failing) throw new Error('plugin snapshot unavailable');
+      return ['api', 'good'].map((serverName) => ({
+        name: `plugin-demo:${serverName}`, pluginId: 'demo', serverName,
+        config: { transport: 'stdio' as const, command: 'fixture' },
+      }));
+    });
+    const service = createService(manager, Promise.resolve(), () => true, {
+      selection: { overrides: new Map() }, pluginEntries,
+      store: { get: vi.fn().mockImplementation(async (scope: string) => scope === 'session-mcp-overrides' ? { 'plugin:demo:api': 'off' } : undefined) },
+    });
+    const registry = ix.get(IAgentToolRegistryService);
+    await service.waitForInitialLoad();
+    expect(registry.resolve('mcp__local__echo')).toBeDefined();
+    expect.soft(registry.resolve('mcp__plugin-demo_api__echo')).toBeUndefined();
+    expect.soft(service.resolved(name)).toBeUndefined();
+    failing = false;
+    await service.waitForInitialLoad();
+    expect(pluginEntries).toHaveBeenCalledTimes(2);
+    expect(registry.resolve('mcp__plugin-demo_good__echo')).toBeDefined();
+    expect(registry.resolve('mcp__plugin-demo_api__echo')).toBeUndefined();
+    expect(counter.calls).toBe(0);
   });
 
   it('still honors an explicit abort while waiting for MCP initialization', async () => {
@@ -2264,11 +2380,10 @@ describe('AgentMcpService + AgentProfileService', () => {
   let manager: FakeMcpManager;
   let profile: IAgentProfileService;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     manager = new FakeMcpManager();
     ctx = createTestAgent(mcpServices({ manager: manager as unknown as McpConnectionManager }));
-    const mcp = ctx.get(IAgentMcpService);
-    mcp.list();
+    await ctx.get(IAgentMcpService).waitForInitialLoad();
     profile = ctx.get(IAgentProfileService);
   });
 
