@@ -299,7 +299,7 @@ export class SessionAgentProfileCatalogService
       await this.registry.refreshSource(owner.sourceId, this.seed.workspaceKey, profile.sourcePath);
       if (!this.reproject()) throw new Error('The current profile catalog could not be projected');
     } catch (error) {
-      throw new Error2(ErrorCodes.REQUEST_INVALID, 'The current profile source could not be verified. No tool policy was applied.', { error });
+      throw new Error2(ErrorCodes.REQUEST_INVALID, 'The current profile source could not be verified. No tool policy was applied.', { cause: error });
     }
     this.onDidChangeEmitter.fire(owner.sourceId);
   }

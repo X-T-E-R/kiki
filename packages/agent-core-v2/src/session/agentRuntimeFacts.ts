@@ -124,8 +124,7 @@ export async function readPersistedAgentRuntimeFacts(
     const checkpoint = await readPersistedAgentCheckpoint(docs, storage, scope, size, mtime ?? 0, new Set(keys.map(key => key.name)), workers);
     const usable = checkpoint !== undefined && KEYS.every(key => checkpoint.states.has(key.name));
     const start = usable ? checkpoint.offset : 0;
-    const overBudget = size - start > BYTE_BUDGET;
-    if (overBudget && (!usable || !includeControls)) return fallback;
+    if (size - start > BYTE_BUDGET) return fallback;
     const states = usable ? checkpoint.states : new Map<string, unknown>(keys.map(key => [key.name, key.initial()]));
     let controlsComplete = includeControls && (!usable || (states.has(permissionModeKey.name) && states.has(planKey.name)));
     let statusComplete = includeStatus && controlsComplete && (!usable || states.has(contextMemoryKey.name));
@@ -169,7 +168,7 @@ export async function readPersistedAgentRuntimeFacts(
         })));
       }
     };
-    if (!overBudget && start < size) {
+    if (start < size) {
       const decoder = new TextDecoder();
       let pending = '';
       let bytesRead = 0;
@@ -210,7 +209,6 @@ export async function readPersistedAgentRuntimeFacts(
       planGate: planState.gate,
       runtimeBinding: states.get(runtimeBindingKey.name) as RuntimeBinding | undefined,
     } : undefined;
-    if (overBudget) return { ...fallback, controls };
     return {
       contextTokens: tokensSeen ? tokenState.tokens : metadata?.contextTokens,
       measuredTokens: tokensSeen ? tokenState.anchors.findLast(anchor => anchor.measured)?.tokens : undefined,

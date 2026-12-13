@@ -441,21 +441,27 @@ export function selectCompactionUserMessages<T extends MessageLike>(
   estimateMessage: (message: T) => number = estimateTokensForMessage,
   maxCount: number = COMPACT_USER_MESSAGE_MAX_COUNT,
 ): CompactionUserSelection<T> {
-  const selection = selectByTokenBudget(messages, maxTokens, headTokens, estimateMessage);
+  const lastUser = Number.isFinite(maxCount) ? messages.findLastIndex(message => message.origin?.kind === 'user') : -1;
+  const selection = selectByTokenBudget(messages, maxTokens, headTokens, estimateMessage, lastUser);
   if (selection.head.length + selection.tail.length <= maxCount) return selection;
   const selected = [...selection.head, ...selection.tail];
   const headCount = headTokens > 0 && maxCount > 1 ? 1 : 0;
-  const tailStart = selected.length - maxCount + headCount;
-  return {
-    head: selected.slice(0, headCount),
-    tail: selected.slice(tailStart),
-    elided: true,
-    omittedTokens: selected.slice(headCount, tailStart).reduce((sum, message) => sum + estimateMessage(message), selection.omittedTokens),
-  };
+  const head = selected.slice(0, headCount);
+  const latestHuman = selected.findLastIndex(message => message.origin?.kind === 'user');
+  let tailStart = selected.length - maxCount + headCount;
+  if (latestHuman >= headCount && latestHuman < tailStart) {
+    head.push(selected[latestHuman]!);
+    tailStart++;
+  }
+  let omittedTokens = selection.omittedTokens;
+  for (let i = headCount; i < tailStart; i++) {
+    if (i !== latestHuman) omittedTokens += estimateMessage(selected[i]!);
+  }
+  return { head, tail: selected.slice(tailStart), elided: true, omittedTokens };
 }
 
 function selectByTokenBudget<T extends MessageLike>(
-  messages: readonly T[], maxTokens: number, headTokens: number, estimateMessage: (message: T) => number,
+  messages: readonly T[], maxTokens: number, headTokens: number, estimateMessage: (message: T) => number, lastUser: number,
 ): CompactionUserSelection<T> {
   let totalTokens = 0;
   for (const message of messages) {
@@ -465,7 +471,8 @@ function selectByTokenBudget<T extends MessageLike>(
     return { head: [], tail: [...messages], elided: false, omittedTokens: 0 };
   }
 
-  const headBudget = Math.min(Math.max(headTokens, 0), maxTokens);
+  const reserved = lastUser >= 0 && lastUser < messages.length - 1 ? Math.min(maxTokens, estimateMessage(messages[lastUser]!)) : 0;
+  const headBudget = Math.min(Math.max(headTokens, 0), maxTokens - reserved);
   const tailBudget = maxTokens - headBudget;
   const tail: T[] = [];
   let tailRemaining = tailBudget;
@@ -474,15 +481,21 @@ function selectByTokenBudget<T extends MessageLike>(
   for (let i = messages.length - 1; i >= 0 && tailRemaining > 0; i--) {
     const message = messages[i]!;
     const tokens = estimateMessage(message);
-    if (tokens <= tailRemaining) {
+    const available = i > lastUser ? tailRemaining - reserved : tailRemaining;
+    if (tokens <= available) {
       tail.push(message);
       tailRemaining -= tokens;
       headEndExclusive = i;
       continue;
     }
     const fullText = extractText(message.content);
-    const keptSuffix = truncateTextToTokensFromEnd(fullText, tailRemaining);
-    tail.push(replaceMessageText(message, keptSuffix));
+    const keptSuffix = truncateTextToTokensFromEnd(fullText, available);
+    if (available > 0) tail.push(replaceMessageText(message, keptSuffix));
+    if (i > lastUser && reserved > 0) {
+      i = lastUser + 1;
+      tailRemaining = reserved;
+      continue;
+    }
     headEndExclusive = i;
     const droppedPrefix = fullText.slice(0, fullText.length - keptSuffix.length);
     if (droppedPrefix.length > 0) {

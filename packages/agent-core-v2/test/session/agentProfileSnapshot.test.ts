@@ -268,14 +268,14 @@ it('keeps all cold status token strategies equal to canonical projection after a
   expect(facts.status?.contextTokens['measured+estimated']).toBeGreaterThan(100);
 });
 
-it('keeps verified controls but not EOF accounting when the checkpoint tail exceeds 8 MiB', async () => {
+it('withholds stale controls and EOF accounting when the checkpoint tail exceeds 8 MiB', async () => {
   const { host, reads, prefix, checkpoint } = checkpointFixture();
   host.storage.size = async () => prefix.length + (8 << 20) + 1;
   const read = () => readPersistedAgentRuntimeFacts(host as never, 'workspace', 'session', 'main',
     { contextTokens: 99 } as never, undefined, { includeControls: true });
   const facts = await read();
-  expect(facts).toMatchObject({ contextTokens: 99, complete: false,
-    controls: { permissionMode: 'yolo', permissionConfigured: true, planActive: true } });
+  expect(facts).toMatchObject({ contextTokens: 99, complete: false });
+  expect(facts.controls).toBeUndefined();
   expect(facts.measuredTokens).toBeUndefined();
   expect(facts.panelAccounting).toBeUndefined();
   checkpoint.wire.boundarySha256 = '0'.repeat(64);

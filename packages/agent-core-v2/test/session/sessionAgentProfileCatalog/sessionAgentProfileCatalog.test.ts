@@ -267,6 +267,23 @@ describe('SessionAgentProfileCatalogService (registry projection)', () => {
     await container.dispose();
   });
 
+  it('preserves the original refresh failure as the cause of a rejected policy refresh', async () => {
+    const { container, registry, catalog, contribute } = makeCatalog();
+    const cause = new Error('source unavailable');
+    const readiness = registry.registerSourceReadiness('user', WORKSPACE_KEY, Promise.resolve(), async () => { throw cause; });
+    const registration = contribute('user', [profile('refreshable')], { workspaceKey: WORKSPACE_KEY });
+    try {
+      await catalog.ready;
+      const failure = catalog.refreshSource(catalog.get('refreshable')!);
+      await expect(failure).rejects.toMatchObject({ code: 'request.invalid' });
+      await expect(failure).rejects.toHaveProperty('cause', cause);
+    } finally {
+      await registration.dispose();
+      await readiness.dispose();
+      await container.dispose();
+    }
+  });
+
   it('recovers live reprojections after the first source-ready projection fails', async () => {
     const user = deferred();
     const { container, registry, catalog, warnings } = makeCatalog(WORKSPACE_KEY, [], [], [], user.promise);
