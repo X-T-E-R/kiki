@@ -54,8 +54,7 @@ function rowHeightFor(el: HTMLElement): number {
 
 function virtualItemStart(item: HTMLElement): number {
   const windowEl = item.closest<HTMLElement>('[data-transcript-virtual-window]');
-  const match = windowEl === null ? null : /translate3d\([^,]+,\s*(-?\d+(?:\.\d+)?)px/.exec(windowEl.style.transform);
-  const windowTop = match === null ? 0 : Number.parseFloat(match[1]!);
+  const windowTop = windowEl === null ? 0 : Number.parseFloat(windowEl.style.top) || 0;
   let y = windowTop;
   const siblings = windowEl?.querySelectorAll<HTMLElement>(':scope > [data-transcript-virtual-item]') ?? [];
   for (const sib of siblings) {

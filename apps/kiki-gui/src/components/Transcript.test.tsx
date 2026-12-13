@@ -4939,7 +4939,7 @@ function virtualItemStart(item: Element): number {
   }
   const windowEl = html.closest<HTMLElement>('[data-transcript-virtual-window]');
   if (windowEl !== null) {
-    let y = parseTranslateY(windowEl.style.transform);
+    let y = Number.parseFloat(windowEl.style.top) || 0;
     let firstChild = true;
     for (const child of Array.from(windowEl.children) as HTMLElement[]) {
       if (child === html) {
