@@ -143,4 +143,148 @@ describe('loadAgentProfileCatalog', () => {
     expect(persistentIncomplete).toHaveBeenCalledTimes(1);
     queryClient2.clear();
   });
+
+  it('recovers automatically on visibilitychange after receiving complete: false while hidden, and stays silent if unmounted', async () => {
+    vi.useFakeTimers();
+    let hidden = true;
+    vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden);
+    vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => (hidden ? 'hidden' : 'visible'));
+    const addSpy = vi.spyOn(document, 'addEventListener');
+    const removeSpy = vi.spyOn(document, 'removeEventListener');
+    const visibilityAddCount = () => addSpy.mock.calls.filter(([type]) => type === 'visibilitychange').length;
+    const visibilityRemoveCount = () => removeSpy.mock.calls.filter(([type]) => type === 'visibilitychange').length;
+
+    let call = 0;
+    const listNamedAgentProfiles = vi.fn().mockImplementation(async () => {
+      call += 1;
+      return { items: [], complete: call >= 3 };
+    });
+    const client = { listNamedAgentProfiles } as unknown as Pick<KikiClient, 'listNamedAgentProfiles'>;
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false, staleTime: 60_000 } },
+    });
+    const observer = new QueryObserver(queryClient, {
+      queryKey: agentProfileCatalogQueryKey(mode),
+      queryFn: () => loadAgentProfileCatalog(client, mode),
+      refetchInterval: agentProfileCatalogRefetchInterval,
+      refetchIntervalInBackground: false,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(listNamedAgentProfiles).toHaveBeenCalledTimes(1);
+      expect(visibilityAddCount()).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(listNamedAgentProfiles).toHaveBeenCalledTimes(1);
+
+      hidden = false;
+      document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(listNamedAgentProfiles).toHaveBeenCalledTimes(2);
+      expect(visibilityRemoveCount()).toBe(visibilityAddCount());
+
+      await vi.advanceTimersByTimeAsync(249);
+      expect(listNamedAgentProfiles).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(listNamedAgentProfiles).toHaveBeenCalledTimes(3);
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(listNamedAgentProfiles).toHaveBeenCalledTimes(3);
+    } finally {
+      unsubscribe();
+      queryClient.clear();
+    }
+
+    hidden = true;
+    const unmountedFetch = vi.fn().mockResolvedValue({ items: [], complete: false });
+    const client2 = { listNamedAgentProfiles: unmountedFetch } as unknown as Pick<KikiClient, 'listNamedAgentProfiles'>;
+    const queryClient2 = new QueryClient({
+      defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false, staleTime: 60_000 } },
+    });
+    const observer2 = new QueryObserver(queryClient2, {
+      queryKey: agentProfileCatalogQueryKey({ mode: 'global' }),
+      queryFn: () => loadAgentProfileCatalog(client2, { mode: 'global' }),
+      refetchInterval: agentProfileCatalogRefetchInterval,
+      refetchIntervalInBackground: false,
+    });
+    const unsub2 = observer2.subscribe(() => {});
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(unmountedFetch).toHaveBeenCalledTimes(1);
+      unsub2();
+
+      hidden = false;
+      document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(unmountedFetch).toHaveBeenCalledTimes(1);
+      expect(visibilityRemoveCount()).toBe(visibilityAddCount());
+    } finally {
+      queryClient2.clear();
+    }
+  });
+
+  it('resets backoff and resumes bounded retries on visibilitychange after exhausting the 10-attempt cap', async () => {
+    vi.useFakeTimers();
+    let hidden = false;
+    vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden);
+    vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => (hidden ? 'hidden' : 'visible'));
+    const addSpy = vi.spyOn(document, 'addEventListener');
+    const removeSpy = vi.spyOn(document, 'removeEventListener');
+    const visibilityAddCount = () => addSpy.mock.calls.filter(([type]) => type === 'visibilitychange').length;
+    const visibilityRemoveCount = () => removeSpy.mock.calls.filter(([type]) => type === 'visibilitychange').length;
+
+    let call = 0;
+    const listNamedAgentProfiles = vi.fn().mockImplementation(async () => {
+      call += 1;
+      return { items: [], complete: call >= INCOMPLETE_CATALOG_MAX_ATTEMPTS + 3 };
+    });
+    const client = { listNamedAgentProfiles } as unknown as Pick<KikiClient, 'listNamedAgentProfiles'>;
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false, staleTime: 60_000 } },
+    });
+    const observer = new QueryObserver(queryClient, {
+      queryKey: agentProfileCatalogQueryKey(mode),
+      queryFn: () => loadAgentProfileCatalog(client, mode),
+      refetchInterval: agentProfileCatalogRefetchInterval,
+      refetchIntervalInBackground: false,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(listNamedAgentProfiles).toHaveBeenCalledTimes(1);
+
+      for (let attempt = 0; attempt < INCOMPLETE_CATALOG_MAX_ATTEMPTS; attempt += 1) {
+        const delay = Math.min(INCOMPLETE_CATALOG_RETRY_CAP_MS, 250 * 2 ** attempt);
+        await vi.advanceTimersByTimeAsync(delay);
+      }
+      expect(listNamedAgentProfiles).toHaveBeenCalledTimes(INCOMPLETE_CATALOG_MAX_ATTEMPTS + 1);
+      expect(visibilityAddCount()).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(listNamedAgentProfiles).toHaveBeenCalledTimes(INCOMPLETE_CATALOG_MAX_ATTEMPTS + 1);
+
+      hidden = true;
+      document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(listNamedAgentProfiles).toHaveBeenCalledTimes(INCOMPLETE_CATALOG_MAX_ATTEMPTS + 1);
+
+      hidden = false;
+      document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(listNamedAgentProfiles).toHaveBeenCalledTimes(INCOMPLETE_CATALOG_MAX_ATTEMPTS + 2);
+      expect(visibilityRemoveCount()).toBe(visibilityAddCount());
+
+      await vi.advanceTimersByTimeAsync(249);
+      expect(listNamedAgentProfiles).toHaveBeenCalledTimes(INCOMPLETE_CATALOG_MAX_ATTEMPTS + 2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(listNamedAgentProfiles).toHaveBeenCalledTimes(INCOMPLETE_CATALOG_MAX_ATTEMPTS + 3);
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(listNamedAgentProfiles).toHaveBeenCalledTimes(INCOMPLETE_CATALOG_MAX_ATTEMPTS + 3);
+    } finally {
+      unsubscribe();
+      queryClient.clear();
+    }
+  });
 });

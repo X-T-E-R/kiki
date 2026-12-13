@@ -181,6 +181,11 @@ function MobileChatWorkspaceBody({
   useEffect(() => {
     setPermissionOverride(undefined);
   }, [sessionId]);
+  useEffect(() => {
+    if (permissionOverride !== undefined && permissionOverride === stream.state.permissionMode) {
+      setPermissionOverride(undefined);
+    }
+  }, [permissionOverride, stream.state.permissionMode]);
   const previewRef = useRef<MediaPreviewApi | null>(null);
   const lastRestoredNonceRef = useRef<number | undefined>(undefined);
   const location = useLocation();
@@ -371,7 +376,7 @@ function MobileChatWorkspaceBody({
         content,
         model: selectedModel,
         thinking: effortOverride,
-        permissionMode,
+        permissionMode: permissionOverride,
         planMode,
         timing: options?.appendTiming,
         skills: options?.skills,
@@ -381,7 +386,7 @@ function MobileChatWorkspaceBody({
     [
       effortOverride,
       greeting,
-      permissionMode,
+      permissionOverride,
       planMode,
       selectedModel,
       state.blocks.length,
