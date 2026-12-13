@@ -90,6 +90,7 @@ import { sshApi } from '../lib/ssh';
 import { ApiError } from '../lib/client';
 import { useProfileFilePreview } from '../lib/profileFilePreview';
 import { profileThinkingDefault } from '../lib/profileThinking';
+import { parseServerPermissionMode } from '../lib/permissionModes';
 
 const DRAFT_KEY = 'new';
 const remoteDraftStorageKey = (scopeId: string) => `kiki.draft.new.${scopeId}`;
@@ -656,14 +657,7 @@ export function useNewSessionDraft({
     staleTime: 60_000,
   });
   const serverDefaultModel = configQuery.data?.default_model || undefined;
-  const rawServerPermissionMode = configQuery.data?.default_permission_mode;
-  const serverDefaultPermissionMode: PermissionMode | undefined =
-    rawServerPermissionMode === 'manual'
-    || rawServerPermissionMode === 'auto'
-    || rawServerPermissionMode === 'review'
-    || rawServerPermissionMode === 'yolo'
-      ? rawServerPermissionMode
-      : undefined;
+  const serverDefaultPermissionMode = parseServerPermissionMode(configQuery.data?.default_permission_mode);
   const effectivePermissionMode = permissionTouched.current
     ? permissionMode
     : (serverDefaultPermissionMode ?? liveSettings.defaultPermissionMode);
@@ -1039,8 +1033,8 @@ export function useNewSessionDraft({
       setCreationNotice(noticeForIntent(next));
       setError(next.error ?? null);
       return next;
-    } catch (cause) {
-      if (intentScope.active) setError(errorText(locale, cause));
+    } catch (error) {
+      if (intentScope.active) setError(errorText(locale, error));
     } finally { if (intentScope.active) setCheckingCreation(false); }
   }, [checkingCreation, client, dismissCreationIntent, intentScope, locale, noticeForIntent, scopeIntentKey]);
   const creationActions = useRef<{ resume(openOnly?: boolean): void | Promise<void> }>({ resume: () => {} });
@@ -1200,12 +1194,12 @@ export function useNewSessionDraft({
           if (intent.cancelled) return;
           try {
             await sshApi(client).addSessionHost(session.id, host.id);
-          } catch (cause: unknown) {
+          } catch (error: unknown) {
             pushToast({
               tone: 'error',
-              text: t('composer.ssh.addFailed', { name: host.name, detail: errorText(locale, cause) }),
+              text: t('composer.ssh.addFailed', { name: host.name, detail: errorText(locale, error) }),
             });
-            throw cause;
+            throw error;
           }
         }
         if (intent.cancelled) return;
@@ -1286,7 +1280,7 @@ export function useNewSessionDraft({
                 }, fail);
               },
             });
-          } catch (cause) { fail(cause); }
+          } catch (error) { fail(error); }
         });
         if (!navigated) {
           if (intentScope.active) {
@@ -1300,16 +1294,16 @@ export function useNewSessionDraft({
         clearScopedNewSessionDraft(draftScopeId, intentScope.storage);
         if (intentScope.active) createdForRetry.current = undefined;
       })
-      .catch((cause: unknown) => {
-        const message = errorText(locale, cause);
+      .catch((error: unknown) => {
+        const message = errorText(locale, error);
         if (outcome?.status === 'accepted') {
           // A later SSH, capability or navigation failure cannot undo creation.
           outcome = { ...outcome, error: message };
-        } else if (isConflictCreationError(cause)) {
-          const details = cause instanceof ApiError ? (cause.details as { reason?: string } | undefined) : undefined;
+        } else if (isConflictCreationError(error)) {
+          const details = error instanceof ApiError ? (error.details as { reason?: string } | undefined) : undefined;
           outcome = { ...outcome!, status: 'conflict', reason: details?.reason, error: message };
-        } else if (isUnknownCreationError(cause)) {
-          const details = cause instanceof ApiError ? (cause.details as { session_id?: string; evidence?: string } | undefined) : undefined;
+        } else if (isUnknownCreationError(error)) {
+          const details = error instanceof ApiError ? (error.details as { session_id?: string; evidence?: string } | undefined) : undefined;
           outcome = {
             ...outcome!, sessionId: details?.session_id ?? targetSessionId,
             status: 'unknown', evidence: details?.evidence, error: message,
@@ -1437,8 +1431,8 @@ export function useNewSessionDraft({
       setWorkspaceId('');
       setCwd(picked);
       setError(null);
-    } catch (cause: unknown) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+    } catch (error: unknown) {
+      setError(error instanceof Error ? error.message : String(error));
     }
   }, [beginProfileCatalogTransition, host]);
 
@@ -1554,10 +1548,10 @@ export function useNewSessionDraft({
     setError(null);
     void client.getPersona(id)
       .then((snapshot) => { if (personaSelectionRef.current === token) applyPersona(snapshot, choices); })
-      .catch((cause: unknown) => {
+      .catch((error: unknown) => {
         if (personaSelectionRef.current !== token) return;
         setPersonaState(undefined);
-        setError(cause instanceof Error ? cause.message : String(cause));
+        setError(error instanceof Error ? error.message : String(error));
       })
       .finally(() => { if (personaSelectionRef.current === token) setPersonaPending(false); });
   }, [applyPersona, clearPersonaSelection, client]);

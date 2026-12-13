@@ -43,3 +43,8 @@ export const RECOMMENDED_PERMISSION_MODE: PermissionMode = 'auto';
 export function permissionModeDef(id: string): PermissionModeDef | undefined {
   return PERMISSION_MODES.find((mode) => mode.id === id);
 }
+
+/** Validate a server-reported `default_permission_mode` against the wire enum. */
+export function parseServerPermissionMode(value: unknown): PermissionMode | undefined {
+  return typeof value === 'string' && WIRE_MODES.has(value) ? (value as PermissionMode) : undefined;
+}

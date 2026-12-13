@@ -1225,7 +1225,7 @@ export function ModelMaintenance() {
 
 export function ConcurrencyCard() {
   const { t } = useI18n();
-  const { snapshot } = useRequestGovernance();
+  const { snapshot } = useRequestGovernance({ background: true });
   return (
     <SectionCard id="st-card-concurrency" title={t('usage.governance.limitsTitle')}>
       <ConcurrencyRulesEditor rules={snapshot?.rules ?? []} showHeading={false} />

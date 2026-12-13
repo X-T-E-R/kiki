@@ -34,7 +34,8 @@ import {
 } from './composerWorking';
 import { FileGlyph } from './ContextChips';
 import { Icon } from './icons';
-import { ElapsedClock, useNow } from './RelativeTime';
+import { ElapsedClock } from './RelativeTime';
+import { useExecutorCapabilityClock } from './harness/useExecutorCapabilityClock';
 import type { SearchableSelectOption } from './SearchableSelect';
 
 const ModelPicker = lazyComponent(() => import('./ModelPicker').then((m) => m.ModelPicker));
@@ -596,7 +597,7 @@ export function ExternalModelChoice({ choice, engineLabel, executorResponse, exe
   onChange: (model: string | undefined) => void;
 }) {
   const { t } = useI18n();
-  const now = useNow();
+  const now = useExecutorCapabilityClock(executorResponse?.observed_at);
   const executorCapabilities = mapExecutorCapabilities(executorResponse, now);
   const model = typeof choice.overrides?.model === 'string' ? choice.overrides.model : undefined;
   const modelDimension = executorCapabilities.models;

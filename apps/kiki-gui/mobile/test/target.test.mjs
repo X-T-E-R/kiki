@@ -1784,7 +1784,7 @@ await test('paired-origin cross-origin 302 redirect (including TOCTOU redirect) 
   }
 });
 
-test('Android KikiShellPlugin actual Java methods bind async handshake to exact document generation and reject stale A delivery into same-origin replacement document B', () => {
+void test('Android KikiShellPlugin actual Java methods bind async handshake to exact document generation and reject stale A delivery into same-origin replacement document B', () => {
   const source = readFileSync(
     new URL('../android/app/src/main/java/ai/easyagent/kiki/KikiShellPlugin.java', import.meta.url),
     'utf8',
@@ -2472,6 +2472,27 @@ ${origin}
     }
 }
 `;
+    const logStubDir = join(tempDir, 'android', 'util');
+    mkdirSync(logStubDir, { recursive: true });
+    const logStubFile = join(logStubDir, 'Log.java');
+    writeFileSync(
+      logStubFile,
+      `package android.util;
+public final class Log {
+    public static int v(String tag, String msg) { return 0; }
+    public static int v(String tag, String msg, Throwable tr) { return 0; }
+    public static int d(String tag, String msg) { return 0; }
+    public static int d(String tag, String msg, Throwable tr) { return 0; }
+    public static int i(String tag, String msg) { return 0; }
+    public static int i(String tag, String msg, Throwable tr) { return 0; }
+    public static int w(String tag, String msg) { return 0; }
+    public static int w(String tag, String msg, Throwable tr) { return 0; }
+    public static int w(String tag, Throwable tr) { return 0; }
+    public static int e(String tag, String msg) { return 0; }
+    public static int e(String tag, String msg, Throwable tr) { return 0; }
+}
+`,
+    );
     const javaFile = join(tempDir, 'NativeDeliveryCheck.java');
     writeFileSync(javaFile, javaSource);
     const javaHome = process.env.JAVA_HOME ?? '';
@@ -2488,7 +2509,7 @@ ${origin}
       : existsSync('C:/Program Files/Android/Android Studio/jbr/bin/java.exe')
         ? 'C:/Program Files/Android/Android Studio/jbr/bin/java.exe'
         : 'java';
-    const compiled = spawnSync(javacBin, ['-d', tempDir, javaFile], { encoding: 'utf8' });
+    const compiled = spawnSync(javacBin, ['-d', tempDir, logStubFile, javaFile], { encoding: 'utf8' });
     assert.equal(compiled.status, 0, `javac failed: ${compiled.stderr}`);
     const ran = spawnSync(javaBin, ['-cp', tempDir, 'NativeDeliveryCheck'], { encoding: 'utf8' });
     assert.equal(ran.status, 0, `java failed: ${ran.stderr || ran.stdout}`);

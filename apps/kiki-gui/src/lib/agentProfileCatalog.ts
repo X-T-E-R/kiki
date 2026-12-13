@@ -32,12 +32,41 @@ export function agentProfileCatalogQueryKey(
   return ['agentProfiles', catalog.mode];
 }
 
-const INCOMPLETE_CATALOG_RETRY_DELAY_MS = 250;
+export const INCOMPLETE_CATALOG_RETRY_BASE_MS = 250;
+export const INCOMPLETE_CATALOG_RETRY_CAP_MS = 5_000;
+export const INCOMPLETE_CATALOG_MAX_ATTEMPTS = 10;
+
+const incompleteSeriesStart = new WeakMap<object, number>();
 
 export function agentProfileCatalogRefetchInterval(query: {
-  readonly state: { readonly data: ListNamedAgentProfilesResponse | undefined; readonly error: Error | null };
+  readonly state: {
+    readonly data: ListNamedAgentProfilesResponse | undefined;
+    readonly error: Error | null;
+    readonly dataUpdateCount?: number;
+  };
 }): number | false {
-  return query.state.error === null && query.state.data?.complete === false ? INCOMPLETE_CATALOG_RETRY_DELAY_MS : false;
+  if (query.state.error !== null || query.state.data?.complete !== false) {
+    incompleteSeriesStart.delete(query);
+    return false;
+  }
+  if (typeof document !== 'undefined' && (document.hidden || document.visibilityState === 'hidden')) {
+    return false;
+  }
+  const updateCount = query.state.dataUpdateCount;
+  let attempt = 0;
+  if (typeof updateCount === 'number' && Number.isFinite(updateCount)) {
+    const existing = incompleteSeriesStart.get(query);
+    if (existing === undefined || updateCount < existing) {
+      incompleteSeriesStart.set(query, updateCount);
+    } else {
+      attempt = updateCount - existing;
+    }
+  }
+  if (attempt >= INCOMPLETE_CATALOG_MAX_ATTEMPTS) return false;
+  return Math.min(
+    INCOMPLETE_CATALOG_RETRY_CAP_MS,
+    INCOMPLETE_CATALOG_RETRY_BASE_MS * 2 ** attempt,
+  );
 }
 
 export async function loadAgentProfileCatalog(

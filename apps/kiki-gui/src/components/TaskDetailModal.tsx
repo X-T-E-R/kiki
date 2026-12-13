@@ -170,13 +170,13 @@ export function TaskDetailModal({
   const [pollError, setPollError] = useState<string | null>(null);
   const outputCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const outputRef = useRef<HTMLPreElement>(null);
-  const now = useNow();
+  const terminal = live.status !== 'running';
+  const now = useNow(!terminal);
 
   useEffect(() => () => {
     if (outputCopyTimerRef.current !== null) clearTimeout(outputCopyTimerRef.current);
   }, []);
 
-  const terminal = live.status !== 'running';
   useEffect(() => {
     if (terminal) setStopping(false);
   }, [terminal]);
