@@ -847,29 +847,42 @@ export function applyImageCompressionOriginalPaths(
     }
   }
 
+  const reminderFileNameOf = (reminder: { basename: string; uuidOriginalId: string }): string =>
+    reminder.basename.slice(reminder.uuidOriginalId.length + 1).toLowerCase();
+  const groups = new Map<string, { basename: string; uuidOriginalId: string }[]>();
   for (const reminder of live) {
-    const lowerBasename = reminder.basename.toLowerCase();
-    const targetIndex = items.findIndex((item, index) => {
-      if (consumedIndices.has(index) || item.kind !== 'image') return false;
-      if (item.originalFileId !== undefined) return false;
-      if (item.name === undefined) return false;
-      if (matchesAttachmentFileId(item.fileId, reminder.basename)) return false;
-      const sanitized = sanitizeNoticeAttachmentName(item.name).toLowerCase();
-      return lowerBasename.endsWith(`-${sanitized}`);
-    });
-    if (targetIndex < 0) continue;
+    const fileName = reminderFileNameOf(reminder);
+    if (fileName === '') continue;
+    const group = groups.get(fileName) ?? [];
+    group.push(reminder);
+    groups.set(fileName, group);
+  }
 
-    const existing = items[targetIndex]!;
-    if (reminder.uuidOriginalId === existing.fileId) {
-      consumedIndices.add(targetIndex);
-      continue;
+  for (const [fileName, group] of groups) {
+    const candidates: number[] = [];
+    for (let index = 0; index < items.length; index += 1) {
+      if (consumedIndices.has(index)) continue;
+      const item = items[index]!;
+      if (item.kind !== 'image' || item.originalFileId !== undefined || item.name === undefined) continue;
+      if (sanitizeNoticeAttachmentName(item.name).toLowerCase() !== fileName) continue;
+      if (group.some((reminder) => matchesAttachmentFileId(item.fileId, reminder.basename))) continue;
+      candidates.push(index);
     }
-    items[targetIndex] = {
-      ...existing,
-      originalFileId: reminder.uuidOriginalId,
-    };
-    consumedIndices.add(targetIndex);
-    changed = true;
+    if (candidates.length !== group.length) continue;
+    for (let ordinal = 0; ordinal < group.length; ordinal += 1) {
+      const targetIndex = candidates[ordinal]!;
+      const existing = items[targetIndex]!;
+      if (group[ordinal]!.uuidOriginalId === existing.fileId) {
+        consumedIndices.add(targetIndex);
+        continue;
+      }
+      items[targetIndex] = {
+        ...existing,
+        originalFileId: group[ordinal]!.uuidOriginalId,
+      };
+      consumedIndices.add(targetIndex);
+      changed = true;
+    }
   }
 
   return changed ? items : media;

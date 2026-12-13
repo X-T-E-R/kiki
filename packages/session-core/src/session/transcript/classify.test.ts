@@ -38,6 +38,41 @@ describe('applyImageCompressionOriginalPaths', () => {
     expect(result[1]?.originalFileId).toBe(UUID_B);
   });
 
+  it('never binds a big-photo.png reminder onto a plain photo.png via suffix matching', () => {
+    const plain = image('photo.png', { fileId: 'f_comp_photo' });
+    const compressed = image('big-photo.png', { fileId: 'f_comp_big' });
+    const result = applyImageCompressionOriginalPaths(
+      [plain, compressed],
+      [reminder(UUID_A, 'big-photo.png')],
+    );
+    expect(result[0]).not.toHaveProperty('originalFileId');
+    expect(result[1]?.originalFileId).toBe(UUID_A);
+
+    const reversed = applyImageCompressionOriginalPaths(
+      [compressed, plain],
+      [reminder(UUID_A, 'big-photo.png')],
+    );
+    expect(reversed[0]?.originalFileId).toBe(UUID_A);
+    expect(reversed[1]).not.toHaveProperty('originalFileId');
+  });
+
+  it('skips a lone same-name reminder when several same-named images cannot be told apart', () => {
+    const firstPhoto = image('photo.png', { fileId: 'f_comp_first' });
+    const secondPhoto = image('photo.png', { fileId: 'f_comp_second' });
+    const result = applyImageCompressionOriginalPaths(
+      [firstPhoto, secondPhoto],
+      [reminder(UUID_A, 'photo.png')],
+    );
+    expect(result[0]).not.toHaveProperty('originalFileId');
+    expect(result[1]).not.toHaveProperty('originalFileId');
+
+    const underSupplied = applyImageCompressionOriginalPaths(
+      [image('photo.png'), image('photo.png'), image('photo.png')],
+      [reminder(UUID_A, 'photo.png'), reminder(UUID_B, 'photo.png')],
+    );
+    expect(underSupplied.every((item) => item.originalFileId === undefined)).toBe(true);
+  });
+
   it('pairs same-named images in stable reminder order and consumes self-matched reminders first', () => {
     const firstPhoto = image('photo.png', { fileId: 'f_comp_first', originalFileId: UUID_A });
     const secondPhoto = image('photo.png', { fileId: 'f_comp_second' });

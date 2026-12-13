@@ -178,7 +178,6 @@ export async function streamMediaSourceToSink(
   const streamSingleHostPath = async (
     targetPath: string,
     targetConsume: typeof consume,
-    fallbackSessionFileId?: string,
   ): Promise<void> => {
     const streamWorkspaceBytes = async () => {
       const { bytes } = await readPreviewFileBytes(
@@ -200,10 +199,6 @@ export async function streamMediaSourceToSink(
       return;
     } catch (error) {
       if (isRemoteUnavailableError(error)) {
-        if (fallbackSessionFileId !== undefined && sessionId !== undefined) {
-          await client.downloadSessionMedia(sessionId, fallbackSessionFileId, targetConsume, readOptions);
-          return;
-        }
         if (canUseSessionFs) {
           await streamWorkspaceBytes();
           return;
@@ -233,18 +228,14 @@ export async function streamMediaSourceToSink(
 
   const hasSessionFile = item.fileId !== undefined && sessionId !== undefined;
 
-  if (hasSessionFile && localKikiComputer === false) {
+  if (hasSessionFile) {
     await client.downloadSessionMedia(sessionId!, item.fileId!, consume, readOptions);
     return;
   }
 
   if (item.path !== undefined) {
-    await streamSingleHostPath(item.path, consume, hasSessionFile ? item.fileId : undefined);
+    await streamSingleHostPath(item.path, consume);
     return;
-  }
-
-  if (hasSessionFile) {
-    await client.downloadSessionMedia(sessionId!, item.fileId!, consume, readOptions);
   }
 }
 
@@ -308,9 +299,14 @@ export async function saveMediaToDisk(
           bytes = undefined;
         }
         if (bytes !== undefined) {
-          await sink.write(bytes);
-          const closed = await sink.close();
-          return closed;
+          try {
+            await sink.write(bytes);
+            const closed = await sink.close();
+            return closed;
+          } catch (writeError) {
+            await sink.abort().catch(() => {});
+            throw writeError;
+          }
         }
       }
       await sink.abort().catch(() => {});

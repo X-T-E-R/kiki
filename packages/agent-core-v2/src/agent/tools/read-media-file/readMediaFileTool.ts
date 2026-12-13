@@ -1,3 +1,4 @@
+import { onUnexpectedError } from '#/_base/errors/unexpectedError';
 import type { ModelCapability } from '#/kosong/contract/capability';
 import type { ResolvedImagePolicy } from '#/kosong/provider/providerImagePolicy';
 import type { ContentPart } from '#/kosong/contract/message';
@@ -815,8 +816,9 @@ export class ReadMediaFileTool implements AgentTool<ReadMediaFileInput> {
       const refUrl = await this.blobService.offloadBytes(mimeType, bytes, { signal });
       const hash = parseMediaBlobRef(refUrl)?.hash;
       return hash === undefined ? undefined : `blobref:${this.agentId}:${hash}`;
-    } catch {
+    } catch (error) {
       signal?.throwIfAborted();
+      onUnexpectedError(new Error('ReadMediaFile failed to archive the uncompressed original image', { cause: error }));
       return undefined;
     }
   }

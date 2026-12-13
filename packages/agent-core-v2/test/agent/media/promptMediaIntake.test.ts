@@ -23,26 +23,45 @@ function daemonImagePart(fileId: string, originalFileId?: string): ContentPart {
 
 function harness(fileError: (fileId: string) => Error | undefined): {
   deps: PromptMediaIntakeDeps;
-  materialize: ReturnType<typeof vi.fn>;
+  materialize: ISessionMediaStore['materialize'] & ReturnType<typeof vi.fn>;
   unexpected: unknown[];
 } {
   const unexpected: unknown[] = [];
   setUnexpectedErrorHandler((error) => unexpected.push(error));
-  const materialize = vi.fn(async () => ({ fileId: 'x', path: '/tmp/x' }));
-  const files = {
+  const materialize: ISessionMediaStore['materialize'] & ReturnType<typeof vi.fn> = vi.fn(async () => '/tmp/x');
+  const files: IFileService = {
+    _serviceBrand: undefined,
+    save: vi.fn(async () => {
+      throw new Error('not implemented in this harness');
+    }) as IFileService['save'],
     get: vi.fn(async (fileId: string) => {
       const error = fileError(fileId);
       if (error !== undefined) throw error;
       return {
-        meta: { size: 4, name: 'x.png', media_type: 'image/png' },
+        meta: {
+          id: fileId,
+          size: 4,
+          name: 'x.png',
+          media_type: 'image/png',
+          created_at: new Date(0).toISOString(),
+        },
         stream: () => Readable.from([Buffer.from('data')]),
       };
     }),
-  } as unknown as IFileService;
+    delete: vi.fn(async () => undefined),
+  };
+  const mediaStore: ISessionMediaStore = {
+    _serviceBrand: undefined,
+    pathFor: () => undefined,
+    resolveDisplayPath: async () => undefined,
+    read: async () => undefined,
+    open: async () => undefined,
+    materialize,
+  };
   return {
     deps: {
       files,
-      mediaStore: { materialize } as unknown as ISessionMediaStore,
+      mediaStore,
     },
     materialize,
     unexpected,
