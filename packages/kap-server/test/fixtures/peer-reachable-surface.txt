@@ -38,6 +38,8 @@ REST goal: GET /sessions/{sessionId}/goal
 REST messages: GET /sessions/{sessionId}/messages
 REST messageEdit: POST /sessions/{sessionId}/messages/{messageId}:edit
 REST messageRegenerate: POST /sessions/{sessionId}/messages/{messageId}:regenerate
+REST agentMessageEdit: POST /sessions/{sessionId}/agents/{agentId}/messages/{messageId}:edit
+REST agentMessageRegenerate: POST /sessions/{sessionId}/agents/{agentId}/messages/{messageId}:regenerate
 REST snapshot: GET /klient/session-view/{sessionId}/snapshot
 REST transcript: GET /klient/session-view/{sessionId}/transcript
 REST content: POST /klient/session-view/{sessionId}/transcript/content

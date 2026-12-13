@@ -69,6 +69,8 @@ describe('whole-session agent task metadata and operation routes', () => {
     ['POST', '/api/sessions/session-example/turns/12:abort', 'turnAbort', { sessionId: 'session-example', turnId: '12' }],
     ['POST', '/api/sessions/session-example/messages/message-example:edit', 'messageEdit', { sessionId: 'session-example', messageId: 'message-example' }],
     ['POST', '/api/sessions/session-example/messages/message-example:regenerate', 'messageRegenerate', { sessionId: 'session-example', messageId: 'message-example' }],
+    ['POST', '/api/sessions/session-example/agents/branch1/messages/message-example:edit', 'agentMessageEdit', { sessionId: 'session-example', agentId: 'branch1', messageId: 'message-example' }],
+    ['POST', '/api/sessions/session-example/agents/branch1/messages/message-example:regenerate', 'agentMessageRegenerate', { sessionId: 'session-example', agentId: 'branch1', messageId: 'message-example' }],
     ['POST', '/api/sessions/session-example/tasks/task-example:cancel', 'taskCancel', { sessionId: 'session-example', taskId: 'task-example' }],
     ['POST', '/api/sessions/session-example/prompts/prompt-example:move', 'promptMove', { sessionId: 'session-example', promptId: 'prompt-example' }],
     ['POST', '/api/sessions/session-example/prompts/prompt-example:replace', 'promptReplace', { sessionId: 'session-example', promptId: 'prompt-example' }],

@@ -82,7 +82,7 @@ export const inlineImagePromptContentSchema = /* @__PURE__ */ z.object({
   return { type: 'image' as const, source: { kind: 'base64' as const, media_type: url.slice(5, separator), data: url.slice(separator + 8) } };
 });
 
-export const promptSubmissionSchema = /* @__PURE__ */ z.object({
+const promptSubmissionFields = /* @__PURE__ */ z.object({
   admission: z.literal('durable').optional(),
   // `steer` injects into the active turn at its next safe boundary; `queue` is
   // the explicit form of the omitted default and never steers.
@@ -123,13 +123,27 @@ export const promptSubmissionSchema = /* @__PURE__ */ z.object({
   output_schema: z.record(z.string(), z.unknown()).optional(),
   include_thinking: z.boolean().optional(),
 });
+export const promptSubmissionSchema = promptSubmissionFields.superRefine((body, ctx) => {
+  if (body.delivery_mode === 'queue' && body.preempt_foreground === true) {
+    ctx.addIssue({ code: 'custom', path: ['preempt_foreground'], message: 'Queued delivery cannot preempt foreground work.' });
+  }
+  if (body.after_model_switch !== undefined && (body.model !== undefined || body.thinking !== undefined ||
+      body.profile !== undefined || body.execution !== undefined || body.model_switch_mode !== undefined)) {
+    ctx.addIssue({ code: 'custom', path: ['after_model_switch'], message: 'A queued model switch dependency cannot be combined with another execution selection.' });
+  }
+  if (body.model_switch_mode !== undefined && (body.model === undefined || body.profile !== undefined || body.execution !== undefined)) {
+    ctx.addIssue({ code: 'custom', path: ['model_switch_mode'], message: 'A prompt-bound switch requires a model and cannot change the profile or executor.' });
+  }
+});
 export type PromptSubmission = z.infer<typeof promptSubmissionSchema>;
 export type PromptSubmissionInput = z.input<typeof promptSubmissionSchema>;
 
-export const promptSteerSubmissionRequestSchema = promptSubmissionSchema;
+export const promptSteerSubmissionRequestSchema = promptSubmissionSchema.strict().refine(
+  (body) => body.delivery_mode !== 'queue', { path: ['delivery_mode'], message: 'Queued delivery cannot be steered.' },
+);
 export type PromptSteerSubmissionRequest = z.input<typeof promptSteerSubmissionRequestSchema>;
 
-export const promptExecutionOverridesSchema = /* @__PURE__ */ promptSubmissionSchema.pick({
+export const promptExecutionOverridesSchema = /* @__PURE__ */ promptSubmissionFields.pick({
   execution: true,
   profile: true,
   model: true,
@@ -239,7 +253,7 @@ export type PromptSubmitReceipt = z.infer<typeof promptSubmitReceiptSchema>;
 export const promptReplaceRequestSchema = /* @__PURE__ */ z.object({
   content: z.array(messageContentSchema).min(1),
   replace_attachments: z.boolean().optional(),
-});
+}).strict();
 export type PromptReplaceRequest = z.infer<typeof promptReplaceRequestSchema>;
 
 export const promptReplaceResultSchema = promptItemSchema;
@@ -248,7 +262,7 @@ export type PromptReplaceResult = z.infer<typeof promptReplaceResultSchema>;
 export const promptTimingRequestSchema = /* @__PURE__ */ z.object({
   append_timing: deferredAppendTimingSchema,
   expected_revision: z.number().int().nonnegative().optional(),
-});
+}).strict();
 export type PromptTimingRequest = z.infer<typeof promptTimingRequestSchema>;
 
 export const promptTimingResultSchema = promptItemSchema;
@@ -259,7 +273,7 @@ export type PromptTimingResult = z.infer<typeof promptTimingResultSchema>;
 // lapses after a few minutes on its own); `held: false` releases it.
 export const promptHoldRequestSchema = /* @__PURE__ */ z.object({
   held: z.boolean(),
-});
+}).strict();
 export type PromptHoldRequest = z.infer<typeof promptHoldRequestSchema>;
 
 export const promptHoldResultSchema = /* @__PURE__ */ z.object({
@@ -270,7 +284,7 @@ export type PromptHoldResult = z.infer<typeof promptHoldResultSchema>;
 
 export const promptMoveRequestSchema = /* @__PURE__ */ z.object({
   target_index: z.number().int().nonnegative(),
-});
+}).strict();
 export type PromptMoveRequest = z.infer<typeof promptMoveRequestSchema>;
 
 export const promptMoveResultSchema = /* @__PURE__ */ z.object({
@@ -286,7 +300,7 @@ export const promptSteerRequestSchema = /* @__PURE__ */ z.object({
   agent_id: z.string().min(1).optional(),
   accelerate: z.boolean().optional(),
   expected_turn_id: z.number().int().nonnegative().optional(),
-});
+}).strict();
 export type PromptSteerRequest = z.infer<typeof promptSteerRequestSchema>;
 
 export const promptSteerResultSchema = /* @__PURE__ */ z.object({

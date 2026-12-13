@@ -1,4 +1,4 @@
-import { resyncRequiredReasonSchema, sessionCursorSchema, type SessionCursor, type SessionSnapshotResponse } from '@kiki/protocol';
+import { resyncRequiredReasonSchema, sessionCursorSchema, sessionHistoryRewrittenEventSchema, type SessionCursor, type SessionSnapshotResponse } from '@kiki/protocol';
 import type { SessionViewSignal } from '@kiki/klient';
 import type { TranscriptEvent } from '@kiki/transcript';
 
@@ -173,7 +173,7 @@ export class SessionViewTarget implements BroadcastTarget {
     if (this.latestSessionCursor === undefined || this.latestSessionCursor.epoch !== cursor.epoch || cursor.seq > this.latestSessionCursor.seq) this.latestSessionCursor = cursor;
     const payload = envelope.payload;
     if (payload !== null && typeof payload === 'object') {
-      const event = payload as { type?: unknown; agentId?: unknown; subagentId?: unknown; info?: unknown; reason?: unknown; target_message_id?: unknown; title?: unknown; patch?: { title?: unknown } };
+      const event = payload as { type?: unknown; agentId?: unknown; subagentId?: unknown; info?: unknown; title?: unknown; patch?: { title?: unknown } };
       if (event.type === 'session.meta.updated') {
         const title = event.patch?.title ?? event.title;
         if (typeof title === 'string') return { type: 'sessionCursorAdvanced', cursor, title, generation: this.generation };
@@ -192,8 +192,11 @@ export class SessionViewTarget implements BroadcastTarget {
           event.type === 'subagent.completed' || event.type === 'subagent.failed') && typeof event.subagentId === 'string' && event.subagentId !== '') {
         return { type: 'sessionCursorAdvanced', cursor, generation: this.generation, rosterAgentId: event.subagentId };
       }
-      if (event.type === 'event.session.history_rewritten' && (event.reason === 'edit_resend' || event.reason === 'regenerate') && typeof event.target_message_id === 'string') {
-        return { type: 'historyRewritten', reason: event.reason, targetMessageId: event.target_message_id, cursor, generation: this.generation };
+      if (event.type === 'event.session.history_rewritten') {
+        const rewrite = sessionHistoryRewrittenEventSchema.parse(payload);
+        const signal = { type: 'historyRewritten' as const, agentId: rewrite.agentId, reason: rewrite.reason,
+          targetMessageId: rewrite.target_message_id, cursor, generation: this.generation };
+        return signal;
       }
     }
     return { type: 'sessionCursorAdvanced', cursor, generation: this.generation };

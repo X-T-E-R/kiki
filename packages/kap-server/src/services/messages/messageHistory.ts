@@ -15,6 +15,7 @@ import {
   ISessionIndex,
   ISessionManager,
   IWireService,
+  MAIN_AGENT_ID,
   createContextTranscriptReducer,
   followSessionLifecycles,
   isQueryStoreValueTooLarge,
@@ -150,6 +151,7 @@ export interface MessageHistoryEntry {
   readonly index: number;
   readonly contextMessage: ContextMessage;
   readonly message: Message;
+  readonly liveBranchMessage?: ContextMessage;
 }
 
 interface ReadMessageHistory {
@@ -242,26 +244,33 @@ export async function getMessage(
 export async function loadMessageHistoryEntries(
   core: Scope,
   sessionId: string,
+  target?: IAgentScopeHandle,
 ): Promise<readonly MessageHistoryEntry[]> {
   const summary = await core.accessor.get(ISessionIndex).get(sessionId);
   if (summary === undefined) throw new SessionNotFoundError(sessionId);
   const live = core.accessor.get(ISessionManager).get(sessionId);
-  if (live !== undefined) {
-    const agent = live.accessor.get(IAgentLifecycleService).get('main');
+  if (live !== undefined || target !== undefined) {
+    const agent = target ?? live?.accessor.get(IAgentLifecycleService).get(MAIN_AGENT_ID);
     if (agent === undefined) return [];
     const transcript = await readTranscript(core, agent);
-    const merged = mergeLiveTail(
-      transcript,
-      agent.accessor.get(IAgentContextMemoryService).get(),
-    );
+    const history = agent.accessor.get(IAgentContextMemoryService).get();
+    const merged = mergeLiveTail(transcript, history);
+    const logicalIndex = agent.id === MAIN_AGENT_ID ? undefined : new Map(transcript.logicalEntries.map((message, index) => [message, index]));
     let previousMs = Number.NEGATIVE_INFINITY;
     return merged.messages.map((contextMessage, index) => {
       const baseMs = merged.times[index] ?? summary.createdAt + index;
       const createdAtMs = Math.max(previousMs + 1, baseMs);
       previousMs = createdAtMs;
+      const position = logicalIndex?.get(contextMessage);
+      const current = position !== undefined && transcript.branchBase !== undefined && index >= transcript.branchBase
+        ? history[position] : undefined;
       return {
         index,
         contextMessage,
+        liveBranchMessage: current !== undefined && current.inheritedSeed !== true && current.role === contextMessage.role &&
+          current.id === contextMessage.id && current.providerMessageId === contextMessage.providerMessageId &&
+          current.source?.stepId === contextMessage.source?.stepId && current.source?.turnId === contextMessage.source?.turnId
+          ? current : undefined,
         message: toProtocolMessage(sessionId, index, contextMessage, summary.createdAt, createdAtMs),
       };
     });
@@ -1350,18 +1359,24 @@ async function rehydrate(
   return changed ? out : messages;
 }
 
-async function readTranscript(core: Scope, agent: IAgentScopeHandle, signal?: AbortSignal): Promise<ContextTranscript> {
+async function readTranscript(core: Scope, agent: IAgentScopeHandle, signal?: AbortSignal): Promise<ContextTranscript & { branchBase?: number }> {
   signal?.throwIfAborted();
   await agent.accessor.get(IWireService).flush();
   signal?.throwIfAborted();
   const scope = agent.accessor.get(IAgentScopeContext).scope();
   const reducer = createContextTranscriptReducer();
+  let branchBase: number | undefined;
   let sliceStart = performance.now();
   let sliceRecords = 0;
   for await (const record of core.accessor
     .get(IAppendLogStore)
     .read<WireRecord>(scope, AGENT_WIRE_RECORD_KEY, { signal })) {
     signal?.throwIfAborted();
+    if (agent.id !== MAIN_AGENT_ID && record.type === 'branch.base') {
+      const count = record['inheritedCount'];
+      branchBase = typeof count === 'number' && Number.isSafeInteger(count) && count >= 0
+        ? Math.max(reducer.result().entries.length, count) : undefined;
+    }
     reducer.add(record);
     sliceRecords += 1;
     if (sliceRecords >= 256 && performance.now() - sliceStart >= 8) {
@@ -1371,7 +1386,7 @@ async function readTranscript(core: Scope, agent: IAgentScopeHandle, signal?: Ab
       sliceRecords = 0;
     }
   }
-  return reducer.result();
+  return { ...reducer.result(), branchBase };
 }
 
 export function alignFrozenContextHistory(

@@ -113,6 +113,8 @@ const PEER_EXECUTE_OPERATIONS = new Set([
   'approval',
   'messageEdit',
   'messageRegenerate',
+  'agentMessageEdit',
+  'agentMessageRegenerate',
   'agentPromote',
   'taskCancel',
 ]);

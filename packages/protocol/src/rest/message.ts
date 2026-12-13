@@ -47,17 +47,24 @@ export const editableMessageContentSchema = /* @__PURE__ */ z.discriminatedUnion
   fileContentSchema,
 ]);
 
+export const agentMessageActionParamsSchema = z.object({
+  session_id: z.string().min(1),
+  agent_id: z.string().min(1),
+  tail: z.string().min(1),
+});
+export type AgentMessageActionParams = z.infer<typeof agentMessageActionParamsSchema>;
+
 export const editMessageRequestSchema = /* @__PURE__ */ promptExecutionOverridesSchema.extend({
   content: z.array(editableMessageContentSchema).min(1),
   expected_cursor: expectedSessionCursorSchema,
   operation_id: z.string().min(1).optional(),
-});
+}).strict();
 export type EditMessageRequest = z.infer<typeof editMessageRequestSchema>;
 
 export const regenerateMessageRequestSchema = /* @__PURE__ */ promptExecutionOverridesSchema.extend({
   expected_cursor: expectedSessionCursorSchema,
   operation_id: z.string().min(1).optional(),
-});
+}).strict();
 export type RegenerateMessageRequest = z.infer<typeof regenerateMessageRequestSchema>;
 
 export const messageActionResponseSchema = promptSubmitResultSchema;

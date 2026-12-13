@@ -1,20 +1,7 @@
-import { join } from 'node:path';
-
-import {
-  Error2,
-  IBootstrapService,
-  IFileService,
-  IAgentProfileService,
-  ISessionContext,
-  ITelemetryService,
-  IWorkAdmissionService,
-  ensureMainAgent,
-  ISessionMediaStore,
-  sessionMediaOriginalsDir,
-  type Scope,
-} from '@kiki/agent-core-v2';
+import { Error2, ErrorCodes, IAgentLifecycleService, IWorkAdmissionService, MAIN_AGENT_ID, type ISyncDisposable, type Scope } from '@kiki/agent-core-v2';
 import {
   ErrorCode,
+  agentMessageActionParamsSchema,
   messageRoleSchema,
   editMessageRequestSchema,
   getMessageResponseSchema,
@@ -26,13 +13,8 @@ import { z } from 'zod';
 
 import { errEnvelope, okEnvelope } from '../envelope';
 import { sendMappedError as dispatchMappedError, type MappedErrorSpec } from './_error';
-import {
-  assertPromptFileRefs,
-  resolvePromptMediaFiles,
-  resolvePromptSessionMediaRefs,
-  sessionPromptFiles,
-} from '../lib/promptMedia';
-import { publishedInlineMediaReader } from '../services/publishedMedia';
+import type { PromptMediaPreparation } from '../lib/promptMedia';
+import { prepareReplacementMedia, retainConversationTarget } from '../services/messages/conversationTarget';
 import { acquireSessionOperation, type SessionOperationLease } from '../lib/sessionOperationLease';
 import { withReplyCloseSignal } from '../procedures/requestSignal';
 import { defineRoute } from '../middleware/defineRoute';
@@ -147,10 +129,18 @@ export function registerMessagesRoutes(app: RouteHost, deps: MessageRouteDeps): 
   );
   mountRoute(app, getRoute);
 
+  mountActionRoute(app, deps, false);
+  mountActionRoute(app, deps, true);
+}
+
+function mountActionRoute(app: RouteHost, deps: MessageRouteDeps, scoped: boolean): void {
+  const { core } = deps;
   const actionRoute = defineRoute(
     {
       method: 'POST',
-      path: '/sessions/{session_id}/messages/{tail}',
+      path: scoped ? '/sessions/{session_id}/agents/{agent_id}/messages/{tail}' : '/sessions/{session_id}/messages/{tail}',
+      params: scoped ? agentMessageActionParamsSchema : agentMessageActionParamsSchema.extend({ agent_id: z.literal(MAIN_AGENT_ID).default(MAIN_AGENT_ID) }),
+      querystring: z.object({}).strict(),
       body: z.union([editMessageRequestSchema, regenerateMessageRequestSchema]),
       success: { data: messageActionResponseSchema },
       errors: {
@@ -170,14 +160,15 @@ export function registerMessagesRoutes(app: RouteHost, deps: MessageRouteDeps): 
       },
       description: 'Edit-resend or regenerate a message',
       tags: ['messages'],
-      operationId: 'messageAction',
+      operationId: scoped ? 'agentMessageAction' : 'messageAction',
     },
     async (req, reply) => {
-      let preparedMedia: Awaited<ReturnType<typeof resolvePromptMediaFiles>> | undefined;
+      let preparedMedia: PromptMediaPreparation | undefined;
+      let pin: ISyncDisposable | undefined;
       let lease: SessionOperationLease | undefined;
       let enqueued = false;
       try {
-        const { session_id, tail } = req.params as { session_id: string; tail: string };
+        const { session_id, tail, agent_id: agentId } = req.params;
         const parsed = parseActionSuffix({
           tail,
           allowedActions: ['edit', 'regenerate'] as const,
@@ -188,44 +179,35 @@ export function registerMessagesRoutes(app: RouteHost, deps: MessageRouteDeps): 
           reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, message, req.id));
           return;
         }
+        const body = req.body;
+        if ((parsed.action === 'edit') !== ('content' in body)) {
+          throw new Error2(ErrorCodes.REQUEST_INVALID, 'Only edits require replacement content.');
+        }
+        if (agentId !== MAIN_AGENT_ID && (body.execution !== undefined || body.profile !== undefined || body.disabled_tools !== undefined)) {
+          throw new Error2(ErrorCodes.REQUEST_INVALID, 'Branch rewrites cannot change profile, executor, or session tool policy.');
+        }
         lease = await acquireSessionOperation(core, session_id, 'operation', undefined, { priority: 'interactive' });
         const session = lease.handle;
         if (session === undefined) throw new Error2('session.not_found', `session ${session_id} does not exist`);
-        const agent = await ensureMainAgent(session);
-        if (parsed.action === 'edit') {
-          const body = editMessageRequestSchema.parse(req.body);
-          const replay = await replayMessageOperation(agent, parsed.id, body);
-          if (replay !== undefined) {
-            reply.send(okEnvelope(projectPromptHandle(replay), req.id));
-            return;
-          }
-          const sessionMedia = session.accessor.get(ISessionMediaStore);
-          const files = sessionPromptFiles(core.accessor.get(IFileService), sessionMedia);
-          await assertPromptFileRefs(body.content, files);
-          const editedContent = await withReplyCloseSignal(reply, (signal) => resolvePromptSessionMediaRefs(
-            body.content,
-            sessionMedia,
-            publishedInlineMediaReader(core, deps.transcriptService, session_id, signal),
-            files,
+        const previousAgent = session.accessor.get(IAgentLifecycleService).get(agentId);
+        const target = await retainConversationTarget(core, session, agentId);
+        pin = target.pin;
+        const { agent } = target;
+
+        const replay = await replayMessageOperation(agent, parsed.id, body, parsed.action === 'edit' ? 'edit_resend' : 'regenerate');
+        if (replay !== undefined) {
+          reply.send(okEnvelope(projectPromptHandle(replay, agent.id), req.id));
+          return;
+        }
+        const actionDeps = agent.id !== MAIN_AGENT_ID && agent !== previousAgent ? { ...deps, restoredBranchId: agent.id } : deps;
+        if ('content' in body) {
+          preparedMedia = await withReplyCloseSignal(reply, (signal) => prepareReplacementMedia(
+            core, session, agent, deps.transcriptService, body.content, signal, body.model,
           ));
-          preparedMedia = await resolvePromptMediaFiles(
-            editedContent,
-            files,
-            core.accessor.get(IBootstrapService).cacheDir,
-            {
-              telemetry: core.accessor.get(ITelemetryService).withContext({ sessionId: session_id }),
-              sessionMedia,
-              providerType: agent.accessor.get(IAgentProfileService).getModelProviderType(),
-              resolveOriginalsDir: async () =>
-                sessionMediaOriginalsDir(session.accessor.get(ISessionContext).sessionDir),
-              resolveAttachmentsDir: async () =>
-                join(session.accessor.get(ISessionContext).sessionDir, 'attachments'),
-            },
-          );
           const handle = await core.accessor.get(IWorkAdmissionService).run(
             'http:messages.edit',
             () => editAndResendMessage(
-              deps,
+              actionDeps,
               session,
               agent,
               parsed.id,
@@ -239,24 +221,19 @@ export function registerMessagesRoutes(app: RouteHost, deps: MessageRouteDeps): 
             () => staging?.discard(),
             () => staging?.discard(),
           );
-          reply.send(okEnvelope(projectPromptHandle(handle), req.id));
-          return;
-        }
-        const body = regenerateMessageRequestSchema.parse(req.body);
-        const replay = await replayMessageOperation(agent, parsed.id, body, 'regenerate');
-        if (replay !== undefined) {
-          reply.send(okEnvelope(projectPromptHandle(replay), req.id));
+          reply.send(okEnvelope(projectPromptHandle(handle, agent.id), req.id));
           return;
         }
         const handle = await core.accessor.get(IWorkAdmissionService).run(
           'http:messages.regenerate',
-          () => regenerateMessage(deps, session, agent, parsed.id, body),
+          () => regenerateMessage(actionDeps, session, agent, parsed.id, body),
         );
-        reply.send(okEnvelope(projectPromptHandle(handle), req.id));
+        reply.send(okEnvelope(projectPromptHandle(handle, agent.id), req.id));
       } catch (error) {
         if (!enqueued) await preparedMedia?.discard();
         sendMappedError(reply, req, error);
       } finally {
+        pin?.dispose();
         await lease?.dispose();
       }
     },
@@ -279,6 +256,7 @@ const MESSAGES_ERROR_SPEC: MappedErrorSpec = {
   },
   codes: {
     'session.not_found': ErrorCode.SESSION_NOT_FOUND,
+    'agent.not_found': ErrorCode.SESSION_NOT_FOUND,
     'file.not_found': ErrorCode.FILE_NOT_FOUND,
     'auth.provisioning_required': ErrorCode.AUTH_PROVISIONING_REQUIRED,
     'auth.token_missing': ErrorCode.AUTH_TOKEN_MISSING,
