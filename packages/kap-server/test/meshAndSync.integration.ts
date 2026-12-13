@@ -110,6 +110,36 @@ afterEach(async () => {
 });
 
 describe('kap-server mesh, sync, and two-server integration', () => {
+  it('keeps the broker online when a restricted peer refuses branch rewrites', async () => {
+    const boot = async () => {
+      const home = makeTempDir('kiki-rewrite-peer-');
+      writeServerConfig(home);
+      return bootServer(home);
+    };
+    const owner = await boot();
+    const target = await boot();
+    const { code } = await target.admission.createPairCode({ allowBridge: false });
+    const client = createKlient({ endpoint: `http://127.0.0.1:${owner.port}`, token: owner.localOwnerToken });
+    const broker = owner.remoteConnections;
+    const peer = await client.rest!.connections.pair({ endpoint: `http://127.0.0.1:${target.port}`, code, label: 'Restricted', backgroundSummary: false, requestBridge: false });
+    const lease = broker.lease(peer.id);
+    try {
+      for (const operation of ['agentMessageEdit', 'agentMessageRegenerate'] as const) {
+        const response = await broker.forward(peer.id, {
+          operation, params: { sessionId: 'session', agentId: 'branch', messageId: 'message' },
+          body: { expected_cursor: { seq: 1, epoch: 'epoch' }, content: operation === 'agentMessageEdit' ? [{ type: 'text', text: 'change' }] : undefined },
+        }, lease.signal);
+        expect(response.status).toBe(403);
+        expect(await response.json()).toMatchObject({ code: 40101, msg: 'mesh_capability_denied' });
+        expect(broker.get(peer.id).state).toBe('online');
+        expect(lease.signal.aborted).toBe(false);
+      }
+    } finally {
+      lease.release();
+      await client.close();
+    }
+  });
+
   it('only lets the local owner orchestrate usage push and pull to a file_sync peer', async () => {
     const boot = async () => {
       const home = makeTempDir('kiki-usage-peer-');

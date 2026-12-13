@@ -1,4 +1,4 @@
-import { Error2, ErrorCodes, IWorkAdmissionService, MAIN_AGENT_ID, type ISyncDisposable, type Scope } from '@kiki/agent-core-v2';
+import { Error2, ErrorCodes, IAgentLifecycleService, IWorkAdmissionService, MAIN_AGENT_ID, type ISyncDisposable, type Scope } from '@kiki/agent-core-v2';
 import {
   ErrorCode,
   agentMessageActionParamsSchema,
@@ -15,7 +15,6 @@ import { errEnvelope, okEnvelope } from '../envelope';
 import { sendMappedError as dispatchMappedError, type MappedErrorSpec } from './_error';
 import type { PromptMediaPreparation } from '../lib/promptMedia';
 import { prepareReplacementMedia, retainConversationTarget } from '../services/messages/conversationTarget';
-import { peerAudience } from '../services/connections/audience';
 import { acquireSessionOperation, type SessionOperationLease } from '../lib/sessionOperationLease';
 import { withReplyCloseSignal } from '../procedures/requestSignal';
 import { defineRoute } from '../middleware/defineRoute';
@@ -169,11 +168,6 @@ function mountActionRoute(app: RouteHost, deps: MessageRouteDeps, scoped: boolea
       let lease: SessionOperationLease | undefined;
       let enqueued = false;
       try {
-        const peer = peerAudience(req);
-        if (peer !== undefined && !peer.meshCapabilities?.includes('execute')) {
-          reply.code(403).send(errEnvelope(40301, 'mesh_capability_denied', req.id));
-          return;
-        }
         const { session_id, tail, agent_id: agentId } = req.params;
         const parsed = parseActionSuffix({
           tail,
@@ -189,20 +183,23 @@ function mountActionRoute(app: RouteHost, deps: MessageRouteDeps, scoped: boolea
         if ((parsed.action === 'edit') !== ('content' in body)) {
           throw new Error2(ErrorCodes.REQUEST_INVALID, 'Only edits require replacement content.');
         }
+        if (agentId !== MAIN_AGENT_ID && (body.execution !== undefined || body.profile !== undefined || body.disabled_tools !== undefined)) {
+          throw new Error2(ErrorCodes.REQUEST_INVALID, 'Branch rewrites cannot change profile, executor, or session tool policy.');
+        }
         lease = await acquireSessionOperation(core, session_id, 'operation', undefined, { priority: 'interactive' });
         const session = lease.handle;
         if (session === undefined) throw new Error2('session.not_found', `session ${session_id} does not exist`);
+        const previousAgent = session.accessor.get(IAgentLifecycleService).get(agentId);
         const target = await retainConversationTarget(core, session, agentId);
         pin = target.pin;
         const { agent } = target;
-        if (agent.id !== MAIN_AGENT_ID && (body.execution !== undefined || body.profile !== undefined)) {
-          throw new Error2(ErrorCodes.REQUEST_INVALID, 'Branch rewrites cannot change profile or executor.');
-        }
+
         const replay = await replayMessageOperation(agent, parsed.id, body, parsed.action === 'edit' ? 'edit_resend' : 'regenerate');
         if (replay !== undefined) {
           reply.send(okEnvelope(projectPromptHandle(replay, agent.id), req.id));
           return;
         }
+        const actionDeps = agent.id !== MAIN_AGENT_ID && agent !== previousAgent ? { ...deps, restoredBranchId: agent.id } : deps;
         if ('content' in body) {
           preparedMedia = await withReplyCloseSignal(reply, (signal) => prepareReplacementMedia(
             core, session, agent, deps.transcriptService, body.content, signal, body.model,
@@ -210,7 +207,7 @@ function mountActionRoute(app: RouteHost, deps: MessageRouteDeps, scoped: boolea
           const handle = await core.accessor.get(IWorkAdmissionService).run(
             'http:messages.edit',
             () => editAndResendMessage(
-              deps,
+              actionDeps,
               session,
               agent,
               parsed.id,
@@ -229,7 +226,7 @@ function mountActionRoute(app: RouteHost, deps: MessageRouteDeps, scoped: boolea
         }
         const handle = await core.accessor.get(IWorkAdmissionService).run(
           'http:messages.regenerate',
-          () => regenerateMessage(deps, session, agent, parsed.id, body),
+          () => regenerateMessage(actionDeps, session, agent, parsed.id, body),
         );
         reply.send(okEnvelope(projectPromptHandle(handle, agent.id), req.id));
       } catch (error) {

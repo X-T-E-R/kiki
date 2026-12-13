@@ -28,6 +28,8 @@ import {
   ISessionManager,
   ISessionContext,
   ISessionActivityView,
+  ISessionExecutionControl,
+  ISessionToolPolicy,
   IThreadCommunicationService,
   IThreadCreateTool,
   peerSendCapability,
@@ -103,12 +105,14 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
   let base: string;
   let seeds: ScopeSeed | undefined;
   let modelRequestCount = 0;
+  let lastModelInput: readonly ContextMessage[] = [];
   let modelRequestMode: 'complete' | 'pending' | 'fail' = 'complete';
   let modelRequestStarted: (() => void) | undefined;
   let modelRequestGate: Promise<void> | undefined;
 
   beforeEach(async () => {
     modelRequestCount = 0;
+    lastModelInput = [];
     modelRequestMode = 'complete';
     modelRequestStarted = undefined;
     modelRequestGate = undefined;
@@ -140,8 +144,9 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
       get: () => fixtureModel,
       getRequester: () => ({
         model: fixtureModel,
-        request: async function* (_input, signal) {
+        request: async function* (input, signal) {
           modelRequestCount += 1;
+          lastModelInput = input.messages;
           if (modelRequestGate !== undefined) {
             const gate = modelRequestGate;
             modelRequestGate = undefined;
@@ -918,6 +923,98 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
     expect(context.get()).toEqual(before);
     expect(main.accessor.get(IAgentContextMemoryService).get()).toEqual(parent);
     expect((await readMainWireRecords(agent)).some((record) => record.type === 'context.undo')).toBe(false);
+  });
+
+  async function branchForRewrite() {
+    const { id, main, submitted } = await createTerminalPrompt('Original parent');
+    const root = `/api/sessions/${id}`;
+    const lifecycle = main.accessor.get(IAgentLifecycleService);
+    const created = await postJson<{ agent_id: string }>(`${root}:branch`, { seed: 'verbatim' });
+    expect(created.code, created.msg).toBe(0);
+    const agentId = created.data.agent_id;
+    const branch = lifecycle.get(agentId)!;
+    const send = async (text: string, skills?: { name: string }[]) => {
+      const result = await postJson<PromptWire>(`${root}/prompts`, { agent_id: agentId, prompt_id: 'local-task', skills, content: [{ type: 'text', text }] });
+      expect(result.code, JSON.stringify(result)).toBe(0);
+      await waitForTerminal(branch);
+      await vi.waitFor(() => { expect(branch.accessor.get(ISessionActivityView).state().busy).toBe(false); }, { timeout: 5000 });
+    };
+    return { id, main, submitted, root, lifecycle, branch, agentId, send, path: `${root}/agents/${agentId}/messages/local-task` };
+  }
+
+  it.each(['edit', 'regenerate'])('accepts the first fresh branch %s across idle reclamation but not a stale cursor', async action => {
+    const { id, main, root, lifecycle, agentId, path, send } = await branchForRewrite();
+    await send('First local input');
+    const before = await stableCursor(id);
+    await lifecycle.remove(agentId);
+    const expected_cursor = action === 'edit' ? before : await stableCursor(id);
+    expect(lifecycle.get(agentId)).toBeUndefined();
+    const body = { expected_cursor, content: action === 'edit' ? [{ type: 'text', text: 'Fresh edit' }] : undefined };
+    const response = await postJson(`${path}:${action}`, body);
+    expect(response.code, JSON.stringify(response)).toBe(0);
+    await waitForTerminal(lifecycle.get(agentId)!);
+    await lifecycle.remove(agentId);
+    const stale = await stableCursor(id);
+    const parent = await postJson(`${root}/prompts`, { content: [{ type: 'text', text: 'Intervening parent turn' }] });
+    expect(parent.code, parent.msg).toBe(0);
+    await waitForTerminal(main);
+    expect(lifecycle.get(agentId)).toBeUndefined();
+    expect((await postJson(`${path}:${action}`, { ...body, expected_cursor: stale })).code).toBe(ErrorCode.SESSION_CURSOR_MISMATCH);
+  });
+
+  it('protects the main denylist against branch edit and regenerate', async () => {
+    const { id, main, path, send, branch, submitted, root } = await branchForRewrite();
+    await send('Keep the session policy');
+    const policy = main.accessor.get(ISessionToolPolicy);
+    await policy.setDisabledTools(['Bash']);
+    const expected_cursor = await stableCursor(id);
+    const content = [{ type: 'text', text: 'Should not run' }];
+    for (const action of ['edit', 'regenerate']) {
+      const response = await postJson(`${path}:${action}`, { expected_cursor, disabled_tools: [], content: action === 'edit' ? content : undefined });
+      expect(response.code).toBe(ErrorCode.VALIDATION_FAILED);
+    }
+    expect(policy.disabledTools()).toEqual(['Bash']);
+    expect((await readMainWireRecords(branch)).some(record => record.type === 'context.undo')).toBe(false);
+    const result = await postJson(`${root}/messages/${submitted.data.user_message_id}:regenerate`, { expected_cursor, disabled_tools: [] });
+    expect(result.code, result.msg).toBe(0);
+    await waitForTerminal(main);
+    expect(policy.disabledTools()).toEqual([]);
+  });
+
+  it('rebuilds agent references from the edited branch skill input', async () => {
+    const { id, path, branch, send } = await branchForRewrite();
+    await send('Ask kiki://agents/agent', [{ name: 'kiki-ops' }]);
+    const local = () => branch.accessor.get(IAgentContextMemoryService).get().find(item => item.id === 'local-task')!;
+    const original = local();
+    expect(original.origin).toMatchObject({ kind: 'user', agentRefs: [{ profile: 'agent' }], skillActivations: [{ skillName: 'kiki-ops' }] });
+    const content = [{ type: 'text', text: 'No agent requested' }];
+    const edited = await postJson(`${path}:edit`, { expected_cursor: await stableCursor(id), content });
+    expect(edited.code, edited.msg).toBe(0);
+    await waitForTerminal(branch);
+    const replacement = local();
+    expect(replacement.origin).toMatchObject({ kind: 'user', originalInput: content, skillActivations: [{ skillName: 'kiki-ops' }] });
+    expect(replacement.origin).not.toHaveProperty('agentRefs', expect.anything());
+    expect(replacement.origin).not.toHaveProperty('agentRefContext', expect.anything());
+    expect(replacement.content).toEqual([original.content[0], ...content]);
+  });
+
+  it('refuses queue replacement of a paused materialized rewrite and delivers the committed input', async () => {
+    const { id, path, branch, send, agentId, root } = await branchForRewrite();
+    await send('Before pause');
+    const execution = branch.accessor.get(ISessionExecutionControl);
+    await execution.pause({ operationId: 'pause-rewrite' });
+    await vi.waitFor(async () => { expect(await execution.read()).toMatchObject({ phase: 'paused' }); });
+    const content = [{ type: 'text', text: 'Canonical paused edit' }];
+    const edited = await postJson<PromptWire>(`${path}:edit`, { operation_id: 'paused-edit', expected_cursor: await stableCursor(id), content });
+    expect(edited.code, JSON.stringify(edited)).toBe(0);
+    expect(edited.data.status).toBe('queued');
+    const replace = await postJson(`${root}/prompts/paused-edit:replace?agent_id=${agentId}`, { content: [{ type: 'text', text: 'Second replacement' }] });
+    const pending = branch.accessor.get(IAgentPromptService).list().pending;
+    await execution.resume({ operationId: 'resume-rewrite', pauseOperationId: 'pause-rewrite' });
+    await waitForTerminal(branch);
+    expect(lastModelInput.findLast(item => item.role === 'user')?.content).toEqual(content);
+    expect(replace.code, JSON.stringify(replace)).toBe(ErrorCode.PROMPT_NOT_FOUND);
+    expect(pending).toMatchObject([{ id: 'paused-edit', message: { content } }]);
   });
 
   it('edit-resend truncates the suffix and preserves the edited user message id', async () => {

@@ -31,17 +31,19 @@ import {
 } from '@kiki/agent-core-v2';
 import { validatePromptRuntimeControls } from '@kiki/agent-core-v2/agent/prompt/runtimeControls';
 
-import { type EditMessageRequest, type RegenerateMessageRequest, type PromptExecutionOverrides, type PromptSubmission } from '@kiki/protocol';
+import { sessionWorkChangedEventSchema, type EditMessageRequest, type RegenerateMessageRequest, type PromptExecutionOverrides, type PromptSubmission } from '@kiki/protocol';
+import { z } from 'zod';
 import { contentToCoreParts } from '../../lib/promptMedia';
 import { ensurePromptAuthReady } from '../../lib/promptAuth';
 import type { TranscriptService } from '../transcript/transcriptService';
-import type { SessionEventBroadcaster } from '../../transport/ws/v1/sessionEventBroadcaster';
+import type { BufferedSinceResult, SessionEventBroadcaster } from '../../transport/ws/v1/sessionEventBroadcaster';
 import { loadMessageHistoryEntries, type MessageHistoryEntry } from './messageHistory';
 
 export interface MessageActionDeps {
   readonly core: Scope;
   readonly broadcaster: SessionEventBroadcaster;
   readonly transcriptService: TranscriptService;
+  readonly restoredBranchId?: string;
 }
 
 export async function editAndResendMessage(
@@ -95,7 +97,7 @@ async function rewriteMessage(
     if (receipt !== undefined) return await replayHandle(prompt, id, receipt);
     if (prompt.lookup(id) !== undefined) throw new Error2(ErrorCodes.PROMPT_ID_CONFLICT, 'This operation ID is already in use.');
     await ensurePromptAuthReady(session, agent.accessor, body);
-    await assertCursor(deps.broadcaster, session.id, body.expected_cursor);
+    await assertCursor(deps.broadcaster, session.id, body.expected_cursor, deps.restoredBranchId);
     assertSessionIdle(session);
     const entries = await loadMessageHistoryEntries(deps.core, session.id, agent);
     const target = requireTarget(entries, session.id, targetMessageId);
@@ -113,14 +115,17 @@ async function rewriteMessage(
     const userMessageId = original.id ?? userEntry.message.id;
     const execution = await prepareExecutionOverrides(agent, body);
     validatePromptRuntimeControls(agent.accessor, execution);
-    const nextOrigin = resolvedContent !== undefined &&
-      (original.origin?.kind === 'skill_activation' || original.origin?.kind === 'plugin_command')
-      ? { kind: 'user' as const }
-      : original.origin;
-    const replacement: ContextMessage = { ...original, id: userMessageId, origin: nextOrigin, source: undefined,
-      content: resolvedContent === undefined ? original.content : [
-        ...original.content.slice(0, bundledSkillActivations(nextOrigin).length), ...contentToCoreParts(resolvedContent),
-      ] };
+    let { origin, content } = original;
+    if (resolvedContent !== undefined) {
+      const input = contentToCoreParts(resolvedContent);
+      if (origin?.kind === 'skill_activation' || origin?.kind === 'plugin_command') origin = { kind: 'user' };
+      if (origin?.kind === 'user') {
+        const originalInput = origin.originalInput !== undefined || origin.skillActivations?.length ? input : undefined;
+        origin = { ...origin, originalInput, agentRefs: undefined, agentRefContext: undefined };
+      }
+      content = [...original.content.slice(0, bundledSkillActivations(origin).length), ...input];
+    }
+    const replacement: ContextMessage = { ...original, id: userMessageId, origin, source: undefined, content };
     await prompt.enqueue({
       id, userMessageId, message: replacement, retryFingerprint: fingerprint,
       execution, deferredDisabledTools: body.disabled_tools,
@@ -221,13 +226,36 @@ export function resolveForkMessageBoundary(
   unavailable('fork', targetMessageId, 'target_not_found', 'unknown');
 }
 
+const branchRestoreEventSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.enum(['agent.created', 'agent.disposed', 'task.restoration_settled']), agentId: z.string() }),
+  sessionWorkChangedEventSchema.extend({ executing: z.literal(false), main_turn_active: z.literal(false), pending_interaction: z.literal('none') }),
+]);
+
+function isBranchRestore(replay: BufferedSinceResult, since: number, branchId: string): boolean {
+  if (replay.resyncRequired || replay.events.length !== replay.currentSeq - since) return false;
+  let creations = 0;
+  for (const { envelope } of replay.events) {
+    const event = branchRestoreEventSchema.safeParse(envelope.payload);
+    if (!event.success || event.data.type !== envelope.type) return false;
+    if (event.data.type === 'event.session.work_changed') continue;
+    if (event.data.agentId !== branchId) return false;
+    if (event.data.type === 'agent.created') creations++;
+  }
+  return creations === 1;
+}
+
 export async function assertCursor(
   broadcaster: SessionEventBroadcaster,
   sessionId: string,
   expected: { seq: number; epoch: string },
+  restoredBranchId?: string,
 ): Promise<void> {
   const current = await broadcaster.getCursor(sessionId);
   if (expected.seq === current.seq && expected.epoch === current.epoch) return;
+  if (restoredBranchId !== undefined && expected.epoch === current.epoch && expected.seq < current.seq) {
+    const replay = await broadcaster.getBufferedSince(sessionId, expected);
+    if (isBranchRestore(replay, expected.seq, restoredBranchId)) return;
+  }
   throw new Error2(ErrorCodes.SESSION_CURSOR_MISMATCH, 'Session cursor no longer matches', {
     details: { expected, current },
   });

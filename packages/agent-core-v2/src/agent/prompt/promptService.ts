@@ -2422,7 +2422,7 @@ export class AgentPromptService implements IAgentPromptService {
 
   replace(promptId: string, content: readonly ContentPart[], replaceAttachments = false): PromptHandle {
     const item = this.pending.find((candidate) => candidate.id === promptId);
-    if (item === undefined || this.steeringPromptIds.has(promptId)) {
+    if (item === undefined || item.alreadyMaterialized || this.steeringPromptIds.has(promptId)) {
       throw new Error2(ErrorCodes.PROMPT_NOT_FOUND, `prompt ${promptId} is not replaceable`);
     }
     const nextContent = this.repairKnownTruncatedImages(
