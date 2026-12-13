@@ -64,7 +64,6 @@ import { RPCError, type SessionViewFacade, type SessionViewSignal, type SessionV
 import {
   MAIN_AGENT_ID,
   applyTranscriptShell,
-  appendLocalUserMessage,
   createViewState,
   classifyTranscriptText,
   markApprovalResolved,
@@ -88,15 +87,19 @@ import {
 import { adoptSessionShell, createSessionShell, withSessionShell, type SessionShell } from './sessionShell';
 import { collectTranscriptContentRefs, patchAgentTranscriptContent, replaceAgentContentEntity, snapshotContentEntity, transcriptContentEntity } from './transcript/content';
 import { adoptContentPreviewField, applyContentSegment, carryContentHydration, contentPathValue, mergeContentPreview, restoreContentPreview, sameContentRef, transcriptValueEquals, type ContentRef, type ContentSegment, type ContentSource, type ContentWindow } from '@kiki/transcript';
-import { isModelSwitchQueueId } from './modelSwitchQueue';
+import { AgentPromptQueue } from './agentPromptQueue';
 import { questionAnswerTexts } from './transcript/questionAnswers';
 import { completeTranscriptTurnStructure, interactionToBlock } from './transcript/project';
 import { readMarkWins, refreshTurn, resolveItemCopies, resolveTurnCopies, turnGapOf, windowItemKey, type ReadMark } from './transcript/window';
 import { isSteerDeliveredBeforeCutTail, isSteerSettled, newSteerPromptId, withPendingSteers, type PendingSteer } from './transcript/steer';
-import type { DurableIngressItem, QueuedPromptMeta } from './transcript/types';
+import type { DurableIngressItem } from './transcript/types';
 import type { AgentForest, AgentTreeNode } from './agentTree';
 import { messageContentSchema } from '@kiki/protocol';
 import { captureSubmissionKey, forgetUnconfirmedSubmission, preserveSubmission } from '../composer/submissionRecovery';
+
+function branchTarget(agentId: string): [] | [string] {
+  return agentId === MAIN_AGENT_ID ? [] : [agentId];
+}
 
 function stampIngressAgent(item: DurableIngressItem, agentId: string): DurableIngressItem {
   if (item.agent_id !== undefined || agentId === MAIN_AGENT_ID) return item;
@@ -327,6 +330,7 @@ interface AgentTimeline {
   listeners: Set<Listener>;
   /** "Send now" echoes between the keypress and their delivered frame, laid over each publication (transcript/steer.ts). */
   steers: readonly PendingSteer[];
+  readonly queue: AgentPromptQueue;
 }
 
 type StoredTimeline = AgentTimeline & { store: AgentTranscript };
@@ -594,6 +598,8 @@ export class SessionController {
   private resyncTimer: ReturnType<typeof setTimeout> | null = null;
   private retryResyncRewrite = false;
   private rewriteHold: RewriteHold | undefined;
+  private readonly rewriteTargets = new Set<string>();
+  private lastRewriteSignal?: Extract<SessionViewSignal, { type: 'historyRewritten' }>;
   private rewriteHoldToken = 0;
   private closed = false;
   private abortActiveInFlight: Promise<void> | undefined;
@@ -620,8 +626,6 @@ export class SessionController {
     if (current.loadingOlder) this.publishView(agentId, setLoadingOlder(current, false));
   });
   private readonly emptyAgentState: SessionViewState;
-  private readonly unprojectedQueueReceipts = new Map<string, PromptSubmitResult>();
-  private readonly acceptedSteerContents = new Map<string, readonly MessageContent[]>();
   private publishedForest: AgentForest | undefined;
   private readonly forestQuery = new SessionAgentForestQuery();
   private transcriptGrades: TranscriptGradeSpec = DEFAULT_TRANSCRIPT_GRADES;
@@ -644,8 +648,6 @@ export class SessionController {
    * whole window to learn its size.
    */
   private readonly measuredBytes = new WeakMap<object, number>();
-  private queuedTimingWriteSequence = 0;
-  private readonly queuedTimingWrites = new Map<string, number>();
   private readonly contentControllers = new Map<string, AbortController>();
   private readonly contentReaders = new Map<string, { agentId: string; source: ContentSource; sourceKey: string; roots: readonly string[]; paths?: readonly (readonly (string | number)[])[]; includeOlder: boolean; readers: number; blocked: boolean; retryVersion: number; retryAttempt?: number; retryTimer?: ReturnType<typeof setTimeout>; ref?: ContentRef; controller?: AbortController }>();
   private readonly contentReaderSourceCounts = new Map<string, number>();
@@ -669,7 +671,7 @@ export class SessionController {
   private latestSnapshot: SessionSnapshotResponse | undefined;
   private durableIngressReadInFlight: Promise<void> | undefined;
   private readonly durableSteerReads = new Map<string, { agentId: string; promptId: string }>();
-  private readonly durablePromptReads = new Map<string, string>();
+  private readonly durablePromptReads = new Map<string, { text: string; appendTiming?: DeferredAppendTiming }>();
   private durableSteerReadTimer: ReturnType<typeof setTimeout> | undefined;
   private durableSteerReadInFlight = false;
   private durableSteerReadGeneration = 0;
@@ -789,7 +791,7 @@ export class SessionController {
         cursor: undefined, publishedCursor: undefined, olderCursor: undefined, olderTurn: undefined,
         appliedGrade: undefined, baselineSerial: undefined, generation: 0, historyRead: undefined,
         todoRead: undefined, globalCoverage: undefined,
-        view: undefined, published: undefined, listeners: new Set(), steers: [],
+        view: undefined, published: undefined, listeners: new Set(), steers: [], queue: new AgentPromptQueue(),
       };
       this.timelines.set(agentId, timeline);
     }
@@ -1175,7 +1177,7 @@ export class SessionController {
     opening?.resolve();
   }
 
-  private attachView(sessionCursor: SessionCursor, bootstrap = false): void {
+  private attachView(sessionCursor: SessionCursor, bootstrap = false, reseed?: ReadonlySet<string>): void {
     const attachment = ++this.viewAttachment;
     this.droppedLiveAgents.clear();
     const previous = this.viewHandle;
@@ -1183,7 +1185,7 @@ export class SessionController {
     this.viewAttachPending = false;
     previous?.close();
     const qualifiedCursors = [...this.timelines.values()].flatMap(({ agentId, cursor }) =>
-      cursor !== undefined && this.hasTranscriptBaseline(agentId) ? [[agentId, cursor] as const] : []);
+      cursor !== undefined && !reseed?.has(agentId) && this.hasTranscriptBaseline(agentId) ? [[agentId, cursor] as const] : []);
     this.lowerBaselinesTo(this.transcriptGrades);
     const input = {
       sessionCursor,
@@ -1426,7 +1428,6 @@ export class SessionController {
     this.pauseDurableSteerReads();
     this.durableSteerReads.clear();
     this.durablePromptReads.clear();
-    this.acceptedSteerContents.clear();
     this.cancelAllFirstScreenSeeds();
     this.resolveResyncIdleWaiters();
     for (const controller of this.snapshotControllers) controller.abort();
@@ -1447,6 +1448,7 @@ export class SessionController {
     for (const timeline of this.timelines.values()) {
       timeline.generation = 0;
       timeline.viewLeases.clear();
+      timeline.queue.clear();
       timeline.refreshing = false;
     }
     this.contentReaders.clear();
@@ -1456,7 +1458,6 @@ export class SessionController {
     this.clearToolDetails();
     this.contentRanges.clear(); this.contentRangeBytes = 0;
     this.olderLoads.cancelAll();
-    this.queuedTimingWrites.clear();
     const main = this.viewOf(MAIN_AGENT_ID);
     if (main.loadingOlder || main.olderError !== undefined) {
       this.main.view = { ...main, loadingOlder: false, olderError: undefined };
@@ -1980,7 +1981,8 @@ export class SessionController {
         return;
       case 'historyRewritten':
         this.advanceSessionCursor(signal.cursor);
-        if (this.shell.resyncError?.retryable !== false) void this.resync({ rewrite: true });
+        this.lastRewriteSignal = signal;
+        if (this.shell.resyncError?.retryable !== false) this.refreshRewrittenAgent(signal.agentId ?? MAIN_AGENT_ID);
         return;
       case 'transcript':
         this.handleTranscript(signal.event, signal.generation);
@@ -2017,6 +2019,11 @@ export class SessionController {
       }
       case 'resyncRequired':
         if (this.shell.resyncError?.retryable === false) return;
+        // KAP pairs the scoped notice with an unscoped recovery barrier at
+        // the same durable watermark. The notice already started reattachment.
+        if (signal.reason === 'history_rewritten' && this.lastRewriteSignal?.generation === signal.generation &&
+            this.lastRewriteSignal.cursor.seq === signal.currentSessionCursor.seq &&
+            this.lastRewriteSignal.cursor.epoch === signal.currentSessionCursor.epoch) return;
         if (this.rewriteHold !== undefined) this.handleSubscribeRejected(signal.generation);
         else void this.resync({ rewrite: signal.reason === 'history_rewritten' });
         return;
@@ -2461,14 +2468,32 @@ export class SessionController {
     });
   }
 
+  private refreshRewrittenAgent(agentId: string): void {
+    const timeline = this.timeline(agentId);
+    timeline.queue.clear();
+    timeline.steers = [];
+    for (const [key, target] of this.durableSteerReads) {
+      if (target.agentId !== agentId) continue;
+      this.durableSteerReads.delete(key);
+      this.durablePromptReads.delete(key);
+    }
+    this.publishProjectedAgent(agentId, this.ensureAgentTranscript(agentId), { retainPendingPrompts: false });
+    this.rewriteTargets.add(agentId);
+    if (this.isSuspended) this.resyncDeferredBySuspend = { rewrite: true };
+    else void this.resync({ rewrite: true });
+  }
+
   /** Refresh the session shell and subscription. Transcript baselines received
    * during the read retain their readiness, grade and resume cursor together;
-   * a rewrite retains only baselines from a new transcript epoch. */
+   * scoped rewrites reseed only the named timelines. */
   async resync(options: { rewrite?: boolean; prefetchedSnapshot?: SessionSnapshotResponse } = {}): Promise<void> {
     if (this.closed || this.isSuspended) return;
     this.finishBootstrapOpening();
     const rewrite = options.rewrite === true;
-    if (rewrite) this.beginRewriteHold();
+    // A targeted reset normally precedes its notice. Never wait for a
+    // second epoch change or discard another agent's independent checkpoint.
+    const scoped = rewrite && this.rewriteTargets.size > 0;
+    if (rewrite && !scoped) this.beginRewriteHold();
     const rewriteHoldToken = rewrite ? this.rewriteHold?.token : undefined;
     if (this.resyncInFlight) {
       if (rewrite) this.rewriteResyncQueued = true;
@@ -2479,7 +2504,8 @@ export class SessionController {
     this.resyncGeneration += 1;
     this.abortAutomaticRosterRead();
     this.pendingRosterPublish = false;
-    for (const { agentId } of this.storeTimelines) this.bumpHistoryGeneration(agentId);
+    const affected = (agentId: string) => !scoped || this.rewriteTargets.has(agentId);
+    for (const { agentId } of this.storeTimelines) if (affected(agentId)) this.bumpHistoryGeneration(agentId);
     if (rewrite) this.rewriteResyncQueued = false;
     this.clearResyncTimer();
     this.setShell(setResyncing(this.shell, true));
@@ -2488,21 +2514,27 @@ export class SessionController {
     const cursorsAtStart = rewrite ? new Map([...this.timelines.values()].map(({ agentId, cursor }) => [agentId, cursor])) : undefined;
     try {
       const snapshot = options.prefetchedSnapshot ?? await this.readSnapshot();
-      if (this.closed || attachment !== this.viewAttachment) return;
-      for (const { agentId } of this.storeTimelines) this.bumpHistoryGeneration(agentId);
-      this.catchupReplay.clear();
+      if (this.closed || attachment !== this.viewAttachment || (scoped && this.rewriteResyncQueued)) return;
+      for (const { agentId } of this.storeTimelines) {
+        if (!affected(agentId)) continue;
+        this.bumpHistoryGeneration(agentId);
+        this.catchupReplay.delete(agentId);
+      }
       const retainedReady = new Set([...this.storeTimelines].map(({ agentId }) => agentId).filter((agentId) => {
+        if (!affected(agentId)) return true;
         const epoch = this.timelines.get(agentId)?.cursor?.epoch;
+        if (scoped && epoch !== undefined && this.hasTranscriptBaseline(agentId)) return true;
         return this.timelines.get(agentId)?.baselineSerial !== baselineAtStart.get(agentId) && this.hasTranscriptBaseline(agentId) &&
           (!rewrite || epoch !== undefined && epoch !== cursorsAtStart?.get(agentId)?.epoch);
       }));
-      for (const agentId of this.pendingTranscriptBatches.keys()) if (!retainedReady.has(agentId)) this.pendingTranscriptBatches.delete(agentId);
-      for (const agentId of this.pendingTranscriptAgents) if (!retainedReady.has(agentId)) this.pendingTranscriptAgents.delete(agentId);
+      for (const agentId of this.pendingTranscriptBatches.keys()) if (affected(agentId) && !retainedReady.has(agentId)) this.pendingTranscriptBatches.delete(agentId);
+      for (const agentId of this.pendingTranscriptAgents) if (affected(agentId) && !retainedReady.has(agentId)) this.pendingTranscriptAgents.delete(agentId);
       // Other agents' readiness is published as one batch after main's, which
       // goes out with the shell below. Each agent's older-history load state
       // is cleared as main's is: the resync cancelled those reads.
       for (const timeline of this.timelines.values()) {
         const { agentId, view } = timeline;
+        if (!affected(agentId)) continue;
         timeline.refreshing = false;
         if (agentId === MAIN_AGENT_ID || view === undefined) continue;
         const transcriptReady = retainedReady.has(agentId);
@@ -2510,9 +2542,9 @@ export class SessionController {
         timeline.view = { ...view, version: view.version + 1, transcriptReady, refreshing: false, loadingOlder: false, olderError: undefined };
         this.dirtyAgents.add(agentId);
       }
-      const transcriptReady = retainedReady.has(MAIN_AGENT_ID);
+      const mainAffected = affected(MAIN_AGENT_ID);
       for (const timeline of this.timelines.values()) {
-        if (retainedReady.has(timeline.agentId)) continue;
+        if (!affected(timeline.agentId) || retainedReady.has(timeline.agentId)) continue;
         timeline.cursor = undefined;
         timeline.appliedGrade = undefined;
       }
@@ -2520,16 +2552,14 @@ export class SessionController {
         setResyncing(
           {
             ...this.applyTranscriptShellSnapshot(snapshot),
-            transcriptReady,
-            refreshing: false,
-            loadingOlder: false,
-            olderError: undefined,
+            ...(mainAffected ? { transcriptReady: retainedReady.has(MAIN_AGENT_ID), refreshing: false, loadingOlder: false, olderError: undefined } : {}),
           },
           false,
         ),
       );
       this.publishDirtyAgents();
-      this.attachView({ seq: snapshot.as_of_seq, epoch: snapshot.epoch });
+      this.attachView(this.shell.cursor, false, scoped ? this.rewriteTargets : undefined);
+      if (scoped && !this.rewriteResyncQueued) this.rewriteTargets.clear();
       if (rewriteHoldToken !== undefined) this.armRewriteSubscription(rewriteHoldToken);
     } catch (error) {
       if (rewriteHoldToken !== undefined) this.clearRewriteHold(rewriteHoldToken);
@@ -2741,13 +2771,13 @@ export class SessionController {
     const first = this.durableSteerReads.entries().next().value;
     if (first === undefined || this.closed || this.isSuspended) return;
     const [key, target] = first;
-    const promptFallbackText = this.durablePromptReads.get(key);
-    const promptOwned = promptFallbackText !== undefined && (
+    const fallback = this.durablePromptReads.get(key);
+    const promptOwned = fallback !== undefined && (
       this.timelines.get(target.agentId)?.store?.getPrompt(target.promptId) !== undefined ||
       this.viewOf(target.agentId).blocks.some((block) => block.kind === 'user' && block.promptId === target.promptId)
     );
     if (promptOwned) this.durablePromptReads.delete(key);
-    if (this.findPendingSteer(target.agentId, target.promptId) === undefined && (promptFallbackText === undefined || promptOwned)) {
+    if (this.findPendingSteer(target.agentId, target.promptId) === undefined && (fallback === undefined || promptOwned)) {
       this.durableSteerReads.delete(key);
       this.scheduleDurableSteerRead();
       return;
@@ -2757,7 +2787,7 @@ export class SessionController {
     let locked = false;
     try {
       const result = await this.client.getDurableIngress!(this.sessionId, target.promptId, target.agentId);
-      if (this.closed || this.isSuspended || generation !== this.durableSteerReadGeneration) return;
+      if (this.closed || this.isSuspended || generation !== this.durableSteerReadGeneration || this.durableSteerReads.get(key) !== target) return;
       const stamped = stampIngressAgent(result, target.agentId);
       this.setDurableIngress([
         ...this.getDurableIngress().filter((item) => item.prompt_id !== stamped.prompt_id || (item.agent_id ?? MAIN_AGENT_ID) !== target.agentId),
@@ -2767,28 +2797,7 @@ export class SessionController {
         this.durableSteerReads.delete(key);
         this.durablePromptReads.delete(key);
         if (result.admission === 'admitted') {
-          if (promptFallbackText !== undefined) {
-            if (target.agentId === MAIN_AGENT_ID) {
-              this.adoptAdmittedMainPrompt(result, promptFallbackText);
-            } else {
-              const targetView = this.viewOf(target.agentId);
-              if (this.timelines.get(target.agentId)?.store?.getPrompt(result.prompt_id) === undefined &&
-                  !targetView.blocks.some((block) => block.kind === 'user' && block.promptId === result.prompt_id)) {
-                const projection = projectMessageContent(result.content);
-                this.publishView(target.agentId, appendLocalUserMessage(targetView, {
-                  userMessageId: result.user_message_id,
-                  promptId: result.prompt_id,
-                  text: projection.text === '' ? promptFallbackText : projection.text,
-                  createdAt: result.created_at,
-                  status: result.status,
-                  origin: result.origin,
-                  media: projection.media,
-                  content: result.content,
-                  appendTiming: result.append_timing,
-                }));
-              }
-            }
-          }
+          if (fallback !== undefined) this.adoptAdmittedPrompt(target.agentId, stamped, fallback.text, fallback.appendTiming);
           if (this.shell.cursor.epoch?.startsWith('cold:') === true) void this.resync();
         }
       }
@@ -2799,7 +2808,10 @@ export class SessionController {
       }
     } finally {
       this.durableSteerReadInFlight = false;
-      if (!locked && this.durableSteerReads.delete(key) && !this.closed) this.durableSteerReads.set(key, target);
+      if (!locked && this.durableSteerReads.get(key) === target && !this.closed) {
+        this.durableSteerReads.delete(key);
+        this.durableSteerReads.set(key, target);
+      }
       if (!locked) this.scheduleDurableSteerRead();
     }
   }
@@ -2865,9 +2877,10 @@ export class SessionController {
     return this.shell.durableIngress ?? [];
   }
 
-  async resumeDurableIngress(promptId: string, body: PromptSubmission, agentId = MAIN_AGENT_ID): Promise<PromptItem> {
+  async resumeDurableIngress(promptId: string, body: PromptSubmission, agentId = body.agent_id ?? MAIN_AGENT_ID): Promise<PromptItem> {
     const resume = this.client.resumeDurableIngress?.bind(this.client);
     if (resume === undefined) throw new Error('Durable prompt recovery is unavailable on this transport');
+    if (body.agent_id !== undefined && body.agent_id !== agentId) throw new Error('Durable prompt target mismatch');
     const result = await resume(this.sessionId, promptId, {
       ...body,
       admission: 'durable',
@@ -2875,7 +2888,7 @@ export class SessionController {
       agent_id: body.agent_id ?? (agentId === MAIN_AGENT_ID ? undefined : agentId),
     }, agentId);
     const admissionRejected = result.admission === 'failed' || result.admission === 'cancelled';
-    const targetAgent = (result as DurableIngressItem).agent_id ?? body.agent_id ?? agentId;
+    const targetAgent = agentId;
     forgetUnconfirmedSubmission(this.submissionKey, promptId, targetAgent);
     const stamped = stampIngressAgent(result, targetAgent);
     if (result.admission !== undefined) {
@@ -2889,28 +2902,12 @@ export class SessionController {
       void this.resync();
     }
     if (result.admission === 'restoring' || result.admission === 'waiting_switch') {
-      this.durablePromptReads.set(JSON.stringify([targetAgent, result.prompt_id]), projectMessageContent(result.content).text);
+      this.durablePromptReads.set(JSON.stringify([targetAgent, result.prompt_id]), { text: projectMessageContent(result.content).text, appendTiming: body.append_timing });
       this.observeDurableSteer(targetAgent, result.prompt_id);
     }
     if (admissionRejected || result.admission === 'restoring' || result.admission === 'waiting_switch' || result.admission === 'held') return stamped;
-    const targetView = this.viewOf(targetAgent);
-    if (!targetView.blocks.some((block) =>
-      block.kind === 'user' && (block.promptId === result.prompt_id || (result.user_message_id !== undefined && block.userMessageId === result.user_message_id))
-    )) {
-      const projection = projectMessageContent(result.content);
-      this.publishView(targetAgent, appendLocalUserMessage(targetView, {
-        userMessageId: result.user_message_id,
-        promptId: result.prompt_id,
-        text: projection.text,
-        createdAt: result.created_at,
-        status: result.status,
-        origin: result.origin,
-        media: projection.media,
-        content: result.content,
-        appendTiming: result.append_timing,
-      }));
-    }
-    return result;
+    this.adoptAdmittedPrompt(targetAgent, stamped, '', body.append_timing);
+    return stamped;
   }
 
   async refreshPrompts(): Promise<void> {
@@ -3348,6 +3345,7 @@ export class SessionController {
       this.setDetailLoad(agentId, key, undefined);
     }
     const timeline = this.timeline(agentId);
+    timeline.queue.invalidateMove();
     const previousKind = this.viewOf(agentId).historyCoverageKind;
     const window = this.resetWindow(timeline, store, snapshot, coverage, cursor, grade);
     store.apply([{ op: 'reset', agentId, snapshot: { ...snapshot, items: window.incoming }, coverage, grade: grade === 'off' ? undefined : grade, read }]);
@@ -4722,7 +4720,12 @@ export class SessionController {
     const pending = this.pendingTranscriptBatches.get(agentId);
     const last = pending?.cursor ?? this.timelines.get(agentId)?.cursor;
     if (last?.epoch !== undefined && cursor.epoch !== undefined && cursor.epoch !== last.epoch) {
-      if (this.shell.resyncError?.retryable !== false) void this.resync();
+      // The first op from a rewritten journal can precede its reset and notice.
+      if (this.shell.resyncError?.retryable !== false && !this.rewriteTargets.has(agentId)) {
+        this.timeline(agentId).queue.invalidateMove();
+        this.rewriteTargets.add(agentId);
+        void this.resync({ rewrite: true });
+      }
       return;
     }
     const seenThrough = pending === undefined ? last?.seq : Math.max(pending.cursor.seq, pending.throughSeq);
@@ -4966,6 +4969,7 @@ export class SessionController {
   }
 
   private applyAgentTranscriptOps(agentId: string, store: AgentTranscript, ops: readonly TranscriptOperation[]) {
+    this.timeline(agentId).queue.invalidateMove(ops);
     const removed = new Set<string>();
     for (const op of ops) if (op.op === 'items.remove') for (const id of op.ids) removed.add(id);
     const planned: { key: string; turnId: string }[] = [];
@@ -5035,7 +5039,11 @@ export class SessionController {
     for (const [key, flight] of this.toolDetailReads) if (key.startsWith(`${agentId}/`)) { this.toolDetailReads.delete(key); flight.controller.abort(); }
     for (const key of Array.from(this.toolDetails.keys())) if (key.startsWith(`${agentId}/`)) this.deleteToolDetail(key);
     for (const [controller, owner] of this.rangeControllers) if (owner === agentId) controller.abort();
-    this.contentRanges.clear(); this.contentRangeBytes = 0;
+    const prefix = `[${JSON.stringify(agentId)},`;
+    for (const [key, text] of this.contentRanges) if (key.startsWith(prefix)) {
+      this.contentRanges.delete(key);
+      this.contentRangeBytes -= text.length * 2;
+    }
     this.cancelHistoryRead(agentId);
     this.catchupControllers.get(agentId)?.abort();
     this.catchupControllers.delete(agentId);
@@ -5392,26 +5400,7 @@ export class SessionController {
     });
     // A trim makes history older than the window not loaded again.
     if (trimmed && next.historyCoverageKind === 'full') next = { ...next, historyCoverageKind: 'tail' };
-    if (agentId === MAIN_AGENT_ID) {
-      for (const prompt of snapshot.prompts) this.unprojectedQueueReceipts.delete(prompt.promptId);
-      for (const block of next.blocks) {
-        if (block.kind !== 'user' || block.turnId === undefined) continue;
-        if (block.promptId !== undefined) this.unprojectedQueueReceipts.delete(block.promptId);
-        if (block.userMessageId !== undefined) {
-          for (const [receiptId, receipt] of this.unprojectedQueueReceipts) {
-            if (receipt.user_message_id === block.userMessageId) this.unprojectedQueueReceipts.delete(receiptId);
-          }
-        }
-      }
-      for (const receipt of this.unprojectedQueueReceipts.values()) {
-        const projection = projectMessageContent(receipt.content);
-        next = appendLocalUserMessage(next, { userMessageId: receipt.user_message_id, promptId: receipt.prompt_id,
-          text: projection.text, media: projection.media, content: receipt.content, createdAt: receipt.created_at,
-          status: receipt.status, origin: receipt.origin, appendTiming: receipt.append_timing });
-        next = { ...next, queuedPromptMeta: { ...next.queuedPromptMeta,
-          [receipt.prompt_id]: { appendTiming: receipt.append_timing ?? 'agent_idle', revision: receipt.revision, queuePosition: previous.queuedPromptMeta[receipt.prompt_id]?.queuePosition } } };
-      }
-    }
+    next = timeline.queue.reconcile(next, snapshot);
     for (const block of next.blocks) {
       if (block.kind !== 'question' || block.outcome !== undefined) continue;
       const outcome = this.questionOutcomes.get(block.request.question_id);
@@ -5519,6 +5508,8 @@ export class SessionController {
   }
 
   async sendPrompt(input: {
+    /** Ordinary branch submissions queue explicitly. For worker steering use sendPromptNow. */
+    agentId?: string;
     text: string;
     /**
      * Full wire content override (mentions folded into the text part, images
@@ -5562,18 +5553,24 @@ export class SessionController {
     onPreservation?: (persisted: boolean) => void;
     onAcknowledged?: () => void;
   }): Promise<PromptSubmitResult> {
+    const agentId = input.agentId ?? MAIN_AGENT_ID;
+    if (agentId !== MAIN_AGENT_ID && (input.profile !== undefined || input.execution !== undefined ||
+        input.goalControl !== undefined || input.goalObjective !== undefined || input.personaGreetingReply !== undefined)) {
+      throw new Error('Branch prompts cannot change session profile, executor, goal or persona.');
+    }
     // Prompt submission is the durable enqueue boundary. History resync and
     // ordered-view readiness must not block a user message from reaching the
     // server; rewrite/edit/steer operations keep their stricter cursor gate.
     const content = input.content ?? [{ type: 'text' as const, text: input.text }];
     const promptId = input.promptId ?? newSteerPromptId();
     const durable = this.usesDurableSubmission();
-    const preservation = preserveSubmission({ sessionId: this.submissionKey, agentId: MAIN_AGENT_ID, promptId, content, createdAt: new Date().toISOString() }, { persist: durable, inFlight: true });
+    const preservation = preserveSubmission({ sessionId: this.submissionKey, agentId, promptId, content, createdAt: new Date().toISOString() }, { persist: durable, inFlight: true });
     input.onPreservation?.(preservation.persisted);
     let result: PromptSubmitResult;
     try {
       result = await this.client.submitPrompt(this.sessionId, {
         admission: durable ? 'durable' : undefined,
+        ...(agentId === MAIN_AGENT_ID ? {} : { agent_id: agentId, delivery_mode: 'queue' as const }),
         content,
         profile: input.profile,
         execution: input.execution,
@@ -5602,6 +5599,7 @@ export class SessionController {
       }
       throw error;
     }
+    result = stampIngressAgent(result, agentId);
     const admissionRejected = result.admission === 'failed' || result.admission === 'cancelled';
     preservation.acknowledge();
     if (!admissionRejected) {
@@ -5609,7 +5607,7 @@ export class SessionController {
     }
     if (result.admission !== undefined) {
       this.setDurableIngress([
-        ...(this.shell.durableIngress ?? []).filter((item) => item.prompt_id !== result.prompt_id || (item.agent_id ?? MAIN_AGENT_ID) !== MAIN_AGENT_ID),
+        ...(this.shell.durableIngress ?? []).filter((item) => item.prompt_id !== result.prompt_id || (item.agent_id ?? MAIN_AGENT_ID) !== agentId),
         result,
       ]);
     }
@@ -5618,42 +5616,21 @@ export class SessionController {
       void this.resync();
     }
     if (result.admission === 'restoring' || result.admission === 'waiting_switch') {
-      this.durablePromptReads.set(JSON.stringify([MAIN_AGENT_ID, result.prompt_id]), input.text);
-      this.observeDurableSteer(MAIN_AGENT_ID, result.prompt_id);
+      this.durablePromptReads.set(JSON.stringify([agentId, result.prompt_id]), { text: input.text, appendTiming: input.appendTiming });
+      this.observeDurableSteer(agentId, result.prompt_id);
     }
-    const canonical = this.timelines.get(MAIN_AGENT_ID)?.store?.getPrompt(result.prompt_id);
-    if (coreAdmitted && result.status === 'queued' && canonical === undefined) {
-      this.unprojectedQueueReceipts.set(result.prompt_id, result);
-    }
-    if (!coreAdmitted || admissionRejected || canonical !== undefined) return result;
-    this.adoptAdmittedMainPrompt(result, input.text, input.appendTiming);
+    if (coreAdmitted) this.adoptAdmittedPrompt(agentId, result, input.text, input.appendTiming);
     return result;
   }
 
-  private adoptAdmittedMainPrompt(
-    result: PromptItem,
-    fallbackText: string,
-    fallbackAppendTiming?: DeferredAppendTiming,
-  ): void {
-    const canonical = this.timelines.get(MAIN_AGENT_ID)?.store?.getPrompt(result.prompt_id);
-    if (result.status === 'queued' && canonical === undefined) {
-      this.unprojectedQueueReceipts.set(result.prompt_id, result);
-    }
-    if (canonical !== undefined) return;
-    const projection = projectMessageContent(result.content);
-    this.publishView(MAIN_AGENT_ID,
-      appendLocalUserMessage(this.viewOf(MAIN_AGENT_ID), {
-        userMessageId: result.user_message_id,
-        promptId: result.prompt_id,
-        text: projection.text === '' ? fallbackText : projection.text,
-        createdAt: result.created_at,
-        status: result.status,
-        origin: result.origin,
-        media: projection.media,
-        content: result.content,
-        appendTiming: result.append_timing ?? fallbackAppendTiming,
-      }),
-    );
+  private adoptAdmittedPrompt(agentId: string, result: PromptItem, text: string, appendTiming?: DeferredAppendTiming): void {
+    const { store, queue } = this.timeline(agentId);
+    if (store?.getPrompt(result.prompt_id) !== undefined) return;
+    const view = this.viewOf(agentId);
+    const receipt = result.append_timing === undefined && appendTiming !== undefined ? { ...result, append_timing: appendTiming } : result;
+    const next = queue.adopt(view, receipt, text);
+    if (next !== view && receipt.status === 'queued') queue.receipts.set(receipt.prompt_id, receipt);
+    this.publishView(agentId, next);
   }
 
   /**
@@ -5675,6 +5652,7 @@ export class SessionController {
   async editMessage(
     messageId: string,
     input: {
+      agentId?: string;
       text: string;
       content?: MessageContent[];
       model?: string;
@@ -5684,7 +5662,7 @@ export class SessionController {
       planGate?: PromptPlanGate;
     },
   ): Promise<void> {
-    await this.runMessageRewrite('edit', messageId, {
+    await this.runMessageRewrite('edit', input.agentId ?? MAIN_AGENT_ID, messageId, {
       content: input.content ?? [{ type: 'text', text: input.text }],
       model: input.model,
       thinking: input.thinking,
@@ -5692,9 +5670,6 @@ export class SessionController {
       plan_gate: input.planGate,
       plan_mode: input.planMode === true ? true : undefined,
     });
-    // The server also emits event.session.history_rewritten; resyncing here
-    // makes the local repaint independent of WS delivery.
-    void this.resync({ rewrite: true });
   }
 
   /**
@@ -5705,6 +5680,7 @@ export class SessionController {
   async regenerateMessage(
     messageId: string,
     input: {
+      agentId?: string;
       model?: string;
       thinking?: string | null;
       permissionMode?: PermissionMode;
@@ -5712,14 +5688,13 @@ export class SessionController {
       planGate?: PromptPlanGate;
     } = {},
   ): Promise<void> {
-    await this.runMessageRewrite('regenerate', messageId, {
+    await this.runMessageRewrite('regenerate', input.agentId ?? MAIN_AGENT_ID, messageId, {
       model: input.model,
       thinking: input.thinking,
       permission_mode: input.permissionMode,
       plan_gate: input.planGate,
       plan_mode: input.planMode === true ? true : undefined,
     });
-    void this.resync({ rewrite: true });
   }
 
   private readonly messageRewrites = new Map<string, {
@@ -5731,10 +5706,11 @@ export class SessionController {
 
   private async runMessageRewrite(
     action: 'edit' | 'regenerate',
+    agentId: string,
     messageId: string,
     input: Omit<import('../transport').EditMessageRequest, 'expected_cursor'> | Omit<import('../transport').RegenerateMessageRequest, 'expected_cursor'>,
   ): Promise<PromptSubmitResult> {
-    const key = `${action}:${messageId}`;
+    const key = JSON.stringify([agentId, action, messageId]);
     const fingerprint = JSON.stringify(input);
     let operation = this.messageRewrites.get(key);
     if (operation?.fingerprint !== fingerprint) operation = undefined;
@@ -5749,12 +5725,17 @@ export class SessionController {
       this.messageRewrites.set(key, operation);
     }
     const retained = operation;
+    const before = this.lastRewriteSignal;
     const request = action === 'edit'
-      ? this.client.editMessage(this.sessionId, messageId, retained.body as import('../transport').EditMessageRequest)
-      : this.client.regenerateMessage(this.sessionId, messageId, retained.body);
+      ? this.client.editMessage(this.sessionId, messageId, retained.body as import('../transport').EditMessageRequest, ...branchTarget(agentId))
+      : this.client.regenerateMessage(this.sessionId, messageId, retained.body, ...branchTarget(agentId));
     retained.flight = request;
     try {
       retained.result = await request;
+      const notice = this.lastRewriteSignal;
+      if (!this.closed && (notice === before || notice?.agentId !== agentId || notice.targetMessageId !== messageId)) {
+        this.refreshRewrittenAgent(agentId);
+      }
       return retained.result;
     } catch (error) {
       const code = error instanceof ApiError || error instanceof RPCError ? error.code : undefined;
@@ -5883,51 +5864,43 @@ export class SessionController {
       if (error instanceof ApiError && error.code === API_CODES.PROMPT_NOT_FOUND) return { aborted: false };
       throw error;
     });
+    if (this.pendingTranscriptBatches.has(agentId) || this.pendingTranscriptAgents.has(agentId)) this.flushFrames();
     this.clearPendingSteer(agentId, promptId);
     forgetUnconfirmedSubmission(this.submissionKey, promptId, agentId);
-    if (agentId === MAIN_AGENT_ID) {
-      this.unprojectedQueueReceipts.delete(promptId);
-      this.acceptedSteerContents.delete(promptId);
-    }
+    const { queue, store } = this.timeline(agentId);
+    queue.receipts.delete(promptId);
+    queue.timingWrites.delete(promptId);
+    const key = JSON.stringify([agentId, promptId]);
+    this.durablePromptReads.delete(key);
+    this.durableSteerReads.delete(key);
     if (!result.aborted) {
       await this.resync();
       return false;
     }
-    if (agentId !== MAIN_AGENT_ID) return true;
-    const main = this.viewOf(MAIN_AGENT_ID);
-    const removedPosition = main.queuedPromptMeta[promptId]?.queuePosition;
-    const queuedPromptMeta: Record<string, QueuedPromptMeta> = {};
-    for (const [id, meta] of Object.entries(main.queuedPromptMeta)) {
-      if (id === promptId) continue;
-      queuedPromptMeta[id] =
-        removedPosition !== undefined && meta.queuePosition !== undefined && meta.queuePosition > removedPosition
-          ? { ...meta, queuePosition: meta.queuePosition - 1 }
-          : meta;
+    const view = this.viewOf(agentId);
+    if (view.queuedPromptIds.includes(promptId) || store?.getPrompt(promptId)?.status === 'queued') {
+      this.publishView(agentId, queue.remove(view, this.ensureAgentTranscript(agentId), promptId));
     }
-    this.publishView(MAIN_AGENT_ID, { ...main, version: main.version + 1,
-      queuedPromptIds: main.queuedPromptIds.filter((id) => id !== promptId), queuedPromptMeta,
-      blocks: main.blocks.filter((block) => !(block.kind === 'user' && block.promptId === promptId && block.promptStatus === 'queued' && block.turnId === undefined)),
-    });
     await this.refreshPrompts();
     return true;
   }
 
-  async readQueuedPromptContent(promptId: string, signal?: AbortSignal): Promise<readonly MessageContent[] | undefined> {
+  async readQueuedPromptContent(promptId: string, signal?: AbortSignal, agentId = MAIN_AGENT_ID): Promise<readonly MessageContent[] | undefined> {
     const source = { kind: 'prompt' as const, id: promptId };
-    const lease = this.beginContentRead(MAIN_AGENT_ID, source, ['content']);
+    const lease = this.beginContentRead(agentId, source, ['content']);
     try {
       for (;;) {
         signal?.throwIfAborted();
-        const ref = this.contentRefsFor(MAIN_AGENT_ID, source).find((candidate) => candidate.path[0] === 'content');
+        const ref = this.contentRefsFor(agentId, source).find((candidate) => candidate.path[0] === 'content');
         if (ref === undefined) break;
-        if (!await this.loadContentSegment(MAIN_AGENT_ID, ref)) throw new Error('Could not read the complete queued prompt');
+        if (!await this.loadContentSegment(agentId, ref)) throw new Error('Could not read the complete queued prompt');
       }
-      const prompt = this.timelines.get(MAIN_AGENT_ID)?.store?.getPrompt(promptId);
+      const prompt = this.timelines.get(agentId)?.store?.getPrompt(promptId);
       if (prompt === undefined) {
-        const unprojected = this.unprojectedQueueReceipts.get(promptId)?.content;
+        const unprojected = this.timeline(agentId).queue.receipts.get(promptId)?.content;
         if (unprojected !== undefined) return unprojected;
-        if (this.findPendingSteer(MAIN_AGENT_ID, promptId)?.phase === 'waiting') {
-          return this.acceptedSteerContents.get(promptId);
+        if (this.findPendingSteer(agentId, promptId)?.phase === 'waiting') {
+          return this.timeline(agentId).queue.steerContents.get(promptId);
         }
         return undefined;
       }
@@ -5938,67 +5911,33 @@ export class SessionController {
     } finally { lease.release(); }
   }
 
-  async replaceQueued(promptId: string, text: string, retainedAttachments?: readonly MessageContent[], presentation?: import('@kiki/transcript').TextPresentation): Promise<void> {
+  async replaceQueued(promptId: string, text: string, retainedAttachments?: readonly MessageContent[], presentation?: import('@kiki/transcript').TextPresentation, agentId = MAIN_AGENT_ID): Promise<void> {
     assertSessionWritable(this.shell);
     const result = await this.client.replacePrompt(this.sessionId, promptId, {
       content: [...(text.trim() === '' ? [] : [{ type: 'text' as const, text, presentation }]), ...(retainedAttachments ?? [])],
       replace_attachments: retainedAttachments === undefined ? undefined : true,
-    });
-    if (this.unprojectedQueueReceipts.has(promptId)) this.unprojectedQueueReceipts.set(promptId, result);
-    const projection = projectMessageContent(result.content);
-    this.publishView(MAIN_AGENT_ID,
-      appendLocalUserMessage(this.viewOf(MAIN_AGENT_ID), {
-        userMessageId: result.user_message_id,
-        promptId: result.prompt_id,
-        text: projection.text,
-        createdAt: result.created_at,
-        status: result.status,
-        origin: result.origin,
-        media: projection.media,
-        content: result.content,
-      }),
-    );
+    }, ...branchTarget(agentId));
+    const { queue, store } = this.timeline(agentId);
+    const current = store?.getPrompt(promptId);
+    if (current !== undefined && (current.status !== 'queued' || (current.revision ?? 0) > (result.revision ?? 0))) return;
+    if (current !== undefined) {
+      store?.apply([{ op: 'prompt.upsert', prompt: { ...current, content: result.content, contentRefs: undefined, detailRef: undefined,
+        revision: result.revision ?? current.revision, appendTiming: result.append_timing ?? current.appendTiming } }]);
+    } else if (queue.receipts.has(promptId)) {
+      const previous = queue.receipts.get(promptId)!;
+      queue.receipts.set(promptId, { ...result, append_timing: result.append_timing ?? previous.append_timing, queue_index: previous.queue_index });
+    }
+    this.publishView(agentId, queue.adopt(this.viewOf(agentId), result));
   }
 
-  async moveQueued(promptId: string, targetIndex: number): Promise<void> {
+  async moveQueued(promptId: string, targetIndex: number, agentId = MAIN_AGENT_ID): Promise<void> {
     assertSessionWritable(this.shell);
-    const result = await this.client.movePrompt(this.sessionId, promptId, {
-      target_index: targetIndex,
-    });
-    // The receipt lists the engine's SHARED drain order, which interleaves
-    // model-switch control items (reserved ids) with messages. Control items
-    // never become message rows here — they render through the model-switch
-    // event pair — but their slots anchor each message's queuePosition so the
-    // strip can interleave both kinds faithfully.
-    const main = this.viewOf(MAIN_AGENT_ID);
-    const queuedPromptMeta: Record<string, QueuedPromptMeta> = { ...main.queuedPromptMeta };
-    result.queued_prompt_ids.forEach((id, index) => {
-      if (isModelSwitchQueueId(id)) {
-        const existing = queuedPromptMeta[id];
-        queuedPromptMeta[id] =
-          existing !== undefined && existing.appendTiming === 'agent_idle' && existing.queuePosition === index
-            ? existing
-            : { appendTiming: 'agent_idle', queuePosition: index };
-        return;
-      }
-      const receipt = this.unprojectedQueueReceipts.get(id);
-      if (receipt !== undefined) {
-        this.unprojectedQueueReceipts.delete(id);
-        this.unprojectedQueueReceipts.set(id, receipt);
-      }
-      const existing = queuedPromptMeta[id];
-      queuedPromptMeta[id] = {
-        ...existing,
-        appendTiming: existing?.appendTiming ?? 'agent_idle',
-        queuePosition: index,
-      };
-    });
-    this.publishView(MAIN_AGENT_ID, {
-      ...main,
-      version: main.version + 1,
-      queuedPromptIds: result.queued_prompt_ids.filter((id) => !isModelSwitchQueueId(id)),
-      queuedPromptMeta,
-    });
+    if (this.pendingTranscriptBatches.has(agentId) || this.pendingTranscriptAgents.has(agentId)) this.flushFrames();
+    const { queue } = this.timeline(agentId);
+    const write = queue.beginMove();
+    const result = await this.client.movePrompt(this.sessionId, promptId, { target_index: targetIndex }, ...branchTarget(agentId));
+    if (this.closed || !this.flushPendingTranscriptBatch(agentId)) return;
+    this.publishView(agentId, queue.move(this.viewOf(agentId), this.ensureAgentTranscript(agentId), result.queued_prompt_ids, write));
   }
 
   /**
@@ -6007,44 +5946,52 @@ export class SessionController {
    * the engine itself) fails with 40001 instead of silently winning; stale
    * local replies likewise cannot replace a newer timing or queue-order write.
    */
-  async setQueuedTiming(promptId: string, appendTiming: DeferredAppendTiming): Promise<void> {
+  async setQueuedTiming(promptId: string, appendTiming: DeferredAppendTiming, agentId = MAIN_AGENT_ID): Promise<void> {
     assertSessionWritable(this.shell);
-    const existing = this.viewOf(MAIN_AGENT_ID).queuedPromptMeta[promptId];
+    const existing = this.viewOf(agentId).queuedPromptMeta[promptId];
     const existingAppendTiming = existing?.appendTiming ?? 'agent_idle';
     const existingRevision = existing?.revision;
-    const write = ++this.queuedTimingWriteSequence;
-    this.queuedTimingWrites.set(promptId, write);
+    const { queue, store } = this.timeline(agentId);
+    const write = Symbol();
+    queue.timingWrites.set(promptId, write);
     const expected = existingRevision;
     let result: Awaited<ReturnType<SessionTransport['timingPrompt']>>;
     try {
       result = await this.client.timingPrompt(this.sessionId, promptId, {
         append_timing: appendTiming,
         expected_revision: expected,
-      });
+      }, ...branchTarget(agentId));
     } catch (error) {
-      if (this.queuedTimingWrites.get(promptId) === write) this.queuedTimingWrites.delete(promptId);
+      if (queue.timingWrites.get(promptId) === write) queue.timingWrites.delete(promptId);
       throw error;
     }
-    const main = this.viewOf(MAIN_AGENT_ID);
-    const current = main.queuedPromptMeta[promptId];
-    if (this.queuedTimingWrites.get(promptId) !== write) return;
+    const view = this.viewOf(agentId);
+    const current = view.queuedPromptMeta[promptId];
+    if (queue.timingWrites.get(promptId) !== write) return;
     if (
-      !main.queuedPromptIds.includes(promptId) ||
+      !view.queuedPromptIds.includes(promptId) ||
       (current?.appendTiming ?? 'agent_idle') !== existingAppendTiming ||
       current?.revision !== existingRevision
     ) {
-      this.queuedTimingWrites.delete(promptId);
+      queue.timingWrites.delete(promptId);
       return;
     }
-    this.queuedTimingWrites.delete(promptId);
-    this.publishView(MAIN_AGENT_ID, {
-      ...main,
-      version: main.version + 1,
+    queue.timingWrites.delete(promptId);
+    const timing = result.append_timing ?? appendTiming;
+    const receipt = queue.receipts.get(promptId);
+    if (receipt !== undefined) queue.receipts.set(promptId, { ...receipt, append_timing: timing, revision: result.revision });
+    const prompt = store?.getPrompt(promptId);
+    if (prompt?.status === 'queued' && (prompt.revision ?? 0) <= (result.revision ?? 0)) {
+      store?.apply([{ op: 'prompt.upsert', prompt: { ...prompt, appendTiming: timing, revision: result.revision } }]);
+    }
+    this.publishView(agentId, {
+      ...view,
+      version: view.version + 1,
       queuedPromptMeta: {
-        ...main.queuedPromptMeta,
+        ...view.queuedPromptMeta,
         [promptId]: {
           ...current,
-          appendTiming: result.append_timing ?? appendTiming,
+          appendTiming: timing,
           revision: result.revision,
         },
       },
@@ -6059,58 +6006,72 @@ export class SessionController {
    * without the command (older server) resolves `false`: the edit still works,
    * the prompt just is not protected from launching.
    */
-  async holdQueued(promptId: string, held: boolean): Promise<boolean> {
+  async holdQueued(promptId: string, held: boolean, agentId = MAIN_AGENT_ID): Promise<boolean> {
     if (this.client.holdPrompt === undefined) return false;
     assertSessionWritable(this.shell);
-    await this.client.holdPrompt(this.sessionId, promptId, { held });
+    await this.client.holdPrompt(this.sessionId, promptId, { held }, ...branchTarget(agentId));
     return true;
   }
 
+  private echoQueuedSteers(agentId: string, ids: readonly string[]): string[] {
+    const view = this.viewOf(agentId);
+    const previews = queuedPromptPreviews(view);
+    const sending: string[] = [];
+    for (const promptId of ids) {
+      if (this.findPendingSteer(agentId, promptId) !== undefined) continue;
+      const block = view.blocks.find(item => item.kind === 'user' && item.promptId === promptId && item.promptStatus === 'queued');
+      const preview = block?.kind === 'user' ? block : previews.find(item => item.promptId === promptId && item.originKind !== 'cron_job');
+      if (preview === undefined) continue;
+      sending.push(promptId);
+      this.setPendingSteer(agentId, {
+        promptId, userMessageId: preview.userMessageId, text: preview.text, presentation: preview.presentation,
+        media: preview.media, createdAt: block?.kind === 'user' ? block.createdAt : new Date().toISOString(), phase: 'sending',
+      });
+    }
+    return sending;
+  }
+
+  private acceptQueuedSteers(agentId: string, ids: readonly string[]): void {
+    const { queue, store } = this.timeline(agentId);
+    const ops: TranscriptOperation[] = [];
+    for (const id of ids) {
+      const receipt = queue.receipts.get(id);
+      if (receipt !== undefined) {
+        queue.steerContents.set(id, receipt.content);
+        queue.receipts.delete(id);
+      }
+      const prompt = store?.getPrompt(id);
+      if (prompt?.status === 'queued' && !prompt.steerAccepted) {
+        ops.push({ op: 'prompt.upsert', prompt: { ...prompt, steerAccepted: true } });
+      }
+    }
+    if (store !== undefined && ops.length > 0) {
+      store.apply(ops);
+      this.publishProjectedAgent(agentId, store);
+    }
+  }
+
   /** Send a parked prompt at the next safe boundary; report its actual disposition. */
-  async steerQueued(promptId: string): Promise<{ readonly outcome: 'accepted' | 'steered' | 'started' | 'queued' | 'not_pending' | 'unconfirmed' | 'failed' | 'cancelled'; readonly reason?: PromptItem['delivery_reason'] }> {
+  async steerQueued(promptId: string, agentId = MAIN_AGENT_ID): Promise<{ readonly outcome: 'accepted' | 'steered' | 'started' | 'queued' | 'not_pending' | 'unconfirmed' | 'failed' | 'cancelled'; readonly reason?: PromptItem['delivery_reason'] }> {
     assertSessionWritable(this.shell);
-    if (this.findPendingSteer(MAIN_AGENT_ID, promptId)?.phase === 'waiting') return { outcome: 'accepted' };
-    if (this.timelines.get(MAIN_AGENT_ID)?.store?.getPrompt(promptId)?.steerAccepted === true) {
+    if (this.findPendingSteer(agentId, promptId)?.phase === 'waiting') return { outcome: 'accepted' };
+    if (this.timelines.get(agentId)?.store?.getPrompt(promptId)?.steerAccepted === true) {
       return { outcome: 'accepted' };
     }
-    const view = this.viewOf(MAIN_AGENT_ID);
-    const queued = view.blocks.find((block) =>
-      block.kind === 'user' && block.promptId === promptId && block.promptStatus === 'queued');
-    const preview = queued?.kind === 'user' ? undefined : queuedPromptPreviews(view).find((item) => item.promptId === promptId);
-    if (queued?.kind === 'user') {
-      this.setPendingSteer(MAIN_AGENT_ID, {
-        promptId,
-        userMessageId: queued.userMessageId,
-        text: queued.text,
-        presentation: queued.presentation,
-        media: queued.media,
-        createdAt: new Date().toISOString(),
-        phase: 'sending',
-      });
-    } else if (preview !== undefined && preview.originKind !== 'cron_job') {
-      this.setPendingSteer(MAIN_AGENT_ID, {
-        promptId,
-        userMessageId: preview.userMessageId,
-        text: preview.text,
-        presentation: preview.presentation,
-        media: preview.media,
-        createdAt: new Date().toISOString(),
-        phase: 'sending',
-      });
-    }
+    this.echoQueuedSteers(agentId, [promptId]);
     let delivery: Awaited<ReturnType<SessionTransport['steerPrompt']>>;
     try {
-      delivery = await this.client.steerPrompt(this.sessionId, promptId);
+      delivery = await this.client.steerPrompt(this.sessionId, promptId, ...branchTarget(agentId));
     } catch (error) {
       if (isUnconfirmedTransportError(error)) {
-        const outcome = this.settledSteerOutcome(MAIN_AGENT_ID, promptId);
+        const outcome = this.settledSteerOutcome(agentId, promptId);
         if (outcome !== undefined) return { outcome };
-        const retained = this.findPendingSteer(MAIN_AGENT_ID, promptId);
+        const retained = this.findPendingSteer(agentId, promptId);
         if (retained?.phase === 'waiting') return { outcome: 'accepted' };
-        if (retained !== undefined) this.setPendingSteer(MAIN_AGENT_ID, { ...retained, phase: 'unconfirmed' });
+        if (retained !== undefined) this.setPendingSteer(agentId, { ...retained, phase: 'unconfirmed' });
         return { outcome: 'unconfirmed' };
       }
-      this.clearPendingSteer(MAIN_AGENT_ID, promptId);
+      this.clearPendingSteer(agentId, promptId);
       if (error instanceof ApiError && error.code === API_CODES.PROMPT_NOT_FOUND) {
         await this.resync();
         return { outcome: 'not_pending', reason: 'prompt_no_longer_pending' };
@@ -6118,28 +6079,17 @@ export class SessionController {
       await this.refreshPrompts();
       throw error;
     }
-    this.unprojectedQueueReceipts.delete(promptId);
-    const settled = this.settledSteerOutcome(MAIN_AGENT_ID, promptId);
+    const settled = this.settledSteerOutcome(agentId, promptId);
     if (settled === 'failed' || settled === 'cancelled') {
-      this.clearPendingSteer(MAIN_AGENT_ID, promptId);
+      this.clearPendingSteer(agentId, promptId);
       return { outcome: settled };
     }
     if (delivery.steered || delivery.delivery_state === 'accepted') {
-      const accepted = this.findPendingSteer(MAIN_AGENT_ID, promptId);
-      if (accepted !== undefined) this.setPendingSteer(MAIN_AGENT_ID, { ...accepted, phase: 'waiting' });
-    } else this.clearPendingSteer(MAIN_AGENT_ID, promptId);
-    if (delivery.delivery_state === 'accepted') {
-      if (this.findPendingSteer(MAIN_AGENT_ID, promptId) === undefined) {
-        const store = this.timelines.get(MAIN_AGENT_ID)?.store;
-        const stored = store?.getPrompt(promptId);
-        if (store !== undefined && stored?.status === 'queued' && !stored.steerAccepted) {
-          store.apply([{ op: 'prompt.upsert', prompt: { ...stored, steerAccepted: true } }]);
-          this.publishProjectedAgent(MAIN_AGENT_ID, store);
-        }
-        await this.refreshPrompts();
-      }
-      return { outcome: 'accepted' };
-    }
+      const accepted = this.findPendingSteer(agentId, promptId);
+      if (accepted !== undefined) this.setPendingSteer(agentId, { ...accepted, phase: 'waiting' });
+      this.acceptQueuedSteers(agentId, [promptId]);
+      if (delivery.delivery_state === 'accepted') return { outcome: 'accepted' };
+    } else this.clearPendingSteer(agentId, promptId);
     await this.refreshPrompts();
     if (!delivery.steered && delivery.delivery_state !== 'queued') await this.resync();
     return { outcome: delivery.steered ? 'steered' : delivery.delivery_state ?? 'not_pending', reason: delivery.delivery_reason };
@@ -6163,40 +6113,7 @@ export class SessionController {
     const agentId = input.agentId ?? MAIN_AGENT_ID;
     const ids = [...new Set(input.promptIds)];
     if (ids.length === 0) return { outcome: 'not_pending', reason: 'prompt_no_longer_pending' };
-    const newlySending: string[] = [];
-    if (agentId === MAIN_AGENT_ID) {
-      const view = this.viewOf(MAIN_AGENT_ID);
-      const previews = queuedPromptPreviews(view);
-      for (const promptId of ids) {
-        if (this.findPendingSteer(MAIN_AGENT_ID, promptId) !== undefined) continue;
-        const queued = view.blocks.find((block) =>
-          block.kind === 'user' && block.promptId === promptId && block.promptStatus === 'queued');
-        const preview = queued?.kind === 'user' ? undefined : previews.find((item) => item.promptId === promptId);
-        if (queued?.kind === 'user') {
-          newlySending.push(promptId);
-          this.setPendingSteer(MAIN_AGENT_ID, {
-            promptId,
-            userMessageId: queued.userMessageId,
-            text: queued.text,
-            presentation: queued.presentation,
-            media: queued.media,
-            createdAt: queued.createdAt,
-            phase: 'sending',
-          });
-        } else if (preview !== undefined && preview.originKind !== 'cron_job') {
-          newlySending.push(promptId);
-          this.setPendingSteer(MAIN_AGENT_ID, {
-            promptId,
-            userMessageId: preview.userMessageId,
-            text: preview.text,
-            presentation: preview.presentation,
-            media: preview.media,
-            createdAt: new Date().toISOString(),
-            phase: 'sending',
-          });
-        }
-      }
-    }
+    const newlySending = this.echoQueuedSteers(agentId, ids);
     let delivery: PromptSteerResult;
     try {
       delivery = this.client.steerPrompts !== undefined
@@ -6225,33 +6142,15 @@ export class SessionController {
       await this.refreshPrompts();
       throw error;
     }
-    for (const promptId of ids) this.unprojectedQueueReceipts.delete(promptId);
     if (delivery.steered || delivery.delivery_state === 'accepted') {
       for (const promptId of newlySending) {
         const retained = this.findPendingSteer(agentId, promptId);
         if (retained !== undefined) this.setPendingSteer(agentId, { ...retained, phase: 'waiting' });
       }
+      this.acceptQueuedSteers(agentId, delivery.prompt_ids);
+      if (delivery.delivery_state === 'accepted') return { outcome: 'accepted' };
     } else {
       for (const promptId of newlySending) this.clearPendingSteer(agentId, promptId);
-    }
-    if (delivery.delivery_state === 'accepted') {
-      if (agentId === MAIN_AGENT_ID) {
-        const store = this.timelines.get(MAIN_AGENT_ID)?.store;
-        if (store !== undefined) {
-          const ops: TranscriptOperation[] = [];
-          for (const promptId of ids) {
-            const stored = store.getPrompt(promptId);
-            if (stored?.status === 'queued' && !stored.steerAccepted) {
-              ops.push({ op: 'prompt.upsert', prompt: { ...stored, steerAccepted: true } });
-            }
-          }
-          if (ops.length > 0) {
-            store.apply(ops);
-            this.publishProjectedAgent(MAIN_AGENT_ID, store);
-          }
-        }
-      }
-      return { outcome: 'accepted' };
     }
     await this.refreshPrompts();
     if (!delivery.steered && delivery.delivery_state !== 'queued') await this.resync();
@@ -6381,9 +6280,7 @@ export class SessionController {
     }
     if (admission === 'restoring' || admission === 'waiting_switch' || admission === 'held') {
       if (admission !== 'held') {
-        if (agentId === MAIN_AGENT_ID) {
-          this.acceptedSteerContents.set(result.prompt_id, result.content);
-        }
+        this.timeline(agentId).queue.steerContents.set(result.prompt_id, result.content);
         this.observeDurableSteer(agentId, promptId);
       }
       return { promptId: result.prompt_id, outcome: admission === 'waiting_switch' ? 'restoring' : admission };
@@ -6395,9 +6292,7 @@ export class SessionController {
       const outcome = result.delivery_state ?? (result.status === 'queued' ? 'queued' : 'started');
       const retained = this.findPendingSteer(agentId, promptId);
       if (outcome === 'accepted' || outcome === 'steered') {
-        if (agentId === MAIN_AGENT_ID) {
-          this.acceptedSteerContents.set(result.prompt_id, result.content);
-        }
+        this.timeline(agentId).queue.steerContents.set(result.prompt_id, result.content);
         if (retained !== undefined) {
           this.setPendingSteer(agentId, {
             ...retained,
@@ -6503,8 +6398,8 @@ export class SessionController {
   }
 
   private clearPendingSteer(agentId: string, promptId: string): void {
-    if (agentId === MAIN_AGENT_ID) this.acceptedSteerContents.delete(promptId);
     const timeline = this.timelines.get(agentId);
+    timeline?.queue.steerContents.delete(promptId);
     if (timeline === undefined || !timeline.steers.some((steer) => steer.promptId === promptId)) return;
     timeline.steers = timeline.steers.filter((steer) => steer.promptId !== promptId);
     this.republishSteers(agentId);
@@ -6593,11 +6488,9 @@ export class SessionController {
       return true;
     });
     if (live.length === current.length) return;
-    if (agentId === MAIN_AGENT_ID) {
-      const liveIds = new Set(live.map((steer) => steer.promptId));
-      for (const id of this.acceptedSteerContents.keys()) {
-        if (!liveIds.has(id)) this.acceptedSteerContents.delete(id);
-      }
+    const liveIds = new Set(live.map((steer) => steer.promptId));
+    for (const id of timeline.queue.steerContents.keys()) {
+      if (!liveIds.has(id)) timeline.queue.steerContents.delete(id);
     }
     timeline.steers = live;
   }
@@ -6612,11 +6505,11 @@ export class SessionController {
   /** Clear the whole queue: the wire has no bulk-remove route, so abort each
    * parked prompt; one reconcile at the end repaints the strip. Failed ids stay
    * queued so the user can retry. */
-  async clearQueue(): Promise<{ total: number; failed: number }> {
-    const ids = this.getState().queuedPromptIds;
+  async clearQueue(agentId = MAIN_AGENT_ID): Promise<{ total: number; failed: number }> {
+    const ids = this.getAgentState(agentId).queuedPromptIds;
     if (ids.length === 0) return { total: 0, failed: 0 };
     const results = await Promise.allSettled(
-      ids.map((promptId) => this.abortPrompt(promptId)),
+      ids.map((promptId) => this.abortPrompt(promptId, agentId)),
     );
     await this.refreshPrompts();
     return {

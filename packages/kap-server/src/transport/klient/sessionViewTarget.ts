@@ -11,6 +11,7 @@ export class SessionViewTarget implements BroadcastTarget {
   private streaming = false;
   private bootstrapPending = false;
   private recoveryRequired = false;
+  private pendingRewrite?: Extract<SessionViewSignal, { type: 'historyRewritten' }>;
   private replaySignals: SessionViewSignal[] = [];
   private liveSignals: SessionViewSignal[] = [];
   private latestSessionCursor: SessionCursor | undefined;
@@ -37,6 +38,7 @@ export class SessionViewTarget implements BroadcastTarget {
     this.streaming = false;
     this.bootstrapPending = bootstrap;
     this.recoveryRequired = false;
+    this.pendingRewrite = undefined;
     this.replaySignals = [];
     this.liveSignals = [];
     this.latestSessionCursor = undefined;
@@ -86,6 +88,15 @@ export class SessionViewTarget implements BroadcastTarget {
         this.durableSeen.add(key);
       }
     }
+    if (signal === this.pendingRewrite) this.pendingRewrite = undefined;
+    if (signal.type === 'resyncRequired') {
+      const rewrite = this.pendingRewrite;
+      this.pendingRewrite = undefined;
+      if (signal.reason === 'history_rewritten' && rewrite !== undefined &&
+          rewrite.cursor.epoch === signal.currentSessionCursor.epoch && rewrite.cursor.seq === signal.currentSessionCursor.seq) {
+        this.emitSignal(rewrite);
+      }
+    }
     this.emitSignal(signal);
   }
 
@@ -110,6 +121,7 @@ export class SessionViewTarget implements BroadcastTarget {
   send(envelope: EventEnvelope, _delivery?: BroadcastDelivery): void {
     const signal = this.fromEnvelope(envelope);
     if (signal === undefined) return;
+    if (signal.type === 'historyRewritten' && this.attaching) this.pendingRewrite = signal;
     if (this.bootstrapPending) {
       if (signal.type === 'transcript') this.publishSignal(signal);
       else this.liveSignals.push(signal);

@@ -683,8 +683,8 @@ export interface SessionTransport {
   listDurableIngress?(sessionId: string, options?: { readonly agentId?: string; readonly cursor?: string }): Promise<PromptListResponse>;
   getDurableIngress?(sessionId: string, promptId: string, agentId?: string): Promise<PromptItem>;
   resumeDurableIngress?(sessionId: string, promptId: string, body: PromptSubmission, agentId?: string): Promise<PromptItem>;
-  editMessage(sessionId: string, messageId: string, body: EditMessageRequest): Promise<PromptSubmitResult>;
-  regenerateMessage(sessionId: string, messageId: string, body: RegenerateMessageRequest): Promise<PromptSubmitResult>;
+  editMessage(sessionId: string, messageId: string, body: EditMessageRequest, agentId?: string): Promise<PromptSubmitResult>;
+  regenerateMessage(sessionId: string, messageId: string, body: RegenerateMessageRequest, agentId?: string): Promise<PromptSubmitResult>;
   forkSession(sessionId: string, body: KikiForkSessionRequest): Promise<Session>;
   createBranch?(sessionId: string, body?: CreateSessionBranchRequest): Promise<CreateSessionBranchResponse>;
   foldBranch?(sessionId: string, body: FoldSessionBranchRequest): Promise<FoldSessionBranchResponse>;
@@ -694,11 +694,11 @@ export interface SessionTransport {
   promoteAgent?(sessionId: string, agentId: string, body?: PromoteAgentRequest): Promise<Session>;
   abortPrompt(sessionId: string, promptId: string, agentId?: string, queuedOnly?: boolean): Promise<PromptAbortResponse>;
   abortTurn(sessionId: string, turnId: number): Promise<TurnAbortResponse>;
-  movePrompt(sessionId: string, promptId: string, body: PromptMoveRequest): Promise<PromptMoveResult>;
-  replacePrompt(sessionId: string, promptId: string, body: PromptReplaceRequest): Promise<PromptReplaceResult>;
-  timingPrompt(sessionId: string, promptId: string, body: PromptTimingRequest): Promise<PromptTimingResult>;
+  movePrompt(sessionId: string, promptId: string, body: PromptMoveRequest, agentId?: string): Promise<PromptMoveResult>;
+  replacePrompt(sessionId: string, promptId: string, body: PromptReplaceRequest, agentId?: string): Promise<PromptReplaceResult>;
+  timingPrompt(sessionId: string, promptId: string, body: PromptTimingRequest, agentId?: string): Promise<PromptTimingResult>;
   /** Edit hold for a queued prompt (`POST …:hold`); optional for older transports. */
-  holdPrompt?(sessionId: string, promptId: string, body: PromptHoldRequest): Promise<PromptHoldResult>;
+  holdPrompt?(sessionId: string, promptId: string, body: PromptHoldRequest, agentId?: string): Promise<PromptHoldResult>;
   steerPrompt(sessionId: string, promptId: string, agentId?: string): Promise<PromptSteerResult>;
   steerPrompts?(sessionId: string, body: PromptSteerRequest): Promise<PromptSteerResult>;
   resolveApproval(

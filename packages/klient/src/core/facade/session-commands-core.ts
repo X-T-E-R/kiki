@@ -14,8 +14,8 @@ import type { SessionCommandChannel, SessionCommandName } from '../../contract/s
 export interface SessionCommandsFacade {
   read(options?: CallOptions): Promise<Session>;
   submit(body: PromptSubmission): Promise<PromptSubmitResult>;
-  edit(messageId: string, body: EditMessageRequest): Promise<PromptSubmitResult>;
-  regenerate(messageId: string, body: RegenerateMessageRequest): Promise<PromptSubmitResult>;
+  edit(messageId: string, body: EditMessageRequest, agentId?: string): Promise<PromptSubmitResult>;
+  regenerate(messageId: string, body: RegenerateMessageRequest, agentId?: string): Promise<PromptSubmitResult>;
   fork(body?: ForkSessionRequest, options?: CallOptions): Promise<Session>;
   btw(options?: CallOptions): Promise<StartBtwSessionResponse>;
   branch(body?: CreateSessionBranchRequest, options?: CallOptions): Promise<CreateSessionBranchResponse>;
@@ -26,10 +26,10 @@ export interface SessionCommandsFacade {
   promoteAgent(agentId: string, body?: PromoteAgentRequest, options?: CallOptions): Promise<Session>;
   abort(promptId: string, agentId?: string, queuedOnly?: boolean): Promise<PromptAbortResponse>;
   abortTurn(turnId: number): Promise<TurnAbortResponse>;
-  move(promptId: string, body: PromptMoveRequest): Promise<PromptMoveResult>;
-  replace(promptId: string, body: PromptReplaceRequest): Promise<PromptReplaceResult>;
-  timing(promptId: string, body: PromptTimingRequest): Promise<PromptTimingResult>;
-  hold(promptId: string, body: PromptHoldRequest): Promise<PromptHoldResult>;
+  move(promptId: string, body: PromptMoveRequest, agentId?: string): Promise<PromptMoveResult>;
+  replace(promptId: string, body: PromptReplaceRequest, agentId?: string): Promise<PromptReplaceResult>;
+  timing(promptId: string, body: PromptTimingRequest, agentId?: string): Promise<PromptTimingResult>;
+  hold(promptId: string, body: PromptHoldRequest, agentId?: string): Promise<PromptHoldResult>;
   steer(promptId: string, agentId?: string): Promise<PromptSteerResult>;
   steerPrompts(body: PromptSteerRequest): Promise<PromptSteerResult>;
   approve(approvalId: string, body: ApprovalResolveRequest): Promise<ApprovalResolveResult>;
@@ -60,11 +60,20 @@ export function createSessionCommandsFacadeCore(
     const result = await channel.execute(sessionId, command, wireInput, options);
     return (validator === undefined ? result : validator('output', command, result)) as T;
   };
+  const rewrite = async (
+    action: 'edit' | 'regenerate', target: string, body: EditMessageRequest | RegenerateMessageRequest, agentId?: string,
+  ): Promise<PromptSubmitResult> => {
+    if (agentId === undefined || agentId === 'main') return invoke(action, { target, body });
+    if (body.profile !== undefined || body.execution !== undefined || body.disabled_tools !== undefined) {
+      throw new Error('Branch rewrites cannot change profile, executor, or session tool policy.');
+    }
+    return invoke(action === 'edit' ? 'agentMessageEdit' : 'agentMessageRegenerate', { agentId, target, body });
+  };
   return {
     read: (options) => invoke('read', {}, options),
     submit: (body) => invoke('submit', { body }),
-    edit: (target, body) => invoke('edit', { target, body }),
-    regenerate: (target, body) => invoke('regenerate', { target, body }),
+    edit: (target, body, agentId) => rewrite('edit', target, body, agentId),
+    regenerate: (target, body, agentId) => rewrite('regenerate', target, body, agentId),
     fork: (body = {}, options) => invoke('fork', { body }, options),
     btw: (options) => invoke('btw', {}, options),
     branch: (body = {}, options) => invoke('branch', { body }, options),
@@ -74,10 +83,10 @@ export function createSessionCommandsFacadeCore(
     promoteAgent: (target, body = {}, options) => invoke('promoteAgent', { target, body }, options),
     abort: (target, agentId, queuedOnly) => invoke('abort', queuedOnly ? { target, query: { agent_id: agentId === 'main' ? undefined : agentId, queued_only: 'true' } } : agentScoped(target, agentId)),
     abortTurn: (turnId) => invoke('abortTurn', { target: String(turnId) }),
-    move: (target, body) => invoke('move', { target, body }),
-    replace: (target, body) => invoke('replace', { target, body }),
-    timing: (target, body) => invoke('timing', { target, body }),
-    hold: (target, body) => invoke('hold', { target, body }),
+    move: (target, body, agentId) => invoke('move', { ...agentScoped(target, agentId), body }),
+    replace: (target, body, agentId) => invoke('replace', { ...agentScoped(target, agentId), body }),
+    timing: (target, body, agentId) => invoke('timing', { ...agentScoped(target, agentId), body }),
+    hold: (target, body, agentId) => invoke('hold', { ...agentScoped(target, agentId), body }),
     steer: (target, agentId) => invoke('steer', agentScoped(target, agentId)),
     steerPrompts: (body) => invoke('steerPrompts', { body }),
     approve: (target, body) => invoke('approve', { target, body }),

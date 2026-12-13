@@ -22,7 +22,7 @@ import type {
   PromptSubmission,
   PromptSubmitReceipt,
 } from '@kiki/protocol';
-import { confirmsTranscriptCoverage, TRANSCRIPT_COVERAGE_VERSION } from '@kiki/transcript';
+import { confirmsTranscriptCoverage, isPlainAgentId, TRANSCRIPT_COVERAGE_VERSION } from '@kiki/transcript';
 import { sessionCommandRoutes, type SessionCommandChannel } from '../../contract/session/commandRoutes.js';
 import { RPCError } from '../../core/errors.js';
 import { isValid, ulid } from 'ulid';
@@ -269,10 +269,17 @@ export class HttpChannel implements KlientChannel {
       const spec = sessionCommandRoutes[command];
       const value = input as {
         target?: string;
-        body?: unknown;
+        agentId?: string;
+        body?: { agent_id?: string };
         query?: { agent_id?: string; queued_only?: 'true' };
       };
-      const suffix = spec.suffix.replace('{target}', encodeURIComponent(value.target ?? ''));
+      const agentId = spec.suffix.includes('{agentId}') ? value.agentId ?? ''
+        : command === 'submit' || command === 'steerPrompts' ? value.body?.agent_id : value.query?.agent_id;
+      if (agentId !== undefined && (typeof agentId !== 'string' || !isPlainAgentId(agentId))) {
+        throw new RPCError(40001, 'agentId must be a plain agent id');
+      }
+      const suffix = spec.suffix.replace('{target}', encodeURIComponent(value.target ?? ''))
+        .replace('{agentId}', encodeURIComponent(agentId ?? ''));
       const result = await this.viewRequest(
         `/api/sessions/${encodeURIComponent(sessionId)}${suffix}`,
         { ...value.query, agent_id: value.query?.agent_id, receipt: command === 'submit' ? 'true' : undefined },

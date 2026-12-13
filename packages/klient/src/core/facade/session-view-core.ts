@@ -175,7 +175,7 @@ export function createSessionViewFacadeCore(
           const agent = merged.get(agentId);
           if (agent === undefined) return undefined;
           const hydrated = [];
-          for (const message of agent.messages.sort((left, right) => left.ordinal - right.ordinal || compareTurnIds(left.turn_id, right.turn_id))) {
+          for (const message of agent.messages.toSorted((left, right) => left.ordinal - right.ordinal || compareTurnIds(left.turn_id, right.turn_id))) {
             hydrated.push(await hydrateWindow(message, (ref) => readContent(channel, sessionId, agentId, ref, options, validator)));
           }
           return { agent_id: agentId, messages: hydrated, attachments: agent.attachments };
@@ -260,7 +260,7 @@ export function createSessionViewFacadeCore(
           cursor = page.next_cursor;
         } while (cursor !== undefined);
         const hydrated = [];
-        for (const plan of plans.sort((left, right) => compareTurnIds(left.turn_id, right.turn_id))) {
+        for (const plan of plans.toSorted((left, right) => compareTurnIds(left.turn_id, right.turn_id))) {
           hydrated.push(await hydrateWindow(plan, (ref) => readContent(channel, sessionId, agentId, ref, options, validator)));
         }
         const assembled = { agent_id: agentId, plans: hydrated };
@@ -276,7 +276,10 @@ export function createSessionViewFacadeCore(
     subscribe(input, onSignal) {
       const wireInput = validator !== undefined ? validator.subscribeInput(input) : input;
       return requireChannel().subscribe(sessionId, wireInput, (signal) => {
-        if (validator === undefined) { onSignal(signal); return; }
+        if (validator === undefined) {
+          onSignal(signal?.type === 'historyRewritten' && signal.agentId === undefined ? { ...signal, agentId: 'main' } : signal);
+          return;
+        }
         const parsed = validator.safeParseSignal(signal);
         if (!parsed.success) {
           invalidSignals += 1;

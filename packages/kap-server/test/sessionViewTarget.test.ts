@@ -90,6 +90,27 @@ describe('SessionViewTarget', () => {
     expect(epochSignals[1]).toMatchObject({ reason: 'epoch_changed', currentSessionCursor: { seq: 10, epoch: 'new-session-epoch' } });
   });
 
+  it.each([false, true])('keeps only the paired rewrite before bootstrap recovery (drained: %s)', async (drained) => {
+    const signals: SessionViewSignal[] = [];
+    const target = new SessionViewTarget('s1', (signal) => { signals.push(signal); });
+    const rewrite = (seq: number, agentId: string) => ({ ...durable(seq), type: 'event.session.history_rewritten', payload: {
+      type: 'event.session.history_rewritten', agentId, reason: 'edit_resend', target_message_id: 'm',
+    } });
+    target.begin(2, true);
+    if (drained) await target.drain();
+    target.replay(rewrite(9, 'main'));
+    target.send(rewrite(10, 'branch-a'));
+    target.send(durable(11));
+    target.sendControl({ type: 'resync_required', payload: { reason: 'history_rewritten', current_seq: 10, epoch: 'session-epoch' } });
+    if (!drained) await target.drain();
+    target.seedSnapshot(shellSnapshot());
+    target.finish({ seq: 10, epoch: 'session-epoch' }, false);
+    expect(signals.filter(signal => signal.type !== 'snapshot')).toEqual([
+      { type: 'historyRewritten', agentId: 'branch-a', reason: 'edit_resend', targetMessageId: 'm', cursor: { seq: 10, epoch: 'session-epoch' }, generation: 2 },
+      { type: 'resyncRequired', reason: 'history_rewritten', currentSessionCursor: { seq: 10, epoch: 'session-epoch' }, generation: 2 },
+    ]);
+  });
+
   it('emits rosterAgentId cursor hints for agent.branch_sealed and agent.tool_lock_changed', () => {
     const signals: SessionViewSignal[] = [];
     const target = new SessionViewTarget('s1', (signal) => signals.push(signal));

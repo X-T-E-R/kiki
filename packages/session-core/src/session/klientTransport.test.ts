@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { assert, describe, expect, it, vi } from 'vitest';
 import { RPCError } from '@kiki/klient/session-view';
 import { createRebindableKlient } from '@kiki/klient/http';
 import { createSessionTransport } from './klientTransport';
@@ -6,8 +6,8 @@ import { ApiError, type SessionTransport } from '../transport';
 
 const actions = [
   { command: 'submit', args: [{ content: [{ type: 'text', text: 'hello' }] }], invoke: (t: SessionTransport) => t.submitPrompt('s1', { content: [{ type: 'text', text: 'hello' }] }) },
-  { command: 'edit', args: ['m1', { content: [{ type: 'text', text: 'edited' }], expected_cursor: { seq: 7, epoch: 'cold:s1' } }], invoke: (t: SessionTransport) => t.editMessage('s1', 'm1', { content: [{ type: 'text', text: 'edited' }], expected_cursor: { seq: 7, epoch: 'cold:s1' } }) },
-  { command: 'regenerate', args: ['m1', { expected_cursor: { seq: 7, epoch: 'cold:s1' } }], invoke: (t: SessionTransport) => t.regenerateMessage('s1', 'm1', { expected_cursor: { seq: 7, epoch: 'cold:s1' } }) },
+  { command: 'edit', args: ['m1', { content: [{ type: 'text', text: 'edited' }], expected_cursor: { seq: 7, epoch: 'cold:s1' } }, 'branch-a'], invoke: (t: SessionTransport) => t.editMessage('s1', 'm1', { content: [{ type: 'text', text: 'edited' }], expected_cursor: { seq: 7, epoch: 'cold:s1' } }, 'branch-a') },
+  { command: 'regenerate', args: ['m1', { expected_cursor: { seq: 7, epoch: 'cold:s1' } }, 'branch-a'], invoke: (t: SessionTransport) => t.regenerateMessage('s1', 'm1', { expected_cursor: { seq: 7, epoch: 'cold:s1' } }, 'branch-a') },
   { command: 'steer', args: ['p1', 'child-1'], invoke: (t: SessionTransport) => t.steerPrompt('s1', 'p1', 'child-1') },
   { command: 'approve', args: ['a1', { decision: 'approved' }], invoke: (t: SessionTransport) => t.resolveApproval('s1', 'a1', { decision: 'approved' }) },
   { command: 'answer', args: ['q1', { answers: { q1: { kind: 'single', option_id: 'yes' } } }], invoke: (t: SessionTransport) => t.resolveQuestion('s1', 'q1', { answers: { q1: { kind: 'single', option_id: 'yes' } } }) },
@@ -17,6 +17,21 @@ const actions = [
 const resumeActions = actions.filter(({ command }) => command !== 'submit');
 
 describe('session command runtime admission', () => {
+  it('rejects invalid agent targets before resuming a session for a rewrite or steer', async () => {
+    const request = vi.fn<typeof fetch>().mockRejectedValue(new Error('unexpected dispatch'));
+    const { klient } = createRebindableKlient({ endpoint: 'http://example.test', fetch: request });
+    try {
+      const transport = createSessionTransport(klient);
+      const body = { expected_cursor: { seq: 7, epoch: 'epoch' } };
+      await expect(transport.editMessage('s1', 'm', { ...body, content: [{ type: 'text', text: 'edit' }] }, '..')).rejects.toThrow();
+      await expect(transport.regenerateMessage('s1', 'm', body, '.')).rejects.toThrow();
+      await expect(transport.steerPrompt('s1', 'p', 'a/b')).rejects.toThrow();
+      assert.isDefined(transport.steerPrompts);
+      await expect(transport.steerPrompts('s1', { prompt_ids: ['p'], agent_id: ' ' })).rejects.toThrow();
+      expect(request).not.toHaveBeenCalled();
+    } finally { await klient.close(); }
+  });
+
   it('submits through the durable command boundary without waiting for history resume', async () => {
     const resume = vi.fn(() => new Promise<boolean>(() => {}));
     const submit = vi.fn(async () => ({ accepted: true }));

@@ -73,9 +73,8 @@ export type InteractionEvent =
 
 /**
  * `event.session.history_rewritten` — durable signal that the journal was
- * truncated and rebuilt (edit-resend / regenerate). The payload is only a
- * notice; the controller reacts with a snapshot resync, so the fields are
- * informational (toast / orphan marking) rather than applied incrementally.
+ * truncated and rebuilt (edit-resend / regenerate). Only the named agent's
+ * transcript is replaced; legacy notices without an agentId refer to main.
  */
 export interface HistoryRewrittenEvent {
   readonly type: 'event.session.history_rewritten';

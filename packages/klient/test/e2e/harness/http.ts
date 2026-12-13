@@ -477,7 +477,8 @@ function blobFromInput(input: {
   mediaType?: string;
 }): Blob {
   if (input.data instanceof Blob) return input.data;
-  return new Blob([input.data], {
+  const part = input.data instanceof Uint8Array ? new Uint8Array(input.data) : input.data;
+  return new Blob([part], {
     type: input.mediaType ?? 'application/octet-stream',
   });
 }

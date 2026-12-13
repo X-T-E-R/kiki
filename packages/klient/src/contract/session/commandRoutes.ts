@@ -14,6 +14,8 @@ export const sessionCommandRoutes = {
   submit: { method: 'POST', suffix: '/prompts', okCodes: [0], timeoutMs: 0 },
   edit: { method: 'POST', suffix: '/messages/{target}:edit', okCodes: [0] },
   regenerate: { method: 'POST', suffix: '/messages/{target}:regenerate', okCodes: [0] },
+  agentMessageEdit: { method: 'POST', suffix: '/agents/{agentId}/messages/{target}:edit', okCodes: [0] },
+  agentMessageRegenerate: { method: 'POST', suffix: '/agents/{agentId}/messages/{target}:regenerate', okCodes: [0] },
   fork: { method: 'POST', suffix: ':fork', okCodes: [0], timeoutMs: SESSION_SPLIT_COMMAND_TIMEOUT_MS },
   btw: { method: 'POST', suffix: ':btw', okCodes: [0], timeoutMs: SESSION_SPLIT_COMMAND_TIMEOUT_MS },
   branch: { method: 'POST', suffix: ':branch', okCodes: [0], timeoutMs: SESSION_SPLIT_COMMAND_TIMEOUT_MS },

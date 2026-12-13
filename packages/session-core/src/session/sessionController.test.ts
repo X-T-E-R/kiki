@@ -2152,6 +2152,24 @@ describe('SessionController message closure', () => {
     controller.close();
   });
 
+  it('separates rewrite flights and uncertain retries for the same inherited message id', async () => {
+    const { controller, client } = await openController();
+    const failure = new Error('response body unavailable');
+    try {
+      client.editMessage.mockRejectedValueOnce(failure).mockRejectedValueOnce(failure).mockRejectedValueOnce(failure);
+      const input = { text: 'same replacement', agentId: 'branch-a' };
+      await expect(controller.editMessage('same', input)).rejects.toBe(failure);
+      await expect(controller.editMessage('same', { ...input, agentId: 'main' })).rejects.toBe(failure);
+      await expect(controller.editMessage('same', input)).rejects.toBe(failure);
+      const [branch, main, retry] = client.editMessage.mock.calls;
+      expect(branch).toEqual(['session_test', 'same', expect.objectContaining({ expected_cursor: { seq: 10, epoch: 'epoch-1' } }), 'branch-a']);
+      expect(retry).toEqual(branch);
+      expect(main![2].operation_id).not.toBe(branch![2].operation_id);
+      await controller.regenerateMessage('same', { agentId: 'branch-b' });
+      expect(client.regenerateMessage).toHaveBeenCalledWith('session_test', 'same', expect.objectContaining({ operation_id: expect.any(String) }), 'branch-b');
+    } finally { controller.close(); }
+  });
+
   it('shares one edit flight for concurrent identical clicks', async () => {
     const { controller, client } = await openController();
     const held = deferred<PromptSubmitResult>();
@@ -2404,6 +2422,8 @@ describe('SessionController transcript authority', () => {
       abortPrompt: vi.fn(async () => ({ aborted: true, at_seq: 1 })),
       abortTurn: vi.fn(async () => ({ aborted: true })),
       movePrompt: vi.fn(),
+      steerPrompt: vi.fn(),
+      steerPrompts: vi.fn(),
       timingPrompt: vi.fn(),
       holdPrompt: vi.fn(async (_id: string, target: string, body: { held: boolean }) => ({ prompt_id: target, held: body.held })),
       getTranscriptOps: vi.fn(async (): ReturnType<SessionViewFacade['transcript']['catchUp']> => ({
@@ -2436,6 +2456,48 @@ describe('SessionController transcript authority', () => {
     await controller.open();
     return { controller, client, socket, view, flushAll };
   }
+
+  it.each(['main', 'branch-a'])('recovers the %s rewrite and its session resync control without invalidating other timelines', async (target) => {
+    const { controller, client, view, flushAll } = await openTranscriptController();
+    const agents = ['main', 'branch-a', 'branch-b'];
+    const subscribe = vi.spyOn(view, 'subscribe');
+    try {
+      for (const id of agents) {
+        controller.retainAgentView(`view-${id}`, id, 'delta');
+        controller.handleTranscript(resetEvent(id, emptySnapshot({ items: [makeTurn('t1', 1, { prompt: `original ${id}` })] }), 4));
+      }
+      flushAll();
+      for (const agentId of agents) {
+        client.submitPrompt.mockResolvedValueOnce({ prompt_id: 'stale', user_message_id: 'stale', status: 'queued', created_at: FIXED_AT,
+          content: [{ type: 'text', text: `local ${agentId}` }] });
+        await controller.sendPrompt({ text: `local ${agentId}`, promptId: 'stale', agentId });
+      }
+      const others = agents.filter(id => id !== target);
+      const before = others.map(id => controller.getAgentState(id));
+      const cursor = { seq: 16, epoch: 'epoch-1' };
+      const reset = { ...resetEvent(target, emptySnapshot({ items: [makeTurn('t1', 1, { prompt: 'replacement' })] }), 1), cursor: { seq: 1, epoch: 'new' } };
+      if (target !== 'main') controller.handleTranscript(reset);
+      client.snapshot.mockResolvedValue(snapshot({ as_of_seq: 16 }));
+      controller.handleSignal({ type: 'historyRewritten', agentId: target, reason: 'edit_resend', targetMessageId: 't1', cursor, generation: 1 });
+      controller.handleSignal({ type: 'resyncRequired', reason: 'history_rewritten', currentSessionCursor: cursor, generation: 1 });
+      if (target === 'main') controller.handleTranscript(reset, 1);
+      await waitFor(() => !controller.getState().resyncing);
+      flushAll();
+      expect(controller.getState().cursor).toEqual(cursor);
+      expect(controller.getAgentState(target).blocks).toContainEqual(expect.objectContaining({ text: 'replacement' }));
+      expect(controller.getAgentState(target).transcriptReady).toBe(true);
+      expect(controller.getAgentState(target).queuedPromptIds).toEqual([]);
+      expect(controller.getAgentState(target).blocks).not.toContainEqual(expect.objectContaining({ promptId: 'stale' }));
+      expect(subscribe).toHaveBeenCalledOnce();
+      for (const [index, id] of others.entries()) {
+        expect(controller.getAgentState(id).transcriptReady).toBe(true);
+        expect(controller.getAgentState(id).blocks).toBe(before[index]!.blocks);
+        expect(controller.getAgentState(id).queuedPromptIds).toEqual(['stale']);
+        expect(controller.getAgentState(id).transcriptResetVersion).toBe(before[index]!.transcriptResetVersion);
+        expect(subscribe.mock.calls[0]![0].transcriptSince?.[id]).toEqual({ seq: 4, epoch: 'epoch-canonical' });
+      }
+    } finally { controller.close(); }
+  });
 
   it('refreshes session metadata when an externally submitted turn finishes', async () => {
     const { controller, client, flushAll } = await openTranscriptController();
@@ -5177,6 +5239,151 @@ describe('SessionController transcript authority', () => {
       expect.objectContaining({ promptId: 'p-edit', userMessageId: 'um-edit', queuedContent: [image] }),
     ]);
     controller.close();
+  });
+
+  it('keeps same-id receipts, queue edits, timing races and control slots on the addressed timeline', async () => {
+    const { controller, client, flushAll } = await openTranscriptController();
+    const branch = 'branch-a';
+    const receipt = (text: string, prompt_id = 'shared') => ({
+      prompt_id, user_message_id: `u-${prompt_id}`, content: [{ type: 'text' as const, text }], status: 'queued' as const, created_at: FIXED_AT,
+    });
+    try {
+      for (const agentId of ['main', branch]) {
+        controller.handleTranscript(resetEvent(agentId, emptySnapshot(), 1));
+        client.submitPrompt.mockResolvedValueOnce(receipt(agentId));
+        await controller.sendPrompt({ text: agentId, promptId: 'shared', agentId, appendTiming: 'tasks_done',
+          skills: [{ name: 'example' }], afterModelSwitch: 's' });
+      }
+      expect(client.submitPrompt).toHaveBeenLastCalledWith('session_test', expect.objectContaining({
+        agent_id: branch, delivery_mode: 'queue', prompt_id: 'shared', append_timing: 'tasks_done',
+        skills: [{ name: 'example' }], after_model_switch: 's',
+      }));
+      const branchState = () => controller.getAgentState(branch);
+      client.submitPrompt.mockResolvedValueOnce(receipt('tail', 'tail'));
+      await controller.sendPrompt({ text: 'tail', promptId: 'tail', agentId: branch });
+      await controller.holdQueued('shared', true, branch);
+      expect(client.holdPrompt).toHaveBeenCalledWith('session_test', 'shared', { held: true }, branch);
+      const order = ['\u0000model-switch:s', 'tail', '\u0000model-switch:s2', 'shared'];
+      client.movePrompt.mockResolvedValueOnce({ queued_prompt_ids: order });
+      await controller.moveQueued('tail', 1, branch);
+      expect(client.movePrompt).toHaveBeenCalledWith('session_test', 'tail', { target_index: 1 }, branch);
+      const edit = { ...receipt('edited'), revision: 3 };
+      client.replacePrompt.mockResolvedValueOnce(edit);
+      await controller.replaceQueued('shared', 'edited', [], undefined, branch);
+      expect(client.replacePrompt).toHaveBeenCalledWith('session_test', 'shared', { content: edit.content, replace_attachments: true }, branch);
+      const delayed = deferred<PromptSubmitResult>();
+      client.timingPrompt.mockReturnValueOnce(delayed.promise).mockResolvedValueOnce({ ...edit, revision: 4, append_timing: 'agent_idle' });
+      const mainWrite = controller.setQueuedTiming('shared', 'subagents_done');
+      await controller.setQueuedTiming('shared', 'agent_idle', branch);
+      expect(client.timingPrompt).toHaveBeenLastCalledWith('session_test', 'shared', { append_timing: 'agent_idle', expected_revision: 3 }, branch);
+      delayed.resolve({ ...receipt('main'), append_timing: 'subagents_done' });
+      await mainWrite;
+      controller.handleTranscript(opsEvent(branch, [{ op: 'meta.merge', meta: { activity: 'idle' } }], 2));
+      flushAll();
+      expect(controller.getState().queuedPromptMeta['shared']?.appendTiming).toBe('subagents_done');
+      expect(branchState().queuedPromptIds).toEqual(['tail', 'shared']);
+      expect(order.map(id => branchState().queuedPromptMeta[id]?.queuePosition)).toEqual([0, 1, 2, 3]);
+      expect(branchState().queuedPromptMeta['shared']).toMatchObject({ appendTiming: 'agent_idle', revision: 4 });
+      expect(await controller.readQueuedPromptContent('shared', undefined, branch)).toEqual(edit.content);
+      await controller.abortPrompt('shared', branch);
+      expect(client.abortPrompt).toHaveBeenCalledWith('session_test', 'shared', branch, true);
+      expect(branchState().queuedPromptIds).toEqual(['tail']);
+      expect(await controller.readQueuedPromptContent('shared', undefined, branch)).toBeUndefined();
+      expect(await controller.readQueuedPromptContent('shared')).toEqual(receipt('main').content);
+      expect(controller.getState().queuedPromptIds).toEqual(['shared']);
+    } finally { controller.close(); }
+  });
+
+  it('does not remove the main echo when a same-id branch steer is accepted or accelerated', async () => {
+    const { controller, client } = await openTranscriptController();
+    try {
+      for (const agentId of ['main', 'branch']) {
+        client.submitPrompt.mockResolvedValueOnce({ prompt_id: 'same', user_message_id: 'u', content: [{ type: 'text', text: agentId }], status: 'queued', created_at: FIXED_AT });
+        await controller.sendPrompt({ text: agentId, agentId, promptId: 'same' });
+      }
+      client.steerPrompt.mockResolvedValueOnce({ steered: false, delivery_state: 'accepted', prompt_ids: ['same'] });
+      await controller.steerQueued('same', 'branch');
+      expect(client.steerPrompt).toHaveBeenCalledWith('session_test', 'same', 'branch');
+      client.steerPrompts.mockResolvedValueOnce({ steered: false, delivery_state: 'accepted', prompt_ids: ['same'] });
+      await controller.accelerateSteer({ agentId: 'branch', promptIds: ['same'], expectedTurnId: 7 });
+      expect(controller.getPendingSteers('branch')).toMatchObject([{ promptId: 'same', phase: 'waiting', text: 'branch' }]);
+      expect(controller.getPendingSteers()).toEqual([]);
+      expect(await controller.readQueuedPromptContent('same')).toEqual([{ type: 'text', text: 'main' }]);
+      expect(await controller.readQueuedPromptContent('same', undefined, 'branch')).toEqual([{ type: 'text', text: 'branch' }]);
+    } finally { controller.close(); }
+  });
+
+  it('keeps the second client’s authoritative branch order across a delayed move receipt and later publications', async () => {
+    const { controller, client, flushAll } = await openTranscriptController();
+    const branch = 'branch-a';
+    const queued = (promptId: string, queuePosition: number) => ({
+      promptId, queuePosition, userMessageId: `m-${promptId}`, status: 'queued' as const, createdAt: FIXED_AT,
+      content: [{ type: 'text', text: promptId }],
+    });
+    const readOrder = () => {
+      const state = controller.getAgentState(branch);
+      const queueIndex = resolveModelSwitchQueueIndex('s', 1, state.queuedPromptMeta);
+      return { queueIndex, rows: mergeSessionQueueRows(queuedPromptPreviews(state), [{ operationId: 's', queueIndex }]) };
+    };
+    try {
+      controller.handleTranscript(resetEvent(branch, emptySnapshot({
+        prompts: [queued('p', 0), queued('q', 2)], meta: { modelSwitchQueuePositions: { s: 1 } },
+      }), 1));
+      flushAll();
+      const original = readOrder();
+      expect(original).toEqual({ queueIndex: 1, rows: [
+        { kind: 'message', promptId: 'p' }, { kind: 'modelSwitch', operationId: 's' }, { kind: 'message', promptId: 'q' },
+      ] });
+      const delayed = deferred<{ queued_prompt_ids: string[] }>();
+      client.movePrompt.mockReturnValueOnce(delayed.promise);
+      const move = controller.moveQueued('q', 0, branch);
+      controller.handleTranscript(opsEvent(branch, [
+        { op: 'prompt.upsert', prompt: queued('q', 0) }, { op: 'prompt.upsert', prompt: queued('p', 1) },
+        { op: 'meta.merge', meta: { modelSwitchQueuePositions: { s: 2 } } },
+      ], 2));
+      flushAll();
+      expect(readOrder().queueIndex).toBe(2);
+      controller.handleTranscript(opsEvent(branch, [
+        { op: 'prompt.upsert', prompt: queued('p', 0) }, { op: 'prompt.upsert', prompt: queued('q', 2) },
+        { op: 'meta.merge', meta: { modelSwitchQueuePositions: { s: 1 } } },
+      ], 3));
+      flushAll();
+      expect(readOrder()).toEqual(original);
+      delayed.resolve({ queued_prompt_ids: ['q', 'p', '\u0000model-switch:s'] });
+      await move;
+      const afterReceipt = readOrder();
+      controller.handleTranscript(opsEvent(branch, [{ op: 'meta.merge', meta: { activity: 'idle' } }], 4));
+      flushAll();
+      expect([afterReceipt, readOrder()]).toEqual([original, original]);
+    } finally { controller.close(); }
+  });
+
+  it('keeps an acknowledged canonical branch cancellation out of reads and subsequent projections before the WS abort', async () => {
+    const { controller, flushAll } = await openTranscriptController();
+    const branch = 'branch-a';
+    try {
+      for (const agentId of ['main', branch]) {
+        controller.handleTranscript(resetEvent(agentId, emptySnapshot({
+          prompts: [{ promptId: 'p', userMessageId: 'm', status: 'queued', queuePosition: 0, createdAt: FIXED_AT,
+            content: [{ type: 'text', text: agentId }] }], meta: { modelSwitchQueuePositions: { s: 1 } },
+        }), 1));
+      }
+      flushAll();
+      const read = () => controller.readQueuedPromptContent('p', undefined, branch);
+      expect(await read()).toEqual([{ type: 'text', text: branch }]);
+      expect(await controller.abortPrompt('p', branch)).toBe(true);
+      const afterAbort = await read();
+      controller.handleTranscript(opsEvent(branch, [{ op: 'meta.merge', meta: { activity: 'idle' } }], 2));
+      flushAll();
+      const state = controller.getAgentState(branch);
+      expect({ afterAbort, afterPublication: await read(), ids: state.queuedPromptIds, previews: queuedPromptPreviews(state),
+        switchIndex: resolveModelSwitchQueueIndex('s', 1, state.queuedPromptMeta) }).toEqual({
+        afterAbort: undefined, afterPublication: undefined, ids: [], previews: [], switchIndex: 0,
+      });
+      expect(state.blocks).not.toContainEqual(expect.objectContaining({ promptId: 'p' }));
+      expect(await controller.readQueuedPromptContent('p')).toEqual([{ type: 'text', text: 'main' }]);
+      expect(resolveModelSwitchQueueIndex('s', 1, controller.getState().queuedPromptMeta)).toBe(1);
+    } finally { controller.close(); }
   });
 
   it('moves a queued prompt through the transport and applies the returned order immediately', async () => {

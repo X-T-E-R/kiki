@@ -10,6 +10,10 @@ import { join } from 'node:path';
 
 import {
   ConfigTarget,
+  IAgentLLMRequesterService,
+  IAgentLoopService,
+  IModelCatalogMutationService,
+  ISessionActivityView,
   IConfigService,
   ISessionIndex,
   IBotService,
@@ -18,12 +22,16 @@ import {
   IInstantiationService,
   IThreadCommunicationService,
 } from '@kiki/agent-core-v2';
-import { expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { promiseGate, usePromptFixture } from '../../kap-server/test/helpers/promptFixture.js';
 import { getLiveSessionById } from '@kiki/agent-core-v2/app/sessionManager/sessionLookup';
 import { ISessionInteractionService } from '@kiki/agent-core-v2/session/interaction/interaction';
 import { ISessionMetadata } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetadata';
 
 import { startServer } from '../../kap-server/src/start.js';
+import * as snapshotReads from '../../kap-server/src/routes/snapshot.js';
+import { SessionController } from '../../session-core/src/session/sessionController.js';
+import { createSessionTransport } from '../../session-core/src/session/klientTransport.js';
 import { createKlient, HttpChannel } from '../src/transports/http/index.js';
 import { defineKlientConformance } from './helpers/conformance.js';
 import { TEST_CLIENT_IDENTITY } from './helpers/engine.js';
@@ -56,6 +64,107 @@ defineKlientConformance('http', async () => {
       await rm(homeDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     },
   };
+});
+
+describe('branch conversation commands', () => {
+  const fixture = usePromptFixture();
+
+  it('mutates a native branch queue and rewrites only its local message during KAP ordered-view bootstrap', async () => {
+    const server = fixture.server!;
+    const klient = createKlient({ endpoint: fixture.base, token: server.localOwnerToken });
+    const gate = promiseGate<void>();
+    try {
+      await server.core.accessor.get(IModelCatalogMutationService).updateModel('stub', { max_context_size: 100000 });
+      const id = await fixture.createSession(fixture.home!);
+      await fixture.createHeldMainAgent(id);
+      const { commands, view } = klient.session(id);
+      const { agent_id: agentId } = await commands.branch({ seed: 'verbatim' });
+      const session = getLiveSessionById(server.core.accessor, id)!;
+      const branch = session.accessor.get(IAgentLifecycleService).get(agentId)!;
+      branch.accessor.get(IAgentLoopService).hooks.onWillBeginStep.register('hold-branch', () => gate.promise);
+      vi.spyOn(branch.accessor.get(IAgentLLMRequesterService), 'start').mockReturnValue({
+        trace: { traceId: 'branch' },
+        result: Promise.resolve({ message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }], toolCalls: [] },
+          usage: { inputOther: 1, output: 1, inputCacheRead: 0, inputCacheCreation: 0 }, providerFinishReason: 'completed' }),
+      });
+      const submit = (prompt_id: string) => commands.submit({
+        agent_id: agentId, prompt_id, delivery_mode: 'queue', content: [{ type: 'text', text: prompt_id }],
+      });
+      const first = await submit('active');
+      expect(await submit('p')).toMatchObject({ agent_id: agentId, status: 'queued' });
+      await submit('q');
+      expect(await commands.hold('p', { held: true }, agentId)).toMatchObject({ held: true });
+      const content = [{ type: 'text' as const, text: 'edited' }];
+      const replaced = await commands.replace('p', { content }, agentId);
+      expect(replaced).toMatchObject({ agent_id: agentId, content });
+      expect(await commands.timing('p', { append_timing: 'tasks_done', expected_revision: replaced.revision }, agentId))
+        .toMatchObject({ agent_id: agentId, append_timing: 'tasks_done' });
+      expect(await commands.move('p', { target_index: 1 }, agentId)).toMatchObject({ queued_prompt_ids: ['q', 'p'] });
+      await commands.hold('p', { held: false }, agentId);
+      for (const p of ['p', 'q']) await commands.abort(p, agentId, true);
+      gate.resolve();
+      await vi.waitFor(() => expect(session.accessor.get(ISessionActivityView).state().busy).toBe(false), { timeout: 5000 });
+      const controller = new SessionController(createSessionTransport(klient), view, id);
+      const shellGate = promiseGate<void>();
+      const readShell = snapshotReads.assembleBrowseSnapshot;
+      const shell = vi.spyOn(snapshotReads, 'assembleBrowseSnapshot').mockImplementationOnce(async (...args) => {
+        const snapshot = await readShell(...args);
+        await shellGate.promise;
+        return snapshot;
+      });
+      const signals = vi.spyOn(controller, 'handleSignal');
+      const subscribe = vi.spyOn(view, 'subscribe');
+      try {
+        controller.retainAgentView('main', 'main', 'delta');
+        controller.retainAgentView('branch', agentId, 'delta');
+        const opening = controller.open();
+        const resets = (target: string) => signals.mock.calls.flatMap(([signal]) => signal.type === 'transcript' &&
+          signal.event.type === 'transcript.reset' && signal.event.agent_id === target ? [signal.event.cursor] : []);
+        await vi.waitFor(() => {
+          expect(resets('main')).toHaveLength(1);
+          expect(resets(agentId)).toHaveLength(1);
+          expect(controller.getState().transcriptReady).toBe(true);
+          expect(controller.getAgentState(agentId).transcriptReady).toBe(true);
+        }, { timeout: 5000 });
+        expect(shell).toHaveBeenCalledOnce();
+        expect(signals.mock.calls.some(([signal]) => signal.type === 'snapshot')).toBe(false);
+        const mainReadiness: boolean[] = [];
+        controller.subscribe(() => { mainReadiness.push(controller.getState().transcriptReady); });
+        const { as_of_seq: seq, epoch } = await view.snapshot();
+        const input = { content, operation_id: 'scoped-edit', expected_cursor: { seq, epoch } };
+        const edited = await commands.edit(first.user_message_id, input, agentId);
+        expect(edited).toMatchObject({ agent_id: agentId, prompt_id: 'scoped-edit', user_message_id: first.user_message_id, content });
+        await vi.waitFor(() => {
+          expect(resets(agentId).length).toBeGreaterThan(1);
+          expect(signals.mock.calls.some(([signal]) => signal.type === 'resyncRequired')).toBe(true);
+        }, { timeout: 5000 });
+        shellGate.resolve();
+        await opening;
+        await vi.waitFor(() => { expect(subscribe.mock.calls.length).toBeGreaterThan(1); }, { timeout: 5000 });
+        const events = signals.mock.calls.map(([signal]) => signal);
+        expect(events.filter(signal => signal.type === 'historyRewritten' || signal.type === 'resyncRequired'))
+          .toEqual([expect.objectContaining({ type: 'historyRewritten', agentId }), expect.objectContaining({ type: 'resyncRequired', reason: 'history_rewritten' })]);
+        expect(subscribe.mock.calls[1]![0].transcriptSince).toEqual({ main: resets('main')[0] });
+        expect(resets(agentId)[1]?.epoch).not.toBe(resets(agentId)[0]?.epoch);
+        await vi.waitFor(() => {
+          expect(signals.mock.calls.some(([signal]) => signal.type === 'ready')).toBe(true);
+          expect(controller.getAgentState(agentId).blocks).toContainEqual(expect.objectContaining({ kind: 'user', text: 'edited' }));
+          expect(controller.getAgentState(agentId).transcriptReady).toBe(true);
+          expect(controller.getState().transcriptReady).toBe(true);
+        }, { timeout: 5000 });
+        expect(mainReadiness).not.toContain(false);
+        expect(await commands.edit(first.user_message_id, input, agentId)).toEqual(edited);
+        expect((await view.transcript.page({ agentId: 'main' })).items).toEqual([]);
+      } finally {
+        shellGate.resolve();
+        shell.mockRestore();
+        controller.close();
+      }
+    } finally {
+      gate.resolve();
+      await klient.close();
+    }
+  });
 });
 
 it('reattaches cold archived child event watches after HTTP reconnect without restoring execution', async () => {
@@ -264,11 +373,11 @@ it('persona REST supports action suffixes and character-card import/export', asy
     const botService = server.core.accessor.get(IBotService);
     const personaStore = server.core.accessor.get(IPersonaStore);
     const manager = server.core.accessor.get(ISessionManager);
-    const sessionsBeforeFailure = manager.list().map((entry) => entry.id).sort();
+    const sessionsBeforeFailure = manager.list().map((entry) => entry.id).toSorted();
     const failedSave = vi.spyOn(personaStore, 'claimHomeSession').mockRejectedValueOnce(new Error('state persistence failed'));
     await expect(botService.ensureHomeSession(imported.snapshot.definition.id)).rejects.toThrow('state persistence failed');
     failedSave.mockRestore();
-    expect(manager.list().map((entry) => entry.id).sort()).toEqual(sessionsBeforeFailure);
+    expect(manager.list().map((entry) => entry.id).toSorted()).toEqual(sessionsBeforeFailure);
     expect((await personaStore.getState(imported.snapshot.definition.id)).homeSessionId).toBeUndefined();
     await botService.enable(imported.snapshot.definition.id);
     await expect(botService.resolve('@Example')).rejects.toThrow('ambiguous');
