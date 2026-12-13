@@ -12,6 +12,7 @@ import {
   buildContextCompactionShape,
   COMPACT_CARRIED_MEDIA_MAX_TOKENS,
   COMPACT_USER_MESSAGE_HEAD_TOKENS,
+  COMPACT_USER_MESSAGE_MAX_COUNT,
   COMPACT_USER_MESSAGE_MAX_TOKENS,
   createCompactionSummaryMessage,
   selectCompactionUserMessages,
@@ -826,7 +827,7 @@ describe('Agent context', () => {
       ]);
 
       expect(messages).toHaveLength(2);
-      expect(textOf(messages[0]!)).toBe('Host reminder without an XML prefix');
+      expect(textOf(messages[0]!)).toBe('<system-reminder>\nHost reminder without an XML prefix\n</system-reminder>');
       expect(textOf(messages[1]!)).toBe('Actual follow-up from the user');
     });
 
@@ -875,7 +876,7 @@ describe('Agent context', () => {
     });
     const zero: TokenEstimate = { text: () => 0, message: () => 0, messages: () => 0 };
 
-    it('keeps every user message without elision', () => {
+    it('still bounds retained inputs when the token estimator returns zero', () => {
       const messages = Array.from({ length: 300 }, (_, i) =>
         userMessage(`user ${i} ${'x'.repeat(400)}`),
       );
@@ -886,9 +887,9 @@ describe('Agent context', () => {
         COMPACT_USER_MESSAGE_HEAD_TOKENS,
         zero.message,
       );
-      expect(zeroed.elided).toBe(false);
-      expect(zeroed.head).toHaveLength(0);
-      expect(zeroed.tail).toHaveLength(messages.length);
+      expect(zeroed.elided).toBe(true);
+      expect(zeroed.head).toEqual(messages.slice(0, 1));
+      expect(zeroed.tail).toEqual(messages.slice(1 - COMPACT_USER_MESSAGE_MAX_COUNT));
 
       expect(selectCompactionUserMessages(messages).elided).toBe(true);
     });

@@ -1228,6 +1228,7 @@ describe('FullCompaction', () => {
 
   it('recovers from an image-format rejection with a media-stripped resend', async () => {
     let attempts = 0;
+    const mediaAttempts: string[][] = [];
     let sawMedia = false;
     let sawStrippedResend = false;
     const generate: GenerateFn = async (_provider, _system, _tools, history) => {
@@ -1235,6 +1236,7 @@ describe('FullCompaction', () => {
       const hasMedia = history.some((message) =>
         message.content.some((part) => part.type === 'image_url' || part.type === 'video_url'),
       );
+      mediaAttempts.push(history.flatMap(message => message.content.flatMap(part => part.type === 'image_url' || part.type === 'video_url' ? [part.type] : [])));
       if (hasMedia) {
         sawMedia = true;
         throw new APIStatusError(400, 'unsupported image format: image/avif');
@@ -1257,7 +1259,8 @@ describe('FullCompaction', () => {
     await compacted;
     await completed;
 
-    expect(attempts).toBe(2);
+    expect(mediaAttempts).toEqual([['image_url', 'video_url'], ['video_url'], []]);
+    expect(attempts).toBe(3);
     expect(sawMedia).toBe(true);
     expect(sawStrippedResend).toBe(true);
     await ctx.expectResumeMatches();
@@ -2534,6 +2537,11 @@ describe('FullCompaction', () => {
 
     ctx.mockNextResponse({ type: 'text', text: 'Auto compacted summary.' });
     ctx.mockNextResponse({ type: 'text', text: 'I can answer after compaction.' });
+    let expectedTokens = 0;
+    ctx.get(IAgentFullCompactionService).hooks.onWillCompact.register('measure-original', async (_task, next) => {
+      expectedTokens = await fixtureRequestTokens(ctx, []) + ctx.tokenCounting.estimateMessages(ctx.context.get());
+      await next();
+    });
     await ctx.rpc.prompt({ input: [{ type: 'text', text: 'Answer after compacting' }] });
 
     const events = await ctx.untilTurnEnd();
@@ -2563,7 +2571,12 @@ describe('FullCompaction', () => {
     expect(eventIndex(events, 'full_compaction.complete')).toBeLessThan(
       eventIndex(events, 'turn.step.started'),
     );
-    expect(ctx.llmInputs()).toMatchInlineSnapshot(`
+    const snapshot = ctx.llmInputs();
+    const inputs = snapshot.inputs.map(call => ({ ...call, history: call.history.map(message => ({ ...message,
+      content: message.content.map(part => part.type === 'text' && part.text.startsWith('<system-reminder>\nAgentRun dispatch directory ')
+        ? { ...part, text: '<dispatch-directory>' } : part),
+    })) }));
+    expect({ ...snapshot, inputs }).toMatchInlineSnapshot(`
       call 1:
         system: <system-prompt>
         tools: AgentRun, Cron, EnterPlanMode, ExitPlanMode
@@ -2575,6 +2588,7 @@ describe('FullCompaction', () => {
           user: text "recent user three"
           assistant: text "recent assistant three"
           user: text "Answer after compacting"
+          user: text "<dispatch-directory>"
           user: text <compaction-instruction>
 
       call 2:
@@ -2585,12 +2599,13 @@ describe('FullCompaction', () => {
           user: text "recent user three"
           assistant: text "recent assistant three"
           user: text "Answer after compacting"
+          user: text "<dispatch-directory>"
     `);
     expect(records).toContainEqual({
       event: 'compaction_finished',
       properties: expect.objectContaining({
         source: 'auto',
-        tokens_before: await fixtureRequestTokens(ctx, [...THREE_EXCHANGE_TEXT, 'Answer after compacting']),
+        tokens_before: expectedTokens,
         tokens_after: expect.any(Number),
         compacted_count: 4,
         retry_count: 0,
@@ -2896,7 +2911,7 @@ describe('FullCompaction', () => {
     expect(eventIndex(events, 'compaction.started')).toBe(-1);
     expect(ctx.llmCalls).toHaveLength(1);
     expect(ctx.llmCalls[0]?.history.map(messageText)).toContain('old assistant one');
-    expect(messageText(ctx.llmCalls[0]?.history.at(-1))).toBe('small prompt');
+    expect(ctx.llmCalls[0]?.history.map(message => normalizeInputText(messageText(message)))).toEqual(['old user one', 'old assistant one', 'small prompt', '<dispatch-directory>']);
     await ctx.expectResumeMatches();
   }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
 
@@ -3305,6 +3320,66 @@ describe('FullCompaction', () => {
     await ctx.expectResumeMatches();
   }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
 
+  it.each(['relay', 'summarize'] as const)('reserves one rearm of the runtime, directory and plugin sections in %s', async strategy => {
+    const ctx = testAgent();
+    ctx.configure({ provider: CATALOGUED_PROVIDER, modelCapabilities: CATALOGUED_MODEL_CAPABILITIES });
+    await ctx.ready;
+    const reminders = ['runtime_snapshot', 'capability_delta', 'plugin_prompt_sections'].map((variant, index) => {
+      const text = 'x'.repeat([26_000, 23_000, 8_000][index]!);
+      const disclosure = variant === 'capability_delta' ? { parts: [{ variant: 'agent_profile_changes', content: text }] } : undefined;
+      return { role: 'user' as const, origin: { kind: 'injection' as const, variant, disclosure }, content: [{ type: 'text' as const, text }], toolCalls: [] };
+    });
+    ctx.context.append(...reminders);
+    ctx.appendExchange(1, 'request one', 'first answer', 30_000);
+    ctx.appendExchange(2, 'request two', 'second answer', 40_000);
+    ctx.mockNextResponse({ type: 'text', text: 'Carry this task forward.' });
+    const service = ctx.get(IAgentFullCompactionService);
+    expect(service.begin({ source: 'manual', strategy })).toBe(true);
+    const result = await service.compacting!.promise;
+    const tokens = ctx.get(IAgentTokenCountingService);
+    const reserve = tokens.estimateMessages(reminders);
+    expect(result.tokensAfter).toBeGreaterThanOrEqual(reserve);
+    expect(tokens.get().size).toBe(result.tokensAfter);
+    ctx.context.append(...reminders);
+    expect(tokens.get().size).toBe(result.tokensAfter);
+    const records = await ctx.persistedWireRecords();
+    expect(records.findLast(record => record.type === 'token_counting.rebased')).toMatchObject({ tokens: result.tokensAfter, measured: false });
+    await ctx.expectResumeMatches();
+  });
+
+  it('finishes the same turn after two low-release automatic summaries at a tight threshold', async () => {
+    let steps = 0;
+    let summaries = 0;
+    const generate: GenerateFn = async (_provider, _system, _tools, history, callbacks) => {
+      if (history.at(-1)?.content.some(part => part.type === 'text' && part.text.includes('first-person handoff note'))) {
+        summaries++;
+        return { ...textResult(`Growing handoff ${summaries} ${'x'.repeat(160_000 + summaries * 32_000)}`), usage: null };
+      }
+      if (++steps > 6) return textResult('Finished the task.');
+      const call = { type: 'function' as const, id: `work-${steps}`, name: 'Work', arguments: '{}' };
+      const text = `Step ${steps}`;
+      await callbacks?.onMessagePart?.({ type: 'text', text });
+      await callbacks?.onMessagePart?.({ ...call });
+      return { ...textResult(text), finishReason: 'tool_calls', rawFinishReason: 'tool_calls',
+        message: { role: 'assistant', content: [{ type: 'text', text }], toolCalls: [call] },
+        usage: { inputOther: 140_000, output: 100, inputCacheRead: 0, inputCacheCreation: 0 } };
+    };
+    const ctx = testAgent({ generate });
+    ctx.configure({ provider: CATALOGUED_PROVIDER, modelCapabilities: CATALOGUED_MODEL_CAPABILITIES, tools: ['Work'] });
+    ctx.get(IAgentProfileService).update({ activeToolNames: ['Work'] });
+    ctx.get(IAgentFullCompactionService).setAutoCompactOverride(64_000);
+    ctx.get(IAgentToolRegistryService).register({ name: 'Work', foregroundPolicy: 'instant', description: 'Continue work.',
+      parameters: { type: 'object', properties: {} },
+      resolveExecution: () => ({ approvalRule: 'Work', execute: async () => ({ output: 'y'.repeat(12_000) }) }) });
+    ctx.appendExchange(1, 'original task', 'initial reply', 100_000);
+    await ctx.rpc.prompt({ input: [{ type: 'text', text: 'Continue work' }] });
+    const events = await ctx.untilTurnEnd();
+    expect(steps).toBe(7);
+    expect(summaries).toBe(2);
+    expect(countEvents(events, 'compaction.completed')).toBe(2);
+    expect(events).toContainEqual(expect.objectContaining({ event: 'turn.ended', args: expect.objectContaining({ reason: 'completed' }) }));
+  }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
+
   it('does not spiral into repeat proactive compactions after a provider-measured rebase, but still compacts on real growth and recovers overflow', async () => {
     const compactionsAtCallStart: number[] = [];
     const finalCallTexts: string[] = [];
@@ -3438,11 +3513,13 @@ describe('FullCompaction', () => {
           "user: old user one",
           "assistant: old assistant one",
           "user: Retry after provider overflow",
+          "user: <dispatch-directory>",
         ],
         [
           "user: old user one",
           "assistant: old assistant one",
           "user: Retry after provider overflow",
+          "user: <dispatch-directory>",
           "user: <compaction-instruction>",
         ],
         [
@@ -3458,6 +3535,7 @@ describe('FullCompaction', () => {
 
       Apply Standing directives at their recorded scope; a later human change supersedes an older value. Treat User input since notes as the user's own words — apply any rule or correction in it unless later revoked. Peer/agent receipts are evidence, not human preferences. Check these before choosing models, profiles, or irreversible actions.",
           "user: Retry after provider overflow",
+          "user: <dispatch-directory>",
         ],
       ]
     `);
@@ -4224,6 +4302,7 @@ describe('FullCompaction', () => {
 
       Apply Standing directives at their recorded scope; a later human change supersedes an older value. Treat User input since notes as the user's own words — apply any rule or correction in it unless later revoked. Peer/agent receipts are evidence, not human preferences. Check these before choosing models, profiles, or irreversible actions.",
           "user: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+          "user: <dispatch-directory>",
         ],
       ]
     `);
@@ -4642,6 +4721,7 @@ function inputHistorySnapshot(history: readonly Message[]): string[] {
 }
 
 function normalizeInputText(text: string): string {
+  if (text.startsWith('<system-reminder>\nAgentRun dispatch directory ')) return '<dispatch-directory>';
   return text.includes('first-person handoff note') ? '<compaction-instruction>' : text;
 }
 

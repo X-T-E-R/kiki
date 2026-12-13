@@ -11,6 +11,7 @@ export interface TokenAnchor {
   readonly length: number;
   readonly tokens: number;
   readonly measured: boolean;
+  readonly rearmTokens?: number;
 }
 
 export interface TokenCountingState {
@@ -34,7 +35,7 @@ export class TokenCountingTruncated extends Event2<z.infer<typeof sizeSchema>> {
 }
 export interface TokenCountingTruncated extends z.infer<typeof sizeSchema> {}
 
-const rebaseSchema = sizeSchema.extend({ measured: z.boolean() });
+const rebaseSchema = sizeSchema.extend({ measured: z.boolean(), rearmTokens: z.number().int().nonnegative().optional() });
 
 export class TokenCountingRebased extends Event2<z.infer<typeof rebaseSchema>> {
   static override readonly type = 'token_counting.rebased';
@@ -75,7 +76,7 @@ export const tokenCountingKey = defineState(
   .on(TokenCountingRebased, (s, e, ctx) => {
     const length = normalizeAnchorLength(e.length);
     const tokens = sanitizeTokenCount(e.tokens);
-    const anchors: TokenAnchor[] = [{ length, tokens, measured: e.measured }];
+    const anchors: TokenAnchor[] = [{ length, tokens, measured: e.measured, rearmTokens: e.rearmTokens }];
     if (!(s.tokens === tokens && anchorsEqual(s.anchors, anchors))) {
       s.anchors = anchors;
       s.tokens = tokens;

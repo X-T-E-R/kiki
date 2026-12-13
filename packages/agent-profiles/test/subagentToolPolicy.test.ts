@@ -31,16 +31,32 @@ describe('subagent tool defaults', () => {
     expect(isSubagentToolAllowed({ allowedTools: ['mcp__browser__*'] }, name, 'mcp', 'opt-in')).toBe(false);
   });
 
-  it('keeps browser__ego_run opt-in and ignores browser wildcards and Bash', () => {
+  it('keeps browser__ego_run opt-in through browser__* and exact names but ignores Bash and lone stars', () => {
     const name = 'browser__ego_run';
+    const remote = 'browser__remote_macbook_air__ego_run';
     expect(subagentToolDefault(name)).toBe('opt-in');
+    expect(subagentToolDefault(remote)).toBe('opt-in');
     expect(isSubagentToolAllowed({}, name)).toBe(false);
-    expect(isSubagentToolAllowed({ allowedTools: ['browser__*'] }, name)).toBe(false);
     expect(isSubagentToolAllowed({ allowedTools: ['Bash'] }, name)).toBe(false);
     expect(isSubagentToolAllowed({ explicitProfileTools: ['*'] }, name)).toBe(false);
+    expect(isSubagentToolAllowed({ allowedTools: ['*'] }, remote)).toBe(false);
     expect(isSubagentToolAllowed({ allowedTools: [name] }, name)).toBe(true);
     expect(isSubagentToolAllowed({ explicitProfileTools: [name] }, name)).toBe(true);
+    expect(isSubagentToolAllowed({ allowedTools: ['browser__*'] }, name)).toBe(true);
+    expect(isSubagentToolAllowed({ explicitProfileTools: ['browser__*'] }, remote)).toBe(true);
     expect(isSubagentToolAllowed({ allowedTools: ['browser__*'] }, 'browser__codex_browser_js')).toBe(true);
+  });
+
+  it('allows explicit plugin patterns for a contributed opt-in default, not a blanket tools list', () => {
+    const name = 'plugin__kiki_cua__cua_observe';
+    expect(isSubagentToolAllowed({}, name, 'plugin', 'opt-in')).toBe(false);
+    expect(isSubagentToolAllowed({ explicitProfileTools: ['*'] }, name, 'plugin', 'opt-in')).toBe(false);
+    expect(isSubagentToolAllowed({ allowedTools: ['*'] }, name, 'plugin', 'opt-in')).toBe(false);
+    expect(isSubagentToolAllowed({ explicitProfileTools: ['plugin__kiki_cua__*'] }, name, 'plugin', 'opt-in')).toBe(true);
+    expect(isSubagentToolAllowed({ allowedTools: ['plugin__*'] }, name, 'plugin', 'opt-in')).toBe(true);
+    expect(isSubagentToolAllowed({ allowedTools: [name] }, name, 'plugin', 'opt-in')).toBe(true);
+    expect(isSubagentToolAllowed({ allowedTools: ['plugin__kiki_media__*'] }, name, 'plugin', 'opt-in')).toBe(false);
+    expect(isSubagentToolAllowed({ allowedTools: ['plugin__kiki_cua__*'] }, 'plugin__kiki_media__generate', 'plugin', 'opt-in')).toBe(false);
   });
 
   it('preserves MCP, user and unknown extension defaults', () => {

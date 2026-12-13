@@ -24,6 +24,7 @@ export interface ContextCompactionInput {
    *  the `tokensAfter` fallback so the result stays on the same full-request
    *  basis as the measured exchange anchors. */
   readonly requestOverheadTokens?: number;
+  readonly rearmTokens?: number;
   readonly keptUserMessageCount?: number;
   readonly keptHeadUserMessageCount?: number;
   readonly appendedInjectionCount?: number;

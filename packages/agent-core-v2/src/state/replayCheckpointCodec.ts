@@ -106,7 +106,9 @@ export function encodeReplayCheckpointGraph(value: unknown): ReplayCheckpointGra
   return step.value;
 }
 
-export async function encodeReplayCheckpointGraphAsync(value: unknown): Promise<ReplayCheckpointGraph> {
+export function encodeReplayCheckpointGraphAsync(value: unknown): Promise<ReplayCheckpointGraph>;
+export function encodeReplayCheckpointGraphAsync(value: unknown, stable: () => boolean): Promise<ReplayCheckpointGraph | undefined>;
+export async function encodeReplayCheckpointGraphAsync(value: unknown, stable?: () => boolean): Promise<ReplayCheckpointGraph | undefined> {
   const graph = checkpointGraph(value);
   let deadline = performance.now() + 4;
   let steps = 0;
@@ -114,6 +116,7 @@ export async function encodeReplayCheckpointGraphAsync(value: unknown): Promise<
   while (!step.done) {
     if (++steps % 64 === 0 && performance.now() >= deadline) {
       await new Promise<void>((resolve) => { setImmediate(resolve); });
+      if (stable?.() === false) return undefined;
       deadline = performance.now() + 4;
     }
     step = graph.next();

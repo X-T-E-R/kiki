@@ -1,4 +1,4 @@
-import { isToolActive, isToolExplicitlyNamed, isMcpToolName, isBrowserOperationToolName, isEgoHostScriptToolName, isRemoteBrowserToolName, type ToolSource } from './toolPolicy';
+import { isToolActive, isToolExplicitlyNamed, isBrowserOperationToolName, isEgoHostScriptToolName, isRemoteBrowserToolName, type ToolSource } from './toolPolicy';
 
 export const SUBAGENT_OPT_IN_TOOL_NAMES = [
   'AskUserQuestion', 'Cron', 'CronCreate', 'CronDelete', 'CronList',
@@ -60,9 +60,10 @@ export function isSubagentToolAllowed(
   const access = defaultAccess ?? baseAccess;
   if (access === 'allowed') return true;
   const explicitlyAllows = (tools: readonly string[] | undefined): boolean => {
-    if (source !== 'mcp') return isToolExplicitlyNamed(tools, name, source);
-    const patterns = tools?.filter(isMcpToolName);
-    return patterns !== undefined && patterns.length > 0 && isToolActive({ tools: patterns }, name, source);
+    if (source !== 'mcp' && source !== 'plugin') return isToolExplicitlyNamed(tools, name, source);
+    if (tools === undefined) return false;
+    const granted = tools.filter((pattern) => pattern !== '*');
+    return granted.length > 0 && isToolActive({ tools: granted }, name, source);
   };
   return explicitlyAllows(policy.allowedTools) || explicitlyAllows(policy.explicitProfileTools);
 }

@@ -12,7 +12,7 @@ import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { ILogService } from '#/_base/log/log';
 import { defineState } from '#/state/state';
 import { renderPrompt } from "@kiki/agent-profiles/renderPrompt";
-import { buildCompactionSummaryText, buildContextCompactionShape, isRealUserInput } from '#/agent/contextMemory/compactionHandoff';
+import { buildCompactionSummaryText, buildContextCompactionShape, estimateCompactionRearm, isRealUserInput } from '#/agent/contextMemory/compactionHandoff';
 import { trimToSettledContextMessages } from '#/agent/contextMemory/settledTrim';
 import { IAgentContextMemoryService, type ContextCompactionInput } from '#/agent/contextMemory/contextMemory';
 import type { ContextMessage } from '#/agent/contextMemory/types';
@@ -224,6 +224,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
   private pendingManualBeginTime: number | undefined;
   private pendingProactiveRenewal: PendingProactiveRenewal | null = null;
   private compactedHistoryLength: number | null = null;
+  private consecutiveLowReleases = 0;
 
   constructor(
     @IAgentContextMemoryService private readonly context: IAgentContextMemoryService,
@@ -855,7 +856,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
   ): boolean {
     try {
       const tokenCount = this.validateCompactionStart(data.source, overflowRecovery !== undefined || proactiveRenewal !== undefined);
-      if (!this.reserveCompactionSlot(data.source)) {
+      if (overflowRecovery === undefined && !this.reserveCompactionSlot(data.source)) {
         const cleanup = quiescence?.dispose();
         if (isPromiseLike(cleanup)) Promise.resolve(cleanup).catch(onUnexpectedError);
         return false;
@@ -893,9 +894,10 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     if (source === 'manual') {
       this.compactionCountInTurn = 0;
     } else {
+      if (this.compactionCountInTurn >= this.strategy.maxCompactionPerTurn) return false;
       this.compactionCountInTurn += 1;
     }
-    return this.compactionCountInTurn <= this.strategy.maxCompactionPerTurn;
+    return true;
   }
 
   private validateCompactionStart(source: CompactionBeginData['source'], overflowRecovery = false): number {
@@ -1048,6 +1050,8 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     } catch (error) {
       this.log.error('failed to refresh system prompt after compaction', { error });
     }
+    this.consecutiveLowReleases = active.trigger === 'auto' && result.tokensAfter >= 0.95 * result.tokensBefore
+      ? this.consecutiveLowReleases + 1 : 0;
     this.lastCompactedTokenCount = result.tokensAfter;
     this.compactedHistoryLength = this.context.get().length;
     if (!this.markCompleted(active)) throw compactionCancelledReason(active);
@@ -1110,6 +1114,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     this.compactionCountInTurn = 0;
     this.lastCompactedTokenCount = null;
     this.compactedHistoryLength = null;
+    this.consecutiveLowReleases = 0;
     this.consecutiveOverflowCompactions = 0;
     this.pendingProactiveRenewal = null;
   }
@@ -1121,7 +1126,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     const beforeLength = this.context.get().length;
     let didStartCompaction: boolean;
     try {
-      didStartCompaction = this.beginAutoCompaction(true, { attempt: this.consecutiveOverflowCompactions });
+      didStartCompaction = this.begin({ source: 'auto' }, { attempt: this.consecutiveOverflowCompactions });
     } catch (error) {
       if (isError2(error) && error.code === ErrorCodes.COMPACTION_UNABLE) {
         throw new Error2(
@@ -1221,7 +1226,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
       }
     }
     if (this.strategy.checkAfterStep) {
-      this.checkAutoCompaction(false);
+      this.checkAutoCompaction();
     }
   }
 
@@ -1313,8 +1318,9 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     );
   }
 
-  private checkAutoCompaction(throwOnLimit = true): boolean {
+  private checkAutoCompaction(): boolean {
     if (this._compacting) return true;
+    if (this.consecutiveLowReleases >= 2 || this.compactionCountInTurn >= this.strategy.maxCompactionPerTurn) return false;
     this.foldReemittedRemindersIntoCompactionBaseline();
     if (
       this.lastCompactedTokenCount !== null &&
@@ -1323,8 +1329,9 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
       return false;
     }
     if (!this.strategy.shouldCompact(this.tokenCountWithPending())) return false;
-    if (this.compactedHistoryLength !== null && !this.repeatCompactionGrowthSatisfied()) return false;
-    return this.beginAutoCompaction(throwOnLimit);
+    if (this.compactedHistoryLength !== null && (!this.repeatCompactionGrowthSatisfied() ||
+      this.strategy.computeCompactCount(this.context.get(), 'auto', false) <= 0)) return false;
+    return this.begin({ source: 'auto' });
   }
 
   private foldReemittedRemindersIntoCompactionBaseline(): void {
@@ -1341,20 +1348,6 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     const history = this.context.get();
     if (history.length <= boundary) return false;
     return history.slice(boundary).every((message) => message.origin?.kind === 'injection');
-  }
-
-  private beginAutoCompaction(throwOnLimit = true, overflowRecovery?: { readonly attempt: number }): boolean {
-    if (this._compacting) return true;
-    const maxCompactions = this.strategy.maxCompactionPerTurn;
-    if (this.compactionCountInTurn >= maxCompactions) {
-      if (throwOnLimit) {
-        throw new Error2(ErrorCodes.CONTEXT_OVERFLOW, `Compaction limit exceeded (${String(maxCompactions)})`, {
-          details: { maxCompactions },
-        });
-      }
-      return false;
-    }
-    return this.begin({ source: 'auto' }, overflowRecovery);
   }
 
   private async block(signal?: AbortSignal, turnId?: number): Promise<void> {
@@ -1772,6 +1765,8 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     const startedAt = Date.now();
     const originalHistory = [...this.context.get()];
     const tokensBefore = this.requestTokens(originalHistory);
+    const rearmTokens = estimateCompactionRearm(originalHistory, message => this.tokenCounting.estimateMessage(message));
+    const requestOverheadTokens = this.requestTokens([]) + rearmTokens;
     const proactive = active.proactiveRenewal;
     let retryCount = 0;
     let requestAttempts = 0;
@@ -1876,7 +1871,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
         const result = await this.commitCompaction(active, {
           summary: relaySummary, contextSummary: relaySummary, compactedCount: compactCount, tokensBefore,
           appendedInjectionCount: countAppendedInjections(this.context.get(), originalHistory.length),
-          requestOverheadTokens: this.requestTokens([]), strategy: 'relay', shapeVersion: 1,
+          requestOverheadTokens, rearmTokens, strategy: 'relay', shapeVersion: 1,
           reasonCodes: relayReasons,
         });
         this.telemetry.track2('compaction_finished', {
@@ -1889,7 +1884,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
       }
       const relayShape = {
         compactedCount: compactCount, tokensBefore,
-        requestOverheadTokens: relaySummary === undefined ? 0 : this.requestTokens([]),
+        requestOverheadTokens, rearmTokens,
         appendedInjectionCount: proactive ? countAppendedInjections(this.context.get(), originalHistory.length) : undefined,
       };
       const projected = relaySummary === undefined ? 0 : buildContextCompactionShape(
@@ -2110,7 +2105,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
             windowEpoch: epoch, strategy: 'auto', threshold: autoCompact.tokens,
             projectedTokens: buildContextCompactionShape(originalHistory, {
               summary: rescueSummary, compactedCount: targetCompactCount, tokensBefore,
-              requestOverheadTokens: this.requestTokens([]),
+              requestOverheadTokens,
             }).tokensAfter,
             instruction: customInstruction,
             historyAvailable: historyToolAvailable('HistoryRead'),
@@ -2130,7 +2125,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
         attemptedStrategy = 'relay';
         const result = await this.commitCompaction(active, { summary, contextSummary: summary, compactedCount: targetCompactCount,
           tokensBefore, appendedInjectionCount: countAppendedInjections(this.context.get(), originalHistory.length),
-          requestOverheadTokens: this.requestTokens([]), strategy: 'relay', shapeVersion: 1,
+          requestOverheadTokens, rearmTokens, strategy: 'relay', shapeVersion: 1,
           reasonCodes: rescueReasons, fallbackFrom: 'summarize' });
         this.telemetry.track2('compaction_finished', { source: data.source, turn_id: active.originTurnId,
           tokens_before: result.tokensBefore, tokens_after: result.tokensAfter, duration_ms: Date.now() - startedAt,
@@ -2168,7 +2163,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
         summaryOutputTokens: attempt.summaryOutputTokens,
         summaryAddedTokens: attempt.summaryOutputTokens === undefined ? undefined : Math.max(0,
           this.tokenCounting.estimateText(contextSummary) - this.tokenCounting.estimateText(attempt.summary)),
-        requestOverheadTokens: this.requestTokens([]),
+        requestOverheadTokens, rearmTokens,
         droppedCount: droppedCount === 0 ? undefined : droppedCount,
         strategy: 'summarize',
         shapeVersion: 1,

@@ -131,6 +131,37 @@ describe('relay-v1 zero-model contract', () => {
     expect(relay).not.toContain('tool_call_id');
   });
 
+  it('bounds a hundred short unreviewed inputs across live and replayed renewals', () => {
+    const original = Array.from({ length: 100 }, (_, turnId) => ({
+      ...user(`chat-${turnId}: keep this requirement until review.`), source: { turnId },
+    }));
+    const legacy = applyContextCompactionRecord(original, {
+      summary: 'legacy', shapeVersion: 1, compactedCount: original.length, keptUserMessageCount: 100,
+    });
+    expect(legacy.slice(0, -1)).toEqual(original);
+    let history: readonly ContextMessage[] = original;
+    for (let epoch = 0; epoch < 12; epoch++) {
+      const latest = `New human instruction for window ${epoch}.`;
+      history = [...history, { ...user(latest), source: { turnId: 100 + epoch } }];
+      const summary = renderRelay({ ...input, history, compactCount: history.length, meta: undefined, epoch });
+      expect(summary).toContain(latest);
+      expect(summary.match(/chat-99:/g)).toHaveLength(1);
+      expect(summary).toContain(`HistoryRead {turn:${100 + epoch}}`);
+      if (epoch > 0) {
+        expect(summary.length).toBeLessThan(6_000);
+        expect(summary).toContain('## Pending handoff reviews');
+        expect(summary).not.toContain('chat-23:');
+      }
+      const shape = buildContextCompactionShape(history, { summary, compactedCount: history.length, tokensBefore: 1_000 });
+      expect(shape.keptUserMessageCount).toBeLessThanOrEqual(16);
+      expect(shape.messages[0]).toEqual(original[0]);
+      expect(shape.messages.at(-2)).toEqual(history.at(-1));
+      expect(shape.messages[1]?.origin).toMatchObject({ kind: 'injection', variant: 'compaction_elision' });
+      expect(applyContextCompactionRecord(history, { ...shape, shapeVersion: 1 })).toEqual(shape.messages);
+      history = shape.messages;
+    }
+  });
+
   it('does not retire unreviewed human constraints after a next-only write or two renewals', () => {
     const original = { ...user('Do not publish until approval.'), source: { turnId: 5, ref: 'human-rule-ref' } };
     const legacyMeta = { rev: 2, hash: 'new-next', writtenTurn: 6, writtenStep: 't6.1', coveredMessageId: 'toolcall:notes', windowEpoch: 0 };

@@ -278,12 +278,17 @@ describe('browser__ego_run host execution', () => {
     expect(isToolActiveComposed({ profile: { tools: [name], executionRestriction: 'research-readonly' } }, name)).toBe(false);
   });
 
-  it('still requires the exact browser__ego_run name before a subagent can use it', () => {
+  it('still requires a browser-domain opt-in or the exact name before a subagent can use it', () => {
+    expect(isToolActiveComposed({
+      profile: { tools: ['Bash'] },
+      subagent: { allowedTools: ['Bash', '*'] },
+      subagentDefault: 'opt-in',
+    }, name)).toBe(false);
     expect(isToolActiveComposed({
       profile: { tools: ['Bash'] },
       subagent: { allowedTools: ['Bash', 'browser__*', '*'] },
       subagentDefault: 'opt-in',
-    }, name)).toBe(false);
+    }, name)).toBe(true);
     expect(isToolActiveComposed({
       profile: { tools: ['Bash'] },
       subagent: { allowedTools: [name] },
@@ -295,6 +300,34 @@ describe('browser__ego_run host execution', () => {
     expect(isToolActive({ tools: ['*'], disabledToolGroups: ['browser' as const] }, name)).toBe(false);
     expect(isToolActiveComposed({ profile: { tools: ['*'], disabledToolGroups: ['browser' as const] } }, name)).toBe(false);
     expect(isToolActiveComposed({ profile: { tools: [name], disabledToolGroups: ['browser' as const] } }, name)).toBe(true);
+  });
+
+  it('treats browser__* as the browser-domain opt-in for ego scripts in composed evaluation', () => {
+    expect(isToolActiveComposed({ profile: { tools: ['browser__*'] } }, name)).toBe(false);
+    expect(isToolActiveComposed({ profile: { tools: ['browser__*', 'Bash'], disallowedTools: ['Bash'] } }, name)).toBe(false);
+    expect(isToolActiveComposed({ profile: { tools: ['browser__*', 'Bash'] } }, name)).toBe(true);
+    expect(isToolActiveComposed({ profile: { tools: ['*', 'BrowserConnections', 'BrowserTabs', 'browser__*'] } }, name)).toBe(true);
+    expect(isToolActiveComposed({ profile: { tools: [name] } }, name)).toBe(true);
+    expect(isToolActiveComposed({ profile: { tools: [name], executionRestriction: 'research-readonly' } }, name)).toBe(false);
+  });
+
+  it('requires a real browser opt-in for subagents because a lone star never grants the browser domain', () => {
+    const base = { profile: { tools: ['*'] }, subagentDefault: 'opt-in' as const };
+    expect(isToolActiveComposed({ ...base, subagent: { allowedTools: ['*'] } }, name)).toBe(false);
+    expect(isToolActiveComposed({ ...base, subagent: { allowedTools: ['Bash'] } }, name)).toBe(false);
+    expect(isToolActiveComposed({ ...base, subagent: { allowedTools: ['browser__*'] } }, name)).toBe(true);
+    expect(isToolActiveComposed({ ...base, subagent: { explicitProfileTools: ['browser__*'] } }, name)).toBe(true);
+    expect(isToolActiveComposed({ ...base, subagent: { allowedTools: ['browser__*'] } }, 'browser__codex_browser_js')).toBe(true);
+  });
+
+  it('requires a real plugin pattern for opt-in plugin subagent tools because a lone star never opts in', () => {
+    const pluginName = 'plugin__kiki_cua__cua_observe';
+    const base = { profile: { tools: ['*'] }, subagentDefault: 'opt-in' as const };
+    expect(isToolActiveComposed({ ...base, subagent: { allowedTools: ['*'] } }, pluginName, 'plugin')).toBe(false);
+    expect(isToolActiveComposed({ ...base, subagent: { allowedTools: ['plugin__kiki_media__*'] } }, pluginName, 'plugin')).toBe(false);
+    expect(isToolActiveComposed({ ...base, subagent: { allowedTools: ['plugin__kiki_cua__*'] } }, pluginName, 'plugin')).toBe(true);
+    expect(isToolActiveComposed({ ...base, subagent: { allowedTools: ['plugin__*'] } }, pluginName, 'plugin')).toBe(true);
+    expect(isToolActiveComposed({ ...base, subagent: { allowedTools: [pluginName] } }, pluginName, 'plugin')).toBe(true);
   });
 });
 

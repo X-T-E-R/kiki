@@ -51,7 +51,7 @@ describe('cache-safe A2 compaction and TurnCacheEnvelope contracts', () => {
 
     toolDesc = 'Hot-reloaded tool description v2 that must not bust warm cache';
     const profile = ctx.get(IAgentProfileService);
-    await profile.republishStatus();
+    profile.republishStatus();
 
     context.append(
       { role: 'user', origin: { kind: 'user' }, content: [{ type: 'text', text: 'Trailing turn before unsettled tool' }], toolCalls: [] },
@@ -79,7 +79,7 @@ describe('cache-safe A2 compaction and TurnCacheEnvelope contracts', () => {
       text: expect.stringContaining('Messages 5 through 7'),
     });
     expect(requester.getTurnCacheEnvelopeSummary?.()?.id).toBe(envelopeBefore?.id);
-    reg.dispose();
+    await reg.dispose();
   });
 
   it('rejects mixed text+tool_use, runs exactly 1 prefix-preserving correction without dropping tools, and fails deterministically on second violation', async () => {
@@ -251,7 +251,7 @@ describe('cache-safe A2 compaction and TurnCacheEnvelope contracts', () => {
     const context = ctx.get(IAgentContextMemoryService);
     const makeImg = (id: string) => ({ type: 'image_url' as const, imageUrl: { url: `https://example.test/${id}.png` } });
     context.append(
-      { role: 'user', origin: { kind: 'user' }, content: [makeImg('img0'), makeImg('img1'), makeImg('img2'), makeImg('img3'), { type: 'text', text: 'Inspect all images' }], toolCalls: [] },
+      { role: 'user', origin: { kind: 'user' }, source: { turnId: 0 }, content: [makeImg('img0'), makeImg('img1'), makeImg('img2'), makeImg('img3'), { type: 'text', text: 'Inspect all images' }], toolCalls: [] },
     );
 
     const requester = ctx.get(IAgentLLMRequesterService);

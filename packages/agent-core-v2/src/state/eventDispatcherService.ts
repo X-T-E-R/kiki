@@ -206,6 +206,7 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
   private savedCheckpoint: { readonly revision: number; readonly wire: ReplayCheckpointEnvelope['wire'] } | undefined;
   private growthCheckpointTimer: ReturnType<typeof setTimeout> | undefined;
   private growthCheckpointBaseline = 0;
+  private growthCheckpointDelay = REPLAY_CHECKPOINT_GROWTH_DELAY_MS;
   private checkpointGeneration = 0;
   private disposed = false;
   private dispatching = false;
@@ -550,7 +551,7 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
   private noteJournalGrowth(appendedBytes: number): void {
     if (this.disposed) return;
     if (appendedBytes < this.growthCheckpointBaseline) this.growthCheckpointBaseline = appendedBytes;
-    if (this.restorePhase !== 'ready' || this.growthCheckpointTimer !== undefined) return;
+    if (this.restorePhase !== 'ready' || this.checkpointSave !== undefined || this.growthCheckpointTimer !== undefined) return;
     if (appendedBytes - this.growthCheckpointBaseline < REPLAY_CHECKPOINT_GROWTH_BYTES) return;
     const generation = this.checkpointGeneration;
     const timer = setTimeout(() => {
@@ -559,7 +560,7 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
       void this.saveReplayCheckpoint().catch((error: unknown) => {
         if (this.isCheckpointGenerationCurrent(generation)) onUnexpectedError(error);
       });
-    }, REPLAY_CHECKPOINT_GROWTH_DELAY_MS);
+    }, this.growthCheckpointDelay);
     timer.unref?.();
     this.growthCheckpointTimer = timer;
   }
@@ -596,23 +597,25 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
     const startedAppendedBytes = this.wire.appendedByteCount?.();
     const save = this.writeReplayCheckpoint(generation, signal);
     this.checkpointSave = save;
+    let saved = false;
     try {
-      const saved = await save;
-      if (this.isCheckpointGenerationCurrent(generation)) {
-        const appendedBytes = this.wire.appendedByteCount?.();
-        if (saved) {
-          this.noteJournalGrowth(appendedBytes ?? this.growthCheckpointBaseline);
-        } else if (
-          startedAppendedBytes !== undefined &&
-          appendedBytes !== undefined &&
-          appendedBytes > startedAppendedBytes
-        ) {
-          this.noteJournalGrowth(appendedBytes);
-        }
-      }
+      saved = await save;
       return saved;
     } finally {
       if (this.checkpointSave === save) this.checkpointSave = undefined;
+      if (this.isCheckpointGenerationCurrent(generation)) {
+        const unstable = this.checkpointSkipReason === 'state_changed' || this.checkpointSkipReason === 'pending_events';
+        const appendedBytes = this.wire.appendedByteCount?.() ?? this.growthCheckpointBaseline;
+        if (saved || unstable) {
+          clearTimeout(this.growthCheckpointTimer);
+          this.growthCheckpointTimer = undefined;
+          this.growthCheckpointDelay = saved ? REPLAY_CHECKPOINT_GROWTH_DELAY_MS
+            : Math.min(30_000, Math.max(4_000, this.growthCheckpointDelay * 2));
+        }
+        if (saved || unstable || (startedAppendedBytes !== undefined && appendedBytes > startedAppendedBytes)) {
+          this.noteJournalGrowth(appendedBytes);
+        }
+      }
     }
   }
 
@@ -708,8 +711,9 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
       }
       const payload: ReplayCheckpointPayload = { states: serializedStates };
       const pluginInterpretation = this.checkpointPluginInterpretation();
-      const graph = await encodeReplayCheckpointGraphAsync(payload);
-      if (!this.checkpointStable(generation, revision, signal)) return false;
+      const stable = () => this.checkpointStable(generation, revision, signal);
+      const graph = await encodeReplayCheckpointGraphAsync(payload, stable);
+      if (graph === undefined || !stable()) return false;
       const coveredAppendedBytes = this.wire.appendedByteCount?.() ?? this.growthCheckpointBaseline;
       const envelope: ReplayCheckpointEnvelope = {
         format: 1,

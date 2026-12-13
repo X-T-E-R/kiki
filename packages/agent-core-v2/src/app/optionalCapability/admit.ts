@@ -1,6 +1,6 @@
 import picomatch from 'picomatch';
 import { DEFAULT_AGENT_PROFILE_NAME } from '@kiki/agent-profiles/agentProfile';
-import { isBrowserOperationToolName, isRemoteBrowserToolName } from '@kiki/agent-profiles/toolPolicy';
+import { isBrowserOperationToolName, isEgoHostScriptToolName, isRemoteBrowserToolName } from '@kiki/agent-profiles/toolPolicy';
 import { qualifyMcpToolName, sanitizeMcpNamePart } from '#/mcpCore/tool-naming';
 import { isUntrustedTrustTier, type ProviderTrustTier } from '#/kosong/provider/trustTier';
 
@@ -152,7 +152,7 @@ export function admitOptionalCapability(id: OptionalCapabilityId, input: Capabil
 
 function namesPattern(id: OptionalCapabilityId, pattern: string, computerServers: readonly string[]): boolean {
   if (id === 'browser') {
-    return pattern === 'BrowserConnections' || pattern === 'BrowserTabs' || pattern === 'browser__*' || isBrowserOperationToolName(pattern);
+    return pattern === 'BrowserConnections' || pattern === 'BrowserTabs' || pattern === 'browser__*' || isBrowserOperationToolName(pattern) || isEgoHostScriptToolName(pattern);
   }
   if (id === 'computer') return namesComputer(pattern, computerServers);
   if (id === 'memory') return MEMORY_TOOLS.has(pattern);

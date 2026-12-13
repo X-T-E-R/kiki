@@ -1620,6 +1620,7 @@ interface TokenCountingRebasedPayload {
   length: number;
   tokens: number;
   measured: boolean;
+  rearmTokens?: number;
 }
 
 /**

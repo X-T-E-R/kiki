@@ -213,6 +213,7 @@ export function readContextCompactionShapeInput(
     tokensAfter: readOptionalNumber(fields, 'tokensAfter'),
     summaryOutputTokens: readOptionalNumber(fields, 'summaryOutputTokens'),
     keptUserMessageCount,
+    userMessageLimit: readOptionalNumber(fields, 'userMessageLimit') ?? Infinity,
     keptHeadUserMessageCount: readOptionalNumber(fields, 'keptHeadUserMessageCount'),
     appendedInjectionCount: readOptionalNumber(fields, 'appendedInjectionCount'),
     droppedCount: readOptionalNumber(fields, 'droppedCount'),

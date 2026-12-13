@@ -175,6 +175,7 @@ export class AgentContextMemoryService extends Disposable implements IAgentConte
         tokensAfter: result.tokensAfter,
         summaryOutputTokens: input.summaryOutputTokens,
         keptUserMessageCount: result.keptUserMessageCount,
+        userMessageLimit: result.userMessageLimit,
         keptHeadUserMessageCount: result.keptHeadUserMessageCount,
         appendedInjectionCount: result.appendedInjectionCount > 0 ? result.appendedInjectionCount : undefined,
         droppedCount: result.droppedCount,
@@ -189,6 +190,7 @@ export class AgentContextMemoryService extends Disposable implements IAgentConte
         length: result.messages.length,
         tokens: result.tokensAfter,
         measured: false,
+        rearmTokens: input.rearmTokens,
       }),
     );
     this.publishSplice({

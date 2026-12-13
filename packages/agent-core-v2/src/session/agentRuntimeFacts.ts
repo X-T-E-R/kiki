@@ -124,7 +124,8 @@ export async function readPersistedAgentRuntimeFacts(
     const checkpoint = await readPersistedAgentCheckpoint(docs, storage, scope, size, mtime ?? 0, new Set(keys.map(key => key.name)), workers);
     const usable = checkpoint !== undefined && KEYS.every(key => checkpoint.states.has(key.name));
     const start = usable ? checkpoint.offset : 0;
-    if (size - start > BYTE_BUDGET) return fallback;
+    const overBudget = size - start > BYTE_BUDGET;
+    if (overBudget && (!usable || !includeControls)) return fallback;
     const states = usable ? checkpoint.states : new Map<string, unknown>(keys.map(key => [key.name, key.initial()]));
     let controlsComplete = includeControls && (!usable || (states.has(permissionModeKey.name) && states.has(planKey.name)));
     let statusComplete = includeStatus && controlsComplete && (!usable || states.has(contextMemoryKey.name));
@@ -142,7 +143,7 @@ export async function readPersistedAgentRuntimeFacts(
       if (line.length === 0) return;
       const trimmedEnd = line.endsWith('\r') ? line.length - 1 : line.length;
       if (trimmedEnd === 0) return;
-      if (line.charCodeAt(0) === 123 && line.charCodeAt(trimmedEnd - 1) === 125) {
+      if (line.codePointAt(0) === 123 && line.codePointAt(trimmedEnd - 1) === 125) {
         const type = /^\{\s*"type"\s*:\s*"([^"]+)"/.exec(line.slice(0, Math.min(128, trimmedEnd)))?.[1];
         if (type !== undefined && !relevantTypes.has(type)) return;
       }
@@ -168,7 +169,7 @@ export async function readPersistedAgentRuntimeFacts(
         })));
       }
     };
-    if (start < size) {
+    if (!overBudget && start < size) {
       const decoder = new TextDecoder();
       let pending = '';
       let bytesRead = 0;
@@ -202,6 +203,14 @@ export async function readPersistedAgentRuntimeFacts(
     const tokenState = states.get(tokenCountingKey.name) as TokenCountingState;
     const planState = controlsComplete ? states.get(planKey.name) as PlanState : undefined;
     const permissionMode = controlsComplete ? states.get(permissionModeKey.name) as PermissionMode : undefined;
+    const controls = controlsComplete && planState !== undefined && permissionMode !== undefined ? {
+      permissionMode,
+      permissionConfigured,
+      planActive: planState.active,
+      planGate: planState.gate,
+      runtimeBinding: states.get(runtimeBindingKey.name) as RuntimeBinding | undefined,
+    } : undefined;
+    if (overBudget) return { ...fallback, controls };
     return {
       contextTokens: tokensSeen ? tokenState.tokens : metadata?.contextTokens,
       measuredTokens: tokensSeen ? tokenState.anchors.findLast(anchor => anchor.measured)?.tokens : undefined,
@@ -209,13 +218,7 @@ export async function readPersistedAgentRuntimeFacts(
       panelAccounting: states.get(panelAccountingKey.name) as PanelAccountingState,
       complete: true,
       fromCheckpoint: usable && start === size,
-      controls: controlsComplete && planState !== undefined && permissionMode !== undefined ? {
-        permissionMode,
-        permissionConfigured,
-        planActive: planState.active,
-        planGate: planState.gate,
-        runtimeBinding: states.get(runtimeBindingKey.name) as RuntimeBinding | undefined,
-      } : undefined,
+      controls,
       status: statusComplete && planState !== undefined && permissionMode !== undefined ? {
         permissionMode,
         permissionConfigured,

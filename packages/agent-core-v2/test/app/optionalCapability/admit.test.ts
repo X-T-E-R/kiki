@@ -72,6 +72,11 @@ describe('admitOptionalCapability', () => {
     expect(optionalCapabilityForTool('SendUserMessage')).toBe('send_message');
     expect(namesOptionalCapability('send_message', ['SendMessage'])).toBe(true);
     expect(optionalCapabilityForTool('browser__click')).toBe('browser');
+    expect(optionalCapabilityForTool('browser__ego_run')).toBe('browser');
+    expect(namesOptionalCapability('browser', ['browser__ego_run'])).toBe(true);
+    expect(namesOptionalCapability('browser', ['browser__remote_host__ego_run'])).toBe(true);
+    expect(admitOptionalCapability('browser', input({ defaultOn: false, declaredTools: ['browser__ego_run'], toolsSource: 'declared' })).admitted).toBe(true);
+    expect(admitOptionalCapability('browser', input({ defaultOn: false, declaredTools: ['browser__ego_run'], toolsSource: 'builtin-default' }))).toEqual({ admitted: false, reason: 'default_off' });
     expect(optionalCapabilityForTool('mcp__kiki-computer__screenshot')).toBeUndefined();
     expect(optionalCapabilityForTool('mcp__kiki-computer__screenshot', ['kiki-computer'])).toBe('computer');
     expect(optionalCapabilityForTool('mcp__desktop__screenshot', ['desktop'])).toBe('computer');

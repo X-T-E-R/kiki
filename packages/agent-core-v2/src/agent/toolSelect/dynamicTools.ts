@@ -1,4 +1,4 @@
-import { isBrowserOperationToolName, isRemoteBrowserToolName } from '@kiki/agent-profiles/toolPolicy';
+import { isBrowserOperationToolName, isEgoHostScriptToolName, isRemoteBrowserToolName } from '@kiki/agent-profiles/toolPolicy';
 
 import type { ContextMessage } from '#/agent/contextMemory/types';
 import { capabilityDeltaParts, capabilitySourceMessage } from '#/agent/contextInjector/capabilityDelta';
@@ -93,7 +93,7 @@ export function collectLoadedDynamicToolNames(
  *  and everything else groups by its registration source. */
 export function namespaceOf(info: Pick<ToolInfo, 'name' | 'source' | 'discovery'>): string {
   if (info.discovery?.namespace !== undefined) return info.discovery.namespace;
-  if (isBrowserOperationToolName(info.name) || isRemoteBrowserToolName(info.name)) return 'browser';
+  if (isBrowserOperationToolName(info.name) || isEgoHostScriptToolName(info.name) || isRemoteBrowserToolName(info.name)) return 'browser';
   return info.source;
 }
 

@@ -7,6 +7,7 @@ import {
   isDynamicToolSchemaMessage,
   isLoadableToolsAnnouncement,
   LOADABLE_TOOLS_VARIANT,
+  namespaceOf,
   renderLoadableToolsAnnouncement,
   stripDynamicToolContext,
   unattachedNamespaceKey,
@@ -272,4 +273,15 @@ it('preserves other capability sources when stripping a loadable-tools delta', (
   expect(stripped[0]?.content).toEqual([{ type: 'text', text: '<system-reminder>\nprofile removed\n</system-reminder>' }]);
   expect(isLoadableToolsAnnouncement(stripped[0]!)).toBe(false);
   expect(delta.content[0]).toMatchObject({ text: expect.stringContaining('new-tool') });
+});
+
+describe('namespaceOf browser grouping', () => {
+  it('groups ego host scripts with browser operations and remote browser tools', () => {
+    for (const name of ['browser__agent_browser_snapshot', 'browser__ego_run', 'browser__remote_host__ego_run', 'browser__remote_host__click']) {
+      expect(namespaceOf({ name, source: 'builtin' })).toBe('browser');
+    }
+    expect(namespaceOf({ name: 'browser__ego_run', source: 'builtin', discovery: { namespace: 'remote:lab' } })).toBe('remote:lab');
+    expect(namespaceOf({ name: 'plugin__kiki_cua__cua_observe', source: 'plugin' })).toBe('plugin');
+    expect(namespaceOf({ name: 'Read', source: 'builtin' })).toBe('builtin');
+  });
 });

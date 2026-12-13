@@ -109,9 +109,11 @@ function makeCatalog(
   disabledNamed: readonly string[] = [],
   initialRecords: readonly AgentProfileContributionRecord[] = [],
   descriptors: readonly AgentExecutorDescriptor[] = [],
+  sourceReady?: Promise<void>,
 ) {
   const container = new InstantiationService(new ServiceCollection(), true);
   const registry = container.createInstance(AgentProfileRegistryService);
+  if (sourceReady) registry.registerSourceReadiness('user', workspaceKey, sourceReady);
   const install = (record: AgentProfileContributionRecord): IDisposable => {
     const child = container.createChild(new ServiceCollection()) as InstantiationService;
     child.provide(IContributor, new SyncDescriptor(Contributor, [record] as never));
@@ -262,6 +264,46 @@ describe('SessionAgentProfileCatalogService (registry projection)', () => {
     await registration.dispose();
     for (const handle of readiness) await handle.dispose();
     await catalog.dispose();
+    await container.dispose();
+  });
+
+  it('recovers live reprojections after the first source-ready projection fails', async () => {
+    const user = deferred();
+    const { container, registry, catalog, warnings } = makeCatalog(WORKSPACE_KEY, [], [], [], user.promise);
+    const broken = profile('broken');
+    Object.defineProperty(broken, 'name', {
+      get: () => {
+        throw new Error('broken profile getter');
+      },
+    });
+    const brokenRegistration = registry.register({
+      sourceId: 'user',
+      priority: AGENT_PROFILE_SOURCE_PRIORITY.user,
+      workspaceKey: WORKSPACE_KEY,
+      contribution: { profiles: [broken] },
+    });
+
+    user.resolve();
+    await catalog.ready;
+    expect(catalog.complete).toBe(false);
+    expect(warnings).toContainEqual(expect.stringContaining('keeping the last good catalog'));
+
+    const recovered = profile('recovered');
+    const seen: string[] = [];
+    const subscription = catalog.onDidChange((sourceId) => seen.push(sourceId));
+    const registration = registry.register({
+      sourceId: 'user',
+      priority: AGENT_PROFILE_SOURCE_PRIORITY.user,
+      workspaceKey: WORKSPACE_KEY,
+      contribution: { profiles: [recovered] },
+    });
+
+    expect(catalog.complete).toBe(true);
+    expect(catalog.get('recovered')).toBe(recovered);
+    expect(seen).toEqual(['user']);
+    subscription.dispose();
+    await brokenRegistration.dispose();
+    await registration.dispose();
     await container.dispose();
   });
 

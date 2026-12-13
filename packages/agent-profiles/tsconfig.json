@@ -1,4 +1,7 @@
 {
   "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2024", "ES2025.RegExp"]
+  },
   "include": ["src", "test", "../agent-core-v2/src/env.d.ts"]
 }

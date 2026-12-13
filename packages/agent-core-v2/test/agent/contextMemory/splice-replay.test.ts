@@ -313,6 +313,26 @@ describe('AgentContextMemoryService (wire-backed)', () => {
     expect(model[2]!.toolCallId).toBe('call_1');
   });
 
+  it('persists the live user count limit without retroactively imposing it on old records', async () => {
+    const host = buildHost(KEY);
+    const inputs = Array.from({ length: 100 }, (_, index) => userMessage(`chat ${index}`));
+    host.svc.append(...inputs);
+    host.svc.applyCompaction({ summary: 'handoff', compactedCount: inputs.length, tokensBefore: 800 });
+    await host.dispatcher.flush();
+    const records = await readRecords(host.log);
+    const live = host.svc.get();
+    expect(live.map(textOf)).toEqual(['chat 0', expect.stringContaining('earlier user messages'), ...inputs.slice(-15).map(textOf), 'handoff']);
+    const replay = buildHost(REPLAY_KEY);
+    await restoreTestEventDispatcher(replay.dispatcher, replay.log, testWireScope(SCOPE, REPLAY_KEY), records);
+    expect(replay.svc.get()).toEqual(live);
+    const legacy = buildHost('legacy');
+    await restoreTestEventDispatcher(legacy.dispatcher, legacy.log, testWireScope(SCOPE, 'legacy'), [
+      ...records.filter(record => record.type === 'context.append_message'),
+      { type: 'context.apply_compaction', shapeVersion: 1, summary: 'handoff', compactedCount: 100, keptUserMessageCount: 100 },
+    ]);
+    expect(legacy.svc.get().map(textOf)).toEqual([...inputs.map(textOf), 'handoff']);
+  });
+
   it('replays v1 context.apply_compaction records with contextSummary as the model summary', async () => {
     const records: WireRecord[] = [
       { type: 'context.append_message', message: userMessage('old') },

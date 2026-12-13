@@ -22,7 +22,7 @@ export const DEFAULT_COMPACTION_CONFIG: CompactionConfig = {
   triggerRatio: 0.85,
   blockRatio: 0.85,
   reservedContextSize: 50_000,
-  maxCompactionPerTurn: Infinity,
+  maxCompactionPerTurn: 3,
   maxOverflowCompactionAttempts: 3,
   maxRecentMessages: 4,
   maxRecentUserMessages: Infinity,

@@ -7,6 +7,7 @@ import type { ContextMessage, PromptOrigin } from './types';
 export const COMPACTION_SUMMARY_PREFIX = summaryPrefixTemplate.trimEnd();
 export const COMPACT_USER_MESSAGE_MAX_TOKENS = 20_000;
 export const COMPACT_USER_MESSAGE_HEAD_TOKENS = 2_000;
+export const COMPACT_USER_MESSAGE_MAX_COUNT = 16;
 /** Shared budget for historical media in kept input, the handoff and the uncompacted tail. Pending user input is preserved. */
 export const COMPACT_CARRIED_MEDIA_MAX_TOKENS = COMPACT_USER_MESSAGE_MAX_TOKENS;
 export const COMPACTION_ELISION_VARIANT = 'compaction_elision';
@@ -24,6 +25,22 @@ export const defaultTokenEstimate: TokenEstimate = {
   message: estimateTokensForMessage,
   messages: estimateTokensForMessages,
 };
+
+const REARM_VARIANTS = new Set(['runtime_snapshot', 'agent_profile_changes', 'capability_delta', 'plugin_prompt_sections', 'extension_prompt_sections']);
+
+export function estimateCompactionRearm(messages: readonly ContextMessage[], estimate = estimateTokensForMessage): number {
+  const largest = new Map<string, number>();
+  for (const message of messages) {
+    const origin = message.origin;
+    if (origin?.kind !== 'injection' || !REARM_VARIANTS.has(origin.variant)) continue;
+    largest.set(origin.variant, Math.max(largest.get(origin.variant) ?? 0, estimate(message)));
+  }
+  return [...largest.values()].reduce((sum, size) => sum + size, 0);
+}
+
+export function prepaidRearmTokens(messages: readonly ContextMessage[], reserve: number | undefined): number {
+  return reserve ? Math.min(reserve, estimateCompactionRearm(messages)) : 0;
+}
 
 export interface CompactionUserSelection<T> {
   readonly head: T[];
@@ -48,6 +65,7 @@ export interface ContextCompactionShapeInput {
   readonly appendedInjectionCount?: number;
   readonly droppedCount?: number;
   readonly legacyTail?: boolean;
+  readonly userMessageLimit?: number;
   readonly userBudget?: { readonly max: number; readonly head: number };
 }
 
@@ -58,6 +76,7 @@ export interface ContextCompactionShape {
   readonly tokensBefore: number;
   readonly tokensAfter: number;
   readonly keptUserMessageCount: number;
+  readonly userMessageLimit?: number;
   readonly keptHeadUserMessageCount?: number;
   readonly appendedInjectionCount: number;
   readonly droppedCount?: number;
@@ -115,6 +134,7 @@ export function buildContextCompactionShape(
     input.userBudget?.max ?? COMPACT_USER_MESSAGE_MAX_TOKENS,
     input.userBudget?.head ?? COMPACT_USER_MESSAGE_HEAD_TOKENS,
     estimate.message,
+    input.userMessageLimit,
   );
   const contextSummary = input.contextSummary ?? input.summary;
   const elisionMessage = selection.elided || media.omitted > 0
@@ -142,6 +162,7 @@ export function buildContextCompactionShape(
     tokensBefore: input.tokensBefore,
     tokensAfter,
     keptUserMessageCount,
+    userMessageLimit: input.userMessageLimit ?? COMPACT_USER_MESSAGE_MAX_COUNT,
     keptHeadUserMessageCount,
     appendedInjectionCount,
     droppedCount: input.droppedCount,
@@ -418,6 +439,23 @@ export function selectCompactionUserMessages<T extends MessageLike>(
   maxTokens: number = COMPACT_USER_MESSAGE_MAX_TOKENS,
   headTokens: number = COMPACT_USER_MESSAGE_HEAD_TOKENS,
   estimateMessage: (message: T) => number = estimateTokensForMessage,
+  maxCount: number = COMPACT_USER_MESSAGE_MAX_COUNT,
+): CompactionUserSelection<T> {
+  const selection = selectByTokenBudget(messages, maxTokens, headTokens, estimateMessage);
+  if (selection.head.length + selection.tail.length <= maxCount) return selection;
+  const selected = [...selection.head, ...selection.tail];
+  const headCount = headTokens > 0 && maxCount > 1 ? 1 : 0;
+  const tailStart = selected.length - maxCount + headCount;
+  return {
+    head: selected.slice(0, headCount),
+    tail: selected.slice(tailStart),
+    elided: true,
+    omittedTokens: selected.slice(headCount, tailStart).reduce((sum, message) => sum + estimateMessage(message), selection.omittedTokens),
+  };
+}
+
+function selectByTokenBudget<T extends MessageLike>(
+  messages: readonly T[], maxTokens: number, headTokens: number, estimateMessage: (message: T) => number,
 ): CompactionUserSelection<T> {
   let totalTokens = 0;
   for (const message of messages) {

@@ -1039,6 +1039,39 @@ describe('replay checkpoint tail', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('backs off repeated growth races and checkpoints the quiet boundary without another append', async () => {
+    const first = await checkpointed();
+    vi.useFakeTimers();
+    const hash = first.wire.journalBoundarySha256!.bind(first.wire);
+    let attempts = 0;
+    first.wire.journalBoundarySha256 = async size => {
+      const digest = await hash(size);
+      if (++attempts <= 3) {
+        await first.dispatcher.dispatch(new ContextAppendMessage({ message: message('assistant', `racing ${attempts}`) }));
+        await first.wire.flush();
+      }
+      return digest;
+    };
+    const grow = async () => {
+      await first.dispatcher.dispatch(new ContextAppendMessage({ message: message('user', 'x'.repeat(REPLAY_CHECKPOINT_GROWTH_BYTES)) }));
+      await first.wire.flush();
+      await vi.advanceTimersByTimeAsync(1_000);
+    };
+    await grow();
+    expect(first.dispatcher.replayCheckpointSkipReason?.()).toBe('state_changed');
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(attempts).toBe(1);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(attempts).toBe(3);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(attempts).toBe(4);
+    expect(vi.getTimerCount()).toBe(0);
+    const checkpoint = await first.docs.get<{ wire: { size: number } }>(CHECKPOINT_SCOPE, CHECKPOINT_KEY);
+    expect(checkpoint?.wire.size).toBe((await bytesOf(first.storage)).byteLength);
+    await grow();
+    expect(attempts).toBe(5);
+  });
+
   it('does not rearm a failed growth save after dispatcher disposal', async () => {
     const first = await checkpointed();
     vi.useFakeTimers();

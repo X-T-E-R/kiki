@@ -3,6 +3,7 @@ import { LifecycleScope } from '#/app/scopes';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { IConfigService } from '#/app/config/config';
 import { contextMemoryKey } from '#/agent/contextMemory/contextOps';
+import { prepaidRearmTokens } from '#/agent/contextMemory/compactionHandoff';
 import type { ContextMessage } from '#/agent/contextMemory/types';
 import type { Message } from '#/kosong/contract/message';
 import type { Tool } from '#/kosong/contract/tool';
@@ -61,7 +62,8 @@ export class AgentTokenCountingService extends Disposable implements IAgentToken
       from === 0 && measuredEnd === anchor.length
         ? anchor.tokens
         : this.estimateMessages(context.slice(from, measuredEnd));
-    const estimated = this.estimateMessages(context.slice(estimatedStart, to));
+    const suffix = context.slice(estimatedStart, to);
+    const estimated = this.estimateMessages(suffix) - (from === 0 ? prepaidRearmTokens(suffix, anchor.rearmTokens) : 0);
     return { size: measured + estimated, measured, estimated };
   }
 

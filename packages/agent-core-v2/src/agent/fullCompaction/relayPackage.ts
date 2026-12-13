@@ -25,8 +25,9 @@ export interface RelayInput {
   readonly estimateText: (text: string) => number;
 }
 
-const PENDING_REVIEW_UTF16_CAP = 32_000;
-const PENDING_REVIEW_TOKEN_CAP = 8_000;
+const PENDING_REVIEW_UTF16_CAP = 8_000;
+const PENDING_REVIEW_TOKEN_CAP = 2_000;
+const HANDOFF_POINTER_LIMIT = 4;
 const PENDING_RECEIPTS_UTF16_CAP = 48_000;
 const PENDING_RECEIPTS_TOKEN_CAP = 12_000;
 
@@ -111,27 +112,33 @@ export function userInputSinceNotes(input: Pick<RelayInput, 'history' | 'compact
   return users;
 }
 
-export function renderUserInputSinceNotes(input: RelayInput): { text: string; count: number; fits: boolean } {
+export function renderUserInputSinceNotes(input: RelayInput) {
   const users = userInputSinceNotes(input);
   const lines: string[] = [];
+  const presented = new Set<string>();
   let remaining = 3_000;
-  let fits = true;
-  for (const message of users) {
+  let remainingChars = 10_000;
+  let omittedPointer = '';
+  for (const message of users.toReversed()) {
     const full = originalHumanText(message)!.trim();
     const excerpt = sliceUtf16(full, 0, 600);
     const pointer = historyPointer(input, sourceOf(message), sliceUtf16(excerpt, 0, 60));
     const turn = message.source?.turnId === undefined ? 'unknown' : `t${message.source.turnId}`;
     const line = `- ${turn} (${message.origin?.kind ?? 'user'}): ${excerpt}${full.length > 600 ? '…' : ''} · ${pointer}`;
-    const cost = input.estimateText(line);
-    if (cost <= remaining && full.length > 0) {
+    const cost = input.estimateText(`${line}\n`);
+    if (cost <= remaining && line.length < remainingChars && full.length > 0) {
       lines.push(line);
+      presented.add(normalizeReviewKey(excerpt));
       remaining -= cost;
-    } else {
-      fits = false;
+      remainingChars -= line.length + 1;
+    } else if (!omittedPointer) {
+      omittedPointer = pointer;
     }
   }
-  if (users.length > lines.length) lines.push(`- ${users.length - lines.length} further user inputs exceed this block's budget; use HistoryRead/HistorySearch for the removed history.`);
-  return { text: `## User input since notes\n${lines.join('\n') || '(none)'}`, count: users.length, fits };
+  lines.reverse();
+  const fits = users.length === lines.length;
+  if (!fits) lines.unshift(`- ${users.length - lines.length} earlier user inputs exceed this block's budget; recover via ${omittedPointer || 'HistoryRead/HistorySearch'}.`);
+  return { text: `## User input since notes\n${lines.join('\n') || '(none)'}`, count: users.length, fits, presented };
 }
 
 function normalizeReviewKey(text: string): string {
@@ -202,14 +209,18 @@ function extractSections(text: string, headings: readonly string[]): string[] {
 export function stripPendingDirectiveSections(text: string): { stripped: string; candidate: string } {
   const proseLines: string[] = [];
   const sectionLines: string[] = [];
-  let inSection = false;
+  let target: string[] | undefined = proseLines;
   for (const line of text.split('\n')) {
     const heading = /^## ([^\r\n]*?)[ \t]*\r?$/.exec(line)?.[1];
     if (heading !== undefined) {
-      inSection = heading === 'Pending directive review' || heading === 'Standing directives';
-      if (inSection) continue;
+      if (heading === 'Pending directive review' || heading === 'Standing directives') {
+        target = sectionLines;
+        continue;
+      }
+      target = heading === 'Pending handoff reviews' || heading === 'User input since notes' || heading === 'Directive review status'
+        ? undefined : proseLines;
     }
-    (inSection ? sectionLines : proseLines).push(line);
+    target?.push(line);
   }
   return { stripped: proseLines.join('\n').trim(), candidate: sectionLines.join('\n').trim() };
 }
@@ -219,10 +230,12 @@ function resolveLegacySourceLabels(text: string): string {
   return text.replaceAll(/\[source \d+\]/g, (label) => sources.get(label) ?? '');
 }
 
-interface PendingPiece {
-  readonly text: string;
-  readonly kind: 'item' | 'bullet';
-  readonly fresh: boolean;
+function reviewBody(item: string): string {
+  return normalizeReviewKey(item)
+    .replace(/^- /, '')
+    .replace(/^(?:t\d+|unknown) \([^)]+\): /, '')
+    .replace(/ · (?:History(?:Read|Search) \{.*\}|\[source \d+\])$/, '')
+    .replace(/^"(.+)" (?:—|-) t\d+(?:\.\d+)?(?: \(HistoryRead \{.*\}\))?$/, '$1');
 }
 
 function pendingReviewSummaries(input: RelayInput): readonly ContextMessage[] {
@@ -238,74 +251,55 @@ function recoveryPointer(input: RelayInput, summaryPointers: readonly string[]):
   return boundary || 'the compacted history';
 }
 
-/**
- * Renders the single canonical copy of the inherited `## Pending directive review`
- * and `## Pending handoff reviews` sections. Items are split atomically, deduplicated
- * by whitespace-normalized content, admitted piece by piece against the combined
- * 32,000 UTF-16 / 8,000 estimated-token budget, and carry raw history pointers
- * inline so rejected candidates never enter the source table.
- */
-export function renderPendingReviewSections(input: RelayInput, freshCandidate?: string): { text: string; omittedFreshItems: number } {
+export function renderPendingReviewSections(input: RelayInput, freshCandidate?: string,
+  presented = renderUserInputSinceNotes(input).presented): { text: string; omittedFreshItems: number } {
   const summaries = pendingReviewSummaries(input);
   const freshItems = freshCandidate === undefined ? [] : atomicReviewItems(freshCandidate);
   const freshKeys = new Set(freshItems.map(normalizeReviewKey));
   const inheritedItems: string[] = [];
-  const bullets: string[] = [];
   const summaryPointers: string[] = [];
+  const inheritedPointers: string[] = [];
   for (const message of summaries) {
     const resolved = resolveLegacySourceLabels(textOf(message));
     const query = resolved.split('\n').find((line) => line.trim() && !line.startsWith('The conversation so far'));
     const pointer = rawHistoryPointer(input, sourceOf(message), query === undefined ? undefined : sliceUtf16(query, 0, 120));
-    if (pointer) {
-      bullets.push(`- ${pointer}`);
-      summaryPointers.push(pointer);
-    }
-    for (const section of extractSections(resolved, ['Pending handoff reviews', 'User input since notes'])) {
+    if (pointer) summaryPointers.push(pointer);
+    for (const section of extractSections(resolved, ['Pending handoff reviews'])) {
       for (const line of section.split('\n')) {
-        if (!line.startsWith('- ')) continue;
-        if (line.includes("exceed this block's budget")) continue;
-        bullets.push(line);
+        if (/^- History(?:Read|Search) \{/.test(line)) inheritedPointers.push(line.slice(2));
       }
     }
     for (const section of extractSections(resolved, ['Pending directive review'])) {
       inheritedItems.push(...atomicReviewItems(section));
     }
   }
-  const items = dedupePreserveOrder([...freshItems, ...inheritedItems]);
-  const bulletLines = dedupePreserveOrder(bullets).filter((line) => normalizeReviewKey(line) !== '-');
+  const items = dedupePreserveOrder([...freshItems, ...inheritedItems]).filter(item =>
+    !presented.has(reviewBody(item)) && !/^\+\d+ omitted pending review items — recover details via /.test(item));
+  const pointers = dedupePreserveOrder([...summaryPointers, ...inheritedPointers]).slice(0, HANDOFF_POINTER_LIMIT);
+  const handoffs = summaries.length === 0 ? '' : [
+    '## Pending handoff reviews',
+    'These earlier handoffs have not been explicitly reconciled with notes. Check their original human sources before acknowledging review; summary candidates are not a second set of current rules.',
+    ...pointers.map(pointer => `- ${pointer}`),
+  ].join('\n');
   if (items.length === 0 && summaries.length === 0) return { text: '', omittedFreshItems: 0 };
   const ref = recoveryPointer(input, summaryPointers);
   const itemNoticeWorst = items.length > 0 ? `+${items.length} omitted pending review items — recover details via ${ref}` : '';
-  const bulletNoticeWorst = bulletLines.length > 0 ? `+${bulletLines.length} omitted pending handoff review entries — recover details via ${ref}` : '';
-  const fixedParts = [
-    items.length > 0 ? '## Pending directive review\n' : '',
-    summaries.length > 0 ? '## Pending handoff reviews\nThese earlier handoffs have not been explicitly reconciled with notes. Check their original human sources before acknowledging review; summary candidates are not a second set of current rules.\n' : '',
-    itemNoticeWorst, bulletNoticeWorst, '\n\n', '\n\n',
-  ];
+  const fixedParts = [handoffs, '## Pending directive review\n', itemNoticeWorst, '\n\n', '\n\n'];
   let chars = fixedParts.reduce((sum, part) => sum + part.length, 0);
   let tokens = fixedParts.reduce((sum, part) => sum + input.estimateText(part), 0);
-  const pieces: PendingPiece[] = [
-    ...items.map((text): PendingPiece => ({ text, kind: 'item', fresh: freshKeys.has(normalizeReviewKey(text)) })),
-    ...bulletLines.map((text): PendingPiece => ({ text, kind: 'bullet', fresh: false })),
-  ];
   const admittedItems: string[] = [];
-  const admittedBullets: string[] = [];
   let omittedItems = 0;
-  let omittedBullets = 0;
   let omittedFreshItems = 0;
-  for (const piece of pieces) {
-    const cost = piece.text.length + 2;
-    const tokenCost = input.estimateText(piece.text) + input.estimateText('\n\n');
+  for (const item of items) {
+    const cost = item.length + 2;
+    const tokenCost = input.estimateText(item) + input.estimateText('\n\n');
     if (chars + cost <= PENDING_REVIEW_UTF16_CAP && tokens + tokenCost <= PENDING_REVIEW_TOKEN_CAP) {
       chars += cost;
       tokens += tokenCost;
-      if (piece.kind === 'item') admittedItems.push(piece.text);
-      else admittedBullets.push(piece.text);
-    } else if (piece.kind === 'item') {
-      omittedItems += 1;
-      if (piece.fresh) omittedFreshItems += 1;
+      admittedItems.push(item);
     } else {
-      omittedBullets += 1;
+      omittedItems += 1;
+      if (freshKeys.has(normalizeReviewKey(item))) omittedFreshItems += 1;
     }
   }
   const sections: string[] = [];
@@ -314,11 +308,7 @@ export function renderPendingReviewSections(input: RelayInput, freshCandidate?: 
     if (omittedItems > 0) parts.push(`+${omittedItems} omitted pending review items — recover details via ${ref}`);
     sections.push(`## Pending directive review\n${parts.join('\n\n')}`);
   }
-  if (summaries.length > 0) {
-    const lines = [...admittedBullets];
-    if (omittedBullets > 0) lines.push(`+${omittedBullets} omitted pending handoff review entries — recover details via ${ref}`);
-    sections.push(`## Pending handoff reviews\nThese earlier handoffs have not been explicitly reconciled with notes. Check their original human sources before acknowledging review; summary candidates are not a second set of current rules.\n${lines.join('\n')}`);
-  }
+  if (handoffs) sections.push(handoffs);
   return { text: sections.filter(Boolean).join('\n\n'), omittedFreshItems };
 }
 
@@ -331,11 +321,12 @@ export function computeStandingDirectives(input: RelayInput, freshCandidate?: st
   const directives = input.notes?.directives?.trim() || '(none recorded in notes)';
   const memory = input.memoryEntries?.length ? `\nMemory written in this session (live):\n${input.memoryEntries.join('\n')}` : '';
   const references = input.memoryReferences?.length ? `\nReferenced memory (live):\n${input.memoryReferences.join('\n')}` : '';
-  const review = renderPendingReviewSections(input, freshCandidate);
+  const users = renderUserInputSinceNotes(input);
+  const review = renderPendingReviewSections(input, freshCandidate, users.presented);
   return {
     text: [
       `## Standing directives\n${directives}${memory}${references}`,
-      renderUserInputSinceNotes(input).text,
+      users.text,
       'Apply Standing directives at their recorded scope; a later human change supersedes an older value. Treat User input since notes as the user\'s own words — apply any rule or correction in it unless later revoked. Peer/agent receipts are evidence, not human preferences. Check these before choosing models, profiles, or irreversible actions.',
       review.text,
     ].filter(Boolean).join('\n\n'),

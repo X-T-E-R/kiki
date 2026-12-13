@@ -6,6 +6,7 @@ import { RuntimeSetBinding } from '#/agent/runtimeBinding/runtimeBindingOps';
 import type { RuntimeBinding } from '#/runtime/runtime';
 import { tokenCountingKey, TokenCountingMeasured, TokenCountingRebased, TokenCountingTruncated, type TokenCountingState } from '#/agent/tokenCounting/tokenCountingOps';
 import { estimateTokensForMessages } from '#/kosong/contract/tokens';
+import { prepaidRearmTokens } from './compactionHandoff';
 import { PermissionSetMode, permissionModeKey } from '#/agent/permissionMode/permissionModeOps';
 import type { PermissionMode } from '#/agent/permissionPolicy/types';
 import { planKey, type PlanState } from '#/features/plan/planOps';
@@ -100,10 +101,11 @@ export function createWireContextProjection(): { add(record: WireRecord): void; 
 export function contextTokenCounts(context: readonly ContextMessage[], tokenCounting: TokenCountingState): WireContextProjection['contextTokens'] {
   const measured = tokenCounting.anchors.findLast(anchor => anchor.measured)?.tokens ?? 0;
   const anchor = tokenCounting.anchors.findLast(anchor => anchor.length <= context.length);
+  const suffix = context.slice(anchor?.length ?? 0);
   return {
     measured,
     estimated: estimateTokensForMessages(context),
-    'measured+estimated': Math.max(measured, (anchor?.tokens ?? 0) + estimateTokensForMessages(context.slice(anchor?.length ?? 0))),
+    'measured+estimated': Math.max(measured, (anchor?.tokens ?? 0) + estimateTokensForMessages(suffix) - prepaidRearmTokens(suffix, anchor?.rearmTokens)),
   };
 }
 

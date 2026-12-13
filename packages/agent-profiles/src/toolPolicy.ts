@@ -44,7 +44,7 @@ export function browserWildcardDenies(patterns: readonly string[] | undefined, n
 }
 
 export function isToolExplicitlyNamed(tools: readonly string[] | undefined, name: string, source: ToolSource = 'builtin'): boolean {
-  return tools !== undefined && ((source === 'builtin' && tools.includes('browser__*') && (isBrowserOperationToolName(name) || isRemoteBrowserToolName(name))) || tools.includes(name) ||
+  return tools !== undefined && ((source === 'builtin' && tools.includes('browser__*') && (isBrowserOperationToolName(name) || isEgoHostScriptToolName(name) || isRemoteBrowserToolName(name))) || tools.includes(name) ||
     (canonicalToolName(name) !== undefined && tools.includes(canonicalToolName(name)!)) ||
     legacyToolNames(name).some((legacy) => tools.includes(legacy)));
 }

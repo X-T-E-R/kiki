@@ -893,6 +893,50 @@ describe('AgentToolSelectService view shaping (gate open)', () => {
     expect(h.sut.shapeHistory(h.contextMemory.get()).messages).toEqual([]);
   });
 
+  it('honors namespaced plugin wildcards for an opt-in subagent plugin tool without crossing namespaces', () => {
+    let allowedTools: string[] = [];
+    const h = createHarness((reg) => {
+      reg.definePartialInstance(IAgentProfileService, {
+        getModelCapabilities: () => capabilities,
+        getRecipeModelSettings: () => undefined,
+        getRuntimeRequester: () => ({ model: { protocol: 'openai', providerType } }) as ReturnType<IAgentProfileService['getRuntimeRequester']>,
+        resolveModelContext: modelContext,
+        data: () => ({ modelCapabilities: capabilities, thinkingLevel: 'off', systemPrompt: '' }),
+      });
+      reg.definePartialInstance(IConfigService, {
+        get: <T>(section: string) => (section === 'subagent' ? { allowedTools } : {}) as T,
+      });
+      reg.definePartialInstance(ISessionToolPolicy, { disabledTools: () => [] });
+      reg.definePartialInstance(ISessionToolPolicyGate, { disabledTools: [] });
+      reg.defineInstance(IAgentScopeContext, makeAgentScopeContext({
+        agentId: 'child', agentScope: '', parentAgentId: 'main',
+      }));
+      reg.define(IAgentToolPolicyService, AgentToolPolicyService);
+    });
+    disposables.add(h.registry.register(Object.assign(new EchoTool('plugin__board__read'), { subagentDefault: 'opt-in' as const }), { source: 'plugin' }));
+    h.contextMemory.history.push(schemaMessage('plugin__board__read'));
+
+    expect(h.sut.load(['plugin__board__read']).unknown).toEqual(['plugin__board__read']);
+    expect(h.sut.shapeHistory(h.contextMemory.get()).messages).toEqual([]);
+
+    allowedTools = ['plugin__board__*'];
+    expect(h.sut.load(['plugin__board__read'])).toEqual({ toLoad: [], alreadyAvailable: ['plugin__board__read'], unknown: [] });
+    expect(h.sut.shapeTools(h.registry.list()).map((tool) => tool.name)).toEqual(['plugin__board__read']);
+    expect(h.sut.shapeHistory(h.contextMemory.get()).messages[0]?.tools?.map((tool) => tool.name)).toEqual(['plugin__board__read']);
+
+    allowedTools = ['plugin__*'];
+    expect(h.sut.load(['plugin__board__read']).alreadyAvailable).toEqual(['plugin__board__read']);
+
+    allowedTools = ['*'];
+    expect(h.sut.load(['plugin__board__read']).unknown).toEqual(['plugin__board__read']);
+
+    allowedTools = ['plugin__other__*'];
+    expect(h.sut.load(['plugin__board__read']).unknown).toEqual(['plugin__board__read']);
+
+    allowedTools = [];
+    expect(h.sut.load(['plugin__board__read']).unknown).toEqual(['plugin__board__read']);
+  });
+
   it('preserves a resident schema after unregister without exposing the tool', async () => {
     const h = createHarness();
     const registration = registerUser(h, new EchoTool(USER_DEFERRED), 'deferred');

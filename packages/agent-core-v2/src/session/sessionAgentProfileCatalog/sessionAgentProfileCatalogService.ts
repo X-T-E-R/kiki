@@ -74,6 +74,7 @@ export class SessionAgentProfileCatalogService
   private readonly contributions = new Map<string, AgentProfileRegistration>();
   private readonly readyPromise: Promise<void>;
   private readonly tracksSourceReadiness: boolean;
+  private sourceReadyValue = false;
   private completeValue = false;
   private readonly onDidChangeEmitter = this._register(new Emitter<string>());
   readonly onDidChange: Event<string> = this.onDidChangeEmitter.event;
@@ -93,21 +94,22 @@ export class SessionAgentProfileCatalogService
       this.config.ready,
       this.registry.whenSourcesReady(this.seed.workspaceKey),
     ]).then(() => {
-      this.completeValue = this.reproject();
+      this.sourceReadyValue = true;
+      this.reproject();
     });
     this._register(
       this.registry.onDidChange((change) => {
         if (change.workspaceKey !== undefined && change.workspaceKey !== this.seed.workspaceKey) {
           return;
         }
-        if (this.tracksSourceReadiness && !this.completeValue) return;
+        if (this.tracksSourceReadiness && !this.sourceReadyValue) return;
         if (this.reproject()) this.onDidChangeEmitter.fire(change.sourceId);
       }),
     );
     this._register(
       this.config.onDidSectionChange((change) => {
         if (change.domain !== DISABLED_NAMED_PROFILES_SECTION && change.domain !== AGENT_EXECUTORS_SECTION) return;
-        if (this.tracksSourceReadiness && !this.completeValue) return;
+        if (this.tracksSourceReadiness && !this.sourceReadyValue) return;
         if (this.reproject()) this.onDidChangeEmitter.fire('catalog');
       }),
     );
@@ -266,14 +268,14 @@ export class SessionAgentProfileCatalogService
 
   setContribution(id: string, contribution: AgentProfileRegistration['contribution'], priority: number): void {
     this.contributions.set(id, { sourceId: id, priority, contribution });
-    if ((!this.tracksSourceReadiness || this.completeValue) && this.reproject()) {
+    if ((!this.tracksSourceReadiness || this.sourceReadyValue) && this.reproject()) {
       this.onDidChangeEmitter.fire(id);
     }
   }
 
   removeContribution(id: string): void {
     if (!this.contributions.delete(id)) return;
-    if ((!this.tracksSourceReadiness || this.completeValue) && this.reproject()) {
+    if ((!this.tracksSourceReadiness || this.sourceReadyValue) && this.reproject()) {
       this.onDidChangeEmitter.fire(id);
     }
   }
@@ -296,8 +298,8 @@ export class SessionAgentProfileCatalogService
     try {
       await this.registry.refreshSource(owner.sourceId, this.seed.workspaceKey, profile.sourcePath);
       if (!this.reproject()) throw new Error('The current profile catalog could not be projected');
-    } catch (cause) {
-      throw new Error2(ErrorCodes.REQUEST_INVALID, 'The current profile source could not be verified. No tool policy was applied.', { cause });
+    } catch (error) {
+      throw new Error2(ErrorCodes.REQUEST_INVALID, 'The current profile source could not be verified. No tool policy was applied.', { error });
     }
     this.onDidChangeEmitter.fire(owner.sourceId);
   }
@@ -327,24 +329,32 @@ export class SessionAgentProfileCatalogService
         routeBaseMissingCode: ErrorCodes.ROUTE_BASE_MISSING,
         warn: (message) => warnCatalog(this.log, message),
       });
-      this.resolvable = new Map(projection.resolvableProfiles);
-      this.publicProfiles = new Map(projection.profiles);
-      this.defaultBindingProfile = projection.snapshot.defaultProfile;
-      this.inspections = new Map(projection.inspections);
-      this.routes = new Map(projection.routes);
-      this.publicRoutes = new Map(projection.publicRoutes);
-      this.routeDiagnosticsValue = [...projection.routeDiagnostics];
+      const resolvable = new Map(projection.resolvableProfiles);
+      const publicProfiles = new Map(projection.profiles);
+      const inspections = new Map(projection.inspections);
+      const routes = new Map(projection.routes);
+      const publicRoutes = new Map(projection.publicRoutes);
+      const routeDiagnostics = [...projection.routeDiagnostics];
       for (const target of nativeTargets(this.executors.list())) {
         if (disabledNamedProfiles.has(target.name)) continue;
-        if (this.resolvable.has(target.name)) {
+        if (resolvable.has(target.name)) {
           warnCatalog(this.log, `Duplicate agent profile "${target.name}" conflicts with the reserved native engine target; keeping the registered definition.`);
           continue;
         }
-        this.resolvable.set(target.name, target);
-        this.publicProfiles.set(target.name, target);
+        resolvable.set(target.name, target);
+        publicProfiles.set(target.name, target);
       }
-      this.snapshotValue = { ...projection.snapshot,
-        publicProfiles: this.publicProfiles, resolvableProfiles: this.resolvable };
+      const snapshot: AgentProfileCatalogSnapshot = { ...projection.snapshot,
+        publicProfiles, resolvableProfiles: resolvable };
+      this.resolvable = resolvable;
+      this.publicProfiles = publicProfiles;
+      this.defaultBindingProfile = projection.snapshot.defaultProfile;
+      this.inspections = inspections;
+      this.routes = routes;
+      this.publicRoutes = publicRoutes;
+      this.routeDiagnosticsValue = routeDiagnostics;
+      this.snapshotValue = snapshot;
+      if (this.sourceReadyValue) this.completeValue = true;
       return true;
     } catch (error) {
       this.log.warn('agent profile catalog reload failed; keeping the last good catalog', {
