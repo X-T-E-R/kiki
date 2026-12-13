@@ -10,7 +10,7 @@ import type { NotificationService } from '../../../src/services/notifications/no
 import type { ImSessionPorts } from '../../../src/services/imSession/ports';
 
 import type { ImBinding, ImMessageMetadata } from '@nb-corp/im-bridge-core/imSession';
-import { createImSessionHost, replyChannelIds, visibleReplyMessages } from '../../../src/services/imSession/host';
+import { createImSessionHost, replyChannelIds, visibleReplyMessages, visibleReplyTurn } from '../../../src/services/imSession/host';
 
 const hostPorts = vi.hoisted(() => ({ current: undefined as ImSessionPorts | undefined }));
 vi.mock('../../../src/services/imSession/bridge', () => ({ ImSessionBridge: class {
@@ -429,6 +429,7 @@ describe('visible IM reply messages', () => {
     try {
       const ports = hostPorts.current!;
 
+      await expect(ports.sessions.listLiveInteractions!('cold-session')).resolves.toBeUndefined();
       await expect(ports.sessions.listInteractions('cold-session')).resolves.toEqual({ approvals: [], questions: [] });
       await expect(ports.sessions.activity('cold-session')).resolves.toEqual({ busy: false, pending: 'none', queueLength: 0 });
       await expect(ports.sessions.abort('cold-session', 'p1', 1)).resolves.toBe(false);
@@ -444,6 +445,7 @@ describe('visible IM reply messages', () => {
       expect(resumeSpy).not.toHaveBeenCalled();
 
       const liveInteractions = await ports.sessions.listInteractions('live-session');
+      await expect(ports.sessions.listLiveInteractions!('live-session')).resolves.toEqual(liveInteractions);
       expect(liveInteractions.approvals.map((item) => item.id)).toEqual(['apr-1', 'hk-1']);
       expect(liveInteractions.questions.map((item) => item.id)).toEqual(['q-1']);
       await expect(ports.sessions.activity('live-session')).resolves.toEqual({
@@ -467,8 +469,9 @@ describe('visible IM reply messages', () => {
       expect(decided).toEqual([{ id: 'apr-1', decision: { decision: 'approved', scope: 'session' } }]);
       expect(decidedSsh).toEqual([{ id: 'hk-1', decision: { decision: 'rejected', scope: 'session' } }]);
       expect(answered).toEqual([{ id: 'q-1', payload: { answers: { q_0: 'Beta', 'Pick one?': 'Beta' }, method: 'number_key' } }]);
-      expect(liveDisposed).toHaveLength(6);
+      expect(liveDisposed).toHaveLength(7);
       expect(acquireLiveCalls.filter((call) => call.sessionId === 'live-session')).toEqual([
+        { sessionId: 'live-session', reason: 'im:list_interactions', options: { preserveIdle: true } },
         { sessionId: 'live-session', reason: 'im:list_interactions', options: { preserveIdle: true } },
         { sessionId: 'live-session', reason: 'im:activity', options: { preserveIdle: true } },
         { sessionId: 'live-session', reason: 'im:abort', options: undefined },
@@ -482,6 +485,7 @@ describe('visible IM reply messages', () => {
       const aborted = new AbortController();
       aborted.abort(new Error('cancelled'));
       await expect(ports.sessions.listInteractions('live-session', aborted.signal)).rejects.toThrow('cancelled');
+      await expect(ports.sessions.listLiveInteractions!('live-session', aborted.signal)).rejects.toThrow('cancelled');
 
       await ports.sessions.readVisible('cold-session', 'P1', 14);
       expect(acquireSpy).toHaveBeenCalledTimes(1);
@@ -489,6 +493,23 @@ describe('visible IM reply messages', () => {
     } finally {
       await bridge.close();
     }
+  });
+
+  it('reports the final ordinary text and the SendMessage calls of the turn', () => {
+    const messages = [
+      { id: 'im:1', role: 'user', origin: { kind: 'user' }, source: { turnId: 3 }, content: [{ type: 'text', text: 'where is my order' }] },
+      { id: 'step-1', role: 'assistant', source: { turnId: 3 }, content: [{ type: 'text', text: 'Checking.' }], toolCalls: [{ id: 'blank', name: 'SendMessage' }, { id: 'lookup', name: 'Read' }] },
+      { id: 'tool', role: 'tool', source: { turnId: 3 }, content: [{ type: 'text', text: 'A message cannot be blank' }] },
+      { id: 'step-2', role: 'assistant', source: { turnId: 3 }, content: [{ type: 'think', think: 'plan' }, { type: 'text', text: 'Your order ships ' }, { type: 'text', text: 'today.' }], toolCalls: [] },
+    ];
+    expect(visibleReplyTurn(visibleReplyMessages(messages, 'im:1', 3), 'im:1', 3)).toEqual({
+      key: 'turn:3', finalText: 'Your order ships today.', sendMessageCalls: ['blank'],
+    });
+    const endedOnTool = [...messages.slice(0, 2)];
+    expect(visibleReplyTurn(visibleReplyMessages(endedOnTool, 'im:1', 3), 'im:1', 3).finalText).toBe('');
+    const cut = [...messages.slice(0, 3), { ...messages[3]!, partial: true }];
+    expect(visibleReplyTurn(visibleReplyMessages(cut, 'im:1', 3), 'im:1', 3).finalText).toBe('');
+    expect(visibleReplyTurn([], 'im:9')).toEqual({ key: 'prompt:im:9', finalText: '', sendMessageCalls: [] });
   });
 });
 

@@ -134,7 +134,7 @@ describe('phone bridge restart', () => {
     const button = adapter.sent.find((item) => item.code === 'approval')?.buttons?.[0]?.id;
     expect(button).toBeTruthy();
     const tickets = JSON.parse(harness.stored()).tickets as { interactionId: string; consumed: boolean; action: string }[];
-    expect(tickets.map((item) => item.action).sort()).toEqual(['approve', 'reject']);
+    expect(tickets.map((item) => item.action).toSorted()).toEqual(['approve', 'reject']);
     expect(tickets.every((item) => item.interactionId === 'a1' && item.consumed === false)).toBe(true);
     const restarted = new ImSessionBridge({ ports: harness.ports, factories: [fakeAdapterFactory(adapter)], editIntervalMs: 0, now: () => NOW, wait: () => Promise.resolve() });
     await restarted.setListening('inst', true);
@@ -314,7 +314,7 @@ describe('phone bridge restart', () => {
     await admit(first, 'personal_wechat', 'hi', { reply_context: 'ctx-a', identity: { platform: 'personal_wechat', account_id: 'acct', chat_id: 'ca', sender_id: 'ua', topic_id: '0', chat_kind: 'group' } });
     await admit(second, 'personal_wechat', 'hi', { reply_context: 'ctx-b', identity: { platform: 'personal_wechat', account_id: 'acct', chat_id: 'cb', sender_id: 'ub', topic_id: '0', chat_kind: 'private' } });
     const file = JSON.parse(await readFile(join(home, 'im-session-reply.json'), 'utf8')) as Record<string, string>;
-    expect(Object.values(file).sort()).toEqual(['ctx-a', 'ctx-b']);
+    expect(Object.values(file).toSorted()).toEqual(['ctx-a', 'ctx-b']);
     const reloadedRaw = openSession('personal_wechat', 'wx-a');
     const reloaded = new HubSessionAdapter(reloadedRaw, home);
     await reloaded.sendText({ identity: { chatId: 'ca', senderId: 'ua', topicId: '0', chatKind: 'group' }, text: 'again', code: 'reply' });
@@ -429,7 +429,7 @@ function stubCore(pending: { id: string; kind: 'question'; payload: { questions:
   return { instantiation: { provide() {} }, accessor: { get: (key: unknown) => {
     if (key === IConfigService) return config;
     if (key === ISessionIndex) return { get: async (id: string) => id === 'home' ? { id } : undefined };
-    if (key === ISessionManager) return { list: () => [], acquire: async () => ({ handle: { accessor: { get: sessionGet } }, dispose: async () => undefined }) };
+    if (key === ISessionManager) return { list: () => [], get: () => ({ accessor: { get: sessionGet } }), acquire: async () => ({ handle: { accessor: { get: sessionGet } }, dispose: async () => undefined }) };
     if (key === IBotService) return { list: async () => [], ensureHomeSession: async () => ({ homeSessionId: 'home' }) };
     if (key === IPluginHostService) return { attachImAdapters: async () => {} };
     throw new Error('unexpected_app_service');

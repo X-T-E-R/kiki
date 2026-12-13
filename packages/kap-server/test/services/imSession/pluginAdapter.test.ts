@@ -1,5 +1,6 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
+import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { bootstrap, IPluginHostService, IPluginService, logSeed, resolveLoggingConfig } from '@kiki/agent-core-v2';
 import { TEST_HOST_IDENTITY } from '../../helpers/hostIdentity';
@@ -8,6 +9,7 @@ import { parsePluginImEvent } from '@kiki/agent-core-v2/app/plugin/imAdapter';
 import type { PluginImAdapterRegistration, PluginImAdapterSink } from '@kiki/agent-core-v2/app/plugin/pluginHostService';
 import { PLUGIN_IM_COMPLETE_LIMITS, pluginImAdapterDefinitionSchema } from '@kiki/protocol';
 import type { PluginImEvent } from '@kiki/protocol';
+import { registerImSessionRoutes } from '../../../src/routes/imSessions';
 import { ImSessionBridge } from '../../../src/services/imSession/bridge';
 import { PluginImAdapterBridge } from '../../../src/services/imSession/pluginAdapter';
 import type { ImAdapterFactory } from '../../../src/services/imSession/adapter';
@@ -69,7 +71,7 @@ async function fixture(pluginId: string, direction = { inbound: true, outbound: 
   return { host, registration, report: (diagnostic: unknown, previous = false) => call('report', { diagnostic, previous }), emit: (event: PluginImEvent) => call('event', event), generated: (event: PluginImEvent, generation: { generateBytes?: number; generateText?: { character: string; length: number }; previous?: boolean; incomplete?: boolean }) => call('event', { event, ...generation }), state: () => call('state') };
 }
 
-async function hostBridge(registrations: readonly PluginImAdapterRegistration[], builtin?: { adapter: FakeImAdapter; minSendIntervalMs?: number }, clock?: { now: () => number; wait: (ms: number) => Promise<void> }, overrides: { sessions?: Partial<ImSessionPorts['sessions']>; history?: ImSessionPorts['history'] } = {}) {
+async function hostBridge(registrations: readonly PluginImAdapterRegistration[], builtin?: { adapter: FakeImAdapter; minSendIntervalMs?: number }, clock?: { now: () => number; wait: (ms: number) => Promise<void> }, overrides: { sessions?: Partial<ImSessionPorts['sessions']>; history?: ImSessionPorts['history']; store?: Pick<ImSessionPorts, 'load' | 'save'> } = {}) {
   const factories: ImAdapterFactory[] = builtin === undefined ? [] : [{ ...fakeAdapterFactory(builtin.adapter), minSendIntervalMs: builtin.minSendIntervalMs }];
   const registry = new PluginImAdapterBridge(factories);
   let sink: PluginImAdapterSink | undefined;
@@ -84,7 +86,7 @@ async function hostBridge(registrations: readonly PluginImAdapterRegistration[],
       readVisible: async () => ({ text: '', done: true, media: [] }), listInteractions: async () => ({ approvals: [], questions: [] }),
       decideApproval: async () => 'decided', decideHostKey: async () => 'decided', answerQuestion: async () => 'answered', ...overrides.sessions },
     history: overrides.history,
-    logger: { info() {} }, load: async () => undefined, save: async () => undefined,
+    logger: { info() {} }, load: overrides.store?.load ?? (async () => undefined), save: overrides.store?.save ?? (async () => undefined),
   };
   const bridge = new ImSessionBridge({ ports, factories, editIntervalMs: 0, now: clock?.now, wait: clock?.wait });
   bridges.push(bridge);
@@ -354,6 +356,186 @@ describe('plugin IM adapter contribution', () => {
     expect((await first.state()).started).toBe(2);
     expect((await other.state()).started).toBe(1);
     expect((await bridge.snapshot()).bindings).toHaveLength(2);
+  });
+
+  it('applies a plugin-declared service desk policy to new chats', async () => {
+    const plugin = memoryRegistration('fixture-desk', 'fixture-desk-realm');
+    const definition = pluginImAdapterDefinitionSchema.parse({ ...plugin.entry.definition, serviceDesk: { autoBind: { personaId: 'desk-persona', private: true, groupPolicy: { wake: 'always' } }, commands: 'off', mobileInteractions: false } });
+    expect(() => pluginImAdapterDefinitionSchema.parse({ ...plugin.entry.definition, serviceDesk: { autoBind: { private: true } } })).toThrow();
+    const created: unknown[] = [];
+    const { bridge, submitted } = await hostBridge([{ ...plugin.entry, definition }], undefined, undefined, { sessions: { create: async (input) => { created.push(input); return { sessionId: 'desk-session', personaId: input.personaId }; } } });
+    await vi.waitFor(async () => { expect((await bridge.snapshot()).instances.find((item) => item.id === plugin.entry.instanceId)?.adapter).toBe('running'); });
+    await plugin.emit({ eventId: 'desk-1', identity: group, kind: 'text', text: '/Users/me/app crashes' });
+    expect(created).toEqual([{ personaId: 'desk-persona', workspace: undefined, private: true, title: undefined }]);
+    expect(submitted).toEqual([expect.objectContaining({ sessionId: 'desk-session', promptId: `im:${plugin.entry.instanceId}:desk-1`, content: [{ type: 'text', text: '/Users/me/app crashes' }] })]);
+    const snapshot = await bridge.snapshot();
+    expect(snapshot.bindings).toEqual([expect.objectContaining({ session_id: 'desk-session', binding_scope: 'chat', mobile_interactions: false })]);
+    expect(snapshot.instances.find((item) => item.id === plugin.entry.instanceId)).toMatchObject({ service_desk_source: 'adapter', service_desk: { commands: 'off', mobile_interactions: false } });
+  });
+
+  it('keeps excluded first senders from owning a service desk chat or approving its tickets', async () => {
+    const adapter = new FakeImAdapter('telegram', '42');
+    const excluded = { ...group, senderId: 'outsider' };
+    const create = vi.fn(async () => ({ sessionId: 'desk-session' }));
+    const decisions: string[] = [];
+    const { bridge, submitted } = await hostBridge([], { adapter }, undefined, { sessions: {
+      create,
+      listInteractions: async () => ({ approvals: [{ id: 'order', expiresAt: Date.now() + 60_000, toolName: 'Read', action: 'Read order' }], questions: [] }),
+      decideApproval: async ({ decision }) => { decisions.push(decision); return 'decided'; },
+    } });
+    await bridge.setServiceDesk('builtin', {
+      auto_bind: { persona_id: 'desk', binding_scope: 'chat', group_policy: { wake: 'senders', senders: [group.senderId] } },
+      mobile_interactions: true,
+    });
+    await adapter.emit({ eventId: 'outside', identity: excluded, kind: 'text', text: 'first', mentioned: true });
+    expect.soft(create).not.toHaveBeenCalled();
+    expect.soft((await bridge.snapshot()).bindings).toEqual([]);
+    await adapter.emit({ eventId: 'inside', identity: group, kind: 'text', text: 'read order' });
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(submitted).toMatchObject([{ promptId: 'im:builtin:inside' }]);
+    expect.soft((await bridge.snapshot()).bindings).toMatchObject([{ binding_scope: 'chat', identity: { sender_id: group.senderId } }]);
+    await bridge.syncInteractions();
+    const approval = adapter.sent.find(item => item.code === 'approval');
+    expect.soft(approval?.identity.senderId).toBe(group.senderId);
+    const callbackData = approval?.buttons?.[0]?.id;
+    expect(callbackData).toBeDefined();
+    await adapter.emit({ eventId: 'outside-click', identity: excluded, kind: 'callback', callbackData });
+    expect.soft(decisions).toEqual([]);
+    await adapter.emit({ eventId: 'inside-click', identity: group, kind: 'callback', callbackData });
+    expect(decisions).toEqual(['approved']);
+  });
+
+  it('never flushes a service desk answer admitted while output was disabled', async () => {
+    const adapter = new FakeImAdapter('telegram', '42');
+    const prompts: string[] = [];
+    let stored = '';
+    const { bridge } = await hostBridge([], { adapter }, undefined, {
+      store: { load: async () => stored, save: async value => { stored = value; } },
+      sessions: {
+        create: async () => ({ sessionId: 'desk-session' }),
+        submit: async ({ promptId }) => {
+          prompts.push(promptId);
+          return { promptId, turnId: prompts.length, duplicate: false, deliveryState: 'pending' };
+        },
+        readVisible: async (_sessionId, _promptId, turnId) => {
+          const text = `answer ${turnId}`;
+          return { text, done: true, media: [], turn: { key: `turn:${turnId}`, finalText: text, sendMessageCalls: [] } };
+        },
+      },
+    });
+    await bridge.setServiceDesk('builtin', { auto_bind: { persona_id: 'desk' }, replies: 'off' });
+    const emit = (eventId: string) => adapter.emit({ eventId, identity: privateChat, kind: 'text', text: eventId });
+    await emit('first');
+    await vi.waitFor(() => { expect(JSON.parse(stored).replies).toMatchObject([{ open: false }]); });
+    expect(adapter.sent.map(item => item.text)).toEqual(['answer 1']);
+    const binding = (await bridge.snapshot()).bindings[0]!;
+    await bridge.updateBinding(binding.id, { outputEnabled: false });
+    await emit('withheld');
+    expect.soft(JSON.parse(stored).replies).not.toContainEqual(expect.objectContaining({ promptId: 'im:builtin:withheld', open: true }));
+    await bridge.updateBinding(binding.id, { outputEnabled: true });
+    await emit('third');
+    await vi.waitFor(() => { expect(adapter.sent.some(item => item.text === 'answer 3')).toBe(true); });
+    expect(prompts).toEqual(['im:builtin:first', 'im:builtin:withheld', 'im:builtin:third']);
+    expect(adapter.sent.map(item => item.text)).toEqual(['answer 1', 'answer 3']);
+  });
+
+  it.each(['PUT', 'DELETE'] as const)('keeps the previous service desk override for GET and new chats after a failed %s', async method => {
+    const plugin = memoryRegistration('fixture-policy', 'fixture-policy-realm');
+    const definition = pluginImAdapterDefinitionSchema.parse({ ...plugin.entry.definition, serviceDesk: { autoBind: { personaId: 'default' } } });
+    let stored = '';
+    let failSave = false;
+    const { bridge, submitted } = await hostBridge([{ ...plugin.entry, definition }], undefined, undefined, {
+      sessions: { create: async ({ personaId }) => ({ sessionId: `session-${personaId}`, personaId }) },
+      store: {
+        load: async () => stored,
+        save: async value => {
+          if (failSave) throw new Error('policy-save-failed');
+          stored = value;
+        },
+      },
+    });
+    const app = Fastify();
+    registerImSessionRoutes(app, bridge);
+    const url = `/im/sessions/instances/${encodeURIComponent(plugin.entry.instanceId)}/service-desk`;
+    const policy = { auto_bind: { persona_id: 'original' } };
+    try {
+      expect((await app.inject({ method: 'PUT', url, payload: policy })).json().code).toBe(0);
+      failSave = true;
+      const failed = await app.inject({ method, url, payload: method === 'PUT' ? { auto_bind: { persona_id: 'replacement' } } : undefined });
+      expect(failed.json()).toMatchObject({ code: 50001, msg: 'policy-save-failed', data: null });
+      failSave = false;
+      const snapshot = (await app.inject({ method: 'GET', url: '/im/sessions' })).json().data;
+      expect.soft(snapshot.instances).toMatchObject([{ service_desk_source: 'instance', service_desk: policy }]);
+      await plugin.emit({ eventId: 'new-chat', identity: privateChat, kind: 'text', text: 'help' });
+      expect(submitted).toMatchObject([{ sessionId: 'session-original' }]);
+      expect(JSON.parse(stored).instances).toMatchObject([{ serviceDesk: { autoBind: { personaId: 'original' } } }]);
+    } finally { await app.close(); }
+  });
+
+  it('returns a thrown plugin send error to the receipt detail instead of a generic unknown', async () => {
+    const plugin = memoryRegistration('fixture-throw', 'fixture-throw-realm');
+    const definition = pluginImAdapterDefinitionSchema.parse({ ...plugin.entry.definition, mediaCapabilities: [{ kind: 'image', mimeTypes: ['image/*'] }] });
+    const { bridge } = await hostBridge([{ ...plugin.entry, definition }]);
+    await vi.waitFor(async () => { expect((await bridge.snapshot()).instances.find((item) => item.id === plugin.entry.instanceId)?.adapter).toBe('running'); });
+    await plugin.emit({ eventId: 'throw-bind', identity: privateChat, kind: 'text', text: 'bind me' });
+    await bridge.confirm((await bridge.snapshot()).discoveries[0]!.id, { target: { kind: 'session', session_id: 'session-1' } });
+    const channel = `im:${(await bridge.snapshot()).bindings[0]!.id}`;
+    plugin.request.mockRejectedValueOnce(new Error('Error: blocked by the outbound check'));
+    const text = await bridge.sendUserMessage({ sessionId: 'session-1', toolCallId: 'throw-text', channel, text: 'hello', attachments: [] });
+    expect(text.channels?.[0]).toMatchObject({ status: 'unknown', detail: 'blocked by the outbound check' });
+    plugin.request.mockRejectedValueOnce(new Error('media gateway down'));
+    const media = await bridge.sendUserMessage({ sessionId: 'session-1', toolCallId: 'throw-media', channel, text: '', attachments: [{ blobId: 'fixture-image', path: 'fixture.png', size: 3, mimeType: 'image/png', kind: 'image' }] });
+    expect(media.channels?.[0]).toMatchObject({ status: 'unknown', detail: 'media gateway down' });
+  });
+
+  it('keeps accepted IDs, segment indices and explicit outcomes when plugin sends fail', async () => {
+    const plugin = memoryRegistration('fixture-segments', 'fixture-segments-realm');
+    const definition = pluginImAdapterDefinitionSchema.parse({ ...plugin.entry.definition, mediaCapabilities: [{ kind: 'image', mimeTypes: ['image/*'] }] });
+    const registry = new PluginImAdapterBridge([]);
+    await registry.replace([{ ...plugin.entry, definition }]);
+    const adapter = registry.factories[0]!.create({ instanceId: plugin.entry.instanceId, credential: plugin.entry.revision });
+    await adapter.start(async () => undefined);
+    try {
+      const parts = { identity: privateChat, code: 'reply', parts: ['one', 'two', 'three'] };
+      plugin.request.mockResolvedValueOnce({ status: 'delivered', messageIds: ['a', 'b'] }).mockRejectedValueOnce(new Error('transport disconnected'));
+      await expect(adapter.sendTextParts(parts)).rejects.toMatchObject({ name: 'ImSendError', outcome: 'unknown', acceptedIds: ['a', 'b'], failedPart: 1 });
+      expect(plugin.request).toHaveBeenCalledTimes(2);
+      plugin.request.mockResolvedValueOnce({ status: 'delivered', messageIds: ['a'] }).mockResolvedValueOnce({ status: 'partial', messageIds: ['b'] });
+      await expect(adapter.sendTextParts(parts)).rejects.toMatchObject({ outcome: 'partial', acceptedIds: ['a', 'b'], failedPart: 1 });
+      const image = { identity: privateChat, name: 'img.png', mediaType: 'image/png', bytes: new Uint8Array([1]), kind: 'image' };
+      plugin.request.mockRejectedValueOnce(new Error('response lost')).mockRejectedValueOnce(new Error('bad_format'));
+      await expect(adapter.sendMedia!(image)).rejects.toMatchObject({ name: 'ImSendError', outcome: 'unknown', message: 'response lost' });
+      await expect(adapter.sendFile({ ...image, asVoice: false, asImage: true })).rejects.toMatchObject({ name: 'ImSendError', outcome: 'unknown', message: 'bad_format' });
+      for (const status of ['failed', 'unsupported', 'partial'] as const) {
+        plugin.request.mockResolvedValueOnce({ status, detail: 'provider receipt' });
+        await expect(adapter.sendMedia!(image)).resolves.toMatchObject({ status, detail: 'provider receipt' });
+      }
+    } finally { await adapter.stop(); }
+  });
+
+  it('does not replay a thrown plugin RPC from the interaction outbox after reconnect or restart', async () => {
+    const plugin = memoryRegistration('fixture-interactions', 'fixture-interactions-realm');
+    let stored = '';
+    const pending = { approvals: [{ id: 'approve', expiresAt: Date.now() + 60_000, toolName: 'Read', action: 'Read order' }], questions: [] };
+    const open = () => hostBridge([plugin.entry], undefined, undefined, {
+      sessions: { listInteractions: async () => pending },
+      store: { load: async () => stored, save: async (value) => { stored = value; } },
+    });
+    const { bridge } = await open();
+    await plugin.emit({ eventId: 'discovery', identity: privateChat, kind: 'text', text: 'hello' });
+    await bridge.confirm((await bridge.snapshot()).discoveries[0]!.id, { target: { kind: 'session', session_id: 'session-1' } });
+    plugin.request.mockRejectedValueOnce(new Error('lost acknowledgement'));
+    await expect(bridge.syncInteractions()).rejects.toMatchObject({ name: 'ImSendError', outcome: 'unknown', message: 'lost acknowledgement' });
+    expect(JSON.parse(stored).outbox).toMatchObject([{ delivery: 'unknown', interactionId: 'approve' }]);
+    await bridge.setListening(plugin.entry.instanceId, false);
+    await bridge.setListening(plugin.entry.instanceId, true);
+    await bridge.syncInteractions();
+    await bridge.close();
+    const restarted = await open();
+    await restarted.bridge.syncInteractions();
+    expect((await restarted.bridge.snapshot()).instances[0]?.adapter).toBe('running');
+    expect(JSON.parse(stored).outbox).toMatchObject([{ delivery: 'unknown', interactionId: 'approve' }]);
+    expect(plugin.request).toHaveBeenCalledTimes(1);
   });
 
   it('keeps old sender bindings narrow and enforces each single-direction connection', async () => {
