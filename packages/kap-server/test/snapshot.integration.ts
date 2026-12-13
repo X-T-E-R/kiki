@@ -2622,6 +2622,31 @@ describe('cold session snapshot', () => {
     expect(child?.live).not.toBe(true);
   });
 
+  it('keeps legacy cold session permission_mode unset when permission was never configured', async () => {
+    const sessionId = await createSession();
+    const { main } = await mainOf(sessionId);
+    await main.accessor.get(IWireService).flush();
+    await closeSessionById(server!.core.accessor, sessionId);
+    const cold = await assembleSnapshot(server!.core as never, server!.broadcaster as never, sessionId);
+    expect(cold.session.agent_config.permission_mode).toBeUndefined();
+    const legacyRef = {
+      source: { kind: 'snapshot' as const, id: 'legacy' },
+      path: ['session', 'agent_config'],
+      kind: 'object' as const,
+      offset: 0,
+      total: Object.keys(cold.session.agent_config).length,
+      revision: contentRevision(cold.session.agent_config),
+    };
+    const segment = await readBrowseSnapshotContent(
+      server!.core as never,
+      server!.broadcaster as never,
+      sessionId,
+      'main',
+      legacyRef,
+    );
+    expect((segment?.value as { permission_mode?: unknown } | undefined)?.permission_mode).toBeUndefined();
+  });
+
   it('cancels an in-flight cold snapshot read and serves the saved context after reopen', async () => {
     const sessionId = await createSession();
     const { main } = await mainOf(sessionId);

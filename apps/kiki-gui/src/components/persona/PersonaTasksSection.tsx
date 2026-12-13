@@ -34,7 +34,7 @@ import { InlineError, SavedTick } from '../controls';
 import { CRON_TASKS_QUERY_KEY } from '../GlobalCronPanel';
 import { Icon } from '../icons';
 import { useGuardedNavigate } from '../dirtyGuard';
-import { useNow } from '../RelativeTime';
+import { useCountdownNow } from '../RelativeTime';
 import { CreateRoomDialog } from '../room/CreateRoomDialog';
 import { useSavedTick } from '../settings/useSavedTick';
 import { personaDailyUrl } from './personaNavigation';
@@ -350,6 +350,6 @@ export function PersonaTasksSection({ persona }: PersonaTasksSectionProps) {
 /** Countdown to the next fire, aging on the shared clock, like the cron page. */
 function NextFireAt({ at }: { readonly at: string }) {
   const { time } = useI18n();
-  useNow();
+  useCountdownNow(at);
   return <span className="tabular-nums" title={time.absoluteTime(at)}>{time.timeUntil(at)}</span>;
 }

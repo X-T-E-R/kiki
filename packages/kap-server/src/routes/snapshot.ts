@@ -880,7 +880,11 @@ export async function readBrowseSnapshotContent(
         () => readColdMainWireProjection(core, summary.workspaceId, sessionId, timing.signal), timing);
       timing.signal?.throwIfAborted();
       return readContentSegment({ session: { ...session, message_count: projection.transcript.logicalEntries.length,
-        agent_config: { ...session.agent_config, permission_mode: projection.permissionMode, plan_mode: projection.planActive } } }, ref);
+        agent_config: {
+          ...session.agent_config,
+          permission_mode: session.agent_config.permission_mode ?? (projection.permissionConfigured ? projection.permissionMode : undefined),
+          plan_mode: session.agent_config.plan_mode ?? projection.planActive,
+        } } }, ref);
     }
     const liveHandle = core.accessor.get(ISessionManager).get(sessionId);
     if (field === 'subagents' && liveHandle !== undefined && 'accessor' in liveHandle && liveHandle.accessor !== undefined) {

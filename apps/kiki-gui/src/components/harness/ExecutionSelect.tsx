@@ -41,7 +41,7 @@ import {
   resolveExecutorModelThinkingLevels,
   type ExecutorCapabilityPresentation,
 } from '../../lib/executorCapabilities';
-import { useElapsedSince } from '../RelativeTime';
+import { useExecutorCapabilityClock } from './useExecutorCapabilityClock';
 import { useOptionalConnection } from '../../state/connection';
 import {
   MENU_ROW_CLASS,
@@ -198,8 +198,7 @@ export function ExecutionSelect({
     ? executorResponse
     : executorModelsQuery.data;
 
-  // Only external engines with a loaded capability snapshot need the 1s freshness clock.
-  const now = useElapsedSince(!isNative && effectiveExecutorResponse !== undefined ? 0 : undefined) ?? 0;
+  const now = useExecutorCapabilityClock(isNative ? undefined : effectiveExecutorResponse?.observed_at);
 
   const executorCapabilities = useMemo(() => {
     if (isNative || !effectiveExecutorResponse) return undefined;

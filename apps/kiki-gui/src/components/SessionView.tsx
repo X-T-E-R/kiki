@@ -106,6 +106,7 @@ import {
 import { projectPresentedText, readTextPresentation, type ContentRef } from '@kiki/transcript';
 import { MediaPreviewProvider, PreviewToggleButton, useMediaPreview } from './mediaPreview';
 import { getBackEntry } from '../lib/navHistory';
+import { parseServerPermissionMode } from '../lib/permissionModes';
 import type { MediaPreviewApi } from './mediaPreviewContext';
 import {
   SESSION_REWRITTEN_EVENT,
@@ -3118,10 +3119,11 @@ const SessionWorkspace = memo(function SessionWorkspace({
   }, [state.session, state.cursor.seq, listedSession]);
   useViewedSession(host, sessionId, viewedCursor);
 
+  const serverDefaultPermissionMode = parseServerPermissionMode(configQuery.data?.default_permission_mode);
   const permissionMode = resolveControlledValue(
     permissionOverride,
     state.permissionMode,
-    defaults.defaultPermissionMode,
+    serverDefaultPermissionMode ?? defaults.defaultPermissionMode,
   );
   const planMode = resolveControlledFlag(planOverride, state.planMode, state.loaded, defaults.defaultPlanMode);
   useEffect(() => {

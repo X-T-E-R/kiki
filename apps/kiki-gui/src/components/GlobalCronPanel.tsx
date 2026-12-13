@@ -50,7 +50,7 @@ import { useConnection } from '../state/connection';
 import { ConfirmDialog } from './ConfirmDialog';
 import { CronTaskEditor } from './CronTaskEditor';
 import { PAGE_WIDTH, PageHeader, useWorkspaceScope } from './PageChrome';
-import { useNow } from './RelativeTime';
+import { RelativeTime, useCountdownNow, useMinuteNow } from './RelativeTime';
 import { PRIMARY_BUTTON, SECONDARY_BUTTON } from './ui';
 import { usePhoneMode } from '../lib/layoutHooks';
 import { WorkspaceScopeControl } from './WorkspaceScopeControl';
@@ -200,7 +200,7 @@ function ClockGlyph({ className }: { readonly className?: string }) {
 /** Countdown to the next fire ("in 5m"), aging with the shared 1s clock. */
 function NextFire({ at }: { readonly at: string }) {
   const { time } = useI18n();
-  useNow();
+  useCountdownNow(at);
   return (
     <span className="tabular-nums" title={time.absoluteTime(at)}>
       {time.timeUntil(at)}
@@ -210,11 +210,10 @@ function NextFire({ at }: { readonly at: string }) {
 
 function LastFire({ at }: { readonly at: string | null }) {
   const { t, time } = useI18n();
-  useNow();
   if (at === null) return <>{t('cron.neverRun')}</>;
   return (
     <span className="tabular-nums" title={time.absoluteTime(at)}>
-      {time.relativeTime(at)}
+      <RelativeTime at={at} />
     </span>
   );
 }
@@ -270,7 +269,7 @@ function CronNextCheckTimeline({
   resolveOwner,
 }: CronNextCheckTimelineProps) {
   const { t, tp, locale, time } = useI18n();
-  const nowMs = useNow();
+  const nowMs = useMinuteNow(tasks.length > 0);
   const projection = useMemo(
     () => projectNextCheckTimeline(tasks, nowMs, window),
     [tasks, nowMs, window],
@@ -885,7 +884,6 @@ export function CronPage({ sessions, workspaceOptions, onNavigate, onToggleSideb
   const { client } = useConnection();
   const { t, tp, locale } = useI18n();
   const queryClient = useQueryClient();
-  const nowMs = useNow();
   const [pendingDelete, setPendingDelete] = useState<CronTask | null>(null);
   const [editing, setEditing] = useState<{ readonly task: CronTask | undefined } | null>(null);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
@@ -1098,6 +1096,20 @@ export function CronPage({ sessions, workspaceOptions, onNavigate, onToggleSideb
   // "what will run next" list is never interleaved with dormant ones.
   const activeTasks = useMemo(() => tasks.filter((task) => !task.paused), [tasks]);
   const pausedTasks = useMemo(() => tasks.filter((task) => task.paused), [tasks]);
+  const earliestActiveNextAt = useMemo(() => {
+    let earliestIso: string | null = null;
+    let earliestMs = Number.POSITIVE_INFINITY;
+    for (const task of activeTasks) {
+      if (task.next_fire_at === null) continue;
+      const ms = Date.parse(task.next_fire_at);
+      if (!Number.isNaN(ms) && ms < earliestMs) {
+        earliestMs = ms;
+        earliestIso = task.next_fire_at;
+      }
+    }
+    return earliestIso;
+  }, [activeTasks]);
+  const nowMs = useCountdownNow(earliestActiveNextAt, activeTasks.length > 0);
 
   const resolveOwner = useCallback((task: CronTask): string => {
     const ws = workspacesById.get(task.workspace_id)?.name ?? task.workspace_id;

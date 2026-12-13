@@ -42,7 +42,7 @@ import { useI18n } from '../../i18n';
 import { type AgentProfileCatalogMode } from '../../lib/agentProfileCatalog';
 import type { KikiClient } from '../../lib/client';
 import { useLayerHistory } from '../../lib/layerHistory';
-import { RECOMMENDED_PERMISSION_MODE } from '../../lib/permissionModes';
+import { parseServerPermissionMode, RECOMMENDED_PERMISSION_MODE } from '../../lib/permissionModes';
 import { pushToast } from '../../lib/toasts';
 import { anyOverlayOpen } from '../../lib/uiBusy';
 import { ConnectionScope, useOptionalConnection, type ConnectionValue } from '../../state/connection';
@@ -176,10 +176,11 @@ function MobileChatWorkspaceBody({
     setDraft((prev) => ({ text, revision: prev.revision + 1 }));
   }, [draftKey]);
   const [attachments, setAttachments] = useState<readonly ComposerAttachment[]>(() => readComposerState(draftKey).attachments ?? []);
-  const [permissionMode, setPermissionMode] = useState<PermissionMode>(
-    () => stream.state.permissionMode ?? RECOMMENDED_PERMISSION_MODE,
-  );
+  const [permissionOverride, setPermissionOverride] = useState<PermissionMode | undefined>(undefined);
   const [effortOverride, setEffortOverride] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    setPermissionOverride(undefined);
+  }, [sessionId]);
   const previewRef = useRef<MediaPreviewApi | null>(null);
   const lastRestoredNonceRef = useRef<number | undefined>(undefined);
   const location = useLocation();
@@ -272,10 +273,12 @@ function MobileChatWorkspaceBody({
   const configQuery = useQuery({
     queryKey: ['config', spaceKey],
     queryFn: () => client.getConfig(),
-    enabled: typeof client.getConfig === 'function' && modelCatalog === undefined,
+    enabled: typeof client.getConfig === 'function',
     staleTime: 60_000,
     retry: 1,
   });
+  const serverDefaultPermissionMode = parseServerPermissionMode(configQuery.data?.default_permission_mode);
+  const permissionMode = permissionOverride ?? stream.state.permissionMode ?? serverDefaultPermissionMode ?? RECOMMENDED_PERMISSION_MODE;
   const serverDefaultModel = configQuery.data?.default_model ?? modelCatalog?.[0]?.id;
   const sessionModel = state.model ?? session?.agent_config?.model ?? undefined;
   const effectiveModel = selectedModel ?? sessionModel ?? serverDefaultModel;
@@ -578,7 +581,7 @@ function MobileChatWorkspaceBody({
                     onChangeModel={(next) => {
                       onSelectModel(next);
                     }}
-                    onChangePermissionMode={setPermissionMode}
+                    onChangePermissionMode={setPermissionOverride}
                     onChangePlanMode={onPlanModeChange}
                     onChangeEffort={setEffortOverride}
                     onCompactContext={

@@ -69,6 +69,7 @@ import { useConnection } from '../../state/connection';
 import { usePromoteAgent, type PromoteAgentAction } from '../../lib/usePromoteAgent';
 import { NavBackButton } from '../NavBackButton';
 import { anyOverlayOpen } from '../../lib/uiBusy';
+import { parseServerPermissionMode } from '../../lib/permissionModes';
 import { useMediaQuery, usePhoneMode } from '../../lib/layoutHooks';
 import { AgentBreadcrumb, AgentFamilyPopover } from '../AgentBreadcrumb';
 import {
@@ -1764,8 +1765,9 @@ function ChildAgentWorkspace({
   const runtimeWriteQueue = useRef(Promise.resolve());
   const runtimeRevision = useRef({ permission: 0, plan: 0 });
   const confirmedRuntime = useRef<{ permission?: PermissionMode; plan?: boolean }>({});
+  const serverDefaultPermissionMode = parseServerPermissionMode(configQuery.data?.default_permission_mode);
   const inheritedPermissionMode = isBranch
-    ? (parentPermissionMode ?? liveSettings.defaultPermissionMode)
+    ? (parentPermissionMode ?? serverDefaultPermissionMode ?? liveSettings.defaultPermissionMode)
     : undefined;
   const permissionMode = permissionOverride ?? agentLiveState.permissionMode ?? inheritedPermissionMode ?? 'manual';
   const planMode = planOverride ?? agentLiveState.planMode ?? false;

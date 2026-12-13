@@ -136,7 +136,7 @@ import { useComposerContextMenu } from './ComposerContextMenu';
 import { ComposerInput, type ComposerReferenceLabel, type ComposerSkillSpan } from './ComposerInput';
 import { normalizeComposerText, type ComposerInputHandle } from '../lib/composerInput';
 import { Icon, resolvePluginSlotIconName } from './icons';
-import { useElapsedSince } from './RelativeTime';
+import { useExecutorCapabilityClock } from './harness/useExecutorCapabilityClock';
 import { useComposerSsh } from './ssh/ComposerSsh';
 import { roomRefFetcher, useRoomRefDirectory } from '../lib/roomRefs';
 import { useThreadRefDirectory } from '../lib/threadRefs';
@@ -1771,12 +1771,10 @@ function ComposerFull({
     staleTime: 60_000,
     retry: false,
   });
-  // An external engine's capabilities go stale with age, so reading them
-  // follows the second clock — but only such an engine has any. Joining the
-  // clock unconditionally re-rendered the whole composer every second in
-  // every session. Elapsed time since 0 is the clock itself; without an
-  // engine the value is never read (both responses are absent).
-  const capabilityNow = useElapsedSince(executorId !== undefined || boundExecutorId !== undefined ? 0 : undefined) ?? 0;
+  const capabilityNow = useExecutorCapabilityClock(
+    executorModelResponse?.observed_at,
+    boundExecutorModelsQuery.data?.observed_at,
+  );
   const compactAvailability = useMemo((): ContextMeterCompactAvailability | undefined => {
     if (boundExecutorId === undefined) return undefined;
     if (engine?.advertisesCompact === true) return { available: true };

@@ -64,6 +64,8 @@ const minutesSnapshot = (): number => minutes.getSnapshot();
 const idleSubscribe = (): (() => void) => () => {};
 const idleSnapshot = (): number => 0;
 
+const COUNTDOWN_SECONDS_WINDOW_MS = 120_000;
+
 /** Shared second clock for live elapsed-duration and countdown displays. */
 export function useNow(enabled = true): number {
   return useSyncExternalStore(
@@ -71,6 +73,34 @@ export function useNow(enabled = true): number {
     secondsSnapshot,
     secondsSnapshot,
   );
+}
+
+/** Shared minute clock for coarse timelines and >2m schedules. */
+export function useMinuteNow(enabled = true): number {
+  return useSyncExternalStore(
+    enabled ? minutesSubscribe : idleSubscribe,
+    minutesSnapshot,
+    minutesSnapshot,
+  );
+}
+
+/**
+ * Adaptive countdown clock for `timeUntil(at)`: silent when disabled, absent,
+ * or expired; subscribes to the 1-minute clock while >2m remain and upgrades
+ * to the 1-second clock only inside the final 2 minutes.
+ */
+export function useCountdownNow(at: string | null | undefined, enabled = true): number {
+  const targetMs = enabled && at !== null && at !== undefined ? Date.parse(at) : Number.NaN;
+  const remainingMs = Number.isNaN(targetMs) ? -1 : targetMs - Date.now();
+  const mode = !enabled || remainingMs <= 0
+    ? 'idle'
+    : remainingMs <= COUNTDOWN_SECONDS_WINDOW_MS
+      ? 'seconds'
+      : 'minutes';
+  const subscribe = mode === 'seconds' ? secondsSubscribe : mode === 'minutes' ? minutesSubscribe : idleSubscribe;
+  const getSnapshot = mode === 'seconds' ? secondsSnapshot : mode === 'minutes' ? minutesSnapshot : idleSnapshot;
+  const value = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  return mode === 'idle' ? Date.now() : value;
 }
 
 /**

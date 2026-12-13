@@ -5069,3 +5069,34 @@ it.each(['restoring', 'waiting_switch'] as const)('retains the branch admission 
   expect(container.querySelector('[data-admission]')).toBeNull();
   expect(container.querySelectorAll('[data-timeline-user="pending branch send"]')).toHaveLength(1);
 });
+
+it('inherits server default_permission_mode on a branch when parent and branch permissionMode are absent', async () => {
+  harness.getConfig.mockResolvedValue({ default_permission_mode: 'yolo' });
+  const forest = testForest('idle', false, { isBranch: true, executorId: 'native' });
+  const controller = controllerStub({
+    forest,
+    agentStates: {
+      child: {
+        ...createViewState('session'),
+        loaded: true,
+        transcriptReady: true,
+        permissionMode: undefined,
+      },
+    },
+  });
+  await renderWorkspace({
+    forest,
+    controller,
+    sessionState: {
+      ...createViewState('session'),
+      loaded: true,
+      permissionMode: undefined,
+    },
+  });
+  await settle();
+  const trigger = dock.querySelector<HTMLButtonElement>('[data-mode-select] button');
+  expect(trigger?.getAttribute('data-permission-tone')).toBe('danger');
+  await act(async () => { trigger!.click(); });
+  await settle();
+  expect(document.querySelector('[data-permission-panel] [data-permission-mode="yolo"]')?.getAttribute('aria-selected')).toBe('true');
+});

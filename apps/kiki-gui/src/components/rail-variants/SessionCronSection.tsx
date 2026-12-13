@@ -28,7 +28,7 @@ import { RAIL_MARK } from '../agent-panel/InspectorAgents';
 import { INSPECTOR_HEAD, INSPECTOR_LINK } from '../agent-panel/InspectorSection';
 import { DisclosureChevron, Icon } from '../icons';
 import { LifeMark } from '../LifeMark';
-import { useNow } from '../RelativeTime';
+import { useCountdownNow } from '../RelativeTime';
 import { FOCUS_RING } from './shell';
 
 const FALLBACK_QUERY_CLIENT = new QueryClient({
@@ -136,7 +136,7 @@ function CronHead({
 /** Countdown to the next fire, aging with the shared clock. */
 export function NextFire({ at }: { readonly at: string }) {
   const { time } = useI18n();
-  useNow();
+  useCountdownNow(at);
   return (
     <span data-rail-cron-next className="shrink-0 tabular-nums" title={time.absoluteTime(at)}>
       {time.timeUntil(at)}
@@ -335,8 +335,7 @@ function SessionCronList({ sessionId, client }: { readonly sessionId: string; re
     : tasks.length === 0
       ? t('rail.cron.empty')
       : nextAt === null ? t('cron.status.paused') : time.timeUntil(nextAt);
-  // A folded summary that counts down has to age with the shared clock.
-  useNow();
+  useCountdownNow(nextAt, !open && loaded && tasks.length > 0);
   const busyId = toggle.isPending ? toggle.variables.id : remove.isPending ? remove.variables : undefined;
   const manage = useCallback(() => {
     void navigate(`/cron?session=${encodeURIComponent(sessionId)}`);

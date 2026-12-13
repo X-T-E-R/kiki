@@ -52,6 +52,7 @@ const { getConfig, listNamedAgentProfiles, listModels, listExecutors, listPerson
     profile: 'agent',
     model: undefined as string | undefined,
     thinkingEffort: undefined as string | undefined,
+    permissionMode: undefined as import('@kiki/protocol').PermissionMode | undefined,
     blocks: undefined as readonly import('@kiki/session-core/session').Block[] | undefined,
     hasMoreHistory: false,
     switches: [] as import('../lib/client').QueuedModelSwitch[],
@@ -150,6 +151,7 @@ vi.mock('@kiki/session-core/session', async (importOriginal) => {
       profile: fixture.profile,
       model: fixture.model,
       thinkingEffort: fixture.thinkingEffort,
+      permissionMode: fixture.permissionMode,
     };
     readonly getState = () => this.state;
     readonly getAgentState = () => this.state;
@@ -1902,5 +1904,29 @@ describe('live session bidirectional persona switching through ProfileSelect', (
     });
     expect(ui(container).querySelector('[data-composer-persona-chip]')).toBeNull();
     expect(profileTrigger(container)?.textContent).toContain('next message');
+  });
+
+  it('falls back to server default_permission_mode when cold state omits permissionMode and preserves explicit session mode', async () => {
+    fixture.permissionMode = undefined;
+    getConfig.mockResolvedValue({ default_permission_mode: 'yolo' });
+    const cold = await mount();
+    await settle();
+    const coldTrigger = cold.container.querySelector<HTMLButtonElement>('[data-mode-select] button');
+    expect(coldTrigger?.getAttribute('data-permission-tone')).toBe('danger');
+    await click(coldTrigger);
+    await settle();
+    expect(document.querySelector('[data-permission-panel] [data-permission-mode="yolo"]')?.getAttribute('aria-selected')).toBe('true');
+    await act(async () => { cold.root.unmount(); });
+    cold.container.remove();
+
+    fixture.permissionMode = 'manual';
+    const explicit = await mount();
+    await settle();
+    const explicitTrigger = explicit.container.querySelector<HTMLButtonElement>('[data-mode-select] button');
+    expect(explicitTrigger?.getAttribute('data-permission-tone')).toBe('plain');
+    await click(explicitTrigger);
+    await settle();
+    expect(document.querySelector('[data-permission-panel] [data-permission-mode="manual"]')?.getAttribute('aria-selected')).toBe('true');
+    fixture.permissionMode = undefined;
   });
 });
