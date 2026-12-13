@@ -395,9 +395,9 @@ export function formatReadyBanner(
   };
 
   const port = Number(origin.slice(origin.lastIndexOf(':') + 1));
-  // Borderless header: the Kimi sprite (the little mascot with eyes) sits next
-  // to the title, keeping the brand without the enclosing box.
-  const logo = ['▐█▛█▛█▌', '▐█████▌'] as const;
+  // Borderless header: the 06E paper-crane mark sits next to the title,
+  // keeping the brand without the enclosing box.
+  const logo = ['▝▘ ▗▄▟▛', '▚▟██▛▘ '] as const;
   const lines: string[] = [
     '',
     `  ${primary(logo[0])}  ${title('Kiki server ready')}  ${dim(getVersion())}`,

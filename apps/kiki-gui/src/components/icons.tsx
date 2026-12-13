@@ -346,12 +346,9 @@ const CUSTOM_PATHS: Record<CustomIconName, ReactNode> = {
       <path d="M8 8V2.2A5.8 5.8 0 0 1 13.8 8z" fill="currentColor" />
     </>
   ),
-  // Primary conductor spark + satellite: default/main native Kiki profile.
+  // 06E paper-crane monoline: default/main native Kiki profile.
   profileMain: (
-    <>
-      <path d="M7 2.5 8.3 6.2 12 7.5 8.3 8.8 7 12.5 5.7 8.8 2 7.5 5.7 6.2z" />
-      <path d="M12.2 2.5v2.4M11 3.7h2.4" />
-    </>
+    <path d="M1.5 6.5L4 3.5H5L7.5 6.5L14.5 2Q14 6 10 9L14 13Q6.5 13.5 5.5 9L4 5.5Z" />
   ),
   // Code brackets `< />`: engineering and implementation profiles.
   profileCode: <path d="M5.2 5.2 2.3 8l2.9 2.8M10.8 5.2 13.7 8l-2.9 2.8M9 3.6 7 12.4" />,

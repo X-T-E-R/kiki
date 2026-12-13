@@ -33,8 +33,10 @@ export const KIKI_COMMANDS = {
 
 export const KIKI_LOGO_PATHS = {
   viewBox: '0 0 512 512',
-  kPath: 'M154 112h70v153l96-90h91L298 278l122 122h-94L224 296v104h-70z',
-  dot: { cx: 393, cy: 116, r: 34 },
+  bodyPath: 'M34 211L120 120H168L246 230L441 415C277 424 201 386 171 309L120 177Z',
+  wingPath: 'M157 273L442 68Q404 276 259 339Z',
+  ink: '#1B1A17',
+  vermilion: '#C8401A',
 } as const
 
 export interface HeroModeSpec {

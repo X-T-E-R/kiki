@@ -323,13 +323,8 @@ onBeforeUnmount(() => {
             fill="none"
             aria-hidden="true"
           >
-            <path :d="KIKI_LOGO_PATHS.kPath" fill="#141413" />
-            <circle
-              :cx="KIKI_LOGO_PATHS.dot.cx"
-              :cy="KIKI_LOGO_PATHS.dot.cy"
-              :r="KIKI_LOGO_PATHS.dot.r"
-              fill="#DF3416"
-            />
+            <path :d="KIKI_LOGO_PATHS.bodyPath" :fill="KIKI_LOGO_PATHS.ink" />
+            <path :d="KIKI_LOGO_PATHS.wingPath" :fill="KIKI_LOGO_PATHS.vermilion" />
           </svg>
           <span class="e4-brand-name">Kiki</span>
         </a>
@@ -574,7 +569,7 @@ onBeforeUnmount(() => {
                 </g>
 
                 <!-- Vermilion signal pulses -->
-                <g fill="#DF3416">
+                <g fill="#C8401A">
                   <rect x="436" y="104" width="16" height="16" rx="4" />
                   <rect x="704" y="172" width="16" height="16" rx="4" />
                   <rect x="528" y="240" width="16" height="16" rx="4" />
@@ -640,7 +635,7 @@ onBeforeUnmount(() => {
                     y2="89"
                   />
                 </g>
-                <line x1="599" y1="78" x2="599" y2="93" stroke="#DF3416" stroke-width="2" stroke-linecap="round" />
+                <line x1="599" y1="78" x2="599" y2="93" stroke="#C8401A" stroke-width="2" stroke-linecap="round" />
               </g>
             </svg>
           </div>
@@ -787,13 +782,8 @@ onBeforeUnmount(() => {
             fill="none"
             aria-hidden="true"
           >
-            <path :d="KIKI_LOGO_PATHS.kPath" fill="#141413" />
-            <circle
-              :cx="KIKI_LOGO_PATHS.dot.cx"
-              :cy="KIKI_LOGO_PATHS.dot.cy"
-              :r="KIKI_LOGO_PATHS.dot.r"
-              fill="#DF3416"
-            />
+            <path :d="KIKI_LOGO_PATHS.bodyPath" :fill="KIKI_LOGO_PATHS.ink" />
+            <path :d="KIKI_LOGO_PATHS.wingPath" :fill="KIKI_LOGO_PATHS.vermilion" />
           </svg>
           <span>{{ copy.closing.footerNote }}</span>
         </div>
