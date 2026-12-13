@@ -1079,12 +1079,8 @@ describe('RetainedUsageService', () => {
     }
 
     function ledgerWrite(lines: readonly unknown[], overrides: Partial<ImportedUsageLedgerWrite> = {}): ImportedUsageLedgerWrite {
-      const rows = lines as { kind: string; record?: { time: number } }[];
-      const times = rows.flatMap(({ record }) => record === undefined ? [] : [record.time]);
       return {
         sourceId: 'remote-box', label: 'Remote Box', hostId: 'host-1', exportedAt: 400, lines,
-        sessionCount: rows.filter(({ kind }) => kind === 'session').length, recordCount: times.length, totalTokens: times.length * 26,
-        earliestAt: times.length > 0 ? Math.min(...times) : null, latestAt: times.length > 0 ? Math.max(...times) : null,
         ...overrides,
       };
     }

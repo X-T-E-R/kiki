@@ -1746,7 +1746,7 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
       const auth = mergeProviderRequestAuth(options?.auth, options?.headers);
       const client = this._createClient(auth);
       const headers = finalizeProviderRequestHeaders(mergeRequestHeaders(this._defaultHeaders, undefined, auth?.headers), auth);
-      const searchOrigin = hostedSearchOrigin(this._model, client.baseURL ?? this._baseUrl, auth?.apiKey ?? client.apiKey ?? this._apiKey,
+      const searchOrigin = hostedSearchOrigin(this._model, client.baseURL ?? this._baseUrl,
         headers, options?.threadScopeKey, options?.cacheKey);
       const input = convertHistoryMessages(normalizedHistory, this._model, this._toolMessageConversion, this._audioIn, searchOrigin);
       const wireTools = [...tools.map(convertTool), ...hostedSearchTools(tools, options?.requestParams?.['tools'])];

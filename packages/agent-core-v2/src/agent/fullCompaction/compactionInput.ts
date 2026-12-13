@@ -84,14 +84,12 @@ function tailTextWithinTokens(text: string, maxTokens: number): string {
   if (maxTokens <= 0) return '';
   let ascii = 0;
   let nonAscii = 0;
-  const codeUnitAt = text.charCodeAt.bind(text);
   let start = text.length;
   while (start > 0) {
     let i = start - 1;
-    const code = codeUnitAt(i);
-    if (code >= 0xdc00 && code <= 0xdfff && i > 0) {
-      const high = codeUnitAt(i - 1);
-      if (high >= 0xd800 && high <= 0xdbff) i -= 1;
+    const code = text.codePointAt(i)!;
+    if (code >= 0xdc00 && code <= 0xdfff && i > 0 && (text.codePointAt(i - 1) ?? 0) > 0xffff) {
+      i -= 1;
     }
     const isAscii = code <= 127;
     const nextAscii = ascii + (isAscii ? 1 : 0);

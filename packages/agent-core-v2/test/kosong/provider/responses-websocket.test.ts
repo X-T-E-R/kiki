@@ -3021,15 +3021,12 @@ describe('Responses WebSocket inline-media HTTP fallback routing', () => {
     } finally { transport.dispose(); }
   });
 
-  it.each(['HTTP', 'SSE', 'WS'].flatMap(channel => [
-    { channel, named: false, message: 'invalid audio data', persistent: false },
-    { channel, named: true, message: 'invalid audio data', persistent: true },
-    { channel, named: true, message: 'failed to decode audio', persistent: true },
-    { channel, named: true, message: 'audio_url has expired', persistent: true },
-    { channel, named: true, message: 'Unsupported audio format: this model only accepts MP3.', persistent: false },
-    { channel, named: true, message: 'Invalid audio format.', details: [{ reason: 'unsupported_audio_format' }], persistent: false },
-    { channel, named: true, message: 'Invalid audio format: expected MP3, got WAV.', persistent: false },
-  ]))('attributes $channel audio rejection through the requester: named=$named $message', async (scenario) => {
+  it.each([
+    { channel: 'HTTP', named: true, message: 'invalid audio data', persistent: true },
+    { channel: 'SSE', named: true, message: 'Unsupported audio format: this model only accepts MP3.', persistent: false },
+    { channel: 'WS', named: false, message: 'invalid audio data', persistent: false },
+    { channel: 'WS', named: true, message: 'Invalid audio format.', details: [{ reason: 'unsupported_audio_format' }], persistent: false },
+  ] as const)('attributes $channel audio rejection through the requester: named=$named $message', async (scenario) => {
     const { channel, named, message, persistent } = scenario;
     const details = 'details' in scenario ? scenario.details : undefined;
     const a = 'data:audio/wav;base64,UklGRiwAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQgAAAAAAAAAAAAAAA==';

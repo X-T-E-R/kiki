@@ -31,40 +31,25 @@ export class ModelSwitchQueueStatus extends Event2<{ operationId: string; receip
 
 export const MODEL_SWITCH_TERMINAL_RETENTION = 64;
 
-interface ModelSwitchQueueState {
-  entries: Map<string, QueuedModelSwitch>;
-  dependencies: Map<string, string>;
-}
-
-function retireModelSwitch(state: ModelSwitchQueueState, operationId: string): void {
-  const entry = state.entries.get(operationId);
+function retireModelSwitch(state: Map<string, QueuedModelSwitch>, operationId: string): void {
+  const entry = state.get(operationId);
   if (entry === undefined || (entry.receipt.state !== 'failed' && entry.receipt.state !== 'cancelled')) return;
-  const needed = new Set(state.dependencies.values());
-  if (needed.has(operationId)) return;
-  state.entries.delete(operationId);
-  state.entries.set(operationId, entry);
+  state.delete(operationId);
+  state.set(operationId, entry);
   const retired: string[] = [];
-  for (const [id, { receipt }] of state.entries) {
-    if ((receipt.state === 'failed' || receipt.state === 'cancelled') && !needed.has(id)) retired.push(id);
+  for (const [id, { receipt }] of state) {
+    if (receipt.state === 'failed' || receipt.state === 'cancelled') retired.push(id);
   }
-  for (let i = 0; i < retired.length - MODEL_SWITCH_TERMINAL_RETENTION; i++) state.entries.delete(retired[i]!);
+  for (let i = 0; i < retired.length - MODEL_SWITCH_TERMINAL_RETENTION; i++) state.delete(retired[i]!);
 }
 
-export function setSwitchDependency(state: ModelSwitchQueueState, promptId: string, operationId?: string): void {
-  const previous = state.dependencies.get(promptId);
-  if (previous === operationId) return;
-  if (operationId === undefined) state.dependencies.delete(promptId);
-  else state.dependencies.set(promptId, operationId);
-  if (previous !== undefined) retireModelSwitch(state, previous);
-}
-
-export const modelSwitchQueueKey = defineState('prompt.modelSwitches', (): ModelSwitchQueueState => ({ entries: new Map(), dependencies: new Map() }))
-  .replayable({ schema: z.custom<ModelSwitchQueueState>().refine(state => state?.entries instanceof Map && state.dependencies instanceof Map) })
-  .on(ModelSwitchQueued, (state, event) => { state.entries.set(event.entry.input.operationId, event.entry); })
+export const modelSwitchQueueKey = defineState('prompt.modelSwitches', (): Map<string, QueuedModelSwitch> => new Map())
+  .replayable({ schema: z.map(z.string(), z.custom<QueuedModelSwitch>()) })
+  .on(ModelSwitchQueued, (state, event) => { state.set(event.entry.input.operationId, event.entry); })
   .on(ModelSwitchQueueStatus, (state, event) => {
-    const entry = state.entries.get(event.operationId);
+    const entry = state.get(event.operationId);
     if (entry === undefined) return;
-    state.entries.set(event.operationId, { ...entry, receipt: event.receipt });
+    state.set(event.operationId, { ...entry, receipt: event.receipt });
     retireModelSwitch(state, event.operationId);
   });
 

@@ -134,12 +134,7 @@ export class WorkspaceSkillCatalogService extends Disposable implements IWorkspa
   private loadSource(source: ISkillSource, fireChange = false): Promise<void> {
     const previous = this.sourceLoadTails.get(source) ?? Promise.resolve();
     const current = previous.catch(() => undefined).then(async () => {
-      const warnings = new Set<string>();
-      const contribution = await source.load((message) => {
-        if (warnings.has(message)) return;
-        warnings.add(message);
-        this.log.warn(`skill source "${source.id}": ${message}`);
-      });
+      const contribution = await source.load();
       this.contributions.set(source.id, { c: contribution, priority: source.priority });
       if (fireChange) {
         this.remerge();

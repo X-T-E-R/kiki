@@ -37,13 +37,26 @@ describe('skillRoots', () => {
       ]);
     });
 
-    it('does not hide a realpath permission error after the directory check', async () => {
+    it('skips a root whose realpath fails with EACCES and reports a warning instead of failing discovery', async () => {
       await markGitRoot();
       await mkdir(join(root, '.kiki/skills'), { recursive: true });
+      const generic = join(root, '.agents/skills');
+      await mkdir(generic, { recursive: true });
+      const canonicalGeneric = (await realpath(generic)).replaceAll('\\', '/');
       const denied = Object.assign(new Error('access denied'), { code: 'EACCES' });
       vi.spyOn(fs, 'realpath').mockRejectedValueOnce(denied);
 
-      await expect(projectRoots(root)).rejects.toBe(denied);
+      const warnings: string[] = [];
+      await expect(projectRoots(root, { warn: (message) => warnings.push(message) })).resolves.toEqual([
+        { path: canonicalGeneric, source: 'project', scanMode: undefined },
+      ]);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain('EACCES');
+
+      vi.spyOn(fs, 'realpath').mockRejectedValueOnce(denied);
+      await expect(projectRoots(root)).resolves.toEqual([
+        { path: canonicalGeneric, source: 'project', scanMode: undefined },
+      ]);
     });
 
     it('resolves the brand .kiki/skills directory at the .git root', async () => {

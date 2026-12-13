@@ -166,13 +166,18 @@ export class WorkspaceDirsService extends Disposable implements IWorkspaceDirs {
       if (this.setFileDirs([])) this.onDidChangeEmitter.fire();
       return;
     }
-    const onDisk = await this.localConfig.readAdditionalDirs(this.workspace.cwd, async (projectRoot, configPath) => {
+    if (this.localConfig.locateConfig !== undefined) {
+      const located = await this.localConfig.locateConfig(this.workspace.cwd);
       if (!this.trust.isTrusted()) return;
-      this.projectRoot = projectRoot;
-      this.configPath = configPath;
+      this.projectRoot = located.projectRoot;
+      this.configPath = located.configPath;
       await this.watchLocalToml();
-    });
+    }
+    const onDisk = await this.localConfig.readAdditionalDirs(this.workspace.cwd);
     if (!this.trust.isTrusted()) return;
+    this.projectRoot = onDisk.projectRoot;
+    this.configPath = onDisk.configPath;
+    await this.watchLocalToml();
     for (const warning of onDisk.warnings ?? []) {
       this.log.warn(`local.toml: ${warning}`);
     }

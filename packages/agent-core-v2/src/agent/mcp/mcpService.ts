@@ -97,7 +97,6 @@ export class AgentMcpService extends Service implements IAgentMcpService {
   private readonly selection: SessionMcpSelection;
   private sessionServerKeys?: ReadonlyMap<string, string>;
   private selectionReady?: Promise<void>;
-  private pluginCatalogPending = false;
   private readonly mcpReadyGuarded: Promise<void>;
   private overrideWrites: Promise<void> = Promise.resolve();
 
@@ -412,14 +411,7 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     try {
       return await registry.list({
         cwd: this.workspaceCwd(),
-        onPluginLayerFailure: () => {
-          if (this.closing) return;
-          this.pluginCatalogPending = true;
-          this.selectionReady = undefined;
-          for (const name of this.mcpToolsByServer.keys()) {
-            if (this.unresolvedPlugin(name)) this.unregisterMcpServer(name);
-          }
-        },
+        strict: true,
       });
     } catch (error) {
       if (!this.closing) {
@@ -439,19 +431,14 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     this.sessionServerKeys = keys;
   }
 
-  private unresolvedPlugin(name: string): boolean {
-    return this.pluginCatalogPending && name.startsWith('plugin-') &&
-      !this.sessionServerKeys?.get(name)?.startsWith('global:');
-  }
-
   private sessionServerOff(name: string): boolean {
-    if (this.sessionServerKeys === undefined || this.unresolvedPlugin(name)) return true;
+    if (this.sessionServerKeys === undefined) return true;
     const key = this.sessionServerKeys.get(name);
     return key === undefined ? unmappedServerOff(name, this.selection.overrides) : this.selection.overrides.get(key) === 'off';
   }
 
   private async loadSessionOverrides(): Promise<void> {
-    const store = this.atomicDocumentStore();
+    const store = this.documents.current;
     const sessionId = this.sessionContext.sessionId;
     if (store === undefined || sessionId === undefined) return;
     const persisted = await store.get<unknown>(SESSION_MCP_OVERRIDES_SCOPE, sessionId);
@@ -463,11 +450,10 @@ export class AgentMcpService extends Service implements IAgentMcpService {
   private async restoreSessionOverrides(): Promise<void> {
     await Promise.all([this.ensureOverridesLoaded(), this.mcpReadyGuarded]);
     if (this.closing) return;
-    const withheld = this.sessionServerKeys === undefined || this.pluginCatalogPending;
+    const withheld = this.sessionServerKeys === undefined;
     const catalog = await this.readSessionCatalog(this.serverRegistry);
     if (this.closing) return;
     this.updateSessionServerKeys(catalog);
-    if (this.selectionReady !== undefined) this.pluginCatalogPending = false;
     if (withheld) {
       for (const entry of this.list()) this.handleMcpServerStatusChange(entry);
     }
@@ -487,7 +473,7 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     key: string,
     override: McpSessionOverrideValue,
   ): Promise<void> {
-    const store = this.atomicDocumentStore();
+    const store = this.documents.current;
     const sessionId = this.sessionContext.sessionId;
     if (store === undefined || sessionId === undefined) {
       if (override === 'inherit') this.selection.overrides.delete(key);
@@ -504,11 +490,6 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     for (const [storedKey, storedValue] of Object.entries(readSessionOverrides(next))) {
       this.selection.overrides.set(storedKey, storedValue);
     }
-  }
-
-  private atomicDocumentStore(): IAtomicDocumentStore | undefined {
-    if (this.mcpHandle.selection === undefined) return this.documents.current;
-    return this.instantiation.invokeFunction((accessor) => accessor.get(IAtomicDocumentStore));
   }
 
   private requireServerRegistry(): IMcpRegistryService {
@@ -572,7 +553,7 @@ export class AgentMcpService extends Service implements IAgentMcpService {
   }
 
   private handleMcpServerStatusChange(entry: McpServerEntry): void {
-    if (this.closing || this.sessionServerKeys === undefined || this.unresolvedPlugin(entry.name)) return;
+    if (this.closing || this.sessionServerKeys === undefined) return;
     if (!this.mcpHandle.isBaselineServer(entry.name)) return;
     if (this.sessionServerOff(entry.name)) {
       this.reconnectableServerTools.delete(entry.name);

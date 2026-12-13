@@ -1499,8 +1499,6 @@ describe('Honest model-switch notice and cross-source trust_tier isolation', () 
     });
     expect(switchWithHistory.state).toBe('completed');
     expect(switchWithHistory.notice).toBe(UNTRUSTED_MODEL_SWITCH_NOTICE);
-    expect(switchWithHistory.notice).toContain('Start a new session for full isolation.');
-    expect(switchWithHistory.notice).toMatch(/branches.*turns.*notes.*todos/i);
 
     const setModelBack = await profile.setModel('mock-model');
     expect(setModelBack.notice).toBeUndefined();

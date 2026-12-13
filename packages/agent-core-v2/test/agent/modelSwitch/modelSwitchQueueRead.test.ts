@@ -164,7 +164,7 @@ it('uses boundary-verified replay checkpoints and scans only appended tail recor
   const graph = encodeReplayCheckpointGraph({
     states: [
       { name: 'unrelated.large', value: { text: 'y'.repeat(1024) }, meta: { history: [], checkpoints: [], nextPatchId: 1 } },
-      { name: modelSwitchQueueKey.name, value: { ...modelSwitchQueueKey.initial(), entries: switches }, meta: { history: [], checkpoints: [], nextPatchId: 1 } },
+      { name: modelSwitchQueueKey.name, value: switches, meta: { history: [], checkpoints: [], nextPatchId: 1 } },
       { name: promptQueueKey.name, value: queue, meta: { history: [], checkpoints: [], nextPatchId: 1 } },
     ],
   });
@@ -215,7 +215,7 @@ it('supports small prefix-verified checkpoints on append and falls back to offse
   const smallQueue = { ...promptQueueKey.initial(), order: ['\u0000model-switch:small-cp'] };
   const smallGraph = encodeReplayCheckpointGraph({
     states: [
-      { name: modelSwitchQueueKey.name, value: { ...modelSwitchQueueKey.initial(), entries: smallSwitches }, meta: { history: [], checkpoints: [], nextPatchId: 1 } },
+      { name: modelSwitchQueueKey.name, value: smallSwitches, meta: { history: [], checkpoints: [], nextPatchId: 1 } },
       { name: promptQueueKey.name, value: smallQueue, meta: { history: [], checkpoints: [], nextPatchId: 1 } },
     ],
   });

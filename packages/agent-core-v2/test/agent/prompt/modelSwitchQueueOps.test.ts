@@ -20,14 +20,14 @@ function status(operationId: string, state: 'completed' | 'failed' | 'cancelled'
 }
 
 function replay(events: readonly (ModelSwitchQueued | ModelSwitchQueueStatus)[]): Map<string, QueuedModelSwitch> {
-  const state = { entries: new Map<string, QueuedModelSwitch>(), dependencies: new Map<string, string>() };
+  const state = new Map<string, QueuedModelSwitch>();
   const folds = modelSwitchQueueKey.replayable.folds;
   const ctx = { silent: false, checkpoint: () => {}, clearCheckpoints: () => {}, undoToCheckpoint: () => undefined, emit: () => {} };
   for (const event of events) {
     if (event instanceof ModelSwitchQueued) folds.get(ModelSwitchQueued)!(state, event, ctx);
     else folds.get(ModelSwitchQueueStatus)!(state, event, ctx);
   }
-  return state.entries;
+  return state;
 }
 
 describe('modelSwitchQueueOps terminal retention', () => {

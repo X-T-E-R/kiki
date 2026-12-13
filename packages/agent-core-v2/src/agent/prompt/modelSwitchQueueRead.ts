@@ -123,7 +123,7 @@ export class PersistedModelSwitchReader {
   }
 
   private projectSwitches(state: ReadState) {
-    return [...state.switches.entries.values()].map((entry) => ({
+    return [...state.switches.values()].map((entry) => ({
       ...entry,
       queueIndex: state.queue.order.indexOf(`${PREFIX}${entry.input.operationId}`),
     }));

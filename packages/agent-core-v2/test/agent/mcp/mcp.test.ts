@@ -338,7 +338,7 @@ describe('AgentMcpService', () => {
     if (options.store !== undefined) ix.stub(IAtomicDocumentStore, options.store);
     if (options.pluginEntries !== undefined) {
       ix.stub(IBootstrapService, { homeDir: '/fixture/home' });
-      ix.stub(IMcpConfigStore, { path: '/fixture/home/mcp.json' });
+      ix.stub(IMcpConfigStore, { path: '/fixture/home/mcp.json', list: async () => [] });
       ix.stub(IPluginService, { mcpServerEntries: options.pluginEntries });
       ix.set(IHostFileSystem, new HostFileSystem());
       ix.set(IMcpRegistryService, new SyncDescriptor(McpRegistryService));
@@ -734,7 +734,7 @@ describe('AgentMcpService', () => {
     }
   });
 
-  it('withholds plugin tools when the real registry returns a partial catalog and retries the layer', async () => {
+  it('withholds MCP tools fail-closed when the plugin layer fails and retries on next load', async () => {
     const manager = new FakeMcpManager();
     const counter = { calls: 0 };
     const client = countingClient(fakeMcpClient(), counter);
@@ -757,12 +757,12 @@ describe('AgentMcpService', () => {
     });
     const registry = ix.get(IAgentToolRegistryService);
     await service.waitForInitialLoad();
-    expect(registry.resolve('mcp__local__echo')).toBeDefined();
-    expect.soft(registry.resolve('mcp__plugin-demo_api__echo')).toBeUndefined();
-    expect.soft(service.resolved(name)).toBeUndefined();
+    expect(registry.resolve('mcp__plugin-demo_api__echo')).toBeUndefined();
+    expect(service.resolved(name)).toBeUndefined();
     failing = false;
     await service.waitForInitialLoad();
     expect(pluginEntries).toHaveBeenCalledTimes(2);
+    expect(registry.resolve('mcp__local__echo')).toBeDefined();
     expect(registry.resolve('mcp__plugin-demo_good__echo')).toBeDefined();
     expect(registry.resolve('mcp__plugin-demo_api__echo')).toBeUndefined();
     expect(counter.calls).toBe(0);
