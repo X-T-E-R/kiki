@@ -1,6 +1,6 @@
 import { Error2, attachErrorDetails, markOpaqueCauseBoundary, readAttachedErrorDetails, type Error2Options } from '#/_base/errors/errors';
 import { isAbortError } from '#/_base/utils/abort';
-import { mediaUrlKey } from '#/_base/utils/mediaUrlKey';
+import { mediaUrlDigest, mediaUrlKey } from '#/_base/utils/mediaUrlKey';
 import { sliceUtf16 } from '#/_base/text/utf16';
 import type { FinishReason } from './provider';
 
@@ -276,6 +276,7 @@ const IMAGE_FORMAT_STATUS_MESSAGE_PATTERNS = [
 const MEDIA_TYPE_FIELD_PATTERN = /(?:media|mime)_?type/;
 
 const MEDIA_CORRUPTION_EVIDENCE_PATTERNS = [
+  /\binvalid (?:image|video|audio|media) (?:data|bytes)\b/i,
   /\b(?:image|video|audio|media)(?:\s+(?:data|file|bytes))?\s+is\s+(?:empty|corrupt(?:ed)?|malformed|invalid)\b/i,
   /\b(?:could not|failed to) decode (?:the )?(?:input )?(?:image|video|audio|media)\b/i,
   /\b(?:image|video|audio|media)(?:[ _](?:file(?: reference)?|url|uri|reference))?\s+(?:(?:is|has)\s+)?(?:expired|no longer available|cannot be retrieved)\b/i,
@@ -297,10 +298,6 @@ const PROVIDER_NON_MEDIA_REJECTION_PATTERNS = [
   /\b(?:gzip|deflate|zstd|dcz)\b/i,
   /(?:http|status(?:\s+code)?)\s*415\b/i,
   /^415\b/,
-  /not support audio input/i,
-  /audio input (?:is )?not supported/i,
-  /modalit(?:y|ies)\s+(?:is\s+|are\s+)?(?:not\s+(?:supported|enabled)|unsupported)/i,
-  /does not support (?:the )?(?:audio|input audio)/i,
   /context length/i,
   /context window/i,
   /too many tokens/i,
@@ -308,8 +305,22 @@ const PROVIDER_NON_MEDIA_REJECTION_PATTERNS = [
   /token limit/i,
 ] as const;
 
-function serializedProviderErrorText(current: object): string {
-  const details = providerErrorMetadata(current);
+const MEDIA_CAPABILITY_REJECTION_PATTERNS = [
+  /not support audio input/i,
+  /audio input (?:is )?not supported/i,
+  /modalit(?:y|ies)\s+(?:is\s+|are\s+)?(?:not\s+(?:supported|enabled)|unsupported)/i,
+  /does not support (?:the )?(?:audio|input audio)/i,
+] as const;
+
+const MEDIA_INCOMPATIBILITY_PATTERNS = [
+  /\bunsupported[ _](?:(?:image|video|audio|media|mime)[ _])?(?:format|type|codec|encoding|url)\b/i,
+  /\b(?:not supported|does not (?:support|accept)|incompatible|invalid for this model|only (?:accepts?|supports?))\b/i,
+  /\b(?:media|mime)[ _]?type mismatch\b/i,
+  /\b(?:malformed (?:request|payload)|(?:missing|unknown|unexpected|required) (?:field|parameter))\b/i,
+  /\b(?:audio|image|video|media)[ _]?url\b["'`]? (?:is required|must be|should be|expected)\b/i,
+] as const;
+
+function serializedProviderErrorText(current: object, details: Readonly<Record<string, unknown>>): string {
   const message = current instanceof Error ? current.message : '';
   if (details['upstreamDetails'] === undefined) return message;
   let serializedDetails = '';
@@ -344,40 +355,7 @@ export function isImageFormatError(error: unknown): boolean {
  * corrupted, malformed, or unsupported media payloads in the request.
  */
 export function isProviderInvalidMediaError(error: unknown): boolean {
-  const chain: object[] = [];
-  const visited = new Set<object>();
-  let current: unknown = error;
-  while (typeof current === 'object' && current !== null && !visited.has(current)) {
-    visited.add(current);
-    chain.push(current);
-    current = current instanceof Error ? current.cause : undefined;
-  }
-  for (const layer of chain) {
-    if (layer instanceof APIContextOverflowError || layer instanceof APIRequestTooLargeError) {
-      return false;
-    }
-    if (PROVIDER_NON_MEDIA_REJECTION_PATTERNS.some((pattern) => pattern.test(serializedProviderErrorText(layer)))) {
-      return false;
-    }
-  }
-  for (const layer of chain) {
-    if (isImageFormatError(layer)) return true;
-    const details = providerErrorMetadata(layer);
-    const status = layer instanceof APIStatusError
-      ? layer.statusCode
-      : (details['statusCode'] ?? details['upstreamStatus']);
-    const combined = serializedProviderErrorText(layer);
-    const hasInvalidArgument = status === 400 || /\bINVALID_ARGUMENT\b/i.test(combined);
-    if (
-      hasInvalidArgument &&
-      (PROVIDER_INVALID_MEDIA_PATTERNS.some((pattern) => pattern.test(combined)) ||
-        (MEDIA_TYPE_FIELD_PATTERN.test(combined.toLowerCase()) &&
-          /\b(?:image|video|audio|media)\b/i.test(combined)))
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return providerMediaRejection(error) !== undefined;
 }
 
 export interface SentMediaAttachment {
@@ -411,8 +389,8 @@ const STRUCTURED_MEDIA_URL_FIELDS = new Set([
   'rejectedUrl',
 ]);
 
-function collectStructuredErrorUrls(error: unknown): ReadonlySet<string> {
-  const urls = new Set<string>();
+export function providerMediaUrlDetails(body: unknown): Readonly<Record<string, string>>[] {
+  const fields: Record<string, string>[] = [];
   const visited = new Set<object>();
   const walkPayload = (value: unknown): void => {
     if (typeof value !== 'object' || value === null || visited.has(value)) return;
@@ -421,22 +399,17 @@ function collectStructuredErrorUrls(error: unknown): ReadonlySet<string> {
       for (const item of value) walkPayload(item);
       return;
     }
-    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    for (const [key, entry] of Object.entries(value)) {
+      if (key.toLowerCase() === 'headers' || isSensitiveStatusErrorKey(key)) continue;
       if (STRUCTURED_MEDIA_URL_FIELDS.has(key) && typeof entry === 'string' && entry.length > 0) {
-        urls.add(mediaUrlKey(entry));
+        fields.push({ [key]: mediaUrlDigest(entry) });
       } else {
         walkPayload(entry);
       }
     }
   };
-  let current: unknown = error;
-  while (typeof current === 'object' && current !== null && !visited.has(current)) {
-    visited.add(current);
-    const details = providerErrorMetadata(current);
-    if (details['upstreamDetails'] !== undefined) walkPayload(details['upstreamDetails']);
-    current = current instanceof Error ? current.cause : undefined;
-  }
-  return urls;
+  walkPayload(body);
+  return fields;
 }
 
 const MEDIA_MODALITY_PATTERNS: readonly (readonly [RegExp, 'image' | 'video' | 'audio'])[] = [
@@ -445,33 +418,43 @@ const MEDIA_MODALITY_PATTERNS: readonly (readonly [RegExp, 'image' | 'video' | '
   [/(?:^|[^a-z0-9])image(?:[^a-z0-9]|$)/i, 'image'],
 ];
 
-function hasMediaCorruptionEvidence(error: unknown): boolean {
+function providerMediaRejection(error: unknown) {
   const visited = new Set<object>();
+  const urls = new Set<string>();
+  const modalities = new Set<'image' | 'video' | 'audio'>();
+  let invalid = false;
+  let incompatible = false;
+  let corrupt = false;
+  let capability = false;
   let current: unknown = error;
   while (typeof current === 'object' && current !== null && !visited.has(current)) {
     visited.add(current);
-    const combined = serializedProviderErrorText(current);
-    if (MEDIA_CORRUPTION_EVIDENCE_PATTERNS.some((pattern) => pattern.test(combined))) return true;
-    current = current instanceof Error ? current.cause : undefined;
-  }
-  return false;
-}
-
-function extractErrorMediaModality(error: unknown): 'image' | 'video' | 'audio' | undefined {
-  const matched = new Set<'image' | 'video' | 'audio'>();
-  const visited = new Set<object>();
-  let current: unknown = error;
-  while (typeof current === 'object' && current !== null && !visited.has(current)) {
-    visited.add(current);
+    if (current instanceof APIContextOverflowError || current instanceof APIRequestTooLargeError) return undefined;
     const details = providerErrorMetadata(current);
-    const code = typeof details['upstreamErrorCode'] === 'string' ? details['upstreamErrorCode'] as string : '';
-    const combined = `${serializedProviderErrorText(current)} ${code}`;
-    for (const [pattern, modality] of MEDIA_MODALITY_PATTERNS) {
-      if (pattern.test(combined)) matched.add(modality);
+    const code = readProviderErrorIdentifier(details['upstreamErrorCode']);
+    const type = readProviderErrorIdentifier(details['upstreamErrorType']);
+    const combined = `${serializedProviderErrorText(current, details)} ${code ?? ''} ${type ?? ''}`;
+    if (PROVIDER_NON_MEDIA_REJECTION_PATTERNS.some((pattern) => pattern.test(combined))) return undefined;
+    for (const field of providerMediaUrlDetails(details['upstreamDetails'])) {
+      for (const url of Object.values(field)) urls.add(url);
     }
+    for (const [pattern, modality] of MEDIA_MODALITY_PATTERNS) {
+      if (pattern.test(combined)) modalities.add(modality);
+    }
+    const status = current instanceof APIStatusError ? current.statusCode : details['statusCode'] ?? details['upstreamStatus'];
+    const badRequest = status === 400 || /\bINVALID_ARGUMENT\b/i.test(combined);
+    capability ||= MEDIA_CAPABILITY_REJECTION_PATTERNS.some((pattern) => pattern.test(combined));
+    incompatible ||= MEDIA_INCOMPATIBILITY_PATTERNS.some((pattern) => pattern.test(combined));
+    corrupt ||= MEDIA_CORRUPTION_EVIDENCE_PATTERNS.some((pattern) => pattern.test(combined));
+    invalid ||= isImageFormatError(current) || (badRequest && (
+      PROVIDER_INVALID_MEDIA_PATTERNS.some((pattern) => pattern.test(combined)) ||
+      (MEDIA_TYPE_FIELD_PATTERN.test(combined.toLowerCase()) && /\b(?:image|video|audio|media)\b/i.test(combined)) ||
+      ((capability || incompatible) && urls.size > 0)
+    ));
     current = current instanceof Error ? current.cause : undefined;
   }
-  return matched.size === 1 ? [...matched][0] : undefined;
+  if (!invalid || (capability && urls.size === 0)) return undefined;
+  return { urls, modality: modalities.size === 1 ? [...modalities][0] : undefined, corrupt, incompatible: incompatible || capability };
 }
 
 /**
@@ -489,7 +472,9 @@ export function identifyPoisonedMediaUrls(
   attachments: readonly SentMediaAttachment[],
 ): PoisonedMediaAttribution {
   const empty: PoisonedMediaAttribution = { persistent: [], isolate: [] };
-  if (attachments.length === 0 || !isProviderInvalidMediaError(error)) return empty;
+  if (attachments.length === 0) return empty;
+  const rejection = providerMediaRejection(error);
+  if (rejection === undefined) return empty;
   const collectUnique = (group: readonly SentMediaAttachment[]): string[] => {
     const result = new Set<string>();
     for (const attachment of group) {
@@ -499,26 +484,23 @@ export function identifyPoisonedMediaUrls(
     }
     return [...result];
   };
-  const structuredUrls = collectStructuredErrorUrls(error);
-  const modality = extractErrorMediaModality(error);
+  const { urls, modality, incompatible, corrupt } = rejection;
+  if (urls.size > 0) {
+    const matched = attachments.filter((attachment) =>
+      attachment.urls.some((url) => url.length > 0 && urls.has(mediaUrlDigest(url))),
+    );
+    if (matched.length > 0) {
+      const selected = collectUnique(matched);
+      return incompatible ? { persistent: [], isolate: selected } : { persistent: selected, isolate: [] };
+    }
+    if (attachments.length === 1 || incompatible) return empty;
+  }
   if (attachments.length === 1) {
     const only = attachments[0]!;
-    if (structuredUrls.size > 0) {
-      if (only.urls.some((url) => url.length > 0 && structuredUrls.has(mediaUrlKey(url)))) {
-        return { persistent: collectUnique(attachments), isolate: [] };
-      }
-      return empty;
-    }
     if (modality !== undefined && only.kind !== undefined && only.kind !== modality) return empty;
-    if (hasMediaCorruptionEvidence(error)) return { persistent: collectUnique(attachments), isolate: [] };
+    if (!incompatible && corrupt) return { persistent: collectUnique(attachments), isolate: [] };
     if (modality !== undefined) return { persistent: [], isolate: collectUnique(attachments) };
     return empty;
-  }
-  if (structuredUrls.size > 0) {
-    const matched = attachments.filter((attachment) =>
-      attachment.urls.some((url) => url.length > 0 && structuredUrls.has(mediaUrlKey(url))),
-    );
-    if (matched.length > 0) return { persistent: collectUnique(matched), isolate: [] };
   }
   if (modality !== undefined) {
     const candidates = attachments.filter((attachment) => attachment.kind === modality);
@@ -1465,7 +1447,7 @@ function isSensitiveStatusErrorKey(key: string): boolean {
 }
 
 function redactInlineMedia(text: string): string {
-  return text.replace(/\bdata:[^,\s"'<>]*;base64,[a-z0-9+/_=-]+/gi, mediaUrlKey);
+  return text.replaceAll(/\bdata:[^,\s"'<>]*;base64,[a-z0-9+/_=-]+/gi, mediaUrlKey);
 }
 
 function redactSensitiveText(text: string): string {
@@ -1719,7 +1701,7 @@ function isUpstreamBodyFieldConsumed(
 }
 
 const STREAM_PROTOCOL_PAYLOAD_KEYS: ReadonlySet<string> = new Set([
-  'sequence_number', 'text', 'thinking', 'redacted_thinking', 'reasoning',
+  'headers', 'sequence_number', 'text', 'thinking', 'redacted_thinking', 'reasoning',
   'reasoning_content', 'encrypted_content', 'delta', 'output', 'output_text',
 ]);
 

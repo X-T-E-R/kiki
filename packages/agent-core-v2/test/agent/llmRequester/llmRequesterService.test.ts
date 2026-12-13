@@ -4,6 +4,7 @@ import { release as osRelease } from 'node:os';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { WebSocket, WebSocketServer } from 'ws';
+import { Jimp } from 'jimp';
 import { OpenAIResponsesChatProvider, OpenAIResponsesStreamedMessage } from '#/kosong/provider/bases/openai/openai-responses';
 import { Stream as OpenAIStream } from 'openai/core/streaming';
 import { OpenAILegacyChatProvider } from '#/kosong/provider/bases/openai/openai-legacy';
@@ -2236,6 +2237,52 @@ describe('AgentLLMRequesterService attempt retry notification', () => {
     vi.useRealTimers();
   });
 
+  describe.each([
+    { type: 'websocket_close_error', code: '1012', message: 'Service restarting.' },
+    { type: 'server_error', code: 'websocket_connection_limit_reached', message: 'Connection limit reached.' },
+  ])('SDK SSE connection error $code', (wireError) => {
+    it.each([
+      { name: 'executed', fields: { execution: 'executed' }, attempts: 1 },
+      { name: 'retryable veto', fields: { retryable: false }, attempts: 1 },
+      { name: 'header veto', fields: { headers: { 'x-should-retry': 'false' } }, attempts: 1 },
+      { name: 'no veto', fields: { execution: 'not_executed' }, attempts: 2 },
+    ])('honors $name before retrying', async ({ name, fields, attempts }) => {
+      const frame = { type: 'error', status: 503, ...fields, error: wireError };
+      const fallback = createRequester({ value: 0 }, null);
+      let calls = 0;
+      const requester: ModelRequester = {
+        model: fallback.model,
+        async *request(input, signal, params) {
+          calls += 1;
+          if (calls === 1) {
+            const stream = OpenAIStream.fromSSEResponse(new Response(`event: error\ndata: ${JSON.stringify(frame)}\n\n`), new AbortController());
+            for await (const part of new OpenAIResponsesStreamedMessage(stream, true)) void part;
+          }
+          yield* fallback.request(input, signal, params);
+        },
+      };
+      const { service } = createService(requester, undefined, {
+        retryConfig: { maxAttempts: 2, policies: [{ match: 'APIConnectionError', retry: true, backoff: 1 }] },
+      });
+      const result = await service.request({ source: { type: 'turn', turnId: 1, step: 1 }, onAttemptRetry: vi.fn() }).catch((error: unknown) => error);
+      expect(calls).toBe(attempts);
+      if (attempts === 2) {
+        expect(result).toMatchObject({ message: { content: [{ type: 'text', text: 'ok' }] } });
+        return;
+      }
+      expect(result).toBeInstanceOf(APIConnectionError);
+      const details = toErrorPayload(result).details;
+      expect(details).toMatchObject({ upstreamErrorCode: wireError.code, upstreamErrorType: wireError.type });
+      if (name === 'executed') {
+        expect(requestDeliveryProvenance(result)).toBe('executed');
+        expect(details).not.toHaveProperty('request_output');
+      } else {
+        expect(details).toMatchObject({ upstream_retryable: false });
+        if (name === 'header veto') expect(details).toHaveProperty('upstream_should_retry', false);
+      }
+    });
+  });
+
   it('notifies before resending with a repaired projection', async () => {
     const calls = { value: 0 };
     const { service } = createService(createRequester(calls), undefined);
@@ -4237,6 +4284,27 @@ describe('AgentLLMRequesterService media-degraded resend', () => {
     const audio = captured.map((input) => input.messages.flatMap(({ content }) =>
       content.filter((part) => part.type === 'audio_url').map((part) => part.audioUrl.url)));
     expect(audio).toEqual(withHistory ? [[b, a], [a]] : [[a]]);
+  });
+
+  it.each([1, 3])('keeps the historical truncated audio reason through 413 recovery with %i images', async (count) => {
+    const png = await new Jimp({ width: 1024, height: 1024, color: 0x3366ccff }).getBuffer('image/png', { deflateLevel: 0 });
+    const largeImage = `data:image/png;base64,${png.toString('base64')}`;
+    const captured: ModelRequestInput[] = [];
+    const { service } = createService(createRequester({ value: 0 }, BODY_TOO_LARGE_413, count > 1 ? [BODY_TOO_LARGE_413] : [], captured), undefined);
+    await service.request({
+      messages: [
+        { role: 'user', toolCalls: [], content: [{ type: 'audio_url', audioUrl: { url: 'data:audio/wav;base64,QQ==', truncated: true } }] },
+        ...Array.from({ length: count - 1 }, (_, i) => mediaImageMessage(i)),
+        { role: 'user', toolCalls: [], content: [{ type: 'image_url', imageUrl: { url: largeImage } }] },
+        { role: 'assistant', toolCalls: [], content: [{ type: 'text', text: 'noted' }] },
+        ...history,
+      ],
+      source: { type: 'turn', turnId: 2, step: 1 },
+    });
+    const images = captured.map(({ messages }) => messages.flatMap(({ content }) => content).filter((part) => part.type === 'image_url'));
+    expect(images.map((parts) => parts.length)).toEqual(count > 1 ? [3, 2, 0] : [1, 0]);
+    expect(images[0]?.at(-1)?.imageUrl.url.length).toBeGreaterThan(4 * 1024 * 1024);
+    for (const input of captured) expect(input.messages[0]?.content).toEqual([{ type: 'text', text: TRUNCATED_AUDIO_OMITTED_TEXT }]);
   });
 
   it('keeps the truncated audio reason when audio input is disabled', async () => {

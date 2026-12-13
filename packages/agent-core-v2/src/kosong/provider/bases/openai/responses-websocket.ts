@@ -13,8 +13,9 @@ import {
   isStructuredQuotaExhaustedCode,
   noteExplicitUpstreamRetryDenial,
   parseRetryAfterMs,
-  providerStreamErrorDetails,
+  providerMediaUrlDetails,
   readExplicitUpstreamShouldRetry,
+  readProviderErrorIdentifier,
   sanitizeStatusErrorMessage,
 } from '#/kosong/contract/errors';
 
@@ -577,9 +578,8 @@ function readGatewayError(error: unknown): GatewayError {
     ? readString(event['execution']) : undefined;
   const retirementNotExecuted = execution === 'not_executed' && nested?.['code'] === 'connection_retiring';
   const retryable = (nested ?? event)?.['retryable'];
-  const upstreamDetails = event?.['type'] === 'error'
-    ? providerStreamErrorDetails(event, undefined, undefined, message)['upstreamDetails']
-    : undefined;
+  const urls = event?.['type'] === 'error' ? providerMediaUrlDetails(event) : [];
+  const upstreamDetails = urls.length > 1 ? urls : urls[0];
   return { code, errorType, message, param, status, execution, retirementNotExecuted, upstreamDetails, retryable: typeof retryable === 'boolean' ? retryable : undefined };
 }
 
@@ -1624,7 +1624,12 @@ export class ResponsesWebSocketTransport {
       param: details.param,
       execution: phase === 'handshake' ? 'not_executed' : details.execution,
       retryable,
-      headers,
+      headers: {
+        'x-should-retry': shouldRetryHeader?.toString(),
+        'retry-after': readHeaderValue(headers, 'retry-after'),
+        'retry-after-ms': readHeaderValue(headers, 'retry-after-ms'),
+        'x-trace-id': readProviderErrorIdentifier(readHeaderValue(headers, 'x-trace-id')),
+      },
       body: handshakeFailure?.body,
       upstreamDetails: details.upstreamDetails,
     });

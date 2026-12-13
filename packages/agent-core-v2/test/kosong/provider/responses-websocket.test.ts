@@ -14,6 +14,7 @@ import { OpenAIResponsesChatProvider, OpenAIResponsesStreamedMessage } from '#/k
 import { generate } from '#/kosong/contract/generate';
 import { createTestAgent } from '../../harness';
 import { IAgentLLMRequesterService } from '#/agent/llmRequester/llmRequester';
+import { toErrorDisplayMessage } from '#/_base/errors/errorMessage';
 import { toErrorPayload } from '#/_base/errors/serialize';
 import { permitsFailureContinuation } from '#/features/externalHooks/internal/failureRecovery';
 import { ConfigRegistry } from '#/app/config/configService';
@@ -94,6 +95,7 @@ async function createGateway(
   onMessage: MessageHandler,
   capabilityHeader: string | null | (() => string) = capabilities,
   upgradeHeaders?: Readonly<Record<string, string>>,
+  firstHttpFailure?: { status: number; frame: RawObject },
 ): Promise<Gateway> {
   const httpRequests: RawObject[] = [];
   const httpHeaders: Record<string, string | string[] | undefined>[] = [];
@@ -104,6 +106,12 @@ async function createGateway(
       httpHeaders.push(request.headers);
       const body = Buffer.concat(chunks);
       httpRequests.push(JSON.parse((request.headers['content-encoding'] === 'gzip' ? gunzipSync(body) : body).toString()) as RawObject);
+      if (firstHttpFailure !== undefined && httpRequests.length === 1) {
+        const { status, frame } = firstHttpFailure;
+        response.writeHead(status, { 'content-type': status === 200 ? 'text/event-stream' : 'application/json' });
+        response.end(status === 200 ? `event: error\ndata: ${JSON.stringify(frame)}\n\n` : JSON.stringify(frame));
+        return;
+      }
       response.writeHead(200, { 'content-type': 'text/event-stream' });
       response.end(`data: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_http', status: 'completed', output: responseOutput('HTTP fallback') } })}\n\n`);
     });
@@ -876,6 +884,10 @@ describe('production Responses adapter → generate → canonical history → of
     { status: 401, eventType: 'authentication_error', code: 'authentication_error', message: 'Synthetic authentication denied', param: 'api_key', expectedName: 'APIStatusError', retryable: false },
     { status: 403, eventType: 'permission_error', code: 'permission_denied', message: 'Synthetic permission denied', param: 'tool_choice', expectedName: 'APIStatusError', retryable: false },
     { status: 400, eventType: 'invalid_request_error', code: 'context_length_exceeded', message: 'Synthetic context overflow', param: 'messages', expectedName: 'APIContextOverflowError', retryable: false },
+    { status: 413, eventType: 'invalid_request_error', code: 'context_length_exceeded', message: 'Synthetic context overflow', param: 'messages', expectedName: 'APIContextOverflowError', retryable: false },
+    { status: 413, eventType: 'context_length_exceeded', code: 'invalid_request', message: 'Synthetic context overflow', param: 'messages', expectedName: 'APIContextOverflowError', retryable: false },
+    { status: 413, eventType: 'invalid_request_error', code: 'request_too_large', message: 'Request body too large', param: '', expectedName: 'APIRequestTooLargeError', retryable: false },
+    { status: 413, eventType: 'invalid_request_error', code: 'invalid_request', message: "This model's maximum context length is 8192 tokens.", param: '', expectedName: 'APIContextOverflowError', retryable: false },
     { status: 429, eventType: 'insufficient_quota', code: 'insufficient_quota', message: 'Synthetic quota exhausted', param: 'model', expectedName: 'APIProviderQuotaExhaustedError', retryable: false },
   ])('preserves structured WS error metadata and classification: $status $code', async ({ status, eventType, code, message, param, expectedName, retryable }) => {
     const gateway = await createGateway((_body, socket) => socket.send(JSON.stringify({
@@ -2915,26 +2927,57 @@ describe('Responses WebSocket inline-media HTTP fallback routing', () => {
     };
   }
 
-  it.each([true, false])('attributes WS audio rejection through the requester with a named URL=%s', async (named) => {
-    const a = `data:audio/mpeg;base64,${Buffer.from('ID3\u0003\u0000\u0000recording-A').toString('base64')}`;
-    const b = `data:audio/mpeg;base64,${Buffer.from('ID3\u0003\u0000\u0000recording-B').toString('base64')}`;
+  it('projects only media attribution, trace and retry metadata from a WS error', async () => {
     const gateway = await createGateway((_body, socket) => {
-      if (gateway.frames.length === 1) {
-        socket.send(JSON.stringify({
-          type: 'error', status: 400, execution: 'not_executed',
-          error: { type: 'invalid_request_error', code: 'invalid_audio_format', message: 'invalid audio data', audio_url: named ? b : undefined },
-        }));
-      } else sendCompleted(socket, `resp_${gateway.frames.length}`, 'done');
+      socket.send(JSON.stringify({
+        type: 'error', status: 400,
+        headers: { 'Set-Cookie': 'synthetic=example', 'content-encoding': 'gzip', 'x-trace-id': 'trace-safe', 'x-should-retry': 'false' },
+        error: {
+          type: 'invalid_request_error', code: 'invalid_audio_format', message: 'invalid audio data',
+          details: [{ audio_url: 'data:audio/wav;base64,QQ==' }], debug: 'unrelated metadata',
+        },
+      }));
     });
+    const transport = new ResponsesWebSocketTransport();
+    try {
+      const failure = await generate(productionProvider(gateway.baseUrl), '', [], [user('question')], undefined, { responsesTransport: transport }).catch((error: unknown) => error);
+      const payload = toErrorPayload(failure);
+      expect(JSON.stringify([payload, toErrorDisplayMessage(failure)])).not.toMatch(/set-cookie|synthetic=example|content-encoding|gzip|data:audio|unrelated metadata/i);
+      expect(payload.details).toMatchObject({ traceId: 'trace-safe', upstream_should_retry: false });
+      expect(payload.details?.['upstreamDetails']).toEqual({ audio_url: expect.stringMatching(/^sha256:/) });
+    } finally { transport.dispose(); }
+  });
+
+  it.each([
+    { channel: 'WS', named: false, unsupported: false },
+    { channel: 'WS', named: true, unsupported: false },
+    { channel: 'WS', named: true, unsupported: true },
+    { channel: 'HTTP', named: true, unsupported: false },
+    { channel: 'SSE', named: true, unsupported: false },
+    { channel: 'HTTP', named: true, unsupported: true },
+    { channel: 'SSE', named: true, unsupported: true },
+  ])('attributes $channel audio rejection through the requester: named=$named unsupported=$unsupported', async ({ channel, named, unsupported }) => {
+    const a = 'data:audio/wav;base64,UklGRiwAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQgAAAAAAAAAAAAAAA==';
+    const b = 'data:audio/wav;base64,UklGRiwAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQgAAAABAQEBAQEBAQ==';
+    const message = unsupported ? 'Unsupported audio format: this model only accepts MP3.' : 'invalid audio data';
+    const frame = {
+      type: 'error', status: 400, execution: 'not_executed',
+      headers: channel === 'WS' && !unsupported ? { 'set-cookie': 'synthetic=example', 'content-encoding': 'gzip', 'x-trace-id': 'trace-audio' } : undefined,
+      error: { type: 'invalid_request_error', code: 'invalid_audio_format', message, audio_url: named ? b : undefined },
+    };
+    const gateway = await createGateway((_body, socket) => {
+      if (gateway.frames.length === 1) socket.send(JSON.stringify(frame));
+      else sendCompleted(socket, `resp_${gateway.frames.length}`, 'done');
+    }, capabilities, undefined, channel === 'WS' ? undefined : { status: channel === 'HTTP' ? 400 : 200, frame });
     const transport = new ResponsesWebSocketTransport();
     const provider = productionProvider(gateway.baseUrl);
     const failures: unknown[] = [];
     const ctx = createTestAgent({
       generate: async (_chat, prompt, tools, history, callbacks, options) => {
         try {
-          return await generate(provider, prompt, tools, history, callbacks, { ...options, responsesTransport: transport });
+          return await generate(provider, prompt, tools, history, callbacks, { ...options, responsesTransport: channel === 'WS' ? transport : undefined });
         } catch (error) {
-          failures.push(toErrorPayload(error));
+          failures.push({ payload: toErrorPayload(error), display: toErrorDisplayMessage(error) });
           throw error;
         }
       },
@@ -2944,13 +2987,15 @@ describe('Responses WebSocket inline-media HTTP fallback routing', () => {
       const requester = ctx.get(IAgentLLMRequesterService);
       const messages = [audioUser(a), audioUser(b)];
       for (const turnId of [1, 2]) await requester.request({ messages, source: { type: 'turn', turnId, step: 1 } });
-      expect(gateway.httpRequests).toHaveLength(0);
-      expect(gateway.frames.map(({ wire }) => [a, b].filter((url) => wire.includes(url)))).toEqual(
-        named ? [[a, b], [a], [a]] : [[a, b], [], [a, b]],
-      );
+      const requests = channel === 'WS' ? gateway.frames.map(({ wire }) => wire) : gateway.httpRequests.map((body) => JSON.stringify(body));
+      expect(channel === 'WS' ? gateway.httpRequests : gateway.frames).toHaveLength(0);
+      expect(requests.map((wire) => [a, b].filter((url) => wire.includes(url)))).toEqual([
+        [a, b], named ? [a] : [], named && !unsupported ? [a] : [a, b],
+      ]);
       expect(failures).toHaveLength(1);
-      if (named) expect(failures[0]).toMatchObject({ details: { upstreamDetails: { audio_url: expect.stringMatching(/^sha256:/) } } });
-      expect(JSON.stringify(failures)).not.toContain(b);
+      if (named) expect(failures[0]).toMatchObject({ payload: { details: { upstreamDetails: { audio_url: expect.stringMatching(/^sha256:/) } } } });
+      if (frame.headers) expect(failures[0]).toMatchObject({ payload: { details: { traceId: 'trace-audio' } } });
+      expect(JSON.stringify(failures)).not.toMatch(/set-cookie|synthetic=example|content-encoding|gzip|data:audio/i);
     } finally {
       transport.dispose();
       await ctx.dispose();

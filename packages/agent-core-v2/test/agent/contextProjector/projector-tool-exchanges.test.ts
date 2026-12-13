@@ -14,7 +14,7 @@ import { IAgentScopeContext, makeAgentScopeContext } from '#/agent/scopeContext/
 import { IAgentStateService } from '#/agent/state/agentState';
 import { AgentStateService } from '#/agent/state/agentStateService';
 import { shapeDynamicToolContext, renderLoadableToolsAnnouncement } from '#/agent/toolSelect/dynamicTools';
-import type { Message } from '#/kosong/contract/message';
+import { TRUNCATED_AUDIO_OMITTED_TEXT, type Message } from '#/kosong/contract/message';
 import { ITelemetryService } from '#/app/telemetry/telemetry';
 import { IAgentMemorySnapshot } from '#/app/memory/memorySnapshot';
 import { recordingTelemetry, type TelemetryRecord } from '../../app/telemetry/stubs';
@@ -1808,6 +1808,11 @@ describe('projector tool-exchange normalization', () => {
         type: 'audio_url',
         audioUrl: { url: 'data:audio/wav;base64,QVVEWA==' },
       });
+
+      const truncated: ContextMessage = {
+        role: 'user', toolCalls: [], content: [{ type: 'audio_url', audioUrl: { url: 'data:audio/wav;base64,QQ==', truncated: true } }],
+      };
+      expect(service.project([truncated, ...history])[0]?.content).toEqual([{ type: 'text', text: TRUNCATED_AUDIO_OMITTED_TEXT }]);
 
       const keepOne = degradeOlderAudioVideoParts(buildHistoryWithMedia(), 1);
       expect(keepOne[2]!.content[1]).toEqual({

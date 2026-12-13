@@ -16,6 +16,7 @@ import {
   extractNetworkErrorDetails,
   isAbortError,
   isContextOverflowErrorCode,
+  isContextOverflowStatusError,
   isStructuredQuotaExhaustedCode,
   markProviderEventError,
   normalizeAPIStatusError,
@@ -26,6 +27,8 @@ import {
   parseTraceId,
   providerStreamErrorDetails,
   readExplicitUpstreamShouldRetry,
+  readProviderErrorIdentifier,
+  sanitizeStatusErrorMessage,
 } from '#/kosong/contract/errors';
 import { decodeValidatedBase64DataUrl } from '#/kosong/contract/dataUrl';
 import {
@@ -163,7 +166,7 @@ function readTransportCauseHeaders(cause: unknown): unknown {
 }
 
 function transportStatusError(error: unknown): ChatProviderError | undefined {
-  if ((error instanceof ResponsesWebSocketError || error instanceof OpenAIAPIError) &&
+  if ((error instanceof ResponsesWebSocketError || (error instanceof OpenAIAPIError && error.status !== undefined)) &&
     error.code === 'websocket_connection_limit_reached') {
     const failure = attachErrorDetails(new APIConnectionError(error.message), {
       ...providerStreamErrorDetails(error instanceof OpenAIAPIError ? error.error : undefined),
@@ -177,7 +180,7 @@ function transportStatusError(error: unknown): ChatProviderError | undefined {
   const retryAfterMs = parseRetryAfterMs(headers);
   const traceId = parseTraceId(headers);
   const normalized = normalizeAPIStatusError(error.status, error.message, null, retryAfterMs, traceId, error.body);
-  const failure = isContextOverflowErrorCode(error.code)
+  const failure = isContextOverflowErrorCode(error.code) || isContextOverflowErrorCode(error.errorType)
     ? new APIContextOverflowError(error.status, error.message, null, retryAfterMs, traceId)
     : !(normalized instanceof APIProviderQuotaExhaustedError) &&
         (isStructuredQuotaExhaustedCode(error.code) || isStructuredQuotaExhaustedCode(error.errorType))
@@ -198,7 +201,7 @@ function transportStatusError(error: unknown): ChatProviderError | undefined {
 
 function withTransportRetryDenial(failure: ChatProviderError, error: unknown): ChatProviderError {
   return error instanceof ResponsesWebSocketError
-    ? noteExplicitUpstreamRetryDenial(failure, error, readTransportCauseHeaders(error.cause))
+    ? noteExplicitUpstreamRetryDenial(failure, error, error.headers ?? readTransportCauseHeaders(error.cause))
     : failure;
 }
 
@@ -221,19 +224,7 @@ function forwardedClosureError(body: unknown, message: string): ChatProviderErro
   });
 }
 
-function transportClosureError(
-  error: unknown,
-  convertErrorHook?: (error: unknown) => ChatProviderError | undefined,
-): ChatProviderError | undefined {
-  if (error instanceof OpenAIAPIError && error.status === undefined) {
-    const displayMessage = `Error: ${error.message}`;
-    const closure = forwardedClosureError(error.error, displayMessage);
-    if (closure === undefined) return undefined;
-    const failure = convertErrorHook?.(error) ?? closure;
-    return attachErrorDetails(markProviderEventError(failure, error.code), {
-      ...providerStreamErrorDetails(error.error, error.requestID, parseTraceId(error.headers), failure.message), errorSource: 'provider_event',
-    });
-  }
+function transportClosureError(error: unknown): ChatProviderError | undefined {
   if (!(error instanceof ResponsesWebSocketError) ||
     (error.code !== 'responses_websocket_closed_before_terminal' && error.code !== 'responses_websocket_handshake_closed')) return undefined;
   const closeCode = error.status;
@@ -431,7 +422,7 @@ function errorFromOpenAIResponsesEvent(
   },
 ): ChatProviderError {
   const formatted = formatResponsesErrorEvent(code, message, param);
-  const fullMessage = `${prefix}: ${formatted}`;
+  const fullMessage = sanitizeStatusErrorMessage(`${prefix}: ${formatted}`);
   const raw = asRawObject(options?.rawEvent);
   const failedResponse = raw === null ? undefined : readObjectField(raw, 'response');
   const body = failedResponse === undefined
@@ -450,12 +441,12 @@ function errorFromOpenAIResponsesEvent(
     ?? headers.find((value) => readExplicitUpstreamShouldRetry(value) === true);
   const retryDenied = layers.some((layer) => layer['retryable'] === false || layer['retry'] === false);
   const requestId = options?.requestId ?? (raw === null ? null : readNullableStringField(raw, 'request_id') ?? null);
-  const traceId = options?.traceId ?? null;
+  const traceId = options?.traceId ?? readProviderErrorIdentifier(headers.map(parseTraceId).find((id) => id !== null));
   const withEventDetails = (error: ChatProviderError): ChatProviderError => {
     const metadata = providerStreamErrorDetails({
       error: body ?? { type: 'error', code },
       request_id: raw?.['request_id'],
-    }, options?.requestId ?? undefined, options?.traceId ?? undefined, error.message);
+    }, requestId, traceId, error.message);
     const failure = noteExplicitUpstreamRetryDenial(attachErrorDetails(markProviderEventError(error, code), {
       ...metadata,
       ...Object.fromEntries(Object.entries(safeProviderFailureDetails(error.details)).filter(([, value]) => value !== null)),
@@ -464,7 +455,7 @@ function errorFromOpenAIResponsesEvent(
     return execution === undefined ? failure : withTransportExecution(failure, execution);
   };
   if (code === 'websocket_connection_limit_reached') {
-    return withEventDetails(new APIConnectionError(fullMessage));
+    return withEventDetails(attachErrorDetails(new APIConnectionError(fullMessage), { nativeCode: code }));
   }
   const hooked = options?.convertErrorHook?.(options.hookInput ?? options.rawEvent ?? { code, message, param });
   if (hooked !== undefined) {
@@ -473,23 +464,22 @@ function errorFromOpenAIResponsesEvent(
   }
   const closure = forwardedClosureError(body, fullMessage);
   if (closure !== undefined) return withEventDetails(closure);
-  if (isContextOverflowErrorCode(code)) {
-    return withEventDetails(new APIContextOverflowError(400, fullMessage, requestId, retryAfterMs, traceId));
+  const embeddedStatus = readEmbeddedStatusCode(message);
+  const tooLarge = statuses.includes(413) || embeddedStatus === 413;
+  const status = tooLarge ? 413 : statuses[0] ?? 400;
+  if (isContextOverflowErrorCode(code) || isContextOverflowErrorCode(rawType) || isContextOverflowStatusError(status, message)) {
+    return withEventDetails(new APIContextOverflowError(status, fullMessage, requestId, retryAfterMs, traceId));
   }
   if (isStructuredQuotaExhaustedCode(code) || isStructuredQuotaExhaustedCode(rawType)) {
     return withEventDetails(new APIProviderQuotaExhaustedError(fullMessage, requestId, retryAfterMs, traceId));
   }
-  if (
-    code === 'request_too_large' ||
-    readEmbeddedStatusCode(message) === 413 ||
-    statuses.includes(413)
-  ) {
+  if (code === 'request_too_large' || tooLarge) {
     return withEventDetails(new APIRequestTooLargeError(413, fullMessage, requestId, retryAfterMs, traceId));
   }
   if (isPermanentResponsesRequestError(code, rawType)) {
     return withEventDetails(new APIStatusError(400, fullMessage, requestId, retryAfterMs, traceId));
   }
-  if (code === 'rate_limit_exceeded' || code === 'rate_limit_error' || readEmbeddedStatusCode(message) === 429 || statuses.includes(429)) {
+  if (code === 'rate_limit_exceeded' || code === 'rate_limit_error' || embeddedStatus === 429 || statuses.includes(429)) {
     return withEventDetails(new APIProviderRateLimitError(fullMessage, requestId, retryAfterMs, traceId));
   }
   if (statuses[0] !== undefined) {
@@ -1569,7 +1559,8 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
         !(error instanceof ResponsesWebSocketError) &&
         !(error instanceof OpenAIAPIError && error.error !== undefined)) return;
       if (diagnostics.endSource !== 'event_error' && diagnostics.endSource !== 'eof') diagnostics.endSource = readingEvent ? 'sdk_error' : 'local_error';
-      const converted = transportStatusError(error) ?? transportClosureError(error, this._convertErrorHook) ?? transportLocalError(error) ?? sdkResponsesRequestError(error, this._convertErrorHook) ?? convertOpenAIError(error, this._convertErrorHook);
+      const converted = sdkResponsesRequestError(error, this._convertErrorHook) ?? transportStatusError(error) ??
+        transportClosureError(error) ?? transportLocalError(error) ?? convertOpenAIError(error, this._convertErrorHook);
       const failure = attachStreamDiagnostics(withTransportRetryDenial(converted, error), diagnostics);
       attachErrorDetails(failure, { responsesTransport: this._transportDiagnostics() });
       if (this._observedOutput) noteExecutedRequestDelivery(failure);

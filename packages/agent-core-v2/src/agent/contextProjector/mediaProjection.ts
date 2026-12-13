@@ -143,6 +143,11 @@ export function collectCurrentTurnMediaParts(
   return parts;
 }
 
+function mediaPlaceholder(part: DegradableMediaPart, fallback: string): ContentPart {
+  const truncated = part.type === 'audio_url' && part.audioUrl.truncated === true;
+  return { type: 'text', text: truncated ? TRUNCATED_AUDIO_OMITTED_TEXT : fallback };
+}
+
 export function stripMediaPartsBySnapshot(
   messages: readonly Message[],
   snapshot: MediaStripSnapshot,
@@ -156,7 +161,7 @@ export function stripMediaPartsBySnapshot(
       if (!isDegradableMediaPart(part) || protectedParts?.has(part) === true || !keys.has(mediaStripKey(part))) return part;
       changed = true;
       messageChanged = true;
-      return { type: 'text', text: MEDIA_STRIPPED_PLACEHOLDERS[part.type] };
+      return mediaPlaceholder(part, MEDIA_STRIPPED_PLACEHOLDERS[part.type]);
     });
     return messageChanged ? { ...message, content } : message;
   });
@@ -171,10 +176,7 @@ export function omitUnsupportedAudio(messages: readonly Message[]): readonly Mes
       if (part.type !== 'audio_url') return part;
       changed = true;
       messageChanged = true;
-      return {
-        type: 'text',
-        text: part.audioUrl.truncated === true ? TRUNCATED_AUDIO_OMITTED_TEXT : MEDIA_STRIPPED_PLACEHOLDERS.audio_url,
-      };
+      return mediaPlaceholder(part, MEDIA_STRIPPED_PLACEHOLDERS.audio_url);
     });
     return messageChanged ? { ...message, content } : message;
   });
@@ -201,7 +203,7 @@ export function degradeOlderMediaParts(
     const content = message.content.map((part): ContentPart => {
       if (toDegrade === 0 || !isDegradableMediaPart(part) || protectedParts?.has(part) === true) return part;
       toDegrade -= 1;
-      return { type: 'text', text: placeholders[part.type] };
+      return mediaPlaceholder(part, placeholders[part.type]);
     });
     return { ...message, content };
   });
@@ -268,7 +270,7 @@ export function degradeOlderAudioVideoParts(
     const content = message.content.map((part, index): ContentPart => {
       if (toDegrade === 0 || !isHeavyMediaPart(part) || protectedParts?.has(part) === true) return part;
       toDegrade -= 1;
-      return { type: 'text', text: staleHeavyMediaPlaceholder(message.content, index, part) };
+      return mediaPlaceholder(part, staleHeavyMediaPlaceholder(message.content, index, part));
     });
     return { ...message, content };
   });

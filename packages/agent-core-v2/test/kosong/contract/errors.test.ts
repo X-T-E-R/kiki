@@ -992,14 +992,35 @@ describe('identifyPoisonedMediaUrls', () => {
     'Unable to process audio: session expired',
     'Unable to process audio: corrupt request headers',
     'Invalid audio format: model no longer available',
+    'Audio file is invalid for this model: unsupported audio format.',
   ])('only isolates ambiguous request failures: %s', (message) => {
     const error = media400(message, { error: { code: 'invalid_audio_format', message } });
     expect(identifyPoisonedMediaUrls(error, [{ kind: 'audio', urls: ['a'] }])).toEqual({ persistent: [], isolate: ['a'] });
   });
 
-  it.each(['failed to decode audio', 'audio data is corrupted', 'audio_url has expired'])('keeps explicit media evidence: %s', (message) => {
+  it.each([
+    'Invalid audio format: audio_url must be non-empty',
+    'Unable to process audio: malformed request',
+    'Audio file is invalid for this model: unsupported audio format.',
+    'Invalid audio data: this model only accepts MP3.',
+    'This model does not support audio input.',
+    'Invalid audio format: WAV is not supported by this model.',
+    'Invalid audio data: this model does not support WAV.',
+    'Invalid audio format: audio_url must be a string.',
+    'media_type mismatch: expected audio/wav but received audio/aac',
+  ])('isolates only the named URL on incompatible requests: %s', (message) => {
+    const error = media400(message, { error: { code: 'invalid_audio_format', message, audio_url: 'b' } });
+    const b = { kind: 'audio', urls: ['b'] } as const;
+    expect(identifyPoisonedMediaUrls(error, [b])).toEqual({ persistent: [], isolate: ['b'] });
+    expect(identifyPoisonedMediaUrls(error, [{ kind: 'audio', urls: ['a'] }, b])).toEqual({ persistent: [], isolate: ['b'] });
+  });
+
+  it.each(['failed to decode audio', 'audio data is corrupted', 'audio_url has expired', 'invalid audio data'])('keeps explicit media evidence: %s', (message) => {
     const error = media400(message, { error: { code: 'INVALID_MEDIA', message } });
     expect(identifyPoisonedMediaUrls(error, [{ kind: 'audio', urls: ['a'] }])).toEqual({ persistent: ['a'], isolate: [] });
+    const named = media400(message, { error: { code: 'invalid_audio_format', message, audio_url: 'b' } });
+    expect(identifyPoisonedMediaUrls(named, [{ kind: 'audio', urls: ['a'] }, { kind: 'audio', urls: ['b'] }]))
+      .toEqual({ persistent: ['b'], isolate: [] });
   });
 
   it('persistently poisons the lone attachment on explicit expiry evidence', () => {
