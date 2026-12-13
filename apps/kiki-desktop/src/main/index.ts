@@ -77,6 +77,7 @@ import {
   mergeHostResolverRules,
   mergeProxyBypassList,
   resolveWindowBackgroundColor,
+  resolveWindowIconPath,
   shouldBlockRendererAccelerator,
   shouldDisableWindowMenuBar,
   tryValidateExternalForNavigation,
@@ -521,6 +522,11 @@ if (!singleInstanceLock) {
         primaryWorkArea,
       );
 
+      const windowIcon = resolveWindowIconPath({
+        platform: process.platform,
+        resourcesPath: process.resourcesPath,
+        mainDir: MAIN_DIR,
+      });
       const win = new BrowserWindow({
         ...(bounds.x !== undefined && bounds.y !== undefined ? { x: bounds.x, y: bounds.y } : {}),
         width: bounds.width,
@@ -528,6 +534,7 @@ if (!singleInstanceLock) {
         minWidth: 960,
         minHeight: 640,
         show: false,
+        ...(windowIcon !== undefined ? { icon: windowIcon } : {}),
         backgroundColor: resolveWindowBackgroundColor(nativeTheme.shouldUseDarkColors),
         autoHideMenuBar: false,
         title: APP_NAME,

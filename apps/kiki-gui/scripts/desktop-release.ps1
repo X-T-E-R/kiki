@@ -501,6 +501,26 @@ function Copy-DirectoryTreeStrict([string]$SourceDir, [string]$DestinationDir, [
     }
 }
 
+function Invoke-ShellIconCacheRefresh {
+    if ($env:KIKI_SKIP_SHELL_NOTIFY -eq '1') { return }
+    try {
+        if (-not ('KikiShellIconRefresh' -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class KikiShellIconRefresh {
+    [DllImport("shell32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    public static extern void SHChangeNotify(uint wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+}
+"@ -ErrorAction Stop | Out-Null
+        }
+        [KikiShellIconRefresh]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
+    }
+    catch {
+        # Best-effort Explorer icon cache refresh; never block release promotion.
+    }
+}
+
 function Sync-ActiveReleaseCore(
     [string]$RootPath,
     [string]$ReleaseId,
@@ -782,6 +802,7 @@ function Sync-ActiveReleaseCore(
             }
         }
 
+        Invoke-ShellIconCacheRefresh
         return [pscustomobject]@{
             Synced = $true
             AlreadyCurrent = $false
@@ -2039,6 +2060,7 @@ function Install-KikiShortcuts([string]$Root, [string]$Candidate, [string]$Deskt
     $promoteArguments = '{0} -Action Promote -RuntimeRoot "{1}" -ExpectedCommit "{2}" -WaitForUser' -f $common, $rootPath, $ExpectedCommit
     New-KikiShortcut $shell (Join-Path $desktopFullPath $profile.LaunchFile) $powerShellPath $launchArguments $controllerDirectory $profile.LaunchDescription
     New-KikiShortcut $shell (Join-Path $desktopFullPath $profile.PromoteFile) $powerShellPath $promoteArguments $controllerDirectory $profile.PromoteDescription
+    Invoke-ShellIconCacheRefresh
     Write-Output ($profile.Output -f $desktopFullPath)
 }
 

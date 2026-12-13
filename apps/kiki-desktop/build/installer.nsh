@@ -224,6 +224,13 @@
   DeleteRegKey HKCU "${KIKI_URL_REG_SUBKEY}"
 !macroend
 
+!macro KIKI_REFRESH_SHELL_ICONS
+!ifndef KIKI_SKIP_WM_BROADCAST
+  ; SHCNE_ASSOCCHANGED (0x08000000) | SHCNF_IDLIST (0) refreshes Windows Explorer's cached exe/shortcut icons on in-place upgrades.
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
+!endif
+!macroend
+
 !macro customInit
   !insertmacro KIKI_DRAIN_INSTALL_PROCESSES "init"
 !macroend
@@ -232,6 +239,7 @@
   !insertmacro KIKI_WRITE_CLI_SHIMS
   !insertmacro KIKI_UPDATE_USER_PATH "add"
   !insertmacro KIKI_REGISTER_URL_PROTOCOL
+  !insertmacro KIKI_REFRESH_SHELL_ICONS
 !macroend
 
 !macro customUnInstall

@@ -13,6 +13,7 @@ import {
 import {
   applyWindowMenuBarPolicy,
   isAllowedRendererNavigation,
+  resolveWindowIconPath,
   shouldBlockRendererAccelerator,
   shouldDisableWindowMenuBar,
   WindowService,
@@ -646,5 +647,43 @@ describe('WindowService and TrayService', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('resolves explicit BrowserWindow icons on Windows and Linux while leaving macOS to its app bundle', () => {
+    expect(
+      resolveWindowIconPath({
+        platform: 'darwin',
+        resourcesPath: '/Applications/Kiki.app/Contents/Resources',
+        mainDir: '/repo/apps/kiki-desktop/dist/main',
+        exists: () => true,
+      }),
+    ).toBeUndefined();
+
+    expect(
+      resolveWindowIconPath({
+        platform: 'win32',
+        resourcesPath: 'C:/Kiki/resources',
+        mainDir: 'C:/repo/apps/kiki-desktop/dist/main',
+        exists: (p) => p.endsWith('C:/Kiki/resources/icons/icon.ico'),
+      }),
+    ).toBe('C:/Kiki/resources/icons/icon.ico');
+
+    expect(
+      resolveWindowIconPath({
+        platform: 'win32',
+        resourcesPath: 'C:/missing/resources',
+        mainDir: 'C:/repo/apps/kiki-desktop/dist/main',
+        exists: (p) => p.endsWith('apps/kiki-desktop/icons/icon.ico'),
+      }),
+    ).toBe('C:/repo/apps/kiki-desktop/icons/icon.ico');
+
+    expect(
+      resolveWindowIconPath({
+        platform: 'linux',
+        resourcesPath: '/opt/kiki/resources',
+        mainDir: '/repo/apps/kiki-desktop/dist/main',
+        exists: (p) => p === '/opt/kiki/resources/icons/icon.png',
+      }),
+    ).toBe('/opt/kiki/resources/icons/icon.png');
   });
 });

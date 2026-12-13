@@ -1,5 +1,7 @@
 import { spawn, type SpawnOptions } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { isLoopbackHost } from '@kiki/protocol';
+import { join, resolve } from 'pathe';
 import { KIKI_APP_ORIGIN } from '#/main/appProtocol';
 import { validateExternalUrl } from '#/main/fileAndClipboardService';
 import { filterGuiChildEnv, resolveChildWorkingDir } from '#/main/releaseRedirect';
@@ -10,6 +12,22 @@ export const WINDOW_BG_DARK = '#1b2226';
 
 export function resolveWindowBackgroundColor(isDark: boolean): string {
   return isDark ? WINDOW_BG_DARK : WINDOW_BG_LIGHT;
+}
+
+export function resolveWindowIconPath(input: {
+  readonly platform: NodeJS.Platform;
+  readonly resourcesPath: string;
+  readonly mainDir: string;
+  readonly exists?: (candidatePath: string) => boolean;
+}): string | undefined {
+  if (input.platform === 'darwin') return undefined;
+  const filename = input.platform === 'win32' ? 'icon.ico' : 'icon.png';
+  const exists = input.exists ?? existsSync;
+  const candidates = [
+    join(input.resourcesPath, 'icons', filename),
+    resolve(input.mainDir, '../../icons', filename),
+  ];
+  return candidates.find((candidate) => exists(candidate));
 }
 
 export interface WindowCloseEventLike {
