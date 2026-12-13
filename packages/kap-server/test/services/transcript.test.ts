@@ -9325,3 +9325,108 @@ it('retains start-of-read compaction beginTime across a rollover to a newer comp
     await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
   }
 }, 30_000);
+
+it('populates branchStartOrdinal on >1 MiB fresh branch cold first-screen without shifting pagination or leaking inherited turns', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'kiki-transcript-branch-first-screen-'));
+  const sessionId = 's-branch-large';
+  const sessionDir = join(home, 'sessions', 'ws', sessionId);
+  const freshWire = join(sessionDir, 'agents', 'branch-fresh', 'wire.jsonl');
+  const inheritedWire = join(sessionDir, 'agents', 'branch-inherited', 'wire.jsonl');
+  const subagentWire = join(sessionDir, 'agents', 'sub-plain', 'wire.jsonl');
+  await mkdir(dirname(freshWire), { recursive: true });
+  await mkdir(dirname(inheritedWire), { recursive: true });
+  await mkdir(dirname(subagentWire), { recursive: true });
+  await writeFile(
+    join(sessionDir, 'state.json'),
+    JSON.stringify({
+      id: sessionId,
+      workspaceId: 'ws',
+      createdAt: 1_000,
+      updatedAt: 2_000,
+      agents: {
+        'branch-fresh': { id: 'branch-fresh', labels: { branch: 'true' } },
+        'branch-inherited': { id: 'branch-inherited', labels: { branch: 'true' } },
+        'sub-plain': { id: 'sub-plain', labels: {} },
+      },
+    }),
+  );
+
+  const payload = 'a'.repeat(48 * 1024);
+  const turnLines = (turnId: number) => [
+    JSON.stringify({
+      type: 'turn.prompt',
+      turnId,
+      promptId: `p-${turnId}`,
+      input: [{ type: 'text', text: `local-${turnId}` }],
+      origin: { kind: 'user' },
+      time: 10_000 + turnId * 10,
+    }),
+    JSON.stringify({
+      type: 'context.append_message',
+      message: {
+        id: `m-${turnId}`,
+        role: 'assistant',
+        content: [{ type: 'text', text: payload }],
+        toolCalls: [],
+        source: { turnId },
+      },
+      time: 10_000 + turnId * 10 + 1,
+    }),
+    JSON.stringify({ type: 'turn.ended', turnId, reason: 'completed', time: 10_000 + turnId * 10 + 2 }),
+  ];
+
+  const freshRecords = [
+    JSON.stringify({ type: 'metadata', protocol_version: '1.1', time: 1_000 }),
+    JSON.stringify({
+      type: 'context.append_message',
+      message: { role: 'user', content: [{ type: 'text', text: 'Fresh seed summary' }], toolCalls: [], origin: { kind: 'compaction_summary' }, inheritedSeed: true },
+      time: 1_100,
+    }),
+    JSON.stringify({ type: 'branch.base', version: 1, parentAgentId: 'main', seed: 'fresh', inheritedCount: 1, time: 1_200 }),
+    ...Array.from({ length: 26 }, (_, i) => turnLines(i)).flat(),
+  ].join('\n') + '\n';
+  await writeFile(freshWire, freshRecords);
+  expect(Buffer.byteLength(freshRecords)).toBeGreaterThan(1 << 20);
+
+  const inheritedRecords = [
+    JSON.stringify({ type: 'metadata', protocol_version: '1.1', time: 1_000 }),
+    ...turnLines(0),
+    JSON.stringify({ type: 'branch.base', version: 1, parentAgentId: 'main', seed: 'verbatim', inheritedCount: 2, time: 1_500 }),
+    ...Array.from({ length: 26 }, (_, i) => turnLines(i + 1)).flat(),
+  ].join('\n') + '\n';
+  await writeFile(inheritedWire, inheritedRecords);
+  expect(Buffer.byteLength(inheritedRecords)).toBeGreaterThan(1 << 20);
+
+  const plainRecords = [
+    JSON.stringify({ type: 'metadata', protocol_version: '1.1', time: 1_000 }),
+    ...Array.from({ length: 26 }, (_, i) => turnLines(i)).flat(),
+  ].join('\n') + '\n';
+  await writeFile(subagentWire, plainRecords);
+
+  const service = new TranscriptService({ homeDir: home, core: coldCore() });
+  try {
+    const freshSnap = await service.readColdPageSnapshot(sessionId, 'branch-fresh', (value) => value, undefined, false, undefined, false, true, true);
+    const freshTurns = freshSnap!.items.filter((item) => item.kind === 'turn');
+    expect(freshTurns).toHaveLength(20);
+    expect(freshSnap!.hasMoreOlder).toBe(true);
+    expect(freshSnap!.meta.branchStartOrdinal).toBe(0);
+    expect(freshTurns.every((turn) => turn.ordinal >= freshSnap!.meta.branchStartOrdinal!)).toBe(true);
+    const boundary = await service.coldWindowBoundary(sessionId, 'branch-fresh');
+    expect(boundary?.start).toBeGreaterThan(0);
+
+    const inheritedSnap = await service.readColdPageSnapshot(sessionId, 'branch-inherited', (value) => value, undefined, false, undefined, false, true, true);
+    const inheritedTurns = inheritedSnap!.items.filter((item) => item.kind === 'turn');
+    expect(inheritedTurns).toHaveLength(20);
+    expect(inheritedSnap!.hasMoreOlder).toBe(true);
+    expect(inheritedSnap!.meta.branchStartOrdinal).toBe(1);
+    expect(inheritedTurns.every((turn) => turn.ordinal >= inheritedSnap!.meta.branchStartOrdinal!)).toBe(true);
+    expect(0 < inheritedSnap!.meta.branchStartOrdinal!).toBe(true);
+
+    const plainSnap = await service.readColdPageSnapshot(sessionId, 'sub-plain', (value) => value, undefined, false, undefined, false, true, true);
+    expect(plainSnap!.items.filter((item) => item.kind === 'turn')).toHaveLength(20);
+    expect(plainSnap!.meta.branchStartOrdinal).toBeUndefined();
+  } finally {
+    service.dispose();
+    await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+  }
+}, 30_000);

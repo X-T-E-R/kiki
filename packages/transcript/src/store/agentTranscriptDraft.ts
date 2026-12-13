@@ -311,17 +311,40 @@ export class AgentTranscriptDraft {
     return { changed: true, toolCallCountDelta: result.toolCallCountDelta };
   }
 
+  private syncBranchStartOrdinal(): void {
+    const base = this.#itemNodes.get('branch.base');
+    if (base === undefined) return;
+    let ordinal: number | undefined;
+    for (let node = base.next; node !== undefined; node = node.next) {
+      if (node.item.kind === 'turn') {
+        ordinal = node.item.ordinal;
+        break;
+      }
+    }
+    if (this.#meta.branchStartOrdinal !== ordinal) {
+      this.#meta = { ...this.#meta, branchStartOrdinal: ordinal };
+    }
+  }
+
   private applyTurnUpsert(header: TurnHeader): DraftOperationResult {
     const current = this.#turns.get(header.turnId);
     if (current !== undefined) {
       const { steps, ...currentHeader } = current;
       const next = header.stepsPartial === undefined && current.stepsPartial !== undefined
         ? { ...header, stepsPartial: current.stepsPartial } : header;
-      if (transcriptValueEquals(currentHeader, next)) return { changed: false, toolCallCountDelta: 0 };
-      this.replaceTurn({ ...next, steps });
+      const sameHeader = transcriptValueEquals(currentHeader, next);
+      const beforeMeta = this.#meta;
+      if (this.#meta.branchStartOrdinal === undefined || header.ordinal < this.#meta.branchStartOrdinal) {
+        this.syncBranchStartOrdinal();
+      }
+      if (sameHeader && this.#meta === beforeMeta) return { changed: false, toolCallCountDelta: 0 };
+      if (!sameHeader) this.replaceTurn({ ...next, steps });
       return { changed: true, toolCallCountDelta: 0 };
     }
     this.insertTurn({ ...header, steps: [] });
+    if (this.#meta.branchStartOrdinal === undefined || header.ordinal < this.#meta.branchStartOrdinal) {
+      this.syncBranchStartOrdinal();
+    }
     return { changed: true, toolCallCountDelta: 0 };
   }
 
@@ -519,6 +542,9 @@ export class AgentTranscriptDraft {
     }
     const before = beforeTurn === undefined ? undefined : this.#turnOrder.lowerBound(beforeTurn)?.timeline;
     this.insertTimelineItem(item, before);
+    if (item.kind === 'marker' && item.marker === 'branch.base') {
+      this.syncBranchStartOrdinal();
+    }
     return { changed: true, toolCallCountDelta: 0 };
   }
 
@@ -550,6 +576,7 @@ export class AgentTranscriptDraft {
       : this.#meta.modes;
     const agent = meta.agent !== undefined ? { ...this.#meta.agent, ...meta.agent } : this.#meta.agent;
     const next: TranscriptMeta = {
+      branchStartOrdinal: meta.branchStartOrdinal ?? this.#meta.branchStartOrdinal,
       goal: meta.goal === null ? undefined : (meta.goal ?? this.#meta.goal),
       activity: meta.activity ?? this.#meta.activity,
       modes: modes !== undefined && modes.plan === undefined ? undefined : modes,

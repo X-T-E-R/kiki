@@ -403,43 +403,38 @@ describe('relay-v1 REST and cold wire contract', () => {
     await expect(branches.createBranch({ name: 'unique' })).rejects.toMatchObject({ code: 'agent.already_exists' });
   });
 
-  it('inherits, resets or overrides thinking independently on HTTP branch creation', async () => {
-    const id = await create();
-    const lifecycle = getLiveSessionById(server!.core.accessor, id)!.accessor.get(IAgentLifecycleService);
-    const parent = lifecycle.get('main')!.accessor.get(IAgentProfileService);
-    await parent.setModel('effort');
-    const defaultEffort = parent.data().thinkingLevel;
-    parent.setThinking('low');
-    expect(defaultEffort).not.toBe('low');
-    for (const [thinking, expected] of [[undefined, 'low'], [null, defaultEffort], ['medium', 'medium']] as const) {
-      const created = await request<{ agent_id: string }>(`/api/sessions/${id}:branch`, 'POST', { thinking });
-      expect(created.code, created.msg).toBe(0);
-      expect(lifecycle.get(created.data.agent_id)!.accessor.get(IAgentProfileService).data().thinkingLevel).toBe(expected);
-      expect(parent.data().thinkingLevel).toBe('low');
-    }
-  });
-
-  it('inherits, resets or overrides thinking from an execution-bound native parent', async () => {
+  it.each(['direct', 'execution'] as const)('inherits, resets or overrides thinking from a %s native parent', async (mode) => {
     const id = await create();
     const live = getLiveSessionById(server!.core.accessor, id)!;
     const lifecycle = live.accessor.get(IAgentLifecycleService);
     const parent = lifecycle.get('main')!.accessor.get(IAgentProfileService);
-    await parent.bind({ execution: { executor: 'native', profile: 'custom', overrides: { model: 'effort', thinking: 'low' } } });
+    let defaultEffort: string | undefined;
+    if (mode === 'direct') {
+      await parent.setModel('effort');
+      defaultEffort = parent.data().thinkingLevel;
+      parent.setThinking('low');
+      expect(defaultEffort).not.toBe('low');
+    } else {
+      await parent.bind({ execution: { executor: 'native', profile: 'custom', overrides: { model: 'effort', thinking: 'low' } } });
+      defaultEffort = 'high';
+      expect(parent.data().execution?.effective).toMatchObject({ model: 'effort', thinking: 'low' });
+    }
     const original = parent.data().execution;
-    expect(original?.effective).toMatchObject({ model: 'effort', thinking: 'low' });
-    for (const [thinking, expected] of [[undefined, 'low'], [null, 'high'], ['medium', 'medium']] as const) {
+    for (const [thinking, expected] of [[undefined, 'low'], [null, defaultEffort], ['medium', 'medium']] as const) {
       const created = await request<{ agent_id: string }>(`/api/sessions/${id}:branch`, 'POST', { thinking });
       expect(created.code, created.msg).toBe(0);
       const child = lifecycle.get(created.data.agent_id)!.accessor.get(IAgentProfileService).data();
       expect(child.thinkingLevel).toBe(expected);
-      expect(child.execution?.selection.executor).toBe('native');
-      expect(child.thinkingEffortExplicit).toBe(thinking !== null);
-      expect(child.execution?.selection.overrides?.thinking).toBe(thinking === null ? undefined : expected);
-      expect(child.execution?.sources['thinking']).toBe(thinking === null ? 'harness-default' : 'session');
-      const saved = (await live.accessor.get(ISessionMetadata).read()).agents?.[created.data.agent_id];
-      expect(saved).toMatchObject({ thinkingEffort: expected, thinkingEffortExplicit: thinking !== null });
       expect(parent.data().thinkingLevel).toBe('low');
-      expect(parent.data().execution).toEqual(original);
+      if (mode === 'execution') {
+        expect(child.execution?.selection.executor).toBe('native');
+        expect(child.thinkingEffortExplicit).toBe(thinking !== null);
+        expect(child.execution?.selection.overrides?.thinking).toBe(thinking === null ? undefined : expected);
+        expect(child.execution?.sources['thinking']).toBe(thinking === null ? 'harness-default' : 'session');
+        const saved = (await live.accessor.get(ISessionMetadata).read()).agents?.[created.data.agent_id];
+        expect(saved).toMatchObject({ thinkingEffort: expected, thinkingEffortExplicit: thinking !== null });
+        expect(parent.data().execution).toEqual(original);
+      }
     }
   });
 
