@@ -148,6 +148,29 @@ describe('generic provider model metadata', () => {
     });
   });
 
+  it('preserves a persistent effort candidate and persistent default through probe and refresh while filtering unknown values', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ data: [
+      { id: 'astra', support_efforts: ['high', 'ultra', 'persistent', 'turbo'], default_effort: 'persistent' },
+      { id: 'unknown-default', supportEfforts: ['persistent', 'high'], defaultEffort: 'turbo' },
+    ] })));
+    const probe = await probeProviderModels({ type: 'openai', baseUrl: 'https://example.test/v1', apiKey: 'YOUR_API_KEY' });
+    expect(probe).toEqual({
+      ok: true,
+      models: ['astra', 'unknown-default'],
+      details: [
+        { remoteId: 'astra', supportEfforts: ['high', 'ultra', 'persistent'], defaultEffort: 'persistent' },
+        { remoteId: 'unknown-default', supportEfforts: ['persistent', 'high'] },
+      ],
+    });
+    const fixture = createHost({ providers: { gateway: { type: 'openai', baseUrl: 'https://example.test/v1', apiKey: 'YOUR_API_KEY' } }, models: {} });
+    const result = await refreshProviderModels(fixture.host, { providerId: 'gateway' });
+    expect(result.failed).toEqual([]);
+    expect(result.discovered?.[0]?.models).toEqual([
+      { remoteId: 'astra', supportEfforts: ['high', 'ultra', 'persistent'], defaultEffort: 'persistent' },
+      { remoteId: 'unknown-default', supportEfforts: ['persistent', 'high'] },
+    ]);
+  });
+
   it.each([{}, null, { data: [] }, { models: [{}] }])('rejects invalid or empty probe responses %j', async (payload) => {
     vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(payload)));
     expect(await probeProviderModels({ type: 'openai', baseUrl: 'https://example.test', apiKey: 'YOUR_API_KEY' })).toEqual({

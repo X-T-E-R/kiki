@@ -1,5 +1,6 @@
 import { Error2, attachErrorDetails, markOpaqueCauseBoundary, readAttachedErrorDetails, type Error2Options } from '#/_base/errors/errors';
 import { isAbortError } from '#/_base/utils/abort';
+import { mediaUrlKey } from '#/_base/utils/mediaUrlKey';
 import { sliceUtf16 } from '#/_base/text/utf16';
 import type { FinishReason } from './provider';
 
@@ -26,7 +27,7 @@ export function sanitizeStatusErrorMessage(message: string): string {
   const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(message);
   const extracted = titleMatch?.[1]?.trim();
   const normalized = extracted !== undefined && extracted.length > 0 ? extracted : message;
-  return normalized.replaceAll('\r', '');
+  return redactInlineMedia(normalized.replaceAll('\r', ''));
 }
 
 function codeForStatusError(statusCode: number): ProviderErrorCode {
@@ -274,12 +275,17 @@ const IMAGE_FORMAT_STATUS_MESSAGE_PATTERNS = [
 
 const MEDIA_TYPE_FIELD_PATTERN = /(?:media|mime)_?type/;
 
+const MEDIA_CORRUPTION_EVIDENCE_PATTERNS = [
+  /\b(?:image|video|audio|media)(?:\s+(?:data|file|bytes))?\s+is\s+(?:empty|corrupt(?:ed)?|malformed|invalid)\b/i,
+  /\b(?:could not|failed to) decode (?:the )?(?:input )?(?:image|video|audio|media)\b/i,
+  /\b(?:image|video|audio|media)(?:[ _](?:file(?: reference)?|url|uri|reference))?\s+(?:(?:is|has)\s+)?(?:expired|no longer available|cannot be retrieved)\b/i,
+] as const;
+
 const PROVIDER_INVALID_MEDIA_PATTERNS = [
+  ...MEDIA_CORRUPTION_EVIDENCE_PATTERNS,
   /\binvalid_media\b/i,
-  /(?:image|video|audio|media)(?:\s+data)?\s+is\s+(?:empty|corrupted|malformed|invalid)/i,
-  /could not (?:process|decode) (?:the |input )?(?:image|video|audio|media)/i,
+  /could not process (?:the |input )?(?:image|video|audio|media)/i,
   /unable to process (?:the |input )?(?:image|video|audio|media)/i,
-  /failed to decode (?:the )?(?:image|video|audio|media)/i,
   /invalid_(?:image|video|audio|media)_format/i,
   /does not represent a valid (?:image|video|audio|media)/i,
   /unsupported (?:image|video|audio|media) (?:url|format|type)/i,
@@ -417,7 +423,7 @@ function collectStructuredErrorUrls(error: unknown): ReadonlySet<string> {
     }
     for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
       if (STRUCTURED_MEDIA_URL_FIELDS.has(key) && typeof entry === 'string' && entry.length > 0) {
-        urls.add(entry);
+        urls.add(mediaUrlKey(entry));
       } else {
         walkPayload(entry);
       }
@@ -438,14 +444,6 @@ const MEDIA_MODALITY_PATTERNS: readonly (readonly [RegExp, 'image' | 'video' | '
   [/(?:^|[^a-z0-9])video(?:[^a-z0-9]|$)/i, 'video'],
   [/(?:^|[^a-z0-9])image(?:[^a-z0-9]|$)/i, 'image'],
 ];
-
-const MEDIA_CORRUPTION_EVIDENCE_PATTERNS = [
-  /(?:image|video|audio|media)(?:\s+data)?\s+is\s+(?:empty|corrupted|malformed|invalid)/i,
-  /could not decode (?:the |input )?(?:image|video|audio|media)/i,
-  /failed to decode (?:the )?(?:image|video|audio|media)/i,
-  /empty|corrupt|malform/i,
-  /expired|no longer available|cannot be retrieved/i,
-] as const;
 
 function hasMediaCorruptionEvidence(error: unknown): boolean {
   const visited = new Set<object>();
@@ -506,7 +504,7 @@ export function identifyPoisonedMediaUrls(
   if (attachments.length === 1) {
     const only = attachments[0]!;
     if (structuredUrls.size > 0) {
-      if (only.urls.some((url) => url.length > 0 && structuredUrls.has(url))) {
+      if (only.urls.some((url) => url.length > 0 && structuredUrls.has(mediaUrlKey(url)))) {
         return { persistent: collectUnique(attachments), isolate: [] };
       }
       return empty;
@@ -518,7 +516,7 @@ export function identifyPoisonedMediaUrls(
   }
   if (structuredUrls.size > 0) {
     const matched = attachments.filter((attachment) =>
-      attachment.urls.some((url) => url.length > 0 && structuredUrls.has(url)),
+      attachment.urls.some((url) => url.length > 0 && structuredUrls.has(mediaUrlKey(url))),
     );
     if (matched.length > 0) return { persistent: collectUnique(matched), isolate: [] };
   }
@@ -1466,8 +1464,12 @@ function isSensitiveStatusErrorKey(key: string): boolean {
   return STATUS_ERROR_SENSITIVE_KEY.test(normalized) || STATUS_ERROR_SENSITIVE_KEY_SUFFIX.test(normalized);
 }
 
+function redactInlineMedia(text: string): string {
+  return text.replace(/\bdata:[^,\s"'<>]*;base64,[a-z0-9+/_=-]+/gi, mediaUrlKey);
+}
+
 function redactSensitiveText(text: string): string {
-  return text
+  return redactInlineMedia(text)
     .replace(STATUS_ERROR_SK_TOKEN, STATUS_ERROR_REDACTED)
     .replace(STATUS_ERROR_AUTHORIZATION, `$1$2${STATUS_ERROR_REDACTED}`)
     .replace(STATUS_ERROR_JSON_SECRET, `$1$2$1: $3${STATUS_ERROR_REDACTED}$4`)

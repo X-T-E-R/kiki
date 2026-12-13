@@ -1,0 +1,36 @@
+diff --git a/core/streaming.js b/core/streaming.js
+--- a/core/streaming.js
++++ b/core/streaming.js
+@@ -112,11 +112,9 @@
+                             logger.error(`From chunk:`);
+                             throw new SyntaxError('Error reading response: malformed server-sent event JSON.');
+                         }
+-                        if (sse.event === 'error') {
+-                            throw new error_1.APIError(undefined, data?.error ?? data, undefined, response.headers);
+-                        }
+-                        if (data && data.error) {
+-                            throw new error_1.APIError(undefined, data.error, undefined, response.headers);
++                        if (sse.event === 'error' || data?.error) {
++                            const failure = new error_1.APIError(undefined, data?.error ?? data, undefined, response.headers);
++                            throw Object.defineProperty(failure, 'sseEnvelope', { value: data });
+                         }
+                         yield synthesizeEventData ? { event: sse.event, data } : data;
+                     }
+diff --git a/core/streaming.mjs b/core/streaming.mjs
+--- a/core/streaming.mjs
++++ b/core/streaming.mjs
+@@ -108,11 +108,9 @@
+                             logger.error(`From chunk:`);
+                             throw new SyntaxError('Error reading response: malformed server-sent event JSON.');
+                         }
+-                        if (sse.event === 'error') {
+-                            throw new APIError(undefined, data?.error ?? data, undefined, response.headers);
+-                        }
+-                        if (data && data.error) {
+-                            throw new APIError(undefined, data.error, undefined, response.headers);
++                        if (sse.event === 'error' || data?.error) {
++                            const failure = new APIError(undefined, data?.error ?? data, undefined, response.headers);
++                            throw Object.defineProperty(failure, 'sseEnvelope', { value: data });
+                         }
+                         yield synthesizeEventData ? { event: sse.event, data } : data;
+                     }

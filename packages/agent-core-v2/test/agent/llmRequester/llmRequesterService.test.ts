@@ -100,6 +100,7 @@ import { toErrorPayload } from '#/_base/errors/serialize';
 import { unwrapErrorCause } from '#/errors';
 import {
   isToolCall,
+  TRUNCATED_AUDIO_OMITTED_TEXT,
   type Message,
   type StreamedMessagePart,
   type ToolCall,
@@ -650,6 +651,10 @@ describe('Agent context projection without a Memory consumer', () => {
     ix.set(IAgentContextProjectorService, new SyncDescriptor(AgentContextProjectorService));
     const projector = ix.get(IAgentContextProjectorService);
     const canonical = structuredClone(history);
+    const duplicate = mediaImageMessage(1);
+    const snapshot: MediaStripSnapshot = projector.captureMediaStripSnapshot([duplicate, duplicate, ...history]);
+    expect(snapshot.partCount).toBe(2);
+    expect(snapshot.keys.size).toBe(1);
     const strip = projector.captureMediaStripSnapshot(history);
     for (const policy of [{}, { structure: 'strict' }, { media: 'degraded' }, { media: { strip } }] satisfies ProjectionPolicy[]) {
       expect(projector.project(history, policy)).toMatchObject(history);
@@ -3567,7 +3572,13 @@ describe('AgentLLMRequesterService 400 INVALID_MEDIA self-heal', () => {
     expect(observedMessages[2]![0]!.content[0]).toEqual({ type: 'audio_url', audioUrl: { url: audioUrl } });
   });
 
-  it('isolates the lone audio attachment for a generic unable-to-process unsupported format rejection and never poisons it across turns', async () => {
+  it.each([
+    unableToProcessUnsupportedFormat400(),
+    normalizeAPIStatusError(400, '400 Invalid audio format: audio_url must be non-empty', null, null, null, {
+      error: { type: 'invalid_request_error', code: 'invalid_audio_format', message: 'Invalid audio format: audio_url must be non-empty' },
+    }),
+    new APIStatusError(400, 'Unable to process audio: malformed request'),
+  ])('isolates the lone audio attachment for one request without poisoning later turns: $message', async (rejection) => {
     const audioUrl = 'https://media.example.test/voice-memo.ogg';
     const calls = { value: 0 };
     const poisonMarks: string[][] = [];
@@ -3580,7 +3591,7 @@ describe('AgentLLMRequesterService 400 INVALID_MEDIA self-heal', () => {
         baseResolver.markMediaPoisoned?.(urls);
       },
     };
-    const baseRequester = createRequester(calls, unableToProcessUnsupportedFormat400(), [], undefined, {
+    const baseRequester = createRequester(calls, rejection, [], undefined, {
       capabilities: { ...capabilities, audio_in: true },
     });
     const capturingRequester: ModelRequester = {
@@ -4085,6 +4096,37 @@ describe('AgentLLMRequesterService media-degraded resend', () => {
     expect(strippedParts.filter((part) => part.type === 'audio_url').map((part) => part.audioUrl.url)).toEqual([currentAudioUrl]);
   });
 
+  it.each(['executed', 'not_executed'])('honors outer execution=%s on an SSE 413 even with strippable history', async (execution) => {
+    const frame = {
+      type: 'error', status: 413, execution,
+      error: { code: 'server_error', message: 'Request body too large', retryable: false },
+    };
+    const stream = OpenAIStream.fromSSEResponse(new Response(`event: error\ndata: ${JSON.stringify(frame)}\n\n`, {
+      headers: { 'content-type': 'text/event-stream' },
+    }), new AbortController());
+    let failure: unknown;
+    try {
+      for await (const part of new OpenAIResponsesStreamedMessage(stream, true)) void part;
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(APIRequestTooLargeError);
+    if (!(failure instanceof APIRequestTooLargeError)) throw failure;
+    const captured: ModelRequestInput[] = [];
+    const { service } = createService(createRequester({ value: 0 }, failure, [], captured), undefined, {
+      contextMessages: stripEligibleContext(),
+    });
+    const request = service.request({ source: { type: 'turn', turnId: 2, step: 1 } });
+    if (execution === 'executed') {
+      await expect(request).rejects.toBe(failure);
+      expect(captured).toHaveLength(1);
+    } else {
+      await request;
+      expect(captured).toHaveLength(2);
+      expect(captured[1]?.messages.flatMap(({ content }) => content).some((part) => part.type === 'image_url')).toBe(false);
+    }
+  });
+
   it('propagates the first 413 immediately when only current-turn media remains strippable', async () => {
     const calls = { value: 0 };
     const capturedInputs: ModelRequestInput[] = [];
@@ -4169,6 +4211,48 @@ describe('AgentLLMRequesterService media-degraded resend', () => {
     expect(calls.value).toBe(2);
     const strippedParts = capturedInputs[1]!.messages.flatMap((message) => message.content);
     expect(strippedParts.filter((part) => part.type === 'image_url').map((part) => part.imageUrl.id)).toEqual(['current-copy']);
+  });
+
+  it.each([false, true])('protects audio before a same-turn steer on 413 with history=%s', async (withHistory) => {
+    const captured: ModelRequestInput[] = [];
+    const { service } = createService(createRequester({ value: 0 }, BODY_TOO_LARGE_413, [], captured, {
+      capabilities: { ...capabilities, audio_in: true },
+    }), undefined);
+    const voice = (turnId: number, url: string): ContextMessage => ({
+      role: 'user', toolCalls: [], source: { turnId }, origin: { kind: 'user' },
+      content: [{ type: 'audio_url', audioUrl: { url } }],
+    });
+    const a = 'data:audio/wav;base64,QQ==';
+    const b = 'data:audio/wav;base64,Qg==';
+    const messages: ContextMessage[] = withHistory ? [voice(4, b)] : [];
+    messages.push(
+      voice(5, a),
+      { role: 'assistant', source: { turnId: 5 }, content: [], toolCalls: [{ type: 'function', id: 'read', name: 'Read', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'read', source: { turnId: 5 }, content: [{ type: 'text', text: 'result' }], toolCalls: [] },
+      { role: 'user', source: { turnId: 5 }, origin: { kind: 'user' }, content: [{ type: 'text', text: 'focus on timing' }], toolCalls: [] },
+    );
+    const request = service.request({ messages, source: { type: 'turn', turnId: 5, step: 2 } });
+    if (withHistory) await request;
+    else await expect(request).rejects.toBe(BODY_TOO_LARGE_413);
+    const audio = captured.map((input) => input.messages.flatMap(({ content }) =>
+      content.filter((part) => part.type === 'audio_url').map((part) => part.audioUrl.url)));
+    expect(audio).toEqual(withHistory ? [[b, a], [a]] : [[a]]);
+  });
+
+  it('keeps the truncated audio reason when audio input is disabled', async () => {
+    const captured: ModelRequestInput[] = [];
+    const { service } = createService(createRequester({ value: 0 }, null, [], captured), undefined);
+    await service.request({
+      messages: [{ role: 'user', toolCalls: [], content: [
+        { type: 'audio_url', audioUrl: { url: 'data:audio/wav;base64,QQ==', truncated: true } },
+        { type: 'audio_url', audioUrl: { url: 'data:audio/wav;base64,Qg==' } },
+      ] }],
+      source: { type: 'turn', turnId: 1, step: 1 },
+    });
+    expect(captured[0]?.messages[0]?.content).toEqual([
+      { type: 'text', text: TRUNCATED_AUDIO_OMITTED_TEXT },
+      { type: 'text', text: '[audio omitted for provider compatibility; re-read the file to hear it]' },
+    ]);
   });
 
   it('keeps current-turn media across multi-step tool exchanges when stripping history on 413', async () => {

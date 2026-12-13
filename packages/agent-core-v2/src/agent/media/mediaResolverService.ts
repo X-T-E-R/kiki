@@ -12,6 +12,7 @@ import { LifecycleScope } from '#/app/scopes';
 import { ITelemetryService } from '#/app/telemetry/telemetry';
 import { ICpuWorkerService } from '#/app/cpuWorker/cpuWorkerService';
 import { IFlagService } from '#/app/flag/flag';
+import { mediaUrlKey } from '#/_base/utils/mediaUrlKey';
 import { TRUNCATED_AUDIO_OMITTED_TEXT, type ContentPart, type Message } from '#/kosong/contract/message';
 import { decodeValidatedBase64DataUrl } from '#/kosong/contract/dataUrl';
 import {
@@ -174,7 +175,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
       return cached;
     }
     const outcome = await prepareResponsesAudio(bytes, mimeType, durationSecondsHint, inputTruncated, signal);
-    if (!outcome.ok && outcome.rejection === 'unconvertible') return outcome;
+    if (!outcome.ok && (outcome.rejection === 'unconvertible' || outcome.rejection === 'unknown_duration')) return outcome;
     this.responsesAudioMemo.delete(key);
     this.responsesAudioMemo.set(key, outcome);
     if (this.responsesAudioMemo.size > RESPONSES_AUDIO_MEMO_CAPACITY) {
@@ -187,7 +188,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
   markMediaPoisoned(urlsOrKeys: Iterable<string>): void {
     for (const urlOrKey of urlsOrKeys) {
       if (urlOrKey.length === 0) continue;
-      const key = poisonKey(urlOrKey);
+      const key = mediaUrlKey(urlOrKey);
       this.poisonedMedia.add(key);
       const cacheEntries = this.uploadCacheByUrl.get(key);
       if (cacheEntries !== undefined) {
@@ -231,7 +232,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     this.evictedUploadCacheKeys.delete(entry);
     for (const url of urls) {
       if (url === undefined || url.length === 0) continue;
-      const key = poisonKey(url);
+      const key = mediaUrlKey(url);
       let entries = this.uploadCacheByUrl.get(key);
       if (entries === undefined) {
         entries = new Set<string>();
@@ -245,7 +246,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     const entry = `${kind}\0${cacheKey}`;
     for (const url of urls) {
       if (url === undefined || url.length === 0) continue;
-      const key = poisonKey(url);
+      const key = mediaUrlKey(url);
       let entries = this.memoKeysByUrl.get(key);
       if (entries === undefined) {
         entries = new Set<string>();
@@ -256,7 +257,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
   }
 
   private isPoisoned(url: string, isolateUrls?: ReadonlySet<string>): boolean {
-    const key = poisonKey(url);
+    const key = mediaUrlKey(url);
     if (isolateUrls?.has(key) === true) return true;
     if (this.poisonedMedia.size === 0) return false;
     return this.poisonedMedia.has(key);
@@ -272,7 +273,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     if (!messages.some(hasResolvableMediaPart)) return messages;
 
     const isolatedKeys = isolateUrls !== undefined && isolateUrls.size > 0
-      ? new Set([...isolateUrls].map((url) => poisonKey(url)))
+      ? new Set([...isolateUrls].map((url) => mediaUrlKey(url)))
       : undefined;
     let changed = false;
     const out: Message[] = [];
@@ -1375,11 +1376,6 @@ function mediaPartUrl(part: ContentPart): string | undefined {
   return undefined;
 }
 
-function poisonKey(urlOrKey: string): string {
-  if (urlOrKey.length <= 256) return urlOrKey;
-  return `sha256:${createHash('sha256').update(urlOrKey).digest('hex')}`;
-}
-
 function resolveBlobScope(
   agentScope: IAgentScopeContext | undefined,
   ref: MediaBlobRef,
@@ -1409,10 +1405,11 @@ type ResponsesAudioRejection =
   | 'unconvertible'
   | 'too_large'
   | 'too_long'
+  | 'unknown_duration'
   | 'truncated_unverifiable';
 
 type ResponsesAudioOutcome =
-  | { readonly ok: true; readonly data: Uint8Array; readonly mimeType: string; readonly durationSeconds?: number }
+  | { readonly ok: true; readonly data: Uint8Array; readonly mimeType: string; readonly durationSeconds: number }
   | { readonly ok: false; readonly rejection: ResponsesAudioRejection };
 
 function responsesAudioRejectionText(rejection: ResponsesAudioRejection): string {
@@ -1423,6 +1420,8 @@ function responsesAudioRejectionText(rejection: ResponsesAudioRejection): string
       return RESPONSES_AUDIO_TOO_LARGE_TEXT;
     case 'too_long':
       return RESPONSES_AUDIO_TOO_LONG_TEXT;
+    case 'unknown_duration':
+      return '[audio omitted: the audio duration is unverifiable; check ffprobe or supply a file with a readable duration]';
     case 'truncated_unverifiable':
       return TRUNCATED_AUDIO_OMITTED_TEXT;
   }
@@ -1452,12 +1451,8 @@ async function prepareResponsesAudio(
       ? 'audio/ogg'
       : mime;
   let emittedMime = containerMime;
-  let durationSeconds = durationSecondsHint;
-
-  if (durationSeconds === undefined) {
-    durationSeconds = await probeAudioDurationSeconds(bytes, mime, { signal });
-    signal?.throwIfAborted();
-  }
+  let durationSeconds = durationSecondsHint !== undefined && Number.isFinite(durationSecondsHint) && durationSecondsHint > 0
+    ? durationSecondsHint : undefined;
   if (
     durationSeconds !== undefined &&
     durationSeconds > RESPONSES_AUDIO_MAX_DURATION_SECONDS
@@ -1487,15 +1482,15 @@ async function prepareResponsesAudio(
   if (data.length > RESPONSES_AUDIO_MAX_BYTES) {
     return { ok: false, rejection: 'too_large' };
   }
-  if (
-    durationSeconds !== undefined &&
-    durationSeconds > RESPONSES_AUDIO_MAX_DURATION_SECONDS
-  ) {
+  if (durationSeconds === undefined) {
+    durationSeconds = await probeAudioDurationSeconds(data, emittedMime, { signal });
+    signal?.throwIfAborted();
+    if (durationSeconds === undefined) return { ok: false, rejection: 'unknown_duration' };
+  }
+  if (durationSeconds > RESPONSES_AUDIO_MAX_DURATION_SECONDS) {
     return { ok: false, rejection: 'too_long' };
   }
-  return durationSeconds === undefined
-    ? { ok: true, data, mimeType: emittedMime }
-    : { ok: true, data, mimeType: emittedMime, durationSeconds };
+  return { ok: true, data, mimeType: emittedMime, durationSeconds };
 }
 
 function resolveInlineAvIntegrityMime(

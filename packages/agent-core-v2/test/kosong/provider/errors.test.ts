@@ -33,6 +33,7 @@ import {
   createAbortError,
   extractNetworkErrorDetails,
   hasExplicitRetryVeto,
+  requestDeliveryProvenance,
   isRetryableGenerateError,
   isRetryableRequestInterruption,
   isRetryableBufferedRequestError,
@@ -1047,6 +1048,34 @@ describe.each(['failed', 'error'] as const)('Responses permanent request errors 
     expect(failure).toMatchObject({ name });
     if (statusCode !== undefined) expect(failure).toHaveProperty('statusCode', statusCode);
     expect(isRetryableGenerateError(failure)).toBe(true);
+  });
+});
+
+describe('Responses trusted stream error envelope', () => {
+  it.each(['event', 'sdk'] as const)('preserves outer status and retry metadata from %s', async (shape) => {
+    const event = {
+      type: 'error', status: 413, retryable: false, headers: { 'retry-after': '3' },
+      error: { type: 'server_error', code: 'server_error', message: 'Request body too large' },
+    };
+    const source = shape === 'event' ? streamEvents([event]) : OpenAIStream.fromSSEResponse(new Response(
+      `event: error\ndata: ${JSON.stringify(event)}\n\n`, { headers: { 'content-type': 'text/event-stream' } },
+    ), new AbortController());
+    const failure = await consume(new OpenAIResponsesStreamedMessage(source, true)).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(APIRequestTooLargeError);
+    expect(failure).toMatchObject({ statusCode: 413, retryAfterMs: 3000 });
+    expect(hasExplicitRetryVeto(failure)).toBe(true);
+    expect(isRetryableGenerateError(failure)).toBe(false);
+  });
+
+  it.each(['outer', 'inner'] as const)('confirms execution on an %s error without claiming observed output', async (where) => {
+    const event = {
+      type: 'error', execution: where === 'outer' ? 'executed' : undefined,
+      error: { code: 'request_too_large', status: 413, message: 'Request body too large', retryable: false, execution: where === 'inner' ? 'executed' : undefined },
+    };
+    const failure = await consume(new OpenAIResponsesStreamedMessage(streamEvents([event]), true)).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(APIRequestTooLargeError);
+    expect(requestDeliveryProvenance(failure)).toBe('executed');
+    expect(toErrorPayload(failure).details).not.toHaveProperty('request_output');
   });
 });
 

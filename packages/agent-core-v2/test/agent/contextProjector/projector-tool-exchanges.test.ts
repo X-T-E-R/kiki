@@ -1339,6 +1339,7 @@ describe('projector tool-exchange normalization', () => {
         toolResult('c2', 'second tool output'),
         hostInjection('AGENTS.md updated', 'agents_md'),
         hostInjection('Loaded tool schema delta', 'capability_delta'),
+        hostInjection('backgrounded shell', 'shell_command_backgrounded'),
         {
           role: 'user',
           content: [{ type: 'text', text: '<skill-loaded name="demo">body</skill-loaded>' }],
@@ -1375,7 +1376,7 @@ describe('projector tool-exchange normalization', () => {
       });
 
       expect(history).toEqual(snapshotBefore);
-      expect(stats).toEqual({ projectedBatches: 1, projectedMessages: 5 });
+      expect(stats).toEqual({ projectedBatches: 1, projectedMessages: 6 });
       expect(projected.map((m) => (m.role === 'tool' ? `tool:${m.toolCallId}` : m.role))).toEqual([
         'user',
         'assistant',
@@ -1394,6 +1395,7 @@ describe('projector tool-exchange normalization', () => {
             '<tool-result-appendix>',
             '<system-reminder>\nAGENTS.md updated\n</system-reminder>',
             '<system-reminder>\nLoaded tool schema delta\n</system-reminder>',
+            '<system-reminder>\nbackgrounded shell\n</system-reminder>',
             '<skill-loaded name="demo">body</skill-loaded>',
             '<task-notification>done</task-notification>',
             '<system-reminder>Missed schedule</system-reminder>',
@@ -1408,7 +1410,7 @@ describe('projector tool-exchange normalization', () => {
       expect(repeated).toEqual(projected);
     });
 
-    it('stops at real user prompts, failure_recovery_hook continuations, cron_job, shell_command_backgrounded, user-slash skills, and prompt-owned injections', () => {
+    it('stops at real user prompts, failure_recovery_hook continuations, cron_job, user-slash skills, and prompt-owned injections', () => {
       const cases: ReadonlyArray<{ readonly label: string; readonly msg: ContextMessage }> = [
         { label: 'human user', msg: user('real human follow-up') },
         {
@@ -1439,10 +1441,6 @@ describe('projector tool-exchange normalization', () => {
               stale: false,
             },
           },
-        },
-        {
-          label: 'shell_command_backgrounded injection',
-          msg: hostInjection('backgrounded shell', 'shell_command_backgrounded'),
         },
         {
           label: 'prompt-owned injection',

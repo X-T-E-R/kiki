@@ -37,4 +37,5 @@ overrides:
   "vue@>=3.5.0 <3.5.42": "3.5.42"
 
 patchedDependencies:
+  'openai@7.42.0': vendor/openai-patches/openai@7.42.0.patch
   '@google/genai@2.29.1': vendor/google-genai-patches/@google__genai@2.29.1.patch

@@ -16,7 +16,7 @@ Both projection strategies leave canonical `contextMemory`, wire records, transc
 
 ## Messages that stay separate in host-only mode
 
-With `tool_result_appendix`, real human prompts (`origin.kind === 'user'` or `undefined`), user slash skill/command activations (`trigger: 'user-slash'`), scheduled user prompts (`origin.kind === 'cron_job'`), backgrounded shell outputs (`variant: 'shell_command_backgrounded'`), prompt-attached injections (`ownerPromptId !== undefined`), peer messages (`peer_thread`), compaction summaries (`compaction_summary`), and failure recovery continuations (`system_trigger: 'failure_recovery_hook'` sending `role: 'user'` `"继续"`) remain standalone `role: 'user'` messages.
+With `tool_result_appendix`, real human prompts (`origin.kind === 'user'` or `undefined`), user slash skill/command activations (`trigger: 'user-slash'`), scheduled user prompts (`origin.kind === 'cron_job'`), prompt-attached injections (except `image_compression`), peer messages (`peer_thread`), compaction summaries (`compaction_summary`), and failure recovery continuations (`system_trigger: 'failure_recovery_hook'` sending `role: 'user'` `"继续"`) remain standalone `role: 'user'` messages.
 
 ## Settings
 

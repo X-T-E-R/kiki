@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 
-import type { ContentPart, Message } from '#/kosong/contract/message';
+import type { ContextMessage } from '#/agent/contextMemory/types';
+import { TRUNCATED_AUDIO_OMITTED_TEXT, type ContentPart, type Message } from '#/kosong/contract/message';
 
 import type { MediaStripSnapshot } from './contextProjector';
+import { isHostAutoInjectedMessage } from './projection';
 
 export const MEDIA_DEGRADE_KEEP_RECENT = 2;
 
@@ -38,39 +40,31 @@ interface MediaContainer {
 
 const NON_TURN_USER_ORIGINS: ReadonlySet<string> = new Set([
   'injection',
-  'task',
-  'hook_result',
   'system_trigger',
   'retry',
   'compaction_summary',
 ]);
 
-/**
- * Index of the first message belonging to the current turn: the last canonical
- * user message (scanned over the whole list, so tool exchanges of earlier steps
- * in the same turn never count as history). When no canonical user exists, the
- * first message after the last assistant; falls back to 0 for autonomous turns
- * with neither, so their media is never treated as strippable history.
- */
 export function findCurrentTurnStartIndex(
-  messages: readonly (Message & { readonly origin?: { readonly kind?: string } })[],
+  messages: readonly ContextMessage[],
+  currentTurnId = messages.at(-1)?.source?.turnId,
 ): number {
+  if (currentTurnId !== undefined) {
+    const start = messages.findIndex((message) =>
+      message.inheritedSeed !== true && message.source?.turnId === currentTurnId);
+    if (start >= 0) return start;
+  }
   let lastAssistantBoundary: number | undefined;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]!;
-    if (message.role === 'user' && (message.origin?.kind === undefined || !NON_TURN_USER_ORIGINS.has(message.origin.kind))) {
+    if (currentTurnId !== undefined && message.source?.turnId !== undefined) return index + 1;
+    if (message.role === 'user' && !isHostAutoInjectedMessage(message) &&
+        (message.origin === undefined || !NON_TURN_USER_ORIGINS.has(message.origin.kind))) {
       return index;
     }
-    if (message.role === 'assistant' && lastAssistantBoundary === undefined) {
-      lastAssistantBoundary = Math.min(index + 1, messages.length);
-    }
+    if (message.role === 'assistant') lastAssistantBoundary ??= index + 1;
   }
   return lastAssistantBoundary ?? 0;
-}
-
-interface MediaStripSnapshotData {
-  readonly keys: ReadonlySet<string>;
-  readonly partCount: number;
 }
 
 type MediaContainerKeyCache = Partial<Record<DegradableMediaPart['type'], string>>;
@@ -110,14 +104,11 @@ function mediaStripKey(part: DegradableMediaPart): string {
   return key;
 }
 
-function mediaStripSnapshotKeys(snapshot: MediaStripSnapshot): ReadonlySet<string> {
-  return (snapshot as unknown as MediaStripSnapshotData).keys;
-}
-
 export function captureMediaStripSnapshot(
-  messages: readonly Message[],
+  messages: readonly ContextMessage[],
+  currentTurnId?: number,
 ): MediaStripSnapshot {
-  const boundary = findCurrentTurnStartIndex(messages);
+  const boundary = findCurrentTurnStartIndex(messages, currentTurnId);
   const keys = new Set<string>();
   let partCount = 0;
   for (const [index, message] of messages.entries()) {
@@ -128,16 +119,7 @@ export function captureMediaStripSnapshot(
       keys.add(mediaStripKey(part));
     }
   }
-  return Object.freeze({ keys, partCount }) as unknown as MediaStripSnapshot;
-}
-
-export function mediaStripSnapshotIsEmpty(snapshot: MediaStripSnapshot): boolean {
-  return mediaStripSnapshotKeys(snapshot).size === 0;
-}
-
-/** Number of strippable historical media parts recorded in the snapshot. */
-export function mediaStripSnapshotPartCount(snapshot: MediaStripSnapshot): number {
-  return (snapshot as unknown as MediaStripSnapshotData).partCount;
+  return Object.freeze({ keys, partCount });
 }
 
 /**
@@ -147,9 +129,10 @@ export function mediaStripSnapshotPartCount(snapshot: MediaStripSnapshot): numbe
  * projection pipelines preserve media part object references end to end.
  */
 export function collectCurrentTurnMediaParts(
-  messages: readonly (Message & { readonly origin?: { readonly kind?: string } })[],
+  messages: readonly ContextMessage[],
+  currentTurnId?: number,
 ): ReadonlySet<ContentPart> {
-  const boundary = findCurrentTurnStartIndex(messages);
+  const boundary = findCurrentTurnStartIndex(messages, currentTurnId);
   const parts = new Set<ContentPart>();
   for (const [index, message] of messages.entries()) {
     if (index < boundary) continue;
@@ -165,7 +148,7 @@ export function stripMediaPartsBySnapshot(
   snapshot: MediaStripSnapshot,
   protectedParts?: ReadonlySet<ContentPart>,
 ): readonly Message[] {
-  const keys = mediaStripSnapshotKeys(snapshot);
+  const { keys } = snapshot;
   let changed = false;
   const result = messages.map((message) => {
     let messageChanged = false;
@@ -188,7 +171,10 @@ export function omitUnsupportedAudio(messages: readonly Message[]): readonly Mes
       if (part.type !== 'audio_url') return part;
       changed = true;
       messageChanged = true;
-      return { type: 'text', text: MEDIA_STRIPPED_PLACEHOLDERS.audio_url };
+      return {
+        type: 'text',
+        text: part.audioUrl.truncated === true ? TRUNCATED_AUDIO_OMITTED_TEXT : MEDIA_STRIPPED_PLACEHOLDERS.audio_url,
+      };
     });
     return messageChanged ? { ...message, content } : message;
   });

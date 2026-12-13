@@ -44,6 +44,9 @@ patchedDependencies:
   '@google/genai@2.29.1':
     hash: 9f63c8ec991b66ebffc7423567aad1f4928bd4ec9a9082878bfc95f52fa21c94
     path: vendor/google-genai-patches/@google__genai@2.29.1.patch
+  openai@7.42.0:
+    hash: 9b25e8fc11aee8ad0303231a700893ef3394e38e3af09d725a229622ce0c4450
+    path: vendor/openai-patches/openai@7.42.0.patch
 
 importers:
 
@@ -617,7 +620,7 @@ importers:
         version: 1.1.0
       openai:
         specifier: ^7.42.0
-        version: 7.42.0(google-auth-library@10.6.2)(undici@7.30.1)(ws@8.22.0)(zod@4.3.6)
+        version: 7.42.0(patch_hash=9b25e8fc11aee8ad0303231a700893ef3394e38e3af09d725a229622ce0c4450)(google-auth-library@10.6.2)(undici@7.30.1)(ws@8.22.0)(zod@4.3.6)
       p-limit:
         specifier: ^7.3.3
         version: 7.3.3
@@ -16816,7 +16819,7 @@ snapshots:
       powershell-utils: 0.2.1
       wsl-utils: 1.0.1
 
-  openai@7.42.0(google-auth-library@10.6.2)(undici@7.30.1)(ws@8.22.0)(zod@4.3.6):
+  openai@7.42.0(patch_hash=9b25e8fc11aee8ad0303231a700893ef3394e38e3af09d725a229622ce0c4450)(google-auth-library@10.6.2)(undici@7.30.1)(ws@8.22.0)(zod@4.3.6):
     optionalDependencies:
       google-auth-library: 10.6.2
       undici: 7.30.1

@@ -986,6 +986,22 @@ describe('identifyPoisonedMediaUrls', () => {
     expect(attribution).toEqual({ persistent: [], isolate: ['https://example.test/clip.ogg'] });
   });
 
+  it.each([
+    'Invalid audio format: audio_url must be non-empty',
+    'Unable to process audio: malformed request',
+    'Unable to process audio: session expired',
+    'Unable to process audio: corrupt request headers',
+    'Invalid audio format: model no longer available',
+  ])('only isolates ambiguous request failures: %s', (message) => {
+    const error = media400(message, { error: { code: 'invalid_audio_format', message } });
+    expect(identifyPoisonedMediaUrls(error, [{ kind: 'audio', urls: ['a'] }])).toEqual({ persistent: [], isolate: ['a'] });
+  });
+
+  it.each(['failed to decode audio', 'audio data is corrupted', 'audio_url has expired'])('keeps explicit media evidence: %s', (message) => {
+    const error = media400(message, { error: { code: 'INVALID_MEDIA', message } });
+    expect(identifyPoisonedMediaUrls(error, [{ kind: 'audio', urls: ['a'] }])).toEqual({ persistent: ['a'], isolate: [] });
+  });
+
   it('persistently poisons the lone attachment on explicit expiry evidence', () => {
     const error = media400(
       'INVALID_MEDIA: the audio file reference has expired and cannot be retrieved.',

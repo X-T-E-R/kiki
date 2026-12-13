@@ -25,6 +25,7 @@ import {
   parseRetryAfterMs,
   parseTraceId,
   providerStreamErrorDetails,
+  readExplicitUpstreamShouldRetry,
 } from '#/kosong/contract/errors';
 import { decodeValidatedBase64DataUrl } from '#/kosong/contract/dataUrl';
 import {
@@ -182,6 +183,7 @@ function transportStatusError(error: unknown): ChatProviderError | undefined {
         (isStructuredQuotaExhaustedCode(error.code) || isStructuredQuotaExhaustedCode(error.errorType))
       ? new APIProviderQuotaExhaustedError(normalized.message, null, retryAfterMs, traceId)
       : normalized;
+  if (error.upstreamDetails !== undefined) attachErrorDetails(failure, { upstreamDetails: error.upstreamDetails });
   return withTransportExecution(
     noteExplicitUpstreamRetryDenial(
       attachErrorDetails(markProviderEventError(failure, error.code), {
@@ -398,14 +400,14 @@ function sdkResponsesRequestError(
   convertErrorHook?: (error: unknown) => ChatProviderError | undefined,
 ): ChatProviderError | undefined {
   if (!(error instanceof OpenAIAPIError) || error.status !== undefined || error.error === undefined) return undefined;
-  const raw = asRawObject(error.error);
+  const raw = asRawObject('sseEnvelope' in error ? error.sseEnvelope : error.error);
   if (raw === null) return undefined;
   const body = readObjectField(raw, 'error') ?? raw;
   const code = readNullableStringField(body, 'code') ?? (typeof error.code === 'string' ? error.code : null);
   const message = readStringField(body, 'message') ?? error.message;
   const param = readNullableStringField(body, 'param') ?? (typeof error.param === 'string' ? error.param : null);
   return errorFromOpenAIResponsesEvent('OpenAI Responses stream error', code, message, param, {
-    rawEvent: error.error,
+    rawEvent: raw,
     hookInput: error,
     convertErrorHook,
     requestId: error.requestID ?? null,
@@ -437,9 +439,16 @@ function errorFromOpenAIResponsesEvent(
     : readObjectField(failedResponse, 'error');
   const bodyObj = asRawObject(body);
   const rawType = bodyObj === null ? undefined : readStringField(bodyObj, 'type');
-  const embeddedHeaders = bodyObj === null ? undefined : readObjectField(bodyObj, 'headers');
-  const retryAfterMs = readEmbeddedBodyRetryAfterMs(bodyObj)
-    ?? (options?.headers === undefined ? null : parseRetryAfterMs(options.headers));
+  const layers = [bodyObj, failedResponse, raw].filter((layer) => layer !== null && layer !== undefined);
+  const statuses = layers.flatMap((layer) => [layer['status'], layer['statusCode'], layer['status_code']])
+    .filter((status): status is number => typeof status === 'number' && Number.isInteger(status) && status >= 400 && status < 600);
+  const execution = layers.some((layer) => layer['execution'] === 'executed') ? 'executed'
+    : layers.some((layer) => layer['execution'] === 'not_executed') ? 'not_executed' : undefined;
+  const headers = [...layers.map((layer) => layer['headers']), options?.headers];
+  const retryAfterMs = headers.map(parseRetryAfterMs).find((delay) => delay !== null && delay > 0) ?? null;
+  const retryHeaders = headers.find((value) => readExplicitUpstreamShouldRetry(value) === false)
+    ?? headers.find((value) => readExplicitUpstreamShouldRetry(value) === true);
+  const retryDenied = layers.some((layer) => layer['retryable'] === false || layer['retry'] === false);
   const requestId = options?.requestId ?? (raw === null ? null : readNullableStringField(raw, 'request_id') ?? null);
   const traceId = options?.traceId ?? null;
   const withEventDetails = (error: ChatProviderError): ChatProviderError => {
@@ -447,11 +456,12 @@ function errorFromOpenAIResponsesEvent(
       error: body ?? { type: 'error', code },
       request_id: raw?.['request_id'],
     }, options?.requestId ?? undefined, options?.traceId ?? undefined, error.message);
-    return noteExplicitUpstreamRetryDenial(attachErrorDetails(markProviderEventError(error, code), {
+    const failure = noteExplicitUpstreamRetryDenial(attachErrorDetails(markProviderEventError(error, code), {
       ...metadata,
       ...Object.fromEntries(Object.entries(safeProviderFailureDetails(error.details)).filter(([, value]) => value !== null)),
       errorSource: 'provider_event',
-    }), body, embeddedHeaders ?? options?.headers);
+    }), retryDenied ? { retryable: false } : body, retryHeaders);
+    return execution === undefined ? failure : withTransportExecution(failure, execution);
   };
   if (code === 'websocket_connection_limit_reached') {
     return withEventDetails(new APIConnectionError(fullMessage));
@@ -472,15 +482,18 @@ function errorFromOpenAIResponsesEvent(
   if (
     code === 'request_too_large' ||
     readEmbeddedStatusCode(message) === 413 ||
-    (bodyObj !== null && (readNumberField(bodyObj, 'status') === 413 || readNumberField(bodyObj, 'statusCode') === 413))
+    statuses.includes(413)
   ) {
     return withEventDetails(new APIRequestTooLargeError(413, fullMessage, requestId, retryAfterMs, traceId));
   }
   if (isPermanentResponsesRequestError(code, rawType)) {
     return withEventDetails(new APIStatusError(400, fullMessage, requestId, retryAfterMs, traceId));
   }
-  if (code === 'rate_limit_exceeded' || code === 'rate_limit_error' || readEmbeddedStatusCode(message) === 429) {
+  if (code === 'rate_limit_exceeded' || code === 'rate_limit_error' || readEmbeddedStatusCode(message) === 429 || statuses.includes(429)) {
     return withEventDetails(new APIProviderRateLimitError(fullMessage, requestId, retryAfterMs, traceId));
+  }
+  if (statuses[0] !== undefined) {
+    return withEventDetails(normalizeAPIStatusError(statuses[0], fullMessage, requestId, retryAfterMs, traceId));
   }
   if (
     code === 'overloaded_error' ||
@@ -510,14 +523,6 @@ function errorFromOpenAIResponsesEvent(
     return withEventDetails(new APIStatusError(500, fullMessage, requestId, retryAfterMs, traceId));
   }
   return withEventDetails(new ChatProviderError(fullMessage));
-}
-
-function readEmbeddedBodyRetryAfterMs(body: unknown): number | null {
-  const object = asRawObject(body);
-  const headers = object === null ? undefined : readObjectField(object, 'headers');
-  if (headers === undefined) return null;
-  const parsed = parseRetryAfterMs(headers);
-  return parsed !== null && parsed > 0 ? parsed : null;
 }
 
 function parseNestedGatewayStreamError(message: string):

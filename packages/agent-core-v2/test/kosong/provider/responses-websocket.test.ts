@@ -12,6 +12,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { OpenAIResponsesChatProvider, OpenAIResponsesStreamedMessage } from '#/kosong/provider/bases/openai/openai-responses';
 import { generate } from '#/kosong/contract/generate';
+import { createTestAgent } from '../../harness';
+import { IAgentLLMRequesterService } from '#/agent/llmRequester/llmRequester';
 import { toErrorPayload } from '#/_base/errors/serialize';
 import { permitsFailureContinuation } from '#/features/externalHooks/internal/failureRecovery';
 import { ConfigRegistry } from '#/app/config/configService';
@@ -2912,6 +2914,48 @@ describe('Responses WebSocket inline-media HTTP fallback routing', () => {
       toolCalls: [],
     };
   }
+
+  it.each([true, false])('attributes WS audio rejection through the requester with a named URL=%s', async (named) => {
+    const a = `data:audio/mpeg;base64,${Buffer.from('ID3\u0003\u0000\u0000recording-A').toString('base64')}`;
+    const b = `data:audio/mpeg;base64,${Buffer.from('ID3\u0003\u0000\u0000recording-B').toString('base64')}`;
+    const gateway = await createGateway((_body, socket) => {
+      if (gateway.frames.length === 1) {
+        socket.send(JSON.stringify({
+          type: 'error', status: 400, execution: 'not_executed',
+          error: { type: 'invalid_request_error', code: 'invalid_audio_format', message: 'invalid audio data', audio_url: named ? b : undefined },
+        }));
+      } else sendCompleted(socket, `resp_${gateway.frames.length}`, 'done');
+    });
+    const transport = new ResponsesWebSocketTransport();
+    const provider = productionProvider(gateway.baseUrl);
+    const failures: unknown[] = [];
+    const ctx = createTestAgent({
+      generate: async (_chat, prompt, tools, history, callbacks, options) => {
+        try {
+          return await generate(provider, prompt, tools, history, callbacks, { ...options, responsesTransport: transport });
+        } catch (error) {
+          failures.push(toErrorPayload(error));
+          throw error;
+        }
+      },
+    });
+    try {
+      ctx.configure({ modelCapabilities: { ...requesterModel().capabilities, audio_in: true } });
+      const requester = ctx.get(IAgentLLMRequesterService);
+      const messages = [audioUser(a), audioUser(b)];
+      for (const turnId of [1, 2]) await requester.request({ messages, source: { type: 'turn', turnId, step: 1 } });
+      expect(gateway.httpRequests).toHaveLength(0);
+      expect(gateway.frames.map(({ wire }) => [a, b].filter((url) => wire.includes(url)))).toEqual(
+        named ? [[a, b], [a], [a]] : [[a, b], [], [a, b]],
+      );
+      expect(failures).toHaveLength(1);
+      if (named) expect(failures[0]).toMatchObject({ details: { upstreamDetails: { audio_url: expect.stringMatching(/^sha256:/) } } });
+      expect(JSON.stringify(failures)).not.toContain(b);
+    } finally {
+      transport.dispose();
+      await ctx.dispose();
+    }
+  });
 
   const BIG_AUDIO_URL = `data:audio/mpeg;base64,${Buffer.alloc(900 * 1024, 0x61).toString('base64')}`;
   const SMALL_AUDIO_URL = `data:audio/mpeg;base64,${Buffer.alloc(200 * 1024, 0x62).toString('base64')}`;

@@ -1,3 +1,4 @@
+import { KNOWN_EFFORTS } from './known-efforts';
 import type { DiscoveredModel } from './refreshProviderModels';
 import { isRecord } from './utils';
 
@@ -26,7 +27,6 @@ const KNOWN_CAPABILITIES: ReadonlySet<string> = new Set([
   'audio_in',
   'dynamically_loaded_tools',
 ]);
-const KNOWN_EFFORTS: ReadonlySet<string> = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 
 function stringsField(
   row: Record<string, unknown>,
