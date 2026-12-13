@@ -25,6 +25,7 @@ import type { SessionViewSignal } from '@kiki/klient/session-view';
 import { API_CODES, ApiError } from '@kiki/session-core/transport';
 import { sortThinkingEffortsForDisplay } from '@kiki/session-core/settings/thinkingEffort';
 import { extractThinkingSummary, latestTurnId } from '@kiki/session-core/session';
+import { selectAgentSummary } from '@kiki/session-core/session/agentWorkspace';
 import { SendNowError, SessionController } from '@kiki/session-core/session/sessionController';
 import { newSteerPromptId } from '@kiki/session-core/session/transcript/steer';
 import type {
@@ -195,6 +196,7 @@ import {
   type DaemonFileAttachment,
   type PreparedDaemonPrompt,
 } from './attachments';
+import { SideQuestions } from './btw';
 import { DaemonClient, type DaemonPersonaSummary } from './client';
 import {
   DAEMON_HELP_DISCOVERY_NOTE,
@@ -345,6 +347,7 @@ export class DaemonTUI {
   private readonly invalidUploadCleanups = new Map<string, InvalidUploadCleanup>();
   private readonly unconfirmedUploadIds = new Set<string>();
   private readonly sideControllers = new Set<SessionController>();
+  private readonly sideQuestions = new SideQuestions();
   private readonly temporarySessionIds = new Set<string>();
   private stopped = false;
   private disposal: Promise<void> | undefined;
@@ -540,6 +543,7 @@ export class DaemonTUI {
 
   private async finishDispose(): Promise<void> {
     this.stopped = true;
+    this.sideQuestions.close('Session closed.');
     this.sessionOpenGeneration += 1;
     let failure: Error | undefined;
     const cleanup = async (operation: () => void | Promise<void>): Promise<void> => {
@@ -652,7 +656,7 @@ export class DaemonTUI {
         this.showPermissionPicker();
         return;
       case 'plan':
-        run(this.applyPlanMode(!this.state.appState.planMode));
+        run(this.applyPlanMode());
         return;
       case 'goal':
         run(this.handleGoalCommand(''));
@@ -758,10 +762,7 @@ export class DaemonTUI {
       const armedRewind = this.pendingConfirm?.kind === 'rewind';
       this.clearPendingConfirm();
       if (editor.restoreHistoryDraft()) return;
-      const busy = this.focusedAgentId === 'main'
-        ? this.controller?.getState().busy === true
-        : this.controller?.getAgentState(this.focusedAgentId).busy === true;
-      if (!busy) {
+      if (!this.focusedView()?.busy && !this.sideQuestions.current(this.focusedAgentId)) {
         if (editor.getText().length === 0 && editor.inputMode === 'prompt') {
           if (armedRewind) {
             void this.showRewindPicker().catch((error: unknown) => {
@@ -783,7 +784,7 @@ export class DaemonTUI {
       this.clearPendingConfirm();
     };
     editor.onShiftTab = () => {
-      void this.applyPlanMode(!this.state.appState.planMode).catch((error: unknown) => {
+      void this.applyPlanMode().catch((error: unknown) => {
         this.showStatus(formatErrorMessage(error), 'error');
       });
     };
@@ -1115,10 +1116,7 @@ export class DaemonTUI {
       this.armConfirm('draft-cleared');
       return;
     }
-    const busy = this.focusedAgentId === 'main'
-      ? this.controller?.getState().busy === true
-      : this.controller?.getAgentState(this.focusedAgentId).busy === true;
-    if (busy) {
+    if (this.focusedView()?.busy || this.sideQuestions.current(this.focusedAgentId)) {
       this.clearPendingConfirm();
       await this.abortActivePrompt();
       return;
@@ -1130,6 +1128,12 @@ export class DaemonTUI {
     try {
       const controller = this.controller;
       if (controller === undefined) return;
+      const side = this.sideQuestions.current(this.focusedAgentId);
+      if (side && (side.branchId === this.focusedAgentId || !this.focusedView()?.busy)) {
+        side.stop('Side question cancelled.');
+        if (side.branchId) await this.client.klient.session(controller.sessionId).agent(side.branchId).cancel();
+        return;
+      }
       if (this.focusedAgentId !== 'main') {
         const executorId = controller.getForest()?.byId[this.focusedAgentId]?.executorId;
         const target = this.client.klient.session(controller.sessionId).agent(this.focusedAgentId);
@@ -1375,17 +1379,38 @@ export class DaemonTUI {
     this.sourceOverlaySessionId = undefined;
   }
 
-  private getFocusedBlocks(): readonly Block[] {
-    const controller = this.controller;
-    if (controller === undefined) return [];
+  private focusedView(): SessionViewState | undefined {
     return this.focusedAgentId === 'main'
-      ? controller.getState().blocks
-      : controller.getAgentState(this.focusedAgentId).blocks;
+      ? this.controller?.getState()
+      : this.controller?.getAgentState(this.focusedAgentId);
+  }
+
+  /** Project the focused binding without replacing defaults used by main's next submission. */
+  private focusedAppState(): AppState {
+    const state = this.state.appState;
+    if (!this.controller || this.focusedAgentId === 'main') return state;
+    const view = this.controller.getAgentState(this.focusedAgentId);
+    const summary = selectAgentSummary(this.controller, this.focusedAgentId);
+    const model = summary.model ?? '';
+    const maxContextTokens = view.maxContextTokens ?? state.availableModels[model]?.maxContextSize ?? 0;
+    const contextTokens = view.contextTokens ?? 0;
+    return {
+      ...state,
+      model,
+      agentProfile: summary.profile,
+      thinkingEffort: summary.thinkingEffort ?? 'off',
+      permissionMode: view.permissionMode ?? 'manual',
+      planMode: view.planMode,
+      contextTokens,
+      maxContextTokens,
+      contextUsage: maxContextTokens > 0 ? contextTokens / maxContextTokens : 0,
+    };
   }
 
   private activeExternalExecutorId(): string | undefined {
     const forestExecutor = this.controller?.getForest()?.byId[this.focusedAgentId]?.executorId;
     if (isExternalExecutorId(forestExecutor)) return forestExecutor;
+    if (forestExecutor === 'native') return undefined;
     const sessionExecutor = this.controller?.getState().session?.executor_id;
     if (isExternalExecutorId(sessionExecutor)) return sessionExecutor;
     const profileKey = this.state.appState.agentProfile?.toLowerCase();
@@ -1435,7 +1460,7 @@ export class DaemonTUI {
       status: task.status,
       description: task.description,
     }));
-    const copyCandidates = extractCopyTargets(this.getFocusedBlocks()).codeBlocks.map(
+    const copyCandidates = extractCopyTargets(this.focusedView()?.blocks ?? []).codeBlocks.map(
       (block, index) => ({
         index: index + 1,
         preview: block.preview,
@@ -1448,13 +1473,14 @@ export class DaemonTUI {
         : goalRawStatus === 'paused'
           ? ('paused' as const)
           : undefined;
+    const focused = this.focusedAppState();
     return {
       workDir: this.startup.workDir,
-      currentModel: this.state.appState.model,
+      currentModel: focused.model,
       availableModels: this.state.appState.availableModels,
       recentModels: this.currentTuiConfig.recentModels ?? [],
-      currentThinkingEffort: this.state.appState.thinkingEffort,
-      currentPermissionMode: this.state.appState.permissionMode,
+      currentThinkingEffort: focused.thinkingEffort,
+      currentPermissionMode: focused.permissionMode,
       currentTheme: this.state.appState.theme,
       effectiveMouse: this.state.screenController.getEffectiveMouse(),
       screenMode: this.state.screenController.getMode(),
@@ -1705,6 +1731,7 @@ export class DaemonTUI {
       this.renderer.clearNotes();
     }
     const current = this.controller;
+    this.sideQuestions.close('Session changed.');
     this.focusedControllerDispose?.();
     this.focusedControllerDispose = undefined;
     this.mainControllerDispose?.();
@@ -1728,6 +1755,9 @@ export class DaemonTUI {
     const sessionView = this.client.klient.session(sessionId).view;
     const watchReconnect = (onSignal: (signal: SessionViewSignal) => void) => (signal: SessionViewSignal) => {
       onSignal(signal);
+      if (this.controller === controller && ((signal.type === 'status' && signal.status === 'closed') || signal.type === 'protocolError')) {
+        this.sideQuestions.close(signal.detail ?? 'Side branch disconnected.');
+      }
       if (signal.type === 'ready' && signal.reconnected) void this.programStatus.refreshConfig();
     };
     const controller = new SessionController(this.client, {
@@ -1912,16 +1942,12 @@ export class DaemonTUI {
     let activePeerCount = 0;
     for (const [id, node] of Object.entries(byId)) {
       if (id === 'main') continue;
-      if (node.isBranch === true && node.branchSealed !== true) activePeerCount += 1;
+      if (isOpenBranch(node)) activePeerCount += 1;
       else if (node.status === 'running' || node.busy) {
         activePeerCount += 1;
       }
     }
-    const focusedNode = byId[focusedId];
-    const canMergeFocusedBranch =
-      focusedId !== 'main' &&
-      focusedNode?.isBranch === true &&
-      focusedNode.branchSealed !== true;
+    const canMergeFocusedBranch = focusedId !== 'main' && isOpenBranch(byId[focusedId]);
     this.agentBreadcrumb.setState({
       focusedAgentId: focusedId,
       path,
@@ -2965,6 +2991,7 @@ export class DaemonTUI {
         ? [...this.skillCommands.values()].find((entry) => entry.name.toLowerCase() === token.slice(6))
         : undefined);
       if (skill !== undefined) {
+        const agentId = this.focusedAgentId;
         const controller = await this.ensureSession();
         const prepared = await prepareDaemonPrompt(args, this.imageAttachments, this.fileAttachments, {
           refreshMedia: (attachment) => this.refreshMediaAttachment(attachment),
@@ -2978,6 +3005,7 @@ export class DaemonTUI {
           skill.name,
           skillArgs === '' ? undefined : skillArgs,
           attachments,
+          agentId,
         );
         if (prepared !== undefined) this.handoffPreparedMediaToExpiry(prepared);
         return;
@@ -3012,10 +3040,7 @@ export class DaemonTUI {
         await this.stop();
         return;
       case 'stop': {
-        const stopBusy = this.focusedAgentId === 'main'
-          ? this.controller?.getState().busy === true
-          : this.controller?.getAgentState(this.focusedAgentId).busy === true;
-        if (!stopBusy) {
+        if (!this.focusedView()?.busy && !this.sideQuestions.current(this.focusedAgentId)) {
           this.showStatus('Nothing is running.', { transient: true });
           return;
         }
@@ -3078,17 +3103,11 @@ export class DaemonTUI {
         else await this.applyPermission(args as PermissionMode);
         return;
       case 'yolo':
-        await this.applyPermission(
-          this.state.appState.permissionMode === 'yolo' ? 'manual' : 'yolo',
-        );
-        return;
       case 'auto':
-        await this.applyPermission(
-          this.state.appState.permissionMode === 'auto' ? 'manual' : 'auto',
-        );
+        await this.applyPermission(resolved.name, true);
         return;
       case 'plan':
-        await this.applyPlanMode(!this.state.appState.planMode);
+        await this.applyPlanMode();
         return;
       case 'agents':
         await this.showAgentRoster();
@@ -3170,7 +3189,7 @@ export class DaemonTUI {
         await this.handleBranchCommand(args);
         return;
       case 'merge':
-        await this.handleMergeCommand(args);
+        await this.mergeSpecificBranch(this.focusedAgentId, args);
         return;
       case 'copy':
         await this.handleCopyCommand(args);
@@ -3255,6 +3274,15 @@ export class DaemonTUI {
     explicitThinking?: string,
     persistAsDefault?: boolean,
   ): Promise<void> {
+    const agentId = this.focusedAgentId;
+    if (agentId !== 'main') {
+      const controller = await this.ensureSession();
+      const agent = this.client.klient.session(controller.sessionId).agent(agentId);
+      const result = await agent.setModel(model);
+      if (explicitThinking !== undefined) await agent.setEffort(explicitThinking);
+      this.showStatus(`${agentId}: model ${result.model}.${result.notice ? ` ${result.notice}` : ''}`);
+      return;
+    }
     const externalId = this.activeExternalExecutorId();
     if (externalId !== undefined) {
       await this.refreshExternalExecutors(externalId);
@@ -3320,15 +3348,31 @@ export class DaemonTUI {
   }
 
   private async applyThinking(thinking: string): Promise<void> {
+    const agentId = this.focusedAgentId;
     const controller = await this.ensureSession();
+    if (agentId !== 'main') {
+      const { effort } = await this.client.klient.session(controller.sessionId).agent(agentId).setEffort(thinking);
+      this.showStatus(`${agentId}: thinking effort ${effort}.`, { transient: true });
+      return;
+    }
     const session = await this.client.setThinking(controller.sessionId, thinking);
     controller.handleSessionRecord(session);
     this.preferredThinking = thinking;
     this.setAppState({ thinkingEffort: thinking });
   }
 
-  private async applyPlanMode(planMode: boolean): Promise<void> {
+  private async applyPlanMode(enabled?: boolean): Promise<void> {
+    const agentId = this.focusedAgentId;
     const controller = await this.ensureSession();
+    if (agentId !== 'main') {
+      const agent = this.client.klient.session(controller.sessionId).agent(agentId);
+      const entering = enabled ?? (await agent.getPlan()) === null;
+      if (entering) await agent.enterPlan();
+      else await agent.exitPlan();
+      this.showStatus(`${agentId}: plan mode ${entering ? 'on' : 'off'}.`, { transient: true });
+      return;
+    }
+    const planMode = enabled ?? !this.state.appState.planMode;
     const session = await this.client.setPlanMode(controller.sessionId, planMode);
     controller.handleSessionRecord(session);
     this.setAppState({ planMode });
@@ -3342,7 +3386,7 @@ export class DaemonTUI {
   }
 
   private showSessionStatus(): void {
-    const state = this.state.appState;
+    const state = this.focusedAppState();
     this.showResult(
       [
         `Session: ${state.sessionId === '' ? 'not started' : state.sessionId}`,
@@ -3400,7 +3444,9 @@ export class DaemonTUI {
   }
 
   private async compactSession(instruction: string): Promise<void> {
+    const agentId = this.focusedAgentId;
     const controller = await this.ensureSession();
+    if (controller !== this.controller || agentId !== this.focusedAgentId) return;
     const externalId = this.activeExternalExecutorId();
     if (externalId !== undefined) {
       const catalogItem = this.executorCatalog.find((entry) => entry.id === externalId);
@@ -3411,7 +3457,7 @@ export class DaemonTUI {
     }
     const started = await this.client.klient
       .session(controller.sessionId)
-      .agent('main')
+      .agent(agentId)
       .compact(instruction === '' ? undefined : { instruction });
     this.showStatus(
       started ? 'Context compaction started.' : 'Context compaction is already running.',
@@ -4399,7 +4445,7 @@ export class DaemonTUI {
 
   private createSettingsHost(): DaemonSettingsHost {
     return {
-      getAppState: () => this.state.appState,
+      getAppState: () => this.focusedAppState(),
       getScreenMode: () => this.state.screenController.getMode(),
       getEffectiveMouse: () => this.state.screenController.getEffectiveMouse(),
       setBusySubmit: (mode: BusySubmitMode) => {
@@ -4811,8 +4857,8 @@ export class DaemonTUI {
   }
 
   private async cycleThinkingEffort(): Promise<void> {
-    const modelId = this.state.appState.model;
-    const model = this.state.appState.availableModels[modelId];
+    const { model: modelId, thinkingEffort, availableModels } = this.focusedAppState();
+    const model = availableModels[modelId];
     if (model === undefined) {
       this.showStatus('Select a model before toggling thinking effort.', 'error');
       return;
@@ -4824,10 +4870,10 @@ export class DaemonTUI {
       });
       return;
     }
-    const curIdx = segments.indexOf(this.state.appState.thinkingEffort);
+    const curIdx = segments.indexOf(thinkingEffort);
     const next = segments[(curIdx + 1) % segments.length]!;
     await this.applyThinking(next);
-    this.showStatus(`Thinking effort: ${next}`, { transient: true });
+    if (this.focusedAgentId === 'main') this.showStatus(`Thinking effort: ${next}`, { transient: true });
   }
 
   private async handleSettingsCommand(args: string): Promise<void> {
@@ -4968,84 +5014,27 @@ export class DaemonTUI {
 
   private async askBtw(question: string): Promise<void> {
     if (question === '') throw new Error('/btw requires a question.');
+    const parentId = this.focusedAgentId;
     const controller = await this.ensureSession();
+    if (this.stopped || this.controller !== controller) return;
     const title = `btw · ${question}`;
     const note = new TranscriptNoteComponent(`${title}\nAsking a side branch…`);
     this.renderer.addNote(note);
-    const settle = (message: string, answer?: string): void => {
-      note.update(message, answer);
+    const update = (suffix: string, answer?: string): void => {
+      if (this.stopped || this.controller !== controller) return;
+      note.update(title + suffix, answer);
       this.state.ui.requestRender();
     };
     try {
-      await this.runBtw(controller, question, title, settle);
+      const error = await this.sideQuestions.ask(this.client, controller, parentId, question, update);
+      if (error !== undefined && !this.stopped && this.controller === controller) {
+        update(`\n${error}`);
+        this.showStatus(error, 'error');
+      }
     } catch (error) {
-      settle(`${title}\n${formatErrorMessage(error)}`);
+      update(`\n${formatErrorMessage(error)}`);
       throw error;
     }
-  }
-
-  private async runBtw(
-    controller: SessionController,
-    question: string,
-    title: string,
-    settle: (message: string, answer?: string) => void,
-  ): Promise<void> {
-    const branch = await this.client.createBranch(controller.sessionId, {
-      parent_agent_id: this.focusedAgentId,
-      seed: 'verbatim',
-      tools_locked: true,
-      title: `btw · ${question.slice(0, 48)}`,
-    });
-    const branchId = branch.agent_id;
-    let turnId: string | undefined;
-    await new Promise<void>((resolve, reject) => {
-      let unsubscribe: (() => void) | undefined;
-      const cleanup = () => {
-        unsubscribe?.();
-        unsubscribe = undefined;
-      };
-      const finish = () => {
-        const view = controller.getAgentState(branchId);
-        if (turnId === undefined || view.turnTail?.turnId !== turnId) return;
-        const answer = view.blocks.findLast(
-          (block) => block.kind === 'assistant' && block.turnId === turnId && !block.streaming,
-        );
-        const failure = view.blocks.findLast(
-          (block) => block.kind === 'notice' && block.tone === 'danger',
-        );
-        if (answer?.kind === 'assistant') {
-          settle(`${title} (${branchId})`, answer.text);
-        } else {
-          const reason = failure?.kind === 'notice'
-            ? failure.text
-            : `Side branch ${branchId} ended without an answer.`;
-          settle(`${title}\n${reason}`);
-          this.showStatus(reason, 'error');
-        }
-        cleanup();
-        resolve();
-      };
-      unsubscribe = controller.subscribeAgent(branchId, finish);
-      void this.client.klient
-        .session(controller.sessionId)
-        .agent(branchId)
-        .prompt({ input: [{ type: 'text', text: question }] })
-        .then((result) => {
-          if (result === undefined || result === null) {
-            settle(`${title}\nSide branch ${branchId} did not start.`);
-            this.showStatus(`Side branch ${branchId} did not start.`, 'error');
-            cleanup();
-            resolve();
-            return;
-          }
-          turnId = String(result.turn_id);
-          finish();
-        })
-        .catch((error: unknown) => {
-          cleanup();
-          reject(error);
-        });
-    });
   }
 
   private async handleBranchCommand(task: string): Promise<void> {
@@ -5074,43 +5063,29 @@ export class DaemonTUI {
     );
   }
 
-  private async handleMergeCommand(summary: string): Promise<void> {
-    const controller = await this.ensureSession();
-    if (this.controller !== controller) return;
-    let targetBranchId = this.focusedAgentId !== 'main' ? this.focusedAgentId : undefined;
-    if (targetBranchId === undefined) {
-      const roster = await this.client.klient.session(controller.sessionId).agents();
-      if (this.controller !== controller) return;
-      const forest = controller.getForest();
-      const openBranches = new Set<string>();
-      for (const [id, meta] of Object.entries(roster)) {
-        if (meta.labels?.['branch'] === 'true' && meta.labels?.['branchSealed'] !== 'true') openBranches.add(id);
-      }
-      for (const [id, node] of Object.entries(forest?.byId ?? {})) {
-        if (node.isBranch === true && node.branchSealed !== true) openBranches.add(id);
-      }
-      if (openBranches.size === 1) {
-        const [onlyBranch] = openBranches;
-        targetBranchId = onlyBranch;
-      } else if (openBranches.size === 0) {
-        throw new Error('No open branch to merge. Open one with /branch first.');
-      } else {
-        throw new Error('Multiple branches are open. Focus a branch with /agents before running /merge.');
-      }
-    }
-    if (targetBranchId === undefined) {
-      throw new Error('No open branch to merge. Open one with /branch first.');
-    }
-    await this.mergeSpecificBranch(targetBranchId, summary, controller);
-  }
-
   private async mergeSpecificBranch(
-    targetBranchId: string,
+    agentId: string,
     summary: string,
     existingController?: SessionController,
   ): Promise<void> {
     const controller = existingController ?? (await this.ensureSession());
     if (this.controller !== controller) return;
+    const roster = await this.client.klient.session(controller.sessionId).agents();
+    if (this.controller !== controller) return;
+    const nodes = controller.getForest()?.byId ?? {};
+    const flags = (id: string) => branchFlags(nodes[id], roster[id]?.labels);
+    let targetBranchId = agentId;
+    if (agentId === 'main') {
+      const ids = new Set([...Object.keys(roster), ...Object.keys(nodes)]);
+      const open = [...ids].filter((id) => id !== 'main' && isOpenBranch(flags(id)));
+      if (open.length > 1) throw new Error('Multiple branches are open. Focus a branch with /agents before running /merge.');
+      if (open[0] === undefined) throw new Error('No open branch to merge. Open one with /branch first.');
+      targetBranchId = open[0];
+    } else {
+      const branch = flags(agentId);
+      if (!branch.isBranch) throw new Error(`${agentId} is not a branch. Select an open branch with /agents.`);
+      if (branch.branchSealed) throw new Error(`Branch ${agentId} is already sealed. Select an open branch with /agents.`);
+    }
     const folded = await this.client.foldBranch(controller.sessionId, {
       branch_id: targetBranchId,
       summary: summary === '' ? undefined : summary,
@@ -5132,7 +5107,7 @@ export class DaemonTUI {
   }
 
   private async handleCopyCommand(args: string): Promise<void> {
-    const blocks = this.getFocusedBlocks();
+    const blocks = this.focusedView()?.blocks ?? [];
     const { codeBlocks, allTargets } = extractCopyTargets(blocks);
     const trimmed = args.trim();
     if (trimmed !== '') {
@@ -5327,20 +5302,21 @@ export class DaemonTUI {
   }
 
   private async showThinkingPicker(): Promise<void> {
+    const { model: modelId, thinkingEffort } = this.focusedAppState();
     const externalId = this.activeExternalExecutorId();
     if (externalId !== undefined) {
       await this.refreshExternalExecutors(externalId);
       const external = this.currentExternalModels();
-      const externalLevels = external === undefined ? [] : executorThinkingLevelsForModel(external, this.state.appState.model);
+      const externalLevels = external === undefined ? [] : executorThinkingLevelsForModel(external, modelId);
       if (externalLevels.length > 0) {
         const efforts = [...externalLevels];
-        if (this.state.appState.thinkingEffort !== '' && !efforts.includes(this.state.appState.thinkingEffort)) {
-          efforts.push(this.state.appState.thinkingEffort);
+        if (thinkingEffort !== '' && !efforts.includes(thinkingEffort)) {
+          efforts.push(thinkingEffort);
         }
         const picker = new ChoicePickerComponent({
           title: 'Select thinking effort',
           options: efforts.map((effort) => ({ value: effort, label: effort })),
-          currentValue: this.state.appState.thinkingEffort,
+          currentValue: thinkingEffort,
           onSelect: (effort) => {
             this.restoreEditor();
             void this.applyThinking(effort).catch((error: unknown) => {
@@ -5356,7 +5332,7 @@ export class DaemonTUI {
       }
     }
     const models = await this.client.listModels();
-    const model = models.items.find((item) => item.id === this.state.appState.model);
+    const model = models.items.find((item) => item.id === modelId);
     if (model === undefined) throw new Error('Select a model before choosing thinking effort.');
     const supported = model.support_efforts ?? [];
     const efforts = [
@@ -5367,13 +5343,13 @@ export class DaemonTUI {
           ? ['on']
           : []),
     ];
-    if (!efforts.includes(this.state.appState.thinkingEffort)) {
-      efforts.push(this.state.appState.thinkingEffort);
+    if (!efforts.includes(thinkingEffort)) {
+      efforts.push(thinkingEffort);
     }
     const picker = new ChoicePickerComponent({
       title: 'Select thinking effort',
       options: efforts.map((effort) => ({ value: effort, label: effort })),
-      currentValue: this.state.appState.thinkingEffort,
+      currentValue: thinkingEffort,
       onSelect: (effort) => {
         this.restoreEditor();
         void this.applyThinking(effort).catch((error: unknown) => {
@@ -5388,6 +5364,7 @@ export class DaemonTUI {
   }
 
   private async showModelPicker(): Promise<void> {
+    const { model: modelId, thinkingEffort } = this.focusedAppState();
     const externalId = this.activeExternalExecutorId();
     if (externalId !== undefined) {
       await this.refreshExternalExecutors(externalId);
@@ -5403,7 +5380,7 @@ export class DaemonTUI {
               description: levels.length > 0 ? `${external.label} · ${levels.join('/')}` : external.label,
             };
           }),
-          currentValue: this.state.appState.model,
+          currentValue: modelId,
           searchable: true,
           onSelect: (model) => {
             this.restoreEditor();
@@ -5428,8 +5405,9 @@ export class DaemonTUI {
     const modelRecord: Record<string, ModelAlias> = { ...this.state.appState.availableModels };
     const picker = new TabbedModelSelectorComponent({
       models: modelRecord,
-      currentValue: this.state.appState.model,
-      currentThinkingEffort: this.state.appState.thinkingEffort,
+      currentValue: modelId,
+      currentThinkingEffort: thinkingEffort,
+      title: this.focusedAgentId === 'main' ? undefined : ` Select a model for ${this.focusedAgentId}`,
       favorites: this.currentTuiConfig.favoriteModels,
       recent: this.currentTuiConfig.recentModels,
       onToggleFavorite: (alias, favorited) => {
@@ -5441,7 +5419,7 @@ export class DaemonTUI {
           this.showStatus(formatErrorMessage(error), 'error');
         });
       },
-      onSessionOnlySelect: (selection) => {
+      onSessionOnlySelect: this.focusedAgentId !== 'main' ? undefined : (selection) => {
         this.restoreEditor();
         void this.applyModel(selection.alias, selection.thinking, false).catch((error: unknown) => {
           this.showStatus(formatErrorMessage(error), 'error');
@@ -5496,8 +5474,17 @@ export class DaemonTUI {
     this.mountEditorReplacement(picker);
   }
 
-  private async applyPermission(mode: PermissionMode): Promise<void> {
+  private async applyPermission(requested: PermissionMode, toggle = false): Promise<void> {
+    const agentId = this.focusedAgentId;
     const controller = await this.ensureSession();
+    if (agentId !== 'main') {
+      const agent = this.client.klient.session(controller.sessionId).agent(agentId);
+      const mode = toggle && await agent.getPermission() === requested ? 'manual' : requested;
+      await agent.setPermission(mode, { broadcast: false });
+      this.showStatus(`${agentId}: permission ${mode}.`, { transient: true });
+      return;
+    }
+    const mode = toggle && this.state.appState.permissionMode === requested ? 'manual' : requested;
     const session = await this.client.setPermission(controller.sessionId, mode);
     controller.handleSessionRecord(session);
     this.setAppState({ permissionMode: mode });
@@ -5505,7 +5492,7 @@ export class DaemonTUI {
 
   private showPermissionPicker(): void {
     const picker = new PermissionSelectorComponent({
-      currentValue: this.state.appState.permissionMode,
+      currentValue: this.focusedAppState().permissionMode,
       onSelect: (mode) => {
         this.restoreEditor();
         void this.applyPermission(mode).catch((error: unknown) => {
@@ -5540,8 +5527,7 @@ export class DaemonTUI {
       visited.add(agentId);
       const meta = roster[agentId];
       const node = forest?.byId[agentId];
-      const isBranch = node?.isBranch === true || meta?.labels?.['branch'] === 'true';
-      const branchSealed = node?.branchSealed === true || meta?.labels?.['branchSealed'] === 'true';
+      const { isBranch, branchSealed } = branchFlags(node, meta?.labels);
       const toolsLocked = node?.toolsLocked === true || meta?.labels?.['toolsLocked'] === 'true';
       const status = node?.status;
       const isRunning = status === 'running' || node?.busy === true;
@@ -5617,11 +5603,13 @@ export class DaemonTUI {
     controller.setFocusedAgent(agentId);
     this.syncAgentBreadcrumb();
     if (agentId === 'main') {
+      this.state.footer.setState({ ...this.state.appState });
       this.renderTranscript(controller.getState());
       return;
     }
     const render = () => {
       this.syncAgentBreadcrumb();
+      this.state.footer.setState(this.focusedAppState());
       this.renderTranscript(controller.getAgentState(agentId));
     };
     this.focusedControllerDispose = controller.subscribeAgent(agentId, render);
@@ -5629,13 +5617,8 @@ export class DaemonTUI {
   }
 
   private refreshFocusedTranscript(): void {
-    const controller = this.controller;
-    if (controller === undefined) return;
-    const view =
-      this.focusedAgentId === 'main'
-        ? controller.getState()
-        : controller.getAgentState(this.focusedAgentId);
-    this.renderTranscript(view);
+    const view = this.focusedView();
+    if (view !== undefined) this.renderTranscript(view);
   }
 
   private renderTranscript(
@@ -5775,6 +5758,7 @@ export class DaemonTUI {
   }
 
   private async deleteCurrentSessionFromPicker(row: SessionRow): Promise<void> {
+    this.sideQuestions.close('Session closed.');
     this.mainControllerDispose?.();
     this.mainControllerDispose = undefined;
     this.focusedControllerDispose?.();
@@ -6110,9 +6094,22 @@ export class DaemonTUI {
 
   private setAppState(patch: Partial<AppState>): void {
     Object.assign(this.state.appState, patch);
-    this.state.footer.setState({ ...this.state.appState });
+    this.state.footer.setState({ ...this.focusedAppState() });
     this.state.ui.requestRender();
   }
+}
+
+type BranchFlags = { readonly isBranch?: boolean; readonly branchSealed?: boolean };
+
+function branchFlags(node: BranchFlags | undefined, labels?: Readonly<Record<string, string>>) {
+  return {
+    isBranch: node?.isBranch === true || labels?.['branch'] === 'true',
+    branchSealed: node?.branchSealed === true || labels?.['branchSealed'] === 'true',
+  };
+}
+
+function isOpenBranch(node: BranchFlags | undefined): boolean {
+  return node?.isBranch === true && !node.branchSealed;
 }
 
 export function buildLoadedTranscriptMarkdown(input: {

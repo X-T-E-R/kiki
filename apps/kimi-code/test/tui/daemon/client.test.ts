@@ -214,7 +214,7 @@ describe('DaemonClient', () => {
     await client.listAgentProfiles('workspace-a');
     await client.listAgentProfiles('workspace-b');
     await client.listSkills('session-1');
-    await client.activateSkill('session-1', 'review', 'staged changes');
+    await client.activateSkill('session-1', 'review', 'staged changes', undefined, 'branch-2');
     await client.setModel('session-1', 'model-b');
     await client.setPermission('session-1', 'auto');
     await client.setProfile('session-1', 'reviewer');
@@ -233,7 +233,7 @@ describe('DaemonClient', () => {
       'http://127.0.0.1:57580/api/sessions/session-1/profile',
     ]);
     expect(fetch.mock.calls.slice(5).map(([, init]) => jsonRequestBody(init))).toEqual([
-      { args: 'staged changes' },
+      { args: 'staged changes', agent_id: 'branch-2' },
       { agent_config: { model: 'model-b' } },
       { agent_config: { permission_mode: 'auto' } },
       { agent_config: { profile: 'reviewer' } },
