@@ -30,6 +30,7 @@ afterEach(() => {
 function createStubClient(options: {
   readonly getSnapshot: () => Promise<SessionSnapshotResponse>;
   readonly onSubscribe?: (onSignal: (signal: SessionViewSignal) => void) => void;
+  readonly getConfig?: () => Promise<Record<string, unknown>>;
 }): KikiClient {
   const emptyTranscriptPage: Awaited<ReturnType<SessionViewFacade['transcript']['page']>> = {
     session_id: 'session_test',
@@ -84,6 +85,7 @@ function createStubClient(options: {
     baseUrl: 'http://127.0.0.1:0',
     sessions,
     sessionView,
+    ...(options.getConfig !== undefined ? { getConfig: options.getConfig } : {}),
     getModels: () => Promise.resolve({ models: [] }),
     getGitDiff: () => Promise.resolve({ files: [] }),
   } as unknown as KikiClient;
@@ -498,5 +500,53 @@ describe('MobileChatScreen initial load failures', () => {
 
     expect(container.querySelector('[data-composer-working]')).not.toBeNull();
     expect(container.querySelector('[data-mobile-changes-card]')).toBeNull();
+  });
+
+  it('displays server default permission mode on a cold session without sending it back until the user explicitly switches', async () => {
+    const admitted = (text: string, id: string) => ({
+      admission: 'admitted' as const,
+      prompt_id: id,
+      user_message_id: `u-${id}`,
+      status: 'queued' as const,
+      content: [{ type: 'text' as const, text }],
+      created_at: '2026-11-23T00:00:00Z',
+    });
+    const send = vi.spyOn(SessionController.prototype, 'sendPrompt')
+      .mockResolvedValueOnce(admitted('hello cold session', 'p1'))
+      .mockResolvedValueOnce(admitted('explicit switch', 'p2'));
+    try {
+      const container = await mountMobileChat(createStubClient({
+        getSnapshot: async () => idleSnapshot(),
+        getConfig: async () => ({ default_permission_mode: 'yolo' }),
+      }));
+      const trigger = await vi.waitFor(() => {
+        const el = container.querySelector<HTMLButtonElement>('[data-permission-tone="danger"]');
+        expect(el).not.toBeNull();
+        return el!;
+      });
+      await act(async () => { trigger.click(); });
+      expect(document.querySelector('[data-permission-panel] [data-permission-mode="yolo"]')?.getAttribute('aria-selected')).toBe('true');
+      await act(async () => { trigger.click(); });
+
+      await act(async () => { restorePromptToDraft('session_test', [{ type: 'text', text: 'hello cold session' }]); });
+      await act(async () => { container.querySelector<HTMLButtonElement>('[data-send-ready]')!.click(); });
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls[0]?.[0]).not.toHaveProperty('permissionMode');
+
+      await act(async () => { trigger.click(); });
+      const manualOption = document.querySelector<HTMLButtonElement>('[data-permission-panel] [data-permission-mode="manual"]');
+      expect(manualOption).not.toBeNull();
+      await act(async () => { manualOption!.click(); });
+      expect(container.querySelector('[data-permission-tone="plain"]')).not.toBeNull();
+
+      await act(async () => { restorePromptToDraft('session_test', [{ type: 'text', text: 'explicit switch' }]); });
+      await act(async () => { container.querySelector<HTMLButtonElement>('[data-send-ready]')!.click(); });
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls[1]?.[0]).toMatchObject({ permissionMode: 'manual' });
+    } finally {
+      send.mockRestore();
+      writeDraft('session_test', '');
+      clearComposerState('session_test');
+    }
   });
 });
