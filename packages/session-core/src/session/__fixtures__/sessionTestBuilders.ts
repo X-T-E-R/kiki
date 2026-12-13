@@ -239,7 +239,7 @@ export function deliverFrame(controller: SessionController, frame: SessionEventF
   if (frame.session_id !== controller.sessionId) return;
   if (frame.volatile === true) return;
   const cursor = { seq: frame.seq, epoch: frame.epoch };
-  const payload = frame.payload as { type?: unknown; reason?: unknown; target_message_id?: unknown };
+  const payload = frame.payload;
   if (
     payload.type === 'event.session.history_rewritten' &&
     (payload.reason === 'edit_resend' || payload.reason === 'regenerate') &&
@@ -247,6 +247,7 @@ export function deliverFrame(controller: SessionController, frame: SessionEventF
   ) {
     controller.handleSignal({
       type: 'historyRewritten',
+      agentId: payload.agentId ?? 'main',
       cursor,
       generation: 0,
       reason: payload.reason,

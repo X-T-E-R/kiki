@@ -6,8 +6,8 @@ import { ApiError, type SessionTransport } from '../transport';
 
 const actions = [
   { command: 'submit', args: [{ content: [{ type: 'text', text: 'hello' }] }], invoke: (t: SessionTransport) => t.submitPrompt('s1', { content: [{ type: 'text', text: 'hello' }] }) },
-  { command: 'edit', args: ['m1', { content: [{ type: 'text', text: 'edited' }], expected_cursor: { seq: 7, epoch: 'cold:s1' } }], invoke: (t: SessionTransport) => t.editMessage('s1', 'm1', { content: [{ type: 'text', text: 'edited' }], expected_cursor: { seq: 7, epoch: 'cold:s1' } }) },
-  { command: 'regenerate', args: ['m1', { expected_cursor: { seq: 7, epoch: 'cold:s1' } }], invoke: (t: SessionTransport) => t.regenerateMessage('s1', 'm1', { expected_cursor: { seq: 7, epoch: 'cold:s1' } }) },
+  { command: 'edit', args: ['m1', { content: [{ type: 'text', text: 'edited' }], expected_cursor: { seq: 7, epoch: 'cold:s1' } }, 'branch-a'], invoke: (t: SessionTransport) => t.editMessage('s1', 'm1', { content: [{ type: 'text', text: 'edited' }], expected_cursor: { seq: 7, epoch: 'cold:s1' } }, 'branch-a') },
+  { command: 'regenerate', args: ['m1', { expected_cursor: { seq: 7, epoch: 'cold:s1' } }, 'branch-a'], invoke: (t: SessionTransport) => t.regenerateMessage('s1', 'm1', { expected_cursor: { seq: 7, epoch: 'cold:s1' } }, 'branch-a') },
   { command: 'steer', args: ['p1', 'child-1'], invoke: (t: SessionTransport) => t.steerPrompt('s1', 'p1', 'child-1') },
   { command: 'approve', args: ['a1', { decision: 'approved' }], invoke: (t: SessionTransport) => t.resolveApproval('s1', 'a1', { decision: 'approved' }) },
   { command: 'answer', args: ['q1', { answers: { q1: { kind: 'single', option_id: 'yes' } } }], invoke: (t: SessionTransport) => t.resolveQuestion('s1', 'q1', { answers: { q1: { kind: 'single', option_id: 'yes' } } }) },

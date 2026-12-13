@@ -10,6 +10,10 @@ import { join } from 'node:path';
 
 import {
   ConfigTarget,
+  IAgentLLMRequesterService,
+  IAgentLoopService,
+  IModelCatalogMutationService,
+  ISessionActivityView,
   IConfigService,
   ISessionIndex,
   IBotService,
@@ -18,7 +22,8 @@ import {
   IInstantiationService,
   IThreadCommunicationService,
 } from '@kiki/agent-core-v2';
-import { expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { promiseGate, usePromptFixture } from '../../kap-server/test/helpers/promptFixture.js';
 import { getLiveSessionById } from '@kiki/agent-core-v2/app/sessionManager/sessionLookup';
 import { ISessionInteractionService } from '@kiki/agent-core-v2/session/interaction/interaction';
 import { ISessionMetadata } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetadata';
@@ -56,6 +61,57 @@ defineKlientConformance('http', async () => {
       await rm(homeDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     },
   };
+});
+
+describe('branch conversation commands', () => {
+  const fixture = usePromptFixture();
+
+  it('mutates a native branch queue and rewrites only its local message through KAP', async () => {
+    const server = fixture.server!;
+    const klient = createKlient({ endpoint: fixture.base, token: server.localOwnerToken });
+    const gate = promiseGate<void>();
+    try {
+      await server.core.accessor.get(IModelCatalogMutationService).updateModel('stub', { max_context_size: 100000 });
+      const id = await fixture.createSession(fixture.home!);
+      await fixture.createHeldMainAgent(id);
+      const { commands, view } = klient.session(id);
+      const { agent_id: agentId } = await commands.branch({ seed: 'verbatim' });
+      const session = getLiveSessionById(server.core.accessor, id)!;
+      const branch = session.accessor.get(IAgentLifecycleService).get(agentId)!;
+      branch.accessor.get(IAgentLoopService).hooks.onWillBeginStep.register('hold-branch', () => gate.promise);
+      vi.spyOn(branch.accessor.get(IAgentLLMRequesterService), 'start').mockReturnValue({
+        trace: { traceId: 'branch' },
+        result: Promise.resolve({ message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }], toolCalls: [] },
+          usage: { inputOther: 1, output: 1, inputCacheRead: 0, inputCacheCreation: 0 }, providerFinishReason: 'completed' }),
+      });
+      const submit = (prompt_id: string) => commands.submit({
+        agent_id: agentId, prompt_id, delivery_mode: 'queue', content: [{ type: 'text', text: prompt_id }],
+      });
+      const first = await submit('active');
+      expect(await submit('p')).toMatchObject({ agent_id: agentId, status: 'queued' });
+      await submit('q');
+      expect(await commands.hold('p', { held: true }, agentId)).toMatchObject({ held: true });
+      const content = [{ type: 'text' as const, text: 'edited' }];
+      const replaced = await commands.replace('p', { content }, agentId);
+      expect(replaced).toMatchObject({ agent_id: agentId, content });
+      expect(await commands.timing('p', { append_timing: 'tasks_done', expected_revision: replaced.revision }, agentId))
+        .toMatchObject({ agent_id: agentId, append_timing: 'tasks_done' });
+      expect(await commands.move('p', { target_index: 1 }, agentId)).toMatchObject({ queued_prompt_ids: ['q', 'p'] });
+      await commands.hold('p', { held: false }, agentId);
+      for (const p of ['p', 'q']) await commands.abort(p, agentId, true);
+      gate.resolve();
+      await vi.waitFor(() => expect(session.accessor.get(ISessionActivityView).state().busy).toBe(false), { timeout: 5000 });
+      const { as_of_seq: seq, epoch } = await view.snapshot();
+      const input = { content, operation_id: 'scoped-edit', expected_cursor: { seq, epoch } };
+      const edited = await commands.edit(first.user_message_id, input, agentId);
+      expect(edited).toMatchObject({ agent_id: agentId, prompt_id: 'scoped-edit', user_message_id: first.user_message_id, content });
+      expect(await commands.edit(first.user_message_id, input, agentId)).toEqual(edited);
+      expect((await view.transcript.page({ agentId: 'main' })).items).toEqual([]);
+    } finally {
+      gate.resolve();
+      await klient.close();
+    }
+  });
 });
 
 it('reattaches cold archived child event watches after HTTP reconnect without restoring execution', async () => {
@@ -264,11 +320,11 @@ it('persona REST supports action suffixes and character-card import/export', asy
     const botService = server.core.accessor.get(IBotService);
     const personaStore = server.core.accessor.get(IPersonaStore);
     const manager = server.core.accessor.get(ISessionManager);
-    const sessionsBeforeFailure = manager.list().map((entry) => entry.id).sort();
+    const sessionsBeforeFailure = manager.list().map((entry) => entry.id).toSorted();
     const failedSave = vi.spyOn(personaStore, 'claimHomeSession').mockRejectedValueOnce(new Error('state persistence failed'));
     await expect(botService.ensureHomeSession(imported.snapshot.definition.id)).rejects.toThrow('state persistence failed');
     failedSave.mockRestore();
-    expect(manager.list().map((entry) => entry.id).sort()).toEqual(sessionsBeforeFailure);
+    expect(manager.list().map((entry) => entry.id).toSorted()).toEqual(sessionsBeforeFailure);
     expect((await personaStore.getState(imported.snapshot.definition.id)).homeSessionId).toBeUndefined();
     await botService.enable(imported.snapshot.definition.id);
     await expect(botService.resolve('@Example')).rejects.toThrow('ambiguous');

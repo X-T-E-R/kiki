@@ -29,6 +29,7 @@ describe('deliverFrame', () => {
     );
     expect(handleSignal).toHaveBeenLastCalledWith({
       type: 'historyRewritten',
+      agentId: 'main',
       cursor: { seq: 15, epoch: 'epoch-1' },
       generation: 0,
       reason: 'edit_resend',
@@ -41,6 +42,7 @@ describe('deliverFrame', () => {
         {
           type: 'event.session.history_rewritten',
           reason: 'regenerate',
+          agentId: 'branch-a',
           target_message_id: 'msg-99',
         } as SessionEventFrame['payload'],
         { seq: 16 },
@@ -48,6 +50,7 @@ describe('deliverFrame', () => {
     );
     expect(handleSignal).toHaveBeenLastCalledWith({
       type: 'historyRewritten',
+      agentId: 'branch-a',
       cursor: { seq: 16, epoch: 'epoch-1' },
       generation: 0,
       reason: 'regenerate',

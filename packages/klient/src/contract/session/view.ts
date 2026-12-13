@@ -118,6 +118,7 @@ export const sessionViewCursorAdvancedSignalSchema = /* @__PURE__ */ z.object({
 
 export const sessionViewHistoryRewrittenSignalSchema = /* @__PURE__ */ z.object({
   type: z.literal('historyRewritten'),
+  agentId: z.string().min(1).default('main'),
   reason: z.enum(['edit_resend', 'regenerate']),
   targetMessageId: z.string().min(1),
   cursor: sessionCursorSchema,
@@ -199,6 +200,7 @@ export type SessionViewSignal =
     })
   | (SessionViewSignalBase & {
       readonly type: 'historyRewritten';
+      readonly agentId: string;
       readonly reason: 'edit_resend' | 'regenerate';
       readonly targetMessageId: string;
       readonly cursor: SessionCursor;

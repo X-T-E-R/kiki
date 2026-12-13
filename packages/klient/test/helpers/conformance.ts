@@ -115,6 +115,15 @@ export function defineKlientConformance(
       } finally { sub.dispose(); }
     });
 
+    it.runIf(transport === 'memory' || transport === 'ipc')('rejects scoped HTTP commands rather than dispatching worker or main operations', async () => {
+      const { commands, view } = target.klient.session('s1');
+      const expected_cursor = { seq: 1, epoch: 'test' };
+      await expect(commands.edit('m', { expected_cursor, content: [{ type: 'text', text: 'edited' }] }, 'branch')).rejects.toThrow('unavailable');
+      await expect(commands.regenerate('m', { expected_cursor }, 'branch')).rejects.toThrow('unavailable');
+      await expect(commands.move('p', { target_index: 1 }, 'branch')).rejects.toThrow('unavailable');
+      await expect(view.snapshot()).rejects.toThrow('unavailable');
+    });
+
     it.skipIf(transport !== 'memory' && transport !== 'ipc')('explicitly rejects the HTTP-only terminal capability', async () => {
       await expect(target.klient.terminal.listTerminals('s1')).rejects.toThrow('unsupported');
       await expect(target.klient.terminal.createTerminal('s1')).rejects.toThrow('unsupported');

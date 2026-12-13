@@ -269,10 +269,12 @@ export class HttpChannel implements KlientChannel {
       const spec = sessionCommandRoutes[command];
       const value = input as {
         target?: string;
+        agentId?: string;
         body?: unknown;
         query?: { agent_id?: string; queued_only?: 'true' };
       };
-      const suffix = spec.suffix.replace('{target}', encodeURIComponent(value.target ?? ''));
+      const suffix = spec.suffix.replace('{target}', encodeURIComponent(value.target ?? ''))
+        .replace('{agentId}', encodeURIComponent(value.agentId ?? ''));
       const result = await this.viewRequest(
         `/api/sessions/${encodeURIComponent(sessionId)}${suffix}`,
         { ...value.query, agent_id: value.query?.agent_id, receipt: command === 'submit' ? 'true' : undefined },

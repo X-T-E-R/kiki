@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { HTTP_TRANSPORT_TIMEOUT_REASON, HttpChannel, type HttpSocketDiagnostic } from '../src/transports/http/channel.js';
 import { createKlient, createRebindableKlient } from '../src/transports/http/index.js';
 import { KlientValidationError } from '../src/core/validation.js';
+import { createKlient as createLiteKlient } from '../src/transports/http/lite.js';
 
 const tick = (ms = 0): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -832,6 +833,51 @@ describe('http transport', () => {
       code: 40902, requestId: 'r-approval', data: { resolved: false },
     });
     await klient.close();
+  });
+
+  it.each([createKlient, createLiteKlient])('never retries a scoped rewrite against an inherited main message', async (create) => {
+    const fetchMock = vi.fn(async (_url: Parameters<typeof fetch>[0], _options?: RequestInit) =>
+      jsonResponse({ code: 40403, msg: 'unsupported route', data: null, request_id: 'r-missing' }));
+    const klient = create({ endpoint: 'http://example.test', fetch: fetchMock });
+    const commands = klient.session('same').commands;
+    const body = { expected_cursor: { seq: 7, epoch: 'epoch' }, operation_id: 'retry-id' };
+    const edit = { ...body, content: [{ type: 'text' as const, text: 'edited' }] };
+    try {
+      await expect(commands.edit('m/1', edit, 'branch-a')).rejects.toMatchObject({ code: 40403 });
+      await expect(commands.regenerate('m/1', body, 'branch-a')).rejects.toMatchObject({ code: 40403 });
+      expect(fetchMock.mock.calls.map(([url, init]) => [url instanceof URL ? url.href : url, JSON.parse(z.string().parse(init?.body))])).toEqual([
+        ['http://example.test/api/sessions/same/agents/branch-a/messages/m%2F1:edit', edit],
+        ['http://example.test/api/sessions/same/agents/branch-a/messages/m%2F1:regenerate', body],
+      ]);
+      await expect(commands.edit('m', { ...edit, profile: 'other' }, 'branch-a')).rejects.toThrow();
+      await expect(commands.regenerate('m', { ...body, disabled_tools: [] }, 'branch-a')).rejects.toThrow();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await expect(commands.edit('m', edit)).rejects.toMatchObject({ code: 40403 });
+      await expect(commands.regenerate('m', body, 'main')).rejects.toMatchObject({ code: 40403 });
+      expect(fetchMock.mock.calls.slice(2).map(([url]) => url instanceof URL ? url.href : url)).toEqual([
+        'http://example.test/api/sessions/same/messages/m:edit', 'http://example.test/api/sessions/same/messages/m:regenerate',
+      ]);
+    } finally { await klient.close(); }
+  });
+
+  it.each([createKlient, createLiteKlient])('preserves the rewrite target and defaults only legacy omissions to main', async (create) => {
+    const server = new FakeWebSocketServer();
+    const klient = create({ endpoint: 'http://example.test', WebSocket: fakeWebSocket(server) });
+    const agents: string[] = [];
+    const sub = klient.session('s1').view.subscribe({ sessionCursor: { seq: 0 }, transcriptGrades: {} }, signal => {
+      if (signal.type === 'historyRewritten') agents.push(signal.agentId);
+    });
+    try {
+      await tick(10);
+      const attach = server.frames.find(frame => frame['type'] === 'view_attach')!;
+      for (const agentId of ['branch-a', undefined]) {
+        server.push({ type: 'view_signal', id: attach['id'], data: {
+          type: 'historyRewritten', reason: 'regenerate', agentId, targetMessageId: 'm', generation: 1, cursor: { seq: 1 },
+        } });
+      }
+      await tick(10);
+      expect(agents).toEqual(['branch-a', 'main']);
+    } finally { sub.close(); await klient.close(); }
   });
 
   it('scopes prompt steer and abort to a child agent without changing the main route', async () => {
