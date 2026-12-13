@@ -1,7 +1,7 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { gunzipSync } from 'node:zlib';
+import { gunzipSync, gzipSync } from 'node:zlib';
 
 import {
   AGENT_WIRE_RECORD_KEY,
@@ -40,7 +40,7 @@ import { stubLog } from '../../agent-core-v2/test/_base/log/stubs';
 import { stubSessionIndexMirror } from '../../agent-core-v2/test/app/sessionIndex/stubs';
 import { usageImportBundleSchema, type ModelPriceOverride, type UsageImportBundle, type UsageResponse } from '@kiki/protocol';
 import Fastify, { type FastifyInstance } from 'fastify';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { IModelPricingService, type IModelPricingService as Pricing } from '../src/pricing/modelPricingService';
 import { registerV2UsageRoutes, type UsageImportPeerTransferOptions } from '../src/routes/v2/usage';
@@ -138,7 +138,7 @@ async function fixture(
     listRecent: async (query: { before?: string; limit?: number; workspaceIds?: readonly string[] }) => {
       const pool = query.workspaceIds === undefined ? sessions : sessions.filter((session) => query.workspaceIds!.includes(session.workspaceId));
       const start = query.before === undefined ? 0 : pool.findIndex((session) => session.id === query.before) + 1;
-      const items = pool.slice(start, start + (query.limit ?? 100));
+      const items = pool.slice(start, start + (query.limit ?? pool.length));
       return { items, nextCursor: start + items.length < pool.length ? items.at(-1)?.id : undefined };
     },
   };
@@ -153,6 +153,7 @@ async function fixture(
     [ISessionIndexMirror, stubSessionIndexMirror()],
     [IInstantiationService, ix],
     [IFileSystemStorageService, storage],
+    [IAtomicDocumentStore, ix.get(IAtomicDocumentStore)],
     [IRetainedUsageService, retained],
     [ISessionIndex, index],
     [IModelPricingService, pricing],
@@ -196,6 +197,16 @@ async function get<T>(app: FastifyInstance, path: string): Promise<EnvelopeWire<
 
 function ledgerLines(bundle: UsageImportBundle): Record<string, unknown>[] {
   return gunzipSync(Buffer.from(bundle.ledger_gzip_base64, 'base64')).toString('utf8').split('\n').filter((row) => row.length > 0).map((row) => JSON.parse(row) as Record<string, unknown>);
+}
+
+async function readUsage(app: FastifyInstance, query = '?include_archived=true'): Promise<UsageResponse> {
+  for (let attempt = 0; attempt < 30; attempt++) {
+    const response = await get<UsageResponse>(app, `/api/usage${query}`);
+    expect(response.code).toBe(0);
+    if (response.data.reliability.complete) return response.data;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  throw new Error('Usage query did not reach complete coverage');
 }
 
 function usageSummary(response: UsageResponse) {
@@ -289,18 +300,9 @@ describe('usage import end to end', () => {
     expect(targetPricing.stored['kimi-x1']).toEqual({ input_cost_per_token: 1e-6, output_cost_per_token: 2e-6, currency: 'USD' });
     expect(targetPricing.stored['other-model']).toEqual({ input_cost_per_token: 3e-6, output_cost_per_token: 4e-6, currency: 'USD' });
 
-    const readUsage = async (query = ''): Promise<UsageResponse> => {
-      for (let attempt = 0; attempt < 10; attempt++) {
-        const response = await get<UsageResponse>(target.app, `/api/usage${query}`);
-        expect(response.code).toBe(0);
-        if (response.data.reliability.complete) return response.data;
-        await new Promise((resolve) => setTimeout(resolve, 200));
-      }
-      const final = await get<UsageResponse>(target.app, `/api/usage${query}`);
-      return final.data;
-    };
+    const readTarget = (query: string) => readUsage(target.app, query);
 
-    const all = await readUsage('?include_archived=true');
+    const all = await readTarget('?include_archived=true');
     expect(usageSummary(all)).toEqual({
       tokens: { input_other: 1000 + 2000 + 4000 + 800, output: 12, input_cache_read: 16, input_cache_creation: 20 },
       requests: 4,
@@ -318,19 +320,19 @@ describe('usage import end to end', () => {
       return totals;
     };
 
-    const byWorkspace = await readUsage('?dimension=project&include_archived=true');
+    const byWorkspace = await readTarget('?dimension=project&include_archived=true');
     expect([...groupTotals(byWorkspace).entries()].toSorted()).toEqual([['[SrcBox] Alpha Project', 7000], ['[SrcBox] Beta Lab', 800]]);
 
-    const byProvider = await readUsage('?dimension=provider&include_archived=true');
+    const byProvider = await readTarget('?dimension=provider&include_archived=true');
     expect([...groupTotals(byProvider).entries()].toSorted()).toEqual([['provider:"moonshot"', 7000], ['provider:"other-provider"', 800]]);
 
-    const byProfile = await readUsage('?dimension=profile&include_archived=true');
+    const byProfile = await readTarget('?dimension=profile&include_archived=true');
     expect(groupTotals(byProfile).get('profile:"coder"')).toBe(7000);
 
-    const byModel = await readUsage('?dimension=model&include_archived=true');
+    const byModel = await readTarget('?dimension=model&include_archived=true');
     expect(groupTotals(byModel).get('alias-x')).toBe(7000);
 
-    const workspaceFiltered = await readUsage(`?include_archived=true&workspace.id=${encodeURIComponent('[SrcBox] Alpha Project')}`);
+    const workspaceFiltered = await readTarget(`?include_archived=true&workspace.id=${encodeURIComponent('[SrcBox] Alpha Project')}`);
     expect(usageSummary(workspaceFiltered).tokens.input_other).toBe(7000);
 
     const alphaSession = sessionHeaders.find((line) => String(line['workspaceId']) === '[SrcBox] Alpha Project');
@@ -339,7 +341,7 @@ describe('usage import end to end', () => {
 
     const reimport = await target.app.inject({ method: 'PUT', url: '/api/usage/imports/srcbox', payload: bundle });
     expect((JSON.parse(reimport.body) as EnvelopeWire<unknown>).code).toBe(0);
-    const afterReimport = await readUsage('?include_archived=true');
+    const afterReimport = await readTarget('?include_archived=true');
     expect(usageSummary(afterReimport)).toEqual(usageSummary(all));
 
     const listed = await get<{ sources: Record<string, unknown>[] }>(target.app, '/api/usage/imports');
@@ -349,7 +351,7 @@ describe('usage import end to end', () => {
 
     const removed = await target.app.inject({ method: 'DELETE', url: '/api/usage/imports/srcbox' });
     expect((JSON.parse(removed.body) as EnvelopeWire<{ removed: boolean }>).data.removed).toBe(true);
-    const afterRemove = await readUsage('?include_archived=true');
+    const afterRemove = await readTarget('?include_archived=true');
     expect(afterRemove.summary.request_count).toBe(0);
 
     const removedAgain = await target.app.inject({ method: 'DELETE', url: '/api/usage/imports/srcbox' });
@@ -391,7 +393,6 @@ describe('usage import end to end', () => {
 
     const lines = ledgerLines(bundle);
     const truncated = lines.slice(0, -1).map((line) => JSON.stringify(line)).join('\n');
-    const { gzipSync } = await import('node:zlib');
     const tampered = { ...bundle, ledger_gzip_base64: gzipSync(truncated).toString('base64') };
     const tamperedPut = await target.app.inject({ method: 'PUT', url: '/api/usage/imports/srcbox', payload: tampered });
     expect((JSON.parse(tamperedPut.body) as EnvelopeWire<unknown>).code).toBe(40001);
@@ -407,6 +408,137 @@ describe('usage import end to end', () => {
 
     const filtered = await post<UsageImportBundle>(source.app, '/api/usage/imports:export', { source_id: 'srcbox', workspace_ids: ['ws-other'] });
     expect(filtered.code).toBe(40001);
+  });
+
+  it('rejects non-projectable ledgers before replacing any file, totals or prices', async () => {
+    const source = await fixture([{ id: 'a', workspaceId: 'ws', createdAt: T, updatedAt: T, archived: false }], mutablePricing());
+    const pricing = mutablePricing();
+    const target = await fixture([], pricing);
+    await source.write('ws', 'a', 'main', [usageRecord(T, 'model', 100)]);
+    const bundle = (await post<UsageImportBundle>(source.app, '/api/usage/imports:export', { source_id: 'box' })).data;
+    const put = async (payload: UsageImportBundle) => (await target.app.inject({ method: 'PUT', url: '/api/usage/imports/box', payload })).json<EnvelopeWire<unknown>>();
+    expect((await put(bundle)).code).toBe(0);
+    const state = async () => ({
+      ledger: await readFile(join(target.home, 'store/imported-usage/box.jsonl'), 'utf8'),
+      catalog: await readFile(join(target.home, 'store/imported-usage-index.json'), 'utf8'),
+      summary: usageSummary(await readUsage(target.app)),
+    });
+    const before = await state();
+    expect(before.summary.tokens.input_other).toBe(100);
+    const [header, meta, row, commit] = ledgerLines(bundle);
+    const record = row!['record'] as Record<string, unknown>;
+    const usage = record['usage'] as Record<string, number>;
+    const malformed = (...lines: unknown[]) => ({ ledger_gzip_base64: gzipSync(lines.map((line) => JSON.stringify(line)).join('\n')).toString('base64') });
+    const edits: Record<string, Partial<UsageImportBundle>> = {
+      'fractional tokens': malformed(header, meta, { ...row, record: { ...record, usage: { ...usage, inputOther: 0.5, output: 102.5 } } }, commit),
+      'unsafe sum': malformed(header, meta, { ...row, record: { ...record, usage: { ...usage, output: Number.MAX_SAFE_INTEGER } } }, commit),
+      'fractional record time': malformed(header, meta, { ...row, record: { ...record, time: T + 0.5 } }, commit),
+      'unsafe meta time': malformed(header, { ...meta, createdAt: Number.MAX_SAFE_INTEGER + 1 }, row, commit),
+      'wrong source': malformed({ ...header, id: 'imported:foreign:abcdef0123456789' }, meta, row, commit),
+      'bad hash': malformed({ ...header, id: 'imported:box:abcd' }, meta, row, commit),
+      'private meta': malformed(header, { ...meta, cwd: SENTINEL, lastPrompt: SENTINEL, custom: { value: SENTINEL } }, row, commit),
+      'private title': malformed(header, { ...meta, title: SENTINEL }, row, commit),
+      'private record': malformed(header, meta, { ...row, record: { ...record, executorId: SENTINEL } }, commit),
+      'incomplete session': malformed(header, { ...meta, complete: false }, row, commit),
+      'duplicate session': { ...malformed(header, meta, row, commit, header, meta, row, commit), session_count: 2, record_count: 2, total_tokens: 224 },
+      'session count': { session_count: 2 }, 'record count': { record_count: 2 }, 'total tokens': { total_tokens: 113 },
+      'earliest time': { earliest_at: null }, 'latest time': { latest_at: T + 1 },
+    };
+    for (const [reason, edit] of Object.entries(edits)) {
+      const invalid = await put({ ...bundle, ...edit, pricing_overrides: { extra: { input_cost_per_token: 1, output_cost_per_token: 2, currency: 'USD' } } });
+      expect(invalid.code, reason).toBe(40001);
+      expect(await state(), reason).toEqual(before);
+      expect(pricing.stored).toEqual({});
+    }
+  });
+
+  it('exports only the current snapshot of a repeatedly retained session and preserves its peer on a failed pull', async () => {
+    const session = { id: 'a', workspaceId: 'ws', createdAt: T, updatedAt: T, archived: false };
+    const source = await fixture([], mutablePricing());
+    const target = await fixture([], mutablePricing(), {}, async (_id, _operation, body) => ({
+      status: 200, envelope: await post<UsageImportBundle>(source.app, '/api/usage/imports:export', body),
+    }));
+    for (const tokens of [100, 200]) {
+      await source.write('ws', 'a', 'main', [usageRecord(T, 'model', tokens)]);
+      await source.retained.retainDeletedSession(session);
+    }
+    const pull = () => post(target.app, '/api/usage/imports/peers/other/pull', { source_id: 'box' });
+    expect(await pull()).toMatchObject({ code: 0, data: { record_count: 1, total_tokens: 212 } });
+    source.sessions.push({ ...session, id: 'missing' });
+    await source.core.accessor.get(IAtomicDocumentStore).set('sessions/ws/missing', 'state.json', { agents: { main: {} } });
+    expect(await pull()).toMatchObject({ code: 40901, msg: expect.stringMatching(/retry/i) });
+    expect((await readUsage(target.app)).summary.tokens.input_other).toBe(200);
+    await source.core.accessor.get(IAtomicDocumentStore).set('sessions/ws/missing', 'state.json', { agents: {} });
+    expect((await pull()).code).toBe(0);
+  });
+
+  it('keeps both sources when the 101st session becomes most recent during a pull', async () => {
+    const session = { id: 'a', workspaceId: 'ws', createdAt: T, updatedAt: T, archived: false };
+    const gap = Array.from({ length: 99 }, (_, i) => ({ ...session, id: `private-${i}`, private: true }));
+    const source = await fixture([session, ...gap, { ...session, id: 'b' }], mutablePricing());
+    const target = await fixture([], mutablePricing(), {}, async (_id, _operation, body) => ({
+      status: 200, envelope: await post<UsageImportBundle>(source.app, '/api/usage/imports:export', body),
+    }));
+    await source.write('ws', 'a', 'main', [usageRecord(T, 'model', 100)]);
+    await source.write('ws', 'b', 'main', [usageRecord(T, 'model', 200)]);
+    const pull = () => post(target.app, '/api/usage/imports/peers/other/pull', { source_id: 'box' });
+    expect((await pull()).code).toBe(0);
+    expect((await readUsage(target.app)).summary.tokens.input_other).toBe(300);
+    const facts = source.core.accessor.get(IUsageFactStore);
+    const read = facts.read.bind(facts);
+    vi.spyOn(facts, 'read').mockImplementationOnce((...args) => {
+      source.sessions.unshift({ ...source.sessions.pop()!, updatedAt: T + 1 });
+      return read(...args);
+    });
+    expect((await pull()).code).toBe(0);
+    expect(source.sessions[0]?.id).toBe('b');
+    expect((await readUsage(target.app)).summary.tokens.input_other).toBe(300);
+  });
+
+  it.each(['retained tail', 'retained missing header', 'retained unknown header', 'uncovered wire', 'operation tail'])('keeps the previous push intact across an incomplete %s and recovers', async (failure) => {
+    const target = await fixture([], mutablePricing());
+    const sessions = ['a', 'b'].map((id) => ({ id, workspaceId: 'ws', createdAt: T, updatedAt: T, archived: false }));
+    let forwards = 0;
+    const source = await fixture(sessions, mutablePricing(), {}, async (_id, operation, body) => {
+      expect(operation).toBe('usageImportPut');
+      forwards++;
+      const result = await target.app.inject({ method: 'PUT', url: '/api/usage/imports/box', payload: JSON.stringify(body), headers: { 'content-type': 'application/json' } });
+      return { status: result.statusCode, envelope: result.json() };
+    });
+    const push = () => post(source.app, '/api/usage/imports/peers/other/push', { source_id: 'box' });
+    const total = async () => (await readUsage(target.app)).summary.tokens.input_other;
+    await source.write('ws', 'a', 'main', [usageRecord(T, 'model', 100)]);
+    const b = source.sessions.pop()!;
+    const setB = (amount: number) => source.write('ws', 'b', 'main', [usageRecord(T, 'model', amount)]);
+    if (failure === 'operation tail') {
+      await source.retained.recordOperation(b, { time: T, agentId: 'main', model: 'model', usageKnown: true, requestKind: 'output_layer', usage: { inputOther: 200, inputCacheCreation: 0, inputCacheRead: 0, output: 0 } });
+    } else {
+      await setB(200);
+      if (failure.startsWith('retained')) await source.retained.retainDeletedSession(b);
+      else source.sessions.push(b);
+    }
+    expect((await push()).code).toBe(0);
+    expect(await total()).toBe(300);
+    const damagedFile = join(source.home, failure.startsWith('retained') ? 'store/deleted-sessions-v2.jsonl'
+      : failure === 'operation tail' ? 'store/session-operations-v1.jsonl' : `sessions/ws/b/agents/main/${AGENT_WIRE_RECORD_KEY}`);
+    const saved = await readFile(damagedFile, 'utf8');
+    const damaged = failure === 'retained tail' ? saved.slice(0, saved.lastIndexOf('{"kind":"commit"'))
+      : failure === 'retained missing header' ? saved.slice(saved.indexOf('\n') + 1)
+      : failure === 'retained unknown header' ? saved.replace('"kind":"session"', '"kind":"broken"') : '{"type":';
+    await writeFile(damagedFile, damaged);
+    await source.write('ws', 'a', 'main', [usageRecord(T, 'model', 150)]);
+    const failed = await push();
+    expect(failed.code).toBe(40901);
+    expect(failed.msg).toMatch(/retry/i);
+    expect(forwards).toBe(1);
+    expect(await total()).toBe(300);
+    if (failure === 'uncovered wire') {
+      const selected = await post<UsageImportBundle>(source.app, '/api/usage/imports:export', { source_id: 'box', session_ids: ['a'] });
+      expect(selected.data.total_tokens).toBe(162);
+      await setB(200);
+    } else await writeFile(damagedFile, saved);
+    expect((await push()).code).toBe(0);
+    expect(await total()).toBe(350);
   });
 
   it('honors export selection filters through paired peer push and pull', { timeout: 120_000 }, async () => {
@@ -471,16 +603,6 @@ describe('usage import end to end', () => {
     expect((pulledRecords[0]!['record'] as { time: number }).time).toBe(T + 100);
     expect(JSON.stringify(pulledLines)).not.toContain('Peer Beta');
 
-    const readUsage = async (app: typeof local.app, query = ''): Promise<UsageResponse> => {
-      for (let attempt = 0; attempt < 10; attempt++) {
-        const response = await get<UsageResponse>(app, `/api/usage${query}`);
-        expect(response.code).toBe(0);
-        if (response.data.reliability.complete) return response.data;
-        await new Promise((resolve) => setTimeout(resolve, 200));
-      }
-      const final = await get<UsageResponse>(app, `/api/usage${query}`);
-      return final.data;
-    };
     const localAfterPull = await readUsage(local.app, '?include_archived=true');
     expect(usageSummary(localAfterPull).tokens.input_other).toBe(100);
     expect(usageSummary(localAfterPull).sessions).toBe(1);

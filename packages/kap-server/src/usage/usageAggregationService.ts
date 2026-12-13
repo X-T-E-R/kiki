@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
-import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
+import { setImmediate as yieldToEventLoop, setTimeout as delay } from 'node:timers/promises';
 import { gunzipSync, gzipSync } from 'node:zlib';
 
 import {
@@ -17,6 +17,7 @@ import {
   type UsageReadModelAggregate,
   type UsageReadModelQuote,
   IAppendLogStore,
+  IAtomicDocumentStore,
   IBootstrapService,
   IFileSystemStorageService,
   ILogService,
@@ -30,12 +31,15 @@ import {
   IMPORTED_USAGE_SESSION_ID_PREFIX,
   type ImportedUsageSourceSummary,
   type RetainedUsageRecord,
+  type RetainedDeletedSessionUsage,
   type Scope,
   type SessionSummary,
   type TokenUsage,
 } from '@kiki/agent-core-v2';
 import type { UsageAccountingSnapshot, UsageAggregateWire, UsageImportBundle, UsageImportExportQuery, UsageQuery, UsageResponse, UsageRescanStatus } from '@kiki/protocol';
 import { createKimiDeviceId } from '@kiki/oauth';
+import { readSessionMetadataResult } from '@kiki/agent-core-v2/app/sessionIndex/sessionIndexSource';
+import { z } from 'zod';
 
 import { IModelPricingService } from '../pricing/modelPricingService';
 import type { UsageSourceChanges } from './usageSourceTracker';
@@ -45,6 +49,7 @@ import { readUsageWireTail, usageRecoveryPool, type UsageRecoveryPool, type Wire
 import { parseUsageRangeProjection, projectionFileName, type UsageRangeProjection } from './usageRangeProjection';
 
 const SOURCE_RECHECK_MS = 10 * 60_000;
+const agentRegistrySchema = z.record(z.string(), z.unknown());
 
 const DEFAULT_PAGE_SIZE = 50;
 const INDEX_PAGE_SIZE = 100;
@@ -912,52 +917,59 @@ export class UsageAggregationService {
       }
     };
     const acceptRecord = (time: number): boolean => (startAt === undefined || time >= startAt) && (endAt === undefined || time < endAt);
-    const readSessionFacts = async (summary: SessionSummary): Promise<RetainedUsageRecord[] | undefined> => {
+    const incomplete = (reason: string) => new Error2(ErrorCodes.SESSION_BUSY, `Usage export incomplete (${reason}); retry when the source is stable`);
+    const readSessionFacts = async (summary: SessionSummary): Promise<RetainedUsageRecord[]> => {
       const storage = this.core.accessor.get(IFileSystemStorageService);
       const logs = this.core.accessor.get(IAppendLogStore);
       const facts = this.core.accessor.get(IUsageFactStore);
       const scope = sessionScopeOf(workspacePersistenceScope('sessions', summary.workspaceId), summary.id);
+      const metadata = await readSessionMetadataResult(this.core.accessor.get(IAtomicDocumentStore), 'sessions', summary.workspaceId, summary.id);
+      if (metadata.kind === 'error') throw new Error2(ErrorCodes.SESSION_BUSY, 'Usage session metadata unavailable; retry later', { cause: metadata.error });
+      if (metadata.kind === 'found' && metadata.meta['private'] === true) return [];
+      const registry = agentRegistrySchema.safeParse(metadata.kind === 'found' ? metadata.meta['agents'] : undefined);
+      const expected = registry.success ? Object.keys(registry.data) : undefined;
       for (let attempt = 0; attempt < 3; attempt++) {
         work.throwIfAborted();
         const agents = await storage.list(`${scope}/agents`);
         const records: RetainedUsageRecord[] = [];
-        let complete = true;
+        let complete = expected === undefined ? agents.length > 0 : expected.every((id) => agents.includes(id));
         for (const agentId of agents) {
           const source = agentScopeOf(scope, agentId);
           const [generation, size, mtimeMs] = await Promise.all([logs.generation(source, AGENT_WIRE_RECORD_KEY), storage.size(source, AGENT_WIRE_RECORD_KEY), storage.mtime(source, AGENT_WIRE_RECORD_KEY)]);
-          const covered = await this.synchronizeSource({ source, agentId, generation, size: size ?? 0, mtimeMs: mtimeMs ?? 0 }, work, { maxFacts: Infinity, maxRecords: Infinity, deadlineAt: Infinity });
+          if (size === undefined || size === 0 || mtimeMs === undefined || !await this.synchronizeSource({ source, agentId, generation, size, mtimeMs }, work, { maxFacts: Infinity, maxRecords: Infinity, deadlineAt: Infinity })) {
+            complete = false;
+            break;
+          }
           const snapshot = await facts.read(source, undefined, work);
+          const checkpoint = snapshot.checkpoint;
+          if (snapshot.readComplete === false || !checkpoint?.valid || checkpoint.offset !== size || checkpoint.size !== size ||
+            checkpoint.mtimeMs !== mtimeMs || checkpoint.generation !== generation || await logs.generation(source, AGENT_WIRE_RECORD_KEY) !== generation) {
+            complete = false;
+            break;
+          }
           for (const record of snapshot.records) records.push(record);
-          complete &&= covered && snapshot.readComplete !== false && snapshot.checkpoint?.offset === (size ?? 0) && snapshot.checkpoint?.generation === generation && await logs.generation(source, AGENT_WIRE_RECORD_KEY) === generation;
           await yieldToEventLoop(undefined, { signal: work });
         }
         if (complete) return records;
-        if (attempt < 2) await new Promise<void>((resolve) => setTimeout(resolve, 250));
+        if (attempt < 2) await delay(250, undefined, { signal: work });
       }
-      return undefined;
+      throw incomplete('session coverage');
     };
-    const index = this.core.accessor.get(ISessionIndex);
-    let before: string | undefined;
-    for (;;) {
+    const inventory = await this.core.accessor.get(ISessionIndex).listRecent({ includeArchived: true, signal: work });
+    if (inventory.nextCursor !== undefined) throw incomplete('session inventory');
+    const active = new Set<string>();
+    for (const summary of inventory.items) {
       work.throwIfAborted();
-      const page = await index.listRecent({ includeArchived: true, limit: INDEX_PAGE_SIZE, before });
-      for (const summary of page.items) {
-        work.throwIfAborted();
-        if (summary.private === true) continue;
-        if (workspaceFilter !== undefined && !workspaceFilter.has(summary.workspaceId)) continue;
-        if (sessionFilter !== undefined && !sessionFilter.has(summary.id)) continue;
-        const facts = await readSessionFacts(summary);
-        if (facts === undefined) {
-          this.core.accessor.get(ILogService).warn('skipping incomplete session in imported usage export', { sessionId: summary.id });
-          continue;
-        }
-        const records = facts.filter((record) => acceptRecord(record.time)).map((record) => sanitizeRecord(summary.id, record));
-        if (records.length === 0) continue;
-        emitSession(summary.workspaceId, summary.id, await displayWorkspaceId(summary.workspaceId), `#${createHash('sha256').update(`${summary.workspaceId}\0${summary.id}`).digest('hex').slice(0, 8)}`, { createdAt: summary.createdAt, updatedAt: summary.updatedAt, archived: summary.archived, ...(summary.archivedAt !== undefined ? { archivedAt: summary.archivedAt } : {}) }, records);
-        await yieldToEventLoop(undefined, { signal: work });
-      }
-      if (page.nextCursor === undefined) break;
-      before = page.nextCursor;
+      const key = sessionKey(summary);
+      active.add(key);
+      if (summary.private === true) continue;
+      if (workspaceFilter !== undefined && !workspaceFilter.has(summary.workspaceId)) continue;
+      if (sessionFilter !== undefined && !sessionFilter.has(summary.id)) continue;
+      const facts = await readSessionFacts(summary);
+      const records = facts.filter((record) => acceptRecord(record.time)).map((record) => sanitizeRecord(summary.id, record));
+      if (records.length === 0) continue;
+      emitSession(summary.workspaceId, summary.id, await displayWorkspaceId(summary.workspaceId), `#${createHash('sha256').update(key).digest('hex').slice(0, 8)}`, summary, records);
+      await yieldToEventLoop(undefined, { signal: work });
     }
     const retained = this.core.accessor.get(IRetainedUsageService);
     const synthetic = new Map<string, { records: RetainedUsageRecord[]; earliest: number; latest: number }>();
@@ -971,36 +983,45 @@ export class UsageAggregationService {
       bucket.latest = Math.max(bucket.latest, record.time);
       synthetic.set(rawWorkspaceId, bucket);
     };
-    if (retained.readExportUsage !== undefined) {
-      const iterator = retained.readExportUsage(true, work);
-      try {
-        for (;;) {
-          work.throwIfAborted();
-          const event = await iterator.next();
-          if (event.done) break;
-          if (event.value.kind === 'session') {
-            const snapshot = event.value.snapshot;
-            if (!snapshot.complete || snapshot.private === true) continue;
-            if (snapshot.id.startsWith(`${IMPORTED_USAGE_SESSION_ID_PREFIX}:`)) continue;
-            if (workspaceFilter !== undefined && !workspaceFilter.has(snapshot.workspaceId)) continue;
-            if (sessionFilter !== undefined && !sessionFilter.has(snapshot.id)) continue;
-            const records = snapshot.records.filter((record) => acceptRecord(record.time)).map((record) => sanitizeRecord(snapshot.id, record));
-            if (records.length === 0) continue;
-            emitSession(snapshot.workspaceId, snapshot.id, await displayWorkspaceId(snapshot.workspaceId), `#${createHash('sha256').update(`${snapshot.workspaceId}\0${snapshot.id}`).digest('hex').slice(0, 8)}`, { createdAt: snapshot.createdAt, updatedAt: snapshot.updatedAt, archived: snapshot.archived, ...(snapshot.archivedAt !== undefined ? { archivedAt: snapshot.archivedAt } : {}) }, records);
-          } else if (event.value.kind === 'ephemeral') {
-            if (workspaceFilter !== undefined && !workspaceFilter.has(event.value.record.workspaceId)) continue;
-            if (sessionFilter !== undefined) continue;
-            retainSynthetic(event.value.record.workspaceId, 'ephemeral-operations', event.value.record);
-          } else if (event.value.kind === 'operation') {
-            const owning = event.value.session;
-            if (workspaceFilter !== undefined && !workspaceFilter.has(owning.workspaceId)) continue;
-            if (sessionFilter !== undefined && !sessionFilter.has(owning.id)) continue;
-            retainSynthetic(owning.workspaceId, 'ephemeral-operations', event.value.record);
-          }
+    if (retained.readExportUsage === undefined) throw incomplete('retained usage unavailable');
+    const deleted = new Map<string, RetainedDeletedSessionUsage>();
+    const iterator = retained.readExportUsage(sessionFilter === undefined, work);
+    try {
+      for (;;) {
+        work.throwIfAborted();
+        const event = await iterator.next();
+        if (event.done) {
+          if (event.value?.operationsComplete === false) throw incomplete('operations');
+          break;
         }
-      } finally {
-        await iterator.return(undefined);
+        if (event.value.kind === 'incomplete') throw incomplete('retained usage');
+        if (event.value.kind === 'session') {
+          const snapshot = event.value.snapshot;
+          if (snapshot.private === true || snapshot.id.startsWith(`${IMPORTED_USAGE_SESSION_ID_PREFIX}:`)) continue;
+          if (workspaceFilter !== undefined && !workspaceFilter.has(snapshot.workspaceId)) continue;
+          if (sessionFilter !== undefined && !sessionFilter.has(snapshot.id)) continue;
+          const key = sessionKey(snapshot);
+          if (!active.has(key)) deleted.set(key, snapshot);
+        } else if (event.value.kind === 'ephemeral') {
+          if (workspaceFilter !== undefined && !workspaceFilter.has(event.value.record.workspaceId)) continue;
+          if (sessionFilter !== undefined) continue;
+          retainSynthetic(event.value.record.workspaceId, 'ephemeral-operations', event.value.record);
+        } else if (event.value.kind === 'operation') {
+          const owning = event.value.session;
+          if (workspaceFilter !== undefined && !workspaceFilter.has(owning.workspaceId)) continue;
+          if (sessionFilter !== undefined && !sessionFilter.has(owning.id)) continue;
+          retainSynthetic(owning.workspaceId, 'ephemeral-operations', event.value.record);
+        }
       }
+    } finally {
+      await iterator.return(undefined);
+    }
+    for (const [key, snapshot] of deleted) {
+      work.throwIfAborted();
+      if (!snapshot.complete) throw incomplete('retained session');
+      const records = snapshot.records.filter((record) => acceptRecord(record.time)).map((record) => sanitizeRecord(snapshot.id, record));
+      if (records.length === 0) continue;
+      emitSession(snapshot.workspaceId, snapshot.id, await displayWorkspaceId(snapshot.workspaceId), `#${createHash('sha256').update(key).digest('hex').slice(0, 8)}`, snapshot, records);
     }
     for (const [rawWorkspaceId, bucket] of [...synthetic.entries()].toSorted(([left], [right]) => left.localeCompare(right))) {
       bucket.records.sort((left, right) => left.time - right.time);
@@ -1031,7 +1052,7 @@ export class UsageAggregationService {
     signal?.throwIfAborted();
     let inflated: string;
     try {
-      inflated = gunzipSync(Buffer.from(bundle.ledger_gzip_base64, 'base64'), { maxOutputLength: 256 * 1024 * 1024 }).toString('utf8');
+      inflated = new TextDecoder('utf-8', { fatal: true }).decode(gunzipSync(Buffer.from(bundle.ledger_gzip_base64, 'base64'), { maxOutputLength: 256 * 1024 * 1024 }));
     } catch (error) {
       throw new Error2(ErrorCodes.REQUEST_INVALID, 'Invalid imported usage ledger payload', { cause: error });
     }
@@ -1052,6 +1073,11 @@ export class UsageAggregationService {
       label: bundle.label,
       hostId: bundle.host_id,
       exportedAt: bundle.exported_at,
+      sessionCount: bundle.session_count,
+      recordCount: bundle.record_count,
+      totalTokens: bundle.total_tokens,
+      earliestAt: bundle.earliest_at,
+      latestAt: bundle.latest_at,
       lines,
     }, signal);
     const pricing = this.core.accessor.get(IModelPricingService);

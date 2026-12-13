@@ -1055,7 +1055,7 @@ describe('RetainedUsageService', () => {
         { kind: 'session', version: RETAINED_USAGE_VERSION, id: sessionId, workspaceId, recordCount: records.length },
         {
           kind: 'meta',
-          title: `[remote] ${workspaceId} · #hash`,
+          title: `${workspaceId} · #${sessionId.slice(-16, -8)}`,
           createdAt: Math.min(...records.map((record) => record.time)),
           updatedAt: Math.max(...records.map((record) => record.time)),
           archived: false,
@@ -1079,12 +1079,19 @@ describe('RetainedUsageService', () => {
     }
 
     function ledgerWrite(lines: readonly unknown[], overrides: Partial<ImportedUsageLedgerWrite> = {}): ImportedUsageLedgerWrite {
-      return { sourceId: 'remote-box', label: 'Remote Box', hostId: 'host-1', exportedAt: 400, lines, ...overrides };
+      const rows = lines as { kind: string; record?: { time: number } }[];
+      const times = rows.flatMap(({ record }) => record === undefined ? [] : [record.time]);
+      return {
+        sourceId: 'remote-box', label: 'Remote Box', hostId: 'host-1', exportedAt: 400, lines,
+        sessionCount: rows.filter(({ kind }) => kind === 'session').length, recordCount: times.length, totalTokens: times.length * 26,
+        earliestAt: times.length > 0 ? Math.min(...times) : null, latestAt: times.length > 0 ? Math.max(...times) : null,
+        ...overrides,
+      };
     }
 
     it('rejects unclosed, orphaned, count-mismatched or malformed ledgers without writing state', async () => {
       const { service, storage, documents } = build();
-      const valid = importedTransaction('imported:remote-box:abcd', 'ws-remote', [{ time: 150 }]);
+      const valid = importedTransaction('imported:remote-box:abcd0123456789ab', 'ws-remote', [{ time: 150 }]);
       for (const lines of [
         [],
         [{ kind: 'commit' }],
@@ -1108,9 +1115,69 @@ describe('RetainedUsageService', () => {
       }
     });
 
+    it.each([
+      { scenario: 'PUT A + PUT B', expected: [['a', 1], ['b', 2]] },
+      { scenario: 'DELETE A + PUT B', expected: [['b', 2]] },
+      { scenario: 'PUT A + DELETE A + PUT A', expected: [['a', 3]] },
+    ] as const)('keeps receipts, catalog and SQLite aligned after $scenario and restart', async ({ scenario, expected }) => {
+      const first = build();
+      const { service } = first;
+      const put = (sourceId: string, count: number) => service.putImportedUsageLedger(ledgerWrite(
+        importedTransaction(`imported:${sourceId}:0123456789abcdef`, 'ws', Array.from({ length: count }, (_, i) => ({ time: 150 + i }))),
+        { sourceId },
+      ));
+      const remove = () => service.removeImportedUsageLedger('a');
+      const run = async () => {
+        if (scenario === 'PUT A + PUT B') return Promise.all([put('a', 1), put('b', 2)]);
+        if (scenario === 'DELETE A + PUT B') {
+          await put('a', 1);
+          expect((await service.prepareReadModel!(listQuery())).complete).toBe(true);
+          const [removed, b] = await Promise.all([remove(), put('b', 2)]);
+          expect(removed).toBe(true);
+          return [b];
+        }
+        const [original, removed, replacement] = await Promise.all([put('a', 1), remove(), put('a', 3)]);
+        expect(original.recordCount).toBe(1);
+        expect(removed).toBe(true);
+        return [replacement];
+      };
+      const remaining = await run();
+      expect(remaining).toMatchObject(expected.map(([sourceId, count]) => ({ sourceId, recordCount: count, totalTokens: 26 * count })));
+      const check = async ({ service, model }: ReturnType<typeof build>) => {
+        expect(await service.listImportedUsageSources()).toEqual(remaining);
+        expect((await service.prepareReadModel!(listQuery())).complete).toBe(true);
+        const rows = (await model.retained()).toSorted((a, b) => a.source.localeCompare(b.source));
+        expect(rows).toHaveLength(expected.length);
+        for (const [index, row] of rows.entries()) {
+          const [sourceId, count] = expected[index]!;
+          expect(row.session.id).toBe(`imported:${sourceId}:0123456789abcdef`);
+          const { totals } = await model.summary(row.source);
+          expect(totals).toMatchObject({ records: count, usage: { inputOther: 11 * count, output: 7 * count, inputCacheRead: 5 * count, inputCacheCreation: 3 * count } });
+        }
+      };
+      await check(first);
+      await first.model.close();
+      await stores.at(-1)!.dispose();
+      await check(build());
+    });
+
+    it('refuses to replace a ledger or drop neighboring sources when the catalog is corrupt', async () => {
+      const { service, documents, storage } = build();
+      const write = (time: number) => service.putImportedUsageLedger(ledgerWrite(importedTransaction('imported:remote-box:0123456789abcdef', 'ws', [{ time }])));
+      const entry = await write(150);
+      const broken = { version: 1, sources: { 'remote-box': entry, other: { ...entry, sourceId: 'other', totalTokens: 0.5 } } };
+      await documents.set('store', IMPORTED_USAGE_INDEX_KEY, broken);
+      const ledger = () => storage.read('store', `${IMPORTED_USAGE_DIR}/remote-box.jsonl`);
+      const prior = await ledger();
+      await expect(write(160)).rejects.toMatchObject({ code: 'storage.corrupted' });
+      await expect(service.removeImportedUsageLedger('remote-box')).rejects.toMatchObject({ code: 'storage.corrupted' });
+      expect(await documents.get('store', IMPORTED_USAGE_INDEX_KEY)).toEqual(broken);
+      expect(await ledger()).toEqual(prior);
+    });
+
     it('imports, lists and re-imports a ledger idempotently while excluding it from deleted exports', async () => {
       const { service, model } = build();
-      const lines = importedTransaction('imported:remote-box:abcd', 'ws-remote', [
+      const lines = importedTransaction('imported:remote-box:abcd0123456789ab', 'ws-remote', [
         { time: 150, provider: 'gateway-x', modelAlias: 'gateway-x/step-5', agentId: 'main' },
         { time: 160, provider: 'gateway-x', modelAlias: 'gateway-x/step-5', agentId: 'sub_0123456789' },
       ]);
@@ -1123,7 +1190,7 @@ describe('RetainedUsageService', () => {
       await expect(service.listImportedUsageSources!()).resolves.toHaveLength(1);
 
       expect((await service.prepareReadModel!(listQuery())).complete).toBe(true);
-      const source = 'retained:imported:remote-box:ws-remote\0imported:remote-box:abcd';
+      const source = 'retained:imported:remote-box:ws-remote\0imported:remote-box:abcd0123456789ab';
       const rows = (await model.retained()).filter((row) => row.source === source);
       expect(rows).toHaveLength(1);
       expect((await model.read(source)).records).toMatchObject([
@@ -1149,10 +1216,10 @@ describe('RetainedUsageService', () => {
 
     it('retires imported rows on remove so deletion leaves no usage residue', async () => {
       const { service, model, storage, documents } = build();
-      const lines = importedTransaction('imported:remote-box:abcd', 'ws-remote', [{ time: 150 }]);
+      const lines = importedTransaction('imported:remote-box:abcd0123456789ab', 'ws-remote', [{ time: 150 }]);
       await service.putImportedUsageLedger!(ledgerWrite(lines));
       expect((await service.prepareReadModel!(listQuery())).complete).toBe(true);
-      const source = 'retained:imported:remote-box:ws-remote\0imported:remote-box:abcd';
+      const source = 'retained:imported:remote-box:ws-remote\0imported:remote-box:abcd0123456789ab';
       expect((await model.retained()).some((row) => row.source === source)).toBe(true);
 
       const fired: number[] = [];
@@ -1172,10 +1239,10 @@ describe('RetainedUsageService', () => {
 
     it('self-heals a manually deleted ledger file on the next preparation', async () => {
       const { service, model, storage } = build();
-      const lines = importedTransaction('imported:remote-box:abcd', 'ws-remote', [{ time: 150 }]);
+      const lines = importedTransaction('imported:remote-box:abcd0123456789ab', 'ws-remote', [{ time: 150 }]);
       await service.putImportedUsageLedger!(ledgerWrite(lines));
       expect((await service.prepareReadModel!(listQuery())).complete).toBe(true);
-      const source = 'retained:imported:remote-box:ws-remote\0imported:remote-box:abcd';
+      const source = 'retained:imported:remote-box:ws-remote\0imported:remote-box:abcd0123456789ab';
       expect((await model.retained()).some((row) => row.source === source)).toBe(true);
 
       await storage.delete('store', `${IMPORTED_USAGE_DIR}/remote-box.jsonl`);
@@ -1187,16 +1254,15 @@ describe('RetainedUsageService', () => {
     it('re-imports a rewritten ledger and expires rows of sessions dropped upstream', async () => {
       const { service, model } = build();
       const firstLines = [
-        ...importedTransaction('imported:remote-box:aaaa', 'ws-remote', [{ time: 150 }]),
-        ...importedTransaction('imported:remote-box:bbbb', 'ws-remote', [{ time: 160 }]),
+        ...importedTransaction('imported:remote-box:aaaaaaaaaaaaaaaa', 'ws-remote', [{ time: 150 }]),
+        ...importedTransaction('imported:remote-box:bbbbbbbbbbbbbbbb', 'ws-remote', [{ time: 160 }]),
       ];
       await service.putImportedUsageLedger!(ledgerWrite(firstLines));
       expect((await service.prepareReadModel!(listQuery())).complete).toBe(true);
-      const first = 'retained:imported:remote-box:ws-remote\0imported:remote-box:aaaa';
-      const second = 'retained:imported:remote-box:ws-remote\0imported:remote-box:bbbb';
+      const second = 'retained:imported:remote-box:ws-remote\0imported:remote-box:bbbbbbbbbbbbbbbb';
       expect((await model.retained()).filter((row) => row.source.startsWith('retained:imported:'))).toHaveLength(2);
 
-      const secondLines = importedTransaction('imported:remote-box:bbbb', 'ws-remote', [{ time: 160 }, { time: 170 }]);
+      const secondLines = importedTransaction('imported:remote-box:bbbbbbbbbbbbbbbb', 'ws-remote', [{ time: 160 }, { time: 170 }]);
       await service.putImportedUsageLedger!(ledgerWrite(secondLines));
       expect((await service.prepareReadModel!(listQuery())).complete).toBe(true);
       const rows = (await model.retained()).filter((row) => row.source.startsWith('retained:imported:'));

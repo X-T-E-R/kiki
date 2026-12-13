@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   ensureMainAgent,
@@ -13,6 +14,7 @@ import {
   IConfigService,
   IMemoryScopes,
   IMemoryStore,
+  IRetainedUsageService,
   ISessionApprovalService,
   ISessionInteractionService,
   ISessionManager,
@@ -23,6 +25,7 @@ import {
 import { createKlient } from '@kiki/klient/http';
 
 import { startServer, type RunningServer } from '../src/start';
+import { usageRuntime } from '../src/usage/usageRuntime';
 import { authedFetch } from './helpers/auth';
 import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
 
@@ -107,6 +110,51 @@ afterEach(async () => {
 });
 
 describe('kap-server mesh, sync, and two-server integration', () => {
+  it('only lets the local owner orchestrate usage push and pull to a file_sync peer', async () => {
+    const boot = async () => {
+      const home = makeTempDir('kiki-usage-peer-');
+      writeServerConfig(home);
+      const server = await bootServer(home);
+      const endpoint = `http://127.0.0.1:${server.port}`;
+      const retained = server.core.accessor.get(IRetainedUsageService);
+      await retained.recordOperation({ id: 'session', workspaceId: 'ws', createdAt: 10, updatedAt: 20, archived: false }, {
+        time: 12, model: 'stub', agentId: 'main', requestKind: 'output_layer', usageKnown: true,
+        usage: { inputOther: 13, output: 3, inputCacheRead: 0, inputCacheCreation: 0 },
+      });
+      return { server, endpoint, retained };
+    };
+    const local = await boot();
+    const target = await boot();
+    const { code } = await target.server.admission.createPairCode({ allowBridge: false, meshCapabilities: ['read', 'file_sync'] });
+    const client = createKlient({ endpoint: local.endpoint, token: local.server.localOwnerToken });
+    const peer = await client.rest!.connections.pair({ endpoint: target.endpoint, code, label: 'Usage target', backgroundSummary: false, requestBridge: false });
+    const transfer = (direction: 'push' | 'pull', token: string) => fetch(`${local.endpoint}/api/usage/imports/peers/${peer.id}/${direction}`, {
+      method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ source_id: direction }),
+    });
+    const service = usageRuntime(local.server.core).service;
+    const exporting = vi.spyOn(service, 'exportImportedUsage');
+    const importing = vi.spyOn(local.retained, 'putImportedUsageLedger');
+    const forwarding = vi.spyOn(local.server.remoteConnections, 'forward');
+    for (const capabilities of [['read'], ['read', 'file_sync']] as const) {
+      const grant = await local.server.admission.approvePeer({ homeId: randomUUID(), hostId: randomUUID(), protocol: 1 }, 'Inbound', false, undefined, 'restricted_peer', capabilities);
+      for (const direction of ['push', 'pull'] as const) {
+        const denied = await transfer(direction, grant.peerToken);
+        expect(denied.status).toBe(403);
+        expect(await denied.json()).toMatchObject({ msg: 'local_owner_required' });
+      }
+    }
+    expect(exporting).not.toHaveBeenCalled();
+    expect(importing).not.toHaveBeenCalled();
+    expect(forwarding).not.toHaveBeenCalled();
+    for (const direction of ['push', 'pull'] as const) {
+      const response = await transfer(direction, local.server.localOwnerToken);
+      expect(await response.json()).toMatchObject({ code: 0, data: { source_id: direction, total_tokens: 16 } });
+    }
+    expect(await target.retained.listImportedUsageSources()).toMatchObject([{ sourceId: 'push', totalTokens: 16 }]);
+    expect(await local.retained.listImportedUsageSources()).toMatchObject([{ sourceId: 'pull', totalTokens: 16 }]);
+  });
+
   it('enforces restricted_peer default, two-server remote execution, stale epoch 409, SSRF-safe tunneling, and full X25519 sync push without leaking secrets', async () => {
     const sandbox = makeTempDir('kiki-mesh-two-srv-');
     const homeA = join(sandbox, 'home-a');
@@ -1001,6 +1049,8 @@ describe('kap-server mesh, sync, and two-server integration', () => {
       expect(unauthSync.status).toBe(401);
       const unauthMesh = await fetch(`${noAuthBase}/api/mesh/tunnels`);
       expect(unauthMesh.status).toBe(401);
+      const unauthUsage = await fetch(`${noAuthBase}/api/usage/imports/peers/target/push`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+      expect(unauthUsage.status).toBe(401);
 
       const compatCode = await server.admission.createPairCode({ allowBridge: false });
       const legacyClaimRes = await fetch(`${base}/api/remote-connections/pair/claim`, {
