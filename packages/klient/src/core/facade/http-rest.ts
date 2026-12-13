@@ -479,11 +479,11 @@ export interface HttpRestFacade {
     creationStatus(creationId: string, options?: HttpRestRequestOptions): Promise<import('@kiki/protocol').SessionCreationStatus>;
     saveEphemeral(sessionId: string): Promise<Session>;
     endEphemeral(sessionId: string, body?: { readonly worktree?: 'keep' | 'remove' }): Promise<import('@kiki/protocol').EndEphemeralSessionResponse>;
-    compact(sessionId: string, body?: { readonly instruction?: string }): Promise<import('@kiki/protocol').CompactSessionResponse>;
+    compact(sessionId: string, body?: import('@kiki/protocol').CompactSessionRequest): Promise<import('@kiki/protocol').CompactSessionResponse>;
     getAutoCompact(sessionId: string, agentId: string): Promise<import('@kiki/protocol').AutoCompactStatus>;
     setAutoCompact(sessionId: string, agentId: string, input: import('@kiki/protocol').AutoCompactWrite): Promise<import('@kiki/protocol').AutoCompactWriteResult>;
     inspectHooks(sessionId: string, agentId: string): Promise<import('@kiki/protocol').AgentHooksInspect>;
-    undo(sessionId: string, body?: { readonly count?: number; readonly page_size?: number }): Promise<import('@kiki/protocol').UndoSessionResponse>;
+    undo(sessionId: string, body?: Partial<import('@kiki/protocol').UndoSessionRequest>): Promise<import('@kiki/protocol').UndoSessionResponse>;
     updateProfile(sessionId: string, body: UpdateSessionProfileRequest): Promise<Session>;
     getPersonaSettings(sessionId: string): Promise<import('@kiki/protocol').SessionPersonaSettings>;
     applyPersonaSettings(sessionId: string, input?: import('@kiki/protocol').ApplyPersonaSettingsRequest): Promise<import('@kiki/protocol').SessionPersonaSettings>;

@@ -30,7 +30,7 @@ export const BranchInputSchema = z.object({
   seed: SessionSeedModeSchema.optional().describe('Context seed mode: fresh (default — carried recent user turns + live relay without raw wire copy), compact (model summary + recent turns), or verbatim (full settled prefix).'),
   carry: SessionSeedCarrySchema.optional().describe('Optional recent-turn carry window when seed is fresh or compact.'),
   title: z.string().trim().min(1).max(120).optional().describe('Short label shown in the session branch switcher.'),
-  name: z.string().regex(/^[a-z0-9_]+$/u).refine((value) => value !== 'root').optional().describe('Optional stable snake_case alias for addressing the branch with AgentSend or HistoryList/HistoryRead.'),
+  name: z.string().regex(/^[a-z0-9_]+$/u).refine((value) => value !== 'root' && value !== MAIN_AGENT_ID).optional().describe('Optional stable snake_case alias for addressing the branch with AgentSend or HistoryList/HistoryRead.'),
   model: z.string().trim().min(1).optional().describe('Optional model alias override for the branch.'),
   thinking: z.string().trim().min(1).nullable().optional().describe('Optional thinking effort override for the branch.'),
   executor: z.string().trim().min(1).optional().describe('Optional executor ID override for the branch.'),

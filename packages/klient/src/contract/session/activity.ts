@@ -8,6 +8,8 @@ export const sessionActivityStateSchema = /* @__PURE__ */ z.object({
   executing: z.boolean().optional(),
   cleanupPending: z.boolean().optional(),
   mainTurnActive: z.boolean(),
+  userBranchTurnActive: z.boolean().optional(),
+  lastUserBranchTurnReason: z.enum(['completed', 'cancelled', 'failed']).optional(),
   pendingInteraction: z.enum(['none', 'approval', 'question']),
   lastTurnReason: z.enum(['completed', 'cancelled', 'failed']).optional(),
 });

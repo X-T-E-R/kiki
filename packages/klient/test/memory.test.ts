@@ -25,6 +25,7 @@ import { IAtomicDocumentStore } from '@kiki/agent-core-v2/persistence/interface/
 import { IEventBus } from '@kiki/agent-core-v2/app/event/eventBus';
 import { IThreadMailboxStore } from '@kiki/agent-core-v2/app/threadCommunication/threadMailboxStore';
 import { Service } from '@kiki/agent-core-v2/_base/di/service';
+import { IAgentContextMemoryService } from '@kiki/agent-core-v2/agent/contextMemory/contextMemory';
 import { IAgentPermissionModeService } from '@kiki/agent-core-v2/agent/permissionMode/permissionMode';
 import { IEventDispatcher } from '@kiki/agent-core-v2/state/eventDispatcher';
 
@@ -355,7 +356,7 @@ describe('memory dispatcher specifics', () => {
       await rm(homeDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
     }
   });
-  it('restores cold saved child and branch agents for permission and plan actions', async () => {
+  it('restores cold saved agents for permission, plan, undo and compact actions', async () => {
     const { homeDir, app } = await makeEngine();
     const klient = createKlient({ scope: app });
     const model = '__klient_restore_permission_plan__';
@@ -387,6 +388,19 @@ describe('memory dispatcher specifics', () => {
 
       const branch = await lifecycle.create({ agentId: 'restore-branch', binding, labels: { branch: 'true' } });
       const branchAgent = session.agent(branch.id);
+      branch.accessor.get(IAgentContextMemoryService).append({ role: 'user', content: [{ type: 'text', text: 'Undo this branch input' }], toolCalls: [] });
+      await lifecycle.remove(branch.id);
+      await expect(branchAgent.undo(1)).resolves.toBe(1);
+      const context = lifecycle.get(branch.id)!.accessor.get(IAgentContextMemoryService);
+      expect(context.get()).toEqual([]);
+      for (let i = 0; i < 6; i++) {
+        context.append({ role: 'user', content: [{ type: 'text', text: `Branch question ${i}` }], toolCalls: [] },
+          { role: 'assistant', content: [{ type: 'text', text: `Branch answer ${i}` }], toolCalls: [] });
+      }
+      await lifecycle.remove(branch.id);
+      await expect(branchAgent.compact()).resolves.toBe(true);
+      await branchAgent.cancelCompaction();
+      expect(lifecycle.get(branch.id)).toBeDefined();
       await lifecycle.remove(branch.id);
       expect(lifecycle.get(branch.id)).toBeUndefined();
       await expect(branchAgent.enterPlan()).resolves.toBeUndefined();
@@ -394,6 +408,12 @@ describe('memory dispatcher specifics', () => {
       await expect(branchAgent.exitPlan()).resolves.toBeUndefined();
       expect(lifecycle.get(branch.id)).toBeDefined();
       expect((await session.agents())[branch.id]?.labels).toMatchObject({ branch: 'true' });
+      await lifecycle.discard(branch.id);
+      for (const id of [branch.id, 'unknown']) {
+        await expect(session.agent(id).undo(1)).rejects.toThrow(/agent not found/);
+        await expect(session.agent(id).compact()).rejects.toThrow(/agent not found/);
+        expect(lifecycle.get(id)).toBeUndefined();
+      }
     } finally {
       await klient.close();
       await klient.global.kosong.removeProvider(model);

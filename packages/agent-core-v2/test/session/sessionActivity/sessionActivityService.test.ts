@@ -477,11 +477,12 @@ describe('ISessionActivityView (Session scope aggregate of agent activity + inte
   });
 
   it('keeps the inbox busy through finite result delivery, goal turn gaps and loop finalization, not resident services', async () => {
-    const main = lifecycle.addAgent(MAIN_AGENT_ID);
     let unfinished = true;
     const loop = { state: 'idle', finalizing: false, hasPendingRequests: false, pendingTurnIds: [] };
-    main.services.set(IAgentTaskService, { hasUnfinishedWork: () => unfinished, list: () => [] });
-    main.services.set(IAgentLoopService, { status: () => loop, settled: async () => {} });
+    const main = lifecycle.addAgent(MAIN_AGENT_ID, new Map<unknown, unknown>([
+      [IAgentTaskService, { hasUnfinishedWork: () => unfinished, list: () => [] }],
+      [IAgentLoopService, { status: () => loop, settled: async () => {} }],
+    ]));
     main.state.contributeState(goalKey);
     const { view, changes } = viewWithChanges();
     main.activity = turnEnded(1, 'completed');

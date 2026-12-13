@@ -36,7 +36,8 @@ import { IModelService } from '#/kosong/model/model';
 import { IProviderService } from '#/kosong/provider/provider';
 import { isUntrustedTrustTier, resolveEffectiveTrustTier } from '#/kosong/provider/trustTier';
 import { IAgentCollaborationMessageStore } from '#/session/agentCollaboration/messageMailbox';
-import { COLLABORATION_TASK_NAME_LABEL } from '#/session/agentCollaboration/registry';
+import { COLLABORATION_TASK_NAME_LABEL, IAgentCollaborationRegistry } from '#/session/agentCollaboration/registry';
+import { subagentParentAgentId } from '#/session/agentLifecycle/subagentMetadata';
 import { IAgentLifecycleService, MAIN_AGENT_ID } from '#/session/agentLifecycle/agentLifecycle';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import { ISessionMetadata, type AgentMeta } from '#/session/sessionMetadata/sessionMetadata';
@@ -94,6 +95,7 @@ export class SessionBranchService extends Service implements ISessionBranchServi
     @IInstantiationService instantiation: IInstantiationService,
     @IAgentLifecycleService private readonly lifecycle: IAgentLifecycleService,
     @ISessionMetadata private readonly metadata: ISessionMetadata,
+    @IAgentCollaborationRegistry private readonly names: IAgentCollaborationRegistry,
     @ISessionContext private readonly session: ISessionContext,
     @IConfigService private readonly configService: IConfigService,
     @IOptionalCapabilityPolicy private readonly capabilities?: IOptionalCapabilityPolicy,
@@ -196,6 +198,8 @@ export class SessionBranchService extends Service implements ISessionBranchServi
 
   async createBranch(input: CreateSessionBranchInput = {}): Promise<CreateSessionBranchResult> {
     const parentAgentId = input.parentAgentId ?? MAIN_AGENT_ID;
+    const name = normalizeNonBlank(input.name);
+    const owner = { kind: 'agent' as const, agentId: parentAgentId };
     const parentClosed = new AbortController();
     const onParentClosed = (agentId: string): void => {
       if (agentId === parentAgentId) parentClosed.abort(new Error(`Parent agent "${parentAgentId}" closed`));
@@ -204,7 +208,19 @@ export class SessionBranchService extends Service implements ISessionBranchServi
     try {
       const signals = [this.lifetime.signal, parentClosed.signal];
       if (input.signal !== undefined) signals.push(input.signal);
-      return await this.createBranchWithin(input, parentAgentId, AbortSignal.any(signals));
+      const signal = AbortSignal.any(signals);
+      if (name === undefined) return await this.createBranchWithin(input, parentAgentId, signal);
+      if (name === MAIN_AGENT_ID || name === 'root' || !await this.names.reserve(name, owner)) {
+        throw new Error2(ErrorCodes.AGENT_ALREADY_EXISTS, `Agent name "${name}" is reserved or already used in this session.`, { details: { name } });
+      }
+      try {
+        const result = await this.createBranchWithin(input, parentAgentId, signal);
+        this.names.commit(name, owner);
+        return result;
+      } catch (error) {
+        this.names.release(name, owner);
+        throw error;
+      }
     } finally {
       for (const listener of listeners) listener?.dispose();
     }
@@ -322,12 +338,12 @@ export class SessionBranchService extends Service implements ISessionBranchServi
             },
           },
           model: input.model,
-          thinking: input.thinking === undefined ? undefined : input.thinking ?? undefined,
+          thinking: input.thinking,
         }
       : {
           profile: unboundDefaultModel !== undefined ? DEFAULT_AGENT_PROFILE_NAME : undefined,
           model: input.model ?? unboundDefaultModel,
-          thinking: input.thinking === undefined ? undefined : input.thinking ?? undefined,
+          thinking: input.thinking,
         };
 
     signal.throwIfAborted();
@@ -452,15 +468,21 @@ export class SessionBranchService extends Service implements ISessionBranchServi
     }
   }
 
+  private requireBranch(branchId: string, agent: AgentMeta | undefined): AgentMeta {
+    if (agent?.labels?.['branch'] !== 'true' || branchId === MAIN_AGENT_ID) {
+      throw new Error2(ErrorCodes.AGENT_NOT_FOUND, `Branch "${branchId}" does not exist`, { details: { agentId: branchId } });
+    }
+    return agent;
+  }
+
   private foldSerialized(branchId: string, input: FoldSessionBranchInput): Promise<FoldSessionBranchResult> {
     return this.runSerializedFold(branchId, async () => {
       const sessionMeta = await this.metadata.read();
-      const branchMeta = sessionMeta.agents?.[branchId];
-      if (branchMeta?.labels?.['branch'] !== 'true') {
-        throw new Error2(ErrorCodes.AGENT_NOT_FOUND, `Branch "${branchId}" does not exist`, {
-          details: { agentId: branchId },
-        });
-      }
+      const branchMeta = this.requireBranch(branchId, sessionMeta.agents?.[branchId]);
+      const cleanOperationId = normalizeNonBlank(input.operationId)?.replaceAll(/[^A-Za-z0-9._:-]/g, '_');
+      const opKey = cleanOperationId !== undefined ? `${branchId}:${cleanOperationId}` : undefined;
+      const existingOp = opKey !== undefined ? this.foldOperations.get(opKey) : undefined;
+      if (existingOp?.completed !== undefined) return existingOp.completed;
       const branchHandle = await this.ensureLiveAgent(branchId);
       await branchHandle.accessor.get(IAgentBranchGuardService)?.revived();
       const branchStates = branchHandle.accessor.get(IAgentStateService);
@@ -473,9 +495,11 @@ export class SessionBranchService extends Service implements ISessionBranchServi
         if (input.fromTool === true) {
           throw new Error2(ErrorCodes.REQUEST_INVALID, 'Merge requires a non-empty summary or context.');
         }
+        const promptId = opKey === undefined ? undefined : `fold_prompt_${branchId}_${cleanOperationId}`;
         await branchHandle.accessor.get(IAgentPromptService).enqueue({
+          id: promptId,
           message: {
-            id: newMessageId(),
+            id: promptId ?? newMessageId(),
             role: 'user',
             content: [{ type: 'text', text: FOLD_PROMPT_MESSAGE }],
             toolCalls: [],
@@ -483,7 +507,7 @@ export class SessionBranchService extends Service implements ISessionBranchServi
           },
           waitForLaunch: false,
         });
-        return {
+        const result: FoldSessionBranchResult = {
           branchId,
           status: 'prompted',
           done: false,
@@ -491,15 +515,13 @@ export class SessionBranchService extends Service implements ISessionBranchServi
           handedBackCount: 0,
           throughTurnId,
         };
+        if (opKey !== undefined && promptId !== undefined) {
+          this.rememberFoldOperation(opKey, { foldId: promptId, capturedWorkSeq: 0, parentEnqueued: false, completed: result });
+        }
+        return result;
       }
 
       const done = input.done !== false;
-      const cleanOperationId = normalizeNonBlank(input.operationId)?.replaceAll(/[^A-Za-z0-9._:-]/g, '_');
-      const opKey = cleanOperationId !== undefined ? `${branchId}:${cleanOperationId}` : undefined;
-      const existingOp = opKey !== undefined ? this.foldOperations.get(opKey) : undefined;
-      if (existingOp?.completed !== undefined) {
-        return existingOp.completed;
-      }
 
       const initialCoverage = readBranchCoverage(branchStates);
       const foldId = existingOp?.foldId
@@ -625,9 +647,14 @@ export class SessionBranchService extends Service implements ISessionBranchServi
     if (branchId.length === 0 || branchId === MAIN_AGENT_ID) {
       throw new Error2(ErrorCodes.REQUEST_INVALID, 'Cannot discard main agent.');
     }
-    const existing = (await this.metadata.read()).agents?.[branchId];
-    if (existing === undefined) {
-      return { branchId, discarded: false };
+    const { agents = {} } = await this.metadata.read();
+    if (!Object.hasOwn(agents, branchId)) return { branchId, discarded: false };
+    this.requireBranch(branchId, agents[branchId]);
+    const children = Object.keys(agents).filter(id => subagentParentAgentId(agents[id]) === branchId);
+    if (children.length > 0) {
+      throw new Error2(ErrorCodes.REQUEST_INVALID, `Cannot discard branch "${branchId}": child agents still depend on it: ${children.join(', ')}.`, {
+        details: { branchId, children },
+      });
     }
     await this.lifecycle.remove(branchId, 'cancel');
     await this.metadata.unregisterAgent?.(branchId);
@@ -639,6 +666,7 @@ export class SessionBranchService extends Service implements ISessionBranchServi
     if (branchId.length === 0 || branchId === MAIN_AGENT_ID) {
       throw new Error2(ErrorCodes.REQUEST_INVALID, 'branchId must identify a branch agent.');
     }
+    this.requireBranch(branchId, (await this.metadata.read()).agents?.[branchId]);
     const handle = await this.ensureLiveAgent(branchId);
     await this.metadata.updateAgent(branchId, (current: AgentMeta) => ({
       ...current,

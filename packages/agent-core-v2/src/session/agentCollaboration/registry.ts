@@ -30,7 +30,7 @@ export class AgentCollaborationRegistry implements IAgentCollaborationRegistry {
     await this.metadata.ready;
     if (this.pending.has(taskName)) return false;
     const agents = (await this.metadata.read()).agents ?? {};
-    if (this.pending.has(taskName)) return false;
+    if (this.pending.has(taskName) || Object.hasOwn(agents, taskName)) return false;
     if (Object.values(agents).some((meta) =>
       meta.labels?.[COLLABORATION_TASK_NAME_LABEL] === taskName ||
       meta.labels?.['externalDelegationTaskName'] === taskName,

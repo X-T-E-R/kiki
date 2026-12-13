@@ -491,7 +491,7 @@ describe('AgentLifecycleService', () => {
       get: () => ({ mode: 'agent' }),
       set: () => {},
     });
-    ix.stub(IHostEnvironment, { _serviceBrand: undefined } as IHostEnvironment);
+    ix.stub(IHostEnvironment, { homeDir: '/tmp/kimi-agentLifecycle-host' });
     ix.stub(IHostFileSystem, { _serviceBrand: undefined } as IHostFileSystem);
     ix.stub(IHostClock, { _serviceBrand: undefined } as IHostClock);
     ix.stub(IAgentExecutorRegistry, {
@@ -688,6 +688,8 @@ describe('AgentLifecycleService', () => {
     const delivered: Array<{ taskId: string; output: string }> = [];
     const executionRuns: ReturnType<typeof vi.spyOn>[] = [];
     const install = () => {
+      const sessionContext = ix.get(ISessionContext);
+      ix.stub(ISessionContext, { ...sessionContext, metaScope: sessionContext.scope() });
       ix.stub(IFileSystemStorageService, new FileStorageService(home));
       ix.set(IAtomicDocumentStore, new SyncDescriptor(JsonAtomicDocumentStore));
       ix.set(IAppendLogStore, new SyncDescriptor(AppendLogStore));
@@ -741,6 +743,7 @@ describe('AgentLifecycleService', () => {
       controllerIx.stub(ILogService, noopLog);
       controllerIx.stub(ITelemetryService, ix.get(ITelemetryService));
       controllerIx.stub(IAppendLogStore, ix.get(IAppendLogStore));
+      controllerIx.stub(IFileSystemStorageService, ix.get(IFileSystemStorageService));
       controllerIx.stub(IAtomicDocumentStore, ix.get(IAtomicDocumentStore));
       controllerIx.set(ISessionLifecycleService, new SyncDescriptor(SessionLifecycleService, [{}]));
       const controller = controllerIx.get(ISessionLifecycleService);

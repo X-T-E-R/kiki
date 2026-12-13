@@ -60,9 +60,10 @@ export class SessionLegacyService implements ISessionLegacyService {
     this.profileHost = { accessor: this.services };
   }
 
-  async status(sessionId: string): Promise<SessionStatusResponse> {
+  async status(sessionId: string, agentId = 'main'): Promise<SessionStatusResponse> {
     const session = getLiveSessionById(this.services, sessionId);
-    if (session !== undefined) return this.assembleStatus(sessionId, session);
+    if (session !== undefined) return this.assembleStatus(sessionId, session, agentId);
+    if (agentId !== 'main') throw new Error2(ErrorCodes.AGENT_NOT_FOUND, `Agent ${agentId} is not live`);
     const summary = await this.services.get(ISessionIndex).get(sessionId);
     if (summary === undefined) throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `session ${sessionId} does not exist`);
     const scope = `sessions/${summary.workspaceId}/${sessionId}`;
@@ -136,10 +137,12 @@ export class SessionLegacyService implements ISessionLegacyService {
   private async assembleStatus(
     sessionId: string,
     session: ISessionScopeHandle,
+    agentId: string,
   ): Promise<SessionStatusResponse> {
-    const agent = session.accessor.get(IAgentLifecycleService).get('main');
+    const agent = session.accessor.get(IAgentLifecycleService).get(agentId);
+    if (agentId !== 'main' && !agent) throw new Error2(ErrorCodes.AGENT_NOT_FOUND, `Agent ${agentId} is not live`);
     const profile = agent?.accessor.get(IAgentProfileService);
-    const { model, executorId } = await resolveSessionModelBinding(session);
+    const { model, executorId } = await resolveSessionModelBinding(session, agentId);
     let modelName: string | null = null;
     let maxTokens = 0;
     if (executorId === 'native' && model !== undefined) {
@@ -159,7 +162,7 @@ export class SessionLegacyService implements ISessionLegacyService {
     const planData = await agent?.accessor.get(IAgentPlanService).status();
 
     return {
-      busy: this.readBusy(sessionId),
+      busy: this.readBusy(sessionId, agentId),
       model,
       model_name: modelName,
       thinking_level: profile?.getModel() ? profile.getEffectiveThinkingLevel() : '',
@@ -171,10 +174,11 @@ export class SessionLegacyService implements ISessionLegacyService {
     };
   }
 
-  private readBusy(sessionId: string): boolean {
+  private readBusy(sessionId: string, agentId: string): boolean {
     const handle = getLiveSessionById(this.services, sessionId);
     if (handle === undefined) return false;
     for (const agent of handle.accessor.get(IAgentLifecycleService).list()) {
+      if (agentId !== 'main' && agent.id !== agentId) continue;
       const state = agent.accessor.get(IAgentActivityView).state();
       if (state.turn !== undefined || state.background.length > 0) return true;
     }
@@ -200,12 +204,12 @@ export class SessionLegacyService implements ISessionLegacyService {
   }
 }
 
-/** Resolves the effective main model and executor without changing the session binding. */
-export async function resolveSessionModelBinding(session: ISessionScopeHandle): Promise<{ model: string | undefined; executorId: string }> {
-  const profile = session.accessor.get(IAgentLifecycleService).get('main')?.accessor.get(IAgentProfileService);
+/** Resolves the selected agent's effective model and executor without changing its binding. */
+export async function resolveSessionModelBinding(session: ISessionScopeHandle, agentId = 'main'): Promise<{ model: string | undefined; executorId: string }> {
+  const profile = session.accessor.get(IAgentLifecycleService).get(agentId)?.accessor.get(IAgentProfileService);
   const bound = profile?.getModel();
   const data = profile?.data();
-  const metadata = bound ? undefined : (await session.accessor.get(ISessionMetadata).read()).agents?.['main'];
+  const metadata = bound ? undefined : (await session.accessor.get(ISessionMetadata).read()).agents?.[agentId];
   const modelAlias = bound || metadata?.model;
   const executorId = data?.executorId ?? metadata?.executor;
   const placeholder = profile !== undefined && !modelAlias && data?.profileName === undefined && data?.execution === undefined

@@ -33,7 +33,7 @@ import { IAgentExecutionService } from '#/agent/execution/execution';
 import { IAgentLoopService } from '#/agent/loop/loop';
 import { IAgentPromptService } from '#/agent/prompt/prompt';
 import { TurnEnded } from '#/agent/loop/turnOps';
-import { IAgentProfileService } from '#/agent/profile/profile';
+import { IAgentProfileService, type ProfileData } from '#/agent/profile/profile';
 import { dynamicPromptKey, ProfileDynamicSnapshot } from '#/agent/profile/dynamicPrompt';
 import { WarningIssued } from '#/agent/profile/profileOps';
 import { IAgentExecutorRegistry } from '#/app/agentExecutor/agentExecutor';
@@ -332,7 +332,7 @@ export class AgentLifecycleService extends Disposable implements IAgentLifecycle
     let opts = input;
     if (opts.agentId !== undefined) {
       const meta = (await this.sessionMetadata.read()).agents?.[opts.agentId];
-      if (meta === undefined && opts.restoreBinding !== undefined) {
+      if (meta === undefined && (opts.restoreBinding !== undefined || opts.requireExisting)) {
         throw new Error2(ErrorCodes.AGENT_NOT_FOUND, `Agent instance "${opts.agentId}" does not exist`, {
           details: { agentId: opts.agentId },
         });
@@ -494,6 +494,9 @@ export class AgentLifecycleService extends Disposable implements IAgentLifecycle
       ) as IAgentScopeHandle;
       createdHandle = handle;
       priorAgentMeta = (await this.sessionMetadata.read()).agents?.[agentId];
+      if (priorAgentMeta === undefined && opts.requireExisting) {
+        throw new Error2(ErrorCodes.AGENT_NOT_FOUND, `Agent instance "${agentId}" does not exist`, { details: { agentId } });
+      }
       let verifyNewWire: (() => boolean) | undefined;
       if (priorAgentMeta === undefined && opts.restoreBinding === undefined &&
         (opts.copiedIdentity === true || await this.storage.size(agentScope, AGENT_WIRE_RECORD_KEY) === undefined)) {
@@ -842,7 +845,7 @@ export class AgentLifecycleService extends Disposable implements IAgentLifecycle
             profile: override.profile,
             route: override.route,
             model: override.model ?? (override.execution === undefined ? sourceData.modelAlias : undefined),
-            thinking: override.thinking ?? (override.execution === undefined ? sourceData.thinkingLevel : undefined),
+            thinking: override.thinking === undefined && override.execution === undefined ? sourceData.thinkingLevel : override.thinking,
             allowParentNotify: branchAllowParentNotify,
           }
         : sourceData.profileName === undefined && sourceData.execution === undefined &&
@@ -850,7 +853,7 @@ export class AgentLifecycleService extends Disposable implements IAgentLifecycle
           ? {
               profile: opts?.labels?.['profileName'] ?? DEFAULT_AGENT_PROFILE_NAME,
               model: override.model,
-              thinking: override.thinking === null ? undefined : override.thinking,
+              thinking: override.thinking,
               allowParentNotify: branchAllowParentNotify,
             }
           : undefined;
@@ -869,11 +872,27 @@ export class AgentLifecycleService extends Disposable implements IAgentLifecycle
           ? withSubagentProfile(opts?.labels, opts?.labels?.['branch'] === 'true' ? undefined : sourceData.profileName)
           : opts?.labels,
     });
+    const inherited = overrideBinding === undefined && (sourceData.profileName !== undefined || sourceData.execution !== undefined)
+      ? isBranch ? { ...sourceData, allowParentNotify: branchAllowParentNotify } : sourceData
+      : undefined;
+    try {
+      await this.initializeFork(source, child, inherited, opts);
+      return child;
+    } catch (error) {
+      if (opts?.deferCreateEvent && this.get(child.id) === child) {
+        await this.discard(child.id).catch((rollbackError) => {
+          this.log.warn('failed to discard unpublished fork', { agentId: child.id, error: rollbackError });
+        });
+      }
+      throw error;
+    }
+  }
+
+  private async initializeFork(source: IAgentScopeHandle, child: IAgentScopeHandle, inherited: ProfileData | undefined, opts?: ForkAgentOptions): Promise<void> {
     const childProfile = child.accessor.get(IAgentProfileService);
-    if (overrideBinding === undefined && (sourceData.profileName !== undefined || sourceData.execution !== undefined)) {
-      childProfile.applyBindingSnapshot(
-        isBranch ? { ...sourceData, allowParentNotify: branchAllowParentNotify } : sourceData,
-      );
+    if (inherited !== undefined) {
+      const override = opts?.binding;
+      childProfile.applyBindingSnapshot(inherited);
       const dynamicPrompt = source.accessor.get(IAgentStateService).get(dynamicPromptKey);
       if (dynamicPrompt !== undefined) await child.accessor.get(IEventDispatcher).dispatch(new ProfileDynamicSnapshot(dynamicPrompt));
       if (override?.model !== undefined) await childProfile.setModel(override.model);
@@ -931,7 +950,6 @@ export class AgentLifecycleService extends Disposable implements IAgentLifecycle
         }
       }
     }
-    return child;
   }
 
   get(agentId: string): IAgentScopeHandle | undefined {

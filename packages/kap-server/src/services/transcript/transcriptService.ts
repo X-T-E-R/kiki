@@ -2538,14 +2538,9 @@ export class TranscriptService {
     const existing = store.agents().find((d) => d.agentId === agentId);
     const hasContent =
       snapshot !== undefined && (snapshot.items.length > 0 || snapshot.tasks.length > 0);
-    if (existing !== undefined || hasContent) {
-      store.describeAgent({
-        agentId,
-        type: existing?.type ?? (agentId === MAIN_AGENT_ID ? 'main' : 'sub'),
-        parentAgentId: existing?.parentAgentId,
-        label: existing?.label,
-        createdAt: existing?.createdAt,
-      });
+    if (existing === undefined && hasContent) {
+      const metadata = getLiveSessionById(this.deps.core.accessor, sessionId)?.accessor.get(ISessionMetadata);
+      store.describeAgent(descriptorFromMeta(agentId, metadata?.peekAgent?.(agentId) ?? metadata?.snapshot().agents?.[agentId]));
     }
     const materialized = transcript.snapshot();
     const countKnown = !failed && snapshot !== undefined && snapshotToolCallCountKnown(snapshot);

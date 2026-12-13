@@ -139,7 +139,7 @@ export function createMemoryDispatcher(root: ScopeLike): MemoryDispatcher {
     return { kind: 'agent', like: agent };
   }
 
-  async function restoreKnownAgentForProfileChange(
+  async function restoreKnownAgent(
     scope: ScopeRef,
     options?: CallOptions,
     pinnedSession?: ScopeLike,
@@ -442,7 +442,7 @@ export function createMemoryDispatcher(root: ScopeLike): MemoryDispatcher {
             lifetime = session.accessor.get(IInstantiationService).onWillDispose(() => { controller.abort(); });
             const signal = options?.signal === undefined ? controller.signal : AbortSignal.any([controller.signal, options.signal]);
             signal.throwIfAborted();
-            await restoreKnownAgentForProfileChange(scope, { signal }, session);
+            await restoreKnownAgent(scope, { signal }, session);
             const agent = scope.agentId === 'main' ? await ensureMainAgent(session) : session.accessor.get(IAgentLifecycleService).get(scope.agentId);
             signal.throwIfAborted();
             if (agent === undefined) throw new RPCError(NOT_FOUND, `agent not found: ${scope.agentId}`);
@@ -481,17 +481,19 @@ export function createMemoryDispatcher(root: ScopeLike): MemoryDispatcher {
           await lease?.dispose();
         }
       }
-      const bindingAction = service === 'agentProfileService' && ['setModel', 'setEffort', 'setThinking'].includes(method)
+      const requiresLiveAgent = service === 'agentConversationUndoService' && method === 'undo'
+        || service === 'agentFullCompactionService' && method === 'begin'
+        || service === 'agentProfileService' && ['setModel', 'setEffort', 'setThinking'].includes(method)
         || service === 'agentPromptService' && ['switchModel', 'updateModelSwitch', 'cancelModelSwitch', 'recoverModelSwitch'].includes(method)
         || service === 'agentPermissionModeService' && ['mode', 'setMode', 'setModeAndBroadcast'].includes(method)
         || service === 'agentPlanService' && ['enter', 'exit'].includes(method);
-      if (bindingAction && scope.sessionId !== undefined && scope.agentId !== undefined && scope.workspaceId === undefined) {
+      if (requiresLiveAgent && scope.sessionId !== undefined && scope.agentId !== undefined && scope.workspaceId === undefined) {
         const manager = root.accessor.get(ISessionManager);
-        const lease = await manager.acquire?.(scope.sessionId, 'model-binding-action');
+        const lease = await manager.acquire?.(scope.sessionId, 'agent-action');
         if (manager.acquire !== undefined && lease === undefined) throw new RPCError(NOT_FOUND, `session not found: ${scope.sessionId}`);
         try {
           options?.signal?.throwIfAborted();
-          await restoreKnownAgentForProfileChange(scope, options);
+          await restoreKnownAgent(scope, options);
           const resolved = await resolveScope(scope);
           options?.signal?.throwIfAborted();
           const instance = resolveService(resolved, service);

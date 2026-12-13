@@ -11,6 +11,8 @@ export interface SessionActivityState {
   readonly executing?: boolean;
   readonly cleanupPending?: boolean;
   readonly mainTurnActive: boolean;
+  readonly userBranchTurnActive?: boolean;
+  readonly lastUserBranchTurnReason?: SessionTurnOutcome;
   readonly pendingInteraction: SessionPendingInteraction;
   readonly lastTurnReason?: SessionTurnOutcome;
 }

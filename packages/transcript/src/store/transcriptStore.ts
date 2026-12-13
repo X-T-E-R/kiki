@@ -14,6 +14,8 @@ export interface AgentDescriptor {
     | { readonly kind: 'agent'; readonly agentId: AgentId }
     | { readonly kind: 'external'; readonly delegationId: string };
   readonly label?: string;
+  readonly name?: string;
+  readonly branchTitle?: string;
   readonly isBranch?: boolean;
   readonly branchSeed?: 'fresh' | 'compact' | 'verbatim';
   readonly branchInitiator?: 'user' | 'agent';
@@ -48,6 +50,8 @@ function sameDescriptor(left: AgentDescriptor | undefined, right: AgentDescripto
     left.parentAgentId === right.parentAgentId &&
     sameDelegator(left.delegator, right.delegator) &&
     left.label === right.label &&
+    left.name === right.name &&
+    left.branchTitle === right.branchTitle &&
     left.isBranch === right.isBranch &&
     left.branchSeed === right.branchSeed &&
     left.branchInitiator === right.branchInitiator &&

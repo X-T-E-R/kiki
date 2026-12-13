@@ -8,7 +8,7 @@ import { ProcessTask } from '#/agent/tools/os/bash/process-task';
 import { SyncDescriptor } from '#/_base/di/descriptors';
 import { Emitter, Event } from '#/_base/event';
 import { IAgentLifecycleService, type AgentWillSealTranscriptEvent } from '#/session/agentLifecycle/agentLifecycle';
-import { COLLABORATION_LATEST_TASK_LABEL } from '#/session/agentCollaboration/registry';
+import { AgentCollaborationRegistry, COLLABORATION_LATEST_TASK_LABEL, IAgentCollaborationRegistry } from '#/session/agentCollaboration/registry';
 import { ISessionMetadata } from '#/session/sessionMetadata/sessionMetadata';
 import { ISessionSubagentService, pendingSubagentReceiptsKey, type AgentRunRequest } from '#/session/subagent/subagent';
 import { ISessionStateService } from '#/session/state/sessionState';
@@ -406,6 +406,7 @@ describe('autonomous child receipt return', () => {
       const parent = createTestAgent(
         mailbox,
         lifecycleStub,
+        sessionService(IAgentCollaborationRegistry, new SyncDescriptor(AgentCollaborationRegistry)),
         sessionService(ISessionBranchService, new SyncDescriptor(SessionBranchService)),
       );
       const metadata = parent.get(ISessionMetadata);

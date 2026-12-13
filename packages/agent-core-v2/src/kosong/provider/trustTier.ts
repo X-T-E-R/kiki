@@ -23,7 +23,7 @@ const FAIL_CLOSED_TRUST_TIER: ProviderTrustTier = 'untrusted_ephemeral';
 
 /** Honest notice emitted when switching an active conversation in place to an untrusted tier. */
 export const UNTRUSTED_MODEL_SWITCH_NOTICE =
-  'Switched to an untrusted_ephemeral model; earlier messages in this session remain in context. Start a new session or branch for full isolation.';
+  'Switched to an untrusted_ephemeral model; earlier messages in this session remain in context. Start a new session for full isolation. Branches can inherit recent turns or a summary, along with notes and todos.';
 
 const TRUST_TIER_RISK: Readonly<Record<ProviderTrustTier, number>> = {
   trusted_paid: 0,

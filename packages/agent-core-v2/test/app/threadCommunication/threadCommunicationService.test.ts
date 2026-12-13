@@ -63,6 +63,7 @@ import {
 import { isUndoAnchorOrigin } from '#/agent/contextMemory/conversationTime';
 import { isDisplayablePromptOrigin } from '#/agent/loop/turnEvents';
 import { steeringInputSource } from '#/features/modelSteering/modelSteeringSources';
+import { ISessionMetadata } from '#/session/sessionMetadata/sessionMetadata';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import type {
   SessionArchivedEvent,
@@ -1645,7 +1646,7 @@ describe('ThreadCommunicationService', () => {
     const expiredErr = await service.waitThreads({
       threads: [{ thread, cursor: baseline.threads[0]!.cursor }],
       timeoutMs: 0,
-    }).catch((err: unknown) => err);
+    }).catch((error: unknown) => error);
     expect(expiredErr).toMatchObject({
       code: ErrorCodes.THREAD_CURSOR_INVALID,
       details: { resyncCursor: expect.any(String) },
@@ -1801,7 +1802,7 @@ describe('ThreadCommunicationService', () => {
     });
   });
 
-  it('keeps terminal watch alive across attention and cursor resync and delivers <notification> to the originating agentId', async () => {
+  it.each(['hot', 'released', 'deleted'])('keeps terminal watch delivery bound to the originating agent across cursor resync: %s', async (residency) => {
     const mainEnqueued: string[] = [];
     const subEnqueued: string[] = [];
     const makePrompt = (sink: string[]) =>
@@ -1837,15 +1838,19 @@ describe('ThreadCommunicationService', () => {
       accessor: accessor([[IAgentPromptService, makePrompt(subEnqueued)]]),
       dispose: () => {},
     };
+    const create = vi.fn(async () => subAgent);
     const agents = {
-      create: async () => mainAgent,
-      get: (id: string) => (id === 'sub-worker-1' ? subAgent : id === 'main' ? mainAgent : undefined),
-      list: () => [mainAgent, subAgent],
-    } as unknown as IAgentLifecycleService;
+      create,
+      get: (id: string) => id === 'sub-worker-1' && residency === 'hot' ? subAgent : id === 'main' ? mainAgent : undefined,
+      list: () => residency === 'hot' ? [mainAgent, subAgent] : [mainAgent],
+    };
+    const meta = { labels: { branch: 'true' }, parentAgentId: 'branch-parent' };
+    const read = async () => ({ agents: residency === 'deleted' ? {} : { 'sub-worker-1': meta } });
+    const undeliverable = vi.spyOn(ix.get(IThreadMailboxStore), 'markUndeliverable');
     const callerSession: ISessionScopeHandle = {
       id: 'source',
       kind: LifecycleScope.Session,
-      accessor: accessor([[IAgentLifecycleService, agents]]),
+      accessor: accessor([[IAgentLifecycleService, agents], [ISessionMetadata, { read }]]),
       dispose: () => {},
     };
     resume.mockResolvedValue(callerSession);
@@ -1911,7 +1916,15 @@ describe('ThreadCommunicationService', () => {
       cursor: 'cursor-0',
     });
 
+    if (residency === 'deleted') {
+      await vi.waitFor(() => expect(undeliverable).toHaveBeenCalled());
+      expect(create).not.toHaveBeenCalled();
+      expect(mainEnqueued).toEqual([]);
+      expect(subEnqueued).toEqual([]);
+      return;
+    }
     await vi.waitFor(() => {
+      if (residency === 'released') expect(create).toHaveBeenCalledWith(expect.objectContaining({ agentId: subAgent.id, delegator: { kind: 'agent', agentId: 'branch-parent' } }));
       expect(subEnqueued.length).toBeGreaterThanOrEqual(2);
     }, { timeout: 5_000, interval: 25 });
 

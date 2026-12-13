@@ -769,10 +769,10 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
         if (req.query.observe === 'true') {
           const live = core.accessor.get(ISessionManager).get(session_id);
           if (live !== undefined) {
-            const main = live.accessor.get(IAgentLifecycleService).get(MAIN_AGENT_ID);
-            reply.send(okEnvelope(main === undefined
+            const agent = live.accessor.get(IAgentLifecycleService).get(req.query.agent_id ?? MAIN_AGENT_ID);
+            reply.send(okEnvelope(agent === undefined
               ? { active: null, queued: [] }
-              : projectPromptList(main.accessor.get(IAgentPromptService).list()), req.id));
+              : projectPromptList(agent.accessor.get(IAgentPromptService).list()), req.id));
             return;
           }
           const summary = await core.accessor.get(ISessionIndex).get(session_id);
@@ -782,7 +782,7 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
         }
         await withSessionOperation(core, session_id, async (handle) => {
           const session = requireSession(handle, session_id);
-          const result = projectPromptList((await resolvePromptFromSession(core, session)).prompt.list());
+          const result = projectPromptList((await resolvePromptFromSession(core, session, req.query.agent_id)).prompt.list());
           reply.send(okEnvelope(result, req.id));
         });
       } catch (error) {

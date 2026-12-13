@@ -689,6 +689,8 @@ export interface SessionStateSnapshot {
     readonly executing?: boolean;
     readonly cleanupPending?: boolean;
     readonly mainTurnActive: boolean;
+    readonly userBranchTurnActive?: boolean;
+    readonly lastUserBranchTurnReason?: 'cancelled' | 'completed' | 'failed';
     readonly pendingInteraction: /* SessionPendingInteraction — packages/agent-core-v2/src/session/sessionActivity/sessionActivity.ts */ 'approval' | 'question' | 'none';
     readonly lastTurnReason?: 'cancelled' | 'completed' | 'failed';
   };
