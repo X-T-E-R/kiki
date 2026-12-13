@@ -131,6 +131,50 @@ describe('relay-v1 zero-model contract', () => {
     expect(relay).not.toContain('tool_call_id');
   });
 
+  it('keeps the last human restriction and its original turn through two agent-heavy handoffs', () => {
+    const restriction = 'Do not publish until approval.';
+    const replies = Array.from({ length: 16 }, (_, index) => [
+      user(`Evidence ${index}`, { kind: 'agent_message', messageId: `m${index}`, senderAgentId: 'child', senderTaskName: 'work' }),
+      { role: 'assistant' as const, content: [{ type: 'text' as const, text: `Response ${index}` }], toolCalls: [] },
+    ]).flat();
+    let history: readonly ContextMessage[] = [user('Initial task'), { ...user(restriction), source: { turnId: 1 } }, ...replies];
+    for (let epoch = 0; epoch < 2; epoch++) {
+      const summary = renderRelay({ ...input, meta: undefined, history, compactCount: history.length, epoch });
+      expect(summary.match(/Do not publish until approval\./g)).toHaveLength(1);
+      expect(summary.match(/HistoryRead \{turn:1\}/g)).toHaveLength(1);
+      const shape = buildContextCompactionShape(history, { summary, compactedCount: history.length, tokensBefore: 2_000 });
+      expect(shape.keptUserMessageCount).toBe(16);
+      expect(shape.messages.some(message => message.origin?.kind === 'user' && message.source?.turnId === 1)).toBe(true);
+      expect(applyContextCompactionRecord(history, { ...shape, shapeVersion: 1 })).toEqual(shape.messages);
+      history = shape.messages;
+    }
+  });
+
+  it('preserves direct reads for displaced multiline instructions until the handoff is reviewed', () => {
+    const previous = { ...user('Before launch:\nCheck the signed approval.'), source: { turnId: 1, stepId: 't1.1' } };
+    const latest = { ...user('Wait for the reviewer.'), source: { turnId: 2 } };
+    const receipts = Array.from({ length: 16 }, (_, index) => user('evidence '.repeat(100),
+      { kind: 'agent_message', messageId: `m${index}`, senderAgentId: 'child', senderTaskName: 'work' }));
+    let history: readonly ContextMessage[] = [user('Initial task'), previous, latest, ...receipts];
+    for (let epoch = 0; epoch < 3; epoch++) {
+      const summary = renderRelay({ ...input, history, compactCount: history.length, epoch, meta: undefined });
+      expect(summary.match(/HistoryRead \{step_id:"t1\.1"\}/g)).toHaveLength(1);
+      if (epoch > 0) {
+        expect(summary).not.toContain('Check the signed approval.');
+        expect(summary).toContain('- HistoryRead {step_id:"t1.1"}');
+      }
+      const userBudget = { max: 500, head: 0 };
+      const shape = buildContextCompactionShape(history, { summary, compactedCount: history.length, tokensBefore: 5_000, userBudget });
+      expect(shape.messages).toContainEqual(latest);
+      expect(shape.messages.some(message => message.source?.turnId === 1)).toBe(false);
+      expect(applyContextCompactionRecord(history, { ...shape, userBudget, shapeVersion: 1 })).toEqual(shape.messages);
+      history = shape.messages;
+    }
+    const reviewed = renderRelay({ ...input, history: [...history, assistant], compactCount: history.length + 1 });
+    expect(reviewed).not.toContain('HistoryRead {step_id:"t1.1"}');
+    expect(reviewed).not.toContain('## Pending handoff reviews');
+  });
+
   it('bounds a hundred short unreviewed inputs across live and replayed renewals', () => {
     const original = Array.from({ length: 100 }, (_, turnId) => ({
       ...user(`chat-${turnId}: keep this requirement until review.`), source: { turnId },
@@ -150,6 +194,9 @@ describe('relay-v1 zero-model contract', () => {
       if (epoch > 0) {
         expect(summary.length).toBeLessThan(6_000);
         expect(summary).toContain('## Pending handoff reviews');
+        const pending = summary.split('## Pending handoff reviews\n')[1]!.split(/^## /m)[0]!;
+        expect(pending.match(/HistoryRead \{turn:\d+\}/g)).toHaveLength(4);
+        expect(pending).toContain(`HistoryRead {turn:${84 + epoch}}`);
         expect(summary).not.toContain('chat-23:');
       }
       const shape = buildContextCompactionShape(history, { summary, compactedCount: history.length, tokensBefore: 1_000 });

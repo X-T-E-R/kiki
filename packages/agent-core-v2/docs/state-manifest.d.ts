@@ -10372,6 +10372,7 @@ export interface AgentStateSnapshot {
       readonly length: number;
       readonly tokens: number;
       readonly measured: boolean;
+      readonly rearmTokens?: number;
     }[];
     readonly tokens: number;
   };
