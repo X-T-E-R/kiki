@@ -284,8 +284,22 @@ export function buildRoster(input: RosterInput): RosterModel {
 
     // Merge remote server-search hits (deduped by agentId) when searching.
     if (needle !== '' && extraNodes !== undefined && extraNodes.length > 0) {
+      // Search is session-wide. The local traversal's seen set includes the
+      // root and transparent branches. Admit cold hits only with a path to it.
+      const remoteById = new Map(extraNodes.map((node) => [node.agentId, node]));
+      const inScope = (node: AgentTreeNode) => {
+        if (rootId === MAIN_AGENT_ID || seen.has(node.agentId)) return true;
+        const visited = new Set<string>();
+        let id: string | undefined = node.agentId;
+        while (id !== undefined && !visited.has(id)) {
+          if (seen.has(id)) return true;
+          visited.add(id);
+          id = (forest.byId[id] ?? remoteById.get(id))?.parentAgentId;
+        }
+        return false;
+      };
       for (const remote of extraNodes) {
-        if (remote.agentId === rootId || isConversationBranchNode(remote) || matchedIds.has(remote.agentId)) continue;
+        if (remote.agentId === rootId || isConversationBranchNode(remote) || matchedIds.has(remote.agentId) || !inScope(remote)) continue;
         const bucket = rosterBucket(remote, waiting);
         if (filter !== 'all' && bucket !== filter) continue;
         matchedIds.add(remote.agentId);

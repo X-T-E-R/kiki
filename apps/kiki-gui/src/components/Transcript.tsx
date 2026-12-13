@@ -160,6 +160,7 @@ import { useEmbedMode } from '../embed/embedContext';
 import { anySignal } from '../lib/abortSignal';
 import {
   locateInTimeline,
+  blockIdForMessage,
   normalizeTurnId,
   registerTimelineLocator,
   timelineBecameVisible,
@@ -5058,9 +5059,11 @@ const TranscriptBody = memo(function TranscriptBody({
       const { blocks, turns, subagents } = locateIndexFor(virtualNodesRef.current);
       switch (target.kind) {
         case 'block':
-          return blocks.has(target.blockId) ? { ...blocks.get(target.blockId)!, blockId: target.blockId } : undefined;
-        case 'annotation':
-          return blocks.has(target.blockId) ? { ...blocks.get(target.blockId)!, blockId: target.blockId } : undefined;
+        case 'annotation': {
+          const blockId = blocks.has(target.blockId) || target.kind === 'annotation'
+            ? target.blockId : blockIdForMessage(stateRef.current.blocks, target.blockId);
+          return blockId && blocks.has(blockId) ? { ...blocks.get(blockId)!, blockId } : undefined;
+        }
         case 'turn': {
           const normalized = normalizeTurnId(target.turnId);
           if (turnHint !== undefined) {

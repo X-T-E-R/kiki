@@ -10,6 +10,7 @@ import type { Session } from '@kiki/protocol';
 import { resetLayoutPreferencesForTests } from '@kiki/session-core/settings';
 import { ApiError } from '@kiki/session-core/transport';
 import { I18nProvider } from '../i18n';
+import * as away from '../lib/awayNotify';
 import type { MediaPreviewApi } from './mediaPreviewContext';
 import { readTimelineView, writeTimelineView } from './message/messageViewMode';
 import { SessionRouteView, SessionTitle } from './SessionView';
@@ -24,6 +25,7 @@ const { opened, fixture } = vi.hoisted(() => ({
     session: undefined as Session | undefined,
     blocks: [] as import('@kiki/session-core/session').SessionViewState['blocks'],
     notify: () => {},
+    pending: 'none' as 'none' | 'approval' | 'question',
     partialPrompts: false,
     readMediaPreview: vi.fn(),
     loadEditAttachments: undefined as import('./Transcript').TranscriptRowActions['loadEditAttachments'],
@@ -72,14 +74,14 @@ vi.mock('@kiki/session-core/session', async (importOriginal) => {
       return () => { this.listeners.delete(listener); };
     };
     readonly subscribeInterruptedPrompt = () => () => {};
-    readonly subscribeAgent = () => () => {};
+    readonly subscribeAgent = (agentId: string, listener: () => void) => agentId === 'main' ? this.subscribe(listener) : () => {};
     readonly getState: () => ReturnType<typeof actual.createViewState>;
     readonly getAgentState: () => ReturnType<typeof actual.createViewState>;
     private state: ReturnType<typeof actual.createViewState>;
     constructor(_sessions: unknown, _view: unknown, sessionId: string) {
       this.sessionId = sessionId;
       const buildState = () => {
-        const next = { ...actual.createViewState(sessionId), session: fixture.session, blocks: fixture.blocks };
+        const next = { ...actual.createViewState(sessionId), session: fixture.session, blocks: fixture.blocks, pendingInteraction: fixture.pending };
         if (fixture.partialPrompts) {
           next.globalCoverage = {
             version: 1,
@@ -282,6 +284,29 @@ async function mountAt(width: 'narrow' | 'priority' | 'wide', railOpenByDefault 
   };
   return { host, rail, toggle, rerender, unmount };
 }
+
+it.each(['approval', 'question'] as const)('reports a raw %s request ID to the away deep link', async (kind) => {
+  const report = vi.spyOn(away, 'reportAttention').mockImplementation(() => {});
+  const view = await mountAt('wide');
+  try {
+    const raw = `${kind}-42`;
+    const originAgentId = 'worker';
+    const request = { session_id: 'session-a', created_at: '2026-01-01T00:00:00.000Z' };
+    fixture.pending = kind;
+    fixture.blocks = [kind === 'question'
+      ? { id: `question-${raw}`, kind, originAgentId, request: { ...request, question_id: raw, questions: [] }, outcome: undefined }
+      : { id: `approval-${raw}`, kind, originAgentId, request: { ...request, approval_id: raw, tool_call_id: 'call',
+        tool_name: 'Read', action: 'Read', tool_input_display: undefined, expires_at: '2026-01-02T00:00:00.000Z' }, resolution: undefined }];
+    await act(async () => { fixture.notify(); });
+    const event = report.mock.calls.flatMap(([events]) => events).find((item) => item.kind === kind)!;
+    expect(away.notificationRoute({ type: 'single', event })).toBe(`/s/session-a/agent/worker?interaction=${raw}`);
+  } finally {
+    fixture.pending = 'none';
+    fixture.blocks = [];
+    report.mockRestore();
+    await view.unmount();
+  }
+});
 
 async function mountTitleWithoutRail() {
   const onEditingChange = vi.fn();

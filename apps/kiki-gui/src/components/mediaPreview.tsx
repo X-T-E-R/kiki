@@ -223,6 +223,8 @@ export function MediaPreviewProvider({
   sessionViewState,
   agentForest,
   onOpenSubagent,
+  onActivateAgent,
+  routedAgentId,
   apiRef,
   controller,
   workspaceSessionState,
@@ -238,6 +240,9 @@ export function MediaPreviewProvider({
   sessionViewState?: SessionViewState;
   agentForest?: AgentForest;
   onOpenSubagent?: (agentId: string) => void;
+  onActivateAgent?: (agentId: string) => void;
+  /** On mobile the agent route is itself the history entry for the drawer. */
+  routedAgentId?: string;
   apiRef?: React.Ref<MediaPreviewApi>;
   controller?: SessionController | null;
   workspaceSessionState?: SessionViewState;
@@ -487,11 +492,15 @@ export function MediaPreviewProvider({
     setPositions(nextSnapshot?.positions ?? {});
   }, [previewKey, initialSnapshot, dirtyPaths, cwd]);
   const overlayStage = useMediaQuery('(max-width: 1023px)');
+  const activeTab = panelOpen ? tabsState.tabs.find((tab) => previewTabKey(tab, cwd) === tabsState.active) : undefined;
+  const activeAgentPanelId = activeTab?.kind === 'panel' ? activeTab.agentId : undefined;
+  const routeOwnsPanel = routedAgentId !== undefined && activeAgentPanelId !== undefined;
   const collapsePanel = useCallback(() => {
     setPanelOpen(false);
     setPreviewMaximized(false);
-  }, []);
-  useLayerHistory('preview-workspace', panelOpen && tabsState.tabs.length > 0 && overlayStage, collapsePanel);
+    if (routeOwnsPanel) workspaceNavigation?.openSession();
+  }, [routeOwnsPanel, workspaceNavigation]);
+  useLayerHistory('preview-workspace', panelOpen && tabsState.tabs.length > 0 && overlayStage && !routeOwnsPanel, collapsePanel);
   const revealPreview = useCallback(() => {
     setPanelOpen(true);
   }, []);
@@ -632,10 +641,10 @@ export function MediaPreviewProvider({
   const openAgentPanel = useCallback((agentId: string, title?: string) => {
     setTabsState((state) => openPreviewTab(state, { kind: 'panel', agentId, title }, cwd));
     revealPreview();
-    if (sessionId !== undefined) {
+    if (sessionId !== undefined && routedAgentId !== agentId) {
       void locateInTimeline({ kind: 'latest', respectReader: true }, { sessionId, agentId, notify: false });
     }
-  }, [cwd, sessionId, revealPreview]);
+  }, [cwd, sessionId, routedAgentId, revealPreview]);
 
   const openBuiltinSkill = useCallback((name: string) => {
     setTabsState((state) => openPreviewTab(state, { kind: 'skill', name }, cwd));
@@ -731,8 +740,9 @@ export function MediaPreviewProvider({
     setNavigation(undefined);
     const target = tabsState.tabs.find((tab) => previewTabKey(tab, cwd) === key);
     if (target?.kind === 'plugin') promoteResidentPlugin(target);
+    if (target?.kind === 'panel') onActivateAgent?.(target.agentId);
     setTabsState((state) => ({ ...state, active: key }));
-  }, [cwd, promoteResidentPlugin, tabsState.tabs]);
+  }, [cwd, onActivateAgent, promoteResidentPlugin, tabsState.tabs]);
 
   const handleMove = useCallback((key: string, targetIndex: number) => {
     setTabsState((state) => movePreviewTab(state, key, targetIndex, cwd));
@@ -759,19 +769,7 @@ export function MediaPreviewProvider({
     return () => { window.removeEventListener('beforeunload', onBeforeUnload); };
   }, [dirtyPaths.size]);
 
-  const activeAgentPanelId =
-    panelOpen && tabsState.active !== null
-      ? (tabsState.tabs.find(
-          (tab) => previewTabKey(tab, cwd) === tabsState.active && tab.kind === 'panel',
-        ) as { agentId: string } | undefined)?.agentId
-      : undefined;
-  const activePluginTab =
-    panelOpen && tabsState.active !== null
-      ? tabsState.tabs.find(
-          (tab): tab is Extract<PreviewTab, { kind: 'plugin' }> =>
-            previewTabKey(tab, cwd) === tabsState.active && tab.kind === 'plugin',
-        )
-      : undefined;
+  const activePluginTab = activeTab?.kind === 'plugin' ? activeTab : undefined;
   const activePluginPanelKey =
     activePluginTab !== undefined
       ? `${activePluginTab.pluginId}:${activePluginTab.panelId}`

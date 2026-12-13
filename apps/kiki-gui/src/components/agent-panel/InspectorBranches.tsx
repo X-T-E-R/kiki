@@ -242,10 +242,13 @@ export const InspectorBranches = memo(function InspectorBranches({
   const [mergedOpen, setMergedOpen] = useState(focusedIsMerged);
   const [showAllMerged, setShowAllMerged] = useState(false);
 
-  const showMergedList = !hasOpen || mergedOpen || focusedIsMerged;
+  const showMergedList = !hasOpen || mergedOpen;
   const { visibleMerged, hiddenMergedCount } = useMemo(() => {
     const merged = branches.merged;
-    if (!showMergedList) return { visibleMerged: [] as readonly AgentTreeNode[], hiddenMergedCount: merged.length };
+    if (!showMergedList) {
+      const current = merged.filter((node) => node.agentId === focusedAgentId);
+      return { visibleMerged: current, hiddenMergedCount: merged.length - current.length };
+    }
     if (showAllMerged || merged.length <= MERGED_BRANCH_INLINE_LIMIT) {
       return { visibleMerged: merged, hiddenMergedCount: 0 };
     }
@@ -282,7 +285,7 @@ export const InspectorBranches = memo(function InspectorBranches({
           />
         );
       })}
-      {hasOpen && branches.merged.length > 0 ? (
+      {hasOpen && branches.merged.length > (focusedIsMerged ? 1 : 0) ? (
         <button
           type="button"
           data-branches-more
@@ -294,7 +297,7 @@ export const InspectorBranches = memo(function InspectorBranches({
           <span className="min-w-0 flex-1 truncate">
             {showMergedList
               ? t('rail.branches.hideMerged')
-              : `${t('rail.branches.status.merged')} · ${branches.merged.length}`}
+              : `${t('rail.branches.status.merged')} · ${hiddenMergedCount}`}
           </span>
         </button>
       ) : null}

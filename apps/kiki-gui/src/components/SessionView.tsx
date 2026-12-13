@@ -27,7 +27,7 @@ import {
   type EmbedContextOwnership,
 } from '../embed/embedContextState';
 
-import { AgentWorkspace, countPendingInteractions, HEADER_ICON_BUTTON, PanelIcon, ResyncStatusBanner, sendNowNotice, sendNowQueuedNotice, useAgentWorkspaceCore, WorkspaceHeader, type AgentWorkspaceNavigation } from './agent-workspace';
+import { AgentWorkspace, HEADER_ICON_BUTTON, PanelIcon, ResyncStatusBanner, sendNowNotice, sendNowQueuedNotice, useAgentWorkspaceCore, WorkspaceHeader, type AgentWorkspaceNavigation } from './agent-workspace';
 import { ConfirmDialog } from './ConfirmDialog';
 import { NavBackButton } from './NavBackButton';
 import { PhoneRemoteSpaceLine } from './PageChrome';
@@ -57,7 +57,7 @@ import {
 import { QueueHeaderSummary, QueueStrip } from './QueueStrip';
 import { SubmissionRecovery } from './SubmissionRecovery';
 import { AdmissionScope, filterIngressForAgent, useAdmissionScope, withAdmissionUserBlocks, withOptimisticUserBlock } from './timeline/AdmissionLine';
-import { RightRail } from './RightRail';
+import { WorkspaceInspector } from './agent-workspace/WorkspaceInspector';
 import { ModelSwitchDialog } from './model-switch/ModelSwitchDialog';
 import { canFaithfullyRetryUserBlock } from './timeline/TurnTailSurface';
 import { ModelSwitchActionsContext } from './model-switch/ModelSwitchNotice';
@@ -100,7 +100,7 @@ import {
   type ForkOriginSummary,
   type SessionForkLineage,
 } from './fork/forkLineageModel';
-import { waitingAgentIds as collectWaitingAgentIds } from './rail-variants/model';
+import { pendingId, waitingAgentIds as collectWaitingAgentIds } from './rail-variants/model';
 import {
   contentSegmentKey,
   isSessionRemainderRef,
@@ -174,7 +174,6 @@ import {
   type ApprovalBlock,
   type QuestionBlock,
   type AssistantBlock,
-  type SubagentBlock,
   type UserBlock,
 } from '@kiki/session-core/session';
 import { sessionAttentionCursor, shortCwd, type SessionListData } from '@kiki/session-core/sessions';
@@ -205,10 +204,8 @@ import { invalidateAgentProfileCatalogs } from '../lib/agentProfileCatalog';
 import { API_CODES, ApiError, isSessionNotFoundMessage, isUnconfirmedTransportError, type ModelSwitchMode, type UpdateAgentGoalInput } from '../lib/client';
 import { isMediaPreviewUnavailable } from './mediaParts';
 import { invalidatePluginQueries } from '../lib/pluginFreshness';
-import { locateSpawnTarget } from '../lib/timelineLocate';
 import { activeFindHost } from '../lib/timelineFind';
 import { getCurrentVisit } from '../lib/navHistory';
-import { useTimelineNavigation } from '../lib/useTimelineNavigation';
 import { EphemeralBar, TemporaryMark } from './EphemeralBar';
 import { PrivateMark } from './PrivateSessionOption';
 import { isSubagentSession } from './room/threadRooms';
@@ -2313,12 +2310,6 @@ export function agentDetailPath(sessionId: string, agentId: string, target?: str
   return `${placeRoutePrefix(target)}/s/${sessionId}/agent/${encodeURIComponent(agentId)}`;
 }
 
-/**
- * Focus bridge — one `useMediaPreview()` consumer rendered inside
- * MediaPreviewProvider, reporting the active agent panel tab up to this view.
- * The provider owns tab state, and the shared right rail renders above it,
- * so the focus travels through a callback instead of context re-entry.
- */
 /** Focus an agent's preview tab once it has rendered (a few frames at most). */
 function focusAgentTabWhenMounted(agentId: string, framesLeft = 10): void {
   requestAnimationFrame(() => {
@@ -2420,10 +2411,6 @@ const SessionWorkspace = memo(function SessionWorkspace({
   const terminalAvailable = terminalCapabilityAvailable(meta.capabilities);
   const { t, tp, locale } = useI18n();
   const navigate = useNavigate();
-  // Explicit in-page jumps ("在时间线中查看", 派发处, a note's passage) are
-  // visits of their own, so the return arrow can undo them; plain scrolling,
-  // find and filter changes never come through here.
-  const navigateTimeline = useTimelineNavigation();
   const location = useLocation();
   const sessionPathRef = useRef(location.pathname);
   sessionPathRef.current = location.pathname;
@@ -2616,11 +2603,10 @@ const SessionWorkspace = memo(function SessionWorkspace({
   const railIsOverlay = isNarrowScreen || maximizedRailYielded;
   const overlayRailOpen = railIsOverlay && railOpen;
   const previewCoversMain = isNarrowScreen || previewMaximized;
-  // Focused panel-tab agent: the active agent panel tab in the preview
-  // workspace, reported up by the bridge below. This is the shared right
-  // rail's owner when the user is looking at an embedded subagent view — the
-  // routed agent page (selectedAgentId) owns the rail through AgentWorkspace.
-  const [panelFocusAgent, setPanelFocusAgent] = useState<string | undefined>(undefined);
+  const surfaceAgentId = selectedAgentId ?? MAIN_AGENT_ID;
+  const [focusedAgentId, setFocusedAgentId] = useState<string>();
+  const inspectSurface = useCallback(() => { setFocusedAgentId(undefined); }, []);
+  useLayoutEffect(inspectSurface, [inspectSurface, surfaceAgentId, sessionId]);
   const [permissionOverride, setPermissionOverride] = useState<PermissionMode | undefined>(
     restoredComposer.permissionMode ?? initialOptionsRef.current.permissionMode,
   );
@@ -3337,11 +3323,6 @@ const SessionWorkspace = memo(function SessionWorkspace({
   useEffect(() => {
     controller?.setFocusedAgent(selectedAgentId ?? MAIN_AGENT_ID);
   }, [controller, selectedAgentId]);
-  useEffect(() => {
-    if (controller === null || panelFocusAgent === undefined || typeof controller.retainAgentView !== 'function') return;
-    controller.retainAgentView('session-rail-focus', panelFocusAgent, 'turn');
-    return () => { controller.releaseAgentView('session-rail-focus'); };
-  }, [controller, panelFocusAgent]);
 
   // The sessions list lives in App (single owner, page-1 polling); this view
   // only merges the polled record for ITS session into the live controller.
@@ -5342,91 +5323,15 @@ boundExecution,
     ],
   );
 
-  // ---- shared-rail focus (panel-tab subagent) ----
-  // The routed agent page owns the rail through AgentWorkspace; when the user
-  // is instead looking at an embedded agent panel tab, the main view's shared
-  // rail retargets at that agent: same rail, this subagent's task/nav chapters
-  // and identity badge. Data comes from the same channel AgentWorkspace reads
-  // — the parent transcript's spawning card, plus the agent's own live view
-  // for the pending-interaction count.
-  const panelFocusBlock = useMemo(
-    () =>
-      panelFocusAgent === undefined
-        ? undefined
-        : state.blocks.find(
-            (block): block is SubagentBlock =>
-              block.kind === 'subagent' && block.subagentId === panelFocusAgent,
-          ),
-    [state.blocks, panelFocusAgent],
-  );
-  const subscribePanelAgent = useCallback(
-    (listener: () => void) =>
-      controller === null || panelFocusAgent === undefined
-        ? () => {}
-        : controller.subscribeAgent(panelFocusAgent, listener),
-    [controller, panelFocusAgent],
-  );
-  const panelAgentState = useSyncExternalStore(
-    subscribePanelAgent,
-    () => (controller !== null && panelFocusAgent !== undefined ? controller.getAgentState(panelFocusAgent) : emptyView),
-  );
-  const panelFocusPendingCount = useMemo(
-    () => countPendingInteractions(panelAgentState.blocks),
-    [panelAgentState.blocks],
-  );
-  const handlePanelFocusJumpToSpawn = useCallback(() => {
-    if (panelFocusAgent === undefined) return;
-    const parentId = forest.byId[panelFocusAgent]?.parentAgentId ?? panelFocusBlock?.parentAgentId;
-    // Both branches name the same thing — the parent's timeline AND this
-    // child's spawning card — and both are one explicit visit, so the arrow
-    // returns to what the reader was looking at before the jump.
-    const spawn = locateSpawnTarget(sessionId, panelFocusAgent, parentId ?? MAIN_AGENT_ID);
-    navigateTimeline(spawn.target, { ...spawn.options, route: spawn.route });
-  }, [panelFocusAgent, panelFocusBlock, forest, navigateTimeline, sessionId]);
-  const focusSubagent =
-    panelFocusAgent === undefined
-      ? undefined
-      : {
-          agentId: panelFocusAgent,
-          block: panelFocusBlock,
-          pendingInteractionCount: panelFocusPendingCount,
-          onJumpToSpawn: handlePanelFocusJumpToSpawn,
-        };
-  // Panel-focus rail state: the background-task bar lists only the focused
-  // agent's own tasks (registered on its parent's task service), and the
-  // cancel/detail owner scope is that agent — mixing main-session tasks in
-  // would stop/detail them against the wrong service (task-not-found) and
-  // read as foreign entries under the "X's panel" badge. Main focus keeps the
-  // session-wide set unchanged.
-  const focusTaskOwner = panelFocusAgent;
-  // The inspector's now / needs-you / recent chapters read the focused
-  // agent's own blocks and run state too; the session record stays main's.
-  const focusState = useMemo(
-    () =>
-      panelFocusAgent === undefined
-        ? state
-        : {
-            ...state,
-            tasks: panelAgentState.tasks,
-            blocks: panelAgentState.blocks,
-            busy: panelAgentState.busy,
-            model: panelAgentState.model,
-            thinkingEffort: panelAgentState.thinkingEffort,
-          },
-    [panelFocusAgent, panelAgentState, state],
-  );
-  // Inspector follows the user's focus (inspectorFocus.ts): click / keyboard
-  // focus into main's column pins main; into a subagent card, tree node or
-  // embedded pane pins that subagent. Hover only peeks. The routed agent page
-  // owns its own rail, so tracking runs on the main view only.
-  const forestRef = useRef(forest);
-  forestRef.current = forest;
-  const isKnownAgent = useCallback((agentId: string) => forestRef.current.byId[agentId] !== undefined, []);
+  // Both main and routed agents share one focus tracker. Clearing a peek
+  // returns the inspector to the center without changing the route.
+  const pinAgent = useCallback((id: string | undefined) => {
+    setFocusedAgentId(id === surfaceAgentId ? undefined : id);
+  }, [surfaceAgentId]);
   useInspectorFocusTracking({
-    onPin: setPanelFocusAgent,
-    isKnown: isKnownAgent,
+    onPin: pinAgent,
+    isKnown: (id) => forest.byId[id] !== undefined,
   });
-  const inspectMain = useCallback(() => { setPanelFocusAgent(undefined); }, []);
   const openFileInPreview = useCallback((path: string) => { previewRef.current?.openFile(path); }, []);
   const openImageInPreview = useCallback((src: string, name: string) => { previewRef.current?.openImage(src, name); }, []);
 
@@ -5788,7 +5693,7 @@ boundExecution,
     reportAttention([{ sessionId, kind: pending, title: sessionTitle,
       spaceKey: notificationSpaceKey,
       agentId: interaction?.originUnknown === true ? undefined : interaction?.originAgentId,
-      interactionId: interaction?.originUnknown === true ? undefined : interaction?.id }]);
+      interactionId: interaction === undefined || interaction.originUnknown === true ? undefined : pendingId(interaction) }]);
   }, [sessionId, sessionTitle, spaceKey, localSpaceKey, state.pendingInteraction, state.blocks]);
   // The first tail seen on open is history, not news.
   const lastTurnTailRef = useRef<string | null | undefined>(undefined);
@@ -6726,21 +6631,20 @@ boundExecution,
   ]);
   const mainRailNode = useMemo(() => (
     controller !== null && railOpen ? (
-      <RightRail
-        className={`app-rail ${railOpen ? 'open' : ''}`}
-        state={focusState} forest={forest} selectedAgentId={panelFocusAgent}
-        subagent={focusSubagent} taskOwnerAgentId={focusTaskOwner}
+      <WorkspaceInspector
+        controller={controller} sessionState={state} state={state} forest={forest} className="app-rail open"
+        surfaceAgentId={MAIN_AGENT_ID} focusedAgentId={focusedAgentId}
         onCancelTask={handleCancelTask} onStopAgentTask={stopAgentTask}
         onOpenSubagent={openAgent} onClose={closeRail}
-        onInspectMain={inspectMain} onOpenFile={openFileInPreview}
+        onInspectSurface={inspectSurface} onOpenFile={openFileInPreview}
         onReviewPending={reviewPending}
         onSearchSubagents={searchSubagents}
         sessionPending={trayItems} onResolveApproval={mainTimelineActions.resolveApproval}
       />
     ) : null
   ), [
-    controller, railOpen, focusState, forest, panelFocusAgent, focusSubagent, focusTaskOwner,
-    handleCancelTask, stopAgentTask, openAgent, closeRail, inspectMain, openFileInPreview,
+    controller, railOpen, state, forest, focusedAgentId,
+    handleCancelTask, stopAgentTask, openAgent, closeRail, inspectSurface, openFileInPreview,
     reviewPending, searchSubagents, trayItems, mainTimelineActions.resolveApproval,
   ]);
   const mainWorkspaceAdapter = useMemo(() => ({
@@ -6758,15 +6662,19 @@ boundExecution,
       sessionViewState={state}
       agentForest={forest}
       onOpenSubagent={openAgent}
+      onActivateAgent={pinAgent}
       apiRef={previewRef}
       controller={controller}
       workspaceNavigation={agentWorkspaceNavigation}
       onCancelTask={handleCancelTask}
       onStopAgentTask={stopAgentTask}
     >
+      <PreviewFocusBridge onFocusedAgent={pinAgent} />
       {routedSubagent ? (
         <AgentWorkspace
           target={{ sessionId, agentId: selectedAgentId }}
+          focusedAgentId={focusedAgentId}
+          onInspectSurface={inspectSurface}
           controller={controller}
           sessionState={state}
           forest={forest}
@@ -6784,9 +6692,7 @@ boundExecution,
           locateSpawnInMenu
         />
       ) : (
-        <>
-          <PreviewFocusBridge onFocusedAgent={setPanelFocusAgent} />
-          <ModelSwitchActionsContext.Provider value={modelSwitchActions}>
+        <ModelSwitchActionsContext.Provider value={modelSwitchActions}>
           <MessageViewContext.Provider value={messageViewContext}>
           <InteractionPlacementContext.Provider value={interactionPlacement}>
           <AdmissionScope value={admissionScope}>
@@ -6809,8 +6715,7 @@ boundExecution,
           </InteractionPlacementContext.Provider>
           </MessageViewContext.Provider>
           <ModelSwitchDialog {...mainCore.modelSwitchDialogProps} />
-          </ModelSwitchActionsContext.Provider>
-        </>
+        </ModelSwitchActionsContext.Provider>
       )}
       {slots.footer !== null && terminalOpen && currentTerminalManager !== null
         ? createPortal(

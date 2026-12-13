@@ -40,6 +40,8 @@ export interface RailProps {
   state: SessionViewState;
   forest: AgentForest;
   selectedAgentId?: string;
+  surfaceAgentId?: string;
+  sessionBlocks?: SessionViewState['blocks'];
   subagent?: SubagentRailContext;
   taskOwnerAgentId?: string;
   onClose?: () => void;
@@ -51,15 +53,11 @@ export interface RailProps {
    */
   onStopAgentTask?: (ownerAgentId: string, taskId: string) => Promise<void>;
   onOpenSubagent: (agentId: string) => void;
-  /** Heading's "← Main agent" — hand the inspector back to main. */
-  onInspectMain?: () => void;
+  /** Reset a peek without navigating away from the center conversation. */
+  onInspectSurface?: () => void;
   /** Needs-you Review: focus the item where it is answered. */
   onReviewPending?: (kind: 'approval' | 'question', id: string) => void;
-  /**
-   * Every pending approval / question in the session, from any agent depth.
-   * With it the rail leads with one Needs you block in every focus; without
-   * it (the routed agent page) Now lists the focused agent's own items.
-   */
+  /** Session or inspected subtree, including pending requests from deeper agents. */
   sessionPending?: readonly (ApprovalBlock | QuestionBlock)[];
   /** In-place yes/no for a bubbled approval (session-scoped resolve). */
   onResolveApproval?: (approvalId: string, decision: 'approved' | 'rejected') => Promise<void>;

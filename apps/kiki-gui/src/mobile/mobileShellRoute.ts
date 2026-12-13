@@ -1,4 +1,5 @@
 import { parsePath } from 'react-router-dom';
+import type { ActivityThreadTarget } from '../components/activity/ActivityInlineDecisionStrip';
 import { parsePlaceRoute, placeHrefForSpaceKey, stripPlacePrefix } from '../lib/placeRoutes';
 
 export const MOBILE_ROOT_PATH = '/m';
@@ -26,9 +27,13 @@ export function isMobileChatPath(pathname: string): boolean {
   return pathname.startsWith(`${MOBILE_ROOT_PATH}/c/`);
 }
 
-export function mobileChatPath(spaceKey: string, sessionId: string): string {
+export function mobileChatPath(spaceKey: string, sessionId: string, target?: ActivityThreadTarget): string {
   const safeSpace = spaceKey.trim() === '' ? 'local' : spaceKey;
-  return `${MOBILE_ROOT_PATH}/c/${encodeURIComponent(safeSpace)}/${encodeURIComponent(sessionId)}`;
+  const params = new URLSearchParams();
+  if (target?.agentId && target.agentId !== 'main') params.set('agent', target.agentId);
+  if (target?.interactionId) params.set('interaction', target.interactionId);
+  const base = `${MOBILE_ROOT_PATH}/c/${encodeURIComponent(safeSpace)}/${encodeURIComponent(sessionId)}`;
+  return params.size > 0 ? `${base}?${params}` : base;
 }
 
 export function desktopWorkbenchPath(sessionId?: string, spaceKey = 'main', search = ''): string {

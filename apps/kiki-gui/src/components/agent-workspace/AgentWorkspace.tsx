@@ -15,7 +15,7 @@
  */
 
 import { randomUuid } from '@kiki/session-core/util';
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode, type RefObject } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { Drawer } from '@base-ui/react/drawer';
 import { useQueryClient } from '@tanstack/react-query';
@@ -42,11 +42,9 @@ import {
 } from '@kiki/session-core/composer';
 import {
   agentPath,
-  createViewState,
   filterBlocksToDirectChildren,
   MAIN_AGENT_ID,
   SendNowError,
-  sessionAgentForest,
   sessionHasStartedConversation,
   type AgentForest,
   type AgentTreeNode,
@@ -92,7 +90,7 @@ import { ActiveDraftKeyProvider } from '../mediaParts';
 import { MediaPreviewContext, useMediaPreview, type MediaPreviewApi } from '../mediaPreviewContext';
 import { SubmissionRecovery } from '../SubmissionRecovery';
 import { ConversationDockColumn } from '../ConversationDockColumn';
-import { RightRail } from '../RightRail';
+import { WorkspaceInspector } from './WorkspaceInspector';
 import { SelectionQuoteButton, type SelectionQuoteHandle } from '../SelectionQuoteButton';
 import { useTimelineContextMenu } from '../TimelineContextMenu';
 import { Transcript } from '../Transcript';
@@ -106,7 +104,7 @@ import {
 } from '../timeline/AdmissionLine';
 import { TranscriptDetailProvider, type TranscriptEntityKind } from '../transcriptDetail';
 import { ResyncStatusBanner } from './ResyncStatusBanner';
-import { agentContinuationAvailable } from './useAgentTimeline';
+import { agentContinuationAvailable, useParentAgentState } from './useAgentTimeline';
 export { agentContinuationAvailable };
 import {
   restoreSentAnnotations,
@@ -169,6 +167,8 @@ export interface AgentWorkspaceProps {
   readonly forest: AgentForest;
   readonly navigation: AgentWorkspaceNavigation;
   readonly railOpen: boolean;
+  readonly focusedAgentId?: string;
+  readonly onInspectSurface?: () => void;
   /** True where the rail floats over the conversation. Below lg the rail is
    * that overlay layer itself (full-screen on a phone); the shell still passes
    * false — the drawer's own styles carry it. */
@@ -467,7 +467,6 @@ export function resolveRunningSubagentTask(input: {
   };
 }
 
-const emptyAgentView = createViewState('');
 
 /**
  * A routed agent may be absent from the session's recent roster while its
@@ -860,6 +859,8 @@ function ChildAgentWorkspace({
   forest,
   navigation,
   railOpen,
+  focusedAgentId,
+  onInspectSurface,
   railIsOverlay,
   onToggleRail,
   onCloseRail,
@@ -931,7 +932,9 @@ function ChildAgentWorkspace({
   const [externalBindingSetting, setExternalBindingSetting] = useState<{ model: string; thinking?: string }>();
 
   const selectedNode = forest.byId[agentId];
-  const selectedSubagent = sessionState.blocks.find(
+  const parentAgentId = selectedNode?.parentAgentId ?? controller?.getForest()?.byId[agentId]?.parentAgentId ?? MAIN_AGENT_ID;
+  const parentAgentState = useParentAgentState(controller, parentAgentId, sessionState, transcriptVisible);
+  const selectedSubagent = parentAgentState.blocks.find(
     (block): block is SubagentBlock =>
       block.kind === 'subagent' && block.subagentId === agentId,
   );
@@ -951,37 +954,9 @@ function ChildAgentWorkspace({
     || (selectedNode === undefined && selectedSubagent === undefined && /^branch[-_]/i.test(agentId));
   const reportedExecutorId = selectedNode?.executorId ?? selectedSubagent?.executorId ?? (initialIsBranch ? 'native' : undefined);
 
-  const parentAgentId =
-    (controller?.getForest() ?? sessionAgentForest(sessionState)).byId[agentId]?.parentAgentId;
-  const subscribeParentAgent = useCallback(
-    (listener: () => void) =>
-      controller === null || !transcriptVisible || parentAgentId === undefined || parentAgentId === MAIN_AGENT_ID
-        ? () => {}
-        : controller.subscribeAgent(parentAgentId, listener),
-    [controller, parentAgentId, transcriptVisible],
-  );
-  const parentAgentState = useSyncExternalStore(subscribeParentAgent, () =>
-    controller !== null && parentAgentId !== undefined && parentAgentId !== MAIN_AGENT_ID
-      ? controller.getAgentState(parentAgentId)
-      : emptyAgentView,
-  );
-
-  // A nested agent's parent is held at `turn` for the parent's task list (the
-  // stop control); main's tasks need no lease because the session holds main at
-  // `turn`, and this agent's own `delta`/`off` lease is owned by `useAgentTimeline`.
-  const leaseId = useId();
-  const workspaceViewId = `workspace:${sessionId}:${agentId}:${leaseId}`;
-  const nestedParentId = parentAgentId !== undefined && parentAgentId !== MAIN_AGENT_ID ? parentAgentId : undefined;
-  useEffect(() => {
-    if (controller === null || nestedParentId === undefined || !transcriptVisible || typeof controller.retainAgentView !== 'function') return;
-    const parentViewId = `${workspaceViewId}:parent`;
-    controller.retainAgentView(parentViewId, nestedParentId, 'turn');
-    return () => { controller.releaseAgentView?.(parentViewId); };
-  }, [controller, workspaceViewId, nestedParentId, transcriptVisible]);
-
-  const parentModel = nestedParentId !== undefined ? parentAgentState.model : sessionState.model;
-  const parentThinkingEffort = nestedParentId !== undefined ? parentAgentState.thinkingEffort : sessionState.thinkingEffort;
-  const parentPermissionMode = nestedParentId !== undefined ? parentAgentState.permissionMode : sessionState.permissionMode;
+  const parentModel = parentAgentState.model;
+  const parentThinkingEffort = parentAgentState.thinkingEffort;
+  const parentPermissionMode = parentAgentState.permissionMode;
   const executorCatalog = useExecutorCatalog();
   const canSteerChildNow =
     controller !== null && typeof controller.sendPromptNow === 'function';
@@ -2113,12 +2088,15 @@ function ChildAgentWorkspace({
         />
       </div>}
       rail={railOpen ? (
-        <RightRail
+        <WorkspaceInspector
+          controller={controller} sessionState={sessionState} surfaceAgentId={agentId}
+          focusedAgentId={focusedAgentId} onInspectSurface={onInspectSurface}
+          onOpenFile={(path) => { (ambientMediaPreview ?? effectivePreviewRef.current)?.openFile(path); }}
+          onResolveApproval={timelineActions.resolveApproval}
           className={`app-rail ${railOpen ? 'open' : ''}`} state={agentState} forest={forest}
-          selectedAgentId={agentId}
           subagent={{ agentId, block: selectedSubagent,
             pendingInteractionCount: agentPendingInteractionCount, onJumpToSpawn: timelineActions.jumpToSpawn }}
-          taskOwnerAgentId={agentId} onCancelTask={onCancelTask}
+          onCancelTask={onCancelTask}
           onStopAgentTask={onStopAgentTask} onOpenSubagent={navigation.openAgent}
           onSearchSubagents={searchSubagents}
           onClose={onCloseRail}

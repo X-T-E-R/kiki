@@ -248,14 +248,17 @@ function withoutUnhandledActions(
   items: readonly SlashItem[],
   canAskSideQuestion: boolean,
   canOpenBranch: boolean,
+  subagent: boolean,
 ): readonly SlashItem[] {
   return items.filter((item) => {
     if (item.action === 'btw') return canAskSideQuestion;
     if (item.action === 'branch') return canOpenBranch;
+    if (subagent && item.action !== undefined && MAIN_ONLY_COMMANDS.has(item.action)) return false;
     return true;
   });
 }
 
+const MAIN_ONLY_COMMANDS = new Set(['undo', 'compact', 'fork', 'goal']);
 const MENTION_DEBOUNCE_MS = 250;
 const CATALOG_RETRY_INTERVAL_MS = 30_000;
 /**
@@ -1892,7 +1895,7 @@ function ComposerFull({
     staleTime: 60_000,
     retry: false,
   });
-  const skills = skillsQuery.data?.skills ?? [];
+  const skills = useMemo(() => skillsQuery.data?.skills ?? [], [skillsQuery.data?.skills]);
   const pluginGuiSlots = usePluginGuiSlots({ sessionId, workspaceId });
   const { execute: executePluginSlotAction, busyKey: pluginSlotBusyKey } = useExecutePluginSlotAction();
   const pluginPick = usePluginPicker(sessionId, workspaceId);
@@ -1911,10 +1914,10 @@ function ComposerFull({
     }
   }, [slashMenuOpen, skillCatalogReady, skillsQuery.isStale, skillsQuery.isFetching, skillsQuery.refetch]);
 
-  const slashItems = useMemo(
-    () => withoutUnhandledActions(
+  const availableSlashItems = useCallback(
+    (catalog: typeof skills) => withoutUnhandledActions(
       withoutRefusedActions(
-        buildSlashItems(skills, {
+        buildSlashItems(catalog, {
           hasSession: sessionId !== undefined,
           pluginSlots: pluginGuiSlots.slots,
           locale,
@@ -1923,9 +1926,11 @@ function ComposerFull({
       ),
       onSideQuestion !== undefined,
       onOpenBranch !== undefined,
+      variant === 'subagent',
     ),
-    [skills, sessionId, pluginGuiSlots.slots, locale, engine, onSideQuestion, onOpenBranch],
+    [sessionId, pluginGuiSlots.slots, locale, engine, onSideQuestion, onOpenBranch, variant],
   );
+  const slashItems = useMemo(() => availableSlashItems(skills), [availableSlashItems, skills]);
   const skillMenuItems = useMemo(() => slashItems.filter((item) => item.kind === 'skill'), [slashItems]);
   // Pre-compute lowercase slash search entries once per `slashItems` identity
   // so typing in `/` across 1,000+ skills filters in O(N) with zero sorting.
@@ -2448,13 +2453,13 @@ function ComposerFull({
     return subscribeComposerInserts(sessionId, (snippet) => insertAtCaretRef.current(snippet));
   }, [sessionId, variant]);
 
-  const pluginPromptInsertRef = useRef<(request: PluginPromptInsertRequest) => boolean>(() => false);
-  pluginPromptInsertRef.current = (request: PluginPromptInsertRequest) => {
+  const pluginPromptInsertRef = useRef<(request: PluginPromptInsertRequest, replace?: boolean) => boolean>(() => false);
+  pluginPromptInsertRef.current = (request, replace = false) => {
     if (disabled || queueEditing || messageEditing || composingRef.current) return false;
     const interpolated = interpolatePluginPromptText(request.text, request.args);
     if (interpolated.trim() === '') return false;
     if (request.submit === true) {
-      if (turnInFlightRef.current || pendingAttachments || selectionBlocked || ssh.pending || slashCatalogPendingRef.current) {
+      if (sendDisabled || turnInFlightRef.current || pendingAttachments || selectionBlocked || ssh.pending || slashCatalogPendingRef.current) {
         return false;
       }
       setMenu(null);
@@ -2466,7 +2471,7 @@ function ComposerFull({
       return true;
     }
     const separator = text === '' || /\s$/.test(text) ? '' : '\n';
-    const nextText = `${text}${separator}${interpolated}`;
+    const nextText = replace ? interpolated : `${text}${separator}${interpolated}`;
     pushUndoSnapshot({ text, cursor: lastCursorRef.current });
     historyIndexRef.current = null;
     applyTextChange(nextText, nextText.length);
@@ -2564,6 +2569,21 @@ function ComposerFull({
     && sendFlightsRef.current.get(flight.owner) === flight.generation
     && sendOwnerKey(sessionIdRef.current) === flight.owner;
 
+  const runPluginCommand = (item: SlashItem, args?: string) => {
+    const { pluginId, pluginAction: action } = item;
+    if (pluginId === undefined || action === undefined) return;
+    // Slash commands already have an owning composer. The session-wide insert
+    // bus is for actions outside the composer, never for a sibling workspace.
+    if (action.kind === 'insert_prompt') {
+      if (!pluginPromptInsertRef.current({ text: action.text, submit: action.submit, args }, true)) {
+        setAttachmentError(locale === 'zh' ? '当前无法插入提示词，请稍后重试。' : 'Cannot insert this prompt right now. Try again shortly.');
+      }
+      return;
+    }
+    clearDraftLocally();
+    void executePluginSlotAction({ pluginId, label: `/${item.name}`, action, sessionId, workspaceId, args }, `${pluginId}:${item.slotId ?? item.name}`);
+  };
+
   const runAction = (action: SlashActionId) => {
     switch (action) {
       case 'plan':
@@ -2623,19 +2643,7 @@ function ComposerFull({
         applyTextChange(completed.text, completed.cursor);
         return;
       }
-      clearDraftLocally();
-      if (item.pluginId !== undefined && item.pluginAction !== undefined) {
-        void executePluginSlotAction(
-          {
-            pluginId: item.pluginId,
-            label: `/${item.name}`,
-            action: item.pluginAction,
-            sessionId,
-            workspaceId,
-          },
-          `${item.pluginId}:${item.slotId ?? item.name}`,
-        );
-      }
+      runPluginCommand(item);
       return;
     }
     clearDraftLocally();
@@ -3080,20 +3088,9 @@ function ComposerFull({
           setLocalGoalArmed(false);
           return;
         }
-        if (classified.item.kind === 'plugin' && classified.item.pluginId !== undefined && classified.item.pluginAction !== undefined) {
+        if (classified.item.kind === 'plugin') {
           recordSubmission(true);
-          clearDraftLocally();
-          void executePluginSlotAction(
-            {
-              pluginId: classified.item.pluginId,
-              label: `/${classified.item.name}`,
-              action: classified.item.pluginAction,
-              sessionId,
-              workspaceId,
-              args: classified.args,
-            },
-            `${classified.item.pluginId}:${classified.item.slotId ?? classified.item.name}`,
-          );
+          runPluginCommand(classified.item, classified.args);
           return;
         }
         if (classified.item.kind === 'action' && classified.item.action !== undefined) {
@@ -3203,6 +3200,10 @@ function ComposerFull({
     setMenu(null);
     const trimmed = currentText.trim();
     const localSlash = classifySlashSubmission(slashItems, trimmed);
+    if (variant === 'subagent' && localSlash?.kind === 'unknown' && MAIN_ONLY_COMMANDS.has(localSlash.name.toLowerCase())) {
+      setAttachmentError(locale === 'zh' ? `请在主线使用 /${localSlash.name}` : `Use /${localSlash.name} in the main conversation.`);
+      return;
+    }
     const needsColdCatalog = (
       (localSlash !== null && localSlash.kind !== 'resolved') ||
       (skillActivationEnabled && hasInlineSlashCandidate(trimmed))
@@ -3228,22 +3229,7 @@ function ComposerFull({
           return;
         }
         setAttachmentError((previous) => previous === t('composer.slash.submitCatalogFailed') ? null : previous);
-        submitWithSlashItems(
-          withoutUnhandledActions(
-            withoutRefusedActions(
-              buildSlashItems(result.data.skills, {
-                hasSession: sessionId !== undefined,
-                pluginSlots: pluginGuiSlots.slots,
-                locale,
-              }),
-              engine,
-            ),
-            onSideQuestion !== undefined,
-            onOpenBranch !== undefined,
-          ),
-          true,
-          currentText,
-        );
+        submitWithSlashItems(availableSlashItems(result.data.skills), true, currentText);
       });
       return;
     }

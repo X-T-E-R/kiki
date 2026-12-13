@@ -291,7 +291,9 @@ export const Rail = memo(function Rail({
   onCancelTask,
   onStopAgentTask,
   onOpenSubagent,
-  onInspectMain,
+  onInspectSurface,
+  surfaceAgentId = MAIN_AGENT_ID,
+  sessionBlocks = state.blocks,
   onReviewPending,
   sessionPending,
   onResolveApproval,
@@ -315,8 +317,7 @@ export const Rail = memo(function Rail({
   const peekAgentId = useInspectorPeek();
   const focusedAgentId = selectedAgentId ?? MAIN_AGENT_ID;
   const isMainAgent = focusedAgentId === MAIN_AGENT_ID;
-  const sameAsCenter =
-    onInspectMain === undefined || (focusedAgentId === MAIN_AGENT_ID && subagent === undefined);
+  const sameAsCenter = focusedAgentId === surfaceAgentId;
   const isRoutedChildPage = focusedAgentId !== MAIN_AGENT_ID && sameAsCenter;
   const railScrollRef = useRef<HTMLDivElement>(null);
 
@@ -351,7 +352,7 @@ export const Rail = memo(function Rail({
   const focusedFallbackLabel = subagent?.block?.label ?? subagent?.block?.name;
   const focusedDisplayLabel = focusedNode?.label ?? (focusedFallbackLabel !== undefined && focusedFallbackLabel !== '' ? focusedFallbackLabel : focusedAgentId);
   const promote = usePromoteAgent(state.sessionId, subagent?.agentId);
-  const show = railVisibility(focusedAgentId, onInspectMain === undefined ? focusedAgentId : MAIN_AGENT_ID);
+  const show = railVisibility(focusedAgentId, surfaceAgentId);
   const backgroundTasks = useMemo(() => {
     const nonSubagent = state.tasks.filter((task) => task.kind !== 'subagent');
     const running = nonSubagent.filter((task) => task.status === 'running');
@@ -441,10 +442,11 @@ export const Rail = memo(function Rail({
     : localRosterCount;
   const showRoster = rosterCount > 0;
   const branchFoldSummaries = useMemo(
-    () => extractBranchFoldSummaries(state.blocks),
-    [state.blocks],
+    () => extractBranchFoldSummaries(sessionBlocks),
+    [sessionBlocks],
   );
-  const viewingBranch = isSessionBranchNode(focusedNode);
+  const branchId = isSessionBranchNode(forest.byId[surfaceAgentId]) ? surfaceAgentId : focusedAgentId;
+  const viewingBranch = isSessionBranchNode(forest.byId[branchId]);
   const showBranches = (!isRoutedChildPage || viewingBranch) && sessionBranches.all.length > 0;
   const showTerminateAll = show.stopAll && onStopAgentTask !== undefined && runningSubagentTasks.length > 0;
   const nodeStatus = focusedNode?.status;
@@ -459,7 +461,7 @@ export const Rail = memo(function Rail({
   const selectAgent = (agentId: string) => {
     setActiveTab('run');
     if (agentId === focusedAgentId) return;
-    if (agentId === MAIN_AGENT_ID && onInspectMain !== undefined) onInspectMain();
+    if (agentId === surfaceAgentId && onInspectSurface !== undefined) onInspectSurface();
     else onOpenSubagent(agentId);
   };
   const openAgentInRun = (agentId: string) => {
@@ -753,7 +755,7 @@ export const Rail = memo(function Rail({
         <InspectorBranches
           sessionId={state.sessionId}
           branches={sessionBranches}
-          focusedAgentId={focusedAgentId}
+          focusedAgentId={branchId}
           peekAgentId={peekAgentId}
           waitingAgentIds={waitingAgentIds}
           foldSummaries={branchFoldSummaries}
@@ -793,7 +795,7 @@ export const Rail = memo(function Rail({
     >
       <AgentPanelContainer key={`notes:${agentPanelKey}`} state={state} forest={forest} agentId={focusedAgentId} visible={panelSlot.visible} part="notes" />
       {settledTasksHistoryRow}
-      <ActivityFeed blocks={state.blocks} forest={deferredForest} onOpenFile={onOpenFile} onOpenAgent={openAgentInRun} />
+      <ActivityFeed rootId={focusedAgentId} blocks={state.blocks} forest={deferredForest} onOpenFile={onOpenFile} onOpenAgent={openAgentInRun} />
       {show.comms && session !== undefined ? <InspectorComms sessionId={session.id} /> : null}
     </div>
   );
@@ -827,7 +829,7 @@ export const Rail = memo(function Rail({
             visible={panelSlot.visible}
             part="overview"
             renderOverview={renderOverview}
-            scopeRootId={isRoutedChildPage ? focusedAgentId : MAIN_AGENT_ID}
+            scopeRootId={surfaceAgentId}
           />
         ) : renderOverview(null, null)}
       </div>
@@ -984,6 +986,7 @@ export const Rail = memo(function Rail({
               </div>
             ) : (
               <RailCrumbs
+                surfaceAgentId={surfaceAgentId}
                 forest={forest}
                 focusedAgentId={focusedAgentId}
                 fallbackLabel={focusedFallbackLabel}

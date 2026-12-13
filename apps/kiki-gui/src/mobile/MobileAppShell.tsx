@@ -22,6 +22,7 @@ import {
   writeLayoutPreferences,
 } from '@kiki/session-core/settings';
 
+import type { ActivityThreadTarget } from '../components/activity/ActivityInlineDecisionStrip';
 import { Icon } from '../components/icons';
 import { ToastAnchor, Toasts } from '../components/Toasts';
 import { MarkdownFullscreenHost } from '../components/markdown/MarkdownFullscreenHost';
@@ -453,11 +454,11 @@ export function MobileAppShell() {
   const targetCaptureSpaceName = resolveSpaceName(targetCaptureSpaceKey);
 
   const openItem = useCallback(
-    (item: UnifiedInboxItem) => {
+    (item: UnifiedInboxItem, target?: ActivityThreadTarget) => {
       beginExplicitConversationOpen(item.ref, item.attentionCursor, {
         syncLegacy: !item.isRemote,
       });
-      void navigate(mobileChatPath(item.spaceKey, item.sessionId));
+      void navigate(mobileChatPath(item.spaceKey, item.sessionId, target));
     },
     [navigate],
   );
