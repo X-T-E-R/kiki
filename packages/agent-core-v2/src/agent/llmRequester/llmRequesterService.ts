@@ -1054,7 +1054,12 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
         } = {
           ...params,
           requestParams: request.model.protocol === 'openai_responses' && Array.isArray(declaredTools)
-            ? { ...params.requestParams, tools: declaredTools.filter(tool => this.toolPolicy.isToolActive(tool.type)) }
+            ? {
+              ...params.requestParams,
+              tools: isReadonlyCompaction || params.toolChoice === 'none'
+                ? []
+                : declaredTools.filter(tool => this.toolPolicy.isToolActive(tool.type)),
+            }
             : params.requestParams,
           preBaselinePatch: appliedPreBaselinePatch,
           streamTaps: extensions?.activeStreamTaps(),
