@@ -131,14 +131,14 @@ function isProviderTrustTier(value: unknown): value is ProviderTrustTier {
 
 function hasModelGetter(
   source: TrustTierModelSource,
-): source is { get(id: string): Pick<ModelRecord, 'providerId' | 'provider'> | undefined; resolveId?(id: string): string | undefined } {
+): source is { get(id: string): TrustTierModelRef | undefined; resolveId?(id: string): string | undefined } {
   return typeof (source as { get?: unknown }).get === 'function';
 }
 
 function lookupModel(
   source: TrustTierModelSource,
   alias: string,
-): Pick<ModelRecord, 'providerId' | 'provider'> | undefined {
+): TrustTierModelRef | undefined {
   if (hasModelGetter(source)) {
     const canonical = source.resolveId?.(alias) ?? alias;
     const primary = source.get(canonical);
