@@ -69,7 +69,6 @@ export const CONNECTION_OPERATIONS = {
   usagePricing: ['GET', '/usage/pricing'], usageRescanStatus: ['GET', '/usage/rescan'],
   usageImportList: ['GET', '/usage/imports'], usageImportExport: ['POST', '/usage/imports:export'],
   usageImportPut: ['PUT', '/usage/imports/{sourceId}'], usageImportDelete: ['DELETE', '/usage/imports/{sourceId}'],
-  usageImportPeerPush: ['POST', '/usage/imports/peers/{peerId}/push'], usageImportPeerPull: ['POST', '/usage/imports/peers/{peerId}/pull'],
   providerQuotaRead: ['GET', '/usage/provider-quotas'],
   workspaces: ['GET', '/workspaces'], workspace: ['GET', '/workspaces/{workspaceId}'], workspaceSkills: ['GET', '/workspaces/{workspaceId}/skills'],
   worktrees: ['GET', '/worktrees'], worktree: ['GET', '/worktrees/{worktreeId}'], worktreeInspect: ['POST', '/worktrees/{worktreeId}:inspect'],

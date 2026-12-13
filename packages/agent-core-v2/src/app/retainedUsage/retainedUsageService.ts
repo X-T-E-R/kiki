@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 
+import { usageImportSourceIdSchema } from '@kiki/protocol';
 import { z } from 'zod';
 
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
@@ -20,6 +21,7 @@ import { IFileSystemStorageService, StorageError, type IStorageLock, type Storag
 import { AGENT_WIRE_RECORD_KEY, type WireRecord } from '#/wire/record';
 import { Error2, ErrorCodes } from '#/errors';
 
+import { parseImportedUsageIndex, parseImportedUsageLedger } from './importedUsageLedger';
 import {
   IRetainedUsageService,
   RETAINED_USAGE_VERSION,
@@ -163,92 +165,6 @@ const retainedUsageLedgerCommitSchema = z.object({
 const retainedUsageLedgerKindSchema = z.object({
   kind: z.string(),
 });
-
-const importedUsageIndexEntrySchema = z.object({
-  sourceId: z.string().min(1),
-  label: z.string(),
-  hostId: z.string().optional(),
-  exportedAt: z.number().finite().nonnegative(),
-  importedAt: z.number().finite().nonnegative(),
-  sessionCount: z.number().int().nonnegative(),
-  recordCount: z.number().int().nonnegative(),
-  totalTokens: z.number().int().nonnegative(),
-  earliestAt: z.number().finite().nonnegative().nullable(),
-  latestAt: z.number().finite().nonnegative().nullable(),
-  ledgerBytes: z.number().int().nonnegative(),
-});
-
-const importedUsageIndexSchema = z.object({
-  version: z.literal(1),
-  sources: z.record(z.string(), importedUsageIndexEntrySchema),
-});
-
-type ImportedUsageIndexEntry = z.infer<typeof importedUsageIndexEntrySchema>;
-
-interface ImportedLedgerStats {
-  sessionCount: number;
-  recordCount: number;
-  totalTokens: number;
-  earliestAt: number | null;
-  latestAt: number | null;
-}
-
-function invalidImportedLedger(reason: string): Error2 {
-  return new Error2(ErrorCodes.REQUEST_INVALID, `Invalid imported usage ledger: ${reason}`);
-}
-
-function validateImportedLedger(lines: readonly unknown[]): ImportedLedgerStats {
-  let sessionCount = 0;
-  let recordCount = 0;
-  let totalTokens = 0;
-  let earliestAt: number | null = null;
-  let latestAt: number | null = null;
-  let current: { start: RetainedUsageLedgerStart; meta: boolean; observed: number; valid: boolean } | undefined;
-  const inspectTime = (time: number): void => {
-    earliestAt = earliestAt === null ? time : Math.min(earliestAt, time);
-    latestAt = latestAt === null ? time : Math.max(latestAt, time);
-  };
-  for (const [index, raw] of lines.entries()) {
-    if (raw !== null && typeof raw === 'object' && !Array.isArray(raw) && (raw as { kind?: unknown }).kind === 'session') {
-      if (current !== undefined) throw invalidImportedLedger(`unclosed transaction before line ${index + 1}`);
-      const start = retainedUsageLedgerStartSchema.safeParse(raw);
-      if (!start.success) throw invalidImportedLedger(`invalid session header at line ${index + 1}`);
-      current = { start: start.data, meta: false, observed: 0, valid: true };
-      continue;
-    }
-    if (current === undefined) throw invalidImportedLedger(`orphaned ledger entry at line ${index + 1}`);
-    const transaction = current;
-    if (raw !== null && typeof raw === 'object' && !Array.isArray(raw) && (raw as { kind?: unknown }).kind === 'meta') {
-      if (transaction.meta) throw invalidImportedLedger(`duplicate session meta at line ${index + 1}`);
-      const meta = retainedUsageLedgerMetaSchema.safeParse(raw);
-      if (!meta.success) throw invalidImportedLedger(`invalid session meta at line ${index + 1}`);
-      transaction.meta = true;
-      continue;
-    }
-    if (raw !== null && typeof raw === 'object' && !Array.isArray(raw) && (raw as { kind?: unknown }).kind === 'record') {
-      const parsed = retainedUsageLedgerRecordSchema.safeParse(raw);
-      if (!parsed.success) throw invalidImportedLedger(`invalid usage record at line ${index + 1}`);
-      transaction.observed++;
-      recordCount++;
-      const record = parsed.data.record;
-      totalTokens += record.usage.inputOther + record.usage.output + record.usage.inputCacheRead + record.usage.inputCacheCreation;
-      inspectTime(record.time);
-      continue;
-    }
-    if (raw !== null && typeof raw === 'object' && !Array.isArray(raw) && (raw as { kind?: unknown }).kind === 'commit') {
-      if (!retainedUsageLedgerCommitSchema.safeParse(raw).success) throw invalidImportedLedger(`invalid commit at line ${index + 1}`);
-      if (!transaction.valid || !transaction.meta) throw invalidImportedLedger(`transaction missing session meta at line ${index + 1}`);
-      if (transaction.observed !== transaction.start.recordCount) throw invalidImportedLedger(`record count mismatch at line ${index + 1}`);
-      sessionCount++;
-      current = undefined;
-      continue;
-    }
-    throw invalidImportedLedger(`unrecognized ledger entry at line ${index + 1}`);
-  }
-  if (current !== undefined) throw invalidImportedLedger('unclosed trailing transaction');
-  if (lines.length === 0) throw invalidImportedLedger('ledger is empty');
-  return { sessionCount, recordCount, totalTokens, earliestAt, latestAt };
-}
 
 type RetainedUsageLedgerStart = z.infer<typeof retainedUsageLedgerStartSchema>;
 type RetainedUsageLedgerMeta = z.infer<typeof retainedUsageLedgerMetaSchema>;
@@ -421,7 +337,11 @@ export class RetainedUsageService implements IRetainedUsageService {
   }
 
   private prepareOperations(query: RetainedUsageListQuery) {
-    const next = this.importing.then(() => this.importOperations(query));
+    return this.runImport(() => this.importOperations(query));
+  }
+
+  private runImport<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.importing.then(work);
     this.importing = next.then(() => undefined, () => undefined);
     return next;
   }
@@ -518,7 +438,7 @@ export class RetainedUsageService implements IRetainedUsageService {
   }
 
   prepareReadModel(query: RetainedUsageListQuery, includeEphemeral = true): Promise<{ complete: boolean; scannedRecords: number; incompleteReason?: RetainedUsageIncompleteReason }> {
-    const next = this.importing.then(async () => {
+    return this.runImport(async () => {
       await this.privateSessions(query.signal);
       await this.reconcileImportedSources();
       const deleted = await this.importLedger(RETAINED_USAGE_KEY, false, query);
@@ -541,8 +461,6 @@ export class RetainedUsageService implements IRetainedUsageService {
       }
       return { complete: true, scannedRecords };
     });
-    this.importing = next.then(() => undefined, () => undefined);
-    return next;
   }
 
   private async importLedger(key: string, ephemeral: boolean, query: RetainedUsageListQuery, options?: { scope?: string; ledgerSource?: string; targetPrefix?: string }): Promise<{ complete: boolean; scannedRecords: number; incompleteReason?: RetainedUsageIncompleteReason }> {
@@ -660,37 +578,36 @@ export class RetainedUsageService implements IRetainedUsageService {
     }
   }
 
-  private async readImportedUsageIndex(): Promise<{ sources: Record<string, ImportedUsageIndexEntry> }> {
-    const raw = await this.documents.get(this.storeScope, IMPORTED_USAGE_INDEX_KEY);
-    if (raw === undefined) return { sources: {} };
-    const parsed = importedUsageIndexSchema.safeParse(raw);
-    if (!parsed.success) {
-      this.log.warn('imported usage index is corrupt; ignoring', {});
-      return { sources: {} };
-    }
-    return parsed.data;
+  private async readImportedUsageIndex() {
+    return parseImportedUsageIndex(await this.documents.get(this.storeScope, IMPORTED_USAGE_INDEX_KEY));
   }
 
-  private async writeImportedUsageIndex(sources: Record<string, ImportedUsageIndexEntry>): Promise<void> {
-    if (Object.keys(sources).length === 0) await this.documents.delete(this.storeScope, IMPORTED_USAGE_INDEX_KEY);
-    else await this.documents.set(this.storeScope, IMPORTED_USAGE_INDEX_KEY, { version: 1, sources });
+  private async updateImportedSource(sourceId: string, entry?: ImportedUsageSourceSummary): Promise<void> {
+    const updated = await this.documents.update<ReturnType<typeof parseImportedUsageIndex>>(this.storeScope, IMPORTED_USAGE_INDEX_KEY, (raw) => {
+      const index = parseImportedUsageIndex(raw);
+      if (entry === undefined) delete index.sources[sourceId];
+      else index.sources[sourceId] = entry;
+      return index;
+    });
+    if (updated !== undefined && Object.keys(updated.sources).length === 0) await this.documents.delete(this.storeScope, IMPORTED_USAGE_INDEX_KEY);
+  }
+
+  private async retireImportedSource(sourceId: string): Promise<void> {
+    const source = `retained-ledger:imported-usage/${sourceId}.jsonl`;
+    await this.model.abandon(source);
+    await this.model.settleRetained(source, randomUUID());
+    await this.updateImportedSource(sourceId);
   }
 
   private async reconcileImportedSources(): Promise<void> {
     const index = await this.readImportedUsageIndex();
     let changed = false;
-    const sources = { ...index.sources };
-    for (const entry of Object.values(index.sources)) {
-      const key = `${entry.sourceId}.jsonl`;
-      const size = await this.storage.size(this.importedUsageScope, key);
-      if (size !== undefined) continue;
-      await this.model.abandon(`retained-ledger:imported-usage/${key}`);
-      await this.model.settleRetained(`retained-ledger:imported-usage/${key}`, randomUUID());
-      delete sources[entry.sourceId];
+    for (const sourceId of Object.keys(index.sources)) {
+      if (await this.storage.size(this.importedUsageScope, `${sourceId}.jsonl`) !== undefined) continue;
+      await this.retireImportedSource(sourceId);
       changed = true;
     }
     if (!changed) return;
-    await this.writeImportedUsageIndex(sources);
     this.fireImportedUsageChange();
     this.events.publish(new UsageSettled({ payload: {} }));
   }
@@ -720,59 +637,38 @@ export class RetainedUsageService implements IRetainedUsageService {
     return rows;
   }
 
-  async putImportedUsageLedger(write: ImportedUsageLedgerWrite, signal?: AbortSignal): Promise<ImportedUsageSourceSummary> {
-    signal?.throwIfAborted();
-    if (!/^[a-z0-9][a-z0-9._-]{0,62}$/.test(write.sourceId) || write.sourceId === 'peers') {
-      throw new Error2(ErrorCodes.REQUEST_INVALID, `Invalid imported usage source id: ${write.sourceId}`);
-    }
-    if (write.label.trim().length === 0 || write.label.length > 80) {
-      throw new Error2(ErrorCodes.REQUEST_INVALID, 'Invalid imported usage label');
-    }
-    const stats = validateImportedLedger(write.lines);
-    const key = `${write.sourceId}.jsonl`;
-    const importedAt = Date.now();
-    await this.appendLog.rewrite(this.importedUsageScope, key, write.lines);
-    const size = await this.storage.size(this.importedUsageScope, key) ?? 0;
-    const index = await this.readImportedUsageIndex();
-    const entry: ImportedUsageIndexEntry = {
-      sourceId: write.sourceId,
-      label: write.label,
-      hostId: write.hostId,
-      exportedAt: write.exportedAt,
-      importedAt,
-      sessionCount: stats.sessionCount,
-      recordCount: stats.recordCount,
-      totalTokens: stats.totalTokens,
-      earliestAt: stats.earliestAt,
-      latestAt: stats.latestAt,
-      ledgerBytes: size,
-    };
-    await this.writeImportedUsageIndex({ ...index.sources, [write.sourceId]: entry });
-    this.fireImportedUsageChange();
-    this.events.publish(new UsageSettled({ payload: {} }));
-    return { ...entry };
+  putImportedUsageLedger(write: ImportedUsageLedgerWrite, signal?: AbortSignal): Promise<ImportedUsageSourceSummary> {
+    return this.runImport(async () => {
+      signal?.throwIfAborted();
+      const { rows, summary } = parseImportedUsageLedger(write);
+      await this.readImportedUsageIndex();
+      signal?.throwIfAborted();
+      const key = `${summary.sourceId}.jsonl`;
+      await this.appendLog.rewrite(this.importedUsageScope, key, rows);
+      const ledgerBytes = await this.storage.size(this.importedUsageScope, key);
+      if (ledgerBytes === undefined) throw new StorageError(ErrorCodes.STORAGE_NOT_FOUND, 'Imported usage ledger disappeared after write');
+      const entry = { ...summary, importedAt: Date.now(), ledgerBytes };
+      await this.updateImportedSource(entry.sourceId, entry);
+      this.fireImportedUsageChange();
+      this.events.publish(new UsageSettled({ payload: {} }));
+      return entry;
+    });
   }
 
-  async removeImportedUsageLedger(sourceId: string, signal?: AbortSignal): Promise<boolean> {
-    signal?.throwIfAborted();
-    const key = `${sourceId}.jsonl`;
-    const ledgerSource = `retained-ledger:imported-usage/${key}`;
-    const index = await this.readImportedUsageIndex();
-    const hadEntry = sourceId in index.sources;
-    const hadFile = await this.storage.size(this.importedUsageScope, key) !== undefined;
-    if (!hadEntry && !hadFile) return false;
-    await this.model.abandon(ledgerSource);
-    await this.model.settleRetained(ledgerSource, randomUUID());
-    if (hadEntry) {
-      const sources = { ...index.sources };
-      delete sources[sourceId];
-      await this.writeImportedUsageIndex(sources);
-    }
-    await this.storage.delete(this.importedUsageScope, key);
-    await this.storage.delete(this.importedUsageScope, `${key}.generation`);
-    this.fireImportedUsageChange();
-    this.events.publish(new UsageSettled({ payload: {} }));
-    return true;
+  removeImportedUsageLedger(sourceId: string, signal?: AbortSignal): Promise<boolean> {
+    return this.runImport(async () => {
+      signal?.throwIfAborted();
+      if (!usageImportSourceIdSchema.safeParse(sourceId).success) throw new Error2(ErrorCodes.REQUEST_INVALID, 'Invalid imported usage source id');
+      const key = `${sourceId}.jsonl`;
+      const index = await this.readImportedUsageIndex();
+      if (!Object.hasOwn(index.sources, sourceId) && await this.storage.size(this.importedUsageScope, key) === undefined) return false;
+      await this.retireImportedSource(sourceId);
+      await this.storage.delete(this.importedUsageScope, key);
+      await this.storage.delete(this.importedUsageScope, `${key}.generation`);
+      this.fireImportedUsageChange();
+      this.events.publish(new UsageSettled({ payload: {} }));
+      return true;
+    });
   }
 
   async retainEphemeralUsage(sessionScope: string, workspaceId: string): Promise<void> {
@@ -897,19 +793,21 @@ export class RetainedUsageService implements IRetainedUsageService {
         const start = retainedUsageLedgerStartSchema.safeParse(raw);
         current = start.success ? { start: start.data, records: [], observed: 0, valid: true } : undefined;
         if (!start.success) damaged = true;
-      } else if (current !== undefined && kind.data.kind === 'meta') {
+      } else if (current === undefined) {
+        damaged = true;
+      } else if (kind.data.kind === 'meta' && current.meta === undefined) {
         const meta = retainedUsageLedgerMetaSchema.safeParse(raw); if (meta.success) current.meta = meta.data; else current.valid = false;
-      } else if (current !== undefined && kind.data.kind === 'record') {
+      } else if (kind.data.kind === 'record' && current.meta !== undefined) {
         current.observed++; const record = retainedUsageLedgerRecordSchema.safeParse(raw);
         if (record.success) current.records.push(record.data.record); else current.valid = false;
-      } else if (current !== undefined && kind.data.kind === 'commit') {
+      } else if (kind.data.kind === 'commit') {
         const complete = retainedUsageLedgerCommitSchema.safeParse(raw).success && current.valid && current.meta !== undefined && current.observed === current.start.recordCount;
         if (complete) {
           const header = retainedDeletedSessionUsageHeaderSchema.parse(current.start); const meta = retainedDeletedSessionUsageMetaSchema.parse(current.meta);
           yield { kind: 'session', snapshot: { ...header, ...meta, records: current.records } };
         } else damaged = true;
         current = undefined;
-      } else if (current !== undefined) current.valid = false;
+      } else current.valid = false;
     }
     if (current !== undefined) damaged = true;
     if (includeEphemeral) for await (const event of this.readEphemeralUsage(signal)) {

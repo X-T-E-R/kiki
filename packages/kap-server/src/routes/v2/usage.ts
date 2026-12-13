@@ -173,7 +173,11 @@ export function registerV2UsageRoutes(app: RouteHost, core: Scope, transfer: Usa
   });
   mountRoute(app, setPricing);
 
-  const invalidUsageImportError = (error: unknown, req: { id: string }, reply: { send(value: unknown): unknown }): boolean => {
+  const sendUsageImportError = (error: unknown, req: { id: string }, reply: { send(value: unknown): unknown }): boolean => {
+    if (isError2(error) && error.code === ErrorCodes.SESSION_BUSY) {
+      reply.send(errEnvelope(ErrorCode.SESSION_BUSY, error.message, req.id));
+      return true;
+    }
     if (isError2(error) && error.code === ErrorCodes.REQUEST_INVALID) {
       reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, error.message, req.id));
       return true;
@@ -192,14 +196,14 @@ export function registerV2UsageRoutes(app: RouteHost, core: Scope, transfer: Usa
   const exportImport = defineRoute({
     method: 'POST', path: '/usage/imports:export', body: usageImportExportQuerySchema,
     success: { data: usageImportBundleSchema },
-    errors: { [ErrorCode.VALIDATION_FAILED]: {} },
+    errors: { [ErrorCode.VALIDATION_FAILED]: {}, [ErrorCode.SESSION_BUSY]: {} },
     operationId: 'usageImportExport', tags: ['usage'],
   }, async (req, reply) => {
     try {
       const bundle = await withReplyCloseSignal(reply, (signal) => getService().exportImportedUsage(req.body, signal), req);
       reply.send(okEnvelope(bundle, req.id));
     } catch (error) {
-      if (invalidUsageImportError(error, req, reply)) return;
+      if (sendUsageImportError(error, req, reply)) return;
       throw error;
     }
   });
@@ -218,7 +222,7 @@ export function registerV2UsageRoutes(app: RouteHost, core: Scope, transfer: Usa
       const summary = await withReplyCloseSignal(reply, (signal) => getService().importImportedUsage(req.body, signal), req);
       reply.send(okEnvelope(wireSummary(summary), req.id));
     } catch (error) {
-      if (invalidUsageImportError(error, req, reply)) return;
+      if (sendUsageImportError(error, req, reply)) return;
       throw error;
     }
   });
@@ -235,7 +239,7 @@ export function registerV2UsageRoutes(app: RouteHost, core: Scope, transfer: Usa
   const peerTransfer = (direction: 'push' | 'pull') => defineRoute({
     method: 'POST', path: `/usage/imports/peers/:peerId/${direction}`, body: usageImportPeerTransferSchema, params: peerIdParamsSchema,
     success: { data: usageImportSourceSummarySchema },
-    errors: { [ErrorCode.VALIDATION_FAILED]: {}, [ErrorCode.SESSION_NOT_FOUND]: {} },
+    errors: { [ErrorCode.VALIDATION_FAILED]: {}, [ErrorCode.SESSION_NOT_FOUND]: {}, [ErrorCode.SESSION_BUSY]: {} },
     operationId: direction === 'push' ? 'usageImportPeerPush' : 'usageImportPeerPull', tags: ['usage'],
   }, async (req, reply) => {
     const forward = transfer.usagePeerTransfer;
@@ -256,15 +260,23 @@ export function registerV2UsageRoutes(app: RouteHost, core: Scope, transfer: Usa
         return;
       }
       const outcome = await forward(req.params.peerId, 'usageImportExport', req.body);
+      if (outcome.envelope.code === ErrorCode.SESSION_BUSY) {
+        reply.send(errEnvelope(ErrorCode.SESSION_BUSY, outcome.envelope.msg ?? 'Peer usage export incomplete; retry later', req.id));
+        return;
+      }
       const bundle = usageImportBundleSchema.safeParse(outcome.envelope.data);
       if (outcome.status < 200 || outcome.status >= 300 || outcome.envelope.code !== 0 || !bundle.success) {
         reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, outcome.envelope.msg ?? `Peer export failed with status ${outcome.status}`, req.id));
         return;
       }
+      if (req.body.source_id !== undefined && req.body.source_id !== bundle.data.source_id) {
+        reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, 'Peer returned a different usage source', req.id));
+        return;
+      }
       const summary = await withReplyCloseSignal(reply, (signal) => getService().importImportedUsage(bundle.data, signal), req);
       reply.send(okEnvelope(wireSummary(summary), req.id));
     } catch (error) {
-      if (invalidUsageImportError(error, req, reply)) return;
+      if (sendUsageImportError(error, req, reply)) return;
       throw error;
     }
   });

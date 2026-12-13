@@ -3,6 +3,9 @@ REST spaceSummary: GET /space-summary
 REST sessions: GET /sessions
 REST sessionQuery: GET /sessions/query
 REST ephemeralSessions: GET /sessions/ephemeral
+REST sidebarSessions: GET /sidebar/sessions
+REST sidebarGroupMembers: GET /sidebar/groups/{groupId}/members
+REST sidebarUnitsResolve: POST /sidebar/units:resolve
 REST sessionCreate: POST /sessions
 REST session: GET /sessions/{sessionId}
 REST sessionUpdate: PATCH /sessions/{sessionId}
@@ -10,6 +13,7 @@ REST sessionArchive: POST /sessions/{sessionId}:archive
 REST sessionRestore: POST /sessions/{sessionId}:restore
 REST sessionRecover: POST /sessions/{sessionId}/recover
 REST sessionFork: POST /sessions/{sessionId}:fork
+REST sessionDetachGroup: POST /sessions/{sessionId}:detach-group
 REST sessionBtw: POST /sessions/{sessionId}:btw
 REST sessionBranch: POST /sessions/{sessionId}:branch
 REST sessionFold: POST /sessions/{sessionId}:fold
@@ -92,6 +96,10 @@ REST requestGovernance: GET /usage/realtime
 REST agentActivity: GET /usage/realtime/agents
 REST usagePricing: GET /usage/pricing
 REST usageRescanStatus: GET /usage/rescan
+REST usageImportList: GET /usage/imports
+REST usageImportExport: POST /usage/imports:export
+REST usageImportPut: PUT /usage/imports/{sourceId}
+REST usageImportDelete: DELETE /usage/imports/{sourceId}
 REST providerQuotaRead: GET /usage/provider-quotas
 REST workspaces: GET /workspaces
 REST workspace: GET /workspaces/{workspaceId}
@@ -177,6 +185,10 @@ REST syncDeviceKey: GET /sync/device-key
 REST syncBundleExport: POST /sync/bundle/export
 REST syncBundleImport: POST /sync/bundle/import
 REST syncCredentialsMerge: POST /sync/credentials/merge
+REST syncFilesExport: POST /sync/files:export
+REST syncFilesImport: POST /sync/files:import
+REST syncSessionsExportStream: POST /sync/sessions/export
+REST syncSessionsImportStream: POST /sync/sessions/import
 FRAME bridge_attach
 FRAME bridge_detach
 FRAME bridge_response
@@ -375,7 +387,7 @@ WEB PATH /api/runtime-switch: GET only
 WEB PATH /api/web-access*: only /api/web-access/session,/api/web-access/logout,/api/web-access/exchange
 WEB PATH all other paths: allowed
 WEB PATH denied exact: /mcp
-WEB PATH denied pattern: ^\/api\/(?:debug|desktop|klient\/(?:delegation|context)|external-delegation|thread-bridge|thread-bridges|usage-export|external-clients|session-access|shutdown|mesh|sync)(?:\/|$)
+WEB PATH denied pattern: ^\/api\/(?:debug|desktop|klient\/(?:delegation|context)|external-delegation|thread-bridge|thread-bridges|usage-export|usage\/imports(?::export)?|external-clients|session-access|shutdown|mesh|sync)(?:\/|$)
 WEB PROCEDURE all other services: allowed
 WEB PROCEDURE bootstrapService: only platform,arch,cwd,osHomeDir,homeDir,configPath,clientVersion,clientIdentity,sessionsDir,blobsDir,storeDir,cacheDir,logsDir
 WEB PROCEDURE denied services: authTokenService,externalDelegationService,externalDelegationSeatService

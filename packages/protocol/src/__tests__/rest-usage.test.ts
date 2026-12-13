@@ -309,19 +309,17 @@ describe('usage REST schemas', () => {
     expect(usageImportPeerTransferSchema.safeParse({ surprise: 1 }).success).toBe(false);
   });
 
-  it('matches usage import connection operations without shadowing peers routes', () => {
+  it('only exposes direct usage transfers to the peer operation matcher', () => {
     expect(matchConnectionOperation('GET', '/api/usage/imports')).toEqual({ operation: 'usageImportList', params: {} });
     expect(matchConnectionOperation('POST', '/api/usage/imports:export')).toEqual({ operation: 'usageImportExport', params: {} });
     expect(matchConnectionOperation('PUT', '/api/usage/imports/g4c')).toEqual({ operation: 'usageImportPut', params: { sourceId: 'g4c' } });
     expect(matchConnectionOperation('DELETE', '/api/usage/imports/g4c')).toEqual({ operation: 'usageImportDelete', params: { sourceId: 'g4c' } });
-    expect(matchConnectionOperation('POST', '/api/usage/imports/peers/peer-1/push'))
-      .toEqual({ operation: 'usageImportPeerPush', params: { peerId: 'peer-1' } });
-    expect(matchConnectionOperation('POST', '/api/usage/imports/peers/peer-1/pull'))
-      .toEqual({ operation: 'usageImportPeerPull', params: { peerId: 'peer-1' } });
+    expect(matchConnectionOperation('POST', '/api/usage/imports/peers/peer-1/push')).toBeUndefined();
+    expect(matchConnectionOperation('POST', '/api/usage/imports/peers/peer-1/pull')).toBeUndefined();
     expect(matchConnectionOperation('GET', '/api/usage/imports/g4c')).toBeUndefined();
     expect(matchConnectionOperation('POST', '/api/usage/imports/peers')).toBeUndefined();
     expect(matchConnectionOperation('PUT', '/api/usage/imports/peers/peer-1/push')).toBeUndefined();
     expect(connectionOperationPath('usageImportPut', { sourceId: 'g4c' })).toBe('/api/usage/imports/g4c');
-    expect(connectionOperationPath('usageImportPeerPull', { peerId: 'peer-1' })).toBe('/api/usage/imports/peers/peer-1/pull');
+    expect(connectionOperationPath('usageImportExport')).toBe('/api/usage/imports:export');
   });
 });

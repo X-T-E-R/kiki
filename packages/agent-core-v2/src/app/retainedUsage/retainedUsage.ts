@@ -29,11 +29,7 @@ export interface ImportedUsageSourceSummary {
   readonly ledgerBytes: number;
 }
 
-export interface ImportedUsageLedgerWrite {
-  readonly sourceId: string;
-  readonly label: string;
-  readonly hostId?: string;
-  readonly exportedAt: number;
+export interface ImportedUsageLedgerWrite extends Omit<ImportedUsageSourceSummary, 'importedAt' | 'ledgerBytes'> {
   readonly lines: readonly unknown[];
 }
 
