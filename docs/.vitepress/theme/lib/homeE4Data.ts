@@ -6,17 +6,17 @@ export type AlwaysOnScenarioId = 0 | 1 | 2
 export type LocalFileId = 'reviewer' | 'config' | 'recipe' | 'explain'
 export type DownloadPlatform = 'default' | 'macos-arm64' | 'macos-x64' | 'windows' | 'linux' | 'android'
 
-export const KIKI_RELEASE_VERSION = 'v0.7.4'
+export const KIKI_RELEASE_VERSION = 'v0.7.5'
 const RELEASE_TAG_URL = `https://github.com/X-T-E-R/kiki/releases/tag/kiki-${KIKI_RELEASE_VERSION}`
 const RELEASE_DL_BASE = `https://github.com/X-T-E-R/kiki/releases/download/kiki-${KIKI_RELEASE_VERSION}`
 
 export const KIKI_DOWNLOAD_URLS: Record<DownloadPlatform, string> = {
   default: RELEASE_TAG_URL,
-  'macos-arm64': `${RELEASE_DL_BASE}/Kiki_0.7.4_aarch64.dmg`,
-  'macos-x64': `${RELEASE_DL_BASE}/Kiki_0.7.4_x64.dmg`,
-  windows: `${RELEASE_DL_BASE}/Kiki_0.7.4_x64-setup.exe`,
-  linux: `${RELEASE_DL_BASE}/Kiki_0.7.4_amd64.AppImage`,
-  android: `${RELEASE_DL_BASE}/Kiki_0.7.4_android-release.apk`,
+  'macos-arm64': `${RELEASE_DL_BASE}/Kiki_0.7.5_aarch64.dmg`,
+  'macos-x64': `${RELEASE_DL_BASE}/Kiki_0.7.5_x64.dmg`,
+  windows: `${RELEASE_DL_BASE}/Kiki_0.7.5_x64-setup.exe`,
+  linux: `${RELEASE_DL_BASE}/Kiki_0.7.5_amd64.AppImage`,
+  android: `${RELEASE_DL_BASE}/Kiki_0.7.5_android-release.apk`,
 }
 
 export const KIKI_LINKS = {
