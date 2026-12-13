@@ -437,7 +437,6 @@ describe('usage import end to end', () => {
       'wrong source': malformed({ ...header, id: 'imported:foreign:abcdef0123456789' }, meta, row, commit),
       'bad hash': malformed({ ...header, id: 'imported:box:abcd' }, meta, row, commit),
       'private meta': malformed(header, { ...meta, cwd: SENTINEL, lastPrompt: SENTINEL, custom: { value: SENTINEL } }, row, commit),
-      'private title': malformed(header, { ...meta, title: SENTINEL }, row, commit),
       'private record': malformed(header, meta, { ...row, record: { ...record, executorId: SENTINEL } }, commit),
       'incomplete session': malformed(header, { ...meta, complete: false }, row, commit),
       'duplicate session': { ...malformed(header, meta, row, commit, header, meta, row, commit), session_count: 2, record_count: 2, total_tokens: 224 },

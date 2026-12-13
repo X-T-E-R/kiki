@@ -135,7 +135,7 @@ function invalid(reason: string): Error2 {
   return new Error2(ErrorCodes.REQUEST_INVALID, `Invalid imported usage ledger: ${reason}`);
 }
 
-export function parseImportedUsageLedger({ sourceId, label, hostId, exportedAt, lines }: ImportedUsageLedgerWrite) {
+export function parseImportedUsageLedger({ sourceId, label, hostId, exportedAt, sessionCount, recordCount: claimedRecords, totalTokens, earliestAt, latestAt, lines }: ImportedUsageLedgerWrite) {
   const parsed = metadataSchema.safeParse({ sourceId, label, hostId, exportedAt });
   if (!parsed.success) throw invalid('invalid source summary');
   const metadata = parsed.data;
@@ -161,13 +161,24 @@ export function parseImportedUsageLedger({ sourceId, label, hostId, exportedAt, 
     for (let i = 0; i < recordCount; i++) {
       const { record: { time, usage } } = next(importedRecordSchema);
       records++;
-      tokens += usage.inputOther + usage.output + usage.inputCacheRead + usage.inputCacheCreation;
+      const delta = usage.inputOther + usage.output + usage.inputCacheRead + usage.inputCacheCreation;
+      tokens += delta;
+      if (!Number.isSafeInteger(delta) || !Number.isSafeInteger(tokens)) throw invalid('token total overflow');
       earliest = Math.min(earliest, time);
       latest = Math.max(latest, time);
     }
     next(importedCommitSchema);
   }
   if (records === 0) throw invalid('empty ledger');
+  if (
+    (sessionCount !== undefined && sessionCount !== ids.size) ||
+    (claimedRecords !== undefined && claimedRecords !== records) ||
+    (totalTokens !== undefined && totalTokens !== tokens) ||
+    (earliestAt !== undefined && earliestAt !== earliest) ||
+    (latestAt !== undefined && latestAt !== latest)
+  ) {
+    throw invalid('source summary mismatch');
+  }
   return {
     summary: {
       ...metadata,
