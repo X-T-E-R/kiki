@@ -1276,6 +1276,7 @@ describe('production Responses safe HTTP recovery', () => {
         expect(request['instructions']).toBe('full instructions');
         expect(request['tools']).toContainEqual(expect.objectContaining({ name: 'synthetic_echo' }));
         expect(request).not.toHaveProperty('previous_response_id');
+        expect(request).not.toHaveProperty('use_websocket');
       }
     } finally { transport.dispose(); }
   });
@@ -1308,7 +1309,7 @@ describe('production Responses safe HTTP recovery', () => {
       ]);
       expect(gateway.httpRequests[0]?.['instructions']).toBe('full instructions');
       expect(gateway.httpRequests[0]).not.toHaveProperty('previous_response_id');
-      expect(gateway.httpRequests[0]?.['use_websocket']).toBe(false);
+      expect(gateway.httpRequests[0]).not.toHaveProperty('use_websocket');
     } finally { transport.dispose(); }
   });
 

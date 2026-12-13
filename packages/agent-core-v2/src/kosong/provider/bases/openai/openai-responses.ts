@@ -1864,6 +1864,7 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
           if (fullInput !== undefined) createParams['input'] = fullInput;
           delete createParams['previous_response_id'];
           if (error.code !== 'responses_ws_capabilities_unsupported' &&
+            error.code !== 'responses_websocket_frame_too_large' &&
             fallbackTransportDiagnostics.webSocketCapabilityVersion !== null) {
             createParams['use_websocket'] = false;
           }
