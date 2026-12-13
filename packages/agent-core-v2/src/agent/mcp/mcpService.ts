@@ -690,7 +690,7 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     if (agent !== undefined) {
       policy.retain(sessionId, agent.agentId, {
         workspaceId,
-        agentKind: agent.parentAgentId === undefined ? 'main' : 'child',
+        agentKind: agent.parentAgentId === undefined || agent.isBranch === true ? 'main' : 'child',
         toolsSource: source,
         declaredTools: source === 'declared' ? [...(profile.toolPolicyBase?.tools ?? bound?.tools ?? [])] : undefined,
         taskTools: profile.toolOverride?.tools === undefined ? undefined : [...profile.toolOverride.tools],

@@ -497,7 +497,9 @@ export function isReleasable(handle: IAgentScopeHandle): boolean {
     if (executionState !== 'idle' && executionState !== 'closed') return false;
     const loop = handle.accessor.get(IAgentLoopService).status();
     if (loop.state !== 'idle' || loop.pendingTurnIds.length > 0 || loop.hasPendingRequests) return false;
-    const prompts = handle.accessor.get(IAgentPromptService).list();
+    const promptService = handle.accessor.get(IAgentPromptService);
+    if (promptService.hasQueuedWork() || promptService.hasActivePendingWork()) return false;
+    const prompts = promptService.list();
     if (prompts.active !== undefined || prompts.launching !== undefined || prompts.pending.length > 0) return false;
     if (handle.accessor.get(IAgentTaskService).list(true).length > 0) return false;
     return true;

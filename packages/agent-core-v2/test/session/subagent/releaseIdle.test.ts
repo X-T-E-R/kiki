@@ -91,7 +91,11 @@ function fakeAgent(id: string): FakeAgent {
         }),
       },
     ],
-    [IAgentPromptService, { list: () => ({ active: agent.activePrompt, pending: agent.pendingPrompts }) }],
+    [IAgentPromptService, {
+      list: () => ({ active: agent.activePrompt, pending: agent.pendingPrompts }),
+      hasQueuedWork: () => false,
+      hasActivePendingWork: () => false,
+    }],
     [IAgentTaskService, { list: () => agent.activeTasks }],
     [IAgentProfileService, { data: () => ({ profileName: undefined }) }],
   ]);
