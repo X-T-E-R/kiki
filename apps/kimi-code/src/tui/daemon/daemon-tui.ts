@@ -181,7 +181,7 @@ import {
   type ResolvedExecutorModels,
 } from './executor-models';
 import { projectAttachmentSettlement } from './attachment-settlement';
-import { BranchQueueEdit, showBranchQueueMenu } from './branch-queue';
+import { BranchQueueEdit, QueueHoldReleases, showBranchQueueMenu } from './branch-queue';
 import {
   agentIngress,
   buildFocusedPendingProjection,
@@ -251,6 +251,10 @@ type SessionSummary = Awaited<ReturnType<DaemonClient['listSessions']>>['items']
 
 type ActivityKind = 'idle' | 'busy' | 'waiting' | 'retry' | 'resyncing' | 'resyncFailed';
 
+function branchMediaKey(sessionId: string, agentId: string, promptId?: string): string {
+  return JSON.stringify([sessionId, agentId, promptId]);
+}
+
 interface AttachmentSettlementLease {
   readonly sessionId: string;
   readonly agentId: string;
@@ -313,6 +317,8 @@ export class DaemonTUI {
   private focusGeneration = 0;
   private focusedMeta?: import('@kiki/klient').AgentMeta;
   private queueEdit?: BranchQueueEdit;
+  private sessionTransition = false;
+  private readonly holdReleases = new QueueHoldReleases((error) => { this.showSubmissionError(error); });
   private queuePicker?: ChoicePickerComponent;
   private readonly attachmentOwners = new WeakMap<MediaAttachment | DaemonFileAttachment, string>();
   private pendingConfirm:
@@ -568,7 +574,7 @@ export class DaemonTUI {
     await cleanup(() => {
       this.clearPendingConfirm();
     });
-    await cleanup(() => this.closeQueueEdit());
+    await cleanup(() => this.leaveQueue(true));
     await cleanup(() => this.focusedControllerDispose?.());
     this.focusedControllerDispose = undefined;
     await cleanup(() => this.mainControllerDispose?.());
@@ -877,7 +883,7 @@ export class DaemonTUI {
     };
     const recallLastPending = (): boolean => {
       const controller = this.controller;
-      if (this.unqueueInFlight || this.queueEdit || !controller) return false;
+      if (this.sessionTransition || this.unqueueInFlight || this.queueEdit || !controller) return false;
       const projection = this.pendingProjection(controller, this.focusedView()!);
       const id = projection.recallCandidateId;
       if (id === undefined) return false;
@@ -1214,6 +1220,7 @@ export class DaemonTUI {
   }
 
   private showQueue(controller: SessionController): void {
+    if (this.sessionTransition) return;
     const agentId = this.focusedAgentId;
     const generation = this.focusGeneration;
     showBranchQueueMenu(controller, agentId, this.pendingProjection(controller, controller.getAgentState(agentId)), {
@@ -1225,8 +1232,10 @@ export class DaemonTUI {
         if (this.state.editorContainer.children[0] === this.queuePicker) this.restoreEditor();
         this.queuePicker = undefined;
       },
-      current: () => !this.stopped && this.controller === controller && this.focusGeneration === generation && this.focusedNativeBranch(),
+      current: () => !this.stopped && !this.sessionTransition && this.controller === controller && this.focusGeneration === generation && this.focusedNativeBranch(),
       edit: (id) => this.editQueuedPrompt(id),
+      ownsMedia: (id) => this.attachmentSettlementLeases.has(branchMediaKey(controller.sessionId, agentId, id)),
+      remove: (id) => this.removeBranchPrompt(controller, agentId, id),
       report: (message, error) => { this.showStatus(message, error ? 'error' : { transient: true }); },
       disposition: (result) => { this.reportSteerDisposition(result, { reportNotPending: true }); },
       error: (error) => { this.showSubmissionError(error); },
@@ -1234,10 +1243,16 @@ export class DaemonTUI {
   }
 
   private async editQueuedPrompt(id: string): Promise<void> {
-    if (this.queueEdit || !this.controller || !this.focusedNativeBranch()) return;
+    const { controller, focusedAgentId: agentId, sessionOpenGeneration: epoch } = this;
+    if (this.queueEdit || !controller || this.stopped || this.sessionTransition || !this.focusedNativeBranch()) return;
+    if (this.holdReleases.has(controller, agentId, id)) throw new Error('The previous edit is still being released.');
+    const sessionId = controller.sessionId;
     const editor = this.state.editor;
     if (editor.getText() !== '') throw new Error('Clear the draft before editing a queued message.');
-    const edit: BranchQueueEdit = new BranchQueueEdit(this.controller, this.focusedAgentId, id, editor, (error) => {
+    const current = (): boolean => !this.stopped && !this.sessionTransition && epoch === this.sessionOpenGeneration &&
+      this.controller === controller && controller.sessionId === sessionId && this.focusedAgentId === agentId &&
+      this.queueEdit === edit && this.focusedNativeBranch();
+    const edit = new BranchQueueEdit(controller, agentId, id, editor, current, (error) => {
       if (this.queueEdit !== edit) return;
       void this.closeQueueEdit();
       this.showSubmissionError(error);
@@ -1257,14 +1272,15 @@ export class DaemonTUI {
   }
 
   private async saveQueueEdit(text: string, sendNow = false): Promise<void> {
-    const edit = this.queueEdit!;
+    const edit = this.queueEdit;
+    if (!edit?.current()) return;
     const { controller, agentId, promptId } = edit;
     const editor = this.state.editor;
     const expectedTurnId = controller.getAgentState(agentId).abortableTurnId;
     editor.disableSubmit = true;
     try {
       const prepared = await this.preparePrompt(text, agentId);
-      if (edit !== this.queueEdit) return;
+      if (!edit.current()) return;
       await edit.replace(text, prepared);
       if (prepared && this.controller === controller) this.handoffPreparedMedia(prepared, controller, { promptId, agentId });
       if (edit !== this.queueEdit) return;
@@ -1285,19 +1301,32 @@ export class DaemonTUI {
     const edit = this.queueEdit;
     if (!edit) return;
     this.queueEdit = undefined;
-    const release = edit.close(clearDraft);
+    const release = this.holdReleases.release(edit, clearDraft);
     if (!this.stopped) this.refreshFocusedTranscript();
     await release.catch((error: unknown) => { this.showSubmissionError(error); });
   }
 
-  private async leaveQueue(): Promise<void> {
+  private async leaveQueue(detach = false): Promise<void> {
+    const controller = this.controller;
     if (this.queuePicker && this.state.editorContainer.children[0] === this.queuePicker) this.restoreEditor();
     this.queuePicker = undefined;
     await this.closeQueueEdit();
+    if (detach && controller) {
+      await this.holdReleases.detach(controller, (agentId, id) =>
+        this.client.holdPrompt(controller.sessionId, id, { held: false }, agentId));
+    }
+  }
+
+  private async removeBranchPrompt(controller: SessionController, agentId: string, promptId: string): Promise<boolean> {
+    const key = branchMediaKey(controller.sessionId, agentId, promptId);
+    const lease = this.attachmentSettlementLeases.get(key);
+    const removed = await controller.abortPrompt(promptId, agentId);
+    if (removed && lease && this.attachmentSettlementLeases.get(key) === lease) this.settleAttachmentLease(key, lease);
+    return removed;
   }
 
   private async unqueuePrompt(candidateId?: string): Promise<void> {
-    if (this.unqueueInFlight) return;
+    if (this.unqueueInFlight || this.sessionTransition) return;
     if (this.focusedAgentId !== 'main' && !this.focusedNativeBranch()) {
       this.showStatus('Switch to main conversation before unqueuing (/branch main).', 'error');
       return;
@@ -1336,7 +1365,7 @@ export class DaemonTUI {
         });
         return;
       }
-      const withdrawn = startAgent === 'main' ? await controller.abortPrompt(id) : await controller.abortPrompt(id, startAgent);
+      const withdrawn = startAgent === 'main' ? await controller.abortPrompt(id) : await this.removeBranchPrompt(controller, startAgent, id);
       if (!withdrawn) {
         this.showStatus('That message has already started.', { transient: true });
         return;
@@ -1844,12 +1873,19 @@ export class DaemonTUI {
   private async openSession(sessionId: string): Promise<void> {
     if (this.stopped) return;
     const generation = ++this.sessionOpenGeneration;
+    this.sessionTransition = true;
+    try {
+      await Promise.all([this.leaveQueue(true), this.programStatus.switchSession(sessionId)]);
+      if (this.stopped || generation !== this.sessionOpenGeneration) return;
+      await this.loadSession(sessionId, generation);
+    } finally {
+      if (generation === this.sessionOpenGeneration) this.sessionTransition = false;
+    }
+  }
+
+  private async loadSession(sessionId: string, generation: number): Promise<void> {
     const isStale = (): boolean => this.stopped || this.sessionOpenGeneration !== generation;
-    await this.programStatus.switchSession(sessionId);
-    if (isStale()) return;
     const previous = this.controller;
-    await this.leaveQueue();
-    if (isStale()) return;
     this.clearStatusNotice();
     this.clearActivityTickTimer();
     this.turnActivityTracker.reset();
@@ -1924,8 +1960,18 @@ export class DaemonTUI {
     this.contentContinuations.setTarget(controller, 'main');
     this.contentContinuations.setExpanded(this.state.toolOutputExpanded);
     let lastIngress = controller.getState().durableIngress;
+    let persistence: boolean | undefined;
+    const syncPersistence = (view: SessionViewState) => {
+      if (!view.loaded || view.session?.id !== sessionId) return;
+      const temporary = view.session.ephemeral === true;
+      if (persistence === temporary) return;
+      persistence = temporary;
+      controller.setEphemeralHint(temporary);
+      if (!temporary) void controller.refreshDurableIngress();
+    };
     const unsubscribe = controller.subscribe(() => {
       const view = controller.getState();
+      syncPersistence(view);
       this.renderSession(view);
       // The shell can publish a durable receipt without a branch transcript op.
       if (lastIngress !== view.durableIngress && this.focusedNativeBranch()) this.refreshFocusedTranscript();
@@ -1957,6 +2003,7 @@ export class DaemonTUI {
     };
     await controller.open();
     if (abortIfStale()) return;
+    syncPersistence(controller.getState());
     this.renderSession(controller.getState());
     await this.configureExplicitSources(sessionId);
     if (abortIfStale()) return;
@@ -2864,7 +2911,7 @@ export class DaemonTUI {
     const turnId = identity.turnId === undefined ? undefined : String(identity.turnId);
     const agentId = identity.agentId ?? 'main';
     const key = agentId !== 'main'
-      ? JSON.stringify([controller.sessionId, agentId, identity.promptId, turnId])
+      ? branchMediaKey(controller.sessionId, agentId, identity.promptId)
       : identity.promptId === undefined ? `turn:${controller.sessionId}:${turnId}` : `prompt:${controller.sessionId}:${identity.promptId}`;
     const existing = this.attachmentSettlementLeases.get(key);
     if (existing !== undefined) {
@@ -2974,14 +3021,20 @@ export class DaemonTUI {
         view,
       );
       if (projection !== 'terminal') continue;
-      lease.settled = true;
-      lease.dispose?.();
-      lease.dispose = undefined;
-      void this.releaseAttachmentSettlementLease(key, lease);
+      this.settleAttachmentLease(key, lease);
     }
     if (!this.hasUnsettledAttachmentLeases(view.sessionId)) {
       this.releaseAttachmentSettlementController(view.sessionId);
     }
+  }
+
+  private settleAttachmentLease(key: string, lease: AttachmentSettlementLease): void {
+    if (lease.settled) return;
+    lease.settled = true;
+    lease.dispose?.();
+    lease.dispose = undefined;
+    void this.releaseAttachmentSettlementLease(key, lease);
+    if (!this.hasUnsettledAttachmentLeases(lease.sessionId)) this.releaseAttachmentSettlementController(lease.sessionId);
   }
 
   private async releaseAttachmentSettlementLease(
@@ -5846,7 +5899,7 @@ export class DaemonTUI {
   }
 
   private async deleteCurrentSessionFromPicker(row: SessionRow): Promise<void> {
-    await this.leaveQueue();
+    await this.leaveQueue(true);
     this.sideQuestions.close('Session closed.');
     this.mainControllerDispose?.();
     this.mainControllerDispose = undefined;

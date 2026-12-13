@@ -143,21 +143,28 @@ export function buildFocusedPendingProjection(
       ...Object.keys(queueView.queuedPromptMeta).filter(isModelSwitchQueueId),
       ...view.queuedPromptIds.filter(isModelSwitchQueueId),
     ]);
+    // Accepted steers keep engine slots until delivery but are not ordinary queue rows.
+    const hiddenSteers = nativeBranch ? pendingSteers.filter((steer) =>
+      steer.phase === 'waiting' && !view.queuedPromptIds.includes(steer.promptId)).length : 0;
     const switches = nativeBranch ? [...switchIds].map((id) => {
       const operationId = modelSwitchOperationIdFromQueueId(id);
       const index = view.queuedPromptIds.indexOf(id);
       return {
         operationId,
-        queueIndex: resolveModelSwitchQueueIndex(operationId, index < 0 ? previews.length : index, queueView.queuedPromptMeta),
+        queueIndex: resolveModelSwitchQueueIndex(operationId, (index < 0 ? previews.length : index) + hiddenSteers, queueView.queuedPromptMeta),
       };
     }) : [];
-    const projection = projectSessionQueue({ messages: previews, switches, tasks: view.tasks, editingItemId: editing?.promptId });
+    const messages = hiddenSteers === 0 ? previews : previews.map((item, index) => ({
+      ...item, queuePosition: item.queuePosition ?? index + hiddenSteers + switches.filter((sw) => sw.queueIndex <= index + hiddenSteers).length,
+    }));
+    const projection = projectSessionQueue({ messages, switches, tasks: view.tasks, editingItemId: editing?.promptId });
     const legacyGlobalHold = recoveryHeld && projection.review.length === 0;
     for (const projected of projection.rows) {
       if (projected.kind === 'modelSwitch') {
         queuedItems.push({
           promptId: projected.id, phase: 'model_switch', preview: projected.itemId,
-          canonicalIndex: projected.canonicalIndex, orderIndex: entries.length + queuedItems.length,
+          canonicalIndex: queueView.queuedPromptMeta[projected.id]?.queuePosition ?? projected.canonicalIndex + hiddenSteers,
+          orderIndex: entries.length + queuedItems.length,
           editable: false, withdrawable: false, acceleratable: false,
         });
         continue;
@@ -194,7 +201,7 @@ export function buildFocusedPendingProjection(
       const actionable = !isCron && !legacyGlobalHold && !quarantined;
       queuedItems.push({
         promptId: item.promptId,
-        canonicalIndex: projected.canonicalIndex,
+        canonicalIndex: item.queuePosition ?? projected.canonicalIndex + hiddenSteers,
         userMessageId: item.userMessageId,
         phase,
         preview,
@@ -211,7 +218,9 @@ export function buildFocusedPendingProjection(
   if (nativeBranch) {
     for (const receipt of ingress ?? []) {
       if (receipt.admission !== 'restoring' && receipt.admission !== 'waiting_switch') continue;
-      if (isSeen(receipt.prompt_id, receipt.user_message_id)) continue;
+      if (isSeen(receipt.prompt_id, receipt.user_message_id) || view.activePromptId === receipt.prompt_id ||
+          view.queuedPromptIds.includes(receipt.prompt_id) || view.blocks.some((block) => block.kind === 'user' &&
+            (block.promptId === receipt.prompt_id || (receipt.user_message_id !== undefined && block.userMessageId === receipt.user_message_id)))) continue;
       markSeen(receipt.prompt_id, receipt.user_message_id);
       const text = receipt.content.filter((part) => part.type === 'text').map((part) => part.text).join(' ');
       entries.push({

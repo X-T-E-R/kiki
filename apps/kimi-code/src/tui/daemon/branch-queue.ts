@@ -1,5 +1,5 @@
 import type { MessageContent } from '@kiki/protocol';
-import type { SessionController } from '@kiki/session-core/session/sessionController';
+import { RESYNC_PAUSED_ERROR, type SessionController } from '@kiki/session-core/session/sessionController';
 
 import { ChoicePickerComponent, type ChoiceOption } from '#/tui/components/dialogs/choice-picker';
 import { QUEUE_EDIT_RENEW_MS } from '#/tui/constant/rendering';
@@ -7,6 +7,74 @@ import type { TUIState } from '#/tui/tui-state';
 import { sanitizeShellOutput } from '#/tui/utils/shell-output';
 import type { PreparedDaemonPrompt } from './attachments';
 import type { FocusedPendingProjection } from './pending-queue';
+
+/** A controller may pause writes while another agent already has focus. */
+export class QueueHoldReleases {
+  private readonly pending = new Map<string, {
+    controller: SessionController;
+    finish: (release: (agentId: string, promptId: string) => Promise<unknown>) => Promise<void>;
+  }>();
+
+  constructor(private readonly report: (error: unknown) => void) {}
+
+  async detach(controller: SessionController, release: (agentId: string, promptId: string) => Promise<unknown>): Promise<void> {
+    const pending = [...this.pending.values()].filter((item) => item.controller === controller);
+    for (const item of pending) await item.finish(release);
+  }
+
+  has(controller: SessionController, agentId: string, promptId: string): boolean {
+    return this.pending.has(JSON.stringify([controller.sessionId, agentId, promptId]));
+  }
+
+  async release(edit: BranchQueueEdit, clearDraft: boolean): Promise<void> {
+    const { controller, agentId, promptId } = edit;
+    const key = JSON.stringify([controller.sessionId, agentId, promptId]);
+    let unsubscribe: (() => void) | undefined;
+    let flight: Promise<void> | undefined;
+    const ready = edit.close(clearDraft);
+    const attempt = async () => {
+      if (!(await ready)) return;
+      await controller.holdQueued(promptId, false, agentId);
+    };
+    const flush = (): Promise<void> => {
+      if (flight) return flight;
+      flight = attempt().then(() => {
+        unsubscribe?.();
+        this.pending.delete(key);
+      }, (error: unknown) => {
+        flight = undefined;
+        const paused = error instanceof Error && error.message === RESYNC_PAUSED_ERROR;
+        const state = controller.getState();
+        if (!paused && !state.resyncing && !state.resyncFailed) {
+          unsubscribe?.();
+          this.pending.delete(key);
+          this.report(error);
+          return;
+        }
+        unsubscribe ??= controller.subscribe(() => {
+          const next = controller.getState();
+          if (!next.resyncing && !next.resyncFailed) void flush();
+        });
+        if (!state.resyncing && !state.resyncFailed) void flush();
+      });
+      return flight;
+    };
+    this.pending.set(key, { controller, finish: async (release) => {
+      await flight;
+      if (!this.pending.has(key)) return;
+      unsubscribe?.();
+      // This controller is about to close and will never publish ready again.
+      try {
+        await release(agentId, promptId);
+      } catch (error) {
+        this.report(error);
+      } finally {
+        this.pending.delete(key);
+      }
+    } });
+    await flush();
+  }
+}
 
 /** One editor lease, bound to its original queue even during a focus change. */
 export class BranchQueueEdit {
@@ -22,6 +90,7 @@ export class BranchQueueEdit {
     readonly agentId: string,
     readonly promptId: string,
     private readonly editor: TUIState['editor'],
+    readonly current: () => boolean,
     private readonly onError: (error: unknown) => void,
   ) {}
 
@@ -36,7 +105,7 @@ export class BranchQueueEdit {
     this.holding = this.controller.holdQueued(this.promptId, true, this.agentId);
     if (!(await this.holding)) throw new Error('This server cannot hold queued messages for editing.');
     this.held = true;
-    if (this.read.signal.aborted) return;
+    if (this.read.signal.aborted || !this.current()) return;
     this.renewal = setTimeout(() => {
       void this.renew().catch(this.onError);
     }, QUEUE_EDIT_RENEW_MS);
@@ -45,9 +114,9 @@ export class BranchQueueEdit {
 
   async open(): Promise<boolean> {
     await this.renew();
-    if (this.read.signal.aborted) return false;
+    if (this.read.signal.aborted || !this.current()) return false;
     const content = await this.controller.readQueuedPromptContent(this.promptId, this.read.signal, this.agentId);
-    if (this.read.signal.aborted || this.editor.getText() !== '' || this.editor.inputMode !== 'prompt') return false;
+    if (this.read.signal.aborted || !this.current() || this.editor.getText() !== '' || this.editor.inputMode !== 'prompt') return false;
     if (content === undefined) throw new Error('That message has already started.');
     this.attachments = content.filter((part) => part.type !== 'text');
     this.editor.setText(content.filter((part) => part.type === 'text').map((part) => part.text).join('\n\n'));
@@ -55,7 +124,7 @@ export class BranchQueueEdit {
   }
 
   async replace(text: string, prepared?: PreparedDaemonPrompt): Promise<void> {
-    if (!this.active) return;
+    if (!this.active || !this.current()) throw new Error('The edited conversation changed.');
     const parts = prepared?.content;
     const body = parts?.filter((part) => part.type === 'text').map((part) => part.text).join('') ?? text;
     const attachments = [...this.attachments!, ...(parts?.filter((part) => part.type !== 'text') ?? [])];
@@ -64,14 +133,14 @@ export class BranchQueueEdit {
     await this.saving;
   }
 
-  async close(clearDraft: boolean): Promise<void> {
+  async close(clearDraft: boolean): Promise<boolean> {
     if (this.active && clearDraft) this.editor.setText('');
     this.read.abort();
     clearTimeout(this.renewal);
     // The caller already observes request errors. Order release after any late
     // acquisition/renewal or outstanding replacement, never after the content read.
     await Promise.allSettled([this.holding, this.saving]);
-    if (this.held) await this.controller.holdQueued(this.promptId, false, this.agentId);
+    return this.held;
   }
 }
 
@@ -80,6 +149,8 @@ interface QueueMenuHost {
   readonly restore: () => void;
   readonly current: () => boolean;
   readonly edit: (promptId: string) => Promise<void>;
+  readonly remove: (promptId: string) => Promise<boolean>;
+  readonly ownsMedia: (promptId: string) => boolean;
   readonly report: (message: string, error?: boolean) => void;
   readonly disposition: (result: Awaited<ReturnType<SessionController['steerQueued']>>) => void;
   readonly error: (error: unknown) => void;
@@ -128,8 +199,16 @@ export function showBranchQueueMenu(
         { value: 'clear', label: 'Clear queue', tone: 'danger' },
       ], async (choice) => {
         if (choice !== 'clear') return;
-        const { total, failed } = await controller.clearQueue(agentId);
-        host.report(`Cleared ${String(total - failed)} of ${String(total)} queued messages.`, failed > 0);
+        if (ids.some(host.ownsMedia)) {
+          // clearQueue returns counts, not which queued-only aborts actually won.
+          const results = await Promise.allSettled(ids.map(host.remove));
+          const removed = results.filter((r) => r.status === 'fulfilled' && r.value).length;
+          host.report(`Cleared ${String(removed)} of ${String(ids.length)} queued messages.`, removed !== ids.length);
+          for (const result of results) if (result.status === 'rejected') host.error(result.reason);
+        } else {
+          const { total, failed } = await controller.clearQueue(agentId);
+          host.report(`Cleared ${String(total - failed)} of ${String(total)} queued messages.`, failed > 0);
+        }
       });
       return;
     }
@@ -154,7 +233,7 @@ export function showBranchQueueMenu(
           await controller.setQueuedTiming(id, action, agentId);
           break;
         case 'abort':
-          if (!await controller.abortPrompt(id, agentId)) host.report('That message has already started.');
+          if (!await host.remove(id)) host.report('That message has already started.');
           break;
       }
     });
