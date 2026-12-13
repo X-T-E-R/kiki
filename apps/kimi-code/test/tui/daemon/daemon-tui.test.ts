@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { getKeybindings, KeybindingsManager, setKeybindings, TUI_KEYBINDINGS, visibleWidth } from '@kiki/pi-tui';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { MessageContent, Session, SessionSnapshotResponse } from '@kiki/protocol';
+import type { MessageContent, PromptItem, PromptSubmission, Session, SessionSnapshotResponse } from '@kiki/protocol';
 import type { SessionViewFacade, SessionViewSignal } from '@kiki/klient/session-view';
 import { filterOpsForGrade, gradeFor, type TranscriptGradeSpec, type TranscriptOpsCatchupResponse, type TranscriptResponse } from '@kiki/transcript';
 import { assertSessionWritable, SendNowError, SessionController } from '@kiki/session-core/session/sessionController';
@@ -1909,7 +1909,7 @@ describe('DaemonTUI commands', () => {
   });
 
   async function gradedSession() {
-    const { internal, tui, agentFacade, sessionFacade } = driver();
+    const { internal, tui, agentFacade, sessionFacade, filesFacade } = driver();
     let grades: TranscriptGradeSpec = {};
     let current!: (event: SessionViewSignal) => void;
     const view = sessionFacade.view;
@@ -1920,10 +1920,11 @@ describe('DaemonTUI commands', () => {
       return { ...subscribe(input, listener), setTranscriptGrades: (next) => { grades = next; } };
     });
     internal.client.klient['session'] = () => sessionFacade;
+    Object.assign(internal.client, { listDurableIngress: async () => ({ ingress: [] }) });
     internal.startupOverridesPending = false;
     await internal.openSession('session-1');
     agentFacade.prompt.mockResolvedValue({ turn_id: 7 });
-    return { internal, tui, agentFacade, sessionFacade, signal: (event: SessionViewSignal) => current(event),
+    return { internal, tui, agentFacade, sessionFacade, filesFacade, signal: (event: SessionViewSignal) => { current(event); },
       grade: (id: string) => gradeFor(grades, id) };
   }
 
@@ -1961,6 +1962,108 @@ describe('DaemonTUI commands', () => {
     expect(transcriptText(tui)).toContain('restored branch message');
     await internal.handleSlash('/branch main');
     expect(transcriptText(tui)).not.toContain('restored branch message');
+  });
+
+  async function durableMedia(mode: 'Enter' | 'Ctrl+S' | 'queue' | 'main', admission: 'restoring' | 'held') {
+    const { internal, tui, signal, grade, sessionFacade, filesFacade } = await gradedSession();
+    const { controller } = internal;
+    if (!(controller instanceof SessionController)) throw new Error('Expected a live controller');
+    const agentId = mode === 'main' ? 'main' : 'side';
+    if (agentId === 'side') {
+      sessionFacade.agents.mockResolvedValue({ side: { labels: { branch: 'true' } } });
+      await internal.handleSlash('/agent-transcript side');
+      signal({ type: 'transcript', generation: 0, event: {
+        type: 'transcript.reset', session_id: 'session-1', agent_id: 'side', grade: 'delta',
+        coverage: { kind: 'full', hasMoreOlder: false }, cursor: { epoch: 'epoch-1', seq: 1 },
+        snapshot: {
+          items: [{ kind: 'turn', turnId: 't1', ordinal: 1, state: 'running', origin: { kind: 'user' }, steps: [] }],
+          tasks: [], interactions: [], attachments: [], todos: [], prompts: [], meta: {},
+        },
+      } });
+      await vi.waitFor(() => { expect(controller.getAgentState('side').busy).toBe(true); });
+    }
+    let receipt: PromptItem;
+    const submitPrompt = vi.fn(async (_sessionId: string, body: PromptSubmission) => {
+      receipt = {
+        prompt_id: body.prompt_id!, user_message_id: body.prompt_id!, agent_id: body.agent_id, admission,
+        status: 'queued', created_at: '2026-01-01T00:00:03Z', content: body.content,
+      };
+      return receipt;
+    });
+    Object.assign(internal.client, {
+      submitPrompt, getDurableIngress: async () => receipt, listDurableIngress: async () => ({ ingress: [receipt] }),
+    });
+    const image = internal.imageAttachments.addImage(new Uint8Array(1024 * 1024), 'image/png', 1024, 1024, undefined, 'image-upload');
+    internal.fileAttachments.set(1, { id: 1, fileId: 'file-upload', expiresAt: freshUploadExpiry(), sourcePath: 'input.txt',
+      name: 'input.txt', mediaType: 'text/plain', size: 5, placeholder: '[file #1 input.txt]' });
+    if (mode === 'queue') tui.state.appState.busySubmit = 'queue';
+    tui.state.editor.setText(`inspect ${image.placeholder} [file #1 input.txt]`);
+    tui.state.editor.handleInput(mode === 'Ctrl+S' ? '\u0013' : '\r');
+    await vi.waitFor(() => { expect(controller.getDurableIngress()[0]).toMatchObject({ admission }); });
+    const body = submitPrompt.mock.calls[0]![1];
+    expect(body.admission).toBe('durable');
+    expect(body.agent_id ?? 'main').toBe(agentId);
+    expect(body.delivery_mode ?? 'queue').toBe(mode === 'main' || mode === 'queue' ? 'queue' : 'steer');
+    expect(tui.state.editor.getText()).toBe('');
+    const stored = internal.imageAttachments.get(image.id);
+    expect(stored?.kind === 'image' ? stored.bytes.byteLength : 0).toBe(0);
+    expect(internal.imageAttachments.size()).toBe(0);
+    expect(internal.fileAttachments.size).toBe(0);
+    const promptId = body.prompt_id!;
+    const key = agentId === 'main' ? `prompt:session-1:${promptId}` : JSON.stringify(['session-1', agentId, promptId]);
+    expect(internal.attachmentSettlementLeases.get(key)).toMatchObject({ agentId, promptId, settled: false });
+    if (agentId === 'side') {
+      await internal.handleSlash('/branch main');
+      expect(grade('side')).toBe('delta');
+    }
+    expect(filesFacade.delete).not.toHaveBeenCalled();
+    const publish = async (change: Partial<PromptItem>) => {
+      receipt = { ...receipt, ...change };
+      await controller.refreshDurableIngress();
+      expect(controller.getDurableIngress()).toContainEqual(receipt);
+    };
+    const expectReleased = async () => {
+      await vi.waitFor(() => { expect(internal.attachmentSettlementLeases.size).toBe(0); });
+      expect(filesFacade.delete.mock.calls).toEqual([['image-upload'], ['file-upload']]);
+      expect(grade('side')).toBe('off');
+      await tui.stop();
+    };
+    return { controller, signal, filesFacade, promptId, publish, expectReleased };
+  }
+
+  it('hands durable media from busy Enter to the branch until its canonical steer completes', async () => {
+    const { controller, signal, filesFacade, promptId, publish, expectReleased } = await durableMedia('Enter', 'restoring');
+    await publish({ admission: 'admitted', status: 'running', delivery_state: 'steered' });
+    expect(controller.getPendingSteers('side')[0]?.phase).toBe('waiting');
+    expect(filesFacade.delete).not.toHaveBeenCalled();
+    signal({ type: 'transcript', generation: 0, event: {
+      type: 'transcript.ops', session_id: 'session-1', agent_id: 'side', cursor: { epoch: 'epoch-1', seq: 2 }, through_seq: 2,
+      ops: [
+        { op: 'prompt.upsert', prompt: { promptId, userMessageId: promptId, status: 'completed', createdAt: '2026-01-01T00:00:03Z',
+          finishedAt: '2026-01-01T00:00:04Z', steeredAt: '2026-01-01T00:00:04Z' } },
+        { op: 'step.upsert', turnId: 't1', step: { kind: 'step', stepId: 't1.1', turnId: 't1', ordinal: 1, state: 'running' } },
+        { op: 'frame.upsert', turnId: 't1', stepId: 't1.1', frame: { kind: 'text', frameId: promptId, role: 'user', text: 'inspect',
+          origin: { kind: 'user' }, part: { partId: promptId, messageId: promptId, revision: 0, provenance: { source: 'engine' } } } },
+      ],
+    } });
+    await vi.waitFor(() => {
+      expect(controller.getAgentState('side').blocks).toContainEqual(expect.objectContaining({ kind: 'user', turnId: 't1', userMessageId: promptId }));
+    });
+    await expectReleased();
+  });
+
+  it.each(['Enter', 'Ctrl+S', 'queue'] as const)('settles held durable media on branch-only cancellation after %s', async (mode) => {
+    const { filesFacade, publish, expectReleased } = await durableMedia(mode, 'held');
+    await publish({ agent_id: undefined, admission: 'cancelled' });
+    expect(filesFacade.delete).not.toHaveBeenCalled();
+    await publish({ agent_id: 'side', admission: 'cancelled' });
+    await expectReleased();
+  });
+
+  it('settles ordinary main durable media on a delivery failure without a transcript block', async () => {
+    const { publish, expectReleased } = await durableMedia('main', 'restoring');
+    await publish({ admission: 'admitted', delivery_state: 'failed' });
+    await expectReleased();
   });
 
   it('streams /btw through the real controller at delta grade and releases only the side view at turn end', async () => {

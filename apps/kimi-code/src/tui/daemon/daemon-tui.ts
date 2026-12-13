@@ -180,7 +180,7 @@ import {
   resolveExecutorModels,
   type ResolvedExecutorModels,
 } from './executor-models';
-import { projectAttachmentSettlement } from './attachment-settlement';
+import { projectAttachmentSettlement, steerOwnsMedia } from './attachment-settlement';
 import { BranchQueueEdit, QueueHoldReleases, showBranchQueueMenu } from './branch-queue';
 import {
   agentIngress,
@@ -2383,15 +2383,8 @@ export class DaemonTUI {
           }
           throw error;
         });
-      if (
-        prepared !== undefined &&
-        this.controller === controller &&
-        (result.outcome === 'accepted' ||
-          result.outcome === 'steered' ||
-          result.outcome === 'started' ||
-          result.outcome === 'queued')
-      ) {
-        this.handoffPreparedMedia(prepared, controller, { promptId, agentId: targetAgentId });
+      if (prepared && this.controller === controller && steerOwnsMedia(controller, targetAgentId, result)) {
+        this.handoffPreparedMedia(prepared, controller, { promptId: result.promptId, agentId: targetAgentId }, editor.getText());
       }
       this.reportSteerDisposition(result);
     } catch (error) {
@@ -2489,10 +2482,9 @@ export class DaemonTUI {
       if (hasPromptDraft) {
         editor.disableSubmit = true;
         let draftResult: Awaited<ReturnType<SessionController['sendPromptNow']>>;
-        let prepared: Awaited<ReturnType<typeof prepareDaemonPrompt>> | undefined;
         try {
           const draft = editor.getText();
-          prepared = await this.preparePrompt(text, focusedAgentId);
+          const prepared = await this.preparePrompt(text, focusedAgentId);
           if (this.controller !== controller) return;
           const skillMap = new Map<string, string>();
           for (const skill of this.skillCommands.values()) {
@@ -2519,9 +2511,8 @@ export class DaemonTUI {
             if (error instanceof SendNowError && error.reason === 'refused' && this.controller === controller && this.focusedAgentId === focusedAgentId && editor.getText() === '') editor.setText(text);
             throw error;
           });
-          if (prepared !== undefined && this.controller === controller && (this.focusedAgentId !== focusedAgentId || editor.getText() === '') &&
-              (draftResult.outcome === 'accepted' || draftResult.outcome === 'steered' || draftResult.outcome === 'started' || draftResult.outcome === 'queued')) {
-            this.handoffPreparedMedia(prepared, controller, { promptId, agentId: focusedAgentId });
+          if (prepared && this.controller === controller && steerOwnsMedia(controller, focusedAgentId, draftResult)) {
+            this.handoffPreparedMedia(prepared, controller, { promptId: draftResult.promptId, agentId: focusedAgentId }, editor.getText());
           }
         } finally {
           editor.disableSubmit = false;
@@ -2533,17 +2524,7 @@ export class DaemonTUI {
         let draftOutcome = draftResult.outcome;
         if (draftOutcome === 'restoring' && this.controller === controller) {
           const settled = await waitForDurableDraftAdmission(controller, focusedAgentId, draftResult.promptId);
-          if (settled !== undefined) {
-            draftOutcome = settled;
-            if (
-              prepared !== undefined &&
-              this.controller === controller &&
-              (this.focusedAgentId !== focusedAgentId || editor.getText() === '') &&
-              (settled === 'accepted' || settled === 'steered' || settled === 'started' || settled === 'queued')
-            ) {
-              this.handoffPreparedMedia(prepared, controller, { promptId: draftResult.promptId, agentId: focusedAgentId });
-            }
-          }
+          if (settled !== undefined) draftOutcome = settled;
         }
         if (draftOutcome === 'started') return;
         if (
@@ -2656,7 +2637,7 @@ export class DaemonTUI {
       if (prepared !== undefined && this.controller === controller) {
         this.handoffPreparedMedia(prepared, controller, {
           agentId: targetAgentId, promptId: result.prompt_id, promptState: result.status,
-        });
+        }, result.admission === undefined ? '' : this.state.editor.getText());
       }
       if (!branch) await controller.resync();
       return;
@@ -2724,11 +2705,11 @@ export class DaemonTUI {
       planMode: this.state.appState.planMode,
     });
     if (submission !== undefined) submission.accepted = true;
-    if (prepared !== undefined) {
+    if (prepared !== undefined && this.controller === controller) {
       this.handoffPreparedMedia(prepared, controller, {
         promptId: result.prompt_id,
         promptState: result.status,
-      });
+      }, result.admission === undefined ? '' : this.state.editor.getText());
       await controller.resync();
     }
   }
@@ -2902,11 +2883,21 @@ export class DaemonTUI {
       readonly turnId?: number;
       readonly promptState?: PromptStatus;
     },
+    draft = '',
   ): void {
-    const uploadIds = [...prepared.mediaUploadIds, ...prepared.fileUploadIds];
-    if (uploadIds.length === 0) return;
-    for (const id of prepared.imageAttachmentIds) this.imageAttachments.remove(id);
-    for (const id of prepared.fileAttachmentIds) this.fileAttachments.delete(id);
+    const uploadIds = new Set([...prepared.mediaUploadIds, ...prepared.fileUploadIds]);
+    // An edit made while awaiting the receipt can still own some of the submitted placeholders.
+    for (const id of prepared.imageAttachmentIds) {
+      const image = this.imageAttachments.get(id);
+      if (image?.fileId && draft.includes(image.placeholder)) uploadIds.delete(image.fileId);
+      else this.imageAttachments.remove(id);
+    }
+    for (const id of prepared.fileAttachmentIds) {
+      const file = this.fileAttachments.get(id);
+      if (file?.fileId && draft.includes(file.placeholder)) uploadIds.delete(file.fileId);
+      else this.fileAttachments.delete(id);
+    }
+    if (uploadIds.size === 0) return;
     this.syncEditorAtomicPlaceholders();
     const turnId = identity.turnId === undefined ? undefined : String(identity.turnId);
     const agentId = identity.agentId ?? 'main';
@@ -2928,7 +2919,7 @@ export class DaemonTUI {
       promptId: identity.promptId,
       turnId,
       promptState: identity.promptState,
-      uploadIds: new Set(uploadIds),
+      uploadIds,
       deadlineAt,
       deadlineTimer: undefined,
       deleteRetryTimer: undefined,
@@ -2941,8 +2932,8 @@ export class DaemonTUI {
     }, Math.max(0, deadlineAt - Date.now()));
     lease.deadlineTimer.unref();
     this.attachmentSettlementLeases.set(key, lease);
-    if (agentId === 'main') this.settleAttachmentLeases(controller.getState());
-    else this.observeAgentMedia(controller, key, lease);
+    this.settleAttachmentLeases(controller.getState());
+    if (agentId !== 'main' && !lease.settled) this.observeAgentMedia(controller, key, lease);
   }
 
   private observeAgentMedia(controller: SessionController, key: string, lease: AttachmentSettlementLease): void {
@@ -3011,16 +3002,8 @@ export class DaemonTUI {
 
   private settleAttachmentLeases(view: SessionViewState, agentId = 'main'): void {
     for (const [key, lease] of this.attachmentSettlementLeases) {
-      if (lease.sessionId !== view.sessionId || lease.agentId !== agentId || lease.settled) continue;
-      const projection = projectAttachmentSettlement(
-        {
-          promptId: lease.promptId,
-          turnId: lease.turnId,
-          promptState: lease.promptState,
-        },
-        view,
-      );
-      if (projection !== 'terminal') continue;
+      if (lease.sessionId !== view.sessionId || lease.settled) continue;
+      if (projectAttachmentSettlement(lease, view, agentId) !== 'terminal') continue;
       this.settleAttachmentLease(key, lease);
     }
     if (!this.hasUnsettledAttachmentLeases(view.sessionId)) {
