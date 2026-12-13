@@ -76,7 +76,7 @@ describe('compaction-only retry classification', () => {
     }
   });
 
-  it('ignores only transport vetoes, not confirmed execution or user policy vetoes, for buffered summaries', () => {
+  it('ignores transport replay vetoes for buffered summaries while retaining user policy vetoes', () => {
     const confirmed = new APIConnectionError('upstream already generating');
     noteConfirmedRequestExecution(confirmed);
     const closed = attachErrorDetails(new ChatProviderError('websocket closed without a terminal frame'), { websocketCloseCode: 1005, retry: false });
@@ -84,7 +84,7 @@ describe('compaction-only retry classification', () => {
       const wrapped = new Error2(error.code, 'summary request failed', { cause: error });
       expect(isRetryableGenerateError(wrapped)).toBe(false);
       expect(isRetryableRequestInterruption(wrapped)).toBe(false);
-      expect(isRetryableCompactionError(wrapped)).toBe(error === closed);
+      expect(isRetryableCompactionError(wrapped)).toBe(true);
       attachErrorDetails(wrapped, { retry_policy_veto: true });
       expect(isRetryableCompactionError(wrapped)).toBe(false);
     }

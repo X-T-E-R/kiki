@@ -142,7 +142,7 @@ describe('retry veto provenance', () => {
     noteConfirmedRequestExecution(confirmed);
     expect(isRetryableGenerateError(confirmed)).toBe(false);
     expect(isRetryableRequestInterruption(confirmed)).toBe(false);
-    expect(isRetryableBufferedRequestError(confirmed)).toBe(false);
+    expect(isRetryableBufferedRequestError(confirmed)).toBe(true);
   });
 
   it('classifies antigravity_malformed_response as stream_terminal across provider_stream, provider_event, and provider_http while honoring local vetoes', () => {

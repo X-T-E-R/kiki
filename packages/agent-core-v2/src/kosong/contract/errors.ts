@@ -822,7 +822,7 @@ function isRetryableProviderFailure(error: unknown, mode: 'generation' | 'interr
     visited.add(current);
     const details = providerErrorMetadata(current);
     if (mode === 'buffered') {
-      if (details['execution'] === 'executed' && details['retry'] === false) return false;
+      if (details['server_tool_executed'] === true) return false;
       if (details['retry_policy_veto'] === true || details['compaction_stream_filtered'] === true) return false;
     } else if (details['retry'] === false || details['upstream_retryable'] === false) return false;
     if (details['upstream_retryable'] === true) explicitUpstreamRetry = true;

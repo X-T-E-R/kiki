@@ -322,7 +322,10 @@ export async function generate(
         ? watchdog.timeoutError
         : error;
     flushPending();
-    if (stream.hostedToolExecuted) noteConfirmedRequestExecution(resolvedError);
+    if (stream.hostedToolExecuted) {
+      noteConfirmedRequestExecution(resolvedError);
+      attachErrorDetails(resolvedError, { server_tool_executed: true });
+    }
     if (stream.thinkingOnlyRecoveryBlocked === true) attachErrorDetails(resolvedError, { retry: false });
     if (typeof resolvedError === 'object' && resolvedError !== null && stream.usage !== null) generateFailureUsage.set(resolvedError, stream.usage);
     if (typeof resolvedError === 'object' && resolvedError !== null && stream.continuationToken !== undefined && !isAbortError(resolvedError)) {

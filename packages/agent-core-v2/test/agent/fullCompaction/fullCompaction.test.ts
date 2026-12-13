@@ -988,7 +988,7 @@ describe('FullCompaction', () => {
     expect(ctx.llmCalls).toHaveLength(0);
   }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
 
-  it.each(['manual', 'auto', 'model-switch'] as const)('retries interrupted buffered %s summaries unless execution is confirmed', async (source) => {
+  it.each(['manual', 'auto', 'model-switch'] as const)('discards failed buffered %s summaries and retries stream interruptions', async (source) => {
     for (const failureKind of ['gateway', 'upstream-denial', 'terminated', 'premature-close', 'confirmed', 'transport-veto'] as const) {
       const firstFailure = deferred<void>();
       const inputs: string[][] = [];
@@ -1025,7 +1025,6 @@ describe('FullCompaction', () => {
           expect(service.begin({ source, strategy: 'summarize' })).toBe(true);
           pending = service.compacting!.promise;
         }
-        const rejected = failureKind === 'confirmed' ? expect(pending).rejects.toBeDefined() : undefined;
         await firstFailure.promise;
         await vi.advanceTimersByTimeAsync(299);
         expect(inputs).toHaveLength(1);
@@ -1033,13 +1032,6 @@ describe('FullCompaction', () => {
         expect(ctx.compactHistory()).toEqual(before);
         expect(countEvents(ctx.newEvents(), 'context.apply_compaction')).toBe(0);
         await vi.advanceTimersByTimeAsync(10_000);
-        if (rejected !== undefined) {
-          await rejected;
-          expect(inputs).toHaveLength(1);
-          expect(ctx.compactHistory()).toEqual(before);
-          expect(records).toContainEqual({ event: 'compaction_failed', properties: expect.objectContaining({ retry_count: 0 }) });
-          continue;
-        }
         const result = await pending;
         vi.useRealTimers();
         expect(inputs).toHaveLength(2);

@@ -8,7 +8,7 @@ import { IAgentLoopService } from '#/agent/loop/loop';
 import { panelAccountingKey } from '#/agent/usage/panelAccounting';
 import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
 import { LifecycleScope } from '#/app/scopes';
-import { APIConnectionError, APIContextOverflowError, APIStatusError, markProviderEventError, noteConfirmedRequestExecution, noteExecutedRequestDelivery } from '#/kosong/contract/errors';
+import { APIConnectionError, APIContextOverflowError, APIStatusError, markProviderEventError, noteConfirmedRequestExecution } from '#/kosong/contract/errors';
 import { attachErrorDetails } from '#/errors';
 import { fileReadLedgerBudget, renderFileReads } from '#/agent/contextMemory/fileReadLedger';
 import { UNKNOWN_CAPABILITY } from '#/kosong/contract/capability';
@@ -244,7 +244,7 @@ describe('relay gate fixtures', () => {
       attempts += 1;
       await callbacks?.onMessagePart?.({ type: 'text', text: 'Discard this failed summary.' });
       const error = markProviderEventError(new APIStatusError(502, 'stream ended'), 'gateway_stream_terminal_error');
-      noteExecutedRequestDelivery(error);
+      noteConfirmedRequestExecution(error);
       attachErrorDetails(error, { upstream_retryable: false });
       firstFailure();
       throw error;
@@ -800,7 +800,7 @@ describe('relay gate fixtures', () => {
         attempts += 1;
         await callbacks?.onMessagePart?.({ type: 'text', text: 'Discard this failed default summary.' });
         const error = markProviderEventError(new APIStatusError(502, 'stream ended'), 'gateway_stream_terminal_error');
-        noteExecutedRequestDelivery(error);
+        noteConfirmedRequestExecution(error);
         attachErrorDetails(error, { upstream_retryable: false });
         firstFailure();
         throw error;
