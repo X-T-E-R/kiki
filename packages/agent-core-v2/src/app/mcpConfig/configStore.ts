@@ -8,7 +8,10 @@ import { isPlainObject } from '#/_base/utils/types';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { LifecycleScope } from '#/app/scopes';
 import { ErrorCodes, Error2, toErrorMessage } from '#/errors';
-import { McpServerConfigSchema, type McpServerConfig } from '#/mcpCore/config-schema';
+import {
+  describeMcpSchemaError, McpServerConfigSchema, McpServerHttpConfigSchema, McpServerSseConfigSchema,
+  McpServerStdioConfigSchema, type McpServerConfig,
+} from '#/mcpCore/config-schema';
 import { mcpServerConfigsEqual } from '#/mcpCore/connection-manager';
 import { IFileSystemStorageService } from '#/persistence/interface/storage';
 
@@ -100,13 +103,20 @@ export class McpConfigStore extends Disposable implements IMcpConfigStore {
     return this.mutate(async () => {
       const normalized = parseServerInput(server);
       const file = await this.read();
-      if (!Object.hasOwn(file.rawServers, normalized.name)) {
-        throw serverNotFound(normalized.name);
+      const previous = file.servers.find((entry) => entry.name === normalized.name);
+      if (previous === undefined) throw serverNotFound(normalized.name);
+      const raw = file.rawServers[normalized.name];
+      if (!isPlainObject(raw)) throw configError(`Invalid MCP server "${normalized.name}" in global config`);
+      const foreign = Object.fromEntries(Object.entries(raw).filter(([key]) =>
+        !Object.hasOwn(LOCAL_FIELDS[previous.transport], key) && !Object.hasOwn(LOCAL_FIELDS[normalized.transport], key),
+      ));
+      const next: Record<string, unknown> = { ...foreign, ...persistedEntry(normalized) };
+      if (typeof raw['type'] === 'string') {
+        if (previous.transport !== normalized.transport) next['type'] = normalized.transport;
+        if (!Object.hasOwn(raw, 'transport')) delete next['transport'];
       }
-      await this.write(file, {
-        ...file.rawServers,
-        [normalized.name]: persistedEntry(normalized),
-      });
+      writeEnabled(next, raw, normalized.enabled);
+      await this.write(file, { ...file.rawServers, [normalized.name]: next });
       return this.list();
     });
   }
@@ -125,10 +135,9 @@ export class McpConfigStore extends Disposable implements IMcpConfigStore {
       }
       const raw = file.rawServers[expected.name];
       if (!isPlainObject(raw)) throw configError(`Invalid MCP server "${expected.name}" in global config`);
-      await this.write(file, {
-        ...file.rawServers,
-        [expected.name]: { ...raw, enabled: false },
-      });
+      const next = { ...raw };
+      writeEnabled(next, raw, false);
+      await this.write(file, { ...file.rawServers, [expected.name]: next });
     });
   }
 
@@ -178,8 +187,8 @@ export class McpConfigStore extends Disposable implements IMcpConfigStore {
     let parsed: unknown;
     try {
       parsed = JSON.parse(text) as unknown;
-    } catch (error: unknown) {
-      throw configError(`Invalid JSON in ${this.path}: ${toErrorMessage(error)}`, error);
+    } catch {
+      throw configError(`Invalid JSON in ${this.path}`);
     }
     if (!isPlainObject(parsed)) {
       throw configError(`Invalid MCP config in ${this.path}: expected a JSON object`);
@@ -203,6 +212,22 @@ export class McpConfigStore extends Disposable implements IMcpConfigStore {
 }
 
 const NO_ABORT = new AbortController().signal;
+const LOCAL_FIELDS = {
+  stdio: McpServerStdioConfigSchema.shape,
+  http: McpServerHttpConfigSchema.shape,
+  sse: McpServerSseConfigSchema.shape,
+};
+
+function writeEnabled(next: Record<string, unknown>, original: Record<string, unknown>, enabled: boolean | undefined): void {
+  if (typeof original['disabled'] === 'boolean') {
+    if (enabled !== undefined) next['disabled'] = !enabled;
+    if (!Object.hasOwn(original, 'enabled')) {
+      delete next['enabled'];
+      return;
+    }
+  }
+  if (enabled !== undefined) next['enabled'] = enabled;
+}
 
 function parseServerInput(server: GlobalMcpServerConfig): GlobalMcpServerConfig {
   const { name, ...config } = server;
@@ -213,8 +238,7 @@ function parseServer(name: string, value: unknown): GlobalMcpServerConfig {
   const result = McpServerConfigSchema.safeParse(value);
   if (!result.success) {
     throw configError(
-      `Invalid MCP server "${name}" in global config: ${result.error.message}`,
-      result.error,
+      `Invalid MCP server "${name}" in global config: ${describeMcpSchemaError(result.error)}`,
     );
   }
   return { name, ...result.data };

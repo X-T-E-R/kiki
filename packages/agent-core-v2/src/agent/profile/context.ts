@@ -3,6 +3,7 @@ import { instructionVersion, type InstructionFile } from '#/agent/agentsMdRemind
 
 import { findGitWorkTree } from '#/app/git/workTree';
 import type { IHostFileSystem } from '#/os/interface/hostFileSystem';
+import { OsFsErrors, toHostFsError } from '#/os/interface/hostFsErrors';
 
 import type { SystemPromptContext } from './profile';
 
@@ -240,14 +241,21 @@ export async function loadAgentsMdForRoots(
         `increase cost and may impact performance; consider trimming.`,
     );
   }
-  const warning = loadWarnings.length > 0 ? loadWarnings.join('\n') : undefined;
   const paths = discovered.map((file) => normalize(file.path));
   const files = await Promise.all(discovered.map(async (file) => ({
-    path: normalize(await deps.fs.realpath(file.path).catch(() => file.path)),
+    path: normalize(await deps.fs.realpath(file.path).catch((error: unknown) => {
+      const failure = toHostFsError(error, { path: file.path, op: 'realpath' });
+      if (failure.code !== OsFsErrors.codes.OS_FS_NOT_FOUND && failure.code !== OsFsErrors.codes.OS_FS_NOT_DIRECTORY) {
+        const errno = failure.details?.['errno'];
+        warnLoad(`realpath failed for ${file.path} (${typeof errno === 'string' ? errno : failure.code}); using the original path.`);
+      }
+      return file.path;
+    })),
     version: instructionVersion(file.content),
     scope: basename(dirname(file.path)).toLowerCase() === '.kiki' ? dirname(dirname(file.path)) : dirname(file.path),
     runtimeId: 'local',
   })));
+  const warning = loadWarnings.length > 0 ? loadWarnings.join('\n') : undefined;
   return { content, warning, paths, files, entries: discovered };
 }
 

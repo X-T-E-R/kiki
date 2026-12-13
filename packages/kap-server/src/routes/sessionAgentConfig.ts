@@ -46,12 +46,14 @@ export async function applySessionAgentConfig(
     if (agentConfig.execution !== undefined) {
       throw new Error2(ErrorCodes.REQUEST_INVALID, 'A persona change cannot be combined with an executor selection; apply one change at a time');
     }
-    const custom = (await session.accessor.get(ISessionMetadata).read()).custom;
+    const metadata = session.accessor.get(ISessionMetadata);
+    const custom = (await metadata.read()).custom;
     if (custom?.['room_member_of'] !== undefined) {
       throw new Error2(ErrorCodes.REQUEST_INVALID, 'Room member personas follow their room membership; update the room instead');
     }
     const activity = session.accessor.get(ISessionActivityView);
     const state = profile.data();
+    const previousPersona = state.personaId;
     if (state.driver === 'external') {
       throw new Error2(ErrorCodes.REQUEST_INVALID, 'Externally driven conversations manage their persona on the owning client');
     }
@@ -86,6 +88,23 @@ export async function applySessionAgentConfig(
         throw new Error2(ErrorCodes.REQUEST_INVALID, error.message);
       }
       throw error;
+    }
+    if (previousPersona !== undefined && previousPersona !== agentConfig.persona) {
+      const removePreviousPersona = (current: Record<string, unknown>) => {
+        if (current['bot_persona_id'] === previousPersona) {
+          delete current['bot_persona_id'];
+          delete current['persona_home_managed'];
+        }
+        if (current['persona_id'] === previousPersona) delete current['persona_id'];
+        return current;
+      };
+      if (metadata.updateCustom !== undefined) {
+        await metadata.updateCustom(removePreviousPersona, { touchUpdatedAt: false });
+      } else {
+        const current = await metadata.read();
+        await metadata.update({ custom: removePreviousPersona({ ...current.custom }) }, { touchUpdatedAt: false });
+      }
+      await session.accessor.get(IPersonaStore).releaseHomeSession(previousPersona, session.id);
     }
     session.accessor.get(IEventService).publish(
       new SessionMetaUpdated({

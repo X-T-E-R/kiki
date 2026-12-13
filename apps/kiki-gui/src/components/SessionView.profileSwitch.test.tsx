@@ -20,7 +20,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { NamedAgentProfile, Session } from '@kiki/protocol';
+import { emptySessionUsage, type NamedAgentProfile, type Session } from '@kiki/protocol';
 import { clearComposerState, clearStoredDrafts, resetComposerMemoryForTests, resetDraftMemoryForTests } from '@kiki/session-core/composer';
 import { settingsSnapshot } from '@kiki/session-core/settings';
 import { I18nProvider } from '../i18n';
@@ -423,11 +423,19 @@ beforeEach(() => {
   // A workspace_id is what puts the profile catalog in scope; without it the
   // picker is deliberately empty.
   fixture.session = {
+    id: 'session-a',
     workspace_id: 'wd_alpha',
     title: 'Release prep',
-    agent_config: { profile: 'agent' },
-    metadata: {},
-  } as unknown as Session;
+    created_at: '2026-10-20T00:00:00.000Z',
+    updated_at: '2026-10-20T00:00:00.000Z',
+    busy: false,
+    last_seq: 1,
+    agent_config: { profile: 'agent', model: '' },
+    metadata: { cwd: '/workspace' },
+    usage: emptySessionUsage(),
+    permission_rules: [],
+    message_count: 0,
+  };
   promptResult.current = { status: 'started', prompt_id: 'prompt-1' };
 });
 
@@ -1368,11 +1376,10 @@ describe('effort-only changes stay on the current engine', () => {
       }],
     });
     fixture.session = {
-      workspace_id: 'wd_alpha',
-      title: 'Release prep',
+      ...fixture.session!,
       executor_id: 'claude-acp',
       agent_config: {
-        profile: 'agent',
+        ...fixture.session!.agent_config,
         execution: {
           version: 1,
           selection: { executor: 'claude-acp', overrides: { model: 'vendor/sonnet', thinking: 'medium' } },
@@ -1381,8 +1388,7 @@ describe('effort-only changes stay on the current engine', () => {
           generation: 1,
         },
       },
-      metadata: {},
-    } as unknown as Session;
+    };
 
     const { container } = await mount();
     const trigger = await waitForElement(container, '#composer-execution-select');
@@ -1417,11 +1423,10 @@ describe('effort-only changes stay on the current engine', () => {
     fixture.model = undefined;
     listModels.mockResolvedValue({ items: [] });
     fixture.session = {
-      workspace_id: 'wd_alpha',
-      title: 'Release prep',
+      ...fixture.session!,
       executor_id: 'claude-acp',
       agent_config: {
-        profile: 'agent',
+        ...fixture.session!.agent_config,
         execution: {
           version: 1,
           selection: { executor: 'claude-acp', overrides: { model: 'vendor/sonnet', thinking: 'medium' } },
@@ -1430,8 +1435,7 @@ describe('effort-only changes stay on the current engine', () => {
           generation: 1,
         },
       },
-      metadata: {},
-    } as unknown as Session;
+    };
 
     const { container } = await mount();
     await click(await waitForElement(container, '#composer-execution-select'));
@@ -1657,15 +1661,11 @@ describe('live session bidirectional persona switching through ProfileSelect', (
     fixture.profile = 'agent';
     fixture.model = 'fixture/default-model';
     fixture.session = {
-      id: 'session-a',
-      workspace_id: 'wd_alpha',
+      ...fixture.session!,
       title: 'Polling thread',
-      updated_at: '2026-10-20T00:00:00.000Z',
-      last_seq: 1,
       agent_config: { profile: 'agent', model: 'fixture/default-model' },
-      metadata: {},
-      usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0, total_cost_usd: 0, context_tokens: 0, context_limit: 0, turn_count: 1 },
-    } as unknown as Session;
+      usage: { ...emptySessionUsage(), turn_count: 1 },
+    };
   });
 
   it('switches a regular thread to a persona thread via a single profile update and refreshes the chip', async () => {

@@ -12,7 +12,7 @@ import { IRoomService } from '@kiki/agent-core-v2/app/room/room';
 import { IPersonaStore } from '@kiki/agent-core-v2/app/persona/personaStore';
 import { IThreadCommunicationService } from '@kiki/agent-core-v2/app/threadCommunication/threadCommunication';
 import { SEND_PEER_THREAD_MESSAGE, peerSendCapability } from '@kiki/agent-core-v2/app/threadCommunication/peerThreadCapability';
-import { type PersonaSummary, type Session } from '@kiki/protocol';
+import { type PersonaSummary, type Session, type SidebarSessionsPage } from '@kiki/protocol';
 import { createKlient } from '@kiki/klient/http';
 import { startServer, type RunningServer } from '../src/start';
 import { authedFetch } from './helpers/auth';
@@ -668,6 +668,60 @@ describe('persona backend contracts', () => {
     expect(coldCleared.data.agent_config.persona).toBeUndefined();
     const clearedQuery = await request<{ items: { id: string; meta: { persona_id?: string } }[] }>('/sessions/query?page_size=50');
     expect(clearedQuery.data.items.find((item) => item.id === session.id)?.meta.persona_id).toBeUndefined();
+  });
+
+  it.each([
+    ['automatic', null], ['automatic', 'other'], ['claimed', null], ['claimed', 'other'],
+  ] as const)('releases the %s daily chat after switching to %s, including cold reads and handoff delivery', async (kind, next) => {
+    await persona();
+    await persona('other');
+    const bots = server.core.accessor.get(IBotService);
+    const sessions = server.core.accessor.get(ISessionManager);
+    const source = await create({ persona: undefined, metadata: { cwd: home } });
+    const id = kind === 'automatic'
+      ? (await bots.ensureHomeSession('example')).homeSessionId!
+      : (await create({ persona_home: true, metadata: { cwd: home } })).id;
+    expect((await bots.resolve('example'))?.homeSessionId).toBe(id);
+    const switched = await request<Session>(`/sessions/${id}/profile`, 'POST', { agent_config: { persona: next } });
+    expect(switched.code, switched.msg).toBe(0);
+    expect(switched.data.agent_config.persona?.id).toBe(next ?? undefined);
+    await sessions.close(id);
+    const heads = await request<PersonaSummary[]>('/personas');
+    expect.soft(heads.data.find((item) => item.id === 'example')?.homeSessionId).toBeUndefined();
+    expect.soft((await bots.resolve('example'))?.homeSessionId).toBeUndefined();
+    const query = await request<{ items: { id: string; meta: { persona_id?: string } }[] }>('/sessions/query?page_size=50');
+    const row = query.data.items.find((item) => item.id === id);
+    expect(row).toBeDefined();
+    expect.soft(row?.meta.persona_id).toBe(next ?? undefined);
+    const sidebar = await request<SidebarSessionsPage>('/sidebar/sessions?page_size=50');
+    const unit = sidebar.data.units.find((item) => item.kind === 'session' && item.row.id === id);
+    if (unit?.kind !== 'session') throw new Error(`Missing sidebar session ${id}`);
+    expect.soft(unit.row.bot_persona_id).toBeUndefined();
+    expect.soft(unit.row.persona_id).toBe(next ?? undefined);
+    expect(sessions.get(id)).toBeUndefined();
+    await sessions.resume(id);
+    const reopened = await request<Session>(`/sessions/${id}`);
+    expect(reopened.data.agent_config.persona?.id).toBe(next ?? undefined);
+    const send = vi.spyOn(peerSendCapability(server.core.accessor.get(IThreadCommunicationService)), SEND_PEER_THREAD_MESSAGE)
+      .mockResolvedValue({ messageId: 'new-home', targetSeq: 1, acceptedAt: Date.now(), deduplicated: false, delivery: 'pending' });
+    const receipt = await bots.sendHandoff({ sourceSessionId: source.id, target: '@example', content: 'For the new home.', idempotencyKey: 'after-switch' });
+    const fresh = (await bots.ensureHomeSession('example')).homeSessionId;
+    expect(fresh).toBeDefined();
+    expect(fresh).not.toBe(id);
+    expect(receipt.handoff?.targetSessionId).toBe(fresh);
+    expect(send.mock.calls[0]?.[0].target.sessionId).toBe(fresh);
+  });
+
+  it('keeps the replacement daily chat when a former home changes persona', async () => {
+    await persona();
+    const bots = server.core.accessor.get(IBotService);
+    const previous = (await bots.ensureHomeSession('example')).homeSessionId!;
+    const current = await create({ metadata: { cwd: home } });
+    await bots.setHomeSession('example', current.id);
+    const switched = await request(`/sessions/${previous}/profile`, 'POST', { agent_config: { persona: null } });
+    expect(switched.code, switched.msg).toBe(0);
+    expect((await bots.resolve('example'))?.homeSessionId).toBe(current.id);
+    expect((await server.core.accessor.get(ISessionIndex).get(previous))?.custom?.['bot_persona_id']).toBeUndefined();
   });
 
   it('applies explicit profile, model and thinking as overrides on a persona switch', async () => {

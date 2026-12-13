@@ -2,7 +2,8 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, normalize } from 'pathe';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { toHostFsError } from '#/os/interface/hostFsErrors';
 
 import { symlinkDir, windowsSymlinksUnavailable } from '../../_base/utils/symlink';
 
@@ -109,6 +110,27 @@ describe('loadAgentsMd symlinked files', () => {
 });
 
 describe('loadAgentsMd unreadable paths', () => {
+  it.each(['ENOENT', 'ENOTDIR', 'EACCES', 'EIO'])('keeps readable instructions and diagnoses realpath %s only for non-missing errors', async (code) => {
+    const bad = join(homeDir, '.kiki', 'AGENTS.md');
+    await mkdir(join(homeDir, '.kiki'));
+    await writeFile(bad, 'global');
+    await writeFile(join(workDir, 'AGENTS.md'), 'good workspace');
+    const error = Object.assign(new Error('fixture failure'), { code });
+    const resolve = fs.realpath.bind(fs);
+    vi.spyOn(fs, 'realpath').mockImplementation(async (path) => {
+      if (normalize(path) === normalize(bad)) throw toHostFsError(error, { path, op: 'realpath' });
+      return resolve(path);
+    });
+    const result = await prepareSystemPromptContext({ fs, homeDir }, workDir);
+    expect(result.agentsMd).toContain('good workspace');
+    if (code === 'ENOENT' || code === 'ENOTDIR') expect(result.agentsMdWarning).toBeUndefined();
+    else {
+      expect(result.agentsMdWarning?.split('\n')).toHaveLength(1);
+      expect(result.agentsMdWarning).toContain(normalize(bad));
+      expect(result.agentsMdWarning).toContain('realpath');
+      expect(result.agentsMdWarning).toContain(code);
+    }
+  });
   it('warns when an instruction file exists but is a dangling symlink', async () => {
     const brandHome = await mkdtemp(join(tmpdir(), 'kimi-agents-brand-'));
     extraDirs.push(brandHome);

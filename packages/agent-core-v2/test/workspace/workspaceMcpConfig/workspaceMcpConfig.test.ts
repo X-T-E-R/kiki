@@ -10,6 +10,8 @@ import { createServices } from '#/_base/di/test';
 import { AsyncEmitter, Emitter, Event } from '#/_base/event';
 import { IPluginUsageService, type PluginUsageChange } from '#/app/pluginUsage/pluginUsage';
 import { ILogService } from '#/_base/log/log';
+import { loadMcpServersDetailed, parseMcpJsonTextTolerant } from '#/app/mcpConfig/configLoader';
+import { describeWorkspaceTrustSources } from '#/workspace/workspaceTrust/mcpDisclosure';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { IConfigService } from '#/app/config/config';
 import { MCP_SECTION, type McpSection } from '#/app/mcpConfig/configSection';
@@ -94,7 +96,7 @@ describe('WorkspaceMcpConfigService', () => {
     };
   }
 
-  function createService(mcpSection?: McpSection, usage?: IPluginUsageService): IWorkspaceMcpConfigService {
+  function createService(mcpSection?: McpSection, usage?: IPluginUsageService, log = stubLog()): IWorkspaceMcpConfigService {
     const ix = createServices(disposables, {
       strict: true,
       additionalServices: (reg) => {
@@ -108,7 +110,7 @@ describe('WorkspaceMcpConfigService', () => {
         });
         if (usage !== undefined) reg.defineInstance(IPluginUsageService, usage);
         else reg.definePartialInstance(IPluginUsageService, { enabled: () => false, onDidChange: Event.None as IPluginUsageService['onDidChange'] });
-        reg.defineInstance(ILogService, stubLog());
+        reg.defineInstance(ILogService, log);
         reg.definePartialInstance(IConfigService, {
           ready: Promise.resolve(),
           get: <T = unknown>(domain: string): T =>
@@ -464,6 +466,35 @@ describe('WorkspaceMcpConfigService', () => {
       good: stdioConfig('good'),
       pluginOnly: stdioConfig('plugin'),
     });
+  });
+
+  it('omits MCP secrets from syntax and schema warnings, logs and the trust disclosure', async () => {
+    const syntax = '{"mcpServers":{"broken":{"env":{"TOKEN":SENTINEL_ENV}}}}';
+    await writeFile(join(cwd, '.mcp.json'), syntax);
+    const entries = {
+      good: { command: 'good', env: { TOKEN: 'SENTINEL_GOOD' } },
+      bad: { url: 'https://example.test', headers: { token: ['SENTINEL_HEADER'] }, auth: 'SENTINEL_AUTH' },
+    };
+    await writeRawProjectConfig(entries);
+    const log = stubLog();
+    const warn = vi.spyOn(log, 'warn');
+    const service = createService(undefined, undefined, log);
+    await service.ready;
+    expect(service.servers()['good']).toMatchObject({ command: 'good' });
+    const input = { fs: new HostFileSystem(), cwd, homeDir };
+    const detailed = await loadMcpServersDetailed({ ...input, tolerant: true });
+    const trust = await describeWorkspaceTrustSources({ ...input, osHomeDir: homeDir,
+      readAdditionalDirs: async () => ({ projectRoot: cwd, configPath: '', additionalDirs: [] }) });
+    expect(trust.gatedMcpServers.map((entry) => entry.name)).toEqual(['good']);
+    const storageWarnings = [parseMcpJsonTextTolerant('user', syntax).warnings,
+      parseMcpJsonTextTolerant('user', JSON.stringify({ mcpServers: entries })).warnings];
+    for (const output of [detailed.warnings, storageWarnings, warn.mock.calls, trust]) {
+      const serialized = JSON.stringify(output);
+      expect.soft(serialized).not.toContain('SENTINEL_');
+      expect.soft(serialized).toContain('invalid JSON');
+      expect.soft(serialized).toContain('headers');
+      expect.soft(serialized).toContain('invalid_type');
+    }
   });
 
   it('keeps plugin servers when a project .mcp.json file is invalid JSON', async () => {

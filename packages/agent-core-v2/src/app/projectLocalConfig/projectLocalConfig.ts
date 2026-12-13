@@ -11,7 +11,10 @@ export interface ProjectAdditionalDirsLoadResult {
 export interface IProjectLocalConfigService {
   readonly _serviceBrand: undefined;
 
-  readAdditionalDirs(workDir: string): Promise<ProjectAdditionalDirsLoadResult>;
+  readAdditionalDirs(
+    workDir: string,
+    onResolved?: (projectRoot: string, configPath: string) => Promise<void>,
+  ): Promise<ProjectAdditionalDirsLoadResult>;
   resolveAdditionalDirs(baseDir: string, additionalDirs: readonly string[]): Promise<string[]>;
   appendAdditionalDir(
     workDir: string,

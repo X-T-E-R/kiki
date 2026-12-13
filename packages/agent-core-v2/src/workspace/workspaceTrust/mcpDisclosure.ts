@@ -56,7 +56,7 @@ export async function describeWorkspaceTrustSources(input: ResolveMcpJsonPathsIn
     }, []),
     inspect('additional directories', () => input.readAdditionalDirs(input.cwd), undefined),
     inspect('AGENTS.md instructions', () => loadAgentsMdForRoots({ fs: input.fs, homeDir: input.osHomeDir }, input.homeDir, [input.cwd]), undefined),
-    inspect('skill sources', () => projectRoots(input.cwd), []),
+    inspect('skill sources', () => projectRoots(input.cwd, { warn: (message) => warnings.push(message) }), []),
     inspect('agent profile sources', () => projectAgentRoots(input.fs, input.cwd, (message) => warnings.push(message)), []),
   ]);
   const instructionSources = {

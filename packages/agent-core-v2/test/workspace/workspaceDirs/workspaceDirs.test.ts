@@ -6,13 +6,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { DisposableStore } from '#/_base/di/lifecycle';
 import { createServices } from '#/_base/di/test';
-import { Emitter, Event } from '#/_base/event';
+import { Emitter } from '#/_base/event';
 import { ILogService } from '#/_base/log/log';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { IProjectLocalConfigService } from '#/app/projectLocalConfig/projectLocalConfig';
 import { HostFileSystem } from '#/os/backends/node-local/hostFsService';
 import { IHostFileSystem } from '#/os/interface/hostFileSystem';
-import { IHostFsWatchService, type HostFsChange } from '#/os/interface/hostFsWatch';
+import { IHostFsWatchService } from '#/os/interface/hostFsWatch';
+import { HostFsWatchService } from '#/os/backends/node-local/hostFsWatchService';
 import { FileProjectLocalConfigService } from '#/persistence/backends/node-fs/projectLocalConfigService';
 import { IWorkspaceContext } from '#/workspace/workspaceContext/workspaceContext';
 import { IWorkspaceDirs } from '#/workspace/workspaceDirs/workspaceDirs';
@@ -41,7 +42,7 @@ describe('WorkspaceDirsService project-local trust', () => {
     await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
   });
 
-  function createService(initiallyTrusted: boolean) {
+  function createService(initiallyTrusted: boolean, cwd = workDir) {
     let trusted = initiallyTrusted;
     const warnings: string[] = [];
     const emitter = new Emitter<WorkspaceTrustChange>();
@@ -67,7 +68,7 @@ describe('WorkspaceDirsService project-local trust', () => {
       strict: true,
       additionalServices: (reg) => {
         registerStateServices(reg);
-        reg.definePartialInstance(IWorkspaceContext, { cwd: workDir });
+        reg.definePartialInstance(IWorkspaceContext, { cwd });
         reg.definePartialInstance(IBootstrapService, { osHomeDir: homeDir });
         reg.defineInstance(IWorkspaceTrust, trust);
         reg.defineInstance(IHostFileSystem, fs);
@@ -77,11 +78,12 @@ describe('WorkspaceDirsService project-local trust', () => {
             warnings.push(message);
           },
         });
-        reg.definePartialInstance(IHostFsWatchService, { watch: () => ({ ready: Promise.resolve(), onDidChange: Event.None as Event<HostFsChange>, dispose: () => {} }) });
+        reg.define(IHostFsWatchService, HostFsWatchService);
         reg.define(IWorkspaceDirs, WorkspaceDirsService);
       },
     });
-    return { dirs: ix.get(IWorkspaceDirs), trust, readText, warnings };
+    const watch = vi.spyOn(ix.get(IHostFsWatchService), 'watch');
+    return { dirs: ix.get(IWorkspaceDirs), trust, readText, warnings, watch };
   }
 
   it('preserves TOML dates and workspace fields when persisting another directory', async () => {
@@ -143,6 +145,28 @@ describe('WorkspaceDirsService project-local trust', () => {
 
     expect(dirs.additionalDirs).toEqual([]);
     expect(warnings.some((message) => message.includes('initial load degraded'))).toBe(true);
+  });
+
+  it.each(['.', 'nested'])('notices repairs to a malformed project config from %s without restarting', async (subdir) => {
+    const cwd = join(workDir, subdir);
+    await mkdir(cwd, { recursive: true });
+    const config = join(workDir, '.kiki', 'local.toml');
+    await writeFile(config, '[workspace\n');
+    const { dirs, watch, trust, readText } = createService(true, cwd);
+    await dirs.ready;
+    expect(dirs.additionalDirs).toEqual([]);
+    expect(watch.mock.calls[0]?.[0].replaceAll('\\', '/')).toBe(workDir.replaceAll('\\', '/'));
+    const changed = vi.fn();
+    disposables.add(dirs.onDidChange(changed));
+    await writeFile(config, '[workspace]\nadditional_dir = ["~"]\n');
+    await vi.waitFor(() => expect(changed).toHaveBeenCalledOnce(), { timeout: 5000 });
+    expect(dirs.additionalDirs).toEqual([homeDir.replaceAll('\\', '/')]);
+    await trust.untrust();
+    readText.mockClear();
+    await writeFile(config, '[workspace]\nadditional_dir = ["."]\n');
+    await dirs.addDir({ path: homeDir, persist: false });
+    expect(readText).not.toHaveBeenCalled();
+    expect(dirs.additionalDirs).toEqual([homeDir.replaceAll('\\', '/')]);
   });
 
   it('skips additional_dir entries that no longer exist while keeping valid ones', async () => {

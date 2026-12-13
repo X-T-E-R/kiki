@@ -173,6 +173,7 @@ export interface IPersonaStore {
   getState(id: string): Promise<PersonaState>;
   updateState(id: string, patch: PersonaStatePatch, validate?: (current: PersonaState) => Promise<void>): Promise<PersonaState>;
   claimHomeSession(id: string, sessionId: string, expectedHomeSessionId?: string): Promise<PersonaState>;
+  releaseHomeSession(id: string, sessionId: string): Promise<void>;
   setLifecycleHooks(hooks: PersonaLifecycleHooks | undefined): void;
   delete(id: string, expectedRevision?: string): Promise<PersonaDeleteResult>;
   previewImport(input: PersonaImportInput): Promise<PersonaImportPreview>;

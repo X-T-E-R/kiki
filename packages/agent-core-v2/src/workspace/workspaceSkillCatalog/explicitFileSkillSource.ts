@@ -28,13 +28,13 @@ export class ExplicitFileSkillSource implements IExplicitFileSkillSource {
     @IBootstrapService private readonly bootstrap: IBootstrapService,
   ) {}
 
-  async load(): Promise<SkillContribution> {
+  async load(warn?: (message: string) => void): Promise<SkillContribution> {
     const explicitDirs = this.bootstrap.args.skillDirs ?? [];
     if (explicitDirs.length === 0) {
       return { skills: [] };
     }
     return this.discovery.discover(
-      await configuredRoots(explicitDirs, this.workspace.cwd, this.bootstrap.osHomeDir, 'user'),
+      await configuredRoots(explicitDirs, this.workspace.cwd, this.bootstrap.osHomeDir, 'user', warn),
     );
   }
 }

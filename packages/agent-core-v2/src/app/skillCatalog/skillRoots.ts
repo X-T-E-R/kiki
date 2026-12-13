@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'pathe';
 
 import { findUpwardRoot } from '#/_base/utils/paths';
+import { OsFsErrors, toHostFsError } from '#/os/interface/hostFsErrors';
 
 import type { SkillRoot, SkillSource } from './types';
 
@@ -12,6 +13,7 @@ const PROJECT_GENERIC_DIRS = ['.agents/skills'] as const;
 const PROJECT_COMMAND_DIRS = ['.kiki/commands'] as const;
 
 export interface SkillRootsOptions {
+  readonly warn?: (message: string) => void;
   readonly mergeAllAvailableSkills?: boolean;
   readonly genericRoots?: boolean;
   readonly inheritedHomeDir?: string;
@@ -23,17 +25,16 @@ export async function userRoots(
   options: SkillRootsOptions = {},
 ): Promise<readonly SkillRoot[]> {
   const roots: SkillRoot[] = [];
-  const mergeAllAvailableSkills = options.mergeAllAvailableSkills ?? true;
-  await pushBrandGroup(roots, USER_BRAND_DIRS, homeDir, 'user', mergeAllAvailableSkills);
+  await pushBrandGroup(roots, USER_BRAND_DIRS, homeDir, 'user', options);
   if (options.inheritedHomeDir !== undefined && options.inheritedHomeDir !== homeDir) {
-    await pushBrandGroup(roots, USER_BRAND_DIRS, options.inheritedHomeDir, 'user', mergeAllAvailableSkills);
+    await pushBrandGroup(roots, USER_BRAND_DIRS, options.inheritedHomeDir, 'user', options);
   }
   if (options.genericRoots !== false) {
-    await pushFirstExisting(roots, USER_GENERIC_DIRS, osHomeDir, 'user');
+    await pushFirstExisting(roots, USER_GENERIC_DIRS, osHomeDir, 'user', options.warn);
   }
-  await pushExistingRoot(roots, path.join(homeDir, 'commands'), 'user');
+  await pushExistingRoot(roots, path.join(homeDir, 'commands'), 'user', options.warn);
   if (options.inheritedHomeDir !== undefined && options.inheritedHomeDir !== homeDir) {
-    await pushExistingRoot(roots, path.join(options.inheritedHomeDir, 'commands'), 'user');
+    await pushExistingRoot(roots, path.join(options.inheritedHomeDir, 'commands'), 'user', options.warn);
   }
   return roots;
 }
@@ -44,10 +45,9 @@ export async function projectRoots(
 ): Promise<readonly SkillRoot[]> {
   const projectRoot = await findProjectRoot(workDir);
   const roots: SkillRoot[] = [];
-  const mergeAllAvailableSkills = options.mergeAllAvailableSkills ?? true;
-  await pushBrandGroup(roots, PROJECT_BRAND_DIRS, projectRoot, 'project', mergeAllAvailableSkills);
-  await pushFirstExisting(roots, PROJECT_GENERIC_DIRS, projectRoot, 'project');
-  await pushBrandGroup(roots, PROJECT_COMMAND_DIRS, projectRoot, 'project', mergeAllAvailableSkills);
+  await pushBrandGroup(roots, PROJECT_BRAND_DIRS, projectRoot, 'project', options);
+  await pushFirstExisting(roots, PROJECT_GENERIC_DIRS, projectRoot, 'project', options.warn);
+  await pushBrandGroup(roots, PROJECT_COMMAND_DIRS, projectRoot, 'project', options);
   return roots;
 }
 
@@ -58,8 +58,10 @@ export interface ProjectSkillRootCandidates {
 
 export async function projectSkillRootCandidates(
   workDir: string,
+  warn?: SkillRootsOptions['warn'],
 ): Promise<ProjectSkillRootCandidates> {
-  const projectRoot = await realpathOrSelf(await findProjectRoot(workDir));
+  const root = await findProjectRoot(workDir);
+  const projectRoot = await resolveRoot(root, warn) ?? root.replaceAll('\\', '/');
   return {
     projectRoot,
     candidates: [...PROJECT_BRAND_DIRS, ...PROJECT_GENERIC_DIRS, ...PROJECT_COMMAND_DIRS].map((dir) =>
@@ -73,11 +75,12 @@ export async function configuredRoots(
   workDir: string,
   osHomeDir: string,
   source: SkillSource,
+  warn?: SkillRootsOptions['warn'],
 ): Promise<readonly SkillRoot[]> {
   const projectRoot = await findProjectRoot(workDir);
   const roots: SkillRoot[] = [];
   for (const dir of dirs) {
-    await pushExistingRoot(roots, resolveConfiguredDir(dir, projectRoot, osHomeDir), source);
+    await pushExistingRoot(roots, resolveConfiguredDir(dir, projectRoot, osHomeDir), source, warn);
   }
   return roots;
 }
@@ -91,9 +94,10 @@ async function pushFirstExisting(
   dirs: readonly string[],
   base: string,
   source: SkillSource,
+  warn?: SkillRootsOptions['warn'],
 ): Promise<void> {
   for (const dir of dirs) {
-    if (await pushExistingRoot(out, path.join(base, dir), source)) return;
+    if (await pushExistingRoot(out, path.join(base, dir), source, warn)) return;
   }
 }
 
@@ -102,14 +106,14 @@ async function pushBrandGroup(
   dirs: readonly string[],
   base: string,
   source: SkillSource,
-  mergeAllAvailableSkills: boolean,
+  options: SkillRootsOptions,
 ): Promise<void> {
-  if (!mergeAllAvailableSkills) {
-    await pushFirstExisting(out, dirs, base, source);
+  if (options.mergeAllAvailableSkills === false) {
+    await pushFirstExisting(out, dirs, base, source, options.warn);
     return;
   }
   for (const dir of dirs) {
-    await pushExistingRoot(out, path.join(base, dir), source);
+    await pushExistingRoot(out, path.join(base, dir), source, options.warn);
   }
 }
 
@@ -117,14 +121,11 @@ async function pushExistingRoot(
   out: SkillRoot[],
   dir: string,
   source: SkillSource,
+  warn?: SkillRootsOptions['warn'],
 ): Promise<boolean> {
   if (!(await isDir(dir))) return false;
-  let resolved: string;
-  try {
-    resolved = await realpath(dir);
-  } catch {
-    return false;
-  }
+  const resolved = await resolveRoot(dir, warn);
+  if (resolved === undefined) return false;
   if (!out.some((root) => root.path === resolved)) {
     out.push({ path: resolved, source, scanMode: path.basename(dir) === 'commands' ? 'commands' : undefined });
   }
@@ -146,15 +147,16 @@ async function isDir(p: string): Promise<boolean> {
   }
 }
 
-async function realpath(p: string): Promise<string> {
-  return (await fs.realpath(p)).replaceAll('\\', '/');
-}
-
-async function realpathOrSelf(p: string): Promise<string> {
+async function resolveRoot(dir: string, warn?: SkillRootsOptions['warn']): Promise<string | undefined> {
   try {
-    return await realpath(p);
-  } catch {
-    return p.replaceAll('\\', '/');
+    return (await fs.realpath(dir)).replaceAll('\\', '/');
+  } catch (error) {
+    const failure = toHostFsError(error, { path: dir, op: 'realpath' });
+    if (failure.code === OsFsErrors.codes.OS_FS_NOT_FOUND || failure.code === OsFsErrors.codes.OS_FS_NOT_DIRECTORY) return undefined;
+    if (warn === undefined) throw error;
+    const errno = failure.details?.['errno'];
+    warn(`realpath failed for ${dir} (${typeof errno === 'string' ? errno : failure.code})`);
+    return undefined;
   }
 }
 

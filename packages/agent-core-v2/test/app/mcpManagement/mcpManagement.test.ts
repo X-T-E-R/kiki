@@ -182,6 +182,41 @@ describe('McpManagementService', () => {
     await management.updateServer(server);
   });
 
+  it('round-trips foreign fields and disable aliases while replacing local fields through management', async () => {
+    const shared = { type: 'stdio', disabled: true, autoApprove: ['list'], headers: { custom: 'foreign' }, vendor: { args: ['foreign'] } };
+    const neighbor = { type: 'streamable-http', url: 'https://example.test/mcp', disabled: false, custom: 42 };
+    const file = { version: 7, mcpServers: {
+      shared: { ...shared, command: '/fixture/cua-driver', args: ['mcp'], env: { OLD: 'cleared' }, toolTimeoutMs: 40 }, neighbor,
+    } };
+    await storage.write(CONFIG_SCOPE, CONFIG_KEY, textEncoder.encode(JSON.stringify(file)));
+    const read = async () => JSON.parse(new TextDecoder().decode(await storage.read(CONFIG_SCOPE, CONFIG_KEY)));
+    const replacement = { name: 'shared', transport: 'stdio' as const, command: '/fixture/cua-driver', args: ['mcp', '--local'] };
+    await management.updateServer({ ...replacement, enabled: false });
+    expect(await read()).toEqual({ version: 7, mcpServers: { neighbor, shared: {
+      ...shared, command: replacement.command, args: replacement.args,
+    } } });
+    await management.updateServer({ ...replacement, enabled: true });
+    const external = await read();
+    expect(external.mcpServers.shared).toEqual({ ...shared, command: replacement.command, args: replacement.args, disabled: false });
+    external.mcpServers.shared.disabled = true;
+    await storage.write(CONFIG_SCOPE, CONFIG_KEY, textEncoder.encode(JSON.stringify(external)));
+    const current = await store.get('shared');
+    expect(current.enabled).toBe(false);
+    await management.updateServer({ ...replacement, enabled: current.enabled, args: ['mcp', '--updated'] });
+    expect((await read()).mcpServers.shared).toEqual({ ...shared, command: replacement.command, args: ['mcp', '--updated'] });
+    await management.updateServer({ ...replacement, enabled: true });
+    await management.stopServer({ name: 'shared' });
+    expect((await read()).mcpServers.shared).toEqual({ ...shared, command: replacement.command, args: replacement.args });
+    await management.updateServer(replacement);
+    expect((await store.get('shared')).enabled).toBe(false);
+    expect((await read()).mcpServers.neighbor).toEqual(neighbor);
+    await management.updateServer({ name: 'shared', transport: 'http', url: 'https://example.test/new' });
+    expect((await read()).mcpServers.shared).toEqual({
+      type: 'http', url: 'https://example.test/new', disabled: true,
+      autoApprove: shared.autoApprove, vendor: shared.vendor,
+    });
+  });
+
   it('stops a registered Windows-MCP server and still refuses an ordinary Python server', async () => {
     const server: GlobalMcpServerConfig = {
       name: 'kiki-windows-mcp',

@@ -39,7 +39,6 @@ export class WorkspaceRootSkillSource extends Disposable implements IWorkspaceRo
   readonly onDidChange: Event<void> = this.onDidChangeEmitter.event;
   private readonly watchDebounce = this._register(new TimeoutTimer());
   private readonly watchResources = this._register(new DisposableStore());
-  private readonly watchReady: Promise<void>;
   private activeWatchResources: DisposableStore | undefined;
   private watchSignature: string | undefined;
 
@@ -56,11 +55,10 @@ export class WorkspaceRootSkillSource extends Disposable implements IWorkspaceRo
         if (event.domain === MERGE_ALL_AVAILABLE_SKILLS_SECTION) this.onDidChangeEmitter.fire();
       }),
     );
-    this.watchReady = this.updateProjectSkillRootWatch([]).then(() => undefined);
   }
 
-  async load(): Promise<SkillContribution> {
-    await this.watchReady;
+  async load(warn?: (message: string) => void): Promise<SkillContribution> {
+    if (this.watchSignature === undefined) await this.updateProjectSkillRootWatch([], warn);
     if ((this.bootstrap.args.skillDirs?.length ?? 0) > 0) {
       return { skills: [] };
     }
@@ -69,10 +67,10 @@ export class WorkspaceRootSkillSource extends Disposable implements IWorkspaceRo
       this.config.get<MergeAllAvailableSkillsConfig>(MERGE_ALL_AVAILABLE_SKILLS_SECTION) ?? true;
     const discover = async () =>
       this.discovery.discover(
-        await projectRoots(this.workspace.cwd, { mergeAllAvailableSkills }),
+        await projectRoots(this.workspace.cwd, { mergeAllAvailableSkills, warn }),
       );
     let contribution = await discover();
-    while (await this.updateProjectSkillRootWatch(contribution.scannedDirectories)) {
+    while (await this.updateProjectSkillRootWatch(contribution.scannedDirectories, warn)) {
       contribution = await discover();
     }
     return contribution;
@@ -80,8 +78,9 @@ export class WorkspaceRootSkillSource extends Disposable implements IWorkspaceRo
 
   private async updateProjectSkillRootWatch(
     scannedDirectories: readonly string[],
+    warn?: (message: string) => void,
   ): Promise<boolean> {
-    const { projectRoot, candidates } = await projectSkillRootCandidates(this.workspace.cwd);
+    const { projectRoot, candidates } = await projectSkillRootCandidates(this.workspace.cwd, warn);
     const signature = [...scannedDirectories].toSorted().join('\0');
     if (signature === this.watchSignature) return false;
     const resources = this.watchResources.add(new DisposableStore());

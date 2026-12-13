@@ -12,7 +12,7 @@ import { kikiChildDefaults } from '#/app/bootstrap/childEnvironment';
 
 import { ErrorCodes, Error2 } from '#/errors';
 import { McpConnectionManager } from '#/mcpCore/connection-manager';
-import { McpServerConfigSchema, type McpServerConfig } from '#/mcpCore/config-schema';
+import { describeMcpSchemaError, McpServerConfigSchema, type McpServerConfig } from '#/mcpCore/config-schema';
 import { toMcpServerConfigView } from '#/mcpCore/configView';
 import { IComputerAdmissionService, isComputerMcpConfig, type ComputerMcpStopResult } from '#/mcpCore/computer';
 import { allowComputerMcp, captureComputerMcpStop } from '#/mcpCore/client-stdio';
@@ -112,8 +112,8 @@ export class McpManagementService extends Disposable implements IMcpManagementSe
   ): Promise<readonly McpManagedServer[]> {
     const name = normalizeServerName(server.name);
     await this.guardMutation(name, query);
-    await this.store.update({ ...server, name });
-    if (server.transport === 'stdio' && isComputerMcpConfig(server) && server.enabled !== false) allowComputerMcp(name, server);
+    const updated = (await this.store.update({ ...server, name })).find((entry) => entry.name === name);
+    if (updated?.transport === 'stdio' && isComputerMcpConfig(updated) && updated.enabled !== false) allowComputerMcp(name, updated);
     return this.listServers(query);
   }
 
@@ -183,7 +183,7 @@ export class McpManagementService extends Disposable implements IMcpManagementSe
       if (!parsed.success) {
         throw new Error2(
           ErrorCodes.CONFIG_INVALID,
-          `Invalid MCP server "${serverName}": ${parsed.error.message}`,
+          `Invalid MCP server "${serverName}": ${describeMcpSchemaError(parsed.error)}`,
         );
       }
       return { name: serverName, ...parsed.data };

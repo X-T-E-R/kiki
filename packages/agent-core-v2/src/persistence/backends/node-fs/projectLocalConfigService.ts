@@ -37,8 +37,11 @@ export class FileProjectLocalConfigService implements IProjectLocalConfigService
     @IHostFileSystem private readonly fs: IHostFileSystem,
   ) {}
 
-  readAdditionalDirs(workDir: string): Promise<ProjectAdditionalDirsLoadResult> {
-    return readProjectAdditionalDirs(this.fs, workDir, this.bootstrap.osHomeDir);
+  readAdditionalDirs(
+    workDir: string,
+    onResolved?: (projectRoot: string, configPath: string) => Promise<void>,
+  ): Promise<ProjectAdditionalDirsLoadResult> {
+    return readProjectAdditionalDirs(this.fs, workDir, this.bootstrap.osHomeDir, onResolved);
   }
 
   resolveAdditionalDirs(baseDir: string, additionalDirs: readonly string[]): Promise<string[]> {
@@ -133,9 +136,11 @@ export async function readProjectAdditionalDirs(
   fs: IHostFileSystem,
   workDir: string,
   osHomeDir: string,
+  onResolved?: (projectRoot: string, configPath: string) => Promise<void>,
 ): Promise<ProjectAdditionalDirsLoadResult> {
   const projectRoot = await findProjectRoot(fs, workDir);
   const configPath = join(projectRoot, '.kiki', 'local.toml');
+  await onResolved?.(projectRoot, configPath);
   const file = await readProjectLocalToml(fs, configPath);
   const additionalDirs: string[] = [];
   const warnings: string[] = [];
