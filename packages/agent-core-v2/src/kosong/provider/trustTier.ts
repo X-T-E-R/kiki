@@ -1,6 +1,10 @@
-import type { ModelRecord } from '#/kosong/model/model';
-import { resolveModelProviderId } from '#/kosong/model/modelAuth';
 import type { ProviderConfig } from '#/kosong/provider/provider';
+
+/** Minimal model reference carrying provider binding fields for trust-tier resolution. */
+export interface TrustTierModelRef {
+  readonly providerId?: string;
+  readonly provider?: string;
+}
 
 /** Supported provider trust tiers aligned with Axon gateway `settings.trust_tier`. */
 export const PROVIDER_TRUST_TIERS = [
@@ -30,10 +34,10 @@ const TRUST_TIER_RISK: Readonly<Record<ProviderTrustTier, number>> = {
 /** Model lookup surface accepted by pure trust-tier helpers. */
 export type TrustTierModelSource =
   | {
-      get(id: string): Pick<ModelRecord, 'providerId' | 'provider'> | undefined;
+      get(id: string): TrustTierModelRef | undefined;
       resolveId?(id: string): string | undefined;
     }
-  | Readonly<Record<string, Pick<ModelRecord, 'providerId' | 'provider'> | undefined>>;
+  | Readonly<Record<string, TrustTierModelRef | undefined>>;
 
 /** Provider lookup surface accepted by pure trust-tier helpers. */
 export type TrustTierProviderSource =
@@ -73,7 +77,7 @@ export function resolveTrustTier(
     const record = lookupModel(models, modelAlias);
     if (record === undefined) return FAIL_CLOSED_TRUST_TIER;
     const resolvedDefaultProvider = defaultProvider ?? (hasProviderGetter(providers) ? providers.getDefaultProvider?.() : undefined);
-    const providerId = resolveModelProviderId(record, resolvedDefaultProvider);
+    const providerId = record.providerId ?? record.provider ?? resolvedDefaultProvider;
     if (providerId === undefined || providerId.trim().length === 0) return FAIL_CLOSED_TRUST_TIER;
     const provider = lookupProvider(providers, providerId);
     if (provider === undefined) return FAIL_CLOSED_TRUST_TIER;
