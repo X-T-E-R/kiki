@@ -13,7 +13,10 @@ import {
   isStructuredQuotaExhaustedCode,
   noteExplicitUpstreamRetryDenial,
   parseRetryAfterMs,
+  providerMediaUrlDetails,
   readExplicitUpstreamShouldRetry,
+  readProviderErrorIdentifier,
+  sanitizeStatusErrorMessage,
 } from '#/kosong/contract/errors';
 
 type RawObject = Record<string, unknown>;
@@ -34,6 +37,7 @@ type GatewayError = {
   execution: string | undefined;
   retryable: boolean | undefined;
   retirementNotExecuted: boolean;
+  upstreamDetails: unknown;
 };
 
 type HandshakeFailureResponse = {
@@ -574,7 +578,9 @@ function readGatewayError(error: unknown): GatewayError {
     ? readString(event['execution']) : undefined;
   const retirementNotExecuted = execution === 'not_executed' && nested?.['code'] === 'connection_retiring';
   const retryable = (nested ?? event)?.['retryable'];
-  return { code, errorType, message, param, status, execution, retirementNotExecuted, retryable: typeof retryable === 'boolean' ? retryable : undefined };
+  const urls = event?.['type'] === 'error' ? providerMediaUrlDetails(event) : [];
+  const upstreamDetails = urls.length > 1 ? urls : urls[0];
+  return { code, errorType, message, param, status, execution, retirementNotExecuted, upstreamDetails, retryable: typeof retryable === 'boolean' ? retryable : undefined };
 }
 
 function readSdkErrorHeaders(error: unknown): unknown {
@@ -839,6 +845,7 @@ export class ResponsesWebSocketError extends Error {
   readonly retryable: boolean | undefined;
   readonly headers: unknown;
   readonly body: unknown;
+  readonly upstreamDetails: unknown;
 
   constructor(
     message: string,
@@ -853,6 +860,7 @@ export class ResponsesWebSocketError extends Error {
       readonly retryable?: boolean;
       readonly headers?: unknown;
       readonly body?: unknown;
+      readonly upstreamDetails?: unknown;
     },
   ) {
     super(message, { cause: options?.cause });
@@ -866,6 +874,7 @@ export class ResponsesWebSocketError extends Error {
     this.retryable = options?.retryable;
     this.headers = options?.headers;
     this.body = options?.body;
+    this.upstreamDetails = options?.upstreamDetails;
     noteExplicitUpstreamRetryDenial(this, options?.body ?? this, options?.headers);
   }
 }
@@ -1607,7 +1616,7 @@ export class ResponsesWebSocketTransport {
           (code === 'connection_retiring' && details.retirementNotExecuted));
     const safeHttpFallback = !block429Fallback && retryable !== false && baseSafeHttpFallback;
     const suffix = details.param === undefined || details.param === null || details.param.trim().length === 0 ? '' : ` (param: ${details.param})`;
-    return new ResponsesWebSocketError(`${code}: ${details.message}${suffix}`, code, {
+    return new ResponsesWebSocketError(sanitizeStatusErrorMessage(`${code}: ${details.message}${suffix}`), code, {
       cause: error,
       errorType,
       safeHttpFallback,
@@ -1615,8 +1624,14 @@ export class ResponsesWebSocketTransport {
       param: details.param,
       execution: phase === 'handshake' ? 'not_executed' : details.execution,
       retryable,
-      headers,
+      headers: {
+        'x-should-retry': shouldRetryHeader?.toString(),
+        'retry-after': readHeaderValue(headers, 'retry-after'),
+        'retry-after-ms': readHeaderValue(headers, 'retry-after-ms'),
+        'x-trace-id': readProviderErrorIdentifier(readHeaderValue(headers, 'x-trace-id')),
+      },
       body: handshakeFailure?.body,
+      upstreamDetails: details.upstreamDetails,
     });
   }
 

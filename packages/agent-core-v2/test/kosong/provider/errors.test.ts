@@ -15,6 +15,7 @@ import { Stream as OpenAIStream } from 'openai/core/streaming';
 import { describe, expect, it } from 'vitest';
 
 import { unwrapErrorCause } from '#/_base/errors/errors';
+import { toErrorDisplayMessage } from '#/_base/errors/errorMessage';
 import { fromErrorPayload, toErrorPayload } from '#/_base/errors/serialize';
 import { attachErrorDetails } from '#/errors';
 
@@ -33,6 +34,7 @@ import {
   createAbortError,
   extractNetworkErrorDetails,
   hasExplicitRetryVeto,
+  requestDeliveryProvenance,
   isRetryableGenerateError,
   isRetryableRequestInterruption,
   isRetryableBufferedRequestError,
@@ -1047,6 +1049,64 @@ describe.each(['failed', 'error'] as const)('Responses permanent request errors 
     expect(failure).toMatchObject({ name });
     if (statusCode !== undefined) expect(failure).toHaveProperty('statusCode', statusCode);
     expect(isRetryableGenerateError(failure)).toBe(true);
+  });
+});
+
+describe('Responses trusted stream error envelope', () => {
+  function sdkSource(event: Record<string, unknown>) {
+    return OpenAIStream.fromSSEResponse(new Response(
+      `event: error\ndata: ${JSON.stringify(event)}\n\n`, { headers: { 'content-type': 'text/event-stream' } },
+    ), new AbortController());
+  }
+
+  it('redacts inline audio and headers in flat SDK errors without a status', async () => {
+    const audio = `data:audio/wav;base64,${'YWFh'.repeat(3000)}`;
+    const source = sdkSource({
+      type: 'error', code: 'invalid_audio_format', message: `invalid audio data ${audio}`, retryable: false,
+      headers: { 'set-cookie': 'synthetic=example', 'content-encoding': 'gzip' },
+    });
+    const failure = await consume(new OpenAIResponsesStreamedMessage(source, true)).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ name: 'ChatProviderError', message: expect.stringContaining('invalid audio data') });
+    expect(hasExplicitRetryVeto(failure)).toBe(true);
+    expect(JSON.stringify([toErrorPayload(failure), toErrorDisplayMessage(failure)])).not.toMatch(/set-cookie|synthetic=example|content-encoding|gzip|data:audio|YWFhYWFh/i);
+  });
+
+  it.each([
+    { type: 'invalid_request_error', code: null, message: "This model's maximum context length is 8192 tokens." },
+    { type: 'invalid_request_error', code: 'context_length_exceeded', message: 'Input rejected.' },
+    { type: 'context_length_exceeded', code: 'invalid_request', message: 'Input rejected.' },
+  ])('prioritizes explicit context overflow over 413 in HTTP and SDK errors: %#', async (wireError) => {
+    const event = { type: 'error', status: 413, error: wireError };
+    const http = normalizeAPIStatusError(413, wireError.message, null, null, null, event);
+    const sse = await consume(new OpenAIResponsesStreamedMessage(sdkSource(event), true)).catch((error: unknown) => error);
+    for (const failure of [http, sse]) {
+      expect(failure).toBeInstanceOf(APIContextOverflowError);
+      expect(failure).toMatchObject({ statusCode: 413 });
+    }
+  });
+
+  it.each(['event', 'sdk'] as const)('preserves outer status and retry metadata from %s', async (shape) => {
+    const event = {
+      type: 'error', status: 413, retryable: false, headers: { 'retry-after': '3' },
+      error: { type: 'server_error', code: 'server_error', message: 'Request body too large' },
+    };
+    const source = shape === 'event' ? streamEvents([event]) : sdkSource(event);
+    const failure = await consume(new OpenAIResponsesStreamedMessage(source, true)).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(APIRequestTooLargeError);
+    expect(failure).toMatchObject({ statusCode: 413, retryAfterMs: 3000 });
+    expect(hasExplicitRetryVeto(failure)).toBe(true);
+    expect(isRetryableGenerateError(failure)).toBe(false);
+  });
+
+  it.each(['outer', 'inner'] as const)('confirms execution on an %s error without claiming observed output', async (where) => {
+    const event = {
+      type: 'error', execution: where === 'outer' ? 'executed' : undefined,
+      error: { code: 'request_too_large', status: 413, message: 'Request body too large', retryable: false, execution: where === 'inner' ? 'executed' : undefined },
+    };
+    const failure = await consume(new OpenAIResponsesStreamedMessage(streamEvents([event]), true)).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(APIRequestTooLargeError);
+    expect(requestDeliveryProvenance(failure)).toBe('executed');
+    expect(toErrorPayload(failure).details).not.toHaveProperty('request_output');
   });
 });
 

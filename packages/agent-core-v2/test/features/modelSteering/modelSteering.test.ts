@@ -42,6 +42,8 @@ import { runWillBeginStepHooks } from '../../agent/loop/stubs';
 import { createAgentTaskPersistence, type TaskServiceTestManager } from '../../agent/task/stubs';
 
 const MOCK_MODEL = 'mock-model';
+const DISPATCH_CAPABILITY = 'AgentRun dispatch directory for this caller (replaces any earlier AgentRun directory snapshot):';
+const SEARCH_CAPABILITY = 'WebSearch capabilities (replaces any earlier WebSearch capability snapshot):';
 
 function steeringMessages(context: IAgentContextMemoryService): readonly ContextMessage[] {
   return context.get().filter((message) => {
@@ -244,13 +246,21 @@ describe('AgentModelSteeringService', () => {
       expect(snapshots).toHaveLength(1);
       expect(snapshots[0]!.content).toEqual([{ type: 'text', text: expect.stringContaining('## Space') }]);
       const capabilityDeltas = memory.get().filter((message) => message.origin?.kind === 'injection' && message.origin.variant === 'capability_delta');
+      expect(capabilityDeltas).toHaveLength(1);
+      const deltaContent = [{ type: 'text', text: expect.stringContaining(DISPATCH_CAPABILITY) }];
+      expect(capabilityDeltas[0]!.content).toEqual(deltaContent);
       const initialTail = [
         expect.objectContaining({ role: 'user', content: [{ type: 'text', text: 'Initial request' }] }),
         expect.objectContaining({ role: 'user', content: snapshots[0]!.content }),
-        ...capabilityDeltas.map((delta) => expect.objectContaining({ role: 'user', content: delta.content })),
+        expect.objectContaining({ role: 'user', content: deltaContent }),
       ];
       if (configured) initialTail.push(expect.objectContaining({ role: 'user', content: [{ type: 'text', text: wrapSystemReminder('CLASSIFY THEN ACT') }] }));
       expect(scripted.calls[0]!.history.slice(-initialTail.length)).toEqual(initialTail);
+      const initialText = scripted.calls[0]!.history.flatMap(({ content }) => content)
+        .filter((part) => part.type === 'text').map((part) => part.text).join('\n');
+      for (const block of [DISPATCH_CAPABILITY, SEARCH_CAPABILITY]) {
+        expect(initialText.split(block)).toHaveLength(2);
+      }
       const cancelled = await prompts.enqueue({ message: {
         role: 'user', content: [{ type: 'text', text: 'Cancelled correction' }], toolCalls: [], origin: { kind: 'user' },
       } });
@@ -290,6 +300,8 @@ describe('AgentModelSteeringService', () => {
       expect(texts).not.toContain('Cancelled correction');
       expect(texts).not.toContain('Superseded correction');
       expect(texts.filter((text) => text === wrapSystemReminder('CLASSIFY THEN ACT'))).toHaveLength(configured ? 1 : 0);
+      expect(texts.filter((text) => text.includes(DISPATCH_CAPABILITY))).toHaveLength(1);
+      expect(texts.filter((text) => text.includes(SEARCH_CAPABILITY))).toHaveLength(1);
     }
     expect(steeringMessages(memory)).toHaveLength(configured ? 1 : 0);
   });

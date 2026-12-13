@@ -61,11 +61,12 @@ export class AgentContextProjectorService implements IAgentContextProjectorServi
   project(
     messages: readonly ContextMessage[],
     policy: ProjectionPolicy = {},
+    currentTurnId?: number,
   ): readonly Message[] {
     const media = policy.media;
     let protectedParts: ReadonlySet<ContentPart> | undefined;
     if (media !== undefined || policy.staleHeavyMedia === 'degrade' || this.flags?.current?.enabled('degrade_stale_heavy_media') === true) {
-      protectedParts = collectCurrentTurnMediaParts(messages);
+      protectedParts = collectCurrentTurnMediaParts(messages, currentTurnId);
     }
     let projected = this.projectWithTrace(messages, policy);
     if (media === 'degraded' || (media !== undefined && 'degrade' in media)) {
@@ -84,8 +85,9 @@ export class AgentContextProjectorService implements IAgentContextProjectorServi
 
   captureMediaStripSnapshot(
     messages: readonly ContextMessage[],
+    currentTurnId?: number,
   ): MediaStripSnapshot {
-    return captureMediaStripSnapshot(messages);
+    return captureMediaStripSnapshot(messages, currentTurnId);
   }
 
   private projectWithTrace(

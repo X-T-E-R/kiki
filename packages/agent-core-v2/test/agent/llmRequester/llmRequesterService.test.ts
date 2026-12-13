@@ -4,6 +4,7 @@ import { release as osRelease } from 'node:os';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { WebSocket, WebSocketServer } from 'ws';
+import { Jimp } from 'jimp';
 import { OpenAIResponsesChatProvider, OpenAIResponsesStreamedMessage } from '#/kosong/provider/bases/openai/openai-responses';
 import { Stream as OpenAIStream } from 'openai/core/streaming';
 import { OpenAILegacyChatProvider } from '#/kosong/provider/bases/openai/openai-legacy';
@@ -100,6 +101,7 @@ import { toErrorPayload } from '#/_base/errors/serialize';
 import { unwrapErrorCause } from '#/errors';
 import {
   isToolCall,
+  TRUNCATED_AUDIO_OMITTED_TEXT,
   type Message,
   type StreamedMessagePart,
   type ToolCall,
@@ -650,6 +652,10 @@ describe('Agent context projection without a Memory consumer', () => {
     ix.set(IAgentContextProjectorService, new SyncDescriptor(AgentContextProjectorService));
     const projector = ix.get(IAgentContextProjectorService);
     const canonical = structuredClone(history);
+    const duplicate = mediaImageMessage(1);
+    const snapshot: MediaStripSnapshot = projector.captureMediaStripSnapshot([duplicate, duplicate, ...history]);
+    expect(snapshot.partCount).toBe(2);
+    expect(snapshot.keys.size).toBe(1);
     const strip = projector.captureMediaStripSnapshot(history);
     for (const policy of [{}, { structure: 'strict' }, { media: 'degraded' }, { media: { strip } }] satisfies ProjectionPolicy[]) {
       expect(projector.project(history, policy)).toMatchObject(history);
@@ -2231,6 +2237,52 @@ describe('AgentLLMRequesterService attempt retry notification', () => {
     vi.useRealTimers();
   });
 
+  describe.each([
+    { type: 'websocket_close_error', code: '1012', message: 'Service restarting.' },
+    { type: 'server_error', code: 'websocket_connection_limit_reached', message: 'Connection limit reached.' },
+  ])('SDK SSE connection error $code', (wireError) => {
+    it.each([
+      { name: 'executed', fields: { execution: 'executed' }, attempts: 1 },
+      { name: 'retryable veto', fields: { retryable: false }, attempts: 1 },
+      { name: 'header veto', fields: { headers: { 'x-should-retry': 'false' } }, attempts: 1 },
+      { name: 'no veto', fields: { execution: 'not_executed' }, attempts: 2 },
+    ])('honors $name before retrying', async ({ name, fields, attempts }) => {
+      const frame = { type: 'error', status: 503, ...fields, error: wireError };
+      const fallback = createRequester({ value: 0 }, null);
+      let calls = 0;
+      const requester: ModelRequester = {
+        model: fallback.model,
+        async *request(input, signal, params) {
+          calls += 1;
+          if (calls === 1) {
+            const stream = OpenAIStream.fromSSEResponse(new Response(`event: error\ndata: ${JSON.stringify(frame)}\n\n`), new AbortController());
+            for await (const part of new OpenAIResponsesStreamedMessage(stream, true)) void part;
+          }
+          yield* fallback.request(input, signal, params);
+        },
+      };
+      const { service } = createService(requester, undefined, {
+        retryConfig: { maxAttempts: 2, policies: [{ match: 'APIConnectionError', retry: true, backoff: 1 }] },
+      });
+      const result = await service.request({ source: { type: 'turn', turnId: 1, step: 1 }, onAttemptRetry: vi.fn() }).catch((error: unknown) => error);
+      expect(calls).toBe(attempts);
+      if (attempts === 2) {
+        expect(result).toMatchObject({ message: { content: [{ type: 'text', text: 'ok' }] } });
+        return;
+      }
+      expect(result).toBeInstanceOf(APIConnectionError);
+      const details = toErrorPayload(result).details;
+      expect(details).toMatchObject({ upstreamErrorCode: wireError.code, upstreamErrorType: wireError.type });
+      if (name === 'executed') {
+        expect(requestDeliveryProvenance(result)).toBe('executed');
+        expect(details).not.toHaveProperty('request_output');
+      } else {
+        expect(details).toMatchObject({ upstream_retryable: false });
+        if (name === 'header veto') expect(details).toHaveProperty('upstream_should_retry', false);
+      }
+    });
+  });
+
   it('notifies before resending with a repaired projection', async () => {
     const calls = { value: 0 };
     const { service } = createService(createRequester(calls), undefined);
@@ -3567,7 +3619,13 @@ describe('AgentLLMRequesterService 400 INVALID_MEDIA self-heal', () => {
     expect(observedMessages[2]![0]!.content[0]).toEqual({ type: 'audio_url', audioUrl: { url: audioUrl } });
   });
 
-  it('isolates the lone audio attachment for a generic unable-to-process unsupported format rejection and never poisons it across turns', async () => {
+  it.each([
+    unableToProcessUnsupportedFormat400(),
+    normalizeAPIStatusError(400, '400 Invalid audio format: audio_url must be non-empty', null, null, null, {
+      error: { type: 'invalid_request_error', code: 'invalid_audio_format', message: 'Invalid audio format: audio_url must be non-empty' },
+    }),
+    new APIStatusError(400, 'Unable to process audio: malformed request'),
+  ])('isolates the lone audio attachment for one request without poisoning later turns: $message', async (rejection) => {
     const audioUrl = 'https://media.example.test/voice-memo.ogg';
     const calls = { value: 0 };
     const poisonMarks: string[][] = [];
@@ -3580,7 +3638,7 @@ describe('AgentLLMRequesterService 400 INVALID_MEDIA self-heal', () => {
         baseResolver.markMediaPoisoned?.(urls);
       },
     };
-    const baseRequester = createRequester(calls, unableToProcessUnsupportedFormat400(), [], undefined, {
+    const baseRequester = createRequester(calls, rejection, [], undefined, {
       capabilities: { ...capabilities, audio_in: true },
     });
     const capturingRequester: ModelRequester = {
@@ -4085,6 +4143,37 @@ describe('AgentLLMRequesterService media-degraded resend', () => {
     expect(strippedParts.filter((part) => part.type === 'audio_url').map((part) => part.audioUrl.url)).toEqual([currentAudioUrl]);
   });
 
+  it.each(['executed', 'not_executed'])('honors outer execution=%s on an SSE 413 even with strippable history', async (execution) => {
+    const frame = {
+      type: 'error', status: 413, execution,
+      error: { code: 'server_error', message: 'Request body too large', retryable: false },
+    };
+    const stream = OpenAIStream.fromSSEResponse(new Response(`event: error\ndata: ${JSON.stringify(frame)}\n\n`, {
+      headers: { 'content-type': 'text/event-stream' },
+    }), new AbortController());
+    let failure: unknown;
+    try {
+      for await (const part of new OpenAIResponsesStreamedMessage(stream, true)) void part;
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(APIRequestTooLargeError);
+    if (!(failure instanceof APIRequestTooLargeError)) throw failure;
+    const captured: ModelRequestInput[] = [];
+    const { service } = createService(createRequester({ value: 0 }, failure, [], captured), undefined, {
+      contextMessages: stripEligibleContext(),
+    });
+    const request = service.request({ source: { type: 'turn', turnId: 2, step: 1 } });
+    if (execution === 'executed') {
+      await expect(request).rejects.toBe(failure);
+      expect(captured).toHaveLength(1);
+    } else {
+      await request;
+      expect(captured).toHaveLength(2);
+      expect(captured[1]?.messages.flatMap(({ content }) => content).some((part) => part.type === 'image_url')).toBe(false);
+    }
+  });
+
   it('propagates the first 413 immediately when only current-turn media remains strippable', async () => {
     const calls = { value: 0 };
     const capturedInputs: ModelRequestInput[] = [];
@@ -4169,6 +4258,69 @@ describe('AgentLLMRequesterService media-degraded resend', () => {
     expect(calls.value).toBe(2);
     const strippedParts = capturedInputs[1]!.messages.flatMap((message) => message.content);
     expect(strippedParts.filter((part) => part.type === 'image_url').map((part) => part.imageUrl.id)).toEqual(['current-copy']);
+  });
+
+  it.each([false, true])('protects audio before a same-turn steer on 413 with history=%s', async (withHistory) => {
+    const captured: ModelRequestInput[] = [];
+    const { service } = createService(createRequester({ value: 0 }, BODY_TOO_LARGE_413, [], captured, {
+      capabilities: { ...capabilities, audio_in: true },
+    }), undefined);
+    const voice = (turnId: number, url: string): ContextMessage => ({
+      role: 'user', toolCalls: [], source: { turnId }, origin: { kind: 'user' },
+      content: [{ type: 'audio_url', audioUrl: { url } }],
+    });
+    const a = 'data:audio/wav;base64,QQ==';
+    const b = 'data:audio/wav;base64,Qg==';
+    const messages: ContextMessage[] = withHistory ? [voice(4, b)] : [];
+    messages.push(
+      voice(5, a),
+      { role: 'assistant', source: { turnId: 5 }, content: [], toolCalls: [{ type: 'function', id: 'read', name: 'Read', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'read', source: { turnId: 5 }, content: [{ type: 'text', text: 'result' }], toolCalls: [] },
+      { role: 'user', source: { turnId: 5 }, origin: { kind: 'user' }, content: [{ type: 'text', text: 'focus on timing' }], toolCalls: [] },
+    );
+    const request = service.request({ messages, source: { type: 'turn', turnId: 5, step: 2 } });
+    if (withHistory) await request;
+    else await expect(request).rejects.toBe(BODY_TOO_LARGE_413);
+    const audio = captured.map((input) => input.messages.flatMap(({ content }) =>
+      content.filter((part) => part.type === 'audio_url').map((part) => part.audioUrl.url)));
+    expect(audio).toEqual(withHistory ? [[b, a], [a]] : [[a]]);
+  });
+
+  it.each([1, 3])('keeps the historical truncated audio reason through 413 recovery with %i images', async (count) => {
+    const png = await new Jimp({ width: 1024, height: 1024, color: 0x3366ccff }).getBuffer('image/png', { deflateLevel: 0 });
+    const largeImage = `data:image/png;base64,${png.toString('base64')}`;
+    const captured: ModelRequestInput[] = [];
+    const { service } = createService(createRequester({ value: 0 }, BODY_TOO_LARGE_413, count > 1 ? [BODY_TOO_LARGE_413] : [], captured), undefined);
+    await service.request({
+      messages: [
+        { role: 'user', toolCalls: [], content: [{ type: 'audio_url', audioUrl: { url: 'data:audio/wav;base64,QQ==', truncated: true } }] },
+        ...Array.from({ length: count - 1 }, (_, i) => mediaImageMessage(i)),
+        { role: 'user', toolCalls: [], content: [{ type: 'image_url', imageUrl: { url: largeImage } }] },
+        { role: 'assistant', toolCalls: [], content: [{ type: 'text', text: 'noted' }] },
+        ...history,
+      ],
+      source: { type: 'turn', turnId: 2, step: 1 },
+    });
+    const images = captured.map(({ messages }) => messages.flatMap(({ content }) => content).filter((part) => part.type === 'image_url'));
+    expect(images.map((parts) => parts.length)).toEqual(count > 1 ? [3, 2, 0] : [1, 0]);
+    expect(images[0]?.at(-1)?.imageUrl.url.length).toBeGreaterThan(4 * 1024 * 1024);
+    for (const input of captured) expect(input.messages[0]?.content).toEqual([{ type: 'text', text: TRUNCATED_AUDIO_OMITTED_TEXT }]);
+  });
+
+  it('keeps the truncated audio reason when audio input is disabled', async () => {
+    const captured: ModelRequestInput[] = [];
+    const { service } = createService(createRequester({ value: 0 }, null, [], captured), undefined);
+    await service.request({
+      messages: [{ role: 'user', toolCalls: [], content: [
+        { type: 'audio_url', audioUrl: { url: 'data:audio/wav;base64,QQ==', truncated: true } },
+        { type: 'audio_url', audioUrl: { url: 'data:audio/wav;base64,Qg==' } },
+      ] }],
+      source: { type: 'turn', turnId: 1, step: 1 },
+    });
+    expect(captured[0]?.messages[0]?.content).toEqual([
+      { type: 'text', text: TRUNCATED_AUDIO_OMITTED_TEXT },
+      { type: 'text', text: '[audio omitted for provider compatibility; re-read the file to hear it]' },
+    ]);
   });
 
   it('keeps current-turn media across multi-step tool exchanges when stripping history on 413', async () => {

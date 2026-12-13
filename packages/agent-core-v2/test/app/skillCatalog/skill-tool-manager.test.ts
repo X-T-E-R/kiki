@@ -2,6 +2,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'pathe';
 
+import { APIRequestTooLargeError } from '#/kosong/contract/errors';
 import type { ToolCall } from '#/kosong/contract/message';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -219,6 +220,35 @@ describe('ToolManager SkillTool wire behavior', () => {
     } finally {
       await ctx.dispose();
     }
+  });
+
+  it.each([false, true])('protects the prompt audio on 413 after Skill with history=%s', async (withHistory) => {
+    ctx.configure({
+      tools: ['Skill'],
+      modelCapabilities: { image_in: false, video_in: false, audio_in: true, thinking: false, tool_use: true, max_context_tokens: 128_000 },
+    });
+    const audio = (label: string) => ({
+      type: 'audio_url' as const,
+      audioUrl: { url: `data:audio/mpeg;base64,${Buffer.from(`ID3\u0003\u0000\u0000recording-${label}`).toString('base64')}` },
+    });
+    const a = audio('A');
+    const b = audio('B');
+    if (withHistory) {
+      ctx.mockNextResponse({ type: 'text', text: 'Noted.' });
+      await ctx.rpc.prompt({ input: [b] });
+      await ctx.untilTurnEnd();
+    }
+    ctx.mockNextResponse({ type: 'function', name: 'Skill', id: 'load', arguments: '{"skill":"review"}' });
+    ctx.mockNextProviderResponse({ error: new APIRequestTooLargeError(413, 'Request Entity Too Large') });
+    ctx.mockNextResponse({ type: 'text', text: 'Retried.' });
+    await ctx.rpc.prompt({ input: [a, { type: 'text', text: 'Review this recording.' }] });
+    await ctx.untilTurnEnd();
+    expect(context.get()).toContainEqual(expect.objectContaining({ origin: expect.objectContaining({ kind: 'skill_activation', trigger: 'model-tool' }) }));
+    const requests = ctx.llmCalls.slice(withHistory ? 2 : 1).map(({ history }) =>
+      history.flatMap(({ content }) => content.filter((part) => part.type === 'audio_url').map((part) => part.audioUrl.url)),
+    );
+    expect(requests).toEqual(withHistory ? [[b.audioUrl.url, a.audioUrl.url], [a.audioUrl.url]] : [[a.audioUrl.url]]);
+    expect(persistence.records.filter(({ type }) => type === 'turn.ended').at(-1)).toMatchObject({ reason: withHistory ? 'completed' : 'failed' });
   });
 
   it('persists model-invoked inline skill reminders through agent wire', async () => {

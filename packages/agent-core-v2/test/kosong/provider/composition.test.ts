@@ -3974,7 +3974,8 @@ describe('Responses safe stream diagnostics', () => {
       mode === 'error' ? { type: 'error', code: 'stream_failed', message: 'fixture failure' }
         : { error: { type: 'internal_server_error', code: 'stream_failed', message: 'fixture failure' } },
     ]);
-    expect(payload.name).toBe('ChatProviderError');
+    expect(payload.name).toBe(mode === 'error' ? 'ChatProviderError' : 'APIStatusError');
+    if (mode === 'sdk-error') expect(payload.details).toMatchObject({ statusCode: 500, upstreamErrorType: 'internal_server_error' });
     expect(payload.details?.['streamDiagnostics']).toMatchObject({
       endSource: mode === 'error' ? 'event_error' : 'sdk_error', errorEventCount: mode === 'error' ? 1 : 0,
     });
@@ -4013,7 +4014,8 @@ describe('Responses safe stream diagnostics', () => {
       : { type, response: { ...response, error: { type: 'internal_server_error', code: 'stream_failed', message: 'fixture failure',
           thinking: 'private reasoning', details: [{ reason: 'worker_unavailable', domain: 'example.test' }] } } };
     const payload = await diagnosticFailure([event]);
-    expect(payload).toMatchObject({ name: 'ChatProviderError', code: 'provider.api_error' });
+    expect(payload).toMatchObject({ name: type === 'error' ? 'ChatProviderError' : 'APIStatusError', code: 'provider.api_error' });
+    if (type === 'response.failed') expect(payload.details).toMatchObject({ statusCode: 500, upstreamErrorType: 'internal_server_error' });
     expect(payload.details).toMatchObject({
       errorSource: 'provider_event', upstreamErrorCode: 'stream_failed',
       streamDiagnostics: { endSource: 'event_error', errorEventCount: 1, eventCount: 1, emittedTextChars: 0 },

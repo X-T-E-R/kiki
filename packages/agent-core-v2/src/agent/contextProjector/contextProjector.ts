@@ -3,10 +3,9 @@ import type { Message } from '#/kosong/contract/message';
 
 import type { ContextMessage } from '#/agent/contextMemory/types';
 
-declare const mediaStripSnapshotBrand: unique symbol;
-
 export interface MediaStripSnapshot {
-  readonly [mediaStripSnapshotBrand]: undefined;
+  readonly keys: ReadonlySet<string>;
+  readonly partCount: number;
 }
 
 export interface ProjectionPolicy {
@@ -34,9 +33,11 @@ export interface IAgentContextProjectorService {
   project(
     messages: readonly ContextMessage[],
     policy?: ProjectionPolicy,
+    currentTurnId?: number,
   ): readonly Message[];
   captureMediaStripSnapshot(
     messages: readonly ContextMessage[],
+    currentTurnId?: number,
   ): MediaStripSnapshot;
 }
 
