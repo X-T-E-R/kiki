@@ -895,9 +895,21 @@ export class AgentLifecycleService extends Disposable implements IAgentLifecycle
       childProfile.applyBindingSnapshot(inherited);
       const dynamicPrompt = source.accessor.get(IAgentStateService).get(dynamicPromptKey);
       if (dynamicPrompt !== undefined) await child.accessor.get(IEventDispatcher).dispatch(new ProfileDynamicSnapshot(dynamicPrompt));
-      if (override?.model !== undefined) await childProfile.setModel(override.model);
-      if (typeof override?.thinking === 'string') childProfile.setThinking(override.thinking);
-      else if (override?.thinking === null) childProfile.restoreDefaultThinking();
+      if (override?.thinking === null && inherited.execution?.selection.executor === 'native' && opts?.labels?.['branch'] === 'true') {
+        await childProfile.bind({
+          execution: inherited.execution.selection,
+          model: override.model,
+          thinking: null,
+          delegationPosition: 'main',
+          personaSnapshot: inherited.persona,
+          roomPrompt: inherited.roomPrompt,
+          memoryReadContext: inherited.memoryReadContext,
+        });
+      } else {
+        if (override?.model !== undefined) await childProfile.setModel(override.model);
+        if (typeof override?.thinking === 'string') childProfile.setThinking(override.thinking);
+        else if (override?.thinking === null) childProfile.restoreDefaultThinking();
+      }
       if ((childProfile.data().executorId ?? 'native') === 'native') {
         child.accessor.get(IAgentMediaToolsRegistrar).refresh();
         await child.accessor.get(IAgentToolActivationService).activate();

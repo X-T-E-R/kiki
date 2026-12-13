@@ -113,9 +113,11 @@ describe('relay-v1 REST and cold wire contract', () => {
     await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
   });
 
-  async function request<T>(path: string, method = 'GET', body?: unknown): Promise<Envelope<T>> {
+  async function request<T>(path: string, method = 'GET', body?: unknown, token?: string): Promise<Envelope<T>> {
+    const headers = authHeaders(server!, body === undefined ? {} : { 'content-type': 'application/json' });
+    if (token !== undefined) headers['authorization'] = `Bearer ${token}`;
     const init: RequestInit = {
-      method, headers: authHeaders(server!, body === undefined ? {} : { 'content-type': 'application/json' }),
+      method, headers,
       body: body === undefined ? undefined : JSON.stringify(body),
     };
     const response = await fetch(`${base}${path}`, init);
@@ -123,9 +125,9 @@ describe('relay-v1 REST and cold wire contract', () => {
     return response.json() as Promise<Envelope<T>>;
   }
 
-  async function create() {
+  async function create(cwd = home) {
     const result = await request<{ id: string }>('/api/sessions', 'POST', {
-      metadata: { cwd: home }, agent_config: { profile: 'custom', model: 'test' },
+      metadata: { cwd }, agent_config: { profile: 'custom', model: 'test' },
     });
     expect(result.code, result.msg).toBe(0);
     return result.data.id;
@@ -201,9 +203,9 @@ describe('relay-v1 REST and cold wire contract', () => {
 
   it.each(['query', 'body'])('undo and compact affect only the selected branch via %s', async (selector) => {
     const { id, main, branch } = await branchFixture();
-    const post = (action: string, body: object) => request<{ messages: unknown; status: { plan_mode: boolean } }>(
+    const post = (action: string, body: object, token?: string) => request<{ messages: unknown; status: { plan_mode: boolean } }>(
       `/api/sessions/${id}:${action}${selector === 'query' ? `?agent_id=${branch.id}` : ''}`, 'POST',
-      selector === 'body' ? { ...body, agent_id: branch.id } : body,
+      selector === 'body' ? { ...body, agent_id: branch.id } : body, token,
     );
     await branch.accessor.get(IAgentPlanService).enter();
     for (const agent of [main, branch]) {
@@ -214,6 +216,17 @@ describe('relay-v1 REST and cold wire contract', () => {
     const branchWire = branch.accessor.get(IWireService);
     const beforeMain = await wireTypes(mainWire);
     const beforeBranch = await wireTypes(branchWire);
+    const issued = await request<{ token: string }>('/api/session-access/tokens', 'POST', {
+      session_id: id, scopes: ['control'], client: { name: 'control-fixture' },
+    });
+    expect(issued.code, issued.msg).toBe(0);
+    for (const [action, body] of [['undo', { count: 1 }], ['compact', { strategy: 'relay' }]] as const) {
+      expect(await post(action, body, issued.data.token)).toMatchObject({
+        code: 40001, msg: `Invalid session access ${action} field: agent_id`,
+      });
+      expect(await wireTypes(mainWire)).toEqual(beforeMain);
+      expect(await wireTypes(branchWire)).toEqual(beforeBranch);
+    }
     const undo = await post('undo', { count: 1 });
     expect(undo.code, undo.msg).toBe(0);
     expect(undo.data.status.plan_mode).toBe(true);
@@ -371,7 +384,7 @@ describe('relay-v1 REST and cold wire contract', () => {
   });
 
   it('reserves branch names across dispatch, concurrent forks and failures', async () => {
-    const { branches, lifecycle } = await branchFixture();
+    const { branches, lifecycle, live } = await branchFixture();
     await lifecycle.create({ labels: { collaborationTaskName: 'taken' }, binding: { profile: 'child', model: 'test' } });
     for (const name of ['main', 'root', 'taken']) await expect(branches.createBranch({ name })).rejects.toMatchObject({ code: 'agent.already_exists' });
     const cancelled = AbortSignal.abort(new Error('cancel creation'));
@@ -379,6 +392,12 @@ describe('relay-v1 REST and cold wire contract', () => {
     const before = lifecycle.list().map(agent => agent.id);
     await expect(branches.createBranch({ name: 'unique', model: 'missing-model' })).rejects.toThrow();
     expect(lifecycle.list().map(agent => agent.id)).toEqual(before);
+    const registered = async () => Object.keys((await live.accessor.get(ISessionMetadata).read()).agents ?? {});
+    const registeredBefore = await registered();
+    await expect(branches.createBranch({ name: 'unique', prompt: 'kiki://agents/missing_profile' })).rejects.toThrow('missing_profile');
+    expect(lifecycle.list().map(agent => agent.id)).toEqual(before);
+    expect(await registered()).toEqual(registeredBefore);
+    expect(modelCalls).toBe(0);
     const results = await Promise.allSettled(['First', 'Second'].map(title => branches.createBranch({ name: 'unique', title })));
     expect(results.filter(item => item.status === 'fulfilled')).toHaveLength(1);
     await expect(branches.createBranch({ name: 'unique' })).rejects.toMatchObject({ code: 'agent.already_exists' });
@@ -397,6 +416,30 @@ describe('relay-v1 REST and cold wire contract', () => {
       expect(created.code, created.msg).toBe(0);
       expect(lifecycle.get(created.data.agent_id)!.accessor.get(IAgentProfileService).data().thinkingLevel).toBe(expected);
       expect(parent.data().thinkingLevel).toBe('low');
+    }
+  });
+
+  it('inherits, resets or overrides thinking from an execution-bound native parent', async () => {
+    const id = await create();
+    const live = getLiveSessionById(server!.core.accessor, id)!;
+    const lifecycle = live.accessor.get(IAgentLifecycleService);
+    const parent = lifecycle.get('main')!.accessor.get(IAgentProfileService);
+    await parent.bind({ execution: { executor: 'native', profile: 'custom', overrides: { model: 'effort', thinking: 'low' } } });
+    const original = parent.data().execution;
+    expect(original?.effective).toMatchObject({ model: 'effort', thinking: 'low' });
+    for (const [thinking, expected] of [[undefined, 'low'], [null, 'high'], ['medium', 'medium']] as const) {
+      const created = await request<{ agent_id: string }>(`/api/sessions/${id}:branch`, 'POST', { thinking });
+      expect(created.code, created.msg).toBe(0);
+      const child = lifecycle.get(created.data.agent_id)!.accessor.get(IAgentProfileService).data();
+      expect(child.thinkingLevel).toBe(expected);
+      expect(child.execution?.selection.executor).toBe('native');
+      expect(child.thinkingEffortExplicit).toBe(thinking !== null);
+      expect(child.execution?.selection.overrides?.thinking).toBe(thinking === null ? undefined : expected);
+      expect(child.execution?.sources['thinking']).toBe(thinking === null ? 'harness-default' : 'session');
+      const saved = (await live.accessor.get(ISessionMetadata).read()).agents?.[created.data.agent_id];
+      expect(saved).toMatchObject({ thinkingEffort: expected, thinkingEffortExplicit: thinking !== null });
+      expect(parent.data().thinkingLevel).toBe('low');
+      expect(parent.data().execution).toEqual(original);
     }
   });
 
@@ -697,6 +740,34 @@ describe('relay-v1 REST and cold wire contract', () => {
       resume.mockRestore();
     }
   }, 40_000);
+
+  it('keeps foreign branch ambiguity behind History workspace approval and rejects mismatched workspaces first', async () => {
+    const { id, branch, branches } = await branchFixture();
+    const other = await branches.createBranch({ title: 'Side question' });
+    const cwd = join(home, 'caller');
+    await mkdir(cwd);
+    const caller = getLiveSessionById(server!.core.accessor, await create(cwd))!.accessor.get(IAgentLifecycleService).get('main')!;
+    const target = { session_id: id, agent_id: 'Side question' };
+    const selectors = [
+      (workspace_id?: string) => caller.accessor.get(IHistoryListTool).resolveExecution({ ...target, workspace_id }),
+      (workspace_id?: string) => caller.accessor.get(IHistoryReadTool).resolveExecution({ ...target, workspace_id, turn: 0 }),
+      (workspace_id?: string) => caller.accessor.get(IHistorySearchTool).resolveExecution({ ...target, workspace_id, query: 'needle' }),
+    ];
+    for (const resolve of selectors) {
+      const mismatch = await resolve('wrong-workspace');
+      if ('execute' in mismatch) throw new Error('Mismatched workspace must not be executable');
+      expect(JSON.parse(unknownToString(mismatch.output))).toMatchObject({ error: { code: 'history_target_unavailable' } });
+      const pending = await resolve();
+      if (!('execute' in pending)) throw new Error(unknownToString(pending.output));
+      expect(pending.accesses).toMatchObject([{ kind: 'file', implicitExternal: true }]);
+      for (const candidate of [branch.id, other.branchId]) {
+        expect(JSON.stringify([mismatch, pending])).not.toContain(candidate);
+      }
+      await expect(pending.execute({ signal: new AbortController().signal, turnId: 1, toolCallId: 'foreign-history' })).rejects.toMatchObject({
+        code: 'request.invalid', details: { candidates: expect.arrayContaining([branch.id, other.branchId]) },
+      });
+    }
+  });
 
   it('merges model-authored branch summary with agent_id pointer and reads live + cold branch transcripts via HistoryList, HistoryRead, and HistorySearch', async () => {
     scriptedReplyText = 'Branch investigated retry-jitter-token-771 and verified exponential cap.';

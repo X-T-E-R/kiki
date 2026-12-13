@@ -3,6 +3,7 @@ import { ulid } from 'ulid';
 import type { IAgentScopeHandle } from '#/_base/di/scope';
 import { IInstantiationService, ref, type LiveRef, type ServicesAccessor } from '#/_base/di/instantiation';
 import { Emitter } from '#/_base/event';
+import { ILogService } from '#/_base/log/log';
 import {
   PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET,
   readPersistedAgentProfileSnapshot,
@@ -356,6 +357,8 @@ export class SessionBranchService extends Service implements ISessionBranchServi
       deferCreateEvent: true,
     });
 
+    const initialText = buildInitialBranchPrompt(input.task, input.prompt);
+    let opening: { id: string; prompts: IAgentPromptService } | undefined;
     try {
       signal.throwIfAborted();
       const childDispatcher = child.accessor.get(IEventDispatcher);
@@ -404,26 +407,26 @@ export class SessionBranchService extends Service implements ISessionBranchServi
 
       signal.throwIfAborted();
       this.lifecycle.commitCreate(child.id);
+      if (initialText !== undefined) {
+        opening = { id: newMessageId(), prompts: child.accessor.get(IAgentPromptService) };
+        await opening.prompts.enqueue({
+          message: {
+            id: opening.id,
+            role: 'user',
+            content: [{ type: 'text', text: initialText }],
+            toolCalls: [],
+            origin: { kind: 'user' },
+          },
+          waitForLaunch: false,
+        });
+      }
     } catch (error) {
-      await this.lifecycle.discard(child.id).catch(() => {});
-      throw error;
-    }
-
-    const initialText = buildInitialBranchPrompt(input.task, input.prompt);
-    let started = false;
-    if (initialText !== undefined) {
-      const promptService = child.accessor.get(IAgentPromptService);
-      await promptService.enqueue({
-        message: {
-          id: newMessageId(),
-          role: 'user',
-          content: [{ type: 'text', text: initialText }],
-          toolCalls: [],
-          origin: { kind: 'user' },
-        },
-        waitForLaunch: false,
+      if (opening !== undefined && (this.lifecycle.get(child.id) !== child || opening.prompts.lookup(opening.id) !== undefined ||
+          opening.prompts.hasQueuedWork() || child.accessor.get(IAgentStateService).get(turnKey).nextTurnId > 0)) throw error;
+      await this.lifecycle.discard(child.id).catch((rollbackError) => {
+        this.get(ILogService).warn('failed to discard rejected branch', { agentId: child.id, error: rollbackError });
       });
-      started = true;
+      throw error;
     }
 
     return {
@@ -432,7 +435,7 @@ export class SessionBranchService extends Service implements ISessionBranchServi
       seed: seedMode,
       title,
       toolsLocked,
-      started,
+      started: opening !== undefined,
     };
   }
 
