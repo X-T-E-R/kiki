@@ -64,6 +64,20 @@ describe('condenseOversizedBodies', () => {
     expect(condensed.length).toBeLessThan(body.length / 2);
   });
 
+  it('counts complete Unicode scalars at head and tail cuts including the omission marker in the budget', () => {
+    for (const trailing of [79, 67]) {
+      const body = `${'🔍'.repeat(500)}${'尾'.repeat(trailing)}`;
+      const result = reduceCompactionInput([toolMessage(body)], 200, estimateTokensForMessage, estimateTokens);
+      expect(result.kind).toBe('condense');
+      const condensed = textOf(result.messages[0]);
+      expect(condensed.isWellFormed()).toBe(true);
+      expect(condensed.startsWith('🔍')).toBe(true);
+      expect(condensed.endsWith('尾')).toBe(true);
+      expect(condensed).toContain('characters omitted');
+      expect(estimateTokensForMessage(result.messages[0]!)).toBeLessThanOrEqual(200);
+    }
+  });
+
   it('never mutates the input messages or their parts', () => {
     const body = `start ${'y'.repeat(10_000)} end`;
     const original = toolMessage(body);
@@ -144,6 +158,13 @@ describe('planLeadingDrop', () => {
 
     expect(reduced).toHaveLength(1);
     expect(textOf(reduced[0])).toBe('next');
+  });
+
+  it.each([1, 8])('retains the last indivisible tool exchange with %i results', (count) => {
+    const messages = [assistantMessage('calls'), ...Array.from({ length: count }, (_, i) => toolMessage('result', `call_${i}`))];
+    const result = reduceCompactionInput(messages, 1, estimateTokensForMessage, estimateTokens);
+    expect(result.kind).toBe('none');
+    expect(result.messages).toEqual(messages);
   });
 
   it('sheds toward the target for larger inputs instead of a single exchange', () => {

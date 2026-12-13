@@ -12,6 +12,8 @@ import { IAgentPromptService } from '#/agent/prompt/prompt';
 import { AgentPromptService } from '#/agent/prompt/promptService';
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
 import { IAgentFullCompactionService } from '#/agent/fullCompaction/fullCompaction';
+import { IAgentLLMRequesterService } from '#/agent/llmRequester/llmRequester';
+import { APIContextOverflowError } from '#/kosong/contract/errors';
 import { IAgentTokenCountingService } from '#/agent/tokenCounting/tokenCounting';
 import { contextWindowEpochKey } from '#/agent/fullCompaction/windowEpoch';
 import { IAgentStateService } from '#/agent/state/agentState';
@@ -302,6 +304,61 @@ describe('model switch integration with current prompt projections', () => {
     expect(await engine.execute(input)).toMatchObject({ state: 'preparing', error: { code: ErrorCodes.REQUEST_INVALID } });
     expect(profile.getSystemPrompt()).toContain('LATER BINDING PROMPT');
     expect((await journal(ctx)).filter((record) => record.type === 'agent.model_switch')).toHaveLength(1);
+  });
+
+  it('fails a compact switch on repeated overflow without summarizing an empty tool exchange', async () => {
+    const { ctx, profile } = await createHost();
+    const context = ctx.get(IAgentContextMemoryService);
+    context.append(
+      { role: 'user', content: [{ type: 'text', text: 'Inspect the images.' }], toolCalls: [] },
+      { role: 'assistant', content: [], toolCalls: [{ id: 'images', type: 'function', name: 'Read', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'images', toolCalls: [], content: Array.from({ length: 12 }, (_, i) => ({
+        type: 'image_url' as const, imageUrl: { url: `https://example.test/${i}.png` },
+      })) },
+    );
+    const history = context.get();
+    const epoch = ctx.get(IAgentStateService).get(contextWindowEpochKey);
+    const requester = ctx.get(IAgentLLMRequesterService);
+    const start = requester.start.bind(requester);
+    const requests = vi.spyOn(requester, 'start').mockImplementation((input, ...args) => {
+      if (input?.messages?.length === 1) ctx.mockNextResponse({ type: 'text', text: 'Unfounded summary.' });
+      else ctx.mockNextProviderResponse({ error: new APIContextOverflowError(400, 'Context length exceeded') });
+      return start(input, ...args);
+    });
+    const engine = ctx.get(IAgentModelSwitchService);
+    const input = { operationId: 'unsplittable', model: NEW, mode: 'compact' as const };
+    const result = await engine.execute(input);
+    expect(requests.mock.calls.map(([request]) => request?.messages?.map(message => message.role))).toEqual([
+      ['user', 'assistant', 'tool', 'user'], ['assistant', 'tool', 'user'],
+    ]);
+    expect(result).toMatchObject({ state: 'failed', error: { message: expect.stringContaining('Context length exceeded') } });
+    expect((await journal(ctx)).some(record => record.type === 'agent.model_switch')).toBe(false);
+    expect(profile.getModel()).toBe(OLD);
+    expect(context.get()).toEqual(history);
+    expect(ctx.get(IAgentStateService).get(contextWindowEpochKey)).toBe(epoch);
+    requests.mockRestore();
+    ctx.mockNextResponse({ type: 'text', text: 'Recovered summary.' });
+    expect(await engine.execute(input)).toMatchObject({ state: 'completed', summaryGenerated: true });
+    expect(text(ctx)).toContain('Recovered summary.');
+  });
+
+  it('segments a compact switch on overflow and carries the earlier summary into the remaining history', async () => {
+    const { ctx } = await createHost();
+    ctx.appendExchange(1, 'first question', 'first answer', 20);
+    ctx.appendExchange(2, 'second question', 'second answer', 20);
+    ctx.mockNextProviderResponse({ error: new APIContextOverflowError(400, 'Context length exceeded') });
+    ctx.mockNextResponse({ type: 'text', text: 'Earlier result.' });
+    ctx.mockNextResponse({ type: 'text', text: 'Combined result.' });
+    const requests = vi.spyOn(ctx.get(IAgentLLMRequesterService), 'start');
+    expect(await ctx.get(IAgentModelSwitchService).execute({ operationId: 'segmented', model: NEW, mode: 'compact' }))
+      .toMatchObject({ state: 'completed', summaryGenerated: true });
+    expect(requests).toHaveBeenCalledTimes(3);
+    const segments = requests.mock.calls.slice(1).map(([request]) => request?.messages?.slice(0, -1).map(message => message.content[0]));
+    expect(segments).toMatchObject([
+      [{ text: 'first question' }, { text: 'first answer' }],
+      [{ text: expect.stringContaining('Earlier result.') }, { text: 'second question' }, { text: 'second answer' }],
+    ]);
+    expect(text(ctx)).toContain('Combined result.');
   });
 
   it('uses existing pending-directive review post-processing for switch summaries without writing notes', async () => {

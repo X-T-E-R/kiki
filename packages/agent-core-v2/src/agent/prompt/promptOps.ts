@@ -1,9 +1,10 @@
 /* oxlint-disable typescript-eslint/no-unsafe-declaration-merging, eslint-plugin-import/namespace */
 import { z } from 'zod';
 import { castDraft } from 'immer';
+import { promptDeliveryReasonSchema, promptDeliveryStateSchema } from '@kiki/protocol';
 
 import { Event2 } from '#/app/event/event2';
-import { defineState } from '#/state/state';
+import { defineState, type PartsTransformer } from '#/state/state';
 import { ContextUndo } from '#/agent/contextMemory/contextEvents';
 import type { ContextMessage } from '#/agent/contextMemory/types';
 import { PromptOutcomeCommitted } from './promptReplay';
@@ -34,6 +35,10 @@ export const promptRetryReceiptSchema = z.object({
   revision: z.number().int().nonnegative(),
   userMessageId: z.string().optional(),
   message: z.custom<ContextMessage>().optional(),
+  origin: z.custom<ContextMessage['origin']>().optional(),
+  resolvedParts: z.array(z.object({ index: z.number().int().nonnegative(), content: z.custom<ContextMessage['content']>() })).optional(),
+  deliveryState: promptDeliveryStateSchema.optional(),
+  deliveryReason: promptDeliveryReasonSchema.optional(),
   execution: z.custom<import('./prompt').PromptExecutionBinding>().optional(),
   deferredDisabledTools: z.array(z.string()).optional(),
   contentRanges: z.array(z.object({ index: z.number().int().nonnegative(), start: z.number().int().nonnegative(), end: z.number().int().nonnegative() })).optional(),
@@ -54,10 +59,32 @@ export class PromptRetryCommitted extends Event2<z.infer<typeof promptRetryCommi
 }
 export interface PromptRetryCommitted extends z.infer<typeof promptRetryCommittedSchema> {}
 
-export const promptRetryReceiptKey = defineState('promptRetryReceipt', (): Map<string, {
-  readonly fingerprint: string;
-  readonly receipt: PromptRetryReceipt;
-}> => new Map())
+type PromptRetryState = Map<string, { readonly fingerprint: string; readonly receipt: PromptRetryReceipt }>;
+
+async function transformRetryState(state: PromptRetryState, transform: PartsTransformer): Promise<PromptRetryState> {
+  let updated: PromptRetryState | undefined;
+  for (const [id, entry] of state) {
+    const { message, resolvedParts } = entry.receipt;
+    if (message !== undefined) {
+      const content = await transform(message.content);
+      if (content === message.content) continue;
+      updated ??= new Map(state);
+      updated.set(id, { ...entry, receipt: { ...entry.receipt, message: { ...message, content: [...content] as ContextMessage['content'] } } });
+    } else if (resolvedParts !== undefined) {
+      const parts = [];
+      for (const part of resolvedParts) {
+        const content = await transform(part.content);
+        parts.push(content === part.content ? part : { index: part.index, content: [...content] as ContextMessage['content'] });
+      }
+      if (parts.every((part, index) => part === resolvedParts[index])) continue;
+      updated ??= new Map(state);
+      updated.set(id, { ...entry, receipt: { ...entry.receipt, resolvedParts: parts } });
+    }
+  }
+  return updated ?? state;
+}
+
+export const promptRetryReceiptKey = defineState('promptRetryReceipt', (): PromptRetryState => new Map())
   .replayable({
     schema: z.map(z.string(), z.object({ fingerprint: z.string(), receipt: promptRetryReceiptSchema })),
     blobs: {
@@ -73,40 +100,32 @@ export const promptRetryReceiptKey = defineState('promptRetryReceipt', (): Map<s
         return content === prompt.message.content ? record : { ...record,
           replacementPrompt: { ...prompt, message: { ...prompt.message, content: [...content] } } };
       },
-      dehydrateState: async (state, transform) => {
-        let changed = false;
-        const dehydrated = new Map(state);
-        for (const [id, entry] of state) {
-          const message = entry.receipt.message;
-          if (message === undefined) continue;
-          const content = await transform(message.content);
-          if (content !== message.content) {
-            changed = true;
-            dehydrated.set(id, { ...entry,
-              receipt: { ...entry.receipt, message: { ...message, content: [...content] as ContextMessage['content'] } } });
-          }
-        }
-        return changed ? dehydrated : state;
-      },
-      rehydrate: async (state, transform) => {
-        const restored = new Map(state);
-        for (const [id, entry] of state) {
-          const message = entry.receipt.message;
-          if (message === undefined) continue;
-          const content = await transform(message.content);
-          if (content !== message.content) restored.set(id, { ...entry,
-            receipt: { ...entry.receipt, message: { ...message, content: [...content] as ContextMessage['content'] } } });
-        }
-        return restored;
-      },
+      dehydrateState: transformRetryState,
+      rehydrate: transformRetryState,
     },
   })
   .on(PromptRetryCommitted, (state, event) => {
-    if (state.has(event.promptId)) return state;
-    state.set(event.promptId, { fingerprint: event.fingerprint, receipt: castDraft(event.receipt) });
+    const prior = state.get(event.promptId);
+    if (prior === undefined) {
+      state.set(event.promptId, { fingerprint: event.fingerprint, receipt: castDraft(event.receipt) });
+    } else if (prior.fingerprint === event.fingerprint && (event.receipt.deliveryState || event.receipt.deliveryReason)) {
+      prior.receipt.status = event.receipt.status;
+      prior.receipt.deliveryState = event.receipt.deliveryState;
+      prior.receipt.deliveryReason = event.receipt.deliveryReason;
+    }
   })
   .on(PromptOutcomeCommitted, (state, event) => {
-    state.delete(event.terminal.promptId);
+    const receipt = state.get(event.terminal.promptId)?.receipt;
+    const message = receipt?.message;
+    if (!receipt || message?.origin?.kind !== 'user' || message.origin.agentRefContext !== undefined || receipt.userMessageId !== event.terminal.promptId) return;
+    const offset = message.origin.skillActivations?.length ?? 0;
+    receipt.origin = message.origin;
+    receipt.resolvedParts = receipt.contentRanges?.map(({ index, start, end }) => ({
+      index, content: message.content.slice(offset + start, offset + end),
+    }));
+    delete receipt.message;
+    delete receipt.execution;
+    delete receipt.deferredDisabledTools;
   })
   .on(ContextUndo, (state, { replacementPrompt: prompt }) => {
     if (prompt?.retryFingerprint === undefined || state.has(prompt.promptId)) return;

@@ -615,6 +615,7 @@ describe('terminal-channel prompt delivery over the real server', () => {
     user_message_id?: string;
     status: 'running' | 'queued' | 'blocked';
     delivery_state?: string;
+    delivery_reason?: string;
     created_at?: string;
   }
 
@@ -754,9 +755,9 @@ describe('terminal-channel prompt delivery over the real server', () => {
         prompt_id: 'terminal-retry-send-now', content,
       }));
       expect(replay.prompt_id).toBe('terminal-retry-send-now');
-      expect(replay.user_message_id).toBe(original.user_message_id);
-      expect(replay.status).toBe(original.status);
-      expect(replay.created_at).toBe(original.created_at);
+      expect(replay.delivery_state).toBe(original.delivery_state);
+      expect(replay.delivery_reason).toBe(original.delivery_reason);
+      expect(replay).toEqual(original);
     } finally {
       await terminal.release();
     }
@@ -791,6 +792,7 @@ describe('terminal-channel prompt delivery over the real server', () => {
       const replay = successful(await submitWithToken(session_id, terminal.token, {
         prompt_id: 'terminal-reverse-send-now', content,
       }));
+      expect(replay).toEqual(original);
       expect(replay.prompt_id).toBe('terminal-reverse-send-now');
       expect(replay.delivery_state).not.toBe('steered');
       expect(replay.delivery_state).not.toBe('accepted');

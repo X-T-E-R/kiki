@@ -1526,6 +1526,56 @@ describe('model switch control queue with real engine', () => {
     expect((await records(ctx)).filter((record) => record.type === 'prompt.launch_committed' && record['promptId'] === 'dependent')).toHaveLength(1);
   });
 
+  it.each(['keep_original', 'retry'] as const)('preserves failed switch recovery for %s live and on replay under retirement pressure', async action => {
+    const failure = deferred<void>();
+    const scripted = createScriptedGenerate();
+    let offline = true;
+    const ctx = await host(async (...args) => {
+      if (offline) {
+        await failure.promise;
+        throw new Error('offline');
+      }
+      return scripted.generate(...args);
+    });
+    const svc = ctx.get(IAgentPromptService);
+    for (let i = 0; i < 64; i++) {
+      expect((await svc.switchModel({ operationId: `setting-${i}`, model: OLD, mode: 'direct', intent: 'setting' })).state).toBe('completed');
+    }
+    ctx.appendExchange(1, 'Existing task.', 'Previous result.', 20);
+    const input = { id: 'P', message: { role: 'user' as const, content: [{ type: 'text' as const, text: 'Wait for X.' }], toolCalls: [] }, execution: { afterModelSwitch: 'X' } };
+    expect((await svc.switchModel({ operationId: 'X', model: NEW, mode: 'compact' })).state).toBe('preparing');
+    const pending = await svc.enqueue(input);
+    expect(pending.state).toBe('pending');
+    failure.resolve();
+    await vi.waitFor(() => expect(svc.getModelSwitch('X')?.state).toBe('failed'));
+    offline = false;
+    const fail = vi.spyOn(ctx.get(IAgentFullCompactionService), 'prepareSummary').mockRejectedValue(new Error('offline'));
+    for (let i = 0; i < 65; i++) {
+      expect((await svc.switchModel({ operationId: `retired-${i}`, model: NEW, mode: 'compact' })).state).toBe('failed');
+    }
+    fail.mockRestore();
+    const cold = await host();
+    await cold.restore(await records(ctx));
+    for (const current of [ctx, cold]) {
+      const prompts = current.get(IAgentPromptService);
+      expect(prompts.getModelSwitch('retired-0')).toBeUndefined();
+      expect(prompts.getModelSwitch('retired-64')?.state).toBe('failed');
+      expect(prompts.getModelSwitch('X')?.state).toBe('failed');
+      const handle = await prompts.enqueue(input);
+      expect(handle.state).toBe('pending');
+      const replies = current === ctx ? scripted : current;
+      replies.mockNextResponse({ type: 'text', text: 'Delivered P.' });
+      const result = await prompts.recoverModelSwitch('X', action, action === 'retry' ? 'direct' : undefined);
+      expect(result.state).toBe(action === 'retry' ? 'completed' : 'cancelled');
+      prompts.resumeRecoveredQueue();
+      expect((await handle.completion).state).toBe('completed');
+      expect(prompts.getModelSwitch('X')?.state).toBe(result.state);
+      if (action === 'keep_original') expect(prompts.getModelSwitch('retired-1')).toBeUndefined();
+      expect(current.get(IAgentProfileService).getModel()).toBe(action === 'retry' ? NEW : OLD);
+      expect((await records(current)).filter(record => record.type === 'prompt.launch_committed' && record['promptId'] === 'P')).toHaveLength(1);
+    }
+  });
+
   it('holds failed dependencies without blocking independent messages and supports retry', async () => {
     const ctx = await host();
     ctx.get(IAgentContextMemoryService).append({ role: 'user', content: [{ type: 'text', text: 'Existing task.' }], toolCalls: [] });

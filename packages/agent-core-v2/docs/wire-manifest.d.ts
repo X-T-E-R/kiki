@@ -1364,6 +1364,10 @@ interface PromptRetryCommittedPayload {
     revision: number;
     userMessageId?: string;
     message?: ContextMessage;
+    origin?: ContextMessage['origin'];
+    resolvedParts?: object[];
+    deliveryState?: import('@kiki/protocol').promptDeliveryStateSchema;
+    deliveryReason?: import('@kiki/protocol').promptDeliveryReasonSchema;
     execution?: import('./prompt').PromptExecutionBinding;
     deferredDisabledTools?: string[];
     contentRanges?: object[];

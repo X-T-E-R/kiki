@@ -1619,6 +1619,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
   }): Promise<CompactionAttemptResult> {
     const settledHistory = trimToSettledContextMessages(input.history);
     const effectiveCompactCount = Math.min(input.compactCount, settledHistory.length);
+    if (effectiveCompactCount === 0) throw new Error2(ErrorCodes.COMPACTION_UNABLE, 'No settled exchange remains to summarize.');
     let useFullPrefix = effectiveCompactCount < settledHistory.length;
     let forceFullIncremental = false;
     let toolCorrectionCount = 0;

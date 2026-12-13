@@ -20,14 +20,14 @@ function status(operationId: string, state: 'completed' | 'failed' | 'cancelled'
 }
 
 function replay(events: readonly (ModelSwitchQueued | ModelSwitchQueueStatus)[]): Map<string, QueuedModelSwitch> {
-  const state = new Map<string, QueuedModelSwitch>();
+  const state = { entries: new Map<string, QueuedModelSwitch>(), dependencies: new Map<string, string>() };
   const folds = modelSwitchQueueKey.replayable.folds;
   const ctx = { silent: false, checkpoint: () => {}, clearCheckpoints: () => {}, undoToCheckpoint: () => undefined, emit: () => {} };
   for (const event of events) {
     if (event instanceof ModelSwitchQueued) folds.get(ModelSwitchQueued)!(state, event, ctx);
     else folds.get(ModelSwitchQueueStatus)!(state, event, ctx);
   }
-  return state;
+  return state.entries;
 }
 
 describe('modelSwitchQueueOps terminal retention', () => {
@@ -37,13 +37,13 @@ describe('modelSwitchQueueOps terminal retention', () => {
     const failures = MODEL_SWITCH_TERMINAL_RETENTION + 2;
     for (let i = 0; i < failures; i++) events.push(queued(`failed-${i}`), status(`failed-${i}`, i % 2 === 0 ? 'failed' : 'cancelled'));
     const state = replay(events);
-    expect(state.size).toBeLessThanOrEqual(MODEL_SWITCH_TERMINAL_RETENTION);
+    expect(state.size).toBe(MODEL_SWITCH_TERMINAL_RETENTION + 8);
     for (let i = 0; i < 8; i++) expect(state.has(`done-${i}`)).toBe(true);
     expect(state.has('failed-0')).toBe(false);
     expect(state.has('failed-1')).toBe(false);
     expect(state.has(`failed-${failures - 1}`)).toBe(true);
     const remaining = [...state.values()].filter((item) => item.receipt.state === 'failed' || item.receipt.state === 'cancelled');
-    expect(remaining).toHaveLength(MODEL_SWITCH_TERMINAL_RETENTION - 8);
+    expect(remaining).toHaveLength(MODEL_SWITCH_TERMINAL_RETENTION);
   });
 
   it('keeps non-terminal entries out of the eviction budget and survives replay deterministically', () => {
