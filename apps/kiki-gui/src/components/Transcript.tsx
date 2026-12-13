@@ -271,7 +271,6 @@ import { MessageLinkContext, MessageRowActions, messageLinkHref, useMessageLink,
 
 import {
   activityOutcomeLabels,
-  canFaithfullyRetryUserBlock,
   DURATION_WORTH_SHOWING_MS,
   extractPendingThreadMessageId,
   hasTurnTailSurfaceContent,
@@ -420,7 +419,9 @@ export interface TranscriptRowActions {
   onEditMessage: (block: UserBlock, text: string, attachments?: readonly ComposerAttachment[], presentation?: TextPresentation) => void | Promise<void>;
   loadEditAttachments?: (block: UserBlock, signal: AbortSignal) => Promise<readonly ComposerAttachment[]>;
   onRegenerate: (block: AssistantBlock) => void;
-  onFork: (block: UserBlock | AssistantBlock, seed?: SessionSeedMode) => void | Promise<unknown>;
+  canRewrite?: (block: UserBlock | AssistantBlock) => boolean;
+  onAccelerate?: (promptId: string) => void;
+  onFork?: (block: UserBlock | AssistantBlock, seed?: SessionSeedMode) => void | Promise<unknown>;
   onBranchHead?: (seed?: SessionSeedMode) => void;
   forkBusy?: boolean;
   /** False when the session's engine cannot fork (external handshake said no): the fork action leaves the row. */
@@ -578,7 +579,7 @@ const UserMessage = memo(function UserMessage({
   const isServerLoading = !isServerFailed && serverRemaining && (automaticTextRead || serverStatus?.status === 'loading');
   const anyRange = continuation.pending.some((ref) => reader !== undefined && target !== undefined && reader.isContentRange(target.agentId, ref));
   const incomplete = block.contentPending === true || continuation.pending.length > 0;
-  const canMutate = rowActions !== undefined && !incomplete && canChangeUserRow(block);
+  const canMutate = rowActions !== undefined && !incomplete && canChangeUserRow(block) && rowActions.canRewrite?.(block) !== false;
   const canLoadIncomplete = continuation.pending.length > 0 && continuation.canRequest === true && !anyRange;
   const anyContinuationFailed = continuation.pending.some((ref) => continuation.statusOf(ref)?.status === 'error');
   const errorSignature = continuation.pending
@@ -857,7 +858,7 @@ const UserMessage = memo(function UserMessage({
         </div>
       ) : null}
       {media.length > 0 ? <div data-user-media className="mb-1.5"><MediaPartList media={media} align="end" /></div> : null}
-      {editing && rowActions !== undefined ? (
+      {editing && canMutate && rowActions !== undefined ? (
         <EditUserRow block={block} rowActions={rowActions} onClose={() => { setEditing(false); }} />
       ) : orderedPromptSegments !== undefined ? (
         <div className="flex w-full flex-col items-end gap-1.5">
@@ -1056,11 +1057,11 @@ const UserMessage = memo(function UserMessage({
           copyText={incomplete ? undefined : typedText}
           linkHref={messageLink?.(block.id)}
           canEdit={canMutate}
-          canFork={canMutate && rowActions?.canFork !== false}
+          canFork={canMutate && rowActions?.onFork !== undefined && rowActions.canFork !== false}
           forkBusy={rowActions?.forkBusy}
           disabled={rowActions?.disabled}
           onEdit={() => { setEditing(true); }}
-          onFork={(seed) => rowActions?.onFork(block, seed)}
+          onFork={(seed) => rowActions?.onFork?.(block, seed)}
         />
       ) : null}
 
@@ -1103,6 +1104,10 @@ const UserMessage = memo(function UserMessage({
                 : block.steerStatus === 'held' ? 'transcript.admission.held' : 'transcript.steerSending')}</span>
             )}
           </span>
+          {block.steerStatus === 'waiting' && block.promptId !== undefined && rowActions?.onAccelerate !== undefined ? (
+            <button type="button" data-accelerate-steer className="rounded px-1 text-ink-soft hover:bg-ink/[0.05] hover:text-ink focus-visible:outline-2 focus-visible:outline-selected-ink"
+              onClick={() => rowActions.onAccelerate?.(block.promptId!)}>{t('sv.queueSendNow')}</button>
+          ) : null}
           {onCancelQueued !== undefined && block.promptId !== undefined && block.steerStatus !== 'sending' ? (
             <button type="button" className="rounded px-1 text-ink-soft transition-colors hover:bg-ink/[0.05] hover:text-danger focus-visible:outline-2 focus-visible:outline-selected-ink"
               onClick={() => onCancelQueued(block.promptId!)}>
@@ -1279,12 +1284,12 @@ const AssistantMessage = memo(function AssistantMessage({
           messageId={block.id}
           copyText={incomplete ? undefined : (isOutputLayerActive ? readingText : block.text)}
           linkHref={messageLink?.(block.id)}
-          canRegenerate={rowActions !== undefined && isLatestFinal}
-          canFork={rowActions !== undefined && rowActions.canFork !== false && (isLatestFinal || canForkReply)}
+          canRegenerate={rowActions !== undefined && isLatestFinal && rowActions.canRewrite?.(block) !== false}
+          canFork={rowActions !== undefined && rowActions.onFork !== undefined && rowActions.canFork !== false && (isLatestFinal || canForkReply)}
           forkBusy={rowActions?.forkBusy}
           disabled={rowActions?.disabled ?? false}
           onRegenerate={() => { rowActions?.onRegenerate(block); }}
-          onFork={(seed) => rowActions?.onFork(block, seed)}
+          onFork={(seed) => rowActions?.onFork?.(block, seed)}
           onBranch={rowActions !== undefined && rowActions.canFork !== false && isLatestFinal ? rowActions.onBranchHead : undefined}
         />
       ) : null}
@@ -2180,7 +2185,7 @@ const MessageViewRow = memo(function MessageViewRow({
   const [editing, setEditing] = useState(false);
   const handoffInput = node.kind === 'user' ? node : undefined;
   const continuation = useContentContinuation(handoffInput?.contentSource, USER_MESSAGE_ROOTS);
-  const mutateHandoff = rowActions !== undefined && handoffInput !== undefined && canChangeUserRow(handoffInput) && continuation.pending.length === 0;
+  const mutateHandoff = rowActions !== undefined && handoffInput !== undefined && canChangeUserRow(handoffInput) && rowActions.canRewrite?.(handoffInput) !== false && continuation.pending.length === 0;
   const agentLabel = t('agentMessage.agent');
   const turnId = displayNodeTurnId(node);
   const reply = node.kind === 'message' ? node.sourceBlock : undefined;
@@ -2295,12 +2300,12 @@ const MessageViewRow = memo(function MessageViewRow({
       {withGalleryOrder(galleryId, agentId, blockOrder, body)}
       {mutateHandoff && !editing ? <MessageRowActions role="user" messageId={handoffInput.id}
         copyText={displayUserMessageText(handoffInput).text} linkHref={messageLink?.(handoffInput.id)}
-        canEdit canFork={rowActions.canFork !== false} disabled={rowActions.disabled} forkBusy={rowActions.forkBusy}
-        onEdit={() => { setEditing(true); }} onFork={(seed) => rowActions.onFork(handoffInput, seed)} /> : null}
+        canEdit canFork={rowActions.onFork !== undefined && rowActions.canFork !== false} disabled={rowActions.disabled} forkBusy={rowActions.forkBusy}
+        onEdit={() => { setEditing(true); }} onFork={(seed) => rowActions.onFork?.(handoffInput, seed)} /> : null}
       {mutateReply ? <MessageRowActions role="assistant" messageId={reply.id} copyText={reply.text} linkHref={messageLink?.(reply.id)}
-        canRegenerate={reply.id === latestFinalAssistantId} canFork={rowActions.canFork !== false && forkableAssistantIds.has(reply.id)}
+        canRegenerate={reply.id === latestFinalAssistantId && rowActions.canRewrite?.(reply) !== false} canFork={rowActions.onFork !== undefined && rowActions.canFork !== false && forkableAssistantIds.has(reply.id)}
         disabled={rowActions.disabled} forkBusy={rowActions.forkBusy}
-        onRegenerate={() => { rowActions.onRegenerate(reply); }} onFork={(seed) => rowActions.onFork(reply, seed)} /> : null}
+        onRegenerate={() => { rowActions.onRegenerate(reply); }} onFork={(seed) => rowActions.onFork?.(reply, seed)} /> : null}
     </div>
   );
 }, (prev, next) =>
@@ -3542,8 +3547,8 @@ const TranscriptBody = memo(function TranscriptBody({
       : (blockId: string) => messageLinkHref(sessionIdForLocate, agentId, blockId, connection?.scopeId)),
     [sessionIdForLocate, agentId, connection?.scopeId],
   );
-  // The main conversation lists parked prompts in the composer's queue strip;
-  // a timeline without that strip (child workspaces or read-only views) keeps
+  // Main and writable native branches list parked prompts in the composer;
+  // a timeline without that strip (workers or read-only views) keeps
   // them in place, marked as queued.
   const effectiveShowQueuedPrompts = showQueuedPrompts || readOnly;
   const queuedPromptIds = state.queuedPromptIds;
@@ -6204,7 +6209,8 @@ const TranscriptBody = memo(function TranscriptBody({
                       footnoteAttachedInline={false}
                       failedTurnUserBlock={failedTurnUserBlock}
                       failedHasWork={failedTurnHasWork}
-                      hasOriginalRetry={canFaithfullyRetryUserBlock(failedTurnUserBlock, agentId === MAIN_AGENT_ID)}
+                      hasOriginalRetry={failedTurnUserBlock !== undefined && rowActions?.canRewrite?.(failedTurnUserBlock) !== false}
+                      allowRegenerate={agentId === MAIN_AGENT_ID || rowActions?.canRewrite !== undefined}
                       hasDraftRestore={tailRetry !== undefined}
                       retryDisabled={promptOutcomeActions.disabled === true}
                       resumeDisabled={rowActions?.disabled === true}

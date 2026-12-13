@@ -14,7 +14,6 @@ import { useLocation, useMatch, useNavigate, useParams } from 'react-router-dom'
 
 import type { DeferredAppendTiming, MessageContent, PermissionMode, PersonaSummary, PromptPlanGate, PromptSkillActivation, PromptSubmission, Session, SessionPendingInteraction, SessionSeedMode } from '@kiki/protocol';
 import type { SelectionQuote } from '@kiki/session-core/composer';
-import { mediaFromContentParts, mediaRefWithAttachmentDetail } from '@kiki/session-core/composer/media';
 import { useEmbedMode } from '../embed/embedContext';
 import { useEmbedContextBridge } from '../embed/embedContextBridge';
 import {
@@ -27,7 +26,7 @@ import {
   type EmbedContextOwnership,
 } from '../embed/embedContextState';
 
-import { AgentWorkspace, HEADER_ICON_BUTTON, PanelIcon, ResyncStatusBanner, sendNowNotice, sendNowQueuedNotice, useAgentWorkspaceCore, WorkspaceHeader, type AgentWorkspaceNavigation } from './agent-workspace';
+import { AgentWorkspace, HEADER_ICON_BUTTON, PanelIcon, ResyncStatusBanner, sendNowNotice, useAgentWorkspaceCore, WorkspaceHeader, type AgentWorkspaceNavigation } from './agent-workspace';
 import { ConfirmDialog } from './ConfirmDialog';
 import { NavBackButton } from './NavBackButton';
 import { PhoneRemoteSpaceLine } from './PageChrome';
@@ -49,12 +48,10 @@ import {
 import { ComposerHeader, type ComposerHeaderSection } from './ComposerHeader';
 import { GoalCard, GoalHeaderSummary, GoalPauseButton, goalShowsInHeader, RecoveryHoldBar } from './GoalCard';
 import type { DraftSkillHandoff } from './NewSessionDraft';
-import {
-  isTimingReadyForTasks,
-  projectSessionQueue,
-  resolveModelSwitchQueueIndex,
-} from '@kiki/session-core/session/modelSwitchQueue';
-import { QueueHeaderSummary, QueueStrip } from './QueueStrip';
+import type { QueueStrip } from './QueueStrip';
+import { useQueueEditState } from './agent-workspace/useQueueEditor';
+import { useConversationQueue } from './agent-workspace/useConversationQueue';
+import { useMessageRewrites } from './agent-workspace/useMessageRewrites';
 import { SubmissionRecovery } from './SubmissionRecovery';
 import { AdmissionScope, filterIngressForAgent, useAdmissionScope, withAdmissionUserBlocks, withOptimisticUserBlock } from './timeline/AdmissionLine';
 import { WorkspaceInspector } from './agent-workspace/WorkspaceInspector';
@@ -71,7 +68,6 @@ import {
 } from './agent-workspace/useConversationAnnotations';
 import { useRouteTimelineLocator } from './timeline/useRouteTimelineLocator';
 import { useStableForest, type TranscriptRowActions } from './Transcript';
-import { mergeLoadedAttachments } from './RowActions';
 import { Icon } from './icons';
 import { useSidebarContext } from './sidebarContext';
 import { MessageViewContext } from './message/messageViewContext';
@@ -105,10 +101,9 @@ import {
   contentSegmentKey,
   isSessionRemainderRef,
   useAutomaticSessionRead,
-  TranscriptDetailProvider,
   type ContentContinuationHandle,
 } from './transcriptDetail';
-import { contentTextPresentation, projectPresentedText, readTextPresentation, type ContentRef } from '@kiki/transcript';
+import { projectPresentedText, readTextPresentation, type ContentRef } from '@kiki/transcript';
 import { MediaPreviewProvider, PreviewToggleButton, useMediaPreview } from './mediaPreview';
 import { getBackEntry } from '../lib/navHistory';
 import type { MediaPreviewApi } from './mediaPreviewContext';
@@ -123,28 +118,18 @@ import {
   type SessionActionContext,
 } from '@kiki/session-core/commands';
 import {
-  addAnnotation,
-  selectionCarryoverPresentation,
   stripThreadRefContext,
   buildPromptContent,
-  retainedAttachmentsFromContent,
-  fileToImageAttachment,
   buildSkillActivation,
-  parseSelectionCarryovers,
-  reconcileEditedThreadRefs,
   qualifyPlaceDraftKey,
   readComposerState,
   resolveComposerModelOverrides,
   recoverSubmittedDraft,
   restorePromptToDraft,
-  writeComposerState,
   writeDraft,
   type ComposerAttachment,
-  type RetainedAttachment,
-  type FileMention,
   type ComposerModelChoice,
   type ComposerModelBindingChange,
-  type SelectionAnnotation,
   sendsLegacyControl,
   namesLegacyControl,
   executionSelectionOf,
@@ -161,12 +146,9 @@ import {
   MAIN_AGENT_ID,
   SendNowError,
   SessionController,
-  assistantMessageIdFromBlock,
   createViewState,
   filterBlocksToDirectChildren,
-  isOrdinaryQueueItem,
   pendingQuestionCount,
-  queuedPromptPreviews,
   resolveRecoverableInterruption,
   sessionAgentForest,
   sessionHasStartedConversation,
@@ -202,14 +184,13 @@ import { useHost } from '../host';
 import { useI18n } from '../i18n';
 import { invalidateAgentProfileCatalogs } from '../lib/agentProfileCatalog';
 import { API_CODES, ApiError, isSessionNotFoundMessage, isUnconfirmedTransportError, type ModelSwitchMode, type UpdateAgentGoalInput } from '../lib/client';
-import { isMediaPreviewUnavailable } from './mediaParts';
 import { invalidatePluginQueries } from '../lib/pluginFreshness';
 import { activeFindHost } from '../lib/timelineFind';
 import { getCurrentVisit } from '../lib/navHistory';
 import { EphemeralBar, TemporaryMark } from './EphemeralBar';
 import { PrivateMark } from './PrivateSessionOption';
 import { isSubagentSession } from './room/threadRooms';
-import { InteractionPlacementContext, type InteractionPlacement } from './Interactions';
+import { InteractionPlacementContext } from './Interactions';
 import { externalClientsFacade } from '../lib/externalClients';
 import { ExternalClientMark, ExternalSessionComposer, useExternalClientMark } from './externalClients/ExternalClientSession';
 import { HarnessMark } from './harness/HarnessMark';
@@ -219,7 +200,7 @@ import {
   harnessDenies,
   type SessionHarness,
 } from './harness/sessionHarness';
-import { NeedsYouTray, type NeedsYouTrayHandle } from './NeedsYouTray';
+import { useInteractionTray } from './agent-workspace/useInteractionTray';
 import { reportAttention } from '../lib/awayNotify';
 import { useViewedSession } from '../lib/useAwayNotifications';
 import { pushToast, pushUndoToast } from '../lib/toasts';
@@ -241,8 +222,7 @@ import {
 // the panel is open, so it loads then instead of with the app.
 const TerminalPanel = lazy(() => import('./TerminalPanel').then((module) => ({ default: module.TerminalPanel })));
 
-/** Renew cadence for a queue-edit hold (the server lets it lapse after 5 minutes). */
-export const QUEUE_EDIT_HOLD_RENEW_MS = 60_000;
+export { QUEUE_EDIT_HOLD_RENEW_MS, removeQueuedAttachment, withoutQueuedAttachment, fileMentionFromPathMedia } from './agent-workspace/useQueueEditor';
 
 export async function replaceQueuedPrompt(
   promptId: string,
@@ -250,104 +230,6 @@ export async function replaceQueuedPrompt(
   replace: (id: string, replacement: string) => Promise<void>,
 ): Promise<void> {
   await replace(promptId, text);
-}
-
-type QueuedMediaContent = Extract<MessageContent, { type: 'image' | 'video' | 'file' }>;
-
-type QueuedAttachmentRemoval = {
-  readonly text: string;
-  readonly media: readonly QueuedMediaContent[];
-  readonly presentation?: import('@kiki/transcript').TextPresentation;
-};
-
-function isQueuedMediaContent(part: MessageContent): part is QueuedMediaContent {
-  return part.type === 'image' || part.type === 'video' || part.type === 'file';
-}
-
-function adjustPresentationAfterTextRemoval(
-  span: import('@kiki/transcript').TextPresentationSpan,
-  removeStart: number,
-  removeEnd: number,
-  removedLength: number,
-): import('@kiki/transcript').TextPresentationSpan[] {
-  if (span.end <= removeStart) return [span];
-  if (span.start >= removeEnd) return [{ ...span, start: span.start - removedLength, end: span.end - removedLength }];
-  const pieces: import('@kiki/transcript').TextPresentationSpan[] = [];
-  if (span.start < removeStart) pieces.push({ ...span, end: Math.min(span.end, removeStart) });
-  if (span.end > removeEnd) {
-    pieces.push({
-      ...span,
-      start: Math.max(span.start, removeEnd) - removedLength,
-      end: span.end - removedLength,
-    });
-  }
-  return pieces.filter((piece) => piece.end > piece.start);
-}
-
-export function removeQueuedAttachment(
-  content: readonly MessageContent[],
-  attachmentIndex: number,
-  separator = '\n\n',
-): QueuedAttachmentRemoval {
-  const media = content.filter(isQueuedMediaContent);
-  const textParts = content.filter((part): part is Extract<MessageContent, { type: 'text' }> => part.type === 'text');
-  const text = textParts.map((part) => part.text).join(separator);
-  const presentation = contentTextPresentation(content, separator);
-  const structuredCount = media.length;
-  if (attachmentIndex < structuredCount) {
-    return {
-      text,
-      media: media.filter((_, index) => index !== attachmentIndex),
-      presentation,
-    };
-  }
-
-  const attachmentSpans = (presentation?.spans ?? []).flatMap((span, index) => (
-    span.kind === 'attachment' && span.attachment !== undefined ? [{ span, index }] : []
-  ));
-  const target = attachmentSpans[attachmentIndex - structuredCount];
-  if (target === undefined) return { text, media, presentation };
-  const targetStart = target.span.start;
-  const targetEnd = target.span.end;
-  const textRanges: { start: number; end: number }[] = [];
-  let cursor = 0;
-  for (const [index, part] of textParts.entries()) {
-    const end = cursor + part.text.length;
-    textRanges.push({ start: cursor, end });
-    cursor = end + (index === textParts.length - 1 ? 0 : separator.length);
-  }
-  const targetPartIndex = textRanges.findIndex((range) => targetStart >= range.start && targetEnd <= range.end);
-  const targetPart = targetPartIndex === -1 ? undefined : textRanges[targetPartIndex];
-  let removeStart = targetStart;
-  let removeEnd = targetEnd;
-  if (targetPart !== undefined && targetStart === targetPart.start && targetEnd === targetPart.end) {
-    if (targetPartIndex > 0) removeStart -= separator.length;
-    else if (textParts.length > 1) removeEnd += separator.length;
-  }
-  const removedLength = removeEnd - removeStart;
-  const nextPresentationSpans = (presentation?.spans ?? []).flatMap((span, index) => (
-    index === target.index ? [] : adjustPresentationAfterTextRemoval(span, removeStart, removeEnd, removedLength)
-  ));
-  return {
-    text: `${text.slice(0, removeStart)}${text.slice(removeEnd)}`,
-    media,
-    presentation: nextPresentationSpans.length === 0 ? undefined : { spans: nextPresentationSpans },
-  };
-}
-
-export function withoutQueuedAttachment(content: readonly MessageContent[], attachmentIndex: number): MessageContent[] {
-  return [...removeQueuedAttachment(content, attachmentIndex).media];
-}
-
-export function fileMentionFromPathMedia(media: NonNullable<UserBlock['media']>[number]): FileMention | undefined {
-  if (media.kind !== 'file' || media.fileId !== undefined || media.detail !== undefined || media.path === undefined || media.path === '') return undefined;
-  const pathParts = media.path.split(/[\\/]/u).filter((part) => part !== '');
-  return {
-    kind: 'file',
-    path: media.path,
-    name: media.name ?? pathParts.at(-1) ?? media.path,
-    isDir: false,
-  };
 }
 
 /** The saved terminal chord (VS Code's Ctrl+` unless remapped), and the only
@@ -1484,7 +1366,6 @@ export function SessionActionsMenu({
 }
 const emptyView = createViewState('');
 const emptyState = () => emptyView;
-const EMPTY_TRAY_AGENT_NAMES: ReadonlyMap<string, string> = new Map();
 
 type ModelSource = ComposerModelSource;
 
@@ -2422,8 +2303,6 @@ const SessionWorkspace = memo(function SessionWorkspace({
   const placeAgentMatch = useMatch('/p/:connectionId/s/:id/agent/:agentId');
   const homePlaceAgentMatch = useMatch('/h/:homeId/s/:id/agent/:agentId');
   const selectedAgentId = placeAgentMatch?.params.agentId ?? homePlaceAgentMatch?.params.agentId ?? localAgentMatch?.params.agentId;
-  const sessionIdRef = useRef(sessionId);
-  sessionIdRef.current = sessionId;
   const rebuildOwner = useMemo(() => ({}), [client, scopeId, meta.server_id, meta.started_at, sessionId]);
   const rebuildOwnerRef = useRef(rebuildOwner);
   rebuildOwnerRef.current = rebuildOwner;
@@ -2674,24 +2553,8 @@ const SessionWorkspace = memo(function SessionWorkspace({
   const [batchConfirm, setBatchConfirm] = useState<
     { decision: 'approved' | 'rejected'; ids: readonly string[] } | undefined
   >(undefined);
-  const [confirmClearQueue, setConfirmClearQueue] = useState(false);
-  // Queue edit round-trip: the queued text being edited lives in the composer;
-  // `savedDraft`/`savedAnnotations` are what the composer held before the edit.
-  const [queueEdit, setQueueEdit] = useState<{
-    readonly promptId: string;
-    readonly owner: string;
-    readonly abort: AbortController;
-    readonly loading: boolean;
-    readonly loadError: boolean;
-    readonly attachments: readonly ComposerAttachment[];
-    readonly initialAttachments: readonly ComposerAttachment[];
-    readonly initialBody: string;
-    readonly savedDraft: string;
-    readonly savedAnnotations: readonly SelectionAnnotation[];
-    readonly original: { readonly text: string; readonly presentation?: import('@kiki/transcript').TextPresentation };
-  } | null>(null);
-  const queueEditRef = useRef(queueEdit);
-  queueEditRef.current = queueEdit;
+  const queueEditor = useQueueEditState(sessionDraftKey);
+  const { queueEdit, queueEditRef } = queueEditor;
   const [pendingSubmission, setPendingSubmission] = useState<{
     id: string;
     agentId: string;
@@ -2798,31 +2661,7 @@ const SessionWorkspace = memo(function SessionWorkspace({
     },
     isAnnotationMutationLocked: () => queueEditRef.current?.loading === true,
     onDraftAppended: () => { focusComposer(); },
-    onBeforeFlushUnmount: () => {
-      // Restore the parked composition before flushing and releasing the hold.
-      const edit = queueEditRef.current;
-      if (edit !== null) {
-        edit.abort.abort();
-        queueEditRef.current = null;
-        const chrome = readComposerState(sessionDraftKey);
-        writeDraft(sessionDraftKey, edit.savedDraft);
-        writeComposerState(sessionDraftKey, {
-          ...chrome,
-          attachments: attachmentsRef.current,
-          annotations: edit.savedAnnotations,
-          quotes: [],
-          quote: null,
-          quoteSource: undefined,
-          permissionMode: chrome.permissionMode,
-          planMode: chrome.planMode,
-          planGate: chrome.planGate,
-          goalObjective: chrome.goalObjective,
-          modelOverride: chrome.modelOverride,
-          effortOverride: chrome.effortOverride,
-          execution: chrome.execution,
-        });
-      }
-    },
+    onBeforeFlushUnmount: queueEditor.restoreBeforeUnmount,
     modelSwitchActive: selectedAgentId === undefined,
     controlledModelSwitchDialog: modelSwitchDialog,
     onChangeModelSwitchDialog: setModelSwitchDialogState,
@@ -4568,51 +4407,6 @@ const SessionWorkspace = memo(function SessionWorkspace({
           });
         });
       },
-      editQueued: (promptId: string, text: string, media: readonly MessageContent[], presentation?: import('@kiki/transcript').TextPresentation) =>
-        controller.replaceQueued(promptId, text, media, presentation).catch((error: unknown) => {
-          pushToast({
-            tone: 'error',
-            text: t('sv.editQueuedFailed', {
-              detail: error instanceof Error ? error.message : String(error),
-            }),
-          });
-          throw error;
-        }),
-      sendNowQueued: (promptId: string) => {
-        return controller.steerQueued(promptId).then((delivery) => {
-          if (delivery.outcome === 'queued') pushToast({ tone: 'info', text: t(sendNowQueuedNotice(delivery.reason)) });
-          else if (delivery.outcome === 'not_pending') pushToast({ tone: 'info', text: t('sv.steerQueuedNotPending') });
-        }).catch((error: unknown) => {
-          pushToast({
-            tone: 'error',
-            text: t('sv.steerQueuedFailed', {
-              detail: error instanceof Error ? error.message : String(error),
-            }),
-          });
-        });
-      },
-      clearQueue: async () => {
-        // Clear the same mixed objects the strip counts, using existing commands.
-        const switches = modelSwitches.switches.filter((entry) => entry.queueIndex >= 0);
-        const [prompts, cancelled] = await Promise.all([
-          controller.clearQueue(),
-          Promise.allSettled(switches.map((entry) =>
-            client.cancelAgentModelSwitch(sessionId, MAIN_AGENT_ID, entry.input.operationId),
-          )),
-        ]);
-        if (switches.length > 0) modelSwitches.refresh();
-        const result = {
-          total: prompts.total + switches.length,
-          failed: prompts.failed + cancelled.filter((entry) => entry.status === 'rejected').length,
-        };
-        if (result.failed > 0) {
-          pushToast({
-            tone: 'error',
-            text: t('sv.queueClearFailed', { failed: result.failed, total: result.total }),
-          });
-        }
-        return result;
-      },
     };
   }, [
     controller,
@@ -4878,10 +4672,6 @@ boundExecution,
       });
   }, [actionContext, state.session, t, locale]);
 
-  const confirmClearQueueRun = useCallback(() => {
-    setConfirmClearQueue(false);
-    void actions?.clearQueue();
-  }, [actions]);
   const handleBatchResolve = useCallback(
     (decision: 'approved' | 'rejected', ids: readonly string[]) => {
       setBatchConfirm({ decision, ids });
@@ -4903,118 +4693,8 @@ boundExecution,
 
   // ---- message-closure row actions (edit-resend / regenerate / fork) ----
 
-  const loadMessageEditAttachments = useCallback(async (block: Pick<UserBlock, 'queuedContent' | 'media'>, signal?: AbortSignal): Promise<readonly ComposerAttachment[]> => {
-    signal?.throwIfAborted();
-    const mediaItems = block.queuedContent === undefined ? block.media ?? [] : mediaFromContentParts(block.queuedContent);
-    const retained = block.queuedContent === undefined ? [] : retainedAttachmentsFromContent(block.queuedContent);
-    return Promise.all(mediaItems.map(async (item, index): Promise<ComposerAttachment> => {
-      let media = item;
-      const existing = retained[index];
-      if (existing !== undefined && (existing.content.type === 'image' || existing.content.type === 'video')) {
-        const source = existing.content.source;
-        if (source.kind === 'base64') return existing;
-      }
-      let url = media.blobHash === undefined ? media.url : `blobref:${media.mime};${media.blobHash}`;
-      let fileId = media.fileId;
-      if (media.detail !== undefined) {
-        const detail = await client.klient.session(sessionId).view.transcript.detail?.({
-          agentId: media.detail.agentId, kind: 'attachment', id: media.detail.attachmentId,
-        }, { signal });
-        signal?.throwIfAborted();
-        if (detail?.kind !== 'attachment' || detail.attachment.source === undefined) throw new Error(t('preview.failed'));
-        const source = detail.attachment.source;
-        if (source.kind === 'url') url = source.url;
-        else fileId = source.fileId;
-        media = mediaRefWithAttachmentDetail(media, detail.attachment);
-      }
-      if (media.kind === 'file') {
-        if (fileId === undefined) throw new Error(t('preview.failed'));
-        return existing ?? { kind: 'retained', name: media.name ?? fileId, content: { type: 'file', file_id: fileId, name: media.name ?? fileId, media_type: media.mime ?? 'application/octet-stream', size: media.size ?? 0 } };
-      }
-      if (url !== undefined && url.startsWith('data:')) {
-        return existing ?? {
-          kind: 'retained',
-          name: media.name ?? media.kind,
-          content: { type: media.kind, name: media.name, source: { kind: 'url', url } },
-          previewUrl: url,
-        };
-      }
-      const blob = /^blobref:([^;]+);([0-9a-f]{64})$/.exec(url ?? '');
-      const originalId = blob === null ? fileId : `blobref:main:${blob[2]}`;
-      if (originalId !== undefined) {
-        const baseRetained: RetainedAttachment = existing ?? {
-          kind: 'retained',
-          name: media.name ?? media.kind,
-          content: { type: media.kind, name: media.name, source: url !== undefined ? { kind: 'url', url } : { kind: 'session_media', file_id: fileId! } },
-        };
-        try {
-          const preview = await client.readSessionMediaPreviewBytes(sessionId, originalId, { ...client.readingOptions(), signal, mediaType: media.mime ?? blob?.[1] });
-          signal?.throwIfAborted();
-          const image = await fileToImageAttachment(new File([preview.bytes as Uint8Array<ArrayBuffer>], media.name ?? media.kind, { type: preview.mime }));
-          signal?.throwIfAborted();
-          return { ...baseRetained, previewUrl: image.previewUrl };
-        } catch (error: unknown) {
-          signal?.throwIfAborted();
-          if (!isMediaPreviewUnavailable(error)) throw error;
-          return baseRetained;
-        }
-      }
-      if (url === undefined && fileId === undefined) throw new Error(t('preview.failed'));
-      if (existing !== undefined) return existing;
-      return {
-        kind: 'retained', name: media.name ?? media.kind,
-        content: { type: media.kind, name: media.name, source: url !== undefined ? { kind: 'url', url } : { kind: 'session_media', file_id: fileId! } },
-      };
-    }));
-  }, [client, sessionId, t]);
-  const handleEditMessage = useCallback(
-    async (block: UserBlock, text: string, editedAttachments: readonly ComposerAttachment[] = [], presentation?: import('@kiki/transcript').TextPresentation) => {
-      if (controller === null || block.userMessageId === undefined) return;
-      const content = buildPromptContent(text, editedAttachments, presentation);
-      if (content === null) return;
-      try {
-        await controller.editMessage(block.userMessageId, { text, content });
-      } catch (error: unknown) {
-        pushToast({
-          tone: 'error', error,
-          text: t('action.editFailed', { detail: sessionActionErrorText(locale, error) }),
-        });
-        throw error;
-      }
-    },
-    [controller, t, locale],
-  );
-
-  /**
-   * Wire message id behind an assistant row. Canonical frames carry `messageId`;
-   * snapshot-derived block ids still embed it as a fallback.
-   */
-  const resolveAssistantMessageId = useCallback(
-    async (block: AssistantBlock): Promise<string | undefined> => {
-      return block.messageId ?? assistantMessageIdFromBlock(block);
-    },
-    [],
-  );
-
-  const handleRegenerate = useCallback(
-    (block: AssistantBlock) => {
-      if (controller === null) return;
-      void (async () => {
-        const messageId = await resolveAssistantMessageId(block);
-        if (messageId === undefined) {
-          pushToast({ tone: 'error', text: t('error.messageActionUnavailable') });
-          return;
-        }
-        await controller.regenerateMessage(messageId);
-      })().catch((error: unknown) => {
-        pushToast({
-          tone: 'error', error,
-          text: t('action.regenerateFailed', { detail: sessionActionErrorText(locale, error) }),
-        });
-      });
-    },
-    [controller, resolveAssistantMessageId, t, locale],
-  );
+  const { loadMessageEditAttachments, handleEditMessage, resolveAssistantMessageId, handleRegenerate } =
+    useMessageRewrites(controller, sessionId, MAIN_AGENT_ID, state);
 
   const handleResumeStopped = useCallback(
     (block: AssistantBlock) => {
@@ -5345,297 +5025,6 @@ boundExecution,
     (promptId: string) => { void mainTimelineActions.cancelQueued(promptId); },
     [mainTimelineActions.cancelQueued],
   );
-  const handleSendNowQueued = useCallback(
-    (promptId: string) => actions?.sendNowQueued(promptId),
-    [actions],
-  );
-  const handleClearQueue = useCallback(() => {
-    if ((actions?.clearQueue) === undefined) return;
-    setConfirmClearQueue(true);
-  }, [actions]);
-  const queuedItems = useMemo(() => queuedPromptPreviews(state), [state]);
-  // The composer header counts what the user is waiting to send. A scheduled
-  // prompt held ahead of that order (`idle`/`steer`) is named separately so it
-  // cannot read as one more of their own messages, but it keeps a row in the
-  // opened detail — its text is real work waiting to be read.
-  const ordinaryQueuedItems = useMemo(() => queuedItems.filter(isOrdinaryQueueItem), [queuedItems]);
-  const heldCronItems = useMemo(() => queuedItems.filter((item) => !isOrdinaryQueueItem(item)), [queuedItems]);
-  const queuedItemCount = ordinaryQueuedItems.length + modelSwitches.switches.filter((entry) => entry.queueIndex >= 0).length;
-  const queueRowCount = queuedItems.length + modelSwitches.switches.filter((entry) => entry.queueIndex >= 0).length;
-  const promptCoverage = state.globalCoverage?.prompts;
-  const promptEntityLoad = state.detailLoads['entities:prompt'];
-  const hasPromptContinuation = promptCoverage !== undefined && (promptCoverage.hasMore || promptEntityLoad !== undefined);
-  const handleLoadPromptEntities = useCallback(() => { void controller?.loadTranscriptEntities(MAIN_AGENT_ID, 'prompt'); }, [controller]);
-  const handleRemoveQueuedAttachment = useCallback((promptId: string, attachmentIndex: number) => {
-    const item = queuedItems.find((entry) => entry.promptId === promptId);
-    if (controller === null || item?.content === undefined) return Promise.resolve();
-    const replacement = removeQueuedAttachment(item.content, attachmentIndex);
-    return controller.replaceQueued(promptId, replacement.text, replacement.media, replacement.presentation)
-      .catch((error: unknown) => {
-        pushToast({
-          tone: 'error',
-          text: t('sv.editQueuedFailed', { detail: error instanceof Error ? error.message : String(error) }),
-        });
-      });
-  }, [controller, queuedItems, t]);
-  // Queue edit round-trip: "edit" parks the queued text in the composer
-  // (remembering the in-progress draft, quote and notes); confirm replaces it
-  // in place via actions.editQueued, cancel/remove hand the saved state back.
-  const handleStartQueueEdit = useCallback(
-    (promptId: string) => {
-      if (queueEditRef.current !== null || controller === null) return;
-      const item = queuedItems.find((entry) => entry.promptId === promptId);
-      const block = state.blocks.find(
-        (candidate): candidate is UserBlock => candidate.kind === 'user' && candidate.promptId === promptId,
-      );
-      if (item === undefined || (item.text === '' && (item.media?.length ?? 0) === 0)) return;
-      const pathFileMentions = (block?.media ?? item.media ?? []).flatMap((media) => {
-        const mention = fileMentionFromPathMedia(media);
-        return mention === undefined ? [] : [mention];
-      });
-      let initialAttachments = retainedAttachmentsFromContent(item.content ?? []);
-      const abort = new AbortController();
-      const incomplete = controller.contentRefsFor(MAIN_AGENT_ID, { kind: 'prompt', id: promptId }).some((ref) => ref.path[0] === 'content') === true;
-      const original = { text: block?.text ?? item.text, presentation: block?.presentation ?? contentTextPresentation(item.content ?? [], '\n\n') };
-      const carryovers = parseSelectionCarryovers(original.text, original.presentation);
-      const startingAttachments = [...initialAttachments, ...pathFileMentions];
-      const edit = {
-        promptId, owner: randomUuid(), abort, loading: incomplete, loadError: false,
-        attachments: startingAttachments,
-        initialAttachments: startingAttachments,
-        initialBody: carryovers.body,
-        savedDraft: draftRef.current,
-        savedAnnotations: draftSelectionsRef.current,
-        original,
-      };
-      queueEditRef.current = edit;
-      setQueueEdit(edit);
-      updateDraft(carryovers.body);
-      const annotationsFromCarryovers = (selections: typeof carryovers.selections) => selections.reduce<readonly SelectionAnnotation[]>(
-        (current, note) => addAnnotation(current, note.quote, note.comment, note.source), [],
-      );
-      setAnnotations(annotationsFromCarryovers(carryovers.selections));
-      const ownsEdit = () => !abort.signal.aborted && composerOwnerActive.current && sessionIdRef.current === sessionId && queueEditRef.current?.owner === edit.owner;
-      void (async () => {
-        try {
-          const content = incomplete ? await controller.readQueuedPromptContent(promptId, abort.signal) : item.content ?? [];
-          abort.signal.throwIfAborted();
-          if (!ownsEdit()) return;
-          if (content === undefined) throw new Error(t('preview.failed'));
-          if (incomplete) {
-            const completeAttachments = retainedAttachmentsFromContent(content);
-            const previous = initialAttachments;
-            const loadedOriginal = { text: content.filter((part) => part.type === 'text').map((part) => part.text).join('\n\n'), presentation: contentTextPresentation(content, '\n\n') };
-            const complete = parseSelectionCarryovers(loadedOriginal.text, loadedOriginal.presentation);
-            setQueueEdit((current) => current?.owner !== edit.owner ? current : {
-              ...current,
-              loading: false,
-              original: loadedOriginal,
-              initialBody: complete.body,
-              attachments: mergeLoadedAttachments(current.attachments, completeAttachments, previous),
-              initialAttachments: mergeLoadedAttachments(current.initialAttachments, completeAttachments, previous),
-            });
-            initialAttachments = completeAttachments;
-            updateDraft(complete.body);
-            setAnnotations(annotationsFromCarryovers(complete.selections));
-          }
-          const loaded = await loadMessageEditAttachments({ queuedContent: [...content] }, abort.signal).catch((error: unknown) => {
-            abort.signal.throwIfAborted();
-            if (ownsEdit()) pushToast({ tone: 'info', text: t('transcript.editAttachmentsLoadFailed'), detail: error instanceof Error ? error.message : String(error) });
-            return undefined;
-          });
-          if (loaded !== undefined && ownsEdit()) setQueueEdit((current) => current?.owner !== edit.owner ? current : {
-            ...current,
-            attachments: mergeLoadedAttachments(current.attachments, loaded, initialAttachments),
-            initialAttachments: mergeLoadedAttachments(current.initialAttachments, loaded, initialAttachments),
-          });
-        } catch (error: unknown) {
-          if (!ownsEdit()) return;
-          setQueueEdit((current) => current?.owner !== edit.owner ? current : { ...current, loading: false, loadError: true });
-          pushToast({ tone: 'error', text: t('sv.editQueuedFailed', { detail: error instanceof Error ? error.message : String(error) }) });
-        }
-      })();
-    },
-    [queueEdit, queuedItems, state.blocks, updateDraft, controller, loadMessageEditAttachments, sessionId, t],
-  );
-  const updateQueueEditAttachments = useCallback((next: readonly ComposerAttachment[] | ((previous: readonly ComposerAttachment[]) => readonly ComposerAttachment[])) => {
-    const owner = queueEdit?.owner;
-    setQueueEdit((current) => current === null || current.owner !== owner || current.loading ? current : {
-      ...current,
-      attachments: typeof next === 'function' ? next(current.attachments) : next,
-    });
-  }, [queueEdit?.owner]);
-  const handleQueueEditLeftQueue = useCallback((editedText?: string, editedAttachments?: readonly ComposerAttachment[]) => {
-    const edit = queueEditRef.current;
-    if (edit === null) return;
-    edit.abort.abort();
-    queueEditRef.current = null;
-    setQueueEdit(null);
-    const currentText = editedText ?? draftRef.current;
-    const currentAttachments = editedAttachments ?? edit.attachments;
-    const textModified = currentText.trim() !== edit.initialBody.trim();
-    const addedAttachments = currentAttachments.filter((a) => !edit.initialAttachments.includes(a));
-    const attachmentsModified =
-      addedAttachments.length > 0 ||
-      currentAttachments.length !== edit.initialAttachments.length ||
-      currentAttachments.some((a, i) => a !== edit.initialAttachments[i]);
-    if (textModified || attachmentsModified) {
-      const mergedDraft = edit.savedDraft.trim() !== '' && currentText.trim() !== '' && edit.savedDraft !== currentText
-        ? `${edit.savedDraft}\n\n${currentText}`
-        : (currentText.trim() !== '' ? currentText : edit.savedDraft);
-      updateDraft(mergedDraft);
-      if (addedAttachments.length > 0) {
-        setAttachments((current) => [...current, ...addedAttachments]);
-      } else if (attachmentsModified && currentAttachments.length > 0) {
-        setAttachments((current) => [...current, ...currentAttachments.filter((a) => !current.includes(a))]);
-      }
-      pushToast({
-        tone: 'info',
-        text: locale === 'zh'
-          ? '原排队消息已开始执行或移出队列，你的修改已保留到输入框草稿中。'
-          : 'The queued prompt already started or left the queue; your edits were kept in the draft.',
-      });
-      return;
-    }
-    updateDraft(edit.savedDraft);
-    setAnnotations(edit.savedAnnotations);
-  }, [updateDraft, locale]);
-  const handleQueueEditConfirm = useCallback(
-    (text: string, editedAttachments: readonly ComposerAttachment[], argumentPresentation?: import('@kiki/transcript').TextPresentation): Promise<void> => {
-      const edit = queueEdit;
-      if (edit === null || edit.loading || edit.loadError) return Promise.resolve();
-      const exit = () => {
-        if (!composerOwnerActive.current || queueEditRef.current?.owner !== edit.owner) return;
-        edit.abort.abort();
-        queueEditRef.current = null;
-        setQueueEdit(null);
-        updateDraft(edit.savedDraft);
-        setAnnotations(edit.savedAnnotations);
-      };
-      const item = queuedItems.find((entry) => entry.promptId === edit.promptId);
-      const carry = selectionCarryoverPresentation(draftSelectionsRef.current, []);
-      const prepared = reconcileEditedThreadRefs(edit.original, { text, presentation: argumentPresentation });
-      const presentation: import('@kiki/transcript').TextPresentation = {
-        spans: [
-          ...carry.presentation.spans,
-          ...(prepared.presentation?.spans ?? []).map((span) => ({
-            ...span,
-            start: span.start + carry.prefix.length,
-            end: span.end + carry.prefix.length,
-          })),
-        ],
-      };
-      const content = buildPromptContent(`${carry.prefix}${prepared.text}`, editedAttachments, presentation);
-      if (item === undefined) {
-        handleQueueEditLeftQueue(text, editedAttachments);
-        return Promise.resolve();
-      }
-      if (actions === null || content === null) return Promise.resolve();
-      const finalText = content.filter((part) => part.type === 'text').map((part) => part.text).join('\n\n');
-      const media = content.filter((part) => part.type !== 'text');
-      return actions
-        .editQueued(edit.promptId, finalText, media, contentTextPresentation(content, '\n\n'))
-        .then(exit)
-        .catch(() => undefined);
-    },
-    [queueEdit, queuedItems, actions, updateDraft, handleQueueEditLeftQueue],
-  );
-  const handleQueueEditCancel = useCallback(() => {
-    const edit = queueEditRef.current;
-    if (edit === null) return;
-    edit.abort.abort();
-    updateDraft(edit.savedDraft);
-    setAnnotations(edit.savedAnnotations);
-    queueEditRef.current = null;
-    setQueueEdit(null);
-  }, [updateDraft]);
-  const handleQueueEditRemove = useCallback(() => {
-    const edit = queueEditRef.current;
-    if (edit === null) return;
-    edit.abort.abort();
-    queueEditRef.current = null;
-    setQueueEdit(null);
-    updateDraft(edit.savedDraft);
-    setAnnotations(edit.savedAnnotations);
-    void mainTimelineActions.cancelQueued(edit.promptId);
-  }, [queueEdit, updateDraft, mainTimelineActions.cancelQueued]);
-  const handleMoveQueued = useCallback(
-    (promptId: string, targetIndex: number) =>
-      controller?.moveQueued(promptId, targetIndex).then(() => {
-        // Message moves also shift the control items' shared queue slots.
-        if (modelSwitches.switches.some((entry) => entry.queueIndex >= 0)) modelSwitches.refresh();
-      }).catch((error: unknown) => {
-        pushToast({
-          tone: 'error',
-          text: t('queue.moveFailed', {
-            detail: error instanceof Error ? error.message : String(error),
-          }),
-        });
-      }) ?? Promise.resolve(),
-    [controller, t, modelSwitches.switches, modelSwitches.refresh],
-  );
-  const handleQueuedTiming = useCallback(
-    (promptId: string, timing: DeferredAppendTiming) =>
-      controller?.setQueuedTiming(promptId, timing).catch((error: unknown) => {
-        pushToast({
-          tone: 'error',
-          text: t('queue.timingFailed', {
-            detail: error instanceof Error ? error.message : String(error),
-          }),
-        });
-      }) ?? Promise.resolve(),
-    [controller, t],
-  );
-  // Self-heal: if the row being edited leaves the queue (steered, cleared, or
-  // aborted from another surface), leave edit mode without discarding modified edits.
-  useEffect(() => {
-    if (queueEdit === null || !state.loaded) return;
-    if (!state.queuedPromptIds.includes(queueEdit.promptId)) {
-      handleQueueEditLeftQueue();
-    }
-  }, [queueEdit, state.loaded, state.queuedPromptIds, handleQueueEditLeftQueue]);
-  // Edit hold: while a queued prompt sits in the composer for editing, the
-  // engine must not launch it (nor anything queued behind it; prompts ahead
-  // of it still run). The server lets an unrenewed hold lapse, so renew it
-  // while the edit stays open; leaving the edit (save, cancel, remove, the
-  // row vanishing) releases it and the queue resumes in order.
-  const editHoldPromptId = queueEdit?.promptId;
-  useEffect(() => {
-    if (editHoldPromptId === undefined || controller === null) return;
-    let active = true;
-    let warned = false;
-    let inFlight: Promise<unknown> = Promise.resolve();
-    const hold = () => {
-      if (!active) return;
-      const flight = controller.holdQueued(editHoldPromptId, true).then((held) => {
-        if (!active && held && queueEditRef.current?.promptId !== editHoldPromptId) {
-          return controller.holdQueued(editHoldPromptId, false).catch(() => undefined);
-        }
-      }, () => {
-        if (active && !warned) {
-          warned = true;
-          pushToast({
-            tone: 'info',
-            text: locale === 'zh'
-              ? '未能暂停该排队消息，若当前轮次结束它可能提前发出（你的修改不会被清空）。'
-              : 'Could not hold the queued prompt; if the current turn finishes it may run, while your edits stay safe.',
-          });
-        }
-      });
-      inFlight = flight;
-    };
-    hold();
-    const renew = setInterval(hold, QUEUE_EDIT_HOLD_RENEW_MS);
-    return () => {
-      active = false;
-      clearInterval(renew);
-      void inFlight.finally(() => {
-        if (queueEditRef.current?.promptId !== editHoldPromptId) {
-          void controller.holdQueued(editHoldPromptId, false).catch(() => undefined);
-        }
-      });
-    };
-  }, [controller, editHoldPromptId, locale]);
   const retryPendingSubmission = useCallback((promptId: string) => {
     const pending = pendingRetryRef.current;
     if (pending?.id === promptId) pending.run();
@@ -5879,35 +5268,6 @@ boundExecution,
   const handleGoalCancel = useCallback(() => client.cancelAgentGoal(sessionId), [client, sessionId]);
 
   // ---- composer header: goal + queue as the card's top row ----
-  // Readiness uses the shared engine-parity projection from session-core.
-  const agentIdle = !state.busy;
-  const queueTimingReady = useCallback(
-    (timing: DeferredAppendTiming) => agentIdle && isTimingReadyForTasks(timing, state.tasks),
-    [agentIdle, state.tasks],
-  );
-  const queueProjection = useMemo(
-    () =>
-      projectSessionQueue({
-        messages: ordinaryQueuedItems.map((item) => ({
-          promptId: item.promptId,
-          queuePosition: item.queuePosition,
-          appendTiming: item.appendTiming,
-          deliveryReason: item.deliveryReason,
-          steerAccepted: item.steerAccepted,
-        })),
-        switches: modelSwitches.switches
-          .filter((entry) => entry.queueIndex >= 0)
-          .map((entry) => ({
-            operationId: entry.input.operationId,
-            queueIndex: resolveModelSwitchQueueIndex(entry.input.operationId, entry.queueIndex, state.queuedPromptMeta),
-            state: entry.receipt.state,
-            quarantineReason: entry.quarantineReason,
-          })),
-        tasks: state.tasks,
-        editingItemId: queueEdit?.promptId,
-      }),
-    [ordinaryQueuedItems, modelSwitches.switches, state.queuedPromptMeta, state.tasks, queueEdit?.promptId],
-  );
   const headerGoal = goalShowsInHeader(state.goal) ? state.goal : undefined;
   const headerGoalSection = useMemo<ComposerHeaderSection | undefined>(() => (
     headerGoal === undefined ? undefined : {
@@ -5934,7 +5294,6 @@ boundExecution,
       }).recoverable,
     [state.busy, state.turnTail, state.session?.interrupted_work],
   );
-  const showRecoveryHoldBar = recoveryHold && !hasInterruptionRecovery && queueProjection.review.length === 0;
   // The composer footer carries connection facts and actionable continuation only;
   // idle completed-history prompt caps stay out of the footer unless recovery
   // hold, held/failed durable ingress, or an explicit load error needs attention.
@@ -5942,84 +5301,13 @@ boundExecution,
     () => mainDurableIngress?.some((item) => item.admission === 'held' || item.admission === 'failed') ?? false,
     [mainDurableIngress],
   );
-  const showQueuePromptContinuation =
-    hasPromptContinuation
-    && promptCoverage !== undefined
-    && (
-      recoveryHold
-      || hasActionableDurableIngress
-      || promptEntityLoad !== undefined
-      || queuedItems.length >= Math.max(1, promptCoverage.returned - (composerBusy ? 1 : 0))
-    );
-  const headerQueueSection = useMemo<ComposerHeaderSection | undefined>(() => {
-    // A queued switch is a queue item too: the strip stays visible so its
-    // control row can be changed or cancelled before it runs. A scheduled
-    // prompt held ahead of the send order counts too — otherwise a session
-    // waiting only on one would show nothing at all.
-    if (queueRowCount === 0) return undefined;
-    const idleCount = heldCronItems.filter((item) => !item.steerAccepted && item.cronDeliveryMode === 'idle').length;
-    const total = queueRowCount - Math.max(0, idleCount - 1);
-    const nextItem =
-      heldCronItems.find((item) => item.steerAccepted || item.cronDeliveryMode === 'steer') ??
-      heldCronItems[0] ??
-      (queueProjection.nextToRunId === undefined
-        ? undefined
-        : ordinaryQueuedItems.find((item) => item.promptId === queueProjection.nextToRunId));
-    return {
-      summary: (
-        <QueueHeaderSummary
-          count={queuedItemCount}
-          heldCount={heldCronItems.length}
-          reviewCount={queueProjection.review.length}
-          waitingCount={queueProjection.waiting.length}
-          first={nextItem === undefined ? undefined : {
-            text: nextItem.text,
-            presentation: nextItem.presentation,
-            media: nextItem.media,
-            timing: nextItem.appendTiming ?? 'agent_idle',
-            cronDeliveryMode: nextItem.originKind === 'cron_job'
-              ? (nextItem.steerAccepted ? 'steer' : nextItem.cronDeliveryMode)
-              : undefined,
-          }}
-        />
-      ),
-      ariaLabel: t('composer.queueStack.openAria'),
-      count: total,
-      // The round-trip edit keeps its row (and the hold notice) in sight.
-      forceOpen: queueEdit !== null,
-      panel: (
-        <TranscriptDetailProvider controller={controller ?? undefined} loads={state.detailLoads} contentRefs={state.contentRefs}
-          sessionId={sessionId} agentId={MAIN_AGENT_ID}
-          load={(agentId, kind, id) => controller?.loadTranscriptDetail(agentId, kind, id) ?? Promise.resolve(false)}
-          loadContent={(ref) => controller?.loadContentSegment(MAIN_AGENT_ID, ref) ?? Promise.resolve(false)}>
-        <QueueStrip
-          items={queuedItems} onSendNow={handleSendNowQueued} onRemove={mainTimelineActions.cancelQueued}
-          onRemoveAttachment={handleRemoveQueuedAttachment} onEdit={handleStartQueueEdit}
-          onMove={handleMoveQueued} onChangeTiming={handleQueuedTiming}
-          modelSwitches={modelSwitches.switches}
-          queuedPromptMeta={state.queuedPromptMeta}
-          resolveModelId={value => resolveCatalogModel(modelsQuery.data?.items ?? [], value)?.id ?? value}
-          onEditModelSwitch={modelSwitchActions.edit} onCancelModelSwitch={modelSwitchActions.cancel}
-          editingPromptId={queueEdit?.promptId} onClearAll={handleClearQueue}
-          sendNowDisabled={state.resyncing || state.resyncFailed}
-          sendNowUnavailable={nativeSteeringUnavailable ? t('harness.steerUnsupported') : undefined}
-          timingReady={queueTimingReady}
-          promptContinuation={showQueuePromptContinuation && promptCoverage !== undefined
-            ? { coverage: promptCoverage, status: promptEntityLoad, onRequest: handleLoadPromptEntities }
-            : undefined}
-          agentRefTasks={state.tasks} onOpenAgent={openAgent}
-        />
-        </TranscriptDetailProvider>
-      ),
-    };
-  }, [
-    queuedItems, ordinaryQueuedItems, queuedItemCount, queueRowCount, heldCronItems, queueProjection, queueEdit, headerGoal, t, handleSendNowQueued, mainTimelineActions.cancelQueued,
-    handleRemoveQueuedAttachment, handleStartQueueEdit, handleMoveQueued, handleQueuedTiming,
-    handleClearQueue, state.resyncing, state.resyncFailed, queueTimingReady, nativeSteeringUnavailable,
-    modelSwitches.switches, state.queuedPromptMeta, modelSwitchActions.edit, modelSwitchActions.cancel, modelsQuery.data,
-    showQueuePromptContinuation, promptCoverage, promptEntityLoad, handleLoadPromptEntities,
-    controller, sessionId, state.detailLoads, state.contentRefs, state.tasks, openAgent,
-  ]);
+  const { handleClearQueue, queueProjection, queueRowCount, queuedItemCount, headerQueueSection, clearDialog,
+    hasPromptContinuation, promptCoverage, promptEntityLoad, handleLoadPromptEntities,
+    updateQueueEditAttachments, handleQueueEditConfirm, handleQueueEditCancel, handleQueueEditRemove,
+  } = useConversationQueue(mainTarget, controller, mainCore, state, queueEditor, loadMessageEditAttachments, {
+    enabled: selectedAgentId === undefined, nativeSteeringUnavailable, composerBusy, hasActionableDurableIngress, openAgent,
+  });
+  const showRecoveryHoldBar = recoveryHold && !hasInterruptionRecovery && queueProjection.review.length === 0;
   const composerHeader = useMemo(() => headerGoalSection === undefined && headerQueueSection === undefined ? undefined : (
     <ComposerHeader goal={headerGoalSection} queue={headerQueueSection} settled={state.loaded} />
   ), [headerGoalSection, headerQueueSection, state.loaded]);
@@ -6076,14 +5364,9 @@ boundExecution,
   // subagents) is answered in the composer card itself (it takes the input
   // over, see Composer `needsYou`); the timeline keeps one-line records
   // (InteractionPlacementContext) whose Review action focuses the item.
-  const trayRef = useRef<NeedsYouTrayHandle>(null);
-  const trayItems = useMemo(
-    () => state.blocks.filter(
-      (block): block is ApprovalBlock | QuestionBlock =>
-        (block.kind === 'approval' && block.resolution === undefined) ||
-        (block.kind === 'question' && block.outcome === undefined),
-    ),
-    [state.blocks],
+  const { trayItems, composerNeedsYou, interactionPlacement, reviewPending } = useInteractionTray(
+    mainTarget, controller, state, forest, mainTimelineActions,
+    { enabled: true, permissionMode, onChangePermissionMode: handlePermissionChange, onRequestBatchResolve: handleBatchResolve },
   );
   const waitingBranchAgentIds = useMemo(() => collectWaitingAgentIds(trayItems), [trayItems]);
   const sessionForks = useMemo(
@@ -6150,58 +5433,7 @@ boundExecution,
     }),
     [transcriptRowActions, composerEngine?.fork, handleBranchHead],
   );
-  const trayAgentNames = useMemo(() => {
-    if (trayItems.length === 0 || forest === undefined) return EMPTY_TRAY_AGENT_NAMES;
-    const names = new Map<string, string>();
-    for (const item of trayItems) {
-      const origin = item.originAgentId;
-      if (origin === undefined || names.has(origin)) continue;
-      const node = forest.byId[origin];
-      if (node !== undefined) names.set(origin, node.label);
-    }
-    return names;
-  }, [forest, trayItems]);
   const searchSubagents = useMemo(() => resolveControllerSubagentSearch(controller), [controller]);
-  // A Review action (rail, timeline record) takes the card over even with a
-  // draft in it, then focuses the item once the tray has mounted.
-  const [reviewRequest, setReviewRequest] = useState<{ readonly kind: 'approval' | 'question'; readonly id: string; readonly seq: number } | null>(null);
-  const reviewPending = useCallback((kind: 'approval' | 'question', id: string) => {
-    setReviewRequest((current) => ({ kind, id, seq: (current?.seq ?? 0) + 1 }));
-  }, []);
-  useEffect(() => {
-    if (reviewRequest === null) return;
-    const frame = requestAnimationFrame(() => { trayRef.current?.focusItem(reviewRequest.kind, reviewRequest.id); });
-    return () => { cancelAnimationFrame(frame); };
-  }, [reviewRequest]);
-  const composerNeedsYou = useMemo(() => (
-    trayItems.length === 0 ? undefined : {
-      count: trayItems.length,
-      takeOverSeq: reviewRequest?.seq,
-      // The composer sits outside the timeline's detail provider; an approval
-      // card needs one to know its display arrived whole and to read the rest.
-      render: (footer: ReactNode) => (
-        <TranscriptDetailProvider controller={controller ?? undefined} loads={state.detailLoads} contentRefs={state.contentRefs}
-          sessionId={sessionId} agentId={MAIN_AGENT_ID}
-          load={(agentId, kind, id) => controller?.loadTranscriptDetail(agentId, kind, id) ?? Promise.resolve(false)}
-          loadContent={(ref) => controller?.loadContentSegment(MAIN_AGENT_ID, ref) ?? Promise.resolve(false)}>
-        <NeedsYouTray
-          ref={trayRef}
-          placement="card"
-          footer={footer}
-          items={trayItems}
-          agentNames={trayAgentNames}
-          onResolveApproval={mainTimelineActions.resolveApproval}
-          onAnswerQuestion={mainTimelineActions.answerQuestion}
-          onDismissQuestion={mainTimelineActions.dismissQuestion}
-          onRequestBatchResolve={handleBatchResolve}
-          permissionMode={permissionMode}
-          onChangePermissionMode={handlePermissionChange}
-        />
-        </TranscriptDetailProvider>
-      ),
-    }
-  ), [trayItems, trayAgentNames, reviewRequest?.seq, mainTimelineActions.resolveApproval, mainTimelineActions.answerQuestion, mainTimelineActions.dismissQuestion, handleBatchResolve,
-    controller, state.detailLoads, state.contentRefs, sessionId, permissionMode, handlePermissionChange]);
   const composerStatusNotice = useMemo(() => {
     if (!hasPromptContinuation || promptCoverage === undefined) return undefined;
     if (queueRowCount > 0) return undefined;
@@ -6466,21 +5698,6 @@ boundExecution,
   ]);
   useRegisterSeat(seat);
 
-  const pendingInteractionRefs = useMemo(
-    () => [
-      ...trayItems
-        .filter((item): item is ApprovalBlock => item.kind === 'approval')
-        .map((item) => ({ kind: 'approval' as const, id: item.request.approval_id })),
-      ...trayItems
-        .filter((item): item is QuestionBlock => item.kind === 'question')
-        .map((item) => ({ kind: 'question' as const, id: item.request.question_id })),
-    ],
-    [trayItems],
-  );
-  const interactionPlacement = useMemo<InteractionPlacement>(
-    () => ({ inTray: true, onReview: reviewPending, pendingItems: pendingInteractionRefs }),
-    [reviewPending, pendingInteractionRefs],
-  );
   const routedSubagent = selectedAgentId !== undefined;
 
   const handleHeaderSideQuestion = useCallback(() => { startSideQuestion(); }, [startSideQuestion]);
@@ -6778,15 +5995,7 @@ boundExecution,
         onConfirm={confirmBatchRun}
         onCancel={() => { setBatchConfirm(undefined); }}
       />
-      <ConfirmDialog
-        open={confirmClearQueue}
-        overlayId="confirm-clear-queue"
-        title={t('sv.queueClearTitle', { count: queueRowCount })}
-        body={t('sv.queueClearBody')}
-        confirmLabel={t('sv.queueClearAll')}
-        onConfirm={confirmClearQueueRun}
-        onCancel={() => { setConfirmClearQueue(false); }}
-      />
+      {clearDialog}
       <ConfirmDialog
         open={executionSwitchConfirm !== undefined}
         overlayId="confirm-execution-switch"

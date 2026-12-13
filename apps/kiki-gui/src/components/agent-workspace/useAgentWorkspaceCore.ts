@@ -10,7 +10,7 @@
  * - Difference A (`mountHost`): `'seat'` (main registers into `ConversationShell`
  *   via `useRegisterSeat`) vs `'dock'` (child/branch docks inside `WorkspaceSurface`).
  * - Difference B (`busyPlainSendMode`): `'queue'` (main queues on busy Enter) vs
- *   `'steer'` (child/branch steers immediately on busy Enter when eligible).
+ *   `'steer'` (worker steers immediately on busy Enter when eligible).
  * - Difference C (`interactionPlacementMode`): `'tray'` (main aggregates in bottom
  *   tray) vs `'inline'` (embedded preview child isolates `{ inTray: false }` so
  *   approvals/questions are never absorbed by the main tray).
@@ -203,6 +203,7 @@ export interface WorkspaceExecutionResolution {
   readonly autoCompact: WorkspaceAutoCompactInput;
   readonly busy: boolean;
   readonly canSteerNow?: boolean;
+  readonly busyPlainSendMode?: BusyPlainSendMode;
   readonly steerBusyBlocked?: boolean;
   readonly externalBindingSetting?: { readonly model: string; readonly thinking?: string };
   readonly sendTimingDefault?: DeferredAppendTiming;
@@ -912,7 +913,7 @@ export function useAgentWorkspaceCore(
   }, [agentId, controller, timeline.actions.revealLatest]);
 
   const busySendsNow =
-    busyPlainSendMode === 'steer' &&
+    (execution.busyPlainSendMode ?? busyPlainSendMode) === 'steer' &&
     execution.busy &&
     execution.canSteerNow === true &&
     modelSwitches.dependency === undefined &&
@@ -1069,7 +1070,7 @@ export function useAgentWorkspaceCore(
   return {
     policy: {
       mountHost,
-      busyPlainSendMode,
+      busyPlainSendMode: execution.busyPlainSendMode ?? busyPlainSendMode,
       interactionPlacementMode,
       storageKey,
     },

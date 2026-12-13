@@ -83,7 +83,7 @@ const FALLBACK_QUERY_CLIENT = new QueryClient({
  */
 export function useSessionGovernanceQueue(
   sessionId: string | undefined,
-  options?: { readonly enabled?: boolean },
+  options?: { readonly enabled?: boolean; readonly agentId?: string },
 ): SessionGovernanceQueuedInfo | undefined {
   const connection = useOptionalConnection();
   const existingQueryClient = useContext(QueryClientContext);
@@ -91,19 +91,13 @@ export function useSessionGovernanceQueue(
   const scopeId = connection?.scopeId ?? 'disconnected';
   const available = typeof client?.getRequestGovernance === 'function';
   const enabled = existingQueryClient !== undefined && available && sessionId !== undefined && (options?.enabled ?? true);
+  const agentId = options?.agentId;
   const select = useCallback(
     (snapshot: RequestGovernanceSnapshot): SessionGovernanceQueuedInfo | undefined => {
       if (sessionId === undefined) return undefined;
-      const waiting = snapshot.waiting?.filter((row) => row.sessionId === sessionId);
-      if (waiting === undefined || waiting.length === 0) return undefined;
-      const longest = waiting.reduce((max, cur) => (cur.waitedMs > max.waitedMs ? cur : max), waiting[0]!);
-      return {
-        waitedMs: longest.waitedMs,
-        modelId: longest.modelId,
-        blockingRules: longest.blockingRules,
-      };
+      return sessionGovernanceQueue(snapshot.waiting, sessionId, agentId);
     },
-    [sessionId],
+    [sessionId, agentId],
   );
   const query = useQuery(
     {
@@ -117,4 +111,18 @@ export function useSessionGovernanceQueue(
     existingQueryClient ?? FALLBACK_QUERY_CLIENT,
   );
   return enabled ? query.data : undefined;
+}
+
+export function sessionGovernanceQueue(
+  waitingRequests: RequestGovernanceSnapshot['waiting'], sessionId: string, agentId?: string,
+): SessionGovernanceQueuedInfo | undefined {
+  const waiting = waitingRequests?.filter((row) => row.sessionId === sessionId &&
+    (agentId === undefined || agentId === 'main' || row.agentId === agentId));
+  if (waiting === undefined || waiting.length === 0) return undefined;
+  const longest = waiting.reduce((max, cur) => (cur.waitedMs > max.waitedMs ? cur : max), waiting[0]!);
+  return {
+    waitedMs: longest.waitedMs,
+    modelId: longest.modelId,
+    blockingRules: longest.blockingRules,
+  };
 }

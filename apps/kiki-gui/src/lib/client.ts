@@ -1279,16 +1279,16 @@ export class KikiClient {
     return this.sessions.submitPrompt(sessionId, body);
   }
 
-  replacePrompt(sessionId: string, promptId: string, body: PromptReplaceRequest): Promise<PromptReplaceResult> {
-    return this.sessions.replacePrompt(sessionId, promptId, body);
+  replacePrompt(sessionId: string, promptId: string, body: PromptReplaceRequest, agentId?: string): Promise<PromptReplaceResult> {
+    return this.sessions.replacePrompt(sessionId, promptId, body, agentId);
   }
 
-  movePrompt(sessionId: string, promptId: string, body: PromptMoveRequest): Promise<PromptMoveResult> {
-    return this.sessions.movePrompt(sessionId, promptId, body);
+  movePrompt(sessionId: string, promptId: string, body: PromptMoveRequest, agentId?: string): Promise<PromptMoveResult> {
+    return this.sessions.movePrompt(sessionId, promptId, body, agentId);
   }
 
-  abortPrompt(sessionId: string, promptId: string): Promise<PromptAbortResponse> {
-    return this.sessions.abortPrompt(sessionId, promptId);
+  abortPrompt(sessionId: string, promptId: string, agentId?: string, queuedOnly?: boolean): Promise<PromptAbortResponse> {
+    return this.sessions.abortPrompt(sessionId, promptId, agentId, queuedOnly);
   }
 
   abortTurn(sessionId: string, turnId: number): Promise<TurnAbortResponse> {
@@ -1302,8 +1302,8 @@ export class KikiClient {
    * answers PROMPT_NOT_FOUND when no turn is active or the prompt already
    * left the queue.
    */
-  steerPrompt(sessionId: string, promptId: string): Promise<PromptSteerResult> {
-    return this.sessions.steerPrompt(sessionId, promptId);
+  steerPrompt(sessionId: string, promptId: string, agentId?: string): Promise<PromptSteerResult> {
+    return this.sessions.steerPrompt(sessionId, promptId, agentId);
   }
 
   /**
@@ -1311,8 +1311,8 @@ export class KikiClient {
    * the last known scheduling `revision` as `expected_revision` so a stale
    * client loses with 40001 instead of silently overwriting a newer pick.
    */
-  timingPrompt(sessionId: string, promptId: string, body: PromptTimingRequest): Promise<PromptTimingResult> {
-    return this.sessions.timingPrompt(sessionId, promptId, body);
+  timingPrompt(sessionId: string, promptId: string, body: PromptTimingRequest, agentId?: string): Promise<PromptTimingResult> {
+    return this.sessions.timingPrompt(sessionId, promptId, body, agentId);
   }
 
   listPendingApprovals(sessionId: string): Promise<ApprovalRequest[]> {
@@ -3414,12 +3414,12 @@ export class KikiClient {
     return this.sessions.promoteAgent(sessionId, agentId, body);
   }
 
-  editMessage(sessionId: string, messageId: string, body: EditMessageRequest): Promise<PromptSubmitResult> {
-    return this.sessions.editMessage(sessionId, messageId, body);
+  editMessage(sessionId: string, messageId: string, body: EditMessageRequest, agentId?: string): Promise<PromptSubmitResult> {
+    return this.sessions.editMessage(sessionId, messageId, body, agentId);
   }
 
-  regenerateMessage(sessionId: string, messageId: string, body: RegenerateMessageRequest): Promise<PromptSubmitResult> {
-    return this.sessions.regenerateMessage(sessionId, messageId, body);
+  regenerateMessage(sessionId: string, messageId: string, body: RegenerateMessageRequest, agentId?: string): Promise<PromptSubmitResult> {
+    return this.sessions.regenerateMessage(sessionId, messageId, body, agentId);
   }
 
   /** Compacts older context. 40901 while busy, 40910 when nothing compactable. */

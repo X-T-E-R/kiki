@@ -3647,7 +3647,7 @@ describe('message row actions', () => {
 
   it('guards message fork against duplicate concurrent clicks while keeping fork enabled when busy', async () => {
     let resolveFork!: () => void;
-    const onFork = vi.fn<TranscriptRowActions['onFork']>(
+    const onFork = vi.fn<NonNullable<TranscriptRowActions['onFork']>>(
       () =>
         new Promise<void>((resolve) => {
           resolveFork = resolve;
@@ -3763,6 +3763,26 @@ describe('message row actions', () => {
       click(branchBtn!);
     });
     expect(onBranchHead).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers faithful failed-turn retry for a branch with a rewrite target but not a worker with the same media', async () => {
+    const original = userBlock({ id: 'user-photo', text: 'Check this', userMessageId: 'photo', turnId: 'turn-photo',
+      media: [{ kind: 'image', url: 'data:image/png;base64,iVBORw0KGgo=' }] });
+    const onRetryFailedTurn = vi.fn();
+    const turnTail = {
+      state: 'failed' as const, turnId: 'turn-photo', error: 'Upstream timeout', endedAt: '2026-01-01T00:00:03.000Z',
+      durationMs: undefined, ttftMs: undefined, usage: undefined, tokensPerSecond: undefined,
+    };
+    const props = { agentId: 'child', onRetryFailedTurn };
+    const worker = await renderTranscript([original], undefined, { turnTail }, props);
+    expect(worker.querySelector('[data-turn-tail-retry-now]')).toBeNull();
+    const branch = await renderTranscript([original], {
+      disabled: false, canRewrite: block => block.id === original.id, onEditMessage: vi.fn(), onRegenerate: vi.fn(),
+    }, { turnTail }, props);
+    expect(branch.querySelector('[data-row-action="fork"]')).toBeNull();
+    expect(branch.querySelector('[data-row-action="edit"]')).not.toBeNull();
+    await act(async () => { click(branch.querySelector('[data-turn-tail-retry-now]')!); });
+    expect(onRetryFailedTurn).toHaveBeenCalledExactlyOnceWith(original);
   });
 
   it('edits inline: prefilled editor submits through onEditMessage', async () => {

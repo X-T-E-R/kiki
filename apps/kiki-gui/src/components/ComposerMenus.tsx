@@ -951,6 +951,7 @@ export function ComposerWorkingLine({
   lastResponseAtStore,
   queued: explicitQueued,
   governanceSessionId,
+  governanceAgentId,
   sendNowHint,
 }: {
   readonly startedAt?: number | undefined;
@@ -962,10 +963,12 @@ export function ComposerWorkingLine({
     readonly blockingRules?: readonly string[];
   };
   readonly governanceSessionId?: string;
+  readonly governanceAgentId?: string;
   readonly sendNowHint: string | undefined;
 }) {
   const { t } = useI18n();
   const polledQueued = useSessionGovernanceQueue(governanceSessionId, {
+    agentId: governanceAgentId,
     enabled: explicitQueued === undefined && governanceSessionId !== undefined,
   });
   const queued = explicitQueued ?? polledQueued;

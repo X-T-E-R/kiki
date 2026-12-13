@@ -38,11 +38,13 @@ const DOT_TONE_CLASSES: Readonly<Record<PluginStatusCapsuleSlotContribution['dot
 
 export function PluginStatusCapsules({
   slots,
+  localInsert,
   sessionId,
   workspaceId,
   disabled = false,
   onOpenPanel,
 }: {
+  readonly localInsert?: import('./PluginComposerSlots').LocalPluginInsert;
   readonly slots?: readonly PluginGuiSlotContribution[];
   readonly sessionId?: string;
   readonly workspaceId?: string;
@@ -53,7 +55,7 @@ export function PluginStatusCapsules({
   const queried = usePluginGuiSlots({ sessionId, workspaceId });
   const effectiveSlots = slots ?? queried.slots;
   const capsules = useMemo(() => selectStatusCapsuleSlots(effectiveSlots), [effectiveSlots]);
-  const { execute, busyKey } = useExecutePluginSlotAction();
+  const { execute, busyKey } = useExecutePluginSlotAction(localInsert);
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [query, setQuery] = useState('');
   const anchorRef = useRef<HTMLDivElement>(null);

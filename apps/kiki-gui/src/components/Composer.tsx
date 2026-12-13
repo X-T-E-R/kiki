@@ -602,6 +602,7 @@ function ComposerFull({
   busy,
   disabled,
   variant = 'main',
+  branchSurface,
   replyingTo,
   sendDisabled = false,
   sendDisabledTitle,
@@ -699,6 +700,7 @@ function ComposerFull({
   disabled: boolean;
   /** Main composer controls, or the subagent endpoint controls only. */
   variant?: 'main' | 'subagent';
+  branchSurface?: 'routed' | 'embedded';
   /** Subagent composer: the agent this message goes to ("Replying to …"). */
   replyingTo?: string;
   /**
@@ -1398,8 +1400,9 @@ function ComposerFull({
   // The invalid-model diagnostic opens the model chip's own menu through this
   // counter (the chip keeps owning the menu and its catalog).
   const [modelMenuSignal, setModelMenuSignal] = useState(0);
-  // SSH hosts joined to this session (native_ssh flag); main composer only.
-  const ssh = useComposerSsh(sessionId, variant !== 'subagent' && !vscodeRuntime);
+  const centerChrome = variant === 'main' || branchSurface === 'routed';
+  const branchWritable = branchSurface !== undefined && !disabled && !messageEditing && !queueEditing;
+  const ssh = useComposerSsh(sessionId, centerChrome && !vscodeRuntime);
   const [localGoalArmed, setLocalGoalArmed] = useState(false);
   // Run shape: Normal / Plan / Goal are one exclusive choice. A live session
   // owns goal mode (onChangeGoalMode); the /new draft arms it locally and
@@ -1897,7 +1900,15 @@ function ComposerFull({
   });
   const skills = useMemo(() => skillsQuery.data?.skills ?? [], [skillsQuery.data?.skills]);
   const pluginGuiSlots = usePluginGuiSlots({ sessionId, workspaceId });
-  const { execute: executePluginSlotAction, busyKey: pluginSlotBusyKey } = useExecutePluginSlotAction();
+  const pluginPromptInsertRef = useRef<(request: PluginPromptInsertRequest, replace?: boolean) => boolean>(() => false);
+  const insertHere = useCallback((request: PluginPromptInsertRequest) => pluginPromptInsertRef.current(request), []);
+  const localInsert = branchSurface === undefined ? undefined : insertHere;
+  // The broker has session-scoped routes, not agent-scoped mutations.
+  const composerSlots = useMemo(() => branchSurface === undefined
+    ? pluginGuiSlots.slots
+    : pluginGuiSlots.slots.filter(slot => !('action' in slot) || slot.action?.kind !== 'invoke_plugin_route'),
+  [branchSurface, pluginGuiSlots.slots]);
+  const { execute: executePluginSlotAction, busyKey: pluginSlotBusyKey } = useExecutePluginSlotAction(localInsert);
   const pluginPick = usePluginPicker(sessionId, workspaceId);
   const mcpPick = useMcpPicker(sessionId);
   const externalEngine = execution !== undefined && execution.executor !== undefined && execution.executor !== '' && execution.executor !== 'native'
@@ -1919,7 +1930,7 @@ function ComposerFull({
       withoutRefusedActions(
         buildSlashItems(catalog, {
           hasSession: sessionId !== undefined,
-          pluginSlots: pluginGuiSlots.slots,
+          pluginSlots: composerSlots,
           locale,
         }),
         engine,
@@ -1928,7 +1939,7 @@ function ComposerFull({
       onOpenBranch !== undefined,
       variant === 'subagent',
     ),
-    [sessionId, pluginGuiSlots.slots, locale, engine, onSideQuestion, onOpenBranch, variant],
+    [sessionId, composerSlots, locale, engine, onSideQuestion, onOpenBranch, variant],
   );
   const slashItems = useMemo(() => availableSlashItems(skills), [availableSlashItems, skills]);
   const skillMenuItems = useMemo(() => slashItems.filter((item) => item.kind === 'skill'), [slashItems]);
@@ -2284,10 +2295,10 @@ function ComposerFull({
     [backdropTokens, agentLabelByProfile, conversationRefs, threadRefDirectory, roomRefDirectory, locale],
   );
   const pluginToolbarSlots = useMemo(
-    () => (variant !== 'subagent' && !queueEditing && !messageEditing
-      ? selectComposerToolbarSlots(pluginGuiSlots.slots)
+    () => (centerChrome && !queueEditing && !messageEditing
+      ? selectComposerToolbarSlots(composerSlots)
       : []),
-    [variant, queueEditing, messageEditing, pluginGuiSlots.slots],
+    [centerChrome, queueEditing, messageEditing, composerSlots],
   );
   const addMenuExtensionItems = useMemo<readonly AddMenuExtensionItem[]>(
     () => pluginToolbarSlots
@@ -2330,8 +2341,8 @@ function ComposerFull({
     [pluginToolbarSlots, locale, executePluginSlotAction, sessionId, workspaceId],
   );
   const hasPluginStatusCapsules =
-    variant !== 'subagent' &&
-    pluginGuiSlots.slots.some((slot) => slot.slot === 'status-capsule');
+    centerChrome &&
+    composerSlots.some((slot) => slot.slot === 'status-capsule');
   const hasModeBanner = queueEditing;
   const payloadAttachments = attachments.filter((attachment) => attachment.kind !== 'ssh');
   const hasTray =
@@ -2453,7 +2464,6 @@ function ComposerFull({
     return subscribeComposerInserts(sessionId, (snippet) => insertAtCaretRef.current(snippet));
   }, [sessionId, variant]);
 
-  const pluginPromptInsertRef = useRef<(request: PluginPromptInsertRequest, replace?: boolean) => boolean>(() => false);
   pluginPromptInsertRef.current = (request, replace = false) => {
     if (disabled || queueEditing || messageEditing || composingRef.current) return false;
     const interpolated = interpolatePluginPromptText(request.text, request.args);
@@ -3666,9 +3676,10 @@ function ComposerFull({
       key: event.key, ctrlKey: event.ctrlKey, metaKey: event.metaKey, shiftKey: event.shiftKey,
       altKey: event.altKey, isComposing: event.isComposing, target: event.target,
     };
-    if (variant !== 'subagent' && matchesShortcutAction(chordEvent, 'composer-mode')) {
+    if ((variant !== 'subagent' || branchWritable) && matchesShortcutAction(chordEvent, 'composer-mode')) {
       event.preventDefault();
-      setAddView('mode');
+      if (branchWritable) changeRunMode(planMode ? 'normal' : 'plan');
+      else setAddView('mode');
       return;
     }
     if (matchesShortcutAction(chordEvent, 'composer-redo')) {
@@ -3865,7 +3876,7 @@ function ComposerFull({
   // for its own picker. Order and grouping live only in this list.
   const phoneMode = usePhoneMode();
   const statusSegments: { key: string; node: ReactNode }[] = [];
-  if (variant !== 'subagent') {
+  if (variant !== 'subagent' || branchWritable) {
     const chip = (
       <RunModeChip
         runMode={runMode}
@@ -5240,14 +5251,16 @@ function ComposerFull({
                       lastResponseAt={working.lastResponseAt}
                       lastResponseAtStore={working.lastResponseAtStore}
                       queued={working.queued}
-                      governanceSessionId={variant !== 'subagent' && working.queued === undefined ? sessionId : undefined}
+                      governanceSessionId={(variant !== 'subagent' || branchSurface !== undefined) && working.queued === undefined ? sessionId : undefined}
+                      governanceAgentId={agentId}
                       sendNowHint={sendNowHint}
                     />
                   ) : null}
                   {ssh.resident}
                   {hasPluginStatusCapsules ? (
                     <PluginStatusCapsules
-                      slots={pluginGuiSlots.slots}
+                      localInsert={localInsert}
+                      slots={composerSlots}
                       sessionId={sessionId}
                       workspaceId={workspaceId}
                       disabled={disabled}

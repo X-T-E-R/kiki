@@ -78,6 +78,11 @@ import {
   type ConversationShellSlots,
 } from '../ConversationShell';
 import { Composer } from '../Composer';
+import { ComposerHeader } from '../ComposerHeader';
+import { useInteractionTray } from './useInteractionTray';
+import { useConversationQueue } from './useConversationQueue';
+import { useQueueEditState } from './useQueueEditor';
+import { useMessageRewrites } from './useMessageRewrites';
 import { useComposerWorking } from '../composerWorking';
 import type { ContextMeterUsage } from '../ContextMeter';
 import { InteractionPlacementContext } from '../Interactions';
@@ -192,6 +197,7 @@ export interface AgentWorkspaceProps {
    * timeline must land there rather than in a nested second workspace.
    */
   readonly inheritMediaPreview?: boolean;
+  readonly embedded?: boolean;
   /** Header preview-panel toggle; suppressed where the workspace IS the panel. */
   readonly showPreviewToggle?: boolean;
   /**
@@ -845,6 +851,7 @@ export const AgentWorkspace = memo(function AgentWorkspace(props: WorkspaceCompo
       </ExecutorLabelProvider>
     );
   }
+  if (props.embedded && props.transcriptVisible === false) return null;
   return (
     <ExecutorLabelProvider labels={executorLabels}>
       <ChildAgentWorkspace key={agentDraftKey(scopeId, props.target.sessionId, props.target.agentId)} {...props} />
@@ -869,6 +876,7 @@ function ChildAgentWorkspace({
   previewApiRef,
   slots: slotsOverride,
   inheritMediaPreview = false,
+  embedded = false,
   showPreviewToggle = true,
   showRailToggle = true,
   railAvailable = true,
@@ -961,7 +969,11 @@ function ChildAgentWorkspace({
   const canSteerChildNow =
     controller !== null && typeof controller.sendPromptNow === 'function';
 
+  const queueEditor = useQueueEditState(draftKey);
+  const { queueEdit, queueEditRef } = queueEditor;
   const core = useAgentWorkspaceCore(target, controller, {
+    isAnnotationMutationLocked: () => queueEditRef.current?.loading === true,
+    onBeforeFlushUnmount: queueEditor.restoreBeforeUnmount,
     mountHost: 'dock',
     busyPlainSendMode: 'steer',
     interactionPlacementMode: 'inline',
@@ -1042,6 +1054,10 @@ function ChildAgentWorkspace({
           running: busy,
         },
         busy,
+        // A guessed branch-like name is not registration. The roster and
+        // capabilities owner project the server's labels.branch bit.
+        busyPlainSendMode: !isExternal && (selectedNode?.isBranch === true || capabilitiesOwner?.is_branch === true)
+          ? 'queue' : 'steer',
         canSteerNow: canSteerChildNow && !externalDeniesSteering,
         externalBindingSetting: isExternal ? externalBindingSetting : undefined,
         sendTimingDefault: isExternal ? undefined : liveSettings.defaultAppendTiming,
@@ -1286,7 +1302,12 @@ function ChildAgentWorkspace({
       });
   }, [agentId, branchFoldPending, branchFolding, client, composerOwnerActive, controller, currentBranchFoldCount, headerBusy, locale, navigation, sessionId]);
 
-  const composerDisabled = !agentKnown || executorId === undefined;
+  const nativeBranch = core.policy.busyPlainSendMode === 'queue';
+  const routedBranch = nativeBranch && !embedded;
+  const composerDisabled = !agentKnown || executorId === undefined || (nativeBranch && (
+    controller === null || sessionState.resyncing || sessionState.resyncFailed || agentLiveState.resyncing || agentLiveState.resyncFailed
+  ));
+  const writableBranch = nativeBranch && !composerDisabled;
   const handleComposerSend = async (
     text: string,
     composerAttachments: readonly ComposerAttachment[],
@@ -1335,11 +1356,9 @@ function ChildAgentWorkspace({
     pendingSendRef.current = submission;
     try {
       const hasNonTextAttachment = content.some((part) => part.type !== 'text');
-      // Native text-only sends pass submission.key as their server prompt_id so
-      // the local echo hands over cleanly to the canonical projected row.
-      // Attachment and external sends receive a server-assigned id; skipping
-      // the unkeyed local echo avoids a two-bubble window if WS arrives first.
-      const keyedEcho = !externalExecutor && !hasNonTextAttachment;
+      // Only echo sends with a stable prompt id. Native branches keep that
+      // identity even with attachments; worker media gets a server-assigned id.
+      const keyedEcho = nativeBranch || (!externalExecutor && !hasNonTextAttachment);
       if (keyedEcho) {
         setSendEcho({ scope: sendScope, agentId, id: submission.key, text: submittedText, content, createdAt: new Date().toISOString(),
           slow: false, preserved: false, retryable: false, status: 'sending' });
@@ -1347,15 +1366,31 @@ function ChildAgentWorkspace({
       }
       let receipt: Awaited<ReturnType<typeof client.sendAgentMessage>>;
       try {
-        // The server already defaults to agent_idle; keep the ordinary six-arg
-        // child send shape and add the seventh/eighth args only when needed.
-        const effectiveTiming = submission.appendTiming === 'agent_idle' ? undefined : submission.appendTiming;
-        receipt = submission.skills !== undefined
-          ? await client.sendAgentMessage(sessionId, agentId, submittedText, content, submission.key, submission.afterModelSwitch, effectiveTiming, submission.skills)
-          : effectiveTiming === undefined
-            ? await client.sendAgentMessage(sessionId, agentId, submittedText, content, submission.key, submission.afterModelSwitch)
-            : await client.sendAgentMessage(sessionId, agentId, submittedText, content, submission.key, submission.afterModelSwitch, effectiveTiming);
+        if (nativeBranch) {
+          if (controller === null) throw new Error(t('subagent.composerUnavailable'));
+          const result = await controller.sendPrompt({
+            agentId, text: submittedText, content, promptId: submission.key, appendTiming: submission.appendTiming,
+            skills: submission.skills, afterModelSwitch: submission.afterModelSwitch,
+          });
+          if (result.admission === 'failed' || result.admission === 'cancelled') {
+            clearSendEcho(submission.key);
+            setSendNotice({ scope: sendScope, text: t(result.admission === 'failed' ? 'sv.submissionRecovery.failed' : 'sv.submissionRecovery.cancelled') });
+            return;
+          }
+          receipt = null;
+        } else {
+          const effectiveTiming = submission.appendTiming === 'agent_idle' ? undefined : submission.appendTiming;
+          receipt = submission.skills !== undefined
+            ? await client.sendAgentMessage(sessionId, agentId, submittedText, content, submission.key, submission.afterModelSwitch, effectiveTiming, submission.skills)
+            : effectiveTiming === undefined
+              ? await client.sendAgentMessage(sessionId, agentId, submittedText, content, submission.key, submission.afterModelSwitch)
+              : await client.sendAgentMessage(sessionId, agentId, submittedText, content, submission.key, submission.afterModelSwitch, effectiveTiming);
+        }
       } catch (error) {
+        if (nativeBranch) {
+          clearSendEcho(submission.key);
+          throw error;
+        }
         if (isDefinitivePromptRejection(error)) {
           clearSendEcho(submission.key);
           if (pendingSendRef.current?.key === submission.key) {
@@ -1401,7 +1436,7 @@ function ChildAgentWorkspace({
         setSendEcho((current) => current?.id === submission.key ? { ...current, settledOnServer: true } : current);
       } else clearSendEcho(submission.key);
       if (
-        controller !== null &&
+        !nativeBranch && controller !== null &&
         typeof controller.resync === 'function' &&
         sessionState.cursor?.epoch?.startsWith('cold:') === true
       ) {
@@ -1539,6 +1574,7 @@ function ChildAgentWorkspace({
       const result = await controller.sendPromptNow({
         agentId,
         text: carry.quotedText,
+        promptId: nativeBranch ? echoId : undefined,
         content,
         ...(afterModelSwitch !== undefined ? { afterModelSwitch } : {}),
         ...(externalExecutor || skills === undefined ? {} : { skills }),
@@ -1864,6 +1900,37 @@ function ChildAgentWorkspace({
     () => timelineBlocks === agentBlocks ? agentState : { ...agentState, blocks: timelineBlocks },
     [agentState, agentBlocks, timelineBlocks],
   );
+  const { rowActions, canRewrite, loadMessageEditAttachments } = useMessageRewrites(
+    controller, sessionId, agentId, agentState, writableBranch,
+  );
+  const queue = useConversationQueue(target, controller, core, agentState, queueEditor, loadMessageEditAttachments, {
+    enabled: writableBranch, composerBusy: headerBusy, openAgent: navigation.openAgent,
+    hasActionableDurableIngress: childDurableIngress?.some(item => item.admission === 'held' || item.admission === 'failed'),
+  });
+  const branchRowActions = useMemo(() => {
+    if (!rowActions || !controller) return undefined;
+    const expectedTurnId = agentState.abortableTurnId;
+    if (expectedTurnId === undefined || agentState.resyncing || agentState.resyncFailed) return rowActions;
+    return {
+      ...rowActions,
+      onAccelerate: (promptId: string) => {
+        const waiting = controller.getPendingSteers(agentId).some(item => item.promptId === promptId && item.phase === 'waiting');
+        if (!waiting) return;
+        void controller.accelerateSteer({ agentId, promptIds: [promptId], expectedTurnId }).then(result => {
+          if (result.outcome === 'unconfirmed') pushToast({ tone: 'info', text: t('transcript.steerUnconfirmed') });
+          else {
+            const notice = sendNowNotice(result.outcome, result.reason);
+            if (notice) pushToast({ tone: notice.tone, text: t(notice.key) });
+          }
+        }).catch((error: unknown) => {
+          pushToast({ tone: 'error', text: t('sv.steerQueuedFailed', { detail: error instanceof Error ? error.message : String(error) }) });
+        });
+      },
+    };
+  }, [rowActions, controller, agentId, agentState.abortableTurnId, agentState.resyncing, agentState.resyncFailed, t]);
+  const { composerNeedsYou, interactionPlacement } = useInteractionTray(target, controller, agentState, forest, timelineActions, {
+    enabled: routedBranch, permissionMode, onChangePermissionMode: handlePermissionChange,
+  });
   const handleCancelQueued = useMemo(
     () => controller === null ? undefined : (promptId: string) => { void timelineActions.cancelQueued(promptId); },
     [controller, timelineActions.cancelQueued],
@@ -1883,9 +1950,7 @@ function ChildAgentWorkspace({
       : undefined),
     [composerWorking, workingTiming.startedAt, workingTiming.lastResponseAtStore],
   );
-  // Difference B (`busyPlainSendMode: 'steer'`): a busy child with a live
-  // controller steers on plain send unless a pending submission retry or
-  // queued model switch holds the prompt on the queue.
+  // Workers steer on plain send unless retrying or waiting for a model switch.
   const handleComposerSendBusy: ComponentProps<typeof Composer>['onSend'] = (
     text,
     composerAttachments,
@@ -1916,8 +1981,9 @@ function ChildAgentWorkspace({
   }, [locale]);
   const handleRetryFailedTurn = useCallback((failedUserBlock: UserBlock | undefined) => {
     if (failedUserBlock === undefined) return;
-    if (failedUserBlock.userMessageId !== undefined && controller !== null && agentId === MAIN_AGENT_ID) {
-      void controller.regenerateMessage(failedUserBlock.userMessageId).catch((error: unknown) => {
+    if (nativeBranch && !canRewrite(failedUserBlock)) return;
+    if (failedUserBlock.userMessageId !== undefined && controller !== null && nativeBranch) {
+      void controller.regenerateMessage(failedUserBlock.userMessageId, { agentId }).catch((error: unknown) => {
         pushToast({
           tone: 'error',
           text: t('action.regenerateFailed', { detail: error instanceof Error ? error.message : String(error) }),
@@ -1931,8 +1997,28 @@ function ChildAgentWorkspace({
       return;
     }
     void handleComposerSendRef.current(failedUserBlock.text.trim(), []);
-  }, [agentId, controller, setDraft, t]);
+  }, [agentId, canRewrite, nativeBranch, controller, setDraft, t]);
   const dockScopeRef = useRef<HTMLDivElement>(null);
+  const { handleQueueEditCancel } = queue;
+  const editOwner = queueEdit?.owner;
+  useEffect(() => {
+    if (editOwner === undefined || !embedded) return;
+    const leave = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Node && dockScopeRef.current?.contains(target)) return;
+      if (target instanceof Element && target.closest('[data-base-ui-portal]')) return;
+      handleQueueEditCancel();
+    };
+    const hide = () => { if (document.hidden) handleQueueEditCancel(); };
+    document.addEventListener('visibilitychange', hide);
+    document.addEventListener('focusin', leave);
+    window.addEventListener('blur', handleQueueEditCancel);
+    return () => {
+      document.removeEventListener('visibilitychange', hide);
+      document.removeEventListener('focusin', leave);
+      window.removeEventListener('blur', handleQueueEditCancel);
+    };
+  }, [editOwner, embedded, handleQueueEditCancel]);
   const handleOpenModelPicker = useCallback(() => {
     const root = dockScopeRef.current ?? slots.dock;
     const trigger = root?.querySelector<HTMLButtonElement>(
@@ -1945,7 +2031,7 @@ function ChildAgentWorkspace({
   const chrome = (
     <ActiveDraftKeyProvider sessionId={sessionId} draftKey={draftKey}>
     <MessageViewContext.Provider value={core.messageViewContext}>
-    <InteractionPlacementContext.Provider value={core.interactionPlacement}>
+    <InteractionPlacementContext.Provider value={routedBranch ? interactionPlacement : core.interactionPlacement}>
     <ModelSwitchActionsContext.Provider value={modelSwitchActions}>
     <AdmissionScope value={childAdmissionScope}>
     <WorkspaceSurface
@@ -1981,7 +2067,8 @@ function ChildAgentWorkspace({
       />}
       timeline={{
         state: timelineState,
-        agentId, onLoadOlder: timelineActions.loadOlder, showQueuedPrompts: true,
+        agentId, onLoadOlder: timelineActions.loadOlder, showQueuedPrompts: !writableBranch,
+        rowActions: branchRowActions,
         onResolveApproval: timelineActions.resolveApproval, onAnswerQuestion: timelineActions.answerQuestion,
         onDismissQuestion: timelineActions.dismissQuestion, forest, onOpenAgent: navigation.openAgent,
         onRetryLoad: timelineActions.retryLoad,
@@ -2060,7 +2147,18 @@ function ChildAgentWorkspace({
         <Composer
           {...core.composerProps}
           variant="subagent" busy={headerBusy}
-          disabled={composerDisabled} sendDisabled={submissionInFlight}
+          branchSurface={nativeBranch ? (embedded ? 'embedded' : 'routed') : undefined}
+          header={queue.headerQueueSection && <ComposerHeader queue={queue.headerQueueSection} settled={agentState.loaded} />}
+          needsYou={composerNeedsYou}
+          queueEditing={queueEdit !== null}
+          onQueueEditConfirm={queue.handleQueueEditConfirm}
+          onQueueEditCancel={handleQueueEditCancel}
+          onQueueEditRemove={queue.handleQueueEditRemove}
+          attachments={queueEdit?.attachments ?? core.attachments}
+          attachmentScopeKey={queueEdit?.owner}
+          onChangeAttachments={queueEdit === null ? core.updateAttachments : queue.updateQueueEditAttachments}
+          disabled={composerDisabled || queueEdit?.loading === true}
+          sendDisabled={submissionInFlight || queueEdit?.loading === true || queueEdit?.loadError === true}
           delegationPosition={isBranch || branchIdentityPending ? 'main' : 'sub'}
           boundExecution={childExecution}
           engine={executorId === undefined ? { label: t('composer.unknown'), fork: false, images: false } : undefined}
@@ -2106,6 +2204,7 @@ function ChildAgentWorkspace({
       ) : null}
       railOpen={railOpen} railIsOverlay={railIsOverlay} onCloseRail={onCloseRail}
     />
+    {queue.clearDialog}
     </AdmissionScope>
     <ModelSwitchDialog {...core.modelSwitchDialogProps} />
     </ModelSwitchActionsContext.Provider>
