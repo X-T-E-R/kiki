@@ -215,7 +215,7 @@ export const InboundCommRow = memo(function InboundCommRow({
 
   const continuation = useContentContinuation(block.contentSource, USER_MESSAGE_ROOTS);
   const incomplete = block.contentPending === true || continuation.pending.length > 0;
-  const canMutate = rowActions !== undefined && !incomplete && canChangeUserRow(block);
+  const canMutate = rowActions !== undefined && !incomplete && canChangeUserRow(block) && rowActions?.canRewrite?.(block) !== false;
 
   const display = useMemo(() => displayUserMessageText(block), [block]);
   const carry = useMemo(
@@ -618,11 +618,11 @@ export const InboundCommRow = memo(function InboundCommRow({
           copyText={incomplete ? undefined : typedText}
           linkHref={messageLink?.(block.id)}
           canEdit={canMutate}
-          canFork={canMutate && rowActions?.canFork !== false}
+          canFork={canMutate && rowActions?.onFork !== undefined && rowActions.canFork !== false}
           forkBusy={rowActions?.forkBusy}
           disabled={rowActions?.disabled}
           onEdit={() => { setEditing(true); }}
-          onFork={(seed) => rowActions?.onFork(block, seed)}
+          onFork={(seed) => rowActions?.onFork?.(block, seed)}
         />
       ) : null}
     </div>

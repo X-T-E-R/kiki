@@ -34,6 +34,7 @@ export interface TurnTailSurfaceProps {
   readonly failedTurnUserBlock?: UserBlock;
   readonly failedHasWork?: boolean;
   readonly hasOriginalRetry?: boolean;
+  readonly allowRegenerate?: boolean;
   readonly hasDraftRestore?: boolean;
   readonly retryDisabled?: boolean;
   readonly resumeDisabled?: boolean;
@@ -71,6 +72,7 @@ export const TurnTailSurface = memo(function TurnTailSurface({
   failedTurnUserBlock,
   failedHasWork = false,
   hasOriginalRetry = false,
+  allowRegenerate = agentId === 'main',
   hasDraftRestore = false,
   retryDisabled = false,
   resumeDisabled = false,
@@ -131,7 +133,7 @@ export const TurnTailSurface = memo(function TurnTailSurface({
 
     const canRetryNow = hasOriginalRetry && (
       failedTurnUserBlock === undefined ||
-      canFaithfullyRetryUserBlock(failedTurnUserBlock, agentId === 'main')
+      canFaithfullyRetryUserBlock(failedTurnUserBlock, allowRegenerate)
     );
 
     if (canMutate) {

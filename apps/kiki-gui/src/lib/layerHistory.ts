@@ -52,7 +52,7 @@ interface LayerEntry {
   closed: boolean;
   /** Guard against duplicate synchronous host-back dispatches before commit. */
   closingViaHostBack?: boolean;
-  afterClose?: () => void;
+  afterClose?: (() => void)[];
 }
 
 import { asRecord } from './record';
@@ -63,7 +63,7 @@ const pageNonce = Math.random().toString(36).slice(2, 10);
 let sequence = 0;
 let listenerArmed = false;
 let pendingTraversals = 0;
-let afterTraversal: (() => void) | undefined;
+const afterTraversal: (() => void)[] = [];
 let reconcileQueued = false;
 
 function currentToken(): string | undefined {
@@ -80,6 +80,13 @@ function pushEntry(entry: LayerEntry): void {
   entry.pushed = true;
 }
 
+function flushAfterClose(entries: readonly LayerEntry[]): void {
+  for (const entry of entries) {
+    if (entry.afterClose === undefined) continue;
+    for (const callback of entry.afterClose.splice(0)) callback();
+  }
+}
+
 function reconcile(): void {
   reconcileQueued = false;
   if (pendingTraversals > 0) return;
@@ -89,8 +96,10 @@ function reconcile(): void {
     let bottom = top;
     if (currentToken() === stack[top]!.token) {
       while (bottom > 0 && stack[bottom - 1]!.closed && stack[bottom]!.below === stack[bottom - 1]!.token) bottom -= 1;
-      afterTraversal = stack[top]!.afterClose;
-      stack.splice(bottom, top - bottom + 1);
+      const removed = stack.splice(bottom, top - bottom + 1);
+      for (const entry of removed) {
+        if (entry.afterClose !== undefined) afterTraversal.push(...entry.afterClose.splice(0));
+      }
       pendingTraversals += 1;
       window.history.go(-(top - bottom + 1));
       // Deferred pushes wait for this traversal's popstate.
@@ -99,7 +108,8 @@ function reconcile(): void {
     // Buried under a later route push: leave history alone and forget the
     // closed layers — every one of them sits under that route entry.
     while (bottom > 0 && stack[bottom - 1]!.closed) bottom -= 1;
-    stack.splice(bottom, top - bottom + 1);
+    const removed = stack.splice(bottom, top - bottom + 1);
+    flushAfterClose(removed);
   }
   for (const entry of stack) if (!entry.pushed && !entry.closed) pushEntry(entry);
 }
@@ -111,13 +121,18 @@ function queueReconcile(): void {
 }
 
 /** A route replacement from a sheet must replace the underlying route, not its transient history entry. */
-export function dismissLayerThen(id: string, navigate: () => void): void {
+export function dismissLayerThen(navigate: () => void, id?: string): void;
+export function dismissLayerThen(id: string, navigate: () => void): void;
+export function dismissLayerThen(first: string | (() => void), second?: string | (() => void)): void {
+  const id = typeof first === 'string' ? first : typeof second === 'string' ? second : undefined;
+  const navigate = typeof first === 'function' ? first : typeof second === 'function' ? second : undefined;
+  if (navigate === undefined) return;
   const layer = stack.at(-1);
-  if (layer?.id !== id || !layer.pushed || currentToken() !== layer.token) {
+  if (layer === undefined || (id !== undefined && layer.id !== id) || !layer.pushed || currentToken() !== layer.token) {
     navigate();
     return;
   }
-  layer.afterClose = navigate;
+  (layer.afterClose ??= []).push(navigate);
   layer.closed = true;
   layer.onClose();
   queueReconcile();
@@ -127,9 +142,7 @@ function onPopState(): void {
   if (pendingTraversals > 0) {
     pendingTraversals -= 1;
     if (pendingTraversals === 0) {
-      const navigate = afterTraversal;
-      afterTraversal = undefined;
-      navigate?.();
+      for (const callback of afterTraversal.splice(0)) callback();
       reconcile();
     }
     return;
@@ -139,7 +152,12 @@ function onPopState(): void {
   const token = currentToken();
   const landed = token === undefined ? -1 : stack.findIndex((entry) => entry.token === token);
   const dropped = landed === -1 ? stack.splice(-1) : stack.splice(landed + 1);
-  for (const entry of dropped.toReversed()) if (!entry.closed) entry.onClose();
+  for (const entry of dropped.toReversed()) {
+    if (!entry.closed) entry.onClose();
+    if (entry.afterClose !== undefined) {
+      for (const callback of entry.afterClose.splice(0)) callback();
+    }
+  }
   // The entry landed on may itself belong to a layer that already closed
   // under the one just peeled; consume it too.
   reconcile();

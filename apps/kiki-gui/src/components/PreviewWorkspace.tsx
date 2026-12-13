@@ -684,6 +684,7 @@ function AgentTabWorkspace({
           onStopAgentTask={onStopAgentTask ?? (() => Promise.resolve())}
           slots={slots}
           inheritMediaPreview
+          embedded
           transcriptVisible={visible}
           showPreviewToggle={false}
           showRailToggle={!suppressRailToggle && navigation.sharedRail !== undefined && navigation.sharedRail.available !== false}

@@ -697,8 +697,8 @@ function ComposerFull({
    * still loading, /new creation). Send-only gating belongs to sendDisabled.
    */
   disabled: boolean;
-  /** Main composer controls, or the subagent endpoint controls only. */
-  variant?: 'main' | 'subagent';
+  /** Surface kind: main session, routed/embedded branch, or worker subagent. */
+  variant?: 'main' | 'branch' | 'branch-embedded' | 'subagent';
   /** Subagent composer: the agent this message goes to ("Replying to …"). */
   replyingTo?: string;
   /**
@@ -1398,8 +1398,11 @@ function ComposerFull({
   // The invalid-model diagnostic opens the model chip's own menu through this
   // counter (the chip keeps owning the menu and its catalog).
   const [modelMenuSignal, setModelMenuSignal] = useState(0);
-  // SSH hosts joined to this session (native_ssh flag); main composer only.
-  const ssh = useComposerSsh(sessionId, variant !== 'subagent' && !vscodeRuntime);
+  const isMain = variant === 'main';
+  const isBranch = variant === 'branch' || variant === 'branch-embedded';
+  const centerChrome = isMain || variant === 'branch';
+  const branchWritable = isBranch && !disabled && !messageEditing && !queueEditing;
+  const ssh = useComposerSsh(sessionId, centerChrome && !vscodeRuntime);
   const [localGoalArmed, setLocalGoalArmed] = useState(false);
   // Run shape: Normal / Plan / Goal are one exclusive choice. A live session
   // owns goal mode (onChangeGoalMode); the /new draft arms it locally and
@@ -1791,7 +1794,7 @@ function ComposerFull({
   const executorModelValues = executorCapabilities.models.kind === 'ready' || executorCapabilities.models.kind === 'partial'
     ? executorCapabilities.models.values ?? [] : [];
   const executorModelOptions: readonly SearchableSelectOption[] = [
-    ...(variant === 'subagent' ? [] : [{ value: '', label: t('composer.engineModelFollow') }]),
+    ...(isMain ? [{ value: '', label: t('composer.engineModelFollow') }] : []),
     ...executorModelValues.map((value) => ({ value, label: value })),
     ...(validatingModel !== undefined && !executorModelValues.includes(validatingModel)
       ? [{ value: validatingModel, label: validatingModel }] : []),
@@ -1897,7 +1900,15 @@ function ComposerFull({
   });
   const skills = useMemo(() => skillsQuery.data?.skills ?? [], [skillsQuery.data?.skills]);
   const pluginGuiSlots = usePluginGuiSlots({ sessionId, workspaceId });
-  const { execute: executePluginSlotAction, busyKey: pluginSlotBusyKey } = useExecutePluginSlotAction();
+  const pluginPromptInsertRef = useRef<(request: PluginPromptInsertRequest, replace?: boolean) => boolean>(() => false);
+  const insertHere = useCallback((request: PluginPromptInsertRequest) => pluginPromptInsertRef.current(request), []);
+  const localInsert = isMain ? undefined : insertHere;
+  // The broker has session-scoped routes, not agent-scoped mutations.
+  const composerSlots = useMemo(() => isMain
+    ? pluginGuiSlots.slots
+    : pluginGuiSlots.slots.filter(slot => !('action' in slot) || slot.action?.kind !== 'invoke_plugin_route'),
+  [isMain, pluginGuiSlots.slots]);
+  const { execute: executePluginSlotAction, busyKey: pluginSlotBusyKey } = useExecutePluginSlotAction(localInsert);
   const pluginPick = usePluginPicker(sessionId, workspaceId);
   const mcpPick = useMcpPicker(sessionId);
   const externalEngine = execution !== undefined && execution.executor !== undefined && execution.executor !== '' && execution.executor !== 'native'
@@ -1919,16 +1930,16 @@ function ComposerFull({
       withoutRefusedActions(
         buildSlashItems(catalog, {
           hasSession: sessionId !== undefined,
-          pluginSlots: pluginGuiSlots.slots,
+          pluginSlots: composerSlots,
           locale,
         }),
         engine,
       ),
       onSideQuestion !== undefined,
       onOpenBranch !== undefined,
-      variant === 'subagent',
+      !isMain,
     ),
-    [sessionId, pluginGuiSlots.slots, locale, engine, onSideQuestion, onOpenBranch, variant],
+    [sessionId, composerSlots, locale, engine, onSideQuestion, onOpenBranch, isMain],
   );
   const slashItems = useMemo(() => availableSlashItems(skills), [availableSlashItems, skills]);
   const skillMenuItems = useMemo(() => slashItems.filter((item) => item.kind === 'skill'), [slashItems]);
@@ -2284,10 +2295,10 @@ function ComposerFull({
     [backdropTokens, agentLabelByProfile, conversationRefs, threadRefDirectory, roomRefDirectory, locale],
   );
   const pluginToolbarSlots = useMemo(
-    () => (variant !== 'subagent' && !queueEditing && !messageEditing
-      ? selectComposerToolbarSlots(pluginGuiSlots.slots)
+    () => (centerChrome && !queueEditing && !messageEditing
+      ? selectComposerToolbarSlots(composerSlots)
       : []),
-    [variant, queueEditing, messageEditing, pluginGuiSlots.slots],
+    [centerChrome, queueEditing, messageEditing, composerSlots],
   );
   const addMenuExtensionItems = useMemo<readonly AddMenuExtensionItem[]>(
     () => pluginToolbarSlots
@@ -2330,8 +2341,8 @@ function ComposerFull({
     [pluginToolbarSlots, locale, executePluginSlotAction, sessionId, workspaceId],
   );
   const hasPluginStatusCapsules =
-    variant !== 'subagent' &&
-    pluginGuiSlots.slots.some((slot) => slot.slot === 'status-capsule');
+    centerChrome &&
+    composerSlots.some((slot) => slot.slot === 'status-capsule');
   const hasModeBanner = queueEditing;
   const payloadAttachments = attachments.filter((attachment) => attachment.kind !== 'ssh');
   const hasTray =
@@ -2449,11 +2460,10 @@ function ComposerFull({
     return true;
   };
   useEffect(() => {
-    if (sessionId === undefined || variant === 'subagent') return;
+    if (sessionId === undefined || !isMain) return;
     return subscribeComposerInserts(sessionId, (snippet) => insertAtCaretRef.current(snippet));
-  }, [sessionId, variant]);
+  }, [sessionId, isMain]);
 
-  const pluginPromptInsertRef = useRef<(request: PluginPromptInsertRequest, replace?: boolean) => boolean>(() => false);
   pluginPromptInsertRef.current = (request, replace = false) => {
     if (disabled || queueEditing || messageEditing || composingRef.current) return false;
     const interpolated = interpolatePluginPromptText(request.text, request.args);
@@ -2478,9 +2488,9 @@ function ComposerFull({
     return true;
   };
   useEffect(() => {
-    if (variant === 'subagent') return;
+    if (!isMain) return;
     return subscribePluginPromptInserts(sessionId, (request) => pluginPromptInsertRef.current(request));
-  }, [sessionId, variant]);
+  }, [sessionId, isMain]);
 
   const undoEdit = () => {
     const entry = undoStackRef.current.pop();
@@ -3179,7 +3189,7 @@ function ComposerFull({
     }
     const trimmed = currentText.trim();
     const localSlash = classifySlashSubmission(slashItems, trimmed);
-    if (variant === 'subagent' && localSlash?.kind === 'unknown' && MAIN_ONLY_COMMANDS.has(localSlash.name.toLowerCase())) {
+    if (!isMain && localSlash?.kind === 'unknown' && MAIN_ONLY_COMMANDS.has(localSlash.name.toLowerCase())) {
       setMenu(null);
       setAttachmentError(locale === 'zh' ? `请在主线使用 /${localSlash.name}` : `Use /${localSlash.name} in the main conversation.`);
       return;
@@ -3666,9 +3676,10 @@ function ComposerFull({
       key: event.key, ctrlKey: event.ctrlKey, metaKey: event.metaKey, shiftKey: event.shiftKey,
       altKey: event.altKey, isComposing: event.isComposing, target: event.target,
     };
-    if (variant !== 'subagent' && matchesShortcutAction(chordEvent, 'composer-mode')) {
+    if ((isMain || branchWritable) && matchesShortcutAction(chordEvent, 'composer-mode')) {
       event.preventDefault();
-      setAddView('mode');
+      if (branchWritable) changeRunMode(planMode ? 'normal' : 'plan');
+      else setAddView('mode');
       return;
     }
     if (matchesShortcutAction(chordEvent, 'composer-redo')) {
@@ -3865,7 +3876,7 @@ function ComposerFull({
   // for its own picker. Order and grouping live only in this list.
   const phoneMode = usePhoneMode();
   const statusSegments: { key: string; node: ReactNode }[] = [];
-  if (variant !== 'subagent') {
+  if (isMain || branchWritable) {
     const chip = (
       <RunModeChip
         runMode={runMode}
@@ -3883,7 +3894,7 @@ function ComposerFull({
           choice={execution}
           pending={executionPending || pendingRuntimeControls !== undefined}
           busy={busy}
-          disabled={variant === 'subagent' && disabled}
+          disabled={!isMain && disabled}
           onChange={(next) => {
             if (pickedPersona !== undefined && personaPick?.onSelectExecution !== undefined) {
               personaPick.onSelectExecution(next);
@@ -3918,7 +3929,7 @@ function ComposerFull({
           choice={execution}
           pending={executionPending || pendingRuntimeControls !== undefined}
           busy={busy}
-          disabled={variant === 'subagent' && disabled}
+          disabled={!isMain && disabled}
           onChange={(next) => {
             if (
               pickedPersona !== undefined
@@ -4006,7 +4017,7 @@ function ComposerFull({
         name={resolveProfileIcon({
           profile: execution.profile,
           executor: execution.executor,
-          main: variant !== 'subagent',
+          main: isMain,
           hasFile: execution.profile_file !== undefined,
         })}
         size={14}
@@ -4031,7 +4042,7 @@ function ComposerFull({
   if (execution === undefined && !isExternalClient) {
     statusSegments.push({
       key: 'model',
-      node: externalExecution && variant !== 'subagent' ? (
+      node: externalExecution && isMain ? (
         <ExternalModelChoice
           key={executorModelsKey.join('\0')}
           choice={{ ...selectedExecution, overrides: { ...selectedExecution.overrides, model: validatingModel } }}
@@ -4057,7 +4068,7 @@ function ComposerFull({
           effectiveModel={effectiveModel}
           shortLabel={modelShortLabel}
           modelSource={modelSource}
-          disabled={variant === 'subagent' && disabled}
+          disabled={!isMain && disabled}
           onChangeModel={(next) => {
             if (externalExecution) return writeExecutorModel(next);
             const state = projectedProfileModelState(modelProjection, models, next ?? selectionDefaultModel ?? serverDefaultModel, modelSelectionPosition);
@@ -4155,7 +4166,7 @@ function ComposerFull({
       ),
     });
   }
-  if (variant !== 'subagent' || (!disabled && !externalExecution)) {
+  if (isMain || (!disabled && !externalExecution)) {
     statusSegments.push({
       key: 'permission',
       node: (
@@ -4169,7 +4180,7 @@ function ComposerFull({
         />
       ),
     });
-    if (!phoneMode && variant !== 'subagent' && sessionId !== undefined) {
+    if (!phoneMode && isMain && sessionId !== undefined) {
       statusSegments.push({
         key: 'output-layer',
         node: <OutputLayerSelect sessionId={sessionId} />,
@@ -4200,7 +4211,7 @@ function ComposerFull({
       {/* One width axis with the transcript: the conversation shell declares
           --kiki-chat-content-width; the 760px fallback is defensive. */}
       <div className="@container/composer mx-auto w-full min-w-0 max-w-[var(--kiki-chat-content-width,760px)]">
-        {variant === 'subagent' && replyingTo !== undefined ? (
+        {!isMain && replyingTo !== undefined ? (
           <p data-composer-replying-to className="mb-1.5 truncate px-1 text-[12px] text-ink-faint">
             {t('composer.replyingTo', { agent: replyingTo })}
           </p>
@@ -4885,7 +4896,7 @@ function ComposerFull({
               onPickPhotos={() => { photosInputRef.current?.click(); }}
               onRebuild={onRebuildContext === undefined ? undefined : () => { setContextRebuildConfirm(true); }}
               rebuildDisabled={busy || contextRebuildBusy}
-              runMode={variant === 'subagent' && (disabled || externalExecution) ? undefined : runModeControls}
+              runMode={!isMain && (disabled || externalExecution) ? undefined : runModeControls}
               ssh={ssh.available ? { count: ssh.joinedCount, renderPanel: ssh.renderPanel, hosts: ssh.hosts, onToggleHost: ssh.toggleHost } : undefined}
               skills={skillCatalogReady && onActivateSkill !== undefined ? {
                 items: skillMenuItems,
@@ -4926,7 +4937,7 @@ function ComposerFull({
                 busyKey: pluginSlotBusyKey,
                 disabled,
               } : undefined}
-              permission={variant !== 'subagent' || (!disabled && !externalExecution) ? {
+              permission={isMain || (!disabled && !externalExecution) ? {
                 value: permissionMode,
                 onChange: onChangePermissionMode,
               } : undefined}
@@ -4986,7 +4997,7 @@ function ComposerFull({
                     limit={contextUsage.limit}
                     usage={sessionUsage}
                     usageError={sessionUsageError}
-                    usageScope={variant === 'subagent' ? 'agent' : 'session'}
+                    usageScope={isMain ? 'session' : 'agent'}
                     sessionId={sessionId}
                     agentId={agentId}
                     onCompact={onCompactContext}
@@ -5240,14 +5251,16 @@ function ComposerFull({
                       lastResponseAt={working.lastResponseAt}
                       lastResponseAtStore={working.lastResponseAtStore}
                       queued={working.queued}
-                      governanceSessionId={variant !== 'subagent' && working.queued === undefined ? sessionId : undefined}
+                      governanceSessionId={(isMain || isBranch) && working.queued === undefined ? sessionId : undefined}
+                      governanceAgentId={agentId}
                       sendNowHint={sendNowHint}
                     />
                   ) : null}
                   {ssh.resident}
                   {hasPluginStatusCapsules ? (
                     <PluginStatusCapsules
-                      slots={pluginGuiSlots.slots}
+                      localInsert={localInsert}
+                      slots={composerSlots}
                       sessionId={sessionId}
                       workspaceId={workspaceId}
                       disabled={disabled}

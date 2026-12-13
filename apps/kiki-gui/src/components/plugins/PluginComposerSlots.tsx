@@ -23,6 +23,7 @@ import {
   resolvePluginLocalizedText,
   selectComposerToolbarSlots,
   type PluginComposerToolbarSlotContribution,
+  type PluginPromptInsertRequest,
 } from '@kiki/session-core';
 import { errorText } from '@kiki/session-core/i18n';
 import { appendToDraft } from '@kiki/session-core/composer';
@@ -350,7 +351,9 @@ export interface ExecutePluginActionOptions {
   readonly onOpenPanel?: (pluginId: string, panelId: string) => void;
 }
 
-export function useExecutePluginSlotAction() {
+export type LocalPluginInsert = (request: PluginPromptInsertRequest) => boolean;
+
+export function useExecutePluginSlotAction(localInsert?: LocalPluginInsert) {
   const connection = useSafeOptionalConnection();
   const queryClient = useContext(QueryClientContext);
   const mediaPreview = useMediaPreview();
@@ -372,6 +375,9 @@ export function useExecutePluginSlotAction() {
     async (options: ExecutePluginActionOptions, actionKey?: string): Promise<boolean> => {
       const { action, pluginId, label, sessionId, workspaceId, args, contextPayload, onOpenPanel } = options;
       if (action.kind === 'insert_prompt') {
+        // A branch composer owns its draft. A refused local action must never
+        // fall through to the session bus or the main draft fallback.
+        if (localInsert) return localInsert({ text: action.text, submit: action.submit, args });
         const handled = requestPluginPromptInsert(sessionId, {
           text: action.text,
           submit: action.submit,
@@ -475,7 +481,7 @@ export function useExecutePluginSlotAction() {
         setBusyKey((prev) => (prev === currentKey ? null : prev));
       }
     },
-    [connection, currentPathname, locale, mediaPreview, navigateTo, queryClient, t],
+    [connection, currentPathname, localInsert, locale, mediaPreview, navigateTo, queryClient, t],
   );
 
   return { execute, busyKey };

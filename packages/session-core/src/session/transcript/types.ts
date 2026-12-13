@@ -25,6 +25,7 @@ import type { ContextBreakdown, WireTokenUsage } from '../../wire';
 
 export interface UserBlock {
   readonly kind: 'user';
+  readonly afterBranchBase?: boolean;
   readonly runtimeControls?: import('@kiki/transcript').TranscriptPromptRuntimeControls;
   readonly contentSource?: import('@kiki/transcript').ContentSource;
   readonly contentPending?: boolean;

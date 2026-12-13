@@ -166,6 +166,7 @@ vi.mock('@kiki/session-core/session', async (importOriginal) => {
       queueStub.clearCalls += 1;
       const total = queueStub.items.length;
       queueStub.items = [];
+      for (const listener of this.listeners) listener();
       return Promise.resolve({ total, failed: 0 });
     }
     refreshSession() { return Promise.resolve(); }

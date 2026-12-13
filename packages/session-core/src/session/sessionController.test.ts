@@ -3396,6 +3396,32 @@ describe('SessionController transcript authority', () => {
     } finally { controller.close(); }
   });
 
+  it('retains branch provenance when trimming at the tail and paging back through the base', async () => {
+    const { controller, client, flushAll } = await openTranscriptController();
+    const agentId = 'child-1';
+    controller.retainAgentView('route', agentId, 'delta');
+    const turns = Array.from({ length: 82 }, (_, index) => historyTurn(index));
+    const base = { kind: 'marker', marker: 'branch.base', markerId: 'branch.base' } as const;
+    const users = () => controller.getAgentState(agentId).blocks.filter(block => block.kind === 'user');
+    try {
+      controller.handleTranscript(resetEvent(agentId, emptySnapshot({ items: [historyTurn(0), base, ...turns.slice(1, 81)] }), 1));
+      const release = controller.retainHistoryPreview(agentId, 'history-80');
+      controller.handleTranscript(opsEvent(agentId, [{ op: 'turn.upsert', turn: historyTurn(81) }, { op: 'meta.merge', meta: { activity: 'idle' } }], 2));
+      flushAll();
+      expect(users()).toHaveLength(40);
+      expect(users().filter(user => user.afterBranchBase)).toHaveLength(40);
+      client.getAgentTranscript.mockResolvedValueOnce({ agent_id: agentId, items: turns.slice(2, 42), has_more: true, next_cursor: '2' });
+      expect(await controller.loadOlderMessages(agentId)).toBe(true);
+      expect(users().filter(user => user.afterBranchBase)).toHaveLength(80);
+      client.getAgentTranscript.mockResolvedValueOnce({ agent_id: agentId, items: [historyTurn(0), base, historyTurn(1)], has_more: false });
+      expect(await controller.loadOlderMessages(agentId)).toBe(true);
+      expect(users()).toHaveLength(82);
+      expect(users()[0]?.afterBranchBase).not.toBe(true);
+      expect(controller.getAgentState(agentId).blocks.filter(block => block.kind === 'notice' && block.branchBase)).toHaveLength(1);
+      release();
+    } finally { controller.close(); }
+  });
+
   it('bounds the window while the reader follows the tail, so per-publish work stays flat over hundreds of turns', async () => {
     const { controller, flushAll } = await openTranscriptController();
     const answered = (ordinal: number) => ({ ...historyTurn(ordinal), steps: [{ kind: 'step' as const, stepId: `history-${ordinal}.1`, turnId: `history-${ordinal}`,

@@ -117,7 +117,6 @@ import {
   parseSessionCreateHandoff,
   promptGoalObjective,
   replaceQueuedPrompt,
-  withoutQueuedAttachment,
   removeQueuedAttachment,
   fileMentionFromPathMedia,
   resolveSessionCreateSubmission,
@@ -369,9 +368,9 @@ describe('queued prompt editing', () => {
     const first = { type: 'image' as const, source: { kind: 'url' as const, url: 'https://example.test/first.png' } };
     const second = { type: 'file' as const, file_id: 'file_2', name: 'notes.txt', media_type: 'text/plain', size: 12 };
     const content = [{ type: 'text' as const, text: 'review' }, first, second];
-    expect(withoutQueuedAttachment(content, 0)).toEqual([second]);
-    expect(withoutQueuedAttachment(content, 1)).toEqual([first]);
-    expect(withoutQueuedAttachment([first], 0)).toEqual([]);
+    expect(removeQueuedAttachment(content, 0).media).toEqual([second]);
+    expect(removeQueuedAttachment(content, 1).media).toEqual([first]);
+    expect(removeQueuedAttachment([first], 0).media).toEqual([]);
   });
 
   it('removes structured and presentation attachments in media order while preserving text metadata', () => {
