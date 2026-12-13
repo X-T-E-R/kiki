@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
 import { hostedSearchToolSchema } from '@kiki/protocol';
 import { z } from 'zod';
 
+import type { Message } from '#/kosong/contract/message';
 import type { Tool } from '#/kosong/contract/tool';
 
 const xSearchName = z.enum(['x_search', 'x_keyword_search', 'x_semantic_search', 'x_user_search', 'x_thread_fetch']);
@@ -18,7 +20,7 @@ const hostedSearchInput = z.discriminatedUnion('type', [
         sources: z.array(z.object({ type: z.literal('url'), url: z.string() })).optional(),
       }),
       z.object({ type: z.literal('open_page'), url: z.string().nullish() }),
-      z.object({ type: z.literal('find_in_page'), url: z.string(), pattern: z.string() }),
+      z.object({ type: z.enum(['find', 'find_in_page']), url: z.string(), pattern: z.string() }),
     ]),
   }),
   z.object({
@@ -36,7 +38,21 @@ export function isHostedSearchCall(item: Record<string, unknown>): boolean {
 }
 
 export function projectHostedSearchCall(item: Record<string, unknown>) {
+  if (item['status'] !== undefined && item['status'] !== 'completed') return undefined;
   return hostedSearchInput.safeParse(item).data;
+}
+
+export function hostedSearchOrigin(model: string, baseUrl: string, apiKey: string | null | undefined, headers: Headers, thread?: string, cacheKey?: string): string {
+  const stableHeaders = Array.from(headers).filter(([name]) => name !== 'x-grok-req-id' && name !== 'x-grok-turn-idx');
+  return createHash('sha256').update(JSON.stringify([model, baseUrl, apiKey, stableHeaders, thread, cacheKey])).digest('hex');
+}
+
+const persistedSearch = z.array(z.object({ origin: z.string(), call: hostedSearchInput }));
+
+export function hostedSearchHistory(message: Message, origin: string) {
+  if (message.role !== 'assistant' || message.partial || !message.responsesHostedSearch) return [];
+  const items = persistedSearch.safeParse(message.responsesHostedSearch).data;
+  return items?.filter(item => item.origin === origin).map(item => item.call) ?? [];
 }
 
 export function hostedSearchTools(tools: readonly Tool[], declarations: unknown) {

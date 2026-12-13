@@ -19,6 +19,7 @@ export function guardRequestDelivery(stream: StreamedMessage, enabled: boolean):
     get diagnostics() { return stream.diagnostics; },
     get completionAuthority() { return stream.completionAuthority; },
     get thinkingOnlyRecoveryBlocked() { return stream.thinkingOnlyRecoveryBlocked; },
+    get hostedToolExecuted() { return stream.hostedToolExecuted; },
     commitMessage(message) { stream.commitMessage?.(message); },
     cancel() { return stream.cancel?.(); },
     async *[Symbol.asyncIterator]() {

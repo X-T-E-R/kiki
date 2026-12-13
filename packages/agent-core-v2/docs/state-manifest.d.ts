@@ -2618,6 +2618,10 @@ export interface AgentStateSnapshot {
       parameters: Record<string, unknown>;
       deferred?: true;
     }[];
+    responsesHostedSearch?: readonly /* ResponsesHostedSearchEntry — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+      readonly origin: string;
+      readonly call: Readonly<Record<string, unknown>>;
+    }[];
   } & {
     readonly id?: string;
     readonly providerMessageId?: string;
@@ -9107,6 +9111,10 @@ export interface AgentStateSnapshot {
           description: string;
           parameters: Record<string, unknown>;
           deferred?: true;
+        }[];
+        responsesHostedSearch?: readonly /* ResponsesHostedSearchEntry — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+          readonly origin: string;
+          readonly call: Readonly<Record<string, unknown>>;
         }[];
       } & {
         readonly id?: string;

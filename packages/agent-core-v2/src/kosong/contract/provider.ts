@@ -51,6 +51,7 @@ export interface StreamedMessage {
   readonly completionAuthority?: 'normal';
   readonly continuationToken?: string;
   readonly thinkingOnlyRecoveryBlocked?: boolean;
+  readonly hostedToolExecuted?: boolean;
   commitMessage?(message: Message): void;
   cancel?(): void | Promise<void>;
 }

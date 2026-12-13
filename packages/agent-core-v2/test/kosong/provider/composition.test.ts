@@ -3772,15 +3772,47 @@ describe('Responses hosted search', () => {
       { role: 'tool', toolCallId: call.call_id, content: [{ type: 'text', text: 'result' }], toolCalls: [] },
     ], { onToolCall }, options);
     expect(dispatched).toEqual(['Lookup']);
-    expect(second.message).toEqual({ role: 'assistant', content: [{ type: 'text', text: 'Found it' }], toolCalls: [] });
+    expect(second.message).toMatchObject({ role: 'assistant', content: [{ type: 'text', text: 'Found it' }], toolCalls: [] });
     expect(second.completionAuthority).toBe('normal');
     for (const body of bodies) expect(body).toMatchObject({ store: false, temperature: 0.2, tools: [{ type: 'function', ...lookup, strict: false }, web, x] });
     expect(bodies[1]?.['input']).toEqual([
       ...(bodies[0]!['input'] as unknown[]),
+      webCall,
+      { type: 'custom_tool_call', id: 'xs_1', call_id: 'xs_call_1', name: 'x_semantic_search', input: xCall.input },
       { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Found it', annotations: [] }] },
       { type: 'function_call', name: call.name, call_id: call.call_id, arguments: call.arguments },
       { type: 'function_call_output', call_id: call.call_id, output: [{ type: 'input_text', text: 'result' }] },
     ]);
+  });
+});
+
+describe('Responses committed hosted search', () => {
+  it('replays the committed SSE answer with its searches only on the original thread, model and account', async () => {
+    const web = { type: 'web_search_call', id: 'ws_1', status: 'completed', action: { type: 'search', query: 'q' } };
+    const x = { type: 'custom_tool_call', id: 'xs_1', call_id: 'call_x', name: 'x_search', input: '{"query":"q"}' };
+    const answer = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Answer', annotations: [] }] };
+    const inputs: unknown[][] = [];
+    const provider = (model: string) => new OpenAIResponsesChatProvider({
+      model, clientFactory: auth => new OpenAI({
+        apiKey: auth.apiKey, baseURL: 'https://example.test/v1', maxRetries: 0,
+        fetch: async (url, init) => {
+          inputs.push((await new Request(url, init).json() as { input: unknown[] }).input);
+          const output = [{ ...web, metadata: 'output-only' }, { ...x, created_by: 'server', status: 'completed' }, answer];
+          return new Response(`data: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp', status: 'completed', output } })}\n\n`, { headers: { 'content-type': 'text/event-stream' } });
+        },
+      }),
+    });
+    const options = { threadScopeKey: 'session-1\0main', auth: { apiKey: 'fixture-first' } };
+    const first = await generate(provider('grok-4.7'), '', [], PROBE_HISTORY, undefined, options);
+    expect(JSON.stringify(first.message)).not.toContain('fixture-first');
+    expect(JSON.stringify(first.message)).not.toContain('output-only');
+    const history: Message[] = [...PROBE_HISTORY, structuredClone(first.message), { role: 'user', content: [{ type: 'text', text: 'Sources?' }], toolCalls: [] }];
+    await generate(provider('grok-4.7'), '', [], history, undefined, options);
+    expect(inputs[1]).toEqual([...inputs[0]!, web, x, answer, { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Sources?' }] }]);
+    await generate(provider('grok-4.7'), '', [], history, undefined, { ...options, threadScopeKey: 'session-2\0main' });
+    await generate(provider('grok-4.7'), '', [], history, undefined, { ...options, auth: { apiKey: 'fixture-second' } });
+    await generate(provider('different'), '', [], history, undefined, options);
+    for (const input of inputs.slice(2)) expect(input).toEqual([...inputs[0]!, answer, inputs[1]!.at(-1)]);
   });
 });
 

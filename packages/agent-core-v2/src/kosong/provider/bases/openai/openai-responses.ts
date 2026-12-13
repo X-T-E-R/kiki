@@ -52,7 +52,7 @@ import type { Tool } from '#/kosong/contract/tool';
 import { sanitizeTokenCount, type TokenUsage } from '#/kosong/contract/usage';
 import type { RequestCompression } from '#/kosong/contract/requestCompression';
 import type { ResponsesOutputProjection, ResponsesTransportDiagnostics, ResponsesWebSocketConfig } from '#/kosong/contract/responsesTransport';
-import { hostedSearchTools, isHostedSearchCall, projectHostedSearchCall } from './responses-hosted-search';
+import { hostedSearchHistory, hostedSearchOrigin, hostedSearchTools, isHostedSearchCall, projectHostedSearchCall } from './responses-hosted-search';
 import { ResponsesWebSocketError } from './responses-websocket';
 import { createRequestCompressionFetch, withRequestCompressionDelivery } from '../request-compression';
 import { guardRequestDelivery } from '../request-delivery';
@@ -889,6 +889,7 @@ function convertMessage(
 function projectRepresentableResponseOutput(output: readonly unknown[], model: string, toolConversion: ToolMessageConversion, audioIn: boolean): ResponsesOutputProjection | undefined {
   const expected: Message = { role: 'assistant', content: [], toolCalls: [] };
   let replayOutput: unknown[] | undefined;
+  const hostedCalls: ResponseInputItem[] = [];
   let incremental = true;
   const append = (part: ContentPart): void => {
     const last = expected.content.at(-1);
@@ -907,6 +908,7 @@ function projectRepresentableResponseOutput(output: readonly unknown[], model: s
       if (hosted === undefined) return undefined;
       replayOutput ??= output.slice();
       replayOutput[index] = hosted;
+      hostedCalls.push(hosted);
       continue;
     }
     const allowed = type === 'message' ? ['type', 'id', 'status', 'role', 'content']
@@ -941,7 +943,7 @@ function projectRepresentableResponseOutput(output: readonly unknown[], model: s
       append({ type: 'think', think: text, encrypted: item['encrypted_content'] as string | undefined });
     }
   }
-  return { input: convertMessage(expected, model, toolConversion, audioIn), incremental, replayOutput };
+  return { input: [...hostedCalls, ...convertMessage(expected, model, toolConversion, audioIn)], incremental, replayOutput };
 }
 
 function convertTool(tool: Tool): ResponseToolParam {
@@ -959,6 +961,7 @@ function convertHistoryMessages(
   modelName: string,
   toolMessageConversion: ToolMessageConversion,
   audioIn: boolean,
+  searchOrigin: string,
 ): unknown[] {
   const input: unknown[] = [];
   const pendingToolResultMedia: unknown[] = [];
@@ -978,7 +981,7 @@ function convertHistoryMessages(
     if (msg.role !== 'tool') {
       flushPendingMedia();
     }
-    input.push(...convertMessage(msg, modelName, toolMessageConversion, audioIn));
+    input.push(...hostedSearchHistory(msg, searchOrigin), ...convertMessage(msg, modelName, toolMessageConversion, audioIn));
     if (msg.role === 'tool' && toolMessageConversion === 'extract_text') {
       pendingToolResultMedia.push(
         ...msg.content.filter(isMediaPart).flatMap((part): Record<string, unknown>[] => {
@@ -1011,7 +1014,11 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
   private _completedNormally = false;
   private _continuationBlocked = false;
   private _observedOutput = false;
+  private _hostedToolExecuted = false;
+  private readonly _hostedCalls = new Map<string, ResponseInputItem>();
   private _cancelled = false;
+
+  get hostedToolExecuted(): boolean { return this._hostedToolExecuted; }
 
   get completionAuthority(): 'normal' | undefined {
     return this._completedNormally && !this._continuationBlocked ? 'normal' : undefined;
@@ -1029,6 +1036,7 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
       | undefined,
     private readonly _commitMessage?: (responseId: string, message: Message) => void,
     private readonly _transportDiagnostics: () => ResponsesTransportDiagnostics = sseTransportDiagnostics,
+    private readonly _searchOrigin?: string,
   ) {
     if (isStream) {
       this._controller = (response as { controller?: AbortController }).controller;
@@ -1040,6 +1048,10 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
   }
 
   commitMessage(message: Message): void {
+    const origin = this._searchOrigin;
+    if (origin !== undefined && this._completedNormally && this._hostedCalls.size > 0) {
+      message.responsesHostedSearch = Array.from(this._hostedCalls.values(), call => ({ origin, call }));
+    }
     if (this._id !== null) this._commitMessage?.(this._id, message);
   }
 
@@ -1115,18 +1127,26 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
     this._finishReason = normalized.finishReason;
     this._rawFinishReason = normalized.rawFinishReason;
     const output = readObjectArrayField(response, 'output');
-    for (const item of output ?? []) this._observeOutputItem(item);
+    for (const item of output ?? []) this._observeOutputItem(item, true);
     this._completedNormally = status === 'completed' && incomplete === undefined &&
       readObjectField(response, 'error') === undefined && output !== undefined;
   }
 
-  private _observeOutputItem(item: RawObject): void {
+  private _observeOutputItem(item: RawObject, finalized = false): void {
+    const hosted = isHostedSearchCall(item);
+    if (hosted) {
+      this._hostedToolExecuted = true;
+      if (finalized) {
+        const call = projectHostedSearchCall(item);
+        if (call !== undefined) this._hostedCalls.set(call.type === 'web_search_call' ? `web:${call.id}` : `x:${call.call_id}`, call);
+      }
+    }
     this._observedOutput ||= !['message', 'reasoning'].includes(String(item['type'])) ||
       (readStringField(item, 'encrypted_content')?.length ?? 0) > 0 ||
       (readObjectArrayField(item, 'content') ?? []).some(part =>
         (readStringField(part, 'text')?.length ?? 0) > 0 || (readStringField(part, 'refusal')?.length ?? 0) > 0) ||
       (readObjectArrayField(item, 'summary') ?? []).some(part => (readStringField(part, 'text')?.length ?? 0) > 0);
-    if (item['status'] === 'incomplete' || (!isHostedSearchCall(item) && !['message', 'reasoning', 'function_call'].includes(String(item['type'])))) {
+    if (item['status'] === 'incomplete' || (!hosted && !['message', 'reasoning', 'function_call'].includes(String(item['type'])))) {
       this._continuationBlocked = true;
     }
     if ((readObjectArrayField(item, 'content') ?? []).some(part => part['type'] === 'refusal' && (readStringField(part, 'refusal')?.length ?? 0) > 0)) {
@@ -1136,6 +1156,7 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
 
   private _observeStreamOutput(type: string, event: RawObject): void {
     if (type.startsWith('response.web_search_call.') || type.startsWith('response.custom_tool_call')) {
+      this._hostedToolExecuted = true;
       this._observedOutput = true;
       return;
     }
@@ -1455,7 +1476,7 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
             break;
           }
           case 'response.output_item.done': {
-            this._observeOutputItem(requireObjectField(chunk, 'item', type));
+            this._observeOutputItem(requireObjectField(chunk, 'item', type), true);
             const item = readResponseOutputItem(chunk['item'], `${type}.item`);
             const outputIndex = readNumberField(chunk, 'output_index');
             yield* yieldFinalMessageText(item, outputIndex);
@@ -1581,6 +1602,7 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
       const failure = attachStreamDiagnostics(withTransportRetryDenial(converted, error), diagnostics);
       attachErrorDetails(failure, { responsesTransport: this._transportDiagnostics() });
       if (this._observedOutput) noteExecutedRequestDelivery(failure);
+      if (this._hostedToolExecuted) noteConfirmedRequestExecution(failure);
       if (this._continuationBlocked) attachErrorDetails(failure, { retry: false });
       throw failure;
     } finally {
@@ -1655,16 +1677,7 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
     history: Message[],
     options?: GenerateOptions,
   ): Promise<StreamedMessage> {
-    const input: unknown[] = [];
-
-    const normalizedHistory = normalizeToolCallIdsForProvider(
-      history,
-      OPENAI_RESPONSES_TOOL_CALL_ID_POLICY,
-    );
-    input.push(
-      ...convertHistoryMessages(normalizedHistory, this._model, this._toolMessageConversion, this._audioIn),
-    );
-
+    const normalizedHistory = normalizeToolCallIdsForProvider(history, OPENAI_RESPONSES_TOOL_CALL_ID_POLICY);
     let kwargs: Record<string, unknown> = { ...this._generationKwargs };
 
     if (options?.cacheKey !== undefined) {
@@ -1734,9 +1747,12 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
 
     let transportDiagnostics = sseTransportDiagnostics;
     try {
-      const client = this._createClient(
-        mergeProviderRequestAuth(options?.auth, options?.headers),
-      );
+      const auth = mergeProviderRequestAuth(options?.auth, options?.headers);
+      const client = this._createClient(auth);
+      const headers = finalizeProviderRequestHeaders(mergeRequestHeaders(this._defaultHeaders, undefined, auth?.headers), auth);
+      const searchOrigin = hostedSearchOrigin(this._model, client.baseURL ?? this._baseUrl, auth?.apiKey ?? client.apiKey ?? this._apiKey,
+        headers, options?.threadScopeKey, options?.cacheKey);
+      const input = convertHistoryMessages(normalizedHistory, this._model, this._toolMessageConversion, this._audioIn, searchOrigin);
       const wireTools = [...tools.map(convertTool), ...hostedSearchTools(tools, options?.requestParams?.['tools'])];
       const createParams: Record<string, unknown> = {
         model: this._model,
@@ -1799,8 +1815,6 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
       let fallbackTransportDiagnostics: ResponsesTransportDiagnostics | undefined;
       if (transport !== undefined && webSocketConfig !== undefined &&
         matchesProviderTarget(`${client.baseURL.replace(/\/$/, '')}/responses`, webSocketConfig.targets)) {
-        const auth = mergeProviderRequestAuth(options?.auth, options?.headers);
-        const headers = finalizeProviderRequestHeaders(mergeRequestHeaders(this._defaultHeaders, undefined, auth?.headers), auth);
         const codexCompatible = options?.requestIdentity?.responsesClientMetadata !== undefined &&
           options.requestIdentity.suppressIdentity !== true;
         let wsCreateParams = createParams;
@@ -1842,7 +1856,8 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
           return guardRequestDelivery(new OpenAIResponsesStreamedMessage(response, true, this._convertErrorHook,
             options?.responsesAuxiliaryNonCommitting === true
               ? undefined
-              : (id, message) => transport.commitResponse(id, convertMessage(message, this._model, this._toolMessageConversion, this._audioIn)), transportDiagnostics), true);
+              : (id, message) => transport.commitResponse(id, [...hostedSearchHistory(message, searchOrigin),
+                ...convertMessage(message, this._model, this._toolMessageConversion, this._audioIn)]), transportDiagnostics, searchOrigin), true);
         } catch (error) {
           if (isAbortError(error)) throw error;
           if (!(error instanceof ResponsesWebSocketError && error.safeHttpFallback)) {
@@ -1878,7 +1893,7 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
             })
           : responsePromise;
       });
-      return guardRequestDelivery(new OpenAIResponsesStreamedMessage(response, this._stream, this._convertErrorHook, undefined, transportDiagnostics), this._guardDelivery);
+      return guardRequestDelivery(new OpenAIResponsesStreamedMessage(response, this._stream, this._convertErrorHook, undefined, transportDiagnostics, searchOrigin), this._guardDelivery);
     } catch (error: unknown) {
       const diagnostics: StreamDiagnostics | undefined = this._stream ? {
         ...createStreamDiagnostics(),

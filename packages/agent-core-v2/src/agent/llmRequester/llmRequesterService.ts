@@ -36,6 +36,7 @@ import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle'
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentStateService } from '#/agent/state/agentState';
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
+import { IAgentToolPolicyService } from '#/agent/toolPolicy/toolPolicy';
 import { CALL_TOOL_NAME, IAgentToolSelectService } from '#/agent/toolSelect/toolSelect';
 import { IAgentMediaResolverService } from '#/agent/media/mediaResolver';
 import { IAgentUsageService } from '#/agent/usage/usage';
@@ -410,6 +411,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     @IAgentContextProjectorService private readonly projector: IAgentContextProjectorService,
     @IAgentTokenCountingService private readonly tokenCounting: IAgentTokenCountingService,
     @IAgentToolRegistryService private readonly tools: IAgentToolRegistryService,
+    @IAgentToolPolicyService private readonly toolPolicy: IAgentToolPolicyService,
     @IAgentToolSelectService private readonly toolSelect: IAgentToolSelectService,
     @IAgentMediaResolverService private readonly mediaResolver: IAgentMediaResolverService,
     @IAgentProfileService private readonly profile: IAgentProfileService,
@@ -1044,12 +1046,16 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
             }
           }
         }
+        const declaredTools = params.requestParams?.['tools'] ?? request.model.requestParams?.['tools'];
         const requestParams: ModelRequestParams & {
           readonly attribution: typeof attribution;
           readonly preBaselinePatch?: PreBaselineRequestPatch;
           readonly streamTaps?: readonly LLMStreamTapObserver[];
         } = {
           ...params,
+          requestParams: request.model.protocol === 'openai_responses' && Array.isArray(declaredTools)
+            ? { ...params.requestParams, tools: declaredTools.filter(tool => this.toolPolicy.isToolActive(tool.type)) }
+            : params.requestParams,
           preBaselinePatch: appliedPreBaselinePatch,
           streamTaps: extensions?.activeStreamTaps(),
           unmarkedOpaquePolicy,

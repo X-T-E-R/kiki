@@ -36,6 +36,7 @@ interface MutableMessage {
   role: ContextMessage['role'];
   content: ContentPart[];
   toolCalls: ToolCall[];
+  responsesHostedSearch?: ContextMessage['responsesHostedSearch'];
   toolCallId?: string;
   isError?: boolean;
   note?: string;
@@ -97,8 +98,11 @@ export function createContextTranscriptReducer(): ContextTranscriptReducer {
       removeEntry(transcript, entry);
       removeEntry(logical, entry);
     },
-    sealOpenAssistant: () => {
-      if (openEntry !== undefined) openEntry.message.partial = undefined;
+    sealOpenAssistant: (search?: ContextMessage['responsesHostedSearch']) => {
+      if (openEntry !== undefined) {
+        openEntry.message.partial = undefined;
+        if (search !== undefined) openEntry.message.responsesHostedSearch = search;
+      }
       openEntry = undefined;
     },
     pushToolMessage: (message: ContextMessage, time: number | undefined, source?: ContextMessageSource) => {
@@ -284,6 +288,7 @@ function toMutableEntry(message: ContextMessage, time: number | undefined): Muta
       role: message.role,
       content: [...message.content],
       toolCalls: Array.isArray(message.toolCalls) ? [...message.toolCalls] : [],
+      responsesHostedSearch: message.responsesHostedSearch,
       ...(message.toolCallId !== undefined ? { toolCallId: message.toolCallId } : {}),
       ...(message.isError !== undefined ? { isError: message.isError } : {}),
       ...(message.note !== undefined ? { note: message.note } : {}),
