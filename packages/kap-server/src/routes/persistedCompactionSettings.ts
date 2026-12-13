@@ -279,6 +279,8 @@ export async function readPersistedContextStrategy(
   }
   const config = core.accessor.get(IConfigService).get<LoopControl>('loopControl');
   const shadow = config?.relayShadow === true;
+  const isMain = agentId === MAIN_AGENT_ID;
+  if (isMain && overrides.contextStrategyOverride !== null) return { strategy: overrides.contextStrategyOverride, source: 'session', shadow };
   const bound = profile?.boundProfile;
   const modelAlias = profile?.modelAlias ?? metadata?.model;
   const models = core.accessor.get(IModelService);
@@ -302,14 +304,11 @@ export async function readPersistedContextStrategy(
     ? undefined
     : resolveModelProfileEntry(bound?.modelProfiles, resolvedModelId, (id) => models.resolveId(id));
   const profileStrategy = entry?.contextStrategy ?? bound?.contextStrategy;
-  if (agentId !== MAIN_AGENT_ID) {
-    if (profileStrategy !== undefined) return { strategy: profileStrategy, source: 'profile', shadow };
-    if (modelStrategy !== undefined) return { strategy: modelStrategy, source: 'model', shadow };
-    return { strategy: config?.subagentContextStrategy ?? 'summarize', source: 'subagent', shadow };
-  }
-  if (overrides.contextStrategyOverride !== null) return { strategy: overrides.contextStrategyOverride, source: 'session', shadow };
   if (profileStrategy !== undefined) return { strategy: profileStrategy, source: 'profile', shadow };
   if (modelStrategy !== undefined) return { strategy: modelStrategy, source: 'model', shadow };
+  if (!isMain && metadata?.labels?.['branch'] !== 'true') {
+    return { strategy: config?.subagentContextStrategy ?? 'summarize', source: 'subagent', shadow };
+  }
   if (config?.contextStrategy !== undefined) return { strategy: config.contextStrategy, source: 'global', shadow };
   return { strategy: 'summarize', source: 'default', shadow };
 }

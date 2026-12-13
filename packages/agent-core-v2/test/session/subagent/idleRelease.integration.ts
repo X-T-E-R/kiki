@@ -9,7 +9,96 @@ import {
   IAgentRuntimeService, IAgentScopeContext, IAppendLogStore, IConfigService, IThreadMailboxStore,
   ISessionDispatchService, ISessionManager, AGENT_WIRE_RECORD_KEY, type WireRecord,
 } from '#/index';
+import { IAgentModelSwitchService } from '#/agent/modelSwitch/modelSwitch';
+import { IAgentPromptService } from '#/agent/prompt/prompt';
+import { ISessionExecutionControl } from '#/session/executionControl/executionControl';
+import { ISessionSubagentService } from '#/session/subagent/subagent';
+import { SUBAGENT_RELEASE_GRACE_MS, isReleasable } from '#/session/subagent/subagentService';
+import { deferred } from '../../deferred';
 import { stubClientIdentity } from '../../app/bootstrap/stubs';
+
+it('retains a branch through a queued and preparing switch alone but evicts idle branches', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'branch-switch-'));
+  const workDir = join(home, 'project');
+  try {
+    await mkdir(workDir);
+    await writeFile(join(home, 'config.toml'), `default_model = "old"
+[providers.stub]
+type = "openai"
+api_key = "stub"
+[models.old]
+provider = "stub"
+model = "old"
+max_context_size = 200000
+[models.new]
+provider = "stub"
+model = "new"
+max_context_size = 200000
+`);
+    const { app } = bootstrap({ homeDir: home, osHomeDir: home, cwd: workDir, clientIdentity: stubClientIdentity, env: {} },
+      logSeed(resolveLoggingConfig({ homeDir: home, env: {} })));
+    const gate = deferred<void>();
+    try {
+      await app.accessor.get(IConfigService).ready;
+      const sessions = app.accessor.get(ISessionManager);
+      const session = await sessions.create({ workDir, mainAgentBinding: { profile: 'agent', model: 'old' } });
+      const lifecycle = session.accessor.get(IAgentLifecycleService);
+      const parent = await lifecycle.create({ agentId: 'main' });
+      const branch = () => lifecycle.create({ delegator: { kind: 'agent', agentId: parent.id },
+        labels: { branch: 'true' }, binding: { profile: 'agent', model: 'old' } });
+      const switching = await branch();
+      const idle = await branch();
+      const control = session.accessor.get(ISessionExecutionControl);
+      await control.pause({ operationId: 'pause' });
+      await vi.waitFor(() => { expect(control.isDurablyPaused()).toBe(true); });
+      const prompts = switching.accessor.get(IAgentPromptService);
+      const operationId = 'switch-only';
+      const receipt = await prompts.switchModel({ operationId, model: 'new', mode: 'fresh' });
+      expect(receipt.state).toBe('pending');
+      expect(prompts.list()).toMatchObject({ active: undefined, launching: undefined, pending: [] });
+      const releases = session.accessor.get(ISessionSubagentService);
+      const advanceGrace = (...ids: string[]) => {
+        const leases = ids.map(id => releases.retain(id));
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        try {
+          for (const lease of leases) lease.dispose();
+          vi.advanceTimersByTime(SUBAGENT_RELEASE_GRACE_MS - 1);
+          for (const id of ids) expect(lifecycle.get(id)).toBeDefined();
+          vi.advanceTimersByTime(1);
+        } finally {
+          vi.useRealTimers();
+        }
+      };
+      advanceGrace(switching.id, idle.id);
+      expect(lifecycle.get(idle.id)).toBeUndefined();
+      expect(lifecycle.get(switching.id)).toBe(switching);
+      const entered = deferred<void>();
+      switching.accessor.get(IAgentModelSwitchService).hooks.onDidCommitContextWindow.register('wait-for-switch', async (_, next) => {
+        entered.resolve();
+        await gate.promise;
+        await next();
+      });
+      await control.resume({ operationId: 'resume', pauseOperationId: 'pause' });
+      await entered.promise;
+      expect(prompts.getModelSwitch(operationId)?.state).toBe('preparing');
+      expect(isReleasable(switching)).toBe(false);
+      advanceGrace(switching.id);
+      expect(lifecycle.get(switching.id)).toBe(switching);
+      gate.resolve();
+      await vi.waitFor(() => { expect(isReleasable(switching)).toBe(true); });
+      expect(prompts.getModelSwitch(operationId)?.state).toBe('completed');
+      advanceGrace(switching.id);
+      expect(lifecycle.get(switching.id)).toBeUndefined();
+      await sessions.close(session.id);
+    } finally {
+      gate.resolve();
+      await app.accessor.get(IThreadMailboxStore).close();
+      await app.dispose();
+    }
+  } finally {
+    await rm(home, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
+  }
+}, 60_000);
 
 it('releases completed siblings while their parent stays live and resumes their durable conversation', async () => {
   const home = await mkdtemp(join(tmpdir(), 'child-release-'));

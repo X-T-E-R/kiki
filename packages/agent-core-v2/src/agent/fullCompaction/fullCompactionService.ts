@@ -630,17 +630,16 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     }
     const config = this.appConfig.get<LoopControl>('loopControl');
     const shadow = config?.relayShadow === true;
+    const isMain = this.scope.agentId === 'main';
+    const override = isMain ? this.states.get(contextStrategyOverrideKey) : null;
+    if (override !== null) return { strategy: override, source: 'session', shadow };
     const profileStrategy = this.profile.resolveContextStrategy?.();
+    if (profileStrategy !== undefined) return { strategy: profileStrategy, source: 'profile', shadow };
     const modelStrategy = this.profile.resolveModelContextStrategy?.();
-    if (this.scope.agentId !== 'main') {
-      if (profileStrategy !== undefined) return { strategy: profileStrategy, source: 'profile', shadow };
-      if (modelStrategy !== undefined) return { strategy: modelStrategy, source: 'model', shadow };
+    if (modelStrategy !== undefined) return { strategy: modelStrategy, source: 'model', shadow };
+    if (!isMain && this.scope.isBranch !== true) {
       return { strategy: config?.subagentContextStrategy ?? 'summarize', source: 'subagent', shadow };
     }
-    const override = this.states.get(contextStrategyOverrideKey);
-    if (override !== null) return { strategy: override, source: 'session', shadow };
-    if (profileStrategy !== undefined) return { strategy: profileStrategy, source: 'profile', shadow };
-    if (modelStrategy !== undefined) return { strategy: modelStrategy, source: 'model', shadow };
     if (config?.contextStrategy !== undefined) return { strategy: config.contextStrategy, source: 'global', shadow };
     return { strategy: 'summarize', source: 'default', shadow };
   }

@@ -33,6 +33,9 @@ import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStor
 import { IFileSystemStorageService } from '#/persistence/interface/storage';
 import { InMemoryStorageService } from '#/persistence/backends/memory/inMemoryStorageService';
 import { IOptionalCapabilityPolicy } from '#/app/optionalCapability/policy';
+import { OptionalCapabilityPolicyService } from '#/app/optionalCapability/policyService';
+import { IFlagService } from '#/app/flag/flag';
+import { stubFlag } from '../../app/flag/stubs';
 import { IAgentMcpService } from '#/agent/mcp/mcp';
 import { AgentMcpService, readPersistedSessionMcpToolPredicate } from '#/agent/mcp/mcpService';
 import { ISessionMcpHandle } from '#/session/mcp/sessionMcpHandle';
@@ -261,6 +264,7 @@ describe('AgentMcpService', () => {
     computerEnabled = undefined;
     ix.stub(IConfigService, {
       get: <T>(domain: string) => (domain === COMPUTER_CONFIG_SECTION ? { usagePreference: computerPreference, ...(computerEnabled === undefined ? {} : { enabled: computerEnabled }) } : undefined) as T,
+      origins: () => ({}),
       onDidSectionChange: Event.None as Event<ConfigSectionChangedEvent>,
     });
     attachmentStore = { materialize: async () => undefined };
@@ -296,6 +300,7 @@ describe('AgentMcpService', () => {
     isBaselineServer: (name: string) => boolean = () => true,
     options: {
       readonly registryEntries?: readonly McpRegistryEntry[];
+      readonly toolOverride?: ProfileData['toolOverride'];
       readonly pluginEntries?: IPluginService['mcpServerEntries'];
       readonly registryError?: Error;
       readonly store?: Partial<IAtomicDocumentStore>;
@@ -340,7 +345,7 @@ describe('AgentMcpService', () => {
     }
     ix.stub(IAgentProfileService, {
       getModelProviderType: () => profileProviderType,
-      data: () => ({ modelCapabilities: UNKNOWN_CAPABILITY, thinkingLevel: '', systemPrompt: '' }),
+      data: () => ({ modelCapabilities: UNKNOWN_CAPABILITY, thinkingLevel: '', systemPrompt: '', toolOverride: options.toolOverride }),
     } satisfies Partial<IAgentProfileService>);
     ix.stub(ISessionMediaStore, {
       materialize: (input: SessionMediaMaterializeInput) => attachmentStore.materialize(input),
@@ -1128,6 +1133,36 @@ describe('AgentMcpService', () => {
     expect(registry.resolve('mcp__kiki-computer__echo')).toBeUndefined();
     sections.fire({ domain: COMPUTER_CONFIG_SECTION, source: 'set', value: { enabled: true }, previousValue: { enabled: true } });
     expect(registry.resolve('mcp__kiki-computer__echo')).toBeUndefined();
+  });
+
+  it.each([
+    { agentId: 'main', parentAgentId: undefined, isBranch: false, taskGrant: true, allowedWhenOff: false },
+    { agentId: 'branch', parentAgentId: 'main', isBranch: true, taskGrant: true, allowedWhenOff: false },
+    { agentId: 'branch-plain', parentAgentId: 'main', isBranch: true, taskGrant: false, allowedWhenOff: false },
+    { agentId: 'worker', parentAgentId: 'main', isBranch: false, taskGrant: true, allowedWhenOff: true },
+  ])('applies session computer toggles and task grants to $agentId', async ({ agentId, parentAgentId, isBranch, taskGrant, allowedWhenOff }) => {
+    const sessionId = 'mcp-test-session';
+    const manager = new FakeMcpManager();
+    const client = fakeMcpClient();
+    manager.setResolved('kiki-computer', client, await discoverTools(client));
+    ix.stub(IAgentScopeContext, { agentId, parentAgentId, isBranch });
+    ix.stub(IFlagService, stubFlag());
+    ix.stub(IBootstrapService, {});
+    ix.stub(IAtomicDocumentStore, { get: async () => undefined, set: async () => undefined });
+    ix.set(IOptionalCapabilityPolicy, new SyncDescriptor(OptionalCapabilityPolicyService));
+    const policy = ix.get(IOptionalCapabilityPolicy);
+    policy.noteComputerServers([{ name: 'kiki-computer', ...manager.configOf('kiki-computer') }]);
+    await policy.setChoice(sessionId, 'computer', 'off');
+    const toolOverride = taskGrant ? { tools: ['mcp__kiki-computer__*'] } : undefined;
+    const service = createService(manager, undefined, undefined, { sessionId, toolOverride });
+    await service.waitForInitialLoad();
+    manager.connect('kiki-computer');
+    const registered = () => ix.get(IAgentToolRegistryService).resolve('mcp__kiki-computer__echo') !== undefined;
+    expect(registered()).toBe(allowedWhenOff);
+    await policy.setChoice(sessionId, 'computer', 'on');
+    expect(registered()).toBe(true);
+    await policy.setChoice(sessionId, 'computer', 'off');
+    expect(registered()).toBe(allowedWhenOff);
   });
 
   it('unloads computer tools when optional policy closes, refuses a stale call, and releases the agent lease on dispose', async () => {

@@ -223,6 +223,7 @@ describe('optional capability review follow-up', () => {
         },
       },
       mailboxController: new AbortController(),
+      terminalWatches: new Map(),
       ensureRecovery: async () => undefined,
       sessions: { get: async (id: string) => ({ id, workspaceId: 'open' }) },
     }) as ThreadCommunicationService;

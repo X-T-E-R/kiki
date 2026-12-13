@@ -4,7 +4,7 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { AutoCompactStatus, AutoCompactWriteResult, ContextStrategyStatus } from '@kiki/protocol';
-import { getLiveSessionById, IAgentLifecycleService, IAgentProfileService, ISessionManager } from '@kiki/agent-core-v2';
+import { getLiveSessionById, IAgentLifecycleService, IAgentProfileService, IConfigService, ISessionManager } from '@kiki/agent-core-v2';
 import { autoCompactOverrideKey } from '@kiki/agent-core-v2/agent/fullCompaction/autoCompactOps';
 import { IAgentStateService } from '@kiki/agent-core-v2/agent/state/agentState';
 
@@ -47,6 +47,7 @@ describe('automatic compaction REST contract', () => {
     await writeFile(join(home, 'config.toml'), config);
     await mkdir(join(home, 'agents'), { recursive: true });
     await writeFile(join(home, 'agents', 'custom.md'), '---\nname: custom\ndescription: Custom agent\n---\n\nYou are helpful.\n');
+    await writeFile(join(home, 'agents', 'choice.md'), '---\nname: choice\ndescription: Explicit choice\ncontext_strategy: summarize\n---\n\nYou are helpful.\n');
     server = await startServer({
       hostIdentity: TEST_HOST_IDENTITY, host: '127.0.0.1', port: 0,
       homeDir: home, logLevel: 'silent',
@@ -174,6 +175,47 @@ describe('automatic compaction REST contract', () => {
     const strategy = await request<ContextStrategyStatus>(`/api/sessions/${id}/agents/main/context-strategy?observe=true`);
     expect(strategy.code, strategy.msg).toBe(0);
     expect(strategy.data).toMatchObject({ strategy: 'fresh', source: 'session' });
+  });
+
+  it.each([
+    { source: 'default', strategy: 'summarize' },
+    { source: 'global', strategy: 'auto' },
+    { source: 'model', strategy: 'fresh' },
+    { source: 'profile', strategy: 'summarize' },
+  ] as const)('resolves $source context strategy for main, branch and worker while live and cold', async ({ source, strategy }) => {
+    const core = server!.core;
+    if (source !== 'default') {
+      await core.accessor.get(IConfigService).set('loopControl', { contextStrategy: 'auto', subagentContextStrategy: 'fresh', relayShadow: true });
+    }
+    if (source === 'model' || source === 'profile') {
+      const model = await request<{ revision: string }>('/api/models/test');
+      const updated = await request('/api/models/test', 'PATCH', { base_revision: model.data.revision, context_strategy: 'fresh' });
+      expect(updated.code, updated.msg).toBe(0);
+    }
+    const profile = source === 'profile' ? 'choice' : 'custom';
+    const id = await create(profile);
+    const branch = await request<{ agent_id: string }>(`/api/sessions/${id}:branch`, 'POST', {});
+    expect(branch.code, branch.msg).toBe(0);
+    const live = getLiveSessionById(core.accessor, id)!;
+    const worker = await live.accessor.get(IAgentLifecycleService).create({
+      delegator: { kind: 'agent', agentId: 'main' }, binding: { profile, model: 'test' },
+    });
+    const path = (agentId: string) => `/api/sessions/${id}/agents/${agentId}/context-strategy`;
+    const observe = () => Promise.all(['main', branch.data.agent_id, worker.id].map(async (agentId) => {
+      const result = await request<ContextStrategyStatus>(`${path(agentId)}?observe=true`);
+      expect(result.code, result.msg).toBe(0);
+      return result.data;
+    }));
+    const conversation = { strategy, source, shadow: source !== 'default' };
+    const workerChoice = source === 'default' || source === 'global'
+      ? { strategy: source === 'default' ? 'summarize' : 'fresh', source: 'subagent', shadow: source !== 'default' }
+      : conversation;
+    const expected = [conversation, conversation, workerChoice];
+    expect.soft(await observe()).toEqual(expected);
+    expect((await request(path(branch.data.agent_id), 'PATCH', { strategy: 'fresh' })).code).toBe(40001);
+    await core.accessor.get(ISessionManager).close(id);
+    expect(await observe()).toEqual(expected);
+    expect(getLiveSessionById(core.accessor, id)).toBeUndefined();
   });
 
   it('keeps a child Agent override separate even when it uses the parent model', async () => {
