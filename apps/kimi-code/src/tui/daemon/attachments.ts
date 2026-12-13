@@ -18,7 +18,6 @@ export interface DaemonFileAttachment {
 }
 
 export interface DaemonAttachmentRefresher {
-  checkOwner?(attachment: MediaAttachment | DaemonFileAttachment): void;
   refreshMedia(attachment: MediaAttachment): Promise<void>;
   refreshFile(attachment: DaemonFileAttachment): Promise<void>;
 }
@@ -93,7 +92,6 @@ export async function prepareDaemonPrompt(
   }
   pushSegmentText(segments, text.slice(cursor));
   if (selections.size === 0) return undefined;
-  for (const { attachment } of selections.values()) refresher.checkOwner?.(attachment);
 
   await Promise.all(
     [...selections.values()].flatMap((selection) =>

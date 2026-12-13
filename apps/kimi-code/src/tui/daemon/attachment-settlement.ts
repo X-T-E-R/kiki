@@ -22,6 +22,7 @@ export interface AttachmentSettlementIdentity {
   readonly promptId?: string;
   readonly turnId?: string;
   readonly promptState?: PromptStatus;
+  readonly seenQueued?: boolean;
 }
 
 export type AttachmentSettlementProjection = 'pending' | 'active' | 'terminal';
@@ -51,6 +52,9 @@ export function projectAttachmentSettlement(
   // A delivered steer can carry the client prompt ID only as its turn-owned message ID.
   const user = view.blocks.find((block) => block.kind === 'user' &&
     (block.promptId === promptId || (block.promptId === undefined && block.turnId !== undefined && block.userMessageId === promptId)));
-  if (user?.kind !== 'user') return identity.promptState === undefined ? 'pending' : 'active';
+  if (user?.kind !== 'user') {
+    if (identity.seenQueued) return 'terminal';
+    return identity.promptState === undefined ? 'pending' : 'active';
+  }
   return user.promptStatus === undefined && user.steerStatus === undefined ? 'terminal' : 'active';
 }

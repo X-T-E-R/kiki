@@ -5469,12 +5469,61 @@ describe('SessionController transcript authority', () => {
     fresh.controller.close();
   });
 
-  it('holds and releases a queued prompt for editing over the wire', async () => {
+  it('holds and releases a queued prompt for editing over the wire, allowing release during resync', async () => {
     const { controller, client } = await openTranscriptController();
     await expect(controller.holdQueued('p1', true)).resolves.toBe(true);
-    await controller.holdQueued('p1', false);
+    const pendingResync = Promise.withResolvers<SessionSnapshotResponse>();
+    client.snapshot.mockReturnValueOnce(pendingResync.promise);
+    const resync = controller.resync();
+    await expect(controller.holdQueued('p1', true)).rejects.toThrow(RESYNC_PAUSED_ERROR);
+    await expect(controller.holdQueued('p1', false)).resolves.toBe(true);
     expect(client.holdPrompt).toHaveBeenNthCalledWith(1, 'session_test', 'p1', { held: true });
     expect(client.holdPrompt).toHaveBeenNthCalledWith(2, 'session_test', 'p1', { held: false });
+    pendingResync.resolve(snapshot());
+    await resync;
+    controller.close();
+  });
+
+  it('adopts explicit snapshot ephemeral flag and notifies on live connection close without firing on resync replace', async () => {
+    const closed: Array<string | undefined> = [];
+    const reconnected = vi.fn();
+    let emit: ((signal: SessionViewSignal) => void) | undefined;
+    const view: SessionViewFacade = {
+      ...fakeView({}, {}),
+      snapshot: vi.fn(async () => ({ ...snapshot(), session: { ...session, ephemeral: true } })),
+      subscribe: vi.fn((_input, onSignal) => {
+        emit = onSignal;
+        return {
+          close: () => { onSignal({ type: 'status', status: 'closed', generation: 0, detail: 'replaced' }); },
+          setTranscriptGrades: vi.fn(),
+          updateSessionCursor: vi.fn(),
+          updateTranscriptCursor: vi.fn(),
+          restart: vi.fn(),
+          nudge: vi.fn(),
+        };
+      }),
+    };
+    const client = {
+      listDurableIngress: vi.fn(),
+      submitPrompt: vi.fn(async () => ({
+        prompt_id: 'temp', user_message_id: 'm-temp', status: 'running',
+        content: [{ type: 'text', text: 'temp' }], created_at: FIXED_AT,
+      })),
+    };
+    const controller = new SessionController(client as unknown as KikiClient, view, 'session_test', {
+      onConnectionClosed: (detail) => { closed.push(detail); },
+      onReconnected: reconnected,
+    });
+    await controller.open();
+    await controller.resync();
+    expect(closed).toEqual([]);
+    emit?.({ type: 'ready', currentSessionCursor: { seq: 1, epoch: 'epoch-1' }, reconnected: true, generation: 1 });
+    expect(reconnected).toHaveBeenCalledOnce();
+    emit?.({ type: 'status', status: 'closed', generation: 1, detail: 'Socket closed' });
+    expect(closed).toEqual(['Socket closed']);
+    await controller.sendPrompt({ text: 'temp' });
+    expect(client.listDurableIngress).not.toHaveBeenCalled();
+    expect(client.submitPrompt).toHaveBeenCalledWith('session_test', expect.objectContaining({ admission: undefined }));
     controller.close();
   });
 

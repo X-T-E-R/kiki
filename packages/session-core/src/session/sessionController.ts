@@ -681,18 +681,30 @@ export class SessionController {
   >();
   private ephemeralHint: boolean | undefined;
   private persistenceHint: 'temporary' | 'saved' | 'unknown' | undefined;
+  private readonly onConnectionClosed?: (detail?: string) => void;
+  private readonly onReconnected?: () => void;
 
   constructor(
     client: SessionTransport,
     private readonly view: SessionViewFacade,
     sessionId: string,
-    options: { scopeId?: string; scheduler?: PublicationScheduler; rewriteResetTimeoutMs?: number; ephemeral?: boolean; persistenceHint?: 'temporary' | 'saved' | 'unknown' } = {},
+    options: {
+      scopeId?: string;
+      scheduler?: PublicationScheduler;
+      rewriteResetTimeoutMs?: number;
+      ephemeral?: boolean;
+      persistenceHint?: 'temporary' | 'saved' | 'unknown';
+      onConnectionClosed?: (detail?: string) => void;
+      onReconnected?: () => void;
+    } = {},
   ) {
     this.client = client;
     this.sessionId = sessionId;
     this.submissionKey = captureSubmissionKey(sessionId, options.scopeId);
     this.ephemeralHint = options.ephemeral;
     this.persistenceHint = options.persistenceHint ?? (options.ephemeral === undefined ? 'unknown' : options.ephemeral ? 'temporary' : 'saved');
+    this.onConnectionClosed = options.onConnectionClosed;
+    this.onReconnected = options.onReconnected;
     this.scheduler = options.scheduler ?? browserScheduler;
     this.usesBrowserScheduler = options.scheduler === undefined;
     this.visibilityDocument = this.usesBrowserScheduler ? browserVisibilityDocument() : undefined;
@@ -1908,8 +1920,12 @@ export class SessionController {
     this.connectionGeneration = signal.generation;
     switch (signal.type) {
       case 'status':
-        if (signal.status !== 'open') this.handleWsDrop();
-        else if (this.viewHandle !== undefined) this.viewAttachPending = true;
+        if (signal.status !== 'open') {
+          this.handleWsDrop();
+          if (signal.status === 'closed') this.onConnectionClosed?.(signal.detail);
+        } else if (this.viewHandle !== undefined) {
+          this.viewAttachPending = true;
+        }
         return;
       case 'snapshot': {
         if (this.bootstrapOpening?.attachment !== this.viewAttachment) return;
@@ -1947,6 +1963,7 @@ export class SessionController {
             if (this.hasTranscriptBaseline(agentId)) this.settleRefresh(agentId);
           }
         }
+        if (signal.reconnected) this.onReconnected?.();
         if (this.resyncInFlight) return;
         if (this.shell.cursor.epoch !== undefined && signal.currentSessionCursor.epoch !== this.shell.cursor.epoch) {
           this.handleSubscribeRejected(signal.generation);
@@ -2239,6 +2256,7 @@ export class SessionController {
    * runtime state (in-flight turn, binding), so it spans both records.
    */
   private applyTranscriptShellSnapshot(snapshot: SessionSnapshotResponse): SessionViewState {
+    if (snapshot.session.ephemeral !== undefined) this.setEphemeralHint(snapshot.session.ephemeral);
     return { ...applyTranscriptShell(this.sessionId, snapshot, this.sessionView()), snapshotSubagents: this.mergeRosterRows(snapshot) };
   }
 
@@ -6008,7 +6026,7 @@ export class SessionController {
    */
   async holdQueued(promptId: string, held: boolean, agentId = MAIN_AGENT_ID): Promise<boolean> {
     if (this.client.holdPrompt === undefined) return false;
-    assertSessionWritable(this.shell);
+    if (held) assertSessionWritable(this.shell);
     await this.client.holdPrompt(this.sessionId, promptId, { held }, ...branchTarget(agentId));
     return true;
   }

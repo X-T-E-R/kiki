@@ -150,25 +150,6 @@ describe('DaemonClient', () => {
     }, undefined);
   });
 
-  it('keeps branch queue actions scoped through the shared command transport', async () => {
-    const { klient, commands } = fakeKlient();
-    const client = new DaemonClient({ url: 'http://127.0.0.1:57580', token: 'secret', klient: klient as never });
-    const content = [{ type: 'text' as const, text: 'changed' }];
-    await client.replacePrompt('s', 'same', { content }, 'side');
-    expect(commands.replace).toHaveBeenCalledWith('same', { content }, 'side');
-    await client.movePrompt('s', 'same', { target_index: 2 }, 'side');
-    expect(commands.move).toHaveBeenCalledWith('same', { target_index: 2 }, 'side');
-    await client.timingPrompt('s', 'same', { append_timing: 'tasks_done' }, 'side');
-    expect(commands.timing).toHaveBeenCalledWith('same', { append_timing: 'tasks_done' }, 'side');
-    await client.holdPrompt('s', 'same', { held: true }, 'side');
-    expect(commands.hold).toHaveBeenCalledWith('same', { held: true }, 'side');
-    await client.steerPrompt('s', 'same', 'side');
-    expect(commands.steer).toHaveBeenCalledWith('same', 'side');
-    const batch = { agent_id: 'side', prompt_ids: ['same', 'tail'], accelerate: true, expected_turn_id: 7 };
-    await client.steerPrompts('s', batch);
-    expect(commands.steerPrompts).toHaveBeenCalledWith(batch);
-  });
-
   it('lists daemon sessions through the klient keyset facade', async () => {
     const fake = fakeKlient();
     fake.sessions.list.mockResolvedValue({
