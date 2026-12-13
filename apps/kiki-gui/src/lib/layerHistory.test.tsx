@@ -11,7 +11,7 @@ import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 
-import { useHostBackBridge, useLayerHistory } from './layerHistory';
+import { dismissLayerThen, useHostBackBridge, useLayerHistory } from './layerHistory';
 import { registerOverlay } from './uiBusy';
 
 function Layer({ id, open, onClose }: { id: string; open: boolean; onClose: (id: string) => void }) {
@@ -75,6 +75,23 @@ it('pushes one entry carrying the route state and consumes it on an in-app close
   await settle();
   expect(state()).toEqual(base);
   expect(onClose).not.toHaveBeenCalled();
+});
+
+it('replaces the underlying agent route only after the tab picker and its closed predecessor are consumed', async () => {
+  await render(['previous', 'picker']);
+  await update({ previous: true });
+  await update({ picker: true });
+  await update({ previous: false });
+  const replace = vi.fn(() => { window.history.replaceState(state(), '', '?agent=survivor'); });
+  const pop = popped();
+  dismissLayerThen('picker', replace);
+  expect(onClose).toHaveBeenCalledWith('picker');
+  expect(replace).not.toHaveBeenCalled();
+  await pop;
+  expect(state()).toEqual(base);
+  expect(window.location.search).toBe('?agent=survivor');
+  expect(replace).toHaveBeenCalledTimes(1);
+  window.history.replaceState(base, '', window.location.pathname);
 });
 
 it('closes the layer on back without traversing again when the owner reacts', async () => {

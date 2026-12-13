@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ApprovalDecision } from '@kiki/protocol';
 import type { UnifiedInboxItem } from '@kiki/session-core/sessions';
 
+import type { ActivityThreadTarget } from '../../components/activity/ActivityInlineDecisionStrip';
 import { Icon } from '../../components/icons';
 import { RelativeTime } from '../../components/RelativeTime';
 import { useI18n } from '../../i18n';
@@ -15,7 +16,7 @@ import { ApprovalHeadline, RejectReasonSheet } from './ApprovalParts';
 interface NeedsYouCardProps {
   readonly item: UnifiedInboxItem;
   readonly client: KikiClient;
-  readonly onOpenThread: () => void;
+  readonly onOpenThread: (target?: ActivityThreadTarget) => void;
   readonly onResolved: () => void;
 }
 
@@ -137,7 +138,11 @@ export function NeedsYouCard({ item, client, onOpenThread, onResolved }: NeedsYo
 
           <button
             type="button"
-            onClick={onOpenThread}
+            onClick={() => {
+              const request = firstApproval ?? firstQuestion;
+              const agentId = request && 'agent_id' in request && typeof request.agent_id === 'string' ? request.agent_id : undefined;
+              onOpenThread({ agentId, interactionId: firstApproval?.approval_id ?? firstQuestion?.question_id });
+            }}
             className="ml-auto inline-flex h-11 shrink-0 items-center gap-1 rounded-full px-3 text-[13px] font-normal text-ink-soft transition-colors hover:bg-ink/[0.04] hover:text-ink"
           >
             <span>{t('mobile.approval.details')}</span>

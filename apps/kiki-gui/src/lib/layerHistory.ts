@@ -52,6 +52,7 @@ interface LayerEntry {
   closed: boolean;
   /** Guard against duplicate synchronous host-back dispatches before commit. */
   closingViaHostBack?: boolean;
+  afterClose?: () => void;
 }
 
 import { asRecord } from './record';
@@ -62,6 +63,7 @@ const pageNonce = Math.random().toString(36).slice(2, 10);
 let sequence = 0;
 let listenerArmed = false;
 let pendingTraversals = 0;
+let afterTraversal: (() => void) | undefined;
 let reconcileQueued = false;
 
 function currentToken(): string | undefined {
@@ -87,6 +89,7 @@ function reconcile(): void {
     let bottom = top;
     if (currentToken() === stack[top]!.token) {
       while (bottom > 0 && stack[bottom - 1]!.closed && stack[bottom]!.below === stack[bottom - 1]!.token) bottom -= 1;
+      afterTraversal = stack[top]!.afterClose;
       stack.splice(bottom, top - bottom + 1);
       pendingTraversals += 1;
       window.history.go(-(top - bottom + 1));
@@ -107,10 +110,28 @@ function queueReconcile(): void {
   queueMicrotask(reconcile);
 }
 
+/** A route replacement from a sheet must replace the underlying route, not its transient history entry. */
+export function dismissLayerThen(id: string, navigate: () => void): void {
+  const layer = stack.at(-1);
+  if (layer?.id !== id || !layer.pushed || currentToken() !== layer.token) {
+    navigate();
+    return;
+  }
+  layer.afterClose = navigate;
+  layer.closed = true;
+  layer.onClose();
+  queueReconcile();
+}
+
 function onPopState(): void {
   if (pendingTraversals > 0) {
     pendingTraversals -= 1;
-    if (pendingTraversals === 0) reconcile();
+    if (pendingTraversals === 0) {
+      const navigate = afterTraversal;
+      afterTraversal = undefined;
+      navigate?.();
+      reconcile();
+    }
     return;
   }
   // The user went back (or forward). Every layer above the entry they landed
@@ -118,7 +139,7 @@ function onPopState(): void {
   const token = currentToken();
   const landed = token === undefined ? -1 : stack.findIndex((entry) => entry.token === token);
   const dropped = landed === -1 ? stack.splice(-1) : stack.splice(landed + 1);
-  for (const entry of dropped.reverse()) if (!entry.closed) entry.onClose();
+  for (const entry of dropped.toReversed()) if (!entry.closed) entry.onClose();
   // The entry landed on may itself belong to a layer that already closed
   // under the one just peeled; consume it too.
   reconcile();

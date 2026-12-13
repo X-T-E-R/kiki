@@ -364,7 +364,7 @@ type FeedEntry =
   | { kind: 'report'; key: string; at: number; agentId: string; label: string; failed: boolean; summary: string | undefined }
   | { kind: 'compaction'; key: string; at: number; i18n: NonNullable<NoticeBlock['i18n']> };
 
-function feedOf(blocks: readonly Block[], forest: AgentForest): FeedEntry[] {
+function feedOf(blocks: readonly Block[], forest: AgentForest, rootId: string): FeedEntry[] {
   const out: FeedEntry[] = [];
   for (const block of blocks) {
     if (block.kind === 'tool' && block.display !== undefined && block.startedAt !== undefined) {
@@ -380,7 +380,7 @@ function feedOf(blocks: readonly Block[], forest: AgentForest): FeedEntry[] {
     }
   }
   for (const node of Object.values(forest.byId)) {
-    if (node.agentId === MAIN_AGENT_ID || node.parentAgentId !== MAIN_AGENT_ID) continue;
+    if (node.agentId === MAIN_AGENT_ID || node.parentAgentId !== rootId) continue;
     const started = node.startedAt === undefined ? NaN : Date.parse(node.startedAt);
     const ended = node.endedAt === undefined ? NaN : Date.parse(node.endedAt);
     if (Number.isFinite(started)) out.push({ kind: 'dispatch', key: `d:${node.agentId}`, at: started, agentId: node.agentId, label: node.label });
@@ -399,7 +399,7 @@ const FILE_MARK = { read: '·', edit: '~', write: '+' } as const;
  * entries and keeps only the newest single entry so cold open with 10,000+
  * subagents never allocates or sorts 20,000 FeedEntry objects.
  */
-function feedPreviewOf(blocks: readonly Block[], forest: AgentForest): { count: number; head: FeedEntry | undefined } {
+function feedPreviewOf(blocks: readonly Block[], forest: AgentForest, rootId: string): { count: number; head: FeedEntry | undefined } {
   let count = 0;
   let head: FeedEntry | undefined;
   const consider = (at: number, build: () => FeedEntry) => {
@@ -437,7 +437,7 @@ function feedPreviewOf(blocks: readonly Block[], forest: AgentForest): { count: 
   }
   for (const key in forest.byId) {
     const node = forest.byId[key];
-    if (node === undefined || node.agentId === MAIN_AGENT_ID || node.parentAgentId !== MAIN_AGENT_ID) continue;
+    if (node === undefined || node.agentId === MAIN_AGENT_ID || node.parentAgentId !== rootId) continue;
     if (node.startedAt !== undefined) {
       const started = Date.parse(node.startedAt);
       consider(started, () => ({ kind: 'dispatch', key: `d:${node.agentId}`, at: started, agentId: node.agentId, label: node.label }));
@@ -462,7 +462,8 @@ function feedPreviewOf(blocks: readonly Block[], forest: AgentForest): { count: 
  * 动态: one time-ordered stream of what the session did (files, commands,
  * dispatches, reports, compactions). Folded by default to its newest line.
  */
-export const ActivityFeed = memo(function ActivityFeed({ blocks, forest, onOpenFile, onOpenAgent }: {
+export const ActivityFeed = memo(function ActivityFeed({ blocks, forest, rootId = MAIN_AGENT_ID, onOpenFile, onOpenAgent }: {
+  rootId?: string;
   blocks: readonly Block[];
   forest: AgentForest;
   onOpenFile?: (path: string) => void;
@@ -472,8 +473,8 @@ export const ActivityFeed = memo(function ActivityFeed({ blocks, forest, onOpenF
   const [open, setOpen] = useState(false);
   const now = useNow(30_000, open);
   const [visibleLimit, setVisibleLimit] = useState(FEED_SHOWN);
-  const preview = useMemo(() => (open ? undefined : feedPreviewOf(blocks, forest)), [open, blocks, forest]);
-  const feed = useMemo(() => (open ? feedOf(blocks, forest) : undefined), [open, blocks, forest]);
+  const preview = useMemo(() => (open ? undefined : feedPreviewOf(blocks, forest, rootId)), [open, blocks, forest, rootId]);
+  const feed = useMemo(() => (open ? feedOf(blocks, forest, rootId) : undefined), [open, blocks, forest, rootId]);
   const totalCount = open ? (feed?.length ?? 0) : (preview?.count ?? 0);
   const head = open ? feed?.[0] : preview?.head;
   if (totalCount === 0 || head === undefined) return null;

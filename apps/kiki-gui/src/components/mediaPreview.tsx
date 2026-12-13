@@ -50,7 +50,7 @@ import { lazyComponent } from '../lib/lazyComponent';
 import { useOptionalConversationShell } from './ConversationShell';
 import { locateInTimeline } from '../lib/timelineLocate';
 import { registerSessionPluginPanelOpener } from '../lib/pluginPanelPreview';
-import { useLayerHistory } from '../lib/layerHistory';
+import { dismissLayerThen, useLayerHistory } from '../lib/layerHistory';
 import { useMediaQuery, usePhoneMode } from '../lib/layoutHooks';
 import { getReadingSnapshot, previewSnapshotKey, type PreviewReadingSnapshot } from '../lib/navViewState';
 import { useNavSnapshotAdapter, useNavVisitId } from '../lib/useNavSnapshot';
@@ -223,6 +223,9 @@ export function MediaPreviewProvider({
   sessionViewState,
   agentForest,
   onOpenSubagent,
+  onActivateAgent,
+  routedAgentId,
+  onRoutedAgentClose,
   apiRef,
   controller,
   workspaceSessionState,
@@ -238,6 +241,10 @@ export function MediaPreviewProvider({
   sessionViewState?: SessionViewState;
   agentForest?: AgentForest;
   onOpenSubagent?: (agentId: string) => void;
+  onActivateAgent?: (agentId: string) => void;
+  /** On mobile the agent route is itself the history entry for the drawer. */
+  routedAgentId?: string;
+  onRoutedAgentClose?: (nextAgentId: string | undefined) => void;
   apiRef?: React.Ref<MediaPreviewApi>;
   controller?: SessionController | null;
   workspaceSessionState?: SessionViewState;
@@ -487,11 +494,15 @@ export function MediaPreviewProvider({
     setPositions(nextSnapshot?.positions ?? {});
   }, [previewKey, initialSnapshot, dirtyPaths, cwd]);
   const overlayStage = useMediaQuery('(max-width: 1023px)');
+  const activeTab = panelOpen ? tabsState.tabs.find((tab) => previewTabKey(tab, cwd) === tabsState.active) : undefined;
+  const activeAgentPanelId = activeTab?.kind === 'panel' ? activeTab.agentId : undefined;
+  const routeOwnsPanel = routedAgentId !== undefined && activeAgentPanelId !== undefined;
   const collapsePanel = useCallback(() => {
     setPanelOpen(false);
     setPreviewMaximized(false);
-  }, []);
-  useLayerHistory('preview-workspace', panelOpen && tabsState.tabs.length > 0 && overlayStage, collapsePanel);
+    if (routeOwnsPanel) workspaceNavigation?.openSession();
+  }, [routeOwnsPanel, workspaceNavigation]);
+  useLayerHistory('preview-workspace', panelOpen && tabsState.tabs.length > 0 && overlayStage && !routeOwnsPanel, collapsePanel);
   const revealPreview = useCallback(() => {
     setPanelOpen(true);
   }, []);
@@ -632,10 +643,10 @@ export function MediaPreviewProvider({
   const openAgentPanel = useCallback((agentId: string, title?: string) => {
     setTabsState((state) => openPreviewTab(state, { kind: 'panel', agentId, title }, cwd));
     revealPreview();
-    if (sessionId !== undefined) {
+    if (sessionId !== undefined && routedAgentId !== agentId) {
       void locateInTimeline({ kind: 'latest', respectReader: true }, { sessionId, agentId, notify: false });
     }
-  }, [cwd, sessionId, revealPreview]);
+  }, [cwd, sessionId, routedAgentId, revealPreview]);
 
   const openBuiltinSkill = useCallback((name: string) => {
     setTabsState((state) => openPreviewTab(state, { kind: 'skill', name }, cwd));
@@ -688,6 +699,29 @@ export function MediaPreviewProvider({
     });
   }, [cwd]);
 
+  const closeTabs = useCallback((action: CloseAction) => {
+    const current = tabsStateRef.current;
+    const next = applyCloseAction(current, action, cwd);
+    const apply = () => {
+      removeResidentPlugins(affectedPluginKeysByClose(current, action, cwd));
+      setTabsState(next);
+      if (next.tabs.length === 0) {
+        setPanelOpen(false);
+        setPreviewMaximized(false);
+      }
+    };
+    const routed = (tab: PreviewTab) => tab.kind === 'panel' && tab.agentId === routedAgentId;
+    if (!onRoutedAgentClose || !current.tabs.some(routed) || next.tabs.some(routed)) {
+      apply();
+      return;
+    }
+    const active = next.tabs.find((tab) => previewTabKey(tab, cwd) === next.active);
+    dismissLayerThen(confirmClose ? 'preview-close-dirty' : 'preview-tab-picker', () => {
+      apply();
+      onRoutedAgentClose(active?.kind === 'panel' ? active.agentId : undefined);
+    });
+  }, [cwd, removeResidentPlugins, routedAgentId, onRoutedAgentClose, confirmClose]);
+
   const requestClose = useCallback(
     (action: CloseAction) => {
       const currentTabs = tabsStateRef.current;
@@ -697,42 +731,25 @@ export function MediaPreviewProvider({
         setConfirmClose({ dirty, action });
         return;
       }
-      const closedPlugins = affectedPluginKeysByClose(currentTabs, action, cwd);
-      if (closedPlugins.size > 0) removeResidentPlugins(closedPlugins);
-      setTabsState((state) => {
-        const next = applyCloseAction(state, action, cwd);
-        if (next.tabs.length === 0) {
-          setPanelOpen(false);
-          setPreviewMaximized(false);
-        }
-        return next;
-      });
+      closeTabs(action);
     },
-    [cwd, dirtyPaths, removeResidentPlugins],
+    [cwd, dirtyPaths, closeTabs],
   );
 
   const confirmCloseRun = useCallback(() => {
     if (confirmClose === null) return;
     const action = confirmClose.action;
     setConfirmClose(null);
-    const closedPlugins = affectedPluginKeysByClose(tabsStateRef.current, action, cwd);
-    if (closedPlugins.size > 0) removeResidentPlugins(closedPlugins);
-    setTabsState((state) => {
-      const next = applyCloseAction(state, action, cwd);
-      if (next.tabs.length === 0) {
-        setPanelOpen(false);
-        setPreviewMaximized(false);
-      }
-      return next;
-    });
-  }, [confirmClose, cwd, removeResidentPlugins]);
+    closeTabs(action);
+  }, [confirmClose, closeTabs]);
 
   const handleActivate = useCallback((key: string) => {
     setNavigation(undefined);
     const target = tabsState.tabs.find((tab) => previewTabKey(tab, cwd) === key);
     if (target?.kind === 'plugin') promoteResidentPlugin(target);
+    if (target?.kind === 'panel') onActivateAgent?.(target.agentId);
     setTabsState((state) => ({ ...state, active: key }));
-  }, [cwd, promoteResidentPlugin, tabsState.tabs]);
+  }, [cwd, onActivateAgent, promoteResidentPlugin, tabsState.tabs]);
 
   const handleMove = useCallback((key: string, targetIndex: number) => {
     setTabsState((state) => movePreviewTab(state, key, targetIndex, cwd));
@@ -759,19 +776,7 @@ export function MediaPreviewProvider({
     return () => { window.removeEventListener('beforeunload', onBeforeUnload); };
   }, [dirtyPaths.size]);
 
-  const activeAgentPanelId =
-    panelOpen && tabsState.active !== null
-      ? (tabsState.tabs.find(
-          (tab) => previewTabKey(tab, cwd) === tabsState.active && tab.kind === 'panel',
-        ) as { agentId: string } | undefined)?.agentId
-      : undefined;
-  const activePluginTab =
-    panelOpen && tabsState.active !== null
-      ? tabsState.tabs.find(
-          (tab): tab is Extract<PreviewTab, { kind: 'plugin' }> =>
-            previewTabKey(tab, cwd) === tabsState.active && tab.kind === 'plugin',
-        )
-      : undefined;
+  const activePluginTab = activeTab?.kind === 'plugin' ? activeTab : undefined;
   const activePluginPanelKey =
     activePluginTab !== undefined
       ? `${activePluginTab.pluginId}:${activePluginTab.panelId}`

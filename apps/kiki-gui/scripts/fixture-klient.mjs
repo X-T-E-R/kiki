@@ -1182,6 +1182,12 @@ export class FixtureKlient {
         const session = server.sessions.get(procedure.sessionId);
         if (session === undefined) throw invalid('session not found', 40401);
         const agents = { main: { type: 'main' } };
+        for (const row of session.subagents) {
+          if (!row.agent_id || row.agent_id === 'main') continue;
+          agents[row.agent_id] = {
+            type: 'sub', parentAgentId: row.parent_agent_id ?? 'main', displayName: row.label, executor: row.executor_id,
+          };
+        }
         for (const id of session.sideAgents ?? []) agents[id] = { type: 'sub', parentAgentId: 'main', displayName: 'btw', executor: 'native' };
         return {
           id: session.record.id,

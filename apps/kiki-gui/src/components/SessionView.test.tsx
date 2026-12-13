@@ -2837,7 +2837,7 @@ describe('agent tree chrome', () => {
               state={agentState}
               forest={railForest}
               selectedAgentId="agent-2"
-              onInspectMain={inspectMain}
+              onInspectSurface={inspectMain}
               subagent={{
                 agentId: 'agent-2',
                 block: subagentBlock,

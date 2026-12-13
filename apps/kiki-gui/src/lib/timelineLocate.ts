@@ -14,7 +14,15 @@
 
 import { detectLocale, LOCALE_STORAGE_KEY, translate, type I18nKey } from '@kiki/session-core/i18n';
 
+import type { Block } from '@kiki/session-core/session';
 import { pushToast } from './toasts';
+
+/** Branch anchors are wire message IDs; the rendered block may only arrive after paging. */
+export function blockIdForMessage(blocks: readonly Block[], id: string): string | undefined {
+  return blocks.find((block) => block.id === id ||
+    (block.kind === 'user' && block.userMessageId === id) ||
+    (block.kind === 'assistant' && block.messageId === id))?.id;
+}
 
 export type TimelineTarget =
   | { readonly kind: 'block'; readonly blockId: string }
@@ -94,7 +102,7 @@ function notifyWaiters(key: string): void {
 }
 
 function visibleLocators(key: string): TimelineLocator[] {
-  return (locators.get(key) ?? []).filter((locator) => locator.isVisible()).reverse();
+  return (locators.get(key) ?? []).filter((locator) => locator.isVisible()).toReversed();
 }
 
 function waitForVisible(key: string, waitMs: number, signal?: AbortSignal): Promise<TimelineLocator[]> {

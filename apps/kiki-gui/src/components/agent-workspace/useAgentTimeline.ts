@@ -13,9 +13,12 @@ import {
   type SubagentBlock,
 } from '@kiki/session-core/session';
 
+import { useLocation } from 'react-router-dom';
 import { useI18n } from '../../i18n';
+import { parsePlaceRoute } from '../../lib/placeRoutes';
+import { isConversationBranchNode } from '../agent-panel/branchModel';
 import type { PlanReviewResponse } from '../Interactions';
-import { locateInTimeline, locateSpawnTarget } from '../../lib/timelineLocate';
+import { blockIdForMessage, locateInTimeline, locateSpawnTarget, normalizeTurnId } from '../../lib/timelineLocate';
 import { pushToast } from '../../lib/toasts';
 import { useTimelineNavigation } from '../../lib/useTimelineNavigation';
 
@@ -145,6 +148,7 @@ export interface AgentTimelineActions {
 
 export interface UseAgentTimelineOptions {
   readonly visible: boolean;
+  readonly grade?: 'turn' | 'delta';
   readonly sessionId?: string;
   readonly sessionState?: SessionViewState;
   readonly forest?: AgentForest;
@@ -153,6 +157,7 @@ export interface UseAgentTimelineOptions {
 export interface AgentTimelineResult {
   readonly state: SessionViewState;
   readonly actions: AgentTimelineActions;
+  readonly hasBranchAnchor: boolean;
   readonly pendingInteractionCount: number;
 }
 
@@ -174,12 +179,31 @@ export function agentContinuationAvailable(input: {
   return input.state.historyCoverageKind === 'full';
 }
 
+/** The spawning card and its stop task live on the parent, not necessarily main. */
+export function useParentAgentState(
+  controller: SessionController | null, parentId: string, session: SessionViewState, visible: boolean,
+): SessionViewState {
+  const nested = visible && parentId !== MAIN_AGENT_ID && controller !== null;
+  const lease = useId();
+  const subscribe = useCallback((listener: () => void) => nested
+    ? controller.subscribeAgent(parentId, listener) : noopSubscribe(), [controller, nested, parentId]);
+  const read = useCallback(() => nested ? controller.getAgentState(parentId) : session, [controller, nested, parentId, session]);
+  useLayoutEffect(() => {
+    if (!nested || typeof controller.retainAgentView !== 'function') return;
+    const viewId = `workspace:${session.sessionId}:${parentId}:${lease}:parent`;
+    controller.retainAgentView(viewId, parentId, 'turn');
+    return () => { controller.releaseAgentView?.(viewId); };
+  }, [controller, lease, nested, parentId, session.sessionId]);
+  return React.useSyncExternalStore(subscribe, read);
+}
+
 export function useAgentTimeline(
   controller: SessionController | null,
   agentId: string,
   options: UseAgentTimelineOptions,
 ): AgentTimelineResult {
-  const { visible, sessionId: explicitSessionId, sessionState: explicitSessionState, forest: explicitForest } = options;
+  const { visible, grade = 'delta', sessionId: explicitSessionId, sessionState: explicitSessionState, forest: explicitForest } = options;
+  const { pathname } = useLocation();
   const { t } = useI18n();
   const navigateTimeline = useTimelineNavigation();
 
@@ -240,18 +264,18 @@ export function useAgentTimeline(
   // demand, lowered to `off` when hidden in one step. Main's lease comes from
   // focus (`controller.setFocusedAgent`) so no second main lease is added.
   const leaseId = useId();
-  const viewId = `workspace:${sessionId}:${agentId}:${leaseId}`;
+  const viewId = grade === 'turn' ? `session-rail-focus:${leaseId}` : `workspace:${sessionId}:${agentId}:${leaseId}`;
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
   useLayoutEffect(() => {
     if (agentId === MAIN_AGENT_ID || controller === null || typeof controller.retainAgentView !== 'function') return;
-    controller.retainAgentView(viewId, agentId, visibleRef.current ? 'delta' : 'off');
+    controller.retainAgentView(viewId, agentId, visibleRef.current ? grade : 'off');
     return () => { controller.releaseAgentView?.(viewId); };
-  }, [controller, viewId, agentId]);
+  }, [controller, viewId, agentId, grade]);
   useLayoutEffect(() => {
     if (agentId === MAIN_AGENT_ID || controller === null || typeof controller.updateAgentView !== 'function') return;
-    controller.updateAgentView(viewId, visible ? 'delta' : 'off');
-  }, [controller, viewId, agentId, visible]);
+    controller.updateAgentView(viewId, visible ? grade : 'off');
+  }, [controller, viewId, agentId, visible, grade]);
 
   const resolvedForest = useMemo(
     () => explicitForest ?? controller?.getForest() ?? sessionAgentForest(shellState),
@@ -386,13 +410,27 @@ export function useAgentTimeline(
     void locateInTimeline({ kind: 'latest' }, { sessionId, agentId, notify: false });
   }, [sessionId, agentId]);
 
-  const parentAgentId = selectedNode?.parentAgentId ?? selectedSubagent?.parentAgentId ?? MAIN_AGENT_ID;
-  const jumpToSpawnCallback = useCallback(() => {
-    if (!sessionId) return;
-    const spawn = locateSpawnTarget(sessionId, agentId, parentAgentId);
-    navigateTimeline(spawn.target, { ...spawn.options, route: spawn.route });
-  }, [sessionId, agentId, parentAgentId, navigateTimeline]);
-  const jumpToSpawn = agentId === MAIN_AGENT_ID ? undefined : jumpToSpawnCallback;
+  const marker = useMemo(() => agentId === MAIN_AGENT_ID ? undefined : agentLiveState.blocks
+    .find((block) => block.kind === 'notice' && block.branchBase !== undefined), [agentId, agentLiveState.blocks]);
+  const base = marker?.kind === 'notice' ? marker.branchBase : undefined;
+  const parentAgentId = selectedNode?.parentAgentId ?? base?.sourceAgentId ?? selectedSubagent?.parentAgentId ?? MAIN_AGENT_ID;
+  const isBranch = isConversationBranchNode(selectedNode) || selectedNode?.branchSeed !== undefined || base !== undefined;
+  const messageId = selectedNode?.branchBaseMessageId;
+  const turnId = selectedNode?.branchBaseTurnId ?? base?.baseTurnId;
+  const mainBlocks = messageId && parentAgentId === MAIN_AGENT_ID ? shellState.blocks : undefined;
+  const hasBranchAnchor = !!messageId || turnId !== undefined || selectedSubagent !== undefined;
+  const hasAnchor = !isBranch || hasBranchAnchor;
+  const jumpToSpawn = useMemo(() => {
+    if (agentId === MAIN_AGENT_ID || !sessionId || !hasAnchor) return undefined;
+    return () => {
+      const spawn = locateSpawnTarget(sessionId, agentId, parentAgentId);
+      const blockId = messageId ? blockIdForMessage(mainBlocks ?? controller?.getAgentState(parentAgentId).blocks ?? [], messageId) : undefined;
+      const target = blockId !== undefined ? { kind: 'block' as const, blockId }
+        : turnId !== undefined ? { kind: 'turn' as const, turnId: normalizeTurnId(turnId) }
+        : messageId ? { kind: 'block' as const, blockId: messageId } : spawn.target;
+      navigateTimeline(target, { ...spawn.options, route: `${parsePlaceRoute(pathname)?.prefix ?? ''}${spawn.route}` });
+    };
+  }, [agentId, sessionId, hasAnchor, messageId, turnId, parentAgentId, mainBlocks, controller, navigateTimeline, pathname]);
 
   const actions = useMemo<AgentTimelineActions>(
     () => ({
@@ -417,5 +455,5 @@ export function useAgentTimeline(
     ],
   );
 
-  return { state, actions, pendingInteractionCount };
+  return { state, actions, hasBranchAnchor, pendingInteractionCount };
 }

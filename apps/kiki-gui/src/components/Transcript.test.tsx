@@ -10094,7 +10094,8 @@ describe('settled history folds and the unified locate entry', () => {
       sessionId: 'session_locate', hasMoreHistory: true,
     });
     const onLoadOlder = vi.fn(async () => {
-      state = { ...state, blocks: [...turnBlocks(1, 'oldest'), ...state.blocks], hasMoreHistory: false };
+      const older = turnBlocks(1, 'oldest').map((block) => block.kind === 'user' ? { ...block, userMessageId: 'branch-base' } : block);
+      state = { ...state, blocks: [...older, ...state.blocks], hasMoreHistory: false };
       await renderSettled(root, virtualTranscript(state, onLoadOlder, agentId));
       return true;
     });
@@ -10110,6 +10111,10 @@ describe('settled history folds and the unified locate entry', () => {
     expect(container.querySelector('[data-fold-member][data-block-id="tool5a"]')).not.toBeNull();
     expect(onLoadOlder).not.toHaveBeenCalled();
 
+    await act(async () => {
+      outcome = await locateInTimeline({ kind: 'block', blockId: 'branch-base' }, { sessionId: 'session_locate', agentId, notify: false });
+    });
+    expect(outcome).toEqual({ status: 'found' });
     await act(async () => {
       outcome = await locateInTimeline({ kind: 'turn', turnId: normalizeTurnId(1) }, { sessionId: 'session_locate', agentId, notify: false });
     });

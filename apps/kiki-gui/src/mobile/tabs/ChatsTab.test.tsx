@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { act } from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -9,6 +10,9 @@ import type { UnifiedInboxItem } from '@kiki/session-core/sessions';
 import { encodeConversationRef } from '@kiki/session-core/settings';
 
 import { I18nProvider } from '../../i18n';
+import { KikiClient } from '../../lib/client';
+import { NeedsYouSheet } from '../components/NeedsYouStrip';
+import { mobileChatPath } from '../mobileShellRoute';
 import { ChatsTab } from './ChatsTab';
 
 const roots: Root[] = [];
@@ -49,6 +53,44 @@ function setNativeInputValue(input: HTMLInputElement, value: string): void {
   setter?.call(input, value);
   input.dispatchEvent(new Event('input', { bubbles: true }));
 }
+
+it('opens Needs You details on the originating thread and raw interaction, including questions without an agent', async () => {
+  const client = new KikiClient({ baseUrl: '' });
+  const queries = new QueryClient();
+  const items = [
+    makeItem({ sessionId: 's1', title: 'Approval', spaceKey: 'remote:work', reason: 'approval' }),
+    makeItem({ sessionId: 's2', title: 'Question', reason: 'question' }),
+    makeItem({ sessionId: 's3', title: 'Legacy question', reason: 'question' }),
+  ];
+  for (const item of items) {
+    queries.setQueryData(['mobile-needs-you', item.spaceKey, item.sessionId, item.reason, item.lastSeq],
+      item.reason === 'approval'
+        ? { kind: 'approval', approvals: [{ agent_id: 'B/1', approval_id: 'a&1', action: 'Read file', tool_name: 'Read' }] }
+        : { kind: 'question', questions: [{ agent_id: item.sessionId === 's2' ? 'C1' : undefined, question_id: 'q:2', questions: [{ question: 'Which file?' }] }] });
+  }
+  const paths: string[] = [];
+  const root = createRoot(document.createElement('div'));
+  try {
+    await act(async () => {
+      root.render(<QueryClientProvider client={queries}><I18nProvider>
+        <NeedsYouSheet items={items} resolveClient={() => client} onClose={() => {}} onResolved={() => {}}
+          onOpenItem={(item, target) => paths.push(mobileChatPath(item.spaceKey, item.sessionId, target))} />
+      </I18nProvider></QueryClientProvider>);
+    });
+    for (const item of items) {
+      const details = document.querySelector<HTMLButtonElement>(`[data-mobile-needs-you-card="${item.sessionId}"] button:last-child`);
+      await act(async () => { details!.click(); });
+    }
+    expect(paths).toEqual([
+      '/m/c/remote%3Awork/s1?agent=B%2F1&interaction=a%261',
+      '/m/c/main/s2?agent=C1&interaction=q%3A2',
+      '/m/c/main/s3?interaction=q%3A2',
+    ]);
+  } finally {
+    await act(async () => root.unmount());
+    queries.clear();
+  }
+});
 
 describe('ChatsTab pagination and multi-space search', () => {
   it('loads older conversations beyond the initial page via onLoadMore', async () => {

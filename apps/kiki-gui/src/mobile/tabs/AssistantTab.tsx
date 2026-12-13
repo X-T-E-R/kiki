@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 
 import type { UnifiedInboxItem } from '@kiki/session-core/sessions';
 
+import type { ActivityThreadTarget } from '../../components/activity/ActivityInlineDecisionStrip';
 import { Icon } from '../../components/icons';
 import { PersonaAvatar, personaAvatarOf } from '../../components/persona/PersonaAvatar';
 import { useI18n } from '../../i18n';
@@ -32,7 +33,7 @@ interface AssistantTabProps {
   readonly resolveClient: (spaceKey: string) => KikiClient;
   readonly resolveSpaceName: (spaceKey: string) => string;
   readonly needsYouItems: readonly UnifiedInboxItem[];
-  readonly onOpenItem: (item: UnifiedInboxItem) => void;
+  readonly onOpenItem: (item: UnifiedInboxItem, target?: ActivityThreadTarget) => void;
   readonly onRefresh: () => void;
   readonly onPairComputer: () => void;
   readonly onOpenWorkbench: (spaceKey: string, sessionId: string) => void;

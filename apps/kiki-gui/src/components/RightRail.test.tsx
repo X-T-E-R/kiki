@@ -130,19 +130,25 @@ async function renderRail({
   ownerAgentId,
   agentForest,
   onClose,
-  onInspectMain,
+  onInspectSurface,
   onOpenSubagent,
   sessionPending,
   onResolveApproval,
   stateOverrides,
+  onSearchSubagents,
+  sessionBlocks,
+  onOpenFile,
 }: {
+  onSearchSubagents?: import('../lib/subagentSearch').SubagentSearchFn;
+  sessionBlocks?: SessionViewState['blocks'];
+  onOpenFile?: (path: string) => void;
   sessionPending?: readonly ApprovalBlock[];
   onResolveApproval?: (approvalId: string, decision: 'approved' | 'rejected') => Promise<void>;
   subagent?: SubagentRailContext;
   empty?: boolean;
   agentForest?: ReturnType<typeof buildAgentForest>;
   onClose?: () => void;
-  onInspectMain?: () => void;
+  onInspectSurface?: () => void;
   onOpenSubagent?: (agentId: string) => void;
   /** Main-session tasks; the child-only set arrives via `subagent`'s tasks. */
   stateTasks?: readonly Task[];
@@ -164,13 +170,17 @@ async function renderRail({
               state={{ ...createViewState('sess-1'), tasks: (empty ? [] : stateTasks) ?? tasks, ...stateOverrides }}
               forest={agentForest ?? (empty ? buildAgentForest([], [{ agentId: 'main', name: 'Main' }]) : forest)}
               selectedAgentId={subagent?.agentId}
+              surfaceAgentId={onInspectSurface === undefined ? subagent?.agentId : 'main'}
               subagent={subagent}
               taskOwnerAgentId={ownerAgentId}
               onCancelTask={() => {}}
               onStopAgentTask={async () => {}}
               onOpenSubagent={onOpenSubagent ?? (() => {})}
               onClose={onClose}
-              onInspectMain={onInspectMain}
+              onSearchSubagents={onSearchSubagents}
+              sessionBlocks={sessionBlocks}
+              onOpenFile={onOpenFile}
+              onInspectSurface={onInspectSurface}
               sessionPending={sessionPending}
               onResolveApproval={onResolveApproval}
             />
@@ -557,7 +567,7 @@ describe('RightRail Run | Config tabs and decluttered layout', () => {
   });
 
   it('isolates session-wide settings to main agent and renders compact sub-tabs when peeking a subagent', async () => {
-    const peeked = await renderRail({ subagent: context, onInspectMain: vi.fn() });
+    const peeked = await renderRail({ subagent: context, onInspectSurface: vi.fn() });
     expect(peeked.querySelector('[data-rail-pinned] [data-rail-owner]')).not.toBeNull();
     expect(peeked.querySelector('[data-rail-sub-tabs] [data-rail-tab="run"]')).not.toBeNull();
     expect(peeked.querySelector('[data-rail-sub-tabs] [data-rail-tab="config"]')).not.toBeNull();
@@ -660,7 +670,7 @@ describe('RightRail Run | Config tabs and decluttered layout', () => {
       subagent: idleSubagent,
       stateTasks: [],
       sessionPending: otherApproval,
-      onInspectMain: vi.fn(),
+      onInspectSurface: vi.fn(),
     });
     await selectTab(rail, 'config');
     expect(rail.querySelector('[data-rail-config-topology]')).toBeNull();
@@ -753,7 +763,7 @@ describe('RightRail shared chapters', () => {
 
   it('uses an overview heading when matching center and breadcrumb when peeking another agent', async () => {
     const main = await renderRail();
-    const child = await renderRail({ subagent: context, onInspectMain: vi.fn() });
+    const child = await renderRail({ subagent: context, onInspectSurface: vi.fn() });
 
     const mainOwner = main.querySelector<HTMLElement>('[data-rail-owner]');
     expect(mainOwner?.querySelector('[data-rail-owner-heading]')?.textContent).toBe('Overview');
@@ -874,12 +884,12 @@ describe('RightRail shared chapters', () => {
   });
 
   it('turns back to main from the crumb, and keeps the way up for a nested agent', async () => {
-    const onInspectMain = vi.fn();
-    const child = await renderRail({ subagent: context, onInspectMain });
+    const onInspectSurface = vi.fn();
+    const child = await renderRail({ subagent: context, onInspectSurface });
     const back = child.querySelector<HTMLButtonElement>('[data-rail-owner] [data-inspect-main]');
     expect(back?.getAttribute('title')).toBe('Inspect the main agent');
     await act(async () => { back?.click(); });
-    expect(onInspectMain).toHaveBeenCalledTimes(1);
+    expect(onInspectSurface).toHaveBeenCalledTimes(1);
     expect(child.querySelector<HTMLElement>('[data-session-rail]')!.dataset['inspectorAgent']).toBe('agent-1');
 
     const deep = buildAgentForest([], [
@@ -891,7 +901,7 @@ describe('RightRail shared chapters', () => {
     // Peeking a nested agent shows the full breadcrumb chain back to main.
     const nested = await renderRail({
       agentForest: deep,
-      onInspectMain: () => {},
+      onInspectSurface: () => {},
       onOpenSubagent: (agentId) => { opened.push(agentId); },
       subagent: { agentId: 'agent-1a', block: undefined, pendingInteractionCount: 0, onJumpToSpawn: undefined },
     });
@@ -902,7 +912,7 @@ describe('RightRail shared chapters', () => {
     await act(async () => { crumb?.click(); });
     expect(opened).toEqual(['agent-1']);
     // A direct child of main needs no extra crumb: main already is the step up.
-    const shallow = await renderRail({ subagent: context, onInspectMain: () => {} });
+    const shallow = await renderRail({ subagent: context, onInspectSurface: () => {} });
     expect(shallow.querySelector('[data-inspect-parent]')).toBeNull();
   });
 
@@ -1043,13 +1053,13 @@ describe('RightRail shared chapters', () => {
 
   it('opens a roster row through the timeline open handler', async () => {
     const opened: string[] = [];
-    const onInspectMain = vi.fn();
-    const rail = await renderRail({ onOpenSubagent: (agentId) => { opened.push(agentId); }, onInspectMain });
+    const onInspectSurface = vi.fn();
+    const rail = await renderRail({ onOpenSubagent: (agentId) => { opened.push(agentId); }, onInspectSurface });
     await act(async () => { rail.querySelector<HTMLButtonElement>('[data-agent-tree] [data-agent-id="agent-1"]')!.click(); });
     // The same handler the timeline card uses (SessionView.openAgent): the
     // preview opens, and the rail does not turn to the agent on its own.
     expect(opened).toEqual(['agent-1']);
-    expect(onInspectMain).not.toHaveBeenCalled();
+    expect(onInspectSurface).not.toHaveBeenCalled();
   });
 });
 
@@ -1079,7 +1089,7 @@ describe('opening a subagent: timeline card and rail are one entry', () => {
           subagent={pinned === undefined ? undefined : { agentId: pinned, block: undefined, pendingInteractionCount: 0, onJumpToSpawn: undefined }}
           onCancelTask={() => {}}
           onOpenSubagent={open}
-          onInspectMain={() => { setPinned(undefined); }}
+          onInspectSurface={() => { setPinned(undefined); }}
           sessionPending={sessionPending}
         />
       </>
@@ -1170,6 +1180,58 @@ describe('opening a subagent: timeline card and rail are one entry', () => {
     }
   });
 });
+describe('branch rail scopes', () => {
+  const startedAt = '2026-01-01T00:02:00.000Z';
+  const family = buildAgentForest([], [
+    { agentId: 'main', name: 'Main' },
+    { agentId: 'B', parentAgentId: 'main', name: 'Current', isBranch: true, branchSealed: true },
+    { agentId: 'B2', parentAgentId: 'main', name: 'Other', isBranch: true, branchSealed: true },
+    { agentId: 'B3', parentAgentId: 'main', name: 'Open', isBranch: true },
+    { agentId: 'M1', parentAgentId: 'main', name: 'Unrelated', startedAt },
+    { agentId: 'X', parentAgentId: 'B2', name: 'Needle sibling' },
+    ...['C1', 'C2', 'C3', 'C4', 'C5'].map((id) => ({ agentId: id, parentAgentId: 'B', name: id, startedAt })),
+    { agentId: 'D', parentAgentId: 'C1', name: 'Grandchild' },
+  ]);
+  const branch = { ...context, agentId: 'B', pendingInteractionCount: 0 };
+  it('merges remote matches only under the six-member branch, including cold children', async () => {
+    const search = vi.fn(async () => [family.byId['X']!,
+      { ...family.byId['X']!, agentId: 'cold', parentAgentId: 'D', label: 'Needle descendant' },
+      { ...family.byId['X']!, agentId: 'orphan', parentAgentId: 'unknown' },
+    ]);
+    const rail = await renderRail({ agentForest: family, subagent: branch, onSearchSubagents: search });
+    const input = rail.querySelector<HTMLInputElement>('[data-roster-search]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'needle');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { await vi.waitFor(() => expect(search).toHaveBeenCalled()); });
+    expect([...rail.querySelectorAll('[data-agent-tree] [data-agent-id]')].map((el) => el.getAttribute('data-agent-id'))).toEqual(['cold']);
+  });
+
+  it('retains main fold summaries, hides other merged branches, and scopes both activity views', async () => {
+    const open = vi.fn();
+    const rail = await renderRail({ agentForest: family, subagent: branch, onOpenFile: open,
+      stateOverrides: { blocks: [{ kind: 'tool', id: 'file', name: 'Read', toolCallId: 'tool', startedAt: 1, status: 'done',
+        argsText: '', args: {}, description: undefined, output: '', isError: false, durationMs: 1, progressText: undefined,
+        display: { kind: 'file_io', operation: 'read', path: 'from-B.txt' } }] },
+      sessionBlocks: [{ id: 'fold', kind: 'user', createdAt: startedAt, text: 'Distinct fold summary', branchFold: { branchId: 'B2', done: true } }],
+    });
+    const toggle = rail.querySelector<HTMLButtonElement>('[data-branches-more]')!;
+    expect(rail.querySelector('[data-branch-row="B2"]')?.getAttribute('title')).toContain('Distinct fold summary');
+    await act(async () => { toggle.click(); });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(rail.querySelector('[data-branch-row="B2"]')).toBeNull();
+    expect(rail.querySelector('[data-branch-row="B"]')).not.toBeNull();
+    const activity = rail.querySelector('[data-inspector-recent]')!;
+    expect(activity.textContent).toContain('C1');
+    await act(async () => { activity.querySelector('button')!.click(); });
+    expect(activity.querySelector('[data-rail-open-agent="M1"]')).toBeNull();
+    expect(activity.querySelector('[data-rail-open-agent="C1"]')).not.toBeNull();
+    await act(async () => { activity.querySelector<HTMLButtonElement>('button[title="from-B.txt"]')!.click(); });
+    expect(open).toHaveBeenCalledWith('from-B.txt');
+  });
+});
+
 describe('preview focus bridge', () => {
   it('reports the active agent panel tab and hands the rail back on file focus', async () => {
     const seen: Array<string | undefined> = [];
@@ -1189,31 +1251,33 @@ describe('preview focus bridge', () => {
     const probe = document.createElement('div');
     document.body.append(probe);
     const probeRoot = createRoot(probe);
-    await act(async () => {
+    const preview = {
+      sessionId: 's', cwd: undefined, activeAgentPanelId: 'sub-9', previewPanelOpen: true, previewTabCount: 1,
+      openAgentPanel: vi.fn(), openFile: vi.fn(), openImage: vi.fn(), openBuiltinSkill: vi.fn(),
+      openAttachment: vi.fn(), togglePreviewPanel: vi.fn(),
+    };
+    const render = (value: import('./mediaPreviewContext').MediaPreviewApi, swappingToInspector = false) => act(async () => {
       probeRoot.render(
-        <MediaPreviewContext.Provider value={{ activeAgentPanelId: 'sub-9' } as never}>
-          <PreviewFocusBridge onFocusedAgent={onFocusedAgent} />
+        <MediaPreviewContext.Provider value={value}>
+          <PreviewFocusBridge onFocusedAgent={onFocusedAgent} swappingToInspector={swappingToInspector} />
         </MediaPreviewContext.Provider>,
       );
     });
+    await render(preview);
     expect(seen.at(-1)).toBe('sub-9');
+    const hidden = { ...preview, activeAgentPanelId: undefined, previewPanelOpen: false };
+    await render(hidden, true);
+    expect(seen.at(-1)).toBe('sub-9');
+    await render({ ...hidden, previewTabCount: 0 }, true);
+    expect(seen.at(-1)).toBeUndefined();
+
+    // A file tab hands the rail back to the center surface.
+    await render(preview);
+    expect(seen.at(-1)).toBe('sub-9');
+    await render({ ...preview, activeAgentPanelId: undefined });
+    expect(seen.at(-1)).toBeUndefined();
     await act(async () => { probeRoot.unmount(); });
     probe.remove();
-
-    // A file tab / collapsed panel hands the rail back to main.
-    const back = document.createElement('div');
-    document.body.append(back);
-    const backRoot = createRoot(back);
-    await act(async () => {
-      backRoot.render(
-        <MediaPreviewContext.Provider value={{ activeAgentPanelId: undefined } as never}>
-          <PreviewFocusBridge onFocusedAgent={onFocusedAgent} />
-        </MediaPreviewContext.Provider>,
-      );
-    });
-    expect(seen.at(-1)).toBeUndefined();
-    await act(async () => { backRoot.unmount(); });
-    back.remove();
   });
 });
 
@@ -1602,7 +1666,7 @@ describe('RightRail Todos resilient baseline and fallback', () => {
 
   it('places Branches right below overview, separates branches from Agents and Terminate all, and renders distinct branch chips in AgentRelations', async () => {
     const onOpenSubagent = vi.fn();
-    const onInspectMain = vi.fn();
+    const onInspectSurface = vi.fn();
     const branchForest = buildAgentForest([], [
       { agentId: 'main', name: 'Main' },
       {
@@ -1672,7 +1736,7 @@ describe('RightRail Todos resilient baseline and fallback', () => {
       agentForest: branchForest,
       stateTasks: branchTasks,
       onOpenSubagent,
-      onInspectMain,
+      onInspectSurface,
       stateOverrides: { blocks: [foldBlock] },
     });
 
@@ -1727,7 +1791,7 @@ describe('RightRail Todos resilient baseline and fallback', () => {
       agentForest: mergedOnlyForest,
       stateTasks: [],
       onOpenSubagent,
-      onInspectMain,
+      onInspectSurface,
     });
     const mergedOnlySection = mergedOnlyRail.querySelector('[data-rail-section="branches"]')!;
     const mergedOnlyHeader = mergedOnlySection.querySelector<HTMLButtonElement>('button[aria-expanded]')!;
@@ -1748,13 +1812,13 @@ describe('RightRail Todos resilient baseline and fallback', () => {
         onJumpToSpawn: () => {},
       },
       onOpenSubagent,
-      onInspectMain,
+      onInspectSurface,
     });
     expect(focusedRail.querySelector('[data-branch-row="branch-merged-6"]')?.hasAttribute('data-branch-focused')).toBe(true);
     await act(async () => {
       focusedRail.querySelector<HTMLButtonElement>('[data-branches-back-to-main]')?.click();
     });
-    expect(onInspectMain).toHaveBeenCalledTimes(1);
+    expect(onInspectSurface).toHaveBeenCalledTimes(1);
 
     // Empty session with 0 branches renders no branches section at all:
     const emptyRail = await renderRail({ empty: true });
@@ -1956,6 +2020,7 @@ describe('RightRail plugin preview routing and branch-owned rail', () => {
                 }],
               }}
               forest={branchForest}
+              surfaceAgentId="branch-281"
               selectedAgentId="branch-281"
               subagent={{
                 agentId: 'branch-281',
@@ -2276,7 +2341,7 @@ describe('RightRail plugin preview routing and branch-owned rail', () => {
     assertNoComposerDuplicates(mainRail);
 
     // 2. Peeking a subagent keeps Conversation settings & notifications accessible with a conversation scope badge.
-    const subRail = await renderRail({ subagent: context, onInspectMain: vi.fn(), stateOverrides: { session: resolvedSession } });
+    const subRail = await renderRail({ subagent: context, onInspectSurface: vi.fn(), stateOverrides: { session: resolvedSession } });
     await act(async () => {
       subRail.querySelector<HTMLButtonElement>('[data-rail-tab="config"]')!.click();
     });

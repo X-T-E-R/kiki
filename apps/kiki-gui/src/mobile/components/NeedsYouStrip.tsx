@@ -1,5 +1,6 @@
 import type { UnifiedInboxItem } from '@kiki/session-core/sessions';
 
+import type { ActivityThreadTarget } from '../../components/activity/ActivityInlineDecisionStrip';
 import { Icon } from '../../components/icons';
 import { ActionSheet } from '../../components/overlays/ActionSheet';
 import { useI18n } from '../../i18n';
@@ -30,7 +31,7 @@ interface NeedsYouSheetProps {
   readonly items: readonly UnifiedInboxItem[];
   readonly resolveClient: (spaceKey: string) => KikiClient;
   readonly onClose: () => void;
-  readonly onOpenItem: (item: UnifiedInboxItem) => void;
+  readonly onOpenItem: (item: UnifiedInboxItem, target?: ActivityThreadTarget) => void;
   readonly onResolved: () => void;
 }
 
@@ -64,9 +65,9 @@ export function NeedsYouSheet({ items, resolveClient, onClose, onOpenItem, onRes
             key={item.encodedKey}
             item={item}
             client={resolveClient(item.spaceKey)}
-            onOpenThread={() => {
+            onOpenThread={(target) => {
               onClose();
-              onOpenItem(item);
+              onOpenItem(item, target);
             }}
             onResolved={onResolved}
           />

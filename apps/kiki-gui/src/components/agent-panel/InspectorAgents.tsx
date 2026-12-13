@@ -107,27 +107,30 @@ const CRUMB = 'flex h-7 min-w-0 items-center rounded-md px-1.5 -mx-1.5 text-ink-
 export const RailCrumbs = memo(function RailCrumbs({
   forest,
   focusedAgentId,
+  surfaceAgentId = MAIN_AGENT_ID,
   fallbackLabel,
   onSelect,
   close,
 }: {
   forest: AgentForest;
   focusedAgentId: string;
+  surfaceAgentId?: string;
   /** Label fallback when inspecting a historical agent outside the hydrated roster window. */
   fallbackLabel?: string;
   onSelect: (agentId: string) => void;
   close: ReactNode;
 }) {
   const { t } = useI18n();
-  const chain = ancestry(forest, focusedAgentId);
+  const path = ancestry(forest, focusedAgentId);
+  const chain = path.includes(surfaceAgentId) ? path.slice(path.indexOf(surfaceAgentId)) : path;
   const label = (id: string) =>
     id === MAIN_AGENT_ID
       ? t('rail.ownerMain')
       : (forest.byId[id]?.label ?? (id === focusedAgentId && fallbackLabel !== undefined && fallbackLabel !== '' ? fallbackLabel : id));
-  // A deep chain keeps main and the direct parent; the middle folds to "…".
+  // A deep chain keeps the center and the direct parent; the middle folds to "…".
   const steps = chain.slice(0, -1);
-  const shown = steps.length > 2 ? [steps[0]!, undefined, steps[steps.length - 1]!] : steps;
-  const current = chain[chain.length - 1]!;
+  const shown = steps.length > 2 ? [steps[0]!, undefined, steps.at(-1)!] : steps;
+  const current = chain.at(-1)!;
   return (
     <div
       data-rail-owner

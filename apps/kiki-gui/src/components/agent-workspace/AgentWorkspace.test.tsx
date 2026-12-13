@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { translate } from '@kiki/session-core/i18n';
 import type { PromptItem } from '@kiki/protocol';
-import { buildAnnotationsPrefix, clearStoredDrafts, resetDraftMemoryForTests, resetComposerMemoryForTests } from '@kiki/session-core/composer';
+import { agentDraftKey, beginPendingSubmissionFlight, buildAnnotationsPrefix, clearStoredDrafts, readDraft, readPendingSubmission, resetDraftMemoryForTests, resetComposerMemoryForTests, writeDraft } from '@kiki/session-core/composer';
 import {
   createViewState,
   SendNowError,
@@ -25,6 +25,8 @@ import { AgentTreeView } from '../AgentTreeView';
 import { AgentFamilyPopover, relatedAgentNodes } from '../AgentBreadcrumb';
 import { configureSubagentScale } from '../../lib/subagentScaleConfig';
 import { Composer } from '../Composer';
+import { pluginGuiSlotsQueryKey } from '../plugins/PluginComposerSlots';
+import { readTimelineVisitLocator } from '../../lib/useTimelineNavigation';
 import { registerTimelineLocator, type TimelineTarget } from '../../lib/timelineLocate';
 import { InteractionPlacementContext, useInteractionPlacement } from '../Interactions';
 import { agentContinuationAvailable } from './AgentWorkspace';
@@ -2055,6 +2057,67 @@ function renderWorkspace(overrides: Partial<ComponentProps<typeof AgentWorkspace
   ));
 }
 
+it('routes a branch inspector to the focused owner, nested card and actionable subtree', async () => {
+  harness.mountRealRail = true;
+  const forest = nestedForest();
+  const branch = { ...forest.byId['agent-a']!, isBranch: true, branchBaseMessageId: 'base', branchBaseTurnId: 3 };
+  const child = { ...forest.byId['agent-b']!, childIds: ['D'] };
+  const family = { ...forest, byId: { ...forest.byId, 'agent-a': branch, 'agent-b': child,
+    D: { ...child, agentId: 'D', parentAgentId: 'agent-b', label: 'Grandchild', childIds: [], busy: false, status: 'completed' as const },
+    B2: { ...branch, agentId: 'B2', label: 'Sibling', childIds: [] },
+  } };
+  const question = (originAgentId: string) => ({
+    id: `question-q-${originAgentId}`, kind: 'question' as const, originAgentId, outcome: undefined,
+    request: { session_id: 'session', created_at: '2026-01-01T00:00:00.000Z', question_id: `q-${originAgentId}`, questions: [] },
+  });
+  const ready = { ...createViewState('session'), loaded: true, transcriptReady: true };
+  const controller = Object.assign(controllerStub({ forest: family, agentStates: {
+    'agent-a': { ...ready, blocks: [question('agent-a')] },
+    'agent-b': { ...ready, blocks: [{ id: 'subagent-D', kind: 'subagent', subagentId: 'D', parentAgentId: 'agent-b',
+      parentToolCallId: 'tool', name: 'Grandchild', status: 'completed', description: 'Inspect D', summary: 'D result from C1',
+      error: undefined, model: undefined, thinkingEffort: undefined, startedAt: undefined, endedAt: undefined, toolCallCount: 0, transcript: [] }] },
+    D: { ...ready, blocks: [question('D')], tasks: [{ id: 'd-task', kind: 'bash', session_id: 'session', status: 'running', description: 'D only', created_at: '2026-01-01T00:00:00.000Z' }] },
+  } }), { retainAgentView: vi.fn(), releaseAgentView: vi.fn() });
+  const rail = document.createElement('div');
+  const cancel = vi.fn();
+  let visit: ReturnType<typeof readTimelineVisitLocator>;
+  function CaptureVisit() {
+    visit = readTimelineVisitLocator(useLocation().state);
+    return null;
+  }
+  const render = (focus?: string) => act(async () => root.render(
+    <QueryClientProvider client={queries}><I18nProvider><MemoryRouter initialEntries={['/s/session/agent/agent-a']}>
+      <CaptureVisit />
+      <AgentWorkspace target={{ sessionId: 'session', agentId: 'agent-a' }} controller={controller} forest={family}
+        sessionState={{ ...ready, blocks: [{ kind: 'user', id: 'user-base', userMessageId: 'base', text: 'Start', createdAt: '2026-01-01T00:00:00.000Z' }, question('agent-a'), question('D'), question('B2')] }}
+        navigation={{ openAgent: vi.fn(), openAgentRoute: vi.fn(), openSession: vi.fn() }}
+        slots={{ header, dock, rail, heroFooter: null, footer: null, preview: null }} focusedAgentId={focus}
+        railOpen railIsOverlay={false} onToggleRail={vi.fn()} onCloseRail={vi.fn()} onCancelTask={cancel} onStopAgentTask={vi.fn()} />
+    </MemoryRouter></I18nProvider></QueryClientProvider>,
+  ));
+  const click = (selector: string) => act(async () => { rail.querySelector<HTMLButtonElement>(selector)!.click(); });
+  await render();
+  expect(rail.querySelectorAll('[data-needs-you-item]')).toHaveLength(2);
+  expect(rail.querySelector('[data-needs-you-item="q-B2"]')).toBeNull();
+  await click('[data-inspector-review="q-D"]');
+  expect(visit).toMatchObject({ agentId: 'D', target: { kind: 'interaction', id: 'q-D' } });
+  await click('[data-rail-locate]');
+  expect(visit).toMatchObject({ agentId: 'main', target: { kind: 'block', blockId: 'user-base' } });
+  await render('D');
+  expect(rail.querySelector('[data-inspector-agent="D"]')).not.toBeNull();
+  expect(rail.textContent).toContain('D result from C1');
+  expect(rail.querySelectorAll('[data-needs-you-item]')).toHaveLength(1);
+  await click('[data-task-open="d-task"] + button');
+  expect(cancel).toHaveBeenCalledWith('d-task', 'D');
+  await click('[data-rail-locate]');
+  expect(visit).toMatchObject({ agentId: 'agent-b', target: { kind: 'subagent', agentId: 'D' } });
+  const lease = controller.retainAgentView.mock.calls.find(([, id, grade]) => id === 'D' && grade === 'turn');
+  expect(lease).toBeDefined();
+  await render();
+  expect(controller.releaseAgentView).toHaveBeenCalledWith(lease![0]);
+  expect(rail.querySelector('[data-inspector-agent="agent-a"]')).not.toBeNull();
+});
+
 it('passes the session shell to a loaded child rail without replacing the child usage', async () => {
   const forest = testForest();
   const child = { ...createViewState('session'), loaded: true, transcriptReady: true,
@@ -3655,6 +3718,83 @@ it('inherits model and yolo permission on a branch bound to constrained profile:
   );
 });
 
+it.each([false, true])('keeps plugin inserts and auto-submit on the issuing branch (split=%s)', async (split) => {
+  const forest = testForest('idle', false, { isBranch: true, executorId: 'native' });
+  const controller = controllerStub({ forest, agentStates: { child: { ...createViewState('session'), loaded: true, transcriptReady: true } } });
+  const mainKey = agentDraftKey(harness.scopeId, 'session', 'main');
+  const branchKey = agentDraftKey(harness.scopeId, 'session', 'child');
+  writeDraft(mainKey, 'independent main draft');
+  const { submission } = beginPendingSubmissionFlight(mainKey, {
+    scope: mainKey, connectionScopeId: harness.scopeId, payload: 'retry', key: 'retry-main', draftText: readDraft(mainKey),
+  });
+  queries.setQueryData(pluginGuiSlotsQueryKey(harness.scopeId, { sessionId: 'session' }), ['insert', 'submit'].map((command) => ({
+    slot: 'slash-command', id: command, command, pluginId: 'example', needsSession: true,
+    description: { default: command }, argumentHint: { default: 'topic' },
+    action: { kind: 'insert_prompt', text: 'Check $ARGUMENTS', submit: command === 'submit' },
+  })));
+  const sendMain = vi.fn();
+  harness.sendAgentMessage.mockResolvedValue(null);
+  await act(async () => root.render(
+    <QueryClientProvider client={queries}><I18nProvider><MemoryRouter>
+      {split ? <Composer sessionId="session" value={readDraft(mainKey)} onChange={(text) => writeDraft(mainKey, text)} busy={false} onSend={sendMain}
+        agentProfileCatalogMode={{ mode: 'disabled' }} disabled={false} permissionMode="auto" planMode={false}
+        model="fixture/kiki-pro" defaultModel={undefined} serverDefaultModel={undefined} modelSource="session"
+        effort={undefined} efforts={undefined} attachments={[]} onChangeAttachments={vi.fn()} onChangeModel={vi.fn()}
+        onChangePermissionMode={vi.fn()} onChangePlanMode={vi.fn()} onChangeEffort={vi.fn()} /> : null}
+      <AgentWorkspace target={{ sessionId: 'session', agentId: 'child' }} controller={controller} forest={forest}
+        sessionState={{ ...createViewState('session'), loaded: true }} inheritMediaPreview={split}
+        navigation={{ openAgent: vi.fn(), openAgentRoute: vi.fn(), openSession: vi.fn() }}
+        railOpen={false} railIsOverlay={false} onToggleRail={vi.fn()} onCloseRail={vi.fn()} onCancelTask={vi.fn()} onStopAgentTask={vi.fn()} />
+    </MemoryRouter></I18nProvider></QueryClientProvider>,
+  ));
+  await settle();
+  const submit = async (command: string) => {
+    const input = composerInput(dock);
+    await typeText(input, command);
+    await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); });
+    await settle();
+  };
+  await submit('/insert scope');
+  expect(composerInput(dock).value).toBe('Check scope');
+  expect(readDraft(branchKey)).toBe('Check scope');
+  await submit('/submit destination');
+  expect(harness.sendAgentMessage).toHaveBeenCalledExactlyOnceWith('session', 'child', 'Check destination', expect.any(Array), expect.any(String), undefined);
+  expect(sendMain).not.toHaveBeenCalled();
+  expect(readDraft(mainKey)).toBe('independent main draft');
+  expect(readPendingSubmission(mainKey)).toEqual(submission);
+});
+
+it('does not advertise or dispatch main-only actions from the branch', async () => {
+  queries.setQueryData(pluginGuiSlotsQueryKey(harness.scopeId, { sessionId: 'session' }), [{
+    slot: 'slash-command', id: 'helper', command: 'goal-helper', pluginId: 'example', needsSession: true,
+    description: { default: 'Another command' }, action: { kind: 'insert_prompt', text: 'Unrelated prompt', submit: true },
+  }]);
+  const forest = testForest('idle', false, { isBranch: true, executorId: 'native' });
+  await renderWorkspace({ forest, controller: controllerStub({ forest, agentStates: {
+    child: { ...createViewState('session'), loaded: true, transcriptReady: true, planMode: true },
+  } }) });
+  await settle();
+  await typeText(composerInput(dock), '/');
+  await settle();
+  const menu = document.querySelector('[data-composer-menu]');
+  expect(menu?.textContent).toContain('/plan');
+  expect(menu?.textContent).toContain('/goal-helper');
+  expect(menu?.textContent).not.toMatch(/\/(?:undo|compact|fork|goal)(?!-helper)/);
+  for (const command of ['/undo', '/compact', '/fork', '/goal', '/goal keep this objective']) {
+    const input = composerInput(dock);
+    await typeText(input, command);
+    await settle();
+    if (command === '/goal') expect(document.querySelector('[data-composer-menu]')?.textContent).toContain('/goal-helper');
+    await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); });
+    await settle();
+    expect(composerInput(dock).value).toBe(command);
+    expect(readDraft(agentDraftKey(harness.scopeId, 'session', 'child'))).toBe(command);
+    expect(dock.textContent).toContain(`Use ${command.split(' ')[0]} in the main conversation.`);
+    expect(harness.sendAgentMessage).not.toHaveBeenCalled();
+    expect(harness.exitPlan).not.toHaveBeenCalled();
+  }
+});
+
 it('keeps a merged branch chat live and offers to split it into its own thread', async () => {
   harness.promoteAvailable = true;
   harness.promoteAgent.mockResolvedValue({ id: 'promoted-thread' });
@@ -4152,6 +4292,8 @@ it('resolves authoritative branch identity for agent-<N> deep-links outside fore
     roots: [],
     byId: {},
   };
+  harness.mountRealRail = true;
+  const rail = document.createElement('div');
   const tailOnlyBranchState = {
     ...createViewState('session'),
     loaded: true,
@@ -4179,7 +4321,9 @@ it('resolves authoritative branch identity for agent-<N> deep-links outside fore
               sessionState={createViewState('session')}
               forest={emptyForest}
               navigation={{ openAgent: vi.fn(), openAgentRoute: vi.fn(), openSession: vi.fn() }}
-              railOpen={false}
+              slots={{ header, dock, rail, heroFooter: null, footer: null, preview: null }}
+              locateSpawnInMenu
+              railOpen
               railIsOverlay={false}
               onToggleRail={vi.fn()}
               onCloseRail={vi.fn()}
@@ -4229,6 +4373,11 @@ it('resolves authoritative branch identity for agent-<N> deep-links outside fore
   expect(header.querySelector('[data-branch-seam-header]')?.textContent).toBe('Compact');
   expect(dock.querySelector('[data-selection-diagnostic]')).toBeNull();
   expect(header.textContent).toContain('Investigate auth');
+  expect(rail.querySelector('[data-inspector-agent="agent-425"]')).not.toBeNull();
+  expect(rail.querySelector('[data-rail-locate]')).toBeNull();
+  await act(async () => { header.querySelector<HTMLButtonElement>('[data-agent-actions] > button')!.click(); });
+  expect(header.querySelector('[data-agent-actions] [role="menu"]')).not.toBeNull();
+  expect(header.querySelector('[data-agent-locate-spawn]')).toBeNull();
 });
 
 it('virtualizes AgentFamilyPopover on 10,000 siblings with bounded DOM rows and merges remote searchSubagents hits', async () => {
