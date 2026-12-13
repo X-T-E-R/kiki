@@ -26,6 +26,8 @@ export interface TranscriptAttachment extends ContentWindow {
   readonly name?: string;
   readonly size?: number;
   readonly source?: AttachmentSource;
+  /** Uncompressed original session media id when `source` holds a compressed copy. */
+  readonly originalFileId?: string;
   readonly owner?: TranscriptAnchor;
   /** Inline position marker inside the carrier's text, e.g. '[Image #1]'. */
   readonly placeholder?: string;

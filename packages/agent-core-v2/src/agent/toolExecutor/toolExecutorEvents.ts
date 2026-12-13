@@ -34,6 +34,7 @@ export interface ToolResultEventPayload {
   readonly turnId: number;
   readonly toolCallId: string;
   readonly output: unknown;
+  readonly note?: string;
   readonly isError?: boolean;
   readonly synthetic?: boolean;
 }

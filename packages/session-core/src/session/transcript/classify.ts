@@ -766,7 +766,7 @@ function matchesAttachmentFileId(fileId: string | undefined, basename: string): 
     return false;
   }
   if (basename.startsWith(`${fileId}-`) || basename === `${fileId}.wav`) return true;
-  const wavSafeId = fileId.replace(/[^A-Za-z0-9_-]/gu, '_').slice(0, 120) || 'media';
+  const wavSafeId = fileId.replaceAll(/[^A-Za-z0-9_-]/gu, '_').slice(0, 120) || 'media';
   return basename === `${wavSafeId}.wav`;
 }
 
@@ -777,6 +777,117 @@ function namesMatchAttachment(itemName: string | undefined, noticeName: string |
   return left === right || stemOfAttachmentName(left) === stemOfAttachmentName(right);
 }
 
+const ATTACHMENT_FILE_ID_PREFIX_RE = /^(f_[A-Za-z0-9][A-Za-z0-9_-]*)$/;
+const ATTACHMENT_UUID_FILE_ID_PREFIX_RE = /^(f_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-/iu;
+const IMAGE_COMPRESSION_ORIGINAL_PATH_RE = /The uncompressed original is saved at "([^"]+)";/g;
+
+function extractAttachmentNoticeFileId(basename: string, noticeName: string | undefined): string | undefined {
+  if (noticeName !== undefined && noticeName !== '') {
+    const suffix = `-${sanitizeNoticeAttachmentName(noticeName)}`;
+    if (basename.length > suffix.length && basename.toLowerCase().endsWith(suffix.toLowerCase())) {
+      const prefix = basename.slice(0, basename.length - suffix.length);
+      if (ATTACHMENT_FILE_ID_PREFIX_RE.test(prefix)) return prefix;
+    }
+  }
+  return ATTACHMENT_UUID_FILE_ID_PREFIX_RE.exec(basename)?.[1];
+}
+
+/** Extract uncompressed original paths recorded by Kiki's `buildImageCompressionCaption`. */
+export function extractImageCompressionOriginalPaths(text: string | undefined): readonly string[] {
+  if (text === undefined || !text.includes('The uncompressed original is saved at "')) return [];
+  const paths: string[] = [];
+  for (const match of text.matchAll(IMAGE_COMPRESSION_ORIGINAL_PATH_RE)) {
+    const candidate = match[1]?.trim();
+    if (candidate !== undefined && candidate !== '') paths.push(candidate);
+  }
+  return paths;
+}
+
+/**
+ * Recover `originalFileId` on compressed image media from `image_compression`
+ * caption reminders. The caption's recorded host path is never adopted —
+ * mutable host paths cannot stand in for immutable historical bytes — and a
+ * reminder is trusted only when its basename carries the Kiki
+ * `f_<uuid>-<sanitized name>` shape: the uuid is the immutable session-media id
+ * the server materialized the original bytes under, and the trailing sanitized
+ * name must exactly match the media item's own name. Reminders without a uuid,
+ * or without an exact name-bound target, are ignored entirely rather than
+ * paired into the first unclaimed slot, so reordered, mixed or same-named
+ * images never receive another image's original identity.
+ */
+export function applyImageCompressionOriginalPaths(
+  media: readonly MediaRef[],
+  originalPaths: readonly string[],
+): readonly MediaRef[] {
+  if (media.length === 0 || originalPaths.length === 0) return media;
+  const items: MediaRef[] = [...media];
+  let changed = false;
+  const consumedIndices = new Set<number>();
+
+  const reminders: { basename: string; uuidOriginalId: string }[] = [];
+  for (const originalPath of originalPaths) {
+    const basename = attachmentBasename(originalPath);
+    const uuidOriginalId = ATTACHMENT_UUID_FILE_ID_PREFIX_RE.exec(basename)?.[1];
+    if (uuidOriginalId !== undefined) reminders.push({ basename, uuidOriginalId });
+  }
+  if (reminders.length === 0) return media;
+
+  const live: { basename: string; uuidOriginalId: string }[] = [];
+  for (const reminder of reminders) {
+    const selfIndex = items.findIndex((item, index) =>
+      !consumedIndices.has(index) &&
+      item.kind === 'image' &&
+      item.originalFileId !== undefined &&
+      matchesAttachmentFileId(item.originalFileId, reminder.basename),
+    );
+    if (selfIndex >= 0) {
+      consumedIndices.add(selfIndex);
+    } else {
+      live.push(reminder);
+    }
+  }
+
+  const reminderFileNameOf = (reminder: { basename: string; uuidOriginalId: string }): string =>
+    reminder.basename.slice(reminder.uuidOriginalId.length + 1).toLowerCase();
+  const groups = new Map<string, { basename: string; uuidOriginalId: string }[]>();
+  for (const reminder of live) {
+    const fileName = reminderFileNameOf(reminder);
+    if (fileName === '') continue;
+    const group = groups.get(fileName) ?? [];
+    group.push(reminder);
+    groups.set(fileName, group);
+  }
+
+  for (const [fileName, group] of groups) {
+    const candidates: number[] = [];
+    for (let index = 0; index < items.length; index += 1) {
+      if (consumedIndices.has(index)) continue;
+      const item = items[index]!;
+      if (item.kind !== 'image' || item.originalFileId !== undefined || item.name === undefined) continue;
+      if (sanitizeNoticeAttachmentName(item.name).toLowerCase() !== fileName) continue;
+      if (group.some((reminder) => matchesAttachmentFileId(item.fileId, reminder.basename))) continue;
+      candidates.push(index);
+    }
+    if (candidates.length !== group.length) continue;
+    for (let ordinal = 0; ordinal < group.length; ordinal += 1) {
+      const targetIndex = candidates[ordinal]!;
+      const existing = items[targetIndex]!;
+      if (group[ordinal]!.uuidOriginalId === existing.fileId) {
+        consumedIndices.add(targetIndex);
+        continue;
+      }
+      items[targetIndex] = {
+        ...existing,
+        originalFileId: group[ordinal]!.uuidOriginalId,
+      };
+      consumedIndices.add(targetIndex);
+      changed = true;
+    }
+  }
+
+  return changed ? items : media;
+}
+
 /**
  * Fold attachment presentation spans into existing structured media refs when
  * they describe the materialized copy of the same image/video/audio/file part,
@@ -785,9 +896,21 @@ function namesMatchAttachment(itemName: string | undefined, noticeName: string |
 export function mergeMediaWithPresentation(
   media: readonly MediaRef[] | undefined,
   presentation: TextPresentation | undefined,
+  text?: string,
 ): readonly MediaRef[] {
   const notices = mediaFromTextPresentation(presentation);
-  if (notices.length === 0) return media ?? [];
+  const compressionPaths = (() => {
+    if (text === undefined || presentation === undefined) return [];
+    const paths: string[] = [];
+    for (const span of presentation.spans) {
+      if (span.kind !== 'image_compression') continue;
+      const start = Math.max(0, Math.min(text.length, span.start));
+      const end = Math.max(start, Math.min(text.length, span.end));
+      if (end > start) paths.push(...extractImageCompressionOriginalPaths(text.slice(start, end)));
+    }
+    return paths;
+  })();
+  if (notices.length === 0 && compressionPaths.length === 0) return media ?? [];
   const items: MediaRef[] = [...(media ?? [])];
   const claimedPrimary = new Set<number>();
   const claimedAudioWav = new Set<number>();
@@ -804,6 +927,14 @@ export function mergeMediaWithPresentation(
     const isWavNotice = notice.mime?.toLowerCase() === 'audio/wav' || basename.toLowerCase().endsWith('.wav');
 
     let targetIndex = items.findIndex((item) => matchesAttachmentFileId(item.fileId, basename));
+
+    if (targetIndex < 0 && family === 'image') {
+      targetIndex = items.findIndex((item, index) =>
+        !claimedPrimary.has(index) &&
+        item.kind === 'image' &&
+        matchesAttachmentFileId(item.originalFileId, basename),
+      );
+    }
 
     if (targetIndex < 0 && family !== undefined) {
       targetIndex = items.findIndex((item, index) => {
@@ -850,6 +981,16 @@ export function mergeMediaWithPresentation(
       }
       const keepCanonicalWithoutHostPath = existing.fileId !== undefined || existing.blobHash !== undefined || existing.detail !== undefined;
       const preferExistingMeta = resolvedKind === 'audio' && isWavNotice && existing.mime !== undefined && existing.mime.toLowerCase() !== 'audio/wav';
+      let originalFileId = existing.originalFileId;
+      const isDeferredAttachmentSelf = existing.detail !== undefined && existing.fileId === undefined;
+      if (resolvedKind === 'image' && notice.path !== undefined && notice.path !== '') {
+        if (originalFileId === undefined && !isDeferredAttachmentSelf && !matchesAttachmentFileId(existing.fileId, basename)) {
+          const noticeFileId = extractAttachmentNoticeFileId(basename, notice.name);
+          if (noticeFileId !== undefined && noticeFileId !== existing.fileId) {
+            originalFileId = noticeFileId;
+          }
+        }
+      }
       items[targetIndex] = {
         ...existing,
         kind: resolvedKind,
@@ -857,6 +998,7 @@ export function mergeMediaWithPresentation(
         mime: preferExistingMeta ? existing.mime : (existing.mime ?? notice.mime),
         size: preferExistingMeta ? (existing.size ?? notice.size) : (existing.size ?? notice.size),
         path: keepCanonicalWithoutHostPath ? existing.path : (existing.path ?? notice.path),
+        ...(originalFileId !== undefined ? { originalFileId } : {}),
       };
       if (notice.path !== undefined && notice.path !== '') seenStandalonePaths.add(notice.path);
       continue;
@@ -869,7 +1011,8 @@ export function mergeMediaWithPresentation(
     standalone.push(notice);
   }
 
-  return [...items, ...standalone];
+  const combined = [...items, ...standalone];
+  return compressionPaths.length > 0 ? applyImageCompressionOriginalPaths(combined, compressionPaths) : combined;
 }
 
 function contentPartsTextPresentation(
@@ -910,6 +1053,7 @@ export function projectMessageContent(
   for (const part of content) {
     if (part.type === 'text') parts.push(part.text);
   }
+  const text = parts.join('\n');
   const presentation = contentPartsTextPresentation(content, contentRefs);
-  return { text: parts.join('\n'), presentation, media: mergeMediaWithPresentation(mediaFromContentParts(content), presentation) };
+  return { text, presentation, media: mergeMediaWithPresentation(mediaFromContentParts(content), presentation, text) };
 }

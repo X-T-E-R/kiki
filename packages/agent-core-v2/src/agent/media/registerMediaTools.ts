@@ -27,6 +27,7 @@ export interface RegisterMediaToolsDeps {
   readonly cpuWorker?: ICpuWorkerService;
   readonly imageLimits?: ImageDeliveryLimits;
   readonly blobService?: IAgentBlobService;
+  readonly agentId?: string;
 }
 
 export function registerMediaTools(
@@ -52,6 +53,7 @@ export function registerMediaTools(
       deps.cpuWorker,
       deps.imageLimits,
       deps.blobService,
+      deps.agentId,
     ),
   );
 }

@@ -1160,6 +1160,7 @@ export class AgentToolExecutorService implements IAgentToolExecutorService {
         turnId: options.turnId,
         toolCallId: call.toolCall.id,
         output: result.output,
+        note: result.note,
         isError: result.isError,
       }),
     );

@@ -241,9 +241,9 @@ export function contentToCoreParts(content: WireContent): ContentPart[] {
             },
       );
     }
-    else if (part.type === 'image' && part.source.kind === 'url') parts.push({ type: 'image_url', imageUrl: { url: part.source.url, id: part.source.id, name: part.name, size: sizeOfMediaPart(part) } });
-    else if (part.type === 'image' && part.source.kind === 'base64') parts.push({ type: 'image_url', imageUrl: { url: `data:${part.source.media_type};base64,${part.source.data}`, name: part.name, size: sizeOfMediaPart(part) } });
-    else if (part.type === 'image' && part.source.kind === 'session_media') parts.push({ type: 'image_url', imageUrl: { url: buildDaemonFileUrl(part.source.file_id), id: part.source.file_id, name: part.name, size: sizeOfMediaPart(part) } });
+    else if (part.type === 'image' && part.source.kind === 'url') parts.push({ type: 'image_url', imageUrl: { url: part.source.url, id: part.source.id, name: part.name, ...(part.original_file_id !== undefined ? { originalFileId: part.original_file_id } : {}), size: sizeOfMediaPart(part) } });
+    else if (part.type === 'image' && part.source.kind === 'base64') parts.push({ type: 'image_url', imageUrl: { url: `data:${part.source.media_type};base64,${part.source.data}`, name: part.name, ...(part.original_file_id !== undefined ? { originalFileId: part.original_file_id } : {}), size: sizeOfMediaPart(part) } });
+    else if (part.type === 'image' && part.source.kind === 'session_media') parts.push({ type: 'image_url', imageUrl: { url: buildDaemonFileUrl(part.source.file_id), id: part.source.file_id, name: part.name, ...(part.original_file_id !== undefined ? { originalFileId: part.original_file_id } : {}), size: sizeOfMediaPart(part) } });
     else if (part.type === 'video' && part.source.kind === 'url') parts.push({ type: 'video_url', videoUrl: { url: part.source.url, id: part.source.id, name: part.name, size: sizeOfMediaPart(part) } });
     else if (part.type === 'video' && part.source.kind === 'base64') parts.push({ type: 'video_url', videoUrl: { url: `data:${part.source.media_type};base64,${part.source.data}`, name: part.name, size: sizeOfMediaPart(part) } });
     else if (part.type === 'video' && part.source.kind === 'session_media') parts.push({ type: 'video_url', videoUrl: { url: buildDaemonFileUrl(part.source.file_id), id: part.source.file_id, name: part.name, size: sizeOfMediaPart(part) } });
@@ -468,6 +468,7 @@ export async function resolvePromptMediaFiles(
       if (compressed.changed) {
         const rawBytes = Buffer.from(part.source.data, 'base64');
         let originalPath: string | null = null;
+        let originalFileId = part.original_file_id;
         if (options.sessionMedia !== undefined) {
           const origId = `f_${randomUUID()}`;
           const origName = part.name ?? `original.${imageExtensionForMime(part.source.media_type)}`;
@@ -479,6 +480,7 @@ export async function resolvePromptMediaFiles(
             data: rawBytes,
             stream: () => Readable.from(rawBytes),
           });
+          originalFileId ??= origId;
           const attachmentsDir = await resolveAttachmentsDir();
           originalPath = await materializeAttachmentToDir(
             {
@@ -523,6 +525,7 @@ export async function resolvePromptMediaFiles(
           type: 'image',
           source: { kind: 'base64', media_type: compressed.mimeType, data: compressed.base64 },
           name: part.name,
+          ...(originalFileId !== undefined ? { original_file_id: originalFileId } : {}),
         });
         return { notes, items, changed: true };
       }
@@ -660,10 +663,14 @@ export async function resolvePromptMediaFiles(
           presentation: { spans: [{ start: 0, end: text.length, kind: 'image_compression' }] },
         });
       }
+      const originalFileId = compressed.changed
+        ? (part.original_file_id ?? file.meta.id)
+        : part.original_file_id;
       items.push({
         type: 'image',
         source: { kind: 'url', url: buildDaemonFileUrl(finalFile.meta.id) },
         name: sanitizeAttachmentName(part.name ?? file.meta.name),
+        ...(originalFileId !== undefined && originalFileId !== finalFile.meta.id ? { original_file_id: originalFileId } : {}),
       });
       return { notes, items, changed: true };
     }

@@ -29,6 +29,7 @@ export interface TurnStartedPayload {
     kind: 'image' | 'video' | 'audio';
     fileId: string;
     name?: string;
+    originalFileId?: string;
   }[];
 }
 
@@ -68,7 +69,15 @@ export function turnPromptAttachments(
     if (part.type === 'image_url') {
       const fileId = promptMediaFileId(part.imageUrl.url, part.imageUrl.id);
       if (fileId !== undefined) {
-        attachments.push({ kind: 'image', fileId, name: part.imageUrl.name });
+        const originalFileId =
+          part.imageUrl.originalFileId !== undefined && part.imageUrl.originalFileId !== fileId
+            ? part.imageUrl.originalFileId
+            : undefined;
+        attachments.push(
+          originalFileId !== undefined
+            ? { kind: 'image', fileId, name: part.imageUrl.name, originalFileId }
+            : { kind: 'image', fileId, name: part.imageUrl.name },
+        );
       }
     } else if (part.type === 'video_url') {
       const fileId = promptMediaFileId(part.videoUrl.url, part.videoUrl.id);

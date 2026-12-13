@@ -477,6 +477,7 @@ export type AgentTranscriptFrame =
       output?: unknown;
       display?: unknown;
       error?: string;
+      note?: string;
       errorCode?: string;
       inputText?: string;
       startedAt?: string;
@@ -586,6 +587,7 @@ export interface AgentTranscriptAttachment {
     | { readonly kind: 'url'; readonly url: string }
     | { readonly kind: 'file'; readonly fileId: string }
     | { readonly kind: 'session_media'; readonly fileId: string };
+  readonly originalFileId?: string;
   readonly placeholder?: string;
   /** Present when `source` was omitted from the window; read it by reference. */
   readonly detailRef?: { readonly kind: 'attachment'; readonly attachmentId: string };

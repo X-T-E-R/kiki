@@ -123,6 +123,9 @@ type SessionMediaLoad =
       readonly name?: string;
       readonly url: string;
       readonly thumbnailUrl?: string;
+      readonly resolvedOriginal?: boolean;
+      readonly resolvedFileId?: string;
+      readonly resolvedPath?: string;
     };
 
 interface CachedMediaEntry {
@@ -566,9 +569,13 @@ export function useSessionMedia(
   const preview = useMediaPreview();
   const providerOwner = preview?.registerGalleryImage as object | undefined;
   const hostPath = item.path === undefined ? undefined : resolveHostPath(item.path, preview?.cwd);
+  const originalFileId =
+    !previewOnly && item.kind === 'image' && item.originalFileId !== undefined && item.originalFileId !== item.fileId
+      ? item.originalFileId
+      : undefined;
   const source = useMemo(
-    () => ({ client, scopeKey, sessionId, fileId: item.fileId, path: hostPath, attempt }),
-    [client, scopeKey, sessionId, item.fileId, hostPath, item.mime, item.kind, item.blobHash, previewOnly, attempt],
+    () => ({ client, scopeKey, sessionId, fileId: item.fileId, originalFileId, path: hostPath, attempt }),
+    [client, scopeKey, sessionId, item.fileId, originalFileId, hostPath, item.mime, item.kind, item.blobHash, previewOnly, attempt],
   );
   const [loaded, setLoaded] = useState<{ source: typeof source; load: SessionMediaLoad }>({ source, load: { status: 'loading' } });
   const setLoad = useCallback((load: SessionMediaLoad) => { setLoaded({ source, load }); }, [source]);
@@ -576,12 +583,66 @@ export function useSessionMedia(
 
   useLayoutEffect(() => {
     if (!enabled) { setLoad({ status: 'loading' }); return; }
-    const hasSessionMedia = sessionId !== undefined && item.fileId !== undefined;
-    if (client === undefined || (!hasSessionMedia && hostPath === undefined) || (previewOnly && item.kind !== 'image' && item.kind !== 'video')) {
-      setLoad({ status: 'failed', failureKind: !hasSessionMedia && hostPath === undefined ? 'missing' : 'transient' });
+    interface MediaReadCandidate {
+      readonly kind: 'session' | 'host';
+      readonly fileId?: string;
+      readonly path?: string;
+      readonly isOriginal: boolean;
+      readonly cacheKey: string | undefined;
+      readonly mimeHint?: string;
+    }
+    const candidates: MediaReadCandidate[] = [];
+    if (previewOnly) {
+      if (sessionId !== undefined && item.fileId !== undefined) {
+        candidates.push({
+          kind: 'session',
+          fileId: item.fileId,
+          isOriginal: false,
+          cacheKey: sessionMediaCacheKey(scopeKey, sessionId, item.fileId, hostPath, true, item.mime),
+          mimeHint: item.mime,
+        });
+      } else if (hostPath !== undefined) {
+        candidates.push({
+          kind: 'host',
+          path: hostPath,
+          isOriginal: false,
+          cacheKey: sessionMediaCacheKey(scopeKey, sessionId, undefined, hostPath, true, item.mime),
+          mimeHint: item.mime,
+        });
+      }
+    } else {
+      if (sessionId !== undefined && originalFileId !== undefined) {
+        candidates.push({
+          kind: 'session',
+          fileId: originalFileId,
+          isOriginal: true,
+          cacheKey: sessionMediaCacheKey(scopeKey, sessionId, originalFileId, undefined, false, undefined),
+        });
+      }
+      if (sessionId !== undefined && item.fileId !== undefined) {
+        candidates.push({
+          kind: 'session',
+          fileId: item.fileId,
+          isOriginal: false,
+          cacheKey: sessionMediaCacheKey(scopeKey, sessionId, item.fileId, hostPath, false, item.mime),
+          mimeHint: item.mime,
+        });
+      } else if (hostPath !== undefined) {
+        candidates.push({
+          kind: 'host',
+          path: hostPath,
+          isOriginal: false,
+          cacheKey: sessionMediaCacheKey(scopeKey, sessionId, undefined, hostPath, false, item.mime),
+          mimeHint: item.mime,
+        });
+      }
+    }
+
+    if (client === undefined || candidates.length === 0 || (previewOnly && item.kind !== 'image' && item.kind !== 'video')) {
+      setLoad({ status: 'failed', failureKind: candidates.length === 0 ? 'missing' : 'transient' });
       return;
     }
-    const cacheKey = sessionMediaCacheKey(scopeKey, sessionId, item.fileId, hostPath, previewOnly, item.mime);
+
     let objectUrl: string | undefined;
     let thumbnailUrl: string | undefined;
     const revokeThumbnail = () => {
@@ -596,20 +657,30 @@ export function useSessionMedia(
         objectUrl = undefined;
       }
     };
+    const primary = candidates[0]!;
     const cached = attempt === 0
-      ? peekMediaCache(client, providerOwner, cacheKey, {
+      ? peekMediaCache(client, providerOwner, primary.cacheKey, {
           previewOnly,
           sessionId,
-          fileId: item.fileId,
-          hostPath,
-          mime: item.mime,
+          fileId: primary.fileId,
+          hostPath: primary.path,
+          mime: primary.mimeHint,
         })
       : undefined;
     if (cached !== undefined) {
-      const cachedMime = effectiveMediaMime(cached.bytes, cached.mime, item.mime, item.kind);
+      const cachedMime = effectiveMediaMime(cached.bytes, cached.mime, primary.mimeHint, item.kind);
       objectUrl = URL.createObjectURL(new Blob([cached.bytes as BlobPart], { type: cachedMime }));
-      setLoad({ status: 'ready', bytes: cached.bytes, mime: cachedMime, name: cached.name, url: objectUrl });
-      if (hasSessionMedia) {
+      setLoad({
+        status: 'ready',
+        bytes: cached.bytes,
+        mime: cachedMime,
+        name: cached.name,
+        url: objectUrl,
+        resolvedOriginal: primary.isOriginal,
+        resolvedFileId: primary.fileId,
+        resolvedPath: primary.path,
+      });
+      if (primary.kind === 'session') {
         return () => {
           revokeObject();
         };
@@ -630,7 +701,6 @@ export function useSessionMedia(
     if (cached === undefined) {
       setLoad(thumbnailUrl === undefined ? { status: 'loading' } : { status: 'loading', thumbnailUrl });
     }
-    const options = { ...client.readingOptions(), signal: controller.signal, mediaType: item.mime };
     const fetchConfig = getMediaFetchConfig();
     const canFallbackToOriginal = (error: unknown): boolean => {
       if (!previewOnly || item.kind !== 'image' || !isMediaPreviewUnavailable(error)) return false;
@@ -645,100 +715,173 @@ export function useSessionMedia(
     };
     const canUseSessionFs =
       sessionId !== undefined && typeof (client as { fsRead?: unknown }).fsRead === 'function';
-    let storedByClientPreviewCache = previewOnly && clientOwnsPreviewCache(client);
-    const fallbackOptions = { ...options, maxBytes: fetchConfig.inlineFallbackMaxBytes };
     const enforceInlineFallbackBudget = <T extends { bytes: Uint8Array }>(result: T): T => {
       if (result.bytes.byteLength > fetchConfig.inlineFallbackMaxBytes) {
         throw new ApiError({ code: 413, msg: 'preview_budget_exceeded', data: null });
       }
       return result;
     };
-    const readSession = (): Promise<{ bytes: Uint8Array; mime: string; name?: string; etag?: string; notModified?: boolean }> => {
-      const primary = previewOnly
-        ? client.readSessionMediaPreviewBytes(sessionId!, item.fileId!, options)
-        : client.readSessionMediaBytes(sessionId!, item.fileId!, options);
-      return primary.catch((error: unknown) => {
-        if (controller.signal.aborted || !canFallbackToOriginal(error)) throw error;
-        storedByClientPreviewCache = false;
-        return client.readSessionMediaBytes(sessionId!, item.fileId!, fallbackOptions).then(enforceInlineFallbackBudget);
-      });
-    };
-    const readHost = async (): Promise<{ bytes: Uint8Array; mime: string; name?: string; etag?: string; notModified?: boolean }> => {
-      const workspaceReadOptions = cached?.etag === undefined
-        ? { signal: controller.signal }
-        : { signal: controller.signal, ifNoneMatch: cached.etag };
-      if (previewOnly && item.kind === 'video') {
-        const inWorkspace = sessionId !== undefined && toWorkspaceRelativePath(hostPath!, preview?.cwd) !== undefined;
-        if (remoteBrokered) {
-          throw (
-            inWorkspace
-              ? new ApiError({ code: 413, msg: 'preview_unavailable', data: null })
-              : makeRemoteUnreadableError()
-          );
+    const readCandidate = (
+      candidate: MediaReadCandidate,
+      candidateCached: CachedMediaEntry | undefined,
+    ): {
+      promise: Promise<{ bytes: Uint8Array; mime: string; name?: string; etag?: string; notModified?: boolean }>;
+      storedByClientPreviewCache: () => boolean;
+    } => {
+      const options = { ...client.readingOptions(), signal: controller.signal, mediaType: candidate.mimeHint };
+      const fallbackOptions = { ...options, maxBytes: fetchConfig.inlineFallbackMaxBytes };
+      let storedByClientPreviewCache = previewOnly && clientOwnsPreviewCache(client);
+
+      const readSession = (): Promise<{ bytes: Uint8Array; mime: string; name?: string; etag?: string; notModified?: boolean }> => {
+        const primaryRead = previewOnly
+          ? client.readSessionMediaPreviewBytes(sessionId!, candidate.fileId!, options)
+          : client.readSessionMediaBytes(sessionId!, candidate.fileId!, options);
+        return primaryRead.catch((error: unknown) => {
+          if (controller.signal.aborted || !canFallbackToOriginal(error)) throw error;
+          storedByClientPreviewCache = false;
+          return client.readSessionMediaBytes(sessionId!, candidate.fileId!, fallbackOptions).then(enforceInlineFallbackBudget);
+        });
+      };
+
+      const readHost = async (): Promise<{ bytes: Uint8Array; mime: string; name?: string; etag?: string; notModified?: boolean }> => {
+        const targetPath = candidate.path!;
+        const workspaceReadOptions = candidateCached?.etag === undefined
+          ? { signal: controller.signal }
+          : { signal: controller.signal, ifNoneMatch: candidateCached.etag };
+        if (previewOnly && item.kind === 'video') {
+          const inWorkspace = sessionId !== undefined && toWorkspaceRelativePath(targetPath, preview?.cwd) !== undefined;
+          if (remoteBrokered) {
+            throw (
+              inWorkspace
+                ? new ApiError({ code: 413, msg: 'preview_unavailable', data: null })
+                : makeRemoteUnreadableError()
+            );
+          }
+          try {
+            return await client.readHostMediaPreviewBytes(targetPath, options);
+          } catch (error: unknown) {
+            if (!localConnection && isRemoteUnavailableError(error) && inWorkspace) {
+              throw new ApiError({ code: 413, msg: 'preview_unavailable', data: null });
+            }
+            throw error;
+          }
+        }
+        if (!localConnection && canUseSessionFs) {
+          storedByClientPreviewCache = false;
+          return readPreviewFileBytes(client, targetPath, workspaceScope, workspaceReadOptions);
         }
         try {
-          return await client.readHostMediaPreviewBytes(hostPath!, options);
+          return previewOnly
+            ? await client.readHostMediaPreviewBytes(targetPath, options)
+            : await client.readHostFileBytes(targetPath, candidateCached?.etag === undefined ? options : { ...options, ifNoneMatch: candidateCached.etag });
         } catch (error: unknown) {
-          if (!localConnection && isRemoteUnavailableError(error) && inWorkspace) {
-            throw new ApiError({ code: 413, msg: 'preview_unavailable', data: null });
+          if (!controller.signal.aborted && canUseSessionFs && isRemoteUnavailableError(error)) {
+            storedByClientPreviewCache = false;
+            return readWorkspaceBytesViaSession(client, sessionId!, targetPath, preview?.cwd, workspaceReadOptions);
           }
-          throw error;
-        }
-      }
-      if (!localConnection && canUseSessionFs) {
-        storedByClientPreviewCache = false;
-        return readPreviewFileBytes(client, hostPath!, workspaceScope, workspaceReadOptions);
-      }
-      try {
-        return previewOnly
-          ? await client.readHostMediaPreviewBytes(hostPath!, options)
-          : await client.readHostFileBytes(hostPath!, cached?.etag === undefined ? options : { ...options, ifNoneMatch: cached.etag });
-      } catch (error: unknown) {
-        if (!controller.signal.aborted && canUseSessionFs && isRemoteUnavailableError(error)) {
+          if (controller.signal.aborted || !canFallbackToOriginal(error)) throw error;
           storedByClientPreviewCache = false;
-          return readWorkspaceBytesViaSession(client, sessionId!, hostPath!, preview?.cwd, workspaceReadOptions);
+          const hostFallbackOptions = candidateCached?.etag === undefined
+            ? fallbackOptions
+            : { ...fallbackOptions, ifNoneMatch: candidateCached.etag };
+          return enforceInlineFallbackBudget(await client.readHostFileBytes(targetPath, hostFallbackOptions));
         }
-        if (controller.signal.aborted || !canFallbackToOriginal(error)) throw error;
-        storedByClientPreviewCache = false;
-        const hostFallbackOptions = cached?.etag === undefined
-          ? fallbackOptions
-          : { ...fallbackOptions, ifNoneMatch: cached.etag };
-        return enforceInlineFallbackBudget(await client.readHostFileBytes(hostPath!, hostFallbackOptions));
-      }
+      };
+
+      const scheduleRead = (
+        task: () => Promise<{ bytes: Uint8Array; mime: string; name?: string; etag?: string; notModified?: boolean }>,
+      ) => {
+        if (!previewOnly || clientOwnsMediaFetchLane(client)) return task();
+        return schedulerForFallbackClient(client as object, localConnection).schedule(
+          controller.signal,
+          'preview',
+          task,
+        );
+      };
+
+      return {
+        promise: scheduleRead(() => (candidate.kind === 'session' ? readSession() : readHost())),
+        storedByClientPreviewCache: () => storedByClientPreviewCache,
+      };
     };
-    const scheduleRead = (
-      task: () => Promise<{ bytes: Uint8Array; mime: string; name?: string; etag?: string; notModified?: boolean }>,
-    ) => {
-      if (!previewOnly || clientOwnsMediaFetchLane(client)) return task();
-      return schedulerForFallbackClient(client as object, localConnection).schedule(
-        controller.signal,
-        'preview',
-        task,
-      );
-    };
+
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     let transientRetry = 0;
+    let candidateIndex = 0;
+
     const runRead = () => {
-      const resolved = scheduleRead(() => (hasSessionMedia ? readSession() : readHost()));
-      resolved.then((result) => {
+      const candidate = candidates[candidateIndex]!;
+      const candidateCached = candidateIndex === 0
+        ? cached
+        : (attempt === 0
+          ? peekMediaCache(client, providerOwner, candidate.cacheKey, {
+              previewOnly,
+              sessionId,
+              fileId: candidate.fileId,
+              hostPath: candidate.path,
+              mime: candidate.mimeHint,
+            })
+          : undefined);
+      if (candidateIndex > 0 && candidateCached !== undefined && candidate.kind === 'session') {
+        const cachedMime = effectiveMediaMime(candidateCached.bytes, candidateCached.mime, candidate.mimeHint, item.kind);
+        revokeObject();
+        objectUrl = URL.createObjectURL(new Blob([candidateCached.bytes as BlobPart], { type: cachedMime }));
+        revokeThumbnail();
+        setLoad({
+          status: 'ready',
+          bytes: candidateCached.bytes,
+          mime: cachedMime,
+          name: candidateCached.name,
+          url: objectUrl,
+          resolvedOriginal: candidate.isOriginal,
+          resolvedFileId: candidate.fileId,
+          resolvedPath: candidate.path,
+        });
+        return;
+      }
+      const { promise, storedByClientPreviewCache } = readCandidate(candidate, candidateCached);
+      promise.then((result) => {
         if (controller.signal.aborted) return;
-        if (result.notModified === true && cached !== undefined && objectUrl !== undefined) {
+        if (result.notModified === true && candidateCached !== undefined) {
+          if (objectUrl !== undefined) {
+            revokeThumbnail();
+            return;
+          }
+          const cachedMime = effectiveMediaMime(candidateCached.bytes, candidateCached.mime, candidate.mimeHint, item.kind);
+          objectUrl = URL.createObjectURL(new Blob([candidateCached.bytes as BlobPart], { type: cachedMime }));
           revokeThumbnail();
+          setLoad({
+            status: 'ready',
+            bytes: candidateCached.bytes,
+            mime: cachedMime,
+            name: candidateCached.name,
+            url: objectUrl,
+            resolvedOriginal: candidate.isOriginal,
+            resolvedFileId: candidate.fileId,
+            resolvedPath: candidate.path,
+          });
           return;
         }
         const { bytes, mime, name, etag } = result;
         if (bytes.byteLength === 0) {
+          if (candidateIndex + 1 < candidates.length) {
+            candidateIndex += 1;
+            transientRetry = 0;
+            runRead();
+            return;
+          }
           revokeObject();
           setLoad(thumbnailUrl === undefined ? { status: 'failed', failureKind: 'decode' } : { status: 'failed', thumbnailUrl, failureKind: 'decode' });
           return;
         }
-        const mediaType = effectiveMediaMime(bytes, mime, item.mime, item.kind);
-        storeMediaCache(client, providerOwner, cacheKey, { bytes, mime: mediaType, name, etag }, storedByClientPreviewCache && etag !== undefined);
+        const mediaType = effectiveMediaMime(bytes, mime, candidate.mimeHint, item.kind);
+        storeMediaCache(client, providerOwner, candidate.cacheKey, { bytes, mime: mediaType, name, etag }, storedByClientPreviewCache() && etag !== undefined);
         if (
-          cached !== undefined &&
+          candidateIndex === 0 &&
+          candidateCached !== undefined &&
           objectUrl !== undefined &&
-          ((cached.etag !== undefined && etag === cached.etag) ||
-            (etag === undefined && mediaType === cached.mime && sameBytes(bytes, cached.bytes)))
+          ((candidateCached.etag !== undefined && etag === candidateCached.etag) ||
+            (etag === undefined && mediaType === candidateCached.mime && sameBytes(bytes, candidateCached.bytes)))
         ) {
           revokeThumbnail();
           return;
@@ -746,16 +889,35 @@ export function useSessionMedia(
         revokeObject();
         objectUrl = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mediaType }));
         revokeThumbnail();
-        setLoad({ status: 'ready', bytes, mime: mediaType, name, url: objectUrl });
+        setLoad({
+          status: 'ready',
+          bytes,
+          mime: mediaType,
+          name,
+          url: objectUrl,
+          resolvedOriginal: candidate.isOriginal,
+          resolvedFileId: candidate.fileId,
+          resolvedPath: candidate.path,
+        });
       }, (error: unknown) => {
         if (controller.signal.aborted) return;
-        if (isTransientMediaBusyError(error) && transientRetry < TRANSIENT_MEDIA_RETRY_DELAYS_MS.length) {
+        const canRetryTransient =
+          isTransientMediaBusyError(error) &&
+          transientRetry < TRANSIENT_MEDIA_RETRY_DELAYS_MS.length &&
+          (candidate.kind === 'session' || candidateIndex + 1 >= candidates.length);
+        if (canRetryTransient) {
           const delay = TRANSIENT_MEDIA_RETRY_DELAYS_MS[transientRetry]!;
           transientRetry += 1;
           retryTimer = setTimeout(() => {
             retryTimer = undefined;
             if (!controller.signal.aborted) runRead();
           }, delay);
+          return;
+        }
+        if (candidateIndex + 1 < candidates.length) {
+          candidateIndex += 1;
+          transientRetry = 0;
+          runRead();
           return;
         }
         revokeObject();
@@ -775,7 +937,7 @@ export function useSessionMedia(
       revokeThumbnail();
       revokeObject();
     };
-  }, [attempt, client, enabled, localConnection, preview?.cwd, previewOnly, providerOwner, remoteBrokered, scopeKey, item.blobHash, item.fileId, hostPath, item.mime, item.kind, item.size, sessionId, setLoad]);
+  }, [attempt, client, enabled, localConnection, preview?.cwd, previewOnly, providerOwner, remoteBrokered, scopeKey, item.blobHash, item.fileId, originalFileId, hostPath, item.mime, item.kind, item.size, sessionId, setLoad]);
 
   return load;
 }
@@ -832,7 +994,12 @@ export function useMessageImageMenu(item: MediaRef, src: string | undefined, lab
   const onSave = useCallback(async () => {
     try {
       await saveMediaToDisk(
-        { url: item.url ?? src, path: hostPath, fileId: item.fileId },
+        {
+          url: item.url ?? src,
+          path: hostPath,
+          fileId: item.fileId,
+          originalFileId: item.originalFileId,
+        },
         downloadName,
         host,
         client as Parameters<typeof saveMediaToDisk>[3],
@@ -843,15 +1010,32 @@ export function useMessageImageMenu(item: MediaRef, src: string | undefined, lab
     } catch (error) {
       pushToast({ tone: 'error', text: imageDownloadFailureText(error, t), detail: errorToText(error) });
     }
-  }, [item.url, hostPath, item.fileId, src, downloadName, host, client, preview?.sessionId, preview?.cwd, localKikiComputer, remoteBrokered, t]);
+  }, [item.url, hostPath, item.fileId, item.originalFileId, src, downloadName, host, client, preview?.sessionId, preview?.cwd, localKikiComputer, remoteBrokered, t]);
   const onCopyImage = useCallback(async () => {
     if (src === undefined) return;
+    const originalFileId = item.originalFileId !== undefined && item.originalFileId !== item.fileId ? item.originalFileId : undefined;
+    const copySrc = async (source: string) => {
+      await copyImageBitmap(source);
+    };
     try {
-      await copyImageBitmap(src);
+      if (originalFileId !== undefined && client !== undefined && preview?.sessionId !== undefined) {
+        let objectUrl: string | undefined;
+        try {
+          const readingOptions = typeof client.readingOptions === 'function' ? client.readingOptions() : { timeoutMs: 30_000 };
+          const original = await client.readSessionMediaBytes(preview.sessionId, originalFileId, readingOptions);
+          const mime = resolveImageMime(original.bytes, original.mime) ?? item.mime ?? 'image/png';
+          objectUrl = URL.createObjectURL(new Blob([original.bytes as BlobPart], { type: mime }));
+          await copySrc(objectUrl);
+        } finally {
+          if (objectUrl !== undefined) URL.revokeObjectURL(objectUrl);
+        }
+      } else {
+        await copySrc(src);
+      }
     } catch (error) {
       pushToast({ tone: 'error', text: imageCopyFailureText(error, t, host.kind), detail: errorToText(error) });
     }
-  }, [src, t, host.kind]);
+  }, [src, t, host.kind, item.originalFileId, item.fileId, item.mime, client, preview?.sessionId]);
   const entries = imageMenuEntries({
     t,
     src,

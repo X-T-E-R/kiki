@@ -9,6 +9,7 @@ import { VideoUploadUnsupportedError } from '#/kosong/contract/errors';
 import { Jimp } from 'jimp';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { addUnexpectedErrorListener } from '#/_base/errors/unexpectedError';
 import { SyncDescriptor } from '#/_base/di/descriptors';
 import { InstantiationService } from '#/_base/di/instantiationService';
 import { ServiceCollection } from '#/_base/di/serviceCollection';
@@ -612,6 +613,124 @@ describe('ReadMediaFileTool', () => {
       path: '/workspace/small.png',
     });
     expect(noteText(result)).not.toMatch(/downsampled/i);
+  });
+
+  describe('original image archiving on downsample', () => {
+    const ARCHIVE_HASH = 'a'.repeat(64);
+
+    function blobServiceWith(offloadBytes: IAgentBlobService['offloadBytes']): IAgentBlobService {
+      return {
+        _serviceBrand: undefined,
+        offloadFile: vi.fn(async () => 'kiki-blob://file'),
+        offloadParts: vi.fn(async (parts: readonly ContentPart[]) => parts),
+        offloadBytes,
+        loadParts: vi.fn(async (parts: readonly ContentPart[]) => parts),
+        isBlobRef: (url: string) => url.startsWith('blobref:'),
+      };
+    }
+
+    function archivingTool(files: Record<string, FakeFile>, blobService: IAgentBlobService, agentId?: string): ReadMediaFileTool {
+      return new ReadMediaFileTool(
+        runtimeFor(createTestFs(files), createTestEnv(), 'local'),
+        WORKSPACE,
+        capabilities(),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        blobService,
+        agentId,
+      );
+    }
+
+    async function bigPng(): Promise<Buffer> {
+      return Buffer.from(
+        await new Jimp({ width: 2200, height: 2200, color: 0x3366ccff }).getBuffer('image/png'),
+      );
+    }
+
+    it('archives the uncompressed original bytes and records an immutable agent blobref on the image part', async () => {
+      const big = await bigPng();
+      const offloadBytes = vi.fn(async (mimeType: string, data: Uint8Array) =>
+        `blobref:${mimeType};${data.byteLength === big.length ? ARCHIVE_HASH : 'c'.repeat(64)}`,
+      );
+      const tool = archivingTool(
+        { '/workspace/big.png': { data: big } },
+        blobServiceWith(offloadBytes),
+        'main',
+      );
+      const result = await execute(tool, { path: '/workspace/big.png' });
+
+      expect(result.isError).toBe(false);
+      const part = outputParts(result)[1] as { type: string; imageUrl: { url: string; originalFileId?: string } };
+      expect(part.type).toBe('image_url');
+      expect(part.imageUrl.originalFileId).toBe(`blobref:main:${ARCHIVE_HASH}`);
+      const originalCalls = vi.mocked(offloadBytes!).mock.calls.filter(
+        ([, data]) => data.byteLength === big.length,
+      );
+      expect(originalCalls).toHaveLength(1);
+      expect(originalCalls[0]![0]).toBe('image/png');
+    }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
+
+    it('degrades to the compressed copy without failing the read when archiving throws, and reports the failure', async () => {
+      const big = await bigPng();
+      const storeFailure = new Error('blob store exploded');
+      const offloadBytes = vi.fn(async (mimeType: string, data: Uint8Array) => {
+        if (data.byteLength === big.length) throw storeFailure;
+        return `blobref:${mimeType};${'c'.repeat(64)}`;
+      });
+      const unexpected: unknown[] = [];
+      const removeListener = addUnexpectedErrorListener((error) => unexpected.push(error));
+      try {
+        const tool = archivingTool(
+          { '/workspace/big.png': { data: big } },
+          blobServiceWith(offloadBytes),
+          'main',
+        );
+        const result = await execute(tool, { path: '/workspace/big.png' });
+
+        expect(result.isError).toBe(false);
+        const part = outputParts(result)[1] as { imageUrl: { url: string; originalFileId?: string } };
+        expect(part.imageUrl.originalFileId).toBeUndefined();
+        expect(unexpected).toHaveLength(1);
+        const reported = unexpected[0] as Error & { cause?: unknown };
+        expect(reported.message).toContain('archive the uncompressed original');
+        expect(reported.cause).toBe(storeFailure);
+      } finally {
+        removeListener();
+      }
+    }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
+
+    it('never archives region crops or full-resolution reads, and needs both blobService and agentId', async () => {
+      const big = await bigPng();
+      const offloadBytes = vi.fn(async (mimeType: string, _data: Uint8Array) => `blobref:${mimeType};${'c'.repeat(64)}`);
+      const blobService = blobServiceWith(offloadBytes);
+      const files = { '/workspace/big.png': { data: big } };
+
+      const cropResult = await execute(archivingTool(files, blobService, 'main'), {
+        path: '/workspace/big.png',
+        region: { x: 0, y: 0, width: 100, height: 100 },
+      });
+      expect((outputParts(cropResult)[1] as { imageUrl: { originalFileId?: string } }).imageUrl.originalFileId).toBeUndefined();
+      expect(vi.mocked(offloadBytes!).mock.calls.some(([, data]) => data.byteLength === big.length)).toBe(false);
+
+      vi.mocked(offloadBytes!).mockClear();
+      const fullResult = await execute(archivingTool(files, blobService, 'main'), {
+        path: '/workspace/big.png',
+        full_resolution: true,
+      });
+      expect((outputParts(fullResult)[1] as { imageUrl: { originalFileId?: string } }).imageUrl.originalFileId).toBeUndefined();
+
+      vi.mocked(offloadBytes!).mockClear();
+      const noAgentResult = await execute(archivingTool(files, blobService), {
+        path: '/workspace/big.png',
+      });
+      expect(noAgentResult.isError).toBe(false);
+      expect((outputParts(noAgentResult)[1] as { imageUrl: { originalFileId?: string } }).imageUrl.originalFileId).toBeUndefined();
+    }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
   });
 
   it('reads image regions at native resolution', async () => {

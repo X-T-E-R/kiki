@@ -17,11 +17,18 @@ export function projectPromptContentParts(content: readonly ContentPart[]): Mess
       : part.type === 'video_url' ? { kind: 'video' as const, ref: part.videoUrl } : undefined;
     const blobId = media === undefined ? undefined : sessionMediaIdFromBlobUrl(media.ref.url);
     if (media !== undefined && blobId !== undefined) {
-      parts.push({ type: media.kind, source: { kind: 'session_media', file_id: blobId }, name: media.ref.name });
+      const originalFileId = part.type === 'image_url' ? part.imageUrl.originalFileId : undefined;
+      parts.push({
+        type: media.kind,
+        source: { kind: 'session_media', file_id: blobId },
+        name: media.ref.name,
+        ...(originalFileId !== undefined && originalFileId !== blobId ? { original_file_id: originalFileId } : {}),
+      });
       continue;
     }
     const daemonRef = daemonFileRefFromPart(part);
     if (daemonRef !== undefined) {
+      const originalFileId = part.type === 'image_url' ? part.imageUrl.originalFileId : undefined;
       parts.push({
         type: daemonRef.kind,
         source: { kind: 'session_media', file_id: daemonRef.ref.fileId },
@@ -31,6 +38,9 @@ export function projectPromptContentParts(content: readonly ContentPart[]): Mess
             : part.type === 'video_url'
               ? part.videoUrl.name
               : part.type === 'audio_url' ? part.audioUrl.name : undefined,
+        ...(originalFileId !== undefined && originalFileId !== daemonRef.ref.fileId
+          ? { original_file_id: originalFileId }
+          : {}),
       });
       continue;
     }
@@ -49,9 +59,11 @@ export function projectPromptContentParts(content: readonly ContentPart[]): Mess
     if (part.type === 'text') parts.push({ type: 'text', text: part.text, presentation: readTextPresentation(part.presentation) });
     else if (part.type === 'image_url') {
       const match = /^data:([^;]+);base64,(.*)$/.exec(part.imageUrl.url);
+      const originalFileId = part.imageUrl.originalFileId;
+      const originalExtra = originalFileId !== undefined ? { original_file_id: originalFileId } : {};
       parts.push(match === null
-        ? { type: 'image', source: { kind: 'url', url: part.imageUrl.url, id: part.imageUrl.id }, name: part.imageUrl.name }
-        : { type: 'image', source: { kind: 'base64', media_type: match[1]!, data: match[2]! }, name: part.imageUrl.name });
+        ? { type: 'image', source: { kind: 'url', url: part.imageUrl.url, id: part.imageUrl.id }, name: part.imageUrl.name, ...originalExtra }
+        : { type: 'image', source: { kind: 'base64', media_type: match[1]!, data: match[2]! }, name: part.imageUrl.name, ...originalExtra });
     } else if (part.type === 'video_url') {
       const match = /^data:([^;]+);base64,(.*)$/.exec(part.videoUrl.url);
       parts.push(match === null

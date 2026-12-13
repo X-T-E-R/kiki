@@ -214,7 +214,7 @@ describe('saveMediaToDisk', () => {
     expect(downloadHostFile).not.toHaveBeenCalled();
     expect(sinkWrites).toEqual([[10, 11, 12]]);
 
-    // Case 3: omitted scope where downloadHostFile rejects with 40301 -> rescues via downloadSessionMedia.
+    // Case 3: omitted scope prefers the sealed session media directly and never touches the host path.
     sinkWrites.length = 0;
     downloadSessionMedia.mockClear();
     await saveMediaToDisk(
@@ -224,9 +224,80 @@ describe('saveMediaToDisk', () => {
       client,
       'session-1',
     );
-    expect(downloadHostFile).toHaveBeenCalledTimes(1);
+    expect(downloadHostFile).toHaveBeenCalledTimes(0);
     expect(downloadSessionMedia).toHaveBeenCalledWith('session-1', 'file-remote-2', expect.anything(), expect.anything());
     expect(sinkWrites).toEqual([[7, 8]]);
+  });
+
+  it('never reads the mutable host path for sealed snapshot media: a missing original blobref falls back to compressed inline bytes only', async () => {
+    const inlineContentFileId = `inline-content:main:dGVzdA:${'a'.repeat(64)}`;
+    const downloadHostFile = vi.fn(async () => {
+      throw new Error('host path must never be read for sealed snapshot media');
+    });
+    const downloadSessionMedia = vi.fn(async (session: string, fileId: string, sink: (chunk: Uint8Array, progress: { bytes: number; totalBytes?: number }) => Promise<void>) => {
+      if (fileId.startsWith('blobref:')) throw new Error('blobref missing');
+      await sink(new Uint8Array([21, 22]), { bytes: 2, totalBytes: 2 });
+    });
+    const client: MediaDownloadClient = {
+      readingOptions: () => ({ timeoutMs: 0 }),
+      downloadSessionMedia,
+      downloadHostFile,
+    };
+
+    sinkWrites.length = 0;
+    await saveMediaToDisk(
+      {
+        fileId: inlineContentFileId,
+        originalFileId: `blobref:main:${'b'.repeat(64)}`,
+        path: '/work/plot.png',
+        url: 'https://example.test/plot.png',
+      },
+      'plot.png',
+      { openSaveSink: async () => fakeSink() },
+      client,
+      'session-1',
+    );
+    expect(downloadSessionMedia.mock.calls.map(([, fileId]) => fileId)).toEqual([
+      `blobref:main:${'b'.repeat(64)}`,
+      inlineContentFileId,
+    ]);
+    expect(downloadHostFile).not.toHaveBeenCalled();
+    expect(sinkWrites).toEqual([[21, 22]]);
+  });
+
+  it('aborts the save sink exactly once when the url fallback write fails, and rethrows the write error', async () => {
+    let abortCount = 0;
+    let closeCount = 0;
+    const sink = {
+      streaming: true,
+      async write() { throw new Error('disk full'); },
+      async close() { closeCount += 1; return true; },
+      async abort() { abortCount += 1; },
+    };
+    const client: MediaDownloadClient = {
+      readingOptions: () => ({ timeoutMs: 0 }),
+      downloadSessionMedia: async () => { throw new Error('unused'); },
+      downloadHostFile: async () => { throw new Error('read broken'); },
+    };
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer,
+    })));
+    try {
+      const error = await saveMediaToDisk(
+        { originalFileId: `blobref:main:${'c'.repeat(64)}`, url: 'https://example.test/plot.png' },
+        'plot.png',
+        { openSaveSink: async () => sink },
+        client,
+        'session-1',
+      ).catch((error: unknown) => error);
+      expect(error).toBeInstanceOf(Error);
+      expect(imageDownloadFailureText(error, label)).toBe('media.downloadWriteFailed');
+      expect(abortCount).toBe(1);
+      expect(closeCount).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

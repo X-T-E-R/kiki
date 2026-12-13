@@ -31,6 +31,13 @@ export interface MediaRef {
   readonly size?: number;
   /** Canonical session-media or staged-upload id, resolved through the session. */
   readonly fileId?: string;
+  /**
+   * Uncompressed original identity when `fileId` / `url` holds a compressed copy.
+   * Always an immutable reference the session media route can serve — a canonical
+   * session-media id or an agent-scoped `blobref:` — never a mutable host path:
+   * historical bytes must not be replaced by whatever a path happens to hold now.
+   */
+  readonly originalFileId?: string;
   /** Host-persisted attachment source identity for disambiguating identical blobs sent from different directories. */
   readonly sourceId?: string;
   /** Trusted original path recorded by the engine for a SendMessage attachment with source_id. */
@@ -126,7 +133,16 @@ export function mediaFromContentParts(content: readonly ContentPart[]): MediaRef
   const media: MediaRef[] = [];
   for (const part of content) {
     if (part.type === 'image' || part.type === 'video' || part.type === 'audio') {
-      media.push({ ...refFromSource(part.type, part.source), name: part.name });
+      const ref = refFromSource(part.type, part.source);
+      const originalFileId =
+        part.type === 'image' && part.original_file_id !== undefined && part.original_file_id !== ref.fileId
+          ? part.original_file_id
+          : undefined;
+      media.push(
+        originalFileId !== undefined
+          ? { ...ref, name: part.name, originalFileId }
+          : { ...ref, name: part.name },
+      );
     } else if (part.type === 'file') {
       media.push({
         kind: 'file',
@@ -218,6 +234,7 @@ export function toolResultMedia(
         url,
         path: item.path ?? part.path,
         fileId,
+        originalFileId: item.originalFileId ?? part.originalFileId,
         blobHash,
         detail: hasLoadablePart ? undefined : (item.detail ?? part.detail),
         name: item.name ?? part.name,
@@ -253,6 +270,7 @@ export function toolResultMedia(
       url: kept.url ?? item.url,
       path: kept.path ?? item.path,
       fileId: kept.fileId ?? item.fileId,
+      originalFileId: kept.originalFileId ?? item.originalFileId,
       blobHash: kept.blobHash ?? item.blobHash,
       detail: kept.detail ?? item.detail,
       name: kept.name ?? item.name,
@@ -344,10 +362,15 @@ export function extractToolOutputMedia(output: unknown): ToolOutputMedia | undef
     }
     const engineRef = type === 'image_url' || type === 'video_url' || type === 'audio_url' ? mediaUrlFromPart(part) : undefined;
     if (engineRef !== undefined) {
+      const originalFileId =
+        engineRef.kind === 'image' && typeof ref?.['originalFileId'] === 'string'
+          ? ref['originalFileId']
+          : undefined;
       media.push(toolMediaRef({
         kind: engineRef.kind,
         url: engineRef.url,
         mime: mimeFromDataUrl(engineRef.url),
+        ...(originalFileId !== undefined ? { originalFileId } : {}),
       }, pending?.kind === engineRef.kind ? pending.path : undefined));
       pending = undefined;
       continue;
@@ -355,8 +378,15 @@ export function extractToolOutputMedia(output: unknown): ToolOutputMedia | undef
     if (part['type'] === 'image' || part['type'] === 'video' || part['type'] === 'audio') {
       const source = part['source'];
       if (typeof source === 'object' && source !== null) {
+        const refPart = refFromSource(part['type'], source as Extract<ContentPart, { type: 'image' }>['source']);
+        const rawOriginalFileId = part['type'] === 'image' && typeof part['original_file_id'] === 'string'
+          ? part['original_file_id']
+          : undefined;
+        const withOriginal = rawOriginalFileId !== undefined && rawOriginalFileId !== refPart.fileId
+          ? { ...refPart, originalFileId: rawOriginalFileId }
+          : refPart;
         media.push(toolMediaRef(
-          refFromSource(part['type'], source as Extract<ContentPart, { type: 'image' }>['source']),
+          withOriginal,
           pending?.kind === part['type'] ? pending.path : undefined,
         ));
         pending = undefined;

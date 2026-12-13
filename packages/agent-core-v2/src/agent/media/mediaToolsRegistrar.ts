@@ -23,6 +23,7 @@ import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import { join } from 'pathe';
 import { IAgentProfileService } from '#/agent/profile/profile';
 import { IAgentBlobService } from '#/agent/blob/agentBlobService';
+import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
 
 import { IImageConfigBridge } from './imageConfigBridge';
@@ -51,6 +52,7 @@ export class AgentMediaToolsRegistrar extends Service implements IAgentMediaTool
     @ISessionSkillCatalog private readonly skillCatalog?: ISessionSkillCatalog,
     @IBootstrapService private readonly bootstrap?: IBootstrapService,
     @ISessionContext private readonly session?: ISessionContext,
+    @ref(IAgentScopeContext) private readonly agentCtxRef?: LiveRef<IAgentScopeContext>,
     @ref(ICpuWorkerService) private readonly cpuWorkerRef?: LiveRef<ICpuWorkerService>,
     @ref(IImageConfigBridge) private readonly imageConfigRef?: LiveRef<IImageConfigBridge>,
     @ref(IAgentBlobService) private readonly blobServiceRef?: LiveRef<IAgentBlobService>,
@@ -185,6 +187,7 @@ export class AgentMediaToolsRegistrar extends Service implements IAgentMediaTool
         },
       },
       blobService: this.blobServiceRef?.current,
+      agentId: this.agentCtxRef?.current?.agentId,
     });
   }
 }

@@ -44,7 +44,7 @@ export interface ThinkPart {
 
 export interface ImageURLPart {
   type: 'image_url';
-  imageUrl: { url: string; id?: string; name?: string; mimeType?: string; size?: number; attachment?: ContentPartAttachment };
+  imageUrl: { url: string; id?: string; name?: string; originalFileId?: string; mimeType?: string; size?: number; attachment?: ContentPartAttachment };
 }
 
 export interface AudioURLPart {

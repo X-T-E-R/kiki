@@ -377,6 +377,48 @@ describe('toolResultMedia', () => {
     expect(toolResultMedia([{ kind: 'image', name: 'same.png' }], [{ kind: 'image', name: 'same.png' }], 'agent-a')).toHaveLength(2);
     expect(toolResultMedia([{ kind: 'image', detail: { agentId: 'agent-a', attachmentId: 'att1' } }], [{ kind: 'image', detail: { agentId: 'agent-b', attachmentId: 'att1' } }], 'agent-a')).toHaveLength(2);
   });
+
+  it('preserves originalFileId across toolResultMedia and mediaFromContentParts without inventing host paths', () => {
+    expect(
+      mediaFromContentParts([
+        {
+          type: 'image',
+          source: { kind: 'session_media', file_id: 'f_compressed' },
+          name: 'big.png',
+          original_file_id: 'f_original',
+        },
+      ]),
+    ).toEqual([
+      { kind: 'image', fileId: 'f_compressed', name: 'big.png', originalFileId: 'f_original' },
+    ]);
+
+    expect(
+      toolResultMedia(
+        [{ ...canonical, originalFileId: 'f_orig' }],
+        [part],
+        'agent-a',
+        true,
+      ),
+    ).toEqual([
+      { ...canonical, path: part.path, originalFileId: 'f_orig' },
+    ]);
+  });
+
+  it('never derives original references from mutable host file paths', () => {
+    const hash = 'c'.repeat(64);
+    const blobItem = {
+      kind: 'image' as const,
+      fileId: `blobref:main:${hash}`,
+      blobHash: hash,
+      mime: 'image/jpeg',
+      path: '/workspace/hi-res.png',
+    };
+    const merged = toolResultMedia([blobItem], [{ kind: 'image', path: '/workspace/hi-res.png' }], 'agent-a');
+    for (const item of merged) {
+      expect(item).not.toHaveProperty('originalFileId');
+      expect(item).not.toHaveProperty('originalPath');
+    }
+  });
 });
 
 describe('file reference positions', () => {

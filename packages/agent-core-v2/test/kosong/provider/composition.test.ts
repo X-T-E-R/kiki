@@ -3303,6 +3303,33 @@ describe('provider-aware accepted image mimes', () => {
       provider.generate('sys', [], historyWith(url)),
     ).rejects.toThrow(/Unsupported media type for base64 image: image\/heic/);
   });
+
+  it.each(['anthropic', 'openai', 'openai_responses', 'google-genai'] as const)(
+    'serializes only the compressed image payload to %s, never the immutable originalFileId reference',
+    async (protocol) => {
+      const compressed = Buffer.from('compressed-bytes');
+      const url = `data:image/png;base64,${compressed.toString('base64')}`;
+      const history: Message[] = [
+        {
+          role: 'user',
+          content: [{
+            type: 'image_url',
+            imageUrl: { url, originalFileId: `blobref:main:${'a'.repeat(64)}`, mimeType: 'image/png' },
+          }],
+          toolCalls: [],
+        },
+      ];
+      const options = { model: 'fixture-model', apiKey: 'YOUR_API_KEY', baseUrl: 'https://example.test/v1' };
+      const provider = protocol === 'anthropic' ? new AnthropicChatProvider(options)
+        : protocol === 'openai' ? new OpenAILegacyChatProvider(options)
+        : protocol === 'openai_responses' ? new OpenAIResponsesChatProvider(options) : new GoogleGenAIChatProvider(options);
+      const request = await captureRejectedFetch(() => provider.generate('sys', [], history));
+      const raw = await request.clone().text();
+      expect(raw).not.toContain('originalFileId');
+      expect(raw).not.toContain('blobref');
+      expect(raw).toContain(compressed.toString('base64'));
+    },
+  );
 });
 
 describe('Anthropic audio_url passthrough and audioIn capability gating', () => {
