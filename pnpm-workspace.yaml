@@ -39,3 +39,4 @@ overrides:
 patchedDependencies:
   'openai@7.42.0': vendor/openai-patches/openai@7.42.0.patch
   '@google/genai@2.29.1': vendor/google-genai-patches/@google__genai@2.29.1.patch
+  '@nb-corp/im-bridge-core@0.1.0': vendor/im-bridge-core-patches/@nb-corp__im-bridge-core@0.1.0.patch

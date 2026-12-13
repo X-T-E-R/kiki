@@ -6,6 +6,7 @@ import {
   imBindingTestResultSchema,
   imConfirmRequestSchema,
   imPolicySchema,
+  imServiceDeskSchema,
   imSetupRequestSchema,
   imSetupResultSchema,
   imTargetChannelsSchema,
@@ -83,6 +84,8 @@ export function registerImSessionRoutes(app: FastifyInstance, bridge: ImSessionB
     const body = z.object({ listening: z.boolean() }).strict().parse(req.body);
     return bridge.setListening(instanceRouteId(req), body.listening);
   }));
+  app.put('/im/sessions/instances/:id/service-desk', (req, reply) => respond(req, reply, () => bridge.setServiceDesk(instanceRouteId(req), imServiceDeskSchema.parse(req.body))));
+  app.delete('/im/sessions/instances/:id/service-desk', (req, reply) => respond(req, reply, () => bridge.setServiceDesk(instanceRouteId(req), null)));
   app.delete('/im/sessions/instances/:id', (req, reply) => respond(req, reply, () => bridge.removeInstance(instanceRouteId(req))));
   app.post('/im/sessions/discoveries/:id/confirm', (req, reply) => respond(req, reply, () => bridge.confirm(routeId(req), imConfirmRequestSchema.parse(req.body))));
   app.post('/im/sessions/discoveries/:id/dismiss', (req, reply) => respond(req, reply, () => bridge.dismiss(routeId(req))));

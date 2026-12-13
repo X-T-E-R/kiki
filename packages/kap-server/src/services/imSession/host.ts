@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { Readable } from 'node:stream';
 
 import { atomicWrite } from '@kiki/agent-core-v2/_base/utils/fs';
@@ -22,6 +22,7 @@ import {
   IBotService,
   IEventService,
   IFileService,
+  IHostFileSystem,
   IHostProcessService,
   ISessionActivityView,
   ISessionApprovalService,
@@ -36,6 +37,7 @@ import {
   ISessionQuestionService,
   ITelemetryService,
   IWorkAdmissionService,
+  IWorkspaceService,
   applyPromptMetadataUpdate,
   ensureMainAgent,
   isError2,
@@ -336,6 +338,7 @@ class NotificationSessionPorts implements ImSessionPorts {
       return { homeSessionId: home.homeSessionId };
     },
     setHome: async (personaId: string, sessionId: string) => { await this.core.accessor.get(IBotService).setHomeSession(personaId, sessionId); },
+    create: (input) => this.createSession(input),
     activity: (sessionId: string) => this.inLiveSession<Awaited<ReturnType<ImSessionPorts['sessions']['activity']>>>(
       sessionId,
       'im:activity',
@@ -412,7 +415,8 @@ class NotificationSessionPorts implements ImSessionPorts {
       return bytes === undefined ? undefined : { bytes, name: ref.hash.slice(0, 12) };
     },
     readVisible: (sessionId, promptId, turnId) => this.readVisible(sessionId, promptId, turnId),
-    listInteractions: (sessionId, signal) => this.listInteractions(sessionId, signal),
+    listLiveInteractions: (sessionId, signal) => this.listLiveInteractions(sessionId, signal),
+    listInteractions: async (sessionId, signal) => await this.listLiveInteractions(sessionId, signal) ?? { approvals: [], questions: [] },
     decideApproval: (input) => this.decide(input, false),
     decideHostKey: (input) => this.decide(input, true),
     answerQuestion: (input) => this.answerQuestion(input),
@@ -446,7 +450,7 @@ class NotificationSessionPorts implements ImSessionPorts {
   }
 
   private async createInstance(kind: ImProviderKind, credential: string): Promise<{ instanceId: string }> {
-    const instanceId = `im_${randomUUID().replaceAll(/-/gu, '')}`;
+    const instanceId = `im_${randomUUID().replaceAll('-', '')}`;
     const purpose = kind === 'telegram' ? 'telegram_bot' : 'im_session';
     const slot = `${instanceId}.${purpose}`;
     const env = `KIKI_NOTIFY_${slot.toUpperCase().replaceAll(/[^A-Z0-9]+/gu, '_')}`.slice(0, 128);
@@ -467,6 +471,31 @@ class NotificationSessionPorts implements ImSessionPorts {
     const webhook = recordOf(recordOf((await http.call('getWebhookInfo', {}))['body'])?.['result']);
     if (typeof webhook?.['url'] === 'string' && webhook['url'].length > 0) return { ok: false, accountId: String(id), conflict: 'webhook' };
     return { ok: true, accountId: String(id) };
+  }
+
+  private async createSession(input: Parameters<NonNullable<ImSessionPorts['sessions']['create']>>[0]): Promise<{ sessionId: string; personaId?: string }> {
+    const personas = this.core.accessor.get(IPersonaStore);
+    const persona = input.personaId === undefined ? undefined : await personas.get(input.personaId);
+    if (input.personaId !== undefined && persona === undefined) throw new Error('unknown_persona');
+    const state = input.personaId === undefined ? undefined : await personas.getState(input.personaId);
+    if (state?.archived === true) throw new Error('persona_archived');
+    const registry = this.core.accessor.get(IWorkspaceService);
+    const fs = this.core.accessor.get(IHostFileSystem);
+    const target = input.workspace ?? persona?.definition.homeWorkspace;
+    const registered = target === undefined ? undefined : await registry.get(target);
+    const workDir = registered?.root ?? target ?? (persona && join(this.core.accessor.get(IBootstrapService).homeDir, 'bots', persona.definition.id));
+    if (workDir === undefined || !isAbsolute(workDir)) throw new Error('unknown_workspace');
+    if (registered === undefined) await fs.mkdir(workDir, { recursive: true });
+    const workspace = registered ?? await registry.createOrTouch(workDir);
+    const handle = await this.core.accessor.get(ISessionManager).create({
+      workspaceId: workspace.id,
+      workDir,
+      private: input.private ?? (state?.hidden === true ? true : undefined),
+      delivery: persona?.definition.delivery,
+      mainAgentBinding: input.personaId === undefined ? undefined : { persona: input.personaId },
+    });
+    if (input.title !== undefined) await handle.accessor.get(ISessionMetadata).setTitle(input.title);
+    return { sessionId: handle.id, personaId: input.personaId };
   }
 
   private inSession<T>(
@@ -857,12 +886,12 @@ class NotificationSessionPorts implements ImSessionPorts {
       const live = queue.active?.id === promptId || queue.launching?.id === promptId || queue.pending.some((item) => item.id === promptId);
       const turnLive = resolvedTurnId !== undefined && agent.accessor.get(IAgentLoopService).status().activeTurnId === resolvedTurnId;
       const inFlight = prompt.lookup(promptId)?.terminal === undefined;
-      return { text, done: !live && !turnLive && !inFlight, media };
+      return { text, done: !live && !turnLive && !inFlight, media, turn: visibleReplyTurn(selected, promptId, resolvedTurnId) };
     });
   }
 
-  private listInteractions(sessionId: string, signal?: AbortSignal) {
-    return this.inLiveSession(
+  private listLiveInteractions(sessionId: string, signal?: AbortSignal) {
+    return this.inLiveSession<Awaited<ReturnType<NonNullable<ImSessionPorts['sessions']['listLiveInteractions']>>>>(
       sessionId,
       'im:list_interactions',
       async (session) => {
@@ -887,7 +916,7 @@ class NotificationSessionPorts implements ImSessionPorts {
         }
         return { approvals, questions };
       },
-      () => ({ approvals: [], questions: [] }),
+      () => undefined,
       signal,
       { preserveIdle: true },
     );
@@ -1022,6 +1051,7 @@ function wasSteeredIntoTurn(
 }
 
 interface ReplySelectorMessage {
+  readonly partial?: boolean;
   readonly id?: string;
   readonly role: string;
   readonly origin?: { readonly kind?: string };
@@ -1123,6 +1153,18 @@ export function visibleReplyMessages<T extends ReplySelectorMessage>(messages: r
     }
   }
   return selected;
+}
+
+export function visibleReplyTurn(selected: readonly ReplySelectorMessage[], promptId: string, turnId?: number): NonNullable<ImVisibleReply['turn']> {
+  const last = selected.at(-1);
+  const finalText = last === undefined || last.partial === true || (last.toolCalls?.length ?? 0) > 0
+    ? ''
+    : (last.content ?? []).flatMap((part) => part.type === 'text' && part.text !== undefined ? [part.text] : []).join('');
+  return {
+    key: turnId === undefined ? `prompt:${promptId}` : `turn:${turnId}`,
+    finalText,
+    sendMessageCalls: selected.flatMap((message) => (message.toolCalls ?? []).flatMap((call) => call.name === 'SendMessage' || call.function?.name === 'SendMessage' ? [call.id] : [])),
+  };
 }
 
 import { resolveOutboundFilename } from './outboundFilename';

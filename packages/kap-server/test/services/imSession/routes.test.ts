@@ -1,10 +1,14 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { bootstrap, IConfigService, ISessionIndex, ISessionManager, logSeed, resolveLoggingConfig, type Scope } from '@kiki/agent-core-v2';
+import { bootstrap, ensureMainAgent, IAgentPromptService, IConfigService, IPluginHostService, IPluginService, ISessionIndex, ISessionManager, IWorkspaceService, logSeed, resolveLoggingConfig, type Scope } from '@kiki/agent-core-v2';
 import Fastify from 'fastify';
 import { expect, it, vi } from 'vitest';
 import { TEST_HOST_IDENTITY } from '../../helpers/hostIdentity';
+import { authHeaders } from '../../helpers/auth';
+import { startServer, type RunningServer } from '../../../src/start';
+import { PROMPT_TOML, writeConfigToml } from '../../helpers/promptFixture';
 import { createImSessionHost } from '../../../src/services/imSession/host';
 import { FakeImAdapter, fakeAdapterFactory } from '../../../src/services/imSession/fakeAdapter';
 import { NotificationService } from '../../../src/services/notifications/notificationService';
@@ -29,8 +33,9 @@ it('keeps the id in front of the action colon', async () => {
     updateBinding: async (id: string) => { seen.push(`patch:${id}`); return snapshot; },
     removeBinding: async (id: string) => { seen.push(`delete:${id}`); return snapshot; },
     removeInstance: async (id: string) => { seen.push(`delete-instance:${id}`); return snapshot; },
+    setServiceDesk: async (id: string, policy: unknown) => { seen.push(`desk:${id}:${JSON.stringify(policy)}`); return snapshot; },
   } as unknown as ImSessionBridge;
-  const app = Fastify();
+  const app = Fastify({ routerOptions: { maxParamLength: 256 } });
   registerImSessionRoutes(app, bridge);
   expect((await app.inject({ method: 'GET', url: '/im/sessions' })).json().data.instances).toStrictEqual(instances);
   expect((await app.inject({ method: 'POST', url: '/im/sessions/instances/inst/check', payload: {} })).json().code).toBe(0);
@@ -41,7 +46,13 @@ it('keeps the id in front of the action colon', async () => {
   expect((await app.inject({ method: 'POST', url: '/im/sessions/discoveries/d1/dismiss', payload: {} })).json().code).toBe(0);
   expect((await app.inject({ method: 'PATCH', url: '/im/sessions/bindings/b1', payload: { busy: 'steer' } })).json().code).toBe(0);
   expect((await app.inject({ method: 'DELETE', url: '/im/sessions/bindings/b1' })).json().code).toBe(0);
-  expect(seen).toEqual(['check:inst', 'listen:inst:true', 'delete-instance:inst', 'delete-instance:plugin:kiki-qq/qq-official', 'confirm:d1', 'dismiss:d1', 'patch:b1', 'delete:b1']);
+  expect((await app.inject({ method: 'POST', url: '/im/sessions/instances/plugin:fixture-desk%2Faccount/check', payload: {} })).json().code).toBe(0);
+  expect((await app.inject({ method: 'POST', url: '/im/sessions/instances/plugin:fixture-desk%2Faccount/listen', payload: { listening: true } })).json().code).toBe(0);
+  expect((await app.inject({ method: 'POST', url: '/im/sessions/instances/plugin:fixture-desk%2F..%2Fx%20y/listen', payload: { listening: true } })).json().code).toBe(40001);
+  expect((await app.inject({ method: 'PUT', url: `/im/sessions/instances/${'x'.repeat(121)}/service-desk`, payload: {} })).json().code).toBe(40001);
+  expect((await app.inject({ method: 'PUT', url: '/im/sessions/instances/plugin:fixture-desk%2Faccount/service-desk', payload: { commands: 'off' } })).json().code).toBe(0);
+  expect((await app.inject({ method: 'DELETE', url: '/im/sessions/instances/plugin:fixture-desk%2Faccount/service-desk' })).json().code).toBe(0);
+  expect(seen).toEqual(['check:inst', 'listen:inst:true', 'delete-instance:inst', 'delete-instance:plugin:kiki-qq/qq-official', 'confirm:d1', 'dismiss:d1', 'patch:b1', 'delete:b1', 'check:plugin:fixture-desk/account', 'listen:plugin:fixture-desk/account:true', 'desk:plugin:fixture-desk/account:{"commands":"off"}', 'desk:plugin:fixture-desk/account:null']);
   await app.close();
 });
 
@@ -252,6 +263,9 @@ it('binds an existing indexed session through native routes and reopens the save
     const confirmed = (await app!.inject({ method: 'POST', url: `/im/sessions/discoveries/${discoveryId}/confirm`, payload: { target: { kind: 'session', session_id: 'im-existing' } } })).json();
     expect(confirmed.code).toBe(0);
     const bindingId = confirmed.data.bindings[0].id as string;
+    expect(confirmed.data.bindings[0].mobile_interactions).toBe(true);
+    await bridge!.syncInteractions();
+    expect(core!.accessor.get(ISessionManager).get('im-existing')).toBeUndefined();
     const changed = (await app!.inject({ method: 'PATCH', url: `/im/sessions/bindings/${bindingId}`, payload: { target: { kind: 'session', session_id: 'im-replacement' }, rebind: true } })).json();
     expect(changed).toMatchObject({ code: 0, data: { bindings: [{ id: bindingId, session_id: 'im-replacement' }] } });
     const policy = (await app!.inject({ method: 'PATCH', url: '/im/sessions/policy', payload: { coalesce_window_ms: 3000, asr_mode: 'off', asr_provider: ' speech-plugin/recognize ' } })).json();
@@ -281,6 +295,184 @@ it('binds an existing indexed session through native routes and reopens the save
     expect(invalid.code).toBe(40001);
     expect(reopenedAdapter.sent).toHaveLength(1);
   } finally { await close(); await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }); }
+});
+
+it('sets an instance service desk policy over REST and creates one private conversation per new chat', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'kiki-im-service-desk-'));
+  const core = bootstrap({ homeDir: home, cwd: home, osHomeDir: home, userAgentProfileHomeDir: home, modelAccountHomeDir: home, env: {}, clientIdentity: TEST_HOST_IDENTITY }, logSeed(resolveLoggingConfig({ homeDir: home, env: {} }))).app;
+  let notifications: NotificationService | undefined;
+  let bridge: ImSessionBridge | undefined;
+  const app = Fastify();
+  try {
+    await core.accessor.get(IConfigService).ready;
+    await core.accessor.get(ISessionIndex).prepare();
+    notifications = new NotificationService(core, home, () => false, () => undefined);
+    await notifications.start();
+    const adapter = new FakeImAdapter('telegram', '42');
+    bridge = await createImSessionHost({ core, homeDir: home, notifications, logger: { info() {} }, factories: [fakeAdapterFactory(adapter)] });
+    registerImSessionRoutes(app, bridge);
+    await mkdir(join(home, 'desk'));
+    const workspace = await core.accessor.get(IWorkspaceService).createOrTouch(join(home, 'desk'));
+    const pasted = await bridge.paste({ text: '123456:abcdefghijklmnopqrstuvwxyz' });
+    const instanceId = pasted.provider_instance_id;
+    await bridge.setListening(instanceId, true);
+    const invalid = (await app.inject({ method: 'PUT', url: `/im/sessions/instances/${instanceId}/service-desk`, payload: { auto_bind: { private: true } } })).json();
+    expect(invalid.code).toBe(40001);
+    const policy = { auto_bind: { workspace: workspace.id, private: true, group_policy: { wake: 'manual' } }, commands: 'off', replies: 'off', mobile_interactions: false };
+    const set = (await app.inject({ method: 'PUT', url: `/im/sessions/instances/${instanceId}/service-desk`, payload: policy })).json();
+    expect(set).toMatchObject({ code: 0, data: { instances: [{ id: instanceId, service_desk: policy, service_desk_source: 'instance' }] } });
+    const room = { chatId: 'desk-chat', senderId: 'visitor-1', topicId: '0', chatKind: 'group' as const, chatTitle: 'Desk chat' };
+    await adapter.emit({ eventId: 'desk-1', identity: room, kind: 'text', text: 'hello' });
+    await adapter.emit({ eventId: 'desk-2', identity: { ...room, senderId: 'visitor-2' }, kind: 'text', text: 'me too' });
+    const bound = (await app.inject({ method: 'GET', url: '/im/sessions' })).json().data;
+    expect(bound.instances).toMatchObject([{ id: instanceId, service_desk: policy, service_desk_source: 'instance' }]);
+    expect(bound.discoveries).toEqual([]);
+    expect(bound.bindings).toEqual([expect.objectContaining({ binding_scope: 'chat', mobile_interactions: false, group_policy: { wake: 'manual' } })]);
+    const summary = await core.accessor.get(ISessionIndex).get(bound.bindings[0].session_id);
+    expect(summary).toMatchObject({ workspaceId: workspace.id, private: true, title: 'Desk chat' });
+    const publicRoot = join(home, 'public-desk');
+    const byPath = (await app.inject({ method: 'PUT', url: `/im/sessions/instances/${instanceId}/service-desk`, payload: { ...policy, auto_bind: { ...policy.auto_bind, workspace: publicRoot } } })).json();
+    expect(byPath.code).toBe(0);
+    await adapter.emit({ eventId: 'desk-3', identity: { ...room, chatId: 'public-chat', chatTitle: 'Public chat' }, kind: 'text', text: 'hi' });
+    const publicBinding = (await bridge.snapshot()).bindings.find((item) => item.identity.chat_id === 'public-chat')!;
+    const publicWorkspace = await core.accessor.get(IWorkspaceService).findRegisteredByRoot(publicRoot);
+    expect(publicWorkspace).toBeDefined();
+    expect(await core.accessor.get(ISessionIndex).get(publicBinding.session_id!)).toMatchObject({ workspaceId: publicWorkspace!.id, private: true, title: 'Public chat' });
+    expect((await app.inject({ method: 'PUT', url: `/im/sessions/instances/${instanceId}/service-desk`, payload: { auto_bind: { workspace: 'relative/dir' } } })).json().code).toBe(0);
+    await expect(adapter.emit({ eventId: 'desk-4', identity: { ...room, chatId: 'bad-chat' }, kind: 'text', text: 'hi' })).rejects.toThrow('unknown_workspace');
+    const cleared = (await app.inject({ method: 'DELETE', url: `/im/sessions/instances/${instanceId}/service-desk` })).json();
+    expect(cleared.code).toBe(0);
+    expect(cleared.data.instances[0].service_desk).toBeUndefined();
+    const reset = (await app.inject({ method: 'GET', url: '/im/sessions' })).json().data;
+    expect(reset.instances).toMatchObject([{ id: instanceId, listening: true }]);
+    expect(reset.instances[0]).not.toHaveProperty('service_desk_source');
+    expect(reset.instances[0]).not.toHaveProperty('service_desk');
+    const stored = JSON.parse(await readFile(join(home, 'im-session-bridge.json'), 'utf8'));
+    expect(stored.instances.find((item: { id: string }) => item.id === instanceId).serviceDesk).toBeUndefined();
+  } finally {
+    await app.close(); await bridge?.close(); await notifications?.close(); await core.dispose();
+    await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+  }
+});
+
+it('delivers the first customer turn and never resends an interrupted service desk receipt after restart', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'kiki-im-first-turn-'));
+  const statePath = join(home, 'im-session-bridge.json');
+  const incoming = { eventId: 'first', cursor: 17, kind: 'text' as const, text: 'Where is order 452?', identity: { chatId: 'desk-dm', senderId: 'customer', senderName: 'Customer', topicId: '0', chatKind: 'private' as const } };
+  const requests: string[] = [];
+  const provider = createServer((request, response) => {
+    let body = '';
+    request.setEncoding('utf8');
+    request.on('data', (chunk) => { body += chunk; });
+    request.on('end', () => {
+      requests.push(body);
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.end(`data: ${JSON.stringify({ id: 'order', choices: [{ index: 0, delta: { content: 'Order 452 ships today.' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+    });
+  });
+  let server: RunningServer | undefined;
+  const id = 'plugin:fixture-desk/account';
+  const instance = `/api/im/sessions/instances/${encodeURIComponent(id)}`;
+  const sentPath = join(home, 'sent.jsonl');
+  const interruptedPath = join(home, 'interrupted.json');
+  const open = async () => {
+    server = await startServer({ homeDir: home, host: '127.0.0.1', port: 0, hostIdentity: TEST_HOST_IDENTITY, logLevel: 'silent', userAgentProfileHomeDir: home, modelAccountHomeDir: home, env: {} });
+    const { app, core } = server;
+    const headers = authHeaders(server);
+    const call = async (method: 'GET' | 'POST' | 'PUT' | 'DELETE', url: string, payload?: object) => {
+      const response = await app.inject({ method, url, headers, payload });
+      expect(response.json().code, response.body).toBe(0);
+      return response.json().data;
+    };
+    const listen = async (listening: boolean) => {
+      await call('POST', `${instance}/listen`, { listening });
+      if (listening) await vi.waitFor(async () => {
+        expect((await call('GET', '/api/im/sessions')).instances).toMatchObject([{ id, adapter: 'running' }]);
+      }, { timeout: 5_000 });
+    };
+    const emit = async () => {
+      const result = await core.accessor.get(IPluginHostService).execute('fixture-desk', 'Receive', {}, AbortSignal.timeout(10_000));
+      expect(result.output).toBe('received');
+    };
+    return { core, call, emit, listen };
+  };
+  try {
+    await new Promise<void>(resolve => provider.listen(0, '127.0.0.1', resolve));
+    const address = provider.address();
+    if (address === null || typeof address === 'string') throw new Error('provider did not bind');
+    await writeConfigToml(home, PROMPT_TOML.replace('9999', `${address.port}/v1`).replaceAll('max_context_size = 1000', 'max_context_size = 100000'));
+    const source = join(home, 'fixture-desk');
+    await mkdir(source);
+    const adapter = { schemaVersion: 1, id: 'account', label: 'Orders', listenerRealm: 'orders', inbound: true, outbound: true, maxInboundBytes: 1024, mediaCapabilities: [], serviceDesk: { commands: 'off' } };
+    const tool = { schemaVersion: 1, name: 'Receive', description: 'Receive an order question', accesses: [{ kind: 'all' }], disclosure: 'deferred' };
+    await writeFile(join(source, 'kimi.plugin.json'), JSON.stringify({ name: 'fixture-desk', version: '1.0.0', 'x-kiki': { engines: { kiki: '*' }, entry: './entry.mjs', imAdapters: [adapter], tools: [tool] } }));
+    await writeFile(join(source, 'entry.mjs'), `
+      import { appendFile, copyFile } from 'node:fs/promises';
+      export function register(api) {
+        let listener;
+        api.registerImAdapter(${JSON.stringify(adapter)}, {
+          async start(value) { listener = value; return { accountId: '42' }; },
+          async stop() { listener = undefined; },
+          async sendText(message) {
+            await copyFile(${JSON.stringify(statePath)}, ${JSON.stringify(interruptedPath)});
+            await appendFile(${JSON.stringify(sentPath)}, JSON.stringify(message) + '\\n');
+            return { status: 'delivered', messageIds: ['reply-1'] };
+          }
+        });
+        api.registerTool(${JSON.stringify(tool)}, async () => { await listener.emit(${JSON.stringify(incoming)}); return { output: 'received' }; });
+      }
+    `);
+    const first = await open();
+    const plugins = first.core.accessor.get(IPluginService);
+    const plan = await plugins.previewPlugin({ source });
+    await plugins.installPlugin({ source, fingerprint: plan.fingerprint, consent: true, defaultEnabled: true });
+    await first.listen(true);
+    const policy = { auto_bind: { workspace: join(home, 'support'), private: true }, replies: 'off' };
+    await first.call('PUT', `${instance}/service-desk`, policy);
+    await first.emit();
+    const sends = async () => (await readFile(sentPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    await vi.waitFor(async () => {
+      expect(await sends()).toMatchObject([{ identity: incoming.identity, code: 'send_message', text: 'Order 452 ships today.' }]);
+    }, { timeout: 12_000 });
+    expect(requests).toEqual([expect.stringContaining(incoming.text)]);
+    const { bindings, discoveries } = await first.call('GET', '/api/im/sessions');
+    expect(discoveries).toEqual([]);
+    expect(bindings).toHaveLength(1);
+    const binding = bindings[0];
+    const sessionId = binding.session_id;
+    expect(await first.core.accessor.get(ISessionIndex).get(sessionId)).toMatchObject({ private: true });
+    const main = await ensureMainAgent(first.core.accessor.get(ISessionManager).get(sessionId)!);
+    const turnId = main.accessor.get(IAgentPromptService).lookup(`im:${id}:${incoming.eventId}`)?.turnId;
+    expect(turnId).toBeDefined();
+    const key = JSON.stringify([sessionId, `service-desk:${sessionId}:turn:${turnId}`]);
+    const channel = `im:${binding.id}`;
+    const interrupted = await readFile(interruptedPath, 'utf8');
+    expect(JSON.parse(interrupted).messageReceipts[key].channels[channel].status).toBe('unknown');
+    await vi.waitFor(async () => {
+      expect(JSON.parse(await readFile(statePath, 'utf8')).messageReceipts[key].channels[channel].status).toBe('delivered');
+    });
+    await server!.close();
+    await writeFile(statePath, interrupted);
+    const restarted = await open();
+    await vi.waitFor(async () => {
+      expect(JSON.parse(await readFile(statePath, 'utf8')).replies[0].open).toBe(false);
+    }, { timeout: 12_000 });
+    await restarted.listen(false);
+    await restarted.listen(true);
+    await restarted.emit();
+    const snapshot = await restarted.call('GET', '/api/im/sessions');
+    expect(snapshot.instances).toMatchObject([{ id, service_desk: policy, service_desk_source: 'instance' }]);
+    expect(snapshot.bindings).toMatchObject([{ id: binding.id, session_id: sessionId }]);
+    expect(JSON.parse(await readFile(statePath, 'utf8')).messageReceipts[key].channels[channel].status).toBe('unknown');
+    expect(await sends()).toHaveLength(1);
+    expect(requests).toHaveLength(1);
+    await restarted.call('DELETE', `${instance}/service-desk`);
+    expect((await restarted.call('GET', '/api/im/sessions')).instances).toMatchObject([{ id, service_desk: { commands: 'off' }, service_desk_source: 'adapter' }]);
+  } finally {
+    await server?.close();
+    await new Promise<void>(resolve => provider.close(() => { resolve(); }));
+    await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+  }
 });
 
 it('serves group confirm and PATCH on the envelope, including scope conflicts and failed saves', async () => {

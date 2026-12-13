@@ -65,7 +65,14 @@ function createAdapter(entry: PluginImAdapterRegistration): ImSessionAdapter {
     const work = queue.then(async () => {
       for (let attempt = 0; ; attempt++) {
         signal.throwIfAborted();
-        const receipt = await current.request(action, input);
+        let receipt: PluginImDeliveryReceipt | undefined;
+        try {
+          receipt = await current.request(action, input);
+        } catch (error) {
+          if (error instanceof ImSendError || (action !== 'sendText' && action !== 'sendMedia')) throw error;
+          const detail = (error instanceof Error ? error.message : String(error)).replace(/^Error: /u, '').slice(0, 4096);
+          throw Object.assign(new ImSendError(detail || 'Plugin IM send failed', [], undefined, 'unknown'), { cause: error });
+        }
         if (receipt?.status !== 'failed' || receipt.errorKind !== 'rate_limited' || (receipt.messageIds?.length ?? 0) > 0 || receipt.retryAfterMs === undefined || attempt >= 2) return receipt;
         await delay(receipt.retryAfterMs, undefined, { signal });
       }

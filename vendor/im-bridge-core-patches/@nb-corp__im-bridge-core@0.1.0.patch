@@ -1,0 +1,734 @@
+diff --git a/dist/adapter.d.ts b/dist/adapter.d.ts
+--- a/dist/adapter.d.ts
++++ b/dist/adapter.d.ts
+@@ -1,4 +1,4 @@
+-import type { ImConnectionDetail, ImInboundDiagnostic, ImProviderKind } from './imSession.ts';
++import type { ImConnectionDetail, ImGroupPolicy, ImInboundDiagnostic, ImProviderKind } from './imSession.ts';
+ import type { MessageChannelReceipt, MessageMediaCapability } from './userMessageRouting.ts';
+ import type { PluginImHistoryPage, PluginImHistoryRequest, PluginImMessagePart } from './plugin.ts';
+ export interface ImOutboundMedia {
+@@ -131,11 +131,24 @@ export interface ImSessionAdapter {
+     }>;
+     answerCallback(callbackQueryId: string): Promise<void>;
+ }
++export interface ImServiceDeskPolicy {
++    readonly autoBind?: {
++        readonly personaId?: string;
++        readonly workspace?: string;
++        readonly private?: boolean;
++        readonly bindingScope?: 'sender' | 'topic' | 'chat';
++        readonly groupPolicy?: ImGroupPolicy;
++    };
++    readonly commands?: 'on' | 'off';
++    readonly replies?: 'on' | 'off';
++    readonly mobileInteractions?: boolean;
++}
+ export interface ImAdapterFactory {
+     readonly providerKind: ImProviderKind;
+     readonly inbound?: boolean;
+     readonly outbound?: boolean;
+     readonly minSendIntervalMs?: number;
++    readonly serviceDesk?: ImServiceDeskPolicy;
+     mediaCapabilities?(input: {
+         readonly instanceId: string;
+         readonly credential: string;
+diff --git a/dist/bridge.d.ts b/dist/bridge.d.ts
+--- a/dist/bridge.d.ts
++++ b/dist/bridge.d.ts
+@@ -1,4 +1,4 @@
+-import { type ImBusyDelivery, type ImBindingTestResult, type ImCatalog, type ImCheckResult, type ImConfirmRequest, type ImPasteResult, type ImPolicy, type ImProviderKind, type ImSessionSnapshot, type ImGroupPolicy } from './imSession.ts';
++import { type ImBusyDelivery, type ImBindingTestResult, type ImCatalog, type ImCheckResult, type ImConfirmRequest, type ImPasteResult, type ImPolicy, type ImProviderKind, type ImServiceDesk, type ImSessionSnapshot, type ImGroupPolicy } from './imSession.ts';
+ import { type MessageChannelBinding, type SendMessageReceipt, type UserMessageInput } from './messageRouting.ts';
+ import type { ImSessionBridgeOptions } from './ports.ts';
+ import type { ImHistoryQuery } from './imMessageHistory.ts';
+@@ -77,6 +77,7 @@ export declare class ImSessionBridge {
+     } | import("./imMessageHistory.ts").ImLocalHistoryPage>;
+     private readonly messageQueues;
+     sendUserMessage(input: UserMessageInput): Promise<SendMessageReceipt>;
++    private sendWithReceipts;
+     testBinding(id: string): Promise<ImBindingTestResult>;
+     private bindingCapabilities;
+     private readonly sends;
+@@ -107,6 +108,7 @@ export declare class ImSessionBridge {
+     private bindingMutation;
+     private mutateBindings;
+     private resolveTarget;
++    private autoBind;
+     private identityConflict;
+     private claimInput;
+     dismiss(discoveryId: string): Promise<ImSessionSnapshot>;
+@@ -127,6 +129,7 @@ export declare class ImSessionBridge {
+     }): Promise<ImSessionSnapshot>;
+     removeBinding(id: string): Promise<ImSessionSnapshot>;
+     removeInstance(instanceId: string): Promise<ImSessionSnapshot>;
++    setServiceDesk(instanceId: string, policy: ImServiceDesk | null): Promise<ImSessionSnapshot>;
+     suppressChannel(input: {
+         providerInstanceId: string;
+         scene: 'work_complete' | 'question_pending';
+@@ -156,6 +159,7 @@ export declare class ImSessionBridge {
+     private only;
+     private meta;
+     private requireMeta;
++    private serviceDesk;
+     private instanceViews;
+     private ensureListening;
+     private join;
+@@ -196,6 +200,7 @@ export declare class ImSessionBridge {
+     private noteStranger;
+     private pendingReply;
+     private watchReply;
++    private deliveredInTurn;
+     private rememberReply;
+     private expireReplies;
+     private resumeReplies;
+diff --git a/dist/bridge.js b/dist/bridge.js
+--- a/dist/bridge.js
++++ b/dist/bridge.js
+@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
+ import { basename } from 'node:path';
+ import { setTimeout as delay } from 'node:timers/promises';
+ import { z } from 'zod';
+-import { imCatalogSchema, imCheckResultSchema, imPasteResultSchema, imPolicySchema, imSessionAdmitted, imProviderKindSchema, imSessionSnapshotSchema } from "./imSession.js";
++import { imCatalogSchema, imCheckResultSchema, imPasteResultSchema, imPolicySchema, imSessionAdmitted, imProviderKindSchema, imServiceDeskSchema, imSessionSnapshotSchema } from "./imSession.js";
+ import { internalMessageChannel, routeUserMessage, } from "./messageRouting.js";
+ import { ImSendError } from "./adapter.js";
+ import { parseImPaste } from "./paste.js";
+@@ -259,16 +259,18 @@ export class ImSessionBridge {
+         await this.ready;
+         return this.outputChannels(sessionId).map(({ id, kind, bound, enabled, capabilities }) => ({ id, kind, bound, enabled, capabilities }));
+     }
+-    outputChannels(sessionId) {
++    outputChannels(sessionId, reply) {
+         const channels = [internalMessageChannel()];
+         for (const binding of this.state.bindings) {
++            if (reply !== undefined && (binding.id !== reply.bindingId || binding.sessionId !== sessionId || !matchesBinding(binding, reply.identity)))
++                continue;
+             const adapter = this.adapterFor(binding.providerInstanceId);
+             channels.push({
+                 id: `im:${binding.id}`, kind: 'im', bound: binding.sessionId === sessionId,
+                 enabled: this.admittedOutbound(binding), capabilities: this.bindingCapabilities(binding),
+                 send: (channelInput, skipped) => adapter === undefined
+                     ? Promise.resolve({ status: 'failed', detail: 'channel_not_connected' })
+-                    : this.sendToIm(binding, adapter, channelInput, skipped),
++                    : this.sendToIm(binding, adapter, channelInput, skipped, reply?.identity),
+             });
+         }
+         for (const channel of this.ports.notifications?.channels(sessionId) ?? []) {
+@@ -328,20 +330,33 @@ export class ImSessionBridge {
+     }
+     messageQueues = new Map();
+     sendUserMessage(input) {
++        return this.sendWithReceipts(input);
++    }
++    sendWithReceipts(input, reply) {
+         const previous = this.messageQueues.get(input.sessionId) ?? Promise.resolve();
+         const operation = previous.catch(() => undefined).then(async () => {
+             await this.ready;
+             const key = JSON.stringify([input.sessionId, input.toolCallId]);
+             const stored = this.state.messageReceipts ??= {};
+             const record = stored[key] ??= { channels: {} };
+-            const channels = this.outputChannels(input.sessionId).map((channel) => ({
++            let saveError;
++            const channels = this.outputChannels(input.sessionId, reply).map((channel) => ({
+                 ...channel,
+                 send: async (message, skipped) => {
++                    if (saveError !== undefined)
++                        throw saveError;
+                     const previous = record.channels[channel.id];
+                     if (previous !== undefined)
+                         return previous;
+                     record.channels[channel.id] = { channelId: channel.id, status: 'unknown', detail: 'send_in_progress_or_interrupted' };
+-                    await this.persist();
++                    try {
++                        await this.persist();
++                    }
++                    catch (cause) {
++                        delete record.channels[channel.id];
++                        saveError = new Error('IM send receipt could not be reserved', { cause });
++                        throw saveError;
++                    }
+                     let receipt;
+                     try {
+                         receipt = await channel.send(message, skipped);
+@@ -350,11 +365,20 @@ export class ImSessionBridge {
+                         receipt = { status: 'unknown', detail: 'send_outcome_unknown' };
+                     }
+                     record.channels[channel.id] = { ...receipt, channelId: channel.id };
+-                    await this.persist();
++                    try {
++                        await this.persist();
++                    }
++                    catch (cause) {
++                        saveError = new Error('IM send receipt could not be saved', { cause });
++                        throw saveError;
++                    }
+                     return receipt;
+                 },
+             }));
+-            return routeUserMessage(input, channels, { allowChannelBorrowing: this.state.policy.allowChannelBorrowing === true });
++            const receipt = await routeUserMessage(input, channels, { allowChannelBorrowing: this.state.policy.allowChannelBorrowing === true });
++            if (saveError !== undefined)
++                throw saveError;
++            return receipt;
+         });
+         const queued = operation.finally(() => {
+             if (this.messageQueues.get(input.sessionId) === queued)
+@@ -394,7 +418,7 @@ export class ImSessionBridge {
+         }
+     }
+     sends = new WeakMap();
+-    pacedSend(adapter, identity, work, signal) {
++    pacedSend(adapter, identity, work, signal, owner) {
+         let owned = this.sends.get(adapter);
+         if (owned === undefined) {
+             owned = { controller: new AbortController(), targets: new Map() };
+@@ -410,7 +434,7 @@ export class ImSessionBridge {
+         const current = target;
+         const interval = this.factories.find((factory) => factory.providerKind === adapter.providerKind)?.minSendIntervalMs ?? 0;
+         const previous = current.tail;
+-        const bindings = this.state.bindings.filter((binding) => sameIdentity(binding.identity, identity) && this.adapterFor(binding.providerInstanceId) === adapter);
++        const bindings = owner === undefined ? this.state.bindings.filter(binding => sameIdentity(binding.identity, identity) && this.adapterFor(binding.providerInstanceId) === adapter) : [owner];
+         let dispatched = false;
+         const run = withImDeadline(combined, 60_000, (deadline) => previous.catch(() => undefined).then(async () => {
+             deadline.throwIfAborted();
+@@ -442,7 +466,7 @@ export class ImSessionBridge {
+         this.sends.get(adapter)?.controller.abort();
+         return adapter.stop();
+     }
+-    async sendToIm(binding, adapter, input, skipped) {
++    async sendToIm(binding, adapter, input, skipped, identity = binding.identity) {
+         if (input.replyTo !== undefined && adapter.supportsReply !== true)
+             return { status: 'unsupported', unsupported: ['reply'], detail: 'reply_unsupported' };
+         if ((input.mentionIds?.length ?? 0) > 0 && adapter.supportsMentions !== true)
+@@ -453,9 +477,12 @@ export class ImSessionBridge {
+         let failure;
+         let detail;
+         const text = input.text;
+-        if (text.length > 0) {
++        if (text.trim().length === 0 && input.attachments.length === 0 && skipped.length === 0) {
++            return { status: 'failed', messageIds: [], detail: 'empty_message' };
++        }
++        if (text.trim().length > 0) {
+             try {
+-                const sent = await this.pacedSend(adapter, binding.identity, (signal) => adapter.sendTextParts({ identity: binding.identity, parts: adapter.splitText(text), code: 'send_message', replyToMessageId: input.replyTo, mentionIds: input.mentionIds, signal }), input.signal);
++                const sent = await this.pacedSend(adapter, identity, (signal) => adapter.sendTextParts({ identity, parts: adapter.splitText(text), code: 'send_message', replyToMessageId: input.replyTo, mentionIds: input.mentionIds, signal }), input.signal, binding);
+                 delivered = true;
+                 messageIds.push(...sent.messageIds.filter((id) => id.length > 0));
+             }
+@@ -487,7 +514,7 @@ export class ImSessionBridge {
+             try {
+                 const receipt = adapter.sendMedia === undefined
+                     ? { status: 'unsupported', unsupported: [kind] }
+-                    : await this.pacedSend(adapter, binding.identity, (signal) => adapter.sendMedia({ identity: binding.identity, name: attachment.title ?? (basename(attachment.path) || read.name), mediaType: attachment.mimeType ?? read.mediaType ?? 'application/octet-stream', bytes: read.bytes, kind, signal }), input.signal);
++                    : await this.pacedSend(adapter, identity, (signal) => adapter.sendMedia({ identity, name: attachment.title ?? (basename(attachment.path) || read.name), mediaType: attachment.mimeType ?? read.mediaType ?? 'application/octet-stream', bytes: read.bytes, kind, signal }), input.signal, binding);
+                 if (receipt.messageIds !== undefined)
+                     messageIds.push(...receipt.messageIds.filter((id) => id.length > 0));
+                 delivered ||= receipt.messageIds?.some((id) => id.length > 0) === true;
+@@ -503,14 +530,14 @@ export class ImSessionBridge {
+                     detail = receipt.detail ?? detail;
+                 }
+             }
+-            catch {
++            catch (error) {
+                 failure = 'unknown';
+-                detail = 'Send outcome is unknown; do not resend automatically.';
++                detail = error instanceof ImSendError ? error.message : 'Send outcome is unknown; do not resend automatically.';
+             }
+         }
+         const status = failure === 'failed' && delivered ? 'partial' : failure ??
+             (unsupported.length > 0 ? delivered ? 'partial' : 'unsupported' : 'delivered');
+-        await this.rememberSent(binding, messageIds);
++        await this.rememberSent({ ...binding, identity }, messageIds);
+         return { status, messageIds, unsupported: unsupported.length > 0 ? [...new Set(unsupported)] : undefined, detail };
+     }
+     async rememberSent(binding, ids) {
+@@ -692,7 +719,7 @@ export class ImSessionBridge {
+             const binding = existing === undefined ? {
+                 id: this.next('b'), providerInstanceId: discovery.providerInstanceId, providerKind: discovery.providerKind,
+                 accountId: discovery.accountId, identity: discovery.identity, sessionId: resolved.sessionId, personaId: resolved.personaId,
+-                enabled: true, busy: request.busy ?? meta.busy ?? 'immediate', reply: request.reply ?? meta.reply ?? 'final', mobileInteractions: request.mobile_interactions ?? true,
++                enabled: true, busy: request.busy ?? meta.busy ?? 'immediate', reply: request.reply ?? meta.reply ?? 'final', mobileInteractions: request.mobile_interactions ?? this.serviceDesk(meta)?.mobileInteractions ?? true,
+             } : { ...existing, identity: discovery.identity, sessionId: resolved.sessionId, personaId: resolved.personaId,
+                 busy: request.busy ?? existing.busy ?? meta.busy ?? 'immediate', reply: request.reply ?? meta.reply ?? existing.reply,
+                 mobileInteractions: request.mobile_interactions ?? existing.mobileInteractions,
+@@ -756,6 +783,37 @@ export class ImSessionBridge {
+             throw new Error('unknown_session');
+         return { sessionId: target.session_id };
+     }
++    autoBind(meta, accountId, event) {
++        const desk = this.serviceDesk(meta);
++        const template = desk?.autoBind;
++        if (template === undefined || this.ports.sessions.create === undefined || event.isSelf === true || (event.operation ?? 'create') !== 'create' || !validSenderId(event.identity.senderId) || !this.state.policy.defaultEnabled)
++            return Promise.resolve(undefined);
++        const requested = template.bindingScope ?? 'chat';
++        const scope = event.identity.chatKind !== 'group' ? 'sender' : requested === 'topic' && event.identity.topicId === '0' ? 'chat' : requested;
++        return this.mutateBindings(async () => {
++            const bound = this.state.bindings.find((item) => item.providerInstanceId === meta.id && item.accountId === accountId && matchesBinding(item, event.identity));
++            if (bound !== undefined)
++                return bound;
++            const factory = this.factories.find((item) => item.providerKind === meta.providerKind);
++            const binding = {
++                id: this.next('b'), providerInstanceId: meta.id, providerKind: meta.providerKind, accountId, identity: event.identity, sessionId: '', personaId: template.personaId,
++                enabled: true, bindingScope: scope, groupPolicy: normalizeGroupPolicy(template.groupPolicy ?? (scope === 'sender' ? undefined : { wake: 'mention_or_reply' })),
++                busy: meta.busy ?? 'immediate', reply: meta.reply ?? 'final', mobileInteractions: desk?.mobileInteractions ?? false,
++                outputEnabled: factory?.outbound === false ? false : undefined,
++            };
++            if (this.state.bindings.some((item) => item.providerInstanceId === meta.id && item.accountId === accountId && overlapsBinding(item, binding)))
++                return undefined;
++            const title = (event.identity.chatKind === 'group' ? event.identity.chatTitle : event.identity.senderName ?? event.identity.chatTitle)?.trim().slice(0, 200);
++            const created = await this.ports.sessions.create({ personaId: template.personaId, workspace: template.workspace, private: template.private, title: title || undefined });
++            binding.sessionId = created.sessionId;
++            binding.personaId = created.personaId ?? template.personaId;
++            this.state.bindings.push(binding);
++            this.state.discoveries = this.state.discoveries.filter((item) => item.providerInstanceId !== meta.id || !matchesBinding(binding, item.identity));
++            await this.persist();
++            this.ports.logger.info({ provider_kind: meta.providerKind, instance_id: meta.id, binding_id: binding.id, session_id: binding.sessionId }, 'im service desk bound');
++            return binding;
++        });
++    }
+     identityConflict(binding, sessionId) {
+         return new ImIdentityAlreadyBoundError({ existing_binding_id: binding.id, previous_session_id: binding.sessionId,
+             target_session_id: sessionId, variant_key: { provider_instance_id: binding.providerInstanceId, account_id: binding.accountId,
+@@ -899,6 +957,13 @@ export class ImSessionBridge {
+         await this.persist();
+         return this.snapshot();
+     }
++    async setServiceDesk(instanceId, policy) {
++        await this.ready;
++        const meta = this.requireMeta(instanceId);
++        meta.serviceDesk = policy === null ? undefined : serviceDeskFromWire(imServiceDeskSchema.parse(policy));
++        await this.persist();
++        return this.snapshot();
++    }
+     suppressChannel(input) {
+         const chat = input.target['chat_id'];
+         if (typeof chat !== 'string' && typeof chat !== 'number')
+@@ -925,11 +990,11 @@ export class ImSessionBridge {
+                     try {
+                         let read = reads.get(binding.sessionId);
+                         if (read === undefined) {
+-                            read = withImDeadline(this.deliveryController.signal, 10_000, (signal) => this.ports.sessions.listInteractions(binding.sessionId, signal));
++                            read = withImDeadline(this.deliveryController.signal, 10_000, (signal) => this.ports.sessions.listLiveInteractions?.(binding.sessionId, signal) ?? this.ports.sessions.listInteractions(binding.sessionId, signal));
+                             reads.set(binding.sessionId, read);
+                         }
+                         const pending = await read;
+-                        if (!this.closed)
++                        if (pending !== undefined && !this.closed)
+                             await this.projectInteractions(binding, pending.approvals, pending.questions);
+                     }
+                     catch (error) {
+@@ -1099,6 +1164,9 @@ export class ImSessionBridge {
+             throw new Error('unknown_instance');
+         return this.meta(instanceId, kind);
+     }
++    serviceDesk(meta) {
++        return meta.serviceDesk ?? this.factories.find((factory) => factory.providerKind === meta.providerKind)?.serviceDesk;
++    }
+     instanceViews() {
+         const listed = new Map(this.ports.credentials.list().map((item) => [item.id, item]));
+         const ids = new Set([...listed.keys(), ...this.state.instances.map((item) => item.id)]);
+@@ -1118,6 +1186,7 @@ export class ImSessionBridge {
+             const attempt = [...this.pending.values()].find((item) => item.poller.instances.has(id));
+             const phase = this.linkPhase(poller?.adapter ?? attempt?.poller.adapter) ?? this.failures.get(id)?.phase ?? (attempt === undefined ? undefined : 'starting');
+             const active = poller !== undefined && phase !== 'stopped' && phase !== 'auth_expired' && this.adapterPhase(poller.adapter) !== 'conflict';
++            const desk = this.serviceDesk(meta);
+             const view = {
+                 id,
+                 provider_kind: kind,
+@@ -1132,6 +1201,7 @@ export class ImSessionBridge {
+                 connection: phase,
+                 connection_detail: (poller?.adapter ?? attempt?.poller.adapter)?.connectionDetail?.() ?? this.failures.get(id)?.detail,
+                 inbound_diagnostics: (poller?.adapter ?? attempt?.poller.adapter)?.inboundDiagnostics?.().map((entry) => ({ ...entry })),
++                ...(desk === undefined ? {} : { service_desk: serviceDeskOf(desk), service_desk_source: meta.serviceDesk === undefined ? 'adapter' : 'instance' }),
+             };
+             views.push(view);
+         }
+@@ -1525,7 +1595,7 @@ export class ImSessionBridge {
+             return;
+         }
+         const matches = this.state.bindings.filter((item) => item.providerInstanceId === instanceId && item.accountId === accountId && matchesBinding(item, event.identity));
+-        const binding = matches.find((item) => this.admittedInbound(item)) ?? matches[0];
++        const binding = matches.find((item) => this.admittedInbound(item)) ?? matches[0] ?? await this.autoBind(meta, accountId, event);
+         const adapter = this.adapterFor(instanceId);
+         if (binding !== undefined && !this.admittedInbound(binding)) {
+             this.noteDiscovery(meta, accountId, event);
+@@ -1549,11 +1619,12 @@ export class ImSessionBridge {
+         if (parts.length === 0)
+             throw new Error('IM complete message needs its admitted parts');
+         const textOnly = event.kind === 'text' || (event.kind === 'message' && parts.every((part) => part.kind === 'text'));
++        const commands = this.serviceDesk(meta)?.commands !== 'off';
+         const validSender = validSenderId(event.identity.senderId);
+         const policy = event.identity.chatKind === 'group' ? (binding.groupPolicy ?? { wake: 'always' }) : undefined;
+         const senderRestricted = policy?.wake === 'senders' && (!validSender || !(policy.senders ?? []).includes(event.identity.senderId));
+-        const interactionOwner = validSender && !senderRestricted && event.identity.senderId === binding.identity.senderId;
+-        if (textOnly && (/^\/\S/u.test(text) || (interactionOwner && text.startsWith(':'))) && !senderRestricted && validSender) {
++        const interactionOwner = commands && validSender && !senderRestricted && event.identity.senderId === binding.identity.senderId;
++        if (commands && textOnly && (/^\/\S/u.test(text) || (interactionOwner && text.startsWith(':'))) && !senderRestricted && validSender) {
+             if (interactionOwner) {
+                 if (/^(?:\/|:)abort(?:\s|$)/u.test(text))
+                     this.cancelCoalesced(key);
+@@ -1565,7 +1636,7 @@ export class ImSessionBridge {
+                 await this.send(adapter, event.identity, this.locale() === 'zh' ? '仅绑定者可使用此命令。' : 'Only the binding owner can use this command.', 'command_denied');
+             return;
+         }
+-        const waiting = validSender && !senderRestricted ? this.state.awaiting[senderKey(instanceId, event.identity)] : undefined;
++        const waiting = commands && validSender && !senderRestricted ? this.state.awaiting[senderKey(instanceId, event.identity)] : undefined;
+         if (waiting !== undefined && textOnly) {
+             await this.flushCoalescedKey(key);
+             if (this.now() > waiting.expiresAt || waiting.sessionId !== binding.sessionId) {
+@@ -1583,7 +1654,7 @@ export class ImSessionBridge {
+         if (interactionOwner && textOnly && await this.answerNumbers(binding, text, key))
+             return;
+         if (parts.some((part) => part.tooLarge === true || (adapter !== undefined && part.media !== undefined && part.media.bytes.byteLength > adapter.maxInboundBytes))) {
+-            if (adapter !== undefined && !senderRestricted && validSender)
++            if (adapter !== undefined && !senderRestricted && validSender && this.serviceDesk(meta)?.replies !== 'off')
+                 await this.send(adapter, event.identity, this.copy('rejected'), 'rejected');
+             return;
+         }
+@@ -1708,13 +1779,21 @@ export class ImSessionBridge {
+         const promptId = `im:${instanceId}:${event.eventId}`;
+         const submitted = await this.ports.sessions.submit({ sessionId: binding.sessionId, promptId, content, delivery: binding.busy, im });
+         this.rememberMessageBinding(binding, sources, sourceContents, submitted.promptId);
++        const fallback = this.serviceDesk(meta)?.replies === 'off';
++        const prior = fallback ? this.state.replies.find(item => item.bindingId === binding.id && item.promptId === submitted.promptId) : undefined;
++        if (fallback && prior === undefined) {
++            this.rememberReply({ ...binding, identity: event.identity }, submitted.promptId, submitted.turnId, { messageIds: [], lastText: '', fileSent: false }, true);
++        }
+         if (room !== undefined && background !== undefined)
+             await this.history.consume(room, `${binding.id}:${binding.sessionId}`, background.snapshot);
+-        if (submitted.duplicate)
++        if (submitted.duplicate) {
++            if (fallback && prior?.open !== false)
++                this.watchReply(binding, submitted.promptId, submitted.turnId, adapter, event.identity);
+             return;
++        }
+         const delivery = submitted.deliveryState === 'queued' && binding.busy !== 'queue'
+             ? await this.ports.sessions.steer(binding.sessionId, submitted.promptId) : submitted.deliveryState;
+-        if (delivery === 'queued' && adapter !== undefined)
++        if (delivery === 'queued' && adapter !== undefined && this.serviceDesk(meta)?.replies !== 'off')
+             await this.send(adapter, event.identity, this.copy('queued'), 'queued');
+         if (adapter !== undefined)
+             this.watchReply(binding, submitted.promptId, submitted.turnId, adapter, event.identity);
+@@ -2015,11 +2094,13 @@ export class ImSessionBridge {
+         this.state.strangers.push({ providerInstanceId: instanceId, identity: event.identity, preview: event.preview ?? event.text?.slice(0, 80) ?? '', count: 1 });
+     }
+     pendingReply(text, ledger, done) {
+-        if (text.length === 0 || text === ledger.lastText)
++        if (text.trim().length === 0 || text === ledger.lastText)
+             return false;
+         return done || text !== ledger.failedText;
+     }
+     watchReply(binding, promptId, turnId, adapter, replyIdentity) {
++        const meta = this.state.instances.find((item) => item.id === binding.providerInstanceId);
++        const fallback = meta !== undefined && this.serviceDesk(meta)?.replies === 'off';
+         const sessionId = binding.sessionId;
+         const live = `${binding.id}:${promptId}`;
+         if (this.liveReplies.has(live))
+@@ -2046,6 +2127,20 @@ export class ImSessionBridge {
+                     const visible = await this.ports.sessions.readVisible(sessionId, promptId, turnId);
+                     if (this.closed || this.only(this.state.bindings, binding.id)?.sessionId !== sessionId)
+                         return;
++                    if (fallback) {
++                        if (!visible.done)
++                            continue;
++                        const turn = visible.turn;
++                        const text = turn?.finalText.trim();
++                        if (turn !== undefined && text && !this.deliveredInTurn(active, turn.sendMessageCalls)) {
++                            const receipt = await this.sendWithReceipts({ sessionId, toolCallId: `service-desk:${sessionId}:${turn.key}`,
++                                channel: `im:${active.id}`, text, attachments: [] }, { bindingId: active.id, identity: current.identity });
++                            this.ports.logger.info({ instance_id: active.providerInstanceId, status: receipt.channels?.[0]?.status ?? 'unknown' }, 'im service desk final text');
++                        }
++                        this.rememberReply(current, promptId, turnId, ledger, false);
++                        await this.persist();
++                        return;
++                    }
+                     const before = `${ledger.lastText}\n${ledger.deliveredText ?? ''}\n${ledger.messageIds.join('\n')}`;
+                     if (current.reply === 'edit' && this.pendingReply(visible.text, ledger, visible.done))
+                         await this.publishText(adapter, current.identity, visible.text, ledger, true, visible.done);
+@@ -2055,7 +2150,7 @@ export class ImSessionBridge {
+                     }
+                     if (!visible.done)
+                         continue;
+-                    if (current.reply === 'final' && visible.text.length > 0)
++                    if (current.reply === 'final' && visible.text.trim().length > 0)
+                         await this.publishText(adapter, current.identity, visible.text, ledger, false, true);
+                     else if (current.reply === 'edit' && this.pendingReply(visible.text, ledger, true))
+                         await this.publishText(adapter, current.identity, visible.text, ledger, true, true);
+@@ -2081,6 +2176,22 @@ export class ImSessionBridge {
+         const clear = () => { this.jobs.delete(job); this.liveReplies.delete(live); };
+         void job.then(clear, clear);
+     }
++    deliveredInTurn(binding, calls) {
++        const receipts = this.state.messageReceipts ?? {};
++        const reached = (toolCallId) => {
++            const status = receipts[JSON.stringify([binding.sessionId, toolCallId])]?.channels[`im:${binding.id}`]?.status;
++            return status === 'delivered' || status === 'partial' || status === 'unknown';
++        };
++        return calls.some((id) => {
++            if (reached(id))
++                return true;
++            for (let index = 0; receipts[JSON.stringify([binding.sessionId, `${id}:item:${index}`])] !== undefined; index += 1) {
++                if (reached(`${id}:item:${index}`))
++                    return true;
++            }
++            return false;
++        });
++    }
+     rememberReply(binding, promptId, turnId, ledger, open) {
+         const next = {
+             bindingId: binding.id,
+@@ -2119,10 +2230,12 @@ export class ImSessionBridge {
+             const adapter = this.adapterFor(binding.providerInstanceId);
+             if (adapter === undefined)
+                 continue;
+-            this.watchReply(binding, reply.promptId, reply.turnId, adapter);
++            this.watchReply(binding, reply.promptId, reply.turnId, adapter, reply.identity);
+         }
+     }
+     async publishText(adapter, identity, text, ledger, edit, final) {
++        if (text.trim().length === 0)
++            return;
+         if (adapter.providerKind === 'feishu_app') {
+             await this.publishFeishu(adapter, identity, text, ledger, edit);
+             return;
+@@ -2433,6 +2546,8 @@ export class ImSessionBridge {
+                 sent = await this.pacedSend(adapter, identity, (signal) => adapter.sendFile({ identity, name: item.name, mediaType: item.mediaType, bytes: item.bytes, asVoice, asImage, signal }));
+             }
+             catch (error) {
++                if (error instanceof ImSendError && error.outcome !== 'failed')
++                    throw error;
+                 if (asVoice && error instanceof Error && error.message === 'bad_format') {
+                     counted = true;
+                     this.state.voiceFallbacks += 1;
+@@ -2732,6 +2847,26 @@ function toBinding(record) {
+         mobile_interactions: record.mobileInteractions,
+     };
+ }
++function serviceDeskFromWire(policy) {
++    const template = policy.auto_bind;
++    return {
++        autoBind: template === undefined ? undefined : { personaId: template.persona_id, workspace: template.workspace, private: template.private, bindingScope: template.binding_scope, groupPolicy: template.group_policy },
++        commands: policy.commands,
++        replies: policy.replies,
++        mobileInteractions: policy.mobile_interactions,
++    };
++}
++function serviceDeskOf(policy) {
++    if (policy === undefined)
++        return undefined;
++    const template = policy.autoBind;
++    return {
++        auto_bind: template === undefined ? undefined : { persona_id: template.personaId, workspace: template.workspace, private: template.private, binding_scope: template.bindingScope, group_policy: template.groupPolicy },
++        commands: policy.commands,
++        replies: policy.replies,
++        mobile_interactions: policy.mobileInteractions,
++    };
++}
+ function toStranger(record) {
+     return { provider_instance_id: record.providerInstanceId, identity: wireIdentity(record.identity), preview: record.preview, count: record.count };
+ }
+diff --git a/dist/imSession.d.ts b/dist/imSession.d.ts
+--- a/dist/imSession.d.ts
++++ b/dist/imSession.d.ts
+@@ -144,6 +144,39 @@ export declare const imGroupPolicySchema: z.ZodObject<{
+     senders: z.ZodOptional<z.ZodArray<z.ZodString>>;
+ }, z.core.$strict>;
+ export type ImGroupPolicy = z.infer<typeof imGroupPolicySchema>;
++export declare const imServiceDeskSchema: z.ZodObject<{
++    auto_bind: z.ZodOptional<z.ZodObject<{
++        persona_id: z.ZodOptional<z.ZodString>;
++        workspace: z.ZodOptional<z.ZodString>;
++        private: z.ZodOptional<z.ZodBoolean>;
++        binding_scope: z.ZodOptional<z.ZodEnum<{
++            sender: "sender";
++            topic: "topic";
++            chat: "chat";
++        }>>;
++        group_policy: z.ZodOptional<z.ZodObject<{
++            wake: z.ZodEnum<{
++                always: "always";
++                mention: "mention";
++                mention_or_reply: "mention_or_reply";
++                senders: "senders";
++                manual: "manual";
++            }>;
++            prefixes: z.ZodOptional<z.ZodArray<z.ZodString>>;
++            senders: z.ZodOptional<z.ZodArray<z.ZodString>>;
++        }, z.core.$strict>>;
++    }, z.core.$strict>>;
++    commands: z.ZodOptional<z.ZodEnum<{
++        off: "off";
++        on: "on";
++    }>>;
++    replies: z.ZodOptional<z.ZodEnum<{
++        off: "off";
++        on: "on";
++    }>>;
++    mobile_interactions: z.ZodOptional<z.ZodBoolean>;
++}, z.core.$strict>;
++export type ImServiceDesk = z.infer<typeof imServiceDeskSchema>;
+ export declare const imDiscoverySchema: z.ZodObject<{
+     id: z.ZodString;
+     provider_instance_id: z.ZodString;
+@@ -327,6 +360,42 @@ export declare const imInstanceViewSchema: z.ZodObject<{
+         at: z.ZodString;
+         account_id: z.ZodString;
+     }, z.core.$strict>>>;
++    service_desk: z.ZodOptional<z.ZodObject<{
++        auto_bind: z.ZodOptional<z.ZodObject<{
++            persona_id: z.ZodOptional<z.ZodString>;
++            workspace: z.ZodOptional<z.ZodString>;
++            private: z.ZodOptional<z.ZodBoolean>;
++            binding_scope: z.ZodOptional<z.ZodEnum<{
++                sender: "sender";
++                topic: "topic";
++                chat: "chat";
++            }>>;
++            group_policy: z.ZodOptional<z.ZodObject<{
++                wake: z.ZodEnum<{
++                    always: "always";
++                    mention: "mention";
++                    mention_or_reply: "mention_or_reply";
++                    senders: "senders";
++                    manual: "manual";
++                }>;
++                prefixes: z.ZodOptional<z.ZodArray<z.ZodString>>;
++                senders: z.ZodOptional<z.ZodArray<z.ZodString>>;
++            }, z.core.$strict>>;
++        }, z.core.$strict>>;
++        commands: z.ZodOptional<z.ZodEnum<{
++            off: "off";
++            on: "on";
++        }>>;
++        replies: z.ZodOptional<z.ZodEnum<{
++            off: "off";
++            on: "on";
++        }>>;
++        mobile_interactions: z.ZodOptional<z.ZodBoolean>;
++    }, z.core.$strict>>;
++    service_desk_source: z.ZodOptional<z.ZodEnum<{
++        adapter: "adapter";
++        instance: "instance";
++    }>>;
+ }, z.core.$strict>;
+ export type ImInstanceView = z.infer<typeof imInstanceViewSchema>;
+ export declare const imStrangerSchema: z.ZodObject<{
+@@ -418,6 +487,42 @@ export declare const imSessionSnapshotSchema: z.ZodObject<{
+             at: z.ZodString;
+             account_id: z.ZodString;
+         }, z.core.$strict>>>;
++        service_desk: z.ZodOptional<z.ZodObject<{
++            auto_bind: z.ZodOptional<z.ZodObject<{
++                persona_id: z.ZodOptional<z.ZodString>;
++                workspace: z.ZodOptional<z.ZodString>;
++                private: z.ZodOptional<z.ZodBoolean>;
++                binding_scope: z.ZodOptional<z.ZodEnum<{
++                    sender: "sender";
++                    topic: "topic";
++                    chat: "chat";
++                }>>;
++                group_policy: z.ZodOptional<z.ZodObject<{
++                    wake: z.ZodEnum<{
++                        always: "always";
++                        mention: "mention";
++                        mention_or_reply: "mention_or_reply";
++                        senders: "senders";
++                        manual: "manual";
++                    }>;
++                    prefixes: z.ZodOptional<z.ZodArray<z.ZodString>>;
++                    senders: z.ZodOptional<z.ZodArray<z.ZodString>>;
++                }, z.core.$strict>>;
++            }, z.core.$strict>>;
++            commands: z.ZodOptional<z.ZodEnum<{
++                off: "off";
++                on: "on";
++            }>>;
++            replies: z.ZodOptional<z.ZodEnum<{
++                off: "off";
++                on: "on";
++            }>>;
++            mobile_interactions: z.ZodOptional<z.ZodBoolean>;
++        }, z.core.$strict>>;
++        service_desk_source: z.ZodOptional<z.ZodEnum<{
++            adapter: "adapter";
++            instance: "instance";
++        }>>;
+     }, z.core.$strict>>;
+     discoveries: z.ZodArray<z.ZodObject<{
+         id: z.ZodString;
+diff --git a/dist/imSession.js b/dist/imSession.js
+--- a/dist/imSession.js
++++ b/dist/imSession.js
+@@ -60,6 +60,21 @@ export const imGroupPolicySchema = z.object({
+     prefixes: z.array(z.string().min(1).max(128)).max(16).optional(),
+     senders: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
+ }).strict();
++export const imServiceDeskSchema = z.object({
++    auto_bind: z.object({
++        persona_id: z.string().min(1).optional(),
++        workspace: z.string().min(1).max(4096).optional(),
++        private: z.boolean().optional(),
++        binding_scope: imBindingScopeSchema.optional(),
++        group_policy: imGroupPolicySchema.optional(),
++    }).strict().refine((template) => template.persona_id !== undefined || template.workspace !== undefined, {
++        path: ['persona_id'],
++        message: 'Set persona_id or workspace.',
++    }).optional(),
++    commands: z.enum(['on', 'off']).optional(),
++    replies: z.enum(['on', 'off']).optional(),
++    mobile_interactions: z.boolean().optional(),
++}).strict();
+ export const imDiscoverySchema = z.object({
+     id: z.string().min(1),
+     provider_instance_id: z.string().min(1),
+@@ -118,6 +133,8 @@ export const imInstanceViewSchema = z.object({
+     connection: z.enum(['starting', 'reconnecting', 'auth_expired', 'stopped']).optional(),
+     connection_detail: imConnectionDetailSchema.optional(),
+     inbound_diagnostics: z.array(imInboundDiagnosticSchema).max(PLUGIN_IM_DIAGNOSTIC_LIMITS.sources).optional(),
++    service_desk: imServiceDeskSchema.optional(),
++    service_desk_source: z.enum(['adapter', 'instance']).optional(),
+ }).strict();
+ export const imStrangerSchema = z.object({
+     provider_instance_id: z.string().min(1),
+diff --git a/dist/ports.d.ts b/dist/ports.d.ts
+--- a/dist/ports.d.ts
++++ b/dist/ports.d.ts
+@@ -18,6 +18,11 @@ export interface ImVisibleReply {
+     readonly text: string;
+     readonly done: boolean;
+     readonly media: readonly ImVisibleMedia[];
++    readonly turn?: {
++        readonly key: string;
++        readonly finalText: string;
++        readonly sendMessageCalls: readonly string[];
++    };
+ }
+ export interface ImPendingApproval {
+     readonly id: string;
+@@ -107,6 +112,15 @@ export interface ImSessionPorts {
+             homeSessionId?: string;
+         }>;
+         setHome?(personaId: string, sessionId: string): Promise<void>;
++        create?(input: {
++            personaId?: string;
++            workspace?: string;
++            private?: boolean;
++            title?: string;
++        }): Promise<{
++            sessionId: string;
++            personaId?: string;
++        }>;
+         activity(sessionId: string): Promise<{
+             busy: boolean;
+             pending: 'none' | 'approval' | 'question';
+@@ -145,6 +159,10 @@ export interface ImSessionPorts {
+             mediaType?: string;
+         } | undefined>;
+         readVisible(sessionId: string, promptId: string, turnId?: number): Promise<ImVisibleReply>;
++        listLiveInteractions?(sessionId: string, signal?: AbortSignal): Promise<{
++            approvals: readonly ImPendingApproval[];
++            questions: readonly ImPendingQuestion[];
++        } | undefined>;
+         listInteractions(sessionId: string, signal?: AbortSignal): Promise<{
+             approvals: readonly ImPendingApproval[];
+             questions: readonly ImPendingQuestion[];

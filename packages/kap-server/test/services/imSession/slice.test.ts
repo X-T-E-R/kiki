@@ -289,7 +289,7 @@ async function hostCore(home: string): Promise<{ core: Scope; service: Notificat
   const core = { instantiation: { provide() {} }, accessor: { get: (key: unknown) => {
     if (key === IConfigService) return config;
     if (key === ISessionIndex) return { get: async (id: string) => id === 'home' ? { id } : undefined };
-    if (key === ISessionManager) return { list: () => [], acquire: async () => ({ handle: { accessor: { get: sessionGet } }, dispose: async () => undefined }) };
+    if (key === ISessionManager) return { list: () => [], get: () => ({ accessor: { get: sessionGet } }), acquire: async () => ({ handle: { accessor: { get: sessionGet } }, dispose: async () => undefined }) };
     if (key === IBotService) return { list: async () => [], ensureHomeSession: async () => ({ homeSessionId: 'home' }) };
     if (key === IPluginHostService) return { attachImAdapters: async () => undefined };
     throw new Error('unexpected_app_service');
@@ -502,7 +502,7 @@ describe('duplicate question stems', () => {
         { question: 'Pick one', options: [{ label: 'Red' }, { label: 'Green' }], multiSelect: true },
       ] },
     });
-    answered.splice(0, answered.length);
+    answered.splice(0);
     const adapter = new FakeImAdapter('telegram', '42');
     const opened = await hostCore(home);
     service = opened.service;
@@ -681,7 +681,7 @@ describe('long replies', () => {
   });
 
   it('keeps accepted QQ segments and resumes only the unsent tail', async () => {
-    const text = Array.from({ length: 5000 }, (_, index) => String.fromCharCode(33 + (index % 90))).join('');
+    const text = Array.from({ length: 5000 }, (_, index) => String.fromCodePoint(33 + (index % 90))).join('');
     const accepted: string[] = [];
     let blocked = false;
     const sent = await watch('qq_onebot_v11', 'onebot_v11', 'onebot=ws://127.0.0.1:6700', [
