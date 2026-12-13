@@ -248,11 +248,12 @@ export class DaemonClient implements SessionTransport {
     name: string,
     args?: string,
     attachments?: readonly MessageContent[],
+    agentId?: string,
   ): Promise<{ readonly activated: true; readonly skill_name: string }> {
     return this.request(
       'POST',
       `/sessions/${encodeURIComponent(sessionId)}/skills/${encodeURIComponent(name)}:activate`,
-      { args, attachments },
+      { args, attachments, agent_id: agentId },
     );
   }
 

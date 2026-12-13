@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { MessageContent, Session, SessionSnapshotResponse } from '@kiki/protocol';
 import type { SessionViewFacade, SessionViewSignal } from '@kiki/klient/session-view';
-import type { TranscriptOpsCatchupResponse, TranscriptResponse } from '@kiki/transcript';
+import { filterOpsForGrade, gradeFor, type TranscriptGradeSpec, type TranscriptOpsCatchupResponse, type TranscriptResponse } from '@kiki/transcript';
 import { SendNowError, SessionController } from '@kiki/session-core/session/sessionController';
 import { createViewState } from '@kiki/session-core/session/transcript/types';
 import { API_CODES, ApiError } from '@kiki/session-core/transport';
@@ -141,7 +141,11 @@ function sessionView(sessionId: string, model: string | null = 'model-a'): Sessi
         updateTranscriptCursor: vi.fn(),
         restart: vi.fn(),
         nudge: vi.fn(),
-        close: vi.fn(() => { closed = true; }),
+        close: vi.fn(() => {
+          if (closed) return;
+          closed = true;
+          onSignal({ type: 'status', status: 'closed', generation: 0 });
+        }),
       };
     },
   };
@@ -268,7 +272,9 @@ function driver(
     readQueuedPromptContent: vi.fn(async (promptId: string) => queuedPromptContents.get(promptId)),
     close: vi.fn(),
     handleSessionRecord: vi.fn(),
-    getForest: vi.fn(() => undefined),
+    getForest: vi.fn((): { byId: Record<string, { isBranch: boolean; branchSealed?: boolean }> } | undefined => undefined),
+    retainAgentView: vi.fn<SessionController['retainAgentView']>(),
+    releaseAgentView: vi.fn<SessionController['releaseAgentView']>(),
     getState: vi.fn(() => controllerState),
     getAgentState: vi.fn((agentId: string) => ensureAgentState(agentId)),
     getContentRevision: vi.fn(() => 0),
@@ -385,6 +391,15 @@ function driver(
     promptWithSkills: vi.fn(),
     steer: vi.fn(),
     compact: vi.fn(async () => true),
+    cancel: vi.fn(),
+    cancelExecution: vi.fn(),
+    setModel: vi.fn(async (model: string) => ({ model })),
+    setEffort: vi.fn(async (effort: string) => ({ effort })),
+    getPermission: vi.fn(async () => 'yolo'),
+    setPermission: vi.fn(),
+    getPlan: vi.fn<import('@kiki/klient').AgentHandle['getPlan']>().mockResolvedValue(null),
+    enterPlan: vi.fn(),
+    exitPlan: vi.fn(),
     getTasks: vi.fn<import('@kiki/klient').AgentHandle['getTasks']>().mockResolvedValue([]),
     detachTask: vi.fn<import('@kiki/klient').AgentHandle['detachTask']>(),
     stopTask: vi.fn(),
@@ -393,7 +408,8 @@ function driver(
     getMcpServers: vi.fn(async () => []),
   };
   const sessionFacade = {
-    agent: vi.fn(() => agentFacade),
+    agent: vi.fn((_id: string) => agentFacade),
+    getAgentExecutor: vi.fn(async (_id: string): Promise<string | undefined> => undefined),
     fork: vi.fn(async () => ({ id: 'fork-1' })),
     agents: vi.fn(async () => ({})),
     view: sessionView('session-1', sessionModel),
@@ -1740,6 +1756,296 @@ describe('DaemonTUI commands', () => {
     expect(internal.client.updateSessionProfile).not.toHaveBeenCalled();
   });
 
+  it('targets compact and standalone skills at the focused conversation', async () => {
+    const { internal, sessionFacade, agentFacade } = driver();
+    internal.skillCommands.set('review', { commandName: 'review', name: 'review', description: 'Inspect changes' });
+    await internal.handleSlash('/agent-transcript branch-2');
+    await internal.handleSlash('/compact keep details');
+    expect(sessionFacade.agent).toHaveBeenCalledWith('branch-2');
+    expect(agentFacade.compact).toHaveBeenCalledWith({ instruction: 'keep details' });
+    expect(sessionFacade.agent).not.toHaveBeenCalledWith('main');
+    await internal.handleSlash('/review staged');
+    expect(internal.client.activateSkill).toHaveBeenCalledWith('session-1', 'review', 'staged', undefined, 'branch-2');
+  });
+
+  it('surfaces a rejected branch compaction without retrying main', async () => {
+    const { internal, sessionFacade, agentFacade, tui } = driver();
+    await internal.handleSlash('/agent-transcript cold');
+    agentFacade.compact.mockRejectedValueOnce(new Error('agent not found: cold'));
+    tui.state.editor.onSubmit?.('/compact');
+    await vi.waitFor(() => expect(internal.showStatus).toHaveBeenCalledWith('agent not found: cold', 'error'));
+    expect(sessionFacade.agent.mock.calls).toEqual([['cold']]);
+    expect(agentFacade.compact).toHaveBeenCalledOnce();
+  });
+
+  it('shows the focused binding in status and the mounted model picker without offering global defaults', async () => {
+    const { internal, tui, ensureAgentState, agentFacade, providerFacade } = driver();
+    Object.assign(ensureAgentState('branch-2'), { model: 'model-b', thinkingEffort: 'high', permissionMode: 'review', planMode: true });
+    await internal.handleSlash('/agent-transcript branch-2');
+    await internal.handleSlash('/status');
+    const status = transcriptText(tui);
+    for (const line of ['Model: model-b', 'Thinking: high', 'Permission: review', 'Plan: on']) {
+      expect(status).toContain(line);
+    }
+    await internal.handleSlash('/model');
+    const picker = tui.state.editorContainer.children[0]!;
+    const menu = plainText(picker.render(100).join('\n'));
+    expect(menu).toContain('branch-2');
+    expect(menu).not.toContain('Enter default');
+    picker.handleInput?.('\r');
+    await vi.waitFor(() => expect(agentFacade.setModel).toHaveBeenCalledWith('model-b'));
+    expect(providerFacade.setDefaultModel).not.toHaveBeenCalled();
+  });
+
+  it.each(['/model', '/effort', '/permission'])('invalidates the branch %s picker when a deferred fold moves focus to main', async (command) => {
+    const { internal, tui, sessionFacade, ensureAgentState, agentFacade, providerFacade } = driver();
+    sessionFacade.agents.mockResolvedValue({ side: { labels: { branch: 'true' } } });
+    Object.assign(ensureAgentState('side'), { model: 'model-b', thinkingEffort: 'off', permissionMode: 'manual' });
+    const fold = Promise.withResolvers<{ status: 'merged'; sealed: true }>();
+    internal.client.foldBranch.mockReturnValueOnce(fold.promise);
+    await internal.handleSlash('/agent-transcript side');
+    const merging = internal.handleSlash('/merge summary');
+    await vi.waitFor(() => expect(internal.client.foldBranch).toHaveBeenCalledOnce());
+    await internal.handleSlash(command);
+    const picker = tui.state.editorContainer.children[0]!;
+    expect(picker).not.toBe(tui.state.editor);
+    fold.resolve({ status: 'merged', sealed: true });
+    await merging;
+    expect(internal.controller.setFocusedAgent).toHaveBeenLastCalledWith('main');
+    picker.handleInput?.('\r');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(tui.state.editorContainer.children[0]).toBe(tui.state.editor);
+    for (const write of [internal.client.setModel, internal.client.setThinking, internal.client.setPermission,
+      providerFacade.setDefaultModel, agentFacade.setModel, agentFacade.setEffort, agentFacade.setPermission]) {
+      expect(write).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each(['/auto', '/yolo', '/permission review'])('reports the effective parent ceiling after %s', async (command) => {
+    const { internal, agentFacade } = driver();
+    agentFacade.getPermission.mockResolvedValue('manual');
+    await internal.handleSlash('/agent-transcript side');
+    await internal.handleSlash(command);
+    expect(agentFacade.setPermission).toHaveBeenCalledWith(command.split(/[/ ]/).at(-1), { broadcast: false });
+    expect(agentFacade.getPermission.mock.invocationCallOrder.at(-1)).toBeGreaterThan(agentFacade.setPermission.mock.invocationCallOrder[0]!);
+    expect(internal.showStatus).toHaveBeenLastCalledWith(expect.stringMatching(/side: permission manual.*parent/i), { transient: true });
+  });
+
+  it('changes only branch bindings and toggles against the branch, not the main footer', async () => {
+    const { internal, tui, sessionFacade, agentFacade, providerFacade, controller } = driver();
+    const main = { ...tui.state.appState };
+    await internal.handleSlash('/agent-transcript branch-2');
+    await internal.handleSlash('/model model-b');
+    await internal.handleSlash('/effort high');
+    await internal.handleSlash('/permission review');
+    await internal.handleSlash('/yolo');
+    agentFacade.getPlan.mockResolvedValueOnce({ id: 'plan', path: '/plan', content: '' });
+    await internal.handleSlash('/plan');
+    await internal.handleSlash('/plan');
+    expect(sessionFacade.agent).toHaveBeenCalledWith('branch-2');
+    expect(sessionFacade.agent).not.toHaveBeenCalledWith('main');
+    expect(agentFacade.setModel).toHaveBeenCalledWith('model-b');
+    expect(agentFacade.setEffort).toHaveBeenCalledWith('high');
+    expect(agentFacade.setPermission.mock.calls).toEqual([['review', { broadcast: false }], ['manual', { broadcast: false }]]);
+    expect(agentFacade.exitPlan).toHaveBeenCalledOnce();
+    expect(agentFacade.enterPlan).toHaveBeenCalledOnce();
+    expect(agentFacade.exitPlan).toHaveBeenCalledBefore(agentFacade.enterPlan);
+    for (const update of [internal.client.setModel, internal.client.setThinking, internal.client.setPermission,
+      internal.client.setPlanMode, providerFacade.setDefaultModel, controller.handleSessionRecord]) {
+      expect(update).not.toHaveBeenCalled();
+    }
+    await internal.handleSlash('/branch main');
+    expect(tui.state.appState).toMatchObject({ model: main.model, thinkingEffort: main.thinkingEffort,
+      permissionMode: main.permissionMode, planMode: main.planMode });
+  });
+
+  it.each(['/merge', '/fold'])('%s rejects ordinary and sealed agents, including cold rows, but accepts an open branch', async (command) => {
+    const { internal, controller, sessionFacade } = driver();
+    controller.getForest.mockReturnValue({ byId: { child: { isBranch: false }, sealed: { isBranch: true, branchSealed: true } } });
+    sessionFacade.agents.mockResolvedValue({
+      cold: { labels: { branch: 'true' } },
+      closed: { labels: { branch: 'true', branchSealed: 'true' } },
+    });
+    for (const id of ['child', 'sealed', 'closed']) {
+      await internal.handleSlash(`/agent-transcript ${id}`);
+      await expect(internal.handleSlash(command)).rejects.toThrow(id === 'child' ? /not a branch/i : /sealed|already merged/i);
+    }
+    expect(internal.client.foldBranch).not.toHaveBeenCalled();
+    await internal.handleSlash('/agent-transcript cold');
+    await internal.handleSlash(`${command} summary`);
+    expect(internal.client.foldBranch).toHaveBeenCalledWith('session-1', { branch_id: 'cold', summary: 'summary', done: true });
+  });
+
+  it('uses current roster branch flags over a stale forest for both focused and automatic merges', async () => {
+    const { internal, controller, sessionFacade } = driver();
+    controller.getForest.mockReturnValue({ byId: {
+      revived: { isBranch: true, branchSealed: true },
+      sealed: { isBranch: true },
+      child: { isBranch: true },
+    } });
+    sessionFacade.agents.mockResolvedValue({
+      revived: { labels: { branch: 'true' } },
+      sealed: { labels: { branch: 'true', branchSealed: 'true' } },
+      child: {},
+    });
+    await internal.handleSlash('/agent-transcript sealed');
+    await expect(internal.handleSlash('/fold')).rejects.toThrow(/sealed/);
+    await internal.handleSlash('/agent-transcript child');
+    await expect(internal.handleSlash('/merge')).rejects.toThrow(/not a branch/);
+    await internal.handleSlash('/agent-transcript revived');
+    await internal.handleSlash('/merge');
+    await internal.handleSlash('/branch main');
+    await internal.handleSlash('/fold');
+    expect(internal.client.foldBranch.mock.calls.map(([, body]) => body.branch_id)).toEqual(['revived', 'revived']);
+  });
+
+  async function gradedSession() {
+    const { internal, tui, agentFacade, sessionFacade } = driver();
+    let grades: TranscriptGradeSpec = {};
+    let current!: (event: SessionViewSignal) => void;
+    const view = sessionFacade.view;
+    const subscribe = view.subscribe;
+    view.subscribe = vi.fn<SessionViewFacade['subscribe']>((input, listener) => {
+      current = listener;
+      grades = input.transcriptGrades ?? {};
+      return { ...subscribe(input, listener), setTranscriptGrades: (next) => { grades = next; } };
+    });
+    internal.client.klient['session'] = () => sessionFacade;
+    internal.startupOverridesPending = false;
+    await internal.openSession('session-1');
+    agentFacade.prompt.mockResolvedValue({ turn_id: 7 });
+    return { internal, tui, agentFacade, sessionFacade, signal: (event: SessionViewSignal) => current(event),
+      grade: (id: string) => gradeFor(grades, id) };
+  }
+
+  it('streams /btw through the real controller at delta grade and releases only the side view at turn end', async () => {
+    const { internal, tui, signal, grade, sessionFacade } = await gradedSession();
+    await internal.handleSlash('/agent-transcript parent');
+    const done = internal.handleSlash('/btw check this');
+    await vi.waitFor(() => expect(grade('branch-1')).toBe('delta'));
+    expect(grade('parent')).toBe('delta');
+    internal.client.createBranch.mockResolvedValueOnce({ agent_id: 'second' });
+    const second = internal.handleSlash('/btw one more');
+    await vi.waitFor(() => expect(grade('second')).toBe('delta'));
+    await internal.handleInput('continue on the parent');
+    expect(sessionFacade.view.subscribe).toHaveBeenCalledTimes(2);
+    expect(grade('branch-1')).toBe('delta');
+    expect(grade('second')).toBe('delta');
+    expect(transcriptText(tui)).not.toContain('disconnected');
+    const ids = { session_id: 'session-1', agent_id: 'branch-1' };
+    const turn = { kind: 'turn', turnId: 't7', ordinal: 7, origin: { kind: 'user' } } as const;
+    const step = { kind: 'step', stepId: 't7.1', turnId: 't7', ordinal: 1 } as const;
+    signal({ type: 'transcript', generation: 0, event: {
+      ...ids, type: 'transcript.reset', grade: 'delta', coverage: { kind: 'full', hasMoreOlder: false },
+      cursor: { epoch: 'epoch-1', seq: 1 }, snapshot: {
+        items: [{ ...turn, state: 'running', steps: [{ ...step, state: 'running', frames: [
+          { kind: 'text', role: 'assistant', text: 'Side', frameId: 'reply' },
+        ] }] }], tasks: [], interactions: [], attachments: [], todos: [], prompts: [], meta: {},
+      },
+    } });
+    signal({ type: 'transcript', generation: 0, event: {
+      ...ids, type: 'transcript.ops', cursor: { epoch: 'epoch-1', seq: 2 }, through_seq: 2,
+      ops: filterOpsForGrade(grade('branch-1'), [{ op: 'append', offset: 4, text: ' answer',
+        target: { type: 'frame', turnId: 't7', stepId: 't7.1', frameId: 'reply' } }]),
+    } });
+    await vi.waitFor(() => expect(transcriptText(tui)).toContain('Side answer'));
+    signal({ type: 'transcript', generation: 0, event: {
+      ...ids, type: 'transcript.ops', cursor: { epoch: 'epoch-1', seq: 3 }, through_seq: 3,
+      ops: [{ op: 'step.upsert', turnId: 't7', step: { ...step, state: 'completed' } },
+        { op: 'turn.upsert', turn: { ...turn, state: 'completed', endedAt: '2026-01-01T00:01:00Z' } }],
+    } });
+    await done;
+    expect(transcriptText(tui)).toContain('Side answer');
+    expect(grade('branch-1')).toBe('off');
+    expect(grade('parent')).toBe('delta');
+    expect(grade('second')).toBe('delta');
+    signal({ type: 'status', status: 'closed', generation: 0, detail: 'Connection lost' });
+    await second;
+    expect(grade('second')).toBe('off');
+    expect(transcriptText(tui)).toContain('Connection lost');
+    await tui.stop();
+  });
+
+  it('drops /btw demand on session-view disconnect without waiting for a terminal frame', async () => {
+    const { internal, tui, signal, grade } = await gradedSession();
+    const done = internal.handleSlash('/btw disconnected');
+    await vi.waitFor(() => expect(grade('branch-1')).toBe('delta'));
+    signal({ type: 'status', status: 'closed', detail: 'Socket closed', generation: 0 });
+    await done;
+    expect(grade('branch-1')).toBe('off');
+    expect(transcriptText(tui)).toContain('Socket closed');
+    await tui.stop();
+  });
+
+  it('refuses /btw after a nonrecoverable protocol error and releases active questions', async () => {
+    const { internal, tui, signal, grade } = await gradedSession();
+    const release = vi.spyOn(internal.controller, 'releaseAgentView');
+    const started = internal.handleSlash('/btw active');
+    await vi.waitFor(() => expect(grade('branch-1')).toBe('delta'));
+    signal({ type: 'protocolError', generation: 0, recoverable: false, detail: 'Invalid view' });
+    await started;
+    expect(release).toHaveBeenCalledOnce();
+    expect(transcriptText(tui)).toContain('Invalid view');
+    tui.state.editor.onSubmit?.('/btw unavailable');
+    await vi.waitFor(() => expect(internal.showStatus).toHaveBeenCalledWith(expect.stringContaining('Invalid view'), 'error'));
+    expect(internal.client.createBranch).toHaveBeenCalledOnce();
+    await tui.stop();
+  });
+
+  it('ends /btw on a terminal shell resync failure without a child error', async () => {
+    const { internal, tui, grade, sessionFacade } = await gradedSession();
+    await internal.handleSlash('/agent-transcript parent');
+    const done = internal.handleSlash('/btw active');
+    await vi.waitFor(() => expect(grade('branch-1')).toBe('delta'));
+    vi.mocked(sessionFacade.view.snapshot).mockRejectedValueOnce(new ApiError({ code: 404, msg: 'Session removed', data: null }));
+    await internal.handleInput('trigger resync');
+    await vi.waitFor(() => expect(grade('branch-1')).toBe('off'));
+    await done;
+    expect(transcriptText(tui)).toContain('Session removed');
+    await tui.stop();
+  });
+
+  it.each(['native', 'external'])('aborts the actual %s /btw executor without a hydrated forest', async (executor) => {
+    const { internal, tui, grade, sessionFacade, agentFacade } = await gradedSession();
+    sessionFacade.getAgentExecutor.mockResolvedValue(executor);
+    const done = internal.handleSlash('/btw active');
+    await vi.waitFor(() => expect(grade('branch-1')).toBe('delta'));
+    if (executor === 'native') await internal.handleSlash('/stop');
+    else tui.state.editor.onEscape?.();
+    await done;
+    const external = executor !== 'native';
+    await vi.waitFor(() => expect(external ? agentFacade.cancelExecution : agentFacade.cancel).toHaveBeenCalledOnce());
+    expect(external ? agentFacade.cancel : agentFacade.cancelExecution).not.toHaveBeenCalled();
+    expect(sessionFacade.agent).toHaveBeenLastCalledWith('branch-1');
+    expect(grade('branch-1')).toBe('off');
+    await tui.stop();
+  });
+
+  it.each(['error', 'stop', 'switch', 'close'])('releases the /btw view on %s even with a pending launch', async (exit) => {
+    const { internal, tui, agentFacade, controller } = driver();
+    const launch = Promise.withResolvers<{ turn_id: number }>();
+    agentFacade.prompt.mockReturnValue(launch.promise);
+    const done = internal.handleSlash('/btw question');
+    await vi.waitFor(() => expect(agentFacade.prompt).toHaveBeenCalledOnce());
+    const view = controller.retainAgentView.mock.calls[0]?.[0];
+    expect(view).toBeTruthy();
+    if (exit === 'error') {
+      launch.reject(new Error('Launch failed'));
+      await expect(done).rejects.toThrow('Launch failed');
+    } else {
+      if (exit === 'switch') await internal.openSession('session-2');
+      if (exit === 'close') await tui.stop();
+      if (exit === 'stop') {
+        await internal.handleSlash('/stop');
+        expect(agentFacade.cancel).toHaveBeenCalledOnce();
+        expect(controller.abortActive).not.toHaveBeenCalled();
+      }
+      await done;
+      launch.resolve({ turn_id: 7 });
+    }
+    expect(controller.releaseAgentView.mock.calls).toEqual([[view]]);
+  });
+
   it.each([undefined, null])('reports an error when /btw branch prompt returns %s without forking a top-level session', async (result) => {
     const { internal, agentFacade, sessionFacade } = driver();
     agentFacade.prompt.mockResolvedValue(result as never);
@@ -1755,11 +2061,13 @@ describe('DaemonTUI commands', () => {
     expect(sessionFacade.fork).not.toHaveBeenCalled();
     expect(internal.showStatus).toHaveBeenCalledWith('Side branch branch-1 did not start.', 'error');
     expect(internal.sideControllers).toHaveLength(0);
+    expect(internal.controller.releaseAgentView).toHaveBeenCalledWith(internal.controller.retainAgentView.mock.calls[0]?.[0]);
   });
 
   it('opens an interactive /branch, routes editor input to that branch, and folds back via /merge', async () => {
     const { internal, controller } = driver();
 
+    controller.getForest.mockReturnValue({ byId: { 'branch-1': { isBranch: true } } });
     await internal.handleSlash('/branch inspect build');
 
     expect(internal.client.createBranch).toHaveBeenCalledWith('session-1', {
@@ -2890,6 +3198,7 @@ describe('DaemonTUI commands', () => {
       'ReviewSkill',
       'staged  \t changes',
       undefined,
+      'main',
     );
     expect(controller.sendPrompt).toHaveBeenCalledWith({
       text: 'inspect  \t tests',
@@ -2919,7 +3228,7 @@ describe('DaemonTUI commands', () => {
     await internal.handleSlash(text);
     expect(internal.client.activateSkill).toHaveBeenLastCalledWith('session-1', 'brainstorm', 'menu ', [{
       type: 'image', source: { kind: 'file', file_id: 'file-image' },
-    }]);
+    }], 'main');
     expect(internal.imageAttachments.get(image.id)).toBeUndefined();
     expect(internal.client.setPlanMode).not.toHaveBeenCalled();
   });
