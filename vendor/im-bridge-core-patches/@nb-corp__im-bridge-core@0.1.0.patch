@@ -93,7 +93,18 @@ diff --git a/dist/bridge.js b/dist/bridge.js
  import { internalMessageChannel, routeUserMessage, } from "./messageRouting.js";
  import { ImSendError } from "./adapter.js";
  import { parseImPaste } from "./paste.js";
-@@ -259,16 +259,18 @@ export class ImSessionBridge {
+@@ -110,6 +110,10 @@ function groupWakes(policy, input) {
+         return input.mentioned === true || hasPrefix;
+     return input.mentioned === true || hasPrefix || input.replyIsSelf === true || input.ownReply === true;
+ }
++function excludedGroupSender(binding, identity = binding.identity) {
++    const group = identity.chatKind === 'group' || binding.bindingScope === 'chat' || binding.bindingScope === 'topic';
++    return group && binding.groupPolicy?.wake === 'senders' && !groupWakes(binding.groupPolicy, { senderId: identity.senderId, text: '' });
++}
+ function senderKey(instanceId, identity) {
+     return `${instanceId}:${identity.chatId}:${identity.senderId}:${identity.topicId}`;
+ }
+@@ -259,16 +263,18 @@ export class ImSessionBridge {
          await this.ready;
          return this.outputChannels(sessionId).map(({ id, kind, bound, enabled, capabilities }) => ({ id, kind, bound, enabled, capabilities }));
      }
@@ -114,7 +125,7 @@ diff --git a/dist/bridge.js b/dist/bridge.js
              });
          }
          for (const channel of this.ports.notifications?.channels(sessionId) ?? []) {
-@@ -328,20 +330,33 @@ export class ImSessionBridge {
+@@ -328,20 +334,33 @@ export class ImSessionBridge {
      }
      messageQueues = new Map();
      sendUserMessage(input) {
@@ -150,7 +161,7 @@ diff --git a/dist/bridge.js b/dist/bridge.js
                      let receipt;
                      try {
                          receipt = await channel.send(message, skipped);
-@@ -350,11 +365,20 @@ export class ImSessionBridge {
+@@ -350,11 +369,20 @@ export class ImSessionBridge {
                          receipt = { status: 'unknown', detail: 'send_outcome_unknown' };
                      }
                      record.channels[channel.id] = { ...receipt, channelId: channel.id };
@@ -173,7 +184,7 @@ diff --git a/dist/bridge.js b/dist/bridge.js
          });
          const queued = operation.finally(() => {
              if (this.messageQueues.get(input.sessionId) === queued)
-@@ -394,7 +418,7 @@ export class ImSessionBridge {
+@@ -394,7 +422,7 @@ export class ImSessionBridge {
          }
      }
      sends = new WeakMap();
@@ -182,7 +193,7 @@ diff --git a/dist/bridge.js b/dist/bridge.js
          let owned = this.sends.get(adapter);
          if (owned === undefined) {
              owned = { controller: new AbortController(), targets: new Map() };
-@@ -410,7 +434,7 @@ export class ImSessionBridge {
+@@ -410,7 +438,7 @@ export class ImSessionBridge {
          const current = target;
          const interval = this.factories.find((factory) => factory.providerKind === adapter.providerKind)?.minSendIntervalMs ?? 0;
          const previous = current.tail;
@@ -191,7 +202,7 @@ diff --git a/dist/bridge.js b/dist/bridge.js
          let dispatched = false;
          const run = withImDeadline(combined, 60_000, (deadline) => previous.catch(() => undefined).then(async () => {
              deadline.throwIfAborted();
-@@ -442,7 +466,7 @@ export class ImSessionBridge {
+@@ -442,7 +470,7 @@ export class ImSessionBridge {
          this.sends.get(adapter)?.controller.abort();
          return adapter.stop();
      }
@@ -200,7 +211,7 @@ diff --git a/dist/bridge.js b/dist/bridge.js
          if (input.replyTo !== undefined && adapter.supportsReply !== true)
              return { status: 'unsupported', unsupported: ['reply'], detail: 'reply_unsupported' };
          if ((input.mentionIds?.length ?? 0) > 0 && adapter.supportsMentions !== true)
-@@ -453,9 +477,12 @@ export class ImSessionBridge {
+@@ -453,9 +481,12 @@ export class ImSessionBridge {
          let failure;
          let detail;
          const text = input.text;
@@ -215,7 +226,7 @@ diff --git a/dist/bridge.js b/dist/bridge.js
                  delivered = true;
                  messageIds.push(...sent.messageIds.filter((id) => id.length > 0));
              }
-@@ -487,7 +514,7 @@ export class ImSessionBridge {
+@@ -487,7 +518,7 @@ export class ImSessionBridge {
              try {
                  const receipt = adapter.sendMedia === undefined
                      ? { status: 'unsupported', unsupported: [kind] }
@@ -224,7 +235,7 @@ diff --git a/dist/bridge.js b/dist/bridge.js
                  if (receipt.messageIds !== undefined)
                      messageIds.push(...receipt.messageIds.filter((id) => id.length > 0));
                  delivered ||= receipt.messageIds?.some((id) => id.length > 0) === true;
-@@ -503,14 +530,14 @@ export class ImSessionBridge {
+@@ -503,14 +534,14 @@ export class ImSessionBridge {
                      detail = receipt.detail ?? detail;
                  }
              }
@@ -242,7 +253,7 @@ diff --git a/dist/bridge.js b/dist/bridge.js
          return { status, messageIds, unsupported: unsupported.length > 0 ? [...new Set(unsupported)] : undefined, detail };
      }
      async rememberSent(binding, ids) {
-@@ -692,7 +719,7 @@ export class ImSessionBridge {
+@@ -692,7 +723,7 @@ export class ImSessionBridge {
              const binding = existing === undefined ? {
                  id: this.next('b'), providerInstanceId: discovery.providerInstanceId, providerKind: discovery.providerKind,
                  accountId: discovery.accountId, identity: discovery.identity, sessionId: resolved.sessionId, personaId: resolved.personaId,
@@ -251,7 +262,7 @@ diff --git a/dist/bridge.js b/dist/bridge.js
              } : { ...existing, identity: discovery.identity, sessionId: resolved.sessionId, personaId: resolved.personaId,
                  busy: request.busy ?? existing.busy ?? meta.busy ?? 'immediate', reply: request.reply ?? meta.reply ?? existing.reply,
                  mobileInteractions: request.mobile_interactions ?? existing.mobileInteractions,
-@@ -756,6 +783,37 @@ export class ImSessionBridge {
+@@ -756,6 +787,37 @@ export class ImSessionBridge {
              throw new Error('unknown_session');
          return { sessionId: target.session_id };
      }
@@ -273,7 +284,7 @@ diff --git a/dist/bridge.js b/dist/bridge.js
 +                busy: meta.busy ?? 'immediate', reply: meta.reply ?? 'final', mobileInteractions: desk?.mobileInteractions ?? false,
 +                outputEnabled: factory?.outbound === false ? false : undefined,
 +            };
-+            if (this.state.bindings.some((item) => item.providerInstanceId === meta.id && item.accountId === accountId && overlapsBinding(item, binding)))
++            if (excludedGroupSender(binding) || this.state.bindings.some((item) => item.providerInstanceId === meta.id && item.accountId === accountId && overlapsBinding(item, binding)))
 +                return undefined;
 +            const title = (event.identity.chatKind === 'group' ? event.identity.chatTitle : event.identity.senderName ?? event.identity.chatTitle)?.trim().slice(0, 200);
 +            const created = await this.ports.sessions.create({ personaId: template.personaId, workspace: template.workspace, private: template.private, title: title || undefined });
@@ -289,21 +300,25 @@ diff --git a/dist/bridge.js b/dist/bridge.js
      identityConflict(binding, sessionId) {
          return new ImIdentityAlreadyBoundError({ existing_binding_id: binding.id, previous_session_id: binding.sessionId,
              target_session_id: sessionId, variant_key: { provider_instance_id: binding.providerInstanceId, account_id: binding.accountId,
-@@ -899,6 +957,13 @@ export class ImSessionBridge {
+@@ -899,6 +961,17 @@ export class ImSessionBridge {
          await this.persist();
          return this.snapshot();
      }
 +    async setServiceDesk(instanceId, policy) {
 +        await this.ready;
-+        const meta = this.requireMeta(instanceId);
-+        meta.serviceDesk = policy === null ? undefined : serviceDeskFromWire(imServiceDeskSchema.parse(policy));
-+        await this.persist();
++        const serviceDesk = policy === null ? undefined : serviceDeskFromWire(imServiceDeskSchema.parse(policy));
++        await this.persist(async () => {
++            const meta = this.requireMeta(instanceId);
++            const instances = this.state.instances.map(item => item === meta ? { ...item, serviceDesk } : item);
++            await this.ports.save(JSON.stringify({ ...this.state, instances }));
++            meta.serviceDesk = serviceDesk;
++        });
 +        return this.snapshot();
 +    }
      suppressChannel(input) {
          const chat = input.target['chat_id'];
          if (typeof chat !== 'string' && typeof chat !== 'number')
-@@ -925,11 +990,11 @@ export class ImSessionBridge {
+@@ -925,11 +998,11 @@ export class ImSessionBridge {
                      try {
                          let read = reads.get(binding.sessionId);
                          if (read === undefined) {
@@ -317,7 +332,19 @@ diff --git a/dist/bridge.js b/dist/bridge.js
                              await this.projectInteractions(binding, pending.approvals, pending.questions);
                      }
                      catch (error) {
-@@ -1099,6 +1164,9 @@ export class ImSessionBridge {
+@@ -1014,9 +1087,9 @@ export class ImSessionBridge {
+         await this.markOrphans();
+     }
+     persistenceQueue = Promise.resolve();
+-    persist() {
++    persist(write = () => this.ports.save(JSON.stringify(this.state))) {
+         const operation = this.persistenceQueue.catch(() => undefined).then(async () => {
+-            await this.ports.save(JSON.stringify(this.state));
++            await write();
+             try {
+                 this.onChanged?.();
+             }
+@@ -1099,6 +1172,9 @@ export class ImSessionBridge {
              throw new Error('unknown_instance');
          return this.meta(instanceId, kind);
      }
@@ -327,7 +354,7 @@ diff --git a/dist/bridge.js b/dist/bridge.js
      instanceViews() {
          const listed = new Map(this.ports.credentials.list().map((item) => [item.id, item]));
          const ids = new Set([...listed.keys(), ...this.state.instances.map((item) => item.id)]);
-@@ -1118,6 +1186,7 @@ export class ImSessionBridge {
+@@ -1118,6 +1194,7 @@ export class ImSessionBridge {
              const attempt = [...this.pending.values()].find((item) => item.poller.instances.has(id));
              const phase = this.linkPhase(poller?.adapter ?? attempt?.poller.adapter) ?? this.failures.get(id)?.phase ?? (attempt === undefined ? undefined : 'starting');
              const active = poller !== undefined && phase !== 'stopped' && phase !== 'auth_expired' && this.adapterPhase(poller.adapter) !== 'conflict';
@@ -335,7 +362,7 @@ diff --git a/dist/bridge.js b/dist/bridge.js
              const view = {
                  id,
                  provider_kind: kind,
-@@ -1132,6 +1201,7 @@ export class ImSessionBridge {
+@@ -1132,6 +1209,7 @@ export class ImSessionBridge {
                  connection: phase,
                  connection_detail: (poller?.adapter ?? attempt?.poller.adapter)?.connectionDetail?.() ?? this.failures.get(id)?.detail,
                  inbound_diagnostics: (poller?.adapter ?? attempt?.poller.adapter)?.inboundDiagnostics?.().map((entry) => ({ ...entry })),
@@ -343,7 +370,7 @@ diff --git a/dist/bridge.js b/dist/bridge.js
              };
              views.push(view);
          }
-@@ -1525,7 +1595,7 @@ export class ImSessionBridge {
+@@ -1525,7 +1603,7 @@ export class ImSessionBridge {
              return;
          }
          const matches = this.state.bindings.filter((item) => item.providerInstanceId === instanceId && item.accountId === accountId && matchesBinding(item, event.identity));
@@ -352,22 +379,23 @@ diff --git a/dist/bridge.js b/dist/bridge.js
          const adapter = this.adapterFor(instanceId);
          if (binding !== undefined && !this.admittedInbound(binding)) {
              this.noteDiscovery(meta, accountId, event);
-@@ -1549,11 +1619,12 @@ export class ImSessionBridge {
+@@ -1549,11 +1627,11 @@ export class ImSessionBridge {
          if (parts.length === 0)
              throw new Error('IM complete message needs its admitted parts');
          const textOnly = event.kind === 'text' || (event.kind === 'message' && parts.every((part) => part.kind === 'text'));
 +        const commands = this.serviceDesk(meta)?.commands !== 'off';
          const validSender = validSenderId(event.identity.senderId);
-         const policy = event.identity.chatKind === 'group' ? (binding.groupPolicy ?? { wake: 'always' }) : undefined;
-         const senderRestricted = policy?.wake === 'senders' && (!validSender || !(policy.senders ?? []).includes(event.identity.senderId));
+-        const policy = event.identity.chatKind === 'group' ? (binding.groupPolicy ?? { wake: 'always' }) : undefined;
+-        const senderRestricted = policy?.wake === 'senders' && (!validSender || !(policy.senders ?? []).includes(event.identity.senderId));
 -        const interactionOwner = validSender && !senderRestricted && event.identity.senderId === binding.identity.senderId;
 -        if (textOnly && (/^\/\S/u.test(text) || (interactionOwner && text.startsWith(':'))) && !senderRestricted && validSender) {
++        const senderRestricted = excludedGroupSender(binding, event.identity);
 +        const interactionOwner = commands && validSender && !senderRestricted && event.identity.senderId === binding.identity.senderId;
 +        if (commands && textOnly && (/^\/\S/u.test(text) || (interactionOwner && text.startsWith(':'))) && !senderRestricted && validSender) {
              if (interactionOwner) {
                  if (/^(?:\/|:)abort(?:\s|$)/u.test(text))
                      this.cancelCoalesced(key);
-@@ -1565,7 +1636,7 @@ export class ImSessionBridge {
+@@ -1565,7 +1643,7 @@ export class ImSessionBridge {
                  await this.send(adapter, event.identity, this.locale() === 'zh' ? '仅绑定者可使用此命令。' : 'Only the binding owner can use this command.', 'command_denied');
              return;
          }
@@ -376,7 +404,7 @@ diff --git a/dist/bridge.js b/dist/bridge.js
          if (waiting !== undefined && textOnly) {
              await this.flushCoalescedKey(key);
              if (this.now() > waiting.expiresAt || waiting.sessionId !== binding.sessionId) {
-@@ -1583,7 +1654,7 @@ export class ImSessionBridge {
+@@ -1583,7 +1661,7 @@ export class ImSessionBridge {
          if (interactionOwner && textOnly && await this.answerNumbers(binding, text, key))
              return;
          if (parts.some((part) => part.tooLarge === true || (adapter !== undefined && part.media !== undefined && part.media.bytes.byteLength > adapter.maxInboundBytes))) {
@@ -385,31 +413,39 @@ diff --git a/dist/bridge.js b/dist/bridge.js
                  await this.send(adapter, event.identity, this.copy('rejected'), 'rejected');
              return;
          }
-@@ -1708,13 +1779,21 @@ export class ImSessionBridge {
+@@ -1706,18 +1784,27 @@ export class ImSessionBridge {
+             return;
+         signal.throwIfAborted();
          const promptId = `im:${instanceId}:${event.eventId}`;
++        const outputEnabled = this.admittedOutbound(binding);
++        const fallback = this.serviceDesk(meta)?.replies === 'off';
          const submitted = await this.ports.sessions.submit({ sessionId: binding.sessionId, promptId, content, delivery: binding.busy, im });
          this.rememberMessageBinding(binding, sources, sourceContents, submitted.promptId);
-+        const fallback = this.serviceDesk(meta)?.replies === 'off';
-+        const prior = fallback ? this.state.replies.find(item => item.bindingId === binding.id && item.promptId === submitted.promptId) : undefined;
-+        if (fallback && prior === undefined) {
-+            this.rememberReply({ ...binding, identity: event.identity }, submitted.promptId, submitted.turnId, { messageIds: [], lastText: '', fileSent: false }, true);
-+        }
++        const prior = outputEnabled && fallback ? this.state.replies.find(item => item.bindingId === binding.id && item.promptId === submitted.promptId) : undefined;
++        if (outputEnabled && fallback && prior === undefined)
++            this.rememberReply({ ...binding, identity: event.identity }, submitted.promptId, submitted.turnId, { messageIds: [], lastText: '', fileSent: false, fallback }, true);
          if (room !== undefined && background !== undefined)
              await this.history.consume(room, `${binding.id}:${binding.sessionId}`, background.snapshot);
 -        if (submitted.duplicate)
 +        if (submitted.duplicate) {
-+            if (fallback && prior?.open !== false)
++            if (outputEnabled && fallback && prior?.open !== false)
 +                this.watchReply(binding, submitted.promptId, submitted.turnId, adapter, event.identity);
              return;
 +        }
          const delivery = submitted.deliveryState === 'queued' && binding.busy !== 'queue'
              ? await this.ports.sessions.steer(binding.sessionId, submitted.promptId) : submitted.deliveryState;
 -        if (delivery === 'queued' && adapter !== undefined)
-+        if (delivery === 'queued' && adapter !== undefined && this.serviceDesk(meta)?.replies !== 'off')
++        if (!outputEnabled)
++            return;
++        if (delivery === 'queued' && !fallback)
              await this.send(adapter, event.identity, this.copy('queued'), 'queued');
-         if (adapter !== undefined)
-             this.watchReply(binding, submitted.promptId, submitted.turnId, adapter, event.identity);
-@@ -2015,11 +2094,13 @@ export class ImSessionBridge {
+-        if (adapter !== undefined)
+-            this.watchReply(binding, submitted.promptId, submitted.turnId, adapter, event.identity);
++        this.watchReply(binding, submitted.promptId, submitted.turnId, adapter, event.identity);
+     }
+     coalesceKey(binding, identity) {
+         return `${binding.id}\u0000${identity.chatId}\u0000${identity.topicId}\u0000${identity.senderId}`;
+@@ -2015,7 +2102,7 @@ export class ImSessionBridge {
          this.state.strangers.push({ providerInstanceId: instanceId, identity: event.identity, preview: event.preview ?? event.text?.slice(0, 80) ?? '', count: 1 });
      }
      pendingReply(text, ledger, done) {
@@ -418,24 +454,29 @@ diff --git a/dist/bridge.js b/dist/bridge.js
              return false;
          return done || text !== ledger.failedText;
      }
-     watchReply(binding, promptId, turnId, adapter, replyIdentity) {
+@@ -2026,6 +2113,8 @@ export class ImSessionBridge {
+             return;
+         this.liveReplies.add(live);
+         const stored = this.state.replies.find((item) => item.bindingId === binding.id && item.promptId === promptId);
 +        const meta = this.state.instances.find((item) => item.id === binding.providerInstanceId);
-+        const fallback = meta !== undefined && this.serviceDesk(meta)?.replies === 'off';
-         const sessionId = binding.sessionId;
-         const live = `${binding.id}:${promptId}`;
-         if (this.liveReplies.has(live))
-@@ -2046,6 +2127,20 @@ export class ImSessionBridge {
++        const fallback = stored?.fallback ?? (meta !== undefined && this.serviceDesk(meta)?.replies === 'off');
+         const ledger = {
+             messageIds: [...(stored?.messageIds ?? [])],
+             fileSent: stored?.fileSent ?? false,
+@@ -2046,6 +2135,22 @@ export class ImSessionBridge {
                      const visible = await this.ports.sessions.readVisible(sessionId, promptId, turnId);
                      if (this.closed || this.only(this.state.bindings, binding.id)?.sessionId !== sessionId)
                          return;
-+                    if (fallback) {
++                    const turn = visible.turn;
++                    const toolCallId = turn === undefined ? undefined : `service-desk:${sessionId}:${turn.key}`;
++                    const channel = `im:${active.id}`;
++                    const reserved = toolCallId !== undefined && this.state.messageReceipts?.[JSON.stringify([sessionId, toolCallId])]?.channels[channel] !== undefined;
++                    if (fallback || reserved) {
 +                        if (!visible.done)
 +                            continue;
-+                        const turn = visible.turn;
 +                        const text = turn?.finalText.trim();
-+                        if (turn !== undefined && text && !this.deliveredInTurn(active, turn.sendMessageCalls)) {
-+                            const receipt = await this.sendWithReceipts({ sessionId, toolCallId: `service-desk:${sessionId}:${turn.key}`,
-+                                channel: `im:${active.id}`, text, attachments: [] }, { bindingId: active.id, identity: current.identity });
++                        if (!reserved && turn !== undefined && text && !this.deliveredInTurn(active, turn.sendMessageCalls)) {
++                            const receipt = await this.sendWithReceipts({ sessionId, toolCallId, channel, text, attachments: [] }, { bindingId: active.id, identity: current.identity });
 +                            this.ports.logger.info({ instance_id: active.providerInstanceId, status: receipt.channels?.[0]?.status ?? 'unknown' }, 'im service desk final text');
 +                        }
 +                        this.rememberReply(current, promptId, turnId, ledger, false);
@@ -445,7 +486,7 @@ diff --git a/dist/bridge.js b/dist/bridge.js
                      const before = `${ledger.lastText}\n${ledger.deliveredText ?? ''}\n${ledger.messageIds.join('\n')}`;
                      if (current.reply === 'edit' && this.pendingReply(visible.text, ledger, visible.done))
                          await this.publishText(adapter, current.identity, visible.text, ledger, true, visible.done);
-@@ -2055,7 +2150,7 @@ export class ImSessionBridge {
+@@ -2055,7 +2160,7 @@ export class ImSessionBridge {
                      }
                      if (!visible.done)
                          continue;
@@ -454,7 +495,7 @@ diff --git a/dist/bridge.js b/dist/bridge.js
                          await this.publishText(adapter, current.identity, visible.text, ledger, false, true);
                      else if (current.reply === 'edit' && this.pendingReply(visible.text, ledger, true))
                          await this.publishText(adapter, current.identity, visible.text, ledger, true, true);
-@@ -2081,6 +2176,22 @@ export class ImSessionBridge {
+@@ -2081,6 +2186,22 @@ export class ImSessionBridge {
          const clear = () => { this.jobs.delete(job); this.liveReplies.delete(live); };
          void job.then(clear, clear);
      }
@@ -477,7 +518,15 @@ diff --git a/dist/bridge.js b/dist/bridge.js
      rememberReply(binding, promptId, turnId, ledger, open) {
          const next = {
              bindingId: binding.id,
-@@ -2119,10 +2230,12 @@ export class ImSessionBridge {
+@@ -2094,6 +2215,7 @@ export class ImSessionBridge {
+             ...(ledger.tooLongNotice === undefined ? {} : { tooLongNotice: ledger.tooLongNotice }),
+             fileSent: ledger.fileSent,
+             ...(ledger.undelivered === undefined ? {} : { undelivered: ledger.undelivered }),
++            ...(ledger.fallback === true ? { fallback: true } : {}),
+             open,
+         };
+         const index = this.state.replies.findIndex((item) => item.bindingId === binding.id && item.promptId === promptId);
+@@ -2119,10 +2241,12 @@ export class ImSessionBridge {
              const adapter = this.adapterFor(binding.providerInstanceId);
              if (adapter === undefined)
                  continue;
@@ -491,7 +540,7 @@ diff --git a/dist/bridge.js b/dist/bridge.js
          if (adapter.providerKind === 'feishu_app') {
              await this.publishFeishu(adapter, identity, text, ledger, edit);
              return;
-@@ -2433,6 +2546,8 @@ export class ImSessionBridge {
+@@ -2433,6 +2557,8 @@ export class ImSessionBridge {
                  sent = await this.pacedSend(adapter, identity, (signal) => adapter.sendFile({ identity, name: item.name, mediaType: item.mediaType, bytes: item.bytes, asVoice, asImage, signal }));
              }
              catch (error) {
@@ -500,7 +549,25 @@ diff --git a/dist/bridge.js b/dist/bridge.js
                  if (asVoice && error instanceof Error && error.message === 'bad_format') {
                      counted = true;
                      this.state.voiceFallbacks += 1;
-@@ -2732,6 +2847,26 @@ function toBinding(record) {
+@@ -2479,7 +2605,7 @@ export class ImSessionBridge {
+     }
+     async deliverInteractions(binding, approvals, questions) {
+         const adapter = this.adapterFor(binding.providerInstanceId);
+-        const current = () => !this.closed && this.state.bindings.includes(binding) && this.admittedOutbound(binding) && binding.mobileInteractions && this.adapterFor(binding.providerInstanceId) === adapter;
++        const current = () => !this.closed && this.state.bindings.includes(binding) && this.admittedOutbound(binding) && binding.mobileInteractions && !excludedGroupSender(binding) && this.adapterFor(binding.providerInstanceId) === adapter;
+         if (adapter === undefined || !current())
+             return;
+         const jobs = [];
+@@ -2630,7 +2756,7 @@ export class ImSessionBridge {
+         const binding = this.state.bindings.find((item) => item.providerInstanceId === instanceId && item.accountId === accountId && sameIdentity(item.identity, event.identity));
+         if (event.callbackQueryId !== undefined && adapter !== undefined)
+             await adapter.answerCallback(event.callbackQueryId);
+-        if (binding !== undefined && !this.admittedInbound(binding))
++        if (binding !== undefined && (!this.admittedInbound(binding) || excludedGroupSender(binding)))
+             return;
+         if (binding !== undefined)
+             await this.flushCoalescedKey(this.coalesceKey(binding, event.identity));
+@@ -2732,6 +2858,26 @@ function toBinding(record) {
          mobile_interactions: record.mobileInteractions,
      };
  }

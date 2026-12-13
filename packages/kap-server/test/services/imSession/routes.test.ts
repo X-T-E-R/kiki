@@ -355,7 +355,7 @@ it('sets an instance service desk policy over REST and creates one private conve
   }
 });
 
-it('delivers the first customer turn and never resends an interrupted service desk receipt after restart', async () => {
+it.each(['unchanged', 'reset'])('delivers the first customer turn and never resends an interrupted service desk receipt after restart with policy %s', async policyState => {
   const home = await mkdtemp(join(tmpdir(), 'kiki-im-first-turn-'));
   const statePath = join(home, 'im-session-bridge.json');
   const incoming = { eventId: 'first', cursor: 17, kind: 'text' as const, text: 'Where is order 452?', identity: { chatId: 'desk-dm', senderId: 'customer', senderName: 'Customer', topicId: '0', chatKind: 'private' as const } };
@@ -446,14 +446,23 @@ it('delivers the first customer turn and never resends an interrupted service de
     expect(turnId).toBeDefined();
     const key = JSON.stringify([sessionId, `service-desk:${sessionId}:turn:${turnId}`]);
     const channel = `im:${binding.id}`;
-    const interrupted = await readFile(interruptedPath, 'utf8');
-    expect(JSON.parse(interrupted).messageReceipts[key].channels[channel].status).toBe('unknown');
+    const interrupted = JSON.parse(await readFile(interruptedPath, 'utf8'));
+    expect(interrupted.messageReceipts[key].channels[channel].status).toBe('unknown');
+    expect(interrupted.replies).toMatchObject([{ bindingId: binding.id, open: true }]);
     await vi.waitFor(async () => {
       expect(JSON.parse(await readFile(statePath, 'utf8')).messageReceipts[key].channels[channel].status).toBe('delivered');
     });
     await server!.close();
-    await writeFile(statePath, interrupted);
+    if (policyState === 'reset') interrupted.instances.find((item: { id: string }) => item.id === id).listening = false;
+    await writeFile(statePath, JSON.stringify(interrupted));
     const restarted = await open();
+    expect((await restarted.call('GET', '/api/im/sessions')).instances).toMatchObject([{ id, service_desk: policy, service_desk_source: 'instance' }]);
+    if (policyState === 'reset') {
+      await restarted.call('DELETE', `${instance}/service-desk`);
+      expect((await restarted.call('GET', '/api/im/sessions')).instances).toMatchObject([{ id, listening: false, service_desk: { commands: 'off' }, service_desk_source: 'adapter' }]);
+      expect(JSON.parse(await readFile(statePath, 'utf8')).replies[0].open).toBe(true);
+      await restarted.listen(true);
+    }
     await vi.waitFor(async () => {
       expect(JSON.parse(await readFile(statePath, 'utf8')).replies[0].open).toBe(false);
     }, { timeout: 12_000 });
@@ -461,12 +470,11 @@ it('delivers the first customer turn and never resends an interrupted service de
     await restarted.listen(true);
     await restarted.emit();
     const snapshot = await restarted.call('GET', '/api/im/sessions');
-    expect(snapshot.instances).toMatchObject([{ id, service_desk: policy, service_desk_source: 'instance' }]);
     expect(snapshot.bindings).toMatchObject([{ id: binding.id, session_id: sessionId }]);
     expect(JSON.parse(await readFile(statePath, 'utf8')).messageReceipts[key].channels[channel].status).toBe('unknown');
     expect(await sends()).toHaveLength(1);
     expect(requests).toHaveLength(1);
-    await restarted.call('DELETE', `${instance}/service-desk`);
+    if (policyState === 'unchanged') await restarted.call('DELETE', `${instance}/service-desk`);
     expect((await restarted.call('GET', '/api/im/sessions')).instances).toMatchObject([{ id, service_desk: { commands: 'off' }, service_desk_source: 'adapter' }]);
   } finally {
     await server?.close();

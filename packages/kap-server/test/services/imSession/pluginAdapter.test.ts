@@ -1,5 +1,6 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
+import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { bootstrap, IPluginHostService, IPluginService, logSeed, resolveLoggingConfig } from '@kiki/agent-core-v2';
 import { TEST_HOST_IDENTITY } from '../../helpers/hostIdentity';
@@ -8,6 +9,7 @@ import { parsePluginImEvent } from '@kiki/agent-core-v2/app/plugin/imAdapter';
 import type { PluginImAdapterRegistration, PluginImAdapterSink } from '@kiki/agent-core-v2/app/plugin/pluginHostService';
 import { PLUGIN_IM_COMPLETE_LIMITS, pluginImAdapterDefinitionSchema } from '@kiki/protocol';
 import type { PluginImEvent } from '@kiki/protocol';
+import { registerImSessionRoutes } from '../../../src/routes/imSessions';
 import { ImSessionBridge } from '../../../src/services/imSession/bridge';
 import { PluginImAdapterBridge } from '../../../src/services/imSession/pluginAdapter';
 import type { ImAdapterFactory } from '../../../src/services/imSession/adapter';
@@ -369,6 +371,105 @@ describe('plugin IM adapter contribution', () => {
     const snapshot = await bridge.snapshot();
     expect(snapshot.bindings).toEqual([expect.objectContaining({ session_id: 'desk-session', binding_scope: 'chat', mobile_interactions: false })]);
     expect(snapshot.instances.find((item) => item.id === plugin.entry.instanceId)).toMatchObject({ service_desk_source: 'adapter', service_desk: { commands: 'off', mobile_interactions: false } });
+  });
+
+  it('keeps excluded first senders from owning a service desk chat or approving its tickets', async () => {
+    const adapter = new FakeImAdapter('telegram', '42');
+    const excluded = { ...group, senderId: 'outsider' };
+    const create = vi.fn(async () => ({ sessionId: 'desk-session' }));
+    const decisions: string[] = [];
+    const { bridge, submitted } = await hostBridge([], { adapter }, undefined, { sessions: {
+      create,
+      listInteractions: async () => ({ approvals: [{ id: 'order', expiresAt: Date.now() + 60_000, toolName: 'Read', action: 'Read order' }], questions: [] }),
+      decideApproval: async ({ decision }) => { decisions.push(decision); return 'decided'; },
+    } });
+    await bridge.setServiceDesk('builtin', {
+      auto_bind: { persona_id: 'desk', binding_scope: 'chat', group_policy: { wake: 'senders', senders: [group.senderId] } },
+      mobile_interactions: true,
+    });
+    await adapter.emit({ eventId: 'outside', identity: excluded, kind: 'text', text: 'first', mentioned: true });
+    expect.soft(create).not.toHaveBeenCalled();
+    expect.soft((await bridge.snapshot()).bindings).toEqual([]);
+    await adapter.emit({ eventId: 'inside', identity: group, kind: 'text', text: 'read order' });
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(submitted).toMatchObject([{ promptId: 'im:builtin:inside' }]);
+    expect.soft((await bridge.snapshot()).bindings).toMatchObject([{ binding_scope: 'chat', identity: { sender_id: group.senderId } }]);
+    await bridge.syncInteractions();
+    const approval = adapter.sent.find(item => item.code === 'approval');
+    expect.soft(approval?.identity.senderId).toBe(group.senderId);
+    const callbackData = approval?.buttons?.[0]?.id;
+    expect(callbackData).toBeDefined();
+    await adapter.emit({ eventId: 'outside-click', identity: excluded, kind: 'callback', callbackData });
+    expect.soft(decisions).toEqual([]);
+    await adapter.emit({ eventId: 'inside-click', identity: group, kind: 'callback', callbackData });
+    expect(decisions).toEqual(['approved']);
+  });
+
+  it('never flushes a service desk answer admitted while output was disabled', async () => {
+    const adapter = new FakeImAdapter('telegram', '42');
+    const prompts: string[] = [];
+    let stored = '';
+    const { bridge } = await hostBridge([], { adapter }, undefined, {
+      store: { load: async () => stored, save: async value => { stored = value; } },
+      sessions: {
+        create: async () => ({ sessionId: 'desk-session' }),
+        submit: async ({ promptId }) => {
+          prompts.push(promptId);
+          return { promptId, turnId: prompts.length, duplicate: false, deliveryState: 'pending' };
+        },
+        readVisible: async (_sessionId, _promptId, turnId) => {
+          const text = `answer ${turnId}`;
+          return { text, done: true, media: [], turn: { key: `turn:${turnId}`, finalText: text, sendMessageCalls: [] } };
+        },
+      },
+    });
+    await bridge.setServiceDesk('builtin', { auto_bind: { persona_id: 'desk' }, replies: 'off' });
+    const emit = (eventId: string) => adapter.emit({ eventId, identity: privateChat, kind: 'text', text: eventId });
+    await emit('first');
+    await vi.waitFor(() => { expect(JSON.parse(stored).replies).toMatchObject([{ open: false }]); });
+    expect(adapter.sent.map(item => item.text)).toEqual(['answer 1']);
+    const binding = (await bridge.snapshot()).bindings[0]!;
+    await bridge.updateBinding(binding.id, { outputEnabled: false });
+    await emit('withheld');
+    expect.soft(JSON.parse(stored).replies).not.toContainEqual(expect.objectContaining({ promptId: 'im:builtin:withheld', open: true }));
+    await bridge.updateBinding(binding.id, { outputEnabled: true });
+    await emit('third');
+    await vi.waitFor(() => { expect(adapter.sent.some(item => item.text === 'answer 3')).toBe(true); });
+    expect(prompts).toEqual(['im:builtin:first', 'im:builtin:withheld', 'im:builtin:third']);
+    expect(adapter.sent.map(item => item.text)).toEqual(['answer 1', 'answer 3']);
+  });
+
+  it.each(['PUT', 'DELETE'] as const)('keeps the previous service desk override for GET and new chats after a failed %s', async method => {
+    const plugin = memoryRegistration('fixture-policy', 'fixture-policy-realm');
+    const definition = pluginImAdapterDefinitionSchema.parse({ ...plugin.entry.definition, serviceDesk: { autoBind: { personaId: 'default' } } });
+    let stored = '';
+    let failSave = false;
+    const { bridge, submitted } = await hostBridge([{ ...plugin.entry, definition }], undefined, undefined, {
+      sessions: { create: async ({ personaId }) => ({ sessionId: `session-${personaId}`, personaId }) },
+      store: {
+        load: async () => stored,
+        save: async value => {
+          if (failSave) throw new Error('policy-save-failed');
+          stored = value;
+        },
+      },
+    });
+    const app = Fastify();
+    registerImSessionRoutes(app, bridge);
+    const url = `/im/sessions/instances/${encodeURIComponent(plugin.entry.instanceId)}/service-desk`;
+    const policy = { auto_bind: { persona_id: 'original' } };
+    try {
+      expect((await app.inject({ method: 'PUT', url, payload: policy })).json().code).toBe(0);
+      failSave = true;
+      const failed = await app.inject({ method, url, payload: method === 'PUT' ? { auto_bind: { persona_id: 'replacement' } } : undefined });
+      expect(failed.json()).toMatchObject({ code: 50001, msg: 'policy-save-failed', data: null });
+      failSave = false;
+      const snapshot = (await app.inject({ method: 'GET', url: '/im/sessions' })).json().data;
+      expect.soft(snapshot.instances).toMatchObject([{ service_desk_source: 'instance', service_desk: policy }]);
+      await plugin.emit({ eventId: 'new-chat', identity: privateChat, kind: 'text', text: 'help' });
+      expect(submitted).toMatchObject([{ sessionId: 'session-original' }]);
+      expect(JSON.parse(stored).instances).toMatchObject([{ serviceDesk: { autoBind: { personaId: 'original' } } }]);
+    } finally { await app.close(); }
   });
 
   it('returns a thrown plugin send error to the receipt detail instead of a generic unknown', async () => {

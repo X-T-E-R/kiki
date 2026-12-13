@@ -45,7 +45,7 @@ patchedDependencies:
     hash: 9f63c8ec991b66ebffc7423567aad1f4928bd4ec9a9082878bfc95f52fa21c94
     path: vendor/google-genai-patches/@google__genai@2.29.1.patch
   '@nb-corp/im-bridge-core@0.1.0':
-    hash: 062f6be7e5776bd62db2214a1ab5766f9e59c0fdc2270fd6a0ca07ebf5a90de5
+    hash: 62f07ec4f1b1e4bdf65ad24215daa62525f5e512ee39fc5b5225ab7b50beb97b
     path: vendor/im-bridge-core-patches/@nb-corp__im-bridge-core@0.1.0.patch
   openai@7.42.0:
     hash: 9b25e8fc11aee8ad0303231a700893ef3394e38e3af09d725a229622ce0c4450
@@ -584,7 +584,7 @@ importers:
         version: 2.1.0
       '@nb-corp/im-bridge-core':
         specifier: ^0.1.0
-        version: 0.1.0(patch_hash=062f6be7e5776bd62db2214a1ab5766f9e59c0fdc2270fd6a0ca07ebf5a90de5)
+        version: 0.1.0(patch_hash=62f07ec4f1b1e4bdf65ad24215daa62525f5e512ee39fc5b5225ab7b50beb97b)
       '@nb-corp/nb-search':
         specifier: ^0.6.0
         version: 0.6.0(playwright@1.60.0)
@@ -817,7 +817,7 @@ importers:
         version: 1.32.0(zod@4.3.6)
       '@nb-corp/im-bridge-core':
         specifier: ^0.1.0
-        version: 0.1.0(patch_hash=062f6be7e5776bd62db2214a1ab5766f9e59c0fdc2270fd6a0ca07ebf5a90de5)
+        version: 0.1.0(patch_hash=62f07ec4f1b1e4bdf65ad24215daa62525f5e512ee39fc5b5225ab7b50beb97b)
       '@nb-corp/nb-im':
         specifier: ^0.3.1
         version: 0.3.1
@@ -1020,7 +1020,7 @@ importers:
         version: link:../transcript
       '@nb-corp/im-bridge-core':
         specifier: ^0.1.0
-        version: 0.1.0(patch_hash=062f6be7e5776bd62db2214a1ab5766f9e59c0fdc2270fd6a0ca07ebf5a90de5)
+        version: 0.1.0(patch_hash=62f07ec4f1b1e4bdf65ad24215daa62525f5e512ee39fc5b5225ab7b50beb97b)
       '@nb-corp/nb-search':
         specifier: ^0.6.0
         version: 0.6.0(playwright@1.60.0)
@@ -11655,7 +11655,7 @@ snapshots:
       '@tybys/wasm-util': 0.10.4
     optional: true
 
-  '@nb-corp/im-bridge-core@0.1.0(patch_hash=062f6be7e5776bd62db2214a1ab5766f9e59c0fdc2270fd6a0ca07ebf5a90de5)':
+  '@nb-corp/im-bridge-core@0.1.0(patch_hash=62f07ec4f1b1e4bdf65ad24215daa62525f5e512ee39fc5b5225ab7b50beb97b)':
     dependencies:
       zod: 4.4.3
 
