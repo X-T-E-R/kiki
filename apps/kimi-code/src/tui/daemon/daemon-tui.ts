@@ -21,7 +21,7 @@ import {
   type UpdateSessionProfileRequest,
 } from '@kiki/protocol';
 
-import type { SessionViewSignal } from '@kiki/klient/session-view';
+import type { SessionViewSignal, SessionViewSubscription } from '@kiki/klient/session-view';
 import { API_CODES, ApiError } from '@kiki/session-core/transport';
 import { sortThinkingEffortsForDisplay } from '@kiki/session-core/settings/thinkingEffort';
 import { extractThinkingSummary, latestTurnId } from '@kiki/session-core/session';
@@ -1129,14 +1129,16 @@ export class DaemonTUI {
       const controller = this.controller;
       if (controller === undefined) return;
       const side = this.sideQuestions.current(this.focusedAgentId);
-      if (side && (side.branchId === this.focusedAgentId || !this.focusedView()?.busy)) {
+      let agentId = this.focusedAgentId;
+      if (side && (side.branchId === agentId || !this.focusedView()?.busy)) {
         side.stop('Side question cancelled.');
-        if (side.branchId) await this.client.klient.session(controller.sessionId).agent(side.branchId).cancel();
-        return;
+        if (!side.branchId) return;
+        agentId = side.branchId;
       }
-      if (this.focusedAgentId !== 'main') {
-        const executorId = controller.getForest()?.byId[this.focusedAgentId]?.executorId;
-        const target = this.client.klient.session(controller.sessionId).agent(this.focusedAgentId);
+      if (agentId !== 'main') {
+        const session = this.client.klient.session(controller.sessionId);
+        const executorId = controller.getForest()?.byId[agentId]?.executorId ?? await session.getAgentExecutor(agentId);
+        const target = session.agent(agentId);
         if (executorId !== undefined && executorId !== 'native') await target.cancelExecution();
         else await target.cancel();
         return;
@@ -1753,17 +1755,32 @@ export class DaemonTUI {
       thinkingEffort: this.startupOverridesPending ? this.startup.cliOptions.thinking ?? 'off' : 'off',
     });
     const sessionView = this.client.klient.session(sessionId).view;
-    const watchReconnect = (onSignal: (signal: SessionViewSignal) => void) => (signal: SessionViewSignal) => {
-      onSignal(signal);
-      if (this.controller === controller && ((signal.type === 'status' && signal.status === 'closed') || signal.type === 'protocolError')) {
-        this.sideQuestions.close(signal.detail ?? 'Side branch disconnected.');
-      }
-      if (signal.type === 'ready' && signal.reconnected) void this.programStatus.refreshConfig();
+    type Listener = (signal: SessionViewSignal) => void;
+    const watchConnection = (attach: (listener: Listener) => SessionViewSubscription, onSignal: Listener) => {
+      let detached = false;
+      const subscription = attach((signal) => {
+        if (detached) return;
+        onSignal(signal);
+        if (this.controller !== controller) return;
+        if (signal.type === 'status' && signal.status === 'closed') {
+          this.sideQuestions.close(signal.detail ?? 'Side branch disconnected.');
+        }
+        if (signal.type === 'ready' && signal.reconnected) void this.programStatus.refreshConfig();
+      });
+      return {
+        ...subscription,
+        close: () => {
+          // HTTP close emits 'closed' synchronously even when resync is only replacing this attachment.
+          detached = true;
+          subscription.close();
+        },
+      };
     };
     const controller = new SessionController(this.client, {
       ...sessionView,
-      bootstrap: sessionView.bootstrap === undefined ? undefined : (input, onSignal) => sessionView.bootstrap!(input, watchReconnect(onSignal)),
-      subscribe: (input, onSignal) => sessionView.subscribe(input, watchReconnect(onSignal)),
+      bootstrap: sessionView.bootstrap === undefined ? undefined : (input, onSignal) =>
+        watchConnection((listener) => sessionView.bootstrap!(input, listener), onSignal),
+      subscribe: (input, onSignal) => watchConnection((listener) => sessionView.subscribe(input, listener), onSignal),
     }, sessionId);
     this.controller = controller;
     this.contentContinuations.setTarget(controller, 'main');
@@ -1853,6 +1870,7 @@ export class DaemonTUI {
   }
 
   private renderSession(view: SessionViewState): void {
+    if (view.resyncError?.retryable === false) this.sideQuestions.close(view.resyncError.message);
     this.programStatus.update(view);
     this.settleAttachmentLeases(view);
     // An armed Esc has nothing left to interrupt once the turn ends.
@@ -5017,6 +5035,8 @@ export class DaemonTUI {
     const parentId = this.focusedAgentId;
     const controller = await this.ensureSession();
     if (this.stopped || this.controller !== controller) return;
+    const { resyncError } = controller.getState();
+    if (resyncError?.retryable === false) throw new Error(`Side branch unavailable: ${resyncError.message}`);
     const title = `btw · ${question}`;
     const note = new TranscriptNoteComponent(`${title}\nAsking a side branch…`);
     this.renderer.addNote(note);
@@ -5073,7 +5093,7 @@ export class DaemonTUI {
     const roster = await this.client.klient.session(controller.sessionId).agents();
     if (this.controller !== controller) return;
     const nodes = controller.getForest()?.byId ?? {};
-    const flags = (id: string) => branchFlags(nodes[id], roster[id]?.labels);
+    const flags = (id: string) => branchFlags(nodes[id], roster[id]);
     let targetBranchId = agentId;
     if (agentId === 'main') {
       const ids = new Set([...Object.keys(roster), ...Object.keys(nodes)]);
@@ -5301,7 +5321,21 @@ export class DaemonTUI {
     this.state.ui.requestRender(true);
   }
 
+  private bindConfigPicker() {
+    const controller = this.controller;
+    const agentId = this.focusedAgentId;
+    return (apply: () => Promise<void>) => {
+      this.restoreEditor();
+      if (this.stopped || this.controller !== controller || this.focusedAgentId !== agentId) {
+        this.showStatus('Conversation changed. Reopen the picker to change its settings.', 'error');
+        return;
+      }
+      void apply().catch((error: unknown) => this.showStatus(formatErrorMessage(error), 'error'));
+    };
+  }
+
   private async showThinkingPicker(): Promise<void> {
+    const select = this.bindConfigPicker();
     const { model: modelId, thinkingEffort } = this.focusedAppState();
     const externalId = this.activeExternalExecutorId();
     if (externalId !== undefined) {
@@ -5317,12 +5351,7 @@ export class DaemonTUI {
           title: 'Select thinking effort',
           options: efforts.map((effort) => ({ value: effort, label: effort })),
           currentValue: thinkingEffort,
-          onSelect: (effort) => {
-            this.restoreEditor();
-            void this.applyThinking(effort).catch((error: unknown) => {
-              this.showStatus(formatErrorMessage(error), 'error');
-            });
-          },
+          onSelect: (effort) => select(() => this.applyThinking(effort)),
           onCancel: () => {
             this.restoreEditor();
           },
@@ -5350,12 +5379,7 @@ export class DaemonTUI {
       title: 'Select thinking effort',
       options: efforts.map((effort) => ({ value: effort, label: effort })),
       currentValue: thinkingEffort,
-      onSelect: (effort) => {
-        this.restoreEditor();
-        void this.applyThinking(effort).catch((error: unknown) => {
-          this.showStatus(formatErrorMessage(error), 'error');
-        });
-      },
+      onSelect: (effort) => select(() => this.applyThinking(effort)),
       onCancel: () => {
         this.restoreEditor();
       },
@@ -5364,6 +5388,7 @@ export class DaemonTUI {
   }
 
   private async showModelPicker(): Promise<void> {
+    const select = this.bindConfigPicker();
     const { model: modelId, thinkingEffort } = this.focusedAppState();
     const externalId = this.activeExternalExecutorId();
     if (externalId !== undefined) {
@@ -5382,12 +5407,7 @@ export class DaemonTUI {
           }),
           currentValue: modelId,
           searchable: true,
-          onSelect: (model) => {
-            this.restoreEditor();
-            void this.applyModel(model).catch((error: unknown) => {
-              this.showStatus(formatErrorMessage(error), 'error');
-            });
-          },
+          onSelect: (model) => select(() => this.applyModel(model)),
           onCancel: () => {
             this.restoreEditor();
           },
@@ -5413,18 +5433,9 @@ export class DaemonTUI {
       onToggleFavorite: (alias, favorited) => {
         this.toggleFavoriteModel(alias, favorited);
       },
-      onSelect: (selection) => {
-        this.restoreEditor();
-        void this.applyModel(selection.alias, selection.thinking, true).catch((error: unknown) => {
-          this.showStatus(formatErrorMessage(error), 'error');
-        });
-      },
-      onSessionOnlySelect: this.focusedAgentId !== 'main' ? undefined : (selection) => {
-        this.restoreEditor();
-        void this.applyModel(selection.alias, selection.thinking, false).catch((error: unknown) => {
-          this.showStatus(formatErrorMessage(error), 'error');
-        });
-      },
+      onSelect: (selection) => select(() => this.applyModel(selection.alias, selection.thinking, true)),
+      onSessionOnlySelect: this.focusedAgentId !== 'main' ? undefined : (selection) =>
+        select(() => this.applyModel(selection.alias, selection.thinking, false)),
       onCancel: () => {
         this.restoreEditor();
       },
@@ -5481,7 +5492,9 @@ export class DaemonTUI {
       const agent = this.client.klient.session(controller.sessionId).agent(agentId);
       const mode = toggle && await agent.getPermission() === requested ? 'manual' : requested;
       await agent.setPermission(mode, { broadcast: false });
-      this.showStatus(`${agentId}: permission ${mode}.`, { transient: true });
+      const effective = await agent.getPermission();
+      const limit = effective === mode ? '' : ` Parent permission ceiling limited the request for ${mode}.`;
+      this.showStatus(`${agentId}: permission ${effective}.${limit}`, { transient: true });
       return;
     }
     const mode = toggle && this.state.appState.permissionMode === requested ? 'manual' : requested;
@@ -5491,14 +5504,10 @@ export class DaemonTUI {
   }
 
   private showPermissionPicker(): void {
+    const select = this.bindConfigPicker();
     const picker = new PermissionSelectorComponent({
       currentValue: this.focusedAppState().permissionMode,
-      onSelect: (mode) => {
-        this.restoreEditor();
-        void this.applyPermission(mode).catch((error: unknown) => {
-          this.showStatus(formatErrorMessage(error), 'error');
-        });
-      },
+      onSelect: (mode) => select(() => this.applyPermission(mode)),
       onCancel: () => {
         this.restoreEditor();
       },
@@ -5527,7 +5536,7 @@ export class DaemonTUI {
       visited.add(agentId);
       const meta = roster[agentId];
       const node = forest?.byId[agentId];
-      const { isBranch, branchSealed } = branchFlags(node, meta?.labels);
+      const { isBranch, branchSealed } = branchFlags(node, meta);
       const toolsLocked = node?.toolsLocked === true || meta?.labels?.['toolsLocked'] === 'true';
       const status = node?.status;
       const isRunning = status === 'running' || node?.busy === true;
@@ -6101,11 +6110,9 @@ export class DaemonTUI {
 
 type BranchFlags = { readonly isBranch?: boolean; readonly branchSealed?: boolean };
 
-function branchFlags(node: BranchFlags | undefined, labels?: Readonly<Record<string, string>>) {
-  return {
-    isBranch: node?.isBranch === true || labels?.['branch'] === 'true',
-    branchSealed: node?.branchSealed === true || labels?.['branchSealed'] === 'true',
-  };
+function branchFlags(node: BranchFlags | undefined, meta?: { readonly labels?: Readonly<Record<string, string>> }) {
+  if (meta === undefined) return { isBranch: node?.isBranch === true, branchSealed: node?.branchSealed === true };
+  return { isBranch: meta.labels?.['branch'] === 'true', branchSealed: meta.labels?.['branchSealed'] === 'true' };
 }
 
 function isOpenBranch(node: BranchFlags | undefined): boolean {
