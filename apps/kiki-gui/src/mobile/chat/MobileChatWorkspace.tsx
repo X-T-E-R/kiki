@@ -184,25 +184,23 @@ function MobileChatWorkspaceBody({
   const lastRestoredNonceRef = useRef<number | undefined>(undefined);
   const location = useLocation();
   const navigate = useNavigate();
-  const workspaceNavigation = useMemo<AgentWorkspaceNavigation>(() => {
-    const openAgentRoute = (agentId: string) => {
-      const params = new URLSearchParams(location.search);
-      params.delete('block');
-      params.delete('turn');
-      params.delete('step');
-      params.delete('q');
-      params.delete('interaction');
-      if (agentId === MAIN_AGENT_ID) params.delete('agent');
-      else params.set('agent', agentId);
-      void navigate({ pathname: location.pathname, search: params.toString() }, { replace: inspectorOpen });
-    };
-    return {
-      openAgent: openAgentRoute,
-      openAgentRoute,
-      openSession: () => openAgentRoute(MAIN_AGENT_ID),
-      openProviderSettings: onOpenProviderSettings,
-    };
-  }, [inspectorOpen, location.pathname, location.search, navigate, onOpenProviderSettings]);
+  const openAgentRoute = useCallback((agentId: string, replace = inspectorOpen) => {
+    const params = new URLSearchParams(location.search);
+    params.delete('block');
+    params.delete('turn');
+    params.delete('step');
+    params.delete('q');
+    params.delete('interaction');
+    if (agentId === MAIN_AGENT_ID) params.delete('agent');
+    else params.set('agent', agentId);
+    void navigate({ pathname: location.pathname, search: params.toString() }, { replace });
+  }, [inspectorOpen, location.pathname, location.search, navigate]);
+  const workspaceNavigation = useMemo<AgentWorkspaceNavigation>(() => ({
+    openAgent: openAgentRoute,
+    openAgentRoute,
+    openSession: () => { openAgentRoute(MAIN_AGENT_ID); },
+    openProviderSettings: onOpenProviderSettings,
+  }), [openAgentRoute, onOpenProviderSettings]);
   const linkedAgent = new URLSearchParams(location.search).get('agent') ?? MAIN_AGENT_ID;
   useEffect(() => {
     if (!stream.state.loaded) return;
@@ -475,6 +473,7 @@ function MobileChatWorkspaceBody({
         apiRef={previewRef}
         workspaceNavigation={workspaceNavigation}
         routedAgentId={linkedAgent}
+        onRoutedAgentClose={(next) => { openAgentRoute(next ?? MAIN_AGENT_ID, true); }}
         onActivateAgent={(agentId) => { if (agentId !== linkedAgent) workspaceNavigation.openAgent(agentId); }}
       >
         <TranscriptDetailProvider

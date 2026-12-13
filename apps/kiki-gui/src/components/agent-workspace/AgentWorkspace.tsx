@@ -1104,6 +1104,8 @@ function ChildAgentWorkspace({
     selectedSubagent === undefined &&
     !isBranch &&
     capabilitiesQuery.isPending;
+  const jumpToSpawn = (isBranch || branchIdentityPending) && !core.timeline.hasBranchAnchor
+    ? undefined : timelineActions.jumpToSpawn;
   const headerBusy = selectedNode?.busy === true || agentLiveState.busy;
   useEffect(() => {
     if (!headerBusy) setExternalBindingSetting(undefined);
@@ -1959,7 +1961,7 @@ function ChildAgentWorkspace({
         showHistoryBack={historyBack}
         freshContextAvailable={agentBlocks.length > 0 && displayModel !== undefined}
         onFreshContext={openFreshContextPanel}
-        onLocateSpawn={locateSpawnInMenu ? timelineActions.jumpToSpawn : undefined}
+        onLocateSpawn={locateSpawnInMenu ? jumpToSpawn : undefined}
         promote={promoteAction}
         isBranch={isBranch}
         branchSealed={branchSealed}
@@ -2095,7 +2097,7 @@ function ChildAgentWorkspace({
           onResolveApproval={timelineActions.resolveApproval}
           className={`app-rail ${railOpen ? 'open' : ''}`} state={agentState} forest={forest}
           subagent={{ agentId, block: selectedSubagent,
-            pendingInteractionCount: agentPendingInteractionCount, onJumpToSpawn: timelineActions.jumpToSpawn }}
+            pendingInteractionCount: agentPendingInteractionCount, onJumpToSpawn: jumpToSpawn }}
           onCancelTask={onCancelTask}
           onStopAgentTask={onStopAgentTask} onOpenSubagent={navigation.openAgent}
           onSearchSubagents={searchSubagents}

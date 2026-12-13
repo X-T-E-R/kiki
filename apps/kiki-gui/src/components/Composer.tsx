@@ -3177,9 +3177,14 @@ function ComposerFull({
       });
       return;
     }
-    // An open menu owns Enter: accept the highlighted row instead of sending,
-    // and while a mention query is actively debouncing/loading, never ship the
-    // unfinished raw `@query` text.
+    const trimmed = currentText.trim();
+    const localSlash = classifySlashSubmission(slashItems, trimmed);
+    if (variant === 'subagent' && localSlash?.kind === 'unknown' && MAIN_ONLY_COMMANDS.has(localSlash.name.toLowerCase())) {
+      setMenu(null);
+      setAttachmentError(locale === 'zh' ? `请在主线使用 /${localSlash.name}` : `Use /${localSlash.name} in the main conversation.`);
+      return;
+    }
+    // A highlighted suggestion can own Enter only after checking the typed command.
     if (menu !== null && menu.kind === 'mention' && mentionLoading) {
       const row = mentionRows[Math.min(activeIndex, mentionRows.length - 1)];
       if (row !== undefined && row.kind === 'agent' && row.candidate.available) {
@@ -3198,12 +3203,6 @@ function ComposerFull({
       return;
     }
     setMenu(null);
-    const trimmed = currentText.trim();
-    const localSlash = classifySlashSubmission(slashItems, trimmed);
-    if (variant === 'subagent' && localSlash?.kind === 'unknown' && MAIN_ONLY_COMMANDS.has(localSlash.name.toLowerCase())) {
-      setAttachmentError(locale === 'zh' ? `请在主线使用 /${localSlash.name}` : `Use /${localSlash.name} in the main conversation.`);
-      return;
-    }
     const needsColdCatalog = (
       (localSlash !== null && localSlash.kind !== 'resolved') ||
       (skillActivationEnabled && hasInlineSlashCandidate(trimmed))

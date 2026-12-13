@@ -1251,31 +1251,33 @@ describe('preview focus bridge', () => {
     const probe = document.createElement('div');
     document.body.append(probe);
     const probeRoot = createRoot(probe);
-    await act(async () => {
+    const preview = {
+      sessionId: 's', cwd: undefined, activeAgentPanelId: 'sub-9', previewPanelOpen: true, previewTabCount: 1,
+      openAgentPanel: vi.fn(), openFile: vi.fn(), openImage: vi.fn(), openBuiltinSkill: vi.fn(),
+      openAttachment: vi.fn(), togglePreviewPanel: vi.fn(),
+    };
+    const render = (value: import('./mediaPreviewContext').MediaPreviewApi, swappingToInspector = false) => act(async () => {
       probeRoot.render(
-        <MediaPreviewContext.Provider value={{ activeAgentPanelId: 'sub-9' } as never}>
-          <PreviewFocusBridge onFocusedAgent={onFocusedAgent} />
+        <MediaPreviewContext.Provider value={value}>
+          <PreviewFocusBridge onFocusedAgent={onFocusedAgent} swappingToInspector={swappingToInspector} />
         </MediaPreviewContext.Provider>,
       );
     });
+    await render(preview);
     expect(seen.at(-1)).toBe('sub-9');
+    const hidden = { ...preview, activeAgentPanelId: undefined, previewPanelOpen: false };
+    await render(hidden, true);
+    expect(seen.at(-1)).toBe('sub-9');
+    await render({ ...hidden, previewTabCount: 0 }, true);
+    expect(seen.at(-1)).toBeUndefined();
+
+    // A file tab hands the rail back to the center surface.
+    await render(preview);
+    expect(seen.at(-1)).toBe('sub-9');
+    await render({ ...preview, activeAgentPanelId: undefined });
+    expect(seen.at(-1)).toBeUndefined();
     await act(async () => { probeRoot.unmount(); });
     probe.remove();
-
-    // A file tab / collapsed panel hands the rail back to main.
-    const back = document.createElement('div');
-    document.body.append(back);
-    const backRoot = createRoot(back);
-    await act(async () => {
-      backRoot.render(
-        <MediaPreviewContext.Provider value={{ activeAgentPanelId: undefined } as never}>
-          <PreviewFocusBridge onFocusedAgent={onFocusedAgent} />
-        </MediaPreviewContext.Provider>,
-      );
-    });
-    expect(seen.at(-1)).toBeUndefined();
-    await act(async () => { backRoot.unmount(); });
-    back.remove();
   });
 });
 

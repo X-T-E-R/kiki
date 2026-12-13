@@ -157,6 +157,7 @@ export interface UseAgentTimelineOptions {
 export interface AgentTimelineResult {
   readonly state: SessionViewState;
   readonly actions: AgentTimelineActions;
+  readonly hasBranchAnchor: boolean;
   readonly pendingInteractionCount: number;
 }
 
@@ -417,7 +418,8 @@ export function useAgentTimeline(
   const messageId = selectedNode?.branchBaseMessageId;
   const turnId = selectedNode?.branchBaseTurnId ?? base?.baseTurnId;
   const mainBlocks = messageId && parentAgentId === MAIN_AGENT_ID ? shellState.blocks : undefined;
-  const hasAnchor = !isBranch || !!messageId || turnId !== undefined || selectedSubagent !== undefined;
+  const hasBranchAnchor = !!messageId || turnId !== undefined || selectedSubagent !== undefined;
+  const hasAnchor = !isBranch || hasBranchAnchor;
   const jumpToSpawn = useMemo(() => {
     if (agentId === MAIN_AGENT_ID || !sessionId || !hasAnchor) return undefined;
     return () => {
@@ -453,5 +455,5 @@ export function useAgentTimeline(
     ],
   );
 
-  return { state, actions, pendingInteractionCount };
+  return { state, actions, hasBranchAnchor, pendingInteractionCount };
 }

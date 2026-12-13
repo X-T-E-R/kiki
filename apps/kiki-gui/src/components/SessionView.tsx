@@ -2324,12 +2324,16 @@ function focusAgentTabWhenMounted(agentId: string, framesLeft = 10): void {
   });
 }
 
-export function PreviewFocusBridge({ onFocusedAgent }: { onFocusedAgent: (agentId: string | undefined) => void }) {
+export function PreviewFocusBridge({ onFocusedAgent, swappingToInspector }: {
+  onFocusedAgent: (agentId: string | undefined) => void;
+  swappingToInspector?: boolean;
+}) {
   const preview = useMediaPreview();
   const focused = preview?.activeAgentPanelId;
+  const suspended = swappingToInspector && !preview?.previewPanelOpen && (preview?.previewTabCount ?? 0) > 0;
   useLayoutEffect(() => {
-    onFocusedAgent(focused);
-  }, [focused, onFocusedAgent]);
+    if (!suspended) onFocusedAgent(focused);
+  }, [focused, onFocusedAgent, suspended]);
   return null;
 }
 
@@ -6669,7 +6673,7 @@ boundExecution,
       onCancelTask={handleCancelTask}
       onStopAgentTask={stopAgentTask}
     >
-      <PreviewFocusBridge onFocusedAgent={pinAgent} />
+      <PreviewFocusBridge onFocusedAgent={pinAgent} swappingToInspector={priorityBandSwap && priorityRestorePreviewOnClose} />
       {routedSubagent ? (
         <AgentWorkspace
           target={{ sessionId, agentId: selectedAgentId }}

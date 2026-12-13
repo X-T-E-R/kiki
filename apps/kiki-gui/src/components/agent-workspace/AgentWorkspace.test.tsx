@@ -3765,6 +3765,10 @@ it.each([false, true])('keeps plugin inserts and auto-submit on the issuing bran
 });
 
 it('does not advertise or dispatch main-only actions from the branch', async () => {
+  queries.setQueryData(pluginGuiSlotsQueryKey(harness.scopeId, { sessionId: 'session' }), [{
+    slot: 'slash-command', id: 'helper', command: 'goal-helper', pluginId: 'example', needsSession: true,
+    description: { default: 'Another command' }, action: { kind: 'insert_prompt', text: 'Unrelated prompt', submit: true },
+  }]);
   const forest = testForest('idle', false, { isBranch: true, executorId: 'native' });
   await renderWorkspace({ forest, controller: controllerStub({ forest, agentStates: {
     child: { ...createViewState('session'), loaded: true, transcriptReady: true, planMode: true },
@@ -3774,13 +3778,18 @@ it('does not advertise or dispatch main-only actions from the branch', async () 
   await settle();
   const menu = document.querySelector('[data-composer-menu]');
   expect(menu?.textContent).toContain('/plan');
-  expect(menu?.textContent).not.toMatch(/\/(?:undo|compact|fork|goal)/);
+  expect(menu?.textContent).toContain('/goal-helper');
+  expect(menu?.textContent).not.toMatch(/\/(?:undo|compact|fork|goal)(?!-helper)/);
   for (const command of ['/undo', '/compact', '/fork', '/goal', '/goal keep this objective']) {
     const input = composerInput(dock);
     await typeText(input, command);
+    await settle();
+    if (command === '/goal') expect(document.querySelector('[data-composer-menu]')?.textContent).toContain('/goal-helper');
     await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); });
     await settle();
     expect(composerInput(dock).value).toBe(command);
+    expect(readDraft(agentDraftKey(harness.scopeId, 'session', 'child'))).toBe(command);
+    expect(dock.textContent).toContain(`Use ${command.split(' ')[0]} in the main conversation.`);
     expect(harness.sendAgentMessage).not.toHaveBeenCalled();
     expect(harness.exitPlan).not.toHaveBeenCalled();
   }
@@ -4283,6 +4292,8 @@ it('resolves authoritative branch identity for agent-<N> deep-links outside fore
     roots: [],
     byId: {},
   };
+  harness.mountRealRail = true;
+  const rail = document.createElement('div');
   const tailOnlyBranchState = {
     ...createViewState('session'),
     loaded: true,
@@ -4310,7 +4321,9 @@ it('resolves authoritative branch identity for agent-<N> deep-links outside fore
               sessionState={createViewState('session')}
               forest={emptyForest}
               navigation={{ openAgent: vi.fn(), openAgentRoute: vi.fn(), openSession: vi.fn() }}
-              railOpen={false}
+              slots={{ header, dock, rail, heroFooter: null, footer: null, preview: null }}
+              locateSpawnInMenu
+              railOpen
               railIsOverlay={false}
               onToggleRail={vi.fn()}
               onCloseRail={vi.fn()}
@@ -4360,6 +4373,11 @@ it('resolves authoritative branch identity for agent-<N> deep-links outside fore
   expect(header.querySelector('[data-branch-seam-header]')?.textContent).toBe('Compact');
   expect(dock.querySelector('[data-selection-diagnostic]')).toBeNull();
   expect(header.textContent).toContain('Investigate auth');
+  expect(rail.querySelector('[data-inspector-agent="agent-425"]')).not.toBeNull();
+  expect(rail.querySelector('[data-rail-locate]')).toBeNull();
+  await act(async () => { header.querySelector<HTMLButtonElement>('[data-agent-actions] > button')!.click(); });
+  expect(header.querySelector('[data-agent-actions] [role="menu"]')).not.toBeNull();
+  expect(header.querySelector('[data-agent-locate-spawn]')).toBeNull();
 });
 
 it('virtualizes AgentFamilyPopover on 10,000 siblings with bounded DOM rows and merges remote searchSubagents hits', async () => {

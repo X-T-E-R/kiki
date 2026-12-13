@@ -50,7 +50,7 @@ import { lazyComponent } from '../lib/lazyComponent';
 import { useOptionalConversationShell } from './ConversationShell';
 import { locateInTimeline } from '../lib/timelineLocate';
 import { registerSessionPluginPanelOpener } from '../lib/pluginPanelPreview';
-import { useLayerHistory } from '../lib/layerHistory';
+import { dismissLayerThen, useLayerHistory } from '../lib/layerHistory';
 import { useMediaQuery, usePhoneMode } from '../lib/layoutHooks';
 import { getReadingSnapshot, previewSnapshotKey, type PreviewReadingSnapshot } from '../lib/navViewState';
 import { useNavSnapshotAdapter, useNavVisitId } from '../lib/useNavSnapshot';
@@ -225,6 +225,7 @@ export function MediaPreviewProvider({
   onOpenSubagent,
   onActivateAgent,
   routedAgentId,
+  onRoutedAgentClose,
   apiRef,
   controller,
   workspaceSessionState,
@@ -243,6 +244,7 @@ export function MediaPreviewProvider({
   onActivateAgent?: (agentId: string) => void;
   /** On mobile the agent route is itself the history entry for the drawer. */
   routedAgentId?: string;
+  onRoutedAgentClose?: (nextAgentId: string | undefined) => void;
   apiRef?: React.Ref<MediaPreviewApi>;
   controller?: SessionController | null;
   workspaceSessionState?: SessionViewState;
@@ -697,6 +699,29 @@ export function MediaPreviewProvider({
     });
   }, [cwd]);
 
+  const closeTabs = useCallback((action: CloseAction) => {
+    const current = tabsStateRef.current;
+    const next = applyCloseAction(current, action, cwd);
+    const apply = () => {
+      removeResidentPlugins(affectedPluginKeysByClose(current, action, cwd));
+      setTabsState(next);
+      if (next.tabs.length === 0) {
+        setPanelOpen(false);
+        setPreviewMaximized(false);
+      }
+    };
+    const routed = (tab: PreviewTab) => tab.kind === 'panel' && tab.agentId === routedAgentId;
+    if (!onRoutedAgentClose || !current.tabs.some(routed) || next.tabs.some(routed)) {
+      apply();
+      return;
+    }
+    const active = next.tabs.find((tab) => previewTabKey(tab, cwd) === next.active);
+    dismissLayerThen(confirmClose ? 'preview-close-dirty' : 'preview-tab-picker', () => {
+      apply();
+      onRoutedAgentClose(active?.kind === 'panel' ? active.agentId : undefined);
+    });
+  }, [cwd, removeResidentPlugins, routedAgentId, onRoutedAgentClose, confirmClose]);
+
   const requestClose = useCallback(
     (action: CloseAction) => {
       const currentTabs = tabsStateRef.current;
@@ -706,35 +731,17 @@ export function MediaPreviewProvider({
         setConfirmClose({ dirty, action });
         return;
       }
-      const closedPlugins = affectedPluginKeysByClose(currentTabs, action, cwd);
-      if (closedPlugins.size > 0) removeResidentPlugins(closedPlugins);
-      setTabsState((state) => {
-        const next = applyCloseAction(state, action, cwd);
-        if (next.tabs.length === 0) {
-          setPanelOpen(false);
-          setPreviewMaximized(false);
-        }
-        return next;
-      });
+      closeTabs(action);
     },
-    [cwd, dirtyPaths, removeResidentPlugins],
+    [cwd, dirtyPaths, closeTabs],
   );
 
   const confirmCloseRun = useCallback(() => {
     if (confirmClose === null) return;
     const action = confirmClose.action;
     setConfirmClose(null);
-    const closedPlugins = affectedPluginKeysByClose(tabsStateRef.current, action, cwd);
-    if (closedPlugins.size > 0) removeResidentPlugins(closedPlugins);
-    setTabsState((state) => {
-      const next = applyCloseAction(state, action, cwd);
-      if (next.tabs.length === 0) {
-        setPanelOpen(false);
-        setPreviewMaximized(false);
-      }
-      return next;
-    });
-  }, [confirmClose, cwd, removeResidentPlugins]);
+    closeTabs(action);
+  }, [confirmClose, closeTabs]);
 
   const handleActivate = useCallback((key: string) => {
     setNavigation(undefined);

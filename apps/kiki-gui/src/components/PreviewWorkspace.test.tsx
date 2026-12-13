@@ -1695,6 +1695,47 @@ describe('PreviewWorkspace agent tabs', () => {
     });
   }
 
+  it('replaces a routed agent only after confirming a dirty close-others and consuming the touch dialog', async () => {
+    const probe = makeRoot();
+    const routeState = window.history.state;
+    const replace = vi.fn((agentId: string | undefined) => ({ agentId, state: window.history.state }));
+    vi.stubGlobal('matchMedia', (media: string) => ({
+      media, matches: media === '(pointer: coarse)', addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    }));
+    try {
+      await renderSettled(probe.root,
+        <MediaPreviewProvider cwd="/work" routedAgentId="branch" onRoutedAgentClose={replace}>
+          <OpenButton path="/work/src/server.ts" />
+          <OpenPanelButton agentId="editor" />
+          <OpenPanelButton agentId="branch" />
+        </MediaPreviewProvider>,
+      );
+      await openFile(probe.container, '/work/src/server.ts');
+      const editor = workspace().querySelector<HTMLTextAreaElement>('[data-testid="editor"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(editor, 'unsaved');
+        editor.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await openPanel(probe.container, 'editor');
+      await openPanel(probe.container, 'branch');
+      await act(async () => {
+        workspace().querySelector('[data-preview-tab="panel:editor"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
+      });
+      await pressPreviewControl('[data-menu-item="close-others"]');
+      expect(window.history.state.usr.kikiLayer).toBe('preview-close-dirty');
+      expect(replace).not.toHaveBeenCalled();
+      const confirm = [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find((button) => button.textContent === 'Discard');
+      await act(async () => {
+        confirm!.click();
+        await vi.waitFor(() => { expect(replace).toHaveBeenCalledTimes(1); });
+      });
+      expect(replace).toHaveReturnedWith({ agentId: 'editor', state: routeState });
+      expect(tabs()).toEqual(['panel:editor']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('renders the full agent workspace in a panel tab and retains a delta view', async () => {
     const controller = makeController();
     const probe = await renderAgentPreview(controller, vi.fn());
@@ -2859,10 +2900,10 @@ describe('PreviewWorkspace attachment actions & copy marking (#29)', () => {
       ...baseClient,
       previewHostFile: (path: string) => {
         if (path === '/work/legacy-gbk.txt') {
-          return Promise.resolve({ text: '\ufffd\ufffd', truncated: false, lossless: false });
+          return Promise.resolve({ text: '\uFFFD\uFFFD', truncated: false, lossless: false });
         }
         if (path === '/work/elf-bin') {
-          return Promise.resolve({ text: '\x7fELF\ufffd', truncated: false, lossless: false });
+          return Promise.resolve({ text: '\x7FELF\uFFFD', truncated: false, lossless: false });
         }
         if (path === '/work/Makefile') {
           return Promise.resolve({ text: 'all:\n\techo ok\n', truncated: false, lossless: true });
@@ -3313,7 +3354,7 @@ describe('PreviewWorkspace attachment actions & copy marking (#29)', () => {
       if (body.path === 'shots/screen.png') {
         return {
           path: 'shots/screen.png',
-          content: btoa(String.fromCharCode(137, 80, 78, 71, 13, 10, 26, 10)),
+          content: btoa(String.fromCodePoint(137, 80, 78, 71, 13, 10, 26, 10)),
           encoding: 'base64' as const,
           size: 8,
           truncated: false,
@@ -4185,13 +4226,13 @@ describe('preview input boundaries', () => {
   it.each(['文字', '😀'])('decodes truncated workspace UTF-8 ending mid-codepoint: %s', async (text) => {
     const bytes = new TextEncoder().encode(`before ${text}`).slice(0, -1);
     const client = { fsRead: vi.fn(async () => ({
-      content: btoa(String.fromCharCode(...bytes)), encoding: 'base64', is_binary: true, truncated: true,
+      content: btoa(String.fromCodePoint(...bytes)), encoding: 'base64', is_binary: true, truncated: true,
     })) } as unknown as KikiClient;
     const result = await readWorkspaceTextViaSession(client, 'session', '/work/file.txt', '/work');
     expect(result.lossless).toBe(true);
     expect(result.truncated).toBe(true);
     expect(result.text).not.toContain('\uFFFD');
-    client.fsRead = vi.fn(async () => ({ content: btoa(String.fromCharCode(...bytes)), encoding: 'base64', is_binary: false, truncated: false })) as unknown as KikiClient['fsRead'];
+    client.fsRead = vi.fn(async () => ({ content: btoa(String.fromCodePoint(...bytes)), encoding: 'base64', is_binary: false, truncated: false })) as unknown as KikiClient['fsRead'];
     expect((await readWorkspaceTextViaSession(client, 'session', '/work/file.txt', '/work')).lossless).toBe(false);
   });
 });
@@ -4200,7 +4241,7 @@ describe('PreviewWorkspace multi-pane choreography & sibling-aware resize', () =
   beforeAll(async () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     await Promise.all([LazyPreviewWorkspace.preload(), LazyMediaLightbox.preload()]);
-    if (typeof globalThis.PointerEvent === 'undefined') {
+    if (globalThis.PointerEvent === undefined) {
       vi.stubGlobal('PointerEvent', MouseEvent);
     }
     Element.prototype.setPointerCapture ??= () => {};
