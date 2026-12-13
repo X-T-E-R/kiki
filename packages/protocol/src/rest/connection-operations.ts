@@ -26,6 +26,8 @@ export const CONNECTION_OPERATIONS = {
   goal: ['GET', '/sessions/{sessionId}/goal'], messages: ['GET', '/sessions/{sessionId}/messages'],
   messageEdit: ['POST', '/sessions/{sessionId}/messages/{messageId}:edit'],
   messageRegenerate: ['POST', '/sessions/{sessionId}/messages/{messageId}:regenerate'],
+  agentMessageEdit: ['POST', '/sessions/{sessionId}/agents/{agentId}/messages/{messageId}:edit'],
+  agentMessageRegenerate: ['POST', '/sessions/{sessionId}/agents/{agentId}/messages/{messageId}:regenerate'],
   snapshot: ['GET', '/klient/session-view/{sessionId}/snapshot'],
   transcript: ['GET', '/klient/session-view/{sessionId}/transcript'],
   content: ['POST', '/klient/session-view/{sessionId}/transcript/content'],

@@ -16,6 +16,7 @@ import {
   ISessionHistoryMutationService,
   ISessionInteractionService,
   ISessionMetadata,
+  MAIN_AGENT_ID,
   applyPromptMetadataUpdate,
   bundledSkillActivations,
   isUndoAnchor,
@@ -96,12 +97,18 @@ async function rewriteMessage(
     await ensurePromptAuthReady(session, agent.accessor, body);
     await assertCursor(deps.broadcaster, session.id, body.expected_cursor);
     assertSessionIdle(session);
-    const entries = await loadMessageHistoryEntries(deps.core, session.id);
+    const entries = await loadMessageHistoryEntries(deps.core, session.id, agent);
     const target = requireTarget(entries, session.id, targetMessageId);
-    let userEntry = target;
-    if (action === 'regenerate') userEntry = resolveRegenerationInput(entries, target, targetMessageId);
-    else assertEditableUser(target, 'edit_resend', targetMessageId);
+    const branch = agent.id !== MAIN_AGENT_ID;
+    if (branch && target.liveBranchMessage === undefined) {
+      unavailable(action, targetMessageId, 'outside_branch_history', target.contextMessage.role);
+    }
+    const userEntry = action === 'regenerate' ? resolveRegenerationInput(entries, target, targetMessageId) : target;
+    if (!isEditableInput(userEntry.contextMessage, branch)) {
+      unavailable(action, targetMessageId, 'unsupported_origin_or_role', userEntry.contextMessage.role);
+    }
     const original = await locateLiveUser(agent, userEntry);
+    if (!isEditableInput(original, branch)) unavailable(action, targetMessageId, 'unsupported_origin_or_role', original.role);
     const turns = undoCountFrom(agent, original);
     const userMessageId = original.id ?? userEntry.message.id;
     const execution = await prepareExecutionOverrides(agent, body);
@@ -117,13 +124,13 @@ async function rewriteMessage(
     await prompt.enqueue({
       id, userMessageId, message: replacement, retryFingerprint: fingerprint,
       execution, deferredDisabledTools: body.disabled_tools,
-      historyMutationLease: lease, alreadyMaterialized: true,
+      historyMutationLease: lease, alreadyMaterialized: true, parentReceiptManaged: branch,
       commitHistoryRewrite: async (record) => {
         await agent.accessor.get(IAgentConversationUndoService).undo(turns, lease, record);
-        await updateLastPrompt(deps.core, session, replacement);
-        await deps.transcriptService.reconcileAfterRewrite(session.id);
-        deps.broadcaster.refreshTranscriptAfterHistoryRewrite(session.id);
-        const cursor = await deps.broadcaster.publishHistoryRewritten(session.id, action, targetMessageId);
+        if (!branch) await updateLastPrompt(deps.core, session, replacement);
+        await deps.transcriptService.reconcileAfterRewrite(session.id, agent.id);
+        deps.broadcaster.refreshTranscriptAfterHistoryRewrite(session.id, agent.id);
+        const cursor = await deps.broadcaster.publishHistoryRewritten(session.id, action, targetMessageId, agent.id);
         deps.broadcaster.broadcastHistoryResync(session.id, cursor);
       },
     });
@@ -236,24 +243,22 @@ function requireTarget(
   sessionId: string,
   targetMessageId: string,
 ): MessageHistoryEntry {
-  const target = entries.findLast((entry) => matchesTargetMessage(entry, targetMessageId));
-  if (target !== undefined) return target;
+  const matches = entries.filter((entry) => matchesTargetMessage(entry, targetMessageId));
+  if (matches.length === 1) return matches[0]!;
   throw new Error2(ErrorCodes.MESSAGE_ACTION_UNAVAILABLE, 'Target message is unavailable', {
     details: {
       action: 'locate',
       target_message_id: targetMessageId,
-      reason: `message_not_found_in_session:${sessionId}`,
+      reason: matches.length > 1 ? 'ambiguous_target' : `message_not_found_in_session:${sessionId}`,
     },
   });
 }
 
-function assertEditableUser(
-  target: MessageHistoryEntry,
-  action: 'edit_resend',
-  targetMessageId: string,
-): void {
-  if (isUndoAnchor(target.contextMessage)) return;
-  unavailable(action, targetMessageId, 'unsupported_origin_or_role', target.contextMessage.role);
+function isEditableInput(message: ContextMessage, branch: boolean): boolean {
+  const { origin } = message;
+  if (!isUndoAnchor(message)) return false;
+  if (!branch || origin === undefined || origin.kind === 'user' || origin.kind === 'plugin_command' || origin.kind === 'skill_activation') return true;
+  return origin.kind === 'merged' && origin.origins.every((part) => isEditableInput({ ...message, origin: part }, branch));
 }
 
 function resolveRegenerationInput(
@@ -319,7 +324,10 @@ async function locateLiveUser(agent: IAgentScopeHandle, entry: MessageHistoryEnt
   const boundary = liveUndoBoundaryIndex(history);
   const undoable = history.slice(boundary).filter(isUndoAnchor);
   const target = entry.contextMessage;
-  if (target.id !== undefined) {
+  if (agent.id !== MAIN_AGENT_ID) {
+    const match = entry.liveBranchMessage;
+    if (match !== undefined && undoable.includes(match)) return match;
+  } else if (target.id !== undefined) {
     const match = undoable.findLast((message) => message.id === target.id && message.providerMessageId === target.providerMessageId);
     if (match !== undefined) return match;
   } else if (boundary === 0) {

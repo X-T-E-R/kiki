@@ -664,6 +664,7 @@ export interface SessionCreatedEvent {
 
 export interface SessionHistoryRewrittenEvent {
   readonly type: 'event.session.history_rewritten';
+  readonly agentId: string;
   readonly reason: 'edit_resend' | 'regenerate';
   readonly target_message_id: string;
 }
@@ -1976,6 +1977,7 @@ export const sessionCreatedEventSchema = z.object({
 
 export const sessionHistoryRewrittenEventSchema = z.object({
   type: z.literal('event.session.history_rewritten'),
+  agentId: z.string().min(1).default('main'),
   reason: z.enum(['edit_resend', 'regenerate']),
   target_message_id: z.string().min(1),
 }) satisfies z.ZodType<SessionHistoryRewrittenEvent>;

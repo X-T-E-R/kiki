@@ -1999,6 +1999,7 @@ export class SessionEventBroadcaster {
     sessionId: string,
     reason: 'edit_resend' | 'regenerate',
     targetMessageId: string,
+    agentId: string,
   ): Promise<{ seq: number; epoch: string }> {
     const state = await this.ensureState(sessionId);
     if (state === undefined) throw new Error(`session ${sessionId} does not exist`);
@@ -2006,7 +2007,7 @@ export class SessionEventBroadcaster {
       type: 'event.session.history_rewritten',
       reason,
       target_message_id: targetMessageId,
-      agentId: 'main',
+      agentId,
       sessionId,
     };
     const projected = preProjectEventForQueue(event, false);
@@ -2017,21 +2018,18 @@ export class SessionEventBroadcaster {
     return { seq: state.journal.seq, epoch: state.journal.epoch };
   }
 
-  refreshTranscriptAfterHistoryRewrite(sessionId: string): void {
+  refreshTranscriptAfterHistoryRewrite(sessionId: string, agentId = MAIN_AGENT_ID): void {
     const state = this.sessions.get(sessionId);
     const service = this.opts.transcriptService;
     const store = service?.forSessionLive(sessionId);
     if (state === undefined || service === undefined || store === undefined) return;
     this.ensureTranscriptStream(state, store);
-    for (const descriptor of store.agents()) {
-      const transcript = store.getAgent(descriptor.agentId);
-      if (transcript === undefined) continue;
-      for (const [target, sub] of state.targets) {
-        if (!this.hasTranscriptBaseline(state, target, descriptor.agentId)) continue;
-        const grade = gradeFor(sub.transcriptGrades, descriptor.agentId);
-        if (grade === 'off') continue;
-        this.sendLiveTranscriptReset(state, target, transcript, grade, sub.transcriptGeneration);
-      }
+    const transcript = store.getAgent(agentId);
+    if (transcript === undefined) return;
+    for (const [target, sub] of state.targets) {
+      if (!this.hasTranscriptBaseline(state, target, agentId)) continue;
+      const grade = gradeFor(sub.transcriptGrades, agentId);
+      if (grade !== 'off') this.sendLiveTranscriptReset(state, target, transcript, grade, sub.transcriptGeneration);
     }
   }
 

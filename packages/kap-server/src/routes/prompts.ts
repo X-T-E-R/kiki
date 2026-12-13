@@ -54,6 +54,7 @@ import {
   emitAgentRunSpawned,
   ILogService,
   ISessionSubagentService,
+  type ISyncDisposable,
   submitReservedSkillPrompt,
   type PromptCompletion,
   type PromptExecutionBinding,
@@ -87,6 +88,7 @@ import {
   promptReplaceRequestSchema,
   promptReplaceResultSchema,
   promptSteerRequestSchema,
+  promptSteerSubmissionRequestSchema,
   promptSteerResultSchema,
   promptSubmissionSchema,
   promptSubmitResultSchema,
@@ -117,6 +119,7 @@ import { IAgentContextMemoryService } from '@kiki/agent-core-v2/agent/contextMem
 import { readColdSessionMeta } from '../services/snapshot/coldSessionMeta';
 import { ensurePromptAuthReady } from '../lib/promptAuth';
 import { projectPromptContentParts } from '../services/messages/messageProjection';
+import { prepareReplacementMedia, retainConversationTarget } from '../services/messages/conversationTarget';
 import { z } from 'zod';
 
 import { errEnvelope, okEnvelope } from '../envelope';
@@ -158,7 +161,7 @@ const promptActionQuerySchema = z.object({
   agent_id: z.string().min(1).optional(),
   admission: z.literal('durable').optional(),
   queued_only: z.literal('true').optional(),
-});
+}).strict();
 
 const validationDetailsSchema = z.array(z.object({ path: z.string(), message: z.string() }));
 const authProviderDetailsSchema = z.object({ provider_id: z.string() });
@@ -824,7 +827,7 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
       path: '/sessions/{session_id}/prompts',
       body: promptSubmissionSchema,
       params: sessionIdParamSchema,
-      querystring: z.object({ receipt: z.literal('true').optional() }),
+      querystring: z.object({ receipt: z.literal('true').optional() }).strict(),
       success: { data: z.union([promptItemSchema, promptSubmitReceiptSchema]) },
       errors: promptSubmissionErrors,
       description: 'Submit a prompt; requests with a client prompt_id replay an accepted matching receipt',
@@ -1297,9 +1300,9 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
     {
       method: 'POST',
       path: '/sessions/{session_id}/prompts::steer',
-      body: z.union([promptSubmissionSchema, promptSteerRequestSchema]),
+      body: z.union([promptSteerSubmissionRequestSchema, promptSteerRequestSchema]),
       params: sessionIdParamSchema,
-      querystring: z.object({ receipt: z.literal('true').optional() }),
+      querystring: z.object({ receipt: z.literal('true').optional() }).strict(),
       success: { data: z.union([promptSteerResultSchema, promptItemSchema, promptSubmitReceiptSchema]) },
       errors: { ...promptSubmissionErrors, [ErrorCode.PROMPT_NOT_FOUND]: {} },
       description: 'Submit new content or steer queued prompts into the active turn',
@@ -1381,6 +1384,7 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
     async (req, reply) => {
       let preparedMedia: PromptMediaPreparation | undefined;
       let lease: SessionOperationLease | undefined;
+      let pin: ISyncDisposable | undefined;
       let replaced = false;
       try {
         const { session_id, tail } = req.params as { session_id: string; tail: string };
@@ -1409,122 +1413,85 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
         if (req.query.admission === 'durable' && parsed.action !== 'abort' && parsed.action !== 'cancel') {
           throw new Error2(ErrorCodes.REQUEST_INVALID, 'Cancel the saved request and send a new request to edit it.');
         }
+        lease = await acquireSessionOperation(core, session_id, 'operation', undefined, { priority: 'interactive' });
+        const session = requireSession(lease.handle, session_id);
+        const agentId = req.query.agent_id ?? MAIN_AGENT_ID;
+        const editing = parsed.action !== 'steer' && parsed.action !== 'abort' && parsed.action !== 'cancel';
+        const target = editing ? await retainConversationTarget(core, session, agentId) : undefined;
+        pin = target?.pin;
+        const agent = target?.agent ?? await ensureSessionAgent(core, session, agentId);
+        const prompt = agent.accessor.get(IAgentPromptService);
+        const body = req.body;
         if (parsed.action === 'replace') {
-          const replaceAgentId = (req as { query?: { agent_id?: string } }).query?.agent_id;
-          if (replaceAgentId !== undefined && replaceAgentId !== MAIN_AGENT_ID) {
-            throw new Error2(ErrorCodes.REQUEST_INVALID, 'prompt replace is main-agent only');
-          }
-          const replacement = promptReplaceRequestSchema.safeParse(req.body);
-          if (!replacement.success) {
+          if (body === undefined || !('content' in body)) {
             throw new Error2(ErrorCodes.REQUEST_INVALID, 'replacement content is required');
           }
-          lease = await acquireSessionOperation(core, session_id, 'operation', undefined, { priority: 'interactive' });
-          const session = requireSession(lease.handle, session_id);
-          const sessionMedia = session.accessor.get(ISessionMediaStore);
-          const files = sessionPromptFiles(core.accessor.get(IFileService), sessionMedia);
-          await assertPromptFileRefs(replacement.data.content, files);
-          const replacementContent = await withReplyCloseSignal(reply, (signal) => resolvePromptSessionMediaRefs(
-            replacement.data.content,
-            sessionMedia,
-            transcriptService === undefined ? undefined : publishedInlineMediaReader(core, transcriptService, session_id, signal),
-            files,
+          const queued = prompt.list().pending.find((entry) => entry.id === parsed.id);
+          if (queued === undefined) throw new Error2(ErrorCodes.PROMPT_NOT_FOUND, `prompt ${parsed.id} is not replaceable`);
+          preparedMedia = await withReplyCloseSignal(reply, (signal) => prepareReplacementMedia(
+            core, session, agent, transcriptService, body.content, signal, queued.execution?.model,
           ));
-          const resolved = await resolvePromptFromSession(core, session);
-          preparedMedia = await resolvePromptMediaFiles(
-            replacementContent,
-            files,
-            core.accessor.get(IBootstrapService).cacheDir,
-            {
-              telemetry: core.accessor.get(ITelemetryService).withContext({ sessionId: session_id }),
-              sessionMedia,
-              providerType: resolved.profile.getModelProviderType(),
-              resolveOriginalsDir: async () =>
-                sessionMediaOriginalsDir(session.accessor.get(ISessionContext).sessionDir),
-              resolveAttachmentsDir: async () =>
-                join(session.accessor.get(ISessionContext).sessionDir, 'attachments'),
-            },
-          );
-          const handle = resolved.prompt.replace(
-            parsed.id,
-            contentToCoreParts(preparedMedia.content),
-            replacement.data.replace_attachments,
-          );
+          const handle = prompt.replace(parsed.id, contentToCoreParts(preparedMedia.content), body.replace_attachments);
           replaced = true;
           const staging = preparedMedia;
           void Promise.race([handle.launched, handle.completion]).then(
             () => staging?.discard(),
             () => staging?.discard(),
           );
-          reply.send(okEnvelope(projectPromptHandle(handle), req.id));
-          return;
-        }
-        lease = await acquireSessionOperation(core, session_id, 'operation', undefined, { priority: 'interactive' });
-        const agentId = (req as { query?: { agent_id?: string } }).query?.agent_id;
-        if (agentId !== undefined && agentId !== MAIN_AGENT_ID && parsed.action !== 'steer' && parsed.action !== 'abort' && parsed.action !== 'cancel') {
-          throw new Error2(ErrorCodes.REQUEST_INVALID, `prompt ${parsed.action} is main-agent only`);
-        }
-        const resolved = await resolvePromptFromSession(core, requireSession(lease.handle, session_id), agentId);
-        if (parsed.action === 'move') {
-          const move = promptMoveRequestSchema.safeParse(req.body);
-          if (!move.success) {
+          reply.send(okEnvelope(projectPromptHandle(handle, agentId), req.id));
+        } else if (parsed.action === 'move') {
+          if (body === undefined || !('target_index' in body)) {
             throw new Error2(ErrorCodes.REQUEST_INVALID, 'target_index is required');
           }
-          resolved.prompt.move(parsed.id, move.data.target_index);
+          prompt.move(parsed.id, body.target_index);
           reply.send(okEnvelope({
             moved: true,
             prompt_id: parsed.id,
-            target_index: move.data.target_index,
-            queued_prompt_ids: resolved.prompt.list().pending.map((prompt) => prompt.id),
+            target_index: body.target_index,
+            queued_prompt_ids: sharedQueueOrder(prompt.list()),
           }, req.id));
         } else if (parsed.action === 'timing') {
-          const timing = promptTimingRequestSchema.safeParse(req.body);
-          if (!timing.success) {
+          if (body === undefined || !('append_timing' in body)) {
             throw new Error2(ErrorCodes.REQUEST_INVALID, 'append_timing is required');
           }
-          const handle = resolved.prompt.changeTiming(
-            parsed.id,
-            timing.data.append_timing,
-            timing.data.expected_revision,
-          );
-          reply.send(okEnvelope(projectPromptHandle(handle), req.id));
+          const handle = prompt.changeTiming(parsed.id, body.append_timing, body.expected_revision);
+          reply.send(okEnvelope(projectPromptHandle(handle, agentId), req.id));
         } else if (parsed.action === 'hold') {
-          const hold = promptHoldRequestSchema.safeParse(req.body);
-          if (!hold.success) {
+          if (body === undefined || !('held' in body)) {
             throw new Error2(ErrorCodes.REQUEST_INVALID, 'held is required');
           }
-          resolved.prompt.setEditHold(parsed.id, hold.data.held);
-          reply.send(okEnvelope({ prompt_id: parsed.id, held: hold.data.held }, req.id));
+          prompt.setEditHold(parsed.id, body.held);
+          reply.send(okEnvelope({ prompt_id: parsed.id, held: body.held }, req.id));
         } else if (parsed.action === 'abort' || parsed.action === 'cancel') {
           if (parsed.action === 'cancel' || req.query.queued_only === 'true') {
-            let aborted = await resolved.prompt.abortQueued(parsed.id);
-            if (!aborted && resolved.prompt.lookup(parsed.id) === undefined && transcriptService !== undefined) {
-              const targetAgentId = agentId ?? MAIN_AGENT_ID;
-              const liveStore = await transcriptService.ensureAgentHistory(session_id, targetAgentId, { tailFirst: true });
+            let aborted = await prompt.abortQueued(parsed.id);
+            if (!aborted && prompt.lookup(parsed.id) === undefined && transcriptService !== undefined) {
+              const liveStore = await transcriptService.ensureAgentHistory(session_id, agentId, { tailFirst: true });
               const stale = liveStore !== undefined
                 ? liveStore.getPrompt(parsed.id)?.status === 'queued'
-                : (await transcriptService.readColdSnapshot(session_id, targetAgentId, undefined, undefined, undefined, true))
+                : (await transcriptService.readColdSnapshot(session_id, agentId, undefined, undefined, undefined, true))
                     ?.prompts.some((item) => item.promptId === parsed.id && item.status === 'queued') === true;
-              if (stale && resolved.prompt.lookup(parsed.id) === undefined) {
-                const dispatcher = resolved.accessor.get(IEventDispatcher);
+              if (stale && prompt.lookup(parsed.id) === undefined) {
+                const dispatcher = agent.accessor.get(IEventDispatcher);
                 await dispatcher.dispatch(new PromptAborted({ promptId: parsed.id, abortedAt: new Date().toISOString(), beforeStart: true }));
                 await dispatcher.dispatch(new PromptOutcomeCommitted({ terminal: { promptId: parsed.id, state: 'cancelled' } }));
                 aborted = true;
               }
             }
-            await resolved.accessor.get(IEventDispatcher).flush();
+            await agent.accessor.get(IEventDispatcher).flush();
             reply.send(okEnvelope({ aborted }, req.id));
             return;
           }
-          const aborted = await resolved.prompt.abortDurably(parsed.id);
+          const aborted = await prompt.abortDurably(parsed.id);
           if (!aborted) throw new Error2(ErrorCodes.PROMPT_NOT_FOUND, `prompt ${parsed.id} already settled`);
-          await resolved.accessor.get(IEventDispatcher).flush();
+          await agent.accessor.get(IEventDispatcher).flush();
           requestLog(req)?.info({ session_id, prompt_id: parsed.id }, 'prompt aborted');
           reply.send(okEnvelope({ aborted }, req.id));
         } else {
           reply.send(okEnvelope(await steerPendingPrompts(
-            resolved.prompt,
+            prompt,
             [parsed.id],
-            resolved.accessor.get(IAgentLoopService).status().activeTurnId,
+            agent.accessor.get(IAgentLoopService).status().activeTurnId,
             { retryQuarantined: true },
           ), req.id));
         }
@@ -1532,6 +1499,7 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
         if (!replaced) await preparedMedia?.discard();
         sendMappedError(reply, req, error);
       } finally {
+        pin?.dispose();
         await lease?.dispose();
       }
     },
@@ -1743,8 +1711,16 @@ function projectSteerResult(prompt: IAgentPromptService, handles: readonly Promp
   };
 }
 
-export function projectPromptHandle(handle: PromptHandle) {
-  return projectPromptSnapshot(handle);
+function sharedQueueOrder(queue: PromptQueueSnapshot): string[] {
+  return [
+    ...queue.pending.map((item) => ({ id: item.id, index: item.queueIndex ?? Number.MAX_SAFE_INTEGER })),
+    ...(queue.modelSwitches ?? []).filter((item) => item.queueIndex >= 0)
+      .map((item) => ({ id: `\u0000model-switch:${item.input.operationId}`, index: item.queueIndex })),
+  ].toSorted((a, b) => a.index - b.index).map((item) => item.id);
+}
+
+export function projectPromptHandle(handle: PromptHandle, agentId = MAIN_AGENT_ID) {
+  return { ...projectPromptSnapshot(handle), agent_id: agentId === MAIN_AGENT_ID ? undefined : agentId };
 }
 
 export function projectPromptSnapshot(prompt: PromptQueueSnapshot['pending'][number]) {

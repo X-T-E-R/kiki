@@ -24,6 +24,7 @@ import {
   promptTimingResultSchema,
 } from '../rest/prompt';
 import { activateSkillRequestSchema } from '../rest/skill';
+import { sessionHistoryRewrittenEventSchema } from '../events';
 
 describe('promptSubmissionSchema', () => {
   it('normalizes inline image_url data on submission and content steering', () => {
@@ -55,6 +56,10 @@ describe('promptSubmissionSchema', () => {
     expect(promptSubmissionSchema.parse(body)).toEqual(body);
     expect(promptSubmissionSchema.parse({ ...body, delivery_mode: 'queue' })).toEqual({ ...body, delivery_mode: 'queue' });
     expect(promptSubmissionSchema.safeParse({ ...body, delivery_mode: 'unknown' }).success).toBe(false);
+    expect(promptSteerSubmissionRequestSchema.safeParse({ ...body, delivery_mode: 'queue' }).success).toBe(false);
+    expect(promptSubmissionSchema.safeParse({ ...body, delivery_mode: 'queue', preempt_foreground: true }).success).toBe(false);
+    expect(promptSubmissionSchema.safeParse({ ...body, after_model_switch: 'switch', model: 'other' }).success).toBe(false);
+    expect(promptSteerRequestSchema.safeParse({ prompt_ids: ['p'], content: body.content }).success).toBe(false);
     const receipt = {
       prompt_id: body.prompt_id,
       user_message_id: body.prompt_id,
@@ -273,6 +278,11 @@ describe('skill activation & message REST schemas', () => {
       editMessageRequestSchema.safeParse({ content: [{ type: 'thinking', thinking: 'hidden' }], expected_cursor }).success,
     ).toBe(false);
     expect(regenerateMessageRequestSchema.safeParse({}).success).toBe(false);
+    const addressed = { expected_cursor, agent_id: 'branch' };
+    expect(regenerateMessageRequestSchema.safeParse(addressed).success).toBe(false);
+    expect(editMessageRequestSchema.safeParse({ ...addressed, content: [{ type: 'text', text: 'edited' }] }).success).toBe(false);
+    const event = { type: 'event.session.history_rewritten', reason: 'edit_resend', target_message_id: 'msg', agentId: 'branch' };
+    expect(sessionHistoryRewrittenEventSchema.parse(event)).toEqual(event);
   });
 
   it('preserves optional admission_error details and cause while staying backwards-compatible', () => {
