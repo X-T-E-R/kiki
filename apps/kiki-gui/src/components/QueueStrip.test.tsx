@@ -1125,6 +1125,32 @@ describe('QueueStrip model-switch control rows', () => {
     expect(onCancelModelSwitch).toHaveBeenCalledExactlyOnceWith('op-1');
   });
 
+  it.each(['keyboard', 'drag'])('keeps the hidden accepted steer slot when crossing a model switch by %s', async gesture => {
+    const { AgentTranscript } = await import('@kiki/transcript');
+    const { createViewState, projectAgentTranscriptView, queuedPromptPreviews } = await import('@kiki/session-core/session');
+    const queued = (promptId: string, queuePosition: number) => ({ promptId, queuePosition, status: 'queued' as const,
+      createdAt: '2026-01-01T00:00:00Z', content: [{ type: 'text', text: promptId }] });
+    const view = projectAgentTranscriptView(createViewState('session'), 'child', {
+      ...new AgentTranscript('child').snapshot(), meta: { modelSwitchQueuePositions: { 'op-1': 2 } },
+      prompts: [{ ...queued('acceptedSteer', 0), steerAccepted: true }, queued('p1', 1), queued('p2', 3)],
+    });
+    const onMove = vi.fn();
+    const { container } = await renderStrip({
+      items: queuedPromptPreviews(view), modelSwitches: [switchEntry({ queueIndex: 0 })],
+      queuedPromptMeta: view.queuedPromptMeta, onMove,
+    });
+    expect(rows(container).map(row => row.dataset['queueItem'] ?? row.dataset['queueModelSwitch'])).toEqual(['p1', 'op-1', 'p2']);
+    const handle = handleOf(container, 0);
+    if (gesture === 'keyboard') await keydown(handle, 'ArrowDown');
+    else {
+      queueGeometry(container);
+      await pointer(handle, 'pointerdown', 110);
+      await pointer(handle, 'pointermove', 170);
+      await pointer(handle, 'pointerup', 170);
+    }
+    expect(onMove).toHaveBeenCalledExactlyOnceWith('p1', 2);
+  });
+
   it('counts the switch slot when dragging a message across it without making the control row draggable', async () => {
     const onMove = vi.fn();
     const { container } = await renderStrip({

@@ -151,6 +151,57 @@ function queueTarget(agentId: string): [] | [string] {
   return agentId === 'main' ? [] : [agentId];
 }
 
+type QueueHold = { owners: number; flight: Promise<void>; unsubscribe?: () => void };
+const queueHolds = new WeakMap<SessionController, Map<string, QueueHold>>();
+
+// A preview may unmount before the session is writable again. Share ownership
+// with its successor and serialize release/acquisition on the same engine slot.
+function retainQueueHold(controller: SessionController, agentId: string, promptId: string,
+  warn: (error?: unknown) => void, releaseFailed: (error: unknown) => void) {
+  const holds = queueHolds.get(controller) ?? new Map<string, QueueHold>();
+  queueHolds.set(controller, holds);
+  const key = JSON.stringify([agentId, promptId]);
+  const hold: QueueHold = holds.get(key) ?? { owners: 0, flight: Promise.resolve() };
+  holds.set(key, hold);
+  hold.owners++;
+  hold.unsubscribe?.();
+  hold.unsubscribe = undefined;
+  const release = () => {
+    if (hold.owners > 0 || holds.get(key) !== hold) return;
+    const state = controller.getState();
+    if (state.resyncing || state.resyncFailed) {
+      hold.unsubscribe ??= controller.subscribe(release);
+      return;
+    }
+    hold.unsubscribe?.();
+    hold.unsubscribe = undefined;
+    hold.flight = controller.holdQueued(promptId, false, ...queueTarget(agentId)).then(() => {
+      if (hold.owners === 0) holds.delete(key);
+    }, error => {
+      if (hold.owners > 0) return;
+      const latest = controller.getState();
+      if (latest.resyncing || latest.resyncFailed) release();
+      else {
+        holds.delete(key);
+        releaseFailed(error);
+      }
+    });
+  };
+  const renew = () => {
+    hold.flight = hold.flight.then(async () => {
+      if (hold.owners > 0 && !await controller.holdQueued(promptId, true, ...queueTarget(agentId))) warn();
+    }).catch(warn);
+  };
+  renew();
+  const timer = setInterval(renew, QUEUE_EDIT_HOLD_RENEW_MS);
+  return () => {
+    clearInterval(timer);
+    if (--hold.owners > 0) return;
+    const flight = hold.flight;
+    void flight.then(() => { if (flight === hold.flight) release(); });
+  };
+}
+
 export function useQueueEditor(
   editor: ReturnType<typeof useQueueEditState>, core: AgentWorkspaceCoreResult, controller: SessionController | null,
   state: SessionViewState, agentId: string, queuedItems: ReturnType<typeof import('@kiki/session-core/session').queuedPromptPreviews>,
@@ -169,18 +220,23 @@ export function useQueueEditor(
       throw error;
     }
   }, [controller, agentId, t]);
-  const handleRemoveQueuedAttachment = useCallback((promptId: string, attachmentIndex: number) => {
-    const item = queuedItems.find((entry) => entry.promptId === promptId);
-    if (controller === null || item?.content === undefined) return Promise.resolve();
-    const replacement = removeQueuedAttachment(item.content, attachmentIndex);
-    return controller.replaceQueued(promptId, replacement.text, replacement.media, replacement.presentation, ...queueTarget(agentId))
-      .catch((error: unknown) => {
-        pushToast({
-          tone: 'error',
-          text: t('sv.editQueuedFailed', { detail: error instanceof Error ? error.message : String(error) }),
-        });
-      });
-  }, [agentId, controller, queuedItems, t]);
+  const removalReads = useRef<AbortController | null>(null);
+  useEffect(() => () => {
+    removalReads.current?.abort();
+    removalReads.current = null;
+  }, [controller, agentId]);
+  const handleRemoveQueuedAttachment = useCallback(async (promptId: string, attachmentIndex: number) => {
+    if (controller === null) return;
+    const { signal } = removalReads.current ??= new AbortController();
+    try {
+      const content = await controller.readQueuedPromptContent(promptId, signal, ...queueTarget(agentId));
+      if (signal.aborted || content === undefined) return;
+      const replacement = removeQueuedAttachment(content, attachmentIndex);
+      await controller.replaceQueued(promptId, replacement.text, replacement.media, replacement.presentation, ...queueTarget(agentId));
+    } catch (error) {
+      if (!signal.aborted) pushToast({ tone: 'error', text: t('sv.editQueuedFailed', { detail: error instanceof Error ? error.message : String(error) }) });
+    }
+  }, [agentId, controller, t]);
   // Queue edit round-trip: "edit" parks the queued text in the composer
   // (remembering the in-progress draft, quote and notes); confirm replaces it
   // in place, cancel/remove hand the saved state back.
@@ -379,15 +435,6 @@ export function useQueueEditor(
     if (editHoldPromptId === undefined || controller === null) return;
     let active = true;
     let warned = false;
-    let inFlight: Promise<unknown> = Promise.resolve();
-    const release = async () => {
-      if (queueEditRef.current?.promptId === editHoldPromptId) return;
-      try {
-        await controller.holdQueued(editHoldPromptId, false, ...queueTarget(agentId));
-      } catch (error) {
-        pushToast({ tone: 'error', text: t('sv.editQueuedFailed', { detail: error instanceof Error ? error.message : String(error) }) });
-      }
-    };
     const warn = (error?: unknown) => {
       if (!active || warned) return;
       warned = true;
@@ -398,20 +445,14 @@ export function useQueueEditor(
           : 'Could not hold the queued prompt; if the current turn finishes it may run, while your edits stay safe.',
       });
     };
-    const hold = () => {
-      if (!active) return;
-      inFlight = controller.holdQueued(editHoldPromptId, true, ...queueTarget(agentId)).then((held) => {
-        if (!held) warn();
-      }, warn);
-    };
-    hold();
-    const renew = setInterval(hold, QUEUE_EDIT_HOLD_RENEW_MS);
+    const release = retainQueueHold(controller, agentId, editHoldPromptId, warn, error => {
+      pushToast({ tone: 'error', text: t('sv.editQueuedFailed', { detail: error instanceof Error ? error.message : String(error) }) });
+    });
     return () => {
       active = false;
-      clearInterval(renew);
-      void inFlight.then(release);
+      release();
     };
-  }, [controller, agentId, editHoldPromptId, locale, queueEditRef, t]);
+  }, [controller, agentId, editHoldPromptId, locale, t]);
   return { handleStartQueueEdit, handleRemoveQueuedAttachment, updateQueueEditAttachments, handleQueueEditConfirm,
     handleQueueEditCancel, handleQueueEditRemove };
 }

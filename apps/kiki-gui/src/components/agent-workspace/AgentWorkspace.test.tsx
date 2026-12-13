@@ -9,6 +9,7 @@ import { translate } from '@kiki/session-core/i18n';
 import type { PromptItem } from '@kiki/protocol';
 import { agentDraftKey, beginPendingSubmissionFlight, buildAnnotationsPrefix, clearStoredDrafts, readDraft, readPendingSubmission, resetDraftMemoryForTests, resetComposerMemoryForTests, writeDraft } from '@kiki/session-core/composer';
 import {
+  assertSessionWritable,
   createViewState,
   SendNowError,
   type AgentForest,
@@ -190,6 +191,11 @@ vi.mock('../../host/vscode', () => ({ isVscodeWebview: () => false, vscodeHost: 
 vi.mock('../Transcript', async () => {
   const { memo } = await import('react');
   const { useInteractionPlacement: readPlacement } = await import('../Interactions');
+  const { AdmissionLine, useAdmissionView } = await import('../timeline/AdmissionLine');
+  function Admission({ promptId }: { promptId?: string }) {
+    const view = useAdmissionView(promptId);
+    return view && <AdmissionLine view={view} />;
+  }
   const { useMessageViewContext: readMessageView } = await import('../message/messageViewContext');
   return { Transcript: memo((props: import('../Transcript').TranscriptProps) => {
     harness.transcript = props;
@@ -204,8 +210,10 @@ vi.mock('../Transcript', async () => {
       data-message-view-session={messageView.sessionId ?? ''}
       data-message-view-persona={messageView.persona?.name ?? ''}
       data-message-view-internal={messageView.internalProse ? 'true' : 'false'}>
-      {state.blocks.filter((block) => block.kind === 'user').map((block, index) =>
-        <span key={index} data-timeline-user={block.text} data-timeline-optimistic={block.optimisticStatus} />)}
+      {state.blocks.filter((block) => block.kind === 'user').map(block =>
+        <span key={block.id} data-timeline-user={block.text} data-timeline-optimistic={block.optimisticStatus}>
+          <Admission promptId={block.promptId} />
+        </span>)}
       {state.blocks.filter((block) => block.kind === 'assistant').map((block, index) => {
         const blockId = block.id ?? `assistant-${index}`;
         return <p key={`assistant-${blockId}`} data-quote-source={blockId} data-source-block-id={blockId}>{block.text}</p>;
@@ -1868,6 +1876,7 @@ function controllerStub(input: {
 }): SessionController {
   return {
     subscribeAgent: () => () => {},
+    getState: () => input.agentStates['main'] ?? EMPTY_AGENT_STATE,
     getAgentState: (agentId: string) => input.agentStates[agentId] ?? EMPTY_AGENT_STATE,
     getForest: () => input.forest,
     contentRefsFor: () => [],
@@ -4962,4 +4971,150 @@ it.each(['fresh', 'compact', 'verbatim'] as const)('rewrites only live %s branch
   expect(regenerateMessage).toHaveBeenLastCalledWith('message-own', { agentId: 'child' });
   expect(harness.sendPrompt).not.toHaveBeenCalled();
   expect(harness.sendAgentMessage).not.toHaveBeenCalled();
+});
+
+function queuedBranch() {
+  const forest = testForest('running', true, { isBranch: true, executorId: 'native' });
+  const body = 'hello world '.repeat(1000);
+  const image = { type: 'image', name: 'shot.png', source: { kind: 'url', url: 'https://example.test/shot.png' } } as const;
+  const state = {
+    ...createViewState('session'), loaded: true, transcriptReady: true, busy: true,
+    queuedPromptIds: ['p1'], queuedPromptMeta: { p1: { appendTiming: 'agent_idle' as const,
+      content: [{ type: 'text' as const, text: body.slice(0, 1022) }, image] } },
+  };
+  const controller = Object.assign(controllerStub({ forest, agentStates: { child: state } }), {
+    beginContentRead: () => ({ release: vi.fn(), retry: vi.fn() }),
+  });
+  return { body, image, forest, controller };
+}
+
+async function clickQueued(selector: string) {
+  if (!dock.querySelector('[data-header-toggle="queue"][data-open]')) {
+    await act(async () => { dock.querySelector<HTMLButtonElement>('[data-header-toggle="queue"]')!.click(); });
+  }
+  await act(async () => { dock.querySelector<HTMLButtonElement>(`[data-queue-item="p1"] ${selector}`)!.click(); });
+  await settle();
+}
+
+it.each(['complete', 'failed', 'hidden'])('removes a queued image only after the complete branch prompt is read (%s)', async outcome => {
+  const { body, image, controller, forest } = queuedBranch();
+  const read = Promise.withResolvers<readonly import('@kiki/protocol').MessageContent[]>();
+  const readQueuedPromptContent = vi.fn(() => read.promise);
+  const replaceQueued = vi.fn().mockResolvedValue(undefined);
+  Object.assign(controller, { replaceQueued, readQueuedPromptContent, isContentRange: () => false, contentRefsFor: () => [{ source: { kind: 'prompt', id: 'p1' },
+    revision: 'r1', path: ['content', 0, 'text'], kind: 'text', offset: 1022, total: body.length }] });
+  const props = { controller, forest, embedded: true };
+  await renderWorkspace(props);
+  await settle();
+  await clickQueued('[aria-label="Remove shot.png"]');
+  expect(replaceQueued.mock.calls.map(call => call[1].length)).toEqual([]);
+  expect(readQueuedPromptContent).toHaveBeenCalledWith('p1', expect.any(AbortSignal), 'child');
+  if (outcome === 'hidden') await renderWorkspace({ ...props, transcriptVisible: false });
+  await act(async () => {
+    if (outcome === 'failed') read.reject(new Error('unavailable'));
+    else read.resolve([{ type: 'text', text: body }, image]);
+  });
+  if (outcome === 'complete') expect(replaceQueued).toHaveBeenCalledExactlyOnceWith('p1', body, [], undefined, 'child');
+  else expect(replaceQueued).not.toHaveBeenCalled();
+});
+
+it.each(['hide', 'blur', 'reopen'])('releases only the retired branch edit after resync (%s)', async event => {
+  const { controller, forest } = queuedBranch();
+  let shell = { ...createViewState('session'), loaded: true };
+  const listeners = new Set<() => void>();
+  const holds: boolean[] = [];
+  const holdQueued = vi.fn(async (_id: string, held: boolean, _agent: string) => {
+    assertSessionWritable(shell);
+    holds.push(held);
+    return true;
+  });
+  Object.assign(controller, { holdQueued, getState: () => shell, subscribe: (listener: () => void) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  } });
+  const props = { controller, forest, embedded: true };
+  const edit = async () => {
+    await renderWorkspace({ ...props, sessionState: shell });
+    await settle();
+    await clickQueued('[aria-label="Edit queued prompt"]');
+  };
+  await edit();
+  expect(holds).toEqual([true]);
+  shell = { ...shell, resyncing: true };
+  await renderWorkspace({ ...props, sessionState: shell, transcriptVisible: event === 'blur' });
+  if (event === 'blur') await act(async () => { window.dispatchEvent(new Event('blur')); });
+  await settle();
+  expect(holds).toEqual([true]);
+  shell = { ...shell, resyncing: false, resyncFailed: true };
+  await act(async () => { for (const listener of [...listeners]) listener(); });
+  expect(holdQueued).toHaveBeenCalledTimes(1);
+  shell = { ...shell, resyncFailed: false };
+  if (event === 'reopen') await edit();
+  await act(async () => { for (const listener of [...listeners]) listener(); });
+  if (event === 'reopen') {
+    expect(holds).toEqual([true, true]);
+    await renderWorkspace({ ...props, transcriptVisible: false });
+  }
+  expect(holds).toEqual(event === 'reopen' ? [true, true, false] : [true, false]);
+  expect(holdQueued).toHaveBeenLastCalledWith('p1', false, 'child');
+  expect(listeners.size).toBe(0);
+});
+
+async function submitBranch(text: string) {
+  const input = composerInput(dock);
+  await typeText(input, text);
+  await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); });
+  await settle();
+}
+
+it.each(['resyncing', 'resyncFailed'])('accepts ordinary branch sends but not steer or Plan during %s', async flag => {
+  const { controller, forest } = queuedBranch();
+  const sendPromptNow = vi.fn();
+  Object.assign(controller, { sendPromptNow });
+  await renderWorkspace({ controller, forest, sessionState: { ...createViewState('session'), loaded: true, [flag]: true } });
+  await settle();
+  const input = composerInput(dock);
+  await act(async () => { input.focus(); input.dispatchEvent(new KeyboardEvent('keydown', { key: 'M', ctrlKey: true, shiftKey: true, bubbles: true })); });
+  await submitBranch('durable while syncing');
+  expect(harness.sendPrompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ agentId: 'child', text: 'durable while syncing', appendTiming: 'agent_idle' }));
+  expect(harness.enterPlan).not.toHaveBeenCalled();
+  expect(sendPromptNow).not.toHaveBeenCalled();
+  expect(dock.querySelector('[aria-label="Send now"]')).toBeNull();
+});
+
+it.each(['restoring', 'waiting_switch'] as const)('retains the branch admission and scoped cancel while %s', async admission => {
+  const forest = testForest('running', true, { isBranch: true, executorId: 'native' });
+  const state = { ...createViewState('session'), loaded: true, transcriptReady: true };
+  const agentStates = { child: state };
+  const listeners = new Set<() => void>();
+  const abortPrompt = vi.fn().mockResolvedValue(undefined);
+  const controller = Object.assign(controllerStub({ forest, agentStates }), {
+    subscribeAgent: (_agent: string, listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    abortPrompt, refreshDurablePrompt: vi.fn().mockResolvedValue(undefined), refreshDurableIngress: vi.fn().mockResolvedValue(undefined),
+  });
+  harness.sendPrompt.mockResolvedValueOnce({ admission, status: 'queued' });
+  await renderWorkspace({ controller, forest });
+  await settle();
+  await submitBranch('pending branch send');
+  const promptId = harness.sendPrompt.mock.calls[0]![0].promptId;
+  const item: PromptItem = { prompt_id: promptId, user_message_id: promptId, agent_id: 'child', status: 'queued', admission,
+    content: [{ type: 'text', text: 'pending branch send' }], created_at: '2026-01-01T00:00:00Z',
+    restore_progress: { phase: 'restore_queue', started_at: '2026-01-01T00:00:00Z', elapsed_ms: 9000 } };
+  const sessionState = { ...state, durableIngress: [{ ...item, agent_id: 'main', admission: 'held' as const }, item] };
+  await renderWorkspace({ controller, forest, sessionState });
+  await settle();
+  const row = container.querySelector('[data-timeline-user="pending branch send"]')!;
+  const kind = admission === 'restoring' ? 'loading' : 'switching';
+  expect(row.querySelector(`[data-admission="${kind}"]`)).not.toBeNull();
+  expect(row.getAttribute('data-timeline-optimistic')).toBe('server');
+  await act(async () => { row.querySelector<HTMLButtonElement>('[data-admission-cancel]')!.click(); });
+  expect(abortPrompt).toHaveBeenCalledExactlyOnceWith(promptId, 'child');
+  agentStates.child = { ...state, blocks: [{ kind: 'user', id: 'accepted', text: 'pending branch send', promptId, createdAt: item.created_at }] };
+  await act(async () => { for (const listener of [...listeners]) listener(); });
+  await settle();
+  expect(container.querySelector('[data-admission]')).toBeNull();
+  expect(container.querySelectorAll('[data-timeline-user="pending branch send"]')).toHaveLength(1);
 });

@@ -5851,11 +5851,16 @@ export function projectAgentTranscriptView(
     controlsByMessage.set(prompt.promptId, prompt.runtimeControls);
     if (prompt.userMessageId !== undefined) controlsByMessage.set(prompt.userMessageId, prompt.runtimeControls);
   }
+  const start = snapshot.meta.branchStartOrdinal;
+  const branchTurns = start === undefined ? undefined : new Set(snapshot.items.flatMap(item =>
+    item.kind === 'turn' && item.ordinal >= start ? [item.turnId] : []));
   const blocks = settleCompletedPrompts(deliveredOnly, prompts).map((block) => {
     if (block.kind !== 'user') return block;
     const runtimeControls = controlsByMessage.get(block.promptId ?? '')
       ?? controlsByMessage.get(block.userMessageId ?? block.id) ?? block.runtimeControls;
-    return runtimeControls === block.runtimeControls ? block : { ...block, runtimeControls };
+    const afterBranchBase = block.turnId === undefined ? undefined : branchTurns?.has(block.turnId);
+    return runtimeControls === block.runtimeControls && afterBranchBase === block.afterBranchBase
+      ? block : { ...block, runtimeControls, afterBranchBase };
   });
   const withSnapshotFields = overlaySnapshotSubagentFields(blocks, previous.snapshotSubagents);
   if (agentId === MAIN_AGENT_ID) {

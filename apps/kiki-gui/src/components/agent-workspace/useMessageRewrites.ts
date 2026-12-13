@@ -25,12 +25,13 @@ function isBranchInput(source: UserBlock['sourceOrigin']): boolean {
 export function branchRewriteTargets(blocks: SessionViewState['blocks']): ReadonlySet<string> {
   const targets = new Set<string>();
   const base = blocks.findLastIndex(block => block.kind === 'notice' && block.branchBase !== undefined);
-  if (base < 0) return targets;
+  const compacted = blocks.findLastIndex(block => block.kind === 'notice' && block.compactionPhase === 'completed');
   let anchor: UserBlock | undefined;
-  for (const block of blocks.slice(base + 1)) {
+  for (const block of blocks.slice(Math.max(base, compacted) + 1)) {
     if (block.kind === 'user') {
       if (block.promptStatus === 'queued' || block.steerStatus !== undefined || block.optimisticStatus !== undefined) continue;
       anchor = undefined;
+      if (base < 0 && !block.afterBranchBase) continue;
       if (!block.userMessageId || block.agentMessage || block.peerThread || block.bridgedPeer || block.roomMessage ||
           block.branchFold || !isBranchInput(block.sourceOrigin) ||
           (block.promptOutcome && !(block.promptOutcome.inHistory ?? block.promptOutcome.delivered))) continue;

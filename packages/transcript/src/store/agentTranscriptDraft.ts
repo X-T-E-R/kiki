@@ -356,7 +356,7 @@ export class AgentTranscriptDraft {
       }
       return;
     }
-    const last = turn.steps[turn.steps.length - 1];
+    const last = turn.steps.at(-1);
     if (last === undefined || last.ordinal <= step.ordinal) {
       indexMap.set(step.stepId, turn.steps.length);
       turn.steps.push(step);
@@ -550,6 +550,7 @@ export class AgentTranscriptDraft {
       : this.#meta.modes;
     const agent = meta.agent !== undefined ? { ...this.#meta.agent, ...meta.agent } : this.#meta.agent;
     const next: TranscriptMeta = {
+      branchStartOrdinal: meta.branchStartOrdinal ?? this.#meta.branchStartOrdinal,
       goal: meta.goal === null ? undefined : (meta.goal ?? this.#meta.goal),
       activity: meta.activity ?? this.#meta.activity,
       modes: modes !== undefined && modes.plan === undefined ? undefined : modes,

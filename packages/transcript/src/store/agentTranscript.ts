@@ -81,6 +81,14 @@ function stableMapValues<K, V>(map: ReadonlyMap<K, V>): readonly V[] {
   return values;
 }
 
+function windowMeta({ meta, items }: AgentState): TranscriptMeta {
+  if (meta.branchStartOrdinal !== undefined) return meta;
+  const base = items.findLastIndex(item => item.kind === 'marker' && item.marker === 'branch.base');
+  if (base < 0) return meta;
+  const first = items.find((item, index): item is TranscriptTurn => index > base && item.kind === 'turn');
+  return first === undefined ? meta : { ...meta, branchStartOrdinal: first.ordinal };
+}
+
 export class AgentTranscript {
   #state: AgentState = EMPTY_AGENT_STATE;
   #trimmedTurns = 0;
@@ -261,7 +269,7 @@ export class AgentTranscript {
     const changed = this.apply([{
       op: 'reset',
       agentId: this.agentId,
-      snapshot: { ...snapshot, items, hasMoreOlder },
+      snapshot: { ...snapshot, items, hasMoreOlder, meta: windowMeta(this.#state) },
       coverage: hasMoreOlder ? { kind: 'tail', hasMoreOlder: true } : { kind: 'full', hasMoreOlder: false },
     }]).accepted.length > 0;
     const resident = this.#state.items.flatMap((item) => item.kind === 'turn' ? [`frame:${item.turnId}:`] : []);
@@ -339,7 +347,7 @@ export class AgentTranscript {
       }),
       toolCallCount: this.#state.toolCallCount,
       toolCallCountKnown: this.#state.toolCallCount !== undefined,
-      meta: this.#state.meta,
+      meta: options.tailTurns === undefined ? this.#state.meta : windowMeta(this.#state),
       hasMoreOlder,
     };
   }
@@ -459,7 +467,7 @@ export class AgentTranscript {
       (prompt) => prompt.promptId,
       new Set(selected.prompts.map((prompt) => prompt.promptId)),
     );
-    this.#state = { ...this.#state, items, tasks, attachments, prompts, hasMoreOlder: true };
+    this.#state = { ...this.#state, items, tasks, attachments, prompts, meta: windowMeta(this.#state), hasMoreOlder: true };
     this.rebuildToolCallIndex(items);
     this.#trimmedTurns += released.length;
     if (this.#appendDirty.size > 0) {

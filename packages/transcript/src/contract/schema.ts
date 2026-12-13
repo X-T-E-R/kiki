@@ -469,6 +469,7 @@ export const modelSwitchQueuePositionsMetaSchema = z.record(z.string(), z.number
 
 export const transcriptMetaSchema = z.object({
   ...contentWindowSchema.shape,
+  branchStartOrdinal: z.number().int().optional(),
   goal: goalMetaSchema.optional(),
   modes: modesMetaSchema.optional(),
   activity: z.enum(['idle', 'turn', 'disposing', 'unknown']).optional(),

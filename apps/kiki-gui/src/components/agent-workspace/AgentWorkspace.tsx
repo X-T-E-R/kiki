@@ -1304,10 +1304,10 @@ function ChildAgentWorkspace({
 
   const nativeBranch = core.policy.busyPlainSendMode === 'queue';
   const routedBranch = nativeBranch && !embedded;
-  const composerDisabled = !agentKnown || executorId === undefined || (nativeBranch && (
-    controller === null || sessionState.resyncing || sessionState.resyncFailed || agentLiveState.resyncing || agentLiveState.resyncFailed
-  ));
-  const writableBranch = nativeBranch && !composerDisabled;
+  const sendDisabled = !agentKnown || executorId === undefined || (nativeBranch && controller === null);
+  const branchPaused = nativeBranch && (sessionState.resyncing || sessionState.resyncFailed || agentLiveState.resyncing || agentLiveState.resyncFailed);
+  const controlsDisabled = sendDisabled || branchPaused;
+  const writableBranch = nativeBranch && !controlsDisabled;
   const handleComposerSend = async (
     text: string,
     composerAttachments: readonly ComposerAttachment[],
@@ -1365,6 +1365,7 @@ function ChildAgentWorkspace({
         revealOwnSend(false);
       }
       let receipt: Awaited<ReturnType<typeof client.sendAgentMessage>>;
+      let durable = false;
       try {
         if (nativeBranch) {
           if (controller === null) throw new Error(t('subagent.composerUnavailable'));
@@ -1377,6 +1378,7 @@ function ChildAgentWorkspace({
             setSendNotice({ scope: sendScope, text: t(result.admission === 'failed' ? 'sv.submissionRecovery.failed' : 'sv.submissionRecovery.cancelled') });
             return;
           }
+          durable = result.admission !== undefined;
           receipt = null;
         } else {
           const effectiveTiming = submission.appendTiming === 'agent_idle' ? undefined : submission.appendTiming;
@@ -1433,7 +1435,8 @@ function ChildAgentWorkspace({
         throw new Error(t('agentMessage.payloadConflict'));
       }
       if (keyedEcho) {
-        setSendEcho((current) => current?.id === submission.key ? { ...current, settledOnServer: true } : current);
+        setSendEcho(current => current?.id !== submission.key ? current : durable
+          ? { ...current, status: 'server' } : { ...current, settledOnServer: true });
       } else clearSendEcho(submission.key);
       if (
         !nativeBranch && controller !== null &&
@@ -1659,7 +1662,7 @@ function ChildAgentWorkspace({
     }
   };
   const handleChangeAgentModel = async (model: string | undefined) => {
-    if (!agentKnown || model === undefined) return false;
+    if (controlsDisabled || model === undefined) return false;
     const target = externalExecutor ? model : resolveCatalogModel(modelsQuery.data?.items ?? [], model)?.id ?? model;
     const current = displayModel === undefined
       ? undefined
@@ -1722,9 +1725,9 @@ function ChildAgentWorkspace({
       ? resolveCatalogModel(modelsQuery.data?.items ?? [], displayModel)
       : undefined;
   const supportedEfforts =
-    !composerDisabled ? resolvedDisplayModel?.support_efforts : undefined;
+    !controlsDisabled ? resolvedDisplayModel?.support_efforts : undefined;
   const handleChangeAgentEffort = async (effort: string | undefined) => {
-    if (composerDisabled || effort === undefined || effort === displayEffort) return;
+    if (controlsDisabled || effort === undefined || effort === displayEffort) return;
     if (externalExecutor) {
       try {
         await client.setAgentEffort(sessionId, agentId, effort);
@@ -1801,7 +1804,7 @@ function ChildAgentWorkspace({
     }).finally(settled);
   };
   const handlePermissionChange = (mode: PermissionMode | undefined) => {
-    if (mode === undefined || composerDisabled) return;
+    if (mode === undefined || controlsDisabled) return;
     const revision = ++runtimeRevision.current.permission;
     setPermissionWriting(true);
     setPermissionOverride(mode);
@@ -1818,7 +1821,7 @@ function ChildAgentWorkspace({
     });
   };
   const handlePlanChange = (enabled: boolean) => {
-    if (composerDisabled) return;
+    if (controlsDisabled) return;
     const revision = ++runtimeRevision.current.plan;
     setPlanWriting(true);
     setPlanOverride(enabled);
@@ -1852,7 +1855,8 @@ function ChildAgentWorkspace({
       block.kind === 'user' &&
       (block.promptId === scopedEcho.id || block.userMessageId === scopedEcho.id || block.id === `user-${scopedEcho.id}`),
     ) ||
-    agentLiveState.queuedPromptIds.includes(scopedEcho.id)
+    agentLiveState.queuedPromptIds.includes(scopedEcho.id) ||
+    childDurableIngress?.some(item => item.prompt_id === scopedEcho.id && (item.admission === 'failed' || item.admission === 'cancelled')) === true
   );
   useEffect(() => {
     if (echoOwned) clearSendEcho(scopedEcho.id);
@@ -1964,7 +1968,7 @@ function ChildAgentWorkspace({
   handleComposerSendRef.current = handleComposerSend;
   const [recoveringInterruption, setRecoveringInterruption] = useState(false);
   const handleRecoverInterruption = useCallback(() => {
-    if (recoveringInterruption || composerDisabled) return;
+    if (recoveringInterruption || controlsDisabled) return;
     setRecoveringInterruption(true);
     void client
       .recoverSession(sessionId, { agent_id: agentId })
@@ -1975,7 +1979,7 @@ function ChildAgentWorkspace({
       .finally(() => {
         setRecoveringInterruption(false);
       });
-  }, [agentId, client, composerDisabled, queryClient, recoveringInterruption, sessionId]);
+  }, [agentId, client, controlsDisabled, queryClient, recoveringInterruption, sessionId]);
   const handleContinueFailedTurn = useCallback(() => {
     void handleComposerSendRef.current(locale === 'zh' ? '继续' : 'Continue', []);
   }, [locale]);
@@ -2072,12 +2076,12 @@ function ChildAgentWorkspace({
         onResolveApproval: timelineActions.resolveApproval, onAnswerQuestion: timelineActions.answerQuestion,
         onDismissQuestion: timelineActions.dismissQuestion, forest, onOpenAgent: navigation.openAgent,
         onRetryLoad: timelineActions.retryLoad,
-        onCancelQueued: handleCancelQueued,
-        onContinueFailedTurn: composerDisabled ? undefined : handleContinueFailedTurn,
-        onRetryFailedTurn: composerDisabled ? undefined : handleRetryFailedTurn,
-        onOpenModelPicker: composerDisabled ? undefined : handleOpenModelPicker,
+        onCancelQueued: branchPaused ? undefined : handleCancelQueued,
+        onContinueFailedTurn: controlsDisabled ? undefined : handleContinueFailedTurn,
+        onRetryFailedTurn: controlsDisabled ? undefined : handleRetryFailedTurn,
+        onOpenModelPicker: controlsDisabled ? undefined : handleOpenModelPicker,
         onOpenProviderSettings: navigation.openProviderSettings,
-        onRecoverInterruption: composerDisabled ? undefined : handleRecoverInterruption,
+        onRecoverInterruption: controlsDisabled ? undefined : handleRecoverInterruption,
         recoveringInterruption,
         modelCatalog: modelsQuery.data?.items,
         modelCatalogScope: scopeId,
@@ -2157,7 +2161,7 @@ function ChildAgentWorkspace({
           attachments={queueEdit?.attachments ?? core.attachments}
           attachmentScopeKey={queueEdit?.owner}
           onChangeAttachments={queueEdit === null ? core.updateAttachments : queue.updateQueueEditAttachments}
-          disabled={composerDisabled || queueEdit?.loading === true}
+          disabled={sendDisabled || (queueEdit !== null && (branchPaused || queueEdit.loading))}
           sendDisabled={submissionInFlight || queueEdit?.loading === true || queueEdit?.loadError === true}
           delegationPosition={isBranch || branchIdentityPending ? 'main' : 'sub'}
           boundExecution={childExecution}
@@ -2181,7 +2185,7 @@ function ChildAgentWorkspace({
           onChangeEffort={(effort) => { void handleChangeAgentEffort(effort); }}
           onSend={core.busySendsNow ? handleComposerSendBusy : handleComposerSend}
           onActivateSkill={externalExecutor ? undefined : handleActivateSkill}
-          onSendNow={canSteerChildNow ? handleComposerSendNow : undefined}
+          onSendNow={canSteerChildNow && !branchPaused ? handleComposerSendNow : undefined}
           working={composerWorkingInfo}
           onAbort={headerBusy || runningAgentTask !== undefined ? () => { void handleTerminateAgent(); } : undefined}
           abortPending={stoppingTaskId !== null}

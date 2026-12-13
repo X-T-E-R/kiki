@@ -492,8 +492,22 @@ export function QueueStrip({
     run(promptId, onRemove);
   };
 
-  const moveBy = (promptId: string, delta: -1 | 1) => {
+  const engineSlot = (row: ProjectedSessionQueueRow) => {
+    if (row.kind === 'message') return itemById.get(row.itemId)?.queuePosition ?? row.canonicalIndex;
+    const entry = switchById.get(row.itemId);
+    return resolveModelSwitchQueueIndex(row.itemId, entry?.queueIndex ?? row.canonicalIndex, queuedPromptMeta);
+  };
+  const moveTo = (promptId: string, targetId: string, placement: 'before' | 'after') => {
     if (onMove === undefined || interactionLocked) return;
+    const target = resolveCanonicalMoveTargetIndex(rows, promptId, targetId, placement);
+    const anchor = rows.find(row => row.itemId === targetId);
+    const moving = rows.find(row => row.itemId === promptId);
+    if (target === undefined || !anchor || !moving || target === moving.canonicalIndex) return;
+    // Accepted steers occupy engine slots without contributing visible rows.
+    const slot = engineSlot(anchor) + (target - anchor.canonicalIndex);
+    if (slot !== engineSlot(moving)) run(promptId, id => onMove(id, slot));
+  };
+  const moveBy = (promptId: string, delta: -1 | 1) => {
     const movingRow = displayedRows.find((row) => row.kind === 'message' && row.itemId === promptId);
     if (movingRow === undefined || movingRow.band === 'review') return;
     const bandRows = displayedRows.filter((row) => row.band === movingRow.band);
@@ -501,15 +515,7 @@ export function QueueStrip({
     if (bandIndex < 0) return;
     const neighbor = bandRows[bandIndex + delta];
     if (neighbor === undefined) return;
-    const targetIndex = resolveCanonicalMoveTargetIndex(
-      rows,
-      promptId,
-      neighbor.itemId,
-      delta < 0 ? 'before' : 'after',
-    );
-    const fromIndex = rows.findIndex((row) => row.kind === 'message' && row.itemId === promptId);
-    if (targetIndex === undefined || fromIndex < 0 || targetIndex === fromIndex) return;
-    run(promptId, (id) => onMove(id, targetIndex));
+    moveTo(promptId, neighbor.itemId, delta < 0 ? 'before' : 'after');
   };
 
   const clearDrag = () => {
@@ -580,11 +586,7 @@ export function QueueStrip({
     const target = drag.active ? pointerDropTarget(event, drag.promptId) : null;
     clearDrag();
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
-    if (onMove === undefined || interactionLocked || editingPromptId === drag.promptId || target === null) return;
-    const targetIndex = resolveCanonicalMoveTargetIndex(rows, drag.promptId, target.targetId, target.placement);
-    const fromIndex = rows.findIndex((row) => row.kind === 'message' && row.itemId === drag.promptId);
-    if (targetIndex === undefined || fromIndex < 0 || targetIndex === fromIndex) return;
-    run(drag.promptId, (id) => onMove(id, targetIndex));
+    if (editingPromptId !== drag.promptId && target !== null) moveTo(drag.promptId, target.targetId, target.placement);
   };
 
   const handleKeyDown = (event: KeyboardEvent, promptId: string) => {
@@ -606,7 +608,7 @@ export function QueueStrip({
   const rowNodes: ReactNode[] = [];
   const idleNodes: ReactNode[] = [];
   const renderRow = (row: ProjectedSessionQueueRow, rankInBand: number | undefined): ReactNode => {
-    const index = row.canonicalIndex;
+    const index = engineSlot(row);
     if (row.kind === 'modelSwitch') {
       const entry = switchById.get(row.itemId);
       if (entry === undefined) return null;

@@ -549,7 +549,7 @@ function insertTurn(
 ): readonly TranscriptItem[] {
   const reusable = scratch !== undefined && scratch.ownedItems === items;
   const next = reusable ? (items as TranscriptItem[]) : [...items];
-  const last = next[next.length - 1];
+  const last = next.at(-1);
   let at = next.length;
   if (last === undefined || (last.kind === 'turn' && last.ordinal <= turn.ordinal)) {
     next.push(turn);
@@ -649,7 +649,7 @@ function insertStepOrdered(
 ): TranscriptStep[] {
   const reusable = scratch !== undefined && scratch.ownedSteps.has(steps);
   const next = reusable ? (steps as TranscriptStep[]) : [...steps];
-  const last = next[next.length - 1];
+  const last = next.at(-1);
   let at = next.length;
   if (last === undefined || last.ordinal <= step.ordinal) {
     next.push(step);
@@ -1208,6 +1208,7 @@ function applyMetaMerge(state: AgentState, meta: TranscriptMetaMerge): ApplyResu
   const agent =
     meta.agent !== undefined ? { ...state.meta.agent, ...meta.agent } : state.meta.agent;
   const next: TranscriptMeta = {
+    branchStartOrdinal: meta.branchStartOrdinal ?? state.meta.branchStartOrdinal,
     goal: meta.goal === null ? undefined : (meta.goal ?? state.meta.goal),
     activity: meta.activity ?? state.meta.activity,
     modes: modes !== undefined && modes.plan === undefined ? undefined : modes,
