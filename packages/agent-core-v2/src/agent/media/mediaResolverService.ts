@@ -44,7 +44,7 @@ import {
   compressAudioForModel,
   compressVideoForModel,
   probeAudioDurationSeconds,
-  resolveAvInlineByteBudget,
+  resolveAvInlineByteBudgetForMime,
 } from './av-compress';
 import { detectFileType, MEDIA_SNIFF_BYTES, sniffMediaFromMagic } from './file-type';
 import { validateMediaBytesIntegrity } from './mediaIntegrity';
@@ -1011,7 +1011,7 @@ export class AgentMediaResolverService implements IAgentMediaResolverService {
     mimeType: string,
     signal: AbortSignal | undefined,
   ): Promise<{ readonly data: Uint8Array; readonly mimeType: string; readonly durationSeconds?: number; readonly truncated?: boolean }> {
-    const budget = resolveAvInlineByteBudget();
+    const budget = resolveAvInlineByteBudgetForMime(mimeType);
     if (bytes.length <= budget) return { data: bytes, mimeType };
     const digest = createHash('sha256').update(bytes).digest('hex');
     const cacheKey = `${kind}\0${mimeType}\0${digest}\0${String(budget)}`;

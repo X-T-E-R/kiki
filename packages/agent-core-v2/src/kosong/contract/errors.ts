@@ -1952,8 +1952,35 @@ export function isContextOverflowErrorCode(code: string | null | undefined): boo
   return code === 'context_length_exceeded';
 }
 
+const REQUEST_TOO_LARGE_ERROR_CODES: ReadonlySet<string> = new Set([
+  'request_too_large',
+  'audio_too_large',
+]);
+
+export function isRequestTooLargeErrorCode(code: string | null | undefined): boolean {
+  return typeof code === 'string' && REQUEST_TOO_LARGE_ERROR_CODES.has(code);
+}
+
 function overflowCodeValue(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
+}
+
+function hasStructuredRequestTooLargeCode(body: unknown): boolean {
+  if (typeof body !== 'object' || body === null) return false;
+  const envelope = body as Record<string, unknown>;
+  if (
+    isRequestTooLargeErrorCode(overflowCodeValue(envelope['code'])) ||
+    isRequestTooLargeErrorCode(overflowCodeValue(envelope['type']))
+  ) {
+    return true;
+  }
+  const nested = readNestedErrorObject(envelope);
+  if (nested === undefined) return false;
+  const nestedRecord = nested as Record<string, unknown>;
+  return (
+    isRequestTooLargeErrorCode(overflowCodeValue(nestedRecord['code'])) ||
+    isRequestTooLargeErrorCode(overflowCodeValue(nestedRecord['type']))
+  );
 }
 
 function hasStructuredContextOverflowCode(body: unknown): boolean {
@@ -1996,7 +2023,8 @@ export function normalizeAPIStatusError(
       body,
     );
   }
-  if (isRequestTooLargeStatusError(statusCode, message)) {
+  if (isRequestTooLargeStatusError(statusCode, message) ||
+    ((statusCode === 400 || statusCode === 413) && hasStructuredRequestTooLargeCode(body))) {
     return attachUpstreamStatusBodyDetails(
       new APIRequestTooLargeError(statusCode, displayMessage, requestId, retryAfterMs, traceId),
       body,
@@ -2061,8 +2089,12 @@ export function isProviderOverloadStatusError(statusCode: number, message: strin
   return PROVIDER_OVERLOAD_MESSAGE_PATTERNS.some((pattern) => pattern.test(lowerMessage));
 }
 
+const AUDIO_TOO_LARGE_MESSAGE_RE = /\b(?:audio_too_large|request_too_large)\b|combined audio input is too large/i;
+
 export function isRequestTooLargeStatusError(statusCode: number, message = ''): boolean {
-  return statusCode === 413 && !isContextOverflowStatusError(statusCode, message);
+  if (isContextOverflowStatusError(statusCode, message)) return false;
+  if (statusCode === 413) return true;
+  return statusCode === 400 && AUDIO_TOO_LARGE_MESSAGE_RE.test(message);
 }
 
 const TOOL_EXCHANGE_ADJACENCY_MESSAGE_PATTERNS = [

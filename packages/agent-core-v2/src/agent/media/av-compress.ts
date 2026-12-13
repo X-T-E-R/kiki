@@ -8,6 +8,18 @@ import { createAbortError, isAbortError } from '#/kosong/contract/errors';
 import { mediaExtensionForMime } from './mediaRef';
 
 export const AV_INLINE_BYTE_BUDGET = 12 * 1024 * 1024;
+export const UNCOMPRESSED_AUDIO_INLINE_BYTE_BUDGET = 1 * 1024 * 1024;
+
+const UNCOMPRESSED_AUDIO_MIMES: ReadonlySet<string> = new Set([
+  'audio/wav',
+  'audio/x-wav',
+  'audio/wave',
+  'audio/vnd.wave',
+  'audio/pcm',
+  'audio/l16',
+  'audio/aiff',
+  'audio/x-aiff',
+]);
 
 const DEFAULT_FFMPEG_TIMEOUT_MS = 120_000;
 const DEFAULT_FFPROBE_TIMEOUT_MS = 10_000;
@@ -64,8 +76,18 @@ export function setConfiguredAvInlineByteBudget(budget: number | undefined): voi
     budget !== undefined && Number.isInteger(budget) && budget > 0 ? budget : undefined;
 }
 
+export function isUncompressedAudioMime(mimeType: string): boolean {
+  const normalized = mimeType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  return UNCOMPRESSED_AUDIO_MIMES.has(normalized);
+}
+
 export function resolveAvInlineByteBudget(): number {
   return configuredAvByteBudget ?? AV_INLINE_BYTE_BUDGET;
+}
+
+export function resolveAvInlineByteBudgetForMime(mimeType: string): number {
+  if (configuredAvByteBudget !== undefined) return configuredAvByteBudget;
+  return isUncompressedAudioMime(mimeType) ? UNCOMPRESSED_AUDIO_INLINE_BYTE_BUDGET : AV_INLINE_BYTE_BUDGET;
 }
 
 const defaultRunner: AvCompressRunner = (command, args, options) =>
@@ -590,7 +612,7 @@ export async function compressAudioForModel(
   options: CompressAvOptions = {},
 ): Promise<CompressAvResult> {
   options.signal?.throwIfAborted();
-  const byteBudget = options.byteBudget ?? resolveAvInlineByteBudget();
+  const byteBudget = options.byteBudget ?? resolveAvInlineByteBudgetForMime(mimeType);
   if (bytes.length === 0 || (bytes.length <= byteBudget && options.force !== true)) {
     return passthroughResult(bytes, mimeType);
   }

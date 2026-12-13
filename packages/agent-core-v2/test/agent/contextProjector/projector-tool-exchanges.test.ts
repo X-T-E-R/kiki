@@ -1311,6 +1311,57 @@ describe('projector tool-exchange normalization', () => {
         .map((part) => part.imageUrl.id);
       expect(degradedIds).toEqual(['hist-c', 'hist-d', 'current-copy', 'injection-copy']);
     });
+
+    it('allows stripping earlier-step tool audio in the same turn while protecting user prompt media and the latest tool batch', () => {
+      const audioTool = (id: string, callId: string): ContextMessage => ({
+        role: 'tool',
+        toolCallId: callId,
+        toolCalls: [],
+        source: { turnId: 1 },
+        content: [{ type: 'audio_url', audioUrl: { url: `data:audio/wav;base64,${id}`, id } }],
+      });
+      const history: ContextMessage[] = [
+        {
+          role: 'user',
+          origin: { kind: 'user' },
+          source: { turnId: 1 },
+          toolCalls: [],
+          content: [
+            { type: 'text', text: 'analyze clips' },
+            { type: 'audio_url', audioUrl: { url: 'data:audio/wav;base64,user-clip', id: 'user-clip' } },
+          ],
+        },
+        {
+          role: 'assistant',
+          source: { turnId: 1 },
+          content: [],
+          toolCalls: [{ id: 'c1', type: 'function', function: { name: 'ReadMediaFile', arguments: '{}' } }],
+        },
+        audioTool('step1-clip', 'c1'),
+        {
+          role: 'assistant',
+          source: { turnId: 1 },
+          content: [{ type: 'text', text: 'heard step 1, reading step 2 batch' }],
+          toolCalls: [
+            { id: 'c2', type: 'function', function: { name: 'ReadMediaFile', arguments: '{}' } },
+            { id: 'c3', type: 'function', function: { name: 'ReadMediaFile', arguments: '{}' } },
+            { id: 'c4', type: 'function', function: { name: 'ReadMediaFile', arguments: '{}' } },
+          ],
+        },
+        audioTool('step2-clip-a', 'c2'),
+        audioTool('step2-clip-b', 'c3'),
+        audioTool('step2-clip-c', 'c4'),
+      ];
+      const snapshot = projector.captureMediaStripSnapshot(history, 1);
+      expect(snapshot.partCount).toBe(1);
+
+      const stripped = projector.project(history, { media: { strip: snapshot } }, 1);
+      const survivingIds = stripped
+        .flatMap((message) => message.content)
+        .filter((part) => part.type === 'audio_url')
+        .map((part) => part.audioUrl.id);
+      expect(survivingIds).toEqual(['user-clip', 'step2-clip-a', 'step2-clip-b', 'step2-clip-c']);
+    });
   });
 
   describe('project with toolResultAppendix: host_auto_injections policy', () => {

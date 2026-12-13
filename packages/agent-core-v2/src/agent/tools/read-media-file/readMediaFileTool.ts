@@ -4,7 +4,7 @@ import type { ResolvedImagePolicy } from '#/kosong/provider/providerImagePolicy'
 import type { ContentPart } from '#/kosong/contract/message';
 import { VideoUploadUnsupportedError } from '#/kosong/contract/errors';
 import { inlineVideoPart, isVideoUploadAuthError } from '#/agent/media/videoUpload';
-import { compressAudioForModel, compressVideoForModel, resolveAvInlineByteBudget } from '#/agent/media/av-compress';
+import { compressAudioForModel, compressVideoForModel, resolveAvInlineByteBudgetForMime } from '#/agent/media/av-compress';
 import type { IAgentBlobService } from '#/agent/blob/agentBlobService';
 import {
   HOST_PINNED_MIN_BYTES,
@@ -637,7 +637,7 @@ export class ReadMediaFileTool implements AgentTool<ReadMediaFileInput> {
             mimeType: pinned.mimeType,
           };
         } else {
-          const inlineBudget = resolveAvInlineByteBudget();
+          const inlineBudget = resolveAvInlineByteBudgetForMime(fileType.mimeType);
           const canStreamArchiveDirectly =
             isLocalRuntime &&
             this.blobService?.offloadFile !== undefined &&
@@ -674,7 +674,7 @@ export class ReadMediaFileTool implements AgentTool<ReadMediaFileInput> {
                 mimeType: fileType.mimeType,
               };
             } else {
-              const compressed = await compressAudioForModel(mediaData, fileType.mimeType, { signal });
+              const compressed = await compressAudioForModel(mediaData, fileType.mimeType, { byteBudget: inlineBudget, signal });
               const useCompressed =
                 compressed.changed && validateMediaBytesIntegrity(compressed.data, compressed.mimeType).valid;
               const finalAudioBytes = useCompressed ? compressed.data : mediaData;

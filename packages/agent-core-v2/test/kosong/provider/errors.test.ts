@@ -1138,15 +1138,29 @@ describe.each(['failed', 'error', 'sdk'] as const)('Responses classification pre
   });
 
   it.each([
-    { error: { code: 'request_too_large', type: 'invalid_request_error', message: 'request body too large' } },
-    { error: { code: 'server_error', message: 'failed to create response: status_code=413' } },
-    { error: { code: 'server_error', status: 413, message: 'upstream rejected the request body' } },
-    { error: { code: 'server_error', statusCode: 413, message: 'upstream rejected the request body' } },
-  ])('classifies a 413-semantics stream error as APIRequestTooLargeError ahead of permanent/server_error mapping: %#', async ({ error: wireError }) => {
+    { error: { code: 'request_too_large', type: 'invalid_request_error', message: 'request body too large' }, expectedStatus: 413 },
+    { error: { code: 'audio_too_large', type: 'invalid_request_error', param: 'input', message: 'The combined audio input is too large.' }, expectedStatus: 400 },
+    { error: { code: 'server_error', message: 'failed to create response: status_code=413' }, expectedStatus: 413 },
+    { error: { code: 'server_error', status: 413, message: 'upstream rejected the request body' }, expectedStatus: 413 },
+    { error: { code: 'server_error', statusCode: 413, message: 'upstream rejected the request body' }, expectedStatus: 413 },
+  ])('classifies a 413-semantics stream error as APIRequestTooLargeError ahead of permanent/server_error mapping: %#', async ({ error: wireError, expectedStatus }) => {
     const failure = await consume(new OpenAIResponsesStreamedMessage(source(wireError), true)).catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(APIRequestTooLargeError);
-    expect(failure).toMatchObject({ name: 'APIRequestTooLargeError', statusCode: 413 });
+    expect(failure).toMatchObject({ name: 'APIRequestTooLargeError', statusCode: expectedStatus });
     expect(isRetryableGenerateError(failure)).toBe(false);
+  });
+
+  it('normalizes HTTP 400 audio_too_large responses to APIRequestTooLargeError', () => {
+    const normalized = normalizeAPIStatusError(
+      400,
+      'The combined audio input is too large.',
+      'req_audio_400',
+      null,
+      null,
+      { error: { message: 'The combined audio input is too large.', type: 'invalid_request_error', param: 'input', code: 'audio_too_large' } },
+    );
+    expect(normalized).toBeInstanceOf(APIRequestTooLargeError);
+    expect(normalized.statusCode).toBe(400);
   });
 
   it.each([

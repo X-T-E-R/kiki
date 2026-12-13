@@ -104,15 +104,34 @@ function mediaStripKey(part: DegradableMediaPart): string {
   return key;
 }
 
+function findLastAssistantIndexFrom(messages: readonly ContextMessage[], startIndex: number): number {
+  for (let index = messages.length - 1; index >= startIndex; index -= 1) {
+    if (messages[index]?.role === 'assistant') return index;
+  }
+  return -1;
+}
+
+function isProtectedCurrentTurnMessage(
+  messages: readonly ContextMessage[],
+  index: number,
+  turnStart: number,
+  lastAssistant: number,
+): boolean {
+  if (index < turnStart) return false;
+  if (messages[index]?.role !== 'tool') return true;
+  return lastAssistant < 0 || index > lastAssistant;
+}
+
 export function captureMediaStripSnapshot(
   messages: readonly ContextMessage[],
   currentTurnId?: number,
 ): MediaStripSnapshot {
   const boundary = findCurrentTurnStartIndex(messages, currentTurnId);
+  const lastAssistant = findLastAssistantIndexFrom(messages, boundary);
   const keys = new Set<string>();
   let partCount = 0;
   for (const [index, message] of messages.entries()) {
-    if (index >= boundary) break;
+    if (isProtectedCurrentTurnMessage(messages, index, boundary, lastAssistant)) continue;
     for (const part of message.content) {
       if (!isDegradableMediaPart(part)) continue;
       partCount += 1;
@@ -133,9 +152,10 @@ export function collectCurrentTurnMediaParts(
   currentTurnId?: number,
 ): ReadonlySet<ContentPart> {
   const boundary = findCurrentTurnStartIndex(messages, currentTurnId);
+  const lastAssistant = findLastAssistantIndexFrom(messages, boundary);
   const parts = new Set<ContentPart>();
   for (const [index, message] of messages.entries()) {
-    if (index < boundary) continue;
+    if (!isProtectedCurrentTurnMessage(messages, index, boundary, lastAssistant)) continue;
     for (const part of message.content) {
       if (isDegradableMediaPart(part)) parts.add(part);
     }

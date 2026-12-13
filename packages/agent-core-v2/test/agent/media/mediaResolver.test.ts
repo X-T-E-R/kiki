@@ -2028,4 +2028,40 @@ describe('AgentMediaResolverService openai_responses audio contract', () => {
     expect(runner.mock.calls.filter(([cmd]) => cmd.includes('ffprobe'))).toHaveLength(1);
     expect(runner.mock.calls.filter(([cmd]) => !cmd.includes('ffprobe'))).toHaveLength(0);
   });
+
+  it('compresses uncompressed WAV files over 1 MiB even when below the 12 MiB generic AV budget', async () => {
+    const bigWav = Buffer.concat([VALID_WAV_BYTES, Buffer.alloc(2 * 1024 * 1024, 0x00)]);
+    const runner = controlledRunner({
+      durationText: '60\n',
+      pass1Bytes: validMp3Padded(120 * 1024),
+    });
+    setConfiguredAvCompressRunner(runner);
+    const media = {
+      ...stubMediaStore(),
+      open: vi.fn(async (_id: string, variant?: 'wav') => variant === undefined ? {
+        name: 'recording.wav', mediaType: 'audio/wav', size: bigWav.length,
+        stream: async function* () { yield bigWav; },
+      } : undefined),
+    };
+    const service = resolver(new Map(), undefined, media);
+    const message: Message = {
+      role: 'user',
+      toolCalls: [],
+      content: [{ type: 'audio_url', audioUrl: { url: buildKimiFileUrl(FILE_ID), name: 'recording.wav' } }],
+    };
+
+    const result = firstPart(await service.resolve([message], responsesRequester()));
+
+    expect(result).toEqual({
+      type: 'audio_url',
+      audioUrl: {
+        url: `data:audio/mpeg;base64,${validMp3Padded(120 * 1024).toString('base64')}`,
+        name: 'recording.wav',
+        mimeType: 'audio/mpeg',
+        size: 120 * 1024,
+        durationSeconds: 60,
+      },
+    });
+    expect(runner.mock.calls.filter(([cmd]) => !cmd.includes('ffprobe')).length).toBeGreaterThanOrEqual(1);
+  });
 });

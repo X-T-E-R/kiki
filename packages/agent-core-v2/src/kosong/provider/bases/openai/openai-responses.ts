@@ -17,6 +17,8 @@ import {
   isAbortError,
   isContextOverflowErrorCode,
   isContextOverflowStatusError,
+  isRequestTooLargeErrorCode,
+  isRequestTooLargeStatusError,
   isStructuredQuotaExhaustedCode,
   markProviderEventError,
   normalizeAPIStatusError,
@@ -383,6 +385,7 @@ function readEmbeddedStatusCode(message: string): number | undefined {
 }
 
 function isPermanentResponsesRequestError(code: unknown, type: unknown): boolean {
+  if (typeof code === 'string' && isRequestTooLargeErrorCode(code)) return false;
   return code === 'invalid_encrypted_content'
     || (type === 'invalid_request_error' && code !== 'invalid_request' && code !== 'rate_limit_exceeded');
 }
@@ -474,8 +477,10 @@ function errorFromOpenAIResponsesEvent(
   if (isStructuredQuotaExhaustedCode(code) || isStructuredQuotaExhaustedCode(rawType)) {
     return withEventDetails(new APIProviderQuotaExhaustedError(fullMessage, requestId, retryAfterMs, traceId));
   }
-  if (code === 'request_too_large' || tooLarge) {
-    return withEventDetails(new APIRequestTooLargeError(413, fullMessage, requestId, retryAfterMs, traceId));
+  if (isRequestTooLargeErrorCode(code) || tooLarge || isRequestTooLargeStatusError(status, message)) {
+    return withEventDetails(
+      new APIRequestTooLargeError(tooLarge || code === 'request_too_large' ? 413 : status, fullMessage, requestId, retryAfterMs, traceId),
+    );
   }
   if (isPermanentResponsesRequestError(code, rawType)) {
     return withEventDetails(new APIStatusError(400, fullMessage, requestId, retryAfterMs, traceId));
