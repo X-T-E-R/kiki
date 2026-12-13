@@ -121,7 +121,7 @@ export function renderUserInputSinceNotes(input: RelayInput) {
   let remainingChars = 10_000;
   let omittedPointer = '';
   for (const message of users.toReversed()) {
-    const full = originalHumanText(message)!.trim();
+    const full = normalizeReviewKey(originalHumanText(message)!);
     const excerpt = sliceUtf16(full, 0, 600);
     const pointer = historyPointer(input, sourceOf(message), sliceUtf16(excerpt, 0, 60));
     const turn = message.source?.turnId === undefined ? 'unknown' : `t${message.source.turnId}`;

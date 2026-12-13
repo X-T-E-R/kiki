@@ -151,7 +151,7 @@ describe('relay-v1 zero-model contract', () => {
   });
 
   it('preserves direct reads for displaced multiline instructions until the handoff is reviewed', () => {
-    const previous = { ...user('Before launch:\nCheck the signed approval.'), source: { turnId: 1, stepId: 't1.1' } };
+    const previous = { ...user('Before launch:\n## Release rules\nCheck the signed approval.'), source: { turnId: 1, stepId: 't1.1' } };
     const latest = { ...user('Wait for the reviewer.'), source: { turnId: 2 } };
     const receipts = Array.from({ length: 16 }, (_, index) => user('evidence '.repeat(100),
       { kind: 'agent_message', messageId: `m${index}`, senderAgentId: 'child', senderTaskName: 'work' }));
