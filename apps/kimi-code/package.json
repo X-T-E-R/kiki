@@ -1,6 +1,6 @@
 {
   "name": "@kiki/cli",
-  "version": "0.7.5",
+  "version": "0.7.6",
   "description": "Kiki (kiki-agent) — Multi-Model AI Agent Workbench (Desktop GUI, TUI, and Web UI on one shared local daemon)",
   "license": "MIT",
   "author": "Moonshot AI",
