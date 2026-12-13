@@ -5313,6 +5313,79 @@ describe('SessionController transcript authority', () => {
     } finally { controller.close(); }
   });
 
+  it('keeps the second client’s authoritative branch order across a delayed move receipt and later publications', async () => {
+    const { controller, client, flushAll } = await openTranscriptController();
+    const branch = 'branch-a';
+    const queued = (promptId: string, queuePosition: number) => ({
+      promptId, queuePosition, userMessageId: `m-${promptId}`, status: 'queued' as const, createdAt: FIXED_AT,
+      content: [{ type: 'text', text: promptId }],
+    });
+    const readOrder = () => {
+      const state = controller.getAgentState(branch);
+      const queueIndex = resolveModelSwitchQueueIndex('s', 1, state.queuedPromptMeta);
+      return { queueIndex, rows: mergeSessionQueueRows(queuedPromptPreviews(state), [{ operationId: 's', queueIndex }]) };
+    };
+    try {
+      controller.handleTranscript(resetEvent(branch, emptySnapshot({
+        prompts: [queued('p', 0), queued('q', 2)], meta: { modelSwitchQueuePositions: { s: 1 } },
+      }), 1));
+      flushAll();
+      const original = readOrder();
+      expect(original).toEqual({ queueIndex: 1, rows: [
+        { kind: 'message', promptId: 'p' }, { kind: 'modelSwitch', operationId: 's' }, { kind: 'message', promptId: 'q' },
+      ] });
+      const delayed = deferred<{ queued_prompt_ids: string[] }>();
+      client.movePrompt.mockReturnValueOnce(delayed.promise);
+      const move = controller.moveQueued('q', 0, branch);
+      controller.handleTranscript(opsEvent(branch, [
+        { op: 'prompt.upsert', prompt: queued('q', 0) }, { op: 'prompt.upsert', prompt: queued('p', 1) },
+        { op: 'meta.merge', meta: { modelSwitchQueuePositions: { s: 2 } } },
+      ], 2));
+      flushAll();
+      expect(readOrder().queueIndex).toBe(2);
+      controller.handleTranscript(opsEvent(branch, [
+        { op: 'prompt.upsert', prompt: queued('p', 0) }, { op: 'prompt.upsert', prompt: queued('q', 2) },
+        { op: 'meta.merge', meta: { modelSwitchQueuePositions: { s: 1 } } },
+      ], 3));
+      flushAll();
+      expect(readOrder()).toEqual(original);
+      delayed.resolve({ queued_prompt_ids: ['q', 'p', '\u0000model-switch:s'] });
+      await move;
+      const afterReceipt = readOrder();
+      controller.handleTranscript(opsEvent(branch, [{ op: 'meta.merge', meta: { activity: 'idle' } }], 4));
+      flushAll();
+      expect([afterReceipt, readOrder()]).toEqual([original, original]);
+    } finally { controller.close(); }
+  });
+
+  it('keeps an acknowledged canonical branch cancellation out of reads and subsequent projections before the WS abort', async () => {
+    const { controller, flushAll } = await openTranscriptController();
+    const branch = 'branch-a';
+    try {
+      for (const agentId of ['main', branch]) {
+        controller.handleTranscript(resetEvent(agentId, emptySnapshot({
+          prompts: [{ promptId: 'p', userMessageId: 'm', status: 'queued', queuePosition: 0, createdAt: FIXED_AT,
+            content: [{ type: 'text', text: agentId }] }], meta: { modelSwitchQueuePositions: { s: 1 } },
+        }), 1));
+      }
+      flushAll();
+      const read = () => controller.readQueuedPromptContent('p', undefined, branch);
+      expect(await read()).toEqual([{ type: 'text', text: branch }]);
+      expect(await controller.abortPrompt('p', branch)).toBe(true);
+      const afterAbort = await read();
+      controller.handleTranscript(opsEvent(branch, [{ op: 'meta.merge', meta: { activity: 'idle' } }], 2));
+      flushAll();
+      const state = controller.getAgentState(branch);
+      expect({ afterAbort, afterPublication: await read(), ids: state.queuedPromptIds, previews: queuedPromptPreviews(state),
+        switchIndex: resolveModelSwitchQueueIndex('s', 1, state.queuedPromptMeta) }).toEqual({
+        afterAbort: undefined, afterPublication: undefined, ids: [], previews: [], switchIndex: 0,
+      });
+      expect(state.blocks).not.toContainEqual(expect.objectContaining({ promptId: 'p' }));
+      expect(await controller.readQueuedPromptContent('p')).toEqual([{ type: 'text', text: 'main' }]);
+      expect(resolveModelSwitchQueueIndex('s', 1, controller.getState().queuedPromptMeta)).toBe(1);
+    } finally { controller.close(); }
+  });
+
   it('moves a queued prompt through the transport and applies the returned order immediately', async () => {
     const { controller, client, flushAll } = await openTranscriptController();
     controller.handleTranscript(asTranscriptEvent({

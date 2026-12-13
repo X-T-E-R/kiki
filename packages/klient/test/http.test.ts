@@ -835,6 +835,28 @@ describe('http transport', () => {
     await klient.close();
   });
 
+  it.each([createKlient, createLiteKlient])('rejects invalid agent targets before dispatching rewrites or queue commands', async (create) => {
+    const fetchMock = vi.fn<typeof fetch>().mockRejectedValue(new Error('unexpected dispatch'));
+    const klient = create({ endpoint: 'http://example.test', fetch: fetchMock });
+    const commands = klient.session('same').commands;
+    const content = [{ type: 'text' as const, text: 'edited' }];
+    const body = { expected_cursor: { seq: 7, epoch: 'epoch' }, operation_id: 'op' };
+    try {
+      for (const id of ['..', '.', '', ' ', ' main ', 'a/b', 'a\\b', 'x\u0000y', 'x\ny', 'x\u007Fy', '%2e%2e', '.%2E', '..%2fmain']) {
+        const results = await Promise.allSettled([
+          commands.edit('m', { ...body, content }, id), commands.regenerate('m', body, id),
+          commands.submit({ content, agent_id: id, delivery_mode: 'queue' }),
+          commands.move('p', { target_index: 0 }, id), commands.replace('p', { content }, id),
+          commands.timing('p', { append_timing: 'agent_idle' }, id), commands.hold('p', { held: true }, id),
+          commands.abort('p', id, true), commands.abort('p', id), commands.steer('p', id),
+          commands.steerPrompts({ agent_id: id, prompt_ids: ['p'] }),
+        ]);
+        expect(results.every(result => result.status === 'rejected')).toBe(true);
+        expect(fetchMock.mock.calls.map(([url]) => url instanceof URL ? url.href : url), JSON.stringify(id)).toEqual([]);
+      }
+    } finally { await klient.close(); }
+  });
+
   it.each([createKlient, createLiteKlient])('never retries a scoped rewrite against an inherited main message', async (create) => {
     const fetchMock = vi.fn(async (_url: Parameters<typeof fetch>[0], _options?: RequestInit) =>
       jsonResponse({ code: 40403, msg: 'unsupported route', data: null, request_id: 'r-missing' }));

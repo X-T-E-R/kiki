@@ -9,8 +9,21 @@ export class AgentPromptQueue {
   readonly receipts = new Map<string, PromptItem>();
   readonly steerContents = new Map<string, readonly MessageContent[]>();
   readonly timingWrites = new Map<string, symbol>();
+  private pendingMove?: symbol;
+
+  beginMove(): symbol {
+    this.pendingMove = Symbol();
+    return this.pendingMove;
+  }
+
+  invalidateMove(ops?: readonly TranscriptOperation[]): void {
+    if (this.pendingMove === undefined) return;
+    if (ops === undefined || ops.some(op => op.op === 'reset' || op.op === 'prompt.upsert' ||
+      (op.op === 'meta.merge' && op.meta.modelSwitchQueuePositions !== undefined))) this.pendingMove = undefined;
+  }
 
   clear(): void {
+    this.invalidateMove();
     this.receipts.clear();
     this.steerContents.clear();
     this.timingWrites.clear();
@@ -56,7 +69,9 @@ export class AgentPromptQueue {
   }
 
   /** The move receipt is a complete shared drain order, not an array of message indices. */
-  move(view: SessionViewState, store: AgentTranscript, order: readonly string[]): SessionViewState {
+  move(view: SessionViewState, store: AgentTranscript, order: readonly string[], write: symbol): SessionViewState {
+    if (write !== this.pendingMove) return view;
+    this.pendingMove = undefined;
     const queuedPromptMeta: Record<string, QueuedPromptMeta> = {};
     const queuedPromptIds: string[] = [];
     for (const [queuePosition, id] of order.entries()) {
@@ -75,6 +90,7 @@ export class AgentPromptQueue {
   }
 
   remove(view: SessionViewState, store: AgentTranscript, promptId: string): SessionViewState {
+    this.invalidateMove();
     const position = view.queuedPromptMeta[promptId]?.queuePosition;
     const queuedPromptMeta: Record<string, QueuedPromptMeta> = {};
     for (const [id, meta] of Object.entries(view.queuedPromptMeta)) {
@@ -82,7 +98,7 @@ export class AgentPromptQueue {
       queuedPromptMeta[id] = position !== undefined && meta.queuePosition !== undefined && meta.queuePosition > position
         ? { ...meta, queuePosition: meta.queuePosition - 1 } : meta;
     }
-    this.applyPositions(store, queuedPromptMeta);
+    this.applyPositions(store, queuedPromptMeta, promptId);
     return { ...view, version: view.version + 1, queuedPromptMeta,
       queuedPromptIds: view.queuedPromptIds.filter(id => id !== promptId),
       blocks: view.blocks.filter(block => !(block.kind === 'user' && block.promptId === promptId && block.promptStatus === 'queued' && block.turnId === undefined)),
@@ -91,9 +107,16 @@ export class AgentPromptQueue {
 
   // Keep the new slots through unrelated transcript publications. The next
   // canonical queue op or reset owns them again; never synthesize switch prompts.
-  private applyPositions(store: AgentTranscript, meta: Readonly<Record<string, QueuedPromptMeta>>): void {
+  private applyPositions(store: AgentTranscript, meta: Readonly<Record<string, QueuedPromptMeta>>, abortedId?: string): void {
     const switches = new Map<string, number>();
     const ops: TranscriptOperation[] = [];
+    const aborted = abortedId === undefined ? undefined : store.getPrompt(abortedId);
+    if (aborted?.status === 'queued') {
+      ops.push({ op: 'prompt.upsert', prompt: {
+        ...aborted, status: 'aborted', abortedBeforeStart: true, queuePosition: undefined,
+        deliveryReason: undefined, detailRef: undefined, contentRefs: undefined,
+      } });
+    }
     for (const [id, { queuePosition }] of Object.entries(meta)) {
       if (isModelSwitchQueueId(id)) {
         if (queuePosition !== undefined) switches.set(modelSwitchOperationIdFromQueueId(id), queuePosition);

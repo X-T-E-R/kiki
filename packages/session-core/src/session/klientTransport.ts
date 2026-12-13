@@ -9,6 +9,7 @@ import {
   setSessionBranchToolsLockRequestSchema,
 } from '@kiki/protocol';
 import { RPCError, type SessionCommandsFacade } from '@kiki/klient/session-view';
+import { isPlainAgentId } from '@kiki/transcript';
 import { ApiError, type SessionTransport } from '../transport';
 
 export interface SessionCommandClient {
@@ -40,7 +41,8 @@ export function createSessionTransport(klient: SessionCommandClient): SessionTra
     }
   };
   const commands = (id: string) => klient.session(id).commands;
-  const active = <T>(id: string, operation: () => Promise<T>): Promise<T> => run(async (assertCurrent) => {
+  const active = <T>(id: string, operation: () => Promise<T>, agentId?: string): Promise<T> => run(async (assertCurrent) => {
+    if (agentId !== undefined && !isPlainAgentId(agentId)) throw new RPCError(40001, 'agentId must be a plain agent id');
     const resumed = await klient.session(id).resume();
     assertCurrent();
     if (!resumed) throw new RPCError(40401, `session ${id} does not exist`);
@@ -53,8 +55,8 @@ export function createSessionTransport(klient: SessionCommandClient): SessionTra
     // view must not turn a typed message into a permanently disabled send.
     submitPrompt: (id, body) => run(() => commands(id).submit(body)),
 
-    editMessage: (id, target, body, agentId) => active(id, () => commands(id).edit(target, editMessageRequestSchema.parse(body), agentId)),
-    regenerateMessage: (id, target, body, agentId) => active(id, () => commands(id).regenerate(target, regenerateMessageRequestSchema.parse(body), agentId)),
+    editMessage: (id, target, body, agentId) => active(id, () => commands(id).edit(target, editMessageRequestSchema.parse(body), agentId), agentId),
+    regenerateMessage: (id, target, body, agentId) => active(id, () => commands(id).regenerate(target, regenerateMessageRequestSchema.parse(body), agentId), agentId),
     forkSession: (id, body) => run(() => commands(id).fork(forkSessionRequestSchema.parse(body))),
     createBranch: (id, body) => run(() => commands(id).branch(createSessionBranchRequestSchema.parse(body))),
     foldBranch: (id, body) => run(() => commands(id).foldBranch(foldSessionBranchRequestSchema.parse(body))),
@@ -67,8 +69,8 @@ export function createSessionTransport(klient: SessionCommandClient): SessionTra
     replacePrompt: (id, target, body, agentId) => run(() => commands(id).replace(target, body, agentId)),
     timingPrompt: (id, target, body, agentId) => run(() => commands(id).timing(target, body, agentId)),
     holdPrompt: (id, target, body, agentId) => run(() => commands(id).hold(target, body, agentId)),
-    steerPrompt: (id, target, agentId) => active(id, () => commands(id).steer(target, agentId)),
-    steerPrompts: (id, body) => active(id, () => commands(id).steerPrompts(body)),
+    steerPrompt: (id, target, agentId) => active(id, () => commands(id).steer(target, agentId), agentId),
+    steerPrompts: (id, body) => active(id, () => commands(id).steerPrompts(body), body.agent_id),
     resolveApproval: (id, target, body) => active(id, () => commands(id).approve(target, body)),
     resolveQuestion: (id, target, body) => active(id, () => commands(id).answer(target, body)),
     dismissQuestion: (id, target) => active(id, () => commands(id).dismiss(target)),

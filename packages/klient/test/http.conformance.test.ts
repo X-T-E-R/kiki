@@ -29,6 +29,9 @@ import { ISessionInteractionService } from '@kiki/agent-core-v2/session/interact
 import { ISessionMetadata } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetadata';
 
 import { startServer } from '../../kap-server/src/start.js';
+import * as snapshotReads from '../../kap-server/src/routes/snapshot.js';
+import { SessionController } from '../../session-core/src/session/sessionController.js';
+import { createSessionTransport } from '../../session-core/src/session/klientTransport.js';
 import { createKlient, HttpChannel } from '../src/transports/http/index.js';
 import { defineKlientConformance } from './helpers/conformance.js';
 import { TEST_CLIENT_IDENTITY } from './helpers/engine.js';
@@ -66,7 +69,7 @@ defineKlientConformance('http', async () => {
 describe('branch conversation commands', () => {
   const fixture = usePromptFixture();
 
-  it('mutates a native branch queue and rewrites only its local message through KAP', async () => {
+  it('mutates a native branch queue and rewrites only its local message during KAP ordered-view bootstrap', async () => {
     const server = fixture.server!;
     const klient = createKlient({ endpoint: fixture.base, token: server.localOwnerToken });
     const gate = promiseGate<void>();
@@ -101,12 +104,62 @@ describe('branch conversation commands', () => {
       for (const p of ['p', 'q']) await commands.abort(p, agentId, true);
       gate.resolve();
       await vi.waitFor(() => expect(session.accessor.get(ISessionActivityView).state().busy).toBe(false), { timeout: 5000 });
-      const { as_of_seq: seq, epoch } = await view.snapshot();
-      const input = { content, operation_id: 'scoped-edit', expected_cursor: { seq, epoch } };
-      const edited = await commands.edit(first.user_message_id, input, agentId);
-      expect(edited).toMatchObject({ agent_id: agentId, prompt_id: 'scoped-edit', user_message_id: first.user_message_id, content });
-      expect(await commands.edit(first.user_message_id, input, agentId)).toEqual(edited);
-      expect((await view.transcript.page({ agentId: 'main' })).items).toEqual([]);
+      const controller = new SessionController(createSessionTransport(klient), view, id);
+      const shellGate = promiseGate<void>();
+      const readShell = snapshotReads.assembleBrowseSnapshot;
+      const shell = vi.spyOn(snapshotReads, 'assembleBrowseSnapshot').mockImplementationOnce(async (...args) => {
+        const snapshot = await readShell(...args);
+        await shellGate.promise;
+        return snapshot;
+      });
+      const signals = vi.spyOn(controller, 'handleSignal');
+      const subscribe = vi.spyOn(view, 'subscribe');
+      try {
+        controller.retainAgentView('main', 'main', 'delta');
+        controller.retainAgentView('branch', agentId, 'delta');
+        const opening = controller.open();
+        const resets = (target: string) => signals.mock.calls.flatMap(([signal]) => signal.type === 'transcript' &&
+          signal.event.type === 'transcript.reset' && signal.event.agent_id === target ? [signal.event.cursor] : []);
+        await vi.waitFor(() => {
+          expect(resets('main')).toHaveLength(1);
+          expect(resets(agentId)).toHaveLength(1);
+          expect(controller.getState().transcriptReady).toBe(true);
+          expect(controller.getAgentState(agentId).transcriptReady).toBe(true);
+        }, { timeout: 5000 });
+        expect(shell).toHaveBeenCalledOnce();
+        expect(signals.mock.calls.some(([signal]) => signal.type === 'snapshot')).toBe(false);
+        const mainReadiness: boolean[] = [];
+        controller.subscribe(() => { mainReadiness.push(controller.getState().transcriptReady); });
+        const { as_of_seq: seq, epoch } = await view.snapshot();
+        const input = { content, operation_id: 'scoped-edit', expected_cursor: { seq, epoch } };
+        const edited = await commands.edit(first.user_message_id, input, agentId);
+        expect(edited).toMatchObject({ agent_id: agentId, prompt_id: 'scoped-edit', user_message_id: first.user_message_id, content });
+        await vi.waitFor(() => {
+          expect(resets(agentId).length).toBeGreaterThan(1);
+          expect(signals.mock.calls.some(([signal]) => signal.type === 'resyncRequired')).toBe(true);
+        }, { timeout: 5000 });
+        shellGate.resolve();
+        await opening;
+        await vi.waitFor(() => { expect(subscribe.mock.calls.length).toBeGreaterThan(1); }, { timeout: 5000 });
+        const events = signals.mock.calls.map(([signal]) => signal);
+        expect(events.filter(signal => signal.type === 'historyRewritten' || signal.type === 'resyncRequired'))
+          .toEqual([expect.objectContaining({ type: 'historyRewritten', agentId }), expect.objectContaining({ type: 'resyncRequired', reason: 'history_rewritten' })]);
+        expect(subscribe.mock.calls[1]![0].transcriptSince).toEqual({ main: resets('main')[0] });
+        expect(resets(agentId)[1]?.epoch).not.toBe(resets(agentId)[0]?.epoch);
+        await vi.waitFor(() => {
+          expect(signals.mock.calls.some(([signal]) => signal.type === 'ready')).toBe(true);
+          expect(controller.getAgentState(agentId).blocks).toContainEqual(expect.objectContaining({ kind: 'user', text: 'edited' }));
+          expect(controller.getAgentState(agentId).transcriptReady).toBe(true);
+          expect(controller.getState().transcriptReady).toBe(true);
+        }, { timeout: 5000 });
+        expect(mainReadiness).not.toContain(false);
+        expect(await commands.edit(first.user_message_id, input, agentId)).toEqual(edited);
+        expect((await view.transcript.page({ agentId: 'main' })).items).toEqual([]);
+      } finally {
+        shellGate.resolve();
+        shell.mockRestore();
+        controller.close();
+      }
     } finally {
       gate.resolve();
       await klient.close();

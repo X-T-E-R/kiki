@@ -2514,7 +2514,7 @@ export class SessionController {
     const cursorsAtStart = rewrite ? new Map([...this.timelines.values()].map(({ agentId, cursor }) => [agentId, cursor])) : undefined;
     try {
       const snapshot = options.prefetchedSnapshot ?? await this.readSnapshot();
-      if (this.closed || attachment !== this.viewAttachment) return;
+      if (this.closed || attachment !== this.viewAttachment || (scoped && this.rewriteResyncQueued)) return;
       for (const { agentId } of this.storeTimelines) {
         if (!affected(agentId)) continue;
         this.bumpHistoryGeneration(agentId);
@@ -3345,6 +3345,7 @@ export class SessionController {
       this.setDetailLoad(agentId, key, undefined);
     }
     const timeline = this.timeline(agentId);
+    timeline.queue.invalidateMove();
     const previousKind = this.viewOf(agentId).historyCoverageKind;
     const window = this.resetWindow(timeline, store, snapshot, coverage, cursor, grade);
     store.apply([{ op: 'reset', agentId, snapshot: { ...snapshot, items: window.incoming }, coverage, grade: grade === 'off' ? undefined : grade, read }]);
@@ -4719,7 +4720,12 @@ export class SessionController {
     const pending = this.pendingTranscriptBatches.get(agentId);
     const last = pending?.cursor ?? this.timelines.get(agentId)?.cursor;
     if (last?.epoch !== undefined && cursor.epoch !== undefined && cursor.epoch !== last.epoch) {
-      if (this.shell.resyncError?.retryable !== false) void this.resync();
+      // The first op from a rewritten journal can precede its reset and notice.
+      if (this.shell.resyncError?.retryable !== false && !this.rewriteTargets.has(agentId)) {
+        this.timeline(agentId).queue.invalidateMove();
+        this.rewriteTargets.add(agentId);
+        void this.resync({ rewrite: true });
+      }
       return;
     }
     const seenThrough = pending === undefined ? last?.seq : Math.max(pending.cursor.seq, pending.throughSeq);
@@ -4963,6 +4969,7 @@ export class SessionController {
   }
 
   private applyAgentTranscriptOps(agentId: string, store: AgentTranscript, ops: readonly TranscriptOperation[]) {
+    this.timeline(agentId).queue.invalidateMove(ops);
     const removed = new Set<string>();
     for (const op of ops) if (op.op === 'items.remove') for (const id of op.ids) removed.add(id);
     const planned: { key: string; turnId: string }[] = [];
@@ -5857,9 +5864,10 @@ export class SessionController {
       if (error instanceof ApiError && error.code === API_CODES.PROMPT_NOT_FOUND) return { aborted: false };
       throw error;
     });
+    if (this.pendingTranscriptBatches.has(agentId) || this.pendingTranscriptAgents.has(agentId)) this.flushFrames();
     this.clearPendingSteer(agentId, promptId);
     forgetUnconfirmedSubmission(this.submissionKey, promptId, agentId);
-    const { queue } = this.timeline(agentId);
+    const { queue, store } = this.timeline(agentId);
     queue.receipts.delete(promptId);
     queue.timingWrites.delete(promptId);
     const key = JSON.stringify([agentId, promptId]);
@@ -5870,7 +5878,7 @@ export class SessionController {
       return false;
     }
     const view = this.viewOf(agentId);
-    if (view.queuedPromptIds.includes(promptId)) {
+    if (view.queuedPromptIds.includes(promptId) || store?.getPrompt(promptId)?.status === 'queued') {
       this.publishView(agentId, queue.remove(view, this.ensureAgentTranscript(agentId), promptId));
     }
     await this.refreshPrompts();
@@ -5924,9 +5932,12 @@ export class SessionController {
 
   async moveQueued(promptId: string, targetIndex: number, agentId = MAIN_AGENT_ID): Promise<void> {
     assertSessionWritable(this.shell);
-    const result = await this.client.movePrompt(this.sessionId, promptId, { target_index: targetIndex }, ...branchTarget(agentId));
+    if (this.pendingTranscriptBatches.has(agentId) || this.pendingTranscriptAgents.has(agentId)) this.flushFrames();
     const { queue } = this.timeline(agentId);
-    this.publishView(agentId, queue.move(this.viewOf(agentId), this.ensureAgentTranscript(agentId), result.queued_prompt_ids));
+    const write = queue.beginMove();
+    const result = await this.client.movePrompt(this.sessionId, promptId, { target_index: targetIndex }, ...branchTarget(agentId));
+    if (this.closed || !this.flushPendingTranscriptBatch(agentId)) return;
+    this.publishView(agentId, queue.move(this.viewOf(agentId), this.ensureAgentTranscript(agentId), result.queued_prompt_ids, write));
   }
 
   /**
