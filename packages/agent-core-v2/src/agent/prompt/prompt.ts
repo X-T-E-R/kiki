@@ -216,6 +216,7 @@ export function reservePrompt(service: IAgentPromptService, promptId?: string, d
 export const promptRetry = Symbol('promptRetry');
 
 export interface PromptRetryHook {
+  recordDelivery(promptId: string, fingerprint: string, delivery: Pick<import('./promptOps').PromptRetryReceipt, 'status' | 'deliveryState' | 'deliveryReason'>): Promise<void>;
   lookup(promptId: string, fingerprint: string): Promise<import('./promptOps').PromptRetryReceipt | undefined>;
   commit(promptId: string, fingerprint: string, receipt: import('./promptOps').PromptRetryReceipt): Promise<void>;
   run<T>(promptId: string, fingerprint: string, operation: () => Promise<T>): Promise<T>;

@@ -175,11 +175,14 @@ function promptPayloadFingerprint(payload: z.infer<typeof promptSubmissionSchema
 }
 
 function projectPromptRetryReceipt(id: string, receipt: import('@kiki/agent-core-v2').PromptRetryReceipt, fallbackContent: z.infer<typeof promptSubmissionSchema>['content']) {
+  const replacements = new Map(receipt.resolvedParts?.map(({ index, content }) => [index, projectPromptContentParts(content)]));
+  const content = receipt.message !== undefined
+    ? projectPromptContentParts(receipt.message.content.slice(bundledSkillActivations(receipt.message.origin).length))
+    : fallbackContent.flatMap((part, index) => replacements.get(index) ?? [part]);
   return promptSubmitResultSchema.parse({
     prompt_id: id, user_message_id: receipt.userMessageId ?? id, status: receipt.status,
-    origin: receipt.message?.origin,
-    content: receipt.message === undefined ? fallbackContent : projectPromptContentParts(
-      receipt.message.content.slice(bundledSkillActivations(receipt.message.origin).length)),
+    origin: receipt.message?.origin ?? receipt.origin, content,
+    delivery_state: receipt.deliveryState, delivery_reason: receipt.deliveryReason,
     created_at: receipt.createdAt, append_timing: receipt.appendTiming, revision: receipt.revision,
   });
 }
@@ -1020,11 +1023,22 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
           ));
         }
         const resolvedContent = preparedMedia === undefined ? submittedContent : preparedMedia.content;
+        const parts = contentToCoreParts(resolvedContent);
+        retryContentRanges = preparedMedia?.sourceRanges;
+        if (parts.length !== resolvedContent.length && retryContentRanges !== undefined) {
+          let skipped = 0;
+          retryContentRanges = retryContentRanges.map(({ index, start, end }) => {
+            const first = start - skipped;
+            const length = contentToCoreParts(resolvedContent.slice(start, end)).length;
+            skipped += end - start - length;
+            return { index, start: first, end: first + length };
+          });
+        }
         reservation = reservePrompt(resolved.prompt, req.body.prompt_id, retryPromptId !== undefined || req.query.receipt === 'true', retryFingerprint, {
           waitForLaunch: req.query.receipt === 'true' || ingressExecution !== undefined || effectiveDeliveryMode === 'steer' ? false : undefined,
           nativeSteer: effectiveDeliveryMode === 'steer' && (resolved.profile.data().executorId ?? 'native') === 'native'
             ? { turnId: steerTarget?.turnId, preemptForeground: req.body.preempt_foreground } : undefined,
-          contentRanges: preparedMedia?.sourceRanges,
+          contentRanges: retryContentRanges,
           parentReceiptManaged: resolved.agentId !== MAIN_AGENT_ID,
         });
 
@@ -1080,7 +1094,6 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
             }
           }
         }
-        const parts = contentToCoreParts(resolvedContent);
         await ingressExecution?.beforeSubmit();
         const admission = await subphase('admit_run', () => admitPromptRun(core, session, resolved, reservation!));
         try {
@@ -1234,7 +1247,15 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
             delivery_reason: handle?.deliveryReason };
         };
         const result = retryPromptId === undefined || retryFingerprint === undefined ? await submitAndDeliver()
-          : await promptRetryFor(resolved.prompt).run(retryPromptId, retryFingerprint, submitAndDeliver);
+          : await promptRetryFor(resolved.prompt).run(retryPromptId, retryFingerprint, async () => {
+              const delivered = await submitAndDeliver();
+              if (!replayedSubmission && req.body.delivery_mode === undefined && effectiveDeliveryMode === 'steer') {
+                await promptRetryFor(resolved.prompt).recordDelivery(retryPromptId, retryFingerprint, {
+                  status: delivered.status, deliveryState: delivered.delivery_state, deliveryReason: delivered.delivery_reason,
+                });
+              }
+              return delivered;
+            });
         if (req.body.wait === true) {
           const contextMemory = resolved.accessor.get(IAgentContextMemoryService);
           const turnResult = waitObserver !== undefined && submittedHandle !== undefined

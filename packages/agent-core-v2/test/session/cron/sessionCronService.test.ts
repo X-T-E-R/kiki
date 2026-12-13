@@ -58,7 +58,7 @@ function fixture(options: { cronConfig?: Record<string, unknown>; enqueueCron?: 
       kind: LifecycleScope.Agent, id: 'main', dispose: () => {},
       accessor: { get: <T,>(id: ServiceIdentifier<T>): T => {
         if (id === IAgentPromptService as ServiceIdentifier<T>) return { enqueueCron: options.enqueueCron } as T;
-        if ((id as unknown as { serviceName?: string }) === IEventDispatcher as unknown as { serviceName?: string }) return {
+        if (id === IEventDispatcher as ServiceIdentifier<T>) return {
           dispatch: async () => {},
           hooks: { onDidRestore: { register: (_name: string, hook: (ctx: unknown, next: () => Promise<void>) => Promise<void>) => { restoreHooks.push(hook); return { dispose: () => {} }; } } },
         } as T;

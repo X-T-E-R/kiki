@@ -123,7 +123,7 @@ export class PersistedModelSwitchReader {
   }
 
   private projectSwitches(state: ReadState) {
-    return [...state.switches.values()].map((entry) => ({
+    return [...state.switches.entries.values()].map((entry) => ({
       ...entry,
       queueIndex: state.queue.order.indexOf(`${PREFIX}${entry.input.operationId}`),
     }));
@@ -223,10 +223,10 @@ export class PersistedModelSwitchReader {
       signal,
     );
     if (decoded === undefined) return undefined;
-    const switches = decoded.states.get(modelSwitchQueueKey.name);
+    const switches = modelSwitchQueueKey.replayable.schema.safeParse(decoded.states.get(modelSwitchQueueKey.name));
     const queue = decoded.states.get(promptQueueKey.name);
-    if (!(switches instanceof Map) || typeof queue !== 'object' || queue === null || !('order' in queue) || !Array.isArray(queue.order)) return undefined;
-    return { switches: switches as SwitchState, queue: queue as QueueState, offset: decoded.offset };
+    if (!switches.success || typeof queue !== 'object' || queue === null || !('order' in queue) || !Array.isArray(queue.order)) return undefined;
+    return { switches: switches.data, queue: queue as QueueState, offset: decoded.offset };
   }
 
   private fold(state: ReadState, bytes: Buffer) {
@@ -356,7 +356,7 @@ export class PersistedModelSwitchReader {
             if (start >= chunk.length) continue;
           }
           if (state.pending.length === 0 && !bufferContainsQueueNeedle(chunk, start)) {
-            if (chunk[chunk.length - 1] !== 10) {
+            if (chunk.at(-1) !== 10) {
               const lastNewline = chunk.lastIndexOf(10);
               const tailStart = lastNewline < start ? start : lastNewline + 1;
               const tail = chunk.subarray(tailStart);

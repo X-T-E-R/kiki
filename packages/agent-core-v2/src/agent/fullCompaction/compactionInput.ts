@@ -13,7 +13,7 @@ export function dropLeadingExchange<T extends { readonly role: string }>(
   while (start < messages.length && messages[start]!.role === 'tool') {
     start += 1;
   }
-  return messages.slice(start);
+  return start === messages.length ? messages.slice() : messages.slice(start);
 }
 
 function leadingDropUnitCost(
@@ -69,7 +69,9 @@ export function planLeadingDrop(
   while (current.length > 1 && shed < shedCap) {
     if (leadingUnitShrinkable(current, estimateText)) break;
     const unitCost = leadingDropUnitCost(current, estimateMessage);
-    current = dropLeadingExchange(current);
+    const reduced = dropLeadingExchange(current);
+    if (reduced.length === current.length) break;
+    current = reduced;
     shed += unitCost;
     let remaining = 0;
     for (const message of current) remaining += estimateMessage(message);
@@ -82,15 +84,16 @@ function tailTextWithinTokens(text: string, maxTokens: number): string {
   if (maxTokens <= 0) return '';
   let ascii = 0;
   let nonAscii = 0;
+  const codeUnitAt = text.charCodeAt.bind(text);
   let start = text.length;
   while (start > 0) {
     let i = start - 1;
-    const code = text.codePointAt(i) ?? 0;
+    const code = codeUnitAt(i);
     if (code >= 0xdc00 && code <= 0xdfff && i > 0) {
-      const high = text.codePointAt(i - 1) ?? 0;
+      const high = codeUnitAt(i - 1);
       if (high >= 0xd800 && high <= 0xdbff) i -= 1;
     }
-    const isAscii = i === start - 1 && code <= 127;
+    const isAscii = code <= 127;
     const nextAscii = ascii + (isAscii ? 1 : 0);
     const nextNonAscii = nonAscii + (isAscii ? 0 : 1);
     if (Math.ceil(nextAscii / 4) + nextNonAscii > maxTokens) break;
@@ -101,17 +104,20 @@ function tailTextWithinTokens(text: string, maxTokens: number): string {
   return text.slice(start);
 }
 
-function condenseTextToTokens(text: string, targetTokens: number): string {
-  const headBudget = Math.floor(targetTokens * 0.6);
-  const tailBudget = Math.max(1, targetTokens - headBudget);
+function omissionMarker(omitted: number): string {
+  return `\n\n[${String(omitted)} characters omitted here during compaction input preparation — the full output remains in session history]\n\n`;
+}
+
+function condenseTextToTokens(text: string, targetTokens: number, estimateText: (text: string) => number): string {
+  const available = targetTokens - estimateText(omissionMarker(text.length));
+  const headBudget = Math.floor(available * 0.6);
+  const tailBudget = available - headBudget;
   const head = truncateTextToTokens(text, headBudget);
   const tail = tailTextWithinTokens(text, tailBudget);
   if (head.length + tail.length >= text.length) {
     return truncateTextToTokens(text, targetTokens);
   }
-  const omitted = text.length - head.length - tail.length;
-  const marker = `\n\n[${String(omitted)} characters omitted here during compaction input preparation — the full output remains in session history]\n\n`;
-  return head + marker + tail;
+  return head + omissionMarker(text.length - head.length - tail.length) + tail;
 }
 
 function isCondensableMessage(message: ContextMessage): boolean {
@@ -156,12 +162,12 @@ export function condenseOversizedBodies(
   const replacements = new Map<string, string>();
   for (const span of spans) {
     if (excess <= 0) break;
-    const removable = span.tokens - CONDENSE_MIN_KEEP_TOKENS;
+    const removable = span.tokens - CONDENSE_MIN_KEEP_TOKENS + estimateText(messages[span.messageIndex]!.role);
     if (removable <= 0) continue;
     const shrinkBy = Math.min(excess, removable);
     const part = messages[span.messageIndex]!.content[span.partIndex]!;
     if (part.type !== 'text') continue;
-    const condensed = condenseTextToTokens(part.text, span.tokens - shrinkBy);
+    const condensed = condenseTextToTokens(part.text, span.tokens - shrinkBy, estimateText);
     const condensedTokens = estimateText(condensed);
     if (condensedTokens >= span.tokens) continue;
     excess -= span.tokens - condensedTokens;

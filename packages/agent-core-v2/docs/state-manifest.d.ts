@@ -8963,46 +8963,49 @@ export interface AgentStateSnapshot {
   'profile.emittedToolPatternWarnings': Set<string>;
   // src/agent/prompt/modelSwitchQueueOps.ts
   // replayable · durable — folds: ModelSwitchQueued, ModelSwitchQueueStatus
-  'prompt.modelSwitches': Map<string, /* QueuedModelSwitch — packages/agent-core-v2/src/agent/prompt/modelSwitchQueueOps.ts */ {
-    readonly input: /* ModelSwitchInput — packages/agent-core-v2/src/agent/modelSwitch/modelSwitch.ts */ {
-      readonly operationId: string;
-      readonly model: string;
-      readonly mode: /* ModelSwitchMode — packages/agent-core-v2/src/agent/modelSwitch/modelSwitch.ts */ 'direct' | 'compact' | 'fresh';
-      readonly thinking?: string | null;
-      readonly selectedFromModel?: string;
-      readonly intent?: 'setting';
-    };
-    readonly receipt: /* ModelSwitchReceipt — packages/agent-core-v2/src/agent/modelSwitch/modelSwitch.ts */ {
-      readonly operationId: string;
-      readonly agentId: string;
-      readonly state: 'cancelled' | 'completed' | 'failed' | 'pending' | 'preparing';
-      readonly fromModel: string;
-      readonly toModel: string;
-      readonly mode: /* ModelSwitchMode — packages/agent-core-v2/src/agent/modelSwitch/modelSwitch.ts */ 'direct' | 'compact' | 'fresh';
-      readonly binding?: {
+  'prompt.modelSwitches': /* ModelSwitchQueueState — packages/agent-core-v2/src/agent/prompt/modelSwitchQueueOps.ts */ {
+    entries: Map<string, /* QueuedModelSwitch — packages/agent-core-v2/src/agent/prompt/modelSwitchQueueOps.ts */ {
+      readonly input: /* ModelSwitchInput — packages/agent-core-v2/src/agent/modelSwitch/modelSwitch.ts */ {
+        readonly operationId: string;
+        readonly model: string;
+        readonly mode: /* ModelSwitchMode — packages/agent-core-v2/src/agent/modelSwitch/modelSwitch.ts */ 'direct' | 'compact' | 'fresh';
+        readonly thinking?: string | null;
+        readonly selectedFromModel?: string;
+        readonly intent?: 'setting';
+      };
+      readonly receipt: /* ModelSwitchReceipt — packages/agent-core-v2/src/agent/modelSwitch/modelSwitch.ts */ {
+        readonly operationId: string;
+        readonly agentId: string;
+        readonly state: 'cancelled' | 'completed' | 'failed' | 'pending' | 'preparing';
+        readonly fromModel: string;
+        readonly toModel: string;
+        readonly mode: /* ModelSwitchMode — packages/agent-core-v2/src/agent/modelSwitch/modelSwitch.ts */ 'direct' | 'compact' | 'fresh';
+        readonly binding?: {
+          readonly model: string;
+          readonly thinking: string;
+        };
+        readonly windowEpoch?: number;
+        readonly summaryGenerated?: boolean;
+        readonly notice?: string;
+        readonly error?: {
+          readonly code: string;
+          readonly message: string;
+        };
+      };
+      readonly revision: number;
+      readonly originalBinding: {
         readonly model: string;
         readonly thinking: string;
       };
-      readonly windowEpoch?: number;
-      readonly summaryGenerated?: boolean;
-      readonly notice?: string;
-      readonly error?: {
-        readonly code: string;
-        readonly message: string;
-      };
-    };
-    readonly revision: number;
-    readonly originalBinding: {
-      readonly model: string;
-      readonly thinking: string;
-    };
-    readonly placement?: 'setting';
-  }>;
+      readonly placement?: 'setting';
+    }>;
+    dependencies: Map<string, string>;
+  };
   // src/agent/prompt/promptOps.ts
   // replayable · durable — folds: PromptAccepted, ContextUndo
   'promptAdmission': Map<string, true>;
   // replayable · durable — folds: PromptRetryCommitted, PromptOutcomeCommitted, ContextUndo
-  'promptRetryReceipt': Map<string, {
+  'promptRetryReceipt': /* PromptRetryState — packages/agent-core-v2/src/agent/prompt/promptOps.ts */ Map<string, {
     readonly fingerprint: string;
     readonly receipt: {
       status: 'running' | 'blocked' | 'queued';
@@ -9498,6 +9501,413 @@ export interface AgentStateSnapshot {
           readonly toolCallId?: string;
         }>>;
       };
+      origin?: /* MergedPromptOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'merged';
+        readonly origins: readonly (/* PromptOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ /* MergedPromptOrigin — recursive (packages/agent-core-v2/src/agent/contextMemory/types.ts) */ unknown)[];
+      } | /* UnknownPromptOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'unknown';
+      } | /* ExternalThreadOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'external_thread';
+        readonly messageId: string;
+        readonly acceptedAt: number;
+      } | /* UserPromptOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'user';
+        readonly via?: {
+          readonly client: string;
+          readonly channel: 'owner' | 'terminal';
+        };
+        readonly skillActivations?: readonly /* BundledSkillActivation — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+          readonly activationId: string;
+          readonly skillName: string;
+          readonly skillArgs?: string;
+          readonly skillType?: string;
+          readonly skillPath?: string;
+          readonly skillSource?: 'project' | 'user' | 'extra' | 'builtin';
+        }[];
+        readonly originalInput?: readonly (/* ContentPart — packages/agent-core-v2/src/kosong/contract/message.ts */ /* TextPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+          type: 'text';
+          text: string;
+          presentation?: unknown;
+          attachment?: /* ContentPartAttachment — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+            readonly fileId: string;
+            readonly mimeType: string;
+            readonly size: number;
+            readonly name?: string;
+          };
+          resourceLink?: /* ResourceLinkMetadata — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+            readonly uri: string;
+            readonly name?: string;
+            readonly mimeType?: string;
+            readonly size?: number;
+            readonly title?: string;
+            readonly description?: string;
+          };
+        } | /* ThinkPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+          type: 'think';
+          think: string;
+          encrypted?: string;
+          redacted?: string;
+          reasoningKey?: string;
+          reasoningDetails?: readonly Record<string, unknown>[];
+          hidden?: boolean;
+          reasoningOrigin?: string;
+        } | /* ImageURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+          type: 'image_url';
+          imageUrl: {
+            url: string;
+            id?: string;
+            name?: string;
+            originalFileId?: string;
+            mimeType?: string;
+            size?: number;
+            attachment?: /* ContentPartAttachment — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+              readonly fileId: string;
+              readonly mimeType: string;
+              readonly size: number;
+              readonly name?: string;
+            };
+          };
+        } | /* AudioURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+          type: 'audio_url';
+          audioUrl: {
+            url: string;
+            id?: string;
+            name?: string;
+            mimeType?: string;
+            size?: number;
+            attachment?: /* ContentPartAttachment — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+              readonly fileId: string;
+              readonly mimeType: string;
+              readonly size: number;
+              readonly name?: string;
+            };
+            durationSeconds?: number;
+            truncated?: boolean;
+          };
+        } | /* VideoURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+          type: 'video_url';
+          videoUrl: {
+            url: string;
+            id?: string;
+            name?: string;
+            mimeType?: string;
+            size?: number;
+            attachment?: /* ContentPartAttachment — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+              readonly fileId: string;
+              readonly mimeType: string;
+              readonly size: number;
+              readonly name?: string;
+            };
+            durationSeconds?: number;
+          };
+        })[];
+        readonly im?: {
+          provider_kind: `plugin:${string}/${string}` | 'telegram' | 'feishu_app' | 'onebot_v11' | 'wechat_bridge' | 'discord' | 'slack' | 'matrix';
+          provider_instance_id: string;
+          account_id: string;
+          identity: {
+            chat_id: string;
+            sender_id: string;
+            topic_id: string;
+            chat_kind?: 'private' | 'group';
+            chat_title?: string;
+            sender_name?: string;
+            topic_title?: string;
+          };
+          source_message_id?: string;
+          mentioned?: boolean;
+          mention_ids?: string[];
+          reply_to_message_id?: string;
+          is_self?: boolean;
+          timestamp?: number;
+          context?: {
+            order: 'chronological';
+            coverage: 'received_only' | 'retention_limited';
+            truncated: boolean;
+            messages: {
+              sequence: number;
+              identity: {
+                chat_id: string;
+                sender_id: string;
+                topic_id: string;
+                chat_kind?: 'private' | 'group';
+                chat_title?: string;
+                sender_name?: string;
+                topic_title?: string;
+              };
+              text: string;
+              operation: 'create' | 'edit' | 'retract';
+              source_message_id?: string;
+              is_self?: boolean;
+              timestamp?: number;
+              mention_ids?: string[];
+              reply_to_message_id?: string;
+              media?: {
+                kind: string;
+                name: string;
+                media_type: string;
+                available: boolean;
+              }[];
+            }[];
+          };
+        };
+        readonly agentRefs?: readonly /* AgentReference — packages/transcript/src/contract/agentReference.ts */ {
+          readonly refId: string;
+          readonly profile: string;
+          readonly executor: string;
+          readonly configuration: 'profile' | 'native';
+          readonly label: string;
+          readonly engine_label?: string;
+        }[];
+        readonly agentRefContext?: {
+          readonly partIndex: number;
+          readonly start: number;
+          readonly end: number;
+          readonly text: string;
+        };
+      } | /* SkillActivationOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'skill_activation';
+        readonly activationId: string;
+        readonly skillName: string;
+        readonly skillArgs?: string;
+        readonly trigger: 'user-slash' | 'model-tool' | 'nested-skill';
+        readonly userInput?: string;
+        readonly skillType?: string;
+        readonly skillPath?: string;
+        readonly skillSource?: 'project' | 'user' | 'extra' | 'builtin';
+      } | /* PluginCommandOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'plugin_command';
+        readonly activationId: string;
+        readonly pluginId: string;
+        readonly commandName: string;
+        readonly commandArgs?: string;
+        readonly trigger: 'user-slash';
+      } | /* InjectionOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'injection';
+        readonly variant: string;
+        readonly ownerPromptId?: string;
+        readonly disclosure?: unknown;
+      } | /* ShellCommandOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'shell_command';
+        readonly phase: 'output' | 'input';
+        readonly isError?: boolean;
+      } | /* CompactionSummaryOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'compaction_summary';
+        readonly fileReads?: {
+          entries: {
+            path: string;
+            ranges: [number, number][];
+            staleRanges: [number, number][];
+            chars: number;
+            host?: string;
+            totalLines?: number;
+            minimumTotalLines?: number;
+            source?: {
+              stepId?: string;
+              turnId?: number;
+              step?: number;
+              ref?: string;
+            };
+            edited?: {
+              source?: {
+                stepId?: string;
+                turnId?: number;
+                step?: number;
+                ref?: string;
+              };
+              readSource?: {
+                stepId?: string;
+                turnId?: number;
+                step?: number;
+                ref?: string;
+              };
+            };
+          }[];
+          omitted: number;
+        };
+      } | /* SystemTriggerOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'system_trigger';
+        readonly name: string;
+      } | /* ExternalClientOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'external_client';
+        readonly connectionId: string;
+        readonly clientName: string;
+        readonly sessionRef: string;
+        readonly driver: 'external';
+      } | /* ExternalRecordOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'external_record';
+        readonly recordId: string;
+        readonly recordKind: 'note' | 'user_excerpt' | 'assistant_excerpt' | 'handoff';
+        readonly title?: string;
+        readonly connectionId: string;
+        readonly clientName: string;
+        readonly sessionRef: string;
+        readonly driver: 'external';
+      } | /* TaskOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'task';
+        readonly taskId: string;
+        readonly status: /* AgentTaskStatus — packages/agent-core-v2/src/agent/task/types.ts */ 'completed' | 'failed' | 'running' | 'timed_out' | 'killed' | 'lost';
+        readonly notificationId: string;
+      } | /* CronJobOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'cron_job';
+        readonly deliveryMode?: 'queue' | 'steer' | 'idle';
+        readonly jobId: string;
+        readonly cron: string;
+        readonly recurring: boolean;
+        readonly coalescedCount: number;
+        readonly stale: boolean;
+      } | /* CronMissedOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'cron_missed';
+        readonly count: number;
+      } | /* HookResultOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'hook_result';
+        readonly event: string;
+        readonly blocked?: boolean;
+      } | /* RetryOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'retry';
+        readonly trigger?: string;
+      } | /* PeerThreadOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'peer_thread';
+        readonly source: /* ThreadRef — packages/agent-core-v2/src/app/threadCommunication/threadCommunication.ts */ {
+          readonly hostId: string;
+          readonly workspaceId: string;
+          readonly sessionId: string;
+          readonly personaId?: string;
+          readonly name?: string;
+          readonly bridgeId?: string;
+          readonly connectionId?: string;
+        };
+        readonly messageId: string;
+        readonly acceptedAt: number;
+        readonly notification?: boolean;
+      } | /* BridgedPeerOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'bridged_peer';
+        readonly messageId: string;
+        readonly acceptedAt: number;
+        readonly source: /* ThreadRef — packages/agent-core-v2/src/app/threadCommunication/threadCommunication.ts */ {
+          readonly hostId: string;
+          readonly workspaceId: string;
+          readonly sessionId: string;
+          readonly personaId?: string;
+          readonly name?: string;
+          readonly bridgeId?: string;
+          readonly connectionId?: string;
+        };
+        readonly sourceHomeId: string;
+        readonly targetHomeId: string;
+        readonly bridgeId: string;
+        readonly revision: number;
+        readonly location: 'local' | 'network';
+        readonly createdAt: number;
+        readonly expiresAt: number;
+        readonly sourceSeq: number;
+        readonly causeId: string;
+        readonly hop: number;
+      } | /* AgentMessageOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'agent_message';
+        readonly messageId: string;
+        readonly senderAgentId: string;
+        readonly senderTaskName: string;
+      } | /* BranchFoldOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'branch_fold';
+        readonly foldId: string;
+        readonly branchId: string;
+        readonly branchTitle?: string;
+        readonly asks?: readonly string[];
+        readonly throughTurnId: number;
+        readonly done?: boolean;
+      } | /* PersonaGreetingOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'persona_greeting';
+        readonly personaId: string;
+      } | /* RoomMessageOrigin — packages/agent-core-v2/src/agent/contextMemory/types.ts */ {
+        readonly kind: 'room_message';
+        readonly roomId: string;
+        readonly messageId: string;
+        readonly targeted: boolean;
+        readonly generation?: number;
+      };
+      resolvedParts?: {
+        index: number;
+        content: (/* ContentPart — packages/agent-core-v2/src/kosong/contract/message.ts */ /* TextPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+          type: 'text';
+          text: string;
+          presentation?: unknown;
+          attachment?: /* ContentPartAttachment — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+            readonly fileId: string;
+            readonly mimeType: string;
+            readonly size: number;
+            readonly name?: string;
+          };
+          resourceLink?: /* ResourceLinkMetadata — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+            readonly uri: string;
+            readonly name?: string;
+            readonly mimeType?: string;
+            readonly size?: number;
+            readonly title?: string;
+            readonly description?: string;
+          };
+        } | /* ThinkPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+          type: 'think';
+          think: string;
+          encrypted?: string;
+          redacted?: string;
+          reasoningKey?: string;
+          reasoningDetails?: readonly Record<string, unknown>[];
+          hidden?: boolean;
+          reasoningOrigin?: string;
+        } | /* ImageURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+          type: 'image_url';
+          imageUrl: {
+            url: string;
+            id?: string;
+            name?: string;
+            originalFileId?: string;
+            mimeType?: string;
+            size?: number;
+            attachment?: /* ContentPartAttachment — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+              readonly fileId: string;
+              readonly mimeType: string;
+              readonly size: number;
+              readonly name?: string;
+            };
+          };
+        } | /* AudioURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+          type: 'audio_url';
+          audioUrl: {
+            url: string;
+            id?: string;
+            name?: string;
+            mimeType?: string;
+            size?: number;
+            attachment?: /* ContentPartAttachment — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+              readonly fileId: string;
+              readonly mimeType: string;
+              readonly size: number;
+              readonly name?: string;
+            };
+            durationSeconds?: number;
+            truncated?: boolean;
+          };
+        } | /* VideoURLPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+          type: 'video_url';
+          videoUrl: {
+            url: string;
+            id?: string;
+            name?: string;
+            mimeType?: string;
+            size?: number;
+            attachment?: /* ContentPartAttachment — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+              readonly fileId: string;
+              readonly mimeType: string;
+              readonly size: number;
+              readonly name?: string;
+            };
+            durationSeconds?: number;
+          };
+        })[];
+      }[];
+      deliveryState?: 'cancelled' | 'failed' | 'queued' | 'started' | 'accepted' | 'steered';
+      deliveryReason?: 'target_changed' | 'prompt_no_longer_pending' | 'steer_rejected' | 'external_retry' | 'model_switch_boundary' | 'no_active_turn' | 'executor_deferred' | 'interrupted_turn';
       execution?: /* PromptExecutionBinding — packages/agent-core-v2/src/agent/prompt/prompt.ts */ {
         readonly execution?: {
           executor: string;

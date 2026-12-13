@@ -1,9 +1,12 @@
+import { rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { AgentTaskPersistence } from '@kiki/agent-core-v2/agent/task/persist';
 import { TaskSettlementReady } from '@kiki/agent-core-v2/agent/task/taskOps';
 import { TurnPrompt } from '@kiki/agent-core-v2/agent/loop/turnOps';
 import { solidPng } from './helpers/png';
 import {
   IAgentTitlePromptSource,
+  IFileService,
   IAgentTaskService,
   IAgentLoopService,
   IAgentContextMemoryService,
@@ -19,6 +22,7 @@ import {
   promptRetryFor,
   IWireService,
   IModelCatalogMutationService,
+  ISessionContext,
   ISessionMetadata,
   ISessionDispatchService,
   ISessionManager,
@@ -769,6 +773,58 @@ describe('server-v2 /api prompts', () => {
       await subscription.dispose();
       await client.close();
     }
+  });
+
+  it.each(['text', 'upload', 'inline', 'filtered'])('replays a terminal main receipt live and after restart without another run or upload read (%s)', async (mode) => {
+    const id = await createSession(fixture.home!);
+    const boundary = promiseGate<void>();
+    await createHeldMainAgent(id, boundary.promise);
+    const main = getLiveSessionById(fixture.server!.core.accessor, id)!.accessor.get(IAgentLifecycleService).get('main')!;
+    const prompt = main.accessor.get(IAgentPromptService);
+    const requester = main.accessor.get(IAgentLLMRequesterService).start;
+    const file = mode === 'upload' ? await uploadFile(Buffer.from('file contents'), 'text/plain', 'notes.txt') : undefined;
+    const inline = mode === 'inline' ? solidPng(1024, 1024).toString('base64') : undefined;
+    const payload = { prompt_id: 'terminal-replay', content: [
+      ...(mode === 'filtered' ? [{ type: 'thinking', thinking: 'internal' }] : []),
+      { type: 'text', text: 'Only once.' },
+      ...(inline === undefined ? [] : [{ type: 'image', source: { kind: 'base64', media_type: 'image/png', data: inline } }]),
+      ...(file === undefined ? [] : [{ type: 'file', file_id: file.id, name: 'notes.txt', media_type: 'text/plain', size: file.size }]),
+    ] };
+    const path = `/api/sessions/${id}/prompts`;
+    const first = await call<PromptItemWire>('POST', path, payload);
+    boundary.resolve();
+    expect(first.body.code, first.body.msg).toBe(0);
+    await vi.waitFor(() => expect(prompt.lookup(payload.prompt_id)).toMatchObject({ phase: 'terminal', terminal: { state: 'completed' } }));
+    expect(requester).toHaveBeenCalledOnce();
+    if (file !== undefined) await fixture.server!.core.accessor.get(IFileService).delete(file.id);
+    const checkRetry = async () => {
+      const reads = vi.spyOn(fixture.server!.core.accessor.get(IFileService), 'get');
+      const retry = await call<PromptItemWire>('POST', path, payload);
+      expect(retry.body.code, retry.body.msg).toBe(0);
+      expect(retry.body.data).toEqual(first.body.data);
+      const changed = await call('POST', path, { ...payload, content: [...payload.content, { type: 'text', text: 'changed' }] });
+      expect(changed.body.code).toBe(40938);
+      expect(reads).not.toHaveBeenCalled();
+    };
+    if (inline !== undefined) {
+      expect(inline.length).toBeGreaterThan(4096);
+      expect(first.body.data.content).toContainEqual(expect.objectContaining({ type: 'image', source: expect.objectContaining({ kind: 'base64' }) }));
+    }
+    await checkRetry();
+    expect(requester).toHaveBeenCalledOnce();
+    const sessionDir = main.accessor.get(ISessionContext).sessionDir;
+    await fixture.server!.close();
+    if (inline !== undefined) await rm(join(sessionDir, 'agents', 'main', 'replay-checkpoints'), { recursive: true, force: true });
+    fixture.server = await startServer({ hostIdentity: TEST_HOST_IDENTITY, host: '127.0.0.1', port: 0, homeDir: fixture.home!, logLevel: 'silent' });
+    fixture.base = `http://127.0.0.1:${fixture.server.port}`;
+    const resumed = await resumeSessionById(fixture.server.core.accessor, id);
+    const restored = await resumed!.accessor.get(IAgentLifecycleService).create({ agentId: 'main' });
+    expect(restored.accessor.get(IAgentPromptService).lookup(payload.prompt_id)?.phase).toBe('terminal');
+    const restartCalls = vi.spyOn(restored.accessor.get(IAgentLLMRequesterService), 'start');
+    const enqueue = vi.spyOn(restored.accessor.get(IAgentPromptService), 'enqueue');
+    await checkRetry();
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(restartCalls).not.toHaveBeenCalled();
   });
 
   it('replays one accepted native child prompt after losing the HTTP response and rejects a changed payload', async () => {
