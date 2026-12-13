@@ -149,7 +149,7 @@ export class WelcomeComponent implements Component {
     const dim = chalk.hex(colors.textDim);
     const labelStyle = chalk.bold.hex(colors.textDim);
 
-    const logo = ['▐█▛█▛█▌', '▐█████▌'] as const;
+    const logo = ['▝▘ ▗▄▟▛', '▚▟██▛▘ '] as const;
     const logoWidth = Math.max(...logo.map((row) => visibleWidth(row)));
     const gap = '  ';
     const textWidth = Math.max(4, innerWidth - logoWidth - gap.length);
