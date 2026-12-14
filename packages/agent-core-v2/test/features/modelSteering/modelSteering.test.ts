@@ -1215,4 +1215,176 @@ describe('AgentModelSteeringService', () => {
 
     expect(perStep).toEqual(['-', 'U', '-', 'UT', '-', 'U', '-', 'UT', '-', 'U', '-', 'UT']);
   });
+
+  it('keeps inStep active across real OrderedHookSlot untimed and timed runs while blocking nested stepless safe-boundary reconciliation from firing interval', async () => {
+    for (const timed of [false, true]) {
+      ctx = createTestAgent(homeDirServices(homeDir));
+      await bindModel(true, {
+        steeringOnTurn: false,
+        steeringOnInput: false,
+        steeringIntervalSteps: 2,
+      });
+      const memory = ctx.get(IAgentContextMemoryService);
+      const loop = ctx.get(IAgentLoopService);
+      const injector = ctx.get(IAgentContextInjectorService);
+      memory.append({
+        id: 'u-interval-1',
+        role: 'user',
+        content: [{ type: 'text', text: 'Run timed and untimed OrderedHookSlot check' }],
+        toolCalls: [],
+        origin: { kind: 'user' },
+      });
+
+      const observedHooks: string[] = [];
+      const onDidRun = timed ? (id: string) => { observedHooks.push(id); } : undefined;
+      const runStep = (step: number, logicalStepId: string, stepId: string) =>
+        loop.hooks.onWillBeginStep.run(
+          {
+            turnId: 1,
+            step,
+            stepId,
+            logicalStepId,
+            firstStepOfTurn: step === 1,
+            signal: new AbortController().signal,
+          },
+          undefined,
+          onDidRun,
+        );
+
+      await runStep(1, '1/req-1', 'uuid-1');
+      expect(steeringMessages(memory)).toHaveLength(0);
+      appendCompletedSteps(memory, 1);
+
+      let nestedChecked = false;
+      const nestedDisposer = loop.hooks.onWillBeginStep.register(
+        'nested-safe-boundary',
+        async (_ctx, next) => {
+          nestedChecked = true;
+          await injector.reconcileAllAtSafeBoundary();
+          expect(steeringMessages(memory)).toHaveLength(0);
+          await next();
+        },
+        { after: 'model-steering.cadence' },
+      );
+
+      await runStep(2, '1/req-2', 'uuid-2');
+      await nestedDisposer.dispose();
+      expect(nestedChecked).toBe(true);
+      expect(steeringMessages(memory)).toHaveLength(1);
+      if (timed) {
+        expect(observedHooks).toContain('model-steering.cadence');
+        expect(observedHooks).toContain('context-injector');
+      }
+
+      await runStep(2, '1/req-2', 'uuid-2-retry');
+      expect(steeringMessages(memory)).toHaveLength(1);
+
+      await ctx.dispose();
+    }
+  });
+
+  it('suppresses duplicate cooldown=0 steering for the same logicalStepId and input on retry or tail-preserving compaction without swallowing new corrections, distinct identical-text inputs, compaction loss, or undelivered retries', async () => {
+    ctx = createTestAgent(homeDirServices(homeDir));
+    await bindModel(true, {
+      steeringIntervalSteps: 0,
+      steeringSameSourceCooldownSteps: 0,
+    });
+    const memory = ctx.get(IAgentContextMemoryService);
+    const loop = ctx.get(IAgentLoopService);
+    const events = ctx.get(IEventBus);
+
+    const runStep = (step: number, logicalStepId: string, stepId: string, firstStepOfTurn: boolean) =>
+      loop.hooks.onWillBeginStep.run({
+        turnId: 1,
+        step,
+        stepId,
+        logicalStepId,
+        firstStepOfTurn,
+        signal: new AbortController().signal,
+      });
+
+    memory.append({
+      id: 'user-msg-1',
+      role: 'user',
+      content: [{ type: 'text', text: 'Same instruction' }],
+      toolCalls: [],
+      origin: { kind: 'user' },
+    });
+
+    const originalAppendObservable = memory.appendObservable.bind(memory);
+    let failedOnce = false;
+    const appendSpy = vi.spyOn(memory, 'appendObservable').mockImplementation((message) => {
+      if (
+        !failedOnce &&
+        message.origin?.kind === 'injection' &&
+        message.origin.variant === 'model_steering'
+      ) {
+        failedOnce = true;
+        throw new Error('simulated append failure');
+      }
+      originalAppendObservable(message);
+    });
+    await runStep(1, '1/driver-1', 'attempt-1', true);
+    appendSpy.mockRestore();
+    expect(failedOnce).toBe(true);
+    expect(steeringMessages(memory)).toHaveLength(0);
+
+    await runStep(1, '1/driver-1', 'attempt-2', true);
+    expect(steeringMessages(memory)).toHaveLength(1);
+
+    await runStep(1, '1/driver-1', 'attempt-3', true);
+    expect(steeringMessages(memory)).toHaveLength(1);
+
+    const preserved = [...memory.get()];
+    const compactionSummary: ContextMessage = {
+      role: 'user',
+      content: [{ type: 'text', text: 'Compacted earlier prefix, kept tail.' }],
+      toolCalls: [],
+      origin: { kind: 'compaction_summary' },
+    };
+    const tailCompactionDisposer = loop.hooks.onWillBeginStep.register(
+      'tail-preserving-compaction',
+      async (_ctx, next) => {
+        await next();
+        events.publish(new ContextSpliced({
+          start: 0,
+          deleteCount: 1,
+          messages: [compactionSummary, ...preserved],
+        }));
+      },
+      { after: 'context-injector' },
+    );
+    await runStep(1, '1/driver-1', 'attempt-4', true);
+    await tailCompactionDisposer.dispose();
+    expect(steeringMessages(memory)).toHaveLength(1);
+
+    memory.append({
+      id: 'user-msg-2',
+      role: 'user',
+      content: [{ type: 'text', text: 'Same instruction' }],
+      toolCalls: [],
+      origin: { kind: 'user' },
+    });
+    await runStep(1, '1/driver-1', 'attempt-5', true);
+    expect(steeringMessages(memory)).toHaveLength(2);
+
+    memory.append({
+      id: 'user-msg-3',
+      role: 'user',
+      content: [{ type: 'text', text: 'Correction: change approach' }],
+      toolCalls: [],
+      origin: { kind: 'user' },
+    });
+    await runStep(1, '1/driver-1', 'attempt-6', false);
+    expect(steeringMessages(memory)).toHaveLength(3);
+
+    memory.applyCompaction({
+      summary: 'Compacted away prior steering.',
+      compactedCount: memory.get().length,
+      tokensBefore: 1000,
+    });
+    expect(steeringMessages(memory)).toHaveLength(0);
+    await runStep(1, '1/driver-1', 'attempt-7', true);
+    expect(steeringMessages(memory)).toHaveLength(1);
+  });
 });

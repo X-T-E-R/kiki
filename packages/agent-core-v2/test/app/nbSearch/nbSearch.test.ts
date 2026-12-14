@@ -1146,6 +1146,171 @@ describe('NbSearchService', () => {
     }
   });
 
+  it('normalizes unordered capability collections deterministically while preserving fetch chain pipeline priority', async () => {
+    const { describeCapabilities } = await import('#/app/nbSearch/toolDescriptions');
+    const base = structuredClone(CAPABILITIES);
+    base.search.lanes = [
+      { id: 'tavily.search', output: { channel: 'results', schema_id: 'nb-search.results@1' }, execution_modes: ['async', 'sync'], availability: 'ready', issues: [], latency: 'fast', cost: 'cheap' },
+      { id: 'exa.search', output: { channel: 'results', schema_id: 'nb-search.results@1' }, execution_modes: ['sync', 'async'], availability: 'ready', issues: [], latency: 'fast', cost: 'cheap' },
+    ];
+    base.search.presets = [
+      { name: 'z-preset', lanes: ['tavily.search', 'exa.search'], availability: 'ready', execution_modes: ['async', 'sync'], issues: [] },
+      { name: 'a-preset', lanes: ['exa.search', 'tavily.search'], availability: 'ready', execution_modes: ['sync'], issues: [] },
+    ];
+    base.search.limits = { max_inline_bytes: 1024, max_timeout_ms: 5000, max_results: 10, max_queries: 4 };
+    base.fetch.chains = [
+      { input_kind: 'url', representation: 'text', pipelines: ['direct.fetch', 'jina.reader'] },
+      { input_kind: 'url', representation: 'markdown', pipelines: ['jina.reader', 'direct.fetch'] },
+    ];
+    base.fetch.inputs = [
+      { kind: 'inline_text', enabled: true, max_bytes: 2048, media_types: ['text/plain', 'text/html'] },
+      { kind: 'url', enabled: true, max_bytes: 4096, media_types: ['text/markdown', 'text/html'] },
+    ];
+    base.fetch.pipelines = [
+      { id: 'jina.reader', availability: 'ready', input_kinds: ['url'], media_types: ['text/html'], representations: ['text', 'markdown'], execution_modes: ['async', 'sync'], stages: [], egress: 'url', latency: 'fast', cost: 'free', issues: [] },
+      { id: 'direct.fetch', availability: 'ready', input_kinds: ['inline_text', 'url'], media_types: ['text/html'], representations: ['markdown', 'text'], execution_modes: ['sync'], stages: [], egress: 'url', latency: 'fast', cost: 'free', issues: [] },
+    ];
+    base.fetch.limits = { max_inline_bytes: 1024, max_timeout_ms: 5000, max_redirects: 3, max_content_chars: 10000, max_response_bytes: 4096, max_source_bytes: 4096 };
+
+    const permuted = structuredClone(base);
+    permuted.search.lanes.reverse();
+    permuted.search.lanes.forEach((lane) => lane.execution_modes.reverse());
+    permuted.search.presets.reverse();
+    permuted.search.presets.forEach((preset) => preset.execution_modes.reverse());
+    permuted.search.limits = { max_queries: 4, max_results: 10, max_timeout_ms: 5000, max_inline_bytes: 1024 };
+    permuted.fetch.chains.reverse();
+    permuted.fetch.inputs.reverse();
+    permuted.fetch.inputs.forEach((input) => input.media_types?.reverse());
+    permuted.fetch.pipelines.reverse();
+    permuted.fetch.pipelines.forEach((pipeline) => {
+      pipeline.input_kinds.reverse();
+      pipeline.representations.reverse();
+      pipeline.execution_modes.reverse();
+    });
+    permuted.fetch.limits = { max_source_bytes: 4096, max_response_bytes: 4096, max_content_chars: 10000, max_redirects: 3, max_timeout_ms: 5000, max_inline_bytes: 1024 };
+
+    const describedBase = describeCapabilities(base);
+    const describedPermuted = describeCapabilities(permuted);
+    expect(describedBase.search).toBe(describedPermuted.search);
+    expect(describedBase.fetch).toBe(describedPermuted.fetch);
+    expect(describedBase.fetch).toContain('- url/markdown: jina.reader -> direct.fetch.');
+
+    const reorderedChain = structuredClone(base);
+    reorderedChain.fetch.chains[1]!.pipelines.reverse();
+    const describedReordered = describeCapabilities(reorderedChain);
+    expect(describedReordered.fetch).not.toBe(describedBase.fetch);
+    expect(describedReordered.fetch).toContain('- url/markdown: direct.fetch -> jina.reader.');
+  });
+
+  it('enforces 59s/60s/61s TTL caching with zero re-injection on equal values, single-section updates, and failure-to-recovery transitions', async () => {
+    const capabilities = structuredClone(CAPABILITIES);
+    const runtime = { search: vi.fn(), fetch: vi.fn(), capabilities: vi.fn().mockResolvedValue(capabilities) };
+    createRuntimeMock.mockReturnValue(runtime);
+    const service = ix.get(INbSearchService);
+    let now = 1_700_000_000_000;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const agent = createTestAgent(appService(INbSearchService, service));
+    try {
+      agent.configure({ tools: ['WebSearch', 'FetchURL'] });
+      const memory = agent.get(IAgentContextMemoryService);
+      const nbParts = (start: number) =>
+        memory.get().slice(start).flatMap(capabilityDeltaParts).filter((part) => part.variant === 'nb_search_capabilities').map((part) => part.content).join('\n');
+      const turn = async () => {
+        const start = memory.get().length;
+        agent.mockNextResponse({ type: 'text', text: 'ok' });
+        await agent.rpc.prompt({ input: [{ type: 'text', text: 'go' }] });
+        await agent.untilTurnEnd();
+        await vi.waitFor(() => expect(agent.get(IAgentLoopService).status().state).toBe('idle'));
+        return nbParts(start);
+      };
+
+      const initial = await turn();
+      expect(initial).toContain('WebSearch capabilities');
+      expect(initial).toContain('FetchURL capabilities');
+      expect(runtime.capabilities).toHaveBeenCalledTimes(1);
+
+      now += 59_000;
+      expect(await turn()).toBe('');
+      expect(runtime.capabilities).toHaveBeenCalledTimes(1);
+
+      now += 1_000;
+      expect(await turn()).toBe('');
+      expect(runtime.capabilities).toHaveBeenCalledTimes(2);
+
+      now += 61_000;
+      expect(await turn()).toBe('');
+      expect(runtime.capabilities).toHaveBeenCalledTimes(3);
+
+      capabilities.search.limits.max_results = 42;
+      now += 61_000;
+      const searchOnlyChange = await turn();
+      expect(searchOnlyChange).toContain('WebSearch capabilities');
+      expect(searchOnlyChange).toContain('"max_results":42');
+      expect(searchOnlyChange).not.toContain('FetchURL capabilities');
+
+      capabilities.fetch.limits.max_redirects = 9;
+      now += 61_000;
+      const fetchOnlyChange = await turn();
+      expect(fetchOnlyChange).toContain('FetchURL capabilities');
+      expect(fetchOnlyChange).toContain('"max_redirects":9');
+      expect(fetchOnlyChange).not.toContain('WebSearch capabilities');
+
+      runtime.capabilities.mockRejectedValueOnce(new Error('upstream probe outage'));
+      now += 61_000;
+      const failed = await turn();
+      expect(failed).toContain('WebSearch capabilities');
+      expect(failed).toContain('FetchURL capabilities');
+      expect(failed).toContain('snapshot unavailable');
+
+      now += 61_000;
+      const recovered = await turn();
+      expect(recovered).toContain('WebSearch capabilities');
+      expect(recovered).toContain('FetchURL capabilities');
+      expect(recovered).toContain('"max_results":42');
+      expect(recovered).toContain('"max_redirects":9');
+    } finally {
+      clock.mockRestore();
+      await agent.dispose();
+    }
+  });
+
+  it('retracts a policy-disabled nb-search tool immediately even when prepareToolDescriptions throws', async () => {
+    const capabilities = structuredClone(CAPABILITIES);
+    const runtime = { search: vi.fn(), fetch: vi.fn(), capabilities: vi.fn().mockResolvedValue(capabilities) };
+    createRuntimeMock.mockReturnValue(runtime);
+    const service = ix.get(INbSearchService);
+    const agent = createTestAgent(appService(INbSearchService, service));
+    try {
+      agent.configure({ tools: ['WebSearch', 'FetchURL'] });
+      const memory = agent.get(IAgentContextMemoryService);
+      const nbParts = (start: number) =>
+        memory.get().slice(start).flatMap(capabilityDeltaParts).filter((part) => part.variant === 'nb_search_capabilities').map((part) => part.content).join('\n');
+      const turn = async () => {
+        const start = memory.get().length;
+        agent.mockNextResponse({ type: 'text', text: 'ok' });
+        await agent.rpc.prompt({ input: [{ type: 'text', text: 'go' }] });
+        await agent.untilTurnEnd();
+        await vi.waitFor(() => expect(agent.get(IAgentLoopService).status().state).toBe('idle'));
+        return nbParts(start);
+      };
+
+      const initial = await turn();
+      expect(initial).toContain('WebSearch capabilities');
+      expect(initial).toContain('FetchURL capabilities');
+
+      await agent.rpc.setActiveTools({ names: ['WebSearch'] });
+      const prepareSpy = vi.spyOn(service, 'prepareToolDescriptions').mockRejectedValueOnce(new Error('unexpected prepare failure'));
+      const retractedOnError = await turn();
+      prepareSpy.mockRestore();
+      expect(retractedOnError).toContain('FetchURL is no longer active for this caller.');
+      expect(retractedOnError).not.toContain('WebSearch capabilities');
+
+      expect(await turn()).toBe('');
+    } finally {
+      await agent.dispose();
+    }
+  });
+
   it('forwards explicit lane failures without retrying another provider', async () => {
     const runtime = { search: vi.fn().mockRejectedValue(new Error('LANE_UNAVAILABLE')), fetch: vi.fn(), capabilities: vi.fn() };
     createRuntimeMock.mockReturnValue(runtime);

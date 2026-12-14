@@ -26,9 +26,19 @@ import { steeringInputSource, steeringInputSources, type SteeringInputSource } f
 const MODEL_STEERING_INJECTION_VARIANT = 'model_steering';
 export const DEFAULT_SAME_SOURCE_STEER_STEPS = 10;
 
+export type ModelSteeringTriggerKind = 'turn' | 'input' | 'interval';
+
+export interface ModelSteeringTriggerInstance {
+  readonly logicalStepId: string;
+  readonly source: SteeringInputSource;
+  readonly inputKey: string;
+  readonly triggers: readonly ModelSteeringTriggerKind[];
+}
+
 export interface ModelSteeringDisclosure {
   readonly bindingKey: string;
   readonly sources: readonly SteeringInputSource[];
+  readonly instances?: readonly ModelSteeringTriggerInstance[];
 }
 
 const PASSIVE_META_TOOLS = new Set([
@@ -127,6 +137,7 @@ function isNonConversationalOrigin(origin: PromptOrigin | undefined): boolean {
 export class AgentModelSteeringService extends Disposable implements IAgentModelSteeringService {
   declare readonly _serviceBrand: undefined;
   private lastStepId: string | undefined;
+  private currentStepKey: string | undefined;
   private inStep = false;
   private stepCounter = 0;
   private unmaterializedBaseStep = 0;
@@ -167,18 +178,23 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
       this.completedSubagentInput = this.isCompletedSubagentInput(event.origin);
       this.threadOrigins = threadInputOrigins(event.origin);
     }));
-    this._register(loop.hooks.onWillBeginStep.register('model-steering.cadence', async ({ stepId, signal }, next) => {
+    this._register(loop.hooks.onWillBeginStep.register('model-steering.cadence', async ({ stepId, logicalStepId, signal }, next) => {
       signal.throwIfAborted();
-      const uniqueStep = stepId === undefined || stepId !== this.lastStepId;
+      const stepKey = logicalStepId ?? stepId;
+      const uniqueStep = stepKey === undefined || stepKey !== this.lastStepId;
+      const previousInStep = this.inStep;
+      const previousStepKey = this.currentStepKey;
       this.inStep = uniqueStep;
+      this.currentStepKey = stepKey;
       if (uniqueStep) {
         this.stepCounter += 1;
       }
-      this.lastStepId = stepId;
+      this.lastStepId = stepKey;
       try {
         await next();
       } finally {
-        this.inStep = false;
+        this.inStep = previousInStep;
+        this.currentStepKey = previousStepKey;
       }
     }, { before: 'context-injector' }));
     this._register(injector.register<ModelSteeringDisclosure>(MODEL_STEERING_INJECTION_VARIANT, (ctx) => this.reminder(ctx)));
@@ -187,12 +203,15 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
   private async reminder({
     isNewTurn,
     lastInjectedAt,
+    step,
   }: ContextInjectionContext<ModelSteeringDisclosure>): Promise<ContextInjectionResult<ModelSteeringDisclosure> | undefined> {
+    const activeStep = this.inStep && step !== undefined;
+    const activeLogicalStepId = this.currentStepKey;
     if (
       (this.trackedInjectedAt !== undefined && this.trackedInjectedAt !== lastInjectedAt) ||
       (lastInjectedAt === null && this.lastEmittedStepByText.size > 0)
     ) {
-      this.unmaterializedBaseStep = this.inStep ? this.stepCounter - 1 : this.stepCounter;
+      this.unmaterializedBaseStep = activeStep ? this.stepCounter - 1 : this.stepCounter;
       this.lastEmittedStepByText.clear();
     }
     this.trackedInjectedAt = lastInjectedAt;
@@ -207,11 +226,12 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
     const history = this.context.get();
     const hasAssistantInHistory = hasAssistantMessageSince(history, 0);
     const stepsWithoutPriorSameText = hasAssistantInHistory
-      ? countCoalescedSteps(history, 0) + (this.inStep ? 1 : 0)
+      ? countCoalescedSteps(history, 0) + (activeStep ? 1 : 0)
       : Math.max(0, this.stepCounter - this.unmaterializedBaseStep);
     const frozen = binding.steeringSources ?? (binding.slots === undefined ? await loadSteeringSources(this.fs, this.bootstrap.homeDir, binding.config, undefined, this.hostEnv.pathClass) : undefined);
     const texts = new Set<string>();
     const emittedSources: SteeringInputSource[] = [];
+    const emittedInstances: ModelSteeringTriggerInstance[] = [];
     for (const source of ['user', ...modelSteeringSourceIds] as const) {
       if (!this.activeSources.has(source)) continue;
       const setting = source === 'user' ? undefined : frozen?.[source];
@@ -229,7 +249,9 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
       const wrapped = wrapSystemReminder(text);
 
       const intervalOnly = !onTurn && !onInput && interval > 0;
-      const hasTurnOrInputTrigger = (isNewTurn && onTurn) || (inputSources.has(source) && onInput);
+      const turnTriggered = isNewTurn && onTurn;
+      const inputTriggered = inputSources.has(source) && onInput;
+      const hasTurnOrInputTrigger = turnTriggered || inputTriggered;
       const lastSameTextIdx = findLastSameSteeringText(history, wrapped);
       let stepsSinceSameText: number;
       if (lastSameTextIdx < 0) {
@@ -244,11 +266,13 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
             })();
       }
 
+      const intervalTriggered = activeStep && interval > 0 && stepsSinceSameText >= interval;
       let shouldFire = false;
+      let cooldown = 0;
       if (intervalOnly) {
-        shouldFire = this.inStep && interval > 0 && stepsSinceSameText >= interval;
+        shouldFire = intervalTriggered;
       } else if (lastSameTextIdx < 0) {
-        shouldFire = hasTurnOrInputTrigger || (this.inStep && interval > 0 && stepsSinceSameText >= interval);
+        shouldFire = hasTurnOrInputTrigger || intervalTriggered;
       } else {
         const explicitCooldown = inherited
           ? binding.config?.steeringSameSourceCooldownSteps
@@ -256,18 +280,48 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
         const defaultCooldown = interval > 0
           ? Math.min(DEFAULT_SAME_SOURCE_STEER_STEPS, interval)
           : DEFAULT_SAME_SOURCE_STEER_STEPS;
-        const cooldown = explicitCooldown ?? defaultCooldown;
+        cooldown = explicitCooldown ?? defaultCooldown;
         shouldFire =
           (hasTurnOrInputTrigger && stepsSinceSameText >= cooldown) ||
-          (this.inStep && interval > 0 && stepsSinceSameText >= interval);
+          intervalTriggered;
       }
       if (!shouldFire) continue;
 
+      const firedTriggers: ModelSteeringTriggerKind[] = [];
+      if (!intervalOnly && turnTriggered && (lastSameTextIdx < 0 || stepsSinceSameText >= cooldown)) {
+        firedTriggers.push('turn');
+      }
+      if (!intervalOnly && inputTriggered && (lastSameTextIdx < 0 || stepsSinceSameText >= cooldown)) {
+        firedTriggers.push('input');
+      }
+      if (intervalTriggered) {
+        firedTriggers.push('interval');
+      }
+      const inputKey = latestInputKeyForSource(history, source, this.turnId);
+      if (
+        lastSameTextIdx >= 0 &&
+        activeLogicalStepId !== undefined &&
+        firedTriggers.length > 0 &&
+        hasVisibleSameTriggerInstance(history[lastSameTextIdx]!, activeLogicalStepId, source, inputKey, firedTriggers)
+      ) {
+        continue;
+      }
+
       texts.add(wrapped);
       emittedSources.push(source);
+      if (activeLogicalStepId !== undefined && firedTriggers.length > 0) {
+        emittedInstances.push({
+          logicalStepId: activeLogicalStepId,
+          source,
+          inputKey,
+          triggers: firedTriggers,
+        });
+      }
     }
     if (texts.size === 0) return undefined;
-    const disclosure = { bindingKey, sources: emittedSources };
+    const disclosure: ModelSteeringDisclosure = emittedInstances.length > 0
+      ? { bindingKey, sources: emittedSources, instances: emittedInstances }
+      : { bindingKey, sources: emittedSources };
     for (const wrapped of texts) {
       this.lastEmittedStepByText.set(wrapped, this.stepCounter);
     }
@@ -326,4 +380,89 @@ function threadInputOrigins(origin: PromptOrigin | undefined): PromptOrigin[] {
   if (origin === undefined) return [];
   if (origin.kind === 'merged') return origin.origins.flatMap((item) => threadInputOrigins(item));
   return steeringInputSource(origin) === 'thread' ? [origin] : [];
+}
+
+function originInputIdentity(origin: PromptOrigin | undefined): string {
+  if (origin === undefined) return 'user';
+  switch (origin.kind) {
+    case 'task':
+      return `task:${origin.taskId}:${origin.notificationId}:${origin.status}`;
+    case 'agent_message':
+      return `agent_message:${origin.messageId}`;
+    case 'peer_thread':
+      return `peer_thread:${origin.messageId}`;
+    case 'bridged_peer':
+      return `bridged_peer:${origin.messageId}`;
+    case 'external_thread':
+      return `external_thread:${origin.messageId}`;
+    case 'room_message':
+      return `room_message:${origin.roomId}:${origin.messageId}`;
+    case 'branch_fold':
+      return `branch_fold:${origin.foldId}`;
+    case 'cron_job':
+      return `cron_job:${origin.jobId}:${origin.coalescedCount}`;
+    case 'cron_missed':
+      return `cron_missed:${origin.count}`;
+    case 'merged':
+      return `merged:[${origin.origins.map(originInputIdentity).join(',')}]`;
+    case 'system_trigger':
+      return `system_trigger:${origin.name}`;
+    default:
+      return origin.kind;
+  }
+}
+
+function hasUniqueOriginIdentity(origin: PromptOrigin | undefined): boolean {
+  if (origin === undefined) return false;
+  switch (origin.kind) {
+    case 'task':
+    case 'agent_message':
+    case 'peer_thread':
+    case 'bridged_peer':
+    case 'external_thread':
+    case 'room_message':
+    case 'branch_fold':
+      return true;
+    case 'merged':
+      return origin.origins.length > 0 && origin.origins.every(hasUniqueOriginIdentity);
+    default:
+      return false;
+  }
+}
+
+function latestInputKeyForSource(
+  history: readonly ContextMessage[],
+  source: SteeringInputSource,
+  turnId: number | undefined,
+): string {
+  for (let index = history.length - 1; index >= 0; index--) {
+    const message = history[index]!;
+    if (message.role !== 'user' || isNonConversationalOrigin(message.origin)) continue;
+    if (turnId !== undefined && message.source?.turnId !== undefined && message.source.turnId !== turnId) continue;
+    if (!steeringInputSources(message.origin).has(source)) continue;
+    if (message.id !== undefined) return `id:${message.id}|${originInputIdentity(message.origin)}`;
+    if (hasUniqueOriginIdentity(message.origin)) return originInputIdentity(message.origin);
+    return `idx:${index}|turn:${message.source?.turnId ?? ''}|${originInputIdentity(message.origin)}`;
+  }
+  return `turn:${turnId ?? ''}|source:${source}`;
+}
+
+function hasVisibleSameTriggerInstance(
+  message: ContextMessage,
+  logicalStepId: string,
+  source: SteeringInputSource,
+  inputKey: string,
+  firedTriggers: readonly ModelSteeringTriggerKind[],
+): boolean {
+  if (message.origin?.kind !== 'injection') return false;
+  const disclosure = message.origin.disclosure as ModelSteeringDisclosure | undefined;
+  const instances = disclosure?.instances;
+  if (!Array.isArray(instances)) return false;
+  return instances.some(
+    (entry) =>
+      entry.logicalStepId === logicalStepId &&
+      entry.source === source &&
+      entry.inputKey === inputKey &&
+      firedTriggers.every((trigger) => entry.triggers.includes(trigger)),
+  );
 }

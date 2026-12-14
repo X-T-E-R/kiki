@@ -33,7 +33,10 @@ import '#/agent/contextMemory/conversationTime';
 import { IAgentConversationUndoParticipantRegistry } from '#/agent/contextMemory/conversationUndoParticipants';
 import { IEventDispatcher } from '#/state/eventDispatcher';
 import type { ContextMessage, TaskOrigin } from '#/agent/contextMemory/types';
-import { IAgentContextInjectorService } from '#/agent/contextInjector/contextInjector';
+import {
+  IAgentContextInjectorService,
+  type ContextInjectionContext,
+} from '#/agent/contextInjector/contextInjector';
 import { IAgentLoopService, type Turn } from '#/agent/loop/loop';
 import { turnKey } from '#/agent/loop/turnOps';
 import { MessageStepRequest, type StepRequestAdmission } from '#/agent/loop/stepRequest';
@@ -356,6 +359,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
   private restoreRetryAttempts = 0;
   private restoreExhausted = false;
   private readonly reconciledTerminatedTaskIds = new Set<string>();
+  private readonly pendingCompactionTaskIds = new Set<string>();
   private restoreDisposed = false;
   private restorePending = false;
   private unarchiveRecoveryPending = false;
@@ -439,7 +443,23 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     );
     this._register(
       this.eventBus.subscribe(ContextSpliced, (e) => {
-        if (isCompactionSplice(e)) this.activeTaskReminderPending = true;
+        if (isCompactionSplice(e)) {
+          this.pendingCompactionTaskIds.clear();
+          for (const task of this.list(true)) {
+            this.pendingCompactionTaskIds.add(task.taskId);
+          }
+          this.activeTaskReminderPending = this.pendingCompactionTaskIds.size > 0;
+          return;
+        }
+        if (e.messages.some(isBackgroundTaskStatusMessage)) {
+          this.pendingCompactionTaskIds.clear();
+          this.activeTaskReminderPending = false;
+          return;
+        }
+        if (e.deleteCount > 0 && this.context.get().length === 0) {
+          this.pendingCompactionTaskIds.clear();
+          this.activeTaskReminderPending = false;
+        }
       }),
     );
     this._register(this.loop.hooks.onWillBeginStep.register('task.notificationDelivery', async ({ signal, firstStepOfTurn }, next) => {
@@ -470,8 +490,8 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
       await next();
     }));
     this._register(
-      injector.register(ACTIVE_BACKGROUND_TASK_INJECTION_VARIANT, () =>
-        this.activeBackgroundTaskReminder(),
+      injector.register(ACTIVE_BACKGROUND_TASK_INJECTION_VARIANT, (ctx) =>
+        this.activeBackgroundTaskReminder(ctx),
       ),
     );
     this._register(this.executionControl.onDidChange((state) => {
@@ -530,6 +550,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
 
   private async restoreAfterReplay(): Promise<void> {
     this.restoreGhostsFromWire();
+    this.recoverPendingCompactionTasksFromContext();
     this.clearRestoreRetryTimer();
     this.restoreRetryAttempts = 0;
     this.restoreExhausted = false;
@@ -597,6 +618,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
           this.fireWorkChange();
           return;
         }
+        this.recoverPendingCompactionTasksFromContext();
         await timeRestorePhase(this.log, context, 'task_reconcile', () => this.reconcile());
         this.restorePending = false;
         this.restoreRetryAttempts = 0;
@@ -621,12 +643,67 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     return recovery;
   }
 
-  private activeBackgroundTaskReminder(): string | undefined {
+  private recoverPendingCompactionTasksFromContext(): void {
+    const history = this.context.get();
+    const summaryIndex = findLastCompactionSummaryIndex(history);
+    if (summaryIndex < 0 || hasBackgroundTaskStatusAfter(history, summaryIndex)) {
+      return;
+    }
+    let added = false;
+    for (const info of this.ghosts.values()) {
+      if (!shouldListTask(info, true)) continue;
+      if (isTaskIdMentionedAfter(history, summaryIndex, info.taskId)) continue;
+      if (!this.pendingCompactionTaskIds.has(info.taskId)) {
+        this.pendingCompactionTaskIds.add(info.taskId);
+        added = true;
+      }
+    }
+    if (added) {
+      this.activeTaskReminderPending = true;
+    }
+  }
+
+  private hasAnyPendingCompactionTaskActive(): boolean {
+    for (const taskId of this.pendingCompactionTaskIds) {
+      const info = this.getTask(taskId);
+      if (info !== undefined && shouldListTask(info, true)) return true;
+    }
+    return false;
+  }
+
+  private async activeBackgroundTaskReminder(
+    ctx: ContextInjectionContext,
+  ): Promise<string | undefined> {
+    if (this.restorePending && !this.executionControl.isHeld()) {
+      await this.resumeRestoration().catch((error) => {
+        this.log.error('agent task restoration before active task reminder failed', { error });
+      });
+    } else if (this.restoreRecovery !== undefined) {
+      await this.restoreRecovery.catch((error) => {
+        this.log.error('agent task restore recovery before active task reminder failed', { error });
+      });
+    }
     if (!this.activeTaskReminderPending) return undefined;
-    this.activeTaskReminderPending = false;
+    const history = this.context.get();
+    const summaryIndex = findLastCompactionSummaryIndex(history);
+    if (
+      (ctx.lastInjectedAt !== null && ctx.lastInjectedAt > summaryIndex) ||
+      hasBackgroundTaskStatusAfter(history, summaryIndex)
+    ) {
+      this.pendingCompactionTaskIds.clear();
+      this.activeTaskReminderPending = false;
+      return undefined;
+    }
     const cap = 100;
     const tasks = this.list(true, cap + 1);
-    if (tasks.length === 0) return undefined;
+    if (
+      tasks.length === 0 ||
+      (this.pendingCompactionTaskIds.size > 0 && !this.hasAnyPendingCompactionTaskActive())
+    ) {
+      this.pendingCompactionTaskIds.clear();
+      this.activeTaskReminderPending = false;
+      return undefined;
+    }
     if (tasks.length <= cap) {
       return `${ACTIVE_BACKGROUND_TASK_GUIDANCE}\n\n${formatTaskList(tasks, true)}`;
     }
@@ -3266,6 +3343,47 @@ function isCompactionSplice(splice: {
     splice.deleteCount > 0 &&
     splice.messages.some((message) => message.origin?.kind === 'compaction_summary')
   );
+}
+
+function isBackgroundTaskStatusMessage(message: {
+  readonly origin?: { readonly kind: string; readonly variant?: string } | undefined;
+}): boolean {
+  return (
+    message.origin?.kind === 'injection' &&
+    message.origin.variant === ACTIVE_BACKGROUND_TASK_INJECTION_VARIANT
+  );
+}
+
+function findLastCompactionSummaryIndex(history: readonly ContextMessage[]): number {
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (history[i]?.origin?.kind === 'compaction_summary') return i;
+  }
+  return -1;
+}
+
+function hasBackgroundTaskStatusAfter(
+  history: readonly ContextMessage[],
+  summaryIndex: number,
+): boolean {
+  for (let i = summaryIndex + 1; i < history.length; i++) {
+    if (isBackgroundTaskStatusMessage(history[i]!)) return true;
+  }
+  return false;
+}
+
+function isTaskIdMentionedAfter(
+  history: readonly ContextMessage[],
+  summaryIndex: number,
+  taskId: string,
+): boolean {
+  for (let i = summaryIndex + 1; i < history.length; i++) {
+    const message = history[i]!;
+    if (message.origin?.kind === 'task' && message.origin.taskId === taskId) return true;
+    for (const part of message.content) {
+      if (part.type === 'text' && part.text.includes(taskId)) return true;
+    }
+  }
+  return false;
 }
 
 function newerRestoredTask(

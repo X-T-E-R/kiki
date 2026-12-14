@@ -33,6 +33,56 @@ export function sshHostFingerprint(record: SshHostRecord, target: ResolvedSshCon
 const SSH_TOOLS = new Set(['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'ReadMediaFile']);
 const UNKNOWN_SSH_ENVIRONMENT = ', platform: not yet probed, shell: not yet probed';
 
+function hostLineParts(
+  record: Pick<SshHostRecord, 'id' | 'name' | 'roots' | 'description'>,
+  target: Pick<ResolvedSshConfig, 'user' | 'hostname' | 'port'>,
+): { readonly prefix: string; readonly suffix: string } {
+  return {
+    prefix: `host: ${JSON.stringify(record.id)} — ${record.name} — ${target.user}@${target.hostname}:${target.port}`,
+    suffix: `${record.roots ? `, roots: ${record.roots.join(', ')}` : ''}${record.description ? ` · ${record.description}` : ''}`,
+  };
+}
+
+function parseFingerprintHostLineParts(
+  fingerprint: string,
+): { readonly prefix: string; readonly suffix: string } | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fingerprint);
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== 'object' || parsed === null) return undefined;
+  const { record, target } = parsed as { readonly record?: unknown; readonly target?: unknown };
+  if (typeof record !== 'object' || record === null || typeof target !== 'object' || target === null) return undefined;
+  const rec = record as Record<string, unknown>;
+  const tgt = target as Record<string, unknown>;
+  if (
+    typeof rec['id'] !== 'string' ||
+    typeof rec['name'] !== 'string' ||
+    (rec['roots'] !== undefined && (!Array.isArray(rec['roots']) || !rec['roots'].every((entry) => typeof entry === 'string'))) ||
+    (rec['description'] !== undefined && typeof rec['description'] !== 'string') ||
+    typeof tgt['user'] !== 'string' ||
+    typeof tgt['hostname'] !== 'string' ||
+    typeof tgt['port'] !== 'number'
+  ) {
+    return undefined;
+  }
+  return hostLineParts(
+    {
+      id: rec['id'],
+      name: rec['name'],
+      roots: rec['roots'] as readonly string[] | undefined,
+      description: rec['description'],
+    },
+    {
+      user: tgt['user'],
+      hostname: tgt['hostname'],
+      port: tgt['port'],
+    },
+  );
+}
+
 function extractCarriedHostLine(
   carried: string | undefined,
   fingerprint: string,
@@ -82,9 +132,8 @@ export class SshConnectionGateService extends Disposable {
     void this.ready.catch(() => {});
     this._register(executor.registerBeforeResolveTool((context) => this.beforeResolve(context)));
     this._register(injector.register<Readonly<Record<string, string>>>('ssh_hosts', async ({ isNewTurn, lastDisclosure }) => {
-      if (this.runtime.nativeSshEnabled?.() !== true) return undefined;
       const previous = lastDisclosure ?? {};
-      if (isUntrustedTrustTier(this.effectiveTrustTier())) {
+      if (this.runtime.nativeSshEnabled?.() !== true || isUntrustedTrustTier(this.effectiveTrustTier())) {
         const removed = Object.keys(previous);
         if (removed.length === 0) return undefined;
         return {
@@ -100,14 +149,19 @@ export class SshConnectionGateService extends Disposable {
         let changed = false;
         for (const [id, carried] of Object.entries(previous)) {
           const fingerprint = joined[id];
-          if (fingerprint === undefined || extractCarriedHostLine(carried, fingerprint) === undefined) {
+          const carriedLine = fingerprint === undefined ? undefined : extractCarriedHostLine(carried, fingerprint);
+          if (fingerprint === undefined || carriedLine === undefined) {
             changed = true;
             continue;
           }
-          const environment = this.probeCachedEnvironment(id);
-          if (environment === undefined) continue;
-          observations.set(id, environment);
-          if (environment !== this.approvedEnvironments.get(fingerprint)) changed = true;
+          const probed = this.probeCachedEnvironment(id);
+          if (probed !== undefined) observations.set(id, probed);
+          const trustedEnvironment = probed ?? this.approvedEnvironments.get(fingerprint);
+          if (trustedEnvironment === undefined) continue;
+          const parts = parseFingerprintHostLineParts(fingerprint);
+          if (parts === undefined || carriedLine !== `${parts.prefix}${trustedEnvironment}${parts.suffix}`) {
+            changed = true;
+          }
         }
         if (!changed) return undefined;
       }
@@ -131,8 +185,7 @@ export class SshConnectionGateService extends Disposable {
           const fingerprint = sshHostFingerprint(record, target);
           if (joined[record.id] !== fingerprint) continue;
           current[record.id] = fingerprint;
-          const prefix = `host: ${JSON.stringify(record.id)} — ${record.name} — ${target.user}@${target.hostname}:${target.port}`;
-          const suffix = `${record.roots ? `, roots: ${record.roots.join(', ')}` : ''}${record.description ? ` · ${record.description}` : ''}`;
+          const { prefix, suffix } = hostLineParts(record, target);
           let environment = isNewTurn ? this.probeCachedEnvironment(record.id) : observations.get(record.id);
           if (environment !== undefined) {
             this.approvedEnvironments.set(fingerprint, environment);

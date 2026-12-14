@@ -90,7 +90,22 @@ export class AgentNbSearchCapabilitiesService
           } catch (error) {
             step?.signal.throwIfAborted();
             log.warn('failed to prepare nb-search capabilities snapshot', { error });
-            return undefined;
+            if (prev === undefined) return undefined;
+            const nextOnError = {
+              search: hasSearch ? prev.search : undefined,
+              fetch: hasFetch ? prev.fetch : undefined,
+            };
+            const retracted = formatNbSearchCapabilityDelta(prev, nextOnError);
+            return retracted === undefined
+              ? undefined
+              : {
+                  content: retracted,
+                  disclosure: {
+                    version: 1,
+                    search: nextOnError.search,
+                    fetch: nextOnError.fetch,
+                  },
+                };
           }
           step?.signal.throwIfAborted();
           const next = {

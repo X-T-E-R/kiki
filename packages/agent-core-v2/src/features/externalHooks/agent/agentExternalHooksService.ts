@@ -142,6 +142,7 @@ export class AgentExternalHooksService extends Service implements IAgentExternal
   private activeTurnAutonomous = false;
   private evaluatedAutonomousStop: number | undefined;
   private readonly completedAutonomousStops = new Set<number>();
+  private readonly endedTurnIds = new Set<number>();
   private activeStep: number | undefined;
   private failureTurnId: number | undefined;
   private failureRecoveries = 0;
@@ -331,6 +332,8 @@ export class AgentExternalHooksService extends Service implements IAgentExternal
     this.activeTurnId = event.turnId;
     this.activeTurnAutonomous = event.parentReceiptManaged !== true;
     this.activeStep = undefined;
+    this.stopHookContinuationUsed = false;
+    this.restoreStopHookContinuationUsed(event.turnId);
     this.failureTurnId = event.turnId;
     this.failureRecoveries = 0;
     this.observedFailureTurnId = undefined;
@@ -376,6 +379,7 @@ export class AgentExternalHooksService extends Service implements IAgentExternal
             content: [{ type: 'text', text: wrapSystemReminder(reason) }],
             toolCalls: [],
             origin: { kind: 'system_trigger', name: 'stop_hook' },
+            source: { turnId: ctx.turnId, step: ctx.step },
           });
           loop.enqueue(
             new ContinuationStepRequest({
@@ -586,6 +590,7 @@ export class AgentExternalHooksService extends Service implements IAgentExternal
         this.completedAutonomousStops.add(event.turnId);
       }
     }
+    this.endedTurnIds.add(event.turnId);
     this.stopHookContinuationUsed = false;
     this.activeStep = undefined;
     if (event.reason === 'failed' && event.error !== undefined && this.observedFailureTurnId !== event.turnId) {
@@ -680,9 +685,25 @@ export class AgentExternalHooksService extends Service implements IAgentExternal
     return true;
   }
 
+  private restoreStopHookContinuationUsed(turnId: number): boolean {
+    if (this.endedTurnIds.has(turnId) || !hasCommittedStopHookInTurn(this.context.get(), turnId)) {
+      return false;
+    }
+    this.stopHookContinuationUsed = true;
+    const agent = this.agentRef.current;
+    if (agent?.parentAgentId) {
+      if (this.activeTurnAutonomous) {
+        if (!agent.isBranch) this.evaluatedAutonomousStop = turnId;
+      } else {
+        this.sessionHooksRef?.current?.markSubagentStopEvaluated?.(agent.agentId);
+      }
+    }
+    return true;
+  }
+
   private async runStop(ctx: AfterStepContext): Promise<string | undefined> {
     ctx.signal.throwIfAborted();
-    if (this.stopHookContinuationUsed) return undefined;
+    if (this.stopHookContinuationUsed || this.restoreStopHookContinuationUsed(ctx.turnId)) return undefined;
 
     const agent = this.agentRef.current;
     if (!agent?.parentAgentId) {
@@ -770,6 +791,16 @@ export class AgentExternalHooksService extends Service implements IAgentExternal
       signal,
     );
   }
+}
+
+function hasCommittedStopHookInTurn(messages: readonly ContextMessage[], turnId: number): boolean {
+  return messages.some(
+    (message) =>
+      message.role === 'user' &&
+      message.origin?.kind === 'system_trigger' &&
+      message.origin.name === 'stop_hook' &&
+      message.source?.turnId === turnId,
+  );
 }
 
 function extractAssistantMessageText(message: ContextMessage): string {

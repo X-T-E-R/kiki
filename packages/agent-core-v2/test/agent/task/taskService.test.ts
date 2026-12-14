@@ -17,6 +17,9 @@ import {
   type ContextInjectionContext,
   type ContextInjectionProvider,
 } from '#/agent/contextInjector/contextInjector';
+import { AgentContextInjectorService } from '#/agent/contextInjector/contextInjectorService';
+import { IAgentSystemReminderService } from '#/agent/systemReminder/systemReminder';
+import { AgentSystemReminderService } from '#/agent/systemReminder/systemReminderService';
 import {
   IAgentTaskService,
   type AgentTask,
@@ -1097,8 +1100,8 @@ describe('AgentTaskService', () => {
     const context = ix.get(IAgentContextMemoryService) as StubContextMemory;
     loop.drainNextBatch(context);
     expect(context.messages.filter((message) => message.origin?.kind === 'task')
-      .map((message) => (message.origin as TaskOrigin).taskId).sort())
-      .toEqual([taskA, taskB].sort());
+      .map((message) => (message.origin as TaskOrigin).taskId).toSorted())
+      .toEqual([taskA, taskB].toSorted());
   }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
 
   it('recognizes status-qualified task wait keys recorded by older sessions', async () => {
@@ -2195,9 +2198,10 @@ describe('AgentTaskService', () => {
       onForegroundTaskStart: (id) => { bashTaskId = id; },
     });
     expect(bashResult.isError).toBe(true);
-    expect(String(bashResult.output)).toContain(bashTaskId);
-    expect(String(bashResult.output)).toContain('Task cleanup is unconfirmed; retry TaskStop');
-    expect(String(bashResult.output)).not.toContain('Command executed successfully');
+    const bashOutput = typeof bashResult.output === 'string' ? bashResult.output : JSON.stringify(bashResult.output);
+    expect(bashOutput).toContain(bashTaskId);
+    expect(bashOutput).toContain('Task cleanup is unconfirmed; retry TaskStop');
+    expect(bashOutput).not.toContain('Command executed successfully');
     expect(service.getTask(bashTaskId)).toMatchObject({
       taskId: bashTaskId,
       cleanupPending: true,
@@ -2253,10 +2257,11 @@ describe('AgentTaskService', () => {
       },
     );
     expect(agentResult.isError).toBe(true);
-    expect(String(agentResult.output)).toContain(`task_id: ${agentTaskId}`);
-    expect(String(agentResult.output)).toContain(agentTaskId);
-    expect(String(agentResult.output)).toContain('Task cleanup is unconfirmed; retry TaskStop');
-    expect(String(agentResult.output)).not.toContain('resume_hint:');
+    const agentOutput = typeof agentResult.output === 'string' ? agentResult.output : JSON.stringify(agentResult.output);
+    expect(agentOutput).toContain(`task_id: ${agentTaskId}`);
+    expect(agentOutput).toContain(agentTaskId);
+    expect(agentOutput).toContain('Task cleanup is unconfirmed; retry TaskStop');
+    expect(agentOutput).not.toContain('resume_hint:');
     expect(service.getTask(agentTaskId)).toMatchObject({
       taskId: agentTaskId,
       cleanupPending: true,
@@ -2379,7 +2384,8 @@ describe('AgentTaskService', () => {
       await vi.advanceTimersByTimeAsync(200);
       const autoResult = await autoRun;
       expect(autoResult.isError).toBe(false);
-      expect(String(autoResult.output)).toContain(autoTaskId);
+      const autoOutput = typeof autoResult.output === 'string' ? autoResult.output : JSON.stringify(autoResult.output);
+      expect(autoOutput).toContain(autoTaskId);
       expect(queue[0]!.kill).not.toHaveBeenCalled();
       expect(service.getTask(autoTaskId)).toMatchObject({ detached: true, status: 'running', timeoutMs: 300_000 });
       vi.useRealTimers();
@@ -2622,8 +2628,8 @@ describe('AgentTaskService', () => {
     expect(await docs.get(session.scope(), 'execution-control.json')).toMatchObject({ requiredAgents: ['receipt-owner'], points: {} });
     expect(roster).not.toHaveBeenCalled();
     expect((warm.agent.get(IAgentLoopService) as StubLoop).launches).toEqual([]);
-    warm.registration.dispose();
-    idle.registration.dispose();
+    await warm.registration.dispose();
+    await idle.registration.dispose();
     await warm.agent.dispose();
     await idle.agent.dispose();
     agentHandles.clear();
@@ -2954,24 +2960,51 @@ describe('AgentTaskService', () => {
   }
 
   function publishCompactionSplice(): void {
+    const context = ix.get(IAgentContextMemoryService) as StubContextMemory;
+    const summary = compactionSummary('Compacted summary.');
+    (context.messages as ContextMessage[]).splice(0, context.messages.length, summary);
     eventBus.publish(new ContextSpliced({
       start: 0,
       deleteCount: 2,
-      messages: [compactionSummary('Compacted summary.')],
+      messages: [summary],
     }));
   }
 
   async function backgroundTaskReminder(
-    context: ContextInjectionContext = {
-      injectedPositions: [],
-      lastInjectedAt: null,
-      isNewTurn: false,
-    },
+    options: {
+      readonly context?: ContextInjectionContext;
+      readonly deliver?: boolean;
+    } = {},
   ): Promise<string | undefined> {
     const provider = injectionProviders.get('background_task_status');
     expect(provider).toBeDefined();
-    const content = await provider!(context);
-    return typeof content === 'string' ? content : undefined;
+    const memory = ix.get(IAgentContextMemoryService) as StubContextMemory;
+    const positions: number[] = [];
+    for (let i = 0; i < memory.messages.length; i++) {
+      const origin = memory.messages[i]?.origin;
+      if (origin?.kind === 'injection' && origin.variant === 'background_task_status') {
+        positions.push(i);
+      }
+    }
+    const injectionContext: ContextInjectionContext = options.context ?? {
+      injectedPositions: positions,
+      lastInjectedAt: positions.at(-1) ?? null,
+      isNewTurn: false,
+    };
+    const content = await provider!(injectionContext);
+    const text = typeof content === 'string' ? content : undefined;
+    if (text !== undefined && options.deliver !== false) {
+      const msg: ContextMessage = {
+        role: 'user',
+        content: [{ type: 'text', text }],
+        toolCalls: [],
+        origin: { kind: 'injection', variant: 'background_task_status' },
+      };
+      const start = memory.messages.length;
+      memory.append(msg);
+      eventBus.publish(new ContextSpliced({ start, deleteCount: 0, messages: [msg] }));
+    }
+    return text;
   }
 
   it('injects active background task status when compaction dropped the original launch context', async () => {
@@ -2990,6 +3023,281 @@ describe('AgentTaskService', () => {
     expect(await backgroundTaskReminder()).toBeUndefined();
 
     await svc.stop(taskId);
+  }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
+
+  it('retries post-compaction background_task_status after a real append failure and settles only once visible', async () => {
+    const localDisposables = new DisposableStore();
+    try {
+      const realIx = localDisposables.add(new TestInstantiationService());
+      const bus = localDisposables.add(new EventBusService());
+      const memory = stubContextMemory(bus);
+      const loop = stubLoopWithHooks();
+      realIx.stub(IAgentLifecycleService, { get: () => undefined, list: () => [] });
+      realIx.stub(ILogService, stubLog());
+      realIx.stub(IAgentConversationUndoParticipantRegistry, {
+        register: () => toDisposable(() => {}),
+        list: () => [],
+      });
+      realIx.stub(IWireService, stubWireService());
+      realIx.stub(IEventBus, bus);
+      realIx.stub(ITaskService, {
+        run: () => { throw new Error('unused'); },
+        defer: () => { throw new Error('unused'); },
+      });
+      realIx.stub(IAgentContextMemoryService, memory);
+      realIx.stub(ITelemetryService, { track: () => {}, track2: () => {} });
+      realIx.stub(IAgentToolRegistryService, {
+        register: () => toDisposable(() => {}),
+        prepare: async () => {},
+      });
+      realIx.stub(IAgentLoopService, loop);
+      realIx.stub(IConfigRegistry, { registerSection: () => {} });
+      realIx.stub(IConfigService, { get: (() => undefined) as IConfigService['get'] });
+      realIx.stub(ISessionContext, makeSessionContext({
+        sessionId: 'test-session',
+        workspaceId: 'test-ws',
+        sessionDir: '/tmp/test-session',
+        sessionScope: 'sessions/test-ws/test-session',
+        cwd: '/tmp/test-session',
+      }));
+      realIx.stub(IAgentScopeContext, makeAgentScopeContext({
+        agentId: 'main',
+        agentScope: 'sessions/test-ws/test-session/agents/main',
+      }));
+      realIx.stub(IAtomicDocumentStore, mapBackedDocs());
+      realIx.stub(IFileSystemStorageService, new InMemoryStorageService());
+      realIx.stub(IAgentBlobService, noopBlob);
+      realIx.set(IAgentStateService, new AgentStateService());
+      realIx.stub(ISessionExecutionControl, runningExecution);
+      realIx.set(IEventDispatcher, new SyncDescriptor(EventDispatcherService));
+      realIx.set(IAgentSystemReminderService, new SyncDescriptor(AgentSystemReminderService));
+      realIx.set(IAgentContextInjectorService, new SyncDescriptor(AgentContextInjectorService));
+      realIx.set(IAgentTaskService, new SyncDescriptor(AgentTaskService));
+
+      realIx.get(IAgentContextInjectorService);
+      const svc = realIx.get(IAgentTaskService);
+      const taskId = svc.registerTask(fakeProcessTask());
+
+      const summary = compactionSummary('Compacted while task running.');
+      (memory.messages as ContextMessage[]).splice(0, memory.messages.length, summary);
+      bus.publish(new ContextSpliced({ start: 0, deleteCount: 3, messages: [summary] }));
+
+      const appendSpy = vi.spyOn(memory, 'appendObservable').mockImplementationOnce(() => {
+        throw new Error('simulated append failure');
+      });
+      await runWillBeginStepHooks(loop, false);
+      appendSpy.mockRestore();
+      expect(
+        memory.messages.filter((m) => m.origin?.kind === 'injection' && m.origin.variant === 'background_task_status'),
+      ).toHaveLength(0);
+
+      await runWillBeginStepHooks(loop, false);
+      const injected = memory.messages.filter(
+        (m) => m.origin?.kind === 'injection' && m.origin.variant === 'background_task_status',
+      );
+      expect(injected).toHaveLength(1);
+      expect(injected[0]?.content[0]).toEqual(expect.objectContaining({
+        type: 'text',
+        text: expect.stringContaining(taskId),
+      }));
+
+      await runWillBeginStepHooks(loop, false);
+      expect(
+        memory.messages.filter((m) => m.origin?.kind === 'injection' && m.origin.variant === 'background_task_status'),
+      ).toHaveLength(1);
+
+      await svc.stop(taskId);
+    } finally {
+      await localDisposables.dispose();
+    }
+  }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
+
+  it('recovers post-compaction background_task_status after restart for surviving tasks without mis-firing on reconciled ghosts or post-restore new tasks', async () => {
+    const localDisposables = new DisposableStore();
+    try {
+      const makeRestoredEnv = (
+        docs: IAtomicDocumentStore,
+        bytes: IFileSystemStorageService,
+        initialMessages: readonly ContextMessage[],
+        replayedTasks: ReadonlyMap<string, AgentTaskInfo>,
+      ) => {
+        const subIx = localDisposables.add(new TestInstantiationService());
+        const bus = localDisposables.add(new EventBusService());
+        const memory = stubContextMemory(bus);
+        if (initialMessages.length > 0) memory.append(...initialMessages);
+        const loop = stubLoopWithHooks();
+        subIx.stub(IAgentLifecycleService, { get: () => undefined, list: () => [] });
+        subIx.stub(ILogService, stubLog());
+        subIx.stub(IAgentConversationUndoParticipantRegistry, {
+          register: () => toDisposable(() => {}),
+          list: () => [],
+        });
+        subIx.stub(IWireService, stubWireService());
+        subIx.stub(IEventBus, bus);
+        subIx.stub(ITaskService, {
+          run: () => { throw new Error('unused'); },
+          defer: () => { throw new Error('unused'); },
+        });
+        subIx.stub(IAgentContextMemoryService, memory);
+        subIx.stub(ITelemetryService, { track: () => {}, track2: () => {} });
+        subIx.stub(IAgentToolRegistryService, {
+          register: () => toDisposable(() => {}),
+          prepare: async () => {},
+        });
+        subIx.stub(IAgentLoopService, loop);
+        subIx.stub(IConfigRegistry, { registerSection: () => {} });
+        subIx.stub(IConfigService, { get: (() => undefined) as IConfigService['get'] });
+        subIx.stub(ISessionContext, makeSessionContext({
+          sessionId: 'test-session',
+          workspaceId: 'test-ws',
+          sessionDir: '/tmp/test-session',
+          sessionScope: 'sessions/test-ws/test-session',
+          cwd: '/tmp/test-session',
+        }));
+        subIx.stub(IAgentScopeContext, makeAgentScopeContext({
+          agentId: 'main',
+          agentScope: 'sessions/test-ws/test-session/agents/main',
+        }));
+        subIx.stub(IAtomicDocumentStore, docs);
+        subIx.stub(IFileSystemStorageService, bytes);
+        subIx.stub(IAgentBlobService, noopBlob);
+        const stateService = new AgentStateService();
+        subIx.set(IAgentStateService, stateService);
+        subIx.stub(ISessionExecutionControl, runningExecution);
+        subIx.set(IEventDispatcher, new SyncDescriptor(EventDispatcherService));
+        subIx.set(IAgentSystemReminderService, new SyncDescriptor(AgentSystemReminderService));
+        subIx.set(IAgentContextInjectorService, new SyncDescriptor(AgentContextInjectorService));
+        subIx.set(IAgentTaskService, new SyncDescriptor(AgentTaskService));
+        subIx.get(IAgentContextInjectorService);
+        const taskSvc = subIx.get(IAgentTaskService);
+        const dispatcher = subIx.get(IEventDispatcher);
+        for (const info of replayedTasks.values()) {
+          void dispatcher.dispatch(new TaskStarted({ info }));
+        }
+        return { taskSvc, dispatcher, memory, loop };
+      };
+
+      const mediaDocs = mapBackedDocs();
+      const mediaBytes = new InMemoryStorageService();
+      const mediaInfo: AgentTaskInfo = {
+        taskId: 'media-rec00001',
+        kind: 'media',
+        description: 'pre-compaction media job',
+        status: 'running',
+        startedAt: 1,
+        endedAt: null,
+        detached: true,
+        jobId: 'job-1',
+      };
+      const recoveredEnv = makeRestoredEnv(
+        mediaDocs,
+        mediaBytes,
+        [compactionSummary('Compacted while media job ran.')],
+        new Map([[mediaInfo.taskId, mediaInfo]]),
+      );
+      recoveredEnv.taskSvc.registerMediaRecovery!(async (info) => ({
+        idPrefix: 'media',
+        kind: 'media',
+        description: info.description,
+        start: () => {},
+        toInfo: (base) => ({ ...base, kind: 'media', jobId: info.jobId }),
+      }));
+      await recoveredEnv.dispatcher.hooks.onDidRestore.run({});
+      await runWillBeginStepHooks(recoveredEnv.loop, false);
+      const mediaInjections = recoveredEnv.memory.messages.filter(
+        (m) => m.origin?.kind === 'injection' && m.origin.variant === 'background_task_status',
+      );
+      expect(mediaInjections).toHaveLength(1);
+      expect(mediaInjections[0]?.content[0]).toEqual(expect.objectContaining({
+        type: 'text',
+        text: expect.stringContaining('media-rec00001'),
+      }));
+      await runWillBeginStepHooks(recoveredEnv.loop, false);
+      expect(
+        recoveredEnv.memory.messages.filter(
+          (m) => m.origin?.kind === 'injection' && m.origin.variant === 'background_task_status',
+        ),
+      ).toHaveLength(1);
+      await recoveredEnv.taskSvc.stop('media-rec00001');
+
+      const ghostDocs = mapBackedDocs();
+      const ghostBytes = new InMemoryStorageService();
+      const deadProc: AgentTaskInfo = {
+        taskId: 'proc-dead0001',
+        kind: 'process',
+        command: 'sleep 100',
+        description: 'dead ghost process',
+        pid: 9999,
+        exitCode: null,
+        status: 'running',
+        startedAt: 1,
+        endedAt: null,
+        detached: true,
+      };
+      const ghostEnv = makeRestoredEnv(
+        ghostDocs,
+        ghostBytes,
+        [compactionSummary('Compacted before crash.')],
+        new Map([[deadProc.taskId, deadProc]]),
+      );
+      await ghostEnv.dispatcher.hooks.onDidRestore.run({});
+      await runWillBeginStepHooks(ghostEnv.loop, false);
+      expect(
+        ghostEnv.memory.messages.filter(
+          (m) => m.origin?.kind === 'injection' && m.origin.variant === 'background_task_status',
+        ),
+      ).toHaveLength(0);
+      expect(ghostEnv.taskSvc.getTask('proc-dead0001')?.status).toBe('lost');
+      expect(ghostEnv.loop.queue.hasPendingRequests()).toBe(true);
+
+      const oldSummaryEnv = makeRestoredEnv(
+        mapBackedDocs(),
+        new InMemoryStorageService(),
+        [compactionSummary('Old compaction from yesterday.')],
+        new Map(),
+      );
+      await oldSummaryEnv.dispatcher.hooks.onDidRestore.run({});
+      const todayTaskId = oldSummaryEnv.taskSvc.registerTask(fakeProcessTask());
+      await runWillBeginStepHooks(oldSummaryEnv.loop, false);
+      expect(
+        oldSummaryEnv.memory.messages.filter(
+          (m) => m.origin?.kind === 'injection' && m.origin.variant === 'background_task_status',
+        ),
+      ).toHaveLength(0);
+      await oldSummaryEnv.taskSvc.stop(todayTaskId);
+
+      const alreadyDeliveredEnv = makeRestoredEnv(
+        mapBackedDocs(),
+        new InMemoryStorageService(),
+        [
+          compactionSummary('Compacted while media job ran.'),
+          {
+            role: 'user',
+            content: [{ type: 'text', text: 'already delivered' }],
+            toolCalls: [],
+            origin: { kind: 'injection', variant: 'background_task_status' },
+          },
+        ],
+        new Map([[mediaInfo.taskId, mediaInfo]]),
+      );
+      alreadyDeliveredEnv.taskSvc.registerMediaRecovery!(async (info) => ({
+        idPrefix: 'media',
+        kind: 'media',
+        description: info.description,
+        start: () => {},
+        toInfo: (base) => ({ ...base, kind: 'media', jobId: info.jobId }),
+      }));
+      await alreadyDeliveredEnv.dispatcher.hooks.onDidRestore.run({});
+      await runWillBeginStepHooks(alreadyDeliveredEnv.loop, false);
+      expect(
+        alreadyDeliveredEnv.memory.messages.filter(
+          (m) => m.origin?.kind === 'injection' && m.origin.variant === 'background_task_status',
+        ),
+      ).toHaveLength(1);
+      await alreadyDeliveredEnv.taskSvc.stop('media-rec00001');
+    } finally {
+      await localDisposables.dispose();
+    }
   }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
 
   it('does not carry post-compaction task reminder eligibility forward when no task is active', async () => {
@@ -3425,7 +3733,7 @@ describe('AgentTaskService restoration retry and paused agent settlement', () =>
       expect(tasks.getTask('agent-retry001')?.status).toBe('lost');
       await vi.waitFor(() => expect(tasks.hasUnfinishedWork()).toBe(false));
     } finally {
-      sub.dispose();
+      await sub.dispose();
       await restored.dispose();
     }
   }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
@@ -3581,7 +3889,7 @@ describe('AgentTaskService restoration retry and paused agent settlement', () =>
       await vi.waitFor(() => expect(tasks.hasUnfinishedWork()).toBe(false), { timeout: 2_000 });
     } finally {
       listSpy.mockRestore();
-      sub.dispose();
+      await sub.dispose();
       await restored.dispose();
     }
 
@@ -3661,7 +3969,7 @@ describe('AgentTaskService restoration retry and paused agent settlement', () =>
       expect(restored.get(IAgentTaskService).getTask('agent-partial2')?.status).toBe('lost');
     } finally {
       setSpy.mockRestore();
-      sub.dispose();
+      await sub.dispose();
       await restored.dispose();
     }
   }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);

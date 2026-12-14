@@ -32,6 +32,7 @@ import {
 import { IAgentExternalHooksService } from '#/features/externalHooks/agent/agentExternalHooks';
 import {
   AgentExternalHooksService,
+  externalHooksStopHookContinuationUsedKey,
   HookResult,
 } from '#/features/externalHooks/agent/agentExternalHooksService';
 import { renderUserPromptHookBlockResult } from '#/features/externalHooks/internal/userPrompt';
@@ -98,7 +99,10 @@ import { IAgentProfileService } from '#/agent/profile/profile';
 import { ISessionIndex } from '#/app/sessionIndex/sessionIndex';
 import { IPluginUsageService } from '#/app/pluginUsage/pluginUsage';
 
-import { testAgent } from '../../harness';
+import { ISessionExecutionControl } from '#/session/executionControl/executionControl';
+import { IAgentStateService } from '#/agent/state/agentState';
+import { autonomousReceiptsKey } from '#/session/subagent/autonomousReceiptOps';
+import { appService, createTestAgent, testAgent } from '../../harness';
 import { stubBootstrap } from '../../app/bootstrap/stubs';
 import { stubLoopWithHooks, stubToolExecutor } from '../../agent/loop/stubs';
 import { registerStateServices } from '../../state/stubs';
@@ -2463,6 +2467,209 @@ describe('Stop and SubagentStop turn-scoped response plumbing', () => {
       ]);
     } finally {
       await ix?.dispose();
+      await disposables.dispose();
+    }
+  });
+
+  it('recovers Stop continuation guard across real execution pause/resume on the same turnId without disabling the next turn', async () => {
+    const observedStops: Array<{ readonly event: string; readonly turnId?: unknown; readonly step?: unknown; readonly stopHookActive?: unknown }> = [];
+    let pauseOnBlock: (() => Promise<void>) | undefined;
+    const hookEngine = {
+      trigger: async () => [],
+      fireAndForgetTrigger: async () => [],
+      triggerBlock: async (event: string, args: { inputData?: Record<string, unknown> }) => {
+        observedStops.push({
+          event,
+          turnId: args.inputData?.['turnId'],
+          step: args.inputData?.['step'],
+          stopHookActive: args.inputData?.['stopHookActive'],
+        });
+        if (event === 'Stop') {
+          if (pauseOnBlock !== undefined) {
+            const runPause = pauseOnBlock;
+            pauseOnBlock = undefined;
+            await runPause();
+          }
+          return { reason: 'verify before stopping' };
+        }
+        return undefined;
+      },
+    };
+    const agent = createTestAgent(
+      appService(IExternalHooksRunnerService, stubHookRunner(hookEngine)),
+    );
+    try {
+      const control = agent.get(ISessionExecutionControl);
+      const loop = agent.get(IAgentLoopService);
+      const context = agent.get(IAgentContextMemoryService);
+      const states = agent.get(IAgentStateService);
+
+      pauseOnBlock = async () => {
+        await control.pause({ operationId: 'pause-after-stop-block' });
+      };
+      agent.mockNextResponse({ type: 'text', text: 'turn 1 step 1' });
+      agent.mockNextResponse({ type: 'text', text: 'turn 1 step 2 after resume' });
+
+      await agent.rpc.prompt({ input: [{ type: 'text', text: 'first turn' }] });
+      await vi.waitFor(async () => expect(await control.read()).toMatchObject({ phase: 'paused' }));
+      const point = control.resumePoint('main');
+      expect(point).toBeDefined();
+      const firstTurnId = point!.turnId;
+      expect(observedStops).toEqual([
+        { event: 'Stop', turnId: firstTurnId, step: 1, stopHookActive: false },
+      ]);
+      expect(
+        context.get().some(
+          (message) =>
+            message.origin?.kind === 'system_trigger' &&
+            message.origin.name === 'stop_hook' &&
+            message.source?.turnId === firstTurnId,
+        ),
+      ).toBe(true);
+
+      expect(loop.preservePausedForExit?.()).toBe(true);
+      await loop.settled();
+
+      states.set(externalHooksStopHookContinuationUsedKey, false);
+
+      const internalLoop = loop as unknown as {
+        parkedForExit: boolean;
+        resumeExecution(resumePoint?: unknown): Promise<{ id: number; result: Promise<unknown> } | undefined>;
+        pumpTurns(): void;
+      };
+      internalLoop.parkedForExit = false;
+      const resumedTurn = await internalLoop.resumeExecution(point);
+      expect(resumedTurn?.id).toBe(firstTurnId);
+      await control.cancelPause({ operationId: 'release-after-stop-block', pauseOperationId: 'pause-after-stop-block' });
+      internalLoop.pumpTurns();
+      await resumedTurn!.result;
+      await loop.settled();
+
+      expect(observedStops).toEqual([
+        { event: 'Stop', turnId: firstTurnId, step: 1, stopHookActive: false },
+      ]);
+
+      agent.mockNextResponse({ type: 'text', text: 'turn 2 step 1' });
+      agent.mockNextResponse({ type: 'text', text: 'turn 2 step 2' });
+      await agent.rpc.prompt({ input: [{ type: 'text', text: 'second turn' }] });
+      await agent.untilTurnEnd();
+      await loop.settled();
+
+      expect(observedStops).toEqual([
+        { event: 'Stop', turnId: firstTurnId, step: 1, stopHookActive: false },
+        { event: 'Stop', turnId: firstTurnId + 1, step: 1, stopHookActive: false },
+      ]);
+    } finally {
+      await agent.dispose();
+    }
+  });
+
+  it('recovers SubagentStop guard and session/autonomous marks on same-turn re-materialization', async () => {
+    const disposables = new DisposableStore();
+    try {
+      const context = stubContextMemory();
+      const observedStops: Array<{ readonly event: string; readonly turnId?: unknown; readonly stopHookActive?: unknown }> = [];
+      const hookEngine = {
+        trigger: async () => [],
+        fireAndForgetTrigger: async () => [],
+        triggerBlock: async (event: string, args: { inputData?: Record<string, unknown> }) => {
+          observedStops.push({
+            event,
+            turnId: args.inputData?.['turnId'],
+            stopHookActive: args.inputData?.['stopHookActive'],
+          });
+          return { reason: 'subagent continue' };
+        },
+      };
+
+      const mountSubagent = (sessionMark: (agentId: string) => void) => {
+        const loop = stubLoopWithHooks();
+        const ix = createServices(disposables, {
+          strict: true,
+          additionalServices: (reg) => {
+            registerStateServices(reg);
+            registerTestAgentWireServices(reg, `wire/subagent-stop-recover-${Math.random()}`);
+            reg.defineInstance(IBootstrapService, stubBootstrap());
+            reg.defineInstance(ISessionContext, stubSessionContext());
+            reg.defineInstance(ISessionMetadata, stubSessionMetadata());
+            reg.defineInstance(
+              IAgentScopeContext,
+              makeAgentScopeContext({ agentId: 'child-recover', agentScope: 'subagent', parentAgentId: 'main' }),
+            );
+            reg.definePartialInstance(IConfigService, {});
+            reg.definePartialInstance(IPluginService, {});
+            reg.defineInstance(IAgentContextMemoryService, context);
+            reg.defineInstance(IAgentLoopService, loop);
+            reg.define(IEventBus, EventBusService);
+            reg.definePartialInstance(IAgentPromptService, {
+              hooks: createHooks(['onBeforeSubmitPrompt']),
+            });
+            reg.defineInstance(IAgentToolExecutorService, stubToolExecutor());
+            reg.definePartialInstance(IAgentPermissionGate, {});
+            reg.definePartialInstance(IAgentFullCompactionService, {
+              hooks: createHooks(['onWillCompact']),
+            });
+            reg.definePartialInstance(IAgentTaskService, {});
+            reg.definePartialInstance(IAgentProfileService, { getRecipeScriptHooks: async () => [] });
+            reg.definePartialInstance(ISessionExternalHooksService, {
+              markSubagentStopEvaluated: sessionMark,
+            });
+          },
+        });
+        ix.set(IExternalHooksRunnerService, stubHookRunner(hookEngine));
+        ix.set(IAgentExternalHooksService, new SyncDescriptor(AgentExternalHooksService));
+        const service = ix.get(IAgentExternalHooksService);
+        return { ix, loop, bus: ix.get(IEventBus), states: ix.get(IAgentStateService), service };
+      };
+
+      const signal = new AbortController().signal;
+      const firstMark = vi.fn();
+      const first = mountSubagent(firstMark);
+      first.bus.publish(new TurnStarted({ turnId: 4, origin: { kind: 'user' }, parentReceiptManaged: true }));
+      await first.loop.hooks.onDidFinishStep.run({ ...makeAfterStep(signal), turnId: 4, step: 1 });
+      expect(observedStops).toHaveLength(1);
+      expect(firstMark).toHaveBeenCalledWith('child-recover');
+
+      const secondMark = vi.fn();
+      const resumed = mountSubagent(secondMark);
+      resumed.bus.publish(new TurnStarted({ turnId: 4, origin: { kind: 'user' }, parentReceiptManaged: true }));
+      await resumed.loop.hooks.onDidFinishStep.run({ ...makeAfterStep(signal), turnId: 4, step: 2 });
+      expect(observedStops).toHaveLength(1);
+      expect(secondMark).toHaveBeenCalledWith('child-recover');
+      resumed.bus.publish(new TurnEnded({ turnId: 4, reason: 'completed', durationMs: 0 }));
+
+      resumed.states.contributeState(autonomousReceiptsKey);
+      resumed.states.set(autonomousReceiptsKey, {
+        pending: {
+          5: {
+            turnId: 5,
+            result: 'auto result',
+            endedAt: 1,
+          } as never,
+        },
+      });
+      resumed.bus.publish(new TurnStarted({ turnId: 5, origin: { kind: 'user' }, parentReceiptManaged: false }));
+      await resumed.loop.hooks.onDidFinishStep.run({ ...makeAfterStep(signal), turnId: 5, step: 1 });
+      expect(observedStops).toHaveLength(2);
+
+      const thirdMark = vi.fn();
+      const resumedAuto = mountSubagent(thirdMark);
+      resumedAuto.states.contributeState(autonomousReceiptsKey);
+      resumedAuto.states.set(autonomousReceiptsKey, {
+        pending: {
+          5: {
+            turnId: 5,
+            result: 'auto result',
+            endedAt: 1,
+          } as never,
+        },
+      });
+      resumedAuto.bus.publish(new TurnStarted({ turnId: 5, origin: { kind: 'user' }, parentReceiptManaged: false }));
+      await resumedAuto.loop.hooks.onDidFinishStep.run({ ...makeAfterStep(signal), turnId: 5, step: 2 });
+      expect(observedStops).toHaveLength(2);
+      resumedAuto.bus.publish(new TurnEnded({ turnId: 5, reason: 'completed', durationMs: 0 }));
+      expect(resumedAuto.service.consumeAutonomousStop(5)).toBe(true);
+    } finally {
       await disposables.dispose();
     }
   });

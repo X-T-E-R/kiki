@@ -903,4 +903,105 @@ describe('SSH same-fingerprint environment inheritance', () => {
     expect(sshInjections(resumed.context)).toHaveLength(2);
     expect(textOf(sshInjections(resumed.context).at(-1)!)).toContain('<ssh_hosts_removed>\ndev\n</ssh_hosts_removed>');
   });
+
+  it('reconciles non-first step when visible disclosure still shows Linux while instance map and live probe hold a new platform after append failure or undo', async () => {
+    const f = await fixture();
+    const linux = new FakeRuntime(
+      { workspaceId: 'workspace', runtimeId: 'ssh:dev', generation: '1' },
+      { environment: { osKind: 'Linux', osVersion: '6.8', shellName: 'bash', shellPath: '/bin/bash' } },
+    );
+    const macos = new FakeRuntime(
+      { workspaceId: 'workspace', runtimeId: 'ssh:dev', generation: '2' },
+      { environment: { osKind: 'macOS', osVersion: '15.0', shellName: 'sh', shellPath: '/bin/sh' } },
+    );
+    f.runtime.acquireFor = () => ({ runtime: linux, track: (r) => r, dispose: () => {} });
+    expect(await f.call('dev')).toBeUndefined();
+    f.context.append(userMessage('Turn 1'));
+    await f.step(true);
+    expect(sshInjections(f.context)).toHaveLength(1);
+    expect(textOf(sshInjections(f.context)[0]!)).toContain('platform: Linux, shell: bash');
+
+    f.context.append(userMessage('Turn 2'));
+    f.runtime.acquireFor = () => ({ runtime: macos, track: (r) => r, dispose: () => {} });
+    const appendSpy = vi.spyOn(f.context, 'appendObservable').mockImplementationOnce(() => {
+      throw new Error('simulated append failure');
+    });
+    await f.step(false);
+    appendSpy.mockRestore();
+    expect(sshInjections(f.context)).toHaveLength(1);
+    expect(textOf(sshInjections(f.context)[0]!)).toContain('platform: Linux, shell: bash');
+
+    await f.step(false);
+    expect(sshInjections(f.context)).toHaveLength(2);
+    const recovered = textOf(sshInjections(f.context).at(-1)!);
+    expect(recovered).toContain('<ssh_hosts_removed>\ndev\n</ssh_hosts_removed>');
+    expect(recovered).toContain('platform: macOS, shell: sh');
+
+    const listCallsStable = vi.mocked(f.hosts.list).mock.calls.length;
+    await f.step(false);
+    expect(vi.mocked(f.hosts.list).mock.calls.length).toBe(listCallsStable);
+    expect(sshInjections(f.context)).toHaveLength(2);
+
+    f.context.undo(1);
+    expect(sshInjections(f.context)).toHaveLength(1);
+    expect(textOf(sshInjections(f.context)[0]!)).toContain('platform: Linux, shell: bash');
+
+    await f.step(false);
+    expect(sshInjections(f.context)).toHaveLength(2);
+    expect(textOf(sshInjections(f.context).at(-1)!)).toContain('platform: macOS, shell: sh');
+
+    f.context.append(userMessage('Turn 3'));
+    await f.step(false);
+    f.context.undo(1);
+    f.context.append(userMessage('Turn 4'));
+    f.runtime.acquireFor = () => { throw new Error('transient lease miss'); };
+    await f.step(false);
+    expect(sshInjections(f.context)).toHaveLength(2);
+
+    linux.dispose();
+    macos.dispose();
+  });
+
+  it('does not downgrade disclosed environment across consecutive failing lease probes on non-first steps', async () => {
+    const first = await fixture();
+    const linux = new FakeRuntime(
+      { workspaceId: 'workspace', runtimeId: 'ssh:dev', generation: '1' },
+      { environment: { osKind: 'Linux', osVersion: '6.8', shellName: 'bash', shellPath: '/bin/bash' } },
+    );
+    first.runtime.acquireFor = () => ({ runtime: linux, track: (r) => r, dispose: () => {} });
+    expect(await first.call('dev')).toBeUndefined();
+    await first.step(true);
+    const history = JSON.parse(JSON.stringify(first.context.get())) as ContextMessage[];
+    linux.dispose();
+    await first.dispose();
+
+    const resumed = await fixture({ home: first.home });
+    resumed.context.append(...history, userMessage('Continue'));
+    resumed.runtime.acquireFor = () => { throw new Error('probe failed 1'); };
+    const listBefore = vi.mocked(resumed.hosts.list).mock.calls.length;
+    await resumed.step(false);
+    await resumed.step(false);
+    expect(vi.mocked(resumed.hosts.list).mock.calls.length).toBe(listBefore);
+    expect(sshInjections(resumed.context)).toHaveLength(1);
+    expect(textOf(sshInjections(resumed.context)[0]!)).toContain('platform: Linux, shell: bash');
+
+    await resumed.step(true);
+    expect(sshInjections(resumed.context)).toHaveLength(1);
+    expect(textOf(sshInjections(resumed.context)[0]!)).not.toContain('not yet probed');
+  });
+
+  it('retracts already-disclosed hosts when native SSH is disabled in the same instance', async () => {
+    const f = await fixture();
+    expect(await f.call('dev')).toBeUndefined();
+    await f.step(true);
+    expect(sshInjections(f.context)).toHaveLength(1);
+
+    f.runtime.nativeSshEnabled = () => false;
+    await f.step(false);
+    expect(sshInjections(f.context)).toHaveLength(2);
+    expect(textOf(sshInjections(f.context).at(-1)!)).toContain('<ssh_hosts_removed>\ndev\n</ssh_hosts_removed>');
+
+    await f.step(false);
+    expect(sshInjections(f.context)).toHaveLength(2);
+  });
 });
