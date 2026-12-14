@@ -8,10 +8,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   IAgentLifecycleService,
+  IAgentProfileService,
+  IAgentPromptService,
   IAgentTaskService,
   IAppendLogStore,
+  IAuthSummaryService,
   IBlobStore,
   IFileSystemStorageService,
+  IModelCatalog,
   IPluginService,
   ISessionActivityView,
   ISessionContext,
@@ -22,7 +26,9 @@ import {
   closeSessionById,
   ensureMainAgent,
   getLiveSessionById,
+  type ScopeSeed,
 } from '@kiki/agent-core-v2';
+import type { Model } from '@kiki/agent-core-v2/kosong/model/catalog';
 import { ISessionMediaStore } from '@kiki/agent-core-v2/agent/media/sessionMediaStore';
 import { UsageRecord } from '@kiki/agent-core-v2/agent/usage/usageOps';
 import type { SessionMeta } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetadata';
@@ -33,6 +39,7 @@ import { openPersistedToolMedia, resolveSessionMediaScope } from '../src/service
 import { usageRuntime } from '../src/usage/usageRuntime';
 import { authHeaders } from './helpers/auth';
 import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
+import { solidPng } from './helpers/png';
 
 interface Envelope<T> {
   readonly code: number;
@@ -116,7 +123,7 @@ describe('ephemeral session live-scope routes and lifecycle', () => {
   let server: RunningServer | undefined;
   let base = '';
 
-  const startTestServer = async (extraConfig = ''): Promise<void> => {
+  const startTestServer = async (extraConfig = '', seeds?: ScopeSeed): Promise<void> => {
     await writeFile(
       join(home, 'config.toml'),
       [
@@ -154,6 +161,7 @@ describe('ephemeral session live-scope routes and lifecycle', () => {
       port: 0,
       homeDir: home,
       logLevel: 'silent',
+      seeds,
     });
     base = `http://127.0.0.1:${server.port}`;
   };
@@ -869,5 +877,202 @@ describe('ephemeral session live-scope routes and lifecycle', () => {
     expect(publishedSqlUsage[child.id]?.records ?? []).toEqual([]);
     expect(publishedSqlUsage[child.id]?.totals).toBeUndefined();
     expect(await server!.core.accessor.get(ISessionIndex).get(sessionId)).toBeUndefined();
+  });
+
+  it('F1: targeted ephemeral fork excludes truncated turn media, metadata, attachments, and export ZIP entries while full fork retains all', async () => {
+    await server!.close();
+    server = undefined;
+
+    const fixtureModel = {
+      id: 'stub',
+      name: 'stub',
+      aliases: [],
+      protocol: 'openai',
+      headers: {},
+      capabilities: {
+        image_in: true,
+        video_in: false,
+        audio_in: true,
+        thinking: true,
+        tool_use: false,
+        max_context_tokens: 100000,
+      },
+      maxContextSize: 100000,
+      supportEfforts: ['low', 'high'],
+      defaultEffort: 'high',
+      alwaysThinking: false,
+      providerName: 'stub',
+      imagePolicy: { acceptedTypes: new Set(['image/png']), convertUnsupported: 'off' },
+      authProvider: { getAuth: async () => ({ apiKey: 'fixture' }) },
+    } as Model;
+
+    const modelCatalog: IModelCatalog = {
+      _serviceBrand: undefined,
+      get: () => fixtureModel,
+      getRequester: () => ({
+        model: fixtureModel,
+        request: async function* () {
+          yield {
+            type: 'finish' as const,
+            message: { role: 'assistant' as const, content: [{ type: 'text' as const, text: 'ack' }], toolCalls: [] },
+            providerFinishReason: 'completed' as const,
+          };
+        },
+      }),
+      getConnectionRequester: () => { throw new Error('not exercised'); },
+      getConnectionEndpoint: () => { throw new Error('not exercised'); },
+      inspect: () => { throw new Error('not exercised'); },
+      ping: () => { throw new Error('not exercised'); },
+      findByName: () => [],
+      listModels: async () => [],
+      listProviders: async () => [],
+      getProvider: async () => { throw new Error('not exercised'); },
+      setDefaultModel: async () => { throw new Error('not exercised'); },
+    };
+
+    await startTestServer('', [
+      [IModelCatalog, modelCatalog],
+      [IAuthSummaryService, {
+        _serviceBrand: undefined,
+        summarize: async () => [],
+        ensureReady: async () => {},
+      }],
+    ]);
+
+    const uploadFile = async (bytes: Uint8Array, name: string, mediaType: string): Promise<string> => {
+      const form = new FormData();
+      form.set('file', new Blob([Uint8Array.from(bytes).buffer], { type: mediaType }), name);
+      const res = await fetch(`${base}/api/files`, {
+        method: 'POST',
+        headers: authHeaders(server!),
+        body: form,
+      });
+      const body = (await res.json()) as Envelope<{ id: string }>;
+      expect(body.code, JSON.stringify(body)).toBe(0);
+      return body.data.id;
+    };
+
+    const deleteStagedFile = async (fileId: string): Promise<void> => {
+      const res = await fetch(`${base}/api/files/${fileId}`, {
+        method: 'DELETE',
+        headers: authHeaders(server!),
+      });
+      const body = (await res.json()) as Envelope<{ deleted: boolean }>;
+      expect(body.code, JSON.stringify(body)).toBe(0);
+      expect(body.data.deleted).toBe(true);
+    };
+
+    const created = await postJson<SessionWire>('/api/sessions', {
+      metadata: { cwd },
+      ephemeral: true,
+      title: 'ephemeral targeted fork media',
+    });
+    expect(created.body.code, JSON.stringify(created.body)).toBe(0);
+    const srcId = created.body.data.id;
+    const workspaceId = created.body.data.workspace_id;
+
+    const live = getLiveSessionById(server!.core.accessor, srcId)!;
+    const main = await ensureMainAgent(live);
+    await main.accessor.get(IAgentProfileService).bind({ profile: 'agent', model: 'stub', thinking: 'high' });
+
+    const pngA = solidPng(4, 4);
+    const oggB = Buffer.from([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02]);
+    const fileA = await uploadFile(pngA, 'keep-a.png', 'image/png');
+    const fileB = await uploadFile(oggB, 'drop-b.ogg', 'audio/ogg');
+
+    const promptA = await postJson<{ prompt_id: string; user_message_id: string }>(
+      `/api/sessions/${srcId}/prompts`,
+      {
+        content: [
+          { type: 'text', text: 'Turn A with kept image' },
+          { type: 'image', source: { kind: 'file', file_id: fileA }, name: 'keep-a.png' },
+        ],
+      },
+    );
+    expect(promptA.body.code, JSON.stringify(promptA.body)).toBe(0);
+    await vi.waitFor(() => {
+      const prompts = main.accessor.get(IAgentPromptService).list();
+      expect(prompts.active).toBeUndefined();
+      expect(prompts.pending).toEqual([]);
+      expect(live.accessor.get(ISessionActivityView).state().busy).toBe(false);
+    }, { timeout: 5_000 });
+
+    const promptB = await postJson<{ prompt_id: string; user_message_id: string }>(
+      `/api/sessions/${srcId}/prompts`,
+      {
+        content: [
+          { type: 'text', text: 'Turn B with truncated audio' },
+          { type: 'audio', source: { kind: 'file', file_id: fileB }, name: 'drop-b.ogg' },
+        ],
+      },
+    );
+    expect(promptB.body.code, JSON.stringify(promptB.body)).toBe(0);
+    await vi.waitFor(() => {
+      const prompts = main.accessor.get(IAgentPromptService).list();
+      expect(prompts.active).toBeUndefined();
+      expect(prompts.pending).toEqual([]);
+      expect(live.accessor.get(ISessionActivityView).state().busy).toBe(false);
+    }, { timeout: 5_000 });
+
+    await deleteStagedFile(fileA);
+    await deleteStagedFile(fileB);
+
+    const targetedFork = await postJson<SessionWire>(`/api/sessions/${srcId}:fork`, {
+      through_message_id: promptA.body.data.user_message_id,
+      title: 'targeted fork through A',
+    });
+    expect(targetedFork.body.code, JSON.stringify(targetedFork.body)).toBe(0);
+    const targetedForkId = targetedFork.body.data.id;
+
+    const fullFork = await postJson<SessionWire>(`/api/sessions/${srcId}:fork`, {
+      title: 'full fork keeps all',
+    });
+    expect(fullFork.body.code, JSON.stringify(fullFork.body)).toBe(0);
+    const fullForkId = fullFork.body.data.id;
+
+    const ended = await postJson<{ ended: boolean }>(`/api/sessions/${srcId}/ephemeral/end`, {});
+    expect(ended.body.code, JSON.stringify(ended.body)).toBe(0);
+    await expect(stat(join(home, 'ephemeral', workspaceId, srcId))).rejects.toMatchObject({ code: 'ENOENT' });
+
+    const targetedMediaA = await fetch(`${base}/api/sessions/${targetedForkId}/media/${encodeURIComponent(fileA)}`, {
+      headers: authHeaders(server!),
+    });
+    expect(targetedMediaA.status).toBe(200);
+    expect(Buffer.from(await targetedMediaA.arrayBuffer())).toEqual(pngA);
+
+    const targetedMediaB = await fetch(`${base}/api/sessions/${targetedForkId}/media/${encodeURIComponent(fileB)}`, {
+      headers: authHeaders(server!),
+    });
+    expect(targetedMediaB.status).toBe(404);
+    expect(((await targetedMediaB.json()) as Envelope<unknown>).code).toBe(ErrorCode.FILE_NOT_FOUND);
+
+    const targetedFiles = await listFilesRecursive(join(home, 'sessions', workspaceId, targetedForkId));
+    expect(targetedFiles.some((file) => file.includes(fileA))).toBe(true);
+    expect(targetedFiles.filter((file) => file.includes(fileB))).toEqual([]);
+
+    const exportRes = await fetch(`${base}/api/sessions/${targetedForkId}/export`, {
+      method: 'POST',
+      headers: authHeaders(server!, { 'content-type': 'application/json' }),
+      body: JSON.stringify({}),
+    });
+    expect(exportRes.status).toBe(200);
+    expect(exportRes.headers.get('content-type')).toContain('application/zip');
+    const zipBytes = Buffer.from(await exportRes.arrayBuffer());
+    expect(zipBytes.subarray(0, 2).toString('latin1')).toBe('PK');
+    expect(zipBytes.includes(Buffer.from(fileA, 'utf8'))).toBe(true);
+    expect(zipBytes.includes(Buffer.from(fileB, 'utf8'))).toBe(false);
+    expect(zipBytes.includes(oggB)).toBe(false);
+
+    const fullMediaA = await fetch(`${base}/api/sessions/${fullForkId}/media/${encodeURIComponent(fileA)}`, {
+      headers: authHeaders(server!),
+    });
+    expect(fullMediaA.status).toBe(200);
+    expect(Buffer.from(await fullMediaA.arrayBuffer())).toEqual(pngA);
+
+    const fullMediaB = await fetch(`${base}/api/sessions/${fullForkId}/media/${encodeURIComponent(fileB)}`, {
+      headers: authHeaders(server!),
+    });
+    expect(fullMediaB.status).toBe(200);
+    expect(Buffer.from(await fullMediaB.arrayBuffer())).toEqual(oggB);
   });
 });

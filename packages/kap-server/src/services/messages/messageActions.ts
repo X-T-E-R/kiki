@@ -231,7 +231,7 @@ async function rewriteMessage(
     const userMessageId = original.id ?? userEntry.message.id;
     const execution = await prepareExecutionOverrides(agent, body);
     validatePromptRuntimeControls(agent.accessor, execution);
-    await assertRewriteLaunchPrerequisites(session, agent, body);
+    await assertRewriteLaunchPrerequisites(session, agent, body, execution);
     let { origin, content } = original;
     if (resolvedContent !== undefined) {
       const input = contentToCoreParts(resolvedContent);
@@ -324,11 +324,87 @@ function normalizeRewriteHandle(
   };
 }
 
+async function validateRewriteExecutionBinding(
+  agent: IAgentScopeHandle,
+  execution: import('@kiki/agent-core-v2').PromptExecutionBinding | undefined,
+): Promise<void> {
+  const profile = agent.accessor.get(IAgentProfileService);
+  const binding = profile.data();
+  const concreteThinking = typeof execution?.thinking === 'string' ? execution.thinking : undefined;
+  if (
+    execution?.execution === undefined &&
+    binding.driver !== 'external' &&
+    (binding.executorId ?? 'native') === 'native' &&
+    binding.execution === undefined &&
+    binding.profileName === undefined &&
+    binding.modelAlias === undefined
+  ) {
+    await profile.validateBind({
+      profile: execution?.profile,
+      model: execution?.model,
+      thinking: concreteThinking,
+      strictThinking: concreteThinking !== undefined,
+    });
+    return;
+  }
+  if (execution === undefined) {
+    if (binding.execution?.schedule?.choice === 'auto' && (binding.executorId ?? 'native') !== 'native') {
+      await profile.validateBind({ execution: binding.execution.selection });
+    }
+    return;
+  }
+  if (execution.thinking === null && execution.execution === undefined && execution.profile === undefined) {
+    if (binding.execution !== undefined) {
+      await profile.validateBind({
+        execution: {
+          ...binding.execution.selection,
+          overrides: { ...binding.execution.selection.overrides, thinking: null },
+        },
+        model: execution.model,
+        thinking: null,
+      });
+    }
+    return;
+  }
+  if (execution.execution !== undefined) {
+    await profile.validateBind({
+      execution: {
+        ...execution.execution,
+        overrides: {
+          ...execution.execution.overrides,
+          permission_mode: execution.permissionMode ?? execution.execution.overrides?.permission_mode,
+        },
+      },
+      model: execution.model,
+      thinking: execution.thinking,
+    });
+    return;
+  }
+  if (binding.execution !== undefined && execution.profile === undefined && (execution.model !== undefined || concreteThinking !== undefined)) {
+    await profile.validateBind({
+      execution: binding.execution.selection,
+      model: execution.model,
+      thinking: concreteThinking,
+    });
+    return;
+  }
+  if (execution.profile !== undefined && binding.profileName !== execution.profile) {
+    await profile.validateBind({
+      profile: execution.profile,
+      model: execution.model,
+      thinking: concreteThinking,
+      strictThinking: concreteThinking !== undefined,
+    });
+  }
+}
+
 async function assertRewriteLaunchPrerequisites(
   session: ISessionScopeHandle,
   agent: IAgentScopeHandle,
   overrides: PromptExecutionOverrides,
+  execution: import('@kiki/agent-core-v2').PromptExecutionBinding | undefined,
 ): Promise<void> {
+  await validateRewriteExecutionBinding(agent, execution);
   const profile = agent.accessor.get(IAgentProfileService);
   const binding = profile.data();
   const config = agent.accessor.get(IConfigService);
@@ -338,33 +414,6 @@ async function assertRewriteLaunchPrerequisites(
   let effectiveExecutor = binding.executorId ?? 'native';
   if (overrides.execution !== undefined) {
     effectiveExecutor = overrides.execution.executor;
-    if (effectiveExecutor === 'native') {
-      const requestedModel = nonEmptyString(overrides.model) ?? nonEmptyString(overrides.execution.overrides?.model ?? undefined);
-      let profileModel: string | undefined;
-      let hasEndpoint = false;
-      if (overrides.execution.profile_file !== undefined) {
-        const selected = await profile.resolveFile(overrides.execution.profile_file);
-        profileModel = nonEmptyString(selected.modelAlias);
-        hasEndpoint = selected.endpoint !== undefined;
-      } else if (overrides.execution.profile !== undefined) {
-        const catalog = session.accessor.get(ISessionAgentProfileCatalog);
-        await catalog.ready;
-        const selected = overrides.execution.profile === DEFAULT_AGENT_PROFILE_NAME
-          ? catalog.getDefault()
-          : catalog.get(overrides.execution.profile);
-        if (selected === undefined) {
-          throw new Error2(ErrorCodes.REQUEST_INVALID, `Unknown agent profile: "${overrides.execution.profile}"`);
-        }
-        profileModel = nonEmptyString(selected.modelAlias);
-        hasEndpoint = selected.endpoint !== undefined;
-      } else if ((binding.executorId ?? 'native') === 'native') {
-        profileModel = nonEmptyString(binding.modelAlias);
-        hasEndpoint = binding.endpoint !== undefined;
-      }
-      if (requestedModel === undefined && profileModel === undefined && !hasEndpoint && defaultModel === undefined) {
-        throw new Error2(ErrorCodes.MODEL_NOT_CONFIGURED, 'No model is configured for this rewrite request.');
-      }
-    }
   } else if (overrides.profile !== undefined && overrides.profile !== binding.profileName) {
     const catalog = session.accessor.get(ISessionAgentProfileCatalog);
     await catalog.ready;
@@ -375,15 +424,6 @@ async function assertRewriteLaunchPrerequisites(
       throw new Error2(ErrorCodes.REQUEST_INVALID, `Unknown agent profile: "${overrides.profile}"`);
     }
     effectiveExecutor = selected.executor ?? 'native';
-    if (
-      effectiveExecutor === 'native' &&
-      nonEmptyString(overrides.model) === undefined &&
-      nonEmptyString(selected.modelAlias) === undefined &&
-      selected.endpoint === undefined &&
-      defaultModel === undefined
-    ) {
-      throw new Error2(ErrorCodes.MODEL_NOT_CONFIGURED, `No model is configured for profile "${selected.name}".`);
-    }
   } else if (effectiveExecutor === 'native') {
     const boundModel = nonEmptyString(binding.modelAlias);
     const requestedModel = nonEmptyString(overrides.model);
@@ -686,7 +726,7 @@ export async function prepareExecutionOverrides(
 ): Promise<import('@kiki/agent-core-v2').PromptExecutionBinding | undefined> {
   const profile = agent.accessor.get(IAgentProfileService);
   const concreteThinking = typeof overrides.thinking === 'string' ? overrides.thinking : undefined;
-  if (overrides.model !== undefined || concreteThinking !== undefined) {
+  if (overrides.execution === undefined && (overrides.model !== undefined || concreteThinking !== undefined)) {
     const binding = profile.data();
     if ((binding.executorId ?? 'native') === 'native') {
       if (binding.modelAlias !== undefined && (overrides.profile === undefined || overrides.profile === binding.profileName)) {

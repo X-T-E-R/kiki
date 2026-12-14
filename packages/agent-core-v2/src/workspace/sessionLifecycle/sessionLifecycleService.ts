@@ -219,10 +219,16 @@ function raceBooleanWithSignal(promise: Promise<boolean>, signal?: AbortSignal):
 }
 import { SessionArchived } from './sessionLifecycleEvents';
 import {
+  collectTargetedForkCopyFilter,
+  mediaFileIdFromEntry,
+  type ForkCopyFilter,
+} from './internal/forkRetainedResources';
+import {
   assertForkTurnIndex,
   countVisibleUserTurns,
   sliceMainRecordsAtTurn,
   sliceSubagentRecordsAtTime,
+  type MainTurnSlice,
 } from './internal/forkTurnSlice';
 import {
   collectPromotedDescendantIds,
@@ -1673,14 +1679,104 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
         await this.assertNewSession(targetId);
       }
 
+      let latestSourceMeta = sourceMeta;
+      let sourceAgents: Readonly<Record<string, AgentMeta>> = sourceMeta?.agents ?? {};
+      let agentIds: string[] = [];
+      const retainedAgentIds: string[] = [];
+      let mainSourceRecords: WireRecord[] | undefined;
+      let turnSlice: MainTurnSlice | undefined;
+      const rawRecordsByAgent = new Map<string, readonly WireRecord[]>();
+      let copyFilter: ForkCopyFilter | undefined;
+
+      const loadForkSourceRecords = async (): Promise<void> => {
+        latestSourceMeta = sourceHandle !== undefined
+          ? await sourceHandle.accessor.get(ISessionMetadata).read()
+          : sourceMeta;
+        if (hasActiveTurnOnSession(sourceHandle, opts.externalMaterialOnly === true)) anyActiveTurn = true;
+        sourceAgents = latestSourceMeta?.agents ?? sourceMeta?.agents ?? {};
+        agentIds = opts.externalMaterialOnly === true
+          ? [MAIN_AGENT_ID]
+          : Object.keys(sourceAgents);
+        opts.signal?.throwIfAborted();
+        mainSourceRecords ??= await this.readSourceWireRecords(sourceHandle, sourceId, MAIN_AGENT_ID, repairSource);
+        if (opts.turnIndex !== undefined && turnSlice === undefined) {
+          turnSlice = sliceMainRecordsAtTurn(
+            mainSourceRecords,
+            sourceId,
+            opts.turnIndex,
+            opts.throughUserMessage,
+            opts.throughMessageId,
+          );
+        }
+        const nonMainAgentIds = agentIds.filter((id) => id !== MAIN_AGENT_ID);
+        const nonMainRecordsList = await runWithConcurrency(
+          nonMainAgentIds,
+          AGENT_IO_CONCURRENCY,
+          async (agentId) => {
+            const loaded = await this.readSourceWireRecords(sourceHandle, sourceId, agentId, repairSource);
+            return turnSlice === undefined ? loaded : sliceSubagentRecordsAtTime(loaded, turnSlice.cutoffTime);
+          },
+          opts.signal,
+        );
+        const nonMainRecordsById = new Map<string, readonly WireRecord[]>();
+        for (let index = 0; index < nonMainAgentIds.length; index += 1) {
+          nonMainRecordsById.set(nonMainAgentIds[index]!, nonMainRecordsList[index]!);
+        }
+        for (const agentId of agentIds) {
+          if (agentId === MAIN_AGENT_ID) {
+            rawRecordsByAgent.set(agentId, turnSlice === undefined ? mainSourceRecords : turnSlice.records);
+            retainedAgentIds.push(agentId);
+            continue;
+          }
+          const subagentRecords = nonMainRecordsById.get(agentId) ?? [];
+          if (turnSlice !== undefined && subagentRecords.length === 0) continue;
+          rawRecordsByAgent.set(agentId, subagentRecords);
+          retainedAgentIds.push(agentId);
+        }
+        if (hasActiveTurnOnSession(sourceHandle, opts.externalMaterialOnly === true)) anyActiveTurn = true;
+      };
+
       if (opts.turnIndex !== undefined) {
-        sliceMainRecordsAtTurn(
-          await this.readSourceWireRecords(sourceHandle, sourceId, MAIN_AGENT_ID, repairSource),
+        mainSourceRecords = await this.readSourceWireRecords(sourceHandle, sourceId, MAIN_AGENT_ID, repairSource);
+        turnSlice = sliceMainRecordsAtTurn(
+          mainSourceRecords,
           sourceId,
           opts.turnIndex,
           opts.throughUserMessage,
           opts.throughMessageId,
         );
+        await loadForkSourceRecords();
+        if (!anyActiveTurn && hasUnsettledForkRecords(rawRecordsByAgent, opts.throughUserMessage === true)) {
+          anyActiveTurn = true;
+        }
+        const recordsForFilter = new Map<string, readonly WireRecord[]>();
+        for (const agentId of retainedAgentIds) {
+          const raw = rawRecordsByAgent.get(agentId) ?? [];
+          if (!anyActiveTurn) {
+            recordsForFilter.set(
+              agentId,
+              opts.externalMaterialOnly === true && agentId === MAIN_AGENT_ID
+                ? externalMaterialForkRecords(raw)
+                : raw,
+            );
+          } else if (agentId === MAIN_AGENT_ID) {
+            const prepared = opts.externalMaterialOnly === true ? externalMaterialForkRecords(raw) : raw;
+            const base = opts.throughUserMessage === true
+              ? filterSettledForkRecords(prepared)
+              : filterSettledForkRecords(sliceSettledAgentRecords(prepared).records);
+            recordsForFilter.set(agentId, base);
+          } else {
+            recordsForFilter.set(agentId, filterSettledForkRecords(sliceSettledAgentRecords(raw).records));
+          }
+        }
+        const sourceMediaFileIds = await this.listSourceMediaFileIds(sourceSessionDir);
+        copyFilter = collectTargetedForkCopyFilter({
+          recordsByAgent: recordsForFilter,
+          retainedAgentIds: new Set(retainedAgentIds),
+          sourceSessionDir,
+          sourceAgents,
+          sourceMediaFileIds,
+        });
       }
 
       opts.signal?.throwIfAborted();
@@ -1698,6 +1794,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
         sourceSessionDir,
         targetSessionDir,
         opts.signal,
+        copyFilter,
       );
       if (opts.externalMaterialOnly === true) {
         await this.pruneExternalMaterialForkFiles(targetSessionDir);
@@ -1712,60 +1809,12 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
       const targetCtx = target.accessor.get(ISessionContext);
       const targetMeta = target.accessor.get(ISessionMetadata);
 
-      const latestSourceMeta = sourceHandle !== undefined
-        ? await sourceHandle.accessor.get(ISessionMetadata).read()
-        : sourceMeta;
-      if (hasActiveTurnOnSession(sourceHandle, opts.externalMaterialOnly === true)) anyActiveTurn = true;
-      const sourceAgents = latestSourceMeta?.agents ?? sourceMeta?.agents ?? {};
-      const agentIds = opts.externalMaterialOnly === true
-        ? [MAIN_AGENT_ID]
-        : Object.keys(sourceAgents);
-      const retainedAgentIds: string[] = [];
+      if (opts.turnIndex === undefined) {
+        await loadForkSourceRecords();
+      }
       let settledMainLastTurnReason = latestSourceMeta?.lastTurnReason ?? sourceMeta?.lastTurnReason;
       const isAcpExecutor = (id: string) =>
         this.instantiation.invokeFunction((accessor) => accessor.get(IAgentExecutorRegistry).get(id)?.protocol === 'acp-v1');
-
-      opts.signal?.throwIfAborted();
-      const mainSourceRecords = await this.readSourceWireRecords(sourceHandle, sourceId, MAIN_AGENT_ID, repairSource);
-      const turnSlice =
-        opts.turnIndex === undefined
-          ? undefined
-          : sliceMainRecordsAtTurn(
-              mainSourceRecords,
-              sourceId,
-              opts.turnIndex,
-              opts.throughUserMessage,
-              opts.throughMessageId,
-            );
-
-      const rawRecordsByAgent = new Map<string, readonly WireRecord[]>();
-      const nonMainAgentIds = agentIds.filter((id) => id !== MAIN_AGENT_ID);
-      const nonMainRecordsList = await runWithConcurrency(
-        nonMainAgentIds,
-        AGENT_IO_CONCURRENCY,
-        async (agentId) => {
-          const loaded = await this.readSourceWireRecords(sourceHandle, sourceId, agentId, repairSource);
-          return turnSlice === undefined ? loaded : sliceSubagentRecordsAtTime(loaded, turnSlice.cutoffTime);
-        },
-        opts.signal,
-      );
-      const nonMainRecordsById = new Map<string, readonly WireRecord[]>();
-      for (let index = 0; index < nonMainAgentIds.length; index += 1) {
-        nonMainRecordsById.set(nonMainAgentIds[index]!, nonMainRecordsList[index]!);
-      }
-      for (const agentId of agentIds) {
-        if (agentId === MAIN_AGENT_ID) {
-          rawRecordsByAgent.set(agentId, turnSlice === undefined ? mainSourceRecords : turnSlice.records);
-          retainedAgentIds.push(agentId);
-          continue;
-        }
-        const subagentRecords = nonMainRecordsById.get(agentId) ?? [];
-        if (turnSlice !== undefined && subagentRecords.length === 0) continue;
-        rawRecordsByAgent.set(agentId, subagentRecords);
-        retainedAgentIds.push(agentId);
-      }
-
-      if (hasActiveTurnOnSession(sourceHandle, opts.externalMaterialOnly === true)) anyActiveTurn = true;
 
       const descendantIdSet = new Set(retainedAgentIds.filter((id) => id !== MAIN_AGENT_ID));
       const taskDocsByAgent = new Map<string, ReadonlyMap<string, PromotedTaskDocument>>();
@@ -2121,7 +2170,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
       }
       const resolvedGroupId = opts.groupId;
       const totalVisibleTurns = opts.turnIndex === undefined
-        ? countVisibleUserTurns(settledMainRecords ?? mainSourceRecords)
+        ? countVisibleUserTurns(settledMainRecords ?? mainSourceRecords ?? [])
         : undefined;
       const resolvedTurnIndex =
         opts.turnIndex !== undefined
@@ -2861,7 +2910,35 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     await Promise.all(removals);
   }
 
-  private async copySessionFiles(sourceDir: string, targetDir: string, signal?: AbortSignal): Promise<void> {
+  private async listSourceMediaFileIds(sourceDir: string): Promise<ReadonlySet<string>> {
+    const ids = new Set<string>();
+    const scanDir = async (dir: string, isMetadata: boolean): Promise<void> => {
+      let entries: readonly HostDirEntry[];
+      try {
+        entries = await this.hostFs.readdir(dir);
+      } catch (error) {
+        if (isMissingFileError(error)) return;
+        throw error;
+      }
+      for (const entry of entries) {
+        if (!entry.isFile) continue;
+        const fileId = mediaFileIdFromEntry(entry.name, isMetadata);
+        if (fileId !== undefined) ids.add(fileId);
+      }
+    };
+    await Promise.all([
+      scanDir(join(sourceDir, 'media'), false),
+      scanDir(join(sourceDir, 'media', 'meta'), true),
+    ]);
+    return ids;
+  }
+
+  private async copySessionFiles(
+    sourceDir: string,
+    targetDir: string,
+    signal?: AbortSignal,
+    filter?: ForkCopyFilter,
+  ): Promise<void> {
     signal?.throwIfAborted();
     let entries: readonly HostDirEntry[];
     try {
@@ -2870,7 +2947,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
       if (isMissingFileError(error)) return;
       throw error;
     }
-    await this.copySessionDirEntries(sourceDir, targetDir, entries, '', signal);
+    await this.copySessionDirEntries(sourceDir, targetDir, entries, '', signal, filter);
   }
 
   private async copySessionDirEntries(
@@ -2879,6 +2956,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     entries: readonly HostDirEntry[],
     relBase: string,
     signal?: AbortSignal,
+    filter?: ForkCopyFilter,
   ): Promise<void> {
     const targetDirs = new Set<string>();
     const files: { readonly sourcePath: string; readonly targetPath: string }[] = [];
@@ -2919,6 +2997,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
         const sourcePath = join(current.src, entry.name);
         const targetPath = join(current.dst, entry.name);
         if (entry.isDirectory) {
+          if (filter !== undefined && !filter.shouldEnterDir(rel)) continue;
           let children: readonly HostDirEntry[];
           try {
             children = await this.hostFs.readdir(sourcePath);
@@ -2926,9 +3005,10 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
             if (isMissingFileError(error)) continue;
             throw error;
           }
-          targetDirs.add(targetPath);
+          if (filter === undefined) targetDirs.add(targetPath);
           stack.push({ src: sourcePath, dst: targetPath, rel, entries: children });
         } else if (entry.isFile) {
+          if (filter !== undefined && !filter.shouldCopyFile(rel)) continue;
           targetDirs.add(current.dst);
           files.push({ sourcePath, targetPath });
         }

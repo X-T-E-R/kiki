@@ -323,6 +323,8 @@ export interface IAgentProfileService {
   applyBindingSnapshot(snapshot: ProfileBindingSnapshot): void;
   /** Runs the optional guard synchronously before committing a prepared binding; throwing prevents the commit. */
   bind(input: BindAgentInput, assertCurrent?: () => void): Promise<void>;
+  /** Validates that `bind(input)` would resolve a valid executor, profile, model, thinking effort, and tool policy without mutating agent state. */
+  validateBind(input: BindAgentInput): Promise<void>;
   warnRestoredUnavailableTools(): Promise<void>;
   resolveFile(path: string): Promise<ResolvedAgentProfile>;
   applyPersonaSettings(restoreDefaults?: boolean): Promise<void>;

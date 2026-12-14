@@ -656,6 +656,244 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     this.agentsMdReminder.seedInjected(agentsMdPaths, inspectAgentWorkspaceRoots(this.runtime, this.workspace).workDir);
   }
 
+  async validateBind(input: BindAgentInput): Promise<void> {
+    await this.catalog.ready;
+    await this.identity.resolved();
+    if (input.driver === 'external') {
+      const selectedProfileName = input.profile ?? (input.personaSnapshot ?? await this.loadPersonaSnapshot(input.persona))?.definition.profile;
+      if (this.profileName !== undefined && (input.profile !== undefined || input.route !== undefined)) {
+        this.assertRouteBindable(input.route);
+      }
+      if (input.resolvedProfile === undefined && !(input.route === undefined && (selectedProfileName === DEFAULT_AGENT_PROFILE_NAME || selectedProfileName === undefined))) {
+        this.catalog.resolveSelection({ profile: selectedProfileName, route: input.route });
+      }
+      return;
+    }
+    if (input.execution !== undefined) {
+      await this.validateBindExecution(input.execution, input);
+      return;
+    }
+    const persona = input.personaSnapshot ?? await this.loadPersonaSnapshot(input.persona);
+    const selectedProfileName = input.profile ?? persona?.definition.profile;
+    if (this.profileName !== undefined && (input.profile !== undefined || input.route !== undefined)) {
+      this.assertRouteBindable(input.route);
+    }
+    const selection =
+      input.resolvedProfile !== undefined
+        ? {
+            profile: input.resolvedRoute?.effectiveProfile ?? input.resolvedProfile,
+            baseProfile: input.resolvedProfile,
+            route: input.resolvedRoute,
+          }
+        : input.route === undefined && (selectedProfileName === DEFAULT_AGENT_PROFILE_NAME ||
+            selectedProfileName === undefined)
+          ? (() => {
+              const base = this.catalog.getDefault();
+              return { profile: base, baseProfile: base, route: undefined };
+            })()
+          : this.catalog.resolveSelection({ profile: selectedProfileName, route: input.route });
+    const endpoint = input.endpoint ?? resolveEndpointBinding(selection.profile, undefined, input.model, this.endpointVault);
+    if (endpoint !== undefined && selection.profile.endpoint !== undefined) {
+      await assertEndpointSourceTrusted(selection.profile, this.sessionContext.cwd, this.documents, this.registeredWorkspaces,
+        { path: { ...hostPath, separator: hostPath.sep }, realpath: (path) => this.hostFs.realpath(path), roots: { workDir: this.sessionContext.cwd, additionalDirs: this.workspace.additionalDirs },
+          operatorRoots: [this.bootstrap.homeDir, this.bootstrap.userAgentProfileHomeDir, this.bootstrap.baseHomeDir].flatMap((home) => home === undefined ? [] : [hostPath.join(home, 'agents')]) });
+    }
+    if (isNativeTarget(selection.profile)) {
+      if (input.route !== undefined) throw new Error2(ErrorCodes.REQUEST_INVALID, 'Native engine targets do not have profile routes');
+      assertResearchExecutor(this.profileState.executionRestriction ?? input.executionRestriction, selection.profile.executor);
+      const native = resolveNativeTargetBinding(selection.profile, {
+        modelAlias: input.model ?? undefined,
+        thinkingEffort: input.thinking ?? undefined,
+        executorInstance: input.executorInstance ?? undefined,
+        executorLaunch: input.executorLaunch ?? undefined,
+      }, this.config, this.executors);
+      await this.validateBindExecution(native.execution.selection, { ...input, resolvedProfile: selection.profile });
+      return;
+    }
+    const inheritedAlias = endpoint === undefined && [
+      selection.baseProfile.modelAlias,
+      selection.profile.modelAlias,
+      selection.route?.lockedModelAlias,
+      input.lease?.modelAlias,
+      input.model,
+      persona?.definition.modelAlias,
+    ].some((alias) => alias === INHERIT_MODEL_ALIAS);
+    if (inheritedAlias) {
+      if (this.agentScope.agentId === MAIN_AGENT_ID || input.delegationPosition === 'main') {
+        throw new ProfileError(
+          ProfileErrors.codes.MODEL_CONFIG_INVALID,
+          `Main agent profile "${selection.baseProfile.name}" cannot use model_alias: inherit because it has no caller agent. Choose a configured model alias instead.`,
+        );
+      }
+      throw new ProfileError(
+        ProfileErrors.codes.MODEL_CONFIG_INVALID,
+        `Subagent profile "${selection.baseProfile.name}" requires a caller binding to resolve model_alias: inherit; dispatch it through AgentRun.`,
+      );
+    }
+    const executionRestriction = this.profileState.executionRestriction ?? input.executionRestriction;
+    const toolOverride = mergeToolBindingOverride(this.profileState.toolOverride, input.toolOverride);
+    assertNativeToolOverride(selection.profile.executor, toolOverride);
+    assertResearchExecutor(executionRestriction, selection.profile.executor);
+    const scheduled = await this.resolveScheduledExecutable(
+      selection.profile.executor ?? 'native',
+      selection.profile.executorOptions,
+      selection.profile,
+      input.executorInstance,
+      input.executorLaunch,
+      input.model ?? persona?.definition.modelAlias ?? selection.route?.lockedModelAlias ?? input.lease?.modelAlias ?? selection.profile.modelAlias,
+      input.lockedExecutorId,
+    );
+    const executor = scheduled.executor;
+    assertResearchExecutor(executionRestriction, executor.descriptor.id);
+    this.assertInstanceRevision(executor.descriptor);
+    const external = executor.descriptor.id !== 'native';
+    const resolveId = external ? (id: string): string => id : aliasIdentity(this.models);
+    const baseProfile = captureProfileModelMenu(selection.baseProfile, external ? (id) => id : (id) => this.models.resolveId(id));
+    const routedProfile = {
+      ...selection.profile,
+      restrictModelsToMenu: baseProfile.restrictModelsToMenu,
+      modelMenuConstraint: baseProfile.modelMenuConstraint,
+      modelMenuDiagnostics: baseProfile.modelMenuDiagnostics,
+      thinkingEffort: selection.route === undefined ? selection.profile.thinkingEffort : selection.route.lockedThinkingEffort ?? resolveProfileThinkingDefault(
+        baseProfile, selection.profile.modelAlias ?? '', resolveId ?? ((id) => id),
+      ),
+    };
+    const leased = applyLease(routedProfile, input.lease, resolveId);
+    const constrainedProfile = applyFileCallerCeiling(applySpawnPolicy(leased, input.spawnPolicy, resolveId));
+    const effectiveProfile = endpoint === undefined ? constrainedProfile : { ...constrainedProfile,
+      modelAlias: adhocEndpointModelId(endpoint), modelProfiles: undefined, modelPromptLayers: undefined, modelPromptBase: undefined,
+    };
+    const profile = executionRestriction === 'research-readonly'
+      ? { ...effectiveProfile, toolAllowPolicies: [...(effectiveProfile.toolAllowPolicies ?? []), RESEARCH_READONLY_TOOLS] }
+      : effectiveProfile;
+    this.assertRouteBindable(selection.route?.id);
+    const delegationPosition = input.delegationPosition ?? await this.resolveCurrentDelegationPosition();
+    if (external) {
+      const effectivePersona = persona ?? this.personaSnapshot ?? this.profileState.persona;
+      if ([profile, ...(profile.modelProfiles ?? [])].some((entry) =>
+        entry.serviceTier !== undefined || entry.requestParams !== undefined || entry.contextBudget !== undefined || entry.maxCompletionTokens !== undefined,
+      )) {
+        throw new Error2(
+          ErrorCodes.CONFIG_INVALID,
+          `External executor profile "${selection.baseProfile.name}" cannot declare service_tier, request_params, context_budget, or max_completion_tokens; these parameters require native execution`,
+        );
+      }
+      const requested = resolveMainModelCandidate({
+        inputModel: input.model,
+        personaModelAlias: effectivePersona?.definition.modelAlias,
+        routeLockedAlias: selection.route?.lockedModelAlias,
+        profileModelAlias: profile.modelAlias,
+      });
+      const requestedAlias = requested.alias;
+      if ((requestedAlias === undefined || requestedAlias === '') && delegationPosition !== 'main') {
+        throw new ProfileError(ProfileErrors.codes.MODEL_NOT_CONFIGURED,
+          `model is required to bind external executor profile "${selection.baseProfile.name}"`);
+      }
+      const requestedInputThinking = typeof input.thinking === 'string' ? input.thinking : undefined;
+      const requestedThinking = resolveMainThinkingCandidate({
+        inputThinking: requestedInputThinking,
+        personaThinking: effectivePersona?.definition.thinkingEffort,
+        routeLockedThinking: selection.route?.lockedThinkingEffort,
+        profileThinking: resolveProfileThinkingDefault(profile, requestedAlias ?? '', (id) => id),
+      });
+      const validated = this.requireValidBinding(this.executors.validateBinding(executor.descriptor.id, executor.options, {
+        modelAlias: requestedAlias,
+        thinkingEffort: requestedThinking,
+        explicitFields: [
+          ...(profile.tools === undefined ? [] : ['tools']),
+          ...(profile.disallowedTools === undefined ? [] : ['disallowed_tools']),
+          ...(profile.thinkingEffort === undefined && requestedInputThinking === undefined ? [] : ['thinking_effort']),
+          ...(profile.serviceTier === undefined ? [] : ['service_tier']),
+          ...(profile.requestParams === undefined ? [] : ['request_params']),
+          ...(profile.contextBudget === undefined ? [] : ['context_budget']),
+          ...(profile.autoCompact === undefined ? [] : ['auto_compact']),
+          ...(profile.maxCompletionTokens === undefined ? [] : ['max_completion_tokens']),
+        ],
+      }));
+      if (validated.modelAlias !== undefined && delegationPosition !== 'main') assertSubagentModelNotDenied(this.config, validated.modelAlias);
+      return;
+    }
+    const routeModelAlias = selection.route?.lockedModelAlias;
+    if (endpoint === undefined) {
+      const holdDoc = await readUnboundModelHolds(this.documents, this.bootstrap);
+      if (persona !== undefined) {
+        const personaHold = findBlockingUnboundModelHold(
+          holdDoc,
+          'persona',
+          persona.definition.id,
+          persona.definition.modelAlias,
+          input.model,
+        );
+        if (personaHold !== undefined) {
+          throw new ProfileError(
+            ProfileErrors.codes.MODEL_NOT_CONFIGURED,
+            formatUnboundModelHoldMessage(personaHold),
+          );
+        }
+      }
+      const profileOverride = input.model ?? persona?.definition.modelAlias;
+      const profileHold = findBlockingUnboundModelHold(
+        holdDoc,
+        'profile',
+        selection.baseProfile.name,
+        routeModelAlias ?? profile.modelAlias,
+        profileOverride,
+      );
+      if (profileHold !== undefined) {
+        throw new ProfileError(
+          ProfileErrors.codes.MODEL_NOT_CONFIGURED,
+          formatUnboundModelHoldMessage(profileHold),
+        );
+      }
+    }
+    const requested = resolveMainModelCandidate({
+      inputModel: endpoint === undefined ? input.model : adhocEndpointModelId(endpoint),
+      personaModelAlias: persona?.definition.modelAlias,
+      routeLockedAlias: routeModelAlias,
+      profileModelAlias: profile.modelAlias,
+      defaultModel: this.config.get<string>('defaultModel'),
+    });
+    const requestedAlias = requested.alias;
+    if (requestedAlias === undefined || requestedAlias === '') {
+      throw new ProfileError(
+        ProfileErrors.codes.MODEL_NOT_CONFIGURED,
+        `model and thinking effort are required to bind profile "${selection.baseProfile.name}" (no default model configured). Provide both model and thinking, or configure a model with a resolvable default effort.`,
+      );
+    }
+    const alias = this.resolveModelId(requestedAlias);
+    const recipe = await this.selectedRecipe(alias, (profile.executor ?? 'native') !== 'native', profile);
+    let model: Model;
+    try {
+      model = endpoint === undefined ? this.resolveUsageModel(alias, recipe ?? null) : materializeAdhocModel(endpoint, this.endpointVault);
+    } catch (error) {
+      if (routeModelAlias !== requestedAlias) throw error;
+      throw new Error2(
+        ErrorCodes.ROUTE_MODEL_ALIAS_MISSING,
+        `Agent profile route "${selection.route!.id}" requires unavailable model alias "${routeModelAlias}"`,
+        { details: { route: selection.route!.id, modelAlias: routeModelAlias }, cause: error },
+      );
+    }
+    const requestedInputThinking = typeof input.thinking === 'string' ? input.thinking : undefined;
+    if (requestedInputThinking !== undefined) {
+      this.assertThinkingEffortSupported(requestedInputThinking, model, alias);
+    }
+    const requestedThinking = resolveMainThinkingCandidate({
+      inputThinking: requestedInputThinking,
+      personaThinking: persona?.definition.thinkingEffort,
+      routeLockedThinking: selection.route?.lockedThinkingEffort,
+      profileThinking: resolveProfileThinkingDefault(profile, alias, (id) => this.models.resolveId(id)),
+    });
+    const thinkingLevel = endpoint === undefined ? this.resolveThinkingEffort(requestedThinking, model, true) : endpointThinking(endpoint, requestedInputThinking, selection.profile.thinkingEffort);
+    if (endpoint !== undefined) assertEndpointConstraints(endpoint, thinkingLevel, this.config, [baseProfile, input.lease, input.spawnPolicy]);
+    if (delegationPosition !== 'main') {
+      assertSubagentModelNotDenied(this.config, alias, this.models);
+    }
+    this.validatedForcedThinkingEffort(thinkingLevel, model, alias);
+    await this.sessionToolPolicy.ready;
+    const renderProfile = { ...profile, ...effectiveToolBinding(profile, toolOverride, profile as BoundProfile) };
+    await this.assertProfileToolPatterns(renderProfile, input.inheritedUserToolNames, input.unavailableTools);
+  }
+
   async bind(input: BindAgentInput, assertCurrent?: () => void): Promise<void> {
     await this.catalog.ready;
     await this.identity.resolved();
@@ -1144,7 +1382,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     return { executor, schedule: resolved.schedule, launch: persistedLaunch };
   }
 
-  private async bindExecution(requested: ExecutionSelection, input: BindAgentInput, assertCurrent?: () => void): Promise<void> {
+  private async prepareExecutionSelection(requested: ExecutionSelection, input: BindAgentInput) {
     const bound = this.profileState.endpoint;
     const selectedModel = input.model !== undefined ? input.model : requested.overrides?.model;
     const retainedEndpoint = bound !== undefined && requested.executor === 'native'
@@ -1167,70 +1405,50 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     if (requested.profile !== undefined && requested.profile_file !== undefined) throw new Error2(ErrorCodes.REQUEST_INVALID, 'profile and profile_file are mutually exclusive');
     const selected = retainedEndpoint !== undefined ? undefined : requested.profile_file !== undefined ? await this.resolveFile(requested.profile_file)
       : requested.profile === undefined ? undefined : this.catalog.resolveSelection({ profile: requested.profile }).profile;
-    if (requested.profile_file !== undefined) requested = { ...requested, profile_file: selected!.sourcePath };
+    const normalizedRequested = requested.profile_file !== undefined ? { ...requested, profile_file: selected!.sourcePath } : requested;
     const profile = selected === undefined ? undefined : captureProfileModelMenu(selected,
-      requested.executor === 'native' ? (id) => this.models.resolveId(id) : (id) => id);
-    const sameGroup = profile !== undefined && (profile.executor ?? 'native') === requested.executor;
-    const defaults = this.config.get<AgentExecutorOverridesConfig>(AGENT_EXECUTOR_OVERRIDES_SECTION)?.[requested.executor]?.defaults;
+      normalizedRequested.executor === 'native' ? (id) => this.models.resolveId(id) : (id) => id);
+    const sameGroup = profile !== undefined && (profile.executor ?? 'native') === normalizedRequested.executor;
+    const defaults = this.config.get<AgentExecutorOverridesConfig>(AGENT_EXECUTOR_OVERRIDES_SECTION)?.[normalizedRequested.executor]?.defaults;
     const liveModel = this.profileState.execution === undefined
-      && (this.profileState.executorId ?? 'native') === requested.executor
+      && (this.profileState.executorId ?? 'native') === normalizedRequested.executor
       ? this.modelAlias
       : undefined;
     const declaredEndpoint = profile?.endpoint;
     const selectsEndpoint = declaredEndpoint !== undefined && (selectedModel === undefined || selectedModel === adhocEndpointModelId({
       provider_type: declaredEndpoint.provider_type ?? 'openai', base_url: declaredEndpoint.base_url!, model: declaredEndpoint.model! }));
-    const selectedEndpoint = requested.executor === 'native' && selectsEndpoint
+    const selectedEndpoint = normalizedRequested.executor === 'native' && selectsEndpoint
       ? resolveEndpointBinding(profile!, undefined, undefined, this.endpointVault) : undefined;
     const endpointTarget = retainedEndpoint ?? selectedEndpoint;
     const bindingInput = endpointTarget === undefined ? input : { ...input, model: adhocEndpointModelId(endpointTarget),
-      thinking: input.thinking !== undefined ? input.thinking : requested.overrides?.thinking !== undefined ? requested.overrides.thinking
+      thinking: input.thinking !== undefined ? input.thinking : normalizedRequested.overrides?.thinking !== undefined ? normalizedRequested.overrides.thinking
         : retainedEndpoint !== undefined ? this.profileState.thinkingLevel : endpointThinking(endpointTarget, undefined, profile?.thinkingEffort) };
-    const execution = resolveSelectedExecutionBinding(requested, bindingInput, defaults, profile, this.profileState.execution, {
+    const execution = resolveSelectedExecutionBinding(normalizedRequested, bindingInput, defaults, profile, this.profileState.execution, {
       model: this.nativeEngineDefaultModel(),
       thinkingFor: (model) => this.nativeEngineDefaultThinking(model),
     }, liveModel);
     if (execution.effective.model === INHERIT_MODEL_ALIAS) throw new ProfileError(ProfileErrors.codes.MODEL_CONFIG_INVALID, 'A main agent execution selection cannot inherit a caller model');
     if (this.profileState.execution === undefined) execution.generation = this.profileState.renderGeneration + 1;
-    const role = profile === undefined ? undefined : executionSelectionProfile(profile, requested.executor, execution.effective);
-    if (requested.executor === 'native') {
-      if (execution.effective.native_agent !== undefined && execution.effective.native_agent !== 'engine-default') {
-        throw new Error2(ErrorCodes.CONFIG_INVALID, 'Native Kiki execution does not support vendor agent selection');
-      }
-      if (retainedEndpoint !== undefined) {
-        const prepared = await this.prepareResumeBinding({ endpoint: retainedEndpoint,
-          thinkingEffort: execution.effective.thinking ?? endpointThinking(retainedEndpoint, undefined, retainedPolicy?.thinkingEffort) });
-        prepared.assertCurrent();
-        assertCurrent?.();
-        await this.dispatcher.dispatch(new ConfigUpdate({ ...prepared.config, execution }));
-        await prepared.syncMetadata();
-        return;
-      }
-      const clearedThinking = input.thinking === null;
-      const resolvedSelection = {
-        model: {
-          source: execution.sources['model'] === 'session' ? 'dispatch-explicit' as const
-            : execution.sources['model'] === 'profile' ? 'profile-default' as const : 'config-default' as const,
-          requestedValue: execution.effective.model,
-        },
-        thinking: {
-          source: execution.sources['thinking'] === 'session' ? 'dispatch-explicit' as const
-            : execution.sources['thinking'] === 'harness-default' ? 'model-default' as const
-              : execution.sources['thinking'] === 'profile' ? 'profile-default' as const : 'config-default' as const,
-          requestedValue: execution.effective.thinking,
-        },
-      };
-      await this.bind({ ...input, execution: undefined, profile: requested.profile,
-        resolvedProfile: sameGroup || profile === undefined
-          ? requested.profile_file === undefined ? input.resolvedProfile : profile
-          : role,
-        model: selectedEndpoint === undefined ? execution.effective.model : undefined,
-        thinking: execution.effective.thinking,
-        bindingSelection: clearedThinking || !(sameGroup || profile === undefined) ? resolvedSelection : input.bindingSelection,
-      }, assertCurrent);
-      this.applyBindingSnapshot({ ...this.data(), execution });
-      await this.syncBindingMetadata();
-      return;
-    }
+    const role = profile === undefined ? undefined : executionSelectionProfile(profile, normalizedRequested.executor, execution.effective);
+    return {
+      requested: normalizedRequested,
+      retainedEndpoint,
+      retainedPolicy,
+      policyProfile,
+      profile,
+      sameGroup,
+      defaults,
+      selectedEndpoint,
+      execution,
+      role,
+    };
+  }
+
+  private async resolveExternalExecutionBinding(
+    prepared: Awaited<ReturnType<AgentProfileService['prepareExecutionSelection']>>,
+    input: BindAgentInput,
+  ) {
+    const { requested, profile, policyProfile, role, execution } = prepared;
     assertResearchExecutor(this.profileState.executionRestriction ?? input.executionRestriction, requested.executor);
     if (profile !== undefined && (profile.executor ?? 'native') !== 'native' && [profile, ...(profile.modelProfiles ?? [])].some((entry) =>
       entry.serviceTier !== undefined || entry.requestParams !== undefined || entry.contextBudget !== undefined || entry.maxCompletionTokens !== undefined)) {
@@ -1299,6 +1517,82 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     const validated = this.requireValidBinding(this.executors.validateBinding(executor.descriptor.id, executor.options, {
       modelAlias: execution.effective.model, thinkingEffort: execution.effective.thinking,
     }));
+    return { scheduled, executor, validated };
+  }
+
+  private async validateBindExecution(requestedInput: ExecutionSelection, input: BindAgentInput): Promise<void> {
+    const prepared = await this.prepareExecutionSelection(requestedInput, input);
+    const { requested, retainedEndpoint, retainedPolicy, profile, sameGroup, selectedEndpoint, execution, role } = prepared;
+    if (requested.executor === 'native') {
+      if (execution.effective.native_agent !== undefined && execution.effective.native_agent !== 'engine-default') {
+        throw new Error2(ErrorCodes.CONFIG_INVALID, 'Native Kiki execution does not support vendor agent selection');
+      }
+      if (retainedEndpoint !== undefined) {
+        const resumeBinding = await this.prepareResumeBinding({
+          endpoint: retainedEndpoint,
+          thinkingEffort: execution.effective.thinking ?? endpointThinking(retainedEndpoint, undefined, retainedPolicy?.thinkingEffort),
+        });
+        resumeBinding.assertCurrent();
+        return;
+      }
+      await this.validateBind({
+        ...input,
+        execution: undefined,
+        profile: requested.profile,
+        resolvedProfile: sameGroup || profile === undefined
+          ? requested.profile_file === undefined ? input.resolvedProfile : profile
+          : role,
+        model: selectedEndpoint === undefined ? execution.effective.model : undefined,
+        thinking: execution.effective.thinking,
+      });
+      return;
+    }
+    await this.resolveExternalExecutionBinding(prepared, input);
+  }
+
+  private async bindExecution(requestedInput: ExecutionSelection, input: BindAgentInput, assertCurrent?: () => void): Promise<void> {
+    const prepared = await this.prepareExecutionSelection(requestedInput, input);
+    const { requested, retainedEndpoint, retainedPolicy, policyProfile, profile, sameGroup, defaults, selectedEndpoint, execution, role } = prepared;
+    if (requested.executor === 'native') {
+      if (execution.effective.native_agent !== undefined && execution.effective.native_agent !== 'engine-default') {
+        throw new Error2(ErrorCodes.CONFIG_INVALID, 'Native Kiki execution does not support vendor agent selection');
+      }
+      if (retainedEndpoint !== undefined) {
+        const resumeBinding = await this.prepareResumeBinding({ endpoint: retainedEndpoint,
+          thinkingEffort: execution.effective.thinking ?? endpointThinking(retainedEndpoint, undefined, retainedPolicy?.thinkingEffort) });
+        resumeBinding.assertCurrent();
+        assertCurrent?.();
+        await this.dispatcher.dispatch(new ConfigUpdate({ ...resumeBinding.config, execution }));
+        await resumeBinding.syncMetadata();
+        return;
+      }
+      const clearedThinking = input.thinking === null;
+      const resolvedSelection = {
+        model: {
+          source: execution.sources['model'] === 'session' ? 'dispatch-explicit' as const
+            : execution.sources['model'] === 'profile' ? 'profile-default' as const : 'config-default' as const,
+          requestedValue: execution.effective.model,
+        },
+        thinking: {
+          source: execution.sources['thinking'] === 'session' ? 'dispatch-explicit' as const
+            : execution.sources['thinking'] === 'harness-default' ? 'model-default' as const
+              : execution.sources['thinking'] === 'profile' ? 'profile-default' as const : 'config-default' as const,
+          requestedValue: execution.effective.thinking,
+        },
+      };
+      await this.bind({ ...input, execution: undefined, profile: requested.profile,
+        resolvedProfile: sameGroup || profile === undefined
+          ? requested.profile_file === undefined ? input.resolvedProfile : profile
+          : role,
+        model: selectedEndpoint === undefined ? execution.effective.model : undefined,
+        thinking: execution.effective.thinking,
+        bindingSelection: clearedThinking || !(sameGroup || profile === undefined) ? resolvedSelection : input.bindingSelection,
+      }, assertCurrent);
+      this.applyBindingSnapshot({ ...this.data(), execution });
+      await this.syncBindingMetadata();
+      return;
+    }
+    const { scheduled, executor, validated } = await this.resolveExternalExecutionBinding(prepared, input);
     const bindingAdvisories = role === undefined ? [] : this.collectBindingAdvisories({
       profile: role, profileName: role.name, model: execution.effective.model ?? '',
       thinking: execution.effective.thinking ?? 'off',

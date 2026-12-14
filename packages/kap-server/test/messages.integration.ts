@@ -2711,4 +2711,70 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
     const wire = await readMainWireRecords(main);
     expect(wire.some((record) => record.type === 'context.undo')).toBe(false);
   });
+
+  it('H2: rejects edit and regenerate with unknown or invalid execution selection before writing context.undo or mutating history', async () => {
+    const { id, main, submitted, requestCount } = await createTerminalPrompt('first turn original');
+    const second = await postJson<PromptWire>(`/api/sessions/${id}/prompts`, {
+      content: [{ type: 'text', text: 'second turn suffix' }],
+    });
+    expect(second.code, JSON.stringify(second)).toBe(0);
+    await waitForTerminal(main);
+    expect(requestCount()).toBe(2);
+
+    const beforeMessages = await getJson<PageWire>(`/api/sessions/${id}/messages?page_size=100`);
+    expect(beforeMessages.body.code).toBe(0);
+    const firstAssistant = beforeMessages.body.data.items.find((message) => message.role === 'assistant');
+    expect(firstAssistant).toBeDefined();
+    const beforeContext = structuredClone(main.accessor.get(IAgentContextMemoryService).get());
+    const expectedCursor = await stableCursor(id);
+
+    const edited = await postJson<null>(
+      `/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`,
+      {
+        operation_id: 'h2-edit-unknown-executor',
+        content: [{ type: 'text', text: 'should never replace first turn' }],
+        expected_cursor: expectedCursor,
+        execution: { executor: 'nonexistent-review-executor' },
+      },
+    );
+    expect(edited.code, JSON.stringify(edited)).toBe(ErrorCode.VALIDATION_FAILED);
+    expect(edited.msg).toContain('Unknown agent executor');
+    expect(requestCount()).toBe(2);
+    expect(main.accessor.get(IAgentContextMemoryService).get()).toEqual(beforeContext);
+    expect((await readMainWireRecords(main)).some((record) => record.type === 'context.undo')).toBe(false);
+    expect((await getJson<PageWire>(`/api/sessions/${id}/messages?page_size=100`)).body.data.items).toEqual(
+      beforeMessages.body.data.items,
+    );
+
+    const regenerated = await postJson<null>(
+      `/api/sessions/${id}/messages/${firstAssistant!.id}:regenerate`,
+      {
+        operation_id: 'h2-regen-unknown-executor',
+        expected_cursor: await stableCursor(id),
+        execution: { executor: 'nonexistent-review-executor' },
+      },
+    );
+    expect(regenerated.code, JSON.stringify(regenerated)).toBe(ErrorCode.VALIDATION_FAILED);
+    expect(regenerated.msg).toContain('Unknown agent executor');
+    expect(requestCount()).toBe(2);
+    expect(main.accessor.get(IAgentContextMemoryService).get()).toEqual(beforeContext);
+    expect((await readMainWireRecords(main)).some((record) => record.type === 'context.undo')).toBe(false);
+    expect((await getJson<PageWire>(`/api/sessions/${id}/messages?page_size=100`)).body.data.items).toEqual(
+      beforeMessages.body.data.items,
+    );
+
+    const invalidNativeAgent = await postJson<null>(
+      `/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`,
+      {
+        operation_id: 'h2-edit-invalid-native-agent',
+        content: [{ type: 'text', text: 'should never replace on invalid native agent' }],
+        expected_cursor: await stableCursor(id),
+        execution: { executor: 'native', overrides: { native_agent: 'unsupported-vendor-agent' } },
+      },
+    );
+    expect(invalidNativeAgent.code, JSON.stringify(invalidNativeAgent)).toBe(ErrorCode.VALIDATION_FAILED);
+    expect(requestCount()).toBe(2);
+    expect(main.accessor.get(IAgentContextMemoryService).get()).toEqual(beforeContext);
+    expect((await readMainWireRecords(main)).some((record) => record.type === 'context.undo')).toBe(false);
+  });
 });
