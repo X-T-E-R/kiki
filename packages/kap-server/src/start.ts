@@ -556,10 +556,18 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
   )) {
     throw new Error('SSH-managed servers require loopback, persistent bearer authentication, and no debug or idle shutdown');
   }
-  const serverHomeId = await loadOrCreateServerHomeId(homeDir, opts.sshManaged === true);
-  const localOwnerToken = opts.localOwnerToken !== undefined && opts.localOwnerToken.trim() !== ''
-    ? opts.localOwnerToken.trim()
-    : await loadOrCreateLocalOwnerToken(homeDir);
+  const startupT0 = performance.now();
+  const startupPhases: Record<string, number> = {};
+  const timedPhase = async <T>(name: string, work: Promise<T>): Promise<T> => {
+    const started = performance.now();
+    try { return await work; } finally { startupPhases[name] = Math.round(performance.now() - started); }
+  };
+  const [serverHomeId, localOwnerToken] = await timedPhase('identity_ms', Promise.all([
+    loadOrCreateServerHomeId(homeDir, opts.sshManaged === true),
+    opts.localOwnerToken !== undefined && opts.localOwnerToken.trim() !== ''
+      ? Promise.resolve(opts.localOwnerToken.trim())
+      : loadOrCreateLocalOwnerToken(homeDir),
+  ]));
   const connectionIdentity = { homeId: serverHomeId, hostId: createKimiDeviceId(homeDir), protocol: CONNECTION_PROTOCOL } as const;
   const serverVersion = opts.serverVersion ?? getServerVersion();
   const logger = opts.logger ?? createServerLogger({ level: opts.logLevel ?? 'info', async: true });
@@ -572,7 +580,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     { logger },
   );
   const remoteConnections = new RemoteConnectionManager(homeDir, connectionIdentity, sshRemote, (spaceId, target, signal) => resolveLocalSpaceTransport(core, spaceId, target, signal), logger, ccpTunnel);
-  await Promise.all([admission.ready(), remoteConnections.ready()]);
+  await timedPhase('connections_ready_ms', Promise.all([admission.ready(), remoteConnections.ready()]));
   const buildId = opts.buildId ?? process.env['KIKI_BUILD_ID'];
   const buildChannel = opts.buildChannel ?? process.env['KIKI_BUILD_CHANNEL'];
   const startedAt = continuation?.startedAt ?? Date.now();
@@ -618,18 +626,22 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
   const guiStore = new GuiStoreService(homeDir, logger);
   let authTokenService: IAuthTokenService;
   let managedTokenStore: TokenStore | undefined;
+  const authPhaseStarted = performance.now();
   let passwordConfigured = false;
   if (opts.authTokenService !== undefined) {
     authTokenService = opts.authTokenService;
   } else {
-    const tokenStore = await createTokenStore(homeDir, { managed: opts.sshManaged === true });
+    const [tokenStore, passwordHash] = await Promise.all([
+      createTokenStore(homeDir, { managed: opts.sshManaged === true }),
+      opts.sshManaged === true ? Promise.resolve(undefined) : resolvePasswordHash(),
+    ]);
     managedTokenStore = tokenStore;
-    const passwordHash = opts.sshManaged === true ? undefined : await resolvePasswordHash();
     passwordConfigured = passwordHash !== undefined;
     authTokenService = createAuthTokenService({ tokenStore, passwordHash });
   }
+  startupPhases['auth_ms'] = Math.round(performance.now() - authPhaseStarted);
   const validateCredential = createCredentialValidator(authTokenService, opts.rpcToken);
-  try { await assertMailboxStartupReady(homeDir); }
+  try { await timedPhase('mailbox_ready_ms', assertMailboxStartupReady(homeDir)); }
   catch (error) {
     authFailureLimiter?.dispose();
     if (continuation !== undefined) { await remoteConnections.close(); throw error; }
@@ -669,6 +681,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
   const navigation = (): HistoryNavigation => locator ??= new HistoryNavigation(
     join(homeDir, 'server', 'history-navigation.sqlite'), transcriptService,
   );
+  const bootstrapStarted = performance.now();
   const { app: core } = bootstrap(
     {
       homeDir,
@@ -696,11 +709,12 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
       ...historyDirectorySeed(() => core, () => transcriptService, navigation), ...(opts.seeds ?? [])],
   );
 
+  startupPhases['bootstrap_ms'] = Math.round(performance.now() - bootstrapStarted);
   if (startup !== undefined) startup.core = core;
-  await preparing(core.accessor.get(IPluginHostService).ready).catch((error: unknown) => {
+  await timedPhase('plugin_host_ready_ms', preparing(core.accessor.get(IPluginHostService).ready).catch((error: unknown) => {
     continuation?.signal.throwIfAborted();
     logger.warn({ err: error, event_type: 'plugin_app_activation_failed' }, 'An App plugin could not start; open its settings to recover');
-  });
+  }));
 
   if (exposureClass !== 'loopback') {
     logger.warn(
@@ -714,13 +728,17 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
       );
     }
   }
-  await preparing(core.accessor.get(IConfigService).ready);
-  await preparing(core.accessor.get(IModelPricingService).ready);
+  await Promise.all([
+    timedPhase('config_ready_ms', preparing(core.accessor.get(IConfigService).ready)),
+    timedPhase('pricing_ready_ms', preparing(core.accessor.get(IModelPricingService).ready)),
+  ]);
   const externalClients = new ExternalClientHost(core);
   const externalClientListener = new NativeExternalClientListenerManager(externalClients);
   if (core.accessor.get(IFlagService).enabled(EXTERNAL_CLIENT_FLAG_ID)) {
-    await preparing(externalClients.initialize());
-    await preparing(externalClientListener.initialize());
+    await timedPhase('external_clients_ms', (async () => {
+      await preparing(externalClients.initialize());
+      await preparing(externalClientListener.initialize());
+    })());
   }
 
   const runPostListenWarmup = async (): Promise<void> => {
@@ -1267,6 +1285,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     .catch(() => {
     });
 
+  const imNotificationsStarted = performance.now();
   await preparing(configService.ready);
   notifications = new NotificationService(core, homeDir,
     (sessionId) => broadcaster.isSessionViewed(sessionId),
@@ -1278,6 +1297,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     onCreate: (closeBridge) => { imCleanup = closeBridge; },
   });
   imSessions = await preparing(imPreparation);
+  startupPhases['im_notifications_ms'] = Math.round(performance.now() - imNotificationsStarted);
   const startedImSessions = imSessions;
   notifications.setSceneSuppressor((input) => startedImSessions.suppressChannel(input));
   imSessionTimer = setInterval(() => { void startedImSessions.syncInteractions().catch(() => undefined); }, 2_000);
@@ -1359,6 +1379,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     });
   }
 
+  const routesStarted = performance.now();
   await registerOpenApi();
   await app.register(async api => {
     registerExternalClientRoutes(api, externalClients, externalClientListener,
@@ -2207,6 +2228,8 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     await registerWebAssetRoutes(app, opts.webAssetsDir);
   }
 
+  startupPhases['routes_and_services_ms'] = Math.round(performance.now() - routesStarted);
+  const listenStarted = performance.now();
   try {
     if (continuation === undefined) {
       await listenWithPortRetry({ listen: (h, p) => app.listen({ host: h, port: p }), host, port, logger });
@@ -2223,6 +2246,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     }
     throw error;
   }
+  startupPhases['listen_ms'] = Math.round(performance.now() - listenStarted);
 
   const address = app.server.address();
   const boundPort = typeof address === 'object' && address !== null ? address.port : port;
@@ -2239,6 +2263,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     void relayTunnel.reconcileNow().catch(() => undefined);
   });
 
+  const postListenStarted = performance.now();
   await preparing(registration.update({ port: boundPort }));
   try {
     await preparing(web.ready());
@@ -2247,6 +2272,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     continuation?.signal.throwIfAborted();
   }
   catch (error) { if (startup === undefined) await close(); throw error; }
+  startupPhases['post_listen_ms'] = Math.round(performance.now() - postListenStarted);
   remoteConnections.start();
   if (threadBridge !== undefined) {
     outboundPeerBridge = new OutboundPeerBridgeClient(remoteConnections, threadBridge, shutdownController.signal, undefined, {
@@ -2307,6 +2333,14 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
       'global search startup failed; server remains available',
     );
   }
+  logger.info(
+    {
+      event_type: 'server_startup_phases',
+      total_ms: Math.round(performance.now() - startupT0),
+      phases: startupPhases,
+    },
+    'server startup phases',
+  );
   void runPostListenWarmup().catch((error: unknown) => {
     if (shutdownController.signal.aborted) return;
     logger.warn(
