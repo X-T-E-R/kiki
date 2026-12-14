@@ -6,6 +6,7 @@ import { TurnStarted } from '#/agent/loop/turnEvents';
 import { IAgentPromptService } from '#/agent/prompt/prompt';
 import { PromptCompleted, promptLaunchingKey } from '#/agent/prompt/promptService';
 import { TurnEnded } from '#/agent/loop/turnOps';
+import { ref, type LiveRef } from '#/_base/di/instantiation';
 import { Disposable, MutableDisposable, type IDisposable } from '#/_base/di/lifecycle';
 import { onUnexpectedError } from '#/_base/errors/unexpectedError';
 import { sliceUtf16 } from '#/_base/text/utf16';
@@ -29,6 +30,8 @@ import {
 import { LOOP_CONTROL_SECTION, type LoopControl } from '#/agent/loop/configSection';
 import { LoopErrors } from '#/agent/loop/errors';
 import { ContinuationStepRequest, MessageStepRequest } from '#/agent/loop/stepRequest';
+import { IAgentProfileService } from '#/agent/profile/profile';
+import { isExternalExecutorProfile } from '#/agent/fullCompaction/proactiveRenewal';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentStateService } from '#/agent/state/agentState';
 import { IAgentSystemReminderService, wrapSystemReminder } from '#/agent/systemReminder/systemReminder';
@@ -151,7 +154,7 @@ interface GoalForkNoticeState {
 }
 
 interface PendingContinuation {
-  readonly receipt: EnqueueReceipt;
+  readonly receipt: Pick<EnqueueReceipt, 'abort'>;
   readonly goalId: string;
   turnId?: number;
 }
@@ -280,6 +283,7 @@ export class AgentGoalService extends Disposable implements IAgentGoalService {
     @IAgentStateService private readonly states: IAgentStateService,
     @ISessionExecutionControl private readonly executionControl: ISessionExecutionControl,
     @IWorkAdmissionService private readonly workAdmission: IWorkAdmissionService,
+    @ref(IAgentProfileService) private readonly profileRef?: LiveRef<IAgentProfileService>,
   ) {
     super();
     this.states.contributeState(goalKey);
@@ -1140,11 +1144,54 @@ export class AgentGoalService extends Disposable implements IAgentGoalService {
       toolCalls: [],
       origin: GOAL_CONTINUATION_ORIGIN,
     };
+    this.goalAdmission.value ??= this.workAdmission.acquire('goal');
+    const profile = this.profileRef?.current;
+    if (profile !== undefined && isExternalExecutorProfile(profile.data())) {
+      let promptId: string | undefined;
+      let aborted = false;
+      const pending: PendingContinuation = {
+        receipt: {
+          abort: () => {
+            aborted = true;
+            return promptId !== undefined && this.prompts.abort(promptId);
+          },
+        },
+        goalId,
+      };
+      this.pendingContinuation = pending;
+      this.syncGoalAdmission();
+      void this.goalAdmission.value.run(() =>
+        this.prompts.enqueue({ message, appendTiming: 'agent_idle', parentReceiptManaged: false }),
+      )
+        .then(async (handle) => {
+          promptId = handle.id;
+          if (aborted || this.pendingContinuation !== pending) {
+            this.prompts.abort(handle.id);
+            return;
+          }
+          const turn = await handle.launched;
+          if (turn === undefined) return;
+          pending.turnId = turn.id;
+          if (!this.goalDrivenTurns.has(turn.id)) {
+            this.pendingContinuationGoals.set(turn.id, pending.goalId);
+          }
+          await turn.result;
+        })
+        .catch(async (error: unknown) => {
+          if (this.pendingContinuation !== pending) return;
+          await this.settleGoalAfterContinuationFailure(error, pending.goalId);
+        })
+        .finally(() => {
+          if (pending.turnId !== undefined) this.pendingContinuationGoals.delete(pending.turnId);
+          if (this.pendingContinuation === pending) this.pendingContinuation = undefined;
+          this.syncGoalAdmission();
+        });
+      return;
+    }
     const request = new MessageStepRequest(message, {
       kind: 'goal_continuation',
       admission: 'newTurn',
     });
-    this.goalAdmission.value ??= this.workAdmission.acquire('goal');
     const receipt = this.goalAdmission.value.run(() => this.loopService.enqueue(request));
     const pending: PendingContinuation = { receipt, goalId };
     this.pendingContinuation = pending;

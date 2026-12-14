@@ -5165,4 +5165,25 @@ describe('AgentPromptService', () => {
     const settledCount = [...finalState.values()].filter((entry) => entry.settled === true).length;
     expect(settledCount).toBe(PROMPT_RETRY_TERMINAL_RETENTION);
   });
+
+  it('routes inject through the external executor and rejects native retry on external executors without calling loop.enqueue', async () => {
+    const { prompt, loop, setExecutor, externalRun, externalTurns } = harness();
+    setExecutor('codex-app-server');
+    const loopEnqueueSpy = vi.spyOn(loop, 'enqueue');
+
+    const turn = await prompt.inject(message('backgrounded bash notice'), {
+      promptId: 'ext-inject-1',
+    });
+    expect(turn?.id).toBe(200);
+    expect(externalRun).toHaveBeenCalledTimes(1);
+    expect(loopEnqueueSpy).not.toHaveBeenCalled();
+
+    externalTurns[0]!.finish();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    await expect(prompt.retry()).rejects.toMatchObject({
+      code: ErrorCodes.REQUEST_INVALID,
+    });
+    expect(loopEnqueueSpy).not.toHaveBeenCalled();
+  });
 });

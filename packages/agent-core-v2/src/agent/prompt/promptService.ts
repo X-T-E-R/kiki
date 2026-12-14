@@ -29,6 +29,7 @@ import { USER_PROMPT_ORIGIN, type BundledSkillActivation, type ContextMessage, t
 import { IAgentExecutionService, type ExternalSteerAttempt } from '#/agent/execution/execution';
 import { ExecutorHintDelivery } from '#/agent/execution/externalExecutorOps';
 import { IAgentFullCompactionService } from '#/agent/fullCompaction/fullCompaction';
+import { isExternalExecutorProfile } from '#/agent/fullCompaction/proactiveRenewal';
 import { IAgentLoopService, TurnPersistenceError, type EnqueueReceipt, type Turn, type TurnResult } from '#/agent/loop/loop';
 import { IAgentLLMRequesterService } from '#/agent/llmRequester/llmRequester';
 import { TurnEnded, TurnPrompt, TurnSteer, hasUnfinishedTurn, turnKey } from '#/agent/loop/turnOps';
@@ -3641,6 +3642,16 @@ export class AgentPromptService implements IAgentPromptService {
   }
 
   inject(message: ContextMessage, options?: PromptInjectOptions): Promise<Turn | undefined> {
+    if (isExternalExecutorProfile(this.profile.data())) {
+      return this.enqueue({
+        id: options?.promptId,
+        userMessageId: options?.userMessageId,
+        message,
+        retryFingerprint: options?.retryFingerprint,
+        appendTiming: 'agent_idle',
+        parentReceiptManaged: false,
+      }).then((handle) => handle.launched);
+    }
     return this.workAdmission.run('prompt-inject', () => this.injectAdmitted(message, options));
   }
 
@@ -3760,6 +3771,13 @@ export class AgentPromptService implements IAgentPromptService {
   }
 
   async retry(options?: { readonly parentReceiptManaged?: boolean }): Promise<Turn | undefined> {
+    const profileData = this.profile.data();
+    if (isExternalExecutorProfile(profileData)) {
+      throw new Error2(
+        ErrorCodes.REQUEST_INVALID,
+        `Retry is unsupported for external executor "${profileData.executorId ?? 'external'}"`,
+      );
+    }
     this.activateRestoredQueue();
     return (await this.loop.enqueue(new RetryStepRequest(options?.parentReceiptManaged)).assigned).turn;
   }

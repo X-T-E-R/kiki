@@ -51,6 +51,7 @@ import { AppendLogStore } from '#/persistence/backends/node-fs/appendLogStore';
 import { InMemoryStorageService } from '#/persistence/backends/memory/inMemoryStorageService';
 import { IFileSystemStorageService, StorageError, StorageErrors } from '#/persistence/interface/storage';
 import { WIRE_PROTOCOL_VERSION } from '#/wire/migration/migration';
+import { ErrorCodes } from '#/errors';
 
 import {
   agentService,
@@ -3504,6 +3505,35 @@ describe('aborted step tool execution', () => {
       await boundaryDone;
       await expect(turn.result).resolves.toMatchObject({ type: 'completed', steps: 2 });
       expect(observedEvents).toEqual(['tool_released', 'steer_boundary']);
+    } finally {
+      await ctx.dispose();
+    }
+  });
+
+  it('rejects native turn creation for external executor profiles without emitting turn_interrupted', async () => {
+    const ctx = createTestAgent(permissionModeServices('yolo'));
+    try {
+      const profile = ctx.get(IAgentProfileService);
+      profile.applyBindingSnapshot({ ...profile.data(), executorId: 'codex-app-server' });
+      const loopService = ctx.get(IAgentLoopService);
+
+      let thrown: unknown;
+      try {
+        loopService.enqueue(nextTurnMessage('must not start native turn'));
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toMatchObject({
+        code: ErrorCodes.REQUEST_INVALID,
+      });
+
+      const interrupted = ctx.allEvents.filter(
+        (event) =>
+          (event.type === '[wire]' && event.event === 'turn.interrupted') ||
+          (event.type === '[rpc]' && event.event === 'turn.interrupted'),
+      );
+      expect(interrupted).toEqual([]);
+      expect(ctx.llmCalls).toHaveLength(0);
     } finally {
       await ctx.dispose();
     }

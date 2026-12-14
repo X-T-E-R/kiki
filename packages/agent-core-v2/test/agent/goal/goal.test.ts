@@ -31,6 +31,8 @@ import {
 } from '#/agent/loop/loop';
 import { MessageStepRequest } from '#/agent/loop/stepRequest';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
+import { IAgentProfileService } from '#/agent/profile/profile';
+import { IAgentPromptService } from '#/agent/prompt/prompt';
 import { IAgentPermissionModeService } from '#/agent/permissionMode/permissionMode';
 import type { PermissionMode, PermissionPolicyResult } from '#/agent/permissionPolicy/types';
 import { IAgentToolApprovalService } from '#/agent/toolApproval/toolApproval';
@@ -3335,6 +3337,46 @@ describe('AgentGoalService TaskWait guidance gating', () => {
       expect(JSON.stringify(freshReminder)).toContain('active goal');
       expect(JSON.stringify(freshReminder)).not.toContain('TaskWait');
       expect((await ctx.rpc.getGoal({})).goal).toBeNull();
+    } finally {
+      await ctx.dispose();
+    }
+  });
+
+  it('routes goal continuation turns through IAgentPromptService on external executors instead of IAgentLoopService', async () => {
+    const ctx = createTestAgent();
+    try {
+      ctx.configure();
+      const enqueued: Array<{ readonly message: unknown; readonly appendTiming?: string; readonly parentReceiptManaged?: boolean }> = [];
+      vi.spyOn(ctx.get(IAgentPromptService), 'enqueue').mockImplementation(async (input) => {
+        enqueued.push({
+          message: input.message,
+          appendTiming: input.appendTiming,
+          parentReceiptManaged: input.parentReceiptManaged,
+        });
+        return {
+          id: 'ext-goal-cont-1',
+          state: 'running' as const,
+          launched: Promise.resolve(undefined),
+          completion: Promise.resolve({ state: 'completed' as const }),
+          abort: () => false,
+        } as unknown as Awaited<ReturnType<IAgentPromptService['enqueue']>>;
+      });
+      const profile = ctx.get(IAgentProfileService);
+      profile.applyBindingSnapshot({ ...profile.data(), executorId: 'codex-app-server' });
+      const loopEnqueueSpy = vi.spyOn(ctx.get(IAgentLoopService), 'enqueue');
+
+      await ctx.rpc.createGoal({ objective: 'finish external executor goal' });
+      const eventBus = ctx.get(IEventBus);
+      eventBus.publish(new TurnStarted({ turnId: 0, origin: USER_PROMPT_ORIGIN }));
+      eventBus.publish(new TurnEnded({ turnId: 0, reason: 'completed', durationMs: 0 }));
+
+      await vi.waitFor(() => expect(enqueued).toHaveLength(1));
+      expect(loopEnqueueSpy).not.toHaveBeenCalled();
+      expect(enqueued[0]).toMatchObject({
+        appendTiming: 'agent_idle',
+        parentReceiptManaged: false,
+      });
+      expect(JSON.stringify(enqueued[0]!.message)).toContain('Continue the active goal from the current state');
     } finally {
       await ctx.dispose();
     }

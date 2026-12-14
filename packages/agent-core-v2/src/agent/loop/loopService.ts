@@ -11,6 +11,7 @@ import { IPluginExtensionPortRegistryReader } from '#/app/pluginExtensionPorts/p
 import type { AttemptDeliveryPhase, LoopBoundarySnapshot } from '#/app/plugin/extensionSlots';
 import { IAgentSystemReminderService } from '#/agent/systemReminder/systemReminder';
 import { IAgentFullCompactionService } from '#/agent/fullCompaction/fullCompaction';
+import { isExternalExecutorProfile } from '#/agent/fullCompaction/proactiveRenewal';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import { sleepForRetry, retryErrorFields } from '#/_base/utils/retry';
 import { ILogService } from '#/_base/log/log';
@@ -343,6 +344,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
     @IWorkAdmissionService private readonly workAdmission: IWorkAdmissionService,
     @ref(IPluginExtensionPortRegistryReader) private readonly extensions?: LiveRef<IPluginExtensionPortRegistryReader>,
     @ref(IAgentBlobService) private readonly blobServiceRef?: LiveRef<IAgentBlobService>,
+    @ref(IAgentProfileService) private readonly profileRef?: LiveRef<IAgentProfileService>,
   ) {
     super();
     this._register(executionControl.register(scope.agentId, {
@@ -512,6 +514,15 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
   }
 
   private createAndQueueTurn(request: StepRequest): void {
+    const profileData = this.profileRef?.current?.data();
+    if (profileData !== undefined && isExternalExecutorProfile(profileData)) {
+      const error = new Error2(
+        ErrorCodes.REQUEST_INVALID,
+        `Native agent loop cannot start a turn for external executor "${profileData.executorId ?? 'external'}"`,
+      );
+      this.rejectAssignment(request, error);
+      throw error;
+    }
     const seed = request.turnSeed;
     if (seed === undefined) {
       const error = new BugIndicatingError(`Step request "${request.kind}" cannot start a turn without turnSeed`);

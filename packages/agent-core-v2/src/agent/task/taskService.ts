@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { sliceUtf16 } from '#/_base/text/utf16';
 import { createControlledPromise } from '@antfu/utils';
 import { join } from 'pathe';
-import type { ServiceIdentifier } from '#/_base/di/instantiation';
+import { ref, type LiveRef, type ServiceIdentifier } from '#/_base/di/instantiation';
 import { LifecycleScope } from '#/app/scopes';
 import { ScopeActivation, registerScopedService, type IAgentScopeHandle } from '#/_base/di/scope';
 
@@ -38,6 +38,8 @@ import { IAgentLoopService, type Turn } from '#/agent/loop/loop';
 import { turnKey } from '#/agent/loop/turnOps';
 import { MessageStepRequest, type StepRequestAdmission } from '#/agent/loop/stepRequest';
 import { IAgentProfileService, type ProfileBindingSnapshot } from '#/agent/profile/profile';
+import { isExternalExecutorProfile } from '#/agent/fullCompaction/proactiveRenewal';
+import { IAgentPromptService } from '#/agent/prompt/prompt';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
 import {
@@ -392,6 +394,8 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     @IAgentStateService private readonly states: IAgentStateService,
     @ISessionExecutionControl private readonly executionControl: ISessionExecutionControl,
     @IAgentSystemReminderService private readonly reminders: IAgentSystemReminderService,
+    @ref(IAgentProfileService) private readonly profileRef?: LiveRef<IAgentProfileService>,
+    @ref(IAgentPromptService) private readonly promptRef?: LiveRef<IAgentPromptService>,
   ) {
     super();
     this.atomicDocs = atomicDocs;
@@ -2613,6 +2617,10 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
         this.fireNotificationHook(context.notification);
         return;
       }
+      if (this.isExternalExecutor()) {
+        await this.notifyExternalExecutorTask(info, context, key);
+        return;
+      }
       const request = new TaskNotificationStepRequest(
         {
           role: 'user',
@@ -2670,6 +2678,48 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
 
   private currentGoal(): ReturnType<typeof goalKey.initial> {
     return this.states.has(goalKey) ? this.states.get(goalKey) : null;
+  }
+
+  private isExternalExecutor(): boolean {
+    const profile = this.profileRef?.current;
+    return profile !== undefined && isExternalExecutorProfile(profile.data());
+  }
+
+  private async notifyExternalExecutorTask(
+    info: AgentTaskInfo,
+    context: AgentTaskNotificationBuildContext,
+    key: string,
+  ): Promise<void> {
+    const message: ContextMessage = {
+      role: 'user',
+      content: [...context.renderContent({})],
+      toolCalls: [],
+      origin: context.origin,
+    };
+    const promptService = this.promptRef?.current;
+    const shouldWake = this.notificationAdmission(info) === 'activeOrNewTurn' && promptService !== undefined;
+    try {
+      if (shouldWake) {
+        this.appendSubagentReturnSteering(info);
+        await this.hooks.onWillConsumeNotification.run({ origin: context.origin });
+        await this.dispatcher.flush();
+        await promptService.enqueue({
+          message,
+          appendTiming: 'agent_idle',
+          parentReceiptManaged: false,
+        });
+      } else {
+        this.context.appendObservable(message);
+        this.appendSubagentReturnSteering(info);
+        await this.hooks.onWillConsumeNotification.run({ origin: context.origin });
+        await this.dispatcher.flush();
+      }
+      this.markDeliveredNotification(context.origin);
+      this.fireNotificationHook(context.notification);
+    } catch (error) {
+      this.scheduledNotificationKeys.delete(key);
+      throw error;
+    }
   }
 
   private async isExternalClientMain(): Promise<boolean> {
