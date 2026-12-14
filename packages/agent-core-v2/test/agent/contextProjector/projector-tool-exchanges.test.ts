@@ -1335,7 +1335,7 @@ describe('projector tool-exchange normalization', () => {
           role: 'assistant',
           source: { turnId: 1 },
           content: [],
-          toolCalls: [{ id: 'c1', type: 'function', function: { name: 'ReadMediaFile', arguments: '{}' } }],
+          toolCalls: [{ id: 'c1', type: 'function', name: 'ReadMediaFile', arguments: '{}' }],
         },
         audioTool('step1-clip', 'c1'),
         {
@@ -1343,9 +1343,9 @@ describe('projector tool-exchange normalization', () => {
           source: { turnId: 1 },
           content: [{ type: 'text', text: 'heard step 1, reading step 2 batch' }],
           toolCalls: [
-            { id: 'c2', type: 'function', function: { name: 'ReadMediaFile', arguments: '{}' } },
-            { id: 'c3', type: 'function', function: { name: 'ReadMediaFile', arguments: '{}' } },
-            { id: 'c4', type: 'function', function: { name: 'ReadMediaFile', arguments: '{}' } },
+            { id: 'c2', type: 'function', name: 'ReadMediaFile', arguments: '{}' },
+            { id: 'c3', type: 'function', name: 'ReadMediaFile', arguments: '{}' },
+            { id: 'c4', type: 'function', name: 'ReadMediaFile', arguments: '{}' },
           ],
         },
         audioTool('step2-clip-a', 'c2'),
