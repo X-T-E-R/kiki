@@ -586,8 +586,8 @@ importers:
         specifier: ^0.1.0
         version: 0.1.0(patch_hash=62f07ec4f1b1e4bdf65ad24215daa62525f5e512ee39fc5b5225ab7b50beb97b)
       '@nb-corp/nb-search':
-        specifier: ^0.6.0
-        version: 0.6.0(playwright@1.60.0)
+        specifier: ^0.6.1
+        version: 0.6.1(playwright@1.60.0)
       age-encryption:
         specifier: 0.3.1
         version: 0.3.1
@@ -919,8 +919,8 @@ importers:
         specifier: workspace:^
         version: link:../transcript-live
       '@nb-corp/nb-search':
-        specifier: ^0.6.0
-        version: 0.6.0(playwright@1.60.0)
+        specifier: ^0.6.1
+        version: 0.6.1(playwright@1.60.0)
       own-work:
         specifier: ^0.1.2
         version: 0.1.2
@@ -1022,8 +1022,8 @@ importers:
         specifier: ^0.1.0
         version: 0.1.0(patch_hash=62f07ec4f1b1e4bdf65ad24215daa62525f5e512ee39fc5b5225ab7b50beb97b)
       '@nb-corp/nb-search':
-        specifier: ^0.6.0
-        version: 0.6.0(playwright@1.60.0)
+        specifier: ^0.6.1
+        version: 0.6.1(playwright@1.60.0)
       ulid:
         specifier: ^3.0.1
         version: 3.0.2
@@ -2817,8 +2817,8 @@ packages:
     resolution: {integrity: sha512-CuX+R0kllESmACNOq2UYSokaBZKNA+bFN+yG0LUksCDVVnWzYgosE0efNZ+XMRa1BpCNplcooX080zSuYSwCKA==}
     engines: {node: '>=24.15.0'}
 
-  '@nb-corp/nb-search@0.6.0':
-    resolution: {integrity: sha512-zCoI1Glh52PJRG0KuhVCPVzlPlh+BMCbdthA20hNvHaYr3oYNntk0Rer8gw72qoiJADgDFYDGHiWuuq4e6vk9Q==}
+  '@nb-corp/nb-search@0.6.1':
+    resolution: {integrity: sha512-eNk8an7wnoFj9vJxG2P7ba570zcBNuVEW9ZrZdJx8tsQ1ymo/s/FPLc8M/WryKPCCh5Lp5s19Siqn07aQAhsRA==}
     engines: {node: '>=24.15.0'}
     hasBin: true
     peerDependencies:
@@ -11674,7 +11674,7 @@ snapshots:
       - supports-color
       - utf-8-validate
 
-  '@nb-corp/nb-search@0.6.0(playwright@1.60.0)':
+  '@nb-corp/nb-search@0.6.1(playwright@1.60.0)':
     dependencies:
       '@modelcontextprotocol/sdk': 1.32.0(zod@4.3.6)
       defuddle: 0.19.3
