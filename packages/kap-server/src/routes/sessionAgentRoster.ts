@@ -91,7 +91,7 @@ export function sessionAgentRoster(
     const explicitOutcome = activityNewerThanOutcome
       ? activityOutcome
       : outcome ?? trackedOutcome ?? activityOutcome;
-    const trackedActive = row !== undefined && row.live === true && row.refreshing !== true && explicitOutcome === undefined && (phaseOpen || taskOpen);
+    const trackedActive = row !== undefined && row.live === true && explicitOutcome === undefined && (phaseOpen || taskOpen);
     const branchOpenOrFailed =
       persistenceFailure !== undefined ||
       (current && (activity.turn !== undefined || loopOpen)) ||
@@ -112,7 +112,7 @@ export function sessionAgentRoster(
       : terminalOutcome ?? (phaseOpen && row?.live === true ? row?.subagent_phase === 'suspended' ? 'suspended' : 'running' : isBranch === true ? 'idle' : 'unknown');
     const terminal = activityStatus === 'completed' || activityStatus === 'failed' || activityStatus === 'cancelled';
     const runtimeActive = persistenceFailure === undefined && (activityStatus === 'running' || activityStatus === 'suspended') && current && (activity.turn !== undefined || loopOpen);
-    const settledRefresh = persistenceFailure !== undefined || (current && (activity.turn !== undefined || loopOpen || activityOutcome !== undefined));
+    const settledRefresh = persistenceFailure !== undefined || trackedActive || (current && (activity.turn !== undefined || loopOpen || activityOutcome !== undefined));
     const runtimeTurnStart = current && activity.turn !== undefined &&
       (row?.started_at === undefined || !hasTrackedStart || (lastOutcomeAt !== undefined && trackedStart <= lastOutcomeAt));
     const runtimeLoopBootstrapStartAt = current && activity.turn === undefined && loopOpen && outcomeAt === undefined && row?.started_at === undefined ? registration?.createdAt : undefined;

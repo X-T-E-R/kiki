@@ -1556,6 +1556,68 @@ describe('SubagentRosterTracker', () => {
     });
   });
 
+  it('keeps a resumed subagent running instead of flashing idle while refreshing or after a 120s queue wait', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(10_000);
+      const tracker = new SubagentRosterTracker();
+      tracker.apply(SID, spawn('agent-91', { time: 1_000, taskId: 'task-run-1', runInBackground: true }));
+      tracker.apply(SID, ev({ type: 'subagent.completed', subagentId: 'agent-91', taskId: 'task-run-1', resultSummary: 'run 1 done', time: 2_000 }));
+      tracker.apply(SID, ev({ type: 'agent.disposed', agentId: 'agent-91', time: 2_500 }));
+      tracker.apply(SID, ev({ type: 'agent.created', agentId: 'agent-91', time: 3_000 }));
+      tracker.apply(SID, ev({
+        type: 'task.started',
+        time: 3_100,
+        info: {
+          taskId: 'task-run-2',
+          kind: 'agent',
+          agentId: 'agent-91',
+          detached: true,
+          description: 'run 2',
+          status: 'running',
+          startedAt: 3_100,
+          endedAt: null,
+        },
+      }));
+      tracker.apply(SID, spawn('agent-91', { time: 3_150, taskId: 'task-run-2', runInBackground: true }));
+
+      const meta: SessionMeta = {
+        id: SID,
+        createdAt: 1,
+        updatedAt: 3_150,
+        archived: false,
+        agents: {
+          main: {},
+          'agent-91': { type: 'sub', parentAgentId: 'main', displayName: 'worker', createdAt: 1_000, status: 'completed', completedAt: 2_000 },
+        },
+      };
+      const runtime = new Map<string, AgentActivityState & { readonly model?: string }>([
+        ['agent-91', { lifecycle: 'ready', background: [], lastTurn: { turnId: 0, reason: 'completed', at: 2_000 } }],
+      ]);
+
+      const whileRefreshing = sessionAgentRoster(SID, meta, tracker.get(SID), runtime);
+      expect(whileRefreshing.find((entry) => entry.id === 'agent-91')).toMatchObject({
+        status: 'running',
+        activity_status: 'running',
+        live: true,
+        refreshing: undefined,
+      });
+      expect(sessionAgentCounts(meta.agents, whileRefreshing)).toMatchObject({ active: 1, idle: 0, completed: 0 });
+
+      vi.advanceTimersByTime(125_000);
+      const afterRefreshLease = sessionAgentRoster(SID, meta, tracker.get(SID), runtime);
+      expect(afterRefreshLease.find((entry) => entry.id === 'agent-91')).toMatchObject({
+        status: 'running',
+        activity_status: 'running',
+        live: true,
+        refreshing: undefined,
+      });
+      expect(sessionAgentCounts(meta.agents, afterRefreshLease)).toMatchObject({ active: 1, idle: 0, completed: 0 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('returns fresh copies that callers cannot mutate back into the tracker', () => {
     const t = new SubagentRosterTracker();
     t.apply(SID, spawn('agent-1'));
