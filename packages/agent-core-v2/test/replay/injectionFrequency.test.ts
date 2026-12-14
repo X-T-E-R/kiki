@@ -679,7 +679,7 @@ describe('offline zero-request injection frequency replay harness', () => {
       const warmupCwd = '/synthetic/ws';
       const externalRoot = '/external/other-repo';
       const externalAgents = `${externalRoot}/AGENTS.md`;
-      const externalTarget = `${externalRoot}/pkg/out.ts`;
+      const externalTarget = `${externalRoot}/out.ts`;
       const records: WireRecord[] = [
         { type: 'metadata', protocol_version: '1.6', created_at: 1797200000000 },
         {

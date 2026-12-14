@@ -18,7 +18,7 @@ import {
   type InstructionDisclosure,
   type InstructionFile,
 } from '#/agent/agentsMdReminder/instructionCoverage';
-import { AGENTS_MD_PLAIN_NAMES, dotKikiAgentsMdPath, instructionDirectories } from '#/agent/profile/context';
+import { AGENTS_MD_PLAIN_NAMES, dotKikiAgentsMdPath, findProjectRoot, instructionDirectories } from '#/agent/profile/context';
 import { IAgentsMdDiscoveryService } from '#/agent/agentsMdReminder/agentsMdDiscoveryService';
 import { IAgentContextInjectorService } from '#/agent/contextInjector/contextInjector';
 import { capabilityDeltaParts } from '#/agent/contextInjector/capabilityDelta';
@@ -2187,26 +2187,18 @@ class InMemoryHistoricalFs implements IHostFileSystem {
     }
   }
 
-  listSeededAgentsMdChain(
+  async listSeededAgentsMdChain(
     rootDir: string,
     targetDir: string,
-  ): readonly { readonly path: string; readonly scope: string; readonly content: string }[] {
+  ): Promise<readonly { readonly path: string; readonly scope: string; readonly content: string }[]> {
     const normRoot = normalize(rootDir);
     const normTarget = normalize(targetDir);
     const rootKey = normalizePathKey(normRoot, this.pathClass);
     const targetKey = normalizePathKey(normTarget, this.pathClass);
-    let dirs: readonly string[];
-    if (targetKey === rootKey || targetKey.startsWith(`${rootKey}/`)) {
-      dirs = instructionDirectories(normRoot, normTarget, this.pathClass);
-    } else {
-      const ancestors: string[] = [normTarget];
-      while (true) {
-        const parent = dirname(ancestors[0]!);
-        if (parent === ancestors[0]) break;
-        ancestors.unshift(parent);
-      }
-      dirs = ancestors;
-    }
+    const boundary = targetKey === rootKey || targetKey.startsWith(`${rootKey}/`)
+      ? normRoot
+      : await findProjectRoot({ fs: this }, normTarget);
+    const dirs = instructionDirectories(boundary, normTarget, this.pathClass);
     const out: Array<{ readonly path: string; readonly scope: string; readonly content: string }> = [];
     for (const dir of dirs) {
       const dotKiki = normalize(dotKikiAgentsMdPath(dir));
@@ -2553,7 +2545,7 @@ export interface TrackBResult {
   readonly finalHistoryMessages: readonly ContextMessage[];
 }
 
-function hasUncoveredRequiredInstruction(
+async function hasUncoveredRequiredInstruction(
   writeFileAccesses: readonly Extract<ToolAccesses[number], { readonly kind: 'file' }>[],
   historicalFs: InMemoryHistoricalFs,
   cwd: string,
@@ -2561,12 +2553,13 @@ function hasUncoveredRequiredInstruction(
   history: readonly ContextMessage[],
   rootSystemFiles: readonly InstructionFile[],
   selfMutatedScopes: ReadonlySet<string>,
-): boolean {
+): Promise<boolean> {
   const normCwd = normalize(cwd);
   const coverage = analyzeInstructionCoverage(history, pathClass, rootSystemFiles);
   for (const access of writeFileAccesses) {
     const targetDir = normalize(access.recursive ? access.path : dirname(access.path));
-    const chain = historicalFs.listSeededAgentsMdChain(normCwd, targetDir).map((entry) => ({
+    const seededChain = await historicalFs.listSeededAgentsMdChain(normCwd, targetDir);
+    const chain = seededChain.map((entry) => ({
       pathClass,
       file: {
         path: entry.path,
@@ -3315,7 +3308,7 @@ export async function runTrackB(
                 } else {
                   collector.agentsMdAssessedWriteCount += 1;
                   if (
-                    hasUncoveredRequiredInstruction(
+                    await hasUncoveredRequiredInstruction(
                       writeFileAccesses,
                       historicalFs,
                       cwd,
