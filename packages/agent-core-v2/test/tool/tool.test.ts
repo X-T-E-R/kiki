@@ -7,7 +7,7 @@ import { type IAgentScopeHandle } from '#/_base/di/scope';
 import { Event, type Event as KimiEvent } from '#/_base/event';
 import { ILogService } from '#/_base/log/log';
 import { toInputJsonSchema } from '#/tool/input-schema';
-import { userCancellationReason } from '#/_base/utils/abort';
+import { abortError, userCancellationReason } from '#/_base/utils/abort';
 import { createHooks } from '#/hooks';
 import type { ToolCall } from '#/kosong/contract/message';
 import type { TokenUsage } from '#/kosong/contract/usage';
@@ -2641,6 +2641,20 @@ describe('AgentRun tool execution contract', () => {
     await expect(run(Promise.reject(cancellation))).rejects.toBe(cancellation);
     expect(agents['agent-child']).toMatchObject({ status: 'cancelled', error: 'terminated' });
     expect(registerAgent).toHaveBeenCalledTimes(3);
+
+    const sessionCloseAbort = abortError('Session closed');
+    await expect(run(Promise.reject(sessionCloseAbort))).rejects.toBe(sessionCloseAbort);
+    expect(agents['agent-child']).toMatchObject({ status: 'cancelled', error: 'Session closed' });
+    expect(registerAgent).toHaveBeenCalledTimes(4);
+
+    const closedController = new AbortController();
+    closedController.abort('Session closed');
+    const promptCancelled = abortError('Prompt submission cancelled');
+    await expect(mirrorAgentRun(requester, {
+      agentId: 'agent-child', turn: {} as AgentRunHandle['turn'], completion: Promise.reject(promptCancelled),
+    }, { profileName: 'explore', signal: closedController.signal })).rejects.toBe(promptCancelled);
+    expect(agents['agent-child']).toMatchObject({ status: 'cancelled', error: 'Session closed' });
+    expect(registerAgent).toHaveBeenCalledTimes(5);
   });
 
   it('inherits parent user tools when spawning a subagent', async () => {

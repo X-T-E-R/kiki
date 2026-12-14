@@ -104,6 +104,7 @@ export interface ISessionExecutionControl {
   invalidate(agentId: string, turnId: number): Promise<void>;
   retainAgent(agentId: string): Promise<void>;
   retainInFlightAgentTask?(task: ExecutionInFlightAgentTask): Promise<void>;
+  abortPendingPauseForClose?(): void;
 }
 
 export const ISessionExecutionControl = createDecorator<ISessionExecutionControl>('sessionExecutionControl');

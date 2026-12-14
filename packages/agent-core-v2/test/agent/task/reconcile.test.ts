@@ -471,6 +471,42 @@ describe('AgentTaskService — loadFromDisk + reconcile', () => {
       expect((await background.getOutputSnapshot('agent-track001', 4096)).preview).not.toContain('first receipt');
     }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
 
+    it('maps a session-closed cancelled agent outcome to lost with resumable guidance instead of killed', async () => {
+      await persistence.writeTask(persistedAgent({
+        taskId: 'agent-closed01',
+        agentId: 'agent-closed',
+        description: 'hot-switch interrupted child',
+      }));
+      await rememberOutcome(ctx, 'agent-closed', {
+        type: 'sub',
+        status: 'cancelled',
+        error: 'Session closed',
+        taskId: 'agent-closed01',
+        completedAt: 1_700_000_400,
+      });
+
+      const emittedEvents: unknown[] = [];
+      ctx.get(IEventBus).subscribe((event) => emittedEvents.push(event));
+
+      await reconcileWithoutReadingJournal(ctx, background);
+
+      expect(background.getTask('agent-closed01')).toMatchObject({
+        status: 'lost',
+        endedAt: 1_700_000_400,
+      });
+      expect(background.getTask('agent-closed01')?.stopReason).toContain('not stopped by user');
+      expect(background.getTask('agent-closed01')?.stopReason).toContain('agent-closed');
+      expect(
+        emittedEvents.find((event) => (event as { type?: string }).type === 'task.terminated'),
+      ).toMatchObject({
+        type: 'task.terminated',
+        info: {
+          taskId: 'agent-closed01',
+          status: 'lost',
+        },
+      });
+    }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
+
     it('leaves a process and an unmatched agent lost when the bounded outcome does not identify them', async () => {
       await persistence.writeTask(persistedProcess());
       await persistence.writeTask(persistedAgent({ taskId: 'agent-mismatch', description: 'wrong child' }));
@@ -631,16 +667,29 @@ describe('readCommittedAgentRunOutcomes', () => {
             taskId: 'agent-track001',
             completedAt: 12,
           },
+          'agent-session-closed': {
+            type: 'sub',
+            status: 'cancelled',
+            error: 'Session closed',
+            taskId: 'agent-track002',
+            completedAt: 24,
+          },
         },
       }),
     });
     expect(read.ok).toBe(true);
     if (!read.ok) return;
-    expect(read.outcomes.size).toBe(1);
+    expect(read.outcomes.size).toBe(2);
     expect(read.outcomes.get('agent-track001')).toMatchObject({
       status: 'killed',
       subagentId: 'agent-killed',
     });
     expect(read.outcomes.get('agent-track001')?.stopReason).toBeUndefined();
+    expect(read.outcomes.get('agent-track002')).toMatchObject({
+      status: 'lost',
+      subagentId: 'agent-session-closed',
+      endedAt: 24,
+    });
+    expect(read.outcomes.get('agent-track002')?.stopReason).toContain('not stopped by user');
   });
 });

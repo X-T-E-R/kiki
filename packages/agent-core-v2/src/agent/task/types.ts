@@ -6,6 +6,8 @@ export type AgentTaskStatus =
   | 'killed'
   | 'lost';
 
+export const SESSION_CLOSED_REASON = 'Session closed';
+
 export const TERMINAL_STATUSES: ReadonlySet<AgentTaskStatus> = new Set<AgentTaskStatus>([
   'completed',
   'failed',

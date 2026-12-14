@@ -21,6 +21,7 @@ import { IAgentCollaborationMessagingService } from '#/session/agentCollaboratio
 import { IEventDispatcher } from '#/state/eventDispatcher';
 import { IAgentLoopService } from '#/agent/loop/loop';
 import { IAgentTaskService } from '#/agent/task/task';
+import { SESSION_CLOSED_REASON } from '#/agent/task/types';
 import { AGENT_SEND_CONTINUED } from '#/agent/tools/agent/subagent-task';
 import { IWireService } from '#/wire/wire';
 
@@ -303,9 +304,10 @@ export async function mirrorAgentRun(
   } catch (error) {
     if (requester.accessor.get(ISessionExecutionControl).isParked(run.agentId)) throw error;
     const cancelled = isAbortError(error) || (options.signal.aborted && error === options.signal.reason);
+    const sessionClosed = cancelled && isSessionClosedCancellation(error, options.signal);
     const taskId = await options.resolveTaskId?.();
     if ((options.deferStarted !== true || taskId !== undefined) && (cancelled || !shouldSuppressFailure(options, error))) {
-      const reason = cancelled ? 'terminated' : errorMessage(error);
+      const reason = sessionClosed ? SESSION_CLOSED_REASON : cancelled ? 'terminated' : errorMessage(error);
       await recordAgentOutcome(requester, run.agentId, taskId, {
         status: cancelled ? 'cancelled' : 'failed',
         completedAt: Date.now(),
@@ -351,6 +353,22 @@ async function recordAgentOutcome(
       error: errorMessage(error),
     });
   }
+}
+
+function isSessionClosedCancellation(error: unknown, signal: AbortSignal): boolean {
+  if (error === SESSION_CLOSED_REASON) return true;
+  if (
+    error instanceof Error &&
+    isAbortError(error) &&
+    (error.message === SESSION_CLOSED_REASON || error.message === 'Agent loop disposed')
+  ) {
+    return true;
+  }
+  if (signal.aborted) {
+    if (signal.reason === SESSION_CLOSED_REASON) return true;
+    if (signal.reason instanceof Error && signal.reason.message === SESSION_CLOSED_REASON) return true;
+  }
+  return false;
 }
 
 function shouldSuppressFailure(options: MirrorAgentRunOptions, error: unknown): boolean {

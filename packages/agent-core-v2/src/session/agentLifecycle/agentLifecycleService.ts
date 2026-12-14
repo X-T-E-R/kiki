@@ -24,6 +24,7 @@ import { DEFAULT_PERMISSION_MODE_SECTION } from '#/agent/permissionMode/configSe
 import { permissionModeConfiguredKey } from '#/agent/permissionMode/permissionModeOps';
 import type { PermissionMode } from '#/agent/permissionPolicy/types';
 import { IAgentTaskService } from '#/agent/task/task';
+import { SESSION_CLOSED_REASON } from '#/agent/task/types';
 import { IAgentUsageService } from '#/agent/usage/usage';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import { ISessionWorkspaceContext } from '#/session/workspaceContext/workspaceContext';
@@ -1083,8 +1084,8 @@ export class AgentLifecycleService extends Disposable implements IAgentLifecycle
     this.inFlightLifecycleOps += 1;
     try {
       if (mode === 'preserve-pending') handle.accessor.get(IAgentPromptService).preservePendingForClose();
-      await collectBounded('tasks', () => handle.accessor.get(IAgentTaskService).stopAllOnExit('Session closed'), 'cleanup');
-      const reason = abortError('Agent removed');
+      await collectBounded('tasks', () => handle.accessor.get(IAgentTaskService).stopAllOnExit(SESSION_CLOSED_REASON), 'cleanup');
+      const reason = mode === 'preserve-pending' ? abortError(SESSION_CLOSED_REASON) : abortError('Agent removed');
       let execution: IAgentExecutionService | undefined;
       let loop: IAgentLoopService | undefined;
       let compaction: IAgentFullCompactionService['compacting'] | null | undefined;

@@ -915,12 +915,12 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
 
   private pumpTurns(): void {
     if (this.disposing || this.quiescenceDepth > 0 || this.activeTurnJob !== undefined) return;
-    if (this.executionControl.isHeld() && !(this.executionControl.isPausing() && this.scope.parentAgentId !== undefined && this.pendingTurns[0]?.seed.parentReceiptManaged)) return;
-    const job = this.pendingTurns.shift();
-    if (job === undefined) {
+    if (this.pendingTurns.length === 0) {
       this.maybeSettle();
       return;
     }
+    if (this.executionControl.isHeld() && !(this.executionControl.isPausing() && this.scope.parentAgentId !== undefined && this.pendingTurns[0]?.seed.parentReceiptManaged)) return;
+    const job = this.pendingTurns.shift()!;
     this.workAdmission.detach(() => this.startTurn(job));
   }
 

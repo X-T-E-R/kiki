@@ -1521,6 +1521,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
   }
 
   private async drainAgents(handle: ISessionScopeHandle, mode: AgentRemovalMode = 'cancel'): Promise<void> {
+    handle.accessor.get(ISessionExecutionControl).abortPendingPauseForClose?.();
     await this.receiptDiscoveries.get(handle)?.stopReceiptDiscovery();
     this.receiptDiscoveries.delete(handle);
     const agentLifecycle = handle.accessor.get(IAgentLifecycleService);

@@ -1061,7 +1061,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
                   : (await session.accessor.get(ISessionMetadata).read().catch(() => undefined))?.worktree?.worktreeId;
               },
               closeSession: async (sessionId) => {
-                const closed = await withBoundedShutdownStep(() => sessionManager.close(sessionId), resolveDesktopStepBudgetMs(2_500));
+                const closed = await withBoundedShutdownStep(() => sessionManager.close(sessionId), resolveDesktopStepBudgetMs(5_000));
                 if (closed.timedOut) {
                   logger.warn({ event_type: 'desktop_session_close_timed_out', sessionId }, 'desktop session close timed out before deadline');
                 }
@@ -1071,7 +1071,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
                 if (rmOutcome !== 'removed') logger.warn({ worktreeId, outcome: rmOutcome }, 'temporary session worktree retained on shutdown');
               },
             }),
-            resolveDesktopStepBudgetMs(3_000),
+            resolveDesktopStepBudgetMs(6_500),
           );
           if (outcome.timedOut) {
             logger.warn({

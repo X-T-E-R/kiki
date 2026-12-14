@@ -1,4 +1,4 @@
-import { TERMINAL_STATUSES, type AgentTaskStatus } from '#/agent/task/types';
+import { SESSION_CLOSED_REASON, TERMINAL_STATUSES, type AgentTaskStatus } from '#/agent/task/types';
 import { subagentParentAgentId } from '#/session/agentLifecycle/subagentMetadata';
 import type { AgentMeta } from '#/session/sessionMetadata/sessionMetadata';
 import type { WireRecord } from '#/wire/record';
@@ -397,7 +397,8 @@ export function settlePromotedWireRecords(
       info = {
         ...info,
         status: terminalRun.type === 'subagent.completed' ? 'completed'
-          : terminalRun['error'] === 'terminated' ? 'killed' : 'failed',
+          : terminalRun['error'] === SESSION_CLOSED_REASON ? 'lost'
+            : terminalRun['error'] === 'terminated' ? 'killed' : 'failed',
         endedAt: terminalRun.time ?? settleTime,
         stopReason: terminalRun.type === 'subagent.failed' && terminalRun['error'] !== 'terminated' ? terminalRun['error'] : undefined,
         cleanupPending: undefined,
@@ -434,7 +435,7 @@ export function settlePromotedWireRecords(
     if ((agentOutcomes.get(run.subagentId)?.completedAt ?? 0) <= completedAt) {
       agentOutcomes.set(run.subagentId, {
         taskId: run.taskId,
-        status: completed ? 'completed' : error === 'terminated' ? 'cancelled' : 'failed',
+        status: completed ? 'completed' : (error === 'terminated' || error === SESSION_CLOSED_REASON) ? 'cancelled' : 'failed',
         completedAt, resultSummary, error,
       });
     }

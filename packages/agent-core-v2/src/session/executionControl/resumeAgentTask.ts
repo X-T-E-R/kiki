@@ -9,6 +9,7 @@ import { IAgentExecutionService } from '#/agent/execution/execution';
 import { IAgentLoopService, type Turn } from '#/agent/loop/loop';
 import { IAgentProfileService } from '#/agent/profile/profile';
 import { IAgentTaskService, type AgentTaskInfo } from '#/agent/task/task';
+import { SESSION_CLOSED_REASON } from '#/agent/task/types';
 import { SubagentTask } from '#/agent/tools/agent/subagent-task';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
@@ -25,8 +26,6 @@ import type { ExecutionInFlightAgentTask } from './executionControl';
 
 export const HOT_SWITCH_CONTINUATION_PROMPT =
   'The Kiki runtime restarted during hot-switch before your step completed; inspect your saved state and continue your current assignment.';
-
-const SESSION_CLOSED_STOP_REASON = 'Session closed';
 
 function optionalService<T>(handle: IAgentScopeHandle, token: ServiceIdentifier<T>): T | undefined {
   try {
@@ -71,7 +70,7 @@ export async function recoverInterruptedAgentTask(
     if (existingTask.status === 'completed' || existingTask.status === 'failed' || existingTask.status === 'timed_out') {
       return false;
     }
-    if (existingTask.status === 'killed' && existingTask.stopReason !== SESSION_CLOSED_STOP_REASON) {
+    if (existingTask.status === 'killed' && existingTask.stopReason !== SESSION_CLOSED_REASON) {
       return false;
     }
   }

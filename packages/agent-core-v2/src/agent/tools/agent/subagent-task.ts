@@ -7,6 +7,7 @@ import { Error2 } from '#/_base/errors/errors';
 import { toErrorDisplayMessage } from '#/_base/errors/errorMessage';
 import { TaskErrors } from '#/agent/task/errors';
 import {
+  SESSION_CLOSED_REASON,
   type AgentTask,
   type AgentTaskInfoBase,
   type AgentTaskSink,
@@ -148,6 +149,10 @@ export class SubagentTask implements AgentTask {
     } catch (error: unknown) {
       if (sink.signal.aborted && (isAbortError(error) || error === sink.signal.reason)) {
         await sink.settle({ status: 'killed' });
+        return;
+      }
+      if (error instanceof Error && isAbortError(error) && error.message === SESSION_CLOSED_REASON) {
+        await sink.settle({ status: 'killed', stopReason: SESSION_CLOSED_REASON });
         return;
       }
       await sink.settle({ status: 'failed', stopReason: errorMessage(error) });

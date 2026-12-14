@@ -7,6 +7,8 @@ import { promisify } from 'node:util';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { ProcessTask } from '@kiki/agent-core-v2/agent/tools/os/bash/process-task';
 import { MessageStepRequest } from '@kiki/agent-core-v2/agent/loop/stepRequest';
+import { IAgentLLMRequesterService } from '@kiki/agent-core-v2/agent/llmRequester/llmRequester';
+import { ISessionContext } from '@kiki/agent-core-v2/session/sessionContext/sessionContext';
 import { IHostProcessService, type IHostProcess } from '@kiki/agent-core-v2/os/interface/hostProcess';
 import { ISessionMcpHandle } from '@kiki/agent-core-v2/session/mcp/sessionMcpHandle';
 import { tmpdir } from 'node:os';
@@ -738,4 +740,109 @@ describe('desktop-managed shared lifecycle', () => {
       await rm(rootTimeout, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     }
   });
+
+  it('closes cleanly without timeout or persistence failure when a pausing session has a running native subagent', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kiki-lifecycle-pausing-subagent-'));
+    let server: RunningServer | undefined;
+    try {
+      vi.stubEnv('KIKI_SEARCH_DISABLED', '1');
+      await writeFile(join(root, 'config.toml'), [
+        'default_model = "stub"',
+        '[search]', 'enabled = false',
+        '[cron]', 'manualTick = true',
+        '[providers.stub]', 'type = "openai"', 'base_url = "http://127.0.0.1:9999"', 'api_key = "YOUR_API_KEY"',
+        '[models.stub]', 'provider = "stub"', 'model = "stub"', 'max_context_size = 4000',
+      ].join('\n'));
+      server = await startServer({
+        hostIdentity: TEST_HOST_IDENTITY,
+        host: '127.0.0.1',
+        port: 0,
+        homeDir: root,
+        env: { ...process.env, KIKI_DESKTOP_BUNDLED: '1' },
+        logLevel: 'silent',
+      });
+      const created = await call(server, '/api/sessions', { metadata: { cwd: root } });
+      expect(created.code).toBe(0);
+      const sessionId = (created.data as { id: string }).id;
+      const session = server.core.accessor.get(ISessionManager).get(sessionId)!;
+      const sessionDir = session.accessor.get(ISessionContext).sessionDir;
+      const lifecycle = session.accessor.get(IAgentLifecycleService);
+      await lifecycle.create({ agentId: 'main' });
+      const child = await lifecycle.create({
+        agentId: 'agent-sub1',
+        delegator: { kind: 'agent', agentId: 'main' },
+        binding: { model: 'stub' },
+      });
+
+      const requester = child.accessor.get(IAgentLLMRequesterService);
+      vi.spyOn(requester, 'prepareTurnConfig').mockReturnValue({ thinkingEffort: 'medium' });
+      let modelStarted!: () => void;
+      const started = new Promise<void>((resolve) => { modelStarted = resolve; });
+      vi.spyOn(requester, 'start').mockImplementation((_overrides, _onPart, signal) => {
+        modelStarted();
+        return {
+          trace: { traceId: 'test-trace' },
+          result: new Promise((_resolve, reject) => {
+            if (signal?.aborted) {
+              reject(signal.reason);
+              return;
+            }
+            signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+          }),
+        };
+      });
+
+      const childLoop = child.accessor.get(IAgentLoopService);
+      const receipt = childLoop.enqueue(
+        new MessageStepRequest(
+          { role: 'user', content: [{ type: 'text', text: 'in-flight child step' }], toolCalls: [] },
+          { admission: 'newTurn' },
+        ),
+      );
+      const { turn } = await receipt.assigned;
+      await Promise.race([
+        started,
+        turn.result.then((result) => {
+          throw new Error(`Child turn ended before model request started: ${JSON.stringify(result)}`);
+        }),
+      ]);
+
+      const control = session.accessor.get(ISessionExecutionControl);
+      await expect(control.pause({ operationId: 'hot-switch:e2e-pausing-subagent' })).resolves.toMatchObject({
+        phase: 'pausing',
+      });
+
+      const state = desktopLifecycleStateSchema.parse((await call(server, '/api/desktop-lifecycle')).data);
+      const startedCloseAt = Date.now();
+      expect((await call(server, '/api/desktop-lifecycle', {
+        action: 'update',
+        server_id: state.server_id,
+        consent: true,
+        interrupt_work: true,
+      })).code).toBe(0);
+      await server.closed;
+      const closeElapsedMs = Date.now() - startedCloseAt;
+      expect(closeElapsedMs).toBeLessThan(2_500);
+
+      await expect(server.exitReceipt).resolves.toMatchObject({
+        callerOutcome: 'resolved',
+        cleanupOutcome: 'closed',
+        resourcesAfter: 0,
+      });
+      const exitReceipt = await server.exitReceipt;
+      expect(exitReceipt.failureDomain).toBeUndefined();
+
+      const controlDoc = JSON.parse(await readFile(join(sessionDir, 'execution-control.json'), 'utf8')) as {
+        readonly checkpointComplete?: boolean;
+        readonly state: { readonly phase: string; readonly pausedAt?: string };
+      };
+      expect(controlDoc.state.phase).toBe('pausing');
+      expect(controlDoc.state.pausedAt).toBeUndefined();
+      expect(controlDoc.checkpointComplete).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+      await server?.close();
+      await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
+  }, 30_000);
 });

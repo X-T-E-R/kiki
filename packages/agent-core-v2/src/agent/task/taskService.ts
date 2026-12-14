@@ -55,6 +55,7 @@ import { IAgentStateService } from '#/agent/state/agentState';
 import { goalKey } from '#/agent/goal/goalOps';
 import { ITaskService, type ITaskHandle, TERMINAL_TASK_STATES } from '#/app/task/task';
 import {
+  SESSION_CLOSED_REASON,
   TERMINAL_STATUSES,
   type AgentTaskInfoBase,
   type AgentTaskSettlement,
@@ -272,7 +273,6 @@ function outputLimitReason(): string {
 
 const SIGTERM_GRACE_MS = 1_000;
 const TASK_ID_ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyz';
-const SESSION_CLOSED_REASON = 'Session closed';
 const NOTIFICATION_FALLBACK_PREVIEW_BYTES = 3_000;
 const NOTIFICATION_BATCH_PREVIEW_BYTES = 16_000;
 const QUESTION_ANSWER_INLINE_BYTES = 16_000;
@@ -2501,7 +2501,10 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     }
   }
 
-  private settleTask(entry: ManagedTask, settlement: AgentTaskSettlement): Promise<boolean> {
+  private settleTask(
+    entry: ManagedTask,
+    settlement: AgentTaskSettlement | { readonly status: 'lost'; readonly stopReason?: string },
+  ): Promise<boolean> {
     const pending = this.finishSettlement(entry, settlement);
     this.pendingSettlements.add(pending);
     const settled = (): void => { this.pendingSettlements.delete(pending); };
@@ -2511,7 +2514,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
 
   private async finishSettlement(
     entry: ManagedTask,
-    settlement: AgentTaskSettlement,
+    settlement: AgentTaskSettlement | { readonly status: 'lost'; readonly stopReason?: string },
   ): Promise<boolean> {
     if (entry.stopCleanup !== undefined) await entry.stopCleanup;
     if (this.restoreDisposed || entry.cleanupFailure !== undefined || TERMINAL_STATUSES.has(entry.status)) return false;
@@ -3467,14 +3470,17 @@ function optionalFromHandle<T>(handle: IAgentScopeHandle, id: ServiceIdentifier<
 }
 
 function buildAgentTaskNotificationBody(info: AgentTaskInfo, continuation?: AgentContinuationKind): string {
+  const sessionClosed = info.status === 'killed' && info.stopReason === SESSION_CLOSED_REASON;
   const baseLine =
     info.status === 'timed_out'
       ? `${info.description} timed out.`
-      : info.status === 'killed' && isSerializedUserCancellation(info.stopReason)
-        ? `${info.description} was stopped by user.`
-        : info.stopReason
-          ? `${info.description} ${info.status === 'killed' ? 'was stopped' : info.status}. Reason: ${info.stopReason}`
-          : `${info.description} ${info.status}.`;
+      : sessionClosed
+        ? `${info.description} was interrupted when the session closed (not stopped by user). Reason: ${info.stopReason}`
+        : info.status === 'killed' && isSerializedUserCancellation(info.stopReason)
+          ? `${info.description} was stopped by user.`
+          : info.stopReason
+            ? `${info.description} ${info.status === 'killed' ? 'was stopped' : info.status}. Reason: ${info.stopReason}`
+            : `${info.description} ${info.status}.`;
 
   if (info.kind === 'agent' && continuation === 'agent_send') {
     return `${baseLine} The child is continuing after AgentSend; no additional resume is needed.`;
@@ -3512,10 +3518,15 @@ function agentRecoveryGuidance(
   if (continuation === 'running_local') {
     return ['The child is currently running a local turn and cannot be resumed concurrently with AgentRun. Check AgentList for live status, or use AgentSend if intervention is needed.'];
   }
-  if (info.status === 'killed') return ['The execution was stopped. Do not resume automatically; first confirm that continuation is still authorized.'];
+  const sessionClosed = info.status === 'killed' && info.stopReason === SESSION_CLOSED_REASON;
+  if (info.status === 'killed' && !sessionClosed) return ['The execution was stopped. Do not resume automatically; first confirm that continuation is still authorized.'];
   const agentId = info.agentId;
   if (agentId === undefined || agentId === info.taskId) return [];
+  const lead = sessionClosed
+    ? ['The execution was interrupted when the session closed or server restarted (not stopped by user).']
+    : [];
   return [
+    ...lead,
     `After checking the child's state and preserved work, use AgentRun({ resume: "${escapeXmlTags(agentId)}" }) if continuation is still appropriate. Inspect side effects of any tool call whose result was not observed; do not blindly repeat it.`,
     `Use agent_id ("${escapeXmlTags(agentId)}"), NOT source_id / task_id ("${escapeXmlTags(info.taskId)}") for resume.`,
     'Omitted background defaults to background for main and foreground for subagents. Use background=true for background continuation, or background=false explicitly for a synchronous receipt. The prior context is retained, but a missing tool result does not mean the action had no side effects.',
@@ -3539,7 +3550,9 @@ function buildAgentTaskNotification(
           ? `Background agent ${info.status}; child continuing autonomously`
           : info.kind === 'agent' && continuation === 'running_local'
             ? `Background agent ${info.status}; child currently running`
-            : `Background ${info.kind} ${info.status}`
+            : info.kind === 'agent' && info.status === 'killed' && info.stopReason === SESSION_CLOSED_REASON
+              ? 'Background agent interrupted by session close'
+              : `Background ${info.kind} ${info.status}`
   );
   return {
     id: taskNotificationId(info.taskId, info.status),

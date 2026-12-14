@@ -44,7 +44,7 @@ import { IAgentUsageService } from '#/agent/usage/usage';
 import { IAgentTokenCountingService } from '#/agent/tokenCounting/tokenCounting';
 import { IEventBus } from '#/app/event/eventBus';
 import { IThreadMailboxStore } from '#/app/threadCommunication/threadMailboxStore';
-import { userCancellationReason } from '#/_base/utils/abort';
+import { abortError, userCancellationReason } from '#/_base/utils/abort';
 import { IAppendLogStore } from '#/persistence/interface/appendLogStore';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import { AppendLogStore } from '#/persistence/backends/node-fs/appendLogStore';
@@ -181,6 +181,52 @@ describe('Agent loop', () => {
     expect(ctx.llmCalls).toHaveLength(2);
     expect(await control.read()).toMatchObject({ phase: 'running', pauseOperationId: 'pause-during-model', cancelPauseOperationId: 'cancel-model-pause' });
     expect(loop.status().executionPaused).toBe(false);
+  });
+
+  it('settles immediately after a cancelled turn commits while execution control is held', async () => {
+    const control = ctx.get(ISessionExecutionControl);
+    const requester = ctx.get(IAgentLLMRequesterService);
+    const modelStarted = deferred();
+    const originalStart = requester.start.bind(requester);
+    vi.spyOn(requester, 'start').mockImplementation((overrides, onPart, signal) => {
+      const task = originalStart(overrides, onPart, signal);
+      void task.result.catch(() => undefined);
+      modelStarted.resolve();
+      return {
+        trace: task.trace,
+        result: new Promise((_resolve, reject) => {
+          if (signal?.aborted) {
+            reject(signal.reason);
+            return;
+          }
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+        }),
+      };
+    });
+    ctx.mockNextResponse({ type: 'text', text: 'never completes' });
+
+    const receipt = loop.enqueue(
+      new MessageStepRequest(
+        { role: 'user', content: [{ type: 'text', text: 'long step during hot-switch' }], toolCalls: [] },
+        { admission: 'newTurn' },
+      ),
+    );
+    const { turn } = await receipt.assigned;
+    await modelStarted.promise;
+
+    expect(await control.pause({ operationId: 'pause-held-settle' })).toMatchObject({ phase: 'pausing' });
+    expect(control.isHeld()).toBe(true);
+
+    const closeReason = abortError('Session closed');
+    loop.cancel(undefined, closeReason);
+    await expect(turn.durableResult).resolves.toMatchObject({ type: 'cancelled' });
+
+    const settledWithinBudget = await Promise.race([
+      loop.settled().then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1_000)),
+    ]);
+    expect(settledWithinBudget).toBe(true);
+    expect(loop.status()).toMatchObject({ state: 'idle', finalizing: false });
   });
 
   it('ignores a late canceled pause before a newer pause settles', async () => {

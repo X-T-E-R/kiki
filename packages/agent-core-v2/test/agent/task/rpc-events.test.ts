@@ -33,6 +33,7 @@ import { IAgentConversationUndoService } from '#/agent/undo/undo';
 import { ErrorCodes } from '#/errors';
 import { ISessionMetadata } from '#/session/sessionMetadata/sessionMetadata';
 import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
+import { abortError } from '#/_base/utils/abort';
 import {
   configServices,
   createTestAgent,
@@ -1428,6 +1429,32 @@ describe('AgentTaskService — agent recovery notification bodies', () => {
     expect(text).toContain('Do not resume automatically');
     expect(text).not.toContain('AgentRun(');
     expect(text).not.toContain('background=true');
+  }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
+
+  it('session-closed agent task notification reports interruption and allows resume instead of forbidding automatic resume', async () => {
+    const { agent, ctx, manager } = createAgentTaskService();
+    const taskId = manager.registerTask(
+      agentTask(
+        Promise.reject(abortError('Session closed')),
+        'download audio plugins',
+        { agentId: 'agent-closed' },
+      ),
+    );
+
+    await vi.waitFor(() => expect(manager.getTask(taskId)?.status).toBe('killed'));
+    expect(manager.getTask(taskId)).toMatchObject({
+      status: 'killed',
+      stopReason: 'Session closed',
+    });
+    await vi.waitFor(() => expect(notifiedCount(ctx)).toBe(1));
+    await drainNotifications(ctx);
+
+    const text = notificationMessageFor(agent, taskId).content[0]!.text;
+    expect(text).toContain('Title: Background agent interrupted by session close');
+    expect(text).toContain('not stopped by user');
+    expect(text).toContain('Reason: Session closed');
+    expect(text).toContain('AgentRun({ resume: "agent-closed" })');
+    expect(text).not.toContain('Do not resume automatically');
   }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
 
   it('completed agent task body does not add resume instructions', async () => {

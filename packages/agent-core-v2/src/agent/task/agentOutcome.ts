@@ -1,11 +1,12 @@
 import type { AgentMeta, ISessionMetadata } from '#/session/sessionMetadata/sessionMetadata';
 
 import { EMPTY_AGENT_RECEIPT_REASON } from '#/agent/tools/agent/subagent-task';
+import { SESSION_CLOSED_REASON } from './types';
 
 export interface CommittedAgentRunOutcome {
   readonly taskId: string;
   readonly subagentId: string;
-  readonly status: 'completed' | 'failed' | 'killed';
+  readonly status: 'completed' | 'failed' | 'killed' | 'lost';
   readonly stopReason?: string;
   readonly finalOutput?: string;
   readonly parentSteering?: string;
@@ -78,6 +79,18 @@ function outcomeFromAgent(agentId: string, meta: AgentMeta): CommittedAgentRunOu
       subagentId: agentId,
       status: 'failed',
       stopReason: EMPTY_AGENT_RECEIPT_REASON,
+      endedAt,
+    };
+  }
+  if (meta.status === 'cancelled' && meta.error === SESSION_CLOSED_REASON) {
+    return {
+      taskId: meta.taskId,
+      subagentId: agentId,
+      status: 'lost',
+      stopReason: [
+        'Interrupted when the Kiki session closed or server restarted before the subagent finished (not stopped by user).',
+        `Inspect preserved work and resume the same agent (${agentId}) with a new prompt ID. Do not repeat actions whose result was not observed.`,
+      ].join(' '),
       endedAt,
     };
   }

@@ -36,6 +36,7 @@ export class SessionExecutionControl extends Disposable implements ISessionExecu
   private initialized = false;
   private pauseController = new AbortController();
   private settleController?: AbortController;
+  private closingForShutdown = false;
   private tail: Promise<unknown> = Promise.resolve();
   private readonly parked = new Set<string>();
   private readonly attachedTurns = new WeakSet<import('#/agent/loop/loop').Turn>();
@@ -81,6 +82,16 @@ export class SessionExecutionControl extends Disposable implements ISessionExecu
   isPausing(): boolean { return this.document.state.phase === 'pausing'; }
   isDurablyPaused(): boolean { return this.document.state.phase === 'paused' && this.document.checkpointComplete === true; }
   isHeld(): boolean { return !this.initialized || this.document.state.phase !== 'running'; }
+  abortPendingPauseForClose(): void {
+    this.closingForShutdown = true;
+    if (this.document.state.phase !== 'pausing') return;
+    this.settleController?.abort(abortError('Session closing before pause settled'));
+    this.settleController = undefined;
+  }
+  override dispose(): void | Promise<void> {
+    this.abortPendingPauseForClose();
+    return super.dispose();
+  }
   async read(): Promise<ExecutionControlState> { await this.loaded; return structuredClone(this.document.state); }
 
   private async load(): Promise<void> {
@@ -257,7 +268,7 @@ export class SessionExecutionControl extends Disposable implements ISessionExecu
       next.forEach(([id, participant], index) => results.set(id, { participant, result: settled[index]! }));
     }
     await this.serialize(async () => {
-      if (this.document.state.pauseOperationId !== operationId || this.document.state.phase !== 'pausing') return;
+      if (signal.aborted || this.closingForShutdown || this.document.state.pauseOperationId !== operationId || this.document.state.phase !== 'pausing') return;
       const points: Record<string, ExecutionResumePoint> = {};
       const agents: ExecutionControlState['agents'][number][] = [];
       let failure: string | undefined;
@@ -502,7 +513,7 @@ export class SessionExecutionControl extends Disposable implements ISessionExecu
   }
 
   private validateId(id: string): void {
-    if (id.length < 1 || id.length > 256) throw new Error2(ErrorCodes.REQUEST_INVALID, 'operationId must contain 1–256 characters');
+    if (id.length === 0 || id.length > 256) throw new Error2(ErrorCodes.REQUEST_INVALID, 'operationId must contain 1–256 characters');
   }
 
   private receipt(id: string, action: string): ExecutionControlState | undefined {
