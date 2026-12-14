@@ -328,6 +328,37 @@ export const EMPTY_CUT_STEPS: readonly CutStepsTurnEntry[] = [];
 const EMPTY_BLOCK_BY_ID: ReadonlyMap<string, Block> = new Map();
 const EMPTY_SENDER_IDENTITIES: ReadonlyMap<string, SenderIdentity> = new Map();
 const EMPTY_TURN_GAPS: ReadonlyMap<string, TurnGap> = new Map();
+const EMPTY_DISPLAY_NODES: readonly DisplayNode[] = [];
+const EMPTY_RENDER_NODES: readonly RenderNode[] = [];
+
+function isSamePrefixTailProseMutation(prev: readonly Block[], next: readonly Block[]): boolean {
+  if (prev === next) return true;
+  const length = next.length;
+  if (length === 0 || prev.length !== length) return false;
+  const prevLast = prev[length - 1]!;
+  const nextLast = next[length - 1]!;
+  if (
+    prevLast !== nextLast &&
+    ((prevLast.kind !== 'assistant' && prevLast.kind !== 'thinking') ||
+      nextLast.kind !== prevLast.kind ||
+      nextLast.id !== prevLast.id ||
+      nextLast.turnId !== prevLast.turnId)
+  ) {
+    return false;
+  }
+  for (let index = length - 2; index >= 0; index -= 1) {
+    if (prev[index] !== next[index]) return false;
+  }
+  return true;
+}
+
+function useNonProseBlocks(blocks: readonly Block[]): readonly Block[] {
+  const ref = useRef(blocks);
+  if (!isSamePrefixTailProseMutation(ref.current, blocks)) {
+    ref.current = blocks;
+  }
+  return ref.current;
+}
 
 export const USER_MESSAGE_DETAILS_ROOTS: readonly string[] = ['content', 'presentation', 'origin', 'attachmentIds', 'payload'];
 export const USER_MESSAGE_ROOTS: readonly string[] = [...MESSAGE_TEXT_ROOTS, ...USER_MESSAGE_DETAILS_ROOTS];
@@ -1393,6 +1424,7 @@ export interface TimelineRowsResult {
   readonly latestUnresolvedCompactionFailureId: string | undefined;
   readonly noticePlacementContext: ReturnType<typeof buildNoticePlacementContext>;
   readonly knownAgentIds: ReadonlySet<string>;
+  readonly invocationTools: ReadonlyMap<string, ToolBlock>;
 }
 
 export function useTimelineRows({
@@ -1417,10 +1449,36 @@ export function useTimelineRows({
   setOpenFolds,
   onRetryCompaction,
 }: UseTimelineRowsInput): TimelineRowsResult {
-  const nodes = useMemo(
-    () => (foldSteps ? groupBlocks(timelineBlocks) : timelineBlocks),
-    [foldSteps, timelineBlocks],
-  );
+  const isProcessView = view === 'process';
+  const structuralBlocks = useNonProseBlocks(blocks);
+  const structuralStateBlocks = useNonProseBlocks(state.blocks);
+  const groupedCacheRef = useRef<{
+    blocks: readonly Block[];
+    foldSteps: boolean;
+    nodes: readonly DisplayNode[];
+  } | null>(null);
+  const nodes = useMemo(() => {
+    if (!isProcessView) return EMPTY_DISPLAY_NODES;
+    if (!foldSteps) return timelineBlocks;
+    const prev = groupedCacheRef.current;
+    if (
+      prev !== null &&
+      prev.foldSteps &&
+      prev.nodes.length > 0 &&
+      isSamePrefixTailProseMutation(prev.blocks, timelineBlocks) &&
+      prev.nodes.at(-1) === prev.blocks.at(-1)
+    ) {
+      const nextLast = timelineBlocks.at(-1)!;
+      const next = prev.nodes.at(-1) === nextLast
+        ? prev.nodes
+        : [...prev.nodes.slice(0, -1), nextLast];
+      groupedCacheRef.current = { blocks: timelineBlocks, foldSteps: true, nodes: next };
+      return next;
+    }
+    const next = groupBlocks(timelineBlocks);
+    groupedCacheRef.current = { blocks: timelineBlocks, foldSteps: true, nodes: next };
+    return next;
+  }, [isProcessView, foldSteps, timelineBlocks]);
   const stableForest = useStableForest(forest);
 
   const runningTurnId = state.abortableTurnId === undefined ? undefined : `t${state.abortableTurnId}`;
@@ -1439,6 +1497,7 @@ export function useTimelineRows({
     visibleTailTurnId !== undefined && state.turnTail?.state === 'failed' ? visibleTailTurnId : undefined;
 
   const tailNodes = useMemo(() => {
+    if (!isProcessView) return EMPTY_DISPLAY_NODES;
     if (stoppedTailTurnId === undefined && failedTailTurnId === undefined) return nodes;
     const lastUserIndex = nodes.findLastIndex((node) => node.kind === 'user');
     return nodes
@@ -1467,21 +1526,21 @@ export function useTimelineRows({
           ? { ...node, promptOutcome: undefined }
           : node,
       );
-  }, [nodes, stoppedTailTurnId, failedTailTurnId, state.turnTail]);
+  }, [isProcessView, nodes, stoppedTailTurnId, failedTailTurnId, state.turnTail]);
 
   const failedTurnUserBlock = useMemo(() => {
     if (failedTailTurnId === undefined) return undefined;
-    return blocks.findLast(
+    return structuralBlocks.findLast(
       (block): block is UserBlock => block.kind === 'user' && sameTurn(block.turnId, failedTailTurnId),
     );
-  }, [blocks, failedTailTurnId]);
+  }, [structuralBlocks, failedTailTurnId]);
   const failedTurnHasWork = useMemo(() => (
     failedTailTurnId !== undefined &&
-    blocks.some((block) =>
+    structuralBlocks.some((block) =>
       sameTurn(displayNodeTurnId(block), failedTailTurnId) &&
       (block.kind === 'tool' || block.kind === 'shell' || block.kind === 'subagent'),
     )
-  ), [blocks, failedTailTurnId]);
+  ), [structuralBlocks, failedTailTurnId]);
   const failedTailText = useMemo(() => {
     const user = failedTurnUserBlock;
     return user === undefined || user.text.trim() === '' || isUserBlockContentIncomplete(user, state.contentRefs)
@@ -1490,11 +1549,11 @@ export function useTimelineRows({
   }, [failedTurnUserBlock, state.contentRefs]);
   const latestUnresolvedCompactionFailureId = useMemo(() => {
     if (readOnly || state.busy || onRetryCompaction === undefined) return undefined;
-    return latestUnresolvedCompactionId(blocks);
-  }, [blocks, readOnly, state.busy, onRetryCompaction]);
+    return latestUnresolvedCompactionId(structuralBlocks);
+  }, [structuralBlocks, readOnly, state.busy, onRetryCompaction]);
   const noticePlacementContext = useMemo(
-    () => buildNoticePlacementContext(blocks, { planModeActive: state.planMode }),
-    [blocks, state.planMode],
+    () => buildNoticePlacementContext(structuralBlocks, { planModeActive: state.planMode }),
+    [structuralBlocks, state.planMode],
   );
   const knownAgentIds = useMemo(() => {
     const ids = new Set<string>();
@@ -1509,23 +1568,65 @@ export function useTimelineRows({
   );
   const gapTailText = useMemo(() => {
     if (replyGap === undefined) return undefined;
-    const user = blocks.findLast(
+    const user = structuralBlocks.findLast(
       (block): block is UserBlock => block.kind === 'user' && sameTurn(block.turnId, replyGap.turnId),
     );
     return user === undefined || user.text.trim() === '' || isUserBlockContentIncomplete(user, state.contentRefs)
       ? undefined
       : user.text;
-  }, [blocks, replyGap, state.contentRefs]);
+  }, [structuralBlocks, replyGap, state.contentRefs]);
 
   const endingTasks = useStableEndingTasks(state.tasks);
-  const mergedNodes = useMemo(
-    () => readSubagentEndings(mergeSubagentRows(tailNodes), endingTasks),
-    [tailNodes, endingTasks],
-  );
-  const liveTurnId = runningTurnId ?? (turnBusy ? latestTurnId(mergedNodes) : undefined);
-  const latestObservedTurnId = latestTurnId(mergedNodes);
+  const mergedCacheRef = useRef<{
+    tailNodes: readonly DisplayNode[];
+    endingTasks: SessionViewState['tasks'];
+    merged: readonly DisplayNode[];
+  } | null>(null);
+  const mergedNodes = useMemo(() => {
+    if (!isProcessView) return EMPTY_DISPLAY_NODES;
+    const prev = mergedCacheRef.current;
+    if (
+      prev !== null &&
+      prev.endingTasks === endingTasks &&
+      prev.tailNodes.length === tailNodes.length &&
+      tailNodes.length > 0 &&
+      prev.merged.length > 0
+    ) {
+      const last = tailNodes.length - 1;
+      const prevTailLast = prev.tailNodes[last]!;
+      const nextTailLast = tailNodes[last]!;
+      if (
+        prev.merged.at(-1) === prevTailLast &&
+        (prevTailLast.kind === 'assistant' || prevTailLast.kind === 'thinking') &&
+        nextTailLast.kind === prevTailLast.kind &&
+        nextTailLast.id === prevTailLast.id &&
+        nextTailLast.turnId === prevTailLast.turnId
+      ) {
+        let samePrefix = true;
+        for (let i = last - 1; i >= 0; i -= 1) {
+          if (prev.tailNodes[i] !== tailNodes[i]) {
+            samePrefix = false;
+            break;
+          }
+        }
+        if (samePrefix) {
+          const next = prevTailLast === nextTailLast
+            ? prev.merged
+            : [...prev.merged.slice(0, -1), nextTailLast];
+          mergedCacheRef.current = { tailNodes, endingTasks, merged: next };
+          return next;
+        }
+      }
+    }
+    const next = readSubagentEndings(mergeSubagentRows(tailNodes), endingTasks);
+    mergedCacheRef.current = { tailNodes, endingTasks, merged: next };
+    return next;
+  }, [isProcessView, tailNodes, endingTasks]);
+  const turnSourceNodes: readonly DisplayNode[] = isProcessView ? mergedNodes : timelineBlocks;
+  const liveTurnId = runningTurnId ?? (turnBusy ? latestTurnId(turnSourceNodes) : undefined);
+  const latestObservedTurnId = latestTurnId(turnSourceNodes);
   const scopeKey = `${state.sessionId}\0${agentId}`;
-  const hasPendingNewUserTail = useMemo(() => hasPendingNewUserTailInNodes(mergedNodes), [mergedNodes]);
+  const hasPendingNewUserTail = useMemo(() => hasPendingNewUserTailInNodes(turnSourceNodes), [turnSourceNodes]);
   const [roundFoldEpoch, setRoundFoldEpoch] = useState<RoundFoldEpochState>(() =>
     timelineExpandActiveSteps
       ? advanceRoundFoldEpoch(
@@ -1571,29 +1672,45 @@ export function useTimelineRows({
     [state, runningTurnId, liveTurnId],
   );
   const baseProcessNodes = useMemo(
-    () => foldHistory(mergedNodes, liveTurnId, {
-      keepOpenTurnId,
-      forest: stableForest,
-      timelineCrossThread,
-      timelineRoomMessage,
-      timelineMidTurnProse,
-    }),
-    [mergedNodes, liveTurnId, keepOpenTurnId, stableForest, timelineCrossThread, timelineRoomMessage, timelineMidTurnProse],
+    () => (isProcessView
+      ? foldHistory(mergedNodes, liveTurnId, {
+        keepOpenTurnId,
+        forest: stableForest,
+        timelineCrossThread,
+        timelineRoomMessage,
+        timelineMidTurnProse,
+      })
+      : EMPTY_DISPLAY_NODES),
+    [isProcessView, mergedNodes, liveTurnId, keepOpenTurnId, stableForest, timelineCrossThread, timelineRoomMessage, timelineMidTurnProse],
   );
   const processNodes = useMemo(
-    () => placeTurnGapNodes(baseProcessNodes, visibleTurnGaps) as readonly RenderNode[],
-    [baseProcessNodes, visibleTurnGaps],
+    () => (isProcessView
+      ? placeTurnGapNodes(baseProcessNodes, visibleTurnGaps) as readonly RenderNode[]
+      : EMPTY_RENDER_NODES),
+    [isProcessView, baseProcessNodes, visibleTurnGaps],
   );
-  const [previousFoldNodes, setPreviousFoldNodes] = useState(processNodes);
-  let effectiveOpenFolds = openFolds;
-  if (previousFoldNodes !== processNodes) {
-    setPreviousFoldNodes(processNodes);
-    const inherited = inheritOpenHistoryFolds(previousFoldNodes, processNodes, openFolds);
-    if (inherited !== openFolds) {
-      effectiveOpenFolds = inherited;
-      setOpenFolds(inherited);
+  const lastProcessFoldNodesRef = useRef<{
+    readonly scopeKey: string;
+    readonly nodes: readonly RenderNode[];
+  } | undefined>(
+    isProcessView ? { scopeKey, nodes: processNodes } : undefined,
+  );
+  const inheritedOpenFolds = useMemo(() => {
+    if (!isProcessView || openFolds.size === 0) return openFolds;
+    const previous = lastProcessFoldNodesRef.current;
+    if (previous === undefined || previous.scopeKey !== scopeKey || previous.nodes === processNodes) {
+      return openFolds;
     }
-  }
+    return inheritOpenHistoryFolds(previous.nodes, processNodes, openFolds);
+  }, [isProcessView, scopeKey, processNodes, openFolds]);
+  const effectiveOpenFolds = inheritedOpenFolds;
+  useLayoutEffect(() => {
+    if (!isProcessView) return;
+    lastProcessFoldNodesRef.current = { scopeKey, nodes: processNodes };
+    if (inheritedOpenFolds !== openFolds) {
+      setOpenFolds(inheritedOpenFolds);
+    }
+  }, [isProcessView, scopeKey, processNodes, inheritedOpenFolds, openFolds, setOpenFolds]);
   const baseMessageNodes = useMemo<readonly MessageViewNode[]>(
     () => (view === 'message'
       ? buildMessageNodes(timelineBlocks, {
@@ -1713,17 +1830,17 @@ export function useTimelineRows({
   const presence = useMemo(() => (view === 'message' ? presenceOf(baseMessageNodes, turnBusy) : undefined), [view, baseMessageNodes, turnBusy]);
   const childBlocks = useStableMap(() => {
     const map = new Map<string, SubagentBlock>();
-    for (const block of blocks) {
+    for (const block of structuralBlocks) {
       if (block.kind === 'subagent') {
         map.set(block.id, block);
         map.set(block.subagentId, block);
       }
     }
     return map;
-  }, [blocks]);
+  }, [structuralBlocks]);
   const agentNames = useStableMap(() => {
     const map = new Map<string, string>();
-    for (const block of blocks) {
+    for (const block of structuralBlocks) {
       if (block.kind === 'subagent') map.set(block.subagentId, block.name);
     }
     if (stableForest !== undefined) {
@@ -1733,10 +1850,17 @@ export function useTimelineRows({
       }
     }
     return map;
-  }, [blocks, stableForest]);
+  }, [structuralBlocks, stableForest]);
+  const invocationTools = useStableMap(() => {
+    const map = new Map<string, ToolBlock>();
+    for (const block of structuralBlocks) {
+      if (block.kind === 'tool') map.set(block.toolCallId, block);
+    }
+    return map;
+  }, [structuralBlocks]);
   const referencedSenderIds = useMemo(() => {
     let ids: Set<string> | undefined;
-    for (const block of blocks) {
+    for (const block of structuralBlocks) {
       if (block.kind !== 'user') continue;
       const senderId = block.agentMessage?.senderAgentId;
       if (senderId !== undefined && senderId !== '') {
@@ -1750,7 +1874,7 @@ export function useTimelineRows({
       }
     }
     return ids;
-  }, [blocks]);
+  }, [structuralBlocks]);
   const senderIdentitiesRef = useRef(EMPTY_SENDER_IDENTITIES);
   const senderIdentities = useMemo(() => {
     if (referencedSenderIds === undefined || referencedSenderIds.size === 0) {
@@ -1801,7 +1925,7 @@ export function useTimelineRows({
   }, [referencedSenderIds, state.snapshotSubagents, agentNames]);
   const blockOrderRef = useRef<Map<string, number>>(new Map());
   const blockOrder = useMemo<ReadonlyMap<string, number>>(() => {
-    const nextBlocks = state.blocks;
+    const nextBlocks = structuralStateBlocks;
     const prev = blockOrderRef.current;
     if (nextBlocks.length === 0) {
       if (prev.size === 0) return prev;
@@ -1885,10 +2009,10 @@ export function useTimelineRows({
     }
     blockOrderRef.current = map;
     return map;
-  }, [state.blocks]);
+  }, [structuralStateBlocks]);
   const hasUnresolvedApproval = useMemo(
-    () => blocks.some((b) => b.kind === 'approval' && b.resolution === undefined),
-    [blocks],
+    () => structuralBlocks.some((b) => b.kind === 'approval' && b.resolution === undefined),
+    [structuralBlocks],
   );
   const streamingNow = blocks.some(
     (b) => (b.kind === 'assistant' || b.kind === 'thinking') && b.streaming,
@@ -1986,13 +2110,13 @@ export function useTimelineRows({
 
   const turnsWithUserBlock = useMemo(() => {
     const ids = new Set<string>();
-    for (const block of blocks) {
+    for (const block of structuralBlocks) {
       if (block.kind === 'user' && block.turnId !== undefined) {
         ids.add(normalizeTurnId(block.turnId));
       }
     }
     return ids;
-  }, [blocks]);
+  }, [structuralBlocks]);
 
   return {
     stableForest,
@@ -2041,5 +2165,6 @@ export function useTimelineRows({
     latestUnresolvedCompactionFailureId,
     noticePlacementContext,
     knownAgentIds,
+    invocationTools,
   };
 }

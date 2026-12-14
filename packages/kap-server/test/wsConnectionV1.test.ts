@@ -1643,7 +1643,14 @@ describe('WsConnectionV1 cursor replay ordering', () => {
     const client = new WebSocket(`ws://127.0.0.1:${addr.port}`);
     const received: Array<Record<string, unknown>> = [];
     client.on('message', (raw) => {
-      received.push(JSON.parse(String(raw)) as Record<string, unknown>);
+      const text = typeof raw === 'string'
+        ? raw
+        : Buffer.isBuffer(raw)
+          ? raw.toString('utf8')
+          : Array.isArray(raw)
+            ? Buffer.concat(raw).toString('utf8')
+            : Buffer.from(raw).toString('utf8');
+      received.push(JSON.parse(text) as Record<string, unknown>);
     });
     await once(client, 'open');
 
@@ -1991,6 +1998,146 @@ describe('WsConnectionV1 cursor replay ordering', () => {
       agent: { model: 'm1', contextTokens: 4200 },
       activity: 'idle',
     });
+  });
+
+  it('compacts adjacent text frame.upsert previews carrying contentRefs while keeping the latest revision and cursor watermark', () => {
+    const mkPreview = (seq: number, total: number, revision: string) => ({
+      type: 'transcript.ops' as const,
+      seq: 200 + seq,
+      epoch: 'sess-e1',
+      volatile: true as const,
+      session_id: 's1',
+      timestamp: '2026-01-01T00:00:00.000Z',
+      payload: {
+        type: 'transcript.ops' as const,
+        session_id: 's1',
+        agent_id: 'main',
+        ops: [{
+          op: 'frame.upsert' as const,
+          turnId: 't1',
+          stepId: 's1',
+          frame: {
+            kind: 'text' as const,
+            frameId: 'f1',
+            role: 'assistant' as const,
+            text: 'a'.repeat(16_384),
+            contentRefs: [{
+              source: { kind: 'frame' as const, id: 'f1', turnId: 't1', stepId: 's1' },
+              path: ['text'],
+              kind: 'text' as const,
+              offset: 16_384,
+              total,
+              revision,
+            }],
+          },
+        }],
+        cursor: { epoch: 'ep-1', seq },
+        through_seq: seq,
+      },
+    });
+    const frames = Array.from({ length: 16 }, (_, index) => mkPreview(index + 1, 16_400 + index * 16, `rev-${index + 1}`));
+    const coalesced = coalesceFrames(frames) as Array<{
+      payload: { cursor: { epoch: string; seq: number }; through_seq: number; ops: TranscriptOperation[] };
+    }>;
+    expect(coalesced).toHaveLength(1);
+    expect(coalesced[0]!.payload.cursor).toEqual({ epoch: 'ep-1', seq: 1 });
+    expect(coalesced[0]!.payload.through_seq).toBe(16);
+    expect(coalesced[0]!.payload.ops).toHaveLength(1);
+    expect(coalesced[0]!.payload.ops[0]).toMatchObject({
+      op: 'frame.upsert',
+      frame: {
+        contentRefs: [expect.objectContaining({ total: 16_400 + 15 * 16, revision: 'rev-16' })],
+      },
+    });
+  });
+
+  it('preserves first-insertion frame order when compacting interleaved oversized thinking and text frame.upserts across delta and block grades', () => {
+    const mkFrameEnvelope = (
+      seq: number,
+      ops: TranscriptOperation[],
+    ) => ({
+      type: 'transcript.ops' as const,
+      seq: 300 + seq,
+      epoch: 'sess-e1',
+      volatile: true as const,
+      session_id: 's1',
+      timestamp: '2026-01-01T00:00:00.000Z',
+      payload: {
+        type: 'transcript.ops' as const,
+        session_id: 's1',
+        agent_id: 'main',
+        ops,
+        cursor: { epoch: 'ep-1', seq },
+        through_seq: seq,
+      },
+    });
+
+    const thinkText = '思'.repeat(17_000);
+    const answerText = 'Final assistant text';
+    const mkThinkFrame = (rev: string) => ({
+      kind: 'thinking' as const,
+      frameId: 'think-1',
+      text: thinkText.slice(0, 4000),
+      contentRefs: [{
+        source: { kind: 'frame' as const, id: 'think-1', turnId: 't1', stepId: 's1' },
+        path: ['text'],
+        kind: 'text' as const,
+        offset: 4000,
+        total: thinkText.length,
+        revision: rev,
+      }],
+    });
+    const mkTextFrame = (text: string) => ({
+      kind: 'text' as const,
+      frameId: 'text-1',
+      role: 'assistant' as const,
+      text,
+    });
+
+    for (const grade of ['delta', 'block'] as const) {
+      const frames = [
+        mkFrameEnvelope(1, [
+          { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't1', ordinal: 0, state: 'running', origin: { kind: 'user' } } },
+          { op: 'step.upsert', turnId: 't1', step: { kind: 'step', turnId: 't1', stepId: 's1', ordinal: 0, state: 'running' } },
+        ]),
+        mkFrameEnvelope(2, [
+          { op: 'frame.upsert', turnId: 't1', stepId: 's1', frame: mkThinkFrame('rev-1') },
+        ]),
+        mkFrameEnvelope(3, [
+          { op: 'frame.upsert', turnId: 't1', stepId: 's1', frame: mkTextFrame(grade === 'delta' ? 'Final ' : answerText) },
+        ]),
+        mkFrameEnvelope(4, [
+          { op: 'frame.upsert', turnId: 't1', stepId: 's1', frame: mkTextFrame(answerText) },
+          { op: 'frame.upsert', turnId: 't1', stepId: 's1', frame: mkThinkFrame('rev-final') },
+          { op: 'step.upsert', turnId: 't1', step: { kind: 'step', turnId: 't1', stepId: 's1', ordinal: 0, state: 'completed' } },
+        ]),
+      ];
+
+      const coalesced = coalesceFrames(frames) as Array<{
+        payload: { ops: TranscriptOperation[]; through_seq: number };
+      }>;
+      expect(coalesced).toHaveLength(1);
+      expect(coalesced[0]!.payload.through_seq).toBe(4);
+
+      const directStore = new AgentTranscript('main');
+      for (const frame of frames) {
+        expect(directStore.apply(frame.payload.ops).gap).toBeUndefined();
+      }
+      const coalescedStore = new AgentTranscript('main');
+      expect(coalescedStore.apply(coalesced[0]!.payload.ops).gap).toBeUndefined();
+
+      const directFrames = directStore.getTurn('t1')!.steps[0]!.frames;
+      const coalescedFrames = coalescedStore.getTurn('t1')!.steps[0]!.frames;
+      expect(coalescedFrames.map((f) => [f.kind, f.frameId])).toEqual([
+        ['thinking', 'think-1'],
+        ['text', 'text-1'],
+      ]);
+      expect(coalescedFrames.map((f) => [f.kind, f.frameId])).toEqual(
+        directFrames.map((f) => [f.kind, f.frameId]),
+      );
+      expect(coalescedFrames[0]!.contentRefs?.[0]?.revision).toBe('rev-final');
+      expect(coalescedFrames[1]!.kind === 'text' ? coalescedFrames[1]!.text : '').toBe(answerText);
+    }
   });
 
   it('propagates detachedTranscriptAgents into replay after partial unsubscribe_v2 and caps oversized outbound frames', async () => {

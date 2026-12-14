@@ -25,6 +25,7 @@ import {
   type ToolCallFrame,
   type TranscriptInteraction,
   type TranscriptItem,
+  type TranscriptOperation,
   type TranscriptTodo,
   type TranscriptTurn,
 } from '@kiki/transcript';
@@ -34,7 +35,7 @@ import type { TranscriptService } from '../../services/transcript/transcriptServ
 import { projectPlanFrame } from '../../services/transcript/planProjection';
 import { boundedEntity, ContentChangedError, readContentSegment } from './boundedContent';
 import { contentRevision } from './contentRevision';
-import { boundedAttachment, boundedTranscriptOps, boundedTranscriptResponse, boundedTranscriptSnapshot, boundedTranscriptPageSource, historyAnchorMatches, historyDigestAnchor, itemKey, TRANSCRIPT_WINDOW_BYTES, wireHistoryAnchor } from './boundedTranscript';
+import { boundedAttachment, boundedTranscriptOps, boundedTranscriptResponse, boundedTranscriptSnapshot, boundedTranscriptPageSource, historyAnchorMatches, historyDigestAnchor, itemKey, singleOversizedAppendBatch, TRANSCRIPT_WINDOW_BYTES, wireHistoryAnchor } from './boundedTranscript';
 
 const DETAIL_PAGE_BYTES = 48 * 1024;
 const HISTORY_PAGE_BYTES = 512 * 1024;
@@ -1125,17 +1126,44 @@ export async function readSessionViewTranscriptCatchUp(
   let hasMore = false;
   let complete = catchup.complete;
   if (transcript === undefined) complete = false;
-  else for (const batch of catchup.batches) {
-    const ops = boundedTranscriptOps(filterOpsForGrade(grade, batch.ops), transcript, DETAIL_ENTITY_BYTES);
-    const bounded = { seq: batch.seq, ops };
-    const size = jsonBytes(bounded) + 1;
-    if (bytes + size > DETAIL_PAGE_BYTES) {
-      if (batches.length === 0) complete = false;
-      else hasMore = true;
-      break;
+  else {
+    const compacted: Array<{ seq: number; ops: TranscriptOperation[]; previewKey?: string }> = [];
+    for (const batch of catchup.batches) {
+      const filtered = filterOpsForGrade(grade, batch.ops);
+      if (filtered.length === 0) {
+        compacted.push({ seq: batch.seq, ops: [] });
+        continue;
+      }
+      const coalescable = singleOversizedAppendBatch(filtered, transcript);
+      const prev = compacted.at(-1);
+      if (
+        coalescable !== undefined &&
+        prev !== undefined &&
+        prev.previewKey === coalescable.previewKey &&
+        batch.seq === prev.seq + 1
+      ) {
+        prev.seq = batch.seq;
+        prev.ops = [coalescable.latestOp];
+        continue;
+      }
+      compacted.push({
+        seq: batch.seq,
+        ops: coalescable !== undefined ? [coalescable.latestOp] : filtered,
+        ...(coalescable !== undefined ? { previewKey: coalescable.previewKey } : {}),
+      });
     }
-    if (ops.length > 0) { batches.push(bounded as TranscriptOpsCatchupResponse['batches'][number]); bytes += size; }
-    through = batch.seq;
+    for (const batch of compacted) {
+      const ops = batch.ops.length === 0 ? [] : boundedTranscriptOps(batch.ops, transcript, DETAIL_ENTITY_BYTES);
+      const bounded = { seq: batch.seq, ops };
+      const size = jsonBytes(bounded) + 1;
+      if (bytes + size > DETAIL_PAGE_BYTES) {
+        if (batches.length === 0) complete = false;
+        else hasMore = true;
+        break;
+      }
+      if (ops.length > 0) { batches.push(bounded as TranscriptOpsCatchupResponse['batches'][number]); bytes += size; }
+      through = batch.seq;
+    }
   }
   const result = { session_id: sessionId, agent_id: input.agentId, epoch: catchup.epoch, batches, through_seq: hasMore ? through : catchup.throughSeq, complete, has_more: hasMore };
 

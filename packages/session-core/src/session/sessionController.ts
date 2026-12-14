@@ -4748,12 +4748,11 @@ export class SessionController {
     }
     const seenThrough = pending === undefined ? last?.seq : Math.max(pending.cursor.seq, pending.throughSeq);
     if (seenThrough !== undefined && throughSeq <= seenThrough) return;
-    const freshOps = seenThrough !== undefined && cursor.seq <= seenThrough ? [] : ops;
-    const chunk: PendingTranscriptChunk = { ops: [...freshOps], cursor, throughSeq };
+    const chunk: PendingTranscriptChunk = { ops: [...ops], cursor, throughSeq };
     if (pending === undefined) {
-      this.pendingTranscriptBatches.set(agentId, { ops: [...freshOps], chunks: [chunk], cursor, throughSeq });
+      this.pendingTranscriptBatches.set(agentId, { ops: [...ops], chunks: [chunk], cursor, throughSeq });
     } else {
-      pending.ops.push(...freshOps);
+      pending.ops.push(...ops);
       pending.chunks.push(chunk);
       if (cursor.seq >= pending.cursor.seq) pending.cursor = cursor;
       if (throughSeq > pending.throughSeq) pending.throughSeq = throughSeq;
@@ -4947,8 +4946,12 @@ export class SessionController {
             chunk.throughSeq > chunk.cursor.seq
               ? { seq: chunk.throughSeq, epoch: chunk.cursor.epoch ?? result.epoch }
               : { seq: chunk.cursor.seq, epoch: chunk.cursor.epoch ?? result.epoch };
-          if (chunk.cursor.seq <= recoveredThroughSeq || (chunk.cursor.seq <= cursor.seq && chunkResumeCursor.seq <= cursor.seq)) {
-            if (chunkResumeCursor.seq > cursor.seq) cursor = chunkResumeCursor;
+          const coveredSeq = Math.max(recoveredThroughSeq, cursor.seq);
+          if (chunkResumeCursor.seq <= coveredSeq) {
+            continue;
+          }
+          if (chunk.ops.length === 0) {
+            cursor = chunkResumeCursor;
             continue;
           }
           const previousTodo = store.getTodo('todo');

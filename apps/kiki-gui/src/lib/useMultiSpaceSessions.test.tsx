@@ -7,11 +7,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RemoteConnection, SidebarUnit } from '@kiki/protocol';
 import { projectSidebarUnitGroups } from '@kiki/session-core/sessions';
+import type { HostAdapter } from '../host';
 import { HostProvider, browserHost } from '../host';
 import { I18nProvider } from '../i18n';
 import { ConnectionContext, type ConnectionValue } from '../state/connection';
 import { PlaceClientPoolContext, type PlaceClientPoolValue } from '../state/placeClients';
-import { useMultiSpaceSessions, type MultiSpaceSessionsResult } from './useMultiSpaceSessions';
+import { useSpaceStatuses } from './spaces';
+import {
+  useLocalHomeStatuses,
+  useMultiSpaceSessions,
+  type LocalHomeStatusItem,
+  type MultiSpaceSessionsResult,
+} from './useMultiSpaceSessions';
 
 const harness = {
   remoteConnections: [] as RemoteConnection[],
@@ -430,5 +437,168 @@ describe('useMultiSpaceSessions sidebar_groups & cross-host coalescing', () => {
     expect(searchResult.failedSpaces).toEqual([
       expect.objectContaining({ spaceKey: 'remote:conn_degraded', spaceName: 'Mac DERP', reason: 'error' }),
     ]);
+  });
+});
+
+describe('useLocalHomeStatuses HTTP primary with on-demand IPC fallback', () => {
+  let root: Root;
+  let container: HTMLDivElement;
+
+  beforeEach(() => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.useFakeTimers();
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => { root.unmount(); });
+    container.remove();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  const flushTimers = async (ms = 0) => {
+    await act(async () => {
+      if (ms > 0) await vi.advanceTimersByTimeAsync(ms);
+      for (let i = 0; i < 4; i += 1) {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+      }
+    });
+  };
+
+  it('skips desktop IPC polling while HTTP /api/local-homes/statuses is healthy, falls back on failure, and disables again on recovery', async () => {
+    let httpOk = true;
+    const fetchSpy = vi.fn(async () => {
+      if (!httpOk) {
+        return new Response(JSON.stringify({ code: 404 }), {
+          status: 404,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            items: [{ id: 'space-http', hot: true, busyCount: 2, pendingCount: 1 }],
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const spaceStatusesSpy = vi.fn(async () => [
+      { homeId: 'space-ipc', active: true, hot: true, busyCount: 3, pendingCount: 0 },
+    ]);
+    const desktopHost: HostAdapter = {
+      ...browserHost,
+      spaceStatuses: spaceStatusesSpy,
+    };
+
+    let latestItems: readonly LocalHomeStatusItem[] = [];
+    function Harness() {
+      const result = useLocalHomeStatuses({
+        baseUrl: 'http://local.example.test',
+        enabled: true,
+      });
+      latestItems = result.items;
+      return null;
+    }
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <HostProvider host={desktopHost}>
+            <Harness />
+          </HostProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushTimers(10);
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(latestItems).toEqual([
+      { id: 'space-http', hot: true, serverHomeId: undefined, busyCount: 2, pendingCount: 1 },
+    ]);
+    expect(spaceStatusesSpy).toHaveBeenCalledTimes(0);
+
+    // Advance 20 seconds across multiple 5s/8s poll intervals: HTTP polls, IPC remains completely idle.
+    await flushTimers(20_000);
+    expect(fetchSpy.mock.calls.length).toBeGreaterThanOrEqual(3);
+    expect(spaceStatusesSpy).toHaveBeenCalledTimes(0);
+
+    // Simulate HTTP 404 (older server or endpoint failure): fallback IPC takes over and polls every 5s.
+    httpOk = false;
+    await flushTimers(8_100);
+    expect(spaceStatusesSpy).toHaveBeenCalledTimes(1);
+    expect(latestItems).toEqual([
+      { id: 'space-ipc', hot: true, busyCount: 3, pendingCount: 0 },
+    ]);
+
+    await flushTimers(5_100);
+    expect(spaceStatusesSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+
+    // Recover HTTP: IPC fallback stops polling again.
+    httpOk = true;
+    await flushTimers(8_100);
+    expect(latestItems).toEqual([
+      { id: 'space-http', hot: true, serverHomeId: undefined, busyCount: 2, pendingCount: 1 },
+    ]);
+    const ipcCountAfterRecovery = spaceStatusesSpy.mock.calls.length;
+    await flushTimers(15_000);
+    expect(spaceStatusesSpy).toHaveBeenCalledTimes(ipcCountAfterRecovery);
+  });
+
+  it('does not interfere with another page directly subscribing to useSpaceStatuses', async () => {
+    const fetchSpy = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            items: [{ id: 'space-http', hot: false, busyCount: 0, pendingCount: 0 }],
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const spaceStatusesSpy = vi.fn(async () => [
+      { homeId: 'space-direct', active: true, hot: true, busyCount: 1, pendingCount: 0 },
+    ]);
+    const desktopHost: HostAdapter = {
+      ...browserHost,
+      spaceStatuses: spaceStatusesSpy,
+    };
+
+    let directCount = 0;
+    function CombinedHarness() {
+      useLocalHomeStatuses({ baseUrl: 'http://local.example.test', enabled: true });
+      const direct = useSpaceStatuses(desktopHost);
+      directCount = direct.data?.length ?? 0;
+      return null;
+    }
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <HostProvider host={desktopHost}>
+            <CombinedHarness />
+          </HostProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushTimers(10);
+
+    expect(spaceStatusesSpy).toHaveBeenCalledTimes(1);
+    expect(directCount).toBe(1);
+
+    await flushTimers(10_500);
+    expect(spaceStatusesSpy.mock.calls.length).toBeGreaterThanOrEqual(3);
   });
 });

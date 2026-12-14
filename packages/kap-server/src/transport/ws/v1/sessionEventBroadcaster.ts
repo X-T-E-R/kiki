@@ -85,7 +85,12 @@ import { projectPromptContentParts } from '../../../services/messages/messagePro
 import { readLegacyStatus, toLegacyPhase } from '../../../services/legacyStatus/legacyStatus';
 import type { TranscriptService } from '../../../services/transcript/transcriptService';
 import { recordSessionViewTiming, timeSessionViewPhase, type SessionViewTimingContext } from '../../klient/sessionViewTiming';
-import { boundedTranscriptOps, boundedTranscriptSnapshot, TRANSCRIPT_WINDOW_BYTES } from '../../klient/boundedTranscript';
+import {
+  boundedTranscriptOps,
+  boundedTranscriptSnapshot,
+  singleOversizedAppendBatch,
+  TRANSCRIPT_WINDOW_BYTES,
+} from '../../klient/boundedTranscript';
 import { resolveFreshTailResetBaseline, sessionViewSnapshotHistoryCursor } from '../../klient/sessionViewReads';
 import { InFlightTurnTracker } from './inFlightTurnTracker';
 import { SubagentRosterTracker } from './subagentRosterTracker';
@@ -215,9 +220,20 @@ export interface TargetSubscription {
 
 export type TranscriptSince = Record<string, TranscriptCursor | number>;
 
+interface PendingTranscriptPreviewCoalesce {
+  readonly agentId: string;
+  readonly previewKey: string;
+  readonly epoch?: string;
+  readonly startSeq: number;
+  throughSeq: number;
+  latestOp: Extract<TranscriptOperation, { op: 'append' }>;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
 interface TranscriptStream {
   readonly store: TranscriptStore;
   readonly knownAgents: Set<string>;
+  readonly pendingPreviewOps: Map<string, PendingTranscriptPreviewCoalesce>;
 }
 
 interface PendingTranscriptSeed {
@@ -288,6 +304,7 @@ const MIN_QUEUED_TASK_BYTES = 256;
 const MAX_GLOBAL_RAW_RING_BYTES = 4 * 1024 * 1024;
 const GLOBAL_SESSION_ID = '__global__';
 const TRANSCRIPT_RESET_TAIL_TURNS = 20;
+const DEFAULT_TRANSCRIPT_PREVIEW_COALESCE_MS = 100;
 let nextInteractionConsumerId = 0;
 let processQueuedLiveBytes = 0;
 
@@ -314,7 +331,58 @@ function describeBroadcasterError(error: unknown): {
   };
 }
 
+function clearStreamPendingPreviewOps(stream: TranscriptStream | undefined, agentId?: string): void {
+  if (stream === undefined || stream.pendingPreviewOps.size === 0) return;
+  if (agentId !== undefined) {
+    const pending = stream.pendingPreviewOps.get(agentId);
+    if (pending === undefined) return;
+    if (pending.timer !== undefined) clearTimeout(pending.timer);
+    stream.pendingPreviewOps.delete(agentId);
+    return;
+  }
+  for (const pending of stream.pendingPreviewOps.values()) {
+    if (pending.timer !== undefined) clearTimeout(pending.timer);
+  }
+  stream.pendingPreviewOps.clear();
+}
+
+function coalesceCatchupBatches(
+  batches: ReadonlyArray<{ readonly seq: number; readonly ops: readonly TranscriptOperation[] }>,
+  grade: TranscriptGrade,
+  transcript: AgentTranscript | undefined,
+  throughSeq: number,
+): Array<{ readonly seq: number; readonly throughSeq: number; readonly ops: TranscriptOperation[] }> {
+  const result: Array<{ seq: number; throughSeq: number; ops: TranscriptOperation[]; previewKey?: string }> = [];
+  for (const batch of batches) {
+    const filtered = filterOpsForGrade(grade, batch.ops);
+    if (filtered.length === 0) continue;
+    const coalescable = transcript !== undefined ? singleOversizedAppendBatch(filtered, transcript) : undefined;
+    const prev = result.at(-1);
+    if (
+      coalescable !== undefined &&
+      prev !== undefined &&
+      prev.previewKey === coalescable.previewKey &&
+      batch.seq === prev.throughSeq + 1
+    ) {
+      prev.seq = batch.seq;
+      prev.throughSeq = batch.seq;
+      prev.ops = [coalescable.latestOp];
+      continue;
+    }
+    result.push({
+      seq: batch.seq,
+      throughSeq: batch.seq,
+      ops: coalescable !== undefined ? [coalescable.latestOp] : filtered,
+      ...(coalescable !== undefined ? { previewKey: coalescable.previewKey } : {}),
+    });
+  }
+  const last = result.at(-1);
+  if (last !== undefined) last.throughSeq = throughSeq;
+  return result;
+}
+
 async function disposeSessionState(state: SessionState, logger?: JournalLogger): Promise<void> {
+  clearStreamPendingPreviewOps(state.transcriptStream);
   if (state.queuedLiveBytes > 0) {
     adjustQueueLiveBytes(state, -state.queuedLiveBytes);
   }
@@ -407,6 +475,7 @@ export class SessionEventBroadcaster {
   private readonly evictions = new Map<string, Promise<void>>();
   private readonly maxBufferSize: number;
   private readonly maxTotalTailBytes: number;
+  private readonly transcriptPreviewCoalesceMs: number;
   private totalTailBytes = 0;
   private tailActivitySeq = 0;
   private readonly coreEventSubscription: IDisposable;
@@ -428,10 +497,12 @@ export class SessionEventBroadcaster {
       readonly maxBufferSize?: number;
       readonly maxTotalTailBytes?: number;
       readonly transcriptService?: TranscriptService;
+      readonly transcriptPreviewCoalesceMs?: number;
     },
   ) {
     this.maxBufferSize = opts.maxBufferSize ?? DEFAULT_MAX_BUFFER_SIZE;
     this.maxTotalTailBytes = opts.maxTotalTailBytes ?? defaultMaxTotalTailBytes();
+    this.transcriptPreviewCoalesceMs = Math.max(0, opts.transcriptPreviewCoalesceMs ?? DEFAULT_TRANSCRIPT_PREVIEW_COALESCE_MS);
     this.watermarkIndex = new JournalWatermarkIndex(opts.eventsDir, opts.logger);
     this.coreEventSubscription = opts.core.accessor
       .get(IEventService)
@@ -955,8 +1026,21 @@ export class SessionEventBroadcaster {
   async flushSessionJournal(sessionId: string): Promise<void> {
     const state = this.sessions.get(sessionId);
     if (state === undefined) return;
+    this.flushPendingTranscriptPreviews(state);
     await this.drainSessionQueue(state);
     await state.journal.flush();
+  }
+
+  /** Flush pending coalesced transcript preview updates immediately. */
+  flushPendingTranscriptOps(sessionId?: string): void {
+    if (sessionId !== undefined) {
+      const state = this.sessions.get(sessionId);
+      if (state !== undefined) this.flushPendingTranscriptPreviews(state);
+      return;
+    }
+    for (const state of this.sessions.values()) {
+      this.flushPendingTranscriptPreviews(state);
+    }
   }
 
   /**
@@ -1058,6 +1142,7 @@ export class SessionEventBroadcaster {
       if (state === undefined || this.closed || pending.get(target) !== token ||
           this.sessions.get(sessionId) !== state ||
           (existingLease !== undefined && state !== pinnedState)) return false;
+      this.flushPendingTranscriptPreviews(state);
       const prev = state.targets.get(target);
       const prevSeeded = state.transcriptSeeded.has(target);
       const prevSeed = state.pendingTranscriptSeeds.get(target);
@@ -1243,6 +1328,7 @@ export class SessionEventBroadcaster {
   async flushTranscriptSeed(sessionId: string, target: BroadcastTarget): Promise<void> {
     const state = this.sessions.get(sessionId);
     if (state === undefined) return;
+    this.flushPendingTranscriptPreviews(state);
     const seed = state.pendingTranscriptSeeds.get(target);
     if (seed === undefined || !seed.deferred) return;
     await this.runTranscriptSeed(state, target, seed);
@@ -1283,6 +1369,7 @@ export class SessionEventBroadcaster {
     if (pending?.size === 0) this.pendingSubscriptions.delete(sessionId);
     const state = this.sessions.get(sessionId);
     if (state === undefined) return;
+    this.flushPendingTranscriptPreviews(state);
     this.nextTranscriptGeneration(state, target);
     const residencyLease = state.targets.get(target)?.residencyLease;
     if (residencyLease !== undefined) {
@@ -1315,6 +1402,7 @@ export class SessionEventBroadcaster {
   ): void {
     const state = this.sessions.get(sessionId);
     if (state === undefined) return;
+    this.flushPendingTranscriptPreviews(state);
     const sub = state.targets.get(target);
     if (sub === undefined) return;
     const wasSeeded = state.transcriptSeeded.has(target);
@@ -1430,9 +1518,12 @@ export class SessionEventBroadcaster {
             ? undefined
             : service.getOpsSince(state.sessionId, agentId, since);
           if (catchup?.complete === true) {
-            const visible = catchup.batches
-              .map((batch) => ({ ...batch, ops: filterOpsForGrade(grade, batch.ops) }))
-              .filter((batch) => batch.ops.length > 0);
+            const visible = coalesceCatchupBatches(
+              catchup.batches,
+              grade,
+              seed.store.getAgent(agentId),
+              catchup.throughSeq,
+            );
             let fallbackToReset = false;
             for (let index = 0; index < visible.length; index += 1) {
               await yieldIfNeeded();
@@ -1441,7 +1532,7 @@ export class SessionEventBroadcaster {
               const outcome = this.sendTranscriptOpsInternal(
                 state, target, agentId, grade, batch.ops,
                 { epoch: catchup.epoch, seq: batch.seq },
-                index === visible.length - 1 ? catchup.throughSeq : batch.seq,
+                batch.throughSeq,
                 seed.generation,
                 true,
               );
@@ -1645,8 +1736,86 @@ export class SessionEventBroadcaster {
    * re-register the fan-out against the rebuilt store — returning early on
    * any stale stream would deliver resets but never the live ops.
    */
+  private deliverTranscriptOpsBatch(
+    state: SessionState,
+    agentId: string,
+    ops: readonly TranscriptOperation[],
+    cursor: TranscriptCursor,
+    throughSeq: number,
+    expectedStartSeq = cursor.seq,
+  ): void {
+    const transcript = this.opts.transcriptService?.forSessionLive(state.sessionId)?.getAgent(agentId);
+    let preparedByGrade: Map<TranscriptGrade, ReturnType<SessionEventBroadcaster['prepareTranscriptOpsEnvelope']>> | undefined;
+    const deliveredCursor: TranscriptCursor = throughSeq === cursor.seq ? cursor : { epoch: cursor.epoch, seq: throughSeq };
+    for (const [target, sub] of state.targets) {
+      const grade = gradeFor(sub.transcriptGrades, agentId);
+      if (grade === 'off') continue;
+      if (!this.hasTranscriptBaseline(state, target, agentId)) continue;
+      const seed = state.pendingTranscriptSeeds.get(target);
+      const through = seed?.delivered.get(agentId);
+      if (!state.transcriptSeeded.has(target) && (through === undefined ||
+          through.epoch !== cursor.epoch || expectedStartSeq !== through.seq + 1)) continue;
+      let prepared: ReturnType<SessionEventBroadcaster['prepareTranscriptOpsEnvelope']> | undefined;
+      if (transcript !== undefined) {
+        preparedByGrade ??= new Map();
+        prepared = preparedByGrade.get(grade);
+        if (prepared === undefined) {
+          prepared = this.prepareTranscriptOpsEnvelope(state, transcript, agentId, grade, ops, cursor, throughSeq);
+          preparedByGrade.set(grade, prepared);
+        }
+      }
+      const sent = this.sendTranscriptOpsInternal(
+        state,
+        target,
+        agentId,
+        grade,
+        ops,
+        cursor,
+        throughSeq,
+        sub.transcriptGeneration,
+        false,
+        prepared,
+      ) === 'sent';
+      if (seed !== undefined && seed.generation === sub.transcriptGeneration && through !== undefined) {
+        if (sent) seed.delivered.set(agentId, deliveredCursor);
+        else seed.delivered.delete(agentId);
+      }
+    }
+  }
+
+  private flushPendingTranscriptPreviews(state: SessionState, agentId?: string): void {
+    const stream = state.transcriptStream;
+    if (stream === undefined || stream.pendingPreviewOps.size === 0) return;
+    const service = this.opts.transcriptService;
+    const entries = agentId !== undefined
+      ? (() => {
+          const hit = stream.pendingPreviewOps.get(agentId);
+          return hit === undefined ? [] : [hit];
+        })()
+      : [...stream.pendingPreviewOps.values()];
+    for (const pending of entries) {
+      if (pending.timer !== undefined) clearTimeout(pending.timer);
+      if (stream.pendingPreviewOps.get(pending.agentId) === pending) {
+        stream.pendingPreviewOps.delete(pending.agentId);
+      }
+      if (this.closed || this.sessions.get(state.sessionId) !== state || state.transcriptStream !== stream) continue;
+      if (service === undefined) continue;
+      const liveCursor = service.getTranscriptCursor(state.sessionId, pending.agentId);
+      if (liveCursor.epoch !== pending.epoch) continue;
+      this.deliverTranscriptOpsBatch(
+        state,
+        pending.agentId,
+        [pending.latestOp],
+        { epoch: pending.epoch, seq: pending.throughSeq },
+        pending.throughSeq,
+        pending.startSeq,
+      );
+    }
+  }
+
   private ensureTranscriptStream(state: SessionState, store: TranscriptStore): void {
     if (state.transcriptStream?.store === store) return;
+    clearStreamPendingPreviewOps(state.transcriptStream);
     const service = this.opts.transcriptService;
     if (service === undefined) return;
     const stream: TranscriptStream = {
@@ -1657,6 +1826,7 @@ export class SessionEventBroadcaster {
           .map((d) => d.agentId)
           .filter((agentId) => store.getAgent(agentId) !== undefined),
       ),
+      pendingPreviewOps: new Map(),
     };
     state.transcriptStream = stream;
 
@@ -1664,41 +1834,78 @@ export class SessionEventBroadcaster {
       state.sessionId,
       ({ agentId, ops }, cursor) => {
         const transcript = this.opts.transcriptService?.forSessionLive(state.sessionId)?.getAgent(agentId);
-        let preparedByGrade: Map<TranscriptGrade, ReturnType<SessionEventBroadcaster['prepareTranscriptOpsEnvelope']>> | undefined;
-        for (const [target, sub] of state.targets) {
-          const grade = gradeFor(sub.transcriptGrades, agentId);
-          if (grade === 'off') continue;
-          if (!this.hasTranscriptBaseline(state, target, agentId)) continue;
-          const seed = state.pendingTranscriptSeeds.get(target);
-          const through = seed?.delivered.get(agentId);
-          if (!state.transcriptSeeded.has(target) && (through === undefined ||
-              through.epoch !== cursor.epoch || cursor.seq !== through.seq + 1)) continue;
-          let prepared: ReturnType<SessionEventBroadcaster['prepareTranscriptOpsEnvelope']> | undefined;
-          if (transcript !== undefined) {
-            preparedByGrade ??= new Map();
-            prepared = preparedByGrade.get(grade);
-            if (prepared === undefined) {
-              prepared = this.prepareTranscriptOpsEnvelope(state, transcript, agentId, grade, ops, cursor, cursor.seq);
-              preparedByGrade.set(grade, prepared);
+        const coalescable = transcript !== undefined && this.transcriptPreviewCoalesceMs > 0
+          ? singleOversizedAppendBatch(ops, transcript)
+          : undefined;
+        const pending = stream.pendingPreviewOps.get(agentId);
+        if (coalescable !== undefined) {
+          if (pending !== undefined) {
+            if (
+              pending.previewKey === coalescable.previewKey &&
+              pending.epoch === cursor.epoch &&
+              cursor.seq === pending.throughSeq + 1
+            ) {
+              pending.throughSeq = cursor.seq;
+              pending.latestOp = coalescable.latestOp;
+              return;
+            }
+            if (pending.epoch !== cursor.epoch) clearStreamPendingPreviewOps(stream, agentId);
+            else this.flushPendingTranscriptPreviews(state, agentId);
+          }
+          let hasDeltaRecipient = false;
+          for (const [target, sub] of state.targets) {
+            const grade = gradeFor(sub.transcriptGrades, agentId);
+            if (grade === 'off') continue;
+            if (!this.hasTranscriptBaseline(state, target, agentId)) continue;
+            const seed = state.pendingTranscriptSeeds.get(target);
+            const through = seed?.delivered.get(agentId);
+            if (!state.transcriptSeeded.has(target) && (through === undefined ||
+                through.epoch !== cursor.epoch || cursor.seq !== through.seq + 1)) continue;
+            if (grade === 'delta') {
+              hasDeltaRecipient = true;
+              break;
             }
           }
-          const sent = this.sendTranscriptOpsInternal(
-            state,
-            target,
-            agentId,
-            grade,
-            ops,
-            cursor,
-            cursor.seq,
-            sub.transcriptGeneration,
-            false,
-            prepared,
-          ) === 'sent';
-          if (seed !== undefined && seed.generation === sub.transcriptGeneration && through !== undefined) {
-            if (sent) seed.delivered.set(agentId, cursor);
-            else seed.delivered.delete(agentId);
+          if (!hasDeltaRecipient) {
+            for (const [target, sub] of state.targets) {
+              const grade = gradeFor(sub.transcriptGrades, agentId);
+              if (grade === 'off' || grade === 'delta') continue;
+              if (!this.hasTranscriptBaseline(state, target, agentId)) continue;
+              const seed = state.pendingTranscriptSeeds.get(target);
+              const through = seed?.delivered.get(agentId);
+              if (
+                seed !== undefined &&
+                seed.generation === sub.transcriptGeneration &&
+                through !== undefined &&
+                through.epoch === cursor.epoch &&
+                cursor.seq === through.seq + 1
+              ) {
+                seed.delivered.set(agentId, cursor);
+              }
+            }
+            return;
           }
+          const nextPending: PendingTranscriptPreviewCoalesce = {
+            agentId,
+            previewKey: coalescable.previewKey,
+            epoch: cursor.epoch,
+            startSeq: cursor.seq,
+            throughSeq: cursor.seq,
+            latestOp: coalescable.latestOp,
+          };
+          nextPending.timer = setTimeout(() => {
+            if (stream.pendingPreviewOps.get(agentId) !== nextPending) return;
+            this.flushPendingTranscriptPreviews(state, agentId);
+          }, this.transcriptPreviewCoalesceMs);
+          nextPending.timer.unref?.();
+          stream.pendingPreviewOps.set(agentId, nextPending);
+          return;
         }
+        if (pending !== undefined) {
+          if (pending.epoch !== cursor.epoch) clearStreamPendingPreviewOps(stream, agentId);
+          else this.flushPendingTranscriptPreviews(state, agentId);
+        }
+        this.deliverTranscriptOpsBatch(state, agentId, ops, cursor, cursor.seq);
       },
     );
     if (opsDisposable !== undefined) state.lifecycleDisposables.push(opsDisposable);
@@ -1751,9 +1958,12 @@ export class SessionEventBroadcaster {
       if (liveCursor.seq === cursor.seq && liveCursor.epoch === cursor.epoch) return;
       const catchup = service.getOpsSince(state.sessionId, transcript.agentId, cursor);
       if (catchup?.complete !== true) return;
-      const visible = catchup.batches
-        .map((batch) => ({ ...batch, ops: filterOpsForGrade(grade, batch.ops) }))
-        .filter((batch) => batch.ops.length > 0);
+      const visible = coalesceCatchupBatches(
+        catchup.batches,
+        grade,
+        service.forSessionLive(state.sessionId)?.getAgent(transcript.agentId),
+        catchup.throughSeq,
+      );
       for (let index = 0; index < visible.length; index += 1) {
         const batch = visible[index]!;
         if (!this.sendTranscriptOps(
@@ -1763,7 +1973,7 @@ export class SessionEventBroadcaster {
           grade,
           batch.ops,
           { epoch: catchup.epoch, seq: batch.seq },
-          index === visible.length - 1 ? catchup.throughSeq : batch.seq,
+          batch.throughSeq,
           generation,
         )) return;
       }
@@ -2023,6 +2233,7 @@ export class SessionEventBroadcaster {
     const service = this.opts.transcriptService;
     const store = service?.forSessionLive(sessionId);
     if (state === undefined || service === undefined || store === undefined) return;
+    clearStreamPendingPreviewOps(state.transcriptStream, agentId);
     this.ensureTranscriptStream(state, store);
     const transcript = store.getAgent(agentId);
     if (transcript === undefined) return;
@@ -2039,6 +2250,7 @@ export class SessionEventBroadcaster {
   ): void {
     const state = this.sessions.get(sessionId);
     if (state === undefined) return;
+    this.flushPendingTranscriptPreviews(state);
     const frame = buildResyncRequired(sessionId, 'history_rewritten', cursor.seq, cursor.epoch);
     for (const target of state.targets.keys()) {
       try {
@@ -3449,6 +3661,10 @@ export class SessionEventBroadcaster {
           : null
         : queued.agentId;
     const routingKnown = queued.kind === 'full' ? true : queued.routingKnown;
+
+    if (!volatile && state.transcriptStream !== undefined && state.transcriptStream.pendingPreviewOps.size > 0) {
+      this.flushPendingTranscriptPreviews(state, agentId ?? undefined);
+    }
 
     if (isGlobalEvent(eventType)) {
       if (liveEnvelope !== undefined) {

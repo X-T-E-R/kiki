@@ -147,12 +147,11 @@ import {
   MAIN_AGENT_ID,
   SendNowError,
   SessionController,
-  createViewState,
   filterBlocksToDirectChildren,
-  pendingQuestionCount,
   resolveRecoverableInterruption,
   sessionAgentForest,
   sessionHasStartedConversation,
+  type Block,
   type SessionViewState,
   type ApprovalBlock,
   type QuestionBlock,
@@ -325,6 +324,120 @@ export interface SidebarBadge {
   readonly needsYouCount?: number;
 }
 
+export interface SessionHeaderSnapshot {
+  readonly sessionId: string;
+  readonly session: Session | undefined;
+  readonly busy: boolean;
+  readonly approvals: number;
+  readonly questions: number;
+  readonly runningTasks: number;
+}
+
+const EMPTY_HEADER_SNAPSHOT: SessionHeaderSnapshot = {
+  sessionId: '',
+  session: undefined,
+  busy: false,
+  approvals: 0,
+  questions: 0,
+  runningTasks: 0,
+};
+
+function selectSessionHeaderSnapshot(
+  state: SessionViewState,
+  prev: SessionHeaderSnapshot,
+  prevBlocks: readonly Block[] | undefined,
+  prevTasks: SessionViewState['tasks'] | undefined,
+): SessionHeaderSnapshot {
+  let approvals = prev.approvals;
+  let questions = prev.questions;
+  if (state.blocks !== prevBlocks) {
+    approvals = 0;
+    questions = 0;
+    for (let i = 0; i < state.blocks.length; i += 1) {
+      const block = state.blocks[i]!;
+      if (block.kind === 'approval' && block.resolution === undefined) approvals += 1;
+      else if (block.kind === 'question' && block.outcome === undefined) questions += 1;
+    }
+  }
+  let runningTasks = prev.runningTasks;
+  if (state.tasks !== prevTasks) {
+    runningTasks = 0;
+    for (let i = 0; i < state.tasks.length; i += 1) {
+      if (state.tasks[i]!.status === 'running') runningTasks += 1;
+    }
+  }
+  if (
+    prev.sessionId === state.sessionId &&
+    prev.session === state.session &&
+    prev.busy === state.busy &&
+    prev.approvals === approvals &&
+    prev.questions === questions &&
+    prev.runningTasks === runningTasks
+  ) {
+    return prev;
+  }
+  return {
+    sessionId: state.sessionId,
+    session: state.session,
+    busy: state.busy,
+    approvals,
+    questions,
+    runningTasks,
+  };
+}
+
+export function useSessionHeaderSnapshot(controller: SessionController | null): SessionHeaderSnapshot {
+  const cacheRef = useRef<{
+    controller: SessionController | null;
+    rawState: SessionViewState | undefined;
+    blocks: readonly Block[] | undefined;
+    tasks: SessionViewState['tasks'] | undefined;
+    snapshot: SessionHeaderSnapshot;
+  }>({
+    controller: null,
+    rawState: undefined,
+    blocks: undefined,
+    tasks: undefined,
+    snapshot: EMPTY_HEADER_SNAPSHOT,
+  });
+
+  const subscribe = useCallback(
+    (onStoreChange: () => void) =>
+      controller === null ? noopSubscribe() : controller.subscribe(onStoreChange),
+    [controller],
+  );
+
+  const getSnapshot = useCallback((): SessionHeaderSnapshot => {
+    const cache = cacheRef.current;
+    if (controller === null) {
+      cache.controller = null;
+      cache.rawState = undefined;
+      cache.blocks = undefined;
+      cache.tasks = undefined;
+      cache.snapshot = EMPTY_HEADER_SNAPSHOT;
+      return EMPTY_HEADER_SNAPSHOT;
+    }
+    const nextState = controller.getState();
+    if (cache.controller === controller && cache.rawState === nextState) {
+      return cache.snapshot;
+    }
+    const nextSnapshot = selectSessionHeaderSnapshot(
+      nextState,
+      cache.controller === controller ? cache.snapshot : EMPTY_HEADER_SNAPSHOT,
+      cache.controller === controller ? cache.blocks : undefined,
+      cache.controller === controller ? cache.tasks : undefined,
+    );
+    cache.controller = controller;
+    cache.rawState = nextState;
+    cache.blocks = nextState.blocks;
+    cache.tasks = nextState.tasks;
+    cache.snapshot = nextSnapshot;
+    return nextSnapshot;
+  }, [controller]);
+
+  return useSyncExternalStore(subscribe, getSnapshot);
+}
+
 const Header = memo(function Header({
   controller,
   railOpen,
@@ -392,11 +505,14 @@ const Header = memo(function Header({
   const [renaming, setRenaming] = useState(false);
   const [promptDetailsOpen, setPromptDetailsOpen] = useState(false);
   const [personaSettingsOpen, setPersonaSettingsOpen] = useState(false);
-  const state = useSyncExternalStore(
-    controller?.subscribe ?? noopSubscribe,
-    controller?.getState ?? emptyState,
-  );
-  const session = state.session;
+  const {
+    sessionId: headerSessionId,
+    session,
+    busy: headerBusy,
+    approvals,
+    questions,
+    runningTasks,
+  } = useSessionHeaderSnapshot(controller);
   // A session driven by an outside client carries that fact in its own
   // metadata; an ordinary session has none and renders exactly as before.
   const externalClient = useExternalClientMark(session?.metadata);
@@ -407,13 +523,7 @@ const Header = memo(function Header({
   const persona = session?.agent_config.persona;
   const personaId = session === undefined ? undefined : sessionPersonaId(session);
   const deliveryCapable = session?.delivery === 'message';
-  const approvals = useMemo(
-    () => state.blocks.filter((block) => block.kind === 'approval' && block.resolution === undefined).length,
-    [state.blocks],
-  );
-  const questions = pendingQuestionCount(state);
   const waiting = approvals + questions;
-  const runningTasks = state.tasks.filter((task) => task.status === 'running').length;
   const isNarrow = useMediaQuery('(max-width: 639px)');
   // Direct 44×44px Inspector toggle at every width: docked inline >=lg,
   // @base-ui/react/drawer bottom sheet on phoneMode, overlay rail on narrow tablet.
@@ -526,7 +636,7 @@ const Header = memo(function Header({
               lives in the tray above the composer, which lists the items
               themselves. The header keeps one quiet state word and ONE
               overflow menu. */}
-          {state.busy ? (
+          {headerBusy ? (
             <span
               data-header-working
               title={t('sv.working')}
@@ -635,9 +745,9 @@ const Header = memo(function Header({
               </>
             ) : undefined}
           />
-          {promptDetailsOpen ? <PromptEffectiveDrawer sessionId={state.sessionId} agentId={MAIN_AGENT_ID}
+          {promptDetailsOpen ? <PromptEffectiveDrawer sessionId={headerSessionId} agentId={MAIN_AGENT_ID}
             onClose={() => { setPromptDetailsOpen(false); }} /> : null}
-          {personaSettingsOpen ? <PersonaSettingsDialog sessionId={state.sessionId}
+          {personaSettingsOpen ? <PersonaSettingsDialog sessionId={headerSessionId}
             onClose={() => { setPersonaSettingsOpen(false); }} /> : null}
         </>
       ) : (
@@ -649,7 +759,7 @@ const Header = memo(function Header({
           ? tp('inspector.waiting', waiting)
           : runningTasks > 0
             ? tp('inspector.tasks', runningTasks)
-            : state.busy
+            : headerBusy
               ? t('inspector.running')
               : undefined;
         const toggleTitle = railOpen
@@ -668,7 +778,7 @@ const Header = memo(function Header({
           aria-label={toggleAriaLabel}
           aria-expanded={railOpen}
           data-rail-toggle
-          data-rail-hint={waiting > 0 ? 'needs-you' : state.busy || runningTasks > 0 ? 'running' : undefined}
+          data-rail-hint={waiting > 0 ? 'needs-you' : headerBusy || runningTasks > 0 ? 'running' : undefined}
           className={`relative flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-lg px-1.5 transition-colors duration-[var(--kiki-motion-quick)] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink lg:h-8 lg:min-w-8 @[480px]/center:px-2 ${
             railOpen
               ? 'bg-canvas text-ink'
@@ -683,7 +793,7 @@ const Header = memo(function Header({
             <span data-rail-toggle-badge className="text-[12px] leading-[18px] font-normal text-accent-ink tabular-nums" aria-label={tp('inspector.waiting', waiting)} title={tp('inspector.waiting', waiting)}>
               {waiting}
             </span>
-          ) : state.busy || runningTasks > 0 ? (
+          ) : headerBusy || runningTasks > 0 ? (
             <span data-rail-toggle-running className="flex items-center gap-1 text-[12px] text-ink-soft" title={runningTasks > 0 ? tp('inspector.tasks', runningTasks) : t('inspector.running')}>
               <span aria-hidden className="status-dot-busy h-1.5 w-1.5 rounded-full bg-ink-soft" />
               {runningTasks > 0 ? <span className="tabular-nums">{runningTasks}</span> : null}
@@ -695,6 +805,8 @@ const Header = memo(function Header({
     </WorkspaceHeader>
   );
 });
+
+export const SessionHeader = Header;
 
 /**
  * Session title + cwd. The title renames in place (Enter commits, Esc
@@ -1365,9 +1477,6 @@ export function SessionActionsMenu({
     </div>
   );
 }
-const emptyView = createViewState('');
-const emptyState = () => emptyView;
-
 type ModelSource = ComposerModelSource;
 
 /** How long the not-found card stays before /s/:id falls back home. */

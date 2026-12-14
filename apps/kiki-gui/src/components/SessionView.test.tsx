@@ -21,6 +21,7 @@ import {
   projectAgentTranscriptView,
   sessionAgentForestFromAgentSnapshots,
   SessionController,
+  type SessionViewState,
   type SubagentBlock,
   type Block,
 } from '@kiki/session-core/session';
@@ -32,6 +33,7 @@ import {
   USER_MESSAGE_ID,
 } from '@kiki/session-core/session/__fixtures__/canonicalTranscript';
 import { I18nProvider } from '../i18n';
+import { ConnectionContext, type ConnectionValue } from '../state/connection';
 import {
   AgentBreadcrumb,
   AgentRelations,
@@ -81,6 +83,7 @@ import { QueueStrip } from './QueueStrip';
 import { toolErrorFullText, toolErrorSummary } from './ToolCard';
 import { projectUserText } from './Transcript';
 import {
+  SessionHeader,
   NOT_FOUND_FALLBACK_MS,
   sessionAbsenceShouldLeaveRoute,
   sessionRouteOwnsSession,
@@ -3202,5 +3205,234 @@ describe('new-session durable first message', () => {
     expect(readFirstSessionMessage('connection-a', 'session-shared')).toEqual(record);
     clearFirstSessionMessage('connection-a', 'session-shared');
     configureSpaceStorage(null);
+  });
+});
+
+describe('SessionHeader decoupled snapshot subscription', () => {
+  it('does not re-render on pure text streaming deltas, while updating immediately for approvals, questions, title, persona, and tasks', async () => {
+    const baseSession: Session = {
+      id: 'sess-header-perf',
+      title: 'Initial Title',
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-01T00:00:00.000Z',
+      workspace_id: 'ws-1',
+      busy: true,
+      metadata: { cwd: '/tmp/ws' },
+      agent_config: { model: 'default' },
+      permission_rules: [],
+      message_count: 1,
+      last_seq: 1,
+      usage: {
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_cost_usd: 0,
+        context_tokens: 0,
+        context_limit: 0,
+        turn_count: 1,
+      },
+    };
+
+    let currentState: SessionViewState = {
+      ...createViewState('sess-header-perf'),
+      loaded: true,
+      busy: true,
+      session: baseSession,
+      blocks: [
+        { kind: 'user', id: 'u1', turnId: 't1', text: 'Write a long answer', createdAt: '2026-01-01T00:00:00.000Z' },
+        { kind: 'assistant', id: 'a1', turnId: 't1', text: 'chunk 0', streaming: true, createdAt: '2026-01-01T00:00:01.000Z' },
+      ],
+    };
+    const listeners = new Set<() => void>();
+    const emit = (next: typeof currentState) => {
+      currentState = next;
+      for (const listener of listeners) listener();
+    };
+    const stubController = {
+      sessionId: 'sess-header-perf',
+      subscribe: (listener: () => void) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+      getState: () => currentState,
+    } as unknown as SessionController;
+
+    const noop = () => undefined;
+    const noopAsync = async () => undefined;
+
+    // Wrap SessionHeader directly with React.Profiler to measure Header's own renders.
+    const { Profiler } = await import('react');
+    let headerRenderCount = 0;
+    const onRender = () => { headerRenderCount += 1; };
+
+    const connectionStub = {
+      spaceKey: 'local:main',
+      localSpaceKey: 'local:main',
+      scopeId: 'local',
+      config: { url: 'http://local.example.test', token: '' },
+      client: {
+        baseUrl: 'http://local.example.test',
+      },
+      meta: null,
+      wsStatus: 'open',
+    } as unknown as ConnectionValue;
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    try {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter>
+              <I18nProvider>
+                <ConnectionContext.Provider value={connectionStub}>
+                  <Profiler id="session-header" onRender={onRender}>
+                    <SessionHeader
+                      controller={stubController}
+                      railOpen={false}
+                      terminalAvailable={false}
+                      terminalOpen={false}
+                      onToggleRail={noop}
+                      onToggleTerminal={noop}
+                      onToggleSidebar={noop}
+                      onRenameSession={noopAsync}
+                      onSessionAction={noop}
+                      view="process"
+                      onView={noop}
+                      onDelivery={noop}
+                      deliveryPending={false}
+                    />
+                  </Profiler>
+                </ConnectionContext.Provider>
+              </I18nProvider>
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+        await Promise.resolve();
+      });
+
+      expect(container.textContent).toContain('Initial Title');
+      const baselineRenders = headerRenderCount;
+
+      // 20 consecutive pure-text assistant deltas must NOT re-render SessionHeader.
+      for (let i = 1; i <= 20; i += 1) {
+        await act(async () => {
+          emit({
+            ...currentState,
+            blocks: [
+              currentState.blocks[0]!,
+              { kind: 'assistant', id: 'a1', turnId: 't1', text: `chunk ${i}`, streaming: true, createdAt: '2026-01-01T00:00:01.000Z' },
+            ],
+          });
+          await Promise.resolve();
+        });
+      }
+      expect(headerRenderCount).toBe(baselineRenders);
+
+      // Adding an unresolved approval immediately updates SessionHeader.
+      await act(async () => {
+        emit({
+          ...currentState,
+          blocks: [
+            ...currentState.blocks,
+            {
+              kind: 'approval',
+              id: 'ap-1',
+              resolution: undefined,
+              request: {
+                approval_id: 'ap-1',
+                session_id: 'sess-header-perf',
+                tool_call_id: 'tc-ap-1',
+                tool_name: 'Bash',
+                action: 'Run shell command',
+                tool_input_display: { command: 'ls' },
+                created_at: '2026-01-01T00:00:00.000Z',
+                expires_at: '2026-01-01T00:05:00.000Z',
+              },
+            },
+          ],
+        });
+        await Promise.resolve();
+      });
+      expect(headerRenderCount).toBeGreaterThan(baselineRenders);
+      const afterApprovalRenders = headerRenderCount;
+
+      // Adding an unresolved question immediately updates SessionHeader.
+      await act(async () => {
+        emit({
+          ...currentState,
+          blocks: [
+            ...currentState.blocks,
+            {
+              kind: 'question',
+              id: 'q-1',
+              outcome: undefined,
+              request: {
+                question_id: 'q-1',
+                session_id: 'sess-header-perf',
+                created_at: '2026-01-01T00:00:00.000Z',
+                questions: [{
+                  id: 'item-1',
+                  header: 'Pick',
+                  question: 'Which option?',
+                  options: [{ id: 'opt-a', label: 'A' }, { id: 'opt-b', label: 'B' }],
+                }],
+              },
+            },
+          ],
+        });
+        await Promise.resolve();
+      });
+      expect(headerRenderCount).toBeGreaterThan(afterApprovalRenders);
+      const afterQuestionRenders = headerRenderCount;
+
+      // Renaming title + changing persona immediately updates SessionHeader.
+      await act(async () => {
+        emit({
+          ...currentState,
+          session: {
+            ...baseSession,
+            title: 'Renamed Title',
+            agent_config: {
+              model: 'default',
+              persona: { id: 'p-1', name: 'Nia' },
+            },
+          },
+        });
+        await Promise.resolve();
+      });
+      expect(headerRenderCount).toBeGreaterThan(afterQuestionRenders);
+      expect(container.textContent).toContain('Renamed Title');
+      const afterRenameRenders = headerRenderCount;
+
+      // Adding a running background task immediately updates SessionHeader.
+      await act(async () => {
+        emit({
+          ...currentState,
+          tasks: [
+            {
+              id: 'task-1',
+              session_id: 'sess-header-perf',
+              kind: 'bash',
+              description: 'build',
+              status: 'running',
+              created_at: '2026-01-01T00:00:00.000Z',
+              run_in_background: true,
+            },
+          ],
+        });
+        await Promise.resolve();
+      });
+      expect(headerRenderCount).toBeGreaterThan(afterRenameRenders);
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      queryClient.clear();
+      container.remove();
+    }
   });
 });

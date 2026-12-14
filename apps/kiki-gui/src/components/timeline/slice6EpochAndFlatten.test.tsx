@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act } from 'react';
+import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,6 +9,7 @@ import {
   buildAgentForest,
   createViewState,
   foldHistory,
+  type AssistantBlock,
   type Block,
   type HistoryFold,
   type SessionViewState,
@@ -25,7 +26,9 @@ import {
   advanceRoundFoldEpoch,
   flattenExpandedFolds,
   locateIndexFor,
+  useTimelineRows,
   type RoundFoldEpochState,
+  type TimelineRowsResult,
 } from './useTimelineRows';
 
 const roots: Root[] = [];
@@ -696,5 +699,272 @@ describe('Slice 6 mounted Transcript behavior (Parts A, B, C, D)', () => {
     });
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
     expect(group?.querySelectorAll('[data-subagent-group-member]')).toHaveLength(2);
+  });
+});
+
+describe('useTimelineRows message-view bypass, single-pass streaming, and cross-view fold inheritance', () => {
+  function mountTimelineRowsHarness(
+    initialState: SessionViewState,
+    initialView: 'process' | 'message',
+  ) {
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    let renderCount = 0;
+    let latest!: TimelineRowsResult;
+    let setOpenFoldsHandle!: React.Dispatch<React.SetStateAction<ReadonlySet<string>>>;
+
+    function Harness({
+      state,
+      view,
+    }: {
+      state: SessionViewState;
+      view: 'process' | 'message';
+    }) {
+      renderCount += 1;
+      const [openFolds, setOpenFolds] = useState<ReadonlySet<string>>(() => new Set());
+      setOpenFoldsHandle = setOpenFolds;
+      latest = useTimelineRows({
+        state,
+        blocks: state.blocks,
+        timelineBlocks: state.blocks,
+        agentId: 'main',
+        view,
+        readOnly: false,
+        connected: true,
+        foldSteps: true,
+        timelineCrossThread: 'bubble',
+        timelineRoomMessage: 'line',
+        timelineMidTurnProse: 'expose',
+        timelineExpandActiveSteps: false,
+        forest: undefined,
+        phoneMode: false,
+        placementInTray: false,
+        personaName: undefined,
+        internalProse: false,
+        openFolds,
+        setOpenFolds,
+        onRetryCompaction: undefined,
+      });
+      return null;
+    }
+
+    const renderView = async (state: SessionViewState, view: 'process' | 'message') => {
+      await act(async () => {
+        root.render(<Harness state={state} view={view} />);
+        await Promise.resolve();
+      });
+    };
+
+    return {
+      renderView,
+      getRenderCount: () => renderCount,
+      resetRenderCount: () => { renderCount = 0; },
+      getLatest: () => latest,
+      setOpenFolds: async (updater: React.SetStateAction<ReadonlySet<string>>) => {
+        await act(async () => {
+          setOpenFoldsHandle(updater);
+          await Promise.resolve();
+        });
+      },
+      initialState,
+      initialView,
+    };
+  }
+
+  const sharedStreamingPrefix: readonly Block[] = [
+    { kind: 'user', id: 'u1', turnId: 't1', text: 'Inspect files', createdAt: '2026-01-01T00:00:00.000Z' },
+    toolBlock('tool-1', 'Read', 't1', { path: 'a.ts' }, { toolCallId: 'tc-1' }),
+    toolBlock('tool-2', 'Read', 't1', { path: 'b.ts' }, { toolCallId: 'tc-2' }),
+  ];
+
+  function buildStreamingState(assistantText: string): SessionViewState {
+    const assistant: AssistantBlock = {
+      kind: 'assistant',
+      id: 'a1',
+      turnId: 't1',
+      text: assistantText,
+      streaming: true,
+      createdAt: '2026-01-01T00:00:01.000Z',
+    };
+    return {
+      ...createViewState('sess-perf'),
+      loaded: true,
+      busy: true,
+      blocks: [...sharedStreamingPrefix, assistant],
+    };
+  }
+
+  it('skips processNodes in message view and renders exactly once per streaming tail delta in both views', async () => {
+    const initial = buildStreamingState('hello');
+    const harness = mountTimelineRowsHarness(initial, 'message');
+    await harness.renderView(initial, 'message');
+
+    expect(harness.getLatest().processNodes).toHaveLength(0);
+    expect(harness.getLatest().baseProcessNodes).toHaveLength(0);
+    expect(harness.getLatest().virtualNodes.length).toBeGreaterThan(0);
+
+    const initialInvocationTools = harness.getLatest().invocationTools;
+    const initialBlockOrder = harness.getLatest().blockOrder;
+    expect(initialInvocationTools.get('tc-1')?.id).toBe('tool-1');
+    expect(initialInvocationTools.get('tc-2')?.id).toBe('tool-2');
+
+    harness.resetRenderCount();
+    for (let i = 1; i <= 10; i += 1) {
+      await harness.renderView(buildStreamingState(`hello delta ${i}`), 'message');
+    }
+    expect(harness.getRenderCount()).toBe(10);
+    expect(harness.getLatest().processNodes).toHaveLength(0);
+    expect(harness.getLatest().invocationTools).toBe(initialInvocationTools);
+    expect(harness.getLatest().blockOrder).toBe(initialBlockOrder);
+
+    await harness.renderView(buildStreamingState('hello process 0'), 'process');
+    expect(harness.getLatest().processNodes.length).toBeGreaterThan(0);
+    const processInvocationTools = harness.getLatest().invocationTools;
+
+    harness.resetRenderCount();
+    for (let i = 1; i <= 10; i += 1) {
+      await harness.renderView(buildStreamingState(`hello process ${i}`), 'process');
+    }
+    expect(harness.getRenderCount()).toBe(10);
+    expect(harness.getLatest().invocationTools).toBe(processInvocationTools);
+  });
+
+  it('preserves and inherits expanded history fold anchors across process -> message -> process view switches', async () => {
+    const t1Done: SessionViewState = {
+      ...createViewState('sess-fold-inherit'),
+      loaded: true,
+      busy: false,
+      blocks: [
+        { kind: 'user', id: 'u1', turnId: 't1', text: 'First turn', createdAt: '2026-01-01T00:00:00.000Z' },
+        toolBlock('tool-a', 'Edit', 't1', { path: 'one.ts' }, { toolCallId: 'tc-a', output: '1' }),
+        toolBlock('tool-b', 'Write', 't1', { path: 'two.ts' }, { toolCallId: 'tc-b', output: '2' }),
+        { kind: 'assistant', id: 'a1', turnId: 't1', text: 'Done.', streaming: false, createdAt: '2026-01-01T00:00:01.000Z' },
+      ],
+    };
+
+    const harness = mountTimelineRowsHarness(t1Done, 'process');
+    await harness.renderView(t1Done, 'process');
+
+    const initialFold = harness.getLatest().processNodes.find((n) => n.kind === 'history-fold');
+    expect(initialFold).toBeDefined();
+    const initialFoldId = initialFold!.id;
+
+    await harness.setOpenFolds(new Set([initialFoldId]));
+    expect(harness.getLatest().effectiveOpenFolds.has(initialFoldId)).toBe(true);
+
+    // Switch to message view: processNodes are skipped, yet fold anchor history is retained.
+    await harness.renderView(t1Done, 'message');
+    expect(harness.getLatest().processNodes).toHaveLength(0);
+
+    // While in message view, older history prepends a block before the fold's first member,
+    // which shifts/rekeys the canonical fold id if the fold gains a preceding member in t1.
+    const mutatedInMessageView: SessionViewState = {
+      ...t1Done,
+      blocks: [
+        t1Done.blocks[0]!,
+        toolBlock('tool-0', 'Bash', 't1', { command: 'ls' }, { toolCallId: 'tc-0', output: '0' }),
+        ...t1Done.blocks.slice(1),
+      ],
+    };
+    await harness.renderView(mutatedInMessageView, 'message');
+    expect(harness.getLatest().processNodes).toHaveLength(0);
+
+    // Switching back to process view inherits the expanded fold onto the rekeyed fold id.
+    await harness.renderView(mutatedInMessageView, 'process');
+    const nextFold = harness.getLatest().processNodes.find((n) => n.kind === 'history-fold');
+    expect(nextFold).toBeDefined();
+    expect(nextFold!.id).not.toBe(initialFoldId);
+    expect(harness.getLatest().effectiveOpenFolds.has(nextFold!.id)).toBe(true);
+    expect(harness.getLatest().virtualNodes.some((n) => n?.kind === 'history-fold-member' && n.foldId === nextFold!.id)).toBe(true);
+  });
+
+  it('rebuilds process rows, invocationTools, and pending approval state when a prefix block changes while the tail block keeps the same reference', async () => {
+    const sharedUser: UserBlock = {
+      kind: 'user',
+      id: 'u-par',
+      turnId: 't1',
+      text: 'Run two tools in parallel',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    };
+    const toolARunning = toolBlock('tool-a', 'Read', 't1', { path: 'a.ts' }, {
+      toolCallId: 'tc-a',
+      status: 'running',
+      output: undefined,
+    });
+    const toolADone = toolBlock('tool-a', 'Read', 't1', { path: 'a.ts' }, {
+      toolCallId: 'tc-a',
+      status: 'done',
+      output: 'done-a',
+    });
+    const sharedToolB = toolBlock('tool-b', 'Grep', 't1', { pattern: 'x' }, {
+      toolCallId: 'tc-b',
+      status: 'running',
+      output: undefined,
+    });
+
+    const initial: SessionViewState = {
+      ...createViewState('sess-parallel-tools'),
+      loaded: true,
+      busy: true,
+      abortableTurnId: 1,
+      blocks: [sharedUser, toolARunning, sharedToolB],
+    };
+
+    const harness = mountTimelineRowsHarness(initial, 'process');
+    await harness.renderView(initial, 'process');
+
+    expect(harness.getLatest().invocationTools.get('tc-a')?.status).toBe('running');
+    expect(harness.getLatest().invocationTools.get('tc-b')?.status).toBe('running');
+
+    // Update prefix tool A to done while keeping the exact same tail block B reference.
+    const updated: SessionViewState = {
+      ...initial,
+      blocks: [sharedUser, toolADone, sharedToolB],
+    };
+    await harness.renderView(updated, 'process');
+
+    expect(harness.getLatest().invocationTools.get('tc-a')?.status).toBe('done');
+    expect(harness.getLatest().invocationTools.get('tc-a')?.output).toBe('done-a');
+    const findToolInNodes = (nodes: readonly unknown[]): ToolBlock | undefined => {
+      for (const node of nodes) {
+        const rec = node as { kind?: string; id?: string; members?: readonly unknown[] };
+        if (rec.kind === 'tool' && rec.id === 'tool-a') return rec as ToolBlock;
+        if (Array.isArray(rec.members)) {
+          const hit = findToolInNodes(rec.members);
+          if (hit !== undefined) return hit;
+        }
+      }
+      return undefined;
+    };
+    expect(findToolInNodes(harness.getLatest().processNodes)?.status).toBe('done');
+
+    // Also verify prefix approval resolution updates hasUnresolvedApproval when tail block is unchanged.
+    const approvalPending: Block = {
+      kind: 'approval',
+      id: 'ap-1',
+      resolution: undefined,
+      request: {
+        approval_id: 'ap-1',
+        session_id: 'sess-parallel-tools',
+        tool_call_id: 'tc-ap',
+        tool_name: 'Bash',
+        action: 'run',
+        tool_input_display: { command: 'ls' },
+        created_at: '2026-01-01T00:00:00.000Z',
+        expires_at: '2026-01-01T00:05:00.000Z',
+      },
+    };
+    const approvalResolved: Block = {
+      ...approvalPending,
+      resolution: { decision: 'approved', resolvedAt: '2026-01-01T00:00:02.000Z' },
+    };
+    await harness.renderView({ ...initial, blocks: [sharedUser, approvalPending, sharedToolB] }, 'process');
+    expect(harness.getLatest().hasUnresolvedApproval).toBe(true);
+
+    await harness.renderView({ ...initial, blocks: [sharedUser, approvalResolved, sharedToolB] }, 'process');
+    expect(harness.getLatest().hasUnresolvedApproval).toBe(false);
   });
 });

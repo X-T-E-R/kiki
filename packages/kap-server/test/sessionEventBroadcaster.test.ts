@@ -6,6 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import type { WebSocket } from 'ws';
+import { AgentTranscript, applyContentSegment, type TranscriptOperation } from '@kiki/transcript';
+import { readContentSegment } from '../src/transport/klient/boundedContent';
+import { readSessionViewTranscriptCatchUp } from '../src/transport/klient/sessionViewReads';
 import { WsConnectionV1, type WsConnectionV1Options } from '../src/transport/ws/v1/wsConnectionV1';
 import { SessionViewHttpConnection } from '../src/transport/klient/sessionViewHttp';
 import { SessionViewTarget } from '../src/transport/klient/sessionViewTarget';
@@ -3530,6 +3533,217 @@ describe('SessionEventBroadcaster', () => {
         expect.objectContaining({ op: 'step.upsert' }),
       ]);
       expect(transcriptEnvelopes(deltaView.envelopes).every((e) => e.volatile === true)).toBe(true);
+    });
+
+    it('coalesces 128 long-text deltas past 16,384 offset with CJK, frame switch, dual grades, and catch-up cursor continuity', async () => {
+      const lc = new FakeLifecycle();
+      const main = lc.addAgent('main');
+      sessions.set('s1', lc);
+      const core = makeCore(sessions, eventBus);
+      const transcriptService = new TranscriptService({ homeDir: dir, core });
+      bc = new SessionEventBroadcaster({
+        eventsDir: dir,
+        core,
+        maxBufferSize: 1000,
+        transcriptService,
+        transcriptPreviewCoalesceMs: 20,
+      });
+
+      const deltaView = collectingTarget();
+      const blockView = collectingTarget();
+      await bc.subscribe('s1', deltaView.target, undefined, { '*': 'delta' });
+      await bc.subscribe('s1', blockView.target, undefined, { '*': 'block' });
+
+      main.bus.emit(agentEvent('turn.started', { turnId: 1, origin: { kind: 'user' } }));
+      main.bus.emit(agentEvent('turn.step.started', { turnId: 1, step: 1 }));
+      const prefix = 'a'.repeat(16_384);
+      main.bus.emit(agentEvent('assistant.delta', { turnId: 1, delta: prefix }));
+      bc.flushPendingTranscriptOps('s1');
+
+      const beforeCount = deltaView.envelopes.length;
+      const beforeBlockCount = blockView.envelopes.length;
+      const beforeCursor = transcriptService.getTranscriptCursor('s1', 'main');
+
+      const chunks = Array.from({ length: 128 }, (_, index) => (index % 2 === 0 ? 'a'.repeat(16) : '中'.repeat(14) + '😀'));
+      for (const chunk of chunks) {
+        main.bus.emit(agentEvent('assistant.delta', { turnId: 1, delta: chunk }));
+      }
+      bc.flushPendingTranscriptOps('s1');
+
+      const burstEnvelopes = transcriptEnvelopes(deltaView.envelopes.slice(beforeCount))
+        .filter((e) => e.type === 'transcript.ops');
+      const burstOps = burstEnvelopes.flatMap((e) => (e.payload as OpsPayload).ops);
+      const frameUpserts = burstOps.filter((op) => op.op === 'frame.upsert');
+      const burstBytes = burstOps.reduce((sum, op) => sum + Buffer.byteLength(JSON.stringify(op)), 0);
+
+      expect(frameUpserts.length).toBeLessThanOrEqual(2);
+      expect(burstBytes).toBeLessThan(64 * 1024);
+      expect(transcriptEnvelopes(blockView.envelopes.slice(beforeBlockCount))).toHaveLength(0);
+
+      const lastBurstPayload = burstEnvelopes.at(-1)!.payload as OpsPayload & {
+        cursor: { epoch: string; seq: number };
+        through_seq: number;
+      };
+      const afterBurstCursor = transcriptService.getTranscriptCursor('s1', 'main');
+      expect(lastBurstPayload.through_seq).toBe(afterBurstCursor.seq);
+      expect(lastBurstPayload.cursor.epoch).toBe(afterBurstCursor.epoch);
+
+      const rawCatchup = transcriptService.getOpsSince('s1', 'main', beforeCursor);
+      expect(rawCatchup?.complete).toBe(true);
+      expect(rawCatchup?.batches.length).toBe(128);
+      expect(rawCatchup?.batches.every((batch) => batch.ops.every((op) => op.op === 'append'))).toBe(true);
+
+      const restCatchup = (await readSessionViewTranscriptCatchUp(transcriptService, 's1', {
+        agentId: 'main',
+        since: beforeCursor,
+        grade: 'delta',
+      }))!;
+      expect(restCatchup.complete).toBe(true);
+      expect(restCatchup.through_seq).toBe(afterBurstCursor.seq);
+      expect(restCatchup.batches.length).toBeLessThanOrEqual(2);
+
+      const catchupView = collectingTarget();
+      await bc.subscribe('s1', catchupView.target, undefined, { main: 'delta' });
+      catchupView.envelopes.length = 0;
+      await bc.subscribe(
+        's1',
+        catchupView.target,
+        undefined,
+        { main: 'delta' },
+        { transcriptSince: { main: beforeCursor } },
+      );
+      const reconnectOps = transcriptEnvelopes(catchupView.envelopes).filter((e) => e.type === 'transcript.ops');
+      expect(transcriptEnvelopes(catchupView.envelopes).some((e) => e.type === 'transcript.reset')).toBe(false);
+      expect(reconnectOps.length).toBeGreaterThan(0);
+      expect(reconnectOps.length).toBeLessThanOrEqual(2);
+      const reconnectLast = reconnectOps.at(-1)!.payload as OpsPayload & {
+        cursor: { epoch: string; seq: number };
+        through_seq: number;
+      };
+      expect(reconnectLast.through_seq).toBe(afterBurstCursor.seq);
+      expect(reconnectLast.cursor.epoch).toBe(afterBurstCursor.epoch);
+      bc.unsubscribe('s1', catchupView.target);
+
+      main.bus.emit(agentEvent('thinking.delta', { turnId: 1, delta: 't'.repeat(16_384) }));
+      for (let index = 0; index < 32; index += 1) {
+        main.bus.emit(agentEvent('thinking.delta', { turnId: 1, delta: '思'.repeat(8) }));
+      }
+      main.bus.emit(agentEvent('assistant.delta', { turnId: 1, partId: 'second-frame', delta: 'switch-frame' }));
+      main.bus.emit(agentEvent('turn.step.completed', { turnId: 1, step: 1 }));
+
+      const deltaReplay = new AgentTranscript('main');
+      let expectedSeq = 0;
+      let expectedEpoch: string | undefined;
+      for (const envelope of transcriptEnvelopes(deltaView.envelopes)) {
+        if (envelope.type === 'transcript.reset') {
+          const payload = envelope.payload as {
+            snapshot: Parameters<AgentTranscript['apply']>[0][number] extends infer _ ? unknown : never;
+            cursor: { epoch: string; seq: number };
+          };
+          deltaReplay.apply([{ op: 'reset', agentId: 'main', snapshot: payload.snapshot as never }]);
+          expectedEpoch = payload.cursor.epoch;
+          expectedSeq = payload.cursor.seq;
+        } else if (envelope.type === 'transcript.ops') {
+          const payload = envelope.payload as {
+            ops: readonly TranscriptOperation[];
+            cursor: { epoch: string; seq: number };
+            through_seq: number;
+          };
+          expect(payload.cursor.epoch).toBe(expectedEpoch);
+          expect(payload.cursor.seq).toBeGreaterThan(expectedSeq);
+          expect(payload.cursor.seq).toBeLessThanOrEqual(payload.through_seq);
+          const applied = deltaReplay.apply(payload.ops);
+          expect(applied.gap).toBeUndefined();
+          expectedSeq = payload.through_seq;
+        }
+      }
+      expect(expectedSeq).toBe(transcriptService.getTranscriptCursor('s1', 'main').seq);
+
+      const canonical = transcriptService.forSessionLive('s1')!.getAgent('main')!;
+      const canonicalFirstFrame = canonical.getTurn('t1')!.steps[0]!.frames[0]!;
+      let hydratedFirstFrame = deltaReplay.getTurn('t1')!.steps[0]!.frames[0]!;
+      while (hydratedFirstFrame.contentRefs?.length) {
+        hydratedFirstFrame = applyContentSegment(
+          hydratedFirstFrame,
+          readContentSegment(canonicalFirstFrame, hydratedFirstFrame.contentRefs[0]!),
+        );
+      }
+      const expectedFirstText = prefix + chunks.join('');
+      expect(canonicalFirstFrame.kind === 'text' ? canonicalFirstFrame.text : '').toBe(expectedFirstText);
+      expect(hydratedFirstFrame.kind === 'text' ? hydratedFirstFrame.text : '').toBe(expectedFirstText);
+
+      const switchedFrame = deltaReplay.getTurn('t1')!.steps[0]!.frames.find((frame) => frame.frameId === 'second-frame');
+      expect(switchedFrame?.kind === 'text' ? switchedFrame.text : '').toBe('switch-frame');
+
+      const blockFinalOps = transcriptEnvelopes(blockView.envelopes).at(-1)!.payload as OpsPayload;
+      expect(blockFinalOps.ops.some((op) => op.op === 'step.upsert')).toBe(true);
+    });
+
+    it('tags a coalesced oversized preview with through_seq so an overlapping REST catch-up never skips trailing appends', async () => {
+      const lc = new FakeLifecycle();
+      const main = lc.addAgent('main');
+      sessions.set('s1', lc);
+      const core = makeCore(sessions, eventBus);
+      const transcriptService = new TranscriptService({ homeDir: dir, core });
+      bc = new SessionEventBroadcaster({
+        eventsDir: dir,
+        core,
+        maxBufferSize: 1000,
+        transcriptService,
+        transcriptPreviewCoalesceMs: 5_000,
+      });
+
+      const view = collectingTarget();
+      await bc.subscribe('s1', view.target, undefined, { '*': 'delta' });
+
+      main.bus.emit(agentEvent('turn.started', { turnId: 1, origin: { kind: 'user' } }));
+      main.bus.emit(agentEvent('turn.step.started', { turnId: 1, step: 1 }));
+      main.bus.emit(agentEvent('assistant.delta', { turnId: 1, delta: 'a'.repeat(16_384) }));
+      await bc.getCursor('s1');
+      bc.flushPendingTranscriptOps('s1');
+
+      const baselineCursor = transcriptService.getTranscriptCursor('s1', 'main');
+      const envelopesBefore = view.envelopes.length;
+
+      main.bus.emit(agentEvent('assistant.delta', { turnId: 1, delta: 'A' }));
+      const cursorAfterA = transcriptService.getTranscriptCursor('s1', 'main');
+      expect(cursorAfterA.seq).toBe(baselineCursor.seq + 1);
+
+      const restCatchupA = (await readSessionViewTranscriptCatchUp(transcriptService, 's1', {
+        agentId: 'main',
+        since: baselineCursor,
+        grade: 'delta',
+      }))!;
+      expect(restCatchupA.complete).toBe(true);
+      expect(restCatchupA.through_seq).toBe(cursorAfterA.seq);
+
+      main.bus.emit(agentEvent('assistant.delta', { turnId: 1, delta: 'B' }));
+      const cursorAfterB = transcriptService.getTranscriptCursor('s1', 'main');
+      expect(cursorAfterB.seq).toBe(cursorAfterA.seq + 1);
+
+      bc.flushPendingTranscriptOps('s1');
+      const flushed = transcriptEnvelopes(view.envelopes.slice(envelopesBefore)).filter((e) => e.type === 'transcript.ops');
+      expect(flushed).toHaveLength(1);
+      const payload = flushed[0]!.payload as OpsPayload & {
+        cursor: { epoch: string; seq: number };
+        through_seq: number;
+      };
+      expect(payload.cursor.seq).toBe(cursorAfterB.seq);
+      expect(payload.through_seq).toBe(cursorAfterB.seq);
+      expect(payload.ops).toHaveLength(1);
+      const canonical = transcriptService.forSessionLive('s1')!.getAgent('main')!;
+      const canonicalFrame = canonical.getTurn('t1')!.steps[0]!.frames[0]!;
+      expect(canonicalFrame.kind === 'text' ? canonicalFrame.text.length : 0).toBe(16_386);
+      const upsert = payload.ops[0]! as TranscriptOperation;
+      expect(upsert.op).toBe('frame.upsert');
+      if (upsert.op === 'frame.upsert') {
+        expect(upsert.frame.contentRefs?.[0]?.total).toBe(16_386);
+        let hydrated = upsert.frame;
+        while (hydrated.contentRefs?.length) {
+          hydrated = applyContentSegment(hydrated, readContentSegment(canonicalFrame, hydrated.contentRefs[0]!));
+        }
+        expect(hydrated.kind === 'text' ? hydrated.text : '').toBe('a'.repeat(16_384) + 'AB');
+      }
     });
 
     it('sends an in-place reset with the new transcript epoch after a history rewrite', async () => {

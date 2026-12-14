@@ -327,9 +327,9 @@ function collectionCoverage(returned: number, total: number) { return { returned
 
 function canonicalFrame(transcript: AgentTranscript, turnId: string, stepId: string, frameId: string): { frame: import('@kiki/transcript').TranscriptFrame; stepIndex: number; frameIndex: number; omitted: boolean } | undefined {
   const turn = transcript.getTurn(turnId);
-  const stepIndex = turn?.steps.findIndex((candidate) => candidate.stepId === stepId) ?? -1;
+  const stepIndex = turn?.steps.findLastIndex((candidate) => candidate.stepId === stepId) ?? -1;
   const step = stepIndex < 0 ? undefined : turn?.steps[stepIndex];
-  const frameIndex = step?.frames.findIndex((candidate) => candidate.frameId === frameId) ?? -1;
+  const frameIndex = step?.frames.findLastIndex((candidate) => candidate.frameId === frameId) ?? -1;
   if (step === undefined || frameIndex < 0) return undefined;
   return {
     frame: step.frames[frameIndex]!,
@@ -339,54 +339,162 @@ function canonicalFrame(transcript: AgentTranscript, turnId: string, stepId: str
   };
 }
 
+function isOversizedTaskAppend(op: Extract<TranscriptOperation, { op: 'append' }>): boolean {
+  return op.offset >= 1024 || op.text.length > 8192 || (op.text.length > 1365 && jsonBytes(op.text) > 8192);
+}
+
+function isOversizedFrameAppend(
+  op: Extract<TranscriptOperation, { op: 'append' }>,
+  context: NonNullable<ReturnType<typeof canonicalFrame>>,
+): boolean {
+  const proseFrame = context.frame.kind === 'text' || context.frame.kind === 'thinking';
+  const offsetLimit = proseFrame ? 16 * 1024 : 1024;
+  return context.omitted || op.offset >= offsetLimit || op.text.length > 8192 || (op.text.length > 1365 && jsonBytes(op.text) > 8192);
+}
+
+/** Returns a stable target key when an append op would be converted into a bounded preview upsert. */
+export function oversizedAppendPreviewKey(op: TranscriptOperation, transcript: AgentTranscript): string | undefined {
+  if (op.op !== 'append') return undefined;
+  if (op.target.type === 'task') {
+    const task = transcript.getTask(op.target.taskId);
+    return task !== undefined && isOversizedTaskAppend(op) ? `task\0${op.target.taskId}` : undefined;
+  }
+  const target = op.target;
+  const context = canonicalFrame(transcript, target.turnId, target.stepId, target.frameId);
+  return context !== undefined && isOversizedFrameAppend(op, context)
+    ? `frame\0${target.turnId}\0${target.stepId}\0${target.frameId}`
+    : undefined;
+}
+
+/** Identifies a batch consisting solely of oversized preview-converting appends for one target. */
+export function singleOversizedAppendBatch(
+  ops: readonly TranscriptOperation[],
+  transcript: AgentTranscript,
+): { readonly previewKey: string; readonly latestOp: Extract<TranscriptOperation, { op: 'append' }> } | undefined {
+  if (ops.length === 0) return undefined;
+  let previewKey: string | undefined;
+  let latestOp: Extract<TranscriptOperation, { op: 'append' }> | undefined;
+  for (const op of ops) {
+    if (op.op !== 'append') return undefined;
+    const key = oversizedAppendPreviewKey(op, transcript);
+    if (key === undefined) return undefined;
+    if (previewKey === undefined) previewKey = key;
+    else if (previewKey !== key) return undefined;
+    latestOp = op;
+  }
+  return previewKey === undefined || latestOp === undefined ? undefined : { previewKey, latestOp };
+}
+
 function withFrameIndices(op: Extract<TranscriptOperation, { op: 'append' }>, context: ReturnType<typeof canonicalFrame>): TranscriptOperation {
   return context === undefined ? op : { ...op, stepIndex: context.stepIndex, frameIndex: context.frameIndex };
 }
 
 export function boundedTranscriptOps(ops: readonly TranscriptOperation[], transcript: AgentTranscript, entityBytes?: number): TranscriptOperation[] {
-  return ops.map((op): TranscriptOperation => {
+  if (ops.length === 0) return [];
+  let skipIndices: Set<number> | undefined;
+  if (ops.length > 1) {
+    const lastOversizedIndex = new Map<string, number>();
+    for (let index = 0; index < ops.length; index += 1) {
+      const op = ops[index]!;
+      if (op.op === 'reset') {
+        lastOversizedIndex.clear();
+      } else if (op.op === 'append') {
+        const key = oversizedAppendPreviewKey(op, transcript);
+        if (key !== undefined) {
+          const prev = lastOversizedIndex.get(key);
+          if (prev !== undefined) {
+            skipIndices ??= new Set();
+            skipIndices.add(prev);
+          }
+          lastOversizedIndex.set(key, index);
+        } else {
+          const targetKey = op.target.type === 'task'
+            ? `task\0${op.target.taskId}`
+            : `frame\0${op.target.turnId}\0${op.target.stepId}\0${op.target.frameId}`;
+          lastOversizedIndex.delete(targetKey);
+        }
+      } else if (op.op === 'frame.remove') {
+        lastOversizedIndex.delete(`frame\0${op.turnId}\0${op.stepId}\0${op.frameId}`);
+      } else if (op.op === 'frame.upsert') {
+        lastOversizedIndex.delete(`frame\0${op.turnId}\0${op.stepId}\0${op.frame.frameId}`);
+      } else if (op.op === 'task.upsert') {
+        lastOversizedIndex.delete(`task\0${op.task.taskId}`);
+      }
+    }
+  }
+  const result: TranscriptOperation[] = [];
+  for (let index = 0; index < ops.length; index += 1) {
+    if (skipIndices?.has(index) === true) continue;
+    const op = ops[index]!;
     switch (op.op) {
-      case 'reset': return { ...op, snapshot: boundedTranscriptSnapshot(op.snapshot, transcript.agentId) };
-      case 'turn.upsert': return { ...op, turn: boundedEntity(op.turn, { kind: 'turn', id: op.turn.turnId }, undefined, transcript.agentId, 'tail') };
+      case 'reset':
+        result.push({ ...op, snapshot: boundedTranscriptSnapshot(op.snapshot, transcript.agentId) });
+        break;
+      case 'turn.upsert':
+        result.push({ ...op, turn: boundedEntity(op.turn, { kind: 'turn', id: op.turn.turnId }, undefined, transcript.agentId, 'tail') });
+        break;
       case 'frame.upsert': {
         const context = canonicalFrame(transcript, op.turnId, op.stepId, op.frame.frameId);
-        return {
+        result.push({
           ...op,
           stepIndex: context?.stepIndex ?? op.stepIndex,
           frameIndex: context?.frameIndex ?? op.frameIndex,
           frame: boundedEntity(op.frame, { kind: 'frame', id: op.frame.frameId, turnId: op.turnId, stepId: op.stepId }, undefined, transcript.agentId),
-        };
+        });
+        break;
       }
-      case 'task.upsert': return { ...op, task: boundedEntity(op.task, { kind: 'task', id: op.task.taskId }, entityBytes) };
-      case 'attachment.upsert': return { ...op, attachment: boundedAttachment(op.attachment, transcript.agentId) };
-      case 'prompt.upsert': return { ...op, prompt: boundedEntity(op.prompt, { kind: 'prompt', id: op.prompt.promptId }, undefined, transcript.agentId) };
-      case 'interaction.upsert': return { ...op, interaction: boundedEntity(op.interaction, { kind: 'interaction', id: op.interaction.interactionId }) };
-      case 'todo.upsert': return { ...op, todo: boundedEntity(op.todo, { kind: 'todo', id: op.todo.todoId }) };
-      case 'marker.upsert': return { ...op, item: boundedEntity(op.item, { kind: 'marker', id: op.item.markerId }) };
-      case 'meta.merge': return { ...op, meta: boundedEntity(op.meta, { kind: 'meta', id: '' }) };
+      case 'task.upsert':
+        result.push({ ...op, task: boundedEntity(op.task, { kind: 'task', id: op.task.taskId }, entityBytes) });
+        break;
+      case 'attachment.upsert':
+        result.push({ ...op, attachment: boundedAttachment(op.attachment, transcript.agentId) });
+        break;
+      case 'prompt.upsert':
+        result.push({ ...op, prompt: boundedEntity(op.prompt, { kind: 'prompt', id: op.prompt.promptId }, undefined, transcript.agentId) });
+        break;
+      case 'interaction.upsert':
+        result.push({ ...op, interaction: boundedEntity(op.interaction, { kind: 'interaction', id: op.interaction.interactionId }) });
+        break;
+      case 'todo.upsert':
+        result.push({ ...op, todo: boundedEntity(op.todo, { kind: 'todo', id: op.todo.todoId }) });
+        break;
+      case 'marker.upsert':
+        result.push({ ...op, item: boundedEntity(op.item, { kind: 'marker', id: op.item.markerId }) });
+        break;
+      case 'meta.merge':
+        result.push({ ...op, meta: boundedEntity(op.meta, { kind: 'meta', id: '' }) });
+        break;
       case 'append': {
         if (op.target.type === 'task') {
           const task = transcript.getTask(op.target.taskId);
-          if (task !== undefined && (op.offset > 1024 || op.text.length > 8192 || (op.text.length > 1365 && jsonBytes(op.text) > 8192))) return { op: 'task.upsert', task: boundedEntity(task, { kind: 'task', id: task.taskId }) };
+          if (task !== undefined && isOversizedTaskAppend(op)) {
+            result.push({ op: 'task.upsert', task: boundedEntity(task, { kind: 'task', id: task.taskId }) });
+            break;
+          }
         } else {
           const target = op.target;
           const context = canonicalFrame(transcript, target.turnId, target.stepId, target.frameId);
-          const proseFrame = context !== undefined && (context.frame.kind === 'text' || context.frame.kind === 'thinking');
-          const offsetLimit = proseFrame ? 16 * 1024 : 1024;
-          const oversized = op.offset > offsetLimit || op.text.length > 8192 || (op.text.length > 1365 && jsonBytes(op.text) > 8192);
-          if (context !== undefined && (context.omitted || oversized)) return {
-            op: 'frame.upsert',
-            turnId: target.turnId,
-            stepId: target.stepId,
-            stepIndex: context.stepIndex,
-            frameIndex: context.frameIndex,
-            frame: boundedEntity(context.frame, { kind: 'frame', id: context.frame.frameId, turnId: target.turnId, stepId: target.stepId }, undefined, transcript.agentId),
-          };
-          return withFrameIndices(op, context);
+          if (context !== undefined && isOversizedFrameAppend(op, context)) {
+            result.push({
+              op: 'frame.upsert',
+              turnId: target.turnId,
+              stepId: target.stepId,
+              stepIndex: context.stepIndex,
+              frameIndex: context.frameIndex,
+              frame: boundedEntity(context.frame, { kind: 'frame', id: context.frame.frameId, turnId: target.turnId, stepId: target.stepId }, undefined, transcript.agentId),
+            });
+            break;
+          }
+          result.push(withFrameIndices(op, context));
+          break;
         }
-        return op;
+        result.push(op);
+        break;
       }
-      default: return op;
+      default:
+        result.push(op);
+        break;
     }
-  });
+  }
+  return result;
 }

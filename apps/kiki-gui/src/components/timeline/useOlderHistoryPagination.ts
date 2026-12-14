@@ -93,6 +93,8 @@ export interface OlderHistoryPaginationHandle {
   readonly isOlderInflight: () => boolean;
   /** True while an older-page read or its measured anchor settle owns prepend correction. */
   readonly isOwningPrepend: () => boolean;
+  /** Notify an in-flight older-page read that virtual item layout/positions changed. */
+  readonly notifyVirtualLayoutChange: () => void;
 }
 
 export function useOlderHistoryPagination(
@@ -125,6 +127,7 @@ export function useOlderHistoryPagination(
   const olderSettlingRef = useRef(false);
   const underfillStartedRef = useRef(false);
   const olderRequestRef = useRef<AbortController | null>(null);
+  const pendingAnchorCaptureRef = useRef<(() => void) | null>(null);
   const loadOlderRef = useRef(onLoadOlder);
   loadOlderRef.current = onLoadOlder;
   const olderSourceRef = useRef({ controller, agentId });
@@ -184,16 +187,36 @@ export function useOlderHistoryPagination(
         anchor = next;
       }
     };
+    let frame: number | undefined;
+    const cancelScheduledCapture = () => {
+      if (frame !== undefined && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(frame);
+      }
+      frame = undefined;
+    };
+    const scheduleCapture = () => {
+      if (signal.aborted || frame !== undefined) return;
+      if (typeof requestAnimationFrame !== 'function') {
+        capture();
+        return;
+      }
+      frame = requestAnimationFrame(() => {
+        frame = undefined;
+        if (!signal.aborted) capture();
+      });
+    };
     // Subscribe through the single viewport bus when available so we avoid
-    // stacking another scroll listener directly on the DOM node.
+    // stacking another scroll listener directly on the DOM node, and coalesce
+    // DOM anchor measurements to at most once per animation frame only when
+    // scroll, resize, or virtual item layout actually changes.
     const activeViewport = viewportRef.current;
     const unsubCapture = activeViewport !== null
       ? (() => {
         const unsubNav = activeViewport.subscribe((nav) => {
-          if (nav.source === 'scroll') capture();
+          if (nav.source === 'scroll') scheduleCapture();
         });
         const unsubResize = activeViewport.subscribeResize(() => {
-          capture();
+          scheduleCapture();
         });
         return () => {
           unsubNav();
@@ -201,34 +224,46 @@ export function useOlderHistoryPagination(
         };
       })()
       : (() => {
-        scroll?.addEventListener('scroll', capture, { passive: true });
-        return () => { scroll?.removeEventListener('scroll', capture); };
+        scroll?.addEventListener('scroll', scheduleCapture, { passive: true });
+        return () => { scroll?.removeEventListener('scroll', scheduleCapture); };
       })();
-    let frame = 0;
-    const captureFrame = () => {
-      capture();
-      if (
-        !signal.aborted &&
-        stateRef.current.blocks === beforeBlocks &&
-        instance?.options.getItemKey(0) === firstKey
-      ) {
-        frame = requestAnimationFrame(captureFrame);
-      }
-    };
-    if (typeof requestAnimationFrame === 'function') {
-      frame = requestAnimationFrame(captureFrame);
-    }
+    const content = scroll?.querySelector('[data-transcript-virtual-content]') ?? null;
+    let lastContentWidth: number | undefined;
+    let lastContentHeight: number | undefined;
+    const contentObserver =
+      content !== null && typeof ResizeObserver === 'function'
+        ? new ResizeObserver((entries) => {
+            const entry = entries.at(-1);
+            const nextWidth = entry?.contentRect.width ?? (content as HTMLElement).clientWidth;
+            const nextHeight = entry?.contentRect.height ?? (content as HTMLElement).clientHeight;
+            if (lastContentWidth === undefined || lastContentHeight === undefined) {
+              lastContentWidth = nextWidth;
+              lastContentHeight = nextHeight;
+              return;
+            }
+            if (nextWidth !== lastContentWidth || nextHeight !== lastContentHeight) {
+              lastContentWidth = nextWidth;
+              lastContentHeight = nextHeight;
+              scheduleCapture();
+            }
+          })
+        : null;
+    if (content !== null) contentObserver?.observe(content);
+    pendingAnchorCaptureRef.current = scheduleCapture;
     let loadedPage = false;
     try {
       loadedPage = await readOlderPage(signal);
+      cancelScheduledCapture();
       capture();
     } catch {
       loadedPage = false;
     } finally {
-      unsubCapture();
-      if (typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(frame);
+      if (pendingAnchorCaptureRef.current === scheduleCapture) {
+        pendingAnchorCaptureRef.current = null;
       }
+      unsubCapture();
+      contentObserver?.disconnect();
+      cancelScheduledCapture();
     }
     const stillActiveRequest = olderRequestRef.current === null || olderRequestRef.current.signal === signal;
     if (olderRequestRef.current?.signal === signal) olderInflightRef.current = false;
@@ -349,6 +384,10 @@ export function useOlderHistoryPagination(
     (): boolean => olderInflightRef.current || olderSettlingRef.current,
     [],
   );
+
+  const notifyVirtualLayoutChange = useCallback(() => {
+    pendingAnchorCaptureRef.current?.();
+  }, []);
 
   // Subscribe to the single TimelineViewport bus for directional older-history intent.
   useEffect(() => {
@@ -516,6 +555,7 @@ export function useOlderHistoryPagination(
     abortOlderRequest,
     isOlderInflight,
     isOwningPrepend,
+    notifyVirtualLayoutChange,
   }), [
     olderBatchActive,
     requestOlderAtReadingAnchor,
@@ -524,5 +564,6 @@ export function useOlderHistoryPagination(
     abortOlderRequest,
     isOlderInflight,
     isOwningPrepend,
+    notifyVirtualLayoutChange,
   ]);
 }

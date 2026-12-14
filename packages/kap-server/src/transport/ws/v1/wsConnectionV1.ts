@@ -244,7 +244,7 @@ export class WsConnectionV1 implements BroadcastTarget {
   }
 
   get subscriptionSessionIds(): readonly string[] {
-    return Array.from(this.subscriptions.keys()).sort();
+    return Array.from(this.subscriptions.keys()).toSorted();
   }
 
   /** BroadcastTarget — buffer subscription traffic; public traffic is a FIFO barrier. */
@@ -1170,8 +1170,8 @@ export class WsConnectionV1 implements BroadcastTarget {
         }
       }
       this.outbound = coalesceFrames(this.outbound, byteLengthsByFrame);
-      const nextSerialized: Array<string | undefined> = new Array(this.outbound.length);
-      const nextBytes: number[] = new Array(this.outbound.length);
+      const nextSerialized: Array<string | undefined> = Array.from({ length: this.outbound.length });
+      const nextBytes: number[] = Array.from({ length: this.outbound.length });
       let totalBytes = 0;
       for (let i = 0; i < this.outbound.length; i += 1) {
         const frame = this.outbound[i];
@@ -1501,13 +1501,37 @@ function compactTranscriptOps(ops: readonly unknown[]): unknown[] {
       typeof record.frameId === 'string'
     ) {
       blockedFrameKeys.add(`${record.turnId}\0${record.stepId}\0${record.frameId}`);
-    } else if (record.op === 'frame.upsert' && record.frame?.contentRefs !== undefined) {
+    } else if (
+      record.op === 'frame.upsert' &&
+      record.frame?.contentRefs !== undefined &&
+      record.frame.kind !== 'text' &&
+      record.frame.kind !== 'thinking'
+    ) {
       const key = frameUpsertKey(record);
       if (key !== undefined) blockedFrameKeys.add(key);
     }
   }
   const lastTaskUpsertIndex = new Map<string, number>();
-  const lastFrameUpsertIndex = new Map<string, { index: number; kind: unknown; place: unknown }>();
+  const frameUpsertSlots = new Map<
+    string,
+    { firstIndex: number; indices: number[]; kind: unknown; firstPlace: unknown; latestOp: unknown }
+  >();
+  const replaceFrameAtIndex = new Map<number, unknown>();
+  const skipFrameIndices = new Set<number>();
+  const commitFrameUpsertSegment = (): void => {
+    for (const [key, slot] of frameUpsertSlots) {
+      if (blockedFrameKeys.has(key) || slot.indices.length <= 1) continue;
+      const latestRecord = slot.latestOp as { place?: unknown };
+      const replacement = slot.firstPlace !== undefined && latestRecord.place === undefined
+        ? { ...(slot.latestOp as Record<string, unknown>), place: slot.firstPlace }
+        : slot.latestOp;
+      replaceFrameAtIndex.set(slot.firstIndex, replacement);
+      for (let j = 1; j < slot.indices.length; j += 1) {
+        skipFrameIndices.add(slot.indices[j]!);
+      }
+    }
+    frameUpsertSlots.clear();
+  };
   let lastToolCountIndex = -1;
   let lastMetaMergeIndex = -1;
   let mergedMetaOp: Record<string, unknown> | undefined;
@@ -1523,8 +1547,8 @@ function compactTranscriptOps(ops: readonly unknown[]): unknown[] {
       frame?: { frameId?: unknown; kind?: unknown; contentRefs?: unknown };
     };
     if (record.op === 'reset') {
+      commitFrameUpsertSegment();
       lastTaskUpsertIndex.clear();
-      lastFrameUpsertIndex.clear();
       lastToolCountIndex = -1;
       lastMetaMergeIndex = -1;
       mergedMetaOp = undefined;
@@ -1537,15 +1561,20 @@ function compactTranscriptOps(ops: readonly unknown[]): unknown[] {
     } else if (record.op === 'frame.upsert') {
       const key = frameUpsertKey(record);
       if (key !== undefined && !blockedFrameKeys.has(key)) {
-        const prev = lastFrameUpsertIndex.get(key);
+        const prev = frameUpsertSlots.get(key);
         if (prev !== undefined && prev.kind !== record.frame?.kind) {
           blockedFrameKeys.add(key);
-          lastFrameUpsertIndex.delete(key);
+          frameUpsertSlots.delete(key);
+        } else if (prev !== undefined) {
+          prev.indices.push(i);
+          prev.latestOp = op;
         } else {
-          lastFrameUpsertIndex.set(key, {
-            index: i,
+          frameUpsertSlots.set(key, {
+            firstIndex: i,
+            indices: [i],
             kind: record.frame?.kind,
-            place: prev?.place ?? record.place,
+            firstPlace: record.place,
+            latestOp: op,
           });
         }
       }
@@ -1558,8 +1587,15 @@ function compactTranscriptOps(ops: readonly unknown[]): unknown[] {
       lastMetaMergeIndex = i;
     }
   }
+  commitFrameUpsertSegment();
   const compacted: unknown[] = [];
   for (let i = 0; i < ops.length; i++) {
+    if (skipFrameIndices.has(i)) continue;
+    const replacedFrame = replaceFrameAtIndex.get(i);
+    if (replacedFrame !== undefined) {
+      compacted.push(replacedFrame);
+      continue;
+    }
     const op = ops[i];
     if (typeof op === 'object' && op !== null) {
       const record = op as {
@@ -1578,17 +1614,6 @@ function compactTranscriptOps(ops: readonly unknown[]): unknown[] {
         lastTaskUpsertIndex.get(record.task.taskId) !== i
       ) {
         continue;
-      }
-      if (record.op === 'frame.upsert') {
-        const key = frameUpsertKey(record);
-        const latest = key !== undefined && !blockedFrameKeys.has(key) ? lastFrameUpsertIndex.get(key) : undefined;
-        if (latest !== undefined) {
-          if (latest.index !== i) continue;
-          if (latest.place !== undefined && record.place === undefined) {
-            compacted.push({ ...(op as Record<string, unknown>), place: latest.place });
-            continue;
-          }
-        }
       }
       if (record.op === 'tool.count.set' && lastToolCountIndex !== -1 && lastToolCountIndex !== i) {
         continue;

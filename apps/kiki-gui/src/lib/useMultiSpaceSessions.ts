@@ -124,7 +124,6 @@ export function useLocalHomeStatuses(options: {
   readonly enabled: boolean;
 }) {
   const host = useHost();
-  const desktopStatuses = useSpaceStatuses(host, options.enabled);
   const httpQuery = useQuery({
     queryKey: ['spaces', 'local-home-statuses', options.baseUrl] as const,
     queryFn: ({ signal }) =>
@@ -134,6 +133,12 @@ export function useLocalHomeStatuses(options: {
     staleTime: 4_000,
     retry: false,
   });
+  const httpHealthy = httpQuery.data !== null && httpQuery.data !== undefined;
+  const fallbackEnabled =
+    options.enabled &&
+    !httpHealthy &&
+    (httpQuery.data === null || httpQuery.isError);
+  const desktopStatuses = useSpaceStatuses(host, fallbackEnabled);
 
   const items = useMemo<readonly LocalHomeStatusItem[]>(() => {
     if (httpQuery.data !== null && httpQuery.data !== undefined) {
@@ -377,7 +382,7 @@ async function fetchSpaceHead(
           signal.addEventListener('abort', onAbort, { once: true });
           placeEntry.metaPromise!.then(
             (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
-            (err) => { signal.removeEventListener('abort', onAbort); reject(err); },
+            (error) => { signal.removeEventListener('abort', onAbort); reject(error); },
           );
         });
       } else {
@@ -901,7 +906,8 @@ export function useMultiSpaceSessions({
           const placeEntry = placePool?.getOrCreateEntry(record.id) ?? null;
           const remoteClient = placeEntry?.client ?? getOrCreateRemoteClient(record.id);
           if (remoteClient !== null) {
-            const hasKnownMeta = placeEntry?.meta !== null && placeEntry?.meta !== undefined || metaCacheRef.current.get(remoteClient) != null;
+            const cachedMeta = metaCacheRef.current.get(remoteClient);
+            const hasKnownMeta = (placeEntry?.meta !== null && placeEntry?.meta !== undefined) || (cachedMeta !== null && cachedMeta !== undefined);
             targets.push({ key, client: remoteClient, placeEntry, priority: hasKnownMeta ? 1 : 2 });
           }
         }
@@ -1378,9 +1384,9 @@ export function useMultiSpaceSessions({
             });
             return next;
           });
-        } catch (cause: unknown) {
+        } catch (error: unknown) {
           if (controller.signal.aborted || sidebarFilterSigRef.current !== capturedFilterSig) return;
-          if (isPageTokenMismatchError(cause)) {
+          if (isPageTokenMismatchError(error)) {
             const head = await fetchSpaceHead(targetClient, controller.signal, filter, metaCacheRef.current);
             if (controller.signal.aborted || sidebarFilterSigRef.current !== capturedFilterSig) return;
             setSnapshots((prev) => {
@@ -1390,7 +1396,7 @@ export function useMultiSpaceSessions({
             });
             return;
           }
-          throw cause;
+          throw error;
         }
         return;
       }
@@ -1421,9 +1427,9 @@ export function useMultiSpaceSessions({
         });
         return next;
       });
-    } catch (cause: unknown) {
+    } catch (error: unknown) {
       if (controller.signal.aborted) return;
-      throw cause;
+      throw error;
     } finally {
       if (loadMoreControllersRef.current.get(targetSpaceKey) === controller) {
         loadMoreControllersRef.current.delete(targetSpaceKey);

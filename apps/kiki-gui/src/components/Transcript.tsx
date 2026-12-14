@@ -201,6 +201,7 @@ import {
   measureTranscriptRow,
   observeRowMutations,
   reconcileMountedRows,
+  type TranscriptVirtualizer,
 } from './transcriptVirtualizer';
 import {
   DEFAULT_TRANSCRIPT_VIEWPORT_WIDTH,
@@ -3788,6 +3789,7 @@ const TranscriptBody = memo(function TranscriptBody({
     latestUnresolvedCompactionFailureId,
     noticePlacementContext,
     knownAgentIds,
+    invocationTools,
   } = useTimelineRows({
     state,
     blocks,
@@ -3845,7 +3847,6 @@ const TranscriptBody = memo(function TranscriptBody({
       if (block.kind === 'subagent') nestedFolds.see(block.subagentId, stableForest?.byId[block.subagentId]?.status ?? block.status);
     }
   }
-  const invocationTools = useMemo(() => new Map(blocks.filter((block): block is ToolBlock => block.kind === 'tool').map((block) => [block.toolCallId, block])), [blocks]);
   const invocationContext = useMemo(() => ({ callerAgentId: agentId, tools: invocationTools, hasMore: state.hasMoreHistory, loadOlder: onLoadOlder }), [agentId, invocationTools, state.hasMoreHistory, onLoadOlder]);
   // Agent-reference chips read the same task list the delegation cards use,
   // and open a child through the same entry. Read-only surfaces keep the
@@ -4334,6 +4335,14 @@ const TranscriptBody = memo(function TranscriptBody({
     [virtualNodeKeys],
   );
 
+  const olderVirtualLayoutNotifyRef = useRef<(() => void) | null>(null);
+  const handleVirtualizerChangeWithOlder = useCallback(
+    (instance: TranscriptVirtualizer) => {
+      timelineFollow.handleVirtualizerChange(instance);
+      olderVirtualLayoutNotifyRef.current?.();
+    },
+    [timelineFollow.handleVirtualizerChange],
+  );
   const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: virtualNodes.length,
     getScrollElement: () => scrollRef.current,
@@ -4354,7 +4363,7 @@ const TranscriptBody = memo(function TranscriptBody({
     useFlushSync: false,
     directDomUpdates: false,
     scrollToFn: timelineFollow.scrollToFn,
-    onChange: timelineFollow.handleVirtualizerChange,
+    onChange: handleVirtualizerChangeWithOlder,
   });
   // The instance field (not an option), installed before ResizeObserver delivery.
   virtualizerRef.current = virtualizer;
@@ -4426,9 +4435,11 @@ const TranscriptBody = memo(function TranscriptBody({
     abortOlderRequest,
     isOlderInflight,
     isOwningPrepend,
+    notifyVirtualLayoutChange,
   } = olderPagination;
   olderInflightPrependRef.current = isOlderInflight;
   olderOwningPrependRef.current = isOwningPrepend;
+  olderVirtualLayoutNotifyRef.current = notifyVirtualLayoutChange;
 
   const virtualItems = virtualizer.getVirtualItems();
   const virtualTotalSize = virtualizer.getTotalSize();

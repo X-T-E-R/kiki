@@ -587,16 +587,49 @@ describe('header-first projection', () => {
   });
 });
 
-it('bounds random visible text ranges and keeps Unicode boundaries readable', () => {
-  const original = { output: 'a'.repeat(4095) + '😀' + 'b'.repeat(8000) };
-  const ref = boundedEntity(original, { kind: 'frame', id: 'f', turnId: 't', stepId: 's' }).contentRefs![0]!;
-  const first = readContentSegment(original, { ...ref, offset: 0 }, true);
-  expect(first.value).toBe(original.output.slice(0, 4097));
-  expect(jsonBytes(first)).toBeLessThan(8 * 1024);
-  const boundary = readContentSegment(original, { ...ref, offset: 4096 }, true);
-  expect(boundary.ref.offset).toBe(4095);
-  expect((boundary.value as string).startsWith('😀')).toBe(true);
-});
+  it('bounds random visible text ranges and keeps Unicode boundaries readable', () => {
+    const original = { output: 'a'.repeat(4095) + '😀' + 'b'.repeat(8000) };
+    const ref = boundedEntity(original, { kind: 'frame', id: 'f', turnId: 't', stepId: 's' }).contentRefs![0]!;
+    const first = readContentSegment(original, { ...ref, offset: 0 }, true);
+    expect(first.value).toBe(original.output.slice(0, 4097));
+    expect(jsonBytes(first)).toBeLessThan(8 * 1024);
+    const boundary = readContentSegment(original, { ...ref, offset: 4096 }, true);
+    expect(boundary.ref.offset).toBe(4095);
+    expect((boundary.value as string).startsWith('😀')).toBe(true);
+  });
+
+  it('coalesces repeated oversized appends for the same frame within boundedTranscriptOps without losing boundary precision', () => {
+    const baseText = 'a'.repeat(32_768);
+    const appendOps = Array.from({ length: 128 }, (_, index) => ({
+      op: 'append' as const,
+      target: { type: 'frame' as const, turnId: 't1', stepId: 's1', frameId: 'f1' },
+      offset: baseText.length + index * 16,
+      text: 'a'.repeat(16),
+    }));
+    const fullText = baseText + 'a'.repeat(128 * 16);
+    const transcript = new AgentTranscript('main');
+    transcript.apply([
+      { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't1', ordinal: 0, state: 'running', origin: { kind: 'user' } } },
+      { op: 'step.upsert', turnId: 't1', step: { kind: 'step', turnId: 't1', stepId: 's1', ordinal: 0, state: 'running' } },
+      { op: 'frame.upsert', turnId: 't1', stepId: 's1', frame: { kind: 'text', frameId: 'f1', role: 'assistant', text: fullText } },
+    ]);
+    const ops = boundedTranscriptOps(appendOps, transcript);
+    expect(ops).toHaveLength(1);
+    expect(ops[0]?.op).toBe('frame.upsert');
+    expect(Buffer.byteLength(JSON.stringify(ops))).toBeLessThan(24 * 1024);
+    const client = new AgentTranscript('main');
+    client.apply([
+      { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't1', ordinal: 0, state: 'running', origin: { kind: 'user' } } },
+      { op: 'step.upsert', turnId: 't1', step: { kind: 'step', turnId: 't1', stepId: 's1', ordinal: 0, state: 'running' } },
+      ...ops,
+    ]);
+    let hydrated = client.getTurn('t1')!.steps[0]!.frames[0]!;
+    const canonicalFrame = transcript.getTurn('t1')!.steps[0]!.frames[0]!;
+    while (hydrated.contentRefs?.length) {
+      hydrated = applyContentSegment(hydrated, readContentSegment(canonicalFrame, hydrated.contentRefs[0]!));
+    }
+    expect(hydrated.kind === 'text' ? hydrated.text : '').toBe(fullText);
+  });
 
 
 describe('content budgets schedule rather than reject canonical values', () => {

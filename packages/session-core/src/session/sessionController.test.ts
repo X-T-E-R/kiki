@@ -6396,6 +6396,110 @@ describe('SessionController transcript authority', () => {
     controller.close();
   });
 
+  it('applies overlapping coalesced WS frame.upsert [8, 9] after completed or in-flight REST catch-up to seq 8 without losing content or revision', async () => {
+    const mkPreviewOp = (total: number, revision: string) => ({
+      op: 'frame.upsert' as const,
+      turnId: 't1',
+      stepId: 't1.1',
+      frame: {
+        kind: 'text' as const,
+        frameId: 'f1',
+        role: 'assistant' as const,
+        text: 'a'.repeat(16_382),
+        contentRefs: [{
+          source: { kind: 'frame' as const, id: 'f1', turnId: 't1', stepId: 't1.1' },
+          path: ['text'],
+          kind: 'text' as const,
+          offset: 16_382,
+          total,
+          revision,
+        }],
+      },
+    });
+
+    // Order 1: REST catch-up already completed through seq 8, then overlapping coalesced WS [8, 9] arrives.
+    {
+      const { controller, socket, flushAll } = await openTranscriptController();
+      seedTextAgent(controller, 'main', 'f1', 'a'.repeat(16_382));
+      controller.handleTranscript(asTranscriptEvent({
+        type: 'transcript.ops',
+        agent_id: 'main',
+        cursor: { seq: 8, epoch: 'epoch-1' },
+        through_seq: 8,
+        ops: [mkPreviewOp(16_385, 'rev-8')],
+      }));
+      flushAll();
+      expect(controller.getState().contentRefs?.find((ref) => ref.source.id === 'f1')).toMatchObject({
+        total: 16_385,
+        revision: 'rev-8',
+      });
+
+      controller.handleTranscript(asTranscriptEvent({
+        type: 'transcript.ops',
+        agent_id: 'main',
+        cursor: { seq: 8, epoch: 'epoch-1' },
+        through_seq: 9,
+        ops: [mkPreviewOp(16_386, 'rev-9')],
+      }));
+      flushAll();
+      expect(socket.updateTranscriptSince).toHaveBeenLastCalledWith('session_test', 'main', { seq: 9, epoch: 'epoch-1' });
+      expect(controller.getState().contentRefs?.find((ref) => ref.source.id === 'f1')).toMatchObject({
+        total: 16_386,
+        revision: 'rev-9',
+      });
+      controller.close();
+    }
+
+    // Order 2: REST catch-up is still in-flight (resolves to seq 8) while overlapping coalesced WS [8, 9] arrives.
+    {
+      const { controller, client, socket, flushAll } = await openTranscriptController();
+      const held = deferred<CatchupPage>();
+      client.getTranscriptOps.mockImplementation((async () => held.promise) as never);
+      seedTextAgent(controller, 'main', 'f1', 'Hello');
+      // Trigger catch-up via an append gap at seq 7.
+      controller.handleTranscript(asTranscriptEvent({
+        type: 'transcript.ops',
+        agent_id: 'main',
+        cursor: { seq: 7, epoch: 'epoch-1' },
+        through_seq: 7,
+        ops: [{ op: 'append', target: { type: 'frame', turnId: 't1', stepId: 't1.1', frameId: 'f1' }, offset: 99, text: 'X' }],
+      }));
+      flushAll();
+      await waitFor(() => client.getTranscriptOps.mock.calls.length === 1);
+
+      // While catch-up is in-flight, an overlapping coalesced WS frame [8, 9] arrives.
+      controller.handleTranscript(asTranscriptEvent({
+        type: 'transcript.ops',
+        agent_id: 'main',
+        cursor: { seq: 8, epoch: 'epoch-1' },
+        through_seq: 9,
+        ops: [mkPreviewOp(16_386, 'rev-9')],
+      }));
+      flushAll();
+
+      // REST catch-up resolves through seq 8 (total 16_385, rev-8).
+      held.resolve({
+        session_id: 'session_test',
+        agent_id: 'main',
+        epoch: 'epoch-1',
+        through_seq: 8,
+        complete: true,
+        batches: [{ seq: 8, ops: [mkPreviewOp(16_385, 'rev-8')] }],
+      });
+      await waitFor(() => {
+        flushAll();
+        const ref = controller.getState().contentRefs?.find((entry) => entry.source.id === 'f1');
+        return ref?.total === 16_386 && ref?.revision === 'rev-9';
+      });
+      expect(socket.updateTranscriptSince).toHaveBeenLastCalledWith('session_test', 'main', { seq: 9, epoch: 'epoch-1' });
+      expect(controller.getState().contentRefs?.find((ref) => ref.source.id === 'f1')).toMatchObject({
+        total: 16_386,
+        revision: 'rev-9',
+      });
+      controller.close();
+    }
+  });
+
   type CatchupPage = {
     session_id: string; agent_id: string; epoch: string;
     batches: readonly { readonly seq: number; readonly ops: readonly unknown[] }[];

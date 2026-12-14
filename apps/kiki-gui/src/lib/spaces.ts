@@ -102,11 +102,12 @@ export function useSpaces(client: KikiClient | null) {
  * desktop builds without spaces have no statuses, and every space reads cold.
  */
 export function useSpaceStatuses(host: HostAdapter, enabled = true) {
+  const isEnabled = enabled && host.spaceStatuses !== undefined;
   return useQuery({
     queryKey: spaceKeys.statuses(),
     queryFn: async (): Promise<readonly DesktopSpaceStatus[]> => (await host.spaceStatuses?.()) ?? [],
-    enabled: enabled && host.spaceStatuses !== undefined,
-    refetchInterval: 5_000,
+    enabled: isEnabled,
+    refetchInterval: isEnabled ? 5_000 : false,
     staleTime: 4_000,
   });
 }
@@ -170,7 +171,7 @@ export function suggestSpacePath(mainPath: string, name: string): string {
   const trimmed = mainPath.replace(/[\\/]+$/, '');
   const parent = trimmed.slice(0, Math.max(trimmed.lastIndexOf('\\'), trimmed.lastIndexOf('/')));
   const slug = name.trim().toLowerCase().normalize('NFKD')
-    .replace(/[^\p{Letter}\p{Number}]+/gu, '-').replace(/^-+|-+$/g, '') || 'space';
+    .replaceAll(/[^\p{Letter}\p{Number}]+/gu, '-').replaceAll(/^-+|-+$/g, '') || 'space';
   return `${parent === '' ? trimmed : parent}${sep}.kiki-spaces${sep}${slug}`;
 }
 
@@ -225,5 +226,5 @@ export function spaceOverrides(origins: ConfigOrigins | undefined): SpaceOverrid
       rows.push({ domain, keyPath, label: [domain, ...keyPath].join('.') });
     }
   }
-  return rows.sort((left, right) => left.label.localeCompare(right.label));
+  return rows.toSorted((left, right) => left.label.localeCompare(right.label));
 }
