@@ -9,6 +9,7 @@ import {
 } from '../rest/message';
 import {
   promptAbortResponseSchema,
+  promptHoldRequestSchema,
   promptItemSchema,
   promptListResponseSchema,
   promptMoveRequestSchema,
@@ -275,8 +276,23 @@ describe('skill activation & message REST schemas', () => {
     ).toMatchObject({ model: 'example-model', plan_mode: true, expected_cursor });
 
     expect(
-      editMessageRequestSchema.safeParse({ content: [{ type: 'thinking', thinking: 'hidden' }], expected_cursor }).success,
-    ).toBe(false);
+      editMessageRequestSchema.parse({
+        content: [
+          { type: 'text', text: 'voice follow-up' },
+          { type: 'audio', source: { kind: 'file', file_id: 'file_audio_1' }, name: 'voice.ogg', media_type: 'audio/ogg' },
+        ],
+        expected_cursor,
+      }).content,
+    ).toHaveLength(2);
+    for (const nonEditable of [
+      { type: 'thinking', thinking: 'hidden' },
+      { type: 'tool_use', id: 'tc_1', name: 'Read', input: {} },
+      { type: 'tool_result', tool_use_id: 'tc_1', content: 'ok' },
+    ]) {
+      expect(
+        editMessageRequestSchema.safeParse({ content: [nonEditable], expected_cursor }).success,
+      ).toBe(false);
+    }
     expect(regenerateMessageRequestSchema.safeParse({}).success).toBe(false);
     const addressed = { expected_cursor, agent_id: 'branch' };
     expect(regenerateMessageRequestSchema.safeParse(addressed).success).toBe(false);
@@ -326,5 +342,29 @@ describe('skill activation & message REST schemas', () => {
       },
       cause: 'socket hang up (code=ECONNRESET)',
     });
+  });
+
+  it('validates optional expected_revision on replace and owner_id on hold', () => {
+    expect(
+      promptReplaceRequestSchema.parse({
+        content: [{ type: 'text', text: 'edited' }],
+        expected_revision: 2,
+      }),
+    ).toEqual({
+      content: [{ type: 'text', text: 'edited' }],
+      expected_revision: 2,
+    });
+    expect(
+      promptReplaceRequestSchema.safeParse({
+        content: [{ type: 'text', text: 'edited' }],
+        expected_revision: -1,
+      }).success,
+    ).toBe(false);
+    expect(promptHoldRequestSchema.parse({ held: true, owner_id: 'tab-1' })).toEqual({
+      held: true,
+      owner_id: 'tab-1',
+    });
+    expect(promptHoldRequestSchema.safeParse({ held: true, owner_id: '' }).success).toBe(false);
+    expect(promptHoldRequestSchema.safeParse({ held: true, owner_id: 'x'.repeat(129) }).success).toBe(false);
   });
 });

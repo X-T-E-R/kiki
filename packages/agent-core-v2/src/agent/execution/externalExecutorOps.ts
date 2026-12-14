@@ -233,11 +233,20 @@ export const externalExecutorKey = defineState(
   }))
   .on(ContextUndo, (state, event) => {
     const sessionRef = state.sessionRef;
-    if (typeof sessionRef?.ref['threadId'] !== 'string') return;
-    const pending = sessionRef.ref['kikiPendingUndoCount'];
-    return { ...state, sessionRef: { ...sessionRef, ref: { ...sessionRef.ref,
-      kikiPendingUndoCount: (typeof pending === 'number' ? pending : 0) + event.count,
-    } } };
+    if (typeof sessionRef?.ref['threadId'] === 'string') {
+      const pending = sessionRef.ref['kikiPendingUndoCount'];
+      return { ...state, sessionRef: { ...sessionRef, ref: { ...sessionRef.ref,
+        kikiPendingUndoCount: (typeof pending === 'number' ? pending : 0) + event.count,
+      } } };
+    }
+    if (typeof sessionRef?.ref['sessionId'] === 'string') {
+      const pending = sessionRef.ref['kikiPendingUndoCount'];
+      return { ...state, sessionRef: { ...sessionRef, ref: { ...sessionRef.ref,
+        kikiPendingUndoCount: (typeof pending === 'number' ? pending : 0) + event.count,
+        kikiUndoInvalidatedSessionId: sessionRef.ref['sessionId'],
+      } } };
+    }
+    return;
   })
   .on(ExecutorAuthObserved, (state, event) => ({ ...state, auth: executorAuthObservationSchema.parse(event) }))
   .on(ExecutorTurnMetadata, () => {})

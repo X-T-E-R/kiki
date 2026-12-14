@@ -12,6 +12,7 @@
 import { z } from 'zod';
 
 import {
+  audioContentSchema,
   fileContentSchema,
   imageContentSchema,
   messageRoleSchema,
@@ -43,6 +44,7 @@ export type GetMessageResponse = z.infer<typeof getMessageResponseSchema>;
 export const editableMessageContentSchema = /* @__PURE__ */ z.discriminatedUnion('type', [
   textContentSchema,
   imageContentSchema,
+  audioContentSchema,
   videoContentSchema,
   fileContentSchema,
 ]);

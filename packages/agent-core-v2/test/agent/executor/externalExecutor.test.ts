@@ -34,6 +34,7 @@ import { SyncDescriptor } from '#/_base/di/descriptors';
 import { TestInstantiationService } from '#/_base/di/test';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
+import { ContextUndo } from '#/agent/contextMemory/contextEvents';
 import { IAgentContextInjectorService } from '#/agent/contextInjector/contextInjector';
 import type { ContextMessage } from '#/agent/contextMemory/types';
 import { IAgentExecutionService } from '#/agent/execution/execution';
@@ -3792,6 +3793,66 @@ describe('Antigravity native ACP execution', () => {
       await harness.session.shutdown();
       database.close();
       await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it('invalidates ACP remote sessionId on ContextUndo and opens a fresh session with surviving-prefix handoff instead of resuming', async () => {
+    const fold = externalExecutorKey.replayable.folds.get(ContextUndo)!;
+    const acpBefore = {
+      executorId: 'example-acp',
+      descriptorRevision: 'r1',
+      sessionEpoch: 2,
+      sessionRef: { executorId: 'example-acp', version: 1, ref: { sessionId: 'remote-stale' } },
+      profileDeliveredSessionId: 'remote-stale',
+    };
+    const acpAfter = fold(acpBefore, new ContextUndo({ count: 1 }), {} as never);
+    if (acpAfter === undefined) throw new Error('expected folded ACP state');
+    expect(acpAfter.sessionRef?.ref).toEqual({
+      sessionId: 'remote-stale',
+      kikiPendingUndoCount: 1,
+      kikiUndoInvalidatedSessionId: 'remote-stale',
+    });
+
+    const codexBefore = {
+      executorId: 'codex-app-server',
+      descriptorRevision: 'r1',
+      sessionEpoch: 2,
+      sessionRef: { executorId: 'codex-app-server', version: 1, ref: { threadId: 'thread-1' } },
+    };
+    const codexAfter = fold(codexBefore, new ContextUndo({ count: 2 }), {} as never);
+    expect(codexAfter?.sessionRef?.ref).toEqual({
+      threadId: 'thread-1',
+      kikiPendingUndoCount: 2,
+    });
+
+    const harness = createHarness({
+      history: [
+        { role: 'user', content: [{ type: 'text', text: 'surviving question' }], toolCalls: [] },
+        { role: 'assistant', content: [{ type: 'text', text: 'surviving answer' }], toolCalls: [] },
+      ],
+      prior: {
+        executorId: acpAfter.executorId,
+        descriptorRevision: acpAfter.descriptorRevision,
+        sessionEpoch: acpAfter.sessionEpoch,
+        sessionRef: acpAfter.sessionRef,
+        profileDeliveredSessionId: acpAfter.profileDeliveredSessionId,
+      },
+      approval: async () => ({ decision: 'rejected', selectedOptionId: 'reject' }),
+    });
+    try {
+      const run = await harness.session.run({ kind: 'prompt', prompt: 'edited follow-up' }, { signal: new AbortController().signal });
+      await run.completion;
+      expect(harness.opens).toHaveLength(1);
+      expect(harness.opens[0]?.sessionRef).toBeUndefined();
+      expect(harness.opens[0]?.requireResume).toBe(false);
+      const firstPromptText = JSON.stringify(harness.starts[0]?.prompt ?? []);
+      expect(firstPromptText).toContain('surviving question');
+      expect(firstPromptText).toContain('surviving answer');
+      expect(firstPromptText).toContain('edited follow-up');
+      expect(harness.state.get(externalExecutorKey).sessionRef?.ref['sessionId']).toBe('remote-2');
+      expect(harness.state.get(externalExecutorKey).sessionRef?.ref['kikiUndoInvalidatedSessionId']).toBeUndefined();
+    } finally {
+      await harness.session.shutdown();
     }
   });
 });

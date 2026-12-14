@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 
 import {
+  DEFAULT_AGENT_PROFILE_NAME,
   Error2,
   ErrorCodes,
   IAgentActivityView,
@@ -11,17 +12,21 @@ import {
   IAgentLifecycleService,
   IAgentProfileService,
   IAgentPromptService,
+  IConfigService,
   IEventService,
   ISessionActivityView,
+  ISessionAgentProfileCatalog,
   ISessionHistoryMutationService,
   ISessionInteractionService,
   ISessionMetadata,
   MAIN_AGENT_ID,
   applyPromptMetadataUpdate,
   bundledSkillActivations,
+  followSessionLifecycles,
   isUndoAnchor,
   promptMetadataTextFromContentParts,
   promptRetryFor,
+  toErrorPayload,
   type PromptRetryReceipt,
   type ContextMessage,
   type IAgentScopeHandle,
@@ -29,6 +34,10 @@ import {
   type PromptHandle,
   type Scope,
 } from '@kiki/agent-core-v2';
+import { IAgentExecutorRegistry } from '@kiki/agent-core-v2/app/agentExecutor/agentExecutor';
+import { onUnexpectedError } from '@kiki/agent-core-v2/_base/errors/unexpectedError';
+import { externalExecutorKey, externalStateForGeneration } from '@kiki/agent-core-v2/agent/execution/externalExecutorOps';
+import { IAgentStateService } from '@kiki/agent-core-v2/agent/state/agentState';
 import { validatePromptRuntimeControls } from '@kiki/agent-core-v2/agent/prompt/runtimeControls';
 
 import type { EditMessageRequest, RegenerateMessageRequest, PromptExecutionOverrides, PromptSubmission } from '@kiki/protocol';
@@ -65,7 +74,104 @@ export async function regenerateMessage(
   return rewriteMessage(deps, session, agent, targetMessageId, body);
 }
 
+interface PendingRewriteReconcile {
+  readonly sessionId: string;
+  readonly agentId: string;
+  readonly action: 'edit_resend' | 'regenerate';
+  readonly targetMessageId: string;
+  readonly branch: boolean;
+  readonly replacement: ContextMessage;
+  metadataUpdated: boolean;
+  transcriptReconciled: boolean;
+  transcriptRefreshed: boolean;
+  historyCursor?: { seq: number; epoch: string };
+  resyncBroadcast: boolean;
+}
+
+const pendingRewriteReconciles = new WeakMap<Scope, Map<string, PendingRewriteReconcile>>();
+const pendingRewriteLifecycleScopes = new WeakSet<Scope>();
+
+function reconcileKey(sessionId: string, agentId: string, operationId: string): string {
+  return `${sessionId}\0${agentId}\0${operationId}`;
+}
+
+function getPendingReconcileMap(core: Scope): Map<string, PendingRewriteReconcile> {
+  if (!pendingRewriteLifecycleScopes.has(core)) {
+    pendingRewriteLifecycleScopes.add(core);
+    followSessionLifecycles(core.accessor, (service) => service.onDidCloseSession(({ sessionId }) => {
+      const map = pendingRewriteReconciles.get(core);
+      if (map === undefined) return;
+      const prefix = `${sessionId}\0`;
+      for (const key of map.keys()) {
+        if (key.startsWith(prefix)) map.delete(key);
+      }
+    }));
+  }
+  let map = pendingRewriteReconciles.get(core);
+  if (map === undefined) {
+    map = new Map();
+    pendingRewriteReconciles.set(core, map);
+  }
+  return map;
+}
+
+async function completePostCommitReconcile(
+  deps: MessageActionDeps,
+  session: ISessionScopeHandle,
+  pending: PendingRewriteReconcile,
+): Promise<boolean> {
+  if (!pending.metadataUpdated) {
+    await updateLastPrompt(deps.core, session, pending.replacement);
+    pending.metadataUpdated = true;
+  }
+  let justReconciled = false;
+  if (!pending.transcriptReconciled) {
+    const reconciled = await deps.transcriptService.reconcileAfterRewrite(pending.sessionId, pending.agentId);
+    if (reconciled) {
+      pending.transcriptReconciled = true;
+      justReconciled = true;
+    }
+  }
+  if (!pending.transcriptRefreshed || justReconciled) {
+    deps.broadcaster.refreshTranscriptAfterHistoryRewrite(pending.sessionId, pending.agentId);
+    pending.transcriptRefreshed = true;
+  }
+  if (pending.historyCursor === undefined) {
+    pending.historyCursor = await deps.broadcaster.publishHistoryRewritten(
+      pending.sessionId,
+      pending.action,
+      pending.targetMessageId,
+      pending.agentId,
+    );
+  }
+  if (!pending.resyncBroadcast) {
+    deps.broadcaster.broadcastHistoryResync(pending.sessionId, pending.historyCursor);
+    pending.resyncBroadcast = true;
+  }
+  return pending.metadataUpdated && pending.transcriptReconciled && pending.transcriptRefreshed && pending.historyCursor !== undefined && pending.resyncBroadcast;
+}
+
+async function repairPendingReconcile(
+  deps: MessageActionDeps,
+  session: ISessionScopeHandle,
+  agentId: string,
+  operationId: string,
+): Promise<void> {
+  const map = pendingRewriteReconciles.get(deps.core);
+  const key = reconcileKey(session.id, agentId, operationId);
+  const pending = map?.get(key);
+  if (pending === undefined) return;
+  try {
+    const complete = await completePostCommitReconcile(deps, session, pending);
+    if (complete && map?.get(key) === pending) map.delete(key);
+  } catch (error) {
+    onUnexpectedError(error);
+  }
+}
+
 export async function replayMessageOperation(
+  deps: MessageActionDeps,
+  session: ISessionScopeHandle,
   agent: IAgentScopeHandle,
   targetMessageId: string,
   body: EditMessageRequest | RegenerateMessageRequest,
@@ -74,7 +180,17 @@ export async function replayMessageOperation(
   if (body.operation_id === undefined) return undefined;
   const prompt = agent.accessor.get(IAgentPromptService);
   const receipt = await promptRetryFor(prompt).lookup(body.operation_id, actionFingerprint(action, targetMessageId, body));
-  return receipt === undefined ? undefined : replayHandle(prompt, body.operation_id, receipt);
+  if (receipt === undefined) return undefined;
+  const key = reconcileKey(session.id, agent.id, body.operation_id);
+  if (pendingRewriteReconciles.get(deps.core)?.has(key) === true) {
+    const lease = await session.accessor.get(ISessionHistoryMutationService).acquire();
+    try {
+      await repairPendingReconcile(deps, session, agent.id, body.operation_id);
+    } finally {
+      lease.dispose();
+    }
+  }
+  return replayHandle(prompt, body.operation_id, receipt);
 }
 
 async function rewriteMessage(
@@ -92,7 +208,10 @@ async function rewriteMessage(
   const lease = await session.accessor.get(ISessionHistoryMutationService).acquire();
   try {
     const receipt = await promptRetryFor(prompt).lookup(id, fingerprint);
-    if (receipt !== undefined) return await replayHandle(prompt, id, receipt);
+    if (receipt !== undefined) {
+      await repairPendingReconcile(deps, session, agent.id, id);
+      return await replayHandle(prompt, id, receipt);
+    }
     if (prompt.lookup(id) !== undefined) throw new Error2(ErrorCodes.PROMPT_ID_CONFLICT, 'This operation ID is already in use.');
     await ensurePromptAuthReady(session, agent.accessor, body);
     const branch = agent.id !== MAIN_AGENT_ID;
@@ -112,6 +231,7 @@ async function rewriteMessage(
     const userMessageId = original.id ?? userEntry.message.id;
     const execution = await prepareExecutionOverrides(agent, body);
     validatePromptRuntimeControls(agent.accessor, execution);
+    await assertRewriteLaunchPrerequisites(session, agent, body);
     let { origin, content } = original;
     if (resolvedContent !== undefined) {
       const input = contentToCoreParts(resolvedContent);
@@ -123,22 +243,34 @@ async function rewriteMessage(
       content = [...original.content.slice(0, bundledSkillActivations(origin).length), ...input];
     }
     const replacement: ContextMessage = { ...original, id: userMessageId, origin, source: undefined, content };
-    await prompt.enqueue({
+    const key = reconcileKey(session.id, agent.id, id);
+    const handle = await prompt.enqueue({
       id, userMessageId, message: replacement, retryFingerprint: fingerprint,
       execution, deferredDisabledTools: body.disabled_tools,
       historyMutationLease: lease, alreadyMaterialized: true, parentReceiptManaged: branch,
       commitHistoryRewrite: async (record) => {
         await agent.accessor.get(IAgentConversationUndoService).undo(turns, lease, record);
-        if (!branch) await updateLastPrompt(deps.core, session, replacement);
-        await deps.transcriptService.reconcileAfterRewrite(session.id, agent.id);
-        deps.broadcaster.refreshTranscriptAfterHistoryRewrite(session.id, agent.id);
-        const cursor = await deps.broadcaster.publishHistoryRewritten(session.id, action, targetMessageId, agent.id);
-        deps.broadcaster.broadcastHistoryResync(session.id, cursor);
+        const pending: PendingRewriteReconcile = {
+          sessionId: session.id,
+          agentId: agent.id,
+          action,
+          targetMessageId,
+          branch,
+          replacement,
+          metadataUpdated: branch,
+          transcriptReconciled: false,
+          transcriptRefreshed: false,
+          resyncBroadcast: false,
+        };
+        const map = getPendingReconcileMap(deps.core);
+        map.set(key, pending);
+        const complete = await completePostCommitReconcile(deps, session, pending);
+        if (complete && map.get(key) === pending) map.delete(key);
       },
     });
     const accepted = await promptRetryFor(prompt).lookup(id, fingerprint);
     if (accepted === undefined) throw new Error2(ErrorCodes.INTERNAL, 'History rewrite receipt is missing.');
-    return await replayHandle(prompt, id, accepted);
+    return normalizeRewriteHandle(prompt, id, handle, accepted);
   } finally {
     lease.dispose();
   }
@@ -149,7 +281,169 @@ async function replayHandle(prompt: IAgentPromptService, id: string, receipt: Pr
   const handle = await prompt.enqueue({ id, userMessageId: receipt.userMessageId, message: receipt.message,
     execution: receipt.execution, deferredDisabledTools: receipt.deferredDisabledTools,
     appendTiming: receipt.appendTiming, alreadyMaterialized: true });
-  return { ...handle, state: 'pending', createdAt: receipt.createdAt, appendTiming: receipt.appendTiming, revision: receipt.revision };
+  return normalizeRewriteHandle(prompt, id, handle, receipt);
+}
+
+function normalizeRewriteHandle(
+  prompt: IAgentPromptService,
+  id: string,
+  handle: PromptHandle,
+  receipt: PromptRetryReceipt,
+): PromptHandle {
+  const lookup = prompt.lookup(id);
+  const preLaunchTerminal =
+    (handle.state === 'failed' || handle.state === 'cancelled') && lookup?.turnId === undefined;
+  if (preLaunchTerminal) {
+    const terminalResult = lookup?.terminal?.result;
+    const error = handle.error ?? (terminalResult?.type === 'failed' && terminalResult.error !== undefined
+      ? toErrorPayload(terminalResult.error)
+      : undefined);
+    return {
+      ...handle,
+      error,
+      createdAt: receipt.createdAt,
+      appendTiming: receipt.appendTiming,
+      revision: receipt.revision,
+    };
+  }
+  if (handle.state === 'blocked') {
+    return {
+      ...handle,
+      createdAt: receipt.createdAt,
+      appendTiming: receipt.appendTiming,
+      revision: receipt.revision,
+    };
+  }
+  const state = receipt.status === 'running' ? 'running' : 'pending';
+  return {
+    ...handle,
+    state,
+    createdAt: receipt.createdAt,
+    appendTiming: receipt.appendTiming,
+    revision: receipt.revision,
+  };
+}
+
+async function assertRewriteLaunchPrerequisites(
+  session: ISessionScopeHandle,
+  agent: IAgentScopeHandle,
+  overrides: PromptExecutionOverrides,
+): Promise<void> {
+  const profile = agent.accessor.get(IAgentProfileService);
+  const binding = profile.data();
+  const config = agent.accessor.get(IConfigService);
+  const defaultModel = nonEmptyString(config.get<string>('defaultModel'));
+  const concreteThinking = typeof overrides.thinking === 'string' ? overrides.thinking : undefined;
+
+  let effectiveExecutor = binding.executorId ?? 'native';
+  if (overrides.execution !== undefined) {
+    effectiveExecutor = overrides.execution.executor;
+    if (effectiveExecutor === 'native') {
+      const requestedModel = nonEmptyString(overrides.model) ?? nonEmptyString(overrides.execution.overrides?.model ?? undefined);
+      let profileModel: string | undefined;
+      let hasEndpoint = false;
+      if (overrides.execution.profile_file !== undefined) {
+        const selected = await profile.resolveFile(overrides.execution.profile_file);
+        profileModel = nonEmptyString(selected.modelAlias);
+        hasEndpoint = selected.endpoint !== undefined;
+      } else if (overrides.execution.profile !== undefined) {
+        const catalog = session.accessor.get(ISessionAgentProfileCatalog);
+        await catalog.ready;
+        const selected = overrides.execution.profile === DEFAULT_AGENT_PROFILE_NAME
+          ? catalog.getDefault()
+          : catalog.get(overrides.execution.profile);
+        if (selected === undefined) {
+          throw new Error2(ErrorCodes.REQUEST_INVALID, `Unknown agent profile: "${overrides.execution.profile}"`);
+        }
+        profileModel = nonEmptyString(selected.modelAlias);
+        hasEndpoint = selected.endpoint !== undefined;
+      } else if ((binding.executorId ?? 'native') === 'native') {
+        profileModel = nonEmptyString(binding.modelAlias);
+        hasEndpoint = binding.endpoint !== undefined;
+      }
+      if (requestedModel === undefined && profileModel === undefined && !hasEndpoint && defaultModel === undefined) {
+        throw new Error2(ErrorCodes.MODEL_NOT_CONFIGURED, 'No model is configured for this rewrite request.');
+      }
+    }
+  } else if (overrides.profile !== undefined && overrides.profile !== binding.profileName) {
+    const catalog = session.accessor.get(ISessionAgentProfileCatalog);
+    await catalog.ready;
+    const selected = overrides.profile === DEFAULT_AGENT_PROFILE_NAME
+      ? catalog.getDefault()
+      : catalog.get(overrides.profile);
+    if (selected === undefined) {
+      throw new Error2(ErrorCodes.REQUEST_INVALID, `Unknown agent profile: "${overrides.profile}"`);
+    }
+    effectiveExecutor = selected.executor ?? 'native';
+    if (
+      effectiveExecutor === 'native' &&
+      nonEmptyString(overrides.model) === undefined &&
+      nonEmptyString(selected.modelAlias) === undefined &&
+      selected.endpoint === undefined &&
+      defaultModel === undefined
+    ) {
+      throw new Error2(ErrorCodes.MODEL_NOT_CONFIGURED, `No model is configured for profile "${selected.name}".`);
+    }
+  } else if (effectiveExecutor === 'native') {
+    const boundModel = nonEmptyString(binding.modelAlias);
+    const requestedModel = nonEmptyString(overrides.model);
+    if (boundModel === undefined && binding.endpoint === undefined && requestedModel === undefined) {
+      let defaultProfileModel: string | undefined;
+      let defaultProfileEndpoint = false;
+      if (binding.profileName === undefined) {
+        const catalog = session.accessor.get(ISessionAgentProfileCatalog);
+        await catalog.ready;
+        const selected = catalog.getDefault();
+        if ((selected.executor ?? 'native') !== 'native') {
+          effectiveExecutor = selected.executor!;
+        } else {
+          defaultProfileModel = nonEmptyString(selected.modelAlias);
+          defaultProfileEndpoint = selected.endpoint !== undefined;
+        }
+      }
+      if (effectiveExecutor === 'native' && defaultProfileModel === undefined && !defaultProfileEndpoint && defaultModel === undefined) {
+        throw new Error2(ErrorCodes.MODEL_NOT_CONFIGURED, 'No model is configured for this agent.');
+      }
+    }
+    if (effectiveExecutor === 'native' && boundModel === undefined && (requestedModel !== undefined || concreteThinking !== undefined)) {
+      const validation = profile.validateBinding({ modelAlias: requestedModel, thinkingEffort: concreteThinking });
+      if (!validation.ok) throw new Error2(ErrorCodes.REQUEST_INVALID, validation.diagnostic);
+    }
+  }
+
+  if (effectiveExecutor !== 'native') {
+    const externalState = externalStateForGeneration(
+      agent.accessor.get(IAgentStateService).get(externalExecutorKey),
+      binding.execution?.generation,
+    );
+    const sessionRef = externalState.sessionRef;
+    const hasRemoteAcpSession = typeof sessionRef?.ref['sessionId'] === 'string' && sessionRef.ref['sessionId'].length > 0;
+    const alreadyInvalidated =
+      sessionRef?.ref['copiedIdentity'] === true ||
+      sessionRef?.ref['kikiPoisonedSessionId'] === sessionRef?.ref['sessionId'] ||
+      sessionRef?.ref['kikiUndoInvalidatedSessionId'] === sessionRef?.ref['sessionId'];
+    if (hasRemoteAcpSession && !alreadyInvalidated) {
+      const registry = agent.accessor.get(IAgentExecutorRegistry);
+      const protocol = registry.get(effectiveExecutor)?.protocol ?? registry.get(externalState.executorId ?? '')?.protocol;
+      if (protocol !== 'codex-app-server') {
+        throw new Error2(
+          ErrorCodes.SESSION_UNDO_UNAVAILABLE,
+          'History rewrite is not supported for this ACP session because its remote session cannot be rewound.',
+          {
+            details: {
+              reason: 'external_executor_rewind_unsupported',
+              executor_id: effectiveExecutor,
+              protocol: protocol ?? 'acp-v1',
+            },
+          },
+        );
+      }
+    }
+  }
+}
+
+function nonEmptyString(value: string | undefined): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value : undefined;
 }
 
 function actionFingerprint(action: string, target: string, body: EditMessageRequest | RegenerateMessageRequest): string {

@@ -12,8 +12,10 @@ import {
   ICpuWorkerService,
   IFileSystemStorageService,
   IQueryStore,
+  ISessionContext,
   ISessionIndex,
   ISessionManager,
+  ISessionMetadata,
   IWireService,
   MAIN_AGENT_ID,
   createContextTranscriptReducer,
@@ -245,10 +247,12 @@ export async function loadMessageHistoryEntries(
   sessionId: string,
   target?: IAgentScopeHandle,
 ): Promise<readonly MessageHistoryEntry[]> {
-  const summary = await core.accessor.get(ISessionIndex).get(sessionId);
-  if (summary === undefined) throw new SessionNotFoundError(sessionId);
   const live = core.accessor.get(ISessionManager).get(sessionId);
   if (live !== undefined || target !== undefined) {
+    const createdAt = live !== undefined
+      ? (await live.accessor.get(ISessionMetadata).read()).createdAt
+      : (await core.accessor.get(ISessionIndex).get(sessionId))?.createdAt;
+    if (createdAt === undefined) throw new SessionNotFoundError(sessionId);
     const agent = target ?? live?.accessor.get(IAgentLifecycleService).get(MAIN_AGENT_ID);
     if (agent === undefined) return [];
     const transcript = await readTranscript(core, agent);
@@ -256,16 +260,18 @@ export async function loadMessageHistoryEntries(
     const merged = mergeLiveTail(transcript, history);
     let previousMs = Number.NEGATIVE_INFINITY;
     return merged.messages.map((contextMessage, index) => {
-      const baseMs = merged.times[index] ?? summary.createdAt + index;
+      const baseMs = merged.times[index] ?? createdAt + index;
       const createdAtMs = Math.max(previousMs + 1, baseMs);
       previousMs = createdAtMs;
       return {
         index,
         contextMessage,
-        message: toProtocolMessage(sessionId, index, contextMessage, summary.createdAt, createdAtMs),
+        message: toProtocolMessage(sessionId, index, contextMessage, createdAt, createdAtMs),
       };
     });
   }
+  const summary = await core.accessor.get(ISessionIndex).get(sessionId);
+  if (summary === undefined) throw new SessionNotFoundError(sessionId);
   const history = await loadColdMessageHistory(core, sessionId, summary);
   try {
     let previousMs = Number.NEGATIVE_INFINITY;
@@ -497,7 +503,8 @@ async function refreshMessageHistoryCacheNow(
   const state = messageHistoryCacheState(core);
   const generation = state.generation;
   const contextMessages = agent.accessor.get(IAgentContextMemoryService).get();
-  const existing = state.cache.get(sessionId) ?? await loadSpilledMessageHistory(core, sessionId);
+  const ephemeral = core.accessor.get(ISessionManager).get(sessionId)?.accessor.get(ISessionContext).ephemeral === true;
+  const existing = state.cache.get(sessionId) ?? (ephemeral ? undefined : await loadSpilledMessageHistory(core, sessionId));
   let entry: MessageHistoryCacheEntry;
   if (existing === undefined || existing.coldMtimeMs !== undefined) {
     entry = await rebuildMessageHistoryCache(core, agent, contextMessages, sessionCreatedAtMs, signal);
@@ -518,7 +525,9 @@ async function refreshMessageHistoryCacheNow(
   }
   signal?.throwIfAborted();
   const admission = admitMessageHistoryCacheEntry(state, sessionId, entry, generation);
-  await persistSpilledMessageHistory(core, sessionId, entry, admission === 'spill');
+  if (!ephemeral) {
+    await persistSpilledMessageHistory(core, sessionId, entry, admission === 'spill');
+  }
   return entry;
 }
 

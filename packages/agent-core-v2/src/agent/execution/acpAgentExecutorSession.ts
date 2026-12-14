@@ -405,8 +405,10 @@ export class AcpAgentExecutorSession implements AgentExecutorSession {
       this.context.descriptor.id, this.context.descriptor.version, negotiated, this.context.descriptor.registryRevision,
     );
     const poisonedPrior = isPoisonedSessionRef(prior.sessionRef);
+    const undoInvalidatedPrior = isUndoInvalidatedSessionRef(prior.sessionRef);
     const handoff = (prior.sessionRef?.ref['copiedIdentity'] === true ||
         poisonedPrior ||
+        undoInvalidatedPrior ||
         this.context.binding.execution === undefined || sessionOptions.allowRetiredSessionFallback === true) &&
         opened.mode === 'new' && prior.sessionRef !== undefined
       ? buildHandoff(this.#memory.get())
@@ -2019,6 +2021,13 @@ function isPoisonedSessionRef(ref: ExecutorSessionRefEnvelope | undefined): bool
   return sessionId !== undefined && ref?.ref['kikiPoisonedSessionId'] === sessionId;
 }
 
+function isUndoInvalidatedSessionRef(ref: ExecutorSessionRefEnvelope | undefined): boolean {
+  const sessionId = sessionIdFromState(ref);
+  if (sessionId === undefined) return false;
+  const pending = ref?.ref['kikiPendingUndoCount'];
+  return ref?.ref['kikiUndoInvalidatedSessionId'] === sessionId || (typeof pending === 'number' && pending > 0);
+}
+
 function isAntigravityAutoEditSafeKind(kind: AcpPermissionRequest['toolCall']['kind']): boolean {
   return kind === 'edit' || kind === 'read' || kind === 'search' || kind === 'fetch';
 }
@@ -2062,7 +2071,11 @@ function originalRemoteResumeFields(
   broken = false,
   reusable = agentExecutorBindingMatches(binding, state.bindingFingerprint),
 ): { readonly sessionRef: ExecutorSessionRefEnvelope | undefined; readonly requireResume: boolean } {
-  if (state.sessionRef?.ref['copiedIdentity'] === true || isPoisonedSessionRef(state.sessionRef)) {
+  if (
+    state.sessionRef?.ref['copiedIdentity'] === true ||
+    isPoisonedSessionRef(state.sessionRef) ||
+    isUndoInvalidatedSessionRef(state.sessionRef)
+  ) {
     return { sessionRef: undefined, requireResume: false };
   }
   const homeMatches = sameLaunchHome(state.sessionRef, descriptor);

@@ -637,10 +637,12 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
       files: core.accessor.get(IHostFileSystem),
       workers: cpuWorkers,
     });
-    const sessionScope = sessionScopeOf(
-      workspacePersistenceScope(core.accessor.get(IBootstrapService).scope('sessions'), workspaceId),
-      session_id,
-    );
+    const sessionScope = live !== undefined
+      ? live.accessor.get(ISessionContext).scope()
+      : sessionScopeOf(
+          workspacePersistenceScope(core.accessor.get(IBootstrapService).scope('sessions'), workspaceId),
+          session_id,
+        );
     return withReplyCloseSignal(
       reply,
       async (signal) => {
@@ -1428,10 +1430,17 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
           }
           const queued = prompt.list().pending.find((entry) => entry.id === parsed.id);
           if (queued === undefined) throw new Error2(ErrorCodes.PROMPT_NOT_FOUND, `prompt ${parsed.id} is not replaceable`);
+          if (body.expected_revision !== undefined && queued.revision !== body.expected_revision) {
+            throw new Error2(ErrorCodes.REQUEST_INVALID, `prompt ${parsed.id} revision changed`, {
+              details: { expected_revision: body.expected_revision, current_revision: queued.revision },
+            });
+          }
           preparedMedia = await withReplyCloseSignal(reply, (signal) => prepareReplacementMedia(
             core, session, agent, transcriptService, body.content, signal, queued.execution?.model,
           ));
-          const handle = prompt.replace(parsed.id, contentToCoreParts(preparedMedia.content), body.replace_attachments);
+          const handle = body.expected_revision === undefined
+            ? prompt.replace(parsed.id, contentToCoreParts(preparedMedia.content), body.replace_attachments)
+            : prompt.replace(parsed.id, contentToCoreParts(preparedMedia.content), body.replace_attachments, body.expected_revision);
           replaced = true;
           const staging = preparedMedia;
           void Promise.race([handle.launched, handle.completion]).then(
@@ -1460,7 +1469,8 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
           if (body === undefined || !('held' in body)) {
             throw new Error2(ErrorCodes.REQUEST_INVALID, 'held is required');
           }
-          prompt.setEditHold(parsed.id, body.held);
+          if (body.owner_id === undefined) prompt.setEditHold(parsed.id, body.held);
+          else prompt.setEditHold(parsed.id, body.held, body.owner_id);
           reply.send(okEnvelope({ prompt_id: parsed.id, held: body.held }, req.id));
         } else if (parsed.action === 'abort' || parsed.action === 'cancel') {
           if (parsed.action === 'cancel' || req.query.queued_only === 'true') {

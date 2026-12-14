@@ -887,8 +887,7 @@ export class AgentPromptService implements IAgentPromptService {
   private waitingForLoop = false;
   private restoredDormant = false;
   private recoveryFlight: Promise<void> | undefined;
-  /** The single queued prompt a client is editing; it and everything after it wait. */
-  private editHold: { readonly promptId: string; timer: ReturnType<typeof setTimeout> } | undefined;
+  private readonly editHolds = new Map<string, { readonly promptId: string; timer: ReturnType<typeof setTimeout> }>();
   private fullCompactionService: IAgentFullCompactionService | undefined;
   readonly hooks = { onBeforeSubmitPrompt: new OrderedHookSlot<PromptSubmitContext>() };
 
@@ -2093,19 +2092,24 @@ export class AgentPromptService implements IAgentPromptService {
   }
 
   private isEditHoldBlockingTail(): boolean {
-    if (this.editHold === undefined) return false;
-    if (this.queueOrder.indexOf(this.editHold.promptId) < 0) return false;
-    return this.isEditHoldTargetEligibleNow(this.editHold.promptId);
+    for (const hold of this.editHolds.values()) {
+      if (this.queueOrder.indexOf(hold.promptId) >= 0 && this.isEditHoldTargetEligibleNow(hold.promptId)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private isQueueSlotEditHeld(id: string): boolean {
-    if (this.editHold === undefined) return false;
-    if (this.editHold.promptId === id) return true;
-    const heldIndex = this.queueOrder.indexOf(this.editHold.promptId);
-    if (heldIndex < 0) return false;
+    if (this.editHolds.size === 0) return false;
     const itemIndex = this.queueOrder.indexOf(id);
-    if (itemIndex < heldIndex) return false;
-    return this.isEditHoldTargetEligibleNow(this.editHold.promptId);
+    for (const hold of this.editHolds.values()) {
+      if (hold.promptId === id) return true;
+      const heldIndex = this.queueOrder.indexOf(hold.promptId);
+      if (heldIndex < 0 || itemIndex < heldIndex) continue;
+      if (this.isEditHoldTargetEligibleNow(hold.promptId)) return true;
+    }
+    return false;
   }
 
   private isEditHeld(index: number): boolean {
@@ -2113,11 +2117,14 @@ export class AgentPromptService implements IAgentPromptService {
     return item !== undefined && this.isQueueSlotEditHeld(item.id);
   }
 
-  setEditHold(promptId: string, held: boolean): void {
+  setEditHold(promptId: string, held: boolean, ownerId?: string): void {
     if (!this.pending.some((item) => item.id === promptId) && this.states.get(modelSwitchQueueKey).has(promptId)) promptId = modelSwitchQueueId(promptId);
+    const ownerKey = ownerId === undefined ? '' : `owner:${ownerId}`;
     if (!held) {
-      if (this.editHold?.promptId !== promptId) return;
-      this.releaseEditHold();
+      const existing = this.editHolds.get(ownerKey);
+      if (existing?.promptId !== promptId) return;
+      clearTimeout(existing.timer);
+      this.editHolds.delete(ownerKey);
       this.activateRestoredQueue();
       this.scheduleNext();
       return;
@@ -2126,27 +2133,33 @@ export class AgentPromptService implements IAgentPromptService {
         this.steeringPromptIds.has(promptId) || modelSwitchQueueId(this.switchFlight?.operationId ?? '') === promptId) {
       throw new Error2(ErrorCodes.PROMPT_NOT_FOUND, `queue item ${promptId} is not holdable`);
     }
-    if (this.editHold !== undefined) clearTimeout(this.editHold.timer);
+    const previous = this.editHolds.get(ownerKey);
+    if (previous !== undefined) clearTimeout(previous.timer);
     const timer = setTimeout(() => {
-      if (this.editHold?.promptId !== promptId) return;
-      this.editHold = undefined;
+      const active = this.editHolds.get(ownerKey);
+      if (active?.timer !== timer) return;
+      this.editHolds.delete(ownerKey);
       this.scheduleNext();
     }, PROMPT_EDIT_HOLD_TTL_MS);
     (timer as { unref?: () => void }).unref?.();
-    this.editHold = { promptId, timer };
+    this.editHolds.set(ownerKey, { promptId, timer });
   }
 
   private releaseEditHold(): void {
-    if (this.editHold === undefined) return;
-    clearTimeout(this.editHold.timer);
-    this.editHold = undefined;
+    if (this.editHolds.size === 0) return;
+    for (const hold of this.editHolds.values()) clearTimeout(hold.timer);
+    this.editHolds.clear();
   }
 
-  /** Drop a hold whose prompt left the queue (launched, steered, aborted). */
   private syncEditHold(): void {
-    if (this.editHold === undefined) return;
-    const id = this.editHold.promptId;
-    if (!this.pending.some((candidate) => candidate.id === id) && !(id.startsWith(MODEL_SWITCH_QUEUE_PREFIX) && this.queueOrder.includes(id))) this.releaseEditHold();
+    if (this.editHolds.size === 0) return;
+    for (const [ownerKey, hold] of this.editHolds) {
+      const id = hold.promptId;
+      if (!this.pending.some((candidate) => candidate.id === id) && !(id.startsWith(MODEL_SWITCH_QUEUE_PREFIX) && this.queueOrder.includes(id))) {
+        clearTimeout(hold.timer);
+        this.editHolds.delete(ownerKey);
+      }
+    }
   }
 
   resumeRecoveredQueue(): void {
@@ -2405,10 +2418,20 @@ export class AgentPromptService implements IAgentPromptService {
     });
   }
 
-  replace(promptId: string, content: readonly ContentPart[], replaceAttachments = false): PromptHandle {
+  replace(
+    promptId: string,
+    content: readonly ContentPart[],
+    replaceAttachments = false,
+    expectedRevision?: number,
+  ): PromptHandle {
     const item = this.pending.find((candidate) => candidate.id === promptId);
     if (item === undefined || item.alreadyMaterialized || this.steeringPromptIds.has(promptId)) {
       throw new Error2(ErrorCodes.PROMPT_NOT_FOUND, `prompt ${promptId} is not replaceable`);
+    }
+    if (expectedRevision !== undefined && expectedRevision !== item.revision) {
+      throw new Error2(ErrorCodes.REQUEST_INVALID, `prompt ${promptId} revision changed`, {
+        details: { expected_revision: expectedRevision, current_revision: item.revision },
+      });
     }
     const nextContent = this.repairKnownTruncatedImages(
       item.id,

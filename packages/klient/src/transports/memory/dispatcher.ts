@@ -538,14 +538,21 @@ export function createMemoryDispatcher(root: ScopeLike): MemoryDispatcher {
         const live = getLiveSessionById(root.accessor, scope.sessionId);
         const resident = live?.accessor.get(IAgentLifecycleService).get(scope.agentId);
         if (resident === undefined) {
-          const summary = await root.accessor.get(ISessionIndex).get(scope.sessionId);
-          if (summary === undefined) throw new RPCError(NOT_FOUND, `session not found: ${scope.sessionId}`);
-          const sessionScope = `sessions/${summary.workspaceId}/${scope.sessionId}`;
+          let sessionScope: string;
+          if (live !== undefined) {
+            sessionScope = live.accessor.get(ISessionContext).scope();
+          } else {
+            const summary = await root.accessor.get(ISessionIndex).get(scope.sessionId);
+            if (summary === undefined) throw new RPCError(NOT_FOUND, `session not found: ${scope.sessionId}`);
+            sessionScope = `sessions/${summary.workspaceId}/${scope.sessionId}`;
+          }
           if (!/^[a-zA-Z0-9_-]+$/.test(scope.agentId)) {
             throw new RPCError(NOT_FOUND, `agent not found: ${scope.agentId}`);
           }
           if (scope.agentId !== 'main') {
-            const metadata = await root.accessor.get(IAtomicDocumentStore).get<SessionMeta>(sessionScope, 'state.json');
+            const metadata = live !== undefined
+              ? await live.accessor.get(ISessionMetadata).read()
+              : await root.accessor.get(IAtomicDocumentStore).get<SessionMeta>(sessionScope, 'state.json');
             if (!Object.hasOwn(metadata?.agents ?? {}, scope.agentId)) {
               throw new RPCError(NOT_FOUND, `agent not found: ${scope.agentId}`);
             }

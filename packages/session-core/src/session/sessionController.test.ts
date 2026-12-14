@@ -2312,6 +2312,50 @@ describe('SessionController message closure', () => {
     controller.close();
   });
 
+  it('forwards explicit expectedCursor on editMessage and regenerateMessage and prunes completed rewrite entries on cursor advance', async () => {
+    const { controller, client } = await openController();
+    const receipt: PromptSubmitResult = {
+      prompt_id: 'p-explicit', user_message_id: 'm-user', status: 'running',
+      content: [{ type: 'text', text: 'huge edit' }], created_at: '2026-01-01T00:00:02.000Z',
+    };
+    client.editMessage.mockResolvedValue(receipt);
+    client.regenerateMessage.mockResolvedValue(receipt);
+
+    const pinnedCursor = { seq: 7, epoch: 'epoch-1' };
+    await controller.editMessage('m-user', { text: 'huge edit', expectedCursor: pinnedCursor });
+    expect(client.editMessage).toHaveBeenCalledWith('session_test', 'm-user', expect.objectContaining({
+      expected_cursor: pinnedCursor,
+    }));
+
+    const rewrites = (controller as unknown as {
+      messageRewrites: Map<string, { body?: unknown; flight?: Promise<unknown>; result?: unknown }>;
+    }).messageRewrites;
+    await controller.editMessage('m-user', { text: 'same cursor edit', expectedCursor: { seq: 10, epoch: 'epoch-1' } });
+    expect(rewrites.size).toBe(1);
+    const completedEntry = [...rewrites.values()][0]!;
+    expect(completedEntry.result).toEqual(receipt);
+    expect(completedEntry.body).toBeUndefined();
+
+    deliverFrame(controller, frame({ type: 'turn.ended', turnId: 1, reason: 'completed' } as never, { seq: 14 }));
+    expect(rewrites.size).toBe(0);
+
+    await controller.regenerateMessage('m-assistant', { expectedCursor: { seq: 14, epoch: 'epoch-1' } });
+    expect(client.regenerateMessage).toHaveBeenCalledWith('session_test', 'm-assistant', expect.objectContaining({
+      expected_cursor: { seq: 14, epoch: 'epoch-1' },
+    }));
+    expect(rewrites.size).toBe(1);
+    deliverFrame(controller, frame({ type: 'turn.ended', turnId: 2, reason: 'completed' } as never, { seq: 15 }));
+    expect(rewrites.size).toBe(0);
+
+    const indeterminate = new TypeError('connection dropped');
+    client.editMessage.mockRejectedValueOnce(indeterminate);
+    await expect(controller.editMessage('m-user', { text: 'retry me' })).rejects.toBe(indeterminate);
+    expect(rewrites.size).toBe(1);
+    deliverFrame(controller, frame({ type: 'turn.ended', turnId: 3, reason: 'completed' } as never, { seq: 16 }));
+    expect(rewrites.size).toBe(1);
+    controller.close();
+  });
+
   it('advances the message-closure cursor on durable session events, not volatile deltas', async () => {
     const { controller, client, socket } = await openController();
     expect(controller.getState().cursor).toEqual({ seq: 10, epoch: 'epoch-1' });
@@ -5507,6 +5551,28 @@ describe('SessionController transcript authority', () => {
     expect(client.holdPrompt).toHaveBeenNthCalledWith(2, 'session_test', 'p1', { held: false });
     pendingResync.resolve(snapshot());
     await resync;
+    controller.close();
+  });
+
+  it('forwards optional expectedRevision on replaceQueued and ownerId on holdQueued only when supplied', async () => {
+    const { controller, client } = await openTranscriptController();
+    client.replacePrompt = vi.fn(async () => ({
+      prompt_id: 'p-rev', user_message_id: 'um-rev', status: 'queued' as const,
+      content: [{ type: 'text' as const, text: 'updated' }], created_at: '2026-01-01T00:00:00.000Z',
+      revision: 3,
+    }));
+
+    await controller.replaceQueued('p-rev', 'updated', undefined, undefined, undefined, 2);
+    expect(client.replacePrompt).toHaveBeenCalledWith('session_test', 'p-rev', {
+      content: [{ type: 'text', text: 'updated' }],
+      replace_attachments: undefined,
+      expected_revision: 2,
+    });
+
+    await expect(controller.holdQueued('p-rev', true, undefined, 'tab-owner-1')).resolves.toBe(true);
+    await expect(controller.holdQueued('p-rev', false, undefined, 'tab-owner-1')).resolves.toBe(true);
+    expect(client.holdPrompt).toHaveBeenNthCalledWith(1, 'session_test', 'p-rev', { held: true, owner_id: 'tab-owner-1' });
+    expect(client.holdPrompt).toHaveBeenNthCalledWith(2, 'session_test', 'p-rev', { held: false, owner_id: 'tab-owner-1' });
     controller.close();
   });
 

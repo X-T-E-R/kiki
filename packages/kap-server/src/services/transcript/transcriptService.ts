@@ -20,6 +20,7 @@ import {
   IFlagService,
   IQueryStore,
   isQueryStoreValueTooLarge,
+  ISessionContext,
   ISessionIndex,
   ISessionInteractionService,
   ISessionMetadata,
@@ -2913,18 +2914,15 @@ export class TranscriptService {
       this.rememberToolCallCounts(sessionId, counts);
       return counts;
     }
-    const summary = await this.deps.core.accessor.get(ISessionIndex).get(sessionId);
-    if (summary === undefined) {
+    const location = await this.resolveSessionDiskLocation(sessionId);
+    if (location === undefined) {
       this.rememberToolCallCounts(sessionId, counts);
       return counts;
     }
     const candidates: ToolCallCountCandidate[] = candidateAgentIds.map((agentId) => ({
       agentId,
       wirePath: join(
-        this.deps.homeDir,
-        SESSIONS_ROOT,
-        summary.workspaceId,
-        sessionId,
+        location.sessionDir,
         AGENTS_DIR,
         agentId,
         WIRE_FILE,
@@ -3223,13 +3221,10 @@ export class TranscriptService {
   private async historyFailureSignature(sessionId: string, agentId: string): Promise<string> {
     if (!isPlainAgentId(agentId)) return 'invalid';
     try {
-      const summary = await this.deps.core.accessor.get(ISessionIndex).get(sessionId);
-      if (summary === undefined) return 'unknown';
+      const location = await this.resolveSessionDiskLocation(sessionId);
+      if (location === undefined) return 'unknown';
       const wirePath = join(
-        this.deps.homeDir,
-        SESSIONS_ROOT,
-        summary.workspaceId,
-        sessionId,
+        location.sessionDir,
         AGENTS_DIR,
         agentId,
         WIRE_FILE,
@@ -3257,16 +3252,16 @@ export class TranscriptService {
    */
   async readColdRoster(sessionId: string, signal?: AbortSignal): Promise<AgentDescriptor[] | undefined> {
     signal?.throwIfAborted();
-    const summary = await this.deps.core.accessor.get(ISessionIndex).get(sessionId, undefined, signal);
+    const location = await this.resolveSessionDiskLocation(sessionId, signal);
     signal?.throwIfAborted();
-    if (summary === undefined) return undefined;
-    const path = join(this.deps.homeDir, SESSIONS_ROOT, summary.workspaceId, sessionId, STATE_FILE);
+    if (location === undefined) return undefined;
+    const path = join(location.sessionDir, STATE_FILE);
     let revision: string;
     let meta: SessionMeta;
     try {
       const statPromise = stat(path, { bigint: true });
       revision = stateFingerprint(signal === undefined ? await statPromise : await abortable(statPromise, signal));
-      const cached = this.coldRosterCache.get(sessionId);
+      const cached = location.ephemeral ? undefined : this.coldRosterCache.get(sessionId);
       if (cached?.revision === revision) {
         this.coldRosterCache.delete(sessionId);
         this.coldRosterCache.set(sessionId, cached);
@@ -3281,14 +3276,16 @@ export class TranscriptService {
     const roster = Object.entries(meta.agents ?? {}).map(([agentId, agentMeta]) =>
       descriptorFromMeta(agentId, agentMeta),
     );
-    const afterStat = stat(path, { bigint: true });
-    const after = await (signal === undefined ? afterStat : abortable(afterStat, signal)).catch(() => undefined);
-    signal?.throwIfAborted();
-    this.coldRosterCache.delete(sessionId);
-    if (after !== undefined && stateFingerprint(after) === revision) {
-      this.coldRosterCache.set(sessionId, { revision, roster });
-      while (this.coldRosterCache.size > COLD_ROSTER_CACHE_MAX_ENTRIES) {
-        this.coldRosterCache.delete(this.coldRosterCache.keys().next().value!);
+    if (!location.ephemeral) {
+      const afterStat = stat(path, { bigint: true });
+      const after = await (signal === undefined ? afterStat : abortable(afterStat, signal)).catch(() => undefined);
+      signal?.throwIfAborted();
+      this.coldRosterCache.delete(sessionId);
+      if (after !== undefined && stateFingerprint(after) === revision) {
+        this.coldRosterCache.set(sessionId, { revision, roster });
+        while (this.coldRosterCache.size > COLD_ROSTER_CACHE_MAX_ENTRIES) {
+          this.coldRosterCache.delete(this.coldRosterCache.keys().next().value!);
+        }
       }
     }
     return [...roster];
@@ -3658,25 +3655,28 @@ export class TranscriptService {
       if (this.historyLocatorReader !== undefined) locatorOrphans.push(turn.turnId);
     }
     if (locatorOrphans.length > 0 && this.historyLocatorReader !== undefined) {
-      const locator = this.detailLocator();
-      if (typeof locator.readCanonicalTurnHeaders === 'function' && locatorOrphans.length > 1) {
-        const foundBatch = await locator.readCanonicalTurnHeaders(sessionId, agentId, locatorOrphans, signal);
-        for (const turnId of locatorOrphans) {
-          const found = foundBatch.get(turnId);
-          if (found?.status === 'found') {
-            existingHeaders.set(found.turn.turnId, found.turn);
-            for (const attachment of found.attachments) attachmentsById.set(attachment.attachmentId, attachment);
-            added = true;
+      const location = await this.resolveSessionDiskLocation(sessionId, signal);
+      if (location?.ephemeral !== true) {
+        const locator = this.detailLocator();
+        if (typeof locator.readCanonicalTurnHeaders === 'function' && locatorOrphans.length > 1) {
+          const foundBatch = await locator.readCanonicalTurnHeaders(sessionId, agentId, locatorOrphans, signal);
+          for (const turnId of locatorOrphans) {
+            const found = foundBatch.get(turnId);
+            if (found?.status === 'found') {
+              existingHeaders.set(found.turn.turnId, found.turn);
+              for (const attachment of found.attachments) attachmentsById.set(attachment.attachmentId, attachment);
+              added = true;
+            }
           }
-        }
-      } else {
-        for (const turnId of locatorOrphans) {
-          signal.throwIfAborted();
-          const found = await locator.readCanonicalTurnHeader(sessionId, agentId, turnId, signal);
-          if (found.status === 'found') {
-            existingHeaders.set(found.turn.turnId, found.turn);
-            for (const attachment of found.attachments) attachmentsById.set(attachment.attachmentId, attachment);
-            added = true;
+        } else {
+          for (const turnId of locatorOrphans) {
+            signal.throwIfAborted();
+            const found = await locator.readCanonicalTurnHeader(sessionId, agentId, turnId, signal);
+            if (found.status === 'found') {
+              existingHeaders.set(found.turn.turnId, found.turn);
+              for (const attachment of found.attachments) attachmentsById.set(attachment.attachmentId, attachment);
+              added = true;
+            }
           }
         }
       }
@@ -3707,6 +3707,8 @@ export class TranscriptService {
   async resolveOrphanOpenings(sessionId: string, agentId: string, snapshot: AgentTranscriptSnapshot,
     turnIds: readonly string[], signal?: AbortSignal): Promise<AgentTranscriptSnapshot> {
     if (turnIds.length === 0 || this.historyLocatorReader === undefined) return snapshot;
+    const location = await this.resolveSessionDiskLocation(sessionId, signal);
+    if (location?.ephemeral === true) return snapshot;
     const locator = this.detailLocator();
     const uniqueTurnIds = [...new Set(turnIds)];
     const foundBatch = typeof locator.readCanonicalTurnHeaders === 'function' && uniqueTurnIds.length > 1
@@ -4771,15 +4773,15 @@ export class TranscriptService {
       isBranch = false;
     }
     if (!isBranch) {
-      const summary = await this.optionalCoreService<ISessionIndex>(ISessionIndex)?.get(sessionId);
+      const location = await this.resolveSessionDiskLocation(sessionId, signal);
       signal.throwIfAborted();
-      const sessionDir = summary === undefined
+      const sessionDir = location === undefined
         ? dirname(dirname(dirname(wirePath)))
-        : join(this.deps.homeDir, SESSIONS_ROOT, summary.workspaceId, sessionId);
-      const sessionScope = summary === undefined
+        : location.sessionDir;
+      const sessionScope = location === undefined
         ? ''
-        : sessionScopeOf(workspacePersistenceScope(SESSIONS_ROOT, summary.workspaceId), sessionId);
-      const docs = summary === undefined ? undefined : this.optionalCoreService<IAtomicDocumentStore>(IAtomicDocumentStore);
+        : location.sessionScope;
+      const docs = location === undefined ? undefined : this.optionalCoreService<IAtomicDocumentStore>(IAtomicDocumentStore);
       const meta = await this.readSessionMetaDocument(sessionDir, sessionScope, docs, signal);
       if (meta?.agents?.[agentId]?.labels?.['branch'] !== 'true') return undefined;
     }
@@ -5916,12 +5918,12 @@ export class TranscriptService {
     signal?.throwIfAborted();
     this.assertReadableAgent(sessionId, agentId);
     if (!isPlainAgentId(agentId) || taskId.length === 0 || taskId === '.' || taskId === '..' || /[/\\\0]/.test(taskId)) return undefined;
-    const summary = await this.deps.core.accessor.get(ISessionIndex).get(sessionId);
+    const location = await this.resolveSessionDiskLocation(sessionId, signal);
     signal?.throwIfAborted();
-    if (summary === undefined) return undefined;
-    const sessionScope = sessionScopeOf(workspacePersistenceScope(SESSIONS_ROOT, summary.workspaceId), sessionId);
+    if (location === undefined) return undefined;
+    const sessionScope = location.sessionScope;
     const ownerScope = agentScopeOf(sessionScope, agentId);
-    const sessionDir = join(this.deps.homeDir, SESSIONS_ROOT, summary.workspaceId, sessionId);
+    const sessionDir = location.sessionDir;
     const agentDir = join(sessionDir, AGENTS_DIR, agentId);
     const docs = this.optionalCoreService<IAtomicDocumentStore>(IAtomicDocumentStore);
     const storage = this.optionalCoreService<IFileSystemStorageService>(IFileSystemStorageService);
@@ -6194,6 +6196,13 @@ export class TranscriptService {
     if (warmCold !== undefined) return { status: 'found', ...warmCold };
     const directCold = await this.readDirectColdToolCall(sessionId, agentId, toolCallId, turnId, signal);
     if (directCold !== undefined) return { status: 'found', ...directCold };
+    const location = await this.resolveSessionDiskLocation(sessionId, signal);
+    if (location?.ephemeral === true) {
+      const snapshot = await this.readColdSnapshot(sessionId, agentId, undefined, signal);
+      const turns = snapshot?.items.filter((item): item is TranscriptTurn => item.kind === 'turn') ?? [];
+      const hit = findToolCallInTurns(turns, toolCallId);
+      return hit === undefined ? { status: 'not_found' } : { status: 'found', ...hit };
+    }
     return this.detailLocator().lookupToolCall(sessionId, agentId, toolCallId, signal);
   }
 
@@ -6255,19 +6264,59 @@ export class TranscriptService {
         }
       }
     }
+    const diskLocation = await this.resolveSessionDiskLocation(sessionId, signal);
+    if (diskLocation?.ephemeral === true) {
+      const snapshot = await this.readColdSnapshot(sessionId, agentId, undefined, signal);
+      signal?.throwIfAborted();
+      const foundTurn = snapshot?.items.find((item): item is TranscriptTurn => item.kind === 'turn' && item.turnId === turnId);
+      if (foundTurn === undefined) return undefined;
+      if (source.kind === 'turn') return foundTurn;
+      return foundTurn.steps.find((step) => step.stepId === source.stepId)
+        ?.frames.find((candidate) => candidate.frameId === source.id);
+    }
     const result = await this.detailLocator().readCanonicalEntity(sessionId, agentId, source, signal);
     signal?.throwIfAborted();
     if (result.status === 'preparing') throw new CanonicalEntityPreparingError();
     return result.status === 'found' ? result.entity : undefined;
   }
 
-  async historyWireLocation(sessionId: string, agentId: string): Promise<{ workspaceId: string; wirePath: string } | undefined> {
+  private async resolveSessionDiskLocation(
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<{ readonly workspaceId: string; readonly sessionDir: string; readonly sessionScope: string; readonly ephemeral: boolean } | undefined> {
+    const live = getLiveSessionById(this.deps.core.accessor, sessionId);
+    if (live !== undefined) {
+      const ctx = live.accessor.get(ISessionContext);
+      return {
+        workspaceId: ctx.workspaceId,
+        sessionDir: ctx.sessionDir,
+        sessionScope: ctx.scope(),
+        ephemeral: ctx.ephemeral === true,
+      };
+    }
+    const summary = await this.optionalCoreService<ISessionIndex>(ISessionIndex)?.get(sessionId, undefined, signal);
+    signal?.throwIfAborted();
+    if (summary === undefined) return undefined;
+    return {
+      workspaceId: summary.workspaceId,
+      sessionDir: join(this.deps.homeDir, SESSIONS_ROOT, summary.workspaceId, sessionId),
+      sessionScope: sessionScopeOf(workspacePersistenceScope(SESSIONS_ROOT, summary.workspaceId), sessionId),
+      ephemeral: false,
+    };
+  }
+
+  async historyWireLocation(
+    sessionId: string,
+    agentId: string,
+  ): Promise<{ workspaceId: string; wirePath: string; sessionDir: string; sessionScope: string; ephemeral: boolean } | undefined> {
     this.assertReadableAgent(sessionId, agentId);
-    const summary = await this.deps.core.accessor.get(ISessionIndex).get(sessionId);
-    if (summary === undefined || !isPlainAgentId(agentId)) return undefined;
-    return { workspaceId: summary.workspaceId, wirePath: join(
-      this.deps.homeDir, SESSIONS_ROOT, summary.workspaceId, sessionId, AGENTS_DIR, agentId, WIRE_FILE,
-    ) };
+    if (!isPlainAgentId(agentId)) return undefined;
+    const location = await this.resolveSessionDiskLocation(sessionId);
+    if (location === undefined) return undefined;
+    return {
+      ...location,
+      wirePath: join(location.sessionDir, AGENTS_DIR, agentId, WIRE_FILE),
+    };
   }
 
   async hasColdWireMarker(
@@ -6392,10 +6441,10 @@ export class TranscriptService {
   }
 
   private async loadColdTodos(sessionId: string, agentId: string, signal: AbortSignal): Promise<ColdTodosResult | undefined> {
-    const summary = await this.deps.core.accessor.get(ISessionIndex).get(sessionId);
-    if (summary === undefined) return undefined;
+    const location = await this.resolveSessionDiskLocation(sessionId, signal);
+    if (location === undefined) return undefined;
     if (!isPlainAgentId(agentId)) return { todos: [], verified: false };
-    const wirePath = join(this.deps.homeDir, SESSIONS_ROOT, summary.workspaceId, sessionId, AGENTS_DIR, agentId, WIRE_FILE);
+    const wirePath = join(location.sessionDir, AGENTS_DIR, agentId, WIRE_FILE);
     let info = await stat(wirePath).catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return undefined;
       throw error;
@@ -6420,12 +6469,12 @@ export class TranscriptService {
         this.coldTodosCache.set(wirePath, cachedTodos);
         return { todos: cachedTodos.todos, verified: cachedTodos.verified };
       }
-      if (sealed && fingerprint !== undefined && info !== undefined && info.size <= TRANSCRIPT_CHECKPOINT_MAX_WIRE_BYTES) {
+      if (!location.ephemeral && sealed && fingerprint !== undefined && info !== undefined && info.size <= TRANSCRIPT_CHECKPOINT_MAX_WIRE_BYTES) {
         const checkpointStore = this.deps.core.accessor.get(IQueryStore) as IQueryStore | undefined;
         if (checkpointStore !== undefined) {
           const checkpoint = await readTranscriptProjectionCheckpoint(
             checkpointStore,
-            `${summary.workspaceId}\0${sessionId}\0${agentId}`,
+            `${location.workspaceId}\0${sessionId}\0${agentId}`,
             fingerprint,
             info.size,
           );
@@ -6514,7 +6563,7 @@ export class TranscriptService {
       if (signal.aborted) throw signal.reason ?? new DOMException('The cold todo read was aborted', 'AbortError');
       if (missingWire && (error as NodeJS.ErrnoException).code === 'ENOENT') {
         const metadata = agentId === MAIN_AGENT_ID
-          ? await readFile(join(this.deps.homeDir, SESSIONS_ROOT, summary.workspaceId, sessionId, STATE_FILE), 'utf-8').then(text => JSON.parse(text) as SessionMeta).catch((error: NodeJS.ErrnoException) => {
+          ? await readFile(join(location.sessionDir, STATE_FILE), 'utf-8').then(text => JSON.parse(text) as SessionMeta).catch((error: NodeJS.ErrnoException) => {
               if (error.code === 'ENOENT') return undefined;
               throw error;
             })
@@ -6793,14 +6842,11 @@ export class TranscriptService {
       initialCompaction,
       this.liveCompactionPreservation(sessionId, agentId),
     );
-    const summary = await this.deps.core.accessor.get(ISessionIndex).get(sessionId);
-    if (summary === undefined) return undefined;
+    const location = await this.resolveSessionDiskLocation(sessionId, signal);
+    if (location === undefined) return undefined;
     if (!isPlainAgentId(agentId)) return unknownSnapshot();
     const wirePath = join(
-      this.deps.homeDir,
-      SESSIONS_ROOT,
-      summary.workspaceId,
-      sessionId,
+      location.sessionDir,
       AGENTS_DIR,
       agentId,
       WIRE_FILE,
@@ -6834,9 +6880,9 @@ export class TranscriptService {
       tool: (toolCallId) => transcript.getToolCall(toolCallId),
       task: (taskId) => transcript.getTask(taskId),
     });
-    const checkpointKey = `${summary.workspaceId}\0${sessionId}\0${agentId}`;
+    const checkpointKey = `${location.workspaceId}\0${sessionId}\0${agentId}`;
     const checkpointStore = this.deps.core.accessor.get(IQueryStore) as IQueryStore | undefined;
-    const checkpointEligible = sealed && fingerprint !== undefined && preserveOpenTurnIds === undefined &&
+    const checkpointEligible = !location.ephemeral && sealed && fingerprint !== undefined && preserveOpenTurnIds === undefined &&
       checkpointStore !== undefined && info !== undefined && info.size <= TRANSCRIPT_CHECKPOINT_MAX_WIRE_BYTES;
     const checkpoint = checkpointEligible
       ? await readTranscriptProjectionCheckpoint(
@@ -6919,7 +6965,7 @@ export class TranscriptService {
       }
       if (missingWire && (error as NodeJS.ErrnoException).code === 'ENOENT') {
         const metadata = agentId === MAIN_AGENT_ID
-          ? await readFile(join(this.deps.homeDir, SESSIONS_ROOT, summary.workspaceId, sessionId, STATE_FILE), 'utf-8').then(text => JSON.parse(text) as SessionMeta).catch((error: NodeJS.ErrnoException) => {
+          ? await readFile(join(location.sessionDir, STATE_FILE), 'utf-8').then(text => JSON.parse(text) as SessionMeta).catch((error: NodeJS.ErrnoException) => {
               if (error.code === 'ENOENT') return undefined;
               throw error;
             })
@@ -7035,16 +7081,16 @@ export class TranscriptService {
   private async invalidateProjectionCheckpoint(sessionId: string, agentId: string): Promise<void> {
     const store = this.deps.core.accessor.get(IQueryStore) as IQueryStore | undefined;
     if (store === undefined) return;
-    const summary = await this.deps.core.accessor.get(ISessionIndex).get(sessionId);
-    if (summary === undefined) return;
-    const key = `${summary.workspaceId}\0${sessionId}\0${agentId}`;
+    const location = await this.resolveSessionDiskLocation(sessionId);
+    if (location === undefined || location.ephemeral) return;
+    const key = `${location.workspaceId}\0${sessionId}\0${agentId}`;
     await store.delete(TRANSCRIPT_CHECKPOINT_COLLECTION, key).catch(() => undefined);
   }
 
-  async reconcileAfterRewrite(sessionId: string, agentId: string = MAIN_AGENT_ID): Promise<void> {
+  async reconcileAfterRewrite(sessionId: string, agentId: string = MAIN_AGENT_ID): Promise<boolean> {
     await this.invalidateProjectionCheckpoint(sessionId, agentId);
     const entry = this.live.get(sessionId);
-    if (entry === undefined) return;
+    if (entry === undefined) return true;
     const transcript = entry.store.ensureAgent(agentId);
     entry.agentHistory.set(agentId, { status: 'pending' });
     this.dispatchToolCallCount(sessionId, transcript, undefined, true);
@@ -7068,15 +7114,16 @@ export class TranscriptService {
     }
     if (
       snapshot === undefined ||
-      !snapshotToolCallCountKnown(snapshot) ||
+      !this.completeColdReplays.has(snapshot) ||
       this.live.get(sessionId) !== entry
     ) {
       const failureSignature = await this.historyFailureSignature(sessionId, agentId);
       entry.agentHistory.set(agentId, { status: 'failed', failureSignature });
       this.dispatchToolCallCount(sessionId, transcript, undefined, true);
       entry.binding.finishReplay(agentId);
-      return;
+      return false;
     }
+    const countKnown = snapshotToolCallCountKnown(snapshot);
     transcript.apply([
       {
         op: 'reset',
@@ -7086,16 +7133,18 @@ export class TranscriptService {
         snapshot: this.reconcileLiveInteractionSnapshot(sessionId, transcript, snapshot),
       },
     ]);
+    if (!countKnown) transcript.noteOlderHistory();
     const materialized = transcript.snapshot();
-    entry.agentToolCallStates.set(agentId, toolCallStateFromSnapshot(materialized));
-    entry.agentHistory.set(agentId, { status: 'complete' });
-    this.dispatchToolCallCount(sessionId, transcript, countToolCallFrames(materialized.items), true);
+    entry.agentToolCallStates.set(agentId, toolCallStateFromSnapshot({ ...materialized, toolCallCountKnown: countKnown }));
+    entry.agentHistory.set(agentId, countKnown ? { status: 'complete' } : { status: 'unverified' });
+    this.dispatchToolCallCount(sessionId, transcript, countKnown ? countToolCallFrames(materialized.items) : undefined, true);
     const journal = entry.opsJournals.get(agentId);
     if (journal !== undefined) this.disposeOpsJournal(entry, journal);
     entry.opsJournals.set(agentId, { epoch: randomUUID(), nextSeq: 1, start: 0, batches: [], bytes: 0 });
     this.bumpProjectionRevision(entry, agentId);
     entry.binding.finishReplay(agentId, replayState);
     this.releaseDurableHistory(entry, agentId, snapshot);
+    return true;
   }
 
   /** Recover evicted history into a request-local projection and overlay current live facts. */
@@ -7758,6 +7807,8 @@ export class TranscriptService {
 
   private async indexedTurnByte(sessionId: string, agentId: string, turnId: string): Promise<number | undefined> {
     if (this.historyLocatorReader === undefined) return undefined;
+    const location = await this.resolveSessionDiskLocation(sessionId);
+    if (location?.ephemeral === true) return undefined;
     return this.detailLocator().indexedTurnByte(sessionId, agentId, turnId);
   }
 

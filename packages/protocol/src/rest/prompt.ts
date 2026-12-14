@@ -253,6 +253,7 @@ export type PromptSubmitReceipt = z.infer<typeof promptSubmitReceiptSchema>;
 export const promptReplaceRequestSchema = /* @__PURE__ */ z.object({
   content: z.array(messageContentSchema).min(1),
   replace_attachments: z.boolean().optional(),
+  expected_revision: z.number().int().nonnegative().optional(),
 }).strict();
 export type PromptReplaceRequest = z.infer<typeof promptReplaceRequestSchema>;
 
@@ -273,6 +274,7 @@ export type PromptTimingResult = z.infer<typeof promptTimingResultSchema>;
 // lapses after a few minutes on its own); `held: false` releases it.
 export const promptHoldRequestSchema = /* @__PURE__ */ z.object({
   held: z.boolean(),
+  owner_id: z.string().min(1).max(128).optional(),
 }).strict();
 export type PromptHoldRequest = z.infer<typeof promptHoldRequestSchema>;
 

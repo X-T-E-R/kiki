@@ -896,7 +896,11 @@ export class SessionController {
   private setShell(next: SessionShell, publish = true): void {
     if (next === this.shell) return;
     const rosterChanged = next.snapshotSubagents !== this.shell.snapshotSubagents;
+    const cursorChanged =
+      next.cursor.seq !== this.shell.cursor.seq ||
+      next.cursor.epoch !== this.shell.cursor.epoch;
     this.shell = next;
+    if (cursorChanged) this.pruneCompletedMessageRewrites();
     if (rosterChanged) {
       this.rosterAgentIds = new Set(next.snapshotSubagents.map(snapshotSubagentAgentId));
       this.scheduleRosterLease();
@@ -5681,6 +5685,7 @@ export class SessionController {
       permissionMode?: PermissionMode;
       planMode?: boolean;
       planGate?: PromptPlanGate;
+      expectedCursor?: SessionCursor;
     },
   ): Promise<void> {
     await this.runMessageRewrite('edit', input.agentId ?? MAIN_AGENT_ID, messageId, {
@@ -5690,7 +5695,7 @@ export class SessionController {
       permission_mode: input.permissionMode,
       plan_gate: input.planGate,
       plan_mode: input.planMode === true ? true : undefined,
-    });
+    }, input.expectedCursor);
   }
 
   /**
@@ -5707,6 +5712,7 @@ export class SessionController {
       permissionMode?: PermissionMode;
       planMode?: boolean;
       planGate?: PromptPlanGate;
+      expectedCursor?: SessionCursor;
     } = {},
   ): Promise<void> {
     await this.runMessageRewrite('regenerate', input.agentId ?? MAIN_AGENT_ID, messageId, {
@@ -5715,48 +5721,75 @@ export class SessionController {
       permission_mode: input.permissionMode,
       plan_gate: input.planGate,
       plan_mode: input.planMode === true ? true : undefined,
-    });
+    }, input.expectedCursor);
   }
 
   private readonly messageRewrites = new Map<string, {
     fingerprint: string;
-    body: import('../transport').EditMessageRequest | import('../transport').RegenerateMessageRequest;
+    expectedCursor: SessionCursor;
+    body?: import('../transport').EditMessageRequest | import('../transport').RegenerateMessageRequest;
     flight?: Promise<PromptSubmitResult>;
     result?: PromptSubmitResult;
   }>();
+
+  private pruneCompletedMessageRewrites(): void {
+    if (this.messageRewrites.size === 0) return;
+    const current = this.shell.cursor;
+    for (const [key, entry] of this.messageRewrites) {
+      if (entry.flight !== undefined || entry.result === undefined) continue;
+      if (entry.expectedCursor.seq !== current.seq || entry.expectedCursor.epoch !== current.epoch) {
+        this.messageRewrites.delete(key);
+      }
+    }
+  }
 
   private async runMessageRewrite(
     action: 'edit' | 'regenerate',
     agentId: string,
     messageId: string,
     input: Omit<import('../transport').EditMessageRequest, 'expected_cursor'> | Omit<import('../transport').RegenerateMessageRequest, 'expected_cursor'>,
+    expectedCursor?: SessionCursor,
   ): Promise<PromptSubmitResult> {
+    this.pruneCompletedMessageRewrites();
     const key = JSON.stringify([agentId, action, messageId]);
     const fingerprint = JSON.stringify(input);
+    const baselineCursor = expectedCursor ?? this.expectedCursor();
     let operation = this.messageRewrites.get(key);
     if (operation?.fingerprint !== fingerprint) operation = undefined;
     if (operation?.result !== undefined) {
-      if (JSON.stringify(operation.body.expected_cursor) === JSON.stringify(this.expectedCursor())) return operation.result;
+      if (
+        operation.expectedCursor.seq === baselineCursor.seq &&
+        operation.expectedCursor.epoch === baselineCursor.epoch
+      ) {
+        return operation.result;
+      }
       operation = undefined;
     }
     if (operation?.flight !== undefined) return operation.flight;
+    if (operation !== undefined && operation.body === undefined) operation = undefined;
     assertSessionWritable(this.shell);
     if (operation === undefined) {
-      operation = { fingerprint, body: { ...input, operation_id: newSteerPromptId(), expected_cursor: this.expectedCursor() } };
+      operation = {
+        fingerprint,
+        expectedCursor: baselineCursor,
+        body: { ...input, operation_id: newSteerPromptId(), expected_cursor: baselineCursor },
+      };
       this.messageRewrites.set(key, operation);
     }
     const retained = operation;
     const before = this.lastRewriteSignal;
     const request = action === 'edit'
       ? this.client.editMessage(this.sessionId, messageId, retained.body as import('../transport').EditMessageRequest, ...branchTarget(agentId))
-      : this.client.regenerateMessage(this.sessionId, messageId, retained.body, ...branchTarget(agentId));
+      : this.client.regenerateMessage(this.sessionId, messageId, retained.body!, ...branchTarget(agentId));
     retained.flight = request;
     try {
       retained.result = await request;
+      retained.body = undefined;
       const notice = this.lastRewriteSignal;
       if (!this.closed && (notice === before || notice?.agentId !== agentId || notice.targetMessageId !== messageId)) {
         this.refreshRewrittenAgent(agentId);
       }
+      this.pruneCompletedMessageRewrites();
       return retained.result;
     } catch (error) {
       const code = error instanceof ApiError || error instanceof RPCError ? error.code : undefined;
@@ -5766,6 +5799,7 @@ export class SessionController {
       throw error;
     } finally {
       retained.flight = undefined;
+      if (retained.result !== undefined) this.pruneCompletedMessageRewrites();
     }
   }
 
@@ -5932,12 +5966,21 @@ export class SessionController {
     } finally { lease.release(); }
   }
 
-  async replaceQueued(promptId: string, text: string, retainedAttachments?: readonly MessageContent[], presentation?: import('@kiki/transcript').TextPresentation, agentId = MAIN_AGENT_ID): Promise<void> {
+  async replaceQueued(
+    promptId: string,
+    text: string,
+    retainedAttachments?: readonly MessageContent[],
+    presentation?: import('@kiki/transcript').TextPresentation,
+    agentId = MAIN_AGENT_ID,
+    expectedRevision?: number,
+  ): Promise<void> {
     assertSessionWritable(this.shell);
-    const result = await this.client.replacePrompt(this.sessionId, promptId, {
+    const body: import('@kiki/protocol').PromptReplaceRequest = {
       content: [...(text.trim() === '' ? [] : [{ type: 'text' as const, text, presentation }]), ...(retainedAttachments ?? [])],
       replace_attachments: retainedAttachments === undefined ? undefined : true,
-    }, ...branchTarget(agentId));
+      ...(expectedRevision === undefined ? {} : { expected_revision: expectedRevision }),
+    };
+    const result = await this.client.replacePrompt(this.sessionId, promptId, body, ...branchTarget(agentId));
     const { queue, store } = this.timeline(agentId);
     const current = store?.getPrompt(promptId);
     if (current !== undefined && (current.status !== 'queued' || (current.revision ?? 0) > (result.revision ?? 0))) return;
@@ -6027,10 +6070,11 @@ export class SessionController {
    * without the command (older server) resolves `false`: the edit still works,
    * the prompt just is not protected from launching.
    */
-  async holdQueued(promptId: string, held: boolean, agentId = MAIN_AGENT_ID): Promise<boolean> {
+  async holdQueued(promptId: string, held: boolean, agentId = MAIN_AGENT_ID, ownerId?: string): Promise<boolean> {
     if (this.client.holdPrompt === undefined) return false;
     if (held) assertSessionWritable(this.shell);
-    await this.client.holdPrompt(this.sessionId, promptId, { held }, ...branchTarget(agentId));
+    const body: import('@kiki/protocol').PromptHoldRequest = ownerId === undefined ? { held } : { held, owner_id: ownerId };
+    await this.client.holdPrompt(this.sessionId, promptId, body, ...branchTarget(agentId));
     return true;
   }
 

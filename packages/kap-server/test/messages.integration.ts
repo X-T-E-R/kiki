@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,6 +10,7 @@ import {
   IAgentExecutionService,
   IAgentLLMRequesterService,
   IAgentLoopService,
+  IAgentStateService,
   IAgentTaskService,
   IAgentLifecycleService,
   IAgentProfileService,
@@ -42,6 +44,7 @@ import {
   type WireRecord,
 } from '@kiki/agent-core-v2';
 import type { Model } from '@kiki/agent-core-v2/kosong/model/catalog';
+import { externalExecutorKey } from '@kiki/agent-core-v2/agent/execution/externalExecutorOps';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createKlient } from '@kiki/klient/http';
 import { WebSocket } from 'ws';
@@ -1071,7 +1074,7 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
     );
   });
 
-  it('reports an edit-resend launch failure without emitting turn.started when no model is configured', async () => {
+  it('rejects edit-resend before cutting history when no model is configured', async () => {
     const id = await createSession();
     await seedMainAgentMessages(id, [
       { id: 'unbound_user', role: 'user', content: [{ type: 'text', text: 'before' }], toolCalls: [], origin: { kind: 'user' } },
@@ -1081,23 +1084,37 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
       content: [{ type: 'text', text: 'after' }],
       expected_cursor: await cursor(id),
     });
-    expect(result.code, JSON.stringify(result)).toBe(0);
+    expect(result.code, JSON.stringify(result)).toBe(ErrorCode.VALIDATION_FAILED);
     const main = await ensureMainAgent(getLiveSessionById(server!.core.accessor, id)!);
-    await waitForTerminal(main);
-    expect(main.accessor.get(IAgentPromptService).lookup(result.data.prompt_id)).toMatchObject({
-      phase: 'terminal', terminal: { state: 'failed', result: { type: 'failed', error: { code: 'model.not_configured' } } },
-    });
-    await cursor(id);
-    const journal = await readFile(join(home as string, 'server', 'events', `${id}.jsonl`), 'utf8');
-    const events = journal.trim().split('\n')
-      .map((line) => JSON.parse(line) as { kind: string; envelope?: { type: string; payload?: unknown } })
-      .filter((line) => line.kind === 'event')
-      .map((line) => line.envelope!);
-    expect(events).toContainEqual(expect.objectContaining({
-      type: 'prompt.completed', payload: expect.objectContaining({ reason: 'failed', error: expect.objectContaining({ code: 'model.not_configured' }) }),
-    }));
-    expect(events.some((event) => event.type === 'turn.started')).toBe(false);
+    expect(main.accessor.get(IAgentContextMemoryService).get()).toContainEqual(
+      expect.objectContaining({ id: 'unbound_user', content: [{ type: 'text', text: 'before' }] }),
+    );
+    const wire = await readMainWireRecords(main);
+    expect(wire.some((record) => record.type === 'context.undo')).toBe(false);
     expect(modelRequestCount).toBe(0);
+  });
+
+  it('preserves real blocked status when replacement prompt is blocked before launch after commit', async () => {
+    const { id, main, submitted } = await createTerminalPrompt('before hook block');
+    const blocker = main.accessor.get(IAgentPromptService).hooks.onBeforeSubmitPrompt.register('block-rewrite', async (ctx, next) => {
+      ctx.block = true;
+      await next();
+    });
+    try {
+      const body = {
+        operation_id: 'edit-blocked-after-commit',
+        content: [{ type: 'text', text: 'blocked replacement' }],
+        expected_cursor: await stableCursor(id),
+      };
+      const edited = await postJson<PromptWire>(`/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`, body);
+      expect(edited.code, JSON.stringify(edited)).toBe(0);
+      expect(edited.data.status).toBe('blocked');
+      const replay = await postJson<PromptWire>(`/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`, body);
+      expect(replay.code, JSON.stringify(replay)).toBe(0);
+      expect(replay.data).toEqual(edited.data);
+    } finally {
+      await blocker.dispose();
+    }
   });
 
   it('applies the prompt-sized body budget to edit-resend media payloads', async () => {
@@ -1133,6 +1150,8 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
       { id: 'user_original', role: 'user', content: [{ type: 'text', text: 'original prompt' }], toolCalls: [], origin: { kind: 'user' } },
       { id: 'assistant_final', role: 'assistant', content: [{ type: 'text', text: 'original reply' }], toolCalls: [] },
     ]);
+    const main = await ensureMainAgent(getLiveSessionById(server!.core.accessor, id)!);
+    await main.accessor.get(IAgentProfileService).bind({ profile: 'agent', model: 'stub', thinking: 'high' });
 
     const result = await postJson<{ user_message_id: string }>(
       `/api/sessions/${id}/messages/assistant_final:regenerate`,
@@ -1142,7 +1161,13 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
     expect(result.data.user_message_id).toBe('user_original');
 
     const listed = await getJson<PageWire>(`/api/sessions/${id}/messages?page_size=100`);
-    expect(listed.body.data.items.filter((message) => message.role === 'user')).toEqual([
+    expect(
+      listed.body.data.items.filter(
+        (message) =>
+          message.role === 'user' &&
+          (message.metadata?.['origin'] as { kind?: string } | undefined)?.kind !== 'injection',
+      ),
+    ).toEqual([
       expect.objectContaining({
         id: 'user_original',
         content: [{ type: 'text', text: 'original prompt' }],
@@ -1157,6 +1182,8 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
       { id: 'race_user', role: 'user', content: [{ type: 'text', text: 'before' }], toolCalls: [], origin: { kind: 'user' } },
       { id: 'race_assistant', role: 'assistant', content: [{ type: 'text', text: 'reply' }], toolCalls: [] },
     ]);
+    const main = await ensureMainAgent(getLiveSessionById(server!.core.accessor, id)!);
+    await main.accessor.get(IAgentProfileService).bind({ profile: 'agent', model: 'stub', thinking: 'high' });
     const expectedCursor = await cursor(id);
     const [left, right] = await Promise.all([
       postJson(`/api/sessions/${id}/messages/race_user:edit`, {
@@ -2230,7 +2257,16 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
       expect(replay.code, JSON.stringify(replay)).toBe(0);
       expect(replay.data).toEqual(edited.data);
       expect(requestCount()).toBe(2);
-      expect(reconcile).toHaveBeenCalledTimes(1);
+      expect(reconcile).toHaveBeenCalledTimes(2);
+
+      const thirdReplay = await postJson<PromptWire>(
+        `/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`,
+        body,
+      );
+      expect(thirdReplay.code, JSON.stringify(thirdReplay)).toBe(0);
+      expect(thirdReplay.data).toEqual(edited.data);
+      expect(requestCount()).toBe(2);
+      expect(reconcile).toHaveBeenCalledTimes(2);
     } finally {
       reconcile.mockRestore();
     }
@@ -2513,5 +2549,166 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
       controller.close();
       await client.close();
     }
+  });
+
+  it('edits and regenerates ephemeral sessions across subscribers while keeping GET /messages 40401 and skipping persistent caches', async () => {
+    const created = await postJson<{ id: string }>('/api/sessions', {
+      metadata: { cwd: home as string },
+      ephemeral: true,
+      agent_config: { permission_mode: 'manual' },
+    });
+    expect(created.code, JSON.stringify(created)).toBe(0);
+    const id = created.data.id;
+
+    const coldSwitches = await getJson<unknown[]>(`/api/sessions/${id}/agents/main/model-switches`);
+    expect(coldSwitches.body.code, JSON.stringify(coldSwitches.body)).toBe(0);
+    expect(coldSwitches.body.data).toEqual([]);
+
+    const session = getLiveSessionById(server!.core.accessor, id)!;
+    const main = await ensureMainAgent(session);
+    await main.accessor.get(IAgentProfileService).bind({ profile: 'agent', model: 'stub', thinking: 'high' });
+
+    const submitted = await postJson<PromptWire>(`/api/sessions/${id}/prompts`, {
+      content: [{ type: 'text', text: 'ephemeral original' }],
+    });
+    expect(submitted.code, JSON.stringify(submitted)).toBe(0);
+    await waitForTerminal(main);
+
+    const listResp = await getJson<PageWire>(`/api/sessions/${id}/messages`);
+    expect(listResp.body.code).toBe(40401);
+    const getResp = await getJson<null>(`/api/sessions/${id}/messages/${submitted.data.user_message_id}`);
+    expect(getResp.body.code).toBe(40401);
+
+    const client1 = createKlient({
+      endpoint: base,
+      token: server!.localOwnerToken,
+      WebSocket: WebSocket as unknown as typeof globalThis.WebSocket,
+    });
+    const client2 = createKlient({
+      endpoint: base,
+      token: server!.localOwnerToken,
+      WebSocket: WebSocket as unknown as typeof globalThis.WebSocket,
+    });
+    const controller1 = new SessionController(createSessionTransport(client1), client1.session(id).view, id);
+    const controller2 = new SessionController(createSessionTransport(client2), client2.session(id).view, id);
+    try {
+      await Promise.all([controller1.open(), controller2.open()]);
+      const edited = await postJson<PromptWire>(
+        `/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`,
+        {
+          operation_id: 'ephemeral-edit-1',
+          content: [{ type: 'text', text: 'ephemeral rewritten' }],
+          expected_cursor: await stableCursor(id),
+        },
+      );
+      expect(edited.code, JSON.stringify(edited)).toBe(0);
+      await waitForTerminal(main);
+
+      await vi.waitFor(() => {
+        controller1.flushFrames();
+        controller2.flushFrames();
+        expect(controller1.getState().blocks.find((block) => block.kind === 'user')).toMatchObject({ text: 'ephemeral rewritten' });
+        expect(controller2.getState().blocks.find((block) => block.kind === 'user')).toMatchObject({ text: 'ephemeral rewritten' });
+        expect(controller1.getState().blocks.some((block) => block.kind === 'assistant')).toBe(true);
+        expect(controller2.getState().blocks.some((block) => block.kind === 'assistant')).toBe(true);
+      }, { timeout: 5_000 });
+
+      const assistantBlock = controller1.getState().blocks.findLast((block) => block.kind === 'assistant')!;
+      const regenerated = await postJson<PromptWire>(
+        `/api/sessions/${id}/messages/${assistantMessageIdFromBlock(assistantBlock)}:regenerate`,
+        {
+          operation_id: 'ephemeral-regen-1',
+          expected_cursor: await stableCursor(id),
+        },
+      );
+      expect(regenerated.code, JSON.stringify(regenerated)).toBe(0);
+      await waitForTerminal(main);
+
+      await vi.waitFor(() => {
+        controller1.flushFrames();
+        controller2.flushFrames();
+        expect(controller1.getState().blocks.some((block) => block.kind === 'assistant')).toBe(true);
+        expect(controller2.getState().blocks.some((block) => block.kind === 'assistant')).toBe(true);
+      }, { timeout: 5_000 });
+
+      const queryStore = server!.core.accessor.get(IQueryStore);
+      const workspaceId = session.accessor.get(ISessionContext).workspaceId;
+      expect(await queryStore.get('__message_history_spill__', id)).toBeUndefined();
+      expect(await queryStore.get('__transcript_projection_checkpoint__', `${workspaceId}\0${id}\0main`)).toBeUndefined();
+      expect(existsSync(join(home as string, 'server', 'history-navigation.sqlite'))).toBe(false);
+    } finally {
+      controller1.close();
+      controller2.close();
+      await Promise.all([client1.close(), client2.close()]);
+    }
+  });
+
+  it('preserves audio content parts when editing and resending a user message', async () => {
+    const id = await createSession();
+    const session = getLiveSessionById(server!.core.accessor, id)!;
+    const main = await ensureMainAgent(session);
+    await main.accessor.get(IAgentProfileService).bind({ profile: 'agent', model: 'stub', thinking: 'high' });
+
+    const audio = await uploadFixtureFile(new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02]), 'voice.ogg', 'audio/ogg');
+    const submitted = await postJson<PromptWire>(`/api/sessions/${id}/prompts`, {
+      content: [
+        { type: 'text', text: 'first audio prompt' },
+        { type: 'audio', source: { kind: 'file', file_id: audio.id }, name: 'voice.ogg', media_type: 'audio/ogg' },
+      ],
+    });
+    expect(submitted.code, JSON.stringify(submitted)).toBe(0);
+    await waitForTerminal(main);
+
+    const edited = await postJson<PromptWire>(
+      `/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`,
+      {
+        operation_id: 'audio-edit-1',
+        content: [
+          { type: 'text', text: 'edited audio prompt' },
+          { type: 'audio', source: { kind: 'file', file_id: audio.id }, name: 'voice.ogg', media_type: 'audio/ogg' },
+        ],
+        expected_cursor: await stableCursor(id),
+      },
+    );
+    expect(edited.code, JSON.stringify(edited)).toBe(0);
+    await waitForTerminal(main);
+
+    const updated = main.accessor.get(IAgentContextMemoryService).get().find((entry) => entry.id === submitted.data.user_message_id);
+    expect(updated?.content).toContainEqual(expect.objectContaining({ type: 'text', text: 'edited audio prompt' }));
+    expect(updated?.content).toContainEqual(expect.objectContaining({ type: 'audio_url' }));
+  });
+
+  it('rejects edit-resend before cutting history when an ACP external executor has an active remote sessionId', async () => {
+    const { id, main, submitted } = await createTerminalPrompt('acp original prompt');
+    const profileService = main.accessor.get(IAgentProfileService);
+    const originalData = profileService.data();
+    vi.spyOn(profileService, 'data').mockReturnValue({
+      ...originalData,
+      executorId: 'example-acp',
+      execution: { ...originalData.execution, generation: originalData.execution?.generation ?? 1 } as never,
+    });
+    main.accessor.get(IAgentStateService).set(externalExecutorKey, {
+      executionGeneration: originalData.execution?.generation ?? 1,
+      executorId: 'example-acp',
+      descriptorRevision: 'r1',
+      sessionEpoch: 1,
+      sessionRef: { executorId: 'example-acp', version: 1, ref: { sessionId: 'remote-acp-1' } },
+    });
+
+    const edited = await postJson<null>(
+      `/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`,
+      {
+        operation_id: 'acp-rewind-reject',
+        content: [{ type: 'text', text: 'should reject before undo' }],
+        expected_cursor: await stableCursor(id),
+      },
+    );
+    expect(edited.code).toBe(40911);
+    expect(edited.details).toMatchObject({ reason: 'external_executor_rewind_unsupported' });
+    expect(main.accessor.get(IAgentContextMemoryService).get()).toContainEqual(
+      expect.objectContaining({ id: submitted.data.user_message_id, content: [{ type: 'text', text: 'acp original prompt' }] }),
+    );
+    const wire = await readMainWireRecords(main);
+    expect(wire.some((record) => record.type === 'context.undo')).toBe(false);
   });
 });

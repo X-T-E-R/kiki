@@ -263,7 +263,12 @@ export interface IAgentPromptService {
   resumeRecoveredQueue(): void;
   releaseInterruptedCohort(): void;
   /** Replaces caller-visible content in place; text-only edits retain attachments unless replaceAttachments is true. */
-  replace(promptId: string, content: readonly ContentPart[], replaceAttachments?: boolean): PromptHandle;
+  replace(
+    promptId: string,
+    content: readonly ContentPart[],
+    replaceAttachments?: boolean,
+    expectedRevision?: number,
+  ): PromptHandle;
   changeTiming(
     promptId: string,
     appendTiming: DeferredAppendTiming,
@@ -277,7 +282,7 @@ export interface IAgentPromptService {
    * unless renewed, so a client that disappears mid-edit cannot stall the
    * queue. Explicit steer still bypasses it.
    */
-  setEditHold(promptId: string, held: boolean): void;
+  setEditHold(promptId: string, held: boolean, ownerId?: string): void;
   /** Send selected prompts at the next safe boundary; compatible native inputs share one batch and submit hook while keeping their own handles. Timing and recovery holds are bypassed only for selected prompts. */
   steer(promptIds: readonly string[]): Promise<readonly PromptHandle[]>;
   /** Durably accepts native delivery intent without waiting for a step boundary. External delivery retains its executor receipt semantics. */

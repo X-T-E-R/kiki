@@ -17,6 +17,7 @@ import { IMcpRegistryService } from '@kiki/agent-core-v2/app/mcpRegistry/mcpRegi
 import { IWorkspaceInstanceManager } from '@kiki/agent-core-v2/workspace/workspaceInstance/workspaceInstanceManager';
 import { IAppendLogStore } from '@kiki/agent-core-v2/persistence/interface/appendLogStore';
 import { IFileSystemStorageService } from '@kiki/agent-core-v2/persistence/interface/storage';
+import { ISessionContext } from '@kiki/agent-core-v2/session/sessionContext/sessionContext';
 import { ISessionMetadata, type SessionMeta } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetadata';
 import { Emitter } from '@kiki/agent-core-v2/_base/event';
 import { IInstantiationService, type ServiceIdentifier } from '@kiki/agent-core-v2/_base/di/instantiation';
@@ -88,6 +89,29 @@ describe('memory dispatcher specifics', () => {
       await expect(session.agent('main').listModelSwitches({ signal: controller.signal })).rejects.toThrow('cancelled queue read');
       expect(manager.get(created.id)).toBeUndefined();
       expect(resume).not.toHaveBeenCalled();
+    } finally {
+      await klient.close(); await app.dispose();
+      await rm(homeDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
+    }
+  });
+
+  it('reads durable model-switch queues for a live ephemeral session with a non-resident agent', async () => {
+    const { homeDir, app } = await makeEngine();
+    const klient = createKlient({ scope: app });
+    try {
+      const created = await klient.global.sessions.create({ workDir: homeDir, ephemeral: true });
+      const live = app.accessor.get(ISessionManager).get(created.id)!;
+      const scope = `${live.accessor.get(ISessionContext).scope()}/agents/main`;
+      const logs = app.accessor.get(IAppendLogStore);
+      logs.append(scope, 'wire.jsonl', { type: 'prompt.model_switch_queued', time: 1, queueIndex: 0,
+        entry: { input: { operationId: 'ephemeral-switch', model: 'model/new', mode: 'direct' }, revision: 0,
+          originalBinding: { model: 'model/old', thinking: '' },
+          receipt: { operationId: 'ephemeral-switch', agentId: 'main', state: 'pending', mode: 'direct', fromModel: 'model/old', toModel: 'model/new' } } });
+      await logs.flush(scope, 'wire.jsonl');
+      expect(await klient.session(created.id).agent('main').listModelSwitches()).toMatchObject([
+        { input: { operationId: 'ephemeral-switch' }, queueIndex: 0 },
+      ]);
+      await expect(klient.session(created.id).agent('missing-child').listModelSwitches()).rejects.toMatchObject({ code: 40404 });
     } finally {
       await klient.close(); await app.dispose();
       await rm(homeDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });

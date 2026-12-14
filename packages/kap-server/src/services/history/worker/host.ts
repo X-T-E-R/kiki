@@ -219,8 +219,9 @@ export class HistoryNavigationWorker {
     const { request, controller: { signal } } = pending;
     try {
       const { session, agent } = request;
-      const location = session === undefined || agent === undefined ? undefined :
+      const rawLocation = session === undefined || agent === undefined ? undefined :
         await abortable(this.transcript.historyWireLocation(session, agent), signal);
+      const location = rawLocation?.ephemeral === true ? undefined : rawLocation;
       signal.throwIfAborted();
       const worker = this.start();
       trackReaderWorkerThread(worker, location?.wirePath);

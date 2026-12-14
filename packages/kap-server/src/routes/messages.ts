@@ -193,7 +193,7 @@ function mountActionRoute(app: RouteHost, deps: MessageRouteDeps, scoped: boolea
         pin = target.pin;
         const { agent } = target;
 
-        const replay = await replayMessageOperation(agent, parsed.id, body, parsed.action === 'edit' ? 'edit_resend' : 'regenerate');
+        const replay = await replayMessageOperation(deps, session, agent, parsed.id, body, parsed.action === 'edit' ? 'edit_resend' : 'regenerate');
         if (replay !== undefined) {
           reply.send(okEnvelope(projectPromptHandle(replay, agent.id), req.id));
           return;
@@ -268,6 +268,14 @@ const MESSAGES_ERROR_SPEC: MappedErrorSpec = {
     'work.admission_fenced': ErrorCode.WORK_ADMISSION_FENCED,
     'request.invalid': ErrorCode.VALIDATION_FAILED,
     'validation.failed': ErrorCode.VALIDATION_FAILED,
+    'config.invalid': ErrorCode.VALIDATION_FAILED,
+    'model.not_configured': ErrorCode.VALIDATION_FAILED,
+    'model.config_invalid': ErrorCode.VALIDATION_FAILED,
+    'thinking.alias_conflict': ErrorCode.VALIDATION_FAILED,
+    'profile.unknown': ErrorCode.VALIDATION_FAILED,
+    'route.binding_conflict': ErrorCode.VALIDATION_FAILED,
+    'route.model_alias_missing': ErrorCode.VALIDATION_FAILED,
+    'route.switch_forbidden': ErrorCode.VALIDATION_FAILED,
   },
   fallback: { logMessage: 'message request failed' },
 };

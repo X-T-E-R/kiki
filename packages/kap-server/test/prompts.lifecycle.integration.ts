@@ -26,7 +26,7 @@ import { KikiClient } from '../../../apps/kiki-gui/src/lib/client';
 import { describe, expect, it, vi } from 'vitest';
 import { type RunningServer, startServer } from '../src/start';
 import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
-import { type PromptItemWire, usePromptFixture } from './helpers/promptFixture';
+import { type PromptItemWire, promiseGate, usePromptFixture } from './helpers/promptFixture';
 
 vi.mock('../../../apps/kiki-gui/src/components/TerminalPanel', () => ({ TerminalPanel: () => null }));
 vi.mock('../../../apps/kiki-gui/src/components/preview/DocumentTabView', () => ({ DocumentTabView: () => null }));
@@ -1034,5 +1034,71 @@ data: [DONE]
       .get(IAgentToolPolicyService);
     expect(toolPolicy?.isToolActive('Bash')).toBe(false);
     expect(toolPolicy?.isToolActive('Read')).toBe(true);
+  });
+
+  it('enforces expected_revision on :replace and tracks owner_id independently on :hold', async () => {
+    const id = await createSession(fixture.home as string);
+    const gate = promiseGate<void>();
+    await createHeldMainAgent(id, gate.promise);
+    try {
+      const first = await call<PromptItemWire>('POST', `/api/sessions/${id}/prompts`, {
+        content: [{ type: 'text', text: 'active prompt' }],
+        model: 'stub',
+      });
+      expect(first.body.code).toBe(0);
+      const queued = await call<PromptItemWire & { revision?: number }>('POST', `/api/sessions/${id}/prompts`, {
+        content: [{ type: 'text', text: 'queued v0' }],
+      });
+      expect(queued.body.code).toBe(0);
+      const rev0 = queued.body.data.revision ?? 0;
+
+      const updated = await call<PromptItemWire & { revision?: number }>('POST', `/api/sessions/${id}/prompts/${queued.body.data.prompt_id}:replace`, {
+        content: [{ type: 'text', text: 'queued v1' }],
+        expected_revision: rev0,
+      });
+      expect(updated.body.code).toBe(0);
+      expect(updated.body.data.revision).toBe(rev0 + 1);
+
+      const stale = await call<null>('POST', `/api/sessions/${id}/prompts/${queued.body.data.prompt_id}:replace`, {
+        content: [{ type: 'text', text: 'stale overwrite' }],
+        expected_revision: rev0,
+      });
+      expect(stale.body.code).toBe(40001);
+      expect(stale.body.details).toEqual({ expected_revision: rev0, current_revision: rev0 + 1 });
+
+      const holdA = await call<{ prompt_id: string; held: boolean }>('POST', `/api/sessions/${id}/prompts/${queued.body.data.prompt_id}:hold`, {
+        held: true,
+        owner_id: 'tab-a',
+      });
+      expect(holdA.body.code).toBe(0);
+      const holdB = await call<{ prompt_id: string; held: boolean }>('POST', `/api/sessions/${id}/prompts/${queued.body.data.prompt_id}:hold`, {
+        held: true,
+        owner_id: 'tab-b',
+      });
+      expect(holdB.body.code).toBe(0);
+
+      gate.resolve();
+      const session = getLiveSessionById(fixture.server!.core.accessor, id)!;
+      const prompt = session.accessor.get(IAgentLifecycleService).get('main')!.accessor.get(IAgentPromptService);
+      await vi.waitFor(() => expect(prompt.list().active).toBeUndefined(), { timeout: 5_000 });
+      expect(prompt.list().pending.map((item) => item.id)).toEqual([queued.body.data.prompt_id]);
+
+      const releaseA = await call<{ prompt_id: string; held: boolean }>('POST', `/api/sessions/${id}/prompts/${queued.body.data.prompt_id}:hold`, {
+        held: false,
+        owner_id: 'tab-a',
+      });
+      expect(releaseA.body.code).toBe(0);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(prompt.list().pending.map((item) => item.id)).toEqual([queued.body.data.prompt_id]);
+
+      const releaseB = await call<{ prompt_id: string; held: boolean }>('POST', `/api/sessions/${id}/prompts/${queued.body.data.prompt_id}:hold`, {
+        held: false,
+        owner_id: 'tab-b',
+      });
+      expect(releaseB.body.code).toBe(0);
+      await vi.waitFor(() => expect(prompt.list().pending).toEqual([]), { timeout: 5_000 });
+    } finally {
+      gate.resolve();
+    }
   });
 });

@@ -2291,6 +2291,68 @@ describe('AgentPromptService', () => {
     expect(prompt.list().pending).toEqual([]);
   });
 
+  it('tracks concurrent owner-scoped edit holds independently without cross-owner clobbering', async () => {
+    vi.useFakeTimers();
+    try {
+      const { prompt, loop } = harness({ manualTurnResult: true });
+      await prompt.enqueue({ id: 'active', message: message('active') });
+      const first = await prompt.enqueue({ id: 'first', message: message('first') });
+      const second = await prompt.enqueue({ id: 'second', message: message('second') });
+      prompt.setEditHold('first', true, 'owner-a');
+      prompt.setEditHold('second', true, 'owner-b');
+
+      loop.settleActive();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(prompt.list().pending.map((item) => item.id)).toEqual(['first', 'second']);
+
+      prompt.setEditHold('first', false);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(prompt.list().pending.map((item) => item.id)).toEqual(['first', 'second']);
+
+      prompt.setEditHold('first', false, 'owner-b');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(prompt.list().pending.map((item) => item.id)).toEqual(['first', 'second']);
+
+      prompt.setEditHold('first', false, 'owner-a');
+      await first.launched;
+      expect(prompt.list().pending.map((item) => item.id)).toEqual(['second']);
+
+      loop.settleActive();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(prompt.list().pending.map((item) => item.id)).toEqual(['second']);
+
+      prompt.setEditHold('second', false, 'owner-b');
+      await second.launched;
+      expect(prompt.list().pending).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a shared prompt held until every owner releases or its hold expires', async () => {
+    vi.useFakeTimers();
+    try {
+      const { prompt, loop } = harness({ manualTurnResult: true });
+      await prompt.enqueue({ id: 'active', message: message('active') });
+      const shared = await prompt.enqueue({ id: 'shared', message: message('shared') });
+      prompt.setEditHold('shared', true, 'owner-a');
+      prompt.setEditHold('shared', true, 'owner-b');
+      loop.settleActive();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(prompt.list().pending.map((item) => item.id)).toEqual(['shared']);
+
+      prompt.setEditHold('shared', false, 'owner-a');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(prompt.list().pending.map((item) => item.id)).toEqual(['shared']);
+
+      await vi.advanceTimersByTimeAsync(PROMPT_EDIT_HOLD_TTL_MS);
+      await shared.launched;
+      expect(prompt.list().pending).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('moves queued prompts to an exact final index and publishes the resulting order', async () => {
     const { prompt, eventBus } = harness();
     const moved: Array<{ promptId: string; targetIndex: number; queuedPromptIds: string[] }> = [];
@@ -2586,6 +2648,23 @@ describe('AgentPromptService', () => {
       expect.objectContaining({ code: ErrorCodes.PROMPT_NOT_FOUND }),
     );
     expect(prompt.list()).toEqual({ active: undefined, pending: [] });
+  });
+
+  it('enforces expectedRevision on replace at write time without mutating on mismatch', async () => {
+    const { prompt } = harness({ manualTurnResult: true });
+    await prompt.enqueue({ id: 'active', message: message('active') });
+    await prompt.enqueue({ id: 'queued', message: message('v0') });
+    const rev0 = prompt.list().pending[0]!.revision ?? 0;
+
+    const updated = prompt.replace('queued', [{ type: 'text', text: 'v1' }], false, rev0);
+    expect(updated.revision).toBe(rev0 + 1);
+    expect(() => prompt.replace('queued', [{ type: 'text', text: 'stale' }], false, rev0)).toThrowError(
+      expect.objectContaining({
+        code: ErrorCodes.REQUEST_INVALID,
+        details: { expected_revision: rev0, current_revision: rev0 + 1 },
+      }),
+    );
+    expect(prompt.list().pending[0]?.message.content).toEqual([{ type: 'text', text: 'v1' }]);
   });
 
   it.each([false, true])('keeps the original FIFO queue when immediate send overlaps turn-end drain: %s', async (concurrentDrain) => {
