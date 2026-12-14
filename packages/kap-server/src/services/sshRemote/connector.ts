@@ -5,6 +5,7 @@ import { readBoundedJsonBody } from '@kiki/klient/transports/http/bounded-body';
 import { AdmissionError, sameIdentity } from '../connections/admission';
 import { SystemSshProcess, type SshTunnelProcess } from './process';
 
+const DEFAULT_IDLE_GRACE_MS = 30_000;
 const bootstrapSchema = z.object({
   url: z.string().url(), token: z.string().min(32).max(4096).regex(/^[a-zA-Z0-9_-]+$/),
   serverId: z.string().min(1), identity: connectionIdentitySchema, serverVersion: z.string().min(1),
@@ -17,21 +18,48 @@ interface Slot {
   record: SshRemoteRecord; lifetime: AbortController;
   holds: Map<AbortSignal, { purpose: Purpose; dispose(): void }>;
   pending?: Promise<SshRemoteResolved>; tunnel?: SshTunnelProcess;
+  idleTimer?: ReturnType<typeof setTimeout>;
 }
 export interface SshRemoteRecord { id: string; target: ConnectionIdentity; transport: SshRemoteTransport }
 export interface SshRemoteResolved { id: string; endpoint: string; target: ConnectionIdentity }
 export interface SshRemoteOwner { endpoint: string; localOwnerToken: string; target: ConnectionIdentity; profile: SshRemoteProfile }
-export interface SshRemoteConnectorOptions { process?: SystemSshProcess; serverVersion?: string; fetch?: typeof fetch }
+export interface SshRemoteConnectorOptions { process?: SystemSshProcess; serverVersion?: string; fetch?: typeof fetch; idleGraceMs?: number }
 export class SshRemoteConnector {
   private readonly plans = new Map<string, PlanEntry>();
   private readonly slots = new Map<string, Slot>();
   private readonly process: SystemSshProcess;
   private readonly fetch: typeof fetch;
+  private readonly idleGraceMs: number;
   private readonly lifetime = new AbortController();
   private readonly timer: ReturnType<typeof setInterval>;
+  private onTunnelDropped?: (connectionId: string, endpoint: string) => void;
   constructor(private readonly options: SshRemoteConnectorOptions = {}) {
     this.process = options.process ?? new SystemSshProcess(); this.fetch = options.fetch ?? globalThis.fetch;
+    const rawIdleGrace = options.idleGraceMs;
+    this.idleGraceMs = rawIdleGrace !== undefined && Number.isFinite(rawIdleGrace) ? Math.max(0, rawIdleGrace) : DEFAULT_IDLE_GRACE_MS;
     this.timer = setInterval(() => { for (const [id, entry] of this.plans) if (entry.public.expiresAt <= Date.now()) this.plans.delete(id); }, 30000); this.timer.unref();
+  }
+  setOnTunnelDropped(listener: (connectionId: string, endpoint: string) => void): void {
+    this.onTunnelDropped = listener;
+  }
+  private clearIdleTimer(slot: Slot): void {
+    if (slot.idleTimer !== undefined) {
+      clearTimeout(slot.idleTimer);
+      slot.idleTimer = undefined;
+    }
+  }
+  private scheduleIdleClose(id: string, slot: Slot): void {
+    if (this.slots.get(id) !== slot || slot.holds.size > 0) return;
+    if (slot.tunnel === undefined || slot.tunnel.signal.aborted || this.idleGraceMs <= 0 || this.lifetime.signal.aborted) {
+      this.stop(id);
+      return;
+    }
+    this.clearIdleTimer(slot);
+    slot.idleTimer = setTimeout(() => {
+      slot.idleTimer = undefined;
+      if (this.slots.get(id) === slot && slot.holds.size === 0) this.stop(id);
+    }, this.idleGraceMs);
+    slot.idleTimer.unref();
   }
   private validateBootstrap(value: unknown): Bootstrap {
     const parsed = bootstrapSchema.safeParse(value);
@@ -94,11 +122,12 @@ export class SshRemoteConnector {
     }
     const current = slot;
     if (!current.holds.has(signal)) {
-      const release = () => { current.holds.get(signal)?.dispose(); current.holds.delete(signal); if (current.holds.size === 0) this.stop(record.id); };
+      const release = () => { current.holds.get(signal)?.dispose(); current.holds.delete(signal); if (current.holds.size === 0) this.scheduleIdleClose(record.id, current); };
       signal.addEventListener('abort', release, { once: true });
       current.holds.set(signal, { purpose, dispose: () => signal.removeEventListener('abort', release) });
       if (signal.aborted) release();
     } else if (current.holds.get(signal)?.purpose !== purpose) throw new AdmissionError(403, 'ssh_lease_purpose_mismatch');
+    this.clearIdleTimer(current);
     if (current.tunnel !== undefined) {
       if (current.tunnel.signal.aborted) { this.stop(record.id); throw new AdmissionError(502, 'ssh_tunnel_offline'); }
       return { id: record.id, endpoint: current.tunnel.endpoint, target: { ...record.target } };
@@ -111,7 +140,12 @@ export class SshRemoteConnector {
       const tunnel = await this.open(profile, bootstrap, current.lifetime.signal);
       if (this.slots.get(record.id) !== current || current.lifetime.signal.aborted) { await tunnel.close(); throw new AdmissionError(499, 'ssh_operation_cancelled'); }
       current.tunnel = tunnel;
-      tunnel.signal.addEventListener('abort', () => this.stop(record.id), { once: true });
+      tunnel.signal.addEventListener('abort', () => {
+        if (this.slots.get(record.id) !== current || current.tunnel !== tunnel) return;
+        const unexpected = !current.lifetime.signal.aborted && !this.lifetime.signal.aborted;
+        this.stop(record.id);
+        if (unexpected) this.onTunnelDropped?.(record.id, tunnel.endpoint);
+      }, { once: true });
       return { id: record.id, endpoint: tunnel.endpoint, target: { ...record.target } };
     })().catch((error: unknown) => { if (this.slots.get(record.id) === current) this.stop(record.id); throw error; });
     const result = await new Promise<SshRemoteResolved>((resolve, reject) => {
@@ -151,6 +185,7 @@ export class SshRemoteConnector {
     const slot = this.slots.get(id); if (slot === undefined) return;
     for (const [signal, hold] of slot.holds) if (purpose === undefined || hold.purpose === purpose) { hold.dispose(); slot.holds.delete(signal); }
     if (slot.holds.size > 0) return;
+    this.clearIdleTimer(slot);
     this.slots.delete(id); slot.lifetime.abort(); void slot.tunnel?.close();
   }
   async close(): Promise<void> {

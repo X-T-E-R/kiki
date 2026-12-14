@@ -297,6 +297,7 @@ export interface ConnectionSshConnector {
   stop(id: string, purpose?: 'gui' | 'bridge'): void;
   close(): Promise<void>;
   withOwner<T>(planId: string, callback: (owner: { endpoint: string; localOwnerToken: string; target: ConnectionIdentity; profile: SshRemoteProfile }) => Promise<T>, signal?: AbortSignal): Promise<T>;
+  setOnTunnelDropped?(listener: (connectionId: string, endpoint: string) => void): void;
 }
 export interface ConnectionLease { signal: AbortSignal; release(): void }
 export interface RemoteConnectionChange {
@@ -336,7 +337,7 @@ export class RemoteConnectionManager {
   private readonly failureStrikes = new Map<string, number>();
   private readonly connectCooldowns = new Map<string, { until: number; failures: number; reason: string; status: number }>();
   private readonly reversePreferredUntil = new Map<string, number>();
-  private readonly inflightReadForwards = new Map<string, { readonly promise: Promise<{ status: number; statusText: string; headers: Array<[string, string]>; body: Uint8Array<ArrayBuffer> }>; isSettled(): boolean }>();
+  private readonly inflightReadForwards = new Map<string, { readonly promise: Promise<{ status: number; statusText: string; headers: Array<[string, string]>; body: Uint8Array<ArrayBuffer> }>; readonly leaseSignals: Set<AbortSignal>; isSettled(): boolean }>();
   private readonly countedStrikeErrors = new WeakSet<object>();
   private readonly healthProbes = new Map<string, Promise<void>>();
   private readonly rttHistory = new Map<string, number[]>();
@@ -563,7 +564,23 @@ export class RemoteConnectionManager {
     this.changeListeners.add(listener);
     return { dispose: () => { this.changeListeners.delete(listener); } };
   }
-  private stopSummary(id: string): void { const lease = this.summaryLeases.get(id); this.summaryLeases.delete(id); lease?.release(); }
+  private hasActiveGuiLease(id: string, signal: AbortSignal): boolean {
+    const leases = this.active.get(id);
+    if (leases === undefined) return false;
+    for (const controller of leases) {
+      if (controller.signal === signal) return true;
+    }
+    return false;
+  }
+  private stopSummary(id: string): void {
+    const lease = this.summaryLeases.get(id);
+    this.summaryLeases.delete(id);
+    if (lease === undefined) return;
+    lease.release();
+    if ((this.active.get(id)?.size ?? 0) === 0) {
+      this.ssh?.stop(id, 'gui');
+    }
+  }
   private resolveHealthyState(id: string, rttMs?: number): 'online' | 'degraded' {
     if (rttMs === undefined) return 'online';
     const history = this.rttHistory.get(id) ?? [];
@@ -675,9 +692,9 @@ export class RemoteConnectionManager {
       let succeeded = false;
       try {
         const startedAt = performance.now();
-        const summaryDeadline = AbortSignal.any([lease.signal, AbortSignal.timeout(SPACE_SUMMARY_FORWARD_TIMEOUT_MS)]);
-        const response = await this.forward(record.id, { operation: 'spaceSummary' }, summaryDeadline);
-        const envelope = await readBoundedJsonBody(response, 16_384, summaryDeadline) as { code: number; data: unknown };
+        const response = await this.forward(record.id, { operation: 'spaceSummary' }, lease.signal);
+        const bodyDeadline = AbortSignal.any([lease.signal, AbortSignal.timeout(SPACE_SUMMARY_FORWARD_TIMEOUT_MS)]);
+        const envelope = await readBoundedJsonBody(response, 16_384, bodyDeadline) as { code: number; data: unknown };
         if (envelope.code !== 0) throw new AdmissionError(502, 'summary_unavailable');
         this.requireEpoch(record.id, epoch);
         lease.signal.throwIfAborted();
@@ -745,6 +762,10 @@ export class RemoteConnectionManager {
   constructor(homeDir: string, readonly identity: ConnectionIdentity, readonly ssh?: ConnectionSshConnector, private readonly resolveLocal?: (localSpaceId: string, target: ConnectionIdentity, signal: AbortSignal) => Promise<Omit<ConnectionTransport, 'id'>>, private readonly logger?: { warn(obj: Record<string, unknown>, msg: string): void }, readonly ccpTunnel?: CcpTunnelConnector) {
     this.path = join(homeDir, 'server', 'outbound-connections.json');
     this.secrets = new ConnectionSecretStore(homeDir);
+    this.ssh?.setOnTunnelDropped?.((connectionId) => {
+      this.stopSummary(connectionId);
+      this.invalidateProof(connectionId);
+    });
     this.ccpTunnel?.setOnTunnelDropped((connectionId, endpoint) => {
       const record = this.records.find((entry) => entry.id === connectionId);
       if (record?.pinnedFingerprint !== undefined) evictPinnedAgent(endpoint, record.pinnedFingerprint);
@@ -1413,6 +1434,18 @@ export class RemoteConnectionManager {
       }
       return { id, endpoint: validateEndpoint(resolved.endpoint), target: { ...resolved.target }, pinnedFingerprint: record.pinnedFingerprint };
     }
+    if (transportSpec?.kind === 'ssh') {
+      if (this.ssh === undefined) throw new AdmissionError(503, 'ssh_transport_unavailable');
+      try {
+        const transport = await this.ssh.acquire({ id: record.id, target: record.target, transport: transportSpec }, signal, purpose);
+        signal.throwIfAborted();
+        if (!sameIdentity(transport.target, record.target)) throw new AdmissionError(409, 'identity_changed');
+        return { id, endpoint: validateEndpoint(transport.endpoint), target: { ...transport.target } };
+      } catch (error) {
+        if (error instanceof AdmissionError && error.reason === 'identity_changed') this.failed(id, error, epoch);
+        throw error;
+      }
+    }
     const pending = this.transports.get(signal) ?? new Map<string, Promise<ConnectionTransport>>(); this.transports.set(signal, pending);
     const key = `${id}:${purpose}`;
     let acquired = pending.get(key);
@@ -1420,14 +1453,8 @@ export class RemoteConnectionManager {
       acquired = (async () => {
         if (transportSpec === undefined || transportSpec.kind === 'peer_socket') return this.resolveTransport(id);
         try {
-          let transport: Omit<ConnectionTransport, 'id'>;
-          if (transportSpec.kind === 'local_space') {
-            if (this.resolveLocal === undefined) throw new AdmissionError(503, 'local_space_transport_unavailable');
-            transport = await this.resolveLocal(transportSpec.localSpaceId, record.target, signal);
-          } else {
-            if (this.ssh === undefined) throw new AdmissionError(503, 'ssh_transport_unavailable');
-            transport = await this.ssh.acquire({ id: record.id, target: record.target, transport: transportSpec }, signal, purpose);
-          }
+          if (this.resolveLocal === undefined) throw new AdmissionError(503, 'local_space_transport_unavailable');
+          const transport = await this.resolveLocal(transportSpec.localSpaceId, record.target, signal);
           signal.throwIfAborted();
           if (!sameIdentity(transport.target, record.target)) throw new AdmissionError(409, 'identity_changed');
           return { id, endpoint: validateEndpoint(transport.endpoint), target: { ...transport.target } };
@@ -1461,7 +1488,7 @@ export class RemoteConnectionManager {
     if (this.summaryTimer !== undefined) clearInterval(this.summaryTimer);
     if (this.wakeTimer !== undefined) clearInterval(this.wakeTimer);
     if (this.netDebounceTimer !== undefined) clearTimeout(this.netDebounceTimer);
-    for (const id of [...this.active.keys(), ...this.bridgeActive.keys()]) this.stop(id);
+    for (const id of new Set([...this.active.keys(), ...this.bridgeActive.keys(), ...this.summaryLeases.keys()])) this.stop(id);
     this.verified.clear();
     this.failureStrikes.clear();
     this.connectCooldowns.clear();
@@ -1617,7 +1644,12 @@ export class RemoteConnectionManager {
     if (!record.enabled || record.state === 'identity_changed') throw new AdmissionError(409, record.lastError ?? 'connection_paused');
     if (!record.purposes.includes('gui') && record.transport !== undefined && record.transport.kind !== 'ccp_tunnel') throw new AdmissionError(403, 'gui_connection_required');
     try {
-      const transport = await this.acquireTransport(id, signal, 'gui');
+      const transportPromise = this.acquireTransport(id, signal, 'gui');
+      void transportPromise.catch(() => {});
+      const transport = deadlineSignal === signal
+        ? await transportPromise
+        : await raceSignal(transportPromise, deadlineSignal);
+      deadlineSignal.throwIfAborted();
       this.requireEpoch(id, epoch);
       const cached = forceProve ? undefined : this.verified.get(id);
       const now = Date.now();
@@ -1770,7 +1802,6 @@ export class RemoteConnectionManager {
     }
     const epoch = this.credentialEpoch(id);
     const timeoutMs = forwardTimeoutMs(operation);
-    const callSignal = timeoutMs === undefined ? signal : AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
     const method = CONNECTION_OPERATIONS[operation][0];
     const serializedBody = rawBody ?? (input.body === undefined ? undefined : JSON.stringify(input.body));
     const canSingleflight = rawBody === undefined
@@ -1928,17 +1959,39 @@ export class RemoteConnectionManager {
       }
     };
     if (canSingleflight) {
+      if (signal.aborted) throw signal.reason;
       const sfKey = `${id}:${epoch}:${operation}`;
       let entry = this.inflightReadForwards.get(sfKey);
       if (entry === undefined) {
         const flightTimeout = timeoutMs ?? DEFAULT_FORWARD_TIMEOUT_MS;
         let settled = false;
+        const leaseSignals = new Set<AbortSignal>();
         const promise = (async () => {
-          const sfLease = this.lease(id);
-          const sfDeadline = AbortSignal.any([sfLease.signal, AbortSignal.timeout(flightTimeout)]);
+          const summaryLease = this.summaryLeases.get(id);
+          const reuseSummaryLease = summaryLease !== undefined
+            && !summaryLease.signal.aborted
+            && this.hasActiveGuiLease(id, summaryLease.signal);
+          const sfLease = reuseSummaryLease ? undefined : this.lease(id);
+          const leaseSignal = reuseSummaryLease ? summaryLease.signal : sfLease!.signal;
+          const sfDeadline = AbortSignal.any([leaseSignal, AbortSignal.timeout(flightTimeout)]);
           try {
-            const res = await runWithRetry(sfLease.signal, sfDeadline, () => { settled = true; });
-            const buf = new Uint8Array(await res.arrayBuffer());
+            const res = await runWithRetry(leaseSignal, sfDeadline, () => { settled = true; });
+            const bodyPromise = res.arrayBuffer();
+            void bodyPromise.catch(() => {});
+            const buf = new Uint8Array(await raceSignal(bodyPromise, sfDeadline));
+            if (!reuseSummaryLease && !this.stopped && this.credentialEpoch(id) === epoch) {
+              const liveRecord = this.records.find((item) => item.id === id);
+              if (liveRecord?.transport?.kind === 'ssh') {
+                const liveSummary = this.summaryLeases.get(id);
+                if (liveSummary !== undefined && !liveSummary.signal.aborted && this.hasActiveGuiLease(id, liveSummary.signal)) {
+                  leaseSignals.add(liveSummary.signal);
+                }
+                for (const waiterSignal of leaseSignals) {
+                  if (waiterSignal === leaseSignal || waiterSignal.aborted || !this.hasActiveGuiLease(id, waiterSignal)) continue;
+                  await this.acquireTransport(id, waiterSignal, 'gui').catch(() => undefined);
+                }
+              }
+            }
             settled = true;
             return {
               status: res.status,
@@ -1950,32 +2003,35 @@ export class RemoteConnectionManager {
             settled = true;
             throw error;
           } finally {
-            sfLease.release();
+            sfLease?.release();
           }
         })();
-        entry = { promise, isSettled: () => settled };
+        entry = { promise, leaseSignals, isSettled: () => settled };
         this.inflightReadForwards.set(sfKey, entry);
         void promise.finally(() => {
           if (this.inflightReadForwards.get(sfKey) === entry) this.inflightReadForwards.delete(sfKey);
         }).catch(() => {});
       }
+      if (!signal.aborted && this.hasActiveGuiLease(id, signal)) {
+        entry.leaseSignals.add(signal);
+      }
       const activeEntry = entry;
       const buffered = await new Promise<{ status: number; statusText: string; headers: Array<[string, string]>; body: Uint8Array<ArrayBuffer> }>((resolve, reject) => {
-        if (callSignal.aborted && !activeEntry.isSettled()) {
-          reject(callSignal.reason);
+        if (signal.aborted && !activeEntry.isSettled()) {
+          reject(signal.reason);
           return;
         }
         const onAbort = () => {
-          if (!activeEntry.isSettled()) reject(callSignal.reason);
+          if (!activeEntry.isSettled()) reject(signal.reason);
         };
-        callSignal.addEventListener('abort', onAbort, { once: true });
+        signal.addEventListener('abort', onAbort, { once: true });
         activeEntry.promise.then(
           (value) => {
-            callSignal.removeEventListener('abort', onAbort);
+            signal.removeEventListener('abort', onAbort);
             resolve(value);
           },
           (error) => {
-            callSignal.removeEventListener('abort', onAbort);
+            signal.removeEventListener('abort', onAbort);
             reject(error);
           },
         );
@@ -1986,6 +2042,7 @@ export class RemoteConnectionManager {
         headers: buffered.headers,
       });
     }
+    const callSignal = timeoutMs === undefined ? signal : AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
     return runWithRetry(signal, callSignal);
   }
   async provePeer(endpoint: string, target: ConnectionIdentity, credential: { grant: string; grantId?: string }, signal?: AbortSignal, fingerprint?: string, expectedStatus: 'approved' | 'invited' = 'approved', candidates?: PinnedCandidateRoutes, p2pDialer?: P2pIceDialer): Promise<PeerHandshakeMetadata> {

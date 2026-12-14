@@ -5,14 +5,16 @@ import { spawn } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ConnectionIdentity, SshRemoteProfile, SshRemotePlan, RemoteConnection } from '@kiki/protocol';
 import { createKlient, createConnectionKlient } from '@kiki/klient/http';
 import { ISessionManager, ISessionContext, ensureMainAgent, IListThreadsTool, ISendMessageToThreadTool, IThreadMailboxStore, type ThreadRef } from '@kiki/agent-core-v2';
 import { startServer, type RunningServer } from '../src/start';
 import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
+import { ConnectionAdmission } from '../src/services/connections/admission';
+import { RemoteConnectionManager } from '../src/services/connections/manager';
 import { SshRemoteConnector, type SshRemoteRecord } from '../src/services/sshRemote/connector';
-import { SystemSshProcess, remoteServeCommand, sshArguments } from '../src/services/sshRemote/process';
+import { SystemSshProcess, remoteServeCommand, sshArguments, type SshTunnelProcess } from '../src/services/sshRemote/process';
 
 const paths: string[] = []; const connectors: SshRemoteConnector[] = []; const servers: Server[] = []; const kapServers: RunningServer[] = [];
 afterEach(async () => {
@@ -23,7 +25,7 @@ afterEach(async () => {
 });
 const identity = (): ConnectionIdentity => ({ homeId: randomUUID(), hostId: randomUUID(), protocol: 1 });
 const profile = (): SshRemoteProfile => ({ id: 'fixture', label: 'Fixture', target: { kind: 'alias', alias: 'fixture-alias' }, releaseChannel: 'stable', remoteHome: '/fixture home', remoteExecutable: 'kiki', remoteShell: 'posix' });
-async function fixture(options: { running?: boolean; noReady?: boolean; failQuery?: boolean } = {}) {
+async function fixture(options: { running?: boolean; noReady?: boolean; failQuery?: boolean; idleGraceMs?: number } = {}) {
   const path = await mkdtemp(join(tmpdir(), 'kiki-ssh-fixture-')); paths.push(path);
   const target = identity(); const token = 'a'.repeat(43); const serverId = randomUUID(); const requests: { path: string; token?: string }[] = [];
   const server = createServer((req, res) => {
@@ -42,7 +44,7 @@ async function fixture(options: { running?: boolean; noReady?: boolean; failQuer
     bootstrap: { url: `http://127.0.0.1:${address.port}`, token, serverId, identity: target, serverVersion: 'fixture-version', dangerousBypassAuth: false, buildChannel: 'stable' } };
   await writeFile(configPath, JSON.stringify(config));
   const process = new SystemSshProcess({ executable: globalThis.process.execPath, prefix: [resolve(import.meta.dirname, 'fixtures/system-ssh.mjs'), configPath], timeoutMs: 1200 });
-  const connector = new SshRemoteConnector({ process, serverVersion: 'fixture-version' }); connectors.push(connector);
+  const connector = new SshRemoteConnector({ process, serverVersion: 'fixture-version', idleGraceMs: options.idleGraceMs }); connectors.push(connector);
   const record: SshRemoteRecord = { id: randomUUID(), target, transport: { kind: 'ssh', profile: profile() } };
   const events = async () => (await readFile(log, 'utf8')).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as { kind: string; pid?: number; port?: number; args?: string[] });
   return { connector, record, config, configPath, events, requests, token };
@@ -108,7 +110,7 @@ describe('system OpenSSH source lifecycle (isolated executable, real loopback HT
     expect(f.requests).toEqual([]);
   });
   it('holds two tunnels independently and releases GUI without interrupting bridge or another target', async () => {
-    const a = await fixture(); const b = await fixture(); const gui = new AbortController(); const bridge = new AbortController(); const other = new AbortController();
+    const a = await fixture({ idleGraceMs: 0 }); const b = await fixture({ idleGraceMs: 0 }); const gui = new AbortController(); const bridge = new AbortController(); const other = new AbortController();
     await writeFile(a.configPath, JSON.stringify({ ...a.config, aliases: { 'fixture-b': b.configPath } }));
     b.record.transport.profile.target = { kind: 'alias', alias: 'fixture-b' };
     const [first, second] = await Promise.all([a.connector.acquire(a.record, gui.signal, 'gui'), a.connector.acquire(b.record, other.signal, 'gui')]);
@@ -293,4 +295,328 @@ describe('SSH connector consumed by real source KAP/broker/thread bridge', () =>
       expect((await f.events()).filter((e) => e.kind === 'ensure')).toHaveLength(0);
     } finally { await aClient.close(); await bClient.close(); }
   }, 60000);
+});
+
+describe('SSH backgroundSummary tunnel retention and idle grace regressions', () => {
+  async function mockSshManagerFixture(options: { backgroundSummary: boolean; idleGraceMs?: number }) {
+    const root = await mkdtemp(join(tmpdir(), 'kiki-ssh-retention-'));
+    paths.push(root);
+    const sourceHome = join(root, 'source');
+    const targetHome = join(root, 'target');
+    await mkdir(sourceHome, { recursive: true });
+    await mkdir(targetHome, { recursive: true });
+    const sourceIdentity = identity();
+    const targetIdentity = identity();
+    const serverId = randomUUID();
+    const localOwnerToken = 'b'.repeat(43);
+    const admission = new ConnectionAdmission(targetHome, targetIdentity);
+    await admission.setEnabled(true);
+    const approval = await admission.approvePeer(sourceIdentity, 'Source');
+
+    let handshakeHits = 0;
+    let summaryHits = 0;
+    let metaHits = 0;
+    let stallNextSummary = false;
+    const stalledSummaryResponses: Array<() => void> = [];
+
+    const targetServer = createServer((req, res) => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url === '/api/meta') {
+        metaHits += 1;
+        res.end(JSON.stringify({
+          code: 0,
+          data: {
+            server_home_id: targetIdentity.homeId,
+            server_id: serverId,
+            server_version: 'fixture-version',
+            dangerous_bypass_auth: false,
+          },
+        }));
+        return;
+      }
+      if (req.url === '/api/remote-connections/handshake') {
+        handshakeHits += 1;
+        const nonce = typeof req.headers['x-kiki-handshake-nonce'] === 'string' ? req.headers['x-kiki-handshake-nonce'] : undefined;
+        const proofHeader = typeof req.headers['x-kiki-handshake-proof'] === 'string' ? req.headers['x-kiki-handshake-proof'] : undefined;
+        const grantId = typeof req.headers['x-kiki-handshake-grant'] === 'string' ? req.headers['x-kiki-handshake-grant'] : undefined;
+        if (nonce !== undefined && proofHeader !== undefined) {
+          const inspected = admission.inspectHandshakeProof({ nonce, proof: proofHeader, grantId });
+          if (inspected !== undefined) {
+            res.setHeader('x-kiki-handshake-status', inspected.status);
+            res.setHeader('x-kiki-handshake-proof', inspected.proof);
+          }
+        }
+        res.end(JSON.stringify({
+          code: 0,
+          data: { identity: targetIdentity, serverId, inboundEnabled: true },
+        }));
+        return;
+      }
+      if (req.url === '/api/space-summary') {
+        summaryHits += 1;
+        if (stallNextSummary) {
+          stallNextSummary = false;
+          stalledSummaryResponses.push(() => {
+            if (!res.writableEnded) res.end();
+          });
+          return;
+        }
+        res.end(JSON.stringify({
+          code: 0,
+          data: { online: true, busy_sessions: 0, needs_you_sessions: 0, revision: `rev-${summaryHits}`, as_of: Date.now() },
+        }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ code: 404, msg: 'not_found' }));
+    });
+    servers.push(targetServer);
+    targetServer.listen(0, '127.0.0.1');
+    await once(targetServer, 'listening');
+    const address = targetServer.address();
+    if (address === null || typeof address === 'string') throw new Error('Target did not bind');
+    const targetEndpoint = `http://127.0.0.1:${address.port}`;
+
+    let queryCalls = 0;
+    let tunnelCalls = 0;
+    let tunnelCloseCalls = 0;
+    const tunnels: Array<{ endpoint: string; controller: AbortController; closed: boolean }> = [];
+
+    const mockProcess = {
+      query: vi.fn(async () => {
+        queryCalls += 1;
+        return {
+          url: targetEndpoint,
+          token: localOwnerToken,
+          serverId,
+          identity: targetIdentity,
+          serverVersion: 'fixture-version',
+          dangerousBypassAuth: false as const,
+          buildChannel: 'stable',
+        };
+      }),
+      tunnel: vi.fn(async (): Promise<SshTunnelProcess> => {
+        tunnelCalls += 1;
+        const controller = new AbortController();
+        const entry = { endpoint: targetEndpoint, controller, closed: false };
+        tunnels.push(entry);
+        return {
+          endpoint: targetEndpoint,
+          signal: controller.signal,
+          close: async () => {
+            if (!entry.closed) {
+              entry.closed = true;
+              tunnelCloseCalls += 1;
+            }
+            controller.abort(new Error('tunnel_closed'));
+          },
+        };
+      }),
+      close: vi.fn(async () => {
+        for (const entry of tunnels) {
+          if (!entry.closed) {
+            entry.closed = true;
+            tunnelCloseCalls += 1;
+          }
+          entry.controller.abort(new Error('process_closed'));
+        }
+      }),
+    };
+
+    const connector = new SshRemoteConnector({
+      process: mockProcess as unknown as SystemSshProcess,
+      serverVersion: 'fixture-version',
+      idleGraceMs: options.idleGraceMs,
+    });
+    connectors.push(connector);
+    const manager = new RemoteConnectionManager(sourceHome, sourceIdentity, connector);
+    await manager.ready();
+
+    const addConnection = async (backgroundSummary = options.backgroundSummary) => {
+      const id = randomUUID();
+      const sshProfile = profile();
+      return manager.storePeer(
+        {
+          id,
+          credentialRef: id,
+          label: 'Mock SSH Target',
+          endpoint: `ssh://${encodeURIComponent(sshProfile.id)}`,
+          transport: { kind: 'ssh', profile: sshProfile },
+          target: targetIdentity,
+          enabled: true,
+          purposes: ['gui'],
+          backgroundSummary,
+          state: 'online',
+          activeLeases: 0,
+        },
+        {
+          ownerToken: approval.peerToken,
+          grant: approval.peerToken,
+          grantId: approval.grantId,
+          revision: approval.revision,
+        },
+      );
+    };
+
+    return {
+      admission,
+      connector,
+      manager,
+      mockProcess,
+      tunnels,
+      addConnection,
+      setStallNextSummary: (value: boolean) => { stallNextSummary = value; },
+      releaseStalledSummaries: () => { for (const finish of stalledSummaryResponses.splice(0)) finish(); },
+      counts: () => ({
+        queryCalls,
+        tunnelCalls,
+        tunnelCloseCalls,
+        handshakeHits,
+        summaryHits,
+        metaHits,
+      }),
+    };
+  }
+
+  it('reuses one SSH tunnel across backgroundSummary polls, isolates per-poll timeouts, and tears down cleanly on drop, disable, remove, and close', async () => {
+    const f = await mockSshManagerFixture({ backgroundSummary: true });
+    const record = await f.addConnection(true);
+    const baseNow = Date.now();
+    let offset = 0;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => baseNow + offset);
+    const nativeTimeout = AbortSignal.timeout.bind(AbortSignal);
+    let timeoutSpy: ReturnType<typeof vi.spyOn> | undefined;
+    try {
+      for (let round = 0; round < 4; round += 1) {
+        offset = round * 6_000;
+        await f.manager.pollSummaries();
+      }
+      expect(f.counts().queryCalls).toBe(1);
+      expect(f.counts().tunnelCalls).toBe(1);
+      expect(f.counts().tunnelCloseCalls).toBe(0);
+      expect(f.counts().summaryHits).toBe(4);
+      expect(f.counts().handshakeHits).toBe(2);
+      expect(f.connector.status(record.id)).toMatchObject({ state: 'ready', guiLeases: 1, bridgeLeases: 0 });
+      expect(f.manager.get(record.id).state).toBe('online');
+
+      f.setStallNextSummary(true);
+      timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => nativeTimeout(ms === 10_000 ? 80 : ms));
+      offset += 6_000;
+      await f.manager.pollSummaries();
+      timeoutSpy.mockRestore();
+      timeoutSpy = undefined;
+      f.releaseStalledSummaries();
+
+      expect(f.counts().queryCalls).toBe(1);
+      expect(f.counts().tunnelCalls).toBe(1);
+      expect(f.counts().tunnelCloseCalls).toBe(0);
+      expect(f.connector.status(record.id)).toMatchObject({ state: 'ready', guiLeases: 1 });
+
+      offset += 20_000;
+      await f.manager.pollSummaries();
+      expect(f.counts().queryCalls).toBe(1);
+      expect(f.counts().tunnelCalls).toBe(1);
+      expect(f.manager.get(record.id).state).toBe('online');
+
+      f.tunnels[0]!.controller.abort(new Error('unexpected_ssh_exit'));
+      expect(f.counts().tunnelCloseCalls).toBe(1);
+      expect(f.connector.status(record.id).state).toBe('offline');
+      expect(f.manager.list()[0]?.activeLeases).toBe(0);
+
+      offset += 6_000;
+      await f.manager.pollSummaries();
+      expect(f.counts().queryCalls).toBe(2);
+      expect(f.counts().tunnelCalls).toBe(2);
+      expect(f.connector.status(record.id)).toMatchObject({ state: 'ready', guiLeases: 1 });
+      expect(f.manager.get(record.id).state).toBe('online');
+
+      await f.manager.enable(record.id, false);
+      expect(f.counts().tunnelCloseCalls).toBe(2);
+      expect(f.connector.status(record.id).state).toBe('offline');
+      expect(f.manager.list()[0]?.activeLeases).toBe(0);
+
+      await f.manager.enable(record.id, true);
+      offset += 6_000;
+      await f.manager.pollSummaries();
+      expect(f.counts().tunnelCalls).toBe(3);
+      expect(f.connector.status(record.id)).toMatchObject({ state: 'ready', guiLeases: 1 });
+
+      await f.manager.remove(record.id);
+      expect(f.counts().tunnelCloseCalls).toBe(3);
+      expect(f.connector.status(record.id).state).toBe('offline');
+
+      const closingRecord = await f.addConnection(true);
+      offset += 6_000;
+      await f.manager.pollSummaries();
+      expect(f.counts().tunnelCalls).toBe(4);
+      expect(f.connector.status(closingRecord.id)).toMatchObject({ state: 'ready', guiLeases: 1 });
+
+      await f.manager.close();
+      expect(f.counts().tunnelCloseCalls).toBe(4);
+      expect(f.connector.status(closingRecord.id).state).toBe('offline');
+    } finally {
+      timeoutSpy?.mockRestore();
+      nowSpy.mockRestore();
+      f.releaseStalledSummaries();
+      await f.manager.close();
+      await f.admission.close();
+    }
+  });
+
+  it('reuses a warm SSH tunnel across short-lived non-backgroundSummary forwards within idleGraceMs and closes after expiry or explicit stop', async () => {
+    const f = await mockSshManagerFixture({ backgroundSummary: false, idleGraceMs: 150 });
+    const record = await f.addConnection(false);
+    try {
+      const lease1 = f.manager.lease(record.id);
+      try {
+        const res1 = await f.manager.forward(record.id, { operation: 'meta' }, lease1.signal);
+        expect(res1.status).toBe(200);
+        await res1.json();
+      } finally {
+        lease1.release();
+      }
+
+      expect(f.counts().queryCalls).toBe(1);
+      expect(f.counts().tunnelCalls).toBe(1);
+      expect(f.counts().tunnelCloseCalls).toBe(0);
+      expect(f.connector.status(record.id)).toMatchObject({ state: 'ready', guiLeases: 0, bridgeLeases: 0 });
+
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      const lease2 = f.manager.lease(record.id);
+      try {
+        const res2 = await f.manager.forward(record.id, { operation: 'meta' }, lease2.signal);
+        expect(res2.status).toBe(200);
+        await res2.json();
+      } finally {
+        lease2.release();
+      }
+
+      expect(f.counts().queryCalls).toBe(1);
+      expect(f.counts().tunnelCalls).toBe(1);
+      expect(f.counts().tunnelCloseCalls).toBe(0);
+
+      await vi.waitFor(() => {
+        expect(f.counts().tunnelCloseCalls).toBe(1);
+        expect(f.connector.status(record.id).state).toBe('offline');
+      }, { timeout: 1_500 });
+
+      const lease3 = f.manager.lease(record.id);
+      try {
+        const res3 = await f.manager.forward(record.id, { operation: 'meta' }, lease3.signal);
+        expect(res3.status).toBe(200);
+        await res3.json();
+      } finally {
+        lease3.release();
+      }
+      expect(f.counts().tunnelCalls).toBe(2);
+      expect(f.connector.status(record.id).state).toBe('ready');
+
+      f.connector.stop(record.id);
+      expect(f.counts().tunnelCloseCalls).toBe(2);
+      expect(f.connector.status(record.id).state).toBe('offline');
+    } finally {
+      await f.manager.close();
+      await f.admission.close();
+    }
+  });
 });
