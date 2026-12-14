@@ -18,6 +18,7 @@ import { IAgentContextMemoryService, type ContextCompactionInput } from '#/agent
 import type { ContextMessage } from '#/agent/contextMemory/types';
 import { budgetFileReads, collectFileReads, fileReadLedgerBudget, renderFileReads, withoutFileReadLedgerText } from '#/agent/contextMemory/fileReadLedger';
 import { IAgentTokenCountingService } from '#/agent/tokenCounting/tokenCounting';
+import { tokenCountingKey } from '#/agent/tokenCounting/tokenCountingOps';
 import {
   IAgentLLMRequesterService,
   type AgentLLMRequestFinish,
@@ -54,7 +55,7 @@ import { IConfigService } from '#/app/config/config';
 import { extractErrorSummarySource, extractRedactedErrorSummary } from '#/app/telemetry/errorTelemetrySanitize';
 import { type LoopControl } from '#/agent/loop/configSection';
 import { contextWindowEpochKey } from './windowEpoch';
-import { ContextClear } from '#/agent/contextMemory/contextEvents';
+import { ContextClear, ContextUndo } from '#/agent/contextMemory/contextEvents';
 import { ContextStrategyOverrideChanged, contextStrategyOverrideKey } from './contextStrategyOps';
 import { evaluateFreshEligibility, type ReasonCode } from './freshEligibility';
 import { computeStandingDirectives, relayFileReads, renderLinkedBoardCards, renderPendingReceipts, renderRelay, stripPendingDirectiveSections, type RelayInput } from './relayPackage';
@@ -63,6 +64,7 @@ import {
   APIEmptyResponseError,
   APIStatusError,
   isRetryableMalformedFunctionCallError,
+  requestDeliveryProvenance,
 } from '#/kosong/contract/errors';
 import { createUserMessage, isToolCall, isToolCallPart, type Message } from '#/kosong/contract/message';
 import type { ToolChoice } from '#/kosong/contract/provider';
@@ -98,6 +100,7 @@ import {
 import {
   RuntimeCompactionStrategy,
   countCompactionSummaries,
+  lastCompactionSummaryIndex,
   type CompactionStrategy,
 } from './strategy';
 import { reduceCompactionInput } from './compactionInput';
@@ -224,6 +227,9 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
   private pendingManualBeginTime: number | undefined;
   private pendingProactiveRenewal: PendingProactiveRenewal | null = null;
   private compactedHistoryLength: number | null = null;
+  private compactedWindowEpoch: number | null = null;
+  private compactedSummaryMessage: ContextMessage | null = null;
+  private compactedMaxContextTokens: number | null = null;
   private consecutiveLowReleases = 0;
 
   constructor(
@@ -269,7 +275,10 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
       () => this.requestTokens([]),
     );
     this._register(this.eventBus.subscribe(AgentStatusUpdated, (event) => {
-      if (event.model !== undefined) this.publishAutoCompactStatus();
+      if (event.model !== undefined) {
+        this.reconcileCompactionBaseline();
+        this.publishAutoCompactStatus();
+      }
     }));
     this._register(
       this.dispatcher.hooks.onDidRestore.register('full-compaction', async (_ctx, next) => {
@@ -289,7 +298,13 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     this._register(
       this.eventBus.subscribe(ContextClear, () => {
         this.pendingProactiveRenewal = null;
+        this.clearCompactionBaseline();
         this.resetObservedContextEvidence();
+      }),
+    );
+    this._register(
+      this.eventBus.subscribe(ContextUndo, () => {
+        this.reconcileCompactionBaseline();
       }),
     );
     this._register(
@@ -307,7 +322,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     this._register(
       this.loopService.registerLoopErrorHandler({
         id: 'full-compaction',
-        match: (context) => this.shouldRecoverFromContextOverflow(context.error),
+        match: (context) => this.shouldRecoverTurnFromContextOverflow(context.error),
         handle: (context) => this.recoverFromContextOverflow(context),
       }),
     );
@@ -411,12 +426,35 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     };
   }
 
+  private externalExecutorLabel(): string {
+    const profileData = this.profile.data();
+    return profileData.executorId ?? profileData.driver ?? 'external';
+  }
+
+  private assertNativeAutoCompactSupported(): void {
+    if (!isExternalExecutorProfile(this.profile.data())) return;
+    throw new Error2(
+      ErrorCodes.REQUEST_INVALID,
+      `Automatic compaction settings are unavailable for external executor "${this.externalExecutorLabel()}".`,
+    );
+  }
+
+  private assertNativeCompactionSupported(operation: string): void {
+    if (!isExternalExecutorProfile(this.profile.data())) return;
+    throw new Error2(
+      ErrorCodes.COMPACTION_UNABLE,
+      `${operation} is unavailable for external executor "${this.externalExecutorLabel()}".`,
+    );
+  }
+
   getAutoCompact(): ResolvedAutoCompact {
+    this.assertNativeAutoCompactSupported();
     const resolved = this.resolveModelContextWithEffectiveMax();
     return resolveAutoCompact(resolved, resolved.sessionAutoCompact, () => this.requestTokens([]));
   }
 
   getDefaultAutoCompact(): ResolvedAutoCompact {
+    this.assertNativeAutoCompactSupported();
     return resolveAutoCompact(this.resolveModelContextWithEffectiveMax(), undefined, () => this.requestTokens([]));
   }
 
@@ -591,9 +629,95 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     return undefined;
   }
 
-  private repeatCompactionGrowthSatisfied(excludeToolCallId?: string): boolean {
+  private currentCompactionCapacity(): number | null {
+    if (isExternalExecutorProfile(this.profile.data()) || !this.profile.hasModel()) return null;
+    try {
+      return this.getEffectiveMaxContextTokens();
+    } catch {
+      return null;
+    }
+  }
+
+  private clearCompactionBaseline(): void {
+    this.lastCompactedTokenCount = null;
+    this.compactedHistoryLength = null;
+    this.compactedWindowEpoch = null;
+    this.compactedSummaryMessage = null;
+    this.compactedMaxContextTokens = null;
+    this.consecutiveLowReleases = 0;
+  }
+
+  private reconcileCompactionBaseline(): void {
+    if (
+      this.compactedHistoryLength === null &&
+      this.lastCompactedTokenCount === null &&
+      this.consecutiveLowReleases === 0
+    ) {
+      return;
+    }
+    const history = this.context.get();
+    if (history.length === 0) {
+      this.clearCompactionBaseline();
+      return;
+    }
+    if (
+      this.compactedWindowEpoch !== null &&
+      this.states.get(contextWindowEpochKey) !== this.compactedWindowEpoch
+    ) {
+      this.clearCompactionBaseline();
+      return;
+    }
+    if (this.compactedHistoryLength !== null && history.length < this.compactedHistoryLength) {
+      this.clearCompactionBaseline();
+      return;
+    }
+    const summaryIndex = lastCompactionSummaryIndex(history);
+    if (this.compactedSummaryMessage !== null) {
+      if (
+        summaryIndex < 0 ||
+        (this.compactedHistoryLength !== null && summaryIndex >= this.compactedHistoryLength)
+      ) {
+        this.clearCompactionBaseline();
+        return;
+      }
+      const currentSummary = history[summaryIndex];
+      const sameSummary =
+        currentSummary === this.compactedSummaryMessage ||
+        (currentSummary?.id !== undefined && currentSummary.id === this.compactedSummaryMessage.id);
+      if (!sameSummary) {
+        this.clearCompactionBaseline();
+        return;
+      }
+    }
+    const currentCapacity = this.currentCompactionCapacity();
+    if (
+      this.compactedMaxContextTokens !== null &&
+      currentCapacity !== null &&
+      currentCapacity !== this.compactedMaxContextTokens
+    ) {
+      this.clearCompactionBaseline();
+    }
+  }
+
+  private restoreCompactionBaselineFromReplay(): void {
+    const history = this.context.get();
+    const summaryIndex = lastCompactionSummaryIndex(history);
+    if (summaryIndex < 0) return;
+    const anchor = this.states.get(tokenCountingKey).anchors[0];
+    if (anchor === undefined || anchor.measured || anchor.length <= summaryIndex || anchor.length > history.length) {
+      return;
+    }
+    this.lastCompactedTokenCount = anchor.tokens;
+    this.compactedHistoryLength = anchor.length;
+    this.compactedWindowEpoch = this.states.get(contextWindowEpochKey);
+    this.compactedSummaryMessage = history[summaryIndex]!;
+    this.compactedMaxContextTokens = this.currentCompactionCapacity();
+    this.consecutiveLowReleases = 0;
+  }
+
+  private nonInjectionGrowthSinceCompaction(excludeToolCallId?: string): number {
     const boundary = this.compactedHistoryLength;
-    if (boundary === null) return true;
+    if (boundary === null) return Infinity;
     const suffix = this.context.get().slice(boundary).filter((message) => {
       if (message.partial === true || message.origin?.kind === 'injection' || message.origin?.kind === 'compaction_summary') {
         return false;
@@ -610,12 +734,39 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
       }
       return true;
     });
-    const growth = this.tokenCounting.estimateMessages(suffix);
-    const required = Math.max(1, Math.min(4_000, Math.ceil(0.02 * this.getAutoCompact().tokens)));
-    return growth >= required;
+    return this.tokenCounting.estimateMessages(suffix);
+  }
+
+  private repeatCompactionRequiredGrowth(): number {
+    return Math.max(1, Math.min(4_000, Math.ceil(0.02 * this.getAutoCompact().tokens)));
+  }
+
+  private repeatCompactionGrowthSatisfied(excludeToolCallId?: string): boolean {
+    this.reconcileCompactionBaseline();
+    if (this.compactedHistoryLength === null) return true;
+    return this.nonInjectionGrowthSinceCompaction(excludeToolCallId) >= this.repeatCompactionRequiredGrowth();
+  }
+
+  private lowReleaseRecoveryGrowthSatisfied(): boolean {
+    if (this.compactedHistoryLength === null) return true;
+    const threshold = this.getAutoCompact().tokens;
+    const required = Math.max(this.repeatCompactionRequiredGrowth(), Math.ceil(0.05 * threshold));
+    return this.nonInjectionGrowthSinceCompaction() >= required;
+  }
+
+  private hasAutoCompactablePrefix(): boolean {
+    const history = this.context.get();
+    if (history.length === 0) return false;
+    return (
+      Math.max(
+        this.strategy.computeCompactCount(history, 'auto', true),
+        this.strategy.computeCompactCount(history, 'auto', false),
+      ) > 0
+    );
   }
 
   setAutoCompactOverride(tokens: number | null): void {
+    this.assertNativeAutoCompactSupported();
     if (tokens !== null && (!Number.isSafeInteger(tokens) || tokens <= 0)) {
       throw new Error2(ErrorCodes.CONFIG_INVALID, 'session auto_compact must be an absolute positive integer token count, not a percentage');
     }
@@ -692,6 +843,11 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
       }));
   }
 
+  private shouldRecoverTurnFromContextOverflow(error: unknown): boolean {
+    if (requestDeliveryProvenance(error) !== undefined) return false;
+    return this.shouldRecoverFromContextOverflow(error);
+  }
+
   private shouldRecoverFromContextOverflow(
     error: unknown,
     estimatedRequestTokens = this.currentRequestTokens(),
@@ -759,6 +915,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
   }
 
   begin(input: FullCompactionInput, overflowRecovery?: { readonly attempt: number }): boolean {
+    this.assertNativeCompactionSupported('Native compaction');
     if (this._compacting?.persistBlocked) {
       this.resumePersist();
       return true;
@@ -855,7 +1012,13 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     proactiveRenewal?: PendingProactiveRenewal,
   ): boolean {
     try {
-      const tokenCount = this.validateCompactionStart(data.source, overflowRecovery !== undefined || proactiveRenewal !== undefined);
+      const escalated = overflowRecovery !== undefined || proactiveRenewal !== undefined;
+      if (data.source === 'auto' && !escalated && !this.hasAutoCompactablePrefix()) {
+        const cleanup = quiescence?.dispose();
+        if (isPromiseLike(cleanup)) Promise.resolve(cleanup).catch(onUnexpectedError);
+        return false;
+      }
+      const tokenCount = this.validateCompactionStart(data.source, escalated);
       if (overflowRecovery === undefined && !this.reserveCompactionSlot(data.source)) {
         const cleanup = quiescence?.dispose();
         if (isPromiseLike(cleanup)) Promise.resolve(cleanup).catch(onUnexpectedError);
@@ -1050,10 +1213,15 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     } catch (error) {
       this.log.error('failed to refresh system prompt after compaction', { error });
     }
+    const history = this.context.get();
+    const summaryIndex = lastCompactionSummaryIndex(history);
     this.consecutiveLowReleases = active.trigger === 'auto' && result.tokensAfter >= 0.95 * result.tokensBefore
       ? this.consecutiveLowReleases + 1 : 0;
     this.lastCompactedTokenCount = result.tokensAfter;
-    this.compactedHistoryLength = this.context.get().length;
+    this.compactedHistoryLength = history.length;
+    this.compactedWindowEpoch = this.states.get(contextWindowEpochKey);
+    this.compactedSummaryMessage = summaryIndex >= 0 ? history[summaryIndex]! : null;
+    this.compactedMaxContextTokens = this.currentCompactionCapacity();
     if (!this.markCompleted(active)) throw compactionCancelledReason(active);
     const { contextSummary: _contextSummary, ...eventResult } = result;
     void _contextSummary;
@@ -1104,6 +1272,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
   }
 
   private normalizeAfterReplay(): void {
+    this.restoreCompactionBaselineFromReplay();
     const state = this.states.get(fullCompactionKey);
     if (state.phase !== 'running' && state.phase !== 'queued') return;
     void this.dispatcher.dispatch(new FullCompactionCancel({ queued: true }));
@@ -1112,11 +1281,9 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
 
   private resetForTurn(): void {
     this.compactionCountInTurn = 0;
-    this.lastCompactedTokenCount = null;
-    this.compactedHistoryLength = null;
-    this.consecutiveLowReleases = 0;
     this.consecutiveOverflowCompactions = 0;
     this.pendingProactiveRenewal = null;
+    this.reconcileCompactionBaseline();
   }
 
   private async recoverFromContextOverflow(
@@ -1320,17 +1487,26 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
 
   private checkAutoCompaction(): boolean {
     if (this._compacting) return true;
-    if (this.consecutiveLowReleases >= 2 || this.compactionCountInTurn >= this.strategy.maxCompactionPerTurn) return false;
+    if (isExternalExecutorProfile(this.profile.data())) return false;
+    this.reconcileCompactionBaseline();
+    if (this.compactionCountInTurn >= this.strategy.maxCompactionPerTurn) return false;
+    if (
+      this.consecutiveLowReleases >= 2 &&
+      (this.compactionCountInTurn > 0 || !this.lowReleaseRecoveryGrowthSatisfied())
+    ) {
+      return false;
+    }
     this.foldReemittedRemindersIntoCompactionBaseline();
     if (
       this.lastCompactedTokenCount !== null &&
-      this.tokenCountWithPending() <= this.lastCompactedTokenCount
+      this.tokenCountWithPending() <= this.lastCompactedTokenCount &&
+      (this.compactedHistoryLength === null || !this.repeatCompactionGrowthSatisfied())
     ) {
       return false;
     }
     if (!this.strategy.shouldCompact(this.tokenCountWithPending())) return false;
-    if (this.compactedHistoryLength !== null && (!this.repeatCompactionGrowthSatisfied() ||
-      this.strategy.computeCompactCount(this.context.get(), 'auto', false) <= 0)) return false;
+    if (this.compactedHistoryLength !== null && !this.repeatCompactionGrowthSatisfied()) return false;
+    if (!this.hasAutoCompactablePrefix()) return false;
     return this.begin({ source: 'auto' });
   }
 
@@ -1521,6 +1697,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
   }
 
   async prepareSummary(input: PrepareSummaryInput, signal: AbortSignal): Promise<string | undefined> {
+    this.assertNativeCompactionSupported('Compact summary preparation');
     const history = input.authorizedHistory;
     const compactCount = Math.max(0, Math.min(input.compactCount, history.length));
     if (compactCount <= 0) return undefined;

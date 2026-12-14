@@ -7,7 +7,7 @@ import { ILogService } from '#/_base/log/log';
 import { IEventDispatcher } from '#/state/eventDispatcher';
 import { join } from 'pathe';
 
-import { attachErrorDetails, toErrorPayload } from '#/errors';
+import { attachErrorDetails, ErrorCodes, toErrorPayload } from '#/errors';
 import { UNKNOWN_CAPABILITY } from '#/kosong/contract/capability';
 import { fullCompactionKey } from '#/agent/fullCompaction/compactionOps';
 import { panelAccountingKey } from '#/agent/usage/panelAccounting';
@@ -3380,6 +3380,133 @@ describe('FullCompaction', () => {
     expect(events).toContainEqual(expect.objectContaining({ event: 'turn.ended', args: expect.objectContaining({ reason: 'completed' }) }));
   }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
 
+  it('preserves the compaction baseline across 6 short turns near the soft threshold and resumes on real growth, overflow, or manual compaction', async () => {
+    let summaries = 0;
+    let triggerOverflow = false;
+    let overflowThrown = false;
+    const generate: GenerateFn = async (_provider, _system, _tools, history) => {
+      if (history.at(-1)?.content.some(part => part.type === 'text' && part.text.includes('first-person handoff note'))) {
+        summaries++;
+        return { ...textResult(`Cross-turn handoff ${summaries} ${'x'.repeat(160_000)}`), usage: null };
+      }
+      if (triggerOverflow && !overflowThrown) {
+        overflowThrown = true;
+        throw new APIContextOverflowError(400, 'Context length exceeded', 'req-cross-turn-overflow');
+      }
+      return {
+        ...textResult('Short reply.'),
+        usage: { inputOther: 72_000, output: 40, inputCacheRead: 0, inputCacheCreation: 0 },
+      };
+    };
+    const ctx = testAgent({ generate });
+    ctx.configure({ provider: CATALOGUED_PROVIDER, modelCapabilities: CATALOGUED_MODEL_CAPABILITIES });
+    ctx.get(IAgentFullCompactionService).setAutoCompactOverride(64_000);
+    ctx.appendExchange(1, 'initial task', 'initial reply', 100_000);
+
+    await ctx.rpc.prompt({ input: [{ type: 'text', text: 'Turn 1' }] });
+    await ctx.untilTurnEnd();
+    expect(summaries).toBe(1);
+
+    for (let turn = 2; turn <= 7; turn++) {
+      await ctx.rpc.prompt({ input: [{ type: 'text', text: `Short turn ${turn}` }] });
+      const turnEvents = await ctx.untilTurnEnd();
+      expect(turnEvents).toContainEqual(expect.objectContaining({ event: 'turn.ended', args: expect.objectContaining({ reason: 'completed' }) }));
+    }
+    expect(summaries).toBe(1);
+
+    await ctx.rpc.prompt({ input: [{ type: 'text', text: `Substantive work ${'w'.repeat(24_000)}` }] });
+    await ctx.untilTurnEnd();
+    expect(summaries).toBe(2);
+
+    triggerOverflow = true;
+    await ctx.rpc.prompt({ input: [{ type: 'text', text: 'Overflow turn' }] });
+    const overflowEvents = await ctx.untilTurnEnd();
+    expect(overflowThrown).toBe(true);
+    expect(summaries).toBe(3);
+    expect(overflowEvents).toContainEqual(expect.objectContaining({ event: 'turn.ended', args: expect.objectContaining({ reason: 'completed' }) }));
+
+    await ctx.get(IAgentLoopService).settled();
+    const compactor = ctx.get(IAgentFullCompactionService);
+    expect(compactor.begin({ source: 'manual', strategy: 'summarize' })).toBe(true);
+    await compactor.compacting!.promise;
+    expect(summaries).toBe(4);
+  }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
+
+  it('sends a first-turn user message over the soft threshold without COMPACTION_UNABLE when no splittable prefix exists, then compacts after a complete exchange', async () => {
+    let summaries = 0;
+    let normalCalls = 0;
+    const generate: GenerateFn = async (_provider, _system, _tools, history) => {
+      if (history.at(-1)?.content.some(part => part.type === 'text' && part.text.includes('first-person handoff note'))) {
+        summaries++;
+        return { ...textResult(`Summary ${summaries}`), usage: null };
+      }
+      normalCalls++;
+      return {
+        ...textResult(`Answer ${normalCalls}`),
+        usage: { inputOther: 85_000, output: 100, inputCacheRead: 0, inputCacheCreation: 0 },
+      };
+    };
+    const ctx = testAgent({ generate });
+    ctx.configure({
+      provider: CATALOGUED_PROVIDER,
+      modelCapabilities: {
+        ...CATALOGUED_MODEL_CAPABILITIES,
+        max_context_tokens: 128_000,
+        max_input_tokens: 128_000,
+      },
+    });
+    ctx.get(IAgentFullCompactionService).setAutoCompactOverride(64_000);
+
+    await ctx.rpc.prompt({ input: [{ type: 'text', text: 'a'.repeat(260_000) }] });
+    const firstTurnEvents = await ctx.untilTurnEnd();
+    expect(firstTurnEvents).toContainEqual(expect.objectContaining({ event: 'turn.ended', args: expect.objectContaining({ reason: 'completed' }) }));
+    expect(normalCalls).toBe(1);
+    expect(summaries).toBe(0);
+
+    await ctx.rpc.prompt({ input: [{ type: 'text', text: 'Follow-up after complete exchange' }] });
+    const secondTurnEvents = await ctx.untilTurnEnd();
+    expect(secondTurnEvents).toContainEqual(expect.objectContaining({ event: 'turn.ended', args: expect.objectContaining({ reason: 'completed' }) }));
+    expect(normalCalls).toBe(2);
+    expect(summaries).toBe(1);
+
+    await ctx.rpc.clearContext({});
+    ctx.context.append({ role: 'user', content: [{ type: 'text', text: 'only user message' }], toolCalls: [], origin: { kind: 'user' } });
+    expect(() => ctx.get(IAgentFullCompactionService).begin({ source: 'manual' })).toThrow(
+      expect.objectContaining({ code: ErrorCodes.COMPACTION_UNABLE }),
+    );
+  }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
+
+  it.each(['codex-app-server', 'custom-acp-executor'] as const)(
+    'rejects native auto-compact, manual compaction, and prepareSummary early for external executor %s without calling resolveModelContext',
+    async (executorId) => {
+      const ctx = testAgent();
+      await ctx.ready;
+      const profile = ctx.get(IAgentProfileService);
+      const resolveSpy = vi.spyOn(profile, 'resolveModelContext');
+      const originalData = profile.data.bind(profile);
+      vi.spyOn(profile, 'data').mockImplementation(() => ({
+        ...originalData(),
+        executorId,
+        modelAlias: 'test-model',
+      }));
+      ctx.appendExchange(1, 'external user message', 'external assistant reply', 100);
+      const compactor = ctx.get(IAgentFullCompactionService);
+
+      expect(() => compactor.getAutoCompact()).toThrow(expect.objectContaining({ code: ErrorCodes.REQUEST_INVALID }));
+      expect(() => compactor.getDefaultAutoCompact()).toThrow(expect.objectContaining({ code: ErrorCodes.REQUEST_INVALID }));
+      expect(() => compactor.setAutoCompactOverride(64_000)).toThrow(expect.objectContaining({ code: ErrorCodes.REQUEST_INVALID }));
+      expect(() => compactor.begin({ source: 'manual' })).toThrow(expect.objectContaining({ code: ErrorCodes.COMPACTION_UNABLE }));
+      expect(() => compactor.begin({ source: 'manual', strategy: 'relay' })).toThrow(expect.objectContaining({ code: ErrorCodes.COMPACTION_UNABLE }));
+      await expect(
+        compactor.prepareSummary(
+          { authorizedHistory: ctx.context.get(), compactCount: ctx.context.get().length, disposition: 'branch_seed' },
+          new AbortController().signal,
+        ),
+      ).rejects.toMatchObject({ code: ErrorCodes.COMPACTION_UNABLE });
+      expect(resolveSpy).not.toHaveBeenCalled();
+    },
+  );
+
   it('does not spiral into repeat proactive compactions after a provider-measured rebase, but still compacts on real growth and recovers overflow', async () => {
     const compactionsAtCallStart: number[] = [];
     const finalCallTexts: string[] = [];
@@ -3878,6 +4005,123 @@ describe('FullCompaction', () => {
       }),
     );
     await ctx.expectResumeMatches();
+  }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
+
+  it('does not compact or replay a confirmed-executed 413 request at >=50% context while still recovering an unexecuted 413', async () => {
+    const heavyText = `old assistant payload ${'x'.repeat(480_000)}`;
+
+    let executedCalls = 0;
+    const executedGenerate: GenerateFn = async () => {
+      executedCalls += 1;
+      const err = new APIRequestTooLargeError(413, 'Request too large after execution', 'req-exec-413');
+      noteConfirmedRequestExecution(err);
+      throw err;
+    };
+    const executedCtx = testAgent({
+      generate: executedGenerate,
+      initialConfig: { providers: {}, loopControl: { contextStrategy: 'summarize' } },
+    });
+    try {
+      executedCtx.configure({
+        provider: CATALOGUED_PROVIDER,
+        modelCapabilities: {
+          ...CATALOGUED_MODEL_CAPABILITIES,
+          max_context_tokens: 200_000,
+        },
+      });
+      executedCtx.appendExchange(1, 'old user one', heavyText, 120_000);
+      executedCtx.newEvents();
+
+      await executedCtx.rpc.prompt({ input: [{ type: 'text', text: 'Trigger executed 413' }] });
+      const executedEvents = await executedCtx.untilTurnEnd();
+
+      expect(executedCalls).toBe(1);
+      expect(eventIndex(executedEvents, 'compaction.started')).toBe(-1);
+      expect(executedEvents).toContainEqual(
+        expect.objectContaining({
+          event: 'turn.ended',
+          args: expect.objectContaining({
+            turnId: 0,
+            reason: 'failed',
+            error: expect.objectContaining({
+              message: expect.stringContaining('Request too large after execution'),
+              details: expect.objectContaining({
+                execution: 'executed',
+                request_delivery: 'executed',
+              }),
+            }),
+          }),
+        }),
+      );
+      await executedCtx.expectResumeMatches();
+    } finally {
+      await executedCtx.dispose();
+    }
+
+    let unexecutedCalls = 0;
+    let summaryCalls = 0;
+    const unexecutedGenerate: GenerateFn = async (_provider, _system, _tools, history, callbacks) => {
+      unexecutedCalls += 1;
+      const isSummaryRequest = history.some((message) =>
+        message.content.some((part) => part.type === 'text' && part.text.includes('You are about to run out of context.')),
+      );
+      if (isSummaryRequest) {
+        summaryCalls += 1;
+        return textResult('Compacted summary for unexecuted 413.');
+      }
+      const oversized = history.some((message) =>
+        message.content.some((part) => part.type === 'text' && part.text.length > 100_000),
+      );
+      if (oversized) {
+        throw new APIRequestTooLargeError(413, 'Request too large before execution', 'req-unexec-413');
+      }
+      await callbacks?.onMessagePart?.({
+        type: 'text',
+        text: 'Recovered after unexecuted 413.',
+      });
+      return textResult('Recovered after unexecuted 413.');
+    };
+    const unexecutedCtx = testAgent({
+      generate: unexecutedGenerate,
+      initialConfig: { providers: {}, loopControl: { contextStrategy: 'summarize' } },
+    });
+    try {
+      unexecutedCtx.configure({
+        provider: CATALOGUED_PROVIDER,
+        modelCapabilities: {
+          ...CATALOGUED_MODEL_CAPABILITIES,
+          max_context_tokens: 200_000,
+        },
+      });
+      unexecutedCtx.appendExchange(1, 'old user one', heavyText, 120_000);
+      unexecutedCtx.newEvents();
+
+      await unexecutedCtx.rpc.prompt({ input: [{ type: 'text', text: 'Trigger unexecuted 413' }] });
+      const unexecutedEvents = await unexecutedCtx.untilTurnEnd();
+
+      expect(unexecutedCalls).toBe(3);
+      expect(summaryCalls).toBe(1);
+      expect(unexecutedEvents).toContainEqual(
+        expect.objectContaining({
+          event: 'compaction.started',
+          args: expect.objectContaining({ trigger: 'auto' }),
+        }),
+      );
+      expect(unexecutedEvents).toContainEqual(
+        expect.objectContaining({
+          event: 'compaction.completed',
+        }),
+      );
+      expect(unexecutedEvents).toContainEqual(
+        expect.objectContaining({
+          event: 'turn.ended',
+          args: expect.objectContaining({ turnId: 0, reason: 'completed' }),
+        }),
+      );
+      await unexecutedCtx.expectResumeMatches();
+    } finally {
+      await unexecutedCtx.dispose();
+    }
   }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
 
   it('does not reset the step budget after provider context overflow compaction', async () => {

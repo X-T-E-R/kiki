@@ -12,6 +12,7 @@ import {
 } from '@kiki/agent-core-v2';
 import { IModelService } from '@kiki/agent-core-v2/kosong/model/model';
 import { globalPercentFromTokens } from '@kiki/agent-core-v2/agent/fullCompaction/autoCompact';
+import { isExternalExecutorProfile } from '@kiki/agent-core-v2/agent/fullCompaction/proactiveRenewal';
 import type { LoopControl } from '@kiki/agent-core-v2/agent/loop/configSection';
 import { autoCompactStatusSchema, autoCompactWriteSchema, autoCompactWriteResultSchema, ErrorCode } from '@kiki/protocol';
 import { z } from 'zod';
@@ -34,8 +35,21 @@ const errors = {
 };
 
 function missingModelEnvelope(error: unknown, requestId: string): ReturnType<typeof errEnvelope> | undefined {
-  if (!isError2(error) || error.code !== ErrorCodes.MODEL_NOT_CONFIGURED) return undefined;
+  if (!isError2(error) || (error.code !== ErrorCodes.MODEL_NOT_CONFIGURED && error.code !== ErrorCodes.REQUEST_INVALID)) return undefined;
   return errEnvelope(ErrorCode.VALIDATION_FAILED, error.message, requestId);
+}
+
+function externalExecutorEnvelope(
+  profileData: ReturnType<IAgentProfileService['data']>,
+  requestId: string,
+): ReturnType<typeof errEnvelope> | undefined {
+  if (!isExternalExecutorProfile(profileData)) return undefined;
+  const executor = profileData.executorId ?? profileData.driver ?? 'external';
+  return errEnvelope(
+    ErrorCode.VALIDATION_FAILED,
+    `Automatic compaction settings are unavailable for external executor "${executor}".`,
+    requestId,
+  );
 }
 
 export function registerAutoCompactRoutes(app: RouteHost, core: Scope): void {
@@ -49,6 +63,14 @@ export function registerAutoCompactRoutes(app: RouteHost, core: Scope): void {
       const observed = await readAgentObserver(core, req.params.session_id, req.params.agent_id);
       if (observed === undefined) { reply.send(errEnvelope(ErrorCode.SESSION_NOT_FOUND, 'Session not found', req.id)); return; }
       if (observed.agent === undefined) {
+        if (observed.metadata?.executor !== undefined && observed.metadata.executor !== 'native') {
+          reply.send(errEnvelope(
+            ErrorCode.VALIDATION_FAILED,
+            `Automatic compaction settings are unavailable for external executor "${observed.metadata.executor}".`,
+            req.id,
+          ));
+          return;
+        }
         const bound = observed.metadata?.model !== undefined
           || observed.metadata?.endpoint !== undefined
           || (observed.metadata?.contextTokens ?? 0) > 0;
@@ -69,6 +91,11 @@ export function registerAutoCompactRoutes(app: RouteHost, core: Scope): void {
           req.params.agent_id === MAIN_AGENT_ID ? 'Model not set' : 'Agent is not active in this session', req.id));
         return;
       }
+      const externalObserved = externalExecutorEnvelope(observed.agent.accessor.get(IAgentProfileService).data(), req.id);
+      if (externalObserved !== undefined) {
+        reply.send(externalObserved);
+        return;
+      }
       try { reply.send(okEnvelope(observed.agent.accessor.get(IAgentFullCompactionService).getAutoCompact(), req.id)); }
       catch (error) { const missing = missingModelEnvelope(error, req.id); if (missing === undefined) throw error; reply.send(missing); }
       return;
@@ -82,6 +109,11 @@ export function registerAutoCompactRoutes(app: RouteHost, core: Scope): void {
       if (agent === undefined) {
         reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED,
           req.params.agent_id === MAIN_AGENT_ID ? 'Model not set' : 'Agent is not active in this session', req.id));
+        return;
+      }
+      const externalActive = externalExecutorEnvelope(agent.accessor.get(IAgentProfileService).data(), req.id);
+      if (externalActive !== undefined) {
+        reply.send(externalActive);
         return;
       }
       const compact = agent.accessor.get(IAgentFullCompactionService);
@@ -110,7 +142,12 @@ export function registerAutoCompactRoutes(app: RouteHost, core: Scope): void {
       const agent = await ensureSessionAgent(core, session, req.params.agent_id);
       const compact = agent.accessor.get(IAgentFullCompactionService);
       const profile = agent.accessor.get(IAgentProfileService);
-      if (!profile.hasModel() && (profile.data().executorId ?? 'native') === 'native') {
+      const externalWrite = externalExecutorEnvelope(profile.data(), req.id);
+      if (externalWrite !== undefined) {
+        reply.send(externalWrite);
+        return;
+      }
+      if (!profile.hasModel()) {
         try {
           compact.getAutoCompact();
           reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, 'Model not set', req.id));

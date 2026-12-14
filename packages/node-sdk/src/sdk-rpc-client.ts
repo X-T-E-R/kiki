@@ -117,6 +117,7 @@ import { assertMailboxStartupReadySync } from '@kiki/agent-core-v2/persistence/b
 import type { AgentContextData, ExperimentalFeatureState } from '@kiki/agent-core-v2';
 import { autoCompactWriteSchema, type AutoCompactStatus, type AutoCompactWrite, type AutoCompactWriteResult } from '@kiki/protocol';
 import { globalPercentFromTokens } from '@kiki/agent-core-v2/agent/fullCompaction/autoCompact';
+import { isExternalExecutorProfile } from '@kiki/agent-core-v2/agent/fullCompaction/proactiveRenewal';
 import type { LoopControl } from '@kiki/agent-core-v2/agent/loop/configSection';
 
 import {
@@ -1991,6 +1992,15 @@ export class SDKRpcClient extends SDKRpcClientBase {
   }
 
   override async getAutoCompact(input: SessionIdRpcInput): Promise<AutoCompactStatus> {
+    const scope = await this.agentScope(input.sessionId);
+    const profileData = scope.accessor.get(IAgentProfileService).data();
+    if (isExternalExecutorProfile(profileData)) {
+      const executor = profileData.executorId ?? profileData.driver ?? 'external';
+      throw new KimiError(
+        ErrorCodes.REQUEST_INVALID,
+        `Automatic compaction settings are unavailable for external executor "${executor}".`,
+      );
+    }
     const agent = await this.agentFacade(input.sessionId);
     return agent.getAutoCompact();
   }
@@ -2000,6 +2010,14 @@ export class SDKRpcClient extends SDKRpcClientBase {
     const scope = await this.agentScope(input.sessionId);
     const compact = scope.accessor.get(IAgentFullCompactionService);
     const profile = scope.accessor.get(IAgentProfileService);
+    const profileData = profile.data();
+    if (isExternalExecutorProfile(profileData)) {
+      const executor = profileData.executorId ?? profileData.driver ?? 'external';
+      throw new KimiError(
+        ErrorCodes.REQUEST_INVALID,
+        `Automatic compaction settings are unavailable for external executor "${executor}".`,
+      );
+    }
     let savedAs: number | string | undefined;
     if (input.save === 'model' && input.tokens !== null) {
       const id = profile.getModel();

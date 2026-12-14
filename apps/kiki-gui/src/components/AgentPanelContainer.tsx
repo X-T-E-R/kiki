@@ -25,6 +25,7 @@ import type { TranscriptTodoNotes, TranscriptTodoNotesMeta } from '@kiki/transcr
 import { useConnection, useOptionalControllerRegistry } from '../state/connection';
 import { useI18n } from '../i18n';
 import { useAutoCompact } from './useAutoCompact';
+import { readExternalClientMark } from '../lib/externalClients';
 import { InspectorOverview, type OverviewFigures } from './agent-panel/InspectorOverview';
 import { descendantIds } from './rail-variants/model';
 import { agentUsageCacheHitRate, calculateCacheHitRate, aggregateTreeCacheHitRate, aggregateTreeCacheReadTokens, aggregateTreeCacheWriteTokens } from './agent-panel/cacheRate';
@@ -736,10 +737,14 @@ export function AgentPanelContainer({ state, forest, agentId, visible = true, pa
     workspace_id: state.session?.workspace_id,
     cwd: state.session?.metadata?.cwd,
   }), [state.session?.workspace_id, state.session?.metadata?.cwd]);
+  const effectiveExecutorId = node?.executorId ?? (isMain ? state.session?.agent_config.execution?.selection.executor : undefined);
+  const isExternalExecutor =
+    (effectiveExecutorId !== undefined && effectiveExecutorId !== 'native') ||
+    (isMain && readExternalClientMark(state.session?.metadata) !== undefined);
   // The resident overview needs the server's automatic compaction point;
-  // only that slice starts the read.
+  // only native visible overview panels start the read.
   const autoCompact = useAutoCompact({
-    sessionId: part === 'overview' && visible ? state.sessionId : undefined,
+    sessionId: part === 'overview' && visible && !isExternalExecutor ? state.sessionId : undefined,
     agentId,
     refreshKey: `${currentAgentState?.model ?? ''}:${currentAgentState?.maxContextTokens ?? ''}`,
   });

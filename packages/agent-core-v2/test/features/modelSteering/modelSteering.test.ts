@@ -1023,4 +1023,196 @@ describe('AgentModelSteeringService', () => {
     await runWillBeginStepHooks(loop, false);
     expect(steeringMessages(memory)).toHaveLength(2);
   });
+
+  it('honors custom source steering_same_source_cooldown_steps (0 and positive) without inheriting user cooldown, and honors non-main branch explicit zero cooldown', async () => {
+    ctx = createTestAgent(homeDirServices(homeDir));
+    await bindModel(true, {
+      steeringIntervalSteps: 0,
+      steeringSameSourceCooldownSteps: 10,
+      steeringSources: {
+        task: {
+          mode: 'custom',
+          custom: {
+            steering: { text: 'TASK ZERO CUE' },
+            steering_interval_steps: 0,
+            steering_same_source_cooldown_steps: 0,
+          },
+        },
+        cron: {
+          mode: 'custom',
+          custom: {
+            steering: { text: 'CRON POSITIVE CUE' },
+            steering_interval_steps: 0,
+            steering_same_source_cooldown_steps: 2,
+          },
+        },
+        agent: {
+          mode: 'custom',
+          custom: {
+            steering: { text: 'AGENT DEFAULT CUE' },
+            steering_interval_steps: 0,
+          },
+        },
+      },
+    });
+    const memory = ctx.get(IAgentContextMemoryService);
+    const loop = ctx.get(IAgentLoopService);
+
+    for (let i = 1; i <= 3; i++) {
+      memory.append({
+        role: 'user',
+        content: [{ type: 'text', text: `Task turn ${i}` }],
+        toolCalls: [],
+        origin: { kind: 'task', taskId: `t-${i}`, notificationId: `n-${i}`, status: 'completed' },
+      });
+      await runWillBeginStepHooks(loop, true);
+      appendCompletedSteps(memory, 1);
+    }
+    const taskCues = steeringMessages(memory).filter((msg) =>
+      msg.content.some((part) => part.type === 'text' && part.text === wrapSystemReminder('TASK ZERO CUE')),
+    );
+    expect(taskCues).toHaveLength(3);
+
+    memory.append({
+      role: 'user',
+      content: [{ type: 'text', text: 'Cron turn 1' }],
+      toolCalls: [],
+      origin: { kind: 'cron_job', jobId: 'c1', cron: '*/5 * * * *', recurring: true, coalescedCount: 1, stale: false },
+    });
+    await runWillBeginStepHooks(loop, true);
+    appendCompletedSteps(memory, 1);
+    memory.append({
+      role: 'user',
+      content: [{ type: 'text', text: 'Cron turn 2 suppressed' }],
+      toolCalls: [],
+      origin: { kind: 'cron_job', jobId: 'c1', cron: '*/5 * * * *', recurring: true, coalescedCount: 1, stale: false },
+    });
+    await runWillBeginStepHooks(loop, true);
+    appendCompletedSteps(memory, 1);
+    memory.append({
+      role: 'user',
+      content: [{ type: 'text', text: 'Cron turn 3 allowed' }],
+      toolCalls: [],
+      origin: { kind: 'cron_job', jobId: 'c1', cron: '*/5 * * * *', recurring: true, coalescedCount: 1, stale: false },
+    });
+    await runWillBeginStepHooks(loop, true);
+    const cronCues = steeringMessages(memory).filter((msg) =>
+      msg.content.some((part) => part.type === 'text' && part.text === wrapSystemReminder('CRON POSITIVE CUE')),
+    );
+    expect(cronCues).toHaveLength(2);
+
+    await ctx.dispose();
+    ctx = createTestAgent(homeDirServices(homeDir));
+    await bindModel(true, {
+      steeringIntervalSteps: 0,
+      steeringSameSourceCooldownSteps: 0,
+      steeringSources: {
+        agent: {
+          mode: 'custom',
+          custom: {
+            steering: { text: 'INDEPENDENT CUSTOM CUE' },
+            steering_interval_steps: 0,
+          },
+        },
+      },
+    });
+    const profile = ctx.get(IAgentProfileService);
+    const originalBinding = await profile.getCognitionBinding();
+    profile.getCognitionBinding = async () => ({
+      ...originalBinding,
+      position: 'independent',
+    });
+    const indMemory = ctx.get(IAgentContextMemoryService);
+    const indLoop = ctx.get(IAgentLoopService);
+    for (let i = 1; i <= 3; i++) {
+      indMemory.append({ role: 'user', content: [{ type: 'text', text: `Ind user ${i}` }], toolCalls: [], origin: { kind: 'user' } });
+      await runWillBeginStepHooks(indLoop, true);
+      appendCompletedSteps(indMemory, 1);
+    }
+    const indUserCues = steeringMessages(indMemory).filter((msg) =>
+      msg.content.some((part) => part.type === 'text' && part.text === wrapSystemReminder('CLASSIFY THEN ACT')),
+    );
+    expect(indUserCues).toHaveLength(3);
+
+    for (let i = 1; i <= 2; i++) {
+      indMemory.append({
+        role: 'user',
+        content: [{ type: 'text', text: `Custom agent ${i}` }],
+        toolCalls: [],
+        origin: { kind: 'agent_message', messageId: `m-${i}`, senderAgentId: 'child', senderTaskName: 'child' },
+      });
+      await runWillBeginStepHooks(indLoop, true);
+      appendCompletedSteps(indMemory, 1);
+    }
+    const customAgentCues = steeringMessages(indMemory).filter((msg) =>
+      msg.content.some((part) => part.type === 'text' && part.text === wrapSystemReminder('INDEPENDENT CUSTOM CUE')),
+    );
+    expect(customAgentCues).toHaveLength(1);
+  });
+
+  it('counts intervalOnly steps independently per wrapped text so a fast source never starves a slower source across 12 steps', async () => {
+    ctx = createTestAgent(homeDirServices(homeDir));
+    await bindModel(true, {
+      steeringOnTurn: false,
+      steeringOnInput: false,
+      steeringIntervalSteps: 2,
+      steeringSources: {
+        task: {
+          mode: 'custom',
+          custom: {
+            steering: { text: 'SLOW TASK CUE' },
+            steering_on_turn: false,
+            steering_on_input: false,
+            steering_interval_steps: 4,
+          },
+        },
+      },
+    });
+    const memory = ctx.get(IAgentContextMemoryService);
+    const loop = ctx.get(IAgentLoopService);
+    memory.append({
+      role: 'user',
+      content: [{ type: 'text', text: 'Merged user and task input' }],
+      toolCalls: [],
+      origin: {
+        kind: 'merged',
+        origins: [
+          { kind: 'user' },
+          { kind: 'task', taskId: 'task-s2', notificationId: 'notice-s2', status: 'completed' },
+        ],
+      },
+    });
+
+    const userCue = wrapSystemReminder('CLASSIFY THEN ACT');
+    const taskCue = wrapSystemReminder('SLOW TASK CUE');
+    const perStep: string[] = [];
+    for (let stepNum = 1; stepNum <= 12; stepNum++) {
+      const before = steeringMessages(memory).length;
+      await loop.hooks.onWillBeginStep.run({
+        turnId: 0,
+        step: stepNum,
+        stepId: `s2-step-${stepNum}`,
+        firstStepOfTurn: stepNum === 1,
+        signal: new AbortController().signal,
+      });
+      const added = new Set(steeringMessages(memory).slice(before).flatMap((msg) =>
+        msg.content.filter((part) => part.type === 'text').map((part) => part.text),
+      ));
+      const label = `${added.has(userCue) ? 'U' : ''}${added.has(taskCue) ? 'T' : ''}` || '-';
+      perStep.push(label);
+      if (stepNum === 1) {
+        await ctx.get(IAgentContextInjectorService).reconcileAllAtSafeBoundary();
+        await loop.hooks.onWillBeginStep.run({
+          turnId: 0,
+          step: stepNum,
+          stepId: `s2-step-${stepNum}`,
+          firstStepOfTurn: true,
+          signal: new AbortController().signal,
+        });
+      }
+      appendCompletedSteps(memory, 1);
+    }
+
+    expect(perStep).toEqual(['-', 'U', '-', 'UT', '-', 'U', '-', 'UT', '-', 'U', '-', 'UT']);
+  });
 });

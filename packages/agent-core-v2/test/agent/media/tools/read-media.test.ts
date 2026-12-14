@@ -5,6 +5,9 @@ import * as posixPath from 'node:path/posix';
 
 import { UNKNOWN_CAPABILITY, type ModelCapability } from '#/kosong/contract/capability';
 import type { ContentPart } from '#/kosong/contract/message';
+import { estimateTokensForContentPart } from '#/kosong/contract/tokens';
+import { buildContextCompactionShape } from '#/agent/contextMemory/compactionHandoff';
+import type { ContextMessage } from '#/agent/contextMemory/types';
 import { VideoUploadUnsupportedError } from '#/kosong/contract/errors';
 import { Jimp } from 'jimp';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -203,9 +206,10 @@ function createTestFs(files: Record<string, FakeFile>): IHostFileSystem {
   const lookup = (path: string): FakeFile | undefined => files[path];
   return {
     realpath: async (path: string) => path,
-    readBytes: vi.fn(async (path: string, n?: number) => {
+    readBytes: vi.fn(async (path: string, n?: number, offset = 0) => {
       const data = lookup(path)?.data ?? Buffer.alloc(0);
-      return n === undefined ? data : data.subarray(0, n);
+      if (n === undefined) return offset === 0 ? data : data.subarray(offset);
+      return data.subarray(offset, offset + n);
     }),
     stat: vi.fn(async (path: string) => {
       const file = lookup(path);
@@ -1930,5 +1934,122 @@ describe('createVideoUploader', () => {
       expect.any(Array),
       expect.objectContaining({ signal: videoSignal }),
     );
+  });
+
+  it('writes byte size onto audioUrl and videoUrl for local direct archive and pin_host_file so token estimation and compaction budget do not undercount', async () => {
+    const fourMiB = 4 * 1024 * 1024;
+    const mp3Data = Buffer.alloc(fourMiB);
+    mp3Data.write('ID3', 0, 'latin1');
+    mp3Data[3] = 3;
+    const mp4Data = Buffer.alloc(fourMiB);
+    mp4Data.writeUInt32BE(24, 0);
+    mp4Data.write('ftypisom', 4, 'latin1');
+    mp4Data.writeUInt32BE(fourMiB - 24, 24);
+    mp4Data.write('moov', 28, 'latin1');
+
+    const offloadFile = vi.fn(async (mimeType: string) => `kiki-blob://${mimeType === 'audio/mpeg' ? 'audio.mp3' : 'video.mp4'}`);
+    const registerHostPinnedRef = vi.fn(async (input: { readonly path: string; readonly mimeType: string }) => ({
+      version: 1 as const,
+      refId: input.mimeType === 'audio/mpeg' ? 'pin-audio' : 'pin-video',
+      sessionId: 's',
+      path: input.path,
+      mimeType: input.mimeType,
+      size: fourMiB,
+      sha256: 'a'.repeat(64),
+      fileIdentity: 'id',
+      allowedRoots: [WORKSPACE.workspaceDir],
+      createdAt: 1,
+    }));
+    const blobService: IAgentBlobService = {
+      _serviceBrand: undefined,
+      offloadFile,
+      registerHostPinnedRef,
+      offloadParts: vi.fn(async (parts: readonly ContentPart[]) => parts),
+      offloadBytes: vi.fn(async () => 'kiki-blob://bytes'),
+      loadParts: vi.fn(async (parts: readonly ContentPart[]) => parts),
+      isBlobRef: () => false,
+    };
+    const tool = new ReadMediaFileTool(
+      runtimeFor(
+        createTestFs({
+          '/workspace/clip.mp3': { data: mp3Data },
+          '/workspace/clip.mp4': { data: mp4Data },
+        }),
+        createTestEnv(),
+        'local',
+      ),
+      WORKSPACE,
+      capabilities({ image_in: true, audio_in: true, video_in: true }),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      blobService,
+    );
+
+    const archivedAudio = await execute(tool, { path: '/workspace/clip.mp3' });
+    expect(archivedAudio.isError).toBe(false);
+    const archivedAudioPart = outputParts(archivedAudio)[1];
+    expect(archivedAudioPart).toEqual({
+      type: 'audio_url',
+      audioUrl: { url: 'kiki-blob://audio.mp3', size: fourMiB },
+    });
+    expect(estimateTokensForContentPart(archivedAudioPart!)).toBe(32_768);
+
+    const archivedVideo = await execute(tool, { path: '/workspace/clip.mp4' });
+    expect(archivedVideo.isError).toBe(false);
+    const archivedVideoPart = outputParts(archivedVideo)[1];
+    expect(archivedVideoPart).toEqual({
+      type: 'video_url',
+      videoUrl: { url: 'kiki-blob://video.mp4', size: fourMiB },
+    });
+    expect(estimateTokensForContentPart(archivedVideoPart!)).toBe(8_192);
+
+    const pinnedAudio = await execute(tool, { path: '/workspace/clip.mp3', pin_host_file: true });
+    expect(pinnedAudio.isError).toBe(false);
+    const pinnedAudioPart = outputParts(pinnedAudio)[1];
+    expect(pinnedAudioPart).toEqual({
+      type: 'audio_url',
+      audioUrl: { url: 'hostref:pin-audio', size: fourMiB },
+    });
+    expect(estimateTokensForContentPart(pinnedAudioPart!)).toBe(32_768);
+
+    const pinnedVideo = await execute(tool, { path: '/workspace/clip.mp4', pin_host_file: true });
+    expect(pinnedVideo.isError).toBe(false);
+    const pinnedVideoPart = outputParts(pinnedVideo)[1];
+    expect(pinnedVideoPart).toEqual({
+      type: 'video_url',
+      videoUrl: { url: 'hostref:pin-video', size: fourMiB },
+    });
+    expect(estimateTokensForContentPart(pinnedVideoPart!)).toBe(8_192);
+
+    const history: ContextMessage[] = [];
+    for (let i = 0; i < 8; i++) {
+      history.push(
+        {
+          role: 'assistant',
+          content: [],
+          toolCalls: [{ type: 'function', id: `call-${i}`, name: 'ReadMediaFile', arguments: '{"path":"/workspace/clip.mp3"}' }],
+        },
+        {
+          role: 'tool',
+          toolCallId: `call-${i}`,
+          content: [{ type: 'audio_url', audioUrl: { url: `kiki-blob://audio-${i}.mp3`, size: fourMiB } }],
+          toolCalls: [],
+        },
+      );
+    }
+    const shape = buildContextCompactionShape(history, {
+      summary: 'Compacted summary',
+      compactedCount: history.length,
+      tokensBefore: 262_144,
+    });
+    const retainedAudioParts = shape.messages.flatMap((msg) =>
+      msg.content.filter((part) => part.type === 'audio_url'),
+    );
+    expect(retainedAudioParts).toHaveLength(0);
   });
 });

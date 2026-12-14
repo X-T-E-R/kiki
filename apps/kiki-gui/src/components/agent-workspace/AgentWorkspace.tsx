@@ -1022,7 +1022,7 @@ function ChildAgentWorkspace({
         currentModel: canonicalModel ?? model ?? '',
         carriedThinking,
         autoCompact: {
-          enabled: agentKnown && execId !== undefined && (controller === null || live.transcriptReady),
+          enabled: agentKnown && !isExternal && execId !== undefined && (controller === null || live.transcriptReady),
           modelId: model,
           modelLabel: resolvedModel?.display_name ?? model,
           maxContextTokens: resolvedMaxContextTokens,

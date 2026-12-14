@@ -3005,6 +3005,40 @@ describe('AgentLLMRequesterService infinite retry', () => {
     expect(calls.value).toBe(1);
   });
 
+  it('stops instead of looping under KIKI_INFINITE_RETRY on APIRequestTooLargeError when no historical media can be degraded or stripped', async () => {
+    vi.useFakeTimers();
+    const calls = { value: 0 };
+    const alwaysTooLarge = new APIRequestTooLargeError(400, 'audio_too_large: combined audio input is too large');
+    const requester = createRequester(calls, alwaysTooLarge, [alwaysTooLarge, alwaysTooLarge]);
+    const { service } = createService(requester, undefined, {
+      env: { [KIKI_INFINITE_RETRY_ENV]: '1' },
+      contextMessages: [
+        {
+          role: 'user',
+          content: [{ type: 'audio_url', audioUrl: { url: 'data:audio/mpeg;base64,AAAA', size: 4 * 1024 * 1024 } }],
+          toolCalls: [],
+        },
+      ],
+    });
+
+    await expect(service.request()).rejects.toBeInstanceOf(APIRequestTooLargeError);
+    expect(calls.value).toBe(1);
+  });
+
+  it('performs finite media reduction under KIKI_INFINITE_RETRY then throws APIRequestTooLargeError once no smaller projection remains', async () => {
+    vi.useFakeTimers();
+    const calls = { value: 0 };
+    const alwaysTooLarge = new APIRequestTooLargeError(400, 'audio_too_large: combined audio input is too large');
+    const requester = createRequester(calls, alwaysTooLarge, [alwaysTooLarge, alwaysTooLarge]);
+    const { service } = createService(requester, undefined, {
+      env: { [KIKI_INFINITE_RETRY_ENV]: '1' },
+      contextMessages: stripEligibleContext(),
+    });
+
+    await expect(service.request()).rejects.toBeInstanceOf(APIRequestTooLargeError);
+    expect(calls.value).toBe(2);
+  });
+
   it('retries operation requests indefinitely', async () => {
     vi.useFakeTimers();
     const calls = { value: 0 };

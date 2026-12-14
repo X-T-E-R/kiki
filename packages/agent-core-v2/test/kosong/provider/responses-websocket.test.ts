@@ -21,6 +21,7 @@ import { ConfigRegistry } from '#/app/config/configService';
 import {
   APIContextOverflowError,
   APIProviderQuotaExhaustedError,
+  APIRequestTooLargeError,
   APIStatusError,
   isRetryableGenerateError,
   isRetryableRequestInterruption,
@@ -3363,6 +3364,70 @@ describe('Responses WebSocket inline-media HTTP fallback routing', () => {
       expect(gateway.frames).toHaveLength(1);
       expect(gateway.frames[0]?.body['client_metadata']).not.toHaveProperty('x-codex-turn-state');
       expect(gateway.connections[0]?.headers['openai-beta']).toBe('responses_websockets=2026-02-06');
+    } finally { transport.dispose(); }
+  });
+
+  it.each([
+    {
+      name: 'type-only audio_too_large',
+      error: { type: 'audio_too_large', message: 'Payload rejected' },
+      expectedClass: APIRequestTooLargeError,
+      expectedStatus: 400,
+      expectedExecution: undefined,
+    },
+    {
+      name: 'type-only request_too_large',
+      error: { type: 'request_too_large', message: 'Payload rejected' },
+      expectedClass: APIRequestTooLargeError,
+      expectedStatus: 413,
+      expectedExecution: undefined,
+    },
+    {
+      name: 'code-only audio_too_large',
+      error: { code: 'audio_too_large', message: 'Payload rejected' },
+      expectedClass: APIRequestTooLargeError,
+      expectedStatus: 400,
+      expectedExecution: undefined,
+    },
+    {
+      name: 'unrelated 400 invalid_request_error',
+      error: { type: 'invalid_request_error', message: 'Bad param' },
+      expectedClass: APIStatusError,
+      expectedStatus: 400,
+      expectedExecution: undefined,
+    },
+    {
+      name: 'executed type-only audio_too_large',
+      error: { type: 'audio_too_large', message: 'Payload rejected', execution: 'executed' },
+      expectedClass: APIRequestTooLargeError,
+      expectedStatus: 400,
+      expectedExecution: 'executed' as const,
+    },
+  ])('classifies response.failed error events consistently ($name)', async ({ error, expectedClass, expectedStatus, expectedExecution }) => {
+    const gateway = await createGateway((_body, socket) => {
+      socket.send(JSON.stringify({
+        type: 'response.failed',
+        response: {
+          id: 'resp_err',
+          status: 'failed',
+          output: [],
+          error,
+        },
+      }));
+    });
+    const transport = new ResponsesWebSocketTransport();
+    try {
+      const provider = productionProvider(gateway.baseUrl);
+      const failure = await generate(provider, 'instructions', [], [user('audio check')], undefined, {
+        responsesTransport: transport,
+      }).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(expectedClass);
+      if (expectedClass === APIStatusError) {
+        expect(failure).not.toBeInstanceOf(APIRequestTooLargeError);
+      }
+      expect((failure as APIStatusError).statusCode).toBe(expectedStatus);
+      expect(requestDeliveryProvenance(failure)).toBe(expectedExecution);
+      expect(gateway.frames).toHaveLength(1);
     } finally { transport.dispose(); }
   });
 });

@@ -2351,3 +2351,49 @@ it('defers metrics_settle on a non-main branch/subagent view until its first-scr
     metrics_agent_ids: ['branch-1', 'sub-1'],
   });
 });
+
+it.each(['codex-app-server', 'custom-acp-agent'] as const)(
+  'does not query native auto-compact for external executor %s overview panels',
+  async (executorId) => {
+    harness.getAutoCompact.mockClear();
+    getAgentCapabilities.mockResolvedValue({
+      context: 'live', owner: { agent_id: 'main' }, available: true, targets: [], tools: [], skills: [],
+      profile: { name: 'external', model: 'test' },
+      metrics: { main: UNKNOWN_AGENT_PANEL_METRICS },
+    });
+    const mainNode = {
+      agentId: 'main',
+      name: 'main',
+      label: 'Main',
+      status: 'idle' as const,
+      busy: false,
+      executorId,
+      toolCallCount: 0,
+      childIds: [],
+    };
+    const extForest: AgentForest = {
+      roots: [mainNode],
+      byId: { main: mainNode },
+    };
+    harness.agents['main'] = viewState({ model: 'test' });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <I18nProvider>
+              <AgentPanelContainer
+                state={viewState({ model: 'test' })}
+                forest={extForest}
+                agentId="main"
+                part="overview"
+                visible={true}
+              />
+            </I18nProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushRender();
+    expect(harness.getAutoCompact).not.toHaveBeenCalled();
+  },
+);

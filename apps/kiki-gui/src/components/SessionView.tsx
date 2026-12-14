@@ -192,7 +192,7 @@ import { EphemeralBar, TemporaryMark } from './EphemeralBar';
 import { PrivateMark } from './PrivateSessionOption';
 import { isSubagentSession } from './room/threadRooms';
 import { InteractionPlacementContext } from './Interactions';
-import { externalClientsFacade } from '../lib/externalClients';
+import { externalClientsFacade, readExternalClientMark } from '../lib/externalClients';
 import { ExternalClientMark, ExternalSessionComposer, useExternalClientMark } from './externalClients/ExternalClientSession';
 import { HarnessMark } from './harness/HarnessMark';
 import {
@@ -2763,7 +2763,10 @@ const SessionWorkspace = memo(function SessionWorkspace({
             : undefined;
         },
         autoCompact: {
-          enabled: sessionIdForSendReadyRead(sessionId, sendReady) !== undefined,
+          enabled:
+            sessionIdForSendReadyRead(sessionId, sendReady) !== undefined &&
+            activeShownExecution.executor === 'native' &&
+            readExternalClientMark(live.session?.metadata) === undefined,
           modelId: liveSessionModel,
           modelLabel: resolvedCatalogItem?.display_name ?? liveSessionModel,
           maxContextTokens: ctxLimit,

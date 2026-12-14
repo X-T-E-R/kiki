@@ -477,9 +477,9 @@ function errorFromOpenAIResponsesEvent(
   if (isStructuredQuotaExhaustedCode(code) || isStructuredQuotaExhaustedCode(rawType)) {
     return withEventDetails(new APIProviderQuotaExhaustedError(fullMessage, requestId, retryAfterMs, traceId));
   }
-  if (isRequestTooLargeErrorCode(code) || tooLarge || isRequestTooLargeStatusError(status, message)) {
+  if (isRequestTooLargeErrorCode(code) || isRequestTooLargeErrorCode(rawType) || tooLarge || isRequestTooLargeStatusError(status, message)) {
     return withEventDetails(
-      new APIRequestTooLargeError(tooLarge || code === 'request_too_large' ? 413 : status, fullMessage, requestId, retryAfterMs, traceId),
+      new APIRequestTooLargeError(tooLarge || code === 'request_too_large' || rawType === 'request_too_large' ? 413 : status, fullMessage, requestId, retryAfterMs, traceId),
     );
   }
   if (isPermanentResponsesRequestError(code, rawType)) {

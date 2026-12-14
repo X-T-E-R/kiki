@@ -629,8 +629,8 @@ export class ReadMediaFileTool implements AgentTool<ReadMediaFileInput> {
           });
           const pinnedUrl = formatHostPinnedUrl(pinned.refId);
           mediaPart = fileType.kind === 'video'
-            ? { type: 'video_url', videoUrl: { url: pinnedUrl } }
-            : { type: 'audio_url', audioUrl: { url: pinnedUrl } };
+            ? { type: 'video_url', videoUrl: { url: pinnedUrl, size: pinned.size } }
+            : { type: 'audio_url', audioUrl: { url: pinnedUrl, size: pinned.size } };
           avDelivery = {
             kind: 'host_pinned',
             byteLength: pinned.size,
@@ -647,8 +647,8 @@ export class ReadMediaFileTool implements AgentTool<ReadMediaFileInput> {
           if (canStreamArchiveDirectly) {
             const refUrl = await this.blobService!.offloadFile!(fileType.mimeType, safePath, { signal });
             mediaPart = fileType.kind === 'video'
-              ? { type: 'video_url', videoUrl: { url: refUrl } }
-              : { type: 'audio_url', audioUrl: { url: refUrl } };
+              ? { type: 'video_url', videoUrl: { url: refUrl, size: stat.size } }
+              : { type: 'audio_url', audioUrl: { url: refUrl, size: stat.size } };
             avDelivery = {
               kind: args.full_resolution === true ? 'full' : 'untouched',
               byteLength: stat.size,

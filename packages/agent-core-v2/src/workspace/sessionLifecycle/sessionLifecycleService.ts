@@ -59,6 +59,7 @@ import {
 import { IAgentLifecycleService, MAIN_AGENT_ID, type AgentRemovalMode } from '#/session/agentLifecycle/agentLifecycle';
 import { ensureMainAgent } from '#/session/agentLifecycle/mainAgent';
 import { IAgentProfileService } from '#/agent/profile/profile';
+import { isExternalExecutorProfile } from '#/agent/fullCompaction/proactiveRenewal';
 import { resolveAgentEffectiveTrustTier } from '#/agent/profile/trustTier';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { ISessionDeliveryService, resolveCreateDeliveryMode } from '#/session/delivery/delivery';
@@ -1924,12 +1925,14 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
                     if (sourceMain !== undefined) {
                       const sourceStates = sourceMain.accessor.get(IAgentStateService);
                       const sourceEpoch = sourceStates.get(contextWindowEpochKey);
-                      const sourceModel = sourceMain.accessor.get(IAgentProfileService).data().modelAlias;
-                      const targetModel = mainHandle.accessor.get(IAgentProfileService).data().modelAlias;
+                      const sourceProfileData = sourceMain.accessor.get(IAgentProfileService).data();
+                      const targetProfileData = mainHandle.accessor.get(IAgentProfileService).data();
                       const sourceHistory = sourceMain.accessor.get(IAgentContextMemoryService).get();
                       const historyMatches =
+                        !isExternalExecutorProfile(sourceProfileData) &&
+                        !isExternalExecutorProfile(targetProfileData) &&
                         sourceEpoch === mainEpoch &&
-                        sourceModel === targetModel &&
+                        sourceProfileData.modelAlias === targetProfileData.modelAlias &&
                         sourceHistory.length === settled.length &&
                         sourceHistory.every((msg, idx) =>
                           msg.role === settled[idx]?.role &&

@@ -4,7 +4,8 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { AutoCompactStatus, AutoCompactWriteResult, ContextStrategyStatus } from '@kiki/protocol';
-import { getLiveSessionById, IAgentLifecycleService, IAgentProfileService, IConfigService, ISessionManager } from '@kiki/agent-core-v2';
+import { getLiveSessionById, IAgentContextMemoryService, IAgentLifecycleService, IAgentProfileService, IConfigService, ISessionManager } from '@kiki/agent-core-v2';
+import { ErrorCode } from '@kiki/protocol';
 import { autoCompactOverrideKey } from '@kiki/agent-core-v2/agent/fullCompaction/autoCompactOps';
 import { IAgentStateService } from '@kiki/agent-core-v2/agent/state/agentState';
 
@@ -287,4 +288,81 @@ describe('automatic compaction REST contract', () => {
     expect(file).toContain('You are helpful.');
     expect((await request<AutoCompactStatus>(path)).data).toMatchObject({ source: 'profile', tokens: 320_000 });
   });
+
+  it.each([
+    { executor: 'codex-app-server', profileName: 'ext-codex' },
+    { executor: 'agy-cli', profileName: 'ext-acp' },
+  ] as const)(
+    'rejects live/cold auto-compact reads, non-mutating PATCH writes, manual compact, and compact fork for external executor $executor',
+    async ({ executor, profileName }) => {
+      if (executor === 'agy-cli') {
+        await mkdir(join(home, 'tools', 'agy-cli'), { recursive: true });
+        await writeFile(join(home, 'tools', 'agy-cli', 'agy-cli-acp.mjs'), 'export {};\n');
+      }
+      const profilePath = join(home, 'agents', `${profileName}.md`);
+      await writeFile(
+        profilePath,
+        `---\nname: ${profileName}\ndescription: External profile\nmain: true\nexecutor: ${executor}\nmodel_alias: test\n---\n\nExternal body.\n`,
+      );
+      await server?.close();
+      server = await startServer({
+        hostIdentity: TEST_HOST_IDENTITY, host: '127.0.0.1', port: 0,
+        homeDir: home, logLevel: 'silent',
+      });
+      base = `http://127.0.0.1:${server.port}`;
+
+      const created = await request<{ id: string }>('/api/sessions', 'POST', {
+        metadata: { cwd: home },
+        agent_config: { profile: profileName, model: 'test' },
+      });
+      expect(created.code, created.msg).toBe(0);
+      const id = created.data.id;
+      const autoCompactPath = `/api/sessions/${id}/agents/main/auto-compact`;
+      const configBefore = await readFile(join(home, 'config.toml'), 'utf8');
+      const profileBefore = await readFile(profilePath, 'utf8');
+
+      const liveRead = await request<AutoCompactStatus>(autoCompactPath);
+      expect(liveRead.code).toBe(ErrorCode.VALIDATION_FAILED);
+      const liveObserve = await request<AutoCompactStatus>(`${autoCompactPath}?observe=true`);
+      expect(liveObserve.code).toBe(ErrorCode.VALIDATION_FAILED);
+
+      for (const body of [
+        { tokens: 300_000 },
+        { tokens: 300_000, save: 'model' as const },
+        { tokens: 300_000, save: 'profile' as const },
+        { tokens: 300_000, save: 'global' as const },
+      ]) {
+        const patch = await request<unknown>(autoCompactPath, 'PATCH', body);
+        expect(patch.code, `${JSON.stringify(body)} ${patch.msg}`).toBe(ErrorCode.VALIDATION_FAILED);
+      }
+
+      expect(await readFile(join(home, 'config.toml'), 'utf8')).toBe(configBefore);
+      expect(await readFile(profilePath, 'utf8')).toBe(profileBefore);
+      const models = await request<{ items: Array<{ id: string; auto_compact?: number }> }>('/api/models');
+      expect(models.data.items.find((item) => item.id === 'test')?.auto_compact).toBeUndefined();
+
+      const live = getLiveSessionById(server.core.accessor, id)!;
+      const main = live.accessor.get(IAgentLifecycleService).get('main')!;
+      expect(main.accessor.get(IAgentStateService).get(autoCompactOverrideKey)).toEqual({});
+      const memory = main.accessor.get(IAgentContextMemoryService);
+      memory.append(
+        { role: 'user', content: [{ type: 'text', text: 'External user turn' }], toolCalls: [], origin: { kind: 'user' } },
+        { role: 'assistant', content: [{ type: 'text', text: 'External assistant turn' }], toolCalls: [] },
+      );
+
+      const compactRes = await request<unknown>(`/api/sessions/${id}:compact`, 'POST', {});
+      expect(compactRes.code).toBe(ErrorCode.COMPACTION_UNABLE);
+
+      const compactFork = await request<unknown>(`/api/sessions/${id}:fork`, 'POST', { seed: 'compact', carry: { last: 0 } });
+      expect(compactFork.code).toBe(ErrorCode.COMPACTION_UNABLE);
+
+      const freshFork = await request<{ id: string }>(`/api/sessions/${id}:fork`, 'POST', { seed: 'fresh', carry: { last: 0 } });
+      expect(freshFork.code, freshFork.msg).toBe(0);
+
+      await server.core.accessor.get(ISessionManager).close(id);
+      const coldObserve = await request<AutoCompactStatus>(`${autoCompactPath}?observe=true`);
+      expect(coldObserve.code).toBe(ErrorCode.VALIDATION_FAILED);
+      expect(getLiveSessionById(server.core.accessor, id)).toBeUndefined();
+    },
+  );
 });

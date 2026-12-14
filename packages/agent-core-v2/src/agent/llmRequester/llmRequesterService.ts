@@ -1496,6 +1496,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
           !this.infiniteRetryEnabled ||
           isRequestGovernanceError(error) ||
           raw instanceof APIContextOverflowError ||
+          raw instanceof APIRequestTooLargeError ||
           isProviderInvalidMediaError(error)
         ) {
           throw error;

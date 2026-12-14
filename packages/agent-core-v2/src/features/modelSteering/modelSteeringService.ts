@@ -128,9 +128,10 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
   declare readonly _serviceBrand: undefined;
   private lastStepId: string | undefined;
   private inStep = false;
-  private unmaterializedSteps = 0;
+  private stepCounter = 0;
+  private unmaterializedBaseStep = 0;
+  private readonly lastEmittedStepByText = new Map<string, number>();
   private trackedInjectedAt: number | null | undefined = undefined;
-  private firedInCurrentStep = false;
   private activeSources = new Set<SteeringInputSource>();
   private completedSubagentInput = false;
   private threadOrigins: readonly PromptOrigin[] = [];
@@ -170,14 +171,13 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
       signal.throwIfAborted();
       const uniqueStep = stepId === undefined || stepId !== this.lastStepId;
       this.inStep = uniqueStep;
-      this.firedInCurrentStep = false;
+      if (uniqueStep) {
+        this.stepCounter += 1;
+      }
       this.lastStepId = stepId;
       try {
         await next();
       } finally {
-        if (uniqueStep) {
-          this.unmaterializedSteps = this.firedInCurrentStep ? 1 : this.unmaterializedSteps + 1;
-        }
         this.inStep = false;
       }
     }, { before: 'context-injector' }));
@@ -188,8 +188,12 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
     isNewTurn,
     lastInjectedAt,
   }: ContextInjectionContext<ModelSteeringDisclosure>): Promise<ContextInjectionResult<ModelSteeringDisclosure> | undefined> {
-    if (this.trackedInjectedAt !== undefined && this.trackedInjectedAt !== lastInjectedAt) {
-      this.unmaterializedSteps = 0;
+    if (
+      (this.trackedInjectedAt !== undefined && this.trackedInjectedAt !== lastInjectedAt) ||
+      (lastInjectedAt === null && this.lastEmittedStepByText.size > 0)
+    ) {
+      this.unmaterializedBaseStep = this.inStep ? this.stepCounter - 1 : this.stepCounter;
+      this.lastEmittedStepByText.clear();
     }
     this.trackedInjectedAt = lastInjectedAt;
     const binding = await this.profile.getCognitionBinding();
@@ -201,16 +205,10 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
     }
     if (hasInput) this.activeSources = inputSources;
     const history = this.context.get();
-    const sliceStart = lastInjectedAt === null ? 0 : lastInjectedAt + 1;
-    const hasAssistant = hasAssistantMessageSince(history, sliceStart);
-    const stepsSinceLast =
-      lastInjectedAt === null
-        ? hasAssistant
-          ? countCoalescedSteps(history, 0) + (this.inStep ? 1 : 0)
-          : this.unmaterializedSteps + (this.inStep ? 1 : 0)
-        : hasAssistant
-          ? countCoalescedSteps(history, sliceStart)
-          : this.unmaterializedSteps;
+    const hasAssistantInHistory = hasAssistantMessageSince(history, 0);
+    const stepsWithoutPriorSameText = hasAssistantInHistory
+      ? countCoalescedSteps(history, 0) + (this.inStep ? 1 : 0)
+      : Math.max(0, this.stepCounter - this.unmaterializedBaseStep);
     const frozen = binding.steeringSources ?? (binding.slots === undefined ? await loadSteeringSources(this.fs, this.bootstrap.homeDir, binding.config, undefined, this.hostEnv.pathClass) : undefined);
     const texts = new Set<string>();
     const emittedSources: SteeringInputSource[] = [];
@@ -232,30 +230,36 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
 
       const intervalOnly = !onTurn && !onInput && interval > 0;
       const hasTurnOrInputTrigger = (isNewTurn && onTurn) || (inputSources.has(source) && onInput);
+      const lastSameTextIdx = findLastSameSteeringText(history, wrapped);
+      let stepsSinceSameText: number;
+      if (lastSameTextIdx < 0) {
+        stepsSinceSameText = stepsWithoutPriorSameText;
+      } else {
+        const sameSliceStart = lastSameTextIdx + 1;
+        stepsSinceSameText = hasAssistantMessageSince(history, sameSliceStart)
+          ? countCoalescedSteps(history, sameSliceStart)
+          : (() => {
+              const emittedAt = this.lastEmittedStepByText.get(wrapped);
+              return emittedAt === undefined ? 0 : Math.max(0, this.stepCounter - emittedAt);
+            })();
+      }
 
       let shouldFire = false;
       if (intervalOnly) {
-        shouldFire = this.inStep && interval > 0 && stepsSinceLast >= interval;
+        shouldFire = this.inStep && interval > 0 && stepsSinceSameText >= interval;
+      } else if (lastSameTextIdx < 0) {
+        shouldFire = hasTurnOrInputTrigger || (this.inStep && interval > 0 && stepsSinceSameText >= interval);
       } else {
-        const lastSameTextIdx = findLastSameSteeringText(history, wrapped);
-        if (lastSameTextIdx < 0) {
-          shouldFire = hasTurnOrInputTrigger || (this.inStep && interval > 0 && stepsSinceLast >= interval);
-        } else {
-          const sameSliceStart = lastSameTextIdx + 1;
-          const stepsSinceSameText = hasAssistantMessageSince(history, sameSliceStart)
-            ? countCoalescedSteps(history, sameSliceStart)
-            : (lastSameTextIdx === lastInjectedAt ? this.unmaterializedSteps : 0);
-          const explicitCooldown = inherited && binding.position === 'main'
-            ? binding.config?.steeringSameSourceCooldownSteps
-            : undefined;
-          const defaultCooldown = interval > 0
-            ? Math.min(DEFAULT_SAME_SOURCE_STEER_STEPS, interval)
-            : DEFAULT_SAME_SOURCE_STEER_STEPS;
-          const cooldown = explicitCooldown ?? defaultCooldown;
-          shouldFire =
-            (hasTurnOrInputTrigger && stepsSinceSameText >= cooldown) ||
-            (this.inStep && interval > 0 && stepsSinceSameText >= interval);
-        }
+        const explicitCooldown = inherited
+          ? binding.config?.steeringSameSourceCooldownSteps
+          : setting?.custom?.steering_same_source_cooldown_steps;
+        const defaultCooldown = interval > 0
+          ? Math.min(DEFAULT_SAME_SOURCE_STEER_STEPS, interval)
+          : DEFAULT_SAME_SOURCE_STEER_STEPS;
+        const cooldown = explicitCooldown ?? defaultCooldown;
+        shouldFire =
+          (hasTurnOrInputTrigger && stepsSinceSameText >= cooldown) ||
+          (this.inStep && interval > 0 && stepsSinceSameText >= interval);
       }
       if (!shouldFire) continue;
 
@@ -264,8 +268,9 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
     }
     if (texts.size === 0) return undefined;
     const disclosure = { bindingKey, sources: emittedSources };
-    this.firedInCurrentStep = true;
-    this.unmaterializedSteps = 0;
+    for (const wrapped of texts) {
+      this.lastEmittedStepByText.set(wrapped, this.stepCounter);
+    }
     this.trackedInjectedAt = undefined;
     return {
       content: { message: { role: 'user', content: [...texts].map((text) => ({ type: 'text', text })) } },
