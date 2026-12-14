@@ -131,6 +131,7 @@ export * from './rest/runtime';
 export * from './rest/search';
 export * from './rest/mesh';
 export * from './rest/sync';
+export * from './rest/personal-sync';
 export * from './rest/portable-space';
 export * from './rest/portable-space-selection';
 export * from './pluginExtensions';

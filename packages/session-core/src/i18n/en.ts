@@ -16,6 +16,7 @@ import { sidebarEn } from './domains/en/sidebar.ts';
 import { stAgentsEn } from './domains/en/st-agents.ts';
 import { stBrowserCuaEn } from './domains/en/st-browser-cua.ts';
 import { stCoreEn } from './domains/en/st-core.ts';
+import { stDevicesEn } from './domains/en/st-devices.ts';
 import { stExtRecipesEn } from './domains/en/st-ext-recipes.ts';
 import { stGovernanceEn } from './domains/en/st-governance.ts';
 import { stImNotifyEn } from './domains/en/st-im-notify.ts';
@@ -39,6 +40,7 @@ export const enDomains = {
   'st-agents': stAgentsEn,
   'st-browser-cua': stBrowserCuaEn,
   'st-core': stCoreEn,
+  'st-devices': stDevicesEn,
   'st-ext-recipes': stExtRecipesEn,
   'st-governance': stGovernanceEn,
   'st-im-notify': stImNotifyEn,
@@ -63,6 +65,7 @@ export const en = {
   ...stAgentsEn,
   ...stBrowserCuaEn,
   ...stCoreEn,
+  ...stDevicesEn,
   ...stExtRecipesEn,
   ...stGovernanceEn,
   ...stImNotifyEn,

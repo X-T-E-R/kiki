@@ -16,6 +16,7 @@ import { sidebarZh } from './domains/zh/sidebar.ts';
 import { stAgentsZh } from './domains/zh/st-agents.ts';
 import { stBrowserCuaZh } from './domains/zh/st-browser-cua.ts';
 import { stCoreZh } from './domains/zh/st-core.ts';
+import { stDevicesZh } from './domains/zh/st-devices.ts';
 import { stExtRecipesZh } from './domains/zh/st-ext-recipes.ts';
 import { stGovernanceZh } from './domains/zh/st-governance.ts';
 import { stImNotifyZh } from './domains/zh/st-im-notify.ts';
@@ -39,6 +40,7 @@ export const zhDomains = {
   'st-agents': stAgentsZh,
   'st-browser-cua': stBrowserCuaZh,
   'st-core': stCoreZh,
+  'st-devices': stDevicesZh,
   'st-ext-recipes': stExtRecipesZh,
   'st-governance': stGovernanceZh,
   'st-im-notify': stImNotifyZh,
@@ -63,6 +65,7 @@ export const zh = {
   ...stAgentsZh,
   ...stBrowserCuaZh,
   ...stCoreZh,
+  ...stDevicesZh,
   ...stExtRecipesZh,
   ...stGovernanceZh,
   ...stImNotifyZh,

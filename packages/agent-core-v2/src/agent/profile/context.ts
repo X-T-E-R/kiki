@@ -99,6 +99,12 @@ export interface LoadedAgentsMd {
 export const AGENTS_MD_PLAIN_NAMES = ['AGENTS.md', 'agents.md'] as const;
 
 const AGENTS_MD_CASE_FOLDED_NAME = 'agents.md';
+const PERSONAL_SYNC_SUPPLEMENTS_SEGMENTS = ['personal-sync', 'supplements'] as const;
+
+function isSupplementInstructionPath(filePath: string): boolean {
+  const normalized = normalize(filePath).toLowerCase();
+  return normalized.includes('/personal-sync/supplements/') && normalized.endsWith('.md');
+}
 
 export function dotKikiAgentsMdPath(dir: string): string {
   return join(dir, '.kiki', 'AGENTS.md');
@@ -109,7 +115,10 @@ export function extractAgentsMdPathsFromSystemPrompt(systemPrompt: string): stri
   const seen = new Set<string>();
   for (const match of systemPrompt.matchAll(/^<!-- From: (.+) -->$/gm)) {
     const path = match[1];
-    if (path === undefined || basename(path).toLowerCase() !== AGENTS_MD_CASE_FOLDED_NAME) {
+    if (
+      path === undefined ||
+      (basename(path).toLowerCase() !== AGENTS_MD_CASE_FOLDED_NAME && !isSupplementInstructionPath(path))
+    ) {
       continue;
     }
     const normalized = normalize(path);
@@ -118,6 +127,24 @@ export function extractAgentsMdPathsFromSystemPrompt(systemPrompt: string): stri
     paths.push(normalized);
   }
   return paths;
+}
+
+async function findSupplementInstructionPaths(
+  deps: { readonly fs: IHostFileSystem },
+  dir: string,
+): Promise<string[]> {
+  const supplementsDir = join(dir, ...PERSONAL_SYNC_SUPPLEMENTS_SEGMENTS);
+  let entries;
+  try {
+    entries = await deps.fs.readdir(supplementsDir);
+  } catch {
+    return [];
+  }
+  return entries
+    .filter((entry) => !entry.isDirectory && entry.name.toLowerCase().endsWith('.md'))
+    .map((entry) => entry.name)
+    .toSorted((a, b) => a.localeCompare(b))
+    .map((name) => join(supplementsDir, name));
 }
 
 async function findAgentsMdPath(
@@ -212,11 +239,20 @@ export async function loadAgentsMdForRoots(
     if (stack && baseDir !== undefined) {
       const baseFile = await findAgentsMdPath(deps, baseDir);
       if (baseFile !== undefined) await collect(baseFile, true);
+      for (const supplementPath of await findSupplementInstructionPaths(deps, baseDir)) {
+        await collect(supplementPath, true);
+      }
     }
     if (userFile !== undefined) await collect(userFile, true);
     if (!stack && userFile === undefined && baseDir !== undefined) {
       const baseFile = await findAgentsMdPath(deps, baseDir);
       if (baseFile !== undefined) await collect(baseFile, true);
+      for (const supplementPath of await findSupplementInstructionPaths(deps, baseDir)) {
+        await collect(supplementPath, true);
+      }
+    }
+    for (const supplementPath of await findSupplementInstructionPaths(deps, brandDir)) {
+      await collect(supplementPath, true);
     }
   }
 
@@ -252,7 +288,11 @@ export async function loadAgentsMdForRoots(
       return file.path;
     })),
     version: instructionVersion(file.content),
-    scope: basename(dirname(file.path)).toLowerCase() === '.kiki' ? dirname(dirname(file.path)) : dirname(file.path),
+    scope: isSupplementInstructionPath(file.path)
+      ? dirname(dirname(dirname(file.path)))
+      : basename(dirname(file.path)).toLowerCase() === '.kiki'
+        ? dirname(dirname(file.path))
+        : dirname(file.path),
     runtimeId: 'local',
   })));
   const warning = loadWarnings.length > 0 ? loadWarnings.join('\n') : undefined;
@@ -285,7 +325,13 @@ export function filterGlobalAgentsMd(
       .map((dir) => normalizeDirKey(dir)),
   );
   if (normalizedGlobals.size === 0) return loaded;
-  const isGlobalPath = (filePath: string): boolean => normalizedGlobals.has(normalizeDirKey(dirname(normalize(filePath))));
+  const isGlobalPath = (filePath: string): boolean => {
+    const normalized = normalize(filePath);
+    const dir = isSupplementInstructionPath(normalized)
+      ? dirname(dirname(dirname(normalized)))
+      : dirname(normalized);
+    return normalizedGlobals.has(normalizeDirKey(dir));
+  };
   const headerRe = /^<!-- From: (.+) -->$/gm;
   const matches = [...loaded.content.matchAll(headerRe)];
   let content = loaded.content;
@@ -338,10 +384,22 @@ export async function agentsMdWatchRoots(
   const rootWorkDir = normalize(workDir);
   const projectRoot = (await findGitWorkTree(deps.fs, rootWorkDir))?.root ?? rootWorkDir;
   return [
-    { root: brandDir, candidates: [join(brandDir, 'AGENTS.md')] },
+    {
+      root: brandDir,
+      candidates: [
+        join(brandDir, 'AGENTS.md'),
+        join(brandDir, ...PERSONAL_SYNC_SUPPLEMENTS_SEGMENTS),
+      ],
+    },
     ...(baseDir === undefined
       ? []
-      : [{ root: baseDir, candidates: [join(baseDir, 'AGENTS.md')] }]),
+      : [{
+          root: baseDir,
+          candidates: [
+            join(baseDir, 'AGENTS.md'),
+            join(baseDir, ...PERSONAL_SYNC_SUPPLEMENTS_SEGMENTS),
+          ],
+        }]),
     ...instructionDirectories(projectRoot, rootWorkDir).map((root) => ({
       root, candidates: [join(root, 'AGENTS.md'), dotKikiAgentsMdPath(root)],
     })),

@@ -2187,12 +2187,13 @@ export async function fetchRemoteModels(probe: RemoteModelsProbe): Promise<Provi
           : status === '404'
             ? 'Model probe endpoint was not found (HTTP 404).'
             : `Model probe request failed (HTTP ${status}).`,
-        { cause: new Error(`HTTP ${status}`) },
+        { cause: error },
       );
     }
     const timedOut = controller.signal.aborted || (error instanceof Error && error.name === 'AbortError');
     const safeCause = new Error(timedOut ? 'Request timed out.' : 'Fetch failed (network or browser CORS).');
     safeCause.name = timedOut ? 'AbortError' : error instanceof TypeError ? 'TypeError' : 'NetworkError';
+    // oxlint-disable-next-line preserve-caught-error -- intentional sanitization to strip credentials from network errors
     throw new Error(timedOut
       ? 'Model probe timed out after 15000ms.'
       : 'Could not reach the model endpoint. Check the network or browser CORS settings.',
@@ -2535,6 +2536,7 @@ export const SETTINGS_SECTIONS: readonly { id: string; labelKey: I18nKey }[] = [
   { id: 'browser-control', labelKey: 'st.section.browserControl' },
   { id: 'permissions', labelKey: 'st.section.permissions' },
   { id: 'hooks', labelKey: 'st.section.hooks' },
+  { id: 'devices', labelKey: 'st.section.devices' },
   { id: 'spaces', labelKey: 'st.section.spaces' },
   { id: 'connection-services', labelKey: 'st.section.externalAccess' },
   { id: 'connection', labelKey: 'st.section.serverConnection' },
@@ -2574,7 +2576,7 @@ export const SETTINGS_NAV_TREE: readonly SettingsNavNode[] = [
   // gains rather than with permission rules.
   { kind: 'group', id: 'capabilities', labelKey: 'st.group.capabilities', sections: ['extensions', 'search', 'browser-control', 'hooks'] },
   { kind: 'group', id: 'rules', labelKey: 'st.group.permissionsRules', sections: ['permissions'] },
-  { kind: 'group', id: 'connection', labelKey: 'st.group.connection', sections: ['spaces', 'connection-services', 'connection', 'ssh'] },
+  { kind: 'group', id: 'connection', labelKey: 'st.group.connection', sections: ['devices', 'spaces', 'connection-services', 'connection', 'ssh'] },
   { kind: 'group', id: 'advanced', labelKey: 'st.group.advanced', sections: ['about', 'developer'] },
 ];
 
@@ -2607,6 +2609,8 @@ export const SETTINGS_NAV_SECTION_MAP: Readonly<Record<string, string>> = {
   'portable-spaces': 'subscriptions',
   portable: 'subscriptions',
   subscribe: 'subscriptions',
+  'personal-sync': 'devices',
+  sync: 'devices',
 };
 
 export function canonicalNavSection(sectionId: string, _tab?: string | null): string {
@@ -2682,6 +2686,7 @@ export const SETTINGS_SECTION_META: Readonly<Record<string, SettingsSectionMeta>
   developer: { scopes: ['server'], purposeKey: 'st.purpose.developer' },
   labs: { scopes: ['server'], purposeKey: 'st.purpose.labs' },
   about: { scopes: ['server', 'app'], purposeKey: 'st.purpose.about' },
+  devices: { scopes: ['server'], purposeKey: 'st.purpose.devices' },
   spaces: { scopes: ['server', 'app'], purposeKey: 'st.purpose.spaces' },
   subscriptions: { scopes: ['server'], purposeKey: 'st.purpose.subscriptions' },
 };
@@ -2903,6 +2908,9 @@ export const SETTINGS_SEARCH_SPEC: readonly SettingsSearchSpecEntry[] = [
   { section: 'ssh', cardId: 'st-card-ssh-connection', titleKey: 'st.ssh.connectionTitle', keywordKeys: ['st.ssh.syncToggle', 'st.ssh.approvalToggle', 'st.ssh.approvalHint'], synonyms: ['connection approval', '连接审批', 'host key', '主机密钥', 'known_hosts'] },
   { section: 'about', cardId: 'st-card-desktop-log', titleKey: 'st.desktopLog.title', keywordKeys: ['st.desktopLog.levelLabel', 'st.desktopLog.openFolder'], synonyms: ['log', 'logs', 'logging', 'debug', 'trace', '日志', '诊断', 'desktop-backend.log'] },
   { section: 'about', cardId: 'st-card-about', titleKey: 'st.about.title', keywordKeys: ['st.about.serverVersion', 'st.about.serverId'] },
+  { section: 'devices', cardId: 'st-card-devices-overview', titleKey: 'st.devices.overviewTitle', keywordKeys: ['st.devices.syncNow', 'st.devices.addDevice', 'st.devices.statusSynced', 'st.devices.enableSyncTitle', 'st.devices.joinExistingTitle'], synonyms: ['my devices', 'personal sync', 'auto sync', 'multi-device', 'sync', '我的设备', '个人同步', '自动同步', '多设备同步', '同步'] },
+  { section: 'devices', cardId: 'st-card-devices-list', titleKey: 'st.devices.listTitle', keywordKeys: ['st.devices.removeAction', 'st.devices.joinRequestsTitle'], synonyms: ['device list', 'remove device', 'invite', '设备列表', '添加设备', '移除设备', '加入请求'] },
+  { section: 'devices', cardId: 'st-card-devices-credentials', titleKey: 'st.devices.credentialsTitle', keywordKeys: ['st.devices.credentialsHint', 'st.devices.credentialGrant', 'st.devices.credentialRevoke'], synonyms: ['api key sync', 'credential share', '已授权密钥', '密钥共享', '凭据授权'] },
   { section: 'spaces', cardId: 'st-card-space-window', titleKey: 'st.spaces.windowTitle', keywordKeys: ['st.spaces.windowSwitch', 'st.spaces.windowWindows', 'st.spaces.windowNextLaunch'], synonyms: ['window mode', '窗口模式', 'multi window', '多窗口'] },
   { section: 'spaces', cardId: 'st-card-spaces', titleKey: 'st.spaces.listTitle', keywordKeys: ['st.spaces.new', 'st.spaces.attach', 'st.spaces.removeFromList', 'st.spaces.delete', 'st.spaces.credentials'], synonyms: ['space', 'spaces', '空间', 'home', 'kiki home', 'profile', '多开', '独立空间', 'isolated'] },
   { section: 'subscriptions', cardId: 'st-card-portable-spaces', titleKey: 'st.portable.title', keywordKeys: ['st.portable.addOrImport', 'st.portable.export', 'st.portable.link', 'st.portable.compare', 'st.portable.colabTitle'], synonyms: ['subscription', 'subscriptions', 'subscribe', 'pack', 'portable', 'portable space', 'clone', 'sync', 'export', 'import', 'settings transfer', 'export settings', 'import settings', 'backup', 'age', 'colab', 'git', 'overlay', '订阅', '配置订阅', '配置包', '便携空间', '同步源', '空间迁移', '设置迁移', '导出设置', '导入设置', '导出空间', '导出配置包', '备份', '加密包', '覆盖层'] },
@@ -3016,6 +3024,8 @@ export const LEGACY_SETTINGS_SECTION_ALIASES: Readonly<Record<string, string>> =
   'portable-spaces': 'subscriptions',
   portable: 'subscriptions',
   subscribe: 'subscriptions',
+  'personal-sync': 'devices',
+  sync: 'devices',
 };
 
 /** Dissolved cards keep a bookmark to their nearest active control. */

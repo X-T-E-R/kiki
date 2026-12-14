@@ -47,6 +47,7 @@ import {
   LazyLabsSection as LabsSection,
   LazyMcpSection as McpSection,
   LazyMemorySection as MemorySection,
+  LazyMyDevicesSection as MyDevicesSection,
   LazyNbSearchSection as NbSearchSection,
   LazyNotificationsSection as NotificationsSection,
   LazyPermissionsSection as PermissionsSection,
@@ -525,6 +526,7 @@ export function SettingsPage({ onToggleSidebar }: { onToggleSidebar: () => void 
     : active === 'search' ? <NbSearchSection />
     : active === 'hooks' ? <HooksSection />
     : active === 'subscriptions' ? <SubscriptionsSection />
+    : active === 'devices' ? <MyDevicesSection />
     : active === 'spaces' ? <SpacesSection />
     : active === 'workspaces' ? <WorkspacesSection key={activeWorkspaceId ?? 'catalog'} workspaceId={activeWorkspaceId} />
     : active === 'ssh' ? <SshSection />
