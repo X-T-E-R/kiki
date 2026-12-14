@@ -151,6 +151,9 @@ import { LocalHomeColdError } from './services/localSpaces/localHomeTarget';
 import { registerMeshRoutes } from './routes/mesh';
 import { registerSyncRoutes } from './routes/sync';
 import { registerPortableSpaceRoutes } from './routes/portableSpaces';
+import { registerPersonalSyncRoutes } from './routes/personalSync';
+import { PersonalSyncEngine } from './services/personalSync/engine';
+import { IHostFsWatchService } from '@kiki/agent-core-v2/os/interface/hostFsWatch';
 import { SpaceEndpoints } from './services/portableSpace/endpoints';
 import { PortableSpaceService } from './services/portableSpace/portableSpaceService';
 import { IMcpConfigStore } from '@kiki/agent-core-v2/app/mcpConfig/configStore';
@@ -747,6 +750,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     loggerInstance: logger,
     disableRequestLogging: true,
     genReqId: (req) => resolveRequestId(req.headers),
+    pluginTimeout: 30_000,
   }) as unknown as FastifyInstance;
   installReplyResolution(app);
   const usageExport = new UsageExportRuntime(core, homeDir);
@@ -1822,6 +1826,21 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     }),
   });
   registerPortableSpaceRoutes(app, portableSpaces, localOwnerToken);
+  const personalSyncEngine = new PersonalSyncEngine({
+    homeDir: resolveKikiHome(opts.homeDir),
+    memory: core.accessor.get(IMemoryStore),
+    memoryScopes: core.accessor.get(IMemoryScopes),
+    watchService: core.accessor.get(IHostFsWatchService),
+    reloadLive: () => core.accessor.get(IConfigService).reload(),
+    log: { warn: (message) => logger.warn(message), error: (message) => logger.error(message), info: (message) => logger.info(message) },
+  });
+  registerPersonalSyncRoutes(app, personalSyncEngine, localOwnerToken);
+  void personalSyncEngine.start().catch((error) => {
+    logger.warn(`personal sync start failed: ${error instanceof Error ? error.message : String(error)}`);
+  });
+  app.addHook('preClose', async () => {
+    await personalSyncEngine.stop();
+  });
   portableSpaces.startAutoSync();
   app.addHook('preClose', async () => {
     await portableSpaces.stopAutoSync();

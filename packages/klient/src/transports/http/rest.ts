@@ -121,6 +121,7 @@ export function createHttpRestFacade(transport: HttpRestTransport, validator?: H
     usageExport: lazyAsyncFacade(() => import('./usage-export.js').then((m) => m.createUsageExportFacade(transport))),
     providerQuotas: lazyAsyncFacade(() => import('./provider-quota.js').then((m) => m.createProviderQuotaFacade(transport))),
     portableSpaces: lazyAsyncFacade(() => import('./portable-spaces.js').then((m) => m.createPortableSpacesFacade(transport))),
+    personalSync: lazyAsyncFacade(() => import('./personal-sync.js').then((m) => m.createPersonalSyncFacade(transport))),
     raw: lazyAsyncFacade(() => import('./raw-substrate.js').then((m) => m.createRawSubstrateFacade(transport))),
     healthz: async (baseUrlOverride) => {
       try {

@@ -393,6 +393,7 @@ export interface HttpRestFacade {
   readonly usageExport: import('./usage-export.js').UsageExportFacade;
   readonly providerQuotas: import('./provider-quota.js').ProviderQuotaFacade;
   readonly portableSpaces: import('./portable-spaces.js').PortableSpacesFacade;
+  readonly personalSync: import('./personal-sync.js').PersonalSyncFacade;
   healthz(baseUrlOverride?: string): Promise<boolean>;
   meta(options?: HttpRestRequestOptions): Promise<MetaResponse & { readonly experimental_flags?: Record<string, boolean> }>;
   renewLease(body: { readonly lease_id?: string }): Promise<{

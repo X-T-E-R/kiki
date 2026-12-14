@@ -49,7 +49,7 @@ export function encodeToml(data: Data): Buffer {
   return Buffer.from(stringify(data as Parameters<typeof stringify>[0]));
 }
 
-export function configProjection(raw: Data, registry?: IConfigRegistry): { config: Data; credentials: Data } {
+export function configProjection(raw: Data, registry?: IConfigRegistry, options?: { unknownSectionScope?: 'portable' | 'machine' }): { config: Data; credentials: Data } {
   const pool = object(raw['credentials']);
   const { config, credentials } = splitConfigCredentials(raw);
   delete config['credentials'];
@@ -67,19 +67,19 @@ export function configProjection(raw: Data, registry?: IConfigRegistry): { confi
           delete headers[key];
         }
       }
-      if (Object.keys(headers).length) provider[name] = headers;
+      if (Object.keys(headers).length > 0) provider[name] = headers;
       else delete provider[name];
-      if (Object.keys(hidden).length) secrets[name] = hidden;
+      if (Object.keys(hidden).length > 0) secrets[name] = hidden;
     }
-    if (Object.keys(secrets).length) providerSecrets[id] = secrets;
+    if (Object.keys(secrets).length > 0) providerSecrets[id] = secrets;
     providers[id] = provider;
   }
-  if (Object.keys(providers).length) config['providers'] = providers;
-  const projected = extractPortableConfigLayer(config, registry);
+  if (Object.keys(providers).length > 0) config['providers'] = providers;
+  const projected = extractPortableConfigLayer(config, registry, options);
   const secret: Data = {};
-  if (Object.keys(pool).length) secret['pool'] = pool;
-  if (Object.keys(providerSecrets).length) secret['providers'] = providerSecrets;
-  if (Object.keys(object(credentials['nb_search'])).length) secret['nb_search'] = credentials['nb_search'];
+  if (Object.keys(pool).length > 0) secret['pool'] = pool;
+  if (Object.keys(providerSecrets).length > 0) secret['providers'] = providerSecrets;
+  if (Object.keys(object(credentials['nb_search'])).length > 0) secret['nb_search'] = credentials['nb_search'];
   return { config: projected, credentials: secret };
 }
 
@@ -133,13 +133,13 @@ export function mcpProjection(raw: Data): { config: Data; credentials: Data; exc
           delete publicEntries[key];
         }
       }
-      if (Object.keys(publicEntries).length) split.config[name] = publicEntries;
+      if (Object.keys(publicEntries).length > 0) split.config[name] = publicEntries;
       else delete split.config[name];
-      if (Object.keys(hidden).length) split.credentials[name] = hidden;
+      if (Object.keys(hidden).length > 0) split.credentials[name] = hidden;
     }
     delete split.config['cwd'];
     config[id] = split.config;
-    if (Object.keys(split.credentials).length) credentials[id] = split.credentials;
+    if (Object.keys(split.credentials).length > 0) credentials[id] = split.credentials;
   }
   return { config, credentials, excluded };
 }
@@ -180,13 +180,14 @@ export function putUnit(units: Units, domain: PortableSpaceDomain, key: string[]
 export function toUnitsWithExcluded(
   files: ReadonlyMap<string, Buffer>,
   registry?: IConfigRegistry,
+  options?: { unknownSectionScope?: 'portable' | 'machine' },
 ): { units: Units; excluded: PortableSpaceExcludedItem[] } {
   const units: Units = new Map();
   let excluded: PortableSpaceExcludedItem[] = [];
   let secrets: Data = parseToml(files.get(PLAIN));
   for (const filename of ['config.toml', ...platforms.map((platform) => `config.${platform}.toml`)]) {
     const platform = filename.split('.')[1];
-    const split = configProjection(parseToml(files.get(filename)), registry);
+    const split = configProjection(parseToml(files.get(filename)), registry, options);
     if (platform === 'toml') secrets = mergeConfigCredentials(split.credentials, secrets);
     for (const [name, value] of Object.entries(split.config)) {
       const prefix = platform === 'toml' ? [] : [filename];
@@ -274,8 +275,8 @@ export function toUnitsWithExcluded(
   return { units, excluded };
 }
 
-export function toUnits(files: ReadonlyMap<string, Buffer>, registry?: IConfigRegistry): Units {
-  return toUnitsWithExcluded(files, registry).units;
+export function toUnits(files: ReadonlyMap<string, Buffer>, registry?: IConfigRegistry, options?: { unknownSectionScope?: 'portable' | 'machine' }): Units {
+  return toUnitsWithExcluded(files, registry, options).units;
 }
 
 export function sections(units: Units, domain: PortableSpaceDomain): Data {
@@ -293,23 +294,23 @@ export function sections(units: Units, domain: PortableSpaceDomain): Data {
 export function filesFromUnits(units: Units): Map<string, Buffer> {
   const files = new Map<string, Buffer>();
   const config = sections(units, 'config');
-  if (Object.keys(config).length) files.set('config.toml', encodeToml(config));
+  if (Object.keys(config).length > 0) files.set('config.toml', encodeToml(config));
   for (const platform of platforms) {
     const filename = `config.${platform}.toml`;
     const selected: Units = new Map();
     for (const [id, unit] of units) if (unit.domain === 'config' && unit.key[0] === filename) selected.set(id, { ...unit, key: unit.key.slice(1) });
-    if (selected.size) files.set(filename, encodeToml(sections(selected, 'config')));
+    if (selected.size > 0) files.set(filename, encodeToml(sections(selected, 'config')));
   }
   const mcp = sections(units, 'mcp');
-  if (Object.keys(mcp).length) files.set('mcp.json', Buffer.from(`${JSON.stringify({ mcpServers: mcp }, null, 2)}\n`));
+  if (Object.keys(mcp).length > 0) files.set('mcp.json', Buffer.from(`${JSON.stringify({ mcpServers: mcp }, null, 2)}\n`));
   const credentials = sections(units, 'credentials');
-  if (Object.keys(credentials).length) files.set(PLAIN, encodeToml(credentials));
+  if (Object.keys(credentials).length > 0) files.set(PLAIN, encodeToml(credentials));
   const extensions: Data = {};
   for (const [section, domain] of [['skill_repos', 'skills'], ['plugins', 'plugins']] as const) {
     const values = Object.values(object(sections(units, domain)[section]));
-    if (values.length) extensions[section] = values;
+    if (values.length > 0) extensions[section] = values;
   }
-  if (Object.keys(extensions).length) files.set('extensions.toml', encodeToml(extensions));
+  if (Object.keys(extensions).length > 0) files.set('extensions.toml', encodeToml(extensions));
   const installations = sections(units, 'recipes')['installation'] as Record<string, PortableRecipeInstallation> | undefined;
   if (installations) files.set(RECIPE_INSTALLATIONS, installBytes(installations));
   for (const unit of units.values()) if (Buffer.isBuffer(unit.value)) files.set(unit.path, unit.value);

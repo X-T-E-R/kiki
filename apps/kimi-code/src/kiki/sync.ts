@@ -21,6 +21,7 @@ import {
   resolveRemoteTarget,
   type RemoteCommandRunner,
 } from './remote-transport';
+import { registerPersonalSyncCommands } from './personalSync';
 import { ensureServer } from './serve';
 
 interface SyncCommandOptions {
@@ -439,6 +440,8 @@ export function registerSyncCommand(program: Command, dependencies: SyncCommandD
     .action(async (target: string, localPath: string, remotePath: string, options: SyncFilesCommandOptions, command: Command) =>
       runFilesPush(target, localPath, remotePath, options, command),
     );
+
+  registerPersonalSyncCommands(group, dependencies);
 
   return group;
 }

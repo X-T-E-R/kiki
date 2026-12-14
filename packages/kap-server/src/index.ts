@@ -4,6 +4,8 @@ export { createInMemoryAuthTokenService } from './services/auth/authTokenService
 export type { IAuthTokenService } from './services/auth/authTokenService';
 export { okEnvelope, errEnvelope } from './envelope';
 export type { Envelope } from './envelope';
+export { startPersonalSyncStore } from './services/personalSync/storeServer';
+export type { PersonalSyncStoreOptions, PersonalSyncStoreHandle } from './services/personalSync/storeServer';
 export { classify } from './security/bindClassify';
 export type { BindClass } from './security/bindClassify';
 export { readServerToken, rotateServerToken, serverTokenPath } from './services/auth/persistentToken';
