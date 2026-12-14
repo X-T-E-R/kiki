@@ -1,4 +1,5 @@
 import { createControlledPromise } from '@antfu/utils';
+import { abortError } from '#/_base/utils/abort';
 import {
   CodexAppServerClient,
   CodexClientError,
@@ -703,10 +704,16 @@ export class CodexAppServerExecutorSession implements AgentExecutorSession {
         return { summary: recorder.summary(), usage };
       }
       if (turnResult.type === 'cancelled') {
+        const localAbort = controller.signal.aborted;
+        const reason = localAbort && controller.signal.reason !== undefined
+          ? controller.signal.reason
+          : turnResult.reason;
         turn.state = 'cancelled';
-        await recorder.cancel(turnResult.reason);
-        result.resolve(turnResult);
-        throw toError(turnResult.reason, 'Codex turn was interrupted');
+        await recorder.cancel(reason);
+        result.resolve({ ...turnResult, reason });
+        throw localAbort
+          ? toCancelError(reason, 'Codex turn was interrupted')
+          : toError(reason, 'Codex turn was interrupted');
       }
       turn.state = 'failed';
       const error = this.#normalizeCodexFailure(turnResult.error, completed);
@@ -714,12 +721,14 @@ export class CodexAppServerExecutorSession implements AgentExecutorSession {
       result.resolve({ ...turnResult, error });
       throw toError(error, 'Codex turn failed');
     } catch (error) {
-      if (controller.signal.aborted) {
-        const reason = controller.signal.reason ?? error;
-        turn.state = 'cancelled';
-        await recorder.cancel(reason);
-        result.resolve({ type: 'cancelled', steps: 1, reason });
-      } else if (!isTerminalTurnState(turn.state)) {
+      if (!isTerminalTurnState(turn.state)) {
+        if (controller.signal.aborted) {
+          const reason = controller.signal.reason ?? error;
+          turn.state = 'cancelled';
+          await recorder.cancel(reason);
+          result.resolve({ type: 'cancelled', steps: 1, reason });
+          throw toCancelError(reason, 'Codex turn was interrupted');
+        }
         const normalized = this.#normalizeCodexFailure(error);
         turn.state = 'failed';
         await recorder.fail(normalized);
@@ -1267,6 +1276,11 @@ function isObject(value: unknown): value is Readonly<Record<string, unknown>> {
 
 function isTerminalTurnState(state: NonNullable<Turn['state']>): boolean {
   return state === 'completed' || state === 'failed' || state === 'cancelled';
+}
+
+function toCancelError(value: unknown, fallback: string): Error {
+  if (value instanceof Error) return value;
+  return abortError(typeof value === 'string' && value.length > 0 ? value : fallback);
 }
 
 function toError(value: unknown, fallback: string): Error {

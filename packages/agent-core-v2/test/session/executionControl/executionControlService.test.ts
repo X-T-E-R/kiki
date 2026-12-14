@@ -515,6 +515,7 @@ it('interrupted pause snapshots inFlightAgentTasks, auto-resumes Session closed 
       ...runningTaskOnParent,
       status: 'killed',
       stopReason: 'Session closed',
+      stopSource: 'session_close',
       terminalNotificationSuppressed: true,
       endedAt: 2000,
     };
@@ -833,6 +834,7 @@ it('cold cancelPause notifies parent when auto-resuming an interrupted subagent 
         ...task,
         status: 'killed',
         stopReason: 'Session closed',
+        stopSource: 'session_close',
         terminalNotificationSuppressed: true,
         endedAt: 200,
       });
@@ -1008,6 +1010,7 @@ it('crash mid-recovery preserves remaining inFlightAgentTasks and retries cleanl
         ...task,
         status: 'killed',
         stopReason: 'Session closed',
+        stopSource: 'session_close',
         terminalNotificationSuppressed: true,
         endedAt: 200,
       });
@@ -1165,6 +1168,7 @@ it('notifies parent explicitly when two interrupted snapshots share the same age
         ...task,
         status: 'killed',
         stopReason: 'Session closed',
+        stopSource: 'session_close',
         terminalNotificationSuppressed: true,
         endedAt: 200,
       });
@@ -1366,6 +1370,7 @@ it('retains post-snapshot tasks while pausing, merges them on settle failure, re
         ...task,
         status: 'killed',
         stopReason: 'Session closed',
+        stopSource: 'session_close',
         terminalNotificationSuppressed: true,
         endedAt: 200,
       });
@@ -1671,6 +1676,125 @@ it('cold cancelPause never auto-resumes a TaskStop-killed subagent whose stopRea
     ).resolves.toMatchObject({ phase: 'running' });
 
     expect(executionRun).not.toHaveBeenCalled();
+  } finally {
+    await disposables.dispose();
+  }
+});
+
+it('cold cancelPause never auto-resumes a legacy killed subagent lacking stopSource even when stopReason is "Session closed" and terminalNotificationSuppressed is true', async () => {
+  const disposables = new DisposableStore();
+  const documents = new Map<string, unknown>();
+  const handles = new Map<string, IAgentScopeHandle>();
+  const registerTask = vi.fn();
+  const executionRun = vi.fn(async () => ({
+    agentId: 'child-legacy',
+    turn: { id: 1, state: 'completed' as const, signal: new AbortController().signal, ready: Promise.resolve(), result: Promise.resolve({ type: 'completed' as const, steps: 1 }), cancel: () => false },
+    completion: Promise.resolve({ summary: 'should never run' }),
+  }));
+  const runningTask: AgentTaskInfo = {
+    taskId: 'agent-legacy01',
+    kind: 'agent',
+    agentId: 'child-legacy',
+    profile: 'worker',
+    description: 'legacy task-stop subagent',
+    status: 'running',
+    detached: true,
+    startedAt: 100,
+    endedAt: null,
+  };
+  let liveTask: AgentTaskInfo | undefined = runningTask;
+  let persistedTask: AgentTaskInfo | undefined = runningTask;
+  const agents: Record<string, {
+    readonly type: 'sub';
+    readonly parentAgentId: string;
+    readonly delegator: { readonly kind: 'agent'; readonly agentId: string };
+    readonly taskId: string;
+    readonly status: 'cancelled';
+    readonly error: string;
+  }> = {
+    'child-legacy': {
+      type: 'sub',
+      parentAgentId: 'main',
+      delegator: { kind: 'agent', agentId: 'main' },
+      taskId: 'agent-legacy01',
+      status: 'cancelled',
+      error: 'terminated',
+    },
+  };
+  const registerHandle = (id: string) => {
+    handles.set(id, {
+      id,
+      kind: 'agent',
+      accessor: {
+        get: (token: unknown) => {
+          if (token === IAgentTaskService) return {
+            list: () => (id === 'main' && liveTask !== undefined ? [liveTask] : []),
+            hasUnfinishedWork: () => false,
+            getTask: (taskId: string) => (id === 'main' && persistedTask?.taskId === taskId ? persistedTask : undefined),
+            findPausedAgentTask: async (_agentId: string, taskId?: string) => (id === 'main' && persistedTask?.taskId === taskId ? persistedTask : undefined),
+            registerTask,
+            recordCompletedTask: vi.fn(),
+          } as never;
+          if (token === IAgentExecutionService) return { status: () => ({ state: 'idle' }), run: executionRun } as never;
+          if (token === IAgentPromptService) return { hasQueuedWork: () => false } as never;
+          if (token === IAgentLoopService) return { status: () => ({ state: 'idle', activeTurnId: null, pendingTurnIds: [] }) } as never;
+          if (token === IAgentContextMemoryService) return { get: () => [] } as never;
+          if (token === IAgentScopeContext) return { agentId: id, parentAgentId: id === 'main' ? undefined : 'main' } as never;
+          if (token === ISessionMetadata) return { update: async () => {}, snapshot: () => ({ id: 'fixture-session', createdAt: 0, updatedAt: 0, archived: false, agents }), peekAgent: (agentId: string) => agents[agentId] } as never;
+          if (token === IAgentProfileService) return { getParentSteering: () => undefined, data: () => ({ profileName: 'worker', modelAlias: 'stub', thinkingLevel: 'high', thinkingEffortExplicit: true, executorId: 'native', executorProtocol: 'native' }) } as never;
+          return undefined as never;
+        },
+      },
+      dispose: () => {},
+    });
+  };
+  const create = vi.fn(async ({ agentId }: { readonly agentId: string }) => {
+    if (!handles.has(agentId)) registerHandle(agentId);
+    return handles.get(agentId)!;
+  });
+  const makeServices = () => createServices(disposables, { additionalServices: (reg) => {
+    reg.definePartialInstance(IAtomicDocumentStore, {
+      get: async <T>(_scope: string, key: string) => structuredClone(documents.get(key)) as T | undefined,
+      set: async (_scope, key, value) => { documents.set(key, structuredClone(value)); },
+    });
+    reg.definePartialInstance(ISessionContext, makeSessionContext({ sessionId: 'fixture-session', workspaceId: 'fixture-workspace', sessionScope: 'sessions/fixture', sessionDir: '/fixture', cwd: '/fixture' }));
+    reg.definePartialInstance(ISessionMetadata, { update: async () => {}, snapshot: () => ({ id: 'fixture-session', createdAt: 0, updatedAt: 0, archived: false, agents }), peekAgent: (agentId: string) => agents[agentId] });
+    reg.definePartialInstance(IAgentLifecycleService, { list: () => [...handles.values()], get: (id) => handles.get(id), create });
+    reg.define(ISessionExecutionControl, SessionExecutionControl);
+  } });
+
+  try {
+    let control = makeServices().get(ISessionExecutionControl);
+    registerHandle('main');
+    registerHandle('child-legacy');
+    const neverSettle = new Promise<undefined>(() => {});
+    const regs = [
+      control.register('main', { pause: async () => undefined, resume: async () => undefined }),
+      control.register('child-legacy', { pause: () => neverSettle, resume: async () => undefined }),
+    ];
+
+    await control.pause({ operationId: 'hot-switch:legacy-no-source' });
+    control.abortPendingPauseForClose?.();
+    for (const r of regs) await r.dispose();
+    handles.clear();
+
+    liveTask = undefined;
+    persistedTask = {
+      ...runningTask,
+      status: 'killed',
+      stopReason: 'Session closed',
+      terminalNotificationSuppressed: true,
+      endedAt: 2000,
+    };
+
+    control = makeServices().get(ISessionExecutionControl);
+    await control.ready();
+    await expect(
+      control.cancelPause({ operationId: 'hot-switch:legacy-no-source:cancelPause', pauseOperationId: 'hot-switch:legacy-no-source' }),
+    ).resolves.toMatchObject({ phase: 'running' });
+
+    expect(executionRun).not.toHaveBeenCalled();
+    expect(registerTask).not.toHaveBeenCalled();
   } finally {
     await disposables.dispose();
   }

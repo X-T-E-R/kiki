@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { sliceUtf16 } from '#/_base/text/utf16';
+import { abortError } from '#/_base/utils/abort';
 import { createControlledPromise } from '@antfu/utils';
 import {
   AcpProcessClient,
@@ -942,11 +943,17 @@ export class AcpAgentExecutorSession implements AgentExecutorSession {
         };
       }
       if (turnResult.type === 'cancelled') {
+        const localAbort = controller.signal.aborted;
+        const reason = localAbort && controller.signal.reason !== undefined
+          ? controller.signal.reason
+          : turnResult.reason;
         turn.state = 'cancelled';
         this.#lastTurnCancelled = true;
-        await recorder.cancel(turnResult.reason);
-        result.resolve(turnResult);
-        throw toError(turnResult.reason, 'External ACP turn was cancelled');
+        await recorder.cancel(reason);
+        result.resolve({ ...turnResult, reason });
+        throw localAbort
+          ? toCancelError(reason, 'External ACP turn was cancelled')
+          : toError(reason, 'External ACP turn was cancelled');
       }
       turn.state = 'failed';
       const error = harnessAccountError(this.context.descriptor, turnResult.error);
@@ -957,13 +964,15 @@ export class AcpAgentExecutorSession implements AgentExecutorSession {
       await activePump.catch(() => undefined);
       const auth = acpAuthObservation(error);
       if (auth !== undefined) await recordExecutorAuth(this.context, this.#runtimeLease.runtime.workspace.mapRoots(this.#workspace).workDir, auth);
-      if (controller.signal.aborted) {
-        const reason = controller.signal.reason ?? error;
-        turn.state = 'cancelled';
-        this.#lastTurnCancelled = true;
-        await recorder.cancel(reason);
-        result.resolve({ type: 'cancelled', steps: 1, reason });
-      } else if (!isTerminalTurnState(turn.state)) {
+      if (!isTerminalTurnState(turn.state)) {
+        if (controller.signal.aborted) {
+          const reason = controller.signal.reason ?? error;
+          turn.state = 'cancelled';
+          this.#lastTurnCancelled = true;
+          await recorder.cancel(reason);
+          result.resolve({ type: 'cancelled', steps: 1, reason });
+          throw toCancelError(reason, 'External ACP turn was cancelled');
+        }
         turn.state = 'failed';
         await recorder.fail(error);
         result.resolve({ type: 'failed', steps: 1, error });
@@ -2191,6 +2200,11 @@ function objectOf(value: unknown): Readonly<Record<string, unknown>> | undefined
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? value as Readonly<Record<string, unknown>>
     : undefined;
+}
+
+function toCancelError(value: unknown, fallback: string): Error {
+  if (value instanceof Error) return value;
+  return abortError(typeof value === 'string' && value.length > 0 ? value : fallback);
 }
 
 function toError(value: unknown, fallback: string): Error {
