@@ -36,6 +36,25 @@ const SAFE_MCP_ENV = new Set(['PATH', 'NODE_ENV', 'NO_COLOR', 'LANG', 'TZ']);
 const ENTITY_SECTIONS = new Set(['providers', 'models']);
 const platforms = ['linux', 'darwin', 'win32'];
 
+/** Returns whether an MCP server field path is portable (as opposed to machine-local credentials, non-allowlisted env vars, or cwd). */
+export function isPortableMcpField(keyPath: readonly string[], value?: unknown): boolean {
+  if (keyPath.length === 0) return true;
+  const top = keyPath[0]!;
+  if (top === 'cwd') return false;
+  if (top === 'env' && keyPath.length >= 2) {
+    return SAFE_MCP_ENV.has(keyPath[1]!.toUpperCase());
+  }
+  if (top === 'headers' && keyPath.length >= 2) {
+    const headerKey = keyPath[1]!;
+    if (SECRET_KEY.test(headerKey)) return false;
+    if (typeof value === 'string' && /^(?:bearer|basic|token)\s+\S+/i.test(value)) return false;
+    return true;
+  }
+  const leaf = keyPath.at(-1)!;
+  if (SECRET_KEY.test(leaf)) return false;
+  return true;
+}
+
 export function object(value: unknown): Data {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
   return Object.fromEntries(Object.entries(value).filter(([key]) => !['__proto__', 'constructor', 'prototype'].includes(key)));

@@ -51,6 +51,8 @@ export const personalSyncConflictSchema = /* @__PURE__ */ z.object({
   remoteSummary: z.string().max(512).optional(),
   localPreview: z.string().max(4096).optional(),
   remotePreview: z.string().max(4096).optional(),
+  remoteRevision: z.string().max(128).optional(),
+  localWasPresent: z.boolean().optional(),
   detectedAt: z.string(),
   state: z.enum(['open', 'resolved']),
   resolution: z.enum(['keep_local', 'take_remote', 'restored']).optional(),
@@ -103,6 +105,15 @@ export const personalSyncSpaceStatusSchema = /* @__PURE__ */ z.object({
 }).loose();
 export type PersonalSyncSpaceStatus = z.infer<typeof personalSyncSpaceStatusSchema>;
 
+export const personalSyncDeviceSpaceStatusSchema = /* @__PURE__ */ z.object({
+  appliedSeq: z.number().int().min(0).optional(),
+  remoteHeadSeq: z.number().int().min(0).optional(),
+  pendingApplyCount: z.number().int().min(0).optional(),
+  lastSyncedAt: z.string().optional(),
+  conflicts: z.number().int().min(0).optional(),
+  lastError: z.string().max(512).optional(),
+}).loose();
+
 export const personalSyncDeviceStatusSchema = /* @__PURE__ */ z.object({
   deviceId: personalSyncDeviceIdSchema,
   label: z.string().max(128).optional(),
@@ -111,6 +122,7 @@ export const personalSyncDeviceStatusSchema = /* @__PURE__ */ z.object({
   lastSyncedAt: z.string().optional(),
   online: z.boolean(),
   state: z.enum(['active', 'paused', 'revoked', 'left']),
+  spaces: z.record(z.string(), personalSyncDeviceSpaceStatusSchema).optional(),
 }).loose();
 export type PersonalSyncDeviceStatus = z.infer<typeof personalSyncDeviceStatusSchema>;
 
@@ -132,6 +144,9 @@ export const personalSyncStatusSchema = /* @__PURE__ */ z.object({
     credentialId: z.string(),
     authorizedDeviceIds: z.array(personalSyncDeviceIdSchema),
     scopeFingerprint: z.string(),
+    currentScopeFingerprint: z.string().optional(),
+    granterDeviceId: personalSyncDeviceIdSchema.optional(),
+    grantVersion: z.number().int().min(1).optional(),
     revision: z.string().optional(),
   }).loose()),
 }).loose();
@@ -174,6 +189,7 @@ export const personalSyncResolveConflictRequestSchema = /* @__PURE__ */ z.object
   spaceId: personalSyncSpaceIdSchema,
   unitId: z.string().min(1),
   resolution: z.enum(['keep_local', 'take_remote', 'restore_version']),
+  expectedRemoteRevision: z.string().max(128).optional(),
 }).strict();
 
 export const personalSyncAvailabilityRequestSchema = /* @__PURE__ */ z.object({
@@ -194,6 +210,7 @@ export const personalSyncBatchToggleRequestSchema = /* @__PURE__ */ z.object({
     action: z.enum(['enable', 'disable']),
   }).strict()).min(1).max(128),
   ttlMs: z.number().int().min(1000).max(86400000).optional(),
+  targetDeviceIds: z.array(personalSyncDeviceIdSchema).min(1).max(64).optional(),
 }).strict();
 
 export const personalSyncBatchToggleResultSchema = /* @__PURE__ */ z.object({
@@ -219,6 +236,9 @@ export const personalSyncCredentialShareStatusSchema = /* @__PURE__ */ z.object(
   credentialId: z.string(),
   authorizedDeviceIds: z.array(personalSyncDeviceIdSchema),
   scopeFingerprint: z.string(),
+  currentScopeFingerprint: z.string().optional(),
+  granterDeviceId: personalSyncDeviceIdSchema.optional(),
+  grantVersion: z.number().int().min(1).optional(),
   revision: z.string().optional(),
   updatedAt: z.string().optional(),
 }).loose();

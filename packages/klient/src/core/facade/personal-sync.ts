@@ -18,7 +18,7 @@ export interface PersonalSyncFacade {
   joinStatus(): Promise<{ approved: boolean }>;
   joinPreview(): Promise<PersonalSyncJoinPreview>;
   joinConfirm(): Promise<{ spaceIds: string[] }>;
-  approve(input: { deviceId: string }): Promise<{ approved: string[]; sasConfirmCode?: string }>;
+  approve(input: { deviceId: string; expectedSasCode?: string; expectedInviteId?: string; spaces?: string[] }): Promise<{ approved: string[]; sasConfirmCode?: string }>;
   removeDevice(deviceId: string): Promise<{ ok: boolean }>;
   syncNow(spaceId?: string): Promise<{ ok: boolean }>;
   pause(spaceId: string): Promise<{ ok: boolean }>;
@@ -26,11 +26,11 @@ export interface PersonalSyncFacade {
   leave(spaceId?: string): Promise<{ ok: boolean }>;
   spaceStatus(spaceId: string): Promise<PersonalSyncSpaceStatus>;
   conflicts(spaceId: string): Promise<{ conflicts: PersonalSyncConflict[] }>;
-  resolveConflict(input: { spaceId: string; unitId: string; resolution: 'keep_local' | 'take_remote' | 'restore_version' }): Promise<{ ok: boolean }>;
+  resolveConflict(input: { spaceId: string; unitId: string; resolution: 'keep_local' | 'take_remote' | 'restore_version'; expectedRemoteRevision?: string }): Promise<{ ok: boolean }>;
   setAvailability(input: { spaceId: string; unitId: string; mode: 'default_on' | 'on_demand' | 'device_only' }): Promise<{ ok: boolean }>;
   enableOnDemand(input: { spaceId: string; unitId: string }): Promise<{ ok: boolean }>;
   setException(input: { spaceId: string; unitId: string; action: 'pin' | 'unpin' | 'disable' | 'enable' | 'model_override' | 'restore_follow'; value?: Record<string, unknown> }): Promise<{ ok: boolean }>;
-  batchToggle(input: { spaceId: string; ops: { unitId: string; action: 'enable' | 'disable' }[]; ttlMs?: number }): Promise<{ commandId: string }>;
+  batchToggle(input: { spaceId: string; ops: { unitId: string; action: 'enable' | 'disable' }[]; ttlMs?: number; targetDeviceIds?: string[] }): Promise<{ commandId: string; targetDeviceIds?: string[] }>;
   commandStatus(commandId: string): Promise<Record<string, unknown>>;
   grantCredential(input: { credentialId: string; authorizedDeviceIds: string[]; scopeFingerprint?: string }): Promise<{ ok: boolean }>;
   rotateCredential(credentialId: string): Promise<{ ok: boolean }>;

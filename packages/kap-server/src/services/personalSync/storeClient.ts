@@ -77,6 +77,8 @@ export function createPersonalStoreClient(options: StoreClientOptions) {
       unsignedPost<{ ok: boolean }>(`/v1/vaults/${encodeURIComponent(vaultId)}`, { membership }),
     getVault: (vaultId: string) =>
       request<{ membership: Record<string, unknown> }>('GET', `/v1/vaults/${encodeURIComponent(vaultId)}`),
+    getMembershipChain: (vaultId: string, sinceVersion: number) =>
+      request<{ chain: Record<string, unknown>[] }>('GET', `/v1/vaults/${encodeURIComponent(vaultId)}/membership-chain?sinceVersion=${sinceVersion}`),
     putMembership: (vaultId: string, membership: unknown) =>
       request<{ ok: boolean; version: number }>('PUT', `/v1/vaults/${encodeURIComponent(vaultId)}/membership`, { membership }),
     createInvite: (vaultId: string, inviteId: string, sasCode: string, expiresAt?: string) =>
@@ -87,8 +89,12 @@ export function createPersonalStoreClient(options: StoreClientOptions) {
       request<{ ok: boolean }>('POST', `/v1/vaults/${encodeURIComponent(vaultId)}/invites/${encodeURIComponent(inviteId)}/cancel`, {}),
     submitJoinRequest: (vaultId: string, inviteId: string, device: unknown, sasCode: string) =>
       unsignedPost<{ ok: boolean }>(`/v1/vaults/${encodeURIComponent(vaultId)}/invites/${encodeURIComponent(inviteId)}/join-requests`, { device, sasCode }),
-    consumeJoinRequest: (vaultId: string, deviceId: string) =>
-      request<{ request: Record<string, unknown>; alreadyConsumed: boolean }>('POST', `/v1/vaults/${encodeURIComponent(vaultId)}/join-requests/${encodeURIComponent(deviceId)}/consume`, {}),
+    consumeJoinRequest: (vaultId: string, deviceId: string, expectedInviteId?: string) =>
+      request<{ request: Record<string, unknown>; alreadyConsumed: boolean }>(
+        'POST',
+        `/v1/vaults/${encodeURIComponent(vaultId)}/join-requests/${encodeURIComponent(deviceId)}/consume`,
+        expectedInviteId === undefined ? {} : { expectedInviteId },
+      ),
     releaseJoinRequest: (vaultId: string, deviceId: string) =>
       request<{ ok: boolean }>('POST', `/v1/vaults/${encodeURIComponent(vaultId)}/join-requests/${encodeURIComponent(deviceId)}/release`, {}),
     withdrawJoinRequest: (vaultId: string, deviceId: string) =>
@@ -111,8 +117,14 @@ export function createPersonalStoreClient(options: StoreClientOptions) {
       request<{ credential: Record<string, unknown> }>('GET', `/v1/vaults/${encodeURIComponent(vaultId)}/credentials/${encodeURIComponent(credId)}`),
     listCredentials: (vaultId: string) =>
       request<{ credentials: Record<string, unknown>[] }>('GET', `/v1/vaults/${encodeURIComponent(vaultId)}/credentials`),
-    postCommand: (vaultId: string, commandId: string, spaceId: string, payload: unknown, expiresAt?: string) =>
-      request<{ ok: boolean; command: Record<string, unknown> }>('POST', `/v1/vaults/${encodeURIComponent(vaultId)}/commands`, { commandId, spaceId, payload, ...(expiresAt === undefined ? {} : { expiresAt }) }),
+    postCommand: (vaultId: string, commandId: string, spaceId: string, payload: unknown, expiresAt?: string, targetDeviceIds?: string[]) =>
+      request<{ ok: boolean; command: Record<string, unknown> }>('POST', `/v1/vaults/${encodeURIComponent(vaultId)}/commands`, {
+        commandId,
+        spaceId,
+        payload,
+        ...(expiresAt === undefined ? {} : { expiresAt }),
+        ...(targetDeviceIds === undefined ? {} : { targetDeviceIds }),
+      }),
     ackCommand: (vaultId: string, commandId: string, state: 'ack' | 'offline_not_applied') =>
       request<{ ok: boolean }>('POST', `/v1/vaults/${encodeURIComponent(vaultId)}/commands/${encodeURIComponent(commandId)}/ack`, { state }),
     getCommand: (vaultId: string, commandId: string) =>

@@ -5,9 +5,11 @@ import { join } from 'node:path';
 import { parse as parseTomlText } from 'smol-toml';
 import { parseSkillText } from '@kiki/agent-core-v2/app/skillCatalog/parser';
 import { isSkillSyncExcluded } from '@kiki/agent-core-v2/app/skillCatalog/skillSyncTransport';
+import { installBytes, portableRecipeLocator, readRecipeInstallations, RECIPE_INSTALLATIONS } from '../portableSpace/recipeStore';
 import { missing, readBounded } from '../portableSpace/spaceFiles';
 
 export const PERSONAL_SYNC_ASSET_BUDGET_BYTES = 2 * 1024 * 1024;
+export const ON_DEMAND_TRANSPORT_PATH = 'personal-sync/on-demand.json';
 
 const SYNC_ROOT_FILES = ['AGENTS.md', 'SYSTEM.md'];
 const SYNC_DIRS = ['agents', 'personas', 'prompts', 'recipes', 'skills', 'store/recipes'];
@@ -35,6 +37,20 @@ async function walk(dir: string, relPrefix: string, out: string[], depth: number
   }
 }
 
+async function hashFileStreaming(fullPath: string): Promise<string | undefined> {
+  try {
+    const hash = createHash('sha256');
+    for await (const chunk of createReadStream(fullPath)) {
+      hash.update(chunk as Buffer);
+    }
+    return hash.digest('hex');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+/** Scans a single Kiki space home into inline files, validation diagnostics, and streamed oversized asset descriptors. */
 export async function scanPersonalSyncHome(home: string, options?: { assetBudgetBytes?: number; platform?: string }): Promise<HomeScanResult> {
   const budget = options?.assetBudgetBytes ?? PERSONAL_SYNC_ASSET_BUDGET_BYTES;
   const platform = options?.platform ?? process.platform;
@@ -42,11 +58,16 @@ export async function scanPersonalSyncHome(home: string, options?: { assetBudget
   const invalid: { path: string; reason: string }[] = [];
   const assets: { path: string; sha256: string; sizeBytes: number; platforms?: string[] }[] = [];
 
-  const candidates: string[] = [];
-  for (const name of ['config.toml', 'config.win32.toml', 'config.darwin.toml', 'config.linux.toml', 'mcp.json', 'extensions.toml']) {
-    candidates.push(name);
-  }
-  for (const root of SYNC_ROOT_FILES) candidates.push(root);
+  const candidates: string[] = [
+    'config.toml',
+    'config.win32.toml',
+    'config.darwin.toml',
+    'config.linux.toml',
+    'mcp.json',
+    'extensions.toml',
+    ON_DEMAND_TRANSPORT_PATH,
+    ...SYNC_ROOT_FILES,
+  ];
   for (const dir of SYNC_DIRS) {
     const paths: string[] = [];
     await walk(join(home, dir), dir, paths, 0);
@@ -63,7 +84,7 @@ export async function scanPersonalSyncHome(home: string, options?: { assetBudget
     const skillName = match[1]!;
     if (excludedSkillRoots.has(skillName)) continue;
     if (!rel.endsWith('SKILL.md')) continue;
-    const bytes = await missing(readBounded(join(home, rel)));
+    const bytes = await missing(readBounded(join(home, rel), budget));
     if (!bytes) continue;
     try {
       const metadata = parseSkillText({ text: bytes.toString('utf8'), skillMdPath: rel, skillDirName: skillName, source: 'user' }).metadata;
@@ -82,8 +103,13 @@ export async function scanPersonalSyncHome(home: string, options?: { assetBudget
     const full = join(home, rel);
     const info = await missing(lstat(full));
     if (!info || !info.isFile() || info.isSymbolicLink()) continue;
-    if (rel === 'config.toml' || rel.startsWith('config.')) {
-      const bytes = await missing(readBounded(full));
+    if (info.size > budget) {
+      const digest = await hashFileStreaming(full);
+      if (digest !== undefined) assets.push({ path: rel, sha256: digest, sizeBytes: info.size });
+      continue;
+    }
+    if (rel === 'config.toml' || rel.startsWith('config.') || rel === 'extensions.toml') {
+      const bytes = await missing(readBounded(full, budget));
       if (!bytes) continue;
       try {
         parseTomlText(bytes.toString('utf8'));
@@ -94,8 +120,8 @@ export async function scanPersonalSyncHome(home: string, options?: { assetBudget
       files.set(rel, bytes);
       continue;
     }
-    if (rel === 'mcp.json') {
-      const bytes = await missing(readBounded(full));
+    if (rel === 'mcp.json' || rel === ON_DEMAND_TRANSPORT_PATH) {
+      const bytes = await missing(readBounded(full, budget));
       if (!bytes) continue;
       try {
         JSON.parse(bytes.toString('utf8'));
@@ -106,12 +132,19 @@ export async function scanPersonalSyncHome(home: string, options?: { assetBudget
       files.set(rel, bytes);
       continue;
     }
-    if (info.size > budget) {
-      const bytes = await missing(readBounded(full));
+    if (rel === RECIPE_INSTALLATIONS) {
+      const bytes = await missing(readBounded(full, budget));
       if (!bytes) continue;
-      const hash = createHash('sha256');
-      for await (const chunk of createReadStream(full)) hash.update(chunk as Buffer);
-      assets.push({ path: rel, sha256: hash.digest('hex'), sizeBytes: info.size });
+      try {
+        const records = readRecipeInstallations(bytes);
+        for (const entry of Object.values(records)) {
+          entry.summary.source.locator = portableRecipeLocator(entry.summary.source.locator, home);
+          delete entry.trustedHooks;
+        }
+        files.set(rel, installBytes(records));
+      } catch {
+        invalid.push({ path: rel, reason: 'Invalid recipe installations manifest' });
+      }
       continue;
     }
     const bytes = await missing(readBounded(full, budget));

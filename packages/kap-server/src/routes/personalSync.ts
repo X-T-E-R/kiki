@@ -24,9 +24,9 @@ const idParam = z.object({ id: z.string().min(1).max(256) });
 
 function personalSyncErrorStatus(code: string): { status: number; business: number } {
   if (code.endsWith('_NOT_FOUND') || code === 'CREDENTIAL_NOT_GRANTED') return { status: 404, business: 40401 };
-  if (code.endsWith('_REVOKED') || code.endsWith('_NOT_MEMBER') || code === 'CREDENTIAL_KIND_UNSUPPORTED' || code === 'SCOPE_CHANGED') return { status: 403, business: 40301 };
-  if (code === 'CONCURRENT_UPDATE' || code === 'RESOLUTION_NOT_APPLIED' || code === 'ALREADY_INITIALIZED' || code === 'NO_COMMON_BASE' || code === 'NOT_APPROVED' || code === 'NOT_JOINING' || code === 'NOT_PENDING') return { status: 409, business: 40901 };
-  if (code === 'SYNC_FAILED' || code === 'RELOAD_FAILED' || code === 'GRANT_META_UNREADABLE' || code === 'CREDENTIAL_FILE_UNREADABLE') return { status: 502, business: 50201 };
+  if (code.endsWith('_REVOKED') || code.endsWith('_NOT_MEMBER') || code === 'CREDENTIAL_KIND_UNSUPPORTED' || code === 'SCOPE_CHANGED' || code === 'SAS_MISMATCH' || code === 'GRANTER_MISMATCH') return { status: 403, business: 40301 };
+  if (code === 'CONCURRENT_UPDATE' || code === 'RESOLUTION_NOT_APPLIED' || code === 'ALREADY_INITIALIZED' || code === 'NO_COMMON_BASE' || code === 'NOT_APPROVED' || code === 'NOT_JOINING' || code === 'NOT_PENDING' || code === 'NOT_CONFIRMED') return { status: 409, business: 40901 };
+  if (code === 'SYNC_FAILED' || code === 'RELOAD_FAILED' || code === 'RELOAD_ROLLBACK_FAILED' || code === 'GRANT_META_UNREADABLE' || code === 'CREDENTIAL_FILE_UNREADABLE' || code === 'CREDENTIAL_WRITE_FAILED' || code === 'QUARANTINE_FAILED') return { status: 502, business: 50201 };
   return { status: 400, business: 40001 };
 }
 
@@ -70,7 +70,16 @@ export function registerPersonalSyncRoutes(app: FastifyInstance, engine: Persona
   post('join/status', z.object({}), async () => ({ approved: await engine.joinApproved() }));
   post('join/preview', z.object({}), async () => engine.joinPreview());
   post('join/confirm', z.object({}), async () => engine.joinConfirm());
-  post('approve', z.object({ deviceId: z.string().min(1) }), async (body) => engine.approveJoin(body.deviceId));
+  post('approve', z.object({
+    deviceId: z.string().min(1),
+    expectedSasCode: z.string().max(16).optional(),
+    expectedInviteId: z.string().max(64).optional(),
+    spaces: z.array(z.string().min(1).max(128)).optional(),
+  }), async (body) => engine.approveJoin(body.deviceId, {
+    expectedSasCode: body.expectedSasCode,
+    expectedInviteId: body.expectedInviteId,
+    spaces: body.spaces,
+  }));
   post('devices/remove', z.object({ deviceId: z.string().min(1) }), async (body) => {
     await engine.removeDevice(body.deviceId);
     return { ok: true };

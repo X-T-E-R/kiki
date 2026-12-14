@@ -40,7 +40,6 @@ export type UnitOutcome =
   | { kind: 'unchanged' }
   | { kind: 'upload'; unit: SpaceUnit | undefined }
   | { kind: 'apply'; unit: SpaceUnit | undefined }
-  | { kind: 'merged'; unit: SpaceUnit }
   | { kind: 'conflict'; conflictKind: 'modify_modify' | 'delete_modify' | 'initial_divergence'; remote: SpaceUnit | undefined };
 
 function normalizeMemoryContent(unit: SpaceUnit | undefined): string | undefined {

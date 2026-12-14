@@ -19,6 +19,7 @@ export interface PersonalSyncStoreHandle {
 
 interface VaultPaths {
   readonly root: string;
+  readonly membershipHistory: string;
   readonly spaces: string;
   readonly credentials: string;
   readonly commands: string;
@@ -34,6 +35,7 @@ function vaultPaths(dataDir: string, vaultId: string): VaultPaths {
   const root = join(dataDir, 'vaults', vaultId);
   return {
     root,
+    membershipHistory: join(root, 'membership-history'),
     spaces: join(root, 'spaces'),
     credentials: join(root, 'credentials'),
     commands: join(root, 'commands'),
@@ -218,6 +220,23 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
       waiter.resolve();
     }
   };
+  const notifyVaultWaiters = (vaultId: string): void => {
+    const prefix = `${vaultId}:`;
+    const matchingKeys: string[] = [];
+    for (const key of commitWaiters.keys()) {
+      if (key.startsWith(prefix)) matchingKeys.push(key);
+    }
+    for (const key of matchingKeys) notifyCommit(key);
+  };
+  const assertDeviceActive = (membership: Record<string, unknown> | undefined, deviceId: string): void => {
+    if (membership === undefined) throw new PersonalStoreError(404, 'VAULT_NOT_FOUND', 'Vault not found');
+    const revoked = Array.isArray(membership['revokedDeviceIds']) ? membership['revokedDeviceIds'] as unknown[] : [];
+    if (revoked.includes(deviceId)) throw new PersonalStoreError(403, 'DEVICE_REVOKED', 'Device has been revoked');
+    const devices = Array.isArray(membership['activeDevices']) ? membership['activeDevices'] as Record<string, unknown>[] : [];
+    if (!devices.some((entry) => entry['deviceId'] === deviceId)) {
+      throw new PersonalStoreError(403, 'DEVICE_NOT_MEMBER', 'Device is not a vault member');
+    }
+  };
   const waitForCommit = (spaceKey: string, ms: number): Promise<void> => new Promise((resolve) => {
     const waiter: Waiter = {
       resolve,
@@ -270,11 +289,14 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
       if (!signer || !createSignature || !verifyPayload(str(signer['authPubKeyPem']), canonicalMembershipPayload(membership), createSignature)) {
         throw new PersonalStoreError(403, 'SIGNATURE_INVALID', 'Membership signature verification failed');
       }
+      await mkdir(paths.membershipHistory, { recursive: true });
       await mkdir(paths.spaces, { recursive: true });
       await mkdir(paths.credentials, { recursive: true });
       await mkdir(paths.commands, { recursive: true });
       await mkdir(paths.status, { recursive: true });
       await mkdir(paths.joinRequests, { recursive: true });
+      const initialVersion = typeof membership['version'] === 'number' ? membership['version'] : 1;
+      await atomicWriteJson(join(paths.membershipHistory, `${initialVersion}.json`), membership);
       await atomicWriteJson(join(paths.root, 'membership.json'), membership);
       return send(res, 200, { ok: true, vaultId });
     }
@@ -283,6 +305,21 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
       const membership = await readMembership(vaultId);
       if (membership === undefined) throw new PersonalStoreError(404, 'VAULT_NOT_FOUND', 'Vault not found');
       return send(res, 200, { membership });
+    }
+    if (rest === 'membership-chain' && method === 'GET') {
+      await authenticate(req, vaultId, body);
+      const membership = await readMembership(vaultId);
+      if (membership === undefined) throw new PersonalStoreError(404, 'VAULT_NOT_FOUND', 'Vault not found');
+      const sinceVersion = Math.max(0, Number.parseInt(url.searchParams.get('sinceVersion') ?? '0', 10) || 0);
+      const currentVersion = typeof membership['version'] === 'number' ? membership['version'] : 1;
+      const historyDir = vaultPaths(dataDir, vaultId).membershipHistory;
+      const chain: Record<string, unknown>[] = [];
+      for (let version = sinceVersion + 1; version <= currentVersion; version++) {
+        const record = await readJsonFile(join(historyDir, `${version}.json`));
+        if (isRecord(record)) chain.push(record);
+        else if (version === currentVersion) chain.push(membership);
+      }
+      return send(res, 200, { chain });
     }
     if (rest === 'membership' && method === 'PUT') {
       const device = await authenticate(req, vaultId, body);
@@ -338,7 +375,11 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
           const priorEpoch = typeof priorEntry['epoch'] === 'number' ? priorEntry['epoch'] : 0;
           if (nextEpoch < priorEpoch) throw new PersonalStoreError(409, 'EPOCH_ROLLBACK', `Space ${spaceId} epoch cannot decrease`);
         }
-        await atomicWriteJson(join(vaultPaths(dataDir, vaultId).root, 'membership.json'), next);
+        const paths = vaultPaths(dataDir, vaultId);
+        await mkdir(paths.membershipHistory, { recursive: true });
+        await atomicWriteJson(join(paths.membershipHistory, `${nextVersion}.json`), next);
+        await atomicWriteJson(join(paths.root, 'membership.json'), next);
+        if (nextRevoked.size > currentRevoked.size) notifyVaultWaiters(vaultId);
         send(res, 200, { ok: true, version: nextVersion });
       });
     }
@@ -365,12 +406,15 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
     }
     if (inviteMatch && inviteMatch[1] !== undefined && inviteMatch[2] === 'cancel' && method === 'POST') {
       await authenticate(req, vaultId, body);
-      const invitePath = join(vaultPaths(dataDir, vaultId).root, `invite-${inviteMatch[1]}.json`);
-      const invite = await readJsonFile(invitePath);
-      if (!isRecord(invite)) throw new PersonalStoreError(404, 'INVITE_NOT_FOUND', 'Invite not found');
-      invite['status'] = 'cancelled';
-      await atomicWriteJson(invitePath, invite);
-      return send(res, 200, { ok: true });
+      const inviteId = inviteMatch[1];
+      return withLock(`invite:${vaultId}:${inviteId}`, async () => {
+        const invitePath = join(vaultPaths(dataDir, vaultId).root, `invite-${inviteId}.json`);
+        const invite = await readJsonFile(invitePath);
+        if (!isRecord(invite)) throw new PersonalStoreError(404, 'INVITE_NOT_FOUND', 'Invite not found');
+        invite['status'] = 'cancelled';
+        await atomicWriteJson(invitePath, invite);
+        send(res, 200, { ok: true });
+      });
     }
     if (inviteMatch && inviteMatch[1] !== undefined && (inviteMatch[2] === undefined || inviteMatch[2] === 'requests') && method === 'GET') {
       await authenticate(req, vaultId, body);
@@ -413,10 +457,10 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
       const deviceId = decodeURIComponent(joinReqMatch[1]!);
       const action = joinReqMatch[2]!;
       const requestPath = join(vaultPaths(dataDir, vaultId).joinRequests, `${deviceId}.json`);
-      return withLock(`joinreq:${vaultId}:${deviceId}`, async () => {
-        const request = await readJsonFile(requestPath);
-        if (!isRecord(request)) throw new PersonalStoreError(404, 'REQUEST_NOT_FOUND', 'Join request not found');
-        if (action === 'withdraw') {
+      if (action === 'withdraw') {
+        return withLock(`joinreq:${vaultId}:${deviceId}`, async () => {
+          const request = await readJsonFile(requestPath);
+          if (!isRecord(request)) throw new PersonalStoreError(404, 'REQUEST_NOT_FOUND', 'Join request not found');
           const device = isRecord(request['device']) ? request['device'] : {};
           const timestamp = String(req.headers['x-timestamp'] ?? '');
           const nonce = String(req.headers['x-nonce'] ?? '');
@@ -435,10 +479,22 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
           }
           await rm(requestPath, { force: true });
           return send(res, 200, { ok: true });
+        });
+      }
+      await authenticate(req, vaultId, body);
+      const payload = json();
+      const expectedInviteId = isRecord(payload) && typeof payload['expectedInviteId'] === 'string' ? payload['expectedInviteId'] : undefined;
+      const initial = await readJsonFile(requestPath);
+      if (!isRecord(initial)) throw new PersonalStoreError(404, 'REQUEST_NOT_FOUND', 'Join request not found');
+      const inviteId = str(initial['inviteId']);
+      return withLock(`invite:${vaultId}:${inviteId}`, async () => {
+        const request = await readJsonFile(requestPath);
+        if (!isRecord(request)) throw new PersonalStoreError(404, 'REQUEST_NOT_FOUND', 'Join request not found');
+        if (expectedInviteId !== undefined && str(request['inviteId']) !== expectedInviteId) {
+          throw new PersonalStoreError(409, 'REQUEST_MISMATCH', 'Join request invite does not match the reviewed request');
         }
-        const actor = await authenticate(req, vaultId, body);
-        void actor;
-        const invite = await readJsonFile(join(vaultPaths(dataDir, vaultId).root, `invite-${String(request['inviteId'])}.json`));
+        const invitePath = join(vaultPaths(dataDir, vaultId).root, `invite-${String(request['inviteId'])}.json`);
+        const invite = await readJsonFile(invitePath);
         if (action === 'consume') {
           if (request['status'] === 'consumed') return send(res, 200, { request, alreadyConsumed: true });
           if (request['status'] !== 'pending') throw new PersonalStoreError(409, 'REQUEST_NOT_PENDING', `Request is ${String(request['status'])}`);
@@ -451,7 +507,7 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
           invite['status'] = 'used';
           invite['usedByDeviceId'] = deviceId;
           await atomicWriteJson(requestPath, request);
-          await atomicWriteJson(join(vaultPaths(dataDir, vaultId).root, `invite-${String(request['inviteId'])}.json`), invite);
+          await atomicWriteJson(invitePath, invite);
           return send(res, 200, { request, alreadyConsumed: false });
         }
         if (request['status'] !== 'consumed') throw new PersonalStoreError(409, 'REQUEST_NOT_CONSUMED', 'Only consumed requests can be released');
@@ -460,7 +516,7 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
         if (isRecord(invite) && invite['status'] === 'used' && invite['usedByDeviceId'] === deviceId) {
           invite['status'] = 'pending';
           delete invite['usedByDeviceId'];
-          await atomicWriteJson(join(vaultPaths(dataDir, vaultId).root, `invite-${String(request['inviteId'])}.json`), invite);
+          await atomicWriteJson(invitePath, invite);
         }
         await atomicWriteJson(requestPath, request);
         return send(res, 200, { ok: true });
@@ -468,14 +524,29 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
     }
     if (rest === 'join-requests' && method === 'GET') {
       await authenticate(req, vaultId, body);
+      const membership = await readMembership(vaultId);
+      const activeIds = new Set(Array.isArray(membership?.['activeDevices']) ? (membership['activeDevices'] as Record<string, unknown>[]).map((d) => str(d['deviceId'])) : []);
+      const revokedIds = new Set(Array.isArray(membership?.['revokedDeviceIds']) ? (membership['revokedDeviceIds'] as unknown[]).map(String) : []);
       const dir = vaultPaths(dataDir, vaultId).joinRequests;
-      let requests: unknown[] = [];
+      const requests: unknown[] = [];
       try {
         const files = await readdir(dir);
         for (const file of files) {
           if (!file.endsWith('.json')) continue;
           const value = await readJsonFile(join(dir, file));
-          if (isRecord(value) && value['status'] === 'pending') requests.push(value);
+          if (!isRecord(value) || value['status'] !== 'pending') continue;
+          const reqDevice = isRecord(value['device']) ? value['device'] : {};
+          const reqDeviceId = str(reqDevice['deviceId']);
+          if (activeIds.has(reqDeviceId)) continue;
+          const inviteId = str(value['inviteId']);
+          const invite = inviteId ? await readJsonFile(join(vaultPaths(dataDir, vaultId).root, `invite-${inviteId}.json`)) : undefined;
+          if (!isRecord(invite) || invite['status'] !== 'pending') continue;
+          if (Date.parse(String(invite['expiresAt'])) < Date.now()) continue;
+          if (revokedIds.has(reqDeviceId)) {
+            requests.push(value);
+            continue;
+          }
+          requests.push(value);
         }
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
@@ -485,7 +556,7 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
 
     const spaceMatch = /^spaces\/([^/]+)\/commits(?:\/(\d+))?$/.exec(rest);
     if (spaceMatch && method === 'POST' && spaceMatch[2] === undefined) {
-      await authenticate(req, vaultId, body);
+      const device = await authenticate(req, vaultId, body);
       const payload = json();
       if (!isRecord(payload) || typeof payload['ciphertext'] !== 'object' || payload['ciphertext'] === null) {
         throw new PersonalStoreError(400, 'INVALID_BODY', 'ciphertext object required');
@@ -494,6 +565,7 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
       return withLock(`space:${vaultId}:${spaceMatch[1]}`, async () => {
         await mkdir(spaceDir, { recursive: true });
         const membership = await readMembership(vaultId);
+        assertDeviceActive(membership, str(device['deviceId']));
         const spaceKeys = isRecord(membership?.['spaceKeys']) ? membership['spaceKeys'] : {};
         const spaceEntry = spaceKeys[decodeURIComponent(spaceMatch[1]!)];
         if (!isRecord(spaceEntry)) throw new PersonalStoreError(404, 'SPACE_NOT_FOUND', 'Space is not part of this vault membership');
@@ -518,7 +590,8 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
       });
     }
     if (spaceMatch && method === 'GET') {
-      await authenticate(req, vaultId, body);
+      const device = await authenticate(req, vaultId, body);
+      const callerDeviceId = str(device['deviceId']);
       const spaceDir = spacePaths(vaultId, decodeURIComponent(spaceMatch[1]!));
       if (spaceMatch[2] !== undefined) {
         const record = await readJsonFile(join(spaceDir, `${spaceMatch[2]}.json`));
@@ -540,6 +613,9 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
         }
         if (waitMs <= 0) return send(res, 200, { commits: [], headSeq: head });
         await waitForCommit(key, waitMs);
+        await withLock(`membership:${vaultId}`, async () => {
+          assertDeviceActive(await readMembership(vaultId), callerDeviceId);
+        });
         const freshHead = await readHead(spaceDir);
         if (freshHead > sinceSeq) {
           const commits: unknown[] = [];
@@ -570,6 +646,13 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
         if (!Number.isInteger(grantVersion) || grantVersion < 1) throw new PersonalStoreError(400, 'INVALID_BODY', 'grantVersion must be a positive integer');
         const innerCredentialId = typeof meta['credentialId'] === 'string' ? meta['credentialId'] : '';
         if (innerCredentialId !== credId) throw new PersonalStoreError(400, 'CREDENTIAL_ID_MISMATCH', 'meta credentialId must match the path credential id');
+        const expectedEnvelopeSha = sha256Hex(stableStringify(payload['envelope']));
+        if (typeof meta['envelopeSha256'] !== 'string' || meta['envelopeSha256'] !== expectedEnvelopeSha) {
+          throw new PersonalStoreError(400, 'ENVELOPE_DIGEST_MISMATCH', 'meta envelopeSha256 must match the credential envelope digest');
+        }
+        if (!Array.isArray(meta['authorizedDeviceIds'])) {
+          throw new PersonalStoreError(400, 'INVALID_BODY', 'meta authorizedDeviceIds array required');
+        }
         const signature = typeof meta['granterSignatureBase64'] === 'string' ? meta['granterSignatureBase64'] : '';
         const unsignedMeta: Record<string, unknown> = { ...meta };
         delete unsignedMeta['granterSignatureBase64'];
@@ -582,9 +665,19 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
         if (isRecord(existing)) {
           const existingMeta = isRecord(existing['meta']) ? existing['meta'] : {};
           const existingVersion = typeof existingMeta['grantVersion'] === 'number' ? existingMeta['grantVersion'] : 0;
-          if (grantVersion < existingVersion) {
-            throw new PersonalStoreError(409, 'GRANT_VERSION_STALE', `grantVersion must be at least ${existingVersion}`);
+          const existingGranter = str(existingMeta['granterDeviceId']);
+          if (existingGranter && existingGranter !== device['deviceId']) {
+            const currentMembership = await readMembership(vaultId);
+            const activeDevices = Array.isArray(currentMembership?.['activeDevices']) ? currentMembership['activeDevices'] as Record<string, unknown>[] : [];
+            if (activeDevices.some((entry) => entry['deviceId'] === existingGranter)) {
+              throw new PersonalStoreError(403, 'GRANTER_MISMATCH', 'Only the original granter device may update this credential grant while active');
+            }
           }
+          if (grantVersion !== existingVersion + 1) {
+            throw new PersonalStoreError(409, 'GRANT_VERSION_CONFLICT', `grantVersion must be ${existingVersion + 1}, received ${grantVersion}`);
+          }
+        } else if (grantVersion !== 1) {
+          throw new PersonalStoreError(409, 'GRANT_VERSION_CONFLICT', `Initial grantVersion must be 1, received ${grantVersion}`);
         }
         const record = {
           credentialId: credId,
@@ -632,6 +725,7 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
         vaultId,
         spaceId: typeof payload['spaceId'] === 'string' ? payload['spaceId'] : '',
         payload: payload['payload'],
+        ...(Array.isArray(payload['targetDeviceIds']) ? { targetDeviceIds: payload['targetDeviceIds'].map(String) } : {}),
         expiresAt: typeof payload['expiresAt'] === 'string' ? payload['expiresAt'] : new Date(Date.now() + 3600_000).toISOString(),
         createdBy: device['deviceId'],
         createdAt: new Date().toISOString(),

@@ -290,7 +290,7 @@ describe('S3: on-demand, local exceptions and batch toggle', () => {
       });
       await b.sync.setException({ spaceId: SPACE, unitId: 'agents:agents/pin-target%2Emd', action: 'enable' });
       await stopDevice(b);
-      const expired = await a.sync.batchToggle({ spaceId: SPACE, ops: [{ unitId: 'x', action: 'disable' }], ttlMs: 1000 });
+      const expired = await a.sync.batchToggle({ spaceId: SPACE, ops: [{ unitId: 'agents:agents/pin-target%2Emd', action: 'disable' }], ttlMs: 1000 });
       await new Promise((resolve) => setTimeout(resolve, 1200));
       const b2 = await startDevice(rig, 'b');
       b2.deviceId = b.deviceId;
@@ -386,7 +386,7 @@ describe('S4: conflicts and recovery', () => {
     }
   }, 120_000);
 
-  it('invalid TOML is never uploaded and unknown config fields round-trip intact', async () => {
+  it('invalid TOML is never uploaded and unknown config sections stay machine-local without being deleted on peers', async () => {
     const rig = await startRig();
     const a = await startDevice(rig, 'a');
     const b = await startDevice(rig, 'b');
@@ -394,12 +394,15 @@ describe('S4: conflicts and recovery', () => {
       await initDevice(a, rig);
       await joinDevice(a, b);
       await b.sync.joinConfirm();
-      await writeHome(a.home, 'config.toml', 'schema_version = 1\n\n[future_section]\nunknown_field = "keep me"\n');
+      await writeHome(b.home, 'config.toml', 'schema_version = 1\n\n[local_unknown]\nkeep_local = "stay on b"\n');
+      await writeHome(a.home, 'config.toml', 'schema_version = 1\n\n[future_section]\nunknown_field = "machine only on a"\n');
       await a.sync.syncNow();
       await b.sync.syncNow();
       const bConfig = await readHome(b.home, 'config.toml');
-      expect(bConfig).toContain('unknown_field');
-      expect(bConfig).toContain('keep me');
+      expect(bConfig).not.toContain('unknown_field');
+      expect(bConfig).not.toContain('machine only on a');
+      expect(bConfig).toContain('local_unknown');
+      expect(bConfig).toContain('stay on b');
       await writeHome(b.home, 'config.toml', 'this is = = not valid toml [[[');
       await b.sync.syncNow();
       await a.sync.syncNow();
@@ -851,7 +854,7 @@ describe('S9: security hardening and real status fields', () => {
     }
   }, 120_000);
 
-  it('unknown portable sections round-trip while machine-pattern keys stay local', async () => {
+  it('unknown config sections and machine-pattern keys stay local while peers keep their own unknown sections', async () => {
     const rig = await startRig();
     const a = await startDevice(rig, 'a');
     const b = await startDevice(rig, 'b');
@@ -859,14 +862,17 @@ describe('S9: security hardening and real status fields', () => {
       await initDevice(a, rig);
       await joinDevice(a, b);
       await b.sync.joinConfirm();
-      await writeHome(a.home, 'config.toml', 'schema_version = 1\n\n[future_section]\nunknown_field = "keep me"\ninstall_path = "C:\\\\secret-machine-path"\n');
+      await writeHome(b.home, 'config.toml', 'schema_version = 1\n\n[b_private_section]\nb_only = "preserve me"\n');
+      await writeHome(a.home, 'config.toml', 'schema_version = 1\n\n[future_section]\nunknown_field = "stay on a"\ninstall_path = "C:\\\\secret-machine-path"\n');
       await a.sync.syncNow();
       await b.sync.syncNow();
       const bConfig = (await readHome(b.home, 'config.toml')) ?? '';
-      expect(bConfig).toContain('future_section');
-      expect(bConfig).toContain('unknown_field');
-      expect(bConfig).toContain('schema_version');
+      expect(bConfig).not.toContain('future_section');
+      expect(bConfig).not.toContain('unknown_field');
       expect(bConfig).not.toContain('secret-machine-path');
+      expect(bConfig).toContain('schema_version');
+      expect(bConfig).toContain('b_private_section');
+      expect(bConfig).toContain('preserve me');
     } finally {
       await stopDevice(a).catch(() => undefined);
       await stopDevice(b).catch(() => undefined);
@@ -989,4 +995,679 @@ describe('S11: Wave3 hardening assertions', () => {
       await stopDevice(b).catch(() => undefined);
     }
   }, 90_000);
+});
+
+describe('S12: R2 security and data integrity regressions (PS01-PS15)', () => {
+  it('PS01 & PS02: same-revision machine credential stays protected, config.local.toml changes effective scope, and store enforces strict CAS/granter/digest rules', async () => {
+    const rig = await startRig();
+    const a = await startDevice(rig, 'a');
+    const b = await startDevice(rig, 'b');
+    try {
+      await initDevice(a, rig);
+      await joinDevice(a, b);
+      await b.sync.joinConfirm();
+      const baseConfig = [
+        'schema_version = 1',
+        '',
+        '[providers.corp]',
+        'type = "openai"',
+        'base_url = "https://corp.example.test/v1"',
+        'credential_id = "corp-key"',
+        '',
+        '[credentials.corp-key]',
+        'kind = "api_key"',
+        'sync_policy = "synced"',
+        '',
+      ].join('\n');
+      await writeHome(a.home, 'config.toml', baseConfig);
+      await writeHome(a.home, 'credentials/credentials.toml', '[credentials.corp-key]\napi_key = "sk-remote-from-a"\n');
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+      await a.sync.grantCredential({ credentialId: 'corp-key', authorizedDeviceIds: [b.deviceId!] });
+      const shares = (await a.sync.status()).credentialShares ?? [];
+      const share = shares.find((entry) => entry.credentialId === 'corp-key');
+      expect(share).toBeDefined();
+      expect(share?.grantVersion).toBe(1);
+      expect(share?.granterDeviceId).toBe(a.deviceId);
+      const grantedRevision = share!.revision;
+      const grantedFingerprint = share!.scopeFingerprint;
+
+      await writeHome(
+        b.home,
+        'config.toml',
+        `${baseConfig.replace('sync_policy = "synced"', `sync_policy = "machine"\nrevision = "${grantedRevision}"`)}`,
+      );
+      await writeHome(b.home, 'credentials/credentials.toml', '[credentials.corp-key]\napi_key = "sk-machine-only-on-b"\n');
+      await b.sync.syncNow();
+      expect(await readHome(b.home, 'credentials/credentials.toml')).toContain('sk-machine-only-on-b');
+
+      await writeHome(a.home, 'config.local.toml', '[providers.corp]\nbase_url = "https://local-override.example.test/v1"\n');
+      await expect(a.sync.grantCredential({
+        credentialId: 'corp-key',
+        authorizedDeviceIds: [b.deviceId!],
+        scopeFingerprint: grantedFingerprint,
+      })).rejects.toThrow();
+      await expect(a.sync.rotateCredential('corp-key')).rejects.toThrow();
+
+      const { createPersonalStoreClient } = await import('../src/services/personalSync/storeClient');
+      const aDevice = JSON.parse((await readHome(a.home, 'personal-sync/device.json')) ?? '{}') as { deviceId: string; authPrivateKeyPem: string; vaultId: string };
+      const bDevice = JSON.parse((await readHome(b.home, 'personal-sync/device.json')) ?? '{}') as { deviceId: string; authPrivateKeyPem: string; vaultId: string };
+      const clientA = createPersonalStoreClient({ baseUrl: rig.storeUrl, deviceId: aDevice.deviceId, privateKeyPem: aDevice.authPrivateKeyPem });
+      const clientB = createPersonalStoreClient({ baseUrl: rig.storeUrl, deviceId: bDevice.deviceId, privateKeyPem: bDevice.authPrivateKeyPem });
+      const currentRecord = (await clientA.getCredential(aDevice.vaultId, 'corp-key')).credential;
+      const existingMeta = currentRecord['meta'] as Record<string, unknown>;
+      await expect(clientA.putCredential(aDevice.vaultId, 'corp-key', currentRecord['envelope'], { ...existingMeta, grantVersion: 1 })).rejects.toThrow();
+      await expect(clientA.putCredential(aDevice.vaultId, 'corp-key', currentRecord['envelope'], { ...existingMeta, grantVersion: 2, envelopeSha256: '0'.repeat(64) })).rejects.toThrow();
+      await expect(clientB.putCredential(bDevice.vaultId, 'corp-key', currentRecord['envelope'], { ...existingMeta, granterDeviceId: bDevice.deviceId, grantVersion: 2 })).rejects.toThrow();
+
+      const credDiskPath = join(rig.storeDir, 'vaults', aDevice.vaultId, 'credentials', 'corp-key.json');
+      const rawDisk = JSON.parse(await readFile(credDiskPath, 'utf8')) as Record<string, unknown>;
+      const tamperedMeta = { ...(rawDisk['meta'] as Record<string, unknown>), authorizedDeviceIds: [b.deviceId!, 'tampered-device'] };
+      await writeFile(credDiskPath, JSON.stringify({ ...rawDisk, meta: tamperedMeta }));
+      const verifiedShares = (await b.sync.status()).credentialShares ?? [];
+      expect(verifiedShares.some((entry) => entry.credentialId === 'corp-key')).toBe(false);
+    } finally {
+      await stopDevice(a).catch(() => undefined);
+      await stopDevice(b).catch(() => undefined);
+    }
+  }, 120_000);
+
+  it('PS03 & PS10: URL query/userinfo are stripped across config/mcp/extensions, MCP env/cwd stay local, and removed optional fields prune without ping-pong', async () => {
+    const rig = await startRig();
+    const a = await startDevice(rig, 'a');
+    const b = await startDevice(rig, 'b');
+    try {
+      await initDevice(a, rig);
+      await joinDevice(a, b);
+      await b.sync.joinConfirm();
+      await writeHome(a.home, 'mcp.json', JSON.stringify({
+        mcpServers: {
+          lab: {
+            command: 'npx',
+            args: ['old-arg'],
+            url: 'https://mcp.example.test/sse',
+          },
+        },
+      }, null, 2));
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+      await writeHome(b.home, 'mcp.json', JSON.stringify({
+        mcpServers: {
+          lab: {
+            command: 'npx',
+            args: ['old-arg'],
+            url: 'https://buser:bpass@mcp.example.test/sse?token=B_LOCAL_TOK',
+            env: { LAB_VAR: 'b-local-env' },
+            cwd: '/srv/b-local-work',
+          },
+        },
+      }, null, 2));
+      await writeHome(a.home, 'config.toml', [
+        'schema_version = 1',
+        '',
+        '[providers.p1]',
+        'type = "openai"',
+        'base_url = "https://api.example.test/v1?sig=SECRET123"',
+        '',
+        '[providers.p2]',
+        'type = "openai"',
+        'base_url = "https://user:pass@private.example.test/v1?sig=SECRET456"',
+        '',
+      ].join('\n'));
+      await writeHome(a.home, 'mcp.json', JSON.stringify({
+        mcpServers: {
+          lab: {
+            command: 'npx',
+            args: ['new-arg'],
+            url: 'https://auser:apass@mcp.example.test/sse?token=A_SECRET_TOK',
+            env: { LAB_VAR: 'a-secret-env', NODE_ENV: 'development' },
+            cwd: '/opt/a-work',
+          },
+        },
+      }, null, 2));
+      await writeHome(a.home, 'extensions.toml', [
+        '[[skill_repos]]',
+        'name = "team"',
+        'url = "https://gituser:gitpass@git.example.test/org/repo.git?auth=GIT_SECRET"',
+        'ref = "main"',
+        '',
+      ].join('\n'));
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+
+      const bConfig = (await readHome(b.home, 'config.toml')) ?? '';
+      expect(bConfig).toContain('https://api.example.test/v1');
+      expect(bConfig).not.toContain('SECRET123');
+      expect(bConfig).not.toContain('SECRET456');
+      expect(bConfig).not.toContain('user:pass');
+
+      const bMcp = JSON.parse((await readHome(b.home, 'mcp.json')) ?? '{}') as { mcpServers: Record<string, Record<string, unknown>> };
+      expect(bMcp.mcpServers['lab']?.['args']).toEqual(['new-arg']);
+      expect(bMcp.mcpServers['lab']?.['url']).toBe('https://buser:bpass@mcp.example.test/sse?token=B_LOCAL_TOK');
+      expect(bMcp.mcpServers['lab']?.['cwd']).toBe('/srv/b-local-work');
+      expect((bMcp.mcpServers['lab']?.['env'] as Record<string, unknown>)?.['LAB_VAR']).toBe('b-local-env');
+      expect(JSON.stringify(bMcp)).not.toContain('A_SECRET_TOK');
+      expect(JSON.stringify(bMcp)).not.toContain('a-secret-env');
+
+      const bExt = (await readHome(b.home, 'extensions.toml')) ?? '';
+      expect(bExt).toContain('https://git.example.test/org/repo.git');
+      expect(bExt).toContain('ref = "main"');
+      expect(bExt).not.toContain('GIT_SECRET');
+      expect(bExt).not.toContain('gituser:gitpass');
+
+      await writeHome(a.home, 'extensions.toml', [
+        '[[skill_repos]]',
+        'name = "team"',
+        'url = "https://git.example.test/org/repo.git"',
+        '',
+      ].join('\n'));
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+      const bExtAfter = (await readHome(b.home, 'extensions.toml')) ?? '';
+      expect(bExtAfter).not.toContain('ref =');
+      expect((await b.sync.spaceStatus(SPACE)).pendingUploadCount).toBe(0);
+      await b.sync.syncNow();
+      await a.sync.syncNow();
+      expect((await a.sync.spaceStatus(SPACE)).pendingUploadCount).toBe(0);
+    } finally {
+      await stopDevice(a).catch(() => undefined);
+      await stopDevice(b).catch(() => undefined);
+    }
+  }, 120_000);
+
+  it('PS04 & PS05: SAS mismatch rejects approval, pending join survives restart, unconfirmed syncNow is blocked, and leave/cancel cleanly resets', async () => {
+    const rig = await startRig();
+    const a = await startDevice(rig, 'a');
+    const b = await startDevice(rig, 'b');
+    try {
+      await initDevice(a, rig);
+      const invite1 = await a.sync.createInvite();
+      const sub1 = await b.sync.join({ joinUri: invite1.joinUri, deviceLabel: 'b-pending' });
+      await expect(b.sync.syncNow()).rejects.toThrow();
+      await stopDevice(b);
+
+      const b2 = await startDevice(rig, 'b');
+      try {
+        expect((await b2.sync.status()).joinPhase).toBe('awaiting_approval');
+        expect((await b2.sync.joinStatus()).approved).toBe(false);
+        const wrongSas = sub1.sasConfirmCode === '000000' ? '111111' : '000000';
+        await expect(a.sync.approve({ deviceId: sub1.deviceId, expectedSasCode: wrongSas })).rejects.toThrow();
+        expect(((await a.sync.status()).devices ?? []).some((d) => d.deviceId === sub1.deviceId)).toBe(false);
+
+        const approved = await a.sync.approve({ deviceId: sub1.deviceId, expectedSasCode: sub1.sasConfirmCode });
+        expect(approved.approved).toContain(sub1.deviceId);
+        expect((await a.sync.listJoinRequests()).requests.some((r) => ((r as Record<string, unknown>)['device'] as Record<string, unknown>)?.['deviceId'] === sub1.deviceId)).toBe(false);
+        await waitFor('b2 sees approval', async () => ((await b2.sync.joinStatus()).approved ? true : undefined));
+      } finally {
+        await stopDevice(b2);
+      }
+
+      const b3 = await startDevice(rig, 'b');
+      try {
+        expect((await b3.sync.status()).joinPhase).toBe('awaiting_confirm');
+        await expect(b3.sync.syncNow()).rejects.toThrow();
+        const preview = await b3.sync.joinPreview();
+        expect(preview.spaceIds).toContain(SPACE);
+        await b3.sync.leave();
+      } finally {
+        await stopDevice(b3);
+      }
+
+      const b4 = await startDevice(rig, 'b');
+      try {
+        const st = await b4.sync.status();
+        expect(st.initialized).toBe(false);
+        expect(st.joinPhase).toBe('uninitialized');
+        const invite2 = await a.sync.createInvite();
+        const sub2 = await b4.sync.join({ joinUri: invite2.joinUri, deviceLabel: 'b-cancel' });
+        expect((await a.sync.listJoinRequests()).requests.length).toBeGreaterThanOrEqual(1);
+        await a.sync.cancelInvite(invite2.inviteId);
+        expect((await a.sync.listJoinRequests()).requests.some((r) => ((r as Record<string, unknown>)['device'] as Record<string, unknown>)?.['deviceId'] === sub2.deviceId)).toBe(false);
+      } finally {
+        await stopDevice(b4);
+      }
+    } finally {
+      await stopDevice(a).catch(() => undefined);
+    }
+  }, 120_000);
+
+  it('PS06: removeDevice never leaks device_only, wakes & rejects revoked long-poll, offline peer verifies multi-hop membership chain, and undecryptable gap preserves local files', async () => {
+    const rig = await startRig();
+    const a = await startDevice(rig, 'a');
+    const b = await startDevice(rig, 'b');
+    const c = await startDevice(rig, 'c');
+    const d = await startDevice(rig, 'd');
+    const e = await startDevice(rig, 'e');
+    try {
+      await initDevice(a, rig);
+      await joinDevice(a, b);
+      await b.sync.joinConfirm();
+      await writeHome(a.home, 'agents/shared.md', agentProfile('shared', 'shared across team'));
+      await writeHome(a.home, 'agents/top-secret.md', agentProfile('top-secret', 'must stay only on a'));
+      await a.sync.setAvailability({ spaceId: SPACE, unitId: 'agents:agents/top-secret%2Emd', mode: 'device_only' });
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+      expect(await readHome(b.home, 'agents/shared.md')).toContain('shared across team');
+      expect(await readHome(b.home, 'agents/top-secret.md')).toBeUndefined();
+
+      const { createPersonalStoreClient } = await import('../src/services/personalSync/storeClient');
+      const bDevice = JSON.parse((await readHome(b.home, 'personal-sync/device.json')) ?? '{}') as { deviceId: string; authPrivateKeyPem: string; vaultId: string };
+      const clientB = createPersonalStoreClient({ baseUrl: rig.storeUrl, deviceId: bDevice.deviceId, privateKeyPem: bDevice.authPrivateKeyPem });
+      const headBefore = JSON.parse(await readFile(join(rig.storeDir, 'vaults', bDevice.vaultId, 'spaces', SPACE, 'head.json'), 'utf8')) as { seq: number };
+      const pollOutcome = clientB.getCommits(bDevice.vaultId, SPACE, headBefore.seq, 15_000).then(
+        () => ({ ok: true as const }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      await a.sync.removeDevice(b.deviceId!);
+      const pollResult = await pollOutcome;
+      expect(pollResult.ok).toBe(false);
+
+      await joinDevice(a, c);
+      await c.sync.joinConfirm();
+      await c.sync.syncNow();
+      expect(await readHome(c.home, 'agents/shared.md')).toContain('shared across team');
+      expect(await readHome(c.home, 'agents/top-secret.md')).toBeUndefined();
+
+      await stopDevice(c);
+      await joinDevice(a, d);
+      await d.sync.joinConfirm();
+      await joinDevice(d, e);
+      await e.sync.joinConfirm();
+      await writeHome(e.home, 'agents/from-e.md', agentProfile('from-e', 'two hops away'));
+      await e.sync.syncNow();
+
+      const c2 = await startDevice(rig, 'c');
+      try {
+        await c2.sync.syncNow();
+        expect(await readHome(c2.home, 'agents/from-e.md')).toContain('two hops away');
+
+        const spaceStoreDir = join(rig.storeDir, 'vaults', bDevice.vaultId, 'spaces', SPACE);
+        const headPath = join(spaceStoreDir, 'head.json');
+        const curHead = JSON.parse(await readFile(headPath, 'utf8')) as { seq: number };
+        const badSeq = curHead.seq + 1;
+        await writeFile(join(spaceStoreDir, `${badSeq}.json`), JSON.stringify({
+          seq: badSeq,
+          epoch: 99,
+          deviceId: a.deviceId,
+          ciphertext: { ivBase64: Buffer.alloc(12).toString('base64'), ciphertextBase64: Buffer.from('corrupt').toString('base64'), tagBase64: Buffer.alloc(16).toString('base64') },
+          at: new Date().toISOString(),
+        }));
+        await writeFile(headPath, JSON.stringify({ seq: badSeq }));
+        await c2.sync.syncNow();
+        expect(await readHome(c2.home, 'agents/shared.md')).toContain('shared across team');
+        const cStatus = await c2.sync.spaceStatus(SPACE);
+        expect(cStatus.lastError).toBe('undecryptable_commit_gap');
+        expect(cStatus.appliedSeq).toBeLessThan(badSeq);
+      } finally {
+        await stopDevice(c2);
+      }
+    } finally {
+      await stopDevice(a).catch(() => undefined);
+      await stopDevice(b).catch(() => undefined);
+      await stopDevice(d).catch(() => undefined);
+      await stopDevice(e).catch(() => undefined);
+    }
+  }, 150_000);
+
+  it('PS07 & PS08: unmapped multi-space rejects, distinct dual-home spaces zero cross-write, and unassociated project memories are never imported or reverse-deleted', async () => {
+    const rig = await startRig();
+    const { PersonalSyncEngine } = await import('../src/services/personalSync/engine');
+    const aMain = join(rig.root, 'dual-a-main');
+    const aWork = join(rig.root, 'dual-a-work');
+    const bMain = join(rig.root, 'dual-b-main');
+    const bWork = join(rig.root, 'dual-b-work');
+    await Promise.all([aMain, aWork, bMain, bWork].map((dir) => mkdir(dir, { recursive: true })));
+    const memMapA = new Map<string, Map<string, { id: string; content: string; status: string; applicability: string }>>();
+    const memMapB = new Map<string, Map<string, { id: string; content: string; status: string; applicability: string }>>();
+    const makeMemoryStore = (store: typeof memMapA) => {
+      const scopeKey = (scope: { kind: string; workspaceId?: string; personaId?: string }) => (
+        scope.kind === 'workspace' ? `workspace/${scope.workspaceId}` : scope.kind
+      );
+      return {
+        list: async (scope: { kind: string; workspaceId?: string; personaId?: string }) => [...(store.get(scopeKey(scope))?.values() ?? [])].map((entry) => ({
+          id: entry.id,
+          type: 'project' as const,
+          title: entry.id,
+          description: 'test memory',
+          content: entry.content,
+          status: entry.status as 'active',
+          applicability: entry.applicability as 'portable',
+          source: { kind: 'user' as const },
+          createdAt: '2026-12-14T00:00:00.000Z',
+          updatedAt: '2026-12-14T00:00:00.000Z',
+        })),
+        get: async (scope: { kind: string; workspaceId?: string; personaId?: string }, id: string) => {
+          const hit = store.get(scopeKey(scope))?.get(id);
+          return hit ? {
+            id: hit.id,
+            type: 'project' as const,
+            title: hit.id,
+            description: 'test memory',
+            content: hit.content,
+            status: hit.status as 'active',
+            applicability: hit.applicability as 'portable',
+            source: { kind: 'user' as const },
+            createdAt: '2026-12-14T00:00:00.000Z',
+            updatedAt: '2026-12-14T00:00:00.000Z',
+          } : undefined;
+        },
+        put: async (scope: { kind: string; workspaceId?: string; personaId?: string }, input: { id?: string; content: string }) => {
+          const key = scopeKey(scope);
+          const bucket = store.get(key) ?? new Map();
+          store.set(key, bucket);
+          const id = input.id ?? 'mem-auto';
+          bucket.set(id, { id, content: input.content, status: 'active', applicability: 'portable' });
+          return { id } as never;
+        },
+        delete: async (scope: { kind: string; workspaceId?: string; personaId?: string }, id: string) => {
+          store.get(scopeKey(scope))?.delete(id);
+        },
+      };
+    };
+    const engA = new PersonalSyncEngine({
+      homeDir: aMain,
+      spaceId: 'main',
+      spaceHomes: { main: aMain, work: aWork },
+      memory: makeMemoryStore(memMapA) as never,
+      memoryScopes: { listWorkspaceIds: async () => ['proj-alpha'], listProjectBindings: async () => [] },
+    });
+    const engB = new PersonalSyncEngine({
+      homeDir: bMain,
+      spaceId: 'main',
+      spaceHomes: { main: bMain, work: bWork },
+      memory: makeMemoryStore(memMapB) as never,
+      memoryScopes: { listWorkspaceIds: async () => ['proj-beta'], listProjectBindings: async () => [] },
+    });
+    try {
+      await expect(engA.initVault({ storeUrl: rig.storeUrl, spaceIds: ['main', 'unmapped-space'] })).rejects.toMatchObject({ code: 'SPACE_HOME_UNMAPPED' });
+      await engA.initVault({ storeUrl: rig.storeUrl, spaceIds: ['main', 'work'], deviceLabel: 'a' });
+      const invite = await engA.createInvite();
+      const sub = await engB.submitJoin(String(invite['joinUri']), 'b');
+      await engA.approveJoin(sub.deviceId, { expectedSasCode: sub.sasConfirmCode });
+      await engB.joinConfirm();
+
+      await writeHome(aMain, 'agents/main-only.md', agentProfile('main-only', 'belongs in main'));
+      await writeHome(aWork, 'agents/work-only.md', agentProfile('work-only', 'belongs in work'));
+      await engA.setMemoryLane({ spaceId: 'main', enabled: true, projectId: 'proj-alpha' });
+      await engB.setMemoryLane({ spaceId: 'main', enabled: true, projectId: 'proj-beta' });
+      memMapA.set('workspace/proj-alpha', new Map([['alpha-rule', { id: 'alpha-rule', content: 'alpha secret note', status: 'active', applicability: 'portable' }]]));
+      await engA.syncNow();
+      await engB.syncNow();
+
+      expect(await readHome(bMain, 'agents/main-only.md')).toContain('belongs in main');
+      expect(await readHome(bMain, 'agents/work-only.md')).toBeUndefined();
+      expect(await readHome(bWork, 'agents/work-only.md')).toContain('belongs in work');
+      expect(await readHome(bWork, 'agents/main-only.md')).toBeUndefined();
+
+      expect(memMapB.get('workspace/proj-alpha')).toBeUndefined();
+      await engB.syncNow();
+      await engA.syncNow();
+      expect(memMapA.get('workspace/proj-alpha')?.get('alpha-rule')?.content).toBe('alpha secret note');
+    } finally {
+      await engA.stop();
+      await engB.stop();
+    }
+  }, 120_000);
+
+  it('PS09 & PS11: dual-deleted path recreates without conflict, 200 KiB delete-modify keep_local restores from quarantine, and stale resolveConflict returns CONCURRENT_UPDATE', async () => {
+    const rig = await startRig();
+    const a = await startDevice(rig, 'a');
+    const b = await startDevice(rig, 'b');
+    try {
+      await initDevice(a, rig);
+      await joinDevice(a, b);
+      await b.sync.joinConfirm();
+      await writeHome(a.home, 'agents/reborn.md', agentProfile('reborn', 'life one'));
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+      await rm(join(a.home, 'agents/reborn.md'));
+      await rm(join(b.home, 'agents/reborn.md'));
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+      await writeHome(a.home, 'agents/reborn.md', agentProfile('reborn', 'life two'));
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+      expect(await readHome(b.home, 'agents/reborn.md')).toContain('life two');
+      expect((await b.sync.conflicts(SPACE)).conflicts.filter((c) => c.path === 'agents/reborn.md')).toHaveLength(0);
+
+      const bigV1 = `${'A'.repeat(205 * 1024)}\n`;
+      const bigV2 = `${'B'.repeat(210 * 1024)}\n`;
+      await writeHome(a.home, 'skills/big-skill/SKILL.md', '---\nname: big-skill\ndescription: large skill\n---\n# Big\n');
+      await writeHome(a.home, 'skills/big-skill/payload.txt', bigV1);
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+      await rm(join(a.home, 'skills/big-skill/payload.txt'));
+      await writeHome(b.home, 'skills/big-skill/payload.txt', bigV2);
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+      const bigConflict = (await b.sync.conflicts(SPACE)).conflicts.find((c) => c.path === 'skills/big-skill/payload.txt');
+      expect(bigConflict?.kind).toBe('delete_modify');
+      expect(await readHome(b.home, 'skills/big-skill/payload.txt')).toBeUndefined();
+      await b.sync.resolveConflict({ spaceId: SPACE, unitId: bigConflict!.unitId, resolution: 'keep_local' });
+      expect((await readHome(b.home, 'skills/big-skill/payload.txt'))?.length).toBe(bigV2.length);
+      await a.sync.syncNow();
+      expect((await readHome(a.home, 'skills/big-skill/payload.txt'))?.length).toBe(bigV2.length);
+
+      await writeHome(a.home, 'agents/race.md', agentProfile('race', 'base line'));
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+      await writeHome(a.home, 'agents/race.md', agentProfile('race', 'a edit one'));
+      await writeHome(b.home, 'agents/race.md', agentProfile('race', 'b edit one'));
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+      const raceConflict = (await b.sync.conflicts(SPACE)).conflicts.find((c) => c.path === 'agents/race.md');
+      expect(raceConflict?.remoteRevision).toBeDefined();
+      await writeHome(a.home, 'agents/race.md', agentProfile('race', 'a edit two fresher'));
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+      await expect(b.sync.resolveConflict({
+        spaceId: SPACE,
+        unitId: raceConflict!.unitId,
+        resolution: 'keep_local',
+        expectedRemoteRevision: raceConflict!.remoteRevision,
+      })).rejects.toThrow();
+      const refreshed = (await b.sync.conflicts(SPACE)).conflicts.find((c) => c.path === 'agents/race.md');
+      expect(refreshed?.remotePreview ?? '').toContain('a edit two fresher');
+    } finally {
+      await stopDevice(a).catch(() => undefined);
+      await stopDevice(b).catch(() => undefined);
+    }
+  }, 120_000);
+
+  it('PS12 & PS13: supplements are local-first, edited subscribed skills leave localOnly, on-demand syncs to new device D, fake IDs reject, restore_follow preserves pin/disable, and batchToggle targets specific devices', async () => {
+    const rig = await startRig();
+    const a = await startDevice(rig, 'a');
+    const b = await startDevice(rig, 'b');
+    const c = await startDevice(rig, 'c');
+    try {
+      await initDevice(a, rig);
+      const subContent = '---\nname: sub-skill\ndescription: subscribed skill\n---\noriginal subscribed body\n';
+      await writeHome(b.home, 'skills/sub-skill/SKILL.md', subContent);
+      const subUnitId = 'skills:skills/sub-skill/SKILL%2Emd';
+      const subHash = unitHash({ domain: 'skills', path: 'skills/sub-skill/SKILL.md', key: ['skills/sub-skill/SKILL.md'], value: Buffer.from(subContent, 'utf8') }, 'personal-sync');
+      await writeHome(b.home, 'portable-spaces-center.json', JSON.stringify({
+        sources: { 'team-pack': { appliedExpectedHashes: { [subUnitId]: subHash } } },
+      }));
+      await joinDevice(a, b);
+      await b.sync.joinConfirm();
+      await b.sync.syncNow();
+      await a.sync.syncNow();
+      expect(await readHome(a.home, 'skills/sub-skill/SKILL.md')).toBeUndefined();
+
+      await writeHome(b.home, 'skills/sub-skill/SKILL.md', '---\nname: sub-skill\ndescription: subscribed skill\n---\npersonally edited by b\n');
+      await b.sync.syncNow();
+      await a.sync.syncNow();
+      expect(await readHome(a.home, 'skills/sub-skill/SKILL.md')).toContain('personally edited by b');
+      expect(await readHome(b.home, 'portable-spaces-center.json')).toContain('team-pack');
+
+      await a.sync.putSupplement(SPACE, 'team.md', 'supplement remote v1');
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+      await writeHome(b.home, 'personal-sync/supplements/team.md', 'supplement local fresh');
+      const bSupps = (await b.sync.listSupplements(SPACE)).supplements;
+      expect(bSupps.find((entry) => entry.name === 'team.md')?.content).toBe('supplement local fresh');
+
+      await writeHome(a.home, 'skills/heavy/SKILL.md', '---\nname: heavy\ndescription: heavy skill\n---\n# Heavy\n');
+      await writeHome(a.home, 'skills/heavy/data.txt', 'heavy payload');
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+      const heavyDataId = 'skills:skills/heavy/data%2Etxt';
+      await b.sync.setAvailability({ spaceId: SPACE, unitId: heavyDataId, mode: 'on_demand' });
+      await b.sync.syncNow();
+
+      await joinDevice(a, c);
+      await c.sync.joinConfirm();
+      await c.sync.syncNow();
+      expect(await readHome(c.home, 'skills/heavy/data.txt')).toBeUndefined();
+      const cStatus = await c.sync.spaceStatus(SPACE);
+      const catalog = (cStatus as unknown as Record<string, unknown>)['onDemandCatalog'] as { unitId: string; enabled: boolean }[] | undefined;
+      expect(catalog?.some((entry) => entry.unitId === heavyDataId && entry.enabled === false)).toBe(true);
+
+      await expect(b.sync.setAvailability({ spaceId: SPACE, unitId: 'agents:agents/does-not-exist%2Emd', mode: 'on_demand' })).rejects.toThrow();
+      await expect(a.sync.batchToggle({ spaceId: SPACE, ops: [{ unitId: 'bogus', action: 'disable' }] })).rejects.toThrow();
+
+      await writeHome(a.home, 'agents/target.md', agentProfile('target', 'target body'));
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+      await c.sync.syncNow();
+      const targetId = 'agents:agents/target%2Emd';
+      await b.sync.setException({ spaceId: SPACE, unitId: targetId, action: 'pin' });
+      await b.sync.setException({ spaceId: SPACE, unitId: targetId, action: 'model_override', value: { model: 'custom-m' } });
+      await b.sync.setException({ spaceId: SPACE, unitId: targetId, action: 'restore_follow' });
+      const bExc = ((await b.sync.spaceStatus(SPACE)) as unknown as Record<string, unknown>)['localExceptions'] as { unitId: string; kind: string }[] | undefined;
+      expect(bExc?.some((entry) => entry.unitId === targetId && entry.kind === 'pinned')).toBe(true);
+      expect(bExc?.some((entry) => entry.unitId === targetId && entry.kind === 'model_override')).toBe(false);
+
+      await b.sync.setException({ spaceId: SPACE, unitId: targetId, action: 'unpin' });
+      const targeted = await a.sync.batchToggle({
+        spaceId: SPACE,
+        ops: [{ unitId: targetId, action: 'disable' }],
+        targetDeviceIds: [b.deviceId!],
+      });
+      await b.sync.syncNow();
+      await c.sync.syncNow();
+      const cmd = await a.sync.commandStatus(targeted.commandId);
+      const acks = cmd['acks'] as Record<string, { state: string }> | undefined;
+      expect(acks?.[b.deviceId!]?.state).toBe('ack');
+      expect(acks?.[c.deviceId!]).toBeUndefined();
+      expect((await readHome(b.home, 'config.local.toml')) ?? '').toContain('target');
+      expect((await readHome(c.home, 'config.local.toml')) ?? '').not.toContain('target');
+    } finally {
+      await stopDevice(a).catch(() => undefined);
+      await stopDevice(b).catch(() => undefined);
+      await stopDevice(c).catch(() => undefined);
+    }
+  }, 150_000);
+
+  it('PS14 & PS15: recipe sync strips trustedHooks/source path, missing revision preserves old install, receiver sees externalAssets, local deletes count in pendingUploadCount, and schema-invalid reload rolls back without advancing appliedSeq', async () => {
+    const rig = await startRig();
+    const a = await startDevice(rig, 'a');
+    const b = await startDevice(rig, 'b');
+    try {
+      await initDevice(a, rig);
+      await joinDevice(a, b);
+      await b.sync.joinConfirm();
+      const rev1Hex = 'a'.repeat(64);
+      const rev1Id = `sha256:${rev1Hex}`;
+      const rev1Payload = JSON.stringify({
+        resolved: {
+          revision: rev1Id,
+          name: 'demo-recipe',
+          branches: {
+            main: { fields: {} },
+            sub: { fields: {} },
+            independent: { fields: {} },
+          },
+          dependencies: [],
+          origins: [],
+          model: {},
+          model_origins: {},
+        },
+        files: {},
+      });
+      await writeHome(a.home, `store/recipes/revisions/${rev1Hex}`, rev1Payload);
+      await writeHome(a.home, 'store/recipes/installations', JSON.stringify({
+        'demo-recipe': {
+          summary: {
+            installation_id: 'demo-recipe',
+            manifest_id: 'demo-recipe',
+            name: 'demo-recipe',
+            version: '1.0.0',
+            revision: rev1Id,
+            source: { locator: join(a.home, 'recipes', 'demo.json') },
+            update_mode: 'follow',
+            health: 'ready',
+          },
+          history: [rev1Id],
+          editable: true,
+          trustedHooks: ['hook-fp-1'],
+        },
+      }, null, 2));
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+      const bInstalls = JSON.parse((await readHome(b.home, 'store/recipes/installations')) ?? '{}') as Record<string, { summary?: { revision?: string; source?: { locator?: string } }; trustedHooks?: string[] }>;
+      expect(bInstalls['demo-recipe']?.summary?.revision).toBe(rev1Id);
+      expect(bInstalls['demo-recipe']?.trustedHooks).toBeUndefined();
+      expect(JSON.stringify(bInstalls['demo-recipe'])).not.toContain(a.home);
+
+      const missingRevId = `sha256:${'f'.repeat(64)}`;
+      await writeHome(a.home, 'store/recipes/installations', JSON.stringify({
+        'demo-recipe': {
+          summary: {
+            installation_id: 'demo-recipe',
+            manifest_id: 'demo-recipe',
+            name: 'demo-recipe',
+            version: '2.0.0',
+            revision: missingRevId,
+            source: { locator: 'demo-recipe@2.0.0' },
+            update_mode: 'follow',
+            health: 'ready',
+          },
+          history: [rev1Id, missingRevId],
+          editable: true,
+        },
+      }, null, 2));
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+      const bInstallsAfterMissing = JSON.parse((await readHome(b.home, 'store/recipes/installations')) ?? '{}') as Record<string, { summary?: { revision?: string } }>;
+      expect(bInstallsAfterMissing['demo-recipe']?.summary?.revision).toBe(rev1Id);
+      const bMissingStatus = await b.sync.spaceStatus(SPACE);
+      expect(bMissingStatus.missingDependencies.some((msg) => msg.includes(missingRevId))).toBe(true);
+      expect(bMissingStatus.appliedSeq).toBeLessThan(bMissingStatus.remoteHeadSeq);
+
+      await writeHome(a.home, 'skills/asset-pack/SKILL.md', '---\nname: asset-pack\ndescription: asset pack\n---\n# Assets\n');
+      await writeHome(a.home, 'skills/asset-pack/model.bin', Buffer.alloc(3 * 1024 * 1024, 0x42));
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+      const bAssetStatus = await b.sync.spaceStatus(SPACE);
+      expect(bAssetStatus.externalAssets.some((entry) => entry.assetId === 'skills/asset-pack/model.bin' && entry.availableOnDevice === false)).toBe(true);
+      expect(bAssetStatus.missingDependencies.some((msg) => msg.includes('skills/asset-pack/model.bin'))).toBe(true);
+
+      await writeHome(a.home, 'agents/to-delete.md', agentProfile('to-delete', 'ephemeral'));
+      await a.sync.syncNow();
+      expect((await a.sync.spaceStatus(SPACE)).pendingUploadCount).toBe(0);
+      await rm(join(a.home, 'agents/to-delete.md'));
+      expect((await a.sync.spaceStatus(SPACE)).pendingUploadCount).toBeGreaterThanOrEqual(1);
+      await a.sync.syncNow();
+
+      const validBConfig = 'schema_version = 1\n\n[loop_control]\nmax_steps_per_turn = 10\n';
+      await writeHome(a.home, 'config.toml', validBConfig);
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+      expect(await readHome(b.home, 'config.toml')).toContain('max_steps_per_turn = 10');
+
+      await writeHome(a.home, 'config.toml', 'schema_version = 1\n\n[loop_control]\nmax_steps_per_turn = "not-a-number"\n');
+      await a.sync.syncNow();
+      await b.sync.syncNow().catch(() => undefined);
+      const bConfigAfterInvalid = (await readHome(b.home, 'config.toml')) ?? '';
+      expect(bConfigAfterInvalid).toContain('max_steps_per_turn = 10');
+      expect(bConfigAfterInvalid).not.toContain('not-a-number');
+      const bSchemaStatus = await b.sync.spaceStatus(SPACE);
+      expect(bSchemaStatus.appliedSeq).toBeLessThan(bSchemaStatus.remoteHeadSeq);
+    } finally {
+      await stopDevice(a).catch(() => undefined);
+      await stopDevice(b).catch(() => undefined);
+    }
+  }, 150_000);
 });

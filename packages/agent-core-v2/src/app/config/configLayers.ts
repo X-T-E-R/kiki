@@ -180,7 +180,11 @@ export function classifyConfigSyncScope(
 export function isMachineSpecificStringValue(value: unknown, path: readonly string[] = []): boolean {
   if (typeof value !== 'string') return false;
   const trimmed = value.trim();
-  if (/^(?:[A-Za-z]:[\\/]|\\\\|\/(?:Users|home|opt|var|etc|tmp|Volumes)\/)/.test(trimmed)) return true;
+  if (/^(?:[A-Za-z]:[\\/]|\\\\|~\/|\/(?:Users|home|opt|var|etc|tmp|Volumes|srv|mnt|run|root|usr|bin|sbin|lib|dev|proc|sys|Library|Applications|private)\/)/.test(trimmed)) return true;
+  if (/^(?:https?|wss?|git|ssh):\/\//i.test(trimmed) && URL.canParse(trimmed)) {
+    const parsed = new URL(trimmed);
+    if (parsed.username !== '' || parsed.password !== '') return true;
+  }
   const inCustomHeaders = path.some((segment) => CUSTOM_HEADER_CONTAINER_PATTERN.test(segment));
   if (inCustomHeaders && SECRET_HEADER_VALUE_PATTERN.test(trimmed)) return true;
   return false;
@@ -194,6 +198,21 @@ function filterConfigBySyncScope(
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   const visit = (domain: string, value: unknown, path: readonly string[]): unknown => {
+    if (Array.isArray(value)) {
+      const baseScope = classifyConfigSyncScope(domain, path, registry, options);
+      if (targetScope === 'portable') {
+        if (baseScope !== 'portable') return undefined;
+        const filtered = value
+          .map((item) => visit(domain, item, path))
+          .filter((item) => item !== undefined);
+        return filtered.length > 0 || value.length === 0 ? filtered : undefined;
+      }
+      if (baseScope === 'machine') return structuredClone(value);
+      const machineItems = value
+        .map((item) => visit(domain, item, path))
+        .filter((item) => item !== undefined);
+      return machineItems.length > 0 ? machineItems : undefined;
+    }
     if (isPlainObject(value)) {
       if (Object.keys(value).length === 0) {
         return classifyConfigSyncScope(domain, path, registry, options) === targetScope ? {} : undefined;

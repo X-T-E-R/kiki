@@ -92,35 +92,49 @@ export function registerPersonalSyncCommands(syncGroup: Command, dependencies: S
         const submitted = await client.rest!.personalSync.join({ joinUri, deviceLabel: options.label });
         return {
           ...submitted,
-          hint: 'Approve this device on a trusted machine with `kiki sync auto approve <deviceId>`, verify that the SAS confirmation code matches on both sides, then run `kiki sync auto confirm` here.',
+          hint: `Verify SAS code ${submitted.sasConfirmCode ?? ''} matches on a trusted machine, approve it with \`kiki sync auto approve ${submitted.deviceId} --confirm-sas ${submitted.sasConfirmCode ?? '<code>'}\`, then run \`kiki sync auto confirm\` here.`,
         };
       });
       print(result, options, stdout);
     });
 
-  auto.command('approve [deviceId]').option('--json').description('Approve a pending join request on this trusted device.')
-    .action(async (deviceId: string | undefined, options: AutoCommandOptions, command: Command) => {
+  auto.command('approve [deviceId]')
+    .option('--confirm-sas <code>', '6-digit SAS confirmation code verified against the joining device.')
+    .option('--json')
+    .description('Verify SAS confirmation code and approve a pending join request on this trusted device.')
+    .action(async (deviceId: string | undefined, options: { confirmSas?: string } & AutoCommandOptions, command: Command) => {
       const result = await withClient(dependencies, options, command, async (client) => {
-        if (deviceId === undefined) {
-          const pending = await client.rest!.personalSync.listJoinRequests();
-          const list = (pending.requests ?? []) as Record<string, unknown>[];
-          const ids = list.map((request) => {
-            const device = request['device'] as Record<string, unknown> | undefined;
-            const id = device?.['deviceId'];
-            return typeof id === 'string' ? id : '';
-          }).filter((id) => id.length > 0);
-          if (ids.length === 0) throw new Error('No pending join requests. Nothing to approve.');
-          throw new Error(`A device id is required: kiki sync auto approve <deviceId>. Pending: ${ids.join(', ')}`);
-        }
-        const approved = await client.rest!.personalSync.approve({ deviceId });
-        const record = approved as Record<string, unknown>;
-        const sas = typeof record['sasConfirmCode'] === 'string' ? record['sasConfirmCode'] : undefined;
-        return {
-          ...record,
-          ...(sas === undefined ? {} : {
-            hint: `Verify SAS confirmation code ${sas} matches the code shown on the joining device before it runs \`kiki sync auto confirm\`.`,
-          }),
+        const pending = await client.rest!.personalSync.listJoinRequests();
+        const list = (pending.requests ?? []) as Record<string, unknown>[];
+        const summarize = (request: Record<string, unknown>): string => {
+          const device = request['device'] as Record<string, unknown> | undefined;
+          const id = typeof device?.['deviceId'] === 'string' ? device['deviceId'] : '';
+          const label = typeof device?.['label'] === 'string' ? ` (${device['label']})` : '';
+          const sas = typeof request['sasConfirmCode'] === 'string' ? request['sasConfirmCode'] : 'unknown';
+          return `${id}${label} [SAS ${sas}]`;
         };
+        if (deviceId === undefined) {
+          const rows = list.map(summarize).filter((row) => row.length > 0);
+          if (rows.length === 0) throw new Error('No pending join requests. Nothing to approve.');
+          throw new Error(`A device id and verified --confirm-sas code are required: kiki sync auto approve <deviceId> --confirm-sas <6-digit-code>. Pending: ${rows.join(', ')}`);
+        }
+        const matched = list.find((request) => {
+          const device = request['device'] as Record<string, unknown> | undefined;
+          return device?.['deviceId'] === deviceId;
+        });
+        const expectedSas = options.confirmSas?.trim();
+        if (!expectedSas) {
+          if (!matched) throw new Error(`No pending join request for device ${deviceId}.`);
+          const sas = typeof matched['sasConfirmCode'] === 'string' ? matched['sasConfirmCode'] : '';
+          throw new Error(`Verify that SAS code ${sas} matches the joining device, then re-run: kiki sync auto approve ${deviceId} --confirm-sas ${sas}`);
+        }
+        const matchedInviteId = typeof matched?.['inviteId'] === 'string' ? matched['inviteId'] : undefined;
+        const approved = await client.rest!.personalSync.approve({
+          deviceId,
+          expectedSasCode: expectedSas,
+          expectedInviteId: matchedInviteId,
+        });
+        return approved;
       });
       print(result, options, stdout);
     });

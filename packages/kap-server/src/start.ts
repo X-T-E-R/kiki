@@ -1826,13 +1826,28 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     }),
   });
   registerPortableSpaceRoutes(app, portableSpaces, localOwnerToken);
+  const personalSyncConfig = core.accessor.get(IConfigService);
+  const personalSyncBootstrap = core.accessor.get(IBootstrapService);
   const personalSyncEngine = new PersonalSyncEngine({
     homeDir: resolveKikiHome(opts.homeDir),
+    spaceId: personalSyncBootstrap.spaceId ?? 'main',
+    baseHomeDir: personalSyncBootstrap.baseHomeDir,
     memory: core.accessor.get(IMemoryStore),
     memoryScopes: core.accessor.get(IMemoryScopes),
     watchService: core.accessor.get(IHostFsWatchService),
     configRegistry: core.accessor.get(IConfigRegistry),
-    reloadLive: () => core.accessor.get(IConfigService).reload(),
+    reloadLive: async () => {
+      const before = new Set(personalSyncConfig.diagnostics().map((d) => `${d.severity}:${d.domain ?? ''}:${d.message}`));
+      await personalSyncConfig.reload();
+      const freshProblems = personalSyncConfig.diagnostics().filter((d) => {
+        const key = `${d.severity}:${d.domain ?? ''}:${d.message}`;
+        if (before.has(key)) return false;
+        return d.severity === 'error' || d.message.startsWith('Ignored invalid config section');
+      });
+      if (freshProblems.length > 0) {
+        throw new Error(freshProblems.map((d) => d.message).join('; '));
+      }
+    },
     log: { warn: (message) => logger.warn(message), error: (message) => logger.error(message), info: (message) => logger.info(message) },
   });
   registerPersonalSyncRoutes(app, personalSyncEngine, localOwnerToken);

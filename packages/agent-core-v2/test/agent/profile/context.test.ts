@@ -182,6 +182,31 @@ describe('loadAgentsMd brand home (KIKI_HOME)', () => {
 
     expect(result).toContain('fallback branded');
   });
+
+  it('loads sorted personal-sync supplement instructions after AGENTS.md and watches them', async () => {
+    const supplementsDir = join(brandHome, 'personal-sync', 'supplements');
+    await mkdir(supplementsDir, { recursive: true });
+    await writeFile(join(brandHome, 'AGENTS.md'), 'subscription base rules', 'utf-8');
+    await writeFile(join(supplementsDir, '20-team.md'), 'team supplement', 'utf-8');
+    await writeFile(join(supplementsDir, '10-personal.md'), 'personal supplement', 'utf-8');
+    await writeFile(join(supplementsDir, 'ignored.txt'), 'not markdown', 'utf-8');
+
+    const result = await loadAgentsMdDetailed({ fs, homeDir }, workDir, brandHome);
+    expect(result.content).toContain('subscription base rules');
+    expect(result.content).toContain('personal supplement');
+    expect(result.content).toContain('team supplement');
+    expect(result.content).not.toContain('not markdown');
+    expect(result.content.indexOf('subscription base rules')).toBeLessThan(
+      result.content.indexOf('personal supplement'),
+    );
+    expect(result.content.indexOf('personal supplement')).toBeLessThan(
+      result.content.indexOf('team supplement'),
+    );
+    expect(extractAgentsMdPathsFromSystemPrompt(result.content)).toEqual(result.paths);
+
+    const roots = await agentsMdWatchRoots({ fs, homeDir }, workDir, brandHome);
+    expect(roots.flatMap((entry) => entry.candidates)).toContain(supplementsDir);
+  });
 });
 
 describe('loadAgentsMd workspace boundaries', () => {
