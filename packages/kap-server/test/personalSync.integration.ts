@@ -1670,4 +1670,720 @@ describe('S12: R2 security and data integrity regressions (PS01-PS15)', () => {
       await stopDevice(b).catch(() => undefined);
     }
   }, 150_000);
+
+  it('SYNC-01: bounds requests on undecryptable commit gap, avoids stale 409 storms, recovers on verified full snapshot, and stops cleanly on persistent 409', async () => {
+    const rig = await startRig();
+    const { PersonalSyncEngine } = await import('../src/services/personalSync/engine');
+    const { StoreRequestError } = await import('../src/services/personalSync/storeClient');
+    const { sealSpacePayload } = await import('../src/services/personalSync/vaultCrypto');
+    const { serializedUnits } = await import('../src/services/personalSync/merge');
+    const home = join(rig.root, 'sync01-home');
+    await mkdir(home, { recursive: true });
+    const memoryStub = {
+      list: async () => [],
+      get: async () => undefined,
+      put: async () => ({}),
+      delete: async () => true,
+    } as never;
+    const engine = new PersonalSyncEngine({ homeDir: home, spaceId: SPACE, memory: memoryStub });
+    try {
+      const { vaultId } = await engine.initVault({ storeUrl: rig.storeUrl, spaceIds: [SPACE], deviceLabel: 'sync01' });
+      await engine.stop();
+
+      const internal = engine as unknown as {
+        client: {
+          getCommits: (v: string, s: string, since: number, waitMs?: number, signal?: AbortSignal) => Promise<{ commits: Record<string, unknown>[]; headSeq: number; timeout?: boolean }>;
+          postCommit: (v: string, s: string, input: { expectedHeadSeq: number; epoch: number; ciphertext: unknown }, signal?: AbortSignal) => Promise<{ ok: boolean; seq: number }>;
+          getVault: (v: string, signal?: AbortSignal) => Promise<{ membership: Record<string, unknown> }>;
+          listCredentials: (v: string, signal?: AbortSignal) => Promise<{ credentials: Record<string, unknown>[] }>;
+          listCommands: (v: string, signal?: AbortSignal) => Promise<{ commands: Record<string, unknown>[] }>;
+        };
+        spaceKeys: Map<string, Map<number, Buffer>>;
+        running: boolean;
+        runCycle: (spaceId: string) => Promise<{ conflict409?: boolean; progressed?: boolean; conflictBackoffMs?: number }>;
+      };
+      const origGetCommits = internal.client.getCommits.bind(internal.client);
+      const origPostCommit = internal.client.postCommit.bind(internal.client);
+      const commitGets: { since: number; waitMs: number }[] = [];
+      let commitPosts = 0;
+      internal.client.getCommits = async (v, s, since, waitMs = 0, signal) => {
+        commitGets.push({ since, waitMs });
+        return origGetCommits(v, s, since, waitMs, signal);
+      };
+      internal.client.postCommit = async (v, s, input, signal) => {
+        commitPosts += 1;
+        return origPostCommit(v, s, input, signal);
+      };
+
+      const spaceStoreDir = join(rig.storeDir, 'vaults', vaultId, 'spaces', SPACE);
+      await mkdir(spaceStoreDir, { recursive: true });
+      await writeFile(join(spaceStoreDir, '1.json'), JSON.stringify({
+        seq: 1,
+        epoch: 99,
+        authorDeviceId: 'other-device',
+        createdAt: new Date().toISOString(),
+        ciphertext: {
+          ivBase64: Buffer.alloc(12).toString('base64'),
+          ciphertextBase64: Buffer.from('undecryptable').toString('base64'),
+          tagBase64: Buffer.alloc(16).toString('base64'),
+        },
+      }));
+      await writeFile(join(spaceStoreDir, 'head.json'), JSON.stringify({ seq: 1 }));
+
+      await writeHome(home, 'agents/local-pending.md', agentProfile('local-pending', 'waiting behind gap'));
+
+      await engine.start();
+      await waitFor('gap detected and long-poll armed at observed head', async () => {
+        const status = await engine.spaceStatus(SPACE);
+        return status['lastError'] === 'undecryptable_commit_gap'
+          && commitGets.some((entry) => entry.since === 1 && entry.waitMs > 0)
+          ? status
+          : undefined;
+      }, 5_000, 50);
+
+      const getsAtDetect = commitGets.length;
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      expect(commitGets.length - getsAtDetect).toBeLessThanOrEqual(1);
+      expect(commitPosts).toBe(0);
+      const gapStatus = await engine.spaceStatus(SPACE);
+      expect(gapStatus['lastError']).toBe('undecryptable_commit_gap');
+      expect(gapStatus['remoteHeadSeq']).toBe(0);
+
+      const spaceKey = internal.spaceKeys.get(SPACE)?.get(1);
+      expect(spaceKey).toBeDefined();
+      const snapshotUnits = new Map([
+        [
+          'agents:agents/recovered%2Emd',
+          {
+            domain: 'agents' as const,
+            path: 'agents/recovered.md',
+            key: ['agents/recovered.md'],
+            value: Buffer.from(agentProfile('recovered', 'full snapshot recovery'), 'utf8'),
+          },
+        ],
+      ]);
+      const fullPayload = {
+        format: 'kiki.personal-sync-commit.v1',
+        spaceId: SPACE,
+        baseSeq: 1,
+        full: true,
+        ops: [
+          {
+            id: 'agents:agents/recovered%2Emd',
+            op: 'put',
+            unit: serializedUnits(snapshotUnits)['agents:agents/recovered%2Emd'],
+          },
+        ],
+      };
+      const sealed = sealSpacePayload(spaceKey!, Buffer.from(JSON.stringify(fullPayload), 'utf8'));
+      await origPostCommit(vaultId, SPACE, { expectedHeadSeq: 1, epoch: 1, ciphertext: sealed });
+
+      await waitFor('gap healed and pending local unit uploaded', async () => {
+        const status = await engine.spaceStatus(SPACE);
+        return status['lastError'] === undefined
+          && (status['remoteHeadSeq'] as number) >= 3
+          && (await readHome(home, 'agents/recovered.md'))?.includes('full snapshot recovery')
+          ? status
+          : undefined;
+      }, 10_000, 100);
+      expect(commitPosts).toBeGreaterThanOrEqual(1);
+
+      await engine.stop();
+
+      await writeHome(home, 'agents/conflict-trigger.md', agentProfile('conflict-trigger', 'causes 409'));
+      let conflictPosts = 0;
+      let conflictGets = 0;
+      internal.client.getCommits = async (_v, _s, since) => {
+        conflictGets += 1;
+        return { commits: [], headSeq: since };
+      };
+      internal.client.postCommit = async () => {
+        conflictPosts += 1;
+        throw new StoreRequestError(409, 'STALE_HEAD', 'persistent conflict');
+      };
+      const outcome = await internal.runCycle(SPACE);
+      expect(outcome.conflict409).toBe(true);
+      expect(outcome.progressed).toBe(false);
+      expect(outcome.conflictBackoffMs).toBeGreaterThan(0);
+      expect(conflictPosts).toBe(1);
+      expect(conflictGets).toBe(2);
+
+      let postAfterStop = 0;
+      internal.running = true;
+      internal.client.postCommit = async () => {
+        postAfterStop += 1;
+        if (postAfterStop === 1) {
+          void engine.stop();
+        }
+        throw new StoreRequestError(409, 'STALE_HEAD', 'stopped during conflict');
+      };
+      await internal.runCycle(SPACE);
+      expect(postAfterStop).toBe(1);
+    } finally {
+      await engine.stop();
+    }
+  }, 60_000);
+
+  it('SYNC-02: stop prevents late start registrations and late runLoop RPCs, and restart creates a single reconcile timer', async () => {
+    const rig = await startRig();
+    const { PersonalSyncEngine } = await import('../src/services/personalSync/engine');
+    const home = join(rig.root, 'sync02-home');
+    await mkdir(home, { recursive: true });
+    const memoryStub = {
+      list: async () => [],
+      get: async () => undefined,
+      put: async () => ({}),
+      delete: async () => true,
+    } as never;
+    const engine = new PersonalSyncEngine({ homeDir: home, spaceId: SPACE, memory: memoryStub });
+    try {
+      await engine.initVault({ storeUrl: rig.storeUrl, spaceIds: [SPACE], deviceLabel: 'sync02' });
+      await engine.stop();
+
+      const internal = engine as unknown as {
+        client: {
+          getVault: (v: string, signal?: AbortSignal) => Promise<{ membership: Record<string, unknown> }>;
+          getCommits: (v: string, s: string, since: number, waitMs?: number, signal?: AbortSignal) => Promise<{ commits: Record<string, unknown>[]; headSeq: number; timeout?: boolean }>;
+          listCredentials: (v: string, signal?: AbortSignal) => Promise<{ credentials: Record<string, unknown>[] }>;
+          listCommands: (v: string, signal?: AbortSignal) => Promise<{ commands: Record<string, unknown>[] }>;
+        };
+        running: boolean;
+        reconcileTimer: NodeJS.Timeout | undefined;
+        watchers: unknown[];
+        loops: Map<string, Promise<void>>;
+        pollAborters: Map<string, AbortController>;
+        runCycle: (spaceId: string, context?: unknown) => Promise<{ conflict409?: boolean; progressed?: boolean; conflictBackoffMs?: number }>;
+      };
+
+      const origGetVault = internal.client.getVault.bind(internal.client);
+      let enteredMembership!: () => void;
+      let releaseMembership!: () => void;
+      const membershipEntered = new Promise<void>((resolve) => { enteredMembership = resolve; });
+      const membershipGate = new Promise<void>((resolve) => { releaseMembership = resolve; });
+      let membershipSignalAborted = false;
+      internal.client.getVault = async (v, signal) => {
+        enteredMembership();
+        await membershipGate;
+        membershipSignalAborted = signal?.aborted === true;
+        return origGetVault(v);
+      };
+
+      const startPromise = engine.start();
+      await membershipEntered;
+      await engine.stop();
+      releaseMembership();
+      await startPromise;
+
+      expect(membershipSignalAborted).toBe(true);
+      expect(internal.running).toBe(false);
+      expect(internal.reconcileTimer).toBeUndefined();
+      expect(internal.watchers).toEqual([]);
+      expect(internal.loops.size).toBe(0);
+
+      internal.client.getVault = origGetVault;
+      const origGetCommits = internal.client.getCommits.bind(internal.client);
+      const origListCredentials = internal.client.listCredentials.bind(internal.client);
+      const origListCommands = internal.client.listCommands.bind(internal.client);
+      const origRunCycle = internal.runCycle.bind(engine);
+
+      let enteredCycle!: () => void;
+      let releaseCycle!: () => void;
+      const cycleEntered = new Promise<void>((resolve) => { enteredCycle = resolve; });
+      const cycleGate = new Promise<void>((resolve) => { releaseCycle = resolve; });
+      let blockedOnce = false;
+      let rpcAfterStop = 0;
+      let stopIssued = false;
+
+      internal.runCycle = async (spaceId, context) => {
+        if (!blockedOnce) {
+          blockedOnce = true;
+          enteredCycle();
+          await cycleGate;
+          return {};
+        }
+        return origRunCycle(spaceId, context);
+      };
+      internal.client.getCommits = async (v, s, since, waitMs = 0, signal) => {
+        if (stopIssued) rpcAfterStop += 1;
+        return origGetCommits(v, s, since, waitMs, signal);
+      };
+      internal.client.listCredentials = async (v, signal) => {
+        if (stopIssued) rpcAfterStop += 1;
+        return origListCredentials(v, signal);
+      };
+      internal.client.listCommands = async (v, signal) => {
+        if (stopIssued) rpcAfterStop += 1;
+        return origListCommands(v, signal);
+      };
+
+      await engine.start();
+      await cycleEntered;
+      stopIssued = true;
+      const stopPromise = engine.stop();
+      releaseCycle();
+      await stopPromise;
+
+      expect(rpcAfterStop).toBe(0);
+      expect(internal.pollAborters.size).toBe(0);
+      expect(internal.loops.size).toBe(0);
+      expect(internal.reconcileTimer).toBeUndefined();
+
+      internal.runCycle = origRunCycle;
+      internal.client.getCommits = origGetCommits;
+      internal.client.listCredentials = origListCredentials;
+      internal.client.listCommands = origListCommands;
+
+      await engine.start();
+      const firstTimer = internal.reconcileTimer;
+      expect(firstTimer).toBeDefined();
+      expect(internal.loops.size).toBe(1);
+      await engine.start();
+      expect(internal.reconcileTimer).toBe(firstTimer);
+      expect(internal.loops.size).toBe(1);
+    } finally {
+      await engine.stop();
+    }
+  }, 60_000);
+
+  it('SYNC-01 R2: interrupted multi-batch epoch rotation snapshot never deletes local files on restart or peer catch-up', async () => {
+    const rig = await startRig();
+    const { PersonalSyncEngine } = await import('../src/services/personalSync/engine');
+    const { openSpacePayload } = await import('../src/services/personalSync/vaultCrypto');
+    const homeA = join(rig.root, 'sync01-multibatch-a');
+    const homeB = join(rig.root, 'sync01-multibatch-b');
+    const homeP = join(rig.root, 'sync01-multibatch-peer');
+    await Promise.all([homeA, homeB, homeP].map((dir) => mkdir(dir, { recursive: true })));
+    const memoryStub = {
+      list: async () => [],
+      put: async () => ({ id: 'noop', revision: '1' }),
+      delete: async () => {},
+      get: async () => undefined,
+    } as never;
+
+    const engA = new PersonalSyncEngine({ homeDir: homeA, spaceId: SPACE, memory: memoryStub });
+    const engB = new PersonalSyncEngine({ homeDir: homeB, spaceId: SPACE, memory: memoryStub });
+    const engP = new PersonalSyncEngine({ homeDir: homeP, spaceId: SPACE, memory: memoryStub });
+    let engA2: InstanceType<typeof PersonalSyncEngine> | undefined;
+    try {
+      const { vaultId } = await engA.initVault({ storeUrl: rig.storeUrl, spaceIds: [SPACE], deviceLabel: 'a-big' });
+      await engA.stop();
+
+      const body = 'x'.repeat(1024 * 1024);
+      const fileNames = Array.from({ length: 8 }, (_, idx) => `agents/big-${idx}.md`);
+      for (let i = 0; i < fileNames.length; i++) {
+        await writeHome(homeA, fileNames[i]!, agentProfile(`big-${i}`, `marker-${i}\n${body}`));
+      }
+      await engA.syncNow();
+
+      const inviteB = await engA.createInvite();
+      const joinB = await engB.submitJoin(String(inviteB['joinUri']), 'b-revoked');
+      await engA.approveJoin(joinB.deviceId, { expectedSasCode: joinB.sasConfirmCode, expectedInviteId: String(inviteB['inviteId']) });
+      await engB.joinConfirm();
+      await engB.stop();
+
+      const inviteP = await engA.createInvite();
+      const joinP = await engP.submitJoin(String(inviteP['joinUri']), 'p-peer');
+      await engA.approveJoin(joinP.deviceId, { expectedSasCode: joinP.sasConfirmCode, expectedInviteId: String(inviteP['inviteId']) });
+      await engP.joinConfirm();
+      await engP.stop();
+      await engP.syncNow();
+      for (const rel of fileNames) {
+        expect(await readHome(homeP, rel)).toBeDefined();
+      }
+
+      await engA.start();
+      await waitFor('initial cycle settled on engA', async () => {
+        const internal = engA as unknown as { cycleChains: Map<string, Promise<unknown>> };
+        return internal.cycleChains.size === 0 ? true : undefined;
+      });
+      const internalA = engA as unknown as {
+        client: {
+          postCommit: (
+            v: string,
+            s: string,
+            input: { expectedHeadSeq: number; epoch: number; ciphertext: unknown },
+            signal?: AbortSignal,
+          ) => Promise<{ ok: boolean; seq: number }>;
+        };
+        spaceKeys: Map<string, Map<number, Buffer>>;
+      };
+      const origPostCommit = internalA.client.postCommit.bind(internalA.client);
+      let snapshotPosts = 0;
+      let firstSnapshotSeq = 0;
+      let stopPromise: Promise<void> | undefined;
+      internalA.client.postCommit = async (v, s, input, signal) => {
+        if (input.epoch < 2) return origPostCommit(v, s, input, signal);
+        snapshotPosts += 1;
+        if (firstSnapshotSeq === 0 && snapshotPosts === 1) {
+          const result = await origPostCommit(v, s, input, signal);
+          firstSnapshotSeq = result.seq;
+          return result;
+        }
+        stopPromise ??= engA.stop();
+        const err = new Error('aborted on second snapshot batch');
+        err.name = 'AbortError';
+        throw err;
+      };
+
+      await engA.removeDevice(joinB.deviceId);
+      await stopPromise;
+      expect(snapshotPosts).toBeGreaterThanOrEqual(2);
+      expect(firstSnapshotSeq).toBeGreaterThan(0);
+
+      const batch0Record = JSON.parse(
+        await readFile(join(rig.storeDir, 'vaults', vaultId, 'spaces', SPACE, `${firstSnapshotSeq}.json`), 'utf8'),
+      ) as { epoch: number; ciphertext: { ivBase64: string; ciphertextBase64: string; tagBase64: string } };
+      const epochKey = internalA.spaceKeys.get(SPACE)?.get(batch0Record.epoch);
+      expect(epochKey).toBeDefined();
+      const batch0Payload = JSON.parse(
+        openSpacePayload(epochKey!, batch0Record.ciphertext).toString('utf8'),
+      ) as { full?: boolean; snapshotId?: string; snapshotBatchIndex?: number; snapshotBatchCount?: number; ops: unknown[] };
+      expect(batch0Payload.full).not.toBe(true);
+      expect(batch0Payload.snapshotId).toBeTruthy();
+      expect(batch0Payload.snapshotBatchIndex).toBe(0);
+      expect(batch0Payload.snapshotBatchCount).toBeGreaterThanOrEqual(2);
+
+      await engP.syncNow();
+      for (let i = 0; i < fileNames.length; i++) {
+        const peerContent = await readHome(homeP, fileNames[i]!);
+        expect(peerContent).toContain(`marker-${i}`);
+      }
+
+      engA2 = new PersonalSyncEngine({ homeDir: homeA, spaceId: SPACE, memory: memoryStub });
+      await engA2.syncNow();
+      for (let i = 0; i < fileNames.length; i++) {
+        const restartedContent = await readHome(homeA, fileNames[i]!);
+        expect(restartedContent).toContain(`marker-${i}`);
+      }
+      const statusA2 = await engA2.spaceStatus(SPACE);
+      expect(statusA2['lastError']).toBeUndefined();
+      expect(statusA2['appliedSeq']).toBe(statusA2['remoteHeadSeq']);
+
+      await engP.syncNow();
+      for (let i = 0; i < fileNames.length; i++) {
+        const peerContentAfter = await readHome(homeP, fileNames[i]!);
+        expect(peerContentAfter).toContain(`marker-${i}`);
+      }
+    } finally {
+      await engA.stop();
+      await engB.stop();
+      await engP.stop();
+      await engA2?.stop();
+    }
+  }, 90_000);
+
+  it('SYNC-01 R2: missing commit sequence blocks incremental apply until a verified full snapshot arrives', async () => {
+    const rig = await startRig();
+    const { PersonalSyncEngine } = await import('../src/services/personalSync/engine');
+    const { sealSpacePayload } = await import('../src/services/personalSync/vaultCrypto');
+    const { serializedUnits } = await import('../src/services/personalSync/merge');
+    const homeA = join(rig.root, 'sync01-missing-seq-a');
+    const homeB = join(rig.root, 'sync01-missing-seq-b');
+    await Promise.all([homeA, homeB].map((dir) => mkdir(dir, { recursive: true })));
+    const memoryStub = {
+      list: async () => [],
+      put: async () => ({ id: 'noop', revision: '1' }),
+      delete: async () => {},
+      get: async () => undefined,
+    } as never;
+
+    const engA = new PersonalSyncEngine({ homeDir: homeA, spaceId: SPACE, memory: memoryStub });
+    const engB = new PersonalSyncEngine({ homeDir: homeB, spaceId: SPACE, memory: memoryStub });
+    try {
+      const { vaultId } = await engA.initVault({ storeUrl: rig.storeUrl, spaceIds: [SPACE], deviceLabel: 'seq-a' });
+      await engA.stop();
+      await writeHome(homeA, 'agents/seq-base.md', agentProfile('seq-base', 'base seq 1'));
+      await engA.syncNow();
+
+      const invite = await engA.createInvite();
+      const joinRes = await engB.submitJoin(String(invite['joinUri']), 'seq-b');
+      await engA.approveJoin(joinRes.deviceId, { expectedSasCode: joinRes.sasConfirmCode, expectedInviteId: String(invite['inviteId']) });
+      await engB.joinConfirm();
+      await engB.stop();
+      await engB.syncNow();
+      expect(await readHome(homeB, 'agents/seq-base.md')).toContain('base seq 1');
+      const statusBefore = await engB.spaceStatus(SPACE);
+      const baseSeq = Number(statusBefore['remoteHeadSeq']);
+      expect(baseSeq).toBeGreaterThanOrEqual(1);
+
+      await writeHome(homeA, 'agents/seq-missing.md', agentProfile('seq-missing', 'commit that will be corrupted'));
+      await engA.syncNow();
+      const missingSeq = baseSeq + 1;
+      await writeHome(homeA, 'agents/seq-after.md', agentProfile('seq-after', 'later incremental must stay blocked'));
+      await engA.syncNow();
+      const afterSeq = baseSeq + 2;
+
+      const spaceDir = join(rig.storeDir, 'vaults', vaultId, 'spaces', SPACE);
+      await writeFile(join(spaceDir, `${missingSeq}.json`), '{not-valid-json');
+
+      await engB.syncNow();
+      expect(await readHome(homeB, 'agents/seq-after.md')).toBeUndefined();
+      expect(await readHome(homeB, 'agents/seq-base.md')).toContain('base seq 1');
+      const gapStatus = await engB.spaceStatus(SPACE);
+      expect(gapStatus['lastError']).toBe('undecryptable_commit_gap');
+      expect(gapStatus['remoteHeadSeq']).toBe(baseSeq);
+      expect(gapStatus['appliedSeq']).toBe(baseSeq);
+
+      const internalA = engA as unknown as {
+        client: {
+          postCommit: (v: string, s: string, input: { expectedHeadSeq: number; epoch: number; ciphertext: unknown }) => Promise<{ ok: boolean; seq: number }>;
+        };
+        spaceKey: (spaceId: string) => Buffer;
+      };
+      const recoveredUnits = new Map([
+        ['agents:agents/seq-base%2Emd', {
+          id: 'agents:agents/seq-base%2Emd',
+          domain: 'agents' as const,
+          path: 'agents/seq-base.md',
+          key: ['agents/seq-base.md'],
+          kind: 'file' as const,
+          value: Buffer.from(agentProfile('seq-base', 'base seq 1'), 'utf8'),
+        }],
+        ['agents:agents/seq-recovered%2Emd', {
+          id: 'agents:agents/seq-recovered%2Emd',
+          domain: 'agents' as const,
+          path: 'agents/seq-recovered.md',
+          key: ['agents/seq-recovered.md'],
+          kind: 'file' as const,
+          value: Buffer.from(agentProfile('seq-recovered', 'full snapshot after missing seq'), 'utf8'),
+        }],
+      ]);
+      const serialized = serializedUnits(recoveredUnits);
+      const snapshotPayload = {
+        format: 'kiki.personal-sync-commit.v1',
+        spaceId: SPACE,
+        baseSeq: afterSeq,
+        full: true,
+        ops: Object.entries(serialized).map(([id, unit]) => ({ id, op: 'put' as const, unit })),
+      };
+      const box = sealSpacePayload(internalA.spaceKey(SPACE), Buffer.from(JSON.stringify(snapshotPayload), 'utf8'));
+      const snapRes = await internalA.client.postCommit(vaultId, SPACE, { expectedHeadSeq: afterSeq, epoch: 1, ciphertext: box });
+
+      await engB.syncNow();
+      expect(await readHome(homeB, 'agents/seq-recovered.md')).toContain('full snapshot after missing seq');
+      const recoveredStatus = await engB.spaceStatus(SPACE);
+      expect(recoveredStatus['lastError']).toBeUndefined();
+      expect(recoveredStatus['remoteHeadSeq']).toBe(snapRes.seq);
+      expect(recoveredStatus['appliedSeq']).toBe(snapRes.seq);
+    } finally {
+      await engA.stop();
+      await engB.stop();
+    }
+  }, 60_000);
+
+  it('SYNC-01 R2: manual syncNow fails loudly and records error on persistent no-progress 409 conflict', async () => {
+    const rig = await startRig();
+    const { PersonalSyncEngine } = await import('../src/services/personalSync/engine');
+    const { StoreRequestError } = await import('../src/services/personalSync/storeClient');
+    const home = join(rig.root, 'sync01-manual-409');
+    await mkdir(home, { recursive: true });
+    const memoryStub = {
+      list: async () => [],
+      put: async () => ({ id: 'noop', revision: '1' }),
+      delete: async () => {},
+      get: async () => undefined,
+    } as never;
+
+    const engine = new PersonalSyncEngine({ homeDir: home, spaceId: SPACE, memory: memoryStub });
+    try {
+      await engine.initVault({ storeUrl: rig.storeUrl, spaceIds: [SPACE], deviceLabel: 'manual-409' });
+      await engine.stop();
+
+      const internal = engine as unknown as {
+        client: {
+          getCommits: (v: string, s: string, since: number, waitMs?: number, signal?: AbortSignal) => Promise<{ commits: Record<string, unknown>[]; headSeq: number; timeout?: boolean }>;
+          postCommit: (v: string, s: string, input: { expectedHeadSeq: number; epoch: number; ciphertext: unknown }, signal?: AbortSignal) => Promise<{ ok: boolean; seq: number }>;
+        };
+      };
+      internal.client.getCommits = async (_v, _s, since) => ({ commits: [], headSeq: since });
+      internal.client.postCommit = async () => {
+        throw new StoreRequestError(409, 'STALE_HEAD', 'Head is 99, expected 0');
+      };
+
+      await writeHome(home, 'agents/stuck-409.md', agentProfile('stuck-409', 'pending upload blocked by 409'));
+      await expect(engine.syncNow()).rejects.toMatchObject({ code: 'SYNC_FAILED' });
+
+      const status = await engine.spaceStatus(SPACE);
+      expect(status['pendingUploadCount']).toBe(1);
+      expect(status['lastError']).toBe('commit_conflict_retry_pending');
+      expect(status['cycleError']).toBe('commit_conflict_retry_pending');
+    } finally {
+      await engine.stop();
+    }
+  }, 60_000);
+
+  it('SYNC-02 R2: in-flight manual syncNow aborts on stop and issues zero subsequent RPCs', async () => {
+    const rig = await startRig();
+    const { PersonalSyncEngine } = await import('../src/services/personalSync/engine');
+    const home = join(rig.root, 'sync02-manual-stop');
+    await mkdir(home, { recursive: true });
+    const memoryStub = {
+      list: async () => [],
+      put: async () => ({ id: 'noop', revision: '1' }),
+      delete: async () => {},
+      get: async () => undefined,
+    } as never;
+
+    const engine = new PersonalSyncEngine({ homeDir: home, spaceId: SPACE, memory: memoryStub });
+    let releaseVault!: () => void;
+    try {
+      await engine.initVault({ storeUrl: rig.storeUrl, spaceIds: [SPACE], deviceLabel: 'manual-stop' });
+      await engine.stop();
+
+      const internal = engine as unknown as {
+        client: {
+          getVault: (v: string, signal?: AbortSignal) => Promise<{ membership: Record<string, unknown> }>;
+          getCommits: (v: string, s: string, since: number, waitMs?: number, signal?: AbortSignal) => Promise<{ commits: Record<string, unknown>[]; headSeq: number; timeout?: boolean }>;
+          postCommit: (v: string, s: string, input: { expectedHeadSeq: number; epoch: number; ciphertext: unknown }, signal?: AbortSignal) => Promise<{ ok: boolean; seq: number }>;
+          listCredentials: (v: string, signal?: AbortSignal) => Promise<{ credentials: Record<string, unknown>[] }>;
+          listCommands: (v: string, signal?: AbortSignal) => Promise<{ commands: Record<string, unknown>[] }>;
+          putStatus: (v: string, d: string, snapshot: unknown, signal?: AbortSignal) => Promise<{ ok: boolean }>;
+        };
+      };
+      const origGetVault = internal.client.getVault.bind(internal.client);
+      const origGetCommits = internal.client.getCommits.bind(internal.client);
+      const origPostCommit = internal.client.postCommit.bind(internal.client);
+      const origListCredentials = internal.client.listCredentials.bind(internal.client);
+      const origListCommands = internal.client.listCommands.bind(internal.client);
+      const origPutStatus = internal.client.putStatus.bind(internal.client);
+
+      let enteredVault!: () => void;
+      const vaultEntered = new Promise<void>((resolve) => { enteredVault = resolve; });
+      const vaultGate = new Promise<void>((resolve) => { releaseVault = resolve; });
+      let stopIssued = false;
+      let rpcsAfterStop = 0;
+
+      internal.client.getVault = async (v, signal) => {
+        if (stopIssued) rpcsAfterStop += 1;
+        enteredVault();
+        await vaultGate;
+        return origGetVault(v, signal);
+      };
+      internal.client.getCommits = async (v, s, since, waitMs = 0, signal) => {
+        if (stopIssued) rpcsAfterStop += 1;
+        return origGetCommits(v, s, since, waitMs, signal);
+      };
+      internal.client.postCommit = async (v, s, input, signal) => {
+        if (stopIssued) rpcsAfterStop += 1;
+        return origPostCommit(v, s, input, signal);
+      };
+      internal.client.listCredentials = async (v, signal) => {
+        if (stopIssued) rpcsAfterStop += 1;
+        return origListCredentials(v, signal);
+      };
+      internal.client.listCommands = async (v, signal) => {
+        if (stopIssued) rpcsAfterStop += 1;
+        return origListCommands(v, signal);
+      };
+      internal.client.putStatus = async (v, d, snapshot, signal) => {
+        if (stopIssued) rpcsAfterStop += 1;
+        return origPutStatus(v, d, snapshot, signal);
+      };
+
+      const startPromise = engine.start();
+      await vaultEntered;
+      const manualSync = engine.syncNow();
+      const manualOutcome = manualSync.then(
+        () => ({ ok: true as const }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      stopIssued = true;
+      await engine.stop();
+      releaseVault();
+      await startPromise;
+      const outcome = await manualOutcome;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      expect(outcome.ok).toBe(false);
+      expect(rpcsAfterStop).toBe(0);
+    } finally {
+      releaseVault?.();
+      await engine.stop();
+    }
+  }, 60_000);
+
+  it('SYNC-02 R2: stale-generation start exiting late never disposes watchers owned by the new generation', async () => {
+    const rig = await startRig();
+    const { PersonalSyncEngine } = await import('../src/services/personalSync/engine');
+    const mainHome = join(rig.root, 'sync02-watchers-main');
+    const workHome = join(rig.root, 'sync02-watchers-work');
+    await Promise.all([mainHome, workHome].map((dir) => mkdir(dir, { recursive: true })));
+    const memoryStub = {
+      list: async () => [],
+      put: async () => ({ id: 'noop', revision: '1' }),
+      delete: async () => {},
+      get: async () => undefined,
+    } as never;
+
+    let activeWatchHandles = 0;
+    const watchService = {
+      watch: () => {
+        activeWatchHandles += 1;
+        let disposed = false;
+        return {
+          onDidChange: () => ({ dispose: () => {} }),
+          dispose: () => {
+            if (!disposed) {
+              disposed = true;
+              activeWatchHandles -= 1;
+            }
+          },
+        };
+      },
+    } as never;
+
+    const engine = new PersonalSyncEngine({
+      homeDir: mainHome,
+      spaceId: 'main',
+      spaceHomes: { main: mainHome, work: workHome },
+      memory: memoryStub,
+      watchService,
+    });
+    let releaseWorkHome!: () => void;
+    try {
+      await engine.initVault({ storeUrl: rig.storeUrl, spaceIds: ['main', 'work'], deviceLabel: 'dual-watch' });
+      await engine.stop();
+      expect(activeWatchHandles).toBe(0);
+
+      const internal = engine as unknown as {
+        resolveSpaceHome: (spaceId: string) => Promise<string>;
+        watchers: unknown[];
+      };
+      const origResolveSpaceHome = internal.resolveSpaceHome.bind(engine);
+      let enteredWorkHome!: () => void;
+      const workHomeEntered = new Promise<void>((resolve) => { enteredWorkHome = resolve; });
+      const workHomeGate = new Promise<void>((resolve) => { releaseWorkHome = resolve; });
+      let blockedOnce = false;
+      internal.resolveSpaceHome = async (spaceId: string) => {
+        if (spaceId === 'work' && !blockedOnce) {
+          blockedOnce = true;
+          enteredWorkHome();
+          await workHomeGate;
+        }
+        return origResolveSpaceHome(spaceId);
+      };
+
+      const oldStart = engine.start();
+      await workHomeEntered;
+      expect(activeWatchHandles).toBe(8);
+
+      await engine.stop();
+      expect(activeWatchHandles).toBe(0);
+
+      await engine.start();
+      expect(activeWatchHandles).toBe(16);
+      expect(internal.watchers).toHaveLength(16);
+
+      releaseWorkHome();
+      await oldStart;
+
+      expect(activeWatchHandles).toBe(16);
+      expect(internal.watchers).toHaveLength(16);
+    } finally {
+      releaseWorkHome?.();
+      await engine.stop();
+    }
+  }, 60_000);
 });

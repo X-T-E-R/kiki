@@ -48,8 +48,8 @@ import { holdBackgroundPluginChanges, reconcileOfficialPlugins, writeLive, type 
 import { applyUnset, assignPath, isUnitId, modelDependencies, planChanges, reconcile, sameUnit, unitHashes, type Change, type VerifiedBase } from './mergeEngine';
 import { missing, pathFormat, readBounded, writeFileAtomic } from './spaceFiles';
 import { SubscriptionCenterCoordinator } from './subscriptionCenter';
-import { portableNotFound, portableValidationError } from './subscriptionErrors';
-import { SubscriptionPreviewStore } from './subscriptionPreviewStore';
+import { portableNotFound, portablePreviewExpired, portableValidationError } from './subscriptionErrors';
+import { PREVIEW_SWEEP_INTERVAL_MS, SubscriptionPreviewStore } from './subscriptionPreviewStore';
 import { packTarGz, safePortablePath, unpackTarGz } from './tarArchive';
 import { commonUnits, domainForFile, encodeToml, filesFromUnits, object, parseToml, platformUnits, PLAIN, putUnit, RECIPIENTS, SEALED, selectedUnits, toUnits, type ForkBase, type PortableSpaceTree, type Units } from './treeProjection';
 import { assertNoRemoteExecutableMcp, assertSafeRemoteCredentialBindings, reconcileSubscriptionUnits, sanitizeEtag } from './urlSubscription';
@@ -128,14 +128,16 @@ function sameTree(a: PortableSpaceTree, b: PortableSpaceTree) {
 export class PortableSpaceService {
   private tail: Promise<unknown> = Promise.resolve();
   private previews = new Map<string, Preview>();
-  private readonly previewStore = new SubscriptionPreviewStore();
+  private readonly previewStore = new SubscriptionPreviewStore(undefined, { autoSweep: false });
   private readonly center: SubscriptionCenterCoordinator;
   private readonly pendingAutoReconcileTimers = new Set<ReturnType<typeof setTimeout>>();
+  private previewSweepTimer: ReturnType<typeof setInterval> | undefined;
   private startupSyncTimer: ReturnType<typeof setTimeout> | undefined;
   private periodicSyncTimer: ReturnType<typeof setInterval> | undefined;
   private autoSyncAbort: AbortController | undefined;
   private activeAutoSync: Promise<void> | undefined;
   private stopped = false;
+  private disposed = false;
 
   constructor(private readonly endpoints: SpaceEndpoints, options: PortableSpaceServiceOptions = {}) {
     this.center = new SubscriptionCenterCoordinator({
@@ -149,49 +151,30 @@ export class PortableSpaceService {
       hashKey: () => this.hashKey(),
       notifyChanged: (spaceId, reason) => options.onChanged?.({ spaceId, reason }),
       scheduleAutoReconcile: (sourceId) => {
-        if (this.stopped) return;
+        if (this.stopped || this.disposed) return;
         const timer = setTimeout(() => {
           this.pendingAutoReconcileTimers.delete(timer);
-          if (this.stopped) return;
+          if (this.stopped || this.disposed) return;
           void this.syncSubscriptionCenter(sourceId, { force: true, createBackup: true }, undefined, { backgroundAutoSync: true }).catch(() => undefined);
         }, 0);
         timer.unref?.();
         this.pendingAutoReconcileTimers.add(timer);
       },
     });
+    this.previewSweepTimer = setInterval(() => this.sweepExpiredPreviews(), PREVIEW_SWEEP_INTERVAL_MS);
+    this.previewSweepTimer.unref?.();
   }
 
-  startAutoSync(options: {
-    readonly intervalMs?: number;
-    readonly startupDelayMs?: number;
-    readonly startupFreshnessMs?: number;
-  } = {}): void {
-    void this.stopAutoSync();
-    this.stopped = false;
-    const controller = new AbortController();
-    this.autoSyncAbort = controller;
-    const startupDelayMs = options.startupDelayMs ?? randomInt(DEFAULT_STARTUP_SYNC_MIN_DELAY_MS, DEFAULT_STARTUP_SYNC_MAX_DELAY_MS + 1);
-    const intervalMs = options.intervalMs ?? (DEFAULT_AUTO_SYNC_INTERVAL_MS + randomInt(0, DEFAULT_AUTO_SYNC_JITTER_MS + 1));
-    const startupFreshnessMs = options.startupFreshnessMs ?? DEFAULT_STARTUP_FRESHNESS_WINDOW_MS;
-    const run = (skipIfFreshMs?: number) => {
-      if (this.stopped || controller.signal.aborted || this.activeAutoSync !== undefined) return;
-      const pass = this.syncAllAutoSubscriptions(controller.signal, skipIfFreshMs).then(() => undefined, () => undefined).finally(() => {
-        if (this.activeAutoSync === pass) this.activeAutoSync = undefined;
-      });
-      this.activeAutoSync = pass;
-    };
-    this.startupSyncTimer = setTimeout(() => {
-      this.startupSyncTimer = undefined;
-      run(startupFreshnessMs);
-    }, startupDelayMs);
-    this.startupSyncTimer.unref?.();
-    this.periodicSyncTimer = setInterval(() => run(undefined), intervalMs);
-    this.periodicSyncTimer.unref?.();
+  /** Sweeps expired entries from both the Subscription Center preview store and direct diff previews. */
+  sweepExpiredPreviews(now = Date.now()): void {
+    this.previewStore.sweepExpired(now);
+    for (const [token, preview] of this.previews) {
+      if (preview.at + TTL <= now) this.previews.delete(token);
+    }
   }
 
-  async stopAutoSync(timeoutMs = 5000): Promise<void> {
+  private resetAutoSyncRuntime(): void {
     this.stopped = true;
-    this.previewStore.dispose();
     for (const timer of this.pendingAutoReconcileTimers) {
       clearTimeout(timer);
     }
@@ -208,6 +191,39 @@ export class PortableSpaceService {
       this.autoSyncAbort.abort(new Error('Auto-sync stopped'));
       this.autoSyncAbort = undefined;
     }
+  }
+
+  startAutoSync(options: {
+    readonly intervalMs?: number;
+    readonly startupDelayMs?: number;
+    readonly startupFreshnessMs?: number;
+  } = {}): void {
+    if (this.disposed) return;
+    this.resetAutoSyncRuntime();
+    this.stopped = false;
+    const controller = new AbortController();
+    this.autoSyncAbort = controller;
+    const startupDelayMs = options.startupDelayMs ?? randomInt(DEFAULT_STARTUP_SYNC_MIN_DELAY_MS, DEFAULT_STARTUP_SYNC_MAX_DELAY_MS + 1);
+    const intervalMs = options.intervalMs ?? (DEFAULT_AUTO_SYNC_INTERVAL_MS + randomInt(0, DEFAULT_AUTO_SYNC_JITTER_MS + 1));
+    const startupFreshnessMs = options.startupFreshnessMs ?? DEFAULT_STARTUP_FRESHNESS_WINDOW_MS;
+    const run = (skipIfFreshMs?: number) => {
+      if (this.stopped || this.disposed || controller.signal.aborted || this.activeAutoSync !== undefined) return;
+      const pass = this.syncAllAutoSubscriptions(controller.signal, skipIfFreshMs).then(() => undefined, () => undefined).finally(() => {
+        if (this.activeAutoSync === pass) this.activeAutoSync = undefined;
+      });
+      this.activeAutoSync = pass;
+    };
+    this.startupSyncTimer = setTimeout(() => {
+      this.startupSyncTimer = undefined;
+      run(startupFreshnessMs);
+    }, startupDelayMs);
+    this.startupSyncTimer.unref?.();
+    this.periodicSyncTimer = setInterval(() => run(undefined), intervalMs);
+    this.periodicSyncTimer.unref?.();
+  }
+
+  async stopAutoSync(timeoutMs = 5000): Promise<void> {
+    this.resetAutoSyncRuntime();
     const inflight = this.activeAutoSync;
     if (inflight !== undefined) {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -223,6 +239,18 @@ export class PortableSpaceService {
         if (timer !== undefined) clearTimeout(timer);
       }
     }
+  }
+
+  /** Stops background auto-sync, clears retained previews across both stores, and stops the lifecycle sweeper. */
+  async dispose(timeoutMs = 5000): Promise<void> {
+    this.disposed = true;
+    if (this.previewSweepTimer !== undefined) {
+      clearInterval(this.previewSweepTimer);
+      this.previewSweepTimer = undefined;
+    }
+    this.previews.clear();
+    this.previewStore.dispose();
+    await this.stopAutoSync(timeoutMs);
   }
 
   async syncAllAutoSubscriptions(
@@ -630,7 +658,7 @@ export class PortableSpaceService {
 
   private async applySubscriptionTree(
     recordId: string,
-    spaceId: 'main' | string,
+    spaceId: string,
     upstreamTree: LoadedSpaceTree,
     previousManagedIds: readonly string[],
     isFirstSubscribe: boolean,
@@ -663,7 +691,7 @@ export class PortableSpaceService {
     assertNoRemoteExecutableMcp(merged.nextUnits, targetUnits, [...merged.appliedIds, ...merged.deletedIds]);
     assertSafeRemoteCredentialBindings(merged.nextUnits, targetUnits, upstreamUnits, previousManagedIds);
     const errors = modelDependencies(merged.nextUnits);
-    if (errors.length) throw new Error(errors.join('; '));
+    if (errors.length > 0) throw new Error(errors.join('; '));
     if (signal?.aborted) throw new Error('Subscription sync cancelled');
     let effectiveNextUnits = merged.nextUnits;
     let effectiveNextBaseUnits = merged.nextBaseUnits;
@@ -688,7 +716,7 @@ export class PortableSpaceService {
     const wroteLive = !equalUnits(effectiveNextUnits, targetUnits);
     if (wroteLive) {
       if (createBackup) {
-        backupPath = join(this.endpoints.home, 'backups', 'portable-spaces', `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}.kiki.tgz`);
+        backupPath = join(this.endpoints.home, 'backups', 'portable-spaces', `${new Date().toISOString().replaceAll(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}.kiki.tgz`);
         const { recipient } = await this.endpoints.sync.ensureDeviceKeypair();
         await this.endpoints.write(backupPath, liveTree, { format: 'tgz', secretMode: 'sealed', encryption: { mode: 'x25519', recipients: [recipient] } });
       }
@@ -723,8 +751,8 @@ export class PortableSpaceService {
       deletedIds: merged.deletedIds,
       skippedIds: merged.skippedIds,
       pluginErrors,
-      installedPluginIds: [...installedPluginIdsOut].sort(),
-      heldPluginIds: [...heldPluginIdsOut].sort(),
+      installedPluginIds: [...installedPluginIdsOut].toSorted(),
+      heldPluginIds: [...heldPluginIdsOut].toSorted(),
       backupPath,
       rawBaseUnits: effectiveNextBaseUnits,
       nextUnits: effectiveNextUnits,
@@ -915,10 +943,12 @@ export class PortableSpaceService {
   }
 
   async preview(input: PortableSpacePreviewInput): Promise<PortableSpacePreviewResult> {
+    if (this.disposed) throw portablePreviewExpired('Portable Space service has been disposed');
     const plan = await this.plan(input);
+    if (this.disposed) throw portablePreviewExpired('Portable Space service has been disposed');
     const previewToken = randomUUID();
     const now = Date.now();
-    for (const [token, preview] of this.previews) if (preview.at + TTL <= now) this.previews.delete(token);
+    this.sweepExpiredPreviews(now);
     this.previews.set(previewToken, { at: now, plan });
     const rows = plan.changes.map((change) => change.row);
     return { mode: input.mode, hasVerifiedBase: plan.base !== undefined, rows, previewToken,
@@ -929,8 +959,12 @@ export class PortableSpaceService {
 
   apply(input: PortableSpaceApplyInput): Promise<PortableSpaceApplyReceipt> {
     return this.exclusive(async () => {
+      if (this.disposed) throw portablePreviewExpired('Portable Space service has been disposed');
       const cached = input.previewToken ? this.previews.get(input.previewToken) : undefined;
-      if (input.previewToken && (!cached || Date.now() > cached.at + TTL)) throw new Error('Portable Space preview expired');
+      if (input.previewToken && (!cached || Date.now() >= cached.at + TTL)) {
+        if (cached !== undefined) this.previews.delete(input.previewToken);
+        throw new Error('Portable Space preview expired');
+      }
       const request = cached?.plan.input ?? input.direct;
       if (!request) throw new Error('Apply requires a preview token or direct plan');
       const plan = await this.plan(request, false);
@@ -938,7 +972,7 @@ export class PortableSpaceService {
       const sync = request.mode === 'sync';
       const result = reconcile(plan.changes, plan.left, plan.right, sync, input.selectedIds, input.resolutions);
       const errors = this.errors(plan, result);
-      if (errors.length) throw new Error(errors.join('; '));
+      if (errors.length > 0) throw new Error(errors.join('; '));
       const writes = [{ endpoint: request.target, original: plan.tree, units: result.rightResult, before: plan.right, unlock: request.targetUnlock, encryption: input.targetEncryption }];
       if (sync) writes.push({ endpoint: request.sources[0]!, original: plan.sourceTrees[0]!, units: result.leftResult, before: plan.left, unlock: request.sourceUnlocks?.[0], encryption: undefined });
       const link = request.sources.length === 1 ? await this.linked(request) : undefined;
@@ -962,7 +996,7 @@ export class PortableSpaceService {
       for (const [index, write] of updated.entries()) {
         if (write.endpoint.kind === 'live') {
           if (input.createBackup) {
-            backupPath = join(this.endpoints.home, 'backups', 'portable-spaces', `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}.kiki.tgz`);
+            backupPath = join(this.endpoints.home, 'backups', 'portable-spaces', `${new Date().toISOString().replaceAll(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}.kiki.tgz`);
             const { recipient } = await this.endpoints.sync.ensureDeviceKeypair();
             await this.endpoints.write(backupPath, write.original, { format: 'tgz', secretMode: 'sealed', encryption: { mode: 'x25519', recipients: [recipient] } });
           }
@@ -1025,7 +1059,7 @@ export class PortableSpaceService {
         if (action.op === 'set' || action.op === 'unset') {
           if (action.op === 'set' && action.key.includes('/')) throw new Error('Use rm/cp for file paths');
           const units = toUnits(files, registry);
-          const existing = [...units.values()].filter((unit) => !Buffer.isBuffer(unit.value) && (action.key === unit.path || action.key.startsWith(`${unit.path}.`))).sort((a, b) => b.path.length - a.path.length)[0];
+          const existing = [...units.values()].filter((unit) => !Buffer.isBuffer(unit.value) && (action.key === unit.path || action.key.startsWith(`${unit.path}.`))).toSorted((a, b) => b.path.length - a.path.length)[0];
           const raw = parseToml(files.get('config.toml'));
           const suffix = existing ? action.key.slice(existing.path.length).split('.').filter(Boolean) : [];
           const key = existing?.domain === 'mcp' ? ['mcp', ...existing.key, ...suffix]
@@ -1091,10 +1125,10 @@ export class PortableSpaceService {
           const from = await this.endpoints.load(action.from, { unlock: action.fromUnlock });
           const path = safePortablePath(action.fromPath);
           const source = filesFromUnits(from.units);
-          if (from.recipients.length) source.set(RECIPIENTS, Buffer.from(formatRecipients(from.recipients)));
+          if (from.recipients.length > 0) source.set(RECIPIENTS, Buffer.from(formatRecipients(from.recipients)));
           if (from.overlay) source.set('overlay.toml', encodeToml({ schema: 1, mode: 'overlay', unset: [...from.unset] }));
           const entries = [...source].filter(([entry]) => entry === path || entry.startsWith(`${path}/`));
-          if (!entries.length) throw new Error(`No portable file found at ${path}`);
+          if (entries.length === 0) throw new Error(`No portable file found at ${path}`);
           const to = safePortablePath(action.toPath ?? path);
           for (const [entry, bytes] of entries) assign(admit(`${to}${entry.slice(path.length)}`), bytes);
         }
@@ -1106,7 +1140,7 @@ export class PortableSpaceService {
         await this.endpoints.assertWritable(input.target);
         if (input.target.kind === 'live') {
           const errors = modelDependencies(units);
-          if (errors.length) throw new Error(errors.join('; '));
+          if (errors.length > 0) throw new Error(errors.join('; '));
           await writeLive(this.endpoints.live, units, original.units);
         } else {
           const options = resealOptions(original, input.encryption);
@@ -1117,7 +1151,7 @@ export class PortableSpaceService {
           next.encryptionMode = receipt.encryptionMode;
           if (receipt.encryptionMode === 'passphrase') next.recipients = [];
           else if (input.encryption?.mode === 'x25519' && input.encryption.recipients?.length) next.recipients = input.encryption.recipients.map((recipient) => ({ recipient }));
-          else if (receipt.encryptionMode === 'x25519' && !next.recipients.length) {
+          else if (receipt.encryptionMode === 'x25519' && next.recipients.length === 0) {
             const { recipient } = await this.endpoints.sync.ensureDeviceKeypair();
             next.recipients = [{ recipient }, ...(await this.endpoints.knownRecipients()).filter((entry) => entry.recipient !== recipient)];
           }
@@ -1136,8 +1170,8 @@ export class PortableSpaceService {
       const receipt = await this.endpoints.write(destination, tree, { format, secretMode: 'sealed', encryption: input.encryption, replaceManaged: input.outputPath === undefined });
       await this.recordDestination(receipt, true);
       const output = endpointForPath(destination, receipt.format);
-      const recipients = input.encryption.mode === 'passphrase' ? [] : input.encryption.recipients?.map((recipient) => ({ recipient })) ?? (tree.recipients.length ? tree.recipients : await this.endpoints.knownRecipients());
-      if (receipt.encryptionMode === 'x25519' && !recipients.length) recipients.push({ recipient: (await this.endpoints.sync.ensureDeviceKeypair()).recipient });
+      const recipients = input.encryption.mode === 'passphrase' ? [] : input.encryption.recipients?.map((recipient) => ({ recipient })) ?? (tree.recipients.length > 0 ? tree.recipients : await this.endpoints.knownRecipients());
+      if (receipt.encryptionMode === 'x25519' && recipients.length === 0) recipients.push({ recipient: (await this.endpoints.sync.ensureDeviceKeypair()).recipient });
       return inspectTree(output, { ...tree, format, secretMode: receipt.secretMode, encryptionMode: receipt.encryptionMode, recipients });
     });
   }

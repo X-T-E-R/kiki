@@ -11,7 +11,8 @@ import { IHostProcessService, type IHostProcess } from '@kiki/agent-core-v2/os/i
 import { ISessionMcpHandle } from '@kiki/agent-core-v2/session/mcp/sessionMcpHandle';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { IAgentExecutionService, IAgentLifecycleService, IAgentLoopService, IAgentTaskService, ISessionActivityView, ISessionExecutionControl, ISessionManager } from '@kiki/agent-core-v2';
+import { IAgentCollaborationMessageStore, IAgentExecutionService, IAgentLifecycleService, IAgentLoopService, IAgentTaskService, ISessionActivityView, ISessionExecutionControl, ISessionManager, IThreadMailboxStore } from '@kiki/agent-core-v2';
+import { addUnexpectedErrorListener } from '@kiki/agent-core-v2/_base/errors/unexpectedError';
 import { desktopLifecycleStateSchema, metaResponseSchema } from '@kiki/protocol';
 import {
   cleanupServerSessions,
@@ -533,6 +534,208 @@ describe('desktop-managed shared lifecycle', () => {
       vi.restoreAllMocks();
       await server?.close();
       await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
+  });
+
+  it('ignores late ephemeral session deletions after desktop shutdown budget expires without calling a closed mailbox store', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kap-desktop-mailbox-late-delete-'));
+    let server: RunningServer | undefined;
+    let releaseClose: (() => void) | undefined;
+    let pendingLateClose: Promise<void> | undefined;
+    const unexpected: unknown[] = [];
+    const removeUnexpected = addUnexpectedErrorListener((error) => unexpected.push(error));
+    try {
+      vi.stubEnv('KIKI_SEARCH_DISABLED', '1');
+      vi.stubEnv('KIKI_DESKTOP_SHUTDOWN_TIMEOUT_MS', '150');
+      server = await startServer({
+        hostIdentity: TEST_HOST_IDENTITY,
+        host: '127.0.0.1',
+        port: 0,
+        homeDir: root,
+        env: { ...process.env, KIKI_DESKTOP_BUNDLED: '1' },
+        logLevel: 'silent',
+      });
+      const sessionManager = server.core.accessor.get(ISessionManager);
+      const messageStore = server.core.accessor.get(IAgentCollaborationMessageStore);
+      const mailbox = server.core.accessor.get(IThreadMailboxStore);
+      const ephemeral = await sessionManager.create({ workDir: root, ephemeral: true });
+      await messageStore.accept({
+        sessionId: ephemeral.id,
+        sourceAgentId: 'main',
+        sourceTaskName: 'root',
+        targetAgentId: 'worker-1',
+        targetTaskName: 'worker',
+        content: 'pending before delayed delete',
+        idempotencyKey: 'late-delete-1',
+      });
+
+      const originalClose = sessionManager.close.bind(sessionManager);
+      const closeGate = new Promise<void>((resolve) => { releaseClose = resolve; });
+      sessionManager.close = (sessionId: string) => {
+        if (sessionId !== ephemeral.id) return originalClose(sessionId);
+        pendingLateClose = closeGate.then(() => originalClose(sessionId));
+        return pendingLateClose;
+      };
+
+      let mailboxClosed = false;
+      let callsAfterMailboxClose = 0;
+      const originalMailboxClose = mailbox.close.bind(mailbox);
+      const originalListTargets = mailbox.listPendingTargets.bind(mailbox);
+      mailbox.close = async () => {
+        mailboxClosed = true;
+        return originalMailboxClose();
+      };
+      mailbox.listPendingTargets = async (options) => {
+        if (mailboxClosed) callsAfterMailboxClose += 1;
+        return originalListTargets(options);
+      };
+
+      const state = desktopLifecycleStateSchema.parse((await call(server, '/api/desktop-lifecycle')).data);
+      const quitRes = await call(server, '/api/desktop-lifecycle', {
+        action: 'quit',
+        server_id: state.server_id,
+        consent: true,
+        interrupt_work: true,
+      });
+      expect(quitRes.code).toBe(0);
+      await server.closed;
+      expect(mailboxClosed).toBe(true);
+
+      releaseClose?.();
+      await pendingLateClose?.catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(callsAfterMailboxClose).toBe(0);
+      expect(unexpected).toEqual([]);
+    } finally {
+      releaseClose?.();
+      await pendingLateClose?.catch(() => undefined);
+      removeUnexpected();
+      vi.unstubAllEnvs();
+      await server?.close();
+      await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
+  });
+
+  it('drains in-flight mailbox discard before closing mailbox store and cancels cleanly when desktop shutdown budget expires', async () => {
+    const rootNormal = await mkdtemp(join(tmpdir(), 'kap-mailbox-drain-normal-'));
+    const rootTimeout = await mkdtemp(join(tmpdir(), 'kap-mailbox-drain-timeout-'));
+    let normalServer: RunningServer | undefined;
+    let timeoutServer: RunningServer | undefined;
+    const unexpected: unknown[] = [];
+    const removeUnexpected = addUnexpectedErrorListener((error) => unexpected.push(error));
+    try {
+      vi.stubEnv('KIKI_SEARCH_DISABLED', '1');
+
+      normalServer = await startServer({
+        hostIdentity: TEST_HOST_IDENTITY,
+        host: '127.0.0.1',
+        port: 0,
+        homeDir: rootNormal,
+        logLevel: 'silent',
+      });
+      const normalSessions = normalServer.core.accessor.get(ISessionManager);
+      const normalMessages = normalServer.core.accessor.get(IAgentCollaborationMessageStore);
+      const normalMailbox = normalServer.core.accessor.get(IThreadMailboxStore);
+      const normalEphemeral = await normalSessions.create({ workDir: rootNormal, ephemeral: true });
+      await normalMessages.accept({
+        sessionId: normalEphemeral.id,
+        sourceAgentId: 'main',
+        sourceTaskName: 'root',
+        targetAgentId: 'worker-a',
+        targetTaskName: 'worker',
+        content: 'drain me before close',
+        idempotencyKey: 'drain-normal-1',
+      });
+      const order: string[] = [];
+      const origNormalList = normalMailbox.listPendingTargets.bind(normalMailbox);
+      const origNormalMark = normalMailbox.markUndeliverable.bind(normalMailbox);
+      const origNormalClose = normalMailbox.close.bind(normalMailbox);
+      normalMailbox.listPendingTargets = async (options) => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        order.push('listPendingTargets');
+        return origNormalList(options);
+      };
+      normalMailbox.markUndeliverable = async (claim, reason, options) => {
+        const res = await origNormalMark(claim, reason, options);
+        order.push('markUndeliverable');
+        return res;
+      };
+      normalMailbox.close = async () => {
+        order.push('mailbox.close');
+        return origNormalClose();
+      };
+      await normalServer.close();
+      expect(order).toEqual(['listPendingTargets', 'markUndeliverable', 'mailbox.close']);
+
+      vi.stubEnv('KIKI_DESKTOP_SHUTDOWN_TIMEOUT_MS', '1000');
+      timeoutServer = await startServer({
+        hostIdentity: TEST_HOST_IDENTITY,
+        host: '127.0.0.1',
+        port: 0,
+        homeDir: rootTimeout,
+        env: { ...process.env, KIKI_DESKTOP_BUNDLED: '1' },
+        logLevel: 'silent',
+      });
+      const timeoutSessions = timeoutServer.core.accessor.get(ISessionManager);
+      const timeoutMessages = timeoutServer.core.accessor.get(IAgentCollaborationMessageStore);
+      const timeoutMailbox = timeoutServer.core.accessor.get(IThreadMailboxStore);
+      const timeoutEphemeral = await timeoutSessions.create({ workDir: rootTimeout, ephemeral: true });
+      await timeoutMessages.accept({
+        sessionId: timeoutEphemeral.id,
+        sourceAgentId: 'main',
+        sourceTaskName: 'root',
+        targetAgentId: 'worker-b',
+        targetTaskName: 'worker',
+        content: 'blocked during desktop shutdown',
+        idempotencyKey: 'drain-timeout-1',
+      });
+      let seenSignal: AbortSignal | undefined;
+      let mailboxClosed = false;
+      let postCloseCalls = 0;
+      const origTimeoutClose = timeoutMailbox.close.bind(timeoutMailbox);
+      const origTimeoutClaim = timeoutMailbox.claimNext.bind(timeoutMailbox);
+      timeoutMailbox.listPendingTargets = (async (options) => {
+        if (mailboxClosed) postCloseCalls += 1;
+        seenSignal = options?.signal;
+        return new Promise((_resolve, reject) => {
+          const signal = options?.signal;
+          if (signal?.aborted) {
+            reject(signal.reason instanceof Error ? signal.reason : new Error('aborted'));
+            return;
+          }
+          signal?.addEventListener('abort', () => {
+            reject(signal.reason instanceof Error ? signal.reason : new Error('aborted'));
+          }, { once: true });
+        });
+      }) as typeof timeoutMailbox.listPendingTargets;
+      timeoutMailbox.claimNext = async (...args) => {
+        if (mailboxClosed) postCloseCalls += 1;
+        return origTimeoutClaim(...args);
+      };
+      timeoutMailbox.close = async () => {
+        mailboxClosed = true;
+        return origTimeoutClose();
+      };
+      const state = desktopLifecycleStateSchema.parse((await call(timeoutServer, '/api/desktop-lifecycle')).data);
+      const quitRes = await call(timeoutServer, '/api/desktop-lifecycle', {
+        action: 'quit',
+        server_id: state.server_id,
+        consent: true,
+        interrupt_work: true,
+      });
+      expect(quitRes.code).toBe(0);
+      await timeoutServer.closed;
+      expect(seenSignal?.aborted).toBe(true);
+      expect(mailboxClosed).toBe(true);
+      expect(postCloseCalls).toBe(0);
+      expect(unexpected).toEqual([]);
+    } finally {
+      removeUnexpected();
+      vi.unstubAllEnvs();
+      await normalServer?.close();
+      await timeoutServer?.close();
+      await rm(rootNormal, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+      await rm(rootTimeout, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     }
   });
 });

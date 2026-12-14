@@ -47,6 +47,7 @@ export interface AgentMessageDiscardInput {
   readonly sessionId: string;
   readonly agentIds: readonly string[];
   readonly reason: string;
+  readonly signal?: AbortSignal;
 }
 
 export interface AgentMessageDiscardResult {
@@ -70,7 +71,7 @@ export interface IAgentCollaborationMessageStore {
   nextQueued(sessionId: string, targetAgentId: string): Promise<QueuedAgentMessage | undefined>;
   markDelivered(claim: ThreadDeliveryClaim): Promise<boolean>;
   /** Target agent ids of this session that still have undelivered messages. */
-  listPendingAgents(sessionId: string): Promise<readonly string[]>;
+  listPendingAgents(sessionId: string, options?: { readonly signal?: AbortSignal }): Promise<readonly string[]>;
   /** Drops every undelivered message of the given targets; each drop is recorded as mailbox
    *  activity so the skip leaves an auditable trace. */
   discardPending(input: AgentMessageDiscardInput): Promise<AgentMessageDiscardResult>;

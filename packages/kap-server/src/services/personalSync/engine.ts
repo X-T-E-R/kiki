@@ -100,6 +100,14 @@ interface DeviceState {
   confirmedSpaces?: string[];
 }
 
+interface PendingSnapshotState {
+  snapshotId: string;
+  batchCount: number;
+  receivedBatches: number[];
+  lastSeq: number;
+  units: Record<string, unknown>;
+}
+
 interface SpaceState {
   spaceId: string;
   paused: boolean;
@@ -126,6 +134,7 @@ interface SpaceState {
   availability?: Record<string, string>;
   overrides?: Record<string, unknown>;
   pendingEpochSnapshot?: { epoch: number };
+  pendingSnapshot?: PendingSnapshotState;
 }
 
 interface CommitOp {
@@ -139,6 +148,9 @@ interface CommitPayload {
   spaceId: string;
   baseSeq: number;
   full?: boolean;
+  snapshotId?: string;
+  snapshotBatchIndex?: number;
+  snapshotBatchCount?: number;
   ops: CommitOp[];
 }
 
@@ -170,10 +182,27 @@ interface SpaceSyncPlan {
   readonly pendingUploadCount: number;
 }
 
+interface CycleOutcome {
+  readonly conflict409?: boolean;
+  readonly progressed?: boolean;
+  readonly conflictBackoffMs?: number;
+  readonly uploadBlockedByGap?: boolean;
+}
+
+interface CycleRunContext {
+  readonly generation?: number;
+  readonly signal?: AbortSignal;
+  readonly requireRunning?: boolean;
+}
+
 const HASH_KEY = 'personal-sync';
 const WATCH_DEBOUNCE_MS = 600;
 const POLL_WAIT_MS = 15_000;
 const RECONCILE_MS = 30_000;
+const GAP_BACKOFF_BASE_MS = 1_000;
+const CONFLICT_BACKOFF_BASE_MS = 1_000;
+const CONFLICT_BACKOFF_MAX_MS = 15_000;
+const MAX_IMMEDIATE_CONFLICT_RERUNS = 5;
 const MAX_COMMIT_BATCH_BYTES = 8 * 1024 * 1024;
 const ON_DEMAND_UNIT_ID = canonicalFileUnitId('instructions', ON_DEMAND_TRANSPORT_PATH);
 const homesFileSchema = z.array(spaceRecordSchema);
@@ -288,12 +317,21 @@ export class PersonalSyncEngine {
   private membershipCache: Record<string, unknown> | undefined;
   private spaceKeys = new Map<string, Map<number, Buffer>>();
   private readonly loops = new Map<string, Promise<void>>();
-  private readonly cycleChains = new Map<string, Promise<void>>();
+  private readonly cycleChains = new Map<string, Promise<CycleOutcome>>();
   private readonly kicks = new Map<string, () => void>();
   private readonly pollAborters = new Map<string, AbortController>();
   private readonly reruns = new Map<string, boolean>();
   private readonly cycleErrors = new Map<string, string>();
+  private readonly observedRemoteHeads = new Map<string, number>();
+  private readonly conflictBackoffAttempts = new Map<string, number>();
+  private readonly watchDebounceTimers = new Map<NodeJS.Timeout, number>();
+  private readonly watcherGenerations = new Map<{ dispose(): unknown }, number>();
+  private readonly manualControllers = new Set<AbortController>();
+  private readonly manualFlights = new Set<Promise<void>>();
   private running = false;
+  private runGeneration = 0;
+  private stopController: AbortController | undefined;
+  private startFlight: Promise<void> | undefined;
   private watchers: { dispose(): unknown }[] = [];
   private reconcileTimer: NodeJS.Timeout | undefined;
   private startReady: Promise<void> | undefined;
@@ -310,6 +348,89 @@ export class PersonalSyncEngine {
 
   private logWarn(message: string): void {
     this.deps.log?.warn(`personal-sync: ${message}`);
+  }
+
+  private isGenerationActive(generation: number, signal?: AbortSignal): boolean {
+    return this.running && this.runGeneration === generation && signal?.aborted !== true;
+  }
+
+  private deactivateGeneration(generation: number, controller: AbortController): void {
+    if (this.runGeneration !== generation) return;
+    this.running = false;
+    if (this.stopController === controller) this.stopController = undefined;
+  }
+
+  private isAbortError(error: unknown, signal?: AbortSignal): boolean {
+    return signal?.aborted === true || (error instanceof Error && error.name === 'AbortError');
+  }
+
+  private latestSpaceEpoch(spaceId: string): number {
+    const epochs = this.spaceKeys.get(spaceId);
+    if (!epochs || epochs.size === 0) return 0;
+    return Math.max(...epochs.keys());
+  }
+
+  private recordObservedRemoteHead(spaceId: string, seq: number): void {
+    if (!Number.isFinite(seq) || seq < 0) return;
+    const prev = this.observedRemoteHeads.get(spaceId) ?? 0;
+    if (seq > prev) this.observedRemoteHeads.set(spaceId, seq);
+  }
+
+  private clearWatchDebounceTimers(generation?: number): void {
+    for (const [timer, ownerGeneration] of this.watchDebounceTimers) {
+      if (generation !== undefined && ownerGeneration !== generation) continue;
+      clearTimeout(timer);
+      this.watchDebounceTimers.delete(timer);
+    }
+  }
+
+  private async disposeWatchers(generation?: number): Promise<void> {
+    this.clearWatchDebounceTimers(generation);
+    let toDispose: { dispose(): unknown }[];
+    if (generation === undefined) {
+      toDispose = this.watchers;
+      this.watchers = [];
+      this.watcherGenerations.clear();
+    } else {
+      toDispose = [];
+      const retained: { dispose(): unknown }[] = [];
+      for (const watcher of this.watchers) {
+        if (this.watcherGenerations.get(watcher) === generation) {
+          toDispose.push(watcher);
+          this.watcherGenerations.delete(watcher);
+        } else {
+          retained.push(watcher);
+        }
+      }
+      this.watchers = retained;
+    }
+    for (const watcher of toDispose) {
+      try {
+        await watcher.dispose();
+      } catch {
+      }
+    }
+  }
+
+  private awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
+    if (signal.aborted) return Promise.resolve(undefined);
+    return new Promise<T | undefined>((resolvePromise, rejectPromise) => {
+      const onAbort = () => {
+        resolvePromise(undefined);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort);
+          resolvePromise(value);
+        },
+        (error: unknown) => {
+          signal.removeEventListener('abort', onAbort);
+          if (signal.aborted) resolvePromise(undefined);
+          else rejectPromise(error);
+        },
+      );
+    });
   }
 
   private async readJson<T>(path: string): Promise<T | undefined> {
@@ -484,17 +605,25 @@ export class PersonalSyncEngine {
     return undefined;
   }
 
-  private async refreshMembership(): Promise<Record<string, unknown>> {
+  private async refreshMembership(signal?: AbortSignal): Promise<Record<string, unknown>> {
+    if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('PersonalSyncEngine stopped');
     await this.ensureClientLoaded();
+    if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('PersonalSyncEngine stopped');
     const { client, vaultId } = this.requireClient();
-    const { membership } = await client.getVault(vaultId);
+    const { membership } = signal === undefined
+      ? await client.getVault(vaultId)
+      : await client.getVault(vaultId, signal);
+    if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('PersonalSyncEngine stopped');
     if (!isRecord(membership)) throw new Error('Store returned invalid membership');
     const trusted = await this.loadTrustAnchor();
-    await verifyMembershipUpdate({ trusted, membership, vaultId, client });
+    if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('PersonalSyncEngine stopped');
+    await verifyMembershipUpdate({ trusted, membership, vaultId, client, signal });
+    if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('PersonalSyncEngine stopped');
     const previousEpoch = typeof this.membershipCache?.['keyEpoch'] === 'number' ? this.membershipCache['keyEpoch'] : 0;
     this.membershipCache = membership;
     const epoch = typeof membership['keyEpoch'] === 'number' ? membership['keyEpoch'] : 1;
     if (epoch !== previousEpoch || this.spaceKeys.size === 0) await this.unwrapSpaceKeys(membership);
+    if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('PersonalSyncEngine stopped');
     await this.writeJson(join(this.stateDir, 'membership-anchor.json'), membership);
     return membership;
   }
@@ -696,6 +825,9 @@ export class PersonalSyncEngine {
     this.spaceKeys.clear();
     this.spaces.clear();
     this.cycleErrors.clear();
+    this.observedRemoteHeads.clear();
+    this.conflictBackoffAttempts.clear();
+    this.reruns.clear();
     this.knownCredentialRevisions.clear();
     this.knownCredentialGrantVersions.clear();
     this.credentialRevisionsLoaded = false;
@@ -925,7 +1057,8 @@ export class PersonalSyncEngine {
     }
   }
 
-  private async publishEpochFullSnapshot(spaceId: string, state: SpaceState, epoch: number): Promise<boolean> {
+  private async publishEpochFullSnapshot(spaceId: string, state: SpaceState, epoch: number, signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) return false;
     const { client, vaultId } = this.requireClient();
     const key = this.spaceKeys.get(spaceId)?.get(epoch);
     if (!key) return false;
@@ -937,23 +1070,31 @@ export class PersonalSyncEngine {
         if (unit.value !== undefined) ops.push({ id, op: 'put', unit: serialized[id] });
       }
       const batches = ops.length === 0 ? [[]] : chunkCommitOps(ops);
+      const snapshotId = batches.length > 1 ? randomHex(16) : undefined;
       const prevHead = state.headSeq;
       const wasFullyApplied = state.appliedSeq === prevHead;
       for (let i = 0; i < batches.length; i++) {
+        if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('PersonalSyncEngine stopped');
+        const isFinalBatch = i === batches.length - 1;
         const payload: CommitPayload = {
           format: 'kiki.personal-sync-commit.v1',
           spaceId,
           baseSeq: state.headSeq,
-          ...(i === 0 ? { full: true } : {}),
+          ...(isFinalBatch ? { full: true } : {}),
+          ...(snapshotId !== undefined ? { snapshotId, snapshotBatchIndex: i, snapshotBatchCount: batches.length } : {}),
           ops: batches[i]!,
         };
         const box = sealSpacePayload(key, Buffer.from(JSON.stringify(payload), 'utf8'));
-        const result = await client.postCommit(vaultId, spaceId, { expectedHeadSeq: state.headSeq, epoch, ciphertext: box });
+        const result = signal === undefined
+          ? await client.postCommit(vaultId, spaceId, { expectedHeadSeq: state.headSeq, epoch, ciphertext: box })
+          : await client.postCommit(vaultId, spaceId, { expectedHeadSeq: state.headSeq, epoch, ciphertext: box }, signal);
         state.headSeq = Math.max(state.headSeq, result.seq);
         state.uploadedSeq = Math.max(state.uploadedSeq, result.seq);
+        this.recordObservedRemoteHead(spaceId, state.headSeq);
       }
       if (wasFullyApplied) state.appliedSeq = state.headSeq;
       delete state.pendingEpochSnapshot;
+      delete state.pendingSnapshot;
       if (state.lastError === 'epoch_snapshot_pending') state.lastError = undefined;
       await this.saveSpaceState(state);
     };
@@ -961,12 +1102,30 @@ export class PersonalSyncEngine {
       await postFromRemote();
       return true;
     } catch (error) {
+      if (this.isAbortError(error, signal)) {
+        state.pendingEpochSnapshot = { epoch };
+        state.lastError = 'epoch_snapshot_pending';
+        await this.saveSpaceState(state).catch(() => undefined);
+        return false;
+      }
       if (error instanceof StoreRequestError && error.status === 409) {
         try {
-          await this.catchUpRemote(spaceId, state);
+          await this.catchUpRemote(spaceId, state, signal);
+          if (signal?.aborted || state.lastError === 'undecryptable_commit_gap') {
+            state.pendingEpochSnapshot = { epoch };
+            if (state.lastError !== 'undecryptable_commit_gap') state.lastError = 'epoch_snapshot_pending';
+            await this.saveSpaceState(state).catch(() => undefined);
+            return false;
+          }
           await postFromRemote();
           return true;
         } catch (retryError) {
+          if (this.isAbortError(retryError, signal)) {
+            state.pendingEpochSnapshot = { epoch };
+            state.lastError = 'epoch_snapshot_pending';
+            await this.saveSpaceState(state).catch(() => undefined);
+            return false;
+          }
           this.logWarn(`space ${spaceId}: epoch snapshot retry failed: ${retryError instanceof Error ? retryError.message : String(retryError)}`);
         }
       } else {
@@ -1035,7 +1194,7 @@ export class PersonalSyncEngine {
       const state = await this.loadSpaceState(spaceId);
       state.pendingEpochSnapshot = { epoch: pending.epoch };
       await this.saveSpaceState(state);
-      await this.publishEpochFullSnapshot(spaceId, state, pending.epoch);
+      await this.publishEpochFullSnapshot(spaceId, state, pending.epoch, this.stopController?.signal);
     }
   }
 
@@ -1065,6 +1224,9 @@ export class PersonalSyncEngine {
       this.loops.delete(spaceId);
       if (loop) await loop.catch(() => undefined);
       this.spaces.delete(spaceId);
+      this.observedRemoteHeads.delete(spaceId);
+      this.conflictBackoffAttempts.delete(spaceId);
+      this.reruns.delete(spaceId);
       await rm(join(this.stateDir, 'spaces', spaceId), { recursive: true, force: true });
       return;
     }
@@ -1501,26 +1663,86 @@ export class PersonalSyncEngine {
     return { externalAssets: [...byPath.values()], missingDependencies };
   }
 
-  private async catchUpRemote(spaceId: string, state: SpaceState): Promise<boolean> {
+  private applyCommitOps(target: Units, ops: readonly CommitOp[] | undefined): void {
+    for (const op of ops ?? []) {
+      if (op.op === 'delete') {
+        target.delete(op.id);
+      } else if (op.unit) {
+        const restored = deserializedUnits({ [op.id]: op.unit as never }).get(op.id);
+        if (restored) target.set(op.id, restored);
+      }
+    }
+  }
+
+  private async catchUpRemote(spaceId: string, state: SpaceState, signal?: AbortSignal): Promise<boolean> {
     const { client, vaultId } = this.requireClient();
     let changed = false;
     for (;;) {
-      const { commits, headSeq } = await client.getCommits(vaultId, spaceId, state.headSeq, 0);
+      if (signal?.aborted) return changed;
+      const { commits, headSeq } = signal === undefined
+        ? await client.getCommits(vaultId, spaceId, state.headSeq, 0)
+        : await client.getCommits(vaultId, spaceId, state.headSeq, 0, signal);
+      if (signal?.aborted) return changed;
+      if (typeof headSeq === 'number') this.recordObservedRemoteHead(spaceId, Math.max(state.headSeq, headSeq));
       if (commits.length === 0) {
-        if (headSeq > state.headSeq && state.lastError !== 'undecryptable_commit_gap') {
-          state.headSeq = headSeq;
+        if (typeof headSeq === 'number' && headSeq > state.headSeq) {
+          this.logWarn(`space ${spaceId}: missing commit seq ${state.headSeq + 1}${headSeq > state.headSeq + 1 ? `..${headSeq}` : ''}; holding headSeq at ${state.headSeq}`);
+          state.lastError = 'undecryptable_commit_gap';
         }
         return changed;
       }
       const ordered = [...commits].toSorted((a, b) => (typeof a['seq'] === 'number' ? a['seq'] : 0) - (typeof b['seq'] === 'number' ? b['seq'] : 0));
+      const maxCommitSeq = ordered.reduce((max, commit) => Math.max(max, typeof commit['seq'] === 'number' ? commit['seq'] : 0), 0);
+      this.recordObservedRemoteHead(spaceId, Math.max(state.headSeq, typeof headSeq === 'number' ? headSeq : 0, maxCommitSeq));
       let workingRemote = deserializedUnits(state.remote as Record<string, never>);
       let committedRemote = deserializedUnits(state.remote as Record<string, never>);
       let committedSeq = state.headSeq;
+      let expectedSeq = state.headSeq + 1;
       let blockedByGap = false;
       let skippedCount = 0;
+      let stagedSnapshot: {
+        snapshotId: string;
+        batchCount: number;
+        receivedBatches: Set<number>;
+        lastSeq: number;
+        units: Units;
+      } | undefined = state.pendingSnapshot
+        ? {
+          snapshotId: state.pendingSnapshot.snapshotId,
+          batchCount: state.pendingSnapshot.batchCount,
+          receivedBatches: new Set(state.pendingSnapshot.receivedBatches),
+          lastSeq: state.pendingSnapshot.lastSeq,
+          units: deserializedUnits(state.pendingSnapshot.units as Record<string, never>),
+        }
+        : undefined;
+      let committedPendingSnapshot: PendingSnapshotState | undefined = state.pendingSnapshot;
+      const serializeStaged = (): PendingSnapshotState | undefined => (
+        stagedSnapshot === undefined
+          ? undefined
+          : {
+            snapshotId: stagedSnapshot.snapshotId,
+            batchCount: stagedSnapshot.batchCount,
+            receivedBatches: [...stagedSnapshot.receivedBatches].toSorted((a, b) => a - b),
+            lastSeq: stagedSnapshot.lastSeq,
+            units: serializedUnits(stagedSnapshot.units) as Record<string, unknown>,
+          }
+      );
 
       for (const commit of ordered) {
-        const seq = typeof commit['seq'] === 'number' ? commit['seq'] : 0;
+        const rawSeq = commit['seq'];
+        const seq = typeof rawSeq === 'number' && Number.isInteger(rawSeq) ? rawSeq : 0;
+        if (seq <= 0) {
+          blockedByGap = true;
+          skippedCount += 1;
+          continue;
+        }
+        if (seq < expectedSeq) continue;
+        if (seq > expectedSeq) {
+          blockedByGap = true;
+          skippedCount += seq - expectedSeq;
+          this.logWarn(`space ${spaceId}: missing commit seq ${expectedSeq}${seq - 1 > expectedSeq ? `..${seq - 1}` : ''}; holding headSeq at ${committedSeq}`);
+        }
+        expectedSeq = seq + 1;
         const epoch = typeof commit['epoch'] === 'number' ? commit['epoch'] : 1;
         const box = commit['ciphertext'] as AesGcmBox | undefined;
         if (!box || typeof box['ciphertextBase64'] !== 'string') {
@@ -1537,53 +1759,114 @@ export class PersonalSyncEngine {
           skippedCount += 1;
           continue;
         }
+        const hasSnapshotMeta = payload.snapshotId !== undefined
+          || payload.snapshotBatchCount !== undefined
+          || payload.snapshotBatchIndex !== undefined;
+        if (hasSnapshotMeta) {
+          const validMeta = typeof payload.snapshotId === 'string'
+            && payload.snapshotId.length > 0
+            && typeof payload.snapshotBatchCount === 'number'
+            && Number.isInteger(payload.snapshotBatchCount)
+            && payload.snapshotBatchCount >= 1
+            && typeof payload.snapshotBatchIndex === 'number'
+            && Number.isInteger(payload.snapshotBatchIndex)
+            && payload.snapshotBatchIndex >= 0
+            && payload.snapshotBatchIndex < payload.snapshotBatchCount;
+          if (!validMeta) {
+            blockedByGap = true;
+            skippedCount += 1;
+            continue;
+          }
+          const batchCount = payload.snapshotBatchCount!;
+          const batchIndex = payload.snapshotBatchIndex!;
+          const snapshotId = payload.snapshotId!;
+          if (batchIndex === 0) {
+            stagedSnapshot = {
+              snapshotId,
+              batchCount,
+              receivedBatches: new Set([0]),
+              lastSeq: seq,
+              units: new Map(),
+            };
+            this.applyCommitOps(stagedSnapshot.units, payload.ops);
+          } else if (
+            stagedSnapshot !== undefined
+            && stagedSnapshot.snapshotId === snapshotId
+            && stagedSnapshot.batchCount === batchCount
+            && seq === stagedSnapshot.lastSeq + 1
+          ) {
+            stagedSnapshot.receivedBatches.add(batchIndex);
+            stagedSnapshot.lastSeq = seq;
+            this.applyCommitOps(stagedSnapshot.units, payload.ops);
+          } else {
+            stagedSnapshot = undefined;
+          }
+          const complete = stagedSnapshot !== undefined
+            && payload.full === true
+            && batchIndex === batchCount - 1
+            && stagedSnapshot.receivedBatches.size === batchCount;
+          if (complete) {
+            blockedByGap = false;
+            workingRemote = new Map(stagedSnapshot!.units);
+            stagedSnapshot = undefined;
+            committedRemote = new Map(workingRemote);
+            committedPendingSnapshot = undefined;
+            committedSeq = Math.max(committedSeq, seq);
+            changed = true;
+          } else if (!blockedByGap) {
+            committedPendingSnapshot = serializeStaged();
+            committedSeq = Math.max(committedSeq, seq);
+            changed = true;
+          }
+          continue;
+        }
         if (payload.full === true) {
           blockedByGap = false;
+          stagedSnapshot = undefined;
           workingRemote = new Map();
-          for (const op of payload.ops ?? []) {
-            if (op.op === 'delete') workingRemote.delete(op.id);
-            else if (op.unit) {
-              const restored = deserializedUnits({ [op.id]: op.unit as never }).get(op.id);
-              if (restored) workingRemote.set(op.id, restored);
-            }
-          }
+          this.applyCommitOps(workingRemote, payload.ops);
           committedRemote = new Map(workingRemote);
+          committedPendingSnapshot = undefined;
           committedSeq = Math.max(committedSeq, seq);
           changed = true;
           continue;
         }
         if (blockedByGap) {
           this.logWarn(`space ${spaceId}: refusing to apply incremental seq ${seq} across undecryptable commit gap`);
-          state.lastError = 'undecryptable_commit_gap';
-          state.remote = serializedUnits(committedRemote) as Record<string, unknown>;
-          state.headSeq = committedSeq;
-          return changed;
+          skippedCount += 1;
+          continue;
         }
-        for (const op of payload.ops ?? []) {
-          if (op.op === 'delete') {
-            workingRemote.delete(op.id);
-          } else if (op.unit) {
-            const restored = deserializedUnits({ [op.id]: op.unit as never }).get(op.id);
-            if (restored) workingRemote.set(op.id, restored);
-          }
-        }
+        stagedSnapshot = undefined;
+        this.applyCommitOps(workingRemote, payload.ops);
         committedRemote = new Map(workingRemote);
+        committedPendingSnapshot = undefined;
         committedSeq = Math.max(committedSeq, seq);
         changed = true;
       }
 
+      if (!blockedByGap && typeof headSeq === 'number' && headSeq > committedSeq) {
+        this.logWarn(`space ${spaceId}: missing tail commit seq ${committedSeq + 1}${headSeq > committedSeq + 1 ? `..${headSeq}` : ''}; holding headSeq at ${committedSeq}`);
+        blockedByGap = true;
+        skippedCount += headSeq - committedSeq;
+      }
+
       if (blockedByGap) {
-        this.logWarn(`space ${spaceId}: ${skippedCount} undecryptable commit(s) without a subsequent verified full snapshot; holding headSeq at ${committedSeq}`);
+        this.logWarn(`space ${spaceId}: ${skippedCount} undecryptable or missing commit(s) without a subsequent verified full snapshot; holding headSeq at ${committedSeq}`);
         state.lastError = 'undecryptable_commit_gap';
         state.remote = serializedUnits(committedRemote) as Record<string, unknown>;
+        if (committedPendingSnapshot === undefined) delete state.pendingSnapshot;
+        else state.pendingSnapshot = committedPendingSnapshot;
         state.headSeq = committedSeq;
         return changed;
       }
 
       if (state.lastError === 'undecryptable_commit_gap') state.lastError = undefined;
       state.remote = serializedUnits(committedRemote) as Record<string, unknown>;
+      if (committedPendingSnapshot === undefined) delete state.pendingSnapshot;
+      else state.pendingSnapshot = committedPendingSnapshot;
       if (committedSeq > state.headSeq) {
         state.headSeq = committedSeq;
+        this.recordObservedRemoteHead(spaceId, committedSeq);
         changed = true;
       } else {
         return changed;
@@ -1771,19 +2054,82 @@ export class PersonalSyncEngine {
     if (notify) notify();
   }
 
-  private runCycle(spaceId: string): Promise<void> {
+  private runCycle(spaceId: string, context?: CycleRunContext): Promise<CycleOutcome> {
     const existing = this.cycleChains.get(spaceId);
     if (existing) {
-      this.reruns.set(spaceId, true);
+      if (
+        context?.signal?.aborted !== true
+        && (context?.generation === undefined || context.generation === this.runGeneration)
+        && (context?.requireRunning !== true || this.isGenerationActive(context.generation ?? this.runGeneration, context.signal))
+      ) {
+        this.reruns.set(spaceId, true);
+      }
       return existing;
     }
-    const chain = (async () => {
+    const startedRunning = this.running;
+    const startedGeneration = context?.generation ?? this.runGeneration;
+    const signal = context?.signal ?? this.stopController?.signal;
+    const requireRunning = context?.requireRunning === true;
+    const isStopped = (): boolean => {
+      if (signal?.aborted === true) return true;
+      if (this.runGeneration !== startedGeneration) return true;
+      if (requireRunning) return !this.running;
+      return startedRunning && !this.running;
+    };
+    const chain = (async (): Promise<CycleOutcome> => {
+      let lastOutcome: CycleOutcome = {};
+      let immediateConflictReruns = 0;
       do {
+        if (isStopped()) {
+          this.reruns.delete(spaceId);
+          break;
+        }
         this.reruns.delete(spaceId);
         try {
-          await this.cycle(spaceId);
+          const outcome = await this.cycle(spaceId, signal, isStopped);
           this.cycleErrors.delete(spaceId);
+          if (outcome.conflict409) {
+            if (outcome.progressed && !isStopped() && immediateConflictReruns < MAX_IMMEDIATE_CONFLICT_RERUNS) {
+              immediateConflictReruns += 1;
+              this.conflictBackoffAttempts.delete(spaceId);
+              this.reruns.set(spaceId, true);
+              lastOutcome = outcome;
+            } else {
+              const state = this.spaces.get(spaceId);
+              const gapBlocked = state?.lastError === 'undecryptable_commit_gap';
+              if (!gapBlocked && !isStopped()) {
+                const attempts = (this.conflictBackoffAttempts.get(spaceId) ?? 0) + 1;
+                this.conflictBackoffAttempts.set(spaceId, attempts);
+                const conflictBackoffMs = Math.min(
+                  CONFLICT_BACKOFF_BASE_MS * (2 ** Math.min(attempts - 1, 4)),
+                  CONFLICT_BACKOFF_MAX_MS,
+                );
+                const conflictError = 'commit_conflict_retry_pending';
+                this.cycleErrors.set(spaceId, conflictError);
+                if (state) {
+                  state.lastError = conflictError;
+                  await this.saveSpaceState(state).catch(() => undefined);
+                }
+                lastOutcome = { conflict409: true, progressed: false, conflictBackoffMs };
+              } else {
+                this.conflictBackoffAttempts.delete(spaceId);
+                if (gapBlocked && !isStopped()) {
+                  this.cycleErrors.set(spaceId, 'undecryptable_commit_gap');
+                }
+                lastOutcome = outcome;
+              }
+              this.reruns.delete(spaceId);
+              break;
+            }
+          } else {
+            this.conflictBackoffAttempts.delete(spaceId);
+            lastOutcome = outcome;
+          }
         } catch (error) {
+          if (isStopped() || this.isAbortError(error, signal)) {
+            this.reruns.delete(spaceId);
+            break;
+          }
           const message = error instanceof Error ? error.message : String(error);
           this.cycleErrors.set(spaceId, message);
           this.logWarn(`space ${spaceId} cycle failed: ${message}`);
@@ -1792,9 +2138,11 @@ export class PersonalSyncEngine {
             state.lastError = message;
             await this.saveSpaceState(state).catch(() => undefined);
           }
+          this.reruns.delete(spaceId);
           break;
         }
-      } while (this.reruns.get(spaceId) === true);
+      } while (this.reruns.get(spaceId) === true && !isStopped());
+      return lastOutcome;
     })();
     const tracked = chain.finally(() => {
       if (this.cycleChains.get(spaceId) === tracked) this.cycleChains.delete(spaceId);
@@ -1803,28 +2151,34 @@ export class PersonalSyncEngine {
     return tracked;
   }
 
-  private async cycle(spaceId: string): Promise<void> {
-    if (!this.isSpaceConfirmed(spaceId)) return;
+  private async cycle(spaceId: string, signal?: AbortSignal, isStopped?: () => boolean): Promise<CycleOutcome> {
+    if (isStopped?.() || !this.isSpaceConfirmed(spaceId)) return {};
     const spaceHome = await this.resolveSpaceHome(spaceId);
+    if (isStopped?.()) return {};
     const state = await this.loadSpaceState(spaceId);
-    if (state.paused) return;
+    if (isStopped?.() || state.paused) return {};
     try {
-      await this.refreshMembership();
+      await this.refreshMembership(signal);
     } catch (error) {
+      if (this.isAbortError(error, signal) || isStopped?.()) return {};
       if (error instanceof StoreRequestError && error.code === 'DEVICE_REVOKED') {
         state.lastError = 'device_revoked';
         state.paused = true;
         await this.saveSpaceState(state);
-        return;
+        return {};
       }
       throw error;
     }
-    await this.catchUpRemote(spaceId, state);
-    if (state.pendingEpochSnapshot !== undefined) {
-      await this.publishEpochFullSnapshot(spaceId, state, state.pendingEpochSnapshot.epoch);
+    if (isStopped?.()) return {};
+    await this.catchUpRemote(spaceId, state, signal);
+    if (isStopped?.()) return {};
+    if (state.pendingEpochSnapshot !== undefined && state.lastError !== 'undecryptable_commit_gap') {
+      await this.publishEpochFullSnapshot(spaceId, state, state.pendingEpochSnapshot.epoch, signal);
     }
+    if (isStopped?.()) return {};
 
     const plan = await this.planSpaceSync(spaceId, spaceHome, state);
+    if (isStopped?.()) return {};
     const { baseUnits, remoteUnits, allIds, ops, apply, applyDeletes, mergedUploads, frozenPaths, localOnly } = plan;
     const availability = this.stateAvailability(state);
     const { pinned, disabled } = this.stateOverrides(state);
@@ -1954,17 +2308,22 @@ export class PersonalSyncEngine {
     }
     state.missingDependencies = missingDependencies;
 
-    if (ops.length > 0) {
+    if (ops.length > 0 && state.lastError !== 'undecryptable_commit_gap') {
+      if (isStopped?.()) return {};
       const { client, vaultId } = this.requireClient();
       const epoch = Math.max(...(this.spaceKeys.get(spaceId)?.keys() ?? [1]));
       const batches = chunkCommitOps(ops);
       for (const batch of batches) {
+        if (isStopped?.()) return {};
         const payload: CommitPayload = { format: 'kiki.personal-sync-commit.v1', spaceId, baseSeq: state.headSeq, ops: batch };
         const box = sealSpacePayload(this.spaceKey(spaceId), Buffer.from(JSON.stringify(payload), 'utf8'));
         try {
-          const result = await client.postCommit(vaultId, spaceId, { expectedHeadSeq: state.headSeq, epoch, ciphertext: box });
+          const result = signal === undefined
+            ? await client.postCommit(vaultId, spaceId, { expectedHeadSeq: state.headSeq, epoch, ciphertext: box })
+            : await client.postCommit(vaultId, spaceId, { expectedHeadSeq: state.headSeq, epoch, ciphertext: box }, signal);
           state.uploadedSeq = Math.max(state.uploadedSeq, result.seq);
           state.headSeq = Math.max(state.headSeq, result.seq);
+          this.recordObservedRemoteHead(spaceId, state.headSeq);
           for (const op of batch) {
             const unit = mergedUploads.get(op.id);
             if (unit !== undefined) {
@@ -1977,14 +2336,36 @@ export class PersonalSyncEngine {
           }
           state.remote = serializedUnits(remoteUnits) as Record<string, unknown>;
         } catch (error) {
+          if (this.isAbortError(error, signal) || isStopped?.()) return {};
           if (error instanceof StoreRequestError && error.status === 409) {
             state.base = serializedUnits(baseUnits) as Record<string, unknown>;
             state.localOnly = [...localOnly];
             state.conflicts = conflicts;
             state.importedMemoryIds = [...importedMemoryIds];
             await this.saveSpaceState(state);
-            this.reruns.set(spaceId, true);
-            return;
+            if (isStopped?.()) return { conflict409: true, progressed: false };
+            const beforeHead = state.headSeq;
+            const beforeEpoch = this.latestSpaceEpoch(spaceId);
+            try {
+              await this.refreshMembership(signal);
+            } catch (refreshError) {
+              if (this.isAbortError(refreshError, signal) || isStopped?.()) {
+                return { conflict409: true, progressed: false };
+              }
+              if (refreshError instanceof StoreRequestError && refreshError.code === 'DEVICE_REVOKED') {
+                state.lastError = 'device_revoked';
+                state.paused = true;
+                await this.saveSpaceState(state);
+                return { conflict409: true, progressed: false };
+              }
+              throw refreshError;
+            }
+            if (isStopped?.()) return { conflict409: true, progressed: false };
+            await this.catchUpRemote(spaceId, state, signal);
+            await this.saveSpaceState(state);
+            const progressed = state.lastError !== 'undecryptable_commit_gap'
+              && (state.headSeq > beforeHead || this.latestSpaceEpoch(spaceId) > beforeEpoch);
+            return { conflict409: true, progressed };
           }
           if (error instanceof StoreRequestError && error.status === 413) {
             this.logWarn(`space ${spaceId}: commit batch rejected as too large`);
@@ -2041,11 +2422,15 @@ export class PersonalSyncEngine {
       state.lastError = `apply_failed:${[...failedIds].slice(0, 4).join(',')}`;
     }
     await this.saveSpaceState(state);
-    await this.pushStatusSnapshot();
+    if (!isStopped?.()) await this.pushStatusSnapshot(signal);
+    if (ops.length > 0 && state.lastError === 'undecryptable_commit_gap') {
+      return { uploadBlockedByGap: true };
+    }
+    return {};
   }
 
-  private async pushStatusSnapshot(): Promise<void> {
-    if (!this.client || !this.device?.vaultId) return;
+  private async pushStatusSnapshot(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted || !this.client || !this.device?.vaultId) return;
     try {
       const spaces: Record<string, unknown> = {};
       for (const [spaceId, state] of this.spaces) {
@@ -2062,7 +2447,8 @@ export class PersonalSyncEngine {
       const firstSpace = [...this.spaceKeys.keys()][0];
       if (!firstSpace) return;
       const box = sealSpacePayload(this.spaceKey(firstSpace), Buffer.from(JSON.stringify(snapshot), 'utf8'));
-      await this.client.putStatus(this.device.vaultId, this.device.deviceId, { encrypted: box });
+      if (signal === undefined) await this.client.putStatus(this.device.vaultId, this.device.deviceId, { encrypted: box });
+      else await this.client.putStatus(this.device.vaultId, this.device.deviceId, { encrypted: box }, signal);
     } catch {
     }
   }
@@ -2311,16 +2697,17 @@ export class PersonalSyncEngine {
     return (await client.getCommand(vaultId, commandId)).command;
   }
 
-  private async processCommands(): Promise<void> {
-    if (!this.client || !this.device?.vaultId || (this.device.joinPhase ?? 'joined') !== 'joined') return;
+  private async processCommands(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted || !this.client || !this.device?.vaultId || (this.device.joinPhase ?? 'joined') !== 'joined') return;
     const { client, vaultId } = this.requireClient();
     let commands: Record<string, unknown>[] = [];
     try {
-      commands = (await client.listCommands(vaultId)).commands;
+      commands = (signal === undefined ? await client.listCommands(vaultId) : await client.listCommands(vaultId, signal)).commands;
     } catch {
       return;
     }
     for (const command of commands) {
+      if (signal?.aborted) return;
       const id = str(command['commandId']);
       if (!id) continue;
       const acks = isRecord(command['acks']) ? command['acks'] : {};
@@ -2329,7 +2716,7 @@ export class PersonalSyncEngine {
       if (outerTargets !== undefined && !outerTargets.includes(this.device.deviceId)) continue;
       const expired = Date.parse(str(command['expiresAt'])) < Date.now();
       if (expired) {
-        await client.ackCommand(vaultId, id, 'offline_not_applied').catch(() => undefined);
+        await (signal === undefined ? client.ackCommand(vaultId, id, 'offline_not_applied') : client.ackCommand(vaultId, id, 'offline_not_applied', signal)).catch(() => undefined);
         continue;
       }
       const spaceId = str(command['spaceId']);
@@ -2341,7 +2728,7 @@ export class PersonalSyncEngine {
         tagBase64: str(payload['tagBase64']),
       };
       if (!box.ciphertextBase64) {
-        await client.ackCommand(vaultId, id, 'offline_not_applied').catch(() => undefined);
+        await (signal === undefined ? client.ackCommand(vaultId, id, 'offline_not_applied') : client.ackCommand(vaultId, id, 'offline_not_applied', signal)).catch(() => undefined);
         continue;
       }
       let ops: Record<string, unknown>[];
@@ -2363,7 +2750,7 @@ export class PersonalSyncEngine {
         innerTargets = isRecord(decoded) && Array.isArray(decoded['targetDeviceIds']) ? decoded['targetDeviceIds'].map(String) : undefined;
       } catch (error) {
         this.logWarn(`command ${id}: cannot decrypt for space ${spaceId}: ${error instanceof Error ? error.message : String(error)}`);
-        await client.ackCommand(vaultId, id, 'offline_not_applied').catch(() => undefined);
+        await (signal === undefined ? client.ackCommand(vaultId, id, 'offline_not_applied') : client.ackCommand(vaultId, id, 'offline_not_applied', signal)).catch(() => undefined);
         continue;
       }
       if (innerTargets !== undefined && !innerTargets.includes(this.device.deviceId)) continue;
@@ -2397,7 +2784,8 @@ export class PersonalSyncEngine {
         }
         state.overrides = { pinned, disabled, modelOverrides };
         await this.saveSpaceState(state);
-        await client.ackCommand(vaultId, id, result).catch(() => undefined);
+        if (signal?.aborted) return;
+        await (signal === undefined ? client.ackCommand(vaultId, id, result) : client.ackCommand(vaultId, id, result, signal)).catch(() => undefined);
         this.kick(spaceId);
       } catch (error) {
         this.logWarn(`command ${id} processing failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -2512,13 +2900,14 @@ export class PersonalSyncEngine {
     });
   }
 
-  private async pullCredentials(): Promise<void> {
-    if (!this.client || !this.device?.vaultId || (this.device.joinPhase ?? 'joined') !== 'joined') return;
+  private async pullCredentials(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted || !this.client || !this.device?.vaultId || (this.device.joinPhase ?? 'joined') !== 'joined') return;
     const identity = await this.readX25519Identity();
-    if (!identity) return;
+    if (signal?.aborted || !identity) return;
     await this.loadCredentialRevisions();
+    if (signal?.aborted) return;
     const membership = this.membershipCache ?? await this.loadTrustAnchor();
-    if (!membership) return;
+    if (signal?.aborted || !membership) return;
     try {
       const { dirty, appliedAny } = await pullVerifiedCredentials({
         homeDir: this.deps.homeDir,
@@ -2532,11 +2921,14 @@ export class PersonalSyncEngine {
         knownGrantVersions: this.knownCredentialGrantVersions,
         createError: PersonalSyncError,
         logWarn: (msg) => { this.logWarn(msg); },
+        signal,
       });
+      if (signal?.aborted) return;
       this.credentialError = undefined;
       if (dirty) await this.saveCredentialRevisions();
-      if (appliedAny && this.deps.reloadLive) await this.deps.reloadLive();
+      if (appliedAny && this.deps.reloadLive && !signal?.aborted) await this.deps.reloadLive();
     } catch (error) {
+      if (this.isAbortError(error, signal)) return;
       if (error instanceof StoreRequestError) {
         this.logWarn(`pullCredentials store error: ${error.message}`);
         return;
@@ -2674,31 +3066,82 @@ export class PersonalSyncEngine {
   }
 
   async syncNow(spaceId?: string): Promise<void> {
-    if (this.startReady !== undefined) await this.startReady;
-    await this.ensureClientLoaded();
-    const ids = spaceId !== undefined ? [spaceId] : [...this.loopSpaceIds()];
-    if (ids.length === 0) {
-      throw new PersonalSyncError('NOT_CONFIRMED', 'No confirmed sync spaces on this device');
-    }
-    for (const id of ids) this.assertSpaceConfirmed(id);
-    const errors: string[] = [];
-    for (const id of ids) {
-      await this.runCycle(id);
-      while (this.cycleChains.get(id) !== undefined) {
-        await this.cycleChains.get(id);
+    const startedRunning = this.running;
+    const generation = this.runGeneration;
+    const controller = new AbortController();
+    const stopSignal = this.stopController?.signal;
+    const onStop = () => {
+      controller.abort(stopSignal?.reason ?? new Error('PersonalSyncEngine stopped'));
+    };
+    if (stopSignal?.aborted) onStop();
+    else stopSignal?.addEventListener('abort', onStop, { once: true });
+    this.manualControllers.add(controller);
+    const signal = controller.signal;
+    const isStopped = (): boolean => (
+      signal.aborted
+      || this.runGeneration !== generation
+      || (startedRunning && !this.running)
+    );
+    const throwIfStopped = (): void => {
+      if (isStopped()) throw new PersonalSyncError('SYNC_FAILED', 'sync aborted: engine stopped');
+    };
+    let flight: Promise<void> | undefined;
+    flight = (async () => {
+      try {
+        if (this.startReady !== undefined) {
+          await this.awaitWithAbort(this.startReady, signal);
+        }
+        throwIfStopped();
+        await this.ensureClientLoaded();
+        throwIfStopped();
+        const ids = spaceId !== undefined ? [spaceId] : [...this.loopSpaceIds()];
+        if (ids.length === 0) {
+          throw new PersonalSyncError('NOT_CONFIRMED', 'No confirmed sync spaces on this device');
+        }
+        for (const id of ids) this.assertSpaceConfirmed(id);
+        const errors: string[] = [];
+        for (const id of ids) {
+          throwIfStopped();
+          let outcome = await this.runCycle(id, { generation, signal, requireRunning: startedRunning });
+          throwIfStopped();
+          while (this.cycleChains.get(id) !== undefined) {
+            throwIfStopped();
+            outcome = await this.cycleChains.get(id)!;
+            throwIfStopped();
+          }
+          const error = this.cycleErrors.get(id);
+          if (error) {
+            errors.push(`${id}: ${error}`);
+          } else if (outcome.conflict409 && !outcome.progressed) {
+            errors.push(`${id}: ${this.spaces.get(id)?.lastError ?? 'commit_conflict_retry_pending'}`);
+          } else if (outcome.uploadBlockedByGap) {
+            errors.push(`${id}: undecryptable_commit_gap`);
+          }
+        }
+        throwIfStopped();
+        try {
+          await this.pullCredentials(signal);
+        } catch (error) {
+          if (this.isAbortError(error, signal) || isStopped()) {
+            throw new PersonalSyncError('SYNC_FAILED', 'sync aborted: engine stopped', { cause: error });
+          }
+          errors.push(`credentials: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        throwIfStopped();
+        await this.processCommands(signal).catch((error) => {
+          if (this.isAbortError(error, signal) || isStopped()) return;
+          this.logWarn(`processCommands failed during syncNow: ${error instanceof Error ? error.message : String(error)}`);
+        });
+        throwIfStopped();
+        if (errors.length > 0) throw new PersonalSyncError('SYNC_FAILED', `sync failed: ${errors.join('; ')}`);
+      } finally {
+        stopSignal?.removeEventListener('abort', onStop);
+        this.manualControllers.delete(controller);
+        if (flight !== undefined) this.manualFlights.delete(flight);
       }
-      const error = this.cycleErrors.get(id);
-      if (error) errors.push(`${id}: ${error}`);
-    }
-    try {
-      await this.pullCredentials();
-    } catch (error) {
-      errors.push(`credentials: ${error instanceof Error ? error.message : String(error)}`);
-    }
-    await this.processCommands().catch((error) => {
-      this.logWarn(`processCommands failed during syncNow: ${error instanceof Error ? error.message : String(error)}`);
-    });
-    if (errors.length > 0) throw new PersonalSyncError('SYNC_FAILED', `sync failed: ${errors.join('; ')}`);
+    })();
+    this.manualFlights.add(flight);
+    return flight;
   }
 
   private *loopSpaceIds(): Generator<string> {
@@ -2707,38 +3150,88 @@ export class PersonalSyncEngine {
   }
 
   async start(): Promise<void> {
+    if (this.startFlight !== undefined) return this.startFlight;
     if (this.running) return;
-    const device = await this.ensureClientLoaded();
-    if (!device?.vaultId || !device.storeUrl) return;
-    const anchor = await this.loadTrustAnchor();
-    if (anchor) this.membershipCache = anchor;
-    const phase = device.joinPhase ?? 'joined';
-    if (phase !== 'joined') {
-      this.logWarn(`device join phase is ${phase}; store client restored and sync loops stay off until join completes`);
-      return;
-    }
+    const generation = ++this.runGeneration;
+    const controller = new AbortController();
+    this.stopController = controller;
+    const signal = controller.signal;
     this.running = true;
-    await this.restorePersistedSpaces(device);
-    this.startReady = this.refreshMembership().then(() => undefined).catch((error) => {
-      this.logWarn(`initial membership refresh failed: ${error instanceof Error ? error.message : String(error)}`);
-    });
-    await this.startReady;
-    await this.startWatcher();
-    this.reconcileTimer = setInterval(() => {
-      for (const spaceId of this.loopSpaceIds()) void this.runCycle(spaceId);
-      void this.pullCredentials().catch((error) => {
-        this.logWarn(`scheduled pullCredentials failed: ${error instanceof Error ? error.message : String(error)}`);
-      });
-      void this.processCommands().catch((error) => {
-        this.logWarn(`scheduled processCommands failed: ${error instanceof Error ? error.message : String(error)}`);
-      });
-    }, RECONCILE_MS);
-    this.reconcileTimer.unref();
-    for (const spaceId of this.loopSpaceIds()) {
-      if (!this.loops.has(spaceId)) {
-        this.loops.set(spaceId, this.runLoop(spaceId));
+    let flight: Promise<void> | undefined;
+    flight = (async () => {
+      try {
+        const device = await this.ensureClientLoaded();
+        if (!this.isGenerationActive(generation, signal)) return;
+        if (!device?.vaultId || !device.storeUrl) {
+          this.deactivateGeneration(generation, controller);
+          return;
+        }
+        const anchor = await this.loadTrustAnchor();
+        if (!this.isGenerationActive(generation, signal)) return;
+        if (anchor) this.membershipCache = anchor;
+        const phase = device.joinPhase ?? 'joined';
+        if (phase !== 'joined') {
+          this.logWarn(`device join phase is ${phase}; store client restored and sync loops stay off until join completes`);
+          this.deactivateGeneration(generation, controller);
+          return;
+        }
+        await this.restorePersistedSpaces(device);
+        if (!this.isGenerationActive(generation, signal)) return;
+        const ready = this.refreshMembership(signal).then(() => undefined).catch((error) => {
+          if (this.isAbortError(error, signal) || !this.isGenerationActive(generation, signal)) return;
+          this.logWarn(`initial membership refresh failed: ${error instanceof Error ? error.message : String(error)}`);
+        });
+        this.startReady = ready;
+        await ready;
+        if (!this.isGenerationActive(generation, signal)) return;
+        await this.startWatcher(generation, signal);
+        if (!this.isGenerationActive(generation, signal)) {
+          await this.disposeWatchers(generation);
+          return;
+        }
+        if (this.reconcileTimer !== undefined) {
+          clearInterval(this.reconcileTimer);
+          this.reconcileTimer = undefined;
+        }
+        const timer = setInterval(() => {
+          if (!this.isGenerationActive(generation, signal)) return;
+          for (const spaceId of this.loopSpaceIds()) {
+            if (!this.isGenerationActive(generation, signal)) return;
+            void this.runCycle(spaceId, { generation, signal, requireRunning: true });
+          }
+          if (!this.isGenerationActive(generation, signal)) return;
+          void this.pullCredentials(signal).catch((error) => {
+            if (this.isAbortError(error, signal) || !this.isGenerationActive(generation, signal)) return;
+            this.logWarn(`scheduled pullCredentials failed: ${error instanceof Error ? error.message : String(error)}`);
+          });
+          if (!this.isGenerationActive(generation, signal)) return;
+          void this.processCommands(signal).catch((error) => {
+            if (this.isAbortError(error, signal) || !this.isGenerationActive(generation, signal)) return;
+            this.logWarn(`scheduled processCommands failed: ${error instanceof Error ? error.message : String(error)}`);
+          });
+        }, RECONCILE_MS);
+        timer.unref();
+        this.reconcileTimer = timer;
+        for (const spaceId of this.loopSpaceIds()) {
+          if (!this.isGenerationActive(generation, signal)) break;
+          if (!this.loops.has(spaceId)) {
+            const loop = this.runLoop(spaceId, generation, signal).finally(() => {
+              if (this.loops.get(spaceId) === loop) this.loops.delete(spaceId);
+            });
+            this.loops.set(spaceId, loop);
+          }
+        }
+      } catch (error) {
+        if (this.runGeneration === generation) {
+          this.deactivateGeneration(generation, controller);
+        }
+        throw error;
+      } finally {
+        if (this.startFlight === flight) this.startFlight = undefined;
       }
-    }
+    })();
+    this.startFlight = flight;
+    return flight;
   }
 
   private async restorePersistedSpaces(device: DeviceState): Promise<void> {
@@ -2748,83 +3241,148 @@ export class PersonalSyncEngine {
     }
   }
 
-  private async runLoop(spaceId: string): Promise<void> {
-    while (this.running && this.isSpaceConfirmed(spaceId)) {
+  private async runLoop(
+    spaceId: string,
+    generation = this.runGeneration,
+    signal = this.stopController?.signal,
+  ): Promise<void> {
+    let gapBackoffMs = GAP_BACKOFF_BASE_MS;
+    while (this.isGenerationActive(generation, signal) && this.isSpaceConfirmed(spaceId)) {
       let aborter: AbortController | undefined;
+      const onStop = () => aborter?.abort(signal?.reason);
       try {
-        await this.runCycle(spaceId);
-        await this.pullCredentials().catch((error) => {
+        const outcome = await this.runCycle(spaceId, { generation, signal, requireRunning: true });
+        if (!this.isGenerationActive(generation, signal) || !this.isSpaceConfirmed(spaceId)) break;
+        await this.pullCredentials(signal).catch((error) => {
+          if (this.isAbortError(error, signal) || !this.isGenerationActive(generation, signal)) return;
           this.logWarn(`loop pullCredentials failed: ${error instanceof Error ? error.message : String(error)}`);
         });
-        await this.processCommands();
-        if (!this.device?.vaultId || !this.client || !this.isSpaceConfirmed(spaceId)) break;
+        if (!this.isGenerationActive(generation, signal) || !this.isSpaceConfirmed(spaceId)) break;
+        await this.processCommands(signal);
+        if (!this.isGenerationActive(generation, signal) || !this.device?.vaultId || !this.client || !this.isSpaceConfirmed(spaceId)) break;
         const state = await this.loadSpaceState(spaceId);
+        if (!this.isGenerationActive(generation, signal) || !this.isSpaceConfirmed(spaceId)) break;
         if (state.paused) {
-          await this.waitKickOrTimeout(spaceId, RECONCILE_MS);
+          await this.waitKickOrTimeout(spaceId, RECONCILE_MS, signal);
           continue;
         }
+        if (outcome.conflictBackoffMs !== undefined && outcome.conflictBackoffMs > 0) {
+          await this.waitKickOrTimeout(spaceId, outcome.conflictBackoffMs, signal);
+          continue;
+        }
+        const gapBlocked = state.lastError === 'undecryptable_commit_gap';
+        if (!gapBlocked) gapBackoffMs = GAP_BACKOFF_BASE_MS;
+        const pollSince = Math.max(state.headSeq, this.observedRemoteHeads.get(spaceId) ?? 0);
         aborter = new AbortController();
+        if (!this.isGenerationActive(generation, signal)) break;
+        signal?.addEventListener('abort', onStop, { once: true });
         this.pollAborters.set(spaceId, aborter);
+        const pollStartedAt = Date.now();
+        let pollResult: { commits: Record<string, unknown>[]; headSeq: number; timeout?: boolean };
         try {
-          await this.client.getCommits(this.device.vaultId, spaceId, state.headSeq, POLL_WAIT_MS, aborter.signal);
+          pollResult = await this.client.getCommits(this.device.vaultId, spaceId, pollSince, POLL_WAIT_MS, aborter.signal);
         } finally {
+          signal?.removeEventListener('abort', onStop);
           if (this.pollAborters.get(spaceId) === aborter) this.pollAborters.delete(spaceId);
         }
+        if (!this.isGenerationActive(generation, signal) || !this.isSpaceConfirmed(spaceId)) break;
+        const pollHead = typeof pollResult.headSeq === 'number' ? pollResult.headSeq : pollSince;
+        if (pollHead > pollSince || pollResult.commits.length > 0) {
+          this.recordObservedRemoteHead(spaceId, Math.max(pollHead, pollSince));
+          gapBackoffMs = GAP_BACKOFF_BASE_MS;
+          continue;
+        }
+        if (gapBlocked) {
+          const elapsed = Date.now() - pollStartedAt;
+          const remainingBackoffMs = Math.max(0, gapBackoffMs - elapsed);
+          gapBackoffMs = Math.min(gapBackoffMs * 2, POLL_WAIT_MS);
+          if (remainingBackoffMs > 0) {
+            await this.waitKickOrTimeout(spaceId, remainingBackoffMs, signal);
+          }
+        }
       } catch (error) {
-        if (!this.running) break;
-        if (aborter?.signal.aborted === true || (error instanceof Error && error.name === 'AbortError')) continue;
+        signal?.removeEventListener('abort', onStop);
+        if (!this.isGenerationActive(generation, signal)) break;
+        if (aborter?.signal.aborted === true || this.isAbortError(error)) continue;
         this.logWarn(`space ${spaceId} loop error: ${error instanceof Error ? error.message : String(error)}`);
-        await this.waitKickOrTimeout(spaceId, 5_000);
+        await this.waitKickOrTimeout(spaceId, 5_000, signal);
       }
     }
   }
 
-  private waitKickOrTimeout(spaceId: string, ms: number): Promise<void> {
+  private waitKickOrTimeout(spaceId: string, ms: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.resolve();
     return new Promise((resolvePromise) => {
-      const timer = setTimeout(() => {
-        this.kicks.delete(spaceId);
-        resolvePromise();
-      }, ms);
-      timer.unref();
-      this.kicks.set(spaceId, () => {
+      const finish = () => {
         clearTimeout(timer);
-        this.kicks.delete(spaceId);
+        signal?.removeEventListener('abort', finish);
+        if (this.kicks.get(spaceId) === finish) this.kicks.delete(spaceId);
         resolvePromise();
-      });
+      };
+      const timer = setTimeout(finish, ms);
+      timer.unref();
+      signal?.addEventListener('abort', finish, { once: true });
+      this.kicks.set(spaceId, finish);
     });
   }
 
-  private async startWatcher(): Promise<void> {
+  private async startWatcher(generation: number, signal: AbortSignal): Promise<void> {
     const watchService = this.deps.watchService;
-    if (!watchService) return;
+    if (!watchService || !this.isGenerationActive(generation, signal)) return;
     const watchTargets = ['agents', 'personas', 'prompts', 'recipes', 'skills', 'store/recipes', 'personal-sync/supplements'];
     for (const spaceId of this.loopSpaceIds()) {
+      if (!this.isGenerationActive(generation, signal)) {
+        await this.disposeWatchers(generation);
+        return;
+      }
       let home: string;
       try {
         home = await this.resolveSpaceHome(spaceId);
       } catch {
         continue;
       }
+      if (!this.isGenerationActive(generation, signal)) {
+        await this.disposeWatchers(generation);
+        return;
+      }
       let debounce: NodeJS.Timeout | undefined;
       const onChange = () => {
-        if (debounce) clearTimeout(debounce);
+        if (!this.isGenerationActive(generation, signal)) return;
+        if (debounce) {
+          clearTimeout(debounce);
+          this.watchDebounceTimers.delete(debounce);
+        }
         debounce = setTimeout(() => {
+          if (debounce) this.watchDebounceTimers.delete(debounce);
+          debounce = undefined;
+          if (!this.isGenerationActive(generation, signal)) return;
           this.kick(spaceId);
         }, WATCH_DEBOUNCE_MS);
         debounce.unref();
+        this.watchDebounceTimers.set(debounce, generation);
       };
       try {
         for (const rel of watchTargets) {
+          if (!this.isGenerationActive(generation, signal)) {
+            await this.disposeWatchers(generation);
+            return;
+          }
           const handle = watchService.watch(join(home, rel), { recursive: true });
-          handle.onDidChange(() => onChange());
+          handle.onDidChange(() => { onChange(); });
           this.watchers.push(handle);
+          this.watcherGenerations.set(handle, generation);
+        }
+        if (!this.isGenerationActive(generation, signal)) {
+          await this.disposeWatchers(generation);
+          return;
         }
         const configHandle = watchService.watch(home, {
           recursive: false,
           ignored: (path) => !/(?:^|[\\/])(?:config\.toml|config\.(?:win32|darwin|linux)\.toml|mcp\.json|AGENTS\.md|SYSTEM\.md|extensions\.toml)$/.test(path),
         });
-        configHandle.onDidChange(() => onChange());
+        configHandle.onDidChange(() => { onChange(); });
         this.watchers.push(configHandle);
+        this.watcherGenerations.set(configHandle, generation);
       } catch (error) {
         this.logWarn(`fs watch setup failed for ${spaceId}: ${error instanceof Error ? error.message : String(error)}; falling back to periodic reconcile`);
       }
@@ -2832,18 +3390,29 @@ export class PersonalSyncEngine {
   }
 
   async stop(): Promise<void> {
+    this.runGeneration += 1;
     this.running = false;
+    this.startFlight = undefined;
+    this.startReady = undefined;
+    const stopError = new Error('PersonalSyncEngine stopped');
+    const controller = this.stopController;
+    this.stopController = undefined;
+    const manualControllers = [...this.manualControllers];
+    const settled = Promise.allSettled([
+      ...this.loops.values(),
+      ...this.cycleChains.values(),
+      ...this.manualFlights.values(),
+    ]);
+    controller?.abort(stopError);
+    for (const manualController of manualControllers) {
+      manualController.abort(stopError);
+    }
     if (this.reconcileTimer) clearInterval(this.reconcileTimer);
     this.reconcileTimer = undefined;
-    for (const watcher of this.watchers) {
-      try {
-        await watcher.dispose();
-      } catch {
-      }
-    }
-    this.watchers = [];
+    await this.disposeWatchers();
+    this.reruns.clear();
     for (const spaceId of [...this.kicks.keys(), ...this.pollAborters.keys()]) this.kick(spaceId);
-    await Promise.allSettled(this.loops.values());
+    await settled;
     this.loops.clear();
   }
 }

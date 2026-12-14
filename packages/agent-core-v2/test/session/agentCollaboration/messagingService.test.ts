@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readMailboxAuthority } from '#/persistence/backends/sqliteMailbox/authority';
 import { CanonicalMailboxDatabase } from '#/persistence/backends/sqliteMailbox/database';
 import { Event, Emitter } from '#/_base/event';
+import { addUnexpectedErrorListener } from '#/_base/errors/unexpectedError';
 import { SyncDescriptor } from '#/_base/di/descriptors';
 import type { ServiceIdentifier } from '#/_base/di/instantiation';
 import { DisposableStore } from '#/_base/di/lifecycle';
@@ -4151,6 +4152,141 @@ describe('agent collaboration mailbox lifecycle cleanup', () => {
 
     expect(requestIds[0]).toBe(requestIds[1]);
     expect(markUndeliverable).toHaveBeenCalledTimes(1);
+  });
+
+  it('drains accepted discards during shutdown and ignores late delete events after shutdown starts', async () => {
+    const homeDir = tempDir();
+    const { adapter, thread } = rawMailbox(homeDir);
+    const deletedEmitter = new Emitter<SessionDeletedEvent>();
+    const sessions = {
+      _serviceBrand: undefined,
+      onDidArchiveSession: Event.None,
+      onDidDeleteSession: deletedEmitter.event,
+    } as unknown as ISessionManager;
+    const one = await adapter.accept(messageInput('drop-one', 'drain-1'));
+    const two = await adapter.accept({ ...messageInput('keep-two', 'drain-2'), sessionId: 'session-2' });
+
+    let enteredList!: () => void;
+    let releaseList!: () => void;
+    const listEntered = new Promise<void>((resolve) => { enteredList = resolve; });
+    const listGate = new Promise<void>((resolve) => { releaseList = resolve; });
+    const listCalls: string[] = [];
+    let closed = false;
+    let postCloseCalls = 0;
+    const wrappedStore = wrapStore(adapter, {
+      listPendingAgents: async (sessionId, options) => {
+        if (closed) postCloseCalls += 1;
+        listCalls.push(sessionId);
+        if (sessionId === 'session-1') {
+          enteredList();
+          await listGate;
+        }
+        return adapter.listPendingAgents(sessionId, options);
+      },
+    });
+    const unexpected: unknown[] = [];
+    const removeListener = addUnexpectedErrorListener((error) => unexpected.push(error));
+    const cleanup = new AgentCollaborationMailboxCleanup(sessions, wrappedStore);
+    try {
+      deletedEmitter.fire({ sessionId: 'session-1' });
+      await listEntered;
+
+      const shutdownPromise = cleanup.shutdown();
+      deletedEmitter.fire({ sessionId: 'session-2' });
+      releaseList();
+
+      await expect(shutdownPromise).resolves.toEqual({ timedOut: false, pendingSessionIds: [] });
+      expect(listCalls).toEqual(['session-1']);
+
+      const page = await thread.readActivity(
+        { hostId: MAILBOX_HOST_ID, workspaceId: 'session-1', sessionId: 'agent-target' },
+        0,
+        10,
+      );
+      expect(page.activities).toEqual([
+        expect.objectContaining({
+          kind: 'message_undeliverable',
+          messageId: one.message.messageId,
+          reason: 'session deleted',
+        }),
+      ]);
+      const surviving = await adapter.nextQueued('session-2', 'agent-target');
+      expect(surviving?.message.messageId).toBe(two.message.messageId);
+
+      closed = true;
+      await thread.close();
+      deletedEmitter.fire({ sessionId: 'session-3' });
+      await drain();
+      expect(postCloseCalls).toBe(0);
+      expect(unexpected).toEqual([]);
+    } finally {
+      removeListener();
+      await cleanup.dispose();
+    }
+  });
+
+  it('aborts in-flight discards on shutdown timeout without calling a closed store or emitting unexpected errors', async () => {
+    const homeDir = tempDir();
+    const { adapter, thread } = rawMailbox(homeDir);
+    const deletedEmitter = new Emitter<SessionDeletedEvent>();
+    const sessions = {
+      _serviceBrand: undefined,
+      onDidArchiveSession: Event.None,
+      onDidDeleteSession: deletedEmitter.event,
+    } as unknown as ISessionManager;
+    await adapter.accept({ ...messageInput('slow-drop', 'timeout-1'), sessionId: 'session-slow' });
+
+    let enteredTargets!: () => void;
+    const targetsEntered = new Promise<void>((resolve) => { enteredTargets = resolve; });
+    let capturedSignal: AbortSignal | undefined;
+    let storeClosed = false;
+    let callsAfterClose = 0;
+    const originalListTargets = thread.listPendingTargets.bind(thread);
+    const originalClaimNext = thread.claimNext.bind(thread);
+    thread.listPendingTargets = (async (options) => {
+      if (storeClosed) {
+        callsAfterClose += 1;
+        return originalListTargets(options);
+      }
+      capturedSignal = options?.signal;
+      enteredTargets();
+      return new Promise<readonly { hostId: string; workspaceId: string; sessionId: string }[]>((_, reject) => {
+        const signal = options?.signal;
+        if (signal?.aborted) {
+          reject(signal.reason instanceof Error ? signal.reason : new Error('aborted'));
+          return;
+        }
+        signal?.addEventListener('abort', () => {
+          reject(signal.reason instanceof Error ? signal.reason : new Error('aborted'));
+        }, { once: true });
+      });
+    }) as typeof thread.listPendingTargets;
+    thread.claimNext = (async (...args) => {
+      if (storeClosed) callsAfterClose += 1;
+      return originalClaimNext(...args);
+    }) as typeof thread.claimNext;
+
+    const unexpected: unknown[] = [];
+    const removeListener = addUnexpectedErrorListener((error) => unexpected.push(error));
+    const cleanup = new AgentCollaborationMailboxCleanup(sessions, adapter);
+    try {
+      deletedEmitter.fire({ sessionId: 'session-slow' });
+      await targetsEntered;
+
+      const outcome = await cleanup.shutdown({ timeoutMs: 25 });
+      expect(outcome).toEqual({ timedOut: true, pendingSessionIds: ['session-slow'] });
+      expect(capturedSignal?.aborted).toBe(true);
+
+      storeClosed = true;
+      await thread.close();
+      deletedEmitter.fire({ sessionId: 'session-after-close' });
+      await drain();
+      expect(callsAfterClose).toBe(0);
+      expect(unexpected).toEqual([]);
+    } finally {
+      removeListener();
+      await cleanup.dispose();
+    }
   });
 });
 

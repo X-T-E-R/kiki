@@ -91,8 +91,9 @@ export async function verifyMembershipUpdate(params: {
   membership: Record<string, unknown>;
   vaultId: string;
   client: PersonalStoreClient;
+  signal?: AbortSignal;
 }): Promise<void> {
-  const { trusted, membership, vaultId, client } = params;
+  const { trusted, membership, vaultId, client, signal } = params;
   if (trusted === undefined) {
     verifyInitialMembership(membership, vaultId);
     return;
@@ -111,7 +112,9 @@ export async function verifyMembershipUpdate(params: {
     verifyMembershipTransition(trusted, membership);
     return;
   }
-  const { chain } = await client.getMembershipChain(vaultId, prevVersion);
+  const { chain } = signal === undefined
+    ? await client.getMembershipChain(vaultId, prevVersion)
+    : await client.getMembershipChain(vaultId, prevVersion, signal);
   if (!Array.isArray(chain) || chain.length === 0) {
     throw new Error('Membership history chain missing intermediate versions');
   }

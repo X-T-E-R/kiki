@@ -650,7 +650,11 @@ export * from '#/session/subagent/subagentService';
 export * from '#/session/dispatch/index';
 import '#/app/agentProfileCatalog/flag';
 import '#/session/agentCollaboration/configSection';
-import '#/session/agentCollaboration/threadMailboxAdapter';
+export {
+  IAgentCollaborationMailboxCleanup,
+  type AgentCollaborationMailboxCleanupDrainResult,
+  type AgentCollaborationMailboxCleanupShutdownOptions,
+} from '#/session/agentCollaboration/threadMailboxAdapter';
 export * from '#/session/agentCollaboration/messageMailbox';
 export * from '#/session/agentCollaboration/messagingService';
 export * from '#/agent/tools/agent/subagent-task';

@@ -17,7 +17,7 @@ import type { PortableSpaceTree, SpaceUnit, Units } from './treeProjection';
 
 const MAX_ACTIVE_SNAPSHOTS_PER_HOME = 8;
 const MAX_TOTAL_RETAINED_BYTES = 128 * 1024 * 1024;
-const SWEEP_INTERVAL_MS = 30_000;
+export const PREVIEW_SWEEP_INTERVAL_MS = 30_000;
 
 export type PreviewOperationKind = 'new_subscribe' | 'source_update' | 'remove_source';
 
@@ -99,10 +99,20 @@ export class SubscriptionPreviewStore {
   private readonly secretKey = randomBytes(32);
   private readonly snapshots = new Map<string, StoredPreviewSnapshot>();
   private sweepTimer: ReturnType<typeof setInterval> | undefined;
+  private disposed = false;
 
-  constructor(private readonly ttlMs = PORTABLE_SPACE_PREVIEW_TTL_MS) {
-    this.sweepTimer = setInterval(() => this.sweepExpired(), SWEEP_INTERVAL_MS);
-    this.sweepTimer.unref?.();
+  constructor(
+    private readonly ttlMs = PORTABLE_SPACE_PREVIEW_TTL_MS,
+    options?: { readonly autoSweep?: boolean },
+  ) {
+    if (options?.autoSweep !== false) {
+      this.sweepTimer = setInterval(() => this.sweepExpired(), PREVIEW_SWEEP_INTERVAL_MS);
+      this.sweepTimer.unref?.();
+    }
+  }
+
+  get size(): number {
+    return this.snapshots.size;
   }
 
   /** Computes a process-private keyed digest so secret hashes cannot be used as an offline oracle. */
@@ -114,10 +124,16 @@ export class SubscriptionPreviewStore {
   put<T extends StoredPreviewSnapshot>(
     build: (meta: { readonly token: string; readonly createdAt: number; readonly expiresAt: number }) => T,
   ): T {
+    if (this.disposed) {
+      throw portablePreviewExpired('Portable Space preview store has been disposed');
+    }
     const now = Date.now();
     this.sweepExpired(now);
     const token = randomUUID();
     const snapshot = build({ token, createdAt: now, expiresAt: now + this.ttlMs });
+    if (this.disposed) {
+      throw portablePreviewExpired('Portable Space preview store has been disposed');
+    }
     if (snapshot.retainedBytes > MAX_TOTAL_RETAINED_BYTES) {
       throw portableValidationError('Portable Space preview snapshot exceeds maximum retained memory budget');
     }
@@ -132,6 +148,9 @@ export class SubscriptionPreviewStore {
     kind: K,
     homeKey: string,
   ): SnapshotForOperation<K> {
+    if (this.disposed) {
+      throw portablePreviewExpired('Portable Space preview store has been disposed');
+    }
     const now = Date.now();
     this.sweepExpired(now);
     const entry = this.snapshots.get(token);
@@ -147,6 +166,9 @@ export class SubscriptionPreviewStore {
 
   /** Updates cached review state on a live snapshot without renewing its expiry. */
   replace<T extends StoredPreviewSnapshot>(snapshot: T): void {
+    if (this.disposed) {
+      throw portablePreviewExpired('Portable Space preview store has been disposed');
+    }
     const existing = this.snapshots.get(snapshot.token);
     if (existing === undefined || existing.consumed || existing.expiresAt <= Date.now()) {
       throw portablePreviewExpired();
@@ -188,6 +210,7 @@ export class SubscriptionPreviewStore {
 
   /** Releases all retained snapshots and stops the background sweep timer on shutdown. */
   dispose(): void {
+    this.disposed = true;
     if (this.sweepTimer !== undefined) {
       clearInterval(this.sweepTimer);
       this.sweepTimer = undefined;
@@ -198,7 +221,7 @@ export class SubscriptionPreviewStore {
   private evictForBudget(homeKey: string, incomingBytes: number): void {
     const sameHome = [...this.snapshots.values()]
       .filter((entry) => entry.homeKey === homeKey && !entry.inFlight)
-      .sort((a, b) => a.createdAt - b.createdAt);
+      .toSorted((a, b) => a.createdAt - b.createdAt);
     while (sameHome.length >= MAX_ACTIVE_SNAPSHOTS_PER_HOME) {
       const oldest = sameHome.shift()!;
       this.snapshots.delete(oldest.token);
@@ -207,7 +230,7 @@ export class SubscriptionPreviewStore {
     for (const entry of this.snapshots.values()) totalBytes += entry.retainedBytes;
     const allEvictable = [...this.snapshots.values()]
       .filter((entry) => !entry.inFlight)
-      .sort((a, b) => a.createdAt - b.createdAt);
+      .toSorted((a, b) => a.createdAt - b.createdAt);
     while (totalBytes + incomingBytes > MAX_TOTAL_RETAINED_BYTES && allEvictable.length > 0) {
       const oldest = allEvictable.shift()!;
       totalBytes -= oldest.retainedBytes;

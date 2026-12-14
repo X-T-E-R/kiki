@@ -75,10 +75,10 @@ export function createPersonalStoreClient(options: StoreClientOptions) {
   return {
     createVault: (vaultId: string, membership: unknown) =>
       unsignedPost<{ ok: boolean }>(`/v1/vaults/${encodeURIComponent(vaultId)}`, { membership }),
-    getVault: (vaultId: string) =>
-      request<{ membership: Record<string, unknown> }>('GET', `/v1/vaults/${encodeURIComponent(vaultId)}`),
-    getMembershipChain: (vaultId: string, sinceVersion: number) =>
-      request<{ chain: Record<string, unknown>[] }>('GET', `/v1/vaults/${encodeURIComponent(vaultId)}/membership-chain?sinceVersion=${sinceVersion}`),
+    getVault: (vaultId: string, signal?: AbortSignal) =>
+      request<{ membership: Record<string, unknown> }>('GET', `/v1/vaults/${encodeURIComponent(vaultId)}`, undefined, undefined, signal),
+    getMembershipChain: (vaultId: string, sinceVersion: number, signal?: AbortSignal) =>
+      request<{ chain: Record<string, unknown>[] }>('GET', `/v1/vaults/${encodeURIComponent(vaultId)}/membership-chain?sinceVersion=${sinceVersion}`, undefined, undefined, signal),
     putMembership: (vaultId: string, membership: unknown) =>
       request<{ ok: boolean; version: number }>('PUT', `/v1/vaults/${encodeURIComponent(vaultId)}/membership`, { membership }),
     createInvite: (vaultId: string, inviteId: string, sasCode: string, expiresAt?: string) =>
@@ -101,8 +101,8 @@ export function createPersonalStoreClient(options: StoreClientOptions) {
       request<{ ok: boolean }>('POST', `/v1/vaults/${encodeURIComponent(vaultId)}/join-requests/${encodeURIComponent(deviceId)}/withdraw`, {}),
     listJoinRequests: (vaultId: string) =>
       request<{ requests: Record<string, unknown>[] }>('GET', `/v1/vaults/${encodeURIComponent(vaultId)}/join-requests`),
-    postCommit: (vaultId: string, spaceId: string, input: { expectedHeadSeq: number; epoch: number; ciphertext: unknown }) =>
-      request<{ ok: boolean; seq: number }>('POST', `/v1/vaults/${encodeURIComponent(vaultId)}/spaces/${encodeURIComponent(spaceId)}/commits`, input),
+    postCommit: (vaultId: string, spaceId: string, input: { expectedHeadSeq: number; epoch: number; ciphertext: unknown }, signal?: AbortSignal) =>
+      request<{ ok: boolean; seq: number }>('POST', `/v1/vaults/${encodeURIComponent(vaultId)}/spaces/${encodeURIComponent(spaceId)}/commits`, input, undefined, signal),
     getCommits: (vaultId: string, spaceId: string, sinceSeq: number, waitMs = 0, signal?: AbortSignal) =>
       request<{ commits: Record<string, unknown>[]; headSeq: number; timeout?: boolean }>(
         'GET',
@@ -115,8 +115,8 @@ export function createPersonalStoreClient(options: StoreClientOptions) {
       request<{ ok: boolean }>('PUT', `/v1/vaults/${encodeURIComponent(vaultId)}/credentials/${encodeURIComponent(credId)}`, { envelope, meta }),
     getCredential: (vaultId: string, credId: string) =>
       request<{ credential: Record<string, unknown> }>('GET', `/v1/vaults/${encodeURIComponent(vaultId)}/credentials/${encodeURIComponent(credId)}`),
-    listCredentials: (vaultId: string) =>
-      request<{ credentials: Record<string, unknown>[] }>('GET', `/v1/vaults/${encodeURIComponent(vaultId)}/credentials`),
+    listCredentials: (vaultId: string, signal?: AbortSignal) =>
+      request<{ credentials: Record<string, unknown>[] }>('GET', `/v1/vaults/${encodeURIComponent(vaultId)}/credentials`, undefined, undefined, signal),
     postCommand: (vaultId: string, commandId: string, spaceId: string, payload: unknown, expiresAt?: string, targetDeviceIds?: string[]) =>
       request<{ ok: boolean; command: Record<string, unknown> }>('POST', `/v1/vaults/${encodeURIComponent(vaultId)}/commands`, {
         commandId,
@@ -125,14 +125,14 @@ export function createPersonalStoreClient(options: StoreClientOptions) {
         ...(expiresAt === undefined ? {} : { expiresAt }),
         ...(targetDeviceIds === undefined ? {} : { targetDeviceIds }),
       }),
-    ackCommand: (vaultId: string, commandId: string, state: 'ack' | 'offline_not_applied') =>
-      request<{ ok: boolean }>('POST', `/v1/vaults/${encodeURIComponent(vaultId)}/commands/${encodeURIComponent(commandId)}/ack`, { state }),
+    ackCommand: (vaultId: string, commandId: string, state: 'ack' | 'offline_not_applied', signal?: AbortSignal) =>
+      request<{ ok: boolean }>('POST', `/v1/vaults/${encodeURIComponent(vaultId)}/commands/${encodeURIComponent(commandId)}/ack`, { state }, undefined, signal),
     getCommand: (vaultId: string, commandId: string) =>
       request<{ command: Record<string, unknown> }>('GET', `/v1/vaults/${encodeURIComponent(vaultId)}/commands/${encodeURIComponent(commandId)}`),
-    listCommands: (vaultId: string) =>
-      request<{ commands: Record<string, unknown>[] }>('GET', `/v1/vaults/${encodeURIComponent(vaultId)}/commands`),
-    putStatus: (vaultId: string, deviceId: string, snapshot: unknown) =>
-      request<{ ok: boolean }>('PUT', `/v1/vaults/${encodeURIComponent(vaultId)}/status/${encodeURIComponent(deviceId)}`, { snapshot }),
+    listCommands: (vaultId: string, signal?: AbortSignal) =>
+      request<{ commands: Record<string, unknown>[] }>('GET', `/v1/vaults/${encodeURIComponent(vaultId)}/commands`, undefined, undefined, signal),
+    putStatus: (vaultId: string, deviceId: string, snapshot: unknown, signal?: AbortSignal) =>
+      request<{ ok: boolean }>('PUT', `/v1/vaults/${encodeURIComponent(vaultId)}/status/${encodeURIComponent(deviceId)}`, { snapshot }, undefined, signal),
     listStatus: (vaultId: string) =>
       request<{ snapshots: Record<string, unknown>[] }>('GET', `/v1/vaults/${encodeURIComponent(vaultId)}/status`),
   };

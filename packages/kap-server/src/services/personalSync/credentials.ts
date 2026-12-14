@@ -442,12 +442,17 @@ export async function pullVerifiedCredentials(params: {
   knownGrantVersions: Map<string, number>;
   createError: CredentialManagerErrorCtor;
   logWarn: (message: string) => void;
+  signal?: AbortSignal;
 }): Promise<{ dirty: boolean; appliedAny: boolean }> {
-  const { homeDir, client, deviceId, vaultId, membership, cipher, identity, knownRevisions, knownGrantVersions, createError, logWarn } = params;
-  const { credentials } = await client.listCredentials(vaultId);
+  const { homeDir, client, deviceId, vaultId, membership, cipher, identity, knownRevisions, knownGrantVersions, createError, logWarn, signal } = params;
+  if (signal?.aborted) return { dirty: false, appliedAny: false };
+  const { credentials } = signal === undefined
+    ? await client.listCredentials(vaultId)
+    : await client.listCredentials(vaultId, signal);
   let dirty = false;
   let appliedAny = false;
   for (const record of credentials) {
+    if (signal?.aborted) break;
     const verified = verifyCredentialGrantRecord(record, membership);
     if (!verified) {
       logWarn(`credential '${str(record['credentialId'])}' failed grant signature or envelope digest verification; skipping`);

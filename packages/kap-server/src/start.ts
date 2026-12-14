@@ -9,6 +9,7 @@ import {
   CapabilityChanged,
   Event2,
   HumanControllingError,
+  IAgentCollaborationMailboxCleanup,
   IAgentLifecycleService,
   IAgentLoopService,
   IAgentPermissionModeService,
@@ -1055,11 +1056,27 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
             resolveDesktopStepBudgetMs(3_000),
           );
           if (outcome.timedOut) {
-            logger.warn({ event_type: 'desktop_session_cleanup_timed_out' }, 'desktop session cleanup timed out before deadline');
+            logger.warn({
+              event_type: 'desktop_session_cleanup_timed_out',
+              remainingSessionIds: sessionManager.list().map((session) => session.id),
+            }, 'desktop session cleanup timed out before deadline');
             return;
           }
           const failures = outcome.value ?? [];
           if (failures.length > 0) throw new AggregateError(failures.map((failure) => failure.error), 'session cleanup failed');
+        },
+      },
+      {
+        run: async () => {
+          const outcome = await core.accessor.get(IAgentCollaborationMailboxCleanup).shutdown({
+            timeoutMs: resolveDesktopStepBudgetMs(800),
+          });
+          if (outcome.timedOut) {
+            logger.warn({
+              event_type: 'desktop_mailbox_cleanup_timed_out',
+              sessionIds: outcome.pendingSessionIds,
+            }, 'desktop agent collaboration mailbox cleanup timed out before deadline');
+          }
         },
       },
     ];
@@ -1859,7 +1876,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
   });
   portableSpaces.startAutoSync();
   app.addHook('preClose', async () => {
-    await portableSpaces.stopAutoSync();
+    await portableSpaces.dispose();
     await core.accessor.get(IErrorTelemetryService).shutdown();
     await meshService.close();
   });

@@ -1,4 +1,4 @@
-import { Disposable } from '#/_base/di/lifecycle';
+import { Disposable, type IDisposable } from '#/_base/di/lifecycle';
 import { Emitter } from '#/_base/event';
 import { createDecorator } from '#/_base/di/instantiation';
 import { onUnexpectedError } from '#/_base/errors/unexpectedError';
@@ -136,8 +136,17 @@ export class AgentCollaborationMessageStoreAdapter extends Disposable implements
     return changed;
   }
 
-  async listPendingAgents(sessionId: string): Promise<readonly string[]> {
-    const targets = await this.mailbox.listPendingTargets({ scope: { hostId: MAILBOX_HOST_ID, workspaceId: sessionId } });
+  async listPendingAgents(
+    sessionId: string,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<readonly string[]> {
+    const signal = options?.signal;
+    throwIfAborted(signal);
+    const targets = await this.mailbox.listPendingTargets({
+      scope: { hostId: MAILBOX_HOST_ID, workspaceId: sessionId },
+      signal,
+    });
+    throwIfAborted(signal);
     const agents = new Set<string>();
     for (const target of targets) {
       if (target.hostId !== MAILBOX_HOST_ID || target.workspaceId !== sessionId) continue;
@@ -150,27 +159,33 @@ export class AgentCollaborationMessageStoreAdapter extends Disposable implements
     readonly sessionId: string;
     readonly agentIds: readonly string[];
     readonly reason: string;
+    readonly signal?: AbortSignal;
   }): Promise<AgentMessageDiscardResult> {
     let discarded = 0;
     for (const agentId of input.agentIds) {
-      discarded += await this.discardTarget(agentRef(input.sessionId, agentId), input.reason);
+      throwIfAborted(input.signal);
+      discarded += await this.discardTarget(agentRef(input.sessionId, agentId), input.reason, input.signal);
     }
     return { discarded };
   }
 
-  private async discardTarget(target: ThreadRef, reason: string): Promise<number> {
+  private async discardTarget(target: ThreadRef, reason: string, signal?: AbortSignal): Promise<number> {
     let discarded = 0;
     const key = threadIdentity(target);
     const consumerId = `agent-collaboration-cleanup/${target.workspaceId}/${target.sessionId}`;
     for (;;) {
-      const claim = await this.claimForDiscard(target, key, consumerId);
+      throwIfAborted(signal);
+      const claim = await this.claimForDiscard(target, key, consumerId, signal);
       if (claim === undefined) return discarded;
+      throwIfAborted(signal);
       const changed = await this.mailbox.markUndeliverable(claim, reason, {
         requestId: threadMailboxClaimRequestId('agent-cleanup', claim),
+        signal,
       });
       if (!changed) continue;
       discarded += 1;
       this.pendingChanged.fire({ sessionId: target.workspaceId, agentId: target.sessionId });
+      throwIfAborted(signal);
       await this.mailbox.appendActivity({
         target,
         kind: 'message_undeliverable',
@@ -178,6 +193,7 @@ export class AgentCollaborationMessageStoreAdapter extends Disposable implements
         messageId: claim.message.messageId,
       }, {
         requestId: threadMailboxClaimRequestId('agent-cleanup-activity', claim),
+        signal,
       });
     }
   }
@@ -186,7 +202,9 @@ export class AgentCollaborationMessageStoreAdapter extends Disposable implements
     target: ThreadRef,
     key: string,
     consumerId: string,
+    signal?: AbortSignal,
   ): Promise<ThreadDeliveryClaim | undefined> {
+    throwIfAborted(signal);
     const requestId = this.cleanupClaimRequestIds.get(key) ?? randomUUID();
     this.cleanupClaimRequestIds.set(key, requestId);
     const claim = await this.mailbox.claimNext({
@@ -195,14 +213,28 @@ export class AgentCollaborationMessageStoreAdapter extends Disposable implements
       leaseMs: CLAIM_LEASE_MS,
     }, {
       requestId,
+      signal,
     });
     if (this.cleanupClaimRequestIds.get(key) === requestId) this.cleanupClaimRequestIds.delete(key);
     return claim;
   }
 }
 
+export interface AgentCollaborationMailboxCleanupShutdownOptions {
+  readonly timeoutMs?: number;
+}
+
+export interface AgentCollaborationMailboxCleanupDrainResult {
+  readonly timedOut: boolean;
+  readonly pendingSessionIds: readonly string[];
+}
+
 export interface IAgentCollaborationMailboxCleanup {
   readonly _serviceBrand: undefined;
+  /** Waits for currently accepted session-deletion discards to settle without stopping future deliveries. */
+  drain(options?: AgentCollaborationMailboxCleanupShutdownOptions): Promise<AgentCollaborationMailboxCleanupDrainResult>;
+  /** Stops accepting new session-deletion discards, waits for accepted work up to `timeoutMs`, and cancels any remaining flights on expiry. */
+  shutdown(options?: AgentCollaborationMailboxCleanupShutdownOptions): Promise<AgentCollaborationMailboxCleanupDrainResult>;
 }
 
 export const IAgentCollaborationMailboxCleanup =
@@ -211,23 +243,124 @@ export const IAgentCollaborationMailboxCleanup =
 export class AgentCollaborationMailboxCleanup extends Disposable implements IAgentCollaborationMailboxCleanup {
   declare readonly _serviceBrand: undefined;
 
+  private readonly activeDiscards = new Map<Promise<void>, {
+    readonly sessionId: string;
+    readonly controller: AbortController;
+  }>();
+  private deleteSubscription: IDisposable | undefined;
+  private closing = false;
+  private shutdownFlight: Promise<AgentCollaborationMailboxCleanupDrainResult> | undefined;
+
   constructor(
     @ISessionManager private readonly sessions: ISessionManager,
     @IAgentCollaborationMessageStore private readonly store: IAgentCollaborationMessageStore,
   ) {
     super();
     if (sessions.onDidDeleteSession !== undefined) {
-      this._register(sessions.onDidDeleteSession((event) => {
-        void this.discardSession(event.sessionId).catch(onUnexpectedError);
+      this.deleteSubscription = this._register(sessions.onDidDeleteSession((event) => {
+        if (this.closing) return;
+        this.trackDiscard(event.sessionId);
       }));
     }
   }
 
-  private async discardSession(sessionId: string): Promise<void> {
-    const agentIds = await this.store.listPendingAgents(sessionId);
-    if (agentIds.length === 0) return;
-    await this.store.discardPending({ sessionId, agentIds, reason: 'session deleted' });
+  drain(
+    options?: AgentCollaborationMailboxCleanupShutdownOptions,
+  ): Promise<AgentCollaborationMailboxCleanupDrainResult> {
+    return this.waitForDiscards(options?.timeoutMs, false);
   }
+
+  shutdown(
+    options?: AgentCollaborationMailboxCleanupShutdownOptions,
+  ): Promise<AgentCollaborationMailboxCleanupDrainResult> {
+    this.closing = true;
+    const subscription = this.deleteSubscription;
+    this.deleteSubscription = undefined;
+    if (subscription !== undefined) void this._store.delete(subscription);
+    this.shutdownFlight ??= this.waitForDiscards(options?.timeoutMs, true);
+    return this.shutdownFlight;
+  }
+
+  override async dispose(): Promise<void> {
+    await this.shutdown();
+    await super.dispose();
+  }
+
+  private trackDiscard(sessionId: string): void {
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const work = this.discardSession(sessionId, signal)
+      .catch((error: unknown) => {
+        if (signal.aborted) return;
+        onUnexpectedError(error);
+      })
+      .finally(() => {
+        this.activeDiscards.delete(work);
+      });
+    this.activeDiscards.set(work, { sessionId, controller });
+  }
+
+  private async discardSession(sessionId: string, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return;
+    const agentIds = await this.store.listPendingAgents(sessionId, { signal });
+    if (signal.aborted || agentIds.length === 0) return;
+    await this.store.discardPending({ sessionId, agentIds, reason: 'session deleted', signal });
+  }
+
+  private async waitForDiscards(
+    timeoutMs: number | undefined,
+    abortOnTimeout: boolean,
+  ): Promise<AgentCollaborationMailboxCleanupDrainResult> {
+    if (this.activeDiscards.size === 0) {
+      return { timedOut: false, pendingSessionIds: [] };
+    }
+    const deadline = timeoutMs === undefined ? undefined : Date.now() + Math.max(0, timeoutMs);
+    while (this.activeDiscards.size > 0) {
+      const pending = [...this.activeDiscards.keys()];
+      if (deadline === undefined) {
+        await Promise.allSettled(pending);
+        continue;
+      }
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let expired = false;
+      try {
+        await Promise.race([
+          Promise.allSettled(pending),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              expired = true;
+              resolve();
+            }, remainingMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+      if (expired) break;
+    }
+    if (this.activeDiscards.size === 0) {
+      return { timedOut: false, pendingSessionIds: [] };
+    }
+    const pendingSessionIds = [...new Set([...this.activeDiscards.values()].map((entry) => entry.sessionId))];
+    if (abortOnTimeout) {
+      const cancelError = new Error('Agent collaboration mailbox cleanup cancelled on shutdown.');
+      for (const entry of this.activeDiscards.values()) {
+        entry.controller.abort(cancelError);
+      }
+      for (let i = 0; i < 16 && this.activeDiscards.size > 0; i++) {
+        await Promise.resolve();
+      }
+    }
+    return { timedOut: true, pendingSessionIds };
+  }
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  throw signal.reason instanceof Error ? signal.reason : new Error('Agent collaboration mailbox operation aborted.');
 }
 
 function agentRef(sessionId: string, agentId: string): ThreadRef {
