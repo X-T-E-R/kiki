@@ -73,6 +73,14 @@ function makeSteadyStatus(overrides?: Partial<PersonalSyncStatus>): PersonalSync
         lastSyncedAt: now,
         online: true,
         state: 'active',
+        spaces: {
+          main: {
+            appliedSeq: 40,
+            remoteHeadSeq: 42,
+            pendingApplyCount: 2,
+            lastError: 'Waiting for reload',
+          },
+        },
       },
       {
         deviceId: MAC_ID,
@@ -143,8 +151,16 @@ function makeSteadyStatus(overrides?: Partial<PersonalSyncStatus>): PersonalSync
       {
         credentialId: 'openai_main',
         authorizedDeviceIds: [LAB_ID, DORM_ID],
-        scopeFingerprint: 'sha256:9f8e7d6c5b4a',
+        scopeFingerprint: 'sha256:old-scope-1111',
+        currentScopeFingerprint: 'sha256:new-scope-2222',
+        granterDeviceId: LAB_ID,
         revision: '3',
+      },
+      {
+        credentialId: 'anthropic_backup',
+        authorizedDeviceIds: [LAB_ID],
+        scopeFingerprint: 'sha256:same-scope-3333',
+        revision: '1',
       },
     ],
     ...overrides,
@@ -483,9 +499,13 @@ describe('MyDevicesSection', () => {
     expect(container.querySelector('[data-devices-request-sas="5555555555555555eeee"]')).toBeNull();
     expect(container.textContent).not.toContain('CAFE');
 
-    // Approve pending join request passes required deviceId
+    // Approve pending join request forwards deviceId + expectedSasCode + expectedInviteId
     await click(container.querySelector('[data-devices-approve="4444444444444444dddd"]')!);
-    expect(api.approve).toHaveBeenCalledWith({ deviceId: '4444444444444444dddd' });
+    expect(api.approve).toHaveBeenCalledWith({
+      deviceId: '4444444444444444dddd',
+      expectedSasCode: '849271',
+      expectedInviteId: 'inv-real',
+    });
 
     // Sync now + Pause
     await click(container.querySelector('[data-devices-sync-now]')!);
@@ -494,15 +514,25 @@ describe('MyDevicesSection', () => {
     await click(container.querySelector('[data-devices-pause-toggle]')!);
     expect(api.pause).toHaveBeenCalledWith('main');
 
-    // Add device invite dialog shows QR, SAS, link, and supports cancel
+    // Add device invite dialog labels invite.sasCode as an invite challenge code (not the 6-digit post-join SAS)
     await click(container.querySelector('[data-devices-add-trigger]')!);
     await flush();
     const dialog = document.querySelector('[data-devices-invite-dialog]');
     expect(dialog).not.toBeNull();
     expect(dialog?.querySelector('[data-devices-invite-qr]')).not.toBeNull();
     expect(dialog?.querySelector('[data-devices-invite-sas]')?.textContent).toBe('482 915');
+    expect(dialog?.textContent).toContain('Invite challenge code');
     await click(dialog!.querySelector('[data-devices-invite-cancel]')!);
     expect(api.cancelInvite).toHaveBeenCalledWith('inv00112233');
+
+    // Expanding a remote device row shows per-space appliedSeq, pendingApplyCount, and lastError
+    const dormToggle = container.querySelector(`[data-device-row="${DORM_ID}"] button`)!;
+    await click(dormToggle);
+    const spaceEntry = container.querySelector(`[data-device-space-entry="${DORM_ID}:main"]`);
+    expect(spaceEntry).not.toBeNull();
+    expect(spaceEntry?.textContent).toContain('#40');
+    expect(spaceEntry?.textContent).toContain('2 pending apply');
+    expect(spaceEntry?.textContent).toContain('Waiting for reload');
 
     // Remove another device with explicit two-consequence confirmation
     await click(container.querySelector(`[data-device-remove="${DORM_ID}"]`)!);
@@ -527,6 +557,7 @@ describe('MyDevicesSection', () => {
               domain: 'agents',
               localPreview: 'model: gpt-5\nstyle: concise\n',
               remotePreview: 'model: gemini-4\nstyle: concise\n',
+              remoteRevision: 'rev-remote-99',
               detectedAt: new Date(Date.now() - 60_000).toISOString(),
               state: 'open',
             },
@@ -593,12 +624,13 @@ describe('MyDevicesSection', () => {
     expect(container.textContent).toContain('refreshed');
     expect(container.textContent).not.toContain('Conflict resolved.');
 
-    // Subsequent valid resolve succeeds
+    // Subsequent valid resolve succeeds and forwards expectedRemoteRevision
     await click(container.querySelector('[data-device-conflict="agents:reviewer.md"] [data-conflict-resolve="take_remote"]')!);
     expect(api.resolveConflict).toHaveBeenLastCalledWith({
       spaceId: 'main',
       unitId: 'agents:reviewer.md',
       resolution: 'take_remote',
+      expectedRemoteRevision: 'rev-remote-99',
     });
   });
 
@@ -639,24 +671,38 @@ describe('MyDevicesSection', () => {
     });
 
     const unitInput = container.querySelector<HTMLInputElement>('[data-devices-availability-unit]')!;
-    await setInput(unitInput, 'skills:web-craft');
+    expect(unitInput.placeholder).toContain('skills:skills/my-skill/SKILL%2Emd');
+    await setInput(unitInput, 'skills:skills/my-skill/SKILL%2Emd');
     await click(container.querySelector('[data-devices-availability-submit]')!);
     expect(api.setAvailability).toHaveBeenCalledWith({
       spaceId: 'main',
-      unitId: 'skills:web-craft',
+      unitId: 'skills:skills/my-skill/SKILL%2Emd',
       mode: 'on_demand',
     });
 
-    // 3. Authorized credentials: valid non-colon ID, grant/rotate/revoke
+    // 3. Authorized credentials: shows scope drift + granter, never resends stale scopeFingerprint
     const credDetails = container.querySelector<HTMLDetailsElement>('[data-devices-credentials-fold]')!;
     credDetails.open = true;
+    expect(container.querySelector('[data-credential-scope-drift="openai_main"]')).not.toBeNull();
+    expect(container.querySelector('[data-credential-granter="openai_main"]')?.textContent).toContain('Lab Workstation');
+    expect(container.querySelector('[data-credential-scope-drift="anthropic_backup"]')).toBeNull();
+
     await click(container.querySelector('[data-credential-edit="openai_main"]')!);
     await click(container.querySelector(`[data-credential-grant-device="openai_main:${MAC_ID}"]`)!);
     await click(container.querySelector('[data-credential-grant-save="openai_main"]')!);
     expect(api.grantCredential).toHaveBeenCalledWith({
       credentialId: 'openai_main',
       authorizedDeviceIds: [LAB_ID, DORM_ID, MAC_ID],
-      scopeFingerprint: 'sha256:9f8e7d6c5b4a',
+      scopeFingerprint: 'sha256:new-scope-2222',
+    });
+
+    // Credential without currentScopeFingerprint omits scopeFingerprint so backend recomputes it (never resends stale value)
+    await click(container.querySelector('[data-credential-edit="anthropic_backup"]')!);
+    await click(container.querySelector(`[data-credential-grant-device="anthropic_backup:${DORM_ID}"]`)!);
+    await click(container.querySelector('[data-credential-grant-save="anthropic_backup"]')!);
+    expect(api.grantCredential).toHaveBeenLastCalledWith({
+      credentialId: 'anthropic_backup',
+      authorizedDeviceIds: [LAB_ID, DORM_ID],
     });
 
     await click(container.querySelector('[data-credential-rotate="openai_main"]')!);
@@ -712,5 +758,12 @@ describe('MyDevicesSection', () => {
       spaces: [],
     }));
     expect(noSpaces.querySelector('[data-devices-status-badge]')?.getAttribute('data-devices-status-kind')).toBe('waiting');
+
+    // Case E: status.running === false -> waiting (NOT green synced)
+    const notRunning = await renderSection(makeFakeApi({
+      ...base,
+      running: false,
+    }));
+    expect(notRunning.querySelector('[data-devices-status-badge]')?.getAttribute('data-devices-status-kind')).toBe('waiting');
   });
 });

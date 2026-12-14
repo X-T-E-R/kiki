@@ -84,9 +84,21 @@ async function setupSteady(ctx) {
     path: join(outputDir, `devices-steady-expanded-${view.theme}-${view.locale}-${view.viewport}.png`),
   });
 
-  // Collapse back and scroll to top for the clean resting primary shot.
+  // Collapse back, expand the offline remote device row briefly to capture per-space status details, then restore resting top shot.
   await page.locator('[data-devices-exceptions-fold] > summary').click();
   await page.locator('[data-devices-credentials-fold] > summary').click();
+  await scrollSettingsTop(page);
+  const labToggle = page.locator('[data-device-row="3344556677889900aabbccddeeff1122"] button').first();
+  if ((await labToggle.count()) > 0) {
+    await labToggle.click();
+    await page.waitForSelector('[data-device-space-entry="3344556677889900aabbccddeeff1122:main"]', { timeout: 5_000 });
+    await page.waitForTimeout(120);
+    await assertNoHorizontalOverflow(page, `steady-device-spaces:${view.viewport}`);
+    await page.screenshot({
+      path: join(outputDir, `devices-device-spaces-${view.theme}-${view.locale}-${view.viewport}.png`),
+    });
+    await labToggle.click();
+  }
   await scrollSettingsTop(page);
   await page.waitForTimeout(140);
 }

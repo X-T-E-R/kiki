@@ -107,14 +107,14 @@ export function AddDeviceDialog({
                 />
               ) : null}
               <div className="min-w-0 flex-1 space-y-1.5 text-center sm:text-left">
-                <p className="text-[12px] text-ink-soft">{t('st.devices.inviteSasLabel')}</p>
+                <p className="text-[12px] text-ink-soft">{t('st.devices.inviteChallengeLabel')}</p>
                 <p
                   data-devices-invite-sas
                   className="font-mono text-[24px] leading-8 font-bold tracking-[0.16em] tabular-nums text-ink"
                 >
                   {formatSasDisplay(invite.sasCode)}
                 </p>
-                <Hint>{t('st.devices.inviteSasHint')}</Hint>
+                <Hint>{t('st.devices.inviteChallengeHint')}</Hint>
                 {invite.expiresAt ? (
                   <p className="text-[11.5px] text-ink-faint">
                     {t('st.devices.inviteExpires', { time: timeUntil(invite.expiresAt, locale) })}

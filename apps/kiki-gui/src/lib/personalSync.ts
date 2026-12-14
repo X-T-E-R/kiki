@@ -242,7 +242,7 @@ export function derivePersonalSyncOverview(
     kind = 'attention';
   } else if (paused) {
     kind = 'paused';
-  } else if (joinPhase !== 'joined' || activeSpace === undefined || !allSpacesJoined) {
+  } else if (!status.running || joinPhase !== 'joined' || activeSpace === undefined || !allSpacesJoined) {
     kind = 'waiting';
   } else if (pendingUploadCount > 0 || pendingApplyCount > 0) {
     kind = 'pending';

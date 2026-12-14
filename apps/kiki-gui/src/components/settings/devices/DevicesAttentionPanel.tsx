@@ -48,19 +48,22 @@ export function DevicesAttentionPanel({
   }
 
   const resolve = async (
-    unitId: string,
+    conflict: PersonalSyncConflict,
     resolution: 'keep_local' | 'take_remote' | 'restore_version',
   ) => {
     if (resolvingId !== null) return;
-    setResolvingId(unitId);
+    setResolvingId(conflict.unitId);
     setFeedback(null);
     try {
       await personalSyncApi(client).resolveConflict({
         spaceId: space.spaceId,
-        unitId,
+        unitId: conflict.unitId,
         resolution,
+        ...(conflict.remoteRevision !== undefined && conflict.remoteRevision !== ''
+          ? { expectedRemoteRevision: conflict.remoteRevision }
+          : {}),
       });
-      setOpenConflictId((current) => (current === unitId ? null : current));
+      setOpenConflictId((current) => (current === conflict.unitId ? null : current));
       setFeedback({ tone: 'success', text: t('st.devices.conflictResolved') });
       await onMutated();
     } catch (error: unknown) {
@@ -188,7 +191,7 @@ export function DevicesAttentionPanel({
                           type="button"
                           data-conflict-resolve="keep_local"
                           disabled={busy}
-                          onClick={() => { void resolve(conflict.unitId, 'keep_local'); }}
+                          onClick={() => { void resolve(conflict, 'keep_local'); }}
                           className={PRIMARY_BUTTON}
                         >
                           {t('st.devices.conflictKeepLocal')}
@@ -197,7 +200,7 @@ export function DevicesAttentionPanel({
                           type="button"
                           data-conflict-resolve="take_remote"
                           disabled={busy}
-                          onClick={() => { void resolve(conflict.unitId, 'take_remote'); }}
+                          onClick={() => { void resolve(conflict, 'take_remote'); }}
                           className={SECONDARY_BUTTON}
                         >
                           {t('st.devices.conflictTakeRemote')}
@@ -206,7 +209,7 @@ export function DevicesAttentionPanel({
                           type="button"
                           data-conflict-resolve="restore_version"
                           disabled={busy || !hasCommonBase}
-                          onClick={() => { void resolve(conflict.unitId, 'restore_version'); }}
+                          onClick={() => { void resolve(conflict, 'restore_version'); }}
                           className={SECONDARY_BUTTON}
                         >
                           {t('st.devices.conflictRestoreBase')}

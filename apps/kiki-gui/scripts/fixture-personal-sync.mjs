@@ -33,6 +33,9 @@ function makeDevices() {
       lastSyncedAt: isoMinutesAgo(4),
       online: true,
       state: 'active',
+      spaces: {
+        main: { appliedSeq: 418, remoteHeadSeq: 418, pendingApplyCount: 0, lastSyncedAt: isoMinutesAgo(4) },
+      },
     },
     {
       deviceId: DEV_LAB,
@@ -42,6 +45,14 @@ function makeDevices() {
       lastSyncedAt: isoMinutesAgo(135),
       online: false,
       state: 'active',
+      spaces: {
+        main: {
+          appliedSeq: 414,
+          remoteHeadSeq: 418,
+          pendingApplyCount: 4,
+          lastError: '超过 2 小时未上报',
+        },
+      },
     },
   ];
 }
@@ -52,6 +63,8 @@ function makeCredentials() {
       credentialId: 'openai_main',
       authorizedDeviceIds: [DEV_WIN, DEV_MBP],
       scopeFingerprint: 'sha256:9a4e1c20b7f8',
+      currentScopeFingerprint: 'sha256:7f2c4e18d0a3',
+      granterDeviceId: DEV_WIN,
       revision: 'rev-3',
       updatedAt: isoMinutesAgo(180),
     },
@@ -59,6 +72,8 @@ function makeCredentials() {
       credentialId: 'github_readonly',
       authorizedDeviceIds: [DEV_WIN, DEV_MBP, DEV_LAB],
       scopeFingerprint: 'sha256:5c10d3f2a914',
+      currentScopeFingerprint: 'sha256:5c10d3f2a914',
+      granterDeviceId: DEV_WIN,
       revision: 'rev-1',
       updatedAt: isoMinutesAgo(1440),
     },
@@ -246,6 +261,7 @@ function buildPreset(mode) {
                   '- 提交前必须跑 typecheck、核心单测与视觉验收',
                   '- 本地调试端口固定使用 58627',
                 ].join('\n'),
+                remoteRevision: 'rev-423-agents',
                 detectedAt: isoMinutesAgo(11),
                 state: 'open',
               },

@@ -242,6 +242,9 @@ export function DevicesCredentialsPanel({
             <ul className="divide-y divide-hairline rounded-lg border border-hairline bg-paper">
               {shares.map((share) => {
                 const editing = editingCredentialId === share.credentialId;
+                const scopeDrifted = share.currentScopeFingerprint !== undefined
+                  && share.currentScopeFingerprint !== ''
+                  && share.currentScopeFingerprint !== share.scopeFingerprint;
                 return (
                   <li
                     key={share.credentialId}
@@ -257,10 +260,27 @@ export function DevicesCredentialsPanel({
                               {t('st.devices.credentialRevision', { revision: share.revision })}
                             </span>
                           ) : null}
+                          {share.granterDeviceId ? (
+                            <span
+                              data-credential-granter={share.credentialId}
+                              className="text-[11.5px] text-ink-faint"
+                            >
+                              {t('st.devices.credentialGranter', { device: deviceLabel(share.granterDeviceId) })}
+                            </span>
+                          ) : null}
                         </div>
                         <p className="mt-0.5 text-[12px] text-ink-faint">
                           {t('st.devices.credentialRevokeNote')}
                         </p>
+                        {scopeDrifted ? (
+                          <p
+                            data-credential-scope-drift={share.credentialId}
+                            className="mt-1 flex items-start gap-1.5 text-[12px] text-attention"
+                          >
+                            <Icon name="warning" size={12} className="mt-[3px] shrink-0" />
+                            <span>{t('st.devices.credentialScopeDrift')}</span>
+                          </p>
+                        ) : null}
                       </div>
                       <div className="flex shrink-0 items-center gap-2">
                         <button
@@ -332,7 +352,7 @@ export function DevicesCredentialsPanel({
                             type="button"
                             data-credential-grant-save={share.credentialId}
                             disabled={busyKey !== null || draftDeviceIds.length === 0}
-                            onClick={() => { void saveGrant(share.credentialId, draftDeviceIds, share.scopeFingerprint); }}
+                            onClick={() => { void saveGrant(share.credentialId, draftDeviceIds, share.currentScopeFingerprint); }}
                             className={PRIMARY_BUTTON}
                           >
                             {t('st.devices.credentialGrantSave')}

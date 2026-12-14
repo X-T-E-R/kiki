@@ -17,6 +17,7 @@ import {
   personalSyncApi,
   personalSyncKeys,
   resolveJoinPhase,
+  type PersonalSyncJoinRequestItem,
   usePersonalSyncJoinRequests,
   usePersonalSyncStatus,
 } from '../../lib/personalSync';
@@ -147,12 +148,16 @@ export function MyDevicesSection() {
     }
   };
 
-  const handleApproveRequest = async (deviceId: string) => {
+  const handleApproveRequest = async (req: PersonalSyncJoinRequestItem) => {
     if (controlClient === null || approvingId !== null) return;
-    setApprovingId(deviceId);
+    setApprovingId(req.deviceId);
     setFeedback(null);
     try {
-      await personalSyncApi(controlClient).approve({ deviceId });
+      await personalSyncApi(controlClient).approve({
+        deviceId: req.deviceId,
+        ...(req.sasConfirmCode !== undefined && req.sasConfirmCode !== '' ? { expectedSasCode: req.sasConfirmCode } : {}),
+        ...(req.inviteId !== '' ? { expectedInviteId: req.inviteId } : {}),
+      });
       setFeedback({ tone: 'success', text: t('st.devices.approvedBanner') });
       await refreshAll();
     } catch (error: unknown) {
@@ -501,7 +506,7 @@ export function MyDevicesSection() {
                     type="button"
                     data-devices-approve={req.deviceId}
                     disabled={busy}
-                    onClick={() => { void handleApproveRequest(req.deviceId); }}
+                    onClick={() => { void handleApproveRequest(req); }}
                     className={PRIMARY_BUTTON}
                   >
                     {busy ? t('st.devices.approving') : t('st.devices.approve')}
@@ -615,6 +620,41 @@ export function MyDevicesSection() {
                       <dt className="text-ink-faint">{t('st.devices.overviewTitle')}</dt>
                       <dd className="text-ink-soft">{t(DEVICE_STATE_KEY[device.state])}</dd>
                     </div>
+                    {device.spaces !== undefined && Object.keys(device.spaces).length > 0 ? (
+                      <div className="space-y-1 pt-1 sm:col-span-2" data-device-spaces={device.deviceId}>
+                        <dt className="text-ink-faint">{t('st.devices.deviceSpacesLabel')}</dt>
+                        <dd className="space-y-1">
+                          {Object.entries(device.spaces).map(([spaceId, spaceInfo]) => {
+                            const pendingApply = spaceInfo.pendingApplyCount ?? 0;
+                            const spaceErr = typeof spaceInfo.lastError === 'string' && spaceInfo.lastError.trim() !== ''
+                              ? spaceInfo.lastError.trim()
+                              : undefined;
+                            return (
+                              <div
+                                key={spaceId}
+                                data-device-space-entry={`${device.deviceId}:${spaceId}`}
+                                className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 rounded bg-ink/[0.025] px-2 py-1"
+                              >
+                                <span className="font-mono text-ink">{spaceId}</span>
+                                <span className="flex flex-wrap items-center gap-x-2 text-ink-soft tabular-nums">
+                                  {spaceInfo.appliedSeq !== undefined ? (
+                                    <span>{t('st.devices.syncedSeq', { seq: spaceInfo.appliedSeq })}</span>
+                                  ) : null}
+                                  {pendingApply > 0 ? (
+                                    <span className="text-attention">
+                                      {t('st.devices.pendingApply', { count: pendingApply })}
+                                    </span>
+                                  ) : null}
+                                  {spaceErr !== undefined ? (
+                                    <span className="text-danger">{spaceErr}</span>
+                                  ) : null}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </dd>
+                      </div>
+                    ) : null}
                   </dl>
                 </RowFrame>
               );
