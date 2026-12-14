@@ -126,6 +126,12 @@ import {
 import { IWorkspaceDirs } from '#/workspace/workspaceDirs/workspaceDirs';
 import { IAgentActivityView } from '#/agent/activityView/activityView';
 import { BranchBase, ContextClear } from '#/agent/contextMemory/contextEvents';
+import {
+  PLUGIN_TOOL_CONTEXT_VERSION,
+  PluginToolContextSeeded,
+  readPluginToolContextState,
+  resolveBranchPluginToolContextSeed,
+} from '#/agent/plugin/pluginToolContextOps';
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
 import { IAgentFullCompactionService } from '#/agent/fullCompaction/fullCompaction';
 import { contextWindowEpochKey } from '#/agent/fullCompaction/windowEpoch';
@@ -1888,7 +1894,9 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
         const mainHandle = target.accessor.get(IAgentLifecycleService).get(MAIN_AGENT_ID);
         if (mainHandle !== undefined) {
           const mainContext = mainHandle.accessor.get(IAgentContextMemoryService);
+          const mainHistoryBeforeClear = mainContext.get();
           const mainStates = mainHandle.accessor.get(IAgentStateService);
+          const mainToolContext = readPluginToolContextState(mainStates);
           const mainTodos = readTodoState(mainStates.get(todoKey));
           const mainEpoch = mainStates.get(contextWindowEpochKey);
           const tokenCounting = mainHandle.accessor.get(IAgentTokenCountingService);
@@ -1904,7 +1912,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
             stripSensitivePromptSections: forkMainUntrusted,
             mode: opts.seed,
             carry: opts.carry,
-            sourceHistory: mainContext.get(),
+            sourceHistory: mainHistoryBeforeClear,
             sourceAgentId: MAIN_AGENT_ID,
             sessionId: sourceId,
             epoch: mainEpoch,
@@ -1988,6 +1996,18 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
             seed: opts.seed,
             inheritedCount: built.inheritedCount,
             baseAnchor: built.baseAnchor,
+          }));
+          const toolContextSeed = resolveBranchPluginToolContextSeed({
+            mode: opts.seed,
+            parentState: mainToolContext,
+            parentHistory: mainHistoryBeforeClear,
+            baseAnchor: built.baseAnchor,
+          });
+          await mainDispatcher.dispatch(new PluginToolContextSeeded({
+            version: PLUGIN_TOOL_CONTEXT_VERSION,
+            seed: opts.seed,
+            lineageComplete: toolContextSeed.lineageComplete,
+            touchedOwners: toolContextSeed.touchedOwners,
           }));
           await mainDispatcher.flush();
         }

@@ -12,6 +12,12 @@ import {
 import { Service } from '#/_base/di/service';
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
 import { BranchBase } from '#/agent/contextMemory/contextEvents';
+import {
+  PLUGIN_TOOL_CONTEXT_VERSION,
+  PluginToolContextSeeded,
+  readPluginToolContextState,
+  resolveBranchPluginToolContextSeed,
+} from '#/agent/plugin/pluginToolContextOps';
 import { newMessageId } from '#/agent/contextMemory/messageId';
 import type { BranchFoldOrigin, ContextMessage } from '#/agent/contextMemory/types';
 import { IAgentFullCompactionService } from '#/agent/fullCompaction/fullCompaction';
@@ -244,6 +250,7 @@ export class SessionBranchService extends Service implements ISessionBranchServi
     const parentData = parent.accessor.get(IAgentProfileService).data();
     const parentHistory = parent.accessor.get(IAgentContextMemoryService).get();
     const parentState = parent.accessor.get(IAgentStateService);
+    const parentToolContext = readPluginToolContextState(parentState);
     const parentTodoState = readTodoState(parentState.get(todoKey));
     const parentEpoch = parentState.get(contextWindowEpochKey);
     const tokenCounting = parent.accessor.get(IAgentTokenCountingService);
@@ -372,6 +379,18 @@ export class SessionBranchService extends Service implements ISessionBranchServi
         seed: seedMode,
         inheritedCount: builtSeed.inheritedCount,
         baseAnchor: builtSeed.baseAnchor,
+      }));
+      const toolContextSeed = resolveBranchPluginToolContextSeed({
+        mode: seedMode,
+        parentState: parentToolContext,
+        parentHistory,
+        baseAnchor: builtSeed.baseAnchor,
+      });
+      await childDispatcher.dispatch(new PluginToolContextSeeded({
+        version: PLUGIN_TOOL_CONTEXT_VERSION,
+        seed: seedMode,
+        lineageComplete: toolContextSeed.lineageComplete,
+        touchedOwners: toolContextSeed.touchedOwners,
       }));
 
       if (parentTodoState.items.length > 0) {

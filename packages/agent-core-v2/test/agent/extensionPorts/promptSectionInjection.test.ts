@@ -10,7 +10,10 @@ import { IAgentContextInjectorService } from '#/agent/contextInjector/contextInj
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
 import { IAgentLoopService } from '#/agent/loop/loop';
 import { IAgentProfileService } from '#/agent/profile/profile';
+import { IAgentBlobService } from '#/agent/blob/agentBlobService';
 import { IAgentScopeContext, makeAgentScopeContext } from '#/agent/scopeContext/scopeContext';
+import { IAgentStateService } from '#/agent/state/agentState';
+import { AgentStateService } from '#/agent/state/agentStateService';
 import { IAgentSystemReminderService } from '#/agent/systemReminder/systemReminder';
 import { AgentSystemReminderService } from '#/agent/systemReminder/systemReminderService';
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
@@ -30,6 +33,8 @@ import { ISessionMetadata } from '#/session/sessionMetadata/sessionMetadata';
 import { SessionMetadata } from '#/session/sessionMetadata/sessionMetadataService';
 import { ISessionStateService } from '#/session/state/sessionState';
 import { SessionStateService } from '#/session/state/sessionStateService';
+import { IEventDispatcher } from '#/state/eventDispatcher';
+import { EventDispatcherService } from '#/state/eventDispatcherService';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import { IFileSystemStorageService } from '#/persistence/interface/storage';
 import { JsonAtomicDocumentStore } from '#/persistence/backends/node-fs/atomicDocumentStore';
@@ -103,6 +108,13 @@ async function createHarness(options: {
       reg.define(IAtomicDocumentStore, JsonAtomicDocumentStore);
       reg.define(ISessionStateService, SessionStateService);
       reg.define(ISessionMetadata, SessionMetadata);
+      reg.definePartialInstance(IAgentBlobService, {
+        offloadParts: async (parts) => parts,
+        loadParts: async (parts) => parts,
+        isBlobRef: () => false,
+      });
+      reg.define(IAgentStateService, AgentStateService);
+      reg.define(IEventDispatcher, EventDispatcherService);
       reg.define(IAgentSystemReminderService, AgentSystemReminderService);
       reg.definePartialInstance(IAgentToolRegistryService, {
         list: () => [],

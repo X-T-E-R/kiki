@@ -1,0 +1,358 @@
+/* oxlint-disable typescript-eslint/no-unsafe-declaration-merging, eslint-plugin-import/namespace -- Event2 class+payload-interface declaration merging is the sanctioned event-declaration idiom. */
+import { z } from 'zod';
+
+import {
+  BranchBase,
+  ContextAppendLoopEvent,
+  ContextAppendMessage,
+  ContextApplyCompaction,
+  ContextClear,
+  ContextUndo,
+} from '#/agent/contextMemory/contextEvents';
+import { trimToSettledContextMessages } from '#/agent/contextMemory/settledTrim';
+import type { ContextMessage } from '#/agent/contextMemory/types';
+import { TurnStarted } from '#/agent/loop/turnEvents';
+import { TurnPrompt } from '#/agent/loop/turnOps';
+import type { IAgentStateService } from '#/agent/state/agentState';
+import { Event2, registerEvent2Class } from '#/app/event/event2';
+import { defineState } from '#/state/state';
+
+export const PLUGIN_TOOL_CONTEXT_VERSION = 1 as const;
+
+export const pluginToolContextTouchReasonSchema = z.enum([
+  'tool_select_load',
+  'tool_select_search',
+  'tool_select_already_available',
+  'tool_correction',
+  'tool_schema_landed',
+  'tool_call',
+  'explicit_lease',
+  'branch_inherit',
+]);
+
+export type PluginToolContextTouchReason = z.infer<typeof pluginToolContextTouchReasonSchema>;
+
+const pluginToolContextTouchedSchema = z.object({
+  version: z.literal(PLUGIN_TOOL_CONTEXT_VERSION),
+  owner: z.string().min(1),
+  reason: pluginToolContextTouchReasonSchema,
+}).strict();
+
+/** Durable world-time fact recording the first attributable plugin tool-context touch for an agent. */
+export class PluginToolContextTouched extends Event2<z.infer<typeof pluginToolContextTouchedSchema>> {
+  static override readonly type = 'plugin.tool_context_touched';
+  static override readonly durable = true;
+  static override readonly observable = true;
+  static override readonly schema = pluginToolContextTouchedSchema;
+}
+export interface PluginToolContextTouched extends z.infer<typeof pluginToolContextTouchedSchema> {}
+registerEvent2Class(PluginToolContextTouched);
+
+const pluginToolContextSeededSchema = z.object({
+  version: z.literal(PLUGIN_TOOL_CONTEXT_VERSION),
+  seed: z.enum(['fresh', 'compact', 'verbatim']),
+  lineageComplete: z.boolean(),
+  touchedOwners: z.array(z.string().min(1)),
+}).strict();
+
+/** Durable branch-creation fact certifying inherited plugin tool-context lineage and touched owners up to the branch anchor. */
+export class PluginToolContextSeeded extends Event2<z.infer<typeof pluginToolContextSeededSchema>> {
+  static override readonly type = 'plugin.tool_context_seeded';
+  static override readonly durable = true;
+  static override readonly observable = true;
+  static override readonly schema = pluginToolContextSeededSchema;
+}
+export interface PluginToolContextSeeded extends z.infer<typeof pluginToolContextSeededSchema> {}
+registerEvent2Class(PluginToolContextSeeded);
+
+const pluginToolContextTouchAnchorSchema = z.object({
+  turnId: z.number().int().nonnegative().optional(),
+  messageId: z.string().min(1).optional(),
+}).strict();
+
+export type PluginToolContextTouchAnchor = z.infer<typeof pluginToolContextTouchAnchorSchema>;
+
+const pluginToolContextStateSchema = z.object({
+  version: z.literal(PLUGIN_TOOL_CONTEXT_VERSION),
+  lineage: z.enum(['complete', 'incomplete']),
+  touchedOwners: z.array(z.string().min(1)),
+  firstTouchAnchors: z.record(z.string(), pluginToolContextTouchAnchorSchema),
+  currentTurnId: z.number().int().nonnegative().optional(),
+  lastMessageId: z.string().min(1).optional(),
+  sawUnrecordedPluginTool: z.boolean().optional(),
+}).strict();
+
+export type PluginToolContextState = z.infer<typeof pluginToolContextStateSchema>;
+
+export interface PluginToolContextReadState {
+  readonly version: typeof PLUGIN_TOOL_CONTEXT_VERSION;
+  readonly lineage: 'complete' | 'incomplete';
+  readonly touchedOwners: readonly string[];
+  readonly firstTouchAnchors: Readonly<Record<string, {
+    readonly turnId?: number;
+    readonly messageId?: string;
+  }>>;
+  readonly currentTurnId?: number;
+  readonly lastMessageId?: string;
+  readonly sawUnrecordedPluginTool?: boolean;
+}
+
+export interface BranchPluginToolContextSeedInput {
+  readonly mode: 'fresh' | 'compact' | 'verbatim';
+  readonly parentState: PluginToolContextReadState | undefined;
+  readonly parentHistory: readonly ContextMessage[];
+  readonly baseAnchor?: {
+    readonly turnId?: number;
+    readonly messageId?: string;
+  };
+}
+
+export interface BranchPluginToolContextSeed {
+  readonly lineageComplete: boolean;
+  readonly touchedOwners: string[];
+}
+
+function compareStableStrings(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function uniqueSortedStrings(values: readonly string[]): string[] {
+  return [...new Set(values)].toSorted(compareStableStrings);
+}
+
+function parseNonNegativeTurnId(value: string | undefined): number | undefined {
+  if (value === undefined || value.length === 0) return undefined;
+  const parsed = Number.parseInt(value, 10);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+function isLegacyPluginToolName(name: string): boolean {
+  return name.startsWith('plugin__') || name.startsWith('mcp__plugin-');
+}
+
+function isForeignOriginKind(kind: string | undefined): boolean {
+  return kind === 'external_client' || kind === 'external_record' || kind === 'external_thread';
+}
+
+function initialPluginToolContextState(): PluginToolContextState {
+  return {
+    version: PLUGIN_TOOL_CONTEXT_VERSION,
+    lineage: 'complete',
+    touchedOwners: [],
+    firstTouchAnchors: {},
+  };
+}
+
+/** Agent-scope replayable projection of plugin tool-context lineage and touched owner namespaces. */
+export const pluginToolContextKey = defineState(
+  'plugin.toolContext',
+  initialPluginToolContextState,
+)
+  .replayable({ schema: pluginToolContextStateSchema })
+  .on(PluginToolContextTouched, (state, event) => {
+    if (!state.touchedOwners.includes(event.owner)) {
+      state.touchedOwners.push(event.owner);
+      state.touchedOwners.sort(compareStableStrings);
+      const anchor: { turnId?: number; messageId?: string } = {};
+      if (state.currentTurnId !== undefined) anchor.turnId = state.currentTurnId;
+      if (state.lastMessageId !== undefined) anchor.messageId = state.lastMessageId;
+      state.firstTouchAnchors[event.owner] = anchor;
+    }
+    state.sawUnrecordedPluginTool = undefined;
+  })
+  .on(PluginToolContextSeeded, (_state, event) => {
+    if (event.seed === 'fresh') return initialPluginToolContextState();
+    return {
+      version: PLUGIN_TOOL_CONTEXT_VERSION,
+      lineage: event.lineageComplete ? 'complete' : 'incomplete',
+      touchedOwners: uniqueSortedStrings(event.touchedOwners),
+      firstTouchAnchors: {},
+    };
+  })
+  .on(BranchBase, (state, event) => {
+    if (event.seed === 'fresh') return initialPluginToolContextState();
+    state.lineage = 'incomplete';
+    state.sawUnrecordedPluginTool = undefined;
+  })
+  .on(TurnPrompt, (state, event) => {
+    if (event.turnId !== undefined) state.currentTurnId = event.turnId;
+  })
+  .on(TurnStarted, (state, event) => {
+    state.currentTurnId = event.turnId;
+  })
+  .on(ContextAppendMessage, (state, { message }) => {
+    if (message.source?.turnId !== undefined) state.currentTurnId = message.source.turnId;
+    if (message.id !== undefined && message.id.length > 0) state.lastMessageId = message.id;
+    const originKind = message.origin?.kind;
+    if (
+      isForeignOriginKind(originKind) ||
+      message.inheritedSeed === true ||
+      originKind === 'compaction_summary'
+    ) {
+      state.lineage = 'incomplete';
+    }
+    if (state.touchedOwners.length === 0) {
+      const hasLegacyPluginSchema = message.tools?.some((tool) => isLegacyPluginToolName(tool.name)) === true;
+      const hasLegacyPluginCall = (message.toolCalls ?? []).some((call) => isLegacyPluginToolName(call.name));
+      if (hasLegacyPluginSchema || hasLegacyPluginCall) {
+        state.sawUnrecordedPluginTool = true;
+      }
+    }
+  })
+  .on(ContextAppendLoopEvent, (state, { event }) => {
+    if (event.type === 'step.begin' || event.type === 'step.end' || event.type === 'tool.call') {
+      const turnId = parseNonNegativeTurnId(event.turnId);
+      if (turnId !== undefined) state.currentTurnId = turnId;
+    }
+    if (
+      event.type === 'tool.call' &&
+      state.touchedOwners.length === 0 &&
+      isLegacyPluginToolName(event.name)
+    ) {
+      state.sawUnrecordedPluginTool = true;
+    }
+  })
+  .on(ContextApplyCompaction, (state) => {
+    if (state.sawUnrecordedPluginTool === true) {
+      state.lineage = 'incomplete';
+      state.sawUnrecordedPluginTool = undefined;
+    }
+  })
+  .on(ContextClear, (state) => {
+    if (state.sawUnrecordedPluginTool === true) {
+      state.lineage = 'incomplete';
+      state.sawUnrecordedPluginTool = undefined;
+    }
+  })
+  .on(ContextUndo, (state) => {
+    if (state.sawUnrecordedPluginTool === true) {
+      state.lineage = 'incomplete';
+      state.sawUnrecordedPluginTool = undefined;
+    }
+  });
+
+/** Reads the replayable plugin tool-context projection when contributed to an agent state registry. */
+export function readPluginToolContextState(
+  states: (Pick<IAgentStateService, 'get'> & { readonly has?: IAgentStateService['has'] }) | undefined,
+): PluginToolContextReadState | undefined {
+  if (states === undefined) return undefined;
+  if (typeof states.has === 'function' && !states.has(pluginToolContextKey)) return undefined;
+  return states.get(pluginToolContextKey);
+}
+
+function indexMessageIds(messages: readonly ContextMessage[]): ReadonlyMap<string, number> {
+  const indexes = new Map<string, number>();
+  for (let i = 0; i < messages.length; i += 1) {
+    const id = messages[i]?.id;
+    if (id !== undefined && id.length > 0) indexes.set(id, i);
+  }
+  return indexes;
+}
+
+function maxTurnIdOf(messages: readonly ContextMessage[]): number | undefined {
+  let max: number | undefined;
+  for (const message of messages) {
+    const turnId = message.source?.turnId;
+    if (turnId !== undefined && (max === undefined || turnId > max)) max = turnId;
+  }
+  return max;
+}
+
+/** Resolves the inherited plugin tool-context lineage and touched owners for a new branch up to `baseAnchor`. */
+export function resolveBranchPluginToolContextSeed(
+  input: BranchPluginToolContextSeedInput,
+): BranchPluginToolContextSeed {
+  if (input.mode === 'fresh') {
+    return { lineageComplete: true, touchedOwners: [] };
+  }
+  const parentState = input.parentState;
+  if (parentState === undefined) {
+    return { lineageComplete: false, touchedOwners: [] };
+  }
+  const settled = trimToSettledContextMessages(input.parentHistory);
+  let lineageComplete = parentState.lineage === 'complete' && parentState.sawUnrecordedPluginTool !== true;
+  if (settled.length === 0 && input.parentHistory.length === 0) {
+    return {
+      lineageComplete,
+      touchedOwners: uniqueSortedStrings(parentState.touchedOwners),
+    };
+  }
+  const baseAnchor = input.baseAnchor;
+  if (baseAnchor === undefined) {
+    if (settled.length > 0) {
+      return {
+        lineageComplete: false,
+        touchedOwners: uniqueSortedStrings(parentState.touchedOwners),
+      };
+    }
+    if (parentState.touchedOwners.length === 0) {
+      return { lineageComplete, touchedOwners: [] };
+    }
+    const inheritedPreTurn: string[] = [];
+    for (const owner of parentState.touchedOwners) {
+      const anchor = parentState.firstTouchAnchors[owner];
+      if (anchor === undefined || (anchor.turnId === undefined && anchor.messageId === undefined)) {
+        lineageComplete = false;
+        inheritedPreTurn.push(owner);
+      }
+    }
+    return {
+      lineageComplete,
+      touchedOwners: uniqueSortedStrings(inheritedPreTurn),
+    };
+  }
+
+  const historyIndexes = indexMessageIds(input.parentHistory);
+  const baseMessageIndex = baseAnchor.messageId === undefined
+    ? undefined
+    : historyIndexes.get(baseAnchor.messageId);
+  const maxSettledTurnId = maxTurnIdOf(settled);
+  const inherited: string[] = [];
+
+  for (const owner of parentState.touchedOwners) {
+    const anchor = parentState.firstTouchAnchors[owner];
+    if (anchor === undefined) {
+      inherited.push(owner);
+      continue;
+    }
+    if (baseAnchor.turnId !== undefined && anchor.turnId !== undefined) {
+      if (anchor.turnId < baseAnchor.turnId) {
+        inherited.push(owner);
+        continue;
+      }
+      if (anchor.turnId > baseAnchor.turnId) continue;
+      if (anchor.messageId !== undefined && baseMessageIndex !== undefined) {
+        const anchorIndex = historyIndexes.get(anchor.messageId);
+        if (anchorIndex === undefined || anchorIndex <= baseMessageIndex) inherited.push(owner);
+        continue;
+      }
+      inherited.push(owner);
+      continue;
+    }
+    if (anchor.messageId !== undefined && baseAnchor.messageId !== undefined) {
+      if (baseMessageIndex === undefined) {
+        lineageComplete = false;
+        continue;
+      }
+      const anchorIndex = historyIndexes.get(anchor.messageId);
+      if (anchorIndex === undefined || anchorIndex <= baseMessageIndex) inherited.push(owner);
+      continue;
+    }
+    if (anchor.turnId !== undefined && baseAnchor.turnId === undefined) {
+      if (maxSettledTurnId !== undefined) {
+        if (anchor.turnId <= maxSettledTurnId) inherited.push(owner);
+      } else if (settled.length === input.parentHistory.length) {
+        inherited.push(owner);
+      } else {
+        lineageComplete = false;
+      }
+      continue;
+    }
+    inherited.push(owner);
+  }
+
+  return {
+    lineageComplete,
+    touchedOwners: uniqueSortedStrings(inherited),
+  };
+}

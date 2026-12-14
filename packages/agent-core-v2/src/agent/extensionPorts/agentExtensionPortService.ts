@@ -1,6 +1,7 @@
 import { createDecorator, ref, type LiveRef } from '#/_base/di/instantiation';
 import { Service } from '#/_base/di/service';
 import type { IDisposable } from '#/_base/di/lifecycle';
+import { ILogService } from '#/_base/log/log';
 import { LifecycleScope } from '#/app/scopes';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import type { StepContextReminderContribution } from '#/app/plugin/extensionSlots';
@@ -8,8 +9,23 @@ import { IPluginExtensionPortRegistryReader } from '#/app/pluginExtensionPorts/p
 import { IAgentContextInjectorService, type ContextInjectionContext } from '#/agent/contextInjector/contextInjector';
 import { ContextAppendLoopEvent, ContextSpliced } from '#/agent/contextMemory/contextEvents';
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
+import {
+  PLUGIN_TOOL_CONTEXT_VERSION,
+  PluginToolContextTouched,
+  pluginToolContextKey,
+  type PluginToolContextTouchReason,
+} from '#/agent/plugin/pluginToolContextOps';
+import { IAgentStateService } from '#/agent/state/agentState';
+import { IAgentToolExecutorService } from '#/agent/toolExecutor/toolExecutor';
+import type { ToolDidExecuteContext } from '#/agent/toolExecutor/toolHooks';
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
-import { IAgentToolSelectService, SELECT_TOOLS_TOOL_NAME } from '#/agent/toolSelect/toolSelect';
+import {
+  CALL_TOOL_NAME,
+  IAgentToolSelectService,
+  SELECT_TOOLS_TOOL_NAME,
+  type ShapedToolEntry,
+} from '#/agent/toolSelect/toolSelect';
+import { toolSelectPendingLoadedKey } from '#/agent/toolSelect/toolSelectService';
 import { IAgentProfileService } from '#/agent/profile/profile';
 import { resolveAgentEffectiveTrustTier } from '#/agent/profile/trustTier';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
@@ -20,16 +36,30 @@ import { isUntrustedTrustTier } from '#/kosong/provider/trustTier';
 import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import { ISessionMetadata } from '#/session/sessionMetadata/sessionMetadata';
+import { IEventDispatcher } from '#/state/eventDispatcher';
+
+import { PLUGIN_PROMPT_SECTIONS_INJECTOR, type PluginPromptSectionsDisclosure } from './promptSectionInjection';
+import {
+  collectLivePositiveToolContextEvidence,
+  evaluatePluginToolContextStatus,
+  parseSelectToolsOutputNames,
+  resolveToolOwner,
+  type PluginToolContextStatus,
+  type ToolOwnerResolution,
+} from './toolContextEvaluator';
+
+export { PLUGIN_PROMPT_SECTIONS_INJECTOR };
+export type { PluginToolContextStatus };
 
 export interface IAgentExtensionPortService {
   readonly _serviceBrand: undefined;
+  /** Durably records positive tool-context evidence for an owner namespace (`plugin:<id>`). */
+  recordOwnerTouched(ownerNamespace: string, reason: PluginToolContextTouchReason): Promise<void>;
+  /** Evaluates the current three-state (`cold | hot | unknown`) tool-context status for a plugin owner. */
+  evaluateOwnerStatus(pluginId: string): PluginToolContextStatus;
 }
 
 export const IAgentExtensionPortService = createDecorator<IAgentExtensionPortService>('agentExtensionPortService');
-
-import { PLUGIN_PROMPT_SECTIONS_INJECTOR, type PluginPromptSectionsDisclosure } from './promptSectionInjection';
-
-export { PLUGIN_PROMPT_SECTIONS_INJECTOR };
 
 function compareSectionKeys(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -55,9 +85,13 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
   declare readonly _serviceBrand: undefined;
   private readonly reminders = new Map<string, { readonly contribution: StepContextReminderContribution; readonly registration: IDisposable }>();
   private rearmPending = false;
-  private readonly activeNamespaces = new Set<string>();
-  private historyUncertain?: boolean;
-  private readonly calledTools = new Set<string>();
+  private readonly executedTools = new Set<string>();
+  private readonly calledToolCalls = new Map<string, string>();
+  private readonly rejectedToolCallIds = new Set<string>();
+  private readonly observedToolOwners = new Map<string, ToolOwnerResolution>();
+  private readonly unconfirmedTouches = new Map<string, PluginToolContextTouchReason>();
+  private readonly pendingCommits = new Map<string, Promise<void>>();
+  private toolExecutorHook?: IDisposable;
 
   constructor(
     @IPluginExtensionPortRegistryReader private readonly extensions: IPluginExtensionPortRegistryReader,
@@ -71,51 +105,285 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
     @IEventBus eventBus: IEventBus,
     @IAgentToolRegistryService private readonly tools: IAgentToolRegistryService,
     @IAgentContextMemoryService private readonly memory: IAgentContextMemoryService,
+    @IAgentStateService private readonly states: IAgentStateService,
+    @IEventDispatcher private readonly dispatcher: IEventDispatcher,
+    @ILogService private readonly log: ILogService,
     @ref(IAgentToolSelectService) private readonly toolSelect: LiveRef<IAgentToolSelectService>,
+    @ref(IAgentToolExecutorService) private readonly toolExecutor?: LiveRef<IAgentToolExecutorService>,
     @ref(IAgentLifecycleService) private readonly agentLifecycle?: LiveRef<IAgentLifecycleService>,
   ) {
     super();
+    this.states.contributeState(pluginToolContextKey);
+    this.recordObservedTools(this.tools.list());
     this._register(eventBus.subscribe(ContextSpliced, (splice) => {
       if (splice.deleteCount > 0) {
         this.rearmPending = true;
-        this.historyUncertain = true;
+        this.capturePendingLoadsSync();
       }
     }));
     this._register(eventBus.subscribe(ContextAppendLoopEvent, ({ event }) => {
-      if (event.type === 'tool.call' && !this.historyUncertain) this.calledTools.add(event.name);
+      if (event.type === 'tool.call') this.calledToolCalls.set(event.toolCallId, event.name);
     }));
+    this.bindToolExecutorHook();
+    if (this.toolExecutor !== undefined) {
+      this._register(this.toolExecutor.onDidChange(() => this.bindToolExecutorHook()));
+    }
     this._register(this.injector.register<PluginPromptSectionsDisclosure>(PLUGIN_PROMPT_SECTIONS_INJECTOR, (context) => this.reconcilePromptSections(context)));
     this.synchronizeReminders();
     this._register(this.extensions.onDidChange(() => this.synchronizeReminders()));
     this._register({ dispose: async () => {
+      await this.toolExecutorHook?.dispose();
+      this.toolExecutorHook = undefined;
       for (const entry of this.reminders.values()) await entry.registration.dispose();
       this.reminders.clear();
     } });
   }
 
-  private coldNamespaces(): ReadonlySet<string> {
-    const cold = new Set<string>();
-    const select = this.toolSelect.current;
-    if (this.historyUncertain || !select?.enabled()) return cold;
-    const entries = this.tools.list();
-    const shaped = select.shapeTools(entries);
-    if (!shaped.some((entry) => entry.name === SELECT_TOOLS_TOOL_NAME) || shaped.some((entry) => entry.source === 'mcp')) return cold;
-    const available = new Set(shaped.map((entry) => entry.name));
-    const loadable = new Set(select.listToolNamespaces().map((entry) => entry.namespace));
-    for (const entry of entries) {
-      const namespace = entry.discovery?.namespace;
-      if (entry.source !== 'plugin') continue;
-      if (!namespace?.startsWith('plugin:')) return new Set();
-      if (available.has(entry.name) || this.calledTools.has(entry.name) || entry.disclosure === 'inline') this.activeNamespaces.add(namespace);
-      else if (loadable.has(namespace)) cold.add(namespace);
+  async recordOwnerTouched(ownerNamespace: string, reason: PluginToolContextTouchReason): Promise<void> {
+    if (!ownerNamespace.startsWith('plugin:') || ownerNamespace.length <= 'plugin:'.length) return;
+    if (this.states.get(pluginToolContextKey).touchedOwners.includes(ownerNamespace)) {
+      this.unconfirmedTouches.delete(ownerNamespace);
+      return;
     }
-    for (const namespace of this.activeNamespaces) cold.delete(namespace);
-    return cold;
+    const inFlight = this.pendingCommits.get(ownerNamespace);
+    if (inFlight !== undefined) {
+      await inFlight;
+      return;
+    }
+    this.unconfirmedTouches.set(ownerNamespace, reason);
+    const work = this.commitTouchDurably(ownerNamespace, reason);
+    this.pendingCommits.set(ownerNamespace, work);
+    try {
+      await work;
+    } finally {
+      if (this.pendingCommits.get(ownerNamespace) === work) this.pendingCommits.delete(ownerNamespace);
+    }
+  }
+
+  evaluateOwnerStatus(pluginId: string): PluginToolContextStatus {
+    const ownerNamespace = `plugin:${pluginId}`;
+    const snapshot = this.buildEvaluationSnapshot();
+    return evaluatePluginToolContextStatus({
+      ownerNamespace,
+      durableState: snapshot.durableState,
+      durableTouched: snapshot.durableTouched,
+      unconfirmedTouches: snapshot.unconfirmedTouches,
+      selectEnabled: snapshot.selectEnabled,
+      hasSelectToolsEntry: snapshot.hasSelectToolsEntry,
+      entries: snapshot.entries,
+      shapedByName: snapshot.shapedByName,
+      loadableNamespaces: snapshot.loadableNamespaces,
+      hasAmbiguousEvidence: snapshot.evidence.hasAmbiguousEvidence,
+    });
+  }
+
+  private async commitTouchDurably(owner: string, reason: PluginToolContextTouchReason): Promise<void> {
+    try {
+      await this.dispatcher.dispatch(new PluginToolContextTouched({
+        version: PLUGIN_TOOL_CONTEXT_VERSION,
+        owner,
+        reason,
+      }));
+      this.unconfirmedTouches.delete(owner);
+    } catch (error) {
+      this.log.warn('failed to persist plugin tool context touch', { owner, reason, error });
+    }
+  }
+
+  private bindToolExecutorHook(): void {
+    void this.toolExecutorHook?.dispose();
+    this.toolExecutorHook = undefined;
+    const executor = this.toolExecutor?.current;
+    if (executor === undefined) return;
+    this.toolExecutorHook = executor.hooks.onDidExecuteTool.register('plugin-tool-context', async (ctx, next) => {
+      await next();
+      await this.observeToolExecution(ctx);
+    });
+  }
+
+  private async observeToolExecution(ctx: ToolDidExecuteContext): Promise<void> {
+    const pendingLoaded = this.readPendingLoaded();
+    const toolName = ctx.toolCall.name;
+
+    if (toolName === SELECT_TOOLS_TOOL_NAME) {
+      if (ctx.outcome !== 'executed' || ctx.result.isError === true) return;
+      const args = ctx.args !== null && typeof ctx.args === 'object' && !Array.isArray(ctx.args)
+        ? ctx.args as { readonly names?: unknown; readonly query?: unknown }
+        : undefined;
+      if (args?.names === undefined && args?.query === undefined) return;
+      const loadReason: PluginToolContextTouchReason = args.query !== undefined ? 'tool_select_search' : 'tool_select_load';
+      const touches = new Map<string, PluginToolContextTouchReason>();
+      const infoByName = this.indexToolInfos();
+      const recordName = (name: string, reason: PluginToolContextTouchReason): void => {
+        const resolved = this.resolveRegisteredOrObservedOwner(name, infoByName);
+        if (resolved?.kind === 'owner' && !touches.has(resolved.namespace)) touches.set(resolved.namespace, reason);
+      };
+      if (typeof ctx.result.output === 'string') {
+        const parsed = parseSelectToolsOutputNames(ctx.result.output);
+        for (const name of parsed.loaded) recordName(name, loadReason);
+        for (const name of parsed.alreadyAvailable) recordName(name, 'tool_select_already_available');
+      }
+      if (pendingLoaded !== undefined) {
+        for (const name of pendingLoaded) recordName(name, loadReason);
+      }
+      for (const [owner, reason] of touches) await this.recordOwnerTouched(owner, reason);
+      return;
+    }
+
+    if (toolName === CALL_TOOL_NAME) {
+      const targetName = ctx.args !== null && typeof ctx.args === 'object' && !Array.isArray(ctx.args)
+        ? (ctx.args as { readonly name?: unknown }).name
+        : undefined;
+      if (typeof targetName === 'string' && pendingLoaded?.has(targetName) === true) {
+        await this.commitToolNameTouch(targetName, 'tool_correction');
+      }
+      return;
+    }
+
+    if (ctx.outcome === 'executed') {
+      this.executedTools.add(toolName);
+      await this.commitToolNameTouch(toolName, 'tool_call');
+      return;
+    }
+
+    if (ctx.outcome === 'preflight-rejected' && pendingLoaded?.has(toolName) === true) {
+      await this.commitToolNameTouch(toolName, 'tool_correction');
+      return;
+    }
+
+    if (ctx.outcome === 'preflight-rejected' || ctx.outcome === 'vetoed' || ctx.outcome === 'skipped') {
+      this.rejectedToolCallIds.add(ctx.toolCall.id);
+      this.calledToolCalls.delete(ctx.toolCall.id);
+    }
+  }
+
+  private async commitToolNameTouch(name: string, reason: PluginToolContextTouchReason): Promise<void> {
+    const resolved = this.resolveRegisteredOrObservedOwner(name, this.indexToolInfos());
+    if (resolved?.kind === 'owner') {
+      await this.recordOwnerTouched(resolved.namespace, reason);
+    }
+  }
+
+  private capturePendingLoadsSync(): void {
+    const pendingLoaded = this.readPendingLoaded();
+    if (pendingLoaded === undefined || pendingLoaded.size === 0) return;
+    const infoByName = this.indexToolInfos();
+    for (const name of pendingLoaded) {
+      const resolved = this.resolveRegisteredOrObservedOwner(name, infoByName);
+      if (resolved?.kind === 'owner') {
+        void this.recordOwnerTouched(resolved.namespace, 'tool_select_load');
+      }
+    }
+  }
+
+  private readPendingLoaded(): ReadonlySet<string> | undefined {
+    if (!this.states.has(toolSelectPendingLoadedKey)) return undefined;
+    return this.states.get(toolSelectPendingLoadedKey);
+  }
+
+  private recordObservedTools(entries: ReturnType<IAgentToolRegistryService['list']>): void {
+    for (const entry of entries) {
+      const resolved = resolveToolOwner(entry);
+      if (resolved.kind === 'owner' || resolved.kind === 'unrelated') {
+        this.observedToolOwners.set(entry.name, resolved);
+      }
+    }
+  }
+
+  private resolveRegisteredOrObservedOwner(
+    name: string,
+    infoByName: ReadonlyMap<string, ReturnType<IAgentToolRegistryService['list']>[number]>,
+  ): ToolOwnerResolution | undefined {
+    const info = infoByName.get(name);
+    if (info !== undefined) {
+      const resolved = resolveToolOwner(info);
+      if (resolved.kind === 'owner' || resolved.kind === 'unrelated') {
+        this.observedToolOwners.set(name, resolved);
+      }
+      return resolved;
+    }
+    return this.observedToolOwners.get(name);
+  }
+
+  private indexToolInfos() {
+    const entries = this.tools.list();
+    this.recordObservedTools(entries);
+    const byName = new Map<string, ReturnType<IAgentToolRegistryService['list']>[number]>();
+    for (const entry of entries) {
+      if (!byName.has(entry.name)) byName.set(entry.name, entry);
+    }
+    return byName;
+  }
+
+  private activeCalledToolNames(): ReadonlySet<string> {
+    const names = new Set<string>();
+    for (const [id, name] of this.calledToolCalls) {
+      if (!this.rejectedToolCallIds.has(id)) names.add(name);
+    }
+    return names;
+  }
+
+  private buildEvaluationSnapshot() {
+    const entries = this.tools.list();
+    this.recordObservedTools(entries);
+    const history = this.memory.get();
+    const pendingLoaded = this.readPendingLoaded();
+    const evidence = collectLivePositiveToolContextEvidence({
+      entries,
+      observedToolOwners: this.observedToolOwners,
+      history,
+      pendingLoaded,
+      executedTools: this.executedTools,
+      calledTools: this.activeCalledToolNames(),
+      rejectedToolCallIds: this.rejectedToolCallIds,
+    });
+    const durableState = this.states.get(pluginToolContextKey);
+    const durableTouched = new Set(durableState.touchedOwners);
+    const unconfirmedTouches = new Set(this.unconfirmedTouches.keys());
+    const select = this.toolSelect.current;
+    const selectEnabled = select?.enabled() === true;
+    const shaped = selectEnabled ? select.shapeTools(entries) : [];
+    const hasSelectToolsEntry = selectEnabled && shaped.some((entry) => entry.name === SELECT_TOOLS_TOOL_NAME);
+    const shapedByName = new Map<string, ShapedToolEntry>();
+    for (const entry of shaped) {
+      if (!shapedByName.has(entry.name)) shapedByName.set(entry.name, entry);
+    }
+    const loadableNamespaces = new Set(selectEnabled ? select.listToolNamespaces().map((entry) => entry.namespace) : []);
+    return {
+      entries,
+      evidence,
+      durableState,
+      durableTouched,
+      unconfirmedTouches,
+      selectEnabled,
+      hasSelectToolsEntry,
+      shapedByName,
+      loadableNamespaces,
+    };
+  }
+
+  private async flushAndCommitLiveEvidence(): Promise<ReturnType<AgentExtensionPortService['buildEvaluationSnapshot']>> {
+    if (this.pendingCommits.size > 0) {
+      await Promise.allSettled(this.pendingCommits.values());
+    }
+    for (const [owner, reason] of Array.from(this.unconfirmedTouches)) {
+      await this.recordOwnerTouched(owner, reason);
+    }
+    const initial = this.buildEvaluationSnapshot();
+    let committedAny = false;
+    for (const [owner, reason] of initial.evidence.touches) {
+      if (initial.durableTouched.has(owner)) continue;
+      await this.recordOwnerTouched(owner, reason);
+      committedAny = true;
+    }
+    return committedAny ? this.buildEvaluationSnapshot() : initial;
   }
 
   private async reconcilePromptSections(context: ContextInjectionContext<PluginPromptSectionsDisclosure>) {
     const step = context.step;
     if (step === undefined) return undefined;
+    const snapshot = await this.flushAndCommitLiveEvidence();
+    step.signal.throwIfAborted();
     const profileData = this.profile.data();
     const trustTier = resolveAgentEffectiveTrustTier({
       modelAlias: profileData.modelAlias,
@@ -139,29 +407,41 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
     const retained = context.lastDisclosure ?? {};
     const previous = rearm ? {} : retained;
     const next: PluginPromptSectionsDisclosure = {};
+    const transientSkippedKeys = new Set<string>();
     const contributions = this.extensions.activePromptSections().filter((entry) => !untrusted || entry.hostTopology === false).toSorted((a, b) =>
       compareSectionKeys(`${a.pluginId}/${a.sectionId}`, `${b.pluginId}/${b.sectionId}`));
-    this.historyUncertain ??= this.agent.isBranch === true || context.lastDisclosure !== undefined || this.memory.get().some((message) =>
-      message.inheritedSeed || message.role === 'assistant' || message.role === 'tool' || message.origin?.kind === 'compaction_summary');
-    const cold = contributions.length === 0 ? undefined : this.coldNamespaces();
     for (const contribution of contributions) {
       const key = `${contribution.pluginId}/${contribution.sectionId}`;
-      const namespace = `plugin:${contribution.pluginId}`;
-      const toolContext = cold?.has(namespace) ? 'cold' : 'active';
-      if (toolContext === 'active') this.activeNamespaces.add(namespace);
+      const ownerNamespace = `plugin:${contribution.pluginId}`;
+      const status = evaluatePluginToolContextStatus({
+        ownerNamespace,
+        durableState: snapshot.durableState,
+        durableTouched: snapshot.durableTouched,
+        unconfirmedTouches: snapshot.unconfirmedTouches,
+        selectEnabled: snapshot.selectEnabled,
+        hasSelectToolsEntry: snapshot.hasSelectToolsEntry,
+        entries: snapshot.entries,
+        shapedByName: snapshot.shapedByName,
+        loadableNamespaces: snapshot.loadableNamespaces,
+        hasAmbiguousEvidence: snapshot.evidence.hasAmbiguousEvidence,
+      });
+      const toolContext = status === 'cold' ? 'cold' : 'active';
       const rendered = await this.extensions.renderPromptSection(contribution, { ...renderContext, toolContext });
       step.signal.throwIfAborted();
       if (rendered === undefined) {
+        transientSkippedKeys.add(key);
         const kept = retained[key];
-        if (kept !== undefined) next[key] = kept;
+        if (!rearm && kept !== undefined) next[key] = kept;
         continue;
       }
       const body = rendered.trim();
       if (body.length === 0) continue;
       next[key] = { body, hostTopology: contribution.hostTopology !== false };
     }
-    this.rearmPending = false;
-    if (disclosuresEqual(previous, next) && disclosuresEqual(retained, next)) return undefined;
+    if (disclosuresEqual(previous, next) && disclosuresEqual(retained, next)) {
+      if (transientSkippedKeys.size === 0) this.rearmPending = false;
+      return undefined;
+    }
     const blocks: string[] = [];
     for (const key of Object.keys(next).toSorted(compareSectionKeys)) {
       if (previous[key]?.body === next[key]!.body && previous[key]?.hostTopology === next[key]!.hostTopology) continue;
@@ -171,13 +451,17 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
       blocks.push(`<plugin_prompt_section plugin="${escapeXmlAttribute(pluginId)}" section="${escapeXmlAttribute(sectionId)}">\n${next[key]!.body}\n</plugin_prompt_section>`);
     }
     for (const key of Object.keys(retained).toSorted(compareSectionKeys)) {
-      if (next[key] !== undefined) continue;
+      if (next[key] !== undefined || transientSkippedKeys.has(key)) continue;
       const separator = key.indexOf('/');
       const pluginId = key.slice(0, separator);
       const sectionId = key.slice(separator + 1);
       blocks.push(`<plugin_prompt_section_removed plugin="${escapeXmlAttribute(pluginId)}" section="${escapeXmlAttribute(sectionId)}"/>`);
     }
-    if (blocks.length === 0) return undefined;
+    if (blocks.length === 0) {
+      if (transientSkippedKeys.size === 0) this.rearmPending = false;
+      return undefined;
+    }
+    this.rearmPending = false;
     return { content: blocks.join('\n\n'), disclosure: next };
   }
 

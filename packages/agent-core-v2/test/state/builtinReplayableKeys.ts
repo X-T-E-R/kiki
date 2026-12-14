@@ -22,6 +22,7 @@ import {
 } from '#/agent/permissionMode/permissionModeOps';
 import { permissionRulesKey } from '#/agent/permissionRules/permissionRulesOps';
 import { pluginSessionStartSnapshotKey } from '#/agent/plugin/agentPluginOps';
+import { pluginToolContextKey } from '#/agent/plugin/pluginToolContextOps';
 import { promptAdmissionKey, promptRetryReceiptKey } from '#/agent/prompt/promptOps';
 import { promptIdentityKey, promptQueueKey, promptResolutionKey } from '#/agent/prompt/promptService';
 import { modelSwitchQueueKey } from '#/agent/prompt/modelSwitchQueueOps';
@@ -71,6 +72,7 @@ export const BUILTIN_REPLAYABLE_STATE_KEYS: readonly ReplayableStateKey<any>[] =
   branchToolLockKey,
   permissionRulesKey,
   pluginSessionStartSnapshotKey,
+  pluginToolContextKey,
   promptAdmissionKey,
   promptRetryReceiptKey,
   promptResolutionKey,
