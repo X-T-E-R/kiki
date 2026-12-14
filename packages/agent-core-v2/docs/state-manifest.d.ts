@@ -29,7 +29,7 @@
 // references become '(circular)', and class instances collapse to a '(ClassName)'
 // marker — the wire shape of an entry is the JSON projection of the type here.
 //
-// Index (App: 0 keys · Workspace: 6 keys · Session: 20 keys · Agent: 128 keys)
+// Index (App: 0 keys · Workspace: 6 keys · Session: 20 keys · Agent: 129 keys)
 //   App
 //   Workspace
 //     workspaceDirs.ephemeralDirs          src/workspace/workspaceDirs/workspaceDirsService.ts
@@ -136,6 +136,7 @@
 //     plan.wasActive                                  src/features/plan/injection/planModeInjection.ts
 //     plugin.states.conversation                      src/agent/pluginState/pluginStateKeys.ts
 //     plugin.states.world                             src/agent/pluginState/pluginStateKeys.ts
+//     plugin.toolContext                              src/agent/plugin/pluginToolContextOps.ts
 //     pluginSessionStartSnapshot                      src/agent/plugin/agentPluginOps.ts
 //     profile                                         src/agent/profile/profileOps.ts
 //     profile.activeToolNamesOverlay                  src/agent/profile/profileService.ts
@@ -4721,6 +4722,20 @@ export interface AgentStateSnapshot {
   };
   // src/agent/plugin/agentPluginService.ts
   'agentPlugin.sessionStartRefreshPending': boolean;
+  // src/agent/plugin/pluginToolContextOps.ts
+  // replayable · durable — folds: PluginToolContextTouched, PluginToolContextSeeded, BranchBase, TurnPrompt, TurnStarted, ContextAppendMessage, ContextAppendLoopEvent, ContextApplyCompaction, ContextClear, ContextUndo
+  'plugin.toolContext': {
+    version: 1;
+    lineage: 'complete' | 'incomplete';
+    touchedOwners: string[];
+    firstTouchAnchors: Record<string, {
+      turnId?: number;
+      messageId?: string;
+    }>;
+    currentTurnId?: number;
+    lastMessageId?: string;
+    sawUnrecordedPluginTool?: boolean;
+  };
   // src/agent/pluginState/pluginStateKeys.ts
   // replayable · durable · undoable — folds: PluginFactRecorded
   'plugin.states.conversation': /* Ledger — packages/agent-core-v2/src/agent/pluginState/pluginStateKeys.ts */ {
