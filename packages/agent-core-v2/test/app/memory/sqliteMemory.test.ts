@@ -1297,8 +1297,7 @@ describe('Memory recall and complete working units', () => {
     ix.stub(IAgentContextMemoryService, { get: () => messages });
     ix.set(IAgentMemorySnapshot, new SyncDescriptor(AgentMemorySnapshot));
     const snapshot = ix.get(IAgentMemorySnapshot);
-    await snapshot.get();
-    const first = await snapshot.refreshIfDirty();
+    const first = await snapshot.get();
     expect(first).toContain(saved.body);
     expect(await snapshot.refreshIfDirty()).toBeUndefined();
     const other = new TestInstantiationService();
@@ -1340,8 +1339,8 @@ describe('Memory recall and complete working units', () => {
     ix.stub(ISessionTodoService, { getNotes: () => ({ notes: { goal: 'Finish the compilation policy work.' } }) });
     ix.set(IAgentMemorySnapshot, new SyncDescriptor(AgentMemorySnapshot));
     const snapshot = ix.get(IAgentMemorySnapshot);
-    await snapshot.get();
-    expect(await snapshot.refreshIfDirty()).toContain(saved.body);
+    expect(await snapshot.get()).toContain(saved.body);
+    expect(await snapshot.refreshIfDirty()).toBeUndefined();
     enabled = false;
     expect(await snapshot.refreshIfDirty()).not.toContain(saved.body);
     expect(await snapshot.get()).toContain('status=disabled');

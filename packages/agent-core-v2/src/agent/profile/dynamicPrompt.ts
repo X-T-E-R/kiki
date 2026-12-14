@@ -92,7 +92,11 @@ export class DynamicPromptInjection extends Service implements IDynamicPromptInj
       await profile.reconcileMemorySnapshot();
       const snapshot = states.get(dynamicPromptKey);
       if (snapshot === undefined || (!snapshot.enabled && snapshot.context.space === undefined)) return undefined;
-      const disclosed = lastDisclosure as { revision?: number; sectionHashes?: Record<string, string> } | undefined;
+      const disclosed = lastDisclosure as {
+        revision?: number;
+        sectionHashes?: Record<string, string>;
+        memoryScopes?: readonly unknown[];
+      } | undefined;
       let completeRevision: number | undefined;
       const history = context.get();
       for (const position of injectedPositions) {
@@ -103,14 +107,18 @@ export class DynamicPromptInjection extends Service implements IDynamicPromptInj
       const previous = completeRevision === disclosed?.revision ? disclosed : undefined;
       const delivery = memory.projectionView === undefined ? undefined : memorySnapshotDelivery(history, memory.projectionView);
       const missingMemoryBodies = (delivery?.references.length ?? 0) > 0;
-      if (previous?.revision === snapshot.revision && !missingMemoryBodies) return undefined;
+      const currentMemoryScopes = memory.projectionView?.scopes;
+      const memoryScopesChanged = previous !== undefined && currentMemoryScopes !== undefined
+        && previous.memoryScopes !== undefined
+        && JSON.stringify(previous.memoryScopes) !== JSON.stringify(currentMemoryScopes);
+      if (previous?.revision === snapshot.revision && !missingMemoryBodies && !memoryScopesChanged) return undefined;
       const sections = snapshot.enabled ? dynamicPromptSections(snapshot.context) : { space: renderSpaceContext(snapshot.context.space) };
       const sectionHashes = Object.fromEntries(Object.entries(sections).map(([name, text]) => [name, promptSectionHash(text)]));
       const changed = Object.entries(sections).filter(([name, text]) => {
         const previousHash = previous?.sectionHashes?.[name];
         const unchanged = previousHash !== undefined && (previousHash === sectionHashes[name]
           || (name === 'memory' && previousHash === createHash('sha256').update(text).digest('hex')));
-        return !unchanged || (name === 'memory' && missingMemoryBodies);
+        return !unchanged || (name === 'memory' && (missingMemoryBodies || memoryScopesChanged));
       })
         .map(([name, text]) => [name, name === 'memory' && delivery !== undefined ? `## Scoped memory — Saved memory / as-of projection\n${delivery.text}` : text] as const);
       if (changed.length === 0) return undefined;
@@ -126,6 +134,7 @@ export class DynamicPromptInjection extends Service implements IDynamicPromptInj
       };
       return { content,
         disclosure: { revision: snapshot.revision, sectionHash: snapshot.hash, sectionHashes, memoryRange,
+          memoryScopes: memoryRange === undefined ? previous?.memoryScopes : currentMemoryScopes,
           memoryReferences: memoryRange === undefined ? undefined : memory.projectionView?.workset?.entries.map((entry) => ({ scope: entry.scope, id: entry.id, observed_revision: entry.revision })),
           memoryCompleteReferences: memoryRange === undefined ? undefined : delivery?.references,
           instructions: changed.some(([name]) => name === 'instructions') ? { mode: 'replace', files: snapshot.context.agentsMdFiles ?? [] } : undefined,

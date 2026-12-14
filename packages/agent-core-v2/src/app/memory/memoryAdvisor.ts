@@ -35,7 +35,7 @@ import {
 import { runMemoryAdvice } from './memoryAdvisorCatalog';
 import { advisorStatus, memoryAdviceKey, memoryAdviceRecommends, type MemoryAdvice } from './memoryAdvisorTypes';
 import { renderMemoryWorkingSet } from './memoryContext';
-import { resolveMemoryHostId } from './projectIdentityBindings';
+import { isMemoryVisibleOnHost, resolveMemoryHostId } from './projectIdentityBindings';
 
 export interface IAgentMemoryAdvisor {
   readonly _serviceBrand: undefined;
@@ -48,6 +48,7 @@ export class AgentMemoryAdvisor extends Service implements IAgentMemoryAdvisor {
   private pending?: Promise<void>;
   private completed?: MemoryAdvice;
   private fingerprint = '';
+  private flightWaited = false;
   private currentStatus = advisorStatus('unconfigured');
   private turnId?: number;
   private calls = 0;
@@ -83,6 +84,7 @@ export class AgentMemoryAdvisor extends Service implements IAgentMemoryAdvisor {
             await this.beforeStep(context);
           } catch (error) {
             this.cancel();
+            this.fingerprint = '';
             this.currentStatus = advisorStatus('failed', { reason: selectorFailure(error) });
           }
           await next();
@@ -109,11 +111,17 @@ export class AgentMemoryAdvisor extends Service implements IAgentMemoryAdvisor {
       }),
     );
   }
+  private currentHostId(): string {
+    return this.bootstrap === undefined
+      ? resolveMemoryHostId()
+      : resolveMemoryHostId((name) => this.bootstrap.getEnv(name), this.bootstrap.homeDir);
+  }
   private cancel(): void {
     this.controller?.abort('aborted');
     this.controller = undefined;
     this.pending = undefined;
     this.completed = undefined;
+    this.flightWaited = false;
     this.snapshot.setAdvice?.(undefined);
   }
   private reset(): void {
@@ -158,27 +166,32 @@ export class AgentMemoryAdvisor extends Service implements IAgentMemoryAdvisor {
     const config = settings?.advisor;
     if (!memoryEnabled(settings, this.session.workspaceId) || settings.budget === 0) {
       this.cancel();
+      this.fingerprint = '';
       this.currentStatus = advisorStatus('disabled');
       return;
     }
     if (config?.mode === 'off') {
       this.cancel();
+      this.fingerprint = '';
       this.currentStatus = advisorStatus('off');
       return;
     }
     if (config === undefined || (config.source === undefined && config.selector === undefined)) {
       this.cancel();
+      this.fingerprint = '';
       this.currentStatus = advisorStatus('unconfigured', { reason: 'unconfigured' });
       return;
     }
     if (this.agent.agentId !== 'main' && !config.apply_to_children) {
       this.cancel();
+      this.fingerprint = '';
       this.currentStatus = advisorStatus('disabled');
       return;
     }
     const described = this.selector.describe(config, this.session.workspaceId);
     if (described.state === 'failed') {
       this.cancel();
+      this.fingerprint = '';
       this.currentStatus = { ...described, state: 'failed' };
       return;
     }
@@ -193,6 +206,7 @@ export class AgentMemoryAdvisor extends Service implements IAgentMemoryAdvisor {
       !this.permitted(config.source?.kind === 'connection' ? `connection:${config.source.connection}/${described.model ?? ''}` : config.source?.model ?? config.selector!.model, described.protocol ?? config.selector?.protocol ?? 'chat_json')
     ) {
       this.cancel();
+      this.fingerprint = '';
       this.currentStatus = { ...described, state: 'failed', reason: 'not_permitted' };
       return;
     }
@@ -200,30 +214,40 @@ export class AgentMemoryAdvisor extends Service implements IAgentMemoryAdvisor {
     if (this.disposed || epoch !== this.epoch) return;
     if (this.store.snapshot === undefined) {
       this.cancel();
+      this.fingerprint = '';
       this.currentStatus = advisorStatus('unsupported_store', { reason: 'unsupported_store' });
       return;
     }
     await (this.snapshot.refreshView?.() ?? this.snapshot.refreshIfDirty());
     if (this.disposed || epoch !== this.epoch) return;
     const view = this.snapshot.projectionView;
-    if (view === undefined) return;
+    if (view === undefined || view.scopes.length === 0) {
+      this.cancel();
+      this.fingerprint = '';
+      return;
+    }
     if (this.turnId !== context.turnId) {
       this.turnId = context.turnId;
       this.calls = 0;
     }
-    const query = this.snapshot.advisorRequest ?? '';
+    const query = this.snapshot.advisorSelectorRequest ?? this.snapshot.advisorRequest ?? '';
     if (query.trim() === '') {
       this.cancel();
       this.fingerprint = '';
       return;
     }
+    const hostId = this.currentHostId();
     const fingerprint = JSON.stringify([
       query,
       this.snapshot.advisorRequestIdentity,
       config,
       view.scopes,
+      hostId,
       this.profile.data().boundProfile,
       described.destination,
+      described.model,
+      described.protocol,
+      epoch,
     ]);
     if (fingerprint !== this.fingerprint) {
       this.cancel();
@@ -238,6 +262,7 @@ export class AgentMemoryAdvisor extends Service implements IAgentMemoryAdvisor {
       }
       const controller = new AbortController();
       this.controller = controller;
+      this.flightWaited = false;
       const timer = setTimeout(() => controller.abort('timeout'), config.timeout_ms);
       const stats = selectorStats();
       this.calls++;
@@ -275,6 +300,7 @@ export class AgentMemoryAdvisor extends Service implements IAgentMemoryAdvisor {
               !this.disposed &&
               !controller.signal.aborted &&
               this.controller === controller &&
+              this.epoch === epoch &&
               this.fingerprint === fingerprint
             ) {
               this.failures = 0;
@@ -284,7 +310,7 @@ export class AgentMemoryAdvisor extends Service implements IAgentMemoryAdvisor {
             }
           },
           (error: unknown) => {
-            if (this.controller !== controller || this.disposed) return;
+            if (this.controller !== controller || this.disposed || this.epoch !== epoch) return;
             const reason = selectorFailure(error, controller.signal);
             this.currentStatus = {
               ...described,
@@ -316,8 +342,36 @@ export class AgentMemoryAdvisor extends Service implements IAgentMemoryAdvisor {
         });
     }
     const wait = memoryAdvisorFirstStepWaitMs(config, described.protocol ?? config.selector?.protocol);
-    if (context.firstStepOfTurn && this.pending !== undefined && wait > 0)
+    if (context.firstStepOfTurn && this.pending !== undefined && wait > 0 && !this.flightWaited) {
+      this.flightWaited = true;
       await waitForAdvice(this.pending, wait, context.signal);
+    }
+    if (this.disposed || epoch !== this.epoch || this.fingerprint !== fingerprint) return;
+    const latestSettings = this.memoryConfig.get<MemoryConfig>(MEMORY_SECTION);
+    const enabledNow = memoryEnabled(latestSettings, this.session.workspaceId) && latestSettings.budget > 0;
+    const admittedNow =
+      enabledNow &&
+      this.policy.admit('memory', {
+        sessionId: this.session.sessionId,
+        workspaceId: this.session.workspaceId,
+        agentId: this.agent.agentId,
+      }).admitted &&
+      this.permitted(
+        config.source?.kind === 'connection'
+          ? `connection:${config.source.connection}/${described.model ?? ''}`
+          : config.source?.model ?? config.selector!.model,
+        described.protocol ?? config.selector?.protocol ?? 'chat_json',
+      );
+    if (!enabledNow || !admittedNow || this.currentHostId() !== hostId) {
+      this.cancel();
+      this.fingerprint = '';
+      this.currentStatus = !enabledNow
+        ? advisorStatus('disabled')
+        : !admittedNow
+          ? { ...described, state: 'failed', reason: 'not_permitted' }
+          : this.currentStatus;
+      return;
+    }
     if (this.completed !== undefined && this.completed.fingerprint === this.fingerprint) {
       if (memoryAdviceRecommends(this.completed)) this.snapshot.setAdvice?.(this.completed);
       this.currentStatus = this.completed.status;
@@ -335,9 +389,12 @@ export class AgentMemoryAdvisor extends Service implements IAgentMemoryAdvisor {
         : this.currentStatus;
     const view = this.snapshot.projectionView;
     if (view === undefined) return this.currentStatus;
+    const hostId = this.bootstrap === undefined
+      ? undefined
+      : resolveMemoryHostId((name) => this.bootstrap.getEnv(name), this.bootstrap.homeDir);
     const current = new Map(
       view.entries
-        .filter((entry) => entry.status === 'active' && memoryApplicability(entry) !== 'expired')
+        .filter((entry) => entry.status === 'active' && memoryApplicability(entry) !== 'expired' && (hostId === undefined || isMemoryVisibleOnHost(entry, hostId)))
         .map((entry) => [memoryAdviceKey(entry), entry]),
     );
     const items = this.completed.items.filter(
@@ -352,9 +409,7 @@ export class AgentMemoryAdvisor extends Service implements IAgentMemoryAdvisor {
       Math.min(1_000, settings.budget),
       Date.now(),
       undefined,
-      this.bootstrap === undefined
-        ? undefined
-        : resolveMemoryHostId((name) => this.bootstrap.getEnv(name), this.bootstrap.homeDir),
+      hostId,
     );
     const delivered = new Set(view.workset?.entries.map(memoryAdviceKey));
     return {

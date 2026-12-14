@@ -78,42 +78,69 @@ export function renderMemoryWorkingSet(
   const pinned = active.filter((entry) => entry.pinned).toSorted((a, b) => a.id.localeCompare(b.id));
   const current = new Map(active.map((entry) => [memoryAdviceKey(entry), entry]));
   const valid = (advice?.items ?? []).filter((item) => current.get(item.key)?.revision === item.revision);
-  const uses = new Map(valid.filter((item) => item.use !== 'skip').map((item) => [item.key, item.use]));
+  const candidateUses = new Map(valid.filter((item) => item.use !== 'skip').map((item) => [item.key, item.use]));
   const priority = { apply: 0, history: 1, recommended: 2, skip: 3 };
   const recommended = valid.filter((item) => item.use !== 'skip').toSorted((a, b) => priority[a.use] - priority[b.use] || (b.score ?? 0) - (a.score ?? 0)).map((item) => current.get(item.key)!);
-  const skipped = new Set(advice?.mode === 'select' ? valid.filter((item) => item.use === 'skip').map((item) => item.key) : []);
+  const skipped = new Set(advice?.mode === 'select' && candidateUses.size > 0 ? valid.filter((item) => item.use === 'skip').map((item) => item.key) : []);
   const ordered = [...new Map([...ranked.filter((entry) => entry.score_details.exactIdentifier), ...recommended, ...ranked.filter((entry) => !skipped.has(memoryAdviceKey(entry)) || entry.pinned), ...pinned].map((entry) => [memoryAdviceKey(entry), entry])).values()];
-  const selected: MemoryRecallEntry[] = [];
-  const selectedUnits: string[] = [];
-  const header = workingSetHeader(snapshot.generation, uses.size > 0);
-  const footer = '</memory-workset>';
-  const headerCounts = countTokenCodepoints(header);
-  const footerCounts = countTokenCodepoints(footer);
-  let totalAscii = headerCounts.ascii + footerCounts.ascii;
-  let totalNonAscii = headerCounts.nonAscii + footerCounts.nonAscii;
-  let selectedChars = header.length + footer.length;
-  for (const entry of ordered) {
-    const currentTokens = Math.ceil(totalAscii / 4) + totalNonAscii;
-    const remainingChars = characters - selectedChars;
-    const remainingTokens = tokens - currentTokens;
-    if (remainingChars < 48 || remainingTokens < 8) break;
-    if (entry.id.length + entry.title.length + entry.body.length + 40 > remainingChars) continue;
-    const unit = renderUnit(entry, uses.get(memoryAdviceKey(entry)));
-    const sepChars = selectedUnits.length > 0 ? 1 : 0;
-    const nextChars = selectedChars + sepChars + unit.length;
-    if (nextChars > characters) continue;
-    const unitCounts = countTokenCodepoints(unit);
-    const nextAscii = totalAscii + sepChars + unitCounts.ascii;
-    const nextNonAscii = totalNonAscii + unitCounts.nonAscii;
-    const nextTokens = Math.ceil(nextAscii / 4) + nextNonAscii;
-    if (nextTokens <= tokens) {
-      selected.push(entry);
-      selectedUnits.push(unit);
-      selectedChars = nextChars;
-      totalAscii = nextAscii;
-      totalNonAscii = nextNonAscii;
+  const selectWithHeader = (
+    candidates: readonly MemoryRecallEntry[],
+    hasAdviceHeader: boolean,
+    activeUses: ReadonlyMap<string, MemoryAdviceUse>,
+  ) => {
+    const selected: MemoryRecallEntry[] = [];
+    const selectedUnits: string[] = [];
+    const header = workingSetHeader(snapshot.generation, hasAdviceHeader);
+    const footer = '</memory-workset>';
+    const headerCounts = countTokenCodepoints(header);
+    const footerCounts = countTokenCodepoints(footer);
+    let totalAscii = headerCounts.ascii + footerCounts.ascii;
+    let totalNonAscii = headerCounts.nonAscii + footerCounts.nonAscii;
+    let selectedChars = header.length + footer.length;
+    for (const entry of candidates) {
+      const currentTokens = Math.ceil(totalAscii / 4) + totalNonAscii;
+      const remainingChars = characters - selectedChars;
+      const remainingTokens = tokens - currentTokens;
+      if (remainingChars < 48 || remainingTokens < 8) break;
+      if (entry.id.length + entry.title.length + entry.body.length + 40 > remainingChars) continue;
+      const unit = renderUnit(entry, activeUses.get(memoryAdviceKey(entry)));
+      const sepChars = selectedUnits.length > 0 ? 1 : 0;
+      const nextChars = selectedChars + sepChars + unit.length;
+      if (nextChars > characters) continue;
+      const unitCounts = countTokenCodepoints(unit);
+      const nextAscii = totalAscii + sepChars + unitCounts.ascii;
+      const nextNonAscii = totalNonAscii + unitCounts.nonAscii;
+      const nextTokens = Math.ceil(nextAscii / 4) + nextNonAscii;
+      if (nextTokens <= tokens) {
+        selected.push(entry);
+        selectedUnits.push(unit);
+        selectedChars = nextChars;
+        totalAscii = nextAscii;
+        totalNonAscii = nextNonAscii;
+      }
     }
+    const uses = new Map<string, MemoryAdviceUse>();
+    for (const entry of selected) {
+      const key = memoryAdviceKey(entry);
+      const use = activeUses.get(key);
+      if (use !== undefined) uses.set(key, use);
+    }
+    return {
+      selected,
+      selectedUnits,
+      uses,
+      header,
+      footer,
+      selectedChars,
+      finalTokens: Math.ceil(totalAscii / 4) + totalNonAscii,
+    };
+  };
+  let result = selectWithHeader(ordered, candidateUses.size > 0, candidateUses);
+  if (candidateUses.size > 0 && result.uses.size === 0) {
+    const baselineOrdered = [...new Map([...ranked.filter((entry) => entry.score_details.exactIdentifier), ...ranked, ...pinned].map((entry) => [memoryAdviceKey(entry), entry])).values()];
+    result = selectWithHeader(baselineOrdered, false, new Map());
   }
+  const { selected, selectedUnits, uses, header, footer, selectedChars, finalTokens } = result;
   if (selected.length > 1) {
     const paired = selected.map((entry, index) => ({ entry, unit: selectedUnits[index]! }))
       .toSorted((a, b) => a.entry.id.localeCompare(b.entry.id));
@@ -122,7 +149,6 @@ export function renderMemoryWorkingSet(
     }
   }
   const text = `${header}${selectedUnits.join('\n')}${footer}`;
-  const finalTokens = Math.ceil(totalAscii / 4) + totalNonAscii;
   const deadlines = snapshot.entries.filter((entry) => entry.status === 'active' && hostVisible(entry)).flatMap((entry) => entry.validity?.until === undefined ? [] : [Date.parse(entry.validity.until)]).filter((until) => until > now);
   return { text: selectedChars <= characters && finalTokens <= tokens ? text : '', entries: selected, uses,
     nextUntil: deadlines.length === 0 ? undefined : Math.min(...deadlines), generation: snapshot.generation };

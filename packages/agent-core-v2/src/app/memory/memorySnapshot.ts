@@ -7,13 +7,14 @@ import { IConfigService } from '#/app/config/config';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import { ISessionTodoService } from '#/session/todo/sessionTodo';
+import { NOTE_SECTIONS, type TodoNotes } from '#/session/todo/todoNotes';
 import { IOptionalCapabilityPolicy } from '#/app/optionalCapability/policy';
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
 import { IAgentLoopService } from '#/agent/loop/loop';
 import { memoryRequestDirects, memoryRequestIdentity, memoryRequestText, renderMemoryWorkingSet } from './memoryContext';
-import { resolveMemoryHostId } from './projectIdentityBindings';
+import { isMemoryVisibleOnHost, resolveMemoryHostId } from './projectIdentityBindings';
 import { MEMORY_SECTION, memoryEnabled, type MemoryConfig } from './configSection';
-import { IMemoryStore, memoryApplicability, type MemoryEntry } from './memoryStore';
+import { IMemoryStore, memoryApplicability, type MemoryEntry, type MemoryStoreSnapshot } from './memoryStore';
 import type { MemoryPublicScopeKind, MemoryScope } from './memoryScopes';
 import type { MemoryProjectionView } from './memoryProjection';
 import type { MemoryAdvice } from './memoryAdvisorTypes';
@@ -28,6 +29,7 @@ export interface IAgentMemorySnapshot {
   readonly workingSet?: boolean;
   readonly projectionView?: MemoryProjectionView;
   readonly advisorRequest?: string;
+  readonly advisorSelectorRequest?: string;
   readonly advisorRequestIdentity?: string;
   setAdvice?(advice: MemoryAdvice | undefined): void;
   get(lastKnown?: string): Promise<string>;
@@ -41,6 +43,44 @@ export interface IAgentMemorySnapshot {
   invalidate(): void;
 }
 export const IAgentMemorySnapshot = createDecorator<IAgentMemorySnapshot>('agentMemorySnapshot');
+
+const MEMORY_REF_PATTERN = /\[(m_[a-zA-Z0-9_]+)\]/g;
+
+interface RawAuthorityState {
+  readonly store: IMemoryStore;
+  readonly scopes: readonly MemoryScope[];
+  readonly scopesKey: string;
+  readonly hostId: string;
+  readonly snapshot: MemoryStoreSnapshot;
+}
+
+function normalizeSelectorSegment(text: string | undefined): string {
+  if (text === undefined) return '';
+  return text
+    .replaceAll(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.trim().replaceAll(/[ \t]+/g, ' '))
+    .filter((line) => line.length > 0)
+    .join('\n');
+}
+
+function extractOrderedNoteReferences(notes: TodoNotes | undefined): string {
+  if (notes === undefined) return '';
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  for (const section of NOTE_SECTIONS) {
+    const text = notes[section];
+    if (text === undefined) continue;
+    for (const match of text.matchAll(MEMORY_REF_PATTERN)) {
+      const ref = match[0];
+      if (seen.has(ref)) continue;
+      seen.add(ref);
+      ordered.push(ref);
+      if (ordered.length >= 20) return ordered.join(' ');
+    }
+  }
+  return ordered.join(' ');
+}
 
 export function normalizeMemorySnapshotText(text: string): string {
   if (text.startsWith('<memory-workset generation=')) {
@@ -57,23 +97,38 @@ export class AgentMemorySnapshot extends Disposable implements IAgentMemorySnaps
   private frozen?: Promise<string>;
   private frozenRelated: readonly string[] = [];
   private persona: MemoryPersonaContext | undefined;
-  private dirty = false;
+  private authorityDirty = true;
+  private renderDirty = true;
+  private authorityEpoch = 0;
+  private rawAuthority?: RawAuthorityState;
   private subscribedStore?: IMemoryStore;
   private lastKnown = '';
+  private publishedText?: string;
+  private renderedScopesKey?: string;
+  private renderedHostId?: string;
   private nextUntil?: number;
   private generation?: string;
   private request = '';
+  private selectorRequest = '';
   private inbound = '';
   private settingsKey = '';
   private refreshing?: Promise<string | undefined>;
-  private inRefreshGet = false;
-  private unpublished = false;
+  private preparingAuthority?: Promise<void>;
   private advice?: MemoryAdvice;
+  private adviceBindingKey?: string;
   private requestTurn?: number;
   private task?: string;
+  private selectorTask?: string;
   get advisorRequest(): string { return this.request; }
+  get advisorSelectorRequest(): string { return this.selectorRequest; }
   advisorRequestIdentity?: string;
-  setAdvice(advice: MemoryAdvice | undefined): void { if (this.advice === advice) return; this.advice = advice; this.dirty = true; }
+  setAdvice(advice: MemoryAdvice | undefined): void {
+    const bindingKey = advice === undefined ? undefined : this.currentAdviceBindingKey();
+    if (this.advice === advice && this.adviceBindingKey === bindingKey) return;
+    this.advice = advice;
+    this.adviceBindingKey = bindingKey;
+    this.renderDirty = true;
+  }
   projectionView?: MemoryProjectionView;
   constructor(
     @IConfigService private readonly config: IConfigService,
@@ -86,6 +141,8 @@ export class AgentMemorySnapshot extends Disposable implements IAgentMemorySnaps
     if (policy !== undefined) {
       this._register(policy.onDidChange((event) => {
         if (event.sessionId !== undefined && event.sessionId !== this.session.sessionId) return;
+        this.advice = undefined;
+        this.adviceBindingKey = undefined;
         this.invalidate();
       }));
     }
@@ -98,61 +155,89 @@ export class AgentMemorySnapshot extends Disposable implements IAgentMemorySnaps
     const settings = this.config.get<MemoryConfig>(MEMORY_SECTION);
     this.lastKnown = lastKnown ?? this.lastKnown;
     this.settingsKey = JSON.stringify(settings);
-    this.dirty = false;
-    this.frozen = this.project(settings).catch(() => {
-      this.frozenRelated = [];
-      this.nextUntil = undefined;
-      if (this.workingSet) this.projectionView = { generation: '', scopes: [], entries: [] };
-      return memoryStatus(settings, this.session.workspaceId, this.persona, this.lastKnown ? 'stale/degraded' : 'unavailable');
-    });
+    this.frozen = this.project(settings)
+      .then((text) => {
+        this.publishedText = text;
+        return text;
+      })
+      .catch(() => this.degradedStatus(settings));
     return this.frozen;
   }
 
   async refreshView(): Promise<void> {
-    if (await this.refresh() !== undefined) this.unpublished = true;
+    if (this.preparingAuthority !== undefined) return this.preparingAuthority;
+    this.preparingAuthority = (async () => {
+      await this.frozen;
+      const settings = this.config.get<MemoryConfig>(MEMORY_SECTION);
+      if (JSON.stringify(settings) !== this.settingsKey) this.renderDirty = true;
+      try {
+        await this.prepareAuthority(settings);
+      } catch {
+        this.rawAuthority = undefined;
+        this.authorityDirty = true;
+        this.renderDirty = true;
+        if (this.workingSet) this.projectionView = { generation: '', scopes: [], entries: [] };
+      }
+    })().finally(() => { this.preparingAuthority = undefined; });
+    return this.preparingAuthority;
   }
 
   async refreshIfDirty(inbound?: string): Promise<string | undefined> {
-    const refreshed = await this.refresh(inbound);
-    if (refreshed !== undefined) { this.unpublished = false; return refreshed; }
-    if (!this.unpublished || this.frozen === undefined) return undefined;
-    this.unpublished = false;
-    return this.frozen;
-  }
-
-  private refresh(inbound?: string): Promise<string | undefined> {
     if (this.refreshing !== undefined) return this.refreshing;
     this.refreshing = (async () => {
+      await this.preparingAuthority;
       await this.frozen;
       const settings = this.config.get<MemoryConfig>(MEMORY_SECTION);
-      if (JSON.stringify(settings) !== this.settingsKey) this.dirty = true;
-      if (await this.memoryAdmitted(settings)) {
-        const store = this.instantiation.invokeFunction((accessor) => accessor.get(IMemoryStore));
-        try { await store.prepare?.(); } catch { this.dirty = true; }
-        if (store.snapshot !== undefined) {
-          if (this.syncRequestContext(inbound)) this.dirty = true;
-          try { if (await store.checkpoint?.() !== this.generation) this.dirty = true; }
-          catch { this.dirty = true; }
-        }
-      }
-      if (this.nextUntil !== undefined && Date.now() >= this.nextUntil) this.dirty = true;
-      if (!this.dirty) return undefined;
-      this.dirty = false;
-      this.frozen = undefined;
-      const previous = this.lastKnown;
-      this.inRefreshGet = true;
-      let text: string;
+      const nextSettingsKey = JSON.stringify(settings);
+      if (nextSettingsKey !== this.settingsKey) this.renderDirty = true;
+      if (this.nextUntil !== undefined && Date.now() >= this.nextUntil) this.renderDirty = true;
+      const previousPublished = this.publishedText ?? this.lastKnown;
+      let prepared: { readonly kind: 'disabled' } | { readonly kind: 'legacy'; readonly store: IMemoryStore } | { readonly kind: 'working_set' };
       try {
-        text = await this.get();
-      } finally {
-        this.inRefreshGet = false;
+        prepared = await this.prepareAuthority(settings, inbound);
+      } catch {
+        const text = this.degradedStatus(settings);
+        this.frozen = Promise.resolve(text);
+        this.publishedText = text;
+        return text === previousPublished ? undefined : text;
       }
-      return text === previous ? undefined : text;
+      if (prepared.kind === 'disabled') {
+        const text = memoryStatus(settings, this.session.workspaceId, this.persona, 'disabled');
+        this.settingsKey = nextSettingsKey;
+        this.renderDirty = false;
+        this.frozen = Promise.resolve(text);
+        this.publishedText = text;
+        return text === previousPublished ? undefined : text;
+      }
+      if (prepared.kind === 'working_set') {
+        if (!this.renderDirty && this.frozen !== undefined && this.publishedText !== undefined) return undefined;
+        const text = this.materializeWorkingSet(settings);
+        this.frozen = Promise.resolve(text);
+        this.publishedText = text;
+        return text === previousPublished ? undefined : text;
+      }
+      if (!this.authorityDirty && !this.renderDirty && this.frozen !== undefined && this.publishedText !== undefined) return undefined;
+      this.authorityDirty = false;
+      this.renderDirty = false;
+      try {
+        const text = await this.renderLegacy(settings, prepared.store);
+        this.settingsKey = nextSettingsKey;
+        this.frozen = Promise.resolve(text);
+        this.publishedText = text;
+        return text === previousPublished ? undefined : text;
+      } catch {
+        const text = this.degradedStatus(settings);
+        this.settingsKey = nextSettingsKey;
+        this.frozen = Promise.resolve(text);
+        this.publishedText = text;
+        return text === previousPublished ? undefined : text;
+      }
     })().finally(() => { this.refreshing = undefined; });
     return this.refreshing;
   }
 
   private syncRequestContext(inbound?: string): boolean {
+    const previousIdentity = this.advisorRequestIdentity;
     let request = inbound;
     let adopt = inbound !== undefined;
     if (request === undefined) try {
@@ -172,21 +257,75 @@ export class AgentMemorySnapshot extends Disposable implements IAgentMemorySnaps
     if (adopt || this.task === undefined) try {
       const todos = this.instantiation.invokeFunction((accessor) => accessor.get(ISessionTodoService));
       const notes = todos.getNotes(this.agent.agentId).notes;
-      const references = [...new Set(Object.values(notes ?? {}).flatMap((text) => [...text.matchAll(/\[(m_[a-zA-Z0-9_]+)\]/g)].map((match) => match[0])))].slice(0, 20).join(' ');
+      const references = extractOrderedNoteReferences(notes);
       this.task = [notes?.goal, notes?.directives, notes?.next, references].filter(Boolean).join('\n');
-    } catch { this.task = ''; }
-    const currentRequest = [this.inbound, this.task].filter(Boolean).join('\n');
-    if (currentRequest !== this.request) {
-      this.request = currentRequest;
-      return true;
+      this.selectorTask = [
+        normalizeSelectorSegment(notes?.goal),
+        normalizeSelectorSegment(notes?.directives),
+        normalizeSelectorSegment(notes?.next),
+        references,
+      ].filter(Boolean).join('\n');
+    } catch {
+      this.task = '';
+      this.selectorTask = '';
     }
-    return false;
+    const currentRequest = [this.inbound, this.task].filter(Boolean).join('\n');
+    const currentSelectorRequest = [normalizeSelectorSegment(this.inbound), this.selectorTask].filter(Boolean).join('\n');
+    const lexicalChanged = currentRequest !== this.request;
+    const selectionChanged = currentSelectorRequest !== this.selectorRequest || this.advisorRequestIdentity !== previousIdentity;
+    if (lexicalChanged) {
+      this.request = currentRequest;
+      this.renderDirty = true;
+    }
+    if (selectionChanged) {
+      this.selectorRequest = currentSelectorRequest;
+      if (this.advice !== undefined) {
+        this.advice = undefined;
+        this.adviceBindingKey = undefined;
+        this.renderDirty = true;
+      }
+    }
+    return lexicalChanged || selectionChanged;
   }
 
   async getSessionEntries(): Promise<readonly string[]> {
-    await this.get();
-    await this.refreshIfDirty();
-    return this.frozenRelated;
+    const settings = this.config.get<MemoryConfig>(MEMORY_SECTION);
+    let prepared: { readonly kind: 'disabled' } | { readonly kind: 'legacy'; readonly store: IMemoryStore } | { readonly kind: 'working_set' };
+    try {
+      prepared = await this.prepareAuthority(settings);
+    } catch {
+      return [];
+    }
+    if (prepared.kind === 'disabled') return [];
+    if (prepared.kind === 'working_set') {
+      if (!this.renderDirty && this.projectionView?.workset !== undefined && (this.nextUntil === undefined || Date.now() < this.nextUntil)) {
+        return this.frozenRelated;
+      }
+      const authority = this.rawAuthority;
+      if (authority === undefined) return [];
+      const advice = this.effectiveAdvice(settings, authority.scopesKey, authority.hostId);
+      const rendered = renderMemoryWorkingSet(
+        authority.snapshot,
+        this.request,
+        settings.budget,
+        Math.min(1_000, settings.budget),
+        Date.now(),
+        advice,
+        authority.hostId,
+      );
+      return rendered.entries.map((entry) => memoryEntryReference(entry));
+    }
+    if (!this.authorityDirty && !this.renderDirty && this.frozen !== undefined && (this.nextUntil === undefined || Date.now() < this.nextUntil)) {
+      await this.frozen;
+      return this.frozenRelated;
+    }
+    if (this.agent.agentId !== 'main') return [];
+    try {
+      const legacy = await renderMemorySnapshot(settings, this.session.workspaceId, prepared.store, this.session.sessionId, this.persona);
+      return legacy.related;
+    } catch {
+      return [];
+    }
   }
 
   async liveSessionEntries(): Promise<readonly MemoryEntry[]> {
@@ -255,6 +394,11 @@ export class AgentMemorySnapshot extends Disposable implements IAgentMemorySnaps
     if (samePersona(this.persona, next)) return;
     this.persona = next;
     this.lastKnown = '';
+    this.publishedText = undefined;
+    this.advice = undefined;
+    this.adviceBindingKey = undefined;
+    this.renderedScopesKey = undefined;
+    this.renderedHostId = undefined;
     this.invalidate();
   }
 
@@ -278,7 +422,15 @@ export class AgentMemorySnapshot extends Disposable implements IAgentMemorySnaps
     }
   }
 
-  invalidate(): void { this.frozen = undefined; this.frozenRelated = []; this.generation = undefined; this.dirty = true; }
+  invalidate(): void {
+    this.authorityEpoch++;
+    this.frozen = undefined;
+    this.frozenRelated = [];
+    this.generation = undefined;
+    this.rawAuthority = undefined;
+    this.authorityDirty = true;
+    this.renderDirty = true;
+  }
 
   private optionalPolicy(): IOptionalCapabilityPolicy | undefined {
     try {
@@ -306,46 +458,226 @@ export class AgentMemorySnapshot extends Disposable implements IAgentMemorySnaps
     }).admitted;
   }
 
-  private async project(settings: MemoryConfig): Promise<string> {
-    if (!(await this.memoryAdmitted(settings))) {
-      this.lastKnown = '';
-      this.frozenRelated = [];
-      this.projectionView = { generation: '', scopes: [], entries: [] };
-      return memoryStatus(settings, this.session.workspaceId, this.persona, 'disabled');
-    }
-    return this.render(settings);
+  private currentAdviceBindingKey(
+    scopesKey = JSON.stringify(this.readScopes()),
+    hostId = this.currentHostId(),
+  ): string {
+    return JSON.stringify([this.selectorRequest, this.advisorRequestIdentity, scopesKey, hostId]);
   }
 
-  private async render(settings: MemoryConfig): Promise<string> {
+  private effectiveAdvice(
+    settings: MemoryConfig,
+    scopesKey: string,
+    hostId: string,
+  ): MemoryAdvice | undefined {
+    if (
+      settings.advisor?.mode === 'off' ||
+      (settings.advisor?.source === undefined && settings.advisor?.selector === undefined)
+    ) {
+      return undefined;
+    }
+    if (this.advice === undefined) return undefined;
+    return this.adviceBindingKey === this.currentAdviceBindingKey(scopesKey, hostId)
+      ? this.advice
+      : undefined;
+  }
+
+  private ensureStoreSubscription(store: IMemoryStore): void {
+    if (this.subscribedStore === store) return;
+    this.subscribedStore = store;
+    if (typeof store.onDidChange !== 'function') return;
+    this._register(store.onDidChange((change) => {
+      if (
+        this.readScopes().some((scope) => sameScope(scope, change.scope)) &&
+        (change.beforeStatus === 'active' ||
+          change.afterStatus === 'active' ||
+          (change.beforeStatus === 'pending') !== (change.afterStatus === 'pending'))
+      ) {
+        this.authorityEpoch++;
+        this.authorityDirty = true;
+        this.renderDirty = true;
+      }
+    }));
+  }
+
+  private clearToDisabled(): void {
+    this.rawAuthority = undefined;
+    this.advice = undefined;
+    this.adviceBindingKey = undefined;
+    this.generation = undefined;
+    this.nextUntil = undefined;
+    this.frozenRelated = [];
+    this.lastKnown = '';
+    this.renderedScopesKey = undefined;
+    this.renderedHostId = undefined;
+    this.authorityDirty = true;
+    this.renderDirty = true;
+    this.projectionView = { generation: '', scopes: [], entries: [] };
+  }
+
+  private degradedStatus(settings: MemoryConfig): string {
+    this.rawAuthority = undefined;
+    this.authorityDirty = false;
+    this.renderDirty = false;
+    this.frozenRelated = [];
+    this.nextUntil = undefined;
+    if (this.workingSet) this.projectionView = { generation: '', scopes: [], entries: [] };
+    return memoryStatus(settings, this.session.workspaceId, this.persona, this.lastKnown ? 'stale/degraded' : 'unavailable');
+  }
+
+  private async prepareAuthority(
+    settings: MemoryConfig,
+    inbound?: string,
+  ): Promise<
+    | { readonly kind: 'disabled' }
+    | { readonly kind: 'legacy'; readonly store: IMemoryStore }
+    | { readonly kind: 'working_set' }
+  > {
+    if (!(await this.memoryAdmitted(settings))) {
+      this.clearToDisabled();
+      return { kind: 'disabled' };
+    }
     const store = this.instantiation.invokeFunction((accessor) => accessor.get(IMemoryStore));
+    this.ensureStoreSubscription(store);
     await store.prepare?.();
-    if (this.subscribedStore !== store) {
-      this.subscribedStore = store;
-      this._register(store.onDidChange((change) => {
-        if (this.readScopes().some((scope) => sameScope(scope, change.scope)) &&
-          (change.beforeStatus === 'active' || change.afterStatus === 'active' ||
-            (change.beforeStatus === 'pending') !== (change.afterStatus === 'pending'))) this.dirty = true;
-      }));
+    if (!(await this.memoryAdmitted(this.config.get<MemoryConfig>(MEMORY_SECTION)))) {
+      this.clearToDisabled();
+      return { kind: 'disabled' };
     }
-    if (store.snapshot !== undefined) {
-      if (!this.inRefreshGet) this.syncRequestContext();
-      const scopes = this.readScopes();
-      const view = await store.snapshot(scopes);
-      const advice = settings.advisor?.mode === 'off' || (settings.advisor?.source === undefined && settings.advisor?.selector === undefined) ? undefined : this.advice;
-      const hostId = this.currentHostId();
-      const snapshot = renderMemoryWorkingSet(view, this.request, settings.budget, Math.min(1_000, settings.budget), Date.now(), advice, hostId);
-      const previous = this.projectionView;
-      const unchanged = (previous === undefined || JSON.stringify(previous.scopes) === JSON.stringify(scopes))
-        && this.lastKnown.length > 0
-        && normalizeMemorySnapshotText(this.lastKnown) === normalizeMemorySnapshotText(snapshot.text);
-      const text = unchanged ? this.lastKnown : snapshot.text;
-      this.projectionView = { ...view, scopes, workset: { text, entries: snapshot.entries, uses: snapshot.uses } };
-      this.generation = snapshot.generation;
-      this.nextUntil = snapshot.nextUntil;
-      this.frozenRelated = snapshot.entries.map((entry) => memoryEntryReference(entry));
-      this.lastKnown = text;
-      return text;
+    if (store.snapshot === undefined) return { kind: 'legacy', store };
+    this.syncRequestContext(inbound);
+    const scopes = this.readScopes();
+    const scopesKey = JSON.stringify(scopes);
+    const hostId = this.currentHostId();
+    if (
+      this.rawAuthority !== undefined &&
+      (this.rawAuthority.store !== store ||
+        this.rawAuthority.scopesKey !== scopesKey ||
+        this.rawAuthority.hostId !== hostId)
+    ) {
+      this.rawAuthority = undefined;
+      this.advice = undefined;
+      this.adviceBindingKey = undefined;
+      this.projectionView = undefined;
+      this.lastKnown = '';
+      this.renderedScopesKey = undefined;
+      this.renderedHostId = undefined;
+      this.authorityDirty = true;
+      this.renderDirty = true;
     }
+    let needsRead = this.authorityDirty || this.rawAuthority === undefined;
+    if (!needsRead) {
+      if (store.checkpoint === undefined) {
+        needsRead = true;
+      } else {
+        try {
+          if ((await store.checkpoint()) !== this.rawAuthority!.snapshot.generation) needsRead = true;
+        } catch {
+          needsRead = true;
+        }
+      }
+    }
+    if (!needsRead) return { kind: 'working_set' };
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const startEpoch = this.authorityEpoch;
+      const currentSettings = this.config.get<MemoryConfig>(MEMORY_SECTION);
+      if (!(await this.memoryAdmitted(currentSettings))) {
+        this.clearToDisabled();
+        return { kind: 'disabled' };
+      }
+      const readScopes = this.readScopes();
+      const readScopesKey = JSON.stringify(readScopes);
+      const readHostId = this.currentHostId();
+      const raw = await store.snapshot(readScopes, { hostId: readHostId });
+      const stillAdmitted = await this.memoryAdmitted(this.config.get<MemoryConfig>(MEMORY_SECTION));
+      if (!stillAdmitted) {
+        this.clearToDisabled();
+        return { kind: 'disabled' };
+      }
+      const postScopesKey = JSON.stringify(this.readScopes());
+      const postHostId = this.currentHostId();
+      let checkpointMatches = true;
+      if (store.checkpoint !== undefined) {
+        try {
+          checkpointMatches = (await store.checkpoint()) === raw.generation;
+        } catch {
+          checkpointMatches = false;
+        }
+      }
+      if (
+        this.authorityEpoch !== startEpoch ||
+        postScopesKey !== readScopesKey ||
+        postHostId !== readHostId ||
+        !checkpointMatches
+      ) {
+        if (attempt < 3) continue;
+        this.rawAuthority = undefined;
+        this.authorityDirty = true;
+        this.renderDirty = true;
+        throw new Error('Memory authority changed during snapshot read');
+      }
+      const visibleEntries = raw.entries.filter((entry) => isMemoryVisibleOnHost(entry, readHostId));
+      const normalizedRaw: MemoryStoreSnapshot =
+        visibleEntries.length === raw.entries.length ? raw : { ...raw, entries: visibleEntries };
+      this.rawAuthority = {
+        store,
+        scopes: readScopes,
+        scopesKey: readScopesKey,
+        hostId: readHostId,
+        snapshot: normalizedRaw,
+      };
+      this.generation = normalizedRaw.generation;
+      this.authorityDirty = false;
+      this.renderDirty = true;
+      const previousWorkset =
+        this.renderedScopesKey === readScopesKey && this.renderedHostId === readHostId
+          ? this.projectionView?.workset
+          : undefined;
+      this.projectionView = {
+        ...normalizedRaw,
+        scopes: readScopes,
+        ...(previousWorkset === undefined ? {} : { workset: previousWorkset }),
+      };
+      return { kind: 'working_set' };
+    }
+    return { kind: 'working_set' };
+  }
+
+  private materializeWorkingSet(settings: MemoryConfig): string {
+    const authority = this.rawAuthority!;
+    const advice = this.effectiveAdvice(settings, authority.scopesKey, authority.hostId);
+    const snapshot = renderMemoryWorkingSet(
+      authority.snapshot,
+      this.request,
+      settings.budget,
+      Math.min(1_000, settings.budget),
+      Date.now(),
+      advice,
+      authority.hostId,
+    );
+    const unchanged =
+      (this.renderedScopesKey === undefined || this.renderedScopesKey === authority.scopesKey) &&
+      (this.renderedHostId === undefined || this.renderedHostId === authority.hostId) &&
+      this.lastKnown.length > 0 &&
+      normalizeMemorySnapshotText(this.lastKnown) === normalizeMemorySnapshotText(snapshot.text);
+    const text = unchanged ? this.lastKnown : snapshot.text;
+    this.projectionView = {
+      ...authority.snapshot,
+      scopes: authority.scopes,
+      workset: { text, entries: snapshot.entries, uses: snapshot.uses },
+    };
+    this.generation = snapshot.generation;
+    this.nextUntil = snapshot.nextUntil;
+    this.frozenRelated = snapshot.entries.map((entry) => memoryEntryReference(entry));
+    this.lastKnown = text;
+    this.renderedScopesKey = authority.scopesKey;
+    this.renderedHostId = authority.hostId;
+    this.settingsKey = JSON.stringify(settings);
+    this.renderDirty = false;
+    return text;
+  }
+
+  private async renderLegacy(settings: MemoryConfig, store: IMemoryStore): Promise<string> {
     this.projectionView = undefined;
     if (this.agent.agentId !== 'main') return '';
     const snapshot = await renderMemorySnapshot(settings, this.session.workspaceId, store, this.session.sessionId, this.persona);
@@ -354,6 +686,20 @@ export class AgentMemorySnapshot extends Disposable implements IAgentMemorySnaps
     if (normalizeMemorySnapshotText(snapshot.text) === normalizeMemorySnapshotText(this.lastKnown)) return this.lastKnown;
     this.lastKnown = snapshot.text;
     return snapshot.text;
+  }
+
+  private async project(settings: MemoryConfig): Promise<string> {
+    const prepared = await this.prepareAuthority(settings);
+    if (prepared.kind === 'disabled') {
+      this.renderDirty = false;
+      return memoryStatus(settings, this.session.workspaceId, this.persona, 'disabled');
+    }
+    if (prepared.kind === 'working_set') {
+      return this.materializeWorkingSet(settings);
+    }
+    this.authorityDirty = false;
+    this.renderDirty = false;
+    return this.renderLegacy(settings, prepared.store);
   }
 
   private currentHostId(): string {

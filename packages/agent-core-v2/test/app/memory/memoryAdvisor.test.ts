@@ -32,13 +32,28 @@ import {
 import { IAgentToolExecutorService } from '#/agent/toolExecutor/toolExecutor';
 import type { ToolDidExecuteContext } from '#/agent/toolExecutor/toolHooks';
 import { IAgentContextInjectorService } from '#/agent/contextInjector/contextInjector';
+import { AgentContextInjectorService } from '#/agent/contextInjector/contextInjectorService';
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
+import type { ContextMessage } from '#/agent/contextMemory/types';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
-import { IAgentProfileService } from '#/agent/profile/profile';
+import { IAgentProfileService, type SystemPromptContext } from '#/agent/profile/profile';
+import {
+  DynamicPromptInjection,
+  dynamicPromptContent,
+  dynamicPromptKey,
+  dynamicPromptSnapshotHash,
+  IDynamicPromptInjection,
+} from '#/agent/profile/dynamicPrompt';
+import { IAgentStateService } from '#/agent/state/agentState';
+import { IAgentSystemReminderService } from '#/agent/systemReminder/systemReminder';
+import { wrapSystemReminder } from '#/agent/systemReminder/systemReminder';
+import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
+import { memoryAuthorityUpdate, projectCurrentMemory } from '#/app/memory/memoryProjection';
 import { IAgentUsageService } from '#/agent/usage/usage';
 import { IOptionalCapabilityPolicy } from '#/app/optionalCapability/policy';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import { ISessionTodoService } from '#/session/todo/sessionTodo';
+import type { TodoNotes } from '#/session/todo/todoNotes';
 import { IEventBus } from '#/app/event/eventBus';
 import { ILogService } from '#/_base/log/log';
 import { IModelService } from '#/kosong/model/model';
@@ -135,6 +150,8 @@ function fixture(
   });
   let query = 'Need advice without literal overlap';
   let queryOrigin: import('#/agent/contextMemory/types').PromptOrigin = { kind: 'user' };
+  let notes: TodoNotes = {};
+  let customMessages: ContextMessage[] | undefined;
   let activeTurn: number | undefined;
   let requestId = 1;
   let generation = 'g1';
@@ -170,27 +187,27 @@ function fixture(
     parentAgentId: options.child ? 'main' : undefined,
   });
   ix.stub(IAgentContextMemoryService, {
-    get: () => [
-      {
-        id: `prompt-${requestId}`,
-        role: 'user',
-        content: [{ type: 'text', text: query }],
-        toolCalls: [],
-        origin: queryOrigin,
-      },
-    ],
+    get: () =>
+      customMessages ?? [
+        {
+          id: `prompt-${requestId}`,
+          role: 'user',
+          content: [{ type: 'text', text: query }],
+          toolCalls: [],
+          origin: queryOrigin,
+        },
+      ],
   });
-  ix.stub(ISessionTodoService, { getNotes: () => ({ notes: {} }) });
+  ix.stub(ISessionTodoService, { getNotes: () => ({ notes }) });
   let prepared = !options.lazy;
   const prepare = vi.fn(async () => {
     prepared = true;
   });
+  const snapshotReads = vi.fn(async () => ({ generation, entries: [...entries] }));
   ix.stub(IMemoryStore, {
     prepare,
     get snapshot() {
-      return options.supported === false || !prepared
-        ? undefined
-        : async () => ({ generation, entries: [...entries] });
+      return options.supported === false || !prepared ? undefined : snapshotReads;
     },
     checkpoint: async () => generation,
     get: async (scope, id) =>
@@ -264,15 +281,23 @@ function fixture(
     record,
     tools,
     prepare,
+    snapshotReads,
     step: async (turnId = 1, firstStepOfTurn = true, signal = new AbortController().signal) => {
       activeTurn = turnId;
       await before.run({ turnId, firstStepOfTurn, step: 1, signal });
     },
     published: () => published,
     setQuery: (value: string, origin: import('#/agent/contextMemory/types').PromptOrigin = { kind: 'user' }) => {
+      customMessages = undefined;
       query = value;
       queryOrigin = origin;
       requestId++;
+    },
+    setMessages: (next: ContextMessage[]) => {
+      customMessages = next;
+    },
+    setNotes: (next: TodoNotes) => {
+      notes = next;
     },
     settings: () => settings,
     connectionChanged: () => configChanges.fire({ domain: 'providers', source: 'set', value: {}, previousValue: undefined }),
@@ -1464,5 +1489,545 @@ describe('Advisor fixed-budget assembly', () => {
     expect(result.text).toContain('use=recommended');
     expect(result.text).not.toContain('use=apply');
     expect(result.entries).toHaveLength(1);
+  });
+  it('omits unselected recommended uses from header and avoids projection flips when an unselected recommended entry changes', async () => {
+    const exact = entry('m_exact', 'Exact match', 'Short exact condition.');
+    const huge = entry('m_huge', 'Oversized semantic', 'z'.repeat(1_500));
+    const view = { generation: 'g1', entries: [exact, huge] };
+    const budget = 500;
+    const advice: MemoryAdvice = {
+      fingerprint: 'f-unselected',
+      generation: 'g1',
+      mode: 'rank',
+      seen: [memoryAdviceKey(exact), memoryAdviceKey(huge)],
+      items: [{ key: memoryAdviceKey(huge), revision: huge.revision, use: 'apply' }],
+      status: advisorStatus('selected'),
+    };
+    const rendered = renderMemoryWorkingSet(view, '[m_exact]', budget, 1_000, Date.now(), advice);
+    expect(rendered.entries.map((item) => item.id)).toEqual(['m_exact']);
+    expect(rendered.uses.size).toBe(0);
+    expect(rendered.text).not.toContain('Advisor recommendations may omit');
+    const afterMutation = renderMemoryWorkingSet(
+      { generation: 'g2', entries: [exact, { ...huge, status: 'archived', revision: 'r2' }] },
+      '[m_exact]',
+      budget,
+      1_000,
+      Date.now(),
+      advice,
+    );
+    expect(afterMutation.entries.map((item) => item.id)).toEqual(['m_exact']);
+    expect(afterMutation.text.replace('generation=g2', 'generation=g1')).toBe(rendered.text);
+  });
+});
+
+describe('Memory three-layer convergence regressions', () => {
+  it('clears old select skips before B baseline, delivers one late discovery C without rereading store.snapshot, and never oscillates back', async () => {
+    const entryA = entry('m_alpha', 'Alpha guide', 'Alpha deployment rule.');
+    const entryB = entry('m_beta', 'Beta checklist', 'Beta lexical baseline.');
+    const entryC = entry('m_gamma', 'Hidden constraint', 'Gamma late semantic discovery.');
+    const gateB = deferred<Awaited<ReturnType<IMemorySelector['call']>>>();
+    const f = fixture({
+      mode: 'select',
+      publishRefreshOnly: true,
+      wait: 40,
+      call: async (input) => {
+        input.stats.requests++;
+        if (input.query.includes('Alpha')) {
+          if (input.stage === 'discover') {
+            return input.units.map((unit) => ({ handle: unit.handle, use: 'read' as const }));
+          }
+          return input.units.map((unit) => ({
+            handle: unit.handle,
+            use: unit.text.includes('Alpha') ? ('apply' as const) : ('skip' as const),
+          }));
+        }
+        if (input.stage === 'discover') return gateB.promise;
+        return input.units.map((unit) => ({
+          handle: unit.handle,
+          use: unit.text.includes('Gamma') ? ('apply' as const) : ('skip' as const),
+        }));
+      },
+    });
+    f.mutate([entryA, entryB, entryC]);
+    f.setQuery('Run Alpha guide');
+    await f.step(1, true);
+    expect(f.published()).toContain('Alpha deployment rule.');
+    expect(f.published()).toContain('use=apply');
+    expect(f.published()).not.toContain('Beta lexical baseline.');
+    const readsAfterA = f.snapshotReads.mock.calls.length;
+
+    f.setQuery('Run Beta checklist');
+    await f.step(2, true);
+    expect(f.advisor.status().state).toBe('pending');
+    expect(f.published()).toContain('Beta lexical baseline.');
+    expect(f.published()).not.toContain('Alpha deployment rule.');
+    expect(f.snapshotReads).toHaveBeenCalledTimes(readsAfterA);
+
+    gateB.resolve([
+      { handle: 'c1', use: 'read' },
+      { handle: 'c2', use: 'read' },
+    ]);
+    await flush();
+    await f.step(2, false);
+    const latePublished = f.published();
+    expect(latePublished).toContain('Gamma late semantic discovery.');
+    expect(latePublished).toContain('use=apply');
+    expect(latePublished).not.toContain('Beta lexical baseline.');
+    expect(f.snapshotReads).toHaveBeenCalledTimes(readsAfterA);
+
+    await f.step(2, false);
+    expect(f.published()).toBe(latePublished);
+    expect(f.snapshotReads).toHaveBeenCalledTimes(readsAfterA);
+  });
+
+  it('treats same-text new message IDs as a fresh selection generation and drops previous advice before waiting', async () => {
+    const secondGate = deferred<Awaited<ReturnType<IMemorySelector['call']>>>();
+    let selectionWave = 0;
+    const f = fixture({
+      mode: 'select',
+      publishRefreshOnly: true,
+      wait: 40,
+      call: async (input) => {
+        input.stats.requests++;
+        if (input.stage === 'discover') selectionWave++;
+        if (selectionWave === 1) {
+          return input.units.map((unit) => ({
+            handle: unit.handle,
+            use: input.stage === 'discover' ? ('read' as const) : unit.text.includes('Lexical') ? ('skip' as const) : ('history' as const),
+          }));
+        }
+        return secondGate.promise;
+      },
+    });
+    await f.step(1, true);
+    expect(f.published()).toContain('use=history');
+    expect(f.published()).not.toContain('[m_lexical]');
+
+    f.setQuery('Need advice without literal overlap');
+    await f.step(2, true);
+    expect(f.published()).toContain('[m_lexical]');
+    expect(f.published()).not.toContain('use=history');
+    secondGate.resolve([]);
+    await flush();
+  });
+
+  it('adopts mid-turn parent reassignment on child agents while ignoring task origins and deferring peer agent messages to the next turn', async () => {
+    const f = fixture({ child: true, wait: 100 });
+    f.setMessages([
+      {
+        id: 'parent-1',
+        role: 'user',
+        toolCalls: [],
+        origin: { kind: 'agent_message', messageId: 'm1', senderAgentId: 'main', senderTaskName: 'main' },
+        content: [{ type: 'text', text: 'Initial parent directive' }],
+      },
+    ]);
+    await f.step(1, true);
+    expect(f.calls).toHaveBeenCalledTimes(2);
+    expect(f.published()).toContain('use=history');
+
+    f.setMessages([
+      {
+        id: 'parent-1',
+        role: 'user',
+        toolCalls: [],
+        origin: { kind: 'agent_message', messageId: 'm1', senderAgentId: 'main', senderTaskName: 'main' },
+        content: [{ type: 'text', text: 'Initial parent directive' }],
+      },
+      {
+        id: 'task-1',
+        role: 'user',
+        toolCalls: [],
+        origin: { kind: 'task', taskId: 't1', status: 'completed', notificationId: 'n1' },
+        content: [{ type: 'text', text: 'Background task notification' }],
+      },
+    ]);
+    await f.step(1, false);
+    expect(f.calls).toHaveBeenCalledTimes(2);
+    expect(f.snapshot.advisorRequest).toContain('Initial parent directive');
+
+    f.setMessages([
+      {
+        id: 'parent-1',
+        role: 'user',
+        toolCalls: [],
+        origin: { kind: 'agent_message', messageId: 'm1', senderAgentId: 'main', senderTaskName: 'main' },
+        content: [{ type: 'text', text: 'Initial parent directive' }],
+      },
+      {
+        id: 'peer-1',
+        role: 'user',
+        toolCalls: [],
+        origin: { kind: 'agent_message', messageId: 'm2', senderAgentId: 'peer-worker', senderTaskName: 'peer' },
+        content: [{ type: 'text', text: 'Peer status update' }],
+      },
+    ]);
+    await f.step(1, false);
+    expect(f.calls).toHaveBeenCalledTimes(2);
+    expect(f.snapshot.advisorRequest).toContain('Initial parent directive');
+
+    f.setMessages([
+      {
+        id: 'parent-1',
+        role: 'user',
+        toolCalls: [],
+        origin: { kind: 'agent_message', messageId: 'm1', senderAgentId: 'main', senderTaskName: 'main' },
+        content: [{ type: 'text', text: 'Initial parent directive' }],
+      },
+      {
+        id: 'parent-2',
+        role: 'user',
+        toolCalls: [],
+        origin: { kind: 'agent_message', messageId: 'm3', senderAgentId: 'main', senderTaskName: 'main' },
+        content: [{ type: 'text', text: 'Urgent parent reassignment' }],
+      },
+    ]);
+    await f.step(1, false);
+    expect(f.calls).toHaveBeenCalledTimes(4);
+    expect(f.snapshot.advisorRequest).toContain('Urgent parent reassignment');
+
+    f.setMessages([
+      {
+        id: 'parent-2',
+        role: 'user',
+        toolCalls: [],
+        origin: { kind: 'agent_message', messageId: 'm3', senderAgentId: 'main', senderTaskName: 'main' },
+        content: [{ type: 'text', text: 'Urgent parent reassignment' }],
+      },
+      {
+        id: 'peer-2',
+        role: 'user',
+        toolCalls: [],
+        origin: { kind: 'agent_message', messageId: 'm4', senderAgentId: 'peer-worker', senderTaskName: 'peer' },
+        content: [{ type: 'text', text: 'Next turn peer message' }],
+      },
+    ]);
+    await f.step(2, true);
+    expect(f.calls).toHaveBeenCalledTimes(6);
+    expect(f.snapshot.advisorRequest).toContain('Next turn peer message');
+  });
+
+  it('re-selects on genuine free-text notes.next pivots even with identical lexical recall, while skipping normalized equivalent and administrative note updates', async () => {
+    const schemaRule = entry('m_schema', 'Schema rule', 'Schema migrations require backups.');
+    const rollbackRule = entry('m_rollback', 'Rollback rule', 'Rollback must drain queues first.');
+    const lexRule = entry('m_lex', 'Release', 'Release baseline.');
+    const f = fixture({
+      mode: 'rank',
+      wait: 100,
+      call: async (input) => {
+        input.stats.requests++;
+        if (input.stage === 'discover') {
+          return input.units.map((unit) => ({ handle: unit.handle, use: 'read' as const }));
+        }
+        const target = input.query.includes('rollback') ? 'Rollback' : 'Schema';
+        return input.units.map((unit) => ({
+          handle: unit.handle,
+          use: unit.text.includes(target) ? ('apply' as const) : ('skip' as const),
+        }));
+      },
+    });
+    f.mutate([schemaRule, rollbackRule, lexRule]);
+    f.setQuery('Continue release');
+    f.setNotes({ goal: 'Release', next: 'Prepare schema', evidence: 'Checked [m_lex]' });
+    await f.step(1, true);
+    expect(f.calls).toHaveBeenCalledTimes(2);
+    expect(f.published()).toContain('Schema migrations require backups.');
+    const initialReads = f.snapshotReads.mock.calls.length;
+
+    f.setNotes({
+      goal: '  Release  ',
+      next: '  Prepare   schema \r\n\n',
+      evidence: 'Checked [m_lex] and archived logs [m_lex]',
+      decided: 'Keep existing rollout cadence',
+      files: 'src/release.ts',
+      open: 'none',
+    });
+    await f.step(2, true);
+    expect(f.calls).toHaveBeenCalledTimes(2);
+    expect(f.snapshotReads).toHaveBeenCalledTimes(initialReads);
+    expect(f.published()).toContain('Schema migrations require backups.');
+
+    f.setNotes({
+      goal: 'Release',
+      next: 'Audit rollback readiness',
+      evidence: 'Checked [m_lex]',
+    });
+    await f.step(3, true);
+    expect(f.calls).toHaveBeenCalledTimes(4);
+    expect(f.snapshotReads).toHaveBeenCalledTimes(initialReads);
+    expect(f.published()).toContain('Rollback must drain queues first.');
+  });
+
+  it('applies revocation and expiry occurring inside first-step wait immediately without publishing stale advice', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-10-29T00:00:00Z'));
+
+    const revokeGate = deferred<Awaited<ReturnType<IMemorySelector['call']>>>();
+    const revoked = fixture({
+      wait: 200,
+      call: async (input) => {
+        if (input.stage === 'discover') return revokeGate.promise;
+        return input.units.map((unit) => ({ handle: unit.handle, use: 'apply' as const }));
+      },
+    });
+    const pendingRevokeStep = revoked.step(1, true);
+    await flush();
+    revoked.revoke();
+    revokeGate.resolve([{ handle: 'c0', use: 'read' }]);
+    await pendingRevokeStep;
+    expect(revoked.published()).toContain('status=disabled');
+    expect(revoked.published()).not.toContain('use=');
+    expect(revoked.snapshot.projectionView?.scopes).toEqual([]);
+
+    const expiringEntry: MemoryRecallEntry = {
+      ...entry('m_expiring', 'Expiring guidance', 'Only valid before minute one.'),
+      validity: { check: 'Check current clock.', until: '2026-10-29T00:01:00Z' },
+    };
+    const expiryGate = deferred<Awaited<ReturnType<IMemorySelector['call']>>>();
+    const expiring = fixture({
+      wait: 200,
+      call: async (input) => {
+        if (input.stage === 'discover') return expiryGate.promise;
+        return input.units.map((unit) => ({ handle: unit.handle, use: 'apply' as const }));
+      },
+    });
+    expiring.mutate([expiringEntry]);
+    const pendingExpiryStep = expiring.step(1, true);
+    await flush();
+    vi.setSystemTime(new Date('2026-10-29T00:02:00Z'));
+    expiryGate.resolve([{ handle: 'c0', use: 'read' }]);
+    await pendingExpiryStep;
+    expect(expiring.published()).not.toContain('Only valid before minute one.');
+    const observedHistory: ContextMessage[] = [{
+      role: 'user',
+      toolCalls: [],
+      origin: {
+        kind: 'injection',
+        variant: 'runtime_snapshot',
+        disclosure: {
+          memoryRange: { start: 0, length: 0 },
+          memoryReferences: [{ scope: expiringEntry.scope, id: expiringEntry.id, observed_revision: expiringEntry.revision }],
+        },
+      },
+      content: [{ type: 'text', text: '' }],
+    }];
+    expect(memoryAuthorityUpdate(observedHistory, expiring.snapshot.projectionView!)?.content).toContain('"applicability":"expired"');
+  });
+
+  it('never retries failed or limited selections on subsequent steps and never reopens a wait window on in-flight re-entry', async () => {
+    const failed = fixture({
+      wait: 100,
+      call: async () => {
+        throw new MemorySelectorError('invalid_output');
+      },
+    });
+    await failed.step(1, true);
+    expect(failed.advisor.status()).toMatchObject({ state: 'failed', reason: 'invalid_output' });
+    await failed.step(1, false);
+    await failed.step(2, true);
+    expect(failed.calls).toHaveBeenCalledTimes(1);
+    expect(failed.advisor.status()).toMatchObject({ state: 'failed', reason: 'invalid_output' });
+
+    const limited = fixture({ wait: 100, maxCalls: 1 });
+    await limited.step(1, true);
+    expect(limited.calls).toHaveBeenCalledTimes(2);
+    limited.setQuery('Second query exceeds per-turn limit');
+    await limited.step(1, false);
+    expect(limited.advisor.status().state).toBe('limited');
+    await limited.step(1, false);
+    await limited.step(1, false);
+    expect(limited.calls).toHaveBeenCalledTimes(2);
+    expect(limited.advisor.status().state).toBe('limited');
+
+    vi.useFakeTimers();
+    const slowGate = deferred<Awaited<ReturnType<IMemorySelector['call']>>>();
+    const reentry = fixture({ wait: 1_500, timeout: 10_000, call: async () => slowGate.promise });
+    let firstDone = false;
+    const firstStep = reentry.step(1, true).then(() => { firstDone = true; });
+    await vi.advanceTimersByTimeAsync(1_499);
+    expect(firstDone).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await firstStep;
+    expect(firstDone).toBe(true);
+    expect(reentry.calls).toHaveBeenCalledTimes(1);
+
+    let secondDone = false;
+    const secondStep = reentry.step(1, true).then(() => { secondDone = true; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(secondDone).toBe(true);
+    await secondStep;
+    expect(reentry.calls).toHaveBeenCalledTimes(1);
+    slowGate.resolve([]);
+    await flush();
+  });
+
+  it('replenishes full bodies when a reused carrier disappears and always emits apply -> history use changes through DynamicPromptInjection', async () => {
+    const entryA = entry('m_carrier_a', 'Carrier alpha', 'Full body of alpha rule.');
+    const entryB = entry('m_carrier_b', 'Carrier beta', 'Full body of beta rule.');
+    let currentEntries: MemoryRecallEntry[] = [entryA, entryB];
+    let generation = 'g1';
+    let currentUse: 'apply' | 'history' = 'apply';
+    let history: ContextMessage[] = [
+      { id: 'u1', role: 'user', toolCalls: [], origin: { kind: 'user' }, content: [{ type: 'text', text: 'Carrier alpha Carrier beta' }] },
+    ];
+    let dynamicState = {
+      enabled: true,
+      revision: 1,
+      context: { memory: '' } as SystemPromptContext,
+      content: dynamicPromptContent({ memory: '' } as SystemPromptContext),
+      hash: dynamicPromptSnapshotHash({ memory: '' } as SystemPromptContext),
+    };
+    const ix = new TestInstantiationService();
+    disposables.push(ix);
+    const before = new OrderedHookSlot<BeforeStepContext>();
+    ix.stub(IConfigService, {
+      get: <T>() =>
+        MemoryConfigSchema.parse({
+          enabled: true,
+          budget: 4_000,
+          advisor: {
+            mode: 'select',
+            selector: { protocol: 'chat_json', model: 'chosen' },
+            first_step_wait_ms: 100,
+            timeout_ms: 1_000,
+            max_calls_per_turn: 5,
+          },
+        }) as T,
+      onDidChangeConfiguration: Event.None as Event<ConfigChangedEvent>,
+    });
+    ix.stub(ISessionContext, { sessionId: 'synthetic-session', workspaceId: workspace });
+    ix.stub(IAgentScopeContext, { agentId: 'main' });
+    ix.stub(ISessionTodoService, { getNotes: () => ({ notes: {} }) });
+    ix.stub(IAgentContextMemoryService, { get: () => history });
+    ix.stub(IAgentToolRegistryService, { prepare: async () => undefined });
+    ix.stub(IAgentSystemReminderService, {
+      appendSystemReminder: (content: string, origin: import('#/agent/contextMemory/types').PromptOrigin) => {
+        const message: ContextMessage = {
+          role: 'user',
+          toolCalls: [],
+          origin,
+          content: [{ type: 'text', text: wrapSystemReminder(content) }],
+        };
+        history = [...history, message];
+        return message;
+      },
+    });
+    ix.stub(IMemoryStore, {
+      prepare: async () => undefined,
+      snapshot: async () => ({ generation, entries: [...currentEntries] }),
+      checkpoint: async () => generation,
+      get: async (scope, id) =>
+        currentEntries.find((item) => item.id === id && JSON.stringify(item.scope) === JSON.stringify(scope)),
+      onDidChange: Event.None as Event<MemoryStoreChange>,
+    });
+    ix.stub(IOptionalCapabilityPolicy, {
+      load: async () => undefined,
+      admit: () => ({ admitted: true, reason: 'admitted' }),
+      onDidChange: Event.None as Event<{ readonly sessionId?: string }>,
+    });
+    ix.stub(IAgentLoopService, {
+      status: () => ({ state: 'running', activeTurnId: 1, pendingTurnIds: [], hasPendingRequests: false }),
+      hooks: {
+        onWillBeginStep: before,
+        onDidAppendToolResult: new OrderedHookSlot<AppendedToolResultContext>(),
+        onDidFinishStep: new OrderedHookSlot<AfterStepContext>(),
+      },
+    });
+    ix.stub(IAgentStateService, {
+      get: <T>(key: unknown) => (key === dynamicPromptKey ? dynamicState : undefined) as T,
+    });
+    ix.stub(IModelService, { resolveId: (id: string) => id });
+    ix.stub(IModelCatalog, { get: () => ({ capabilities: UNKNOWN_CAPABILITY, alwaysThinking: false } as Model) });
+    ix.stub(IAgentUsageService, { record: () => undefined });
+    ix.stub(IEventBus, { subscribe: () => ({ dispose() {} }) });
+    ix.stub(ILogService, { debug() {}, warn() {} });
+    ix.stub(IMemorySelector, {
+      describe: () => advisorStatus('ready', { destination, model: 'chosen', applicability: 'full_units' }),
+      call: async (input) => {
+        if (input.stage === 'discover') {
+          return input.units.map((unit) => ({ handle: unit.handle, use: 'read' as const }));
+        }
+        const onlyAlpha = input.query.includes('Only alpha');
+        return input.units.map((unit) => ({
+          handle: unit.handle,
+          use: onlyAlpha && unit.text.includes('Carrier beta') ? ('skip' as const) : currentUse,
+        }));
+      },
+    });
+    ix.set(IAgentMemorySnapshot, new SyncDescriptor(AgentMemorySnapshot));
+    const snapshot = ix.get(IAgentMemorySnapshot);
+    ix.stub(IAgentProfileService, {
+      data: () => ({ modelCapabilities: UNKNOWN_CAPABILITY, thinkingLevel: 'off', systemPrompt: '' }),
+      reconcileMemorySnapshot: async () => {
+        const refreshed = await snapshot.refreshIfDirty();
+        if (refreshed === undefined || refreshed === dynamicState.context.memory) return;
+        const context = { ...dynamicState.context, memory: refreshed };
+        const hash = dynamicPromptSnapshotHash(context);
+        if (hash === dynamicState.hash) return;
+        dynamicState = {
+          enabled: true,
+          revision: dynamicState.revision + 1,
+          context,
+          content: dynamicPromptContent(context),
+          hash,
+        };
+      },
+    });
+    ix.set(IAgentContextInjectorService, new SyncDescriptor(AgentContextInjectorService));
+    const injector = ix.get(IAgentContextInjectorService);
+    ix.set(IDynamicPromptInjection, new SyncDescriptor(DynamicPromptInjection));
+    ix.get(IDynamicPromptInjection);
+    ix.set(IAgentMemoryAdvisor, new SyncDescriptor(AgentMemoryAdvisor));
+    ix.get(IAgentMemoryAdvisor);
+
+    const runStep = async (turnId: number, firstStepOfTurn: boolean) => {
+      await before.run({ turnId, firstStepOfTurn, step: 1, signal: new AbortController().signal });
+    };
+    const runtimeSnapshots = () =>
+      history.filter((msg) => msg.origin?.kind === 'injection' && msg.origin.variant === 'runtime_snapshot');
+    const authorityUpdates = () =>
+      history.filter((msg) => msg.origin?.kind === 'injection' && msg.origin.variant === 'memory_authority');
+
+    const messageText = (message: ContextMessage) =>
+      message.content.flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n');
+
+    await runStep(1, true);
+    expect(runtimeSnapshots()).toHaveLength(1);
+    const snap1Text = messageText(runtimeSnapshots().at(-1)!);
+    expect(snap1Text).toContain('Full body of alpha rule.');
+    expect(snap1Text).toContain('Full body of beta rule.');
+    expect(snap1Text).toContain('use=apply');
+
+    currentUse = 'history';
+    history = [
+      ...history,
+      { id: 'u2', role: 'user', toolCalls: [], origin: { kind: 'user' }, content: [{ type: 'text', text: 'Only alpha needed now' }] },
+    ];
+    await runStep(2, true);
+    expect(runtimeSnapshots()).toHaveLength(2);
+    const snap2Text = messageText(runtimeSnapshots().at(-1)!);
+    expect(snap2Text).toContain('Reused complete units from earlier history');
+    expect(snap2Text).toContain('"use":"history"');
+    expect(snap2Text).not.toContain('Full body of alpha rule.');
+
+    await runStep(2, false);
+    expect(runtimeSnapshots()).toHaveLength(2);
+
+    currentEntries = [entryA];
+    generation = 'g2';
+    await runStep(2, false);
+    expect(runtimeSnapshots()).toHaveLength(3);
+    const snap3Text = messageText(runtimeSnapshots().at(-1)!);
+    expect(snap3Text).toContain('Full body of alpha rule.');
+    expect(snap3Text).toContain('use=history');
+    expect(authorityUpdates()).toHaveLength(1);
+    const authText = messageText(authorityUpdates().at(-1)!);
+    expect(authText).toContain('m_carrier_b');
+    expect(authText).toContain('"status":"unavailable"');
+    const projected = projectCurrentMemory(history, snapshot.projectionView);
+    const projectedAll = projected.flatMap((msg) => msg.content.flatMap((part) => part.type === 'text' ? [part.text] : [])).join('\n');
+    expect(projectedAll).toContain('Full body of alpha rule.');
+    expect(projectedAll).not.toContain('Full body of beta rule.');
+    expect(injector).toBeDefined();
   });
 });
