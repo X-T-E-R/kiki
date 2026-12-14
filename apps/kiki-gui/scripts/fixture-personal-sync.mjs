@@ -1,6 +1,6 @@
 /**
  * Fixture stand-in for personal auto-sync routes (packages/kap-server/src/routes/personalSync.ts).
- * Matches @kiki/protocol PersonalSyncStatus / PersonalSyncFacade contracts exactly.
+ * Matches @kiki/protocol PersonalSyncStatus / PersonalSyncFacade Wave 3 R1 contracts exactly.
  * Switch presets via POST /__control { action: 'personal_sync_set', mode }.
  */
 
@@ -49,14 +49,14 @@ function makeDevices() {
 function makeCredentials() {
   return [
     {
-      credentialId: 'provider:openai-primary',
+      credentialId: 'openai_main',
       authorizedDeviceIds: [DEV_WIN, DEV_MBP],
       scopeFingerprint: 'sha256:9a4e1c20b7f8',
       revision: 'rev-3',
       updatedAt: isoMinutesAgo(180),
     },
     {
-      credentialId: 'mcp:github-readonly',
+      credentialId: 'github_readonly',
       authorizedDeviceIds: [DEV_WIN, DEV_MBP, DEV_LAB],
       scopeFingerprint: 'sha256:5c10d3f2a914',
       revision: 'rev-1',
@@ -77,13 +77,25 @@ function makeBaseSpace(overrides = {}) {
     remoteHeadSeq: 418,
     lastSyncedAt: isoMinutesAgo(2),
     needsNewSession: false,
-    localExceptionCount: 1,
+    localExceptionCount: 3,
     localExceptions: [
       {
         unitId: 'skill:internal-deploy',
         kind: 'pinned',
         path: 'skills/internal-deploy/SKILL.md',
         at: isoMinutesAgo(420),
+      },
+      {
+        unitId: 'skill:legacy-lint',
+        kind: 'disabled',
+        path: 'skills/legacy-lint/SKILL.md',
+        at: isoMinutesAgo(190),
+      },
+      {
+        unitId: 'agent:reviewer',
+        kind: 'model_override',
+        path: 'agents/reviewer.md',
+        at: isoMinutesAgo(75),
       },
     ],
     onDemandCatalog: [
@@ -105,7 +117,7 @@ function makeBaseSpace(overrides = {}) {
     externalAssets: [],
     localInvalid: [],
     includePortableMemories: true,
-    onDemandCatalogCount: 2,
+    onDemandCatalogCount: 1,
     ...overrides,
   };
 }
@@ -115,6 +127,28 @@ function buildPreset(mode) {
     return {
       status: {
         initialized: false,
+        joinPhase: 'uninitialized',
+        running: false,
+        devices: [],
+        spaces: [],
+        credentialShares: [],
+      },
+      joinRequests: [],
+      joinApproved: false,
+      joinPreview: { toReceive: [], toKeepLocal: [], conflicts: [], spaceIds: [] },
+      activeInvite: null,
+    };
+  }
+
+  if (mode === 'awaiting_approval') {
+    return {
+      status: {
+        vaultId: VAULT_ID,
+        storeUrl: 'https://sync.example.test',
+        deviceId: DEV_NEW,
+        initialized: true,
+        joinPhase: 'awaiting_approval',
+        pendingSasCode: '612904',
         running: false,
         devices: [],
         spaces: [],
@@ -134,6 +168,8 @@ function buildPreset(mode) {
         storeUrl: 'https://sync.example.test',
         deviceId: DEV_NEW,
         initialized: true,
+        joinPhase: 'awaiting_confirm',
+        pendingSasCode: '612904',
         running: false,
         devices: [],
         spaces: [],
@@ -142,7 +178,7 @@ function buildPreset(mode) {
       joinRequests: [],
       joinApproved: true,
       joinPreview: {
-        spaceIds: ['main'],
+        spaceIds: ['main', 'writing'],
         toReceive: [
           { unitId: 'doc:agents-md', path: 'AGENTS.md', domain: 'instructions' },
           { unitId: 'skill:web-craft', path: 'skills/web-craft/SKILL.md', domain: 'skills' },
@@ -177,6 +213,8 @@ function buildPreset(mode) {
         storeUrl: 'https://sync.example.test',
         deviceId: DEV_WIN,
         initialized: true,
+        joinPhase: 'joined',
+        confirmedSpaces: ['main'],
         running: true,
         devices: makeDevices(),
         credentialShares: makeCredentials(),
@@ -212,19 +250,19 @@ function buildPreset(mode) {
                 state: 'open',
               },
               {
-                unitId: 'persona:voice-profile',
-                kind: 'delete_modify',
-                path: 'personas/voice-profile.bin',
-                domain: 'personas',
-                localSummary: '本机保留了 184 KB 二进制声纹配置',
-                remoteSummary: '实验室计算节点已移除该文件',
+                unitId: 'cfg:models-toml',
+                kind: 'initial_divergence',
+                path: 'config/models.toml',
+                domain: 'config',
+                localPreview: 'default_model = "gpt-5.2"\nmax_concurrency = 4\n',
+                remotePreview: 'default_model = "gemini-4-neon"\nmax_concurrency = 6\n',
                 detectedAt: isoMinutesAgo(27),
                 state: 'open',
               },
             ],
             localInvalid: [
               {
-                path: 'config/models.toml',
+                path: 'config/broken-routes.toml',
                 reason: '第 42 行 TOML 语法无效：缺少右引号（已跳过上传，修复后自动恢复）',
               },
             ],
@@ -252,7 +290,7 @@ function buildPreset(mode) {
             label: '宿舍备用本 · Fedora 42',
             platform: 'linux',
           },
-          sasCode: '849-271',
+          sasConfirmCode: '849271',
           submittedAt: isoMinutesAgo(2),
           status: 'pending',
         },
@@ -269,6 +307,8 @@ function buildPreset(mode) {
       storeUrl: 'https://sync.example.test',
       deviceId: DEV_WIN,
       initialized: true,
+      joinPhase: 'joined',
+      confirmedSpaces: ['main'],
       running: true,
       devices: makeDevices(),
       credentialShares: makeCredentials(),
@@ -330,8 +370,8 @@ export function handlePersonalSync(server, res, path, method, body) {
     const invite = {
       inviteId: 'inv-live-8492',
       vaultId: state.status.vaultId ?? VAULT_ID,
-      sasCode: '482-915',
-      joinUri: `kiki-sync://join?vault=${VAULT_ID}&invite=inv-live-8492&sas=482-915&store=https%3A%2F%2Fsync.example.test`,
+      sasCode: '482915',
+      joinUri: `kiki-sync://join?vault=${VAULT_ID}&invite=inv-live-8492&sas=482915&store=https%3A%2F%2Fsync.example.test`,
       createdAt: new Date().toISOString(),
       expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
       status: 'pending',
@@ -347,10 +387,12 @@ export function handlePersonalSync(server, res, path, method, body) {
 
   if (path === '/personal-sync/approve' && method === 'POST') {
     const deviceId = body?.deviceId;
-    const matched = state.joinRequests.filter((item) => !deviceId || item.device.deviceId === deviceId);
+    const matched = state.joinRequests.filter((item) => item.device.deviceId === deviceId);
     const approvedIds = [];
+    let sasConfirmCode;
     for (const reqItem of matched) {
       approvedIds.push(reqItem.device.deviceId);
+      sasConfirmCode = reqItem.sasConfirmCode;
       state.status.devices.push({
         deviceId: reqItem.device.deviceId,
         label: reqItem.device.label,
@@ -362,12 +404,12 @@ export function handlePersonalSync(server, res, path, method, body) {
       });
     }
     state.joinRequests = state.joinRequests.filter((item) => !approvedIds.includes(item.device.deviceId));
-    return server.envelope(res, { approved: approvedIds }), true;
+    return server.envelope(res, { approved: approvedIds, ...(sasConfirmCode ? { sasConfirmCode } : {}) }), true;
   }
 
   if (path === '/personal-sync/join' && method === 'POST') {
-    server.personalSync = buildPreset('pending_join');
-    return server.envelope(res, { deviceId: DEV_NEW, vaultId: VAULT_ID }), true;
+    server.personalSync = buildPreset('awaiting_approval');
+    return server.envelope(res, { deviceId: DEV_NEW, vaultId: VAULT_ID, sasConfirmCode: '612904' }), true;
   }
 
   if (path === '/personal-sync/join/status' && method === 'POST') {
@@ -380,7 +422,7 @@ export function handlePersonalSync(server, res, path, method, body) {
 
   if (path === '/personal-sync/join/confirm' && method === 'POST') {
     server.personalSync = buildPreset('steady');
-    return server.envelope(res, { spaceIds: ['main'] }), true;
+    return server.envelope(res, { spaceIds: ['main', 'writing'] }), true;
   }
 
   if (path === '/personal-sync/syncNow' && method === 'POST') {
@@ -429,7 +471,7 @@ export function handlePersonalSync(server, res, path, method, body) {
   if (path === '/personal-sync/exceptions' && method === 'POST') {
     for (const sp of state.status.spaces) {
       if (body?.spaceId && sp.spaceId !== body.spaceId) continue;
-      if (body?.action === 'restore_follow') {
+      if (body?.action === 'unpin' || body?.action === 'enable' || body?.action === 'restore_follow') {
         sp.localExceptions = (sp.localExceptions ?? []).filter((e) => e.unitId !== body?.unitId);
         sp.localExceptionCount = sp.localExceptions.length;
       }
@@ -448,6 +490,18 @@ export function handlePersonalSync(server, res, path, method, body) {
   }
 
   if (path === '/personal-sync/availability' && method === 'POST') {
+    for (const sp of state.status.spaces) {
+      if (body?.spaceId && sp.spaceId !== body.spaceId) continue;
+      if (body?.mode === 'on_demand' && typeof body?.unitId === 'string') {
+        const exists = (sp.onDemandCatalog ?? []).some((item) => item.unitId === body.unitId);
+        if (!exists) {
+          sp.onDemandCatalog = [
+            ...(sp.onDemandCatalog ?? []),
+            { unitId: body.unitId, path: body.unitId, domain: 'skills', enabled: false },
+          ];
+        }
+      }
+    }
     return server.envelope(res, { ok: true }), true;
   }
 

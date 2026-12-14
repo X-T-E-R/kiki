@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 
-import type { PersonalSyncDeviceStatus, PersonalSyncInvite, PersonalSyncSpaceStatus } from '@kiki/protocol';
+import type { PersonalSyncDeviceStatus, PersonalSyncSpaceStatus } from '@kiki/protocol';
 import { errorText, type I18nKey } from '@kiki/session-core/i18n';
 import { relativeTime } from '@kiki/session-core/util/time';
 
@@ -9,12 +9,14 @@ import { useHost } from '../../host';
 import { isDesktopHost } from '../../host/host';
 import { useI18n } from '../../i18n';
 import {
+  derivePersonalSyncOverview,
   formatPlatform,
   formatSasDisplay,
   formatShortId,
   formatStoreHost,
   personalSyncApi,
   personalSyncKeys,
+  resolveJoinPhase,
   usePersonalSyncJoinRequests,
   usePersonalSyncStatus,
 } from '../../lib/personalSync';
@@ -76,7 +78,6 @@ export function MyDevicesSection() {
   const [pendingJoin, setPendingJoin] = useState<SubmittedJoinSession | null>(null);
   const [selectedSpaceId, setSelectedSpaceId] = useState<string | null>(null);
   const [inviteOpen, setInviteOpen] = useState(false);
-  const [activeInvite, setActiveInvite] = useState<PersonalSyncInvite | null>(null);
   const [expandedDeviceId, setExpandedDeviceId] = useState<string | null>(null);
   const [removeTarget, setRemoveTarget] = useState<PersonalSyncDeviceStatus | null>(null);
   const [leaveDialogOpen, setLeaveDialogOpen] = useState(false);
@@ -89,14 +90,11 @@ export function MyDevicesSection() {
   const [leaving, setLeaving] = useState(false);
   const [feedback, setFeedback] = useState<Feedback>(null);
 
+  const joinPhase = status !== undefined ? resolveJoinPhase(status) : 'uninitialized';
   const isPendingJoinFromServer =
-    status !== undefined
-    && status.initialized
-    && !status.running
-    && status.devices.length === 0
-    && status.spaces.length === 0;
+    joinPhase === 'awaiting_approval' || joinPhase === 'awaiting_confirm';
 
-  const activeSteadyState = status !== undefined && status.initialized && !isPendingJoinFromServer && pendingJoin === null;
+  const activeSteadyState = status !== undefined && status.initialized && joinPhase === 'joined' && pendingJoin === null;
 
   const joinRequestsQuery = usePersonalSyncJoinRequests(controlClient, activeSteadyState);
   const joinRequests = joinRequestsQuery.data ?? [];
@@ -252,15 +250,17 @@ export function MyDevicesSection() {
     );
   }
 
-  const effectivePendingJoin: SubmittedJoinSession | null = pendingJoin ?? (
-    isPendingJoinFromServer
-      ? {
-          deviceId: status.deviceId ?? '',
-          vaultId: status.vaultId ?? '',
-          storeUrl: status.storeUrl,
-        }
-      : null
-  );
+  const effectivePendingJoin: SubmittedJoinSession | null = isPendingJoinFromServer
+    ? {
+        deviceId: status.deviceId ?? pendingJoin?.deviceId ?? '',
+        vaultId: status.vaultId ?? pendingJoin?.vaultId ?? '',
+        phase: joinPhase,
+        sasConfirmCode: status.pendingSasCode ?? pendingJoin?.sasConfirmCode,
+        storeUrl: status.storeUrl ?? pendingJoin?.storeUrl,
+      }
+    : joinPhase === 'joined'
+      ? null
+      : pendingJoin;
 
   if (effectivePendingJoin !== null) {
     return (
@@ -269,6 +269,7 @@ export function MyDevicesSection() {
         <PendingJoinFlow
           client={controlClient}
           session={effectivePendingJoin}
+          onApproved={refreshAll}
           onConfirmed={async () => {
             setPendingJoin(null);
             await refreshAll();
@@ -282,7 +283,7 @@ export function MyDevicesSection() {
     );
   }
 
-  if (!status.initialized) {
+  if (!status.initialized || joinPhase === 'uninitialized') {
     return (
       <>
         {remoteBanner}
@@ -298,17 +299,27 @@ export function MyDevicesSection() {
     );
   }
 
-  const openConflictsCount = activeSpace?.unresolvedConflicts.filter((entry) => entry.state !== 'resolved').length ?? 0;
-  const attentionCount = openConflictsCount + (activeSpace?.localInvalid.length ?? 0);
+  const overview = derivePersonalSyncOverview(status, activeSpace, syncing);
   const paused = activeSpace?.paused === true;
 
-  const statusTone = syncing
-    ? { dot: 'bg-accent animate-pulse motion-reduce:animate-none', text: 'text-accent-ink', label: t('st.devices.statusSyncing') }
-    : paused
-      ? { dot: 'bg-ink-faint/60', text: 'text-ink-soft', label: t('st.devices.statusPaused') }
-      : attentionCount > 0
-        ? { dot: 'bg-attention', text: 'text-attention', label: t('st.devices.statusAttention', { count: attentionCount }) }
-        : { dot: 'bg-success', text: 'text-ink', label: t('st.devices.statusSynced') };
+  const statusTone = (() => {
+    switch (overview.kind) {
+      case 'syncing':
+        return { dot: 'bg-accent animate-pulse motion-reduce:animate-none', text: 'text-accent-ink', label: t('st.devices.statusSyncing') };
+      case 'error':
+        return { dot: 'bg-danger', text: 'text-danger', label: t('st.devices.statusError') };
+      case 'attention':
+        return { dot: 'bg-attention', text: 'text-attention', label: t('st.devices.statusAttention', { count: overview.attentionCount }) };
+      case 'paused':
+        return { dot: 'bg-ink-faint/60', text: 'text-ink-soft', label: t('st.devices.statusPaused') };
+      case 'waiting':
+        return { dot: 'bg-attention', text: 'text-attention', label: t('st.devices.statusWaitingConfirm') };
+      case 'pending':
+        return { dot: 'bg-attention', text: 'text-attention', label: t('st.devices.statusPending') };
+      case 'synced':
+        return { dot: 'bg-success', text: 'text-ink', label: t('st.devices.statusSynced') };
+    }
+  })();
 
   const lastSyncedLabel = activeSpace?.lastSyncedAt
     ? t('st.devices.lastSynced', { time: relativeTime(activeSpace.lastSyncedAt, locale) })
@@ -362,7 +373,8 @@ export function MyDevicesSection() {
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
               <span
                 data-devices-status-badge
-                className={`inline-flex items-center gap-2 text-[14px] leading-5 font-medium ${statusTone.text}`}
+                data-devices-status-kind={overview.kind}
+                className={`inline-flex items-center gap-2 text-[14px] leading-5 font-bold ${statusTone.text}`}
               >
                 <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${statusTone.dot}`} />
                 {statusTone.label}
@@ -395,7 +407,15 @@ export function MyDevicesSection() {
                 <span aria-hidden>·</span>
                 <span>{t('st.devices.syncedSeq', { seq: activeSpace.appliedSeq })}</span>
                 <span aria-hidden>·</span>
-                <span>{t('st.devices.pendingUploads', { count: activeSpace.pendingUploadCount })}</span>
+                <span>{t('st.devices.pendingUploads', { count: overview.pendingUploadCount })}</span>
+                {overview.pendingApplyCount > 0 ? (
+                  <>
+                    <span aria-hidden>·</span>
+                    <span data-devices-pending-apply className="text-attention">
+                      {t('st.devices.pendingApply', { count: overview.pendingApplyCount })}
+                    </span>
+                  </>
+                ) : null}
               </>
             ) : null}
             {storeHost !== '' ? (
@@ -416,8 +436,10 @@ export function MyDevicesSection() {
             </p>
           ) : null}
 
-          {activeSpace?.lastError ? (
-            <FeedbackLine feedback={{ tone: 'error', text: activeSpace.lastError }} />
+          {overview.spaceError !== undefined ? (
+            <div data-devices-space-error>
+              <FeedbackLine feedback={{ tone: 'error', text: overview.spaceError }} />
+            </div>
           ) : null}
 
           {feedback !== null ? <FeedbackLine feedback={feedback} /> : null}
@@ -435,11 +457,9 @@ export function MyDevicesSection() {
             className="divide-y divide-hairline rounded-lg border border-attention/35 bg-attention/[0.03]"
           >
             {joinRequests.map((req) => {
-              const displaySas = activeInvite !== null && activeInvite.inviteId === req.inviteId
-                ? formatSasDisplay(activeInvite.sasCode)
-                : req.sasCode !== undefined
-                  ? formatSasDisplay(req.sasCode)
-                  : undefined;
+              const displaySas = req.sasConfirmCode !== undefined
+                ? formatSasDisplay(req.sasConfirmCode)
+                : '';
               const name = req.label ?? formatShortId(req.deviceId);
               const platform = formatPlatform(req.platform);
               const submitted = req.submittedAt ? relativeTime(req.submittedAt, locale) : '';
@@ -452,13 +472,13 @@ export function MyDevicesSection() {
                 >
                   <div className="min-w-0 flex-1 space-y-0.5">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="truncate text-[13.5px] font-medium text-ink">{name}</span>
+                      <span className="truncate text-[13.5px] font-bold text-ink">{name}</span>
                       {platform !== '' ? (
                         <span className="rounded bg-ink/[0.05] px-1.5 py-0.5 text-[11px] text-ink-soft">
                           {platform}
                         </span>
                       ) : null}
-                      {displaySas !== undefined ? (
+                      {displaySas !== '' ? (
                         <span
                           data-devices-request-sas={req.deviceId}
                           className="rounded border border-hairline bg-paper px-1.5 py-0.5 font-mono text-[11.5px] tracking-wider text-ink"
@@ -666,9 +686,7 @@ export function MyDevicesSection() {
       {inviteOpen ? (
         <AddDeviceDialog
           client={controlClient}
-          onCreated={(created) => { setActiveInvite(created); }}
           onCancelled={() => {
-            setActiveInvite(null);
             setFeedback({ tone: 'info', text: t('st.devices.inviteCancelled') });
             void refreshAll();
           }}
@@ -685,7 +703,10 @@ export function MyDevicesSection() {
           overlayId="personal-sync-remove-device"
           title={t('st.devices.removeConfirmTitle')}
           body={t('st.devices.removeConfirmBody', {
-            name: removeTarget.label?.trim() || formatShortId(removeTarget.deviceId),
+            name: (() => {
+              const trimmed = removeTarget.label?.trim();
+              return trimmed !== undefined && trimmed !== '' ? trimmed : formatShortId(removeTarget.deviceId);
+            })(),
           })}
           consequences={[
             t('st.devices.removeConfirmConsequenceFiles'),

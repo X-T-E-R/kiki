@@ -6,7 +6,13 @@ import { relativeTime } from '@kiki/session-core/util/time';
 
 import { useI18n } from '../../../i18n';
 import type { KikiClient } from '../../../lib/client';
-import { computeTextDiff, formatBytes, formatPlatform, personalSyncApi } from '../../../lib/personalSync';
+import {
+  computeTextDiff,
+  formatBytes,
+  formatPlatform,
+  isConflictRefreshError,
+  personalSyncApi,
+} from '../../../lib/personalSync';
 import { FeedbackLine, Hint, type Feedback } from '../../controls';
 import { Icon } from '../../icons';
 import { PRIMARY_BUTTON, SECONDARY_BUTTON } from '../../ui';
@@ -58,7 +64,16 @@ export function DevicesAttentionPanel({
       setFeedback({ tone: 'success', text: t('st.devices.conflictResolved') });
       await onMutated();
     } catch (error: unknown) {
-      setFeedback({ tone: 'error', text: errorText(locale, error) });
+      if (isConflictRefreshError(error)) {
+        await onMutated();
+        const rawMessage = error instanceof Error ? error.message : String(error);
+        const text = rawMessage.includes('NO_COMMON_BASE')
+          ? t('st.devices.conflictNoBaseHint')
+          : t('st.devices.conflictStaleRefreshed');
+        setFeedback({ tone: 'error', text });
+      } else {
+        setFeedback({ tone: 'error', text: errorText(locale, error) });
+      }
     } finally {
       setResolvingId(null);
     }
@@ -85,6 +100,7 @@ export function DevicesAttentionPanel({
                   : [];
                 const displayName = conflict.path ?? conflict.unitId;
                 const detected = conflict.detectedAt ? relativeTime(conflict.detectedAt, locale) : '';
+                const hasCommonBase = conflict.kind !== 'initial_divergence';
 
                 return (
                   <RowFrame
@@ -122,9 +138,9 @@ export function DevicesAttentionPanel({
                             </span>
                           </div>
                           <div className="max-h-64 overflow-auto rounded-lg border border-hairline bg-canvas font-mono text-[12px] leading-[18px]">
-                            {diffLines.map((line, index) => (
+                            {diffLines.map((line) => (
                               <div
-                                key={index}
+                                key={line.id}
                                 className={`flex whitespace-pre-wrap break-all px-2.5 py-0.5 ${
                                   line.kind === 'removed'
                                     ? 'bg-danger/[0.08] text-ink'
@@ -189,13 +205,21 @@ export function DevicesAttentionPanel({
                         <button
                           type="button"
                           data-conflict-resolve="restore_version"
-                          disabled={busy}
+                          disabled={busy || !hasCommonBase}
                           onClick={() => { void resolve(conflict.unitId, 'restore_version'); }}
                           className={SECONDARY_BUTTON}
                         >
                           {t('st.devices.conflictRestoreBase')}
                         </button>
                       </div>
+                      {!hasCommonBase ? (
+                        <p
+                          data-conflict-no-base-hint={conflict.unitId}
+                          className="text-[12px] text-ink-soft"
+                        >
+                          {t('st.devices.conflictNoBaseHint')}
+                        </p>
+                      ) : null}
                     </div>
                   </RowFrame>
                 );

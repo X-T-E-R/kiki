@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 
 import type { PersonalSyncAvailabilityMode, PersonalSyncSpaceStatus } from '@kiki/protocol';
 import { errorText, type I18nKey } from '@kiki/session-core/i18n';
@@ -7,9 +7,9 @@ import { relativeTime } from '@kiki/session-core/util/time';
 import { useI18n } from '../../../i18n';
 import type { KikiClient } from '../../../lib/client';
 import { personalSyncApi } from '../../../lib/personalSync';
-import { FeedbackLine, type Feedback } from '../../controls';
+import { FeedbackLine, Hint, type Feedback } from '../../controls';
 import { Icon } from '../../icons';
-import { SECONDARY_BUTTON } from '../../ui';
+import { INPUT, SECONDARY_BUTTON } from '../../ui';
 import { SettingsSelect } from '../SettingsPrimitives';
 
 type ExceptionKind = 'pinned' | 'disabled' | 'model_override';
@@ -18,6 +18,12 @@ const EXCEPTION_KIND_KEY: Record<ExceptionKind, I18nKey> = {
   pinned: 'st.devices.exceptionKind.pinned',
   disabled: 'st.devices.exceptionKind.disabled',
   model_override: 'st.devices.exceptionKind.model_override',
+};
+
+const RESTORE_ACTION_BY_KIND: Record<ExceptionKind, 'unpin' | 'enable' | 'restore_follow'> = {
+  pinned: 'unpin',
+  disabled: 'enable',
+  model_override: 'restore_follow',
 };
 
 export function DevicesExceptionsPanel({
@@ -30,7 +36,10 @@ export function DevicesExceptionsPanel({
   readonly onMutated: () => Promise<void>;
 }) {
   const { t, locale } = useI18n();
+  const customUnitInputId = useId();
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [customUnitId, setCustomUnitId] = useState('');
+  const [customMode, setCustomMode] = useState<PersonalSyncAvailabilityMode>('on_demand');
   const [feedback, setFeedback] = useState<Feedback>(null);
 
   const exceptions = space.localExceptions ?? [];
@@ -42,7 +51,7 @@ export function DevicesExceptionsPanel({
     { value: 'device_only', label: t('st.devices.availability.deviceOnly') },
   ];
 
-  const restoreFollow = async (unitId: string) => {
+  const restoreFollow = async (unitId: string, kind: ExceptionKind) => {
     if (busyId !== null) return;
     setBusyId(unitId);
     setFeedback(null);
@@ -50,7 +59,7 @@ export function DevicesExceptionsPanel({
       await personalSyncApi(client).setException({
         spaceId: space.spaceId,
         unitId,
-        action: 'restore_follow',
+        action: RESTORE_ACTION_BY_KIND[kind],
       });
       setFeedback({ tone: 'success', text: t('st.devices.exceptionRestored') });
       await onMutated();
@@ -154,7 +163,7 @@ export function DevicesExceptionsPanel({
                       type="button"
                       data-exception-restore={item.unitId}
                       disabled={busyId === item.unitId}
-                      onClick={() => { void restoreFollow(item.unitId); }}
+                      onClick={() => { void restoreFollow(item.unitId, item.kind); }}
                       className={SECONDARY_BUTTON}
                     >
                       {t('st.devices.exceptionRestoreFollow')}
@@ -213,6 +222,55 @@ export function DevicesExceptionsPanel({
               ))}
             </ul>
           )}
+        </div>
+
+        <div className="space-y-2 border-t border-hairline pt-4" data-devices-availability-form>
+          <div>
+            <label htmlFor={customUnitInputId} className="text-[13px] leading-5 font-bold text-ink">
+              {t('st.devices.availabilityCustomTitle')}
+            </label>
+            <div className="mt-0.5"><Hint>{t('st.devices.availabilityCustomHint')}</Hint></div>
+          </div>
+          <form
+            className="flex flex-col gap-2 sm:flex-row sm:items-center"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const trimmed = customUnitId.trim();
+              if (trimmed === '') return;
+              void changeAvailability(trimmed, customMode).then(() => { setCustomUnitId(''); });
+            }}
+          >
+            <input
+              id={customUnitInputId}
+              data-devices-availability-unit
+              type="text"
+              value={customUnitId}
+              placeholder={t('st.devices.availabilityCustomPlaceholder')}
+              autoComplete="off"
+              spellCheck={false}
+              disabled={busyId !== null}
+              onChange={(event) => { setCustomUnitId(event.target.value); }}
+              className={`${INPUT} font-mono sm:flex-1`}
+            />
+            <div className="flex shrink-0 items-center gap-2">
+              <SettingsSelect<PersonalSyncAvailabilityMode>
+                choices={availabilityChoices}
+                value={customMode}
+                ariaLabel={t('st.devices.onDemandModeLabel')}
+                disabled={busyId !== null}
+                triggerData={{ 'data-devices-availability-mode': '' }}
+                onChange={(mode) => { setCustomMode(mode); }}
+              />
+              <button
+                type="submit"
+                data-devices-availability-submit
+                disabled={busyId !== null || customUnitId.trim() === ''}
+                className={SECONDARY_BUTTON}
+              >
+                {t('st.devices.availabilityCustomAction')}
+              </button>
+            </div>
+          </form>
         </div>
 
         {feedback !== null ? <FeedbackLine feedback={feedback} /> : null}

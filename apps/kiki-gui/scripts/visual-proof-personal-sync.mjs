@@ -96,16 +96,20 @@ async function setupAttention(ctx) {
   await reloadAndWait(ctx, 'attention', '[data-devices-attention]');
   await page.waitForSelector('[data-devices-join-requests]', { timeout: 10_000 });
 
-  // Expand the first conflict row to render real diffLines comparison.
-  const firstConflictBtn = page.locator('[data-device-conflict="doc:agents-md"] button').first();
-  if ((await firstConflictBtn.count()) > 0) {
-    await firstConflictBtn.click();
-    await page.waitForSelector('[data-device-conflict-diff="doc:agents-md"]', { timeout: 5_000 });
+  // Verify initial_divergence conflict disables restore_version and shows explicit no-base hint
+  const noBaseConflictBtn = page.locator('[data-device-conflict="cfg:models-toml"] button').first();
+  if ((await noBaseConflictBtn.count()) > 0) {
+    await noBaseConflictBtn.click();
+    await page.waitForSelector('[data-conflict-no-base-hint="cfg:models-toml"]', { timeout: 5_000 });
+    const restoreDisabled = await page.locator('[data-device-conflict="cfg:models-toml"] [data-conflict-resolve="restore_version"]').isDisabled();
+    if (!restoreDisabled) {
+      throw new Error('Expected restore_version button to be disabled for initial_divergence conflict');
+    }
   }
   await page.waitForTimeout(160);
   await assertNoHorizontalOverflow(page, `attention:${view.viewport}`);
 
-  // Also capture scrolled-down view showing the expanded conflict diff + invalid file + external asset clearly.
+  // Also capture scrolled-down view showing the initial_divergence disabled restore + invalid file + external asset clearly.
   const attentionEl = page.locator('[data-devices-attention]');
   await attentionEl.scrollIntoViewIfNeeded();
   await page.waitForTimeout(140);
@@ -113,7 +117,7 @@ async function setupAttention(ctx) {
     path: join(outputDir, `devices-attention-detail-${view.theme}-${view.locale}-${view.viewport}.png`),
   });
 
-  // Scroll back to top for the primary overview + pending join request shot.
+  // Scroll back to top for the primary overview (pending apply + pending uploads) + pending join request (real 6-digit SAS) shot.
   await scrollSettingsTop(page);
   await page.waitForTimeout(140);
 }
@@ -139,7 +143,20 @@ async function setupOnboarding(ctx) {
 }
 
 async function setupPendingJoin(ctx) {
+  const { page, view, outputDir } = ctx;
+  // First capture awaiting_approval with real 6-digit pendingSasCode.
+  await reloadAndWait(ctx, 'awaiting_approval', '[data-devices-join-waiting]');
+  const sasText = (await page.locator('[data-devices-join-sas]').textContent())?.trim();
+  if (sasText !== '612 904') {
+    throw new Error(`Expected 6-digit SAS "612 904" in awaiting_approval, got ${JSON.stringify(sasText)}`);
+  }
+  await page.screenshot({
+    path: join(outputDir, `devices-join-waiting-${view.theme}-${view.locale}-${view.viewport}.png`),
+  });
+
+  // Then switch to awaiting_confirm preview (with spaces list).
   await reloadAndWait(ctx, 'pending_join', '[data-devices-join-preview]');
+  await page.waitForSelector('[data-devices-preview-spaces]', { timeout: 5_000 });
 }
 
 export default {

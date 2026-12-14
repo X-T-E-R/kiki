@@ -18,22 +18,26 @@ const POLL_INTERVAL_MS = 3_000;
 export function PendingJoinFlow({
   client,
   session,
+  onApproved,
   onConfirmed,
   onCancelled,
 }: {
   readonly client: KikiClient;
   readonly session: SubmittedJoinSession;
+  readonly onApproved?: () => Promise<void>;
   readonly onConfirmed: () => Promise<void>;
   readonly onCancelled: () => Promise<void>;
 }) {
   const { t, locale } = useI18n();
-  const [approved, setApproved] = useState(false);
+  const [approvedLocally, setApprovedLocally] = useState(false);
   const [checking, setChecking] = useState(false);
   const [preview, setPreview] = useState<PersonalSyncJoinPreview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [feedback, setFeedback] = useState<Feedback>(null);
+
+  const approved = approvedLocally || session.phase === 'awaiting_confirm';
 
   const loadPreview = useCallback(async () => {
     setPreviewLoading(true);
@@ -54,14 +58,15 @@ export function PendingJoinFlow({
     try {
       const result = await personalSyncApi(client).joinStatus();
       if (result.approved) {
-        setApproved(true);
+        setApprovedLocally(true);
+        if (onApproved !== undefined) await onApproved();
       }
     } catch (error: unknown) {
       setFeedback({ tone: 'error', text: errorText(locale, error) });
     } finally {
       setChecking(false);
     }
-  }, [client, locale]);
+  }, [client, locale, onApproved]);
 
   useEffect(() => {
     if (approved) {
@@ -74,7 +79,10 @@ export function PendingJoinFlow({
       void personalSyncApi(client)
         .joinStatus()
         .then((result) => {
-          if (active && result.approved) setApproved(true);
+          if (active && result.approved) {
+            setApprovedLocally(true);
+            if (onApproved !== undefined) void onApproved();
+          }
         })
         .catch(() => {});
     };
@@ -83,7 +91,7 @@ export function PendingJoinFlow({
       active = false;
       window.clearInterval(timer);
     };
-  }, [approved, client, loadPreview]);
+  }, [approved, client, loadPreview, onApproved]);
 
   const confirmJoin = async () => {
     if (confirming) return;
@@ -113,18 +121,20 @@ export function PendingJoinFlow({
     }
   };
 
+  const displaySas = session.sasConfirmCode !== undefined ? formatSasDisplay(session.sasConfirmCode) : '';
+
   if (!approved) {
     return (
       <SectionCard id="st-card-devices-overview" title={t('st.devices.joinWaitingTitle')} scope="server">
         <div className="space-y-4" data-devices-join-waiting>
-          {session.sasCode !== undefined && session.sasCode !== '' ? (
+          {displaySas !== '' ? (
             <div className="rounded-lg border border-hairline bg-ink/[0.025] px-4 py-3.5">
               <p className="text-[12px] text-ink-soft">{t('st.devices.inviteSasLabel')}</p>
               <p
                 data-devices-join-sas
                 className="mt-1 font-mono text-[24px] leading-8 font-bold tracking-[0.16em] tabular-nums text-ink"
               >
-                {formatSasDisplay(session.sasCode)}
+                {displaySas}
               </p>
             </div>
           ) : null}
@@ -171,6 +181,16 @@ export function PendingJoinFlow({
 
         {preview !== null ? (
           <div className="space-y-4">
+            {preview.spaceIds.length > 0 ? (
+              <p
+                data-devices-preview-spaces
+                className="flex flex-wrap items-center gap-2 rounded-lg border border-hairline bg-ink/[0.02] px-3 py-2 text-[12.5px] text-ink"
+              >
+                <span className="font-bold">
+                  {t('st.devices.joinPreviewSpaces', { spaces: preview.spaceIds.join(', ') })}
+                </span>
+              </p>
+            ) : null}
             <PreviewBucket
               attr="receive"
               title={t('st.devices.joinPreviewReceive', { count: preview.toReceive.length })}

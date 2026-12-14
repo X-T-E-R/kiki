@@ -20,7 +20,8 @@ import { CopyField } from '../remote/parts';
 export interface SubmittedJoinSession {
   readonly deviceId: string;
   readonly vaultId: string;
-  readonly sasCode?: string;
+  readonly phase: 'awaiting_approval' | 'awaiting_confirm';
+  readonly sasConfirmCode?: string;
   readonly storeUrl?: string;
 }
 
@@ -112,7 +113,8 @@ export function DevicesOnboarding({
       onJoinSubmitted({
         deviceId: result.deviceId,
         vaultId: result.vaultId,
-        sasCode: parsed.sasCode,
+        phase: 'awaiting_approval',
+        sasConfirmCode: result.sasConfirmCode,
         storeUrl: parsed.storeUrl,
       });
     } catch (error: unknown) {

@@ -2193,10 +2193,11 @@ export async function fetchRemoteModels(probe: RemoteModelsProbe): Promise<Provi
     const timedOut = controller.signal.aborted || (error instanceof Error && error.name === 'AbortError');
     const safeCause = new Error(timedOut ? 'Request timed out.' : 'Fetch failed (network or browser CORS).');
     safeCause.name = timedOut ? 'AbortError' : error instanceof TypeError ? 'TypeError' : 'NetworkError';
+    // oxlint-disable-next-line preserve-caught-error -- intentional sanitization to strip credentials from network errors
     throw new Error(timedOut
       ? 'Model probe timed out after 15000ms.'
       : 'Could not reach the model endpoint. Check the network or browser CORS settings.',
-    { cause: error });
+    { cause: safeCause });
   } finally {
     clearTimeout(timeout);
   }

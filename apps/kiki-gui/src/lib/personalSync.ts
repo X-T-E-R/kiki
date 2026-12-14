@@ -13,7 +13,7 @@ import { renderSVG } from 'uqr';
 import type { HttpRestFacade } from '@kiki/klient';
 import { RPCError } from '@kiki/klient';
 import { HTTP_TRANSPORT_TIMEOUT_REASON } from '@kiki/klient/http';
-import type { PersonalSyncStatus } from '@kiki/protocol';
+import type { PersonalSyncJoinPhase, PersonalSyncSpaceStatus, PersonalSyncStatus } from '@kiki/protocol';
 import { translate } from '@kiki/session-core/i18n';
 
 import { API_CODES, ApiError, type KikiClient } from './client';
@@ -21,6 +21,24 @@ import { API_CODES, ApiError, type KikiClient } from './client';
 export type PersonalSyncApi = HttpRestFacade['personalSync'];
 
 export const SELF_HOST_STORE_COMMAND = 'kiki sync store serve --data-dir ~/.kiki-sync-store';
+export const PERSONAL_SYNC_POLL_INTERVAL_MS = 10_000;
+
+export type PersonalSyncOverviewKind =
+  | 'syncing'
+  | 'error'
+  | 'attention'
+  | 'paused'
+  | 'waiting'
+  | 'pending'
+  | 'synced';
+
+export interface PersonalSyncOverviewState {
+  readonly kind: PersonalSyncOverviewKind;
+  readonly attentionCount: number;
+  readonly pendingUploadCount: number;
+  readonly pendingApplyCount: number;
+  readonly spaceError?: string;
+}
 
 export interface ParsedJoinUri {
   readonly vaultId: string;
@@ -35,10 +53,11 @@ export interface PersonalSyncJoinRequestItem {
   readonly label?: string;
   readonly platform?: string;
   readonly submittedAt?: string;
-  readonly sasCode?: string;
+  readonly sasConfirmCode?: string;
 }
 
 export interface TextDiffLine {
+  readonly id: string;
   readonly kind: 'added' | 'removed' | 'unchanged';
   readonly text: string;
 }
@@ -160,7 +179,9 @@ export function usePersonalSyncStatus(client: KikiClient | null) {
       return personalSyncApi(client).status();
     },
     enabled: client !== null,
-    staleTime: 10_000,
+    staleTime: 5_000,
+    refetchInterval: PERSONAL_SYNC_POLL_INTERVAL_MS,
+    refetchOnWindowFocus: true,
     retry: false,
   });
 }
@@ -174,9 +195,87 @@ export function usePersonalSyncJoinRequests(client: KikiClient | null, enabled: 
       return normalizeJoinRequests(result.requests);
     },
     enabled: client !== null && enabled,
-    staleTime: 10_000,
+    staleTime: 5_000,
+    refetchInterval: PERSONAL_SYNC_POLL_INTERVAL_MS,
+    refetchOnWindowFocus: true,
     retry: false,
   });
+}
+
+export function resolveJoinPhase(status: PersonalSyncStatus): PersonalSyncJoinPhase {
+  if (status.joinPhase !== undefined) return status.joinPhase;
+  return status.initialized ? 'joined' : 'uninitialized';
+}
+
+export function extractSpaceError(space?: PersonalSyncSpaceStatus): string | undefined {
+  if (space === undefined) return undefined;
+  if (typeof space.lastError === 'string' && space.lastError.trim() !== '') return space.lastError.trim();
+  const cycleError = (space as Record<string, unknown>)['cycleError'];
+  if (typeof cycleError === 'string' && cycleError.trim() !== '') return cycleError.trim();
+  return undefined;
+}
+
+export function derivePersonalSyncOverview(
+  status: PersonalSyncStatus,
+  activeSpace: PersonalSyncSpaceStatus | undefined,
+  syncing: boolean,
+): PersonalSyncOverviewState {
+  const joinPhase = resolveJoinPhase(status);
+  const openConflictsCount = activeSpace?.unresolvedConflicts.filter((entry) => entry.state !== 'resolved').length ?? 0;
+  const invalidCount = activeSpace?.localInvalid.length ?? 0;
+  const attentionCount = openConflictsCount + invalidCount;
+  const pendingUploadCount = activeSpace?.pendingUploadCount ?? 0;
+  const pendingApplyCount = activeSpace !== undefined
+    ? Math.max(0, activeSpace.remoteHeadSeq - activeSpace.appliedSeq)
+    : 0;
+  const spaceError = extractSpaceError(activeSpace)
+    ?? status.spaces.map((entry) => extractSpaceError(entry)).find((msg) => msg !== undefined);
+  const paused = activeSpace?.paused === true;
+  const allSpacesJoined = status.spaces.length > 0 && status.spaces.every((entry) => entry.joined);
+
+  let kind: PersonalSyncOverviewKind;
+  if (syncing) {
+    kind = 'syncing';
+  } else if (spaceError !== undefined) {
+    kind = 'error';
+  } else if (attentionCount > 0) {
+    kind = 'attention';
+  } else if (paused) {
+    kind = 'paused';
+  } else if (joinPhase !== 'joined' || activeSpace === undefined || !allSpacesJoined) {
+    kind = 'waiting';
+  } else if (pendingUploadCount > 0 || pendingApplyCount > 0) {
+    kind = 'pending';
+  } else {
+    kind = 'synced';
+  }
+
+  return {
+    kind,
+    attentionCount,
+    pendingUploadCount,
+    pendingApplyCount,
+    spaceError,
+  };
+}
+
+export function isConflictRefreshError(error: unknown): boolean {
+  if (error instanceof ApiError) {
+    if (error.code === 40901 || error.code === 409) return true;
+  }
+  if (error instanceof RPCError) {
+    if (error.code === 40901 || error.code === 409) return true;
+  }
+  if (error instanceof Error) {
+    return /CONCURRENT_UPDATE|RESOLUTION_NOT_APPLIED|NO_COMMON_BASE|\b409\b/.test(error.message);
+  }
+  if (isPlainRecord(error)) {
+    const code = error['code'];
+    const msg = error['msg'] ?? error['message'];
+    if (code === 40901 || code === 409) return true;
+    if (typeof msg === 'string' && /CONCURRENT_UPDATE|RESOLUTION_NOT_APPLIED|NO_COMMON_BASE|\b409\b/.test(msg)) return true;
+  }
+  return false;
 }
 
 export function parseJoinUriMeta(raw: string): ParsedJoinUri | null {
@@ -210,6 +309,14 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function extractRealSasConfirmCode(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === '' || trimmed.length > 16) return undefined;
+  const digits = trimmed.replaceAll(/[\s-]+/g, '');
+  return /^\d{6}$/.test(digits) ? digits : undefined;
+}
+
 export function normalizeJoinRequests(raw: readonly unknown[]): PersonalSyncJoinRequestItem[] {
   const out: PersonalSyncJoinRequestItem[] = [];
   for (const entry of raw) {
@@ -221,8 +328,8 @@ export function normalizeJoinRequests(raw: readonly unknown[]): PersonalSyncJoin
     const label = typeof device['label'] === 'string' && device['label'].trim() !== '' ? device['label'].trim() : undefined;
     const platform = typeof device['platform'] === 'string' && device['platform'].trim() !== '' ? device['platform'].trim() : undefined;
     const submittedAt = typeof entry['submittedAt'] === 'string' ? entry['submittedAt'] : undefined;
-    const sasCode = typeof entry['sasCode'] === 'string' && entry['sasCode'].trim() !== '' ? entry['sasCode'].trim() : undefined;
-    out.push({ inviteId, deviceId, label, platform, submittedAt, sasCode });
+    const sasConfirmCode = extractRealSasConfirmCode(entry['sasConfirmCode']);
+    out.push({ inviteId, deviceId, label, platform, submittedAt, sasConfirmCode });
   }
   return out;
 }
@@ -266,9 +373,10 @@ export function formatShortId(id: string): string {
 
 export function formatSasDisplay(raw: string): string {
   const clean = raw.trim().toUpperCase();
-  if (clean.length === 6) return `${clean.slice(0, 3)} ${clean.slice(3)}`;
+  const compact = clean.replaceAll(/[\s-]+/g, '');
+  if (/^\d{6}$/.test(compact)) return `${compact.slice(0, 3)} ${compact.slice(3)}`;
   if (clean.length <= 16) return clean;
-  return `${clean.slice(0, 4)} ${clean.slice(4, 8)}`;
+  return '';
 }
 
 export function formatBytes(bytes: number): string {
@@ -292,12 +400,14 @@ export function computeTextDiff(localText?: string, remoteText?: string): TextDi
   if (localText === undefined && remoteText === undefined) return [];
   const changes = diffLines(localText ?? '', remoteText ?? '');
   const lines: TextDiffLine[] = [];
+  let seq = 0;
   for (const part of changes) {
     const kind: TextDiffLine['kind'] = part.added ? 'added' : part.removed ? 'removed' : 'unchanged';
-    const rawLines = part.value.replaceAll(/\r\n/g, '\n').split('\n');
+    const rawLines = part.value.replaceAll('\r\n', '\n').split('\n');
     if (rawLines.length > 0 && rawLines.at(-1) === '') rawLines.pop();
     for (const text of rawLines) {
-      lines.push({ kind, text });
+      seq += 1;
+      lines.push({ id: `${kind}:${seq}`, kind, text });
     }
   }
   return lines;

@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 
 /**
- * Settings › My devices: onboarding (enable + join/SAS/first-join preview/confirm),
- * steady-state overview & device roster, pending join approval, conflict diff
- * resolution, local exceptions restore-follow, on-demand enable/mode, credential
- * grant/rotate/revoke, portable memory toggle, and leave confirmation.
+ * Settings › My devices: onboarding (enable + join/6-digit SAS/first-join preview/confirm),
+ * persistent joinPhase recovery, steady-state overview & real watermark status, pending join
+ * approval (real sasConfirmCode, never truncated digest), conflict diff resolution (no-base
+ * disable + 409 refresh), local exceptions per-kind inverse actions, ordinary-item availability
+ * mode switching, credentials grant/rotate/revoke, portable memory toggle, and leave confirmation.
  */
 
 import { act } from 'react';
@@ -17,7 +18,7 @@ import type { PersonalSyncInvite, PersonalSyncJoinPreview, PersonalSyncStatus } 
 
 import { HostProvider, browserHost } from '../../host';
 import { I18nProvider } from '../../i18n';
-import type { KikiClient } from '../../lib/client';
+import { ApiError, type KikiClient } from '../../lib/client';
 import type { PersonalSyncApi } from '../../lib/personalSync';
 import { ConnectionContext, type ConnectionValue } from '../../state/connection';
 import { MyDevicesSection } from './MyDevicesSection';
@@ -36,6 +37,7 @@ const VAULT_ID = 'abcdef0123456789abcdef0123456789';
 function makeUnconfiguredStatus(): PersonalSyncStatus {
   return {
     initialized: false,
+    joinPhase: 'uninitialized',
     running: false,
     devices: [],
     spaces: [],
@@ -47,9 +49,11 @@ function makeSteadyStatus(overrides?: Partial<PersonalSyncStatus>): PersonalSync
   const now = new Date(Date.now() - 120_000).toISOString();
   return {
     vaultId: VAULT_ID,
-    storeUrl: 'http://127.0.0.1:9440',
+    storeUrl: 'https://sync.example.test',
     deviceId: LAB_ID,
     initialized: true,
+    joinPhase: 'joined',
+    confirmedSpaces: ['main'],
     running: true,
     devices: [
       {
@@ -92,12 +96,18 @@ function makeSteadyStatus(overrides?: Partial<PersonalSyncStatus>): PersonalSync
         remoteHeadSeq: 42,
         lastSyncedAt: now,
         needsNewSession: true,
-        localExceptionCount: 2,
+        localExceptionCount: 3,
         localExceptions: [
           {
             unitId: 'agents:reviewer.md',
             kind: 'pinned',
             path: 'agents/reviewer.md',
+            at: now,
+          },
+          {
+            unitId: 'skills:deprecated/SKILL.md',
+            kind: 'disabled',
+            path: 'skills/deprecated/SKILL.md',
             at: now,
           },
           {
@@ -131,7 +141,7 @@ function makeSteadyStatus(overrides?: Partial<PersonalSyncStatus>): PersonalSync
     ],
     credentialShares: [
       {
-        credentialId: 'provider:openai',
+        credentialId: 'openai_main',
         authorizedDeviceIds: [LAB_ID, DORM_ID],
         scopeFingerprint: 'sha256:9f8e7d6c5b4a',
         revision: '3',
@@ -163,15 +173,26 @@ function makeFakeApi(initialStatus: PersonalSyncStatus): PersonalSyncApi & {
     createInvite: vi.fn(async (): Promise<PersonalSyncInvite> => ({
       inviteId: 'inv00112233',
       vaultId: VAULT_ID,
-      sasCode: 'A1B2C3',
-      joinUri: `kiki-sync://join?vault=${VAULT_ID}&invite=inv00112233&sas=A1B2C3&store=http%3A%2F%2F127.0.0.1%3A9440`,
+      sasCode: '482915',
+      joinUri: `kiki-sync://join?vault=${VAULT_ID}&invite=inv00112233&sas=482915&store=https%3A%2F%2Fsync.example.test`,
       expiresAt: new Date(Date.now() + 3600_000).toISOString(),
       createdAt: new Date().toISOString(),
       status: 'pending',
     })),
     listJoinRequests: vi.fn(async () => ({ requests: currentRequests })),
     cancelInvite: vi.fn(async () => ({ ok: true })),
-    join: vi.fn(async () => ({ deviceId: MAC_ID, vaultId: VAULT_ID })),
+    join: vi.fn(async () => {
+      currentStatus = {
+        ...makeUnconfiguredStatus(),
+        initialized: true,
+        vaultId: VAULT_ID,
+        deviceId: MAC_ID,
+        storeUrl: 'https://sync.example.test',
+        joinPhase: 'awaiting_approval',
+        pendingSasCode: '731942',
+      };
+      return { deviceId: MAC_ID, vaultId: VAULT_ID, sasConfirmCode: '731942' };
+    }),
     joinStatus: vi.fn(async () => ({ approved: false })),
     joinPreview: vi.fn(async (): Promise<PersonalSyncJoinPreview> => ({
       toReceive: [{ unitId: 'agents:writer.md', path: 'agents/writer.md', domain: 'agents' }],
@@ -186,15 +207,15 @@ function makeFakeApi(initialStatus: PersonalSyncStatus): PersonalSyncApi & {
           state: 'open',
         },
       ],
-      spaceIds: ['main'],
+      spaceIds: ['main', 'writing'],
     })),
     joinConfirm: vi.fn(async () => {
       currentStatus = makeSteadyStatus();
-      return { spaceIds: ['main'] };
+      return { spaceIds: ['main', 'writing'] };
     }),
-    approve: vi.fn(async ({ deviceId } = {}) => {
+    approve: vi.fn(async ({ deviceId }) => {
       currentRequests = [];
-      return { approved: deviceId ? [deviceId] : [] };
+      return { approved: [deviceId], sasConfirmCode: '849271' };
     }),
     removeDevice: vi.fn(async () => ({ ok: true })),
     syncNow: vi.fn(async () => ({ ok: true })),
@@ -320,31 +341,38 @@ afterAll(() => {
 });
 
 describe('MyDevicesSection', () => {
-  it('renders onboarding, shows self-host command, and initializes auto-sync', async () => {
+  it('renders onboarding, shows self-host command, handles init retry on failure, and initializes auto-sync', async () => {
     const api = makeFakeApi(makeUnconfiguredStatus());
+    vi.mocked(api.init).mockRejectedValueOnce(new Error('Store unreachable'));
     const container = await renderSection(api);
 
     expect(container.querySelector('[data-devices-onboarding]')).not.toBeNull();
     expect(container.textContent).toContain('kiki sync store serve --data-dir ~/.kiki-sync-store');
+    expect(container.textContent).toContain('127.0.0.1:4100');
 
     const urlInput = container.querySelector<HTMLInputElement>('[data-devices-store-url]')!;
     const labelInput = container.querySelector<HTMLInputElement>('[data-devices-init-label]')!;
-    await setInput(urlInput, 'http://127.0.0.1:9440');
+    await setInput(urlInput, 'https://sync.example.test');
     await setInput(labelInput, 'Lab Workstation');
 
-    const submit = container.querySelector('[data-devices-init-submit]')!;
-    await click(submit);
+    // First attempt fails -> stays on onboarding and allows immediate retry
+    await click(container.querySelector('[data-devices-init-submit]')!);
+    expect(container.querySelector('[data-devices-onboarding]')).not.toBeNull();
+    expect(container.textContent).toContain('Store unreachable');
+
+    // Second attempt succeeds
+    await click(container.querySelector('[data-devices-init-submit]')!);
     await flush();
 
     expect(api.init).toHaveBeenCalledWith({
-      storeUrl: 'http://127.0.0.1:9440',
+      storeUrl: 'https://sync.example.test',
       spaceIds: ['main'],
       deviceLabel: 'Lab Workstation',
     });
     expect(container.querySelector('[data-devices-steady]')).not.toBeNull();
   });
 
-  it('walks join flow: paste URI, display SAS, check approval, show first-join preview, and confirm', async () => {
+  it('walks join flow with server 6-digit sasConfirmCode, persistent joinPhase recovery, spaces preview, and confirm', async () => {
     const api = makeFakeApi(makeUnconfiguredStatus());
     const container = await renderSection(api);
 
@@ -352,24 +380,25 @@ describe('MyDevicesSection', () => {
 
     const uriInput = container.querySelector<HTMLInputElement>('[data-devices-join-uri]')!;
     const labelInput = container.querySelector<HTMLInputElement>('[data-devices-join-label]')!;
-    const joinUri = `kiki-sync://join?vault=${VAULT_ID}&invite=inv00112233&sas=A1B2C3&store=http%3A%2F%2F127.0.0.1%3A9440`;
+    const joinUri = `kiki-sync://join?vault=${VAULT_ID}&invite=inv00112233&sas=000000&store=https%3A%2F%2Fsync.example.test`;
     await setInput(uriInput, joinUri);
     await setInput(labelInput, 'Travel MacBook');
 
     await click(container.querySelector('[data-devices-join-submit]')!);
     expect(api.join).toHaveBeenCalledWith({ joinUri, deviceLabel: 'Travel MacBook' });
 
-    // Waiting state displays formatted SAS verification code
+    // Waiting state displays the real 6-digit sasConfirmCode from server (NOT the invite URI sas param)
     expect(container.querySelector('[data-devices-join-waiting]')).not.toBeNull();
-    expect(container.querySelector('[data-devices-join-sas]')?.textContent).toBe('A1B 2C3');
+    expect(container.querySelector('[data-devices-join-sas]')?.textContent).toBe('731 942');
 
-    // Once approved, checking status loads first-join preview
+    // Once approved, checking status loads first-join preview and displays spaces to join
     vi.mocked(api.joinStatus).mockResolvedValueOnce({ approved: true });
     await click(container.querySelector('[data-devices-join-check]')!);
     await flush();
 
     expect(api.joinPreview).toHaveBeenCalledTimes(1);
     expect(container.querySelector('[data-devices-join-preview]')).not.toBeNull();
+    expect(container.querySelector('[data-devices-preview-spaces]')?.textContent).toContain('main, writing');
     expect(container.querySelector('[data-devices-preview-bucket="receive"]')?.textContent).toContain('agents/writer.md');
     expect(container.querySelector('[data-devices-preview-bucket="keep-local"]')?.textContent).toContain('skills/local-script/SKILL.md');
     expect(container.querySelector('[data-devices-preview-bucket="conflicts"]')?.textContent).toContain('instructions/global.md');
@@ -381,12 +410,49 @@ describe('MyDevicesSection', () => {
     expect(container.querySelector('[data-devices-steady]')).not.toBeNull();
   });
 
-  it('renders steady state, supports sync/pause/invite/remove and approves pending join requests', async () => {
+  it('recovers awaiting_approval and awaiting_confirm directly from persisted status.joinPhase across remounts', async () => {
+    // 1. Fresh mount while awaiting_approval restores real 6-digit pendingSasCode & supports cancel
+    const waitingApi = makeFakeApi({
+      ...makeUnconfiguredStatus(),
+      initialized: true,
+      vaultId: VAULT_ID,
+      deviceId: MAC_ID,
+      storeUrl: 'https://sync.example.test',
+      joinPhase: 'awaiting_approval',
+      pendingSasCode: '519284',
+    });
+    const waitingContainer = await renderSection(waitingApi);
+    expect(waitingContainer.querySelector('[data-devices-join-waiting]')).not.toBeNull();
+    expect(waitingContainer.querySelector('[data-devices-join-sas]')?.textContent).toBe('519 284');
+
+    await click(waitingContainer.querySelector('[data-devices-join-cancel]')!);
+    await flush();
+    expect(waitingApi.leave).toHaveBeenCalledTimes(1);
+    expect(waitingContainer.querySelector('[data-devices-onboarding]')).not.toBeNull();
+
+    // 2. Fresh mount while awaiting_confirm opens preview immediately without polling
+    const confirmApi = makeFakeApi({
+      ...makeUnconfiguredStatus(),
+      initialized: true,
+      vaultId: VAULT_ID,
+      deviceId: MAC_ID,
+      storeUrl: 'https://sync.example.test',
+      joinPhase: 'awaiting_confirm',
+      pendingSasCode: '519284',
+    });
+    const confirmContainer = await renderSection(confirmApi);
+    expect(confirmContainer.querySelector('[data-devices-join-preview]')).not.toBeNull();
+    expect(confirmContainer.querySelector('[data-devices-preview-spaces]')?.textContent).toContain('main, writing');
+    expect(confirmApi.joinPreview).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders real 6-digit sasConfirmCode on approver side and never fabricates a code from sasDigest', async () => {
     const api = makeFakeApi(makeSteadyStatus());
     api._setJoinRequests([
       {
-        inviteId: 'inv-new',
-        sasCode: '9F4E2A',
+        inviteId: 'inv-real',
+        sasConfirmCode: '849271',
+        sasDigest: 'deadbeef'.repeat(8),
         submittedAt: new Date(Date.now() - 30_000).toISOString(),
         device: {
           deviceId: '4444444444444444dddd',
@@ -394,16 +460,30 @@ describe('MyDevicesSection', () => {
           platform: 'darwin',
         },
       },
+      {
+        inviteId: 'inv-digest-only',
+        sasDigest: 'cafebabe'.repeat(8),
+        submittedAt: new Date(Date.now() - 20_000).toISOString(),
+        device: {
+          deviceId: '5555555555555555eeee',
+          label: 'Digest-Only Device',
+          platform: 'linux',
+        },
+      },
     ]);
     const container = await renderSection(api);
 
-    expect(container.querySelector('[data-devices-status-badge]')?.textContent).toContain('Auto-synced');
+    expect(container.querySelector('[data-devices-status-badge]')?.getAttribute('data-devices-status-kind')).toBe('synced');
     expect(container.querySelector('[data-devices-needs-new-session]')).not.toBeNull();
     expect(container.querySelector('[data-devices-attention]')).toBeNull();
     expect(container.querySelectorAll('[data-device-row]').length).toBe(3);
 
-    // Approve pending join request
-    expect(container.querySelector('[data-devices-join-request="4444444444444444dddd"]')).not.toBeNull();
+    // Real 6-digit sasConfirmCode shown for first request; digest-only request shows NO fabricated SAS badge
+    expect(container.querySelector('[data-devices-request-sas="4444444444444444dddd"]')?.textContent).toBe('849 271');
+    expect(container.querySelector('[data-devices-request-sas="5555555555555555eeee"]')).toBeNull();
+    expect(container.textContent).not.toContain('CAFE');
+
+    // Approve pending join request passes required deviceId
     await click(container.querySelector('[data-devices-approve="4444444444444444dddd"]')!);
     expect(api.approve).toHaveBeenCalledWith({ deviceId: '4444444444444444dddd' });
 
@@ -420,7 +500,7 @@ describe('MyDevicesSection', () => {
     const dialog = document.querySelector('[data-devices-invite-dialog]');
     expect(dialog).not.toBeNull();
     expect(dialog?.querySelector('[data-devices-invite-qr]')).not.toBeNull();
-    expect(dialog?.querySelector('[data-devices-invite-sas]')?.textContent).toBe('A1B 2C3');
+    expect(dialog?.querySelector('[data-devices-invite-sas]')?.textContent).toBe('482 915');
     await click(dialog!.querySelector('[data-devices-invite-cancel]')!);
     expect(api.cancelInvite).toHaveBeenCalledWith('inv00112233');
 
@@ -432,7 +512,7 @@ describe('MyDevicesSection', () => {
     expect(api.removeDevice).toHaveBeenCalledWith(DORM_ID);
   });
 
-  it('surfaces conflicts with text diff, invalid local files, and external assets, and resolves conflicts', async () => {
+  it('disables restore_version for initial_divergence and auto-refreshes without claiming success on 409 conflict error', async () => {
     const base = makeSteadyStatus();
     const withIssues: PersonalSyncStatus = {
       ...base,
@@ -448,6 +528,16 @@ describe('MyDevicesSection', () => {
               localPreview: 'model: gpt-5\nstyle: concise\n',
               remotePreview: 'model: gemini-4\nstyle: concise\n',
               detectedAt: new Date(Date.now() - 60_000).toISOString(),
+              state: 'open',
+            },
+            {
+              unitId: 'config:models.toml',
+              kind: 'initial_divergence',
+              path: 'config/models.toml',
+              domain: 'config',
+              localPreview: 'default_model = "a"\n',
+              remotePreview: 'default_model = "b"\n',
+              detectedAt: new Date(Date.now() - 30_000).toISOString(),
               state: 'open',
             },
           ],
@@ -477,64 +567,109 @@ describe('MyDevicesSection', () => {
     expect(container.querySelector('[data-devices-invalid-files]')?.textContent).toContain('agents/broken.md');
     expect(container.querySelector('[data-devices-external-assets]')?.textContent).toContain('17.5 MB');
 
-    // Expand conflict row to inspect diff and resolve
-    const conflictBtn = container.querySelector('[data-device-conflict="agents:reviewer.md"] button')!;
-    await click(conflictBtn);
+    // Initial divergence has NO common base -> restore_version button disabled + hint shown
+    await click(container.querySelector('[data-device-conflict="config:models.toml"] button')!);
+    const noBaseBtn = container.querySelector<HTMLButtonElement>('[data-device-conflict="config:models.toml"] [data-conflict-resolve="restore_version"]')!;
+    expect(noBaseBtn.disabled).toBe(true);
+    expect(container.querySelector('[data-conflict-no-base-hint="config:models.toml"]')).not.toBeNull();
+
+    // Modify-modify conflict has common base -> enabled; 409 triggers immediate refresh and never claims success
+    await click(container.querySelector('[data-device-conflict="agents:reviewer.md"] button')!);
     const diff = container.querySelector('[data-device-conflict-diff="agents:reviewer.md"]');
     expect(diff?.textContent).toContain('model: gpt-5');
     expect(diff?.textContent).toContain('model: gemini-4');
+    const baseBtn = container.querySelector<HTMLButtonElement>('[data-device-conflict="agents:reviewer.md"] [data-conflict-resolve="restore_version"]')!;
+    expect(baseBtn.disabled).toBe(false);
 
-    await click(container.querySelector('[data-conflict-resolve="take_remote"]')!);
-    expect(api.resolveConflict).toHaveBeenCalledWith({
+    const statusCallsBefore = vi.mocked(api.status).mock.calls.length;
+    vi.mocked(api.resolveConflict).mockRejectedValueOnce(
+      new ApiError({ code: 40901, msg: 'CONCURRENT_UPDATE: remote changed', data: null }),
+    );
+    await click(container.querySelector('[data-device-conflict="agents:reviewer.md"] [data-conflict-resolve="take_remote"]')!);
+    await flush();
+
+    expect(vi.mocked(api.status).mock.calls.length).toBeGreaterThan(statusCallsBefore);
+    expect(container.querySelector('[data-device-conflict-diff="agents:reviewer.md"]')).not.toBeNull();
+    expect(container.textContent).toContain('refreshed');
+    expect(container.textContent).not.toContain('Conflict resolved.');
+
+    // Subsequent valid resolve succeeds
+    await click(container.querySelector('[data-device-conflict="agents:reviewer.md"] [data-conflict-resolve="take_remote"]')!);
+    expect(api.resolveConflict).toHaveBeenLastCalledWith({
       spaceId: 'main',
       unitId: 'agents:reviewer.md',
       resolution: 'take_remote',
     });
   });
 
-  it('handles local exceptions restore-follow, on-demand enable, credentials grant/rotate/revoke, memory lane and leave', async () => {
+  it('sends per-kind inverse exception actions, allows ordinary-item availability changes, manages credentials and leave', async () => {
     const api = makeFakeApi(makeSteadyStatus());
     const container = await renderSection(api);
 
-    // 1. Exceptions & on-demand catalog
+    // 1. Exceptions send real per-kind inverse actions: pinned -> unpin, disabled -> enable, model_override -> restore_follow
     const exceptionsDetails = container.querySelector<HTMLDetailsElement>('[data-devices-exceptions-fold]')!;
     exceptionsDetails.open = true;
+
     await click(container.querySelector('[data-exception-restore="agents:reviewer.md"]')!);
-    expect(api.setException).toHaveBeenCalledWith({
+    expect(api.setException).toHaveBeenNthCalledWith(1, {
       spaceId: 'main',
       unitId: 'agents:reviewer.md',
+      action: 'unpin',
+    });
+
+    await click(container.querySelector('[data-exception-restore="skills:deprecated/SKILL.md"]')!);
+    expect(api.setException).toHaveBeenNthCalledWith(2, {
+      spaceId: 'main',
+      unitId: 'skills:deprecated/SKILL.md',
+      action: 'enable',
+    });
+
+    await click(container.querySelector('[data-exception-restore="skills:latex-check/SKILL.md"]')!);
+    expect(api.setException).toHaveBeenNthCalledWith(3, {
+      spaceId: 'main',
+      unitId: 'skills:latex-check/SKILL.md',
       action: 'restore_follow',
     });
 
+    // 2. On-demand enable + ordinary-item availability mode switching
     await click(container.querySelector('[data-on-demand-enable="skills:paper-review/SKILL.md"]')!);
     expect(api.enableOnDemand).toHaveBeenCalledWith({
       spaceId: 'main',
       unitId: 'skills:paper-review/SKILL.md',
     });
 
-    // 2. Authorized credentials: never leaks secrets, grants, rotates, revokes
+    const unitInput = container.querySelector<HTMLInputElement>('[data-devices-availability-unit]')!;
+    await setInput(unitInput, 'skills:web-craft');
+    await click(container.querySelector('[data-devices-availability-submit]')!);
+    expect(api.setAvailability).toHaveBeenCalledWith({
+      spaceId: 'main',
+      unitId: 'skills:web-craft',
+      mode: 'on_demand',
+    });
+
+    // 3. Authorized credentials: valid non-colon ID, grant/rotate/revoke
     const credDetails = container.querySelector<HTMLDetailsElement>('[data-devices-credentials-fold]')!;
     credDetails.open = true;
-    await click(container.querySelector('[data-credential-edit="provider:openai"]')!);
-    await click(container.querySelector(`[data-credential-grant-device="provider:openai:${MAC_ID}"]`)!);
-    await click(container.querySelector('[data-credential-grant-save="provider:openai"]')!);
+    await click(container.querySelector('[data-credential-edit="openai_main"]')!);
+    await click(container.querySelector(`[data-credential-grant-device="openai_main:${MAC_ID}"]`)!);
+    await click(container.querySelector('[data-credential-grant-save="openai_main"]')!);
     expect(api.grantCredential).toHaveBeenCalledWith({
-      credentialId: 'provider:openai',
+      credentialId: 'openai_main',
       authorizedDeviceIds: [LAB_ID, DORM_ID, MAC_ID],
       scopeFingerprint: 'sha256:9f8e7d6c5b4a',
     });
 
-    await click(container.querySelector('[data-credential-rotate="provider:openai"]')!);
-    expect(api.rotateCredential).toHaveBeenCalledWith('provider:openai');
+    await click(container.querySelector('[data-credential-rotate="openai_main"]')!);
+    expect(api.rotateCredential).toHaveBeenCalledWith('openai_main');
 
-    await click(container.querySelector(`[data-credential-revoke="provider:openai:${DORM_ID}"]`)!);
+    await click(container.querySelector(`[data-credential-revoke="openai_main:${DORM_ID}"]`)!);
     await click(document.querySelector('[data-credential-revoke-confirm]')!);
     expect(api.revokeCredential).toHaveBeenCalledWith({
-      credentialId: 'provider:openai',
+      credentialId: 'openai_main',
       deviceId: DORM_ID,
     });
 
-    // 3. Portable memory toggle & leave sync
+    // 4. Portable memory toggle & leave sync
     const memoryFold = container.querySelector<HTMLDetailsElement>('[data-devices-space-memory-fold]')!;
     memoryFold.open = true;
     await click(container.querySelector('[data-devices-memory-toggle]')!);
@@ -543,5 +678,39 @@ describe('MyDevicesSection', () => {
     await click(container.querySelector('[data-devices-leave]')!);
     await click(document.querySelector('[data-devices-leave-confirm]')!);
     expect(api.leave).toHaveBeenCalledTimes(1);
+  });
+
+  it('never reports green synced when appliedSeq lags remoteHeadSeq, uploads are pending, lastError is set, or spaces are empty', async () => {
+    const base = makeSteadyStatus();
+
+    // Case A: appliedSeq < remoteHeadSeq -> pending (NOT synced) + pending apply counter visible
+    const lagging = await renderSection(makeFakeApi({
+      ...base,
+      spaces: [{ ...base.spaces[0]!, appliedSeq: 40, remoteHeadSeq: 45 }],
+    }));
+    expect(lagging.querySelector('[data-devices-status-badge]')?.getAttribute('data-devices-status-kind')).toBe('pending');
+    expect(lagging.querySelector('[data-devices-pending-apply]')?.textContent).toContain('5');
+
+    // Case B: lastError present -> error (NOT synced) + error text visible
+    const errored = await renderSection(makeFakeApi({
+      ...base,
+      spaces: [{ ...base.spaces[0]!, lastError: 'SYNC_FAILED: upstream store unreachable' }],
+    }));
+    expect(errored.querySelector('[data-devices-status-badge]')?.getAttribute('data-devices-status-kind')).toBe('error');
+    expect(errored.querySelector('[data-devices-space-error]')?.textContent).toContain('upstream store unreachable');
+
+    // Case C: pendingUploadCount > 0 -> pending (NOT synced)
+    const uploading = await renderSection(makeFakeApi({
+      ...base,
+      spaces: [{ ...base.spaces[0]!, pendingUploadCount: 2 }],
+    }));
+    expect(uploading.querySelector('[data-devices-status-badge]')?.getAttribute('data-devices-status-kind')).toBe('pending');
+
+    // Case D: spaces empty while joinPhase='joined' -> waiting (NOT synced)
+    const noSpaces = await renderSection(makeFakeApi({
+      ...base,
+      spaces: [],
+    }));
+    expect(noSpaces.querySelector('[data-devices-status-badge]')?.getAttribute('data-devices-status-kind')).toBe('waiting');
   });
 });
