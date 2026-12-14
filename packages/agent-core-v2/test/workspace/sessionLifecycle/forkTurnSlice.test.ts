@@ -83,21 +83,169 @@ describe('sliceMainRecordsAtTurn message boundaries', () => {
     expect(slice.records).toEqual([...records.slice(0, 4), steer, settled, reply]);
   });
 
-  it('cuts edit and regenerate replacements at their undo fact rather than the original user record', () => {
+  it('folds edit and regenerate replacements cleanly and prunes undone turn records', () => {
     const replacement = {
       type: 'context.undo', count: 1, time: 8,
-      replacementPrompt: { promptId: 'replacement', message: user('u2', 'edited', 8)['message'] },
+      replacementPrompt: { promptId: 'replacement', userMessageId: 'u2', message: user('u2', 'edited', 8)['message'] },
     };
     const prompt = { type: 'turn.prompt', turnId: 2, promptId: 'replacement', managed: true, origin: { kind: 'user' }, time: 9 };
     const rewritten = [...records, replacement, prompt, assistant('a3', 'new reply', 10)];
-    expect(sliceMainRecordsAtTurn(rewritten, 'session_test', 1, false, 'a3').records).toContainEqual(prompt);
+    const throughReply = sliceMainRecordsAtTurn(rewritten, 'session_test', 1, false, 'a3');
+    expect(throughReply.records).toContainEqual(expect.objectContaining({
+      type: 'prompt.enqueued',
+      promptId: 'replacement',
+      userMessageId: 'u2',
+    }));
+    expect(throughReply.records).toContainEqual({
+      type: 'turn.prompt',
+      turnId: 2,
+      promptId: 'replacement',
+      input: [{ type: 'text', text: 'edited' }],
+      origin: { kind: 'user' },
+      time: 9,
+    });
+    expect(throughReply.records.some((record) => record.type === 'context.undo')).toBe(false);
+    expect(JSON.stringify(throughReply.records)).not.toContain('reply two');
+    expect(reduceContextTranscript(throughReply.records).entries.map((message) => message.id)).toEqual(['u1', 'a1', 'u2', 'a3']);
+
     const sliced = sliceMainRecordsAtTurn(rewritten, 'session_test', 1, true);
-    expect(sliced.records.at(-1)).toEqual(replacement);
+    expect(sliced.records.at(-1)).toEqual({
+      type: 'context.append_message',
+      message: user('u2', 'edited', 8)['message'],
+      time: 8,
+    });
+    expect(sliced.records.some((record) => record.type === 'context.undo')).toBe(false);
+    expect(JSON.stringify(sliced.records)).not.toContain('reply two');
     expect(sliced.cutoffTime).toBe(8);
     expect(sliced.lastPrompt).toBe('edited');
     const projected = reduceContextTranscript(sliced.records).entries;
     expect(projected.map((message) => message.id)).toEqual(['u1', 'a1', 'u2']);
     expect(projected.at(-1)?.content).toEqual([{ type: 'text', text: 'edited' }]);
+  });
+
+  it('prunes undone turns, undoable states, and undone subagents while preserving earlier turns and world-time settings across edit undo', () => {
+    const worldFact = { type: 'plugin.fact_recorded', pluginId: 'p1', clock: 'world', factType: 'cfg', schemaVersion: 1, reducerVersion: 1, payload: { ok: true }, time: 13 };
+    const convFact = { type: 'plugin.fact_recorded', pluginId: 'p1', clock: 'conversation', factType: 'ephemeral', schemaVersion: 1, reducerVersion: 1, payload: { drop: true }, time: 14 };
+    const configChange = { type: 'config.update', modelAlias: 'stub-v2', thinkingEffort: 'low', time: 15 };
+    const permChange = { type: 'permission.set_mode', mode: 'auto', time: 16 };
+    const sessionApproval = { type: 'permission.record_approval_result', turnId: 2, toolCallId: 'tc1', toolName: 'Bash', action: 'git status', sessionApprovalRule: 'Bash(git status)', result: { decision: 'approved', scope: 'session' }, time: 17 };
+    const turnApproval = { type: 'permission.record_approval_result', turnId: 2, toolCallId: 'tc2', toolName: 'Bash', action: 'EXCLUDED-B-CMD', result: { decision: 'approved', scope: 'once' }, time: 18 };
+    const fullWire: WireRecord[] = [
+      { type: 'metadata', protocol_version: '1.6', created_at: 1 },
+      { type: 'profile.bind', modelAlias: 'stub-v1', time: 2 },
+      { type: 'prompt.enqueued', promptId: 'p0', userMessageId: 'u0', message: user('u0', 'prefix turn', 3)['message'], time: 3 },
+      { type: 'turn.prompt', turnId: 0, promptId: 'p0', input: [{ type: 'text', text: 'prefix turn' }], origin: { kind: 'user' }, time: 4 },
+      user('u0', 'prefix turn', 4),
+      { type: 'subagent.spawned', subagentId: 'sub-prefix', taskId: 't-prefix', time: 5 },
+      assistant('a0', 'prefix reply', 6),
+      { type: 'turn.ended', turnId: 0, reason: 'completed', time: 6 },
+      { type: 'prompt.outcome_committed', terminal: { promptId: 'p0', state: 'completed' }, time: 6 },
+      { type: 'prompt.enqueued', promptId: 'pA', userMessageId: 'uA', message: user('uA', 'first-before-edit', 7)['message'], time: 7 },
+      { type: 'prompt.launch_committed', promptId: 'pA', time: 7 },
+      { type: 'turn.prompt', turnId: 1, promptId: 'pA', input: [{ type: 'text', text: 'first-before-edit' }], origin: { kind: 'user' }, time: 8 },
+      user('uA', 'first-before-edit', 8),
+      assistant('aA', 'reply A', 9),
+      { type: 'turn.ended', turnId: 1, reason: 'completed', time: 9 },
+      { type: 'prompt.outcome_committed', terminal: { promptId: 'pA', state: 'completed' }, time: 9 },
+      { type: 'prompt.enqueued', promptId: 'pB', userMessageId: 'uB', message: user('uB', 'EXCLUDED-B-TEXT f_only_b', 10)['message'], time: 10 },
+      { type: 'prompt.launch_committed', promptId: 'pB', time: 10 },
+      { type: 'turn.prompt', turnId: 2, promptId: 'pB', input: [{ type: 'text', text: 'EXCLUDED-B-TEXT f_only_b' }], origin: { kind: 'user' }, time: 11 },
+      user('uB', 'EXCLUDED-B-TEXT f_only_b', 11),
+      { type: 'tools.update_store', key: 'todo', value: [{ title: 'EXCLUDED-B-TODO', status: 'in_progress' }], time: 12 },
+      { type: 'plan_mode.enter', id: 'plan-undone', time: 12 },
+      { type: 'subagent.spawned', subagentId: 'sub-undone', taskId: 't-undone', time: 12 },
+      worldFact,
+      convFact,
+      configChange,
+      permChange,
+      sessionApproval,
+      turnApproval,
+      assistant('aB', 'EXCLUDED-B-REPLY', 19),
+      { type: 'turn.ended', turnId: 2, reason: 'completed', time: 19 },
+      { type: 'prompt.outcome_committed', terminal: { promptId: 'pB', state: 'completed' }, time: 19 },
+      {
+        type: 'context.undo',
+        count: 2,
+        time: 20,
+        replacementPrompt: {
+          promptId: 'pA2',
+          userMessageId: 'uA',
+          message: user('uA', 'revised-first', 20)['message'],
+        },
+      },
+      { type: 'prompt.launch_committed', promptId: 'pA2', time: 21 },
+      { type: 'turn.prompt', turnId: 3, promptId: 'pA2', managed: true, origin: { kind: 'user' }, time: 21 },
+      assistant('aA2', 'reply revised A', 22),
+      { type: 'turn.ended', turnId: 3, reason: 'completed', time: 22 },
+      { type: 'prompt.outcome_committed', terminal: { promptId: 'pA2', state: 'completed' }, time: 22 },
+    ];
+
+    const throughUser = sliceMainRecordsAtTurn(fullWire, 'session_test', 1, true, 'uA');
+    const userJson = JSON.stringify(throughUser.records);
+    expect(userJson).not.toContain('EXCLUDED-B');
+    expect(userJson).not.toContain('f_only_b');
+    expect(userJson).not.toContain('first-before-edit');
+    expect(userJson).not.toContain('plan-undone');
+    expect(userJson).not.toContain('"context.undo"');
+    expect(throughUser.records).toContainEqual(worldFact);
+    expect(throughUser.records).not.toContainEqual(convFact);
+    expect(throughUser.records).toContainEqual(configChange);
+    expect(throughUser.records).toContainEqual(permChange);
+    expect(throughUser.records).toContainEqual(sessionApproval);
+    expect(throughUser.records).not.toContainEqual(turnApproval);
+    expect([...(throughUser.excludedSubagentIds ?? [])]).toEqual(['sub-undone']);
+    expect(reduceContextTranscript(throughUser.records).entries.map((message) => message.id)).toEqual(['u0', 'a0', 'uA']);
+    expect(throughUser.lastPrompt).toBe('revised-first');
+
+    const throughAssistant = sliceMainRecordsAtTurn(fullWire, 'session_test', 1, false, 'aA2');
+    const assistantJson = JSON.stringify(throughAssistant.records);
+    expect(assistantJson).not.toContain('EXCLUDED-B');
+    expect(assistantJson).not.toContain('f_only_b');
+    expect(assistantJson).not.toContain('first-before-edit');
+    expect(assistantJson).not.toContain('"context.undo"');
+    expect(throughAssistant.records).toContainEqual(configChange);
+    expect(throughAssistant.records).toContainEqual(permChange);
+    expect([...(throughAssistant.excludedSubagentIds ?? [])]).toEqual(['sub-undone']);
+    expect(reduceContextTranscript(throughAssistant.records).entries.map((message) => message.id)).toEqual(['u0', 'a0', 'uA', 'aA2']);
+  });
+
+  it('prunes nested chained undos and keeps only the final surviving replacement', () => {
+    const chained: WireRecord[] = [
+      { type: 'metadata', protocol_version: '1.6', created_at: 1 },
+      { type: 'turn.prompt', turnId: 0, promptId: 'p0', input: [{ type: 'text', text: 'v0' }], origin: { kind: 'user' }, time: 2 },
+      user('u1', 'v0', 2),
+      assistant('a0', 'r0', 3),
+      { type: 'turn.ended', turnId: 0, reason: 'completed', time: 3 },
+      {
+        type: 'context.undo',
+        count: 1,
+        time: 4,
+        replacementPrompt: { promptId: 'p1', userMessageId: 'u1', message: user('u1', 'v1-intermediate', 4)['message'] },
+      },
+      { type: 'turn.prompt', turnId: 1, promptId: 'p1', managed: true, origin: { kind: 'user' }, time: 5 },
+      assistant('a1', 'r1-intermediate', 6),
+      { type: 'turn.ended', turnId: 1, reason: 'completed', time: 6 },
+      { type: 'turn.prompt', turnId: 2, promptId: 'p2', input: [{ type: 'text', text: 'v2-undone-tail' }], origin: { kind: 'user' }, time: 7 },
+      user('u2', 'v2-undone-tail', 7),
+      assistant('a2', 'r2-undone-tail', 8),
+      { type: 'turn.ended', turnId: 2, reason: 'completed', time: 8 },
+      {
+        type: 'context.undo',
+        count: 2,
+        time: 9,
+        replacementPrompt: { promptId: 'p3', userMessageId: 'u1', message: user('u1', 'v3-final', 9)['message'] },
+      },
+    ];
+    const sliced = sliceMainRecordsAtTurn(chained, 'session_test', 0, true, 'u1');
+    const json = JSON.stringify(sliced.records);
+    expect(json).not.toContain('v0');
+    expect(json).not.toContain('v1-intermediate');
+    expect(json).not.toContain('v2-undone-tail');
+    expect(json).not.toContain('"context.undo"');
+    expect(reduceContextTranscript(sliced.records).entries.map((message) => ({
+      id: message.id,
+      content: message.content,
+    }))).toEqual([{ id: 'u1', content: [{ type: 'text', text: 'v3-final' }] }]);
   });
 
   it.each([

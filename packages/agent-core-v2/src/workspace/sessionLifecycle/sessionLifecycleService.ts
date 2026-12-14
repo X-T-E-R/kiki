@@ -236,6 +236,7 @@ import {
   filterPromotedRecords,
   normalizePromotedDescendantMeta,
   normalizePromotedTaskDocument,
+  ownedAgentParentId,
   promotedExecutorSession,
   retargetPromotedRecords,
   settlePromotedWireRecords,
@@ -1708,7 +1709,10 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
             opts.throughMessageId,
           );
         }
-        const nonMainAgentIds = agentIds.filter((id) => id !== MAIN_AGENT_ID);
+        const excludedAgentIds = turnSlice?.excludedSubagentIds !== undefined && turnSlice.excludedSubagentIds.size > 0
+          ? expandExcludedSubagentIds(sourceAgents, turnSlice.excludedSubagentIds)
+          : undefined;
+        const nonMainAgentIds = agentIds.filter((id) => id !== MAIN_AGENT_ID && excludedAgentIds?.has(id) !== true);
         const nonMainRecordsList = await runWithConcurrency(
           nonMainAgentIds,
           AGENT_IO_CONCURRENCY,
@@ -1728,6 +1732,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
             retainedAgentIds.push(agentId);
             continue;
           }
+          if (excludedAgentIds?.has(agentId) === true) continue;
           const subagentRecords = nonMainRecordsById.get(agentId) ?? [];
           if (turnSlice !== undefined && subagentRecords.length === 0) continue;
           rawRecordsByAgent.set(agentId, subagentRecords);
@@ -3218,7 +3223,15 @@ function hasUnsettledForkRecords(
         if (typeof id === 'string') openPrompts.add(id);
         else return true;
       } else if (record.type === 'prompt.completed' || record.type === 'prompt.aborted' || record.type === 'prompt.outcome_committed') {
-        const id = typeof record['id'] === 'string' ? record['id'] : record['promptId'];
+        const terminal = record['terminal'];
+        const terminalPromptId = terminal !== null && typeof terminal === 'object'
+          ? (terminal as Record<string, unknown>)['promptId']
+          : undefined;
+        const id = typeof record['id'] === 'string'
+          ? record['id']
+          : typeof record['promptId'] === 'string'
+            ? record['promptId']
+            : terminalPromptId;
         if (typeof id === 'string') openPrompts.delete(id);
       } else if (record.type === 'prompt.model_switch_queued') {
         const id = record['id'];
@@ -3293,4 +3306,24 @@ function filterSettledForkRecords(records: readonly WireRecord[]): readonly Wire
     if (record.type === 'cron.fired') return [record];
     return filterPromotedDescendantRecords([record]);
   });
+}
+
+function expandExcludedSubagentIds(
+  agents: Readonly<Record<string, AgentMeta>>,
+  roots: ReadonlySet<string>,
+): ReadonlySet<string> {
+  const excluded = new Set<string>(roots);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const [agentId, meta] of Object.entries(agents)) {
+      if (excluded.has(agentId)) continue;
+      const parentId = ownedAgentParentId(meta);
+      if (parentId !== undefined && excluded.has(parentId)) {
+        excluded.add(agentId);
+        grew = true;
+      }
+    }
+  }
+  return excluded;
 }

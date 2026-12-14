@@ -4,6 +4,7 @@ import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
+import { inflateRawSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -33,6 +34,8 @@ import { ISessionMediaStore } from '@kiki/agent-core-v2/agent/media/sessionMedia
 import { UsageRecord } from '@kiki/agent-core-v2/agent/usage/usageOps';
 import type { SessionMeta } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetadata';
 import { ErrorCode } from '@kiki/protocol';
+import type { TranscriptResponse } from '@kiki/transcript';
+import { agentTranscriptToBlocks, assistantMessageIdFromBlock } from '../../session-core/src/session/transcript';
 
 import { startServer, type RunningServer } from '../src/start';
 import { openPersistedToolMedia, resolveSessionMediaScope } from '../src/services/persistedToolMedia';
@@ -56,6 +59,46 @@ interface SessionWire {
 
 function sha256Hex(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
+}
+
+function readZipEntries(archive: Buffer): Map<string, Buffer> {
+  const endSignature = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
+  const endOffset = archive.lastIndexOf(endSignature);
+  if (endOffset < 0) throw new Error('ZIP end record not found');
+
+  const entryCount = archive.readUInt16LE(endOffset + 10);
+  let centralOffset = archive.readUInt32LE(endOffset + 16);
+  const entries = new Map<string, Buffer>();
+
+  for (let index = 0; index < entryCount; index += 1) {
+    if (archive.readUInt32LE(centralOffset) !== 0x02014b50) {
+      throw new Error('Invalid ZIP central directory entry');
+    }
+    const method = archive.readUInt16LE(centralOffset + 10);
+    const compressedSize = archive.readUInt32LE(centralOffset + 20);
+    const nameLength = archive.readUInt16LE(centralOffset + 28);
+    const extraLength = archive.readUInt16LE(centralOffset + 30);
+    const commentLength = archive.readUInt16LE(centralOffset + 32);
+    const localOffset = archive.readUInt32LE(centralOffset + 42);
+    const name = archive
+      .subarray(centralOffset + 46, centralOffset + 46 + nameLength)
+      .toString('utf8');
+
+    if (archive.readUInt32LE(localOffset) !== 0x04034b50) {
+      throw new Error('Invalid ZIP local entry');
+    }
+    const localNameLength = archive.readUInt16LE(localOffset + 26);
+    const localExtraLength = archive.readUInt16LE(localOffset + 28);
+    const dataOffset = localOffset + 30 + localNameLength + localExtraLength;
+    const compressed = archive.subarray(dataOffset, dataOffset + compressedSize);
+    if (method === 0) entries.set(name, Buffer.from(compressed));
+    else if (method === 8) entries.set(name, inflateRawSync(compressed));
+    else throw new Error(`Unsupported ZIP compression method: ${method}`);
+
+    centralOffset += 46 + nameLength + extraLength + commentLength;
+  }
+
+  return entries;
 }
 
 function fetchPreviewDocument(rawUrl: string): Promise<{ readonly status: number; readonly body: string }> {
@@ -1074,5 +1117,324 @@ describe('ephemeral session live-scope routes and lifecycle', () => {
     });
     expect(fullMediaB.status).toBe(200);
     expect(Buffer.from(await fullMediaB.arrayBuffer())).toEqual(oggB);
+  });
+
+  it('F1 (R2): targeted ephemeral fork after :edit undo excludes undone B media, wire, and decompressed ZIP entries while preserving A prime, cold restore, and continuation', async () => {
+    await server!.close();
+    server = undefined;
+
+    let replyCounter = 0;
+    const fixtureModel = {
+      id: 'stub',
+      name: 'stub',
+      aliases: [],
+      protocol: 'openai',
+      headers: {},
+      capabilities: {
+        image_in: true,
+        video_in: false,
+        audio_in: true,
+        thinking: true,
+        tool_use: false,
+        max_context_tokens: 100000,
+      },
+      maxContextSize: 100000,
+      supportEfforts: ['low', 'high'],
+      defaultEffort: 'high',
+      alwaysThinking: false,
+      providerName: 'stub',
+      imagePolicy: { acceptedTypes: new Set(['image/png']), convertUnsupported: 'off' },
+      authProvider: { getAuth: async () => ({ apiKey: 'fixture' }) },
+    } as Model;
+
+    const modelCatalog: IModelCatalog = {
+      _serviceBrand: undefined,
+      get: () => fixtureModel,
+      getRequester: () => ({
+        model: fixtureModel,
+        request: async function* () {
+          replyCounter += 1;
+          yield {
+            type: 'finish' as const,
+            message: { role: 'assistant' as const, content: [{ type: 'text' as const, text: `ack-${String(replyCounter)}` }], toolCalls: [] },
+            providerFinishReason: 'completed' as const,
+          };
+        },
+      }),
+      getConnectionRequester: () => { throw new Error('not exercised'); },
+      getConnectionEndpoint: () => { throw new Error('not exercised'); },
+      inspect: () => { throw new Error('not exercised'); },
+      ping: () => { throw new Error('not exercised'); },
+      findByName: () => [],
+      listModels: async () => [],
+      listProviders: async () => [],
+      getProvider: async () => { throw new Error('not exercised'); },
+      setDefaultModel: async () => { throw new Error('not exercised'); },
+    };
+
+    await startTestServer('', [
+      [IModelCatalog, modelCatalog],
+      [IAuthSummaryService, {
+        _serviceBrand: undefined,
+        summarize: async () => [],
+        ensureReady: async () => {},
+      }],
+    ]);
+
+    const uploadFile = async (bytes: Uint8Array, name: string, mediaType: string): Promise<string> => {
+      const form = new FormData();
+      form.set('file', new Blob([Uint8Array.from(bytes).buffer], { type: mediaType }), name);
+      const res = await fetch(`${base}/api/files`, {
+        method: 'POST',
+        headers: authHeaders(server!),
+        body: form,
+      });
+      const body = (await res.json()) as Envelope<{ id: string }>;
+      expect(body.code, JSON.stringify(body)).toBe(0);
+      return body.data.id;
+    };
+
+    const deleteStagedFile = async (fileId: string): Promise<void> => {
+      const res = await fetch(`${base}/api/files/${fileId}`, {
+        method: 'DELETE',
+        headers: authHeaders(server!),
+      });
+      const body = (await res.json()) as Envelope<{ deleted: boolean }>;
+      expect(body.code, JSON.stringify(body)).toBe(0);
+      expect(body.data.deleted).toBe(true);
+    };
+
+    const waitIdle = async (sessionId: string): Promise<void> => {
+      await vi.waitFor(() => {
+        const liveSession = getLiveSessionById(server!.core.accessor, sessionId);
+        expect(liveSession).toBeDefined();
+        const mainAgent = liveSession!.accessor.get(IAgentLifecycleService).get(MAIN_AGENT_ID);
+        expect(mainAgent).toBeDefined();
+        const prompts = mainAgent!.accessor.get(IAgentPromptService).list();
+        expect(prompts.active).toBeUndefined();
+        expect(prompts.pending).toEqual([]);
+        expect(liveSession!.accessor.get(ISessionActivityView).state().busy).toBe(false);
+      }, { timeout: 5_000 });
+    };
+
+    const stableCursor = async (sessionId: string): Promise<{ seq: number; epoch: string }> =>
+      vi.waitFor(async () => {
+        const first = await getJson<{ as_of_seq: number; epoch: string }>(`/api/sessions/${sessionId}/snapshot`);
+        expect(first.body.code, JSON.stringify(first.body)).toBe(0);
+        await new Promise((resolvePromise) => setTimeout(resolvePromise, 15));
+        const second = await getJson<{ as_of_seq: number; epoch: string }>(`/api/sessions/${sessionId}/snapshot`);
+        expect(second.body.code, JSON.stringify(second.body)).toBe(0);
+        expect(second.body.data.as_of_seq).toBe(first.body.data.as_of_seq);
+        expect(second.body.data.epoch).toBe(first.body.data.epoch);
+        return { seq: second.body.data.as_of_seq, epoch: second.body.data.epoch };
+      }, { timeout: 5_000 });
+
+    const created = await postJson<SessionWire>('/api/sessions', {
+      metadata: { cwd },
+      ephemeral: true,
+      title: 'ephemeral edit undo targeted fork',
+    });
+    expect(created.body.code, JSON.stringify(created.body)).toBe(0);
+    const srcId = created.body.data.id;
+    const workspaceId = created.body.data.workspace_id;
+
+    const live = getLiveSessionById(server!.core.accessor, srcId)!;
+    const main = await ensureMainAgent(live);
+    await main.accessor.get(IAgentProfileService).bind({ profile: 'agent', model: 'stub', thinking: 'high' });
+
+    const pngA = solidPng(4, 4);
+    const oggB = Buffer.from([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09]);
+    const fileA = await uploadFile(pngA, 'shared-a.png', 'image/png');
+    const fileB = await uploadFile(oggB, 'second-only.ogg', 'audio/ogg');
+
+    const promptA = await postJson<{ prompt_id: string; user_message_id: string }>(
+      `/api/sessions/${srcId}/prompts`,
+      {
+        content: [
+          { type: 'text', text: 'first-original' },
+          { type: 'image', source: { kind: 'file', file_id: fileA }, name: 'shared-a.png' },
+        ],
+      },
+    );
+    expect(promptA.body.code, JSON.stringify(promptA.body)).toBe(0);
+    await waitIdle(srcId);
+
+    const msgA = promptA.body.data.user_message_id;
+
+    const promptB = await postJson<{ prompt_id: string; user_message_id: string }>(
+      `/api/sessions/${srcId}/prompts`,
+      {
+        content: [
+          { type: 'text', text: 'EXCLUDED-B-1636' },
+          { type: 'audio', source: { kind: 'file', file_id: fileB }, name: 'second-only.ogg' },
+        ],
+      },
+    );
+    expect(promptB.body.code, JSON.stringify(promptB.body)).toBe(0);
+    await waitIdle(srcId);
+
+    await deleteStagedFile(fileA);
+    await deleteStagedFile(fileB);
+
+    const controlFork = await postJson<SessionWire>(`/api/sessions/${srcId}:fork`, {
+      through_message_id: msgA,
+      expected_cursor: await stableCursor(srcId),
+      title: 'control fork through A before edit',
+    });
+    expect(controlFork.body.code, JSON.stringify(controlFork.body)).toBe(0);
+    const controlForkId = controlFork.body.data.id;
+
+    const edited = await postJson<{ prompt_id: string; user_message_id: string }>(
+      `/api/sessions/${srcId}/messages/${encodeURIComponent(msgA)}:edit`,
+      {
+        expected_cursor: await stableCursor(srcId),
+        content: [
+          { type: 'text', text: 'revised-first' },
+          { type: 'image', source: { kind: 'file', file_id: fileA }, name: 'shared-a.png' },
+        ],
+      },
+    );
+    expect(edited.body.code, JSON.stringify(edited.body)).toBe(0);
+    expect(edited.body.data.user_message_id).toBe(msgA);
+    await waitIdle(srcId);
+
+    const editedFork = await postJson<SessionWire>(`/api/sessions/${srcId}:fork`, {
+      through_message_id: msgA,
+      expected_cursor: await stableCursor(srcId),
+      title: 'targeted fork through edited A prime',
+    });
+    expect(editedFork.body.code, JSON.stringify(editedFork.body)).toBe(0);
+    const editedForkId = editedFork.body.data.id;
+
+    const srcAfterEditTranscript = await getJson<TranscriptResponse>(
+      `/api/sessions/${srcId}/transcript?agent_id=main&transcript_coverage_version=2`,
+    );
+    expect(srcAfterEditTranscript.body.code, JSON.stringify(srcAfterEditTranscript.body)).toBe(0);
+    const assistantBlockAfterEdit = agentTranscriptToBlocks(srcAfterEditTranscript.body.data)
+      .findLast((block) => block.kind === 'assistant');
+    const assistantMessageIdAfterEdit = assistantBlockAfterEdit === undefined
+      ? undefined
+      : assistantMessageIdFromBlock(assistantBlockAfterEdit);
+    expect(assistantMessageIdAfterEdit).toBeTruthy();
+
+    const editedAssistantFork = await postJson<SessionWire>(`/api/sessions/${srcId}:fork`, {
+      through_message_id: assistantMessageIdAfterEdit!,
+      expected_cursor: await stableCursor(srcId),
+      title: 'targeted fork through edited A prime assistant reply',
+    });
+    expect(editedAssistantFork.body.code, JSON.stringify(editedAssistantFork.body)).toBe(0);
+    const editedAssistantForkId = editedAssistantFork.body.data.id;
+
+    const fullFork = await postJson<SessionWire>(`/api/sessions/${srcId}:fork`, {
+      title: 'full fork after edit keeps raw source history',
+    });
+    expect(fullFork.body.code, JSON.stringify(fullFork.body)).toBe(0);
+    const fullForkId = fullFork.body.data.id;
+
+    const ended = await postJson<{ ended: boolean }>(`/api/sessions/${srcId}/ephemeral/end`, {});
+    expect(ended.body.code, JSON.stringify(ended.body)).toBe(0);
+    await expect(stat(join(home, 'ephemeral', workspaceId, srcId))).rejects.toMatchObject({ code: 'ENOENT' });
+
+    await closeSessionById(server!.core.accessor, controlForkId);
+    await closeSessionById(server!.core.accessor, editedForkId);
+    await closeSessionById(server!.core.accessor, editedAssistantForkId);
+    await closeSessionById(server!.core.accessor, fullForkId);
+
+    const verifyExcludedFromFork = async (
+      forkId: string,
+      expectedUserText: string,
+      expectedAssistantCount: number,
+    ): Promise<void> => {
+      const messagesRes = await getJson<{ items: Array<{ id: string; role: string; content: Array<{ type: string; text?: string }> }> }>(
+        `/api/sessions/${forkId}/messages?page_size=100`,
+      );
+      expect(messagesRes.body.code, JSON.stringify(messagesRes.body)).toBe(0);
+      const userItems = messagesRes.body.data.items.filter((item) => item.role === 'user');
+      const assistantItems = messagesRes.body.data.items.filter((item) => item.role === 'assistant');
+      expect(userItems.some((item) => item.id === msgA)).toBe(true);
+      expect(assistantItems).toHaveLength(expectedAssistantCount);
+      expect(JSON.stringify(messagesRes.body.data.items)).toContain(expectedUserText);
+      expect(JSON.stringify(messagesRes.body.data.items)).not.toContain('EXCLUDED-B-1636');
+
+      const transcriptRes = await getJson<{ items?: Array<{ kind?: string; message?: { messageId?: string }; prompt?: string }> }>(
+        `/api/sessions/${forkId}/transcript?agent_id=main&transcript_coverage_version=2`,
+      );
+      expect(transcriptRes.body.code, JSON.stringify(transcriptRes.body)).toBe(0);
+      expect(JSON.stringify(transcriptRes.body.data)).toContain(expectedUserText);
+      expect(JSON.stringify(transcriptRes.body.data)).not.toContain('EXCLUDED-B-1636');
+
+      const mediaA = await fetch(`${base}/api/sessions/${forkId}/media/${encodeURIComponent(fileA)}`, {
+        headers: authHeaders(server!),
+      });
+      expect(mediaA.status).toBe(200);
+      expect(Buffer.from(await mediaA.arrayBuffer())).toEqual(pngA);
+
+      const mediaB = await fetch(`${base}/api/sessions/${forkId}/media/${encodeURIComponent(fileB)}`, {
+        headers: authHeaders(server!),
+      });
+      expect(mediaB.status).toBe(404);
+      expect(((await mediaB.json()) as Envelope<unknown>).code).toBe(ErrorCode.FILE_NOT_FOUND);
+
+      const forkDir = join(home, 'sessions', workspaceId, forkId);
+      const forkFiles = await listFilesRecursive(forkDir);
+      expect(forkFiles.some((file) => file.includes(fileA))).toBe(true);
+      expect(forkFiles.filter((file) => file.includes(fileB) || file.includes('second-only.ogg'))).toEqual([]);
+      for (const filePath of forkFiles) {
+        const bytes = await readFile(filePath);
+        expect(bytes.includes(oggB), `unexpected B audio bytes in ${filePath}`).toBe(false);
+        expect(bytes.includes(Buffer.from(fileB, 'utf8')), `unexpected B file id in ${filePath}`).toBe(false);
+        expect(bytes.includes(Buffer.from('EXCLUDED-B-1636', 'utf8')), `unexpected B marker in ${filePath}`).toBe(false);
+        expect(bytes.includes(Buffer.from('second-only.ogg', 'utf8')), `unexpected B name in ${filePath}`).toBe(false);
+      }
+
+      const exportRes = await fetch(`${base}/api/sessions/${forkId}/export`, {
+        method: 'POST',
+        headers: authHeaders(server!, { 'content-type': 'application/json' }),
+        body: JSON.stringify({}),
+      });
+      expect(exportRes.status).toBe(200);
+      const zipEntries = readZipEntries(Buffer.from(await exportRes.arrayBuffer()));
+      expect([...zipEntries.keys()].some((name) => name.includes(fileA))).toBe(true);
+      for (const [entryName, entryBytes] of zipEntries) {
+        expect(entryName.includes(fileB), `unexpected B entry name ${entryName}`).toBe(false);
+        expect(entryName.includes('second-only.ogg'), `unexpected B filename ${entryName}`).toBe(false);
+        expect(entryBytes.includes(oggB), `unexpected B audio bytes in ZIP ${entryName}`).toBe(false);
+        expect(entryBytes.includes(Buffer.from(fileB, 'utf8')), `unexpected B file id in ZIP ${entryName}`).toBe(false);
+        expect(entryBytes.includes(Buffer.from('EXCLUDED-B-1636', 'utf8')), `unexpected B marker in ZIP ${entryName}`).toBe(false);
+        expect(entryBytes.includes(Buffer.from('second-only.ogg', 'utf8')), `unexpected B name in ZIP ${entryName}`).toBe(false);
+      }
+    };
+
+    await verifyExcludedFromFork(controlForkId, 'first-original', 0);
+    await verifyExcludedFromFork(editedForkId, 'revised-first', 0);
+    await verifyExcludedFromFork(editedAssistantForkId, 'revised-first', 1);
+
+    const fullMediaA = await fetch(`${base}/api/sessions/${fullForkId}/media/${encodeURIComponent(fileA)}`, {
+      headers: authHeaders(server!),
+    });
+    expect(fullMediaA.status).toBe(200);
+    expect(Buffer.from(await fullMediaA.arrayBuffer())).toEqual(pngA);
+
+    const fullMediaB = await fetch(`${base}/api/sessions/${fullForkId}/media/${encodeURIComponent(fileB)}`, {
+      headers: authHeaders(server!),
+    });
+    expect(fullMediaB.status).toBe(200);
+    expect(Buffer.from(await fullMediaB.arrayBuffer())).toEqual(oggB);
+
+    const resumedFollowUp = await postJson<{ prompt_id: string; user_message_id: string }>(
+      `/api/sessions/${editedForkId}/prompts`,
+      { content: [{ type: 'text', text: 'follow-up after cold edit fork' }] },
+    );
+    expect(resumedFollowUp.body.code, JSON.stringify(resumedFollowUp.body)).toBe(0);
+    await waitIdle(editedForkId);
+
+    const resumedMessages = await getJson<{ items: Array<{ id: string; role: string; content: Array<{ type: string; text?: string }> }> }>(
+      `/api/sessions/${editedForkId}/messages?page_size=100`,
+    );
+    expect(resumedMessages.body.code, JSON.stringify(resumedMessages.body)).toBe(0);
+    const resumedJson = JSON.stringify(resumedMessages.body.data.items);
+    expect(resumedJson).toContain('revised-first');
+    expect(resumedJson).toContain('follow-up after cold edit fork');
+    expect(resumedJson).not.toContain('EXCLUDED-B-1636');
   });
 });
