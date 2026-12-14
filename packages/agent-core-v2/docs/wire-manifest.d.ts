@@ -24,7 +24,7 @@
 // cross-reducers), blobs (the folding states whose blob codec offloads inline
 // media to blob storage), owner (the source file declaring the class).
 
-// Index (104 record types)
+// Index (105 record types)
 //   agent_message.delivered                agentCollaboration.messageReceipts                                                                                                                                                                                                                                                                             src/session/agentCollaboration/messageEvents.ts
 //   agent.branch_sealed                    branch.coverage, branch.sealed                                                                                                                                                                                                                                                                                 src/features/btw/branchOps.ts
 //   agent.branch_turn_merged               branch.coverage, subagent.autonomousReceipts                                                                                                                                                                                                                                                                   src/features/btw/branchOps.ts
@@ -77,6 +77,7 @@
 //   plan.set_gate                          plan                                                                                                                                                                                                                                                                                                           src/features/plan/planOps.ts
 //   plugin.fact_recorded                   plugin.states.conversation, plugin.states.world                                                                                                                                                                                                                                                                src/agent/pluginState/pluginStateKeys.ts
 //   plugin.session_start                   pluginSessionStartSnapshot                                                                                                                                                                                                                                                                                     src/agent/plugin/agentPluginOps.ts
+//   plugin.tool_context_call_rejected      plugin.toolContext                                                                                                                                                                                                                                                                                             src/agent/plugin/pluginToolContextOps.ts
 //   plugin.tool_context_seeded             plugin.toolContext                                                                                                                                                                                                                                                                                             src/agent/plugin/pluginToolContextOps.ts
 //   plugin.tool_context_touched            plugin.toolContext                                                                                                                                                                                                                                                                                             src/agent/plugin/pluginToolContextOps.ts
 //   profile.bind                           profile, profile.activeTools                                                                                                                                                                                                                                                                                   src/agent/profile/profileOps.ts
@@ -932,6 +933,17 @@ interface PluginFactRecordedPayload {
 interface PluginSessionStartPayload {
   _name: 'plugin.session_start';
   content: string | null;
+}
+
+/**
+ * states: plugin.toolContext
+ * owner: src/agent/plugin/pluginToolContextOps.ts
+ */
+interface PluginToolContextCallRejectedPayload {
+  _name: 'plugin.tool_context_call_rejected';
+  version: 1;
+  toolCallId: string;
+  toolName: string;
 }
 
 /**
@@ -1960,6 +1972,7 @@ interface WirePayloadMap {
   "plan.set_gate": PlanSetGatePayload;
   "plugin.fact_recorded": PluginFactRecordedPayload;
   "plugin.session_start": PluginSessionStartPayload;
+  "plugin.tool_context_call_rejected": PluginToolContextCallRejectedPayload;
   "plugin.tool_context_seeded": PluginToolContextSeededPayload;
   "plugin.tool_context_touched": PluginToolContextTouchedPayload;
   "profile.bind": ProfileBindPayload;

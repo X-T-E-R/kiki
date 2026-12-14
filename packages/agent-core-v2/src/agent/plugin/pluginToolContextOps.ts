@@ -66,6 +66,27 @@ export class PluginToolContextSeeded extends Event2<z.infer<typeof pluginToolCon
 export interface PluginToolContextSeeded extends z.infer<typeof pluginToolContextSeededSchema> {}
 registerEvent2Class(PluginToolContextSeeded);
 
+const pluginToolContextCallRejectedSchema = z.object({
+  version: z.literal(PLUGIN_TOOL_CONTEXT_VERSION),
+  toolCallId: z.string().min(1),
+  toolName: z.string().min(1),
+}).strict();
+
+/** Durable world-time fact recording a plugin-shaped tool call that was rejected, vetoed, or skipped before execution. */
+export class PluginToolContextCallRejected extends Event2<z.infer<typeof pluginToolContextCallRejectedSchema>> {
+  static override readonly type = 'plugin.tool_context_call_rejected';
+  static override readonly durable = true;
+  static override readonly observable = true;
+  static override readonly schema = pluginToolContextCallRejectedSchema;
+}
+export interface PluginToolContextCallRejected extends z.infer<typeof pluginToolContextCallRejectedSchema> {}
+registerEvent2Class(PluginToolContextCallRejected);
+
+const unrecordedPluginToolCallSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+}).strict();
+
 const pluginToolContextTouchAnchorSchema = z.object({
   turnId: z.number().int().nonnegative().optional(),
   messageId: z.string().min(1).optional(),
@@ -83,6 +104,8 @@ const pluginToolContextStateSchema = z.object({
   sawUnrecordedPluginTool: z.boolean().optional(),
   resolvedPluginTools: z.array(z.string().min(1)).optional(),
   unrecordedPluginTools: z.array(z.string().min(1)).optional(),
+  unrecordedPluginToolCalls: z.array(unrecordedPluginToolCallSchema).optional(),
+  rejectedPluginToolCallIds: z.array(z.string().min(1)).optional(),
 }).strict();
 
 export type PluginToolContextState = z.infer<typeof pluginToolContextStateSchema>;
@@ -100,6 +123,8 @@ export interface PluginToolContextReadState {
   readonly sawUnrecordedPluginTool?: boolean;
   readonly resolvedPluginTools?: readonly string[];
   readonly unrecordedPluginTools?: readonly string[];
+  readonly unrecordedPluginToolCalls?: readonly { readonly id: string; readonly name: string }[];
+  readonly rejectedPluginToolCallIds?: readonly string[];
 }
 
 export interface BranchPluginToolContextSeedInput {
@@ -131,7 +156,7 @@ function parseNonNegativeTurnId(value: string | undefined): number | undefined {
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
-function isLegacyPluginToolName(name: string): boolean {
+export function isLegacyPluginToolName(name: string): boolean {
   return name.startsWith('plugin__') || name.startsWith('mcp__plugin-');
 }
 
@@ -160,8 +185,48 @@ function recordUnrecordedLegacyTool(state: PluginToolContextState, name: string)
   state.sawUnrecordedPluginTool = true;
 }
 
+function recordUnrecordedLegacyToolCall(
+  state: PluginToolContextState,
+  toolCallId: string | undefined,
+  name: string,
+): void {
+  if (!isLegacyPluginToolName(name)) return;
+  if (state.resolvedPluginTools?.includes(name) === true) return;
+  if (toolCallId === undefined || toolCallId.length === 0) {
+    recordUnrecordedLegacyTool(state, name);
+    return;
+  }
+  if (state.rejectedPluginToolCallIds?.includes(toolCallId) === true) return;
+  const calls = state.unrecordedPluginToolCalls ?? [];
+  if (!calls.some((entry) => entry.id === toolCallId)) {
+    calls.push({ id: toolCallId, name });
+    calls.sort((a, b) => compareStableStrings(a.id, b.id));
+  }
+  state.unrecordedPluginToolCalls = calls;
+  state.sawUnrecordedPluginTool = true;
+}
+
+function syncTrackedUnrecordedFlag(state: PluginToolContextState): void {
+  const hasTools = (state.unrecordedPluginTools?.length ?? 0) > 0;
+  const hasCalls = (state.unrecordedPluginToolCalls?.length ?? 0) > 0;
+  if (!hasTools) state.unrecordedPluginTools = undefined;
+  if (!hasCalls) state.unrecordedPluginToolCalls = undefined;
+  state.sawUnrecordedPluginTool = hasTools || hasCalls ? true : undefined;
+}
+
+function clearPendingUnrecordedEvidence(state: PluginToolContextState): void {
+  state.sawUnrecordedPluginTool = undefined;
+  state.unrecordedPluginTools = undefined;
+  state.unrecordedPluginToolCalls = undefined;
+  state.rejectedPluginToolCallIds = undefined;
+}
+
 function hasUnresolvedLegacyPluginTools(state: PluginToolContextReadState): boolean {
-  return state.sawUnrecordedPluginTool === true || (state.unrecordedPluginTools?.length ?? 0) > 0;
+  return (
+    state.sawUnrecordedPluginTool === true ||
+    (state.unrecordedPluginTools?.length ?? 0) > 0 ||
+    (state.unrecordedPluginToolCalls?.length ?? 0) > 0
+  );
 }
 
 /** Agent-scope replayable projection of plugin tool-context lineage and touched owner namespaces. */
@@ -183,15 +248,32 @@ export const pluginToolContextKey = defineState(
       const resolved = new Set(state.resolvedPluginTools ?? []);
       for (const name of event.toolNames) resolved.add(name);
       state.resolvedPluginTools = [...resolved].toSorted(compareStableStrings);
+      const hadTracked =
+        (state.unrecordedPluginTools?.length ?? 0) > 0 || (state.unrecordedPluginToolCalls?.length ?? 0) > 0;
       if (state.unrecordedPluginTools !== undefined) {
         const remaining = state.unrecordedPluginTools.filter((name) => !resolved.has(name));
-        if (remaining.length > 0) {
-          state.unrecordedPluginTools = remaining;
-          state.sawUnrecordedPluginTool = true;
-        } else {
-          state.unrecordedPluginTools = undefined;
-          state.sawUnrecordedPluginTool = undefined;
-        }
+        state.unrecordedPluginTools = remaining.length > 0 ? remaining : undefined;
+      }
+      if (state.unrecordedPluginToolCalls !== undefined) {
+        const remainingCalls = state.unrecordedPluginToolCalls.filter((entry) => !resolved.has(entry.name));
+        state.unrecordedPluginToolCalls = remainingCalls.length > 0 ? remainingCalls : undefined;
+      }
+      if (hadTracked) syncTrackedUnrecordedFlag(state);
+    }
+  })
+  .on(PluginToolContextCallRejected, (state, event) => {
+    const rejected = state.rejectedPluginToolCallIds ?? [];
+    if (!rejected.includes(event.toolCallId)) {
+      rejected.push(event.toolCallId);
+      rejected.sort(compareStableStrings);
+    }
+    state.rejectedPluginToolCallIds = rejected;
+    if (state.unrecordedPluginToolCalls !== undefined) {
+      const before = state.unrecordedPluginToolCalls.length;
+      const remaining = state.unrecordedPluginToolCalls.filter((entry) => entry.id !== event.toolCallId);
+      if (remaining.length !== before) {
+        state.unrecordedPluginToolCalls = remaining.length > 0 ? remaining : undefined;
+        syncTrackedUnrecordedFlag(state);
       }
     }
   })
@@ -207,8 +289,7 @@ export const pluginToolContextKey = defineState(
   .on(BranchBase, (state, event) => {
     if (event.seed === 'fresh') return initialPluginToolContextState();
     state.lineage = 'incomplete';
-    state.sawUnrecordedPluginTool = undefined;
-    state.unrecordedPluginTools = undefined;
+    clearPendingUnrecordedEvidence(state);
   })
   .on(TurnPrompt, (state, event) => {
     if (event.turnId !== undefined) state.currentTurnId = event.turnId;
@@ -229,7 +310,7 @@ export const pluginToolContextKey = defineState(
     }
     if (message.inheritedSeed !== true) {
       for (const tool of message.tools ?? []) recordUnrecordedLegacyTool(state, tool.name);
-      for (const call of message.toolCalls ?? []) recordUnrecordedLegacyTool(state, call.name);
+      for (const call of message.toolCalls ?? []) recordUnrecordedLegacyToolCall(state, call.id, call.name);
     }
   })
   .on(ContextAppendLoopEvent, (state, { event }) => {
@@ -238,29 +319,26 @@ export const pluginToolContextKey = defineState(
       if (turnId !== undefined) state.currentTurnId = turnId;
     }
     if (event.type === 'tool.call') {
-      recordUnrecordedLegacyTool(state, event.name);
+      recordUnrecordedLegacyToolCall(state, event.toolCallId, event.name);
     }
   })
   .on(ContextApplyCompaction, (state) => {
     if (hasUnresolvedLegacyPluginTools(state)) {
       state.lineage = 'incomplete';
-      state.sawUnrecordedPluginTool = undefined;
-      state.unrecordedPluginTools = undefined;
     }
+    clearPendingUnrecordedEvidence(state);
   })
   .on(ContextClear, (state) => {
     if (hasUnresolvedLegacyPluginTools(state)) {
       state.lineage = 'incomplete';
-      state.sawUnrecordedPluginTool = undefined;
-      state.unrecordedPluginTools = undefined;
     }
+    clearPendingUnrecordedEvidence(state);
   })
   .on(ContextUndo, (state) => {
     if (hasUnresolvedLegacyPluginTools(state)) {
       state.lineage = 'incomplete';
-      state.sawUnrecordedPluginTool = undefined;
-      state.unrecordedPluginTools = undefined;
     }
+    clearPendingUnrecordedEvidence(state);
   });
 
 /** Reads the replayable plugin tool-context projection when contributed to an agent state registry. */

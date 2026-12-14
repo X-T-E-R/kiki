@@ -11,7 +11,9 @@ import { ContextAppendLoopEvent, ContextSpliced } from '#/agent/contextMemory/co
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
 import {
   PLUGIN_TOOL_CONTEXT_VERSION,
+  PluginToolContextCallRejected,
   PluginToolContextTouched,
+  isLegacyPluginToolName,
   pluginToolContextKey,
   type PluginToolContextTouchReason,
 } from '#/agent/plugin/pluginToolContextOps';
@@ -288,6 +290,23 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
     if (ctx.outcome === 'preflight-rejected' || ctx.outcome === 'vetoed' || ctx.outcome === 'skipped') {
       this.rejectedToolCallIds.add(ctx.toolCall.id);
       this.calledToolCalls.delete(ctx.toolCall.id);
+      if (isLegacyPluginToolName(toolName)) {
+        await this.commitRejectedToolCallDurably(ctx.toolCall.id, toolName);
+      }
+    }
+  }
+
+  private async commitRejectedToolCallDurably(toolCallId: string, toolName: string): Promise<void> {
+    if (toolCallId.length === 0) return;
+    if (this.states.get(pluginToolContextKey).rejectedPluginToolCallIds?.includes(toolCallId) === true) return;
+    try {
+      await this.dispatcher.dispatch(new PluginToolContextCallRejected({
+        version: PLUGIN_TOOL_CONTEXT_VERSION,
+        toolCallId,
+        toolName,
+      }));
+    } catch (error) {
+      this.log.warn('failed to persist rejected plugin tool call', { toolCallId, toolName, error });
     }
   }
 
@@ -355,10 +374,10 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
     return byName;
   }
 
-  private activeCalledToolNames(): ReadonlySet<string> {
+  private activeCalledToolNames(rejectedToolCallIds: ReadonlySet<string>): ReadonlySet<string> {
     const names = new Set<string>();
     for (const [id, name] of this.calledToolCalls) {
-      if (!this.rejectedToolCallIds.has(id)) names.add(name);
+      if (!rejectedToolCallIds.has(id)) names.add(name);
     }
     return names;
   }
@@ -368,16 +387,18 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
     this.recordObservedTools(entries);
     const history = this.memory.get();
     const pendingLoaded = this.readPendingLoaded();
+    const durableState = this.states.get(pluginToolContextKey);
+    const effectiveRejectedToolCallIds = new Set(this.rejectedToolCallIds);
+    for (const id of durableState.rejectedPluginToolCallIds ?? []) effectiveRejectedToolCallIds.add(id);
     const evidence = collectLivePositiveToolContextEvidence({
       entries,
       observedToolOwners: this.observedToolOwners,
       history,
       pendingLoaded,
       executedTools: this.executedTools,
-      calledTools: this.activeCalledToolNames(),
-      rejectedToolCallIds: this.rejectedToolCallIds,
+      calledTools: this.activeCalledToolNames(effectiveRejectedToolCallIds),
+      rejectedToolCallIds: effectiveRejectedToolCallIds,
     });
-    const durableState = this.states.get(pluginToolContextKey);
     const durableTouched = new Set(durableState.touchedOwners);
     const unconfirmedTouches = new Set(this.unconfirmedTouches.keys());
     const select = this.toolSelect.current;

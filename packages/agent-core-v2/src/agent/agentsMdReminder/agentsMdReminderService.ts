@@ -23,6 +23,7 @@ import { IAgentToolExecutorService } from '#/agent/toolExecutor/toolExecutor';
 import type { ToolDidExecuteContext } from '#/agent/toolExecutor/toolHooks';
 import { IAgentFullCompactionService, type ContextBudgetSnapshot } from '#/agent/fullCompaction/fullCompaction';
 import { isConcurrencySafeBash } from '#/agent/tools/os/bash/bashConcurrency';
+import { resolveSshToolTarget } from '#/agent/tools/os/sshToolTarget';
 import { estimateTokens } from '#/kosong/contract/tokens';
 import { IEventDispatcher } from '#/state/eventDispatcher';
 import type { RuntimeLease } from '#/runtime/runtime';
@@ -155,7 +156,7 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
       const writeAccesses = accesses.filter(isRequiredWriteFileAccess);
       if (writeAccesses.length === 0) return;
       event.waitUntil((async () => {
-        const host = stringArg(event.args, 'host');
+        const host = resolveToolHost(event.args);
         const dirs = uniqueTargetDirs(writeAccesses);
         const discovered = await this.discoverTargets(host, dirs, undefined, true);
         const unreadable = discovered.flatMap((entry) => entry.unreadable);
@@ -225,9 +226,9 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
     for (const entry of snapshot) {
       const lease = this.acquire(entry.host ?? hostFromRuntimeId(entry.runtimeId));
       try {
-        const paths = await this.discoverDir(lease, entry.targetDir, undefined, entry.intent === 'required');
+        const discovery = await this.discoverDirDetailed(lease, entry.targetDir, undefined, entry.intent === 'required');
         if (generation !== this.pendingGeneration) return;
-        const results = await Promise.all(paths.map((path) => this.load(lease, path, true)));
+        const results = await Promise.all(discovery.paths.map((path) => this.load(lease, path, true)));
         if (generation !== this.pendingGeneration) return;
         const loadedRaw = sortChain(
           preferredInstructions(results.flatMap((result) => (result.kind === 'loaded' ? [result.item] : []))),
@@ -237,7 +238,10 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
           (entry.excludedDirectReadKeys.size > 0 || entry.excludedDirectReadPaths.size > 0)
             ? loadedRaw.filter((item) => !isExcludedDirectRead(item, entry.excludedDirectReadKeys, entry.excludedDirectReadPaths))
             : loadedRaw;
-        const unreadable = results.flatMap((result) => (result.kind === 'unreadable' ? [result] : []));
+        const unreadable = [
+          ...discovery.unreadable,
+          ...results.flatMap((result) => (result.kind === 'unreadable' ? [result] : [])),
+        ];
         resolved.push({ pending: entry, loaded, unreadable });
       } finally {
         lease.dispose();
@@ -633,13 +637,13 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
     }
   }
 
-  private async discoverDir(
+  private async discoverDirDetailed(
     lease: RuntimeLease,
     directory: string,
     signal?: AbortSignal,
     fresh = false,
-  ): Promise<readonly string[]> {
-    if (signal?.aborted) return [];
+  ): Promise<{ readonly paths: readonly string[]; readonly unreadable: readonly UnreadableInstruction[] }> {
+    if (signal?.aborted) return { paths: [], unreadable: [] };
     let target = stripTrailingSlash(normalize(directory));
     try {
       target = stripTrailingSlash(
@@ -648,21 +652,40 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
           : normalize(await lease.runtime.fs!.realpath(target)),
       );
     } catch {}
-    if (signal?.aborted) return [];
+    if (signal?.aborted) return { paths: [], unreadable: [] };
+    const runtimeId = lease.runtime.identity.runtimeId;
     const pathClass = lease.runtime.environment.pathClass;
+    const toUnreadable = (
+      items: readonly { readonly directory: string; readonly scopeDir: string; readonly reason: string }[],
+    ): UnreadableInstruction[] =>
+      items.map((item) => ({
+        kind: 'unreadable',
+        sourcePath: item.directory,
+        scopeDir: item.scopeDir,
+        runtimeId,
+        pathClass,
+        reason: item.reason,
+      }));
+    const runDiscovery = async (boundary?: string) => {
+      if (this.discovery.discoverDetailed !== undefined) {
+        return this.discovery.discoverDetailed(lease, target, boundary, fresh);
+      }
+      return { paths: await this.discovery.discover(lease, target, boundary, fresh), unreadable: [] };
+    };
     const admittedRoots = await this.admittedRootsFor(lease);
-    if (signal?.aborted) return [];
+    if (signal?.aborted) return { paths: [], unreadable: [] };
     const matchedRoot = matchAdmittedRoot(target, admittedRoots, pathClass);
     if (matchedRoot !== undefined) {
-      return this.discovery.discover(lease, target, matchedRoot, fresh);
+      const result = await runDiscovery(matchedRoot);
+      return { paths: result.paths, unreadable: toUnreadable(result.unreadable) };
     }
-    if (!(await this.isTrustedExternalPath(lease, target, true))) return [];
-    if (signal?.aborted) return [];
-    const discovered = await this.discovery.discover(lease, target, undefined, fresh);
-    if (signal?.aborted || discovered.length === 0) return [];
+    if (!(await this.isTrustedExternalPath(lease, target, true))) return { paths: [], unreadable: [] };
+    if (signal?.aborted) return { paths: [], unreadable: [] };
+    const discovered = await runDiscovery(undefined);
+    if (signal?.aborted) return { paths: [], unreadable: [] };
     const trusted: string[] = [];
-    for (const filePath of discovered) {
-      if (signal?.aborted) return [];
+    for (const filePath of discovered.paths) {
+      if (signal?.aborted) return { paths: [], unreadable: [] };
       const parentDir = dirname(filePath);
       const scopeDir = basename(parentDir).toLowerCase() === '.kiki' ? dirname(parentDir) : parentDir;
       const scopeOk = await this.isTrustedExternalPath(lease, scopeDir, true);
@@ -671,7 +694,20 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
       if (!(await this.isTrustedExternalPath(lease, filePath, false))) continue;
       trusted.push(filePath);
     }
-    return trusted;
+    const trustedUnreadable: UnreadableInstruction[] = [];
+    for (const item of discovered.unreadable) {
+      if (signal?.aborted) return { paths: [], unreadable: [] };
+      if (!(await this.isTrustedExternalPath(lease, item.scopeDir, true))) continue;
+      trustedUnreadable.push({
+        kind: 'unreadable',
+        sourcePath: item.directory,
+        scopeDir: item.scopeDir,
+        runtimeId,
+        pathClass,
+        reason: item.reason,
+      });
+    }
+    return { paths: trusted, unreadable: trustedUnreadable };
   }
 
   private async discoverTargets(
@@ -687,14 +723,17 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
       const history = this.context.get();
       const perDir = await Promise.all(
         dirs.map(async (dir) => {
-          const paths = await this.discoverDir(lease, dir, signal, freshStat);
+          const discovery = await this.discoverDirDetailed(lease, dir, signal, freshStat);
           if (signal?.aborted) return undefined;
-          const results = await Promise.all(paths.map((path) => this.load(lease, path, freshStat)));
+          const results = await Promise.all(discovery.paths.map((path) => this.load(lease, path, freshStat)));
           if (signal?.aborted) return undefined;
           const loaded = sortChain(
             preferredInstructions(results.flatMap((result) => (result.kind === 'loaded' ? [result.item] : []))),
           );
-          const unreadable = results.flatMap((result) => (result.kind === 'unreadable' ? [result] : []));
+          const unreadable = [
+            ...discovery.unreadable,
+            ...results.flatMap((result) => (result.kind === 'unreadable' ? [result] : [])),
+          ];
           return { dir, loaded, unreadable };
         }),
       );
@@ -721,7 +760,7 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
       return [basename(directory).toLowerCase() === '.kiki' ? dirname(directory) : directory];
     });
     if (rawScopeDirs.length === 0) return;
-    const lease = this.acquire(stringArg(args, 'host'));
+    const lease = this.acquire(resolveToolHost(args));
     try {
       const { runtimeId } = lease.runtime.identity;
       const { pathClass } = lease.runtime.environment;
@@ -794,7 +833,7 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
   private async afterTool(ctx: ToolDidExecuteContext, signal: AbortSignal): Promise<void> {
     if (ctx.outcome !== 'executed' || signal.aborted) return;
     const accesses = ctx.accesses ?? [];
-    const host = stringArg(ctx.args, 'host');
+    const host = resolveToolHost(ctx.args);
     const mutatedAgentsMdDirs = accesses.flatMap((access) => {
       if (!isRequiredWriteFileAccess(access) || basename(access.path).toLowerCase() !== 'agents.md') return [];
       const directory = dirname(access.path);
@@ -862,7 +901,8 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
           workDir: this.sessionContext.cwd,
           additionalDirs: [],
         }).workDir;
-        const rawCwd = shellPath(stringArg(ctx.args, 'cwd') ?? agentWorkDir);
+        const rawCwdArg = resolveBashCwdArg(ctx.args);
+        const rawCwd = shellPath(rawCwdArg ?? agentWorkDir);
         const cwd = isAbsolute(rawCwd) ? rawCwd : join(agentWorkDir, rawCwd);
         const command = stringArg(ctx.args, 'command') ?? '';
         let parsed = this.bashParser.parse(command, { timeoutMs: 500, maxNodes: 10_000 });
@@ -870,7 +910,7 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
           parsed = this.bashParser.parse(command, { timeoutMs: Number.POSITIVE_INFINITY, maxNodes: 10_000 });
         }
         const dirs = parsed.ok && !parsed.hasError ? extractBashTargetDirs(parsed.root, cwd, env.homeDir) : [];
-        if (stringArg(ctx.args, 'cwd') !== undefined && !dirs.includes(cwd)) dirs.unshift(cwd);
+        if (rawCwdArg !== undefined && !dirs.includes(cwd)) dirs.unshift(cwd);
         if (dirs.length === 0) return;
         const bashIntent: PendingIntent = isProvablyReadOnlyBash(ctx.accesses, command, env.shellName)
           ? 'explore'
@@ -882,14 +922,17 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
         const pathClass = env.pathClass;
         const perDir = await Promise.all(
           normalizedDirs.map(async (dir) => {
-            const paths = await this.discoverDir(lease, dir, signal);
+            const discovery = await this.discoverDirDetailed(lease, dir, signal);
             if (signal.aborted) return undefined;
-            const results = await Promise.all(paths.map((path) => this.load(lease, path)));
+            const results = await Promise.all(discovery.paths.map((path) => this.load(lease, path)));
             if (signal.aborted) return undefined;
             const loaded = sortChain(
               preferredInstructions(results.flatMap((result) => (result.kind === 'loaded' ? [result.item] : []))),
             );
-            const unreadable = results.flatMap((result) => (result.kind === 'unreadable' ? [result] : []));
+            const unreadable = [
+              ...discovery.unreadable,
+              ...results.flatMap((result) => (result.kind === 'unreadable' ? [result] : [])),
+            ];
             return { dir, loaded, unreadable };
           }),
         );
@@ -1310,6 +1353,27 @@ function isTrustedExternalStat(
     if (info.uid !== undefined && info.uid !== currentUid) return false;
   }
   return true;
+}
+
+function resolveToolHost(args: unknown): string | undefined {
+  const host = stringArg(args, 'host');
+  const uriCandidate = stringArg(args, 'path') ?? stringArg(args, 'file_path') ?? stringArg(args, 'cwd');
+  if (uriCandidate === undefined || !uriCandidate.startsWith('ssh://')) return host;
+  try {
+    return resolveSshToolTarget(host, uriCandidate).host;
+  } catch {
+    return host;
+  }
+}
+
+function resolveBashCwdArg(args: unknown): string | undefined {
+  const cwd = stringArg(args, 'cwd');
+  if (cwd === undefined || !cwd.startsWith('ssh://')) return cwd;
+  try {
+    return resolveSshToolTarget(stringArg(args, 'host'), cwd).path;
+  } catch {
+    return cwd;
+  }
 }
 
 function stringArg(args: unknown, key: string): string | undefined {

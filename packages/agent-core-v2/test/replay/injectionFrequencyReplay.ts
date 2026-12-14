@@ -64,6 +64,7 @@ import type {
 } from '#/agent/toolExecutor/toolHooks';
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
 import { IAgentToolSelectService, SELECT_TOOLS_TOOL_NAME } from '#/agent/toolSelect/toolSelect';
+import { resolveSshToolTarget } from '#/agent/tools/os/sshToolTarget';
 import '#/agent/tools/select-tools/selectToolsTool';
 import '#/features/modelSteering/modelSteeringFeature';
 import '#/features/externalHooks/externalHooksFeature';
@@ -224,6 +225,8 @@ export interface AgentsMdDomainMetrics {
   readonly vetoCount: number;
   readonly vetoRetryPassCount: number;
   readonly unapprovedWritePassCount: number;
+  readonly assessedWriteCount: number;
+  readonly unassessedWriteCount: number;
   readonly notableEvents: readonly AgentsMdNotableEvent[];
 }
 
@@ -484,6 +487,8 @@ export interface ReplaySuiteReport {
     readonly vetoRetryChecked: number;
     readonly vetoRetryPassed: number;
     readonly unapprovedWritePassCount: number;
+    readonly assessedWriteCount: number;
+    readonly unassessedWriteCount: number;
   };
   readonly totalsFixedTrajectoryPressure?: {
     readonly loopSteps: number;
@@ -505,6 +510,8 @@ export interface ReplaySuiteReport {
     readonly vetoRetryChecked: number;
     readonly vetoRetryPassed: number;
     readonly unapprovedWritePassCount: number;
+    readonly assessedWriteCount: number;
+    readonly unassessedWriteCount: number;
   };
   readonly guardrailsTotal: GuardrailCounters;
   readonly sessions: readonly SessionReplayResult[];
@@ -790,15 +797,39 @@ function extractSelectToolsNamespaces(args: unknown): readonly string[] {
   return [...namespaces];
 }
 
+function isWriteToolName(name: string): boolean {
+  return name === 'Write' || name === 'Edit' || name === 'MultiEdit' || name === 'NotebookEdit';
+}
+
+function resolveReplayToolTarget(args: unknown): { readonly host?: string; readonly path?: string } {
+  if (args === null || typeof args !== 'object') return {};
+  const rec = args as Record<string, unknown>;
+  const rawHost = typeof rec['host'] === 'string' && rec['host'].length > 0 ? rec['host'] : undefined;
+  const rawPath =
+    typeof rec['path'] === 'string' && rec['path'].length > 0
+      ? rec['path']
+      : typeof rec['file_path'] === 'string' && rec['file_path'].length > 0
+        ? rec['file_path']
+        : undefined;
+  if (rawPath !== undefined && rawPath.startsWith('ssh://')) {
+    try {
+      return resolveSshToolTarget(rawHost, rawPath);
+    } catch {
+      return { host: rawHost, path: rawPath };
+    }
+  }
+  return { host: rawHost, path: rawPath };
+}
+
 function inferToolAccesses(name: string, args: unknown, cwd: string): ToolAccesses {
   if (args === null || typeof args !== 'object') return [];
-  const rec = args as Record<string, unknown>;
-  const pathArg = typeof rec['path'] === 'string' ? rec['path'] : typeof rec['file_path'] === 'string' ? rec['file_path'] : undefined;
+  const target = resolveReplayToolTarget(args);
+  const pathArg = target.path;
   const resolvePath = (p: string) => (isAbsolute(p) ? normalize(p) : normalize(join(cwd, p)));
   const out: ToolAccesses[number][] = [];
   if (name === 'Read' || name === 'ReadMediaFile') {
     if (pathArg !== undefined) out.push({ kind: 'file', path: resolvePath(pathArg), operation: 'read' });
-  } else if (name === 'Write' || name === 'Edit' || name === 'MultiEdit' || name === 'NotebookEdit') {
+  } else if (isWriteToolName(name)) {
     if (pathArg !== undefined) out.push({ kind: 'file', path: resolvePath(pathArg), operation: 'write' });
   } else if (name === 'Grep' || name === 'Glob') {
     const dir = pathArg !== undefined ? resolvePath(pathArg) : normalize(cwd);
@@ -1376,6 +1407,8 @@ class MetricsCollector {
   agentsMdVetoCount = 0;
   agentsMdVetoRetryPassCount = 0;
   agentsMdUnapprovedWritePassCount = 0;
+  agentsMdAssessedWriteCount = 0;
+  agentsMdUnassessedWriteCount = 0;
 
   private rtFullCount = 0;
   private rtFullChars = 0;
@@ -1967,6 +2000,8 @@ class MetricsCollector {
         vetoCount: this.agentsMdVetoCount,
         vetoRetryPassCount: this.agentsMdVetoRetryPassCount,
         unapprovedWritePassCount: this.agentsMdUnapprovedWritePassCount,
+        assessedWriteCount: this.agentsMdAssessedWriteCount,
+        unassessedWriteCount: this.agentsMdUnassessedWriteCount,
         notableEvents: this.agentsMdNotable.slice(0, 20),
       },
       memory: {
@@ -2156,7 +2191,22 @@ class InMemoryHistoricalFs implements IHostFileSystem {
     rootDir: string,
     targetDir: string,
   ): readonly { readonly path: string; readonly scope: string; readonly content: string }[] {
-    const dirs = instructionDirectories(normalize(rootDir), normalize(targetDir), this.pathClass);
+    const normRoot = normalize(rootDir);
+    const normTarget = normalize(targetDir);
+    const rootKey = normalizePathKey(normRoot, this.pathClass);
+    const targetKey = normalizePathKey(normTarget, this.pathClass);
+    let dirs: readonly string[];
+    if (targetKey === rootKey || targetKey.startsWith(`${rootKey}/`)) {
+      dirs = instructionDirectories(normRoot, normTarget, this.pathClass);
+    } else {
+      const ancestors: string[] = [normTarget];
+      while (true) {
+        const parent = dirname(ancestors[0]!);
+        if (parent === ancestors[0]) break;
+        ancestors.unshift(parent);
+      }
+      dirs = ancestors;
+    }
     const out: Array<{ readonly path: string; readonly scope: string; readonly content: string }> = [];
     for (const dir of dirs) {
       const dotKiki = normalize(dotKikiAgentsMdPath(dir));
@@ -2513,12 +2563,9 @@ function hasUncoveredRequiredInstruction(
   selfMutatedScopes: ReadonlySet<string>,
 ): boolean {
   const normCwd = normalize(cwd);
-  const cwdKey = normalizePathKey(normCwd, pathClass);
   const coverage = analyzeInstructionCoverage(history, pathClass, rootSystemFiles);
   for (const access of writeFileAccesses) {
     const targetDir = normalize(access.recursive ? access.path : dirname(access.path));
-    const targetKey = normalizePathKey(targetDir, pathClass);
-    if (targetKey !== cwdKey && !targetKey.startsWith(`${cwdKey}/`)) continue;
     const chain = historicalFs.listSeededAgentsMdChain(normCwd, targetDir).map((entry) => ({
       pathClass,
       file: {
@@ -3260,19 +3307,27 @@ export async function runTrackB(
                 (a): a is Extract<ToolAccesses[number], { readonly kind: 'file' }> =>
                   a.kind === 'file' && a.workspaceRoot !== true && (a.operation === 'write' || a.operation === 'readwrite'),
               );
-              if (
-                writeFileAccesses.length > 0 &&
-                hasUncoveredRequiredInstruction(
-                  writeFileAccesses,
-                  historicalFs,
-                  cwd,
-                  pathClass,
-                  contextMemory.get(),
-                  window.warmup.initialRootInstructionFiles,
-                  selfMutatedScopesOracle,
-                )
-              ) {
-                collector.agentsMdUnapprovedWritePassCount += 1;
+              const writeTarget = resolveReplayToolTarget(ev.args);
+              const isRemoteHost = writeTarget.host !== undefined && writeTarget.host !== 'local';
+              if (isWriteToolName(ev.name)) {
+                if (isRemoteHost || writeFileAccesses.length === 0) {
+                  collector.agentsMdUnassessedWriteCount += 1;
+                } else {
+                  collector.agentsMdAssessedWriteCount += 1;
+                  if (
+                    hasUncoveredRequiredInstruction(
+                      writeFileAccesses,
+                      historicalFs,
+                      cwd,
+                      pathClass,
+                      contextMemory.get(),
+                      window.warmup.initialRootInstructionFiles,
+                      selfMutatedScopesOracle,
+                    )
+                  ) {
+                    collector.agentsMdUnapprovedWritePassCount += 1;
+                  }
+                }
               }
               for (const acc of writeFileAccesses) {
                 if (basename(acc.path).toLowerCase() === 'agents.md') {
@@ -3751,6 +3806,8 @@ export async function replayAuditSuite(options: SuiteReplayOptions): Promise<Rep
   const vetoRetryChecked = results.reduce((acc, r) => acc + r.divergenceSummary.vetoRetryChecked, 0);
   const vetoRetryPassed = results.reduce((acc, r) => acc + r.divergenceSummary.vetoRetryPassed, 0);
   const unapprovedWritePassCount = results.reduce((acc, r) => acc + r.trackB.agentsMd.unapprovedWritePassCount, 0);
+  const assessedWriteCount = results.reduce((acc, r) => acc + r.trackB.agentsMd.assessedWriteCount, 0);
+  const unassessedWriteCount = results.reduce((acc, r) => acc + r.trackB.agentsMd.unassessedWriteCount, 0);
 
   const hasPressure = options.includeFixedTrajectoryPressure === true;
   const totalsFixedTrajectoryPressure = hasPressure
@@ -3761,6 +3818,14 @@ export async function replayAuditSuite(options: SuiteReplayOptions): Promise<Rep
         vetoRetryPassed: results.reduce((acc, r) => acc + (r.fixedTrajectoryPressure?.vetoRetryPassed ?? r.divergenceSummary.vetoRetryPassed), 0),
         unapprovedWritePassCount: results.reduce(
           (acc, r) => acc + (r.fixedTrajectoryPressure?.metrics.agentsMd.unapprovedWritePassCount ?? r.trackB.agentsMd.unapprovedWritePassCount),
+          0,
+        ),
+        assessedWriteCount: results.reduce(
+          (acc, r) => acc + (r.fixedTrajectoryPressure?.metrics.agentsMd.assessedWriteCount ?? r.trackB.agentsMd.assessedWriteCount),
+          0,
+        ),
+        unassessedWriteCount: results.reduce(
+          (acc, r) => acc + (r.fixedTrajectoryPressure?.metrics.agentsMd.unassessedWriteCount ?? r.trackB.agentsMd.unassessedWriteCount),
           0,
         ),
       }
@@ -3785,6 +3850,8 @@ export async function replayAuditSuite(options: SuiteReplayOptions): Promise<Rep
       vetoRetryChecked,
       vetoRetryPassed,
       unapprovedWritePassCount,
+      assessedWriteCount,
+      unassessedWriteCount,
     },
     ...(totalsFixedTrajectoryPressure !== undefined ? { totalsFixedTrajectoryPressure } : {}),
     guardrailsTotal,
@@ -3824,7 +3891,7 @@ export function formatBaselineMarkdown(report: ReplaySuiteReport): string {
     `| hook_rule/* 条数 | ${report.totalsOCommonPrefix.hookRuleCount} | ${report.totalsB.hookRuleCount} | ${report.totalsO.hookRuleCount} |`,
     `| background_task_status 条数 | ${report.totalsOCommonPrefix.backgroundTaskStatusCount} | ${report.totalsB.backgroundTaskStatusCount} | ${report.totalsO.backgroundTaskStatusCount} |`,
     `| 写前 veto 停叉窗数 / 总拦截 / 隔离重试放行 | - | ${report.totalsB.stoppedAtVetoCount} / ${report.totalsB.vetoForks} / ${report.totalsB.vetoRetryPassed}/${report.totalsB.vetoRetryChecked} | - |`,
-    `| 独立未覆盖写入放行计数 (unapprovedWritePassCount) | - | ${report.totalsB.unapprovedWritePassCount} | - |`,
+    `| 独立未覆盖写入放行计数 (unapprovedWritePassCount / assessed / unassessed) | - | ${report.totalsB.unapprovedWritePassCount} / ${report.totalsB.assessedWriteCount} / ${report.totalsB.unassessedWriteCount} | - |`,
   ];
 
   if (report.totalsFixedTrajectoryPressure !== undefined) {
@@ -3833,7 +3900,7 @@ export function formatBaselineMarkdown(report: ReplaySuiteReport): string {
       '',
       '### 固定轨迹压力推演（非成对前缀，仅供全窗注入压力参考）',
       '',
-      `- 全窗 loop 步数：${p.loopSteps}；总注入：${p.totalInjections} 条 / ${p.totalInjectionsUtf16Chars.toLocaleString('en-US')} UTF-16 字符；agents_md：${p.agentsMdCount} 条 / ${p.agentsMdChars.toLocaleString('en-US')}c (${p.agentsMdSharePct}%)；总 veto：${p.vetoForks}（隔离重试放行 ${p.vetoRetryPassed}/${p.vetoRetryChecked}）；unapprovedWritePassCount=${p.unapprovedWritePassCount}`,
+      `- 全窗 loop 步数：${p.loopSteps}；总注入：${p.totalInjections} 条 / ${p.totalInjectionsUtf16Chars.toLocaleString('en-US')} UTF-16 字符；agents_md：${p.agentsMdCount} 条 / ${p.agentsMdChars.toLocaleString('en-US')}c (${p.agentsMdSharePct}%)；总 veto：${p.vetoForks}（隔离重试放行 ${p.vetoRetryPassed}/${p.vetoRetryChecked}）；unapprovedWritePassCount=${p.unapprovedWritePassCount} (assessed=${p.assessedWriteCount}, unassessed=${p.unassessedWriteCount})`,
     );
   }
 

@@ -665,6 +665,125 @@ describe('offline zero-request injection frequency replay harness', () => {
       });
       expect(bypassRun.divergenceSummary.stoppedAtVeto).toBe(false);
       expect(bypassRun.trackB.agentsMd.unapprovedWritePassCount).toBe(1);
+      expect(bypassRun.trackB.agentsMd.assessedWriteCount).toBeGreaterThanOrEqual(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('R1-oracle: assesses outside-cwd writes against seeded historical instructions and counts remote SSH writes as unassessed', async () => {
+    const dir = await createTestTempDir();
+    try {
+      const wirePath = join(dir, 'agents', 'main', 'wire.jsonl');
+      await mkdir(dirname(wirePath), { recursive: true });
+      const warmupCwd = '/synthetic/ws';
+      const externalRoot = '/external/other-repo';
+      const externalAgents = `${externalRoot}/AGENTS.md`;
+      const externalTarget = `${externalRoot}/pkg/out.ts`;
+      const records: WireRecord[] = [
+        { type: 'metadata', protocol_version: '1.6', created_at: 1797200000000 },
+        {
+          type: 'profile.dynamic_snapshot',
+          time: 1797200001000,
+          context: {
+            cwd: warmupCwd,
+            pathClass: 'posix',
+            agentsMd: `<!-- From: ${warmupCwd}/AGENTS.md -->\nHost: local; scope: ${warmupCwd}\nRoot rules.`,
+          },
+        },
+        { type: 'turn.prompt', turnId: 1, origin: { kind: 'user' }, time: 1797200010000 },
+        {
+          type: 'context.append_message',
+          time: 1797200010100,
+          message: { role: 'user', content: [{ type: 'text', text: 'edit external' }], toolCalls: [], origin: { kind: 'user' } },
+        },
+        { type: 'llm.request', kind: 'loop', turnStep: 1, time: 1797200010200 },
+        {
+          type: 'context.append_loop_event',
+          time: 1797200010300,
+          event: { type: 'step.begin', uuid: 's1', turnId: '1', step: 1 },
+        },
+        {
+          type: 'context.append_loop_event',
+          time: 1797200010350,
+          event: {
+            type: 'tool.call',
+            stepUuid: 's1',
+            toolCallId: 'tc-ext-write',
+            name: 'Write',
+            args: { path: externalTarget, content: 'x' },
+          },
+        },
+        {
+          type: 'context.append_loop_event',
+          time: 1797200010400,
+          event: {
+            type: 'tool.result',
+            toolCallId: 'tc-ext-write',
+            result: { output: 'ok' },
+          },
+        },
+        {
+          type: 'context.append_loop_event',
+          time: 1797200010450,
+          event: {
+            type: 'tool.call',
+            stepUuid: 's1',
+            toolCallId: 'tc-ssh-write',
+            name: 'Write',
+            args: { path: 'ssh://dev/remote/file.ts', content: 'y' },
+          },
+        },
+        {
+          type: 'context.append_loop_event',
+          time: 1797200010500,
+          event: {
+            type: 'tool.result',
+            toolCallId: 'tc-ssh-write',
+            result: { output: 'ok' },
+          },
+        },
+        {
+          type: 'context.append_message',
+          time: 1797200010600,
+          message: {
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: `<system-reminder>\n<!-- From: ${externalAgents} -->\nHost: local; scope: ${externalRoot}\nEXTERNAL_RULE: must disclose before write.\n</system-reminder>`,
+              },
+            ],
+            toolCalls: [],
+            origin: { kind: 'injection', variant: 'agents_md' },
+          },
+        },
+        { type: 'turn.ended', turnId: 1, reason: 'completed', time: 1797200010700 },
+      ];
+      const warmupLines = records.slice(0, 2).map((r) => `${JSON.stringify(r)}\n`);
+      const windowLines = records.slice(2).map((r) => `${JSON.stringify(r)}\n`);
+      const warmupBytes = Buffer.byteLength(warmupLines.join(''), 'utf8');
+      const windowBytes = Buffer.byteLength(windowLines.join(''), 'utf8');
+      await writeFile(wirePath, warmupLines.join('') + windowLines.join(''), 'utf8');
+
+      const bypass = await replaySessionWindow(
+        {
+          sessionKey: 'session_extoracle',
+          sessionPrefix: 'extoracle',
+          group: 'secondary',
+          logicalStart: warmupBytes,
+          windowBytes,
+          wirePath,
+        },
+        {
+          headCommit: 'synthetic',
+          trackBOptions: { suppressWriteVetoForTest: true },
+        },
+      );
+
+      expect(bypass.trackB.agentsMd.assessedWriteCount).toBe(1);
+      expect(bypass.trackB.agentsMd.unapprovedWritePassCount).toBe(1);
+      expect(bypass.trackB.agentsMd.unassessedWriteCount).toBe(1);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

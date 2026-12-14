@@ -210,7 +210,8 @@ export function evaluatePluginToolContextStatus(input: EvaluateOwnerToolContextI
   if (
     input.durableState.lineage !== 'complete' ||
     input.durableState.sawUnrecordedPluginTool === true ||
-    (input.durableState.unrecordedPluginTools?.length ?? 0) > 0
+    (input.durableState.unrecordedPluginTools?.length ?? 0) > 0 ||
+    (input.durableState.unrecordedPluginToolCalls?.length ?? 0) > 0
   ) {
     return 'unknown';
   }

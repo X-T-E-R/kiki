@@ -3432,4 +3432,238 @@ describe('agentsMdReminder bounded explore, same-batch dedup, order inversion, a
     await h.reminder.flushStepHead();
     expect(h.reminders).toHaveLength(2);
   });
+
+  it('D1-a: vetoes write when forced readdir fails with EACCES after an exploration hint and does not cache empty listing', async () => {
+    let nowMs = 20_000;
+    const sshRoot = '/repo';
+    const sshDir = '/repo/pkg';
+    const sshAgents = '/repo/pkg/AGENTS.md';
+    const oversizedRule = makeLargeInstruction('READDIR_EACCES_RULE', 24_503, 'READDIR_TAIL_BAN');
+    let readdirDenied = false;
+
+    const sshFs = {
+      stat: async (p: string) => {
+        const normalized = normalize(p);
+        if (normalized === sshAgents) {
+          return { isFile: true, isDirectory: false, isSymbolicLink: false, size: Buffer.byteLength(oversizedRule, 'utf8'), mtimeMs: nowMs, ctimeMs: nowMs };
+        }
+        if (normalized === sshRoot || normalized === sshDir) {
+          return { isFile: false, isDirectory: true, isSymbolicLink: false, size: 0, mtimeMs: nowMs, ctimeMs: nowMs };
+        }
+        throw Object.assign(new Error(`ENOENT: no such file: ${p}`), { code: 'ENOENT' });
+      },
+      readdir: async (p: string) => {
+        const normalized = normalize(p);
+        if (normalized === sshDir) {
+          if (readdirDenied) {
+            throw Object.assign(new Error(`EACCES: permission denied, scandir '${p}'`), { code: 'EACCES' });
+          }
+          return [{ name: 'AGENTS.md', isFile: true, isDirectory: false, isSymbolicLink: false }];
+        }
+        if (normalized === sshRoot) {
+          return [{ name: 'pkg', isFile: false, isDirectory: true, isSymbolicLink: false }];
+        }
+        return [];
+      },
+      readText: async (p: string) => {
+        if (normalize(p) === sshAgents) return oversizedRule;
+        throw Object.assign(new Error(`ENOENT: no such file: ${p}`), { code: 'ENOENT' });
+      },
+      realpath: async (p: string) => normalize(p),
+    } as unknown as IHostFileSystem;
+
+    const sshRuntime: Runtime = {
+      ...testRuntime(sshFs, { _serviceBrand: undefined, homeDir: '/remote/home', pathClass: 'posix' } as IHostEnvironment),
+      identity: { workspaceId: 'workspace-1', runtimeId: 'ssh:dev', generation: 'g1' },
+      watch: undefined,
+      pathIndex: undefined,
+    };
+    const discovery = new AgentsMdDiscoveryService(5_000, () => nowMs, 0);
+    const h = createHarness({
+      withRealExecutor: true,
+      cwd: sshRoot,
+      hostFs: sshFs,
+      discovery,
+      acquireFor: () => sshRuntime,
+    });
+
+    const writeSink = vi.fn(async () => ({ output: 'created' }));
+    h.ix.get(IAgentToolRegistryService).register({
+      name: 'Read',
+      foregroundPolicy: 'instant',
+      description: 'Read',
+      parameters: { type: 'object' },
+      resolveExecution: () => ({
+        accesses: ToolAccesses.readFile(`${sshDir}/index.ts`),
+        approvalRule: 'Read',
+        execute: async () => ({ output: 'export const x = 1;' }),
+      }),
+    });
+    h.ix.get(IAgentToolRegistryService).register({
+      name: 'Write',
+      foregroundPolicy: 'instant',
+      description: 'Write',
+      parameters: { type: 'object' },
+      resolveExecution: () => ({
+        accesses: ToolAccesses.writeFile(`${sshDir}/new.ts`),
+        approvalRule: 'Write',
+        execute: writeSink,
+      }),
+    });
+    h.ix.get(IAgentToolExecutorService).onBeforeExecuteTool((event) => {
+      event.allow();
+    });
+
+    for await (const _item of h.ix.get(IAgentToolExecutorService).execute(
+      [{ id: 'r-eacces-1', type: 'function', name: 'Read', arguments: JSON.stringify({ host: 'dev' }) }],
+      { turnId: 1, signal: new AbortController().signal },
+    )) {}
+    await h.reminder.flushStepHead();
+    expect(h.reminders).toHaveLength(1);
+    expect(disclosureOf(h.reminders[0])?.files).toEqual([]);
+    expect(disclosureOf(h.reminders[0])?.hints?.[0]?.kind).toBe('file');
+
+    nowMs += 100;
+    readdirDenied = true;
+
+    const runWrite = async (id: string): Promise<ExecutableToolResult> => {
+      const results: ExecutableToolResult[] = [];
+      for await (const item of h.ix.get(IAgentToolExecutorService).execute(
+        [{ id, type: 'function', name: 'Write', arguments: JSON.stringify({ host: 'dev' }) }],
+        { turnId: 1, signal: new AbortController().signal },
+      )) {
+        results.push(item.result);
+      }
+      return results[0]!;
+    };
+
+    const vetoedEacces = await runWrite('w-eacces-1');
+    expect(vetoedEacces.isError).toBe(true);
+    expect(outputText(vetoedEacces)).toContain('could not be read');
+    expect(writeSink).not.toHaveBeenCalled();
+
+    await h.reminder.flushStepHead();
+    expect(h.reminders).toHaveLength(2);
+    expect(h.reminders[1]!.content).toContain('could not be read');
+    expect(writeSink).not.toHaveBeenCalled();
+
+    readdirDenied = false;
+    const vetoedUndisclosed = await runWrite('w-eacces-2');
+    expect(vetoedUndisclosed.isError).toBe(true);
+    expect(writeSink).not.toHaveBeenCalled();
+
+    await h.reminder.flushStepHead();
+    expect(h.reminders).toHaveLength(3);
+    expect(h.reminders[2]!.content).toContain('READDIR_TAIL_BAN');
+
+    const allowed = await runWrite('w-eacces-3');
+    expect(allowed.isError).not.toBe(true);
+    expect(writeSink).toHaveBeenCalledTimes(1);
+  });
+
+  it('D1-b: resolves ssh://<host>/... URI writes to the remote host runtime instead of local', async () => {
+    const repoRoot = '/repo';
+    const pkgDir = '/repo/pkg';
+    const agentsPath = '/repo/pkg/AGENTS.md';
+    const localBody = 'LOCAL_ONLY_RULE: do not mix with remote';
+    const remoteBody = 'REMOTE_DEV_RULE: MUST_DISCLOSE_REMOTE_BEFORE_WRITE';
+
+    const makeMemoryFs = (body: string): IHostFileSystem =>
+      ({
+        stat: async (p: string) => {
+          const normalized = normalize(p);
+          if (normalized === agentsPath) {
+            return { isFile: true, isDirectory: false, isSymbolicLink: false, size: Buffer.byteLength(body, 'utf8'), mtimeMs: 1000, ctimeMs: 1000 };
+          }
+          if (normalized === repoRoot || normalized === pkgDir) {
+            return { isFile: false, isDirectory: true, isSymbolicLink: false, size: 0, mtimeMs: 1000, ctimeMs: 1000 };
+          }
+          throw Object.assign(new Error(`ENOENT: no such file: ${p}`), { code: 'ENOENT' });
+        },
+        readdir: async (p: string) => {
+          const normalized = normalize(p);
+          if (normalized === pkgDir) return [{ name: 'AGENTS.md', isFile: true, isDirectory: false, isSymbolicLink: false }];
+          if (normalized === repoRoot) return [{ name: 'pkg', isFile: false, isDirectory: true, isSymbolicLink: false }];
+          return [];
+        },
+        readText: async (p: string) => {
+          if (normalize(p) === agentsPath) return body;
+          throw Object.assign(new Error(`ENOENT: no such file: ${p}`), { code: 'ENOENT' });
+        },
+        realpath: async (p: string) => normalize(p),
+      }) as unknown as IHostFileSystem;
+
+    const localFs = makeMemoryFs(localBody);
+    const devFs = makeMemoryFs(remoteBody);
+    const localRuntime: Runtime = {
+      ...testRuntime(localFs, { _serviceBrand: undefined, homeDir: '/local/home', pathClass: 'posix' } as IHostEnvironment),
+      identity: { workspaceId: 'workspace-1', runtimeId: 'local', generation: 'g1' },
+      watch: undefined,
+      pathIndex: undefined,
+    };
+    const devRuntime: Runtime = {
+      ...testRuntime(devFs, { _serviceBrand: undefined, homeDir: '/remote/home', pathClass: 'posix' } as IHostEnvironment),
+      identity: { workspaceId: 'workspace-1', runtimeId: 'ssh:dev', generation: 'g1' },
+      watch: undefined,
+      pathIndex: undefined,
+    };
+
+    const discovery = new AgentsMdDiscoveryService(5_000, () => 1_000, 0);
+    const h = createHarness({
+      withRealExecutor: true,
+      cwd: repoRoot,
+      hostFs: localFs,
+      discovery,
+      acquireFor: (host) => (host === 'dev' ? devRuntime : localRuntime),
+    });
+
+    const writeSink = vi.fn(async () => ({ output: 'written' }));
+    h.ix.get(IAgentToolRegistryService).register({
+      name: 'Write',
+      foregroundPolicy: 'instant',
+      description: 'Write',
+      parameters: { type: 'object' },
+      resolveExecution: () => ({
+        accesses: ToolAccesses.writeFile(`${pkgDir}/new.ts`),
+        approvalRule: 'Write@dev(/repo/pkg/new.ts)',
+        execute: writeSink,
+      }),
+    });
+    h.ix.get(IAgentToolExecutorService).onBeforeExecuteTool((event) => {
+      event.allow();
+    });
+
+    const runUriWrite = async (id: string, args: Record<string, unknown>): Promise<ExecutableToolResult> => {
+      const results: ExecutableToolResult[] = [];
+      for await (const item of h.ix.get(IAgentToolExecutorService).execute(
+        [{ id, type: 'function', name: 'Write', arguments: JSON.stringify(args) }],
+        { turnId: 1, signal: new AbortController().signal },
+      )) {
+        results.push(item.result);
+      }
+      return results[0]!;
+    };
+
+    const uriVeto = await runUriWrite('w-uri-1', { path: 'ssh://dev/repo/pkg/new.ts', content: 'hello\n' });
+    expect(uriVeto.isError).toBe(true);
+    expect(writeSink).not.toHaveBeenCalled();
+
+    await h.reminder.flushStepHead();
+    expect(h.reminders).toHaveLength(1);
+    expect(h.reminders[0]!.content).toContain('MUST_DISCLOSE_REMOTE_BEFORE_WRITE');
+    expect(h.reminders[0]!.content).not.toContain('LOCAL_ONLY_RULE');
+    expect(disclosureOf(h.reminders[0])?.files[0]?.runtimeId).toBe('ssh:dev');
+
+    const uriAllowed = await runUriWrite('w-uri-2', { path: 'ssh://dev/repo/pkg/new.ts', content: 'hello\n' });
+    expect(uriAllowed.isError).not.toBe(true);
+    expect(writeSink).toHaveBeenCalledTimes(1);
+
+    const localVeto = await runUriWrite('w-local-1', { path: '/repo/pkg/new.ts', content: 'hello\n' });
+    expect(localVeto.isError).toBe(true);
+    expect(writeSink).toHaveBeenCalledTimes(1);
+    await h.reminder.flushStepHead();
+    expect(h.reminders).toHaveLength(2);
+    expect(h.reminders[1]!.content).toContain('LOCAL_ONLY_RULE');
+    expect(disclosureOf(h.reminders[1])?.files[0]?.runtimeId).toBe('local');
+  });
 });

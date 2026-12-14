@@ -11,6 +11,7 @@ import { MessageStepRequest } from '#/agent/loop/stepRequest';
 import { TurnStarted } from '#/agent/loop/turnEvents';
 import {
   PLUGIN_TOOL_CONTEXT_VERSION,
+  PluginToolContextCallRejected,
   PluginToolContextSeeded,
   PluginToolContextTouched,
   pluginToolContextKey,
@@ -984,5 +985,128 @@ describe('E5 per-owner three-state tool context and replayable touch facts', () 
     expect(agent.get(IAgentStateService).get(pluginToolContextKey).lineage).toBe('incomplete');
     expect(ext.evaluateOwnerStatus('alpha')).toBe('unknown');
     expect(ext.evaluateOwnerStatus('beta')).toBe('hot');
+  });
+
+  it('E3-displaced: rejected nonexistent plugin tool call keeps unrelated deferred plugin cold before compaction, after compaction, and after restore', async () => {
+    const agent = await createDynamicToolSelectAgent();
+    const ext = agent.get(IAgentExtensionPortService);
+    const memory = agent.get(IAgentContextMemoryService);
+    const registry = agent.get(IPluginExtensionPortRegistryReader) as unknown as {
+      activePromptSections: () => readonly unknown[];
+    };
+
+    registerFixtureTool(agent, {
+      name: 'plugin__alpha__run',
+      source: 'plugin',
+      disclosure: 'deferred',
+      namespace: 'plugin:alpha',
+    });
+    registerFixtureTool(agent, {
+      name: 'plugin__beta__run',
+      source: 'plugin',
+      disclosure: 'deferred',
+      namespace: 'plugin:beta',
+    });
+
+    const betaSeenStatuses: string[] = [];
+    vi.spyOn(registry, 'activePromptSections').mockReturnValue([
+      {
+        pluginId: 'beta',
+        sectionId: 'inventory',
+        hostTopology: true,
+        render: (renderCtx: { readonly toolContext: string }) => {
+          betaSeenStatuses.push(renderCtx.toolContext);
+          return renderCtx.toolContext === 'cold' ? '' : 'BETA FULL INVENTORY';
+        },
+      },
+    ]);
+
+    agent.mockNextResponse(toolCallPart('tc-load-alpha', SELECT_TOOLS_TOOL_NAME, { names: ['plugin__alpha__run'] }));
+    agent.mockNextResponse({ type: 'text', text: 'loaded alpha' });
+    const turn1 = await runUserTurn(agent, 1, 'load alpha');
+    expect(turn1).not.toContain('BETA FULL INVENTORY');
+    expect(ext.evaluateOwnerStatus('alpha')).toBe('hot');
+    expect(ext.evaluateOwnerStatus('beta')).toBe('cold');
+
+    agent.mockNextResponse(toolCallPart('tc-missing-alpha', 'plugin__alpha__missing', {}));
+    agent.mockNextResponse({ type: 'text', text: 'handled missing tool' });
+    const turn2 = await runUserTurn(agent, 2, 'try nonexistent alpha tool');
+    expect(turn2).not.toContain('BETA FULL INVENTORY');
+    expect(ext.evaluateOwnerStatus('alpha')).toBe('hot');
+    expect(ext.evaluateOwnerStatus('beta')).toBe('cold');
+    const stateBeforeCompaction = agent.get(IAgentStateService).get(pluginToolContextKey);
+    expect(stateBeforeCompaction.lineage).toBe('complete');
+    expect(stateBeforeCompaction.sawUnrecordedPluginTool).toBeUndefined();
+    expect(stateBeforeCompaction.unrecordedPluginToolCalls).toBeUndefined();
+    expect(stateBeforeCompaction.rejectedPluginToolCallIds).toContain('tc-missing-alpha');
+
+    memory.applyCompaction({
+      summary: 'compacted after rejected nonexistent tool call',
+      compactedCount: memory.get().length,
+      tokensBefore: 1_000,
+    });
+
+    const stateAfterCompaction = agent.get(IAgentStateService).get(pluginToolContextKey);
+    expect(stateAfterCompaction.lineage).toBe('complete');
+    expect(ext.evaluateOwnerStatus('alpha')).toBe('hot');
+    expect(ext.evaluateOwnerStatus('beta')).toBe('cold');
+
+    agent.mockNextResponse({ type: 'text', text: 'post-compaction reply' });
+    const turn3 = await runUserTurn(agent, 3, 'continue after compaction');
+    expect(turn3).not.toContain('BETA FULL INVENTORY');
+    expect(betaSeenStatuses.every((status) => status === 'cold')).toBe(true);
+    expect(ext.evaluateOwnerStatus('beta')).toBe('cold');
+
+    const store = new DisposableStore();
+    disposables.push(store);
+    const storage = new InMemoryStorageService();
+    const log = new AppendLogStore(storage);
+    const openAgent = async (scope: string) => {
+      const ix = store.add(new TestInstantiationService());
+      const eventBus = new EventBusService();
+      registerTestAgentWire(ix, scope, { log, storage, eventBus });
+      const states = new AgentStateService();
+      states.contributeState(pluginToolContextKey);
+      ix.stub(IAgentStateService, states);
+      const dispatcher = registerTestEventDispatcher(ix);
+      await dispatcher.restore();
+      return { states, dispatcher };
+    };
+
+    const scope = testWireScope('e5-replay', 'rejected-nonexistent-call');
+    const live = await openAgent(scope);
+    await live.dispatcher.dispatch(new PluginToolContextTouched({
+      version: PLUGIN_TOOL_CONTEXT_VERSION,
+      owner: 'plugin:alpha',
+      reason: 'tool_select_load',
+      toolNames: ['plugin__alpha__run'],
+    }));
+    await live.dispatcher.dispatch(new ContextAppendLoopEvent({
+      event: { type: 'tool.call', stepUuid: 's2', toolCallId: 'tc-missing-alpha', name: 'plugin__alpha__missing' },
+    }));
+    await live.dispatcher.dispatch(new PluginToolContextCallRejected({
+      version: PLUGIN_TOOL_CONTEXT_VERSION,
+      toolCallId: 'tc-missing-alpha',
+      toolName: 'plugin__alpha__missing',
+    }));
+    await live.dispatcher.flush();
+
+    const restoredPreCompaction = await openAgent(scope);
+    const preState = restoredPreCompaction.states.get(pluginToolContextKey);
+    expect(preState.lineage).toBe('complete');
+    expect(preState.sawUnrecordedPluginTool).toBeUndefined();
+    expect(preState.rejectedPluginToolCallIds).toEqual(['tc-missing-alpha']);
+
+    await live.dispatcher.dispatch(new ContextApplyCompaction({
+      summary: 'compact after rejected call',
+      compactedCount: 1,
+    }));
+    await live.dispatcher.flush();
+
+    const restoredPostCompaction = await openAgent(scope);
+    const postState = restoredPostCompaction.states.get(pluginToolContextKey);
+    expect(postState.lineage).toBe('complete');
+    expect(postState.sawUnrecordedPluginTool).toBeUndefined();
+    expect(postState.touchedOwners).toEqual(['plugin:alpha']);
   });
 });

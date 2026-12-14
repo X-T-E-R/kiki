@@ -39,7 +39,7 @@ interface WatchEntry {
 
 interface RuntimeCache {
   readonly directories: Map<string, DirectoryEntry>;
-  readonly directoryFlights: Map<string, Promise<readonly string[]>>;
+  readonly directoryFlights: Map<string, Promise<AgentsMdDiscoveryResult>>;
   readonly existingDirectories: Map<string, number>;
   readonly projectRoots: Map<string, ProjectRootEntry>;
   readonly projectRootFlights: Map<string, Promise<string>>;
@@ -55,10 +55,22 @@ export interface DirectoryCacheState {
   readonly revision: number;
 }
 
+export interface UnreadableDirectoryDiscovery {
+  readonly directory: string;
+  readonly scopeDir: string;
+  readonly reason: string;
+}
+
+export interface AgentsMdDiscoveryResult {
+  readonly paths: readonly string[];
+  readonly unreadable: readonly UnreadableDirectoryDiscovery[];
+}
+
 export interface IAgentsMdDiscoveryService {
   readonly _serviceBrand: undefined;
 
   discover(lease: RuntimeLease, targetDir: string, boundary?: string, fresh?: boolean): Promise<readonly string[]>;
+  discoverDetailed?(lease: RuntimeLease, targetDir: string, boundary?: string, fresh?: boolean): Promise<AgentsMdDiscoveryResult>;
   invalidate(runtime: Runtime, directory: string): void;
   resolveRealPath?(lease: RuntimeLease, directory: string): Promise<string>;
   directoryCacheState?(runtime: Runtime, directory: string): DirectoryCacheState;
@@ -79,19 +91,38 @@ export class AgentsMdDiscoveryService implements IAgentsMdDiscoveryService {
   ) {}
 
   async discover(lease: RuntimeLease, workspaceDir: string, boundary?: string, fresh = false): Promise<readonly string[]> {
+    const result = await this.discoverDetailed(lease, workspaceDir, boundary, fresh);
+    return result.paths;
+  }
+
+  async discoverDetailed(
+    lease: RuntimeLease,
+    workspaceDir: string,
+    boundary?: string,
+    fresh = false,
+  ): Promise<AgentsMdDiscoveryResult> {
     const runtime = lease.runtime;
     const fs = runtime.fs;
-    if (fs === undefined) return [];
+    if (fs === undefined) return { paths: [], unreadable: [] };
     const cache = this.cacheFor(runtime);
+    const pathClass = runtime.environment.pathClass;
     const projectRoot = boundary ?? await this.projectRoot(
       cache,
       fs,
       normalize(workspaceDir),
-      runtime.environment.pathClass,
+      pathClass,
     );
-    const directories = instructionDirectories(projectRoot, workspaceDir, runtime.environment.pathClass);
-    const paths = await Promise.all(directories.map((directory) => this.discoverDirectory(lease, cache, directory, fresh)));
-    return [...new Set(paths.flat())];
+    const directories = instructionDirectories(projectRoot, workspaceDir, pathClass);
+    const results = await Promise.all(directories.map((directory) => this.discoverDirectory(lease, cache, directory, fresh)));
+    const paths = [...new Set(results.flatMap((entry) => entry.paths))];
+    const unreadableByKey = new Map<string, UnreadableDirectoryDiscovery>();
+    for (const entry of results) {
+      for (const item of entry.unreadable) {
+        const key = pathKey(item.directory, pathClass);
+        if (!unreadableByKey.has(key)) unreadableByKey.set(key, item);
+      }
+    }
+    return { paths, unreadable: [...unreadableByKey.values()] };
   }
 
   invalidate(runtime: Runtime, directory: string): void {
@@ -168,12 +199,14 @@ export class AgentsMdDiscoveryService implements IAgentsMdDiscoveryService {
     cache: RuntimeCache,
     directory: string,
     fresh = false,
-  ): Promise<readonly string[]> {
+  ): Promise<AgentsMdDiscoveryResult> {
     const pathClass = lease.runtime.environment.pathClass;
     const key = pathKey(directory, pathClass);
     const cached = cache.directories.get(key);
     const now = this.now();
-    if (!fresh && cached !== undefined && cached.expiresAt > now) return cached.paths;
+    if (!fresh && cached !== undefined && cached.expiresAt > now) {
+      return { paths: cached.paths, unreadable: [] };
+    }
     if (!fresh) {
       const currentFlight = cache.directoryFlights.get(key);
       if (currentFlight !== undefined) return currentFlight;
@@ -193,15 +226,16 @@ export class AgentsMdDiscoveryService implements IAgentsMdDiscoveryService {
     directory: string,
     key: string,
     bumpRevisionOnSet: boolean,
-  ): Promise<readonly string[]> {
-    let scanned: readonly string[] = [];
+  ): Promise<AgentsMdDiscoveryResult> {
+    let scanned: AgentsMdDiscoveryResult = { paths: [], unreadable: [] };
     for (let attempt = 0; attempt < MAX_STABLE_SCAN_ATTEMPTS; attempt += 1) {
       const revision = cache.revisions.get(key) ?? 0;
       scanned = await this.scanDirectory(lease, cache, directory, key);
+      if (scanned.unreadable.length > 0) return scanned;
       if ((cache.revisions.get(key) ?? 0) === revision) {
         if (bumpRevisionOnSet) cache.revisions.set(key, revision + 1);
         cache.directories.set(key, {
-          paths: scanned,
+          paths: scanned.paths,
           expiresAt: this.now() + this.ttlMs,
         });
         return scanned;
@@ -215,27 +249,47 @@ export class AgentsMdDiscoveryService implements IAgentsMdDiscoveryService {
     cache: RuntimeCache,
     directory: string,
     ownerKey: string,
-  ): Promise<readonly string[]> {
+  ): Promise<AgentsMdDiscoveryResult> {
     const runtime = lease.runtime;
     const fs = runtime.fs!;
     const pathClass = runtime.environment.pathClass;
-    const entries = await readDir(fs, directory);
-    if (entries === undefined) {
+    const entriesResult = await readDirDetailed(fs, directory);
+    if (entriesResult.kind === 'absent') {
       cache.existingDirectories.delete(ownerKey);
-      return [];
+      return { paths: [], unreadable: [] };
     }
+    if (entriesResult.kind === 'unreadable') {
+      return {
+        paths: [],
+        unreadable: [{ directory: normalize(directory), scopeDir: normalize(directory), reason: entriesResult.reason }],
+      };
+    }
+    const entries = entriesResult.entries;
     await this.ensureWatcher(lease, cache, directory, ownerKey);
     cache.existingDirectories.set(ownerKey, this.now() + this.ttlMs);
     const paths: string[] = [];
+    const unreadable: UnreadableDirectoryDiscovery[] = [];
     const dotKikiEntry = namedEntry(entries, '.kiki', pathClass);
     if (dotKikiEntry !== undefined && (dotKikiEntry.isDirectory || dotKikiEntry.isSymbolicLink)) {
       const dotKikiDir = dirname(dotKikiAgentsMdPath(directory));
-      const isDirectory = dotKikiEntry.isDirectory || (await statDirectory(fs, dotKikiDir));
-      if (isDirectory) {
+      const dotKikiCheck = dotKikiEntry.isDirectory ? { kind: 'directory' as const } : await statDirectoryDetailed(fs, dotKikiDir);
+      if (dotKikiCheck.kind === 'unreadable') {
+        unreadable.push({
+          directory: normalize(dotKikiDir),
+          scopeDir: normalize(directory),
+          reason: dotKikiCheck.reason,
+        });
+      } else if (dotKikiCheck.kind === 'directory') {
         await this.ensureWatcher(lease, cache, dotKikiDir, ownerKey);
-        const nestedEntries = await readDir(fs, dotKikiDir);
-        if (nestedEntries !== undefined) {
-          const entry = namedEntry(nestedEntries, 'AGENTS.md', pathClass);
+        const nestedResult = await readDirDetailed(fs, dotKikiDir);
+        if (nestedResult.kind === 'unreadable') {
+          unreadable.push({
+            directory: normalize(dotKikiDir),
+            scopeDir: normalize(directory),
+            reason: nestedResult.reason,
+          });
+        } else if (nestedResult.kind === 'ok') {
+          const entry = namedEntry(nestedResult.entries, 'AGENTS.md', pathClass);
           if (entry !== undefined) {
             const candidate = join(dotKikiDir, entry.name);
             if (await isNonEmptyFile(fs, candidate, entry)) paths.push(normalize(candidate));
@@ -251,7 +305,7 @@ export class AgentsMdDiscoveryService implements IAgentsMdDiscoveryService {
         paths.push(normalize(candidate));
       }
     }
-    return paths;
+    return { paths, unreadable };
   }
 
   private ensurePathIndexSubscription(runtime: Runtime, cache: RuntimeCache): boolean {
@@ -412,22 +466,34 @@ function namedEntry(
     )[0];
 }
 
-async function readDir(
+type ReadDirResult =
+  | { readonly kind: 'ok'; readonly entries: readonly HostDirEntry[] }
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'unreadable'; readonly reason: string };
+
+async function readDirDetailed(
   fs: IHostFileSystem,
   directory: string,
-): Promise<readonly HostDirEntry[] | undefined> {
+): Promise<ReadDirResult> {
   try {
-    return await fs.readdir(directory);
-  } catch {
-    return undefined;
+    return { kind: 'ok', entries: await fs.readdir(directory) };
+  } catch (error) {
+    if (isAbsentFsError(error)) return { kind: 'absent' };
+    return { kind: 'unreadable', reason: error instanceof Error ? error.message : String(error) };
   }
 }
 
-async function statDirectory(fs: IHostFileSystem, path: string): Promise<boolean> {
+type StatDirectoryResult =
+  | { readonly kind: 'directory' }
+  | { readonly kind: 'not_directory' }
+  | { readonly kind: 'unreadable'; readonly reason: string };
+
+async function statDirectoryDetailed(fs: IHostFileSystem, path: string): Promise<StatDirectoryResult> {
   try {
-    return (await fs.stat(path)).isDirectory;
-  } catch {
-    return false;
+    return (await fs.stat(path)).isDirectory ? { kind: 'directory' } : { kind: 'not_directory' };
+  } catch (error) {
+    if (isAbsentFsError(error)) return { kind: 'not_directory' };
+    return { kind: 'unreadable', reason: error instanceof Error ? error.message : String(error) };
   }
 }
 

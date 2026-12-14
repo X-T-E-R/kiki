@@ -4724,7 +4724,7 @@ export interface AgentStateSnapshot {
   // src/agent/plugin/agentPluginService.ts
   'agentPlugin.sessionStartRefreshPending': boolean;
   // src/agent/plugin/pluginToolContextOps.ts
-  // replayable · durable — folds: PluginToolContextTouched, PluginToolContextSeeded, BranchBase, TurnPrompt, TurnStarted, ContextAppendMessage, ContextAppendLoopEvent, ContextApplyCompaction, ContextClear, ContextUndo
+  // replayable · durable — folds: PluginToolContextTouched, PluginToolContextCallRejected, PluginToolContextSeeded, BranchBase, TurnPrompt, TurnStarted, ContextAppendMessage, ContextAppendLoopEvent, ContextApplyCompaction, ContextClear, ContextUndo
   'plugin.toolContext': {
     version: 1;
     lineage: 'complete' | 'incomplete';
@@ -4738,6 +4738,11 @@ export interface AgentStateSnapshot {
     sawUnrecordedPluginTool?: boolean;
     resolvedPluginTools?: string[];
     unrecordedPluginTools?: string[];
+    unrecordedPluginToolCalls?: {
+      id: string;
+      name: string;
+    }[];
+    rejectedPluginToolCallIds?: string[];
   };
   // src/agent/pluginState/pluginStateKeys.ts
   // replayable · durable · undoable — folds: PluginFactRecorded
