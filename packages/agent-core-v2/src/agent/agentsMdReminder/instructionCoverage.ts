@@ -9,15 +9,28 @@ export interface InstructionAliasFile extends InstructionFile {
   readonly canonicalSourcePath: string;
 }
 
+export interface InstructionHint {
+  readonly path: string;
+  readonly scope: string;
+  readonly runtimeId: string;
+  readonly version: string;
+  readonly bytes?: number;
+  readonly omittedCount?: number;
+  readonly targetRoot?: string;
+  readonly kind?: 'file' | 'summary';
+}
+
 export interface InstructionDisclosure {
   readonly files: readonly InstructionFile[];
   readonly aliases?: readonly InstructionAliasFile[];
+  readonly hints?: readonly InstructionHint[];
   readonly mode: 'replace' | 'add';
 }
 
 export interface AnalyzedInstructionCoverage {
   readonly fullByVersion: ReadonlyMap<string, { readonly position: number; readonly sourcePath: string }>;
   readonly scopeByKey: ReadonlyMap<string, { readonly version: string; readonly position: number }>;
+  readonly hintsByKey: ReadonlyMap<string, { readonly version: string; readonly position: number }>;
 }
 
 export type DiscoveredChainAction<T extends { readonly file: InstructionFile; readonly pathClass: 'posix' | 'win32' }> =
@@ -33,7 +46,15 @@ export function instructionKey(file: Pick<InstructionFile, 'path' | 'runtimeId' 
   return `${file.runtimeId}:${key(file.path)}:${key(file.scope)}`;
 }
 
-function runtimeVersion(file: Pick<InstructionFile, 'runtimeId' | 'version'>): string {
+export function instructionHintKey(
+  hint: Pick<InstructionHint, 'path' | 'runtimeId' | 'scope' | 'kind'>,
+  pathClass: 'posix' | 'win32',
+): string {
+  const base = instructionKey(hint, pathClass);
+  return hint.kind === 'summary' ? `summary:${base}` : base;
+}
+
+export function instructionRuntimeVersion(file: Pick<InstructionFile, 'runtimeId' | 'version'>): string {
   return `${file.runtimeId}:${file.version}`;
 }
 
@@ -45,6 +66,7 @@ export function analyzeInstructionCoverage(
   const fullCarriers: Array<{ file: InstructionFile; key: string; position: number; preferSourcePath: boolean }> = [];
   const aliasCarriers: Array<{ alias: InstructionAliasFile; key: string; position: number }> = [];
   const rawScopeByKey = new Map<string, { runtimeId: string; version: string; position: number }>();
+  const hintsByKey = new Map<string, { version: string; position: number }>();
 
   const recordFull = (file: InstructionFile, position: number, preferSourcePath = false) => {
     const key = instructionKey(file, pathClass);
@@ -59,6 +81,13 @@ export function analyzeInstructionCoverage(
     aliasCarriers.push({ alias, key, position });
     if ((rawScopeByKey.get(key)?.position ?? -2) < position) {
       rawScopeByKey.set(key, { runtimeId: alias.runtimeId, version: alias.version, position });
+    }
+  };
+
+  const recordHint = (hint: InstructionHint, position: number) => {
+    const key = instructionHintKey(hint, pathClass);
+    if ((hintsByKey.get(key)?.position ?? -2) <= position) {
+      hintsByKey.set(key, { version: hint.version, position });
     }
   };
 
@@ -85,6 +114,7 @@ export function analyzeInstructionCoverage(
       const disclosure = origin.disclosure as InstructionDisclosure | undefined;
       for (const file of disclosure?.files ?? []) recordFull(file, position);
       for (const alias of disclosure?.aliases ?? []) recordAlias(alias, position);
+      for (const hint of disclosure?.hints ?? []) recordHint(hint, position);
     }
     const read = message.fileRead;
     if (message.role !== 'tool' || message.isError || read === undefined || read.truncated) continue;
@@ -100,7 +130,7 @@ export function analyzeInstructionCoverage(
 
   for (const file of snapshotFiles) recordFull(file, snapshotPosition, true);
   for (const read of reads.values()) {
-    if (read.total === undefined || read.lines.size < read.total) continue;
+    if (read.total === undefined || read.total <= 0 || read.lines.size < read.total) continue;
     if (Array.from({ length: read.total }, (_, index) => index + 1).every((line) => read.lines.has(line))) {
       recordFull(read.file, read.position);
     }
@@ -109,7 +139,7 @@ export function analyzeInstructionCoverage(
   const fullStateByVersion = new Map<string, { position: number; sourcePath: string; preferred: boolean }>();
   for (const carrier of fullCarriers) {
     if (rawScopeByKey.get(carrier.key)?.version !== carrier.file.version) continue;
-    const version = runtimeVersion(carrier.file);
+    const version = instructionRuntimeVersion(carrier.file);
     const existing = fullStateByVersion.get(version);
     if (existing === undefined) {
       fullStateByVersion.set(version, {
@@ -129,7 +159,7 @@ export function analyzeInstructionCoverage(
 
   for (const entry of aliasCarriers) {
     if (rawScopeByKey.get(entry.key)?.version !== entry.alias.version) continue;
-    const version = runtimeVersion(entry.alias);
+    const version = instructionRuntimeVersion(entry.alias);
     const existing = fullStateByVersion.get(version);
     if (existing !== undefined && entry.position > existing.position) {
       fullStateByVersion.set(version, {
@@ -146,12 +176,12 @@ export function analyzeInstructionCoverage(
 
   const scopeByKey = new Map<string, { version: string; position: number }>();
   for (const [key, entry] of rawScopeByKey) {
-    if (fullByVersion.has(runtimeVersion(entry))) {
+    if (fullByVersion.has(instructionRuntimeVersion(entry))) {
       scopeByKey.set(key, { version: entry.version, position: entry.position });
     }
   }
 
-  return { fullByVersion, scopeByKey };
+  return { fullByVersion, scopeByKey, hintsByKey };
 }
 
 export function classifyDiscoveredChain<T extends { readonly file: InstructionFile; readonly pathClass: 'posix' | 'win32' }>(
@@ -163,7 +193,7 @@ export function classifyDiscoveredChain<T extends { readonly file: InstructionFi
   for (const item of chain) {
     const key = instructionKey(item.file, item.pathClass);
     const exactScope = coverage.scopeByKey.get(key);
-    const full = coverage.fullByVersion.get(runtimeVersion(item.file));
+    const full = coverage.fullByVersion.get(instructionRuntimeVersion(item.file));
 
     if (full === undefined) {
       result.push({ kind: 'full', item });
@@ -177,13 +207,16 @@ export function classifyDiscoveredChain<T extends { readonly file: InstructionFi
       continue;
     }
 
-    const effectivePos = Math.max(
-      full.position,
-      exactScope?.version === item.file.version ? exactScope.position : -Infinity,
-    );
+    if (maxAncestorPos === -Infinity) {
+      if (exactScope !== undefined) {
+        maxAncestorPos = exactScope.position;
+      }
+      continue;
+    }
 
-    if (effectivePos >= maxAncestorPos) {
-      maxAncestorPos = effectivePos;
+    const scopePos = exactScope !== undefined ? exactScope.position : -Infinity;
+    if (scopePos >= maxAncestorPos) {
+      maxAncestorPos = scopePos;
       continue;
     }
 

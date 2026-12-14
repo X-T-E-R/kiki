@@ -25,8 +25,12 @@ export class AgentAgentsMdReminderStepBridge
   ) {
     super();
     this._register(
-      injector.register('agents_md', async () => {
-        await reminder.flushStepHead();
+      injector.register('agents_md', async (context) => {
+        if (context.step === undefined) return undefined;
+        await reminder.flushStepHead({
+          isCompactionRearm: context.isCompactionRearm === true,
+          step: context.step,
+        });
         return undefined;
       }),
     );

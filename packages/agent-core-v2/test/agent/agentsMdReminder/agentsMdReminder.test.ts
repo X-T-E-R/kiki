@@ -44,11 +44,12 @@ import { IFileSystemStorageService } from '#/persistence/interface/storage';
 import { IAgentStateService } from '#/agent/state/agentState';
 import { profileKey } from '#/agent/profile/profileOps';
 import { AgentStateService } from '#/agent/state/agentStateService';
-import { ContextApplyCompaction } from '#/agent/contextMemory/contextEvents';
+import { ContextApplyCompaction, ContextSpliced } from '#/agent/contextMemory/contextEvents';
+import { IAgentFullCompactionService, type ContextBudgetSnapshot } from '#/agent/fullCompaction/fullCompaction';
 import { IAgentLoopService } from '#/agent/loop/loop';
 import { IAgentToolDedupeService } from '#/agent/toolDedupe/toolDedupe';
 import { AgentToolDedupeService } from '#/agent/toolDedupe/toolDedupeService';
-import { IAgentSystemReminderService } from '#/agent/systemReminder/systemReminder';
+import { IAgentSystemReminderService, wrapSystemReminder } from '#/agent/systemReminder/systemReminder';
 import type { PromptOrigin } from '#/agent/contextMemory/types';
 import { OrderedHookSlot } from '#/hooks';
 import { IEventDispatcher } from '#/state/eventDispatcher';
@@ -59,11 +60,17 @@ import {
   IAgentsMdDiscoveryService,
 } from '#/agent/agentsMdReminder/agentsMdDiscoveryService';
 import { AgentAgentsMdReminderService } from '#/agent/agentsMdReminder/agentsMdReminderService';
+import { EXPLORE_HINTS_MAX_BYTES, EXPLORE_TOTAL_MAX_BYTES } from '#/agent/agentsMdReminder/exploreBudget';
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
 import { IAgentContextInjectorService } from '#/agent/contextInjector/contextInjector';
 import { AgentContextInjectorService } from '#/agent/contextInjector/contextInjectorService';
 import { dynamicPromptKey } from '#/agent/profile/dynamicPrompt';
-import { instructionVersion, coveredInstructions, instructionKey } from '#/agent/agentsMdReminder/instructionCoverage';
+import {
+  instructionVersion,
+  coveredInstructions,
+  instructionKey,
+  type InstructionDisclosure,
+} from '#/agent/agentsMdReminder/instructionCoverage';
 import type { ContextMessage } from '#/agent/contextMemory/types';
 import {
   AgentAgentsMdReminderStepBridge,
@@ -120,7 +127,9 @@ function createHarness(
     readonly hostFs?: IHostFileSystem;
     readonly hostWatch?: IHostFsWatchService;
     readonly runtime?: Runtime;
+    readonly acquireFor?: (host: string) => Runtime;
     readonly discovery?: IAgentsMdDiscoveryService;
+    readonly fullCompaction?: Partial<IAgentFullCompactionService>;
     readonly pathClass?: 'posix' | 'win32';
     readonly restoredProfile?: {
       readonly systemPrompt: string;
@@ -218,25 +227,32 @@ function createHarness(
       const runtime = options.runtime ?? testRuntime(hostFs, hostEnvironment, options.hostWatch);
       reg.defineInstance(IHostFileSystem, hostFs);
       reg.defineInstance(IHostEnvironment, hostEnvironment);
+      const makeLease = (targetRuntime: Runtime): RuntimeLease => {
+        activeLeases += 1;
+        let disposed = false;
+        return {
+          runtime: targetRuntime,
+          track: (resource) => resource,
+          dispose: () => {
+            if (disposed) return;
+            disposed = true;
+            activeLeases -= 1;
+          },
+        };
+      };
       reg.defineInstance(IAgentRuntimeService, {
         _serviceBrand: undefined,
         onDidChange: () => ({ dispose: () => {} }),
         isAvailable: () => true,
         inspect: () => runtime,
-        acquire: (): RuntimeLease => {
-          activeLeases += 1;
-          let disposed = false;
-          return {
-            runtime,
-            track: (resource) => resource,
-            dispose: () => {
-              if (disposed) return;
-              disposed = true;
-              activeLeases -= 1;
-            },
-          };
-        },
+        acquire: (): RuntimeLease => makeLease(runtime),
+        ...(options.acquireFor !== undefined
+          ? { acquireFor: (host: string): RuntimeLease => makeLease(options.acquireFor!(host)) }
+          : {}),
       } satisfies IAgentRuntimeService);
+      if (options.fullCompaction !== undefined) {
+        reg.definePartialInstance(IAgentFullCompactionService, options.fullCompaction);
+      }
       reg.defineInstance(IBashParserService, options.bashParser ?? new BashParserService());
       reg.defineInstance(
         ITelemetryService,
@@ -479,7 +495,7 @@ describe('agentsMdReminder path-carrying tools', () => {
     expect(h.reminders).toHaveLength(0);
   });
 
-  it.each(['AGENTS.md', 'agents.md', 'AgEnTs.Md'])('discloses all prose in a reserved instruction filename %s without inferring intent from its title', async (name) => {
+  it.each(['AGENTS.md', 'agents.md', 'AgEnTs.Md'])('discloses all prose in a reserved instruction filename %s on required write without auto-dumping on direct partial Read', async (name) => {
     const directory = join(workDir, 'guides', 'example');
     await mkdir(directory, { recursive: true });
     const path = join(directory, name);
@@ -488,7 +504,9 @@ describe('agentsMdReminder path-carrying tools', () => {
     const h = createHarness();
 
     await fire(h, didCtx('Read', { path, line_offset: 497, n_lines: 5 }));
+    expect(h.reminders).toHaveLength(0);
 
+    await fire(h, didCtx('Write', { path: join(directory, 'note.ts'), content: 'x' }));
     expect(h.reminders).toHaveLength(1);
     expect(h.reminders[0]?.content).toContain(content);
     expect(h.reminders[0]?.origin).toMatchObject({ kind: 'injection', variant: 'agents_md', disclosure: { files: [{ path, scope: directory, runtimeId: 'local', version: instructionVersion(content) }] } });
@@ -525,10 +543,32 @@ describe('agentsMdReminder path-carrying tools', () => {
     await fire(h, didCtx('Read', { path, line_offset: 1, n_lines: 1 }));
 
     expect(h.reminders).toHaveLength(1);
-    expect(h.reminders[0]?.origin).toMatchObject({ disclosure: { files: [
-      { path: join(repository, 'AGENTS.md') },
-      { path: join(repository, 'docs', 'AGENTS.md') },
-    ] } });
+    expect(Buffer.byteLength(wrapSystemReminder(h.reminders[0]!.content), 'utf8')).toBeLessThanOrEqual(
+      EXPLORE_HINTS_MAX_BYTES,
+    );
+    expect(h.reminders[0]?.origin).toMatchObject({
+      disclosure: {
+        files: [],
+        hints: [
+          { path: join(repository, 'AGENTS.md') },
+          { path: join(repository, 'docs', 'AGENTS.md') },
+        ],
+      },
+    });
+    expect(reminderText(h)).not.toContain('# Agents and Sub-Agents');
+    expect(reminderText(h)).not.toContain('# Agent 与 subagent');
+    expect(reminderText(h)).not.toContain('# Agent Profiles');
+
+    await fire(h, didCtx('Write', { path, content: 'x' }));
+    expect(h.reminders).toHaveLength(2);
+    expect(h.reminders[1]?.origin).toMatchObject({
+      disclosure: {
+        files: [
+          { path: join(repository, 'AGENTS.md') },
+          { path: join(repository, 'docs', 'AGENTS.md') },
+        ],
+      },
+    });
     expect(reminderText(h)).not.toContain('# Agents and Sub-Agents');
     expect(reminderText(h)).not.toContain('# Agent 与 subagent');
     expect(reminderText(h)).not.toContain('# Agent Profiles');
@@ -2523,5 +2563,663 @@ describe('agentsMdReminder hook cancellation and timeout resilience', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+function makeLargeInstruction(label: string, targetBytes: number, footer = ''): string {
+  const lines = [`# ${label}`];
+  let i = 0;
+  while (Buffer.byteLength(lines.join('\n'), 'utf8') < targetBytes) {
+    lines.push(`${label} rule line ${String(i++).padStart(4, '0')}: preserve invariants and verify outputs carefully.`);
+  }
+  if (footer.length > 0) lines.push(footer);
+  return lines.join('\n');
+}
+
+function disclosureOf(reminder: CapturedReminder | undefined): InstructionDisclosure | undefined {
+  if (reminder?.origin.kind !== 'injection' || reminder.origin.variant !== 'agents_md') return undefined;
+  return reminder.origin.disclosure as InstructionDisclosure | undefined;
+}
+
+describe('agentsMdReminder bounded explore, same-batch dedup, order inversion, and write-before-full', () => {
+  it('deduplicates identical sibling files discovered in the same batch as one full and one alias', async () => {
+    const wt1 = join(workDir, 'wt-1');
+    const wt2 = join(workDir, 'wt-2');
+    const shared = 'Shared batch rule for two sibling directories.';
+    const wt1Path = await writeAgentsMd(wt1, shared);
+    const wt2Path = await writeAgentsMd(wt2, shared);
+    const h = createHarness();
+
+    await h.events.didExecuteSlot.run(didCtx('Read', { path: join(wt1, 'a.ts') }, { id: 'c1' }));
+    await h.events.didExecuteSlot.run(didCtx('Read', { path: join(wt2, 'b.ts') }, { id: 'c2' }));
+    await step(h);
+
+    expect(h.reminders).toHaveLength(1);
+    const d = disclosureOf(h.reminders[0]);
+    expect(d?.files.map((file) => file.path)).toEqual([wt1Path]);
+    expect(d?.aliases).toEqual([
+      expect.objectContaining({ path: wt2Path, canonicalSourcePath: wt1Path }),
+    ]);
+    expect(h.reminders[0]!.content).toContain(
+      `(Identical to ${wt1Path} already in context above; overrides parent directory instructions within this scope.)`,
+    );
+  });
+
+  it('never emits an alias referencing an identical sibling deferred by the explore budget', async () => {
+    const big1 = join(workDir, 'big-1');
+    const big2 = join(workDir, 'big-2');
+    const huge = makeLargeInstruction('HUGE_SHARED', 10_000);
+    const big1Path = await writeAgentsMd(big1, huge);
+    const big2Path = await writeAgentsMd(big2, huge);
+    const h = createHarness();
+
+    await h.events.didExecuteSlot.run(didCtx('Read', { path: join(big1, 'a.ts') }, { id: 'b1' }));
+    await h.events.didExecuteSlot.run(didCtx('Read', { path: join(big2, 'b.ts') }, { id: 'b2' }));
+    await step(h);
+
+    expect(h.reminders).toHaveLength(1);
+    const d = disclosureOf(h.reminders[0]);
+    expect(d?.files).toEqual([]);
+    expect(d?.aliases).toBeUndefined();
+    expect(d?.hints?.map((hint) => hint.path)).toEqual([big1Path, big2Path]);
+    expect(Buffer.byteLength(wrapSystemReminder(h.reminders[0]!.content), 'utf8')).toBeLessThanOrEqual(
+      EXPLORE_HINTS_MAX_BYTES,
+    );
+  });
+
+  it('deduplicates same-batch .kiki/AGENTS.md and plain AGENTS.md with identical content as full plus alias', async () => {
+    const pkg = join(workDir, 'pkg-same');
+    const shared = 'Identical dot-kiki and plain rule.';
+    const dotKikiPath = await writeAgentsMd(join(pkg, '.kiki'), shared);
+    const plainPath = await writeAgentsMd(pkg, shared);
+    const h = createHarness();
+
+    await fire(h, didCtx('Read', { path: join(pkg, 'index.ts') }));
+
+    expect(h.reminders).toHaveLength(1);
+    const d = disclosureOf(h.reminders[0]);
+    expect(d?.files.map((file) => file.path)).toEqual([dotKikiPath]);
+    expect(d?.aliases).toEqual([
+      expect.objectContaining({ path: plainPath, canonicalSourcePath: dotKikiPath }),
+    ]);
+  });
+
+  it('preserves ancestor chain in pending so child-then-parent order inversion emits child alias and vetoes writes until disclosed', async () => {
+    const parentDir = join(workDir, 'pkg');
+    const childDir = join(parentDir, 'sub');
+    const otherDir = join(workDir, 'other');
+    const parentRule = 'Parent rule A';
+    const childRule = 'Child rule B';
+    const childPath = await writeAgentsMd(childDir, childRule);
+    await writeAgentsMd(otherDir, childRule);
+
+    const h = createHarness({ withRealExecutor: true });
+    const writeExecute = vi.fn(async () => ({ output: 'written' }));
+    h.ix.get(IAgentToolRegistryService).register({
+      name: 'Read',
+      foregroundPolicy: 'instant',
+      description: 'Read file',
+      parameters: { type: 'object' },
+      resolveExecution: (args: unknown) => ({
+        accesses: ToolAccesses.readFile((args as { path: string }).path),
+        approvalRule: 'Read',
+        execute: async () => ({ output: 'read ok' }),
+      }),
+    });
+    h.ix.get(IAgentToolRegistryService).register({
+      name: 'Write',
+      foregroundPolicy: 'instant',
+      description: 'Write file',
+      parameters: { type: 'object' },
+      resolveExecution: (args: unknown) => ({
+        accesses: ToolAccesses.writeFile((args as { path: string }).path),
+        approvalRule: 'Write',
+        execute: writeExecute,
+      }),
+    });
+    h.ix.get(IAgentToolExecutorService).onBeforeExecuteTool((event) => {
+      event.allow();
+    });
+
+    const run = async (id: string, name: 'Read' | 'Write', path: string) => {
+      const out: ExecutableToolResult[] = [];
+      for await (const item of h.ix.get(IAgentToolExecutorService).execute(
+        [{ id, type: 'function', name, arguments: JSON.stringify({ path }) }],
+        { turnId: 1, signal: new AbortController().signal },
+      )) {
+        out.push(item.result);
+      }
+      return out[0]!;
+    };
+
+    await run('r-child', 'Read', join(childDir, 'a.ts'));
+    await step(h);
+    expect(disclosureOf(h.reminders[0])?.files.map((f) => f.path)).toEqual([childPath]);
+
+    const parentPath = await writeAgentsMd(parentDir, parentRule);
+    h.ix.get(IAgentsMdDiscoveryService).invalidate(h.ix.get(IAgentRuntimeService).inspect(), parentDir);
+    await run('r-parent', 'Read', join(parentDir, 'p.ts'));
+    await step(h);
+    expect(disclosureOf(h.reminders[1])?.files.map((f) => f.path)).toEqual([parentPath]);
+
+    await run('r-other', 'Read', join(otherDir, 'o.ts'));
+    await step(h);
+    expect(h.reminders).toHaveLength(2);
+
+    const blockedWrite = await run('w-child-1', 'Write', join(childDir, 'target.ts'));
+    expect(blockedWrite.isError).toBe(true);
+    expect(outputText(blockedWrite)).toContain('No files were changed');
+    expect(writeExecute).not.toHaveBeenCalled();
+
+    await step(h);
+    expect(h.reminders).toHaveLength(3);
+    const inversionDisclosure = disclosureOf(h.reminders[2]);
+    expect(inversionDisclosure?.files).toEqual([]);
+    expect(inversionDisclosure?.aliases).toEqual([
+      expect.objectContaining({ path: childPath, canonicalSourcePath: childPath }),
+    ]);
+
+    const retriedWrite = await run('w-child-2', 'Write', join(childDir, 'target.ts'));
+    expect(retriedWrite.isError).not.toBe(true);
+    expect(writeExecute).toHaveBeenCalledTimes(1);
+  });
+
+  it('bounds 4-directory large-pack exploration to <=8 KiB/step, keeps post-compaction reads bounded, and discloses final-line prohibition before first write', async () => {
+    const dirs = ['svc-a', 'svc-b', 'svc-c', 'svc-d'].map((name) => join(workDir, name));
+    const prohibition = 'FINAL_LINE_FORBID_MIGRATION: DO NOT RUN DATABASE MIGRATIONS';
+    const instructionPaths: string[] = [];
+    for (const [index, dir] of dirs.entries()) {
+      const content = makeLargeInstruction(
+        `LARGE_DIR_${index}`,
+        10_000,
+        index === 2 ? prohibition : `END_MARKER_${index}`,
+      );
+      instructionPaths.push(await writeAgentsMd(dir, content));
+    }
+
+    const h = createHarness({ withRealExecutor: true });
+    const writeExecute = vi.fn(async () => ({ output: 'written' }));
+    h.ix.get(IAgentToolRegistryService).register({
+      name: 'Read',
+      foregroundPolicy: 'instant',
+      description: 'Read',
+      parameters: { type: 'object' },
+      resolveExecution: (args: unknown) => ({
+        accesses: ToolAccesses.readFile((args as { path: string }).path),
+        approvalRule: 'Read',
+        execute: async () => ({ output: 'file text' }),
+      }),
+    });
+    h.ix.get(IAgentToolRegistryService).register({
+      name: 'Write',
+      foregroundPolicy: 'instant',
+      description: 'Write',
+      parameters: { type: 'object' },
+      resolveExecution: (args: unknown) => ({
+        accesses: ToolAccesses.writeFile((args as { path: string }).path),
+        approvalRule: 'Write',
+        execute: writeExecute,
+      }),
+    });
+    h.ix.get(IAgentToolExecutorService).onBeforeExecuteTool((event) => {
+      event.allow();
+    });
+    const run = async (id: string, name: 'Read' | 'Write', path: string) => {
+      const out: ExecutableToolResult[] = [];
+      for await (const item of h.ix.get(IAgentToolExecutorService).execute(
+        [{ id, type: 'function', name, arguments: JSON.stringify({ path }) }],
+        { turnId: 1, signal: new AbortController().signal },
+      )) {
+        out.push(item.result);
+      }
+      return out[0]!;
+    };
+
+    let exploreTotalWrappedBytes = 0;
+    for (const [index, dir] of dirs.entries()) {
+      await run(`scan-${index}`, 'Read', join(dir, 'index.ts'));
+      await step(h);
+      const reminder = h.reminders[index]!;
+      const wrappedBytes = Buffer.byteLength(wrapSystemReminder(reminder.content), 'utf8');
+      exploreTotalWrappedBytes += wrappedBytes;
+      expect(wrappedBytes).toBeLessThanOrEqual(EXPLORE_TOTAL_MAX_BYTES);
+      expect(wrappedBytes).toBeLessThanOrEqual(EXPLORE_HINTS_MAX_BYTES);
+      const d = disclosureOf(reminder);
+      expect(d?.files).toEqual([]);
+      expect(d?.hints).toHaveLength(1);
+      expect(reminder.content).toContain('尚未披露；在据此做架构判断或改动前用 Read 读全');
+      expect(reminder.content).not.toContain(prohibition);
+    }
+    expect(exploreTotalWrappedBytes).toBeLessThanOrEqual(4 * EXPLORE_HINTS_MAX_BYTES);
+
+    await run('repeat-scan', 'Read', join(dirs[2]!, 'other.ts'));
+    await step(h);
+    expect(h.reminders).toHaveLength(4);
+
+    h.ix.get(IEventBus).publish(new ContextApplyCompaction({ summary: 'compacted', compactedCount: h.history.length }));
+    await step(h);
+    expect(h.reminders).toHaveLength(4);
+
+    await run('post-compact-read', 'Read', join(dirs[2]!, 'again.ts'));
+    await step(h);
+    expect(h.reminders).toHaveLength(5);
+    expect(disclosureOf(h.reminders[4])?.files).toEqual([]);
+    expect(Buffer.byteLength(wrapSystemReminder(h.reminders[4]!.content), 'utf8')).toBeLessThanOrEqual(
+      EXPLORE_HINTS_MAX_BYTES,
+    );
+    expect(h.reminders[4]!.content).not.toContain(prohibition);
+
+    const firstWrite = await run('first-write', 'Write', join(dirs[2]!, 'migrate.ts'));
+    expect(firstWrite.isError).toBe(true);
+    expect(outputText(firstWrite)).toContain('No files were changed');
+    expect(writeExecute).not.toHaveBeenCalled();
+
+    await step(h);
+    expect(h.reminders).toHaveLength(6);
+    expect(disclosureOf(h.reminders[5])?.files.map((f) => f.path)).toEqual([instructionPaths[2]]);
+    expect(h.reminders[5]!.content).toContain(prohibition);
+
+    const retryWrite = await run('retry-write', 'Write', join(dirs[2]!, 'migrate.ts'));
+    expect(retryWrite.isError).not.toBe(true);
+    expect(writeExecute).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not drip-feed hinted files on repeat exploration, but allows re-hinting on version change or deeper new scope', async () => {
+    const dirA = join(workDir, 'pack-a');
+    const dirB = join(workDir, 'pack-b');
+    const dirBSub = join(dirB, 'nested');
+    await writeAgentsMd(dirA, makeLargeInstruction('PACK_A', 5_500));
+    const bPath = await writeAgentsMd(dirB, makeLargeInstruction('PACK_B_V1', 5_500));
+    const h = createHarness();
+
+    await h.events.didExecuteSlot.run(didCtx('Read', { path: join(dirA, 'a.ts') }, { id: 'e1' }));
+    await h.events.didExecuteSlot.run(didCtx('Read', { path: join(dirB, 'b.ts') }, { id: 'e2' }));
+    await step(h);
+
+    expect(h.reminders).toHaveLength(1);
+    expect(Buffer.byteLength(wrapSystemReminder(h.reminders[0]!.content), 'utf8')).toBeLessThanOrEqual(
+      EXPLORE_TOTAL_MAX_BYTES,
+    );
+    expect(disclosureOf(h.reminders[0])?.files).toHaveLength(1);
+    expect(disclosureOf(h.reminders[0])?.hints?.map((hint) => hint.path)).toEqual([bPath]);
+
+    await fire(h, didCtx('Read', { path: join(dirB, 'b2.ts') }, { id: 'e3' }));
+    expect(h.reminders).toHaveLength(1);
+
+    const bSubPath = await writeAgentsMd(dirBSub, 'Small nested child rule.');
+    h.ix.get(IAgentsMdDiscoveryService).invalidate(h.ix.get(IAgentRuntimeService).inspect(), dirBSub);
+    await fire(h, didCtx('Read', { path: join(dirBSub, 'c.ts') }, { id: 'e4' }));
+    expect(h.reminders).toHaveLength(2);
+    expect(disclosureOf(h.reminders[1])?.files).toEqual([]);
+    expect(disclosureOf(h.reminders[1])?.hints?.map((hint) => hint.path)).toEqual([bSubPath]);
+
+    await writeAgentsMd(dirB, makeLargeInstruction('PACK_B_V2', 9_500));
+    h.ix.get(IAgentsMdDiscoveryService).invalidate(h.ix.get(IAgentRuntimeService).inspect(), dirB);
+    await fire(h, didCtx('Read', { path: join(dirB, 'b3.ts') }, { id: 'e5' }));
+    expect(h.reminders).toHaveLength(3);
+    expect(disclosureOf(h.reminders[2])?.hints?.map((hint) => hint.path)).toEqual([bPath]);
+  });
+
+  it('preserves chain prefix completeness on explore and collapses >2 KiB hint overflow to bounded root summaries', async () => {
+    const parent = join(workDir, 'prefix-parent');
+    const child = join(parent, 'prefix-child');
+    const parentPath = await writeAgentsMd(parent, makeLargeInstruction('PARENT_SMALL', 2_500));
+    const childPath = await writeAgentsMd(child, makeLargeInstruction('CHILD_BIG', 9_500));
+    const h = createHarness();
+
+    await fire(h, didCtx('Read', { path: join(child, 'index.ts') }));
+    expect(h.reminders).toHaveLength(1);
+    expect(Buffer.byteLength(wrapSystemReminder(h.reminders[0]!.content), 'utf8')).toBeLessThanOrEqual(
+      EXPLORE_TOTAL_MAX_BYTES,
+    );
+    expect(disclosureOf(h.reminders[0])?.files.map((f) => f.path)).toEqual([parentPath]);
+    expect(disclosureOf(h.reminders[0])?.hints?.map((hint) => hint.path)).toEqual([childPath]);
+
+    const hOverflow = createHarness();
+    const bigRoot = join(workDir, 'many-dirs');
+    for (let i = 0; i < 24; i += 1) {
+      const dir = join(bigRoot, `module-${String(i).padStart(2, '0')}`);
+      await writeAgentsMd(dir, makeLargeInstruction(`MOD_${i}`, 9_500));
+      await hOverflow.events.didExecuteSlot.run(
+        didCtx('Read', { path: join(dir, 'file.ts') }, { id: `m-${i}` }),
+      );
+    }
+    await step(hOverflow);
+    expect(hOverflow.reminders).toHaveLength(1);
+    expect(Buffer.byteLength(wrapSystemReminder(hOverflow.reminders[0]!.content), 'utf8')).toBeLessThanOrEqual(
+      EXPLORE_HINTS_MAX_BYTES,
+    );
+    expect(disclosureOf(hOverflow.reminders[0])?.files).toEqual([]);
+    expect(hOverflow.reminders[0]!.content).toContain('omitted:');
+  });
+
+  it('upgrades only true write targets to required in mixed calls and keeps read-only Bash bounded while strongly disclosing unverified Bash', async () => {
+    const searchDir = join(workDir, 'large-search');
+    const writeDir = join(workDir, 'large-write');
+    const searchPath = await writeAgentsMd(searchDir, makeLargeInstruction('SEARCH_LARGE', 9_500));
+    const writePath = await writeAgentsMd(writeDir, makeLargeInstruction('WRITE_LARGE', 9_500, 'WRITE_TAIL_RULE'));
+    const h = createHarness();
+
+    const mixedAccesses = [
+      ...ToolAccesses.searchTree(searchDir),
+      ...ToolAccesses.writeFile(join(writeDir, 'out.ts')),
+    ];
+    await fire(h, didCtx('MixedTool', { path: join(writeDir, 'out.ts') }, { accesses: mixedAccesses }));
+    expect(h.reminders).toHaveLength(1);
+    const mixedDisclosure = disclosureOf(h.reminders[0]);
+    expect(mixedDisclosure?.files.map((f) => f.path)).toEqual([writePath]);
+    expect(mixedDisclosure?.hints?.map((hint) => hint.path)).toEqual([searchPath]);
+    expect(h.reminders[0]!.content).toContain('WRITE_TAIL_RULE');
+
+    const bashReadDir = join(workDir, 'bash-ro');
+    const bashWriteDir = join(workDir, 'bash-rw');
+    const bashReadPath = await writeAgentsMd(bashReadDir, makeLargeInstruction('BASH_RO', 9_500));
+    const bashWritePath = await writeAgentsMd(bashWriteDir, makeLargeInstruction('BASH_RW', 9_500, 'BASH_RW_END'));
+    const hBash = createHarness();
+
+    await fire(
+      hBash,
+      didCtx('Bash', { command: 'ls bash-ro' }, { accesses: ToolAccesses.readAll() }),
+    );
+    expect(hBash.reminders).toHaveLength(1);
+    expect(disclosureOf(hBash.reminders[0])?.files).toEqual([]);
+    expect(disclosureOf(hBash.reminders[0])?.hints?.map((hint) => hint.path)).toEqual([bashReadPath]);
+
+    await fire(
+      hBash,
+      didCtx('Bash', { command: 'echo x > out.txt', cwd: 'bash-rw' }, { accesses: ToolAccesses.all() }),
+    );
+    expect(hBash.reminders).toHaveLength(2);
+    expect(disclosureOf(hBash.reminders[1])?.files.map((f) => f.path)).toEqual([bashWritePath]);
+    expect(hBash.reminders[1]!.content).toContain('BASH_RW_END');
+  });
+
+  it('does not consume pending during step-less pre-reconciliation and retains same-step required targets across compaction rearm', async () => {
+    const dir = join(workDir, 'bridge-pkg');
+    const agentsPath = await writeAgentsMd(dir, 'Bridge step-head rule.');
+    const h = createHarness();
+    const injector = h.ix.get(IAgentContextInjectorService);
+
+    await h.events.didExecuteSlot.run(didCtx('Write', { path: join(dir, 'a.ts'), content: 'x' }));
+    await injector.reconcileAllAtSafeBoundary();
+    expect(h.reminders).toHaveLength(0);
+
+    h.ix.get(IEventBus).publish(new ContextApplyCompaction({ summary: 'pre-step compact', compactedCount: 0 }));
+    await step(h);
+    expect(h.reminders).toHaveLength(1);
+    expect(disclosureOf(h.reminders[0])?.files.map((f) => f.path)).toEqual([agentsPath]);
+
+    const hRearm = createHarness();
+    const dir2 = join(workDir, 'rearm-pkg');
+    const agents2Path = await writeAgentsMd(dir2, 'Survives mid-step compaction.');
+    let midStepCompacted = false;
+    hRearm.loop.hooks.onWillBeginStep.register('mid-step-compact', async (_ctx, next) => {
+      if (!midStepCompacted) {
+        midStepCompacted = true;
+        hRearm.history.splice(0);
+        const summaryMsg: ContextMessage = {
+          role: 'user',
+          content: [{ type: 'text', text: 'compacted summary' }],
+          toolCalls: [],
+          origin: { kind: 'compaction_summary' },
+        };
+        hRearm.history.push(summaryMsg);
+        hRearm.ix.get(IEventBus).publish(
+          new ContextSpliced({ start: 0, deleteCount: 1, messages: [summaryMsg] }),
+        );
+      }
+      await next();
+    });
+
+    await hRearm.events.didExecuteSlot.run(didCtx('Write', { path: join(dir2, 'a.ts'), content: 'x' }));
+    await step(hRearm);
+
+    expect(hRearm.reminders).toHaveLength(2);
+    expect(disclosureOf(hRearm.reminders[1])?.files.map((f) => f.path)).toEqual([agents2Path]);
+
+    hRearm.history.splice(0);
+    const laterSummary: ContextMessage = {
+      role: 'user',
+      content: [{ type: 'text', text: 'later summary' }],
+      toolCalls: [],
+      origin: { kind: 'compaction_summary' },
+    };
+    hRearm.history.push(laterSummary);
+    hRearm.ix.get(IEventBus).publish(new ContextSpliced({ start: 0, deleteCount: 1, messages: [laterSummary] }));
+    await step(hRearm);
+    expect(hRearm.reminders).toHaveLength(2);
+  });
+
+  it('isolates different hosts with identical paths and vetoes writes when an existing AGENTS.md is unreadable', async () => {
+    const dir = join(workDir, 'shared-host-dir');
+    const rule = 'Same text on local and remote.';
+    const localPath = await writeAgentsMd(dir, rule);
+    const hostFs = new HostFileSystem();
+    const remoteRuntime: Runtime = {
+      ...testRuntime(hostFs, { _serviceBrand: undefined, homeDir, pathClass: 'posix' } as IHostEnvironment),
+      identity: { workspaceId: 'workspace-1', runtimeId: 'ssh:remote.test', generation: 'test' },
+    };
+    const h = createHarness({
+      hostFs,
+      acquireFor: (host) => (host === 'remote.test' ? remoteRuntime : testRuntime(hostFs, { _serviceBrand: undefined, homeDir, pathClass: 'posix' } as IHostEnvironment)),
+    });
+
+    await fire(h, didCtx('Read', { path: join(dir, 'a.ts') }));
+    expect(h.reminders).toHaveLength(1);
+    expect(disclosureOf(h.reminders[0])?.files[0]).toMatchObject({ path: localPath, runtimeId: 'local' });
+
+    await fire(h, didCtx('Read', { path: join(dir, 'a.ts'), host: 'remote.test' }));
+    expect(h.reminders).toHaveLength(2);
+    expect(disclosureOf(h.reminders[1])?.files[0]).toMatchObject({ path: localPath, runtimeId: 'ssh:remote.test' });
+
+    const unreadableDir = join(workDir, 'unreadable-dir');
+    const unreadablePath = await writeAgentsMd(unreadableDir, 'Secret rule.');
+    const baseFs = new HostFileSystem();
+    const originalReadText = baseFs.readText.bind(baseFs);
+    vi.spyOn(baseFs, 'readText').mockImplementation(async (targetPath, options) => {
+      if (normalize(targetPath) === unreadablePath) throw new Error('EACCES: permission denied');
+      return originalReadText(targetPath, options);
+    });
+    const hUnreadable = createHarness({ withRealExecutor: true, hostFs: baseFs });
+    const writeExecute = vi.fn(async () => ({ output: 'written' }));
+    hUnreadable.ix.get(IAgentToolRegistryService).register({
+      name: 'Write',
+      foregroundPolicy: 'instant',
+      description: 'Write',
+      parameters: { type: 'object' },
+      resolveExecution: () => ({
+        accesses: ToolAccesses.writeFile(join(unreadableDir, 'a.ts')),
+        approvalRule: 'Write',
+        execute: writeExecute,
+      }),
+    });
+    hUnreadable.ix.get(IAgentToolExecutorService).onBeforeExecuteTool((event) => {
+      event.allow();
+    });
+    const results: ExecutableToolResult[] = [];
+    for await (const item of hUnreadable.ix.get(IAgentToolExecutorService).execute(
+      [{ id: 'w-unreadable', type: 'function', name: 'Write', arguments: '{}' }],
+      { turnId: 1, signal: new AbortController().signal },
+    )) {
+      results.push(item.result);
+    }
+    expect(results[0]!.isError).toBe(true);
+    expect(outputText(results[0]!)).toContain('could not be read');
+    expect(writeExecute).not.toHaveBeenCalled();
+  });
+
+  it('attempts native compaction at most once when required instructions exceed remaining headroom and keeps veto with recovery guidance when still oversized', async () => {
+    const dir = join(workDir, 'tight-window');
+    const largeRule = makeLargeInstruction('TIGHT_RULE', 12_000, 'TIGHT_RULE_END');
+    await writeAgentsMd(dir, largeRule);
+
+    let budget: ContextBudgetSnapshot = {
+      used_tokens: 9_000,
+      measured_tokens: 9_000,
+      estimated_tokens: 9_000,
+      auto_compact_tokens: 9_500,
+      effective_input_tokens: 10_000,
+      remaining_tokens: 500,
+      window_epoch: 1,
+      renewal: 'candidate',
+    };
+    const begin = vi.fn(() => true);
+    const fullCompaction: Partial<IAgentFullCompactionService> = {
+      getContextBudget: () => budget,
+      isCompacting: () => false,
+      compacting: {
+        abortController: new AbortController(),
+        promise: Promise.resolve({
+          summary: 's',
+          compactedCount: 1,
+          tokensBefore: 9_000,
+          tokensAfter: 8_800,
+        }),
+        trigger: 'auto',
+        tokenCount: 9_000,
+      },
+      begin,
+    };
+
+    const h = createHarness({ fullCompaction });
+    await fire(h, didCtx('Write', { path: join(dir, 'a.ts'), content: 'x' }));
+
+    expect(begin).toHaveBeenCalledTimes(1);
+    expect(h.reminders).toHaveLength(1);
+    expect(disclosureOf(h.reminders[0])?.files).toEqual([]);
+    expect(h.reminders[0]!.content).toContain('Write veto remains active');
+
+    await fire(h, didCtx('Write', { path: join(dir, 'a.ts'), content: 'x' }));
+    expect(begin).toHaveBeenCalledTimes(1);
+
+    budget = { ...budget, remaining_tokens: 8_000, window_epoch: 2 };
+    await fire(h, didCtx('Write', { path: join(dir, 'a.ts'), content: 'x' }));
+    expect(begin).toHaveBeenCalledTimes(1);
+    expect(h.reminders).toHaveLength(2);
+    expect(disclosureOf(h.reminders[1])?.files).toHaveLength(1);
+    expect(h.reminders[1]!.content).toContain('TIGHT_RULE_END');
+  });
+
+  it('does not auto-inject on partial Read of AGENTS.md, covers after complete untruncated page union, and deduplicates Windows-case hints', async () => {
+    const dir = join(workDir, 'paged-pkg');
+    const content = makeLargeInstruction('PAGED_RULE', 10_000, 'PAGED_TAIL_RULE');
+    const totalLines = content.split('\n').length;
+    const agentsPath = await writeAgentsMd(dir, content);
+    const version = instructionVersion(content);
+    const h = createHarness({ withRealExecutor: true });
+    const writeExecute = vi.fn(async () => ({ output: 'written' }));
+    h.ix.get(IAgentToolRegistryService).register({
+      name: 'Write',
+      foregroundPolicy: 'instant',
+      description: 'Write',
+      parameters: { type: 'object' },
+      resolveExecution: () => ({
+        accesses: ToolAccesses.writeFile(join(dir, 'out.ts')),
+        approvalRule: 'Write',
+        execute: writeExecute,
+      }),
+    });
+    h.ix.get(IAgentToolExecutorService).onBeforeExecuteTool((event) => {
+      event.allow();
+    });
+
+    await fire(
+      h,
+      didCtx(
+        'Read',
+        { path: agentsPath, line_offset: 1, n_lines: 10 },
+        {
+          result: {
+            output: 'page 1',
+            fileRead: {
+              file: { path: agentsPath, runtimeId: 'local', scope: dir, version },
+              startLine: 1,
+              endLine: 10,
+              totalLines,
+              truncated: false,
+            },
+          },
+        },
+      ),
+    );
+    expect(h.reminders).toHaveLength(0);
+
+    const vetoResults: ExecutableToolResult[] = [];
+    for await (const item of h.ix.get(IAgentToolExecutorService).execute(
+      [{ id: 'w-partial', type: 'function', name: 'Write', arguments: '{}' }],
+      { turnId: 1, signal: new AbortController().signal },
+    )) {
+      vetoResults.push(item.result);
+    }
+    expect(vetoResults[0]!.isError).toBe(true);
+    expect(writeExecute).not.toHaveBeenCalled();
+
+    await fire(
+      h,
+      didCtx(
+        'Read',
+        { path: agentsPath, line_offset: 11, n_lines: totalLines },
+        {
+          result: {
+            output: 'page 2',
+            fileRead: {
+              file: { path: agentsPath, runtimeId: 'local', scope: dir, version },
+              startLine: 11,
+              endLine: totalLines,
+              totalLines,
+              truncated: false,
+            },
+          },
+        },
+      ),
+    );
+    expect(h.reminders).toHaveLength(0);
+
+    const allowedResults: ExecutableToolResult[] = [];
+    for await (const item of h.ix.get(IAgentToolExecutorService).execute(
+      [{ id: 'w-complete', type: 'function', name: 'Write', arguments: '{}' }],
+      { turnId: 1, signal: new AbortController().signal },
+    )) {
+      allowedResults.push(item.result);
+    }
+    expect(allowedResults[0]!.isError).not.toBe(true);
+    expect(writeExecute).toHaveBeenCalledTimes(1);
+
+    const winRoot = 'C:/Repo';
+    const winDir = 'C:/Repo/Pkg';
+    const winAgents = 'C:/Repo/Pkg/AGENTS.md';
+    const winLarge = makeLargeInstruction('WIN_LARGE', 10_000);
+    const winFs = {
+      stat: async (p: string): Promise<HostFileStat> => {
+        const lower = normalize(p).toLowerCase();
+        if (lower === winAgents.toLowerCase()) {
+          return { isFile: true, isDirectory: false, size: Buffer.byteLength(winLarge, 'utf8'), mtimeMs: 1 };
+        }
+        if (lower === winRoot.toLowerCase() || lower === winDir.toLowerCase() || lower === `${winRoot.toLowerCase()}/.git`) {
+          return { isFile: false, isDirectory: true, size: 0, mtimeMs: 1 };
+        }
+        throw new Error(`missing: ${p}`);
+      },
+      readdir: async (p: string) => {
+        const lower = normalize(p).toLowerCase();
+        if (lower === winDir.toLowerCase()) return [{ name: 'AGENTS.md', isFile: true, isDirectory: false }];
+        if (lower === winRoot.toLowerCase()) return [{ name: 'Pkg', isFile: false, isDirectory: true }];
+        return [];
+      },
+      readText: async (p: string) => {
+        if (normalize(p).toLowerCase() === winAgents.toLowerCase()) return winLarge;
+        throw new Error(`missing: ${p}`);
+      },
+      realpath: async (p: string) => normalize(p),
+    } as unknown as IHostFileSystem;
+
+    const hWin = createHarness({ cwd: winRoot, hostFs: winFs, pathClass: 'win32' });
+    await fire(hWin, didCtx('Read', { path: 'C:/Repo/Pkg/a.ts' }, { id: 'win-1' }));
+    expect(hWin.reminders).toHaveLength(1);
+    expect(disclosureOf(hWin.reminders[0])?.files).toEqual([]);
+    expect(disclosureOf(hWin.reminders[0])?.hints).toHaveLength(1);
+
+    await fire(hWin, didCtx('Read', { path: 'c:/repo/pkg/b.ts' }, { id: 'win-2' }));
+    expect(hWin.reminders).toHaveLength(1);
   });
 });

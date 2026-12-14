@@ -26,9 +26,11 @@ import {
   analyzeInstructionCoverage,
   classifyDiscoveredChain,
   coveredInstructions,
+  instructionHintKey,
   instructionKey,
   instructionVersion,
   type InstructionFile,
+  type InstructionHint,
 } from '#/agent/agentsMdReminder/instructionCoverage';
 
 const file: InstructionFile = { path: '/repo/AGENTS.md', scope: '/repo', runtimeId: 'local', version: instructionVersion('current rule') };
@@ -108,6 +110,88 @@ describe('effective full instruction coverage', () => {
     expect(classifyDiscoveredChain([{ file: remote, pathClass: 'posix' }], coverage)).toEqual([
       { kind: 'full', item: { file: remote, pathClass: 'posix' } },
     ]);
+  });
+  it('records disclosure hints only in hintsByKey without granting full or scope coverage across hosts and Windows casing', () => {
+    const hint: InstructionHint = {
+      kind: 'file',
+      path: 'C:/Repo/Pkg/AGENTS.md',
+      scope: 'C:/Repo/Pkg',
+      runtimeId: 'local',
+      version: instructionVersion('large rule'),
+      bytes: 12_000,
+    };
+    const msg: ContextMessage = {
+      role: 'user',
+      content: [],
+      toolCalls: [],
+      origin: { kind: 'injection', variant: 'agents_md', disclosure: { mode: 'add', files: [], hints: [hint] } },
+    };
+    const winCoverage = analyzeInstructionCoverage([msg], 'win32');
+    expect(winCoverage.fullByVersion.size).toBe(0);
+    expect(winCoverage.scopeByKey.size).toBe(0);
+    expect(
+      winCoverage.hintsByKey.get(
+        instructionHintKey({ ...hint, path: 'c:/repo/pkg/agents.md', scope: 'c:/repo/pkg' }, 'win32'),
+      ),
+    ).toEqual({ version: hint.version, position: 0 });
+    expect(
+      winCoverage.hintsByKey.get(
+        instructionHintKey({ ...hint, runtimeId: 'ssh:remote.test' }, 'win32'),
+      ),
+    ).toBeUndefined();
+    expect(coveredInstructions([msg], 'win32').size).toBe(0);
+  });
+  it('preserves parent-child order inversion alias even when an unrelated identical sibling appears later', () => {
+    const sharedVersion = instructionVersion('shared child rule');
+    const parentFile: InstructionFile = {
+      path: '/repo/pkg/AGENTS.md',
+      scope: '/repo/pkg',
+      runtimeId: 'local',
+      version: instructionVersion('parent rule'),
+    };
+    const childFile: InstructionFile = {
+      path: '/repo/pkg/sub/AGENTS.md',
+      scope: '/repo/pkg/sub',
+      runtimeId: 'local',
+      version: sharedVersion,
+    };
+    const unrelatedSibling: InstructionFile = {
+      path: '/repo/other/AGENTS.md',
+      scope: '/repo/other',
+      runtimeId: 'local',
+      version: sharedVersion,
+    };
+    const fullMsg = (entry: InstructionFile): ContextMessage => ({
+      role: 'user',
+      content: [],
+      toolCalls: [],
+      origin: { kind: 'injection', variant: 'agents_md', disclosure: { mode: 'add', files: [entry] } },
+    });
+    const coverage = analyzeInstructionCoverage(
+      [fullMsg(childFile), fullMsg(parentFile), fullMsg(unrelatedSibling)],
+      'posix',
+    );
+    expect(
+      classifyDiscoveredChain(
+        [
+          { file: parentFile, pathClass: 'posix' as const },
+          { file: childFile, pathClass: 'posix' as const },
+        ],
+        coverage,
+      ),
+    ).toEqual([
+      {
+        kind: 'alias',
+        item: { file: childFile, pathClass: 'posix' },
+        canonicalSourcePath: childFile.path,
+      },
+    ]);
+    expect(
+      classifyDiscoveredChain(
+        [{ file: { path: '/repo/wt-2/AGENTS.md', scope: '/repo/wt-2', runtimeId: 'local', version: sharedVersion }, pathClass: 'posix' as const }],
+        coverage,
+      ),
+    ).toEqual([]);
   });
   it('reuses Host runtime_snapshot across tools without duplicates or truncation while preserving veto on new scope, partial Read, change, and compaction', async () => {
     const home = await createTestTempDir();
