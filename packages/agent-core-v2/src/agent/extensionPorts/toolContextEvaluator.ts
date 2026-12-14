@@ -15,6 +15,7 @@ export type ToolOwnerResolution =
 
 export interface LiveToolContextEvidence {
   readonly touches: ReadonlyMap<string, PluginToolContextTouchReason>;
+  readonly toolsByOwner: ReadonlyMap<string, readonly string[]>;
   readonly hasAmbiguousEvidence: boolean;
 }
 
@@ -102,15 +103,25 @@ function recordEvidenceForToolName(
   infoByName: ReadonlyMap<string, ToolInfo>,
   observedToolOwners: ReadonlyMap<string, ToolOwnerResolution> | undefined,
   touches: Map<string, PluginToolContextTouchReason>,
+  toolsByOwner: Map<string, Set<string>>,
   markAmbiguous: () => void,
   treatUnregisteredUnknownAsAmbiguous: boolean,
 ): void {
   if (name === SELECT_TOOLS_TOOL_NAME || name === CALL_TOOL_NAME) return;
+  const recordOwnerTool = (namespace: string): void => {
+    if (!touches.has(namespace)) touches.set(namespace, reason);
+    let set = toolsByOwner.get(namespace);
+    if (set === undefined) {
+      set = new Set<string>();
+      toolsByOwner.set(namespace, set);
+    }
+    set.add(name);
+  };
   const info = infoByName.get(name);
   if (info !== undefined) {
     const resolved = resolveToolOwner(info);
     if (resolved.kind === 'owner') {
-      if (!touches.has(resolved.namespace)) touches.set(resolved.namespace, reason);
+      recordOwnerTool(resolved.namespace);
     } else if (resolved.kind === 'ambiguous') {
       markAmbiguous();
     }
@@ -119,7 +130,7 @@ function recordEvidenceForToolName(
   const observed = observedToolOwners?.get(name);
   if (observed !== undefined) {
     if (observed.kind === 'owner') {
-      if (!touches.has(observed.namespace)) touches.set(observed.namespace, reason);
+      recordOwnerTool(observed.namespace);
     } else if (observed.kind === 'ambiguous') {
       markAmbiguous();
     }
@@ -147,35 +158,43 @@ export function collectLivePositiveToolContextEvidence(input: {
     if (!infoByName.has(entry.name)) infoByName.set(entry.name, entry);
   }
   const touches = new Map<string, PluginToolContextTouchReason>();
+  const toolsByOwnerSets = new Map<string, Set<string>>();
   let hasAmbiguousEvidence = false;
   const markAmbiguous = (): void => { hasAmbiguousEvidence = true; };
 
   if (input.pendingLoaded !== undefined) {
     for (const name of input.pendingLoaded) {
-      recordEvidenceForToolName(name, 'tool_select_load', infoByName, input.observedToolOwners, touches, markAmbiguous, true);
+      recordEvidenceForToolName(name, 'tool_select_load', infoByName, input.observedToolOwners, touches, toolsByOwnerSets, markAmbiguous, true);
     }
   }
 
-  for (const name of collectLoadedDynamicToolNames(input.history)) {
-    recordEvidenceForToolName(name, 'tool_schema_landed', infoByName, input.observedToolOwners, touches, markAmbiguous, true);
+  const localHistory = input.history.filter((message) => message.inheritedSeed !== true);
+
+  for (const name of collectLoadedDynamicToolNames(localHistory)) {
+    recordEvidenceForToolName(name, 'tool_schema_landed', infoByName, input.observedToolOwners, touches, toolsByOwnerSets, markAmbiguous, true);
   }
 
   for (const name of input.executedTools) {
-    recordEvidenceForToolName(name, 'tool_call', infoByName, input.observedToolOwners, touches, markAmbiguous, false);
+    recordEvidenceForToolName(name, 'tool_call', infoByName, input.observedToolOwners, touches, toolsByOwnerSets, markAmbiguous, false);
   }
 
   for (const name of input.calledTools) {
-    recordEvidenceForToolName(name, 'tool_call', infoByName, input.observedToolOwners, touches, markAmbiguous, false);
+    recordEvidenceForToolName(name, 'tool_call', infoByName, input.observedToolOwners, touches, toolsByOwnerSets, markAmbiguous, false);
   }
 
-  for (const message of input.history) {
+  for (const message of localHistory) {
     for (const call of message.toolCalls ?? []) {
       if (input.rejectedToolCallIds.has(call.id)) continue;
-      recordEvidenceForToolName(call.name, 'tool_call', infoByName, input.observedToolOwners, touches, markAmbiguous, false);
+      recordEvidenceForToolName(call.name, 'tool_call', infoByName, input.observedToolOwners, touches, toolsByOwnerSets, markAmbiguous, false);
     }
   }
 
-  return { touches, hasAmbiguousEvidence };
+  const toolsByOwner = new Map<string, readonly string[]>();
+  for (const [owner, names] of toolsByOwnerSets) {
+    toolsByOwner.set(owner, [...names].toSorted());
+  }
+
+  return { touches, toolsByOwner, hasAmbiguousEvidence };
 }
 
 function isResidentOwnerTool(entry: ToolInfo, shapedByName: ReadonlyMap<string, ShapedToolEntry>): boolean {
@@ -188,7 +207,13 @@ function isResidentOwnerTool(entry: ToolInfo, shapedByName: ReadonlyMap<string, 
 export function evaluatePluginToolContextStatus(input: EvaluateOwnerToolContextInput): PluginToolContextStatus {
   if (input.durableTouched.has(input.ownerNamespace)) return 'hot';
   if (input.unconfirmedTouches.has(input.ownerNamespace)) return 'unknown';
-  if (input.durableState.lineage !== 'complete' || input.durableState.sawUnrecordedPluginTool === true) return 'unknown';
+  if (
+    input.durableState.lineage !== 'complete' ||
+    input.durableState.sawUnrecordedPluginTool === true ||
+    (input.durableState.unrecordedPluginTools?.length ?? 0) > 0
+  ) {
+    return 'unknown';
+  }
   if (!input.selectEnabled || !input.hasSelectToolsEntry) return 'unknown';
   if (input.hasAmbiguousEvidence) return 'unknown';
 

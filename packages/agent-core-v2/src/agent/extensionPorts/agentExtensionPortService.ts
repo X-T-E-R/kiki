@@ -54,7 +54,7 @@ export type { PluginToolContextStatus };
 export interface IAgentExtensionPortService {
   readonly _serviceBrand: undefined;
   /** Durably records positive tool-context evidence for an owner namespace (`plugin:<id>`). */
-  recordOwnerTouched(ownerNamespace: string, reason: PluginToolContextTouchReason): Promise<void>;
+  recordOwnerTouched(ownerNamespace: string, reason: PluginToolContextTouchReason, toolNames?: readonly string[]): Promise<void>;
   /** Evaluates the current three-state (`cold | hot | unknown`) tool-context status for a plugin owner. */
   evaluateOwnerStatus(pluginId: string): PluginToolContextStatus;
 }
@@ -85,11 +85,12 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
   declare readonly _serviceBrand: undefined;
   private readonly reminders = new Map<string, { readonly contribution: StepContextReminderContribution; readonly registration: IDisposable }>();
   private rearmPending = false;
+  private readonly pendingRearmKeys = new Set<string>();
   private readonly executedTools = new Set<string>();
   private readonly calledToolCalls = new Map<string, string>();
   private readonly rejectedToolCallIds = new Set<string>();
   private readonly observedToolOwners = new Map<string, ToolOwnerResolution>();
-  private readonly unconfirmedTouches = new Map<string, PluginToolContextTouchReason>();
+  private readonly unconfirmedTouches = new Map<string, { readonly reason: PluginToolContextTouchReason; readonly toolNames: Set<string> }>();
   private readonly pendingCommits = new Map<string, Promise<void>>();
   private toolExecutorHook?: IDisposable;
 
@@ -139,24 +140,42 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
     } });
   }
 
-  async recordOwnerTouched(ownerNamespace: string, reason: PluginToolContextTouchReason): Promise<void> {
+  async recordOwnerTouched(
+    ownerNamespace: string,
+    reason: PluginToolContextTouchReason,
+    toolNames?: readonly string[],
+  ): Promise<void> {
     if (!ownerNamespace.startsWith('plugin:') || ownerNamespace.length <= 'plugin:'.length) return;
-    if (this.states.get(pluginToolContextKey).touchedOwners.includes(ownerNamespace)) {
-      this.unconfirmedTouches.delete(ownerNamespace);
+    const normalizedTools = toolNames === undefined
+      ? []
+      : [...new Set(toolNames.filter((name) => name.length > 0))].toSorted();
+    while (true) {
+      const durableState = this.states.get(pluginToolContextKey);
+      const alreadyTouched = durableState.touchedOwners.includes(ownerNamespace);
+      const existingResolved = new Set(durableState.resolvedPluginTools ?? []);
+      const missingTools = normalizedTools.filter((name) => !existingResolved.has(name));
+      if (alreadyTouched && missingTools.length === 0) {
+        this.unconfirmedTouches.delete(ownerNamespace);
+        return;
+      }
+      const inFlight = this.pendingCommits.get(ownerNamespace);
+      if (inFlight !== undefined) {
+        await inFlight;
+        continue;
+      }
+      const pendingEntry = this.unconfirmedTouches.get(ownerNamespace);
+      const mergedTools = new Set<string>(pendingEntry?.toolNames);
+      for (const name of missingTools) mergedTools.add(name);
+      this.unconfirmedTouches.set(ownerNamespace, { reason: pendingEntry?.reason ?? reason, toolNames: mergedTools });
+      const commitTools = [...mergedTools].toSorted();
+      const work = this.commitTouchDurably(ownerNamespace, reason, commitTools);
+      this.pendingCommits.set(ownerNamespace, work);
+      try {
+        await work;
+      } finally {
+        if (this.pendingCommits.get(ownerNamespace) === work) this.pendingCommits.delete(ownerNamespace);
+      }
       return;
-    }
-    const inFlight = this.pendingCommits.get(ownerNamespace);
-    if (inFlight !== undefined) {
-      await inFlight;
-      return;
-    }
-    this.unconfirmedTouches.set(ownerNamespace, reason);
-    const work = this.commitTouchDurably(ownerNamespace, reason);
-    this.pendingCommits.set(ownerNamespace, work);
-    try {
-      await work;
-    } finally {
-      if (this.pendingCommits.get(ownerNamespace) === work) this.pendingCommits.delete(ownerNamespace);
     }
   }
 
@@ -177,14 +196,23 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
     });
   }
 
-  private async commitTouchDurably(owner: string, reason: PluginToolContextTouchReason): Promise<void> {
+  private async commitTouchDurably(
+    owner: string,
+    reason: PluginToolContextTouchReason,
+    toolNames: readonly string[],
+  ): Promise<void> {
     try {
       await this.dispatcher.dispatch(new PluginToolContextTouched({
         version: PLUGIN_TOOL_CONTEXT_VERSION,
         owner,
         reason,
+        ...(toolNames.length > 0 ? { toolNames: [...toolNames] } : {}),
       }));
-      this.unconfirmedTouches.delete(owner);
+      const pendingEntry = this.unconfirmedTouches.get(owner);
+      if (pendingEntry !== undefined) {
+        for (const name of toolNames) pendingEntry.toolNames.delete(name);
+        if (pendingEntry.toolNames.size === 0) this.unconfirmedTouches.delete(owner);
+      }
     } catch (error) {
       this.log.warn('failed to persist plugin tool context touch', { owner, reason, error });
     }
@@ -212,11 +240,17 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
         : undefined;
       if (args?.names === undefined && args?.query === undefined) return;
       const loadReason: PluginToolContextTouchReason = args.query !== undefined ? 'tool_select_search' : 'tool_select_load';
-      const touches = new Map<string, PluginToolContextTouchReason>();
+      const touches = new Map<string, { readonly reason: PluginToolContextTouchReason; readonly toolNames: Set<string> }>();
       const infoByName = this.indexToolInfos();
       const recordName = (name: string, reason: PluginToolContextTouchReason): void => {
         const resolved = this.resolveRegisteredOrObservedOwner(name, infoByName);
-        if (resolved?.kind === 'owner' && !touches.has(resolved.namespace)) touches.set(resolved.namespace, reason);
+        if (resolved?.kind !== 'owner') return;
+        let entry = touches.get(resolved.namespace);
+        if (entry === undefined) {
+          entry = { reason, toolNames: new Set<string>() };
+          touches.set(resolved.namespace, entry);
+        }
+        entry.toolNames.add(name);
       };
       if (typeof ctx.result.output === 'string') {
         const parsed = parseSelectToolsOutputNames(ctx.result.output);
@@ -226,7 +260,7 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
       if (pendingLoaded !== undefined) {
         for (const name of pendingLoaded) recordName(name, loadReason);
       }
-      for (const [owner, reason] of touches) await this.recordOwnerTouched(owner, reason);
+      for (const [owner, entry] of touches) await this.recordOwnerTouched(owner, entry.reason, [...entry.toolNames]);
       return;
     }
 
@@ -260,7 +294,7 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
   private async commitToolNameTouch(name: string, reason: PluginToolContextTouchReason): Promise<void> {
     const resolved = this.resolveRegisteredOrObservedOwner(name, this.indexToolInfos());
     if (resolved?.kind === 'owner') {
-      await this.recordOwnerTouched(resolved.namespace, reason);
+      await this.recordOwnerTouched(resolved.namespace, reason, [name]);
     }
   }
 
@@ -268,11 +302,17 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
     const pendingLoaded = this.readPendingLoaded();
     if (pendingLoaded === undefined || pendingLoaded.size === 0) return;
     const infoByName = this.indexToolInfos();
+    const byOwner = new Map<string, string[]>();
     for (const name of pendingLoaded) {
       const resolved = this.resolveRegisteredOrObservedOwner(name, infoByName);
       if (resolved?.kind === 'owner') {
-        void this.recordOwnerTouched(resolved.namespace, 'tool_select_load');
+        const list = byOwner.get(resolved.namespace) ?? [];
+        list.push(name);
+        byOwner.set(resolved.namespace, list);
       }
+    }
+    for (const [owner, names] of byOwner) {
+      void this.recordOwnerTouched(owner, 'tool_select_load', names);
     }
   }
 
@@ -366,14 +406,17 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
     if (this.pendingCommits.size > 0) {
       await Promise.allSettled(this.pendingCommits.values());
     }
-    for (const [owner, reason] of Array.from(this.unconfirmedTouches)) {
-      await this.recordOwnerTouched(owner, reason);
+    for (const [owner, entry] of Array.from(this.unconfirmedTouches)) {
+      await this.recordOwnerTouched(owner, entry.reason, [...entry.toolNames]);
     }
     const initial = this.buildEvaluationSnapshot();
+    const existingResolved = new Set(initial.durableState.resolvedPluginTools ?? []);
     let committedAny = false;
     for (const [owner, reason] of initial.evidence.touches) {
-      if (initial.durableTouched.has(owner)) continue;
-      await this.recordOwnerTouched(owner, reason);
+      const ownerTools = initial.evidence.toolsByOwner.get(owner) ?? [];
+      const hasNewTool = ownerTools.some((name) => !existingResolved.has(name));
+      if (initial.durableTouched.has(owner) && !hasNewTool) continue;
+      await this.recordOwnerTouched(owner, reason, ownerTools);
       committedAny = true;
     }
     return committedAny ? this.buildEvaluationSnapshot() : initial;
@@ -405,7 +448,6 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
     };
     const rearm = context.isCompactionRearm === true || this.rearmPending;
     const retained = context.lastDisclosure ?? {};
-    const previous = rearm ? {} : retained;
     const next: PluginPromptSectionsDisclosure = {};
     const transientSkippedKeys = new Set<string>();
     const contributions = this.extensions.activePromptSections().filter((entry) => !untrusted || entry.hostTopology === false).toSorted((a, b) =>
@@ -431,20 +473,28 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
       if (rendered === undefined) {
         transientSkippedKeys.add(key);
         const kept = retained[key];
-        if (!rearm && kept !== undefined) next[key] = kept;
+        if (kept !== undefined) next[key] = kept;
         continue;
       }
       const body = rendered.trim();
       if (body.length === 0) continue;
       next[key] = { body, hostTopology: contribution.hostTopology !== false };
     }
-    if (disclosuresEqual(previous, next) && disclosuresEqual(retained, next)) {
-      if (transientSkippedKeys.size === 0) this.rearmPending = false;
+    const hasPendingRearmToEmit = Object.keys(next).some(
+      (key) => !transientSkippedKeys.has(key) && (rearm || this.pendingRearmKeys.has(key)),
+    );
+    if (!hasPendingRearmToEmit && disclosuresEqual(retained, next)) {
+      if (transientSkippedKeys.size === 0) {
+        this.rearmPending = false;
+        this.pendingRearmKeys.clear();
+      }
       return undefined;
     }
     const blocks: string[] = [];
     for (const key of Object.keys(next).toSorted(compareSectionKeys)) {
-      if (previous[key]?.body === next[key]!.body && previous[key]?.hostTopology === next[key]!.hostTopology) continue;
+      if (transientSkippedKeys.has(key)) continue;
+      const forceEmit = rearm || this.pendingRearmKeys.has(key);
+      if (!forceEmit && retained[key]?.body === next[key]!.body && retained[key]?.hostTopology === next[key]!.hostTopology) continue;
       const separator = key.indexOf('/');
       const pluginId = key.slice(0, separator);
       const sectionId = key.slice(separator + 1);
@@ -456,6 +506,12 @@ export class AgentExtensionPortService extends Service implements IAgentExtensio
       const pluginId = key.slice(0, separator);
       const sectionId = key.slice(separator + 1);
       blocks.push(`<plugin_prompt_section_removed plugin="${escapeXmlAttribute(pluginId)}" section="${escapeXmlAttribute(sectionId)}"/>`);
+    }
+    if (rearm) {
+      for (const key of transientSkippedKeys) this.pendingRearmKeys.add(key);
+    }
+    for (const key of Array.from(this.pendingRearmKeys)) {
+      if (!transientSkippedKeys.has(key)) this.pendingRearmKeys.delete(key);
     }
     if (blocks.length === 0) {
       if (transientSkippedKeys.size === 0) this.rearmPending = false;

@@ -30,7 +30,7 @@ import { profileActiveToolsKey, profileKey } from '#/agent/profile/profileOps';
 import { runtimeBindingKey } from '#/agent/runtimeBinding/runtimeBindingOps';
 import { skillKey } from '#/agent/skill/skillOps';
 import { taskKey } from '#/agent/task/taskOps';
-import { taskNotificationDeliveryKey } from '#/agent/task/taskService';
+import { taskCompactionReminderKey, taskNotificationDeliveryKey } from '#/agent/task/taskService';
 import { tokenCountingKey } from '#/agent/tokenCounting/tokenCountingOps';
 import { usageKey } from '#/agent/usage/usageOps';
 import { panelAccountingKey } from '#/agent/usage/panelAccounting';
@@ -85,6 +85,7 @@ export const BUILTIN_REPLAYABLE_STATE_KEYS: readonly ReplayableStateKey<any>[] =
   skillKey,
   taskKey,
   taskNotificationDeliveryKey,
+  taskCompactionReminderKey,
   tokenCountingKey,
   usageKey,
   panelAccountingKey,

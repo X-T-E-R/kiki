@@ -11,12 +11,14 @@ import { AsyncEmitter, Emitter, type Event } from '#/_base/event';
 import { toDisposable, type IDisposable } from '#/_base/di/lifecycle';
 import {
   analyzeInstructionCoverage,
+  classifyDiscoveredChain,
   instructionKey,
   instructionVersion,
   type InstructionAliasFile,
   type InstructionDisclosure,
   type InstructionFile,
 } from '#/agent/agentsMdReminder/instructionCoverage';
+import { AGENTS_MD_PLAIN_NAMES, dotKikiAgentsMdPath, instructionDirectories } from '#/agent/profile/context';
 import { IAgentsMdDiscoveryService } from '#/agent/agentsMdReminder/agentsMdDiscoveryService';
 import { IAgentContextInjectorService } from '#/agent/contextInjector/contextInjector';
 import { capabilityDeltaParts } from '#/agent/contextInjector/capabilityDelta';
@@ -383,6 +385,13 @@ export interface AuditCrossCheck {
   readonly matchesAudit: boolean;
 }
 
+export interface FixedTrajectoryPressureSummary {
+  readonly metrics: TrackMetrics;
+  readonly vetoForks: number;
+  readonly vetoRetryChecked: number;
+  readonly vetoRetryPassed: number;
+}
+
 export interface SessionReplayResult {
   readonly sessionKey: string;
   readonly sessionPrefix: string;
@@ -392,26 +401,52 @@ export interface SessionReplayResult {
   readonly guardrails: GuardrailCounters;
   readonly auditCrossCheck?: AuditCrossCheck;
   readonly trackO: TrackMetrics;
+  readonly trackOCommonPrefix?: TrackMetrics;
   readonly trackB: TrackMetrics;
+  readonly fixedTrajectoryPressure?: FixedTrajectoryPressureSummary;
   readonly domainEvidence: readonly DomainEvidenceRecord[];
   readonly divergenceSummary: {
     readonly vetoForks: number;
+    readonly stoppedAtVeto: boolean;
+    readonly vetoRetryChecked: number;
+    readonly vetoRetryPassed: number;
     readonly compactionAnchorRemaps: number;
     readonly firstDivergenceStep: number | null;
+    readonly firstDivergenceOrdinal: number | null;
     readonly obVariantDeltas: Readonly<Record<string, { readonly oCount: number; readonly bCount: number; readonly oChars: number; readonly bChars: number }>>;
   };
+  readonly finalHistoryMessages?: readonly ContextMessage[];
   readonly summaryDigest: string;
 }
 
 export interface ReplaySuiteReport {
-  readonly schemaVersion: 1;
+  readonly schemaVersion: 2;
   readonly headCommit: string;
   readonly sessionsRootLabel: string;
   readonly sessionsCount: number;
   readonly primaryCount: number;
   readonly secondaryCount: number;
   readonly deterministicVerified: boolean;
+  readonly deterministicScope: 'all' | 'subset' | 'none';
+  readonly deterministicVerifiedSessions: readonly string[];
   readonly totalsO: {
+    readonly loopSteps: number;
+    readonly compactions: number;
+    readonly totalInjections: number;
+    readonly totalInjectionsUtf16Chars: number;
+    readonly totalInjectionsUtf8Bytes: number;
+    readonly agentsMdCount: number;
+    readonly agentsMdChars: number;
+    readonly agentsMdSharePct: number;
+    readonly runtimeSnapshotFullCount: number;
+    readonly runtimeSnapshotMemOnlyCount: number;
+    readonly e5Count: number;
+    readonly steeringCount: number;
+    readonly sshCount: number;
+    readonly hookRuleCount: number;
+    readonly backgroundTaskStatusCount: number;
+  };
+  readonly totalsOCommonPrefix: {
     readonly loopSteps: number;
     readonly compactions: number;
     readonly totalInjections: number;
@@ -445,6 +480,31 @@ export interface ReplaySuiteReport {
     readonly hookRuleCount: number;
     readonly backgroundTaskStatusCount: number;
     readonly vetoForks: number;
+    readonly stoppedAtVetoCount: number;
+    readonly vetoRetryChecked: number;
+    readonly vetoRetryPassed: number;
+    readonly unapprovedWritePassCount: number;
+  };
+  readonly totalsFixedTrajectoryPressure?: {
+    readonly loopSteps: number;
+    readonly compactions: number;
+    readonly totalInjections: number;
+    readonly totalInjectionsUtf16Chars: number;
+    readonly totalInjectionsUtf8Bytes: number;
+    readonly agentsMdCount: number;
+    readonly agentsMdChars: number;
+    readonly agentsMdSharePct: number;
+    readonly runtimeSnapshotFullCount: number;
+    readonly runtimeSnapshotMemOnlyCount: number;
+    readonly e5Count: number;
+    readonly steeringCount: number;
+    readonly sshCount: number;
+    readonly hookRuleCount: number;
+    readonly backgroundTaskStatusCount: number;
+    readonly vetoForks: number;
+    readonly vetoRetryChecked: number;
+    readonly vetoRetryPassed: number;
+    readonly unapprovedWritePassCount: number;
   };
   readonly guardrailsTotal: GuardrailCounters;
   readonly sessions: readonly SessionReplayResult[];
@@ -1967,7 +2027,7 @@ class MetricsCollector {
 }
 
 /** Folds Track O (pure recorded facts in physical record order) over a normalized wire window. */
-export function foldTrackO(window: NormalizedWireWindow): TrackMetrics {
+export function foldTrackO(window: NormalizedWireWindow, stopBeforeOrdinal?: number): TrackMetrics {
   const collector = new MetricsCollector(
     'O',
     window.warmup.initialPathClass,
@@ -1981,6 +2041,7 @@ export function foldTrackO(window: NormalizedWireWindow): TrackMetrics {
   let pendingLogicalStepId: string | undefined;
 
   for (const item of window.windowRecords) {
+    if (stopBeforeOrdinal !== undefined && item.ordinal >= stopBeforeOrdinal) break;
     const rec = item.record;
     const time = typeof rec.time === 'number' ? rec.time : null;
     if (rec.type === 'turn.prompt') {
@@ -2089,6 +2150,30 @@ class InMemoryHistoricalFs implements IHostFileSystem {
       if (next === cur) break;
       cur = next;
     }
+  }
+
+  listSeededAgentsMdChain(
+    rootDir: string,
+    targetDir: string,
+  ): readonly { readonly path: string; readonly scope: string; readonly content: string }[] {
+    const dirs = instructionDirectories(normalize(rootDir), normalize(targetDir), this.pathClass);
+    const out: Array<{ readonly path: string; readonly scope: string; readonly content: string }> = [];
+    for (const dir of dirs) {
+      const dotKiki = normalize(dotKikiAgentsMdPath(dir));
+      const dotKikiHit = this.files.get(normalizePathKey(dotKiki, this.pathClass));
+      if (dotKikiHit !== undefined && dotKikiHit.content.trim().length > 0) {
+        out.push({ path: dotKikiHit.path, scope: dir, content: dotKikiHit.content.trim() });
+      }
+      for (const plainName of AGENTS_MD_PLAIN_NAMES) {
+        const plainPath = normalize(join(dir, plainName));
+        const plainHit = this.files.get(normalizePathKey(plainPath, this.pathClass));
+        if (plainHit !== undefined && plainHit.content.trim().length > 0) {
+          out.push({ path: plainHit.path, scope: dir, content: plainHit.content.trim() });
+          break;
+        }
+      }
+    }
+    return out;
   }
 
   private rejectWrite(op: string, targetPath?: string): never {
@@ -2388,8 +2473,13 @@ function createNoopAgentTask(info: AgentTaskInfo): {
   };
 }
 
+export type ReplayVetoPolicy = 'stop_at_veto' | 'fixed_trajectory_pressure';
+
 export interface TrackBOptions {
   readonly maxWindowRecords?: number;
+  readonly stopBeforeOrdinal?: number;
+  readonly vetoPolicy?: ReplayVetoPolicy;
+  readonly suppressWriteVetoForTest?: boolean;
   readonly scriptedSelectorAnswers?: ReadonlyMap<string, readonly MemorySelectorAnswer[]>;
   readonly initialMemoryEntries?: readonly (MemoryEntry & { readonly scope: MemoryScope })[];
   readonly steeringConfig?: {
@@ -2406,6 +2496,46 @@ export interface TrackBResult {
   readonly vetoForks: number;
   readonly compactionAnchorRemaps: number;
   readonly firstDivergenceStep: number | null;
+  readonly firstDivergenceOrdinal: number | null;
+  readonly stoppedAtVeto: boolean;
+  readonly vetoRetryChecked: number;
+  readonly vetoRetryPassed: number;
+  readonly finalHistoryMessages: readonly ContextMessage[];
+}
+
+function hasUncoveredRequiredInstruction(
+  writeFileAccesses: readonly Extract<ToolAccesses[number], { readonly kind: 'file' }>[],
+  historicalFs: InMemoryHistoricalFs,
+  cwd: string,
+  pathClass: 'posix' | 'win32',
+  history: readonly ContextMessage[],
+  rootSystemFiles: readonly InstructionFile[],
+  selfMutatedScopes: ReadonlySet<string>,
+): boolean {
+  const normCwd = normalize(cwd);
+  const cwdKey = normalizePathKey(normCwd, pathClass);
+  const coverage = analyzeInstructionCoverage(history, pathClass, rootSystemFiles);
+  for (const access of writeFileAccesses) {
+    const targetDir = normalize(access.recursive ? access.path : dirname(access.path));
+    const targetKey = normalizePathKey(targetDir, pathClass);
+    if (targetKey !== cwdKey && !targetKey.startsWith(`${cwdKey}/`)) continue;
+    const chain = historicalFs.listSeededAgentsMdChain(normCwd, targetDir).map((entry) => ({
+      pathClass,
+      file: {
+        path: entry.path,
+        scope: entry.scope,
+        runtimeId: 'local',
+        version: instructionVersion(entry.content),
+      },
+    }));
+    if (chain.length === 0) continue;
+    const actions = classifyDiscoveredChain(chain, coverage);
+    const hasBlocking = actions.some(
+      (action) => !selfMutatedScopes.has(normalizePathKey(action.item.file.scope, pathClass)),
+    );
+    if (hasBlocking) return true;
+  }
+  return false;
 }
 
 /** Runs Track B by feeding normalized historical frames into real DI-assembled engine services under strict zero-external guardrails. */
@@ -2687,9 +2817,16 @@ export async function runTrackB(
     window.warmup.initialTurnOrigin,
     window.warmup.initialCalledTools,
   );
+  const vetoPolicy: ReplayVetoPolicy = options.vetoPolicy ?? 'stop_at_veto';
   let vetoForks = 0;
   let compactionAnchorRemaps = 0;
   let firstDivergenceStep: number | null = null;
+  let firstDivergenceOrdinal: number | null = null;
+  let stoppedAtVeto = false;
+  let vetoRetryChecked = 0;
+  let vetoRetryPassed = 0;
+  let matchedMetricsBeforeIsolatedRetry: TrackMetrics | undefined;
+  const selfMutatedScopesOracle = new Set<string>();
   const activeTaskHandles = new Map<string, { readonly localId: string; readonly settle: (s: AgentTaskSettlement['status']) => void }>();
 
   try {
@@ -2829,7 +2966,7 @@ export async function runTrackB(
     let pendingLogicalStepId: string | undefined;
     let pendingAttempt = 1;
     let firstStepOfTurn = false;
-    let activeToolCalls = new Map<string, { readonly call: ToolCall; readonly args: unknown; readonly accesses: ToolAccesses; readonly vetoed: boolean }>();
+    let activeToolCalls = new Map<string, { readonly call: ToolCall; readonly args: unknown; readonly accesses: ToolAccesses; readonly vetoed: boolean; readonly vetoResult?: ExecutableToolResult }>();
     let pendingVetoRetryChecks: Array<{ readonly call: ToolCall; readonly args: unknown; readonly accesses: ToolAccesses }> = [];
     const signal = new AbortController().signal;
 
@@ -2849,6 +2986,7 @@ export async function runTrackB(
       : window.windowRecords.slice(0, options.maxWindowRecords);
 
     for (const item of recordsToProcess) {
+      if (options.stopBeforeOrdinal !== undefined && item.ordinal >= options.stopBeforeOrdinal) break;
       const rec = item.record;
       const time = typeof rec.time === 'number' ? rec.time : null;
 
@@ -3058,6 +3196,7 @@ export async function runTrackB(
           const stepId = `${logicalStepId}:a${pendingAttempt}`;
           collector.noteLoopStep(logicalStepId);
           const beforeCount = contextMemory.get().length;
+          selfMutatedScopesOracle.clear();
           await loop.hooks.onWillBeginStep.run({
             turnId: currentTurnId,
             step: currentStepInTurn,
@@ -3075,8 +3214,12 @@ export async function runTrackB(
             const checks = pendingVetoRetryChecks;
             pendingVetoRetryChecks = [];
             for (const check of checks) {
+              vetoRetryChecked += 1;
               const retryVeto = await replayExecutor.checkWillExecute(currentTurnId, check.call, check.args, check.accesses, signal);
-              if (retryVeto === undefined) collector.agentsMdVetoRetryPassCount += 1;
+              if (retryVeto === undefined) {
+                vetoRetryPassed += 1;
+                collector.agentsMdVetoRetryPassCount += 1;
+              }
             }
           }
 
@@ -3108,15 +3251,75 @@ export async function runTrackB(
               arguments: ev.args === undefined ? null : JSON.stringify(ev.args),
             };
             const accesses = inferToolAccesses(ev.name, ev.args, cwd);
-            const veto = await replayExecutor.checkWillExecute(currentTurnId, call, ev.args, accesses, signal);
+            const veto = options.suppressWriteVetoForTest === true
+              ? undefined
+              : await replayExecutor.checkWillExecute(currentTurnId, call, ev.args, accesses, signal);
             const vetoed = veto !== undefined;
+            if (!vetoed) {
+              const writeFileAccesses = accesses.filter(
+                (a): a is Extract<ToolAccesses[number], { readonly kind: 'file' }> =>
+                  a.kind === 'file' && a.workspaceRoot !== true && (a.operation === 'write' || a.operation === 'readwrite'),
+              );
+              if (
+                writeFileAccesses.length > 0 &&
+                hasUncoveredRequiredInstruction(
+                  writeFileAccesses,
+                  historicalFs,
+                  cwd,
+                  pathClass,
+                  contextMemory.get(),
+                  window.warmup.initialRootInstructionFiles,
+                  selfMutatedScopesOracle,
+                )
+              ) {
+                collector.agentsMdUnapprovedWritePassCount += 1;
+              }
+              for (const acc of writeFileAccesses) {
+                if (basename(acc.path).toLowerCase() === 'agents.md') {
+                  const dir = dirname(acc.path);
+                  const scope = basename(dir).toLowerCase() === '.kiki' ? dirname(dir) : dir;
+                  selfMutatedScopesOracle.add(normalizePathKey(scope, pathClass));
+                }
+              }
+            }
             if (vetoed) {
               collector.agentsMdVetoCount += 1;
               vetoForks += 1;
               firstDivergenceStep ??= collector.loopSteps;
+              firstDivergenceOrdinal ??= item.ordinal;
+              if (vetoPolicy === 'stop_at_veto') {
+                await replayExecutor.emitDidExecute(currentTurnId, call, ev.args, accesses, 'vetoed', veto, signal);
+                const projected = projector.project(contextMemory.get());
+                collector.projectedInjectionMessages = projected.filter((m) =>
+                  m.role === 'user' && m.content.some((p) => p.type === 'text' && p.text.startsWith('<system-reminder>')),
+                ).length;
+                vetoRetryChecked += 1;
+                const retryBeforeCount = contextMemory.get().length;
+                await loop.hooks.onWillBeginStep.run({
+                  turnId: currentTurnId,
+                  step: currentStepInTurn + 1,
+                  stepId: `isolated-veto-retry#${item.ordinal}:a1`,
+                  logicalStepId: `isolated-veto-retry#${item.ordinal}`,
+                  attempt: 1,
+                  firstStepOfTurn: false,
+                  signal,
+                });
+                const retryVeto = await replayExecutor.checkWillExecute(currentTurnId, call, ev.args, accesses, signal);
+                if (retryVeto === undefined) {
+                  vetoRetryPassed += 1;
+                  collector.agentsMdVetoRetryPassCount += 1;
+                }
+                const afterRetry = contextMemory.get();
+                if (afterRetry.length > retryBeforeCount) {
+                  stepE5ToolContexts.clear();
+                }
+                matchedMetricsBeforeIsolatedRetry = collector.finalize();
+                stoppedAtVeto = true;
+                break;
+              }
               pendingVetoRetryChecks.push({ call, args: ev.args, accesses });
             }
-            activeToolCalls.set(ev.toolCallId, { call, args: ev.args, accesses, vetoed });
+            activeToolCalls.set(ev.toolCallId, { call, args: ev.args, accesses, vetoed, vetoResult: veto });
           } else if (ev.type === 'tool.result') {
             const tracked = activeToolCalls.get(ev.toolCallId);
             if (tracked !== undefined) {
@@ -3127,13 +3330,15 @@ export async function runTrackB(
                   historicalFs.seedDir(f.scope);
                 }
               }
-              const toolRes: ExecutableToolResult = {
-                output: typeof ev.result.output === 'string' ? ev.result.output : [...ev.result.output] as ContentPart[],
-                isError: ev.result.isError,
-                note: ev.result.note,
-                runtimeId: ev.result.runtimeId,
-                fileRead: ev.result.fileRead,
-              };
+              const toolRes: ExecutableToolResult = tracked.vetoed && tracked.vetoResult !== undefined
+                ? tracked.vetoResult
+                : {
+                    output: typeof ev.result.output === 'string' ? ev.result.output : [...ev.result.output] as ContentPart[],
+                    isError: ev.result.isError,
+                    note: ev.result.note,
+                    runtimeId: ev.result.runtimeId,
+                    fileRead: ev.result.fileRead,
+                  };
               await replayExecutor.emitDidExecute(
                 currentTurnId,
                 tracked.call,
@@ -3143,6 +3348,10 @@ export async function runTrackB(
                 toolRes,
                 signal,
               );
+              if (tracked.vetoed) {
+                oShadowHistory.applyRecord(rec);
+                continue;
+              }
             }
           }
           await dispatcher.dispatch(new ContextAppendLoopEvent({ event: ev }));
@@ -3153,11 +3362,17 @@ export async function runTrackB(
     }
 
     assertGuardrailsZero(guardrails, `session=${window.spec.sessionPrefix} final`);
+    const finalHistoryMessages = [...contextMemory.get()];
     return {
-      metrics: collector.finalize(),
+      metrics: matchedMetricsBeforeIsolatedRetry ?? collector.finalize(),
       vetoForks,
       compactionAnchorRemaps,
       firstDivergenceStep,
+      firstDivergenceOrdinal,
+      stoppedAtVeto,
+      vetoRetryChecked,
+      vetoRetryPassed,
+      finalHistoryMessages,
     };
   } finally {
     for (const handle of activeTaskHandles.values()) handle.settle('killed');
@@ -3189,7 +3404,7 @@ function buildDomainEvidence(
       domain: 'agents_md',
       evidenceTier: vetoForks > 0 ? 'fork' : 'projection-only',
       inputGaps: [
-        'Historical filesystem tree outside disclosed AGENTS.md files is not persisted in wire.jsonl',
+        'Historical filesystem tree outside disclosed AGENTS.md files is not persisted in wire.jsonl; first known directory bodies are seeded from observed disclosures in the window',
         'Recorded tool args alone do not preserve exact resolved accesses for arbitrary shell/MCP writes',
       ],
       notes: `O count=${trackO.agentsMd.count} (${trackO.agentsMd.utf16CharsTotal}c), B count=${trackB.agentsMd.count} (${trackB.agentsMd.utf16CharsTotal}c), vetoForks=${vetoForks}`,
@@ -3208,35 +3423,37 @@ function buildDomainEvidence(
       evidenceTier: 'projection-only',
       inputGaps: [
         'Unemitted cold device/seat/phone inventories and external plugin IPC probe responses are not persisted in wire.jsonl',
-        'Wire only retains rendered section bodies when emitted; Track B replays those rendered bodies through real AgentExtensionPortService + ToolSelect',
+        'Replay uses a synthetic CUA/v42-only text-based takeover proxy renderer rather than production plugin slot execution',
       ],
       notes: `O msgs=${trackO.e5.messageCount} sections=${trackO.e5.sectionEmitCount}; B msgs=${trackB.e5.messageCount} sections=${trackB.e5.sectionEmitCount}`,
     },
     {
       domain: 'model_steering',
-      evidenceTier: trackO.steering.count === 0 && trackB.steering.count === 0 ? 'exact' : 'projection-only',
+      evidenceTier: 'projection-only',
       inputGaps: [
-        'Historical hot-switched cognition config.toml files and per-source steering overrides are inferred from wire disclosures/revisions',
+        'Historical hot-switched cognition config.toml files and per-source steering overrides are inferred from wire disclosures/revisions; zero events on both sides do not establish exactness',
       ],
     },
     {
       domain: 'ssh_hosts',
-      evidenceTier: trackO.ssh.count === 0 && trackB.ssh.count === 0 ? 'exact' : 'projection-only',
+      evidenceTier: 'projection-only',
       inputGaps: [
-        'Transient SSH lease cache probes between steps are not persisted in wire.jsonl; Track B replays recorded host records/targets without spawning ssh',
+        'Transient SSH lease cache probes between steps are not persisted in wire.jsonl; zero events on both sides do not establish exactness',
       ],
     },
     {
       domain: 'hook_rules',
-      evidenceTier: trackO.hooks.count === 0 && trackB.hooks.count === 0 ? 'exact' : 'projection-only',
+      evidenceTier: 'projection-only',
       inputGaps: [
-        'Full historical hooks.toml matchers/cadence definitions beyond observed hook_rule/* disclosures are not persisted in wire.jsonl',
+        'Full historical hooks.toml matchers/cadence definitions beyond observed hook_rule/* disclosures are not persisted in wire.jsonl; zero events on both sides do not establish exactness',
       ],
     },
     {
       domain: 'background_task_status',
-      evidenceTier: 'exact',
-      inputGaps: [],
+      evidenceTier: 'projection-only',
+      inputGaps: [
+        'Live external process and media recovery handles outside wire.jsonl are not persisted; zero events on both sides do not establish exactness',
+      ],
     },
     {
       domain: 'capability_delta',
@@ -3287,6 +3504,8 @@ export interface ReplayOptions {
   readonly headCommit?: string;
   readonly trackBOptions?: TrackBOptions;
   readonly isSyntheticExact?: boolean;
+  readonly includeFixedTrajectoryPressure?: boolean;
+  readonly includeFinalHistoryMessages?: boolean;
 }
 
 /** Runs end-to-end strictly read-only, zero-external-request Track O + Track B replay on a single pinned wire window. */
@@ -3299,12 +3518,33 @@ export async function replaySessionWindow(
     const normalized = await readPinnedWireWindow(spec, guardrails);
     const trackO = foldTrackO(normalized);
     const trackBResult = await runTrackB(normalized, guardrails, options.trackBOptions);
+    const commonPrefixCutoff =
+      options.trackBOptions?.stopBeforeOrdinal ??
+      (trackBResult.stoppedAtVeto ? (trackBResult.firstDivergenceOrdinal ?? undefined) : undefined);
+    const trackOCommonPrefix =
+      commonPrefixCutoff !== undefined ? foldTrackO(normalized, commonPrefixCutoff) : trackO;
+
+    let fixedTrajectoryPressure: FixedTrajectoryPressureSummary | undefined;
+    if (options.includeFixedTrajectoryPressure === true && trackBResult.stoppedAtVeto) {
+      const pressureResult = await runTrackB(normalized, guardrails, {
+        ...options.trackBOptions,
+        stopBeforeOrdinal: undefined,
+        vetoPolicy: 'fixed_trajectory_pressure',
+      });
+      fixedTrajectoryPressure = {
+        metrics: pressureResult.metrics,
+        vetoForks: pressureResult.vetoForks,
+        vetoRetryChecked: pressureResult.vetoRetryChecked,
+        vetoRetryPassed: pressureResult.vetoRetryPassed,
+      };
+    }
+
     assertGuardrailsZero(guardrails, `replaySessionWindow(${spec.sessionKey})`);
 
-    const allVariants = new Set([...Object.keys(trackO.byVariant), ...Object.keys(trackBResult.metrics.byVariant)]);
+    const allVariants = new Set([...Object.keys(trackOCommonPrefix.byVariant), ...Object.keys(trackBResult.metrics.byVariant)]);
     const obVariantDeltas: Record<string, { readonly oCount: number; readonly bCount: number; readonly oChars: number; readonly bChars: number }> = {};
     for (const v of [...allVariants].toSorted()) {
-      const o = trackO.byVariant[v];
+      const o = trackOCommonPrefix.byVariant[v];
       const b = trackBResult.metrics.byVariant[v];
       obVariantDeltas[v] = {
         oCount: o?.count ?? 0,
@@ -3315,7 +3555,7 @@ export async function replaySessionWindow(
     }
 
     const domainEvidence = buildDomainEvidence(
-      trackO,
+      trackOCommonPrefix,
       trackBResult.metrics,
       trackBResult.vetoForks,
       options.isSyntheticExact === true,
@@ -3326,9 +3566,16 @@ export async function replaySessionWindow(
       sessionKey: spec.sessionKey,
       windowSha256: normalized.integrity.windowSha256,
       trackO,
+      trackOCommonPrefix,
       trackB: trackBResult.metrics,
+      fixedTrajectoryPressure,
       vetoForks: trackBResult.vetoForks,
+      stoppedAtVeto: trackBResult.stoppedAtVeto,
+      vetoRetryChecked: trackBResult.vetoRetryChecked,
+      vetoRetryPassed: trackBResult.vetoRetryPassed,
       compactionAnchorRemaps: trackBResult.compactionAnchorRemaps,
+      firstDivergenceStep: trackBResult.firstDivergenceStep,
+      firstDivergenceOrdinal: trackBResult.firstDivergenceOrdinal,
     };
 
     return {
@@ -3340,14 +3587,21 @@ export async function replaySessionWindow(
       guardrails,
       auditCrossCheck,
       trackO,
+      trackOCommonPrefix,
       trackB: trackBResult.metrics,
+      ...(fixedTrajectoryPressure !== undefined ? { fixedTrajectoryPressure } : {}),
       domainEvidence,
       divergenceSummary: {
         vetoForks: trackBResult.vetoForks,
+        stoppedAtVeto: trackBResult.stoppedAtVeto,
+        vetoRetryChecked: trackBResult.vetoRetryChecked,
+        vetoRetryPassed: trackBResult.vetoRetryPassed,
         compactionAnchorRemaps: trackBResult.compactionAnchorRemaps,
         firstDivergenceStep: trackBResult.firstDivergenceStep,
+        firstDivergenceOrdinal: trackBResult.firstDivergenceOrdinal,
         obVariantDeltas,
       },
+      ...(options.includeFinalHistoryMessages === true ? { finalHistoryMessages: trackBResult.finalHistoryMessages } : {}),
       summaryDigest: computeSummaryDigest(summaryCore),
     };
   });
@@ -3359,6 +3613,9 @@ export interface SuiteReplayOptions {
   readonly headCommit: string;
   readonly sessionPrefixes?: readonly string[];
   readonly verifyDeterminismPrefix?: string;
+  readonly verifyDeterminismAll?: boolean;
+  readonly includeFixedTrajectoryPressure?: boolean;
+  readonly stopBeforeOrdinalsBySession?: Readonly<Record<string, number>>;
 }
 
 /** Runs the full real-session baseline suite across the 5 primary + 4 secondary frozen windows. */
@@ -3368,14 +3625,14 @@ export async function replayAuditSuite(options: SuiteReplayOptions): Promise<Rep
   const results: SessionReplayResult[] = [];
   const guardrailsTotal = createEmptyGuardrails();
 
-  for (const prefix of prefixes) {
+  const buildSpec = async (prefix: string): Promise<ReplayWindowSpec> => {
     const sessionKey = `session_${prefix}`;
     const auditRef = options.auditData[sessionKey];
     if (auditRef === undefined) {
       throw new Error(`Missing audit window metadata for ${sessionKey}`);
     }
     const wirePath = await resolveUniqueSessionWirePath(options.sessionsRoot, prefix);
-    const spec: ReplayWindowSpec = {
+    return {
       sessionKey,
       sessionPrefix: prefix,
       group: primarySet.has(prefix) ? 'primary' : 'secondary',
@@ -3384,7 +3641,16 @@ export async function replayAuditSuite(options: SuiteReplayOptions): Promise<Rep
       wirePath,
       auditRef,
     };
-    const res = await replaySessionWindow(spec, { headCommit: options.headCommit });
+  };
+
+  for (const prefix of prefixes) {
+    const spec = await buildSpec(prefix);
+    const stopBeforeOrdinal = options.stopBeforeOrdinalsBySession?.[prefix];
+    const res = await replaySessionWindow(spec, {
+      headCommit: options.headCommit,
+      includeFixedTrajectoryPressure: options.includeFixedTrajectoryPressure,
+      trackBOptions: stopBeforeOrdinal !== undefined ? { stopBeforeOrdinal } : undefined,
+    });
     results.push(res);
     guardrailsTotal.providerAttempts += res.guardrails.providerAttempts;
     guardrailsTotal.selectorTransportAttempts += res.guardrails.selectorTransportAttempts;
@@ -3394,25 +3660,36 @@ export async function replayAuditSuite(options: SuiteReplayOptions): Promise<Rep
   }
 
   let deterministicVerified = false;
-  if (options.verifyDeterminismPrefix !== undefined) {
-    const first = results.find((r) => r.sessionPrefix === options.verifyDeterminismPrefix);
-    if (first !== undefined) {
-      const auditRef = options.auditData[first.sessionKey]!;
-      const wirePath = await resolveUniqueSessionWirePath(options.sessionsRoot, first.sessionPrefix);
-      const second = await replaySessionWindow(
-        {
-          sessionKey: first.sessionKey,
-          sessionPrefix: first.sessionPrefix,
-          group: first.group,
-          logicalStart: auditRef.logical_start,
-          windowBytes: auditRef.window_bytes,
-          wirePath,
-          auditRef,
-        },
-        { headCommit: options.headCommit },
-      );
-      deterministicVerified = first.summaryDigest === second.summaryDigest;
+  let deterministicScope: 'all' | 'subset' | 'none' = 'none';
+  const deterministicVerifiedSessions: string[] = [];
+  const toVerify = options.verifyDeterminismAll === true
+    ? [...prefixes]
+    : options.verifyDeterminismPrefix !== undefined
+      ? [options.verifyDeterminismPrefix]
+      : [];
+  if (toVerify.length > 0) {
+    let allMatched = true;
+    for (const prefix of toVerify) {
+      const first = results.find((r) => r.sessionPrefix === prefix);
+      if (first === undefined) {
+        allMatched = false;
+        continue;
+      }
+      const spec = await buildSpec(prefix);
+      const stopBeforeOrdinal = options.stopBeforeOrdinalsBySession?.[prefix];
+      const second = await replaySessionWindow(spec, {
+        headCommit: options.headCommit,
+        includeFixedTrajectoryPressure: options.includeFixedTrajectoryPressure,
+        trackBOptions: stopBeforeOrdinal !== undefined ? { stopBeforeOrdinal } : undefined,
+      });
+      if (first.summaryDigest === second.summaryDigest) {
+        deterministicVerifiedSessions.push(prefix);
+      } else {
+        allMatched = false;
+      }
     }
+    deterministicVerified = allMatched && deterministicVerifiedSessions.length === toVerify.length;
+    deterministicScope = toVerify.length === prefixes.length ? 'all' : 'subset';
   }
 
   const sumTrack = (pick: (r: SessionReplayResult) => TrackMetrics) => {
@@ -3467,64 +3744,115 @@ export async function replayAuditSuite(options: SuiteReplayOptions): Promise<Rep
   };
 
   const totalsO = sumTrack((r) => r.trackO);
+  const totalsOCommonPrefix = sumTrack((r) => r.trackOCommonPrefix ?? r.trackO);
   const totalsBBase = sumTrack((r) => r.trackB);
   const vetoForks = results.reduce((acc, r) => acc + r.divergenceSummary.vetoForks, 0);
+  const stoppedAtVetoCount = results.filter((r) => r.divergenceSummary.stoppedAtVeto).length;
+  const vetoRetryChecked = results.reduce((acc, r) => acc + r.divergenceSummary.vetoRetryChecked, 0);
+  const vetoRetryPassed = results.reduce((acc, r) => acc + r.divergenceSummary.vetoRetryPassed, 0);
+  const unapprovedWritePassCount = results.reduce((acc, r) => acc + r.trackB.agentsMd.unapprovedWritePassCount, 0);
+
+  const hasPressure = options.includeFixedTrajectoryPressure === true;
+  const totalsFixedTrajectoryPressure = hasPressure
+    ? {
+        ...sumTrack((r) => r.fixedTrajectoryPressure?.metrics ?? r.trackB),
+        vetoForks: results.reduce((acc, r) => acc + (r.fixedTrajectoryPressure?.vetoForks ?? r.divergenceSummary.vetoForks), 0),
+        vetoRetryChecked: results.reduce((acc, r) => acc + (r.fixedTrajectoryPressure?.vetoRetryChecked ?? r.divergenceSummary.vetoRetryChecked), 0),
+        vetoRetryPassed: results.reduce((acc, r) => acc + (r.fixedTrajectoryPressure?.vetoRetryPassed ?? r.divergenceSummary.vetoRetryPassed), 0),
+        unapprovedWritePassCount: results.reduce(
+          (acc, r) => acc + (r.fixedTrajectoryPressure?.metrics.agentsMd.unapprovedWritePassCount ?? r.trackB.agentsMd.unapprovedWritePassCount),
+          0,
+        ),
+      }
+    : undefined;
 
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     headCommit: options.headCommit,
     sessionsRootLabel: basename(options.sessionsRoot),
     sessionsCount: results.length,
     primaryCount: results.filter((r) => r.group === 'primary').length,
     secondaryCount: results.filter((r) => r.group === 'secondary').length,
     deterministicVerified,
+    deterministicScope,
+    deterministicVerifiedSessions,
     totalsO,
-    totalsB: { ...totalsBBase, vetoForks },
+    totalsOCommonPrefix,
+    totalsB: {
+      ...totalsBBase,
+      vetoForks,
+      stoppedAtVetoCount,
+      vetoRetryChecked,
+      vetoRetryPassed,
+      unapprovedWritePassCount,
+    },
+    ...(totalsFixedTrajectoryPressure !== undefined ? { totalsFixedTrajectoryPressure } : {}),
     guardrailsTotal,
     sessions: results,
   };
 }
 
-/** Formats a concise Markdown summary report for the frozen Track O + Track B baseline ledger. */
+/** Formats a concise Markdown summary report for the frozen Track O + Track B/C replay ledger. */
 export function formatBaselineMarkdown(report: ReplaySuiteReport): string {
+  const detText = report.deterministicVerified
+    ? `PASS (${report.deterministicScope}: ${report.deterministicVerifiedSessions.length}/${report.sessionsCount} 窗 summaryDigest 逐字节一致)`
+    : report.deterministicScope === 'none'
+      ? 'NOT_RUN'
+      : `FAIL (${report.deterministicVerifiedSessions.length}/${report.sessionsCount})`;
   const lines: string[] = [
-    '# 离线零请求重放基线账本（Track O 与固定 HEAD 基线 B）',
+    '# 离线零请求重放账本（Track O 与服务重算 matched-prefix / pressure 分列）',
     '',
-    `- 固定基线提交：\`${report.headCommit}\``,
+    `- 提交：\`${report.headCommit}\``,
     `- 窗口范围：${report.primaryCount} 条主线程 + ${report.secondaryCount} 条补充线程（共 ${report.sessionsCount} 窗，与 \`wire_injection_audit.json\` 逻辑区间严格对齐）`,
-    `- 确定性复验：\`${report.deterministicVerified ? 'PASS (summaryDigest 逐字节一致)' : 'NOT_RUN'}\``,
+    `- 确定性复验：\`${detText}\``,
     `- 零外部请求护栏：\`providerAttempts=${report.guardrailsTotal.providerAttempts}, selectorTransportAttempts=${report.guardrailsTotal.selectorTransportAttempts}, toolSideEffects=${report.guardrailsTotal.toolSideEffects}, networkAttempts=${report.guardrailsTotal.networkAttempts}, readOnlyViolations=${report.guardrailsTotal.readOnlyViolations}\``,
     '',
-    '## 1. 全九窗总账（Track O 观察线 vs Track B 固定 HEAD 服务重算）',
+    '## 1. 成对共同前缀总账（遇写前 veto 即停分叉，隔离无副作用重试核验）',
     '',
-    '| 指标 | Track O（历史观察线） | Track B（基线服务重算） |',
-    '| --- | ---: | ---: |',
-    `| loop 步数 | ${report.totalsO.loopSteps} | ${report.totalsB.loopSteps} |`,
-    `| 压缩次数 | ${report.totalsO.compactions} | ${report.totalsB.compactions} |`,
-    `| 注入总条数 | ${report.totalsO.totalInjections} | ${report.totalsB.totalInjections} |`,
-    `| 注入总 UTF-16 字符 | ${report.totalsO.totalInjectionsUtf16Chars.toLocaleString('en-US')} | ${report.totalsB.totalInjectionsUtf16Chars.toLocaleString('en-US')} |`,
-    `| 注入总 UTF-8 字节 | ${report.totalsO.totalInjectionsUtf8Bytes.toLocaleString('en-US')} | ${report.totalsB.totalInjectionsUtf8Bytes.toLocaleString('en-US')} |`,
-    `| agents_md 条数 / 字符 / 占比 | ${report.totalsO.agentsMdCount} / ${report.totalsO.agentsMdChars.toLocaleString('en-US')}c (${report.totalsO.agentsMdSharePct}%) | ${report.totalsB.agentsMdCount} / ${report.totalsB.agentsMdChars.toLocaleString('en-US')}c (${report.totalsB.agentsMdSharePct}%) |`,
-    `| runtime_snapshot FULL / mem-only | ${report.totalsO.runtimeSnapshotFullCount} / ${report.totalsO.runtimeSnapshotMemOnlyCount} | ${report.totalsB.runtimeSnapshotFullCount} / ${report.totalsB.runtimeSnapshotMemOnlyCount} |`,
-    `| E5 (plugin_prompt_sections) 条数 | ${report.totalsO.e5Count} | ${report.totalsB.e5Count} |`,
-    `| model_steering 条数 | ${report.totalsO.steeringCount} | ${report.totalsB.steeringCount} |`,
-    `| ssh_hosts 条数 | ${report.totalsO.sshCount} | ${report.totalsB.sshCount} |`,
-    `| hook_rule/* 条数 | ${report.totalsO.hookRuleCount} | ${report.totalsB.hookRuleCount} |`,
-    `| background_task_status 条数 | ${report.totalsO.backgroundTaskStatusCount} | ${report.totalsB.backgroundTaskStatusCount} |`,
-    `| Track B 写前 veto 分叉数 | - | ${report.totalsB.vetoForks} |`,
-    '',
-    '## 2. 分线程明细（含完整性、W 对账与核心域）',
-    '',
-    '| 线程 | 分组 | 逻辑区间 | SHA256(前12) | W对账 | O 步/压/注 | O 字符 | O agents_md(条/字符/峰/重发full) | O mem(FULL/memOnly/adj/reuse) | O E5/Steer/SSH/Hook/Bg | B 注/字符/agents_md/FULL/E5/veto |',
-    '| --- | --- | --- | --- | --- | --- | ---: | --- | --- | --- | --- |',
+    '| 指标 | Track O（同前缀观察线） | 服务重算（matched-prefix） | Track O（全窗参照） |',
+    '| --- | ---: | ---: | ---: |',
+    `| loop 步数 | ${report.totalsOCommonPrefix.loopSteps} | ${report.totalsB.loopSteps} | ${report.totalsO.loopSteps} |`,
+    `| 压缩次数 | ${report.totalsOCommonPrefix.compactions} | ${report.totalsB.compactions} | ${report.totalsO.compactions} |`,
+    `| 注入总条数 | ${report.totalsOCommonPrefix.totalInjections} | ${report.totalsB.totalInjections} | ${report.totalsO.totalInjections} |`,
+    `| 注入总 UTF-16 字符 | ${report.totalsOCommonPrefix.totalInjectionsUtf16Chars.toLocaleString('en-US')} | ${report.totalsB.totalInjectionsUtf16Chars.toLocaleString('en-US')} | ${report.totalsO.totalInjectionsUtf16Chars.toLocaleString('en-US')} |`,
+    `| 注入总 UTF-8 字节 | ${report.totalsOCommonPrefix.totalInjectionsUtf8Bytes.toLocaleString('en-US')} | ${report.totalsB.totalInjectionsUtf8Bytes.toLocaleString('en-US')} | ${report.totalsO.totalInjectionsUtf8Bytes.toLocaleString('en-US')} |`,
+    `| agents_md 条数 / 字符 / 占比 | ${report.totalsOCommonPrefix.agentsMdCount} / ${report.totalsOCommonPrefix.agentsMdChars.toLocaleString('en-US')}c (${report.totalsOCommonPrefix.agentsMdSharePct}%) | ${report.totalsB.agentsMdCount} / ${report.totalsB.agentsMdChars.toLocaleString('en-US')}c (${report.totalsB.agentsMdSharePct}%) | ${report.totalsO.agentsMdCount} / ${report.totalsO.agentsMdChars.toLocaleString('en-US')}c (${report.totalsO.agentsMdSharePct}%) |`,
+    `| runtime_snapshot FULL / mem-only | ${report.totalsOCommonPrefix.runtimeSnapshotFullCount} / ${report.totalsOCommonPrefix.runtimeSnapshotMemOnlyCount} | ${report.totalsB.runtimeSnapshotFullCount} / ${report.totalsB.runtimeSnapshotMemOnlyCount} | ${report.totalsO.runtimeSnapshotFullCount} / ${report.totalsO.runtimeSnapshotMemOnlyCount} |`,
+    `| E5 (plugin_prompt_sections) 条数 | ${report.totalsOCommonPrefix.e5Count} | ${report.totalsB.e5Count} | ${report.totalsO.e5Count} |`,
+    `| model_steering 条数 | ${report.totalsOCommonPrefix.steeringCount} | ${report.totalsB.steeringCount} | ${report.totalsO.steeringCount} |`,
+    `| ssh_hosts 条数 | ${report.totalsOCommonPrefix.sshCount} | ${report.totalsB.sshCount} | ${report.totalsO.sshCount} |`,
+    `| hook_rule/* 条数 | ${report.totalsOCommonPrefix.hookRuleCount} | ${report.totalsB.hookRuleCount} | ${report.totalsO.hookRuleCount} |`,
+    `| background_task_status 条数 | ${report.totalsOCommonPrefix.backgroundTaskStatusCount} | ${report.totalsB.backgroundTaskStatusCount} | ${report.totalsO.backgroundTaskStatusCount} |`,
+    `| 写前 veto 停叉窗数 / 总拦截 / 隔离重试放行 | - | ${report.totalsB.stoppedAtVetoCount} / ${report.totalsB.vetoForks} / ${report.totalsB.vetoRetryPassed}/${report.totalsB.vetoRetryChecked} | - |`,
+    `| 独立未覆盖写入放行计数 (unapprovedWritePassCount) | - | ${report.totalsB.unapprovedWritePassCount} | - |`,
   ];
+
+  if (report.totalsFixedTrajectoryPressure !== undefined) {
+    const p = report.totalsFixedTrajectoryPressure;
+    lines.push(
+      '',
+      '### 固定轨迹压力推演（非成对前缀，仅供全窗注入压力参考）',
+      '',
+      `- 全窗 loop 步数：${p.loopSteps}；总注入：${p.totalInjections} 条 / ${p.totalInjectionsUtf16Chars.toLocaleString('en-US')} UTF-16 字符；agents_md：${p.agentsMdCount} 条 / ${p.agentsMdChars.toLocaleString('en-US')}c (${p.agentsMdSharePct}%)；总 veto：${p.vetoForks}（隔离重试放行 ${p.vetoRetryPassed}/${p.vetoRetryChecked}）；unapprovedWritePassCount=${p.unapprovedWritePassCount}`,
+    );
+  }
+
+  lines.push(
+    '',
+    '## 2. 分线程明细（含完整性、W 对账、停叉点与核心域）',
+    '',
+    '| 线程 | 分组 | 逻辑区间 | SHA256(前12) | W对账 | O(全窗) 步/压/注 | 停叉步 | 前缀 O→重算 agents_md(字符) | 重算 注/字符/FULL/E5 | veto/重试/未授权写 |',
+    '| --- | --- | --- | --- | --- | --- | ---: | --- | --- | --- |',
+  );
 
   for (const s of report.sessions) {
     const o = s.trackO;
+    const op = s.trackOCommonPrefix ?? o;
     const b = s.trackB;
     const wStatus = s.auditCrossCheck === undefined ? 'N/A' : s.auditCrossCheck.matchesAudit ? 'MATCH' : `DIFF(O=${o.totalInjections}/W=${s.auditCrossCheck.auditInjections})`;
+    const divStep = s.divergenceSummary.firstDivergenceStep === null ? '-' : String(s.divergenceSummary.firstDivergenceStep);
     lines.push(
-      `| \`${s.sessionPrefix}\` | ${s.group} | \`${s.integrity.logicalStart}+${s.integrity.windowEnd - s.integrity.logicalStart}\` | \`${s.integrity.windowSha256.slice(0, 12)}\` | ${wStatus} | ${o.loopSteps}/${o.compactions}/${o.totalInjections} | ${o.totalInjectionsUtf16Chars.toLocaleString('en-US')} | ${o.agentsMd.count}/${o.agentsMd.utf16CharsTotal.toLocaleString('en-US')}c/${o.agentsMd.peakSingleStepChars.toLocaleString('en-US')}c/${o.agentsMd.duplicateFullCount} | ${o.memory.runtimeSnapshotFullCount}/${o.memory.runtimeSnapshotMemOnlyCount}/${o.memory.adjacentMemOnlyPairs}/${o.memory.reusedCompleteUnitEvents} | ${o.e5.messageCount}/${o.steering.count}/${o.ssh.count}/${o.hooks.count}/${o.backgroundTasks.count} | ${b.totalInjections}/${b.totalInjectionsUtf16Chars.toLocaleString('en-US')}c/${b.agentsMd.count}(${b.agentsMd.utf16CharsTotal.toLocaleString('en-US')}c)/${b.memory.runtimeSnapshotFullCount}/${b.e5.messageCount}/${s.divergenceSummary.vetoForks} |`,
+      `| \`${s.sessionPrefix}\` | ${s.group} | \`${s.integrity.logicalStart}+${s.integrity.windowEnd - s.integrity.logicalStart}\` | \`${s.integrity.windowSha256.slice(0, 12)}\` | ${wStatus} | ${o.loopSteps}/${o.compactions}/${o.totalInjections} | ${divStep} | ${op.agentsMd.utf16CharsTotal.toLocaleString('en-US')}c → ${b.agentsMd.utf16CharsTotal.toLocaleString('en-US')}c | ${b.totalInjections}/${b.totalInjectionsUtf16Chars.toLocaleString('en-US')}c/${b.memory.runtimeSnapshotFullCount}/${b.e5.messageCount} | ${s.divergenceSummary.vetoForks} / ${s.divergenceSummary.vetoRetryPassed}/${s.divergenceSummary.vetoRetryChecked} / ${b.agentsMd.unapprovedWritePassCount} |`,
     );
   }
 
@@ -3553,12 +3881,29 @@ export function formatBaselineMarkdown(report: ReplaySuiteReport): string {
     lines.push('');
   }
 
-  lines.push('## 4. 按域证据档与输入缺口（规格 §6.3）', '');
-  const sampleEvidence = report.sessions[0]?.domainEvidence ?? [];
-  lines.push('| 域 | 真实离线重放证据档 | 输入缺口说明 |');
+  lines.push('## 4. 按域证据档统计与输入缺口（规格 §6.3）', '');
+  const tierCountsByDomain = new Map<string, Map<EvidenceTier, number>>();
+  const sampleGapsByDomain = new Map<string, readonly string[]>();
+  for (const s of report.sessions) {
+    for (const ev of s.domainEvidence) {
+      let counts = tierCountsByDomain.get(ev.domain);
+      if (counts === undefined) {
+        counts = new Map<EvidenceTier, number>();
+        tierCountsByDomain.set(ev.domain, counts);
+      }
+      counts.set(ev.evidenceTier, (counts.get(ev.evidenceTier) ?? 0) + 1);
+      if (!sampleGapsByDomain.has(ev.domain)) sampleGapsByDomain.set(ev.domain, ev.inputGaps);
+    }
+  }
+  lines.push('| 域 | 全部窗口证据档分布 | 输入缺口说明 |');
   lines.push('| --- | --- | --- |');
-  for (const ev of sampleEvidence) {
-    lines.push(`| \`${ev.domain}\` | \`${ev.evidenceTier}\` | ${ev.inputGaps.length === 0 ? '无（wire 中事实齐全）' : ev.inputGaps.join('；')} |`);
+  for (const [domain, counts] of tierCountsByDomain) {
+    const breakdown = (['exact', 'fork', 'projection-only', 'unknown'] as const)
+      .filter((tier) => (counts.get(tier) ?? 0) > 0)
+      .map((tier) => `${counts.get(tier)} ${tier}`)
+      .join(' + ');
+    const gaps = sampleGapsByDomain.get(domain) ?? [];
+    lines.push(`| \`${domain}\` | ${breakdown} | ${gaps.length === 0 ? '无（合成 exact 场景）' : gaps.join('；')} |`);
   }
   lines.push('');
   return lines.join('\n');

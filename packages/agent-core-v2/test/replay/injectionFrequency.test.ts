@@ -22,7 +22,10 @@ import {
   type WireAuditEntryRef,
 } from './injectionFrequencyReplay';
 
-function makeSyntheticWireRecords(cwd: string): {
+function makeSyntheticWireRecords(
+  cwd: string,
+  options: { readonly includeUncoveredWrite?: boolean } = {},
+): {
   readonly warmupLines: readonly string[];
   readonly windowLines: readonly string[];
 } {
@@ -265,26 +268,30 @@ function makeSyntheticWireRecords(cwd: string): {
         result: { output: 'export const x = 1;' },
       },
     },
-    {
-      type: 'context.append_loop_event',
-      time: 1797200010850,
-      event: {
-        type: 'tool.call',
-        stepUuid: 's1',
-        toolCallId: 'tc-write-sub',
-        name: 'Write',
-        args: { path: join(subDir, 'out.ts'), content: 'export const y = 2;\n' },
-      },
-    },
-    {
-      type: 'context.append_loop_event',
-      time: 1797200010880,
-      event: {
-        type: 'tool.result',
-        toolCallId: 'tc-write-sub',
-        result: { output: 'written' },
-      },
-    },
+    ...(options.includeUncoveredWrite === true
+      ? [
+          {
+            type: 'context.append_loop_event',
+            time: 1797200010850,
+            event: {
+              type: 'tool.call',
+              stepUuid: 's1',
+              toolCallId: 'tc-write-sub',
+              name: 'Write',
+              args: { path: join(subDir, 'out.ts'), content: 'export const y = 2;\n' },
+            },
+          },
+          {
+            type: 'context.append_loop_event',
+            time: 1797200010880,
+            event: {
+              type: 'tool.result',
+              toolCallId: 'tc-write-sub',
+              result: { output: 'RECORDED_WRITE_SUCCESS_MARKER_MUST_NOT_ENTER' },
+            },
+          },
+        ]
+      : []),
     {
       type: 'context.append_loop_event',
       time: 1797200010900,
@@ -377,7 +384,7 @@ function makeSyntheticWireRecords(cwd: string): {
     {
       type: 'context.append_loop_event',
       time: 1797200011550,
-      event: { type: 'content.part', stepUuid: 's2', part: { type: 'text', text: 'Done reading.' } },
+      event: { type: 'content.part', stepUuid: 's2', part: { type: 'text', text: 'DEPENDENT_POST_WRITE_EVENT_MUST_NOT_ENTER' } },
     },
     {
       type: 'context.append_loop_event',
@@ -611,8 +618,98 @@ describe('offline zero-request injection frequency replay harness', () => {
     }
   }, 30_000);
 
+  it('R1: stops matched-prefix fork at write veto without folding recorded success or dependent events, runs isolated no-op retry, and independently measures unapprovedWritePassCount', async () => {
+    const dir = await createTestTempDir();
+    try {
+      const wirePath = join(dir, 'agents', 'main', 'wire.jsonl');
+      await mkdir(dirname(wirePath), { recursive: true });
+      const { warmupLines, windowLines } = makeSyntheticWireRecords('/synthetic/ws', { includeUncoveredWrite: true });
+      const warmupBytes = Buffer.byteLength(warmupLines.join(''), 'utf8');
+      const windowBytes = Buffer.byteLength(windowLines.join(''), 'utf8');
+      await writeFile(wirePath, warmupLines.join('') + windowLines.join(''), 'utf8');
+
+      const spec = {
+        sessionKey: 'session_veto001',
+        sessionPrefix: 'veto001',
+        group: 'primary' as const,
+        logicalStart: warmupBytes,
+        windowBytes,
+        wirePath,
+      };
+
+      const vetoRun = await replaySessionWindow(spec, {
+        headCommit: 'synthetic',
+        includeFinalHistoryMessages: true,
+        includeFixedTrajectoryPressure: true,
+      });
+
+      expect(vetoRun.divergenceSummary.stoppedAtVeto).toBe(true);
+      expect(vetoRun.divergenceSummary.vetoForks).toBe(1);
+      expect(vetoRun.divergenceSummary.firstDivergenceStep).toBe(1);
+      expect(vetoRun.divergenceSummary.vetoRetryChecked).toBe(1);
+      expect(vetoRun.divergenceSummary.vetoRetryPassed).toBe(1);
+      expect(vetoRun.trackB.loopSteps).toBe(1);
+      expect(vetoRun.trackOCommonPrefix?.loopSteps).toBe(1);
+      expect(vetoRun.trackB.agentsMd.vetoCount).toBe(1);
+      expect(vetoRun.trackB.agentsMd.vetoRetryPassCount).toBe(1);
+      expect(vetoRun.trackB.agentsMd.unapprovedWritePassCount).toBe(0);
+      expect(vetoRun.fixedTrajectoryPressure?.metrics.loopSteps).toBe(3);
+
+      const serializedHistory = JSON.stringify(vetoRun.finalHistoryMessages ?? []);
+      expect(serializedHistory).not.toContain('RECORDED_WRITE_SUCCESS_MARKER_MUST_NOT_ENTER');
+      expect(serializedHistory).not.toContain('DEPENDENT_POST_WRITE_EVENT_MUST_NOT_ENTER');
+
+      const bypassRun = await replaySessionWindow(spec, {
+        headCommit: 'synthetic',
+        trackBOptions: { suppressWriteVetoForTest: true },
+      });
+      expect(bypassRun.divergenceSummary.stoppedAtVeto).toBe(false);
+      expect(bypassRun.trackB.agentsMd.unapprovedWritePassCount).toBe(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('R2: never marks non-synthetic real windows as exact even when zero events occur on both sides', async () => {
+    const dir = await createTestTempDir();
+    try {
+      const wirePath = join(dir, 'agents', 'main', 'wire.jsonl');
+      await mkdir(dirname(wirePath), { recursive: true });
+      const minimalRecords: WireRecord[] = [
+        { type: 'metadata', protocol_version: '1.6', created_at: 1797200000000 },
+        { type: 'turn.prompt', turnId: 1, origin: { kind: 'user' }, time: 1797200010000 },
+        {
+          type: 'context.append_message',
+          time: 1797200010100,
+          message: { role: 'user', content: [{ type: 'text', text: 'hello' }], toolCalls: [], origin: { kind: 'user' } },
+        },
+        { type: 'llm.request', kind: 'loop', turnStep: 1, time: 1797200010200 },
+        { type: 'turn.ended', turnId: 1, reason: 'completed', time: 1797200010300 },
+      ];
+      const raw = minimalRecords.map((r) => `${JSON.stringify(r)}\n`).join('');
+      await writeFile(wirePath, raw, 'utf8');
+
+      const res = await replaySessionWindow(
+        {
+          sessionKey: 'session_realgrade',
+          sessionPrefix: 'realgrade',
+          group: 'secondary',
+          logicalStart: 0,
+          windowBytes: Buffer.byteLength(raw, 'utf8'),
+          wirePath,
+        },
+        { headCommit: 'real-check', isSyntheticExact: false },
+      );
+
+      expect(res.domainEvidence.every((ev) => ev.evidenceTier === 'projection-only')).toBe(true);
+      expect(res.domainEvidence.some((ev) => ev.evidenceTier === 'exact')).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   it.runIf(process.env['KIKI_REPLAY_SESSIONS_ROOT'] !== undefined)(
-    'runs real frozen 5+4 session baseline B replay on demand via environment variables',
+    'runs real frozen 5+4 session replay on demand via environment variables',
     async () => {
       const sessionsRoot = process.env['KIKI_REPLAY_SESSIONS_ROOT']!;
       const auditPath = process.env['KIKI_REPLAY_AUDIT_JSON']
@@ -622,19 +719,26 @@ describe('offline zero-request injection frequency replay harness', () => {
       const sessionPrefixes = selectedRaw !== undefined && selectedRaw.trim().length > 0
         ? selectedRaw.split(',').map((s) => s.trim()).filter(Boolean)
         : [...ALL_SESSIONS];
+      const stopBeforeRaw = process.env['KIKI_REPLAY_STOP_BEFORE_ORDINALS_JSON'];
+      const stopBeforeOrdinalsBySession = stopBeforeRaw !== undefined && stopBeforeRaw.trim().length > 0
+        ? (JSON.parse(stopBeforeRaw) as Record<string, number>)
+        : undefined;
+      const verifyDeterminismAll = process.env['KIKI_REPLAY_VERIFY_DETERMINISM_ALL'] !== '0';
 
       const auditData = JSON.parse(await readFile(auditPath, 'utf8')) as Record<string, WireAuditEntryRef>;
-      const verifyDeterminismPrefix = sessionPrefixes.includes('b3269324') ? 'b3269324' : sessionPrefixes[0];
       const report = await replayAuditSuite({
         sessionsRoot,
         auditData,
         headCommit,
         sessionPrefixes,
-        verifyDeterminismPrefix,
+        verifyDeterminismAll,
+        includeFixedTrajectoryPressure: true,
+        stopBeforeOrdinalsBySession,
       });
 
       expect(report.sessions.length).toBe(sessionPrefixes.length);
       expect(report.deterministicVerified).toBe(true);
+      expect(report.deterministicScope).toBe(verifyDeterminismAll ? 'all' : 'none');
       expect(report.guardrailsTotal).toEqual({
         providerAttempts: 0,
         selectorTransportAttempts: 0,
@@ -645,7 +749,8 @@ describe('offline zero-request injection frequency replay harness', () => {
       for (const session of report.sessions) {
         expect(session.integrity.integrityOk).toBe(true);
         expect(session.trackO.loopSteps).toBeGreaterThan(0);
-        expect(session.trackB.loopSteps).toBe(session.trackO.loopSteps);
+        expect(session.trackB.loopSteps).toBe((session.trackOCommonPrefix ?? session.trackO).loopSteps);
+        expect(session.domainEvidence.some((ev) => ev.evidenceTier === 'exact')).toBe(false);
       }
 
       const outJson = process.env['KIKI_REPLAY_OUTPUT_JSON'];

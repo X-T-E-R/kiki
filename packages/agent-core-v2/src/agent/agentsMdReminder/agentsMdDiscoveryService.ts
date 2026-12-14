@@ -7,6 +7,7 @@ import { createDecorator, type ServiceIdentifier } from '#/_base/di/instantiatio
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { LifecycleScope } from '#/app/scopes';
 import { AGENTS_MD_PLAIN_NAMES, dotKikiAgentsMdPath, findProjectRoot, instructionDirectories } from '#/agent/profile/context';
+import { HostFsError, OsFsErrors } from '#/os/interface/hostFsErrors';
 import type { HostDirEntry, IHostFileSystem } from '#/os/interface/hostFileSystem';
 import type { Runtime, RuntimeLease } from '#/runtime/runtime';
 
@@ -57,7 +58,7 @@ export interface DirectoryCacheState {
 export interface IAgentsMdDiscoveryService {
   readonly _serviceBrand: undefined;
 
-  discover(lease: RuntimeLease, targetDir: string, boundary?: string): Promise<readonly string[]>;
+  discover(lease: RuntimeLease, targetDir: string, boundary?: string, fresh?: boolean): Promise<readonly string[]>;
   invalidate(runtime: Runtime, directory: string): void;
   resolveRealPath?(lease: RuntimeLease, directory: string): Promise<string>;
   directoryCacheState?(runtime: Runtime, directory: string): DirectoryCacheState;
@@ -77,7 +78,7 @@ export class AgentsMdDiscoveryService implements IAgentsMdDiscoveryService {
     private readonly maxWatchers = MAX_DIRECTORY_WATCHERS,
   ) {}
 
-  async discover(lease: RuntimeLease, workspaceDir: string, boundary?: string): Promise<readonly string[]> {
+  async discover(lease: RuntimeLease, workspaceDir: string, boundary?: string, fresh = false): Promise<readonly string[]> {
     const runtime = lease.runtime;
     const fs = runtime.fs;
     if (fs === undefined) return [];
@@ -89,7 +90,7 @@ export class AgentsMdDiscoveryService implements IAgentsMdDiscoveryService {
       runtime.environment.pathClass,
     );
     const directories = instructionDirectories(projectRoot, workspaceDir, runtime.environment.pathClass);
-    const paths = await Promise.all(directories.map((directory) => this.discoverDirectory(lease, cache, directory)));
+    const paths = await Promise.all(directories.map((directory) => this.discoverDirectory(lease, cache, directory, fresh)));
     return [...new Set(paths.flat())];
   }
 
@@ -166,17 +167,23 @@ export class AgentsMdDiscoveryService implements IAgentsMdDiscoveryService {
     lease: RuntimeLease,
     cache: RuntimeCache,
     directory: string,
+    fresh = false,
   ): Promise<readonly string[]> {
     const pathClass = lease.runtime.environment.pathClass;
     const key = pathKey(directory, pathClass);
     const cached = cache.directories.get(key);
-    if (cached !== undefined && cached.expiresAt > this.now()) return cached.paths;
-    const currentFlight = cache.directoryFlights.get(key);
-    if (currentFlight !== undefined) return currentFlight;
-    const flight = this.scanStableDirectory(lease, cache, normalize(directory), key).finally(() => {
+    const now = this.now();
+    if (!fresh && cached !== undefined && cached.expiresAt > now) return cached.paths;
+    if (!fresh) {
+      const currentFlight = cache.directoryFlights.get(key);
+      if (currentFlight !== undefined) return currentFlight;
+    }
+    const hadCached = cached !== undefined;
+    const bumpRevision = hadCached && (fresh || cached.expiresAt <= now);
+    const flight = this.scanStableDirectory(lease, cache, normalize(directory), key, bumpRevision).finally(() => {
       if (cache.directoryFlights.get(key) === flight) cache.directoryFlights.delete(key);
     });
-    cache.directoryFlights.set(key, flight);
+    if (!fresh) cache.directoryFlights.set(key, flight);
     return flight;
   }
 
@@ -185,12 +192,14 @@ export class AgentsMdDiscoveryService implements IAgentsMdDiscoveryService {
     cache: RuntimeCache,
     directory: string,
     key: string,
+    bumpRevisionOnSet: boolean,
   ): Promise<readonly string[]> {
     let scanned: readonly string[] = [];
     for (let attempt = 0; attempt < MAX_STABLE_SCAN_ATTEMPTS; attempt += 1) {
       const revision = cache.revisions.get(key) ?? 0;
       scanned = await this.scanDirectory(lease, cache, directory, key);
       if ((cache.revisions.get(key) ?? 0) === revision) {
+        if (bumpRevisionOnSet) cache.revisions.set(key, revision + 1);
         cache.directories.set(key, {
           paths: scanned,
           expiresAt: this.now() + this.ttlMs,
@@ -431,9 +440,29 @@ async function isNonEmptyFile(
   try {
     const stat = await fs.stat(path);
     return stat.isFile && stat.size > 0;
-  } catch {
-    return false;
+  } catch (error) {
+    return !isAbsentFsError(error);
   }
+}
+
+export function isAbsentFsError(error: unknown): boolean {
+  if (error instanceof HostFsError) {
+    return error.code === OsFsErrors.codes.OS_FS_NOT_FOUND || error.code === OsFsErrors.codes.OS_FS_NOT_DIRECTORY;
+  }
+  if (error !== null && typeof error === 'object' && 'code' in error) {
+    const code = (error as { code: unknown }).code;
+    if (
+      code === 'ENOENT' ||
+      code === 'ENOTDIR' ||
+      code === OsFsErrors.codes.OS_FS_NOT_FOUND ||
+      code === OsFsErrors.codes.OS_FS_NOT_DIRECTORY
+    ) {
+      return true;
+    }
+    if (typeof code === 'string') return false;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return /\b(?:ENOENT|ENOTDIR)\b/i.test(message) || /no such file|does not exist|not found/i.test(message);
 }
 
 function pathKey(path: string, pathClass: 'posix' | 'win32'): string {

@@ -24,6 +24,7 @@ import { CALL_TOOL_NAME, IAgentToolSelectService, SELECT_TOOLS_TOOL_NAME } from 
 import '#/agent/tools/select-tools/callTool';
 import '#/agent/tools/select-tools/selectToolsTool';
 import { IPluginExtensionPortRegistryReader } from '#/app/pluginExtensionPorts/pluginExtensionPortRegistry';
+import { buildBranchSeedMessages } from '#/features/btw/seedBuilder';
 import { EventBusService } from '#/app/event/eventBusService';
 import { IProviderService } from '#/kosong/provider/provider';
 import { InMemoryStorageService } from '#/persistence/backends/memory/inMemoryStorageService';
@@ -749,5 +750,239 @@ describe('E5 per-owner three-state tool context and replayable touch facts', () 
     await legacyCompacted.dispatcher.flush();
     const restoredLegacyCompacted = await openAgent(legacyCompactedScope);
     expect(restoredLegacyCompacted.state.get(pluginToolContextKey).lineage).toBe('incomplete');
+  });
+
+  it('E1: retains withdrawal baseline across undo + transient sibling miss and emits alpha removal exactly once on authoritative release', async () => {
+    const agent = await createDynamicToolSelectAgent();
+    const ports = agent.get(IPluginExtensionPortRegistryReader);
+    const ext = agent.get(IAgentExtensionPortService);
+    const memory = agent.get(IAgentContextMemoryService);
+
+    registerFixtureTool(agent, {
+      name: 'plugin__alpha__run',
+      source: 'plugin',
+      disclosure: 'deferred',
+      namespace: 'plugin:alpha',
+    });
+    registerFixtureTool(agent, {
+      name: 'plugin__beta__run',
+      source: 'plugin',
+      disclosure: 'deferred',
+      namespace: 'plugin:beta',
+    });
+
+    await ext.recordOwnerTouched('plugin:alpha', 'explicit_lease');
+    await ext.recordOwnerTouched('plugin:beta', 'explicit_lease');
+
+    let alphaBody: string | undefined = 'ALPHA HUMAN TAKEOVER ACTIVE';
+    let betaBody: string | undefined = 'BETA STABLE';
+    ports.registerPromptSection({
+      pluginId: 'alpha',
+      sectionId: 'status',
+      order: 1,
+      hostTopology: true,
+      render: () => alphaBody,
+    });
+    ports.registerPromptSection({
+      pluginId: 'beta',
+      sectionId: 'status',
+      order: 2,
+      hostTopology: false,
+      render: () => betaBody,
+    });
+
+    agent.mockNextResponse({ type: 'text', text: 't1' });
+    const t1 = await runUserTurn(agent, 1, 'initial');
+    expect(t1).toContain('ALPHA HUMAN TAKEOVER ACTIVE');
+    expect(t1).toContain('BETA STABLE');
+
+    agent.mockNextResponse({ type: 'text', text: 't2' });
+    await runUserTurn(agent, 2, 'later turn to undo');
+
+    memory.undo(1);
+
+    alphaBody = undefined;
+    agent.mockNextResponse({ type: 'text', text: 't3' });
+    await runUserTurn(agent, 3, 'alpha transiently unavailable after undo');
+    const afterMissInjections = memory.get().filter(
+      (m) => m.origin?.kind === 'injection' && m.origin.variant === 'plugin_prompt_sections',
+    );
+    const missText = afterMissInjections.at(-1)?.content.map((p) => (p.type === 'text' ? p.text : '')).join('\n') ?? '';
+    expect(missText).toContain('BETA STABLE');
+    expect(missText).not.toContain('ALPHA HUMAN TAKEOVER ACTIVE');
+    expect(missText).not.toContain('plugin_prompt_section_removed');
+
+    alphaBody = '';
+    agent.mockNextResponse({ type: 'text', text: 't4' });
+    const t4 = await runUserTurn(agent, 4, 'alpha authoritatively released');
+    const releaseInjections = memory.get().filter(
+      (m) => m.origin?.kind === 'injection' && m.origin.variant === 'plugin_prompt_sections',
+    );
+    const releaseText = releaseInjections.at(-1)?.content.map((p) => (p.type === 'text' ? p.text : '')).join('\n') ?? '';
+    expect(releaseText).toContain('<plugin_prompt_section_removed plugin="alpha" section="status"/>');
+    expect(t4.match(/<plugin_prompt_section_removed plugin="alpha" section="status"\/>/gu)?.length).toBe(1);
+
+    agent.mockNextResponse({ type: 'text', text: 't5' });
+    await runUserTurn(agent, 5, 'steady state after release');
+    expect(
+      memory.get().filter((m) => m.origin?.kind === 'injection' && m.origin.variant === 'plugin_prompt_sections'),
+    ).toHaveLength(releaseInjections.length);
+  });
+
+  it('E2: does not warm a fresh branch from carried parent tool calls and landed schemas on first real child reconciliation', async () => {
+    const parentHistory: ContextMessage[] = [
+      {
+        id: 'p-u1',
+        role: 'user',
+        content: [{ type: 'text', text: 'inspect alpha' }],
+        toolCalls: [],
+        origin: { kind: 'user' },
+        source: { turnId: 1 },
+      },
+      {
+        id: 'p-a1',
+        role: 'assistant',
+        content: [{ type: 'text', text: 'calling alpha' }],
+        toolCalls: [toolCallPart('p-tc1', 'plugin__alpha__run', {})],
+        tools: [{ name: 'plugin__alpha__run', description: 'Fixture tool plugin__alpha__run', parameters: { type: 'object', properties: {} } }],
+        source: { turnId: 1 },
+      },
+      {
+        id: 'p-t1',
+        role: 'tool',
+        toolCallId: 'p-tc1',
+        content: [{ type: 'text', text: 'ran:plugin__alpha__run' }],
+        toolCalls: [],
+        source: { turnId: 1 },
+      },
+      {
+        id: 'p-a2',
+        role: 'assistant',
+        content: [{ type: 'text', text: 'finished alpha' }],
+        toolCalls: [],
+        source: { turnId: 1 },
+      },
+    ];
+
+    const builtSeed = await buildBranchSeedMessages({
+      mode: 'fresh',
+      sourceHistory: parentHistory,
+      sourceAgentId: 'main',
+      sessionId: 'sess-e2',
+      epoch: 1,
+      todos: [],
+      estimateText: (text) => text.length,
+    });
+    expect(builtSeed.messages.length).toBeGreaterThan(0);
+    expect(builtSeed.messages.every((msg) => msg.inheritedSeed === true)).toBe(true);
+
+    const child = await createDynamicToolSelectAgent();
+    const ports = child.get(IPluginExtensionPortRegistryReader);
+    const ext = child.get(IAgentExtensionPortService);
+    const memory = child.get(IAgentContextMemoryService);
+    const dispatcher = child.get(IEventDispatcher);
+
+    registerFixtureTool(child, {
+      name: 'plugin__alpha__run',
+      source: 'plugin',
+      disclosure: 'deferred',
+      namespace: 'plugin:alpha',
+    });
+
+    const seenContexts: Array<string | undefined> = [];
+    ports.registerPromptSection({
+      pluginId: 'alpha',
+      sectionId: 'dynamic-context',
+      order: 1,
+      render: ({ toolContext }) => {
+        seenContexts.push(toolContext);
+        return toolContext === 'cold' ? '' : 'ALPHA WARM BODY';
+      },
+    });
+
+    memory.append(...builtSeed.messages);
+    await dispatcher.dispatch(new BranchBase({
+      version: 1,
+      parentAgentId: 'main',
+      seed: 'fresh',
+      inheritedCount: builtSeed.inheritedCount,
+      baseAnchor: builtSeed.baseAnchor,
+    }));
+    const seedState = resolveBranchPluginToolContextSeed({
+      mode: 'fresh',
+      parentState: {
+        version: PLUGIN_TOOL_CONTEXT_VERSION,
+        lineage: 'complete',
+        touchedOwners: ['plugin:alpha'],
+        firstTouchAnchors: { 'plugin:alpha': { turnId: 1, messageId: 'p-u1' } },
+      },
+      parentHistory,
+      baseAnchor: builtSeed.baseAnchor,
+    });
+    await dispatcher.dispatch(new PluginToolContextSeeded({
+      version: PLUGIN_TOOL_CONTEXT_VERSION,
+      seed: 'fresh',
+      lineageComplete: seedState.lineageComplete,
+      touchedOwners: seedState.touchedOwners,
+    }));
+
+    child.mockNextResponse({ type: 'text', text: 'child first reply' });
+    const firstTurn = await runUserTurn(child, 1, 'fresh child prompt');
+    expect(firstTurn).not.toContain('ALPHA WARM BODY');
+    expect(seenContexts).toEqual(['cold']);
+    expect(ext.evaluateOwnerStatus('alpha')).toBe('cold');
+    expect(child.get(IAgentStateService).get(pluginToolContextKey).touchedOwners).toEqual([]);
+  });
+
+  it('E3: preserves unresolved legacy evidence for unavailable plugin A when plugin B is touched and compacted', async () => {
+    const agent = await createDynamicToolSelectAgent();
+    const ext = agent.get(IAgentExtensionPortService);
+    const memory = agent.get(IAgentContextMemoryService);
+    const dispatcher = agent.get(IEventDispatcher);
+
+    registerFixtureTool(agent, {
+      name: 'plugin__beta__run',
+      source: 'plugin',
+      disclosure: 'deferred',
+      namespace: 'plugin:beta',
+    });
+
+    await dispatcher.dispatch(new ContextAppendMessage({
+      message: {
+        id: 'legacy-a-b',
+        role: 'assistant',
+        content: [{ type: 'text', text: 'legacy calls' }],
+        toolCalls: [
+          toolCallPart('legacy-tc-a', 'plugin__alpha__run', {}),
+          toolCallPart('legacy-tc-b', 'plugin__beta__run', {}),
+        ],
+        tools: [
+          { name: 'plugin__alpha__run', description: 'alpha', parameters: { type: 'object', properties: {} } },
+          { name: 'plugin__beta__run', description: 'beta', parameters: { type: 'object', properties: {} } },
+        ],
+      },
+    }));
+
+    agent.mockNextResponse({ type: 'text', text: 'live pass resolves beta only' });
+    await runUserTurn(agent, 1, 'touch beta while alpha absent');
+    expect(ext.evaluateOwnerStatus('beta')).toBe('hot');
+    expect(agent.get(IAgentStateService).get(pluginToolContextKey).unrecordedPluginTools).toContain('plugin__alpha__run');
+
+    memory.applyCompaction({
+      summary: 'legacy messages compacted away',
+      compactedCount: memory.get().length,
+      tokensBefore: 500,
+    });
+
+    registerFixtureTool(agent, {
+      name: 'plugin__alpha__run',
+      source: 'plugin',
+      disclosure: 'deferred',
+      namespace: 'plugin:alpha',
+    });
+
+    expect(agent.get(IAgentStateService).get(pluginToolContextKey).lineage).toBe('incomplete');
+    expect(ext.evaluateOwnerStatus('alpha')).toBe('unknown');
+    expect(ext.evaluateOwnerStatus('beta')).toBe('hot');
   });
 });

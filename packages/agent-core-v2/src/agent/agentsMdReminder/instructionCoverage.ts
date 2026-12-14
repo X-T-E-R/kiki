@@ -17,7 +17,7 @@ export interface InstructionHint {
   readonly bytes?: number;
   readonly omittedCount?: number;
   readonly targetRoot?: string;
-  readonly kind?: 'file' | 'summary';
+  readonly kind?: 'file' | 'summary' | 'capacity';
 }
 
 export interface InstructionDisclosure {
@@ -51,7 +51,9 @@ export function instructionHintKey(
   pathClass: 'posix' | 'win32',
 ): string {
   const base = instructionKey(hint, pathClass);
-  return hint.kind === 'summary' ? `summary:${base}` : base;
+  if (hint.kind === 'summary') return `summary:${base}`;
+  if (hint.kind === 'capacity') return `capacity:${base}`;
+  return base;
 }
 
 export function instructionRuntimeVersion(file: Pick<InstructionFile, 'runtimeId' | 'version'>): string {

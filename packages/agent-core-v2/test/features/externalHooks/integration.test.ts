@@ -2673,4 +2673,97 @@ describe('Stop and SubagentStop turn-scoped response plumbing', () => {
       await disposables.dispose();
     }
   });
+
+  it('N1: does not let an inherited turn-0 stop_hook suppress a branch child SubagentStop on turn 0 while preserving genuine same-child turn-0 recovery', async () => {
+    const disposables = new DisposableStore();
+    try {
+      const context = stubContextMemory();
+      context.append({
+        id: 'parent-t0-stop',
+        role: 'user',
+        content: [{ type: 'text', text: '<system-reminder>parent turn 0 stop block</system-reminder>' }],
+        toolCalls: [],
+        origin: { kind: 'system_trigger', name: 'stop_hook' },
+        source: { turnId: 0, step: 1 },
+        inheritedSeed: true,
+      });
+
+      const observedStops: Array<{ readonly event: string; readonly turnId?: unknown; readonly step?: unknown }> = [];
+      const hookEngine = {
+        trigger: async () => [],
+        fireAndForgetTrigger: async () => [],
+        triggerBlock: async (event: string, args: { inputData?: Record<string, unknown> }) => {
+          observedStops.push({
+            event,
+            turnId: args.inputData?.['turnId'],
+            step: args.inputData?.['step'],
+          });
+          return { reason: 'child turn 0 continue' };
+        },
+      };
+
+      const mountBranchChild = (sessionMark: (agentId: string) => void) => {
+        const loop = stubLoopWithHooks();
+        const ix = createServices(disposables, {
+          strict: true,
+          additionalServices: (reg) => {
+            registerStateServices(reg);
+            registerTestAgentWireServices(reg, `wire/branch-stop-n1-${Math.random()}`);
+            reg.defineInstance(IBootstrapService, stubBootstrap());
+            reg.defineInstance(ISessionContext, stubSessionContext());
+            reg.defineInstance(ISessionMetadata, stubSessionMetadata());
+            reg.defineInstance(
+              IAgentScopeContext,
+              makeAgentScopeContext({ agentId: 'branch-child-n1', agentScope: 'subagent', parentAgentId: 'main', isBranch: true }),
+            );
+            reg.definePartialInstance(IConfigService, {});
+            reg.definePartialInstance(IPluginService, {});
+            reg.defineInstance(IAgentContextMemoryService, context);
+            reg.defineInstance(IAgentLoopService, loop);
+            reg.define(IEventBus, EventBusService);
+            reg.definePartialInstance(IAgentPromptService, {
+              hooks: createHooks(['onBeforeSubmitPrompt']),
+            });
+            reg.defineInstance(IAgentToolExecutorService, stubToolExecutor());
+            reg.definePartialInstance(IAgentPermissionGate, {});
+            reg.definePartialInstance(IAgentFullCompactionService, {
+              hooks: createHooks(['onWillCompact']),
+            });
+            reg.definePartialInstance(IAgentTaskService, {});
+            reg.definePartialInstance(IAgentProfileService, { getRecipeScriptHooks: async () => [] });
+            reg.definePartialInstance(ISessionExternalHooksService, {
+              markSubagentStopEvaluated: sessionMark,
+            });
+          },
+        });
+        ix.set(IExternalHooksRunnerService, stubHookRunner(hookEngine));
+        ix.set(IAgentExternalHooksService, new SyncDescriptor(AgentExternalHooksService));
+        const service = ix.get(IAgentExternalHooksService);
+        return { ix, loop, bus: ix.get(IEventBus), service };
+      };
+
+      const signal = new AbortController().signal;
+      const firstMark = vi.fn();
+      const first = mountBranchChild(firstMark);
+      first.bus.publish(new TurnStarted({ turnId: 0, origin: { kind: 'user' }, parentReceiptManaged: true }));
+      expect(firstMark).not.toHaveBeenCalled();
+
+      await first.loop.hooks.onDidFinishStep.run({ ...makeAfterStep(signal), turnId: 0, step: 1 });
+      expect(observedStops).toEqual([
+        { event: 'SubagentStop', turnId: 0, step: 1 },
+      ]);
+      expect(firstMark).toHaveBeenCalledWith('branch-child-n1');
+
+      const secondMark = vi.fn();
+      const resumed = mountBranchChild(secondMark);
+      resumed.bus.publish(new TurnStarted({ turnId: 0, origin: { kind: 'user' }, parentReceiptManaged: true }));
+      await resumed.loop.hooks.onDidFinishStep.run({ ...makeAfterStep(signal), turnId: 0, step: 2 });
+      expect(observedStops).toEqual([
+        { event: 'SubagentStop', turnId: 0, step: 1 },
+      ]);
+      expect(secondMark).toHaveBeenCalledWith('branch-child-n1');
+    } finally {
+      await disposables.dispose();
+    }
+  });
 });

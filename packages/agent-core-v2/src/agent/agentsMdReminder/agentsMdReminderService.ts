@@ -29,7 +29,7 @@ import type { RuntimeLease } from '#/runtime/runtime';
 import type { HostFileStat } from '#/os/interface/hostFileSystem';
 import type { ToolAccesses, ToolFileAccess, ToolResourceAccess } from '#/tool/toolContract';
 import { IAgentAgentsMdReminderService, type FlushStepHeadOptions } from './agentsMdReminder';
-import { IAgentsMdDiscoveryService } from './agentsMdDiscoveryService';
+import { IAgentsMdDiscoveryService, isAbsentFsError } from './agentsMdDiscoveryService';
 import { extractBashTargetDirs } from './bashTargets';
 import {
   escapePathData,
@@ -44,6 +44,7 @@ import {
 import {
   analyzeInstructionCoverage,
   classifyDiscoveredChain,
+  instructionHintKey,
   instructionKey,
   instructionRuntimeVersion,
   instructionVersion,
@@ -156,7 +157,7 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
       event.waitUntil((async () => {
         const host = stringArg(event.args, 'host');
         const dirs = uniqueTargetDirs(writeAccesses);
-        const discovered = await this.discoverTargets(host, dirs, undefined, false);
+        const discovered = await this.discoverTargets(host, dirs, undefined, true);
         const unreadable = discovered.flatMap((entry) => entry.unreadable);
         if (unreadable.length > 0) {
           for (const target of discovered) {
@@ -224,7 +225,7 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
     for (const entry of snapshot) {
       const lease = this.acquire(entry.host ?? hostFromRuntimeId(entry.runtimeId));
       try {
-        const paths = await this.discoverDir(lease, entry.targetDir);
+        const paths = await this.discoverDir(lease, entry.targetDir, undefined, entry.intent === 'required');
         if (generation !== this.pendingGeneration) return;
         const results = await Promise.all(paths.map((path) => this.load(lease, path, true)));
         if (generation !== this.pendingGeneration) return;
@@ -514,8 +515,16 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
     let stat: HostFileStat;
     try {
       stat = await fs.stat(path);
-    } catch {
-      return { kind: 'absent' };
+    } catch (error) {
+      if (isAbsentFsError(error)) return { kind: 'absent' };
+      return {
+        kind: 'unreadable',
+        sourcePath: path,
+        scopeDir,
+        runtimeId: lease.runtime.identity.runtimeId,
+        pathClass: lease.runtime.environment.pathClass,
+        reason: error instanceof Error ? error.message : String(error),
+      };
     }
     if (!stat.isFile || stat.size === 0) return { kind: 'absent' };
     const cached = this.loaded.get(key);
@@ -628,6 +637,7 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
     lease: RuntimeLease,
     directory: string,
     signal?: AbortSignal,
+    fresh = false,
   ): Promise<readonly string[]> {
     if (signal?.aborted) return [];
     let target = stripTrailingSlash(normalize(directory));
@@ -644,11 +654,11 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
     if (signal?.aborted) return [];
     const matchedRoot = matchAdmittedRoot(target, admittedRoots, pathClass);
     if (matchedRoot !== undefined) {
-      return this.discovery.discover(lease, target, matchedRoot);
+      return this.discovery.discover(lease, target, matchedRoot, fresh);
     }
     if (!(await this.isTrustedExternalPath(lease, target, true))) return [];
     if (signal?.aborted) return [];
-    const discovered = await this.discovery.discover(lease, target, undefined);
+    const discovered = await this.discovery.discover(lease, target, undefined, fresh);
     if (signal?.aborted || discovered.length === 0) return [];
     const trusted: string[] = [];
     for (const filePath of discovered) {
@@ -677,7 +687,7 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
       const history = this.context.get();
       const perDir = await Promise.all(
         dirs.map(async (dir) => {
-          const paths = await this.discoverDir(lease, dir, signal);
+          const paths = await this.discoverDir(lease, dir, signal, freshStat);
           if (signal?.aborted) return undefined;
           const results = await Promise.all(paths.map((path) => this.load(lease, path, freshStat)));
           if (signal?.aborted) return undefined;
@@ -1073,20 +1083,21 @@ function buildCapacityOverflowNotice(
   requiredTokens: number,
   budget: ContextBudgetSnapshot,
 ): { readonly text: string; readonly hints: readonly InstructionHint[] } {
-  const unhinted = items.filter((item) => {
-    const key = instructionKey(item.file, item.pathClass);
+  if (items.length === 0) return { text: '', hints: [] };
+  const hasUnwarned = items.some((item) => {
+    const key = instructionHintKey({ ...item.file, kind: 'capacity' }, item.pathClass);
     return coverageByClass.get(item.pathClass)?.hintsByKey.get(key)?.version !== item.file.version;
   });
-  if (unhinted.length === 0) return { text: '', hints: [] };
-  const hints: InstructionHint[] = unhinted.map((item) => ({
-    kind: 'file',
+  if (!hasUnwarned) return { text: '', hints: [] };
+  const hints: InstructionHint[] = items.map((item) => ({
+    kind: 'capacity',
     path: item.file.path,
     scope: item.file.scope,
     runtimeId: item.file.runtimeId,
     version: item.file.version,
     bytes: item.bytes,
   }));
-  const lines = unhinted.map(
+  const lines = items.map(
     (item) =>
       `- Host: ${escapePathData(item.file.runtimeId)} | path: ${escapePathData(item.sourcePath)} | scope: ${escapePathData(item.file.scope)} | rev: ${item.file.version.slice(0, 12)} | size: ${item.bytes} bytes`,
   );

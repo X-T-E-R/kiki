@@ -36,6 +36,7 @@ const pluginToolContextTouchedSchema = z.object({
   version: z.literal(PLUGIN_TOOL_CONTEXT_VERSION),
   owner: z.string().min(1),
   reason: pluginToolContextTouchReasonSchema,
+  toolNames: z.array(z.string().min(1)).optional(),
 }).strict();
 
 /** Durable world-time fact recording the first attributable plugin tool-context touch for an agent. */
@@ -80,6 +81,8 @@ const pluginToolContextStateSchema = z.object({
   currentTurnId: z.number().int().nonnegative().optional(),
   lastMessageId: z.string().min(1).optional(),
   sawUnrecordedPluginTool: z.boolean().optional(),
+  resolvedPluginTools: z.array(z.string().min(1)).optional(),
+  unrecordedPluginTools: z.array(z.string().min(1)).optional(),
 }).strict();
 
 export type PluginToolContextState = z.infer<typeof pluginToolContextStateSchema>;
@@ -95,6 +98,8 @@ export interface PluginToolContextReadState {
   readonly currentTurnId?: number;
   readonly lastMessageId?: string;
   readonly sawUnrecordedPluginTool?: boolean;
+  readonly resolvedPluginTools?: readonly string[];
+  readonly unrecordedPluginTools?: readonly string[];
 }
 
 export interface BranchPluginToolContextSeedInput {
@@ -143,6 +148,22 @@ function initialPluginToolContextState(): PluginToolContextState {
   };
 }
 
+function recordUnrecordedLegacyTool(state: PluginToolContextState, name: string): void {
+  if (!isLegacyPluginToolName(name)) return;
+  if (state.resolvedPluginTools?.includes(name) === true) return;
+  const list = state.unrecordedPluginTools ?? [];
+  if (!list.includes(name)) {
+    list.push(name);
+    list.sort(compareStableStrings);
+  }
+  state.unrecordedPluginTools = list;
+  state.sawUnrecordedPluginTool = true;
+}
+
+function hasUnresolvedLegacyPluginTools(state: PluginToolContextReadState): boolean {
+  return state.sawUnrecordedPluginTool === true || (state.unrecordedPluginTools?.length ?? 0) > 0;
+}
+
 /** Agent-scope replayable projection of plugin tool-context lineage and touched owner namespaces. */
 export const pluginToolContextKey = defineState(
   'plugin.toolContext',
@@ -158,7 +179,21 @@ export const pluginToolContextKey = defineState(
       if (state.lastMessageId !== undefined) anchor.messageId = state.lastMessageId;
       state.firstTouchAnchors[event.owner] = anchor;
     }
-    state.sawUnrecordedPluginTool = undefined;
+    if (event.toolNames !== undefined && event.toolNames.length > 0) {
+      const resolved = new Set(state.resolvedPluginTools ?? []);
+      for (const name of event.toolNames) resolved.add(name);
+      state.resolvedPluginTools = [...resolved].toSorted(compareStableStrings);
+      if (state.unrecordedPluginTools !== undefined) {
+        const remaining = state.unrecordedPluginTools.filter((name) => !resolved.has(name));
+        if (remaining.length > 0) {
+          state.unrecordedPluginTools = remaining;
+          state.sawUnrecordedPluginTool = true;
+        } else {
+          state.unrecordedPluginTools = undefined;
+          state.sawUnrecordedPluginTool = undefined;
+        }
+      }
+    }
   })
   .on(PluginToolContextSeeded, (_state, event) => {
     if (event.seed === 'fresh') return initialPluginToolContextState();
@@ -173,6 +208,7 @@ export const pluginToolContextKey = defineState(
     if (event.seed === 'fresh') return initialPluginToolContextState();
     state.lineage = 'incomplete';
     state.sawUnrecordedPluginTool = undefined;
+    state.unrecordedPluginTools = undefined;
   })
   .on(TurnPrompt, (state, event) => {
     if (event.turnId !== undefined) state.currentTurnId = event.turnId;
@@ -191,12 +227,9 @@ export const pluginToolContextKey = defineState(
     ) {
       state.lineage = 'incomplete';
     }
-    if (state.touchedOwners.length === 0) {
-      const hasLegacyPluginSchema = message.tools?.some((tool) => isLegacyPluginToolName(tool.name)) === true;
-      const hasLegacyPluginCall = (message.toolCalls ?? []).some((call) => isLegacyPluginToolName(call.name));
-      if (hasLegacyPluginSchema || hasLegacyPluginCall) {
-        state.sawUnrecordedPluginTool = true;
-      }
+    if (message.inheritedSeed !== true) {
+      for (const tool of message.tools ?? []) recordUnrecordedLegacyTool(state, tool.name);
+      for (const call of message.toolCalls ?? []) recordUnrecordedLegacyTool(state, call.name);
     }
   })
   .on(ContextAppendLoopEvent, (state, { event }) => {
@@ -204,30 +237,29 @@ export const pluginToolContextKey = defineState(
       const turnId = parseNonNegativeTurnId(event.turnId);
       if (turnId !== undefined) state.currentTurnId = turnId;
     }
-    if (
-      event.type === 'tool.call' &&
-      state.touchedOwners.length === 0 &&
-      isLegacyPluginToolName(event.name)
-    ) {
-      state.sawUnrecordedPluginTool = true;
+    if (event.type === 'tool.call') {
+      recordUnrecordedLegacyTool(state, event.name);
     }
   })
   .on(ContextApplyCompaction, (state) => {
-    if (state.sawUnrecordedPluginTool === true) {
+    if (hasUnresolvedLegacyPluginTools(state)) {
       state.lineage = 'incomplete';
       state.sawUnrecordedPluginTool = undefined;
+      state.unrecordedPluginTools = undefined;
     }
   })
   .on(ContextClear, (state) => {
-    if (state.sawUnrecordedPluginTool === true) {
+    if (hasUnresolvedLegacyPluginTools(state)) {
       state.lineage = 'incomplete';
       state.sawUnrecordedPluginTool = undefined;
+      state.unrecordedPluginTools = undefined;
     }
   })
   .on(ContextUndo, (state) => {
-    if (state.sawUnrecordedPluginTool === true) {
+    if (hasUnresolvedLegacyPluginTools(state)) {
       state.lineage = 'incomplete';
       state.sawUnrecordedPluginTool = undefined;
+      state.unrecordedPluginTools = undefined;
     }
   });
 
@@ -270,7 +302,7 @@ export function resolveBranchPluginToolContextSeed(
     return { lineageComplete: false, touchedOwners: [] };
   }
   const settled = trimToSettledContextMessages(input.parentHistory);
-  let lineageComplete = parentState.lineage === 'complete' && parentState.sawUnrecordedPluginTool !== true;
+  let lineageComplete = parentState.lineage === 'complete' && !hasUnresolvedLegacyPluginTools(parentState);
   if (settled.length === 0 && input.parentHistory.length === 0) {
     return {
       lineageComplete,

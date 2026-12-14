@@ -29,7 +29,7 @@
 // references become '(circular)', and class instances collapse to a '(ClassName)'
 // marker — the wire shape of an entry is the JSON projection of the type here.
 //
-// Index (App: 0 keys · Workspace: 6 keys · Session: 20 keys · Agent: 129 keys)
+// Index (App: 0 keys · Workspace: 6 keys · Session: 20 keys · Agent: 130 keys)
 //   App
 //   Workspace
 //     workspaceDirs.ephemeralDirs          src/workspace/workspaceDirs/workspaceDirsService.ts
@@ -163,6 +163,7 @@
 //     subagent.autonomousReceipts                     src/session/subagent/autonomousReceiptOps.ts
 //     task                                            src/agent/task/taskOps.ts
 //     task.activeTaskReminderPending                  src/agent/task/taskService.ts
+//     task.compactionReminder                         src/agent/task/taskService.ts
 //     task.deliveredNotificationKeys                  src/agent/task/taskService.ts
 //     task.ghosts                                     src/agent/task/taskService.ts
 //     task.notificationDelivery                       src/agent/task/taskService.ts
@@ -4735,6 +4736,8 @@ export interface AgentStateSnapshot {
     currentTurnId?: number;
     lastMessageId?: string;
     sawUnrecordedPluginTool?: boolean;
+    resolvedPluginTools?: string[];
+    unrecordedPluginTools?: string[];
   };
   // src/agent/pluginState/pluginStateKeys.ts
   // replayable · durable · undoable — folds: PluginFactRecorded
@@ -10240,6 +10243,11 @@ export interface AgentStateSnapshot {
   }>;
   // src/agent/task/taskService.ts
   'task.activeTaskReminderPending': boolean;
+  // replayable · durable — folds: TaskStarted, TaskTerminated, ContextApplyCompaction, ContextAppendMessage, ContextClear
+  'task.compactionReminder': {
+    activeTaskIds: string[];
+    pendingTaskIds: string[];
+  };
   'task.deliveredNotificationKeys': Set<string>;
   'task.ghosts': Map<string, /* AgentTaskInfo — packages/agent-core-v2/src/agent/task/types.ts */ /* SubagentTaskInfo — packages/agent-core-v2/src/agent/task/types.ts */ {
     readonly kind: 'agent';

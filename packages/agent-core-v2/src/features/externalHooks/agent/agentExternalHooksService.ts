@@ -797,6 +797,7 @@ function hasCommittedStopHookInTurn(messages: readonly ContextMessage[], turnId:
   return messages.some(
     (message) =>
       message.role === 'user' &&
+      message.inheritedSeed !== true &&
       message.origin?.kind === 'system_trigger' &&
       message.origin.name === 'stop_hook' &&
       message.source?.turnId === turnId,
@@ -816,6 +817,7 @@ function latestAssistantText(messages: readonly ContextMessage[], turnId?: numbe
     let hasTaggedTurn = false;
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       const message = messages[i]!;
+      if (message.inheritedSeed === true) continue;
       const messageTurnId = message.source?.turnId;
       if (messageTurnId !== undefined) {
         hasTaggedTurn = true;

@@ -3222,4 +3222,214 @@ describe('agentsMdReminder bounded explore, same-batch dedup, order inversion, a
     await fire(hWin, didCtx('Read', { path: 'c:/repo/pkg/b.ts' }, { id: 'win-2' }));
     expect(hWin.reminders).toHaveLength(1);
   });
+
+  it('D1: re-verifies modified AGENTS.md on watcherless SSH runtime after TTL expiry and keeps unreadable stat distinct from absent', async () => {
+    let nowMs = 1_000;
+    const sshRoot = '/remote/repo';
+    const sshDir = '/remote/repo/pkg';
+    const sshAgents = '/remote/repo/pkg/AGENTS.md';
+    let currentBody = 'Rule v1: keep schema backward compatible.';
+    let currentMtimeMs = 1_000;
+    let statAccessDenied = false;
+    let readCount = 0;
+
+    const sshFs = {
+      stat: async (p: string): Promise<HostFileStat> => {
+        const normalized = normalize(p);
+        if (normalized === sshAgents) {
+          if (statAccessDenied) {
+            throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+          }
+          return {
+            isFile: true,
+            isDirectory: false,
+            size: Buffer.byteLength(currentBody, 'utf8'),
+            mtimeMs: currentMtimeMs,
+          };
+        }
+        if (normalized === sshRoot || normalized === sshDir || normalized === `${sshRoot}/.git`) {
+          return { isFile: false, isDirectory: true, size: 0, mtimeMs: 1_000 };
+        }
+        throw Object.assign(new Error(`ENOENT: no such file: ${p}`), { code: 'ENOENT' });
+      },
+      readdir: async (p: string) => {
+        const normalized = normalize(p);
+        if (normalized === sshDir) {
+          return [{ name: 'AGENTS.md', isFile: true, isDirectory: false, isSymbolicLink: false }];
+        }
+        if (normalized === sshRoot) {
+          return [{ name: 'pkg', isFile: false, isDirectory: true, isSymbolicLink: false }];
+        }
+        return [];
+      },
+      readText: async (p: string) => {
+        if (normalize(p) === sshAgents) {
+          readCount += 1;
+          return currentBody;
+        }
+        throw Object.assign(new Error(`ENOENT: no such file: ${p}`), { code: 'ENOENT' });
+      },
+      realpath: async (p: string) => normalize(p),
+    } as unknown as IHostFileSystem;
+
+    const sshRuntime: Runtime = {
+      ...testRuntime(sshFs, { _serviceBrand: undefined, homeDir: '/remote/home', pathClass: 'posix' } as IHostEnvironment),
+      identity: { workspaceId: 'workspace-1', runtimeId: 'ssh:watcherless.test', generation: 'g1' },
+      watch: undefined,
+      pathIndex: undefined,
+    };
+    const discovery = new AgentsMdDiscoveryService(5_000, () => nowMs, 0);
+    const h = createHarness({
+      withRealExecutor: true,
+      cwd: sshRoot,
+      hostFs: sshFs,
+      discovery,
+      acquireFor: () => sshRuntime,
+    });
+
+    const writeExecute = vi.fn(async () => ({ output: 'written' }));
+    h.ix.get(IAgentToolRegistryService).register({
+      name: 'Write',
+      foregroundPolicy: 'instant',
+      description: 'Write',
+      parameters: { type: 'object' },
+      resolveExecution: () => ({
+        accesses: ToolAccesses.writeFile(`${sshDir}/app.ts`),
+        approvalRule: 'Write',
+        execute: writeExecute,
+      }),
+    });
+    h.ix.get(IAgentToolExecutorService).onBeforeExecuteTool((event) => {
+      event.allow();
+    });
+
+    const runWrite = async (id: string): Promise<ExecutableToolResult> => {
+      const results: ExecutableToolResult[] = [];
+      for await (const item of h.ix.get(IAgentToolExecutorService).execute(
+        [{ id, type: 'function', name: 'Write', arguments: JSON.stringify({ host: 'watcherless.test' }) }],
+        { turnId: 1, signal: new AbortController().signal },
+      )) {
+        results.push(item.result);
+      }
+      return results[0]!;
+    };
+
+    const write1 = await runWrite('w-ssh-1');
+    expect(write1.isError).toBe(true);
+    expect(writeExecute).not.toHaveBeenCalled();
+    await h.reminder.flushStepHead();
+    expect(h.reminders).toHaveLength(1);
+    expect(h.reminders[0]!.content).toContain('Rule v1');
+
+    nowMs += 65_000;
+    currentBody = 'Rule v2: updated instructions.\nTAIL_BAN: NEVER_DROP_PROD_TABLE';
+    currentMtimeMs = nowMs;
+
+    const write2 = await runWrite('w-ssh-2');
+    expect(write2.isError).toBe(true);
+    expect(writeExecute).not.toHaveBeenCalled();
+    expect(readCount).toBeGreaterThanOrEqual(2);
+    await h.reminder.flushStepHead();
+    expect(h.reminders).toHaveLength(2);
+    expect(h.reminders[1]!.content).toContain('NEVER_DROP_PROD_TABLE');
+
+    const write3 = await runWrite('w-ssh-3');
+    expect(write3.isError).not.toBe(true);
+    expect(writeExecute).toHaveBeenCalledTimes(1);
+
+    statAccessDenied = true;
+    const writeUnreadable = await runWrite('w-ssh-4');
+    expect(writeUnreadable.isError).toBe(true);
+    expect(outputText(writeUnreadable)).toContain('could not be read');
+    expect(writeExecute).toHaveBeenCalledTimes(1);
+  });
+
+  it('D2: emits capacity recovery guidance on first oversized required write even after exploration index hint', async () => {
+    const dir = join(workDir, 'explore-then-oversized');
+    const oversizedRule = makeLargeInstruction('OVERSIZED_RULE', 24_503, 'OVERSIZED_TAIL_BAN');
+    await writeAgentsMd(dir, oversizedRule);
+
+    const budget: ContextBudgetSnapshot = {
+      used_tokens: 4_900,
+      measured_tokens: 4_900,
+      estimated_tokens: 4_900,
+      auto_compact_tokens: 4_800,
+      effective_input_tokens: 5_000,
+      remaining_tokens: 100,
+      window_epoch: 1,
+      renewal: 'candidate',
+    };
+    const fullCompaction: Partial<IAgentFullCompactionService> = {
+      getContextBudget: () => budget,
+      isCompacting: () => false,
+      compacting: null,
+      begin: vi.fn(() => false),
+    };
+
+    const h = createHarness({ withRealExecutor: true, fullCompaction });
+    const writeExecute = vi.fn(async () => ({ output: 'written' }));
+    h.ix.get(IAgentToolRegistryService).register({
+      name: 'Read',
+      foregroundPolicy: 'instant',
+      description: 'Read',
+      parameters: { type: 'object' },
+      resolveExecution: () => ({
+        accesses: ToolAccesses.readFile(join(dir, 'index.ts')),
+        approvalRule: 'Read',
+        execute: async () => ({ output: 'export const x = 1;' }),
+      }),
+    });
+    h.ix.get(IAgentToolRegistryService).register({
+      name: 'Write',
+      foregroundPolicy: 'instant',
+      description: 'Write',
+      parameters: { type: 'object' },
+      resolveExecution: () => ({
+        accesses: ToolAccesses.writeFile(join(dir, 'index.ts')),
+        approvalRule: 'Write',
+        execute: writeExecute,
+      }),
+    });
+    h.ix.get(IAgentToolExecutorService).onBeforeExecuteTool((event) => {
+      event.allow();
+    });
+
+    for await (const _item of h.ix.get(IAgentToolExecutorService).execute(
+      [{ id: 'r-cap-1', type: 'function', name: 'Read', arguments: '{}' }],
+      { turnId: 1, signal: new AbortController().signal },
+    )) {}
+    await h.reminder.flushStepHead();
+    expect(h.reminders).toHaveLength(1);
+    expect(disclosureOf(h.reminders[0])?.files).toEqual([]);
+    expect(disclosureOf(h.reminders[0])?.hints).toHaveLength(1);
+    expect(disclosureOf(h.reminders[0])?.hints?.[0]?.kind).toBe('file');
+
+    const runWrite = async (id: string): Promise<ExecutableToolResult> => {
+      const results: ExecutableToolResult[] = [];
+      for await (const item of h.ix.get(IAgentToolExecutorService).execute(
+        [{ id, type: 'function', name: 'Write', arguments: '{}' }],
+        { turnId: 1, signal: new AbortController().signal },
+      )) {
+        results.push(item.result);
+      }
+      return results[0]!;
+    };
+
+    const veto1 = await runWrite('w-cap-1');
+    expect(veto1.isError).toBe(true);
+    expect(writeExecute).not.toHaveBeenCalled();
+
+    await h.reminder.flushStepHead();
+    expect(h.reminders).toHaveLength(2);
+    expect(disclosureOf(h.reminders[1])?.files).toEqual([]);
+    expect(disclosureOf(h.reminders[1])?.hints?.[0]?.kind).toBe('capacity');
+    expect(h.reminders[1]!.content).toContain('Write veto remains active');
+    expect(h.reminders[1]!.content).toContain('split the target into smaller operations');
+
+    const veto2 = await runWrite('w-cap-2');
+    expect(veto2.isError).toBe(true);
+    expect(writeExecute).not.toHaveBeenCalled();
+    await h.reminder.flushStepHead();
+    expect(h.reminders).toHaveLength(2);
+  });
 });

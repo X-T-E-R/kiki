@@ -27,6 +27,8 @@ import { Error2, ErrorCodes } from '#/errors';
 import { z } from 'zod';
 import {
   ContextAppendMessage,
+  ContextApplyCompaction,
+  ContextClear,
   ContextSpliced,
 } from '#/agent/contextMemory/contextEvents';
 import '#/agent/contextMemory/conversationTime';
@@ -163,6 +165,41 @@ export const taskNotificationDeliveryKey = defineState(
   })
   .on(TaskNotified, (s, e) => {
     if (!s.includes(e.sourceId)) s.push(e.sourceId);
+  });
+
+const taskCompactionReminderSchema = z.object({
+  activeTaskIds: z.array(z.string()),
+  pendingTaskIds: z.array(z.string()),
+}).strict();
+
+export type TaskCompactionReminderState = z.infer<typeof taskCompactionReminderSchema>;
+
+export const taskCompactionReminderKey = defineState(
+  'task.compactionReminder',
+  (): TaskCompactionReminderState => ({ activeTaskIds: [], pendingTaskIds: [] }),
+)
+  .replayable({ schema: taskCompactionReminderSchema })
+  .on(TaskStarted, (s, e) => {
+    if (!shouldListTask(e.info, true)) return;
+    if (!s.activeTaskIds.includes(e.info.taskId)) s.activeTaskIds.push(e.info.taskId);
+  })
+  .on(TaskTerminated, (s, e) => {
+    if (shouldListTask(e.info, true)) return;
+    const activeIndex = s.activeTaskIds.indexOf(e.info.taskId);
+    if (activeIndex >= 0) s.activeTaskIds.splice(activeIndex, 1);
+    const pendingIndex = s.pendingTaskIds.indexOf(e.info.taskId);
+    if (pendingIndex >= 0) s.pendingTaskIds.splice(pendingIndex, 1);
+  })
+  .on(ContextApplyCompaction, (s) => {
+    s.pendingTaskIds = [...s.activeTaskIds];
+  })
+  .on(ContextAppendMessage, (s, e) => {
+    if (isBackgroundTaskStatusMessage(e.message)) {
+      s.pendingTaskIds = [];
+    }
+  })
+  .on(ContextClear, (s) => {
+    s.pendingTaskIds = [];
   });
 
 interface BufferedTaskOutput {
@@ -406,6 +443,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     this.session = session;
     this.states.contributeState(taskKey);
     this.states.contributeState(taskNotificationDeliveryKey);
+    this.states.contributeState(taskCompactionReminderKey);
     this.states.contributeState(taskGhostsKey);
     this.states.contributeState(taskScheduledNotificationKeysKey);
     this.states.contributeState(taskDeliveredNotificationKeysKey);
@@ -649,12 +687,14 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     if (summaryIndex < 0 || hasBackgroundTaskStatusAfter(history, summaryIndex)) {
       return;
     }
+    const pendingIds = this.states.get(taskCompactionReminderKey).pendingTaskIds;
+    if (pendingIds.length === 0) return;
     let added = false;
-    for (const info of this.ghosts.values()) {
-      if (!shouldListTask(info, true)) continue;
-      if (isTaskIdMentionedAfter(history, summaryIndex, info.taskId)) continue;
-      if (!this.pendingCompactionTaskIds.has(info.taskId)) {
-        this.pendingCompactionTaskIds.add(info.taskId);
+    for (const taskId of pendingIds) {
+      const info = this.ghosts.get(taskId) ?? this.getTask(taskId);
+      if (info === undefined || !shouldListTask(info, true)) continue;
+      if (!this.pendingCompactionTaskIds.has(taskId)) {
+        this.pendingCompactionTaskIds.add(taskId);
         added = true;
       }
     }
@@ -3367,21 +3407,6 @@ function hasBackgroundTaskStatusAfter(
 ): boolean {
   for (let i = summaryIndex + 1; i < history.length; i++) {
     if (isBackgroundTaskStatusMessage(history[i]!)) return true;
-  }
-  return false;
-}
-
-function isTaskIdMentionedAfter(
-  history: readonly ContextMessage[],
-  summaryIndex: number,
-  taskId: string,
-): boolean {
-  for (let i = summaryIndex + 1; i < history.length; i++) {
-    const message = history[i]!;
-    if (message.origin?.kind === 'task' && message.origin.taskId === taskId) return true;
-    for (const part of message.content) {
-      if (part.type === 'text' && part.text.includes(taskId)) return true;
-    }
   }
   return false;
 }

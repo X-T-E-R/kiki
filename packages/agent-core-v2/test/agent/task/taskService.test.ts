@@ -71,7 +71,7 @@ import { AgentTaskPersistence } from '#/agent/task/persist';
 import { createWireMetadataRecord } from '#/wire/record';
 import { EventBusService } from '#/app/event/eventBusService';
 import { IAgentBlobService } from '#/agent/blob/agentBlobService';
-import { ContextSpliced } from '#/agent/contextMemory/contextEvents';
+import { ContextAppendMessage, ContextApplyCompaction, ContextSpliced } from '#/agent/contextMemory/contextEvents';
 import { IEventDispatcher } from '#/state/eventDispatcher';
 import { EventDispatcherService } from '#/state/eventDispatcherService';
 import { ITaskService } from '#/app/task/task';
@@ -3115,11 +3115,11 @@ describe('AgentTaskService', () => {
   it('recovers post-compaction background_task_status after restart for surviving tasks without mis-firing on reconciled ghosts or post-restore new tasks', async () => {
     const localDisposables = new DisposableStore();
     try {
-      const makeRestoredEnv = (
+      const makeRestoredEnv = async (
         docs: IAtomicDocumentStore,
         bytes: IFileSystemStorageService,
         initialMessages: readonly ContextMessage[],
-        replayedTasks: ReadonlyMap<string, AgentTaskInfo>,
+        events: readonly (TaskStarted | ContextApplyCompaction | ContextAppendMessage)[],
       ) => {
         const subIx = localDisposables.add(new TestInstantiationService());
         const bus = localDisposables.add(new EventBusService());
@@ -3171,8 +3171,8 @@ describe('AgentTaskService', () => {
         subIx.get(IAgentContextInjectorService);
         const taskSvc = subIx.get(IAgentTaskService);
         const dispatcher = subIx.get(IEventDispatcher);
-        for (const info of replayedTasks.values()) {
-          void dispatcher.dispatch(new TaskStarted({ info }));
+        for (const event of events) {
+          await dispatcher.dispatch(event);
         }
         return { taskSvc, dispatcher, memory, loop };
       };
@@ -3189,11 +3189,14 @@ describe('AgentTaskService', () => {
         detached: true,
         jobId: 'job-1',
       };
-      const recoveredEnv = makeRestoredEnv(
+      const recoveredEnv = await makeRestoredEnv(
         mediaDocs,
         mediaBytes,
         [compactionSummary('Compacted while media job ran.')],
-        new Map([[mediaInfo.taskId, mediaInfo]]),
+        [
+          new TaskStarted({ info: mediaInfo }),
+          new ContextApplyCompaction({ summary: 'Compacted while media job ran.', compactedCount: 1 }),
+        ],
       );
       recoveredEnv.taskSvc.registerMediaRecovery!(async (info) => ({
         idPrefix: 'media',
@@ -3220,6 +3223,77 @@ describe('AgentTaskService', () => {
       ).toHaveLength(1);
       await recoveredEnv.taskSvc.stop('media-rec00001');
 
+      const mentionedEnv = await makeRestoredEnv(
+        mapBackedDocs(),
+        new InMemoryStorageService(),
+        [
+          compactionSummary('Compacted while media job ran.'),
+          {
+            role: 'user',
+            content: [{ type: 'text', text: 'Can you check on media-rec00001?' }],
+            toolCalls: [],
+            origin: { kind: 'user' },
+          },
+        ],
+        [
+          new TaskStarted({ info: mediaInfo }),
+          new ContextApplyCompaction({ summary: 'Compacted while media job ran.', compactedCount: 1 }),
+        ],
+      );
+      mentionedEnv.taskSvc.registerMediaRecovery!(async (info) => ({
+        idPrefix: 'media',
+        kind: 'media',
+        description: info.description,
+        start: () => {},
+        toInfo: (base) => ({ ...base, kind: 'media', jobId: info.jobId }),
+      }));
+      await mentionedEnv.dispatcher.hooks.onDidRestore.run({});
+      await runWillBeginStepHooks(mentionedEnv.loop, false);
+      const mentionedInjections = mentionedEnv.memory.messages.filter(
+        (m) => m.origin?.kind === 'injection' && m.origin.variant === 'background_task_status',
+      );
+      expect(mentionedInjections).toHaveLength(1);
+      expect(mentionedInjections[0]?.content[0]).toEqual(expect.objectContaining({
+        type: 'text',
+        text: expect.stringContaining('media-rec00001'),
+      }));
+      await mentionedEnv.taskSvc.stop('media-rec00001');
+
+      const postCompactionMedia: AgentTaskInfo = {
+        taskId: 'media-post0002',
+        kind: 'media',
+        description: 'started after prior compaction',
+        status: 'running',
+        startedAt: 2,
+        endedAt: null,
+        detached: true,
+        jobId: 'job-2',
+      };
+      const postCompactionEnv = await makeRestoredEnv(
+        mapBackedDocs(),
+        new InMemoryStorageService(),
+        [compactionSummary('Old compaction from before task started.')],
+        [
+          new ContextApplyCompaction({ summary: 'Old compaction from before task started.', compactedCount: 1 }),
+          new TaskStarted({ info: postCompactionMedia }),
+        ],
+      );
+      postCompactionEnv.taskSvc.registerMediaRecovery!(async (info) => ({
+        idPrefix: 'media',
+        kind: 'media',
+        description: info.description,
+        start: () => {},
+        toInfo: (base) => ({ ...base, kind: 'media', jobId: info.jobId }),
+      }));
+      await postCompactionEnv.dispatcher.hooks.onDidRestore.run({});
+      await runWillBeginStepHooks(postCompactionEnv.loop, false);
+      expect(
+        postCompactionEnv.memory.messages.filter(
+          (m) => m.origin?.kind === 'injection' && m.origin.variant === 'background_task_status',
+        ),
+      ).toHaveLength(0);
+      await postCompactionEnv.taskSvc.stop('media-post0002');
+
       const ghostDocs = mapBackedDocs();
       const ghostBytes = new InMemoryStorageService();
       const deadProc: AgentTaskInfo = {
@@ -3234,11 +3308,14 @@ describe('AgentTaskService', () => {
         endedAt: null,
         detached: true,
       };
-      const ghostEnv = makeRestoredEnv(
+      const ghostEnv = await makeRestoredEnv(
         ghostDocs,
         ghostBytes,
         [compactionSummary('Compacted before crash.')],
-        new Map([[deadProc.taskId, deadProc]]),
+        [
+          new TaskStarted({ info: deadProc }),
+          new ContextApplyCompaction({ summary: 'Compacted before crash.', compactedCount: 1 }),
+        ],
       );
       await ghostEnv.dispatcher.hooks.onDidRestore.run({});
       await runWillBeginStepHooks(ghostEnv.loop, false);
@@ -3250,11 +3327,11 @@ describe('AgentTaskService', () => {
       expect(ghostEnv.taskSvc.getTask('proc-dead0001')?.status).toBe('lost');
       expect(ghostEnv.loop.queue.hasPendingRequests()).toBe(true);
 
-      const oldSummaryEnv = makeRestoredEnv(
+      const oldSummaryEnv = await makeRestoredEnv(
         mapBackedDocs(),
         new InMemoryStorageService(),
         [compactionSummary('Old compaction from yesterday.')],
-        new Map(),
+        [new ContextApplyCompaction({ summary: 'Old compaction from yesterday.', compactedCount: 1 })],
       );
       await oldSummaryEnv.dispatcher.hooks.onDidRestore.run({});
       const todayTaskId = oldSummaryEnv.taskSvc.registerTask(fakeProcessTask());
@@ -3266,19 +3343,24 @@ describe('AgentTaskService', () => {
       ).toHaveLength(0);
       await oldSummaryEnv.taskSvc.stop(todayTaskId);
 
-      const alreadyDeliveredEnv = makeRestoredEnv(
+      const deliveredStatusMessage: ContextMessage = {
+        role: 'user',
+        content: [{ type: 'text', text: 'already delivered' }],
+        toolCalls: [],
+        origin: { kind: 'injection', variant: 'background_task_status' },
+      };
+      const alreadyDeliveredEnv = await makeRestoredEnv(
         mapBackedDocs(),
         new InMemoryStorageService(),
         [
           compactionSummary('Compacted while media job ran.'),
-          {
-            role: 'user',
-            content: [{ type: 'text', text: 'already delivered' }],
-            toolCalls: [],
-            origin: { kind: 'injection', variant: 'background_task_status' },
-          },
+          deliveredStatusMessage,
         ],
-        new Map([[mediaInfo.taskId, mediaInfo]]),
+        [
+          new TaskStarted({ info: mediaInfo }),
+          new ContextApplyCompaction({ summary: 'Compacted while media job ran.', compactedCount: 1 }),
+          new ContextAppendMessage({ message: deliveredStatusMessage }),
+        ],
       );
       alreadyDeliveredEnv.taskSvc.registerMediaRecovery!(async (info) => ({
         idPrefix: 'media',
