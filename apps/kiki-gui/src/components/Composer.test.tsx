@@ -4756,16 +4756,13 @@ describe('Composer projected profile model menu', () => {
   });
 });
 
-describe('Composer on coarse pointers (phone contract)', () => {
-  // jsdom has no matchMedia; `(pointer: coarse)` is the only query the
-  // composer asks about. Stubbed per test so the desktop suites keep running
-  // without the API at all.
+describe('Composer on phone mode vs wide coarse pointers (phone contract)', () => {
   const mediaWindow = window as unknown as Record<string, unknown>;
   let originalMatchMedia: unknown;
 
-  function stubCoarsePointer(): void {
+  function stubMedia(matchesQuery: (query: string) => boolean): void {
     mediaWindow['matchMedia'] = (query: string) => ({
-      matches: query === '(pointer: coarse)',
+      matches: matchesQuery(query),
       media: query,
       onchange: null,
       addEventListener: () => {},
@@ -4774,6 +4771,14 @@ describe('Composer on coarse pointers (phone contract)', () => {
       removeListener: () => {},
       dispatchEvent: () => false,
     });
+  }
+
+  function stubPhoneMode(): void {
+    stubMedia((query) => query === '(pointer: coarse)' || query === '(pointer: coarse) and (max-width: 639px)');
+  }
+
+  function stubWideTouchLaptop(): void {
+    stubMedia((query) => query === '(pointer: coarse)');
   }
 
   beforeEach(() => {
@@ -4785,8 +4790,8 @@ describe('Composer on coarse pointers (phone contract)', () => {
     else mediaWindow['matchMedia'] = originalMatchMedia;
   });
 
-  it('turns the software-keyboard Enter into a newline; sending belongs to the button', async () => {
-    stubCoarsePointer();
+  it('turns the software-keyboard Enter into a newline on phones; sending belongs to the button', async () => {
+    stubPhoneMode();
     const onSend = vi.fn();
     const { container } = await renderComposer({ value: 'mobile draft', onSend });
     const textarea = composerInput(container);
@@ -4797,8 +4802,8 @@ describe('Composer on coarse pointers (phone contract)', () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
-  it('still sends from a hardware keyboard: Ctrl/Cmd+Enter steers the running turn', async () => {
-    stubCoarsePointer();
+  it('still sends from a hardware keyboard on phones: Ctrl/Cmd+Enter steers the running turn', async () => {
+    stubPhoneMode();
     const onSend = vi.fn();
     const onSendNow = vi.fn();
     const { container } = await renderComposer({ value: 'steer this', busy: true, onSend, onSendNow });
@@ -4809,11 +4814,22 @@ describe('Composer on coarse pointers (phone contract)', () => {
     expect(onSendNow).toHaveBeenCalledWith('steer this', []);
     expect(onSend).not.toHaveBeenCalled();
 
-    // …while the IME's plain Enter stays the newline key even mid-turn.
     await pressKey(textarea, { key: 'Enter' });
     await settle();
     expect(onSend).not.toHaveBeenCalled();
     expect(onSendNow).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps plain Enter sending on wide touch-screen laptops whose primary pointer is coarse', async () => {
+    stubWideTouchLaptop();
+    const onSend = vi.fn();
+    const { container } = await renderComposer({ value: 'touch laptop draft', onSend });
+    const textarea = composerInput(container);
+    expect(textarea.getAttribute('enterkeyhint')).toBeNull();
+
+    await pressKey(textarea, { key: 'Enter' });
+    await settle();
+    expect(onSend).toHaveBeenCalledWith('touch laptop draft', []);
   });
 });
 
