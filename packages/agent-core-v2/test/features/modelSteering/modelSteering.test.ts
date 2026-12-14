@@ -130,15 +130,15 @@ describe('AgentModelSteeringService', () => {
   });
 
   it.each([
-    { policy: {}, counts: [1, 1, 2, 2] },
-    { policy: { steeringIntervalSteps: 0 }, counts: [1, 2, 3, 4] },
-    { policy: { steeringIntervalSteps: 2 }, counts: [1, 2, 3, 4] },
-    { policy: { steeringIntervalSteps: 4 }, counts: [1, 2, 3, 4] },
-    { policy: { steeringOnTurn: true }, counts: [1, 2, 3, 4] },
-    { policy: { steeringOnInput: true }, counts: [1, 2, 3, 4] },
+    { policy: {}, counts: [1, 1, 1, 1] },
+    { policy: { steeringIntervalSteps: 0 }, counts: [1, 1, 1, 1] },
+    { policy: { steeringIntervalSteps: 2 }, counts: [1, 1, 2, 2] },
+    { policy: { steeringIntervalSteps: 4 }, counts: [1, 1, 1, 1] },
+    { policy: { steeringOnTurn: true }, counts: [1, 1, 1, 1] },
+    { policy: { steeringOnInput: true }, counts: [1, 1, 1, 1] },
     { policy: { steeringSameSourceCooldownSteps: 0 }, counts: [1, 2, 3, 4] },
-    { policy: { steeringSources: { task: { mode: 'inherit' as const } } }, counts: [1, 2, 3, 4] },
-  ])('retains all verified results and skips at most one adjacent default cue: $policy', async ({ policy, counts }) => {
+    { policy: { steeringSources: { task: { mode: 'inherit' as const } } }, counts: [1, 1, 1, 1] },
+  ])('retains all verified results and applies same-text cooldown across rapid receipt turns: $policy', async ({ policy, counts }) => {
     ctx = createTestAgent(homeDirServices(homeDir), appServices((reg) => {
       reg.definePartialInstance(IAgentCollaborationMessageStore, { listPendingAgents: async () => [], nextQueued: async () => undefined });
     }));
@@ -765,7 +765,7 @@ describe('AgentModelSteeringService', () => {
     ]);
   });
 
-  it('coalesces passive meta tools as 0 steps, consecutive read runs as 1 step, and fires immediately on provenance switch', async () => {
+  it('coalesces passive meta tools as 0 steps, consecutive read runs as 1 step, and preserves per-text cooldown across interleaved sources', async () => {
     ctx = createTestAgent(homeDirServices(homeDir));
     await bindModel(true, {
       steeringIntervalSteps: 3,
@@ -831,17 +831,27 @@ describe('AgentModelSteeringService', () => {
       origin: { kind: 'user' },
     });
     await runWillBeginStepHooks(loop, false);
+    expect(steeringMessages(memory)).toHaveLength(2);
+
+    appendCompletedSteps(memory, 1);
+    memory.append({
+      role: 'user',
+      content: [{ type: 'text', text: 'User follow-up once cooldown expires' }],
+      toolCalls: [],
+      origin: { kind: 'user' },
+    });
+    await runWillBeginStepHooks(loop, false);
     expect(steeringMessages(memory)).toHaveLength(3);
     expect(steeringMessages(memory).at(-1)!.content).toEqual([{ type: 'text', text: wrapSystemReminder('CLASSIFY THEN ACT') }]);
   });
 
-  it('injects once per consecutive task/agent/configured-thread receipt turn with steering_interval_steps=0 without repeating intra-turn tool steps', async () => {
+  it('applies per-text cooldown across consecutive receipt turns and shared agent/task cues while injecting new distinct cues immediately', async () => {
     ctx = createTestAgent(homeDirServices(homeDir));
     await bindModel(true, {
       steeringIntervalSteps: 0,
       steeringSources: {
-        task: { mode: 'custom', custom: { steering: { text: 'TASK RECEIPT CUE' }, steering_interval_steps: 0 } },
-        agent: { mode: 'custom', custom: { steering: { text: 'AGENT RECEIPT CUE' }, steering_interval_steps: 0 } },
+        task: { mode: 'custom', custom: { steering: { text: 'SHARED RECEIPT CUE' }, steering_interval_steps: 0 } },
+        agent: { mode: 'custom', custom: { steering: { text: 'SHARED RECEIPT CUE' }, steering_interval_steps: 0 } },
         thread: { mode: 'custom', custom: { steering: { text: 'THREAD RECEIPT CUE' }, steering_interval_steps: 0 } },
       },
     });
@@ -856,7 +866,7 @@ describe('AgentModelSteeringService', () => {
     });
     await runWillBeginStepHooks(loop, true);
     expect(steeringMessages(memory)).toHaveLength(1);
-    expect(steeringMessages(memory)[0]!.content).toEqual([{ type: 'text', text: wrapSystemReminder('TASK RECEIPT CUE') }]);
+    expect(steeringMessages(memory)[0]!.content).toEqual([{ type: 'text', text: wrapSystemReminder('SHARED RECEIPT CUE') }]);
 
     appendCompletedSteps(memory, 2);
     await runWillBeginStepHooks(loop, false);
@@ -864,59 +874,86 @@ describe('AgentModelSteeringService', () => {
 
     memory.append({
       role: 'user',
-      content: [{ type: 'text', text: 'Second child receipt' }],
+      content: [{ type: 'text', text: 'Second child receipt within cooldown' }],
       toolCalls: [],
       origin: { kind: 'task', taskId: 'task-2', notificationId: 'n-2', status: 'completed' },
     });
     await runWillBeginStepHooks(loop, true);
-    expect(steeringMessages(memory)).toHaveLength(2);
-    expect(steeringMessages(memory)[1]!.content).toEqual([{ type: 'text', text: wrapSystemReminder('TASK RECEIPT CUE') }]);
+    expect(steeringMessages(memory)).toHaveLength(1);
 
     appendCompletedSteps(memory, 1);
-    await runWillBeginStepHooks(loop, false);
-    expect(steeringMessages(memory)).toHaveLength(2);
-
     memory.append({
       role: 'user',
-      content: [{ type: 'text', text: 'Agent message 1' }],
+      content: [{ type: 'text', text: 'Agent message sharing identical cue within cooldown' }],
       toolCalls: [],
       origin: { kind: 'agent_message', messageId: 'm-1', senderAgentId: 'child-1', senderTaskName: 'c1' },
     });
     await runWillBeginStepHooks(loop, true);
-    expect(steeringMessages(memory)).toHaveLength(3);
+    expect(steeringMessages(memory)).toHaveLength(1);
 
     appendCompletedSteps(memory, 1);
     memory.append({
       role: 'user',
-      content: [{ type: 'text', text: 'Agent message 2' }],
-      toolCalls: [],
-      origin: { kind: 'agent_message', messageId: 'm-2', senderAgentId: 'child-2', senderTaskName: 'c2' },
-    });
-    await runWillBeginStepHooks(loop, true);
-    expect(steeringMessages(memory)).toHaveLength(4);
-
-    appendCompletedSteps(memory, 1);
-    memory.append({
-      role: 'user',
-      content: [{ type: 'text', text: 'Peer thread 1' }],
+      content: [{ type: 'text', text: 'Peer thread 1 with distinct cue' }],
       toolCalls: [],
       origin: { kind: 'peer_thread', source: { hostId: 'example-host', workspaceId: 'example-workspace', sessionId: 's-1' }, messageId: 'p-1', acceptedAt: 1 },
     });
     await runWillBeginStepHooks(loop, true);
-    expect(steeringMessages(memory)).toHaveLength(5);
+    expect(steeringMessages(memory)).toHaveLength(2);
+    expect(steeringMessages(memory)[1]!.content).toEqual([{ type: 'text', text: wrapSystemReminder('THREAD RECEIPT CUE') }]);
 
     appendCompletedSteps(memory, 1);
     memory.append({
       role: 'user',
-      content: [{ type: 'text', text: 'Peer thread 2' }],
+      content: [{ type: 'text', text: 'Task receipt ping-pong right after peer thread' }],
+      toolCalls: [],
+      origin: { kind: 'task', taskId: 'task-3', notificationId: 'n-3', status: 'completed' },
+    });
+    await runWillBeginStepHooks(loop, true);
+    expect(steeringMessages(memory)).toHaveLength(2);
+
+    appendCompletedSteps(memory, 5);
+    memory.append({
+      role: 'user',
+      content: [{ type: 'text', text: 'Task receipt after 10 coalesced steps since SHARED RECEIPT CUE' }],
+      toolCalls: [],
+      origin: { kind: 'task', taskId: 'task-4', notificationId: 'n-4', status: 'completed' },
+    });
+    await runWillBeginStepHooks(loop, true);
+    expect(steeringMessages(memory)).toHaveLength(3);
+    expect(steeringMessages(memory)[2]!.content).toEqual([{ type: 'text', text: wrapSystemReminder('SHARED RECEIPT CUE') }]);
+
+    appendCompletedSteps(memory, 1);
+    memory.append({
+      role: 'user',
+      content: [{ type: 'text', text: 'Peer thread 2 within cooldown' }],
       toolCalls: [],
       origin: { kind: 'peer_thread', source: { hostId: 'example-host', workspaceId: 'example-workspace', sessionId: 's-1' }, messageId: 'p-2', acceptedAt: 2 },
     });
     await runWillBeginStepHooks(loop, true);
-    expect(steeringMessages(memory)).toHaveLength(6);
+    expect(steeringMessages(memory)).toHaveLength(3);
   });
 
-  it('keeps rapid user->user, cron_job/cron_missed patrols, and post-compaction recovery replay excluded from receipt-turn cooldown bypass', async () => {
+  it('decouples large steeringIntervalSteps from the default 10-step new-input cooldown', async () => {
+    ctx = createTestAgent(homeDirServices(homeDir));
+    await bindModel(true, { steeringIntervalSteps: 25 });
+    const memory = ctx.get(IAgentContextMemoryService);
+    const loop = ctx.get(IAgentLoopService);
+
+    memory.append({ role: 'user', content: [{ type: 'text', text: 'Human 1' }], toolCalls: [], origin: { kind: 'user' } });
+    await runWillBeginStepHooks(loop, true);
+    expect(steeringMessages(memory)).toHaveLength(1);
+
+    appendCompletedSteps(memory, DEFAULT_SAME_SOURCE_STEER_STEPS);
+    await runWillBeginStepHooks(loop, false);
+    expect(steeringMessages(memory)).toHaveLength(1);
+
+    memory.append({ role: 'user', content: [{ type: 'text', text: 'Human 2 after 10 steps' }], toolCalls: [], origin: { kind: 'user' } });
+    await runWillBeginStepHooks(loop, true);
+    expect(steeringMessages(memory)).toHaveLength(2);
+  });
+
+  it('keeps rapid user->user, cron_job/cron_missed patrols, and post-compaction recovery replay within cooldown', async () => {
     ctx = createTestAgent(homeDirServices(homeDir));
     await bindModel(true, {
       steeringIntervalSteps: 0,
@@ -956,12 +993,12 @@ describe('AgentModelSteeringService', () => {
 
     memory.append({
       role: 'user',
-      content: [{ type: 'text', text: 'Task receipt 1' }],
+      content: [{ type: 'text', text: 'Task receipt 1 inheriting user cue within cooldown' }],
       toolCalls: [],
       origin: { kind: 'task', taskId: 'task-c1', notificationId: 'nc-1', status: 'completed' },
     });
     await runWillBeginStepHooks(loop, true);
-    expect(steeringMessages(memory)).toHaveLength(3);
+    expect(steeringMessages(memory)).toHaveLength(2);
 
     memory.append({
       role: 'user',
@@ -970,7 +1007,7 @@ describe('AgentModelSteeringService', () => {
       origin: { kind: 'task', taskId: 'task-c2', notificationId: 'nc-2', status: 'completed' },
     });
     await runWillBeginStepHooks(loop, false);
-    expect(steeringMessages(memory)).toHaveLength(3);
+    expect(steeringMessages(memory)).toHaveLength(2);
 
     memory.append({
       role: 'user',
@@ -984,6 +1021,6 @@ describe('AgentModelSteeringService', () => {
       messages: [{ role: 'user', content: [{ type: 'text', text: 'Compaction summary' }], toolCalls: [], origin: { kind: 'compaction_summary' } }],
     }));
     await runWillBeginStepHooks(loop, false);
-    expect(steeringMessages(memory)).toHaveLength(3);
+    expect(steeringMessages(memory)).toHaveLength(2);
   });
 });
