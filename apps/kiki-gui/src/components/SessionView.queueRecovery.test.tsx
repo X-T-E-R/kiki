@@ -885,7 +885,7 @@ it.each(['session_media', 'blobref'] as const)('restores serialized queued %s or
     contentRefsFor: () => [], ...contentRead, holdQueued, replaceQueued,
   };
   fixture.controller = controller;
-  const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII='), c => c.codePointAt(0));
+  const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII='), c => c.codePointAt(0) ?? 0);
   fixture.readPreview.mockResolvedValue({ bytes: png, mime: 'image/png', name: 'saved.png' });
   root = createRoot(container);
   await act(async () => root!.render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><I18nProvider><MemoryRouter initialEntries={['/s/session-example']}><Routes><Route element={<ConversationShell />}><Route path="/s/:id" element={<SessionRouteView sessionId="session-example" sessions={[]} onToggleSidebar={() => {}} />} /></Route></Routes></MemoryRouter></I18nProvider></QueryClientProvider>));
@@ -1148,7 +1148,7 @@ it('cancels pending queued previews, restores the parked draft and rejects late 
   expect(replaceQueued).not.toHaveBeenCalled();
   await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Edit queued prompt"]')!.click());
   expect(pending).toHaveLength(2);
-  const preview = { bytes: Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII='), char => char.codePointAt(0)), mime: 'image/png', name: 'saved.png' };
+  const preview = { bytes: Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII='), char => char.codePointAt(0) ?? 0), mime: 'image/png', name: 'saved.png' };
   await act(async () => { pending[0]!.resolve(preview); });
   expect(container.querySelector('[data-context-tray] img')).toBeNull();
   expect(pending[1]!.signal.aborted).toBe(false);
