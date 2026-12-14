@@ -32,6 +32,7 @@ import { composerInput } from '../components/composerInputTestUtils';
 import { NavScopeBoundary } from '../components/NavScopeBoundary';
 import { HostProvider, browserHost, type HostAdapter } from '../host';
 import { I18nProvider } from '../i18n';
+import { clearNavHistory } from '../lib/navHistory';
 import { resetLaunchWindowMode } from '../lib/spaces';
 import { ConnectionProvider } from './connection';
 
@@ -254,8 +255,19 @@ interface RecordedBrokerPrompt {
   readonly body: Record<string, unknown>;
 }
 
-function createFakeServer(options?: { readonly subtextInitiallyCold?: boolean }) {
+function createFakeServer(options?: {
+  readonly subtextInitiallyCold?: boolean;
+  readonly isolatedSpace?: {
+    readonly id: string;
+    readonly name: string;
+    readonly color?: string;
+    readonly path: string;
+    readonly sessions: readonly Session[];
+    readonly workspaces: ReadonlyArray<{ id: string; name: string; root: string; pinned: boolean }>;
+  };
+}) {
   let subtextHot = options?.subtextInitiallyCold !== true;
+  const isolated = options?.isolatedSpace;
   const recordedBrokerPrompts: RecordedBrokerPrompt[] = [];
   const recordedLocalHomePrompts: Array<{ homeId: string; sessionId: string; body: Record<string, unknown> }> = [];
   const recordedBrokerCalls: Array<{ connectionId: string; operation: string; params?: Record<string, string>; body?: unknown }> = [];
@@ -286,7 +298,7 @@ function createFakeServer(options?: { readonly subtextInitiallyCold?: boolean })
   ): Response => {
     const sessions =
       domain === 'local'
-        ? LOCAL_SESSIONS
+        ? (isolated?.sessions ?? LOCAL_SESSIONS)
         : domain === 'mac'
           ? MAC_SESSIONS
           : domain === 'gpu'
@@ -296,7 +308,7 @@ function createFakeServer(options?: { readonly subtextInitiallyCold?: boolean })
               : SUBTEXT_SESSIONS;
     const workspaces =
       domain === 'local'
-        ? LOCAL_WORKSPACES
+        ? (isolated?.workspaces ?? LOCAL_WORKSPACES)
         : domain === 'mac'
           ? MAC_WORKSPACES
           : domain === 'gpu'
@@ -306,7 +318,9 @@ function createFakeServer(options?: { readonly subtextInitiallyCold?: boolean })
               : SUBTEXT_WORKSPACES;
     const meta =
       domain === 'local'
-        ? makeMeta(LOCAL_HOME_ID, 'srv-local')
+        ? (isolated !== undefined
+            ? { ...makeMeta(`home-${isolated.id}`, `srv-${isolated.id}`), current_space_id: isolated.id }
+            : makeMeta(LOCAL_HOME_ID, 'srv-local'))
         : domain === 'mac'
           ? makeMeta(MAC_HOME_ID, 'srv-mac')
           : domain === 'gpu'
@@ -547,12 +561,25 @@ function createFakeServer(options?: { readonly subtextInitiallyCold?: boolean })
 
     // Local control-plane endpoints
     if (pathname === '/api/remote-connections' && method === 'GET') {
-      return envelope(REMOTE_CONNECTIONS);
+      return envelope(isolated !== undefined ? [] : REMOTE_CONNECTIONS);
     }
     if (pathname === '/api/remote-connections/handshake' && method === 'GET') {
-      return envelope({ targetLabel: 'Workstation Win11', homeId: LOCAL_HOME_ID });
+      return envelope({ targetLabel: isolated?.name ?? 'Workstation Win11', homeId: isolated ? `home-${isolated.id}` : LOCAL_HOME_ID });
     }
     if (pathname === '/api/homes' && method === 'GET') {
+      if (isolated !== undefined) {
+        return envelope({
+          items: [
+            {
+              id: isolated.id,
+              name: isolated.name,
+              ...(isolated.color !== undefined ? { color: isolated.color } : {}),
+              path: isolated.path,
+              primary: false,
+            },
+          ],
+        });
+      }
       return envelope({
         items: [
           { id: 'main', name: 'Main space', path: 'C:/Users/example/.kiki', primary: true },
@@ -562,6 +589,9 @@ function createFakeServer(options?: { readonly subtextInitiallyCold?: boolean })
       });
     }
     if (pathname === '/api/local-homes/statuses' && method === 'GET') {
+      if (isolated !== undefined) {
+        return envelope({ items: [] });
+      }
       return envelope({
         items: [
           { id: SIYU_SPACE_ID, hot: true, serverHomeId: SIYU_SERVER_HOME_ID, busyCount: 1, pendingCount: 0 },
@@ -688,6 +718,7 @@ afterAll(() => {
 beforeEach(() => {
   localStorage.clear();
   sessionStorage.clear();
+  clearNavHistory();
   resetLayoutPreferencesForTests();
   resetLaunchWindowMode();
   configureSpaceStorage(null);
@@ -1307,4 +1338,101 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
     expect(router!.state.location.pathname).toBe(`/h/${SUBTEXT_SPACE_ID}/new`);
     expect(activeSpace()).toBeNull();
   }, 60_000);
+
+  it('cold-boots an isolated unregistered child space anchored on itself without falling into all-spaces or calling readMainFleet', async () => {
+    const CTF_SPACE_ID = 'h-ctf';
+    const CTF_SESSION = makeSession({
+      id: 'session-ctf-1',
+      title: 'CTF Binary Exploit Lab',
+      workspace_id: 'ws-ctf',
+    });
+
+    // Simulate fresh isolated userDataDir with NO persisted spaceScope in localStorage.
+    localStorage.clear();
+    sessionStorage.clear();
+    resetLayoutPreferencesForTests();
+    configureSpaceStorage({ homeId: CTF_SPACE_ID, name: 'CTF', color: '#8a5a44' });
+    localStorage.setItem('kiki.connection', JSON.stringify({ url: LOCAL_ENDPOINT, token: LOCAL_TOKEN }));
+
+    const readMainFleetSpy = vi.fn(async () => ({
+      mainHomeId: 'main' as const,
+      remoteConnections: REMOTE_CONNECTIONS,
+    }));
+
+    const server = createFakeServer({
+      isolatedSpace: {
+        id: CTF_SPACE_ID,
+        name: 'CTF',
+        color: '#8a5a44',
+        path: 'D:/Spaces/ctf',
+        sessions: [CTF_SESSION],
+        workspaces: [{ id: 'ws-ctf', name: 'CTF', root: 'D:/Spaces/ctf', pinned: false }],
+      },
+    });
+    globalThis.WebSocket = MockWebSocket as unknown as typeof WebSocket;
+    globalThis.fetch = server.fetchImpl;
+
+    const desktopHost = {
+      ...browserHost,
+      activeSpace: async () => ({ homeId: CTF_SPACE_ID, name: 'CTF', color: '#8a5a44' }),
+      readMainFleet: readMainFleetSpy,
+      spaceStatuses: async () => [],
+    } as unknown as HostAdapter;
+
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    router = createMemoryRouter(
+      [{ path: '*', element: <NavScopeBoundary><App /></NavScopeBoundary> }],
+      { initialEntries: ['/new'] },
+    );
+
+    await act(async () => {
+      root!.render(
+        <HostProvider host={desktopHost}>
+          <I18nProvider>
+            <ConnectionProvider>
+              <RouterProvider router={router!} />
+            </ConnectionProvider>
+          </I18nProvider>
+        </HostProvider>,
+      );
+    });
+    await settle(16);
+    for (
+      let attempt = 0;
+      attempt < 40 && (!document.querySelector('[data-app-rail]') || !document.querySelector('[data-session-sidebar]'));
+      attempt += 1
+    ) {
+      await settle(4);
+    }
+
+    // Isolated space stays anchored on itself: no `all` tile, no `local:main` tile, no `readMainFleet` call.
+    expect(document.querySelector('[data-app-rail]')).not.toBeNull();
+    expect(readMainFleetSpy).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-rail-space="all"]')).toBeNull();
+    expect(document.querySelector('[data-rail-space="local:main"]')).toBeNull();
+    expect(document.querySelector(`[data-rail-space="space:${CTF_SPACE_ID}"]`)?.getAttribute('aria-current')).toBe('page');
+
+    // Sidebar displays the isolated space's own title and session without any main-space leakage.
+    const sidebar = document.querySelector<HTMLElement>('[data-session-sidebar]');
+    expect(sidebar).not.toBeNull();
+    expect(sidebar!.textContent).toContain('CTF');
+    expect(sidebar!.textContent).toContain('CTF Binary Exploit Lab');
+    expect(document.querySelector('[data-session-row="session-L1"]')).toBeNull();
+
+    // Clicking Inbox & Usage keeps spaceScope anchored to `local:h-ctf` and self remains recoverable.
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-rail-agg-inbox]')!.click();
+    });
+    await settle(6);
+    expect(readLayoutPreferences().spaceScope).toBe(`local:${CTF_SPACE_ID}`);
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>(`[data-rail-space="space:${CTF_SPACE_ID}"]`)!.click();
+    });
+    await settle(6);
+    expect(readLayoutPreferences().spaceScope).toBe(`local:${CTF_SPACE_ID}`);
+    expect(readLayoutPreferences().sidebarMode).toBe('sessions');
+    expect(document.querySelector(`[data-rail-space="space:${CTF_SPACE_ID}"]`)?.getAttribute('aria-current')).toBe('page');
+  }, 30_000);
 });

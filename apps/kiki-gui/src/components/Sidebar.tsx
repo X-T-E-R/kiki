@@ -133,6 +133,7 @@ import { useInboxTriageState, type InboxTriageController } from '../lib/useInbox
 import {
   ALL_SPACE_SCOPE,
   matchesSpaceScope,
+  resolveSpaceScope,
   spaceKeyToScope,
   type LocalHomeStatusItem,
   type MultiSpaceHealth,
@@ -593,9 +594,11 @@ function PrimaryNav({
   const cleanPathname = stripPlacePrefix(location.pathname);
   const layoutPrefs = useLayoutPreferences();
   const phone = usePhoneMode();
-  const spaceScope = layoutPrefs.spaceScope ?? ALL_SPACE_SCOPE;
-  const pinnedNavItems = shownPinnedNavItems(layoutPrefs, { phone, railActive });
   const activeConn = useConnection();
+  const spaceScope = resolveSpaceScope(layoutPrefs.spaceScope, {
+    rootSpaceKey: localSpaceKey ?? activeConn.localSpaceKey ?? currentSpaceId(),
+  });
+  const pinnedNavItems = shownPinnedNavItems(layoutPrefs, { phone, railActive });
   const placePending = placeScopedClient && activeConn.scopeId === 'local';
   const slotsMatchActiveConn = placeScopedClient || routePrefix === '';
   const sessionPluginPanel = useSessionPluginPanelSnapshot();
@@ -1495,7 +1498,10 @@ export function Sidebar({
     });
   }, [rawRooms, renamedTitles]);
   const layoutPrefs = useLayoutPreferences();
-  const spaceScope = layoutPrefs.spaceScope ?? ALL_SPACE_SCOPE;
+  const spaceScope = resolveSpaceScope(layoutPrefs.spaceScope, {
+    rootSpaceKey: effectiveLocalSpaceKey,
+    allowAllScope: hasMultipleSpaces || effectiveLocalSpaceKey === MAIN_SPACE_ID,
+  });
   const [originFilterKey, setOriginFilterKey] = useState<string | null>(null);
   const effectiveOriginFilterKey =
     spaceScope === ALL_SPACE_SCOPE && hasMultipleSpaces ? originFilterKey : null;
@@ -1788,9 +1794,9 @@ export function Sidebar({
       ? rawFocusedLocalId
       : undefined;
   const localSpaceTitle =
-    currentSpaceId() === MAIN_SPACE_ID
+    effectiveLocalSpaceKey === MAIN_SPACE_ID
       ? t('sidebar.space.thisComputer')
-      : (currentSpace()?.name ?? currentSpaceId());
+      : (localSpacesById.get(effectiveLocalSpaceKey)?.name ?? currentSpace()?.name ?? effectiveLocalSpaceKey);
   const selectedRemoteSource =
     selectedRemoteId !== undefined
       ? multiSpaceSources?.find((src) => src.spaceKey === spaceScope)

@@ -48,6 +48,7 @@ import { pushToast, UNDO_TOAST_MS } from '../../lib/toasts';
 import { threadBridgeKeys } from '../../lib/threadBridges';
 import {
   ALL_SPACE_SCOPE,
+  resolveSpaceScope,
   spaceKeyToScope,
   spaceScopeToKey,
   type MultiSpaceHealth,
@@ -100,7 +101,12 @@ export function SpaceScopeControl({ healthBySpace, singleSpaceFallback = false }
   const [actionBusy, setActionBusy] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
 
-  const spaceScope = layoutPrefs.spaceScope ?? ALL_SPACE_SCOPE;
+  const here = currentSpace();
+  const rootSpaceKey = here !== null && !here.homeId.startsWith('remote:') ? here.homeId : (meta?.current_space_id ?? currentSpaceId());
+  const spaceScope = resolveSpaceScope(layoutPrefs.spaceScope, {
+    rootSpaceKey,
+    forceSingleSpace: singleSpaceFallback,
+  });
   const focusedKey = spaceScopeToKey(spaceScope);
   const inSshScope = typeof sshLabel === 'string' && sshLabel.length > 0;
   const inBrokeredScope =
@@ -123,7 +129,6 @@ export function SpaceScopeControl({ healthBySpace, singleSpaceFallback = false }
 
   const statuses = useSpaceStatuses(host);
   const mode = launchWindowMode(readDesktopPrefs().windowMode);
-  const here = currentSpace();
   const localServerHomeId = !inBrokeredScope ? meta?.server_home_id : undefined;
   const records = remoteConnections.data ?? [];
   // Self-loop guard: never display a pairing that loops back to this local server.
@@ -133,7 +138,8 @@ export function SpaceScopeControl({ healthBySpace, singleSpaceFallback = false }
         (record) => hasGuiPurpose(record) && (localServerHomeId === undefined || record.target.homeId !== localServerHomeId),
       );
   const items = spaces.data ?? [];
-  const others = items.filter((item) => item.id !== MAIN_SPACE_ID);
+  const hasMainSpace = rootSpaceKey === MAIN_SPACE_ID || items.some((item) => item.id === MAIN_SPACE_ID);
+  const others = hasMainSpace ? items.filter((item) => item.id !== MAIN_SPACE_ID) : items;
   const localUnavailable = desktop && directoryClient === null;
   const localLoading = localUnavailable || (directoryClient !== null && spaces.isPending);
   const localError = directoryClient !== null && spaces.isError && !isLocalOwnerRequiredError(spaces.error);
@@ -141,8 +147,8 @@ export function SpaceScopeControl({ healthBySpace, singleSpaceFallback = false }
 
   const mainItem = items.find((item) => item.id === MAIN_SPACE_ID) ?? ({ id: MAIN_SPACE_ID, name: MAIN_SPACE_ID } as SpaceListItem);
   const ordered: readonly SpaceListItem[] = ready
-    ? [mainItem, ...others]
-    : (!desktop && !inBrokeredScope && !localLoading && !localError ? [mainItem] : []);
+    ? (hasMainSpace ? [mainItem, ...others] : others)
+    : (!desktop && !inBrokeredScope && !localLoading && !localError && hasMainSpace ? [mainItem] : []);
 
   const hasRemoteComputers = remoteItems.length > 0;
   const pending = mode === 'switch' ? otherSpacesPending(statuses.data) : 0;

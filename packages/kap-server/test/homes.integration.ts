@@ -563,4 +563,56 @@ describe('space registration REST', () => {
     expect((await call(main, '/api/homes')).data).toMatchObject({ items: [{ id: 'main' }, { id }] });
     expect((await call(main, '/api/homes', 'POST', { name: 'Main', path: root })).code).not.toBe(0);
   });
+
+  it('isolates an unregistered child space to itself in GET /api/homes without exposing main or siblings', async () => {
+    root = await mkdtemp(join(tmpdir(), 'kiki-isolated-homes-'));
+    const main = await boot(root);
+    const siblingPath = join(root, 'registered-sibling');
+    const createdSibling = await call(main, '/api/homes', 'POST', { name: 'Sibling', path: siblingPath });
+    expect(createdSibling.code).toBe(0);
+
+    const isolatedPath = join(root, 'isolated-ctf');
+    await mkdir(isolatedPath, { recursive: true });
+    await writeFile(
+      join(isolatedPath, 'home.toml'),
+      `schema = 1\nid = "h-ctf"\nname = "CTF"\ncolor = "#295c58"\nbase = ${JSON.stringify(root)}\n`,
+    );
+    const isolated = await boot(isolatedPath);
+    const isolatedList = await call(isolated, '/api/homes');
+    expect(isolatedList).toMatchObject({
+      code: 0,
+      data: {
+        items: [{
+          id: 'h-ctf',
+          name: 'CTF',
+          color: '#295c58',
+          path: isolatedPath,
+          primary: false,
+          credentials_shared: true,
+        }],
+      },
+    });
+    expect((isolatedList.data as { items: SpaceRecord[] }).items).toHaveLength(1);
+
+    const noBasePath = join(root, 'standalone-space');
+    await mkdir(noBasePath, { recursive: true });
+    await writeFile(
+      join(noBasePath, 'home.toml'),
+      'schema = 1\nid = "h-solo"\nname = "Solo"\n',
+    );
+    const solo = await boot(noBasePath);
+    const soloList = await call(solo, '/api/homes');
+    expect(soloList).toMatchObject({
+      code: 0,
+      data: {
+        items: [{
+          id: 'h-solo',
+          name: 'Solo',
+          path: noBasePath,
+          primary: false,
+        }],
+      },
+    });
+    expect((soloList.data as { items: SpaceRecord[] }).items).toHaveLength(1);
+  });
 });

@@ -115,6 +115,15 @@ function validateRegisteredChild(
   return { id: record.id, name: result.space.name, path: record.path };
 }
 
+function isRegisteredCurrentSpace(
+  bootstrap: { readonly spaceId?: string; readonly homeDir: string; readonly baseHomeDir?: string },
+  records: readonly z.infer<typeof spaceRecordSchema>[],
+): boolean {
+  if (bootstrap.spaceId === undefined) return true;
+  if (bootstrap.baseHomeDir === undefined) return false;
+  return records.some((entry) => entry.id === bootstrap.spaceId && samePath(entry.path, bootstrap.homeDir));
+}
+
 /** Revalidate a registered local home and locate its live loopback daemon and local-owner token. */
 export async function resolveAuthorizedLocalHome(core: Scope, homeId: string): Promise<ResolvedLocalHome> {
   if (!VALID_HOME_ID.test(homeId) || homeId === '.' || homeId === '..') {
@@ -122,6 +131,15 @@ export async function resolveAuthorizedLocalHome(core: Scope, homeId: string): P
   }
   const bootstrap = core.accessor.get(IBootstrapService);
   const mainHomeDir = bootstrap.baseHomeDir ?? bootstrap.homeDir;
+  if (bootstrap.spaceId !== undefined) {
+    if (homeId === bootstrap.spaceId) {
+      throw new AdmissionError(400, 'same_home_direct');
+    }
+    const currentRecords = bootstrap.baseHomeDir !== undefined ? await readHomesFile(mainHomeDir) : [];
+    if (!isRegisteredCurrentSpace(bootstrap, currentRecords)) {
+      throw new AdmissionError(404, 'registered_space_not_found');
+    }
+  }
   let target: { readonly id: string; readonly name: string; readonly path: string };
   if (homeId === 'main') {
     if (samePath(mainHomeDir, bootstrap.homeDir)) {
@@ -164,11 +182,16 @@ export async function listAuthorizedLocalHomeStatuses(
 ): Promise<LocalHomeStatusItem[]> {
   const bootstrap = core.accessor.get(IBootstrapService);
   const mainHomeDir = bootstrap.baseHomeDir ?? bootstrap.homeDir;
+  const records = bootstrap.spaceId !== undefined && bootstrap.baseHomeDir === undefined
+    ? []
+    : await readHomesFile(mainHomeDir);
+  if (!isRegisteredCurrentSpace(bootstrap, records)) {
+    return [];
+  }
   const targets: Array<{ readonly id: string; readonly path: string }> = [];
   if (bootstrap.baseHomeDir !== undefined && !samePath(mainHomeDir, bootstrap.homeDir)) {
     targets.push({ id: 'main', path: mainHomeDir });
   }
-  const records = await readHomesFile(mainHomeDir);
   for (const record of records) {
     if (samePath(record.path, bootstrap.homeDir)) continue;
     try {

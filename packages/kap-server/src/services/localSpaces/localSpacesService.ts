@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, normalize, resolve } from 'node:path';
 import { z } from 'zod';
 import { readSpaceHome } from '@kiki/agent-core-v2/app/bootstrap/spaceHome';
 import { readBoundedJsonBody } from '@kiki/klient/transports/http/bounded-body';
@@ -24,6 +24,7 @@ export interface BusySessionsSnapshot {
 
 export interface LocalSpacesServiceOptions {
   readonly mainHomeDir: string;
+  readonly currentHomeDir?: string;
   readonly currentSpaceId: string;
   readonly desktopManaged?: boolean;
   readonly now?: () => number;
@@ -97,7 +98,38 @@ export class LocalSpacesService {
   }
 
   async snapshot(): Promise<{ spaces: DesktopLocalSpaceSummary[]; statuses: DesktopSpaceStatus[] }> {
-    const records = await readHomesFile(this.options.mainHomeDir);
+    const currentHomeDir = this.options.currentHomeDir;
+    const isSameAsMain = currentHomeDir !== undefined && samePath(currentHomeDir, this.options.mainHomeDir);
+    const records = this.options.currentSpaceId !== 'main' && isSameAsMain
+      ? []
+      : await readHomesFile(this.options.mainHomeDir);
+    if (this.options.currentSpaceId !== 'main') {
+      const registeredSelf = !isSameAsMain && records.some((record) =>
+        record.id === this.options.currentSpaceId &&
+        (currentHomeDir === undefined || samePath(record.path, currentHomeDir)),
+      );
+      if (!registeredSelf) {
+        const selfPath = currentHomeDir ?? this.options.mainHomeDir;
+        const selfHome = readSpaceHome(selfPath).space;
+        const instances = await this.instancesFor(selfPath);
+        const live = newest(instances);
+        const observed = await this.observeSpace(this.options.currentSpaceId, selfPath, live);
+        return {
+          spaces: [this.summarize({
+            homeId: this.options.currentSpaceId,
+            name: selfHome?.name ?? this.options.currentSpaceId,
+            path: selfPath,
+            color: selfHome?.color,
+            preset: selfHome?.preset,
+            isPrimary: false,
+            registered: false,
+            instance: live,
+            desktopManaged: observed?.desktopManaged,
+          })],
+          statuses: [this.statusFor(this.options.currentSpaceId, live, observed)],
+        };
+      }
+    }
     const summaries: DesktopLocalSpaceSummary[] = [];
     const statuses: DesktopSpaceStatus[] = [];
     const mainInstances = await this.instancesFor(this.options.mainHomeDir);
@@ -239,6 +271,12 @@ async function readHomesFile(mainHomeDir: string): Promise<z.infer<typeof spaceR
     throw error;
   }
   return homesFileSchema.parse(JSON.parse(text));
+}
+
+function samePath(left: string, right: string): boolean {
+  const a = normalize(resolve(left));
+  const b = normalize(resolve(right));
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
 function newest(instances: readonly ServerInstanceInfo[]): ServerInstanceInfo | undefined {

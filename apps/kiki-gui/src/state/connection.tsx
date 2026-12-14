@@ -2166,15 +2166,19 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
     const activeRecovery = selection?.source === 'desktop' && desktopRecoveryRef.current?.client === client
       ? desktopRecoveryRef.current
       : null;
+    const resolvedSpaceKey =
+      connectionId === null
+        ? (activeSpace()?.homeId ?? meta.current_space_id ?? spaceKey)
+        : spaceKey;
     const resolvedLocalSpaceKey =
       bootLocalSpaceRef.current?.homeId
-      ?? (connectionId === null ? spaceKey : 'main');
+      ?? (connectionId === null ? resolvedSpaceKey : 'main');
     const resolvedLocalScopeId =
       localSelection?.scopeId
       ?? localSelectionRef.current?.scopeId
       ?? (selection?.source !== 'remote' && selection?.source !== 'ssh' ? scopeId : 'local');
     return {
-      connectionId, connectionSource: selection?.source ?? null, spaceKey, localSpaceKey: resolvedLocalSpaceKey, localScopeId: resolvedLocalScopeId, localServerHomeId: selection?.source === 'remote' ? undefined : meta.server_home_id, scopeId, connectionRef: activeConnectionRef, sshLabel: selection?.profile?.label ?? null,
+      connectionId, connectionSource: selection?.source ?? null, spaceKey: resolvedSpaceKey, localSpaceKey: resolvedLocalSpaceKey, localScopeId: resolvedLocalScopeId, localServerHomeId: selection?.source === 'remote' ? undefined : meta.server_home_id, scopeId, connectionRef: activeConnectionRef, sshLabel: selection?.profile?.label ?? null,
       activateSshProfile, activateLocal, restoreLocal, scopeAdapter,
       hasRetainedSession: (sessionId) => controllersRef.current.hasRetained(sessionId, client),
       needsScopeReload, clearScopeReload,

@@ -26,6 +26,7 @@ export interface DesktopServices {
   readonly subscribeQueue: SubscribeIntentQueue;
   readonly spaces: SpaceCatalog;
   readonly spaceWindowMode: SpaceWindowMode;
+  readonly isolatedSpace?: boolean;
   readonly kimiHome?: string;
   readonly openLogDirectory: (dirPath: string) => Promise<void>;
 }
@@ -374,6 +375,9 @@ export function createIpcHandlers(services: DesktopServices): IpcHandlerMap {
     },
     [IPC_CHANNELS.desktopReadMainFleet]: async (payload) => {
       validateIpcPayload(IPC_SCHEMAS[IPC_CHANNELS.desktopReadMainFleet], payload);
+      if (services.isolatedSpace === true || spaces.isolated) {
+        return { mainHomeId: 'main' as const, remoteConnections: [] };
+      }
       const remoteConnections = await daemon.readMainRemoteConnections(spaces.mainHome);
       return { mainHomeId: 'main' as const, remoteConnections };
     },

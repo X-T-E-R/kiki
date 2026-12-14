@@ -57,7 +57,7 @@ import { readSpaceViewRoute } from './lib/spaceViewState';
 import { dedupeSessionsById, shouldHideFromSessionGroups } from './components/persona/personaSessionUtils';
 import { usePersonaDirectory } from './components/persona/usePersonaDirectory';
 import { portableSpaceKeys } from './lib/portableSpaces';
-import { useSpaces } from './lib/spaces';
+import { MAIN_SPACE_ID, useSpaces } from './lib/spaces';
 import { useSubscribeIntentQueue } from './lib/subscribeIntent';
 import { Toasts } from './components/Toasts';
 import { MarkdownFullscreenHost } from './components/markdown/MarkdownFullscreenHost';
@@ -120,7 +120,7 @@ import {
   ALL_SPACE_SCOPE,
   matchesSpaceScope,
   resolveSingleSpaceFallback,
-  spaceKeyToScope,
+  resolveSpaceScope,
   spaceScopeToKey,
   useMultiSpaceSessions,
 } from './lib/useMultiSpaceSessions';
@@ -372,7 +372,7 @@ function NormalApp() {
   const rawNavigate = useNavigate();
   const location = useLocation();
   const navType = useNavigationType();
-  const { scopeId, spaceKey, meta, connectionRef, localClient, connectionSource, needsScopeReload } = useConnection();
+  const { scopeId, spaceKey, localSpaceKey, connectionId, meta, connectionRef, localClient, connectionSource, needsScopeReload } = useConnection();
   const scopeRestore = useScopeRestore();
   const desktop = isDesktopHost(host);
 
@@ -967,9 +967,11 @@ function NormalApp() {
     () => resolveSingleSpaceFallback(location.search),
     [location.search],
   );
-  const activeSpaceScope = forceSingleSpaceFallback
-    ? spaceKeyToScope(spaceKey)
-    : (layoutPrefs.spaceScope ?? ALL_SPACE_SCOPE);
+  const rootLocalSpaceKey = localSpaceKey ?? (connectionId === null ? spaceKey : MAIN_SPACE_ID);
+  const initialSpaceScope = resolveSpaceScope(layoutPrefs.spaceScope, {
+    rootSpaceKey: rootLocalSpaceKey,
+    forceSingleSpace: forceSingleSpaceFallback,
+  });
   const multiSpaceSidebarFilter = useMemo(
     () => ({ showArchived, includePrivate, privateOnly, sort: sidebarSort }),
     [showArchived, includePrivate, privateOnly, sidebarSort],
@@ -980,8 +982,17 @@ function NormalApp() {
     activeRooms: conversations.rooms,
     activeWorkspaces: workspaceOptions,
     sidebarFilter: multiSpaceSidebarFilter,
-    spaceScope: activeSpaceScope,
+    spaceScope: initialSpaceScope,
     enabled: !drawerClosed,
+  });
+  const isIsolatedSingleSpace =
+    rootLocalSpaceKey !== MAIN_SPACE_ID &&
+    !multiSpace.localSpaces.some((item) => item.id === MAIN_SPACE_ID) &&
+    !multiSpace.hasMultipleSpaces;
+  const activeSpaceScope = resolveSpaceScope(layoutPrefs.spaceScope, {
+    rootSpaceKey: rootLocalSpaceKey,
+    forceSingleSpace: forceSingleSpaceFallback,
+    allowAllScope: !isIsolatedSingleSpace,
   });
   const localRoomMatch = useMatch('/rooms/:id');
   const activeRoomId = placeRoomMatch?.params.id ?? homePlaceRoomMatch?.params.id ?? localRoomMatch?.params.id;

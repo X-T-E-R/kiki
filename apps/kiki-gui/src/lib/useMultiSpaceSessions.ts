@@ -213,6 +213,36 @@ export function spaceScopeToKey(scope: string | undefined): string | undefined {
   return scope;
 }
 
+/** Default `spaceScope` when no stored preference exists: anchor non-main windows on themselves instead of `all`. */
+export function defaultSpaceScope(rootSpaceKey: string = currentSpaceId()): string {
+  return rootSpaceKey !== '' && rootSpaceKey !== MAIN_SPACE_ID
+    ? spaceKeyToScope(rootSpaceKey)
+    : ALL_SPACE_SCOPE;
+}
+
+/** Resolve the effective `spaceScope`, anchoring non-main windows on themselves and clamping isolated single spaces away from `all`. */
+export function resolveSpaceScope(
+  storedScope: string | undefined,
+  options?: {
+    readonly rootSpaceKey?: string;
+    readonly forceSingleSpace?: boolean;
+    readonly allowAllScope?: boolean;
+  },
+): string {
+  const rootKey =
+    options?.rootSpaceKey !== undefined && options.rootSpaceKey !== ''
+      ? options.rootSpaceKey
+      : currentSpaceId();
+  if (options?.forceSingleSpace === true) {
+    return spaceKeyToScope(rootKey);
+  }
+  const resolved = storedScope ?? defaultSpaceScope(rootKey);
+  if (options?.allowAllScope === false && resolved === ALL_SPACE_SCOPE) {
+    return spaceKeyToScope(rootKey);
+  }
+  return resolved;
+}
+
 /** True when `spaceKey` belongs to the active `spaceScope`. */
 export function matchesSpaceScope(scope: string | undefined, spaceKey: string): boolean {
   const target = spaceScopeToKey(scope);
@@ -576,7 +606,10 @@ export function useMultiSpaceSessions({
     poll: enabled && hasRemoteApi,
   });
   const localSpacesQuery = useSpaces(controlClient);
-  const isMainWindowRoot = currentSpaceId() === MAIN_SPACE_ID;
+  const localSpaceKey = connLocalSpaceKey ?? (inBrokeredScope ? 'main' : spaceKey);
+  const isMainWindowRoot = localSpaceKey === MAIN_SPACE_ID;
+  const hasMainInLocalSpaces =
+    isMainWindowRoot || (localSpacesQuery.data ?? []).some((item) => item.id === MAIN_SPACE_ID);
   const childLocalSpaces = useMemo(
     () => (isMainWindowRoot ? (localSpacesQuery.data ?? []).filter((item) => item.id !== MAIN_SPACE_ID) : []),
     [isMainWindowRoot, localSpacesQuery.data],
@@ -594,10 +627,9 @@ export function useMultiSpaceSessions({
   );
   const mainFleetFallback = useMainFleetFallback(
     host,
-    enabled && !isMainWindowRoot && (remoteQuery.data?.length ?? 0) === 0,
+    enabled && !isMainWindowRoot && hasMainInLocalSpaces && (remoteQuery.data?.length ?? 0) === 0,
   );
 
-  const localSpaceKey = connLocalSpaceKey ?? (inBrokeredScope ? 'main' : spaceKey);
   const here = activeSpace();
   const localSpaceEntry = (localSpacesQuery.data ?? []).find((item) => item.id === localSpaceKey);
   const localSpaceName =

@@ -12,6 +12,7 @@
  */
 
 import { isSessionSortOrder, type SessionSortOrder } from '../sessions/sessionList';
+import { activeSpace } from '../storage/spaceStorage';
 
 /** Status filter chips: executing, awaiting input, cleanup unconfirmed, or idle. */
 export type SessionStatusFilter = 'running' | 'needs-me' | 'cleanup-pending' | 'idle';
@@ -215,8 +216,18 @@ function parsePersonaSortBy(value: unknown): PersonaSortOrder | undefined {
   return value === 'name' || value === 'activity' ? value : undefined;
 }
 
+function defaultSpaceScope(): string {
+  const space = activeSpace();
+  if (space !== null && space.isPrimary !== true && space.homeId !== '' && space.homeId !== 'main') {
+    return space.homeId.startsWith('remote:') || space.homeId.startsWith('local:')
+      ? space.homeId
+      : `local:${space.homeId}`;
+  }
+  return 'all';
+}
+
 function parseSpaceScope(value: unknown): string {
-  return typeof value === 'string' && value.trim() !== '' ? value : 'all';
+  return typeof value === 'string' && value.trim() !== '' ? value : defaultSpaceScope();
 }
 
 const STATUS_FILTERS: readonly SessionStatusFilter[] = ['running', 'needs-me', 'cleanup-pending', 'idle'];
@@ -345,8 +356,10 @@ export function readLayoutPreferences(): LayoutPreferences {
 
 const listeners = new Set<() => void>();
 let snapshotCache: LayoutPreferences | undefined;
+let snapshotSpaceKey: string | null | undefined;
 
 function publish(next: LayoutPreferences): LayoutPreferences {
+  snapshotSpaceKey = activeSpace()?.homeId ?? null;
   snapshotCache = next;
   for (const listener of listeners) listener();
   return next;
@@ -390,13 +403,18 @@ export function subscribeLayoutPreferences(listener: () => void): () => void {
 }
 
 export function layoutPreferencesSnapshot(): LayoutPreferences {
-  snapshotCache ??= readLayoutPreferences();
+  const currentKey = activeSpace()?.homeId ?? null;
+  if (snapshotCache === undefined || snapshotSpaceKey !== currentKey) {
+    snapshotSpaceKey = currentKey;
+    snapshotCache = readLayoutPreferences();
+  }
   return snapshotCache;
 }
 
 /** Test-only: drop the cached snapshot so the next read comes from storage. */
 export function resetLayoutPreferencesForTests(): void {
   snapshotCache = undefined;
+  snapshotSpaceKey = undefined;
 }
 
 export function writeLayoutPreferences(patch: Partial<LayoutPreferences>): LayoutPreferences {
@@ -422,7 +440,7 @@ export function writeLayoutPreferences(patch: Partial<LayoutPreferences>): Layou
   const next: LayoutPreferences = {
     ...current,
     ...patch,
-    spaceScope: patch.spaceScope !== undefined ? parseSpaceScope(patch.spaceScope) : current.spaceScope ?? 'all',
+    spaceScope: patch.spaceScope !== undefined ? parseSpaceScope(patch.spaceScope) : current.spaceScope ?? defaultSpaceScope(),
     sidebarWidth: clamp(patch.sidebarWidth ?? current.sidebarWidth, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
     railWidth: clamp(patch.railWidth ?? current.railWidth, RAIL_MIN_WIDTH, RAIL_MAX_WIDTH),
     sidebarCollapsed: patch.sidebarCollapsed !== undefined ? patch.sidebarCollapsed : current.sidebarCollapsed,

@@ -164,8 +164,8 @@ export function dedupeSshHostsForOverview(hosts: readonly SshHost[]): SshHost[] 
 
 function folderTail(rawPath: string | undefined): string | undefined {
   if (rawPath === undefined || rawPath.trim() === '') return undefined;
-  const parts = rawPath.replace(/\\/g, '/').replace(/\/+$/, '').split('/');
-  return parts[parts.length - 1] || rawPath;
+  const parts = rawPath.replaceAll(/\\/g, '/').replace(/\/+$/, '').split('/');
+  return parts.at(-1) || rawPath;
 }
 
 export interface SpacesOverviewPageProps {
@@ -268,10 +268,15 @@ export function SpacesOverviewPage({
 
   const localSpaces = spacesQuery.data ?? [];
   const mainSpaceRecord = localSpaces.find((item) => item.id === MAIN_SPACE_ID);
+  const hasMainSpace =
+    activeLocalHomeId === MAIN_SPACE_ID || mainSpaceRecord !== undefined;
   const mainHomePath = mainSpaceRecord?.path ?? '';
   const otherLocalSpaces = useMemo(
-    () => localSpaces.filter((item) => item.id !== MAIN_SPACE_ID),
-    [localSpaces],
+    () =>
+      hasMainSpace
+        ? localSpaces.filter((item) => item.id !== MAIN_SPACE_ID)
+        : localSpaces,
+    [hasMainSpace, localSpaces],
   );
 
   const allRemotePeers = useMemo(
@@ -477,14 +482,18 @@ export function SpacesOverviewPage({
 
   // Fleet-wide live pulse counters (honest counts only, zero synthetic metrics).
   const fleetPulse = useMemo(() => {
-    let onlineNodes = 1; // This computer
+    let onlineNodes = hasMainSpace ? 1 : 0; // This computer when main space is present
     let runningTotal = localRunningCount;
     let needsYouTotal = localInbox.needsYouCount;
     for (const sp of otherLocalSpaces) {
-      if (spaceRunState(sp.id, statusesQuery.data) === 'hot') onlineNodes += 1;
-      const st = spaceStatus(sp.id, statusesQuery.data);
-      runningTotal += st?.busyCount ?? 0;
-      needsYouTotal += st?.pendingCount ?? 0;
+      if (sp.id === activeLocalHomeId || spaceRunState(sp.id, statusesQuery.data) === 'hot') {
+        onlineNodes += 1;
+      }
+      if (sp.id !== activeLocalHomeId) {
+        const st = spaceStatus(sp.id, statusesQuery.data);
+        runningTotal += st?.busyCount ?? 0;
+        needsYouTotal += st?.pendingCount ?? 0;
+      }
     }
     for (const rec of pairedComputers) {
       const key = remoteSpaceKey(rec.id);
@@ -513,6 +522,8 @@ export function SpacesOverviewPage({
     }
     return { onlineNodes, runningTotal, needsYouTotal };
   }, [
+    activeLocalHomeId,
+    hasMainSpace,
     healthBySpace,
     localInbox.needsYouCount,
     localRunningCount,
@@ -530,8 +541,8 @@ export function SpacesOverviewPage({
   const enterLocalMain = (newSession = false) => {
     if (activeLocalHomeId !== MAIN_SPACE_ID) {
       const mode = launchWindowMode(readDesktopPrefs().windowMode);
-      void enterSpace(host, MAIN_SPACE_ID, mode, { inPlace: mode === 'switch' }).catch((err) => {
-        pushToast({ tone: 'error', text: errorText(locale, err) });
+      void enterSpace(host, MAIN_SPACE_ID, mode, { inPlace: mode === 'switch' }).catch((error) => {
+        pushToast({ tone: 'error', text: errorText(locale, error) });
       });
       return;
     }
@@ -580,8 +591,8 @@ export function SpacesOverviewPage({
     try {
       await fn();
       await refreshConnections();
-    } catch (err) {
-      pushToast({ tone: 'error', text: errorText(locale, err) });
+    } catch (error) {
+      pushToast({ tone: 'error', text: errorText(locale, error) });
     } finally {
       setBusyRemoteId(null);
     }
@@ -720,7 +731,7 @@ export function SpacesOverviewPage({
             </div>
 
             <div className="divide-y divide-hairline/70 overflow-hidden rounded-xl border border-hairline/80 bg-panel">
-              {matchesNeedle([localTitle, 'local', '本机']) ? (
+              {hasMainSpace && matchesNeedle([localTitle, 'local', '本机']) ? (
                 <div
                   data-spaces-local-main
                   role="button"
@@ -861,8 +872,8 @@ export function SpacesOverviewPage({
                   }
                   void enterSpace(host, space.id, mode, {
                     inPlace: mode === 'switch',
-                  }).catch((err) => {
-                    pushToast({ tone: 'error', text: errorText(locale, err) });
+                  }).catch((error) => {
+                    pushToast({ tone: 'error', text: errorText(locale, error) });
                   });
                 };
                 return (
@@ -959,8 +970,8 @@ export function SpacesOverviewPage({
                                       key: 'open-window',
                                       label: t('sidebar.space.openInStandaloneWindow'),
                                       run: () => {
-                                        void enterSpace(host, space.id, 'windows').catch((err) => {
-                                          pushToast({ tone: 'error', text: errorText(locale, err) });
+                                        void enterSpace(host, space.id, 'windows').catch((error) => {
+                                          pushToast({ tone: 'error', text: errorText(locale, error) });
                                         });
                                       },
                                     },

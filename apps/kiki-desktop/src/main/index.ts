@@ -68,6 +68,7 @@ import {
   executeTrayQuit,
   formatTrayTooltip,
   retryTrayCreation,
+  shouldCreateSystemTray,
 } from '#/main/trayService';
 import {
   applyWindowMenuBarPolicy,
@@ -208,7 +209,15 @@ if (!singleInstanceLock) {
   let activeBrowserWindow: BrowserWindow | null = null;
 
   const userDataDir = app.getPath('userData');
-  const spaces = new SpaceCatalog(mainHome, defaultHome, startupSpace ?? undefined);
+  const isolatedSpace =
+    !registeredInMain ||
+    (startupSpace !== null && (startupSpace.baseHome === undefined || startupSpace.baseHome === null));
+  const shouldOwnSystemTray = shouldCreateSystemTray({
+    userDataSuffix: instanceIdentity.userDataSuffix,
+    startTrayOnly: launchArgs.startTrayOnly,
+    startAutostart: launchArgs.startAutostart,
+  });
+  const spaces = new SpaceCatalog(mainHome, defaultHome, startupSpace ?? undefined, isolatedSpace);
 
   const envServerEntry = process.env['KIKI_DESKTOP_SERVER_ENTRY']?.trim();
   const resolveDevServerEntry = (): string => {
@@ -487,7 +496,7 @@ if (!singleInstanceLock) {
     spaceWindowMode: instanceIdentity.effectiveWindowMode,
     startWindowless: launchArgs.startWindowless,
     rendererOrigin: effectiveRendererOrigin,
-    getCloseToTray: readDiskCloseToTray,
+    getCloseToTray: () => shouldOwnSystemTray && readDiskCloseToTray(),
     isTrayActive: () => trayActive,
     getDaemonOrigin: () => daemon.currentConnection?.url ?? null,
     ensureDaemonOrigin: async () => (await daemon.discoverConnection()).config.url,
@@ -537,7 +546,7 @@ if (!singleInstanceLock) {
         ...(windowIcon !== undefined ? { icon: windowIcon } : {}),
         backgroundColor: resolveWindowBackgroundColor(nativeTheme.shouldUseDarkColors),
         autoHideMenuBar: false,
-        title: APP_NAME,
+        title: startupSpace !== null ? `${APP_NAME} · ${startupSpace.name}` : APP_NAME,
         webPreferences: {
           preload: PRELOAD_PATH,
           contextIsolation: true,
@@ -985,6 +994,7 @@ if (!singleInstanceLock) {
       subscribeQueue,
       spaces,
       spaceWindowMode: instanceIdentity.effectiveWindowMode,
+      isolatedSpace,
       kimiHome,
       openLogDirectory: async (dirPath) => {
         await mkdir(dirPath, { recursive: true });
@@ -1236,24 +1246,28 @@ if (!singleInstanceLock) {
       }
     }
 
-    const trayResult = await retryTrayCreation({
-      startInBackground: launchArgs.startInBackground,
-      isQuitting: () => windows.isQuitting,
-      attemptCreate: () => {
-        tray = new Tray(loadTrayIcon());
-        tray.setToolTip(APP_NAME);
-        if (process.platform !== 'darwin') {
-          tray.on('click', () => {
-            void windows.showMainWindow().then(() => refreshTrayMenu(true));
-          });
-        }
-      },
-    });
-    trayActive = trayResult.trayCreated;
-    if (trayActive) {
-      await refreshTrayMenu(true);
-    } else if (trayResult.revealFallbackWindow) {
-      await windows.showMainWindow();
+    if (shouldOwnSystemTray) {
+      const trayResult = await retryTrayCreation({
+        startInBackground: launchArgs.startInBackground,
+        isQuitting: () => windows.isQuitting,
+        attemptCreate: () => {
+          tray = new Tray(loadTrayIcon());
+          tray.setToolTip(APP_NAME);
+          if (process.platform !== 'darwin') {
+            tray.on('click', () => {
+              void windows.showMainWindow().then(() => refreshTrayMenu(true));
+            });
+          }
+        },
+      });
+      trayActive = trayResult.trayCreated;
+      if (trayActive) {
+        await refreshTrayMenu(true);
+      } else if (trayResult.revealFallbackWindow) {
+        await windows.showMainWindow();
+      }
+    } else {
+      trayActive = false;
     }
 
     if (isDefaultSwitchInstance) {

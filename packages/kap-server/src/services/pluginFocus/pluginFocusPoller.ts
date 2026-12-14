@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, normalize, resolve } from 'node:path';
 import { z } from 'zod';
 import { readBoundedJsonBody } from '@kiki/klient/transports/http/bounded-body';
 import { pluginNavigationSchema, spaceRecordSchema } from '@kiki/protocol';
@@ -17,6 +17,7 @@ const navigationEnvelopeSchema = z.object({ code: z.literal(0), data: pluginNavi
 export interface PluginFocusPollerOptions {
   readonly focus: PluginFocusService;
   readonly mainHomeDir: string;
+  readonly currentHomeDir?: string;
   readonly currentSpaceId: string;
   readonly serverToken?: () => string;
   readonly readToken?: (homeDir: string) => Promise<string | undefined>;
@@ -106,8 +107,17 @@ export class PluginFocusPoller {
   }
 
   private async siblingTargets(): Promise<{ homeId: string; homeDir: string; port: number }[]> {
+    const records = await readHomesFile(this.options.mainHomeDir);
+    if (this.options.currentSpaceId !== 'main') {
+      const currentHomeDir = this.options.currentHomeDir;
+      const registered = records.some((record) =>
+        record.id === this.options.currentSpaceId &&
+        (currentHomeDir === undefined || samePath(record.path, currentHomeDir)),
+      );
+      if (!registered) return [];
+    }
     const homes: { homeId: string; homeDir: string }[] = [{ homeId: 'main', homeDir: this.options.mainHomeDir }];
-    for (const record of await readHomesFile(this.options.mainHomeDir)) {
+    for (const record of records) {
       homes.push({ homeId: record.id, homeDir: record.path });
     }
     const targets: { homeId: string; homeDir: string; port: number }[] = [];
@@ -123,6 +133,12 @@ export class PluginFocusPoller {
     }
     return targets;
   }
+}
+
+function samePath(left: string, right: string): boolean {
+  const a = normalize(resolve(left));
+  const b = normalize(resolve(right));
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
 async function readHomesFile(mainHomeDir: string): Promise<z.infer<typeof spaceRecordSchema>[]> {

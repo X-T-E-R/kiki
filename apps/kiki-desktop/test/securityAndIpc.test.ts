@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'pathe';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -1103,6 +1103,45 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
     await expect(handlers[IPC_CHANNELS.desktopPrepareSpace]({ homeId: 'h-subtext' })).resolves.toEqual({ homeId: 'h-subtext' });
     expect(spaces.getActiveSpace().path).toBe(siblingHome);
     expect(daemon.activeHomeDir).toBe(siblingHome);
+
+    // Unregistered / isolated space catalog blocks reading main fleet or resolving/waking main or siblings.
+    const isolatedHome = join(mainHome, 'spaces', 'isolated-ctf');
+    mkdirSync(isolatedHome, { recursive: true });
+    const isolatedSpaces = new SpaceCatalog(
+      mainHome,
+      mainHome,
+      {
+        homeId: 'h-ctf',
+        name: 'CTF',
+        path: isolatedHome,
+        baseHome: mainHome,
+        credentialsShared: true,
+        isPrimary: false,
+      },
+      true,
+    );
+    const isolatedHandlers = createIpcHandlers({
+      daemon,
+      windows: {} as unknown as WindowService,
+      notifications: {} as unknown as NotificationService,
+      files: {} as unknown as FileAndClipboardService,
+      prefsAndUpdates,
+      subscribeQueue: new SubscribeIntentQueue(),
+      spaces: isolatedSpaces,
+      spaceWindowMode: 'windows',
+      isolatedSpace: true,
+      kimiHome: join(mainHome, '.kimi'),
+      openLogDirectory: async () => undefined,
+    });
+    expect(await isolatedSpaces.findSpace('h-ctf')).toMatchObject({ homeId: 'h-ctf', path: isolatedHome });
+    await expect(isolatedSpaces.findSpace('main')).rejects.toThrow(/Unknown space/);
+    await expect(isolatedSpaces.findSpace('h-subtext')).rejects.toThrow(/Unknown space/);
+    await expect(isolatedHandlers[IPC_CHANNELS.desktopEnsureSpaceReady]({ homeId: 'h-subtext' })).rejects.toThrow(/Unknown space/);
+    const isolatedFleet = (await isolatedHandlers[IPC_CHANNELS.desktopReadMainFleet](undefined)) as {
+      mainHomeId: string;
+      remoteConnections: unknown[];
+    };
+    expect(isolatedFleet).toEqual({ mainHomeId: 'main', remoteConnections: [] });
   });
 
   it('scopes clipboard-read, clipboard-sanitized-write, and notifications strictly to kiki-app://localhost and loopback server origins', () => {

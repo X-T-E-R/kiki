@@ -21,7 +21,7 @@ import { useLayoutPreferences, usePhoneMode } from '../lib/layoutHooks';
 import { hasGuiPurpose, useRemoteConnections } from '../lib/remoteConnections';
 import { useSpaceLocation } from '../lib/spaceLocation';
 import { MAIN_SPACE_ID, currentSpaceId, useSpaces } from '../lib/spaces';
-import { ALL_SPACE_SCOPE, resolveSingleSpaceFallback } from '../lib/useMultiSpaceSessions';
+import { ALL_SPACE_SCOPE, resolveSingleSpaceFallback, resolveSpaceScope } from '../lib/useMultiSpaceSessions';
 import { useOptionalConnection } from '../state/connection';
 import { useSidebarContext } from './sidebarContext';
 import { Icon } from './icons';
@@ -76,6 +76,11 @@ export function PageHeader({
   const spacesQuery = useSpaces(controlClient);
   const { inRemoteScope, spaceName, localSpaceName, spaceColor, state: spaceConnState } = useSpaceLocation();
   const localServerHomeId = !inRemoteScope ? conn?.meta?.server_home_id : undefined;
+  const rootSpaceKey = conn?.localSpaceKey ?? conn?.meta?.current_space_id ?? currentSpaceId();
+  const localSpaces = spacesQuery.data ?? [];
+  const hasMultipleLocalSpaces =
+    localSpaces.length > 1 ||
+    (rootSpaceKey === MAIN_SPACE_ID && localSpaces.some((s) => s.id !== MAIN_SPACE_ID));
   const hasMultipleSpaces =
     !forceSingleSpace &&
     ((remoteQuery.data ?? []).some(
@@ -83,16 +88,20 @@ export function PageHeader({
         hasGuiPurpose(rec) &&
         (localServerHomeId === undefined || rec.target.homeId !== localServerHomeId),
     ) ||
-      (spacesQuery.data ?? []).some((s) => s.id !== MAIN_SPACE_ID));
+      hasMultipleLocalSpaces);
   const showLocalOrAllStamp =
     !hideSpaceStamp &&
     !forceSingleSpace &&
     (hasMultipleSpaces || layoutPrefs.autoHideSingleSpaceRail !== true);
-  const spaceScope = layoutPrefs.spaceScope ?? ALL_SPACE_SCOPE;
+  const spaceScope = resolveSpaceScope(layoutPrefs.spaceScope, {
+    rootSpaceKey,
+    forceSingleSpace,
+    allowAllScope: hasMultipleSpaces || rootSpaceKey === MAIN_SPACE_ID,
+  });
   const resolvedLocalLabel =
-    currentSpaceId() === MAIN_SPACE_ID
+    rootSpaceKey === MAIN_SPACE_ID
       ? t('sidebar.space.thisComputer')
-      : (localSpaceName || t('sidebar.space.thisComputer'));
+      : (localSpaceName || localSpaces.find((s) => s.id === rootSpaceKey)?.name || rootSpaceKey);
 
   const content = (
     <>

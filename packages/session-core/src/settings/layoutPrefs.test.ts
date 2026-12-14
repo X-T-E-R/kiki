@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { configureSpaceStorage } from '../storage/spaceStorage';
 import {
+  layoutPreferencesSnapshot,
   RAIL_DEFAULT_PINNED_NAV_ITEMS,
   RAIL_DEFAULT_WIDTH,
   RAIL_MAX_WIDTH,
@@ -36,6 +38,13 @@ beforeEach(() => {
     configurable: true,
     value: new MemoryStorage(),
   });
+  configureSpaceStorage(null);
+  resetLayoutPreferencesForTests();
+});
+
+afterEach(() => {
+  configureSpaceStorage(null);
+  resetLayoutPreferencesForTests();
 });
 
 function ls(): Storage {
@@ -86,6 +95,18 @@ describe('readLayoutPreferences', () => {
 
     ls().setItem('kiki.layout', JSON.stringify({ sidebarMode: 'inbox', spaceScope: '   ' }));
     expect(readLayoutPreferences()).toMatchObject({ sidebarMode: 'inbox', spaceScope: 'all' });
+  });
+
+  it('defaults spaceScope to the active child space instead of all when nothing is stored', () => {
+    expect(layoutPreferencesSnapshot().spaceScope).toBe('all');
+
+    configureSpaceStorage({ homeId: 'h-ctf', name: 'CTF' });
+    expect(readLayoutPreferences().spaceScope).toBe('local:h-ctf');
+    expect(layoutPreferencesSnapshot().spaceScope).toBe('local:h-ctf');
+
+    // Explicit write still overrides the default when allowed.
+    writeLayoutPreferences({ spaceScope: 'all' });
+    expect(readLayoutPreferences().spaceScope).toBe('all');
   });
 
   it('clamps out-of-range widths to the min/max bounds', () => {

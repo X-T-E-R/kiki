@@ -183,7 +183,8 @@ export function registerHomesRoutes(app: RouteHost, scope: Scope, credentialFact
     writes = task.then(() => undefined, () => undefined);
     return task;
   }
-  const main = scope.accessor.get(IBootstrapService).baseHomeDir ?? scope.accessor.get(IBootstrapService).homeDir;
+  const bootstrap = scope.accessor.get(IBootstrapService);
+  const main = bootstrap.baseHomeDir ?? bootstrap.homeDir;
   const preferences = registerSpacePreferenceRoutes(app, scope);
   const list = defineRoute({
     method: 'GET', path: '/homes', success: { data: spacesResponseSchema },
@@ -191,6 +192,28 @@ export function registerHomesRoutes(app: RouteHost, scope: Scope, credentialFact
     description: 'List registered spaces and the main space without starting their backends', tags: ['homes'],
   }, async (req, reply) => {
     try {
+      if (bootstrap.spaceId !== undefined) {
+        const records = bootstrap.baseHomeDir !== undefined ? await readHomes(main) : [];
+        const registered = bootstrap.baseHomeDir !== undefined &&
+          records.some((record) => record.id === bootstrap.spaceId && samePath(record.path, bootstrap.homeDir));
+        if (!registered) {
+          const self = readSpaceHome(bootstrap.homeDir).space;
+          reply.send(okEnvelope({
+            items: [{
+              id: bootstrap.spaceId,
+              name: self?.name ?? bootstrap.spaceId,
+              ...(self?.color !== undefined ? { color: self.color } : {}),
+              ...(self?.preset !== undefined ? { preset: self.preset } : {}),
+              path: bootstrap.homeDir,
+              primary: false,
+              credentials_shared: self?.inherit.credentials === 'shared',
+            }],
+          }, req.id));
+          return;
+        }
+        reply.send(okEnvelope(listResponse(main, records), req.id));
+        return;
+      }
       const records = await readHomes(main);
       reply.send(okEnvelope(listResponse(main, records), req.id));
     } catch (error) {

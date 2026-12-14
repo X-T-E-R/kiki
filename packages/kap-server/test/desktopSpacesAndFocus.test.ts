@@ -185,6 +185,41 @@ describe('PluginFocusPoller', () => {
       await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     }
   });
+
+  it('skips probing main and siblings when running inside an unregistered isolated child space', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kiki-plugin-focus-isolated-'));
+    try {
+      const sibling = join(root, 'sibling-space');
+      const isolated = join(root, 'isolated-ctf');
+      await mkdir(sibling, { recursive: true });
+      await mkdir(isolated, { recursive: true });
+      await writeFile(join(root, 'homes.json'), JSON.stringify([{ id: 'h-sibling', name: 'Sibling', path: sibling }]));
+      const probedUrls: string[] = [];
+      const focus = new PluginFocusService({ now: () => 50_000 });
+      const poller = new PluginFocusPoller({
+        focus,
+        mainHomeDir: root,
+        currentHomeDir: isolated,
+        currentSpaceId: 'h-ctf',
+        serverToken: () => 'test-token',
+        fetchImpl: async (input) => {
+          probedUrls.push(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+          return new Response('{}', { status: 200 });
+        },
+        now: () => 50_000,
+        listInstances: async () => [{
+          serverId: 'server-any', pid: 4321, host: '127.0.0.1', port: 9002,
+          startedAt: 1_000, heartbeatAt: 2_000, workspaces: [],
+        }],
+      });
+      await poller.pollOnce();
+      expect(probedUrls).toEqual([]);
+      expect(focus.read('h-ctf')).toBeNull();
+      await poller.stop();
+    } finally {
+      await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
+  });
 });
 
 describe('LocalSpacesService', () => {
@@ -296,6 +331,70 @@ describe('LocalSpacesService', () => {
         needs_you_sessions: 2,
         needs_you_session_ids: ['sess-approval', 'sess-question'],
       });
+    } finally {
+      await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
+  });
+
+  it('returns only the current space when running in an unregistered isolated child space without probing main or siblings', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kiki-desktop-spaces-isolated-'));
+    try {
+      const sibling = join(root, 'sibling-space');
+      const isolated = join(root, 'isolated-ctf');
+      await mkdir(sibling, { recursive: true });
+      await mkdir(isolated, { recursive: true });
+      await writeFile(join(sibling, 'home.toml'), `schema = 1\nid = "h-sibling"\nname = "Sibling"\nbase = ${JSON.stringify(root)}\n`);
+      await writeFile(join(isolated, 'home.toml'), `schema = 1\nid = "h-ctf"\nname = "CTF"\ncolor = "#295c58"\nbase = ${JSON.stringify(root)}\n`);
+      await writeFile(join(root, 'homes.json'), JSON.stringify([{ id: 'h-sibling', name: 'Sibling', path: sibling }]));
+      const probedHomes: string[] = [];
+      const fetchedUrls: string[] = [];
+      const service = new LocalSpacesService({
+        mainHomeDir: root,
+        currentHomeDir: isolated,
+        currentSpaceId: 'h-ctf',
+        desktopManaged: true,
+        fetchImpl: async (input) => {
+          fetchedUrls.push(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+          return new Response('{}', { status: 500 });
+        },
+        listInstances: async (homeDir) => {
+          probedHomes.push(homeDir ?? '');
+          return homeDir === isolated
+            ? [{
+                serverId: 'server-ctf', pid: 7777, host: '127.0.0.1', port: 9200,
+                startedAt: 1_000, heartbeatAt: 2_000, workspaces: [],
+              }]
+            : [{
+                serverId: 'server-other', pid: 1111, host: '127.0.0.1', port: 9100,
+                startedAt: 1_000, heartbeatAt: 2_000, workspaces: [],
+              }];
+        },
+        readBusySessions: async (homeDir) => homeDir === isolated ? { busy: 1, needsYou: 0 } : undefined,
+      });
+      const snapshot = await service.snapshot();
+      expect(snapshot.spaces).toHaveLength(1);
+      expect(snapshot.spaces[0]).toMatchObject({
+        home_id: 'h-ctf',
+        name: 'CTF',
+        color: '#295c58',
+        path: isolated,
+        is_primary: false,
+        registered: false,
+        running: true,
+        pid: 7777,
+        port: 9200,
+        desktop_managed: true,
+      });
+      expect(snapshot.statuses).toHaveLength(1);
+      expect(snapshot.statuses[0]).toMatchObject({
+        home_id: 'h-ctf',
+        state: 'active',
+        busy_sessions: 1,
+        needs_you_sessions: 0,
+        heartbeat_fresh: true,
+      });
+      expect(probedHomes).toEqual([isolated]);
+      expect(fetchedUrls).toEqual([]);
     } finally {
       await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     }

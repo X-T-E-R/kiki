@@ -22,7 +22,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 
-import type { ModelCatalogItem, RemoteConnection, RequestGovernanceSnapshot, RoomListItem, Session } from '@kiki/protocol';
+import type { ModelCatalogItem, RemoteConnection, RoomListItem, Session } from '@kiki/protocol';
 import type { I18nKey } from '@kiki/session-core/i18n';
 import { buildConversationInbox, type InboxReason } from '@kiki/session-core/sessions';
 import { writeLayoutPreferences } from '@kiki/session-core/settings';
@@ -40,7 +40,7 @@ import { hasGuiPurpose, useRemoteConnections } from '../lib/remoteConnections';
 import { parsePlaceRoute, placeRoutePrefix } from '../lib/placeRoutes';
 import { useSpaceLocation } from '../lib/spaceLocation';
 import { MAIN_SPACE_ID, currentSpaceId, useSpaces } from '../lib/spaces';
-import { ALL_SPACE_SCOPE, resolveSingleSpaceFallback, useLocalHomeStatuses } from '../lib/useMultiSpaceSessions';
+import { ALL_SPACE_SCOPE, resolveSingleSpaceFallback, resolveSpaceScope, useLocalHomeStatuses } from '../lib/useMultiSpaceSessions';
 import { useRequestGovernance } from '../lib/useRequestGovernance';
 import { sanitizeDisplayTitle, useSessionNames } from '../lib/threadTitles';
 import { ROOM_ITEMS_QUERY_KEY } from '../lib/useConversationList';
@@ -142,14 +142,20 @@ export function RequestGovernanceView({ view = 'realtime' }: { view?: 'realtime'
       ),
     [localServerHomeId, remoteQuery.data],
   );
+  const rootSpaceKey = localSpaceKey ?? meta?.current_space_id ?? currentSpaceId();
+  const localSpaces = spacesQuery.data ?? [];
   const otherLocalSpaces = useMemo(
-    () => (spacesQuery.data ?? []).filter((s) => s.id !== MAIN_SPACE_ID),
-    [spacesQuery.data],
+    () => localSpaces.filter((s) => s.id !== rootSpaceKey),
+    [localSpaces, rootSpaceKey],
   );
   const hasMultipleSpaces =
     !forceSingleSpace &&
     (remoteComputers.length > 0 || otherLocalSpaces.length > 0);
-  const spaceScope = layoutPrefs.spaceScope ?? ALL_SPACE_SCOPE;
+  const spaceScope = resolveSpaceScope(layoutPrefs.spaceScope, {
+    rootSpaceKey,
+    forceSingleSpace,
+    allowAllScope: hasMultipleSpaces || rootSpaceKey === MAIN_SPACE_ID,
+  });
   const isAllSpacesAggregated = !inPlaceScope && hasMultipleSpaces && spaceScope === ALL_SPACE_SCOPE;
   const localHomeStatuses = useLocalHomeStatuses({
     baseUrl: config?.url ?? '',
@@ -1371,7 +1377,7 @@ function ActiveRuntimeSessionRow({
   readonly onRetryRead: () => void;
   readonly onJumpToRule: (ruleId: string) => void;
 }) {
-  const { t, locale, time } = useI18n();
+  const { t, locale } = useI18n();
   const navigate = useNavigate();
   const connectionId = useOptionalConnection()?.connectionId;
   const targetHref = prefixGovernanceHref(row.href, connectionId);

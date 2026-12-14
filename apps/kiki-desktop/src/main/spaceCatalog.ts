@@ -38,6 +38,7 @@ export class SpaceCatalog {
     readonly mainHome: string,
     readonly defaultHome: string,
     initialSpace?: DesktopSpace,
+    readonly isolated = false,
   ) {
     this.activeSpace =
       initialSpace !== undefined
@@ -69,6 +70,12 @@ export class SpaceCatalog {
   }
 
   async findSpace(homeId: string): Promise<DesktopSpace> {
+    if (this.isolated) {
+      if (this.activeSpace.homeId === homeId) {
+        return this.activeSpace;
+      }
+      throw new Error(`Unknown space: ${homeId}`);
+    }
     if (homeId === 'main') {
       return this.buildMainSpace();
     }

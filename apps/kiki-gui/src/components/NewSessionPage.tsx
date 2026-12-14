@@ -64,7 +64,7 @@ import { staggerStyle } from '../lib/motion';
 import { placeNewPath } from '../lib/placeRoutes';
 import { browsableRemote, useRemoteConnections } from '../lib/remoteConnections';
 import { MAIN_SPACE_ID } from '../lib/spaces';
-import { ALL_SPACE_SCOPE } from '../lib/useMultiSpaceSessions';
+import { ALL_SPACE_SCOPE, resolveSpaceScope } from '../lib/useMultiSpaceSessions';
 import { ActionSheet } from './overlays/ActionSheet';
 import { AnchoredPopover } from './overlays/AnchoredPopover';
 import { SpaceDot } from './settings/spaces/SpaceDot';
@@ -139,11 +139,11 @@ function HeroSpaceChip() {
     [remotesQuery.data, localServerHomeId],
   );
 
-  const spaceScope = layoutPrefs.spaceScope ?? ALL_SPACE_SCOPE;
+  const activeLocalId = localSpaceKey ?? MAIN_SPACE_ID;
+  const spaceScope = resolveSpaceScope(layoutPrefs.spaceScope, { rootSpaceKey: activeLocalId });
   if (inSshScope || onlineRemotes.length === 0) return null;
   if (spaceScope !== ALL_SPACE_SCOPE && !inBrokeredScope) return null;
 
-  const activeLocalId = localSpaceKey ?? MAIN_SPACE_ID;
   const activeRemote = connectionId !== null ? onlineRemotes.find((r) => r.id === connectionId) : undefined;
   const activeLabel = activeRemote !== undefined ? activeRemote.label : t('st.spaces.main');
   const activeColor = activeRemote !== undefined ? 'var(--color-success)' : 'var(--color-ink-faint)';

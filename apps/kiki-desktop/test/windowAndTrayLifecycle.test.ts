@@ -9,6 +9,7 @@ import {
   buildTrayMenuTemplate,
   formatTrayTooltip,
   retryTrayCreation,
+  shouldCreateSystemTray,
 } from '#/main/trayService';
 import {
   applyWindowMenuBarPolicy,
@@ -209,6 +210,16 @@ describe('launchArgs and single-instance identity', () => {
     });
     expect(standaloneExplicitHome.effectiveWindowMode).toBe('windows');
     expect(standaloneExplicitHome.userDataSuffix).toMatch(/^home-[0-9a-f]{16}$/);
+
+    // Only the default desktop instance (or explicit --tray-only/--autostart) creates a system tray icon.
+    expect(shouldCreateSystemTray({ userDataSuffix: main.userDataSuffix })).toBe(true);
+    expect(shouldCreateSystemTray({ userDataSuffix: switchRegisteredChild.userDataSuffix })).toBe(true);
+    expect(shouldCreateSystemTray({ userDataSuffix: switchUnregisteredChild.userDataSuffix })).toBe(false);
+    expect(shouldCreateSystemTray({ userDataSuffix: standaloneExplicitHome.userDataSuffix })).toBe(false);
+    expect(shouldCreateSystemTray({ userDataSuffix: remote1.userDataSuffix })).toBe(false);
+    expect(shouldCreateSystemTray({ userDataSuffix: presetWork.userDataSuffix })).toBe(false);
+    expect(shouldCreateSystemTray({ userDataSuffix: switchUnregisteredChild.userDataSuffix, startTrayOnly: true })).toBe(true);
+    expect(shouldCreateSystemTray({ userDataSuffix: standaloneExplicitHome.userDataSuffix, startAutostart: true })).toBe(true);
   });
 });
 
@@ -398,6 +409,43 @@ describe('WindowService and TrayService', () => {
     expect(linuxClosePrevented).toBe(true);
     expect(linuxMinimized).toBe(true);
     expect(linuxService.isQuitting).toBe(false);
+
+    // Non-default window instances (without a system tray) exit cleanly on close across platforms rather than hiding to a nonexistent tray.
+    for (const platform of ['win32', 'darwin', 'linux'] as const) {
+      let detached = false;
+      let quitReleased = false;
+      const isolatedWin = createFakeWindow();
+      const isolatedWindow = new WindowService({
+        platform,
+        windowMode: { presetId: 'kiki', windowId: 'w-isolated' },
+        spaceWindowMode: 'windows',
+        startWindowless: false,
+        getCloseToTray: () => false,
+        isTrayActive: () => false,
+        createBrowserWindow: async () => isolatedWin,
+        getDaemonOrigin: () => 'http://127.0.0.1:41234',
+        ensureDaemonOrigin: async () => 'http://127.0.0.1:41234',
+        detachDesktop: () => {
+          detached = true;
+        },
+        releaseAppQuit: () => {
+          quitReleased = true;
+        },
+        resolveLaunchExecutable: () => 'C:/Kiki/active/kiki-desktop.exe',
+      });
+      await isolatedWindow.showMainWindow();
+      let prevented = false;
+      isolatedWindow.onWindowClose({
+        preventDefault: () => {
+          prevented = true;
+        },
+      });
+      expect(prevented).toBe(false);
+      expect(detached).toBe(true);
+      expect(quitReleased).toBe(true);
+      expect(isolatedWindow.isQuitting).toBe(true);
+      expect(isolatedWindow.shouldPreventQuitOnAllWindowsClosed()).toBe(false);
+    }
   });
 
   it('retries Windows tray creation and reveals fallback window if all logon retries fail', async () => {

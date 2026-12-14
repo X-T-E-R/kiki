@@ -593,4 +593,58 @@ describe('local-homes loopback broker routes', () => {
     const afterRevokeApiRes = await fetch(apiMediaUrl);
     expect(afterRevokeApiRes.status).toBe(404);
   }, 30_000);
+
+  it('isolates an unregistered child space from probing or brokering into main or registered siblings', async () => {
+    const root = await makeTempDir('kiki-local-homes-isolated-');
+    const mainDir = join(root, 'main');
+    const siblingDir = join(root, 'sibling');
+    const isolatedDir = join(root, 'isolated-ctf');
+    await mkdir(mainDir, { recursive: true });
+    await mkdir(isolatedDir, { recursive: true });
+
+    const main = await boot(mainDir);
+    const siblingMeta = await registerChildSpace(main, siblingDir, 'Sibling');
+    await boot(siblingDir);
+
+    await writeFile(
+      join(isolatedDir, 'home.toml'),
+      `schema = 1\nid = "h-ctf"\nname = "CTF"\nbase = ${JSON.stringify(mainDir)}\n`,
+      'utf8',
+    );
+    const isolated = await boot(isolatedDir);
+
+    const statusesRes = await ownerFetch(isolated, '/api/local-homes/statuses');
+    expect(statusesRes.status).toBe(200);
+    expect(await statusesRes.json()).toMatchObject({ code: 0, data: { items: [] } });
+
+    const mainProxyRes = await ownerFetch(isolated, '/api/local-homes/main/meta');
+    expect(mainProxyRes.status).toBe(404);
+
+    const siblingProxyRes = await ownerFetch(isolated, `/api/local-homes/${encodeURIComponent(siblingMeta.id)}/meta`);
+    expect(siblingProxyRes.status).toBe(404);
+
+    const selfProxyRes = await ownerFetch(isolated, '/api/local-homes/h-ctf/meta');
+    expect(selfProxyRes.status).toBe(400);
+    expect(await selfProxyRes.json()).toMatchObject({ msg: 'same_home_direct' });
+
+    const desktopSpacesRes = await ownerFetch(isolated, '/api/desktop/spaces');
+    expect(desktopSpacesRes.status).toBe(200);
+    const desktopSpaces = (await desktopSpacesRes.json()) as {
+      code: number;
+      data: {
+        spaces: Array<{ home_id: string; name: string; registered: boolean; running: boolean }>;
+        statuses: Array<{ home_id: string; state: string }>;
+      };
+    };
+    expect(desktopSpaces.code).toBe(0);
+    expect(desktopSpaces.data.spaces).toHaveLength(1);
+    expect(desktopSpaces.data.spaces[0]).toMatchObject({
+      home_id: 'h-ctf',
+      name: 'CTF',
+      registered: false,
+      running: true,
+    });
+    expect(desktopSpaces.data.statuses).toHaveLength(1);
+    expect(desktopSpaces.data.statuses[0]).toMatchObject({ home_id: 'h-ctf', state: 'active' });
+  }, 30_000);
 });

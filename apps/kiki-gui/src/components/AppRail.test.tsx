@@ -4,10 +4,11 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { PluginGuiSlotContribution, RemoteConnection } from '@kiki/protocol';
-import { readLayoutPreferences, writeLayoutPreferences } from '@kiki/session-core/settings';
+import { readLayoutPreferences, resetLayoutPreferencesForTests, writeLayoutPreferences } from '@kiki/session-core/settings';
+import { configureSpaceStorage } from '@kiki/session-core/storage';
 
 import { HostProvider, browserHost, type HostAdapter } from '../host';
 import { I18nProvider } from '../i18n';
@@ -31,7 +32,7 @@ function makeRemote(id: string, overrides: Partial<RemoteConnection> & Record<st
       label: id,
       endpoint: 'https://100.64.0.2:19918',
       target: {
-        homeId: `00000000-0000-4000-8000-${id.replace(/[^0-9a-f]/gi, '0').padStart(12, '0').slice(-12)}`,
+        homeId: `00000000-0000-4000-8000-${id.replaceAll(/[^0-9a-f]/gi, '0').padStart(12, '0').slice(-12)}`,
         hostId: id,
         protocol: 1 as const,
       },
@@ -60,6 +61,8 @@ describe('AppRail Zone 2 5-tone remote dots & Zone 3 plugin rail slots (real sea
 
   beforeEach(() => {
     localStorage.clear();
+    resetLayoutPreferencesForTests();
+    configureSpaceStorage(null);
     localStorage.setItem('kiki.locale', 'zh');
     writeLayoutPreferences({
       pinnedRailPlugins: undefined,
@@ -73,6 +76,7 @@ describe('AppRail Zone 2 5-tone remote dots & Zone 3 plugin rail slots (real sea
       while (roots.length > 0) roots.pop()?.unmount();
     });
     while (hosts.length > 0) hosts.pop()?.remove();
+    configureSpaceStorage(null);
   });
 
   async function mountRail(options: {
@@ -81,6 +85,8 @@ describe('AppRail Zone 2 5-tone remote dots & Zone 3 plugin rail slots (real sea
     readonly localSpaces?: ReadonlyArray<{ id: string; name: string; color?: string; path: string }>;
     readonly slots?: readonly PluginGuiSlotContribution[];
     readonly hostOverride?: HostAdapter;
+    readonly localSpaceKey?: string;
+    readonly metaCurrentSpaceId?: string;
   }) {
     const {
       initialEntry = '/new',
@@ -88,6 +94,8 @@ describe('AppRail Zone 2 5-tone remote dots & Zone 3 plugin rail slots (real sea
       localSpaces = [],
       slots = [],
       hostOverride = browserHost,
+      localSpaceKey = 'main',
+      metaCurrentSpaceId,
     } = options;
     const container = document.createElement('div');
     document.body.append(container);
@@ -147,11 +155,14 @@ describe('AppRail Zone 2 5-tone remote dots & Zone 3 plugin rail slots (real sea
       scopeId: 'rail-test-scope',
       client: fakeClient,
       localClient: fakeClient,
-      meta: { server_home_id: '11111111-0000-4000-8000-000000000001' },
+      meta: {
+        server_home_id: '11111111-0000-4000-8000-000000000001',
+        ...(metaCurrentSpaceId !== undefined ? { current_space_id: metaCurrentSpaceId } : {}),
+      },
       connectionId: undefined,
       sshLabel: undefined,
       connectionSource: 'local',
-      localSpaceKey: 'main',
+      localSpaceKey,
     } as unknown as ConnectionValue;
 
     let currentHref = initialEntry;
@@ -291,7 +302,7 @@ describe('AppRail Zone 2 5-tone remote dots & Zone 3 plugin rail slots (real sea
     const prevFetch = globalThis.fetch;
     const requestedPluginUrls: string[] = [];
     globalThis.fetch = (async (input: RequestInfo | URL) => {
-      const url = String(input);
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       requestedPluginUrls.push(url);
       if (url.includes('/api/api/')) {
         return new Response(JSON.stringify({ code: 40401, msg: 'double_api_forbidden', data: null }), {
@@ -432,5 +443,93 @@ describe('AppRail Zone 2 5-tone remote dots & Zone 3 plugin rail slots (real sea
     } finally {
       openerHandle.unregister();
     }
+  });
+
+  it('anchors isolated unregistered child space on itself, hides all/main/+ tiles, skips readMainFleet, and keeps inbox/usage scoped to self', async () => {
+    localStorage.clear();
+    localStorage.setItem('kiki.locale', 'zh');
+    configureSpaceStorage({ homeId: 'h-ctf', name: 'CTF', color: '#8a5a44' });
+    resetLayoutPreferencesForTests();
+    const readMainFleet = vi.fn(async () => ({ mainHomeId: 'main' as const, remoteConnections: [makeRemote('mac-1', { label: 'Mac' })] }));
+    const desktopHost = {
+      ...browserHost,
+      kind: 'electron',
+      readMainFleet,
+    } as unknown as HostAdapter;
+
+    const { container, getHref } = await mountRail({
+      initialEntry: '/new',
+      localSpaces: [{ id: 'h-ctf', name: 'CTF', color: '#8a5a44', path: 'D:/Spaces/ctf' }],
+      hostOverride: desktopHost,
+      localSpaceKey: 'h-ctf',
+      metaCurrentSpaceId: 'h-ctf',
+    });
+
+    expect(readMainFleet).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-rail-space="all"]')).toBeNull();
+    expect(container.querySelector('[data-rail-space="local:main"]')).toBeNull();
+    expect(container.querySelector('[data-rail-add-space]')).toBeNull();
+    const selfTile = container.querySelector<HTMLButtonElement>('[data-rail-space="space:h-ctf"]');
+    expect(selfTile).not.toBeNull();
+    expect(selfTile?.getAttribute('aria-current')).toBe('page');
+
+    // Clicking Inbox and Usage in an isolated single space must never flip spaceScope into `'all'`.
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-rail-agg-inbox]')!.click();
+    });
+    expect(readLayoutPreferences().spaceScope).toBe('local:h-ctf');
+    expect(readLayoutPreferences().sidebarMode).toBe('inbox');
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-rail-agg-usage]')!.click();
+    });
+    expect(getHref()).toBe('/usage');
+    expect(readLayoutPreferences().spaceScope).toBe('local:h-ctf');
+    expect(container.querySelector('[data-rail-agg-usage]')?.getAttribute('aria-current')).toBe('page');
+
+    // Clicking the self tile returns cleanly to conversations with self highlighted.
+    await act(async () => {
+      selfTile!.click();
+    });
+    expect(readLayoutPreferences().spaceScope).toBe('local:h-ctf');
+    expect(readLayoutPreferences().sidebarMode).toBe('sessions');
+    expect(selfTile?.getAttribute('aria-current')).toBe('page');
+  });
+
+  it('anchors a registered child window on itself by default and synthesizes self even if /homes omits it', async () => {
+    localStorage.clear();
+    localStorage.setItem('kiki.locale', 'zh');
+    configureSpaceStorage({ homeId: 'h-siyu', name: '私语酒馆', color: '#945439' });
+    resetLayoutPreferencesForTests();
+    const desktopHost = {
+      ...browserHost,
+      kind: 'electron',
+      readMainFleet: async () => ({ mainHomeId: 'main' as const, remoteConnections: [] }),
+    } as unknown as HostAdapter;
+
+    // Case A: registered child space where /homes returns [main, h-siyu] with fresh localStorage (no stored spaceScope).
+    const registered = await mountRail({
+      initialEntry: '/new',
+      localSpaces: [
+        { id: 'main', name: 'Main space', path: 'C:/Users/example/.kiki' },
+        { id: 'h-siyu', name: '私语酒馆', color: '#945439', path: 'C:/Users/example/.kiki-spaces/siyu' },
+      ],
+      hostOverride: desktopHost,
+      localSpaceKey: 'h-siyu',
+      metaCurrentSpaceId: 'h-siyu',
+    });
+    expect(registered.container.querySelector('[data-rail-space="all"]')?.getAttribute('aria-current')).toBeNull();
+    expect(registered.container.querySelector('[data-rail-space="local:main"]')).not.toBeNull();
+    expect(registered.container.querySelector('[data-rail-space="space:h-siyu"]')?.getAttribute('aria-current')).toBe('page');
+
+    // Case B: even if /homes omits the current child space, AppRail still synthesizes and highlights self so the user cannot get lost.
+    const missingSelf = await mountRail({
+      initialEntry: '/new',
+      localSpaces: [{ id: 'main', name: 'Main space', path: 'C:/Users/example/.kiki' }],
+      hostOverride: desktopHost,
+      localSpaceKey: 'h-siyu',
+      metaCurrentSpaceId: 'h-siyu',
+    });
+    expect(missingSelf.container.querySelector('[data-rail-space="space:h-siyu"]')?.getAttribute('aria-current')).toBe('page');
   });
 });

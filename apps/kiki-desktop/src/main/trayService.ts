@@ -6,6 +6,15 @@ import type { StopManagedDaemonResult } from '#/main/daemonSupervisor';
 export const TRAY_LOGON_RETRY_LIMIT = 12;
 export const TRAY_LOGON_RETRY_DELAY_MS = 1_500;
 
+export function shouldCreateSystemTray(input: {
+  readonly userDataSuffix: string;
+  readonly startTrayOnly?: boolean;
+  readonly startAutostart?: boolean;
+}): boolean {
+  if (input.userDataSuffix === 'default') return true;
+  return input.startTrayOnly === true || input.startAutostart === true;
+}
+
 export interface TrayCopy {
   readonly show: string;
   readonly hide: string;

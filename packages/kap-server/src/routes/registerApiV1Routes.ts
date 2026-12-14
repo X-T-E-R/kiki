@@ -166,6 +166,7 @@ export async function registerApiV1Routes(
   const desktopFocusPoller = new PluginFocusPoller({
     focus: desktopPluginFocus,
     mainHomeDir: desktopMainHome,
+    currentHomeDir: desktopBootstrap.homeDir,
     currentSpaceId: desktopBootstrap.spaceId ?? 'main',
   });
   desktopFocusPoller.start();
@@ -187,6 +188,7 @@ export async function registerApiV1Routes(
       registerDesktopSpacesRoutes(apiV1, {
         spaces: new LocalSpacesService({
           mainHomeDir: desktopMainHome,
+          currentHomeDir: desktopBootstrap.homeDir,
           currentSpaceId: desktopBootstrap.spaceId ?? 'main',
           desktopManaged: desktopBootstrap.getEnv('KIKI_DESKTOP_BUNDLED') === '1' || desktopBootstrap.getEnv('KIKI_RUNTIME_MANAGED') === '1',
           readBusySessions: async (homeDir) => {

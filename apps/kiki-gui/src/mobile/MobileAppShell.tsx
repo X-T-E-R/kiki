@@ -40,6 +40,7 @@ import { clearErrorToasts, pushToast } from '../lib/toasts';
 import {
   ALL_SPACE_SCOPE,
   matchesSpaceScope,
+  resolveSpaceScope,
   spaceScopeToKey,
   useMultiSpaceSessions,
 } from '../lib/useMultiSpaceSessions';
@@ -211,7 +212,9 @@ export function MobileAppShell() {
   const [voiceOpen, setVoiceOpen] = useState(false);
   const voiceCallbackRef = useRef<((text: string) => void) | null>(null);
 
-  const activeScope = layoutPrefs.spaceScope ?? ALL_SPACE_SCOPE;
+  const activeScope = resolveSpaceScope(layoutPrefs.spaceScope, {
+    rootSpaceKey: meta?.current_space_id,
+  });
 
   // Clear stale sticky error toasts on route transitions so offline banners never linger over controls.
   useEffect(() => {
