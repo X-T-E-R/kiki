@@ -1,5 +1,7 @@
 import { dirname } from 'pathe';
-import { executorInstanceChoiceSchema, executorLaunchPatchSchema, normalizeEndpointLayer, recipeOptionValuesSchema } from '@kiki/protocol';
+import { normalizeEndpointLayer } from '@kiki/protocol/adhoc-endpoint';
+import { recipeOptionValuesSchema } from '@kiki/protocol/recipe';
+import { executorInstanceChoiceSchema, executorLaunchPatchSchema } from '@kiki/protocol/rest/executor';
 import { AGENT_NAME_PATTERN } from '@kiki/protocol/agentName';
 
 import { AgentSystemPromptModeSchema, KikiContextSchema } from './agentProfile';

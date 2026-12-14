@@ -1,3 +1,5 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { assert, describe, expect, it, vi } from 'vitest';
 import { RPCError } from '@kiki/klient/session-view';
 import { createRebindableKlient } from '@kiki/klient/http';
@@ -176,5 +178,77 @@ describe('session command connection generations (F1)', () => {
     finishOld({ cancelled: true });
     await rejected;
     expect(mutation.mock.calls.map(([target]) => target)).toEqual(['old-task', 'new-task']);
+  });
+
+  it('fences lazy-schema writes across real dual loopback HTTP servers on rebind without sending to server B', async () => {
+    const startLoopback = async (tag: string) => {
+      const requests: string[] = [];
+      const server = createServer((req, res) => {
+        requests.push(`${req.method ?? 'GET'} ${req.url ?? ''}`);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          code: 0,
+          msg: 'success',
+          data: {
+            id: `${tag}-s2`,
+            workspace_id: 'wd_test_0123456789ab',
+            title: 'after-rebind',
+            created_at: '2026-12-14T00:00:00.000Z',
+            updated_at: '2026-12-14T00:00:00.000Z',
+            busy: false,
+            metadata: { cwd: '/tmp/test' },
+            agent_config: { model: 'k2' },
+            usage: {
+              input_tokens: 0,
+              output_tokens: 0,
+              total_tokens: 0,
+              cache_read_tokens: 0,
+              cache_creation_tokens: 0,
+              total_cost_usd: 0,
+              context_tokens: 0,
+              context_limit: 0,
+              turn_count: 0,
+            },
+            permission_rules: [],
+            message_count: 0,
+            last_seq: 0,
+            discarded: true,
+            branch_id: 'example',
+          },
+        }));
+      });
+      await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+      const { port } = server.address() as AddressInfo;
+      return {
+        endpoint: `http://127.0.0.1:${port}`,
+        requests,
+        close: () => new Promise<void>((resolve, reject) => { server.close((err) => (err ? reject(err) : resolve())); }),
+      };
+    };
+
+    const serverA = await startLoopback('a');
+    const serverB = await startLoopback('b');
+    const { klient, rebind } = createRebindableKlient({ endpoint: serverA.endpoint, token: 'token-a' });
+    const transport = createSessionTransport(klient);
+    try {
+      const forkPending = transport.forkSession('s1', { title: 'local-test' });
+      queueMicrotask(() => { rebind({ endpoint: serverB.endpoint, token: 'token-b' }); });
+      await expect(forkPending).rejects.toMatchObject({ reason: 'transport.connection_changed' });
+      expect(serverB.requests).toEqual([]);
+
+      expect(transport.discardBranch).toBeDefined();
+      const discardPending = transport.discardBranch!('s1', { branch_id: 'example' });
+      queueMicrotask(() => { rebind({ endpoint: serverA.endpoint, token: 'token-a' }); });
+      await expect(discardPending).rejects.toMatchObject({ reason: 'transport.connection_changed' });
+      expect(serverA.requests).toEqual([]);
+
+      // Fresh operation after rebind succeeds on the active target.
+      rebind({ endpoint: serverB.endpoint, token: 'token-b' });
+      await expect(transport.forkSession('s1', { title: 'after-rebind' })).resolves.toMatchObject({ id: 'b-s2' });
+      expect(serverB.requests).toEqual(['POST /api/sessions/s1:fork']);
+    } finally {
+      await klient.close();
+      await Promise.all([serverA.close(), serverB.close()]);
+    }
   });
 });

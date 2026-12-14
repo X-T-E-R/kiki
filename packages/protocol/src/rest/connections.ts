@@ -10,6 +10,17 @@ import {
   parsePairingUri,
 } from '../pairing';
 import { meshCapabilitySchema, peerTrustTierSchema } from './mesh';
+import {
+  CONNECTION_PROTOCOL,
+  connectionIdentitySchema,
+  type ConnectionIdentity,
+} from '../connection-identity';
+
+export {
+  CONNECTION_PROTOCOL,
+  connectionIdentitySchema,
+  type ConnectionIdentity,
+};
 
 export {
   PAIRING_CODE_ALPHABET,
@@ -23,7 +34,6 @@ export {
 };
 
 const fingerprintSchema = /* @__PURE__ */ z.string().regex(/^[a-f0-9]{64}$/);
-export const CONNECTION_PROTOCOL = 1;
 export const MAX_CONNECTION_ENDPOINTS = 32;
 const safeText = (max: number) => z.string().min(1).max(max).regex(/^[^\u0000-\u001F\u007F]+$/);
 export const sshRemoteProfileSchema = /* @__PURE__ */ z.object({
@@ -53,11 +63,6 @@ export const ccpTunnelTransportSchema = /* @__PURE__ */ z.object({
 export type CcpTunnelTransport = z.infer<typeof ccpTunnelTransportSchema>;
 export const connectionTransportSchema = /* @__PURE__ */ z.discriminatedUnion('kind', [sshRemoteTransportSchema, localSpaceTransportSchema, peerSocketTransportSchema, ccpTunnelTransportSchema]);
 export type ConnectionTransportDescriptor = z.infer<typeof connectionTransportSchema>;
-export const connectionIdentitySchema = /* @__PURE__ */ z.object({
-  homeId: z.string().uuid(), hostId: z.string().min(1).max(128),
-  protocol: z.literal(CONNECTION_PROTOCOL),
-});
-export type ConnectionIdentity = z.infer<typeof connectionIdentitySchema>;
 export const connectionGrantSchema = /* @__PURE__ */ z.object({
   id: z.string().uuid(), source: connectionIdentitySchema, target: connectionIdentitySchema,
   purpose: z.literal('gui'), revision: z.number().int().positive(),

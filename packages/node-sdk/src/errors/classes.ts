@@ -26,3 +26,8 @@ export class KimiError extends Error {
     this.cause = options.cause;
   }
 }
+
+/** Type guard for KimiError. */
+export function isKimiError(error: unknown): error is KimiError {
+  return error instanceof KimiError;
+}

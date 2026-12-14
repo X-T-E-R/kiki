@@ -2,7 +2,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, resolve, win32 } from 'node:path';
 
-import { inspectWorkspaceTrustSources } from '@kiki/node-sdk';
 import { ProcessTerminal, TuiAltScreen, type Terminal } from '@kiki/pi-tui';
 import type { WorkspaceTrustMcpServerInfo } from '@kiki/node-sdk';
 
@@ -23,6 +22,7 @@ export async function gatedMcpServers(
   homeDir: string,
   workDir: string,
 ): Promise<readonly WorkspaceTrustMcpServerInfo[]> {
+  const { inspectWorkspaceTrustSources } = await import('@kiki/node-sdk/workspace-trust');
   return (await inspectWorkspaceTrustSources(homeDir, workDir)).gatedMcpServers;
 }
 
@@ -36,21 +36,30 @@ export async function runWorkspaceTrustGate(options: {
   const terminal = options.terminal ?? new ProcessTerminal();
   const ui = new TuiAltScreen(terminal, undefined, undefined, { mouse: false });
   const container = new GutterContainer(CHROME_GUTTER, CHROME_GUTTER);
+  let settled = false;
   let cancel!: () => void;
   const choice = new Promise<TrustPromptChoice>((resolveChoice) => {
-    cancel = () => resolveChoice('distrust');
+    const finish = (value: TrustPromptChoice): void => {
+      settled = true;
+      resolveChoice(value);
+    };
+    cancel = () => finish('distrust');
     const prompt = new TrustPromptComponent({
       workDir: options.workDir,
       gatedMcpServers: [],
-      onSelect: resolveChoice,
+      onSelect: finish,
     });
     container.addChild(prompt);
     ui.addChild(container);
     ui.setFocus(prompt);
-    void inspectWorkspaceTrustSources(options.homeDir, options.workDir).then((disclosure) => {
+    void import('@kiki/node-sdk/workspace-trust').then(({ inspectWorkspaceTrustSources }) =>
+      inspectWorkspaceTrustSources(options.homeDir, options.workDir),
+    ).then((disclosure) => {
+      if (settled) return;
       prompt.setGatedMcpServers(disclosure.gatedMcpServers);
       prompt.setDisclosure(disclosure);
       prompt.invalidateRender();
+      ui.requestRender();
     });
   });
   const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;

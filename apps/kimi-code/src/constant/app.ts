@@ -1,4 +1,4 @@
-import { ErrorCodes } from '@kiki/node-sdk';
+import { ErrorCodes } from '@kiki/node-sdk/client-helpers';
 
 import { currentKimiProfile } from '#/utils/region';
 

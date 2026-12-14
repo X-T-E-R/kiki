@@ -1,8 +1,8 @@
-import {
-  MCP_OAUTH_AUTHORIZATION_URL_TOOL_UPDATE,
-  type McpOAuthAuthorizationUrlUpdateData,
-  type ToolProgressEvent,
-  type ToolUpdate,
+import { MCP_OAUTH_AUTHORIZATION_URL_TOOL_UPDATE } from '@kiki/protocol/mcp-oauth-constants';
+import type {
+  McpOAuthAuthorizationUrlUpdateData,
+  ToolProgressEvent,
+  ToolUpdate,
 } from '@kiki/node-sdk';
 
 import { isRecord } from '#/utils/errors';

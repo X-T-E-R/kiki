@@ -1,8 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 
-import { parseAgentFileText, resolveAgentPath } from '@kiki/node-sdk';
-
 import type { CLIOptions } from './options';
 
 /**
@@ -21,6 +19,7 @@ export async function resolveAgentProfileSelection(
   const agentFile = opts.agentFiles?.[0];
   if (agentFile === undefined) return undefined;
 
+  const { parseAgentFileText, resolveAgentPath } = await import('@kiki/node-sdk/agent-file');
   const path = resolveAgentPath(agentFile, workDir, homedir());
   let text: string;
   try {

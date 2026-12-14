@@ -44,6 +44,10 @@
     "./stdio-guard": {
       "types": "./src/lib/stdioGuard.ts",
       "default": "./src/lib/stdioGuard.ts"
+    },
+    "./instance-discovery": {
+      "types": "./src/instanceDiscovery.ts",
+      "default": "./src/instanceDiscovery.ts"
     }
   },
   "scripts": {

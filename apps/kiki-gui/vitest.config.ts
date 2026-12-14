@@ -33,7 +33,7 @@ export default defineConfig({
       { find: 'zod', replacement: protocolZod },
       { find: '@kiki/protocol/agentName', replacement: fileURLToPath(new URL('../../packages/protocol/src/agentName.ts', import.meta.url)) },
       { find: '@kiki/protocol/pairing', replacement: fileURLToPath(new URL('../../packages/protocol/src/pairing.ts', import.meta.url)) },
-      { find: '@kiki/protocol', replacement: fileURLToPath(new URL('../../packages/protocol/src/index.ts', import.meta.url)) },
+      { find: /^@kiki\/protocol$/, replacement: fileURLToPath(new URL('../../packages/protocol/src/index.ts', import.meta.url)) },
       { find: '@kiki/plugin-sdk/media', replacement: fileURLToPath(new URL('../../packages/plugin-sdk/src/media.ts', import.meta.url)) },
       { find: '@kiki/plugin-sdk/media-download', replacement: fileURLToPath(new URL('../../packages/plugin-sdk/src/media-download.ts', import.meta.url)) },
       { find: '@kiki/plugin-sdk/harness-account', replacement: fileURLToPath(new URL('../../packages/plugin-sdk/src/harness-account.ts', import.meta.url)) },

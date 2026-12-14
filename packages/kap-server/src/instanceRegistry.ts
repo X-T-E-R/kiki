@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { link, mkdir, open, readdir, readFile, rename, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { resolveKikiHome } from '@kiki/agent-core-v2';
+import { resolveKikiHome } from '@kiki/oauth';
 import { atomicWrite } from '@kiki/agent-core-v2/_base/utils/fs';
 import { canonicalWorkspaceRoot } from '@kiki/agent-core-v2/_base/utils/paths';
 import { ulid } from 'ulid';
@@ -74,8 +74,8 @@ function pidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ESRCH') return false;
     if (code === 'EPERM') return true;
     return true;
@@ -139,8 +139,8 @@ function decode(raw: string): ServerInstanceInfo | undefined {
 async function readInstanceFile(filePath: string): Promise<ServerInstanceInfo | undefined> {
   try {
     return decode(await readFile(filePath, 'utf8'));
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     return undefined;
   }
 }
@@ -158,9 +158,9 @@ async function sweepStale(instancesDir: string, now: () => number, staleMs: numb
   let names: string[];
   try {
     names = await readdir(instancesDir);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
-    throw err;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
   }
   const currentNow = now();
   await Promise.all(
@@ -170,8 +170,8 @@ async function sweepStale(instancesDir: string, now: () => number, staleMs: numb
       if (info === undefined || isInstanceLive(info, currentNow, staleMs)) return;
       try {
         await unlink(filePath);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
     }),
   );
@@ -185,9 +185,9 @@ async function listLiveInternal(
   let names: string[];
   try {
     names = await readdir(instancesDir);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw err;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
   }
   const currentNow = now();
   const live: ServerInstanceInfo[] = [];
@@ -199,8 +199,8 @@ async function listLiveInternal(
       if (!isInstanceLive(info, currentNow, staleMs)) {
         try {
           await unlink(filePath);
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
         }
         return;
       }
@@ -298,8 +298,8 @@ export function createInstanceRegistry(options: InstanceRegistryOptions = {}): I
           await pendingWrites;
           try {
             await unlink(filePath);
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
           }
         },
       };

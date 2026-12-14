@@ -15,7 +15,7 @@ import { createSyncFacade } from './sync.js';
 import { createThreadBridgesFacade } from './thread-bridges.js';
 import { createExternalClientsFacade } from './external-clients.js';
 import type { HttpChannelValidator } from './validator.js';
-import { MEDIA_PREVIEW_MAX_BYTES } from '@kiki/protocol';
+import { MEDIA_PREVIEW_MAX_BYTES } from '@kiki/protocol/media-preview';
 import type {
   ActivateSkillRequest,
   AuthSummary,

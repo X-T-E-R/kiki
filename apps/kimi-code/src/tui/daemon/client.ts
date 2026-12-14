@@ -1,7 +1,7 @@
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import type { Klient } from '@kiki/klient';
-import { createRebindableKlient, type HttpSocketDiagnostic } from '@kiki/klient/http';
+import { createRebindableKlient, type HttpSocketDiagnostic } from '@kiki/klient/http-lite';
 import type {
   AntigravityLoginOutcomeResponse,
   AntigravityLoginRequest,
@@ -102,7 +102,10 @@ interface PersonaSessionCreateInput {
 
 export class DaemonClient implements SessionTransport {
   readonly klient: Klient;
-  readonly sessions = createSessionTransport({ session: (id) => this.klient.session(id) });
+  readonly sessions = createSessionTransport({
+    captureOperation: () => this.klient.captureOperation?.() ?? (() => {}),
+    session: (id) => this.klient.session(id),
+  });
   private url: string;
   private token: string;
   private readonly rebindKlient?: (connection: { endpoint: string; token: string }) => void;

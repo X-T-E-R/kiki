@@ -3,28 +3,23 @@ import { open, mkdir, realpath } from 'node:fs/promises';
 import { join, normalize, resolve } from 'node:path';
 import { isSea } from 'node:sea';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { clearStaleEnsureLock, withOwnedEnsureLock, type EnsureLease } from '@kiki/node-sdk/ensure-lock';
 
-import { resolveGlobalLogPath, sameWorkDir } from '@kiki/node-sdk';
 import {
   listLiveServerInstances,
   readLocalOwnerToken,
-  startServer,
-  type RunningServer,
   type ServerInstanceInfo,
-  type ServerLogLevel,
-} from '@kiki/kap-server';
-import type { Command } from 'commander';
-import { connectionIdentitySchema, type ConnectionIdentity } from '@kiki/protocol';
+} from '@kiki/kap-server/instance-discovery';
+import type { RunningServer, ServerLogLevel, startServer } from '@kiki/kap-server';
 import { readBoundedJsonBody } from '@kiki/klient/transports/http/bounded-body';
+import { sameWorkDir } from '@kiki/node-sdk/client-helpers';
+import { clearStaleEnsureLock, withOwnedEnsureLock, type EnsureLease } from '@kiki/node-sdk/ensure-lock';
+import { resolveGlobalLogPath } from '@kiki/node-sdk/logging';
+import { connectionIdentitySchema, type ConnectionIdentity } from '@kiki/protocol/connection-identity';
+import type { Command } from 'commander';
 
 import { parseLogLevel } from '../cli/log-level';
 import { mainHeapEnvironment } from '../native/main-heap';
-import { createKimiCodeHostIdentity, getVersion } from '../cli/version';
-import { findServerWebAssetsDir } from '../native/web-assets';
-import { getBrowserDriverFile } from '../native/native-assets';
 import { resolveKikiHome } from './home';
-import { installServerDiagnostics } from './server-diagnostics';
 
 export interface ServerConnection {
   readonly url: string;
@@ -36,7 +31,7 @@ export interface ServerConnection {
   readonly buildChannel?: string;
 }
 
-interface ServeOptions {
+export interface ServeClientOptions {
   readonly home?: string;
   readonly port?: number;
   readonly idleExit: string;
@@ -45,6 +40,9 @@ interface ServeOptions {
   readonly workspace?: string;
   readonly json?: boolean;
   readonly stop?: boolean;
+}
+
+interface ServeOptions extends ServeClientOptions {
   readonly debugEndpoints?: boolean;
   readonly logLevel?: ServerLogLevel;
 }
@@ -53,6 +51,7 @@ const ENSURE_TIMEOUT_MS = 60_000;
 const ENSURE_LOCK_STALE_MS = 65_000;
 const ENSURE_LOCK_HARD_STALE_MS = 150_000;
 const OWNED_CHILD_PROBE_BACKOFF_MS = [20, 40, 80, 100] as const;
+
 export function registerServeCommand(program: Command): void {
   program
     .command('serve')
@@ -75,29 +74,40 @@ export function registerServeCommand(program: Command): void {
       }
       if (options.debugEndpoints === true && (options.ensure || options.stop || options.query)) throw new Error('--debug-endpoints applies only to a new foreground daemon.');
       if (options.logLevel !== undefined && (options.ensure || options.stop || options.query)) throw new Error('--log-level applies only to a new foreground daemon.');
-      if (options.query === true) {
-        const connection = await findReachableServer(homeDir, options.workspace);
-        process.stdout.write(options.json === true
-          ? `${JSON.stringify(connection === undefined ? { running: false } : { ...connection, running: true })}\n`
-          : connection === undefined ? 'No reachable Kiki server was found.\n' : `Kiki server: ${connection.url}\n`);
-        return;
-      }
-      if (options.stop === true) {
-        await stopServer(homeDir);
-        return;
-      }
-      if (options.ensure === true) {
-        const connection = await ensureServer({
-          homeDir,
-          port: options.port,
-          idleExit: options.idleExit,
-          workspace: options.workspace,
-        });
-        writeConnection(connection, options.json === true);
-        return;
-      }
+      if (await runServeClientAction(options)) return;
+      const { runServeForeground } = await import('./serve-foreground');
       await runServeForeground({ homeDir, port: options.port, idleExitMs, json: options.json, debugEndpoints: options.debugEndpoints, logLevel: options.logLevel });
     });
+}
+
+export async function runServeClientAction(options: ServeClientOptions): Promise<boolean> {
+  const homeDir = resolveKikiHome(options.home);
+  parseDuration(options.idleExit);
+  if ([options.ensure, options.stop, options.query].filter(Boolean).length > 1) {
+    throw new Error('--ensure, --stop and --query cannot be used together.');
+  }
+  if (options.query === true) {
+    const connection = await findReachableServer(homeDir, options.workspace);
+    process.stdout.write(options.json === true
+      ? `${JSON.stringify(connection === undefined ? { running: false } : { ...connection, running: true })}\n`
+      : connection === undefined ? 'No reachable Kiki server was found.\n' : `Kiki server: ${connection.url}\n`);
+    return true;
+  }
+  if (options.stop === true) {
+    await stopServer(homeDir);
+    return true;
+  }
+  if (options.ensure === true) {
+    const connection = await ensureServer({
+      homeDir,
+      port: options.port,
+      idleExit: options.idleExit,
+      workspace: options.workspace,
+    });
+    writeConnection(connection, options.json === true);
+    return true;
+  }
+  return false;
 }
 
 export async function ensureServer(options: {
@@ -249,77 +259,22 @@ async function probeInstance(
   }
 }
 
-interface ServeStartOptions {
-  readonly homeDir: string;
-  readonly port?: number;
-  readonly idleExitMs: number;
-  readonly debugEndpoints?: boolean;
-  readonly logLevel?: ServerLogLevel;
-}
-
-export function startServeServer(
-  options: ServeStartOptions,
-  webAssetsDir = findServerWebAssetsDir(),
-  startServerImpl: typeof startServer = startServer,
+export async function startServeServer(
+  options: {
+    readonly homeDir: string;
+    readonly port?: number;
+    readonly idleExitMs: number;
+    readonly debugEndpoints?: boolean;
+    readonly logLevel?: ServerLogLevel;
+  },
+  webAssetsDir?: string,
+  startServerImpl?: typeof startServer,
 ): Promise<RunningServer> {
-  const version = getVersion();
-  return startServerImpl({
-    host: '127.0.0.1',
-    port: options.port,
-    homeDir: options.homeDir,
-    idleExitMs: options.idleExitMs === 0 ? undefined : options.idleExitMs,
-    debugEndpoints: options.debugEndpoints,
-    logLevel: options.logLevel,
-    serverVersion: version,
-    hostIdentity: createKimiCodeHostIdentity(version, { homeDir: options.homeDir }),
-    webAssetsDir,
-    browserDriverPath: getBrowserDriverFile() ?? undefined,
-  });
+  const { startServeServerImpl } = await import('./serve-foreground');
+  return startServeServerImpl(options, webAssetsDir, startServerImpl);
 }
 
-async function runServeForeground(
-  options: ServeStartOptions & { readonly json?: boolean },
-): Promise<void> {
-  const diagnostics = installServerDiagnostics(options.homeDir);
-  const running = await startServeServer(options);
-  const token = await readLocalOwnerToken(options.homeDir);
-  const connection = {
-    url: `http://127.0.0.1:${running.port}`,
-    token: token!,
-    serverId: running.serverId,
-  };
-  writeConnection(connection, options.json === true);
-  diagnostics.record('ready', { serverId: running.serverId });
-  const shutdown = (signal: string): void => {
-    diagnostics.record('shutdown_signal', { signal });
-    void running.close().catch((error: unknown) => {
-      diagnostics.record('close_failed', { error: String(error) });
-    });
-  };
-  const interrupt = () => shutdown('SIGINT');
-  const terminate = () => shutdown('SIGTERM');
-  process.once('SIGINT', interrupt);
-  process.once('SIGTERM', terminate);
-  let exitCode = 0;
-  try {
-    await running.closed;
-    const receipt = await running.exitReceipt;
-    diagnostics.record('closed', { ...receipt, activeResources: process.getActiveResourcesInfo() });
-    if (receipt.callerOutcome !== 'resolved' || receipt.cleanupOutcome !== 'closed') exitCode = 1;
-  } catch (error) {
-    exitCode = 1;
-    diagnostics.record('close_failed', { error: error instanceof Error ? error.message : String(error) });
-  } finally {
-    diagnostics.stopHeartbeat();
-    process.off('SIGINT', interrupt);
-    process.off('SIGTERM', terminate);
-  }
-  // A clean receipt is not process exit. Residual handles must not keep the SEA alive,
-  // and a failed receipt must still be observable as a non-zero exit.
-  process.exit(exitCode);
-}
-
-async function stopServer(homeDir: string): Promise<void> {
+export async function stopServer(homeDir: string): Promise<void> {
   const connection = await findReachableServer(homeDir);
   if (connection === undefined) throw new Error('No reachable Kiki server was found.');
   const response = await fetch(`${connection.url}/api/shutdown`, {
@@ -425,7 +380,7 @@ function instanceUrl(instance: ServerInstanceInfo): string {
   return `http://${host}:${instance.port}`;
 }
 
-function parsePort(value: string): number {
+export function parsePort(value: string): number {
   const port = Number(value);
   if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new Error('Invalid port.');
   return port;
@@ -439,7 +394,7 @@ export function parseDuration(value: string): number {
   return amount * scale;
 }
 
-function writeConnection(connection: ServerConnection, json: boolean): void {
+export function writeConnection(connection: ServerConnection, json: boolean): void {
   process.stdout.write(json
     ? `${JSON.stringify(connection)}\n`
     : `Kiki server: ${connection.url}\n`);

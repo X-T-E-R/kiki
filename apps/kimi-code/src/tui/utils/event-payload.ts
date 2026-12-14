@@ -1,4 +1,4 @@
-import { isKimiError } from '@kiki/node-sdk';
+import { isKimiError } from '@kiki/node-sdk/client-helpers';
 import { summarizeUpstreamCause } from '@kiki/transcript';
 
 import {

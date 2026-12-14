@@ -7,7 +7,7 @@ import {
   type AskUserQuestionGuardConfig,
   type ModelBehaviorWire,
   type ModelBehaviorPatch,
-} from '@kiki/protocol';
+} from '@kiki/protocol/question-guard';
 
 export interface QuestionGuardDraft {
   enabled: 'inherit' | 'on' | 'off';

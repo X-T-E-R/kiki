@@ -18,14 +18,9 @@ export default defineConfig({
   clean: true,
   dts: false,
   hash: false,
+  shims: true,
   banner: {
-    js: [
-      '#!/usr/bin/env node',
-      "import { fileURLToPath as __cjsShimFileURLToPath } from 'node:url';",
-      "import { dirname as __cjsShimDirname } from 'node:path';",
-      'const __filename = __cjsShimFileURLToPath(import.meta.url);',
-      'const __dirname = __cjsShimDirname(__filename);',
-    ].join('\n'),
+    js: '#!/usr/bin/env node',
   },
   plugins: [rawTextPlugin()],
   alias: {
@@ -41,7 +36,8 @@ export default defineConfig({
     onlyBundle: false,
   },
   outputOptions: {
-    codeSplitting: false,
+    codeSplitting: true,
     entryFileNames: 'main.mjs',
+    chunkFileNames: '[name]-[hash].mjs',
   },
 });

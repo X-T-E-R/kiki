@@ -1,4 +1,5 @@
-import { matchConnectionOperation, type ConnectionBrokerInput } from '@kiki/protocol';
+import type { ConnectionBrokerInput } from '@kiki/protocol';
+import { matchConnectionOperation } from '@kiki/protocol/connection-operations';
 import { RPCError } from '../../core/errors.js';
 import type { KlientOptions } from '../../core/klient.js';
 import type { HttpChannelOptions } from './channel.js';

@@ -67,7 +67,6 @@ export async function handleMainCommand(
       }, startedAtMs);
       return { headlessCompleted: true };
     }
-    await assertMailboxStartupReady(resolveKikiHome());
   } catch (error) {
     if (error instanceof OptionConflictError || error instanceof PromptInputError) {
       process.stderr.write(`error${error instanceof PromptInputError && error.code ? ` [${error.code}]` : ''}: ${error.message}\n`);

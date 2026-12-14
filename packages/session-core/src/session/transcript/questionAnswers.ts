@@ -1,4 +1,4 @@
-import { questionAnswerSchema, type QuestionItem } from '@kiki/protocol';
+import { questionAnswerSchema, type QuestionItem } from '@kiki/protocol/question';
 
 /** Read saved text answers and click responses into the same question-id map. */
 export function questionAnswerTexts(questions: readonly QuestionItem[], raw: unknown): Readonly<Record<string, string>> | undefined {

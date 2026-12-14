@@ -37,6 +37,116 @@
       "types": "./src/pairing.ts",
       "import": "./src/pairing.ts",
       "default": "./src/pairing.ts"
+    },
+    "./connection-identity": {
+      "types": "./src/connection-identity.ts",
+      "import": "./src/connection-identity.ts",
+      "default": "./src/connection-identity.ts"
+    },
+    "./error-codes": {
+      "types": "./src/error-codes.ts",
+      "import": "./src/error-codes.ts",
+      "default": "./src/error-codes.ts"
+    },
+    "./media-preview": {
+      "types": "./src/media-preview.ts",
+      "import": "./src/media-preview.ts",
+      "default": "./src/media-preview.ts"
+    },
+    "./connection-operations": {
+      "types": "./src/rest/connection-operations.ts",
+      "import": "./src/rest/connection-operations.ts",
+      "default": "./src/rest/connection-operations.ts"
+    },
+    "./agent-reference": {
+      "types": "./src/agentReference.ts",
+      "import": "./src/agentReference.ts",
+      "default": "./src/agentReference.ts"
+    },
+    "./agent-message-delivered": {
+      "types": "./src/agent-message-delivered.ts",
+      "import": "./src/agent-message-delivered.ts",
+      "default": "./src/agent-message-delivered.ts"
+    },
+    "./mcp-oauth-constants": {
+      "types": "./src/mcp-oauth-constants.ts",
+      "import": "./src/mcp-oauth-constants.ts",
+      "default": "./src/mcp-oauth-constants.ts"
+    },
+    "./message": {
+      "types": "./src/message.ts",
+      "import": "./src/message.ts",
+      "default": "./src/message.ts"
+    },
+    "./question": {
+      "types": "./src/question.ts",
+      "import": "./src/question.ts",
+      "default": "./src/question.ts"
+    },
+    "./rest/message": {
+      "types": "./src/rest/message.ts",
+      "import": "./src/rest/message.ts",
+      "default": "./src/rest/message.ts"
+    },
+    "./rest/session": {
+      "types": "./src/rest/session.ts",
+      "import": "./src/rest/session.ts",
+      "default": "./src/rest/session.ts"
+    },
+    "./rest/web-access": {
+      "types": "./src/rest/web-access.ts",
+      "import": "./src/rest/web-access.ts",
+      "default": "./src/rest/web-access.ts"
+    },
+    "./storage-migration": {
+      "types": "./src/storageMigration.ts",
+      "import": "./src/storageMigration.ts",
+      "default": "./src/storageMigration.ts"
+    },
+    "./execution": {
+      "types": "./src/execution.ts",
+      "import": "./src/execution.ts",
+      "default": "./src/execution.ts"
+    },
+    "./model-catalog": {
+      "types": "./src/modelCatalog.ts",
+      "import": "./src/modelCatalog.ts",
+      "default": "./src/modelCatalog.ts"
+    },
+    "./question-guard": {
+      "types": "./src/questionGuard.ts",
+      "import": "./src/questionGuard.ts",
+      "default": "./src/questionGuard.ts"
+    },
+    "./rest/config": {
+      "types": "./src/rest/config.ts",
+      "import": "./src/rest/config.ts",
+      "default": "./src/rest/config.ts"
+    },
+    "./rest/hooks-config": {
+      "types": "./src/rest/hooksConfig.ts",
+      "import": "./src/rest/hooksConfig.ts",
+      "default": "./src/rest/hooksConfig.ts"
+    },
+    "./rest/space": {
+      "types": "./src/rest/space.ts",
+      "import": "./src/rest/space.ts",
+      "default": "./src/rest/space.ts"
+    },
+    "./adhoc-endpoint": {
+      "types": "./src/adhocEndpoint.ts",
+      "import": "./src/adhocEndpoint.ts",
+      "default": "./src/adhocEndpoint.ts"
+    },
+    "./recipe": {
+      "types": "./src/recipe.ts",
+      "import": "./src/recipe.ts",
+      "default": "./src/recipe.ts"
+    },
+    "./rest/executor": {
+      "types": "./src/rest/executor.ts",
+      "import": "./src/rest/executor.ts",
+      "default": "./src/rest/executor.ts"
     }
   },
   "scripts": {

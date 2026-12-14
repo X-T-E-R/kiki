@@ -1,5 +1,5 @@
 import { AGENT_NAME_PATTERN } from '@kiki/protocol/agentName';
-import { recipeOptionValuesSchema } from '@kiki/protocol';
+import { recipeOptionValuesSchema } from '@kiki/protocol/recipe';
 import { MODEL_CONSTRAINT_KEYS, parseModelConstraintFields } from './modelConstraintFields';
 import { isRecord, parseOptionalString, parseRequiredString } from './parseHelpers';
 import { parsePromptOverrides } from './promptOverrides';

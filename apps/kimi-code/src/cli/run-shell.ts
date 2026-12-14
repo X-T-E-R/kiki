@@ -1,7 +1,10 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { clearLine, cursorTo } from 'node:readline';
 
-import { flushDiagnosticLogsSync, log } from '@kiki/node-sdk';
+import { assertMailboxStartupReady } from '@kiki/node-sdk/client-helpers';
+import { flushDiagnosticLogsSync, log } from '@kiki/node-sdk/logging';
 import { ProcessTerminal } from '@kiki/pi-tui';
 
 import { CLI_UI_MODE } from '#/constant/app';
@@ -22,6 +25,21 @@ import { resolveCommandPath } from '#/utils/process/resolve-command';
 
 import type { CLIOptions } from './options';
 import { resolveAgentProfileSelection } from './agent-selection';
+
+export async function isVerifiedSameHomeDaemon(
+  homeDir: string,
+  connection: DaemonConnection | null,
+): Promise<boolean> {
+  if (connection === null || connection.localOwner !== true) return false;
+  const handshakeHomeId = connection.identity?.homeId;
+  if (typeof handshakeHomeId !== 'string' || handshakeHomeId.length === 0) return false;
+  try {
+    const diskHomeId = (await readFile(join(homeDir, 'server', 'home-id'), 'utf8')).trim();
+    return diskHomeId.length > 0 && diskHomeId === handshakeHomeId;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT';
+  }
+}
 
 export async function runShell(opts: CLIOptions, version: string): Promise<void> {
   if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) {
@@ -69,6 +87,7 @@ export async function runShell(opts: CLIOptions, version: string): Promise<void>
     agentProfile = await resolveAgentProfileSelection(opts, workDir);
     connection = await discoverDaemon(homeDir, workDir);
     if (connection === null) {
+      await assertMailboxStartupReady(homeDir);
       // Spawning the daemon can take seconds; without this line the terminal
       // stays blank. It is erased before the TUI draws its first frame.
       process.stdout.write(`${' '.repeat(CHROME_GUTTER)}${DAEMON_STARTING_MESSAGE}`);
@@ -78,6 +97,8 @@ export async function runShell(opts: CLIOptions, version: string): Promise<void>
         clearLine(process.stdout, 0);
         cursorTo(process.stdout, 0);
       }
+    } else if (!(await isVerifiedSameHomeDaemon(homeDir, connection))) {
+      await assertMailboxStartupReady(homeDir);
     }
   } catch (error) {
     programStatus.clear();

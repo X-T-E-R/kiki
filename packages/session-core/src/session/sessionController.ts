@@ -94,7 +94,7 @@ import { readMarkWins, refreshTurn, resolveItemCopies, resolveTurnCopies, turnGa
 import { isSteerDeliveredBeforeCutTail, isSteerSettled, newSteerPromptId, withPendingSteers, type PendingSteer } from './transcript/steer';
 import type { DurableIngressItem } from './transcript/types';
 import type { AgentForest, AgentTreeNode } from './agentTree';
-import { messageContentSchema } from '@kiki/protocol';
+import { messageContentSchema } from '@kiki/protocol/message';
 import { captureSubmissionKey, forgetUnconfirmedSubmission, preserveSubmission } from '../composer/submissionRecovery';
 
 function branchTarget(agentId: string): [] | [string] {

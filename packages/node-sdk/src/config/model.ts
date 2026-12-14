@@ -4,19 +4,39 @@ import {
   matchUnknownClaudeProfile,
 } from '@kiki/agent-core-v2/kosong/provider/bases/anthropic/anthropic-profile';
 
-import type { ModelAlias, ProviderType } from './schema';
+export interface EffectiveModelAliasLike {
+  readonly model: string;
+  readonly maxContextSize: number;
+  readonly maxInputSize?: number;
+  readonly protocol?: string;
+  readonly capabilities?: string[];
+  readonly supportEfforts?: string[];
+  defaultEffort?: string;
+  readonly adaptiveThinking?: boolean;
+  readonly requestParams?: Record<string, unknown>;
+  readonly overrides?: {
+    readonly maxContextSize?: number;
+    readonly maxInputSize?: number;
+    readonly protocol?: string;
+    readonly capabilities?: string[];
+    readonly supportEfforts?: string[];
+    readonly defaultEffort?: string;
+    readonly adaptiveThinking?: boolean;
+    readonly requestParams?: Record<string, unknown>;
+  };
+}
 
-export interface ResolvedModelAlias {
+export interface ResolvedModelAlias<T extends EffectiveModelAliasLike = EffectiveModelAliasLike> {
   readonly id: string;
-  readonly alias: ModelAlias;
+  readonly alias: T;
 }
 
 const warnedAmbiguousAliasKeys = new Set<string>();
 
-export function resolveModelAlias(
-  models: Readonly<Record<string, ModelAlias>> | undefined,
+export function resolveModelAlias<T extends EffectiveModelAliasLike>(
+  models: Readonly<Record<string, T>> | undefined,
   id: string,
-): ResolvedModelAlias | undefined {
+): ResolvedModelAlias<T> | undefined {
   const exact = models?.[id];
   if (exact !== undefined) return { id, alias: exact };
   if (models === undefined || id.includes('/')) return undefined;
@@ -45,17 +65,21 @@ function matchesBareModelId(value: string | undefined, id: string): boolean {
   return value === id || value?.endsWith(`/${id}`) === true;
 }
 
-export function effectiveModelAlias(
-  alias: ModelAlias,
-  providerType?: ProviderType,
-): ModelAlias {
+export type EffectiveModelAlias<T extends EffectiveModelAliasLike> = Omit<T, 'overrides'>;
+
+export function effectiveModelAlias<T extends EffectiveModelAliasLike>(
+  alias: T,
+  providerType?: string,
+): EffectiveModelAlias<T> {
   const { overrides, ...base } = alias;
-  const effective: ModelAlias = overrides === undefined ? alias : {
-    ...base,
-    ...overrides,
-    requestParams: base.requestParams === undefined && overrides.requestParams === undefined
-      ? undefined : { ...base.requestParams, ...overrides.requestParams },
-  };
+  const effective: EffectiveModelAlias<T> = overrides === undefined
+    ? base
+    : ({
+      ...base,
+      ...overrides,
+      requestParams: base.requestParams === undefined && overrides.requestParams === undefined
+        ? undefined : { ...base.requestParams, ...overrides.requestParams },
+    } as EffectiveModelAlias<T>);
 
   if (
     overrides?.supportEfforts !== undefined &&
@@ -69,7 +93,7 @@ export function effectiveModelAlias(
   // The input cap can never exceed the effective total window (an override
   // lowering max_context_size must not leave a stale, larger cap behind).
   // Build a copy for the clamp — never rewrite the caller's config record.
-  const clamped =
+  const clamped: EffectiveModelAlias<T> =
     effective.maxInputSize !== undefined && effective.maxInputSize > effective.maxContextSize
       ? { ...effective, maxInputSize: effective.maxContextSize }
       : effective;
@@ -77,7 +101,7 @@ export function effectiveModelAlias(
   return withAnthropicProfile(clamped, providerType);
 }
 
-function withAnthropicProfile(model: ModelAlias, providerType?: ProviderType): ModelAlias {
+function withAnthropicProfile<T extends EffectiveModelAliasLike>(model: T, providerType?: string): T {
   const protocol = model.protocol ?? providerType;
   // The inferred fallback profile exists for third-party Anthropic-compatible
   // endpoints whose model name encodes no known Claude version. It only
@@ -115,9 +139,9 @@ function withAnthropicProfile(model: ModelAlias, providerType?: ProviderType): M
   };
 }
 
-export function effectiveModelAliases(
-  models: Record<string, ModelAlias>,
-): Record<string, ModelAlias> {
+export function effectiveModelAliases<T extends EffectiveModelAliasLike>(
+  models: Record<string, T>,
+): Record<string, EffectiveModelAlias<T>> {
   return Object.fromEntries(
     Object.entries(models).map(([alias, model]) => [alias, effectiveModelAlias(model)]),
   );

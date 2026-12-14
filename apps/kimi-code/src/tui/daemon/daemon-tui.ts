@@ -2,23 +2,23 @@ import { access, readFile, writeFile } from 'node:fs/promises';
 import { basename, resolve } from 'node:path';
 
 import { Container, Spacer, Text, type Component, type Terminal } from '@kiki/pi-tui';
-import {
-  sameWorkDir,
-  type BackgroundTaskInfo,
-  type ExperimentalFeatureState,
-  type ModelAlias,
-  type PermissionMode,
-  type PluginInfo,
-  type PluginSummary,
+import { sameWorkDir } from '@kiki/node-sdk/client-helpers';
+import type {
+  BackgroundTaskInfo,
+  ExperimentalFeatureState,
+  ModelAlias,
+  PermissionMode,
+  PluginInfo,
+  PluginSummary,
 } from '@kiki/node-sdk';
-import {
-  ErrorCode,
-  type ExecutorCatalogItem,
-  type ExecutorModelCatalogResponse,
-  type ManagedUsageResult,
-  type MessageContent,
-  type PromptStatus,
-  type UpdateSessionProfileRequest,
+import { ErrorCode } from '@kiki/protocol/error-codes';
+import type {
+  ExecutorCatalogItem,
+  ExecutorModelCatalogResponse,
+  ManagedUsageResult,
+  MessageContent,
+  PromptStatus,
+  UpdateSessionProfileRequest,
 } from '@kiki/protocol';
 
 import { API_CODES, ApiError } from '@kiki/session-core/transport';

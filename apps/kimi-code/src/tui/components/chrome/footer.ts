@@ -9,7 +9,7 @@
 import type { Component, MouseRoutable, SgrMouseEvent } from '@kiki/pi-tui';
 import { truncateToWidth, visibleWidth } from '@kiki/pi-tui';
 import chalk from 'chalk';
-import { effectiveModelAlias, sameWorkDir } from '@kiki/node-sdk';
+import { effectiveModelAlias, sameWorkDir } from '@kiki/node-sdk/client-helpers';
 
 import { ALL_TIPS, type ToolbarTip } from '#/tui/constant/tips';
 import { isRainbowDancing, renderDanceFooterModel } from '#/tui/easter-eggs/dance';

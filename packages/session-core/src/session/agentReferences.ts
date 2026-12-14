@@ -8,7 +8,7 @@
  */
 
 import type { Task } from '@kiki/protocol';
-import { findAgentRefs } from '@kiki/protocol';
+import { findAgentRefs } from '@kiki/protocol/agent-reference';
 import type { AgentReference } from '@kiki/transcript';
 import { agentReferenceSchema, projectTranscriptUserOrigin } from '@kiki/transcript';
 
@@ -85,7 +85,7 @@ export function agentRefDelegation(
       status: task.status,
       startedAt: task.started_at,
     }))
-    .sort(byMostRecent);
+    .toSorted(byMostRecent);
   if (runs.length === 0) return { status: 'rejected' };
   const latest = runs[0]!;
   return { status: 'delegated', agentId: latest.agentId, taskId: latest.taskId, runs };

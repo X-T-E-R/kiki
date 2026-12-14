@@ -72,6 +72,22 @@ const mocks = vi.hoisted(() => {
   };
 });
 
+vi.mock('@kiki/node-sdk/logging', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@kiki/node-sdk/logging')>();
+  return {
+    ...actual,
+    flushDiagnosticLogsSync: mocks.flushDiagnosticLogsSync,
+  };
+});
+
+vi.mock('@kiki/node-sdk/client-helpers', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@kiki/node-sdk/client-helpers')>();
+  return {
+    ...actual,
+    resolveKikiHome: mocks.resolveKikiHome,
+  };
+});
+
 vi.mock('@kiki/node-sdk', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@kiki/node-sdk')>();
   const makeHarnessStub = (args: unknown[]) => {
@@ -516,8 +532,8 @@ describe('runShell', () => {
       // crash handler must force a synchronous flush or the crash reason is
       // lost (regression: uncaughtException logs never reached disk).
       expect(() => handler?.(new Error('boom'))).toThrow(ExitCalled);
-      expect(stdout.text().includes('\x1B[?7h')).toBe(mode === 'alt');
-      expect(stdout.text().includes('\x1B[?1049l')).toBe(mode === 'alt');
+      expect(stdout.text().includes('\u001B[?7h')).toBe(mode === 'alt');
+      expect(stdout.text().includes('\u001B[?1049l')).toBe(mode === 'alt');
       expect(mocks.flushDiagnosticLogsSync).toHaveBeenCalledOnce();
       expect(exitSpy).toHaveBeenCalledWith(1);
       expect(mocks.flushDiagnosticLogsSync.mock.invocationCallOrder[0]!).toBeLessThan(

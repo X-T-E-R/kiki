@@ -9,7 +9,7 @@ import {
   spacePresetIdSchema,
   spacePresetSchema,
   type SpacePreset,
-} from '@kiki/protocol';
+} from '@kiki/protocol/rest/space';
 
 const BUNDLED_CATALOG_TOML = `[[presets]]
 id = "kiki"

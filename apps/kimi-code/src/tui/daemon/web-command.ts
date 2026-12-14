@@ -1,5 +1,5 @@
 import type { Klient } from '@kiki/klient';
-import { webAccessEnableInputSchema, type WebAccessEnableInput } from '@kiki/protocol';
+import type { WebAccessEnableInput } from '@kiki/protocol';
 
 export async function executeWebCommand(klient: Klient, args: string): Promise<{ message: string; openUrl?: string }> {
   const web = klient.rest?.webAccess;
@@ -36,7 +36,9 @@ export async function executeWebCommand(klient: Klient, args: string): Promise<{
       ].join('\n'),
     };
   }
-  const status = action === 'link' ? await web.status() : await web.enable(webAccessEnableInputSchema.parse(input));
+  const status = action === 'link'
+    ? await web.status()
+    : await web.enable((await import('@kiki/protocol/rest/web-access')).webAccessEnableInputSchema.parse(input));
   const link = await web.issueLink();
   return {
     message: [

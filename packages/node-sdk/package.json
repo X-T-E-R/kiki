@@ -61,6 +61,18 @@
     "./logging": {
       "types": "./src/logging/index.ts",
       "default": "./src/logging/index.ts"
+    },
+    "./client-helpers": {
+      "types": "./src/client-helpers.ts",
+      "default": "./src/client-helpers.ts"
+    },
+    "./workspace-trust": {
+      "types": "./src/workspace-trust.ts",
+      "default": "./src/workspace-trust.ts"
+    },
+    "./agent-file": {
+      "types": "./src/agent-file.ts",
+      "default": "./src/agent-file.ts"
     }
   },
   "publishConfig": {
@@ -95,12 +107,27 @@
         "types": "./dist/logging.d.mts",
         "import": "./dist/logging.mjs",
         "default": "./dist/logging.mjs"
+      },
+      "./client-helpers": {
+        "types": "./dist/client-helpers.d.mts",
+        "import": "./dist/client-helpers.mjs",
+        "default": "./dist/client-helpers.mjs"
+      },
+      "./workspace-trust": {
+        "types": "./dist/workspace-trust.d.mts",
+        "import": "./dist/workspace-trust.mjs",
+        "default": "./dist/workspace-trust.mjs"
+      },
+      "./agent-file": {
+        "types": "./dist/agent-file.d.mts",
+        "import": "./dist/agent-file.mjs",
+        "default": "./dist/agent-file.mjs"
       }
     },
     "provenance": true
   },
   "scripts": {
-    "build": "tsdown && tsdown --config tsdown.query-store-worker.config.ts && tsdown --config tsdown.native-fs-watch-error-guard.config.ts && pnpm run build:dts",
+    "build": "tsdown && tsdown --config tsdown.query-store-worker.config.ts && node --max-old-space-size=8192 ../../node_modules/tsdown/dist/run.mjs --config tsdown.native-fs-watch-error-guard.config.ts && pnpm run build:dts",
     "build:dts": "node scripts/build-dts.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test:fast": "vitest run --exclude \"**/*.integration.ts\" --exclude \"**/*.e2e.ts\"",

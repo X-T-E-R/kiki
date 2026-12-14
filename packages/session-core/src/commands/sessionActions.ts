@@ -5,7 +5,8 @@
  * kap-server `routes/sessionExport.ts`.
  */
 
-import { compactSessionResponseSchema, ErrorCode, type CompactSessionResponse, type Session, type SessionSeedMode } from '@kiki/protocol';
+import type { CompactSessionResponse, Session, SessionSeedMode } from '@kiki/protocol';
+import { ErrorCode } from '@kiki/protocol/error-codes';
 
 import { translate, type I18nKey, type Locale } from '../i18n/locale';
 import { API_CODES, ApiError, isUnconfirmedTransportError } from '../transport';
@@ -162,6 +163,7 @@ export async function compactSessionContext(
   ctx: SessionActionContext,
   session: Session,
 ): Promise<CompactSessionResponse> {
+  const { compactSessionResponseSchema } = await import('@kiki/protocol/rest/session');
   const response = compactSessionResponseSchema.parse(await ctx.client.compactSession(session.id, {}));
   ctx.refreshSessions();
   return response;

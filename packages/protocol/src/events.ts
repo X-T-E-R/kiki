@@ -1,4 +1,9 @@
 import { z } from 'zod';
+import {
+  agentMessageDeliveredEventSchema,
+  type AgentMessageDeliveredEvent,
+} from './agent-message-delivered';
+import { MCP_OAUTH_AUTHORIZATION_URL_TOOL_UPDATE } from './mcp-oauth-constants';
 
 import { contextBreakdownSchema, type ContextBreakdown } from './context-usage';
 import { ToolInputDisplaySchema, type ToolInputDisplay } from './display';
@@ -30,6 +35,9 @@ import {
 } from './modelCatalog';
 import { workspaceSchema, type Workspace } from './workspace';
 import { roomDocumentSchema, roomLogEntrySchema } from './rest/room';
+
+export { agentMessageDeliveredEventSchema, type AgentMessageDeliveredEvent };
+export { MCP_OAUTH_AUTHORIZATION_URL_TOOL_UPDATE };
 
 export interface TokenUsage {
   readonly inputOther: number;
@@ -511,8 +519,6 @@ export interface ToolUpdate {
    */
   readonly replace?: boolean;
 }
-
-export const MCP_OAUTH_AUTHORIZATION_URL_TOOL_UPDATE = 'mcp.oauth.authorization_url';
 
 export interface McpOAuthAuthorizationUrlUpdateData {
   readonly serverName: string;
@@ -1091,15 +1097,6 @@ export interface SubagentFailedEvent {
   /** Background-task id this run registered under (see
    *  `SubagentStartedEvent.taskId`). Optional for cross-version tolerance. */
   readonly taskId?: string;
-}
-
-/** Sender-scoped delivery fact, persisted after recipient context flush and mailbox acknowledgement. */
-export interface AgentMessageDeliveredEvent {
-  readonly type: 'agent_message.delivered';
-  readonly messageId: string;
-  readonly targetAgentId: string;
-  readonly status: 'delivered';
-  readonly deliveredAt: string;
 }
 
 export interface CompactionStartedEvent {
@@ -2353,14 +2350,6 @@ export const subagentFailedEventSchema = z.object({
   error: z.string(),
   taskId: z.string().optional(),
 }) satisfies z.ZodType<SubagentFailedEvent>;
-
-export const agentMessageDeliveredEventSchema = z.object({
-  type: z.literal('agent_message.delivered'),
-  messageId: z.string().min(1),
-  targetAgentId: z.string().min(1),
-  status: z.literal('delivered'),
-  deliveredAt: isoDateTimeSchema,
-}) satisfies z.ZodType<AgentMessageDeliveredEvent>;
 
 export const compactionStartedEventSchema = z.object({
   type: z.literal('compaction.started'),

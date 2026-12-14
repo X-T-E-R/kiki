@@ -14,7 +14,7 @@ import type {
   ToolInputDisplay,
   UsageStatus,
 } from '@kiki/protocol';
-import { agentMessageDeliveredEventSchema } from '@kiki/protocol';
+import { agentMessageDeliveredEventSchema } from '@kiki/protocol/agent-message-delivered';
 import { adoptContentPreviewField, carryContentHydration, contentPathValue, mergeContentPreview, isUndoAnchorOrigin, readTextPresentation, transcriptValueEquals } from '@kiki/transcript';
 import { turnGapOf } from './window';
 

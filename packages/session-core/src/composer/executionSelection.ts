@@ -1,4 +1,4 @@
-import { executionSelectionSchema } from '@kiki/protocol';
+import { executionSelectionSchema } from '@kiki/protocol/execution';
 import type { ExecutionBinding, ExecutionOverrides, ExecutionSelection, NamedAgentProfile } from '@kiki/protocol';
 
 export type ExecutionContextGroup = NonNullable<ExecutionOverrides['kiki_context']>[number];

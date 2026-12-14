@@ -1,5 +1,5 @@
-import { messageContentSchema, type MessageContent } from '@kiki/protocol';
-import { placeTargetHomeOfScope } from './drafts';
+import { messageContentSchema, type MessageContent } from '@kiki/protocol/message';
+import { placeTargetHomeOfScope } from '../storage/placeTarget';
 import { activeSpace, spaceStorage, type SpaceStorage } from '../storage/spaceStorage';
 
 export const UNCONFIRMED_SUBMISSIONS_STORAGE_KEY = 'kiki.unconfirmedSubmissions';

@@ -24,12 +24,14 @@ export async function discoverDaemon(
   workspacePath?: string,
 ): Promise<DaemonConnection | null> {
   const connection = await findReachableServer(homeDir, workspacePath);
-  return connection === undefined ? null : { ...connection, localOwner: true };
+  if (connection !== undefined) return { ...connection, localOwner: true };
+  return null;
 }
 
 export async function ensureDaemon(options: EnsureDaemonOptions): Promise<DaemonConnection> {
+  const homeDir = options.homeDir ?? resolveDaemonHome();
   const connection = await ensureServer({
-    homeDir: options.homeDir ?? resolveDaemonHome(),
+    homeDir,
     workspace: options.workspacePath,
   });
   return { ...connection, localOwner: true };

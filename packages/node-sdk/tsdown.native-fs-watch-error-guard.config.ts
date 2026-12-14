@@ -1,22 +1,38 @@
 import { defineConfig } from 'tsdown';
 
-const subpathEntries: Record<string, string>[] = [
-  ...['native-fs-watch-error-guard', 'worker-heap-policy', 'ensure-lock', 'proxy'].map(name => ({ [name]: `./src/${name}.ts` })),
-  { logging: './src/logging/index.ts' },
-];
-
-export default defineConfig(subpathEntries.map(entry => ({
-  entry,
-  format: ['esm'],
-  tsconfig: 'tsconfig.subpaths.json',
-  dts: { eager: true },
-  outDir: 'dist',
-  clean: false,
-  deps: {
-    alwaysBundle: [/^@kiki\//],
-    neverBundle: [],
+export default defineConfig([
+  {
+    entry: {
+      'native-fs-watch-error-guard': './src/native-fs-watch-error-guard.ts',
+      'worker-heap-policy': './src/worker-heap-policy.ts',
+      'ensure-lock': './src/ensure-lock.ts',
+      proxy: './src/proxy.ts',
+      'client-helpers': './src/client-helpers.ts',
+      logging: './src/logging/index.ts',
+    },
+    format: ['esm'],
+    tsconfig: 'tsconfig.subpaths.json',
+    dts: { eager: true },
+    outDir: 'dist',
+    clean: false,
+    deps: {
+      alwaysBundle: [/^@kiki\//],
+      neverBundle: [],
+    },
   },
-  outputOptions: {
-    codeSplitting: false,
+  {
+    entry: {
+      'workspace-trust': './src/workspace-trust.ts',
+      'agent-file': './src/agent-file.ts',
+    },
+    format: ['esm'],
+    tsconfig: 'tsconfig.subpaths.json',
+    dts: { oxc: true },
+    outDir: 'dist',
+    clean: false,
+    deps: {
+      alwaysBundle: [/^@kiki\//],
+      neverBundle: [],
+    },
   },
-})));
+]);

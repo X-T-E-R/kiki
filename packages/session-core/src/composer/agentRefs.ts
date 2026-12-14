@@ -12,7 +12,7 @@
  * and associate the run. The composer tints the link range like a thread link.
  */
 
-import { agentRefLink, findAgentRefs, type AgentRefMatch } from '@kiki/protocol';
+import { agentRefLink, findAgentRefs, type AgentRefMatch } from '@kiki/protocol/agent-reference';
 
 export type { AgentRefMatch };
 export { agentRefLink, findAgentRefs };

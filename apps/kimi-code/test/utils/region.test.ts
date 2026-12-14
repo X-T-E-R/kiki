@@ -1,10 +1,15 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { currentKimiRegion, refreshKimiRegion, regionForBareLogin } from '#/utils/region';
+import {
+  currentKimiRegion,
+  persistedKimiOAuthRef,
+  refreshKimiRegion,
+  regionForBareLogin,
+} from '#/utils/region';
 
 const originalEnv = { ...process.env };
 
@@ -50,6 +55,58 @@ describe('currentKimiRegion', () => {
         'storage = "file"',
         'key = "oauth/kimi-code-env-0123456789abcdef"',
         'oauthHost = "https://auth.kimi.ai"',
+        '',
+      ].join('\n'),
+    );
+    process.env['KIKI_CODE_REGION_MARKER'] = 'off';
+    expect(refreshKimiRegion()).toBe('global');
+  });
+
+  it('merges credentials/credentials.toml overlay with snake_case oauth_host when marker is off', () => {
+    writeFileSync(
+      join(home, 'config.toml'),
+      ['[providers."managed:kimi-code"]', 'type = "kimi"', ''].join('\n'),
+    );
+    mkdirSync(join(home, 'credentials'), { recursive: true });
+    writeFileSync(
+      join(home, 'credentials', 'credentials.toml'),
+      [
+        '[providers."managed:kimi-code".oauth]',
+        'storage = "file"',
+        'key = "oauth/kimi-code-env-0123456789abcdef"',
+        'oauth_host = "https://auth.kimi.ai"',
+        '',
+      ].join('\n'),
+    );
+    process.env['KIKI_CODE_REGION_MARKER'] = 'off';
+    const ref = persistedKimiOAuthRef();
+    expect(ref).toEqual({
+      key: 'oauth/kimi-code-env-0123456789abcdef',
+      oauthHost: 'https://auth.kimi.ai',
+    });
+    expect(refreshKimiRegion()).toBe('global');
+    expect(regionForBareLogin(ref)).toBeUndefined();
+  });
+
+  it('lets credentials/credentials.toml oauth_host override config.toml camelCase oauthHost', () => {
+    writeFileSync(
+      join(home, 'config.toml'),
+      [
+        '[providers."managed:kimi-code"]',
+        'type = "kimi"',
+        '[providers."managed:kimi-code".oauth]',
+        'storage = "file"',
+        'key = "oauth/kimi-code-env-0123456789abcdef"',
+        'oauthHost = "https://auth.kimi.com"',
+        '',
+      ].join('\n'),
+    );
+    mkdirSync(join(home, 'credentials'), { recursive: true });
+    writeFileSync(
+      join(home, 'credentials', 'credentials.toml'),
+      [
+        '[providers."managed:kimi-code".oauth]',
+        'oauth_host = "https://auth.kimi.ai"',
         '',
       ].join('\n'),
     );

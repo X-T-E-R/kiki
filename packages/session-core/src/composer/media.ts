@@ -14,7 +14,7 @@
  *       { type: 'image_url', imageUrl: { url: 'data:…' } }, …]`.
  */
 
-import { type Message } from '@kiki/protocol';
+import type { Message } from '@kiki/protocol';
 import { mediaUrlFromPart, parseMediaBlobRef } from '@kiki/transcript';
 
 /** A renderable (or at least describable) media reference from a message part. */

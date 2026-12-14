@@ -15,24 +15,14 @@ import type { SelectionAnnotation, SelectionQuote } from './selectionQuote';
 import { stripThreadRefContext } from './threadRefs';
 import { readSettings, settingsSnapshot } from '../settings/settings';
 import { spaceStorage, spaceStorageKey, spaceStorageKeyForHome, type SpaceStorage } from '../storage/spaceStorage';
+import { placeTargetHomeOfScope } from '../storage/placeTarget';
+
+export { placeTargetHomeOfScope };
 
 const KEY = 'kiki.drafts';
 const PERSISTED_COMPOSER_STATE_KEY = 'kiki.composerStates';
 const PERSISTED_NEW_SESSION_DRAFT_KEY = 'kiki.newSessionDraft';
 const PLACE_TARGET_KEY_PREFIX = '@space:';
-
-export function placeTargetHomeOfScope(scopeId: string | null | undefined): string | undefined {
-  if (typeof scopeId !== 'string') return undefined;
-  if (scopeId.startsWith('local:')) {
-    const homeId = scopeId.slice('local:'.length).trim();
-    return homeId !== '' && homeId !== 'main' ? homeId : undefined;
-  }
-  if (scopeId.startsWith('remote:')) {
-    const connId = scopeId.slice('remote:'.length).trim();
-    return connId !== '' ? `remote:${connId}` : undefined;
-  }
-  return undefined;
-}
 
 /**
  * Build a target-qualified draft/composer storage key for in-SPA place routes

@@ -1,4 +1,4 @@
-import { isDaemonFileUrl } from '@kiki/node-sdk';
+import { isDaemonFileUrl } from '@kiki/node-sdk/client-helpers';
 
 export type MediaUrlKind = 'audio' | 'image' | 'video';
 

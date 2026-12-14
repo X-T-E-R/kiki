@@ -9,7 +9,7 @@
  * falls through to the raw message.
  */
 
-import { ErrorCodeReason } from '@kiki/protocol';
+import { ErrorCodeReason } from '@kiki/protocol/error-codes';
 
 import type { I18nKey } from './locale';
 

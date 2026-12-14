@@ -7,27 +7,11 @@
  * is a field rename (`custom` ↔ `metadata`).
  */
 import type { SessionSummary as V2SessionSummary } from '@kiki/agent-core-v2';
-import { workspaceRootKey } from '@kiki/agent-core-v2/_base/utils/workdir-slug';
-
-import { resolve, win32 } from 'node:path';
 
 import type { JsonObject, SessionSummary } from '#/types';
+import { normalizeWorkDir, sameWorkDir } from '../work-dir';
 
-/**
- * Work-dir key normalization: Windows-shaped paths resolve through `win32`
- * and fold to forward slashes, everything else resolves against the process
- * cwd. Must stay identical to the engine's own session-store key derivation.
- */
-export function normalizeWorkDir(workDir: string): string {
-  if (/^[A-Za-z]:[\\/]/.test(workDir) || /^[\\/]{2}[^\\/]+[\\/][^\\/]+/.test(workDir)) {
-    return win32.resolve(workDir).replaceAll('\\', '/');
-  }
-  return resolve(workDir);
-}
-
-export function sameWorkDir(left: string, right: string): boolean {
-  return workspaceRootKey(normalizeWorkDir(left)) === workspaceRootKey(normalizeWorkDir(right));
-}
+export { normalizeWorkDir, sameWorkDir };
 
 /** v1 summary fields the v2 index summary does not carry, resolved by the caller. */
 export interface SessionSummaryFacts {

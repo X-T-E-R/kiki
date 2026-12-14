@@ -1,4 +1,4 @@
-import { KIMI_ERROR_INFO, isKimiError } from '@kiki/node-sdk';
+import { KIMI_ERROR_INFO, isKimiError } from '@kiki/node-sdk/client-helpers';
 import { chalkStderr } from 'chalk';
 
 import { STARTUP_ERROR_COLOR } from '#/constant/startup-error';

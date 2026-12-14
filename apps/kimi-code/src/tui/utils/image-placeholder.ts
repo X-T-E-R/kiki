@@ -50,7 +50,7 @@ import {
   buildImageCompressionCaption,
   buildMediaPathTag,
   sessionMediaOriginalsDir,
-} from '@kiki/node-sdk';
+} from '@kiki/node-sdk/client-helpers';
 
 import { getCacheDir } from '#/utils/paths';
 

@@ -7,8 +7,10 @@ import {
   ChatProviderError,
 } from '@kiki/agent-core-v2';
 
-import { KimiError } from './classes';
+import { isKimiError, KimiError } from './classes';
 import { ErrorCodes, KIMI_ERROR_INFO, type KimiErrorCode } from './codes';
+
+export { isKimiError };
 
 /**
  * Wire-safe payload of a Kimi error.
@@ -26,11 +28,6 @@ export interface KimiErrorPayload {
   readonly name?: string;
   readonly details?: Record<string, unknown>;
   readonly retryable: boolean;
-}
-
-/** Type guard for KimiError. */
-export function isKimiError(error: unknown): error is KimiError {
-  return error instanceof KimiError;
 }
 
 /**

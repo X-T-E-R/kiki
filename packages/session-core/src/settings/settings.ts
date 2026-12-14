@@ -2,24 +2,25 @@ import {
   imageMimeSchema,
   providerIdSchema,
   requestIdentityPolicySchema,
-  permissionConfigPatchSchema,
-  hooksConfigSchema,
-  LEGACY_HOOK_EVENTS,
-  type HooksConfig,
-  type LegacyHookConfig,
-  type CreateModelRequest,
-  type CreateProviderRequest,
-  type GetModelResponse,
-  type ImagePolicyPatch,
-  type ImagePolicyWire,
-  type ModelCatalogItem,
-  type ModelBehaviorWire,
-  type PatchConfigRequest,
-  type PatchModelRequest,
-  type PatchProviderRequest,
-  type ProviderCatalogItem,
-  type RequestIdentityPolicyWire,
-  type SessionTitleTrigger,
+} from '@kiki/protocol/model-catalog';
+import { permissionConfigPatchSchema } from '@kiki/protocol/rest/config';
+import { hooksConfigSchema, LEGACY_HOOK_EVENTS } from '@kiki/protocol/rest/hooks-config';
+import type {
+  HooksConfig,
+  LegacyHookConfig,
+  CreateModelRequest,
+  CreateProviderRequest,
+  GetModelResponse,
+  ImagePolicyPatch,
+  ImagePolicyWire,
+  ModelCatalogItem,
+  ModelBehaviorWire,
+  PatchConfigRequest,
+  PatchModelRequest,
+  PatchProviderRequest,
+  ProviderCatalogItem,
+  RequestIdentityPolicyWire,
+  SessionTitleTrigger,
 } from '@kiki/protocol';
 
 import type { DiscoveryState } from '../discovery/state';

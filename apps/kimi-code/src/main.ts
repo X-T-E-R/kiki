@@ -28,6 +28,18 @@ export async function main(): Promise<void> {
     } else if (!assetSmoke && args.length === 1 && (args[0] === '--version' || args[0] === '-V')) {
       const { getVersion } = await import('./cli/package-version');
       process.stdout.write(`${getVersion()}\n`);
+    } else if (!assetSmoke && args[0] === 'serve') {
+      const { tryRunLightServeCommand } = await import('./cli/serve-entry');
+      if (!(await tryRunLightServeCommand(args))) {
+        const runtime = await import('./main-runtime');
+        runtime.main();
+      }
+    } else if (!assetSmoke && (args.length === 0 || args[0]!.startsWith('-'))) {
+      const { tryRunInteractiveCommand } = await import('./cli/interactive-entry');
+      if (!(await tryRunInteractiveCommand(process.argv))) {
+        const runtime = await import('./main-runtime');
+        runtime.main();
+      }
     } else {
       const runtime = await import('./main-runtime');
       runtime.main();

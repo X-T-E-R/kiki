@@ -5,14 +5,20 @@ import { defaultVitestMaxWorkers } from '../../../build/vitest-default-excludes.
 export default defineConfig({
   root: import.meta.dirname,
   resolve: {
-    alias: {
-      '@kiki/protocol/pairing': fileURLToPath(
-        new URL('../../../packages/protocol/src/pairing.ts', import.meta.url),
-      ),
-      '@kiki/protocol': fileURLToPath(
-        new URL('../../../packages/protocol/src/index.ts', import.meta.url),
-      ),
-    },
+    alias: [
+      {
+        find: '@kiki/protocol/pairing',
+        replacement: fileURLToPath(
+          new URL('../../../packages/protocol/src/pairing.ts', import.meta.url),
+        ),
+      },
+      {
+        find: /^@kiki\/protocol$/,
+        replacement: fileURLToPath(
+          new URL('../../../packages/protocol/src/index.ts', import.meta.url),
+        ),
+      },
+    ],
   },
   test: {
     name: 'mobile-launcher',

@@ -6,12 +6,12 @@
  */
 
 import { wrapTextWithAnsi } from '@kiki/pi-tui';
-import {
-  effectiveModelAlias,
-  type ModelAlias,
-  type PermissionMode,
-  type SessionStatus,
-  type ThinkingEffort,
+import { effectiveModelAlias } from '@kiki/node-sdk/client-helpers';
+import type {
+  ModelAlias,
+  PermissionMode,
+  SessionStatus,
+  ThinkingEffort,
 } from '@kiki/node-sdk';
 
 import { PRODUCT_NAME } from '#/constant/app';

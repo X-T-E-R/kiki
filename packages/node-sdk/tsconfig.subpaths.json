@@ -5,6 +5,7 @@
     "src/worker-heap-policy.ts",
     "src/ensure-lock.ts",
     "src/proxy.ts",
+    "src/client-helpers.ts",
     "src/logging/**/*.ts"
   ]
 }

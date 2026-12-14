@@ -1,4 +1,5 @@
-import { effectiveModelAlias, type ModelAlias, type ThinkingEffort } from '@kiki/node-sdk';
+import { effectiveModelAlias } from '@kiki/node-sdk/client-helpers';
+import type { ModelAlias, ThinkingEffort } from '@kiki/node-sdk';
 import { sortThinkingEffortsForDisplay } from '@kiki/session-core/settings/thinkingEffort';
 import {
   Container,

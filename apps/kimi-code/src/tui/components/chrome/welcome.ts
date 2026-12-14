@@ -7,7 +7,7 @@ import type { Component } from '@kiki/pi-tui';
 import { truncateToWidth, visibleWidth } from '@kiki/pi-tui';
 import chalk from 'chalk';
 
-import { effectiveModelAlias } from '@kiki/node-sdk';
+import { effectiveModelAlias } from '@kiki/node-sdk/client-helpers';
 
 import { isRainbowDancing, renderDanceWelcomeHeader } from '#/tui/easter-eggs/dance';
 import type { AppState } from '#/tui/types';
