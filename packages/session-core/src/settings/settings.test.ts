@@ -1599,10 +1599,10 @@ describe('settings nav groups (IA purpose)', () => {
     expect(settingsSectionIsDeviceOnly('nope')).toBe(false);
   });
 
-  it('places each of the 21 dedicated leaves once across the eight groups', () => {
+  it('places each of the 22 dedicated leaves once across the eight groups', () => {
     const placed = SETTINGS_NAV_TREE.flatMap((node) => node.kind === 'group' ? node.sections : [node.section]);
-    expect(placed).toHaveLength(21);
-    expect(new Set(placed).size).toBe(21);
+    expect(placed).toHaveLength(22);
+    expect(new Set(placed).size).toBe(22);
     expect(new Set(placed)).toEqual(new Set(SETTINGS_SECTIONS.map((section) => section.id)));
     const sectionsOf = (id: string) => (SETTINGS_NAV_TREE.find((node) => node.kind === 'group' && node.id === id) as { sections: readonly string[] }).sections;
     expect(sectionsOf('device')).toEqual(['general', 'appearance', 'shortcuts', 'notifications']);
@@ -1611,8 +1611,11 @@ describe('settings nav groups (IA purpose)', () => {
     expect(sectionsOf('sessions-work')).toEqual(['sessions', 'workspaces', 'memory']);
     expect(sectionsOf('capabilities')).toEqual(['extensions', 'search', 'browser-control', 'hooks']);
     expect(sectionsOf('rules')).toEqual(['permissions']);
-    expect(sectionsOf('connection')).toEqual(['spaces', 'connection-services', 'connection', 'ssh']);
+    expect(sectionsOf('connection')).toEqual(['devices', 'spaces', 'connection-services', 'connection', 'ssh']);
     expect(sectionsOf('advanced')).toEqual(['about', 'developer']);
+    expect(resolveSettingsRoute('devices', '')).toMatchObject({ section: 'devices' });
+    expect(resolveSettingsRoute('personal-sync', '')).toMatchObject({ section: 'devices' });
+    expect(resolveSettingsRoute('sync', '')).toMatchObject({ section: 'devices' });
     expect(resolveSettingsRoute('external-clients', '')).toMatchObject({ section: 'connection-services' });
     expect(resolveSettingsRoute('portable-spaces', '')).toMatchObject({ section: 'subscriptions' });
     expect(resolveSettingsRoute('portable', '')).toMatchObject({ section: 'subscriptions' });
@@ -1634,6 +1637,7 @@ describe('settings nav groups (IA purpose)', () => {
     expect(resolveSettingsRoute('system', '')).toMatchObject({ section: 'developer' });
     expect(settingsGroupForSection('external-clients')).toBeUndefined();
     expect(settingsGroupForSection('workspaces')?.id).toBe('sessions-work');
+    expect(settingsGroupForSection('devices')?.id).toBe('connection');
     expect(settingsGroupForSection('spaces')?.id).toBe('connection');
     expect(settingsGroupForSection('subscriptions')?.id).toBe('subscriptions');
     expect(placed.at(-1)).toBe('developer');

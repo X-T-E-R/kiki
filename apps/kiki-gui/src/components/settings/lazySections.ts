@@ -31,6 +31,7 @@ export const LazySessionsSection = lazyPage(() => import('./SessionsSection').th
 export const LazySessionsImportPage = lazyPage(() => import('./SessionsImportPage').then((m) => m.SessionsImportPage));
 export const LazyShortcutsSection = lazyPage(() => import('./ShortcutsSection').then((m) => m.ShortcutsSection));
 export const LazySkillsSection = lazyPage(() => import('./SkillsSection').then((m) => m.SkillsSection));
+export const LazyMyDevicesSection = lazyPage(() => import('./MyDevicesSection').then((m) => m.MyDevicesSection));
 export const LazySpacesSection = lazyPage(() => import('./SpacesSection').then((m) => m.SpacesSection));
 export const LazySubscriptionsSection = lazyPage(() => import('./SubscriptionsSection').then((m) => m.SubscriptionsSection));
 export const LazyTasksSection = lazyPage(() => import('./TasksSection').then((m) => m.TasksSection));
@@ -63,6 +64,7 @@ const PRELOADERS: Partial<Record<SectionId, () => void>> = {
   search: () => { LazyNbSearchSection.preload(); },
   hooks: () => { LazyHooksSection.preload(); },
   subscriptions: () => { LazySubscriptionsSection.preload(); },
+  devices: () => { LazyMyDevicesSection.preload(); },
   spaces: () => { LazySpacesSection.preload(); },
   workspaces: () => { LazyWorkspacesSection.preload(); },
   ssh: () => { LazySshSection.preload(); },

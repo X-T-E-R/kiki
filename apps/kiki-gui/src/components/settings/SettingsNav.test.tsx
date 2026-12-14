@@ -88,9 +88,10 @@ describe('SettingsNav grouped tree', () => {
       expect(groups.map((group) => group.getAttribute('data-settings-nav-group')))
         .toEqual(['device', 'subscriptions', 'models-agents', 'sessions-work', 'capabilities', 'rules', 'connection', 'advanced']);
 
-      // Assert leaf labels for subscriptions, connection, connection-services, extensions, browser-control, and developer
+      // Assert leaf labels for subscriptions, devices, connection, connection-services, extensions, browser-control, and developer
       const leafText = (id: string) => container.querySelector(`[data-settings-nav-leaf="${id}"]`)?.textContent?.trim();
       expect(leafText('subscriptions')).toBe('Subscriptions');
+      expect(leafText('devices')).toBe('My devices');
       expect(leafText('spaces')).toBe('Spaces');
       expect(leafText('connection-services')).toBe('Access');
       expect(leafText('connection')).toBe('This device’s connection');
@@ -130,9 +131,9 @@ describe('SettingsNav grouped tree', () => {
     // Hooks are automation: they sit with the agent's capabilities, not rules.
     expect(leaves(4)).toEqual(['extensions', 'search', 'browser-control', 'hooks']);
     expect(leaves(5)).toEqual(['permissions']);
-    // Spaces and external services sit with the ways of reaching a server;
+    // Devices, spaces and external services sit with the ways of reaching a server;
     // workspaces with the sessions that run in them.
-    expect(leaves(6)).toEqual(['spaces', 'connection-services', 'connection', 'ssh']);
+    expect(leaves(6)).toEqual(['devices', 'spaces', 'connection-services', 'connection', 'ssh']);
     expect(leaves(7)).toEqual(['about', 'developer']);
   });
 

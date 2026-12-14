@@ -180,6 +180,7 @@ import { mintSessionPlayback, releaseSessionPlayback, serveSessionPlayback, sess
 import { handleAppearance } from './fixture-appearance.mjs';
 import { handlePersonas, resetPersonas } from './fixture-personas.mjs';
 import { handleMemoryGovernance, resetMemoryGovernance } from './fixture-memory-governance.mjs';
+import { handlePersonalSync, handlePersonalSyncControl, resetPersonalSync } from './fixture-personal-sync.mjs';
 import { handleRequestIdentity, resetRequestIdentity } from './fixture-request-identity.mjs';
 import { handleUsageExport, resetUsageExport } from './fixture-usage-export.mjs';
 import { resetImportHistory, importedSessionMessages } from './fixture-plugin-import.mjs';
@@ -1026,6 +1027,7 @@ class FixtureServer {
     this.memoryOpCounter = 0;
     this.threadWorkspaceOverrides = { ...(data.threadWorkspaceOverrides ?? {}) };
     resetMemoryGovernance(this, data);
+    resetPersonalSync(this, data);
     resetPersonas(this, data);
     resetRequestIdentity(this, data);
     resetBotRooms(this, data);
@@ -2809,6 +2811,7 @@ class FixtureServer {
       if (handleUsageExport(this, res, path, req.method, body)) return;
       // Governed-store memory routes and write gating (fixture-memory-governance.mjs).
       if (await handleMemoryGovernance(this, res, path, url.searchParams, body, req.method)) return;
+      if (handlePersonalSync(this, res, path, req.method, body)) return;
       const advanced = path === '/usage'
         || path.startsWith('/usage/sessions/')
         || path === '/usage/pricing'
@@ -6117,6 +6120,8 @@ class FixtureServer {
 
   async handleControl(body, res) {
     switch (body.action) {
+      case 'personal_sync_set':
+        return handlePersonalSyncControl(this, body, res);
       case 'notification_completions': {
         if (this.notifications === undefined) resetNotifications(this);
         const previous = new Map((this.notifications?.completions ?? []).map((item) => [item.session_id, item.episode_id]));
