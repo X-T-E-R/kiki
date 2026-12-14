@@ -87,6 +87,12 @@ export function createPersonalStoreClient(options: StoreClientOptions) {
       request<{ ok: boolean }>('POST', `/v1/vaults/${encodeURIComponent(vaultId)}/invites/${encodeURIComponent(inviteId)}/cancel`, {}),
     submitJoinRequest: (vaultId: string, inviteId: string, device: unknown, sasCode: string) =>
       unsignedPost<{ ok: boolean }>(`/v1/vaults/${encodeURIComponent(vaultId)}/invites/${encodeURIComponent(inviteId)}/join-requests`, { device, sasCode }),
+    consumeJoinRequest: (vaultId: string, deviceId: string) =>
+      request<{ request: Record<string, unknown>; alreadyConsumed: boolean }>('POST', `/v1/vaults/${encodeURIComponent(vaultId)}/join-requests/${encodeURIComponent(deviceId)}/consume`, {}),
+    releaseJoinRequest: (vaultId: string, deviceId: string) =>
+      request<{ ok: boolean }>('POST', `/v1/vaults/${encodeURIComponent(vaultId)}/join-requests/${encodeURIComponent(deviceId)}/release`, {}),
+    withdrawJoinRequest: (vaultId: string, deviceId: string) =>
+      request<{ ok: boolean }>('POST', `/v1/vaults/${encodeURIComponent(vaultId)}/join-requests/${encodeURIComponent(deviceId)}/withdraw`, {}),
     listJoinRequests: (vaultId: string) =>
       request<{ requests: Record<string, unknown>[] }>('GET', `/v1/vaults/${encodeURIComponent(vaultId)}/join-requests`),
     postCommit: (vaultId: string, spaceId: string, input: { expectedHeadSeq: number; epoch: number; ciphertext: unknown }) =>
@@ -105,8 +111,8 @@ export function createPersonalStoreClient(options: StoreClientOptions) {
       request<{ credential: Record<string, unknown> }>('GET', `/v1/vaults/${encodeURIComponent(vaultId)}/credentials/${encodeURIComponent(credId)}`),
     listCredentials: (vaultId: string) =>
       request<{ credentials: Record<string, unknown>[] }>('GET', `/v1/vaults/${encodeURIComponent(vaultId)}/credentials`),
-    postCommand: (vaultId: string, commandId: string, ops: unknown[], expiresAt?: string) =>
-      request<{ ok: boolean; command: Record<string, unknown> }>('POST', `/v1/vaults/${encodeURIComponent(vaultId)}/commands`, { commandId, ops, ...(expiresAt === undefined ? {} : { expiresAt }) }),
+    postCommand: (vaultId: string, commandId: string, spaceId: string, payload: unknown, expiresAt?: string) =>
+      request<{ ok: boolean; command: Record<string, unknown> }>('POST', `/v1/vaults/${encodeURIComponent(vaultId)}/commands`, { commandId, spaceId, payload, ...(expiresAt === undefined ? {} : { expiresAt }) }),
     ackCommand: (vaultId: string, commandId: string, state: 'ack' | 'offline_not_applied') =>
       request<{ ok: boolean }>('POST', `/v1/vaults/${encodeURIComponent(vaultId)}/commands/${encodeURIComponent(commandId)}/ack`, { state }),
     getCommand: (vaultId: string, commandId: string) =>

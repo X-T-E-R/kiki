@@ -10,20 +10,25 @@ import type { IHostFsWatchService } from '@kiki/agent-core-v2/os/interface/hostF
 import { parse as parseTomlText, stringify as stringifyToml } from 'smol-toml';
 import { parseSkillText } from '@kiki/agent-core-v2/app/skillCatalog/parser';
 import { isSkillSyncExcluded } from '@kiki/agent-core-v2/app/skillCatalog/skillSyncTransport';
-import { snakeToCamel } from '@kiki/agent-core-v2/app/config/toml';
+import { snakeToCamel, camelToSnake } from '@kiki/agent-core-v2/app/config/toml';
+import type { CredentialPoolEntry } from '@kiki/agent-core-v2/app/config/credentialPool';
+import { classifyConfigSyncScope, isMachineSpecificStringValue } from '@kiki/agent-core-v2/app/config/configLayers';
+import type { IConfigRegistry } from '@kiki/agent-core-v2';
 import { writePrivateFile, readPrivateFile } from '../auth/privateFiles';
 import { checkedPath, missing, writeFileAtomic, readBounded } from '../portableSpace/spaceFiles';
-import { configProjection, toUnitsWithExcluded, filesFromUnits, type SpaceUnit, type Units } from '../portableSpace/treeProjection';
-import { sameUnit, unitHash } from '../portableSpace/mergeEngine';
+import { toUnitsWithExcluded, type SpaceUnit, type Units } from '../portableSpace/treeProjection';
+import { assignPath, sameUnit, unitHash } from '../portableSpace/mergeEngine';
 import { scanPersonalSyncHome } from './homeScan';
 import { decideUnit, deserializedUnits, mergeUnitText, sameSyncUnit, serializedUnits, unitSummary } from './merge';
 import { canonicalMembershipPayload, deviceIdFromPublicKey, generateEd25519Keypair, generateSpaceKey, openSpacePayload, randomHex, sealSpacePayload, sha256Hex, signPayload, verifyPayload, type AesGcmBox } from './vaultCrypto';
+import { stableStringify } from './crypto';
 import { createPersonalStoreClient, StoreRequestError, type PersonalStoreClient } from './storeClient';
 
 export interface PersonalSyncEngineDeps {
   readonly homeDir: string;
   readonly memory: Pick<IMemoryStore, 'list' | 'put' | 'delete' | 'get'>;
   readonly memoryScopes?: Pick<IMemoryScopes, 'listWorkspaceIds' | 'listProjectBindings'>;
+  readonly configRegistry?: Pick<IConfigRegistry, 'getSection'>;
   readonly cipher?: AgeX25519Cipher;
   readonly reloadLive?: () => Promise<void>;
   readonly watchService?: Pick<IHostFsWatchService, 'watch'>;
@@ -33,6 +38,14 @@ export interface PersonalSyncEngineDeps {
   readonly assetBudgetBytes?: number;
 }
 
+export class PersonalSyncError extends Error {
+  constructor(readonly code: string, message: string, options?: { cause?: unknown }) {
+    super(message, options);
+  }
+}
+
+type JoinPhase = 'uninitialized' | 'awaiting_approval' | 'awaiting_confirm' | 'joined';
+
 interface DeviceState {
   deviceId: string;
   authPubKeyPem: string;
@@ -41,6 +54,10 @@ interface DeviceState {
   label?: string;
   vaultId?: string;
   storeUrl?: string;
+  joinPhase?: JoinPhase;
+  pendingSasCode?: string;
+  pendingInviteId?: string;
+  confirmedSpaces?: string[];
   leftSpaces?: string[];
 }
 
@@ -48,6 +65,7 @@ interface SpaceState {
   spaceId: string;
   paused: boolean;
   headSeq: number;
+  appliedSeq: number;
   base: Record<string, unknown>;
   remote: Record<string, unknown>;
   baseSeqByRemote: number;
@@ -59,10 +77,13 @@ interface SpaceState {
   lastError?: string;
   includePortableMemories: boolean;
   memoryProjectId?: string;
+  importedMemoryIds?: string[];
   optedInOnDemand: string[];
   onDemandRemoved: string[];
   uploadedSeq: number;
   epochs: Record<string, string>;
+  availability?: Record<string, string>;
+  overrides?: Record<string, unknown>;
 }
 
 interface CommitPayload {
@@ -82,6 +103,7 @@ function emptySpaceState(spaceId: string): SpaceState {
     spaceId,
     paused: false,
     headSeq: 0,
+    appliedSeq: 0,
     base: {},
     remote: {},
     baseSeqByRemote: 0,
@@ -90,10 +112,13 @@ function emptySpaceState(spaceId: string): SpaceState {
     externalAssets: [],
     needsNewSession: false,
     includePortableMemories: false,
+    importedMemoryIds: [],
     optedInOnDemand: [],
     onDemandRemoved: [],
     uploadedSeq: 0,
     epochs: {},
+    availability: {},
+    overrides: { pinned: {}, disabled: {}, modelOverrides: {} },
   };
 }
 
@@ -213,6 +238,14 @@ export class PersonalSyncEngine {
     if (!state) {
       state = (await this.readJson<SpaceState>(join(this.stateDir, 'spaces', spaceId, 'state.json'))) ?? emptySpaceState(spaceId);
       if (!Array.isArray(state.onDemandRemoved)) state.onDemandRemoved = [];
+      if (!Array.isArray(state.importedMemoryIds)) state.importedMemoryIds = [];
+      if (typeof state.appliedSeq !== 'number') state.appliedSeq = 0;
+      if (!isRecord(state.availability)) {
+        state.availability = (await this.readJson<Record<string, string>>(join(this.stateDir, 'availability.json'))) ?? {};
+      }
+      if (!isRecord(state.overrides)) {
+        state.overrides = (await this.readJson<Record<string, unknown>>(join(this.stateDir, 'local-overrides.json'))) ?? { pinned: {}, disabled: {}, modelOverrides: {} };
+      }
       this.spaces.set(spaceId, state);
     }
     return state;
@@ -222,20 +255,20 @@ export class PersonalSyncEngine {
     await this.writeJson(join(this.stateDir, 'spaces', state.spaceId, 'state.json'), state);
   }
 
-  private async loadOverrides(): Promise<Record<string, unknown>> {
-    return (await this.readJson<Record<string, unknown>>(join(this.stateDir, 'local-overrides.json'))) ?? { pinned: {}, disabled: {}, modelOverrides: {} };
+  private stateOverrides(state: SpaceState): { pinned: Record<string, unknown>; disabled: Record<string, unknown>; modelOverrides: Record<string, unknown> } {
+    const overrides = state.overrides ?? {};
+    const result = {
+      pinned: isRecord(overrides['pinned']) ? overrides['pinned'] as Record<string, unknown> : {},
+      disabled: isRecord(overrides['disabled']) ? overrides['disabled'] as Record<string, unknown> : {},
+      modelOverrides: isRecord(overrides['modelOverrides']) ? overrides['modelOverrides'] as Record<string, unknown> : {},
+    };
+    state.overrides = { pinned: result.pinned, disabled: result.disabled, modelOverrides: result.modelOverrides };
+    return result;
   }
 
-  private async saveOverrides(overrides: Record<string, unknown>): Promise<void> {
-    await this.writeJson(join(this.stateDir, 'local-overrides.json'), overrides);
-  }
-
-  private async loadAvailability(): Promise<Record<string, string>> {
-    return (await this.readJson<Record<string, string>>(join(this.stateDir, 'availability.json'))) ?? {};
-  }
-
-  private async saveAvailability(map: Record<string, string>): Promise<void> {
-    await this.writeJson(join(this.stateDir, 'availability.json'), map);
+  private stateAvailability(state: SpaceState): Record<string, string> {
+    if (!isRecord(state.availability)) state.availability = {};
+    return state.availability as Record<string, string>;
   }
 
   private requireClient(): { client: PersonalStoreClient; device: DeviceState; vaultId: string } {
@@ -243,16 +276,28 @@ export class PersonalSyncEngine {
     return { client: this.client, device: this.device, vaultId: this.device.vaultId };
   }
 
+  private async loadTrustAnchor(): Promise<Record<string, unknown> | undefined> {
+    if (this.membershipCache !== undefined) return this.membershipCache;
+    const anchor = await this.readJson<Record<string, unknown>>(join(this.stateDir, 'membership-anchor.json'));
+    if (anchor && isRecord(anchor) && this.device?.vaultId !== undefined && anchor['vaultId'] === this.device.vaultId) {
+      this.membershipCache = anchor;
+      return anchor;
+    }
+    return undefined;
+  }
+
   private async refreshMembership(): Promise<Record<string, unknown>> {
     const { client, vaultId } = this.requireClient();
     const { membership } = await client.getVault(vaultId);
     if (!isRecord(membership)) throw new Error('Store returned invalid membership');
+    await this.loadTrustAnchor();
     this.verifyMembershipSignature(membership);
     const previousEpoch = typeof this.membershipCache?.['keyEpoch'] === 'number' ? this.membershipCache['keyEpoch'] : 0;
     this.membershipCache = membership;
     const epoch = typeof membership['keyEpoch'] === 'number' ? membership['keyEpoch'] : 1;
     if (epoch !== previousEpoch) await this.unwrapSpaceKeys(membership);
     else if (this.spaceKeys.size === 0) await this.unwrapSpaceKeys(membership);
+    await this.writeJson(join(this.stateDir, 'membership-anchor.json'), membership);
     return membership;
   }
 
@@ -333,27 +378,19 @@ export class PersonalSyncEngine {
   }
 
   async initVault(input: { storeUrl: string; spaceIds: string[]; vaultId?: string; deviceLabel?: string }): Promise<{ vaultId: string; deviceId: string }> {
-    if (await this.initialized()) throw new Error('Personal sync already initialized; leave before re-initializing');
+    if (await this.initialized()) throw new PersonalSyncError('ALREADY_INITIALIZED', 'Personal sync already initialized; leave before re-initializing');
     const keypair = generateEd25519Keypair();
     const deviceId = deviceIdFromPublicKey(keypair.publicKeyPem);
     const x25519 = await this.ensureX25519();
     const vaultId = input.vaultId ?? randomHex(16);
-    this.device = {
-      deviceId,
-      authPubKeyPem: keypair.publicKeyPem,
-      authPrivateKeyPem: keypair.privateKeyPem,
-      x25519Recipient: x25519.recipient,
-      ...(input.deviceLabel === undefined ? {} : { label: input.deviceLabel }),
-      vaultId,
-      storeUrl: input.storeUrl,
-    };
-    this.client = createPersonalStoreClient({ baseUrl: input.storeUrl, deviceId, privateKeyPem: keypair.privateKeyPem });
+    const client = createPersonalStoreClient({ baseUrl: input.storeUrl, deviceId, privateKeyPem: keypair.privateKeyPem });
+    const pendingKeys = new Map<string, Map<number, Buffer>>();
     const spaceKeys: Record<string, unknown> = {};
     for (const spaceId of input.spaceIds) {
       const key = generateSpaceKey();
       const wrapped = await this.cipher.encryptMultiRecipient(key, [x25519.recipient]);
       spaceKeys[spaceId] = { epoch: 1, wrappedKeys: [{ epoch: 1, ciphertextBase64: wrapped.toString('base64') }] };
-      this.spaceKeys.set(spaceId, new Map([[1, key]]));
+      pendingKeys.set(spaceId, new Map([[1, key]]));
     }
     const deviceEntry = {
       deviceId,
@@ -372,11 +409,26 @@ export class PersonalSyncEngine {
       revokedDeviceIds: [],
       spaceKeys,
     };
-    const membership = await this.signMembership(draft);
-    await this.client.createVault(vaultId, membership);
+    const unsigned = { ...draft, signerDeviceId: deviceId, updatedAt: new Date().toISOString() };
+    const membership = { ...unsigned, signatureBase64: signPayload(keypair.privateKeyPem, canonicalMembershipPayload(unsigned)) };
+    await client.createVault(vaultId, membership);
+    this.device = {
+      deviceId,
+      authPubKeyPem: keypair.publicKeyPem,
+      authPrivateKeyPem: keypair.privateKeyPem,
+      x25519Recipient: x25519.recipient,
+      ...(input.deviceLabel === undefined ? {} : { label: input.deviceLabel }),
+      vaultId,
+      storeUrl: input.storeUrl,
+      joinPhase: 'joined',
+      confirmedSpaces: [...input.spaceIds],
+    };
+    this.client = client;
+    for (const [spaceId, epochs] of pendingKeys) this.spaceKeys.set(spaceId, epochs);
     this.membershipCache = membership;
     await mkdir(join(this.stateDir, 'spaces'), { recursive: true });
     await this.saveDevice();
+    await this.writeJson(join(this.stateDir, 'membership-anchor.json'), membership);
     for (const spaceId of input.spaceIds) {
       const state = emptySpaceState(spaceId);
       await this.saveSpaceState(state);
@@ -406,11 +458,6 @@ export class PersonalSyncEngine {
     return { inviteId, vaultId, sasCode, joinUri, expiresAt: new Date(Date.now() + 24 * 3600 * 1000).toISOString(), createdAt: new Date().toISOString(), status: 'pending' };
   }
 
-  async listJoinRequests(): Promise<Record<string, unknown>[]> {
-    const { client, vaultId } = this.requireClient();
-    return (await client.listJoinRequests(vaultId)).requests;
-  }
-
   async cancelInvite(inviteId: string): Promise<void> {
     const { client, vaultId } = this.requireClient();
     await client.cancelInvite(vaultId, inviteId);
@@ -426,8 +473,14 @@ export class PersonalSyncEngine {
     return { vaultId, inviteId, sasCode, storeUrl };
   }
 
-  async submitJoin(joinUri: string, deviceLabel?: string): Promise<{ deviceId: string; vaultId: string }> {
-    if (await this.initialized()) throw new Error('Personal sync already initialized; leave before joining another vault');
+  private sasConfirmCode(inviteId: string, deviceId: string, authPubKeyPem: string, x25519Recipient: string): string {
+    const digest = sha256Hex(`kiki-sas-v1:${inviteId}:${deviceId}:${authPubKeyPem}:${x25519Recipient}`);
+    const numeric = Number.parseInt(digest.slice(0, 12), 16) % 1_000_000;
+    return String(numeric).padStart(6, '0');
+  }
+
+  async submitJoin(joinUri: string, deviceLabel?: string): Promise<{ deviceId: string; vaultId: string; sasConfirmCode: string }> {
+    if (await this.initialized()) throw new PersonalSyncError('ALREADY_INITIALIZED', 'Personal sync already initialized; leave before joining another vault');
     const parsed = this.parseJoinUri(joinUri);
     const keypair = generateEd25519Keypair();
     const deviceId = deviceIdFromPublicKey(keypair.publicKeyPem);
@@ -442,6 +495,7 @@ export class PersonalSyncEngine {
     };
     const client = createPersonalStoreClient({ baseUrl: parsed.storeUrl, deviceId, privateKeyPem: keypair.privateKeyPem });
     await client.submitJoinRequest(parsed.vaultId, parsed.inviteId, deviceEntry, sha256Hex(parsed.sasCode));
+    const sasConfirmCode = this.sasConfirmCode(parsed.inviteId, deviceId, keypair.publicKeyPem, x25519.recipient);
     this.device = {
       deviceId,
       authPubKeyPem: keypair.publicKeyPem,
@@ -450,18 +504,53 @@ export class PersonalSyncEngine {
       ...(deviceLabel === undefined ? {} : { label: deviceLabel }),
       vaultId: parsed.vaultId,
       storeUrl: parsed.storeUrl,
+      joinPhase: 'awaiting_approval',
+      pendingSasCode: sasConfirmCode,
+      pendingInviteId: parsed.inviteId,
+      confirmedSpaces: [],
     };
     this.client = client;
     await mkdir(join(this.stateDir, 'spaces'), { recursive: true });
     await this.saveDevice();
-    return { deviceId, vaultId: parsed.vaultId };
+    return { deviceId, vaultId: parsed.vaultId, sasConfirmCode };
+  }
+
+  async cancelPendingJoin(): Promise<void> {
+    const device = await this.loadDevice();
+    if (!device?.vaultId || device.joinPhase !== 'awaiting_approval') throw new PersonalSyncError('NOT_PENDING', 'No pending join to cancel');
+    if (this.client) {
+      try {
+        await this.client.withdrawJoinRequest(device.vaultId, device.deviceId);
+      } catch (error) {
+        if (!(error instanceof StoreRequestError && error.status === 404)) throw error;
+      }
+    }
+    await this.resetDeviceIdentity();
+  }
+
+  private async resetDeviceIdentity(): Promise<void> {
+    this.device = undefined;
+    this.client = undefined;
+    this.membershipCache = undefined;
+    this.spaceKeys.clear();
+    this.spaces.clear();
+    await rm(join(this.stateDir, 'device.json'), { force: true });
+    await rm(join(this.stateDir, 'membership-anchor.json'), { force: true });
   }
 
   async joinApproved(): Promise<boolean> {
     if (!this.client || !this.device?.vaultId) return false;
     try {
       await this.refreshMembership();
-      return true;
+      const devices = Array.isArray(this.membershipCache?.['activeDevices']) ? this.membershipCache?.['activeDevices'] as Record<string, unknown>[] : [];
+      if (devices.some((entry) => entry['deviceId'] === this.device?.deviceId)) {
+        if (this.device.joinPhase === 'awaiting_approval') {
+          this.device.joinPhase = 'awaiting_confirm';
+          await this.saveDevice();
+        }
+        return true;
+      }
+      return false;
     } catch (error) {
       if (error instanceof StoreRequestError && (error.status === 403 || error.status === 404 || error.status === 401)) return false;
       throw error;
@@ -498,45 +587,106 @@ export class PersonalSyncEngine {
   }
 
   async joinConfirm(): Promise<{ spaceIds: string[] }> {
+    const device = await this.loadDevice();
+    if (!device?.vaultId) throw new PersonalSyncError('NOT_JOINING', 'No join in progress');
     const membership = await this.refreshMembership();
-    const spaceKeys = isRecord(membership['spaceKeys']) ? membership['spaceKeys'] : {};
-    const spaceIds = Object.keys(spaceKeys);
+    const devices = Array.isArray(membership['activeDevices']) ? membership['activeDevices'] as Record<string, unknown>[] : [];
+    const selfEntry = devices.find((entry) => entry['deviceId'] === device.deviceId);
+    if (!selfEntry) throw new PersonalSyncError('NOT_APPROVED', 'This device is not approved yet');
+    const allSpaceKeys = isRecord(membership['spaceKeys']) ? membership['spaceKeys'] : {};
+    const grantedSpaces = Array.isArray(selfEntry['spaces']) ? selfEntry['spaces'].map(String) : Object.keys(allSpaceKeys);
+    const spaceIds = grantedSpaces.filter((id) => id in allSpaceKeys);
     for (const spaceId of spaceIds) {
       const state = await this.loadSpaceState(spaceId);
       await this.firstJoinScan(state);
       await this.saveSpaceState(state);
     }
+    device.joinPhase = 'joined';
+    device.confirmedSpaces = spaceIds;
+    delete device.pendingSasCode;
+    delete device.pendingInviteId;
+    await this.saveDevice();
     await this.start();
     for (const spaceId of spaceIds) this.kick(spaceId);
     return { spaceIds };
   }
 
-  async approveJoin(deviceId?: string): Promise<{ approved: string[] }> {
+  async listJoinRequests(): Promise<Record<string, unknown>[]> {
+    const { client, vaultId } = this.requireClient();
+    const { requests } = await client.listJoinRequests(vaultId);
+    return requests.map((request) => {
+      const device = isRecord(request['device']) ? request['device'] : {};
+      const inviteId = str(request['inviteId']);
+      return {
+        ...request,
+        sasConfirmCode: this.sasConfirmCode(inviteId, str(device['deviceId']), str(device['authPubKeyPem']), str(device['x25519Recipient'])),
+      };
+    });
+  }
+
+  async approveJoin(deviceId?: string): Promise<{ approved: string[]; sasConfirmCode?: string }> {
+    const { client, vaultId } = this.requireClient();
     const requests = await this.listJoinRequests();
     const approved: string[] = [];
+    let sasConfirmCode: string | undefined;
     for (const request of requests) {
       const device = isRecord(request['device']) ? request['device'] : undefined;
       if (!device) continue;
       const id = str(device['deviceId']);
       if (deviceId !== undefined && id !== deviceId) continue;
-      await this.addDeviceToMembership(device);
+      const consumed = await client.consumeJoinRequest(vaultId, id);
+      const consumedDevice = isRecord(consumed.request['device']) ? consumed.request['device'] : device;
+      try {
+        await this.addDeviceToMembership(consumedDevice);
+      } catch (error) {
+        await client.releaseJoinRequest(vaultId, id).catch(() => undefined);
+        throw error;
+      }
       approved.push(id);
+      sasConfirmCode = typeof request['sasConfirmCode'] === 'string' ? request['sasConfirmCode'] : this.sasConfirmCode(str(request['inviteId']), id, str(consumedDevice['authPubKeyPem']), str(consumedDevice['x25519Recipient']));
     }
-    return { approved };
+    if (deviceId !== undefined && approved.length === 0) {
+      throw new PersonalSyncError('NOT_PENDING', `No pending join request for device ${deviceId}`);
+    }
+    return { approved, ...(sasConfirmCode === undefined ? {} : { sasConfirmCode }) };
+  }
+
+  private deviceAllowedSpaces(entry: Record<string, unknown>, allSpaceIds: string[]): string[] {
+    const explicit = Array.isArray(entry['spaces']) ? entry['spaces'].map(String) : undefined;
+    if (explicit === undefined) return allSpaceIds;
+    return explicit.filter((id) => allSpaceIds.includes(id));
+  }
+
+  private recipientsForSpace(devices: Record<string, unknown>[], spaceId: string, allSpaceIds: string[]): string[] {
+    const recipients: string[] = [];
+    for (const entry of devices) {
+      if (!this.deviceAllowedSpaces(entry, allSpaceIds).includes(spaceId)) continue;
+      const recipient = str(entry['x25519Recipient']);
+      if (recipient.startsWith('age1') && !recipients.includes(recipient)) recipients.push(recipient);
+    }
+    return recipients;
   }
 
   private async addDeviceToMembership(deviceEntry: Record<string, unknown>): Promise<void> {
     const { client, vaultId } = this.requireClient();
     const membership = await this.refreshMembership();
+    const revoked = new Set(Array.isArray(membership['revokedDeviceIds']) ? membership['revokedDeviceIds'].map(String) : []);
+    if (revoked.has(str(deviceEntry['deviceId']))) {
+      throw new PersonalSyncError('DEVICE_REVOKED', 'A revoked device cannot be re-approved');
+    }
+    if (str(deviceEntry['deviceId']) !== deviceIdFromPublicKey(str(deviceEntry['authPubKeyPem']))) {
+      throw new PersonalSyncError('DEVICE_KEY_MISMATCH', 'Joining device id does not match its auth public key');
+    }
     const devices = (Array.isArray(membership['activeDevices']) ? membership['activeDevices'] as Record<string, unknown>[] : []).filter((entry) => entry['deviceId'] !== deviceEntry['deviceId']);
     devices.push(deviceEntry);
-    const recipients = devices.map((entry) => str(entry['x25519Recipient'])).filter((r) => r.startsWith('age1'));
+    const allSpaceIds = Object.keys(isRecord(membership['spaceKeys']) ? membership['spaceKeys'] : {});
     const spaceKeys = isRecord(membership['spaceKeys']) ? { ...membership['spaceKeys'] } : {};
     for (const [spaceId, entry] of Object.entries(spaceKeys)) {
       if (!isRecord(entry)) continue;
       const epoch = typeof entry['epoch'] === 'number' ? entry['epoch'] : 1;
       const key = this.spaceKeys.get(spaceId)?.get(epoch);
       if (!key) throw new Error(`Cannot approve join: local space key for ${spaceId} epoch ${epoch} unavailable`);
+      const recipients = this.recipientsForSpace(devices, spaceId, allSpaceIds);
       const wrappedKeys: { epoch: number; ciphertextBase64: string }[] = [];
       const existing = Array.isArray(entry['wrappedKeys']) ? entry['wrappedKeys'] as Record<string, unknown>[] : [];
       for (const prior of existing) {
@@ -561,9 +711,10 @@ export class PersonalSyncEngine {
     try {
       await client.putMembership(vaultId, signed);
       this.membershipCache = signed;
+      await this.writeJson(join(this.stateDir, 'membership-anchor.json'), signed);
     } catch (error) {
       if (error instanceof StoreRequestError && error.status === 409) {
-        throw new Error('Concurrent membership update in progress; retry approval', { cause: error });
+        throw new PersonalSyncError('CONCURRENT_UPDATE', 'Concurrent membership update in progress; retry approval', { cause: error });
       }
       throw error;
     }
@@ -571,19 +722,20 @@ export class PersonalSyncEngine {
 
   async removeDevice(deviceId: string): Promise<void> {
     const { client, vaultId, device } = this.requireClient();
-    if (deviceId === device.deviceId) throw new Error('Use leave to remove this device itself');
+    if (deviceId === device.deviceId) throw new PersonalSyncError('INVALID_TARGET', 'Use leave to remove this device itself');
     const membership = await this.refreshMembership();
     const devices = (Array.isArray(membership['activeDevices']) ? membership['activeDevices'] as Record<string, unknown>[] : []).filter((entry) => entry['deviceId'] !== deviceId);
     const revoked = Array.isArray(membership['revokedDeviceIds']) ? [...membership['revokedDeviceIds'] as unknown[]] : [];
     if (!revoked.includes(deviceId)) revoked.push(deviceId);
-    const recipients = devices.map((entry) => str(entry['x25519Recipient'])).filter((r) => r.startsWith('age1'));
+    const allSpaceIds = Object.keys(isRecord(membership['spaceKeys']) ? membership['spaceKeys'] : {});
     const spaceKeys: Record<string, unknown> = {};
-    for (const spaceId of Object.keys(isRecord(membership['spaceKeys']) ? membership['spaceKeys'] : {})) {
+    const pendingKeys = new Map<string, { epoch: number; key: Buffer }>();
+    const fullSnapshots = new Map<string, Record<string, unknown>>();
+    for (const spaceId of allSpaceIds) {
       const newKey = generateSpaceKey();
       const priorEpochs = this.spaceKeys.get(spaceId) ?? new Map<number, Buffer>();
       const nextEpoch = Math.max(0, ...priorEpochs.keys()) + 1;
-      priorEpochs.set(nextEpoch, newKey);
-      this.spaceKeys.set(spaceId, priorEpochs);
+      const recipients = this.recipientsForSpace(devices, spaceId, allSpaceIds);
       const wrappedKeys: { epoch: number; ciphertextBase64: string }[] = [];
       const priorEntry = isRecord(membership['spaceKeys']) ? membership['spaceKeys'][spaceId] : undefined;
       if (isRecord(priorEntry) && Array.isArray(priorEntry['wrappedKeys'])) {
@@ -596,6 +748,20 @@ export class PersonalSyncEngine {
       const freshWrap = await this.cipher.encryptMultiRecipient(newKey, recipients);
       wrappedKeys.push({ epoch: nextEpoch, ciphertextBase64: freshWrap.toString('base64') });
       spaceKeys[spaceId] = { epoch: nextEpoch, wrappedKeys };
+      pendingKeys.set(spaceId, { epoch: nextEpoch, key: newKey });
+      const state = await this.loadSpaceState(spaceId);
+      const remoteUnits = deserializedUnits(state.remote as Record<string, never>);
+      const scan = await this.scanLocalUnits(state).catch(() => undefined);
+      const snapshotUnits: Units = new Map(remoteUnits);
+      if (scan) for (const [id, unit] of scan.units) {
+        if (!state.localOnly.includes(id)) snapshotUnits.set(id, unit);
+      }
+      const ops: { id: string; op: 'put' | 'delete'; unit?: Record<string, unknown> }[] = [];
+      const serialized = serializedUnits(snapshotUnits);
+      for (const [id, unit] of snapshotUnits) {
+        if (unit.value !== undefined) ops.push({ id, op: 'put', unit: serialized[id] });
+      }
+      fullSnapshots.set(spaceId, { format: 'kiki.personal-sync-commit.v1', spaceId, baseSeq: 0, full: true, ops });
     }
     const draft: Record<string, unknown> = {
       ...membership,
@@ -609,6 +775,25 @@ export class PersonalSyncEngine {
     const signed = await this.signMembership(draft);
     await client.putMembership(vaultId, signed);
     this.membershipCache = signed;
+    await this.writeJson(join(this.stateDir, 'membership-anchor.json'), signed);
+    for (const [spaceId, pending] of pendingKeys) {
+      const epochs = this.spaceKeys.get(spaceId) ?? new Map<number, Buffer>();
+      epochs.set(pending.epoch, pending.key);
+      this.spaceKeys.set(spaceId, epochs);
+      const state = await this.loadSpaceState(spaceId);
+      const snapshot = fullSnapshots.get(spaceId);
+      if (!snapshot) continue;
+      try {
+        const box = sealSpacePayload(pending.key, Buffer.from(JSON.stringify(snapshot), 'utf8'));
+        const result = await client.postCommit(vaultId, spaceId, { expectedHeadSeq: state.headSeq, epoch: pending.epoch, ciphertext: box });
+        state.headSeq = Math.max(state.headSeq, result.seq);
+        state.uploadedSeq = Math.max(state.uploadedSeq, result.seq);
+        state.appliedSeq = Math.max(state.appliedSeq, result.seq);
+        await this.saveSpaceState(state);
+      } catch (error) {
+        this.logWarn(`space ${spaceId}: epoch base commit failed after rotation: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
   }
 
   async pause(spaceId: string): Promise<void> {
@@ -639,14 +824,89 @@ export class PersonalSyncEngine {
     await this.stop();
   }
 
+  private async writeOnDemandTransportFile(state: SpaceState): Promise<void> {
+    const availability = this.stateAvailability(state);
+    const onDemandEntries: Record<string, string> = {};
+    for (const [id, mode] of Object.entries(availability)) {
+      if (mode === 'on_demand') onDemandEntries[id] = mode;
+    }
+    const target = await checkedPath(this.deps.homeDir, 'personal-sync/on-demand.json');
+    if (Object.keys(onDemandEntries).length === 0) {
+      await rm(target, { force: true });
+      return;
+    }
+    await mkdir(dirname(target), { recursive: true });
+    await writeFileAtomic(target, Buffer.from(`${JSON.stringify(onDemandEntries, null, 2)}\n`, 'utf8'));
+  }
+
+  private async mergeAvailabilityFromTransport(state: SpaceState): Promise<void> {
+    const bytes = await missing(readBounded(join(this.deps.homeDir, 'personal-sync', 'on-demand.json'))).catch(() => undefined);
+    if (!bytes) return;
+    try {
+      const parsed: unknown = JSON.parse(bytes.toString('utf8'));
+      if (!isRecord(parsed)) return;
+      const availability = this.stateAvailability(state);
+      for (const [id, mode] of Object.entries(parsed)) {
+        if (mode === 'on_demand' && availability[id] !== 'device_only') availability[id] = 'on_demand';
+      }
+    } catch {
+    }
+  }
+
+  private unitTargetsSkillOrProfile(unitId: string): { skill?: string; profile?: string } {
+    const skillMatch = /^skills:(?:skills%2Etoml\.)?skill_repos\./.exec(unitId);
+    if (skillMatch) return {};
+    const skillsFile = /^skills:skills\//.exec(unitId);
+    if (skillsFile) {
+      const rest = unitId.slice('skills:skills/'.length);
+      const name = rest.split('/')[0];
+      if (name) return { skill: name.replaceAll('%2E', '.').replaceAll('%25', '%') };
+    }
+    const agentFile = /^agents:agents\//.exec(unitId);
+    if (agentFile) {
+      const rest = unitId.slice('agents:agents/'.length);
+      const name = rest.split('/')[0]?.replace(/\.md$/i, '') ?? rest.replace(/\.md$/i, '');
+      if (name) return { profile: name.replaceAll('%2E', '.').replaceAll('%25', '%') };
+    }
+    return {};
+  }
+
+  private async adjustLocalDisableList(input: { unitId: string; disable: boolean }): Promise<void> {
+    const targets = this.unitTargetsSkillOrProfile(input.unitId);
+    const skillKey = targets.skill;
+    const profileKey = targets.profile;
+    if (skillKey === undefined && profileKey === undefined) return;
+    const file = join(this.deps.homeDir, 'config.local.toml');
+    const bytes = await missing(readBounded(file));
+    let parsed: Record<string, unknown> = {};
+    if (bytes) {
+      try {
+        parsed = parseTomlText(bytes.toString('utf8')) as Record<string, unknown>;
+      } catch (error) {
+        throw new PersonalSyncError('INVALID_LOCAL_CONFIG', `config.local.toml is not parseable; refusing to adjust disable lists`, { cause: error });
+      }
+    }
+    const adjust = (key: string, value: string): void => {
+      const current = Array.isArray(parsed[key]) ? [...(parsed[key] as unknown[])] : [];
+      const index = current.findIndex((entry) => entry === value);
+      if (input.disable && index < 0) current.push(value);
+      if (!input.disable && index >= 0) current.splice(index, 1);
+      if (current.length === 0) delete parsed[key];
+      else parsed[key] = current;
+    };
+    if (skillKey !== undefined) adjust('disabled_skills', skillKey);
+    if (profileKey !== undefined) adjust('disabled_named_profiles', profileKey);
+    await writePrivateFile(file, stringifyToml(parsed as Parameters<typeof stringifyToml>[0]));
+    if (this.deps.reloadLive) await this.deps.reloadLive();
+  }
+
   async setAvailability(input: { spaceId: string; unitId: string; mode: 'default_on' | 'on_demand' | 'device_only' }): Promise<void> {
     const active = this.cycleChains.get(input.spaceId);
     if (active) await active.catch(() => undefined);
-    const map = await this.loadAvailability();
     const state = await this.loadSpaceState(input.spaceId);
+    const map = this.stateAvailability(state);
     if (input.mode === 'on_demand') {
       map[input.unitId] = 'on_demand';
-      await this.saveAvailability(map);
       state.localOnly = state.localOnly.filter((id) => id !== input.unitId);
       if (!state.optedInOnDemand.includes(input.unitId)) {
         const remoteUnits = deserializedUnits(state.remote as Record<string, never>);
@@ -676,7 +936,7 @@ export class PersonalSyncEngine {
       await this.saveSpaceState(state);
     } else if (input.mode === 'device_only') {
       map[input.unitId] = 'device_only';
-      await this.saveAvailability(map);
+      await this.saveSpaceState(state);
     } else {
       state.localOnly = state.localOnly.filter((id) => id !== input.unitId);
       state.onDemandRemoved = state.onDemandRemoved.filter((id) => id !== input.unitId);
@@ -694,27 +954,31 @@ export class PersonalSyncEngine {
       }
       await this.saveSpaceState(state);
       delete map[input.unitId];
-      await this.saveAvailability(map);
       this.scanDirty = true;
     }
+    await this.writeOnDemandTransportFile(state).catch((error) => {
+      this.logWarn(`on-demand transport write failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
     this.kick(input.spaceId);
   }
 
   async setLocalException(input: { spaceId: string; unitId: string; action: 'pin' | 'unpin' | 'disable' | 'enable' | 'model_override' | 'restore_follow'; value?: Record<string, unknown> }): Promise<void> {
-    const overrides = await this.loadOverrides();
-    const pinned = isRecord(overrides['pinned']) ? overrides['pinned'] : {};
-    const disabled = isRecord(overrides['disabled']) ? overrides['disabled'] : {};
-    const modelOverrides = isRecord(overrides['modelOverrides']) ? overrides['modelOverrides'] : {};
+    const state = await this.loadSpaceState(input.spaceId);
+    const { pinned, disabled, modelOverrides } = this.stateOverrides(state);
     if (input.action === 'pin') pinned[input.unitId] = { at: new Date().toISOString() };
     if (input.action === 'unpin') delete pinned[input.unitId];
     if (input.action === 'disable') disabled[input.unitId] = { at: new Date().toISOString() };
     if (input.action === 'enable') delete disabled[input.unitId];
     if (input.action === 'model_override') modelOverrides[input.unitId] = input.value ?? {};
-    if (input.action === 'restore_follow') delete modelOverrides[input.unitId];
-    overrides['pinned'] = pinned;
-    overrides['disabled'] = disabled;
-    overrides['modelOverrides'] = modelOverrides;
-    await this.saveOverrides(overrides);
+    if (input.action === 'restore_follow') {
+      delete modelOverrides[input.unitId];
+      delete pinned[input.unitId];
+      delete disabled[input.unitId];
+    }
+    state.overrides = { pinned, disabled, modelOverrides };
+    await this.saveSpaceState(state);
+    if (input.action === 'disable') await this.adjustLocalDisableList({ unitId: input.unitId, disable: true });
+    if (input.action === 'enable' || input.action === 'restore_follow') await this.adjustLocalDisableList({ unitId: input.unitId, disable: false });
     if (input.action === 'unpin' || input.action === 'enable' || input.action === 'restore_follow') this.kick(input.spaceId);
   }
 
@@ -828,13 +1092,70 @@ export class PersonalSyncEngine {
     return false;
   }
 
+  private static readonly PERSONAL_CONFIG_BLOCKLIST = new Set(['disabled_skills', 'disabled_named_profiles', 'default_permission_mode', 'extra_skill_dirs']);
+
+  private filterPortableConfigValue(value: unknown, path: readonly string[]): unknown {
+    if (typeof value === 'string') {
+      if (isMachineSpecificStringValue(value, path)) return undefined;
+      if (/^https?:\/\//i.test(value.trim()) && URL.canParse(value.trim())) {
+        try {
+          const url = new URL(value.trim());
+          let touched = false;
+          for (const key of Array.from(url.searchParams.keys())) {
+            if (/(?:token|key|secret|password|auth|signature|credential)/i.test(key)) {
+              url.searchParams.delete(key);
+              touched = true;
+            }
+          }
+          if (touched) return url.toString();
+        } catch {
+        }
+      }
+      return value;
+    }
+    if (Array.isArray(value)) {
+      const out: unknown[] = [];
+      for (const entry of value) {
+        const filtered = this.filterPortableConfigValue(entry, path);
+        if (filtered !== undefined) out.push(filtered);
+      }
+      return out;
+    }
+    if (isRecord(value)) {
+      const out: Record<string, unknown> = {};
+      for (const [key, entry] of Object.entries(value)) {
+        const filtered = this.filterPortableConfigValue(entry, [...path, key]);
+        if (filtered !== undefined) out[key] = filtered;
+      }
+      return out;
+    }
+    return value;
+  }
+
+  private filterConfigUnitsForPersonalSync(units: Units): void {
+    for (const [id, unit] of Array.from(units)) {
+      if (unit.domain !== 'config') continue;
+      const keyParts = unit.key[0]?.startsWith('config.') ? unit.key.slice(1) : unit.key;
+      const section = keyParts[0] ?? '';
+      if (PersonalSyncEngine.PERSONAL_CONFIG_BLOCKLIST.has(section)) {
+        units.delete(id);
+        continue;
+      }
+      if (unit.value === undefined || Buffer.isBuffer(unit.value)) continue;
+      const filtered = this.filterPortableConfigValue(unit.value, keyParts);
+      if (filtered === undefined) units.delete(id);
+      else if (filtered !== unit.value) units.set(id, { ...unit, value: filtered });
+    }
+  }
+
   private async scanLocalUnits(state: SpaceState): Promise<{ units: Units; invalid: { path: string; reason: string }[]; assets: { path: string; sha256: string; sizeBytes: number }[] }> {
     const scan = await scanPersonalSyncHome(this.deps.homeDir, { assetBudgetBytes: this.deps.assetBudgetBytes, platform: this.deps.platform });
-    const { units } = toUnitsWithExcluded(scan.files, undefined, { unknownSectionScope: 'portable' });
+    const { units } = toUnitsWithExcluded(scan.files, this.deps.configRegistry, { unknownSectionScope: 'portable' });
     for (const id of units.keys()) {
       const domain = units.get(id)?.domain;
       if (domain === 'credentials' || domain === 'sessions' || domain === 'plugins') units.delete(id);
     }
+    this.filterConfigUnitsForPersonalSync(units);
     if (state.includePortableMemories) {
       for (const [id, unit] of await this.scanMemoryUnits(state)) units.set(id, unit);
     } else {
@@ -892,8 +1213,10 @@ export class PersonalSyncEngine {
         return changed;
       }
       const remoteUnits = deserializedUnits(state.remote as Record<string, never>);
+      const maxSeq = Math.max(...commits.map((commit) => typeof commit['seq'] === 'number' ? commit['seq'] : 0));
+      let undecryptablePrefix = false;
+      let skippedUndecryptable = 0;
       for (const commit of commits) {
-        const seq = typeof commit['seq'] === 'number' ? commit['seq'] : 0;
         const epoch = typeof commit['epoch'] === 'number' ? commit['epoch'] : 1;
         const box = commit['ciphertext'] as AesGcmBox | undefined;
         if (!box || typeof box['ciphertextBase64'] !== 'string') continue;
@@ -902,9 +1225,16 @@ export class PersonalSyncEngine {
           const plaintext = openSpacePayload(this.spaceKey(spaceId, epoch), box);
           payload = JSON.parse(plaintext.toString('utf8')) as CommitPayload;
         } catch {
-          this.logWarn(`space ${spaceId}: cannot decrypt commit ${seq} (epoch ${epoch})`);
-          state.headSeq = Math.max(state.headSeq, seq);
+          undecryptablePrefix = true;
+          skippedUndecryptable += 1;
           continue;
+        }
+        if (undecryptablePrefix) {
+          remoteUnits.clear();
+          undecryptablePrefix = false;
+        }
+        if ((payload as { full?: boolean }).full === true) {
+          remoteUnits.clear();
         }
         for (const op of payload.ops ?? []) {
           if (op.op === 'delete') {
@@ -915,148 +1245,347 @@ export class PersonalSyncEngine {
             if (unit) remoteUnits.set(op.id, unit);
           }
         }
-        state.headSeq = Math.max(state.headSeq, seq);
+        changed = true;
+      }
+      if (skippedUndecryptable > 0) {
+        this.logWarn(`space ${spaceId}: skipped ${skippedUndecryptable} undecryptable commit(s) before seq ${maxSeq} (pre-join epochs are not recoverable by this device)`);
+        state.lastError = `undecryptable_commits_skipped`;
+      }
+      if (maxSeq > state.headSeq) {
+        state.headSeq = maxSeq;
         changed = true;
       }
       state.remote = serializedUnits(remoteUnits) as Record<string, unknown>;
     }
   }
 
-  private async applyUnitsToDisk(spaceId: string, apply: Units, deleteIds: string[], frozenPaths: ReadonlySet<string> = new Set()): Promise<{ failedMemoryIds: string[] }> {
+  private mergeObjectPreservingMachines(domain: string, keyPath: string[], existing: unknown, incoming: unknown): unknown {
+    if (!isRecord(existing) || !isRecord(incoming)) return incoming;
+    const merged: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(existing)) merged[key] = value;
+    for (const [key, value] of Object.entries(incoming)) {
+      merged[key] = this.mergeObjectPreservingMachines(domain, [...keyPath, key], merged[key], value);
+    }
+    this.pruneNonPortableLeaves(domain, keyPath, merged, incoming);
+    return merged;
+  }
+
+  private pruneNonPortableLeaves(domain: string, keyPath: string[], existing: Record<string, unknown>, incoming: Record<string, unknown>): void {
+    for (const key of Object.keys(existing)) {
+      const leafPath = domain === 'config' ? [...keyPath, key] : [];
+      const isMachine = domain === 'config'
+        ? classifyConfigSyncScope(keyPath[0] ?? '', leafPath.slice(1), this.deps.configRegistry, { unknownSectionScope: 'machine' }) !== 'portable'
+        : ['cwd'].includes(key)
+          || /(?:apikey|accesskey|token|secret|password|authorization|privatekey|cookie|auth|credential|bearer|signature)$/i.test(key.replaceAll(/[_-]/g, ''));
+      if (isRecord(existing[key])) {
+        if (isRecord(incoming[key])) {
+          this.pruneNonPortableLeaves(domain, [...keyPath, key], existing[key] as Record<string, unknown>, incoming[key] as Record<string, unknown>);
+          if (!isMachine && Object.keys(existing[key] as Record<string, unknown>).length === 0) delete existing[key];
+        } else if (!(key in incoming)) {
+          if (!isMachine) {
+            const cleaned = { ...(existing[key] as Record<string, unknown>) };
+            this.pruneNonPortableLeaves(domain, [...keyPath, key], cleaned, {});
+            if (Object.keys(cleaned).length === 0) delete existing[key];
+            else existing[key] = cleaned;
+          }
+        }
+        continue;
+      }
+      if (!(key in incoming) && !isMachine) delete existing[key];
+    }
+  }
+
+  private configFileForUnit(unit: SpaceUnit): string {
+    if (unit.domain !== 'config') return '';
+    return unit.key[0]?.startsWith('config.') ? unit.key[0] : 'config.toml';
+  }
+
+  private patchFileForUnit(unit: SpaceUnit): string | undefined {
+    if (unit.domain === 'config') return this.configFileForUnit(unit);
+    if (unit.domain === 'mcp') return 'mcp.json';
+    if ((unit.domain === 'skills' || unit.domain === 'plugins') && !Buffer.isBuffer(unit.value) && unit.key[0] !== undefined && (unit.key[0] === 'skill_repos' || unit.key[0] === 'plugins')) return 'extensions.toml';
+    if (unit.domain === 'recipes' && unit.key[0] === 'installation') return 'store/recipes/installations';
+    return undefined;
+  }
+
+  private async applyUnitsToDisk(spaceId: string, apply: Units, deleteIds: string[], frozenPaths: ReadonlySet<string> = new Set()): Promise<{ failedMemoryIds: string[]; appliedIds: Set<string>; deletedIds: Set<string>; failedFileIds: Set<string> }> {
     const home = this.deps.homeDir;
-    const memoryLaneEnabled = this.spaces.get(spaceId)?.includePortableMemories === true;
-    let configTouched = false;
+    const state = this.spaces.get(spaceId);
+    const memoryLaneEnabled = state?.includePortableMemories === true;
     const memoryOps: { scopePath: string; unit: SpaceUnit | undefined; id: string }[] = [];
-    const fileUnits: Units = new Map();
+    const plainPuts: [string, SpaceUnit][] = [];
+    const plainDeletes: [string, SpaceUnit][] = [];
+    const patchOps = new Map<string, { puts: [string, SpaceUnit][]; deletes: [string, SpaceUnit][] }>();
+    const addPatchOp = (file: string, kind: 'puts' | 'deletes', id: string, unit: SpaceUnit): void => {
+      let bucket = patchOps.get(file);
+      if (!bucket) {
+        bucket = { puts: [], deletes: [] };
+        patchOps.set(file, bucket);
+      }
+      bucket[kind].push([id, unit]);
+    };
+    const pushedDeleteIds = new Set<string>();
     for (const [id, unit] of apply) {
+      if (unit.value === undefined) continue;
       if (unit.domain === 'memories') {
         if (memoryLaneEnabled) memoryOps.push({ scopePath: unit.path.replace(/^memories\//, '').replace(/\/[^/]+$/, ''), unit, id });
         continue;
       }
       if (isExternalAssetDescriptor(unit)) continue;
-      fileUnits.set(id, unit);
-      if (unit.domain === 'config') configTouched = true;
+      const patchFile = this.patchFileForUnit(unit);
+      if (patchFile) {
+        addPatchOp(patchFile, 'puts', id, unit);
+        continue;
+      }
+      if (Buffer.isBuffer(unit.value)) plainPuts.push([id, unit]);
     }
-    for (const [id, unit] of fileUnits) {
-      if (await this.unitPlatformInvisible(unit)) fileUnits.delete(id);
-    }
-    const files = filesFromUnits(fileUnits);
-    const baseUnits = new Map<string, SpaceUnit>();
+    const baseLookup = new Map<string, SpaceUnit>();
     for (const id of deleteIds) {
-      const state = this.spaces.get(spaceId);
       const prior = deserializedUnits((state?.base ?? {}) as Record<string, never>).get(id)
         ?? deserializedUnits((state?.remote ?? {}) as Record<string, never>).get(id);
-      if (prior) baseUnits.set(id, prior);
-    }
-    for (const id of deleteIds) {
-      const unit = baseUnits.get(id);
-      if (!unit) continue;
-      if (unit.domain === 'memories') {
-        if (memoryLaneEnabled) memoryOps.push({ scopePath: unit.path.replace(/^memories\//, '').replace(/\/[^/]+$/, ''), unit: undefined, id });
+      if (!prior) continue;
+      baseLookup.set(id, prior);
+      if (prior.domain === 'memories') {
+        if (memoryLaneEnabled) memoryOps.push({ scopePath: prior.path.replace(/^memories\//, '').replace(/\/[^/]+$/, ''), unit: undefined, id });
         continue;
       }
-      if (unit.domain === 'config') {
-        configTouched = true;
+      const patchFile = this.patchFileForUnit(prior);
+      if (patchFile) {
+        addPatchOp(patchFile, 'deletes', id, prior);
         continue;
       }
-      if (isExternalAssetDescriptor(unit)) continue;
-      const rel = unit.path;
-      if (rel.includes('..')) continue;
-      try {
-        const target = await checkedPath(home, rel);
-        await rm(target, { force: true });
-      } catch {
-      }
+      plainDeletes.push([id, prior]);
     }
-    const configUnits = new Map([...fileUnits].filter(([, unit]) => unit.domain === 'config'));
-    const nonConfigFiles = new Map([...files].filter(([path]) => path !== 'config.toml' && !/^config\.(win32|darwin|linux)\.toml$/.test(path) && path !== 'mcp.json'));
-    for (const [rel, bytes] of nonConfigFiles) {
-      if (rel.includes('..') || rel.includes('\0')) continue;
-      const target = await checkedPath(home, rel);
-      await mkdir(dirname(target), { recursive: true });
-      await writeFileAtomic(target, bytes);
-    }
-    if (configUnits.size > 0 || [...deleteIds].some((id) => id.startsWith('config:'))) {
-      configTouched = true;
-    }
-    if (configTouched) {
-      await this.applyConfigUnits(spaceId, frozenPaths);
-    }
+
     const failedMemoryIds: string[] = [];
+    const failedFileIds = new Set<string>();
+    const appliedIds = new Set<string>();
+    const deletedIds = new Set<string>();
+    let configTouched = false;
+    const backups = new Map<string, Buffer | undefined>();
+    const backupFile = async (rel: string): Promise<void> => {
+      if (!backups.has(rel)) backups.set(rel, await missing(readBounded(join(home, rel))));
+    };
+
+    for (const [file, ops] of patchOps) {
+      if (frozenPaths.has(file)) continue;
+      configTouched = true;
+      const target = join(home, file);
+      const bytes = await missing(readBounded(target));
+      let parsed: Record<string, unknown> = {};
+      if (bytes) {
+        try {
+          parsed = file === 'mcp.json' || file === 'store/recipes/installations'
+            ? JSON.parse(bytes.toString('utf8')) as Record<string, unknown>
+            : parseTomlText(bytes.toString('utf8')) as Record<string, unknown>;
+          if (!isRecord(parsed)) parsed = {};
+        } catch {
+          this.logWarn(`${file}: unparseable local file frozen during remote apply`);
+          for (const [id] of [...ops.puts, ...ops.deletes]) failedFileIds.add(id);
+          continue;
+        }
+      }
+      let dirty = false;
+      for (const [id, unit] of ops.puts) {
+        try {
+          dirty = this.applyPatchPut(file, parsed, id, unit) || dirty;
+          if (!failedFileIds.has(id)) appliedIds.add(id);
+        } catch (error) {
+          this.logWarn(`patch put ${id} failed: ${error instanceof Error ? error.message : String(error)}`);
+          failedFileIds.add(id);
+          appliedIds.delete(id);
+        }
+      }
+      for (const [id, unit] of ops.deletes) {
+        try {
+          dirty = this.applyPatchDelete(file, parsed, id, unit) || dirty;
+          if (!pushedDeleteIds.has(id)) deletedIds.add(id);
+        } catch (error) {
+          this.logWarn(`patch delete ${id} failed: ${error instanceof Error ? error.message : String(error)}`);
+          failedFileIds.add(id);
+        }
+      }
+      if (!dirty) continue;
+      await backupFile(file);
+      const isEmpty = Object.keys(parsed).length === 0 || (file === 'mcp.json' && Object.keys(isRecord(parsed['mcpServers']) ? parsed['mcpServers'] as Record<string, unknown> : {}).length === 0 && Object.keys(parsed).every((key) => key === 'mcpServers'));
+      if (isEmpty) {
+        await rm(target, { force: true });
+      } else if (file === 'mcp.json') {
+        await writeFileAtomic(target, Buffer.from(`${JSON.stringify(parsed, null, 2)}\n`, 'utf8'));
+      } else if (file === 'store/recipes/installations') {
+        await mkdir(dirname(target), { recursive: true });
+        await writeFileAtomic(target, Buffer.from(JSON.stringify(parsed), 'utf8'));
+      } else {
+        await writeFileAtomic(target, Buffer.from(stringifyToml(parsed as Parameters<typeof stringifyToml>[0]), 'utf8'));
+      }
+    }
+
+    for (const [id, unit] of plainPuts) {
+      if (await this.unitPlatformInvisible(unit)) continue;
+      if (unit.path.includes('..') || unit.path.includes('\0')) {
+        failedFileIds.add(id);
+        continue;
+      }
+      if (frozenPaths.has(unit.path)) continue;
+      try {
+        const target = await checkedPath(home, unit.path);
+        await mkdir(dirname(target), { recursive: true });
+        await writeFileAtomic(target, unit.value as Buffer);
+        appliedIds.add(id);
+      } catch (error) {
+        this.logWarn(`write ${unit.path} failed: ${error instanceof Error ? error.message : String(error)}`);
+        failedFileIds.add(id);
+      }
+    }
+    for (const [id, unit] of plainDeletes) {
+      if (unit.path.includes('..')) continue;
+      try {
+        const target = await checkedPath(home, unit.path);
+        await rm(target, { force: true });
+        deletedIds.add(id);
+      } catch (error) {
+        this.logWarn(`delete ${unit.path} failed: ${error instanceof Error ? error.message : String(error)}`);
+        failedFileIds.add(id);
+      }
+    }
     for (const op of memoryOps) {
-      if (!(await this.applyMemoryOp(op))) failedMemoryIds.push(op.id);
+      if (await this.applyMemoryOp(op)) {
+        if (op.unit === undefined) deletedIds.add(op.id);
+        else appliedIds.add(op.id);
+      } else {
+        failedMemoryIds.push(op.id);
+      }
     }
     if (configTouched && this.deps.reloadLive) {
-      await this.deps.reloadLive();
+      try {
+        await this.deps.reloadLive();
+      } catch (error) {
+        for (const [file, backup] of backups) {
+          try {
+            if (backup === undefined) await rm(join(home, file), { force: true });
+            else await writeFileAtomic(join(home, file), backup);
+          } catch {
+          }
+        }
+        throw new PersonalSyncError('RELOAD_FAILED', `config reload failed after applying remote changes; restored previous config`, { cause: error });
+      }
     }
-    const state = this.spaces.get(spaceId);
     if (state && (configTouched || [...apply.values()].some((unit) => unit.domain === 'agents' || unit.domain === 'recipes'))) {
       state.needsNewSession = true;
     }
-    return { failedMemoryIds };
+    return { failedMemoryIds, appliedIds, deletedIds, failedFileIds };
   }
 
-  private async applyConfigUnits(spaceId: string, frozenPaths: ReadonlySet<string> = new Set()): Promise<void> {
-    const state = this.spaces.get(spaceId);
-    if (!state) return;
-    const remoteUnits = deserializedUnits(state.remote as Record<string, never>);
-    const configUnits: Units = new Map();
-    const availability = await this.loadAvailability();
-    const overrides = await this.loadOverrides();
-    const disabled = isRecord(overrides['disabled']) ? overrides['disabled'] : {};
-    for (const [id, unit] of remoteUnits) {
-      if (unit.domain !== 'config') continue;
-      if (disabled[id] !== undefined) continue;
-      const mode = availability[id];
-      if (mode === 'on_demand' && !state.optedInOnDemand.includes(id)) continue;
-      configUnits.set(id, unit);
+  private applyPatchPut(file: string, parsed: Record<string, unknown>, id: string, unit: SpaceUnit): boolean {
+    if (file.endsWith('.toml') && file.startsWith('config')) {
+      const prefix = unit.key[0]?.startsWith('config.') ? 1 : 0;
+      const keyPath = unit.key.slice(prefix);
+      if (keyPath.length === 0) return false;
+      const domain = keyPath[0]!;
+      const existing = keyPath.length === 1 ? parsed[domain] : keyPath.reduce<unknown>((node, part, index) => {
+        if (index === keyPath.length - 1) return node;
+        return isRecord(node) ? node[part] : undefined;
+      }, parsed);
+      const priorNode = keyPath.length === 1 ? parsed[domain] : this.readPath(parsed, keyPath);
+      const merged = this.mergeObjectPreservingMachines('config', keyPath, priorNode, structuredClone(unit.value));
+      assignPath(parsed as Record<string, never>, keyPath, merged);
+      void existing;
+      void domain;
+      return true;
     }
-    const shared = filesFromUnits(configUnits);
-    const home = this.deps.homeDir;
-    for (const filename of ['config.toml', 'config.win32.toml', 'config.darwin.toml', 'config.linux.toml']) {
-      if (frozenPaths.has(filename)) continue;
-      const incoming = shared.get(filename);
-      const currentBytes = await missing(readBounded(join(home, filename)));
-      const currentRaw: Record<string, unknown> = currentBytes ? (() => { try { return parseTomlText(currentBytes.toString('utf8')) as Record<string, unknown>; } catch { return {}; } })() : {};
-      if (incoming === undefined) {
-        if (filename === 'config.toml') {
-          const { extractMachineLocalConfigLayer } = await import('@kiki/agent-core-v2/app/config/configLayers');
-          const machine = extractMachineLocalConfigLayer(currentRaw);
-          if (Object.keys(machine).length > 0) {
-            await writeFileAtomic(join(home, filename), Buffer.from(stringifyToml(machine as Parameters<typeof stringifyToml>[0])));
-          }
+    if (file === 'mcp.json') {
+      const serverId = unit.key[0]!;
+      if (!isRecord(parsed['mcpServers'])) parsed['mcpServers'] = {};
+      const servers = parsed['mcpServers'] as Record<string, unknown>;
+      const merged = this.mergeObjectPreservingMachines('mcp', [serverId], servers[serverId], structuredClone(unit.value));
+      servers[serverId] = merged;
+      return true;
+    }
+    if (file === 'extensions.toml') {
+      const section = unit.key[0]!;
+      const matchKey = section === 'skill_repos' ? 'name' : 'id';
+      const entryKey = unit.key[1]!;
+      const list = Array.isArray(parsed[section]) ? [...parsed[section] as Record<string, unknown>[]] : [];
+      const index = list.findIndex((entry) => isRecord(entry) && entry[matchKey] === entryKey);
+      const value = structuredClone(isRecord(unit.value) ? unit.value : {});
+      if (index >= 0) list[index] = { ...list[index], ...value };
+      else list.push(value);
+      parsed[section] = list;
+      return true;
+    }
+    if (file === 'store/recipes/installations') {
+      const installId = unit.key[1]!;
+      if (!isRecord(unit.value)) return false;
+      parsed[installId] = structuredClone(unit.value);
+      return true;
+    }
+    return false;
+  }
+
+  private readPath(data: Record<string, unknown>, path: string[]): unknown {
+    let node: unknown = data;
+    for (const part of path) {
+      if (!isRecord(node)) return undefined;
+      node = node[part];
+    }
+    return node;
+  }
+
+  private applyPatchDelete(file: string, parsed: Record<string, unknown>, id: string, unit: SpaceUnit): boolean {
+    void id;
+    if (file.endsWith('.toml') && file.startsWith('config')) {
+      const prefix = unit.key[0]?.startsWith('config.') ? 1 : 0;
+      const keyPath = unit.key.slice(prefix);
+      if (keyPath.length === 0) return false;
+      const existing = this.readPath(parsed, keyPath);
+      if (existing === undefined) return false;
+      if (isRecord(existing)) {
+        const cleaned = structuredClone(existing) as Record<string, unknown>;
+        this.pruneNonPortableLeaves('config', keyPath, cleaned, {});
+        if (Object.keys(cleaned).length === 0) {
+          assignPath(parsed as Record<string, never>, keyPath, undefined);
+        } else {
+          assignPath(parsed as Record<string, never>, keyPath, cleaned);
         }
-        continue;
+      } else {
+        assignPath(parsed as Record<string, never>, keyPath, undefined);
       }
-      const sharedRaw = parseTomlText(incoming.toString('utf8')) as Record<string, unknown>;
-      const { extractMachineLocalConfigLayer } = await import('@kiki/agent-core-v2/app/config/configLayers');
-      const machine = extractMachineLocalConfigLayer(currentRaw);
-      const localProjection = configProjection(currentRaw, undefined, { unknownSectionScope: 'portable' }).config;
-      const baseUnitsForConfig = deserializedUnits(state.base as Record<string, never>);
-      const keyPrefix = filename === 'config.toml' ? '' : `${filename}/`;
-      for (const [domain, sectionData] of Object.entries(localProjection)) {
-        if (!isRecord(sectionData)) continue;
-        for (const [section, localContent] of Object.entries(sectionData)) {
-          const unitId = `config:${keyPrefix}${snakeToCamel(domain)}/${section}`;
-          const baseUnit = baseUnitsForConfig.get(unitId);
-          const remoteContent = isRecord(sharedRaw[domain]) ? (sharedRaw[domain] as Record<string, unknown>)[section] : undefined;
-          const baseContent = baseUnit && !Buffer.isBuffer(baseUnit.value) ? baseUnit.value : undefined;
-          const localDiffersBase = JSON.stringify(localContent) !== JSON.stringify(baseContent ?? undefined);
-          const localDiffersRemote = JSON.stringify(localContent) !== JSON.stringify(remoteContent ?? undefined);
-          if (localContent !== undefined && localDiffersBase && localDiffersRemote) {
-            if (!isRecord(sharedRaw[domain])) sharedRaw[domain] = {};
-            (sharedRaw[domain] as Record<string, unknown>)[section] = localContent;
-          }
-        }
+      return true;
+    }
+    if (file === 'mcp.json') {
+      const serverId = unit.key[0]!;
+      const servers = isRecord(parsed['mcpServers']) ? parsed['mcpServers'] as Record<string, unknown> : undefined;
+      if (!servers || !(serverId in servers)) return false;
+      const existing = servers[serverId];
+      if (isRecord(existing)) {
+        const cleaned = structuredClone(existing) as Record<string, unknown>;
+        this.pruneNonPortableLeaves('mcp', [serverId], cleaned, {});
+        if (Object.keys(cleaned).length === 0) delete servers[serverId];
+        else servers[serverId] = cleaned;
+      } else {
+        delete servers[serverId];
       }
-      const merged = deepMergeRecords(machine, sharedRaw);
-      await mkdir(home, { recursive: true });
-      await writeFileAtomic(join(home, filename), Buffer.from(stringifyToml(merged as Parameters<typeof stringifyToml>[0])));
+      return true;
     }
-    const mcpIncoming = shared.get('mcp.json');
-    if (mcpIncoming !== undefined) {
-      await writeFileAtomic(join(home, 'mcp.json'), mcpIncoming);
+    if (file === 'extensions.toml') {
+      const section = unit.key[0]!;
+      const matchKey = section === 'skill_repos' ? 'name' : 'id';
+      const entryKey = unit.key[1]!;
+      const list = Array.isArray(parsed[section]) ? [...parsed[section] as Record<string, unknown>[]] : [];
+      const index = list.findIndex((entry) => isRecord(entry) && entry[matchKey] === entryKey);
+      if (index < 0) return false;
+      list.splice(index, 1);
+      if (list.length === 0) delete parsed[section];
+      else parsed[section] = list;
+      return true;
     }
+    if (file === 'store/recipes/installations') {
+      const installId = unit.key[1]!;
+      if (!(installId in parsed)) return false;
+      delete parsed[installId];
+      return true;
+    }
+    return false;
   }
 
   private async applyMemoryOp(op: { scopePath: string; unit: SpaceUnit | undefined; id: string }): Promise<boolean> {
@@ -1111,6 +1640,8 @@ export class PersonalSyncEngine {
 
   private readonly reruns = new Map<string, boolean>();
 
+  private readonly cycleErrors = new Map<string, string>();
+
   private runCycle(spaceId: string): Promise<void> {
     const existing = this.cycleChains.get(spaceId);
     if (existing) {
@@ -1122,8 +1653,16 @@ export class PersonalSyncEngine {
         this.reruns.delete(spaceId);
         try {
           await this.cycle(spaceId);
+          this.cycleErrors.delete(spaceId);
         } catch (error) {
-          this.logWarn(`space ${spaceId} cycle failed: ${error instanceof Error ? error.message : String(error)}`);
+          const message = error instanceof Error ? error.message : String(error);
+          this.cycleErrors.set(spaceId, message);
+          this.logWarn(`space ${spaceId} cycle failed: ${message}`);
+          const state = this.spaces.get(spaceId);
+          if (state) {
+            state.lastError = message;
+            await this.saveSpaceState(state).catch(() => undefined);
+          }
           break;
         }
       } while (this.reruns.get(spaceId) === true);
@@ -1133,6 +1672,15 @@ export class PersonalSyncEngine {
     });
     this.cycleChains.set(spaceId, tracked);
     return tracked;
+  }
+
+  private conflictSnapshotValue(unit: SpaceUnit | undefined): Record<string, unknown> | undefined {
+    if (!unit || unit.domain === 'credentials') return undefined;
+    const serialized = serializedUnits(new Map(unit.value === undefined ? [] : [['x', unit]]));
+    const entry = serialized['x'];
+    if (!entry || entry.data === undefined) return undefined;
+    if (entry.data.length > 256 * 1024) return undefined;
+    return entry as Record<string, unknown>;
   }
 
   private async cycle(spaceId: string): Promise<void> {
@@ -1152,10 +1700,9 @@ export class PersonalSyncEngine {
     }
     await this.catchUpRemote(spaceId, state);
     this.subscriptionHashes = await this.loadSubscriptionHashes();
-    const availability = await this.loadAvailability();
-    const overrides = await this.loadOverrides();
-    const pinned = isRecord(overrides['pinned']) ? overrides['pinned'] : {};
-    const disabled = isRecord(overrides['disabled']) ? overrides['disabled'] : {};
+    await this.mergeAvailabilityFromTransport(state);
+    const availability = this.stateAvailability(state);
+    const { pinned, disabled } = this.stateOverrides(state);
     const scan = await this.scanLocalUnits(state);
     const localUnits = scan.units;
     state.externalAssets = scan.assets.map((asset) => ({
@@ -1173,10 +1720,11 @@ export class PersonalSyncEngine {
     const apply: Units = new Map();
     const applyDeletes: string[] = [];
     const mergedUploads: Units = new Map();
+    const convergedApplyOnly = new Set<string>();
     const conflicts = { ...state.conflicts };
     const frozenPaths = new Set(scan.invalid.map((entry) => entry.path));
     const localOnly = new Set(state.localOnly);
-    let pendingUpload = 0;
+    const importedMemoryIds = new Set(state.importedMemoryIds ?? []);
 
     for (const id of [...allIds].toSorted()) {
       const local = localUnits.get(id);
@@ -1184,10 +1732,7 @@ export class PersonalSyncEngine {
       const remote = remoteUnits.get(id);
       if (pinned[id] !== undefined || disabled[id] !== undefined) continue;
       if (availability[id] === 'device_only') continue;
-      if (!state.includePortableMemories && id.startsWith('memories:')) {
-        if (remote !== undefined && !conflicts[id]) baseUnits.set(id, remote);
-        continue;
-      }
+      if (!state.includePortableMemories && id.startsWith('memories:')) continue;
       if (availability[id] === 'on_demand' && !state.optedInOnDemand.includes(id)) {
         if (local === undefined) baseUnits.delete(id);
         continue;
@@ -1195,22 +1740,28 @@ export class PersonalSyncEngine {
       if (this.unitFrozenByInvalid(id, local ?? remote ?? base, frozenPaths)) continue;
       if (localOnly.has(id) && remote === undefined) continue;
       if (localOnly.has(id) && remote !== undefined) localOnly.delete(id);
+      if (id.startsWith('memories:') && base === undefined && remote !== undefined && local === undefined && !importedMemoryIds.has(id)) {
+        apply.set(id, remote);
+        continue;
+      }
       const tombstoned = state.onDemandRemoved.includes(id);
       const decisionInput = tombstoned && local === undefined ? base : local;
       const decision = decideUnit(id, decisionInput, base, remote);
       if (decision.kind === 'unchanged') {
+        if (base === undefined && local !== undefined && remote !== undefined) baseUnits.set(id, remote);
+        else if (base !== undefined && local !== undefined && remote !== undefined && !sameSyncUnit(base, remote)) baseUnits.set(id, remote);
         if (conflicts[id] === undefined) continue;
       }
       if (decision.kind === 'upload') {
         if (decision.unit === undefined && await this.unitPlatformInvisible(remote ?? base)) continue;
         const subscriptionHash = this.subscriptionHashes[id];
-        if (subscriptionHash !== undefined && local !== undefined && unitHash(local, HASH_KEY) === subscriptionHash && base === undefined) {
+        if (subscriptionHash !== undefined && local !== undefined && unitHash(local, HASH_KEY) === subscriptionHash) {
+          if (base === undefined && remote !== undefined) baseUnits.set(id, local);
           continue;
         }
         const serialized = serializedUnits(new Map(decision.unit ? [[id, decision.unit]] : []));
         ops.push({ id, op: decision.unit === undefined ? 'delete' : 'put', ...(decision.unit ? { unit: serialized[id] } : {}) });
         mergedUploads.set(id, decision.unit as SpaceUnit);
-        pendingUpload++;
         continue;
       }
       if (decision.kind === 'apply') {
@@ -1229,10 +1780,7 @@ export class PersonalSyncEngine {
       }
       if (decision.kind === 'merged') {
         apply.set(id, decision.unit);
-        const serialized = serializedUnits(new Map([[id, decision.unit]]));
-        ops.push({ id, op: 'put', unit: serialized[id] });
-        mergedUploads.set(id, decision.unit);
-        pendingUpload++;
+        convergedApplyOnly.add(id);
         continue;
       }
       if (decision.kind === 'conflict') {
@@ -1243,7 +1791,6 @@ export class PersonalSyncEngine {
             const serialized = serializedUnits(new Map([[id, merged]]));
             ops.push({ id, op: 'put', unit: serialized[id] });
             mergedUploads.set(id, merged);
-            pendingUpload++;
             delete conflicts[id];
             continue;
           }
@@ -1253,23 +1800,20 @@ export class PersonalSyncEngine {
           const surviving = local ?? undefined;
           const remoteCopy = decision.conflictKind !== 'delete_modify' ? decision.remote : undefined;
           for (const [copy, tag] of [[surviving, 'local'] as const, [remoteCopy, 'remote'] as const]) {
-            if (copy && Buffer.isBuffer(copy.value) && copy.domain !== 'memories' && !copy.path.includes('..')) {
+            if (copy && Buffer.isBuffer(copy.value) && copy.domain !== 'memories' && copy.domain !== 'config' && !copy.path.includes('..')) {
               const quarantineRel = `${copy.path}.sync-conflict-${tag}-${Date.now()}`;
-              try {
-                const target = await checkedPath(this.deps.homeDir, quarantineRel);
-                await mkdir(dirname(target), { recursive: true });
-                await writeFileAtomic(target, copy.value);
-                quarantines.push(quarantineRel);
-              } catch {
-              }
+              const target = await checkedPath(this.deps.homeDir, quarantineRel);
+              await mkdir(dirname(target), { recursive: true });
+              await writeFileAtomic(target, copy.value);
+              quarantines.push(quarantineRel);
             }
           }
           if (decision.conflictKind === 'delete_modify' && local !== undefined && remote === undefined) {
-            if (Buffer.isBuffer(local.value) && !local.path.includes('..') && local.domain !== 'memories' && local.domain !== 'config') {
-              try {
-                await rm(await checkedPath(this.deps.homeDir, local.path), { force: true });
-              } catch {
-              }
+            if (local.domain === 'memories') {
+              const scopePath = local.path.replace(/^memories\//, '').replace(/\/[^/]+$/, '');
+              await this.applyMemoryOp({ scopePath, unit: undefined, id });
+            } else if (Buffer.isBuffer(local.value) && !local.path.includes('..') && local.domain !== 'config') {
+              await rm(await checkedPath(this.deps.homeDir, local.path), { force: true });
             }
           }
           conflicts[id] = {
@@ -1281,6 +1825,9 @@ export class PersonalSyncEngine {
             remoteSummary: unitSummary(decision.remote),
             ...(conflictPreview(local) === undefined ? {} : { localPreview: conflictPreview(local) }),
             ...(conflictPreview(decision.remote) === undefined ? {} : { remotePreview: conflictPreview(decision.remote) }),
+            ...(this.conflictSnapshotValue(local) === undefined ? {} : { localUnit: this.conflictSnapshotValue(local) }),
+            ...(this.conflictSnapshotValue(decision.remote) === undefined ? {} : { remoteUnit: this.conflictSnapshotValue(decision.remote) }),
+            ...(this.conflictSnapshotValue(base) === undefined ? {} : { baseUnit: this.conflictSnapshotValue(base) }),
             quarantines,
             detectedAt: new Date().toISOString(),
             state: 'open',
@@ -1313,56 +1860,122 @@ export class PersonalSyncEngine {
     }
     const filteredDeletes = applyDeletes.filter((id) => !this.unitFrozenByInvalid(id, baseUnits.get(id) ?? remoteUnits.get(id), frozenPaths));
 
-    const hadWrites = filteredApply.size > 0 || applyDeletes.length > 0;
+    const hadWrites = filteredApply.size > 0 || filteredDeletes.length > 0;
     const failedMemoryIds = new Set<string>();
+    let appliedIds = new Set<string>();
+    let deletedIds = new Set<string>();
     if (hadWrites) {
       const outcome = await this.applyUnitsToDisk(spaceId, filteredApply, filteredDeletes.filter((unitId) => baseUnits.has(unitId) || remoteUnits.has(unitId)), frozenPaths);
       for (const failedId of outcome.failedMemoryIds) failedMemoryIds.add(failedId);
+      appliedIds = outcome.appliedIds;
+      deletedIds = outcome.deletedIds;
+      for (const id of outcome.failedFileIds) failedMemoryIds.add(id);
       this.scanDirty = true;
     }
 
     if (ops.length > 0) {
       const { client, vaultId } = this.requireClient();
-      const epoch = Math.max(...(this.spaceKeys.get(spaceId)?.keys() ?? [1]));
-      const payload: CommitPayload = { format: 'kiki.personal-sync-commit.v1', spaceId, baseSeq: state.headSeq, ops };
-      const box = sealSpacePayload(this.spaceKey(spaceId), Buffer.from(JSON.stringify(payload), 'utf8'));
-      try {
-        const result = await client.postCommit(vaultId, spaceId, { expectedHeadSeq: state.headSeq, epoch, ciphertext: box });
-        state.uploadedSeq = Math.max(state.uploadedSeq, result.seq);
-        state.headSeq = Math.max(state.headSeq, result.seq);
-        for (const [id, unit] of mergedUploads) {
-          if (unit !== undefined) baseUnits.set(id, unit);
-          if (unit === undefined) remoteUnits.delete(id);
-          else remoteUnits.set(id, unit);
+        const epoch = Math.max(...(this.spaceKeys.get(spaceId)?.keys() ?? [1]));
+      const batches: typeof ops[] = [];
+      let current: typeof ops = [];
+      let currentBytes = 0;
+      for (const op of ops) {
+        const data = op.unit?.['data'];
+        const size = (typeof data === 'string' ? data.length : 0) + 2048;
+        if (current.length > 0 && currentBytes + size > 8 * 1024 * 1024) {
+          batches.push(current);
+          current = [];
+          currentBytes = 0;
         }
-        state.remote = serializedUnits(remoteUnits) as Record<string, unknown>;
-      } catch (error) {
-        if (error instanceof StoreRequestError && error.status === 409) {
-          await this.saveSpaceState(state);
-          this.reruns.set(spaceId, true);
-          return;
-        }
-        throw error;
+        current.push(op);
+        currentBytes += size;
       }
+      if (current.length > 0) batches.push(current);
+      const posted: typeof ops = [];
+      let failedBatch = false;
+      for (const batch of batches) {
+        const payload: CommitPayload = { format: 'kiki.personal-sync-commit.v1', spaceId, baseSeq: state.headSeq, ops: batch };
+        const box = sealSpacePayload(this.spaceKey(spaceId), Buffer.from(JSON.stringify(payload), 'utf8'));
+        try {
+          const result = await client.postCommit(vaultId, spaceId, { expectedHeadSeq: state.headSeq, epoch, ciphertext: box });
+          state.uploadedSeq = Math.max(state.uploadedSeq, result.seq);
+          state.headSeq = Math.max(state.headSeq, result.seq);
+          posted.push(...batch);
+          for (const op of batch) {
+            const unit = mergedUploads.get(op.id);
+            if (unit !== undefined) {
+              baseUnits.set(op.id, unit);
+              remoteUnits.set(op.id, unit);
+            } else {
+              baseUnits.delete(op.id);
+              remoteUnits.delete(op.id);
+            }
+          }
+          state.remote = serializedUnits(remoteUnits) as Record<string, unknown>;
+        } catch (error) {
+          if (error instanceof StoreRequestError && error.status === 409) {
+            state.base = serializedUnits(baseUnits) as Record<string, unknown>;
+            await this.saveSpaceState(state);
+            this.reruns.set(spaceId, true);
+            return;
+          }
+          if (error instanceof StoreRequestError && error.status === 413) {
+            this.logWarn(`space ${spaceId}: commit batch rejected as too large; remaining ops deferred`);
+            failedBatch = true;
+            break;
+          }
+          throw error;
+        }
+      }
+      void posted;
+      void failedBatch;
     }
 
     for (const id of allIds) {
       if (ops.some((op) => op.id === id)) continue;
+      if (convergedApplyOnly.has(id)) {
+        if (appliedIds.has(id) && !failedMemoryIds.has(id)) {
+          const remote = remoteUnits.get(id);
+          if (remote !== undefined) baseUnits.set(id, remote);
+        }
+        continue;
+      }
       if (conflicts[id] !== undefined) continue;
       if (pinned[id] !== undefined || disabled[id] !== undefined) continue;
+      if (failedMemoryIds.has(id)) continue;
+      if (appliedIds.has(id)) {
+        const remote = remoteUnits.get(id);
+        if (remote !== undefined) {
+          baseUnits.set(id, remote);
+          if (id.startsWith('memories:')) importedMemoryIds.add(id);
+        }
+        continue;
+      }
+      if (deletedIds.has(id)) {
+        baseUnits.delete(id);
+        continue;
+      }
       const scanned = localUnits.get(id);
       const substituted = scanned === undefined && state.onDemandRemoved.includes(id) ? baseUnits.get(id) : scanned;
       const decision = decideUnit(id, substituted, baseUnits.get(id), remoteUnits.get(id));
-      if (decision.kind === 'apply') {
+      if (decision.kind === 'unchanged') {
         const remote = remoteUnits.get(id);
-        if (remote !== undefined && !failedMemoryIds.has(id)) baseUnits.set(id, remote);
+        if (remote !== undefined && scanned !== undefined && sameSyncUnit(scanned, remote) && !sameSyncUnit(baseUnits.get(id), remote)) {
+          baseUnits.set(id, remote);
+        }
       }
     }
     state.base = serializedUnits(baseUnits) as Record<string, unknown>;
     state.localOnly = [...localOnly];
     state.conflicts = conflicts;
-    state.lastSyncedAt = new Date().toISOString();
-    state.lastError = undefined;
+    state.importedMemoryIds = [...importedMemoryIds];
+    if (failedMemoryIds.size === 0) {
+      state.appliedSeq = state.headSeq;
+      state.lastSyncedAt = new Date().toISOString();
+      if (!state.lastError?.startsWith('undecryptable_commit_')) state.lastError = undefined;
+    } else {
+      state.lastError = `apply_failed:${[...failedMemoryIds].slice(0, 4).join(',')}`;
+    }
     await this.saveSpaceState(state);
     await this.pushStatusSnapshot();
   }
@@ -1451,31 +2064,88 @@ export class PersonalSyncEngine {
     const scan = await this.scanLocalUnits(state);
     const local = scan.units.get(input.unitId);
     const remote = remoteUnits.get(input.unitId);
+    const snapshotUnit = (entry: unknown): SpaceUnit | undefined => {
+      if (!isRecord(entry)) return undefined;
+      const restored = deserializedUnits({ [input.unitId]: entry as never });
+      return restored.get(input.unitId);
+    };
+    const verifyApplied = async (expected: SpaceUnit): Promise<boolean> => {
+      if (expected.domain === 'memories') return true;
+      if (!Buffer.isBuffer(expected.value)) return true;
+      if (expected.path.includes('..')) return false;
+      const bytes = await missing(readBounded(await checkedPath(this.deps.homeDir, expected.path)));
+      return bytes !== undefined && bytes.equals(expected.value);
+    };
     if (input.resolution === 'take_remote') {
+      const outcome = remote
+        ? await this.applyUnitsToDisk(input.spaceId, new Map([[input.unitId, remote]]), [])
+        : await this.applyUnitsToDisk(input.spaceId, new Map(), [input.unitId]);
+      const applied = remote
+        ? outcome.appliedIds.has(input.unitId)
+        : outcome.deletedIds.has(input.unitId);
+      if (!applied || outcome.failedMemoryIds.includes(input.unitId)) {
+        throw new PersonalSyncError('RESOLUTION_NOT_APPLIED', `Remote version of ${input.unitId} could not be applied; conflict left open`);
+      }
       if (remote) {
-        await this.applyUnitsToDisk(input.spaceId, new Map([[input.unitId, remote]]), []);
+        if (!(await verifyApplied(remote))) {
+          throw new PersonalSyncError('RESOLUTION_NOT_APPLIED', `Applied content of ${input.unitId} did not verify on disk; conflict left open`);
+        }
         baseUnits.set(input.unitId, remote);
       } else {
-        await this.applyUnitsToDisk(input.spaceId, new Map(), [input.unitId]);
         baseUnits.delete(input.unitId);
       }
     } else if (input.resolution === 'restore_version') {
-      const base = baseUnits.get(input.unitId);
-      if (base) {
-        await this.applyUnitsToDisk(input.spaceId, new Map([[input.unitId, base]]), []);
+      const base = baseUnits.get(input.unitId) ?? snapshotUnit(conflict['baseUnit']);
+      if (!base || base.value === undefined) {
+        throw new PersonalSyncError('NO_COMMON_BASE', `No common base version for ${input.unitId}; restore_version is unavailable for initial divergence`);
       }
+      const outcome = await this.applyUnitsToDisk(input.spaceId, new Map([[input.unitId, base]]), []);
+      if (!outcome.appliedIds.has(input.unitId) || outcome.failedMemoryIds.includes(input.unitId)) {
+        throw new PersonalSyncError('RESOLUTION_NOT_APPLIED', `Base version of ${input.unitId} could not be written; conflict left open`);
+      }
+      const { client, vaultId } = this.requireClient();
+      const serialized = serializedUnits(new Map([[input.unitId, base]]));
+      const epoch = Math.max(...(this.spaceKeys.get(input.spaceId)?.keys() ?? [1]));
+      const payload: CommitPayload = { format: 'kiki.personal-sync-commit.v1', spaceId: input.spaceId, baseSeq: state.headSeq, ops: [{ id: input.unitId, op: 'put', unit: serialized[input.unitId] }] };
+      const box = sealSpacePayload(this.spaceKey(input.spaceId), Buffer.from(JSON.stringify(payload), 'utf8'));
+      const result = await client.postCommit(vaultId, input.spaceId, { expectedHeadSeq: state.headSeq, epoch, ciphertext: box });
+      state.uploadedSeq = Math.max(state.uploadedSeq, result.seq);
+      state.headSeq = Math.max(state.headSeq, result.seq);
+      remoteUnits.set(input.unitId, base);
+      state.remote = serializedUnits(remoteUnits) as Record<string, unknown>;
     } else {
-      if (local) {
+      let winner = local;
+      if (!winner || winner.value === undefined) {
+        winner = snapshotUnit(conflict['localUnit']);
+        if (winner && winner.value !== undefined) {
+          const restoreOutcome = await this.applyUnitsToDisk(input.spaceId, new Map([[input.unitId, winner]]), []);
+          if (!restoreOutcome.appliedIds.has(input.unitId) && !winner.path.includes('personal-sync')) {
+            throw new PersonalSyncError('RESOLUTION_NOT_APPLIED', `Local version of ${input.unitId} could not be restored from the conflict snapshot; conflict left open`);
+          }
+        }
+      }
+      if (!winner || winner.value === undefined) {
         const { client, vaultId } = this.requireClient();
-        const serialized = serializedUnits(new Map([[input.unitId, local]]));
+        const epoch = Math.max(...(this.spaceKeys.get(input.spaceId)?.keys() ?? [1]));
+        const payload: CommitPayload = { format: 'kiki.personal-sync-commit.v1', spaceId: input.spaceId, baseSeq: state.headSeq, ops: [{ id: input.unitId, op: 'delete' }] };
+        const box = sealSpacePayload(this.spaceKey(input.spaceId), Buffer.from(JSON.stringify(payload), 'utf8'));
+        const result = await client.postCommit(vaultId, input.spaceId, { expectedHeadSeq: state.headSeq, epoch, ciphertext: box });
+        state.uploadedSeq = Math.max(state.uploadedSeq, result.seq);
+        state.headSeq = Math.max(state.headSeq, result.seq);
+        baseUnits.delete(input.unitId);
+        remoteUnits.delete(input.unitId);
+        state.remote = serializedUnits(remoteUnits) as Record<string, unknown>;
+      } else {
+        const { client, vaultId } = this.requireClient();
+        const serialized = serializedUnits(new Map([[input.unitId, winner]]));
         const epoch = Math.max(...(this.spaceKeys.get(input.spaceId)?.keys() ?? [1]));
         const payload: CommitPayload = { format: 'kiki.personal-sync-commit.v1', spaceId: input.spaceId, baseSeq: state.headSeq, ops: [{ id: input.unitId, op: 'put', unit: serialized[input.unitId] }] };
         const box = sealSpacePayload(this.spaceKey(input.spaceId), Buffer.from(JSON.stringify(payload), 'utf8'));
         const result = await client.postCommit(vaultId, input.spaceId, { expectedHeadSeq: state.headSeq, epoch, ciphertext: box });
         state.uploadedSeq = Math.max(state.uploadedSeq, result.seq);
         state.headSeq = Math.max(state.headSeq, result.seq);
-        baseUnits.set(input.unitId, local);
-        remoteUnits.set(input.unitId, local);
+        baseUnits.set(input.unitId, winner);
+        remoteUnits.set(input.unitId, winner);
         state.remote = serializedUnits(remoteUnits) as Record<string, unknown>;
       }
     }
@@ -1490,7 +2160,8 @@ export class PersonalSyncEngine {
     const { client, vaultId } = this.requireClient();
     const commandId = randomHex(8);
     const expiresAt = new Date(Date.now() + (input.ttlMs ?? 3600_000)).toISOString();
-    await client.postCommand(vaultId, commandId, input.ops, expiresAt);
+    const box = sealSpacePayload(this.spaceKey(input.spaceId), Buffer.from(JSON.stringify({ ops: input.ops }), 'utf8'));
+    await client.postCommand(vaultId, commandId, input.spaceId, { ciphertextBase64: box.ciphertextBase64, ivBase64: box.ivBase64, tagBase64: box.tagBase64 }, expiresAt);
     return { commandId };
   }
 
@@ -1518,17 +2189,98 @@ export class PersonalSyncEngine {
         await client.ackCommand(vaultId, id, 'offline_not_applied').catch(() => undefined);
         continue;
       }
-      const overrides = await this.loadOverrides();
-      const disabled = isRecord(overrides['disabled']) ? overrides['disabled'] : {};
-      for (const op of Array.isArray(command['ops']) ? command['ops'] as Record<string, unknown>[] : []) {
-        const unitId = str(op['unitId']);
-        if (!unitId) continue;
-        if (op['action'] === 'disable') disabled[unitId] = { at: new Date().toISOString(), by: `command:${id}` };
-        if (op['action'] === 'enable') delete disabled[unitId];
+      const spaceId = str(command['spaceId']);
+      const payload = isRecord(command['payload']) ? command['payload'] : {};
+      const box: AesGcmBox = {
+        ciphertextBase64: str(payload['ciphertextBase64']),
+        ivBase64: str(payload['ivBase64']),
+        tagBase64: str(payload['tagBase64']),
+      };
+      if (!box.ciphertextBase64 || !spaceId) {
+        await client.ackCommand(vaultId, id, 'offline_not_applied').catch(() => undefined);
+        continue;
       }
-      overrides['disabled'] = disabled;
-      await this.saveOverrides(overrides);
-      await client.ackCommand(vaultId, id, 'ack').catch(() => undefined);
+      let ops: Record<string, unknown>[];
+      try {
+        const epochs = this.spaceKeys.get(spaceId);
+        let plaintext: Buffer | undefined;
+        const attempts = epochs ? [...epochs.keys()].toSorted((a, b) => b - a) : [];
+        for (const epoch of attempts) {
+          try {
+            plaintext = openSpacePayload(this.spaceKey(spaceId, epoch), box);
+            break;
+          } catch {
+          }
+        }
+        if (!plaintext) plaintext = openSpacePayload(this.spaceKey(spaceId), box);
+        const decoded: unknown = JSON.parse(plaintext.toString('utf8'));
+        ops = isRecord(decoded) && Array.isArray(decoded['ops']) ? decoded['ops'] as Record<string, unknown>[] : [];
+      } catch (error) {
+        this.logWarn(`command ${id}: cannot decrypt for space ${spaceId}: ${error instanceof Error ? error.message : String(error)}`);
+        await client.ackCommand(vaultId, id, 'offline_not_applied').catch(() => undefined);
+        continue;
+      }
+      try {
+        const state = await this.loadSpaceState(spaceId);
+        const { pinned, disabled, modelOverrides } = this.stateOverrides(state);
+        let result: 'ack' | 'offline_not_applied' = 'ack';
+        for (const op of ops) {
+          const unitId = str(op['unitId']);
+          if (!unitId) continue;
+          try {
+            if (op['action'] === 'disable') {
+              disabled[unitId] = { at: new Date().toISOString(), by: `command:${id}` };
+              await this.adjustLocalDisableList({ unitId, disable: true });
+            }
+            if (op['action'] === 'enable') {
+              delete disabled[unitId];
+              await this.adjustLocalDisableList({ unitId, disable: false });
+            }
+          } catch (error) {
+            this.logWarn(`command ${id} op ${unitId} failed: ${error instanceof Error ? error.message : String(error)}`);
+            result = 'offline_not_applied';
+          }
+        }
+        state.overrides = { pinned, disabled, modelOverrides };
+        await this.saveSpaceState(state);
+        await client.ackCommand(vaultId, id, result).catch(() => undefined);
+        this.kick(spaceId);
+      } catch (error) {
+        this.logWarn(`command ${id} processing failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+
+  private credentialGrantMeta(device: DeviceState, input: {
+    credentialId: string;
+    authorizedDeviceIds: string[];
+    scopeFingerprint: string;
+    revision: string;
+    priorVersion: number;
+  }): Record<string, unknown> {
+    const unsigned: Record<string, unknown> = {
+      credentialId: input.credentialId,
+      granterDeviceId: device.deviceId,
+      grantVersion: Math.max(1, input.priorVersion + 1),
+      authorizedDeviceIds: input.authorizedDeviceIds,
+      scopeFingerprint: input.scopeFingerprint,
+      revision: input.revision,
+    };
+    return {
+      ...unsigned,
+      granterSignatureBase64: signPayload(device.authPrivateKeyPem, stableStringify(unsigned)),
+    };
+  }
+
+  private async readCredentialGrantMeta(vaultId: string, credentialId: string): Promise<{ meta: Record<string, unknown>; recordExists: boolean }> {
+    const { client } = this.requireClient();
+    try {
+      const record = await client.getCredential(vaultId, credentialId);
+      const meta = isRecord(record.credential['meta']) ? record.credential['meta'] as Record<string, unknown> : {};
+      return { meta, recordExists: true };
+    } catch (error) {
+      if (error instanceof StoreRequestError && error.status === 404) return { meta: {}, recordExists: false };
+      throw new PersonalSyncError('GRANT_META_UNREADABLE', `Failed to read credential '${credentialId}' grant metadata; refusing to treat the authorized device list as empty`, { cause: error });
     }
   }
 
@@ -1537,29 +2289,36 @@ export class PersonalSyncEngine {
     const membership = await this.refreshMembership();
     const devices = Array.isArray(membership['activeDevices']) ? membership['activeDevices'] as Record<string, unknown>[] : [];
     const entry = await this.readCredentialEntry(input.credentialId);
-    if (!entry) throw new Error(`Credential '${input.credentialId}' not found in local pool`);
-    const scopeFingerprint = input.scopeFingerprint ?? this.credentialScopeFingerprint(input.credentialId);
+    if (!entry) throw new PersonalSyncError('CREDENTIAL_NOT_FOUND', `Credential '${input.credentialId}' not found in local pool`);
+    if (entry.kind !== undefined && entry.kind !== 'api_key') {
+      throw new PersonalSyncError('CREDENTIAL_KIND_UNSUPPORTED', `Credential '${input.credentialId}' kind '${entry.kind}' cannot be granted through personal sync`);
+    }
+    const scopeFingerprint = input.scopeFingerprint ?? await this.credentialScopeFingerprint(input.credentialId);
     const recipients = new Set<string>();
     for (const id of [...input.authorizedDeviceIds, device.deviceId]) {
       const target = devices.find((item) => item['deviceId'] === id);
-      if (!target) throw new Error(`Device ${id} is not an active vault member`);
+      if (!target) throw new PersonalSyncError('DEVICE_NOT_MEMBER', `Device ${id} is not an active vault member`);
       recipients.add(String(target['x25519Recipient']));
     }
-    const envelope = await sealCredentialEntry(input.credentialId, entry, [...recipients], this.cipher);
-    await client.putCredential(vaultId, input.credentialId, envelope, {
+    const { meta: priorMeta } = await this.readCredentialGrantMeta(vaultId, input.credentialId);
+    const priorVersion = typeof priorMeta['grantVersion'] === 'number' ? priorMeta['grantVersion'] : 0;
+    const envelope = await sealCredentialEntry(input.credentialId, { ...entry, syncPolicy: 'synced' }, [...recipients], this.cipher);
+    await client.putCredential(vaultId, input.credentialId, envelope, this.credentialGrantMeta(device, {
+      credentialId: input.credentialId,
       authorizedDeviceIds: input.authorizedDeviceIds,
       scopeFingerprint,
       revision: envelope.revision,
-    });
+      priorVersion,
+    }));
   }
 
   async revokeCredential(input: { credentialId: string; deviceId: string }): Promise<void> {
     const { client, vaultId, device } = this.requireClient();
-    const record = await client.getCredential(vaultId, input.credentialId).catch(() => undefined);
-    const meta = record && isRecord(record.credential['meta']) ? record.credential['meta'] as Record<string, unknown> : {};
+    const { meta, recordExists } = await this.readCredentialGrantMeta(vaultId, input.credentialId);
+    if (!recordExists) throw new PersonalSyncError('CREDENTIAL_NOT_GRANTED', `Credential '${input.credentialId}' has no grant to revoke`);
     const authorized = (Array.isArray(meta['authorizedDeviceIds']) ? meta['authorizedDeviceIds'] as unknown[] : []).filter((id) => id !== input.deviceId && typeof id === 'string') as string[];
     const entry = await this.readCredentialEntry(input.credentialId);
-    if (!entry) throw new Error(`Credential '${input.credentialId}' not found in local pool`);
+    if (!entry) throw new PersonalSyncError('CREDENTIAL_NOT_FOUND', `Credential '${input.credentialId}' not found in local pool`);
     const membership = await this.refreshMembership();
     const devices = Array.isArray(membership['activeDevices']) ? membership['activeDevices'] as Record<string, unknown>[] : [];
     const recipients = new Set<string>();
@@ -1567,24 +2326,27 @@ export class PersonalSyncEngine {
       const target = devices.find((item) => item['deviceId'] === id);
       if (target) recipients.add(String(target['x25519Recipient']));
     }
-    const envelope = await sealCredentialEntry(input.credentialId, entry, [...recipients], this.cipher);
-    await client.putCredential(vaultId, input.credentialId, envelope, {
-      ...meta,
+    const scopeFingerprint = typeof meta['scopeFingerprint'] === 'string' ? meta['scopeFingerprint'] : await this.credentialScopeFingerprint(input.credentialId);
+    const priorVersion = typeof meta['grantVersion'] === 'number' ? meta['grantVersion'] : 0;
+    const envelope = await sealCredentialEntry(input.credentialId, { ...entry, syncPolicy: 'synced', revision: randomHex(16) }, [...recipients], this.cipher);
+    await client.putCredential(vaultId, input.credentialId, envelope, this.credentialGrantMeta(device, {
+      credentialId: input.credentialId,
       authorizedDeviceIds: authorized,
+      scopeFingerprint,
       revision: envelope.revision,
-    });
+      priorVersion,
+    }));
   }
 
   async rotateCredential(credentialId: string): Promise<void> {
     const { client, vaultId, device } = this.requireClient();
-    const record = await client.getCredential(vaultId, credentialId);
-    const meta = isRecord(record.credential['meta']) ? record.credential['meta'] as Record<string, unknown> : {};
+    const { meta } = await this.readCredentialGrantMeta(vaultId, credentialId);
     const authorized = (Array.isArray(meta['authorizedDeviceIds']) ? meta['authorizedDeviceIds'] as unknown[] : []).filter((id): id is string => typeof id === 'string');
     const entry = await this.readCredentialEntry(credentialId);
-    if (!entry) throw new Error(`Credential '${credentialId}' not found in local pool`);
+    if (!entry) throw new PersonalSyncError('CREDENTIAL_NOT_FOUND', `Credential '${credentialId}' not found in local pool`);
     const scopeFingerprint = typeof meta['scopeFingerprint'] === 'string' ? meta['scopeFingerprint'] : '';
-    if (scopeFingerprint && scopeFingerprint !== this.credentialScopeFingerprint(credentialId)) {
-      throw new Error(`Credential '${credentialId}' scope changed; re-approval required before rotation`);
+    if (scopeFingerprint && scopeFingerprint !== await this.credentialScopeFingerprint(credentialId)) {
+      throw new PersonalSyncError('SCOPE_CHANGED', `Credential '${credentialId}' scope changed; re-approval required before rotation`);
     }
     const membership = await this.refreshMembership();
     const devices = Array.isArray(membership['activeDevices']) ? membership['activeDevices'] as Record<string, unknown>[] : [];
@@ -1593,8 +2355,15 @@ export class PersonalSyncEngine {
       const target = devices.find((item) => item['deviceId'] === id);
       if (target) recipients.add(String(target['x25519Recipient']));
     }
-    const envelope = await sealCredentialEntry(credentialId, entry, [...recipients], this.cipher);
-    await client.putCredential(vaultId, credentialId, envelope, { ...meta, revision: envelope.revision });
+    const priorVersion = typeof meta['grantVersion'] === 'number' ? meta['grantVersion'] : 0;
+    const envelope = await sealCredentialEntry(credentialId, { ...entry, syncPolicy: 'synced', revision: randomHex(16) }, [...recipients], this.cipher);
+    await client.putCredential(vaultId, credentialId, envelope, this.credentialGrantMeta(device, {
+      credentialId,
+      authorizedDeviceIds: authorized,
+      scopeFingerprint: scopeFingerprint || await this.credentialScopeFingerprint(credentialId),
+      revision: envelope.revision,
+      priorVersion,
+    }));
   }
 
   async listCredentialShares(): Promise<Record<string, unknown>[]> {
@@ -1613,55 +2382,101 @@ export class PersonalSyncEngine {
     });
   }
 
-  private credentialScopeFingerprint(credentialId: string): string {
-    return sha256Hex(`credential:${credentialId}`);
+  private async credentialScopeFingerprint(credentialId: string): Promise<string> {
+    const file = join(this.deps.homeDir, 'config.toml');
+    const bytes = await missing(readBounded(file));
+    const baseUrls: string[] = [];
+    if (bytes) {
+      try {
+        const parsed = parseTomlText(bytes.toString('utf8')) as Record<string, unknown>;
+        const providers = isRecord(parsed['providers']) ? parsed['providers'] : {};
+        for (const provider of Object.values(providers)) {
+          if (!isRecord(provider)) continue;
+          if (provider['credential_id'] !== credentialId) continue;
+          if (typeof provider['base_url'] === 'string') baseUrls.push(provider['base_url']);
+        }
+      } catch {
+      }
+    }
+    baseUrls.sort();
+    return sha256Hex(`credential:${credentialId}:${baseUrls.join('|')}`);
   }
 
-  private async readCredentialEntry(credentialId: string): Promise<{ kind?: 'api_key' | 'bearer_token' | 'oauth' | 'env_ref' | 'keyring_ref'; apiKey?: string; secret?: string; label?: string; updatedAt?: string; revision?: string } | undefined> {
-    for (const file of [join(this.deps.homeDir, 'credentials', 'credentials.toml'), join(this.deps.homeDir, 'config.toml')]) {
+  private async readCredentialEntry(credentialId: string): Promise<CredentialPoolEntry | undefined> {
+    const sections: Record<string, unknown> = {};
+    let found = false;
+    for (const file of [join(this.deps.homeDir, 'config.toml'), join(this.deps.homeDir, 'credentials', 'credentials.toml')]) {
       const bytes = await missing(readBounded(file));
       if (!bytes) continue;
       let parsed: Record<string, unknown>;
       try {
         parsed = parseTomlText(bytes.toString('utf8')) as Record<string, unknown>;
-      } catch {
-        continue;
+      } catch (error) {
+        throw new PersonalSyncError('CREDENTIAL_FILE_UNREADABLE', `Credential file '${file}' exists but cannot be parsed; refusing to overwrite it`, { cause: error });
       }
-      const pool = isRecord(parsed['pool']) ? parsed['pool'] : isRecord(parsed['credentials']) ? parsed['credentials'] : undefined;
-      if (pool && isRecord(pool[credentialId])) {
-        const raw = pool[credentialId] as Record<string, unknown>;
-        const converted: Record<string, unknown> = {};
-        for (const [key, value] of Object.entries(raw)) converted[snakeToCamel(key)] = value;
-        return converted as { apiKey?: string; secret?: string };
+      const section = isRecord(parsed['credentials']) ? parsed['credentials'] : isRecord(parsed['pool']) ? parsed['pool'] : undefined;
+      if (section && isRecord(section[credentialId])) {
+        Object.assign(sections, section[credentialId] as Record<string, unknown>);
+        found = true;
       }
     }
-    return undefined;
+    if (!found) return undefined;
+    const converted: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(sections)) converted[snakeToCamel(key)] = value;
+    return converted as CredentialPoolEntry;
   }
 
-  private async writeCredentialEntry(credentialId: string, entry: Record<string, unknown>): Promise<void> {
-    const file = join(this.deps.homeDir, 'credentials', 'credentials.toml');
-    const bytes = await missing(readBounded(file));
-    let parsed: Record<string, unknown> = {};
-    if (bytes) {
-      try {
-        parsed = parseTomlText(bytes.toString('utf8')) as Record<string, unknown>;
-      } catch {
-        parsed = {};
-      }
+  private async writeCredentialEntry(credentialId: string, entry: CredentialPoolEntry): Promise<void> {
+    const snake: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(entry)) {
+      if (value !== undefined) snake[camelToSnake(key)] = value;
     }
-    const pool = isRecord(parsed['pool']) ? { ...parsed['pool'] as Record<string, unknown> } : {};
-    pool[credentialId] = entry;
-    parsed['pool'] = pool;
-    await mkdir(dirname(file), { recursive: true });
-    await writePrivateFile(file, stringifyToml(parsed as Parameters<typeof stringifyToml>[0]));
+    const secretKeys = new Set(['api_key', 'secret']);
+    const publicEntry: Record<string, unknown> = {};
+    const secretEntry: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(snake)) {
+      if (secretKeys.has(key)) secretEntry[key] = value;
+      else publicEntry[key] = value;
+    }
+    const writeSection = async (file: string, sectionEntry: Record<string, unknown>): Promise<void> => {
+      const bytes = await missing(readBounded(file));
+      let parsed: Record<string, unknown> = {};
+      if (bytes) {
+        try {
+          parsed = parseTomlText(bytes.toString('utf8')) as Record<string, unknown>;
+        } catch (error) {
+          throw new PersonalSyncError('CREDENTIAL_FILE_UNREADABLE', `Credential file '${file}' exists but cannot be parsed; refusing to overwrite it`, { cause: error });
+        }
+      }
+      const section = isRecord(parsed['credentials']) ? { ...parsed['credentials'] as Record<string, unknown> } : {};
+      section[credentialId] = sectionEntry;
+      parsed['credentials'] = section;
+      await mkdir(dirname(file), { recursive: true });
+      await writePrivateFile(file, stringifyToml(parsed as Parameters<typeof stringifyToml>[0]));
+    };
+    await writeSection(join(this.deps.homeDir, 'config.toml'), publicEntry);
+    await writeSection(join(this.deps.homeDir, 'credentials', 'credentials.toml'), secretEntry);
   }
 
   private knownCredentialRevisions = new Map<string, string>();
+  private credentialRevisionsLoaded = false;
+
+  private async loadCredentialRevisions(): Promise<void> {
+    if (this.credentialRevisionsLoaded) return;
+    this.credentialRevisionsLoaded = true;
+    const persisted = await this.readJson<Record<string, string>>(join(this.stateDir, 'credential-revisions.json'));
+    if (persisted) for (const [id, revision] of Object.entries(persisted)) this.knownCredentialRevisions.set(id, revision);
+  }
+
+  private async saveCredentialRevisions(): Promise<void> {
+    await this.writeJson(join(this.stateDir, 'credential-revisions.json'), Object.fromEntries(this.knownCredentialRevisions));
+  }
 
   private async pullCredentials(): Promise<void> {
     if (!this.client || !this.device?.vaultId) return;
     const identity = await this.readX25519Identity();
     if (!identity) return;
+    await this.loadCredentialRevisions();
     const { client, vaultId } = this.requireClient();
     let credentials: Record<string, unknown>[] = [];
     try {
@@ -1669,6 +2484,7 @@ export class PersonalSyncEngine {
     } catch {
       return;
     }
+    let dirty = false;
     for (const record of credentials) {
       const credId = str(record['credentialId']);
       const meta = isRecord(record['meta']) ? record['meta'] : {};
@@ -1678,11 +2494,31 @@ export class PersonalSyncEngine {
       const envelope = record['envelope'];
       try {
         const opened = await openCredentialEnvelope(envelope as never, identity, this.cipher);
+        if (opened.credentialId !== credId) {
+          this.logWarn(`credential '${credId}' envelope id mismatch '${opened.credentialId}'; refusing to write`);
+          continue;
+        }
+        const storedFingerprint = typeof meta['scopeFingerprint'] === 'string' ? meta['scopeFingerprint'] : '';
+        const computedFingerprint = await this.credentialScopeFingerprint(credId);
+        if (storedFingerprint && storedFingerprint !== computedFingerprint) {
+          this.logWarn(`credential '${credId}' scope fingerprint mismatch (authorized providers differ locally); refusing to write`);
+          continue;
+        }
+        const local = await this.readCredentialEntry(credId);
+        const localPolicy = local?.syncPolicy;
+        if (local !== undefined && (localPolicy === undefined || localPolicy === 'machine') && local.revision !== revision) {
+          this.logWarn(`credential '${credId}' is pinned machine-local; refusing to overwrite with synced revision`);
+          continue;
+        }
         await this.writeCredentialEntry(credId, { ...opened.entry });
         this.knownCredentialRevisions.set(credId, revision);
-      } catch {
+        dirty = true;
+      } catch (error) {
+        if (error instanceof PersonalSyncError) throw error;
+        this.logWarn(`credential '${credId}' decryption failed; skipping: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
+    if (dirty) await this.saveCredentialRevisions();
   }
 
   async setMemoryLane(input: { spaceId: string; enabled: boolean; projectId?: string }): Promise<void> {
@@ -1737,6 +2573,9 @@ export class PersonalSyncEngine {
       storeUrl: device?.storeUrl,
       deviceId: device?.deviceId,
       initialized: device?.vaultId !== undefined,
+      ...(device?.joinPhase === undefined ? {} : { joinPhase: device.joinPhase }),
+      ...(device?.pendingSasCode === undefined ? {} : { pendingSasCode: device.pendingSasCode }),
+      ...(device?.confirmedSpaces === undefined ? {} : { confirmedSpaces: device.confirmedSpaces }),
       running: this.running,
       devices,
       spaces,
@@ -1748,15 +2587,31 @@ export class PersonalSyncEngine {
     const state = await this.loadSpaceState(spaceId);
     const scan = await scanPersonalSyncHome(this.deps.homeDir, { assetBudgetBytes: this.deps.assetBudgetBytes, platform: this.deps.platform });
     const baseUnits = deserializedUnits(state.base as Record<string, never>);
-    const { units } = toUnitsWithExcluded(scan.files, undefined, { unknownSectionScope: 'portable' });
+    const { units } = toUnitsWithExcluded(scan.files, this.deps.configRegistry, { unknownSectionScope: 'portable' });
+    for (const id of units.keys()) {
+      const domain = units.get(id)?.domain;
+      if (domain === 'credentials' || domain === 'sessions' || domain === 'plugins') units.delete(id);
+    }
+    this.filterConfigUnitsForPersonalSync(units);
+    const remoteUnits = deserializedUnits(state.remote as Record<string, never>);
+    const availability = this.stateAvailability(state);
+    const overrides = this.stateOverrides(state);
     let pendingUpload = 0;
     for (const [id, unit] of units) {
       if (state.localOnly.includes(id)) continue;
+      if (availability[id] !== undefined) continue;
+      if (isRecord(overrides.pinned) && overrides.pinned[id] !== undefined) continue;
+      if (isRecord(overrides.disabled) && overrides.disabled[id] !== undefined) continue;
+      if (!state.includePortableMemories && id.startsWith('memories:')) continue;
       if (!sameSyncUnit(unit, baseUnits.get(id))) pendingUpload++;
     }
-    const remoteUnits = deserializedUnits(state.remote as Record<string, never>);
-    const availability = await this.loadAvailability();
-    const overrides = await this.loadOverrides();
+    for (const id of Object.keys(state.base)) {
+      if (units.has(id)) continue;
+      if (remoteUnits.has(id)) continue;
+      if (!baseUnits.has(id)) continue;
+      if (state.localOnly.includes(id) || availability[id] !== undefined) continue;
+      pendingUpload++;
+    }
     const localExceptions: Record<string, unknown>[] = [];
     for (const [group, kind] of [['pinned', 'pinned'], ['disabled', 'disabled'], ['modelOverrides', 'model_override']] as const) {
       const table = isRecord(overrides[group]) ? overrides[group] : {};
@@ -1785,8 +2640,9 @@ export class PersonalSyncEngine {
       savedLocally: true,
       pendingUploadCount: pendingUpload,
       uploadedSeq: state.uploadedSeq,
-      appliedSeq: state.headSeq,
+      appliedSeq: state.appliedSeq,
       remoteHeadSeq: state.headSeq,
+      cycleError: this.cycleErrors.get(spaceId),
       ...(state.lastSyncedAt === undefined ? {} : { lastSyncedAt: state.lastSyncedAt }),
       ...(state.lastError === undefined ? {} : { lastError: state.lastError }),
       needsNewSession: state.needsNewSession,
@@ -1805,13 +2661,17 @@ export class PersonalSyncEngine {
   async syncNow(spaceId?: string): Promise<void> {
     if (this.startReady !== undefined) await this.startReady;
     const ids = spaceId !== undefined ? [spaceId] : [...this.loopSpaceIds()];
+    const errors: string[] = [];
     for (const id of ids) {
       await this.runCycle(id);
       while (this.cycleChains.get(id) !== undefined) {
         await this.cycleChains.get(id);
       }
+      const error = this.cycleErrors.get(id);
+      if (error) errors.push(`${id}: ${error}`);
     }
     void this.processCommands();
+    if (errors.length > 0) throw new PersonalSyncError('SYNC_FAILED', `sync failed: ${errors.join('; ')}`);
   }
 
   private *loopSpaceIds(): Generator<string> {
@@ -1824,8 +2684,16 @@ export class PersonalSyncEngine {
     if (this.running) return;
     const device = await this.loadDevice();
     if (!device?.vaultId || !device.storeUrl) return;
+    const phase = device.joinPhase ?? 'joined';
+    if (phase !== 'joined') {
+      this.logWarn(`device join phase is ${phase}; sync loops stay off until join completes`);
+      return;
+    }
     this.client ??= createPersonalStoreClient({ baseUrl: device.storeUrl, deviceId: device.deviceId, privateKeyPem: device.authPrivateKeyPem });
     this.running = true;
+    const anchor = await this.loadTrustAnchor();
+    if (anchor) this.membershipCache = anchor;
+    await this.restorePersistedSpaces(device);
     this.startReady = this.refreshMembership().then(() => undefined).catch((error) => {
       this.logWarn(`initial membership refresh failed: ${error instanceof Error ? error.message : String(error)}`);
     });
@@ -1841,6 +2709,24 @@ export class PersonalSyncEngine {
       if (!this.loops.has(spaceId)) {
         this.loops.set(spaceId, this.runLoop(spaceId));
       }
+    }
+  }
+
+  private async restorePersistedSpaces(device: DeviceState): Promise<void> {
+    const confirmed = Array.isArray(device.confirmedSpaces) ? device.confirmedSpaces : undefined;
+    const anchorKeys = isRecord(this.membershipCache?.['spaceKeys']) ? Object.keys(this.membershipCache['spaceKeys'] as Record<string, unknown>) : [];
+    const ids = new Set<string>([...(confirmed ?? []), ...anchorKeys]);
+    try {
+      const { readdir } = await import('node:fs/promises');
+      const entries = await readdir(join(this.stateDir, 'spaces'), { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (entry.isDirectory()) ids.add(entry.name);
+      }
+    } catch {
+    }
+    for (const spaceId of ids) {
+      if (confirmed !== undefined && !confirmed.includes(spaceId) && !anchorKeys.includes(spaceId)) continue;
+      await this.loadSpaceState(spaceId);
     }
   }
 
@@ -1934,13 +2820,4 @@ export class PersonalSyncEngine {
     await Promise.allSettled(this.loops.values());
     this.loops.clear();
   }
-}
-
-function deepMergeRecords(base: Record<string, unknown>, overlay: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = { ...base };
-  for (const [key, value] of Object.entries(overlay)) {
-    if (isRecord(value) && isRecord(out[key])) out[key] = deepMergeRecords(out[key] as Record<string, unknown>, value);
-    else out[key] = value;
-  }
-  return out;
 }

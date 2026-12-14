@@ -1,7 +1,7 @@
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http';
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { authCanonicalString, sha256Hex, verifyPayload } from './crypto';
+import { authCanonicalString, deviceIdFromPublicKey, sha256Hex, stableStringify, verifyPayload } from './crypto';
 import { canonicalMembershipPayload } from './vaultCrypto';
 
 export interface PersonalSyncStoreOptions {
@@ -96,6 +96,34 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
   const dataDir = options.dataDir;
   await mkdir(join(dataDir, 'vaults'), { recursive: true });
   const nonces = new Map<string, number>();
+  const noncesPath = join(dataDir, 'nonces.json');
+  try {
+    const persisted = await readJsonFile(noncesPath);
+    if (isRecord(persisted) && isRecord(persisted['entries'])) {
+      const cutoff = Date.now() - AUTH_WINDOW_MS;
+      for (const [key, at] of Object.entries(persisted['entries'])) {
+        if (typeof at === 'number' && at > cutoff) nonces.set(key, at);
+      }
+    }
+  } catch (error) {
+    options.log?.(`personal-sync store nonces load failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  let nonceFlushTimer: NodeJS.Timeout | undefined;
+  let nonceFlushPending: Promise<void> | undefined;
+  const scheduleNonceFlush = (): void => {
+    if (nonceFlushTimer !== undefined) return;
+    nonceFlushTimer = setTimeout(() => {
+      nonceFlushTimer = undefined;
+      const cutoff = Date.now() - AUTH_WINDOW_MS;
+      for (const [key, at] of nonces) {
+        if (at <= cutoff) nonces.delete(key);
+      }
+      nonceFlushPending = atomicWriteJson(noncesPath, { entries: Object.fromEntries(nonces) }).catch((error: unknown) => {
+        options.log?.(`personal-sync store nonces flush failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }, 250);
+    nonceFlushTimer.unref();
+  };
 
   const readMembership = async (vaultId: string): Promise<Record<string, unknown> | undefined> => {
     const value = await readJsonFile(join(vaultPaths(dataDir, vaultId).root, 'membership.json'));
@@ -132,6 +160,7 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
       throw new PersonalStoreError(401, 'AUTH_INVALID', 'Signature verification failed');
     }
     nonces.set(nonceKey, Date.now());
+    scheduleNonceFlush();
     return device;
   };
 
@@ -260,17 +289,55 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
       const payload = json();
       if (!isRecord(payload) || !isRecord(payload['membership'])) throw new PersonalStoreError(400, 'INVALID_BODY', 'membership object required');
       const next = payload['membership'];
-      const current = await readMembership(vaultId);
-      if (current === undefined) throw new PersonalStoreError(404, 'VAULT_NOT_FOUND', 'Vault not found');
-      const nextVersion = typeof next['version'] === 'number' ? next['version'] : 0;
-      const currentVersion = typeof current['version'] === 'number' ? current['version'] : 0;
-      if (nextVersion !== currentVersion + 1) throw new PersonalStoreError(409, 'VERSION_CONFLICT', `Membership version must be ${currentVersion + 1}`);
       if (next['signerDeviceId'] !== device['deviceId']) throw new PersonalStoreError(403, 'SIGNER_MISMATCH', 'Membership signer must be the authenticated device');
       const signature = typeof next['signatureBase64'] === 'string' ? next['signatureBase64'] : '';
       if (!signature || !verifyPayload(str(device['authPubKeyPem']), canonicalMembershipPayload(next), signature)) {
         throw new PersonalStoreError(403, 'SIGNATURE_INVALID', 'Membership signature verification failed');
       }
       return withLock(`membership:${vaultId}`, async () => {
+        const current = await readMembership(vaultId);
+        if (current === undefined) throw new PersonalStoreError(404, 'VAULT_NOT_FOUND', 'Vault not found');
+        const nextVersion = typeof next['version'] === 'number' ? next['version'] : 0;
+        const currentVersion = typeof current['version'] === 'number' ? current['version'] : 0;
+        if (nextVersion !== currentVersion + 1) throw new PersonalStoreError(409, 'VERSION_CONFLICT', `Membership version must be ${currentVersion + 1}`);
+        if (next['vaultId'] !== current['vaultId']) throw new PersonalStoreError(400, 'VAULT_ID_MISMATCH', 'Vault id cannot change');
+        const nextKeyEpoch = typeof next['keyEpoch'] === 'number' ? next['keyEpoch'] : 0;
+        const currentKeyEpoch = typeof current['keyEpoch'] === 'number' ? current['keyEpoch'] : 0;
+        if (nextKeyEpoch < currentKeyEpoch) throw new PersonalStoreError(409, 'EPOCH_ROLLBACK', 'keyEpoch cannot decrease');
+        const currentRevoked = new Set(Array.isArray(current['revokedDeviceIds']) ? current['revokedDeviceIds'].map(String) : []);
+        const nextRevoked = new Set(Array.isArray(next['revokedDeviceIds']) ? next['revokedDeviceIds'].map(String) : []);
+        for (const id of currentRevoked) {
+          if (!nextRevoked.has(id)) throw new PersonalStoreError(409, 'REVOCATION_ROLLBACK', 'revokedDeviceIds must be a monotone superset');
+        }
+        const nextDevices = Array.isArray(next['activeDevices']) ? next['activeDevices'] as Record<string, unknown>[] : [];
+        const currentDevices = Array.isArray(current['activeDevices']) ? current['activeDevices'] as Record<string, unknown>[] : [];
+        const signerCurrent = currentDevices.find((entry) => entry['deviceId'] === device['deviceId']);
+        const signerNext = nextDevices.find((entry) => entry['deviceId'] === device['deviceId']);
+        if (!signerCurrent) throw new PersonalStoreError(403, 'SIGNER_NOT_MEMBER', 'Signer is not an active member of the current membership');
+        if (!signerNext) throw new PersonalStoreError(400, 'SIGNER_REMOVED', 'Membership cannot remove its own signer');
+        if (str(signerNext['authPubKeyPem']) !== str(signerCurrent['authPubKeyPem'])) {
+          throw new PersonalStoreError(400, 'KEY_CHANGE_FORBIDDEN', 'Active device auth keys cannot change');
+        }
+        for (const entry of nextDevices) {
+          const id = str(entry['deviceId']);
+          if (nextRevoked.has(id)) throw new PersonalStoreError(400, 'REVOKED_IN_ACTIVE', 'Active devices must not include revoked devices');
+          if (id !== deviceIdFromPublicKey(str(entry['authPubKeyPem']))) {
+            throw new PersonalStoreError(400, 'DEVICE_KEY_MISMATCH', 'Device id must derive from its auth public key');
+          }
+          const prior = currentDevices.find((item) => item['deviceId'] === id);
+          if (prior && str(prior['authPubKeyPem']) !== str(entry['authPubKeyPem'])) {
+            throw new PersonalStoreError(400, 'KEY_CHANGE_FORBIDDEN', 'Active device auth keys cannot change');
+          }
+        }
+        const currentSpaceKeys = isRecord(current['spaceKeys']) ? current['spaceKeys'] : {};
+        const nextSpaceKeys = isRecord(next['spaceKeys']) ? next['spaceKeys'] : {};
+        for (const [spaceId, entry] of Object.entries(nextSpaceKeys)) {
+          const priorEntry = isRecord(currentSpaceKeys[spaceId]) ? currentSpaceKeys[spaceId] : undefined;
+          if (!isRecord(entry) || !priorEntry) continue;
+          const nextEpoch = typeof entry['epoch'] === 'number' ? entry['epoch'] : 0;
+          const priorEpoch = typeof priorEntry['epoch'] === 'number' ? priorEntry['epoch'] : 0;
+          if (nextEpoch < priorEpoch) throw new PersonalStoreError(409, 'EPOCH_ROLLBACK', `Space ${spaceId} epoch cannot decrease`);
+        }
         await atomicWriteJson(join(vaultPaths(dataDir, vaultId).root, 'membership.json'), next);
         send(res, 200, { ok: true, version: nextVersion });
       });
@@ -322,6 +389,12 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
       const device = payload['device'];
       const deviceId = typeof device['deviceId'] === 'string' ? device['deviceId'] : '';
       if (!safeSegment(deviceId)) throw new PersonalStoreError(400, 'INVALID_BODY', 'Invalid device id');
+      const authPubKeyPem = typeof device['authPubKeyPem'] === 'string' ? device['authPubKeyPem'] : '';
+      const x25519Recipient = typeof device['x25519Recipient'] === 'string' ? device['x25519Recipient'] : '';
+      if (!authPubKeyPem || deviceId !== deviceIdFromPublicKey(authPubKeyPem)) {
+        throw new PersonalStoreError(400, 'DEVICE_KEY_MISMATCH', 'Device id must derive from its auth public key');
+      }
+      if (!x25519Recipient.startsWith('age1')) throw new PersonalStoreError(400, 'INVALID_BODY', 'Invalid x25519 recipient');
       const request = {
         vaultId,
         inviteId: inviteMatch[1],
@@ -330,8 +403,68 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
         submittedAt: new Date().toISOString(),
         status: 'pending',
       };
-      await atomicWriteJson(join(vaultPaths(dataDir, vaultId).joinRequests, `${deviceId}.json`), request);
-      return send(res, 200, { ok: true, request });
+      return withLock(`joinreq:${vaultId}:${deviceId}`, async () => {
+        await atomicWriteJson(join(vaultPaths(dataDir, vaultId).joinRequests, `${deviceId}.json`), request);
+        send(res, 200, { ok: true, request });
+      });
+    }
+    const joinReqMatch = /^join-requests\/([^/]+)\/(consume|release|withdraw)$/.exec(rest);
+    if (joinReqMatch && method === 'POST') {
+      const deviceId = decodeURIComponent(joinReqMatch[1]!);
+      const action = joinReqMatch[2]!;
+      const requestPath = join(vaultPaths(dataDir, vaultId).joinRequests, `${deviceId}.json`);
+      return withLock(`joinreq:${vaultId}:${deviceId}`, async () => {
+        const request = await readJsonFile(requestPath);
+        if (!isRecord(request)) throw new PersonalStoreError(404, 'REQUEST_NOT_FOUND', 'Join request not found');
+        if (action === 'withdraw') {
+          const device = isRecord(request['device']) ? request['device'] : {};
+          const timestamp = String(req.headers['x-timestamp'] ?? '');
+          const nonce = String(req.headers['x-nonce'] ?? '');
+          const signature = String(req.headers['x-signature'] ?? '');
+          if (!timestamp || !nonce || !signature) throw new PersonalStoreError(401, 'AUTH_REQUIRED', 'Missing authentication headers');
+          const canonical = authCanonicalString({
+            deviceId,
+            timestamp,
+            nonce,
+            method,
+            path: url.pathname,
+            bodySha256: sha256Hex(body),
+          });
+          if (!verifyPayload(str(device['authPubKeyPem']), canonical, signature)) {
+            throw new PersonalStoreError(403, 'SIGNATURE_INVALID', 'Withdraw signature verification failed');
+          }
+          await rm(requestPath, { force: true });
+          return send(res, 200, { ok: true });
+        }
+        const actor = await authenticate(req, vaultId, body);
+        void actor;
+        const invite = await readJsonFile(join(vaultPaths(dataDir, vaultId).root, `invite-${String(request['inviteId'])}.json`));
+        if (action === 'consume') {
+          if (request['status'] === 'consumed') return send(res, 200, { request, alreadyConsumed: true });
+          if (request['status'] !== 'pending') throw new PersonalStoreError(409, 'REQUEST_NOT_PENDING', `Request is ${String(request['status'])}`);
+          if (!isRecord(invite)) throw new PersonalStoreError(404, 'INVITE_NOT_FOUND', 'Invite not found');
+          if (invite['status'] === 'cancelled') throw new PersonalStoreError(409, 'INVITE_CANCELLED', 'Invite was cancelled');
+          if (invite['status'] === 'used') throw new PersonalStoreError(409, 'INVITE_USED', 'Invite already used');
+          if (Date.parse(String(invite['expiresAt'])) < Date.now()) throw new PersonalStoreError(410, 'INVITE_EXPIRED', 'Invite expired');
+          request['status'] = 'consumed';
+          request['consumedAt'] = new Date().toISOString();
+          invite['status'] = 'used';
+          invite['usedByDeviceId'] = deviceId;
+          await atomicWriteJson(requestPath, request);
+          await atomicWriteJson(join(vaultPaths(dataDir, vaultId).root, `invite-${String(request['inviteId'])}.json`), invite);
+          return send(res, 200, { request, alreadyConsumed: false });
+        }
+        if (request['status'] !== 'consumed') throw new PersonalStoreError(409, 'REQUEST_NOT_CONSUMED', 'Only consumed requests can be released');
+        request['status'] = 'pending';
+        delete request['consumedAt'];
+        if (isRecord(invite) && invite['status'] === 'used' && invite['usedByDeviceId'] === deviceId) {
+          invite['status'] = 'pending';
+          delete invite['usedByDeviceId'];
+          await atomicWriteJson(join(vaultPaths(dataDir, vaultId).root, `invite-${String(request['inviteId'])}.json`), invite);
+        }
+        await atomicWriteJson(requestPath, request);
+        return send(res, 200, { ok: true });
+      });
     }
     if (rest === 'join-requests' && method === 'GET') {
       await authenticate(req, vaultId, body);
@@ -360,6 +493,13 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
       const spaceDir = spacePaths(vaultId, decodeURIComponent(spaceMatch[1]!));
       return withLock(`space:${vaultId}:${spaceMatch[1]}`, async () => {
         await mkdir(spaceDir, { recursive: true });
+        const membership = await readMembership(vaultId);
+        const spaceKeys = isRecord(membership?.['spaceKeys']) ? membership['spaceKeys'] : {};
+        const spaceEntry = spaceKeys[decodeURIComponent(spaceMatch[1]!)];
+        if (!isRecord(spaceEntry)) throw new PersonalStoreError(404, 'SPACE_NOT_FOUND', 'Space is not part of this vault membership');
+        const payloadEpoch = typeof payload['epoch'] === 'number' ? payload['epoch'] : 0;
+        const membershipEpoch = typeof spaceEntry['epoch'] === 'number' ? spaceEntry['epoch'] : 0;
+        if (payloadEpoch !== membershipEpoch) throw new PersonalStoreError(409, 'EPOCH_STALE', `Space epoch is ${membershipEpoch}, payload epoch is ${payloadEpoch}`);
         const head = await readHead(spaceDir);
         const expected = typeof payload['expectedHeadSeq'] === 'number' ? payload['expectedHeadSeq'] : -1;
         if (expected !== head) throw new PersonalStoreError(409, 'STALE_HEAD', `Head is ${head}, expected ${expected}`);
@@ -415,20 +555,44 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
 
     const credMatch = /^credentials\/([^/]+)$/.exec(rest);
     if (credMatch && method === 'PUT') {
-      await authenticate(req, vaultId, body);
+      const device = await authenticate(req, vaultId, body);
       const credId = decodeURIComponent(credMatch[1]!);
       if (!safeSegment(credId)) throw new PersonalStoreError(400, 'INVALID_ID', 'Invalid credential id');
       const payload = json();
       if (!isRecord(payload) || !isRecord(payload['envelope'])) throw new PersonalStoreError(400, 'INVALID_BODY', 'envelope object required');
       return withLock(`cred:${vaultId}:${credId}`, async () => {
+        const meta = payload['meta'];
+        if (!isRecord(meta)) throw new PersonalStoreError(400, 'INVALID_BODY', 'meta object required');
+        if (meta['granterDeviceId'] !== device['deviceId']) {
+          throw new PersonalStoreError(403, 'GRANTER_MISMATCH', 'Grant meta must be authored by the authenticated device');
+        }
+        const grantVersion = typeof meta['grantVersion'] === 'number' ? meta['grantVersion'] : 0;
+        if (!Number.isInteger(grantVersion) || grantVersion < 1) throw new PersonalStoreError(400, 'INVALID_BODY', 'grantVersion must be a positive integer');
+        const innerCredentialId = typeof meta['credentialId'] === 'string' ? meta['credentialId'] : '';
+        if (innerCredentialId !== credId) throw new PersonalStoreError(400, 'CREDENTIAL_ID_MISMATCH', 'meta credentialId must match the path credential id');
+        const signature = typeof meta['granterSignatureBase64'] === 'string' ? meta['granterSignatureBase64'] : '';
+        const unsignedMeta: Record<string, unknown> = { ...meta };
+        delete unsignedMeta['granterSignatureBase64'];
+        if (!signature || !verifyPayload(str(device['authPubKeyPem']), stableStringify(unsignedMeta), signature)) {
+          throw new PersonalStoreError(403, 'GRANT_SIGNATURE_INVALID', 'Grant meta signature verification failed');
+        }
         await mkdir(vaultPaths(dataDir, vaultId).credentials, { recursive: true });
+        const credPath = join(vaultPaths(dataDir, vaultId).credentials, `${credId}.json`);
+        const existing = await readJsonFile(credPath);
+        if (isRecord(existing)) {
+          const existingMeta = isRecord(existing['meta']) ? existing['meta'] : {};
+          const existingVersion = typeof existingMeta['grantVersion'] === 'number' ? existingMeta['grantVersion'] : 0;
+          if (grantVersion < existingVersion) {
+            throw new PersonalStoreError(409, 'GRANT_VERSION_STALE', `grantVersion must be at least ${existingVersion}`);
+          }
+        }
         const record = {
           credentialId: credId,
           envelope: payload['envelope'],
-          meta: isRecord(payload['meta']) ? payload['meta'] : {},
+          meta,
           updatedAt: new Date().toISOString(),
         };
-        await atomicWriteJson(join(vaultPaths(dataDir, vaultId).credentials, `${credId}.json`), record);
+        await atomicWriteJson(credPath, record);
         send(res, 200, { ok: true });
       });
     }
@@ -462,10 +626,12 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
       if (!isRecord(payload)) throw new PersonalStoreError(400, 'INVALID_BODY', 'object body required');
       const commandId = typeof payload['commandId'] === 'string' && safeSegment(payload['commandId']) ? payload['commandId'] : undefined;
       if (!commandId) throw new PersonalStoreError(400, 'INVALID_BODY', 'commandId required');
+      if (typeof payload['payload'] !== 'object' || payload['payload'] === null) throw new PersonalStoreError(400, 'INVALID_BODY', 'payload ciphertext object required');
       const command = {
         commandId,
         vaultId,
-        ops: Array.isArray(payload['ops']) ? payload['ops'] : [],
+        spaceId: typeof payload['spaceId'] === 'string' ? payload['spaceId'] : '',
+        payload: payload['payload'],
         expiresAt: typeof payload['expiresAt'] === 'string' ? payload['expiresAt'] : new Date(Date.now() + 3600_000).toISOString(),
         createdBy: device['deviceId'],
         createdAt: new Date().toISOString(),
@@ -576,8 +742,15 @@ export async function startPersonalSyncStore(options: PersonalSyncStoreOptions):
         clearTimeout(waiter.timer);
         waiter.resolve();
       }
+      if (nonceFlushTimer !== undefined) {
+        clearTimeout(nonceFlushTimer);
+        nonceFlushTimer = undefined;
+        nonceFlushPending = atomicWriteJson(noncesPath, { entries: Object.fromEntries(nonces) }).catch(() => undefined);
+      }
       server.closeAllConnections?.();
-      server.close(() => resolve());
+      server.close(() => {
+        void (nonceFlushPending ?? Promise.resolve()).then(() => resolve());
+      });
       setTimeout(resolve, 2000).unref();
     }),
   };

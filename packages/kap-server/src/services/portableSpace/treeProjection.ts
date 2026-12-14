@@ -1,6 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import { parse, stringify } from 'smol-toml';
 import { extractPortableConfigLayer, type IConfigRegistry } from '@kiki/agent-core-v2';
+
+type RegistryView = Pick<IConfigRegistry, 'getSection'>;
 import { splitConfigCredentials, mergeConfigCredentials } from '@kiki/agent-core-v2/app/config/credentials';
 import type { PortableSpaceDomain, PortableSpaceExcludedItem, PortableSpaceFormat, PortableSpaceSecretMode } from '@kiki/protocol';
 import { safePortablePath } from './tarArchive';
@@ -49,7 +51,7 @@ export function encodeToml(data: Data): Buffer {
   return Buffer.from(stringify(data as Parameters<typeof stringify>[0]));
 }
 
-export function configProjection(raw: Data, registry?: IConfigRegistry, options?: { unknownSectionScope?: 'portable' | 'machine' }): { config: Data; credentials: Data } {
+export function configProjection(raw: Data, registry?: RegistryView, options?: { unknownSectionScope?: 'portable' | 'machine' }): { config: Data; credentials: Data } {
   const pool = object(raw['credentials']);
   const { config, credentials } = splitConfigCredentials(raw);
   delete config['credentials'];
@@ -162,6 +164,7 @@ export function domainForFile(path: string): PortableSpaceDomain | undefined {
     if (path === 'space-preferences.json') return 'appearance';
   }
   if (path.startsWith(RECIPE_STORE)) return 'recipes';
+  if (path.startsWith('personal-sync/supplements/') || path === 'personal-sync/on-demand.json') return 'instructions';
   switch (parts[0]) {
     case 'prompt': case 'prompts': case 'cognition': return 'instructions';
     case 'themes': return 'appearance';
@@ -179,7 +182,7 @@ export function putUnit(units: Units, domain: PortableSpaceDomain, key: string[]
 
 export function toUnitsWithExcluded(
   files: ReadonlyMap<string, Buffer>,
-  registry?: IConfigRegistry,
+  registry?: RegistryView,
   options?: { unknownSectionScope?: 'portable' | 'machine' },
 ): { units: Units; excluded: PortableSpaceExcludedItem[] } {
   const units: Units = new Map();
@@ -275,7 +278,7 @@ export function toUnitsWithExcluded(
   return { units, excluded };
 }
 
-export function toUnits(files: ReadonlyMap<string, Buffer>, registry?: IConfigRegistry, options?: { unknownSectionScope?: 'portable' | 'machine' }): Units {
+export function toUnits(files: ReadonlyMap<string, Buffer>, registry?: RegistryView, options?: { unknownSectionScope?: 'portable' | 'machine' }): Units {
   return toUnitsWithExcluded(files, registry, options).units;
 }
 

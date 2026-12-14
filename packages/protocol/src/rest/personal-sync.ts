@@ -114,11 +114,17 @@ export const personalSyncDeviceStatusSchema = /* @__PURE__ */ z.object({
 }).loose();
 export type PersonalSyncDeviceStatus = z.infer<typeof personalSyncDeviceStatusSchema>;
 
+export const personalSyncJoinPhaseSchema = /* @__PURE__ */ z.enum(['uninitialized', 'awaiting_approval', 'awaiting_confirm', 'joined']);
+export type PersonalSyncJoinPhase = z.infer<typeof personalSyncJoinPhaseSchema>;
+
 export const personalSyncStatusSchema = /* @__PURE__ */ z.object({
   vaultId: personalSyncVaultIdSchema.optional(),
   storeUrl: z.string().optional(),
   deviceId: personalSyncDeviceIdSchema.optional(),
   initialized: z.boolean(),
+  joinPhase: personalSyncJoinPhaseSchema.optional(),
+  pendingSasCode: z.string().max(16).optional(),
+  confirmedSpaces: z.array(personalSyncSpaceIdSchema).optional(),
   running: z.boolean(),
   devices: z.array(personalSyncDeviceStatusSchema),
   spaces: z.array(personalSyncSpaceStatusSchema),

@@ -15,12 +15,20 @@ import {
 import { errEnvelope, okEnvelope } from '../envelope';
 import { authenticatedAuthorization } from '../middleware/auth';
 import { matchesLocalOwner } from '../services/auth/localOwner';
-import type { PersonalSyncEngine } from '../services/personalSync/engine';
+import { PersonalSyncError, type PersonalSyncEngine } from '../services/personalSync/engine';
 
 const ROOT = '/api/personal-sync';
 const SMALL_BODY_LIMIT = 1024 * 1024;
 
 const idParam = z.object({ id: z.string().min(1).max(256) });
+
+function personalSyncErrorStatus(code: string): { status: number; business: number } {
+  if (code.endsWith('_NOT_FOUND') || code === 'CREDENTIAL_NOT_GRANTED') return { status: 404, business: 40401 };
+  if (code.endsWith('_REVOKED') || code.endsWith('_NOT_MEMBER') || code === 'CREDENTIAL_KIND_UNSUPPORTED' || code === 'SCOPE_CHANGED') return { status: 403, business: 40301 };
+  if (code === 'CONCURRENT_UPDATE' || code === 'RESOLUTION_NOT_APPLIED' || code === 'ALREADY_INITIALIZED' || code === 'NO_COMMON_BASE' || code === 'NOT_APPROVED' || code === 'NOT_JOINING' || code === 'NOT_PENDING') return { status: 409, business: 40901 };
+  if (code === 'SYNC_FAILED' || code === 'RELOAD_FAILED' || code === 'GRANT_META_UNREADABLE' || code === 'CREDENTIAL_FILE_UNREADABLE') return { status: 502, business: 50201 };
+  return { status: 400, business: 40001 };
+}
 
 /** Registers personal multi-device auto-sync operations under the local owner credential. */
 export function registerPersonalSyncRoutes(app: FastifyInstance, engine: PersonalSyncEngine, ownerToken: string): void {
@@ -34,6 +42,10 @@ export function registerPersonalSyncRoutes(app: FastifyInstance, engine: Persona
     } catch (error) {
       if (error instanceof z.ZodError) {
         return reply.code(400).send(errEnvelope(40001, `Invalid personal sync request: ${error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ').slice(0, 512)}`, request.id));
+      }
+      if (error instanceof PersonalSyncError) {
+        const mapped = personalSyncErrorStatus(error.code);
+        return reply.code(mapped.status).send(errEnvelope(mapped.business, `${error.code}: ${error.message.slice(0, 480)}`, request.id));
       }
       const message = error instanceof Error ? error.message : String(error);
       return reply.code(400).send(errEnvelope(40001, message.slice(0, 512), request.id));
@@ -58,7 +70,7 @@ export function registerPersonalSyncRoutes(app: FastifyInstance, engine: Persona
   post('join/status', z.object({}), async () => ({ approved: await engine.joinApproved() }));
   post('join/preview', z.object({}), async () => engine.joinPreview());
   post('join/confirm', z.object({}), async () => engine.joinConfirm());
-  post('approve', z.object({ deviceId: z.string().optional() }), async (body) => engine.approveJoin(body.deviceId));
+  post('approve', z.object({ deviceId: z.string().min(1) }), async (body) => engine.approveJoin(body.deviceId));
   post('devices/remove', z.object({ deviceId: z.string().min(1) }), async (body) => {
     await engine.removeDevice(body.deviceId);
     return { ok: true };

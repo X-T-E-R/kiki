@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { readdir, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parse as parseTomlText } from 'smol-toml';
@@ -8,7 +10,7 @@ import { missing, readBounded } from '../portableSpace/spaceFiles';
 export const PERSONAL_SYNC_ASSET_BUDGET_BYTES = 2 * 1024 * 1024;
 
 const SYNC_ROOT_FILES = ['AGENTS.md', 'SYSTEM.md'];
-const SYNC_DIRS = ['agents', 'personas', 'prompts', 'recipes', 'skills'];
+const SYNC_DIRS = ['agents', 'personas', 'prompts', 'recipes', 'skills', 'store/recipes'];
 const SKIP_SEGMENTS = /^(?:\.git|node_modules|\.tmp|dist|build)$/;
 
 export interface HomeScanResult {
@@ -105,10 +107,11 @@ export async function scanPersonalSyncHome(home: string, options?: { assetBudget
       continue;
     }
     if (info.size > budget) {
-      const { createHash } = await import('node:crypto');
       const bytes = await missing(readBounded(full));
       if (!bytes) continue;
-      assets.push({ path: rel, sha256: createHash('sha256').update(bytes).digest('hex'), sizeBytes: bytes.byteLength });
+      const hash = createHash('sha256');
+      for await (const chunk of createReadStream(full)) hash.update(chunk as Buffer);
+      assets.push({ path: rel, sha256: hash.digest('hex'), sizeBytes: info.size });
       continue;
     }
     const bytes = await missing(readBounded(full, budget));

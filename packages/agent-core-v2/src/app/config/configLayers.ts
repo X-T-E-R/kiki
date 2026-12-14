@@ -61,7 +61,7 @@ const MACHINE_ONLY_DOMAINS = new Set([
   'relay',
 ]);
 
-const MACHINE_KEY_PATTERN =
+export const MACHINE_KEY_PATTERN =
   /(?:^|_|-)(?:path|dir|root|bin|binary|executable|socket|port|host|hostname|listen|bind|address|cwd|home|gpu|cuda|metal|vulkan|hardware|device|display|workers|threads|heap|rss|memory_mb|driver|proxy|cert|key_file|identity_file)(?:$|_|-)/i;
 
 const SECRET_KEY_PATTERN =
@@ -177,7 +177,7 @@ export function classifyConfigSyncScope(
   return options?.unknownSectionScope ?? 'machine';
 }
 
-function isMachineSpecificStringValue(value: unknown, path: readonly string[] = []): boolean {
+export function isMachineSpecificStringValue(value: unknown, path: readonly string[] = []): boolean {
   if (typeof value !== 'string') return false;
   const trimmed = value.trim();
   if (/^(?:[A-Za-z]:[\\/]|\\\\|\/(?:Users|home|opt|var|etc|tmp|Volumes)\/)/.test(trimmed)) return true;

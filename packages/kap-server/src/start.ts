@@ -1831,6 +1831,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     memory: core.accessor.get(IMemoryStore),
     memoryScopes: core.accessor.get(IMemoryScopes),
     watchService: core.accessor.get(IHostFsWatchService),
+    configRegistry: core.accessor.get(IConfigRegistry),
     reloadLive: () => core.accessor.get(IConfigService).reload(),
     log: { warn: (message) => logger.warn(message), error: (message) => logger.error(message), info: (message) => logger.info(message) },
   });

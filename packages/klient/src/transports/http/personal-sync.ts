@@ -15,7 +15,7 @@ export function createPersonalSyncFacade(transport: HttpRestTransport): Personal
     joinStatus: () => post('join/status', {}),
     joinPreview: () => post('join/preview', {}),
     joinConfirm: () => post('join/confirm', {}),
-    approve: (input) => post('approve', input ?? {}),
+    approve: (input) => post('approve', input),
     removeDevice: (deviceId) => post('devices/remove', { deviceId }),
     syncNow: (spaceId) => post('syncNow', spaceId === undefined ? {} : { spaceId }),
     pause: (spaceId) => post('pause', { spaceId }),

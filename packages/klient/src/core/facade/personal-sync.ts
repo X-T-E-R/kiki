@@ -14,11 +14,11 @@ export interface PersonalSyncFacade {
   createInvite(): Promise<PersonalSyncInvite>;
   listJoinRequests(): Promise<{ requests: unknown[] }>;
   cancelInvite(inviteId: string): Promise<{ ok: boolean }>;
-  join(input: { joinUri: string; deviceLabel?: string }): Promise<{ deviceId: string; vaultId: string }>;
+  join(input: { joinUri: string; deviceLabel?: string }): Promise<{ deviceId: string; vaultId: string; sasConfirmCode?: string }>;
   joinStatus(): Promise<{ approved: boolean }>;
   joinPreview(): Promise<PersonalSyncJoinPreview>;
   joinConfirm(): Promise<{ spaceIds: string[] }>;
-  approve(input?: { deviceId?: string }): Promise<{ approved: string[] }>;
+  approve(input: { deviceId: string }): Promise<{ approved: string[]; sasConfirmCode?: string }>;
   removeDevice(deviceId: string): Promise<{ ok: boolean }>;
   syncNow(spaceId?: string): Promise<{ ok: boolean }>;
   pause(spaceId: string): Promise<{ ok: boolean }>;

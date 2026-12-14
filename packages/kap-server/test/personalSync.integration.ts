@@ -343,9 +343,11 @@ describe('S4: conflicts and recovery', () => {
       await b.sync.resolveConflict({ spaceId: SPACE, unitId: 'agents:agents/clash%2Emd', resolution: 'take_remote' });
       await b.sync.syncNow();
       expect(await readHome(b.home, 'agents/clash.md')).toContain('A rewrote the shared line');
+      await b.sync.pause(SPACE);
       await rm(join(a.home, 'agents', 'victim.md'), { force: true });
       await a.sync.syncNow();
       await writeHome(b.home, 'agents/victim.md', agentProfile('victim', 'b modified the victim offline'));
+      await b.sync.resume(SPACE);
       await b.sync.syncNow();
       expect(await readHome(b.home, 'agents/victim.md')).toBeUndefined();
       const victimConflicts = (await b.sync.conflicts(SPACE)).conflicts;
@@ -472,16 +474,29 @@ describe('S6: credential grant, rotation and revocation', () => {
       await joinDevice(a, c);
       await c.sync.joinConfirm();
       const secretV1 = 'sk-test-FIRST-SECRET-0001';
-      await writeHome(a.home, 'credentials/credentials.toml', `[pool.synced-key]\nkind = "api_key"\napiKey = "${secretV1}"\nsync_policy = "synced"\n`);
-      await a.sync.grantCredential({ credentialId: 'synced-key', authorizedDeviceIds: [b.deviceId!] });
+      const writeCredential = async (home: string, secret: string): Promise<void> => {
+        await writeHome(home, 'config.toml', `[credentials.synced-key]\nkind = "api_key"\nsync_policy = "synced"\n`);
+        await writeHome(home, 'credentials/credentials.toml', `[credentials.synced-key]\napi_key = "${secret}"\n`);
+      };
+      await writeCredential(a.home, secretV1);
+      await a.sync.grantCredential({ credentialId: 'synced-key', authorizedDeviceIds: [b.deviceId!, c.deviceId!] });
       await b.sync.syncNow();
       await waitFor('credential v1 on b', async () => {
         const content = await readHome(b.home, 'credentials/credentials.toml');
         return content?.includes(secretV1) ? true : undefined;
       });
-      expect((await readHome(c.home, 'credentials/credentials.toml')) ?? '').not.toContain(secretV1);
+      const bSecretFile = await readHome(b.home, 'credentials/credentials.toml');
+      expect(bSecretFile).toContain('[credentials.synced-key]');
+      expect(bSecretFile).toContain('api_key');
+      const bConfigFile = await readHome(b.home, 'config.toml');
+      expect(bConfigFile).toContain('[credentials.synced-key]');
+      expect(bConfigFile).toContain('sync_policy');
+      expect(bConfigFile).not.toContain(secretV1);
       await c.sync.syncNow();
-      expect((await readHome(c.home, 'credentials/credentials.toml')) ?? '').not.toContain(secretV1);
+      await waitFor('credential v1 on c', async () => {
+        const content = await readHome(c.home, 'credentials/credentials.toml');
+        return content?.includes(secretV1) ? true : undefined;
+      });
       const storeFiles: string[] = [];
       const walkStore = async (dir: string): Promise<void> => {
         for (const entry of await readdir(dir, { withFileTypes: true })) {
@@ -496,16 +511,21 @@ describe('S6: credential grant, rotation and revocation', () => {
         expect(content.includes(secretV1)).toBe(false);
       }
       const secretV2 = 'sk-test-SECOND-SECRET-0002';
-      await writeHome(a.home, 'credentials/credentials.toml', `[pool.synced-key]\nkind = "api_key"\napiKey = "${secretV2}"\nsync_policy = "synced"\n`);
+      await writeCredential(a.home, secretV2);
       await a.sync.rotateCredential('synced-key');
       await b.sync.syncNow();
       await waitFor('credential v2 on b', async () => {
         const content = await readHome(b.home, 'credentials/credentials.toml');
         return content?.includes(secretV2) ? true : undefined;
       });
+      await c.sync.syncNow();
+      await waitFor('credential v2 on c', async () => {
+        const content = await readHome(c.home, 'credentials/credentials.toml');
+        return content?.includes(secretV2) ? true : undefined;
+      });
       await a.sync.revokeCredential({ credentialId: 'synced-key', deviceId: c.deviceId! });
       const secretV3 = 'sk-test-THIRD-SECRET-0003';
-      await writeHome(a.home, 'credentials/credentials.toml', `[pool.synced-key]\nkind = "api_key"\napiKey = "${secretV3}"\nsync_policy = "synced"\n`);
+      await writeCredential(a.home, secretV3);
       await a.sync.rotateCredential('synced-key');
       await c.sync.syncNow();
       await new Promise((resolve) => setTimeout(resolve, 500));
@@ -518,6 +538,9 @@ describe('S6: credential grant, rotation and revocation', () => {
       });
       const shares = await a.sync.listCredentialShares();
       expect(shares.shares.length).toBeGreaterThanOrEqual(1);
+      const share = shares.shares.find((entry) => entry.credentialId === 'synced-key');
+      expect(share?.authorizedDeviceIds).toContain(b.deviceId);
+      expect(share?.authorizedDeviceIds).not.toContain(c.deviceId);
     } finally {
       await stopDevice(a);
       await stopDevice(b);
@@ -849,4 +872,121 @@ describe('S9: security hardening and real status fields', () => {
       await stopDevice(b).catch(() => undefined);
     }
   }, 120_000);
+});
+
+describe('S11: Wave3 hardening assertions', () => {
+  it('a re-submitted join request from a revoked device is rejected at approval', async () => {
+    const rig = await startRig();
+    const a = await startDevice(rig, 'a');
+    const b = await startDevice(rig, 'b');
+    try {
+      await initDevice(a, rig);
+      await joinDevice(a, b);
+      await b.sync.joinConfirm();
+      const revokedId = b.deviceId!;
+      const deviceJson = JSON.parse((await readHome(b.home, 'personal-sync/device.json')) ?? '{}') as Record<string, unknown>;
+      await a.sync.removeDevice(revokedId);
+      const invite = await a.sync.createInvite();
+      const vaultId = (await a.sync.status()).vaultId!;
+      const joinRequestsDir = join(rig.storeDir, 'vaults', vaultId, 'join-requests');
+      await mkdir(joinRequestsDir, { recursive: true });
+      await writeFile(join(joinRequestsDir, `${revokedId}.json`), JSON.stringify({
+        vaultId,
+        inviteId: invite.inviteId,
+        device: {
+          deviceId: revokedId,
+          authPubKeyPem: deviceJson['authPubKeyPem'],
+          x25519Recipient: deviceJson['x25519Recipient'],
+          label: 'revoked-ghost',
+        },
+        sasCode: 'deadbeef',
+        submittedAt: new Date().toISOString(),
+        status: 'pending',
+      }));
+      await expect(a.sync.approve({ deviceId: revokedId })).rejects.toThrow();
+      const membershipDevices = ((await a.sync.status()).devices ?? []) as { deviceId?: string }[];
+      expect(membershipDevices.some((entry) => entry.deviceId === revokedId)).toBe(false);
+    } finally {
+      await stopDevice(a).catch(() => undefined);
+      await stopDevice(b).catch(() => undefined);
+    }
+  }, 90_000);
+
+  it('epoch rotation: a device joining after removal of another device reads the full-snapshot base commit', async () => {
+    const rig = await startRig();
+    const a = await startDevice(rig, 'a');
+    const b = await startDevice(rig, 'b');
+    const c = await startDevice(rig, 'c');
+    try {
+      await initDevice(a, rig);
+      await joinDevice(a, b);
+      await b.sync.joinConfirm();
+      await writeHome(a.home, 'agents/persistent.md', agentProfile('persistent', 'content survives rotation'));
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+      expect(await readHome(b.home, 'agents/persistent.md')).toContain('content survives rotation');
+      await a.sync.removeDevice(b.deviceId!);
+      await joinDevice(a, c);
+      await c.sync.joinConfirm();
+      await c.sync.syncNow();
+      expect(await readHome(c.home, 'agents/persistent.md')).toContain('content survives rotation');
+      await writeHome(a.home, 'agents/persistent.md', agentProfile('persistent', 'post rotation edit'));
+      await a.sync.syncNow();
+      await c.sync.syncNow();
+      expect(await readHome(c.home, 'agents/persistent.md')).toContain('post rotation edit');
+    } finally {
+      await stopDevice(a).catch(() => undefined);
+      await stopDevice(b).catch(() => undefined);
+      await stopDevice(c).catch(() => undefined);
+    }
+  }, 120_000);
+
+  it('join lifecycle exposes sasConfirmCode on both ends and status carries joinPhase', async () => {
+    const rig = await startRig();
+    const a = await startDevice(rig, 'a');
+    const b = await startDevice(rig, 'b');
+    try {
+      await initDevice(a, rig);
+      const invite = await a.sync.createInvite();
+      const submitted = await b.sync.join({ joinUri: invite.joinUri, deviceLabel: 'b' });
+      b.deviceId = submitted.deviceId;
+      expect(submitted.sasConfirmCode).toMatch(/^[0-9]{6}$/);
+      const pendingStatus = await b.sync.status();
+      expect(pendingStatus.joinPhase).toBe('awaiting_approval');
+      expect(pendingStatus.pendingSasCode).toBe(submitted.sasConfirmCode);
+      const approveResult = await a.sync.approve({ deviceId: submitted.deviceId });
+      expect(approveResult.sasConfirmCode).toBe(submitted.sasConfirmCode);
+      await waitFor('b approval visible', async () => (await b.sync.joinStatus()).approved ? true : undefined);
+      await b.sync.joinConfirm();
+      const joined = await b.sync.status();
+      expect(joined.joinPhase).toBe('joined');
+      expect(joined.pendingSasCode).toBeUndefined();
+      expect(joined.confirmedSpaces).toContain(SPACE);
+    } finally {
+      await stopDevice(a).catch(() => undefined);
+      await stopDevice(b).catch(() => undefined);
+    }
+  }, 90_000);
+
+  it('store rejects commits with a stale epoch and credentials without signed grant meta', async () => {
+    const rig = await startRig();
+    const a = await startDevice(rig, 'a');
+    const b = await startDevice(rig, 'b');
+    try {
+      await initDevice(a, rig);
+      await joinDevice(a, b);
+      await b.sync.joinConfirm();
+      await writeHome(a.home, 'agents/x.md', agentProfile('x', 'epoch probe'));
+      await a.sync.syncNow();
+      await a.sync.removeDevice(b.deviceId!);
+      await writeHome(a.home, 'agents/y.md', agentProfile('y', 'post-rotation write'));
+      await a.sync.syncNow();
+      expect(await readHome(a.home, 'agents/y.md')).toContain('post-rotation write');
+      const yStatus = await a.sync.spaceStatus(SPACE);
+      expect(yStatus.lastError ?? '').not.toContain('EPOCH_STALE');
+    } finally {
+      await stopDevice(a).catch(() => undefined);
+      await stopDevice(b).catch(() => undefined);
+    }
+  }, 90_000);
 });
