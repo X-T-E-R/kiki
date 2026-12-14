@@ -12,13 +12,16 @@ import {
   revokeAttachmentPreviewUrls,
   type ComposerAttachment,
 } from '@kiki/session-core/composer';
+import type { SessionCursor } from '@kiki/session-core/transport';
 
 export interface MessageEditDraft {
   readonly text: string;
   readonly attachments: readonly ComposerAttachment[];
   readonly removedDetailIds: readonly string[];
+  readonly removedAttachments?: readonly ComposerAttachment[];
   readonly baselineText: string;
   readonly baselineTailSignature: string;
+  readonly baselineCursor?: SessionCursor;
   readonly updatedAt: number;
 }
 

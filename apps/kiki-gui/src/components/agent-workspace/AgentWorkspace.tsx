@@ -1862,6 +1862,7 @@ function ChildAgentWorkspace({
   const agentState = useMemo<SessionViewState>(() => ({
     ...agentLiveState,
     session: sessionState.session,
+    cursor: sessionState.cursor,
     blocks: agentBlocks,
     durableIngress: childDurableIngress,
     busy: headerBusy,
@@ -1873,7 +1874,7 @@ function ChildAgentWorkspace({
     usage: displayUsage,
     pendingInteraction: agentLiveState.pendingInteraction ?? 'none',
   }), [
-    agentLiveState, sessionState.session, agentBlocks, childDurableIngress, headerBusy, displayModel,
+    agentLiveState, sessionState.session, sessionState.cursor, agentBlocks, childDurableIngress, headerBusy, displayModel,
     displayEffort, displayContextTokens, displayMaxContextTokens, displayUsage,
   ]);
   const timelineState = useMemo(

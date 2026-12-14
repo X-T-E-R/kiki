@@ -1435,4 +1435,81 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
     expect(readLayoutPreferences().sidebarMode).toBe('sessions');
     expect(document.querySelector(`[data-rail-space="space:${CTF_SPACE_ID}"]`)?.getAttribute('aria-current')).toBe('page');
   }, 30_000);
+
+  it.each(['local:main', 'local:h-removed-sibling'] as const)(
+    'clamps stale stored spaceScope (%s) to the isolated child root so its rail tile and sessions stay visible (S1)',
+    async (staleScope) => {
+      const CTF_SPACE_ID = 'h-ctf';
+      const CTF_SESSION = makeSession({
+        id: 'session-ctf-1',
+        title: 'CTF Binary Exploit Lab',
+        workspace_id: 'ws-ctf',
+      });
+
+      localStorage.clear();
+      sessionStorage.clear();
+      resetLayoutPreferencesForTests();
+      configureSpaceStorage({ homeId: CTF_SPACE_ID, name: 'CTF', color: '#8a5a44' });
+      writeLayoutPreferences({ spaceScope: staleScope });
+      localStorage.setItem('kiki.connection', JSON.stringify({ url: LOCAL_ENDPOINT, token: LOCAL_TOKEN }));
+
+      const server = createFakeServer({
+        isolatedSpace: {
+          id: CTF_SPACE_ID,
+          name: 'CTF',
+          color: '#8a5a44',
+          path: 'D:/Spaces/ctf',
+          sessions: [CTF_SESSION],
+          workspaces: [{ id: 'ws-ctf', name: 'CTF', root: 'D:/Spaces/ctf', pinned: false }],
+        },
+      });
+      globalThis.WebSocket = MockWebSocket as unknown as typeof WebSocket;
+      globalThis.fetch = server.fetchImpl;
+
+      const desktopHost = {
+        ...browserHost,
+        activeSpace: async () => ({ homeId: CTF_SPACE_ID, name: 'CTF', color: '#8a5a44' }),
+        readMainFleet: vi.fn(async () => ({ mainHomeId: 'main' as const, remoteConnections: REMOTE_CONNECTIONS })),
+        spaceStatuses: async () => [],
+      } as unknown as HostAdapter;
+
+      container = document.createElement('div');
+      document.body.append(container);
+      root = createRoot(container);
+      router = createMemoryRouter(
+        [{ path: '*', element: <NavScopeBoundary><App /></NavScopeBoundary> }],
+        { initialEntries: ['/new'] },
+      );
+
+      await act(async () => {
+        root!.render(
+          <HostProvider host={desktopHost}>
+            <I18nProvider>
+              <ConnectionProvider>
+                <RouterProvider router={router!} />
+              </ConnectionProvider>
+            </I18nProvider>
+          </HostProvider>,
+        );
+      });
+      await settle(16);
+      for (
+        let attempt = 0;
+        attempt < 40 && (!document.querySelector('[data-app-rail]') || !document.querySelector('[data-session-row="session-ctf-1"]'));
+        attempt += 1
+      ) {
+        await settle(4);
+      }
+
+      expect(document.querySelector('[data-rail-space="all"]')).toBeNull();
+      expect(document.querySelector('[data-rail-space="local:main"]')).toBeNull();
+      expect(document.querySelector(`[data-rail-space="space:${CTF_SPACE_ID}"]`)?.getAttribute('aria-current')).toBe('page');
+      const sidebar = document.querySelector<HTMLElement>('[data-session-sidebar]');
+      expect(sidebar).not.toBeNull();
+      expect(sidebar!.textContent).toContain('CTF');
+      expect(sidebar!.textContent).toContain('CTF Binary Exploit Lab');
+      expect(document.querySelector('[data-session-row="session-ctf-1"]')).not.toBeNull();
+    },
+    30_000,
+  );
 });

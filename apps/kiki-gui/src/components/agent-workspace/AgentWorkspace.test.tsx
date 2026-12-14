@@ -4902,13 +4902,18 @@ it('edits the branch queue in shared order, survives window blur, and releases i
   expect(setQueuedTiming).toHaveBeenCalledWith('p1', 'tasks_done', 'child');
   const edit = '[data-queue-item="p1"] [aria-label="Edit queued prompt"]';
   await click(edit);
-  expect(holdQueued).toHaveBeenCalledWith('p1', true, 'child');
+  expect(holdQueued).toHaveBeenCalledWith('p1', true, 'child', expect.any(String));
+  const firstHoldOwner = holdQueued.mock.calls.at(-1)?.[3] as string;
+  expect(firstHoldOwner.length).toBeGreaterThan(0);
   await typeText(composerInput(dock), 'revised');
   await act(async () => { composerInput(dock).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
   await settle();
-  expect(replaceQueued).toHaveBeenCalledWith('p1', 'revised', [], undefined, 'child');
-  expect(holdQueued).toHaveBeenLastCalledWith('p1', false, 'child');
+  expect(replaceQueued).toHaveBeenCalledWith('p1', 'revised', [], undefined, 'child', undefined);
+  expect(holdQueued).toHaveBeenLastCalledWith('p1', false, 'child', firstHoldOwner);
   await click(edit);
+  const secondHoldOwner = holdQueued.mock.calls.at(-1)?.[3] as string;
+  expect(secondHoldOwner.length).toBeGreaterThan(0);
+  expect(secondHoldOwner).not.toBe(firstHoldOwner);
   await typeText(composerInput(dock), 'keep across blur');
   const holdCallsBeforeBlur = holdQueued.mock.calls.length;
   await act(async () => { window.dispatchEvent(new Event('blur')); });
@@ -4916,7 +4921,7 @@ it('edits the branch queue in shared order, survives window blur, and releases i
   expect(composerInput(dock).value).toBe('keep across blur');
   await renderWorkspace({ ...props, transcriptVisible: false });
   await settle();
-  expect(holdQueued).toHaveBeenLastCalledWith('p1', false, 'child');
+  expect(holdQueued).toHaveBeenLastCalledWith('p1', false, 'child', secondHoldOwner);
   expect(dock.querySelector('[data-composer-input]')).not.toBeNull();
 });
 
@@ -4949,9 +4954,11 @@ it('wires branch rewrites and failed-turn retry to the branch agent without fork
   harness.readMedia.mockRejectedValue(new Error('HTTP 413'));
   const attachments = await actions.loadEditAttachments!(original, new AbortController().signal);
   expect(harness.readMedia).toHaveBeenCalledWith('session', `blobref:child:${hash}`, expect.objectContaining({ mediaType: 'image/png' }));
-  await actions.onEditMessage(original, 'still attached', attachments);
+  await actions.onEditMessage(original, 'still attached', attachments, undefined, { seq: 9, epoch: 'epoch-branch' });
   expect(editMessage).toHaveBeenCalledExactlyOnceWith('message-own', expect.objectContaining({
-    agentId: 'child', content: expect.arrayContaining([expect.objectContaining({ type: 'image', source: { kind: 'url', url: `blobref:image/png;${hash}` } })]),
+    agentId: 'child',
+    expectedCursor: { seq: 9, epoch: 'epoch-branch' },
+    content: expect.arrayContaining([expect.objectContaining({ type: 'image', source: { kind: 'url', url: `blobref:image/png;${hash}` } })]),
   }));
   actions.onRegenerate(reply);
   await settle();
@@ -5004,8 +5011,57 @@ it.each(['complete', 'failed', 'unmounted', 'replaced'])('removes a queued image
     else if (outcome === 'replaced') read.resolve([{ type: 'text', text: body }, { type: 'image', name: 'fresh.png', source: { kind: 'url', url: 'https://example.test/fresh.png' } }]);
     else read.resolve([{ type: 'text', text: body }, image]);
   });
-  if (outcome === 'complete') expect(replaceQueued).toHaveBeenCalledExactlyOnceWith('p1', body, [], undefined, 'child');
+  if (outcome === 'complete') expect(replaceQueued).toHaveBeenCalledExactlyOnceWith('p1', body, [], undefined, 'child', undefined);
   else expect(replaceQueued).not.toHaveBeenCalled();
+});
+
+it('forwards expectedRevision on branch queue edit save and quick attachment delete, and preserves draft on conflict (Q1/Q2)', async () => {
+  const forest = testForest('running', true, { isBranch: true, executorId: 'native' });
+  const image = { type: 'image', name: 'branch-shot.png', source: { kind: 'url', url: 'https://example.test/branch-shot.png' } } as const;
+  const content: readonly import('@kiki/protocol').MessageContent[] = [{ type: 'text', text: 'branch queued' }, image];
+  let liveRevision = 5;
+  const holdQueued = vi.fn().mockResolvedValue(true);
+  const replaceQueued = vi.fn(async (...args: unknown[]) => {
+    const expectedRevision = args[5] as number | undefined;
+    if (expectedRevision !== liveRevision) throw new Error('Queued prompt revision mismatch');
+    liveRevision += 1;
+  });
+  const readQueuedPromptContent = vi.fn(async () => content);
+  const state = {
+    ...createViewState('session'),
+    loaded: true,
+    transcriptReady: true,
+    busy: true,
+    queuedPromptIds: ['p1'],
+    queuedPromptMeta: {
+      p1: { appendTiming: 'agent_idle' as const, revision: 5, content: [...content] },
+    },
+  };
+  const controller = Object.assign(controllerStub({ forest, agentStates: { child: state } }), {
+    holdQueued,
+    replaceQueued,
+    readQueuedPromptContent,
+    beginContentRead: () => ({ release: vi.fn(), retry: vi.fn() }),
+  });
+  await renderWorkspace({ controller, forest, embedded: true });
+  await settle();
+
+  // Quick attachment delete on branch passes agentId='child' and expectedRevision=5.
+  await clickQueued('[aria-label="Remove branch-shot.png"]');
+  expect(replaceQueued).toHaveBeenNthCalledWith(1, 'p1', 'branch queued', [], undefined, 'child', 5);
+
+  // Concurrent revision bump before save rejects stale branch edit (expectedRevision=5) and preserves draft.
+  await clickQueued('[aria-label="Edit queued prompt"]');
+  const holdOwner = holdQueued.mock.calls.at(-1)?.[3] as string;
+  expect(holdQueued).toHaveBeenLastCalledWith('p1', true, 'child', holdOwner);
+  expect(typeof holdOwner).toBe('string');
+  expect(holdOwner.length).toBeGreaterThan(0);
+  await typeText(composerInput(dock), 'branch conflicted draft');
+  await act(async () => { composerInput(dock).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); });
+  await settle();
+  expect(replaceQueued).toHaveBeenNthCalledWith(2, 'p1', 'branch conflicted draft', [image], undefined, 'child', 5);
+  expect(composerInput(dock).value).toBe('branch conflicted draft');
+  expect(holdQueued).toHaveBeenLastCalledWith('p1', true, 'child', holdOwner);
 });
 
 async function submitBranch(text: string) {

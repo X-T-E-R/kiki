@@ -496,6 +496,34 @@ describe('AppRail Zone 2 5-tone remote dots & Zone 3 plugin rail slots (real sea
     expect(selfTile?.getAttribute('aria-current')).toBe('page');
   });
 
+  it.each(['local:main', 'local:h-removed-sibling'] as const)(
+    'clamps stale persisted spaceScope (%s) onto the isolated self tile in AppRail (S1)',
+    async (staleScope) => {
+      localStorage.clear();
+      localStorage.setItem('kiki.locale', 'zh');
+      configureSpaceStorage({ homeId: 'h-ctf', name: 'CTF', color: '#8a5a44' });
+      resetLayoutPreferencesForTests();
+      writeLayoutPreferences({ spaceScope: staleScope });
+      const desktopHost = {
+        ...browserHost,
+        kind: 'electron',
+        readMainFleet: vi.fn(async () => ({ mainHomeId: 'main' as const, remoteConnections: [] })),
+      } as unknown as HostAdapter;
+
+      const { container } = await mountRail({
+        initialEntry: '/new',
+        localSpaces: [{ id: 'h-ctf', name: 'CTF', color: '#8a5a44', path: 'D:/Spaces/ctf' }],
+        hostOverride: desktopHost,
+        localSpaceKey: 'h-ctf',
+        metaCurrentSpaceId: 'h-ctf',
+      });
+
+      expect(container.querySelector('[data-rail-space="all"]')).toBeNull();
+      expect(container.querySelector('[data-rail-space="local:main"]')).toBeNull();
+      expect(container.querySelector('[data-rail-space="space:h-ctf"]')?.getAttribute('aria-current')).toBe('page');
+    },
+  );
+
   it('anchors a registered child window on itself by default and synthesizes self even if /homes omits it', async () => {
     localStorage.clear();
     localStorage.setItem('kiki.locale', 'zh');

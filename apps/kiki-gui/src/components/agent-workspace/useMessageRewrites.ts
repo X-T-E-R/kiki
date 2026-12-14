@@ -1,6 +1,7 @@
 import { useCallback, useMemo } from 'react';
 import { isUndoAnchorOrigin } from '@kiki/transcript';
 import { assistantMessageIdFromBlock, MAIN_AGENT_ID, type AssistantBlock, type SessionController, type SessionViewState, type UserBlock } from '@kiki/session-core/session';
+import type { SessionCursor } from '@kiki/session-core/transport';
 import { sessionActionErrorText } from '@kiki/session-core/commands';
 import {
   buildPromptContent,
@@ -198,11 +199,17 @@ export function useMessageRewritesWithClient(
   }, [agentId, client, sessionId, t]);
 
   const handleEditMessage = useCallback(
-    async (block: UserBlock, text: string, editedAttachments: readonly ComposerAttachment[] = [], presentation?: import('@kiki/transcript').TextPresentation) => {
+    async (
+      block: UserBlock,
+      text: string,
+      editedAttachments: readonly ComposerAttachment[] = [],
+      presentation?: import('@kiki/transcript').TextPresentation,
+      expectedCursor?: SessionCursor,
+    ) => {
       if (controller === null || !canRewrite(block) || block.userMessageId === undefined) return;
       const content = buildPromptContent(text, editedAttachments, presentation);
       if (content === null) return;
-      await controller.editMessage(block.userMessageId, { agentId, text, content });
+      await controller.editMessage(block.userMessageId, { agentId, text, content, expectedCursor });
     },
     [agentId, canRewrite, controller],
   );

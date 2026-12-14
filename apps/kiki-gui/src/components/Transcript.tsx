@@ -102,7 +102,7 @@ import type { TimelineOffshootItem } from './fork/forkLineageModel';
 import { useActiveTranscriptMedia } from './ActiveTranscriptMediaPill';
 
 import type { I18nKey } from '@kiki/session-core/i18n';
-import { API_CODES, isSessionLockedMessage } from '@kiki/session-core/transport';
+import { API_CODES, isSessionLockedMessage, type SessionCursor } from '@kiki/session-core/transport';
 import {
   getAnnotationOverride,
   writeAnnotationOverride,
@@ -420,7 +420,13 @@ export interface TranscriptRowActions {
   disabled: boolean;
   /** Specific reason mutating actions are disabled (busy vs resyncing vs pending interaction vs background work). */
   disabledReason?: string;
-  onEditMessage: (block: UserBlock, text: string, attachments?: readonly ComposerAttachment[], presentation?: TextPresentation) => void | Promise<void>;
+  onEditMessage: (
+    block: UserBlock,
+    text: string,
+    attachments?: readonly ComposerAttachment[],
+    presentation?: TextPresentation,
+    expectedCursor?: SessionCursor,
+  ) => void | Promise<void>;
   loadEditAttachments?: (block: UserBlock, signal: AbortSignal) => Promise<readonly ComposerAttachment[]>;
   onRegenerate: (block: AssistantBlock) => void;
   canRewrite?: (block: UserBlock | AssistantBlock) => boolean;
@@ -6081,6 +6087,7 @@ const TranscriptBody = memo(function TranscriptBody({
       register={registerEditingBlock}
       scopeKey={editingScopeKey}
       tailSignature={tailSignature}
+      sessionCursor={state.cursor}
     >
     <TranscriptAnnotationsContext.Provider value={annotationStore}>
     <AgentRefResolutionProvider value={agentRefResolution}>

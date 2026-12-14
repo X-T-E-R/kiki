@@ -1012,8 +1012,7 @@ export function AppRail({
       restoredLens === ALL_SPACE_SCOPE || (restoredKey !== undefined && validSpaceKeys.has(restoredKey))
         ? restoredLens
         : ALL_SPACE_SCOPE;
-    const effectiveLens =
-      isIsolatedSingleSpace && validLens === ALL_SPACE_SCOPE ? rootSpaceScope : validLens;
+    const effectiveLens = isIsolatedSingleSpace ? rootSpaceScope : validLens;
     const fallbackHref =
       effectiveLens === ALL_SPACE_SCOPE
         ? resolveAllConversationHref()

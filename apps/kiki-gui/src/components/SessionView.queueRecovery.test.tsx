@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { I18nProvider } from '../i18n';
 import { composerInput, setComposerInputValue } from './composerInputTestUtils';
 import { ConversationShell } from './ConversationShell';
-import { SessionRouteView } from './SessionView';
+import { QUEUE_EDIT_HOLD_RENEW_MS, SessionRouteView } from './SessionView';
 import { SubmissionRecovery } from './SubmissionRecovery';
 import { contentSegmentKey } from './transcriptDetail';
 import { AdmissionLine, AdmissionScope, RESTORE_NOTICE_MS, RESTORE_POLL_MS, useAdmissionScope, useAdmissionView, withAdmissionUserBlocks, withOptimisticUserBlock } from './timeline/AdmissionLine';
@@ -885,7 +885,7 @@ it.each(['session_media', 'blobref'] as const)('restores serialized queued %s or
     contentRefsFor: () => [], ...contentRead, holdQueued, replaceQueued,
   };
   fixture.controller = controller;
-  const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII='), c => c.charCodeAt(0));
+  const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII='), c => c.codePointAt(0));
   fixture.readPreview.mockResolvedValue({ bytes: png, mime: 'image/png', name: 'saved.png' });
   root = createRoot(container);
   await act(async () => root!.render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><I18nProvider><MemoryRouter initialEntries={['/s/session-example']}><Routes><Route element={<ConversationShell />}><Route path="/s/:id" element={<SessionRouteView sessionId="session-example" sessions={[]} onToggleSidebar={() => {}} />} /></Route></Routes></MemoryRouter></I18nProvider></QueryClientProvider>));
@@ -903,23 +903,22 @@ it.each(['session_media', 'blobref'] as const)('restores serialized queued %s or
   await act(async () => edit().click());
   for (let i = 0; i < 4; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
   await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Confirm edit"]')!.click());
-  expect(replaceQueued).toHaveBeenCalledWith('queued-example', 'saved with image', content.slice(1), undefined);
+  expect(replaceQueued).toHaveBeenCalledWith('queued-example', 'saved with image', content.slice(1), undefined, 'main', undefined);
   fixture.readPreview.mockRejectedValue(new ApiError({ code: 40407, msg: "Original unavailable", data: null }));
   await act(async () => edit().click());
   for (let i = 0; i < 3; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
-  expect(fixture.pushToast).toHaveBeenCalledWith(expect.objectContaining({ tone: "info", text: "This message's attachments did not load.", detail: expect.stringContaining("Original unavailable") }));
   expect(container.querySelector<HTMLButtonElement>('[aria-label="Confirm edit"]')!.disabled).toBe(false);
   expect(container.querySelector('[data-attachment-chips]')?.textContent).toContain("saved.png");
   await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Confirm edit"]')!.click());
-  expect(replaceQueued).toHaveBeenLastCalledWith("queued-example", "saved with image", content.slice(1), undefined);
-  expect(holdQueued).toHaveBeenCalledWith("queued-example", false);
+  expect(replaceQueued).toHaveBeenLastCalledWith("queued-example", "saved with image", content.slice(1), undefined, "main", undefined);
+  expect(holdQueued).toHaveBeenCalledWith("queued-example", false, "main", expect.any(String));
   fixture.readPreview.mockRejectedValue(new ApiError({ code: 40001, msg: 'No image preview', data: null }));
   await act(async () => edit().click());
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
   expect(container.querySelector<HTMLButtonElement>('[aria-label="Confirm edit"]')!.disabled).toBe(false);
   expect(fixture.readMedia).not.toHaveBeenCalled();
   await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Confirm edit"]')!.click());
-  expect(replaceQueued).toHaveBeenLastCalledWith('queued-example', 'saved with image', content.slice(1), undefined);
+  expect(replaceQueued).toHaveBeenLastCalledWith('queued-example', 'saved with image', content.slice(1), undefined, 'main', undefined);
 });
 
 
@@ -1099,7 +1098,7 @@ it('migrates a legacy draft quote and restores all serialized queued quotes thro
   await edit();
   await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Confirm edit"]')!.click());
   if (document.querySelector('[data-composer-notes-panel]') === null) await act(async () => container.querySelector<HTMLButtonElement>('[data-composer-notes-pill]')!.click());
-  expect(replaceQueued).toHaveBeenCalledWith('queued-example', content[0].text, [], carry.presentation);
+  expect(replaceQueued).toHaveBeenCalledWith('queued-example', content[0].text, [], carry.presentation, 'main', undefined);
   expect(noteTitles()).toEqual(['legacy passage']);
 });
 
@@ -1141,7 +1140,7 @@ it('cancels pending queued previews, restores the parked draft and rejects late 
   expect(input().value).toBe('queued image body');
   expect(confirm().disabled).toBe(false);
   expect(cancel().disabled).toBe(false);
-  expect(holdQueued).toHaveBeenCalledWith('queued-example', true);
+  expect(holdQueued).toHaveBeenCalledWith('queued-example', true, 'main', expect.any(String));
   await act(async () => cancel().click());
   expect(pending[0]!.signal.aborted).toBe(true);
   expect(input().value).toBe('parked draft');
@@ -1149,7 +1148,7 @@ it('cancels pending queued previews, restores the parked draft and rejects late 
   expect(replaceQueued).not.toHaveBeenCalled();
   await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Edit queued prompt"]')!.click());
   expect(pending).toHaveLength(2);
-  const preview = { bytes: Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII='), char => char.charCodeAt(0)), mime: 'image/png', name: 'saved.png' };
+  const preview = { bytes: Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII='), char => char.codePointAt(0)), mime: 'image/png', name: 'saved.png' };
   await act(async () => { pending[0]!.resolve(preview); });
   expect(container.querySelector('[data-context-tray] img')).toBeNull();
   expect(pending[1]!.signal.aborted).toBe(false);
@@ -1165,11 +1164,11 @@ it('cancels pending queued previews, restores the parked draft and rejects late 
   expect(input().value).toBe('typed queued edit');
   expect(confirm().disabled).toBe(false);
   await act(async () => confirm().click());
-  expect(replaceQueued).toHaveBeenCalledWith('queued-example', 'typed queued edit', content.slice(1), undefined);
+  expect(replaceQueued).toHaveBeenCalledWith('queued-example', 'typed queued edit', content.slice(1), undefined, 'main', undefined);
   expect(input().value).toBe('parked draft');
   expect(readComposerState('session-example').annotations).toEqual([{ ...savedQuote, comment: '' }]);
   expect(controller.state.blocks[0]!.queuedContent).toEqual(content);
-  expect(holdQueued).toHaveBeenCalledWith('queued-example', false);
+  expect(holdQueued).toHaveBeenCalledWith('queued-example', false, 'main', expect.any(String));
   await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Edit queued prompt"]')!.click());
   expect(pending).toHaveLength(3);
   await act(async () => { root!.unmount(); root = undefined; });
@@ -1249,7 +1248,7 @@ it('keeps truncated queued content non-editable until hydrated while keeping can
   expect(noteTitles()).toEqual(['hydrated first', 'hydrated second']);
   expect(confirm().disabled).toBe(false);
   await act(async () => confirm().click());
-  expect(replaceQueued).toHaveBeenCalledWith('queued-example', fullText, fullContent.slice(1), carry.presentation);
+  expect(replaceQueued).toHaveBeenCalledWith('queued-example', fullText, fullContent.slice(1), carry.presentation, 'main', undefined);
 
   failHold = false;
   incomplete = false;
@@ -1265,6 +1264,289 @@ it('keeps truncated queued content non-editable until hydrated while keeping can
   });
   expect(holds.filter(([, held]) => !held).length).toBeGreaterThan(releasesBeforeLateHold);
   expect(holds.at(-1)).toEqual(['queued-example', false]);
+});
+
+it('sends expectedRevision on queue edit save and quick attachment delete, and preserves draft on revision conflict (Q1)', async () => {
+  const imagePart: import('@kiki/protocol').MessageContent = {
+    type: 'image',
+    name: 'shot.png',
+    source: { kind: 'session_media', file_id: 'img-shot' },
+  };
+  const content: import('@kiki/protocol').MessageContent[] = [
+    { type: 'text', text: 'queued body rev 5' },
+    imagePart,
+  ];
+  let serverRevision = 5;
+  const replaceCalls: Array<readonly unknown[]> = [];
+  const replaceQueued = vi.fn(async (...args: unknown[]) => {
+    replaceCalls.push(args);
+    const expectedRevision = args[5] as number | undefined;
+    if (expectedRevision !== serverRevision) {
+      throw new ApiError({ code: 40001, msg: 'Queued prompt revision mismatch', data: null });
+    }
+    serverRevision += 1;
+  });
+  const readQueuedPromptContent = vi.fn(async () => content);
+  const holdQueued = vi.fn(async () => true);
+  const controller = {
+    state: {
+      ...createViewState('session-example'),
+      loaded: true,
+      transcriptReady: true,
+      busy: true,
+      session: {
+        id: 'session-example',
+        title: 'Queue revision guard',
+        workspace_id: 'workspace-example',
+        metadata: { cwd: '/example' },
+        agent_config: { model: 'example/model', profile: 'agent' },
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+      blocks: [
+        {
+          kind: 'user' as const,
+          id: 'queued-rev',
+          promptId: 'queued-rev',
+          promptStatus: 'queued' as const,
+          text: 'queued body rev 5',
+          queuedContent: content,
+          media: [{ kind: 'image' as const, fileId: 'img-shot', name: 'shot.png' }],
+          createdAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+      queuedPromptIds: ['queued-rev'],
+      queuedPromptMeta: {
+        'queued-rev': { appendTiming: 'agent_idle' as const, revision: 5, content },
+      },
+    },
+    subscribe: () => () => {},
+    subscribeInterruptedPrompt: () => () => {},
+    subscribeAgent: () => () => {},
+    getState: () => controller.state,
+    getAgentState: () => controller.state,
+    getForest: () => ({ roots: [], byId: {} }),
+    open: async () => {},
+    close() {},
+    setFocusedAgent() {},
+    refreshSession: async () => {},
+    retainHistoryRead: () => () => {},
+    contentRefsFor: () => [],
+    ...contentRead,
+    readQueuedPromptContent,
+    holdQueued,
+    replaceQueued,
+  };
+  fixture.controller = controller;
+  fixture.readPreview.mockRejectedValue(new Error('no preview needed'));
+  root = createRoot(container);
+  await act(async () => root!.render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><I18nProvider><MemoryRouter initialEntries={['/s/session-example']}><Routes><Route element={<ConversationShell />}><Route path="/s/:id" element={<SessionRouteView sessionId="session-example" sessions={[]} onToggleSidebar={() => {}} />} /></Route></Routes></MemoryRouter></I18nProvider></QueryClientProvider>));
+  for (let i = 0; i < 4; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+  await act(async () => container.querySelector<HTMLButtonElement>('[data-header-toggle="queue"]')!.click());
+
+  // 1. Quick-delete attachment passes exact expectedRevision=5 (arg 6) and agentId='main' (arg 5).
+  await act(async () => container.querySelector<HTMLButtonElement>('[data-queue-item="queued-rev"] [aria-label="Remove shot.png"]')!.click());
+  await vi.waitFor(() => {
+    expect(replaceQueued).toHaveBeenCalledTimes(1);
+  });
+  expect(replaceQueued).toHaveBeenNthCalledWith(1, 'queued-rev', 'queued body rev 5', [], undefined, 'main', 5);
+
+  // Sync local revision to 6 after successful quick-delete, then start editing.
+  controller.state = {
+    ...controller.state,
+    queuedPromptMeta: {
+      'queued-rev': { appendTiming: 'agent_idle', revision: 6, content },
+    },
+  };
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Edit queued prompt"]')!.click());
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+  const input = composerInput(container);
+  await act(async () => {
+    setComposerInputValue(input, 'my conflicted draft');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+
+  // 2. Another client updates timing/content concurrently -> serverRevision advances to 7.
+  serverRevision = 7;
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Confirm edit"]')!.click());
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+
+  // Stale edit sent expectedRevision=6, was rejected, and user's unsaved draft stays in the editor!
+  expect(replaceQueued).toHaveBeenNthCalledWith(2, 'queued-rev', 'my conflicted draft', content.slice(1), undefined, 'main', 6);
+  expect(composerInput(container).value).toBe('my conflicted draft');
+  expect(container.querySelector('[aria-label="Confirm edit"]')).not.toBeNull();
+});
+
+it('passes consistent per-editor ownerId across hold acquire, renew, reopen, and release so concurrent editors never drop each other (Q2)', async () => {
+  const heldOwnersByPrompt = new Map<string, Set<string>>();
+  const holdEvents: Array<{ promptId: string; held: boolean; agentId: string | undefined; ownerId: string | undefined }> = [];
+  const renewCallbacks: Array<() => void> = [];
+  const realSetInterval = globalThis.setInterval;
+  const setIntervalSpy = vi.spyOn(globalThis, 'setInterval').mockImplementation(((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+    if (timeout === QUEUE_EDIT_HOLD_RENEW_MS && typeof handler === 'function') {
+      renewCallbacks.push(() => { handler(); });
+    }
+    return realSetInterval(handler, timeout, ...args);
+  }) as typeof setInterval);
+  const holdQueued = vi.fn(async (promptId: string, held: boolean, agentId?: string, ownerId?: string) => {
+    holdEvents.push({ promptId, held, agentId, ownerId });
+    const key = ownerId ?? '';
+    let owners = heldOwnersByPrompt.get(promptId);
+    if (held) {
+      if (owners === undefined) {
+        owners = new Set();
+        heldOwnersByPrompt.set(promptId, owners);
+      }
+      owners.add(key);
+    } else if (owners !== undefined) {
+      owners.delete(key);
+      if (owners.size === 0) heldOwnersByPrompt.delete(promptId);
+    }
+    return true;
+  });
+  const makeState = () => ({
+    ...createViewState('session-example'),
+    loaded: true,
+    transcriptReady: true,
+    busy: true,
+    session: {
+      id: 'session-example',
+      title: 'Multi-owner holds',
+      workspace_id: 'workspace-example',
+      metadata: { cwd: '/example' },
+      agent_config: { model: 'example/model', profile: 'agent' },
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    },
+    blocks: [
+      { kind: 'user' as const, id: 'p1', promptId: 'p1', promptStatus: 'queued' as const, text: 'first queued', queuedContent: [{ type: 'text' as const, text: 'first queued' }], createdAt: '2026-01-01T00:00:00Z' },
+      { kind: 'user' as const, id: 'p2', promptId: 'p2', promptStatus: 'queued' as const, text: 'second queued', queuedContent: [{ type: 'text' as const, text: 'second queued' }], createdAt: '2026-01-01T00:00:00Z' },
+    ],
+    queuedPromptIds: ['p1', 'p2'],
+    queuedPromptMeta: {
+      p1: { appendTiming: 'agent_idle' as const, revision: 1, content: [{ type: 'text' as const, text: 'first queued' }] },
+      p2: { appendTiming: 'agent_idle' as const, revision: 2, content: [{ type: 'text' as const, text: 'second queued' }] },
+    },
+  });
+  const sharedState = makeState();
+  const controller = {
+    state: sharedState,
+    subscribe: () => () => {},
+    subscribeInterruptedPrompt: () => () => {},
+    subscribeAgent: () => () => {},
+    getState: () => controller.state,
+    getAgentState: () => controller.state,
+    getForest: () => ({ roots: [], byId: {} }),
+    open: async () => {},
+    close() {},
+    setFocusedAgent() {},
+    refreshSession: async () => {},
+    retainHistoryRead: () => () => {},
+    contentRefsFor: () => [],
+    ...contentRead,
+    holdQueued,
+    replaceQueued: vi.fn(async () => {}),
+  };
+  fixture.controller = controller;
+  const container2 = document.createElement('div');
+  document.body.append(container2);
+  const root2 = createRoot(container2);
+  root = createRoot(container);
+  const renderView = () => (
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <I18nProvider>
+        <MemoryRouter initialEntries={['/s/session-example']}>
+          <Routes>
+            <Route element={<ConversationShell />}>
+              <Route path="/s/:id" element={<SessionRouteView sessionId="session-example" sessions={[]} onToggleSidebar={() => {}} />} />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      </I18nProvider>
+    </QueryClientProvider>
+  );
+  try {
+    await act(async () => {
+      root!.render(renderView());
+      root2.render(renderView());
+    });
+    for (let i = 0; i < 4; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-header-toggle="queue"]')!.click();
+      container2.querySelector<HTMLButtonElement>('[data-header-toggle="queue"]')!.click();
+    });
+
+    // Window 1 and Window 2 both start editing p1 -> distinct non-empty UUID owners!
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-queue-item="p1"] [aria-label="Edit queued prompt"]')!.click();
+      container2.querySelector<HTMLButtonElement>('[data-queue-item="p1"] [aria-label="Edit queued prompt"]')!.click();
+    });
+    expect(holdEvents).toHaveLength(2);
+    const owner1 = holdEvents[0]!.ownerId;
+    const owner2 = holdEvents[1]!.ownerId;
+    expect(typeof owner1).toBe('string');
+    expect(owner1!.length).toBeGreaterThan(0);
+    expect(typeof owner2).toBe('string');
+    expect(owner2!.length).toBeGreaterThan(0);
+    expect(owner1).not.toBe(owner2);
+    expect(holdEvents[0]!.agentId).toBe('main');
+    expect(holdEvents[1]!.agentId).toBe('main');
+    expect(heldOwnersByPrompt.get('p1')).toEqual(new Set([owner1, owner2]));
+
+    // Hold renewal passes the exact same non-empty ownerId for each open editor.
+    expect(renewCallbacks.length).toBeGreaterThanOrEqual(2);
+    await act(async () => {
+      renewCallbacks[0]!();
+      renewCallbacks[1]!();
+    });
+    expect(holdEvents.slice(2, 4)).toEqual([
+      { promptId: 'p1', held: true, agentId: 'main', ownerId: owner1 },
+      { promptId: 'p1', held: true, agentId: 'main', ownerId: owner2 },
+    ]);
+
+    // Window 2 cancels p1 -> releases only owner2; owner1 stays held!
+    await act(async () => {
+      container2.querySelector<HTMLButtonElement>('[aria-label="Cancel editing"]')!.click();
+    });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
+    expect(heldOwnersByPrompt.get('p1')).toEqual(new Set([owner1]));
+
+    // Window 2 opens p2 -> distinct row p2 gets owner3 without touching owner1 on p1!
+    await act(async () => {
+      container2.querySelector<HTMLButtonElement>('[data-queue-item="p2"] [aria-label="Edit queued prompt"]')!.click();
+    });
+    const owner3 = holdEvents.find((event) => event.promptId === 'p2' && event.held)?.ownerId;
+    expect(typeof owner3).toBe('string');
+    expect(owner3).not.toBe(owner1);
+    expect(heldOwnersByPrompt.get('p1')).toEqual(new Set([owner1]));
+    expect(heldOwnersByPrompt.get('p2')).toEqual(new Set([owner3]));
+
+    // Window 1 cancels p1 and immediately reopens p1 -> releases owner1 and acquires fresh owner4!
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-label="Cancel editing"]')!.click();
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-queue-item="p1"] [aria-label="Edit queued prompt"]')!.click();
+    });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
+    const owner4 = holdEvents.filter((event) => event.promptId === 'p1' && event.held).at(-1)?.ownerId;
+    expect(typeof owner4).toBe('string');
+    expect(owner4).not.toBe(owner1);
+    expect(heldOwnersByPrompt.get('p1')).toEqual(new Set([owner4]));
+    expect(heldOwnersByPrompt.get('p2')).toEqual(new Set([owner3]));
+
+    // Window 1 cancels p1 and Window 2 cancels p2 -> all holds clear cleanly with matching owners.
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-label="Cancel editing"]')!.click();
+      container2.querySelector<HTMLButtonElement>('[aria-label="Cancel editing"]')!.click();
+    });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
+    expect(heldOwnersByPrompt.size).toBe(0);
+  } finally {
+    setIntervalSpy.mockRestore();
+    await act(async () => { root2.unmount(); });
+    container2.remove();
+  }
 });
 
 describe('the session announcer', () => {

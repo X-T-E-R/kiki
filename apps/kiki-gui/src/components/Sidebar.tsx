@@ -565,6 +565,7 @@ function PrimaryNav({
   placeScopedClient = false,
   railActive = false,
   localSpaceKey,
+  spaceScope: spaceScopeProp,
   multiSpaceRunningCount,
   offscreen = false,
   onCloseSidebar,
@@ -583,6 +584,7 @@ function PrimaryNav({
   placeScopedClient?: boolean;
   railActive?: boolean;
   localSpaceKey?: string;
+  spaceScope?: string;
   multiSpaceRunningCount?: number;
   /** The drawer is closed: nothing here is on screen. */
   offscreen?: boolean;
@@ -595,7 +597,7 @@ function PrimaryNav({
   const layoutPrefs = useLayoutPreferences();
   const phone = usePhoneMode();
   const activeConn = useConnection();
-  const spaceScope = resolveSpaceScope(layoutPrefs.spaceScope, {
+  const spaceScope = spaceScopeProp ?? resolveSpaceScope(layoutPrefs.spaceScope, {
     rootSpaceKey: localSpaceKey ?? activeConn.localSpaceKey ?? currentSpaceId(),
   });
   const pinnedNavItems = shownPinnedNavItems(layoutPrefs, { phone, railActive });
@@ -4060,6 +4062,7 @@ export function Sidebar({
             placeScopedClient
             railActive={railDocked}
             localSpaceKey={effectiveLocalSpaceKey}
+            spaceScope={spaceScope}
             multiSpaceRunningCount={counts.running}
             offscreen={inert === true}
             onCloseSidebar={onClose}
@@ -4083,6 +4086,7 @@ export function Sidebar({
             placeScopedClient
             railActive={railDocked}
             localSpaceKey={effectiveLocalSpaceKey}
+            spaceScope={spaceScope}
             multiSpaceRunningCount={counts.running}
             offscreen={inert === true}
             onCloseSidebar={onClose}
@@ -4102,6 +4106,7 @@ export function Sidebar({
           routePrefix={effectiveDefaultNavPrefix}
           railActive={railDocked}
           localSpaceKey={effectiveDefaultNavSpaceKey}
+          spaceScope={spaceScope}
           multiSpaceRunningCount={
             !railDocked && spaceScope === ALL_SPACE_SCOPE && hasMultipleSpaces
               ? counts.running

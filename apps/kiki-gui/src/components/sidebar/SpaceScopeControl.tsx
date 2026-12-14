@@ -103,11 +103,6 @@ export function SpaceScopeControl({ healthBySpace, singleSpaceFallback = false }
 
   const here = currentSpace();
   const rootSpaceKey = here !== null && !here.homeId.startsWith('remote:') ? here.homeId : (meta?.current_space_id ?? currentSpaceId());
-  const spaceScope = resolveSpaceScope(layoutPrefs.spaceScope, {
-    rootSpaceKey,
-    forceSingleSpace: singleSpaceFallback,
-  });
-  const focusedKey = spaceScopeToKey(spaceScope);
   const inSshScope = typeof sshLabel === 'string' && sshLabel.length > 0;
   const inBrokeredScope =
     (typeof connectionId === 'string' && connectionId !== '') ||
@@ -123,8 +118,12 @@ export function SpaceScopeControl({ healthBySpace, singleSpaceFallback = false }
 
   const remoteClient = desktop ? localClient : (localClient ?? (inBrokeredScope ? null : client));
   const hasRemoteConnectionsApi = remoteClient?.klient.rest?.connections !== undefined;
+  const rawScope = resolveSpaceScope(layoutPrefs.spaceScope, {
+    rootSpaceKey,
+    forceSingleSpace: singleSpaceFallback,
+  });
   const remoteConnections = useRemoteConnections(hasRemoteConnectionsApi ? remoteClient : null, {
-    poll: open || spaceScope === ALL_SPACE_SCOPE,
+    poll: open || rawScope === ALL_SPACE_SCOPE,
   });
 
   const statuses = useSpaceStatuses(host);
@@ -151,6 +150,13 @@ export function SpaceScopeControl({ healthBySpace, singleSpaceFallback = false }
     : (!desktop && !inBrokeredScope && !localLoading && !localError && hasMainSpace ? [mainItem] : []);
 
   const hasRemoteComputers = remoteItems.length > 0;
+  const allowAllScope = hasMainSpace || hasRemoteComputers || others.length > 1;
+  const spaceScope = resolveSpaceScope(layoutPrefs.spaceScope, {
+    rootSpaceKey,
+    forceSingleSpace: singleSpaceFallback,
+    allowAllScope,
+  });
+  const focusedKey = spaceScopeToKey(spaceScope);
   const pending = mode === 'switch' ? otherSpacesPending(statuses.data) : 0;
 
   const label = (space: SpaceListItem) => (space.id === MAIN_SPACE_ID ? t('st.spaces.main') : space.name);
@@ -161,9 +167,9 @@ export function SpaceScopeControl({ healthBySpace, singleSpaceFallback = false }
     if (!hasRemoteConnectionsApi || remoteConnections.isPending || remoteConnections.data === undefined) return;
     const targetId = focusedKey.slice('remote:'.length);
     if (!remoteItems.some((r) => r.id === targetId)) {
-      writeLayoutPreferences({ spaceScope: ALL_SPACE_SCOPE });
+      writeLayoutPreferences({ spaceScope: allowAllScope ? ALL_SPACE_SCOPE : spaceKeyToScope(rootSpaceKey) });
     }
-  }, [focusedKey, hasRemoteConnectionsApi, remoteConnections.isPending, remoteConnections.data, remoteItems]);
+  }, [allowAllScope, focusedKey, hasRemoteConnectionsApi, remoteConnections.isPending, remoteConnections.data, remoteItems, rootSpaceKey]);
 
   const directoryRef = useRef(directoryClient);
   directoryRef.current = directoryClient;

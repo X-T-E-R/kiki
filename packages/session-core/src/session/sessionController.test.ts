@@ -2349,10 +2349,17 @@ describe('SessionController message closure', () => {
 
     const indeterminate = new TypeError('connection dropped');
     client.editMessage.mockRejectedValueOnce(indeterminate);
-    await expect(controller.editMessage('m-user', { text: 'retry me' })).rejects.toBe(indeterminate);
+    await expect(controller.editMessage('m-user', { text: 'retry me', expectedCursor: { seq: 15, epoch: 'epoch-1' } })).rejects.toBe(indeterminate);
     expect(rewrites.size).toBe(1);
     deliverFrame(controller, frame({ type: 'turn.ended', turnId: 3, reason: 'completed' } as never, { seq: 16 }));
     expect(rewrites.size).toBe(1);
+
+    // Retrying with a newly confirmed expectedCursor supersedes the stale failed attempt's cursor.
+    client.editMessage.mockResolvedValueOnce(receipt);
+    await controller.editMessage('m-user', { text: 'retry me', expectedCursor: { seq: 16, epoch: 'epoch-1' } });
+    expect(client.editMessage).toHaveBeenLastCalledWith('session_test', 'm-user', expect.objectContaining({
+      expected_cursor: { seq: 16, epoch: 'epoch-1' },
+    }));
     controller.close();
   });
 

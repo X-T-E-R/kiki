@@ -22,6 +22,7 @@ import {
   type SetStateAction,
 } from 'react';
 import type { ContentRef } from '@kiki/transcript';
+import type { SessionCursor } from '@kiki/session-core/transport';
 import {
   buildNoticePlacementContext,
   classifyNoticePlacement,
@@ -1302,6 +1303,9 @@ export interface TranscriptEditingController {
   /** Conversation tail snapshot for detecting history changes while an editor stays open (E12). */
   readonly getTailSignature: () => string;
   readonly subscribeTail: (listener: () => void) => () => void;
+  /** Live session event cursor for pinning optimistic-concurrency edit baselines (H1). */
+  readonly getSessionCursor: () => SessionCursor | undefined;
+  readonly subscribeCursor: (listener: () => void) => () => void;
 }
 
 const NOOP_UNREGISTER = () => undefined;
@@ -1316,7 +1320,15 @@ const DEFAULT_TRANSCRIPT_EDITING: TranscriptEditingController = {
   subscribeActive: NOOP_SUBSCRIBE,
   getTailSignature: () => '',
   subscribeTail: NOOP_SUBSCRIBE,
+  getSessionCursor: () => undefined,
+  subscribeCursor: NOOP_SUBSCRIBE,
 };
+
+function sameSessionCursor(left: SessionCursor | undefined, right: SessionCursor | undefined): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined) return false;
+  return left.seq === right.seq && left.epoch === right.epoch;
+}
 
 const TranscriptEditingContext = createContext<TranscriptEditingController>(DEFAULT_TRANSCRIPT_EDITING);
 
@@ -1324,29 +1336,35 @@ export function TranscriptEditingProvider({
   register,
   scopeKey = '',
   tailSignature = '',
+  sessionCursor,
   managed = true,
   children,
 }: {
   readonly register: RegisterEditingBlockFn;
   readonly scopeKey?: string;
   readonly tailSignature?: string;
+  readonly sessionCursor?: SessionCursor;
   readonly managed?: boolean;
   readonly children: ReactNode;
 }) {
   const storeRef = useRef<{
     activeBlockId: string | null;
     tailSignature: string;
+    sessionCursor: SessionCursor | undefined;
     scopeKey: string;
     readonly activeListeners: Set<() => void>;
     readonly tailListeners: Set<() => void>;
+    readonly cursorListeners: Set<() => void>;
   } | null>(null);
   if (storeRef.current === null) {
     storeRef.current = {
       activeBlockId: null,
       tailSignature,
+      sessionCursor,
       scopeKey,
       activeListeners: new Set(),
       tailListeners: new Set(),
+      cursorListeners: new Set(),
     };
   }
   useLayoutEffect(() => {
@@ -1362,10 +1380,14 @@ export function TranscriptEditingProvider({
       store.tailSignature = tailSignature;
       for (const listener of store.tailListeners) listener();
     }
-  }, [scopeKey, tailSignature]);
+    if (!sameSessionCursor(store.sessionCursor, sessionCursor)) {
+      store.sessionCursor = sessionCursor;
+      for (const listener of store.cursorListeners) listener();
+    }
+  }, [scopeKey, tailSignature, sessionCursor]);
 
   // Context value stays referentially stable across streaming and scroll updates
-  // so memoized transcript rows never re-render when `tailSignature` changes.
+  // so memoized transcript rows never re-render when `tailSignature` or `sessionCursor` changes.
   const value = useMemo<TranscriptEditingController>(() => ({
     register,
     managed,
@@ -1385,6 +1407,13 @@ export function TranscriptEditingProvider({
     getTailSignature: () => storeRef.current?.tailSignature ?? '',
     subscribeTail: (listener) => {
       const listeners = storeRef.current?.tailListeners;
+      if (listeners === undefined) return NOOP_UNREGISTER;
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    getSessionCursor: () => storeRef.current?.sessionCursor,
+    subscribeCursor: (listener) => {
+      const listeners = storeRef.current?.cursorListeners;
       if (listeners === undefined) return NOOP_UNREGISTER;
       listeners.add(listener);
       return () => { listeners.delete(listener); };
@@ -1440,6 +1469,12 @@ export function useRowEditingState(blockId: string): {
 export function useTranscriptTailSignature(): string {
   const ctx = useContext(TranscriptEditingContext);
   return useSyncExternalStore(ctx.subscribeTail, ctx.getTailSignature, () => '');
+}
+
+/** Current session cursor owned by the enclosing `<Transcript>`. */
+export function useTranscriptCursor(): SessionCursor | undefined {
+  const ctx = useContext(TranscriptEditingContext);
+  return useSyncExternalStore(ctx.subscribeCursor, ctx.getSessionCursor, () => undefined);
 }
 
 export function useEditingBlockPins(): {

@@ -220,13 +220,14 @@ export function defaultSpaceScope(rootSpaceKey: string = currentSpaceId()): stri
     : ALL_SPACE_SCOPE;
 }
 
-/** Resolve the effective `spaceScope`, anchoring non-main windows on themselves and clamping isolated single spaces away from `all`. */
+/** Resolve the effective `spaceScope`, anchoring non-main windows on themselves and clamping isolated single spaces to their authorized root. */
 export function resolveSpaceScope(
   storedScope: string | undefined,
   options?: {
     readonly rootSpaceKey?: string;
     readonly forceSingleSpace?: boolean;
     readonly allowAllScope?: boolean;
+    readonly allowedSpaceKeys?: readonly string[];
   },
 ): string {
   const rootKey =
@@ -237,8 +238,22 @@ export function resolveSpaceScope(
     return spaceKeyToScope(rootKey);
   }
   const resolved = storedScope ?? defaultSpaceScope(rootKey);
-  if (options?.allowAllScope === false && resolved === ALL_SPACE_SCOPE) {
-    return spaceKeyToScope(rootKey);
+  if (options?.allowAllScope === false) {
+    if (resolved === ALL_SPACE_SCOPE) {
+      return spaceKeyToScope(rootKey);
+    }
+    const targetKey = spaceScopeToKey(resolved);
+    const allowed = options.allowedSpaceKeys;
+    if (targetKey === undefined || (allowed !== undefined ? !allowed.includes(targetKey) : targetKey !== rootKey)) {
+      return spaceKeyToScope(rootKey);
+    }
+    return resolved;
+  }
+  if (options?.allowedSpaceKeys !== undefined && resolved !== ALL_SPACE_SCOPE) {
+    const targetKey = spaceScopeToKey(resolved);
+    if (targetKey !== undefined && !options.allowedSpaceKeys.includes(targetKey)) {
+      return spaceKeyToScope(rootKey);
+    }
   }
   return resolved;
 }

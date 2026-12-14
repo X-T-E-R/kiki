@@ -4104,6 +4104,201 @@ describe('message row actions', () => {
     }
   });
 
+  it('re-triggers history conflict after confirming B when C arrives and forwards the confirmed baseline cursor (H1)', async () => {
+    const { clearAllMessageEditDraftsForTests } = await import('./message/editDraftStore');
+    const { API_CODES } = await import('@kiki/session-core/transport');
+    clearAllMessageEditDraftsForTests();
+    const onEditMessage = vi.fn<TranscriptRowActions['onEditMessage']>().mockResolvedValue(undefined);
+    const rowActions = defaultRowActions({ onEditMessage });
+    const blockA = userBlock({ id: 'user-a', text: 'turn A', userMessageId: 'm-a' });
+    const blockB = userBlock({ id: 'user-b', text: 'turn B', userMessageId: 'm-b' });
+    const blockC = userBlock({ id: 'user-c', text: 'turn C', userMessageId: 'm-c' });
+    const { root, container } = makeRoot();
+    const show = async (blocks: Block[], seq: number) =>
+      renderSettled(
+        root,
+        transcriptEl(transcriptState(blocks, { cursor: { seq, epoch: 'epoch-1' } }), { rowActions }),
+        true,
+      );
+    try {
+      await show([blockA], 5);
+      await act(async () => {
+        flushSync(() => { click(container.querySelector('[data-block-id="user-a"] [data-row-action="edit"]')!); });
+      });
+      const input = () => composerInput(container.querySelector('[data-edit-editor]')!);
+      const submit = () => container.querySelector<HTMLButtonElement>('[data-edit-submit]')!;
+      await act(async () => {
+        setComposerInputValue(input(), 'edited A');
+        input().dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(container.querySelector('[data-edit-conflict]')).toBeNull();
+      expect(submit().disabled).toBe(false);
+
+      // B arrives -> conflict blocks submit.
+      await show([blockA, blockB], 8);
+      expect(container.querySelector('[data-edit-conflict]')).not.toBeNull();
+      expect(submit().disabled).toBe(true);
+
+      // Confirm B -> conflict clears and submit unlocks for B's baseline cursor.
+      await act(async () => {
+        flushSync(() => { click(container.querySelector('[data-edit-conflict-confirm]')!); });
+      });
+      expect(container.querySelector('[data-edit-conflict]')).toBeNull();
+      expect(submit().disabled).toBe(false);
+
+      // C arrives after confirming B -> conflict MUST re-appear and block submit again.
+      await show([blockA, blockB, blockC], 11);
+      expect(container.querySelector('[data-edit-conflict]')).not.toBeNull();
+      expect(submit().disabled).toBe(true);
+      await act(async () => {
+        flushSync(() => { click(submit()); });
+      });
+      expect(onEditMessage).not.toHaveBeenCalled();
+
+      // Confirm C -> submit sends C's confirmed baseline cursor ({ seq: 11, epoch: 'epoch-1' }).
+      await act(async () => {
+        flushSync(() => { click(container.querySelector('[data-edit-conflict-confirm]')!); });
+      });
+      expect(container.querySelector('[data-edit-conflict]')).toBeNull();
+      expect(submit().disabled).toBe(false);
+
+      // Simulate a server-side cursor mismatch race on first submit -> draft stays open & conflict re-arms.
+      onEditMessage.mockRejectedValueOnce(Object.assign(new Error('cursor mismatch'), { code: API_CODES.SESSION_CURSOR_MISMATCH }));
+      await act(async () => {
+        flushSync(() => { click(submit()); });
+      });
+      expect(onEditMessage).toHaveBeenCalledTimes(1);
+      expect(onEditMessage.mock.calls[0]?.[4]).toEqual({ seq: 11, epoch: 'epoch-1' });
+      expect(container.querySelector('[data-edit-editor]')).not.toBeNull();
+      expect(container.querySelector('[data-edit-conflict]')).not.toBeNull();
+      expect(submit().disabled).toBe(true);
+      expect(input().value).toBe('edited A');
+
+      // Server state catches up to seq 12, user confirms again and submits with seq 12.
+      await show([blockA, blockB, blockC], 12);
+      await act(async () => {
+        flushSync(() => { click(container.querySelector('[data-edit-conflict-confirm]')!); });
+      });
+      expect(submit().disabled).toBe(false);
+      await act(async () => {
+        flushSync(() => { click(submit()); });
+      });
+      expect(onEditMessage).toHaveBeenCalledTimes(2);
+      expect(onEditMessage.mock.calls[1]?.[4]).toEqual({ seq: 12, epoch: 'epoch-1' });
+      expect(container.querySelector('[data-edit-editor]')).toBeNull();
+    } finally {
+      clearAllMessageEditDraftsForTests();
+    }
+  });
+
+  it('persists deletion of resolved detail-only attachments across row switches while preserving sibling original_file_id (M1)', async () => {
+    const { clearAllMessageEditDraftsForTests } = await import('./message/editDraftStore');
+    clearAllMessageEditDraftsForTests();
+    const onEditMessage = vi.fn<TranscriptRowActions['onEditMessage']>().mockResolvedValue(undefined);
+    const resolvedPdf: ComposerAttachment = {
+      kind: 'retained',
+      name: 'example.pdf',
+      detailId: 'main:att-example',
+      content: {
+        type: 'file',
+        file_id: 'file-example-pdf',
+        name: 'example.pdf',
+        media_type: 'application/pdf',
+        size: 1024,
+      },
+    };
+    const resolvedSiblingImg: ComposerAttachment = {
+      kind: 'retained',
+      name: 'keep.png',
+      previewUrl: 'data:image/png;base64,thumb',
+      content: {
+        type: 'image',
+        name: 'keep.png',
+        original_file_id: 'img-orig',
+        source: { kind: 'session_media', file_id: 'img-comp' },
+      },
+    };
+    const loadEditAttachments = vi.fn(async (block: Extract<Block, { kind: 'user' }>): Promise<readonly ComposerAttachment[]> => {
+      if (block.id === 'user-a') return [resolvedSiblingImg, resolvedPdf];
+      return [];
+    });
+    const rowActions = defaultRowActions({ onEditMessage, loadEditAttachments });
+    const container = await renderTranscript(
+      [
+        userBlock({
+          id: 'user-a',
+          text: 'message A',
+          userMessageId: 'm-a',
+          media: [
+            { kind: 'image', fileId: 'img-comp', originalFileId: 'img-orig', name: 'keep.png', mime: 'image/png' },
+            { kind: 'file', name: 'example.pdf', detail: { agentId: 'main', attachmentId: 'att-example' } },
+          ],
+        }),
+        userBlock({ id: 'user-b', text: 'message B', userMessageId: 'm-b' }),
+      ],
+      rowActions,
+    );
+    try {
+      // Open A and wait for detail-only example.pdf to resolve into a normal composer chip.
+      await act(async () => {
+        flushSync(() => { click(container.querySelector('[data-block-id="user-a"] [data-row-action="edit"]')!); });
+      });
+      await vi.waitFor(() => {
+        expect(container.querySelector('[data-edit-pending-attachment]')).toBeNull();
+        expect(container.querySelector('[aria-label="Remove example.pdf"]')).not.toBeNull();
+      });
+
+      // Edit text and remove resolved example.pdf chip.
+      const inputA = composerInput(container.querySelector('[data-edit-editor]')!);
+      await act(async () => {
+        setComposerInputValue(inputA, 'changed');
+        inputA.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        flushSync(() => { click(container.querySelector('[aria-label="Remove example.pdf"]')!); });
+      });
+      expect(container.querySelector('[aria-label="Remove example.pdf"]')).toBeNull();
+      expect(container.querySelector('[aria-label="Remove keep.png"]')).not.toBeNull();
+
+      // Switch to B, then switch back to A -> loadEditAttachments runs again, but example.pdf must NOT resurrect.
+      await act(async () => {
+        flushSync(() => { click(container.querySelector('[data-block-id="user-b"] [data-row-action="edit"]')!); });
+      });
+      await act(async () => {
+        flushSync(() => { click(container.querySelector('[data-block-id="user-a"] [data-row-action="edit"]')!); });
+      });
+      await vi.waitFor(() => {
+        expect(loadEditAttachments).toHaveBeenCalledTimes(3);
+      });
+      expect(container.querySelector('[data-edit-pending-attachment]')).toBeNull();
+      expect(container.querySelector('[aria-label="Remove example.pdf"]')).toBeNull();
+      expect(container.querySelector('[aria-label="Remove keep.png"]')).not.toBeNull();
+      expect(composerInput(container.querySelector('[data-edit-editor]')!).value).toBe('changed');
+
+      // Submit A -> body has no example.pdf and preserves untouched sibling image + original_file_id.
+      await act(async () => {
+        flushSync(() => { click(container.querySelector<HTMLButtonElement>('[data-edit-submit]')!); });
+      });
+      expect(onEditMessage).toHaveBeenCalledOnce();
+      expect(onEditMessage.mock.calls[0]?.[1]).toBe('changed');
+      const submittedAttachments = onEditMessage.mock.calls[0]?.[2] as readonly ComposerAttachment[];
+      expect(submittedAttachments.map((item) => item.name)).toEqual(['keep.png']);
+      expect(submittedAttachments).toEqual([
+        expect.objectContaining({
+          kind: 'retained',
+          name: 'keep.png',
+          content: expect.objectContaining({
+            type: 'image',
+            original_file_id: 'img-orig',
+            source: { kind: 'session_media', file_id: 'img-comp' },
+          }),
+        }),
+      ]);
+    } finally {
+      clearAllMessageEditDraftsForTests();
+    }
+  });
+
   it('cancels immediately during load and prevents late arrivals from resurrecting or overwriting edits', async () => {
     let resolveAttachments!: (attachments: readonly ComposerAttachment[]) => void;
     const pendingLoad = new Promise<readonly ComposerAttachment[]>((resolve) => {

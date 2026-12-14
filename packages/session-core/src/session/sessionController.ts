@@ -5766,6 +5766,14 @@ export class SessionController {
       operation = undefined;
     }
     if (operation?.flight !== undefined) return operation.flight;
+    if (
+      operation !== undefined &&
+      operation.result === undefined &&
+      expectedCursor !== undefined &&
+      (operation.expectedCursor.seq !== baselineCursor.seq || operation.expectedCursor.epoch !== baselineCursor.epoch)
+    ) {
+      operation = undefined;
+    }
     if (operation !== undefined && operation.body === undefined) operation = undefined;
     assertSessionWritable(this.shell);
     if (operation === undefined) {
