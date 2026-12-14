@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
-import { join } from 'pathe';
+import { isAbsolute, join, relative, resolve } from 'pathe';
 
 import type { IInstantiationService } from '#/_base/di/instantiation';
 import { Disposable, type IDisposable } from '#/_base/di/lifecycle';
@@ -40,6 +40,7 @@ import {
   type SessionUsageSummary,
 } from '#/app/sessionIndex/sessionIndex';
 import { stripSessionGroupControls } from '#/app/sessionIndex/sessionGroup';
+import { IPluginUsageService } from '#/app/pluginUsage/pluginUsage';
 import { IRetainedUsageService } from '#/app/retainedUsage/retainedUsage';
 import { ITelemetryService, privateSessionTelemetry } from '#/app/telemetry/telemetry';
 import { ErrorCodes, Error2, isError2 } from '#/errors';
@@ -453,6 +454,18 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
 
   private get handlerScope(): string {
     return this.workspaceContext.persistenceScope;
+  }
+
+  hasEphemeralSession(sessionId: string): boolean {
+    return this.ephemeralSessions.has(sessionId);
+  }
+
+  private optionalPluginUsage(): IPluginUsageService | undefined {
+    try {
+      return this.instantiation.invokeFunction((accessor) => accessor.get(IPluginUsageService));
+    } catch {
+      return undefined;
+    }
   }
 
   private sessionScope(sessionId: string): string {
@@ -1288,42 +1301,112 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     return handle;
   }
 
+  private async recoverEphemeralSession(sessionId: string, workDir: string, hadMain: boolean): Promise<void> {
+    if (!this.ephemeralSessions.has(sessionId) || this.sessions.has(sessionId)) return;
+    const persistedMeta = await this.docs.get<SessionMeta>(this.sessionScope(sessionId), 'state.json');
+    const handle = await this.materializeSession({
+      sessionId,
+      workDir,
+      private: persistedMeta?.private,
+      userTools: persistedMeta?.declaredUserTools,
+    });
+    try {
+      if (hadMain) {
+        const agents = handle.accessor.get(IAgentLifecycleService);
+        if (agents.get(MAIN_AGENT_ID) === undefined) {
+          await agents.create({ agentId: MAIN_AGENT_ID });
+        }
+      }
+      await this.announceCreated({ sessionId, handle, source: 'resume' });
+    } catch (error) {
+      this.sessions.delete(sessionId);
+      await handle.dispose();
+      throw error;
+    }
+  }
+
   async saveEphemeral(sessionId: string): Promise<void> {
     if (!this.ephemeralSessions.has(sessionId)) {
       throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `temporary session ${sessionId} does not exist`);
     }
-    const handle = this.sessions.get(sessionId);
-    if (handle === undefined) {
-      throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `temporary session ${sessionId} is closed`);
+    const ephemeralScope = this.sessionScope(sessionId);
+    const ephemeralDir = join(this.bootstrap.homeDir, ephemeralScope);
+    const targetScope = sessionScopeOf(this.handlerScope, sessionId);
+    const targetDir = join(this.bootstrap.homeDir, targetScope);
+    const targetExists = await this.directoryExists(targetDir);
+    let sessionCwd: string | undefined;
+
+    if (!targetExists) {
+      const handle = this.sessions.get(sessionId);
+      let hadMain = false;
+      if (handle !== undefined) {
+        const activity = handle.accessor.get(ISessionActivityView).state();
+        if (activity.busy || activity.pendingInteraction !== 'none') {
+          throw new Error2(ErrorCodes.SESSION_BUSY, 'temporary session must be idle before saving');
+        }
+        const context = handle.accessor.get(ISessionContext);
+        sessionCwd = context.cwd;
+        hadMain = handle.accessor.get(IAgentLifecycleService).get(MAIN_AGENT_ID) !== undefined;
+        await this.close(sessionId);
+      } else {
+        if (!(await this.directoryExists(ephemeralDir))) {
+          throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `temporary session ${sessionId} is closed`);
+        }
+        const closedMeta = await this.docs.get<SessionMeta>(ephemeralScope, 'state.json');
+        sessionCwd = closedMeta?.cwd ?? this.workspaceContext.cwd;
+        hadMain = closedMeta?.agents?.[MAIN_AGENT_ID] !== undefined;
+      }
+
+      try {
+        const meta = await this.docs.get<SessionMeta>(ephemeralScope, 'state.json');
+        if (meta === undefined) {
+          throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `temporary session ${sessionId} metadata is missing`);
+        }
+        await this.storage.moveDirectory(ephemeralScope, targetScope);
+      } catch (error) {
+        if (!(await this.directoryExists(targetDir)) && (await this.directoryExists(ephemeralDir))) {
+          try {
+            await this.recoverEphemeralSession(sessionId, sessionCwd ?? this.workspaceContext.cwd, hadMain);
+          } catch (recoveryError) {
+            this.log.error('failed to recover temporary session after save failure', {
+              sessionId,
+              error: recoveryError,
+            });
+          }
+        }
+        throw error;
+      }
     }
-    const activity = handle.accessor.get(ISessionActivityView).state();
-    if (activity.busy || activity.pendingInteraction !== 'none') {
-      throw new Error2(ErrorCodes.SESSION_BUSY, 'temporary session must be idle before saving');
+
+    const movedMeta = await this.docs.get<SessionMeta>(targetScope, 'state.json');
+    if (movedMeta === undefined) {
+      throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `temporary session ${sessionId} metadata is missing`);
     }
-    const context = handle.accessor.get(ISessionContext);
-    await this.close(sessionId);
-    const meta = await this.docs.get<SessionMeta>(this.sessionScope(sessionId), 'state.json');
-    if (meta === undefined) throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `temporary session ${sessionId} metadata is missing`);
-    await this.storage.moveDirectory(this.sessionScope(sessionId), sessionScopeOf(this.handlerScope, sessionId));
-    this.ephemeralSessions.delete(sessionId);
+    const updatedMeta = rewriteSavedEphemeralAgentHomedirs(movedMeta, ephemeralDir, targetDir);
+    if (updatedMeta !== movedMeta) {
+      await this.docs.set(targetScope, 'state.json', updatedMeta);
+    }
+    const effectiveCwd = sessionCwd ?? updatedMeta.cwd ?? this.workspaceContext.cwd;
+    await this.optionalPluginUsage()?.promoteEphemeralSession?.(sessionId);
+    await this.appendSessionIndexEntry(sessionId, effectiveCwd, updatedMeta.worktree?.sourceRoot);
     this.indexMirror.record({
       id: sessionId,
       workspaceId: this.workspaceId,
-      cwd: context.cwd,
-      title: meta.title,
-      lastPrompt: meta.lastPrompt,
-      createdAt: meta.createdAt,
-      updatedAt: Math.max(meta.updatedAt, meta.activityUpdatedAt ?? 0),
-      ownUpdatedAt: meta.updatedAt,
-      archived: meta.archived,
-      private: meta.private,
-      archivedAt: meta.archivedAt,
-      custom: meta.custom,
-      lastTurnReason: meta.lastTurnReason,
-      usage: meta.usage,
-      worktree: meta.worktree,
+      cwd: effectiveCwd,
+      title: updatedMeta.title,
+      lastPrompt: updatedMeta.lastPrompt,
+      createdAt: updatedMeta.createdAt,
+      updatedAt: Math.max(updatedMeta.updatedAt, updatedMeta.activityUpdatedAt ?? 0),
+      ownUpdatedAt: updatedMeta.updatedAt,
+      archived: updatedMeta.archived,
+      private: updatedMeta.private,
+      archivedAt: updatedMeta.archivedAt,
+      custom: updatedMeta.custom,
+      lastTurnReason: updatedMeta.lastTurnReason,
+      usage: updatedMeta.usage,
+      worktree: updatedMeta.worktree,
     });
-    await this.appendSessionIndexEntry(sessionId, context.cwd, meta.worktree?.sourceRoot);
+    this.ephemeralSessions.delete(sessionId);
   }
 
   async delete(sessionId: string, onRemoved?: () => void): Promise<void> {
@@ -1339,9 +1422,24 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
       throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `session ${sessionId} does not exist`);
     }
     if (handle !== undefined) await this.close(sessionId, 'cancel');
-    if (ephemeral) await this.retainedUsage.retainEphemeralUsage?.(this.sessionScope(sessionId), this.workspaceId);
-    else await this.retainedUsage.retainDeletedSession((await this.index.get(sessionId))!);
-    await this.hostFs.remove(join(this.bootstrap.homeDir, this.sessionScope(sessionId)));
+    if (ephemeral) {
+      const ephemeralScope = this.sessionScope(sessionId);
+      const ephemeralDir = join(this.bootstrap.homeDir, ephemeralScope);
+      const targetScope = sessionScopeOf(this.handlerScope, sessionId);
+      const targetDir = join(this.bootstrap.homeDir, targetScope);
+      const retentionScope = (await this.directoryExists(ephemeralDir))
+        ? ephemeralScope
+        : ((await this.directoryExists(targetDir)) ? targetScope : ephemeralScope);
+      await this.retainedUsage.retainEphemeralUsage?.(retentionScope, this.workspaceId);
+      await this.hostFs.remove(ephemeralDir);
+      if (retentionScope === targetScope || await this.directoryExists(targetDir)) {
+        await this.hostFs.remove(targetDir);
+      }
+      this.optionalPluginUsage()?.clearEphemeralSession?.(sessionId);
+    } else {
+      await this.retainedUsage.retainDeletedSession((await this.index.get(sessionId))!);
+      await this.hostFs.remove(join(this.bootstrap.homeDir, this.sessionScope(sessionId)));
+    }
     this.ephemeralSessions.delete(sessionId);
     try {
       if (!ephemeral) {
@@ -1508,7 +1606,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     const sourceId = opts.sourceSessionId;
 
     const sourceHandle = this.sessions.get(sourceId);
-    const indexSummary = await this.index.get(sourceId);
+    const indexSummary = sourceHandle === undefined ? await this.index.get(sourceId) : undefined;
     if (
       (sourceHandle === undefined && indexSummary === undefined) ||
       (indexSummary !== undefined && indexSummary.workspaceId !== this.workspaceId)
@@ -1548,8 +1646,12 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
           ? await sourceHandle.accessor.get(ISessionMetadata).read()
           : await this.readMetaFromDisk(sourceId);
 
+      const sourceContext = sourceHandle?.accessor.get(ISessionContext);
+      const sourceScope = sourceContext?.scope() ?? sessionScopeOf(this.handlerScope, sourceId);
+      const sourceSessionDir = sourceContext?.sessionDir ?? sessionDirOf(this.bootstrap.homeDir, this.handlerScope, sourceId);
+
       const externalRoot = await this.docs.get(
-        join(sessionScopeOf(this.handlerScope, sourceId), 'external-delegation'),
+        join(sourceScope, 'external-delegation'),
         'root',
       );
       if (externalRoot !== undefined) {
@@ -1590,7 +1692,6 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
         throw error;
       }
       const targetScope = sessionScopeOf(this.handlerScope, targetId);
-      const sourceSessionDir = sessionDirOf(this.bootstrap.homeDir, this.handlerScope, sourceId);
       targetSessionDir = sessionDirOf(this.bootstrap.homeDir, this.handlerScope, targetId);
       await this.markSessionStaging(targetScope, opts.signal);
       await this.copySessionFiles(
@@ -2914,6 +3015,35 @@ function isMissingFileError(error: unknown): boolean {
   if (unwrapped === null || typeof unwrapped !== 'object') return false;
   const code = (unwrapped as { readonly code?: unknown }).code;
   return code === 'ENOENT';
+}
+
+function rewriteSavedEphemeralAgentHomedirs(
+  meta: SessionMeta,
+  ephemeralDir: string,
+  targetDir: string,
+): SessionMeta {
+  const agents = meta.agents;
+  if (agents === undefined) return meta;
+  const resolvedEphemeral = resolve(ephemeralDir);
+  let changed = false;
+  const nextAgents: Record<string, AgentMeta> = {};
+  for (const [agentId, agentMeta] of Object.entries(agents)) {
+    if (typeof agentMeta.homedir !== 'string' || agentMeta.homedir.length === 0) {
+      nextAgents[agentId] = agentMeta;
+      continue;
+    }
+    const rel = relative(resolvedEphemeral, resolve(agentMeta.homedir));
+    if (rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))) {
+      nextAgents[agentId] = {
+        ...agentMeta,
+        homedir: rel === '' ? targetDir : join(targetDir, rel),
+      };
+      changed = true;
+    } else {
+      nextAgents[agentId] = agentMeta;
+    }
+  }
+  return changed ? { ...meta, agents: nextAgents } : meta;
 }
 
 function createSessionId(): string {

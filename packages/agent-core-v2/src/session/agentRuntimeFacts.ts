@@ -81,7 +81,7 @@ export async function readPersistedAgentRuntimeFacts(
   agentId: string,
   metadata?: AgentMeta,
   signal?: AbortSignal,
-  options?: { readonly includeStatus?: boolean; readonly includeControls?: boolean },
+  options?: { readonly includeStatus?: boolean; readonly includeControls?: boolean; readonly sessionScope?: string },
 ): Promise<PersistedAgentRuntimeFacts> {
   signal?.throwIfAborted();
   const storage = 'accessor' in host ? host.accessor.get(IFileSystemStorageService) : host.storage;
@@ -92,7 +92,7 @@ export async function readPersistedAgentRuntimeFacts(
   } else {
     workers = host.workers;
   }
-  const scope = agentScopeOf(sessionScopeOf(workspacePersistenceScope('sessions', workspaceId), sessionId), agentId);
+  const scope = agentScopeOf(options?.sessionScope ?? sessionScopeOf(workspacePersistenceScope('sessions', workspaceId), sessionId), agentId);
   const [size, mtime, ckptStat] = await Promise.all([
     logicalByteSize(storage, scope, AGENT_WIRE_RECORD_KEY),
     storage.mtime(scope, AGENT_WIRE_RECORD_KEY),

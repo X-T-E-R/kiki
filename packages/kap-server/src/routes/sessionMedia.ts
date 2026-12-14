@@ -45,7 +45,7 @@ import { withReplyCloseSignal } from '../procedures/requestSignal';
 import { peerAudience } from '../services/connections/audience';
 import { createMediaPreview, MediaPreviewUnavailableError } from '../services/mediaPreview';
 import { publishedInlineMediaReader } from '../services/publishedMedia';
-import { openPersistedToolMedia } from '../services/persistedToolMedia';
+import { openPersistedToolMedia, sessionScopeOfLive } from '../services/persistedToolMedia';
 import type { TranscriptService } from '../services/transcript/transcriptService';
 import { openContentOriginal } from '../services/contentOriginal';
 import { CanonicalEntityPreparingError } from '../services/history/historyCanonicalReader';
@@ -332,11 +332,11 @@ async function openFromLiveSession(
 }> {
   const persistable = isLiveSessionPersistable(manager, sessionId, live);
   if (fileId.startsWith('blobref:')) {
-    const workspaceId = live.accessor.get(ISessionContext).workspaceId;
+    const sessionScope = sessionScopeOfLive(core, live, sessionId);
     return {
       sessionExists: true,
       persistable,
-      file: await openPersistedToolMedia(core, sessionId, workspaceId, fileId),
+      file: await openPersistedToolMedia(core, sessionScope, fileId),
     };
   }
   const file =
@@ -397,17 +397,17 @@ export async function openSessionMedia(
   }
   if (summary !== undefined) {
     const persistable = await isSessionMediaPersistable(core, sessionId, summary);
-    if (fileId.startsWith('blobref:')) {
-      return {
-        sessionExists: true,
-        persistable,
-        file: await openPersistedToolMedia(core, sessionId, summary.workspaceId, fileId),
-      };
-    }
     const sessionScope = sessionScopeOf(
       workspacePersistenceScope(core.accessor.get(IBootstrapService).scope('sessions'), summary.workspaceId),
       summary.id,
     );
+    if (fileId.startsWith('blobref:')) {
+      return {
+        sessionExists: true,
+        persistable,
+        file: await openPersistedToolMedia(core, sessionScope, fileId),
+      };
+    }
     const store = new ScopedMediaStore(
       `${sessionScope}/media`,
       core.accessor.get(IFileSystemStorageService),
@@ -446,40 +446,80 @@ export async function resolveTrustedSessionAttachmentHostSource(
   sourceId?: string,
 ): Promise<{ readonly path: string; readonly workspaceRoot?: string } | undefined> {
   signal?.throwIfAborted();
-  let summary: Awaited<ReturnType<ISessionIndex['get']>>;
-  try {
-    summary = await core.accessor.get(ISessionIndex).get(sessionId);
-  } catch {
-    summary = undefined;
-  }
-  if (summary === undefined) return undefined;
-  let workspaceRoot = summary.cwd;
-  if (workspaceRoot === undefined) {
+  const findLive = () => {
     try {
-      workspaceRoot = (await core.accessor.get(IWorkspaceService).get(summary.workspaceId))?.root;
-    } catch {
-      workspaceRoot = undefined;
-    }
-  }
-  const sessionScope = sessionScopeOf(
-    workspacePersistenceScope(core.accessor.get(IBootstrapService).scope('sessions'), summary.workspaceId),
-    sessionId,
-  );
-  if (!fileId.startsWith('blobref:')) {
-    try {
-      const store = new ScopedMediaStore(
-        `${sessionScope}/media`,
-        core.accessor.get(IFileSystemStorageService),
-        core.accessor.get(IAtomicDocumentStore),
-      );
-      const file = await store.open(fileId);
-      if (file?.path !== undefined && file.path.length > 0) {
-        return { path: file.path, workspaceRoot };
-      }
+      return core.accessor?.get(ISessionManager)?.get(sessionId);
     } catch {
       return undefined;
     }
-    return undefined;
+  };
+  let live = findLive();
+  let summary: Awaited<ReturnType<ISessionIndex['get']>>;
+  if (live === undefined) {
+    try {
+      summary = await core.accessor.get(ISessionIndex).get(sessionId);
+    } catch {
+      summary = undefined;
+    }
+    signal?.throwIfAborted();
+    if (summary === undefined) {
+      live = findLive();
+    }
+  }
+  let sessionScope: string;
+  let workspaceRoot: string | undefined;
+  if (live !== undefined) {
+    const ctx = live.accessor.get(ISessionContext);
+    sessionScope = sessionScopeOfLive(core, live, sessionId);
+    workspaceRoot = ctx.cwd;
+    if (workspaceRoot === undefined) {
+      try {
+        workspaceRoot = (await core.accessor.get(IWorkspaceService).get(ctx.workspaceId))?.root;
+      } catch {
+        workspaceRoot = undefined;
+      }
+    }
+    if (!fileId.startsWith('blobref:')) {
+      try {
+        const file = await live.accessor.get(ISessionMediaStore).open(fileId);
+        if (file?.path !== undefined && file.path.length > 0) {
+          return { path: file.path, workspaceRoot };
+        }
+      } catch {
+        return undefined;
+      }
+      return undefined;
+    }
+  } else {
+    if (summary === undefined) return undefined;
+    workspaceRoot = summary.cwd;
+    if (workspaceRoot === undefined) {
+      try {
+        workspaceRoot = (await core.accessor.get(IWorkspaceService).get(summary.workspaceId))?.root;
+      } catch {
+        workspaceRoot = undefined;
+      }
+    }
+    sessionScope = sessionScopeOf(
+      workspacePersistenceScope(core.accessor.get(IBootstrapService).scope('sessions'), summary.workspaceId),
+      sessionId,
+    );
+    if (!fileId.startsWith('blobref:')) {
+      try {
+        const store = new ScopedMediaStore(
+          `${sessionScope}/media`,
+          core.accessor.get(IFileSystemStorageService),
+          core.accessor.get(IAtomicDocumentStore),
+        );
+        const file = await store.open(fileId);
+        if (file?.path !== undefined && file.path.length > 0) {
+          return { path: file.path, workspaceRoot };
+        }
+      } catch {
+        return undefined;
+      }
+      return undefined;
+    }
   }
   const ref = parseMediaBlobRef(fileId);
   if (ref?.kind !== 'agent') return undefined;

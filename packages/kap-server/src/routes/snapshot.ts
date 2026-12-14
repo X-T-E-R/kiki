@@ -550,7 +550,8 @@ async function prepareSnapshotFromLease(
     deferHistory: !compact,
     timing,
     capture: async () => {
-      const workspaceId = handle.accessor.get(ISessionContext).workspaceId;
+      const ctx = handle.accessor.get(ISessionContext);
+      const workspaceId = ctx.workspaceId;
       const meta = metadata.snapshot();
       const facts = resolveSessionFacts(core, sessionId);
       const model = main === undefined ? undefined : readBoundModel(main);
@@ -562,7 +563,7 @@ async function prepareSnapshotFromLease(
         main === undefined ? {} : timeSessionViewPhase('snapshot_controls', { ...fields, agentId: 'main' }, () => readAgentRuntimeControls(main), timing),
       ]);
       timing.signal?.throwIfAborted();
-      const projected = toWireSession({ ...meta, workspaceId }, workspace?.root ?? '', facts);
+      const projected = toWireSession({ ...meta, workspaceId }, workspace?.root ?? '', facts, undefined, ctx.ephemeral);
       return {
         meta,
         runtime,
@@ -945,7 +946,8 @@ export async function readBrowseSnapshotContent(
           const runtime = new Map(handle.accessor.get(IAgentLifecycleService).list().map((agent) =>
             [agent.id, { ...agent.accessor.get(IAgentActivityView).state(), model: readBoundModel(agent) }] as const));
           if (field === 'subagents') return { meta, runtime, session: undefined };
-          const workspaceId = handle.accessor.get(ISessionContext).workspaceId;
+          const ctx = handle.accessor.get(ISessionContext);
+          const workspaceId = ctx.workspaceId;
           const facts = resolveSessionFacts(core, sessionId);
           const model = main === undefined ? undefined : readBoundModel(main);
           const count = ref.source.id === 'legacy' && main !== undefined
@@ -955,7 +957,7 @@ export async function readBrowseSnapshotContent(
             main === undefined ? {} : timeSessionViewPhase('snapshot_controls', fields, () => readAgentRuntimeControls(main), timing),
           ]);
           timing.signal?.throwIfAborted();
-          const projected = toWireSession({ ...meta, workspaceId }, workspace?.root ?? '', facts);
+          const projected = toWireSession({ ...meta, workspaceId }, workspace?.root ?? '', facts, undefined, ctx.ephemeral);
           return { meta, runtime, session: { ...projected, message_count: count,
             agent_config: { ...projected.agent_config, model: model ?? projected.agent_config?.model, ...controls } } };
         },
@@ -1002,11 +1004,11 @@ async function readSnapshotMessageSource(
   timing: SessionViewTimingContext,
 ): Promise<SessionSnapshotResponse['messages'] | undefined> {
   const fields = { sessionId, requestId: timing.requestId };
-  const summary = await timeSessionViewPhase('snapshot_index', fields, () => core.accessor.get(ISessionIndex).get(sessionId, undefined, timing.signal), timing);
-  timing.signal?.throwIfAborted();
-  if (summary === undefined) return undefined;
   const live = core.accessor.get(ISessionManager).get(sessionId);
   if (live === undefined) {
+    const summary = await timeSessionViewPhase('snapshot_index', fields, () => core.accessor.get(ISessionIndex).get(sessionId, undefined, timing.signal), timing);
+    timing.signal?.throwIfAborted();
+    if (summary === undefined) return undefined;
     const projection = await timeSessionViewPhase('snapshot_content_history', fields,
       () => readColdMainWireProjection(core, summary.workspaceId, sessionId, timing.signal), timing);
     const aligned = alignFrozenContextHistory(projection.transcript, projection.transcript.logicalEntries);
@@ -1028,6 +1030,7 @@ async function readSnapshotMessageSource(
     timing.signal?.throwIfAborted();
     const main = handle.accessor.get(IAgentLifecycleService).get('main');
     if (main === undefined) return { items: [], has_more: false };
+    const fallbackCreatedAt = metadata.snapshot().createdAt;
     const captured = await broadcaster.getSnapshotState(sessionId, {
       timing,
       captureMessages: true,
@@ -1043,14 +1046,14 @@ async function readSnapshotMessageSource(
     if (captured.historyPromise === undefined) {
       return projectHydratedMessageHistoryTail(
         sessionId,
-        captured.captured ?? summary.createdAt,
+        captured.captured ?? fallbackCreatedAt,
         hydratedTail,
         captured.contextMessageTimes,
         startIndex,
       );
     }
     deferredHistory = {
-      createdAt: captured.captured ?? summary.createdAt,
+      createdAt: captured.captured ?? fallbackCreatedAt,
       hydratedTail,
       startIndex,
       historyPromise: captured.historyPromise,

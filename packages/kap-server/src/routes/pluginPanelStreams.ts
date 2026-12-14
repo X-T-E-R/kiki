@@ -1,4 +1,4 @@
-import { IPluginHostService, IPluginService, IPluginUsageService, ISessionIndex, type Scope } from '@kiki/agent-core-v2';
+import { IPluginHostService, IPluginService, IPluginUsageService, ISessionContext, ISessionIndex, getLiveSessionById, type Scope } from '@kiki/agent-core-v2';
 import type { PluginPanelStream } from '@kiki/agent-core-v2/app/plugin/panelStream';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import { z } from 'zod';
@@ -65,9 +65,14 @@ export function createPluginPanelStreamServer(core: Scope): { server: WebSocketS
         if (!info.enabled || info.state !== 'ok' || panel === undefined) throw new Error('Panel is not enabled');
         const sessionId = message.session_id;
         if (panel.slot === 'settings' && sessionId !== undefined) throw new Error('Settings panels cannot access a session');
-        const session = sessionId === undefined ? undefined : await core.accessor.get(ISessionIndex).get(sessionId);
-        if (sessionId !== undefined && session === undefined) throw new Error('Session not found');
-        if (session !== undefined && message.workspace_id !== undefined && message.workspace_id !== session.workspaceId) throw new Error('Session workspace does not match');
+        const liveSession = sessionId === undefined ? undefined : getLiveSessionById(core.accessor, sessionId);
+        const sessionWorkspaceId = liveSession !== undefined
+          ? liveSession.accessor.get(ISessionContext).workspaceId
+          : sessionId === undefined
+            ? undefined
+            : (await core.accessor.get(ISessionIndex).get(sessionId))?.workspaceId;
+        if (sessionId !== undefined && sessionWorkspaceId === undefined) throw new Error('Session not found');
+        if (sessionWorkspaceId !== undefined && message.workspace_id !== undefined && message.workspace_id !== sessionWorkspaceId) throw new Error('Session workspace does not match');
         const workspaceId = await pluginContextWorkspace(core, sessionId === undefined ? message : { session_id: sessionId });
         if (panel.slot !== 'settings' && !await core.accessor.get(IPluginUsageService).allows(workspaceId, info.id, sessionId)) throw new Error('Panel is not enabled in this workspace');
         if (ws.readyState !== WebSocket.OPEN) return;

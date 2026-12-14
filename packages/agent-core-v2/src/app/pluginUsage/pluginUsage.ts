@@ -25,6 +25,9 @@ export interface IPluginUsageService {
   registerPluginStateReader(reader: (pluginId: string) => { allowed: boolean; globalEnabled: boolean } | undefined): import('#/_base/di/lifecycle').IDisposable;
   readSession(workspaceId: string, sessionId: string): Promise<PluginUsageSnapshot>;
   applySession(snapshot: PluginUsageSnapshot, pluginId: string): Promise<PluginUsageSnapshot>;
+  setEphemeralSession?(sessionId: string, state: { readonly revision: number; readonly overrides: Readonly<Record<string, boolean>> }): void;
+  clearEphemeralSession?(sessionId: string): void;
+  promoteEphemeralSession?(sessionId: string): Promise<void>;
   set(input: { workspaceId: string; pluginId: string; override: PluginUsageOverride }): Promise<PluginUsageSnapshot>;
   readonly onDidChange: Event<PluginUsageChange>;
   readonly onDidApply: Event<PluginUsageSnapshot>;

@@ -39,9 +39,18 @@ export function registerRuntimeRoutes(app: RouteHost, core: Scope): void {
       const observer = await readSessionObserver(core, sessionId);
       if (observer === undefined) throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `session ${sessionId} does not exist`);
       const main = observer.live?.accessor.get(IAgentLifecycleService).get('main');
-      const workspaceId = observer.live?.accessor.get(ISessionContext).workspaceId ?? observer.summary!.workspaceId;
+      const sessionContext = observer.live?.accessor.get(ISessionContext);
+      const workspaceId = sessionContext?.workspaceId ?? observer.summary!.workspaceId;
       const binding = main === undefined
-        ? (await readPersistedAgentRuntimeFacts(core, workspaceId, sessionId, 'main', undefined, undefined, { includeControls: true })).controls?.runtimeBinding ?? { workspaceId, runtimeId: 'local' }
+        ? (await readPersistedAgentRuntimeFacts(
+            core,
+            workspaceId,
+            sessionId,
+            'main',
+            undefined,
+            undefined,
+            { includeControls: true, sessionScope: sessionContext?.scope() },
+          )).controls?.runtimeBinding ?? { workspaceId, runtimeId: 'local' }
         : main.accessor.get(IAgentRuntimeBindingService).get();
       reply.send(okEnvelope(toResponse(binding), req.id));
     },

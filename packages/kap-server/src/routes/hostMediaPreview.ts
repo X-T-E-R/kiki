@@ -8,20 +8,14 @@ import {
   HostPinnedSourceChangedError,
   HostPinnedUnsupportedError,
   IAtomicDocumentStore,
-  IBootstrapService,
   IHostFileSystem,
-  ISessionContext,
-  ISessionIndex,
-  ISessionManager,
   isError2,
   isHostPinnedRefId,
   openVerifiedHostPinnedStream,
   parseHostPinnedUrl,
   readHostPinnedRefRecord,
   SessionIndexReconcilePendingError,
-  sessionScopeOf,
   verifyHostPinnedRef,
-  workspacePersistenceScope,
   type Scope,
 } from '@kiki/agent-core-v2';
 import { MEDIA_SNIFF_BYTES, sniffMediaFromMagic } from '@kiki/agent-core-v2/agent/media/file-type';
@@ -42,6 +36,7 @@ import { withReplyCloseSignal } from '../procedures/requestSignal';
 import { CanonicalEntityPreparingError } from '../services/history/historyCanonicalReader';
 import type { TranscriptService } from '../services/transcript/transcriptService';
 import { webPrincipal } from '../services/webAccess';
+import { resolveSessionMediaScope } from '../services/persistedToolMedia';
 import { openSessionMedia } from './sessionMedia';
 
 const DEFAULT_TTL_MS = 30 * 60 * 1000;
@@ -514,7 +509,7 @@ export function registerHostMediaPreviewRoutes(
         const parsedUrl = parseHostPinnedUrl(body.ref_id);
         const refId = parsedUrl?.refId ?? (isHostPinnedRefId(body.ref_id) ? body.ref_id : undefined);
         if (refId === undefined) throw new AdmissionError(404, 'media_source_changed_or_missing');
-        const sessionScope = await resolveSessionScopeForPinned(core, sessionId);
+        const sessionScope = await resolveSessionMediaScope(core, sessionId, signal);
         if (sessionScope === undefined) throw new AdmissionError(404, 'media_source_changed_or_missing');
         const documents = core.accessor.get(IAtomicDocumentStore);
         const record = await readHostPinnedRefRecord(documents, sessionScope, sessionId, refId);
@@ -698,23 +693,6 @@ async function sendSession(
       }
     }
   }, req);
-}
-
-async function resolveSessionScopeForPinned(core: Scope, sessionId: string): Promise<string | undefined> {
-  try {
-    const manager = core.accessor?.get(ISessionManager);
-    const live = manager?.get(sessionId);
-    if (live !== undefined) {
-      return live.accessor.get(ISessionContext).scope();
-    }
-  } catch {
-  }
-  const summary = await core.accessor.get(ISessionIndex).get(sessionId);
-  if (summary === undefined) return undefined;
-  return sessionScopeOf(
-    workspacePersistenceScope(core.accessor.get(IBootstrapService).scope('sessions'), summary.workspaceId),
-    summary.id,
-  );
 }
 
 async function sendHostPinned(

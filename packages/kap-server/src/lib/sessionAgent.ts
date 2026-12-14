@@ -12,6 +12,7 @@ export async function ensureSessionAgent(core: Scope, session: ISessionScopeHand
   const snapshot = await readPersistedAgentProfileSnapshot(core, context.workspaceId, context.sessionId, agentId, meta, undefined, {
     inlineByteBudget: PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET,
     skipRequestAndMcp: true,
+    sessionScope: context.scope(),
   });
   const createOptions = resolvePersistedAgentCreateOptions(agentId, meta, snapshot);
   if (createOptions === undefined) throw new Error2(ErrorCodes.CONFIG_INVALID, `Persisted binding metadata for agent "${agentId}" is unavailable`, { details: { agentId } });

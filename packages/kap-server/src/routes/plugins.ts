@@ -11,6 +11,8 @@ import {
   IPluginSettingsService,
   IModelCatalog,
   ISessionIndex,
+  ISessionManager,
+  ISessionMetadata,
   IAtomicDocumentStore,
   IWorkspaceInstanceManager,
   IWorkspaceService,
@@ -411,7 +413,11 @@ export function registerPluginsRoutes(
           return;
         }
         const sessionId = 'session_id' in req.body ? req.body.session_id : undefined;
-        if (panel.slot !== 'settings' && sessionId !== undefined && await core.accessor.get(ISessionIndex).get(sessionId) === undefined) {
+        const liveSession = sessionId === undefined ? undefined : core.accessor.get(ISessionManager)?.get(sessionId);
+        const indexedSession = sessionId === undefined || liveSession !== undefined
+          ? undefined
+          : await core.accessor.get(ISessionIndex).get(sessionId);
+        if (panel.slot !== 'settings' && sessionId !== undefined && liveSession === undefined && indexedSession === undefined) {
           reply.send(errEnvelope(ErrorCode.SESSION_NOT_FOUND, 'Session not found', req.id));
           return;
         }
@@ -444,12 +450,24 @@ export function registerPluginsRoutes(
           reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, 'Settings panels cannot read or submit conversation messages', req.id));
           return;
         }
-        const summary = await core.accessor.get(ISessionIndex).get(req.body.session_id);
-        if (summary === undefined) {
+        const targetLive = liveSession ?? core.accessor.get(ISessionManager)?.get(req.body.session_id);
+        const targetIndexed = targetLive !== undefined
+          ? undefined
+          : indexedSession ?? await core.accessor.get(ISessionIndex).get(req.body.session_id);
+        if (targetLive === undefined && targetIndexed === undefined) {
           reply.send(errEnvelope(ErrorCode.SESSION_NOT_FOUND, 'Session not found', req.id));
           return;
         }
         if (req.body.method === 'session.summary') {
+          if (targetLive !== undefined) {
+            const meta = await targetLive.accessor.get(ISessionMetadata).read();
+            reply.send(okEnvelope({ result: {
+              id: meta.id, title: meta.title, lastPrompt: meta.lastPrompt?.slice(0, 500),
+              createdAt: meta.createdAt, updatedAt: Math.max(meta.updatedAt, meta.activityUpdatedAt ?? 0),
+            } }, req.id));
+            return;
+          }
+          const summary = targetIndexed!;
           reply.send(okEnvelope({ result: {
             id: summary.id, title: summary.title, lastPrompt: summary.lastPrompt?.slice(0, 500),
             createdAt: summary.createdAt, updatedAt: summary.updatedAt,
@@ -457,8 +475,9 @@ export function registerPluginsRoutes(
           return;
         }
         if (req.body.method === 'session.sendMessage') {
+          const targetSessionId = targetLive !== undefined ? targetLive.id : targetIndexed!.id;
           const response = await app.inject({
-            method: 'POST', url: `/api/sessions/${encodeURIComponent(summary.id)}/prompts`,
+            method: 'POST', url: `/api/sessions/${encodeURIComponent(targetSessionId)}/prompts`,
             headers: {
               host: typeof req.headers['host'] === 'string' ? req.headers['host'] : '127.0.0.1',
               ...authenticatedForwardHeaders(req),

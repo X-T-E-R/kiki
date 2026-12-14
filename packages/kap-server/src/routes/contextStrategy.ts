@@ -32,6 +32,8 @@ export function registerContextStrategyRoutes(app: RouteHost, core: Scope): void
           req.params.session_id,
           req.params.agent_id,
           observed.metadata,
+          undefined,
+          observed.sessionScope,
         ), req.id));
         return;
       }

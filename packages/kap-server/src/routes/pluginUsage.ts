@@ -1,4 +1,4 @@
-import { IBootstrapService, IPluginService, IPluginUsageService, ISessionPluginUsageService, ISessionIndex, IWorkspaceService, type Scope, type Workspace, type PluginUsageSnapshot } from '@kiki/agent-core-v2';
+import { IBootstrapService, IPluginService, IPluginUsageService, ISessionContext, ISessionManager, ISessionPluginUsageService, ISessionIndex, IWorkspaceService, type Scope, type Workspace, type PluginUsageSnapshot } from '@kiki/agent-core-v2';
 import { withSessionOperation } from '../lib/sessionOperationLease';
 import {
   pluginUsageTargetSchema,
@@ -14,7 +14,15 @@ import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { errEnvelope, okEnvelope } from '../envelope';
 
 export async function resolvePluginUsageWorkspace(core: Scope, target: PluginUsageTarget): Promise<Workspace | undefined> {
-  const workspaceId = 'workspace_id' in target ? target.workspace_id : (await core.accessor.get(ISessionIndex).get(target.session_id))?.workspaceId;
+  let workspaceId: string | undefined;
+  if ('workspace_id' in target) {
+    workspaceId = target.workspace_id;
+  } else {
+    const live = core.accessor.get(ISessionManager)?.get(target.session_id);
+    workspaceId = live !== undefined
+      ? live.accessor.get(ISessionContext).workspaceId
+      : (await core.accessor.get(ISessionIndex).get(target.session_id))?.workspaceId;
+  }
   return workspaceId === undefined ? undefined : core.accessor.get(IWorkspaceService).get(workspaceId);
 }
 function choice(value: boolean | undefined): PluginUsageOverride { return value === undefined ? 'inherit' : value ? 'on' : 'off'; }

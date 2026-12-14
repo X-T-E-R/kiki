@@ -5,6 +5,8 @@ import {
   ISessionIndex,
   ISessionManager,
   ISessionMetadata,
+  sessionScopeOf,
+  workspacePersistenceScope,
   type ISessionScopeHandle,
   type Scope,
   type SessionSummary,
@@ -198,11 +200,16 @@ export async function readAgentObserver(core: Scope, sessionId: string, agentId:
   if (session === undefined) return undefined;
   if (session.live !== undefined) {
     const agent = session.live.accessor.get(IAgentLifecycleService).get(agentId);
-    const workspaceId = session.live.accessor.get(ISessionContext).workspaceId;
+    const context = session.live.accessor.get(ISessionContext);
     const metadata = agent === undefined
       ? session.live.accessor.get(ISessionMetadata).snapshot().agents?.[agentId]
       : undefined;
-    return { session, agent, metadata, workspaceId };
+    return { session, agent, metadata, workspaceId: context.workspaceId, sessionScope: context.scope() };
   }
-  return { session, metadata: session.metadata?.agents?.[agentId], workspaceId: session.summary.workspaceId };
+  return {
+    session,
+    metadata: session.metadata?.agents?.[agentId],
+    workspaceId: session.summary.workspaceId,
+    sessionScope: sessionScopeOf(workspacePersistenceScope('sessions', session.summary.workspaceId), sessionId),
+  };
 }

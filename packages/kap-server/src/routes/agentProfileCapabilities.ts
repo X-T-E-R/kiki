@@ -422,6 +422,9 @@ async function readAgentCapabilities(
       else skipAgentIds.push(handle.id);
     }
     const metricAgentIds = persistedPanelMetricAgentIds(query);
+    const sessionScope = context?.scope();
+    const ephemeral = context?.ephemeral === true;
+    const liveMetadataSnapshot = session?.accessor.get(ISessionMetadata).snapshot();
     const persistedPromise = workspaceId === undefined || isPrivate ? Promise.resolve<Readonly<Record<string, AgentPanelMetrics>>>({}) : readPersistedAgentPanelMetrics(
       core,
       workspaceId,
@@ -435,6 +438,9 @@ async function readAgentCapabilities(
         mutableUsageRecords,
         settle: query.metrics_settle === true,
         complete: query.metrics_settle === true,
+        sessionScope,
+        ephemeral,
+        sessionMetadata: liveMetadataSnapshot,
       },
     );
     void persistedPromise.catch(() => undefined);
@@ -477,7 +483,7 @@ async function readAgentCapabilities(
             query.agent_id,
             metadata,
             signal,
-            { inlineByteBudget: PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET },
+            { inlineByteBudget: PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET, sessionScope },
           ),
           workspacePromise,
         ]);

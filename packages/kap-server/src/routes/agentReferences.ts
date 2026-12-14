@@ -20,9 +20,10 @@ export async function agentReferenceCandidates(
   const empty = (reason: string): AgentReferenceCandidatesResponse => ({ items: [], delegation_available: false, unavailable_reason: reason });
   const manager = core.accessor.get(ISessionManager);
   const session = 'session_id' in query ? manager.get(query.session_id) : undefined;
+  const sessionContext = session?.accessor.get(ISessionContext);
   const agent = 'session_id' in query ? session?.accessor.get(IAgentLifecycleService).get(query.agent_id) : undefined;
-  const saved = 'session_id' in query && agent === undefined ? await core.accessor.get(ISessionIndex).get(query.session_id) : undefined;
-  const workspaceId = session?.accessor.get(ISessionContext).workspaceId ?? saved?.workspaceId;
+  const saved = 'session_id' in query && session === undefined ? await core.accessor.get(ISessionIndex).get(query.session_id) : undefined;
+  const workspaceId = sessionContext?.workspaceId ?? saved?.workspaceId;
   if ('session_id' in query && agent === undefined && workspaceId === undefined) return empty('Session or workspace is unavailable');
   const workspace = agent === undefined ? await acquireDraftProfileListCatalog(core,
     'session_id' in query ? { workspace_id: workspaceId } : query) : undefined;
@@ -33,7 +34,7 @@ export async function agentReferenceCandidates(
     await catalog.ready;
     const persisted = 'session_id' in query && agent === undefined && workspaceId !== undefined
       ? await readPersistedAgentProfileSnapshot(core, workspaceId, query.session_id, query.agent_id, undefined, signal,
-          { inlineByteBudget: PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET }) : undefined;
+          { inlineByteBudget: PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET, sessionScope: sessionContext?.scope() }) : undefined;
     const live = agent?.accessor.get(IAgentProfileService).data();
     const profile = live?.boundProfile ?? persisted?.boundProfile
       ?? catalog.get('session_id' in query ? live?.profileName ?? persisted?.profileName ?? catalog.getDefault().name : query.profile);

@@ -1755,7 +1755,7 @@ export function registerSessionsRoutes(
               ctx.cwd,
               resolveSessionFacts(core, meta.id),
               cursor?.seq,
-              false,
+              ctx.ephemeral,
               toAttentionCursor(cursor),
             );
             requestLog(req)?.info({ session_id: parsed.id, action: 'restore' }, 'session action completed');
@@ -3238,7 +3238,13 @@ export async function liveWireSession(
 ): Promise<Session> {
   const meta = await handle.accessor.get(ISessionMetadata).read();
   const ctx = handle.accessor.get(ISessionContext);
-  const session = toWireSession({ ...meta, workspaceId: ctx.workspaceId }, ctx.cwd, resolveSessionFacts(core, meta.id));
+  const session = toWireSession(
+    { ...meta, workspaceId: ctx.workspaceId },
+    ctx.cwd,
+    resolveSessionFacts(core, meta.id),
+    undefined,
+    ctx.ephemeral,
+  );
   const cursor = await broadcaster?.getCursor(meta.id).catch(() => undefined);
   return cursor === undefined
     ? session

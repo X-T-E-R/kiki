@@ -54,7 +54,12 @@ export class SessionPluginUsageService extends Service implements ISessionPlugin
     });
   }
   private persist(snapshot: PluginUsageSnapshot): Promise<void> {
-    return this.store.set('session-plugin-usage', this.session.sessionId, { revision: snapshot.revision, overrides: snapshot.overrides });
+    const payload = { revision: snapshot.revision, overrides: snapshot.overrides };
+    if (this.session.ephemeral) {
+      this.usage.setEphemeralSession?.(this.session.sessionId, payload);
+      return Promise.resolve();
+    }
+    return this.store.set('session-plugin-usage', this.session.sessionId, payload);
   }
 }
 registerScopedService(LifecycleScope.Session, ISessionPluginUsageService, SessionPluginUsageService, ScopeActivation.OnScopeCreated, 'sessionPluginUsage');

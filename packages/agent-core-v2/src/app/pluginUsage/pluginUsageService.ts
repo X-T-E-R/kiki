@@ -17,6 +17,7 @@ export class PluginUsageService extends Service implements IPluginUsageService {
   declare readonly _serviceBrand: undefined;
   private readonly documents = new Map<string, Promise<StoredUsage>>();
   private readonly sessionReadFlights = new Map<string, Promise<StoredUsage>>();
+  private readonly ephemeralSessions = new Map<string, StoredUsage>();
   private readonly application = new Map<string, { revision: number; applyState: PluginUsageSnapshot['applyState']; errors: string[] }>();
   private readonly sessionApplication = new Map<string, PluginUsageSnapshot>();
   private writes: Promise<unknown> = Promise.resolve();
@@ -59,7 +60,27 @@ export class PluginUsageService extends Service implements IPluginUsageService {
       applyState: application?.revision === stored.revision ? application.applyState : 'applied',
       errors: application?.revision === stored.revision ? [...application.errors] : [] };
   }
+  setEphemeralSession(sessionId: string, state: { readonly revision: number; readonly overrides: Readonly<Record<string, boolean>> }): void {
+    this.ephemeralSessions.set(sessionId, { revision: state.revision, overrides: { ...state.overrides } });
+    this.sessionReadFlights.delete(sessionId);
+  }
+  clearEphemeralSession(sessionId: string): void {
+    this.ephemeralSessions.delete(sessionId);
+    this.sessionApplication.delete(sessionId);
+    this.sessionReadFlights.delete(sessionId);
+  }
+  async promoteEphemeralSession(sessionId: string): Promise<void> {
+    const stored = this.ephemeralSessions.get(sessionId);
+    if (stored === undefined) return;
+    await this.store.set('session-plugin-usage', sessionId, { revision: stored.revision, overrides: { ...stored.overrides } });
+    this.ephemeralSessions.delete(sessionId);
+    this.sessionReadFlights.delete(sessionId);
+  }
   private loadSession(sessionId: string): Promise<StoredUsage> {
+    const ephemeral = this.ephemeralSessions.get(sessionId);
+    if (ephemeral !== undefined) {
+      return Promise.resolve({ revision: ephemeral.revision, overrides: { ...ephemeral.overrides } });
+    }
     let flight = this.sessionReadFlights.get(sessionId);
     if (flight === undefined) {
       flight = this.store.get('session-plugin-usage', sessionId)

@@ -93,6 +93,7 @@ async function readPersistedCompactionOverrides(
   sessionId: string,
   agentId: string,
   signal?: AbortSignal,
+  sessionScope?: string,
 ): Promise<PersistedCompactionOverrides> {
   const empty: PersistedCompactionOverrides = { autoCompactOverrides: {}, contextStrategyOverride: null };
   signal?.throwIfAborted();
@@ -100,7 +101,7 @@ async function readPersistedCompactionOverrides(
   const docs = core.accessor.get(IAtomicDocumentStore);
   let workers: ICpuWorkerService | undefined;
   try { workers = core.accessor.get(ICpuWorkerService); } catch { workers = undefined; }
-  const scope = agentScopeOf(sessionScopeOf(workspacePersistenceScope('sessions', workspaceId), sessionId), agentId);
+  const scope = agentScopeOf(sessionScope ?? sessionScopeOf(workspacePersistenceScope('sessions', workspaceId), sessionId), agentId);
   let size: number | undefined;
   let mtime: number | undefined;
   let ckptStat: Awaited<ReturnType<typeof readPersistedCheckpointStatToken>>;
@@ -209,11 +210,12 @@ export async function readPersistedAutoCompact(
   agentId: string,
   metadata: AgentMeta | undefined,
   signal?: AbortSignal,
+  sessionScope?: string,
 ): Promise<ResolvedAutoCompact | undefined> {
   const [profile, overrides] = await Promise.all([
     readPersistedAgentProfileSnapshot(core, workspaceId, sessionId, agentId, metadata, signal,
-      { inlineByteBudget: PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET, skipRequestAndMcp: true }),
-    readPersistedCompactionOverrides(core, workspaceId, sessionId, agentId, signal),
+      { inlineByteBudget: PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET, skipRequestAndMcp: true, sessionScope }),
+    readPersistedCompactionOverrides(core, workspaceId, sessionId, agentId, signal, sessionScope),
   ]);
   if (isExternalProfile(profile, metadata)) return undefined;
   const bound = profile?.boundProfile;
@@ -268,11 +270,12 @@ export async function readPersistedContextStrategy(
   agentId: string,
   metadata: AgentMeta | undefined,
   signal?: AbortSignal,
+  sessionScope?: string,
 ): Promise<ContextStrategyStatus> {
   const [profile, overrides] = await Promise.all([
     readPersistedAgentProfileSnapshot(core, workspaceId, sessionId, agentId, metadata, signal,
-      { inlineByteBudget: PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET, skipRequestAndMcp: true }),
-    readPersistedCompactionOverrides(core, workspaceId, sessionId, agentId, signal),
+      { inlineByteBudget: PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET, skipRequestAndMcp: true, sessionScope }),
+    readPersistedCompactionOverrides(core, workspaceId, sessionId, agentId, signal, sessionScope),
   ]);
   if (isExternalProfile(profile, metadata)) {
     return { strategy: 'summarize', source: 'executor', shadow: false };

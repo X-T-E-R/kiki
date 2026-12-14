@@ -18,7 +18,7 @@ import { materializeAdhocModel } from '@kiki/agent-core-v2/session/adhocEndpoint
 import { logicalByteSize } from '@kiki/agent-core-v2/persistence/coldSegmentLog';
 import { readPersistedAgentRuntimeFacts, type PersistedAgentRuntimeFacts } from '@kiki/agent-core-v2/session/agentRuntimeFacts';
 import { readColdSessionMeta } from '../services/snapshot/coldSessionMeta';
-import { isExternalClientMain, type AgentMeta } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetadata';
+import { isExternalClientMain, type AgentMeta, type SessionMeta } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetadata';
 import { readPersistedAgentProfileSnapshot, PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET } from './agentProfileSnapshot';
 import { persistedAgentContextLimit } from './persistedAgentContext';
 import { panelAccountingKey } from '@kiki/agent-core-v2/agent/usage/panelAccounting';
@@ -98,6 +98,9 @@ export interface PersistedAgentPanelMetricsOptions {
   readonly limits?: Partial<PersistedAgentPanelMetricsLimits>;
   readonly settle?: boolean;
   readonly complete?: boolean;
+  readonly sessionScope?: string;
+  readonly ephemeral?: boolean;
+  readonly sessionMetadata?: SessionMeta;
 }
 
 const PERSISTED_METRICS_MUTABLE_CACHE_TTL_MS = 30_000;
@@ -185,14 +188,26 @@ export async function readPersistedAgentPanelMetrics(
   options: PersistedAgentPanelMetricsOptions = {},
 ): Promise<Readonly<Record<string, AgentPanelMetrics>>> {
   options.signal?.throwIfAborted();
-  const state = persistedMetricsState(core);
   const log = core.accessor.get(ILogService);
-  const sessionScope = sessionScopeOf(workspacePersistenceScope('sessions', workspaceId), sessionId);
+  const sessionScope = options.sessionScope ?? sessionScopeOf(workspacePersistenceScope('sessions', workspaceId), sessionId);
   const skip = new Set(options.skipAgentIds ?? []);
   const requested = options.agentIds === undefined
     ? await core.accessor.get(IFileSystemStorageService).list(`${sessionScope}/agents`)
     : [...new Set(options.agentIds)];
   const wanted = requested.filter((agentId) => !skip.has(agentId));
+  if (options.ephemeral === true) {
+    return readEphemeralAgentPanelMetrics(
+      core,
+      workspaceId,
+      sessionId,
+      sessionScope,
+      wanted,
+      pricing,
+      options,
+      log,
+    );
+  }
+  const state = persistedMetricsState(core);
   const mutable = new Set(options.mutableAgentIds ?? []);
   const sourceFor = (agentId: string) => agentMetricsCacheKey(workspaceId, sessionId, agentId);
   const keyFor = (agentId: string) => {
@@ -294,9 +309,9 @@ export async function readPersistedAgentPanelMetrics(
           return deadlineFallbackEntry(agentId, meta, false);
         }
         const [facts, profile] = await Promise.all([
-          readPersistedAgentRuntimeFacts(core, workspaceId, sessionId, agentId, meta, options.signal),
+          readPersistedAgentRuntimeFacts(core, workspaceId, sessionId, agentId, meta, options.signal, { sessionScope }),
           readPersistedAgentProfileSnapshot(core, workspaceId, sessionId, agentId, meta, options.signal,
-            { inlineByteBudget: PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET, skipRequestAndMcp: true }),
+            { inlineByteBudget: PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET, skipRequestAndMcp: true, sessionScope }),
         ]);
         const native = profile?.driver !== 'external' && !(metadata !== undefined && isExternalClientMain(metadata, agentId))
           && (profile?.executorId ?? meta?.executor ?? 'native') === 'native';
@@ -513,6 +528,77 @@ export async function readPersistedAgentPanelMetrics(
     }
     return finish();
   } finally { state.reads.delete(valid); }
+}
+
+async function readEphemeralAgentPanelMetrics(
+  core: Scope,
+  workspaceId: string,
+  sessionId: string,
+  sessionScope: string,
+  wanted: readonly string[],
+  pricing: IModelPricingService,
+  options: PersistedAgentPanelMetricsOptions,
+  log: ILogService,
+): Promise<Readonly<Record<string, AgentPanelMetrics>>> {
+  if (wanted.length === 0) return Object.freeze({});
+  const storage = core.accessor.get(IFileSystemStorageService);
+  const metadata = options.sessionMetadata;
+  const entries = await mapBounded(wanted, PERSISTED_METRICS_RUNTIME_CONCURRENCY, async (agentId) => {
+    options.signal?.throwIfAborted();
+    const meta = metadata?.agents?.[agentId];
+    const nativeFallback = !(metadata !== undefined && isExternalClientMain(metadata, agentId))
+      && (meta?.executor ?? 'native') === 'native';
+    const fallbackContext = (): PersistedAgentContext => ({
+      contextTokens: meta?.contextTokens ?? null,
+      contextLimit: nativeFallback ? persistedAgentContextLimit(core, undefined, meta?.model, agentId === 'main' ? 'main' : 'sub') ?? null : null,
+      compactionCount: null,
+    });
+    try {
+      const size = await logicalByteSize(storage, `${sessionScope}/agents/${agentId}`, 'wire.jsonl');
+      options.signal?.throwIfAborted();
+      if (size === undefined || size === 0) {
+        return [agentId, { ...toPersistedMetrics(emptyPersistedUsage(size === undefined), pricing), ...fallbackContext() }] as const;
+      }
+      const [facts, profile] = await Promise.all([
+        readPersistedAgentRuntimeFacts(core, workspaceId, sessionId, agentId, meta, options.signal, { sessionScope }),
+        readPersistedAgentProfileSnapshot(core, workspaceId, sessionId, agentId, meta, options.signal, {
+          inlineByteBudget: PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET,
+          skipRequestAndMcp: true,
+          sessionScope,
+        }),
+      ]);
+      const native = profile?.driver !== 'external' && !(metadata !== undefined && isExternalClientMain(metadata, agentId))
+        && (profile?.executorId ?? meta?.executor ?? 'native') === 'native';
+      const context: PersistedAgentContext = {
+        contextTokens: facts.contextTokens ?? null,
+        contextLimit: native ? persistedAgentContextLimit(core, profile, profile?.modelAlias ?? meta?.model, agentId === 'main' ? 'main' : 'sub') ?? null : null,
+        compactionCount: native ? facts.panelAccounting?.successfulCompactions ?? null : null,
+      };
+      const accounting = facts.panelAccounting;
+      const usage: PersistedUsage = accounting === undefined
+        ? emptyPersistedUsage(!facts.complete)
+        : {
+            usage: sumUsage(Object.values(accounting.knownByModel)) ?? { ...EMPTY_USAGE },
+            byModel: accounting.knownByModel,
+            byModelMask: accounting.knownByModelMask,
+            records: accounting.records,
+            knownUsageRecords: accounting.knownRecords,
+            partial: accounting.incomplete || !facts.complete,
+            complete: facts.complete,
+          };
+      return [agentId, { ...toPersistedMetrics(usage, pricing), ...context }] as const;
+    } catch (error) {
+      options.signal?.throwIfAborted();
+      log.warn('ephemeral agent panel runtime prepass skipped unreadable wire', {
+        workspace_id: workspaceId,
+        session_id: sessionId,
+        agent_id: agentId,
+        err: error,
+      });
+      return [agentId, { ...toPersistedMetrics(emptyPersistedUsage(true), pricing), ...fallbackContext() }] as const;
+    }
+  });
+  return Object.freeze(Object.fromEntries(entries));
 }
 
 function agentMetricsCacheKey(workspaceId: string, sessionId: string, agentId: string): string {

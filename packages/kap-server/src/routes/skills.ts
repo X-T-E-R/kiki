@@ -159,7 +159,7 @@ async function resolveSkillAgent(
     requestedAgentId,
     agentMeta,
     undefined,
-    { inlineByteBudget: PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET, skipRequestAndMcp: true },
+    { inlineByteBudget: PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET, skipRequestAndMcp: true, sessionScope: context.scope() },
   );
   if (snapshot === undefined) {
     throw new Error2(

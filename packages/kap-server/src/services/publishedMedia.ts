@@ -1,8 +1,8 @@
-import { ISessionIndex, type Scope } from '@kiki/agent-core-v2';
+import type { Scope } from '@kiki/agent-core-v2';
 import type { SessionMediaFile } from '@kiki/agent-core-v2/agent/media/sessionMediaStore';
 
 import { openPublishedInlineMedia } from './inlineMedia';
-import { openPersistedToolMedia } from './persistedToolMedia';
+import { openPersistedToolMedia, resolveSessionMediaScope } from './persistedToolMedia';
 import type { TranscriptService } from './transcript/transcriptService';
 import { readSessionViewCanonicalEntity } from '../transport/klient/sessionViewReads';
 
@@ -13,7 +13,7 @@ export function publishedInlineMediaReader(core: Scope, service: TranscriptServi
     (agentId, source) => readSessionViewCanonicalEntity(service, sessionId, { agentId, ref: { source }, signal }),
     async (id) => {
       signal?.throwIfAborted();
-      const summary = await core.accessor.get(ISessionIndex).get(sessionId);
-      return summary === undefined ? undefined : openPersistedToolMedia(core, sessionId, summary.workspaceId, id);
+      const sessionScope = await resolveSessionMediaScope(core, sessionId, signal);
+      return sessionScope === undefined ? undefined : openPersistedToolMedia(core, sessionScope, id);
     }, signal);
 }

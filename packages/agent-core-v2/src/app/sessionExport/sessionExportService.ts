@@ -6,7 +6,7 @@ import { ILogService } from '#/_base/log/log';
 import { resolveGlobalLogPath } from '#/_base/log/logConfig';
 import { IWireService } from '#/wire/wire';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
-import { ISessionIndex, type SessionSummary } from '#/app/sessionIndex/sessionIndex';
+import { ISessionIndex } from '#/app/sessionIndex/sessionIndex';
 import { ISessionManager } from '#/app/sessionManager/sessionManager';
 import { IWorkspaceService } from '#/app/workspace/workspace';
 import {
@@ -15,6 +15,7 @@ import {
 } from '#/workspace/sessionLifecycle/internal/addressing';
 import { ErrorCodes, Error2 } from '#/errors';
 import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
+import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import { ISessionMetadata } from '#/session/sessionMetadata/sessionMetadata';
 
 import { buildExportManifest, type ExportSessionManifestSummary } from './manifest';
@@ -62,16 +63,7 @@ export class SessionExportService implements ISessionExportService {
       );
     }
 
-    const summary = await this.index.get(input.sessionId);
-    if (summary === undefined) {
-      throw new Error2(
-        ErrorCodes.SESSION_NOT_FOUND,
-        `Session "${input.sessionId}" does not exist`,
-        { details: { sessionId: input.sessionId } },
-      );
-    }
-
-    const liveSummary = await this.flushLiveSession(summary);
+    const liveSummary = await this.resolveExportSummary(input.sessionId);
     options.signal?.throwIfAborted();
     if (input.includeGlobalLog === true) {
       await this.warnIfFails('export global log flush failed', () => this.log.flush(), {
@@ -92,23 +84,72 @@ export class SessionExportService implements ISessionExportService {
     });
   }
 
-  private async flushLiveSession(summary: SessionSummary): Promise<ExportSessionDirectorySummary> {
+  private async resolveExportSummary(sessionId: string): Promise<ExportSessionDirectorySummary> {
+    const live = this.liveSession(sessionId);
+    if (live !== undefined) {
+      const context = readOptionalSessionContext(live);
+      if (context !== undefined) {
+        return this.flushLiveSessionHandle(live, context);
+      }
+    }
+
+    const summary = await this.index.get(sessionId);
+    const postIndexLive = live ?? this.liveSession(sessionId);
+    if (postIndexLive !== undefined) {
+      const context = readOptionalSessionContext(postIndexLive);
+      if (context !== undefined) {
+        return this.flushLiveSessionHandle(postIndexLive, context);
+      }
+    }
+    if (summary === undefined) {
+      throw new Error2(
+        ErrorCodes.SESSION_NOT_FOUND,
+        `Session "${sessionId}" does not exist`,
+        { details: { sessionId } },
+      );
+    }
+
     const workspace = await this.workspaces.get(summary.workspaceId);
     const sessionDir = sessionDirOf(
       this.bootstrap.homeDir,
       workspacePersistenceScope(this.bootstrap.scope('sessions'), summary.workspaceId),
       summary.id,
     );
-    let exportSummary: ExportSessionDirectorySummary = {
+    if (postIndexLive !== undefined) {
+      return this.flushLiveSessionHandle(postIndexLive, {
+        sessionId: summary.id,
+        workspaceId: summary.workspaceId,
+        sessionDir,
+        cwd: workspace?.root ?? '',
+        fallbackTitle: summary.title,
+      });
+    }
+    return {
       id: summary.id,
       title: summary.title,
       workspaceDir: workspace?.root,
       sessionDir,
     };
-    const handle = this.liveSession(summary.id);
-    if (handle === undefined) {
-      return exportSummary;
-    }
+  }
+
+  private async flushLiveSessionHandle(
+    handle: ISessionScopeHandle,
+    source: {
+      readonly sessionId: string;
+      readonly workspaceId: string;
+      readonly sessionDir: string;
+      readonly cwd: string;
+      readonly fallbackTitle?: string;
+    },
+  ): Promise<ExportSessionDirectorySummary> {
+    const workspace = await this.workspaces.get(source.workspaceId);
+    const workspaceDir = workspace?.root ?? (source.cwd.length > 0 ? source.cwd : undefined);
+    let exportSummary: ExportSessionDirectorySummary = {
+      id: source.sessionId,
+      title: source.fallbackTitle ?? '',
+      workspaceDir,
+      sessionDir: source.sessionDir,
+    };
 
     try {
       const metadata = handle.accessor.get(ISessionMetadata);
@@ -117,8 +158,8 @@ export class SessionExportService implements ISessionExportService {
       exportSummary = {
         id: meta.id,
         title: meta.title,
-        workspaceDir: workspace?.root,
-        sessionDir,
+        workspaceDir,
+        sessionDir: source.sessionDir,
       };
     } catch (error) {
       this.log.warn('flushMetadata failed before export', { error });
@@ -271,6 +312,14 @@ export async function exportSessionDirectory(input: {
     if (desktopSource !== undefined && !desktopSourceTransferred) {
       await desktopSource.close().catch(() => {});
     }
+  }
+}
+
+function readOptionalSessionContext(handle: ISessionScopeHandle): ISessionContext | undefined {
+  try {
+    return handle.accessor.get(ISessionContext);
+  } catch {
+    return undefined;
   }
 }
 

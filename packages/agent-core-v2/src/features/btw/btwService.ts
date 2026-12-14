@@ -192,7 +192,7 @@ export class SessionBranchService extends Service implements ISessionBranchServi
       agentId,
       meta,
       undefined,
-      { inlineByteBudget: PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET, skipRequestAndMcp: true },
+      { inlineByteBudget: PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET, skipRequestAndMcp: true, sessionScope: this.session.scope() },
     );
     const createOptions = resolvePersistedAgentCreateOptions(agentId, meta, profile);
     return this.lifecycle.create(createOptions ?? {

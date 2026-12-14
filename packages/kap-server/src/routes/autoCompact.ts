@@ -81,6 +81,8 @@ export function registerAutoCompactRoutes(app: RouteHost, core: Scope): void {
             req.params.session_id,
             req.params.agent_id,
             observed.metadata,
+            undefined,
+            observed.sessionScope,
           );
           if (persisted !== undefined) {
             reply.send(okEnvelope(persisted, req.id));

@@ -200,7 +200,11 @@ function toSummary(sessionId: string, ownerId: string, source: 'live' | 'persist
   });
 }
 
-export async function readSessionAgentTasks(core: Scope, summary: SessionSummary, query: ListAgentTasksQuery): Promise<ListAgentTasksResponse> {
+export async function readSessionAgentTasks(
+  core: Scope,
+  summary: Pick<SessionSummary, 'id' | 'workspaceId'>,
+  query: ListAgentTasksQuery,
+): Promise<ListAgentTasksResponse> {
   const session = getLiveSessionById(core.accessor, summary.id);
   const scope = session?.accessor.get(ISessionContext).scope()
     ?? sessionScopeOf(workspacePersistenceScope('sessions', summary.workspaceId), summary.id);

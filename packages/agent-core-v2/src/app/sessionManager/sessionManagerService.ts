@@ -489,8 +489,9 @@ export class SessionManager implements ISessionManager {
         await this.runWorkspaceOperation(target.workspaceId, () => target.controller.saveEphemeral(sessionId));
         saved = true;
       } finally {
-        if (saved || await this.index.get(sessionId, target.workspaceId).catch(() => undefined) !== undefined) {
+        if (saved || !target.controller.hasEphemeralSession(sessionId)) {
           this.ephemeral.delete(sessionId);
+          this.retireControllerIfIdle(target.workspaceId, target.controller);
         }
       }
     });
@@ -618,6 +619,9 @@ export class SessionManager implements ISessionManager {
       }),
       target.release,
     );
+    if (temporary !== undefined) {
+      this.retireControllerIfIdle(target.workspaceId, target.controller);
+    }
   }
 
   async fork(options: ForkSessionOptions): Promise<ISessionScopeHandle> {
@@ -1289,8 +1293,25 @@ export class SessionManager implements ISessionManager {
     return controller;
   }
 
+  private hasEphemeralController(controller: SessionLifecycleService): boolean {
+    for (const entry of this.ephemeral.values()) {
+      if (entry.controller === controller) return true;
+    }
+    return false;
+  }
+
+  private retireControllerIfIdle(workspaceId: string, controller: SessionLifecycleService): void {
+    for (const entry of this.controllerEntries) {
+      if (entry.controller === controller) {
+        this.retireEntryIfIdle(workspaceId, entry);
+        return;
+      }
+    }
+  }
+
   private retireEntryIfIdle(workspaceId: string, entry: SessionControllerEntry): void {
     if (entry.sessionCount !== 0 || !this.controllerEntries.has(entry)) return;
+    if (this.hasEphemeralController(entry.controller)) return;
     this.controllerEntries.delete(entry);
     this.controllerWorkspaces.delete(entry.controller);
     if (this.controllers.get(workspaceId) === entry) this.controllers.delete(workspaceId);

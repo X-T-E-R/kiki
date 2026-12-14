@@ -53,6 +53,7 @@ export interface PersistedAgentProfileSnapshot extends Omit<PersistedProfileFiel
 export interface PersistedAgentProfileReadOptions {
   readonly inlineByteBudget?: number;
   readonly skipRequestAndMcp?: boolean;
+  readonly sessionScope?: string;
 }
 
 export const PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET = 8 << 20;
@@ -127,7 +128,7 @@ export async function readPersistedAgentProfileSnapshot(
 ): Promise<PersistedAgentProfileSnapshot | undefined> {
   signal?.throwIfAborted();
   const scope = agentScopeOf(
-    sessionScopeOf(workspacePersistenceScope('sessions', workspaceId), sessionId),
+    options?.sessionScope ?? sessionScopeOf(workspacePersistenceScope('sessions', workspaceId), sessionId),
     agentId,
   );
   const storage = 'accessor' in core ? core.accessor.get(IFileSystemStorageService) : core.storage;
@@ -378,13 +379,13 @@ async function* filteredProfileRecords(
   let pending = '';
   let lastRequest: string | undefined;
   const emit = function* (line: string): Generator<WireRecord> {
-    const head = line.slice(0, 96);
-    if (!PROFILE_LINE_MARKERS.some((marker) => head.includes(marker))) return;
-    if (head.includes(`"type":"${LlmRequest.type}"`)) {
+    const head = new Set(line.slice(0, 96));
+    if (!PROFILE_LINE_MARKERS.some((marker) => head.has(marker))) return;
+    if (head.has(`"type":"${LlmRequest.type}"`)) {
       if (!skipRequestAndMcp && Buffer.byteLength(line) <= PERSISTED_AGENT_PROFILE_REQUEST_PARSE_MAX_BYTES) lastRequest = line;
       return;
     }
-    if (skipRequestAndMcp && head.includes(`"type":"${McpToolsDiscovered.type}"`)) return;
+    if (skipRequestAndMcp && head.has(`"type":"${McpToolsDiscovered.type}"`)) return;
     const record = parseProfileLine(line);
     if (record !== undefined) yield record;
   };
@@ -436,6 +437,17 @@ function cachePersistedAgentProfile(
   scope: string,
   entry: PersistedAgentProfileCacheEntry,
 ): void {
+  const existing = cache.get(scope);
+  if (
+    existing !== undefined &&
+    existing.size === entry.size &&
+    existing.mtimeMs === entry.mtimeMs &&
+    existing.metadataKey === entry.metadataKey &&
+    existing.hasRequestAndMcp &&
+    !entry.hasRequestAndMcp
+  ) {
+    return;
+  }
   if (!cache.has(scope) && cache.size >= PERSISTED_AGENT_PROFILE_CACHE_MAX_ENTRIES) {
     const oldest = cache.keys().next().value;
     if (oldest !== undefined) cache.delete(oldest);

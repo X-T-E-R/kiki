@@ -11,6 +11,7 @@ import {
   workspacePersistenceScope,
   IAgentLifecycleService,
   IAgentTaskService,
+  ISessionContext,
   ISessionIndex,
   MAIN_AGENT_ID,
   getLiveSessionById,
@@ -62,10 +63,13 @@ export function registerTasksRoutes(app: RouteHost, core: Scope): void {
     description: 'Read task metadata across live and persisted session owners without opening agents',
     tags: ['tasks'],
   }, async (req, reply) => {
-    const summary = await core.accessor.get(ISessionIndex).get(req.params.session_id);
-    if (summary === undefined) { reply.send(sessionNotFound(req.params.session_id, req.id)); return; }
+    const live = getLiveSessionById(core.accessor, req.params.session_id);
+    const target = live !== undefined
+      ? { id: req.params.session_id, workspaceId: live.accessor.get(ISessionContext).workspaceId }
+      : await core.accessor.get(ISessionIndex).get(req.params.session_id);
+    if (target === undefined) { reply.send(sessionNotFound(req.params.session_id, req.id)); return; }
     try {
-      reply.send(okEnvelope(await readSessionAgentTasks(core, summary, req.query), req.id));
+      reply.send(okEnvelope(await readSessionAgentTasks(core, target, req.query), req.id));
     } catch (error) {
       if (!(error instanceof AgentTasksPageTokenError)) throw error;
       reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, error.message, req.id));
@@ -503,18 +507,23 @@ async function resolveSessionTasks(
   sid: string,
   agentId?: string,
 ): Promise<ResolvedTasks> {
-  const summary = await core.accessor.get(ISessionIndex).get(sid);
-  if (summary === undefined) return { kind: 'session_not_found' };
+  let session = getLiveSessionById(core.accessor, sid);
+  const summary = session === undefined ? await core.accessor.get(ISessionIndex).get(sid) : undefined;
+  if (session === undefined && summary === undefined) {
+    session = getLiveSessionById(core.accessor, sid);
+    if (session === undefined) return { kind: 'session_not_found' };
+  }
 
-  const session = getLiveSessionById(core.accessor, sid);
   const ownerId = agentId ?? MAIN_AGENT_ID;
   const agent = session?.accessor.get(IAgentLifecycleService).get(ownerId);
-  if (session === undefined || ownerId === MAIN_AGENT_ID && agent === undefined) {
+  if (session === undefined || (ownerId === MAIN_AGENT_ID && agent === undefined)) {
     if (ownerId === '.' || ownerId === '..' || /[/\\\0]/.test(ownerId) || ownerId.length === 0) {
       return { kind: 'agent_not_found', agentId: ownerId };
     }
     const bootstrap = core.accessor.get(IBootstrapService);
-    const scope = sessionScopeOf(workspacePersistenceScope(bootstrap.scope('sessions'), summary.workspaceId), sid);
+    const scope = session !== undefined
+      ? session.accessor.get(ISessionContext).scope()
+      : sessionScopeOf(workspacePersistenceScope(bootstrap.scope('sessions'), summary!.workspaceId), sid);
     const ownerScope = agentScopeOf(scope, ownerId);
     const docs = core.accessor.get(IAtomicDocumentStore);
     const storage = core.accessor.get(IFileSystemStorageService);
