@@ -10,7 +10,6 @@ export default defineConfig({
       { find: /^@kiki\/plugin-sdk$/, replacement: pkg('plugin-sdk/src/index.ts') },
       { find: /^@kiki\/plugin-sdk\/(.+)$/, replacement: pkg('plugin-sdk/src/$1.ts') },
       { find: /^@kiki\/protocol$/, replacement: pkg('protocol/src/index.ts') },
-      { find: /^@kiki\/protocol\/(.+)$/, replacement: pkg('protocol/src/$1.ts') },
       { find: /^@kiki\/kaos$/, replacement: pkg('kaos/src/index.ts') },
       { find: /^@kiki\/kaos\/(.+)$/, replacement: pkg('kaos/src/$1') },
       { find: /^@kiki\/agent-profiles$/, replacement: pkg('agent-profiles/src/index.ts') },
