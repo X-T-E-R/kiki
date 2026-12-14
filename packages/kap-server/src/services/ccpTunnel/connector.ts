@@ -12,6 +12,8 @@ import { AdmissionError, sameIdentity } from '../connections/admission';
 const REMOTE_POSIX_PATH = 'export PATH=~/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; ';
 const CCP_RUNTIME_RE = /^ccp:([A-Za-z0-9][A-Za-z0-9_-]{0,127})(?::(\d{1,5}))?$/;
 const CCP_SESSION_ID_RE = /^ssh_[A-Za-z0-9]+$/;
+const DEFAULT_TUNNEL_READINESS_TIMEOUT_MS = 30_000;
+const DEFAULT_OPEN_TIMEOUT_MS = 45_000;
 
 /** Active managed CCP SSH tunnel process forwarding a local loopback port to a remote Kiki TLS port. */
 export interface CcpTunnelProcess {
@@ -230,12 +232,26 @@ function waitStreamSettled(
   });
 }
 
+/** Optional constructor settings for `SystemCcpTunnelRunner`. */
+export interface SystemCcpTunnelRunnerOptions {
+  readonly readinessTimeoutMs?: number;
+}
+
 /** Default OS process runner that invokes `ccp` under `IHostProcessService` owned-tree supervision. */
 export class SystemCcpTunnelRunner implements CcpTunnelRunner {
   private readonly procs = new Set<IHostProcess>();
+  private readonly readinessTimeoutMs: number;
   private closed = false;
 
-  constructor(private readonly host: Pick<IHostProcessService, 'spawn'> = new HostProcessService()) {}
+  constructor(
+    private readonly host: Pick<IHostProcessService, 'spawn'> = new HostProcessService(),
+    options?: SystemCcpTunnelRunnerOptions,
+  ) {
+    const rawReadiness = options?.readinessTimeoutMs;
+    this.readinessTimeoutMs = rawReadiness !== undefined && Number.isFinite(rawReadiness) && rawReadiness > 0
+      ? Math.floor(rawReadiness)
+      : DEFAULT_TUNNEL_READINESS_TIMEOUT_MS;
+  }
 
   private async spawnCcp(args: readonly string[]): Promise<IHostProcess> {
     if (this.closed) throw new AdmissionError(499, 'ccp_tunnel_owner_closed');
@@ -392,12 +408,20 @@ export class SystemCcpTunnelRunner implements CcpTunnelRunner {
       },
     );
 
+    const readinessTimeout = new AbortController();
+    const readinessTimer = setTimeout(() => {
+      readinessTimeout.abort(new AdmissionError(504, 'ccp_tunnel_readiness_timeout'));
+    }, this.readinessTimeoutMs);
+    readinessTimer.unref();
+
     try {
-      await waitForLoopbackTcp(localPort, AbortSignal.any([parent, lifetime.signal]));
+      await waitForLoopbackTcp(localPort, AbortSignal.any([parent, lifetime.signal, readinessTimeout.signal]));
       return { endpoint: `https://127.0.0.1:${localPort}`, signal: lifetime.signal, close };
     } catch (error) {
       await close();
       throw error;
+    } finally {
+      clearTimeout(readinessTimer);
     }
   }
 
@@ -417,6 +441,7 @@ export interface CcpKeepaliveScheduler {
 export interface CcpTunnelConnectorOptions {
   readonly logger?: { warn(obj: Record<string, unknown>, msg: string): void };
   readonly scheduler?: CcpKeepaliveScheduler;
+  readonly openTimeoutMs?: number;
 }
 
 interface CcpSlot {
@@ -448,6 +473,7 @@ export class CcpTunnelConnector {
   private readonly runner: CcpTunnelRunner;
   private readonly logger?: { warn(obj: Record<string, unknown>, msg: string): void };
   private readonly scheduler: CcpKeepaliveScheduler;
+  private readonly openTimeoutMs: number;
   private onTunnelDropped?: (connectionId: string, endpoint: string) => void;
 
   constructor(
@@ -457,6 +483,10 @@ export class CcpTunnelConnector {
     this.runner = runner;
     this.logger = options?.logger;
     this.scheduler = options?.scheduler ?? DEFAULT_KEEPALIVE_SCHEDULER;
+    const rawOpenTimeout = options?.openTimeoutMs;
+    this.openTimeoutMs = rawOpenTimeout !== undefined && Number.isFinite(rawOpenTimeout) && rawOpenTimeout > 0
+      ? Math.floor(rawOpenTimeout)
+      : DEFAULT_OPEN_TIMEOUT_MS;
   }
 
   setOnTunnelDropped(listener: (connectionId: string, endpoint: string) => void): void {
@@ -565,21 +595,59 @@ export class CcpTunnelConnector {
       current.tunnel = undefined;
     }
     if (current.pending === undefined) {
-      const openSignal = AbortSignal.any([this.lifetime.signal, current.lifetime.signal]);
-      current.pending = (async () => {
-        const runtimeInfo = await this.checkAndConfigureRuntime(current, openSignal);
-        const sessionId = await this.runner.prepare(record.transport.runtimeId, openSignal);
+      const tunnelLifetimeSignal = AbortSignal.any([this.lifetime.signal, current.lifetime.signal]);
+      const openController = new AbortController();
+      const openTimer = setTimeout(() => {
+        openController.abort(new AdmissionError(504, 'ccp_tunnel_open_timeout'));
+      }, this.openTimeoutMs);
+      openTimer.unref();
+      const setupSignal = AbortSignal.any([tunnelLifetimeSignal, openController.signal]);
+      const openProcessController = new AbortController();
+      let opened = false;
+      const onLifetimeAbort = () => openProcessController.abort(tunnelLifetimeSignal.reason);
+      const onOpenTimeout = () => {
+        if (!opened) openProcessController.abort(openController.signal.reason);
+      };
+      tunnelLifetimeSignal.addEventListener('abort', onLifetimeAbort, { once: true });
+      openController.signal.addEventListener('abort', onOpenTimeout, { once: true });
+      if (tunnelLifetimeSignal.aborted) onLifetimeAbort();
+      if (openController.signal.aborted) onOpenTimeout();
+
+      const pending = (async () => {
+        const runtimeInfo = await this.checkAndConfigureRuntime(current, setupSignal);
+        const sessionId = await this.runner.prepare(record.transport.runtimeId, setupSignal);
         const localPort = await allocateLoopbackPort();
-        const tunnel = await this.runner.openTunnel(
+        const openPromise = this.runner.openTunnel(
           sessionId,
           localPort,
           record.transport.remoteTlsPort,
-          openSignal,
+          openProcessController.signal,
         );
-        if (this.slots.get(record.id) !== current || openSignal.aborted) {
+        void openPromise.then(
+          (lateTunnel) => {
+            if (!opened && (setupSignal.aborted || this.slots.get(record.id) !== current)) {
+              void lateTunnel.close().catch(() => {});
+            }
+          },
+          () => {},
+        );
+        const tunnel = await raceAbort(openPromise, setupSignal);
+        if (this.slots.get(record.id) !== current || tunnelLifetimeSignal.aborted || openController.signal.aborted) {
           await tunnel.close().catch(() => {});
-          throw new AdmissionError(499, 'ccp_tunnel_cancelled');
+          throw openController.signal.aborted
+            ? openController.signal.reason
+            : new AdmissionError(499, 'ccp_tunnel_cancelled');
         }
+        opened = true;
+        clearTimeout(openTimer);
+        openController.signal.removeEventListener('abort', onOpenTimeout);
+        tunnel.signal.addEventListener(
+          'abort',
+          () => {
+            tunnelLifetimeSignal.removeEventListener('abort', onLifetimeAbort);
+          },
+          { once: true },
+        );
         current.tunnel = tunnel;
         this.watchTunnelDrop(record.id, current, tunnel);
         this.scheduleKeepalive(record.id, current, runtimeInfo?.idleTimeoutMinutes);
@@ -590,8 +658,15 @@ export class CcpTunnelConnector {
           pinnedFingerprint: record.pinnedFingerprint,
         };
       })().finally(() => {
-        if (current.pending !== undefined) current.pending = undefined;
+        clearTimeout(openTimer);
+        openController.signal.removeEventListener('abort', onOpenTimeout);
+        if (!opened) {
+          tunnelLifetimeSignal.removeEventListener('abort', onLifetimeAbort);
+        }
+        if (current.pending === pending) current.pending = undefined;
       });
+      current.pending = pending;
+      void pending.catch(() => {});
     }
     const resolved = await raceAbort(current.pending, signal);
     signal.throwIfAborted();

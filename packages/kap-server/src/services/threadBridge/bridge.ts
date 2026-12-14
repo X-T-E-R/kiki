@@ -30,7 +30,7 @@ import { peerAudience, peerGrant } from '../connections/audience';
 import type { CredentialValidator } from '../auth/credentials';
 import type { RemoteConnectionManager } from '../connections/manager';
 import { machineLabel } from '../connections/pairing';
-import { evictPinnedAgent, isRetryableTransportError, peerFetch } from '../connections/peerTls';
+import { evictPinnedAgent, isPreDispatchTransportError, isRetryableTransportError, peerFetch } from '../connections/peerTls';
 import { backupCorruptPrivateFile, readPrivateFile, writePrivateFile } from '../auth/privateFiles';
 import { createServerLogger, type ServerLogger } from '../pinoLoggerService';
 import type { TranscriptService } from '../transcript/transcriptService';
@@ -1666,43 +1666,56 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
       const serializedBody = JSON.stringify(body);
       const responseLimit = operation === 'read' ? SESSION_READ_BODY_BYTES : operation === 'tools_call' ? 16 * 1024 * 1024 : operation === 'tools_list' ? 512 * 1024 : operation === 'list' ? PEER_BRIDGE_LIST_MAX_RESPONSE_BYTES : 16 * 1024;
       let lastEndpoint = descriptor.endpoint;
+      let httpDispatched = false;
       const sendOverHttp = async (): Promise<T> => {
+        httpDispatched = false;
         const transport = await this.connections.acquireTransport(link.connectionId, lease.signal, 'bridge');
         if (!sameIdentity(transport.target, descriptor.target)) denied('bridge_identity_mismatch');
         lastEndpoint = transport.endpoint;
-        if (record.pinnedFingerprint === undefined && record.transport?.kind !== 'peer_socket') {
-          const peerCredential = await this.connections.secrets.read<{ grant: string; grantId: string }>({ connectionId: record.credentialRef, purpose: 'gui' }).catch((error: NodeJS.ErrnoException) => {
-            if (error.code === 'ENOENT' && !record.purposes.includes('gui')) return undefined;
-            throw error;
-          });
-          if (peerCredential !== undefined) {
-            await this.connections.provePeer(transport.endpoint, record.target, { grant: peerCredential.grant, grantId: peerCredential.grantId }, lease.signal, record.pinnedFingerprint);
+        try {
+          if (record.pinnedFingerprint === undefined && record.transport?.kind !== 'peer_socket') {
+            const peerCredential = await this.connections.secrets.read<{ grant: string; grantId: string }>({ connectionId: record.credentialRef, purpose: 'gui' }).catch((error: NodeJS.ErrnoException) => {
+              if (error.code === 'ENOENT' && !record.purposes.includes('gui')) return undefined;
+              throw error;
+            });
+            if (peerCredential !== undefined) {
+              await this.connections.provePeer(transport.endpoint, record.target, { grant: peerCredential.grant, grantId: peerCredential.grantId }, lease.signal, record.pinnedFingerprint);
+            }
           }
-        }
-        lease.signal.throwIfAborted();
-        const response = await peerFetch(
-          new URL(`/api/thread-bridge/${operation}`, transport.endpoint),
-          {
-            method: 'POST',
-            signal: lease.signal,
-            headersTimeoutMs: timeoutMs,
-            headers: {
-              authorization: `Bearer ${credential}`,
-              'content-type': 'application/json',
-              ...(capabilities !== undefined ? { [BRIDGE_CAPABILITIES_HEADER]: capabilities.join(',') } : {}),
+          lease.signal.throwIfAborted();
+          const requestUrl = new URL(`/api/thread-bridge/${operation}`, transport.endpoint);
+          if (requestUrl.protocol === 'http:' || requestUrl.protocol === 'https:') {
+            httpDispatched = true;
+          }
+          const response = await peerFetch(
+            requestUrl,
+            {
+              method: 'POST',
+              signal: lease.signal,
+              headersTimeoutMs: timeoutMs,
+              headers: {
+                authorization: `Bearer ${credential}`,
+                'content-type': 'application/json',
+                ...(capabilities !== undefined ? { [BRIDGE_CAPABILITIES_HEADER]: capabilities.join(',') } : {}),
+              },
+              body: serializedBody,
             },
-            body: serializedBody,
-          },
-          record.pinnedFingerprint,
-        );
-        const envelope = await readBoundedJsonBody(response, responseLimit, lease.signal) as RemoteEnvelope<T>;
-        if (!response.ok || envelope.code !== 0) throwBridgeEnvelopeError(response.ok ? 409 : response.status, envelope);
-        if (!sameIdentity(envelope.data.identity, descriptor.target)) denied('bridge_identity_mismatch');
-        return envelope.data.result;
+            record.pinnedFingerprint,
+          );
+          const envelope = await readBoundedJsonBody(response, responseLimit, lease.signal) as RemoteEnvelope<T>;
+          if (!response.ok || envelope.code !== 0) throwBridgeEnvelopeError(response.ok ? 409 : response.status, envelope);
+          if (!sameIdentity(envelope.data.identity, descriptor.target)) denied('bridge_identity_mismatch');
+          return envelope.data.result;
+        } catch (error) {
+          this.connections.invalidateSshTunnelIfUnreachable(link.connectionId, transport.endpoint, error);
+          throw error;
+        }
       };
       try {
         return await sendOverHttp();
       } catch (firstError) {
+        const canReplay = operation !== 'tools_call';
+        const definitelyNotDispatched = !httpDispatched || isPreDispatchTransportError(firstError);
         if (
           record.reversePeerGrantId !== undefined
           && this.peerBridges?.isAttached(record.reversePeerGrantId, operation)
@@ -1710,10 +1723,11 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
           && !this.lifetime.signal.aborted
           && !lease.signal.aborted
           && !(firstError instanceof AdmissionError && firstError.status < 500)
+          && (canReplay || definitelyNotDispatched)
         ) {
           return await sendOverReverseSocket(record.reversePeerGrantId);
         }
-        if (operation === 'tools_call' || parent?.aborted || this.lifetime.signal.aborted || lease.signal.aborted || !isRetryableTransportError(firstError)) {
+        if (!canReplay || parent?.aborted || this.lifetime.signal.aborted || lease.signal.aborted || !isRetryableTransportError(firstError)) {
           throw firstError;
         }
         evictPinnedAgent(lastEndpoint, record.pinnedFingerprint);

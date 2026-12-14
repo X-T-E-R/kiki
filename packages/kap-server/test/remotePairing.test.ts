@@ -13,12 +13,13 @@ import type { FastifyInstance } from 'fastify';
 import { evictPinnedAgent, peerFetch } from '../src/services/connections/peerTls';
 import { loadPeerTlsIdentity, spkiFingerprint } from '../src/services/connections/tlsIdentity';
 import { pairOutbound, PeerListeners, type PairingHooks } from '../src/services/connections/pairing';
-import { formatPairingUri, matchConnectionOperation, parsePairingUri } from '@kiki/protocol';
+import { PEER_BRIDGE_CAPABILITY_GUI_FORWARD_V1, formatPairingUri, matchConnectionOperation, parsePairingUri } from '@kiki/protocol';
 import { registerRemoteConnectionRoutes } from '../src/routes/remoteConnections';
 import { AdmissionError, ConnectionAdmission } from '../src/services/connections/admission';
 import { ConnectionAudience, isPeerProcedureAllowed } from '../src/services/connections/audience';
 import { RemoteConnectionManager, validateEndpoint } from '../src/services/connections/manager';
 import { directEndpoints, PairingRateLimit } from '../src/services/connections/pairing';
+import { PeerBridgeConnection, PeerBridgeRegistry } from '../src/transport/klient/peerBridgeSocket';
 import * as privateFiles from '../src/services/auth/privateFiles';
 
 const homes: string[] = [];
@@ -1252,6 +1253,298 @@ describe('paired peer surface parity and host boundaries', () => {
       await admission.close();
       peer.closeAllConnections();
       await new Promise<void>((resolve) => peer.close(() => resolve()));
+    }
+  });
+
+  it('REV-01: blocks cross-transport replay of non-idempotent POSTs after dispatch while preserving GET, creation_id, and unsent failovers in both directions', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'kiki-rev01-gui-')); homes.push(home);
+    const tls = await loadPeerTlsIdentity(home);
+    const fingerprint = spkiFingerprint(new X509Certificate(tls.cert).publicKey);
+    const admission = new ConnectionAdmission(join(home, 'target'), identity('target'));
+    const manager = new RemoteConnectionManager(join(home, 'source'), identity('source'));
+    let directSessionCreateHits = 0;
+    let directForkHits = 0;
+    let directPromoteHits = 0;
+    let directMetaHits = 0;
+    let dropDirectSessionCreate = false;
+    let dropAllDirectSessionCreate = false;
+    let dropAllDirectFork = false;
+    let dropAllDirectPromote = false;
+    let dropDirectMeta = false;
+    let dropAllDirectMeta = false;
+    const peer = createHttpsServer(tls, (req, res) => {
+      void (async () => {
+        if (req.url === '/api/remote-connections/pair/claim') {
+          let body = ''; for await (const part of req) body += part;
+          const input = JSON.parse(body);
+          const claim = await admission.claimPair(input.code, input.source, input.sourceLabel);
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ code: 0, data: { target: claim.target, targetLabel: 'Target', peerToken: claim.peerToken, grantId: claim.grantId, revision: claim.revision } }));
+          return;
+        }
+        if (req.url === '/api/remote-connections/handshake') {
+          const proof = admission.inspectHandshakeProof({ nonce: String(req.headers['x-kiki-handshake-nonce']), proof: String(req.headers['x-kiki-handshake-proof']), grantId: String(req.headers['x-kiki-handshake-grant']) });
+          if (proof !== undefined) { res.setHeader('x-kiki-handshake-status', proof.status); res.setHeader('x-kiki-handshake-proof', proof.proof); }
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ code: 0, data: { identity: admission.identity, serverId: 'peer', inboundEnabled: true } }));
+          return;
+        }
+        if (req.method === 'POST' && req.url === '/api/sessions') {
+          directSessionCreateHits += 1;
+          if (dropDirectSessionCreate || dropAllDirectSessionCreate) {
+            dropDirectSessionCreate = false;
+            req.socket.destroy();
+            return;
+          }
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ code: 0, data: { id: `direct-${directSessionCreateHits}` } }));
+          return;
+        }
+        if (req.method === 'POST' && req.url === '/api/sessions/sess-1:fork') {
+          directForkHits += 1;
+          if (dropAllDirectFork) {
+            req.socket.destroy();
+            return;
+          }
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ code: 0, data: { via: 'direct', op: 'fork' } }));
+          return;
+        }
+        if (req.method === 'POST' && req.url === '/api/sessions/sess-1/agents/agent-1:promote') {
+          directPromoteHits += 1;
+          if (dropAllDirectPromote) {
+            req.socket.destroy();
+            return;
+          }
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ code: 0, data: { via: 'direct', op: 'promote' } }));
+          return;
+        }
+        if (req.method === 'GET' && req.url === '/api/meta') {
+          directMetaHits += 1;
+          if (dropDirectMeta || dropAllDirectMeta) {
+            dropDirectMeta = false;
+            req.socket.destroy();
+            return;
+          }
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ code: 0, data: { via: 'direct' } }));
+          return;
+        }
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ code: 0, data: { ok: true } }));
+      })().catch((error) => res.destroy(error));
+    });
+    peer.listen(0, '127.0.0.1'); await once(peer, 'listening');
+    const address = peer.address(); if (address === null || typeof address === 'string') throw new Error('No peer address');
+    const endpoint = `https://127.0.0.1:${address.port}`;
+
+    const registry = new PeerBridgeRegistry();
+    let reverseSessionCreateHits = 0;
+    let reverseForkHits = 0;
+    let reversePromoteHits = 0;
+    let reverseMetaHits = 0;
+    let reverseMode: 'ok' | 'drop_after_send' | 'offline_before_send' = 'ok';
+    let activeReverseConn: PeerBridgeConnection | undefined;
+    const attachReverse = (grantId: string): PeerBridgeConnection => {
+      activeReverseConn?.dispose();
+      const conn = new PeerBridgeConnection(grantId, registry, (frame) => {
+        if (frame.type !== 'bridge_request' || typeof frame.id !== 'string') return true;
+        const payload = frame.data as { body?: { path?: string; method?: string } };
+        const path = payload.body?.path ?? '';
+        if (reverseMode === 'offline_before_send') {
+          return false;
+        }
+        if (path === '/api/sessions') reverseSessionCreateHits += 1;
+        if (path === '/api/sessions/sess-1:fork') reverseForkHits += 1;
+        if (path === '/api/sessions/sess-1/agents/agent-1:promote') reversePromoteHits += 1;
+        if (path === '/api/meta') reverseMetaHits += 1;
+        if (reverseMode === 'drop_after_send') {
+          reverseMode = 'ok';
+          setImmediate(() => conn.dispose());
+          return true;
+        }
+        conn.receive({
+          type: 'bridge_response',
+          id: frame.id,
+          data: { status: 200, envelope: { code: 0, msg: 'ok', data: { via: 'reverse', path } } },
+        });
+        return true;
+      });
+      conn.receive({
+        type: 'bridge_attach',
+        id: `attach-${randomUUID()}`,
+        data: { operations: ['gui_forward'], capabilities: [PEER_BRIDGE_CAPABILITY_GUI_FORWARD_V1] },
+      });
+      activeReverseConn = conn;
+      return conn;
+    };
+
+    try {
+      const paired = await pairOutbound(manager, { endpoint, code: (await admission.createPairCode()).code, backgroundSummary: false, requestBridge: false }, undefined);
+      const grantId = admission.status().grants[0]!.id;
+      await manager.ensurePeerBridgeTarget({ grantId, label: 'Target', target: admission.identity });
+      manager.setPeerBridgeRegistry(registry);
+      attachReverse(grantId);
+
+      const lease = manager.lease(paired.id);
+      try {
+        const warmup = await manager.forward(paired.id, { operation: 'meta' }, lease.signal);
+        expect(warmup.status).toBe(200);
+        await warmup.json();
+
+        dropDirectSessionCreate = true;
+        await expect(manager.forward(paired.id, { operation: 'sessionCreate', body: { work_dir: '/tmp/work' } }, lease.signal)).rejects.toThrow();
+        expect(directSessionCreateHits).toBe(1);
+        expect(reverseSessionCreateHits).toBe(0);
+
+        dropAllDirectSessionCreate = true;
+        await expect(
+          manager.forward(
+            paired.id,
+            { operation: 'sessionCreate', body: { work_dir: '/tmp/work', creation_id: 'not-a-uuid' } },
+            lease.signal,
+          ),
+        ).rejects.toThrow();
+        expect(reverseSessionCreateHits).toBe(0);
+
+        const idempotentCreate = await manager.forward(
+          paired.id,
+          { operation: 'sessionCreate', body: { work_dir: '/tmp/work', creation_id: randomUUID() } },
+          lease.signal,
+        );
+        dropAllDirectSessionCreate = false;
+        expect(idempotentCreate.status).toBe(200);
+        expect(await idempotentCreate.json()).toMatchObject({ data: { via: 'reverse' } });
+        expect(directSessionCreateHits).toBeGreaterThanOrEqual(3);
+        expect(reverseSessionCreateHits).toBe(1);
+
+        reverseMode = 'drop_after_send';
+        const directBeforeRevDrop = directSessionCreateHits;
+        await expect(manager.forward(paired.id, { operation: 'sessionCreate', body: { work_dir: '/tmp/work' } }, lease.signal)).rejects.toMatchObject({
+          status: 503,
+          reason: 'target_temporarily_unavailable',
+        });
+        expect(reverseSessionCreateHits).toBe(2);
+        expect(directSessionCreateHits).toBe(directBeforeRevDrop);
+
+        attachReverse(grantId);
+        reverseMode = 'drop_after_send';
+        const resetDirect1 = await manager.forward(paired.id, { operation: 'meta' }, lease.signal);
+        expect(resetDirect1.status).toBe(200);
+        await resetDirect1.json();
+        attachReverse(grantId);
+        dropAllDirectFork = true;
+        await expect(
+          manager.forward(paired.id, { operation: 'sessionFork', params: { sessionId: 'sess-1' }, body: { title: 'No Key' } }, lease.signal),
+        ).rejects.toThrow();
+        expect(directForkHits).toBe(1);
+        expect(reverseForkHits).toBe(0);
+
+        const forkHealedReverse = await manager.forward(
+          paired.id,
+          { operation: 'sessionFork', params: { sessionId: 'sess-1' }, body: { title: 'With Key', creation_id: randomUUID() } },
+          lease.signal,
+        );
+        dropAllDirectFork = false;
+        expect(forkHealedReverse.status).toBe(200);
+        expect(await forkHealedReverse.json()).toMatchObject({ data: { via: 'reverse' } });
+        expect(reverseForkHits).toBe(1);
+
+        reverseMode = 'drop_after_send';
+        const directForkBeforeRevDrop = directForkHits;
+        const forkHealedDirect = await manager.forward(
+          paired.id,
+          { operation: 'sessionFork', params: { sessionId: 'sess-1' }, body: { title: 'Rev Fallback', creation_id: randomUUID() } },
+          lease.signal,
+        );
+        expect(forkHealedDirect.status).toBe(200);
+        expect(await forkHealedDirect.json()).toMatchObject({ data: { via: 'direct', op: 'fork' } });
+        expect(directForkHits).toBe(directForkBeforeRevDrop + 1);
+
+        reverseMode = 'ok';
+        attachReverse(grantId);
+        dropAllDirectPromote = true;
+        await expect(
+          manager.forward(
+            paired.id,
+            { operation: 'agentPromote', params: { sessionId: 'sess-1', agentId: 'agent-1' }, body: { title: 'No Key' } },
+            lease.signal,
+          ),
+        ).rejects.toThrow();
+        expect(directPromoteHits).toBe(1);
+        expect(reversePromoteHits).toBe(0);
+
+        const promoteHealedReverse = await manager.forward(
+          paired.id,
+          { operation: 'agentPromote', params: { sessionId: 'sess-1', agentId: 'agent-1' }, body: { title: 'With Key', creation_id: randomUUID() } },
+          lease.signal,
+        );
+        dropAllDirectPromote = false;
+        expect(promoteHealedReverse.status).toBe(200);
+        expect(await promoteHealedReverse.json()).toMatchObject({ data: { via: 'reverse' } });
+        expect(reversePromoteHits).toBe(1);
+
+        reverseMode = 'drop_after_send';
+        const directPromoteBeforeRevDrop = directPromoteHits;
+        const promoteHealedDirect = await manager.forward(
+          paired.id,
+          { operation: 'agentPromote', params: { sessionId: 'sess-1', agentId: 'agent-1' }, body: { title: 'Rev Fallback', creation_id: randomUUID() } },
+          lease.signal,
+        );
+        expect(promoteHealedDirect.status).toBe(200);
+        expect(await promoteHealedDirect.json()).toMatchObject({ data: { via: 'direct', op: 'promote' } });
+        expect(directPromoteHits).toBe(directPromoteBeforeRevDrop + 1);
+
+        reverseMode = 'ok';
+        attachReverse(grantId);
+        const reverseMetaBefore = reverseMetaHits;
+        dropAllDirectMeta = true;
+        const metaReverse = await manager.forward(paired.id, { operation: 'meta' }, lease.signal);
+        dropAllDirectMeta = false;
+        expect(metaReverse.status).toBe(200);
+        expect(await metaReverse.json()).toMatchObject({ data: { via: 'reverse' } });
+        expect(reverseMetaHits).toBe(reverseMetaBefore + 1);
+
+        reverseMode = 'drop_after_send';
+        const directMetaBefore = directMetaHits;
+        const metaFallbackDirect = await manager.forward(paired.id, { operation: 'meta' }, lease.signal);
+        expect(metaFallbackDirect.status).toBe(200);
+        expect(await metaFallbackDirect.json()).toMatchObject({ data: { via: 'direct' } });
+        expect(directMetaHits).toBe(directMetaBefore + 1);
+
+        reverseMode = 'ok';
+        attachReverse(grantId);
+        dropAllDirectMeta = true;
+        await manager.forward(paired.id, { operation: 'meta' }, lease.signal);
+        dropAllDirectMeta = false;
+        reverseMode = 'offline_before_send';
+        const directBeforeUnsent = directSessionCreateHits;
+        const unsentRevFallback = await manager.forward(paired.id, { operation: 'sessionCreate', body: { work_dir: '/tmp/work' } }, lease.signal);
+        expect(unsentRevFallback.status).toBe(200);
+        expect(directSessionCreateHits).toBe(directBeforeUnsent + 1);
+
+        reverseMode = 'ok';
+        attachReverse(grantId);
+        peer.closeAllConnections();
+        await new Promise<void>((resolve) => peer.close(() => resolve()));
+        evictPinnedAgent(endpoint, fingerprint);
+        const unsentDirectFallback = await manager.forward(paired.id, { operation: 'sessionCreate', body: { work_dir: '/tmp/work' } }, lease.signal);
+        expect(unsentDirectFallback.status).toBe(200);
+        expect(await unsentDirectFallback.json()).toMatchObject({ data: { via: 'reverse' } });
+        expect(reverseSessionCreateHits).toBe(3);
+      } finally {
+        lease.release();
+      }
+    } finally {
+      activeReverseConn?.dispose();
+      evictPinnedAgent(endpoint, fingerprint);
+      await manager.close();
+      await admission.close();
+      if (peer.listening) {
+        peer.closeAllConnections();
+        await new Promise<void>((resolve) => peer.close(() => resolve()));
+      }
     }
   });
 });

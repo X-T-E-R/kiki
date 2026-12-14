@@ -6,15 +6,16 @@ import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ConnectionIdentity, SshRemoteProfile, SshRemotePlan, RemoteConnection } from '@kiki/protocol';
+import { PEER_BRIDGE_CAPABILITY_GUI_FORWARD_V1, type ConnectionIdentity, type SshRemoteProfile, type SshRemotePlan, type RemoteConnection } from '@kiki/protocol';
 import { createKlient, createConnectionKlient } from '@kiki/klient/http';
 import { ISessionManager, ISessionContext, ensureMainAgent, IListThreadsTool, ISendMessageToThreadTool, IThreadMailboxStore, type ThreadRef } from '@kiki/agent-core-v2';
 import { startServer, type RunningServer } from '../src/start';
 import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
-import { ConnectionAdmission } from '../src/services/connections/admission';
+import { AdmissionError, ConnectionAdmission } from '../src/services/connections/admission';
 import { RemoteConnectionManager } from '../src/services/connections/manager';
 import { SshRemoteConnector, type SshRemoteRecord } from '../src/services/sshRemote/connector';
 import { SystemSshProcess, remoteServeCommand, sshArguments, type SshTunnelProcess } from '../src/services/sshRemote/process';
+import { PeerBridgeConnection, PeerBridgeRegistry } from '../src/transport/klient/peerBridgeSocket';
 
 const paths: string[] = []; const connectors: SshRemoteConnector[] = []; const servers: Server[] = []; const kapServers: RunningServer[] = [];
 afterEach(async () => {
@@ -617,6 +618,998 @@ describe('SSH backgroundSummary tunnel retention and idle grace regressions', ()
     } finally {
       await f.manager.close();
       await f.admission.close();
+    }
+  });
+
+  it('SSH-01: preserves slow pending SSH open past 10s summary deadline across short-first, background-first, and offline cold start while still stopping on disable/remove/close', async () => {
+    const cases: Array<{ readonly label: string; readonly initialState: 'online' | 'offline'; readonly shortFirst: boolean }> = [
+      { label: 'online-background-first', initialState: 'online', shortFirst: false },
+      { label: 'online-short-first', initialState: 'online', shortFirst: true },
+      { label: 'offline-cold-start', initialState: 'offline', shortFirst: false },
+    ];
+    for (const scenario of cases) {
+      const root = await mkdtemp(join(tmpdir(), `kiki-ssh01-${scenario.label}-`));
+      paths.push(root);
+      const sourceHome = join(root, 'source');
+      const targetHome = join(root, 'target');
+      await mkdir(sourceHome, { recursive: true });
+      await mkdir(targetHome, { recursive: true });
+      const sourceIdentity = identity();
+      const targetIdentity = identity();
+      const serverId = randomUUID();
+      const localOwnerToken = 'c'.repeat(43);
+      const admission = new ConnectionAdmission(targetHome, targetIdentity);
+      await admission.setEnabled(true);
+      const approval = await admission.approvePeer(sourceIdentity, 'Source');
+
+      let summaryHits = 0;
+      const targetServer = createServer((req, res) => {
+        res.setHeader('content-type', 'application/json');
+        if (req.url === '/api/meta') {
+          res.end(JSON.stringify({ code: 0, data: { server_home_id: targetIdentity.homeId, server_id: serverId, server_version: 'fixture-version', dangerous_bypass_auth: false } }));
+          return;
+        }
+        if (req.url === '/api/remote-connections/handshake') {
+          const nonce = typeof req.headers['x-kiki-handshake-nonce'] === 'string' ? req.headers['x-kiki-handshake-nonce'] : undefined;
+          const proofHeader = typeof req.headers['x-kiki-handshake-proof'] === 'string' ? req.headers['x-kiki-handshake-proof'] : undefined;
+          const grantId = typeof req.headers['x-kiki-handshake-grant'] === 'string' ? req.headers['x-kiki-handshake-grant'] : undefined;
+          if (nonce !== undefined && proofHeader !== undefined) {
+            const inspected = admission.inspectHandshakeProof({ nonce, proof: proofHeader, grantId });
+            if (inspected !== undefined) {
+              res.setHeader('x-kiki-handshake-status', inspected.status);
+              res.setHeader('x-kiki-handshake-proof', inspected.proof);
+            }
+          }
+          res.end(JSON.stringify({ code: 0, data: { identity: targetIdentity, serverId, inboundEnabled: true } }));
+          return;
+        }
+        if (req.url === '/api/space-summary') {
+          summaryHits += 1;
+          res.end(JSON.stringify({ code: 0, data: { online: true, busy_sessions: 0, needs_you_sessions: 0, revision: `rev-${summaryHits}`, as_of: Date.now() } }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end(JSON.stringify({ code: 404, msg: 'not_found' }));
+      });
+      servers.push(targetServer);
+      targetServer.listen(0, '127.0.0.1');
+      await once(targetServer, 'listening');
+      const addr = targetServer.address();
+      if (addr === null || typeof addr === 'string') throw new Error('Target did not bind');
+      const targetEndpoint = `http://127.0.0.1:${addr.port}`;
+
+      let queryCalls = 0;
+      let queryCancelled = 0;
+      let tunnelCalls = 0;
+      const nativeTimeout = AbortSignal.timeout.bind(AbortSignal);
+      const mockProcess = {
+        query: vi.fn(async (_p: SshRemoteProfile, _ensure: boolean, signal: AbortSignal) => {
+          queryCalls += 1;
+          await new Promise<void>((resolveDelay, rejectDelay) => {
+            const timer = setTimeout(resolveDelay, 190);
+            const onAbort = () => {
+              clearTimeout(timer);
+              queryCancelled += 1;
+              rejectDelay(new AdmissionError(499, 'ssh_operation_cancelled'));
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
+            if (signal.aborted) onAbort();
+          });
+          return {
+            url: targetEndpoint,
+            token: localOwnerToken,
+            serverId,
+            identity: targetIdentity,
+            serverVersion: 'fixture-version',
+            dangerousBypassAuth: false as const,
+            buildChannel: 'stable',
+          };
+        }),
+        tunnel: vi.fn(async (): Promise<SshTunnelProcess> => {
+          tunnelCalls += 1;
+          const controller = new AbortController();
+          return {
+            endpoint: targetEndpoint,
+            signal: controller.signal,
+            close: async () => { controller.abort(new Error('closed')); },
+          };
+        }),
+        close: vi.fn(async () => {}),
+      };
+
+      const connector = new SshRemoteConnector({ process: mockProcess as unknown as SystemSshProcess, serverVersion: 'fixture-version' });
+      connectors.push(connector);
+      const manager = new RemoteConnectionManager(sourceHome, sourceIdentity, connector);
+      await manager.ready();
+      const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => nativeTimeout(ms === 10_000 ? 75 : ms));
+      const baseNow = Date.now();
+      let nowOffset = 0;
+      const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => baseNow + nowOffset);
+      try {
+        const sshProfile = profile();
+        const id = randomUUID();
+        const record = await manager.storePeer(
+          {
+            id,
+            credentialRef: id,
+            label: scenario.label,
+            endpoint: `ssh://${encodeURIComponent(sshProfile.id)}`,
+            transport: { kind: 'ssh', profile: sshProfile },
+            target: targetIdentity,
+            enabled: true,
+            purposes: ['gui'],
+            backgroundSummary: true,
+            state: scenario.initialState,
+            activeLeases: 0,
+          },
+          { ownerToken: approval.peerToken, grant: approval.peerToken, grantId: approval.grantId, revision: approval.revision },
+        );
+
+        const shortLease = manager.lease(record.id);
+        let shortPromise: Promise<Response>;
+        let pollPromise: Promise<void>;
+        if (scenario.shortFirst) {
+          shortPromise = manager.forward(record.id, { operation: 'spaceSummary' }, shortLease.signal);
+          await new Promise((r) => setTimeout(r, 15));
+          pollPromise = manager.pollSummaries();
+        } else {
+          pollPromise = manager.pollSummaries();
+          await new Promise((r) => setTimeout(r, 15));
+          shortPromise = manager.forward(record.id, { operation: 'spaceSummary' }, shortLease.signal);
+        }
+
+        await expect(shortPromise).rejects.toThrow();
+        shortLease.release();
+        await pollPromise;
+
+        timeoutSpy.mockRestore();
+        await vi.waitFor(() => {
+          expect(connector.status(record.id)).toMatchObject({ state: 'ready', guiLeases: 1 });
+        }, { timeout: 2_000 });
+        expect(queryCalls, scenario.label).toBe(1);
+        expect(queryCancelled, scenario.label).toBe(0);
+        expect(tunnelCalls, scenario.label).toBe(1);
+
+        nowOffset += 10_000;
+        await manager.pollSummaries();
+        expect(queryCalls, scenario.label).toBe(1);
+        expect(tunnelCalls, scenario.label).toBe(1);
+        expect(manager.get(record.id).state).toBe('online');
+
+        await manager.enable(record.id, false);
+        expect(connector.status(record.id).state).toBe('offline');
+      } finally {
+        timeoutSpy.mockRestore();
+        nowSpy.mockRestore();
+        await manager.close();
+        await admission.close();
+      }
+    }
+  });
+
+  it('SSH-02: evicts dead forwarded SSH slot by endpoint without 30s grace lockup when remote daemon rotates ports while preserving healthy tunnels on slow summary timeouts', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kiki-ssh02-'));
+    paths.push(root);
+    const sourceHome = join(root, 'source');
+    const targetHome = join(root, 'target');
+    await mkdir(sourceHome, { recursive: true });
+    await mkdir(targetHome, { recursive: true });
+    const sourceIdentity = identity();
+    const targetIdentity = identity();
+    const serverId = randomUUID();
+    const localOwnerToken = 'd'.repeat(43);
+    const admission = new ConnectionAdmission(targetHome, targetIdentity);
+    await admission.setEnabled(true);
+    const approval = await admission.approvePeer(sourceIdentity, 'Source');
+
+    let dropOldPort = false;
+    let oldPortHits = 0;
+    let newPortHits = 0;
+    const makeBackend = (isNew: boolean) => {
+      const srv = createServer((req, res) => {
+        if (!isNew && dropOldPort) {
+          req.socket.destroy();
+          return;
+        }
+        if (isNew) newPortHits += 1;
+        else oldPortHits += 1;
+        res.setHeader('content-type', 'application/json');
+        if (req.url === '/api/meta') {
+          res.end(JSON.stringify({ code: 0, data: { server_home_id: targetIdentity.homeId, server_id: serverId, server_version: 'fixture-version', dangerous_bypass_auth: false } }));
+          return;
+        }
+        if (req.url === '/api/remote-connections/handshake') {
+          const nonce = typeof req.headers['x-kiki-handshake-nonce'] === 'string' ? req.headers['x-kiki-handshake-nonce'] : undefined;
+          const proofHeader = typeof req.headers['x-kiki-handshake-proof'] === 'string' ? req.headers['x-kiki-handshake-proof'] : undefined;
+          const grantId = typeof req.headers['x-kiki-handshake-grant'] === 'string' ? req.headers['x-kiki-handshake-grant'] : undefined;
+          if (nonce !== undefined && proofHeader !== undefined) {
+            const inspected = admission.inspectHandshakeProof({ nonce, proof: proofHeader, grantId });
+            if (inspected !== undefined) {
+              res.setHeader('x-kiki-handshake-status', inspected.status);
+              res.setHeader('x-kiki-handshake-proof', inspected.proof);
+            }
+          }
+          res.end(JSON.stringify({ code: 0, data: { identity: targetIdentity, serverId, inboundEnabled: true } }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      });
+      servers.push(srv);
+      return srv;
+    };
+    const oldServer = makeBackend(false);
+    const newServer = makeBackend(true);
+    oldServer.listen(0, '127.0.0.1');
+    newServer.listen(0, '127.0.0.1');
+    await Promise.all([once(oldServer, 'listening'), once(newServer, 'listening')]);
+    const oldEndpoint = `http://127.0.0.1:${(oldServer.address() as { port: number }).port}`;
+    const newEndpoint = `http://127.0.0.1:${(newServer.address() as { port: number }).port}`;
+
+    let queryCalls = 0;
+    let tunnelCloseCalls = 0;
+    let activeTargetEndpoint = oldEndpoint;
+    const mockProcess = {
+      query: vi.fn(async () => {
+        queryCalls += 1;
+        return {
+          url: activeTargetEndpoint,
+          token: localOwnerToken,
+          serverId,
+          identity: targetIdentity,
+          serverVersion: 'fixture-version',
+          dangerousBypassAuth: false as const,
+          buildChannel: 'stable',
+        };
+      }),
+      tunnel: vi.fn(async (_p: SshRemoteProfile, remotePort: number): Promise<SshTunnelProcess> => {
+        const ep = `http://127.0.0.1:${remotePort}`;
+        const controller = new AbortController();
+        let closed = false;
+        return {
+          endpoint: ep,
+          signal: controller.signal,
+          close: async () => {
+            if (!closed) {
+              closed = true;
+              tunnelCloseCalls += 1;
+            }
+            controller.abort(new Error('closed'));
+          },
+        };
+      }),
+      close: vi.fn(async () => {}),
+    };
+
+    const connector = new SshRemoteConnector({ process: mockProcess as unknown as SystemSshProcess, serverVersion: 'fixture-version', idleGraceMs: 2_000 });
+    connectors.push(connector);
+    const manager = new RemoteConnectionManager(sourceHome, sourceIdentity, connector);
+    await manager.ready();
+    try {
+      const sshProfile = profile();
+      const id = randomUUID();
+      const record = await manager.storePeer(
+        {
+          id,
+          credentialRef: id,
+          label: 'Port Rotate SSH',
+          endpoint: `ssh://${encodeURIComponent(sshProfile.id)}`,
+          transport: { kind: 'ssh', profile: sshProfile },
+          target: targetIdentity,
+          enabled: true,
+          purposes: ['gui'],
+          backgroundSummary: false,
+          state: 'online',
+          activeLeases: 0,
+        },
+        { ownerToken: approval.peerToken, grant: approval.peerToken, grantId: approval.grantId, revision: approval.revision },
+      );
+
+      const lease1 = manager.lease(record.id);
+      try {
+        const res1 = await manager.forward(record.id, { operation: 'meta' }, lease1.signal);
+        expect(res1.status).toBe(200);
+        await res1.json();
+      } finally {
+        lease1.release();
+      }
+      expect(queryCalls).toBe(1);
+      expect(oldPortHits).toBeGreaterThan(0);
+
+      dropOldPort = true;
+      activeTargetEndpoint = newEndpoint;
+
+      const lease2 = manager.lease(record.id);
+      try {
+        const res2 = await manager.forward(record.id, { operation: 'meta' }, lease2.signal);
+        expect(res2.status).toBe(200);
+        await res2.json();
+      } finally {
+        lease2.release();
+      }
+      expect(queryCalls).toBe(2);
+      expect(tunnelCloseCalls).toBe(1);
+      expect(newPortHits).toBeGreaterThan(0);
+      expect(connector.status(record.id).state).toBe('ready');
+
+      expect(connector.invalidateTunnel(record.id, oldEndpoint)).toBe(false);
+      expect(connector.status(record.id).state).toBe('ready');
+      expect(tunnelCloseCalls).toBe(1);
+    } finally {
+      await manager.close();
+      await admission.close();
+    }
+  });
+
+  it('SSH-03: delivers reverse gui_forward responses to 5 coalesced waiters with zero post-response SSH redials and 0 SSH queries during reverse-preferred window', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kiki-ssh03-'));
+    paths.push(root);
+    const sourceHome = join(root, 'source');
+    const targetHome = join(root, 'target');
+    await mkdir(sourceHome, { recursive: true });
+    await mkdir(targetHome, { recursive: true });
+    const sourceIdentity = identity();
+    const targetIdentity = identity();
+    const serverId = randomUUID();
+    const localOwnerToken = 'e'.repeat(43);
+    const admission = new ConnectionAdmission(targetHome, targetIdentity);
+    await admission.setEnabled(true);
+    const approval = await admission.approvePeer(sourceIdentity, 'Source');
+
+    let failDirectMeta = false;
+    const targetServer = createServer((req, res) => {
+      if (req.url === '/api/meta' && failDirectMeta) {
+        req.socket.destroy();
+        return;
+      }
+      res.setHeader('content-type', 'application/json');
+      if (req.url === '/api/meta') {
+        res.end(JSON.stringify({ code: 0, data: { server_home_id: targetIdentity.homeId, server_id: serverId, server_version: 'fixture-version', dangerous_bypass_auth: false } }));
+        return;
+      }
+      if (req.url === '/api/remote-connections/handshake') {
+        const nonce = typeof req.headers['x-kiki-handshake-nonce'] === 'string' ? req.headers['x-kiki-handshake-nonce'] : undefined;
+        const proofHeader = typeof req.headers['x-kiki-handshake-proof'] === 'string' ? req.headers['x-kiki-handshake-proof'] : undefined;
+        const grantId = typeof req.headers['x-kiki-handshake-grant'] === 'string' ? req.headers['x-kiki-handshake-grant'] : undefined;
+        if (nonce !== undefined && proofHeader !== undefined) {
+          const inspected = admission.inspectHandshakeProof({ nonce, proof: proofHeader, grantId });
+          if (inspected !== undefined) {
+            res.setHeader('x-kiki-handshake-status', inspected.status);
+            res.setHeader('x-kiki-handshake-proof', inspected.proof);
+          }
+        }
+        res.end(JSON.stringify({ code: 0, data: { identity: targetIdentity, serverId, inboundEnabled: true } }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+    servers.push(targetServer);
+    targetServer.listen(0, '127.0.0.1');
+    await once(targetServer, 'listening');
+    const targetEndpoint = `http://127.0.0.1:${(targetServer.address() as { port: number }).port}`;
+
+    let queryCalls = 0;
+    const mockProcess = {
+      query: vi.fn(async () => {
+        queryCalls += 1;
+        return {
+          url: targetEndpoint,
+          token: localOwnerToken,
+          serverId,
+          identity: targetIdentity,
+          serverVersion: 'fixture-version',
+          dangerousBypassAuth: false as const,
+          buildChannel: 'stable',
+        };
+      }),
+      tunnel: vi.fn(async (): Promise<SshTunnelProcess> => {
+        const controller = new AbortController();
+        return { endpoint: targetEndpoint, signal: controller.signal, close: async () => { controller.abort(); } };
+      }),
+      close: vi.fn(async () => {}),
+    };
+
+    const connector = new SshRemoteConnector({ process: mockProcess as unknown as SystemSshProcess, serverVersion: 'fixture-version' });
+    connectors.push(connector);
+    const manager = new RemoteConnectionManager(sourceHome, sourceIdentity, connector);
+    await manager.ready();
+
+    const registry = new PeerBridgeRegistry();
+    let reverseHits = 0;
+    const peerConn = new PeerBridgeConnection(approval.grantId, registry, (frame) => {
+      if (frame.type === 'bridge_request' && typeof frame.id === 'string') {
+        reverseHits += 1;
+        peerConn.receive({
+          type: 'bridge_response',
+          id: frame.id,
+          data: { status: 200, envelope: { code: 0, msg: 'ok', data: { via: 'reverse', hit: reverseHits } } },
+        });
+      }
+      return true;
+    });
+    peerConn.receive({
+      type: 'bridge_attach',
+      id: 'attach-ssh03',
+      data: { operations: ['gui_forward'], capabilities: [PEER_BRIDGE_CAPABILITY_GUI_FORWARD_V1] },
+    });
+    manager.setPeerBridgeRegistry(registry);
+
+    try {
+      const sshProfile = profile();
+      const id = randomUUID();
+      const record = await manager.storePeer(
+        {
+          id,
+          credentialRef: id,
+          label: 'Reverse SSH',
+          endpoint: `ssh://${encodeURIComponent(sshProfile.id)}`,
+          transport: { kind: 'ssh', profile: sshProfile },
+          target: targetIdentity,
+          reversePeerGrantId: approval.grantId,
+          enabled: true,
+          purposes: ['gui', 'bridge'],
+          backgroundSummary: false,
+          state: 'online',
+          activeLeases: 0,
+        },
+        { ownerToken: approval.peerToken, grant: approval.peerToken, grantId: approval.grantId, revision: approval.revision },
+      );
+
+      failDirectMeta = true;
+      const leases1 = Array.from({ length: 5 }, () => manager.lease(record.id));
+      try {
+        const responses = await Promise.all(leases1.map((l) => manager.forward(record.id, { operation: 'meta' }, l.signal)));
+        for (const res of responses) {
+          expect(res.status).toBe(200);
+          expect(await res.json()).toMatchObject({ code: 0, data: { via: 'reverse' } });
+        }
+      } finally {
+        for (const l of leases1) l.release();
+      }
+      expect(reverseHits).toBe(1);
+      expect(queryCalls).toBe(1);
+
+      const leases2 = Array.from({ length: 5 }, () => manager.lease(record.id));
+      try {
+        const responses = await Promise.all(leases2.map((l) => manager.forward(record.id, { operation: 'meta' }, l.signal)));
+        for (const res of responses) {
+          expect(res.status).toBe(200);
+          expect(await res.json()).toMatchObject({ code: 0, data: { via: 'reverse' } });
+        }
+      } finally {
+        for (const l of leases2) l.release();
+      }
+      expect(reverseHits).toBe(2);
+      expect(queryCalls).toBe(1);
+    } finally {
+      peerConn.dispose();
+      await manager.close();
+      await admission.close();
+    }
+  });
+
+  it('SSH-04: gates new SSH dials behind connectCooldowns for recoverable SSH failures without inflating retryAttempt and clears on retry or network recovery', async () => {
+    const f = await mockSshManagerFixture({ backgroundSummary: false });
+    const record = await f.addConnection(false);
+    let failMode: 'ssh_unreachable' | 'ok' = 'ssh_unreachable';
+    let realQueryCalls = 0;
+    const originalQuery = f.mockProcess.query.getMockImplementation()!;
+    f.mockProcess.query.mockImplementation(async () => {
+      realQueryCalls += 1;
+      if (failMode === 'ssh_unreachable') {
+        throw new AdmissionError(502, 'ssh_network_unreachable');
+      }
+      return originalQuery();
+    });
+    try {
+      for (let i = 0; i < 4; i += 1) {
+        const lease = f.manager.lease(record.id);
+        try {
+          await expect(f.manager.forward(record.id, { operation: 'meta' }, lease.signal)).rejects.toMatchObject({
+            status: 502,
+            reason: 'ssh_network_unreachable',
+          });
+        } finally {
+          lease.release();
+        }
+      }
+      expect(realQueryCalls).toBe(1);
+      expect(f.manager.get(record.id).retryAttempt).toBe(1);
+
+      failMode = 'ok';
+      const retried = await f.manager.retry(record.id);
+      expect(retried.state).toBe('online');
+      expect(realQueryCalls).toBe(2);
+
+      failMode = 'ssh_unreachable';
+      await expect(f.manager.retry(record.id)).rejects.toMatchObject({
+        status: 502,
+        reason: 'ssh_network_unreachable',
+      });
+      expect(realQueryCalls).toBe(3);
+      expect(f.manager.get(record.id).retryAttempt).toBe(1);
+
+      failMode = 'ok';
+      f.manager.notifyNetworkOrWakeChange();
+      const leaseAfterWake = f.manager.lease(record.id);
+      try {
+        const res = await f.manager.forward(record.id, { operation: 'meta' }, leaseAfterWake.signal);
+        expect(res.status).toBe(200);
+      } finally {
+        leaseAfterWake.release();
+      }
+      expect(realQueryCalls).toBe(4);
+    } finally {
+      await f.manager.close();
+      await f.admission.close();
+    }
+  });
+
+  it('SSH-05: propagates identity_changed to coalesced singleflight waiters while keeping normal user cancellation as abort', async () => {
+    const f = await mockSshManagerFixture({ backgroundSummary: true });
+    const record = await f.addConnection(true);
+    let releaseQuery!: () => void;
+    let queryCalls = 0;
+    const wrongIdentity = identity();
+    const originalQuery = f.mockProcess.query.getMockImplementation()!;
+    f.mockProcess.query.mockImplementation(async () => {
+      queryCalls += 1;
+      await new Promise<void>((resolveWait) => { releaseQuery = resolveWait; });
+      const base = await originalQuery();
+      return { ...base, identity: wrongIdentity };
+    });
+    try {
+      const pollPromise = f.manager.pollSummaries();
+      await vi.waitFor(() => expect(queryCalls).toBe(1));
+      const shortLease = f.manager.lease(record.id);
+      const shortPromise = f.manager.forward(record.id, { operation: 'spaceSummary' }, shortLease.signal);
+
+      const userAbortController = new AbortController();
+      const userLease = f.manager.lease(record.id, userAbortController.signal);
+      const userPromise = f.manager.forward(record.id, { operation: 'spaceSummary' }, userLease.signal);
+      const userCancelReason = new Error('user_cancelled_request');
+      userAbortController.abort(userCancelReason);
+      await expect(userPromise).rejects.toBe(userCancelReason);
+      userLease.release();
+
+      releaseQuery();
+      await expect(shortPromise).rejects.toMatchObject({ status: 409, reason: 'identity_changed' });
+      shortLease.release();
+      await pollPromise;
+
+      expect(f.manager.get(record.id).state).toBe('identity_changed');
+      expect(f.manager.get(record.id).lastError).toBe('identity_changed');
+      expect(f.manager.list()[0]?.activeLeases).toBe(0);
+      await f.manager.pollSummaries();
+      expect(queryCalls).toBe(1);
+    } finally {
+      await f.manager.close();
+      await f.admission.close();
+    }
+  });
+
+  it('SSH-01/05 R2: observes late identity_changed after short singleflight times out while summaryLease holds pending SSH open', async () => {
+    const f = await mockSshManagerFixture({ backgroundSummary: true });
+    const record = await f.addConnection(true);
+    let releaseQuery!: () => void;
+    let queryCalls = 0;
+    const wrongIdentity = identity();
+    const originalQuery = f.mockProcess.query.getMockImplementation()!;
+    f.mockProcess.query.mockImplementation(async () => {
+      queryCalls += 1;
+      await new Promise<void>((resolveWait) => { releaseQuery = resolveWait; });
+      const base = await originalQuery();
+      return { ...base, identity: wrongIdentity };
+    });
+    try {
+      const shortLease = f.manager.lease(record.id, AbortSignal.timeout(120));
+      const shortPromise = f.manager.forward(record.id, { operation: 'spaceSummary' }, shortLease.signal);
+      await vi.waitFor(() => expect(queryCalls).toBe(1));
+
+      const pollPromise = f.manager.pollSummaries();
+      await expect(shortPromise).rejects.toThrow();
+      shortLease.release();
+
+      expect(f.connector.isConnecting(record.id)).toBe(true);
+      releaseQuery();
+      await pollPromise;
+
+      await vi.waitFor(() => expect(f.manager.get(record.id).state).toBe('identity_changed'));
+      expect(f.manager.get(record.id).lastError).toBe('identity_changed');
+      expect(f.manager.list()[0]?.activeLeases).toBe(0);
+      expect(f.connector.status(record.id).state).toBe('offline');
+      expect(queryCalls).toBe(1);
+    } finally {
+      await f.manager.close();
+      await f.admission.close();
+    }
+  });
+
+  it('SSH-02/REV-01 R2: evicting dead SSH port does not abort active summary singleflight GET so reverse self-heal succeeds on first request', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kiki-ssh02-f5-'));
+    paths.push(root);
+    const sourceHome = join(root, 'source');
+    const targetHome = join(root, 'target');
+    await mkdir(sourceHome, { recursive: true });
+    await mkdir(targetHome, { recursive: true });
+    const sourceIdentity = identity();
+    const targetIdentity = identity();
+    const serverId = randomUUID();
+    const localOwnerToken = 'g'.repeat(43);
+    const admission = new ConnectionAdmission(targetHome, targetIdentity);
+    await admission.setEnabled(true);
+    const approval = await admission.approvePeer(sourceIdentity, 'Source');
+
+    let dropOldPort = false;
+    const oldServer = createServer((req, res) => {
+      if (dropOldPort) {
+        req.socket.destroy();
+        return;
+      }
+      res.setHeader('content-type', 'application/json');
+      if (req.url === '/api/meta') {
+        res.end(JSON.stringify({ code: 0, data: { server_home_id: targetIdentity.homeId, server_id: serverId, server_version: 'fixture-version', dangerous_bypass_auth: false } }));
+        return;
+      }
+      if (req.url === '/api/space-summary') {
+        res.end(JSON.stringify({ code: 0, data: { online: true, busy_sessions: 0, needs_you_sessions: 0, revision: 'rev-old', as_of: Date.now() } }));
+        return;
+      }
+      if (req.url === '/api/remote-connections/handshake') {
+        const nonce = String(req.headers['x-kiki-handshake-nonce'] ?? '');
+        const proofHeader = String(req.headers['x-kiki-handshake-proof'] ?? '');
+        const grantId = typeof req.headers['x-kiki-handshake-grant'] === 'string' ? req.headers['x-kiki-handshake-grant'] : undefined;
+        const inspected = admission.inspectHandshakeProof({ nonce, proof: proofHeader, grantId });
+        if (inspected !== undefined) {
+          res.setHeader('x-kiki-handshake-status', inspected.status);
+          res.setHeader('x-kiki-handshake-proof', inspected.proof);
+        }
+        res.end(JSON.stringify({ code: 0, data: { identity: targetIdentity, serverId, inboundEnabled: true } }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+    servers.push(oldServer);
+    oldServer.listen(0, '127.0.0.1');
+    await once(oldServer, 'listening');
+    const oldEndpoint = `http://127.0.0.1:${(oldServer.address() as { port: number }).port}`;
+
+    let queryCalls = 0;
+    const mockProcess = {
+      query: vi.fn(async () => {
+        queryCalls += 1;
+        return {
+          url: oldEndpoint,
+          token: localOwnerToken,
+          serverId,
+          identity: targetIdentity,
+          serverVersion: 'fixture-version',
+          dangerousBypassAuth: false as const,
+          buildChannel: 'stable',
+        };
+      }),
+      tunnel: vi.fn(async (): Promise<SshTunnelProcess> => {
+        const controller = new AbortController();
+        return {
+          endpoint: oldEndpoint,
+          signal: controller.signal,
+          close: async () => { controller.abort(); },
+        };
+      }),
+      close: vi.fn(async () => {}),
+    };
+    const connector = new SshRemoteConnector({ process: mockProcess as unknown as SystemSshProcess, idleGraceMs: 1_500, serverVersion: 'fixture-version' });
+    connectors.push(connector);
+    const manager = new RemoteConnectionManager(sourceHome, sourceIdentity, connector);
+    await manager.ready();
+
+    const registry = new PeerBridgeRegistry();
+    let reverseMetaHits = 0;
+    const reverseConn = new PeerBridgeConnection(approval.grantId, registry, (frame) => {
+      if (frame.type !== 'bridge_request' || typeof frame.id !== 'string') return true;
+      reverseMetaHits += 1;
+      reverseConn.receive({
+        type: 'bridge_response',
+        id: frame.id,
+        data: { status: 200, envelope: { code: 0, msg: 'ok', data: { online: true, busy_sessions: 0, needs_you_sessions: 0, revision: 'rev-reverse', as_of: Date.now(), via: 'reverse' } } },
+      });
+      return true;
+    });
+    reverseConn.receive({
+      type: 'bridge_attach',
+      id: 'attach-f5',
+      data: { operations: ['gui_forward'], capabilities: [PEER_BRIDGE_CAPABILITY_GUI_FORWARD_V1] },
+    });
+    manager.setPeerBridgeRegistry(registry);
+
+    try {
+      const recordId = randomUUID();
+      await manager.storePeer(
+        {
+          id: recordId,
+          credentialRef: recordId,
+          label: 'SSH F5',
+          endpoint: 'ssh://f5-host',
+          transport: { kind: 'ssh', profile: profile() },
+          target: targetIdentity,
+          reversePeerGrantId: approval.grantId,
+          enabled: true,
+          purposes: ['gui'],
+          backgroundSummary: true,
+          state: 'online',
+          activeLeases: 0,
+        },
+        { ownerToken: approval.peerToken, grant: approval.peerToken, grantId: approval.grantId, revision: approval.revision },
+      );
+
+      await manager.pollSummaries();
+      expect(queryCalls).toBe(1);
+      expect(connector.status(recordId).guiLeases).toBe(1);
+
+      dropOldPort = true;
+      const lease = manager.lease(recordId);
+      try {
+        const res = await manager.forward(recordId, { operation: 'meta' }, lease.signal);
+        expect(res.status).toBe(200);
+        expect(await res.json()).toMatchObject({ data: { via: 'reverse' } });
+      } finally {
+        lease.release();
+      }
+      expect(reverseMetaHits).toBe(1);
+      expect(queryCalls).toBe(1);
+
+      const coldRecordId = randomUUID();
+      await manager.storePeer(
+        {
+          id: coldRecordId,
+          credentialRef: coldRecordId,
+          label: 'SSH F5 Cold',
+          endpoint: 'ssh://f5-cold-host',
+          transport: { kind: 'ssh', profile: profile() },
+          target: identity(),
+          reversePeerGrantId: approval.grantId,
+          enabled: true,
+          purposes: ['gui'],
+          backgroundSummary: true,
+          state: 'online',
+          activeLeases: 0,
+        },
+        { ownerToken: approval.peerToken, grant: approval.peerToken, grantId: approval.grantId, revision: approval.revision },
+      );
+
+      let releaseColdQuery!: () => void;
+      const coldQueryGate = new Promise<void>((resolve) => {
+        releaseColdQuery = resolve;
+      });
+      mockProcess.query.mockImplementationOnce(async () => {
+        queryCalls += 1;
+        await coldQueryGate;
+        throw new AdmissionError(502, 'ssh_network_unreachable');
+      });
+      const bgPoll = manager.pollSummaries();
+      await vi.waitFor(() => expect(queryCalls).toBe(2));
+      const coalescedLease = manager.lease(coldRecordId);
+      try {
+        const coalescedPromise = manager.forward(coldRecordId, { operation: 'spaceSummary' }, coalescedLease.signal);
+        await new Promise((r) => setTimeout(r, 15));
+        releaseColdQuery();
+        const coalescedRes = await coalescedPromise;
+        expect(coalescedRes.status).toBe(200);
+        expect(await coalescedRes.json()).toMatchObject({ data: { via: 'reverse' } });
+      } finally {
+        coalescedLease.release();
+      }
+      await bgPoll;
+      expect(reverseMetaHits).toBe(2);
+      expect(manager.get(coldRecordId).state).toBe('online');
+    } finally {
+      reverseConn.dispose();
+      await manager.close();
+      await admission.close();
+    }
+  });
+
+  it('SSH-02/04 R2: gates bridge acquireTransport and auto-retry behind connectCooldowns and lets bridge transport failures evict dead SSH ports with 0 grace', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kiki-ssh0204-bridge-'));
+    paths.push(root);
+    const sourceHome = join(root, 'source');
+    const targetHome = join(root, 'target');
+    await mkdir(sourceHome, { recursive: true });
+    await mkdir(targetHome, { recursive: true });
+    const sourceIdentity = identity();
+    const targetIdentity = identity();
+    const serverId = randomUUID();
+    const localOwnerToken = 'h'.repeat(43);
+    const admission = new ConnectionAdmission(targetHome, targetIdentity);
+    await admission.setEnabled(true);
+    const approval = await admission.approvePeer(sourceIdentity, 'Source');
+
+    let dropOldPort = false;
+    let newPortHits = 0;
+    const makeSrv = (isNew: boolean) => {
+      const srv = createServer((req, res) => {
+        if (!isNew && dropOldPort) {
+          req.socket.destroy();
+          return;
+        }
+        if (isNew) newPortHits += 1;
+        res.setHeader('content-type', 'application/json');
+        if (req.url === '/api/meta') {
+          res.end(JSON.stringify({ code: 0, data: { server_home_id: targetIdentity.homeId, server_id: serverId, server_version: 'fixture-version', dangerous_bypass_auth: false } }));
+          return;
+        }
+        if (req.url === '/api/remote-connections/handshake') {
+          const nonce = String(req.headers['x-kiki-handshake-nonce'] ?? '');
+          const proofHeader = String(req.headers['x-kiki-handshake-proof'] ?? '');
+          const grantId = typeof req.headers['x-kiki-handshake-grant'] === 'string' ? req.headers['x-kiki-handshake-grant'] : undefined;
+          const inspected = admission.inspectHandshakeProof({ nonce, proof: proofHeader, grantId });
+          if (inspected !== undefined) {
+            res.setHeader('x-kiki-handshake-status', inspected.status);
+            res.setHeader('x-kiki-handshake-proof', inspected.proof);
+          }
+          res.end(JSON.stringify({ code: 0, data: { identity: targetIdentity, serverId, inboundEnabled: true } }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      });
+      servers.push(srv);
+      return srv;
+    };
+    const oldServer = makeSrv(false);
+    const newServer = makeSrv(true);
+    oldServer.listen(0, '127.0.0.1');
+    newServer.listen(0, '127.0.0.1');
+    await Promise.all([once(oldServer, 'listening'), once(newServer, 'listening')]);
+    const oldEndpoint = `http://127.0.0.1:${(oldServer.address() as { port: number }).port}`;
+    const newEndpoint = `http://127.0.0.1:${(newServer.address() as { port: number }).port}`;
+
+    let queryCalls = 0;
+    let tunnelCloseCalls = 0;
+    let failBootstrapMeta = true;
+    let failQueryWith502 = false;
+    let activeEndpoint = oldEndpoint;
+    const mockProcess = {
+      query: vi.fn(async () => {
+        queryCalls += 1;
+        if (failQueryWith502) throw new AdmissionError(502, 'ssh_network_unreachable');
+        return {
+          url: activeEndpoint,
+          token: localOwnerToken,
+          serverId,
+          identity: targetIdentity,
+          serverVersion: 'fixture-version',
+          dangerousBypassAuth: false as const,
+          buildChannel: 'stable',
+        };
+      }),
+      tunnel: vi.fn(async (): Promise<SshTunnelProcess> => {
+        const controller = new AbortController();
+        let closed = false;
+        return {
+          endpoint: activeEndpoint,
+          signal: controller.signal,
+          close: async () => {
+            if (!closed) {
+              closed = true;
+              tunnelCloseCalls += 1;
+              controller.abort();
+            }
+          },
+        };
+      }),
+      close: vi.fn(async () => {}),
+    };
+    const connector = new SshRemoteConnector({ process: mockProcess as unknown as SystemSshProcess, idleGraceMs: 1_500, serverVersion: 'fixture-version' });
+    connectors.push(connector);
+    const manager = new RemoteConnectionManager(sourceHome, sourceIdentity, connector);
+    await manager.ready();
+
+    try {
+      const recordId = randomUUID();
+      await manager.storePeer(
+        {
+          id: recordId,
+          credentialRef: recordId,
+          label: 'SSH Bridge Cooldown & Evict',
+          endpoint: 'ssh://bridge-ssh-host',
+          transport: { kind: 'ssh', profile: profile() },
+          target: targetIdentity,
+          enabled: true,
+          purposes: ['gui', 'bridge'],
+          backgroundSummary: false,
+          state: 'online',
+          activeLeases: 0,
+        },
+        { ownerToken: approval.peerToken, grant: approval.peerToken, grantId: approval.grantId, revision: approval.revision },
+      );
+
+      dropOldPort = failBootstrapMeta;
+      const bootFailLease = manager.lease(recordId);
+      try {
+        await expect(manager.forward(recordId, { operation: 'meta' }, bootFailLease.signal)).rejects.toThrow();
+      } finally {
+        bootFailLease.release();
+      }
+      expect(queryCalls).toBe(1);
+
+      for (let i = 0; i < 3; i += 1) {
+        const bLease = manager.lease(recordId, undefined, 'bridge');
+        try {
+          await expect(manager.acquireTransport(recordId, bLease.signal, 'bridge')).rejects.toMatchObject({ status: 502 });
+        } finally {
+          bLease.release();
+        }
+      }
+      expect(queryCalls).toBe(1);
+
+      failQueryWith502 = true;
+      manager.notifyNetworkOrWakeChange();
+      const bFailLease = manager.lease(recordId, undefined, 'bridge');
+      try {
+        await expect(manager.acquireTransport(recordId, bFailLease.signal, 'bridge')).rejects.toMatchObject({
+          status: 502,
+          reason: 'ssh_network_unreachable',
+        });
+      } finally {
+        bFailLease.release();
+      }
+      expect(queryCalls).toBe(2);
+      const bCooldownLease = manager.lease(recordId, undefined, 'bridge');
+      try {
+        await expect(manager.acquireTransport(recordId, bCooldownLease.signal, 'bridge')).rejects.toMatchObject({
+          status: 502,
+          reason: 'ssh_network_unreachable',
+        });
+      } finally {
+        bCooldownLease.release();
+      }
+      expect(queryCalls).toBe(2);
+
+      failQueryWith502 = false;
+      failBootstrapMeta = false;
+      dropOldPort = false;
+      manager.notifyNetworkOrWakeChange();
+      const warmBridgeLease = manager.lease(recordId, undefined, 'bridge');
+      let firstTransportEndpoint = '';
+      try {
+        const t1 = await manager.acquireTransport(recordId, warmBridgeLease.signal, 'bridge');
+        firstTransportEndpoint = t1.endpoint;
+        expect(firstTransportEndpoint).toBe(oldEndpoint);
+      } finally {
+        warmBridgeLease.release();
+      }
+      expect(queryCalls).toBe(3);
+
+      dropOldPort = true;
+      activeEndpoint = newEndpoint;
+      const deadBridgeLease = manager.lease(recordId, undefined, 'bridge');
+      try {
+        const tDead = await manager.acquireTransport(recordId, deadBridgeLease.signal, 'bridge');
+        expect(tDead.endpoint).toBe(oldEndpoint);
+        const err = Object.assign(new Error('fetch failed'), { cause: Object.assign(new Error('socket closed'), { code: 'ECONNRESET' }) });
+        expect(manager.invalidateSshTunnelIfUnreachable(recordId, tDead.endpoint, err)).toBe(true);
+      } finally {
+        deadBridgeLease.release();
+      }
+      expect(tunnelCloseCalls).toBe(2);
+
+      const nextBridgeLease = manager.lease(recordId, undefined, 'bridge');
+      try {
+        const tNew = await manager.acquireTransport(recordId, nextBridgeLease.signal, 'bridge');
+        expect(tNew.endpoint).toBe(newEndpoint);
+        const res = await fetch(`${tNew.endpoint}/api/meta`);
+        expect(res.status).toBe(200);
+      } finally {
+        nextBridgeLease.release();
+      }
+      expect(queryCalls).toBe(4);
+      expect(newPortHits).toBeGreaterThanOrEqual(1);
+    } finally {
+      await manager.close();
+      await admission.close();
     }
   });
 });

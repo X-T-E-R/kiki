@@ -1,11 +1,31 @@
 import { createServer, type Server } from 'node:http';
+import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket, WebSocketServer } from 'ws';
+import {
+  ACCEPT_BRIDGED_THREAD_MESSAGE,
+  IBootstrapService,
+  IThreadCommunicationService,
+  ISessionIndex,
+  IThreadMailboxStore,
+  RECHECK_BRIDGED_THREADS,
+  SPACE_THREAD_ROUTER,
+  type Scope,
+} from '@kiki/agent-core-v2';
+import {
+  IRemoteSpaceToolBridgeService,
+  REMOTE_SPACE_TOOL_ROUTER,
+} from '@kiki/agent-core-v2/app/remoteTools/remoteSpaceToolBridge';
 import { PEER_BRIDGE_CAPABILITY_CHUNKED_V1, PEER_BRIDGE_CAPABILITY_GROUP_IDENTITY_V1, type RemoteConnection } from '@kiki/protocol';
 import type { KlientFrame } from '@kiki/klient/host';
-import type { RemoteConnectionManager } from '../src/services/connections/manager';
+import { ConnectionAdmission } from '../src/services/connections/admission';
+import { RemoteConnectionManager } from '../src/services/connections/manager';
 import { OutboundPeerBridgeClient } from '../src/services/threadBridge/outboundPeerBridgeClient';
-import type { SpaceThreadBridge } from '../src/services/threadBridge/bridge';
+import { SpaceThreadBridge } from '../src/services/threadBridge/bridge';
+import type { TranscriptService } from '../src/services/transcript/transcriptService';
 import {
   PEER_BRIDGE_MAX_SINGLE_FRAME_BYTES,
   PEER_BRIDGE_READ_MAX_RESPONSE_BYTES,
@@ -660,5 +680,386 @@ describe('PeerBridge chunked_v1 framing and two-lane anti-HOL scheduler', () => 
     older.dispose();
     newer.dispose();
     singleCapConn.dispose();
+  });
+
+  it('REV-01: prevents threadBridge tools_call from double-dispatching over reverse socket after HTTP drop while allowing unsent failovers and tools_list self-heal', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kiki-rev01-tools-'));
+    const sourceHome = join(root, 'source');
+    const targetHome = join(root, 'target');
+    await mkdir(sourceHome, { recursive: true });
+    await mkdir(targetHome, { recursive: true });
+    const sourceIdentity = { homeId: randomUUID(), hostId: randomUUID(), protocol: 1 as const };
+    const targetIdentity = { homeId: randomUUID(), hostId: randomUUID(), protocol: 1 as const };
+    const admission = new ConnectionAdmission(targetHome, targetIdentity);
+    await admission.setEnabled(true);
+    const approval = await admission.approvePeer(sourceIdentity, 'Source');
+
+    let httpToolsCallHits = 0;
+    let httpToolsListHits = 0;
+    let dropHttpToolsCall = false;
+    let dropHttpToolsList = false;
+    const targetServer = createServer((req, res) => {
+      if (req.url === '/api/remote-connections/handshake') {
+        const nonce = String(req.headers['x-kiki-handshake-nonce'] ?? '');
+        const proofHeader = String(req.headers['x-kiki-handshake-proof'] ?? '');
+        const grantId = typeof req.headers['x-kiki-handshake-grant'] === 'string' ? req.headers['x-kiki-handshake-grant'] : undefined;
+        const inspected = admission.inspectHandshakeProof({ nonce, proof: proofHeader, grantId });
+        if (inspected !== undefined) {
+          res.setHeader('x-kiki-handshake-status', inspected.status);
+          res.setHeader('x-kiki-handshake-proof', inspected.proof);
+        }
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ code: 0, data: { identity: targetIdentity, serverId: 'peer', inboundEnabled: true } }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/thread-bridge/tools_call') {
+        httpToolsCallHits += 1;
+        req.resume();
+        req.on('end', () => {
+          if (dropHttpToolsCall) {
+            dropHttpToolsCall = false;
+            req.socket.destroy();
+            return;
+          }
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ code: 0, data: { identity: targetIdentity, result: { output: 'http-ok', isError: false } } }));
+        });
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/thread-bridge/tools_list') {
+        httpToolsListHits += 1;
+        req.resume();
+        req.on('end', () => {
+          if (dropHttpToolsList) {
+            dropHttpToolsList = false;
+            req.socket.destroy();
+            return;
+          }
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ code: 0, data: { identity: targetIdentity, result: { spaceLabel: 'Tools Peer', tools: [] } } }));
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => targetServer.listen(0, '127.0.0.1', resolve));
+    const addr = targetServer.address();
+    if (addr === null || typeof addr === 'string') throw new Error('target server did not bind');
+    const endpoint = `http://127.0.0.1:${addr.port}`;
+
+    const manager = new RemoteConnectionManager(sourceHome, sourceIdentity);
+    await manager.ready();
+    const registry = new PeerBridgeRegistry();
+    let reverseToolsCallHits = 0;
+    let reverseToolsListHits = 0;
+    const reverseConn = new PeerBridgeConnection(approval.grantId, registry, (frame) => {
+      if (frame.type !== 'bridge_request' || typeof frame.id !== 'string') return true;
+      const op = (frame.data as { operation?: string }).operation;
+      if (op === 'tools_call') {
+        reverseToolsCallHits += 1;
+        reverseConn.receive({
+          type: 'bridge_response',
+          id: frame.id,
+          data: { status: 200, envelope: { code: 0, msg: 'ok', data: { identity: targetIdentity, result: { output: 'reverse-ok', isError: false } } } },
+        });
+      } else if (op === 'tools_list') {
+        reverseToolsListHits += 1;
+        reverseConn.receive({
+          type: 'bridge_response',
+          id: frame.id,
+          data: { status: 200, envelope: { code: 0, msg: 'ok', data: { identity: targetIdentity, result: { spaceLabel: 'Tools Peer', tools: [] } } } },
+        });
+      }
+      return true;
+    });
+    reverseConn.receive({
+      type: 'bridge_attach',
+      id: 'attach-tools',
+      data: { operations: ['tools_call', 'tools_list'] },
+    });
+
+    const sourceAdmission = new ConnectionAdmission(sourceHome, sourceIdentity);
+    const fakeCore = {
+      accessor: {
+        get: (token: unknown) => {
+          if (token === IBootstrapService) return { homeDir: sourceHome };
+          if (token === IThreadCommunicationService) {
+            return {
+              hostId: sourceIdentity.hostId,
+              [SPACE_THREAD_ROUTER]: () => ({ dispose: () => {} }),
+              [ACCEPT_BRIDGED_THREAD_MESSAGE]: async () => ({}),
+              [RECHECK_BRIDGED_THREADS]: async () => {},
+            };
+          }
+          if (token === IRemoteSpaceToolBridgeService) {
+            return {
+              [REMOTE_SPACE_TOOL_ROUTER]: () => ({ notifyChanged: () => {}, dispose: () => {} }),
+            };
+          }
+          if (token === ISessionIndex) return {};
+          if (token === IThreadMailboxStore) return { listPendingTargets: async () => [] };
+          return {};
+        },
+      },
+    } as unknown as Scope;
+    const bridge = new SpaceThreadBridge(fakeCore, sourceAdmission, manager, {} as TranscriptService, registry);
+    await bridge.ready();
+
+    try {
+      const connId = randomUUID();
+      await manager.storePeer(
+        {
+          id: connId,
+          credentialRef: connId,
+          label: 'Tools Peer',
+          endpoint,
+          target: targetIdentity,
+          reversePeerGrantId: approval.grantId,
+          enabled: true,
+          purposes: ['gui', 'bridge'],
+          backgroundSummary: false,
+          state: 'online',
+          activeLeases: 0,
+        },
+        { ownerToken: approval.peerToken, grant: approval.peerToken, grantId: approval.grantId, revision: approval.revision },
+      );
+      const bridgeGrantId = randomUUID();
+      await bridge.install(
+        {
+          connectionId: connId,
+          grant: {
+            id: bridgeGrantId,
+            revision: 1,
+            source: sourceIdentity,
+            target: targetIdentity,
+            sourceScope: { workspaceId: '*' },
+            targetScope: { workspaceId: '*' },
+            operations: ['read', 'tools'],
+            label: 'Tools Bridge',
+            location: 'network',
+            createdAt: Date.now(),
+            enabled: true,
+            revoked: false,
+            expiresAt: Date.now() + 600_000,
+            pendingLimit: 10,
+            messagesPerMinute: 60,
+          },
+          credential: 'b'.repeat(40),
+        },
+        approval.grantId,
+        true,
+      );
+
+      dropHttpToolsCall = true;
+      await expect(
+        bridge.callBorrowedTool({
+          connectionId: connId,
+          bridgeId: bridgeGrantId,
+          caller: { workspaceId: 'ws-1', sessionId: 'sess-1' },
+          remoteName: 'side_effect_tool',
+          arguments: { action: 'charge' },
+          callId: 'call-1',
+        }),
+      ).rejects.toThrow();
+      expect(httpToolsCallHits).toBe(1);
+      expect(reverseToolsCallHits).toBe(0);
+
+      dropHttpToolsList = true;
+      const catalogs = await bridge.listBorrowedTools({ caller: { workspaceId: 'ws-1', sessionId: 'sess-1' } });
+      expect(catalogs).toHaveLength(1);
+      expect(httpToolsListHits).toBe(1);
+      expect(reverseToolsListHits).toBe(1);
+
+      targetServer.closeAllConnections();
+      await new Promise<void>((resolve) => targetServer.close(() => resolve()));
+      const unsentRes = await bridge.callBorrowedTool({
+        connectionId: connId,
+        bridgeId: bridgeGrantId,
+        caller: { workspaceId: 'ws-1', sessionId: 'sess-1' },
+        remoteName: 'side_effect_tool',
+        arguments: { action: 'charge' },
+        callId: 'call-2',
+      });
+      expect(unsentRes.output).toBe('reverse-ok');
+      expect(reverseToolsCallHits).toBe(1);
+    } finally {
+      reverseConn.dispose();
+      await bridge.close();
+      await manager.close();
+      await sourceAdmission.close();
+      await admission.close();
+      if (targetServer.listening) {
+        targetServer.closeAllConnections();
+        await new Promise<void>((resolve) => targetServer.close(() => resolve()));
+      }
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it('REV-02: re-attaches reverse WS after manual manager.retry() with unchanged state/credentials while refusing revival when disabled, removed, paused, cooling down, or closed', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kiki-rev02-'));
+    const sourceHome = join(root, 'source');
+    const targetHome = join(root, 'target');
+    await mkdir(sourceHome, { recursive: true });
+    await mkdir(targetHome, { recursive: true });
+    const sourceIdentity = { homeId: randomUUID(), hostId: randomUUID(), protocol: 1 as const };
+    const targetIdentity = { homeId: randomUUID(), hostId: randomUUID(), protocol: 1 as const };
+    const admission = new ConnectionAdmission(targetHome, targetIdentity);
+    await admission.setEnabled(true);
+    const approval = await admission.approvePeer(sourceIdentity, 'Source');
+
+    const sockets: WebSocket[] = [];
+    let attachCount = 0;
+    let registrationStatus = 200;
+    let dropHandshake = false;
+    const server = createServer((req, res) => {
+      if (req.url === '/api/remote-connections/handshake') {
+        if (dropHandshake) {
+          req.socket.destroy();
+          return;
+        }
+        const nonce = String(req.headers['x-kiki-handshake-nonce'] ?? '');
+        const proofHeader = String(req.headers['x-kiki-handshake-proof'] ?? '');
+        const grantId = typeof req.headers['x-kiki-handshake-grant'] === 'string' ? req.headers['x-kiki-handshake-grant'] : undefined;
+        const inspected = admission.inspectHandshakeProof({ nonce, proof: proofHeader, grantId });
+        if (inspected !== undefined) {
+          res.setHeader('x-kiki-handshake-status', inspected.status);
+          res.setHeader('x-kiki-handshake-proof', inspected.proof);
+        }
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ code: 0, data: { identity: targetIdentity, serverId: 'peer', inboundEnabled: true } }));
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/api/meta') {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ code: 0, data: { ok: true } }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/thread-bridges/peer/outbound') {
+        req.resume();
+        req.on('end', () => {
+          res.writeHead(registrationStatus, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code: registrationStatus === 200 ? 0 : 40301, msg: registrationStatus === 200 ? 'OK' : 'connection_not_approved' }));
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
+    server.on('upgrade', (req, sock, head) => {
+      wss.handleUpgrade(req, sock, head, (ws) => wss.emit('connection', ws, req));
+    });
+    wss.on('connection', (ws) => {
+      sockets.push(ws);
+      ws.on('message', (raw) => {
+        const frame = JSON.parse(Buffer.from(raw as Buffer).toString('utf8')) as Frame;
+        if (frame.type === 'bridge_attach') {
+          attachCount += 1;
+          ws.send(JSON.stringify({ type: 'bridge_attached', id: frame.id, data: { operations: ['list', 'read', 'send', 'wait'] } }));
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    if (addr === null || typeof addr === 'string') throw new Error('server did not bind');
+    const endpoint = `http://127.0.0.1:${addr.port}`;
+
+    const manager = new RemoteConnectionManager(sourceHome, sourceIdentity);
+    await manager.ready();
+    const bridge = {
+      onDidChange: () => ({ dispose: () => {} }),
+      ensureReversePeerBridge: vi.fn(async () => ({
+        grant: { id: randomUUID(), revision: 1 },
+        credential: 'reverse-peer-credential',
+      })),
+      revokeReversePeerBridges: vi.fn(async () => {}),
+      retry: vi.fn(async () => {}),
+    } as unknown as SpaceThreadBridge;
+    const shutdown = new AbortController();
+    const client = new OutboundPeerBridgeClient(manager, bridge, shutdown.signal, () => 0);
+
+    try {
+      const connId = randomUUID();
+      await manager.storePeer(
+        {
+          id: connId,
+          credentialRef: connId,
+          label: 'Retry Reverse Peer',
+          endpoint,
+          target: targetIdentity,
+          enabled: true,
+          purposes: ['gui', 'bridge'],
+          backgroundSummary: false,
+          state: 'online',
+          activeLeases: 0,
+        },
+        { ownerToken: approval.peerToken, grant: approval.peerToken, grantId: approval.grantId, revision: approval.revision },
+      );
+
+      client.start();
+      await waitUntil(() => attachCount === 1);
+      expect(sockets.filter((s) => s.readyState === WebSocket.OPEN)).toHaveLength(1);
+
+      const retried = await manager.retry(connId);
+      expect(retried.state).toBe('online');
+      await waitUntil(() => attachCount === 2 && sockets.filter((s) => s.readyState === WebSocket.OPEN).length === 1);
+      await delay(60);
+      expect(sockets.filter((s) => s.readyState === WebSocket.OPEN)).toHaveLength(1);
+      expect(attachCount).toBe(2);
+
+      dropHandshake = true;
+      await expect(manager.retry(connId)).rejects.toThrow();
+      expect(manager.get(connId).state).toBe('offline');
+      await waitUntil(() => sockets.filter((s) => s.readyState === WebSocket.OPEN).length === 0);
+      dropHandshake = false;
+      (manager as unknown as { connectCooldowns: Map<string, unknown> }).connectCooldowns.delete(connId);
+      const recoverLease = manager.lease(connId);
+      try {
+        const metaRes = await manager.forward(connId, { operation: 'meta' }, recoverLease.signal);
+        expect(metaRes.status).toBe(200);
+      } finally {
+        recoverLease.release();
+      }
+      expect(manager.get(connId).state).toBe('online');
+      await waitUntil(() => attachCount === 3 && sockets.filter((s) => s.readyState === WebSocket.OPEN).length === 1);
+
+      client.notifyNetworkChange('lost');
+      await waitUntil(() => sockets.filter((s) => s.readyState === WebSocket.OPEN).length === 0);
+      await manager.retry(connId);
+      await delay(60);
+      expect(attachCount).toBe(3);
+      client.notifyNetworkChange('available');
+      await waitUntil(() => attachCount === 4);
+
+      await manager.enable(connId, false);
+      await waitUntil(() => sockets.filter((s) => s.readyState === WebSocket.OPEN).length === 0);
+      await expect(manager.retry(connId)).rejects.toMatchObject({ status: 403, reason: 'connection_disabled' });
+      await delay(60);
+      expect(attachCount).toBe(4);
+
+      await manager.enable(connId, true);
+      await waitUntil(() => attachCount === 5);
+
+      registrationStatus = 401;
+      const openWs = sockets.find((s) => s.readyState === WebSocket.OPEN)!;
+      openWs.close(4001, 'unauthorized');
+      await waitUntil(() => manager.get(connId).state === 'authentication_required');
+      registrationStatus = 200;
+      await manager.retry(connId);
+      await delay(60);
+      expect(attachCount).toBe(5);
+
+      await client.close();
+      await manager.retry(connId);
+      await delay(60);
+      expect(attachCount).toBe(5);
+    } finally {
+      await client.close();
+      await manager.close();
+      await admission.close();
+      for (const s of sockets) s.terminate();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
   });
 });

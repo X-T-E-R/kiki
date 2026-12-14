@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { WebSocket } from 'ws';
+import { WebSocket, WebSocketServer } from 'ws';
 import { createConnectionKlient, createKlient } from '@kiki/klient/http';
 import {
   RELAY_WS_SUBPROTOCOL,
@@ -14,6 +14,9 @@ import {
   relayStatusSchema,
   type RelayStatus,
 } from '@kiki/protocol';
+import { DEFAULT_RELAY_CONFIG, type RelayConfig } from '@kiki/agent-core-v2';
+import { loadPeerTlsIdentity } from '../src/services/connections/tlsIdentity';
+import { RelayTunnelService } from '../src/services/relayTunnel/relayTunnelService';
 import { startServer, type RunningServer } from '../src/start';
 import {
   startKikiRelayServer,
@@ -386,4 +389,163 @@ describe('kiki-relay Pre-Warmed Reverse WSS Pool, Happy-Eyeballs & E2E SPKI TLS 
       await owner.close();
     }
   }, 60_000);
+
+  it('RELAY-01: discards stale /v1/probe completions after inbound disable or close() and never installs timers when closed during start()', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'kiki-relay01-'));
+    homes.push(home);
+    const identity = await loadPeerTlsIdentity(home);
+
+    let hostWsConnections = 0;
+    const wsServer = createHttpServer((_req, res) => {
+      res.writeHead(404).end();
+    });
+    const wss = new WebSocketServer({ noServer: true });
+    wsServer.on('upgrade', (req, sock, head) => {
+      if (req.url?.startsWith('/v1/host')) {
+        hostWsConnections += 1;
+        wss.handleUpgrade(req, sock, head, (ws) => {
+          ws.close(1000);
+        });
+        return;
+      }
+      sock.destroy();
+    });
+    httpServers.push(wsServer);
+    await new Promise<void>((resolveListen) => wsServer.listen(0, '127.0.0.1', resolveListen));
+    const addr = wsServer.address();
+    if (addr === null || typeof addr === 'string') throw new Error('relay stub did not bind');
+    const relayUrl = `ws://127.0.0.1:${addr.port}`;
+
+    const makeService = (initialInbound: boolean) => {
+      let inboundEnabled = initialInbound;
+      let config: RelayConfig = {
+        ...DEFAULT_RELAY_CONFIG,
+        nodes: [{ id: 'node-1', url: relayUrl, role: 'auto', enabled: true, label: 'Test Relay' }],
+      };
+      const deferredProbes: Array<() => void> = [];
+      const fetchImpl: typeof fetch = (async () => {
+        await new Promise<void>((resolveProbe) => {
+          deferredProbes.push(resolveProbe);
+        });
+        return new Response(JSON.stringify({ ok: true, version: 1, nodeId: 'r1', region: 'local' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }) as unknown as typeof fetch;
+      const service = new RelayTunnelService({
+        configService: {
+          ready: Promise.resolve(),
+          get: () => config as never,
+          replace: async (_section, value) => { config = value as RelayConfig; },
+          onDidSectionChange: () => ({ dispose: () => {} }),
+        },
+        identity,
+        isInboundEnabled: () => inboundEnabled,
+        ensurePeerLoopback: async () => 'https://127.0.0.1:1',
+        getLoopbackUrl: () => 'https://127.0.0.1:1',
+        fetchImpl,
+      });
+      return {
+        service,
+        setInbound: (value: boolean) => { inboundEnabled = value; },
+        deferredProbes,
+      };
+    };
+
+    const s1 = makeService(true);
+    const reconcile1 = s1.service.reconcileNow();
+    await vi.waitFor(() => expect(s1.deferredProbes).toHaveLength(1));
+    s1.setInbound(false);
+    await s1.service.reconcileNow();
+    s1.deferredProbes[0]!();
+    await reconcile1;
+    await new Promise((r) => setTimeout(r, 40));
+    expect(hostWsConnections).toBe(0);
+    expect(s1.service.warmPoolCounts()).toEqual({});
+    await s1.service.close();
+
+    const s2 = makeService(true);
+    const startPromise = s2.service.start();
+    await vi.waitFor(() => expect(s2.deferredProbes).toHaveLength(1));
+    await s2.service.close();
+    s2.deferredProbes[0]!();
+    await startPromise;
+    await new Promise((r) => setTimeout(r, 40));
+    expect(hostWsConnections).toBe(0);
+    expect(s2.service.warmPoolCounts()).toEqual({});
+    const internal = s2.service as unknown as {
+      probeTimer?: unknown;
+      subscriptionTimer?: unknown;
+      sessions: Map<string, unknown>;
+    };
+    expect(internal.probeTimer).toBeUndefined();
+    expect(internal.subscriptionTimer).toBeUndefined();
+    expect(internal.sessions.size).toBe(0);
+
+    const relayNew = await bootRelay({ hostToken: 'new-token', secret: 'new-secret', label: 'Node A New' });
+    const relayStandby = await bootRelay({ hostToken: 'standby-token', secret: 'standby-secret', label: 'Node B' });
+    const staleOldUrl = 'http://127.0.0.1:19991';
+    let periodicConfig: RelayConfig = {
+      ...DEFAULT_RELAY_CONFIG,
+      nodes: [
+        { id: 'node-a', url: staleOldUrl, role: 'auto', enabled: true, label: 'Node A', token: 'new-token' },
+        { id: 'node-b', url: relayStandby.publicUrl, role: 'auto', enabled: true, label: 'Node B', token: 'standby-token' },
+      ],
+      policy: { ...DEFAULT_RELAY_CONFIG.policy, preferredNodeId: 'node-a' },
+    };
+    let releaseStalePeriodicProbe!: () => void;
+    let stalePeriodicProbeStarted = false;
+    const periodicFetch: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const targetUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (targetUrl.startsWith(staleOldUrl)) {
+        stalePeriodicProbeStarted = true;
+        await new Promise<void>((resolveProbe) => { releaseStalePeriodicProbe = resolveProbe; });
+        return new Response('upstream error', { status: 503 });
+      }
+      return fetch(input, init);
+    }) as typeof fetch;
+    const s3 = new RelayTunnelService({
+      configService: {
+        ready: Promise.resolve(),
+        get: () => periodicConfig as never,
+        replace: async (_section, value) => { periodicConfig = value as RelayConfig; },
+        onDidSectionChange: () => ({ dispose: () => {} }),
+      },
+      identity,
+      isInboundEnabled: () => true,
+      ensurePeerLoopback: async () => 'https://127.0.0.1:1',
+      getLoopbackUrl: () => 'https://127.0.0.1:1',
+      fetchImpl: periodicFetch,
+    });
+    try {
+      const periodicRun = s3.probeAndReconcile();
+      await vi.waitFor(() => expect(stalePeriodicProbeStarted).toBe(true));
+      await s3.updateNode('node-a', { url: relayNew.publicUrl });
+      await vi.waitFor(() => {
+        const status = s3.status();
+        expect(status.homeNodeId).toBe('node-a');
+        expect(status.nodes.find((n) => n.id === 'node-a')?.connected).toBe(true);
+      }, { timeout: 5_000 });
+
+      releaseStalePeriodicProbe();
+      await periodicRun;
+      await new Promise((r) => setTimeout(r, 40));
+
+      const afterStatus = s3.status();
+      const nodeA = afterStatus.nodes.find((n) => n.id === 'node-a');
+      expect(afterStatus.homeNodeId).toBe('node-a');
+      expect(nodeA?.connected).toBe(true);
+      expect(nodeA?.lastError).toBeUndefined();
+
+      await relayNew.stop();
+      await vi.waitFor(() => {
+        const failoverStatus = s3.status();
+        expect(failoverStatus.homeNodeId).toBe('node-b');
+        expect(failoverStatus.nodes.find((n) => n.id === 'node-a')?.connected).toBe(false);
+        expect(failoverStatus.nodes.find((n) => n.id === 'node-b')?.connected).toBe(true);
+      }, { timeout: 5_000 });
+    } finally {
+      await s3.close();
+    }
+  });
 });

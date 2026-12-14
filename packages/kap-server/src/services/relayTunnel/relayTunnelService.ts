@@ -737,6 +737,8 @@ export class RelayTunnelService {
   private subscriptionTimer: ReturnType<typeof setInterval> | undefined;
   private configSubscription: { dispose(): void } | undefined;
   private closed = false;
+  private reconcileGeneration = 0;
+  private readonly lifetime = new AbortController();
   private mutationQueue: Promise<unknown> = Promise.resolve();
   private readonly fetchImpl: typeof fetch;
   private readonly policyListeners = new Set<(policy: RelayPolicy) => void>();
@@ -818,13 +820,14 @@ export class RelayTunnelService {
       const node = current.nodes.find((entry) => entry.id === id);
       if (node === undefined) throw new AdmissionError(404, 'relay_node_not_found');
       const probe = await this.measureProbe(node.url);
+      if (this.closed) return this.status();
       this.applyProbeToTelemetry(id, probe);
       const existing = this.sessions.get(id);
       if (existing !== undefined) {
         existing.reconnectNow();
       }
       await this.reconcileNow();
-      if (node.enabled && this.options.isInboundEnabled()) {
+      if (!this.closed && node.enabled && this.options.isInboundEnabled()) {
         await this.sessions.get(id)?.waitForConnected(1_500);
       }
       return this.status();
@@ -869,6 +872,7 @@ export class RelayTunnelService {
       }
     });
     await this.reconcileNow();
+    if (this.closed) return;
     this.probeTimer = setInterval(() => {
       void this.probeAndReconcile().catch(() => undefined);
     }, PROBE_INTERVAL_MS);
@@ -881,6 +885,8 @@ export class RelayTunnelService {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.reconcileGeneration += 1;
+    this.lifetime.abort();
     this.configSubscription?.dispose();
     this.configSubscription = undefined;
     if (this.probeTimer !== undefined) {
@@ -946,7 +952,7 @@ export class RelayTunnelService {
       const response = await this.fetchImpl(probeEndpoint, {
         method: 'GET',
         headers: { accept: 'application/json', 'cache-control': 'no-cache' },
-        signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+        signal: AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(PROBE_TIMEOUT_MS)]),
         redirect: 'error',
       });
       if (!response.ok) {
@@ -1018,14 +1024,19 @@ export class RelayTunnelService {
 
   async probeAndReconcile(): Promise<void> {
     if (this.closed) return;
+    const generation = this.reconcileGeneration;
     const config = this.readConfig();
     const enabledNodes = config.nodes.filter((node) => node.enabled);
     await Promise.all(
       enabledNodes.map(async (node) => {
         const result = await this.measureProbe(node.url);
+        if (this.closed || generation !== this.reconcileGeneration) return;
+        const liveNode = this.readConfig().nodes.find((entry) => entry.id === node.id);
+        if (liveNode === undefined || !liveNode.enabled || liveNode.url !== node.url) return;
         this.applyProbeToTelemetry(node.id, result);
       }),
     );
+    if (this.closed || generation !== this.reconcileGeneration) return;
     await this.reconcileNow();
   }
 
@@ -1040,13 +1051,18 @@ export class RelayTunnelService {
   }
 
   async reconcileNow(): Promise<void> {
+    const generation = ++this.reconcileGeneration;
     if (this.closed) return;
-    const config = this.readConfig();
-    const inboundEnabled = this.options.isInboundEnabled();
+    const initialConfig = this.readConfig();
+    const initialInboundEnabled = this.options.isInboundEnabled();
     const identity = this.options.identity;
-    const enabledNodes = config.nodes.filter((node) => node.enabled);
+    const initialEnabledNodes = initialConfig.nodes.filter((node) => node.enabled);
 
-    if (!inboundEnabled || identity === undefined || enabledNodes.length === 0) {
+    if (!initialInboundEnabled || identity === undefined || initialEnabledNodes.length === 0) {
+      const hadState = this.sessions.size > 0
+        || this.homeNodeId !== undefined
+        || this.standbyNodeIds.length > 0
+        || this.preferredFallbackReason !== undefined;
       for (const session of this.sessions.values()) {
         session.close(false);
       }
@@ -1054,21 +1070,43 @@ export class RelayTunnelService {
       this.homeNodeId = undefined;
       this.standbyNodeIds = [];
       this.preferredFallbackReason = undefined;
-      this.emitChange();
+      if (hadState) this.emitChange();
       return;
     }
 
     await this.options.ensurePeerLoopback().catch(() => undefined);
-    if (this.closed) return;
+    if (this.closed || generation !== this.reconcileGeneration) return;
 
-    const unprobedNodes = enabledNodes.filter((node) => this.telemetry.get(node.id)?.lastProbeAt === undefined);
+    const unprobedNodes = initialEnabledNodes.filter((node) => this.telemetry.get(node.id)?.lastProbeAt === undefined);
     if (unprobedNodes.length > 0) {
       await Promise.all(
         unprobedNodes.map(async (node) => {
           const res = await this.measureProbe(node.url);
-          this.applyProbeToTelemetry(node.id, res);
+          if (!this.closed && generation === this.reconcileGeneration) {
+            this.applyProbeToTelemetry(node.id, res);
+          }
         }),
       );
+    }
+    if (this.closed || generation !== this.reconcileGeneration) return;
+
+    const config = this.readConfig();
+    const inboundEnabled = this.options.isInboundEnabled();
+    const enabledNodes = config.nodes.filter((node) => node.enabled);
+    if (!inboundEnabled || enabledNodes.length === 0) {
+      const hadState = this.sessions.size > 0
+        || this.homeNodeId !== undefined
+        || this.standbyNodeIds.length > 0
+        || this.preferredFallbackReason !== undefined;
+      for (const session of this.sessions.values()) {
+        session.close(false);
+      }
+      this.sessions.clear();
+      this.homeNodeId = undefined;
+      this.standbyNodeIds = [];
+      this.preferredFallbackReason = undefined;
+      if (hadState) this.emitChange();
+      return;
     }
 
     const rankRtt = (node: RelayNodeConfig): number => {
@@ -1174,6 +1212,7 @@ export class RelayTunnelService {
           this.options.getLoopbackUrl,
           () => this.emitChange(),
           () => {
+            if (this.closed) return;
             const pref = this.readConfig().policy?.preferredNodeId?.trim();
             if (pref !== undefined && pref !== '' && (id === pref || id === this.homeNodeId)) {
               void this.reconcileNow().catch(() => undefined);
@@ -1431,9 +1470,10 @@ export class RelayTunnelService {
         policy: current.policy,
       });
       const probe = await this.measureProbe(url);
+      if (this.closed) return this.status();
       this.applyProbeToTelemetry(targetId, probe);
       await this.reconcileNow();
-      if (enabled && this.options.isInboundEnabled()) {
+      if (!this.closed && enabled && this.options.isInboundEnabled()) {
         await this.sessions.get(targetId)?.waitForConnected(1_500);
       }
       return this.status();
@@ -1472,6 +1512,18 @@ export class RelayTunnelService {
         ...(nextTransitVia === undefined ? {} : { transitVia: nextTransitVia }),
       };
       const nextNodes = current.nodes.map((entry, i) => (i === idx ? updated : entry));
+      if (existing.url !== nextUrl) {
+        const tel = this.telemetry.get(id);
+        if (tel !== undefined) {
+          delete tel.rttMs;
+          delete tel.lastProbeAt;
+          delete tel.lastProbeOk;
+          delete tel.lastError;
+          delete tel.region;
+          delete tel.remoteNodeId;
+          delete tel.capabilities;
+        }
+      }
       await this.writeConfig({
         nodes: nextNodes,
         subscriptions: current.subscriptions,
@@ -1712,6 +1764,7 @@ export class RelayTunnelService {
     const config = this.readConfig();
     const now = Date.now();
     for (const sub of config.subscriptions) {
+      if (this.closed) break;
       if (!sub.enabled) continue;
       const intervalMs = (sub.refreshIntervalSec ?? DEFAULT_SUBSCRIPTION_REFRESH_SEC) * 1000;
       if (sub.lastSyncedAt === undefined || now - sub.lastSyncedAt >= intervalMs) {

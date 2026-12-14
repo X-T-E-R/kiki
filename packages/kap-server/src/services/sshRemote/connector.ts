@@ -17,8 +17,10 @@ interface PlanEntry { public: SshRemotePlan; bootstrap?: Bootstrap; pending?: Pr
 interface Slot {
   record: SshRemoteRecord; lifetime: AbortController;
   holds: Map<AbortSignal, { purpose: Purpose; dispose(): void }>;
+  acquireWaiters: number;
   pending?: Promise<SshRemoteResolved>; tunnel?: SshTunnelProcess;
   idleTimer?: ReturnType<typeof setTimeout>;
+  tainted?: boolean;
 }
 export interface SshRemoteRecord { id: string; target: ConnectionIdentity; transport: SshRemoteTransport }
 export interface SshRemoteResolved { id: string; endpoint: string; target: ConnectionIdentity }
@@ -27,12 +29,14 @@ export interface SshRemoteConnectorOptions { process?: SystemSshProcess; serverV
 export class SshRemoteConnector {
   private readonly plans = new Map<string, PlanEntry>();
   private readonly slots = new Map<string, Slot>();
+  private readonly retiredSlots = new Set<Slot>();
   private readonly process: SystemSshProcess;
   private readonly fetch: typeof fetch;
   private readonly idleGraceMs: number;
   private readonly lifetime = new AbortController();
   private readonly timer: ReturnType<typeof setInterval>;
   private onTunnelDropped?: (connectionId: string, endpoint: string) => void;
+  private onOpenFailed?: (connectionId: string, error: unknown) => void;
   constructor(private readonly options: SshRemoteConnectorOptions = {}) {
     this.process = options.process ?? new SystemSshProcess(); this.fetch = options.fetch ?? globalThis.fetch;
     const rawIdleGrace = options.idleGraceMs;
@@ -42,15 +46,46 @@ export class SshRemoteConnector {
   setOnTunnelDropped(listener: (connectionId: string, endpoint: string) => void): void {
     this.onTunnelDropped = listener;
   }
+  setOnOpenFailed(listener: (connectionId: string, error: unknown) => void): void {
+    this.onOpenFailed = listener;
+  }
   private clearIdleTimer(slot: Slot): void {
     if (slot.idleTimer !== undefined) {
       clearTimeout(slot.idleTimer);
       slot.idleTimer = undefined;
     }
   }
+  private retireSlotNow(slot: Slot): void {
+    this.clearIdleTimer(slot);
+    this.retiredSlots.delete(slot);
+    for (const [, hold] of slot.holds) hold.dispose();
+    slot.holds.clear();
+    slot.lifetime.abort();
+    void slot.tunnel?.close();
+  }
+  private addHold(id: string, slot: Slot, signal: AbortSignal, purpose: Purpose): void {
+    if (!slot.holds.has(signal)) {
+      const release = () => {
+        slot.holds.get(signal)?.dispose();
+        slot.holds.delete(signal);
+        if (slot.holds.size === 0) {
+          if (slot.tainted === true || this.slots.get(id) !== slot) {
+            this.retireSlotNow(slot);
+          } else {
+            this.scheduleIdleClose(id, slot);
+          }
+        }
+      };
+      signal.addEventListener('abort', release, { once: true });
+      slot.holds.set(signal, { purpose, dispose: () => signal.removeEventListener('abort', release) });
+      if (signal.aborted) release();
+    } else if (slot.holds.get(signal)?.purpose !== purpose) {
+      throw new AdmissionError(403, 'ssh_lease_purpose_mismatch');
+    }
+  }
   private scheduleIdleClose(id: string, slot: Slot): void {
     if (this.slots.get(id) !== slot || slot.holds.size > 0) return;
-    if (slot.tunnel === undefined || slot.tunnel.signal.aborted || this.idleGraceMs <= 0 || this.lifetime.signal.aborted) {
+    if (slot.tainted === true || slot.tunnel === undefined || slot.tunnel.signal.aborted || this.idleGraceMs <= 0 || this.lifetime.signal.aborted) {
       this.stop(id);
       return;
     }
@@ -60,6 +95,48 @@ export class SshRemoteConnector {
       if (this.slots.get(id) === slot && slot.holds.size === 0) this.stop(id);
     }, this.idleGraceMs);
     slot.idleTimer.unref();
+  }
+  attachLease(id: string, signal: AbortSignal, purpose: Purpose): boolean {
+    if (signal.aborted || this.lifetime.signal.aborted) return false;
+    const slot = this.slots.get(id);
+    if (slot === undefined || slot.tainted === true || slot.lifetime.signal.aborted) return false;
+    if (slot.tunnel !== undefined && slot.tunnel.signal.aborted) return false;
+    if (slot.holds.has(signal)) return slot.holds.get(signal)?.purpose === purpose;
+    this.addHold(id, slot, signal, purpose);
+    this.clearIdleTimer(slot);
+    return true;
+  }
+  hasActiveSlot(id: string): boolean {
+    const slot = this.slots.get(id);
+    if (slot === undefined || slot.tainted === true || slot.lifetime.signal.aborted) return false;
+    if (slot.tunnel !== undefined) return !slot.tunnel.signal.aborted;
+    return slot.pending !== undefined;
+  }
+  isConnecting(id: string): boolean {
+    const slot = this.slots.get(id);
+    return slot !== undefined && slot.tainted !== true && !slot.lifetime.signal.aborted && slot.tunnel === undefined && slot.pending !== undefined;
+  }
+  invalidateTunnel(id: string, endpoint: string, detachSignals?: readonly AbortSignal[]): boolean {
+    const slot = this.slots.get(id);
+    if (slot === undefined || slot.tunnel === undefined || slot.tunnel.endpoint !== endpoint) return false;
+    slot.tainted = true;
+    this.clearIdleTimer(slot);
+    this.slots.delete(id);
+    if (detachSignals !== undefined) {
+      for (const sig of detachSignals) {
+        const hold = slot.holds.get(sig);
+        if (hold !== undefined) {
+          hold.dispose();
+          slot.holds.delete(sig);
+        }
+      }
+    }
+    if (slot.holds.size === 0) {
+      this.retireSlotNow(slot);
+    } else {
+      this.retiredSlots.add(slot);
+    }
+    return true;
   }
   private validateBootstrap(value: unknown): Bootstrap {
     const parsed = bootstrapSchema.safeParse(value);
@@ -117,47 +194,61 @@ export class SshRemoteConnector {
     let slot = this.slots.get(record.id);
     if (slot !== undefined && (!sameIdentity(slot.record.target, record.target) || JSON.stringify(slot.record.transport.profile) !== JSON.stringify(profile))) { this.stop(record.id); throw new AdmissionError(409, 'identity_changed'); }
     if (slot === undefined) {
-      slot = { record: { id: record.id, target: { ...record.target }, transport: { kind: 'ssh', profile } }, lifetime: new AbortController(), holds: new Map() };
+      slot = { record: { id: record.id, target: { ...record.target }, transport: { kind: 'ssh', profile } }, lifetime: new AbortController(), holds: new Map(), acquireWaiters: 0 };
       this.slots.set(record.id, slot);
     }
     const current = slot;
-    if (!current.holds.has(signal)) {
-      const release = () => { current.holds.get(signal)?.dispose(); current.holds.delete(signal); if (current.holds.size === 0) this.scheduleIdleClose(record.id, current); };
-      signal.addEventListener('abort', release, { once: true });
-      current.holds.set(signal, { purpose, dispose: () => signal.removeEventListener('abort', release) });
-      if (signal.aborted) release();
-    } else if (current.holds.get(signal)?.purpose !== purpose) throw new AdmissionError(403, 'ssh_lease_purpose_mismatch');
+    this.addHold(record.id, current, signal, purpose);
     this.clearIdleTimer(current);
     if (current.tunnel !== undefined) {
       if (current.tunnel.signal.aborted) { this.stop(record.id); throw new AdmissionError(502, 'ssh_tunnel_offline'); }
       return { id: record.id, endpoint: current.tunnel.endpoint, target: { ...record.target } };
     }
-    if (current.pending === undefined) current.pending = (async () => {
-      let bootstrap = await this.query(profile, false, current.lifetime.signal);
-      if (bootstrap === undefined) bootstrap = await this.query(profile, true, current.lifetime.signal);
-      if (bootstrap === undefined) throw new AdmissionError(409, 'ssh_remote_not_running');
-      if (!sameIdentity(bootstrap.identity, record.target)) throw new AdmissionError(409, 'identity_changed');
-      const tunnel = await this.open(profile, bootstrap, current.lifetime.signal);
-      if (this.slots.get(record.id) !== current || current.lifetime.signal.aborted) { await tunnel.close(); throw new AdmissionError(499, 'ssh_operation_cancelled'); }
-      current.tunnel = tunnel;
-      tunnel.signal.addEventListener('abort', () => {
-        if (this.slots.get(record.id) !== current || current.tunnel !== tunnel) return;
-        const unexpected = !current.lifetime.signal.aborted && !this.lifetime.signal.aborted;
-        this.stop(record.id);
-        if (unexpected) this.onTunnelDropped?.(record.id, tunnel.endpoint);
-      }, { once: true });
-      return { id: record.id, endpoint: tunnel.endpoint, target: { ...record.target } };
-    })().catch((error: unknown) => { if (this.slots.get(record.id) === current) this.stop(record.id); throw error; });
-    const result = await new Promise<SshRemoteResolved>((resolve, reject) => {
-      if (signal.aborted) { reject(signal.reason); return; }
-      const onAbort = () => reject(signal.reason);
-      signal.addEventListener('abort', onAbort, { once: true });
-      current.pending!.then(
-        (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
-        (error) => { signal.removeEventListener('abort', onAbort); reject(error); },
-      );
-    });
-    signal.throwIfAborted(); return result;
+    current.acquireWaiters += 1;
+    try {
+      if (current.pending === undefined) {
+        current.pending = (async () => {
+          let bootstrap = await this.query(profile, false, current.lifetime.signal);
+          if (bootstrap === undefined) bootstrap = await this.query(profile, true, current.lifetime.signal);
+          if (bootstrap === undefined) throw new AdmissionError(409, 'ssh_remote_not_running');
+          if (!sameIdentity(bootstrap.identity, record.target)) throw new AdmissionError(409, 'identity_changed');
+          const tunnel = await this.open(profile, bootstrap, current.lifetime.signal);
+          if (this.slots.get(record.id) !== current || current.lifetime.signal.aborted) { await tunnel.close(); throw new AdmissionError(499, 'ssh_operation_cancelled'); }
+          current.tunnel = tunnel;
+          tunnel.signal.addEventListener('abort', () => {
+            if (current.tunnel !== tunnel) return;
+            if (this.slots.get(record.id) === current) {
+              const unexpected = !current.lifetime.signal.aborted && !this.lifetime.signal.aborted;
+              this.stop(record.id);
+              if (unexpected) this.onTunnelDropped?.(record.id, tunnel.endpoint);
+            } else if (this.retiredSlots.has(current)) {
+              this.retireSlotNow(current);
+            }
+          }, { once: true });
+          return { id: record.id, endpoint: tunnel.endpoint, target: { ...record.target } };
+        })().catch((error: unknown) => {
+          const unexpected = !current.lifetime.signal.aborted && !this.lifetime.signal.aborted;
+          const orphaned = current.acquireWaiters === 0;
+          if (this.slots.get(record.id) === current) this.stop(record.id);
+          else this.retireSlotNow(current);
+          if (unexpected && orphaned) this.onOpenFailed?.(record.id, error);
+          throw error;
+        });
+        void current.pending.catch(() => {});
+      }
+      const result = await new Promise<SshRemoteResolved>((resolve, reject) => {
+        if (signal.aborted) { reject(signal.reason); return; }
+        const onAbort = () => reject(signal.reason);
+        signal.addEventListener('abort', onAbort, { once: true });
+        current.pending!.then(
+          (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
+          (error) => { signal.removeEventListener('abort', onAbort); reject(error); },
+        );
+      });
+      signal.throwIfAborted(); return result;
+    } finally {
+      current.acquireWaiters -= 1;
+    }
   }
   private async open(profile: SshRemoteProfile, bootstrap: Bootstrap, signal: AbortSignal): Promise<SshTunnelProcess> {
     const tunnel = await this.process.tunnel(profile, Number(new URL(bootstrap.url).port), signal);
@@ -182,16 +273,26 @@ export class SshRemoteConnector {
     return { connectionId: id, state: slot === undefined ? 'offline' : slot.tunnel === undefined ? 'connecting' : 'ready', guiLeases: purposes.filter((p) => p.purpose === 'gui').length, bridgeLeases: purposes.filter((p) => p.purpose === 'bridge').length };
   }
   stop(id: string, purpose?: Purpose): void {
-    const slot = this.slots.get(id); if (slot === undefined) return;
-    for (const [signal, hold] of slot.holds) if (purpose === undefined || hold.purpose === purpose) { hold.dispose(); slot.holds.delete(signal); }
-    if (slot.holds.size > 0) return;
-    this.clearIdleTimer(slot);
-    this.slots.delete(id); slot.lifetime.abort(); void slot.tunnel?.close();
+    const slot = this.slots.get(id);
+    if (slot !== undefined) {
+      for (const [signal, hold] of slot.holds) if (purpose === undefined || hold.purpose === purpose) { hold.dispose(); slot.holds.delete(signal); }
+      if (slot.holds.size === 0) {
+        this.clearIdleTimer(slot);
+        this.slots.delete(id); slot.lifetime.abort(); void slot.tunnel?.close();
+      }
+    }
+    for (const retired of this.retiredSlots) {
+      if (retired.record.id !== id) continue;
+      for (const [signal, hold] of retired.holds) if (purpose === undefined || hold.purpose === purpose) { hold.dispose(); retired.holds.delete(signal); }
+      if (retired.holds.size === 0) this.retireSlotNow(retired);
+    }
   }
   async close(): Promise<void> {
     clearInterval(this.timer); this.lifetime.abort(); this.plans.clear();
-    const slots = [...this.slots.values()]; for (const id of this.slots.keys()) this.stop(id);
-    await Promise.allSettled(slots.map(async (slot) => { await slot.pending; await slot.tunnel?.close(); }));
+    const allSlots = [...this.slots.values(), ...this.retiredSlots];
+    for (const id of this.slots.keys()) this.stop(id);
+    for (const retired of this.retiredSlots) this.retireSlotNow(retired);
+    await Promise.allSettled(allSlots.map(async (slot) => { await slot.pending; await slot.tunnel?.close(); }));
     await this.process.close();
   }
 }

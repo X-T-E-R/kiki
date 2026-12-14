@@ -1520,6 +1520,30 @@ export function isRetryableTransportError(error: unknown): boolean {
   return /socket hang up|TLS handshake closed|network socket disconnected|other side closed/i.test(error.message);
 }
 
+const PRE_DISPATCH_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EAI_AGAIN',
+  'UND_ERR_CONNECT_TIMEOUT',
+]);
+
+export function isPreDispatchTransportError(error: unknown): boolean {
+  if (!(error instanceof Error) || error instanceof AdmissionError) return false;
+  if (error.name === 'AbortError' || error.name === 'TimeoutError') return false;
+  let cursor: unknown = error;
+  for (let depth = 0; depth < 4 && cursor instanceof Error; depth += 1) {
+    const code = (cursor as NodeJS.ErrnoException).code;
+    if (typeof code === 'string' && PRE_DISPATCH_ERROR_CODES.has(code)) return true;
+    if (cursor instanceof AggregateError && cursor.errors.length > 0 && cursor.errors.every((entry) => isPreDispatchTransportError(entry))) {
+      return true;
+    }
+    cursor = cursor.cause;
+  }
+  return false;
+}
+
 export interface PeerFetchInit extends RequestInit {
   readonly idempotentRetry?: boolean;
   readonly candidates?: PinnedCandidateRoutes;

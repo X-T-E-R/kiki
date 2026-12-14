@@ -220,7 +220,7 @@ interface StoredPeerCredential {
 interface ActivePeerTunnel {
   readonly connectionId: string;
   stop(state?: 'removed'): void;
-  wake(reason?: 'normal' | 'credential' | 'network' | 'bridge'): void;
+  wake(reason?: 'normal' | 'credential' | 'network' | 'bridge' | 'retry'): void;
   pauseForNetworkLoss(): void;
 }
 
@@ -293,7 +293,13 @@ export class OutboundPeerBridgeClient {
   start(): void {
     if (this.closed || this.shutdownSignal.aborted) return;
     this.subscriptions.push(
-      this.connections.onDidChange(() => this.reconcile('credential')),
+      this.connections.onDidChange((change) => {
+        if (change?.retried === true && change.connection_id !== undefined) {
+          this.reconcile('retry', change.connection_id);
+          return;
+        }
+        this.reconcile('credential');
+      }),
       this.bridge.onDidChange(() => this.reconcile('bridge')),
     );
     this.shutdownSignal.addEventListener('abort', () => { void this.close(); }, { once: true });
@@ -321,7 +327,7 @@ export class OutboundPeerBridgeClient {
     for (const tunnel of active) tunnel.stop();
   }
 
-  private reconcile(wakeReason: 'normal' | 'credential' | 'network' | 'bridge' = 'normal'): void {
+  private reconcile(wakeReason: 'normal' | 'credential' | 'network' | 'bridge' | 'retry' = 'normal', targetConnectionId?: string): void {
     if (this.closed || this.shutdownSignal.aborted) return;
     const records = this.connections.list();
     const eligibleIds = new Set<string>();
@@ -333,7 +339,9 @@ export class OutboundPeerBridgeClient {
         tunnel = this.createTunnel(record.id);
         this.tunnels.set(record.id, tunnel);
       }
-      if (this.networkState === 'available') tunnel.wake(wakeReason);
+      if (this.networkState === 'available' && (wakeReason !== 'retry' || record.id === targetConnectionId)) {
+        tunnel.wake(wakeReason);
+      }
     }
     for (const [id, tunnel] of this.tunnels.entries()) {
       if (eligibleIds.has(id)) continue;
@@ -742,7 +750,13 @@ export class OutboundPeerBridgeClient {
         const activeLease = lease;
         socketLease = activeLease;
         lease = undefined;
-        activeLease.signal.addEventListener('abort', () => { if (socketLease === activeLease) teardownSocket(); }, { once: true });
+        activeLease.signal.addEventListener('abort', () => {
+          if (socketLease !== activeLease) return;
+          teardownSocket();
+          if (!stopped && !paused && !this.closed && this.networkState === 'available' && authCooldownUntil <= Date.now()) {
+            scheduleReconnect();
+          }
+        }, { once: true });
         connectController = undefined;
 
         let lastInboundAt = Date.now();
@@ -902,7 +916,22 @@ export class OutboundPeerBridgeClient {
           }
           return;
         }
-        if (lastCredentialFingerprint === fingerprint) return;
+        if (lastCredentialFingerprint === fingerprint) {
+          if (
+            !stopped
+            && !paused
+            && !this.closed
+            && this.networkState === 'available'
+            && socket === undefined
+            && connectController === undefined
+            && authCooldownUntil <= Date.now()
+            && (record.state === 'online' || record.state === 'degraded')
+          ) {
+            clearRetryTimer();
+            void connectOnce();
+          }
+          return;
+        }
         lastCredentialFingerprint = fingerprint;
         authCooldownUntil = 0;
         clearRetryTimer();
@@ -970,6 +999,14 @@ export class OutboundPeerBridgeClient {
       },
       wake: (reason = 'normal') => {
         if (stopped || this.closed || this.networkState === 'lost') return;
+        if (reason === 'retry') {
+          if (paused || authCooldownUntil > Date.now()) return;
+          if (socket === undefined && connectController === undefined) {
+            clearRetryTimer();
+            void connectOnce();
+          }
+          return;
+        }
         paused = false;
         if (reason === 'network') {
           authCooldownUntil = 0;

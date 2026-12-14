@@ -1022,4 +1022,123 @@ describe('CCP loopback interconnect, bridge-only pairing, and full-fidelity sync
       await connector.close();
     }
   }, 30_000);
+
+  it('CCP-01: bounds prepare/readiness lifetime when tunnel process never listens, clears pending for fresh prepare, and keeps ready tunnel alive when a short waiter aborts', async () => {
+    let prepareCalls = 0;
+    let tunnelSpawnCalls = 0;
+    let tunnelKillCalls = 0;
+    let shouldListenNext = false;
+    const fakeServers: NetServer[] = [];
+
+    const fakeHost: Pick<IHostProcessService, 'spawn'> = {
+      async spawn(_command: string, args: readonly string[]): Promise<IHostProcess> {
+        const joined = args.join(' ');
+        if (joined.includes('runtimes inspect')) {
+          const stdout = new PassThrough();
+          const stderr = new PassThrough();
+          const stdin = new PassThrough();
+          stdout.end(JSON.stringify({ state: 'RUNNING', idle_timeout_minutes: 0 }));
+          stderr.end();
+          return {
+            stdin,
+            stdout,
+            stderr,
+            wait: async () => 0,
+            kill: async () => {},
+            dispose: () => {},
+          } as unknown as IHostProcess;
+        }
+        if (joined.includes('ssh prepare')) {
+          prepareCalls += 1;
+          const stdout = new PassThrough();
+          const stderr = new PassThrough();
+          const stdin = new PassThrough();
+          stdout.end(JSON.stringify({ id: `ssh_session${prepareCalls}` }));
+          stderr.end();
+          return {
+            stdin,
+            stdout,
+            stderr,
+            wait: async () => 0,
+            kill: async () => {},
+            dispose: () => {},
+          } as unknown as IHostProcess;
+        }
+        tunnelSpawnCalls += 1;
+        const forwardArg = args.find((arg) => arg.startsWith('127.0.0.1:')) ?? '';
+        const localPort = Number(forwardArg.split(':')[1]);
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        const stdin = new PassThrough();
+        let resolveWait!: (code: number) => void;
+        const waitPromise = new Promise<number>((resolve) => { resolveWait = resolve; });
+        let killed = false;
+        let listener: NetServer | undefined;
+        if (shouldListenNext && Number.isInteger(localPort) && localPort > 0) {
+          listener = createServer((sock) => { sock.end(); });
+          fakeServers.push(listener);
+          listener.listen(localPort, '127.0.0.1');
+          await once(listener, 'listening');
+        }
+        return {
+          stdin,
+          stdout,
+          stderr,
+          wait: () => waitPromise,
+          kill: async () => {
+            if (!killed) {
+              killed = true;
+              tunnelKillCalls += 1;
+              if (listener !== undefined) {
+                listener.close();
+              }
+              stdout.end();
+              stderr.end();
+              resolveWait(143);
+            }
+          },
+          dispose: () => {},
+        } as unknown as IHostProcess;
+      },
+    };
+
+    const runner = new SystemCcpTunnelRunner(fakeHost, { readinessTimeoutMs: 160 });
+    const connector = new CcpTunnelConnector(runner, { openTimeoutMs: 300 });
+    const record = {
+      id: 'ccp-hung-1',
+      target: { homeId: 'home-ccp', hostId: 'host-ccp', protocol: 1 as const },
+      pinnedFingerprint: 'a'.repeat(64),
+      transport: { kind: 'ccp_tunnel' as const, runtimeId: 'rt-hung-1', remoteTlsPort: 9443 },
+    };
+
+    try {
+      await expect(connector.acquire(record, AbortSignal.timeout(60))).rejects.toThrow();
+      expect(prepareCalls).toBe(1);
+      expect(tunnelSpawnCalls).toBe(1);
+
+      await new Promise((r) => setTimeout(r, 220));
+      expect(tunnelKillCalls).toBe(1);
+
+      shouldListenNext = true;
+      const shortWaiter1 = new AbortController();
+      const firstReady = await connector.acquire(record, shortWaiter1.signal);
+      expect(prepareCalls).toBe(2);
+      expect(tunnelSpawnCalls).toBe(2);
+      expect(firstReady.endpoint).toMatch(/^https:\/\/127\.0\.0\.1:\d+$/);
+
+      shortWaiter1.abort(new Error('short_waiter_done'));
+      await new Promise((r) => setTimeout(r, 380));
+      expect(tunnelKillCalls).toBe(1);
+
+      const secondReady = await connector.acquire(record, AbortSignal.timeout(1_000));
+      expect(secondReady.endpoint).toBe(firstReady.endpoint);
+      expect(prepareCalls).toBe(2);
+      expect(tunnelSpawnCalls).toBe(2);
+    } finally {
+      await connector.close();
+      for (const srv of fakeServers) {
+        if (srv.listening) srv.close();
+      }
+    }
+  }, 15_000);
 });

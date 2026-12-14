@@ -10,6 +10,7 @@ import {
   getSelectedPeerRoute,
   hasActiveP2pRoute,
   isIdempotentHttpMethod,
+  isPreDispatchTransportError,
   isRetryableTransportError,
   notePeerNetworkChanged,
   peerFetch,
@@ -192,6 +193,38 @@ function isImmediateFailureError(error: unknown): boolean {
     && !(error.status >= 500 && TRANSIENT_ADMISSION_REASONS.has(error.reason));
 }
 
+const UNREACHABLE_TUNNEL_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'EPIPE',
+  'ECONNABORTED',
+  'UND_ERR_SOCKET',
+  'ERR_SOCKET_CLOSED',
+]);
+
+function isUnreachableTunnelError(error: unknown): boolean {
+  if (!(error instanceof Error) || error instanceof AdmissionError) return false;
+  if (error.name === 'AbortError' || error.name === 'TimeoutError') return false;
+  let cursor: unknown = error;
+  for (let depth = 0; depth < 4 && cursor instanceof Error; depth += 1) {
+    const code = (cursor as NodeJS.ErrnoException).code;
+    if (typeof code === 'string' && UNREACHABLE_TUNNEL_ERROR_CODES.has(code)) return true;
+    if (cursor instanceof AggregateError && cursor.errors.some((entry) => isUnreachableTunnelError(entry))) return true;
+    if (/socket hang up|other side closed|network socket disconnected|ECONNREFUSED|ECONNRESET/i.test(cursor.message)) {
+      return true;
+    }
+    cursor = cursor.cause;
+  }
+  return false;
+}
+
+const RECEIPT_IDEMPOTENT_POST_OPERATIONS = new Set<ConnectionOperation>(['sessionCreate', 'sessionFork', 'agentPromote']);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isRecoverableSshConnectAdmissionError(error: unknown): error is AdmissionError {
+  return error instanceof AdmissionError && (error.status >= 500 || error.reason === 'ssh_remote_not_running');
+}
+
 function isHealthyState(state: RemoteConnection['state']): boolean {
   return state === 'online' || state === 'degraded';
 }
@@ -294,15 +327,21 @@ export interface SshPairBridge { sourceWorkspaces: readonly string[]; bridgeOper
 export type ConnectionTransport = Pick<RemoteConnection, 'id' | 'endpoint' | 'target' | 'pinnedFingerprint'>;
 export interface ConnectionSshConnector {
   acquire(record: Pick<RemoteConnection, 'id' | 'target'> & { transport: { kind: 'ssh'; profile: SshRemoteProfile } }, signal: AbortSignal, purpose: 'gui' | 'bridge'): Promise<Omit<ConnectionTransport, 'id'>>;
+  attachLease?(id: string, signal: AbortSignal, purpose: 'gui' | 'bridge'): boolean;
+  hasActiveSlot?(id: string): boolean;
+  isConnecting?(id: string): boolean;
+  invalidateTunnel?(id: string, endpoint: string, detachSignals?: readonly AbortSignal[]): boolean;
   stop(id: string, purpose?: 'gui' | 'bridge'): void;
   close(): Promise<void>;
   withOwner<T>(planId: string, callback: (owner: { endpoint: string; localOwnerToken: string; target: ConnectionIdentity; profile: SshRemoteProfile }) => Promise<T>, signal?: AbortSignal): Promise<T>;
   setOnTunnelDropped?(listener: (connectionId: string, endpoint: string) => void): void;
+  setOnOpenFailed?(listener: (connectionId: string, error: unknown) => void): void;
 }
 export interface ConnectionLease { signal: AbortSignal; release(): void }
 export interface RemoteConnectionChange {
   readonly reason?: 'created' | 'updated' | 'deleted' | 'paired' | 'state_changed';
   readonly connection_id?: string;
+  readonly retried?: boolean;
 }
 export const BROKER_BODY_BYTES = 4 * 1024 * 1024;
 export const BROKER_FS_READ_BODY_BYTES = 16 * 1024 * 1024;
@@ -337,8 +376,10 @@ export class RemoteConnectionManager {
   private readonly failureStrikes = new Map<string, number>();
   private readonly connectCooldowns = new Map<string, { until: number; failures: number; reason: string; status: number }>();
   private readonly reversePreferredUntil = new Map<string, number>();
-  private readonly inflightReadForwards = new Map<string, { readonly promise: Promise<{ status: number; statusText: string; headers: Array<[string, string]>; body: Uint8Array<ArrayBuffer> }>; readonly leaseSignals: Set<AbortSignal>; isSettled(): boolean }>();
+  private readonly inflightReadForwards = new Map<string, { readonly promise: Promise<{ status: number; statusText: string; headers: Array<[string, string]>; body: Uint8Array<ArrayBuffer> }>; isSettled(): boolean }>();
   private readonly countedStrikeErrors = new WeakSet<object>();
+  private readonly countedCooldownErrors = new WeakSet<object>();
+  private readonly cooldownHitErrors = new WeakSet<object>();
   private readonly healthProbes = new Map<string, Promise<void>>();
   private readonly rttHistory = new Map<string, number[]>();
   private readonly stableHealthySince = new Map<string, number>();
@@ -407,6 +448,7 @@ export class RemoteConnectionManager {
       } else {
         this.p2pCooldownUntil.delete(id);
       }
+      this.connectCooldowns.delete(id);
       this.syncRecordCandidates(record);
       const meta = resolveRecordTransportMeta(record);
       record.activeTransport = meta.activeTransport;
@@ -572,6 +614,55 @@ export class RemoteConnectionManager {
     }
     return false;
   }
+  private isCooldownHit(error: unknown): boolean {
+    return typeof error === 'object' && error !== null && this.cooldownHitErrors.has(error);
+  }
+  private isPendingSshOpenTimeout(id: string, error: unknown): boolean {
+    const record = this.records.find((entry) => entry.id === id);
+    return record?.transport?.kind === 'ssh'
+      && this.ssh?.isConnecting?.(id) === true
+      && error instanceof Error
+      && !(error instanceof AdmissionError)
+      && error.name === 'TimeoutError';
+  }
+  private invalidateSshTunnel(id: string, endpoint: string): boolean {
+    const lease = this.summaryLeases.get(id);
+    const detachSignals = lease !== undefined && !lease.signal.aborted ? [lease.signal] : undefined;
+    if (this.ssh?.invalidateTunnel?.(id, endpoint, detachSignals) !== true) return false;
+    this.invalidateProof(id);
+    this.connectCooldowns.delete(id);
+    return true;
+  }
+  /** Evicts a stale SSH tunnel slot matching `endpoint` when `error` indicates the forwarded port is unreachable. */
+  invalidateSshTunnelIfUnreachable(id: string, endpoint: string, error: unknown): boolean {
+    const record = this.records.find((entry) => entry.id === id);
+    if (record?.transport?.kind !== 'ssh' || !isUnreachableTunnelError(error)) return false;
+    return this.invalidateSshTunnel(id, endpoint);
+  }
+  private isSshOnCooldown(id: string): boolean {
+    const record = this.records.find((entry) => entry.id === id);
+    if (record?.transport?.kind !== 'ssh' || this.ssh?.hasActiveSlot?.(id) === true) return false;
+    const cooldown = this.connectCooldowns.get(id);
+    return cooldown !== undefined && Date.now() < cooldown.until;
+  }
+  private recordConnectCooldown(id: string, error: unknown, isSsh: boolean): void {
+    if (this.isCooldownHit(error)) return;
+    if (typeof error === 'object' && error !== null) {
+      if (this.countedCooldownErrors.has(error)) return;
+      this.countedCooldownErrors.add(error);
+    }
+    if (error instanceof AdmissionError && !(isSsh && isRecoverableSshConnectAdmissionError(error))) return;
+    const prev = this.connectCooldowns.get(id);
+    const failures = (prev?.failures ?? 0) + 1;
+    const delayMs = CONNECT_FAILURE_COOLDOWN_MS[Math.min(failures - 1, CONNECT_FAILURE_COOLDOWN_MS.length - 1)]!;
+    const isTimeout = error instanceof Error && (error.name === 'TimeoutError' || /timeout/i.test(error.message));
+    this.connectCooldowns.set(id, {
+      until: Date.now() + delayMs,
+      failures,
+      reason: error instanceof AdmissionError ? error.reason : (isTimeout ? 'connection_timeout' : 'connection_unreachable'),
+      status: error instanceof AdmissionError ? error.status : (isTimeout ? 504 : 502),
+    });
+  }
   private stopSummary(id: string): void {
     const lease = this.summaryLeases.get(id);
     this.summaryLeases.delete(id);
@@ -689,6 +780,9 @@ export class RemoteConnectionManager {
         lease = this.lease(record.id);
         this.summaryLeases.set(record.id, lease);
       }
+      if (record.transport?.kind === 'ssh') {
+        this.ssh?.attachLease?.(record.id, lease.signal, 'gui');
+      }
       let succeeded = false;
       try {
         const startedAt = performance.now();
@@ -714,7 +808,9 @@ export class RemoteConnectionManager {
           succeeded = true;
         }
       } catch (error) {
-        if (!lease.signal.aborted) this.recordTransportStrike(record.id, error, epoch);
+        if (!lease.signal.aborted && !this.isCooldownHit(error) && !this.isPendingSshOpenTimeout(record.id, error)) {
+          this.recordTransportStrike(record.id, error, epoch);
+        }
       }
       if (succeeded && Date.now() - this.lastDiskPersistAt >= SUMMARY_PERSIST_INTERVAL_MS) {
         try {
@@ -765,6 +861,16 @@ export class RemoteConnectionManager {
     this.ssh?.setOnTunnelDropped?.((connectionId) => {
       this.stopSummary(connectionId);
       this.invalidateProof(connectionId);
+    });
+    this.ssh?.setOnOpenFailed?.((connectionId, error) => {
+      if (this.stopped) return;
+      const record = this.records.find((entry) => entry.id === connectionId);
+      if (record === undefined || !record.enabled || record.state === 'identity_changed') return;
+      const epoch = this.credentialEpoch(connectionId);
+      this.recordConnectCooldown(connectionId, error, true);
+      if (!(error instanceof AdmissionError && error.reason === 'gui_connection_required')) {
+        this.recordTransportStrike(connectionId, error, epoch);
+      }
     });
     this.ccpTunnel?.setOnTunnelDropped((connectionId, endpoint) => {
       const record = this.records.find((entry) => entry.id === connectionId);
@@ -1381,7 +1487,7 @@ export class RemoteConnectionManager {
     const lease = this.lease(id, AbortSignal.timeout(15000));
     try {
       await this.connect(id, lease.signal, true, lease.signal, false);
-      await this.change(async () => undefined);
+      await this.change(async () => undefined, { reason: 'state_changed', connection_id: id, retried: true });
       return { ...record };
     } catch (error) {
       this.failed(id, error, epoch);
@@ -1393,6 +1499,7 @@ export class RemoteConnectionManager {
       const record = this.get(id);
       record.pinnedFingerprint = record.pinnedFingerprint ?? record.fingerprintToVerify;
       delete record.fingerprintToVerify;
+      this.connectCooldowns.delete(id);
       this.syncRecordCandidates(record);
       return { ...record };
     }, { reason: 'updated', connection_id: id });
@@ -1436,12 +1543,30 @@ export class RemoteConnectionManager {
     }
     if (transportSpec?.kind === 'ssh') {
       if (this.ssh === undefined) throw new AdmissionError(503, 'ssh_transport_unavailable');
+      if (this.ssh.hasActiveSlot?.(id) !== true) {
+        const cooldown = this.connectCooldowns.get(id);
+        if (cooldown !== undefined && Date.now() < cooldown.until) {
+          const err = new AdmissionError(cooldown.status, cooldown.reason);
+          this.cooldownHitErrors.add(err);
+          throw err;
+        }
+      }
       try {
-        const transport = await this.ssh.acquire({ id: record.id, target: record.target, transport: transportSpec }, signal, purpose);
+        const acquirePromise = this.ssh.acquire({ id: record.id, target: record.target, transport: transportSpec }, signal, purpose);
+        if (purpose === 'gui') {
+          const liveSummary = this.summaryLeases.get(id);
+          if (liveSummary !== undefined && liveSummary.signal !== signal && !liveSummary.signal.aborted && this.hasActiveGuiLease(id, liveSummary.signal)) {
+            this.ssh.attachLease?.(id, liveSummary.signal, 'gui');
+          }
+        }
+        const transport = await acquirePromise;
         signal.throwIfAborted();
         if (!sameIdentity(transport.target, record.target)) throw new AdmissionError(409, 'identity_changed');
         return { id, endpoint: validateEndpoint(transport.endpoint), target: { ...transport.target } };
       } catch (error) {
+        if (!signal.aborted && !this.isCooldownHit(error) && !this.isPendingSshOpenTimeout(id, error)) {
+          this.recordConnectCooldown(id, error, true);
+        }
         if (error instanceof AdmissionError && error.reason === 'identity_changed') this.failed(id, error, epoch);
         throw error;
       }
@@ -1481,7 +1606,9 @@ export class RemoteConnectionManager {
     } };
   }
   activeCount(): number {
-    return [...this.active.values(), ...this.bridgeActive.values()].reduce((sum, set) => sum + set.size, 0) + this.records.filter((r) => r.enabled && r.backgroundSummary && !['authentication_required', 'identity_changed'].includes(r.state)).length;
+    const leaseCount = [...this.active.values(), ...this.bridgeActive.values()].reduce((sum, set) => sum + set.size, 0);
+    if (this.stopped) return leaseCount;
+    return leaseCount + this.records.filter((r) => r.enabled && r.backgroundSummary && !['authentication_required', 'identity_changed'].includes(r.state)).length;
   }
   async close(): Promise<void> {
     this.stopped = true;
@@ -1517,7 +1644,7 @@ export class RemoteConnectionManager {
     });
     await this.tail;
   }
-  stop(id: string, purpose?: 'gui' | 'bridge'): void {
+  stop(id: string, purpose?: 'gui' | 'bridge', abortReason?: AdmissionError): void {
     const record = this.records.find((entry) => entry.id === id);
     if (purpose !== 'bridge') {
       this.stopSummary(id);
@@ -1531,8 +1658,9 @@ export class RemoteConnectionManager {
       demoteP2pRoute(record.endpoint, record.pinnedFingerprint, undefined, false);
       evictPinnedAgent(record.endpoint, record.pinnedFingerprint);
     }
+    const reason = abortReason ?? new AdmissionError(409, 'connection_stopped');
     for (const leases of purpose === 'gui' ? [this.active] : purpose === 'bridge' ? [this.bridgeActive] : [this.active, this.bridgeActive]) {
-      const set = leases.get(id); leases.delete(id); for (const controller of set ?? []) controller.abort(new AdmissionError(409, 'connection_stopped'));
+      const set = leases.get(id); leases.delete(id); for (const controller of set ?? []) controller.abort(reason);
     }
     this.ssh?.stop(id, purpose);
     if (purpose === undefined) this.ccpTunnel?.stop(id);
@@ -1581,13 +1709,14 @@ export class RemoteConnectionManager {
   recordTransportStrike(id: string, error: unknown, epoch = this.credentialEpoch(id)): void {
     const record = this.records.find((entry) => entry.id === id);
     if (epoch !== this.credentialEpoch(id) || this.replacing.has(id) || record === undefined || !record.enabled || this.stopped || record.state === 'identity_changed') return;
-    if (isImmediateFailureError(error) || record.state === 'offline' || record.state === 'authentication_required') {
-      this.failed(id, error, epoch);
-      return;
-    }
+    if (this.isCooldownHit(error) || this.isPendingSshOpenTimeout(id, error)) return;
     if (typeof error === 'object' && error !== null) {
       if (this.countedStrikeErrors.has(error)) return;
       this.countedStrikeErrors.add(error);
+    }
+    if (isImmediateFailureError(error) || record.state === 'offline' || record.state === 'authentication_required') {
+      this.failed(id, error, epoch);
+      return;
     }
     const strikes = (this.failureStrikes.get(id) ?? 0) + 1;
     this.failureStrikes.set(id, strikes);
@@ -1643,12 +1772,21 @@ export class RemoteConnectionManager {
     this.requireEpoch(id, epoch);
     if (!record.enabled || record.state === 'identity_changed') throw new AdmissionError(409, record.lastError ?? 'connection_paused');
     if (!record.purposes.includes('gui') && record.transport !== undefined && record.transport.kind !== 'ccp_tunnel') throw new AdmissionError(403, 'gui_connection_required');
+    let transportEndpoint: string | undefined;
     try {
       const transportPromise = this.acquireTransport(id, signal, 'gui');
-      void transportPromise.catch(() => {});
+      void transportPromise.catch((lateError: unknown) => {
+        if (deadlineSignal !== signal && deadlineSignal.aborted && !signal.aborted && this.credentialEpoch(id) === epoch && !this.stopped) {
+          this.recordConnectCooldown(id, lateError, record.transport?.kind === 'ssh');
+          if (!(lateError instanceof AdmissionError && lateError.reason === 'gui_connection_required')) {
+            this.recordTransportStrike(id, lateError, epoch);
+          }
+        }
+      });
       const transport = deadlineSignal === signal
         ? await transportPromise
         : await raceSignal(transportPromise, deadlineSignal);
+      transportEndpoint = transport.endpoint;
       deadlineSignal.throwIfAborted();
       this.requireEpoch(id, epoch);
       const cached = forceProve ? undefined : this.verified.get(id);
@@ -1671,7 +1809,9 @@ export class RemoteConnectionManager {
         const cooldown = this.connectCooldowns.get(id);
         if (cooldown !== undefined) {
           if (now < cooldown.until) {
-            throw new AdmissionError(cooldown.status, cooldown.reason);
+            const err = new AdmissionError(cooldown.status, cooldown.reason);
+            this.cooldownHitErrors.add(err);
+            throw err;
           }
         }
       }
@@ -1731,18 +1871,16 @@ export class RemoteConnectionManager {
       }
       return { record, credential, transport, fromCache: false };
     } catch (error) {
+      if (this.isCooldownHit(error) || this.isPendingSshOpenTimeout(id, error)) {
+        throw error;
+      }
+      const evictedStaleSshTunnel = record.transport?.kind === 'ssh'
+        && transportEndpoint !== undefined
+        && isUnreachableTunnelError(error)
+        && this.invalidateSshTunnel(id, transportEndpoint);
       if (!signal.aborted) {
-        if (!(error instanceof AdmissionError)) {
-          const prev = this.connectCooldowns.get(id);
-          const failures = (prev?.failures ?? 0) + 1;
-          const delayMs = CONNECT_FAILURE_COOLDOWN_MS[Math.min(failures - 1, CONNECT_FAILURE_COOLDOWN_MS.length - 1)]!;
-          const isTimeout = error instanceof Error && (error.name === 'TimeoutError' || /timeout/i.test(error.message));
-          this.connectCooldowns.set(id, {
-            until: Date.now() + delayMs,
-            failures,
-            reason: isTimeout ? 'connection_timeout' : 'connection_unreachable',
-            status: isTimeout ? 504 : 502,
-          });
+        if (!evictedStaleSshTunnel) {
+          this.recordConnectCooldown(id, error, record.transport?.kind === 'ssh');
         }
         if (!deadlineSignal.aborted || isImmediateFailureError(error)) this.invalidateProof(id);
         if (recordStrike && !deadlineSignal.aborted && !(error instanceof AdmissionError && error.reason === 'gui_connection_required')) this.recordTransportStrike(id, error, epoch);
@@ -1766,7 +1904,10 @@ export class RemoteConnectionManager {
     if (record.state !== 'offline') {
       delete record.nextRetryAt;
       evictPinnedAgent(record.endpoint, record.pinnedFingerprint);
-      this.stop(id, record.state === 'identity_changed' ? undefined : 'gui');
+      const stopReason = record.state === 'identity_changed'
+        ? (error instanceof AdmissionError && error.reason === 'identity_changed' ? error : new AdmissionError(409, 'identity_changed'))
+        : undefined;
+      this.stop(id, record.state === 'identity_changed' ? undefined : 'gui', stopReason);
     } else {
       const nextAttempt = (record.retryAttempt ?? 0) + 1;
       record.failureSinceAt = record.failureSinceAt ?? now;
@@ -1804,12 +1945,21 @@ export class RemoteConnectionManager {
     const timeoutMs = forwardTimeoutMs(operation);
     const method = CONNECTION_OPERATIONS[operation][0];
     const serializedBody = rawBody ?? (input.body === undefined ? undefined : JSON.stringify(input.body));
+    const hasValidReceiptCreationId = RECEIPT_IDEMPOTENT_POST_OPERATIONS.has(operation)
+      && input.body !== null
+      && typeof input.body === 'object'
+      && typeof (input.body as { creation_id?: unknown }).creation_id === 'string'
+      && UUID_RE.test((input.body as { creation_id: string }).creation_id.trim());
+    const canReplay = rawBody === undefined
+      && (isIdempotentHttpMethod(method) || options?.idempotentRetry === true || hasValidReceiptCreationId);
     const canSingleflight = rawBody === undefined
       && SINGLEFLIGHT_READ_OPERATIONS.has(operation)
       && input.headers?.ifNoneMatch === undefined
       && input.headers?.range === undefined
       && (input.query === undefined || Object.keys(input.query).length === 0);
-    const executeAttempt = async (forceProve: boolean, leaseSignal: AbortSignal, deadlineSignal: AbortSignal): Promise<Response> => {
+    let directDispatched = false;
+    const executeAttempt = async (forceProve: boolean, leaseSignal: AbortSignal, deadlineSignal: AbortSignal): Promise<{ readonly response: Response; readonly viaDirectSsh: boolean }> => {
+      directDispatched = false;
       const { record, transport, credential, fromCache } = await this.connect(id, leaseSignal, forceProve, deadlineSignal, false);
       this.requireEpoch(id, epoch); deadlineSignal.throwIfAborted();
       const url = new URL(connectionOperationPath(operation, input.params), transport.endpoint);
@@ -1818,19 +1968,30 @@ export class RemoteConnectionManager {
       if (input.headers?.ifNoneMatch !== undefined) headers.set('if-none-match', input.headers.ifNoneMatch);
       if (input.headers?.range !== undefined) headers.set('range', input.headers.range);
       if (operation !== 'htmlPreviewClose' || rawBody !== undefined || input.body !== undefined) headers.set('content-type', contentType ?? 'application/json');
-      const response = await peerFetch(
-        url,
-        {
-          method,
-          headers,
-          body: serializedBody,
-          signal: deadlineSignal,
-          duplex: rawBody === undefined ? undefined : 'half',
-          idempotentRetry: options?.idempotentRetry,
-          headersTimeoutMs: operation === 'procedureBatch' ? PROCEDURE_BATCH_HEADERS_TIMEOUT_MS : undefined,
-        } as PeerFetchInit,
-        record.pinnedFingerprint,
-      );
+      let response: Response;
+      try {
+        if (url.protocol === 'http:' || url.protocol === 'https:') {
+          directDispatched = true;
+        }
+        response = await peerFetch(
+          url,
+          {
+            method,
+            headers,
+            body: serializedBody,
+            signal: deadlineSignal,
+            duplex: rawBody === undefined ? undefined : 'half',
+            idempotentRetry: options?.idempotentRetry === true || hasValidReceiptCreationId,
+            headersTimeoutMs: operation === 'procedureBatch' ? PROCEDURE_BATCH_HEADERS_TIMEOUT_MS : undefined,
+          } as PeerFetchInit,
+          record.pinnedFingerprint,
+        );
+      } catch (error) {
+        if (record.transport?.kind === 'ssh' && isUnreachableTunnelError(error)) {
+          this.invalidateSshTunnel(id, transport.endpoint);
+        }
+        throw error;
+      }
       if (deadlineSignal.aborted || this.credentialEpoch(id) !== epoch) {
         await response.body?.cancel(); deadlineSignal.throwIfAborted(); this.requireEpoch(id, epoch);
       }
@@ -1848,17 +2009,27 @@ export class RemoteConnectionManager {
           ))
         ) {
           this.notePeerSuccess(id, epoch);
-          return new Response(refusal.body, { status: response.status, statusText: response.statusText, headers: response.headers });
+          return {
+            response: new Response(refusal.body, { status: response.status, statusText: response.statusText, headers: response.headers }),
+            viaDirectSsh: record.transport?.kind === 'ssh',
+          };
         }
         void response.body?.cancel().catch(() => {});
         this.invalidateProof(id);
         if (fromCache) {
-          await this.provePeer(transport.endpoint, record.target, credential, deadlineSignal, record.pinnedFingerprint);
+          try {
+            await this.provePeer(transport.endpoint, record.target, credential, deadlineSignal, record.pinnedFingerprint);
+          } catch (proveError) {
+            if (record.transport?.kind === 'ssh' && isUnreachableTunnelError(proveError)) {
+              this.invalidateSshTunnel(id, transport.endpoint);
+            }
+            throw proveError;
+          }
         }
         throw new AdmissionError(response.status, refusal?.code === 40301 && refusal.msg === 'inbound_disabled' ? 'inbound_disabled' : 'connection_not_approved');
       }
       this.notePeerSuccess(id, epoch);
-      return response;
+      return { response, viaDirectSsh: record.transport?.kind === 'ssh' };
     };
     const tryReversePeerSocketForward = async (deadlineSignal: AbortSignal): Promise<Response | undefined> => {
       if (rawBody !== undefined || this.peerBridgeRegistry === undefined) return undefined;
@@ -1904,17 +2075,26 @@ export class RemoteConnectionManager {
         headers: { 'content-type': 'application/json; charset=utf-8' },
       });
     };
-    const runWithRetry = async (leaseSignal: AbortSignal, deadlineSignal: AbortSignal, onBeforeStrike?: () => void): Promise<Response> => {
+    const isReverseUnsentError = (error: unknown): boolean =>
+      error instanceof AdmissionError && error.reason === 'peer_bridge_offline';
+    const recordFailureStrike = (leaseSignal: AbortSignal, error: unknown, onBeforeStrike?: () => void): void => {
+      onBeforeStrike?.();
+      if (!leaseSignal.aborted && !this.isCooldownHit(error) && !this.isPendingSshOpenTimeout(id, error)) {
+        this.recordTransportStrike(id, error, epoch);
+      }
+    };
+    const runWithRetry = async (leaseSignal: AbortSignal, deadlineSignal: AbortSignal, onBeforeStrike?: () => void): Promise<{ readonly response: Response; readonly carriedBySsh: boolean }> => {
       if ((this.reversePreferredUntil.get(id) ?? 0) > Date.now()) {
         try {
           const reverseRes = await tryReversePeerSocketForward(deadlineSignal);
           if (reverseRes !== undefined) {
-            return reverseRes;
+            return { response: reverseRes, carriedBySsh: false };
           }
         } catch (reverseError) {
-          if (isImmediateFailureError(reverseError)) {
-            onBeforeStrike?.();
-            if (!leaseSignal.aborted) this.recordTransportStrike(id, reverseError, epoch);
+          const reverseUnsent = isReverseUnsentError(reverseError);
+          const reverseImmediate = reverseError instanceof AdmissionError && reverseError.status < 500;
+          if (!reverseUnsent && (!canReplay || deadlineSignal.aborted || reverseImmediate)) {
+            recordFailureStrike(leaseSignal, reverseError, onBeforeStrike);
             throw reverseError;
           }
         }
@@ -1923,38 +2103,42 @@ export class RemoteConnectionManager {
       try {
         const directRes = await executeAttempt(false, leaseSignal, deadlineSignal);
         this.reversePreferredUntil.delete(id);
-        return directRes;
+        return { response: directRes.response, carriedBySsh: directRes.viaDirectSsh };
       } catch (firstError) {
-        if (!deadlineSignal.aborted && !isImmediateFailureError(firstError)) {
+        const directUnsent = !directDispatched || isPreDispatchTransportError(firstError);
+        const directAllowsReverseFallback = !deadlineSignal.aborted
+          && (canReplay || directUnsent)
+          && (this.isCooldownHit(firstError) || !(firstError instanceof AdmissionError && firstError.status < 500));
+        if (directAllowsReverseFallback) {
           try {
             const reverseRes = await tryReversePeerSocketForward(deadlineSignal);
             if (reverseRes !== undefined) {
               this.reversePreferredUntil.set(id, Date.now() + 30_000);
-              return reverseRes;
+              return { response: reverseRes, carriedBySsh: false };
             }
           } catch (reverseError) {
-            if (isImmediateFailureError(reverseError)) {
-              onBeforeStrike?.();
-              if (!leaseSignal.aborted) this.recordTransportStrike(id, reverseError, epoch);
+            const reverseUnsent = isReverseUnsentError(reverseError);
+            const reverseImmediate = reverseError instanceof AdmissionError && reverseError.status < 500;
+            if (!reverseUnsent && (!canReplay || reverseImmediate)) {
+              recordFailureStrike(leaseSignal, reverseError, onBeforeStrike);
               throw reverseError;
             }
           }
         }
-        if (!deadlineSignal.aborted && rawBody === undefined && (isIdempotentHttpMethod(method) || options?.idempotentRetry === true) && isRetryableTransportError(firstError)) {
+        if (!deadlineSignal.aborted && canReplay && !this.isCooldownHit(firstError) && !this.isSshOnCooldown(id) && isRetryableTransportError(firstError)) {
           const current = this.records.find((entry) => entry.id === id);
           this.invalidateProof(id);
           if (current !== undefined) evictPinnedAgent(current.endpoint, current.pinnedFingerprint);
           try {
             await abortableDelay(120 + Math.floor(Math.random() * 140), deadlineSignal);
-            return await executeAttempt(true, leaseSignal, deadlineSignal);
+            const retried = await executeAttempt(true, leaseSignal, deadlineSignal);
+            return { response: retried.response, carriedBySsh: retried.viaDirectSsh };
           } catch (retryError) {
-            onBeforeStrike?.();
-            if (!leaseSignal.aborted) this.recordTransportStrike(id, retryError, epoch);
+            recordFailureStrike(leaseSignal, retryError, onBeforeStrike);
             throw retryError;
           }
         }
-        onBeforeStrike?.();
-        if (!leaseSignal.aborted) this.recordTransportStrike(id, firstError, epoch);
+        recordFailureStrike(leaseSignal, firstError, onBeforeStrike);
         throw firstError;
       }
     };
@@ -1965,7 +2149,6 @@ export class RemoteConnectionManager {
       if (entry === undefined) {
         const flightTimeout = timeoutMs ?? DEFAULT_FORWARD_TIMEOUT_MS;
         let settled = false;
-        const leaseSignals = new Set<AbortSignal>();
         const promise = (async () => {
           const summaryLease = this.summaryLeases.get(id);
           const reuseSummaryLease = summaryLease !== undefined
@@ -1975,21 +2158,14 @@ export class RemoteConnectionManager {
           const leaseSignal = reuseSummaryLease ? summaryLease.signal : sfLease!.signal;
           const sfDeadline = AbortSignal.any([leaseSignal, AbortSignal.timeout(flightTimeout)]);
           try {
-            const res = await runWithRetry(leaseSignal, sfDeadline, () => { settled = true; });
+            const { response: res, carriedBySsh } = await runWithRetry(leaseSignal, sfDeadline, () => { settled = true; });
             const bodyPromise = res.arrayBuffer();
             void bodyPromise.catch(() => {});
             const buf = new Uint8Array(await raceSignal(bodyPromise, sfDeadline));
-            if (!reuseSummaryLease && !this.stopped && this.credentialEpoch(id) === epoch) {
-              const liveRecord = this.records.find((item) => item.id === id);
-              if (liveRecord?.transport?.kind === 'ssh') {
-                const liveSummary = this.summaryLeases.get(id);
-                if (liveSummary !== undefined && !liveSummary.signal.aborted && this.hasActiveGuiLease(id, liveSummary.signal)) {
-                  leaseSignals.add(liveSummary.signal);
-                }
-                for (const waiterSignal of leaseSignals) {
-                  if (waiterSignal === leaseSignal || waiterSignal.aborted || !this.hasActiveGuiLease(id, waiterSignal)) continue;
-                  await this.acquireTransport(id, waiterSignal, 'gui').catch(() => undefined);
-                }
+            if (carriedBySsh && !reuseSummaryLease && !this.stopped && this.credentialEpoch(id) === epoch) {
+              const liveSummary = this.summaryLeases.get(id);
+              if (liveSummary !== undefined && liveSummary.signal !== leaseSignal && !liveSummary.signal.aborted && this.hasActiveGuiLease(id, liveSummary.signal)) {
+                this.ssh?.attachLease?.(id, liveSummary.signal, 'gui');
               }
             }
             settled = true;
@@ -2006,14 +2182,15 @@ export class RemoteConnectionManager {
             sfLease?.release();
           }
         })();
-        entry = { promise, leaseSignals, isSettled: () => settled };
+        entry = { promise, isSettled: () => settled };
         this.inflightReadForwards.set(sfKey, entry);
         void promise.finally(() => {
           if (this.inflightReadForwards.get(sfKey) === entry) this.inflightReadForwards.delete(sfKey);
         }).catch(() => {});
       }
-      if (!signal.aborted && this.hasActiveGuiLease(id, signal)) {
-        entry.leaseSignals.add(signal);
+      const liveSummary = this.summaryLeases.get(id);
+      if (liveSummary !== undefined && liveSummary.signal === signal && !signal.aborted && this.hasActiveGuiLease(id, signal)) {
+        this.ssh?.attachLease?.(id, signal, 'gui');
       }
       const activeEntry = entry;
       const buffered = await new Promise<{ status: number; statusText: string; headers: Array<[string, string]>; body: Uint8Array<ArrayBuffer> }>((resolve, reject) => {
@@ -2043,7 +2220,8 @@ export class RemoteConnectionManager {
       });
     }
     const callSignal = timeoutMs === undefined ? signal : AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
-    return runWithRetry(signal, callSignal);
+    const { response } = await runWithRetry(signal, callSignal);
+    return response;
   }
   async provePeer(endpoint: string, target: ConnectionIdentity, credential: { grant: string; grantId?: string }, signal?: AbortSignal, fingerprint?: string, expectedStatus: 'approved' | 'invited' = 'approved', candidates?: PinnedCandidateRoutes, p2pDialer?: P2pIceDialer): Promise<PeerHandshakeMetadata> {
     requirePinnedTls(endpoint, fingerprint);
