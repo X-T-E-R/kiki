@@ -63,6 +63,7 @@ import {
   profileExecutor,
   removeAgentRef,
   removeThreadRef,
+  revokeAttachmentPreviewUrl,
   replaceMentionTriggerWithAgentRef,
   subscribeComposerInserts,
   threadRefDeletionRange,
@@ -637,6 +638,7 @@ function ComposerFull({
   contextAutoCompact,
   sessionUsage,
   sessionUsageError,
+  sessionEphemeral = false,
   busyPlaceholder,
   sessionId,
   agentId = 'main',
@@ -817,6 +819,8 @@ function ComposerFull({
   sessionUsage?: ContextMeterUsage;
   /** Why the session's cumulative usage is missing or short (wire `usage_error`). */
   sessionUsageError?: SessionUsageError;
+  /** Temporary sessions skip persistent accounting polls in the context meter card (U1). */
+  sessionEphemeral?: boolean;
   /** Placeholder while busy (queue steering on /s, creation progress on /new). */
   busyPlaceholder?: string;
   /** Session scope for the skills catalog + session-scoped shortcuts. */
@@ -1341,14 +1345,20 @@ function ComposerFull({
     return () => { mountedRef.current = false; };
   }, []);
   const ownsAttachmentResult = () => mountedRef.current && attachmentOwnerRef.current === owner;
-  // The inline message editor opens ready to type: it takes the caret itself,
-  // once its field can hold one (an attachment load disables it first). Gated
-  // on props it already takes, so the main composer never steals focus and no
-  // draft is touched (focus alone changes neither).
+  // The inline message editor opens ready to type: it takes the caret once per
+  // edit owner when first editable, with preventScroll so a failed submit
+  // toggling `disabled` never steals focus or scrolls the timeline (E21).
+  const autoFocusedEditOwnerRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!messageEditing || !autoFocus || disabled) return;
-    textareaRef.current?.focus();
-  }, [messageEditing, autoFocus, disabled]);
+    if (!messageEditing) {
+      autoFocusedEditOwnerRef.current = null;
+      return;
+    }
+    if (!autoFocus || disabled) return;
+    if (autoFocusedEditOwnerRef.current === attachmentOwner) return;
+    autoFocusedEditOwnerRef.current = attachmentOwner;
+    textareaRef.current?.focus({ preventScroll: true });
+  }, [messageEditing, autoFocus, disabled, attachmentOwner]);
   const pasteDraftRef = useRef({ sessionId, connectionId, scopeId });
   pasteDraftRef.current = { sessionId, connectionId, scopeId };
   const ownsReservedAttachmentResult = () => mountedRef.current &&
@@ -2637,6 +2647,15 @@ function ComposerFull({
     const trigger = menu?.kind === 'slash' ? menu : null;
     dismissedTriggerRef.current = null;
     setMenu(null);
+    // In edit modes, never execute ordinary new-message slash commands (E20);
+    // only complete the slash token text so the user can edit verbatim.
+    if (queueEditing || messageEditing) {
+      if (trigger === null) return;
+      const completed = completeSlashTrigger(text, trigger, item.name);
+      pushUndoSnapshot({ text, cursor: lastCursorRef.current });
+      applyTextChange(completed.text, completed.cursor);
+      return;
+    }
     if (item.kind === 'skill') {
       if (trigger === null) return;
       const completed = completeSlashTrigger(text, trigger, item.name);
@@ -3690,6 +3709,23 @@ function ComposerFull({
       undoEdit();
       return;
     }
+    // Highlighted slash/mention candidate owns plain Enter before edit submit (E20).
+    if ((queueEditing || messageEditing) && menu !== null && menuRowCount > 0 && event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
+      event.preventDefault();
+      if (menu.kind === 'mention' && mentionLoading) {
+        const row = mentionRows[Math.min(activeIndex, mentionRows.length - 1)];
+        if (row !== undefined && row.kind === 'agent' && row.candidate.available) {
+          acceptMentionRow(row);
+        }
+      } else if (menu.kind === 'slash') {
+        const item = filteredSlashItems[Math.min(activeIndex, filteredSlashItems.length - 1)];
+        if (item !== undefined) acceptSlashItem(item);
+      } else {
+        const row = mentionRows[Math.min(activeIndex, mentionRows.length - 1)];
+        if (row !== undefined) acceptMentionRow(row);
+      }
+      return;
+    }
     if (messageEditing) {
       if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.shiftKey) {
         event.preventDefault();
@@ -3807,7 +3843,7 @@ function ComposerFull({
   useEffect(() => {
     if (disabled) {
       if (inputFocusedRef.current) {
-        refocusOnEnableRef.current = true;
+        if (!messageEditing) refocusOnEnableRef.current = true;
         inputFocusedRef.current = false;
         setInputFocused(false);
       }
@@ -3815,8 +3851,10 @@ function ComposerFull({
     }
     if (!refocusOnEnableRef.current) return;
     refocusOnEnableRef.current = false;
-    if (document.activeElement === document.body) textareaRef.current?.focus();
-  }, [disabled]);
+    if (!messageEditing && document.activeElement === document.body) {
+      textareaRef.current?.focus({ preventScroll: true });
+    }
+  }, [disabled, messageEditing]);
 
   const confirmContextRebuild = () => {
     if (onRebuildContext === undefined || contextRebuildBusy) return;
@@ -4188,7 +4226,7 @@ function ComposerFull({
   return (
     <ComposerCardContext.Provider value={cardRef}>
     <div className="@container/composer-shell w-full min-w-0">
-    <div className="group/composer px-3 pb-3 @[560px]/composer-shell:px-6 @[560px]/composer-shell:pb-5" data-composer-variant={variant}>
+    <div className={messageEditing ? 'group/composer' : 'group/composer px-3 pb-3 @[560px]/composer-shell:px-6 @[560px]/composer-shell:pb-5'} data-composer-variant={variant}>
       {composerContextMenu}
       {ssh.dialog}
       {contextRebuildConfirm ? (
@@ -4417,7 +4455,13 @@ function ComposerFull({
                   <p className="min-w-0 flex-1 truncate text-[11.5px] leading-snug text-amber-ink">
                     {/* A touch keyboard's Enter is the newline key, so the hint
                         names no keys there; ✓ and ✕ are right beside it. */}
-                    {t(phoneMode ? 'composer.queueEditBannerTouch' : 'composer.queueEditBanner')}
+                    {t(
+                      phoneMode
+                        ? 'composer.queueEditBannerTouch'
+                        : sendShortcut === 'cmd-enter'
+                          ? 'composer.queueEditBannerCmdEnter'
+                          : 'composer.queueEditBanner',
+                    )}
                   </p>
                   <button
                     type="button"
@@ -4440,6 +4484,7 @@ function ComposerFull({
             for (const attachment of payloadAttachments) {
               const chipKey = attachmentKeyOf(attachment);
               const remove = () => {
+                revokeAttachmentPreviewUrl(attachment);
                 if (attachment.kind === 'image' && attachment.previewUrl.startsWith('blob:')) {
                   URL.revokeObjectURL(attachment.previewUrl);
                 }
@@ -4463,23 +4508,43 @@ function ComposerFull({
               }
               if (attachment.kind === 'retained') {
                 const part = attachment.content;
-                const src = attachment.previewUrl ?? (part.type === 'image' && part.source.kind === 'base64'
-                  ? `data:${part.source.media_type};base64,${part.source.data}`
-                  : part.type === 'image' && part.source.kind === 'url' && /^(?:data:|blob:|https?:)/.test(part.source.url) ? part.source.url : undefined);
-                if (src !== undefined) {
+                const src = part.type === 'image'
+                  ? (attachment.previewUrl ?? (part.source.kind === 'base64'
+                      ? `data:${part.source.media_type};base64,${part.source.data}`
+                      : part.source.kind === 'url' && /^(?:data:|blob:|https?:)/.test(part.source.url) ? part.source.url : undefined))
+                  : undefined;
+                if (part.type === 'image' && src !== undefined) {
                   shelfItems.push(
                     <ImageTile key={chipKey} variant="shelf" src={src} name={attachment.name}
                       onOpen={onOpenImage === undefined ? undefined : () => { onOpenImage(src, attachment.name); }}
                       onRemove={remove} removeLabel={t('composer.removeAttachment', { name: attachment.name })} />,
                   );
                 } else {
+                  const mediaSubtitle = part.type === 'audio'
+                    ? (locale === 'zh' ? '音频' : 'AUDIO')
+                    : part.type === 'video'
+                      ? (locale === 'zh' ? '视频' : 'VIDEO')
+                      : fileExtensionTag(attachment.name, false, 'DIR');
+                  const mediaGlyph = part.type === 'audio' ? (
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden className="shrink-0 text-ink-soft">
+                      <path d="M6 12.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Zm0 0V4.5l7-1.5v7.5m0 0a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Z" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  ) : part.type === 'video' ? (
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden className="shrink-0 text-ink-soft">
+                      <rect x="2" y="3.5" width="8.5" height="9" rx="1.5" stroke="currentColor" strokeWidth="1.25" />
+                      <path d="m10.5 6.8 3.5-2v6.4l-3.5-2" stroke="currentColor" strokeWidth="1.25" strokeLinejoin="round" />
+                    </svg>
+                  ) : (
+                    <FileGlyph dir={false} />
+                  );
                   shelfItems.push(
                     <TextTile
                       key={chipKey}
                       variant="shelf"
                       title={attachment.name}
-                      subtitle={fileExtensionTag(attachment.name, false, 'DIR')}
-                      leading={<FileGlyph dir={false} />}
+                      subtitle={mediaSubtitle}
+                      leading={mediaGlyph}
+                      dataAttrs={{ 'data-retained-media': part.type }}
                       onRemove={remove}
                       removeLabel={t('composer.removeAttachment', { name: attachment.name })}
                     >
@@ -4603,10 +4668,10 @@ function ComposerFull({
                 {attachmentError !== null ? (
                   <div role="alert" data-attachment-error className="flex items-start gap-2 px-3 pt-1 pb-0.5 text-[12px] text-danger">
                     <p className="min-w-0 flex-1">{attachmentError}</p>
-                    <button type="button" aria-label={t('common.close')} title={t('common.close')}
-                      className="shrink-0 rounded p-0.5 text-ink-faint hover:bg-paper hover:text-ink"
-                      onClick={() => { setAttachmentError(null); textareaRef.current?.focus(); }}>
-                      <Icon name="close" size={14} />
+                    <button type="button" aria-label={messageEditing ? t('transcript.editErrorDismiss') : t('common.close')} title={messageEditing ? t('transcript.editErrorDismiss') : t('common.close')}
+                      className={messageEditing ? 'shrink-0 cursor-pointer rounded px-1 py-0.5 text-[11px] text-danger/80 hover:text-danger hover:underline' : 'shrink-0 rounded p-0.5 text-ink-faint hover:bg-paper hover:text-ink'}
+                      onClick={() => { setAttachmentError(null); textareaRef.current?.focus({ preventScroll: true }); }}>
+                      {messageEditing ? t('transcript.editErrorDismiss') : <Icon name="close" size={14} />}
                     </button>
                   </div>
                 ) : null}
@@ -4753,7 +4818,7 @@ function ComposerFull({
               }}
               sessionId={sessionId}
               agentId={agentId}
-              autoFocus={autoFocus}
+              autoFocus={messageEditing ? false : autoFocus}
               disabled={disabled}
               onChange={(nextText, cursor) => {
                 if (composingRef.current) {
@@ -4889,6 +4954,7 @@ function ComposerFull({
               onViewChange={setAddView}
               attachDisabled={disabled}
               onAttach={openAttachPicker}
+              keepPlusOnOpen={messageEditing}
               onCaptureCamera={() => { cameraInputRef.current?.click(); }}
               onPickPhotos={() => { photosInputRef.current?.click(); }}
               onRebuild={onRebuildContext === undefined ? undefined : () => { setContextRebuildConfirm(true); }}
@@ -4994,6 +5060,7 @@ function ComposerFull({
                     limit={contextUsage.limit}
                     usage={sessionUsage}
                     usageError={sessionUsageError}
+                    sessionEphemeral={sessionEphemeral}
                     usageScope={isMain ? 'session' : 'agent'}
                     sessionId={sessionId}
                     agentId={agentId}
@@ -5112,10 +5179,10 @@ function ComposerFull({
                   aria-expanded={sendTimingAvailable ? sendTimingOpen : undefined}
                   aria-controls={sendTimingOpen ? sendTimingMenuId : undefined}
                   title={
-                    messageEditing ? t('transcript.editSubmitTitle') : queueEditing
-                      ? t(sendShortcut === 'cmd-enter' ? 'composer.queueEditConfirmTitleCmdEnter' : 'composer.queueEditConfirmTitle')
-                      : sendDisabled && !disabled && sendDisabledTitle !== undefined
-                        ? sendDisabledTitle
+                    sendDisabled && !disabled && sendDisabledTitle !== undefined
+                      ? sendDisabledTitle
+                      : messageEditing ? t('transcript.editSubmitTitle') : queueEditing
+                        ? t(sendShortcut === 'cmd-enter' ? 'composer.queueEditConfirmTitleCmdEnter' : 'composer.queueEditConfirmTitle')
                         : busy && sendNowDegrades
                           ? t(sendShortcut === 'cmd-enter' ? 'composer.queueTitlePendingSwitchCmdEnter' : 'composer.queueTitlePendingSwitch')
                         : busy && busySendsNow
@@ -5238,9 +5305,17 @@ function ComposerFull({
               ? t(sendShortcut === 'cmd-enter' ? 'composer.sendNowHintCmdEnter' : 'composer.sendNowHint')
               : undefined;
           const showWorkingLine = working !== undefined;
+          const hasStatusLineContent =
+            ssh.resident !== null ||
+            hasPluginStatusCapsules ||
+            showWorkingLine ||
+            statusNotice !== undefined ||
+            sessionRemainder !== undefined ||
+            (takenOver && busy && onAbort !== undefined);
+          if (messageEditing && !hasStatusLineContent) return null;
           return (
             <div data-composer-status-line className="@container/statusline mt-1.5 flex min-h-6 min-w-0 items-center gap-2 px-1 [contain:layout_style]">
-              {ssh.resident !== null || hasPluginStatusCapsules || showWorkingLine || statusNotice !== undefined || sessionRemainder !== undefined || (takenOver && busy && onAbort !== undefined) ? (
+              {hasStatusLineContent ? (
                 <>
                   {showWorkingLine ? (
                     <ComposerWorkingLine

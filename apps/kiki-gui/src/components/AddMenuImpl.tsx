@@ -517,6 +517,7 @@ export function AddMenuImpl({
   onViewChange,
   attachDisabled,
   onAttach,
+  keepPlusOnOpen = false,
   onCaptureCamera,
   onPickPhotos,
   onRebuild,
@@ -1355,10 +1356,14 @@ export function AddMenuImpl({
         aria-label={t('composer.addMenuAria')}
         title={t('composer.addMenuAria')}
         onClick={() => { if (open) close(); else { drilledRef.current = false; setSheetSnap(0.68); onViewChange('root'); } }}
-        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-ink-soft transition-colors duration-[var(--kiki-motion-quick)] hover:bg-paper hover:text-ink focus-visible:ring-2 focus-visible:ring-selected-ink/40 focus-visible:outline-none aria-expanded:bg-paper aria-expanded:text-ink pointer-coarse:h-11 pointer-coarse:w-11"
+        className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-ink-soft transition-colors duration-[var(--kiki-motion-quick)] hover:bg-paper hover:text-ink focus-visible:ring-2 focus-visible:ring-selected-ink/40 focus-visible:outline-none pointer-coarse:h-11 pointer-coarse:w-11 ${
+          keepPlusOnOpen
+            ? 'aria-expanded:bg-ink/[0.08] aria-expanded:text-ink'
+            : 'aria-expanded:bg-paper aria-expanded:text-ink'
+        }`}
       >
         <svg width="14" height="14" viewBox="0 0 12 12" fill="none" aria-hidden
-          className={`transition-transform duration-[var(--kiki-motion-quick)] motion-reduce:transition-none ${open ? 'rotate-45' : ''}`}>
+          className={`transition-transform duration-[var(--kiki-motion-quick)] motion-reduce:transition-none ${open && !keepPlusOnOpen ? 'rotate-45' : ''}`}>
           <path d="M6 2v8M2 6h8" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
         </svg>
       </button>

@@ -24,14 +24,9 @@ import {
   COMPOSER_FLOATING_GROUP,
   containsOrOwnsFloatingTarget,
   FLOATING_OWNER_ATTRIBUTE,
-  FLOATING_PORTAL_OWNERS_ATTRIBUTE,
-  floatingSurfaceZIndex,
   hasOpenOwnedFloatingPortal,
-  MODAL_ESCAPE_ATTRIBUTE,
   notifyFloatingGroupOpen,
-  owningModalId,
   registerOverlay,
-  resolveFloatingOwners,
   subscribeFloatingGroup,
 } from '../lib/uiBusy';
 import type { OverrideSource } from './capabilities/pluginUsage';
@@ -456,6 +451,8 @@ export interface AddMenuProps {
   readonly onViewChange: (view: AddMenuView) => void;
   readonly attachDisabled: boolean;
   readonly onAttach: () => void;
+  /** Keep the trigger icon as `+` when open (e.g. inline message editing, avoiding a second `×` opposite cancel). */
+  readonly keepPlusOnOpen?: boolean;
   readonly onCaptureCamera?: () => void;
   readonly onPickPhotos?: () => void;
   readonly onRebuild?: () => void;

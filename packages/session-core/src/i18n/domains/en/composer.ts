@@ -305,6 +305,7 @@ export const composerEn = {
   'composer.profileSearchPlaceholder': 'Search profiles…',
   'composer.queueAria': 'Queue prompt',
   'composer.queueEditBanner': 'Editing a queued message — Enter confirms, Esc cancels',
+  'composer.queueEditBannerCmdEnter': 'Editing a queued message — ⌘/Ctrl+Enter confirms, Esc cancels',
   'composer.queueEditBannerTouch': 'Editing a queued message',
   'composer.queueEditCancel': 'Cancel editing',
   'composer.queueEditConfirm': 'Confirm edit',

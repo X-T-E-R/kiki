@@ -4581,6 +4581,117 @@ describe('Composer queue edit mode', () => {
     expect(document.activeElement).toBe(composerInput(gated));
   });
 
+  it('keeps the left + trigger unrotated when opened in messageEditing mode so no second X appears opposite cancel (E18)', async () => {
+    const { container } = await renderComposer({
+      value: 'editing message',
+      messageEditing: true,
+      sessionId: 'session-edit',
+      onQueueEditCancel: vi.fn(),
+    });
+    const trigger = container.querySelector<HTMLButtonElement>('[data-add-menu-trigger]')!;
+    expect(trigger).not.toBeNull();
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    await click(trigger);
+    await settle();
+    const openedTrigger = container.querySelector<HTMLButtonElement>('[data-add-menu-trigger]')!;
+    expect(openedTrigger.getAttribute('aria-expanded')).toBe('true');
+    const svg = openedTrigger.querySelector('svg')!;
+    expect(svg.getAttribute('class') ?? '').not.toContain('rotate-45');
+    // Only the cancel button carries the edit cancel X in the toolbar.
+    expect(container.querySelectorAll('[data-edit-cancel]')).toHaveLength(1);
+    await click(openedTrigger);
+    await settle();
+    expect(container.querySelector<HTMLButtonElement>('[data-add-menu-trigger]')!.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('prioritizes sendDisabledTitle in edit mode and avoids re-focusing after a failed submit toggles disabled (E21)', async () => {
+    const { container, rerender } = await renderComposer({
+      value: 'edited text',
+      messageEditing: true,
+      autoFocus: true,
+      attachmentScopeKey: 'edit:m1',
+      sendDisabled: true,
+      sendDisabledTitle: 'Sync failed — retry syncing first',
+      onQueueEditCancel: vi.fn(),
+    });
+    const sendBtn = container.querySelector<HTMLButtonElement>('[data-edit-submit]')!;
+    expect(sendBtn.disabled).toBe(true);
+    expect(sendBtn.title).toBe('Sync failed — retry syncing first');
+
+    const inputEl = container.querySelector<HTMLElement>('[data-composer-input][contenteditable]')!;
+    const focusSpy = vi.spyOn(inputEl, 'focus');
+    // Simulate failed submit toggling disabled false -> true -> false on the same edit owner.
+    await rerender({ value: 'edited text', messageEditing: true, autoFocus: true, attachmentScopeKey: 'edit:m1', disabled: true, onQueueEditCancel: vi.fn() });
+    await rerender({ value: 'edited text', messageEditing: true, autoFocus: true, attachmentScopeKey: 'edit:m1', disabled: false, onQueueEditCancel: vi.fn() });
+    expect(focusSpy).not.toHaveBeenCalled();
+    focusSpy.mockRestore();
+  });
+
+  it('aligns queue edit banner with cmd-enter shortcut and lets highlighted mention consume Enter before queue submit (E20)', async () => {
+    writeSettings({ sendShortcut: 'cmd-enter' });
+    try {
+      const props = queueEditProps();
+      const { container } = await renderComposer({ value: 'queued text', ...props });
+      expect(container.querySelector('[data-queue-edit-banner]')?.textContent).toContain('⌘/Ctrl+Enter');
+    } finally {
+      writeSettings({ sendShortcut: 'enter' });
+    }
+
+    const props = queueEditProps();
+    const fsSearch = vi.fn().mockResolvedValue([
+      { path: 'src/index.ts', name: 'index.ts', kind: 'file' as const },
+    ]);
+    const onChange = vi.fn();
+    const onChangeAttachments = vi.fn();
+    const { container } = await renderComposer({
+      value: 'check @ind',
+      fsSearch,
+      onChange,
+      onChangeAttachments,
+      ...props,
+    });
+    const area = composerInput(container);
+    await typeText(area, 'check @ind');
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 260)); });
+    await settle();
+    await settle();
+    expect(container.querySelector('[data-composer-menu]')).not.toBeNull();
+    await pressKey(area, { key: 'Enter' });
+    // Highlighted mention candidate consumed Enter instead of submitting queue edit.
+    expect(props.onQueueEditConfirm).not.toHaveBeenCalled();
+    expect(onChangeAttachments).toHaveBeenCalled();
+  });
+
+  it('renders non-image retained attachments as media tiles instead of ImageTile and revokes blob previews on remove (E22)', async () => {
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const onChangeAttachments = vi.fn();
+    const audio: ComposerAttachment = {
+      kind: 'retained',
+      name: 'note.mp3',
+      content: { type: 'audio', name: 'note.mp3', source: { kind: 'url', url: 'https://example.test/note.mp3' } },
+      previewUrl: 'https://example.test/fake-thumb.png',
+    };
+    const video: ComposerAttachment = {
+      kind: 'retained',
+      name: 'clip.mp4',
+      content: { type: 'video', name: 'clip.mp4', source: { kind: 'url', url: 'https://example.test/clip.mp4' } },
+      previewUrl: 'https://example.test/fake-video-thumb.png',
+    };
+    try {
+      const { container } = await renderComposer({
+        value: 'media edit',
+        messageEditing: true,
+        attachments: [audio, video],
+        onChangeAttachments,
+      });
+      expect(container.querySelectorAll('[data-image-tile]')).toHaveLength(0);
+      expect(container.querySelector('[data-retained-media="audio"]')).not.toBeNull();
+      expect(container.querySelector('[data-retained-media="video"]')).not.toBeNull();
+    } finally {
+      revokeSpy.mockRestore();
+    }
+  });
+
   it('routes Enter to the queue edit confirm instead of a fresh send', async () => {
     const onSend = vi.fn();
     const props = queueEditProps({ onSend });

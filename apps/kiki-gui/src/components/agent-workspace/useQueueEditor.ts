@@ -2,9 +2,23 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { MessageContent } from '@kiki/protocol';
 import { contentTextPresentation } from '@kiki/transcript';
 import { randomUuid } from '@kiki/session-core/util';
-import { addAnnotation, buildPromptContent, parseSelectionCarryovers, reconcileEditedThreadRefs,
-  retainedAttachmentsFromContent, selectionCarryoverPresentation, readComposerState, writeComposerState,
-  writeDraft, type ComposerAttachment, type FileMention, type SelectionAnnotation } from '@kiki/session-core/composer';
+import {
+  addAnnotation,
+  buildPromptContent,
+  fileMentionFromPathMedia as sharedFileMentionFromPathMedia,
+  parseSelectionCarryovers,
+  reconcileEditedThreadRefs,
+  retainedAttachmentsFromContent,
+  revokeAttachmentPreviewUrls,
+  sameComposerAttachment,
+  selectionCarryoverPresentation,
+  readComposerState,
+  writeComposerState,
+  writeDraft,
+  type ComposerAttachment,
+  type FileMention,
+  type SelectionAnnotation,
+} from '@kiki/session-core/composer';
 import { mediaFromContentParts, type MediaRef } from '@kiki/session-core/composer/media';
 import { type SessionController, type SessionViewState, type UserBlock } from '@kiki/session-core/session';
 import { useI18n } from '../../i18n';
@@ -16,7 +30,7 @@ import type { useMessageRewrites } from './useMessageRewrites';
 /** Renew cadence for a queue-edit hold (the server lets it lapse after 5 minutes). */
 export const QUEUE_EDIT_HOLD_RENEW_MS = 60_000;
 
-type QueuedMediaContent = Extract<MessageContent, { type: 'image' | 'video' | 'file' }>;
+type QueuedMediaContent = Extract<MessageContent, { type: 'image' | 'video' | 'audio' | 'file' }>;
 
 type QueuedAttachmentRemoval = {
   readonly text: string;
@@ -25,7 +39,26 @@ type QueuedAttachmentRemoval = {
 };
 
 function isQueuedMediaContent(part: MessageContent): part is QueuedMediaContent {
-  return part.type === 'image' || part.type === 'video' || part.type === 'file';
+  return part.type === 'image' || part.type === 'video' || part.type === 'audio' || part.type === 'file';
+}
+
+function sameAnnotation(left: SelectionAnnotation, right: SelectionAnnotation): boolean {
+  return left.quote === right.quote &&
+    left.comment === right.comment &&
+    left.source?.blockId === right.source?.blockId &&
+    left.source?.start === right.source?.start &&
+    left.source?.end === right.source?.end;
+}
+
+function areAnnotationsModified(
+  current: readonly SelectionAnnotation[],
+  initial: readonly SelectionAnnotation[],
+): boolean {
+  if (current.length !== initial.length) return true;
+  return current.some((item, index) => {
+    const baseline = initial[index];
+    return baseline === undefined || !sameAnnotation(item, baseline);
+  });
 }
 
 function adjustPresentationAfterTextRemoval(
@@ -136,14 +169,7 @@ function matchesQueuedAttachment(candidate: MediaRef, expected: MediaRef): boole
 }
 
 export function fileMentionFromPathMedia(media: NonNullable<UserBlock['media']>[number]): FileMention | undefined {
-  if (media.kind !== 'file' || media.fileId !== undefined || media.detail !== undefined || media.path === undefined || media.path === '') return undefined;
-  const pathParts = media.path.split(/[\\/]/u).filter((part) => part !== '');
-  return {
-    kind: 'file',
-    path: media.path,
-    name: media.name ?? pathParts.at(-1) ?? media.path,
-    isDir: false,
-  };
+  return sharedFileMentionFromPathMedia(media);
 }
 
 export function useQueueEditState(storageKey: string) {
@@ -157,6 +183,7 @@ export function useQueueEditState(storageKey: string) {
     readonly loadError: boolean;
     readonly attachments: readonly ComposerAttachment[];
     readonly initialAttachments: readonly ComposerAttachment[];
+    readonly initialAnnotations: readonly SelectionAnnotation[];
     readonly initialBody: string;
     readonly savedDraft: string;
     readonly savedAnnotations: readonly SelectionAnnotation[];
@@ -168,6 +195,7 @@ export function useQueueEditState(storageKey: string) {
     const edit = queueEditRef.current;
     if (edit === null) return;
     edit.abort.abort();
+    revokeAttachmentPreviewUrls(edit.attachments);
     queueEditRef.current = null;
     writeDraft(storageKey, edit.savedDraft);
     const chrome = readComposerState(storageKey);
@@ -251,11 +279,16 @@ export function useQueueEditor(
       const incomplete = controller.contentRefsFor(agentId, { kind: 'prompt', id: promptId }).some((ref) => ref.path[0] === 'content');
       const original = { text: block?.text ?? item.text, presentation: block?.presentation ?? contentTextPresentation(item.content ?? [], '\n\n') };
       const carryovers = parseSelectionCarryovers(original.text, original.presentation);
+      const annotationsFromCarryovers = (selections: typeof carryovers.selections) => selections.reduce<readonly SelectionAnnotation[]>(
+        (current, note) => addAnnotation(current, note.quote, note.comment, note.source), [],
+      );
+      const startingAnnotations = annotationsFromCarryovers(carryovers.selections);
       const startingAttachments = [...initialAttachments, ...pathFileMentions];
       const edit = {
         promptId, owner: randomUuid(), abort, loading: incomplete, loadError: false,
         attachments: startingAttachments,
         initialAttachments: startingAttachments,
+        initialAnnotations: startingAnnotations,
         initialBody: carryovers.body,
         savedDraft: draftRef.current,
         savedAnnotations: draftSelectionsRef.current,
@@ -264,10 +297,7 @@ export function useQueueEditor(
       queueEditRef.current = edit;
       setQueueEdit(edit);
       updateDraft(carryovers.body);
-      const annotationsFromCarryovers = (selections: typeof carryovers.selections) => selections.reduce<readonly SelectionAnnotation[]>(
-        (current, note) => addAnnotation(current, note.quote, note.comment, note.source), [],
-      );
-      setAnnotations(annotationsFromCarryovers(carryovers.selections));
+      setAnnotations(startingAnnotations);
       const ownsEdit = () => !abort.signal.aborted && composerOwnerActive.current && queueEditRef.current?.owner === edit.owner;
       void (async () => {
         try {
@@ -280,28 +310,36 @@ export function useQueueEditor(
             const previous = initialAttachments;
             const loadedOriginal = { text: content.filter((part) => part.type === 'text').map((part) => part.text).join('\n\n'), presentation: contentTextPresentation(content, '\n\n') };
             const complete = parseSelectionCarryovers(loadedOriginal.text, loadedOriginal.presentation);
+            const loadedAnnotations = annotationsFromCarryovers(complete.selections);
             setQueueEdit((current) => current?.owner !== edit.owner ? current : {
               ...current,
               loading: false,
               original: loadedOriginal,
               initialBody: complete.body,
+              initialAnnotations: loadedAnnotations,
               attachments: mergeLoadedAttachments(current.attachments, completeAttachments, previous),
               initialAttachments: mergeLoadedAttachments(current.initialAttachments, completeAttachments, previous),
             });
             initialAttachments = completeAttachments;
             updateDraft(complete.body);
-            setAnnotations(annotationsFromCarryovers(complete.selections));
+            setAnnotations(loadedAnnotations);
           }
           const loaded = await loadMessageEditAttachments({ queuedContent: [...content] }, abort.signal).catch((error: unknown) => {
             abort.signal.throwIfAborted();
             if (ownsEdit()) pushToast({ tone: 'info', text: t('transcript.editAttachmentsLoadFailed'), detail: error instanceof Error ? error.message : String(error) });
             return undefined;
           });
-          if (loaded !== undefined && ownsEdit()) setQueueEdit((current) => current?.owner !== edit.owner ? current : {
-            ...current,
-            attachments: mergeLoadedAttachments(current.attachments, loaded, initialAttachments),
-            initialAttachments: mergeLoadedAttachments(current.initialAttachments, loaded, initialAttachments),
-          });
+          if (loaded !== undefined) {
+            if (!ownsEdit()) {
+              revokeAttachmentPreviewUrls(loaded);
+              return;
+            }
+            setQueueEdit((current) => current?.owner !== edit.owner ? current : {
+              ...current,
+              attachments: mergeLoadedAttachments(current.attachments, loaded, initialAttachments),
+              initialAttachments: mergeLoadedAttachments(current.initialAttachments, loaded, initialAttachments),
+            });
+          }
         } catch (error: unknown) {
           if (!ownsEdit()) return;
           setQueueEdit((current) => current?.owner !== edit.owner ? current : { ...current, loading: false, loadError: true });
@@ -326,20 +364,45 @@ export function useQueueEditor(
     setQueueEdit(null);
     const currentText = editedText ?? draftRef.current;
     const currentAttachments = editedAttachments ?? edit.attachments;
+    const currentAnnotations = draftSelectionsRef.current;
     const textModified = currentText.trim() !== edit.initialBody.trim();
-    const addedAttachments = currentAttachments.filter((a) => !edit.initialAttachments.includes(a));
+    const addedAttachments = currentAttachments.filter(
+      (a) => !edit.initialAttachments.some((init) => sameComposerAttachment(a, init)),
+    );
     const attachmentsModified =
       currentAttachments.length !== edit.initialAttachments.length ||
-      currentAttachments.some((a, i) => a !== edit.initialAttachments[i]);
-    if (textModified || attachmentsModified) {
-      const mergedDraft = edit.savedDraft.trim() !== '' && currentText.trim() !== '' && edit.savedDraft !== currentText
-        ? `${edit.savedDraft}\n\n${currentText}`
-        : (currentText.trim() !== '' ? currentText : edit.savedDraft);
-      updateDraft(mergedDraft);
-      if (addedAttachments.length > 0) {
-        setAttachments((current) => [...current, ...addedAttachments]);
-      } else if (attachmentsModified && currentAttachments.length > 0) {
-        setAttachments((current) => [...current, ...currentAttachments.filter((a) => !current.includes(a))]);
+      currentAttachments.some((a, i) => {
+        const init = edit.initialAttachments[i];
+        return init === undefined || !sameComposerAttachment(a, init);
+      });
+    const notesModified = areAnnotationsModified(currentAnnotations, edit.initialAnnotations);
+    if (textModified || attachmentsModified || notesModified) {
+      if (textModified) {
+        const mergedDraft = edit.savedDraft.trim() !== '' && currentText.trim() !== '' && edit.savedDraft !== currentText
+          ? `${edit.savedDraft}\n\n${currentText}`
+          : (currentText.trim() !== '' ? currentText : edit.savedDraft);
+        updateDraft(mergedDraft);
+      } else {
+        updateDraft(edit.savedDraft);
+      }
+      const carriedAttachments = addedAttachments.length > 0
+        ? addedAttachments
+        : (attachmentsModified && currentAttachments.length > 0 ? currentAttachments : []);
+      if (carriedAttachments.length > 0) {
+        setAttachments((current) => [
+          ...current,
+          ...carriedAttachments.filter((a) => !current.some((existing) => sameComposerAttachment(a, existing))),
+        ]);
+      }
+      const keptSet = new Set(carriedAttachments);
+      revokeAttachmentPreviewUrls(edit.attachments.filter((item) => !keptSet.has(item)));
+      if (notesModified) {
+        const extraNotes = currentAnnotations.filter(
+          (note) => !edit.savedAnnotations.some((saved) => sameAnnotation(note, saved)),
+        );
+        setAnnotations([...edit.savedAnnotations, ...extraNotes]);
+      } else {
+        setAnnotations(edit.savedAnnotations);
       }
       pushToast({
         tone: 'info',
@@ -349,9 +412,10 @@ export function useQueueEditor(
       });
       return;
     }
+    revokeAttachmentPreviewUrls(edit.attachments);
     updateDraft(edit.savedDraft);
     setAnnotations(edit.savedAnnotations);
-  }, [updateDraft, locale, draftRef, queueEditRef, setAnnotations, setAttachments, setQueueEdit]);
+  }, [updateDraft, locale, draftRef, draftSelectionsRef, queueEditRef, setAnnotations, setAttachments, setQueueEdit]);
   const handleQueueEditConfirm = useCallback(
     (text: string, editedAttachments: readonly ComposerAttachment[], argumentPresentation?: import('@kiki/transcript').TextPresentation): Promise<void> => {
       const edit = queueEdit;
@@ -359,6 +423,7 @@ export function useQueueEditor(
       const exit = () => {
         if (!composerOwnerActive.current || queueEditRef.current?.owner !== edit.owner) return;
         edit.abort.abort();
+        revokeAttachmentPreviewUrls(edit.attachments);
         queueEditRef.current = null;
         setQueueEdit(null);
         updateDraft(edit.savedDraft);
@@ -395,21 +460,32 @@ export function useQueueEditor(
     const edit = queueEditRef.current;
     if (edit === null) return;
     edit.abort.abort();
+    revokeAttachmentPreviewUrls(edit.attachments);
     updateDraft(edit.savedDraft);
     setAnnotations(edit.savedAnnotations);
     queueEditRef.current = null;
     setQueueEdit(null);
   }, [updateDraft, queueEditRef, setAnnotations, setQueueEdit]);
+  const removingOwnerRef = useRef<string | null>(null);
   const handleQueueEditRemove = useCallback(() => {
     const edit = queueEditRef.current;
-    if (edit === null) return;
-    edit.abort.abort();
-    queueEditRef.current = null;
-    setQueueEdit(null);
-    updateDraft(edit.savedDraft);
-    setAnnotations(edit.savedAnnotations);
-    void cancelQueued(edit.promptId);
-  }, [updateDraft, cancelQueued, queueEditRef, setAnnotations, setQueueEdit]);
+    if (edit === null || removingOwnerRef.current === edit.owner) return;
+    removingOwnerRef.current = edit.owner;
+    void cancelQueued(edit.promptId).then((aborted) => {
+      if (removingOwnerRef.current === edit.owner) removingOwnerRef.current = null;
+      if (!composerOwnerActive.current || queueEditRef.current?.owner !== edit.owner) return;
+      if (aborted === true) {
+        edit.abort.abort();
+        revokeAttachmentPreviewUrls(edit.attachments);
+        queueEditRef.current = null;
+        setQueueEdit(null);
+        updateDraft(edit.savedDraft);
+        setAnnotations(edit.savedAnnotations);
+      } else if (aborted === false) {
+        handleQueueEditLeftQueue();
+      }
+    });
+  }, [updateDraft, cancelQueued, composerOwnerActive, handleQueueEditLeftQueue, queueEditRef, setAnnotations, setQueueEdit]);
   // Self-heal: if the row being edited leaves the queue (steered, cleared, or
   // aborted from another surface), leave edit mode without discarding modified edits.
   useEffect(() => {

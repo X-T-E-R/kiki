@@ -4,6 +4,7 @@ import { issueText } from '../i18n/locale';
 import {
   buildPromptContent,
   buildSkillActivation,
+  fileMentionFromPathMedia,
   fileToImageAttachment,
   formatBytes,
   hasMention,
@@ -14,6 +15,8 @@ import {
   parseSshHostContext,
   reserveImageFiles,
   reserveUploadFiles,
+  retainedAttachmentFromMediaRef,
+  sameComposerAttachment,
   validateImageFile,
   validateUploadFile,
   type ComposerAttachment,
@@ -386,5 +389,73 @@ describe('fileToImageAttachment', () => {
       expect(largeAttachment.previewUrl.startsWith('blob:')).toBe(true);
       URL.revokeObjectURL?.(largeAttachment.previewUrl);
     }
+  });
+});
+
+describe('retainedAttachmentFromMediaRef and sameComposerAttachment', () => {
+  it('preserves original_file_id, filename, and avoids image previewUrl on non-image media (E08, E22)', () => {
+    const img = retainedAttachmentFromMediaRef({
+      kind: 'image',
+      fileId: 'img-compressed',
+      originalFileId: 'img-original',
+      name: 'shot.png',
+      mime: 'image/jpeg',
+    });
+    expect(img).toEqual({
+      kind: 'retained',
+      name: 'shot.png',
+      content: {
+        type: 'image',
+        name: 'shot.png',
+        original_file_id: 'img-original',
+        source: { kind: 'session_media', file_id: 'img-compressed' },
+      },
+    });
+
+    const audio = retainedAttachmentFromMediaRef({
+      kind: 'audio',
+      url: 'https://example.test/voice.mp3',
+      name: 'voice.mp3',
+      mime: 'audio/mpeg',
+    });
+    expect(audio).toEqual({
+      kind: 'retained',
+      name: 'voice.mp3',
+      content: {
+        type: 'audio',
+        name: 'voice.mp3',
+        source: { kind: 'url', url: 'https://example.test/voice.mp3' },
+      },
+    });
+    expect(audio?.previewUrl).toBeUndefined();
+
+    expect(retainedAttachmentFromMediaRef({ kind: 'file', detail: { agentId: 'main', attachmentId: 'att-1' }, name: 'spec.pdf' })).toBeUndefined();
+    expect(fileMentionFromPathMedia({ kind: 'file', path: 'docs/spec.md', name: 'spec.md' })).toEqual({
+      kind: 'file',
+      path: 'docs/spec.md',
+      name: 'spec.md',
+      isDir: false,
+    });
+  });
+
+  it('compares retained attachments semantically independent of object identity or previewUrl (E14)', () => {
+    const a: ComposerAttachment = {
+      kind: 'retained',
+      name: 'photo.png',
+      content: { type: 'image', name: 'photo.png', original_file_id: 'orig-1', source: { kind: 'session_media', file_id: 'img-1' } },
+    };
+    const b: ComposerAttachment = {
+      kind: 'retained',
+      name: 'photo.png',
+      content: { type: 'image', name: 'photo.png', original_file_id: 'orig-1', source: { kind: 'session_media', file_id: 'img-1' } },
+      previewUrl: 'blob:https://example.test/thumb-1',
+    };
+    const c: ComposerAttachment = {
+      kind: 'retained',
+      name: 'photo.png',
+      content: { type: 'image', name: 'photo.png', original_file_id: 'orig-2', source: { kind: 'session_media', file_id: 'img-1' } },
+    };
+    expect(sameComposerAttachment(a, b)).toBe(true);
+    expect(sameComposerAttachment(a, c)).toBe(false);
   });
 });

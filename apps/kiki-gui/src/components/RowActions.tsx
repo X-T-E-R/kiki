@@ -34,7 +34,11 @@ import { pushToast } from '../lib/toasts';
 import { registerOverlay } from '../lib/uiBusy';
 import { unzoomedRect, unzoomedViewport } from '../lib/uiZoom';
 import { Icon } from './icons';
-import type { ComposerAttachment } from '@kiki/session-core/composer';
+import {
+  revokeAttachmentPreviewUrl,
+  sameComposerAttachment,
+  type ComposerAttachment,
+} from '@kiki/session-core/composer';
 import { lazyComponent } from '../lib/lazyComponent';
 import { useRolePluginMessageActions } from './plugins/PluginMessageActions';
 import { useTranscriptTarget } from './transcriptDetail';
@@ -124,6 +128,8 @@ export interface MessageRowActionsProps {
   forkBusy?: boolean;
   /** Turn running / resync in flight — mutating actions disable with a hint. */
   disabled?: boolean;
+  /** Specific reason mutating actions are disabled (falls back to `transcript.actionsBusyTitle`). */
+  disabledTitle?: string;
   /**
    * Which side of the lane the strip hangs on: an assistant answer is prose, so
    * its icons sit under the text flush left; a user bubble carries them flush
@@ -177,6 +183,7 @@ export function MessageRowActions({
   canFork = false,
   forkBusy = false,
   disabled = false,
+  disabledTitle,
   align = 'left',
   onEdit,
   onRegenerate,
@@ -184,6 +191,7 @@ export function MessageRowActions({
   onBranch,
 }: MessageRowActionsProps) {
   const { t } = useI18n();
+  const effectiveDisabledTitle = disabledTitle ?? t('transcript.actionsBusyTitle');
   const transcriptTarget = useTranscriptTarget();
   const pluginActions = useRolePluginMessageActions({
     role,
@@ -395,7 +403,7 @@ export function MessageRowActions({
           type="button"
           role="menuitem"
           data-row-action-menu="edit"
-          title={disabled ? t('transcript.actionsBusyTitle') : t('transcript.editTitle')}
+          title={disabled ? effectiveDisabledTitle : t('transcript.editTitle')}
           aria-label={t('transcript.editTitle')}
           disabled={disabled}
           onClick={() => {
@@ -412,7 +420,7 @@ export function MessageRowActions({
           type="button"
           role="menuitem"
           data-row-action-menu="regenerate"
-          title={disabled ? t('transcript.actionsBusyTitle') : t('transcript.regenerateTitle')}
+          title={disabled ? effectiveDisabledTitle : t('transcript.regenerateTitle')}
           aria-label={t('transcript.regenerateTitle')}
           disabled={disabled}
           onClick={() => {
@@ -523,7 +531,7 @@ export function MessageRowActions({
           <button
             type="button"
             data-row-action="edit"
-            title={disabled ? t('transcript.actionsBusyTitle') : t('transcript.editTitle')}
+            title={disabled ? effectiveDisabledTitle : t('transcript.editTitle')}
             aria-label={t('transcript.editTitle')}
             disabled={disabled}
             onClick={onEdit}
@@ -536,7 +544,7 @@ export function MessageRowActions({
           <button
             type="button"
             data-row-action="regenerate"
-            title={disabled ? t('transcript.actionsBusyTitle') : t('transcript.regenerateTitle')}
+            title={disabled ? effectiveDisabledTitle : t('transcript.regenerateTitle')}
             aria-label={t('transcript.regenerateTitle')}
             disabled={disabled}
             onClick={onRegenerate}
@@ -684,31 +692,6 @@ export function MessageRowActions({
   );
 }
 
-function sameAttachment(left: ComposerAttachment, right: ComposerAttachment): boolean {
-  if (left === right) return true;
-  if (left.kind === 'retained' && right.kind === 'retained') {
-    const a = left.content;
-    const b = right.content;
-    if (a === b) return true;
-    if (a.type !== b.type || left.name !== right.name) return false;
-    if (a.type === 'file') return b.type === 'file' && a.file_id === b.file_id;
-    if (b.type === 'file') return false;
-    const source = a.source;
-    const other = b.source;
-    switch (source.kind) {
-      case 'session_media': return other.kind === 'session_media' && source.file_id === other.file_id;
-      case 'file': return other.kind === 'file' && source.file_id === other.file_id;
-      case 'url': return other.kind === 'url' && source.url === other.url;
-      case 'base64': return other.kind === 'base64' && source.media_type === other.media_type && source.data === other.data;
-    }
-  }
-  if (left.kind === 'image' && right.kind === 'image') return left.name === right.name && left.mediaType === right.mediaType && left.size === right.size && left.data !== '' && left.data === right.data;
-  if (left.kind === 'file' && right.kind === 'file') return left.path === right.path && left.isDir === right.isDir;
-  if (left.kind === 'upload' && right.kind === 'upload') return left.fileId !== undefined && left.fileId === right.fileId;
-  if (left.kind === 'ssh' && right.kind === 'ssh') return left.id === right.id;
-  return false;
-}
-
 export function mergeLoadedAttachments(
   current: readonly ComposerAttachment[],
   loaded: readonly ComposerAttachment[],
@@ -716,13 +699,57 @@ export function mergeLoadedAttachments(
 ): readonly ComposerAttachment[] {
   const remaining = [...loaded];
   const updated = current.map((item) => {
-    const index = remaining.findIndex((candidate) => sameAttachment(item, candidate));
+    const index = remaining.findIndex((candidate) => sameComposerAttachment(item, candidate));
     if (index < 0) return item;
     const match = remaining.splice(index, 1)[0]!;
-    if (item.kind === 'retained' && match.kind === 'retained') return { ...item, previewUrl: match.previewUrl ?? item.previewUrl };
-    if (item.kind === 'image' && match.kind === 'image') return { ...item, previewUrl: match.previewUrl ?? item.previewUrl };
+    if (item.kind === 'retained' && match.kind === 'retained') {
+      const needsOriginalFileId =
+        item.content.type === 'image' &&
+        match.content.type === 'image' &&
+        item.content.original_file_id === undefined &&
+        match.content.original_file_id !== undefined;
+      const needsName =
+        item.content.type !== 'file' &&
+        match.content.type !== 'file' &&
+        item.content.name === undefined &&
+        match.content.name !== undefined;
+      const mergedContent =
+        needsOriginalFileId || needsName
+          ? {
+              ...item.content,
+              ...(needsName && match.content.type !== 'file' ? { name: match.content.name } : {}),
+              ...(needsOriginalFileId && match.content.type === 'image'
+                ? { original_file_id: match.content.original_file_id }
+                : {}),
+            }
+          : item.content;
+      const nextPreviewUrl = match.previewUrl ?? item.previewUrl;
+      if (item.previewUrl !== undefined && match.previewUrl !== undefined && item.previewUrl !== match.previewUrl) {
+        revokeAttachmentPreviewUrl(item);
+      }
+      return {
+        ...item,
+        ...(item.name === item.content.type && match.name !== match.content.type ? { name: match.name } : {}),
+        ...(item.detailId === undefined && match.detailId !== undefined ? { detailId: match.detailId } : {}),
+        content: mergedContent,
+        previewUrl: nextPreviewUrl,
+      };
+    }
+    if (item.kind === 'image' && match.kind === 'image') {
+      if (item.previewUrl !== '' && match.previewUrl !== '' && item.previewUrl !== match.previewUrl) {
+        revokeAttachmentPreviewUrl(item);
+      }
+      return { ...item, previewUrl: match.previewUrl ?? item.previewUrl };
+    }
     return match;
   });
-  const discovered = remaining.filter((item) => !initial.some((candidate) => sameAttachment(item, candidate)));
+  const discovered: ComposerAttachment[] = [];
+  for (const item of remaining) {
+    if (initial.some((candidate) => sameComposerAttachment(item, candidate))) {
+      revokeAttachmentPreviewUrl(item);
+    } else {
+      discovered.push(item);
+    }
+  }
   return [...discovered, ...updated];
 }

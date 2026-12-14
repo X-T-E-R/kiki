@@ -16,6 +16,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type Dispatch,
   type ReactNode,
   type SetStateAction,
@@ -1292,19 +1293,105 @@ export function anchorIdentityForNode(node: TranscriptVirtualNode): { memberId?:
 
 type RegisterEditingBlockFn = (blockId: string) => () => void;
 
+export interface TranscriptEditingController {
+  readonly register: RegisterEditingBlockFn;
+  readonly managed: boolean;
+  readonly getActiveBlockId: () => string | null;
+  readonly setActiveBlockId: (blockId: string | null) => void;
+  readonly subscribeActive: (listener: () => void) => () => void;
+  /** Conversation tail snapshot for detecting history changes while an editor stays open (E12). */
+  readonly getTailSignature: () => string;
+  readonly subscribeTail: (listener: () => void) => () => void;
+}
+
 const NOOP_UNREGISTER = () => undefined;
 const NOOP_REGISTER: RegisterEditingBlockFn = () => NOOP_UNREGISTER;
+const NOOP_SUBSCRIBE = () => NOOP_UNREGISTER;
 
-const TranscriptEditingContext = createContext(NOOP_REGISTER);
+const DEFAULT_TRANSCRIPT_EDITING: TranscriptEditingController = {
+  register: NOOP_REGISTER,
+  managed: false,
+  getActiveBlockId: () => null,
+  setActiveBlockId: () => undefined,
+  subscribeActive: NOOP_SUBSCRIBE,
+  getTailSignature: () => '',
+  subscribeTail: NOOP_SUBSCRIBE,
+};
+
+const TranscriptEditingContext = createContext<TranscriptEditingController>(DEFAULT_TRANSCRIPT_EDITING);
 
 export function TranscriptEditingProvider({
   register,
+  scopeKey = '',
+  tailSignature = '',
+  managed = true,
   children,
 }: {
   readonly register: RegisterEditingBlockFn;
+  readonly scopeKey?: string;
+  readonly tailSignature?: string;
+  readonly managed?: boolean;
   readonly children: ReactNode;
 }) {
-  return createElement(TranscriptEditingContext.Provider, { value: register }, children);
+  const storeRef = useRef<{
+    activeBlockId: string | null;
+    tailSignature: string;
+    scopeKey: string;
+    readonly activeListeners: Set<() => void>;
+    readonly tailListeners: Set<() => void>;
+  } | null>(null);
+  if (storeRef.current === null) {
+    storeRef.current = {
+      activeBlockId: null,
+      tailSignature,
+      scopeKey,
+      activeListeners: new Set(),
+      tailListeners: new Set(),
+    };
+  }
+  useLayoutEffect(() => {
+    const store = storeRef.current!;
+    if (store.scopeKey !== scopeKey) {
+      store.scopeKey = scopeKey;
+      if (store.activeBlockId !== null) {
+        store.activeBlockId = null;
+        for (const listener of store.activeListeners) listener();
+      }
+    }
+    if (store.tailSignature !== tailSignature) {
+      store.tailSignature = tailSignature;
+      for (const listener of store.tailListeners) listener();
+    }
+  }, [scopeKey, tailSignature]);
+
+  // Context value stays referentially stable across streaming and scroll updates
+  // so memoized transcript rows never re-render when `tailSignature` changes.
+  const value = useMemo<TranscriptEditingController>(() => ({
+    register,
+    managed,
+    getActiveBlockId: () => storeRef.current?.activeBlockId ?? null,
+    setActiveBlockId: (blockId) => {
+      const store = storeRef.current;
+      if (store === null || store.activeBlockId === blockId) return;
+      store.activeBlockId = blockId;
+      for (const listener of store.activeListeners) listener();
+    },
+    subscribeActive: (listener) => {
+      const listeners = storeRef.current?.activeListeners;
+      if (listeners === undefined) return NOOP_UNREGISTER;
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    getTailSignature: () => storeRef.current?.tailSignature ?? '',
+    subscribeTail: (listener) => {
+      const listeners = storeRef.current?.tailListeners;
+      if (listeners === undefined) return NOOP_UNREGISTER;
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+  }), [register, managed]);
+
+  return createElement(TranscriptEditingContext.Provider, { value }, children);
 }
 
 /**
@@ -1313,8 +1400,46 @@ export function TranscriptEditingProvider({
  * MutationObserver DOM scan.
  */
 export function useRegisterEditingBlock(blockId: string): void {
-  const register = useContext(TranscriptEditingContext);
+  const { register } = useContext(TranscriptEditingContext);
   useLayoutEffect(() => register(blockId), [register, blockId]);
+}
+
+/**
+ * Coordinate single-active history editing across all rows in a `<Transcript>`
+ * (user rows, message-view handoff rows, and inbound comm rows). Uses an
+ * external store selector so only the row gaining/losing edit focus re-renders.
+ */
+export function useRowEditingState(blockId: string): {
+  readonly editing: boolean;
+  readonly startEditing: () => void;
+  readonly stopEditing: () => void;
+} {
+  const ctx = useContext(TranscriptEditingContext);
+  const [localEditing, setLocalEditing] = useState(false);
+  const managedEditing = useSyncExternalStore(
+    ctx.subscribeActive,
+    () => ctx.managed && ctx.getActiveBlockId() === blockId,
+    () => false,
+  );
+  const editing = ctx.managed ? managedEditing : localEditing;
+  const startEditing = useCallback(() => {
+    if (ctx.managed) ctx.setActiveBlockId(blockId);
+    else setLocalEditing(true);
+  }, [ctx, blockId]);
+  const stopEditing = useCallback(() => {
+    if (ctx.managed) {
+      if (ctx.getActiveBlockId() === blockId) ctx.setActiveBlockId(null);
+    } else {
+      setLocalEditing(false);
+    }
+  }, [ctx, blockId]);
+  return { editing, startEditing, stopEditing };
+}
+
+/** Current timeline tail signature owned by the enclosing `<Transcript>`. */
+export function useTranscriptTailSignature(): string {
+  const ctx = useContext(TranscriptEditingContext);
+  return useSyncExternalStore(ctx.subscribeTail, ctx.getTailSignature, () => '');
 }
 
 export function useEditingBlockPins(): {

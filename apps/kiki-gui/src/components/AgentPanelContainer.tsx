@@ -652,7 +652,13 @@ export function AgentPanelContainer({ state, forest, agentId, visible = true, pa
   const treeComplete = treeTokensCovered && ids.every((id) => metrics[id]?.costPartial !== true);
   const treeCounting = showsTree && !idleSettleExhausted && (rosterLoading || requestIds.length > 0 && !metricsSettle.isError);
   const tree = sumAgentTreeMetrics(ids, metrics);
-  const canonical = useCanonicalSessionUsage(metricsWanted && visible && isSessionTree && !treeTokensCovered, state.sessionId);
+  const sessionEphemeral = sessionState.session?.ephemeral === true;
+  const canonical = useCanonicalSessionUsage(
+    metricsWanted && visible && isSessionTree && !treeTokensCovered,
+    state.sessionId,
+    undefined,
+    sessionEphemeral,
+  );
   const matchedSession = isSessionTree && sessionState.session?.id === state.sessionId && sessionState.session.private !== true
     ? sessionState.session
     : undefined;

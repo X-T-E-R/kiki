@@ -16,11 +16,9 @@ import {
   type ComposerAttachment,
 } from '@kiki/session-core/composer';
 import {
-  assistantMessageIdFromBlock,
   MAIN_AGENT_ID,
   sessionAgentForest,
   type AssistantBlock,
-  type Block,
   type TranscriptDetailKind,
   type UserBlock,
 } from '@kiki/session-core/session';
@@ -28,6 +26,7 @@ import { resolveCatalogModel } from '@kiki/session-core/settings';
 import type { ContentRef } from '@kiki/transcript';
 
 import type { AgentWorkspaceNavigation } from '../../components/agent-workspace/AgentWorkspace';
+import { resolveAssistantMessageId, useMessageRewritesWithClient } from '../../components/agent-workspace/useMessageRewrites';
 import { Composer, resolveSelectedEffort } from '../../components/Composer';
 import { useComposerWorking } from '../../components/composerWorking';
 import { Markdown } from '../../components/Markdown';
@@ -415,41 +414,31 @@ function MobileChatWorkspaceBody({
     [sendComposition],
   );
 
+  const { rowActions: baseRowActions } = useMessageRewritesWithClient(
+    stream.controller,
+    sessionId,
+    MAIN_AGENT_ID,
+    state,
+    client,
+    true,
+  );
+
   const rowActions = useMemo<TranscriptRowActions>(
     () => ({
-      disabled: state.busy || state.resyncing === true,
+      ...baseRowActions!,
       canFork: false,
-      onEditMessage: async (
-        block: UserBlock,
-        text: string,
-        editedAttachments: readonly ComposerAttachment[] = [],
-        presentation,
-      ) => {
-        if (stream.controller === null || block.userMessageId === undefined) return;
-        const content = buildPromptContent(text, editedAttachments, presentation);
-        if (content === null) return;
-        await stream.controller.editMessage(block.userMessageId, { text, content });
-      },
       onRegenerate: (block: AssistantBlock) => {
-        if (state.busy) return;
-        // Find preceding user block in the same turn to regenerate cleanly.
-        const blocks: readonly Block[] = state.blocks;
-        const idx = blocks.findIndex((candidate) => candidate.id === block.id);
-        for (let i = (idx >= 0 ? idx : blocks.length) - 1; i >= 0; i -= 1) {
-          const candidate = blocks[i]!;
-          if (candidate.kind === 'user' && candidate.userMessageId !== undefined) {
-            void stream.regenerateMessage(candidate.userMessageId);
-            return;
-          }
+        if (baseRowActions?.disabled || baseRowActions?.canRewrite?.(block) === false) return;
+        const assistantMsgId = resolveAssistantMessageId(block);
+        if (assistantMsgId === undefined) {
+          pushToast({ tone: 'error', text: t('error.messageActionUnavailable') });
+          return;
         }
-        const assistantMsgId = assistantMessageIdFromBlock(block);
-        if (assistantMsgId !== undefined) {
-          void stream.regenerateMessage(assistantMsgId);
-        }
+        void stream.regenerateMessage(assistantMsgId);
       },
       onFork: () => {},
     }),
-    [state.blocks, state.busy, state.resyncing, stream],
+    [baseRowActions, stream, t],
   );
 
   const showGreeting =
@@ -578,6 +567,7 @@ function MobileChatWorkspaceBody({
                     efforts={supportedEfforts}
                     effort={effectiveEffort}
                     contextUsage={composerContextUsage}
+                    sessionEphemeral={session?.ephemeral === true}
                     sessionId={sessionId}
                     workspaceId={session?.workspace_id}
                     agentProfileCatalogMode={agentProfileCatalogMode}

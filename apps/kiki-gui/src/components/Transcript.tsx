@@ -65,6 +65,7 @@ import {
   TranscriptEditingProvider,
   USER_MESSAGE_DETAILS_ROOTS,
   USER_MESSAGE_ROOTS,
+  useRowEditingState,
   anchorIdentityForNode,
   collectDisplayNodeTurnIds,
   dedupeBoundaryUserBlocks,
@@ -417,6 +418,8 @@ export function projectUserText(text: string): ReactNode {
 export interface TranscriptRowActions {
   /** Turn running / resyncing: mutating actions render but disable. */
   disabled: boolean;
+  /** Specific reason mutating actions are disabled (busy vs resyncing vs pending interaction vs background work). */
+  disabledReason?: string;
   onEditMessage: (block: UserBlock, text: string, attachments?: readonly ComposerAttachment[], presentation?: TextPresentation) => void | Promise<void>;
   loadEditAttachments?: (block: UserBlock, signal: AbortSignal) => Promise<readonly ComposerAttachment[]>;
   onRegenerate: (block: AssistantBlock) => void;
@@ -487,7 +490,7 @@ const UserMessage = memo(function UserMessage({
   const sourceVersion = useMemo(() => sourceTextVersion(block.text), [block.text]);
   const outcomeActions = usePromptOutcomeActions();
   const messageLink = useMessageLink();
-  const [editing, setEditing] = useState(false);
+  const { editing, startEditing, stopEditing } = useRowEditingState(block.id);
   const tapActions = useMessageRowTapActions<HTMLDivElement>();
   const { contentRef, contentId, isOverflowing, expanded, toggle } =
     useCollapsibleOverflow<HTMLDivElement>(block.text);
@@ -860,7 +863,7 @@ const UserMessage = memo(function UserMessage({
       ) : null}
       {media.length > 0 ? <div data-user-media className="mb-1.5"><MediaPartList media={media} align="end" /></div> : null}
       {editing && canMutate && rowActions !== undefined ? (
-        <EditUserRow block={block} rowActions={rowActions} onClose={() => { setEditing(false); }} />
+        <EditUserRow block={block} rowActions={rowActions} onClose={stopEditing} />
       ) : orderedPromptSegments !== undefined ? (
         <div className="flex w-full flex-col items-end gap-1.5">
           {orderedPromptSegments.map((segment) =>
@@ -1061,7 +1064,8 @@ const UserMessage = memo(function UserMessage({
           canFork={canMutate && rowActions?.onFork !== undefined && rowActions.canFork !== false}
           forkBusy={rowActions?.forkBusy}
           disabled={rowActions?.disabled}
-          onEdit={() => { setEditing(true); }}
+          disabledTitle={rowActions?.disabledReason}
+          onEdit={startEditing}
           onFork={(seed) => rowActions?.onFork?.(block, seed)}
         />
       ) : null}
@@ -1289,6 +1293,7 @@ const AssistantMessage = memo(function AssistantMessage({
           canFork={rowActions !== undefined && rowActions.onFork !== undefined && rowActions.canFork !== false && (isLatestFinal || canForkReply)}
           forkBusy={rowActions?.forkBusy}
           disabled={rowActions?.disabled ?? false}
+          disabledTitle={rowActions?.disabledReason}
           onRegenerate={() => { rowActions?.onRegenerate(block); }}
           onFork={(seed) => rowActions?.onFork?.(block, seed)}
           onBranch={rowActions !== undefined && rowActions.canFork !== false && isLatestFinal ? rowActions.onBranchHead : undefined}
@@ -2183,7 +2188,7 @@ const MessageViewRow = memo(function MessageViewRow({
   const preview = useMediaPreview();
   const tap = useMessageRowTapActions<HTMLDivElement>();
   const messageLink = useMessageLink();
-  const [editing, setEditing] = useState(false);
+  const { editing, startEditing, stopEditing } = useRowEditingState(node.id);
   const handoffInput = node.kind === 'user' ? node : undefined;
   const continuation = useContentContinuation(handoffInput?.contentSource, USER_MESSAGE_ROOTS);
   const mutateHandoff = rowActions !== undefined && handoffInput !== undefined && canChangeUserRow(handoffInput) && rowActions.canRewrite?.(handoffInput) !== false && continuation.pending.length === 0;
@@ -2223,7 +2228,7 @@ const MessageViewRow = memo(function MessageViewRow({
     }
   } else if (node.kind === 'user') {
     body = editing && mutateHandoff
-      ? <EditUserRow block={node} rowActions={rowActions} onClose={() => { setEditing(false); }} />
+      ? <EditUserRow block={node} rowActions={rowActions} onClose={stopEditing} />
       : (
         <MessageInboundCommRow
           block={node}
@@ -2301,11 +2306,11 @@ const MessageViewRow = memo(function MessageViewRow({
       {withGalleryOrder(galleryId, agentId, blockOrder, body)}
       {mutateHandoff && !editing ? <MessageRowActions role="user" messageId={handoffInput.id}
         copyText={displayUserMessageText(handoffInput).text} linkHref={messageLink?.(handoffInput.id)}
-        canEdit canFork={rowActions.onFork !== undefined && rowActions.canFork !== false} disabled={rowActions.disabled} forkBusy={rowActions.forkBusy}
-        onEdit={() => { setEditing(true); }} onFork={(seed) => rowActions.onFork?.(handoffInput, seed)} /> : null}
+        canEdit canFork={rowActions.onFork !== undefined && rowActions.canFork !== false} disabled={rowActions.disabled} disabledTitle={rowActions.disabledReason} forkBusy={rowActions.forkBusy}
+        onEdit={startEditing} onFork={(seed) => rowActions.onFork?.(handoffInput, seed)} /> : null}
       {mutateReply ? <MessageRowActions role="assistant" messageId={reply.id} copyText={reply.text} linkHref={messageLink?.(reply.id)}
         canRegenerate={reply.id === latestFinalAssistantId && rowActions.canRewrite?.(reply) !== false} canFork={rowActions.onFork !== undefined && rowActions.canFork !== false && forkableAssistantIds.has(reply.id)}
-        disabled={rowActions.disabled} forkBusy={rowActions.forkBusy}
+        disabled={rowActions.disabled} disabledTitle={rowActions.disabledReason} forkBusy={rowActions.forkBusy}
         onRegenerate={() => { rowActions.onRegenerate(reply); }} onFork={(seed) => rowActions.onFork?.(reply, seed)} /> : null}
     </div>
   );
@@ -3956,6 +3961,20 @@ const TranscriptBody = memo(function TranscriptBody({
   const previousLastIndex = previousLastKeyRef.current === undefined ? undefined : nodeIndexes.get(previousLastKeyRef.current);
   useLayoutEffect(() => { previousLastKeyRef.current = loaded ? lastKey : undefined; });
   const { editingBlockIds, registerEditingBlock } = useEditingBlockPins();
+  const editingScopeKey = `${state.sessionId}\0${agentId}`;
+  const tailSignature = useMemo(() => {
+    const parts: string[] = [];
+    for (const block of state.blocks) {
+      if (block.kind === 'user' && block.promptStatus === undefined && block.optimisticStatus === undefined) {
+        parts.push(`u:${block.id}:${block.text.length}`);
+      } else if (block.kind === 'assistant' && !block.streaming) {
+        parts.push(`a:${block.id}`);
+      } else if (block.kind === 'notice' && block.compactionPhase === 'completed') {
+        parts.push(`c:${block.id}`);
+      }
+    }
+    return `${state.transcriptResetVersion}#${parts.join('|')}`;
+  }, [state.blocks, state.transcriptResetVersion]);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null);
   const activeTranscriptMedia = useActiveTranscriptMedia({
@@ -6058,7 +6077,11 @@ const TranscriptBody = memo(function TranscriptBody({
     timelineBlocks.length === 0 && !state.busy && replyGap === undefined && !showTopEdgeForEmptyHistory;
 
   return (
-    <TranscriptEditingProvider register={registerEditingBlock}>
+    <TranscriptEditingProvider
+      register={registerEditingBlock}
+      scopeKey={editingScopeKey}
+      tailSignature={tailSignature}
+    >
     <TranscriptAnnotationsContext.Provider value={annotationStore}>
     <AgentRefResolutionProvider value={agentRefResolution}>
     <TranscriptDeliveryProvider

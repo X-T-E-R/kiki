@@ -1416,3 +1416,27 @@ describe('QueueStrip Ready / Waiting / Needs-Review bands', () => {
     expect(onMove).toHaveBeenCalledExactlyOnceWith('wait-1', 3);
   });
 });
+
+describe('removeQueuedAttachment audio preservation (E05)', () => {
+  it('operates on the full media list including audio at start, middle, and end without dropping unselected audio', async () => {
+    const { removeQueuedAttachment } = await import('./agent-workspace/useQueueEditor');
+    const img = { type: 'image' as const, name: 'photo.png', original_file_id: 'orig-1', source: { kind: 'session_media' as const, file_id: 'f-img' } };
+    const audio = { type: 'audio' as const, name: 'voice.mp3', source: { kind: 'session_media' as const, file_id: 'f-aud' } };
+    const file = { type: 'file' as const, file_id: 'f-doc', name: 'spec.pdf', media_type: 'application/pdf', size: 128 };
+    const text = { type: 'text' as const, text: 'hello' };
+
+    // Audio at end: removing index 0 (image) keeps audio intact.
+    const r1 = removeQueuedAttachment([text, img, audio], 0);
+    expect(r1.media).toEqual([audio]);
+
+    // Audio at start: removing index 1 (image) keeps audio intact; removing index 0 removes audio.
+    const r2 = removeQueuedAttachment([text, audio, img], 1);
+    expect(r2.media).toEqual([audio]);
+    const r3 = removeQueuedAttachment([text, audio, img], 0);
+    expect(r3.media).toEqual([img]);
+
+    // Audio in middle: removing index 2 (file) keeps image (with original_file_id) and audio intact.
+    const r4 = removeQueuedAttachment([text, img, audio, file], 2);
+    expect(r4.media).toEqual([img, audio]);
+  });
+});

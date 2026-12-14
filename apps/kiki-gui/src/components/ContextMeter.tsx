@@ -104,6 +104,7 @@ export function ContextMeter({
   limit,
   usage,
   usageError,
+  sessionEphemeral = false,
   usageScope = 'session',
   sessionId,
   agentId,
@@ -116,6 +117,7 @@ export function ContextMeter({
   limit: number;
   usage?: ContextMeterUsage;
   usageError?: SessionUsageError;
+  sessionEphemeral?: boolean;
   usageScope?: 'session' | 'agent';
   sessionId?: string;
   agentId?: string;
@@ -249,6 +251,7 @@ export function ContextMeter({
           usedLabel={usedLabel}
           usage={usage}
           usageError={usageError}
+          sessionEphemeral={sessionEphemeral}
           usageScope={usageScope}
           sessionId={sessionId}
           agentId={agentId}

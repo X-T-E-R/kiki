@@ -30,7 +30,7 @@ export function EphemeralBar({
   session: Session;
   /** A turn is running: saving waits for it (the server answers SESSION_BUSY). */
   busy: boolean;
-  onSaved: () => void;
+  onSaved: (saved: Session) => void;
 }) {
   const { client } = useConnection();
   const { t, locale } = useI18n();
@@ -41,13 +41,14 @@ export function EphemeralBar({
   const save = () => {
     setSaving(true);
     void client.saveEphemeralSession(session.id)
-      .then(() => {
+      .then((saved) => {
         pushToast({ tone: 'success', text: t('ephemeral.saved') });
+        queryClient.setQueryData(['session', saved.id], saved);
         void queryClient.invalidateQueries({ queryKey: ['sessions'] });
-        onSaved();
+        onSaved(saved);
       })
-      .catch((cause: unknown) => {
-        pushToast({ tone: 'error', text: t('ephemeral.saveFailed', { detail: errorText(locale, cause) }) });
+      .catch((error: unknown) => {
+        pushToast({ tone: 'error', text: t('ephemeral.saveFailed', { detail: errorText(locale, error) }) });
       })
       .finally(() => { setSaving(false); });
   };
@@ -118,17 +119,17 @@ function EndEphemeralDialog({ session, onClose }: { session: Session; onClose: (
       .then(async () => {
         if (removeWorktree && check.kind === 'loss' && worktreeId !== undefined) {
           await worktreeApi(client).remove(worktreeId, { confirmLoss: worktreeLoss(check.inspection) })
-            .catch((cause: unknown) => {
-              pushToast({ tone: 'error', text: t('ephemeral.endFailed', { detail: errorText(locale, cause) }) });
+            .catch((error: unknown) => {
+              pushToast({ tone: 'error', text: t('ephemeral.endFailed', { detail: errorText(locale, error) }) });
             });
         }
         void queryClient.invalidateQueries({ queryKey: ['sessions'] });
         onClose();
         void navigate('/new');
       })
-      .catch((cause: unknown) => {
+      .catch((error: unknown) => {
         setBusy(false);
-        setError(t('ephemeral.endFailed', { detail: errorText(locale, cause) }));
+        setError(t('ephemeral.endFailed', { detail: errorText(locale, error) }));
       });
   };
 

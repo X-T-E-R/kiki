@@ -2397,3 +2397,52 @@ it.each(['codex-app-server', 'custom-acp-agent'] as const)(
     expect(harness.getAutoCompact).not.toHaveBeenCalled();
   },
 );
+
+it('skips persistent sessionUsageAccounting polling when sessionEphemeral is true (U1)', async () => {
+  harness.sessionUsageAccounting.mockClear();
+  getAgentCapabilities.mockResolvedValue({
+    context: 'live',
+    owner: { agent_id: 'main' },
+    available: true,
+    targets: [],
+    tools: [],
+    skills: [],
+    profile: { name: 'default', model: 'test' },
+    metrics: { main: countedMetrics(500, 0.02) },
+  });
+  const mainNode = {
+    agentId: 'main',
+    name: 'main',
+    label: 'Main',
+    status: 'idle' as const,
+    busy: false,
+    toolCallCount: 0,
+    childIds: [],
+  };
+  const forest: AgentForest = { roots: [mainNode], byId: { main: mainNode } };
+  const ephemeralState = viewState({
+    loaded: true,
+    model: 'test',
+    session: { id: 'session', ephemeral: true, metadata: {}, agent_config: {} } as NonNullable<SessionViewState['session']>,
+  });
+  harness.agents['main'] = ephemeralState;
+  await act(async () => {
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <I18nProvider>
+            <AgentPanelContainer
+              state={ephemeralState}
+              forest={forest}
+              agentId="main"
+              part="overview"
+              visible={true}
+            />
+          </I18nProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+  });
+  await flushRender();
+  expect(harness.sessionUsageAccounting).not.toHaveBeenCalled();
+});

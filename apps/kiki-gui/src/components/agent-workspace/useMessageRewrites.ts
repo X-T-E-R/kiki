@@ -2,12 +2,20 @@ import { useCallback, useMemo } from 'react';
 import { isUndoAnchorOrigin } from '@kiki/transcript';
 import { assistantMessageIdFromBlock, MAIN_AGENT_ID, type AssistantBlock, type SessionController, type SessionViewState, type UserBlock } from '@kiki/session-core/session';
 import { sessionActionErrorText } from '@kiki/session-core/commands';
-import { buildPromptContent, fileToImageAttachment, retainedAttachmentsFromContent, type ComposerAttachment, type RetainedAttachment } from '@kiki/session-core/composer';
-import { mediaFromContentParts, mediaRefWithAttachmentDetail } from '@kiki/session-core/composer/media';
+import {
+  buildPromptContent,
+  fileMentionFromPathMedia,
+  fileToImageAttachment,
+  retainedAttachmentFromMediaRef,
+  retainedAttachmentsFromContent,
+  revokeAttachmentPreviewUrl,
+  type ComposerAttachment,
+} from '@kiki/session-core/composer';
+import { mediaFromContentParts, mediaRefWithAttachmentDetail, type MediaRef } from '@kiki/session-core/composer/media';
+import type { KikiClient } from '../../lib/client';
 import { useConnection } from '../../state/connection';
 import { useI18n } from '../../i18n';
 import { pushToast } from '../../lib/toasts';
-import { isMediaPreviewUnavailable } from '../mediaParts';
 import type { TranscriptRowActions } from '../Transcript';
 import { sendNowNotice } from './useAgentWorkspaceCore';
 
@@ -53,27 +61,80 @@ export function branchRewriteTargets(blocks: SessionViewState['blocks']): Readon
   return targets;
 }
 
-export function useMessageRewrites(controller: SessionController | null, sessionId: string, agentId: string,
-  state: SessionViewState, enabled = true) {
-  const { t, locale } = useI18n();
+/**
+ * Main-thread blocks strictly before the latest known completed compaction
+ * marker cannot be undone by the engine (E23). Only blocks before an explicit
+ * `compactionPhase === 'completed'` notice are excluded — older unpaged history
+ * or partial tool steps do not disable visible messages.
+ */
+export function mainCompactedBlockIds(blocks: SessionViewState['blocks']): ReadonlySet<string> | undefined {
+  const compacted = blocks.findLastIndex((block) => block.kind === 'notice' && block.compactionPhase === 'completed');
+  if (compacted < 0) return undefined;
+  const blocked = new Set<string>();
+  for (let i = 0; i < compacted; i += 1) {
+    const block = blocks[i];
+    if (block !== undefined && (block.kind === 'user' || block.kind === 'assistant')) {
+      blocked.add(block.id);
+    }
+  }
+  return blocked;
+}
+
+export interface UseMessageRewritesOptions {
+  readonly onRegenerateError?: (error: unknown) => void;
+}
+
+export function useMessageRewrites(
+  controller: SessionController | null,
+  sessionId: string,
+  agentId: string,
+  state: SessionViewState,
+  enabled = true,
+  options?: UseMessageRewritesOptions,
+) {
   const { client } = useConnection();
-  const targets = useMemo(() => enabled && agentId !== MAIN_AGENT_ID ? branchRewriteTargets(state.blocks) : undefined,
-    [agentId, enabled, state.blocks]);
-  const canRewrite = useCallback((block: UserBlock | AssistantBlock) => enabled &&
-    (agentId === MAIN_AGENT_ID || targets?.has(block.id) === true), [enabled, agentId, targets]);
+  return useMessageRewritesWithClient(controller, sessionId, agentId, state, client, enabled, options);
+}
+
+export function useMessageRewritesWithClient(
+  controller: SessionController | null,
+  sessionId: string,
+  agentId: string,
+  state: SessionViewState,
+  client: KikiClient | undefined,
+  enabled = true,
+  options?: UseMessageRewritesOptions,
+) {
+  const { t, locale } = useI18n();
+  const onRegenerateError = options?.onRegenerateError;
+
+  const targets = useMemo(
+    () => enabled && agentId !== MAIN_AGENT_ID ? branchRewriteTargets(state.blocks) : undefined,
+    [agentId, enabled, state.blocks],
+  );
+  const mainCompacted = useMemo(
+    () => enabled && agentId === MAIN_AGENT_ID ? mainCompactedBlockIds(state.blocks) : undefined,
+    [agentId, enabled, state.blocks],
+  );
+  const canRewrite = useCallback((block: UserBlock | AssistantBlock) => {
+    if (!enabled) return false;
+    if (agentId !== MAIN_AGENT_ID) return targets?.has(block.id) === true;
+    return mainCompacted?.has(block.id) !== true;
+  }, [enabled, agentId, targets, mainCompacted]);
+
   const loadMessageEditAttachments = useCallback(async (block: Pick<UserBlock, 'queuedContent' | 'media'>, signal?: AbortSignal): Promise<readonly ComposerAttachment[]> => {
     signal?.throwIfAborted();
+    if (client === undefined) return [];
     const mediaItems = block.queuedContent === undefined ? block.media ?? [] : mediaFromContentParts(block.queuedContent);
     const retained = block.queuedContent === undefined ? [] : retainedAttachmentsFromContent(block.queuedContent);
     return Promise.all(mediaItems.map(async (item, index): Promise<ComposerAttachment> => {
-      let media = item;
+      let media: MediaRef = item;
       const existing = retained[index];
       if (existing !== undefined && (existing.content.type === 'image' || existing.content.type === 'video')) {
         const source = existing.content.source;
         if (source.kind === 'base64') return existing;
       }
-      let url = media.blobHash === undefined ? media.url : `blobref:${media.mime};${media.blobHash}`;
-      let fileId = media.fileId;
+      const detailId = media.detail === undefined ? undefined : `${media.detail.agentId}:${media.detail.attachmentId}`;
       if (media.detail !== undefined) {
         const detail = await client.klient.session(sessionId).view.transcript.detail?.({
           agentId: media.detail.agentId, kind: 'attachment', id: media.detail.attachmentId,
@@ -81,66 +142,69 @@ export function useMessageRewrites(controller: SessionController | null, session
         signal?.throwIfAborted();
         if (detail?.kind !== 'attachment' || detail.attachment.source === undefined) throw new Error(t('preview.failed'));
         const source = detail.attachment.source;
-        if (source.kind === 'url') url = source.url;
-        else fileId = source.fileId;
-        media = mediaRefWithAttachmentDetail(media, detail.attachment);
-      }
-      if (media.kind === 'file') {
-        if (fileId === undefined) throw new Error(t('preview.failed'));
-        return existing ?? { kind: 'retained', name: media.name ?? fileId, content: { type: 'file', file_id: fileId, name: media.name ?? fileId, media_type: media.mime ?? 'application/octet-stream', size: media.size ?? 0 } };
-      }
-      if (url !== undefined && url.startsWith('data:')) {
-        return existing ?? {
-          kind: 'retained',
-          name: media.name ?? media.kind,
-          content: { type: media.kind, name: media.name, source: { kind: 'url', url } },
-          previewUrl: url,
+        const refined = mediaRefWithAttachmentDetail(media, detail.attachment);
+        media = {
+          ...refined,
+          name: refined.name ?? detail.attachment.name,
+          mime: refined.mime ?? (detail.attachment.mediaType.endsWith('/*') ? undefined : detail.attachment.mediaType),
+          size: refined.size ?? detail.attachment.size,
+          originalFileId: refined.originalFileId ?? detail.attachment.originalFileId,
+          ...(source.kind === 'url'
+            ? { url: source.url, blobHash: undefined }
+            : { fileId: source.fileId }),
         };
       }
+      const legacyMention = fileMentionFromPathMedia(media);
+      if (legacyMention !== undefined) return legacyMention;
+
+      const converted = retainedAttachmentFromMediaRef(media);
+      const baseRetained = existing !== undefined
+        ? (detailId !== undefined && existing.detailId === undefined ? { ...existing, detailId } : existing)
+        : converted;
+      if (baseRetained === undefined) throw new Error(t('preview.failed'));
+      if (baseRetained.content.type !== 'image') {
+        return baseRetained;
+      }
+      if (baseRetained.previewUrl !== undefined) {
+        return baseRetained;
+      }
+
+      const url = media.blobHash === undefined ? media.url : `blobref:${media.mime};${media.blobHash}`;
       const blob = /^blobref:([^;]+);([0-9a-f]{64})$/.exec(url ?? '');
-      const originalId = blob === null ? fileId : `blobref:${agentId}:${blob[2]}`;
-      if (originalId !== undefined) {
-        const baseRetained: RetainedAttachment = existing ?? {
-          kind: 'retained',
-          name: media.name ?? media.kind,
-          content: { type: media.kind, name: media.name, source: url !== undefined ? { kind: 'url', url } : { kind: 'session_media', file_id: fileId! } },
-        };
-        try {
-          const preview = await client.readSessionMediaPreviewBytes(sessionId, originalId, { ...client.readingOptions(), signal, mediaType: media.mime ?? blob?.[1] });
-          signal?.throwIfAborted();
-          const image = await fileToImageAttachment(new File([preview.bytes as Uint8Array<ArrayBuffer>], media.name ?? media.kind, { type: preview.mime }));
-          signal?.throwIfAborted();
-          return { ...baseRetained, previewUrl: image.previewUrl };
-        } catch (error: unknown) {
-          signal?.throwIfAborted();
-          if (!isMediaPreviewUnavailable(error)) throw error;
-          return baseRetained;
+      const originalId = blob === null ? media.fileId : `blobref:${agentId}:${blob[2]}`;
+      if (originalId === undefined) return baseRetained;
+
+      // Decouple thumbnail preview fetch failure from a valid send-ref (E09):
+      // the retained attachment already holds a canonical fileId/blobref, so an
+      // unreadable thumbnail must not lock out editing or submit.
+      try {
+        const preview = await client.readSessionMediaPreviewBytes(sessionId, originalId, {
+          ...client.readingOptions(),
+          signal,
+          mediaType: media.mime ?? blob?.[1],
+        });
+        signal?.throwIfAborted();
+        const image = await fileToImageAttachment(new File([preview.bytes as Uint8Array<ArrayBuffer>], media.name ?? media.kind, { type: preview.mime }));
+        if (signal?.aborted) {
+          revokeAttachmentPreviewUrl(image);
+          signal.throwIfAborted();
         }
+        return { ...baseRetained, previewUrl: image.previewUrl };
+      } catch (error: unknown) {
+        if (signal?.aborted) throw error;
+        return baseRetained;
       }
-      if (url === undefined && fileId === undefined) throw new Error(t('preview.failed'));
-      if (existing !== undefined) return existing;
-      return {
-        kind: 'retained', name: media.name ?? media.kind,
-        content: { type: media.kind, name: media.name, source: url !== undefined ? { kind: 'url', url } : { kind: 'session_media', file_id: fileId! } },
-      };
     }));
   }, [agentId, client, sessionId, t]);
+
   const handleEditMessage = useCallback(
     async (block: UserBlock, text: string, editedAttachments: readonly ComposerAttachment[] = [], presentation?: import('@kiki/transcript').TextPresentation) => {
       if (controller === null || !canRewrite(block) || block.userMessageId === undefined) return;
       const content = buildPromptContent(text, editedAttachments, presentation);
       if (content === null) return;
-      try {
-        await controller.editMessage(block.userMessageId, { agentId, text, content });
-      } catch (error: unknown) {
-        pushToast({
-          tone: 'error', error,
-          text: t('action.editFailed', { detail: sessionActionErrorText(locale, error) }),
-        });
-        throw error;
-      }
+      await controller.editMessage(block.userMessageId, { agentId, text, content });
     },
-    [agentId, canRewrite, controller, t, locale],
+    [agentId, canRewrite, controller],
   );
 
   const handleRegenerate = useCallback(
@@ -155,13 +219,17 @@ export function useMessageRewrites(controller: SessionController | null, session
         ? controller.regenerateMessage(messageId)
         : controller.regenerateMessage(messageId, { agentId });
       void req.catch((error: unknown) => {
+        if (onRegenerateError !== undefined) {
+          onRegenerateError(error);
+          return;
+        }
         pushToast({
           tone: 'error', error,
           text: t('action.regenerateFailed', { detail: sessionActionErrorText(locale, error) }),
         });
       });
     },
-    [agentId, canRewrite, controller, t, locale],
+    [agentId, canRewrite, controller, t, locale, onRegenerateError],
   );
 
   const expectedTurnId = state.abortableTurnId;
@@ -185,9 +253,21 @@ export function useMessageRewrites(controller: SessionController | null, session
   );
 
   const disabled = state.busy || state.resyncing || state.resyncFailed;
+  const disabledReason = !disabled
+    ? undefined
+    : state.resyncFailed
+      ? t('transcript.actionsResyncFailedTitle')
+      : state.resyncing
+        ? t('transcript.actionsResyncingTitle')
+        : state.pendingInteraction !== 'none'
+          ? t('transcript.actionsPendingInteractionTitle')
+          : state.abortableTurnId === undefined && state.tasks.some((task) => task.status === 'running')
+            ? t('transcript.actionsBackgroundWorkTitle')
+            : t('transcript.actionsBusyTitle');
+
   const rowActions = useMemo<TranscriptRowActions | undefined>(() => enabled ? {
-    disabled, canRewrite, onEditMessage: handleEditMessage, loadEditAttachments: loadMessageEditAttachments,
+    disabled, disabledReason, canRewrite, onEditMessage: handleEditMessage, loadEditAttachments: loadMessageEditAttachments,
     onRegenerate: handleRegenerate, onAccelerate: canAccelerate ? handleAccelerate : undefined,
-  } : undefined, [enabled, disabled, canRewrite, handleEditMessage, loadMessageEditAttachments, handleRegenerate, canAccelerate, handleAccelerate]);
+  } : undefined, [enabled, disabled, disabledReason, canRewrite, handleEditMessage, loadMessageEditAttachments, handleRegenerate, canAccelerate, handleAccelerate]);
   return { rowActions, canRewrite, loadMessageEditAttachments, resolveAssistantMessageId, handleEditMessage, handleRegenerate };
 }

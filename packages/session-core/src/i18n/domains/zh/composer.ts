@@ -305,6 +305,7 @@ export const composerZh = {
   'composer.profileSearchPlaceholder': '搜索配置档…',
   'composer.queueAria': '加入队列',
   'composer.queueEditBanner': '正在编辑排队消息 — Enter 确认，Esc 取消',
+  'composer.queueEditBannerCmdEnter': '正在编辑排队消息 — ⌘/Ctrl+Enter 确认，Esc 取消',
   'composer.queueEditBannerTouch': '正在编辑排队消息',
   'composer.queueEditCancel': '取消编辑',
   'composer.queueEditConfirm': '确认编辑',

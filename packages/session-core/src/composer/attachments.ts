@@ -25,6 +25,7 @@ import type { AudioContent, FileContent, ImageContent, VideoContent, MessageCont
 
 import { LocalizedError, type ValidationIssue } from '../i18n/locale';
 import { formatBytes } from '../util/bytes';
+import type { MediaRef } from './media';
 
 export interface FileMention {
   kind: 'file';
@@ -52,6 +53,8 @@ export interface RetainedAttachment {
   content: Extract<MessageContent, { type: 'image' | 'video' | 'audio' | 'file' }>;
   /** In-memory preview of the original; submissions retain the canonical content. */
   previewUrl?: string;
+  /** Client-only transcript attachment detail key (`agentId:attachmentId`) for reconciliation. */
+  detailId?: string;
 }
 
 export interface SshHostAttachment {
@@ -68,6 +71,117 @@ export function retainedAttachmentsFromContent(content: readonly MessageContent[
     if (part.type !== 'image' && part.type !== 'video' && part.type !== 'audio' && part.type !== 'file') return [];
     return [{ kind: 'retained', name: part.name ?? (part.type === 'file' ? part.file_id : part.type), content: part }];
   });
+}
+
+/**
+ * Canonical `MediaRef -> RetainedAttachment` conversion for history editing.
+ * Preserves `original_file_id`, filename, media kind, and canonical source
+ * attributes; returns `undefined` when the ref has no confirmed sendable source
+ * (e.g. detail-only or legacy path-only file).
+ */
+export function retainedAttachmentFromMediaRef(media: MediaRef): RetainedAttachment | undefined {
+  const detailId = media.detail === undefined ? undefined : `${media.detail.agentId}:${media.detail.attachmentId}`;
+  if (media.kind === 'file') {
+    if (media.fileId === undefined) return undefined;
+    const name = media.name ?? media.fileId;
+    return {
+      kind: 'retained',
+      name,
+      content: {
+        type: 'file',
+        file_id: media.fileId,
+        name,
+        media_type: media.mime ?? 'application/octet-stream',
+        size: media.size ?? 0,
+      },
+      ...(detailId === undefined ? {} : { detailId }),
+    };
+  }
+  const url = media.blobHash === undefined
+    ? media.url
+    : `blobref:${media.mime ?? `${media.kind}/*`};${media.blobHash}`;
+  if (url === undefined && media.fileId === undefined) return undefined;
+  const source = url !== undefined
+    ? { kind: 'url' as const, url }
+    : { kind: 'session_media' as const, file_id: media.fileId! };
+  const previewUrl = media.kind === 'image' && url !== undefined && /^(?:data:|blob:|https?:)/.test(url)
+    ? url
+    : undefined;
+  const originalFileId =
+    media.kind === 'image' && media.originalFileId !== undefined && media.originalFileId !== media.fileId
+      ? media.originalFileId
+      : undefined;
+  const content: Extract<MessageContent, { type: 'image' | 'video' | 'audio' }> =
+    media.kind === 'image'
+      ? {
+          type: 'image',
+          source,
+          ...(media.name === undefined ? {} : { name: media.name }),
+          ...(originalFileId === undefined ? {} : { original_file_id: originalFileId }),
+        }
+      : {
+          type: media.kind,
+          source,
+          ...(media.name === undefined ? {} : { name: media.name }),
+        };
+  return {
+    kind: 'retained',
+    name: media.name ?? media.kind,
+    content,
+    ...(previewUrl === undefined ? {} : { previewUrl }),
+    ...(detailId === undefined ? {} : { detailId }),
+  };
+}
+
+/** Convert a legacy path-only file media ref into an explicit `@path` mention. */
+export function fileMentionFromPathMedia(media: MediaRef): FileMention | undefined {
+  if (media.kind !== 'file' || media.fileId !== undefined || media.detail !== undefined || media.path === undefined || media.path === '') {
+    return undefined;
+  }
+  const pathParts = media.path.split(/[\\/]/u).filter((part) => part !== '');
+  return {
+    kind: 'file',
+    path: media.path,
+    name: media.name ?? pathParts.at(-1) ?? media.path,
+    isDir: false,
+  };
+}
+
+/** Semantic equality for composer attachments (ignores transient object identity and preview URLs). */
+export function sameComposerAttachment(left: ComposerAttachment, right: ComposerAttachment): boolean {
+  if (left === right) return true;
+  if (left.kind === 'retained' && right.kind === 'retained') {
+    const a = left.content;
+    const b = right.content;
+    if (a === b) return true;
+    if (a.type !== b.type) return false;
+    if (a.type === 'file') return b.type === 'file' && a.file_id === b.file_id;
+    if (b.type === 'file') return false;
+    if (
+      a.type === 'image' &&
+      b.type === 'image' &&
+      a.original_file_id !== undefined &&
+      b.original_file_id !== undefined &&
+      a.original_file_id !== b.original_file_id
+    ) {
+      return false;
+    }
+    const source = a.source;
+    const other = b.source;
+    switch (source.kind) {
+      case 'session_media': return other.kind === 'session_media' && source.file_id === other.file_id;
+      case 'file': return other.kind === 'file' && source.file_id === other.file_id;
+      case 'url': return other.kind === 'url' && source.url === other.url;
+      case 'base64': return other.kind === 'base64' && source.media_type === other.media_type && source.data === other.data;
+    }
+  }
+  if (left.kind === 'image' && right.kind === 'image') {
+    return left.name === right.name && left.mediaType === right.mediaType && left.size === right.size && left.data !== '' && left.data === right.data;
+  }
+  if (left.kind === 'file' && right.kind === 'file') return left.path === right.path && left.isDir === right.isDir;
+  if (left.kind === 'upload' && right.kind === 'upload') return left.fileId !== undefined && left.fileId === right.fileId;
+  if (left.kind === 'ssh' && right.kind === 'ssh') return left.id === right.id;
+  return false;
 }
 
 /**
@@ -256,7 +370,7 @@ function encodeBytesToBase64(bytes: Uint8Array): string {
   const parts: string[] = [];
   for (let offset = 0; offset < bytes.byteLength; offset += CHUNK) {
     const slice = bytes.subarray(offset, Math.min(offset + CHUNK, bytes.byteLength));
-    parts.push(String.fromCharCode(...slice));
+    parts.push(String.fromCodePoint(...slice));
   }
   return btoa(parts.join(''));
 }

@@ -93,13 +93,14 @@ function click(selector: string): void {
 }
 
 describe('EphemeralBar', () => {
-  it('saves into the history and says so', async () => {
-    client.saveEphemeralSession.mockResolvedValue(temp());
+  it('saves into the history and forwards the saved Session receipt to onSaved (S1)', async () => {
+    const savedSession = { ...temp(), ephemeral: undefined } as Session;
+    client.saveEphemeralSession.mockResolvedValue(savedSession);
     const onSaved = await mount(temp());
     click('[data-ephemeral-save]');
     await flush();
     expect(client.saveEphemeralSession).toHaveBeenCalledWith('s-temp');
-    expect(onSaved).toHaveBeenCalledTimes(1);
+    expect(onSaved).toHaveBeenCalledExactlyOnceWith(savedSession);
     expect(toasts).toEqual([{ tone: 'success', text: 'Saved. It now appears in your conversations.' }]);
   });
 

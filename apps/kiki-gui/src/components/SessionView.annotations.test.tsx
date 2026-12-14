@@ -46,6 +46,8 @@ const { seat, submit, queueStub, fixture, updateSessionProfile, switchAgentModel
     switches: [] as QueuedModelSwitch[],
     cancelledSwitches: [] as string[],
     clearCalls: 0,
+    abortImpl: undefined as ((promptId: string) => Promise<boolean>) | undefined,
+    emit: undefined as (() => void) | undefined,
   },
 }));
 
@@ -137,6 +139,9 @@ vi.mock('@kiki/session-core/session', async (importOriginal) => {
         }
         return queuedState;
       };
+      queueStub.emit = () => {
+        for (const listener of this.listeners) listener();
+      };
     }
 
     setFocusedAgent() {}
@@ -157,7 +162,10 @@ vi.mock('@kiki/session-core/session', async (importOriginal) => {
       if (item !== undefined) item.text = text;
       return Promise.resolve();
     }
-    abortPrompt() { return Promise.resolve(); }
+    abortPrompt(promptId: string) {
+      if (queueStub.abortImpl !== undefined) return queueStub.abortImpl(promptId);
+      return Promise.resolve(true);
+    }
     holdQueued(promptId: string, held: boolean) {
       queueStub.holds.push({ promptId, held, draft: readDraft(this.sessionId), annotations: readComposerState(this.sessionId).annotations });
       return Promise.resolve();
@@ -283,6 +291,7 @@ type ComposerProps = {
   serverDefaultModel?: string;
   onQueueEditConfirm?: (text: string, attachments: readonly ComposerAttachment[]) => Promise<void>;
   onQueueEditCancel?: () => void;
+  onQueueEditRemove?: () => Promise<void>;
   onUpdateAnnotation?: (id: string, comment: string) => void;
 };
 
@@ -1028,5 +1037,49 @@ describe('session selection annotations', () => {
         composerHost.remove();
       }
     });
+  });
+
+  it('restores parked annotations when an unchanged queued item leaves the queue (E14) and keeps editor open if remove fails (E15)', async () => {
+    clearToasts();
+    resetDraftMemoryForTests();
+    clearStoredDrafts();
+    writeDraft('session-a', 'PERSONAL DRAFT');
+    fixture.loaded = true;
+    queueStub.items = [{ promptId: 'p-live', text: 'QUEUED BODY' }];
+    queueStub.abortImpl = async () => { throw new Error('network failed'); };
+    try {
+      await withSession(async (container) => {
+        await act(async () => { container.querySelector<HTMLButtonElement>('[data-quote]')!.click(); });
+        const parkedAnnotations = currentAnnotations();
+        expect(parkedAnnotations).toHaveLength(2);
+
+        // Start editing queued item.
+        await act(async () => { composerProps().header!.props.queue.panel.props.children.props.onEdit('p-live'); });
+        expect(composerProps().queueEditing).toBe(true);
+        expect(composerProps().value).toBe('QUEUED BODY');
+        expect(currentAnnotations()).toEqual([]);
+
+        // E15: Clicking Remove when abortPrompt rejects keeps the queue editor open and surfaces a toast.
+        await act(async () => { await composerProps().onQueueEditRemove!(); });
+        expect(composerProps().queueEditing).toBe(true);
+        expect(composerProps().value).toBe('QUEUED BODY');
+        expect(getToasts().at(-1)?.text).toContain('network failed');
+
+        // E14: When the unchanged queued item leaves the queue externally, editor exits and restores parked draft + parked annotations!
+        queueStub.items = [];
+        await act(async () => { queueStub.emit?.(); });
+        expect(composerProps().queueEditing).toBe(false);
+        expect(composerProps().value).toBe('PERSONAL DRAFT');
+        expect(currentAnnotations()).toEqual(parkedAnnotations);
+      });
+    } finally {
+      fixture.loaded = false;
+      queueStub.items = [];
+      queueStub.abortImpl = undefined;
+      queueStub.emit = undefined;
+      clearToasts();
+      resetDraftMemoryForTests();
+      clearStoredDrafts();
+    }
   });
 });

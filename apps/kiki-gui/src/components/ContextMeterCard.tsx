@@ -83,6 +83,7 @@ export interface ContextMeterCardProps {
   readonly usedLabel: string;
   readonly usage?: ContextMeterUsage;
   readonly usageError?: SessionUsageError;
+  readonly sessionEphemeral?: boolean;
   readonly usageScope: 'session' | 'agent';
   readonly sessionId?: string;
   readonly agentId?: string;
@@ -111,6 +112,7 @@ export function ContextMeterCard({
   usedLabel,
   usage,
   usageError,
+  sessionEphemeral = false,
   usageScope,
   sessionId,
   agentId,
@@ -128,7 +130,7 @@ export function ContextMeterCard({
     sessionId,
     agentId: usageScope === 'agent' ? agentId : undefined,
   });
-  const canonicalSession = useCanonicalSessionUsage(usageScope === 'session', sessionId);
+  const canonicalSession = useCanonicalSessionUsage(usageScope === 'session', sessionId, undefined, sessionEphemeral);
   const hasCanonicalIdentity = canonicalUsage.hasIdentity;
   const sessionUsage = canonicalSession.active ? canonicalSession.usage ?? usage : usage;
   const sessionAccounting = sessionUsage?.accounting;

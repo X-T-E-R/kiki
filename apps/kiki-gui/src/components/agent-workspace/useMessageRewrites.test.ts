@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { AgentTranscript, agentTranscriptSnapshotSchema, placeTranscriptItems, type TranscriptTurn } from '@kiki/transcript';
 import { createViewState, projectAgentTranscriptView } from '@kiki/session-core/session';
-import { branchRewriteTargets } from './useMessageRewrites';
+import { branchRewriteTargets, mainCompactedBlockIds } from './useMessageRewrites';
 
 function turn(ordinal: number): TranscriptTurn {
   const turnId = `t${ordinal}`;
@@ -55,4 +55,20 @@ it('limits branch rewrites to the live suffix after a completed compaction', () 
     { kind: 'notice', id: 'failed', tone: 'danger', text: 'failed', compactionPhase: 'failed' },
   ]);
   expect([...targets]).toEqual(['user2', 'reply-user2']);
+});
+
+it('projects the latest completed compaction boundary on main thread rows without disabling post-compaction or failed-compaction rows (E23)', () => {
+  const user = (id: string) => ({ kind: 'user' as const, id, userMessageId: id, turnId: id, text: id, createdAt: '' });
+  const reply = (id: string) => ({ kind: 'assistant' as const, id: `reply-${id}`, turnId: id, text: 'Answer', streaming: false, createdAt: '' });
+  expect(mainCompactedBlockIds([user('u1'), reply('u1')])).toBeUndefined();
+  const blocked = mainCompactedBlockIds([
+    user('u1'),
+    reply('u1'),
+    { kind: 'notice', id: 'compact-ok', tone: 'neutral', text: 'compacted', compactionPhase: 'completed' },
+    user('u2'),
+    reply('u2'),
+    { kind: 'notice', id: 'compact-fail', tone: 'danger', text: 'failed', compactionPhase: 'failed' },
+    user('u3'),
+  ]);
+  expect([...(blocked ?? [])]).toEqual(['u1', 'reply-u1']);
 });

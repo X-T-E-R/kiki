@@ -2116,7 +2116,7 @@ function ChildAgentWorkspace({
             composerUsage !== undefined
           )
             ? { used: displayContextTokens, limit: displayMaxContextTokens } : undefined}
-          sessionUsage={composerUsage} agentProfileCatalogMode={{ mode: 'disabled' }}
+          sessionUsage={composerUsage} sessionEphemeral={sessionState.session?.ephemeral === true} agentProfileCatalogMode={{ mode: 'disabled' }}
           mentionScopeKey={`${scopeId}:${sessionId}`}
           onOpenImage={handleOpenImage}
           onChangeModel={handleChangeAgentModel} onChangePermissionMode={handlePermissionChange}

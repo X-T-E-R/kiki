@@ -550,3 +550,48 @@ describe('MobileChatScreen initial load failures', () => {
     }
   });
 });
+
+describe('MobileChatScreen rewrite parity (E04, E16, E17)', () => {
+  it('regenerates by the clicked assistant message id instead of scanning back to a user message id', async () => {
+    const snapshot = idleSnapshot();
+    let receive!: (signal: SessionViewSignal) => void;
+    const client = createStubClient({
+      getSnapshot: async () => snapshot,
+      onSubscribe: (listener) => { receive = listener; },
+    });
+    const regenerateSpy = vi.spyOn(SessionController.prototype, 'regenerateMessage').mockResolvedValue();
+    try {
+      const container = await mountMobileChat(client);
+      await act(async () => {
+        receive({ type: 'transcript', generation: 1, event: {
+          type: 'transcript.reset', session_id: 'session_test', agent_id: 'main', grade: 'delta',
+          cursor: { seq: 1, epoch: 'epoch-1' }, coverage: { kind: 'full', hasMoreOlder: false },
+          snapshot: {
+            items: [{
+              kind: 'turn', ordinal: 0, turnId: 't0', origin: { kind: 'user' }, state: 'completed',
+              prompt: 'Explain the bug',
+              message: { messageId: 'user-msg-1', revision: 1, role: 'user', provenance: { source: 'engine' } },
+              steps: [{
+                kind: 'step', turnId: 't0', stepId: 's0', ordinal: 1, state: 'completed',
+                frames: [{
+                  kind: 'text', role: 'assistant', text: 'Here is the explanation.', frameId: 'f0',
+                  part: { messageId: 'assistant-msg-1', partId: 'p0', revision: 1, provenance: { source: 'engine' } },
+                }],
+              }],
+            }],
+            tasks: [], interactions: [], attachments: [], todos: [], prompts: [], meta: {},
+          },
+        } });
+      });
+      const regenBtn = await vi.waitFor(() => {
+        const el = container.querySelector<HTMLButtonElement>('[data-row-action="regenerate"]');
+        expect(el).not.toBeNull();
+        return el!;
+      });
+      await act(async () => { regenBtn.click(); });
+      expect(regenerateSpy).toHaveBeenCalledExactlyOnceWith('assistant-msg-1');
+    } finally {
+      regenerateSpy.mockRestore();
+    }
+  });
+});

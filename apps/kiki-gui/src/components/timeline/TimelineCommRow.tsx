@@ -56,6 +56,7 @@ import { useFindReveal } from './findReveal';
 import { useResolvedModelDisplay } from './ModelDisplayContext';
 import { PromptOutcomeLine, usePromptOutcomeActions } from './PromptOutcome';
 import { useFollowLink, useSemanticContext } from './ToolSemanticParts';
+import { useRowEditingState } from './useTimelineRows';
 
 const EMPTY_IDS: readonly string[] = [];
 
@@ -207,7 +208,7 @@ export const InboundCommRow = memo(function InboundCommRow({
   const outcomeActions = usePromptOutcomeActions();
   const messageLink = useMessageLink();
   const tapActions = useMessageRowTapActions<HTMLDivElement>();
-  const [editing, setEditing] = useState(false);
+  const { editing, startEditing, stopEditing } = useRowEditingState(block.id);
   const [expanded, setExpanded] = useState(defaultExpanded);
   useEffect(() => { setExpanded(defaultExpanded); }, [defaultExpanded]);
   useFindReveal(block.id, expanded, setExpanded);
@@ -295,8 +296,8 @@ export const InboundCommRow = memo(function InboundCommRow({
     ? resolveBridgedDisplay(block, undefined, t('transcript.bridgedOriginUnknown'))
     : undefined;
 
-  if (editing && rowActions !== undefined) {
-    return <EditUserRow block={block} rowActions={rowActions} onClose={() => { setEditing(false); }} />;
+  if (editing && canMutate && rowActions !== undefined) {
+    return <EditUserRow block={block} rowActions={rowActions} onClose={stopEditing} />;
   }
 
   const hasInteractiveSender =
@@ -621,7 +622,8 @@ export const InboundCommRow = memo(function InboundCommRow({
           canFork={canMutate && rowActions?.onFork !== undefined && rowActions.canFork !== false}
           forkBusy={rowActions?.forkBusy}
           disabled={rowActions?.disabled}
-          onEdit={() => { setEditing(true); }}
+          disabledTitle={rowActions?.disabledReason}
+          onEdit={startEditing}
           onFork={(seed) => rowActions?.onFork?.(block, seed)}
         />
       ) : null}

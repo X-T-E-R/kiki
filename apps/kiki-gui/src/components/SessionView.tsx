@@ -2719,10 +2719,13 @@ const SessionWorkspace = memo(function SessionWorkspace({
     staleTime: 30_000,
     retry: false,
   });
+  const [savedEphemeralSessionId, setSavedEphemeralSessionId] = useState<string | null>(null);
   const knownSession = cachedSessionRecord ?? sessionIdentityQuery.data;
-  const persistenceHint = createHandoff.ephemeral !== undefined
-    ? createHandoff.ephemeral ? 'temporary' : 'saved'
-    : knownSession === undefined ? 'unknown' : knownSession.ephemeral === true ? 'temporary' : 'saved';
+  const persistenceHint = savedEphemeralSessionId === sessionId
+    ? 'saved'
+    : createHandoff.ephemeral !== undefined
+      ? createHandoff.ephemeral ? 'temporary' : 'saved'
+      : knownSession === undefined ? 'unknown' : knownSession.ephemeral === true ? 'temporary' : 'saved';
   const { controller, leaseReady } = useActiveController(sessionId, selectedAgentId, persistenceHint);
 
   const initialBindingIntentRef = useRef({ model: initialOptionsRef.current.model, thinking: initialOptionsRef.current.thinking });
@@ -5683,6 +5686,7 @@ boundExecution,
             contextUsage={composerContextUsage}
             sessionUsage={usage}
             sessionUsageError={usageError}
+            sessionEphemeral={state.session?.ephemeral === true || persistenceHint === 'temporary'}
             workspaceId={profileWorkspaceId}
             agentProfileCatalogMode={agentProfileCatalogMode}
             attachments={queueEdit?.attachments ?? attachments}
@@ -5824,7 +5828,13 @@ boundExecution,
       pushToast({ tone: 'error', text: error instanceof Error ? error.message : String(error) });
     });
   }, [client, sessionId, queryClient, controller]);
-  const handleRefreshSessionSaved = useCallback(() => { void controller?.refreshSession(); }, [controller]);
+  const handleRefreshSessionSaved = useCallback((saved: Session) => {
+    setSavedEphemeralSessionId(saved.id);
+    queryClient.setQueryData(['session', saved.id], saved);
+    controller?.setEphemeralHint?.(false);
+    controller?.handleSessionRecord?.(saved, { authoritative: true });
+    void controller?.refreshSession();
+  }, [controller, queryClient]);
   const isPrivateBusy = pendingPrivacy.has(sessionId);
   const forkLaunchBusy = forkingSession || branchPending || sideQuestionPending;
   const deliveryPending = deliveryChangedInTurn && state.busy;

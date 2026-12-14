@@ -1362,4 +1362,54 @@ describe('manual compaction progress', () => {
       await act(async () => { root.unmount(); });
     }
   });
+
+  it('skips persistent session accounting polls on ephemeral sessions and displays live usage cleanly (U1)', async () => {
+    const readAccounting = vi.fn();
+    canonicalMocks.connection = {
+      spaceKey: 'main',
+      scopeId: 'local',
+      client: {
+        klient: {
+          rest: { sessionUsageAccounting: readAccounting },
+          events: { on: () => ({ dispose: () => {} }) },
+        },
+      },
+    };
+    const rawContainer = document.createElement('div');
+    document.body.append(rawContainer);
+    containers.push(rawContainer);
+    const root = createRoot(rawContainer);
+    const container = withPortalQueries(rawContainer);
+    try {
+      await act(async () => {
+        root.render(
+          <I18nProvider>
+            <MemoryRouter>
+              <ContextMeter
+                used={24_000}
+                limit={200_000}
+                usageScope="session"
+                sessionId="session_ephemeral"
+                sessionEphemeral
+                usage={{
+                  input_tokens: 9_000,
+                  output_tokens: 2_000,
+                  cache_read_tokens: 1_000,
+                  cache_creation_tokens: 500,
+                  total_cost_usd: 0.02,
+                }}
+              />
+            </MemoryRouter>
+          </I18nProvider>,
+        );
+      });
+      await act(async () => { container.querySelector<HTMLButtonElement>('[data-context-meter]')!.click(); });
+      expect(readAccounting).not.toHaveBeenCalled();
+      expect(container.querySelector('[data-context-usage]')).not.toBeNull();
+      expect(container.querySelector('[data-context-usage-error]')).toBeNull();
+      expect(container.querySelector('[data-context-usage-status="partial"]')).toBeNull();
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
+  });
 });

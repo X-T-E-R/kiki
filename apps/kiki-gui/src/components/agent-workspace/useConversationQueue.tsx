@@ -187,7 +187,7 @@ export function useConversationQueue(
         <TranscriptDetailProvider controller={controller ?? undefined} loads={state.detailLoads} contentRefs={state.contentRefs}
           sessionId={sessionId} agentId={agentId}>
         <QueueStrip
-          items={queuedItems} projection={queueProjection} onSendNow={handleSendNowQueued} onRemove={cancelQueued}
+          items={queuedItems} projection={queueProjection} onSendNow={handleSendNowQueued} onRemove={(promptId) => { void cancelQueued(promptId); }}
           onRemoveAttachment={handleRemoveQueuedAttachment} onEdit={handleStartQueueEdit}
           onMove={handleMoveQueued} onChangeTiming={handleQueuedTiming}
           modelSwitches={modelSwitches.switches}

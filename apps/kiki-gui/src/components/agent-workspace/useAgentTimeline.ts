@@ -141,7 +141,12 @@ export interface AgentTimelineActions {
     answers: Parameters<SessionController['answerQuestion']>[1],
   ) => Promise<void>;
   readonly dismissQuestion: (questionId: string) => Promise<void>;
-  readonly cancelQueued: (promptId: string) => Promise<void>;
+  /**
+   * Abort a queued prompt. Resolves `true` when aborted, `false` when already
+   * started/removed from the queue, or `undefined` when the request failed
+   * (with an error toast already emitted).
+   */
+  readonly cancelQueued: (promptId: string) => Promise<boolean | undefined>;
   readonly revealLatest: () => void;
   readonly jumpToSpawn: (() => void) | undefined;
 }
@@ -386,14 +391,15 @@ export function useAgentTimeline(
     [controller],
   );
   const cancelQueued = useCallback(
-    async (promptId: string): Promise<void> => {
-      if (controller === null) return;
+    async (promptId: string): Promise<boolean | undefined> => {
+      if (controller === null) return false;
       const abort =
         agentId === MAIN_AGENT_ID
           ? controller.abortPrompt(promptId)
           : controller.abortPrompt(promptId, agentId);
       try {
-        await abort;
+        const aborted = await abort;
+        return aborted !== false;
       } catch (error: unknown) {
         pushToast({
           tone: 'error',
@@ -401,6 +407,7 @@ export function useAgentTimeline(
             detail: error instanceof Error ? error.message : String(error),
           }),
         });
+        return undefined;
       }
     },
     [controller, agentId, t],

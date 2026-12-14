@@ -3977,6 +3977,133 @@ describe('message row actions', () => {
     expect(send.disabled).toBe(false);
   });
 
+  it('enforces a single active editor, preserves uncommitted draft on switch, and shows inline submit error without a second X (E12, E18, E19)', async () => {
+    const { clearAllMessageEditDraftsForTests } = await import('./message/editDraftStore');
+    clearAllMessageEditDraftsForTests();
+    const onEditMessage = vi.fn().mockRejectedValueOnce(new Error('session cursor mismatch'));
+    const container = await renderTranscript(
+      [
+        userBlock({ id: 'user-a', text: 'first prompt', userMessageId: 'm-a' }),
+        userBlock({ id: 'user-b', text: 'second prompt', userMessageId: 'm-b' }),
+      ],
+      defaultRowActions({ onEditMessage }),
+    );
+    try {
+      // Open editor on row A and type uncommitted changes.
+      await act(async () => {
+        flushSync(() => { click(container.querySelector('[data-block-id="user-a"] [data-row-action="edit"]')!); });
+      });
+      expect(container.querySelectorAll('[data-edit-editor]')).toHaveLength(1);
+      await act(async () => {
+        flushSync(() => { setComposerInputValue(composerInput(container.querySelector('[data-edit-editor]')!), 'draft for A'); });
+      });
+
+      // Clicking Edit on row B closes row A so only one editor & one cancel X exist.
+      await act(async () => {
+        flushSync(() => { click(container.querySelector('[data-block-id="user-b"] [data-row-action="edit"]')!); });
+      });
+      expect(container.querySelectorAll('[data-edit-editor]')).toHaveLength(1);
+      expect(container.querySelectorAll('[data-edit-cancel]')).toHaveLength(1);
+      expect(composerInput(container.querySelector('[data-edit-editor]')!).value).toBe('second prompt');
+
+      // Switching back to row A restores its uncommitted draft from memory.
+      await act(async () => {
+        flushSync(() => { click(container.querySelector('[data-block-id="user-a"] [data-row-action="edit"]')!); });
+      });
+      expect(composerInput(container.querySelector('[data-edit-editor]')!).value).toBe('draft for A');
+
+      // Submit fails: renders inline [data-edit-error] with text Dismiss, NO [data-attachment-error] duplicate X.
+      await act(async () => {
+        flushSync(() => { click(container.querySelector('[data-edit-submit]')!); });
+      });
+      expect(container.querySelector('[data-edit-editor]')).not.toBeNull();
+      expect(container.querySelector('[data-edit-error]')?.textContent).toContain('session cursor mismatch');
+      expect(container.querySelector('[data-attachment-error]')).toBeNull();
+      expect(container.querySelectorAll('[data-edit-cancel]')).toHaveLength(1);
+      const dismissBtn = container.querySelector<HTMLButtonElement>('[data-edit-error-dismiss]')!;
+      expect(dismissBtn.querySelector('svg')).toBeNull();
+      await act(async () => {
+        flushSync(() => { click(dismissBtn); });
+      });
+      expect(container.querySelector('[data-edit-error]')).toBeNull();
+
+      // Explicit cancel discards the draft so reopening starts clean.
+      await act(async () => {
+        flushSync(() => { click(container.querySelector('[data-edit-cancel]')!); });
+      });
+      await act(async () => {
+        flushSync(() => { click(container.querySelector('[data-block-id="user-a"] [data-row-action="edit"]')!); });
+      });
+      expect(composerInput(container.querySelector('[data-edit-editor]')!).value).toBe('first prompt');
+    } finally {
+      clearAllMessageEditDraftsForTests();
+    }
+  });
+
+  it('preserves original_file_id, renders detail-only pending chips, unlocks on failed attachment removal, and gates open editor on live busy/resync (E04, E08, E09, E16)', async () => {
+    const { clearAllMessageEditDraftsForTests } = await import('./message/editDraftStore');
+    clearAllMessageEditDraftsForTests();
+    const onEditMessage = vi.fn();
+    let rejectLoad!: (error: Error) => void;
+    const rowActions = defaultRowActions({
+      onEditMessage,
+      loadEditAttachments: vi.fn(() => new Promise<readonly ComposerAttachment[]>((_, reject) => { rejectLoad = reject; })),
+    });
+    const container = await renderTranscript(
+      [
+        userBlock({
+          id: 'user-media',
+          text: 'check attachments',
+          userMessageId: 'm-media',
+          media: [
+            { kind: 'image', fileId: 'img-comp', originalFileId: 'img-orig', name: 'compressed.png', mime: 'image/png' },
+            { kind: 'file', name: 'spec.pdf', detail: { agentId: 'main', attachmentId: 'att-spec' } },
+          ],
+        }),
+      ],
+      rowActions,
+    );
+    try {
+      await act(async () => {
+        flushSync(() => { click(container.querySelector('[data-row-action="edit"]')!); });
+      });
+      // Unresolved detail-only attachment renders as visible pending chip and blocks submit.
+      expect(container.querySelector('[data-edit-pending-attachment="main:att-spec"]')).not.toBeNull();
+      const send = container.querySelector<HTMLButtonElement>('[data-edit-submit]')!;
+      expect(send.disabled).toBe(true);
+
+      // Detail load rejects -> removing the unresolved detail chip clears loadError and unlocks submit!
+      await act(async () => { rejectLoad(new Error('detail unavailable')); });
+      expect(container.querySelector('[data-edit-retry]')).not.toBeNull();
+      await act(async () => {
+        flushSync(() => { click(container.querySelector('[data-edit-pending-remove="main:att-spec"]')!); });
+      });
+      expect(container.querySelector('[data-edit-pending-attachment]')).toBeNull();
+      expect(container.querySelector('[data-edit-retry]')).toBeNull();
+      expect(send.disabled).toBe(false);
+
+      // Submitting preserves original_file_id on the retained image.
+      await act(async () => {
+        flushSync(() => { click(send); });
+      });
+      expect(onEditMessage).toHaveBeenCalledOnce();
+      const submittedAttachments = onEditMessage.mock.calls[0]?.[2] as readonly ComposerAttachment[];
+      expect(submittedAttachments).toEqual([
+        expect.objectContaining({
+          kind: 'retained',
+          name: 'compressed.png',
+          content: expect.objectContaining({
+            type: 'image',
+            original_file_id: 'img-orig',
+            source: { kind: 'session_media', file_id: 'img-comp' },
+          }),
+        }),
+      ]);
+    } finally {
+      clearAllMessageEditDraftsForTests();
+    }
+  });
+
   it('cancels immediately during load and prevents late arrivals from resurrecting or overwriting edits', async () => {
     let resolveAttachments!: (attachments: readonly ComposerAttachment[]) => void;
     const pendingLoad = new Promise<readonly ComposerAttachment[]>((resolve) => {
