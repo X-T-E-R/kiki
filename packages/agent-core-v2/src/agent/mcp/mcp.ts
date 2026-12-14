@@ -57,6 +57,8 @@ export interface IAgentMcpService {
   setMcpSessionOverride(input: McpSessionOverride): Promise<McpSessionCapability>;
   /** Refreshes effective contributions and tools/list on existing enabled clients without reconnecting them. Explicit off and plugin admission rules remain in force. */
   refreshCapabilities(): Promise<void>;
+  /** Reuses one resolved registry catalog across reads within a single rebuild pass unless invalidated. */
+  withCapabilityCatalogCache?<T>(fn: (invalidate: () => void) => Promise<T>): Promise<T>;
   onStatusChange(listener: (entry: McpServerEntry) => void): IDisposable;
 }
 

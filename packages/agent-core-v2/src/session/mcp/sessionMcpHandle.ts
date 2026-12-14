@@ -1,5 +1,6 @@
 import { createDecorator, type ServiceIdentifier } from '#/_base/di/instantiation';
 import type { ScopeSeed } from '#/_base/di/scope';
+import type { Event } from '#/_base/event';
 import type { McpConnectionView, McpServerEntry } from '#/mcpCore/connection-manager';
 import type { McpServerConfig } from '#/mcpCore/config-schema';
 
@@ -14,6 +15,7 @@ export interface ISessionMcpHandle {
   readonly ready: Promise<void>;
   readonly connectionManager: McpConnectionView;
   readonly selection?: SessionMcpSelection;
+  readonly onDidConfigChange?: Event<unknown>;
   isBaselineServer(name: string): boolean;
   admitCurrentServers?(): ReadonlySet<string>;
   setServerEnabled?(runtimeName: string, enabled: boolean): boolean;

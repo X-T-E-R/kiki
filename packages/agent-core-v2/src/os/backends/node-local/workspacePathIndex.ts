@@ -214,26 +214,124 @@ function deleteEntry(table: PathTable, key: string): WorkspacePathEntry | undefi
   return removed;
 }
 
-function applyEntryMutation(
+interface PathMutationInput {
+  readonly key: string;
+  readonly display?: string;
+  readonly entry: WorkspacePathEntry | undefined;
+}
+
+function deduplicateDirectoryPrefixes(keys: Iterable<string>): readonly string[] {
+  const raw: string[] = [];
+  for (const key of keys) raw.push(`${key}/`);
+  if (raw.length <= 1) return raw;
+  raw.sort(comparePathCodeUnits);
+  const prefixes: string[] = [];
+  for (const prefix of raw) {
+    const prev = prefixes.at(-1);
+    if (prev !== undefined && prefix.startsWith(prev)) continue;
+    prefixes.push(prefix);
+  }
+  return prefixes;
+}
+
+function matchesAnyDeletedDir(key: string, deletedDirs: ReadonlySet<string>): boolean {
+  let slash = key.indexOf('/');
+  while (slash !== -1) {
+    if (deletedDirs.has(key.slice(0, slash))) return true;
+    slash = key.indexOf('/', slash + 1);
+  }
+  return false;
+}
+
+function deleteDirectorySubtrees(
   table: PathTable,
-  key: string,
-  entry: WorkspacePathEntry | undefined,
+  dirKeys: ReadonlySet<string>,
   onRemovedChild?: (childPath: string) => void,
 ): void {
-  if (entry === undefined) {
-    deleteEntry(table, key);
-    if ((table.directoryCounts.get(key) ?? 0) > 0) {
-      const prefix = `${key}/`;
-      for (const existing of Array.from(table.byPath.keys())) {
-        if (existing.startsWith(prefix)) {
-          const removed = deleteEntry(table, existing);
-          if (removed !== undefined) onRemovedChild?.(removed.path);
-        }
+  if (dirKeys.size === 0) return;
+  const prefixes = deduplicateDirectoryPrefixes(dirKeys);
+  if (prefixes.length === 1) {
+    const prefix = prefixes[0]!;
+    for (const existing of table.byPath.keys()) {
+      if (existing.startsWith(prefix)) {
+        const removed = deleteEntry(table, existing);
+        if (removed !== undefined) onRemovedChild?.(removed.path);
       }
     }
     return;
   }
-  insertEntry(table, key, entry);
+  const deletedDirs = new Set<string>();
+  const rootSegments = new Set<string>();
+  let maxSlashes = 0;
+  for (const prefix of prefixes) {
+    const dirKey = prefix.slice(0, -1);
+    deletedDirs.add(dirKey);
+    const firstSlash = dirKey.indexOf('/');
+    rootSegments.add(firstSlash === -1 ? dirKey : dirKey.slice(0, firstSlash));
+    let slashes = 0;
+    for (let idx = firstSlash; idx !== -1; idx = dirKey.indexOf('/', idx + 1)) {
+      slashes += 1;
+    }
+    if (slashes > maxSlashes) maxSlashes = slashes;
+  }
+  for (const existing of table.byPath.keys()) {
+    const firstSlash = existing.indexOf('/');
+    if (firstSlash === -1) continue;
+    const firstSegment = existing.slice(0, firstSlash);
+    if (!rootSegments.has(firstSegment)) continue;
+    let matched = deletedDirs.has(firstSegment);
+    if (!matched && maxSlashes > 0) {
+      let slash = existing.indexOf('/', firstSlash + 1);
+      let depth = 1;
+      while (slash !== -1 && depth <= maxSlashes) {
+        if (deletedDirs.has(existing.slice(0, slash))) {
+          matched = true;
+          break;
+        }
+        slash = existing.indexOf('/', slash + 1);
+        depth += 1;
+      }
+    }
+    if (matched) {
+      const removed = deleteEntry(table, existing);
+      if (removed !== undefined) onRemovedChild?.(removed.path);
+    }
+  }
+}
+
+function applyEntryMutations(
+  table: PathTable,
+  mutations: readonly PathMutationInput[],
+  onRemovedChild?: (childPath: string) => void,
+  onApplied?: (mutation: PathMutationInput) => void,
+): void {
+  const pendingDirDeletes = new Set<string>();
+  const flushPendingDirDeletes = (): void => {
+    if (pendingDirDeletes.size === 0) return;
+    deleteDirectorySubtrees(table, pendingDirDeletes, onRemovedChild);
+    pendingDirDeletes.clear();
+  };
+  for (const mutation of mutations) {
+    const { key, entry } = mutation;
+    if (entry === undefined) {
+      deleteEntry(table, key);
+      if ((table.directoryCounts.get(key) ?? 0) > 0) {
+        pendingDirDeletes.add(key);
+      }
+      onApplied?.(mutation);
+      continue;
+    }
+    if (pendingDirDeletes.size > 0 && (pendingDirDeletes.has(key) || matchesAnyDeletedDir(key, pendingDirDeletes))) {
+      flushPendingDirDeletes();
+    }
+    if (entry.kind === 'file' && (table.directoryCounts.get(key) ?? 0) > 0) {
+      pendingDirDeletes.add(key);
+      flushPendingDirDeletes();
+    }
+    insertEntry(table, key, entry);
+    onApplied?.(mutation);
+  }
+  flushPendingDirDeletes();
 }
 
 export class WorkspacePathIndex {
@@ -558,27 +656,150 @@ export class WorkspacePathIndex {
     this.watcherPending.clear();
     const previous = this.watcherDrain ?? Promise.resolve();
     const drain = previous.then(async () => {
-      if (this.disposed || this.networkRoot || this.rootDeleted) return;
-      let cursor = 0;
-      const workerCount = Math.min(MAX_CONCURRENT_WATCHER_UPDATES, batch.length);
-      const workers = Array.from({ length: workerCount }, async () => {
-        while (
-          cursor < batch.length
-          && !this.disposed
-          && !this.networkRoot
-          && !this.rootDeleted
-          && !this.reconcileQueued
-          && this.timer === undefined
-        ) {
-          const nextPath = batch[cursor++];
-          if (nextPath !== undefined) await this.applyMutation(nextPath, false);
-        }
-      });
-      await Promise.all(workers);
+      if (this.disposed || this.networkRoot || this.rootDeleted || this.reconcileQueued || this.timer !== undefined) return;
+      await this.applyWatcherBatch(batch);
     }).finally(() => {
       if (this.watcherDrain === drain) this.watcherDrain = undefined;
     });
     this.watcherDrain = drain;
+  }
+
+  private async applyWatcherBatch(batch: readonly string[]): Promise<void> {
+    if (!this.started || this.disposed || this.networkRoot || this.rootDeleted) return;
+    interface PreparedWatcherItem {
+      readonly seq: number;
+      readonly key: string;
+      readonly local: string;
+      readonly previous: Promise<void>;
+      epoch: number;
+      display: string;
+      entry: WorkspacePathEntry | undefined;
+      resolved: boolean;
+    }
+    const byKey = new Map<string, string>();
+    for (const fullPath of batch) {
+      const resolvedPath = resolve(fullPath);
+      const local = relative(this.root, resolvedPath).replaceAll('\\', '/');
+      if (local === '..' || local.startsWith('../') || isAbsolute(local)) continue;
+      if (local.split('/').some(isAlwaysIgnoredPathSegment)) continue;
+      if (local === '' || ['.gitignore', '.ignore', '.rgignore'].includes(basename(local).toLowerCase())) {
+        this.invalidate();
+        return;
+      }
+      byKey.set(pathIdentity(local), local);
+    }
+    if (byKey.size === 0) return;
+    const entryScan = this.activeScan;
+    if (this.overflowed) {
+      if (entryScan !== undefined) entryScan.fidelityLost = true;
+      return;
+    }
+    const items: PreparedWatcherItem[] = [];
+    for (const [key, local] of byKey) {
+      const seq = ++this.mutationSeq;
+      const display = this.byPath.get(key)?.path ?? local;
+      this.trigram?.dirty(display);
+      if (entryScan !== undefined && !entryScan.fidelityLost && seq > entryScan.startSeq) {
+        if (!entryScan.trackedKeys.has(key)) {
+          if (entryScan.trackedKeys.size >= this.maxScanRetainedMutations) {
+            this.loseScanFidelity(entryScan);
+          } else {
+            entryScan.trackedKeys.add(key);
+          }
+        }
+      }
+      items.push({
+        seq,
+        key,
+        local,
+        previous: this.pathUpdates.get(key) ?? Promise.resolve(),
+        epoch: this.revision,
+        display,
+        entry: undefined,
+        resolved: false,
+      });
+    }
+    let batchUpdate!: Promise<void>;
+    batchUpdate = (async () => {
+      let cursor = 0;
+      const workerCount = Math.min(MAX_CONCURRENT_WATCHER_UPDATES, items.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (
+          cursor < items.length
+          && !this.disposed
+          && !this.networkRoot
+          && !this.rootDeleted
+          && !this.overflowed
+          && !this.reconcileQueued
+          && this.timer === undefined
+        ) {
+          const item = items[cursor++]!;
+          await item.previous;
+          if (this.disposed || this.overflowed) return;
+          const scanAtStart = this.activeScan;
+          const trackingForScan = scanAtStart !== undefined && !scanAtStart.fidelityLost && item.seq > scanAtStart.startSeq;
+          if (!this.hasBaseSnapshot && !trackingForScan) {
+            if (scanAtStart === undefined) this.invalidate();
+            continue;
+          }
+          const epoch = this.revision;
+          const display = this.byPath.get(item.key)?.path ?? item.local;
+          const entry = await this.cpu.request<WorkspacePathEntry | undefined>(
+            { type: 'workspace.path', root: this.root, path: resolve(this.root, display) },
+            { signal: this.controller.signal, timeoutMs: 30_000, priority: 'low' },
+          );
+          item.epoch = epoch;
+          item.display = display;
+          item.entry = entry;
+          item.resolved = true;
+        }
+      });
+      await Promise.all(workers);
+      if (this.disposed || this.overflowed) return;
+      const liveItems: Array<{ readonly key: string; readonly display: string; readonly entry: WorkspacePathEntry | undefined }> = [];
+      for (const item of items) {
+        if (!item.resolved) continue;
+        if (item.epoch !== this.revision || item.seq <= this.committedScanStartSeq) continue;
+        if (item.entry?.kind === 'directory') {
+          const old = this.byPath.get(item.key);
+          if (!this.hasBaseSnapshot || old?.kind !== 'directory' || old.ino !== item.entry.ino) {
+            this.invalidate();
+            return;
+          }
+          continue;
+        }
+        const currentScan = this.activeScan;
+        if (currentScan !== undefined && currentScan.revision === item.epoch && item.seq > currentScan.startSeq) {
+          if (currentScan.fidelityLost) continue;
+          if (!currentScan.retained.has(item.key) && currentScan.retained.size >= this.maxScanRetainedMutations) {
+            this.loseScanFidelity(currentScan);
+            continue;
+          }
+          currentScan.retained.set(item.key, { seq: item.seq, key: item.key, entry: item.entry });
+        }
+        if (!this.hasBaseSnapshot) continue;
+        if (item.entry === undefined && !this.byPath.has(item.key) && (this.directoryCounts.get(item.key) ?? 0) === 0) {
+          if (this.pathUpdates.get(item.key) === batchUpdate) {
+            this.trigram?.dirtyPaths.delete(item.display);
+          }
+          continue;
+        }
+        liveItems.push({ key: item.key, display: item.display, entry: item.entry });
+      }
+      if (liveItems.length > 0) {
+        this.applyLiveMutations(liveItems);
+      }
+    })().catch(error => {
+      if (!this.disposed) { this.error = error; this.invalidate(); }
+    }).finally(() => {
+      for (const item of items) {
+        if (this.pathUpdates.get(item.key) === batchUpdate) this.pathUpdates.delete(item.key);
+      }
+    });
+    for (const item of items) {
+      this.pathUpdates.set(item.key, batchUpdate);
+    }
+    await batchUpdate;
   }
 
   invalidate(): void {
@@ -601,6 +822,12 @@ export class WorkspacePathIndex {
     if (entry === undefined && !this.byPath.has(key) && (this.directoryCounts.get(key) ?? 0) === 0) {
       return;
     }
+    this.applyLiveMutations([{ key, display, entry }]);
+  }
+
+  private applyLiveMutations(
+    items: readonly { readonly key: string; readonly display: string; readonly entry: WorkspacePathEntry | undefined }[],
+  ): void {
     const table: PathTable = {
       prepared: this.prepared,
       byPath: this.byPath,
@@ -608,15 +835,22 @@ export class WorkspacePathIndex {
       sortedBase: this.sortedBase,
       liveInserted: this.liveInserted,
     };
-    applyEntryMutation(table, key, entry, childPath => {
-      this.trigram?.dirty(childPath);
-      this.pendingTrigramPatches.set(childPath, undefined);
-    });
+    applyEntryMutations(
+      table,
+      items,
+      childPath => {
+        this.trigram?.dirty(childPath);
+        this.pendingTrigramPatches.set(childPath, undefined);
+      },
+      mutation => {
+        const display = mutation.display ?? mutation.key;
+        if (!this.overflowed) this.trigram?.dirty(mutation.entry?.path ?? display);
+        this.pendingTrigramPatches.set(display, mutation.entry);
+      },
+    );
     this.snapshotDirty = true;
     this.globCache.clear();
     this.fuzzyCache.clear();
-    if (!this.overflowed) this.trigram?.dirty(entry?.path ?? display);
-    this.pendingTrigramPatches.set(display, entry);
     this.schedulePublish();
   }
 
@@ -869,9 +1103,7 @@ export class WorkspacePathIndex {
         const replayed = scan.retained.size > 0;
         if (replayed) {
           const records = [...scan.retained.values()].toSorted((left, right) => left.seq - right.seq);
-          for (const record of records) {
-            applyEntryMutation(nextTable, record.key, record.entry);
-          }
+          applyEntryMutations(nextTable, records);
         }
         let dirtyPaths: ReadonlySet<string> | undefined = this.trigram?.dirtyPaths;
         if (this.pendingTrigramPatches.size > 0) {

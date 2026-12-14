@@ -2301,13 +2301,9 @@ describe('SessionManager controller retirement', () => {
       }
 
       await (manager as unknown as { evictOne(): Promise<void> }).evictOne();
-      expect(unloaded).toEqual(['polled-idle']);
-      expect(manager.get('polled-idle')).toBeUndefined();
-      expect(manager.get('untouched-idle')).toBeDefined();
-      expect(manager.get('active-during-poll')).toBeDefined();
-
-      await (manager as unknown as { evictOne(): Promise<void> }).evictOne();
       expect(unloaded).toEqual(['polled-idle', 'untouched-idle']);
+      expect(manager.get('polled-idle')).toBeUndefined();
+      expect(manager.get('untouched-idle')).toBeUndefined();
       expect(manager.get('active-during-poll')).toBeDefined();
 
       await (manager as unknown as { evictOne(): Promise<void> }).evictOne();
@@ -2460,6 +2456,247 @@ describe('SessionManager controller retirement', () => {
       await pin?.dispose();
     } finally {
       memSpy.mockRestore();
+      await manager.dispose();
+    }
+  });
+
+  it('drains all eligible TTL-expired idle sessions in one sweep while preserving pinned, busy, pending-interaction, unexpired, and checkpoint-failed sessions', async () => {
+    vi.useFakeTimers();
+    const GiB = 1024 ** 3;
+    const didCreate = new Emitter<SessionCreatedEvent>();
+    const didClose = new Emitter<SessionClosedEvent>();
+    const unloaded: string[] = [];
+    const ids = [
+      'exp-1',
+      'exp-2',
+      'exp-pinned',
+      'exp-busy',
+      'exp-pending',
+      'exp-ckpt-fail',
+      'exp-3',
+      'exp-4',
+      'exp-5',
+      'fresh-idle',
+    ];
+    let index = 0;
+    const service = {
+      onWillCreateSession: Event.None,
+      onDidCreateSession: didCreate.event,
+      onWillCloseSession: Event.None,
+      onDidCloseSession: didClose.event,
+      onDidArchiveSession: Event.None,
+      onDidForkSession: Event.None,
+      create: async () => {
+        const id = ids[index++]!;
+        const emitter = new Emitter<void>();
+        const handle = {
+          id,
+          accessor: {
+            get: () => ({
+              onDidChange: emitter.event,
+              state: () => ({
+                busy: id === 'exp-busy',
+                pendingInteraction: id === 'exp-pending' ? 'question' : 'none',
+              }),
+            }),
+          },
+        } as unknown as ISessionScopeHandle;
+        didCreate.fire({ sessionId: id, handle, source: 'startup' });
+        return handle;
+      },
+      resume: async (sessionId: string) => {
+        const handle = { id: sessionId } as unknown as ISessionScopeHandle;
+        didCreate.fire({ sessionId, handle, source: 'resume' });
+        return handle;
+      },
+      unload: async (sessionId: string, canCommit?: () => boolean) => {
+        if (sessionId === 'exp-ckpt-fail') return false;
+        if (canCommit?.() === false) return false;
+        unloaded.push(sessionId);
+        didClose.fire({ sessionId, reason: 'evict' });
+        return true;
+      },
+      dispose: () => {},
+    } as unknown as SessionLifecycleService;
+    const workspace = {
+      id: 'workspace-1',
+      program: { sessionControllerGeneration: 'generation-1', createSessionController: () => service },
+    } as unknown as WorkspaceInstance;
+    const manager = new SessionManager(
+      { acquire: async () => ({ instance: workspace, dispose: () => {} }), get: () => workspace } as unknown as IWorkspaceInstanceManager,
+      { get: async () => ({ workspaceId: workspace.id, cwd: '/workspace' }) } as unknown as ISessionIndex,
+      {
+        ready: Promise.resolve(),
+        get: () => ({ idleTtlMs: 600_000, minIdleMs: 60_000, maxLiveSessions: 24, maxResidentHeapBytes: 4 * GiB, sweepIntervalMs: 3_600_000 }),
+      } as never,
+      { enabled: () => true } as never,
+    );
+    try {
+      for (let i = 0; i < ids.length - 1; i += 1) {
+        await manager.create({ workDir: '/workspace' });
+        vi.advanceTimersByTime(1_000);
+      }
+      const pin = await manager.acquireLive('exp-pinned', 'pinned-call');
+      expect(pin).toBeDefined();
+
+      vi.advanceTimersByTime(550_000);
+      await manager.create({ workDir: '/workspace' });
+      vi.advanceTimersByTime(60_000);
+
+      await (manager as unknown as { evictOne(): Promise<void> }).evictOne();
+
+      expect(unloaded).toEqual(['exp-1', 'exp-2', 'exp-3', 'exp-4', 'exp-5']);
+      expect(manager.get('exp-1')).toBeUndefined();
+      expect(manager.get('exp-5')).toBeUndefined();
+      expect(manager.get('exp-pinned')).toBeDefined();
+      expect(manager.get('exp-busy')).toBeDefined();
+      expect(manager.get('exp-pending')).toBeDefined();
+      expect(manager.get('exp-ckpt-fail')).toBeDefined();
+      expect(manager.get('fresh-idle')).toBeDefined();
+
+      await pin?.dispose();
+    } finally {
+      vi.useRealTimers();
+      await manager.dispose();
+    }
+  });
+
+  it('bounds single-pass idle TTL draining by the per-sweep time budget and resumes remaining sessions on the next sweep', async () => {
+    vi.useFakeTimers();
+    const GiB = 1024 ** 3;
+    const didCreate = new Emitter<SessionCreatedEvent>();
+    const didClose = new Emitter<SessionClosedEvent>();
+    const unloaded: string[] = [];
+    const ids = ['budget-1', 'budget-2', 'budget-3', 'budget-4'];
+    let index = 0;
+    let fakePerfNow = 10_000;
+    const perfSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakePerfNow);
+    const service = {
+      onWillCreateSession: Event.None,
+      onDidCreateSession: didCreate.event,
+      onWillCloseSession: Event.None,
+      onDidCloseSession: didClose.event,
+      onDidArchiveSession: Event.None,
+      onDidForkSession: Event.None,
+      create: async () => {
+        const id = ids[index++]!;
+        const handle = { id } as unknown as ISessionScopeHandle;
+        didCreate.fire({ sessionId: id, handle, source: 'startup' });
+        return handle;
+      },
+      resume: async (sessionId: string) => {
+        const handle = { id: sessionId } as unknown as ISessionScopeHandle;
+        didCreate.fire({ sessionId, handle, source: 'resume' });
+        return handle;
+      },
+      unload: async (sessionId: string, canCommit?: () => boolean) => {
+        if (canCommit?.() === false) return false;
+        fakePerfNow += 1_100;
+        unloaded.push(sessionId);
+        didClose.fire({ sessionId, reason: 'evict' });
+        return true;
+      },
+      dispose: () => {},
+    } as unknown as SessionLifecycleService;
+    const workspace = {
+      id: 'workspace-1',
+      program: { sessionControllerGeneration: 'generation-1', createSessionController: () => service },
+    } as unknown as WorkspaceInstance;
+    const manager = new SessionManager(
+      { acquire: async () => ({ instance: workspace, dispose: () => {} }), get: () => workspace } as unknown as IWorkspaceInstanceManager,
+      { get: async () => ({ workspaceId: workspace.id, cwd: '/workspace' }) } as unknown as ISessionIndex,
+      {
+        ready: Promise.resolve(),
+        get: () => ({ idleTtlMs: 600_000, minIdleMs: 60_000, maxLiveSessions: 24, maxResidentHeapBytes: 4 * GiB, sweepIntervalMs: 3_600_000 }),
+      } as never,
+      { enabled: () => true } as never,
+    );
+    try {
+      for (let i = 0; i < ids.length; i += 1) {
+        await manager.create({ workDir: '/workspace' });
+        vi.advanceTimersByTime(1_000);
+      }
+      vi.advanceTimersByTime(610_000);
+
+      await (manager as unknown as { evictOne(): Promise<void> }).evictOne();
+      expect(unloaded).toEqual(['budget-1', 'budget-2']);
+      expect(manager.get('budget-3')).toBeDefined();
+      expect(manager.get('budget-4')).toBeDefined();
+
+      await (manager as unknown as { evictOne(): Promise<void> }).evictOne();
+      expect(unloaded).toEqual(['budget-1', 'budget-2', 'budget-3', 'budget-4']);
+      expect(manager.get('budget-3')).toBeUndefined();
+      expect(manager.get('budget-4')).toBeUndefined();
+    } finally {
+      perfSpy.mockRestore();
+      vi.useRealTimers();
+      await manager.dispose();
+    }
+  });
+
+  it('enforces the per-sweep time budget and yields between consecutive failed eviction attempts', async () => {
+    vi.useFakeTimers();
+    const GiB = 1024 ** 3;
+    const didCreate = new Emitter<SessionCreatedEvent>();
+    const didClose = new Emitter<SessionClosedEvent>();
+    const attempts: string[] = [];
+    const ids = ['fail-1', 'fail-2', 'fail-3', 'fail-4'];
+    let index = 0;
+    let fakePerfNow = 20_000;
+    const perfSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakePerfNow);
+    const service = {
+      onWillCreateSession: Event.None,
+      onDidCreateSession: didCreate.event,
+      onWillCloseSession: Event.None,
+      onDidCloseSession: didClose.event,
+      onDidArchiveSession: Event.None,
+      onDidForkSession: Event.None,
+      create: async () => {
+        const id = ids[index++]!;
+        const handle = { id } as unknown as ISessionScopeHandle;
+        didCreate.fire({ sessionId: id, handle, source: 'startup' });
+        return handle;
+      },
+      resume: async (sessionId: string) => {
+        const handle = { id: sessionId } as unknown as ISessionScopeHandle;
+        didCreate.fire({ sessionId, handle, source: 'resume' });
+        return handle;
+      },
+      unload: async (sessionId: string) => {
+        attempts.push(sessionId);
+        fakePerfNow += 1_100;
+        return false;
+      },
+      dispose: () => {},
+    } as unknown as SessionLifecycleService;
+    const workspace = {
+      id: 'workspace-1',
+      program: { sessionControllerGeneration: 'generation-1', createSessionController: () => service },
+    } as unknown as WorkspaceInstance;
+    const manager = new SessionManager(
+      { acquire: async () => ({ instance: workspace, dispose: () => {} }), get: () => workspace } as unknown as IWorkspaceInstanceManager,
+      { get: async () => ({ workspaceId: workspace.id, cwd: '/workspace' }) } as unknown as ISessionIndex,
+      {
+        ready: Promise.resolve(),
+        get: () => ({ idleTtlMs: 600_000, minIdleMs: 60_000, maxLiveSessions: 24, maxResidentHeapBytes: 4 * GiB, sweepIntervalMs: 3_600_000 }),
+      } as never,
+      { enabled: () => true } as never,
+    );
+    try {
+      for (let i = 0; i < ids.length; i += 1) {
+        await manager.create({ workDir: '/workspace' });
+        vi.advanceTimersByTime(1_000);
+      }
+      vi.advanceTimersByTime(610_000);
+
+      await (manager as unknown as { evictOne(): Promise<void> }).evictOne();
+      expect(attempts).toEqual(['fail-1', 'fail-2']);
+      for (const id of ids) {
+        expect(manager.get(id)).toBeDefined();
+      }
+    } finally {
+      perfSpy.mockRestore();
+      vi.useRealTimers();
       await manager.dispose();
     }
   });

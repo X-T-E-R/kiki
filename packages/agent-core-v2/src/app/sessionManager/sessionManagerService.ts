@@ -1,5 +1,6 @@
 
 import { freemem, totalmem } from 'node:os';
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 
 import { DisposableStore, toDisposable, type IDisposable } from '#/_base/di/lifecycle';
 import { isPromiseLike } from '#/_base/lifecycle/disposer';
@@ -102,6 +103,8 @@ export interface HostMemoryProbe {
   readonly totalBytes: () => number;
 }
 
+const IDLE_TTL_SWEEP_BUDGET_MS = 2_000;
+
 export class SessionManager implements ISessionManager {
   declare readonly _serviceBrand: undefined;
   private readonly sessions = new Map<string, ISessionScopeHandle>();
@@ -118,6 +121,7 @@ export class SessionManager implements ISessionManager {
   private readonly closingWorkspaces = new Set<string>();
   private readonly residency = new Map<string, SessionResidencyEntry>();
   private evictionTimer: ReturnType<typeof setInterval> | undefined;
+  private evictionSweep: Promise<void> | undefined;
   private residencyReclaim: Promise<void> | undefined;
   private disposed = false;
   private activeRestores = 0;
@@ -762,7 +766,7 @@ export class SessionManager implements ISessionManager {
   async dispose(): Promise<void> {
     this.disposed = true;
     this.restoreDisposal.abort();
-    await Promise.allSettled([this.residencyReclaim, ...[...this.pendingResumes.values()].map(({ promise }) => promise)]);
+    await Promise.allSettled([this.residencyReclaim, this.evictionSweep, ...[...this.pendingResumes.values()].map(({ promise }) => promise)]);
     await this.configSubscription?.dispose();
     if (this.evictionTimer !== undefined) clearInterval(this.evictionTimer);
     for (const state of this.residency.values()) await state.activitySubscription?.dispose();
@@ -1175,25 +1179,60 @@ export class SessionManager implements ISessionManager {
   }
 
   private async evictOne(): Promise<void> {
-    if (!this.evictionEnabled()) return;
+    if (this.disposed || !this.evictionEnabled()) return;
+    if (this.evictionSweep !== undefined) return this.evictionSweep;
+    const sweep = this.runEvictionSweep().finally(() => {
+      if (this.evictionSweep === sweep) this.evictionSweep = undefined;
+    });
+    this.evictionSweep = sweep;
+    return sweep;
+  }
+
+  private async runEvictionSweep(): Promise<void> {
+    if (this.disposed || !this.evictionEnabled()) return;
     const config = this.residencyConfig();
     if (this.isUnderMemoryPressure(config)) {
       this.startResidencyReclaim(undefined, false);
       await this.residencyReclaim;
       return;
     }
-    const capacityPressure = this.sessions.size > config.maxLiveSessions;
-    const minimum = capacityPressure ? config.minIdleMs : config.idleTtlMs;
+    const deadline = performance.now() + IDLE_TTL_SWEEP_BUDGET_MS;
     const now = Date.now();
     const idleCandidates = [...this.residency.entries()]
       .filter(([id, entry]) => entry.pins === 0 && entry.idleSince !== undefined && this.sessions.has(id) && !this.isEphemeral(id))
       .toSorted((left, right) => left[1].lastAccess - right[1].lastAccess);
-    const agedCandidates = idleCandidates.filter(([, entry]) => now - entry.idleSince! >= minimum);
+    const expiredCandidates = idleCandidates.filter(([, entry]) => now - entry.idleSince! >= config.idleTtlMs);
+    const attempted = new Set<string>();
+    let evicted = 0;
+    for (const [sessionId] of expiredCandidates) {
+      if (this.disposed || !this.evictionEnabled()) return;
+      if (attempted.size > 0) {
+        if (performance.now() >= deadline) break;
+        await yieldToEventLoop();
+        if (this.disposed || !this.evictionEnabled()) return;
+        if (performance.now() >= deadline) break;
+      }
+      attempted.add(sessionId);
+      let unloaded = false;
+      try {
+        unloaded = await this.evictIfIdle(sessionId);
+      } catch (error) {
+        onUnexpectedError(error);
+      }
+      if (unloaded) evicted += 1;
+    }
+    if (evicted > 0 || this.disposed || !this.evictionEnabled()) return;
+    if (attempted.size > 0 && performance.now() >= deadline) return;
+    const capacityPressure = this.sessions.size > config.maxLiveSessions;
+    if (!capacityPressure) return;
+    const agedCandidates = idleCandidates.filter(([id, entry]) => !attempted.has(id) && now - entry.idleSince! >= config.minIdleMs);
     for (const [sessionId] of agedCandidates) {
+      attempted.add(sessionId);
       if (await this.evictIfIdle(sessionId)) return;
     }
-    if (capacityPressure && this.sessions.size > config.maxLiveSessions) {
+    if (this.sessions.size > config.maxLiveSessions) {
       for (const [sessionId] of idleCandidates) {
+        if (attempted.has(sessionId)) continue;
         if (await this.evictIfIdle(sessionId, { ignoreIdleTtl: true })) return;
       }
     }

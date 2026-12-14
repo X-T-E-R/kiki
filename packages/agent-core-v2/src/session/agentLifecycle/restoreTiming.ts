@@ -161,7 +161,13 @@ function restoreFailureDiagnostics(error: unknown): LogContext | undefined {
   return Object.keys(extra).length > 0 ? extra : undefined;
 }
 
-export async function timeRestorePhase<T>(log: ILogger | undefined, context: LogContext, phase: string, action: () => Promise<T>): Promise<T> {
+export async function timeRestorePhase<T>(
+  log: ILogger | undefined,
+  context: LogContext,
+  phase: string,
+  action: () => Promise<T>,
+  extra?: (result: T) => LogContext | undefined,
+): Promise<T> {
   throwIfRestoreAborted();
   const started = performance.now();
   const attempt = attempts.getStore();
@@ -170,14 +176,14 @@ export async function timeRestorePhase<T>(log: ILogger | undefined, context: Log
   const reportProgress = () => observers.getStore()?.({ phase: [...(attempt?.phases.values() ?? [phase])].at(-1) ?? phase,
     startedAt: new Date(attempt?.startedAt ?? Date.now()).toISOString(), elapsedMs: attempt === undefined ? Math.round(performance.now() - started) : Date.now() - attempt.startedAt });
   reportProgress();
-  const report = (status: string, extra?: LogContext) => log?.info('agent restore phase', { ...context, phase, status, elapsedMs: Math.round(performance.now() - started), ...extra });
+  const report = (status: string, details?: LogContext) => log?.info('agent restore phase', { ...context, phase, status, elapsedMs: Math.round(performance.now() - started), ...details });
   const pending = setTimeout(() => report('pending'), 1000);
   pending.unref?.();
   try {
     const promise = action();
     const result = attempt === undefined ? await promise : await awaitRestoreOperation(promise, attempt);
     throwIfRestoreAborted();
-    report('completed');
+    report('completed', extra?.(result));
     return result;
   } catch (error) {
     report('failed', restoreFailureDiagnostics(error));

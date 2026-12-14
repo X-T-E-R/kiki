@@ -580,4 +580,140 @@ describe('SqliteQueryStore', () => {
     await afterPageCorrupt.put('sessions', 'recovered-3', { id: 'recovered-3' });
     expect(await afterPageCorrupt.get('sessions', 'recovered-3')).toEqual({ id: 'recovered-3' });
   });
+
+  it('opens a healthy WAL index.sqlite and serves concurrent point reads without blocking on an external BEGIN IMMEDIATE lock', async () => {
+    const dbPath = join(home, 'cache', SQLITE_QUERY_STORE_SUBDIR, 'index.sqlite');
+    const seeded = open();
+    await seeded.put('sessions', 'k1', { id: 'k1', status: 'ready' });
+    await seeded.close();
+
+    const locker = new DatabaseSync(dbPath);
+    try {
+      locker.exec('PRAGMA busy_timeout=50; BEGIN IMMEDIATE');
+      const reader = open();
+      const startedAt = performance.now();
+      const row = await reader.get<{ id: string; status: string }>('sessions', 'k1');
+      const elapsedMs = performance.now() - startedAt;
+      expect(row).toEqual({ id: 'k1', status: 'ready' });
+      expect(elapsedMs).toBeLessThan(2_000);
+      await reader.close();
+      locker.exec('ROLLBACK');
+    } finally {
+      locker.close();
+    }
+  });
+
+  it('quarantines unrecognized foreign sqlite databases and unsupported schema versions while supporting concurrent first-time initialization', async () => {
+    const directory = join(home, 'cache', SQLITE_QUERY_STORE_SUBDIR);
+    const dbPath = join(directory, 'index.sqlite');
+    await mkdir(directory, { recursive: true });
+
+    const foreign = new DatabaseSync(dbPath);
+    try {
+      foreign.exec('CREATE TABLE unrelated_app (id INTEGER PRIMARY KEY, note TEXT)');
+      foreign.exec("INSERT INTO unrelated_app(id, note) VALUES (1, 'do-not-treat-as-empty')");
+    } finally {
+      foreign.close();
+    }
+
+    const workerForeign = new QueryStoreWorker(dbPath);
+    try {
+      expect(await workerForeign.request({ type: 'get', collection: 'sessions', keys: ['k1'] })).toEqual([]);
+    } finally {
+      await workerForeign.close(500).catch(() => undefined);
+    }
+    const filesAfterForeign = await readdir(directory);
+    const quarantinedForeign = filesAfterForeign.find((name) => name.startsWith('index.sqlite.corrupt-'));
+    expect(quarantinedForeign).toBeDefined();
+    const verifyQuarantined = new DatabaseSync(join(directory, quarantinedForeign!));
+    try {
+      expect(verifyQuarantined.prepare('SELECT note FROM unrelated_app WHERE id = 1').get()).toEqual({
+        note: 'do-not-treat-as-empty',
+      });
+    } finally {
+      verifyQuarantined.close();
+    }
+    const verifyRebuilt = new DatabaseSync(dbPath);
+    try {
+      expect(
+        verifyRebuilt.prepare("SELECT name FROM sqlite_master WHERE name = 'unrelated_app'").get(),
+      ).toBeUndefined();
+      expect(Number(verifyRebuilt.prepare('PRAGMA user_version').get()!['user_version'])).toBe(1);
+    } finally {
+      verifyRebuilt.close();
+    }
+
+    const unsupportedPath = join(directory, 'unsupported.sqlite');
+    const unsupported = new DatabaseSync(unsupportedPath);
+    try {
+      unsupported.exec('PRAGMA application_id = 1263620913; PRAGMA user_version = 99;');
+    } finally {
+      unsupported.close();
+    }
+    const workerUnsupported = new QueryStoreWorker(unsupportedPath);
+    try {
+      expect(await workerUnsupported.request({ type: 'get', collection: 'sessions', keys: ['k1'] })).toEqual([]);
+    } finally {
+      await workerUnsupported.close(500).catch(() => undefined);
+    }
+    const filesAfterUnsupported = await readdir(directory);
+    expect(filesAfterUnsupported.some((name) => name.startsWith('unsupported.sqlite.corrupt-'))).toBe(true);
+    const verifyVersion = new DatabaseSync(unsupportedPath);
+    try {
+      expect(Number(verifyVersion.prepare('PRAGMA user_version').get()!['user_version'])).toBe(1);
+    } finally {
+      verifyVersion.close();
+    }
+
+    await rm(dbPath, { force: true });
+    const first = open();
+    const second = open();
+    await Promise.all([
+      first.put('concurrent', 'a', { owner: 'first' }),
+      second.put('concurrent', 'b', { owner: 'second' }),
+    ]);
+    expect(await first.get('concurrent', 'b')).toEqual({ owner: 'second' });
+    expect(await second.get('concurrent', 'a')).toEqual({ owner: 'first' });
+  });
+
+  it('handles repeated concurrent first-time initialization across two QueryStoreWorkers without false quarantine', async () => {
+    const rounds = 20;
+    for (let round = 0; round < rounds; round += 1) {
+      const roundDir = join(home, `race-${round}`);
+      const dbPath = join(roundDir, 'index.sqlite');
+      const w1 = new QueryStoreWorker(dbPath);
+      const w2 = new QueryStoreWorker(dbPath);
+      try {
+        await Promise.all([
+          w1.request({
+            type: 'batch',
+            ops: [{ kind: 'put', collection: 'race', key: 'k1', value: { round, worker: 1 } }],
+          }),
+          w2.request({
+            type: 'batch',
+            ops: [{ kind: 'put', collection: 'race', key: 'k2', value: { round, worker: 2 } }],
+          }),
+        ]);
+        const [r1, r2] = await Promise.all([
+          w1.request({ type: 'get', collection: 'race', keys: ['k1', 'k2'] }),
+          w2.request({ type: 'get', collection: 'race', keys: ['k1', 'k2'] }),
+        ]);
+        expect(r1).toEqual([
+          ['k1', { round, worker: 1 }],
+          ['k2', { round, worker: 2 }],
+        ]);
+        expect(r2).toEqual([
+          ['k1', { round, worker: 1 }],
+          ['k2', { round, worker: 2 }],
+        ]);
+      } finally {
+        await Promise.all([
+          w1.close(1_000).catch(() => undefined),
+          w2.close(1_000).catch(() => undefined),
+        ]);
+      }
+      const files = await readdir(roundDir);
+      expect(files.some((name) => name.includes('.corrupt-'))).toBe(false);
+    }
+  }, 60_000);
 });

@@ -106,6 +106,44 @@ export function withForkCheckpointSource<T>(
   return forkCheckpointSourceStorage.run(source, fn);
 }
 
+/** Finite diagnostic reason reported on `checkpoint_restore` phase logs. */
+export type ReplayCheckpointRestoreReason =
+  | 'unavailable'
+  | 'not_found'
+  | 'abi_mismatch'
+  | 'plugin_mismatch'
+  | 'key_mismatch'
+  | 'generation_mismatch'
+  | 'boundary_mismatch'
+  | 'decode_failed'
+  | 'tail_failed'
+  | 'exact_hit'
+  | 'tail_hit';
+
+type ReplayCheckpointRestoreOutcome =
+  | {
+      readonly hit: true;
+      readonly reason: 'exact_hit' | 'tail_hit';
+      readonly offset: number;
+      readonly tailBytes: number;
+      readonly tailByte?: number;
+      readonly upgraded: boolean;
+      readonly wire: WireJournalIdentity;
+    }
+  | {
+      readonly hit: false;
+      readonly reason: Exclude<ReplayCheckpointRestoreReason, 'exact_hit' | 'tail_hit' | 'tail_failed'>;
+      readonly offset: number;
+      readonly tailBytes?: number;
+    };
+
+interface ReplayJournalStats {
+  readonly records: number;
+  readonly midSaveMs: number;
+  readonly lastCheckpointedByte: number;
+  readonly logicalSize?: number;
+}
+
 export interface ReplayCheckpointEnvelope {
   readonly format: 1;
   readonly replayAbi: number;
@@ -201,11 +239,14 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
   private folded: FoldedEventStateRegistry;
 
   private restorePhase: RestorePhase = 'new';
+  private runningRestoreHooks = false;
   private checkpointSave: Promise<boolean> | undefined;
   incrementalCheckpointBytes = REPLAY_INCREMENTAL_CHECKPOINT_BYTES;
   private savedCheckpoint: { readonly revision: number; readonly wire: ReplayCheckpointEnvelope['wire'] } | undefined;
   private growthCheckpointTimer: ReturnType<typeof setTimeout> | undefined;
   private growthCheckpointBaseline = 0;
+  private uncoveredTailBaselineBytes = 0;
+  private lastCheckpointedLogicalOffset = 0;
   private growthCheckpointDelay = REPLAY_CHECKPOINT_GROWTH_DELAY_MS;
   private checkpointGeneration = 0;
   private disposed = false;
@@ -548,11 +589,20 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
     return meta;
   }
 
+  private uncoveredJournalBytes(appendedBytes: number): number {
+    return this.uncoveredTailBaselineBytes + Math.max(0, appendedBytes - this.growthCheckpointBaseline);
+  }
+
   private noteJournalGrowth(appendedBytes: number): void {
     if (this.disposed) return;
     if (appendedBytes < this.growthCheckpointBaseline) this.growthCheckpointBaseline = appendedBytes;
-    if (this.restorePhase !== 'ready' || this.checkpointSave !== undefined || this.growthCheckpointTimer !== undefined) return;
-    if (appendedBytes - this.growthCheckpointBaseline < REPLAY_CHECKPOINT_GROWTH_BYTES) return;
+    if (
+      this.restorePhase !== 'ready' ||
+      this.runningRestoreHooks ||
+      this.checkpointSave !== undefined ||
+      this.growthCheckpointTimer !== undefined
+    ) return;
+    if (this.uncoveredJournalBytes(appendedBytes) < REPLAY_CHECKPOINT_GROWTH_BYTES) return;
     const generation = this.checkpointGeneration;
     const timer = setTimeout(() => {
       if (this.growthCheckpointTimer === timer) this.growthCheckpointTimer = undefined;
@@ -604,7 +654,10 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
     } finally {
       if (this.checkpointSave === save) this.checkpointSave = undefined;
       if (this.isCheckpointGenerationCurrent(generation)) {
-        const unstable = this.checkpointSkipReason === 'state_changed' || this.checkpointSkipReason === 'pending_events';
+        const unstable =
+          this.checkpointSkipReason === 'state_changed' ||
+          this.checkpointSkipReason === 'pending_events' ||
+          this.checkpointSkipReason === 'journal_changed';
         const appendedBytes = this.wire.appendedByteCount?.() ?? this.growthCheckpointBaseline;
         if (saved || unstable) {
           clearTimeout(this.growthCheckpointTimer);
@@ -678,7 +731,11 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
       const saved = this.savedCheckpoint;
       if (saved?.revision === revision && saved.wire.size === wire.size &&
         saved.wire.mtimeMs === wire.mtimeMs && saved.wire.headHash === wire.headHash &&
-        saved.wire.storeGeneration === wire.storeGeneration) return true;
+        saved.wire.storeGeneration === wire.storeGeneration) {
+        this.lastCheckpointedLogicalOffset = wire.size;
+        this.uncoveredTailBaselineBytes = 0;
+        return true;
+      }
       phase = 'journal_digest';
       const small = wire.size < JOURNAL_HEAD_HASH_BYTES;
       const digest = small
@@ -730,6 +787,8 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
       }
       if (!this.isCheckpointGenerationCurrent(generation)) return this.skipReplayCheckpoint('disposed');
       this.savedCheckpoint = { revision, wire };
+      this.lastCheckpointedLogicalOffset = wire.size;
+      this.uncoveredTailBaselineBytes = 0;
       this.growthCheckpointBaseline = coveredAppendedBytes;
       return true;
     } catch (error) {
@@ -737,16 +796,14 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
     }
   }
 
-  private async restoreReplayCheckpoint(): Promise<{
-    readonly tailByte?: number;
-    readonly upgraded: boolean;
-    readonly wire: WireJournalIdentity;
-  } | undefined> {
+  private async restoreReplayCheckpoint(): Promise<ReplayCheckpointRestoreOutcome> {
     const checkpointScope = this.checkpointScope();
     const docs = this.docs.current;
     if (docs === undefined || checkpointScope === undefined || this.wire.journalIdentity === undefined) {
-      return undefined;
+      return { hit: false, reason: 'unavailable', offset: 0 };
     }
+    let candidateOffset = 0;
+    let candidateTailBytes: number | undefined;
     try {
       let envelope = await docs.get<ReplayCheckpointEnvelope>(
         checkpointScope,
@@ -770,23 +827,36 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
           };
         }
       }
-      if (envelope?.format !== 1 || envelope.replayAbi !== REPLAY_ABI_VERSION) return undefined;
+      if (envelope === undefined) return { hit: false, reason: 'not_found', offset: 0 };
+      if (Number.isSafeInteger(envelope.wire?.size) && envelope.wire.size >= 0) {
+        candidateOffset = envelope.wire.size;
+      }
+      if (envelope.format !== 1 || envelope.replayAbi !== REPLAY_ABI_VERSION) {
+        return { hit: false, reason: 'abi_mismatch', offset: candidateOffset };
+      }
       const names = new Set(envelope.stateNames);
-      if (names.size !== envelope.stateNames.length) return undefined;
+      if (names.size !== envelope.stateNames.length) {
+        return { hit: false, reason: 'key_mismatch', offset: candidateOffset };
+      }
       const legacyPlugins = envelope.pluginInterpretation === undefined &&
         !names.has(pluginStateKeys.conversation.name) && !names.has(pluginStateKeys.world.name);
-      if (!legacyPlugins && !matchesPluginCheckpointInterpretation(envelope.pluginInterpretation, this.pluginStates.current?.interpretationManifest() ?? [])) return undefined;
+      if (!legacyPlugins && !matchesPluginCheckpointInterpretation(envelope.pluginInterpretation, this.pluginStates.current?.interpretationManifest() ?? [])) {
+        return { hit: false, reason: 'plugin_mismatch', offset: candidateOffset };
+      }
       const wire = await this.wire.journalIdentity();
+      candidateTailBytes = Math.max(0, wire.size - candidateOffset);
       const keys = this.agentState.replayableKeys()
         .filter((key) => key.replayable.durable)
         .toSorted((left, right) => left.name.localeCompare(right.name));
       const missing = keys.filter((key) => !names.has(key.name));
       if (missing.some((key) => envelope.pluginInterpretation !== undefined ||
-        key !== pluginStateKeys.conversation && key !== pluginStateKeys.world)) return undefined;
+        key !== pluginStateKeys.conversation && key !== pluginStateKeys.world)) {
+        return { hit: false, reason: 'key_mismatch', offset: candidateOffset, tailBytes: candidateTailBytes };
+      }
       const upgraded = fromForkSource !== undefined || missing.length > 0 || keys.length !== names.size;
-      const verified = fromForkSource !== undefined
+      const verification: VerifyReplayCheckpointWireResult = fromForkSource !== undefined
         ? await this.verifyForkSourceCheckpointWire(envelope.wire, wire, fromForkSource)
-        : await verifyReplayCheckpointWire(envelope.wire, {
+        : await verifyReplayCheckpointWireDetailed(envelope.wire, {
             size: wire.size,
             mtimeMs: wire.mtimeMs,
             headHash: () => Promise.resolve(wire.headHash),
@@ -795,23 +865,32 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
             prefixSha256: (byteLength) => this.wire.journalSha256?.(byteLength) ?? Promise.resolve(undefined),
             sealedDigest: this.wire.sealedJournalDigest === undefined ? undefined : () => this.wire.sealedJournalDigest!(),
           });
-      if (verified === undefined) return undefined;
-      const { tailByte } = verified;
+      if (verification.verified === undefined) {
+        return { hit: false, reason: verification.reason, offset: candidateOffset, tailBytes: candidateTailBytes };
+      }
+      const { offset, tailByte } = verification.verified;
+      const tailBytes = Math.max(0, wire.size - offset);
+      candidateOffset = offset;
+      candidateTailBytes = tailBytes;
       const payload = await decodeReplayCheckpointGraphAsync(envelope.graph) as ReplayCheckpointPayload;
       if (!Array.isArray(payload.states) || payload.states.length !== envelope.stateNames.length ||
-        payload.states.some((state, index) => state.name !== envelope.stateNames[index])) return undefined;
+        payload.states.some((state, index) => state.name !== envelope.stateNames[index])) {
+        return { hit: false, reason: 'decode_failed', offset, tailBytes };
+      }
       const savedStates = new Map(payload.states.map((state) => [state.name, state]));
       const restored: { readonly key: ReplayableStateKey<any>; readonly value: unknown; readonly meta: StateMeta }[] = [];
       for (const key of keys) {
         const saved = savedStates.get(key.name);
         if (saved === undefined) continue;
-        if (!isStateMeta(saved.meta)) return undefined;
+        if (!isStateMeta(saved.meta)) return { hit: false, reason: 'decode_failed', offset, tailBytes };
         const parsed = key.replayable.schema.safeParse(saved.value);
-        if (!parsed.success) return undefined;
+        if (!parsed.success) return { hit: false, reason: 'decode_failed', offset, tailBytes };
         for (const clock of ['conversation', 'world'] as const) {
           if (key !== pluginStateKeys[clock]) continue;
           for (const [name, entry] of Object.entries(pluginStateKeys[clock].replayable.schema.parse(parsed.data))) {
-            if (!pluginEntryIsCurrent(name.slice('plugin:'.length), clock, entry, this.pluginStates.current)) return undefined;
+            if (!pluginEntryIsCurrent(name.slice('plugin:'.length), clock, entry, this.pluginStates.current)) {
+              return { hit: false, reason: 'plugin_mismatch', offset, tailBytes };
+            }
           }
         }
         const meta: StateMeta = saved.meta;
@@ -835,10 +914,23 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
         this.agentState.set(key, key.initial());
         this.metas.set(key, { history: [], checkpoints, nextPatchId: 1 });
       }
-      return { tailByte, upgraded, wire };
+      return {
+        hit: true,
+        reason: tailByte === undefined ? 'exact_hit' : 'tail_hit',
+        offset,
+        tailBytes,
+        tailByte,
+        upgraded,
+        wire,
+      };
     } catch {
       this.resetReplayableState();
-      return undefined;
+      return {
+        hit: false,
+        reason: 'decode_failed',
+        offset: candidateOffset,
+        ...(candidateTailBytes === undefined ? {} : { tailBytes: candidateTailBytes }),
+      };
     }
   }
 
@@ -884,7 +976,7 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
     checkpointWire: ReplayCheckpointWire | undefined,
     targetWire: WireJournalIdentity,
     source: { readonly sourceAgentScope: string; readonly sourceWire?: IWireService },
-  ): Promise<{ readonly offset: number; readonly tailByte?: number } | undefined> {
+  ): Promise<VerifyReplayCheckpointWireResult> {
     if (
       checkpointWire === undefined ||
       checkpointWire.headHash === undefined ||
@@ -893,22 +985,24 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
       !Number.isSafeInteger(targetWire.size) ||
       targetWire.size < checkpointWire.size
     ) {
-      return undefined;
+      return { verified: undefined, reason: 'boundary_mismatch' };
     }
     if (checkpointWire.size >= JOURNAL_HEAD_HASH_BYTES && targetWire.headHash !== checkpointWire.headHash) {
-      return undefined;
+      return { verified: undefined, reason: 'boundary_mismatch' };
     }
     if (isSha256(checkpointWire.boundarySha256)) {
       const targetBoundary = await this.wire.journalBoundarySha256?.(checkpointWire.size);
-      if (targetBoundary !== checkpointWire.boundarySha256) return undefined;
+      if (targetBoundary !== checkpointWire.boundarySha256) {
+        return { verified: undefined, reason: 'boundary_mismatch' };
+      }
     }
     const sourceWire = source.sourceWire;
     const storage = this.storage?.current;
-    let sourceVerified: { readonly offset: number; readonly tailByte?: number } | undefined;
+    let sourceResult: VerifyReplayCheckpointWireResult | undefined;
     if (sourceWire?.journalIdentity !== undefined) {
       const identity = await sourceWire.journalIdentity().catch(() => undefined);
       if (identity !== undefined) {
-        sourceVerified = await verifyReplayCheckpointWire(checkpointWire, {
+        sourceResult = await verifyReplayCheckpointWireDetailed(checkpointWire, {
           size: identity.size,
           mtimeMs: identity.mtimeMs,
           headHash: () => Promise.resolve(identity.headHash),
@@ -926,7 +1020,7 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
       if (sourceSize !== undefined && sourceMtime !== undefined) {
         const digestSource = (start: number, end: number) =>
           digestLogicalWireRange(storage, source.sourceAgentScope, start, end);
-        sourceVerified = await verifyReplayCheckpointWire(checkpointWire, {
+        sourceResult = await verifyReplayCheckpointWireDetailed(checkpointWire, {
           size: sourceSize,
           mtimeMs: sourceMtime,
           headHash: async () => (await digestSource(0, Math.min(sourceSize, JOURNAL_HEAD_HASH_BYTES)))?.slice(0, 32),
@@ -939,9 +1033,11 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
         });
       }
     }
-    if (sourceVerified === undefined) return undefined;
+    if (sourceResult?.verified === undefined) {
+      return { verified: undefined, reason: sourceResult?.reason ?? 'boundary_mismatch' };
+    }
     if (checkpointWire.size > 0) {
-      if (this.wire.journalSha256 === undefined) return undefined;
+      if (this.wire.journalSha256 === undefined) return { verified: undefined, reason: 'boundary_mismatch' };
       const targetPrefixPromise = this.wire.journalSha256(checkpointWire.size);
       const sourcePrefixPromise = isSha256(checkpointWire.prefixSha256)
         ? Promise.resolve(checkpointWire.prefixSha256)
@@ -951,11 +1047,15 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
             ? digestLogicalWireRange(storage, source.sourceAgentScope, 0, checkpointWire.size)
             : Promise.resolve(undefined);
       const [targetPrefixSha256, sourcePrefixSha256] = await Promise.all([targetPrefixPromise, sourcePrefixPromise]);
-      if (!isSha256(targetPrefixSha256) || targetPrefixSha256 !== sourcePrefixSha256) return undefined;
+      if (!isSha256(targetPrefixSha256) || targetPrefixSha256 !== sourcePrefixSha256) {
+        return { verified: undefined, reason: 'boundary_mismatch' };
+      }
     }
     return {
-      offset: checkpointWire.size,
-      tailByte: targetWire.size > checkpointWire.size ? checkpointWire.size : undefined,
+      verified: {
+        offset: checkpointWire.size,
+        tailByte: targetWire.size > checkpointWire.size ? checkpointWire.size : undefined,
+      },
     };
   }
 
@@ -974,29 +1074,79 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
     }
     this.restorePhase = 'restoring';
     const context = { agentId: this.scope.current?.agentId };
-    const phase = <T>(name: string, action: () => Promise<T>) => timeRestorePhase(this.log.current, context, name, action);
+    const phase = <T>(
+      name: string,
+      action: () => Promise<T>,
+      extra?: (result: T) => Record<string, unknown> | undefined,
+    ) => timeRestorePhase(this.log.current, context, name, action, extra);
     try {
       throwIfRestoreAborted();
       const verify = this.wire.verifyFreshJournal?.();
       const stillEmpty = verify === undefined ? undefined : await verify;
       throwIfRestoreAborted();
       const emptyJournal = stillEmpty?.() === true;
-      let checkpointRestored = emptyJournal ? undefined : await phase('checkpoint_restore', () => this.restoreReplayCheckpoint());
+      const checkpointOutcome = emptyJournal
+        ? undefined
+        : await phase(
+            'checkpoint_restore',
+            () => this.restoreReplayCheckpoint(),
+            (outcome) => ({
+              reason: outcome.reason,
+              offset: outcome.offset,
+              ...(outcome.tailBytes === undefined ? {} : { tailBytes: outcome.tailBytes }),
+            }),
+          );
+      let checkpointRestored = checkpointOutcome?.hit ? checkpointOutcome : undefined;
+      let replayStats: ReplayJournalStats | undefined;
       if (checkpointRestored === undefined) {
         if (emptyJournal) {
-          for (const name of ['checkpoint_restore', 'journal_replay']) {
-            this.log.current?.info('agent restore phase', { ...context, phase: name, status: 'skipped', elapsedMs: 0 });
-          }
+          this.log.current?.info('agent restore phase', {
+            ...context,
+            phase: 'checkpoint_restore',
+            status: 'skipped',
+            reason: 'not_found',
+            offset: 0,
+            tailBytes: 0,
+            elapsedMs: 0,
+          });
+          this.log.current?.info('agent restore phase', {
+            ...context,
+            phase: 'journal_replay',
+            status: 'skipped',
+            offset: 0,
+            tailBytes: 0,
+            records: 0,
+            midSaveMs: 0,
+            elapsedMs: 0,
+          });
           this.freezeDirectFoldState();
         } else {
-          await phase('journal_replay', () => this.replayJournal());
+          replayStats = await phase(
+            'journal_replay',
+            () => this.replayJournal(),
+            (stats) => ({
+              offset: 0,
+              ...(stats.logicalSize === undefined ? {} : { tailBytes: stats.logicalSize }),
+              records: stats.records,
+              midSaveMs: stats.midSaveMs,
+            }),
+          );
         }
         await phase('state_rehydrate', () => this.rehydrateStates(false));
       } else {
         try {
           if (checkpointRestored.tailByte !== undefined) {
-            await phase('journal_tail_replay', () =>
-              this.replayJournal(checkpointRestored!.tailByte, true, checkpointRestored!.wire),
+            const acceptedOffset = checkpointRestored.offset;
+            const acceptedTailBytes = checkpointRestored.tailBytes;
+            replayStats = await phase(
+              'journal_tail_replay',
+              () => this.replayJournal(checkpointRestored!.tailByte, true, checkpointRestored!.wire),
+              (stats) => ({
+                offset: acceptedOffset,
+                tailBytes: acceptedTailBytes,
+                records: stats.records,
+                midSaveMs: stats.midSaveMs,
+              }),
             );
           }
           await phase('state_rehydrate', () => this.rehydrateStates(true));
@@ -1004,9 +1154,27 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
           if (!(error instanceof JournalTailUnreadableError) && !(error instanceof CheckpointBlobMissingError)) {
             throw error;
           }
+          this.log.current?.info('agent restore phase', {
+            ...context,
+            phase: 'checkpoint_restore',
+            status: 'fallback',
+            reason: 'tail_failed',
+            offset: checkpointRestored.offset,
+            tailBytes: checkpointRestored.tailBytes,
+            elapsedMs: 0,
+          });
           checkpointRestored = undefined;
           this.resetReplayableState();
-          await phase('journal_replay', () => this.replayJournal(undefined, false));
+          replayStats = await phase(
+            'journal_replay',
+            () => this.replayJournal(undefined, false),
+            (stats) => ({
+              offset: 0,
+              ...(stats.logicalSize === undefined ? {} : { tailBytes: stats.logicalSize }),
+              records: stats.records,
+              midSaveMs: stats.midSaveMs,
+            }),
+          );
           await phase('state_rehydrate', () => this.rehydrateStates(false));
         }
       }
@@ -1026,13 +1194,48 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
           { details: { pluginIds } });
       }
       const exact = checkpointRestored?.tailByte === undefined && !checkpointRestored?.upgraded ? checkpointRestored : undefined;
+      const acceptedCheckpointOffset = Math.max(
+        checkpointRestored?.offset ?? 0,
+        replayStats?.lastCheckpointedByte ?? 0,
+      );
+      const logicalEof =
+        checkpointRestored?.wire.size ??
+        replayStats?.logicalSize ??
+        (emptyJournal || this.wire.journalIdentity === undefined
+          ? 0
+          : (await this.wire.journalIdentity().catch(() => undefined))?.size);
+      this.lastCheckpointedLogicalOffset = acceptedCheckpointOffset;
+      this.uncoveredTailBaselineBytes =
+        exact !== undefined || logicalEof === undefined
+          ? 0
+          : Math.max(0, logicalEof - acceptedCheckpointOffset);
+      this.growthCheckpointBaseline = this.wire.appendedByteCount?.() ?? 0;
       if (exact !== undefined) {
         this.savedCheckpoint = { revision: this.liveRevision, wire: exact.wire };
       }
       this.restorePhase = 'ready';
-      await phase('restore_hooks', () => this.hooks.onDidRestore.run({}));
-      if (exact === undefined) {
+      this.runningRestoreHooks = true;
+      const hookTimings: Record<string, number> = {};
+      try {
+        await phase(
+          'restore_hooks',
+          () => this.hooks.onDidRestore.run({}, undefined, (id, durationMs) => {
+            hookTimings[id] = durationMs;
+          }),
+          () => ({ hooks: hookTimings }),
+        );
+      } finally {
+        this.runningRestoreHooks = false;
+      }
+      const skipRedundantPostMidSave =
+        replayStats !== undefined &&
+        replayStats.lastCheckpointedByte > (checkpointRestored?.offset ?? 0) &&
+        logicalEof !== undefined &&
+        logicalEof - replayStats.lastCheckpointedByte < JOURNAL_HEAD_HASH_BYTES;
+      if (exact === undefined && !skipRedundantPostMidSave) {
         void this.saveReplayCheckpoint().catch(onUnexpectedError);
+      } else {
+        this.noteJournalGrowth(this.wire.appendedByteCount?.() ?? this.growthCheckpointBaseline);
       }
     } catch (error) {
       this.restorePhase = 'failed';
@@ -1149,8 +1352,9 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
     startByte?: number,
     allowIncrementalCheckpoint = true,
     knownWire?: WireJournalIdentity,
-  ): Promise<void> {
+  ): Promise<ReplayJournalStats> {
     let recordIndex = 0;
+    let midSaveMs = 0;
     const signal = restoreSignal();
     const minCheckpointAdvance = Math.max(
       JOURNAL_HEAD_HASH_BYTES,
@@ -1207,7 +1411,7 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
         pendingProgress !== undefined &&
         pendingProgress.canCheckpoint &&
         pendingProgress.byteOffset >= JOURNAL_HEAD_HASH_BYTES &&
-        pendingProgress.byteOffset < initialWire.size
+        initialWire.size - pendingProgress.byteOffset >= minCheckpointAdvance
       ) {
         const bytesAdvanced = pendingProgress.byteOffset - lastCheckpointedByte;
         const now = performance.now();
@@ -1217,10 +1421,12 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
             now - lastCheckpointTime >= REPLAY_INCREMENTAL_CHECKPOINT_INTERVAL_MS)
         ) {
           signal?.throwIfAborted();
+          const midSaveStarted = performance.now();
           const saved = await this.saveIncrementalReplayCheckpoint(
             pendingProgress.byteOffset,
             initialWire,
           );
+          midSaveMs += Math.round(performance.now() - midSaveStarted);
           lastCheckpointTime = performance.now();
           if (saved) {
             lastCheckpointedByte = pendingProgress.byteOffset;
@@ -1231,6 +1437,12 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
       }
     }
     this.freezeDirectFoldState();
+    return {
+      records: recordIndex,
+      midSaveMs,
+      lastCheckpointedByte,
+      logicalSize: initialWire?.size,
+    };
   }
 
   private freezeDirectFoldState(): void {
@@ -1280,10 +1492,14 @@ export interface ReplayCheckpointWireAccess {
   readonly sealedDigest?: () => { readonly size: number; readonly sha256: string } | undefined;
 }
 
-export async function verifyReplayCheckpointWire(
+type VerifyReplayCheckpointWireResult =
+  | { readonly verified: { readonly offset: number; readonly tailByte?: number } }
+  | { readonly verified: undefined; readonly reason: 'generation_mismatch' | 'boundary_mismatch' };
+
+async function verifyReplayCheckpointWireDetailed(
   checkpointWire: ReplayCheckpointWire | undefined,
   access: ReplayCheckpointWireAccess,
-): Promise<{ readonly offset: number; readonly tailByte?: number } | undefined> {
+): Promise<VerifyReplayCheckpointWireResult> {
   if (
     checkpointWire === undefined ||
     checkpointWire.headHash === undefined ||
@@ -1292,7 +1508,7 @@ export async function verifyReplayCheckpointWire(
     !Number.isSafeInteger(access.size) ||
     access.size < checkpointWire.size
   ) {
-    return undefined;
+    return { verified: undefined, reason: 'boundary_mismatch' };
   }
   const headHash = await access.headHash();
   const headMatches = checkpointWire.headHash === headHash;
@@ -1309,11 +1525,15 @@ export async function verifyReplayCheckpointWire(
     access.size === checkpointWire.size && access.mtimeMs === checkpointWire.mtimeMs;
   let tailByte: number | undefined;
   if (!exact) {
-    if (!headMatches && checkpointWire.size >= JOURNAL_HEAD_HASH_BYTES) return undefined;
+    if (!headMatches && checkpointWire.size >= JOURNAL_HEAD_HASH_BYTES) {
+      return { verified: undefined, reason: generationChanged ? 'generation_mismatch' : 'boundary_mismatch' };
+    }
     const boundary = isSha256(checkpointWire.boundarySha256) && headMatches && sameGeneration
       ? await access.boundarySha256(checkpointWire.size)
       : undefined;
-    if (boundary !== undefined && boundary !== checkpointWire.boundarySha256) return undefined;
+    if (boundary !== undefined && boundary !== checkpointWire.boundarySha256) {
+      return { verified: undefined, reason: 'boundary_mismatch' };
+    }
     const sealed = access.sealedDigest?.();
     const prefixSha256 = boundary !== undefined ? undefined : isSha256(checkpointWire.prefixSha256)
       ? checkpointWire.prefixSha256
@@ -1321,12 +1541,26 @@ export async function verifyReplayCheckpointWire(
         ? sealed.sha256
         : undefined;
     if (boundary === undefined) {
-      if (checkpointWire.size >= JOURNAL_HEAD_HASH_BYTES || prefixSha256 === undefined) return undefined;
-      if (await access.prefixSha256(checkpointWire.size) !== prefixSha256) return undefined;
+      if (checkpointWire.size >= JOURNAL_HEAD_HASH_BYTES || prefixSha256 === undefined) {
+        return {
+          verified: undefined,
+          reason: generationChanged || unboundBoundaryOnly ? 'generation_mismatch' : 'boundary_mismatch',
+        };
+      }
+      if (await access.prefixSha256(checkpointWire.size) !== prefixSha256) {
+        return { verified: undefined, reason: 'boundary_mismatch' };
+      }
     }
     if (access.size > checkpointWire.size) tailByte = checkpointWire.size;
   }
-  return { offset: checkpointWire.size, tailByte };
+  return { verified: { offset: checkpointWire.size, tailByte } };
+}
+
+export async function verifyReplayCheckpointWire(
+  checkpointWire: ReplayCheckpointWire | undefined,
+  access: ReplayCheckpointWireAccess,
+): Promise<{ readonly offset: number; readonly tailByte?: number } | undefined> {
+  return (await verifyReplayCheckpointWireDetailed(checkpointWire, access)).verified;
 }
 
 function compactArrayReplacement(

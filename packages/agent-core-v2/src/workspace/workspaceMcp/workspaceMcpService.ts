@@ -182,6 +182,7 @@ export class WorkspaceMcpService extends Disposable implements IWorkspaceMcpServ
       ready: this.ready,
       connectionManager: view,
       selection,
+      onDidConfigChange: this.mcpConfig.onDidChange,
       isBaselineServer: baseline.isBaselineServer,
       admitCurrentServers: baseline.admitCurrentServers,
       setServerEnabled: (name, enabled) => view.setServerEnabled(name, enabled),
@@ -427,6 +428,7 @@ export class WorkspaceMcpService extends Disposable implements IWorkspaceMcpServ
         ready,
         connectionManager: view,
         selection,
+        onDidConfigChange: this.mcpConfig.onDidChange,
         isBaselineServer: (name) => admittedOverlayNames.has(name) || baseline.isBaselineServer(name),
         admitCurrentServers: () => {
           const admitted = new Set(baseline.admitCurrentServers());

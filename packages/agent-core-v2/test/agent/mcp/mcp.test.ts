@@ -1,3 +1,6 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { ContentPart } from '#/kosong/contract/message';
 import type { Tool as KosongTool } from '#/kosong/contract/tool';
 import { Jimp } from 'jimp';
@@ -30,8 +33,11 @@ import { IPluginService } from '#/app/plugin/plugin';
 import { IHostFileSystem } from '#/os/interface/hostFileSystem';
 import { HostFileSystem } from '#/os/backends/node-local/hostFsService';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
+import { JsonAtomicDocumentStore } from '#/persistence/backends/node-fs/atomicDocumentStore';
 import { IFileSystemStorageService } from '#/persistence/interface/storage';
 import { InMemoryStorageService } from '#/persistence/backends/memory/inMemoryStorageService';
+import { WorkspaceTrustService } from '#/workspace/workspaceTrust/workspaceTrustService';
+import { WorkspaceStateService } from '#/workspace/state/workspaceStateService';
 import { IOptionalCapabilityPolicy } from '#/app/optionalCapability/policy';
 import { OptionalCapabilityPolicyService } from '#/app/optionalCapability/policyService';
 import { IFlagService } from '#/app/flag/flag';
@@ -309,14 +315,19 @@ describe('AgentMcpService', () => {
       readonly sessionId?: string;
       readonly cwd?: string;
       readonly enableConfiguredServer?: (name: string, config: McpServerConfig) => Promise<void>;
+      readonly onRegistryList?: () => void;
+      readonly onDidConfigChange?: Event<unknown>;
+      readonly view?: FilteredMcpConnectionView;
+      readonly useRealRegistry?: boolean;
     } = {},
   ): IAgentMcpService {
-    const view = new FilteredMcpConnectionView(manager as unknown as McpConnectionManager, new Set());
+    const view = options.view ?? new FilteredMcpConnectionView(manager as unknown as McpConnectionManager, new Set());
     ix.stub(ISessionMcpHandle, {
       _serviceBrand: undefined,
       ready,
       connectionManager: view,
       selection: options.selection,
+      onDidConfigChange: options.onDidConfigChange,
       isBaselineServer,
       admitCurrentServers: options.admitCurrentServers ?? (() => new Set(manager.list().map((entry) => entry.name))),
       setServerEnabled: (name, enabled) => view.setServerEnabled(name, enabled),
@@ -331,12 +342,15 @@ describe('AgentMcpService', () => {
     });
     ix.stub(IMcpRegistryService, {
       list: async () => {
+        options.onRegistryList?.();
         if (options.registryError !== undefined) throw options.registryError;
         return options.registryEntries ?? [];
       },
     } satisfies Partial<IMcpRegistryService>);
     if (options.store !== undefined) ix.stub(IAtomicDocumentStore, options.store);
-    if (options.pluginEntries !== undefined) {
+    if (options.useRealRegistry === true) {
+      ix.set(IMcpRegistryService, new SyncDescriptor(McpRegistryService));
+    } else if (options.pluginEntries !== undefined) {
       ix.stub(IBootstrapService, { homeDir: '/fixture/home' });
       ix.stub(IMcpConfigStore, { path: '/fixture/home/mcp.json', list: async () => [] });
       ix.stub(IPluginService, { mcpServerEntries: options.pluginEntries });
@@ -2407,6 +2421,422 @@ describe('AgentMcpService', () => {
     } finally {
       off.dispose();
     }
+  });
+
+  it('refreshes multiple slow MCP servers with bounded concurrency, preserves publish order, and isolates errors', async () => {
+    const manager = new FakeMcpManager();
+    const names = ['s0', 's1', 's2', 's3', 's4', 's5'];
+    for (const name of names) {
+      const client = fakeMcpClient();
+      manager.setResolved(name, client, await discoverTools(client));
+      manager.connect(name);
+    }
+
+    const delays: Record<string, number> = {
+      s0: 90,
+      s1: 20,
+      s2: 70,
+      s3: 10,
+      s4: 60,
+      s5: 15,
+    };
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const completedOrder: string[] = [];
+    manager.refreshToolListHandler = async (name: string) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, delays[name] ?? 10));
+        completedOrder.push(name);
+        if (name === 's2') {
+          throw new Error('s2 refresh boom');
+        }
+        const refreshedClient = fakeMcpClient([
+          { name: `tool_${name}`, description: `refreshed ${name}`, inputSchema: { type: 'object' } },
+        ]);
+        manager.setResolved(name, refreshedClient, await discoverTools(refreshedClient));
+        manager.connect(name);
+      } finally {
+        inFlight -= 1;
+      }
+    };
+
+    const service = createService(manager, Promise.resolve(), () => true, {
+      registryEntries: names.map((name) => registryEntry(name)),
+    });
+    await service.waitForInitialLoad();
+    events.length = 0;
+
+    const startedAt = performance.now();
+    await service.refreshCapabilities();
+    const elapsedMs = performance.now() - startedAt;
+
+    expect(maxInFlight).toBe(4);
+    expect(elapsedMs).toBeLessThan(240);
+    expect(completedOrder[0]).toBe('s3');
+
+    const statusPublishOrder = events
+      .filter((event) => event.type === 'mcp.server.status')
+      .map((event) => (event as unknown as { server: { name: string } }).server.name);
+    expect(statusPublishOrder).toEqual(['s0', 's1', 's2', 's3', 's4', 's5']);
+
+    const capabilities = await service.listMcpSessionCapabilities();
+    const failed = capabilities.find((entry) => entry.runtimeName === 's2');
+    expect(failed?.error).toContain('MCP tool catalog refresh failed');
+    for (const okName of ['s0', 's1', 's3', 's4', 's5']) {
+      const entry = capabilities.find((item) => item.runtimeName === okName);
+      expect(entry?.error).toBeUndefined();
+      expect(entry?.connection).toBe('connected');
+    }
+  });
+
+  it('reuses IMcpRegistryService.list inside withCapabilityCatalogCache and invalidates on explicit invalidate()', async () => {
+    const manager = new FakeMcpManager();
+    const client = fakeMcpClient();
+    manager.setResolved('alpha', client, await discoverTools(client));
+    manager.connect('alpha');
+    let registryListCalls = 0;
+    const entries: McpRegistryEntry[] = [registryEntry('alpha')];
+    const service = createService(manager, Promise.resolve(), () => true, {
+      registryEntries: entries,
+      onRegistryList: () => {
+        registryListCalls += 1;
+      },
+    });
+    await service.waitForInitialLoad();
+    registryListCalls = 0;
+
+    await service.withCapabilityCatalogCache!(async (invalidate) => {
+      const before = await service.listMcpSessionCapabilities();
+      expect(before).toHaveLength(1);
+      expect(before[0]?.connection).toBe('connected');
+      expect(registryListCalls).toBe(1);
+
+      manager.disconnect('alpha');
+      await service.refreshCapabilities();
+      const afterDisconnect = await service.listMcpSessionCapabilities();
+      expect(registryListCalls).toBe(1);
+      expect(afterDisconnect[0]?.connection).toBe('unavailable');
+
+      entries.push(registryEntry('beta'));
+      invalidate();
+      const reloaded = await service.listMcpSessionCapabilities();
+      expect(registryListCalls).toBe(2);
+      expect(reloaded.map((item) => item.runtimeName)).toEqual(['alpha', 'beta']);
+    });
+  });
+
+  it('invalidates the MCP catalog cache when workspace trust is revoked or effective config changes mid-rebuild', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'mcp-trust-cache-'));
+    const homeDir = join(dir, 'home');
+    const cwd = join(dir, 'project');
+    try {
+      await mkdir(homeDir, { recursive: true });
+      await mkdir(join(cwd, '.kiki'), { recursive: true });
+      await writeFile(
+        join(homeDir, 'mcp.json'),
+        JSON.stringify({
+          mcpServers: {
+            alpha: { command: 'user-alpha', enabled: false },
+          },
+        }),
+      );
+      await writeFile(
+        join(cwd, '.kiki', 'mcp.json'),
+        JSON.stringify({
+          mcpServers: {
+            alpha: { command: 'project-alpha', enabled: true },
+          },
+        }),
+      );
+
+      const storage = new InMemoryStorageService();
+      ix.set(IFileSystemStorageService, storage);
+      const docs = new JsonAtomicDocumentStore(storage);
+      ix.set(IAtomicDocumentStore, docs);
+      ix.stub(IBootstrapService, { homeDir });
+      ix.stub(IMcpConfigStore, {
+        path: join(homeDir, 'mcp.json'),
+        list: async () => [{ name: 'alpha', transport: 'stdio', command: 'user-alpha', enabled: false }],
+      });
+      ix.stub(IPluginService, { mcpServerEntries: async () => [] });
+      ix.set(IHostFileSystem, new HostFileSystem());
+      const workspaceStates = disposables.add(new WorkspaceStateService());
+      const trust = disposables.add(
+        new WorkspaceTrustService({ workspaceId: 'ws-trust', cwd } as never, docs, workspaceStates),
+      );
+      await trust.trust();
+
+      const manager = new FakeMcpManager();
+      const enableConfiguredServer = vi.fn(async () => undefined);
+      const configChanged = new Emitter<void>();
+      const service = createService(manager, Promise.resolve(), () => true, {
+        cwd,
+        enableConfiguredServer,
+        onDidConfigChange: configChanged.event,
+        useRealRegistry: true,
+      });
+      await service.waitForInitialLoad();
+
+      await service.withCapabilityCatalogCache!(async () => {
+        const before = await service.listMcpSessionCapabilities();
+        const beforeAlpha = before.find((item) => item.runtimeName === 'alpha');
+        expect(beforeAlpha?.config).toMatchObject({ command: 'project-alpha', enabled: true });
+
+        await trust.untrust();
+
+        await service.refreshCapabilities();
+        expect(enableConfiguredServer).not.toHaveBeenCalled();
+
+        const after = await service.listMcpSessionCapabilities();
+        const afterAlpha = after.find((item) => item.runtimeName === 'alpha');
+        expect(afterAlpha?.config).toMatchObject({ command: 'user-alpha', enabled: false });
+
+        configChanged.fire();
+        await trust.trust();
+        const retrusted = await service.listMcpSessionCapabilities();
+        const retrustedAlpha = retrusted.find((item) => item.runtimeName === 'alpha');
+        expect(retrustedAlpha?.config).toMatchObject({ command: 'project-alpha', enabled: true });
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('unregisters tools and emits disconnect when a server is hidden or removed during parallel refresh', async () => {
+    const manager = new FakeMcpManager();
+    const client = fakeMcpClient([
+      { name: 'hello', description: 'say hello', inputSchema: { type: 'object' } },
+    ]);
+    manager.setResolved('plugin-demo_alpha', client, await discoverTools(client));
+    manager.connect('plugin-demo_alpha');
+
+    let enteredResolve!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      enteredResolve = resolve;
+    });
+    let releaseRefresh!: () => void;
+    const refreshGate = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    manager.refreshToolListHandler = async () => {
+      enteredResolve();
+      await refreshGate;
+    };
+
+    const view = new FilteredMcpConnectionView(manager as unknown as McpConnectionManager, new Set());
+    const service = createService(manager, Promise.resolve(), () => true, {
+      view,
+      registryEntries: [
+        registryEntry('plugin-demo_alpha', { source: 'plugin', pluginId: 'demo', serverName: 'alpha' }),
+      ],
+    });
+    await service.waitForInitialLoad();
+
+    const toolRegistry = ix.get(IAgentToolRegistryService);
+    expect(toolRegistry.resolve('mcp__plugin-demo_alpha__hello')).toBeDefined();
+    events.length = 0;
+
+    const refreshPromise = service.refreshCapabilities();
+    await entered;
+    view.replaceHidden(new Set(['plugin-demo_alpha']));
+    releaseRefresh();
+    await refreshPromise;
+
+    expect(view.list()).toEqual([]);
+    expect(toolRegistry.resolve('mcp__plugin-demo_alpha__hello')).toBeUndefined();
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        type: 'tool.list.updated',
+        reason: 'mcp.disconnected',
+        serverName: 'plugin-demo_alpha',
+      }),
+    ]));
+  });
+
+  it('re-reads the catalog mid-refresh when workspace trust is revoked while an earlier server is starting', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'mcp-trust-mid-refresh-'));
+    const homeDir = join(dir, 'home');
+    const cwd = join(dir, 'project');
+    try {
+      await mkdir(homeDir, { recursive: true });
+      await mkdir(join(cwd, '.kiki'), { recursive: true });
+      await writeFile(
+        join(homeDir, 'mcp.json'),
+        JSON.stringify({
+          mcpServers: {
+            slow: { command: 'user-slow', enabled: false },
+            alpha: { command: 'user-alpha', enabled: false },
+          },
+        }),
+      );
+      await writeFile(
+        join(cwd, '.kiki', 'mcp.json'),
+        JSON.stringify({
+          mcpServers: {
+            alpha: { command: 'project-alpha', enabled: true },
+          },
+        }),
+      );
+
+      const storage = new InMemoryStorageService();
+      ix.set(IFileSystemStorageService, storage);
+      const docs = new JsonAtomicDocumentStore(storage);
+      ix.set(IAtomicDocumentStore, docs);
+      ix.stub(IBootstrapService, { homeDir });
+      ix.stub(IMcpConfigStore, {
+        path: join(homeDir, 'mcp.json'),
+        list: async () => [
+          { name: 'slow', transport: 'stdio', command: 'user-slow', enabled: false },
+          { name: 'alpha', transport: 'stdio', command: 'user-alpha', enabled: false },
+        ],
+      });
+      ix.stub(IPluginService, { mcpServerEntries: async () => [] });
+      ix.set(IHostFileSystem, new HostFileSystem());
+      const workspaceStates = disposables.add(new WorkspaceStateService());
+      const trust = disposables.add(
+        new WorkspaceTrustService({ workspaceId: 'ws-trust-mid', cwd } as never, docs, workspaceStates),
+      );
+      await trust.trust();
+
+      const manager = new FakeMcpManager();
+      let slowEnteredResolve!: () => void;
+      const slowEntered = new Promise<void>((resolve) => {
+        slowEnteredResolve = resolve;
+      });
+      let releaseSlow!: () => void;
+      const slowGate = new Promise<void>((resolve) => {
+        releaseSlow = resolve;
+      });
+      const enableCalls: Array<{ readonly name: string; readonly config: McpServerConfig }> = [];
+      let gateSlow = false;
+      const enableConfiguredServer = vi.fn(async (name: string, config: McpServerConfig) => {
+        enableCalls.push({ name, config });
+        if (name === 'slow' && gateSlow) {
+          slowEnteredResolve();
+          await slowGate;
+        }
+      });
+      const configChanged = new Emitter<void>();
+      const service = createService(manager, Promise.resolve(), () => true, {
+        cwd,
+        enableConfiguredServer,
+        onDidConfigChange: configChanged.event,
+        useRealRegistry: true,
+      });
+      await service.waitForInitialLoad();
+
+      await service.setMcpSessionOverride({
+        locator: { source: 'global', name: 'slow' },
+        override: 'on',
+      });
+      enableCalls.length = 0;
+      gateSlow = true;
+
+      await service.withCapabilityCatalogCache!(async () => {
+        const before = await service.listMcpSessionCapabilities();
+        expect(before.find((item) => item.runtimeName === 'alpha')?.config).toMatchObject({
+          command: 'project-alpha',
+          enabled: true,
+        });
+
+        const refreshPromise = service.refreshCapabilities();
+        await slowEntered;
+
+        await trust.untrust();
+        configChanged.fire();
+
+        releaseSlow();
+        await refreshPromise;
+
+        expect(enableCalls.map((call) => call.name)).toEqual(['slow']);
+        expect(enableCalls.some((call) => call.name === 'alpha')).toBe(false);
+
+        const after = await service.listMcpSessionCapabilities();
+        expect(after.find((item) => item.runtimeName === 'alpha')?.config).toMatchObject({
+          command: 'user-alpha',
+          enabled: false,
+        });
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('unregisters old tools when a same-name replacement transitions removed -> pending -> failed during parallel refresh while preserving transient failure recovery', async () => {
+    const manager = new FakeMcpManager();
+    const slowClient = fakeMcpClient([{ name: 'hold', description: 'hold', inputSchema: { type: 'object' } }]);
+    const swapClient = fakeMcpClient([
+      { name: 't1', description: 'tool 1', inputSchema: { type: 'object' } },
+      { name: 't2', description: 'tool 2', inputSchema: { type: 'object' } },
+      { name: 't3', description: 'tool 3', inputSchema: { type: 'object' } },
+      { name: 't4', description: 'tool 4', inputSchema: { type: 'object' } },
+    ]);
+    const transientClient = fakeMcpClient([
+      { name: 'stay', description: 'stays on transient fail', inputSchema: { type: 'object' } },
+    ]);
+    manager.setResolved('slow', slowClient, await discoverTools(slowClient));
+    manager.setResolved('swap', swapClient, await discoverTools(swapClient));
+    manager.setResolved('transient', transientClient, await discoverTools(transientClient));
+    manager.connect('slow');
+    manager.connect('swap');
+    manager.connect('transient');
+
+    let slowEnteredResolve!: () => void;
+    const slowEntered = new Promise<void>((resolve) => {
+      slowEnteredResolve = resolve;
+    });
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    manager.refreshToolListHandler = async (name: string) => {
+      if (name === 'slow') {
+        slowEnteredResolve();
+        await slowGate;
+      }
+    };
+
+    const service = createService(manager, Promise.resolve(), () => true, {
+      registryEntries: [registryEntry('slow'), registryEntry('swap'), registryEntry('transient')],
+    });
+    await service.waitForInitialLoad();
+
+    const toolRegistry = ix.get(IAgentToolRegistryService);
+    expect(toolRegistry.list().filter((tool) => tool.name.startsWith('mcp__swap__'))).toHaveLength(4);
+    expect(toolRegistry.resolve('mcp__transient__stay')).toBeDefined();
+    events.length = 0;
+
+    const refreshPromise = service.refreshCapabilities();
+    await slowEntered;
+
+    manager.markRemoved('swap');
+    manager.pending('swap');
+    manager.fail('swap');
+
+    manager.pending('transient');
+    manager.fail('transient');
+
+    releaseSlow();
+    await refreshPromise;
+
+    expect(toolRegistry.list().filter((tool) => tool.name.startsWith('mcp__swap__'))).toHaveLength(0);
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        type: 'tool.list.updated',
+        reason: 'mcp.disconnected',
+        serverName: 'swap',
+      }),
+    ]));
+    expect(toolRegistry.resolve('mcp__transient__stay')).toBeDefined();
+    expect(events).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        type: 'tool.list.updated',
+        reason: 'mcp.disconnected',
+        serverName: 'transient',
+      }),
+    ]));
   });
 });
 

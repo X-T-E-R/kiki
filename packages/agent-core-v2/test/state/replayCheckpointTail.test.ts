@@ -148,10 +148,11 @@ function harness<T = Record<string, true>>(
   storage = new InMemoryStorageService(),
   extraKey?: ReplayableStateKey<T>,
   pluginRegistry?: IPluginStateRegistryService,
+  logger: ILogService = noopLogger,
 ): Harness {
   const root = disposables.add(new TestInstantiationService());
   root.stub(IFileSystemStorageService, storage);
-  root.stub(ILogService, noopLogger);
+  root.stub(ILogService, logger);
   root.stub(ITelemetryService, noopTelemetryService);
   root.stub(IAgentScopeContext, {
     _serviceBrand: undefined,
@@ -1537,5 +1538,350 @@ describe('replay checkpoint tail', () => {
     expect(await storage.read(CHECKPOINT_SCOPE, COLD_CHECKPOINT_ARCHIVE_ZST_KEY)).toBeUndefined();
     expect(await storage.read(CHECKPOINT_SCOPE, COLD_CHECKPOINT_ARCHIVE_GZ_KEY)).toBeUndefined();
     expect(await storage.read(CHECKPOINT_SCOPE, CHECKPOINT_KEY)).toBeDefined();
+  });
+
+  it('emits structured checkpoint_restore reason codes, journal metrics, and per-hook exclusive timings', async () => {
+    const records: Array<{ message: string; context?: Record<string, unknown> }> = [];
+    const recordingLog: ILogService = {
+      ...noopLogger,
+      info: (msg: string, context?: Record<string, unknown>) => {
+        records.push({ message: msg, context });
+      },
+      child: () => recordingLog,
+    };
+
+    const notFoundStorage = new InMemoryStorageService();
+    const notFound = harness(notFoundStorage, undefined, undefined, recordingLog);
+    await seed(notFound.wire);
+    notFound.dispatcher.hooks.onDidRestore.register('hook-alpha', async (_ctx, next) => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await next();
+    });
+    await notFound.dispatcher.restore();
+    expect(records).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        message: 'agent restore phase',
+        context: expect.objectContaining({ phase: 'checkpoint_restore', status: 'completed', reason: 'not_found' }),
+      }),
+      expect.objectContaining({
+        message: 'agent restore phase',
+        context: expect.objectContaining({
+          phase: 'journal_replay',
+          status: 'completed',
+          offset: 0,
+          records: expect.any(Number),
+          midSaveMs: expect.any(Number),
+        }),
+      }),
+      expect.objectContaining({
+        message: 'agent restore phase',
+        context: expect.objectContaining({
+          phase: 'restore_hooks',
+          status: 'completed',
+          hooks: expect.objectContaining({ 'hook-alpha': expect.any(Number) }),
+        }),
+      }),
+    ]));
+
+    expect(await notFound.dispatcher.saveReplayCheckpoint?.()).toBe(true);
+    records.length = 0;
+    const exact = harness(notFoundStorage, undefined, undefined, recordingLog);
+    await exact.dispatcher.restore();
+    expect(records).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        message: 'agent restore phase',
+        context: expect.objectContaining({
+          phase: 'checkpoint_restore',
+          status: 'completed',
+          reason: 'exact_hit',
+          tailBytes: 0,
+        }),
+      }),
+    ]));
+
+    exact.wire.appendRecord({ type: 'context.append_message', message: message('user', 'tail-msg'), time: 99 });
+    await exact.wire.flush();
+    records.length = 0;
+    const tail = harness(notFoundStorage, undefined, undefined, recordingLog);
+    await tail.dispatcher.restore();
+    expect(records).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        message: 'agent restore phase',
+        context: expect.objectContaining({
+          phase: 'checkpoint_restore',
+          status: 'completed',
+          reason: 'tail_hit',
+        }),
+      }),
+      expect.objectContaining({
+        message: 'agent restore phase',
+        context: expect.objectContaining({
+          phase: 'journal_tail_replay',
+          status: 'completed',
+          records: 1,
+          midSaveMs: expect.any(Number),
+        }),
+      }),
+    ]));
+
+    const rawCkpt = await notFoundStorage.read(CHECKPOINT_SCOPE, CHECKPOINT_KEY);
+    const parsedCkpt = JSON.parse(Buffer.from(rawCkpt!).toString('utf8')) as Record<string, unknown>;
+    await notFoundStorage.write(
+      CHECKPOINT_SCOPE,
+      CHECKPOINT_KEY,
+      Buffer.from(JSON.stringify({ ...parsedCkpt, replayAbi: 999 })),
+    );
+    records.length = 0;
+    const abiMismatch = harness(notFoundStorage, undefined, undefined, recordingLog);
+    await abiMismatch.dispatcher.restore();
+    expect(records).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        message: 'agent restore phase',
+        context: expect.objectContaining({ phase: 'checkpoint_restore', reason: 'abi_mismatch' }),
+      }),
+    ]));
+
+    await notFoundStorage.write(CHECKPOINT_SCOPE, CHECKPOINT_KEY, rawCkpt!);
+    records.length = 0;
+    const keyMismatch = harness(notFoundStorage, missingDurableKey, undefined, recordingLog);
+    await keyMismatch.dispatcher.restore();
+    expect(records).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        message: 'agent restore phase',
+        context: expect.objectContaining({ phase: 'checkpoint_restore', reason: 'key_mismatch' }),
+      }),
+    ]));
+
+    const large = await largeCheckpoint();
+    const largeRaw = await large.storage.read(CHECKPOINT_SCOPE, CHECKPOINT_KEY);
+    const largeParsed = JSON.parse(Buffer.from(largeRaw!).toString('utf8')) as {
+      wire: { storeGeneration?: string; boundarySha256?: string };
+      [key: string]: unknown;
+    };
+
+    await large.storage.write(
+      CHECKPOINT_SCOPE,
+      CHECKPOINT_KEY,
+      Buffer.from(JSON.stringify({
+        ...largeParsed,
+        wire: { ...largeParsed.wire, storeGeneration: 'stale-generation' },
+      })),
+    );
+    records.length = 0;
+    const genMismatch = harness(large.storage, undefined, undefined, recordingLog);
+    await genMismatch.dispatcher.restore();
+    expect(records).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        message: 'agent restore phase',
+        context: expect.objectContaining({ phase: 'checkpoint_restore', reason: 'generation_mismatch' }),
+      }),
+    ]));
+
+    await large.storage.write(
+      CHECKPOINT_SCOPE,
+      CHECKPOINT_KEY,
+      Buffer.from(JSON.stringify({
+        ...largeParsed,
+        wire: { ...largeParsed.wire, mtimeMs: 1, boundarySha256: '0'.repeat(64) },
+      })),
+    );
+    records.length = 0;
+    const boundaryMismatch = harness(large.storage, undefined, undefined, recordingLog);
+    const boundaryReads = watchReads(boundaryMismatch.wire);
+    await boundaryMismatch.dispatcher.restore();
+    expect(boundaryReads.full).toBe(1);
+    expect(records).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        message: 'agent restore phase',
+        context: expect.objectContaining({ phase: 'checkpoint_restore', reason: 'boundary_mismatch' }),
+      }),
+    ]));
+
+    await large.storage.write(
+      CHECKPOINT_SCOPE,
+      CHECKPOINT_KEY,
+      Buffer.from(JSON.stringify({ ...largeParsed, graph: null })),
+    );
+    records.length = 0;
+    const decodeFailed = harness(large.storage, undefined, undefined, recordingLog);
+    await decodeFailed.dispatcher.restore();
+    expect(records).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        message: 'agent restore phase',
+        context: expect.objectContaining({ phase: 'checkpoint_restore', reason: 'decode_failed' }),
+      }),
+    ]));
+  });
+
+  it('tracks historical uncovered tail debt across restore so small subsequent appends auto-save a fresh checkpoint', async () => {
+    const storage = new InMemoryStorageService();
+    const seeded = harness(storage);
+    await seed(seeded.wire);
+    await seeded.dispatcher.restore();
+    expect(await seeded.dispatcher.saveReplayCheckpoint?.()).toBe(true);
+    const baseSize = (await bytesOf(storage)).byteLength;
+
+    const payload = 'z'.repeat(256 * 1024);
+    const count = Math.ceil(REPLAY_CHECKPOINT_GROWTH_BYTES / (256 * 1024)) + 2;
+    for (let i = 0; i < count; i += 1) {
+      seeded.wire.appendRecord({
+        type: 'context.append_message',
+        message: message('user', `lag-${i}-${payload}`),
+        time: 100 + i,
+      });
+    }
+    await seeded.wire.flush();
+    const laggedSize = (await bytesOf(storage)).byteLength;
+    expect(laggedSize - baseSize).toBeGreaterThanOrEqual(REPLAY_CHECKPOINT_GROWTH_BYTES);
+
+    vi.useFakeTimers();
+    try {
+      const reopened = harness(storage);
+      (reopened.dispatcher as unknown as EventDispatcherService).incrementalCheckpointBytes = 64 * 1024 * 1024;
+      const reopenedReads = watchReads(reopened.wire);
+
+      const originalSet = reopened.docs.set.bind(reopened.docs);
+      let failFirstCheckpointWrite = true;
+      reopened.docs.set = async (scope, key, value, options) => {
+        if (scope === CHECKPOINT_SCOPE && key === CHECKPOINT_KEY && failFirstCheckpointWrite) {
+          failFirstCheckpointWrite = false;
+          throw new Error('simulated transient checkpoint write failure');
+        }
+        return originalSet(scope, key, value, options);
+      };
+
+      await reopened.dispatcher.restore();
+      expect(reopenedReads.full).toBe(0);
+      expect(reopenedReads.tails).toEqual([baseSize]);
+
+      await vi.advanceTimersByTimeAsync(150);
+
+      await reopened.dispatcher.dispatchDurably(
+        new ContextAppendMessage({ message: message('user', 'tiny-follow-up') }),
+      );
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      await ticks();
+
+      const third = harness(storage);
+      const thirdReads = watchReads(third.wire);
+      await third.dispatcher.restore();
+      expect(thirdReads.full).toBe(0);
+      expect(thirdReads.tails).toEqual([]);
+      expect(texts(third.state).at(-1)).toBe('tiny-follow-up');
+
+      await third.dispatcher.dispatchDurably(
+        new ContextAppendMessage({ message: message('assistant', 'after-cut') }),
+      );
+      const fourth = harness(storage);
+      const fourthReads = watchReads(fourth.wire);
+      await fourth.dispatcher.restore();
+      expect(fourthReads.full).toBe(0);
+      expect(fourthReads.tails).toHaveLength(1);
+      expect(fourthReads.tails[0]!).toBeGreaterThan(laggedSize);
+      expect(texts(fourth.state).at(-1)).toBe('after-cut');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('skips mid-replay incremental checkpoint when remaining tail before EOF is below minCheckpointAdvance', async () => {
+    const storage = new InMemoryStorageService();
+    const seeded = harness(storage);
+    await seeded.wire.seal();
+    await seeded.dispatcher.restore();
+    for (let i = 0; i < 10; i += 1) {
+      await seeded.dispatcher.dispatchDurably(
+        new ContextAppendMessage({
+          message: message('user', `near-eof-${i}-${'a'.repeat(8192)}`),
+        }),
+      );
+    }
+    await storage.delete(CHECKPOINT_SCOPE, CHECKPOINT_KEY);
+    const totalSize = (await bytesOf(storage)).byteLength;
+
+    const replay = harness(storage);
+    (replay.dispatcher as unknown as EventDispatcherService).incrementalCheckpointBytes = Math.floor(totalSize * 0.7);
+    const setSpy = vi.spyOn(replay.docs, 'set');
+
+    await replay.dispatcher.restore();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const ckptWrites = setSpy.mock.calls.filter(([scope, key]) => scope === CHECKPOINT_SCOPE && key === CHECKPOINT_KEY);
+    expect(ckptWrites.length).toBe(1);
+  });
+
+  it('defers historical uncovered tail growth checkpoint scheduling until after restore_hooks finish', async () => {
+    const storage = new InMemoryStorageService();
+    const seeded = harness(storage);
+    await seed(seeded.wire);
+    await seeded.dispatcher.restore();
+    expect(await seeded.dispatcher.saveReplayCheckpoint?.()).toBe(true);
+
+    const payload = 'h'.repeat(256 * 1024);
+    const count = Math.ceil(REPLAY_CHECKPOINT_GROWTH_BYTES / (256 * 1024)) + 2;
+    for (let i = 0; i < count; i += 1) {
+      seeded.wire.appendRecord({
+        type: 'context.append_message',
+        message: message('user', `hist-${i}-${payload}`),
+        time: 200 + i,
+      });
+    }
+    await seeded.wire.flush();
+
+    vi.useFakeTimers();
+    try {
+      const reopened = harness(storage);
+      (reopened.dispatcher as unknown as EventDispatcherService).incrementalCheckpointBytes = 64 * 1024 * 1024;
+      let hookFinished = false;
+      let writesBeforeHookFinish = 0;
+      let totalWrites = 0;
+      const originalSet = reopened.docs.set.bind(reopened.docs);
+      reopened.docs.set = async (scope, key, value, options) => {
+        if (scope === CHECKPOINT_SCOPE && key === CHECKPOINT_KEY) {
+          totalWrites += 1;
+          if (!hookFinished) writesBeforeHookFinish += 1;
+        }
+        return originalSet(scope, key, value, options);
+      };
+
+      let releaseHook!: () => void;
+      const hookWait = new Promise<void>((resolve) => {
+        releaseHook = resolve;
+      });
+      reopened.dispatcher.hooks.onDidRestore.register('slow-hook', async (_ctx, next) => {
+        await reopened.dispatcher.dispatchDurably(
+          new ContextAppendMessage({ message: message('user', 'hook-append-1') }),
+        );
+        await hookWait;
+        await reopened.dispatcher.dispatchDurably(
+          new ContextAppendMessage({ message: message('user', 'hook-append-2') }),
+        );
+        hookFinished = true;
+        await next();
+      });
+
+      const restorePromise = reopened.dispatcher.restore();
+      await vi.advanceTimersByTimeAsync(1_800);
+      expect(writesBeforeHookFinish).toBe(0);
+      expect(totalWrites).toBe(0);
+
+      releaseHook();
+      await restorePromise;
+      await vi.advanceTimersByTimeAsync(1_500);
+      await ticks();
+
+      expect(writesBeforeHookFinish).toBe(0);
+      expect(totalWrites).toBe(1);
+
+      const verified = harness(storage);
+      const reads = watchReads(verified.wire);
+      await verified.dispatcher.restore();
+      expect(reads.full).toBe(0);
+      expect(reads.tails).toEqual([]);
+      expect(texts(verified.state).slice(-2)).toEqual(['hook-append-1', 'hook-append-2']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { LifecycleScope } from '#/app/scopes';
 import { ScopeActivation, registerScopedService, type ISessionScopeHandle } from '#/_base/di/scope';
@@ -23,6 +24,7 @@ import type { McpSessionCapability, McpSessionOverride, McpSessionOverrideValue 
 import { Service } from "#/_base/di/service";
 import { ErrorCodes, Error2, makeErrorPayload } from "#/errors";
 import { abortable } from '#/_base/utils/abort';
+import { resolvePath } from '#/_base/utils/paths';
 import { IAgentStateService } from '#/agent/state/agentState';
 import { ITelemetryService } from '#/app/telemetry/telemetry';
 import { sessionMediaOriginalsDir } from '#/agent/media/image-originals';
@@ -44,7 +46,10 @@ import type { McpServerConfig } from '#/mcpCore/config-schema';
 import { IAgentMcpService } from './mcp';
 import { qualifyMcpToolName } from '#/mcpCore/tool-naming';
 import { IMcpConfigStore } from '#/app/mcpConfig/configStore';
+import { IPluginService } from '#/app/plugin/plugin';
 import { IComputerAdmissionService, computerSelectionAdmits, isComputerMcpConfig, setComputerConnectionSelection } from '#/mcpCore/computer';
+import { readWorkspaceTrust } from '#/workspace/workspaceTrust/trustRecord';
+import { IWorkspaceTrust } from '#/workspace/workspaceTrust/workspaceTrust';
 import { IConfigService } from '#/app/config/config';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { COMPUTER_CONFIG_SECTION, computerToolsEnabled, type ComputerConfig } from '#/app/computer/configSection';
@@ -83,6 +88,22 @@ export const mcpDiscoveryWritesReadyKey = defineState<boolean>(
   () => false,
 );
 
+const MCP_TOOL_REFRESH_CONCURRENCY = 4;
+
+interface CapabilityCatalogCacheSlot {
+  generation: number;
+  cwd?: string;
+  trusted?: boolean;
+  entries?: readonly McpRegistryEntry[];
+}
+
+interface SessionCatalogState {
+  readonly entries: readonly McpRegistryEntry[];
+  readonly generation: number;
+  readonly cwd: string | undefined;
+  readonly trusted: boolean | undefined;
+}
+
 export class AgentMcpService extends Service implements IAgentMcpService {
   declare readonly _serviceBrand: undefined;
   private closing = false;
@@ -93,6 +114,10 @@ export class AgentMcpService extends Service implements IAgentMcpService {
   private computerLeaseArmed = false;
   private readonly pendingDiscoveries: Array<() => void> = [];
   private readonly refreshErrors = new Map<string, string>();
+  private readonly refreshingServers = new Map<string, number>();
+  private readonly deferredStatusChanges = new Map<string, McpServerEntry[]>();
+  private readonly catalogCache = new AsyncLocalStorage<CapabilityCatalogCacheSlot>();
+  private catalogGeneration = 0;
   private readonly reconnectableServerTools = new Map<string, readonly string[]>();
   private readonly selection: SessionMcpSelection;
   private sessionServerKeys?: ReadonlyMap<string, string>;
@@ -142,7 +167,9 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     void this.ensureSessionSelection();
     if (this.configService.onDidSectionChange !== undefined) {
       this.externalSubscriptions.add(this.configService.onDidSectionChange((event) => {
-        if (this.closing || event.domain !== COMPUTER_CONFIG_SECTION) return;
+        if (this.closing) return;
+        this.catalogGeneration += 1;
+        if (event.domain !== COMPUTER_CONFIG_SECTION) return;
         setComputerConnectionSelection(
           this.configService.get<ComputerConfig>(COMPUTER_CONFIG_SECTION)?.connection,
           this.computerAdmission?.current,
@@ -152,9 +179,13 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     }
     const capabilityPolicy = this.optionalPolicy();
     if (capabilityPolicy !== undefined) {
-      this.externalSubscriptions.add(capabilityPolicy.onDidChange(() => { this.reopenComputerSessions(); }));
-      this.watchComputerServers(capabilityPolicy);
+      this.externalSubscriptions.add(capabilityPolicy.onDidChange(() => {
+        this.catalogGeneration += 1;
+        this.reopenComputerSessions();
+      }));
     }
+    this.watchConfigStore(capabilityPolicy);
+    this.watchCatalogInvalidationSources();
     this._register(this.registry.registerPreparation(() => this.prepareCapabilities().catch((error: unknown) => {
       onUnexpectedError(error);
     })));
@@ -276,48 +307,148 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     return work;
   }
 
+  withCapabilityCatalogCache<T>(fn: (invalidate: () => void) => Promise<T>): Promise<T> {
+    const slot: CapabilityCatalogCacheSlot = { generation: this.catalogGeneration };
+    return this.catalogCache.run(slot, () => fn(() => {
+      slot.entries = undefined;
+      slot.cwd = undefined;
+      slot.trusted = undefined;
+      slot.generation = this.catalogGeneration;
+    }));
+  }
+
   async refreshCapabilities(): Promise<void> {
     await this.waitForInitialLoad();
     await this.ensureOverridesLoaded();
     const registry = this.serverRegistry;
     if (registry !== undefined) {
-      const catalog = await this.readSessionCatalog(registry);
-      this.updateSessionServerKeys(catalog);
-      const effective = effectiveEntries(catalog);
-      for (const entry of catalog) {
+      let catalogState = await this.readSessionCatalogState(registry);
+      this.updateSessionServerKeys(catalogState.entries);
+      let effective = effectiveEntries(catalogState.entries);
+      const applied = new Map<string, { readonly entry: McpRegistryEntry; readonly override: McpSessionOverrideValue | undefined }>();
+      let awaited = false;
+      let restarts = 0;
+      for (let index = 0; index < catalogState.entries.length; index += 1) {
+        if (awaited && await this.isCatalogStateStale(catalogState)) {
+          if (restarts >= 3) break;
+          restarts += 1;
+          this.invalidateActiveCatalogSlot();
+          catalogState = await this.readSessionCatalogState(registry);
+          this.updateSessionServerKeys(catalogState.entries);
+          effective = effectiveEntries(catalogState.entries);
+          awaited = false;
+          index = -1;
+          continue;
+        }
+        const entry = catalogState.entries[index]!;
         const override = this.selection.overrides.get(mcpLocatorKey(toMcpLocator(entry)));
         if (!sameRegistryEntry(entry, effective.get(entry.name))) continue;
+        const previous = applied.get(entry.name);
+        if (
+          previous !== undefined &&
+          previous.override === override &&
+          sameRegistryEntry(entry, previous.entry) &&
+          mcpServerConfigsEqual(entry.config, previous.entry.config)
+        ) {
+          continue;
+        }
         if (override === 'off') {
           this.mcpHandle.setServerEnabled?.(entry.name, false);
           this.unregisterMcpServer(entry.name);
+          applied.set(entry.name, { entry, override });
         } else if (override === 'on') {
+          awaited = true;
           await this.enableSessionServer(entry);
+          applied.set(entry.name, { entry, override });
         } else if (entry.source === 'global') {
           if (entry.config.enabled === false) {
             this.mcpHandle.setServerEnabled?.(entry.name, false);
             this.unregisterMcpServer(entry.name);
+            applied.set(entry.name, { entry, override });
           } else {
             const current = this.mcpHandle.connectionManager.configOf(entry.name);
             if (current === undefined || !mcpServerConfigsEqual(current, entry.config)) {
+              awaited = true;
               await this.mcpHandle.enableConfiguredServer?.(entry.name, entry.config, entry.source);
             }
+            applied.set(entry.name, { entry, override });
           }
         }
       }
     }
     const admitted = this.mcpHandle.admitCurrentServers?.() ?? new Set<string>();
-    for (const entry of this.list()) {
-      if (!admitted.has(entry.name) && !this.mcpHandle.isBaselineServer(entry.name)) continue;
-      if (entry.status === 'connected') {
-        try {
-          await this.mcpHandle.connectionManager.refreshToolList?.(entry.name);
-          this.refreshErrors.delete(entry.name);
-        } catch (error) {
-          this.refreshErrors.set(entry.name, `MCP tool catalog refresh failed (${error instanceof Error ? error.name : 'unknown error'})`);
+    const eligible = this.list().filter(
+      (entry) => admitted.has(entry.name) || this.mcpHandle.isBaselineServer(entry.name),
+    );
+    const connected = eligible.filter((entry) => entry.status === 'connected');
+    const outcomes = new Map<string, string | undefined>();
+    const refreshToolList = this.mcpHandle.connectionManager.refreshToolList;
+    if (connected.length > 0 && refreshToolList !== undefined) {
+      for (const entry of connected) {
+        this.refreshingServers.set(entry.name, (this.refreshingServers.get(entry.name) ?? 0) + 1);
+      }
+      let cursor = 0;
+      const workerCount = Math.min(MCP_TOOL_REFRESH_CONCURRENCY, connected.length);
+      try {
+        await Promise.all(
+          Array.from({ length: workerCount }, async () => {
+            while (cursor < connected.length) {
+              const entry = connected[cursor++]!;
+              try {
+                await refreshToolList.call(this.mcpHandle.connectionManager, entry.name);
+                outcomes.set(entry.name, undefined);
+              } catch (error) {
+                outcomes.set(
+                  entry.name,
+                  `MCP tool catalog refresh failed (${error instanceof Error ? error.name : 'unknown error'})`,
+                );
+              }
+            }
+          }),
+        );
+      } finally {
+        for (const entry of connected) {
+          const remaining = (this.refreshingServers.get(entry.name) ?? 1) - 1;
+          if (remaining <= 0) this.refreshingServers.delete(entry.name);
+          else this.refreshingServers.set(entry.name, remaining);
         }
       }
+    }
+    for (const entry of eligible) {
+      const deferred = this.deferredStatusChanges.get(entry.name);
+      this.deferredStatusChanges.delete(entry.name);
+      if (outcomes.has(entry.name)) {
+        const refreshError = outcomes.get(entry.name);
+        if (refreshError === undefined) this.refreshErrors.delete(entry.name);
+        else this.refreshErrors.set(entry.name, refreshError);
+      }
       const current = this.mcpHandle.connectionManager.get(entry.name);
-      if (current !== undefined) this.handleMcpServerStatusChange(current);
+      const hasLifecycleTransition = deferred !== undefined && deferred.some(
+        (event) => event.status === 'removed' || event.status === 'disabled' || event.status === 'needs-auth',
+      );
+      if (hasLifecycleTransition) {
+        for (const event of deferred) {
+          this.handleMcpServerStatusChange(event);
+        }
+        const lastDeferred = deferred.at(-1);
+        if (current !== undefined && (lastDeferred === undefined || current.status !== lastDeferred.status)) {
+          this.handleMcpServerStatusChange(current);
+        }
+      } else if (current !== undefined) {
+        this.handleMcpServerStatusChange(current);
+      } else if (deferred !== undefined && deferred.length > 0) {
+        this.handleMcpServerStatusChange(deferred.at(-1)!);
+      } else if (
+        this.mcpToolsByServer.has(entry.name) ||
+        this.reconnectableServerTools.has(entry.name) ||
+        this.computerSessions.has(entry.name)
+      ) {
+        this.handleMcpServerStatusChange({
+          ...entry,
+          status: 'removed',
+          toolCount: 0,
+        });
+      }
     }
   }
 
@@ -325,7 +456,7 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     await this.waitForInitialLoad();
     await this.ensureOverridesLoaded();
     const registry = this.requireServerRegistry();
-    const catalog = await this.readSessionCatalog(registry);
+    const catalog = await this.readSessionCatalog(registry, true);
     this.updateSessionServerKeys(catalog);
     const selected = catalog.find((entry) => sameMcpLocator(toMcpLocator(entry), input.locator));
     if (selected === undefined) {
@@ -407,13 +538,76 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     });
   }
 
-  private async readSessionCatalog(registry: IMcpRegistryService): Promise<readonly McpRegistryEntry[]> {
+  private invalidateActiveCatalogSlot(): void {
+    const slot = this.catalogCache.getStore();
+    if (slot === undefined) return;
+    slot.entries = undefined;
+    slot.cwd = undefined;
+    slot.trusted = undefined;
+    slot.generation = this.catalogGeneration;
+  }
+
+  private async currentWorkspaceTrust(cwd: string | undefined): Promise<boolean | undefined> {
+    const docs = this.documents.current;
+    if (docs === undefined || cwd === undefined) return undefined;
+    return readWorkspaceTrust(docs, resolvePath(process.cwd(), cwd));
+  }
+
+  private async isCatalogStateStale(state: SessionCatalogState): Promise<boolean> {
+    if (this.catalogGeneration !== state.generation) return true;
+    const cwd = this.workspaceCwd();
+    if (cwd !== state.cwd) return true;
+    return (await this.currentWorkspaceTrust(cwd)) !== state.trusted;
+  }
+
+  private async readSessionCatalog(
+    registry: IMcpRegistryService,
+    bypassCache = false,
+  ): Promise<readonly McpRegistryEntry[]> {
+    return (await this.readSessionCatalogState(registry, bypassCache)).entries;
+  }
+
+  private async readSessionCatalogState(
+    registry: IMcpRegistryService,
+    bypassCache = false,
+  ): Promise<SessionCatalogState> {
+    const cwd = this.workspaceCwd();
+    const trusted = await this.currentWorkspaceTrust(cwd);
+    const slot = bypassCache ? undefined : this.catalogCache.getStore();
+    if (
+      slot !== undefined &&
+      slot.entries !== undefined &&
+      slot.cwd === cwd &&
+      slot.trusted === trusted &&
+      slot.generation === this.catalogGeneration
+    ) {
+      return {
+        entries: slot.entries,
+        generation: slot.generation,
+        cwd: slot.cwd,
+        trusted: slot.trusted,
+      };
+    }
+    const generation = this.catalogGeneration;
     try {
-      return await registry.list({
-        cwd: this.workspaceCwd(),
+      const entries = await registry.list({
+        cwd,
         strict: true,
       });
+      if (slot !== undefined && generation === this.catalogGeneration) {
+        slot.generation = generation;
+        slot.cwd = cwd;
+        slot.trusted = trusted;
+        slot.entries = entries;
+      }
+      return { entries, generation, cwd, trusted };
     } catch (error) {
+      this.catalogGeneration += 1;
+      if (slot !== undefined) {
+        slot.entries = undefined;
+        slot.cwd = undefined;
+        slot.trusted = undefined;
+      }
       if (!this.closing) {
         this.sessionServerKeys = undefined;
         this.selectionReady = undefined;
@@ -473,6 +667,7 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     key: string,
     override: McpSessionOverrideValue,
   ): Promise<void> {
+    this.catalogGeneration += 1;
     const store = this.documents.current;
     const sessionId = this.sessionContext.sessionId;
     if (store === undefined || sessionId === undefined) {
@@ -546,6 +741,12 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     this.externalSubscriptions.add(
       this.onStatusChange((entry) => {
         if (this.closing) return;
+        if (this.refreshingServers.has(entry.name)) {
+          const queue = this.deferredStatusChanges.get(entry.name);
+          if (queue !== undefined) queue.push(entry);
+          else this.deferredStatusChanges.set(entry.name, [entry]);
+          return;
+        }
         this.refreshErrors.delete(entry.name);
         this.handleMcpServerStatusChange(entry);
       }),
@@ -608,25 +809,66 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     }
   }
 
-  private watchComputerServers(policy: IOptionalCapabilityPolicy): void {
-    if (typeof policy.noteComputerServers !== 'function') return;
+  private watchConfigStore(policy: IOptionalCapabilityPolicy | undefined): void {
     let store: IMcpConfigStore | undefined;
     try {
       store = this.instantiation.invokeFunction((accessor) => accessor.get(IMcpConfigStore));
     } catch {
       store = undefined;
     }
-    if (store === undefined || typeof store.list !== 'function') return;
+    if (store === undefined) return;
     const configStore = store;
-    const publish = () => {
-      if (this.closing) return;
-      void configStore.list().then((servers) => {
+    const publishComputer =
+      policy !== undefined && typeof policy.noteComputerServers === 'function' && typeof configStore.list === 'function'
+        ? () => {
+            if (this.closing) return;
+            void configStore.list().then((servers) => {
+              if (this.closing) return;
+              policy.noteComputerServers!(servers);
+            }).catch(() => undefined);
+          }
+        : undefined;
+    publishComputer?.();
+    if (typeof configStore.onDidWrite === 'function') {
+      this.externalSubscriptions.add(configStore.onDidWrite(() => {
         if (this.closing) return;
-        policy.noteComputerServers(servers);
-      }).catch(() => undefined);
-    };
-    publish();
-    if (typeof configStore.onDidWrite === 'function') this.externalSubscriptions.add(configStore.onDidWrite(() => { publish(); }));
+        this.catalogGeneration += 1;
+        publishComputer?.();
+      }));
+    }
+  }
+
+  private watchCatalogInvalidationSources(): void {
+    if (typeof this.mcpHandle.onDidConfigChange === 'function') {
+      this.externalSubscriptions.add(this.mcpHandle.onDidConfigChange(() => {
+        if (this.closing) return;
+        this.catalogGeneration += 1;
+      }));
+    }
+    let trust: IWorkspaceTrust | undefined;
+    try {
+      trust = this.instantiation.invokeFunction((accessor) => accessor.get(IWorkspaceTrust));
+    } catch {
+      trust = undefined;
+    }
+    if (typeof trust?.onDidChange === 'function') {
+      this.externalSubscriptions.add(trust.onDidChange(() => {
+        if (this.closing) return;
+        this.catalogGeneration += 1;
+      }));
+    }
+    let plugins: IPluginService | undefined;
+    try {
+      plugins = this.instantiation.invokeFunction((accessor) => accessor.get(IPluginService));
+    } catch {
+      plugins = undefined;
+    }
+    if (typeof plugins?.onDidReload === 'function') {
+      this.externalSubscriptions.add(plugins.onDidReload(() => {
+        if (this.closing) return;
+        this.catalogGeneration += 1;
+      }));
+    }
   }
 
   private optionalPolicy(): IOptionalCapabilityPolicy | undefined {

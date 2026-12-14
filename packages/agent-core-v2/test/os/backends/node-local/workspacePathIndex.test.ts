@@ -1313,4 +1313,194 @@ describe('WorkspacePathIndex demand start and coalesced mutations', () => {
       await index.dispose();
     }
   });
+
+  it('batches multi-directory deletions with prefix deduplication and a single byPath.keys pass without harming sibling prefixes', async () => {
+    const root = await makeTempDir();
+    await mkdir(join(root, 'dir-0', 'sub', 'deep'), { recursive: true });
+    await mkdir(join(root, 'dir-0-sibling'), { recursive: true });
+    await mkdir(join(root, 'keep'), { recursive: true });
+    await writeFile(join(root, 'dir-0', 'a.ts'), 'export const a = 1;');
+    await writeFile(join(root, 'dir-0', 'sub', 'b.ts'), 'export const b = 2;');
+    await writeFile(join(root, 'dir-0', 'sub', 'deep', 'c.ts'), 'export const c = 3;');
+    await writeFile(join(root, 'dir-0-sibling', 'stay.ts'), 'export const stay = 1;');
+    await writeFile(join(root, 'keep', 'root.ts'), 'export const rootFile = 1;');
+    for (let i = 1; i <= 12; i += 1) {
+      await mkdir(join(root, `dir-${i}`), { recursive: true });
+      await writeFile(join(root, `dir-${i}`, `f${i}.ts`), `export const f${i} = ${i};`);
+    }
+
+    const trigramPatches: Array<{ dirty: string[]; removed: string[] }> = [];
+    const cpu: ICpuWorkerService = {
+      _serviceBrand: undefined,
+      request: async <T>(operation: unknown) => {
+        const op = operation as {
+          readonly type: string;
+          readonly path?: string;
+          readonly entries?: ReadonlyArray<{ readonly path: string }>;
+          readonly removed?: readonly string[];
+        };
+        if (op.type === 'workspace.paths') {
+          const entries = [
+            workspacePathEntry(root, join(root, 'dir-0')),
+            workspacePathEntry(root, join(root, 'dir-0', 'a.ts')),
+            workspacePathEntry(root, join(root, 'dir-0', 'sub')),
+            workspacePathEntry(root, join(root, 'dir-0', 'sub', 'b.ts')),
+            workspacePathEntry(root, join(root, 'dir-0', 'sub', 'deep')),
+            workspacePathEntry(root, join(root, 'dir-0', 'sub', 'deep', 'c.ts')),
+            workspacePathEntry(root, join(root, 'dir-0-sibling')),
+            workspacePathEntry(root, join(root, 'dir-0-sibling', 'stay.ts')),
+            workspacePathEntry(root, join(root, 'keep')),
+            workspacePathEntry(root, join(root, 'keep', 'root.ts')),
+          ].filter((entry): entry is NonNullable<typeof entry> => entry !== undefined);
+          for (let i = 1; i <= 12; i += 1) {
+            const d = workspacePathEntry(root, join(root, `dir-${i}`));
+            const f = workspacePathEntry(root, join(root, `dir-${i}`, `f${i}.ts`));
+            if (d) entries.push(d);
+            if (f) entries.push(f);
+          }
+          for (let i = 0; i < 1_600; i += 1) {
+            entries.push({
+              path: `keep/filler-${i}.txt`,
+              name: `filler-${i}.txt`,
+              kind: 'file',
+              mtimeMs: 1_000,
+              ctimeMs: 1_000,
+              size: 16,
+              ino: 10_000 + i,
+            });
+          }
+          return { overflow: false, entries } as T;
+        }
+        if (op.type === 'workspace.path' && op.path !== undefined) {
+          return workspacePathEntry(root, op.path) as T;
+        }
+        if (op.type === 'workspace.trigram.begin' || op.type === 'workspace.trigram.finish') {
+          return true as T;
+        }
+        if (op.type === 'workspace.trigram.update') {
+          if (op.removed !== undefined) {
+            trigramPatches.push({
+              dirty: (op.entries ?? []).map((entry) => entry.path),
+              removed: [...op.removed],
+            });
+          }
+          return true as T;
+        }
+        return undefined as T;
+      },
+    };
+    const fakeWatcher = createFakeWatcher();
+    const index = new WorkspacePathIndex(root, cpu, join(root, '.trigram-cache'), {
+      watch: fakeWatcher.watch,
+    });
+    try {
+      await index.refresh();
+      await index.whenSettled();
+      await index.trigram!.whenReady();
+      expect(await index.glob(root, '**/*.ts')).toHaveLength(17);
+
+      const internalTable = index as unknown as {
+        byPath: Map<string, unknown>;
+        liveInserted: Set<string>;
+        directoryCounts: Map<string, number>;
+      };
+      const keysSpy = vi.spyOn(internalTable.byPath, 'keys');
+
+      await rm(join(root, 'dir-0'), { recursive: true, force: true });
+      for (let i = 1; i <= 12; i += 1) {
+        await rm(join(root, `dir-${i}`), { recursive: true, force: true });
+      }
+
+      fakeWatcher.emit('rename', 'dir-0/sub/deep');
+      fakeWatcher.emit('rename', 'dir-0');
+      fakeWatcher.emit('rename', 'dir-0/sub');
+      for (let i = 1; i <= 12; i += 1) {
+        fakeWatcher.emit('rename', `dir-${i}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      await index.whenSettled();
+      await index.trigram!.whenReady();
+
+      expect(keysSpy.mock.calls.length).toBe(1);
+      expect((await index.glob(root, '**/*.ts'))?.toSorted()).toEqual([
+        join(root, 'dir-0-sibling', 'stay.ts'),
+        join(root, 'keep', 'root.ts'),
+      ]);
+      expect(index.fuzzy('stay', false)?.map((entry) => entry.path)).toEqual(['dir-0-sibling/stay.ts']);
+      expect(index.fuzzy('deep', false)).toEqual([]);
+      expect(internalTable.liveInserted.size).toBe(0);
+      expect(internalTable.directoryCounts.get('dir-0')).toBeUndefined();
+      expect(internalTable.directoryCounts.get('dir-0-sibling')).toBe(1);
+      expect(internalTable.directoryCounts.get('keep')).toBe(1_601);
+
+      const removedAll = trigramPatches.flatMap((patch) => patch.removed);
+      expect(removedAll).toContain('dir-0/a.ts');
+      expect(removedAll).toContain('dir-0/sub/b.ts');
+      expect(removedAll).toContain('dir-0/sub/deep/c.ts');
+      expect(removedAll).not.toContain('dir-0-sibling/stay.ts');
+    } finally {
+      await index.dispose();
+    }
+  });
+
+  it('preserves a same-name file recreated after directory deletion in both live batches and scan replay', async () => {
+    const root = await makeTempDir();
+    await mkdir(join(root, 'target', 'nested'), { recursive: true });
+    await writeFile(join(root, 'target', 'nested', 'old.ts'), 'old');
+
+    let releaseScan!: () => void;
+    const scanGate = new Promise<void>((resolve) => {
+      releaseScan = resolve;
+    });
+    let scanCalls = 0;
+    const cpu: ICpuWorkerService = {
+      _serviceBrand: undefined,
+      request: async <T>(operation: unknown) => {
+        const op = operation as { readonly type: string; readonly path?: string };
+        if (op.type === 'workspace.paths') {
+          scanCalls += 1;
+          const entries = [
+            workspacePathEntry(root, join(root, 'target')),
+            workspacePathEntry(root, join(root, 'target', 'nested')),
+            workspacePathEntry(root, join(root, 'target', 'nested', 'old.ts')),
+          ].filter((entry): entry is NonNullable<typeof entry> => entry !== undefined);
+          if (scanCalls === 1) {
+            await scanGate;
+          }
+          return { overflow: false, entries } as T;
+        }
+        if (op.type === 'workspace.path' && op.path !== undefined) {
+          return workspacePathEntry(root, op.path) as T;
+        }
+        return undefined as T;
+      },
+    };
+    const fakeWatcher = createFakeWatcher();
+    const index = new WorkspacePathIndex(root, cpu, undefined, {
+      watch: fakeWatcher.watch,
+    });
+    try {
+      const refreshPromise = index.refresh();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      await rm(join(root, 'target'), { recursive: true, force: true });
+      await index.mutation(join(root, 'target'));
+      await writeFile(join(root, 'target'), 'recreated-as-file');
+      await index.mutation(join(root, 'target'));
+
+      releaseScan();
+      await refreshPromise;
+      await index.whenSettled();
+
+      const snapshotEntries = index.snapshot()?.entries ?? [];
+      expect(snapshotEntries.map((entry) => ({ path: entry.path, kind: entry.kind }))).toEqual([
+        { path: 'target', kind: 'file' },
+      ]);
+      expect(index.fuzzy('target', false)?.map((entry) => entry.path)).toEqual(['target']);
+      expect(index.fuzzy('old', false)).toEqual([]);
+    } finally {
+      releaseScan();
+      await index.dispose();
+    }
+  });
 });

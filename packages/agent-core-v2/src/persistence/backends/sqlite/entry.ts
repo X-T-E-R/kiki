@@ -85,30 +85,87 @@ function quarantineDatabaseSync(): void {
   rmSync(`${database}-shm`, { force: true });
 }
 
+function readSchemaIdentity(connection: DatabaseSync): { readonly application: number; readonly version: number; readonly complete: boolean } {
+  const hasUserObjects =
+    connection.prepare("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get() !== undefined;
+  const application = Number(connection.prepare('PRAGMA application_id').get()!['application_id']);
+  const version = Number(connection.prepare('PRAGMA user_version').get()!['user_version']);
+  if ((application !== 0 && application !== APPLICATION_ID) || version > 1) {
+    throw new Error('Unsupported query-store SQLite schema');
+  }
+  if (application === 0 && hasUserObjects) {
+    throw new Error('Unrecognized query-store SQLite database');
+  }
+  const complete = hasUserObjects && hasCompleteSchema(connection);
+  return { application, version, complete };
+}
+
+function readSchemaIdentitySnapshot(connection: DatabaseSync): { readonly application: number; readonly version: number; readonly complete: boolean } {
+  connection.exec('BEGIN DEFERRED');
+  try {
+    const state = readSchemaIdentity(connection);
+    connection.exec('COMMIT');
+    return state;
+  } catch (error) {
+    rollbackQuietly(connection);
+    throw error;
+  }
+}
+
+function hasCompleteSchema(connection: DatabaseSync): boolean {
+  const rows = connection.prepare(
+    "SELECT name FROM sqlite_master WHERE (type='table' AND name IN ('rows','columns','definitions')) OR (type='index' AND name='columns_by_key')",
+  ).all();
+  return rows.length === 4;
+}
+
 function openInternal(): DatabaseSync {
   if (db !== undefined) return db.connection;
   mkdirSync(dirname(database), { recursive: true, mode: 0o700 });
   const connection = new DatabaseSync(database);
   try {
-    connection.exec('PRAGMA busy_timeout=50; PRAGMA foreign_keys=ON; BEGIN IMMEDIATE');
-    const application = Number(connection.prepare('PRAGMA application_id').get()!['application_id']);
-    const version = Number(connection.prepare('PRAGMA user_version').get()!['user_version']);
-    if (application !== 0 && application !== APPLICATION_ID || version > 1) throw new Error('Unsupported query-store SQLite schema');
-    if (application === 0 && connection.prepare("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").get() !== undefined) throw new Error('Unrecognized query-store SQLite database');
-    if (application === APPLICATION_ID) {
+    connection.exec('PRAGMA busy_timeout=50; PRAGMA foreign_keys=ON');
+    let initial: { readonly application: number; readonly version: number; readonly complete: boolean } | undefined;
+    try {
+      initial = readSchemaIdentitySnapshot(connection);
+    } catch (error) {
+      if (
+        !(error instanceof Error) ||
+        (error.message !== 'Unsupported query-store SQLite schema' &&
+          error.message !== 'Unrecognized query-store SQLite database')
+      ) {
+        throw error;
+      }
+      initial = undefined;
+    }
+    if (initial !== undefined && initial.application === APPLICATION_ID) {
       const checkRow = connection.prepare('PRAGMA quick_check(1)').get() as Record<string, unknown> | undefined;
       const checkValue = checkRow === undefined ? undefined : Object.values(checkRow)[0];
-      if (checkValue !== 'ok') throw new Error(`SQLITE_CORRUPT: ${String(checkValue ?? 'integrity check failed')}`);
+      if (checkValue !== 'ok') {
+        throw new Error(`SQLITE_CORRUPT: ${typeof checkValue === 'string' ? checkValue : 'integrity check failed'}`);
+      }
     }
     connection.function('kiki_value', { deterministic: true }, (json, path) => { check(); return scalarKey(getPath(JSON.parse(String(json)), String(path))); });
     connection.function('kiki_order', { deterministic: true }, (json, path) => { check(); return sortValue(getPath(JSON.parse(String(json)), String(path))); });
     connection.function('kiki_order_key', { deterministic: true }, (json, path) => { check(); return totalSortKey(getPath(JSON.parse(String(json)), String(path))); });
-    connection.exec(`CREATE TABLE IF NOT EXISTS rows(collection TEXT NOT NULL, key BLOB NOT NULL, json TEXT NOT NULL CHECK(json_valid(json)), PRIMARY KEY(collection,key)) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS columns(collection TEXT NOT NULL, name TEXT NOT NULL, value REAL NOT NULL, key BLOB NOT NULL, PRIMARY KEY(collection,name,value,key), FOREIGN KEY(collection,key) REFERENCES rows(collection,key) ON DELETE CASCADE) WITHOUT ROWID;
-      CREATE INDEX IF NOT EXISTS columns_by_key ON columns(collection,key);
-      CREATE TABLE IF NOT EXISTS definitions(id INTEGER PRIMARY KEY, collection TEXT NOT NULL, name TEXT NOT NULL, json TEXT NOT NULL, UNIQUE(collection,name));
-      PRAGMA application_id=${APPLICATION_ID}; PRAGMA user_version=1; COMMIT;`);
-    connection.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8192; PRAGMA temp_store=FILE; PRAGMA journal_size_limit=67108864');
+    if (initial === undefined || initial.application !== APPLICATION_ID || initial.version < 1 || !initial.complete) {
+      connection.exec('BEGIN IMMEDIATE');
+      const locked = readSchemaIdentity(connection);
+      if (locked.application !== APPLICATION_ID || locked.version < 1 || !locked.complete) {
+        connection.exec(`CREATE TABLE IF NOT EXISTS rows(collection TEXT NOT NULL, key BLOB NOT NULL, json TEXT NOT NULL CHECK(json_valid(json)), PRIMARY KEY(collection,key)) WITHOUT ROWID;
+          CREATE TABLE IF NOT EXISTS columns(collection TEXT NOT NULL, name TEXT NOT NULL, value REAL NOT NULL, key BLOB NOT NULL, PRIMARY KEY(collection,name,value,key), FOREIGN KEY(collection,key) REFERENCES rows(collection,key) ON DELETE CASCADE) WITHOUT ROWID;
+          CREATE INDEX IF NOT EXISTS columns_by_key ON columns(collection,key);
+          CREATE TABLE IF NOT EXISTS definitions(id INTEGER PRIMARY KEY, collection TEXT NOT NULL, name TEXT NOT NULL, json TEXT NOT NULL, UNIQUE(collection,name));
+          PRAGMA application_id=${APPLICATION_ID}; PRAGMA user_version=1; COMMIT;`);
+      } else {
+        connection.exec('COMMIT');
+      }
+    }
+    const journalMode = String(connection.prepare('PRAGMA journal_mode').get()?.['journal_mode'] ?? '').toLowerCase();
+    if (journalMode !== 'wal') {
+      connection.exec('PRAGMA journal_mode=WAL');
+    }
+    connection.exec('PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8192; PRAGMA temp_store=FILE; PRAGMA journal_size_limit=67108864');
     db = {
       connection,
       get: connection.prepare(
@@ -120,7 +177,7 @@ function openInternal(): DatabaseSync {
       column: connection.prepare('INSERT INTO columns VALUES(?,?,?,?)'),
     };
     return connection;
-  } catch (error) { connection.close(); throw error; }
+  } catch (error) { rollbackQuietly(connection); connection.close(); throw error; }
 }
 
 function open(): DatabaseSync {

@@ -591,6 +591,109 @@ describe('AgentContextRebuildService', () => {
     await host.cleared.run({ deleteCount: 2 });
     expect(host.reload).not.toHaveBeenCalled();
   });
+
+  it('reuses a single MCP catalog read across restore rebuild while reflecting live post-refresh status and logging stage timings', async () => {
+    let catalogReads = 0;
+    let cachedCatalog: readonly string[] | undefined;
+    let liveConnection: McpSessionCapability['connection'] = 'unavailable';
+    const readCatalog = async (): Promise<readonly string[]> => {
+      if (cachedCatalog !== undefined) return cachedCatalog;
+      catalogReads += 1;
+      cachedCatalog = ['alpha'];
+      return cachedCatalog;
+    };
+    const host = createHost(disposables, {
+      mcp: {
+        withCapabilityCatalogCache: async (fn) => {
+          cachedCatalog = undefined;
+          try {
+            return await fn(() => {
+              cachedCatalog = undefined;
+            });
+          } finally {
+            cachedCatalog = undefined;
+          }
+        },
+        listMcpSessionCapabilities: async () => {
+          const names = await readCatalog();
+          return names.map((name) => ({
+            ...capability(name),
+            connection: liveConnection,
+          }));
+        },
+        refreshCapabilities: async () => {
+          await readCatalog();
+          liveConnection = 'connected';
+        },
+      },
+    });
+
+    await host.restore.run({});
+
+    expect(catalogReads).toBe(1);
+    expect(host.service.control()).toMatchObject({
+      trigger: 'restore',
+      outcome: 'applied',
+    });
+    expect(host.logInfo).toHaveBeenCalledWith(
+      'agent context rebuild stages',
+      expect.objectContaining({
+        trigger: 'restore',
+        elapsedMs: expect.any(Number),
+        stages: expect.objectContaining({
+          beforeSnapshotMs: expect.any(Number),
+          sourcesMs: expect.any(Number),
+          mcpRefreshMs: expect.any(Number),
+          afterSnapshotMs: expect.any(Number),
+        }),
+      }),
+    );
+  });
+
+  it('invalidates the MCP catalog cache when pluginsChanged is true during rebuild', async () => {
+    let catalogReads = 0;
+    let cachedCatalog: readonly string[] | undefined;
+    let pluginServers: readonly string[] = ['base'];
+    const readCatalog = async (): Promise<readonly string[]> => {
+      if (cachedCatalog !== undefined) return cachedCatalog;
+      catalogReads += 1;
+      cachedCatalog = [...pluginServers];
+      return cachedCatalog;
+    };
+    const host = createHost(disposables, {
+      sources: async () => {
+        pluginServers = ['base', 'newly-added'];
+        return { instructionsChanged: false, pluginsChanged: true };
+      },
+      mcp: {
+        withCapabilityCatalogCache: async (fn) => {
+          cachedCatalog = undefined;
+          try {
+            return await fn(() => {
+              cachedCatalog = undefined;
+            });
+          } finally {
+            cachedCatalog = undefined;
+          }
+        },
+        listMcpSessionCapabilities: async () => {
+          const names = await readCatalog();
+          return names.map((name) => capability(name));
+        },
+        refreshCapabilities: async () => {
+          await readCatalog();
+        },
+      },
+    });
+
+    await host.restore.run({});
+
+    expect(catalogReads).toBe(2);
+    expect(host.service.control()).toMatchObject({
+      trigger: 'restore',
+      outcome: 'applied',
+    });
+  });
 });
 
 interface HostOptions {
@@ -608,6 +711,7 @@ interface HostOptions {
   readonly mcp?: {
     listMcpSessionCapabilities?: () => Promise<readonly McpSessionCapability[]>;
     refreshCapabilities?: () => Promise<void>;
+    withCapabilityCatalogCache?: <T>(fn: (invalidate: () => void) => Promise<T>) => Promise<T>;
   };
   readonly listSkills?: () => readonly unknown[];
 }
@@ -624,6 +728,7 @@ function createHost(disposables: DisposableStore, options: HostOptions = {}) {
   const invalidate = vi.fn(() => 0);
   const setModel = vi.fn();
   const logError = vi.fn();
+  const logInfo = vi.fn();
   const profilesReload = vi.fn(options.profilesReload ?? (async () => undefined));
   const history = [{ role: 'user', text: 'kept' }];
   const prompt = {
@@ -650,7 +755,7 @@ function createHost(disposables: DisposableStore, options: HostOptions = {}) {
       reg.definePartialInstance(IAgentModelSwitchService, {
         hooks: { onDidCommitContextWindow: modelWindow },
       });
-      reg.definePartialInstance(ILogService, { error: logError });
+      reg.definePartialInstance(ILogService, { error: logError, info: logInfo });
       reg.defineInstance(ISessionExecutionControl, options.executionControl ?? stubExecutionControl());
       reg.definePartialInstance(IAgentScopeContext, { agentId: options.agentId ?? 'main' });
       reg.definePartialInstance(IAgentLoopService, options.loop ?? {
@@ -690,6 +795,9 @@ function createHost(disposables: DisposableStore, options: HostOptions = {}) {
         resolved: () => undefined,
         listMcpSessionCapabilities: options.mcp?.listMcpSessionCapabilities ?? (async () => []),
         refreshCapabilities: options.mcp?.refreshCapabilities ?? (async () => undefined),
+        ...(options.mcp?.withCapabilityCatalogCache === undefined
+          ? {}
+          : { withCapabilityCatalogCache: options.mcp.withCapabilityCatalogCache }),
       });
       reg.define(IAgentContextRebuildService, AgentContextRebuildService);
     },
@@ -707,6 +815,7 @@ function createHost(disposables: DisposableStore, options: HostOptions = {}) {
     invalidate,
     setModel,
     logError,
+    logInfo,
     profilesReload,
     history,
     prompt,

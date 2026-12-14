@@ -181,11 +181,32 @@ export class AgentContextRebuildService extends Disposable implements IAgentCont
     return this.stages(trigger, signal, propagate);
   }
 
-  private async stages(
+  private stages(
     trigger: ContextRebuildTrigger,
     signal: AbortSignal | undefined,
     propagate: boolean,
   ): Promise<ContextRebuildResult> {
+    return this.mcp.withCapabilityCatalogCache !== undefined
+      ? this.mcp.withCapabilityCatalogCache((invalidate) => this.runStages(trigger, signal, propagate, invalidate))
+      : this.runStages(trigger, signal, propagate);
+  }
+
+  private async runStages(
+    trigger: ContextRebuildTrigger,
+    signal: AbortSignal | undefined,
+    propagate: boolean,
+    invalidateMcpCatalog?: () => void,
+  ): Promise<ContextRebuildResult> {
+    const startedAt = performance.now();
+    const stageTimings: Record<string, number> = {};
+    const timeStage = async <T>(name: string, work: () => Promise<T>): Promise<T> => {
+      const stageStarted = performance.now();
+      try {
+        return await work();
+      } finally {
+        stageTimings[name] = Math.round(performance.now() - stageStarted);
+      }
+    };
     const completed: ContextRebuildSurface[] = [];
     const unsupported = this.limits();
     const skipped = new Set(unsupported.map((item) => item.surface));
@@ -200,29 +221,36 @@ export class AgentContextRebuildService extends Disposable implements IAgentCont
     const toolSnapshot = () => this.mcp.list().map(({ name }) => ({
       name,
       tools: this.mcp.resolved(name)?.rawTools,
-      enabledNames: [...(this.mcp.resolved(name)?.enabledNames ?? [])].sort(),
+      enabledNames: [...(this.mcp.resolved(name)?.enabledNames ?? [])].toSorted(),
     }));
     let changes: ContextRebuildChanges | undefined;
     let readiness: ContextRebuildResult['readiness'] | undefined;
     try {
       this.throwIfCancelled(signal);
-      beforeProfile = snapshotProfile(this.profile.data());
-      beforeContext = fingerprintContextMessages(this.context.get());
-      beforeFields = this.profile.getPromptFieldSnapshot();
-      await this.skills.ready;
-      beforeSkills = JSON.stringify(this.skills.catalog.listSkills());
-      beforeMcp = JSON.stringify({ capabilities: await this.mcp.listMcpSessionCapabilities(), tools: toolSnapshot() });
+      await timeStage('beforeSnapshotMs', async () => {
+        beforeProfile = snapshotProfile(this.profile.data());
+        beforeContext = fingerprintContextMessages(this.context.get());
+        beforeFields = this.profile.getPromptFieldSnapshot();
+        await this.skills.ready;
+        beforeSkills = JSON.stringify(this.skills.catalog.listSkills());
+        beforeMcp = JSON.stringify({ capabilities: await this.mcp.listMcpSessionCapabilities(), tools: toolSnapshot() });
+      });
       this.throwIfCancelled(signal);
-      sourceChanges = await this.sources.reload(trigger);
+      sourceChanges = await timeStage('sourcesMs', () => this.sources.reload(trigger));
+      if (trigger === 'manual' || sourceChanges.pluginsChanged) {
+        invalidateMcpCatalog?.();
+      }
       completed.push('instructions');
       this.throwIfCancelled(signal);
-      await this.profiles.reload();
+      await timeStage('profilesMs', () => this.profiles.reload());
       this.throwIfCancelled(signal);
-      await this.skills.reload();
+      await timeStage('skillsMs', () => this.skills.reload());
       completed.push('skills');
       this.throwIfCancelled(signal);
       try {
-        await this.profile.rebuildPromptContext({ preserveUnchangedRenderGeneration: trigger === 'restore' });
+        await timeStage('promptContextMs', () =>
+          this.profile.rebuildPromptContext({ preserveUnchangedRenderGeneration: trigger === 'restore' }),
+        );
       } catch (error) {
         if (beforeProfile !== undefined && this.profileCommitted(beforeProfile)) completed.push('profile', 'prompt_fields');
         throw error;
@@ -231,24 +259,30 @@ export class AgentContextRebuildService extends Disposable implements IAgentCont
       this.requester.invalidatePromptSnapshots();
       this.throwIfCancelled(signal);
       if (!skipped.has('plugins')) {
-        if (hasContext) {
-          if (isRunning || typeof this.plugin.refreshSessionStart !== 'function') await this.plugin.refreshSessionStartAtSafeBoundary();
-          else await this.plugin.refreshSessionStart();
-        }
+        await timeStage('pluginsMs', async () => {
+          if (hasContext) {
+            if (isRunning || typeof this.plugin.refreshSessionStart !== 'function') await this.plugin.refreshSessionStartAtSafeBoundary();
+            else await this.plugin.refreshSessionStart();
+          }
+        });
         completed.push('plugins');
         this.throwIfCancelled(signal);
       }
-      await this.mcp.refreshCapabilities();
+      await timeStage('mcpRefreshMs', () => this.mcp.refreshCapabilities());
       completed.push('mcp');
       this.throwIfCancelled(signal);
       if (!skipped.has('injections')) {
-        if (hasContext && isRunning) await this.injector.reconcileAllAtSafeBoundary();
+        await timeStage('injectionsMs', async () => {
+          if (hasContext && isRunning) await this.injector.reconcileAllAtSafeBoundary();
+        });
         completed.push('injections');
         this.throwIfCancelled(signal);
       }
-      const capabilities = await this.mcp.listMcpSessionCapabilities();
+      const { capabilities, pluginUsage } = await timeStage('afterSnapshotMs', async () => ({
+        capabilities: await this.mcp.listMcpSessionCapabilities(),
+        pluginUsage: await this.pluginUsage?.read(),
+      }));
       const afterMcp = JSON.stringify({ capabilities, tools: toolSnapshot() });
-      const pluginUsage = await this.pluginUsage?.read();
       this.throwIfCancelled(signal);
       changes = this.diffChanges({
         completed, skipped, sourceChanges, beforeProfile, beforeContext, beforeFields, beforeSkills, beforeMcp, afterMcp,
@@ -261,6 +295,13 @@ export class AgentContextRebuildService extends Disposable implements IAgentCont
         },
       };
       const result = this.result('applied', completed, unsupported, changes, readiness);
+      this.log.info?.('agent context rebuild stages', {
+        agentId: this.scope.agentId,
+        trigger,
+        outcome: result.outcome,
+        elapsedMs: Math.round(performance.now() - startedAt),
+        stages: stageTimings,
+      });
       await this.report(trigger, result);
       return result;
     } catch (error) {
@@ -287,6 +328,13 @@ export class AgentContextRebuildService extends Disposable implements IAgentCont
         }
       }
       const result = this.result(outcome, completed, unsupported, observed, readiness);
+      this.log.info?.('agent context rebuild stages', {
+        agentId: this.scope.agentId,
+        trigger,
+        outcome: result.outcome,
+        elapsedMs: Math.round(performance.now() - startedAt),
+        stages: stageTimings,
+      });
       await this.report(trigger, result, messageOf(error));
       if (propagate) throw error;
       return result;
