@@ -763,6 +763,7 @@ function agentMetaEquals(a: AgentMeta, b: AgentMeta): boolean {
     a.branchTurn?.outcome === b.branchTurn?.outcome &&
     a.resultSummary === b.resultSummary &&
     a.error === b.error &&
+    a.cancelSource === b.cancelSource &&
     a.taskId === b.taskId &&
     (a.runSources === b.runSources || JSON.stringify(a.runSources) === JSON.stringify(b.runSources)) &&
     (a.usage === b.usage || JSON.stringify(a.usage) === JSON.stringify(b.usage)) &&

@@ -33,7 +33,7 @@ import { IAgentConversationUndoService } from '#/agent/undo/undo';
 import { ErrorCodes } from '#/errors';
 import { ISessionMetadata } from '#/session/sessionMetadata/sessionMetadata';
 import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
-import { abortError } from '#/_base/utils/abort';
+import { sessionCloseCancellationReason, userCancellationReason } from '#/_base/utils/abort';
 import {
   configServices,
   createTestAgent,
@@ -1435,7 +1435,7 @@ describe('AgentTaskService — agent recovery notification bodies', () => {
     const { agent, ctx, manager } = createAgentTaskService();
     const taskId = manager.registerTask(
       agentTask(
-        Promise.reject(abortError('Session closed')),
+        Promise.reject(sessionCloseCancellationReason()),
         'download audio plugins',
         { agentId: 'agent-closed' },
       ),
@@ -1445,6 +1445,7 @@ describe('AgentTaskService — agent recovery notification bodies', () => {
     expect(manager.getTask(taskId)).toMatchObject({
       status: 'killed',
       stopReason: 'Session closed',
+      stopSource: 'session_close',
     });
     await vi.waitFor(() => expect(notifiedCount(ctx)).toBe(1));
     await drainNotifications(ctx);
@@ -1455,6 +1456,65 @@ describe('AgentTaskService — agent recovery notification bodies', () => {
     expect(text).toContain('Reason: Session closed');
     expect(text).toContain('AgentRun({ resume: "agent-closed" })');
     expect(text).not.toContain('Do not resume automatically');
+  }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
+
+  it('explicit stop with reason "Session closed" keeps stopSource=user and forbids automatic resume', async () => {
+    const { agent, ctx, manager } = createAgentTaskService();
+    const controller = new AbortController();
+    const taskId = manager.registerTask(
+      new SubagentTask(
+        {
+          agentId: 'agent-spoofed',
+          profileName: 'worker',
+          completion: new Promise((_resolve, reject) => {
+            controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true });
+          }),
+        },
+        'spoofed stop reason',
+        controller,
+      ),
+    );
+
+    await manager.stop(taskId, ' Session closed ');
+    expect(manager.getTask(taskId)).toMatchObject({
+      status: 'killed',
+      stopReason: 'Session closed',
+      stopSource: 'user',
+    });
+    await vi.waitFor(() => expect(notifiedCount(ctx)).toBe(1));
+    await drainNotifications(ctx);
+
+    const text = notificationMessageFor(agent, taskId).content[0]!.text;
+    expect(text).toContain('Title: Background agent killed');
+    expect(text).toContain('Do not resume automatically; first confirm that continuation is still authorized.');
+    expect(text).not.toContain('not stopped by user');
+    expect(text).not.toContain('AgentRun({ resume:');
+  }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
+
+  it('direct user cancellation of a child settles parent task as killed and forbids automatic resume even without parent sink abort', async () => {
+    const { agent, ctx, manager } = createAgentTaskService();
+    const taskId = manager.registerTask(
+      agentTask(
+        Promise.reject(userCancellationReason()),
+        'directly aborted subagent',
+        { agentId: 'agent-aborted' },
+      ),
+    );
+
+    await vi.waitFor(() => expect(manager.getTask(taskId)?.status).toBe('killed'));
+    expect(manager.getTask(taskId)).toMatchObject({
+      status: 'killed',
+      stopReason: 'Aborted by the user',
+      stopSource: 'user',
+    });
+    await vi.waitFor(() => expect(notifiedCount(ctx)).toBe(1));
+    await drainNotifications(ctx);
+
+    const text = notificationMessageFor(agent, taskId).content[0]!.text;
+    expect(text).toContain('Title: Background agent killed');
+    expect(text).toContain('was stopped by user.');
+    expect(text).toContain('Do not resume automatically; first confirm that continuation is still authorized.');
+    expect(text).not.toContain('AgentRun({ resume:');
   }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
 
   it('completed agent task body does not add resume instructions', async () => {

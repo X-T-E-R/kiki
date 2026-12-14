@@ -942,6 +942,7 @@ export interface SessionStateSnapshot {
       };
       readonly resultSummary?: string;
       readonly error?: string;
+      readonly cancelSource?: 'user' | 'session_close';
       readonly taskId?: string;
       readonly runSources?: Readonly<Record<string, /* AgentRunSource — packages/transcript/src/contract/agentReference.ts */ {
         readonly messageId: string;
@@ -10140,6 +10141,7 @@ export interface AgentStateSnapshot {
     readonly startedAt: number;
     readonly endedAt: number | null;
     readonly stopReason?: string;
+    readonly stopSource?: 'user' | 'session_close';
     readonly cleanupPending?: boolean;
     readonly terminalNotificationSuppressed?: boolean;
     readonly timeoutMs?: number;
@@ -10169,6 +10171,7 @@ export interface AgentStateSnapshot {
     readonly startedAt: number;
     readonly endedAt: number | null;
     readonly stopReason?: string;
+    readonly stopSource?: 'user' | 'session_close';
     readonly cleanupPending?: boolean;
     readonly terminalNotificationSuppressed?: boolean;
     readonly timeoutMs?: number;
@@ -10197,6 +10200,7 @@ export interface AgentStateSnapshot {
     readonly startedAt: number;
     readonly endedAt: number | null;
     readonly stopReason?: string;
+    readonly stopSource?: 'user' | 'session_close';
     readonly cleanupPending?: boolean;
     readonly terminalNotificationSuppressed?: boolean;
     readonly timeoutMs?: number;
@@ -10227,6 +10231,7 @@ export interface AgentStateSnapshot {
     readonly startedAt: number;
     readonly endedAt: number | null;
     readonly stopReason?: string;
+    readonly stopSource?: 'user' | 'session_close';
     readonly cleanupPending?: boolean;
     readonly terminalNotificationSuppressed?: boolean;
     readonly timeoutMs?: number;
@@ -10284,6 +10289,7 @@ export interface AgentStateSnapshot {
     readonly startedAt: number;
     readonly endedAt: number | null;
     readonly stopReason?: string;
+    readonly stopSource?: 'user' | 'session_close';
     readonly cleanupPending?: boolean;
     readonly terminalNotificationSuppressed?: boolean;
     readonly timeoutMs?: number;
@@ -10313,6 +10319,7 @@ export interface AgentStateSnapshot {
     readonly startedAt: number;
     readonly endedAt: number | null;
     readonly stopReason?: string;
+    readonly stopSource?: 'user' | 'session_close';
     readonly cleanupPending?: boolean;
     readonly terminalNotificationSuppressed?: boolean;
     readonly timeoutMs?: number;
@@ -10341,6 +10348,7 @@ export interface AgentStateSnapshot {
     readonly startedAt: number;
     readonly endedAt: number | null;
     readonly stopReason?: string;
+    readonly stopSource?: 'user' | 'session_close';
     readonly cleanupPending?: boolean;
     readonly terminalNotificationSuppressed?: boolean;
     readonly timeoutMs?: number;
@@ -10371,6 +10379,7 @@ export interface AgentStateSnapshot {
     readonly startedAt: number;
     readonly endedAt: number | null;
     readonly stopReason?: string;
+    readonly stopSource?: 'user' | 'session_close';
     readonly cleanupPending?: boolean;
     readonly terminalNotificationSuppressed?: boolean;
     readonly timeoutMs?: number;

@@ -1,3 +1,4 @@
+import type { CancellationSource } from '#/_base/utils/abort';
 import type { NegotiatedExecutorCapabilities } from '#/app/agentExecutor/capabilities';
 import type { Event } from '#/_base/event';
 import { createDecorator, type ServiceIdentifier } from '#/_base/di/instantiation';
@@ -34,6 +35,7 @@ export interface AgentMeta {
   readonly branchTurn?: { readonly startedAt: number; readonly endedAt: number; readonly outcome: 'completed' | 'failed' | 'cancelled' };
   readonly resultSummary?: string;
   readonly error?: string;
+  readonly cancelSource?: CancellationSource;
   readonly taskId?: string;
   readonly runSources?: Readonly<Record<string, import('@kiki/protocol').AgentRunSource>>;
   readonly usage?: TokenUsage;

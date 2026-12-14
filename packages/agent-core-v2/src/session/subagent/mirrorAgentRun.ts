@@ -4,7 +4,12 @@ import { z } from 'zod';
 import type { IAgentScopeHandle } from '#/_base/di/scope';
 import { ILogService } from '#/_base/log/log';
 import { toErrorDisplayMessage } from '#/_base/errors/errorMessage';
-import { isAbortError, userCancellationReason } from '#/_base/utils/abort';
+import {
+  isAbortError,
+  isSessionCloseCancellation,
+  userCancellationReason,
+  type CancellationSource,
+} from '#/_base/utils/abort';
 import { ISessionMetadata, type AgentMeta } from '#/session/sessionMetadata/sessionMetadata';
 import { ISessionExecutionControl } from '#/session/executionControl/executionControl';
 import { acknowledgeResumeOutcome } from '#/session/dispatch/resume';
@@ -130,12 +135,15 @@ export interface SubagentFailedPayload {
   /** The task this run registered under (see `SubagentStartedPayload.taskId`).
    *  Optional for cross-version tolerance. */
   readonly taskId?: string;
+  /** Structured cancellation source distinguishing real session shutdown from explicit user/parent stops. */
+  readonly cancelSource?: CancellationSource;
 }
 
 const subagentFailedSchema: z.ZodType<SubagentFailedPayload> = z.object({
   subagentId: z.string(),
   error: z.string(),
   taskId: z.string().optional(),
+  cancelSource: z.enum(['user', 'session_close']).optional(),
 });
 
 export class SubagentFailed extends Event2<SubagentFailedPayload> {
@@ -282,6 +290,7 @@ export async function mirrorAgentRun(
       contextTokens,
       toolCallCount,
       error: undefined,
+      cancelSource: undefined,
       parentSteering: parentSteering ?? null,
     });
     await dispatcher?.dispatch(
@@ -305,6 +314,9 @@ export async function mirrorAgentRun(
     if (requester.accessor.get(ISessionExecutionControl).isParked(run.agentId)) throw error;
     const cancelled = isAbortError(error) || (options.signal.aborted && error === options.signal.reason);
     const sessionClosed = cancelled && isSessionClosedCancellation(error, options.signal);
+    const cancelSource: CancellationSource | undefined = cancelled
+      ? (sessionClosed ? 'session_close' : 'user')
+      : undefined;
     const taskId = await options.resolveTaskId?.();
     if ((options.deferStarted !== true || taskId !== undefined) && (cancelled || !shouldSuppressFailure(options, error))) {
       const reason = sessionClosed ? SESSION_CLOSED_REASON : cancelled ? 'terminated' : errorMessage(error);
@@ -316,12 +328,14 @@ export async function mirrorAgentRun(
         contextTokens: childContextTokens(agentLifecycle, run.agentId),
         toolCallCount: childToolCallCount(agentLifecycle, run.agentId),
         error: reason,
+        cancelSource,
       });
       await dispatcher?.dispatch(
         new SubagentFailed({
           subagentId: run.agentId,
           error: reason,
           taskId,
+          cancelSource,
         }),
       );
     }
@@ -336,7 +350,7 @@ async function recordAgentOutcome(
   requester: IAgentScopeHandle,
   agentId: string,
   taskId: string | undefined,
-  outcome: Pick<AgentMeta, 'status' | 'completedAt' | 'resultSummary' | 'usage' | 'contextTokens' | 'toolCallCount' | 'error' | 'parentSteering'>,
+  outcome: Pick<AgentMeta, 'status' | 'completedAt' | 'resultSummary' | 'usage' | 'contextTokens' | 'toolCallCount' | 'error' | 'cancelSource' | 'parentSteering'>,
 ): Promise<void> {
   try {
     const metadata = requester.accessor.get(ISessionMetadata);
@@ -356,18 +370,8 @@ async function recordAgentOutcome(
 }
 
 function isSessionClosedCancellation(error: unknown, signal: AbortSignal): boolean {
-  if (error === SESSION_CLOSED_REASON) return true;
-  if (
-    error instanceof Error &&
-    isAbortError(error) &&
-    (error.message === SESSION_CLOSED_REASON || error.message === 'Agent loop disposed')
-  ) {
-    return true;
-  }
-  if (signal.aborted) {
-    if (signal.reason === SESSION_CLOSED_REASON) return true;
-    if (signal.reason instanceof Error && signal.reason.message === SESSION_CLOSED_REASON) return true;
-  }
+  if (isSessionCloseCancellation(error)) return true;
+  if (signal.aborted && isSessionCloseCancellation(signal.reason)) return true;
   return false;
 }
 

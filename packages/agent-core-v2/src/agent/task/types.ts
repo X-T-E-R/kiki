@@ -1,3 +1,5 @@
+import type { CancellationSource } from '#/_base/utils/abort';
+
 export type AgentTaskStatus =
   | 'running'
   | 'completed'
@@ -20,6 +22,7 @@ export type AgentTaskSettlementStatus = 'completed' | 'failed' | 'timed_out' | '
 export interface AgentTaskSettlement {
   readonly status: AgentTaskSettlementStatus;
   readonly stopReason?: string;
+  readonly stopSource?: CancellationSource;
 }
 
 export type TaskLifetime = 'finite' | 'service';
@@ -43,6 +46,7 @@ export interface AgentTaskInfoBase {
   readonly startedAt: number;
   readonly endedAt: number | null;
   readonly stopReason?: string;
+  readonly stopSource?: CancellationSource;
   readonly cleanupPending?: boolean;
   readonly terminalNotificationSuppressed?: boolean;
   readonly timeoutMs?: number;

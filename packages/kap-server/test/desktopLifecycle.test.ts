@@ -13,7 +13,12 @@ import { IHostProcessService, type IHostProcess } from '@kiki/agent-core-v2/os/i
 import { ISessionMcpHandle } from '@kiki/agent-core-v2/session/mcp/sessionMcpHandle';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { IAgentCollaborationMessageStore, IAgentExecutionService, IAgentLifecycleService, IAgentLoopService, IAgentTaskService, ISessionActivityView, ISessionExecutionControl, ISessionManager, IThreadMailboxStore } from '@kiki/agent-core-v2';
+import { IAgentContextMemoryService, IAgentCollaborationMessageStore, IAgentExecutionService, IAgentLifecycleService, IAgentLoopService, IAgentProfileService, IAgentPromptService, IAgentTaskService, IAuthSummaryService, IModelCatalog, ISessionActivityView, ISessionExecutionControl, ISessionManager, ISessionSubagentService, IThreadMailboxStore, SubagentTask } from '@kiki/agent-core-v2';
+import { ITaskStopTool } from '@kiki/agent-core-v2/agent/tools/task/task-stop/task-stop';
+import type { Model } from '@kiki/agent-core-v2/kosong/model/catalog';
+import { HOT_SWITCH_CONTINUATION_PROMPT } from '@kiki/agent-core-v2/session/executionControl/resumeAgentTask';
+import { mirrorAgentRun } from '@kiki/agent-core-v2/session/subagent/mirrorAgentRun';
+import type { SessionMeta } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetadata';
 import { addUnexpectedErrorListener } from '@kiki/agent-core-v2/_base/errors/unexpectedError';
 import { desktopLifecycleStateSchema, metaResponseSchema } from '@kiki/protocol';
 import {
@@ -845,4 +850,365 @@ describe('desktop-managed shared lifecycle', () => {
       await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     }
   }, 30_000);
+
+  it('distinguishes real hot-switch shutdown, TaskStop(" Session closed "), and direct :abort { agent_id } end to end', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kiki-lifecycle-3path-'));
+    let server1: RunningServer | undefined;
+    let server2: RunningServer | undefined;
+    const createStubCatalog = (
+      handler: (info: { readonly agentId?: string; readonly promptText: string; readonly signal?: AbortSignal }) => Promise<string>,
+    ): IModelCatalog => {
+      const model = {
+        id: 'stub', name: 'stub', aliases: [], protocol: 'openai', headers: {},
+        capabilities: { image_in: false, video_in: false, audio_in: false, thinking: true, tool_use: true, max_context_tokens: 100000 },
+        maxContextSize: 100000, supportEfforts: ['high'], defaultEffort: 'high', alwaysThinking: false,
+        providerName: 'stub', imagePolicy: { acceptedTypes: new Set(['image/png']), convertUnsupported: 'off' },
+        authProvider: { getAuth: async () => ({ apiKey: 'fixture' }) },
+      } as Model;
+      const unavailable = (): never => { throw new Error('Unused fixture model operation'); };
+      return {
+        _serviceBrand: undefined,
+        get: () => model,
+        getRequester: () => ({
+          model,
+          request: async function* (input, signal, params) {
+            const promptText = input.messages
+              .flatMap((message) => message.content)
+              .filter((part): part is { readonly type: 'text'; readonly text: string } => part.type === 'text')
+              .map((part) => part.text)
+              .join('\n');
+            const reply = await handler({
+              agentId: params.attribution.agentId,
+              promptText,
+              signal,
+            });
+            yield {
+              type: 'finish' as const,
+              message: {
+                role: 'assistant' as const,
+                content: [{ type: 'text' as const, text: reply }],
+                toolCalls: [],
+              },
+              providerFinishReason: 'completed' as const,
+            };
+          },
+        }),
+        getConnectionRequester: unavailable,
+        getConnectionEndpoint: unavailable,
+        inspect: unavailable,
+        ping: unavailable,
+        findByName: () => [],
+        listModels: async () => [],
+        listProviders: async () => [],
+        getProvider: unavailable,
+        setDefaultModel: unavailable,
+      };
+    };
+    const startWithCatalog = (catalog: IModelCatalog) => startServer({
+      hostIdentity: TEST_HOST_IDENTITY,
+      host: '127.0.0.1',
+      port: 0,
+      homeDir: root,
+      env: { ...process.env, KIKI_DESKTOP_BUNDLED: '1' },
+      logLevel: 'silent',
+      seeds: [
+        [IModelCatalog, catalog],
+        [IAuthSummaryService, { _serviceBrand: undefined, summarize: async () => [], ensureReady: async () => {} }],
+      ],
+    });
+    const launchNativeSubagent = async (
+      server: RunningServer,
+      sessionId: string,
+      agentId: string,
+      prompt: string,
+      description: string,
+    ) => {
+      const session = server.core.accessor.get(ISessionManager).get(sessionId)!;
+      const lifecycle = session.accessor.get(IAgentLifecycleService);
+      const main = lifecycle.get('main') ?? await lifecycle.create({ agentId: 'main' });
+      await main.accessor.get(IAgentProfileService).bind({ profile: 'agent', model: 'stub', thinking: 'high' });
+      const child = await lifecycle.create({
+        agentId,
+        delegator: { kind: 'agent', agentId: 'main' },
+        binding: { profile: 'agent', model: 'stub', thinking: 'high' },
+      });
+      const mainTasks = main.accessor.get(IAgentTaskService);
+      const taskId = mainTasks.allocateTaskId!('agent');
+      const controller = new AbortController();
+      const rawRun = await session.accessor.get(ISessionSubagentService).run(
+        child.id,
+        { kind: 'prompt', prompt },
+        { signal: controller.signal },
+      );
+      const completion = mirrorAgentRun(main, rawRun, {
+        signal: controller.signal,
+        profileName: 'agent',
+        resolveTaskId: () => taskId,
+      });
+      mainTasks.registerTask(
+        new SubagentTask(
+          {
+            agentId: child.id,
+            profileName: 'agent',
+            completion: completion.then((result) => ({
+              result: result.summary,
+              usage: result.usage,
+              continued: result.continued,
+            })),
+          },
+          description,
+          controller,
+        ),
+        { taskId, detached: true },
+      );
+      return { session, main, child, taskId };
+    };
+
+    try {
+      vi.stubEnv('KIKI_SEARCH_DISABLED', '1');
+      await writeFile(join(root, 'config.toml'), [
+        'default_model = "stub"',
+        '[search]', 'enabled = false',
+        '[cron]', 'manualTick = true',
+        '[providers.stub]', 'type = "openai"', 'base_url = "http://127.0.0.1:9999"', 'api_key = "YOUR_API_KEY"',
+        '[models.stub]', 'provider = "stub"', 'model = "stub"', 'max_context_size = 4000',
+      ].join('\n'));
+
+      const startedAgents = new Map<string, () => void>();
+      const waitAgentStarted = (agentId: string) => new Promise<void>((resolve) => {
+        startedAgents.set(agentId, resolve);
+      });
+      const boot1Calls: { readonly agentId?: string; readonly promptText: string }[] = [];
+      server1 = await startWithCatalog(createStubCatalog(async ({ agentId, promptText, signal }) => {
+        boot1Calls.push({ agentId, promptText });
+        if (agentId !== undefined && agentId !== 'main') {
+          startedAgents.get(agentId)?.();
+          return new Promise<string>((_resolve, reject) => {
+            if (signal?.aborted) {
+              reject(signal.reason);
+              return;
+            }
+            signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
+        }
+        return 'main acknowledged';
+      }));
+
+      const abortSessionRes = await call(server1, '/api/sessions', { metadata: { cwd: root } });
+      expect(abortSessionRes.code).toBe(0);
+      const abortSessionId = (abortSessionRes.data as { id: string }).id;
+      const directAbortStarted = waitAgentStarted('sub-direct-abort');
+      const directAbortLaunch = await launchNativeSubagent(
+        server1,
+        abortSessionId,
+        'sub-direct-abort',
+        'hang:direct-abort',
+        'directly aborted background child',
+      );
+      await directAbortStarted;
+
+      const abortResponse = await call(server1, `/api/sessions/${abortSessionId}:abort`, {
+        agent_id: 'sub-direct-abort',
+      });
+      expect(abortResponse).toMatchObject({ code: 0, data: { aborted: true } });
+
+      const abortMainTasks = directAbortLaunch.main.accessor.get(IAgentTaskService);
+      await vi.waitFor(() => {
+        expect(abortMainTasks.getTask(directAbortLaunch.taskId)?.status).toBe('killed');
+      }, { timeout: 10_000 });
+      expect(abortMainTasks.getTask(directAbortLaunch.taskId)).toMatchObject({
+        status: 'killed',
+        stopReason: 'Aborted by the user',
+        stopSource: 'user',
+      });
+
+      const abortMainMemory = directAbortLaunch.main.accessor.get(IAgentContextMemoryService);
+      let directAbortNotificationText = '';
+      await vi.waitFor(() => {
+        const texts = abortMainMemory.get()
+          .flatMap((message) => message.content)
+          .filter((part): part is { readonly type: 'text'; readonly text: string } => part.type === 'text')
+          .map((part) => part.text);
+        directAbortNotificationText = texts.find((text) => text.includes(directAbortLaunch.taskId)) ?? '';
+        expect(directAbortNotificationText.length).toBeGreaterThan(0);
+      }, { timeout: 10_000 });
+      expect(directAbortNotificationText).toContain('was stopped by user.');
+      expect(directAbortNotificationText).toContain(
+        'The execution was stopped. Do not resume automatically; first confirm that continuation is still authorized.',
+      );
+      expect(directAbortNotificationText).not.toContain('AgentRun({ resume:');
+      expect(directAbortNotificationText).not.toContain('not stopped by user');
+
+      const switchSessionRes = await call(server1, '/api/sessions', { metadata: { cwd: root } });
+      expect(switchSessionRes.code).toBe(0);
+      const switchSessionId = (switchSessionRes.data as { id: string }).id;
+      const hotSwitchStarted = waitAgentStarted('sub-hotswitch');
+      const spoofedStarted = waitAgentStarted('sub-spoofed');
+      const hotSwitchLaunch = await launchNativeSubagent(
+        server1,
+        switchSessionId,
+        'sub-hotswitch',
+        'hang:hotswitch',
+        'real hot-switch interrupted child',
+      );
+      const spoofedLaunch = await launchNativeSubagent(
+        server1,
+        switchSessionId,
+        'sub-spoofed',
+        'hang:spoofed',
+        'task-stop spoofed child',
+      );
+      await Promise.all([hotSwitchStarted, spoofedStarted]);
+
+      const switchSessionDir = hotSwitchLaunch.session.accessor.get(ISessionContext).sessionDir;
+      const control1 = hotSwitchLaunch.session.accessor.get(ISessionExecutionControl);
+      await expect(control1.pause({ operationId: 'hot-switch:e2e-3path' })).resolves.toMatchObject({
+        phase: 'pausing',
+      });
+
+      const taskStopTool = hotSwitchLaunch.main.accessor.get(ITaskStopTool);
+      const stopExecution = await taskStopTool.resolveExecution({
+        task_id: spoofedLaunch.taskId,
+        reason: ' Session closed ',
+      });
+      if (!('execute' in stopExecution)) throw new Error('Expected executable TaskStop result');
+      const stopResult = await stopExecution.execute({
+        turnId: 1,
+        toolCallId: 'call-task-stop-spoof',
+        signal: new AbortController().signal,
+      });
+      expect(stopResult.isError).toBe(false);
+      expect(stopResult.output).toContain(`task_id: ${spoofedLaunch.taskId}`);
+      expect(stopResult.output).toContain('status: killed');
+      expect(stopResult.output).toContain('reason: Session closed');
+      expect(hotSwitchLaunch.main.accessor.get(IAgentTaskService).getTask(spoofedLaunch.taskId)).toMatchObject({
+        status: 'killed',
+        stopReason: 'Session closed',
+        stopSource: 'user',
+      });
+
+      const lifecycleState = desktopLifecycleStateSchema.parse((await call(server1, '/api/desktop-lifecycle')).data);
+      expect((await call(server1, '/api/desktop-lifecycle', {
+        action: 'update',
+        server_id: lifecycleState.server_id,
+        consent: true,
+        interrupt_work: true,
+      })).code).toBe(0);
+      await server1.closed;
+      await expect(server1.exitReceipt).resolves.toMatchObject({
+        callerOutcome: 'resolved',
+        cleanupOutcome: 'closed',
+        resourcesAfter: 0,
+      });
+      expect((await server1.exitReceipt).failureDomain).toBeUndefined();
+
+      const persistedHotSwitchTask = JSON.parse(
+        await readFile(join(switchSessionDir, 'agents', 'main', 'tasks', `${hotSwitchLaunch.taskId}.json`), 'utf8'),
+      ) as { readonly status: string; readonly stopReason?: string; readonly stopSource?: string };
+      expect(persistedHotSwitchTask).toMatchObject({
+        status: 'killed',
+        stopReason: 'Session closed',
+        stopSource: 'session_close',
+      });
+
+      const persistedSpoofedTask = JSON.parse(
+        await readFile(join(switchSessionDir, 'agents', 'main', 'tasks', `${spoofedLaunch.taskId}.json`), 'utf8'),
+      ) as { readonly status: string; readonly stopReason?: string; readonly stopSource?: string };
+      expect(persistedSpoofedTask).toMatchObject({
+        status: 'killed',
+        stopReason: 'Session closed',
+        stopSource: 'user',
+      });
+
+      const persistedSessionMeta = JSON.parse(
+        await readFile(join(switchSessionDir, 'state.json'), 'utf8'),
+      ) as SessionMeta;
+      expect(persistedSessionMeta.agents?.['sub-hotswitch']).toMatchObject({
+        status: 'cancelled',
+        error: 'Session closed',
+        cancelSource: 'session_close',
+      });
+      expect(persistedSessionMeta.agents?.['sub-spoofed']).toMatchObject({
+        status: 'cancelled',
+        error: 'terminated',
+        cancelSource: 'user',
+      });
+
+      const boot2Calls: { readonly agentId?: string; readonly promptText: string }[] = [];
+      server2 = await startWithCatalog(createStubCatalog(async ({ agentId, promptText }) => {
+        boot2Calls.push({ agentId, promptText });
+        return `boot2-finished:${agentId ?? 'unknown'}`;
+      }));
+
+      const cancelPauseRes = await call(server2, '/api/klient/call', {
+        procedure: {
+          scope: 'session',
+          sessionId: switchSessionId,
+          service: 'sessionExecutionControl',
+          method: 'cancelPause',
+        },
+        params: [{
+          operationId: 'hot-switch:e2e-3path:cancelPause',
+          pauseOperationId: 'hot-switch:e2e-3path',
+        }],
+      });
+      expect(cancelPauseRes).toMatchObject({
+        code: 0,
+        data: { phase: 'running' },
+      });
+
+      await vi.waitFor(() => {
+        expect(boot2Calls.filter((entry) => entry.agentId === 'sub-hotswitch')).toHaveLength(1);
+      }, { timeout: 15_000 });
+
+      const restoredSession = server2.core.accessor.get(ISessionManager).get(switchSessionId)!;
+      const restoredMain = restoredSession.accessor.get(IAgentLifecycleService).get('main')!;
+      const restoredMainTasks = restoredMain.accessor.get(IAgentTaskService);
+      await vi.waitFor(() => {
+        const resumedHotSwitchTasks = restoredMainTasks.list(false).filter(
+          (task) => task.kind === 'agent' && task.agentId === 'sub-hotswitch' && task.taskId !== hotSwitchLaunch.taskId,
+        );
+        expect(resumedHotSwitchTasks).toHaveLength(1);
+        expect(resumedHotSwitchTasks[0]?.status).toBe('completed');
+      }, { timeout: 15_000 });
+
+      const hotSwitchCalls = boot2Calls.filter((entry) => entry.agentId === 'sub-hotswitch');
+      expect(hotSwitchCalls).toHaveLength(1);
+      expect(hotSwitchCalls[0]?.promptText).toContain(HOT_SWITCH_CONTINUATION_PROMPT);
+
+      const spoofedBoot2Calls = boot2Calls.filter((entry) => entry.agentId === 'sub-spoofed');
+      expect(spoofedBoot2Calls).toHaveLength(0);
+      const spoofedTasksOnMain = restoredMainTasks.list(false).filter(
+        (task) => task.kind === 'agent' && task.agentId === 'sub-spoofed',
+      );
+      expect(spoofedTasksOnMain.map((task) => task.taskId)).toEqual([spoofedLaunch.taskId]);
+      expect(spoofedTasksOnMain[0]).toMatchObject({
+        status: 'killed',
+        stopReason: 'Session closed',
+        stopSource: 'user',
+      });
+      const restoredSpoofed = restoredSession.accessor.get(IAgentLifecycleService).get('sub-spoofed');
+      if (restoredSpoofed !== undefined) {
+        expect(restoredSpoofed.accessor.get(IAgentPromptService).list()).toMatchObject({
+          active: undefined,
+          launching: undefined,
+          pending: [],
+        });
+        expect(restoredSpoofed.accessor.get(IAgentLoopService).status()).toMatchObject({
+          state: 'idle',
+          pendingTurnIds: [],
+        });
+        const spoofedTexts = restoredSpoofed.accessor.get(IAgentContextMemoryService).get()
+          .flatMap((message) => message.content)
+          .filter((part): part is { readonly type: 'text'; readonly text: string } => part.type === 'text')
+          .map((part) => part.text);
+        expect(spoofedTexts.join('\n')).not.toContain(HOT_SWITCH_CONTINUATION_PROMPT);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      await server2?.close();
+      await server1?.close();
+      await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
+  }, 45_000);
 });

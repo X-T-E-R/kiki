@@ -14,6 +14,8 @@ export function isAbortError(error: unknown): boolean {
   );
 }
 
+export type CancellationSource = 'user' | 'session_close';
+
 export class UserCancellationError extends Error {
   readonly userCancelled = true;
 
@@ -29,6 +31,27 @@ export function userCancellationReason(): UserCancellationError {
 
 export function isUserCancellation(value: unknown): value is UserCancellationError {
   return value instanceof UserCancellationError;
+}
+
+export class SessionCloseCancellationError extends Error {
+  readonly sessionClosed = true;
+
+  constructor(message = 'Session closed') {
+    super(message);
+    this.name = 'AbortError';
+  }
+}
+
+export function sessionCloseCancellationReason(message?: string): SessionCloseCancellationError {
+  return new SessionCloseCancellationError(message);
+}
+
+export function isSessionCloseCancellation(value: unknown): value is SessionCloseCancellationError {
+  return value instanceof SessionCloseCancellationError;
+}
+
+export function cancellationSourceOf(value: unknown): CancellationSource | undefined {
+  return value === 'user' || value === 'session_close' ? value : undefined;
 }
 
 export function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {

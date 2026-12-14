@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { join } from 'pathe';
 
+import { cancellationSourceOf } from '#/_base/utils/abort';
 import { BugIndicatingError } from '#/errors';
 import { isoDateTimeSchema } from '#/_base/utils/isoDateTime';
 import type { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
@@ -429,6 +430,7 @@ function normalizePersistedTask(task: DiskPersistedTask): PersistedTask {
   const live = {
     ...task,
     detached: task.detached ?? true,
+    stopSource: cancellationSourceOf(task.stopSource),
   };
   if (live.kind !== 'agent') return live;
   const record = live as Extract<PersistedTask, { kind: 'agent' }> & {
@@ -443,6 +445,7 @@ function normalizePersistedTask(task: DiskPersistedTask): PersistedTask {
     startedAt: record.startedAt,
     endedAt: record.endedAt,
     stopReason: record.stopReason,
+    stopSource: record.stopSource,
     cleanupPending: record.cleanupPending,
     terminalNotificationSuppressed: record.terminalNotificationSuppressed,
     timeoutMs: record.timeoutMs,

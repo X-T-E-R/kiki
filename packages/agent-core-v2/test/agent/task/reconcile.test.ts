@@ -481,6 +481,7 @@ describe('AgentTaskService — loadFromDisk + reconcile', () => {
         type: 'sub',
         status: 'cancelled',
         error: 'Session closed',
+        cancelSource: 'session_close',
         taskId: 'agent-closed01',
         completedAt: 1_700_000_400,
       });
@@ -671,17 +672,34 @@ describe('readCommittedAgentRunOutcomes', () => {
             type: 'sub',
             status: 'cancelled',
             error: 'Session closed',
+            cancelSource: 'session_close',
             taskId: 'agent-track002',
             completedAt: 24,
+          },
+          'agent-user-spoofed': {
+            type: 'sub',
+            status: 'cancelled',
+            error: 'Session closed',
+            cancelSource: 'user',
+            taskId: 'agent-track003',
+            completedAt: 36,
+          },
+          'agent-legacy-string-only': {
+            type: 'sub',
+            status: 'cancelled',
+            error: 'Session closed',
+            taskId: 'agent-track004',
+            completedAt: 48,
           },
         },
       }),
     });
     expect(read.ok).toBe(true);
     if (!read.ok) return;
-    expect(read.outcomes.size).toBe(2);
+    expect(read.outcomes.size).toBe(4);
     expect(read.outcomes.get('agent-track001')).toMatchObject({
       status: 'killed',
+      stopSource: 'user',
       subagentId: 'agent-killed',
     });
     expect(read.outcomes.get('agent-track001')?.stopReason).toBeUndefined();
@@ -689,6 +707,16 @@ describe('readCommittedAgentRunOutcomes', () => {
       status: 'lost',
       subagentId: 'agent-session-closed',
       endedAt: 24,
+    });
+    expect(read.outcomes.get('agent-track003')).toMatchObject({
+      status: 'killed',
+      stopSource: 'user',
+      subagentId: 'agent-user-spoofed',
+    });
+    expect(read.outcomes.get('agent-track004')).toMatchObject({
+      status: 'killed',
+      stopSource: 'user',
+      subagentId: 'agent-legacy-string-only',
     });
     expect(read.outcomes.get('agent-track002')?.stopReason).toContain('not stopped by user');
   });

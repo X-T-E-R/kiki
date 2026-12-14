@@ -18,7 +18,9 @@ import { defineState } from '#/state/state';
 import {
   abortable,
   isUserCancellation,
+  sessionCloseCancellationReason,
   userCancellationReason,
+  type CancellationSource,
 } from '#/_base/utils/abort';
 import { setClampedTimeout } from '#/_base/utils/timer';
 import { escapeXml, escapeXmlAttr, escapeXmlTags } from '#/_base/utils/xml-escape';
@@ -232,6 +234,7 @@ interface ManagedTask extends BufferedTaskOutput {
   endedAt: number | null;
   foregroundRelease?: ForegroundRelease;
   stopReason?: string;
+  stopSource?: CancellationSource;
   finalOutput?: string;
   receipt?: AgentTaskReceipt;
   receiptVerification?: 'verified' | 'legacy_unverified' | 'invalid';
@@ -1084,6 +1087,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
         await this.settleTask(entry, {
           status: known.status,
           stopReason: known.stopReason,
+          stopSource: known.stopSource,
         });
         await entry.persistWriteQueue;
         return this.toInfo(entry);
@@ -1095,6 +1099,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
         cleanupPending: undefined,
         terminalNotificationSuppressed: undefined,
         stopReason: known.stopReason,
+        stopSource: known.stopSource,
         parentSteering: known.parentSteering ?? currentInfo.parentSteering,
       };
       let committed: AgentTaskInfo;
@@ -1734,6 +1739,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
       stopReason: normalized,
       abortReason: normalized,
       finalStatus: 'killed',
+      stopSource: 'user',
     });
   }
 
@@ -1745,6 +1751,19 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
       stopReason: reason.message,
       abortReason: reason,
       finalStatus: 'killed',
+      stopSource: 'user',
+    });
+  }
+
+  async stopForSessionClose(taskId: string, reason: string = SESSION_CLOSED_REASON): Promise<AgentTaskInfo | undefined> {
+    const entry = this.tasks.get(taskId);
+    if (entry === undefined) return this.localTaskIds.has(taskId) ? this.ghosts.get(taskId) : undefined;
+    const normalized = normalizeReason(reason) ?? SESSION_CLOSED_REASON;
+    return this.terminateWithGrace(entry, {
+      stopReason: normalized,
+      abortReason: sessionCloseCancellationReason(normalized),
+      finalStatus: 'killed',
+      stopSource: 'session_close',
     });
   }
 
@@ -1754,6 +1773,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
       readonly stopReason?: string;
       readonly abortReason: unknown;
       readonly finalStatus: 'killed' | 'timed_out';
+      readonly stopSource?: CancellationSource;
     },
   ): Promise<AgentTaskInfo | undefined> {
     if (entry.stopping !== undefined) return entry.stopping;
@@ -1777,6 +1797,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
       readonly stopReason?: string;
       readonly abortReason: unknown;
       readonly finalStatus: 'killed' | 'timed_out';
+      readonly stopSource?: CancellationSource;
     },
   ): Promise<AgentTaskInfo | undefined> {
     if (entry.timeoutHandle !== undefined) {
@@ -1785,6 +1806,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     }
     if (options.finalStatus === 'timed_out') entry.timedOut = true;
     entry.stopReason = options.stopReason;
+    entry.stopSource = options.stopSource;
     const info = this.toInfo(entry);
     const child = info.kind === 'agent' && info.agentId !== undefined
       ? this.lifecycle.get(info.agentId)
@@ -1793,9 +1815,13 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     if (child !== undefined) {
       entry.stopCleanup = Promise.resolve().then(async () => {
         try {
-          await child.accessor.get(IAgentTaskService).stopAll(
-            options.stopReason ?? (options.finalStatus === 'timed_out' ? 'Timed out' : undefined),
-          );
+          if (options.stopSource === 'session_close') {
+            await child.accessor.get(IAgentTaskService).stopAllOnExit(options.stopReason ?? SESSION_CLOSED_REASON);
+          } else {
+            await child.accessor.get(IAgentTaskService).stopAll(
+              options.stopReason ?? (options.finalStatus === 'timed_out' ? 'Timed out' : undefined),
+            );
+          }
           entry.cleanupFailure = undefined;
           this.fireWorkChange();
         } catch (error) {
@@ -1856,6 +1882,11 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
       } else if (entry.status !== 'killed') {
         entry.stopReason = undefined;
       }
+      if (options.stopSource !== undefined && entry.status === 'killed') {
+        entry.stopSource = options.stopSource;
+      } else if (entry.status !== 'killed') {
+        entry.stopSource = undefined;
+      }
       const foregroundRelease = entry.foregroundRelease;
       if (this.marksTerminalNotificationSuppressed(entry)) {
         entry.terminalNotificationSuppressed = true;
@@ -1886,6 +1917,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
       : {
           status: options.finalStatus,
           stopReason: options.stopReason,
+          stopSource: options.stopSource,
         });
     if (entry.cleanupFailure !== undefined) {
       throw entry.cleanupFailure instanceof Error ? entry.cleanupFailure : new Error(errorMessage(entry.cleanupFailure), { cause: entry.cleanupFailure });
@@ -1929,7 +1961,12 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
       if (entry.cleanupReverifyTimer === timer) entry.cleanupReverifyTimer = undefined;
       if (this.restoreDisposed || entry.cleanupFailure === undefined || entry.cleanupGeneration !== generation) return;
       if (entry.stopping !== undefined) return;
-      void this.stop(entry.taskId, undefined).catch(() => {});
+      void this.terminateWithGrace(entry, {
+        stopReason: undefined,
+        abortReason: undefined,
+        finalStatus: 'killed',
+        stopSource: entry.stopSource,
+      }).catch(() => {});
     }, delayMs);
     timer.unref?.();
     entry.cleanupReverifyTimer = timer;
@@ -1950,7 +1987,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     await this.suppressAllTerminalNotifications();
     if (this.keepAliveOnExit()) return [];
     if (this.executionControl.isHeld()) await this.syncPausedRequiredAgents();
-    const stopping = this.list(true).filter(info => !this.hasPausedExecution(info)).map(info => this.stop(info.taskId, reason));
+    const stopping = this.list(true).filter(info => !this.hasPausedExecution(info)).map(info => this.stopForSessionClose(info.taskId, reason));
     const stopped = await Promise.all(stopping);
     await Promise.all(this.pendingSettlements);
     const notifications = [...this.tasks.values()].map(entry => entry.notificationPromise).filter(pending => pending !== undefined);
@@ -2212,6 +2249,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
               endedAt: known.endedAt ?? info.endedAt ?? Date.now(),
               cleanupPending: undefined,
               stopReason: known.stopReason,
+              stopSource: known.stopSource,
               parentSteering: known.parentSteering ?? info.parentSteering,
             };
             try {
@@ -2514,7 +2552,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
 
   private async finishSettlement(
     entry: ManagedTask,
-    settlement: AgentTaskSettlement | { readonly status: 'lost'; readonly stopReason?: string },
+    settlement: AgentTaskSettlement | { readonly status: 'lost'; readonly stopReason?: string; readonly stopSource?: CancellationSource },
   ): Promise<boolean> {
     if (entry.stopCleanup !== undefined) await entry.stopCleanup;
     if (this.restoreDisposed || entry.cleanupFailure !== undefined || TERMINAL_STATUSES.has(entry.status)) return false;
@@ -2531,6 +2569,8 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     entry.endedAt = Date.now();
     entry.stopReason =
       settlement.stopReason ?? (settlement.status === 'killed' ? entry.stopReason : undefined);
+    entry.stopSource =
+      settlement.stopSource ?? (settlement.status === 'killed' ? entry.stopSource : undefined);
     entry.foregroundSignalCleanup?.();
     entry.foregroundSignalCleanup = undefined;
     const foregroundRelease = entry.foregroundRelease;
@@ -3224,6 +3264,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
       startedAt: entry.startedAt,
       endedAt: entry.endedAt,
       stopReason: entry.stopReason,
+      stopSource: entry.stopSource,
       cleanupPending: entry.cleanupFailure !== undefined || undefined,
       terminalNotificationSuppressed: entry.terminalNotificationSuppressed,
       timeoutMs: entry.options.timeoutMs,
@@ -3470,7 +3511,7 @@ function optionalFromHandle<T>(handle: IAgentScopeHandle, id: ServiceIdentifier<
 }
 
 function buildAgentTaskNotificationBody(info: AgentTaskInfo, continuation?: AgentContinuationKind): string {
-  const sessionClosed = info.status === 'killed' && info.stopReason === SESSION_CLOSED_REASON;
+  const sessionClosed = info.status === 'killed' && info.stopSource === 'session_close';
   const baseLine =
     info.status === 'timed_out'
       ? `${info.description} timed out.`
@@ -3518,7 +3559,7 @@ function agentRecoveryGuidance(
   if (continuation === 'running_local') {
     return ['The child is currently running a local turn and cannot be resumed concurrently with AgentRun. Check AgentList for live status, or use AgentSend if intervention is needed.'];
   }
-  const sessionClosed = info.status === 'killed' && info.stopReason === SESSION_CLOSED_REASON;
+  const sessionClosed = info.status === 'killed' && info.stopSource === 'session_close';
   if (info.status === 'killed' && !sessionClosed) return ['The execution was stopped. Do not resume automatically; first confirm that continuation is still authorized.'];
   const agentId = info.agentId;
   if (agentId === undefined || agentId === info.taskId) return [];
@@ -3550,7 +3591,7 @@ function buildAgentTaskNotification(
           ? `Background agent ${info.status}; child continuing autonomously`
           : info.kind === 'agent' && continuation === 'running_local'
             ? `Background agent ${info.status}; child currently running`
-            : info.kind === 'agent' && info.status === 'killed' && info.stopReason === SESSION_CLOSED_REASON
+            : info.kind === 'agent' && info.status === 'killed' && info.stopSource === 'session_close'
               ? 'Background agent interrupted by session close'
               : `Background ${info.kind} ${info.status}`
   );

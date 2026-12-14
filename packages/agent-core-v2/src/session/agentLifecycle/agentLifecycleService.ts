@@ -39,7 +39,7 @@ import { dynamicPromptKey, ProfileDynamicSnapshot } from '#/agent/profile/dynami
 import { WarningIssued } from '#/agent/profile/profileOps';
 import { IAgentExecutorRegistry } from '#/app/agentExecutor/agentExecutor';
 import { DEFAULT_AGENT_PROFILE_NAME } from '#/app/agentProfileCatalog/agentProfileCatalog';
-import { abortError } from '#/_base/utils/abort';
+import { abortError, sessionCloseCancellationReason } from '#/_base/utils/abort';
 import { constrainPermissionMode, IAgentPermissionModeService } from '#/agent/permissionMode/permissionMode';
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
 import { trimToSettledContextMessages } from '#/agent/contextMemory/settledTrim';
@@ -1085,7 +1085,7 @@ export class AgentLifecycleService extends Disposable implements IAgentLifecycle
     try {
       if (mode === 'preserve-pending') handle.accessor.get(IAgentPromptService).preservePendingForClose();
       await collectBounded('tasks', () => handle.accessor.get(IAgentTaskService).stopAllOnExit(SESSION_CLOSED_REASON), 'cleanup');
-      const reason = mode === 'preserve-pending' ? abortError(SESSION_CLOSED_REASON) : abortError('Agent removed');
+      const reason = mode === 'preserve-pending' ? sessionCloseCancellationReason(SESSION_CLOSED_REASON) : abortError('Agent removed');
       let execution: IAgentExecutionService | undefined;
       let loop: IAgentLoopService | undefined;
       let compaction: IAgentFullCompactionService['compacting'] | null | undefined;

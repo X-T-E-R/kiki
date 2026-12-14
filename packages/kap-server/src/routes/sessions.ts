@@ -23,6 +23,7 @@ import { THINKING_SECTION } from '@kiki/agent-core-v2/app/kosongConfig/configSec
 import type { ThinkingEffort } from '@kiki/agent-core-v2/kosong/contract/provider';
 import { persistedAgentContextLimit } from './persistedAgentContext';
 import { readColdSessionMeta } from '../services/snapshot/coldSessionMeta';
+import { userCancellationReason } from '@kiki/agent-core-v2/_base/utils/abort';
 import { canonicalWorkspaceRoot } from '@kiki/agent-core-v2/_base/utils/paths';
 import { IBotService } from '@kiki/agent-core-v2/app/bot/bot';
 import { IPersonaStore } from '@kiki/agent-core-v2/app/persona/personaStore';
@@ -1618,7 +1619,7 @@ export function registerSessionsRoutes(
             const agent = await ensureSessionAgent(core, session, req.body.agent_id ?? req.query.agent_id ?? MAIN_AGENT_ID);
             signal.throwIfAborted();
             if ((agent.accessor.get(IAgentProfileService).data().executorId ?? 'native') === 'native') agent.accessor.get(IAgentLoopService).cancelFromUser();
-            else agent.accessor.get(IAgentExecutionService).cancel();
+            else agent.accessor.get(IAgentExecutionService).cancel(userCancellationReason());
             requestLog(req)?.info({ session_id: parsed.id, agent_id: agent.id, action: 'abort' }, 'session action completed');
             reply.send(okEnvelope({ aborted: true }, req.id));
           }, signal), req);

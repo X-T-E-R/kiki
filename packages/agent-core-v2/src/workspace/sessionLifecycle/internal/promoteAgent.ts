@@ -1,3 +1,4 @@
+import { cancellationSourceOf, type CancellationSource } from '#/_base/utils/abort';
 import { SESSION_CLOSED_REASON, TERMINAL_STATUSES, type AgentTaskStatus } from '#/agent/task/types';
 import { subagentParentAgentId } from '#/session/agentLifecycle/subagentMetadata';
 import type { AgentMeta } from '#/session/sessionMetadata/sessionMetadata';
@@ -52,6 +53,7 @@ export interface PromotedAgentOutcome {
   readonly completedAt: number;
   readonly resultSummary?: string;
   readonly error?: string;
+  readonly cancelSource?: CancellationSource;
 }
 
 export interface SettledPromotedWire {
@@ -394,13 +396,19 @@ export function settlePromotedWireRecords(
       : wire !== undefined && isSettledTerminalTask(wire) ? wire
         : stored?.info ?? wire!;
     if (!isSettledTerminalTask(info) && terminalRun !== undefined) {
+      const cancelSource = cancellationSourceOf(terminalRun['cancelSource']);
+      const sessionClosed = terminalRun.type === 'subagent.failed' && cancelSource === 'session_close';
+      const cancelled = terminalRun.type === 'subagent.failed' && (cancelSource !== undefined || terminalRun['error'] === 'terminated');
       info = {
         ...info,
         status: terminalRun.type === 'subagent.completed' ? 'completed'
-          : terminalRun['error'] === SESSION_CLOSED_REASON ? 'lost'
-            : terminalRun['error'] === 'terminated' ? 'killed' : 'failed',
+          : sessionClosed ? 'lost'
+            : cancelled ? 'killed' : 'failed',
         endedAt: terminalRun.time ?? settleTime,
-        stopReason: terminalRun.type === 'subagent.failed' && terminalRun['error'] !== 'terminated' ? terminalRun['error'] : undefined,
+        stopReason: terminalRun.type === 'subagent.failed' && !cancelled
+          ? terminalRun['error']
+          : sessionClosed ? SESSION_CLOSED_REASON : undefined,
+        stopSource: cancelled ? (cancelSource ?? 'user') : undefined,
         cleanupPending: undefined,
       };
     }
@@ -426,17 +434,36 @@ export function settlePromotedWireRecords(
     const resultSummary = completed ? (task?.output === undefined
       ? stringOf(run.record?.['resultSummary']) ?? ''
       : new TextDecoder().decode(task.output)) : undefined;
-    const error = completed ? undefined : status === 'killed' || (info === undefined && run.state === 'running')
-      ? 'terminated' : stringOf(info?.['stopReason']) ?? stringOf(run.record?.['error']) ?? stringOf(status) ?? 'terminated';
+    const stopSource = cancellationSourceOf(info?.['stopSource']);
+    const runCancelSource = cancellationSourceOf(run.record?.['cancelSource']);
+    const sessionClosed = !completed && (
+      stopSource === 'session_close' ||
+      (status === 'lost' && runCancelSource === 'session_close') ||
+      (info === undefined && runCancelSource === 'session_close')
+    );
+    const cancelSource: CancellationSource | undefined = completed ? undefined
+      : sessionClosed ? 'session_close'
+        : stopSource ?? runCancelSource;
+    const error = completed ? undefined
+      : sessionClosed ? SESSION_CLOSED_REASON
+        : status === 'killed' || (info === undefined && run.state === 'running')
+          ? 'terminated' : stringOf(info?.['stopReason']) ?? stringOf(run.record?.['error']) ?? stringOf(status) ?? 'terminated';
     const settlement: WireRecord = completed
       ? { ...run.record, type: 'subagent.completed', subagentId: run.subagentId, taskId: run.taskId, resultSummary, time: completedAt }
-      : { type: 'subagent.failed', subagentId: run.subagentId, taskId: run.taskId, error, time: completedAt };
+      : {
+          type: 'subagent.failed',
+          subagentId: run.subagentId,
+          taskId: run.taskId,
+          error,
+          ...(cancelSource === undefined ? {} : { cancelSource }),
+          time: completedAt,
+        };
     runSettlements.set(runKey, settlement);
     if ((agentOutcomes.get(run.subagentId)?.completedAt ?? 0) <= completedAt) {
       agentOutcomes.set(run.subagentId, {
         taskId: run.taskId,
-        status: completed ? 'completed' : (error === 'terminated' || error === SESSION_CLOSED_REASON) ? 'cancelled' : 'failed',
-        completedAt, resultSummary, error,
+        status: completed ? 'completed' : (cancelSource !== undefined || error === 'terminated') ? 'cancelled' : 'failed',
+        completedAt, resultSummary, error, cancelSource,
       });
     }
     if (run.state === 'running') out.push(settlement);
@@ -526,6 +553,7 @@ export function normalizePromotedDescendantMeta(
     completedAt,
     resultSummary: preserveOutcome ? meta.resultSummary : undefined,
     error: preserveOutcome ? meta.error : undefined,
+    cancelSource: preserveOutcome ? meta.cancelSource : undefined,
   };
   if (outcome !== undefined && !isBranch) Object.assign(next, outcome);
   if (meta.forkedFrom === options.sourceRootAgentId) next['forkedFrom'] = 'main';

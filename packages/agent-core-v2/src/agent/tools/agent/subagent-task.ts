@@ -2,7 +2,11 @@ import type { BindingAdvisory } from '@kiki/agent-profiles/bindingAdvisory';
 
 import type { TokenUsage } from '#/kosong/contract/usage';
 
-import { isAbortError } from '#/_base/utils/abort';
+import {
+  isAbortError,
+  isSessionCloseCancellation,
+  isUserCancellation,
+} from '#/_base/utils/abort';
 import { Error2 } from '#/_base/errors/errors';
 import { toErrorDisplayMessage } from '#/_base/errors/errorMessage';
 import { TaskErrors } from '#/agent/task/errors';
@@ -147,12 +151,16 @@ export class SubagentTask implements AgentTask {
       else sink.appendOutput(result);
       await sink.settle({ status: 'completed' });
     } catch (error: unknown) {
-      if (sink.signal.aborted && (isAbortError(error) || error === sink.signal.reason)) {
-        await sink.settle({ status: 'killed' });
+      if (isSessionCloseCancellation(error) || (sink.signal.aborted && isSessionCloseCancellation(sink.signal.reason))) {
+        await sink.settle({ status: 'killed', stopReason: SESSION_CLOSED_REASON, stopSource: 'session_close' });
         return;
       }
-      if (error instanceof Error && isAbortError(error) && error.message === SESSION_CLOSED_REASON) {
-        await sink.settle({ status: 'killed', stopReason: SESSION_CLOSED_REASON });
+      if (isUserCancellation(error)) {
+        await sink.settle({ status: 'killed', stopReason: error.message, stopSource: 'user' });
+        return;
+      }
+      if (sink.signal.aborted && (isAbortError(error) || error === sink.signal.reason)) {
+        await sink.settle({ status: 'killed' });
         return;
       }
       await sink.settle({ status: 'failed', stopReason: errorMessage(error) });

@@ -11,6 +11,7 @@ import { evaluateDispatchAdmission, tightenDispatchLaunchPolicy, type DispatchLa
 import {
   abortable,
   isAbortError,
+  isSessionCloseCancellation,
   isUserCancellation,
   userCancellationReason,
 } from '#/_base/utils/abort';
@@ -1143,7 +1144,9 @@ export class SubagentTool implements ISubagentTool {
       const reason = ctx.signal.reason;
       const stopTask = isUserCancellation(reason)
         ? this.tasks.stopByUser(taskId)
-        : this.tasks.stop(taskId, reason instanceof Error ? reason.message : reason === undefined ? undefined : String(reason));
+        : isSessionCloseCancellation(reason) && this.tasks.stopForSessionClose !== undefined
+          ? this.tasks.stopForSessionClose(taskId, reason.message)
+          : this.tasks.stop(taskId, reason instanceof Error ? reason.message : reason === undefined ? undefined : String(reason));
       void stopTask.catch(() => {});
     };
     const disposeSteerDetach = attachForegroundSteerDetach(this.tasks, taskId, {

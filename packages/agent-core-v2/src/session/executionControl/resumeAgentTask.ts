@@ -27,6 +27,14 @@ import type { ExecutionInFlightAgentTask } from './executionControl';
 export const HOT_SWITCH_CONTINUATION_PROMPT =
   'The Kiki runtime restarted during hot-switch before your step completed; inspect your saved state and continue your current assignment.';
 
+function isSessionCloseInterruptedTask(
+  task: Pick<AgentTaskInfo, 'status' | 'stopSource' | 'stopReason' | 'terminalNotificationSuppressed'>,
+): boolean {
+  if (task.status !== 'killed') return false;
+  if (task.stopSource !== undefined) return task.stopSource === 'session_close';
+  return task.terminalNotificationSuppressed === true && task.stopReason === SESSION_CLOSED_REASON;
+}
+
 function optionalService<T>(handle: IAgentScopeHandle, token: ServiceIdentifier<T>): T | undefined {
   try {
     return handle.accessor.get(token);
@@ -70,7 +78,7 @@ export async function recoverInterruptedAgentTask(
     if (existingTask.status === 'completed' || existingTask.status === 'failed' || existingTask.status === 'timed_out') {
       return false;
     }
-    if (existingTask.status === 'killed' && existingTask.stopReason !== SESSION_CLOSED_REASON) {
+    if (existingTask.status === 'killed' && !isSessionCloseInterruptedTask(existingTask)) {
       return false;
     }
   }
