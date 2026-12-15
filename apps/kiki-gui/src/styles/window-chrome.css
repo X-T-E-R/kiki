@@ -141,7 +141,7 @@ html[data-window-chrome='overlay'][data-window-chrome-leading] {
   }
 
   @media (min-width: 768px) and (max-width: 1359px) {
-    & .app-sidebar.open {
+    &:has(.conversation-row .preview-workspace:not([hidden]):not([data-preview-fullscreen])) .app-sidebar.open {
       top: env(titlebar-area-height, 48px);
       height: calc(var(--kiki-visual-height, 100%) - env(titlebar-area-height, 48px));
     }

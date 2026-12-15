@@ -36,12 +36,14 @@ export function resolveWindowChrome(
   isDark: boolean,
 ): { titleBarStyle?: 'hidden'; titleBarOverlay?: TitleBarOverlay } {
   if (platform !== 'win32' && platform !== 'linux') return {};
-  // Match the GUI's h-12 header and its default canvas/ink tokens.
+  // Transparent overlay keeps the raised sheet's rounded top-right corner and
+  // custom themes intact behind the native caption buttons while matching the
+  // GUI's h-12 header height and ink tokens.
   return {
     titleBarStyle: 'hidden',
     titleBarOverlay: {
       height: 48,
-      color: isDark ? '#13191c' : '#f2efe8',
+      color: '#00000000',
       symbolColor: isDark ? '#eeeae2' : '#1b1a17',
     },
   };

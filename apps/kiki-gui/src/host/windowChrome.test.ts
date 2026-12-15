@@ -171,11 +171,21 @@ describe('installWindowChrome', () => {
   it('keeps window-chrome.css narrow-viewport rules scoped to overlay mode and covers headers cleanly', () => {
     const cssPath = resolve(import.meta.dirname, '../styles/window-chrome.css');
     const css = readFileSync(cssPath, 'utf8');
+    const indexCssPath = resolve(import.meta.dirname, '../index.css');
+    const indexCss = readFileSync(indexCssPath, 'utf8');
 
     expect(css).not.toMatch(/html\[data-window-chrome\]/);
     expect(css).toMatch(/html\[data-window-chrome='overlay'\]\s+\.conversation-rail-slot\s*>\s*\.app-rail-shell/);
     expect(css).toContain('.conversation-header-slot > *');
     expect(css).toContain('[data-room-members-header]');
     expect(css).toContain(".app-stage > :is([data-app-banner], [role='status'])");
+
+    // index.css pins the preview-folded sidebar drawer at top: 0 with a
+    // :has(...) selector of specificity (0,6,1) at 768px-1359px; the
+    // leading-controls override must include the same :has(...) clause so its
+    // (0,8,1) specificity wins and keeps the drawer below the 48px bar.
+    const previewFoldClause = ':has(.conversation-row .preview-workspace:not([hidden]):not([data-preview-fullscreen])) .app-sidebar.open';
+    expect(indexCss).toContain(`html${previewFoldClause}`);
+    expect(css).toContain(`&${previewFoldClause}`);
   });
 });
