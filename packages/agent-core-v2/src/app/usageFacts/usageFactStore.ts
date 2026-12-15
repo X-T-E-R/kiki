@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { createDecorator, ref, type LiveRef } from '#/_base/di/instantiation';
-import { Disposable } from '#/_base/di/lifecycle';
+import { Disposable, type IDisposable } from '#/_base/di/lifecycle';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { LifecycleScope } from '#/app/scopes';
 import { ILogService } from '#/_base/log/log';
@@ -53,15 +53,35 @@ class FactBudgetReached extends Error {}
 export class UsageFactCursorChangedError extends Error { constructor() { super('Usage fact cursor changed'); } }
 
 const PRIVACY_CACHE_MAX_ENTRIES = 2048;
+const EMPTY_COMMIT_COALESCE_MS = 2_000;
+const RETAINED_LOG_MAX_ENTRIES = 64;
+const RETAINED_LOG_IDLE_MS = 30_000;
+
+interface PendingEmptyCommit {
+  start: number;
+  position: AppendLogCommit;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+interface RetainedLogEntry {
+  readonly directory: string;
+  readonly owner: IDisposable;
+  activeCount: number;
+  timer?: ReturnType<typeof setTimeout>;
+  retired: boolean;
+}
 
 export class UsageFactStore extends Disposable implements IUsageFactStore {
   declare readonly _serviceBrand: undefined;
   private readonly operations = new Map<string, Promise<unknown>>();
+  private readonly pendingEmpty = new Map<string, PendingEmptyCommit>();
+  private readonly retainedLogs = new Map<string, RetainedLogEntry>();
   private readonly damaged = new Set<string>();
   private readonly privacyEpochs = new Map<string, number>();
   private readonly privateSessions = new Map<string, Promise<string | undefined>>();
   private readonly privacyCache = new Map<string, { fingerprint: string; epoch: number; private: boolean; agentIds: ReadonlySet<string> }>();
   private readonly privacyFlights = new Map<string, { fingerprint: string; epoch: number; result: Promise<boolean | undefined> }>();
+  private disposed = false;
   private lastReadOnlyProjectionLogAt = 0;
   private logPendingProjection(error: unknown): void {
     const code = error !== null && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
@@ -99,17 +119,148 @@ export class UsageFactStore extends Disposable implements IUsageFactStore {
         return { facts, valid };
       },
       commit: (position, value) => {
-        void this.exclusive(position.scope, () => this.commitWritten(position, value.facts, value.valid)).catch((error: unknown) => {
-          this.logPendingProjection(error);
-        });
+        this.onProjectionCommit(position, value.facts, value.valid);
         return Promise.resolve();
       },
       onError: (error) => { this.logPendingProjection(error); },
     }));
   }
+  private onProjectionCommit(position: AppendLogCommit, facts: readonly UsageFact[], valid: boolean): void {
+    const scope = position.scope;
+    if (facts.length === 0 && valid && !position.rewrite && !this.damaged.has(scope)) {
+      const existing = this.pendingEmpty.get(scope);
+      if (existing !== undefined) {
+        clearTimeout(existing.timer);
+        if (existing.position.generation === position.generation && existing.position.end === position.start) {
+          existing.position = position;
+          existing.timer = this.armEmptyCommitTimer(scope, existing);
+          return;
+        }
+        this.pendingEmpty.delete(scope);
+        void this.enqueueCommitWritten(existing.start, existing.position, [], true);
+      }
+      const entry: PendingEmptyCommit = { start: position.start, position };
+      entry.timer = this.armEmptyCommitTimer(scope, entry);
+      this.pendingEmpty.set(scope, entry);
+      return;
+    }
+    const existing = this.takePendingEmpty(scope);
+    let effectiveStart = position.start;
+    if (existing !== undefined) {
+      if (!position.rewrite && existing.position.generation === position.generation && existing.position.end === position.start) {
+        effectiveStart = existing.start;
+      } else if (!position.rewrite && position.start > 0) {
+        void this.enqueueCommitWritten(existing.start, existing.position, [], true);
+      }
+    }
+    void this.enqueueCommitWritten(effectiveStart, position, facts, valid);
+  }
+  private armEmptyCommitTimer(scope: string, entry: PendingEmptyCommit): ReturnType<typeof setTimeout> {
+    const timer = setTimeout(() => {
+      if (this.disposed || this.pendingEmpty.get(scope) !== entry) return;
+      this.pendingEmpty.delete(scope);
+      void this.enqueueCommitWritten(entry.start, entry.position, [], true);
+    }, EMPTY_COMMIT_COALESCE_MS);
+    timer.unref?.();
+    return timer;
+  }
+  private takePendingEmpty(scope: string): { readonly start: number; readonly position: AppendLogCommit } | undefined {
+    const entry = this.pendingEmpty.get(scope);
+    if (entry === undefined) return undefined;
+    clearTimeout(entry.timer);
+    this.pendingEmpty.delete(scope);
+    return { start: entry.start, position: entry.position };
+  }
+  private enqueueCommitWritten(start: number, position: AppendLogCommit, records: readonly UsageFact[], valid: boolean): Promise<void> {
+    return this.exclusive(position.scope, () => this.commitWritten(start, position, records, valid)).catch((error: unknown) => {
+      this.logPendingProjection(error);
+    });
+  }
+  private flushPendingEmpty(scope: string): Promise<void> | undefined {
+    const pending = this.takePendingEmpty(scope);
+    if (pending === undefined) return undefined;
+    return this.enqueueCommitWritten(pending.start, pending.position, [], true);
+  }
+  private acquireRetainedLog(directory: string): RetainedLogEntry {
+    const existing = this.retainedLogs.get(directory);
+    if (existing !== undefined) {
+      if (existing.timer !== undefined) {
+        clearTimeout(existing.timer);
+        existing.timer = undefined;
+      }
+      this.retainedLogs.delete(directory);
+      this.retainedLogs.set(directory, existing);
+      existing.activeCount += 1;
+      return existing;
+    }
+    if (this.retainedLogs.size >= RETAINED_LOG_MAX_ENTRIES) {
+      for (const candidate of this.retainedLogs.values()) {
+        if (candidate.activeCount === 0) {
+          void this.evictRetainedLog(candidate);
+          break;
+        }
+      }
+    }
+    const entry: RetainedLogEntry = {
+      directory,
+      owner: this.logs.acquire(directory, LOG),
+      activeCount: 1,
+      retired: false,
+    };
+    this.retainedLogs.set(directory, entry);
+    return entry;
+  }
+  private evictRetainedLog(entry: RetainedLogEntry): Promise<void> {
+    if (entry.timer !== undefined) {
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
+    }
+    if (this.retainedLogs.get(entry.directory) === entry) {
+      this.retainedLogs.delete(entry.directory);
+    }
+    if (entry.retired) return Promise.resolve();
+    entry.retired = true;
+    return Promise.resolve(entry.owner.dispose()).catch(() => undefined);
+  }
+  private async releaseRetainedLog(entry: RetainedLogEntry, discard: boolean): Promise<void> {
+    entry.activeCount -= 1;
+    if (entry.activeCount > 0) return;
+    if (discard || this.disposed || this.retainedLogs.get(entry.directory) !== entry) {
+      await this.evictRetainedLog(entry);
+      return;
+    }
+    entry.timer = setTimeout(() => {
+      entry.timer = undefined;
+      if (entry.activeCount === 0) void this.evictRetainedLog(entry);
+    }, RETAINED_LOG_IDLE_MS);
+    entry.timer.unref?.();
+    await this.trimIdleRetainedLogs();
+  }
+  private async trimIdleRetainedLogs(): Promise<void> {
+    if (this.retainedLogs.size <= RETAINED_LOG_MAX_ENTRIES) return;
+    const evictions: Promise<void>[] = [];
+    for (const candidate of this.retainedLogs.values()) {
+      if (this.retainedLogs.size <= RETAINED_LOG_MAX_ENTRIES) break;
+      if (candidate.activeCount === 0) evictions.push(this.evictRetainedLog(candidate));
+    }
+    if (evictions.length > 0) await Promise.allSettled(evictions);
+  }
+  private async releaseAllRetainedLogs(): Promise<void> {
+    const entries = [...this.retainedLogs.values()];
+    this.retainedLogs.clear();
+    await Promise.allSettled(entries.map((entry) => this.evictRetainedLog(entry)));
+  }
   override async dispose(): Promise<void> {
+    this.disposed = true;
     await super.dispose();
+    const pending = [...this.pendingEmpty.values()];
+    this.pendingEmpty.clear();
+    for (const entry of pending) {
+      clearTimeout(entry.timer);
+      void this.enqueueCommitWritten(entry.start, entry.position, [], true);
+    }
     while (this.operations.size > 0) await Promise.allSettled(this.operations.values());
+    await this.releaseAllRetainedLogs();
     this.privacyCache.clear();
     this.privacyFlights.clear();
     this.privateSessions.clear();
@@ -119,6 +270,15 @@ export class UsageFactStore extends Disposable implements IUsageFactStore {
     const key = `${summary.workspaceId}/${summary.id}`;
     const session = `sessions/${key}`;
     this.privacyEpochs.set(session, (this.privacyEpochs.get(session) ?? 0) + 1);
+    if (summary.private === true) {
+      const prefix = `${session}/agents/`;
+      for (const [scope, entry] of this.pendingEmpty) {
+        if (scope.startsWith(prefix)) {
+          clearTimeout(entry.timer);
+          this.pendingEmpty.delete(scope);
+        }
+      }
+    }
     const fingerprint = summary.private === true ? this.stateFingerprint(session) : undefined;
     if (fingerprint !== undefined) this.privateSessions.set(key, fingerprint);
     else this.privateSessions.delete(key);
@@ -212,17 +372,27 @@ export class UsageFactStore extends Disposable implements IUsageFactStore {
       if (value !== undefined && epoch === this.sessionEpoch(session)) return value;
     }
   }
-  private async commitWritten(position: AppendLogCommit, records: readonly UsageFact[], valid: boolean): Promise<void> {
+  private async commitWritten(start: number, position: AppendLogCommit, records: readonly UsageFact[], valid: boolean): Promise<void> {
     const mtimeMs = await this.storage.mtime(position.scope, position.key) ?? 0;
-    await this.commitBatch(position.scope, position.start, { generation: position.generation, offset: position.end, size: position.end, mtimeMs, boundaryHash: position.boundaryHash, valid }, records);
+    await this.commitBatch(position.scope, start, { generation: position.generation, offset: position.end, size: position.end, mtimeMs, boundaryHash: position.boundaryHash, valid }, records);
   }
   commit(scope: string, start: number, checkpoint: UsageFactCheckpoint, records: readonly UsageFact[]): Promise<void> {
-    return this.exclusive(scope, () => this.commitBatch(scope, start, checkpoint, records));
+    const pending = this.takePendingEmpty(scope);
+    let effectiveStart = start;
+    if (pending !== undefined) {
+      if (start > 0 && pending.position.generation === checkpoint.generation && pending.position.end === start) {
+        effectiveStart = pending.start;
+      } else if (start > 0) {
+        void this.enqueueCommitWritten(pending.start, pending.position, [], true);
+      }
+    }
+    return this.exclusive(scope, () => this.commitBatch(scope, effectiveStart, checkpoint, records));
   }
   private async commitBatch(scope: string, start: number, checkpoint: UsageFactCheckpoint, records: readonly UsageFact[]): Promise<void> {
     if (await this.isPrivate(scope)) return;
     const directory = factDirectory(scope);
-    const owner = this.logs.acquire(directory, LOG);
+    const retained = this.acquireRetainedLog(directory);
+    let failed = false;
     try {
       const batch: FactBatch = { version: 1, start, checkpoint, records };
       if (this.damaged.has(scope)) {
@@ -232,14 +402,21 @@ export class UsageFactStore extends Disposable implements IUsageFactStore {
         this.damaged.delete(scope);
       } else { this.logs.append(directory, LOG, batch); await this.logs.flush(directory, LOG); }
       await this.prepare(scope);
-    } finally { await owner.dispose(); }
+    } catch (error) {
+      failed = true;
+      throw error;
+    } finally { await this.releaseRetainedLog(retained, failed); }
   }
   async journalSize(scope: string, signal?: AbortSignal): Promise<number> {
     signal?.throwIfAborted();
+    const pending = this.flushPendingEmpty(scope);
     if (await this.isPrivate(scope)) return 0;
+    if (pending !== undefined) await abortable(pending, signal);
     return await abortable(this.storage.size(factDirectory(scope), LOG), signal) ?? 0;
   }
   checkpoint(scope: string, signal?: AbortSignal): Promise<UsageFactCheckpoint | undefined> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    void this.flushPendingEmpty(scope);
     return abortable(this.exclusive(scope, async () => {
       signal?.throwIfAborted();
       if (await this.isPrivate(scope)) return undefined;
@@ -251,6 +428,8 @@ export class UsageFactStore extends Disposable implements IUsageFactStore {
     }), signal);
   }
   read(scope: string, range?: UsageFactRange, signal?: AbortSignal, options: UsageFactReadOptions = {}): Promise<UsageFactSnapshot> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    void this.flushPendingEmpty(scope);
     return abortable(this.exclusive(scope, async () => {
       if (await this.isPrivate(scope)) return { records: [] };
       if (!await this.prepare(scope, signal, options.budget)) return { records: [], readComplete: false, nextCursor: options.cursor };
@@ -289,6 +468,8 @@ export class UsageFactStore extends Disposable implements IUsageFactStore {
     }), signal);
   }
   summary(scope: string, signal?: AbortSignal, options: UsageFactReadOptions = {}): ReturnType<IUsageFactStore['summary']> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    void this.flushPendingEmpty(scope);
     return abortable(this.exclusive(scope, async () => {
       if (await this.isPrivate(scope)) return {};
       if (!await this.prepare(scope, signal, options.budget)) return { readComplete: false };

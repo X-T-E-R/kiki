@@ -24,6 +24,10 @@ function isPriorityRead(operation: StoreOperation): boolean {
   return operation.type === 'get' && operation.priority === true;
 }
 
+function isWriteOperation(operation: StoreOperation): boolean {
+  return operation.type === 'batch' || operation.type === 'drop' || operation.type === 'index';
+}
+
 export class QueryStoreWorker {
   private readonly worker: Worker;
   private readonly priorityWaiting: Pending[] = [];
@@ -32,6 +36,7 @@ export class QueryStoreWorker {
   private active?: Pending;
   private serial = 0;
   private stopped = false;
+  private timedOut = false;
   private closing?: Promise<void>;
   private readonly exited: Promise<void>;
   private readonly requestTimeoutMs: number;
@@ -76,7 +81,10 @@ export class QueryStoreWorker {
 
   request<T>(operation: StoreOperation, signal?: AbortSignal): Promise<T> {
     signal?.throwIfAborted();
-    if (this.stopped || this.closing !== undefined) return Promise.reject(new Error('Query store worker closed'));
+    if (this.stopped || this.closing !== undefined) {
+      const error = new Error('Query store worker closed');
+      return Promise.reject(this.timedOut && !isWriteOperation(operation) ? Object.assign(error, { code: 'query_store.busy' }) : error);
+    }
     const queue = isPriorityRead(operation) ? this.priorityWaiting : this.waiting;
     if (queue.length >= RESOURCE_DEFAULTS.workerQueue) return Promise.reject(new QueryStoreBusyError());
     return this.enqueue<T>(operation, signal);
@@ -121,7 +129,11 @@ export class QueryStoreWorker {
     if (pending.operation.type !== 'close' && Number.isFinite(this.requestTimeoutMs) && this.requestTimeoutMs > 0) {
       pending.watchdog = setTimeout(() => {
         if (this.active === pending) {
-          this.fail(new Error(`Query store worker request timed out after ${this.requestTimeoutMs}ms (${pending.operation.type})`));
+          this.timedOut = true;
+          this.fail(Object.assign(
+            new Error(`Query store worker request timed out after ${this.requestTimeoutMs}ms (${pending.operation.type})`),
+            { code: 'query_store.busy' },
+          ));
         }
       }, this.requestTimeoutMs);
       pending.watchdog.unref?.();
@@ -143,7 +155,7 @@ export class QueryStoreWorker {
     for (const pending of [this.active, ...this.priorityWaiting, ...this.waiting]) {
       if (pending === undefined) continue;
       this.release(pending);
-      const writing = pending.operation.type === 'batch' || pending.operation.type === 'drop' || pending.operation.type === 'index';
+      const writing = isWriteOperation(pending.operation);
       pending.reject(writing ? Object.assign(new Error(`${error.message}${pending === this.active ? '; write outcome must be reconciled from source' : '; write was not dispatched'}`, { cause: error }), { committed: pending === this.active ? undefined : false }) : error);
     }
     this.active = undefined;

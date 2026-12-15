@@ -1361,7 +1361,11 @@ export class FileSessionIndex extends Disposable implements ISessionIndex {
       limit,
     );
     const merged = this.mergePending(page, query, pending, cursor.position);
-    return { ...merged, items: await Promise.all(merged.items.map((summary) => this.withOwnUpdatedAt(summary))) };
+    if (!merged.items.some((summary) => summary.ownUpdatedAt === undefined)) return merged;
+    return {
+      ...merged,
+      items: await mapBounded(merged.items, POINT_PROBE_CONCURRENCY, (summary) => this.withOwnUpdatedAt(summary, query.signal)),
+    };
   }
 
   private async withOwnUpdatedAt(summary: SessionSummary, signal?: AbortSignal): Promise<SessionSummary> {

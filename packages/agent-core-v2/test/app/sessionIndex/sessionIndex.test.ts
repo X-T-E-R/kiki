@@ -5617,4 +5617,86 @@ describe('FileSessionIndex (read model)', () => {
       watchSpy.mockRestore();
     }
   });
+
+  it('treats QueryStoreWorker read timeouts as busy so FileSessionIndex reopens the worker without degrading into a full rebuild', async () => {
+    await seedSession('s-timeout-1', { title: 'keep-ready', createdAt: 10, updatedAt: 20, archived: false });
+    const store = build();
+    await store.prepare();
+    store.stopReconcileLoop();
+    expect(store.status()).toMatchObject({ state: 'ready', generation: 1, degradedCount: 0 });
+
+    const { fileURLToPath } = await import('node:url');
+    const { QueryStoreWorker } = await import('#/persistence/backends/sqlite/host');
+    const { configureQueryStoreWorkerRuntime, queryStoreWorkerEntry } = await import('#/persistence/backends/sqlite/protocol');
+    const previousEntry = queryStoreWorkerEntry();
+    const defaultEntry = fileURLToPath(new URL('../../../src/persistence/backends/sqlite/entry.ts', import.meta.url));
+    const stallWorker = join(homeDir, 'stall-query-worker.mjs');
+    await fsp.writeFile(stallWorker, `
+      import { parentPort } from 'node:worker_threads';
+      parentPort.on('message', () => {});
+    `);
+    configureQueryStoreWorkerRuntime(stallWorker);
+    const worker = new QueryStoreWorker(join(homeDir, 'unused.sqlite'), 30);
+    let timeoutError: unknown;
+    try {
+      await worker.request({ type: 'get', collection: '__checkpoint__', keys: ['session-index'] });
+    } catch (error) {
+      timeoutError = error;
+    } finally {
+      configureQueryStoreWorkerRuntime(previousEntry ?? defaultEntry);
+      await worker.close().catch(() => undefined);
+    }
+    expect(timeoutError).toBeInstanceOf(Error);
+    expect((timeoutError as { code?: string }).code).toBe('query_store.busy');
+
+    const checkpointSpy = vi.spyOn(queryStore, 'getCheckpoint').mockRejectedValueOnce(timeoutError as Error);
+    try {
+      await expect(store.listRecent({ limit: 10 })).rejects.toThrow(/building/i);
+    } finally {
+      checkpointSpy.mockRestore();
+    }
+    expect(store.status()).toMatchObject({ state: 'ready', generation: 1, degradedCount: 0 });
+    expect((await store.listRecent({ limit: 10 })).items.map((item) => item.id)).toEqual(['s-timeout-1']);
+  });
+
+  it('bounds concurrent metadata reads when hydrating missing ownUpdatedAt on large listRecent pages', async () => {
+    const count = 40;
+    await Promise.all(
+      Array.from({ length: count }, (_, index) =>
+        seedSession(`s-bound-${String(index).padStart(2, '0')}`, { createdAt: 1, updatedAt: 100 + index }),
+      ),
+    );
+    const storage = new FileStorageService(homeDir);
+    const docs = new JsonAtomicDocumentStore(storage);
+    const originalGet = docs.get.bind(docs);
+    let inFlight = 0;
+    let peakInFlight = 0;
+    docs.get = async <T>(scope: string, key: string): Promise<T | undefined> => {
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return await originalGet<T>(scope, key);
+      } finally {
+        inFlight -= 1;
+      }
+    };
+    const store = build(storage, true, new AppendLogStore(storage), docs);
+    await store.prepare();
+    store.stopReconcileLoop();
+    const manifest = await queryStore.getCheckpoint(SESSION_INDEX_MANIFEST);
+    const collection = sessionCollection(manifest!.seq);
+    for (let index = 0; index < count; index++) {
+      const id = `s-bound-${String(index).padStart(2, '0')}`;
+      const cached = await queryStore.get<SessionSummary>(collection, id);
+      const { ownUpdatedAt: _own, ...withoutOwn } = cached!;
+      await queryStore.put(collection, id, withoutOwn, { columns: { [recencyColumn(manifest!.seq)]: withoutOwn.updatedAt } });
+    }
+    peakInFlight = 0;
+    const page = await store.listRecent({ includeArchived: true });
+    expect(page.items).toHaveLength(count);
+    expect(page.items.every((item) => item.ownUpdatedAt !== undefined)).toBe(true);
+    expect(peakInFlight).toBeGreaterThan(0);
+    expect(peakInFlight).toBeLessThanOrEqual(16);
+  });
 });

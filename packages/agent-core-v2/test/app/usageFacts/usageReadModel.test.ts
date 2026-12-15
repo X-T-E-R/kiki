@@ -753,4 +753,112 @@ describe('Usage source read model', () => {
       await Promise.all([writer.close(), reader?.close()]);
     }
   });
+
+  it('polls cooperative cancellation during rolled bulk queries and keeps the reader alive for queued source lookups', async () => {
+    const database = join(home, 'cancel-bulk-usage.sqlite');
+    const writer = new UsageReadModelWorker(database, true);
+    let reader: UsageReadModelWorker | undefined;
+    try {
+      const baseTime = Date.UTC(2026, 2, 1, 0, 0, 0);
+      const sourceCount = 60;
+      const sessions = Array.from({ length: sourceCount }, (_, index) => ({
+        workspaceId: 'ws',
+        id: `s-${index}`,
+        title: `S ${index}`,
+        createdAt: baseTime,
+        updatedAt: baseTime,
+        archived: false,
+        deleted: false,
+        ephemeral: false,
+      }));
+      await writer.request({
+        type: 'catalog',
+        sessions,
+        sources: sessions.map((session) => ({ source: `sessions/ws/${session.id}/agents/main`, workspaceId: 'ws', sessionId: session.id, kind: 'wire' as const })),
+        inventory: true,
+      });
+      for (let index = 0; index < sourceCount; index++) {
+        const source = `sessions/ws/s-${index}/agents/main`;
+        const records = Array.from({ length: 12 }, (_, hour) => ({
+          time: baseTime + hour * 3_600_000,
+          model: 'model-a',
+          modelAlias: 'alias-a',
+          provider: 'prov-a',
+          agentId: 'main',
+          sourceAgentId: 'main',
+          usageKnown: true,
+          usage: usage(10 + hour),
+        }));
+        await writer.request({
+          type: 'apply',
+          page: {
+            source,
+            progress: { batchStart: 0, offset: 1, ordinal: records.length },
+            records,
+            publish: {
+              start: 0,
+              checkpoint: { generation: `gen-${index}`, offset: 1, size: 1, mtimeMs: 1, boundaryHash: '', valid: true },
+              journalSize: 1,
+            },
+          },
+        });
+      }
+
+      const query = {
+        granularity: 'day' as const,
+        dimension: 'model' as const,
+        sortBy: 'tokens' as const,
+        timezoneOffsetMinutes: 480,
+        includeArchived: true,
+        workspaceIds: [],
+        models: [],
+        providers: [],
+        profiles: [],
+        agentIds: [],
+        quotes: [],
+        pageSize: 20,
+        drilldownSessionLimit: 5,
+        drilldownTurnLimit: 5,
+      };
+
+      const { UsageDatabase } = await import('#/persistence/backends/sqlite/usageDatabase');
+      let totalChecks = 0;
+      const countingDb = new UsageDatabase(database, false, () => { totalChecks++; });
+      try {
+        const result = countingDb.execute({ type: 'query', query }) as { requestCount: number };
+        expect(result.requestCount).toBe(sourceCount * 12);
+      } finally {
+        countingDb.execute({ type: 'close' });
+      }
+      expect(totalChecks).toBeGreaterThan(sourceCount * 2);
+
+      let abortChecks = 0;
+      let cancelling = true;
+      const abortAt = Math.floor(totalChecks / 2);
+      const abortingDb = new UsageDatabase(database, false, () => {
+        if (!cancelling) return;
+        abortChecks++;
+        if (abortChecks >= abortAt) throw new Error('bulk_cancelled');
+      });
+      try {
+        expect(() => abortingDb.execute({ type: 'query', query })).toThrow('bulk_cancelled');
+      } finally {
+        cancelling = false;
+        abortingDb.execute({ type: 'close' });
+      }
+      expect(abortChecks).toBe(abortAt);
+
+      reader = new UsageReadModelWorker(database, false);
+      const controller = new AbortController();
+      const queryPromise = reader.request({ type: 'query', query }, controller.signal);
+      const queuedLookup = reader.request({ type: 'source', source: 'sessions/ws/s-0/agents/main' });
+      controller.abort(new Error('history_cancelled'));
+      await expect(queryPromise).rejects.toThrow(/Usage read cancelled|history_cancelled/);
+      const head = await queuedLookup;
+      expect(head).toMatchObject({ journalOffset: 1, ordinal: 12 });
+      expect(reader.isStopped).toBe(false);
+    } finally {
+      await Promise.all([writer.close(), reader?.close()]);
+    }
+  });
 });

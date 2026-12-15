@@ -473,7 +473,109 @@ describe('UsageFactStore', () => {
       expect(await liveFacts.summary('sessions/example/live-private/agents/main')).toEqual({});
       expect(getSpy).not.toHaveBeenCalled();
     } finally {
-      liveFacts.dispose();
+      await liveFacts.dispose();
     }
+  });
+
+  it('coalesces contiguous non-usage wire appends and folds them into the next usage batch without intermediate journal writes', async () => {
+    const appendSpy = vi.spyOn(storage, 'append');
+    const applySpy = vi.spyOn(model, 'apply');
+    for (let i = 0; i < 20; i++) {
+      logs.append(SCOPE, KEY, { type: 'message', time: i + 1, text: `msg-${i}` });
+      await logs.flush(SCOPE, KEY);
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(appendSpy.mock.calls.filter(([, key]) => key === 'facts.jsonl')).toHaveLength(0);
+    expect(applySpy).not.toHaveBeenCalled();
+
+    logs.append(SCOPE, KEY, fact(100));
+    await logs.flush(SCOPE, KEY);
+    const snapshot = await facts.read(SCOPE);
+    expect(snapshot.checkpoint).toMatchObject({ generation: 'legacy', offset: await storage.size(SCOPE, KEY), valid: true });
+    expect(snapshot.records).toHaveLength(1);
+    expect(snapshot.records[0]?.time).toBe(100);
+    expect(appendSpy.mock.calls.filter(([, key]) => key === 'facts.jsonl')).toHaveLength(1);
+    expect(applySpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains the derived AppendLogStore owner across consecutive commits instead of retiring and re-acquiring on each write', async () => {
+    const acquireSpy = vi.spyOn(logs, 'acquire');
+    for (let i = 1; i <= 5; i++) {
+      logs.append(SCOPE, KEY, fact(i));
+      await logs.flush(SCOPE, KEY);
+      await facts.summary(SCOPE);
+    }
+    const factAcquires = acquireSpy.mock.calls.filter(([dir, key]) => dir === DIRECTORY && key === 'facts.jsonl');
+    expect(factAcquires).toHaveLength(1);
+    expect((await facts.read(SCOPE)).records.map((row) => row.time)).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it('flushes coalesced non-usage coverage on demand for checkpoint and journalSize reads', async () => {
+    logs.append(SCOPE, KEY, { type: 'message', time: 1, text: 'hello' });
+    await logs.flush(SCOPE, KEY);
+    logs.append(SCOPE, KEY, { type: 'message', time: 2, text: 'world' });
+    await logs.flush(SCOPE, KEY);
+    const expectedOffset = await storage.size(SCOPE, KEY);
+    const cp = await facts.checkpoint(SCOPE);
+    expect(cp).toMatchObject({ generation: 'legacy', offset: expectedOffset, size: expectedOffset, valid: true });
+    expect(await facts.journalSize(SCOPE)).toBeGreaterThan(0);
+  });
+
+  it('preserves source ordering when a read queues while publication is in flight and later appends include non-usage records', async () => {
+    let releaseFirstApply!: () => void;
+    let firstApplyStarted!: () => void;
+    const started = new Promise<void>((resolve) => { firstApplyStarted = resolve; });
+    const gate = new Promise<void>((resolve) => { releaseFirstApply = resolve; });
+    const originalApply = model.apply.bind(model);
+    let intercepted = false;
+    const applySpy = vi.spyOn(model, 'apply').mockImplementation(async (page) => {
+      if (!intercepted) {
+        intercepted = true;
+        firstApplyStarted();
+        await gate;
+      }
+      return originalApply(page);
+    });
+    try {
+      logs.append(SCOPE, KEY, fact(1));
+      await logs.flush(SCOPE, KEY);
+      await started;
+
+      const summaryPromise = facts.summary(SCOPE);
+      logs.append(SCOPE, KEY, fact(2));
+      await logs.flush(SCOPE, KEY);
+      logs.append(SCOPE, KEY, { type: 'message', time: 3, text: 'between-facts' });
+      await logs.flush(SCOPE, KEY);
+
+      releaseFirstApply();
+      await summaryPromise;
+
+      logs.append(SCOPE, KEY, fact(4));
+      await logs.flush(SCOPE, KEY);
+
+      const snapshot = await facts.read(SCOPE);
+      const expectedOffset = await storage.size(SCOPE, KEY);
+      expect(snapshot.records.map((row) => row.time)).toEqual([1, 2, 4]);
+      expect(snapshot.checkpoint).toMatchObject({ offset: expectedOffset, size: expectedOffset, valid: true });
+    } finally {
+      applySpy.mockRestore();
+    }
+  });
+
+  it('discards buffered non-usage coverage when a session is marked private', async () => {
+    logs.append(SCOPE, KEY, { type: 'message', time: 1, text: 'buffered-before-private' });
+    await logs.flush(SCOPE, KEY);
+    await facts.setSessionPrivacy({ ...session, updatedAt: 1, private: true });
+    expect(await facts.journalSize(SCOPE)).toBe(0);
+    await facts.setSessionPrivacy({ ...session, updatedAt: 2, private: false });
+    expect(await facts.journalSize(SCOPE)).toBe(0);
+  });
+
+  it('trims surplus idle retained AppendLogStore owners after a concurrent burst', async () => {
+    const scopes = Array.from({ length: 72 }, (_, index) => `sessions/example/burst-${index}/agents/main`);
+    await Promise.all(scopes.map((scope, index) =>
+      facts.commit(scope, 0, checkpoint(index + 1), [normalizeUsageFact(fact(index + 1), 'main')!])));
+    const retained = Reflect.get(facts, 'retainedLogs') as Map<string, unknown>;
+    expect(retained.size).toBeLessThanOrEqual(64);
   });
 });

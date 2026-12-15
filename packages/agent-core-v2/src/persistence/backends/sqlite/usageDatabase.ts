@@ -322,45 +322,62 @@ export class UsageDatabase {
     this.db.exec('CREATE TEMP TABLE IF NOT EXISTS excluded_source(id TEXT PRIMARY KEY) WITHOUT ROWID; DELETE FROM excluded_source');
     const exclude = this.db.prepare('INSERT OR IGNORE INTO excluded_source VALUES(?)');
     for (const source of query.excludedSources ?? []) exclude.run(source);
+    const sourceParameters: SQLInputValue[] = [];
+    const sourceClauses = ['s.present=1', 's.ordinal>0', 'u.present=1', 'NOT EXISTS(SELECT 1 FROM private_session p WHERE p.workspace=u.workspace AND p.id=u.id)', "((s.kind='wire' AND u.deleted=0) OR (s.kind='retained' AND u.deleted=1) OR s.kind='operation')", 'usage_check()=1'];
+    if (!query.includeArchived) sourceClauses.push('u.archived=0');
+    if (query.workspaceIds.length > 0) { sourceClauses.push(`s.workspace IN (${query.workspaceIds.map(() => '?').join(',')})`); sourceParameters.push(...query.workspaceIds); }
+    if (query.providers.length + query.profiles.length + query.agentIds.length > 0) sourceClauses.push('u.ephemeral=0');
     const parameters: SQLInputValue[] = [];
-    const clauses = ['s.present=1', 'u.present=1', 'NOT EXISTS(SELECT 1 FROM private_session p WHERE p.workspace=u.workspace AND p.id=u.id)', "((s.kind='wire' AND u.deleted=0) OR (s.kind='retained' AND u.deleted=1) OR s.kind='operation')", 'f.generation=s.generation', 'f.state!=3', 'usage_check()=1'];
-    if (!query.includeArchived) clauses.push('u.archived=0');
+    const clauses = ['f.generation=s.generation', 'f.state!=3'];
     if (query.startAt !== undefined) { clauses.push('f.time>=?'); parameters.push(query.startAt); }
     if (query.endAt !== undefined) { clauses.push('f.time<?'); parameters.push(query.endAt); }
     const filter = (column: string, values: readonly string[]): void => { if (values.length > 0) { clauses.push(`${column} IN (${values.map(() => '?').join(',')})`); parameters.push(...values); } };
-    if (query.models.length > 0) { clauses.push(`(f.model IN (${query.models.map(() => '?').join(',')}) OR (u.ephemeral=0 AND f.model_alias IN (${query.models.map(() => '?').join(',')})))`); parameters.push(...query.models, ...query.models); }
-    filter('f.provider', query.providers); filter('f.profile', query.profiles); filter('f.agent', query.agentIds); filter('s.workspace', query.workspaceIds);
-    if (query.providers.length + query.profiles.length + query.agentIds.length > 0) clauses.push('u.ephemeral=0');
+    if (query.models.length > 0) { clauses.push(`(f.model IN (${query.models.map(() => '?').join(',')}) OR (s.ephemeral=0 AND f.model_alias IN (${query.models.map(() => '?').join(',')})))`); parameters.push(...query.models, ...query.models); }
+    filter('f.provider', query.providers); filter('f.profile', query.profiles); filter('f.agent', query.agentIds);
     const cost = `CASE WHEN f.mask=0 THEN 0 WHEN ((f.mask&1)=0 OR q.i IS NOT NULL) AND ((f.mask&2)=0 OR q.o IS NOT NULL) AND ((f.mask&4)=0 OR q.r IS NOT NULL) AND ((f.mask&8)=0 OR q.c IS NOT NULL) THEN f.input_other*coalesce(q.i,0)+f.output*coalesce(q.o,0)+f.cache_read*coalesce(q.r,0)+f.cache_creation*coalesce(q.c,0) END`;
-    const dimension = query.dimension === 'model' ? "CASE WHEN u.ephemeral=1 THEN f.model ELSE coalesce(f.model_alias,'unknown') END" : query.dimension === 'agent' ? "CASE WHEN u.ephemeral=1 THEN 'ephemeral' ELSE coalesce(f.agent,'unknown') END" : query.dimension === 'project' ? 's.workspace' : query.dimension === 'session' ? "CASE WHEN u.ephemeral=1 THEN 'ephemeral' ELSE s.session_id END" : query.dimension === 'provider' ? "'provider:'||json_quote(f.provider)" : "'profile:'||json_quote(f.profile)";
+    const dimension = query.dimension === 'model' ? "CASE WHEN s.ephemeral=1 THEN f.model ELSE coalesce(f.model_alias,'unknown') END" : query.dimension === 'agent' ? "CASE WHEN s.ephemeral=1 THEN 'ephemeral' ELSE coalesce(f.agent,'unknown') END" : query.dimension === 'project' ? 's.workspace' : query.dimension === 'session' ? "CASE WHEN s.ephemeral=1 THEN 'ephemeral' ELSE s.session_id END" : query.dimension === 'provider' ? "'provider:'||json_quote(f.provider)" : "'profile:'||json_quote(f.profile)";
     const nativeBucket = query.granularity === 'hour' ? 3_600_000 : query.granularity === 'five_hour' ? 18_000_000 : query.granularity === 'day' ? 86_400_000 : undefined;
     const bucketKey = query.granularity === 'session' ? 's.session_id' : nativeBucket === undefined ? 'CAST(CAST(usage_bucket(f.time,?,?) AS INTEGER) AS TEXT)' : `CAST(CAST(floor((f.time+?)/${nativeBucket})*${nativeBucket}-? AS INTEGER) AS TEXT)`;
     const bucketParams: SQLInputValue[] = query.granularity === 'session' ? [] : nativeBucket === undefined ? [query.granularity, query.timezoneOffsetMinutes] : [query.timezoneOffsetMinutes * 60_000, query.timezoneOffsetMinutes * 60_000];
-    this.db.exec('DROP TABLE IF EXISTS temp.usage_selected; DROP TABLE IF EXISTS temp.usage_sources');
+    this.db.exec('DROP TABLE IF EXISTS temp.usage_selected; DROP TABLE IF EXISTS temp.usage_unsafe; DROP TABLE IF EXISTS temp.usage_sources');
     try {
-    this.db.exec(`CREATE TEMP TABLE usage_sources AS SELECT row_number() OVER(ORDER BY s.id) AS source_number,s.*,${this.hourTotalsAvailable ? 'h.ordinal' : 'NULL'} AS total_ordinal FROM source s ${this.hourTotalsAvailable ? 'LEFT JOIN source_hour_head_v1 h ON h.source=s.id AND h.generation=s.generation' : ''}; CREATE UNIQUE INDEX usage_source_number ON usage_sources(source_number)`);
-    const sourceSelection = (rolled: boolean): string => `SELECT s.source_number,f.time,${rolled ? 'f.latest_time,f.record_count,' : ''}f.model,f.source_agent,f.agent,f.parent_agent,f.provider,f.model_alias,f.profile,f.turn,f.input_other,f.output,f.cache_read,f.cache_creation,f.state,f.mask,s.workspace,s.session_id,u.ephemeral,${cost} AS raw_cost,${dimension} AS group_key,${bucketKey} AS bucket FROM usage_sources s JOIN session u ON s.workspace=u.workspace AND s.session_id=u.id CROSS JOIN ${rolled ? 'source_hour_total_v1' : 'fact'} f NOT INDEXED ON f.source=s.id AND f.generation=s.generation LEFT JOIN quote q ON q.model=f.model WHERE s.source_number=? AND ${clauses.join(' AND ')}`;
-    const selected = sourceSelection(false);
+    this.db.prepare(`CREATE TEMP TABLE usage_sources AS SELECT row_number() OVER(ORDER BY s.id) AS source_number,s.id,s.generation,s.workspace,s.session_id,s.ordinal,u.ephemeral,${this.hourTotalsAvailable ? 'h.ordinal' : 'NULL'} AS total_ordinal FROM source s JOIN session u ON s.workspace=u.workspace AND s.session_id=u.id ${this.hourTotalsAvailable ? 'LEFT JOIN source_hour_head_v1 h ON h.source=s.id AND h.generation=s.generation' : ''} WHERE ${sourceClauses.join(' AND ')}`).run(...sourceParameters);
+    this.db.exec('CREATE UNIQUE INDEX usage_source_number ON usage_sources(source_number)');
+    const sourceSelection = (rolled: boolean, singleSource: boolean): string => `SELECT s.source_number,f.time,${rolled ? 'f.latest_time,f.record_count,' : ''}f.model,f.source_agent,f.agent,f.parent_agent,f.provider,f.model_alias,f.profile,f.turn,f.input_other,f.output,f.cache_read,f.cache_creation,f.state,f.mask,s.workspace,s.session_id,s.ephemeral,${cost} AS raw_cost,${dimension} AS group_key,${bucketKey} AS bucket FROM usage_sources s CROSS JOIN ${rolled ? 'source_hour_total_v1' : 'fact'} f NOT INDEXED ON f.source=s.id AND f.generation=s.generation LEFT JOIN quote q ON q.model=f.model WHERE ${singleSource ? 's.source_number=?' : 'NOT EXISTS(SELECT 1 FROM usage_unsafe x WHERE x.source_number=s.source_number)'} AND usage_check()=1 AND ${clauses.join(' AND ')}`;
+    const selected = sourceSelection(false, true);
     const identities = 'source_number,bucket,turn,model,source_agent,agent,parent_agent,provider,model_alias,profile,state,mask';
     const compact = `WITH selected AS (${selected}) SELECT min(time) AS time,max(time) AS latest_time,${identities},min(workspace) AS workspace,min(session_id) AS session_id,min(ephemeral) AS ephemeral,min(group_key) AS group_key,sum(input_other) AS input_other,sum(output) AS output,sum(cache_read) AS cache_read,sum(cache_creation) AS cache_creation,sum(CASE WHEN raw_cost<=1.7976931348623157e308 THEN raw_cost END) AS raw_cost,max(raw_cost IS NULL OR raw_cost>1.7976931348623157e308) AS price_unknown,count(*) AS record_count FROM selected GROUP BY ${identities}`;
     const individual = `SELECT *,time AS latest_time,raw_cost IS NULL OR raw_cost>1.7976931348623157e308 AS price_unknown,1 AS record_count FROM (${selected})`;
     const projection = finiteCosts ? individual : compact;
     this.db.prepare(`CREATE TEMP TABLE usage_selected AS ${projection} LIMIT 0`).run(...bucketParams, 0, ...parameters);
     const append = this.db.prepare(`INSERT INTO usage_selected ${projection}`);
-    const rolled = !finiteCosts && this.hourTotalsAvailable ? this.db.prepare(`INSERT INTO usage_selected WITH selected AS (${sourceSelection(true)}) SELECT time,latest_time,${identities},workspace,session_id,ephemeral,group_key,input_other,output,cache_read,cache_creation,raw_cost,raw_cost IS NULL OR raw_cost>1.7976931348623157e308 AS price_unknown,record_count FROM selected`) : undefined;
-    const overlap: string[] = [], unsafe = ['precise=0', ...['input_other', 'output', 'cache_read', 'cache_creation'].map((column) => `${column}>9007199254740991`)];
-    const overlapArgs: SQLInputValue[] = [], unsafeArgs: SQLInputValue[] = [];
-    if (query.startAt !== undefined) { overlap.push('latest_time>=?'); overlapArgs.push(query.startAt); unsafe.push('time<?'); unsafeArgs.push(query.startAt); }
-    if (query.endAt !== undefined) { overlap.push('time<?'); overlapArgs.push(query.endAt); unsafe.push('latest_time>=?'); unsafeArgs.push(query.endAt); }
-    if (query.granularity !== 'session') {
-      unsafe.push('usage_bucket(time,?,?)!=usage_bucket(latest_time,?,?)');
-      unsafeArgs.push(query.granularity, query.timezoneOffsetMinutes, query.granularity, query.timezoneOffsetMinutes);
-    }
-    const boundary = rolled === undefined ? undefined : this.db.prepare(`SELECT 1 FROM source_hour_total_v1 WHERE source=? AND generation=? ${overlap.length === 0 ? '' : `AND ${overlap.join(' AND ')}`} AND (${unsafe.join(' OR ')}) LIMIT 1`);
-    for (const source of this.db.prepare('SELECT source_number,id,generation,ordinal,total_ordinal FROM usage_sources WHERE present=1').iterate()) {
-      this.check();
-      const prepared = rolled !== undefined && source['total_ordinal'] === source['ordinal'] && boundary!.get(String(source['id']), String(source['generation']), ...overlapArgs, ...unsafeArgs) === undefined;
-      (prepared ? rolled! : append).run(...bucketParams, Number(source['source_number']), ...parameters);
+    if (!finiteCosts && this.hourTotalsAvailable) {
+      const overlap: string[] = [], unsafe = ['f.precise=0', ...['input_other', 'output', 'cache_read', 'cache_creation'].map((column) => `f.${column}>9007199254740991`)];
+      const overlapArgs: SQLInputValue[] = [], unsafeArgs: SQLInputValue[] = [];
+      if (query.startAt !== undefined) { overlap.push('f.latest_time>=?'); overlapArgs.push(query.startAt); unsafe.push('f.time<?'); unsafeArgs.push(query.startAt); }
+      if (query.endAt !== undefined) { overlap.push('f.time<?'); overlapArgs.push(query.endAt); unsafe.push('f.latest_time>=?'); unsafeArgs.push(query.endAt); }
+      if (query.granularity !== 'session' && query.timezoneOffsetMinutes % 60 !== 0) {
+        if (nativeBucket !== undefined) {
+          const shift = query.timezoneOffsetMinutes * 60_000;
+          unsafe.push(`floor((f.time+?)/${nativeBucket})!=floor((f.latest_time+?)/${nativeBucket})`);
+          unsafeArgs.push(shift, shift);
+        } else {
+          unsafe.push('usage_bucket(f.time,?,?)!=usage_bucket(f.latest_time,?,?)');
+          unsafeArgs.push(query.granularity, query.timezoneOffsetMinutes, query.granularity, query.timezoneOffsetMinutes);
+        }
+      }
+      this.db.exec('CREATE TEMP TABLE usage_unsafe(source_number INTEGER PRIMARY KEY) WITHOUT ROWID');
+      this.db.prepare(`INSERT INTO usage_unsafe SELECT source_number FROM usage_sources WHERE total_ordinal IS NOT ordinal AND usage_check()=1 UNION SELECT DISTINCT s.source_number FROM usage_sources s CROSS JOIN source_hour_total_v1 f NOT INDEXED ON f.source=s.id AND f.generation=s.generation WHERE s.total_ordinal=s.ordinal AND usage_check()=1 ${overlap.length === 0 ? '' : `AND ${overlap.join(' AND ')}`} AND (${unsafe.join(' OR ')})`).run(...overlapArgs, ...unsafeArgs);
+      this.db.prepare(`INSERT INTO usage_selected WITH selected AS (${sourceSelection(true, false)}) SELECT time,latest_time,${identities},workspace,session_id,ephemeral,group_key,input_other,output,cache_read,cache_creation,raw_cost,raw_cost IS NULL OR raw_cost>1.7976931348623157e308 AS price_unknown,record_count FROM selected`).run(...bucketParams, ...parameters);
+      for (const source of this.db.prepare('SELECT source_number FROM usage_unsafe').iterate()) {
+        this.check();
+        append.run(...bucketParams, Number(source['source_number']), ...parameters);
+      }
+    } else {
+      for (const source of this.db.prepare('SELECT source_number FROM usage_sources').iterate()) {
+        this.check();
+        append.run(...bucketParams, Number(source['source_number']), ...parameters);
+      }
     }
     this.db.exec('CREATE INDEX usage_selected_session ON usage_selected(workspace,session_id)');
     if (!finiteCosts && this.db.prepare('SELECT 1 FROM usage_selected WHERE raw_cost>1.7976931348623157e308 LIMIT 1').get() !== undefined) throw COST_OVERFLOW;
@@ -423,7 +440,7 @@ export class UsageDatabase {
       return { key, startAt, endAt: query.granularity === 'session' ? Number(row['latest']) + 1 : bucketEnd(startAt, query.granularity, query.timezoneOffsetMinutes), requests: Number(row['requests']), turns: turnsByBucket.get(key) ?? 0, groups: (groupsByBucket.get(key) ?? []).map((item) => ({ ...aggregateOf(item), key: String(item['group_key']), provider: nullable(item['provider']), modelAlias: nullable(item['model_alias']), agentId: nullable(item['agent']), parentAgentId: nullable(item['parent_agent']), profileName: nullable(item['profile']) })), sessions: members.slice(0, query.drilldownSessionLimit).map((item) => ({ id: String(item['session_id']), turns: Number(item['turns']), unknownTurnRecords: Number(item['unknown']), turnIds: (turnsBySession.get(String(item['session_id'])) ?? []).map((turn) => Number(turn['turn'])) })), sessionsTruncated: members.length > query.drilldownSessionLimit };
     }).toSorted((left, right) => left.startAt -right.startAt || left.key.localeCompare(right.key));
     return { revision, total: aggregateOf(totals), earliestAt: totals['earliest'] === null ? undefined : Number(totals['earliest']), latestAt: totals['latest'] === null ? undefined : Number(totals['latest']), sessionCount: Number(totals['sessions']), turnCount: Number(totalTurns['turns']), requestCount: Number(totals['requests']), incompleteSessions: Number(status['incomplete']), scannedSessions: Number(status['scanned']), includesDeletedSessions: Boolean(status['deleted']), unknownPriceModels: unknown, trend, sessions, hasMore };
-    } finally { this.db.exec('DROP TABLE IF EXISTS temp.usage_selected; DROP TABLE IF EXISTS temp.usage_sources'); }
+    } finally { this.db.exec('DROP TABLE IF EXISTS temp.usage_selected; DROP TABLE IF EXISTS temp.usage_unsafe; DROP TABLE IF EXISTS temp.usage_sources'); }
   }
 }
 
