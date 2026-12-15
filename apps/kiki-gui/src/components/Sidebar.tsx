@@ -4465,6 +4465,7 @@ export function Sidebar({
         aria-label={t('sidebar.inbox.aria')}
       >
         <SidebarInboxView
+          scopeId={scopeId}
           inbox={filteredInbox}
           activeConversationKey={activeConversationKey}
           showSpaceLabel={spaceScope === ALL_SPACE_SCOPE && hasMultipleSpaces}

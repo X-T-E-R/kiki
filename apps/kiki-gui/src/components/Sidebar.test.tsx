@@ -4549,6 +4549,58 @@ describe('Sidebar Vibe42 Inbox-Zero, zero-jank pin, triage, 72h cold fold & opti
     expect(spaceStorage.getItem('kiki.sidebar.inboxSplit')).toBeNull();
   });
 
+  it('reloads the target space stored inbox split height when switching spaces without unmounting', async () => {
+    configureSpaceStorage({ homeId: 'space-b' });
+    spaceStorage.setItem('kiki.sidebar.inboxSplit', '160');
+    configureSpaceStorage(null);
+    spaceStorage.setItem('kiki.sidebar.inboxSplit', '240');
+
+    const done = { ...session('s-done'), title: 'Finished build', last_turn_reason: 'completed' as const, last_seq: 9, updated_at: '2026-10-06T10:30:00Z' };
+    const running = { ...session('s-run'), title: 'Running tests', busy: true, executing: true, last_seq: 3, updated_at: '2026-10-06T11:30:00Z' };
+    const inboxProps: SidebarOverrides = {
+      sidebarMode: 'inbox',
+      sessions: [done, running],
+      sessionGroups: [{ key: 'today', label: 'Today', items: [done, running] }],
+      nowMs: FIXTURE_NOW_MS,
+    };
+    const { container, render } = await mount(inboxProps);
+    const activePane = () => container.querySelector<HTMLElement>('[data-inbox-active-list]')?.parentElement;
+    expect(activePane()?.style.height).toBe('240px');
+
+    // Drag/adjust in Space A, then switch to Space B without unmounting Sidebar.
+    const divider = container.querySelector<HTMLElement>('[data-sidebar-inbox-resizer]')!;
+    Object.defineProperty(divider.parentElement!, 'clientHeight', { configurable: true, value: 600 });
+    Object.defineProperty(activePane()!, 'offsetHeight', { configurable: true, value: 240 });
+    await act(async () => {
+      divider.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    });
+    expect(spaceStorage.getItem('kiki.sidebar.inboxSplit')).toBe('256');
+    expect(activePane()?.style.height).toBe('256px');
+
+    configureSpaceStorage({ homeId: 'space-b' });
+    connectionScope.id = 'local:space-b';
+    connectionScope.spaceKey = 'space-b';
+    connectionScope.localSpaceKey = 'space-b';
+    await render(inboxProps);
+    expect(activePane()?.style.height).toBe('160px');
+
+    // Switching to a space with no stored split resets to automatic sizing.
+    configureSpaceStorage({ homeId: 'space-c' });
+    connectionScope.id = 'local:space-c';
+    connectionScope.spaceKey = 'space-c';
+    connectionScope.localSpaceKey = 'space-c';
+    await render(inboxProps);
+    expect(activePane()?.style.height).toBe('');
+
+    // Switching back to Space A restores its updated stored split.
+    configureSpaceStorage(null);
+    connectionScope.id = 'local';
+    connectionScope.spaceKey = 'main';
+    connectionScope.localSpaceKey = 'main';
+    await render(inboxProps);
+    expect(activePane()?.style.height).toBe('256px');
+  });
+
   it('supports snooze (with wake-now), reversible inbox archive (with restore), omits settle on needsYou, and shows All clear when empty', async () => {
     const blocked = { ...session('s-wait'), title: 'Needs approval', pending_interaction: 'approval' as const, last_seq: 4, updated_at: '2026-10-06T11:00:00Z' };
     const done = { ...session('s-done'), title: 'Finished build', last_turn_reason: 'completed' as const, last_seq: 9, updated_at: '2026-10-06T10:30:00Z' };
