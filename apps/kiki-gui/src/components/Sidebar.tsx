@@ -1431,11 +1431,15 @@ export function Sidebar({
   const [joiningRoom, setJoiningRoom] = useState<readonly Session[] | null>(null);
   const threadCommsEnabled = useThreadCommsEnabled(client);
   const toggleSelected = (session: Session) => {
-    selectionAnchor.current = session.id;
     setSelected((current) => {
       const next = new Set(current);
-      if (next.has(session.id)) next.delete(session.id);
-      else next.add(session.id);
+      if (next.has(session.id)) {
+        next.delete(session.id);
+        if (next.size === 0) selectionAnchor.current = null;
+      } else {
+        next.add(session.id);
+        selectionAnchor.current = session.id;
+      }
       return next;
     });
   };
@@ -2675,7 +2679,7 @@ export function Sidebar({
     try {
       for (const item of eligible) {
         try {
-          const result = await client.archiveSession(item.id, { include_attached: false });
+          const result = await client.archiveSession(item.id, { include_attached: !sidebarGroupsEnabled });
           const own = result.outcomes?.find((outcome) => outcome.id === item.id);
           if (own?.ok === true || (own === undefined && result.archived)) confirmed.add(item.id);
           else failures.push(own?.ok === false ? own.message : t('sidebar.archiveUnconfirmed'));

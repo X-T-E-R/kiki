@@ -1953,6 +1953,45 @@ describe('Sidebar session menu location & link group', () => {
     expect(container.querySelector('[data-session-selection]')).toBeNull();
   });
 
+  it('does not move the range anchor onto a deselected row or pull it back on Shift-click', async () => {
+    const threads = [session('one'), session('two'), session('three'), session('four')];
+    const { container } = await mount({ sessions: threads, sessionGroups: [{ key: 'today', label: 'Today', items: threads }] });
+    const row = (id: string) => container.querySelector<HTMLButtonElement>(`[data-session-row="${id}"] > button`)!;
+    const selectedIds = () => [...container.querySelectorAll<HTMLElement>('[data-session-selected]')].map((el) => el.getAttribute('data-session-row'));
+
+    // Deselecting a non-anchor row keeps the existing anchor instead of moving it to the deselected row.
+    await act(async () => { row('one').dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })); });
+    await act(async () => { row('two').dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })); });
+    await act(async () => { row('one').dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })); });
+    expect(selectedIds()).toEqual(['two']);
+    await act(async () => { row('four').dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })); });
+    expect(selectedIds()).toEqual(['two', 'three', 'four']);
+
+    // Deselecting the only selected row clears the anchor so a later Shift-click starts fresh.
+    await act(async () => { container.querySelector<HTMLButtonElement>('[data-session-selection-clear]')!.click(); });
+    await act(async () => { row('one').dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })); });
+    await act(async () => { row('one').dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })); });
+    expect(selectedIds()).toEqual([]);
+    await act(async () => { row('three').dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })); });
+    expect(selectedIds()).toEqual(['three']);
+  });
+
+  it('passes include_attached: true during bulk archive on legacy hosts without sidebar groups', async () => {
+    const threads = [session('one'), session('two')];
+    const { container } = await mount({
+      sidebarGroupsEnabled: false,
+      sessions: threads,
+      sessionGroups: [{ key: 'today', label: 'Today', items: threads }],
+    });
+    const row = (id: string) => container.querySelector<HTMLButtonElement>(`[data-session-row="${id}"] > button`)!;
+    await act(async () => { row('one').dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })); });
+    await act(async () => { row('two').dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })); });
+    await act(async () => { container.querySelector<HTMLButtonElement>('[data-session-selection-archive]')!.click(); });
+    await settle();
+    expect(archiveSession).toHaveBeenNthCalledWith(1, 'one', { include_attached: true });
+    expect(archiveSession).toHaveBeenNthCalledWith(2, 'two', { include_attached: true });
+  });
+
   it('copies the in-app route and the session cwd from the new group', async () => {
     const { container } = await mount(listed());
     const menu = await openSessionMenu(container);
