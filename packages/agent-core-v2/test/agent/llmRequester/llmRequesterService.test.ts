@@ -1526,7 +1526,7 @@ describe('AgentLLMRequesterService request attribution headers', () => {
       await service.request({ source: { type: 'turn', turnId: 1, step: 1 } });
       projections.push(captured[0]!);
     }
-    if (preset === 'kimi_code') {
+    if (preset === 'kimi_code' || preset === 'codex_compatible') {
       expect(new Set(projections.map(projection => projection.cacheKey)).size).toBe(3);
     } else {
       expect(projections[1]?.cacheKey).toBe(projections[0]?.cacheKey);
@@ -1535,6 +1535,10 @@ describe('AgentLLMRequesterService request attribution headers', () => {
     }
     if (preset === 'codex_compatible') {
       expect(new Set(projections.map(projection => projection.headers?.['thread-id'])).size).toBe(3);
+      for (const projection of projections) {
+        expect(projection.cacheKey).toBe(projection.headers?.['thread-id']);
+      }
+      expect(projections[1]?.headers?.['session-id']).toBe(projections[0]?.headers?.['session-id']);
       expect(projections[2]?.headers?.['x-codex-parent-thread-id']).toBe(projections[0]?.headers?.['thread-id']);
       expect(projections[2]?.headers?.['session-id']).toBe(projections[0]?.headers?.['session-id']);
     }

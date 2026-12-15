@@ -770,13 +770,18 @@ const OPENAI_RESPONSES_DEVELOPER_ROLE_MODELS = new Set([
 ]);
 
 export function usesOpenAIResponsesDeveloperRole(modelName: string): boolean {
-  const normalized = modelName.toLowerCase();
+  const lowered = modelName.toLowerCase();
+  const normalized = lowered.slice(lowered.lastIndexOf('/') + 1);
   if (OPENAI_RESPONSES_DEVELOPER_ROLE_MODELS.has(normalized)) return true;
   if (/^(gpt-5|gpt-6)(?:[.-]|$)/u.test(normalized)) return true;
   for (const cataloguedModel of OPENAI_RESPONSES_DEVELOPER_ROLE_MODELS) {
     if (normalized.startsWith(cataloguedModel + '-')) return true;
   }
   return false;
+}
+
+function isChatGptCodexBackend(baseUrl: string | undefined): boolean {
+  return baseUrl?.replace(/\/+$/u, '') === 'https://chatgpt.com/backend-api/codex';
 }
 
 function convertMessage(
@@ -1751,7 +1756,9 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
       const auth = mergeProviderRequestAuth(options?.auth, options?.headers);
       const client = this._createClient(auth);
       const headers = finalizeProviderRequestHeaders(mergeRequestHeaders(this._defaultHeaders, undefined, auth?.headers), auth);
-      const searchOrigin = hostedSearchOrigin(this._model, client.baseURL ?? this._baseUrl,
+      const effectiveBaseUrl = client.baseURL ?? this._baseUrl;
+      const isChatGptCodex = isChatGptCodexBackend(effectiveBaseUrl);
+      const searchOrigin = hostedSearchOrigin(this._model, effectiveBaseUrl,
         headers, options?.threadScopeKey, options?.cacheKey);
       const input = convertHistoryMessages(normalizedHistory, this._model, this._toolMessageConversion, this._audioIn, searchOrigin);
       const wireTools = [...tools.map(convertTool), ...hostedSearchTools(tools, options?.requestParams?.['tools'])];
@@ -1767,7 +1774,15 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
         createParams['tool_choice'] = options.toolChoice;
       }
       if (systemPrompt) {
-        createParams['instructions'] = systemPrompt;
+        if (!isChatGptCodex && usesOpenAIResponsesDeveloperRole(this._model)) {
+          input.unshift({
+            type: 'message',
+            role: 'developer',
+            content: [{ type: 'input_text', text: systemPrompt }],
+          });
+        } else {
+          createParams['instructions'] = systemPrompt;
+        }
       }
       if (options?.responseFormat !== undefined) {
         createParams['text'] = {
@@ -1781,7 +1796,7 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
       applyMissingProperties(createParams, options?.deterministicVendorFields);
       applyMissingProperties(createParams, options?.requestParams);
       if (wireTools.length === 0) delete createParams['tools'];
-      if (this._baseUrl === 'https://chatgpt.com/backend-api/codex') {
+      if (isChatGptCodex) {
         createParams['instructions'] ??= 'You are a helpful assistant.';
         createParams['text'] ??= { verbosity: 'low' };
         createParams['include'] ??= ['reasoning.encrypted_content'];

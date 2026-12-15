@@ -146,11 +146,12 @@ describe('request identity registry', () => {
 
     expect(sessionId).toMatch(/^[0-9a-f-]{36}$/u);
     expect(new Set(threadIds).size).toBe(4);
+    expect(new Set([root, child, sibling, branch].map((projection) => projection.cacheKey)).size).toBe(4);
     for (const projection of [root, child, sibling, branch, retry, next, resumed]) {
       const metadata = projection.wire?.responsesClientMetadata;
       const canonical = JSON.parse(metadata?.['x-codex-turn-metadata'] ?? '{}') as Record<string, string>;
       expect(projection.headers?.['session-id']).toBe(sessionId);
-      expect(projection.cacheKey).toBe(sessionId);
+      expect(projection.cacheKey).toBe(projection.headers?.['thread-id']);
       expect(metadata?.['session_id']).toBe(sessionId);
       expect(metadata?.['thread_id']).toBe(projection.headers?.['thread-id']);
       expect(projection.headers?.['x-client-request-id']).toBe(metadata?.['thread_id']);
@@ -158,10 +159,12 @@ describe('request identity registry', () => {
       expect(canonical['thread_id']).toBe(metadata?.['thread_id']);
     }
     expect(root.headers?.['thread-id']).toBe(sessionId);
+    expect(root.cacheKey).toBe(sessionId);
     expect(child.headers?.['x-codex-parent-thread-id']).toBe(root.headers?.['thread-id']);
     expect(sibling.headers?.['x-codex-parent-thread-id']).toBe(root.headers?.['thread-id']);
     for (const projection of [retry, next, resumed]) {
       expect(projection.headers?.['thread-id']).toBe(child.headers?.['thread-id']);
+      expect(projection.cacheKey).toBe(child.cacheKey);
     }
     expect(retry.wire?.responsesClientMetadata?.['turn_id']).toBe(child.wire?.responsesClientMetadata?.['turn_id']);
     expect(resumed.wire?.responsesClientMetadata?.['turn_id']).toBe(child.wire?.responsesClientMetadata?.['turn_id']);

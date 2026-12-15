@@ -2346,8 +2346,8 @@ describe('Responses WebSocket v2 retirement', () => {
       expect(gateway.frames[1]?.body['previous_response_id']).toBe('resp_step_0');
 
       const secondFrameBytes = Buffer.byteLength(gateway.frames[1]!.wire, 'utf8');
-      expect(firstFrameBytes).toBe(213_985);
-      expect(secondFrameBytes).toBe(33_082);
+      expect(firstFrameBytes).toBe(214_049);
+      expect(secondFrameBytes).toBe(33_045);
       expect(gateway.frames[1]!.wire).not.toContain(historicalImageUrl);
       expect(gateway.frames[1]!.wire).toContain(newToolImageUrl);
       expect(transport.diagnostics()).toMatchObject({
@@ -2459,8 +2459,8 @@ describe('Responses WebSocket v2 retirement', () => {
       ]);
       const turn1FrameBytes = Buffer.byteLength(gateway.frames[0]!.wire, 'utf8');
       const turn2FrameBytes = Buffer.byteLength(gateway.frames[1]!.wire, 'utf8');
-      expect(turn1FrameBytes).toBe(160_947);
-      expect(turn2FrameBytes).toBe(973);
+      expect(turn1FrameBytes).toBe(161_006);
+      expect(turn2FrameBytes).toBe(932);
       expect(gateway.frames[1]!.wire).not.toContain(historicalImageUrl);
 
       const frame2Metadata = gateway.frames[1]?.body['client_metadata'] as RawObject;
@@ -2494,7 +2494,7 @@ describe('Responses WebSocket v2 retirement', () => {
       expect(third.message.content).toEqual([{ type: 'text', text: 'turn 3 answer' }]);
       expect(gateway.connections).toHaveLength(2);
       expect(gateway.frames[2]?.body['previous_response_id']).toBeUndefined();
-      expect(gateway.frames[2]?.body['input']).toHaveLength(6);
+      expect(gateway.frames[2]?.body['input']).toHaveLength(7);
 
       const turn4Headers = { ...turn2Identity.headers };
       delete turn4Headers['x-codex-turn-metadata'];
@@ -3428,6 +3428,48 @@ describe('Responses WebSocket inline-media HTTP fallback routing', () => {
       expect((failure as APIStatusError).statusCode).toBe(expectedStatus);
       expect(requestDeliveryProvenance(failure)).toBe(expectedExecution);
       expect(gateway.frames).toHaveLength(1);
+    } finally { transport.dispose(); }
+  });
+
+  it('uses input[0] developer message without top-level instructions across WS delta continuation and triggers full input when systemPrompt changes', async () => {
+    const gateway = await createGateway((_body, socket) => {
+      sendCompleted(socket, `resp_dev_${gateway.frames.length}`, `reply ${gateway.frames.length}`);
+    }, v2Capabilities());
+    const transport = new ResponsesWebSocketTransport();
+    try {
+      const provider = new OpenAIResponsesChatProvider({
+        model: 'gpt-6.3-astra',
+        apiKey: 'YOUR_API_KEY',
+        baseUrl: gateway.baseUrl,
+        responsesWebSocket: { targets: [gateway.baseUrl] },
+      });
+      const history: Message[] = [user('turn 1')];
+      const first = await generate(provider, 'sys-v1', [], history, undefined, { responsesTransport: transport });
+      expect(gateway.frames[0]?.body).not.toHaveProperty('instructions');
+      expect((gateway.frames[0]?.body['input'] as unknown[])[0]).toEqual({
+        type: 'message',
+        role: 'developer',
+        content: [{ type: 'input_text', text: 'sys-v1' }],
+      });
+
+      history.push(first.message, user('turn 2'));
+      const second = await generate(provider, 'sys-v1', [], history, undefined, { responsesTransport: transport });
+      expect(gateway.frames[1]?.body['previous_response_id']).toBe('resp_dev_1');
+      expect(gateway.frames[1]?.body).not.toHaveProperty('instructions');
+      expect(gateway.frames[1]?.body['input']).toEqual([
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'turn 2' }] },
+      ]);
+
+      history.push(second.message, user('turn 3'));
+      await generate(provider, 'sys-v2', [], history, undefined, { responsesTransport: transport });
+      expect(gateway.frames[2]?.body['previous_response_id']).toBeUndefined();
+      expect(gateway.frames[2]?.body).not.toHaveProperty('instructions');
+      expect((gateway.frames[2]?.body['input'] as unknown[])[0]).toEqual({
+        type: 'message',
+        role: 'developer',
+        content: [{ type: 'input_text', text: 'sys-v2' }],
+      });
+      expect(transport.diagnostics().webSocketFullInputReason).toBe('prefix_mismatch');
     } finally { transport.dispose(); }
   });
 });

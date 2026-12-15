@@ -58,7 +58,7 @@ export function projectRequestIdentity(input: {
     policy.cache.source !== 'session'
       ? undefined
       : protocol === 'responses' && policy.cache.responses === 'prompt_cache_key'
-        ? sessionIdentity()
+        ? responsesCacheKey(input, sessionIdentity)
         : protocol === 'messages' && policy.cache.messages === 'metadata_user_id'
           ? policy.lineage.format === 'claude_code'
             ? claudeCodeMetadataUserId(input, sessionIdentity())
@@ -435,6 +435,20 @@ export function resolveRequestIdentitySessionScope(input: {
   return input.protocol === 'google-genai' || isGeminiModel(input.model) ||
     (input.pricingModel !== undefined && isGeminiModel(input.pricingModel))
     ? 'agent_session' : sessionScope;
+}
+
+function responsesCacheKey(
+  input: Parameters<typeof projectRequestIdentity>[0],
+  sessionIdentity: () => string,
+): string {
+  if (
+    input.policy.lineage.format === 'codex' &&
+    input.policy.lineage.threadIdentity === 'agent' &&
+    resolveRequestIdentitySessionScope(input) === 'shared_session'
+  ) {
+    return requiredSnapshot(input.snapshot.threadId, 'thread identity');
+  }
+  return sessionIdentity();
 }
 
 function requestSessionIdentity(input: Parameters<typeof projectRequestIdentity>[0]): string {

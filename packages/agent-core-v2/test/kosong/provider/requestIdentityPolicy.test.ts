@@ -111,10 +111,11 @@ describe('request identity policy', () => {
     }
   });
 
-  it.each(['shared_session', 'agent_session'] as const)('uses the same effective %s scope in Codex headers, cache key and turn metadata', (branchSessionScope) => {
+  it.each(['shared_session', 'agent_session'] as const)('projects Codex %s session lineage and per-thread cache key consistently', (branchSessionScope) => {
     const projection = project({ preset: 'codex_compatible', overrides: { lineage: { branchSessionScope } } }, { isBranch: true });
     const id = branchSessionScope === 'shared_session' ? SNAPSHOT.sharedSessionId : SNAPSHOT.agentSessionId;
-    expect(projection.cacheKey).toBe(id);
+    const expectedCacheKey = branchSessionScope === 'shared_session' ? SNAPSHOT.threadId : SNAPSHOT.agentSessionId;
+    expect(projection.cacheKey).toBe(expectedCacheKey);
     expect(projection.headers?.['session-id']).toBe(id);
     expect(projection.headers?.['thread-id']).toBe(SNAPSHOT.threadId);
     expect(projection.headers?.['x-codex-parent-thread-id']).toBe(SNAPSHOT.parentThreadId);
@@ -122,15 +123,22 @@ describe('request identity policy', () => {
     expect(projection.wire?.responsesClientMetadata).toMatchObject({ session_id: id, thread_id: SNAPSHOT.threadId });
   });
 
-  it('shares Codex branch big ids by default and isolates Gemini gateway metadata ids', () => {
-    expect(project({ preset: 'codex_compatible' }, { isBranch: true }).cacheKey).toBe(SNAPSHOT.sharedSessionId);
+  it('isolates Codex branch cache key by thread while sharing session-id and isolates Gemini gateway metadata ids', () => {
+    const branchProjection = project({ preset: 'codex_compatible' }, { isBranch: true });
+    expect(branchProjection.cacheKey).toBe(SNAPSHOT.threadId);
+    expect(branchProjection.headers?.['session-id']).toBe(SNAPSHOT.sharedSessionId);
     const compactedBranch = projectRequestIdentity({
       policy: resolveAuthoredRequestIdentity({ preset: 'codex_compatible' }), protocol: 'openai_responses', model: 'gpt-example',
       rawSessionId: 'raw-session', rawAgentId: 'branch', isBranch: true, compactionWindow: 2,
       isKimiProvider: false, snapshot: SNAPSHOT, runtimeVersion: '1.0.0', platform: 'linux', arch: 'x64',
     });
-    expect(compactedBranch.cacheKey).toBe(SNAPSHOT.sharedSessionId);
+    expect(compactedBranch.cacheKey).toBe(SNAPSHOT.threadId);
     expect(compactedBranch.headers?.['session-id']).toBe(SNAPSHOT.sharedSessionId);
+    const noThreadIdentity = project(
+      { preset: 'codex_compatible', overrides: { lineage: { threadIdentity: 'none' } } },
+      { snapshot: { ...SNAPSHOT, threadId: undefined } },
+    );
+    expect(noThreadIdentity.cacheKey).toBe(SNAPSHOT.sharedSessionId);
     const policy = { preset: 'claude_code_compatible' } as const;
     for (const isBranch of [false, true]) {
       const projection = project(policy, { protocol: 'anthropic', model: 'gemini-4-hydrogen', isBranch });

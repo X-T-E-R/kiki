@@ -834,7 +834,12 @@ describe('request identity final fetch projection', () => {
     expect(body).not.toHaveProperty('tools');
     expect(body['max_output_tokens']).toBe(512);
     expect(body).not.toHaveProperty('text');
-    expect(body['instructions']).toBe('sys');
+    expect(body).not.toHaveProperty('instructions');
+    expect((body['input'] as unknown[])[0]).toEqual({
+      type: 'message',
+      role: 'developer',
+      content: [{ type: 'input_text', text: 'sys' }],
+    });
   });
 
   it('keeps the literal chatgpt.com codex endpoint behavior of forcing verbosity and dropping max_output_tokens', async () => {
@@ -853,6 +858,35 @@ describe('request identity final fetch projection', () => {
     expect(body['text']).toEqual({ verbosity: 'low' });
     expect(body).not.toHaveProperty('max_output_tokens');
     expect(body['include']).toEqual(['reasoning.encrypted_content']);
+    expect(body['instructions']).toBe('sys');
+    expect((body['input'] as Record<string, unknown>[])[0]?.['role']).toBe('user');
+  });
+
+  it.each([
+    ['gpt-6.3-astra', 'https://proxy.example.test/v1', true],
+    ['openai/gpt-6.3-astra', 'https://proxy.example.test/v1', true],
+    ['gpt-5.2-codex', 'https://api.openai.com/v1', true],
+    ['o3', 'https://api.openai.com/v1', true],
+    ['gpt-4o', 'https://api.openai.com/v1', false],
+    ['gpt-6.3-astra', 'https://chatgpt.com/backend-api/codex', false],
+    ['gpt-6.3-astra', 'https://chatgpt.com/backend-api/codex/', false],
+  ] as const)('places systemPrompt in input[0] developer message instead of top-level instructions when appropriate (%s @ %s)', async (model, baseUrl, inDeveloperInput) => {
+    const provider = new OpenAIResponsesChatProvider({ model, apiKey: 'sk-probe', baseUrl });
+    const request = await captureRejectedFetch(() => provider.generate('system policy', [], PROBE_HISTORY));
+    const body = await request.clone().json() as Record<string, unknown>;
+    const input = body['input'] as Record<string, unknown>[];
+    if (inDeveloperInput) {
+      expect(body).not.toHaveProperty('instructions');
+      expect(input[0]).toEqual({
+        type: 'message',
+        role: 'developer',
+        content: [{ type: 'input_text', text: 'system policy' }],
+      });
+      expect(input[1]?.['role']).toBe('user');
+    } else {
+      expect(body['instructions']).toBe('system policy');
+      expect(input[0]?.['role']).toBe('user');
+    }
   });
 
   it('does not apply Codex proxy defaults without a Codex request identity', async () => {
