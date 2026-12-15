@@ -559,7 +559,13 @@ describe('MobileChatScreen rewrite parity (E04, E16, E17)', () => {
       getSnapshot: async () => snapshot,
       onSubscribe: (listener) => { receive = listener; },
     });
-    const regenerateSpy = vi.spyOn(SessionController.prototype, 'regenerateMessage').mockResolvedValue();
+    const regenerateSpy = vi.spyOn(SessionController.prototype, 'regenerateMessage').mockResolvedValue({
+      prompt_id: 'p-regen-1',
+      user_message_id: 'user-msg-1',
+      status: 'running',
+      content: [{ type: 'text', text: 'Explain the bug' }],
+      created_at: '2026-01-01T00:00:00.000Z',
+    });
     try {
       const container = await mountMobileChat(client);
       await act(async () => {

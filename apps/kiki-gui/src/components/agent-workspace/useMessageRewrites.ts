@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from 'react';
+import { createElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { isUndoAnchorOrigin } from '@kiki/transcript';
 import { assistantMessageIdFromBlock, MAIN_AGENT_ID, type AssistantBlock, type SessionController, type SessionViewState, type UserBlock } from '@kiki/session-core/session';
 import type { SessionCursor } from '@kiki/session-core/transport';
@@ -17,6 +17,7 @@ import type { KikiClient } from '../../lib/client';
 import { useConnection } from '../../state/connection';
 import { useI18n } from '../../i18n';
 import { pushToast } from '../../lib/toasts';
+import { ConfirmDialog } from '../ConfirmDialog';
 import type { TranscriptRowActions } from '../Transcript';
 import { sendNowNotice } from './useAgentWorkspaceCore';
 
@@ -108,6 +109,31 @@ export function useMessageRewritesWithClient(
 ) {
   const { t, locale } = useI18n();
   const onRegenerateError = options?.onRegenerateError;
+  const busyRef = useRef(state.busy);
+  busyRef.current = state.busy;
+  const busyConfirmResolverRef = useRef<((confirmed: boolean) => void) | null>(null);
+  const [busyConfirmAction, setBusyConfirmAction] = useState<'edit' | 'regenerate' | null>(null);
+
+  const confirmBusyRewrite = useCallback((action: 'edit' | 'regenerate'): Promise<boolean> => {
+    busyConfirmResolverRef.current?.(false);
+    return new Promise<boolean>((resolve) => {
+      busyConfirmResolverRef.current = resolve;
+      setBusyConfirmAction(action);
+    });
+  }, []);
+
+  const settleBusyConfirm = useCallback((confirmed: boolean) => {
+    const resolve = busyConfirmResolverRef.current;
+    busyConfirmResolverRef.current = null;
+    setBusyConfirmAction(null);
+    resolve?.(confirmed);
+  }, []);
+
+  useEffect(() => () => {
+    const resolve = busyConfirmResolverRef.current;
+    busyConfirmResolverRef.current = null;
+    resolve?.(false);
+  }, []);
 
   const targets = useMemo(
     () => enabled && agentId !== MAIN_AGENT_ID ? branchRewriteTargets(state.blocks) : undefined,
@@ -205,13 +231,28 @@ export function useMessageRewritesWithClient(
       editedAttachments: readonly ComposerAttachment[] = [],
       presentation?: import('@kiki/transcript').TextPresentation,
       expectedCursor?: SessionCursor,
-    ) => {
-      if (controller === null || !canRewrite(block) || block.userMessageId === undefined) return;
+    ): Promise<boolean> => {
+      if (controller === null || !canRewrite(block) || block.userMessageId === undefined) return false;
       const content = buildPromptContent(text, editedAttachments, presentation);
-      if (content === null) return;
-      await controller.editMessage(block.userMessageId, { agentId, text, content, expectedCursor });
+      if (content === null) return false;
+      const stopActiveWork = busyRef.current;
+      if (stopActiveWork) {
+        const confirmed = await confirmBusyRewrite('edit');
+        if (!confirmed) return false;
+      }
+      const result = await controller.editMessage(block.userMessageId, {
+        agentId,
+        text,
+        content,
+        expectedCursor,
+        ...(stopActiveWork ? { stopActiveWork: true } : {}),
+      });
+      if (result?.goal_paused === true) {
+        pushToast({ tone: 'info', text: t('transcript.goalRemainsPausedNotice') });
+      }
+      return true;
     },
-    [agentId, canRewrite, controller],
+    [agentId, canRewrite, confirmBusyRewrite, controller, t],
   );
 
   const handleRegenerate = useCallback(
@@ -222,10 +263,23 @@ export function useMessageRewritesWithClient(
         pushToast({ tone: 'error', text: t('error.messageActionUnavailable') });
         return;
       }
-      const req = agentId === MAIN_AGENT_ID
-        ? controller.regenerateMessage(messageId)
-        : controller.regenerateMessage(messageId, { agentId });
-      void req.catch((error: unknown) => {
+      void (async () => {
+        const stopActiveWork = busyRef.current;
+        if (stopActiveWork) {
+          const confirmed = await confirmBusyRewrite('regenerate');
+          if (!confirmed) return;
+        }
+        const regenerateOptions = {
+          ...(agentId === MAIN_AGENT_ID ? {} : { agentId }),
+          ...(stopActiveWork ? { stopActiveWork: true } : {}),
+        };
+        const result = Object.keys(regenerateOptions).length === 0
+          ? await controller.regenerateMessage(messageId)
+          : await controller.regenerateMessage(messageId, regenerateOptions);
+        if (result?.goal_paused === true) {
+          pushToast({ tone: 'info', text: t('transcript.goalRemainsPausedNotice') });
+        }
+      })().catch((error: unknown) => {
         if (onRegenerateError !== undefined) {
           onRegenerateError(error);
           return;
@@ -236,7 +290,7 @@ export function useMessageRewritesWithClient(
         });
       });
     },
-    [agentId, canRewrite, controller, t, locale, onRegenerateError],
+    [agentId, canRewrite, confirmBusyRewrite, controller, t, locale, onRegenerateError],
   );
 
   const expectedTurnId = state.abortableTurnId;
@@ -259,22 +313,37 @@ export function useMessageRewritesWithClient(
     [agentId, controller, expectedTurnId, t],
   );
 
-  const disabled = state.busy || state.resyncing || state.resyncFailed;
+  const disabled = state.resyncing || state.resyncFailed;
   const disabledReason = !disabled
     ? undefined
     : state.resyncFailed
       ? t('transcript.actionsResyncFailedTitle')
-      : state.resyncing
-        ? t('transcript.actionsResyncingTitle')
-        : state.pendingInteraction !== 'none'
-          ? t('transcript.actionsPendingInteractionTitle')
-          : state.abortableTurnId === undefined && state.tasks.some((task) => task.status === 'running')
-            ? t('transcript.actionsBackgroundWorkTitle')
-            : t('transcript.actionsBusyTitle');
+      : t('transcript.actionsResyncingTitle');
+
+  const rewriteConfirmDialog = useMemo(() => createElement(ConfirmDialog, {
+    open: busyConfirmAction !== null,
+    stacked: true,
+    overlayId: 'busy-rewrite-confirm',
+    tone: 'danger',
+    title: busyConfirmAction === 'regenerate'
+      ? t('transcript.busyRewrite.regenerateTitle')
+      : t('transcript.busyRewrite.editTitle'),
+    body: t('transcript.busyRewrite.body'),
+    consequences: [
+      t('transcript.busyRewrite.consequenceTurn'),
+      t('transcript.busyRewrite.consequenceBackground'),
+    ],
+    confirmLabel: busyConfirmAction === 'regenerate'
+      ? t('transcript.busyRewrite.confirmRegenerate')
+      : t('transcript.busyRewrite.confirmEdit'),
+    confirmData: busyConfirmAction === null ? undefined : { 'data-busy-rewrite-confirm': busyConfirmAction },
+    onConfirm: () => { settleBusyConfirm(true); },
+    onCancel: () => { settleBusyConfirm(false); },
+  }), [busyConfirmAction, settleBusyConfirm, t]);
 
   const rowActions = useMemo<TranscriptRowActions | undefined>(() => enabled ? {
     disabled, disabledReason, canRewrite, onEditMessage: handleEditMessage, loadEditAttachments: loadMessageEditAttachments,
     onRegenerate: handleRegenerate, onAccelerate: canAccelerate ? handleAccelerate : undefined,
   } : undefined, [enabled, disabled, disabledReason, canRewrite, handleEditMessage, loadMessageEditAttachments, handleRegenerate, canAccelerate, handleAccelerate]);
-  return { rowActions, canRewrite, loadMessageEditAttachments, resolveAssistantMessageId, handleEditMessage, handleRegenerate };
+  return { rowActions, rewriteConfirmDialog, canRewrite, loadMessageEditAttachments, resolveAssistantMessageId, handleEditMessage, handleRegenerate };
 }

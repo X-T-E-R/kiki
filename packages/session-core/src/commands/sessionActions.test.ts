@@ -2,7 +2,13 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Session } from '@kiki/protocol';
 
 import { API_CODES, ApiError } from '../transport';
-import { forkSession, promoteAgentToThread, type SessionActionClient, type SessionActionContext } from './sessionActions';
+import {
+  forkSession,
+  promoteAgentToThread,
+  sessionActionErrorKey,
+  type SessionActionClient,
+  type SessionActionContext,
+} from './sessionActions';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -140,5 +146,28 @@ describe('sessionActions retry-idempotent creation_id', () => {
 
     await promoteAgentToThread(ctx, 'sess-1', 'agent-1');
     expect(promoteAgent.mock.calls[3]![2]?.creation_id).toBe(secondId);
+  });
+
+  it('maps 40901 cleanup timeout errors to error.sessionBusyCleanup', () => {
+    const cleanupErr = new ApiError({
+      code: API_CODES.SESSION_BUSY,
+      msg: 'cleanup timed out',
+      data: null,
+      details: {
+        reason: 'active_turn',
+        cleanup: true,
+      },
+    });
+    expect(sessionActionErrorKey(cleanupErr)).toBe('error.sessionBusyCleanup');
+
+    const regularBusy = new ApiError({
+      code: API_CODES.SESSION_BUSY,
+      msg: 'busy',
+      data: null,
+      details: {
+        reason: 'active_turn',
+      },
+    });
+    expect(sessionActionErrorKey(regularBusy)).toBe('error.sessionBusy');
   });
 });

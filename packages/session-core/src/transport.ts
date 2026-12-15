@@ -12,6 +12,7 @@ import type {
   DiscardSessionBranchResponse,
   FoldSessionBranchRequest,
   FoldSessionBranchResponse,
+  MessageActionResponse,
   MessageContent,
   PageResponse,
   PatchConfigRequest,
@@ -260,11 +261,13 @@ export interface EditMessageRequest extends MessageRunOverrides {
   readonly operation_id?: string;
   readonly content: MessageContent[];
   readonly expected_cursor: SessionCursor;
+  readonly stop_active_work?: boolean;
 }
 
 export interface RegenerateMessageRequest extends MessageRunOverrides {
   readonly operation_id?: string;
   readonly expected_cursor: SessionCursor;
+  readonly stop_active_work?: boolean;
 }
 
 export interface KikiForkSessionRequest {
@@ -690,8 +693,8 @@ export interface SessionTransport {
   listDurableIngress?(sessionId: string, options?: { readonly agentId?: string; readonly cursor?: string }): Promise<PromptListResponse>;
   getDurableIngress?(sessionId: string, promptId: string, agentId?: string): Promise<PromptItem>;
   resumeDurableIngress?(sessionId: string, promptId: string, body: PromptSubmission, agentId?: string): Promise<PromptItem>;
-  editMessage(sessionId: string, messageId: string, body: EditMessageRequest, agentId?: string): Promise<PromptSubmitResult>;
-  regenerateMessage(sessionId: string, messageId: string, body: RegenerateMessageRequest, agentId?: string): Promise<PromptSubmitResult>;
+  editMessage(sessionId: string, messageId: string, body: EditMessageRequest, agentId?: string): Promise<MessageActionResponse>;
+  regenerateMessage(sessionId: string, messageId: string, body: RegenerateMessageRequest, agentId?: string): Promise<MessageActionResponse>;
   forkSession(sessionId: string, body: KikiForkSessionRequest): Promise<Session>;
   createBranch?(sessionId: string, body?: CreateSessionBranchRequest): Promise<CreateSessionBranchResponse>;
   foldBranch?(sessionId: string, body: FoldSessionBranchRequest): Promise<FoldSessionBranchResponse>;

@@ -151,12 +151,11 @@ export function EditUserRow({
           : { text, presentation: editedPresentation });
         const selections = selectionCarryoverPresentation(carry.selections, []);
         const presentation = { spans: [...selections.presentation.spans, ...(shiftTextPresentation(prepared.presentation, selections.prefix.length)?.spans ?? [])] };
-        if (expectedCursor === undefined) {
-          await rowActions.onEditMessage(block, selections.prefix + prepared.text, attachments, presentation);
-        } else {
-          await rowActions.onEditMessage(block, selections.prefix + prepared.text, attachments, presentation, expectedCursor);
-        }
-        onClose();
+        const submitted = expectedCursor === undefined
+          ? await rowActions.onEditMessage(block, selections.prefix + prepared.text, attachments, presentation)
+          : await rowActions.onEditMessage(block, selections.prefix + prepared.text, attachments, presentation, expectedCursor);
+        if (submitted !== false) onClose();
+        return submitted;
       }}
       onCancel={onClose}
     />
@@ -188,7 +187,7 @@ function UserMessageEditor({
     attachments: readonly ComposerAttachment[],
     presentation?: TextPresentation,
     expectedCursor?: SessionCursor,
-  ) => void | Promise<void>;
+  ) => boolean | void | Promise<boolean | void>;
   onCancel: () => void;
 }) {
   const { t, locale } = useI18n();
@@ -512,10 +511,12 @@ function UserMessageEditor({
           setSubmitError(null);
           const submittedCursor = baselineRef.current.cursor;
           try {
-            await onSubmit(body, media, options?.presentation, submittedCursor);
-            closedExplicitlyRef.current = true;
-            clearMessageEditDraft(draftKey, false);
-            revokeAttachmentPreviewUrls(attachmentsRef.current);
+            const submitted = await onSubmit(body, media, options?.presentation, submittedCursor);
+            if (submitted !== false) {
+              closedExplicitlyRef.current = true;
+              clearMessageEditDraft(draftKey, false);
+              revokeAttachmentPreviewUrls(attachmentsRef.current);
+            }
           } catch (error: unknown) {
             if (mountedRef.current) {
               if (isCursorMismatchError(error)) {

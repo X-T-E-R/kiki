@@ -4808,7 +4808,7 @@ boundExecution,
 
   // ---- message-closure row actions (edit-resend / regenerate / fork) ----
 
-  const { rowActions: baseRowActions, loadMessageEditAttachments } =
+  const { rowActions: baseRowActions, rewriteConfirmDialog, loadMessageEditAttachments } =
     useMessageRewrites(controller, sessionId, MAIN_AGENT_ID, state);
 
   const handleResumeStopped = useCallback(
@@ -6108,6 +6108,7 @@ boundExecution,
         onCancel={() => { setBatchConfirm(undefined); }}
       />
       {clearDialog}
+      {rewriteConfirmDialog}
       <ConfirmDialog
         open={executionSwitchConfirm !== undefined}
         overlayId="confirm-execution-switch"

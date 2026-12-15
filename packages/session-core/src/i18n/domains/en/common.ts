@@ -343,6 +343,7 @@ export const commonEn = {
   'error.nothingToUndo': 'Nothing to undo — there is no earlier turn to roll back to.',
   'error.sessionBusy': 'The session is busy — try again when the current turn finishes.',
   'error.sessionBusyBackground': 'Background tasks are still running — wait for them to finish before editing or re-running.',
+  'error.sessionBusyCleanup': 'Current turn or background cleanup has not finished yet — please retry in a moment.',
   'error.sessionBusyCompaction': 'Context compaction is running — try again once it finishes.',
   'error.sessionBusyInteraction': 'Resolve the pending approval or question before editing or re-running.',
   'error.sessionBusyQueued': 'Wait for queued prompts to finish or clear them before editing or re-running.',

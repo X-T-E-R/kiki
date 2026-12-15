@@ -5686,15 +5686,17 @@ export class SessionController {
       planMode?: boolean;
       planGate?: PromptPlanGate;
       expectedCursor?: SessionCursor;
+      stopActiveWork?: boolean;
     },
-  ): Promise<void> {
-    await this.runMessageRewrite('edit', input.agentId ?? MAIN_AGENT_ID, messageId, {
+  ): Promise<import('@kiki/protocol').MessageActionResponse> {
+    return this.runMessageRewrite('edit', input.agentId ?? MAIN_AGENT_ID, messageId, {
       content: input.content ?? [{ type: 'text', text: input.text }],
       model: input.model,
       thinking: input.thinking,
       permission_mode: input.permissionMode,
       plan_gate: input.planGate,
       plan_mode: input.planMode === true ? true : undefined,
+      stop_active_work: input.stopActiveWork === true ? true : undefined,
     }, input.expectedCursor);
   }
 
@@ -5713,14 +5715,16 @@ export class SessionController {
       planMode?: boolean;
       planGate?: PromptPlanGate;
       expectedCursor?: SessionCursor;
+      stopActiveWork?: boolean;
     } = {},
-  ): Promise<void> {
-    await this.runMessageRewrite('regenerate', input.agentId ?? MAIN_AGENT_ID, messageId, {
+  ): Promise<import('@kiki/protocol').MessageActionResponse> {
+    return this.runMessageRewrite('regenerate', input.agentId ?? MAIN_AGENT_ID, messageId, {
       model: input.model,
       thinking: input.thinking,
       permission_mode: input.permissionMode,
       plan_gate: input.planGate,
       plan_mode: input.planMode === true ? true : undefined,
+      stop_active_work: input.stopActiveWork === true ? true : undefined,
     }, input.expectedCursor);
   }
 
@@ -5728,8 +5732,8 @@ export class SessionController {
     fingerprint: string;
     expectedCursor: SessionCursor;
     body?: import('../transport').EditMessageRequest | import('../transport').RegenerateMessageRequest;
-    flight?: Promise<PromptSubmitResult>;
-    result?: PromptSubmitResult;
+    flight?: Promise<import('@kiki/protocol').MessageActionResponse>;
+    result?: import('@kiki/protocol').MessageActionResponse;
   }>();
 
   private pruneCompletedMessageRewrites(): void {
@@ -5749,7 +5753,7 @@ export class SessionController {
     messageId: string,
     input: Omit<import('../transport').EditMessageRequest, 'expected_cursor'> | Omit<import('../transport').RegenerateMessageRequest, 'expected_cursor'>,
     expectedCursor?: SessionCursor,
-  ): Promise<PromptSubmitResult> {
+  ): Promise<import('@kiki/protocol').MessageActionResponse> {
     this.pruneCompletedMessageRewrites();
     const key = JSON.stringify([agentId, action, messageId]);
     const fingerprint = JSON.stringify(input);

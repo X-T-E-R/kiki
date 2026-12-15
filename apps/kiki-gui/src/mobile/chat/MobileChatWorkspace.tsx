@@ -18,7 +18,6 @@ import {
 import {
   MAIN_AGENT_ID,
   sessionAgentForest,
-  type AssistantBlock,
   type TranscriptDetailKind,
   type UserBlock,
 } from '@kiki/session-core/session';
@@ -26,7 +25,7 @@ import { resolveCatalogModel } from '@kiki/session-core/settings';
 import type { ContentRef } from '@kiki/transcript';
 
 import type { AgentWorkspaceNavigation } from '../../components/agent-workspace/AgentWorkspace';
-import { resolveAssistantMessageId, useMessageRewritesWithClient } from '../../components/agent-workspace/useMessageRewrites';
+import { useMessageRewritesWithClient } from '../../components/agent-workspace/useMessageRewrites';
 import { Composer, resolveSelectedEffort } from '../../components/Composer';
 import { useComposerWorking } from '../../components/composerWorking';
 import { Markdown } from '../../components/Markdown';
@@ -41,6 +40,7 @@ import { useI18n } from '../../i18n';
 import { type AgentProfileCatalogMode } from '../../lib/agentProfileCatalog';
 import type { KikiClient } from '../../lib/client';
 import { useLayerHistory } from '../../lib/layerHistory';
+import { pushActionableModelOrErrorToast } from '../../lib/modelConfigError';
 import { parseServerPermissionMode, RECOMMENDED_PERMISSION_MODE } from '../../lib/permissionModes';
 import { pushToast } from '../../lib/toasts';
 import { anyOverlayOpen } from '../../lib/uiBusy';
@@ -414,31 +414,27 @@ function MobileChatWorkspaceBody({
     [sendComposition],
   );
 
-  const { rowActions: baseRowActions } = useMessageRewritesWithClient(
+  const { rowActions: baseRowActions, rewriteConfirmDialog } = useMessageRewritesWithClient(
     stream.controller,
     sessionId,
     MAIN_AGENT_ID,
     state,
     client,
     true,
+    {
+      onRegenerateError: (error) => {
+        pushActionableModelOrErrorToast(error, t, onOpenProviderSettings);
+      },
+    },
   );
 
   const rowActions = useMemo<TranscriptRowActions>(
     () => ({
       ...baseRowActions!,
       canFork: false,
-      onRegenerate: (block: AssistantBlock) => {
-        if (baseRowActions?.disabled || baseRowActions?.canRewrite?.(block) === false) return;
-        const assistantMsgId = resolveAssistantMessageId(block);
-        if (assistantMsgId === undefined) {
-          pushToast({ tone: 'error', text: t('error.messageActionUnavailable') });
-          return;
-        }
-        void stream.regenerateMessage(assistantMsgId);
-      },
       onFork: () => {},
     }),
-    [baseRowActions, stream, t],
+    [baseRowActions],
   );
 
   const showGreeting =
@@ -663,6 +659,7 @@ function MobileChatWorkspaceBody({
                 </Drawer.Portal>
               </Drawer.Root>
             ) : null}
+            {rewriteConfirmDialog}
           </MessageViewContext.Provider>
         </TranscriptDetailProvider>
       </MediaPreviewProvider>

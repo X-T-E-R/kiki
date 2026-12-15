@@ -24,6 +24,7 @@ import {
   editAndResendMessage,
   regenerateMessage,
   replayMessageOperation,
+  type MessageActionResult,
 } from '../services/messages/messageActions';
 import type { TranscriptService } from '../services/transcript/transcriptService';
 import type { SessionEventBroadcaster } from '../transport/ws/v1/sessionEventBroadcaster';
@@ -195,14 +196,14 @@ function mountActionRoute(app: RouteHost, deps: MessageRouteDeps, scoped: boolea
 
         const replay = await replayMessageOperation(deps, session, agent, parsed.id, body, parsed.action === 'edit' ? 'edit_resend' : 'regenerate');
         if (replay !== undefined) {
-          reply.send(okEnvelope(projectPromptHandle(replay, agent.id), req.id));
+          reply.send(okEnvelope(projectMessageActionResult(replay, agent.id), req.id));
           return;
         }
         if ('content' in body) {
           preparedMedia = await withReplyCloseSignal(reply, (signal) => prepareReplacementMedia(
             core, session, agent, deps.transcriptService, body.content, signal, body.model,
           ));
-          const handle = await core.accessor.get(IWorkAdmissionService).run(
+          const result = await core.accessor.get(IWorkAdmissionService).run(
             'http:messages.edit',
             () => editAndResendMessage(
               deps,
@@ -215,18 +216,18 @@ function mountActionRoute(app: RouteHost, deps: MessageRouteDeps, scoped: boolea
           );
           enqueued = true;
           const staging = preparedMedia;
-          void Promise.race([handle.launched, handle.completion]).then(
+          void Promise.race([result.handle.launched, result.handle.completion]).then(
             () => staging?.discard(),
             () => staging?.discard(),
           );
-          reply.send(okEnvelope(projectPromptHandle(handle, agent.id), req.id));
+          reply.send(okEnvelope(projectMessageActionResult(result, agent.id), req.id));
           return;
         }
-        const handle = await core.accessor.get(IWorkAdmissionService).run(
+        const result = await core.accessor.get(IWorkAdmissionService).run(
           'http:messages.regenerate',
           () => regenerateMessage(deps, session, agent, parsed.id, body),
         );
-        reply.send(okEnvelope(projectPromptHandle(handle, agent.id), req.id));
+        reply.send(okEnvelope(projectMessageActionResult(result, agent.id), req.id));
       } catch (error) {
         if (!enqueued) await preparedMedia?.discard();
         sendMappedError(reply, req, error);
@@ -237,6 +238,11 @@ function mountActionRoute(app: RouteHost, deps: MessageRouteDeps, scoped: boolea
     },
   );
   mountRoute(app, actionRoute, { bodyLimit: PROMPT_BODY_LIMIT_BYTES });
+}
+
+function projectMessageActionResult(result: MessageActionResult, agentId: string) {
+  const projected = projectPromptHandle(result.handle, agentId);
+  return result.goalPaused === true ? { ...projected, goal_paused: true } : projected;
 }
 
 const MESSAGES_ERROR_SPEC: MappedErrorSpec = {

@@ -5,6 +5,7 @@ import {
   getMessageResponseSchema,
   listMessagesQuerySchema,
   listMessagesResponseSchema,
+  messageActionResponseSchema,
   regenerateMessageRequestSchema,
 } from '../rest/message';
 import {
@@ -366,5 +367,30 @@ describe('skill activation & message REST schemas', () => {
     });
     expect(promptHoldRequestSchema.safeParse({ held: true, owner_id: '' }).success).toBe(false);
     expect(promptHoldRequestSchema.safeParse({ held: true, owner_id: 'x'.repeat(129) }).success).toBe(false);
+  });
+
+  it('validates optional stop_active_work on message rewrite requests and goal_paused on messageActionResponseSchema', () => {
+    const cursor = { seq: 4, epoch: 'epoch-1' };
+    expect(editMessageRequestSchema.parse({
+      content: [{ type: 'text', text: 'edited' }],
+      expected_cursor: cursor,
+    }).stop_active_work).toBeUndefined();
+    expect(editMessageRequestSchema.parse({
+      content: [{ type: 'text', text: 'edited' }],
+      expected_cursor: cursor,
+      stop_active_work: true,
+    }).stop_active_work).toBe(true);
+    expect(regenerateMessageRequestSchema.parse({
+      expected_cursor: cursor,
+      stop_active_work: false,
+    }).stop_active_work).toBe(false);
+    expect(messageActionResponseSchema.parse({
+      prompt_id: 'p1',
+      user_message_id: 'm1',
+      status: 'running',
+      content: [{ type: 'text', text: 'edited' }],
+      created_at: '2026-01-01T00:00:00.000Z',
+      goal_paused: true,
+    }).goal_paused).toBe(true);
   });
 });

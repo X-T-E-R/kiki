@@ -2,6 +2,7 @@ import type {
   ApprovalResolveRequest, ApprovalResolveResult, CancelTaskQuery, CreateSessionBranchRequest,
   CreateSessionBranchResponse, DiscardSessionBranchRequest, DiscardSessionBranchResponse,
   EditMessageRequest, FoldSessionBranchRequest, FoldSessionBranchResponse, ForkSessionRequest,
+  MessageActionResponse,
   PromptAbortResponse, PromptMoveRequest, PromptMoveResult, PromptReplaceRequest, PromptReplaceResult, PromoteAgentRequest,
   PromptSteerRequest, PromptSteerResult, PromptTimingRequest, PromptTimingResult, PromptHoldRequest, PromptHoldResult, TurnAbortResponse,
   PromptSubmission, PromptSubmitResult, QuestionDismissResult, QuestionResolveRequest,
@@ -14,8 +15,8 @@ import type { SessionCommandChannel, SessionCommandName } from '../../contract/s
 export interface SessionCommandsFacade {
   read(options?: CallOptions): Promise<Session>;
   submit(body: PromptSubmission): Promise<PromptSubmitResult>;
-  edit(messageId: string, body: EditMessageRequest, agentId?: string): Promise<PromptSubmitResult>;
-  regenerate(messageId: string, body: RegenerateMessageRequest, agentId?: string): Promise<PromptSubmitResult>;
+  edit(messageId: string, body: EditMessageRequest, agentId?: string): Promise<MessageActionResponse>;
+  regenerate(messageId: string, body: RegenerateMessageRequest, agentId?: string): Promise<MessageActionResponse>;
   fork(body?: ForkSessionRequest, options?: CallOptions): Promise<Session>;
   btw(options?: CallOptions): Promise<StartBtwSessionResponse>;
   branch(body?: CreateSessionBranchRequest, options?: CallOptions): Promise<CreateSessionBranchResponse>;
@@ -62,7 +63,7 @@ export function createSessionCommandsFacadeCore(
   };
   const rewrite = async (
     action: 'edit' | 'regenerate', target: string, body: EditMessageRequest | RegenerateMessageRequest, agentId?: string,
-  ): Promise<PromptSubmitResult> => {
+  ): Promise<MessageActionResponse> => {
     if (agentId === undefined || agentId === 'main') return invoke(action, { target, body });
     if (body.profile !== undefined || body.execution !== undefined || body.disabled_tools !== undefined) {
       throw new Error('Branch rewrites cannot change profile, executor, or session tool policy.');

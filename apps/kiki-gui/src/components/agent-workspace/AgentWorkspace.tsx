@@ -1881,7 +1881,7 @@ function ChildAgentWorkspace({
     () => timelineBlocks === agentBlocks ? agentState : { ...agentState, blocks: timelineBlocks },
     [agentState, agentBlocks, timelineBlocks],
   );
-  const { rowActions, canRewrite, loadMessageEditAttachments } = useMessageRewrites(
+  const { rowActions, rewriteConfirmDialog, canRewrite, loadMessageEditAttachments } = useMessageRewrites(
     controller, sessionId, agentId, agentState, branchConversationEnabled,
   );
   const queue = useConversationQueue(target, controller, core, agentState, queueEditor, loadMessageEditAttachments, {
@@ -2149,6 +2149,7 @@ function ChildAgentWorkspace({
       railOpen={railOpen} railIsOverlay={railIsOverlay} onCloseRail={onCloseRail}
     />
     {queue.clearDialog}
+    {rewriteConfirmDialog}
     </AdmissionScope>
     <ModelSwitchDialog {...core.modelSwitchDialogProps} />
     </ModelSwitchActionsContext.Provider>

@@ -74,6 +74,14 @@ const looksLikeZodError = (value: unknown): boolean =>
  */
 export function mappedErrorKey(error: unknown, rawText: string): I18nKey | undefined {
   if (hasCode(error)) {
+    if (
+      error.code === 40901 &&
+      typeof (error as { details?: unknown }).details === 'object' &&
+      (error as { details?: unknown }).details !== null &&
+      ((error as { details?: { cleanup?: unknown } }).details?.cleanup === true)
+    ) {
+      return 'error.sessionBusyCleanup';
+    }
     const specific = SPECIFIC_CODE_KEYS[error.code];
     if (specific !== undefined) return specific;
     const reason = (ErrorCodeReason as Record<number, string | undefined>)[error.code];

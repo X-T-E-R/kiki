@@ -8,6 +8,7 @@ import {
   AGENT_WIRE_RECORD_KEY,
   IAgentContextMemoryService,
   IAgentExecutionService,
+  IAgentGoalService,
   IAgentLLMRequesterService,
   IAgentLoopService,
   IAgentStateService,
@@ -23,6 +24,7 @@ import {
   IWireService,
   ensureMainAgent,
   getLiveSessionById,
+  isUndoAnchor,
   IModelCatalog,
   ISessionInteractionService,
   ISessionMetadata,
@@ -61,6 +63,7 @@ import {
   MESSAGE_HISTORY_SPILL_MAX_BYTES,
   messageHistoryCacheReport,
 } from '../src/services/messages/messageHistory';
+import { setStopActiveWorkTimeoutForTesting } from '../src/services/messages/stopActiveWork';
 import { SessionEventBroadcaster } from '../src/transport/ws/v1/sessionEventBroadcaster';
 import { SessionViewTarget } from '../src/transport/klient/sessionViewTarget';
 import type { EventEnvelope } from '../src/transport/ws/v1/sessionEventJournal';
@@ -98,6 +101,7 @@ interface PromptWire {
   status: string;
   content: unknown;
   created_at: string;
+  goal_paused?: boolean;
 }
 
 const MSG_ID = /^msg_.+/;
@@ -2776,5 +2780,240 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
     expect(requestCount()).toBe(2);
     expect(main.accessor.get(IAgentContextMemoryService).get()).toEqual(beforeContext);
     expect((await readMainWireRecords(main)).some((record) => record.type === 'context.undo')).toBe(false);
+  });
+
+  it('cancels a pending interaction when stop_active_work is true while rejecting stop_active_work false', async () => {
+    const { id, main, submitted } = await createTerminalPrompt('first question');
+    const session = getLiveSessionById(server!.core.accessor, id)!;
+    const interactions = session.accessor.get(ISessionInteractionService);
+    const resolved: Array<{ readonly id: string; readonly response: unknown }> = [];
+    const resolveSub = interactions.onDidResolve((resolution) => {
+      resolved.push(resolution);
+    });
+    const pending = interactions.enqueue({
+      kind: 'question',
+      payload: { questions: [] },
+    });
+
+    const rejected = await postJson(`/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`, {
+      content: [{ type: 'text', text: 'should stay rejected' }],
+      expected_cursor: await cursor(id),
+      stop_active_work: false,
+    });
+    expect(rejected.code).toBe(40901);
+    expect(rejected.details).toMatchObject({ reason: 'pending_interaction' });
+    expect(interactions.listPending()).toHaveLength(1);
+
+    const edited = await postJson<PromptWire>(`/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`, {
+      content: [{ type: 'text', text: 'edited after cancelling interaction' }],
+      expected_cursor: await cursor(id),
+      stop_active_work: true,
+    });
+    resolveSub.dispose();
+    expect(edited.code, JSON.stringify(edited)).toBe(0);
+    expect(resolved).toContainEqual({ id: pending.id, response: { cancelled: true, reason: 'turn_ended' } });
+    expect(interactions.listPending()).toHaveLength(0);
+    await waitForTerminal(main);
+    expect(main.accessor.get(IAgentContextMemoryService).get().find((m) => m.id === submitted.data.user_message_id)?.content).toEqual([
+      { type: 'text', text: 'edited after cancelling interaction' },
+    ]);
+  });
+
+  it('stops active turn and queued prompt with stop_active_work true and coalesces concurrent operation_id retries', async () => {
+    const { id, main, submitted } = await createTerminalPrompt('initial prompt');
+    const prompts = main.accessor.get(IAgentPromptService);
+
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => { markStarted = resolve; });
+    modelRequestMode = 'pending';
+    modelRequestStarted = markStarted;
+
+    const activePrompt = await prompts.enqueue({
+      id: 'busy-active-turn',
+      message: { role: 'user', content: [{ type: 'text', text: 'active second turn' }], toolCalls: [], origin: { kind: 'user' } },
+    });
+    await started;
+    const queuedPrompt = await prompts.enqueue({
+      id: 'busy-queued-turn',
+      message: { role: 'user', content: [{ type: 'text', text: 'queued third turn' }], toolCalls: [], origin: { kind: 'user' } },
+    });
+    expect(prompts.list().pending.map((item) => item.id)).toContain(queuedPrompt.id);
+
+    const expectedCursor = await cursor(id);
+    modelRequestMode = 'complete';
+    modelRequestStarted = undefined;
+
+    const payload = {
+      operation_id: 'op-busy-concurrent-edit',
+      content: [{ type: 'text', text: 'single replacement prompt' }],
+      expected_cursor: expectedCursor,
+      stop_active_work: true,
+    };
+    const [first, second] = await Promise.all([
+      postJson<PromptWire>(`/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`, payload),
+      postJson<PromptWire>(`/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`, payload),
+    ]);
+    expect(first.code, JSON.stringify(first)).toBe(0);
+    expect(second.code, JSON.stringify(second)).toBe(0);
+    expect(second.data.prompt_id).toBe(first.data.prompt_id);
+
+    await Promise.allSettled([activePrompt.completion, queuedPrompt.completion]);
+    await waitForTerminal(main);
+    expect(prompts.list().pending).toHaveLength(0);
+
+    const replayed = await postJson<PromptWire>(
+      `/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`,
+      payload,
+    );
+    expect(replayed.code, JSON.stringify(replayed)).toBe(0);
+    expect(replayed.data.prompt_id).toBe(first.data.prompt_id);
+
+    const undoRecords = (await readMainWireRecords(main)).filter((record) => record.type === 'context.undo');
+    expect(undoRecords).toHaveLength(1);
+    const texts = main.accessor.get(IAgentContextMemoryService).get()
+      .filter((message) => isUndoAnchor(message))
+      .map((message) => message.content.filter((part) => part.type === 'text').map((part) => part.text).join(''));
+    expect(texts).toEqual(['single replacement prompt']);
+  });
+
+  it('stops running background tasks and suppresses their terminal notifications on regenerate', async () => {
+    const { id, main } = await createTerminalPrompt('run background job');
+    const blocks = await readActionBlocks(id);
+    const reply = blocks.findLast((block) => block.kind === 'assistant')!;
+    const replyId = assistantMessageIdFromBlock(reply)!;
+    const tasks = main.accessor.get(IAgentTaskService);
+    let stopped = false;
+    const taskId = tasks.registerTask({
+      idPrefix: 'bg',
+      kind: 'process',
+      description: 'background work for rewrite',
+      start: (sink) => {
+        sink.signal.addEventListener('abort', () => {
+          stopped = true;
+          void sink.settle({ status: 'killed' });
+        }, { once: true });
+      },
+      toInfo: (base) => ({ ...base, kind: 'process', command: 'synthetic', pid: 0, exitCode: null }),
+    });
+
+    const requestsBefore = modelRequestCount;
+    const regenerated = await postJson<PromptWire>(`/api/sessions/${id}/messages/${replyId}:regenerate`, {
+      expected_cursor: await cursor(id),
+      stop_active_work: true,
+    });
+    expect(regenerated.code, JSON.stringify(regenerated)).toBe(0);
+    expect(stopped).toBe(true);
+    expect(tasks.getTask(taskId)?.status).toBe('killed');
+    await waitForTerminal(main);
+    expect(modelRequestCount).toBe(requestsBefore + 1);
+  });
+
+  it('returns 40901 with cleanup true and leaves history untouched when cleanup times out', async () => {
+    const { id, main, submitted } = await createTerminalPrompt('preserve this history');
+    const prompts = main.accessor.get(IAgentPromptService);
+
+    let releaseGate!: () => void;
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => { markStarted = resolve; });
+    modelRequestGate = new Promise<void>((resolve) => { releaseGate = resolve; });
+    modelRequestStarted = markStarted;
+
+    const stuck = await prompts.enqueue({
+      id: 'stuck-active-turn',
+      message: { role: 'user', content: [{ type: 'text', text: 'stuck turn' }], toolCalls: [], origin: { kind: 'user' } },
+    });
+    await started;
+
+    const beforeContext = structuredClone(main.accessor.get(IAgentContextMemoryService).get());
+    const previousTimeout = setStopActiveWorkTimeoutForTesting(120);
+    try {
+      const timedOut = await postJson(`/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`, {
+        content: [{ type: 'text', text: 'must not overwrite' }],
+        expected_cursor: await cursor(id),
+        stop_active_work: true,
+      });
+      expect(timedOut.code).toBe(40901);
+      expect(timedOut.details).toMatchObject({ reason: 'active_turn', cleanup: true });
+      expect(main.accessor.get(IAgentContextMemoryService).get()).toEqual(beforeContext);
+      expect((await readMainWireRecords(main)).some((record) => record.type === 'context.undo')).toBe(false);
+    } finally {
+      setStopActiveWorkTimeoutForTesting(previousTimeout);
+      releaseGate();
+      await Promise.allSettled([stuck.completion]);
+      await waitForTerminal(main);
+    }
+  });
+
+  it('pauses and resumes an unchanged active goal, skips resume when budget changes, and surfaces goal_paused on resume failure', async () => {
+    const { id, main, submitted } = await createTerminalPrompt('goal rewrite test');
+    const goalService = main.accessor.get(IAgentGoalService);
+    await goalService.createGoal({ objective: 'Ship rewrite cleanly' }, 'user');
+
+    let releaseFirstReplacement!: () => void;
+    modelRequestGate = new Promise<void>((resolve) => { releaseFirstReplacement = resolve; });
+    const pauseSpy = vi.spyOn(goalService, 'pauseGoal');
+    const resumeSpy = vi.spyOn(goalService, 'resumeGoal');
+    const resumed = await postJson<PromptWire>(`/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`, {
+      content: [{ type: 'text', text: 'goal edit 1' }],
+      expected_cursor: await cursor(id),
+      stop_active_work: true,
+    });
+    expect(resumed.code, JSON.stringify(resumed)).toBe(0);
+    expect(resumed.data.goal_paused).toBeUndefined();
+    expect(pauseSpy).toHaveBeenCalledTimes(1);
+    expect(resumeSpy).toHaveBeenCalledTimes(1);
+    expect(goalService.getGoal().goal?.status).toBe('active');
+    await goalService.cancelGoal({ reason: 'reset between subcases' }, 'user');
+    releaseFirstReplacement();
+    await waitForTerminal(main);
+    pauseSpy.mockRestore();
+    resumeSpy.mockRestore();
+
+    await goalService.createGoal({ objective: 'Goal with budget edit' }, 'user');
+    const originalPause = goalService.pauseGoal.bind(goalService);
+    const budgetChangeSpy = vi.spyOn(goalService, 'pauseGoal').mockImplementation(async (input, actor) => {
+      const paused = await originalPause(input, actor);
+      await goalService.setBudgetLimits({ budgetLimits: { turnBudget: 7 } }, 'user');
+      return paused;
+    });
+    const budgetUnresumed = await postJson<PromptWire>(`/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`, {
+      content: [{ type: 'text', text: 'goal edit 2' }],
+      expected_cursor: await cursor(id),
+      stop_active_work: true,
+    });
+    budgetChangeSpy.mockRestore();
+    expect(budgetUnresumed.code, JSON.stringify(budgetUnresumed)).toBe(0);
+    expect(budgetUnresumed.data.goal_paused).toBeUndefined();
+    expect(goalService.getGoal().goal?.status).toBe('paused');
+    await waitForTerminal(main);
+    await goalService.cancelGoal({ reason: 'reset before failure subcase' }, 'user');
+
+    await goalService.createGoal({ objective: 'Goal with failing resume' }, 'user');
+    const failResumeSpy = vi.spyOn(goalService, 'resumeGoal').mockRejectedValueOnce(new Error('resume failed'));
+    const failPayload = {
+      operation_id: 'op-goal-resume-fail',
+      content: [{ type: 'text', text: 'goal edit 3 kept despite resume failure' }],
+      expected_cursor: await cursor(id),
+      stop_active_work: true,
+    };
+    const failedResume = await postJson<PromptWire>(
+      `/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`,
+      failPayload,
+    );
+    failResumeSpy.mockRestore();
+    expect(failedResume.code, JSON.stringify(failedResume)).toBe(0);
+    expect(failedResume.data.goal_paused).toBe(true);
+    expect(goalService.getGoal().goal?.status).toBe('paused');
+    await waitForTerminal(main);
+    expect(main.accessor.get(IAgentContextMemoryService).get().find((m) => m.id === submitted.data.user_message_id)?.content).toEqual([
+      { type: 'text', text: 'goal edit 3 kept despite resume failure' },
+    ]);
+    const replayed = await postJson<PromptWire>(
+      `/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`,
+      failPayload,
+    );
+    expect(replayed.code, JSON.stringify(replayed)).toBe(0);
+    expect(replayed.data.prompt_id).toBe(failedResume.data.prompt_id);
+    expect(replayed.data.goal_paused).toBe(true);
   });
 });

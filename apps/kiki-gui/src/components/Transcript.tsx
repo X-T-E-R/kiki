@@ -416,9 +416,9 @@ export function projectUserText(text: string): ReactNode {
  * or subagent transcripts — no hover actions render there.
  */
 export interface TranscriptRowActions {
-  /** Turn running / resyncing: mutating actions render but disable. */
+  /** Resyncing / resync failed: mutating actions render but disable. */
   disabled: boolean;
-  /** Specific reason mutating actions are disabled (busy vs resyncing vs pending interaction vs background work). */
+  /** Specific reason mutating actions are disabled (resyncing vs resync failed). */
   disabledReason?: string;
   onEditMessage: (
     block: UserBlock,
@@ -426,7 +426,7 @@ export interface TranscriptRowActions {
     attachments?: readonly ComposerAttachment[],
     presentation?: TextPresentation,
     expectedCursor?: SessionCursor,
-  ) => void | Promise<void>;
+  ) => boolean | void | Promise<boolean | void>;
   loadEditAttachments?: (block: UserBlock, signal: AbortSignal) => Promise<readonly ComposerAttachment[]>;
   onRegenerate: (block: AssistantBlock) => void;
   canRewrite?: (block: UserBlock | AssistantBlock) => boolean;

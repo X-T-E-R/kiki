@@ -343,6 +343,7 @@ export const commonZh = {
   'error.nothingToUndo': '没有可撤销的内容 — 没有更早的轮次可以回退。',
   'error.sessionBusy': '会话正忙 — 请等当前轮次结束后再试。',
   'error.sessionBusyBackground': '后台任务仍在运行 — 请等它们完成后再试。',
+  'error.sessionBusyCleanup': '当前任务或后台收尾尚未完成，请稍后重试。',
   'error.sessionBusyCompaction': '正在压缩上下文 — 请等压缩完成后再试。',
   'error.sessionBusyInteraction': '请先处理待确认的审批或提问，再编辑或重跑。',
   'error.sessionBusyQueued': '队列中还有待发送消息 — 请等它们完成或清空后再试。',
