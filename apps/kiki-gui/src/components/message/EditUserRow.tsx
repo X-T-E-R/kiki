@@ -611,7 +611,7 @@ function UserMessageEditor({
             <span>{t('action.editFailed', { detail: submitError })}</span>
             {submitGoalPaused ? (
               <span data-edit-goal-paused className="mt-1 block text-ink-soft">
-                {t('transcript.goalRemainsPausedNotice')}
+                {t('transcript.goalRemainsPausedOnErrorNotice')}
               </span>
             ) : null}
           </span>

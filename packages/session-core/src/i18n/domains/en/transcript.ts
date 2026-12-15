@@ -613,6 +613,7 @@ export const transcriptEn = {
   'transcript.fork': 'fork',
   'transcript.forkTitle': 'Fork the session from this message',
   'transcript.goalRemainsPausedNotice': 'Message rewritten, but the goal remains paused and can be resumed manually.',
+  'transcript.goalRemainsPausedOnErrorNotice': 'The active goal was paused while stopping work. Resume it manually when ready.',
   'transcript.historyPartial': 'Earlier history unverified',
   'transcript.historyUnverified': 'History completeness is unverified',
   'transcript.injection.agentMessage': 'Agent message',

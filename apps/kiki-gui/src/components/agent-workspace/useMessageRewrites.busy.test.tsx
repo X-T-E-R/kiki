@@ -458,10 +458,17 @@ describe('useMessageRewrites busy confirmation, draft preservation, and goal_pau
     const errorBanner = host.querySelector<HTMLElement>('[data-edit-error]');
     expect(errorBanner).not.toBeNull();
     expect(errorBanner!.textContent).toContain(translate('en', 'error.sessionBusyCleanup'));
-    expect(errorBanner!.textContent).toContain(translate('en', 'transcript.goalRemainsPausedNotice'));
+    expect(errorBanner!.textContent).toContain(translate('en', 'transcript.goalRemainsPausedOnErrorNotice'));
+    expect(errorBanner!.textContent).not.toContain('Message rewritten');
+    expect(errorBanner!.textContent).not.toContain(translate('en', 'transcript.goalRemainsPausedNotice'));
     expect(host.querySelector('[data-edit-goal-paused]')?.textContent).toBe(
-      translate('en', 'transcript.goalRemainsPausedNotice'),
+      translate('en', 'transcript.goalRemainsPausedOnErrorNotice'),
     );
+    expect(getToasts()).toContainEqual(expect.objectContaining({
+      tone: 'info',
+      text: translate('en', 'transcript.goalRemainsPausedOnErrorNotice'),
+    }));
+    expect(getToasts().every((toast) => !toast.text.includes('Message rewritten'))).toBe(true);
 
     clearToasts();
     await act(async () => {
@@ -473,8 +480,9 @@ describe('useMessageRewrites busy confirmation, draft preservation, and goal_pau
 
     expect(getToasts()).toContainEqual(expect.objectContaining({
       tone: 'info',
-      text: translate('en', 'transcript.goalRemainsPausedNotice'),
+      text: translate('en', 'transcript.goalRemainsPausedOnErrorNotice'),
     }));
+    expect(getToasts().every((toast) => !toast.text.includes('Message rewritten'))).toBe(true);
     expect(getToasts()).toContainEqual(expect.objectContaining({
       tone: 'error',
       text: translate('en', 'action.regenerateFailed', {

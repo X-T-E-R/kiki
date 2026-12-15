@@ -370,13 +370,18 @@ export async function stopActiveWorkAndAcquireIdleLease(
   const throwIfCleanupFailed = (): void => {
     if (cleanupFailure !== undefined) throw cleanupFailure;
   };
+  const validateCursorWithinDeadline = async (): Promise<void> => {
+    if (options?.validateCursor === undefined) return;
+    const checked = await awaitWithinDeadline(options.validateCursor(), deadlineAt);
+    if (!checked.settled) {
+      throw cleanupTimeoutError(session, pausedGoal);
+    }
+  };
 
   try {
     while (true) {
       throwIfCleanupFailed();
-      if (options?.validateCursor !== undefined) {
-        await options.validateCursor();
-      }
+      await validateCursorWithinDeadline();
       const agents = session.accessor.get(IAgentLifecycleService).list();
       for (const agent of agents) {
         abortQueuedAndWaiting(agent, cancelReason, seenModelSwitches, inFlightModelSwitches, recordFailure);
@@ -440,9 +445,7 @@ export async function stopActiveWorkAndAcquireIdleLease(
       ) {
         await flushSessionWiresWithinDeadline(session, deadlineAt, pausedGoal);
         throwIfCleanupFailed();
-        if (options?.validateCursor !== undefined) {
-          await options.validateCursor();
-        }
+        await validateCursorWithinDeadline();
         if (
           inFlightStops.size === 0 &&
           inFlightModelSwitches.size === 0 &&
@@ -457,9 +460,7 @@ export async function stopActiveWorkAndAcquireIdleLease(
           const lease = leaseWait.value;
           try {
             throwIfCleanupFailed();
-            if (options?.validateCursor !== undefined) {
-              await options.validateCursor();
-            }
+            await validateCursorWithinDeadline();
             if (
               inFlightStops.size === 0 &&
               inFlightModelSwitches.size === 0 &&
@@ -467,14 +468,15 @@ export async function stopActiveWorkAndAcquireIdleLease(
             ) {
               await flushSessionWiresWithinDeadline(session, deadlineAt, pausedGoal);
               throwIfCleanupFailed();
-              if (options?.validateCursor !== undefined) {
-                await options.validateCursor();
-              }
+              await validateCursorWithinDeadline();
               if (
                 inFlightStops.size === 0 &&
                 inFlightModelSwitches.size === 0 &&
                 sessionBusyReason(session, { includeLaunching: true }) === undefined
               ) {
+                if (Date.now() >= deadlineAt) {
+                  throw cleanupTimeoutError(session, pausedGoal);
+                }
                 return { lease, pausedGoal };
               }
             }

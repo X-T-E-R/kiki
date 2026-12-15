@@ -1,20 +1,31 @@
 import {
   Error2,
+  ErrorCodes,
   IAgentActivityView,
+  IAgentExecutionService,
   IAgentFullCompactionService,
+  IAgentGoalService,
   IAgentLifecycleService,
+  IAgentLoopService,
   IAgentProfileService,
   IAgentPromptService,
+  IAgentTaskService,
   ISessionActivityView,
+  ISessionHistoryMutationService,
   ISessionInteractionService,
+  IWireService,
   type IAgentScopeHandle,
   type ISessionScopeHandle,
 } from '@kiki/agent-core-v2';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { promptExecutionOverridesSchema } from '@kiki/protocol';
 import { assertCursor, assertSessionIdle, prepareExecutionOverrides } from '../../../src/services/messages/messageActions';
-import { sessionBusyReason } from '../../../src/services/messages/stopActiveWork';
+import {
+  sessionBusyReason,
+  setStopActiveWorkTimeoutForTesting,
+  stopActiveWorkAndAcquireIdleLease,
+} from '../../../src/services/messages/stopActiveWork';
 import type { SessionEventBroadcaster } from '../../../src/transport/ws/v1/sessionEventBroadcaster';
 
 interface BusyFixture {
@@ -170,6 +181,94 @@ describe('assertCursor busy advance', () => {
     await expect(assertCursor(gapped, 's1', { seq: 1, epoch: 'epoch-1' }, undefined, true)).rejects.toMatchObject({
       code: 'session.cursor_mismatch',
     });
+  });
+});
+
+describe('stopActiveWorkAndAcquireIdleLease deadline enforcement', () => {
+  it('releases the acquired lease and throws 40901 cleanup timeout when under-lease validateCursor exceeds the shared deadline', async () => {
+    const dispose = vi.fn();
+    const acquire = vi.fn(async () => ({ dispose }));
+    const agent = {
+      id: 'main',
+      accessor: {
+        get(id: unknown): unknown {
+          if (id === IAgentActivityView) {
+            return { state: () => ({ lifecycle: 'ready', turn: undefined, background: [] }) };
+          }
+          if (id === IAgentPromptService) {
+            return { list: () => ({ active: undefined, pending: [], launching: undefined, modelSwitches: [] }) };
+          }
+          if (id === IAgentFullCompactionService) {
+            return { compacting: null, queuedManualCompaction: false, cancel: () => undefined };
+          }
+          if (id === IAgentGoalService) {
+            return { getGoal: () => ({ goal: null }) };
+          }
+          if (id === IAgentLoopService) {
+            return {
+              status: () => ({ pendingTurnIds: [] }),
+              cancel: () => undefined,
+              settled: async () => undefined,
+            };
+          }
+          if (id === IAgentExecutionService) {
+            return { cancel: () => undefined, settled: async () => undefined };
+          }
+          if (id === IAgentTaskService) {
+            return { list: () => [] };
+          }
+          if (id === IWireService) {
+            return { flush: async () => undefined };
+          }
+          throw new Error('unexpected agent service');
+        },
+      },
+    };
+    const session = {
+      id: 'session_slow_cursor',
+      accessor: {
+        get(id: unknown): unknown {
+          if (id === IAgentLifecycleService) {
+            return { list: () => [agent], get: () => agent };
+          }
+          if (id === ISessionActivityView) {
+            return { state: () => ({ busy: false, mainTurnActive: false, pendingInteraction: 'none' }) };
+          }
+          if (id === ISessionInteractionService) {
+            return { listPending: () => [], respond: () => undefined };
+          }
+          if (id === ISessionHistoryMutationService) {
+            return { acquire };
+          }
+          throw new Error('unexpected session service');
+        },
+      },
+    } as unknown as ISessionScopeHandle;
+
+    let releaseSlowCursor!: () => void;
+    const slowCursor = new Promise<void>((resolve) => { releaseSlowCursor = resolve; });
+    let validateCalls = 0;
+    const validateCursor = vi.fn(() => {
+      validateCalls += 1;
+      if (validateCalls === 3) return slowCursor;
+      return Promise.resolve();
+    });
+
+    const previousTimeout = setStopActiveWorkTimeoutForTesting(70);
+    try {
+      await expect(
+        stopActiveWorkAndAcquireIdleLease(session, { validateCursor }),
+      ).rejects.toMatchObject({
+        code: ErrorCodes.SESSION_BUSY,
+        details: { reason: 'background_work', cleanup: true },
+      });
+      expect(acquire).toHaveBeenCalledTimes(1);
+      expect(dispose).toHaveBeenCalledTimes(1);
+      expect(validateCalls).toBe(3);
+    } finally {
+      setStopActiveWorkTimeoutForTesting(previousTimeout);
+      releaseSlowCursor();
+    }
   });
 });
 

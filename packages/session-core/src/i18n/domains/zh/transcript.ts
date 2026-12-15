@@ -613,6 +613,7 @@ export const transcriptZh = {
   'transcript.fork': '复刻',
   'transcript.forkTitle': '从此消息复刻出新会话',
   'transcript.goalRemainsPausedNotice': '消息已改写，但目标仍处于暂停状态，可手动恢复。',
+  'transcript.goalRemainsPausedOnErrorNotice': '停止当前工作时已暂停活跃目标，准备好后请手动继续。',
   'transcript.historyPartial': '早期记录未核对',
   'transcript.historyUnverified': '历史完整性尚未验证',
   'transcript.injection.agentMessage': '代理消息',

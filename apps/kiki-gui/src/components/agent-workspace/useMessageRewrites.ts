@@ -269,7 +269,7 @@ export function useMessageRewritesWithClient(
         return true;
       } catch (error: unknown) {
         if (hasGoalPausedDetail(error)) {
-          pushToast({ tone: 'info', text: t('transcript.goalRemainsPausedNotice') });
+          pushToast({ tone: 'info', text: t('transcript.goalRemainsPausedOnErrorNotice') });
         }
         throw error;
       }
@@ -303,7 +303,7 @@ export function useMessageRewritesWithClient(
         }
       })().catch((error: unknown) => {
         if (hasGoalPausedDetail(error)) {
-          pushToast({ tone: 'info', text: t('transcript.goalRemainsPausedNotice') });
+          pushToast({ tone: 'info', text: t('transcript.goalRemainsPausedOnErrorNotice') });
         }
         if (onRegenerateError !== undefined) {
           onRegenerateError(error);
