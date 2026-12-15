@@ -124,81 +124,90 @@ export async function encodeReplayCheckpointGraphAsync(value: unknown, stable?: 
   return step.value;
 }
 
-function* decodeCheckpointGraph(graph: ReplayCheckpointGraph): Generator<void, unknown> {
-  if (graph.version !== 1 || !Array.isArray(graph.nodes) || graph.nodes.length > MAX_NODES) {
-    throw new Error('replay checkpoint graph is invalid');
+const DECODE_COOPERATIVE_SLICE_MS = 16;
+
+function decodeScalarOrRef(encoded: EncodedValue, values: readonly unknown[]): unknown {
+  if (encoded === null || typeof encoded === 'boolean' || typeof encoded === 'number' || typeof encoded === 'string') {
+    return encoded;
   }
-  const values: unknown[] = [];
-  for (let index = 0; index < graph.nodes.length; index += 1) {
-    yield;
-    const node = graph.nodes[index]!;
-    if (node.kind === 'array') values.push([]);
-    else if (node.kind === 'object') values.push({});
-    else if (node.kind === 'map') values.push(new Map());
-    else if (node.kind === 'set') values.push(new Set());
-    else if (node.kind === 'date') values.push(new Date(node.value));
-    else if (node.kind === 'bytes') values.push(Uint8Array.from(Buffer.from(node.value, 'base64')));
-    else throw new Error('replay checkpoint graph node is invalid');
+  if ('ref' in encoded) {
+    const value = values[encoded.ref];
+    if (value === undefined || !Number.isSafeInteger(encoded.ref) || encoded.ref < 0) {
+      throw new Error('replay checkpoint graph reference is invalid');
+    }
+    return value;
   }
-  const decode = (encoded: EncodedValue): unknown => {
-    if (encoded === null || typeof encoded === 'boolean' || typeof encoded === 'number' || typeof encoded === 'string') {
-      return encoded;
+  if (encoded.type === 'undefined') return undefined;
+  if (encoded.type === 'bigint' && encoded.value !== undefined) return BigInt(encoded.value);
+  throw new Error('replay checkpoint graph scalar is invalid');
+}
+
+function allocateGraphNode(node: EncodedNode): unknown {
+  if (node.kind === 'array') return [];
+  if (node.kind === 'object') return {};
+  if (node.kind === 'map') return new Map();
+  if (node.kind === 'set') return new Set();
+  if (node.kind === 'date') return new Date(node.value);
+  if (node.kind === 'bytes') return Uint8Array.from(Buffer.from(node.value, 'base64'));
+  throw new Error('replay checkpoint graph node is invalid');
+}
+
+function populateGraphNode(node: EncodedNode, target: unknown, values: readonly unknown[]): void {
+  if (node.kind === 'array') {
+    for (const entry of node.values) (target as unknown[]).push(decodeScalarOrRef(entry, values));
+  } else if (node.kind === 'object') {
+    for (const [key, entry] of node.values) {
+      Object.defineProperty(target, key, {
+        value: decodeScalarOrRef(entry, values),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
     }
-    if ('ref' in encoded) {
-      const value = values[encoded.ref];
-      if (value === undefined || !Number.isSafeInteger(encoded.ref) || encoded.ref < 0) {
-        throw new Error('replay checkpoint graph reference is invalid');
-      }
-      return value;
+  } else if (node.kind === 'map') {
+    for (const [key, entry] of node.values) {
+      (target as Map<unknown, unknown>).set(decodeScalarOrRef(key, values), decodeScalarOrRef(entry, values));
     }
-    if (encoded.type === 'undefined') return undefined;
-    if (encoded.type === 'bigint' && encoded.value !== undefined) return BigInt(encoded.value);
-    throw new Error('replay checkpoint graph scalar is invalid');
-  };
-  for (let index = 0; index < graph.nodes.length; index += 1) {
-    yield;
-    const node = graph.nodes[index]!;
-    const target = values[index];
-    if (node.kind === 'array') {
-      for (const entry of node.values) (target as unknown[]).push(decode(entry));
-    } else if (node.kind === 'object') {
-      for (const [key, entry] of node.values) {
-        Object.defineProperty(target, key, {
-          value: decode(entry),
-          enumerable: true,
-          configurable: true,
-          writable: true,
-        });
-      }
-    } else if (node.kind === 'map') {
-      for (const [key, entry] of node.values) (target as Map<unknown, unknown>).set(decode(key), decode(entry));
-    } else if (node.kind === 'set') {
-      for (const entry of node.values) (target as Set<unknown>).add(decode(entry));
-    }
+  } else if (node.kind === 'set') {
+    for (const entry of node.values) (target as Set<unknown>).add(decodeScalarOrRef(entry, values));
   }
-  return decode(graph.root);
 }
 
 export function decodeReplayCheckpointGraph(graph: ReplayCheckpointGraph): unknown {
-  const decoder = decodeCheckpointGraph(graph);
-  let step = decoder.next();
-  while (!step.done) step = decoder.next();
-  return step.value;
+  if (graph.version !== 1 || !Array.isArray(graph.nodes) || graph.nodes.length > MAX_NODES) {
+    throw new Error('replay checkpoint graph is invalid');
+  }
+  const values = Array.from<unknown>({ length: graph.nodes.length });
+  for (let index = 0; index < graph.nodes.length; index += 1) {
+    values[index] = allocateGraphNode(graph.nodes[index]!);
+  }
+  for (let index = 0; index < graph.nodes.length; index += 1) {
+    populateGraphNode(graph.nodes[index]!, values[index], values);
+  }
+  return decodeScalarOrRef(graph.root, values);
 }
 
 export async function decodeReplayCheckpointGraphAsync(graph: ReplayCheckpointGraph): Promise<unknown> {
-  const decoder = decodeCheckpointGraph(graph);
-  let deadline = performance.now() + 4;
-  let steps = 0;
-  let step = decoder.next();
-  while (!step.done) {
-    if (++steps % 64 === 0 && performance.now() >= deadline) {
-      await new Promise<void>((resolve) => { setImmediate(resolve); });
-      deadline = performance.now() + 4;
-    }
-    step = decoder.next();
+  if (graph.version !== 1 || !Array.isArray(graph.nodes) || graph.nodes.length > MAX_NODES) {
+    throw new Error('replay checkpoint graph is invalid');
   }
-  return step.value;
+  const values = Array.from<unknown>({ length: graph.nodes.length });
+  let deadline = performance.now() + DECODE_COOPERATIVE_SLICE_MS;
+  for (let index = 0; index < graph.nodes.length; index += 1) {
+    if ((index & 127) === 127 && performance.now() >= deadline) {
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
+      deadline = performance.now() + DECODE_COOPERATIVE_SLICE_MS;
+    }
+    values[index] = allocateGraphNode(graph.nodes[index]!);
+  }
+  for (let index = 0; index < graph.nodes.length; index += 1) {
+    if ((index & 127) === 127 && performance.now() >= deadline) {
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
+      deadline = performance.now() + DECODE_COOPERATIVE_SLICE_MS;
+    }
+    populateGraphNode(graph.nodes[index]!, values[index], values);
+  }
+  return decodeScalarOrRef(graph.root, values);
 }
 
 export function decodeReplayCheckpointStates(

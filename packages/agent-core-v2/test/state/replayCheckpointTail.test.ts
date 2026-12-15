@@ -8,13 +8,17 @@ import { TestInstantiationService } from '#/_base/di/test';
 import { ILogService } from '#/_base/log/log';
 import { IAgentBlobService, MISSING_MEDIA_PLACEHOLDER } from '#/agent/blob/agentBlobService';
 import { AgentBlobServiceImpl } from '#/agent/blob/agentBlobServiceImpl';
-import { ContextAppendLoopEvent, ContextAppendMessage, ContextApplyCompaction, ContextUndo } from '#/agent/contextMemory/contextEvents';
+import { ContextAppendLoopEvent, ContextAppendMessage, ContextApplyCompaction, ContextClear, ContextUndo } from '#/agent/contextMemory/contextEvents';
+import { pluginToolContextKey } from '#/agent/plugin/pluginToolContextOps';
+import { dynamicPromptKey } from '#/agent/profile/dynamicPrompt';
+import { taskKey, TaskStarted } from '#/agent/task/taskOps';
+import { taskCompactionReminderKey } from '#/agent/task/taskService';
 import { IPluginStateRegistryService } from '#/agent/pluginState/pluginState';
 import { PluginStateRegistryService } from '#/agent/pluginState/pluginStateService';
 import { PluginFactRecorded, pluginConversationStateKey, pluginWorldStateKey } from '#/agent/pluginState/pluginStateKeys';
 import { ContextRebuildPreferenceChanged, contextRebuildControlKey } from '#/agent/contextRebuild/contextRebuildOps';
 import { z } from 'zod';
-import { TurnPrompt } from '#/agent/loop/turnOps';
+import { TurnPrompt, turnKey } from '#/agent/loop/turnOps';
 import { agentMessageMaterializationsKey } from '#/session/agentCollaboration/messageReceiptState';
 import { defineState, type ReplayableStateKey } from '#/state/state';
 import { contextMemoryKey, contextRevisionKey } from '#/agent/contextMemory/contextOps';
@@ -144,9 +148,9 @@ function prompt(text: string, queueIndex: number) {
   }).serialize();
 }
 
-function harness<T = Record<string, true>>(
+function harness(
   storage = new InMemoryStorageService(),
-  extraKey?: ReplayableStateKey<T>,
+  extraKey?: ReplayableStateKey<any> | ReplayableStateKey<any>[],
   pluginRegistry?: IPluginStateRegistryService,
   logger: ILogService = noopLogger,
 ): Harness {
@@ -173,7 +177,13 @@ function harness<T = Record<string, true>>(
   state.contributeState(usageKey);
   state.contributeState(promptQueueKey);
   state.contributeState(promptAdmissionKey);
-  if (extraKey !== undefined) state.contributeState(extraKey);
+  if (extraKey !== undefined) {
+    if (Array.isArray(extraKey)) {
+      for (const key of extraKey) state.contributeState(key);
+    } else {
+      state.contributeState(extraKey);
+    }
+  }
   return {
     storage,
     docs: root.get(IAtomicDocumentStore),
@@ -1883,5 +1893,226 @@ describe('replay checkpoint tail', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('migrates newly added durable keys from an older checkpoint without full replay and folds tail events via directSilentFold', async () => {
+    const storage = new InMemoryStorageService();
+    const seeded = harness(storage, [taskKey, dynamicPromptKey, turnKey]);
+    await seed(seeded.wire);
+    await seeded.dispatcher.restore();
+    await seeded.dispatcher.dispatchDurably(
+      new TaskStarted({
+        info: {
+          taskId: 'bg-task-1',
+          kind: 'process',
+          status: 'running',
+          command: 'sleep 10',
+          pid: 1234,
+          exitCode: null,
+          description: 'background work',
+          startedAt: 1_700_000_000_000,
+          endedAt: null,
+        },
+      }),
+    );
+    await seeded.dispatcher.dispatchDurably(
+      new ContextAppendMessage({
+        message: {
+          role: 'user',
+          id: 'msg-compaction-summary',
+          content: [{ type: 'text', text: 'Compaction summary' }],
+          toolCalls: [],
+          origin: { kind: 'compaction_summary' },
+          source: { turnId: 4 },
+        },
+      }),
+    );
+    await seeded.dispatcher.dispatchDurably(
+      new ContextAppendMessage({
+        message: {
+          role: 'user',
+          id: 'msg-task-status',
+          content: [{ type: 'text', text: 'Active tasks status' }],
+          toolCalls: [],
+          origin: { kind: 'injection', variant: 'background_task_status' },
+          source: { turnId: 4 },
+        },
+      }),
+    );
+    expect(await seeded.dispatcher.saveReplayCheckpoint?.()).toBe(true);
+    const checkpointSize = (await bytesOf(storage)).byteLength;
+
+    seeded.wire.appendRecord({
+      type: 'context.append_loop_event',
+      event: { type: 'step.begin', uuid: 'step-tail-1', turnId: '5', step: 1 },
+      time: 500,
+    });
+    seeded.wire.appendRecord({
+      type: 'profile.dynamic_snapshot',
+      enabled: true,
+      revision: 2,
+      context: { cwd: '/tmp', now: 1_700_000_000_000, skillActive: false },
+      content: 'dynamic-tail',
+      hash: 'h-tail',
+      time: 501,
+    });
+    await seeded.wire.flush();
+
+    const upgraded = harness(storage, [taskKey, dynamicPromptKey, turnKey, pluginToolContextKey, taskCompactionReminderKey]);
+    const reads = watchReads(upgraded.wire);
+    await upgraded.dispatcher.restore();
+    expect(reads.full).toBe(0);
+    expect(reads.tails).toEqual([checkpointSize]);
+
+    expect(upgraded.state.get(taskCompactionReminderKey)).toEqual({
+      activeTaskIds: ['bg-task-1'],
+      pendingTaskIds: [],
+    });
+    expect(upgraded.state.get(pluginToolContextKey)).toMatchObject({
+      version: 1,
+      lineage: 'incomplete',
+      touchedOwners: [],
+      currentTurnId: 5,
+      lastMessageId: 'msg-task-status',
+    });
+    expect(upgraded.state.get(dynamicPromptKey)).toMatchObject({
+      enabled: true,
+      revision: 2,
+      content: 'dynamic-tail',
+      hash: 'h-tail',
+    });
+    const finalSize = (await bytesOf(storage)).byteLength;
+    await vi.waitFor(async () => {
+      const saved = await upgraded.docs.get<{ wire: { size: number } }>(CHECKPOINT_SCOPE, CHECKPOINT_KEY);
+      expect(saved?.wire.size).toBe(finalSize);
+    });
+
+    const reopened = harness(storage, [taskKey, dynamicPromptKey, turnKey, pluginToolContextKey, taskCompactionReminderKey]);
+    const reopenedReads = watchReads(reopened.wire);
+    await reopened.dispatcher.restore();
+    expect(reopenedReads.full).toBe(0);
+    expect(reopenedReads.tails).toEqual([]);
+    expect(reopened.state.get(pluginToolContextKey).currentTurnId).toBe(5);
+    expect(reopened.state.get(taskCompactionReminderKey)).toEqual({
+      activeTaskIds: ['bg-task-1'],
+      pendingTaskIds: [],
+    });
+  });
+
+  it('falls back to canonical replay when task.compactionReminder migration sees an unresolved compaction summary with an active post-compaction task', async () => {
+    const storage = new InMemoryStorageService();
+    const seeded = harness(storage, [taskKey]);
+    await seed(seeded.wire);
+    await seeded.dispatcher.restore();
+    await seeded.dispatcher.dispatchDurably(
+      new ContextApplyCompaction({
+        summary: 'Old compaction from before task started.',
+        compactedCount: 1,
+      }),
+    );
+    await seeded.dispatcher.dispatchDurably(
+      new TaskStarted({
+        info: {
+          taskId: 'media-post0002',
+          kind: 'media',
+          description: 'started after prior compaction',
+          status: 'running',
+          startedAt: 2,
+          endedAt: null,
+          detached: true,
+          jobId: 'job-2',
+        },
+      }),
+    );
+    expect(await seeded.dispatcher.saveReplayCheckpoint?.()).toBe(true);
+
+    const upgraded = harness(storage, [taskKey, taskCompactionReminderKey]);
+    const reads = watchReads(upgraded.wire);
+    await upgraded.dispatcher.restore();
+    expect(reads.full).toBe(1);
+    expect(upgraded.state.get(taskCompactionReminderKey)).toEqual({
+      activeTaskIds: ['media-post0002'],
+      pendingTaskIds: [],
+    });
+  });
+
+  it('keeps plugin.toolContext lineage incomplete when context was cleared after a legacy plugin tool call, while certifying fresh empty history complete', async () => {
+    const clearedStorage = new InMemoryStorageService();
+    const seeded = harness(clearedStorage, [turnKey]);
+    await seeded.wire.seal();
+    await seeded.dispatcher.restore();
+    await seeded.dispatcher.dispatchDurably(
+      new TurnPrompt({
+        turnId: 0,
+        input: [{ type: 'text', text: 'run legacy plugin tool' }],
+        origin: { kind: 'user' },
+      }),
+    );
+    await seeded.dispatcher.dispatchDurably(
+      new ContextAppendLoopEvent({
+        event: {
+          type: 'tool.call',
+          stepUuid: 'step-legacy-1',
+          uuid: 'legacy-call-1',
+          turnId: '0',
+          step: 1,
+          toolCallId: 'tc-legacy-1',
+          name: 'plugin__demo__ping',
+          args: {},
+        },
+      }),
+    );
+    await seeded.dispatcher.dispatchDurably(new ContextClear({}));
+    expect(seeded.state.get(contextMemoryKey)).toEqual([]);
+    expect(await seeded.dispatcher.saveReplayCheckpoint?.()).toBe(true);
+
+    const upgradedCleared = harness(clearedStorage, [turnKey, pluginToolContextKey]);
+    const clearedReads = watchReads(upgradedCleared.wire);
+    await upgradedCleared.dispatcher.restore();
+    expect(clearedReads.full).toBe(0);
+    expect(upgradedCleared.state.get(contextMemoryKey)).toEqual([]);
+    expect(upgradedCleared.state.get(pluginToolContextKey)).toMatchObject({
+      version: 1,
+      lineage: 'incomplete',
+      touchedOwners: [],
+      currentTurnId: 0,
+    });
+
+    const freshStorage = new InMemoryStorageService();
+    const freshSeeded = harness(freshStorage, [turnKey]);
+    await freshSeeded.wire.seal();
+    await freshSeeded.dispatcher.restore();
+    expect(await freshSeeded.dispatcher.saveReplayCheckpoint?.()).toBe(true);
+
+    const upgradedFresh = harness(freshStorage, [turnKey, pluginToolContextKey]);
+    const freshReads = watchReads(upgradedFresh.wire);
+    await upgradedFresh.dispatcher.restore();
+    expect(freshReads.full).toBe(0);
+    expect(upgradedFresh.state.get(pluginToolContextKey)).toMatchObject({
+      version: 1,
+      lineage: 'complete',
+      touchedOwners: [],
+    });
+  });
+
+  it('fails fast on unmigratable key_mismatch before reading wire journalIdentity', async () => {
+    const storage = new InMemoryStorageService();
+    const seeded = harness(storage);
+    await seed(seeded.wire);
+    await seeded.dispatcher.restore();
+    expect(await seeded.dispatcher.saveReplayCheckpoint?.()).toBe(true);
+
+    const reopened = harness(storage, missingDurableKey);
+    const identitySpy = vi.spyOn(reopened.wire, 'journalIdentity');
+    const originalReadJournal = reopened.wire.readJournal.bind(reopened.wire);
+    let identityCallsAtReplayStart = -1;
+    vi.spyOn(reopened.wire, 'readJournal').mockImplementation((options) => {
+      identityCallsAtReplayStart = identitySpy.mock.calls.length;
+      return originalReadJournal(options);
+    });
+    const reads = watchReads(reopened.wire);
+    await reopened.dispatcher.restore();
+    expect(reads.full).toBe(1);
+    expect(identityCallsAtReplayStart).toBe(1);
   });
 });

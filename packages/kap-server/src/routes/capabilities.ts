@@ -60,7 +60,7 @@ export function registerCapabilitiesRoutes(app: RouteHost, core: Scope): void {
       method: 'POST',
       path: '/capabilities/{tail}',
       params: capabilityTailParamsSchema,
-      body: z.object({ expectedSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(), browserMode: z.enum(['driver-only', 'managed-browser']).optional() }),
+      body: z.object({ expectedSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(), browserMode: z.enum(['driver-only', 'managed-browser']).optional() }).optional(),
       success: { data: capabilityStatusSchema },
       errors: {
         [ErrorCode.VALIDATION_FAILED]: {},
@@ -85,7 +85,7 @@ export function registerCapabilitiesRoutes(app: RouteHost, core: Scope): void {
       }
       try {
         const service = core.accessor.get(ICapabilityService);
-        const capability = parsed.action === 'cancel' ? await service.cancelCapability(parsed.id) : await service.installCapability(parsed.id, req.body.expectedSha256, req.body.browserMode);
+        const capability = parsed.action === 'cancel' ? await service.cancelCapability(parsed.id) : await service.installCapability(parsed.id, req.body?.expectedSha256, req.body?.browserMode);
         reply.send(okEnvelope(capability, req.id));
       } catch (error) {
         reply.send(mapCapabilityError(error, req.id));

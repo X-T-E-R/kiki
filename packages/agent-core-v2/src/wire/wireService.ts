@@ -19,7 +19,7 @@ import {
   type AppendLogSourceRevision,
   IAppendLogStore,
 } from '#/persistence/interface/appendLogStore';
-import { coldManifestKey, logicalByteSize, readLogicalBytes } from '#/persistence/coldSegmentLog';
+import { COLD_SEGMENT_HEAD_BYTES, coldManifestKey, logicalByteSize, readLogicalBytes } from '#/persistence/coldSegmentLog';
 import { readJsonLinesAsync } from '#/persistence/jsonLines';
 import { IFileSystemStorageService, StorageError, StorageErrors, type StorageReadRange } from '#/persistence/interface/storage';
 import {
@@ -68,6 +68,7 @@ import {
 } from './transcriptReceipt';
 
 const JOURNAL_HEAD_HASH_HEX_LENGTH = 32;
+const FIRST_RECORD_HEAD_BYTES = Math.min(COLD_SEGMENT_HEAD_BYTES, 4 * 1024);
 const WIRE_DIGEST_BOUNDARY_BYTES = 4096;
 
 /** Recommended UTF-8 byte ceiling (including trailing LF) for a single encoded canonical wire record, matching the search-index skip limit. */
@@ -151,16 +152,38 @@ export class WireService extends Service implements IWireService {
     this._register(this.log.acquire(this.wireScope, AGENT_WIRE_RECORD_KEY));
   }
 
+  private async readFirstRecord(onTruncate?: (info: AppendLogTruncation) => void): Promise<unknown> {
+    let headTruncation: AppendLogTruncation | undefined;
+    for await (const record of this.log.read(this.wireScope, AGENT_WIRE_RECORD_KEY, {
+      endOffset: FIRST_RECORD_HEAD_BYTES,
+      onTruncate: (info) => {
+        headTruncation = info;
+      },
+    })) {
+      return record;
+    }
+    if (headTruncation === undefined) return undefined;
+    if (headTruncation.reason === 'corrupted') {
+      if (onTruncate === undefined) throw headTruncation.cause;
+      onTruncate(headTruncation);
+      return undefined;
+    }
+    for await (const record of this.log.read(this.wireScope, AGENT_WIRE_RECORD_KEY, {
+      onTruncate,
+    })) {
+      return record;
+    }
+    return undefined;
+  }
+
   async seal(ownsFreshSessionLock?: () => boolean): Promise<void> {
     this.freshInitialization = undefined;
     let truncation: AppendLogTruncation | undefined;
-    const tolerate = {
-      onTruncate: (info: AppendLogTruncation) => {
-        truncation = info;
-      },
-    };
     const generation = this.journalGeneration;
-    for await (const record of this.log.read(this.wireScope, AGENT_WIRE_RECORD_KEY, tolerate)) {
+    const record = await this.readFirstRecord((info) => {
+      truncation = info;
+    });
+    if (record !== undefined) {
       const validMetadata = isWireRecord(record) && isWireMetadataRecord(record);
       if (validMetadata && isNewerWireVersion(record.protocol_version)) {
         this.readOnlyNewerVersion = record.protocol_version;
@@ -354,11 +377,7 @@ export class WireService extends Service implements IWireService {
         if (this.sealedFirstRecord !== undefined && this.sealedFirstRecord.generation === this.journalGeneration) {
           trusted = this.sealedFirstRecord.validMetadata;
         } else {
-          let first: unknown;
-          for await (const candidate of this.log.read(this.wireScope, AGENT_WIRE_RECORD_KEY)) {
-            first = candidate;
-            break;
-          }
+          const first = await this.readFirstRecord();
           trusted = first !== undefined && isWireRecord(first) && isWireMetadataRecord(first);
         }
       }
@@ -894,16 +913,13 @@ export class WireService extends Service implements IWireService {
     if (!Number.isSafeInteger(byteLength) || byteLength < 0) return undefined;
     await this.flush();
     const generation = this.journalGeneration;
-    const size = await this.journalSize() ?? 0;
-    if (byteLength > size) return undefined;
+    if (byteLength === 0) return createHash('sha256').digest('hex');
     const start = Math.max(0, byteLength - JOURNAL_BOUNDARY_HASH_BYTES);
     const hash = createHash('sha256');
     let read = 0;
-    if (start < byteLength) {
-      for await (const chunk of this.journalBytes({ start, end: byteLength - 1 })) {
-        hash.update(chunk);
-        read += chunk.byteLength;
-      }
+    for await (const chunk of this.journalBytes({ start, end: byteLength - 1 })) {
+      hash.update(chunk);
+      read += chunk.byteLength;
     }
     if (read !== byteLength - start || generation !== this.journalGeneration) return undefined;
     return hash.digest('hex');
@@ -1075,18 +1091,21 @@ export class WireService extends Service implements IWireService {
     if (!Number.isSafeInteger(startByte) || startByte <= 0) throw new JournalTailUnreadableError();
     const size = await this.journalSize() ?? 0;
     if (startByte > size) throw new JournalTailUnreadableError();
-    let marker: number | undefined;
-    for await (const chunk of this.journalBytes({
-      start: startByte - 1,
-      end: startByte - 1,
-    })) {
-      marker = chunk[0];
+    if (startByte === size) {
+      let marker: number | undefined;
+      for await (const chunk of this.journalBytes({
+        start: startByte - 1,
+        end: startByte - 1,
+      })) {
+        marker = chunk[0];
+      }
+      if (marker !== 0x0a) throw new JournalTailUnreadableError();
+      return;
     }
-    if (marker !== 0x0a) throw new JournalTailUnreadableError();
-    if (startByte === size) return;
     const workers = this.cpuWorkers?.current;
     if (workers !== undefined && size - startByte >= WORKER_JOURNAL_REPLAY_MIN_BYTES) {
       let failed = false;
+      let invalidPrecedingNewline = false;
       let yieldedAny = false;
       try {
         for await (const batch of readWorkerJournalBatches(
@@ -1099,6 +1118,10 @@ export class WireService extends Service implements IWireService {
           {
             requireTrailingNewline: true,
             canCompactPayloads: () => true,
+            verifyPrecedingNewline: true,
+            onInvalidPrecedingNewline: () => {
+              invalidPrecedingNewline = true;
+            },
             onFailure: () => {
               failed = true;
             },
@@ -1113,7 +1136,7 @@ export class WireService extends Service implements IWireService {
             yield entry.record;
           }
         }
-        if (failed) throw new JournalTailUnreadableError();
+        if (invalidPrecedingNewline || failed) throw new JournalTailUnreadableError();
         return;
       } catch (error) {
         if (
@@ -1130,6 +1153,7 @@ export class WireService extends Service implements IWireService {
     let pendingChunks: Uint8Array[] = [];
     let pendingBytes = 0;
     let byteOffset = startByte;
+    let precedingChecked = false;
     const parseWireLine = (line: string): WireRecord => {
       let parsed: unknown;
       try {
@@ -1140,10 +1164,18 @@ export class WireService extends Service implements IWireService {
       if (!isWireRecord(parsed)) throw new JournalTailUnreadableError();
       return parsed;
     };
-    for await (const chunk of this.journalBytes({
-      start: startByte,
+    for await (const rawChunk of this.journalBytes({
+      start: startByte - 1,
       end: size - 1,
     })) {
+      let chunk = rawChunk;
+      if (chunk.byteLength === 0) continue;
+      if (!precedingChecked) {
+        precedingChecked = true;
+        if (chunk[0] !== 0x0a) throw new JournalTailUnreadableError();
+        chunk = chunk.subarray(1);
+        if (chunk.byteLength === 0) continue;
+      }
       let cursor = 0;
       if (pendingBytes > 0) {
         const firstNewline = chunk.indexOf(0x0a, 0);
@@ -1190,16 +1222,22 @@ export class WireService extends Service implements IWireService {
         pendingBytes += tail.byteLength;
       }
     }
-    if (pendingBytes > 0) throw new JournalTailUnreadableError();
+    if (!precedingChecked || pendingBytes > 0) throw new JournalTailUnreadableError();
   }
 
   async journalIdentity(): Promise<WireJournalIdentity> {
     await this.flush();
+    const [size, mtimeMs, headHash, storeGeneration] = await Promise.all([
+      this.journalSize(),
+      this.storage.mtime(this.wireScope, AGENT_WIRE_RECORD_KEY),
+      this.journalHeadHash(),
+      this.log.generation(this.wireScope, AGENT_WIRE_RECORD_KEY),
+    ]);
     return {
-      size: await this.journalSize() ?? 0,
-      mtimeMs: await this.storage.mtime(this.wireScope, AGENT_WIRE_RECORD_KEY) ?? 0,
-      headHash: await this.journalHeadHash(),
-      storeGeneration: await this.log.generation(this.wireScope, AGENT_WIRE_RECORD_KEY),
+      size: size ?? 0,
+      mtimeMs: mtimeMs ?? 0,
+      headHash,
+      storeGeneration,
     };
   }
 

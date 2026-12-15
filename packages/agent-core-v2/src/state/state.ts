@@ -44,11 +44,14 @@ export interface PatchEntry {
   readonly inversePatches: readonly Patch[];
 }
 
+export type ReplayCheckpointStateReader = <T>(key: ReplayableStateKey<T>) => DeepReadonly<T> | undefined;
+
 export interface ReplayableOptions<S> {
   readonly schema: z.ZodType<S>;
   readonly durable?: boolean;
   readonly blobs?: StateBlobCodec<S>;
   readonly directSilentFold?: boolean;
+  readonly migrateMissingFromCheckpoint?: (readState: ReplayCheckpointStateReader) => S | undefined;
 }
 
 export interface UndoableOptions<S> {
@@ -60,6 +63,7 @@ export interface ReplayableStateMeta<S> {
   readonly durable: boolean;
   readonly blobs?: StateBlobCodec<S>;
   readonly directSilentFold?: boolean;
+  readonly migrateMissingFromCheckpoint?: (readState: ReplayCheckpointStateReader) => S | undefined;
   readonly undoable?: UndoableOptions<S>;
   readonly folds: ReadonlyMap<Event2Class<any, any>, StateFold<S, any>>;
 }
@@ -83,6 +87,7 @@ class ReplayableStateKeyImpl<S> implements ReplayableStateKey<S> {
     readonly durable: boolean;
     readonly blobs?: StateBlobCodec<S>;
     readonly directSilentFold?: boolean;
+    readonly migrateMissingFromCheckpoint?: (readState: ReplayCheckpointStateReader) => S | undefined;
     undoable?: UndoableOptions<S>;
     readonly folds: Map<Event2Class<any, any>, StateFold<S, any>>;
   };
@@ -98,6 +103,7 @@ class ReplayableStateKeyImpl<S> implements ReplayableStateKey<S> {
       durable: opts.durable ?? true,
       blobs: opts.blobs,
       directSilentFold: opts.directSilentFold,
+      migrateMissingFromCheckpoint: opts.migrateMissingFromCheckpoint,
       folds: new Map(),
     };
   }

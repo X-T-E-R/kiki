@@ -1199,6 +1199,79 @@ describe('server-v2 /api prompts', () => {
     expect((await call('POST', `${root}/${body.prompt_id}:abort?admission=durable`)).body.code).toBe(0);
   });
 
+  it('durable :resume accepts a full PromptSubmission body without overwriting canonical content and keeps other prompt actions strict', async () => {
+    const id = await createSession(fixture.home!);
+    await createHeldMainAgent(id);
+    const root = `/api/sessions/${id}/prompts`;
+    const fullText = 'Canonical full saved prompt '.repeat(80);
+    const body = {
+      admission: 'durable' as const,
+      prompt_id: 'resume-with-submission-body',
+      model: 'missing-model',
+      content: [{ type: 'text' as const, text: fullText }],
+    };
+    expect((await call('POST', root, body)).body).toMatchObject({ code: 0, data: { admission: 'restoring' } });
+    await vi.waitFor(async () => {
+      const item = await call('GET', `${root}/${body.prompt_id}?admission=durable`);
+      expect(item.body).toMatchObject({ code: 0, data: { admission: 'failed' } });
+    });
+
+    const previewPayload = {
+      admission: 'durable' as const,
+      prompt_id: body.prompt_id,
+      content: [{ type: 'text' as const, text: fullText.slice(0, 64) }],
+    };
+    const resumed = await call<{ admission: string; admission_error?: unknown; restore_progress?: { phase: string } }>('POST', `${root}/${body.prompt_id}:resume?admission=durable`, previewPayload);
+    expect(resumed.body).toMatchObject({ code: 0, data: { admission: 'restoring', prompt_id: body.prompt_id } });
+    expect(resumed.body.data.admission_error).toBeUndefined();
+    expect(resumed.body.data.restore_progress).toMatchObject({ phase: 'prompt_acquire' });
+
+    const fullAfterResume = await call<{ content: { text: string }[] }>('GET', `${root}/${body.prompt_id}?admission=durable`);
+    expect(fullAfterResume.body.data.content).toEqual([{ type: 'text', text: fullText }]);
+
+    expect((await call('POST', `${root}/${body.prompt_id}:resume?admission=durable`, { target_index: 0 })).body.code).toBe(40001);
+    expect((await call('POST', `${root}/${body.prompt_id}:replace`, previewPayload)).body.code).toBe(40001);
+    expect((await call('POST', `${root}/${body.prompt_id}:timing`, { ...previewPayload, append_timing: 'next_step' })).body.code).toBe(40001);
+    expect((await call('POST', `${root}/${body.prompt_id}:move`, previewPayload)).body.code).toBe(40001);
+    expect((await call('POST', `${root}/${body.prompt_id}:hold`, previewPayload)).body.code).toBe(40001);
+    expect((await call('POST', `${root}/${body.prompt_id}:abort`, previewPayload)).body.code).toBe(40001);
+    expect((await call('POST', `${root}/${body.prompt_id}:steer`, previewPayload)).body.code).toBe(40001);
+    expect((await call('POST', `${root}/${body.prompt_id}:abort?admission=durable`)).body.code).toBe(0);
+
+    const activeSubmit = await call<{ prompt_id: string }>('POST', root, {
+      content: [{ type: 'text', text: 'Active blocking prompt' }],
+      model: 'stub',
+    });
+    expect(activeSubmit.body.code).toBe(0);
+    const queuedSubmit = await call<{ prompt_id: string; revision?: number }>('POST', root, {
+      prompt_id: 'strict-replace-target',
+      content: [{ type: 'text', text: 'Original queued content' }],
+    });
+    expect(queuedSubmit.body.code).toBe(0);
+    const rev0 = queuedSubmit.body.data.revision ?? 0;
+    const firstReplace = await call<{ revision: number }>('POST', `${root}/strict-replace-target:replace`, {
+      content: [{ type: 'text', text: 'Updated once' }],
+      expected_revision: rev0,
+    });
+    expect(firstReplace.body).toMatchObject({ code: 0, data: { revision: rev0 + 1 } });
+    expect((await call('POST', `${root}/strict-replace-target:replace`, {
+      content: [{ type: 'text', text: 'Should not strip unknown key and bypass expected_revision' }],
+      expected_revision: rev0,
+      revision: rev0 + 2,
+    })).body.code).toBe(40001);
+    expect((await call('POST', `${root}/strict-replace-target:replace`, {
+      content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgo=' } }],
+    })).body.code).toBe(40001);
+    const afterRejectedReplace = await call<{ queued: { prompt_id: string; revision?: number; content: { text: string }[] }[] }>('GET', root);
+    expect(afterRejectedReplace.body.data.queued.find((entry) => entry.prompt_id === 'strict-replace-target')).toMatchObject({
+      prompt_id: 'strict-replace-target',
+      revision: rev0 + 1,
+      content: [{ type: 'text', text: 'Updated once' }],
+    });
+    expect((await call('POST', `${root}/strict-replace-target:abort`)).body.code).toBe(0);
+    expect((await call('POST', `${root}/${activeSubmit.body.data.prompt_id}:abort`)).body.code).toBe(0);
+  });
+
   it.each([false, true])('durably acknowledges compact receipts before launch preparation finishes, skills=%s', async (skills) => {
     const id = await createSession(fixture.home as string);
     await createHeldMainAgent(id);

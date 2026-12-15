@@ -20,6 +20,8 @@ export interface WorkerJournalBatchChunk {
 export interface WorkerJournalStreamHandlers {
   readonly requireTrailingNewline: boolean;
   readonly canCompactPayloads: () => boolean;
+  readonly verifyPrecedingNewline?: boolean;
+  readonly onInvalidPrecedingNewline?: () => void;
   readonly onFailure?: (failure: WireParseJournalFailure) => void;
 }
 
@@ -126,11 +128,13 @@ export async function* readWorkerJournalBatches(
     }
   };
 
+  const checkPrecedingNewline = handlers.verifyPrecedingNewline === true && startOffset > 0;
+  let precedingChecked = !checkPrecedingNewline;
   const iterator = readLogicalBytes(
     storage,
     scope,
     key,
-    { start: startOffset, end: endOffset - 1 },
+    { start: checkPrecedingNewline ? startOffset - 1 : startOffset, end: endOffset - 1 },
     { signal, chunkBytes: 1024 * 1024 },
   )[Symbol.asyncIterator]();
 
@@ -140,8 +144,18 @@ export async function* readWorkerJournalBatches(
       const step = await iterator.next();
       signal?.throwIfAborted();
       if (step.done) break;
-      const chunk = step.value;
+      let chunk = step.value;
       if (chunk.byteLength === 0) continue;
+      if (!precedingChecked) {
+        precedingChecked = true;
+        if (chunk[0] !== 0x0a) {
+          stoppedOnFailure = true;
+          handlers.onInvalidPrecedingNewline?.();
+          break;
+        }
+        chunk = chunk.subarray(1);
+        if (chunk.byteLength === 0) continue;
+      }
 
       const candidateTotal = bufferedBytes + chunk.byteLength;
       if (candidateTotal >= TARGET_SLICE_BYTES || !firstSliceDispatched) {

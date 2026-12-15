@@ -73,6 +73,8 @@ export const REPLAY_CHECKPOINT_GROWTH_BYTES = 8 * 1024 * 1024;
 export const REPLAY_INCREMENTAL_CHECKPOINT_BYTES = 256 * 1024 * 1024;
 export const REPLAY_INCREMENTAL_CHECKPOINT_INTERVAL_MS = 8_000;
 const REPLAY_CHECKPOINT_GROWTH_DELAY_MS = 1_000;
+const REPLAY_YIELD_MIN_MS = 8;
+const REPLAY_YIELD_MAX_MS = 24;
 export { REPLAY_ABI_VERSION, type ReplayCheckpointWire };
 
 /** Source-session hint allowing a forked agent's dispatcher to seed from its parent's verified checkpoint and replay only the post-checkpoint tail. */
@@ -843,16 +845,19 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
       if (!legacyPlugins && !matchesPluginCheckpointInterpretation(envelope.pluginInterpretation, this.pluginStates.current?.interpretationManifest() ?? [])) {
         return { hit: false, reason: 'plugin_mismatch', offset: candidateOffset };
       }
-      const wire = await this.wire.journalIdentity();
-      candidateTailBytes = Math.max(0, wire.size - candidateOffset);
       const keys = this.agentState.replayableKeys()
         .filter((key) => key.replayable.durable)
         .toSorted((left, right) => left.name.localeCompare(right.name));
       const missing = keys.filter((key) => !names.has(key.name));
-      if (missing.some((key) => envelope.pluginInterpretation !== undefined ||
-        key !== pluginStateKeys.conversation && key !== pluginStateKeys.world)) {
-        return { hit: false, reason: 'key_mismatch', offset: candidateOffset, tailBytes: candidateTailBytes };
+      if (missing.some((key) =>
+        key.replayable.migrateMissingFromCheckpoint === undefined &&
+        (envelope.pluginInterpretation !== undefined ||
+          (key !== pluginStateKeys.conversation && key !== pluginStateKeys.world))
+      )) {
+        return { hit: false, reason: 'key_mismatch', offset: candidateOffset };
       }
+      const wire = await this.wire.journalIdentity();
+      candidateTailBytes = Math.max(0, wire.size - candidateOffset);
       const upgraded = fromForkSource !== undefined || missing.length > 0 || keys.length !== names.size;
       const verification: VerifyReplayCheckpointWireResult = fromForkSource !== undefined
         ? await this.verifyForkSourceCheckpointWire(envelope.wire, wire, fromForkSource)
@@ -904,6 +909,9 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
         this.agentState.set(entry.key, Object.freeze(entry.value));
         this.metas.set(entry.key, entry.meta);
       }
+      const readRestoredState = <T>(target: ReplayableStateKey<T>) =>
+        this.agentState.has(target) ? this.agentState.get(target) : undefined;
+      const migratedEntries: { readonly key: ReplayableStateKey<any>; readonly value: unknown; readonly checkpoints: number[] }[] = [];
       for (const key of missing) {
         const checkpoints: number[] = [];
         if (keepsUndoCheckpoints(key)) {
@@ -911,8 +919,20 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
           const depth = depths.length > 0 ? Math.min(...depths) : conversationUndoDepth(keys, this.agentState);
           for (let index = 0; index < depth; index++) checkpoints.push(0);
         }
-        this.agentState.set(key, key.initial());
-        this.metas.set(key, { history: [], checkpoints, nextPatchId: 1 });
+        if (key.replayable.migrateMissingFromCheckpoint !== undefined) {
+          const migrated = key.replayable.migrateMissingFromCheckpoint(readRestoredState);
+          if (migrated === undefined) {
+            this.resetReplayableState();
+            return { hit: false, reason: 'key_mismatch', offset, tailBytes };
+          }
+          migratedEntries.push({ key, value: Object.freeze(migrated), checkpoints });
+        } else {
+          migratedEntries.push({ key, value: key.initial(), checkpoints });
+        }
+      }
+      for (const entry of migratedEntries) {
+        this.agentState.set(entry.key, entry.value);
+        this.metas.set(entry.key, { history: [], checkpoints: entry.checkpoints, nextPatchId: 1 });
       }
       return {
         hit: true,
@@ -1383,12 +1403,23 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
           }
         : undefined,
     });
-    let deadline = performance.now() + 4;
+    let sliceBudgetMs = REPLAY_YIELD_MIN_MS;
+    let deadline = performance.now() + sliceBudgetMs;
+    let recordsSinceClock = 0;
     for await (const record of source) {
       signal?.throwIfAborted();
-      if (performance.now() >= deadline) {
-        await yieldToEventLoop(undefined, { signal });
-        deadline = performance.now() + 4;
+      recordsSinceClock += 1;
+      if (recordsSinceClock >= 16) {
+        recordsSinceClock = 0;
+        const now = performance.now();
+        if (now >= deadline) {
+          const yieldStarted = now;
+          await yieldToEventLoop(undefined, { signal });
+          const resumedAt = performance.now();
+          const yieldDelayMs = resumedAt - yieldStarted;
+          sliceBudgetMs = Math.min(REPLAY_YIELD_MAX_MS, Math.max(REPLAY_YIELD_MIN_MS, Math.round(yieldDelayMs / 4)));
+          deadline = resumedAt + sliceBudgetMs;
+        }
       }
       if (record.type !== 'metadata') {
         const cls = this.folded.events.get(record.type);

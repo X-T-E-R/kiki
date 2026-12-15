@@ -403,6 +403,42 @@ describe('cold segment journal', () => {
     expect(Buffer.from((await storage.read(SCOPE, KEY))!)).toEqual(journal.bytes);
   });
 
+  it('bounds wire.seal() to segment 0 without reading later cold segments and fails closed when an interior segment is missing', async () => {
+    const storage = new RecordingStorage();
+    const ix = disposables.add(new TestInstantiationService());
+    const log = createTestAppendLogStore(storage);
+    disposables.add(log);
+    const wire = registerTestAgentWire(ix, SCOPE, {
+      log,
+      storage,
+      logger: noopLogger,
+      telemetry: noopTelemetryService,
+    });
+    const journal = buildJournal();
+    await storage.write(SCOPE, KEY, journal.bytes);
+    await log.sealCold(SCOPE, KEY, journal.sealedCut, { segmentBytes: SEGMENT_BYTES });
+    const manifest = JSON.parse(Buffer.from((await storage.read(SCOPE, coldManifestKey(KEY)))!).toString('utf8')) as {
+      segments: Array<{ key: string }>;
+    };
+    expect(manifest.segments.length).toBeGreaterThanOrEqual(3);
+
+    storage.opened.length = 0;
+    await wire.seal();
+    expect(storage.opened.filter(isSegmentKey)).toEqual([manifest.segments[0]!.key]);
+
+    await storage.delete(SCOPE, manifest.segments[1]!.key);
+    storage.opened.length = 0;
+    await expect(wire.seal()).rejects.toMatchObject({
+      code: StorageErrors.codes.STORAGE_CORRUPTED,
+      details: { reason: 'segment-missing' },
+    });
+    await expect(wire.journalIdentity!()).rejects.toMatchObject({
+      code: StorageErrors.codes.STORAGE_CORRUPTED,
+      details: { reason: 'segment-missing' },
+    });
+    expect(storage.opened.filter(isSegmentKey)).toEqual([]);
+  });
+
   it('exports the retained wire bytes and still sees the cold-region user input', async () => {
     const root = await mkdtemp(join(tmpdir(), 'cold-export-'));
     const sessionDir = join(root, 'session');

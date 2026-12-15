@@ -896,7 +896,7 @@ export class PromptIngress {
           return this.applyHeldExternalSettlementLocked(target, key, current, settled);
         }
       }
-      const next: Entry = { ...current, owner: this.owner, admission: 'restoring', error: undefined, duplicateOf: undefined, externalUncertaintyHold: undefined };
+      const next: Entry = { ...current, owner: this.owner, admission: 'restoring', error: undefined, duplicateOf: undefined, externalUncertaintyHold: undefined, restoreProgress: undefined };
       await this.publish(target, next);
       return next;
     });

@@ -60,7 +60,7 @@ const YIELD_BYTES = 64 * 1024;
 const DEFAULT_DENSE_READ_CHUNK_BYTES = 1024 * 1024;
 const SEAL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const UNSEALED_PIN_ID = '__unsealed__';
-const COLD_SEGMENT_HEAD_BYTES = 64 * 1024;
+export const COLD_SEGMENT_HEAD_BYTES = 64 * 1024;
 const COLD_SEGMENT_HEAD_CACHE_MAX_ENTRIES = 64;
 const COLD_SEGMENT_FULL_CACHE_MAX_BYTES = 24 * 1024 * 1024;
 const PINNED_HANDLE_SEGMENT_CACHE_MAX_ENTRIES = 4;
@@ -1381,12 +1381,15 @@ async function readAndVerifySegment(
   manifest: ColdManifest,
   segment: ColdSegment,
   options?: StorageReadOptions,
+  skipSizeCheck = false,
 ): Promise<{ readonly compressed: Uint8Array; readonly plain: Uint8Array }> {
   const expected = segment.logicalEnd - segment.logicalStart;
   if (expected < 1 || expected > manifest.segmentBytes) throw corrupted(scope, key, 'segment');
-  const sized = await storage.size(scope, segment.key);
-  if (sized === undefined) throw corrupted(scope, key, 'segment-missing');
-  if (sized > compressedInputLimit(expected)) throw corrupted(scope, key, 'segment');
+  if (!skipSizeCheck) {
+    const sized = await storage.size(scope, segment.key);
+    if (sized === undefined) throw corrupted(scope, key, 'segment-missing');
+    if (sized > compressedInputLimit(expected)) throw corrupted(scope, key, 'segment');
+  }
   const compressed = await storage.read(scope, segment.key, options);
   if (compressed === undefined) throw corrupted(scope, key, 'segment-missing');
   let plain: Uint8Array;
@@ -2309,7 +2312,7 @@ async function loadVerifiedSegmentBytes(
   if (flight === undefined || flight.controller.signal.aborted) {
     const controller = new AbortController();
     let created!: SegmentDecompressFlight;
-    const promise = readAndVerifySegment(storage, scope, key, manifest, segment, { signal: controller.signal })
+    const promise = readAndVerifySegment(storage, scope, key, manifest, segment, { signal: controller.signal }, true)
       .then(({ plain }) => {
         if (segment.logicalStart === 0) rememberColdSegmentHead(cacheKey, plain);
         rememberColdSegmentFull(cacheKey, plain);
@@ -2367,34 +2370,59 @@ async function* readPinned(
   const end = Math.min(requestedEnd, size - 1);
   const needed = manifest.segments.filter((segment) => segment.logicalStart <= end && segment.logicalEnd > start);
   const diskLookups = new Map<string, VerifiedDiskSegmentLookup>();
-  for (const segment of needed) {
-    if (segmentCache?.get(segment.key) !== undefined) continue;
-    const expected = segment.logicalEnd - segment.logicalStart;
-    if (expected < 1 || expected > manifest.segmentBytes) throw corrupted(scope, key, 'segment');
-    const diskLookup = await statDiskSegmentForCache(storage, scope, key, manifest, segment, expected, options?.signal);
-    if (diskLookup !== undefined) {
-      diskLookups.set(segment.key, diskLookup);
-      continue;
-    }
-    const sized = await storage.size(scope, segment.key);
-    if (sized === undefined) throw corrupted(scope, key, 'segment-missing');
-    if (sized > compressedInputLimit(expected)) throw corrupted(scope, key, 'segment');
-  }
-  for (const segment of needed) {
+  await Promise.all(
+    manifest.segments.map(async (segment) => {
+      if (segmentCache?.get(segment.key) !== undefined) return;
+      const expected = segment.logicalEnd - segment.logicalStart;
+      if (expected < 1 || expected > manifest.segmentBytes) throw corrupted(scope, key, 'segment');
+      const diskLookup = await statDiskSegmentForCache(storage, scope, key, manifest, segment, expected, options?.signal);
+      if (diskLookup !== undefined) {
+        diskLookups.set(segment.key, diskLookup);
+        return;
+      }
+      const sized = await storage.size(scope, segment.key);
+      if (sized === undefined) throw corrupted(scope, key, 'segment-missing');
+      if (sized > compressedInputLimit(expected)) throw corrupted(scope, key, 'segment');
+    }),
+  );
+  let prefetched: { readonly segmentKey: string; readonly promise: Promise<Uint8Array> } | undefined;
+  for (let index = 0; index < needed.length; index += 1) {
+    const segment = needed[index]!;
     options?.signal?.throwIfAborted();
     const localStart = Math.max(0, start - segment.logicalStart);
     const localEnd = Math.min(segment.logicalEnd - segment.logicalStart, end - segment.logicalStart + 1);
-    const plain = await loadVerifiedSegmentBytes(
-      storage,
-      scope,
-      key,
-      manifest,
-      segment,
-      localEnd,
-      options,
-      segmentCache,
-      diskLookups.get(segment.key),
-    );
+    const currentPromise = prefetched !== undefined && prefetched.segmentKey === segment.key
+      ? prefetched.promise
+      : loadVerifiedSegmentBytes(
+          storage,
+          scope,
+          key,
+          manifest,
+          segment,
+          localEnd,
+          options,
+          segmentCache,
+          diskLookups.get(segment.key),
+        );
+    prefetched = undefined;
+    const plain = await currentPromise;
+    const nextSegment = needed[index + 1];
+    if (index > 0 && nextSegment !== undefined && !options?.signal?.aborted) {
+      const nextLocalEnd = Math.min(nextSegment.logicalEnd - nextSegment.logicalStart, end - nextSegment.logicalStart + 1);
+      const nextPromise = loadVerifiedSegmentBytes(
+        storage,
+        scope,
+        key,
+        manifest,
+        nextSegment,
+        nextLocalEnd,
+        options,
+        segmentCache,
+        diskLookups.get(nextSegment.key),
+      );
+      void nextPromise.catch(() => undefined);
+      prefetched = { segmentKey: nextSegment.key, promise: nextPromise };
+    }
     for (const part of slices(plain, localStart, localEnd, options?.chunkBytes)) yield part;
   }
   if (end >= manifest.sealedCut) {

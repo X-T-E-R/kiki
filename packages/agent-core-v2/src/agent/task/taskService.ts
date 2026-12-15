@@ -33,6 +33,7 @@ import {
   ContextClear,
   ContextSpliced,
 } from '#/agent/contextMemory/contextEvents';
+import { contextMemoryKey } from '#/agent/contextMemory/contextOps';
 import '#/agent/contextMemory/conversationTime';
 import { IAgentConversationUndoParticipantRegistry } from '#/agent/contextMemory/conversationUndoParticipants';
 import { IEventDispatcher } from '#/state/eventDispatcher';
@@ -181,7 +182,30 @@ export const taskCompactionReminderKey = defineState(
   'task.compactionReminder',
   (): TaskCompactionReminderState => ({ activeTaskIds: [], pendingTaskIds: [] }),
 )
-  .replayable({ schema: taskCompactionReminderSchema })
+  .replayable({
+    schema: taskCompactionReminderSchema,
+    migrateMissingFromCheckpoint: (readState) => {
+      const tasks = readState(taskKey);
+      const activeTaskIds: string[] = [];
+      if (tasks !== undefined) {
+        for (const info of tasks.values()) {
+          if (shouldListTask(info, true) && !activeTaskIds.includes(info.taskId)) {
+            activeTaskIds.push(info.taskId);
+          }
+        }
+      }
+      if (activeTaskIds.length === 0) {
+        return { activeTaskIds, pendingTaskIds: [] };
+      }
+      const history = readState(contextMemoryKey);
+      if (history === undefined) return undefined;
+      const summaryIndex = findLastCompactionSummaryIndex(history);
+      if (summaryIndex >= 0 && !hasBackgroundTaskStatusAfter(history, summaryIndex)) {
+        return undefined;
+      }
+      return { activeTaskIds, pendingTaskIds: [] };
+    },
+  })
   .on(TaskStarted, (s, e) => {
     if (!shouldListTask(e.info, true)) return;
     if (!s.activeTaskIds.includes(e.info.taskId)) s.activeTaskIds.push(e.info.taskId);
@@ -3438,7 +3462,9 @@ function isBackgroundTaskStatusMessage(message: {
   );
 }
 
-function findLastCompactionSummaryIndex(history: readonly ContextMessage[]): number {
+function findLastCompactionSummaryIndex(
+  history: readonly { readonly origin?: { readonly kind: string; readonly variant?: string } }[],
+): number {
   for (let i = history.length - 1; i >= 0; i--) {
     if (history[i]?.origin?.kind === 'compaction_summary') return i;
   }
@@ -3446,7 +3472,7 @@ function findLastCompactionSummaryIndex(history: readonly ContextMessage[]): num
 }
 
 function hasBackgroundTaskStatusAfter(
-  history: readonly ContextMessage[],
+  history: readonly { readonly origin?: { readonly kind: string; readonly variant?: string } }[],
   summaryIndex: number,
 ): boolean {
   for (let i = summaryIndex + 1; i < history.length; i++) {

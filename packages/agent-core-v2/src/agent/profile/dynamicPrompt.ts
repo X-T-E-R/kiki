@@ -30,7 +30,7 @@ export class ProfileDynamicSnapshot extends Event2<z.infer<typeof snapshotSchema
 }
 export interface ProfileDynamicSnapshot extends z.infer<typeof snapshotSchema> {}
 export const dynamicPromptKey = defineState('profile.dynamicSnapshot', (): DynamicPromptSnapshot | undefined => undefined)
-  .replayable({ schema: normalizedSnapshotSchema.optional() })
+  .replayable({ schema: normalizedSnapshotSchema.optional(), directSilentFold: true })
   .on(ProfileDynamicSnapshot, (_state, event) => ({
     enabled: event.enabled,
     revision: event.revision,

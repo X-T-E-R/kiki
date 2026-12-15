@@ -1353,14 +1353,7 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
       method: 'POST',
       path: '/sessions/{session_id}/prompts/{tail}',
       querystring: promptActionQuerySchema,
-      body: z.union([
-        z.undefined(),
-        z.object({}).strict(),
-        promptMoveRequestSchema,
-        promptReplaceRequestSchema,
-        promptTimingRequestSchema,
-        promptHoldRequestSchema,
-      ]),
+      body: z.record(z.string(), z.unknown()).optional(),
       success: {
         data: z.union([
           promptAbortResponseSchema,
@@ -1400,7 +1393,12 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
           reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, message, req.id));
           return;
         }
+        const body = req.body;
+        const isEmptyBody = body === undefined || Object.keys(body).length === 0;
         if (parsed.action === 'resume') {
+          if (!isEmptyBody && !promptSubmissionSchema.safeParse(body).success) {
+            throw new Error2(ErrorCodes.REQUEST_INVALID, 'Invalid resume request body.');
+          }
           if (req.query.admission !== 'durable') throw new Error2(ErrorCodes.REQUEST_INVALID, 'Durable admission is required to resume a saved request.');
           const item = await ingress.resume(session_id, req.query.agent_id ?? MAIN_AGENT_ID, parsed.id);
           if (item === undefined) throw new Error2(ErrorCodes.PROMPT_NOT_FOUND, 'Saved request not found.');
@@ -1408,12 +1406,34 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
           return;
         }
         if (parsed.action === 'abort' || parsed.action === 'cancel') {
+          if (!isEmptyBody) {
+            throw new Error2(ErrorCodes.REQUEST_INVALID, `Unexpected request body for ${parsed.action}.`);
+          }
           const queuedOnly = parsed.action === 'cancel' || req.query.queued_only === 'true';
           const aborted = await ingress.abort(session_id, req.query.agent_id ?? MAIN_AGENT_ID, parsed.id, queuedOnly);
           if (aborted !== undefined) { reply.send(okEnvelope({ aborted }, req.id)); return; }
         }
         if (req.query.admission === 'durable' && parsed.action !== 'abort' && parsed.action !== 'cancel') {
           throw new Error2(ErrorCodes.REQUEST_INVALID, 'Cancel the saved request and send a new request to edit it.');
+        }
+        const replaceBody = parsed.action === 'replace' ? promptReplaceRequestSchema.safeParse(body) : undefined;
+        if (replaceBody !== undefined && !replaceBody.success) {
+          throw new Error2(ErrorCodes.REQUEST_INVALID, 'replacement content is required');
+        }
+        const moveBody = parsed.action === 'move' ? promptMoveRequestSchema.safeParse(body) : undefined;
+        if (moveBody !== undefined && !moveBody.success) {
+          throw new Error2(ErrorCodes.REQUEST_INVALID, 'target_index is required');
+        }
+        const timingBody = parsed.action === 'timing' ? promptTimingRequestSchema.safeParse(body) : undefined;
+        if (timingBody !== undefined && !timingBody.success) {
+          throw new Error2(ErrorCodes.REQUEST_INVALID, 'append_timing is required');
+        }
+        const holdBody = parsed.action === 'hold' ? promptHoldRequestSchema.safeParse(body) : undefined;
+        if (holdBody !== undefined && !holdBody.success) {
+          throw new Error2(ErrorCodes.REQUEST_INVALID, 'held is required');
+        }
+        if (parsed.action === 'steer' && !isEmptyBody) {
+          throw new Error2(ErrorCodes.REQUEST_INVALID, 'Unexpected request body for steer.');
         }
         lease = await acquireSessionOperation(core, session_id, 'operation', undefined, { priority: 'interactive' });
         const session = requireSession(lease.handle, session_id);
@@ -1423,24 +1443,21 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
         pin = target?.pin;
         const agent = target?.agent ?? await ensureSessionAgent(core, session, agentId);
         const prompt = agent.accessor.get(IAgentPromptService);
-        const body = req.body;
         if (parsed.action === 'replace') {
-          if (body === undefined || !('content' in body)) {
-            throw new Error2(ErrorCodes.REQUEST_INVALID, 'replacement content is required');
-          }
+          const parsedReplace = replaceBody!.data!;
           const queued = prompt.list().pending.find((entry) => entry.id === parsed.id);
           if (queued === undefined) throw new Error2(ErrorCodes.PROMPT_NOT_FOUND, `prompt ${parsed.id} is not replaceable`);
-          if (body.expected_revision !== undefined && queued.revision !== body.expected_revision) {
+          if (parsedReplace.expected_revision !== undefined && queued.revision !== parsedReplace.expected_revision) {
             throw new Error2(ErrorCodes.REQUEST_INVALID, `prompt ${parsed.id} revision changed`, {
-              details: { expected_revision: body.expected_revision, current_revision: queued.revision },
+              details: { expected_revision: parsedReplace.expected_revision, current_revision: queued.revision },
             });
           }
           preparedMedia = await withReplyCloseSignal(reply, (signal) => prepareReplacementMedia(
-            core, session, agent, transcriptService, body.content, signal, queued.execution?.model,
+            core, session, agent, transcriptService, parsedReplace.content, signal, queued.execution?.model,
           ));
-          const handle = body.expected_revision === undefined
-            ? prompt.replace(parsed.id, contentToCoreParts(preparedMedia.content), body.replace_attachments)
-            : prompt.replace(parsed.id, contentToCoreParts(preparedMedia.content), body.replace_attachments, body.expected_revision);
+          const handle = parsedReplace.expected_revision === undefined
+            ? prompt.replace(parsed.id, contentToCoreParts(preparedMedia.content), parsedReplace.replace_attachments)
+            : prompt.replace(parsed.id, contentToCoreParts(preparedMedia.content), parsedReplace.replace_attachments, parsedReplace.expected_revision);
           replaced = true;
           const staging = preparedMedia;
           void Promise.race([handle.launched, handle.completion]).then(
@@ -1449,29 +1466,23 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
           );
           reply.send(okEnvelope(projectPromptHandle(handle, agentId), req.id));
         } else if (parsed.action === 'move') {
-          if (body === undefined || !('target_index' in body)) {
-            throw new Error2(ErrorCodes.REQUEST_INVALID, 'target_index is required');
-          }
-          prompt.move(parsed.id, body.target_index);
+          const parsedMove = moveBody!.data!;
+          prompt.move(parsed.id, parsedMove.target_index);
           reply.send(okEnvelope({
             moved: true,
             prompt_id: parsed.id,
-            target_index: body.target_index,
+            target_index: parsedMove.target_index,
             queued_prompt_ids: sharedQueueOrder(prompt.list()),
           }, req.id));
         } else if (parsed.action === 'timing') {
-          if (body === undefined || !('append_timing' in body)) {
-            throw new Error2(ErrorCodes.REQUEST_INVALID, 'append_timing is required');
-          }
-          const handle = prompt.changeTiming(parsed.id, body.append_timing, body.expected_revision);
+          const parsedTiming = timingBody!.data!;
+          const handle = prompt.changeTiming(parsed.id, parsedTiming.append_timing, parsedTiming.expected_revision);
           reply.send(okEnvelope(projectPromptHandle(handle, agentId), req.id));
         } else if (parsed.action === 'hold') {
-          if (body === undefined || !('held' in body)) {
-            throw new Error2(ErrorCodes.REQUEST_INVALID, 'held is required');
-          }
-          if (body.owner_id === undefined) prompt.setEditHold(parsed.id, body.held);
-          else prompt.setEditHold(parsed.id, body.held, body.owner_id);
-          reply.send(okEnvelope({ prompt_id: parsed.id, held: body.held }, req.id));
+          const parsedHold = holdBody!.data!;
+          if (parsedHold.owner_id === undefined) prompt.setEditHold(parsed.id, parsedHold.held);
+          else prompt.setEditHold(parsed.id, parsedHold.held, parsedHold.owner_id);
+          reply.send(okEnvelope({ prompt_id: parsed.id, held: parsedHold.held }, req.id));
         } else if (parsed.action === 'abort' || parsed.action === 'cancel') {
           if (parsed.action === 'cancel' || req.query.queued_only === 'true') {
             let aborted = await prompt.abortQueued(parsed.id);
