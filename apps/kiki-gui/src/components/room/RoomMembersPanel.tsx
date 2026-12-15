@@ -84,7 +84,7 @@ export function RoomMembersPanel({
   return (
     <aside data-room-members aria-label={t('room.members')}
       className="flex h-full min-h-0 flex-col bg-paper">
-      <div className="flex h-12 shrink-0 items-center gap-2 border-b border-hairline/70 px-4">
+      <div data-room-members-header className="flex h-12 shrink-0 items-center gap-2 border-b border-hairline/70 px-4">
         <h2 className="min-w-0 flex-1 truncate font-sans text-[16px] leading-6 font-bold text-ink">{t('room.members')}</h2>
         <span className="text-[12px] text-ink-faint tabular-nums">{room.members.length}</span>
         <button type="button" onClick={onClose} aria-label={t('room.close')} title={t('room.close')}

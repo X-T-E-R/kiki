@@ -157,7 +157,7 @@ function Card({ children }: { children: ReactNode }) {
     // Centered with auto margins, not `items-center`: when the card outgrows
     // the viewport (phone keyboard open over the manual form) the margins
     // collapse and the top stays scrollable instead of overflowing above it.
-    <div className="flex h-full overflow-y-auto bg-paper px-4 py-4">
+    <div data-connect-screen className="flex h-full overflow-y-auto bg-paper px-4 py-4">
       <div className="anim-enter m-auto w-full max-w-[420px]">
         <div className="rounded-2xl border border-hairline bg-panel shadow-[0_1px_2px_rgba(28,25,23,0.04),0_12px_32px_-16px_rgba(28,25,23,0.12)]">
           {children}

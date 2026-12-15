@@ -527,10 +527,19 @@ describe('WindowService and TrayService', () => {
       titleBarStyle: 'hidden',
       titleBarOverlay: { height: 48, color: '#f2efe8', symbolColor: '#1b1a17' },
     });
+    expect(resolveWindowChrome('win32', true)).toEqual({
+      titleBarStyle: 'hidden',
+      titleBarOverlay: { height: 48, color: '#13191c', symbolColor: '#eeeae2' },
+    });
+    expect(resolveWindowChrome('linux', false)).toEqual({
+      titleBarStyle: 'hidden',
+      titleBarOverlay: { height: 48, color: '#f2efe8', symbolColor: '#1b1a17' },
+    });
     expect(resolveWindowChrome('linux', true)).toEqual({
       titleBarStyle: 'hidden',
       titleBarOverlay: { height: 48, color: '#13191c', symbolColor: '#eeeae2' },
     });
+    expect(resolveWindowChrome('darwin', false)).toEqual({});
     expect(resolveWindowChrome('darwin', true)).toEqual({});
   });
 

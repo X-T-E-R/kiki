@@ -565,7 +565,9 @@ if (!singleInstanceLock) {
 
       if (windowChrome.titleBarOverlay !== undefined) {
         const publishFullScreen = () => {
-          win.webContents.send(IPC_EVENTS.windowFullScreen, win.isFullScreen());
+          if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+            win.webContents.send(IPC_EVENTS.windowFullScreen, win.isFullScreen());
+          }
         };
         win.on('enter-full-screen', publishFullScreen);
         win.on('leave-full-screen', publishFullScreen);
