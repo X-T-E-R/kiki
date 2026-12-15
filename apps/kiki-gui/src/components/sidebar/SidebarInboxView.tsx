@@ -29,7 +29,15 @@ const SPLIT_KEY = 'kiki.sidebar.inboxSplit';
 const SPLIT_MIN = 32;
 const SPLIT_MAX = 800;
 
+function readStoredSplit(): number | undefined {
+  const raw = spaceStorage.getItem(SPLIT_KEY);
+  if (raw === null) return undefined;
+  const stored = Number(raw);
+  return Number.isFinite(stored) && stored >= SPLIT_MIN && stored <= SPLIT_MAX ? stored : undefined;
+}
+
 export interface SidebarInboxViewProps {
+  readonly scopeId?: string;
   readonly inbox: UnifiedInboxModel;
   readonly activeConversationKey?: string;
   readonly showSpaceLabel: boolean;
@@ -50,6 +58,7 @@ export interface SidebarInboxViewProps {
 }
 
 export function SidebarInboxView({
+  scopeId,
   inbox,
   activeConversationKey,
   showSpaceLabel,
@@ -73,10 +82,15 @@ export function SidebarInboxView({
   const activeListRef = useRef<HTMLDivElement>(null);
   const activePaneRef = useRef<HTMLDivElement>(null);
   const activePaneId = useId();
-  const [split, setSplit] = useState<number | undefined>(() => {
-    const stored = Number(spaceStorage.getItem(SPLIT_KEY));
-    return stored >= SPLIT_MIN && stored <= SPLIT_MAX ? stored : undefined;
-  });
+  const [splitState, setSplitState] = useState<{
+    readonly scopeId: string | undefined;
+    readonly height: number | undefined;
+  }>(() => ({ scopeId, height: readStoredSplit() }));
+  const split = splitState.scopeId === scopeId ? splitState.height : readStoredSplit();
+  useEffect(() => {
+    if (splitState.scopeId === scopeId) return;
+    setSplitState({ scopeId, height: readStoredSplit() });
+  }, [scopeId, splitState.scopeId]);
   const hasDrawers = inbox.working.length > 0 || inbox.snoozed.length > 0 || inbox.archived.length > 0;
   const resizable = hasDrawers && inbox.active.length > 0;
   const resize = usePaneResize({
@@ -90,11 +104,11 @@ export function SidebarInboxView({
     }),
     onChange: (value, final) => {
       const height = Math.round(value);
-      setSplit(height);
+      setSplitState({ scopeId, height });
       if (final) spaceStorage.setItem(SPLIT_KEY, String(height));
     },
     onReset: () => {
-      setSplit(undefined);
+      setSplitState({ scopeId, height: undefined });
       spaceStorage.removeItem(SPLIT_KEY);
     },
   });
@@ -136,7 +150,7 @@ export function SidebarInboxView({
         const delta = event.key === 'ArrowDown' ? 1 : -1;
         setFocusedKey((current) => {
           const idx = current === undefined ? -1 : items.findIndex((item) => item.encodedKey === current);
-          if (idx === -1) return delta > 0 ? items[0]?.encodedKey : items[items.length - 1]?.encodedKey;
+          if (idx === -1) return delta > 0 ? items[0]?.encodedKey : items.at(-1)?.encodedKey;
           const nextIdx = Math.max(0, Math.min(items.length - 1, idx + delta));
           return items[nextIdx]?.encodedKey;
         });
