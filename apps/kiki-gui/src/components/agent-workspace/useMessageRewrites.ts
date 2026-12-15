@@ -2,7 +2,7 @@ import { createElement, useCallback, useEffect, useMemo, useRef, useState } from
 import { isUndoAnchorOrigin } from '@kiki/transcript';
 import { assistantMessageIdFromBlock, MAIN_AGENT_ID, type AssistantBlock, type SessionController, type SessionViewState, type UserBlock } from '@kiki/session-core/session';
 import type { SessionCursor } from '@kiki/session-core/transport';
-import { sessionActionErrorText } from '@kiki/session-core/commands';
+import { hasGoalPausedDetail, sessionActionErrorText } from '@kiki/session-core/commands';
 import {
   buildPromptContent,
   fileMentionFromPathMedia,
@@ -84,6 +84,20 @@ export function mainCompactedBlockIds(blocks: SessionViewState['blocks']): Reado
 
 export interface UseMessageRewritesOptions {
   readonly onRegenerateError?: (error: unknown) => void;
+  readonly sessionBusy?: boolean;
+}
+
+/** True when any session-wide work, pending interaction, or active goal requires stop-active-work confirmation. */
+export function isSessionRewriteBusy(state: SessionViewState, sessionBusy?: boolean): boolean {
+  if (sessionBusy === true) return true;
+  if (state.busy) return true;
+  if (state.pendingInteraction !== 'none') return true;
+  if (state.session?.busy === true) return true;
+  if (state.session?.executing === true || state.session?.main_turn_active === true) return true;
+  if (state.session?.pending_interaction !== undefined && state.session.pending_interaction !== 'none') return true;
+  if (state.tasks.some((task) => task.status === 'running')) return true;
+  if (state.goal?.status === 'active') return true;
+  return state.queuedPromptIds.length > 0;
 }
 
 export function useMessageRewrites(
@@ -109,8 +123,9 @@ export function useMessageRewritesWithClient(
 ) {
   const { t, locale } = useI18n();
   const onRegenerateError = options?.onRegenerateError;
-  const busyRef = useRef(state.busy);
-  busyRef.current = state.busy;
+  const sessionBusy = isSessionRewriteBusy(state, options?.sessionBusy);
+  const busyRef = useRef(sessionBusy);
+  busyRef.current = sessionBusy;
   const busyConfirmResolverRef = useRef<((confirmed: boolean) => void) | null>(null);
   const [busyConfirmAction, setBusyConfirmAction] = useState<'edit' | 'regenerate' | null>(null);
 
@@ -240,25 +255,32 @@ export function useMessageRewritesWithClient(
         const confirmed = await confirmBusyRewrite('edit');
         if (!confirmed) return false;
       }
-      const result = await controller.editMessage(block.userMessageId, {
-        agentId,
-        text,
-        content,
-        expectedCursor,
-        ...(stopActiveWork ? { stopActiveWork: true } : {}),
-      });
-      if (result?.goal_paused === true) {
-        pushToast({ tone: 'info', text: t('transcript.goalRemainsPausedNotice') });
+      try {
+        const result = await controller.editMessage(block.userMessageId, {
+          agentId,
+          text,
+          content,
+          expectedCursor,
+          ...(stopActiveWork ? { stopActiveWork: true } : {}),
+        });
+        if (result?.goal_paused === true) {
+          pushToast({ tone: 'info', text: t('transcript.goalRemainsPausedNotice') });
+        }
+        return true;
+      } catch (error: unknown) {
+        if (hasGoalPausedDetail(error)) {
+          pushToast({ tone: 'info', text: t('transcript.goalRemainsPausedNotice') });
+        }
+        throw error;
       }
-      return true;
     },
     [agentId, canRewrite, confirmBusyRewrite, controller, t],
   );
 
   const handleRegenerate = useCallback(
-    (block: AssistantBlock) => {
+    (block: AssistantBlock, targetMessageId?: string) => {
       if (controller === null || !canRewrite(block)) return;
-      const messageId = resolveAssistantMessageId(block);
+      const messageId = targetMessageId ?? resolveAssistantMessageId(block);
       if (messageId === undefined) {
         pushToast({ tone: 'error', text: t('error.messageActionUnavailable') });
         return;
@@ -280,6 +302,9 @@ export function useMessageRewritesWithClient(
           pushToast({ tone: 'info', text: t('transcript.goalRemainsPausedNotice') });
         }
       })().catch((error: unknown) => {
+        if (hasGoalPausedDetail(error)) {
+          pushToast({ tone: 'info', text: t('transcript.goalRemainsPausedNotice') });
+        }
         if (onRegenerateError !== undefined) {
           onRegenerateError(error);
           return;

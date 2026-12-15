@@ -224,6 +224,20 @@ function isCleanupBusyError(error: ApiError): boolean {
   );
 }
 
+/** True when an error's structured details report a system-paused goal that remains paused. */
+export function hasGoalPausedDetail(error: unknown): boolean {
+  const details = error instanceof ApiError
+    ? error.details
+    : typeof error === 'object' && error !== null && 'details' in error
+      ? (error as { readonly details?: unknown }).details
+      : undefined;
+  return (
+    typeof details === 'object' &&
+    details !== null &&
+    (details as { readonly goal_paused?: unknown }).goal_paused === true
+  );
+}
+
 /** Maps wire error codes to dictionary keys; null when there is no local copy. */
 export function sessionActionErrorKey(error: unknown): I18nKey | null {
   if (error instanceof ApiError) {

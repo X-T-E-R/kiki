@@ -13,11 +13,14 @@ import {
 import { describe, expect, it } from 'vitest';
 
 import { promptExecutionOverridesSchema } from '@kiki/protocol';
-import { assertSessionIdle, prepareExecutionOverrides } from '../../../src/services/messages/messageActions';
+import { assertCursor, assertSessionIdle, prepareExecutionOverrides } from '../../../src/services/messages/messageActions';
+import { sessionBusyReason } from '../../../src/services/messages/stopActiveWork';
+import type { SessionEventBroadcaster } from '../../../src/transport/ws/v1/sessionEventBroadcaster';
 
 interface BusyFixture {
   readonly turn?: boolean;
   readonly queued?: boolean;
+  readonly launching?: boolean;
   readonly background?: boolean;
   readonly compaction?: boolean;
   readonly pending?: boolean;
@@ -42,6 +45,7 @@ function fixture(options: BusyFixture): ISessionScopeHandle {
             list: () => ({
               active: undefined,
               pending: options.queued ? [{ id: 'prompt_1' }] : [],
+              launching: options.launching ? { id: 'prompt_launching' } : undefined,
             }),
           };
         }
@@ -98,6 +102,74 @@ describe('assertSessionIdle', () => {
 
   it('accepts a completely idle session', () => {
     expect(reasonOf({})).toBeUndefined();
+  });
+
+  it('preserves strict caller precedence over a launching-only prompt while stop_active_work still sees it', () => {
+    const pendingSession = fixture({ launching: true, pending: true });
+    expect(reasonOf({ launching: true, pending: true })).toBe('pending_interaction');
+    expect(sessionBusyReason(pendingSession, { includeLaunching: true })).toBe('queued_prompt');
+
+    const backgroundSession = fixture({ launching: true, background: true });
+    expect(reasonOf({ launching: true, background: true })).toBe('background_work');
+    expect(sessionBusyReason(backgroundSession, { includeLaunching: true })).toBe('queued_prompt');
+
+    const launchingOnly = fixture({ launching: true });
+    expect(reasonOf({ launching: true })).toBeUndefined();
+    expect(sessionBusyReason(launchingOnly, { includeLaunching: true })).toBe('queued_prompt');
+  });
+});
+
+describe('assertCursor busy advance', () => {
+  function mockBroadcaster(
+    currentSeq: number,
+    events: ReadonlyArray<{ readonly type: string }>,
+    resyncRequired = false,
+  ): SessionEventBroadcaster {
+    return {
+      getCursor: async () => ({ seq: currentSeq, epoch: 'epoch-1' }),
+      getBufferedSince: async () => ({
+        currentSeq,
+        epoch: 'epoch-1',
+        resyncRequired,
+        events: events.map((event, index) => ({
+          seq: index + 2,
+          envelope: { type: event.type, payload: {} },
+        })),
+      }),
+    } as unknown as SessionEventBroadcaster;
+  }
+
+  it('allows ordinary busy progress events when replay is contiguous', async () => {
+    const broadcaster = mockBroadcaster(3, [{ type: 'turn.started' }, { type: 'assistant.delta' }]);
+    await expect(assertCursor(broadcaster, 's1', { seq: 1, epoch: 'epoch-1' }, undefined, true)).resolves.toBeUndefined();
+  });
+
+  it.each([
+    'event.session.history_rewritten',
+    'context.undo',
+    'context.undone',
+    'context.clear',
+    'context.spliced',
+    'context.apply_compaction',
+    'full_compaction.complete',
+    'agent.branch_sealed',
+  ])('rejects intervening %s with session.cursor_mismatch', async (eventType) => {
+    const broadcaster = mockBroadcaster(2, [{ type: eventType }]);
+    await expect(assertCursor(broadcaster, 's1', { seq: 1, epoch: 'epoch-1' }, undefined, true)).rejects.toMatchObject({
+      code: 'session.cursor_mismatch',
+    });
+  });
+
+  it('rejects evicted or incomplete replay ranges with session.cursor_mismatch', async () => {
+    const evicted = mockBroadcaster(3, [{ type: 'turn.started' }, { type: 'assistant.delta' }], true);
+    await expect(assertCursor(evicted, 's1', { seq: 1, epoch: 'epoch-1' }, undefined, true)).rejects.toMatchObject({
+      code: 'session.cursor_mismatch',
+    });
+
+    const gapped = mockBroadcaster(4, [{ type: 'turn.started' }]);
+    await expect(assertCursor(gapped, 's1', { seq: 1, epoch: 'epoch-1' }, undefined, true)).rejects.toMatchObject({
+      code: 'session.cursor_mismatch',
+    });
   });
 });
 

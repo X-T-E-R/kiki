@@ -15,6 +15,7 @@ import {
   type ActivitySummary,
   type AgentForest,
   type Block,
+  type LatestRegeneratableAssistantTarget,
   type MessageBlock,
   type NoticeBlock,
   type SessionViewState,
@@ -59,6 +60,7 @@ export interface TranscriptProcessRowProps {
   forest?: AgentForest;
   rowActions?: unknown;
   latestFinalAssistantId?: string;
+  latestRegeneratableTarget?: LatestRegeneratableAssistantTarget;
   annotations?: readonly TimelineAnnotation[];
   executionBadge?: TurnExecutionInfo;
   stoppedTailTurnId?: string;
@@ -106,6 +108,7 @@ export interface TranscriptMessageRowProps {
   blockOrder: ReadonlyMap<string, number>;
   rowActions?: unknown;
   latestFinalAssistantId?: string;
+  latestRegeneratableTarget?: LatestRegeneratableAssistantTarget;
   forkableAssistantIds: ReadonlySet<string>;
   superseded?: boolean;
   quietSettledErrors?: boolean;
@@ -148,6 +151,7 @@ export interface TranscriptRowDispatcherSharedProps<TRowActions> {
   readonly forest: AgentForest | undefined;
   readonly rowActions: TRowActions | undefined;
   readonly latestFinalAssistantId: string | undefined;
+  readonly latestRegeneratableTarget?: LatestRegeneratableAssistantTarget;
   readonly stoppedTailTurnId: string | undefined;
   readonly failedTailTurnId: string | undefined;
   readonly subagentFormOverrides: ReadonlyMap<string, SubagentCardForm>;
@@ -394,6 +398,42 @@ export function rowLatestFinalAssistantEqual(
   return true;
 }
 
+export function rowLatestRegeneratableTargetEqual(
+  node: TranscriptVirtualNode | undefined,
+  prevTarget: LatestRegeneratableAssistantTarget | undefined,
+  nextTarget: LatestRegeneratableAssistantTarget | undefined,
+): boolean {
+  if (
+    prevTarget === nextTarget ||
+    (prevTarget !== undefined &&
+      nextTarget !== undefined &&
+      prevTarget.blockId === nextTarget.blockId &&
+      prevTarget.messageId === nextTarget.messageId &&
+      prevTarget.isLiveTurn === nextTarget.isLiveTurn) ||
+    node === undefined
+  ) {
+    return true;
+  }
+  if (node.kind === 'history-fold-member') {
+    return rowLatestRegeneratableTargetEqual(node.member, prevTarget, nextTarget);
+  }
+  const blockId =
+    node.kind === 'assistant'
+      ? node.id
+      : node.kind === 'message' && node.sourceBlock !== undefined
+        ? node.sourceBlock.id
+        : undefined;
+  if (blockId === undefined) return true;
+  const prevMatch = prevTarget?.blockId === blockId;
+  const nextMatch = nextTarget?.blockId === blockId;
+  if (!prevMatch && !nextMatch) return true;
+  return (
+    prevMatch === nextMatch &&
+    prevTarget?.messageId === nextTarget?.messageId &&
+    prevTarget?.isLiveTurn === nextTarget?.isLiveTurn
+  );
+}
+
 export function rowStoppedTailTurnEqual(
   node: TranscriptVirtualNode | undefined,
   prevTurnId: string | undefined,
@@ -636,6 +676,7 @@ function sameDispatchedSharedForNode<TRowActions>(
     rowForestEqual(node, prev.forest, next.forest) &&
     prev.rowActions === next.rowActions &&
     rowLatestFinalAssistantEqual(node, prev.latestFinalAssistantId, next.latestFinalAssistantId) &&
+    rowLatestRegeneratableTargetEqual(node, prev.latestRegeneratableTarget, next.latestRegeneratableTarget) &&
     rowStoppedTailTurnEqual(node, prev.stoppedTailTurnId, next.stoppedTailTurnId) &&
     rowFailedTailTurnEqual(node, prev.failedTailTurnId, next.failedTailTurnId) &&
     rowSubagentFormOverridesEqual(node, prev.subagentFormOverrides, next.subagentFormOverrides) &&
@@ -714,6 +755,7 @@ function DispatchedTranscriptRowBodyInner<TRowActions>({
             blockOrder={shared.blockOrder}
             rowActions={shared.readOnly ? undefined : shared.rowActions}
             latestFinalAssistantId={shared.latestFinalAssistantId}
+            latestRegeneratableTarget={shared.latestRegeneratableTarget}
             forkableAssistantIds={shared.forkableAssistantIds}
             superseded={nodeSuperseded}
             quietSettledErrors={shared.quietSettledErrors}
@@ -745,6 +787,7 @@ function DispatchedTranscriptRowBodyInner<TRowActions>({
             forest={shared.forest}
             rowActions={shared.rowActions}
             latestFinalAssistantId={shared.latestFinalAssistantId}
+            latestRegeneratableTarget={shared.latestRegeneratableTarget}
             executionBadge={executionBadge}
             stoppedTailTurnId={
               (node.kind === 'assistant' || (node.kind === 'history-fold-member' && node.member.kind === 'assistant'))

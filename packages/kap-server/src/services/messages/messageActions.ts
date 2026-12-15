@@ -47,6 +47,7 @@ import {
   resumePausedGoalIfUnchanged,
   sessionBusyReason,
   stopActiveWorkAndAcquireIdleLease,
+  withStopActiveWorkGate,
   type PausedGoalSnapshot,
 } from './stopActiveWork';
 
@@ -96,8 +97,14 @@ interface PendingRewriteReconcile {
   resyncBroadcast: boolean;
 }
 
+interface InFlightMessageAction {
+  readonly fingerprint: string;
+  readonly promise: Promise<MessageActionResult>;
+}
+
 const pendingRewriteReconciles = new WeakMap<Scope, Map<string, PendingRewriteReconcile>>();
 const goalPausedOperations = new WeakMap<Scope, Set<string>>();
+const inFlightMessageActions = new WeakMap<Scope, Map<string, InFlightMessageAction>>();
 const pendingRewriteLifecycleScopes = new WeakSet<Scope>();
 
 function reconcileKey(sessionId: string, agentId: string, operationId: string): string {
@@ -121,6 +128,12 @@ function ensureRewriteLifecycleCleanup(core: Scope): void {
         if (key.startsWith(prefix)) goalPaused.delete(key);
       }
     }
+    const inFlight = inFlightMessageActions.get(core);
+    if (inFlight !== undefined) {
+      for (const key of inFlight.keys()) {
+        if (key.startsWith(prefix)) inFlight.delete(key);
+      }
+    }
   }));
 }
 
@@ -142,6 +155,16 @@ function getGoalPausedOperationSet(core: Scope): Set<string> {
     goalPausedOperations.set(core, set);
   }
   return set;
+}
+
+function getInFlightMessageActionMap(core: Scope): Map<string, InFlightMessageAction> {
+  ensureRewriteLifecycleCleanup(core);
+  let map = inFlightMessageActions.get(core);
+  if (map === undefined) {
+    map = new Map();
+    inFlightMessageActions.set(core, map);
+  }
+  return map;
 }
 
 async function completePostCommitReconcile(
@@ -207,10 +230,18 @@ export async function replayMessageOperation(
   action: 'edit_resend' | 'regenerate' = 'edit_resend',
 ): Promise<MessageActionResult | undefined> {
   if (body.operation_id === undefined) return undefined;
-  const prompt = agent.accessor.get(IAgentPromptService);
-  const receipt = await promptRetryFor(prompt).lookup(body.operation_id, actionFingerprint(action, targetMessageId, body));
-  if (receipt === undefined) return undefined;
+  const fingerprint = actionFingerprint(action, targetMessageId, body);
   const key = reconcileKey(session.id, agent.id, body.operation_id);
+  const inFlight = inFlightMessageActions.get(deps.core)?.get(key);
+  if (inFlight !== undefined) {
+    if (inFlight.fingerprint !== fingerprint) {
+      throw new Error2(ErrorCodes.PROMPT_ID_CONFLICT, 'This operation ID belongs to a different request.');
+    }
+    return inFlight.promise;
+  }
+  const prompt = agent.accessor.get(IAgentPromptService);
+  const receipt = await promptRetryFor(prompt).lookup(body.operation_id, fingerprint);
+  if (receipt === undefined) return undefined;
   if (pendingRewriteReconciles.get(deps.core)?.has(key) === true) {
     const lease = await session.accessor.get(ISessionHistoryMutationService).acquire();
     try {
@@ -236,7 +267,14 @@ async function rewriteMessage(
   const fingerprint = actionFingerprint(action, targetMessageId, body);
   const prompt = agent.accessor.get(IAgentPromptService);
   const key = reconcileKey(session.id, agent.id, id);
-  return promptRetryFor(prompt).run(id, fingerprint, async () => {
+  const existingInFlight = inFlightMessageActions.get(deps.core)?.get(key);
+  if (existingInFlight !== undefined) {
+    if (existingInFlight.fingerprint !== fingerprint) {
+      throw new Error2(ErrorCodes.PROMPT_ID_CONFLICT, 'This operation ID belongs to a different request.');
+    }
+    return existingInFlight.promise;
+  }
+  const runPromise = promptRetryFor(prompt).run(id, fingerprint, async () => {
     const receipt = await promptRetryFor(prompt).lookup(id, fingerprint);
     if (receipt !== undefined) {
       if (pendingRewriteReconciles.get(deps.core)?.has(key) === true) {
@@ -254,21 +292,24 @@ async function rewriteMessage(
     await ensurePromptAuthReady(session, agent.accessor, body);
     const branch = agent.id !== MAIN_AGENT_ID;
     const stopActiveWork = body.stop_active_work === true;
+    const validateBusyCursor = () =>
+      assertCursor(deps.broadcaster, session.id, body.expected_cursor, branch ? agent.id : undefined, true);
     let lease: (SessionHistoryMutationLease & { dispose(): void }) | undefined;
     let pausedGoal: PausedGoalSnapshot | undefined;
-    try {
+    const commitRewrite = async (): Promise<{ readonly handle: PromptHandle; readonly accepted: PromptRetryReceipt }> => {
       if (stopActiveWork) {
-        await assertCursor(deps.broadcaster, session.id, body.expected_cursor, branch ? agent.id : undefined, true);
-        if (sessionBusyReason(session) !== undefined) {
-          const stopped = await stopActiveWorkAndAcquireIdleLease(session);
+        await validateBusyCursor();
+        if (sessionBusyReason(session, { includeLaunching: true }) !== undefined) {
+          const stopped = await stopActiveWorkAndAcquireIdleLease(session, { validateCursor: validateBusyCursor });
           lease = stopped.lease;
           pausedGoal = stopped.pausedGoal;
         } else {
           lease = await session.accessor.get(ISessionHistoryMutationService).acquire();
-          if (sessionBusyReason(session) !== undefined) {
+          await validateBusyCursor();
+          if (sessionBusyReason(session, { includeLaunching: true }) !== undefined) {
             lease.dispose();
             lease = undefined;
-            const stopped = await stopActiveWorkAndAcquireIdleLease(session);
+            const stopped = await stopActiveWorkAndAcquireIdleLease(session, { validateCursor: validateBusyCursor });
             lease = stopped.lease;
             pausedGoal = stopped.pausedGoal;
           }
@@ -333,11 +374,17 @@ async function rewriteMessage(
       if (accepted === undefined) throw new Error2(ErrorCodes.INTERNAL, 'History rewrite receipt is missing.');
       lease.dispose();
       lease = undefined;
+      return { handle, accepted };
+    };
+    try {
+      const committed = stopActiveWork
+        ? await withStopActiveWorkGate(session, commitRewrite)
+        : await commitRewrite();
       const goalPaused = await resumePausedGoalIfUnchanged(session, pausedGoal);
       if (goalPaused) {
         getGoalPausedOperationSet(deps.core).add(key);
       }
-      const normalized = normalizeRewriteHandle(prompt, id, handle, accepted);
+      const normalized = normalizeRewriteHandle(prompt, id, committed.handle, committed.accepted);
       return goalPaused ? { handle: normalized, goalPaused: true } : { handle: normalized };
     } catch (error) {
       lease?.dispose();
@@ -351,6 +398,15 @@ async function rewriteMessage(
       lease?.dispose();
     }
   });
+  const inFlightMap = getInFlightMessageActionMap(deps.core);
+  inFlightMap.set(key, { fingerprint, promise: runPromise });
+  try {
+    return await runPromise;
+  } finally {
+    if (inFlightMap.get(key)?.promise === runPromise) {
+      inFlightMap.delete(key);
+    }
+  }
 }
 
 async function replayHandle(prompt: IAgentPromptService, id: string, receipt: PromptRetryReceipt): Promise<PromptHandle> {
@@ -636,10 +692,21 @@ function isBranchRestore(replay: BufferedSinceResult, since: number, branchId: s
   return creations === 1;
 }
 
+const BUSY_CURSOR_FORBIDDEN_EVENT_TYPES = new Set<string>([
+  'event.session.history_rewritten',
+  'context.undo',
+  'context.undone',
+  'context.clear',
+  'context.spliced',
+  'context.apply_compaction',
+  'full_compaction.complete',
+  'agent.branch_sealed',
+]);
+
 function isBusyCursorAdvance(replay: BufferedSinceResult, since: number): boolean {
   if (replay.resyncRequired || replay.events.length !== replay.currentSeq - since) return false;
   for (const { envelope } of replay.events) {
-    if (envelope.type === 'event.session.history_rewritten') return false;
+    if (BUSY_CURSOR_FORBIDDEN_EVENT_TYPES.has(envelope.type)) return false;
   }
   return true;
 }

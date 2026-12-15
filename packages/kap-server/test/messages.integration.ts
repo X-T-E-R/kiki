@@ -33,6 +33,7 @@ import {
   ISessionContext,
   ISessionActivityView,
   ISessionExecutionControl,
+  ISessionHistoryMutationService,
   ISessionToolPolicy,
   IThreadCommunicationService,
   IThreadCreateTool,
@@ -3015,5 +3016,166 @@ describe('server-v2 /api/sessions/{sid}/messages', () => {
     expect(replayed.code, JSON.stringify(replayed)).toBe(0);
     expect(replayed.data.prompt_id).toBe(failedResume.data.prompt_id);
     expect(replayed.data.goal_paused).toBe(true);
+  });
+
+  it('rejects a competing stop_active_work edit with cursor_mismatch without cancelling the winner', async () => {
+    const { id, main, submitted } = await createTerminalPrompt('competing stop_active_work seed');
+    const prompts = main.accessor.get(IAgentPromptService);
+
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => { markStarted = resolve; });
+    modelRequestMode = 'pending';
+    modelRequestStarted = markStarted;
+
+    const active = await prompts.enqueue({
+      id: 'competing-active-turn',
+      message: { role: 'user', content: [{ type: 'text', text: 'in-flight turn before race' }], toolCalls: [], origin: { kind: 'user' } },
+    });
+    await started;
+
+    const expectedCursor = await cursor(id);
+    modelRequestMode = 'complete';
+    modelRequestStarted = undefined;
+
+    const [first, second] = await Promise.all([
+      postJson<PromptWire>(`/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`, {
+        operation_id: 'op-competing-stop-a',
+        content: [{ type: 'text', text: 'winner rewrite A' }],
+        expected_cursor: expectedCursor,
+        stop_active_work: true,
+      }),
+      postJson<PromptWire>(`/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`, {
+        operation_id: 'op-competing-stop-b',
+        content: [{ type: 'text', text: 'loser rewrite B' }],
+        expected_cursor: expectedCursor,
+        stop_active_work: true,
+      }),
+    ]);
+
+    const outcomes = [first, second];
+    const winners = outcomes.filter((outcome) => outcome.code === 0);
+    const losers = outcomes.filter((outcome) => outcome.code !== 0);
+    expect(winners).toHaveLength(1);
+    expect(losers).toHaveLength(1);
+    expect(losers[0]!.code).toBe(40937);
+
+    await Promise.allSettled([active.completion]);
+    await waitForTerminal(main);
+
+    const winnerPrompt = prompts.lookup(winners[0]!.data.prompt_id);
+    expect(winnerPrompt?.terminal?.result?.type).toBe('completed');
+    const expectedText = winners[0] === first ? 'winner rewrite A' : 'loser rewrite B';
+    const undoRecords = (await readMainWireRecords(main)).filter((record) => record.type === 'context.undo');
+    expect(undoRecords).toHaveLength(1);
+    const texts = main.accessor.get(IAgentContextMemoryService).get()
+      .filter((message) => isUndoAnchor(message))
+      .map((message) => message.content.filter((part) => part.type === 'text').map((part) => part.text).join(''));
+    expect(texts).toEqual([expectedText]);
+  });
+
+  it('does not admit the history lease early when wire.flush times out or rejects during cleanup', async () => {
+    const { id, main, submitted } = await createTerminalPrompt('flush gate seed');
+    const session = getLiveSessionById(server!.core.accessor, id)!;
+    const interactions = session.accessor.get(ISessionInteractionService);
+    const wire = main.accessor.get(IWireService);
+    const historyMutation = session.accessor.get(ISessionHistoryMutationService);
+
+    interactions.enqueue({ kind: 'question', payload: { questions: [] } });
+    const expectedCursor1 = await cursor(id);
+    const acquireSpy = vi.spyOn(historyMutation, 'acquire');
+    let releaseSlowFlush!: () => void;
+    const slowFlush = new Promise<void>((resolve) => { releaseSlowFlush = resolve; });
+    const slowFlushSpy = vi.spyOn(wire, 'flush').mockReturnValueOnce(slowFlush);
+    const previousTimeout = setStopActiveWorkTimeoutForTesting(90);
+    try {
+      const timedOut = await postJson(`/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`, {
+        content: [{ type: 'text', text: 'must not commit on slow flush' }],
+        expected_cursor: expectedCursor1,
+        stop_active_work: true,
+      });
+      expect(timedOut.code).toBe(40901);
+      expect(timedOut.details).toMatchObject({ cleanup: true });
+      expect(acquireSpy).not.toHaveBeenCalled();
+      expect((await readMainWireRecords(main)).some((record) => record.type === 'context.undo')).toBe(false);
+    } finally {
+      setStopActiveWorkTimeoutForTesting(previousTimeout);
+      releaseSlowFlush();
+      slowFlushSpy.mockRestore();
+      acquireSpy.mockRestore();
+    }
+
+    interactions.enqueue({ kind: 'question', payload: { questions: [] } });
+    const expectedCursor2 = await cursor(id);
+    const acquireRejectSpy = vi.spyOn(historyMutation, 'acquire');
+    const rejectFlushSpy = vi.spyOn(wire, 'flush').mockRejectedValueOnce(new Error('wire disk flush failed'));
+    try {
+      const failed = await postJson(`/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`, {
+        content: [{ type: 'text', text: 'must not commit on flush rejection' }],
+        expected_cursor: expectedCursor2,
+        stop_active_work: true,
+      });
+      expect(failed.code).not.toBe(0);
+      expect(acquireRejectSpy).not.toHaveBeenCalled();
+      expect((await readMainWireRecords(main)).some((record) => record.type === 'context.undo')).toBe(false);
+    } finally {
+      rejectFlushSpy.mockRestore();
+      acquireRejectSpy.mockRestore();
+    }
+  });
+
+  it('joins concurrent same-operation_id retries to the full goal_paused outcome while resumeGoal is in flight', async () => {
+    const { id, main, submitted } = await createTerminalPrompt('concurrent retry goal seed');
+    const goalService = main.accessor.get(IAgentGoalService);
+    await goalService.createGoal({ objective: 'Keep retry goal_paused consistent' }, 'user');
+
+    let markResumeEntered!: () => void;
+    let releaseResume!: () => void;
+    const resumeEntered = new Promise<void>((resolve) => { markResumeEntered = resolve; });
+    const resumeGate = new Promise<void>((resolve) => { releaseResume = resolve; });
+    const resumeSpy = vi.spyOn(goalService, 'resumeGoal').mockImplementationOnce(async () => {
+      markResumeEntered();
+      await resumeGate;
+      throw new Error('deferred goal resume failure');
+    });
+
+    const payload = {
+      operation_id: 'op-retry-joins-goal-paused',
+      content: [{ type: 'text', text: 'replacement kept across concurrent retry' }],
+      expected_cursor: await cursor(id),
+      stop_active_work: true,
+    };
+
+    const ownerPromise = postJson<PromptWire>(
+      `/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`,
+      payload,
+    );
+    await resumeEntered;
+
+    const retryPromise = postJson<PromptWire>(
+      `/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`,
+      payload,
+    );
+    const conflictPromise = postJson<null>(
+      `/api/sessions/${id}/messages/${submitted.data.user_message_id}:edit`,
+      {
+        ...payload,
+        content: [{ type: 'text', text: 'conflicting payload same op id' }],
+      },
+    );
+
+    const conflict = await conflictPromise;
+    expect(conflict.code).toBe(40938);
+
+    releaseResume();
+    const [owner, retry] = await Promise.all([ownerPromise, retryPromise]);
+    resumeSpy.mockRestore();
+
+    expect(owner.code, JSON.stringify(owner)).toBe(0);
+    expect(retry.code, JSON.stringify(retry)).toBe(0);
+    expect(retry.data.prompt_id).toBe(owner.data.prompt_id);
+    expect(owner.data.goal_paused).toBe(true);
+    expect(retry.data.goal_paused).toBe(true);
+
+    await waitForTerminal(main);
   });
 });

@@ -5480,6 +5480,71 @@ export function latestFinalAssistantBlockId(
   return undefined;
 }
 
+export interface LatestRegeneratableAssistantTarget {
+  readonly blockId: string;
+  readonly messageId?: string;
+  readonly isLiveTurn: boolean;
+}
+
+export function latestRegeneratableAssistantTarget(
+  blocks: readonly Block[],
+  options: { readonly busy?: boolean; readonly liveTurnId?: string; readonly incompleteTurnIds?: readonly string[] } = {},
+): LatestRegeneratableAssistantTarget | undefined {
+  const settledId = latestFinalAssistantBlockId(blocks, options);
+  if (settledId !== undefined) {
+    return { blockId: settledId, isLiveTurn: false };
+  }
+  const latestBlock = blocks.findLast((block) => blockTurnId(block) !== undefined);
+  const latestTurn = latestBlock === undefined ? undefined : blockTurnId(latestBlock);
+  const runningTurn = normalizeTurnId(options.liveTurnId ?? (options.busy ? latestTurn : undefined));
+  if (runningTurn === undefined && !options.busy) return undefined;
+  const excluded = new Set((options.incompleteTurnIds ?? []).map(normalizeTurnId));
+  if (runningTurn !== undefined && excluded.has(runningTurn)) return undefined;
+
+  let liveAssistant: AssistantBlock | undefined;
+  for (let index = blocks.length - 1; index >= 0; index -= 1) {
+    const block = blocks[index]!;
+    if (block.kind === 'notice' && block.compactionPhase === 'completed') break;
+    const turnId = normalizeTurnId(blockTurnId(block));
+    if (runningTurn !== undefined) {
+      if (turnId !== undefined && turnId !== runningTurn) {
+        if (liveAssistant !== undefined) break;
+        continue;
+      }
+      if (turnId === undefined) continue;
+    } else if (turnId !== undefined) {
+      break;
+    }
+    if (block.kind === 'assistant' && liveAssistant === undefined) {
+      liveAssistant = block;
+      continue;
+    }
+    if (block.kind === 'user') {
+      if (
+        block.promptStatus === undefined &&
+        block.steerStatus === undefined &&
+        block.optimisticStatus === undefined &&
+        (block.promptOutcome === undefined || (block.promptOutcome.inHistory ?? block.promptOutcome.delivered)) &&
+        isUndoAnchorOrigin(block.sourceOrigin)
+      ) {
+        if (
+          liveAssistant !== undefined &&
+          typeof block.userMessageId === 'string' &&
+          block.userMessageId.length > 0
+        ) {
+          return {
+            blockId: liveAssistant.id,
+            messageId: block.userMessageId,
+            isLiveTurn: true,
+          };
+        }
+        return undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
 export function settledFinalAssistantBlockIds(
   blocks: readonly Block[],
   options: { readonly busy?: boolean; readonly liveTurnId?: string; readonly incompleteTurnIds?: readonly string[] } = {},

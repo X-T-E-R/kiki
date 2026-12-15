@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { shiftTextPresentation, type TextPresentation } from '@kiki/transcript';
-import { sessionActionErrorText } from '@kiki/session-core/commands';
+import { hasGoalPausedDetail, sessionActionErrorText } from '@kiki/session-core/commands';
 import { API_CODES, type SessionCursor } from '@kiki/session-core/transport';
 import type { UserBlock } from '@kiki/session-core/session';
 import {
@@ -211,6 +211,7 @@ function UserMessageEditor({
   const [loading, setLoading] = useState(loadAttachments !== undefined);
   const [loadError, setLoadError] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submitGoalPaused, setSubmitGoalPaused] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [cursorMismatchKey, setCursorMismatchKey] = useState<string | null>(null);
@@ -495,6 +496,7 @@ function UserMessageEditor({
           persistDraft(nextValue, attachmentsRef.current, removedDetailIdsRef.current, removedAttachmentsRef.current);
           if (mountedRef.current) {
             setSubmitError(null);
+            setSubmitGoalPaused(false);
             setText(nextValue);
           }
         }}
@@ -509,6 +511,7 @@ function UserMessageEditor({
         onSend={async (body, media, options) => {
           setSubmitting(true);
           setSubmitError(null);
+          setSubmitGoalPaused(false);
           const submittedCursor = baselineRef.current.cursor;
           try {
             const submitted = await onSubmit(body, media, options?.presentation, submittedCursor);
@@ -523,6 +526,7 @@ function UserMessageEditor({
                 setCursorMismatchKey(cursorKey(submittedCursor));
               }
               setSubmitError(sessionActionErrorText(locale, error));
+              setSubmitGoalPaused(hasGoalPausedDetail(error));
             }
           } finally {
             if (mountedRef.current) setSubmitting(false);
@@ -603,11 +607,21 @@ function UserMessageEditor({
           data-edit-error
           className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-danger/30 bg-danger/[0.06] px-2.5 py-1.5 text-[11.5px] text-danger"
         >
-          <span className="min-w-0 flex-1">{t('action.editFailed', { detail: submitError })}</span>
+          <span className="min-w-0 flex-1">
+            <span>{t('action.editFailed', { detail: submitError })}</span>
+            {submitGoalPaused ? (
+              <span data-edit-goal-paused className="mt-1 block text-ink-soft">
+                {t('transcript.goalRemainsPausedNotice')}
+              </span>
+            ) : null}
+          </span>
           <button
             type="button"
             data-edit-error-dismiss
-            onClick={() => { setSubmitError(null); }}
+            onClick={() => {
+              setSubmitError(null);
+              setSubmitGoalPaused(false);
+            }}
             className="shrink-0 cursor-pointer font-normal text-danger/80 underline-offset-2 hover:text-danger hover:underline"
           >
             {t('transcript.editErrorDismiss')}

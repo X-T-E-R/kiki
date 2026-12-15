@@ -4,6 +4,7 @@ import type { Session } from '@kiki/protocol';
 import { API_CODES, ApiError } from '../transport';
 import {
   forkSession,
+  hasGoalPausedDetail,
   promoteAgentToThread,
   sessionActionErrorKey,
   type SessionActionClient,
@@ -169,5 +170,19 @@ describe('sessionActions retry-idempotent creation_id', () => {
       },
     });
     expect(sessionActionErrorKey(regularBusy)).toBe('error.sessionBusy');
+    expect(hasGoalPausedDetail(cleanupErr)).toBe(false);
+
+    const cleanupGoalPaused = new ApiError({
+      code: API_CODES.SESSION_BUSY,
+      msg: 'cleanup timed out',
+      data: null,
+      details: {
+        reason: 'active_turn',
+        cleanup: true,
+        goal_paused: true,
+      },
+    });
+    expect(sessionActionErrorKey(cleanupGoalPaused)).toBe('error.sessionBusyCleanup');
+    expect(hasGoalPausedDetail(cleanupGoalPaused)).toBe(true);
   });
 });

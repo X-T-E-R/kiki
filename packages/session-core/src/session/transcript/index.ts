@@ -75,6 +75,7 @@ export {
   assistantMessageIdFromBlockId,
   EARLIER_PROMPT_OUTCOMES_ID,
   latestFinalAssistantBlockId,
+  latestRegeneratableAssistantTarget,
   settledFinalAssistantBlockIds,
   mergeResponseThinking,
   overlaySnapshotSubagentFields,
@@ -83,6 +84,7 @@ export {
   snapshotSubagentAgentId,
   turnExecutionFromItem,
   type AgentTranscriptProjectionSource,
+  type LatestRegeneratableAssistantTarget,
 } from './project';
 export {
   MAIN_AGENT_ID,

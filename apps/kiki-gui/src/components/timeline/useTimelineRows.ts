@@ -32,6 +32,7 @@ import {
   isRoomUserBlock,
   isStandaloneCommTool,
   latestFinalAssistantBlockId,
+  latestRegeneratableAssistantTarget,
   latestTurnId,
   latestUnresolvedCompactionId,
   MAIN_AGENT_ID,
@@ -43,6 +44,7 @@ import {
   turnReplyGap,
   type ActivitySummary,
   type AgentForest,
+  type LatestRegeneratableAssistantTarget,
   type Block,
   type DisplayNode,
   type HistoryFold,
@@ -1567,6 +1569,7 @@ export interface TimelineRowsResult {
   readonly streamingNow: boolean;
   readonly showTurnStatus: boolean;
   readonly latestFinalAssistantId: string | undefined;
+  readonly latestRegeneratableTarget: LatestRegeneratableAssistantTarget | undefined;
   readonly forkableAssistantIds: ReadonlySet<string>;
   readonly executionBadges: ReadonlyMap<string, TurnExecutionInfo>;
   readonly virtualNodes: readonly TranscriptVirtualNode[];
@@ -2183,6 +2186,26 @@ export function useTimelineRows({
     liveTurnId: runningTurnId,
     incompleteTurnIds: state.incompleteTurnIds,
   }), [blocks, turnBusy, runningTurnId, state.incompleteTurnIds]);
+  const latestRegeneratableTargetRef = useRef<LatestRegeneratableAssistantTarget | undefined>(undefined);
+  const latestRegeneratableTarget = useMemo(() => {
+    const next = latestRegeneratableAssistantTarget(blocks, {
+      busy: turnBusy,
+      liveTurnId: runningTurnId,
+      incompleteTurnIds: state.incompleteTurnIds,
+    });
+    const prev = latestRegeneratableTargetRef.current;
+    if (
+      prev !== undefined &&
+      next !== undefined &&
+      prev.blockId === next.blockId &&
+      prev.messageId === next.messageId &&
+      prev.isLiveTurn === next.isLiveTurn
+    ) {
+      return prev;
+    }
+    latestRegeneratableTargetRef.current = next;
+    return next;
+  }, [blocks, turnBusy, runningTurnId, state.incompleteTurnIds]);
   const forkableAssistantIds = useStableStringSet(() => settledFinalAssistantBlockIds(blocks, {
     busy: turnBusy,
     liveTurnId: runningTurnId,
@@ -2308,6 +2331,7 @@ export function useTimelineRows({
     streamingNow,
     showTurnStatus,
     latestFinalAssistantId,
+    latestRegeneratableTarget,
     forkableAssistantIds,
     executionBadges,
     virtualNodes,

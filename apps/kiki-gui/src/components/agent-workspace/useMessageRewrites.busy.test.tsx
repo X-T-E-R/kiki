@@ -24,6 +24,7 @@ import { ConnectionScope, type ConnectionValue } from '../../state/connection';
 import { composerInput, setComposerInputValue } from '../composerInputTestUtils';
 import { EditUserRow } from '../message/EditUserRow';
 import { clearAllMessageEditDraftsForTests } from '../message/editDraftStore';
+import { Transcript } from '../Transcript';
 import { TranscriptEditingProvider } from '../timeline/useTimelineRows';
 import { TranscriptDetailProvider } from '../transcriptDetail';
 import { useMessageRewritesWithClient } from './useMessageRewrites';
@@ -71,9 +72,10 @@ interface HarnessProps {
   readonly controller: SessionController;
   readonly state: SessionViewState;
   readonly initialEditing?: boolean;
+  readonly sessionBusy?: boolean;
 }
 
-function BusyRewriteHarness({ controller, state, initialEditing = false }: HarnessProps) {
+function BusyRewriteHarness({ controller, state, initialEditing = false, sessionBusy }: HarnessProps) {
   const [editing, setEditing] = useState(initialEditing);
   const { rowActions, rewriteConfirmDialog } = useMessageRewritesWithClient(
     controller,
@@ -82,6 +84,7 @@ function BusyRewriteHarness({ controller, state, initialEditing = false }: Harne
     state,
     undefined,
     true,
+    sessionBusy === undefined ? undefined : { sessionBusy },
   );
   return (
     <TranscriptDetailProvider sessionId={state.sessionId} agentId={MAIN_AGENT_ID} loads={{}}>
@@ -336,5 +339,270 @@ describe('useMessageRewrites busy confirmation, draft preservation, and goal_pau
       tone: 'info',
       text: translate('en', 'transcript.goalRemainsPausedNotice'),
     }));
+  });
+
+  it('triggers busy confirmation and dispatches stopActiveWork true for background-only, pending-interaction, and sessionBusy sessions while keeping idle direct', async () => {
+    const { controller: bgController, editMessage: bgEdit } = makeController();
+    const bgState = makeState({
+      busy: false,
+      pendingInteraction: 'none',
+      session: {
+        id: 'session-busy-test',
+        workspace_id: 'ws-1',
+        title: 'Background job',
+        created_at: '2026-01-01T00:00:00.000Z',
+        updated_at: '2026-01-01T00:00:00.000Z',
+        busy: true,
+        executing: true,
+        main_turn_active: false,
+        pending_interaction: 'none',
+        archived: false,
+        metadata: { cwd: '/tmp/ws' },
+        agent_config: { model: '' },
+        usage: {
+          input_tokens: 0,
+          output_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          total_cost_usd: 0,
+          context_tokens: 0,
+          context_limit: 0,
+          turn_count: 1,
+        },
+        permission_rules: [],
+        last_seq: 10,
+        message_count: 2,
+        cleanup_pending: false,
+      },
+    });
+    const bgHost = await renderHarness({ controller: bgController, state: bgState, initialEditing: true });
+    await act(async () => {
+      setComposerInputValue(composerInput(bgHost.querySelector('[data-edit-editor]')!), 'background-only edit');
+    });
+    await act(async () => {
+      bgHost.querySelector<HTMLButtonElement>('[data-edit-submit]')!.click();
+    });
+    expect(document.body.querySelector('[role="alertdialog"]')).not.toBeNull();
+    expect(bgEdit).not.toHaveBeenCalled();
+    await act(async () => {
+      document.body.querySelector<HTMLButtonElement>('[data-busy-rewrite-confirm="edit"]')!.click();
+    });
+    expect(bgEdit).toHaveBeenCalledWith(
+      'msg-user-1',
+      expect.objectContaining({ text: 'background-only edit', stopActiveWork: true }),
+    );
+
+    const { controller: pendingController, regenerateMessage: pendingRegen } = makeController();
+    const pendingHost = await renderHarness({
+      controller: pendingController,
+      state: makeState({ busy: false, pendingInteraction: 'approval' }),
+    });
+    await act(async () => {
+      pendingHost.querySelector<HTMLButtonElement>('[data-trigger-regenerate]')!.click();
+    });
+    expect(document.body.querySelector('[role="alertdialog"]')).not.toBeNull();
+    await act(async () => {
+      document.body.querySelector<HTMLButtonElement>('[data-busy-rewrite-confirm="regenerate"]')!.click();
+    });
+    expect(pendingRegen).toHaveBeenCalledWith('msg-asst-1', { stopActiveWork: true });
+
+    const { controller: explicitController, regenerateMessage: explicitRegen } = makeController();
+    const explicitHost = await renderHarness({
+      controller: explicitController,
+      state: makeState({ busy: false, pendingInteraction: 'none' }),
+      sessionBusy: true,
+    });
+    await act(async () => {
+      explicitHost.querySelector<HTMLButtonElement>('[data-trigger-regenerate]')!.click();
+    });
+    expect(document.body.querySelector('[role="alertdialog"]')).not.toBeNull();
+    await act(async () => {
+      document.body.querySelector<HTMLButtonElement>('[data-busy-rewrite-confirm="regenerate"]')!.click();
+    });
+    expect(explicitRegen).toHaveBeenCalledWith('msg-asst-1', { stopActiveWork: true });
+  });
+
+  it('surfaces both cleanup retry error and manual-resume goal notice when edit or regenerate fails with goal_paused true', async () => {
+    const cleanupGoalPausedError = new ApiError({
+      code: 40901,
+      msg: 'Session cleanup did not finish before deadline',
+      data: null,
+      details: {
+        reason: 'active_turn',
+        cleanup: true,
+        goal_paused: true,
+      },
+    });
+    const editMessage = vi.fn().mockRejectedValue(cleanupGoalPausedError);
+    const regenerateMessage = vi.fn().mockRejectedValue(cleanupGoalPausedError);
+    const { controller } = makeController({ editMessage, regenerateMessage });
+    const host = await renderHarness({
+      controller,
+      state: makeState({ busy: true }),
+      initialEditing: true,
+    });
+
+    await act(async () => {
+      setComposerInputValue(composerInput(host.querySelector('[data-edit-editor]')!), 'keep this draft safe');
+    });
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-edit-submit]')!.click();
+    });
+    await act(async () => {
+      document.body.querySelector<HTMLButtonElement>('[data-busy-rewrite-confirm="edit"]')!.click();
+    });
+
+    const editor = host.querySelector<HTMLElement>('[data-edit-editor]');
+    expect(editor).not.toBeNull();
+    expect(composerInput(editor!).value).toBe('keep this draft safe');
+    const errorBanner = host.querySelector<HTMLElement>('[data-edit-error]');
+    expect(errorBanner).not.toBeNull();
+    expect(errorBanner!.textContent).toContain(translate('en', 'error.sessionBusyCleanup'));
+    expect(errorBanner!.textContent).toContain(translate('en', 'transcript.goalRemainsPausedNotice'));
+    expect(host.querySelector('[data-edit-goal-paused]')?.textContent).toBe(
+      translate('en', 'transcript.goalRemainsPausedNotice'),
+    );
+
+    clearToasts();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-trigger-regenerate]')!.click();
+    });
+    await act(async () => {
+      document.body.querySelector<HTMLButtonElement>('[data-busy-rewrite-confirm="regenerate"]')!.click();
+    });
+
+    expect(getToasts()).toContainEqual(expect.objectContaining({
+      tone: 'info',
+      text: translate('en', 'transcript.goalRemainsPausedNotice'),
+    }));
+    expect(getToasts()).toContainEqual(expect.objectContaining({
+      tone: 'error',
+      text: translate('en', 'action.regenerateFailed', {
+        detail: translate('en', 'error.sessionBusyCleanup'),
+      }),
+    }));
+  });
+
+  it('renders a reachable Regenerate action on a live streaming assistant row in Transcript without offering Fork', async () => {
+    const liveUser: UserBlock = {
+      kind: 'user',
+      id: 'user-live-1',
+      userMessageId: 'msg-user-live-1',
+      turnId: 't1',
+      text: 'streaming question',
+      sourceOrigin: { kind: 'user' },
+      createdAt: '2026-01-01T00:00:05.000Z',
+    };
+    const liveAssistant: AssistantBlock = {
+      kind: 'assistant',
+      id: 'asst-live-1',
+      turnId: 't1',
+      text: 'partial streaming answer...',
+      streaming: true,
+      createdAt: '2026-01-01T00:00:06.000Z',
+    };
+    const streamingState = makeState({
+      loaded: true,
+      transcriptReady: true,
+      busy: true,
+      blocks: [liveUser, liveAssistant],
+    });
+    const { controller, regenerateMessage } = makeController();
+
+    function StreamingTranscriptHarness() {
+      const { rowActions, rewriteConfirmDialog } = useMessageRewritesWithClient(
+        controller,
+        streamingState.sessionId,
+        MAIN_AGENT_ID,
+        streamingState,
+        undefined,
+        true,
+      );
+      return (
+        <>
+          <Transcript
+            state={streamingState}
+            rowActions={rowActions}
+            onLoadOlder={() => Promise.resolve(false)}
+            onResolveApproval={() => Promise.resolve()}
+            onAnswerQuestion={() => Promise.resolve()}
+            onDismissQuestion={() => Promise.resolve()}
+          />
+          {rewriteConfirmDialog}
+        </>
+      );
+    }
+
+    const originalOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
+    const originalOffsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth');
+    const originalClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight');
+    const originalResizeObserver = globalThis.ResizeObserver;
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.hasAttribute('data-transcript-scroll') ? 400 : 80;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.hasAttribute('data-transcript-scroll') ? 760 : 760;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.hasAttribute('data-transcript-scroll') ? 400 : 80;
+      },
+    });
+    vi.stubGlobal('ResizeObserver', class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+
+    try {
+      container = document.createElement('div');
+      document.body.append(container);
+      queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      root = createRoot(container);
+      await act(async () => {
+        root!.render(
+          <HostProvider host={browserHost}>
+            <QueryClientProvider client={queryClient!}>
+              <MemoryRouter>
+                <ConnectionScope value={STUB_CONNECTION}>
+                  <I18nProvider>
+                    <StreamingTranscriptHarness />
+                  </I18nProvider>
+                </ConnectionScope>
+              </MemoryRouter>
+            </QueryClientProvider>
+          </HostProvider>,
+        );
+      });
+
+      const liveRow = container.querySelector<HTMLElement>('[data-block-id="asst-live-1"]');
+      expect(liveRow).not.toBeNull();
+      const regenButton = liveRow!.querySelector<HTMLButtonElement>('[data-row-action="regenerate"]');
+      expect(regenButton).not.toBeNull();
+      expect(regenButton!.disabled).toBe(false);
+      expect(liveRow!.querySelector('[data-row-action="fork"]')).toBeNull();
+
+      await act(async () => { regenButton!.click(); });
+      const confirmBtn = document.body.querySelector<HTMLButtonElement>('[data-busy-rewrite-confirm="regenerate"]');
+      expect(confirmBtn).not.toBeNull();
+      await act(async () => { confirmBtn!.click(); });
+
+      expect(regenerateMessage).toHaveBeenCalledWith('msg-user-live-1', { stopActiveWork: true });
+    } finally {
+      if (originalOffsetHeight !== undefined) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', originalOffsetHeight);
+      else delete (HTMLElement.prototype as { offsetHeight?: unknown }).offsetHeight;
+      if (originalOffsetWidth !== undefined) Object.defineProperty(HTMLElement.prototype, 'offsetWidth', originalOffsetWidth);
+      else delete (HTMLElement.prototype as { offsetWidth?: unknown }).offsetWidth;
+      if (originalClientHeight !== undefined) Object.defineProperty(HTMLElement.prototype, 'clientHeight', originalClientHeight);
+      else delete (HTMLElement.prototype as { clientHeight?: unknown }).clientHeight;
+      vi.stubGlobal('ResizeObserver', originalResizeObserver);
+    }
   });
 });

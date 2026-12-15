@@ -60,6 +60,8 @@ import {
   floorPreview,
   isOrdinaryQueueItem,
   latestFinalAssistantBlockId,
+  latestRegeneratableAssistantTarget,
+  settledFinalAssistantBlockIds,
   liveSourcesFromAgentSnapshots,
   overlayLiveSourcesWithSnapshotSubagents,
   overlaySnapshotSubagentFields,
@@ -491,6 +493,43 @@ describe('message-closure anchors', () => {
       expect(latestFinalAssistantBlockId([previous, preamble, action]), action.kind).toBe('previous');
       expect(latestFinalAssistantBlockId([previous, preamble, action, { ...assistant('final'), turnId: 't2' }])).toBe('final');
     }
+  });
+
+  it('latestRegeneratableAssistantTarget exposes live streaming turns via their user message without marking them as settled fork boundaries', () => {
+    const u1: UserBlock = { ...user('u1'), userMessageId: 'msg-u1', turnId: 't1', sourceOrigin: { kind: 'user' } };
+    const a1: AssistantBlock = { ...assistant('a1'), turnId: 't1', messageId: 'msg-a1' };
+    const u2: UserBlock = { ...user('u2'), userMessageId: 'msg-u2', turnId: 't2', sourceOrigin: { kind: 'user' } };
+    const liveStream: AssistantBlock = {
+      ...assistant('live', true),
+      turnId: 't2',
+      messageId: undefined,
+    };
+
+    const blocks = [u1, a1, u2, liveStream];
+    expect(latestFinalAssistantBlockId(blocks, { busy: true, liveTurnId: 't2' })).toBeUndefined();
+    expect(settledFinalAssistantBlockIds(blocks, { busy: true, liveTurnId: 't2' }).has('live')).toBe(false);
+    expect(settledFinalAssistantBlockIds(blocks, { busy: true, liveTurnId: 't2' }).has('a1')).toBe(true);
+    expect(latestRegeneratableAssistantTarget(blocks, { busy: true, liveTurnId: 't2' })).toEqual({
+      blockId: 'live',
+      messageId: 'msg-u2',
+      isLiveTurn: true,
+    });
+
+    // Settled idle reply keeps the normal settled target without overriding messageId.
+    expect(latestRegeneratableAssistantTarget([u1, a1], { busy: false })).toEqual({
+      blockId: 'a1',
+      isLiveTurn: false,
+    });
+
+    // An optimistic user block without persisted userMessageId cannot expose the streaming reply as a target.
+    const optimisticUser: UserBlock = { ...user('u-opt'), turnId: 't3', optimisticStatus: 'sending' };
+    const optimisticStream: AssistantBlock = { ...assistant('live-opt', true), turnId: 't3', messageId: undefined };
+    expect(
+      latestRegeneratableAssistantTarget([optimisticUser, optimisticStream], { busy: true, liveTurnId: 't3' }),
+    ).toBeUndefined();
+    expect(
+      latestRegeneratableAssistantTarget([u1, a1, optimisticUser, optimisticStream], { busy: true, liveTurnId: 't3' }),
+    ).toEqual({ blockId: 'a1', isLiveTurn: false });
   });
 
   it('assistantMessageIdFromBlockId unwraps snapshot ids and rejects live ids', () => {

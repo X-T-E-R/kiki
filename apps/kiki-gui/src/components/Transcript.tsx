@@ -41,6 +41,7 @@ import {
   rowForestEqual,
   rowForkableAssistantEqual,
   rowLatestFinalAssistantEqual,
+  rowLatestRegeneratableTargetEqual,
   rowPromotedReplyEqual,
   rowSenderIdentitiesEqual,
   rowStoppedTailTurnEqual,
@@ -135,6 +136,7 @@ import {
   type AgentForest,
   type AssistantBlock,
   type Block,
+  type LatestRegeneratableAssistantTarget,
   type MediaRun,
   type NoticeBlock,
   type TimelinePlacement,
@@ -428,7 +430,7 @@ export interface TranscriptRowActions {
     expectedCursor?: SessionCursor,
   ) => boolean | void | Promise<boolean | void>;
   loadEditAttachments?: (block: UserBlock, signal: AbortSignal) => Promise<readonly ComposerAttachment[]>;
-  onRegenerate: (block: AssistantBlock) => void;
+  onRegenerate: (block: AssistantBlock, targetMessageId?: string) => void;
   canRewrite?: (block: UserBlock | AssistantBlock) => boolean;
   onAccelerate?: (promptId: string) => void;
   onFork?: (block: UserBlock | AssistantBlock, seed?: SessionSeedMode) => void | Promise<unknown>;
@@ -1197,6 +1199,7 @@ const AssistantMessage = memo(function AssistantMessage({
   block,
   rowActions,
   isLatestFinal = false,
+  latestRegeneratableTarget,
   canForkReply = false,
   annotations,
   stopShownByTail = false,
@@ -1206,6 +1209,8 @@ const AssistantMessage = memo(function AssistantMessage({
   rowActions?: TranscriptRowActions;
   /** Latest completed turn's final reply — the regenerate/branch anchor. */
   isLatestFinal?: boolean;
+  /** Active or settled regenerate anchor for the latest turn. */
+  latestRegeneratableTarget?: LatestRegeneratableAssistantTarget;
   /** Any completed turn's final tool-less reply — eligible for `:fork`. */
   canForkReply?: boolean;
   /** The visible turn tail already carries this turn's stop. */
@@ -1232,9 +1237,15 @@ const AssistantMessage = memo(function AssistantMessage({
   }, [isOutputLayerActive, block.text]);
   const internalProse = useMessageViewContext().internalProse && block.text !== '' && !deliveredReply;
   const streaming = block.streaming && block.text !== '';
+  const isLiveRegenerateTarget =
+    latestRegeneratableTarget?.isLiveTurn === true && latestRegeneratableTarget.blockId === block.id;
+  const regenerateMessageId =
+    latestRegeneratableTarget?.blockId === block.id ? latestRegeneratableTarget.messageId : undefined;
+  const canRegenerateHere =
+    rowActions !== undefined && (isLatestFinal || isLiveRegenerateTarget) && rowActions.canRewrite?.(block) !== false;
   const showActions =
-    !block.streaming &&
-    (block.text !== '' || (rowActions !== undefined && (isLatestFinal || canForkReply)));
+    (!block.streaming && (block.text !== '' || (rowActions !== undefined && (isLatestFinal || canForkReply)))) ||
+    (block.streaming && canRegenerateHere);
   return (
     <div
       ref={tapActions.rowRef}
@@ -1293,16 +1304,19 @@ const AssistantMessage = memo(function AssistantMessage({
           align="left"
           role="assistant"
           messageId={block.id}
-          copyText={incomplete ? undefined : (isOutputLayerActive ? readingText : block.text)}
+          copyText={block.streaming || incomplete ? undefined : (isOutputLayerActive ? readingText : block.text)}
           linkHref={messageLink?.(block.id)}
-          canRegenerate={rowActions !== undefined && isLatestFinal && rowActions.canRewrite?.(block) !== false}
-          canFork={rowActions !== undefined && rowActions.onFork !== undefined && rowActions.canFork !== false && (isLatestFinal || canForkReply)}
+          canRegenerate={canRegenerateHere}
+          canFork={!block.streaming && rowActions !== undefined && rowActions.onFork !== undefined && rowActions.canFork !== false && (isLatestFinal || canForkReply)}
           forkBusy={rowActions?.forkBusy}
           disabled={rowActions?.disabled ?? false}
           disabledTitle={rowActions?.disabledReason}
-          onRegenerate={() => { rowActions?.onRegenerate(block); }}
+          onRegenerate={() => {
+            if (regenerateMessageId === undefined) rowActions?.onRegenerate(block);
+            else rowActions?.onRegenerate(block, regenerateMessageId);
+          }}
           onFork={(seed) => rowActions?.onFork?.(block, seed)}
-          onBranch={rowActions !== undefined && rowActions.canFork !== false && isLatestFinal ? rowActions.onBranchHead : undefined}
+          onBranch={!block.streaming && rowActions !== undefined && rowActions.canFork !== false && isLatestFinal ? rowActions.onBranchHead : undefined}
         />
       ) : null}
     </div>
@@ -1877,6 +1891,7 @@ const BlockView = memo(function BlockView({
   onOpenAgent,
   rowActions,
   latestFinalAssistantId,
+  latestRegeneratableTarget,
   canForkReply = false,
   annotations,
   stoppedTailTurnId,
@@ -1917,6 +1932,7 @@ const BlockView = memo(function BlockView({
   onOpenAgent?: (agentId: string) => void;
   rowActions?: TranscriptRowActions;
   latestFinalAssistantId?: string;
+  latestRegeneratableTarget?: LatestRegeneratableAssistantTarget;
   annotations?: readonly TimelineAnnotation[];
 }) {
   const { t } = useI18n();
@@ -1999,6 +2015,7 @@ const BlockView = memo(function BlockView({
           block={block}
           rowActions={liveRowActions}
           isLatestFinal={block.id === latestFinalAssistantId}
+          latestRegeneratableTarget={latestRegeneratableTarget}
           canForkReply={canForkReply}
           annotations={annotations}
           stopShownByTail={stoppedTailTurnId !== undefined && sameTurn(block.turnId, stoppedTailTurnId)}
@@ -2166,6 +2183,7 @@ const MessageViewRow = memo(function MessageViewRow({
   blockOrder,
   rowActions,
   latestFinalAssistantId,
+  latestRegeneratableTarget,
   forkableAssistantIds,
   superseded = false,
   quietSettledErrors = false,
@@ -2185,6 +2203,7 @@ const MessageViewRow = memo(function MessageViewRow({
   blockOrder: ReadonlyMap<string, number>;
   rowActions?: TranscriptRowActions;
   latestFinalAssistantId?: string;
+  latestRegeneratableTarget?: LatestRegeneratableAssistantTarget;
   forkableAssistantIds: ReadonlySet<string>;
   superseded?: boolean;
   quietSettledErrors?: boolean;
@@ -2201,7 +2220,14 @@ const MessageViewRow = memo(function MessageViewRow({
   const agentLabel = t('agentMessage.agent');
   const turnId = displayNodeTurnId(node);
   const reply = node.kind === 'message' ? node.sourceBlock : undefined;
-  const mutateReply = rowActions !== undefined && reply !== undefined && assistantMessageIdFromBlock(reply) !== undefined;
+  const isLiveRegenerateReply =
+    reply !== undefined &&
+    latestRegeneratableTarget?.isLiveTurn === true &&
+    latestRegeneratableTarget.blockId === reply.id;
+  const mutateReply =
+    rowActions !== undefined &&
+    reply !== undefined &&
+    (assistantMessageIdFromBlock(reply) !== undefined || isLiveRegenerateReply);
   let body: ReactNode;
   if (node.kind === 'message') {
     const speaker = speakerOf(node, context.persona, agentLabel);
@@ -2314,10 +2340,18 @@ const MessageViewRow = memo(function MessageViewRow({
         copyText={displayUserMessageText(handoffInput).text} linkHref={messageLink?.(handoffInput.id)}
         canEdit canFork={rowActions.onFork !== undefined && rowActions.canFork !== false} disabled={rowActions.disabled} disabledTitle={rowActions.disabledReason} forkBusy={rowActions.forkBusy}
         onEdit={startEditing} onFork={(seed) => rowActions.onFork?.(handoffInput, seed)} /> : null}
-      {mutateReply ? <MessageRowActions role="assistant" messageId={reply.id} copyText={reply.text} linkHref={messageLink?.(reply.id)}
-        canRegenerate={reply.id === latestFinalAssistantId && rowActions.canRewrite?.(reply) !== false} canFork={rowActions.onFork !== undefined && rowActions.canFork !== false && forkableAssistantIds.has(reply.id)}
+      {mutateReply ? <MessageRowActions role="assistant" messageId={reply.id} copyText={reply.streaming ? undefined : reply.text} linkHref={messageLink?.(reply.id)}
+        canRegenerate={(reply.id === latestFinalAssistantId || isLiveRegenerateReply) && rowActions.canRewrite?.(reply) !== false}
+        canFork={!reply.streaming && rowActions.onFork !== undefined && rowActions.canFork !== false && forkableAssistantIds.has(reply.id)}
         disabled={rowActions.disabled} disabledTitle={rowActions.disabledReason} forkBusy={rowActions.forkBusy}
-        onRegenerate={() => { rowActions.onRegenerate(reply); }} onFork={(seed) => rowActions.onFork?.(reply, seed)} /> : null}
+        onRegenerate={() => {
+          if (isLiveRegenerateReply && latestRegeneratableTarget.messageId !== undefined) {
+            rowActions.onRegenerate(reply, latestRegeneratableTarget.messageId);
+          } else {
+            rowActions.onRegenerate(reply);
+          }
+        }}
+        onFork={(seed) => rowActions.onFork?.(reply, seed)} /> : null}
     </div>
   );
 }, (prev, next) =>
@@ -2335,6 +2369,7 @@ const MessageViewRow = memo(function MessageViewRow({
   rowBlockOrderEqual(prev.node, prev.blockOrder, next.blockOrder) &&
   prev.rowActions === next.rowActions &&
   rowLatestFinalAssistantEqual(prev.node, prev.latestFinalAssistantId, next.latestFinalAssistantId) &&
+  rowLatestRegeneratableTargetEqual(prev.node, prev.latestRegeneratableTarget, next.latestRegeneratableTarget) &&
   rowForkableAssistantEqual(prev.node, prev.forkableAssistantIds, next.forkableAssistantIds) &&
   prev.superseded === next.superseded &&
   prev.quietSettledErrors === next.quietSettledErrors,
@@ -2555,6 +2590,7 @@ type TranscriptRowProps = {
   forest?: AgentForest;
   rowActions?: TranscriptRowActions;
   latestFinalAssistantId?: string;
+  latestRegeneratableTarget?: LatestRegeneratableAssistantTarget;
   annotations?: readonly TimelineAnnotation[];
   /** External-executor badge shown above the first row of the turn. */
   executionBadge?: TurnExecutionInfo;
@@ -2725,6 +2761,7 @@ const TranscriptRow = memo(
     forest,
     rowActions,
     latestFinalAssistantId,
+    latestRegeneratableTarget,
     annotations,
     executionBadge,
     stoppedTailTurnId,
@@ -2834,6 +2871,7 @@ const TranscriptRow = memo(
             onOpenAgent={onOpenAgent}
             rowActions={rowActions}
             latestFinalAssistantId={latestFinalAssistantId}
+            latestRegeneratableTarget={latestRegeneratableTarget}
             canForkReply={forkableAssistantIds?.has(member.id) === true}
             annotations={member.id === node.id ? annotations : undefined}
             stoppedTailTurnId={stoppedTailTurnId}
@@ -2894,6 +2932,7 @@ const TranscriptRow = memo(
     rowForestEqual(prev.node, prev.forest, next.forest) &&
     prev.rowActions === next.rowActions &&
     rowLatestFinalAssistantEqual(prev.node, prev.latestFinalAssistantId, next.latestFinalAssistantId) &&
+    rowLatestRegeneratableTargetEqual(prev.node, prev.latestRegeneratableTarget, next.latestRegeneratableTarget) &&
     prev.annotations === next.annotations &&
     prev.executionBadge === next.executionBadge &&
     rowStoppedTailTurnEqual(prev.node, prev.stoppedTailTurnId, next.stoppedTailTurnId) &&
@@ -3783,6 +3822,7 @@ const TranscriptBody = memo(function TranscriptBody({
     streamingNow,
     showTurnStatus,
     latestFinalAssistantId,
+    latestRegeneratableTarget,
     forkableAssistantIds,
     executionBadges,
     virtualNodes,
@@ -5987,6 +6027,7 @@ const TranscriptBody = memo(function TranscriptBody({
     forest: stableForest,
     rowActions,
     latestFinalAssistantId,
+    latestRegeneratableTarget,
     stoppedTailTurnId,
     failedTailTurnId,
     subagentFormOverrides: cardForms,
@@ -6020,6 +6061,7 @@ const TranscriptBody = memo(function TranscriptBody({
     stableForest,
     rowActions,
     latestFinalAssistantId,
+    latestRegeneratableTarget,
     stoppedTailTurnId,
     failedTailTurnId,
     cardForms,
