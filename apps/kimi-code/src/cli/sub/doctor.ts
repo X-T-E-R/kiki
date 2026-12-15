@@ -290,6 +290,7 @@ const MAX_AGENT_SCAN_DEPTH = 8;
 interface ParsedAgentFile {
   readonly path: string;
   readonly name: string;
+  readonly executor?: string;
   readonly allowedSubagents?: readonly string[];
   readonly modelAlias?: string;
   readonly parserWarnings: readonly string[];
@@ -415,6 +416,7 @@ async function checkAgentProfiles(
           parsedFiles.push({
             path: entryPath,
             name: agent.name,
+            executor: agent.executor,
             allowedSubagents: agent.allowedSubagents,
             modelAlias: agent.modelAlias,
             parserWarnings,
@@ -449,7 +451,8 @@ async function checkAgentProfiles(
   for (const file of parsedFiles) {
     const errors: string[] = [];
     const warnings: string[] = [];
-    if (file.modelAlias !== undefined) {
+    const isNativeExecutor = file.executor === undefined || file.executor === 'native';
+    if (isNativeExecutor && file.modelAlias !== undefined) {
       const diagnostic = describeModelAlias(context.models, file.modelAlias);
       if (diagnostic?.kind === 'error') errors.push(diagnostic.message);
       if (diagnostic?.kind === 'warning') warnings.push(diagnostic.message);

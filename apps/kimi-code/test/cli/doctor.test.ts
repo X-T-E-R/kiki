@@ -747,6 +747,50 @@ request_params:
     );
     expect(out).toContain('All checked config files are valid, 1 warning.');
   });
+
+  it('skips native config.toml [models] lookup for external executor profiles', async () => {
+    await writeValidConfig();
+    const agentPath = await writeAgentFile(
+      'agy-main.md',
+      `
+name: agy-main
+description: External executor profile
+executor: agy-cli
+model_alias: external-only-model
+`,
+    );
+    const { deps, stdout, stderr } = makeDeps();
+
+    const code = await handleDoctor(deps, {});
+
+    expect(code).toBe(0);
+    expect(stderr.join('')).toBe('');
+    expect(stdout.join('')).toContain(`OK agents       ${agentPath}`);
+  });
+
+  it('still validates model_alias against config.toml [models] when executor is explicitly native', async () => {
+    await writeValidConfig();
+    const agentPath = await writeAgentFile(
+      'native-missing.md',
+      `
+name: native-missing
+description: Explicit native profile
+executor: native
+model_alias: missing-model
+`,
+    );
+    const { deps, stdout, stderr } = makeDeps();
+
+    const code = await handleDoctor(deps, {});
+
+    expect(code).toBe(1);
+    expect(stdout.join('')).toBe('');
+    const err = stderr.join('');
+    expect(err).toContain(`ERROR agents       ${agentPath}`);
+    expect(err).toContain(
+      'model_alias "missing-model" does not name an entry in config.toml [models].',
+    );
+  });
 });
 
 describe('kimi doctor (default v2 config validation)', () => {
