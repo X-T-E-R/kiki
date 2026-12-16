@@ -1313,14 +1313,7 @@ export class RemoteConnectionManager {
       const id = randomUUID();
       const base = { id, label: input.label, endpoint: sshEndpoint(owner.profile), transport, target: owner.target, credentialRef: id, enabled: true, backgroundSummary: input.backgroundSummary, state: 'online' as const, lastConnectedAt: Date.now(), activeLeases: 0 };
       if (bridge !== undefined) {
-        if (!input.enableInbound) {
-          const handshakeEnvelope = await this.jsonRequest(owner.endpoint + '/api/remote-connections/handshake', { method: 'GET', headers: { authorization: `Bearer ${owner.localOwnerToken}` }, signal }, 16384) as { code: number; data?: unknown };
-          if (handshakeEnvelope.code !== 0) throw new AdmissionError(409, 'connection_provision_failed');
-          const handshake = connectionHandshakeSchema.parse(handshakeEnvelope.data);
-          if (!sameIdentity(handshake.identity, owner.target)) throw new AdmissionError(409, 'identity_changed');
-          if (!handshake.inboundEnabled) throw new AdmissionError(403, 'inbound_disabled');
-        }
-        const envelope = await this.jsonRequest(owner.endpoint + '/api/remote-connections/inbound/peer-grant', { method: 'POST', headers: { authorization: `Bearer ${owner.localOwnerToken}`, 'content-type': 'application/json' }, body: JSON.stringify({ source: this.identity, label: input.label, sourceWorkspaces: bridge.sourceWorkspaces, requestBridge: true, bridgeOperations: bridge.bridgeOperations }), signal }, 65536) as { code: number; data: unknown };
+        const envelope = await this.jsonRequest(owner.endpoint + '/api/remote-connections/inbound/peer-grant', { method: 'POST', headers: { authorization: `Bearer ${owner.localOwnerToken}`, 'content-type': 'application/json' }, body: JSON.stringify({ source: this.identity, label: input.label, sourceWorkspaces: bridge.sourceWorkspaces, requestBridge: true, bridgeOperations: bridge.bridgeOperations, ...(input.enableInbound ? {} : { enableInbound: false }) }), signal }, 65536) as { code: number; data: unknown };
         if (envelope.code !== 0) throw new AdmissionError(409, 'connection_provision_failed');
         const issued = peerGrantResultSchema.parse(envelope.data);
         if (!sameIdentity(issued.target, owner.target)) throw new AdmissionError(409, 'identity_changed');

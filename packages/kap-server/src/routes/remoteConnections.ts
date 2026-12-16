@@ -219,9 +219,9 @@ export function registerRemoteConnectionRoutes(app: FastifyInstance, admission: 
   app.post('/api/remote-connections/inbound/peer-grant', { bodyLimit: 16 * 1024 * 1024 }, async (req, reply) => {
     reply.header('cache-control', 'no-store');
     return respond(req.id, reply, async () => {
-      const input = z.object({ source: connectionIdentitySchema, label: z.string().min(1).max(128), sourceWorkspaces: z.array(z.string().min(1).max(512)).optional(), requestBridge: z.boolean().optional(), bridgeOperations: bridgeOperationsSchema.optional(), trustTier: peerTrustTierSchema.optional(), meshCapabilities: z.array(meshCapabilitySchema).optional() }).strict().parse(req.body);
+      const input = z.object({ source: connectionIdentitySchema, label: z.string().min(1).max(128), sourceWorkspaces: z.array(z.string().min(1).max(512)).optional(), requestBridge: z.boolean().optional(), bridgeOperations: bridgeOperationsSchema.optional(), trustTier: peerTrustTierSchema.optional(), meshCapabilities: z.array(meshCapabilitySchema).optional(), enableInbound: z.boolean().optional() }).strict().parse(req.body);
       if (admission.unavailableReason !== undefined) throw new AdmissionError(403, admission.unavailableReason);
-      const claimed = await admission.approvePeer(input.source, input.label, input.requestBridge, input.bridgeOperations, input.trustTier, input.meshCapabilities);
+      const claimed = await admission.approvePeer(input.source, input.label, input.requestBridge, input.bridgeOperations, input.trustTier, input.meshCapabilities, input.enableInbound);
       try {
         const bridge = claimed.allowBridge && hooks.current !== undefined ? await hooks.current.issueBridges({ grantId: claimed.grantId, source: input.source, sourceLabel: input.label, sourceWorkspaces: input.sourceWorkspaces ?? [], approvedOperations: claimed.bridgeOperations, requestedOperations: input.bridgeOperations }) : [];
         const relayEndpoints = hooks.current?.relayGrantEndpoints?.(claimed.grantId);
@@ -354,8 +354,12 @@ export function registerRemoteConnectionRoutes(app: FastifyInstance, admission: 
       const controller = new AbortController(); const stop = () => controller.abort(); reply.raw.once('close', stop);
       try { return await respond(req.id, reply, async () => {
         const input = sshConnectionRegisterInputSchema.parse(req.body);
+        const borrowTools = input.purpose === 'gui' && input.borrowTools === true;
+        const defaultRegisterOps: readonly BridgeOperation[] = borrowTools
+          ? ['read', 'send', 'wait', 'wake', 'create', 'tools']
+          : ['read', 'send', 'wait', 'wake', 'create'];
         const bridge = input.purpose === 'gui' && input.requestBridge !== false
-          ? await buildSshPairBridge({ bridgeOperations: input.bridgeOperations, borrowTools: input.borrowTools })
+          ? await buildSshPairBridge({ bridgeOperations: input.bridgeOperations ?? defaultRegisterOps, borrowTools })
           : undefined;
         return manager.registerSsh(input, controller.signal, bridge);
       }); }

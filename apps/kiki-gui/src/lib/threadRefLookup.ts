@@ -61,7 +61,7 @@ export function readCachedLocalSpaceNames(client: QueryClient | undefined): Read
   return map;
 }
 
-function isConnectionDisabled(conn: RemoteConnection | undefined): boolean {
+function isConnectionDisabled(conn: Partial<RemoteConnection> | undefined): boolean {
   return conn !== undefined && (conn.enabled === false || conn.state === 'disabled');
 }
 
@@ -103,10 +103,8 @@ export function readCachedReadBridgeId(
   for (const [, data] of client.getQueriesData<BridgeStatus>({ queryKey: ['thread-bridges', 'status'] })) {
     for (const link of data?.outbound ?? []) {
       if (!isBridgeLinkUsableForRead(link, now)) continue;
-      if (link.connectionId !== connectionId && (targetHostId === undefined || link.grant.target.hostId !== targetHostId)) {
-        continue;
-      }
-      if (link.connectionId !== undefined && isConnectionDisabled(connections.get(link.connectionId))) continue;
+      if (link.connectionId !== connectionId) continue;
+      if (targetHostId !== undefined && link.grant.target.hostId !== targetHostId) continue;
       if (!matchesBridgeScope(link.grant.sourceScope, options?.sourceWorkspaceId, options?.sourceSessionId)) continue;
       if (!matchesBridgeScope(link.grant.targetScope, options?.targetWorkspaceId, options?.targetSessionId)) continue;
       candidates.push(link);
@@ -114,9 +112,6 @@ export function readCachedReadBridgeId(
   }
   if (candidates.length === 0) return undefined;
   candidates.sort((a, b) => {
-    const aExactConn = a.connectionId === connectionId ? 1 : 0;
-    const bExactConn = b.connectionId === connectionId ? 1 : 0;
-    if (bExactConn !== aExactConn) return bExactConn - aExactConn;
     const aSpec = scopeSpecificity(a.grant.targetScope) + scopeSpecificity(a.grant.sourceScope);
     const bSpec = scopeSpecificity(b.grant.targetScope) + scopeSpecificity(b.grant.sourceScope);
     if (bSpec !== aSpec) return bSpec - aSpec;

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import {
-  IBootstrapService, ICapabilitySnapshotService, IConfigService, ISessionIndex, ISessionManager, ISessionActivityView, IThreadCommunicationService, IThreadMailboxStore, IWorkspaceService,
+  IBootstrapService, ICapabilitySnapshotService, IConfigService, IOptionalCapabilityPolicy, ISessionIndex, ISessionManager, ISessionActivityView, IThreadCommunicationService, IThreadMailboxStore, IWorkspaceService,
   spaceThreadCapability, SPACE_THREAD_ROUTER, RECHECK_BRIDGED_THREADS, ACCEPT_BRIDGED_THREAD_MESSAGE,
   Error2, ErrorCodes, isError2, ThreadMailboxBacklogError, type ErrorCode, type Scope, type ThreadRef, type AcceptedThreadMessage,
   type SpaceThreadConnector, type SendPeerThreadMessageInput, type SendThreadMessageResult,
@@ -44,7 +44,7 @@ import { createBridgedThread } from './createThread';
 import { callExportedTool, listExportedTools } from './remoteToolsHost';
 
 interface Inbound { grant: BridgeGrant; digest: string; connectionGrantId?: string; peerConnectionId?: string }
-interface Outbound extends BridgeLink { connectionGrantId?: string }
+interface Outbound extends BridgeLink { connectionGrantId?: string; allowReversePeerBridge?: boolean }
 interface Outbox { receipt: BridgeReceipt; request?: BridgeSend; fingerprint: string; attempts?: number; nextAttemptAt?: number; finishedAt?: number }
 interface InboundCreate { key: string; grantId: string; at: number; fingerprint: string; sessionId: string; result?: CreateBridgedThreadResult }
 interface State { inbound: Inbound[]; outbound: Outbound[]; outbox: Outbox[]; nextSeq: number; targets?: ThreadRef[]; inboundKeys?: { key: string; grantId: string; at: number }[]; inboundCreates?: InboundCreate[] }
@@ -302,7 +302,7 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
           : {}),
       })),
       outbound: this.state.outbound.map((entry) => {
-        const { connectionGrantId: _connectionGrantId, ...rest } = entry;
+        const { connectionGrantId: _connectionGrantId, allowReversePeerBridge: _allowReversePeerBridge, ...rest } = entry;
         return {
           ...rest,
           grant: {
@@ -341,7 +341,7 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
   async ensureReversePeerBridge(input: { connectionId: string; target: ConnectionIdentity; label: string; signal: AbortSignal }): Promise<{ grant: BridgeGrant; credential: string } | undefined> {
     if (this.admission.unavailableReason !== undefined) return undefined;
     const forward = this.state.outbound.find((entry) => entry.connectionId === input.connectionId && !entry.grant.revoked && sameIdentity(entry.grant.target, input.target));
-    if (forward === undefined) return undefined;
+    if (forward === undefined || forward.allowReversePeerBridge === false) return undefined;
     const localWorkspaceId = forward.grant.sourceScope.workspaceId;
     const remoteWorkspaceId = forward.grant.targetScope.workspaceId;
     const inheritedOperations = [...forward.grant.operations];
@@ -462,6 +462,19 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     if (!sameIdentity(entry.grant.source, source)) throw new AdmissionError(403, 'bridge_identity_mismatch');
     await this.revoke(id, 'inbound');
   }
+  private isThreadCommunicationExplicitlyDisabled(): boolean {
+    const config = this.core.accessor.get(IConfigService);
+    const origin = config.origins(THREAD_COMMUNICATION_SECTION)?.['enabled'] ?? 'default';
+    if (origin !== 'default' && config.get<{ enabled?: boolean }>(THREAD_COMMUNICATION_SECTION)?.enabled === false) {
+      return true;
+    }
+    try {
+      if (!this.core.accessor.get(IOptionalCapabilityPolicy).globalState('thread').allowed) return true;
+    } catch {
+      return false;
+    }
+    return false;
+  }
   async enableThreads(): Promise<void> {
     const config = this.core.accessor.get(IConfigService);
     if (config.get<{ enabled?: boolean }>(THREAD_COMMUNICATION_SECTION)?.enabled !== true) await config.set(THREAD_COMMUNICATION_SECTION, { enabled: true });
@@ -487,7 +500,7 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     this.emitChange();
     return { grant, credential };
   }
-  async install(input: ReturnType<typeof bridgeInstallSchema.parse>, connectionGrantId?: string, borrowTools?: boolean): Promise<BridgeLink> {
+  async install(input: ReturnType<typeof bridgeInstallSchema.parse>, connectionGrantId?: string, borrowTools?: boolean, allowReversePeerBridge?: boolean): Promise<BridgeLink> {
     const descriptor = this.connections.resolveTransport(input.connectionId);
     const epoch = this.connections.credentialEpoch(input.connectionId);
     if (!sameIdentity(input.grant.source, this.admission.identity) || !sameIdentity(input.grant.target, descriptor.target)) denied('bridge_identity_mismatch');
@@ -516,6 +529,8 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
       const previous = this.state.outbound.find((entry) => entry.grant.id === input.grant.id);
       const effectiveBorrowTools = borrowTools ?? previous?.borrowTools;
       if (effectiveBorrowTools !== undefined) link.borrowTools = effectiveBorrowTools;
+      const effectiveAllowReverse = allowReversePeerBridge ?? previous?.allowReversePeerBridge;
+      if (effectiveAllowReverse !== undefined) link.allowReversePeerBridge = effectiveAllowReverse;
       const idempotentPeerInstall = previous !== undefined && !previous.grant.revoked && connectionGrantId !== undefined && previous.connectionGrantId === connectionGrantId && input.grant.revision === previous.grant.revision;
       if (previous !== undefined && (previous.grant.revoked || (!idempotentPeerInstall && input.grant.revision <= previous.grant.revision))) throw new AdmissionError(409, 'bridge_revision_not_newer');
       if (input.grant.revoked || !input.grant.enabled || input.grant.expiresAt <= Date.now()) denied('bridge_operation_denied');
@@ -526,7 +541,7 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
       if (previous === undefined) this.state.outbound.push(link); else Object.assign(previous, link);
     });
     this.emitChange();
-    const { connectionGrantId: _connectionGrantId, ...publicLink } = link;
+    const { connectionGrantId: _connectionGrantId, allowReversePeerBridge: _allowReversePeerBridge, ...publicLink } = link;
     return publicLink;
   }
   async remapConnectionIds(remapped: ReadonlyMap<string, string>): Promise<number> {
@@ -595,6 +610,7 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     const peer = this.admission.approvedPeer(peerGrantId);
     if (peer === undefined) denied('connection_not_approved');
     if (!peer.allowBridge) denied('bridge_operation_denied');
+    if (this.isThreadCommunicationExplicitlyDisabled()) denied('bridge_operation_denied');
     if (input.existingBridgeId !== undefined) {
       const existing = this.state.inbound.find((entry) => entry.grant.id === input.existingBridgeId && entry.connectionGrantId === peer.id && !entry.grant.revoked);
       if (existing !== undefined) {
@@ -659,7 +675,7 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     });
     return { bridge };
   }
-  async syncConnection(connectionId: string, input: { operations?: readonly BridgeOperation[]; borrowTools?: boolean } = {}): Promise<ReturnType<SpaceThreadBridge['status']>> {
+  async syncConnection(connectionId: string, input: { operations?: readonly BridgeOperation[]; borrowTools?: boolean; autoBootstrap?: boolean } = {}): Promise<ReturnType<SpaceThreadBridge['status']>> {
     this.autoSyncFailedUntil.delete(connectionId);
     const record = this.connections.get(connectionId);
     if (!record.enabled) throw new AdmissionError(403, 'connection_disabled');
@@ -714,15 +730,24 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
         this.emitChange();
         void this.retry().catch(() => {});
       } else if (envelope.data.bridge !== undefined && envelope.data.bridge.length > 0) {
-        await this.enableThreads();
-        await this.connections.ensureBridgePurpose(connectionId);
+        if (!input.autoBootstrap || !this.isThreadCommunicationExplicitlyDisabled()) {
+          await this.enableThreads();
+        }
+        if (!input.autoBootstrap) {
+          await this.connections.ensureBridgePurpose(connectionId);
+        }
         const replacementIds = new Set(envelope.data.bridge.map((bundle) => bundle.grant.id));
         const previousIds = this.state.outbound
           .filter((entry) => entry.connectionId === connectionId && !entry.grant.revoked && !replacementIds.has(entry.grant.id))
           .map((entry) => entry.grant.id);
         for (const id of previousIds) await this.revoke(id, 'outbound');
         for (const bundle of envelope.data.bridge) {
-          await this.install({ connectionId, grant: bundle.grant, credential: bundle.credential }, credential.grantId, input.borrowTools);
+          await this.install(
+            { connectionId, grant: bundle.grant, credential: bundle.credential },
+            credential.grantId,
+            input.borrowTools,
+            !input.autoBootstrap,
+          );
         }
       } else if (existingLink !== undefined && input.borrowTools !== undefined) {
         await this.setBorrowTools(existingLink.grant.id, input.borrowTools);
@@ -1178,7 +1203,7 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     if (flight === undefined) {
       flight = (async () => {
         try {
-          await this.syncConnection(connectionId);
+          await this.syncConnection(connectionId, { borrowTools: false, autoBootstrap: true });
           if (!this.state.outbound.some((entry) => entry.connectionId === connectionId && !entry.grant.revoked && entry.enabled)) {
             throw new AdmissionError(403, 'bridge_not_authorized');
           }
@@ -1536,8 +1561,8 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
             throw error;
           }
         }
-        const link = await this.chooseOrBootstrap(item.thread, input.caller, item.thread, 'wait', itemSignal);
         try {
+          const link = await this.chooseOrBootstrap(item.thread, input.caller, item.thread, 'wait', itemSignal);
           const result = await this.remote<WaitThreadsResult>(link, 'wait', {
             bridgeId: link.grant.id,
             revision: link.grant.revision,

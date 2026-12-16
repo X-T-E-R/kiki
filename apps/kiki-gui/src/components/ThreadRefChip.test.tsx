@@ -590,4 +590,74 @@ describe('ThreadRefChip room menu', () => {
     });
     expect(matchedInfo?.bridgeId).toBeUndefined();
   });
+
+  it('does not attach an orphaned bridge from another connectionId with the same target hostId', async () => {
+    const oldConnId = 'aaaaaaaa-1111-4222-8333-444444444444';
+    const newConnId = 'bbbbbbbb-1111-4222-8333-444444444444';
+    const orphanBridgeId = 'cccccccc-1111-4222-8333-444444444444';
+    const remoteSessionId = 'session_dddddddd-1111-4222-8333-444444444444';
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(['remote-connections', 'list', null], [{
+      id: newConnId,
+      label: 'Mac Mini GUI Only',
+      enabled: true,
+      state: 'online',
+      target: { hostId: 'host-mac-mini', homeId: 'home-mac-mini', serverId: 'srv-mm' },
+    }]);
+    client.setQueryData(['thread-ref', 'remote', newConnId, remoteSessionId], record({
+      id: remoteSessionId,
+      title: 'Re-paired remote thread',
+      workspace_id: 'wd_target_a',
+    }));
+    client.setQueryData(['thread-bridges', 'status', null], {
+      identity: { hostId: 'host-local', homeId: 'home-local', serverId: 'srv-local' },
+      inboundEnabled: true,
+      inbound: [],
+      outbound: [{
+        connectionId: oldConnId,
+        enabled: true,
+        grant: {
+          id: orphanBridgeId,
+          revision: 3,
+          enabled: true,
+          revoked: false,
+          createdAt: Date.now(),
+          expiresAt: Date.now() + 60_000,
+          operations: ['read', 'send'],
+          sourceScope: { workspaceId: '*' },
+          targetScope: { workspaceId: '*' },
+          source: { hostId: 'host-local', homeId: 'home-local', serverId: 'srv-local' },
+          target: { hostId: 'host-mac-mini', homeId: 'home-mac-mini', serverId: 'srv-mm' },
+          location: 'network',
+          label: 'Orphaned bridge from deleted connection',
+        },
+      }],
+    });
+
+    let info: ReturnType<ReturnType<typeof useThreadRefDirectory>['info']> | undefined;
+    function Probe() {
+      const dir = useThreadRefDirectory([remoteSessionId], undefined, undefined, undefined, {
+        refs: [{ id: remoteSessionId, connectionId: newConnId }],
+      });
+      info = dir.info(remoteSessionId, { connectionId: newConnId });
+      return null;
+    }
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    containers.push(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Probe />
+        </QueryClientProvider>,
+      );
+    });
+    expect(info?.connectionId).toBe(newConnId);
+    expect(info?.hostId).toBe('host-mac-mini');
+    expect(info?.bridgeId).toBeUndefined();
+  });
 });

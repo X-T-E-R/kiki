@@ -6,11 +6,12 @@ import { createKlient } from '@kiki/klient/http';
 import {
   IConfigService, ISessionManager, ISessionContext, ensureMainAgent, IThreadCommunicationService, IThreadMailboxStore, IAgentContextMemoryService,
   IAgentLoopService, IAgentPromptService, ISendMessageToThreadTool, IListThreadsTool, IReadThreadTool, IWaitThreadsTool,
-  IThreadCreateTool, ISessionMetadata, IAgentPermissionModeService, ISessionIndex, CREATED_BY_SESSION_ID_KEY, CREATED_BY_AGENT_ID_KEY,
+  IThreadCreateTool, ISessionMetadata, IAgentPermissionModeService, ISessionIndex, IRemoteSpaceToolBridgeService, CREATED_BY_SESSION_ID_KEY, CREATED_BY_AGENT_ID_KEY,
   SEND_PEER_THREAD_MESSAGE as importedPeerSend,
   type AgentTool, type ThreadRef, type ReadThreadResult, type SendThreadMessageResult, type WaitThreadsResult,
 } from '@kiki/agent-core-v2';
 import type { BridgeLink, BridgePolicy, BridgeReceipt } from '@kiki/protocol';
+import { THREAD_COMMUNICATION_SECTION } from '@kiki/agent-core-v2/app/threadCommunication/configSection';
 import { AdmissionError } from '../src/services/connections/admission';
 import { SpaceThreadBridge } from '../src/services/threadBridge/bridge';
 import * as privateFiles from '../src/services/auth/privateFiles';
@@ -983,6 +984,237 @@ describe('on-demand bridge auto-bootstrap for paired GUI connections', () => {
       ).rejects.toThrow(/bridge_revoked|bridge_operation_denied|bridge_not_authorized/);
       expect(syncSpy).toHaveBeenCalledTimes(3);
       syncSpy.mockRestore();
+    } finally {
+      await aClient.close();
+      await bClient.close();
+    }
+  }, 90000);
+
+  it('auto-bootstrap keeps source inbound admission disabled and does not issue reverse peer bridges', async () => {
+    const f = await fixture();
+    const aClient = owner(f.a);
+    const bClient = owner(f.b);
+    try {
+      await f.a.admission.setEnabled(false);
+      expect(f.a.admission.status().enabled).toBe(false);
+      const pairCode = await bClient.rest!.connections.createPairCode({
+        trustTier: 'trusted_personal',
+        bridgeOperations: ['read', 'send', 'wait'],
+      });
+      const paired = await aClient.rest!.connections.pair({
+        endpoint: pairCode.loopbackEndpoint!,
+        code: pairCode.code,
+        label: 'f1-one-way-auto',
+        includeGui: true,
+        requestBridge: false,
+        backgroundSummary: false,
+      });
+      expect(paired.purposes).toEqual(['gui']);
+
+      const readTool = f.main.accessor.get(IReadThreadTool);
+      const readRes = await execute<ReadThreadResult>(readTool, {
+        thread: { connection_id: paired.id, session_id: f.target.sessionId },
+        limit: 5,
+      });
+      expect(readRes.thread.sessionId).toBe(f.target.sessionId);
+
+      await new Promise((done) => setTimeout(done, 400));
+      expect(f.a.admission.status().enabled).toBe(false);
+      expect(f.a.admission.status().grants).toEqual([]);
+      expect(f.a.remoteConnections.get(paired.id).purposes).toEqual(['gui']);
+      expect((await aClient.rest!.threadBridges.status()).inbound).toEqual([]);
+      expect((await bClient.rest!.threadBridges.status()).outbound).toEqual([]);
+    } finally {
+      await aClient.close();
+      await bClient.close();
+    }
+  }, 90000);
+
+  it('respects explicit remote thread_communication disabled while auto-bootstrapping unconfigured default remote', async () => {
+    const f = await fixture();
+    const aClient = owner(f.a);
+    const defaultHome = join(f.root, 'b-default');
+    const disabledHome = join(f.root, 'b-disabled');
+    const workspace = join(f.root, 'workspace');
+    await Promise.all([mkdir(defaultHome), mkdir(disabledHome)]);
+    await Promise.all([
+      writeFile(join(defaultHome, 'config.toml'), 'search_backend = "minidb"\n[search]\nenabled = false\n'),
+      writeFile(join(disabledHome, 'config.toml'), 'search_backend = "minidb"\n[search]\nenabled = false\n[thread_communication]\nenabled = false\n'),
+    ]);
+    const bDefault = await f.boot(defaultHome);
+    const bDisabled = await f.boot(disabledHome);
+    const defaultClient = owner(bDefault);
+    const disabledClient = owner(bDisabled);
+    try {
+      const defaultCreated = await defaultClient.global.sessions.create({ sessionId: 'f2-default-session', workDir: workspace });
+      await bDefault.core.accessor.get(ISessionManager).close(defaultCreated.id);
+      const disabledCreated = await disabledClient.global.sessions.create({ sessionId: 'f2-disabled-session', workDir: workspace });
+      await bDisabled.core.accessor.get(ISessionManager).close(disabledCreated.id);
+
+      const defaultCode = await defaultClient.rest!.connections.createPairCode({
+        trustTier: 'trusted_personal',
+        bridgeOperations: ['read', 'send', 'wait'],
+      });
+      const defaultPaired = await aClient.rest!.connections.pair({
+        endpoint: defaultCode.loopbackEndpoint!,
+        code: defaultCode.code,
+        label: 'f2-default-remote',
+        includeGui: true,
+        requestBridge: false,
+        backgroundSummary: false,
+      });
+
+      const disabledCode = await disabledClient.rest!.connections.createPairCode({
+        trustTier: 'trusted_personal',
+        bridgeOperations: ['read', 'send', 'wait'],
+      });
+      const disabledPaired = await aClient.rest!.connections.pair({
+        endpoint: disabledCode.loopbackEndpoint!,
+        code: disabledCode.code,
+        label: 'f2-disabled-remote',
+        includeGui: true,
+        requestBridge: false,
+        backgroundSummary: false,
+      });
+
+      expect(bDefault.core.accessor.get(IConfigService).origins(THREAD_COMMUNICATION_SECTION)?.['enabled'] ?? 'default').toBe('default');
+      expect(bDisabled.core.accessor.get(IConfigService).get<{ enabled?: boolean }>(THREAD_COMMUNICATION_SECTION)?.enabled).toBe(false);
+
+      const readTool = f.main.accessor.get(IReadThreadTool);
+      const defaultRead = await execute<ReadThreadResult>(readTool, {
+        thread: { connection_id: defaultPaired.id, session_id: defaultCreated.id },
+        limit: 5,
+      });
+      expect(defaultRead.thread.sessionId).toBe(defaultCreated.id);
+
+      await expect(
+        execute(readTool, {
+          thread: { connection_id: disabledPaired.id, session_id: disabledCreated.id },
+          limit: 5,
+        }),
+      ).rejects.toThrow('bridge_operation_denied');
+      expect(bDisabled.core.accessor.get(IConfigService).get<{ enabled?: boolean }>(THREAD_COMMUNICATION_SECTION)?.enabled).toBe(false);
+      expect((await disabledClient.rest!.threadBridges.status()).inbound).toEqual([]);
+    } finally {
+      await aClient.close();
+      await defaultClient.close();
+      await disabledClient.close();
+    }
+  }, 90000);
+
+  it('auto-bootstrap pins borrowTools=false even when remote pair code allows tools', async () => {
+    const f = await fixture();
+    const aClient = owner(f.a);
+    const bClient = owner(f.b);
+    try {
+      const pairCode = await bClient.rest!.connections.createPairCode({
+        trustTier: 'trusted_personal',
+        bridgeOperations: ['read', 'send', 'wait', 'wake', 'create', 'tools'],
+      });
+      const paired = await aClient.rest!.connections.pair({
+        endpoint: pairCode.loopbackEndpoint!,
+        code: pairCode.code,
+        label: 'f3-tools-allowed-peer',
+        includeGui: true,
+        requestBridge: false,
+        backgroundSummary: false,
+      });
+      const readTool = f.main.accessor.get(IReadThreadTool);
+      const readRes = await execute<ReadThreadResult>(readTool, {
+        thread: { connection_id: paired.id, session_id: f.target.sessionId },
+        limit: 5,
+      });
+      expect(readRes.thread.sessionId).toBe(f.target.sessionId);
+
+      const outbound = (await aClient.rest!.threadBridges.status()).outbound.filter((entry) => entry.connectionId === paired.id);
+      expect(outbound).toHaveLength(1);
+      expect(outbound[0]!.borrowTools).toBe(false);
+
+      const toolBridge = f.a.core.accessor.get(IRemoteSpaceToolBridgeService);
+      expect(await toolBridge.listBorrowedTools({ caller: { workspaceId: f.source.workspaceId, sessionId: f.source.sessionId } })).toEqual([]);
+      await expect(
+        toolBridge.callBorrowedTool({
+          caller: { workspaceId: f.source.workspaceId, sessionId: f.source.sessionId },
+          bridgeId: outbound[0]!.grant.id,
+          connectionId: paired.id,
+          remoteName: 'noop_tool',
+          arguments: {},
+          callId: 'f3-deny-call',
+        }),
+      ).rejects.toThrow('bridge_operation_denied');
+    } finally {
+      await aClient.close();
+      await bClient.close();
+    }
+  }, 90000);
+
+  it('mixed ThreadWait returns local activity instead of AbortError during remote auto-bootstrap and still rejects on caller abort', async () => {
+    const f = await fixture();
+    const aClient = owner(f.a);
+    const bClient = owner(f.b);
+    try {
+      const workspace = join(f.root, 'workspace');
+      const localPeerCreated = await aClient.global.sessions.create({ sessionId: 'f5-local-peer', workDir: workspace, mainAgentBinding: { model: 'stub', profile: 'agent' } });
+      const localPeerSession = f.a.core.accessor.get(ISessionManager).get(localPeerCreated.id)!;
+      const localPeerWorkspaceId = localPeerSession.accessor.get(ISessionContext).workspaceId;
+      await f.a.core.accessor.get(ISessionManager).close(localPeerCreated.id);
+
+      const pairCode = await bClient.rest!.connections.createPairCode({
+        trustTier: 'trusted_personal',
+        bridgeOperations: ['read', 'send', 'wait'],
+      });
+      const paired = await aClient.rest!.connections.pair({
+        endpoint: pairCode.loopbackEndpoint!,
+        code: pairCode.code,
+        label: 'f5-slow-bootstrap',
+        includeGui: true,
+        requestBridge: false,
+        backgroundSummary: false,
+      });
+
+      const sendTool = f.main.accessor.get(ISendMessageToThreadTool);
+      const waitTool = f.main.accessor.get(IWaitThreadsTool);
+      await execute<SendThreadMessageResult>(sendTool, {
+        thread: { host_id: f.a.admission.identity.hostId, workspace_id: localPeerWorkspaceId, session_id: localPeerCreated.id },
+        content: 'Local activity ready before remote bootstrap finishes.',
+        idempotency_key: 'f5-local-win',
+      });
+
+      const originalSync = SpaceThreadBridge.prototype.syncConnection;
+      let releaseSlowSync!: () => void;
+      const slowSyncGate = new Promise<void>((done) => { releaseSlowSync = done; });
+      const syncSpy = vi.spyOn(SpaceThreadBridge.prototype, 'syncConnection').mockImplementation(async function (this: SpaceThreadBridge, connectionId, input) {
+        await slowSyncGate;
+        return originalSync.call(this, connectionId, input);
+      });
+      try {
+        const waited = await execute<WaitThreadsResult>(waitTool, {
+          threads: [
+            { thread: { host_id: f.a.admission.identity.hostId, workspace_id: localPeerWorkspaceId, session_id: localPeerCreated.id } },
+            { thread: { connection_id: paired.id, host_id: f.target.hostId, workspace_id: f.target.workspaceId, session_id: f.target.sessionId } },
+          ],
+          timeout_ms: 5000,
+        });
+        expect(waited.timedOut).toBe(false);
+        const localEntry = waited.threads.find((entry) => entry.thread.sessionId === localPeerCreated.id);
+        expect(localEntry?.activities.length).toBeGreaterThan(0);
+
+        const callerAbort = new AbortController();
+        const remoteOnlyWait = execute<WaitThreadsResult>(
+          waitTool,
+          {
+            threads: [{ thread: { connection_id: paired.id, host_id: f.target.hostId, workspace_id: f.target.workspaceId, session_id: f.target.sessionId } }],
+            timeout_ms: 5000,
+          },
+          callerAbort.signal,
+        );
+        await new Promise((done) => setTimeout(done, 40));
+        callerAbort.abort(new Error('caller_cancelled_wait'));
+        await expect(remoteOnlyWait).rejects.toThrow();
+      } finally {
+        releaseSlowSync();
+        syncSpy.mockRestore();
+      }
     } finally {
       await aClient.close();
       await bClient.close();

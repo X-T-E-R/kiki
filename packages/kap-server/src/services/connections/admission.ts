@@ -371,12 +371,16 @@ export class ConnectionAdmission {
       return { grantId: entry.id, revision: entry.revision, peerToken, target: this.identity, allowBridge, bridgeOperations: effectiveOperations, trustTier, meshCapabilities };
     });
   }
-  approvePeer(source: ConnectionIdentity, label: string, allowBridge = true, bridgeOperations?: readonly BridgeOperation[], trustTier: PeerTrustTier = 'restricted_peer', meshCapabilities?: readonly MeshCapability[]): Promise<PeerApproval> {
+  approvePeer(source: ConnectionIdentity, label: string, allowBridge = true, bridgeOperations?: readonly BridgeOperation[], trustTier: PeerTrustTier = 'restricted_peer', meshCapabilities?: readonly MeshCapability[], enableInbound = true): Promise<PeerApproval> {
     return this.change(async () => {
       if (this.unavailableReason !== undefined) throw new AdmissionError(403, this.unavailableReason);
-      const enabled = this.state.enabled;
-      this.state.enabled = true;
-      if (!enabled) await this.emit({ kind: 'enabled', enabled: this.status().enabled, reason: 'state_changed' });
+      if (!enableInbound) {
+        this.requireEnabled();
+      } else {
+        const enabled = this.state.enabled;
+        this.state.enabled = true;
+        if (!enabled) await this.emit({ kind: 'enabled', enabled: this.status().enabled, reason: 'state_changed' });
+      }
       if (sameIdentity(source, this.identity)) throw new AdmissionError(409, 'identity_changed');
       const peerToken = generateServerToken();
       const approved = [...new Set(bridgeOperations ?? DEFAULT_APPROVED_BRIDGE_OPERATIONS)];

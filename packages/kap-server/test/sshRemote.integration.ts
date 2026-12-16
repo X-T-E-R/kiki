@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PEER_BRIDGE_CAPABILITY_GUI_FORWARD_V1, type ConnectionIdentity, type SshRemoteProfile, type SshRemotePlan, type RemoteConnection } from '@kiki/protocol';
 import { createKlient, createConnectionKlient } from '@kiki/klient/http';
-import { ISessionManager, ISessionContext, ensureMainAgent, IListThreadsTool, IReadThreadTool, ISendMessageToThreadTool, IThreadMailboxStore, type ThreadRef } from '@kiki/agent-core-v2';
+import { ISessionManager, ISessionContext, ensureMainAgent, IListThreadsTool, IReadThreadTool, ISendMessageToThreadTool, IThreadMailboxStore, IRemoteSpaceToolBridgeService, type ThreadRef } from '@kiki/agent-core-v2';
 import { startServer, type RunningServer } from '../src/start';
 import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
 import { AdmissionError, ConnectionAdmission } from '../src/services/connections/admission';
@@ -217,8 +217,11 @@ describe('SSH connector consumed by real source KAP/broker/thread bridge', () =>
     const confirmed = await f.ready();
     const record = await ownerCall<RemoteConnection>(f.source, '/api/remote-connections/ssh/register', { purpose: 'gui', planId: confirmed.id, label: 'Target', enableInbound: true, backgroundSummary: true });
     expect(record.transport).toEqual({ kind: 'ssh', profile: profile() }); expect(record.purposes).toEqual(['gui', 'bridge']);
-    const bridgeStatus = await ownerCall<{ outbound: Array<{ connectionId?: string; grant: { operations: string[] } }> }>(f.source, '/api/thread-bridges');
-    expect(bridgeStatus.outbound.find((entry) => entry.connectionId === record.id)?.grant.operations).toEqual(['read', 'send', 'wait', 'wake', 'create', 'tools']);
+    const bridgeStatus = await ownerCall<{ outbound: Array<{ connectionId?: string; borrowTools?: boolean; grant: { operations: string[] } }> }>(f.source, '/api/thread-bridges');
+    const registeredBridge = bridgeStatus.outbound.find((entry) => entry.connectionId === record.id);
+    expect(registeredBridge?.grant.operations).toEqual(['read', 'send', 'wait', 'wake', 'create']);
+    expect(registeredBridge?.borrowTools).toBe(false);
+    expect(await f.source.core.accessor.get(IRemoteSpaceToolBridgeService).listBorrowedTools({ caller: { workspaceId: 'wd_ssh_default', sessionId: 'sess_ssh_default' } })).toEqual([]);
     expect(f.source.admission.status().enabled).toBe(false); expect(f.target.admission.status().enabled).toBe(true);
     const saved = await readFile(join(f.sourceHome, 'server', 'outbound-connections.json'), 'utf8');
     expect(saved).not.toContain(f.target.localOwnerToken); expect(saved).not.toContain(f.target.authTokenService.getToken());
@@ -290,6 +293,40 @@ describe('SSH connector consumed by real source KAP/broker/thread bridge', () =>
       await aClient.close();
       await bClient.close();
     }
+  }, 60000);
+  it('enforces atomic enableInbound=false on peer-grant and requires explicit borrowTools=true on /ssh/register to grant tools op', async () => {
+    const f = await realKapSshFixture();
+    expect(f.target.admission.status().enabled).toBe(false);
+    const peerGrantResponse = await fetch(endpoint(f.target) + '/api/remote-connections/inbound/peer-grant', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${f.target.localOwnerToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        source: f.source.admission.identity,
+        label: 'Atomic Disabled Check',
+        requestBridge: true,
+        bridgeOperations: ['read', 'send', 'wait'],
+        enableInbound: false,
+      }),
+    });
+    const peerGrantBody = await peerGrantResponse.json() as { code: number; msg: string };
+    expect(peerGrantResponse.status).toBe(403);
+    expect(peerGrantBody.msg).toBe('inbound_disabled');
+    expect(f.target.admission.status().enabled).toBe(false);
+    expect(f.target.admission.status().grants).toEqual([]);
+
+    const confirmed = await f.ready();
+    const record = await ownerCall<RemoteConnection>(f.source, '/api/remote-connections/ssh/register', {
+      purpose: 'gui',
+      planId: confirmed.id,
+      label: 'Target Borrow Tools Opt-In',
+      enableInbound: true,
+      backgroundSummary: false,
+      borrowTools: true,
+    });
+    const bridgeStatus = await ownerCall<{ outbound: Array<{ connectionId?: string; borrowTools?: boolean; grant: { operations: string[] } }> }>(f.source, '/api/thread-bridges');
+    const link = bridgeStatus.outbound.find((entry) => entry.connectionId === record.id);
+    expect(link?.grant.operations).toEqual(['read', 'send', 'wait', 'wake', 'create', 'tools']);
+    expect(link?.borrowTools).toBe(true);
   }, 60000);
   it('uses the same SSH lease in actual headless ThreadList/ThreadSend, independent bridge auth and target mailbox', async () => {
     const f = await realKapSshFixture();
