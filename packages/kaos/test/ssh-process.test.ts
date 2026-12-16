@@ -4,7 +4,7 @@ import { SshWindowsOutput } from '#/ssh-output';
 
 import { describe, expect, test } from 'vitest';
 
-import { SSHProcess } from '#/ssh';
+import { KaosSSHRemoteKillError, SSHProcess } from '#/ssh';
 
 /**
  * Build a minimal fake ssh2 ClientChannel that satisfies SSHProcess's needs:
@@ -234,6 +234,171 @@ describe('SSHProcess.kill()', () => {
     expect(fake.closeCalls).toBe(1);
     expect(exitCode).toBe(1);
     expect(proc.exitCode).toBe(1);
+  });
+
+  test('kill(SIGTERM) and kill(SIGKILL) invoke remoteKill when remote ignores channel.signal', async () => {
+    const fake = createFakeChannel();
+    const remoteSignals: string[] = [];
+    const proc = new SSHProcess(fake.channel as never, undefined, 25, async (sig) => {
+      remoteSignals.push(sig);
+      if (sig === 'KILL') {
+        fake.emitExit(137);
+        fake.emitClose();
+      }
+    });
+
+    await proc.kill('SIGTERM');
+    expect(fake.signalCalls).toEqual(['TERM']);
+    expect(remoteSignals).toEqual(['TERM']);
+    expect(proc.exitCode).toBeNull();
+
+    await proc.kill('SIGKILL');
+    expect(fake.signalCalls).toEqual(['TERM', 'KILL']);
+    expect(remoteSignals).toEqual(['TERM', 'KILL']);
+    expect(await proc.wait()).toBe(137);
+    expect(fake.closeCalls).toBe(0);
+  });
+
+  test('kill(SIGKILL) awaits remoteKill and channel.close() even when dispose() is called immediately', async () => {
+    const fake = createFakeChannel();
+    let releaseRemoteKill!: () => void;
+    let remoteKillFinished = false;
+    const remoteKillStarted = new Promise<void>((resolve) => {
+      releaseRemoteKill = resolve;
+    });
+    let resolveGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      resolveGate = resolve;
+    });
+
+    const proc = new SSHProcess(fake.channel as never, undefined, 25, async () => {
+      releaseRemoteKill();
+      await gate;
+      remoteKillFinished = true;
+    });
+
+    const killPromise = proc.kill('SIGKILL');
+    await remoteKillStarted;
+    const disposePromise = proc.dispose();
+
+    expect(remoteKillFinished).toBe(false);
+    expect(fake.closeCalls).toBe(0);
+
+    resolveGate();
+    await Promise.all([killPromise, disposePromise]);
+
+    expect(remoteKillFinished).toBe(true);
+    expect(fake.signalCalls).toEqual(['KILL']);
+    expect(fake.closeCalls).toBe(1);
+    expect(await proc.wait()).toBe(1);
+  });
+
+  test('kill(SIGKILL) still runs remoteKill once when the channel closed before SIGKILL arrived', async () => {
+    const fake = createFakeChannel();
+    const remoteSignals: string[] = [];
+    const proc = new SSHProcess(fake.channel as never, undefined, 25, async (sig) => {
+      remoteSignals.push(sig);
+    });
+
+    fake.emitExit(143);
+    fake.emitClose();
+    expect(await proc.wait()).toBe(143);
+
+    await proc.kill('SIGKILL');
+    await proc.kill('SIGKILL');
+
+    expect(remoteSignals).toEqual(['KILL']);
+  });
+
+  test('kill(SIGTERM) with remoteKill does not arm the blind channel-close fallback timer when remote ignores SIGTERM', async () => {
+    const fake = createFakeChannel();
+    const remoteSignals: string[] = [];
+    const proc = new SSHProcess(fake.channel as never, undefined, 25, async (sig) => {
+      remoteSignals.push(sig);
+    });
+
+    await proc.kill('SIGTERM');
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    expect(remoteSignals).toEqual(['TERM']);
+    expect(fake.closeCalls).toBe(0);
+    expect(proc.exitCode).toBeNull();
+  });
+
+  test('kill(SIGKILL) fails closed on Channel open failure without closing the live channel, and succeeds on later retry', async () => {
+    const fake = createFakeChannel();
+    let attempts = 0;
+    const proc = new SSHProcess(fake.channel as never, undefined, 25, async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new KaosSSHRemoteKillError('Channel open failure: open failed', 'channel_open');
+      }
+      fake.emitExit(137);
+      fake.emitClose();
+    });
+
+    await expect(proc.kill('SIGKILL')).rejects.toMatchObject({
+      name: 'KaosSSHRemoteKillError',
+      phase: 'channel_open',
+    });
+    expect(attempts).toBe(1);
+    expect(fake.closeCalls).toBe(0);
+    expect(proc.exitCode).toBeNull();
+
+    await proc.kill('SIGKILL');
+    expect(attempts).toBe(2);
+    expect(fake.closeCalls).toBe(0);
+    expect(await proc.wait()).toBe(137);
+  });
+
+  test('kill(SIGKILL) propagates non-zero remoteKill exit error without latching hard-kill completion or closing the channel', async () => {
+    const fake = createFakeChannel();
+    let attempts = 0;
+    const proc = new SSHProcess(fake.channel as never, undefined, 25, async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new KaosSSHRemoteKillError('Remote kill command failed with exit code 17', 'exit', { exitCode: 17 });
+      }
+      fake.emitExit(137);
+      fake.emitClose();
+    });
+
+    await expect(proc.kill('SIGKILL')).rejects.toMatchObject({
+      name: 'KaosSSHRemoteKillError',
+      phase: 'exit',
+      exitCode: 17,
+    });
+    expect(fake.closeCalls).toBe(0);
+    expect(proc.exitCode).toBeNull();
+
+    await proc.kill('SIGKILL');
+    expect(attempts).toBe(2);
+    expect(await proc.wait()).toBe(137);
+  });
+
+  test('kill(SIGKILL) fails closed on tracking_missing while target is live, and accepts it after remote exit', async () => {
+    const fake = createFakeChannel();
+    const proc = new SSHProcess(fake.channel as never, undefined, 25, async () => {
+      throw new KaosSSHRemoteKillError(
+        'Remote kill command failed with exit code 3: KIKI_TREE_MISSING',
+        'tracking_missing',
+        { exitCode: 3 },
+      );
+    });
+
+    await expect(proc.kill('SIGKILL')).rejects.toMatchObject({
+      name: 'KaosSSHRemoteKillError',
+      phase: 'tracking_missing',
+      exitCode: 3,
+    });
+    expect(fake.closeCalls).toBe(0);
+    expect(proc.exitCode).toBeNull();
+
+    fake.emitExit(0);
+    fake.emitClose();
+    expect(await proc.wait()).toBe(0);
+
+    await expect(proc.kill('SIGKILL')).resolves.toBeUndefined();
   });
 });
 

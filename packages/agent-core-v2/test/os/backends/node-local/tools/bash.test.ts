@@ -18,6 +18,7 @@ import { _clearScopedRegistryForTests, registerScopedService, ScopeActivation } 
 import { LifecycleScope } from '#/app/scopes';
 import { IAgentPermissionModeService } from '#/agent/permissionMode/permissionMode';
 import { IAgentGoalService } from '#/agent/goal/goal';
+import { ILogService } from '#/_base/log/log';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { MAIN_FOREGROUND_AUTO_DETACH_MS } from '#/agent/task/foregroundPolicy';
 import { IFlagService } from '#/app/flag/flag';
@@ -771,6 +772,7 @@ function bashTool(
     disposeLease?: () => void;
     scope?: IAgentScopeContext;
     goals?: IAgentGoalService;
+    log?: ILogService;
     prepareFor?: IAgentRuntimeService['prepareFor'];
   } = {},
 ): IBashTool {
@@ -802,6 +804,7 @@ function bashTool(
       reg.defineInstance(IAgentPermissionModeService, options.permissionMode ?? stubPermissionModeService(() => 'manual'));
       if (options.scope !== undefined) reg.defineInstance(IAgentScopeContext, options.scope);
       if (options.goals !== undefined) reg.defineInstance(IAgentGoalService, options.goals);
+      if (options.log !== undefined) reg.defineInstance(ILogService, options.log);
     },
   });
   return services.get(IBashTool);
@@ -2735,6 +2738,70 @@ describe('orphan grandchild cleanup after early root exit (process-task.ts:122)'
     expect(disposed).toBe(true);
   });
 
+  it('reaps remote SSH processes with SIGKILL after aborted exit even on Windows hosts, while skipping SIGKILL on normal completion', async () => {
+    const { ProcessTask } = await import('#/agent/tools/os/bash/process-task');
+
+    const runScenario = async (aborted: boolean) => {
+      const signals: (NodeJS.Signals | undefined)[] = [];
+      let resolveWait!: (code: number) => void;
+      const waitPromise = new Promise<number>((resolve) => { resolveWait = resolve; });
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const proc: IHostProcess = {
+        _serviceBrand: undefined,
+        stdin: new PassThrough(),
+        stdout,
+        stderr,
+        pid: -1,
+        exitCode: null,
+        wait: () => waitPromise,
+        kill: async (sig) => {
+          signals.push(sig);
+          if (sig === 'SIGTERM') {
+            stdout.end();
+            stderr.end();
+            resolveWait(143);
+          }
+        },
+        dispose: async () => {
+          stdout.destroy();
+          stderr.destroy();
+        },
+      };
+      const controller = new AbortController();
+      const task = new ProcessTask(proc, 'journalctl', 'remote ssh', undefined, undefined, {
+        targetPlatform: 'posix',
+        remote: true,
+      });
+      const settled: string[] = [];
+      const started = task.start({
+        signal: controller.signal,
+        appendOutput: () => {},
+        settle: async (outcome) => {
+          settled.push(outcome.status);
+          return true;
+        },
+      });
+      if (aborted) {
+        controller.abort();
+      } else {
+        stdout.end();
+        stderr.end();
+        resolveWait(0);
+      }
+      await started;
+      return { signals, settled };
+    };
+
+    const abortedResult = await runScenario(true);
+    expect(abortedResult.signals).toEqual(['SIGTERM', 'SIGKILL']);
+    expect(abortedResult.settled).toEqual(['killed']);
+
+    const normalResult = await runScenario(false);
+    expect(normalResult.signals).toEqual([]);
+    expect(normalResult.settled).toEqual(['completed']);
+  });
+
   it('kills a SIGTERM-ignoring grandchild spawned by an early-exiting parent within 2s on forceStop', async () => {
     const { existsSync, readFileSync, writeFileSync } = await import('node:fs');
     const { mkdtemp, rm } = await import('node:fs/promises');
@@ -2917,5 +2984,67 @@ describe('orphan grandchild cleanup after early root exit (process-task.ts:122)'
     } as ExecutableToolContext);
     expect(result.isError).not.toBe(true);
     expect(result.output).toContain('spawned-ok');
+  });
+
+  it('logs late-spawn cleanup failures after abort and still disposes process and lease', async () => {
+    let resolveLateSpawn!: (proc: IHostProcess) => void;
+    const disposeSpy = vi.fn();
+    const disposeLease = vi.fn();
+    const logError = vi.fn();
+    const fakeLog = {
+      _serviceBrand: undefined,
+      trace: vi.fn(),
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: logError,
+      child: () => fakeLog,
+    } as unknown as ILogService;
+    const lateProc = {
+      ...processWithOpenStreamsThatExitOnKill(),
+      kill: vi.fn(async () => {
+        throw new Error('remote kill failed: tracking_missing');
+      }),
+      dispose: disposeSpy,
+    } as unknown as IHostProcess;
+    const slowSpawn = vi.fn(
+      () =>
+        new Promise<IHostProcess>((resolve) => {
+          resolveLateSpawn = resolve;
+        }),
+    );
+    const { runner } = createTestRunner(slowSpawn);
+    const tool = bashTool(
+      runner,
+      posixEnv,
+      createTestCtx('/tmp'),
+      createFakeTaskService().service,
+      stubToolPolicy(),
+      stubConfig(),
+      { disposeLease, log: fakeLog },
+    );
+    const abortController = new AbortController();
+    const runPromise = executeTool(
+      tool,
+      context({ command: 'sleep 60', timeout: 5 }, abortController.signal),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    abortController.abort(userCancellationReason());
+    const result = await runPromise;
+    expect(result.isError).toBe(true);
+    expect(result.output).toContain('Aborted before command started');
+    expect(disposeLease).toHaveBeenCalledTimes(1);
+
+    resolveLateSpawn(lateProc);
+    await vi.waitFor(() => {
+      expect(disposeSpy).toHaveBeenCalledTimes(1);
+      expect(logError).toHaveBeenCalledWith(
+        'failed to clean up late-spawned bash process after abort or timeout',
+        expect.objectContaining({
+          command: 'sleep 60',
+          error: expect.any(Error),
+        }),
+      );
+    }, { timeout: 2_000, interval: 10 });
   });
 });

@@ -1,13 +1,18 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server as NetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { Server, utils } from 'ssh2';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { SSHKaos } from '@kiki/kaos/ssh';
 import { SshConnectionManager } from '@kiki/kaos/ssh-connection';
+import { IAgentTaskService } from '#/agent/task/task';
+import { HostProcessError, HostProcessErrorCode } from '#/os/interface/hostProcess';
 import type { ISshHostService } from '#/app/ssh/sshService';
 import { EventBusService } from '#/app/event/eventBusService';
 import { IEventBus } from '#/app/event/eventBus';
@@ -47,6 +52,7 @@ import { SyncDescriptor } from '#/_base/di/descriptors';
 import { TestInstantiationService } from '#/_base/di/test';
 import { sshTestTools } from './stubs';
 import { stubWireJournal } from '../../../wire/stubs';
+import { configServices, createTestAgent } from '../../../harness';
 
 const openTools: ReturnType<typeof sshTestTools>[] = [];
 
@@ -888,20 +894,16 @@ describe('SSH tools over a real ssh2 transport', () => {
 
   it('resolves Homebrew/standard POSIX rg path once per SSH connection when non-interactive PATH omits rg', async () => {
     const calls: string[][] = [];
-    const makeProc = (stdoutText: string, exitCode = 0) => {
-      const stdout = (async function* () { yield Buffer.from(stdoutText); })();
-      const stderr = (async function* () {})();
-      return {
-        pid: 1,
-        exitCode,
-        stdin: null,
-        stdout,
-        stderr,
-        wait: async () => exitCode,
-        kill: async () => {},
-        dispose: () => {},
-      };
-    };
+    const makeProc = (stdoutText: string, exitCode = 0) => ({
+      pid: 1,
+      exitCode,
+      stdin: null,
+      stdout: Readable.from([Buffer.from(stdoutText)]),
+      stderr: Readable.from([]),
+      wait: async () => exitCode,
+      kill: async () => {},
+      dispose: () => {},
+    });
     const fakeSsh = {
       osEnv: { osKind: 'macOS', shellName: 'sh', shellPath: '/bin/sh' },
       getcwd: () => '/Users/example',
@@ -951,6 +953,673 @@ describe('SSH tools over a real ssh2 transport', () => {
     expect(cfg.globs).toEqual(['*.txt', '*.md', '!*.ignore.txt']);
     f.remote.dispose();
   });
+
+  it.skipIf(process.platform !== 'win32')('kills a Windows SSH PowerShell descendant tree on ProcessTask.forceStop without harming a sibling SSH command', async () => {
+    const f = await fixture('win32');
+    await f.remote.connect();
+    f.response.executePowerShell = true;
+    const targetPidFile = join(f.home, 'win-ssh-target.pid');
+    const siblingPidFile = join(f.home, 'win-ssh-sibling.pid');
+    const targetScriptFile = join(f.home, 'win-ssh-target.cjs');
+    const siblingScriptFile = join(f.home, 'win-ssh-sibling.cjs');
+    await writeFile(
+      targetScriptFile,
+      [
+        'const fs = require("node:fs");',
+        `fs.writeFileSync(${JSON.stringify(targetPidFile)}, String(process.pid));`,
+        'setInterval(() => {}, 1000);',
+      ].join('\n'),
+    );
+    await writeFile(
+      siblingScriptFile,
+      [
+        'const fs = require("node:fs");',
+        `fs.writeFileSync(${JSON.stringify(siblingPidFile)}, String(process.pid));`,
+        'setTimeout(() => { process.stdout.write("win-ssh-sibling-ok\\n"); process.exit(0); }, 1200);',
+      ].join('\n'),
+    );
+    const quotePs = (v: string) => `'${v.replaceAll("'", "''")}'`;
+    const targetProc = await f.remote.process.spawn(
+      'powershell.exe',
+      ['-Command', `& ${quotePs(process.execPath)} ${quotePs(targetScriptFile)}`],
+      { cwd: f.home },
+    );
+    const siblingProc = await f.remote.process.spawn(
+      'powershell.exe',
+      ['-Command', `& ${quotePs(process.execPath)} ${quotePs(siblingScriptFile)}`],
+      { cwd: f.home },
+    );
+    targetProc.stdin.end();
+    siblingProc.stdin.end();
+    const siblingOut = text(siblingProc.stdout);
+    const { ProcessTask } = await import('#/agent/tools/os/bash/process-task');
+    const task = new ProcessTask(targetProc, 'node hang', 'ssh forceStop', undefined, undefined, {
+      targetPlatform: 'win32',
+      remote: true,
+    });
+    const isAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+      }
+    };
+    let targetPid = -1;
+    let siblingPid = -1;
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(targetPidFile)).toBe(true);
+        expect(existsSync(siblingPidFile)).toBe(true);
+      }, { timeout: 15_000, interval: 50 });
+      targetPid = Number(readFileSync(targetPidFile, 'utf8').trim());
+      siblingPid = Number(readFileSync(siblingPidFile, 'utf8').trim());
+      expect(isAlive(targetPid)).toBe(true);
+      expect(isAlive(siblingPid)).toBe(true);
+
+      await task.forceStop();
+
+      await vi.waitFor(() => {
+        expect(isAlive(targetPid)).toBe(false);
+      }, { timeout: 10_000, interval: 50 });
+      expect(() => process.kill(targetPid, 0)).toThrow(/ESRCH/);
+
+      expect(await siblingProc.wait()).toBe(0);
+      expect((await siblingOut).trim()).toBe('win-ssh-sibling-ok');
+      await siblingProc.dispose();
+      f.remote.dispose();
+    } finally {
+      if (targetPid > 0 && isAlive(targetPid)) {
+        try { process.kill(targetPid, 'SIGKILL'); } catch {}
+      }
+      if (siblingPid > 0 && isAlive(siblingPid)) {
+        try { process.kill(siblingPid, 'SIGKILL'); } catch {}
+      }
+    }
+  }, 30_000);
+
+  it.skipIf(spawnSync('sh', ['-c', 'true'], { stdio: 'ignore' }).status !== 0)('reaps a POSIX SSH descendant tree when sshd ignores signals and ProcessTask is aborted via forceStop', async () => {
+    const f = await fixture('posix');
+    const toPosix = (input: string) => {
+      const normalized = input.replaceAll('\\', '/');
+      if (process.platform === 'win32') {
+        const drive = /^([A-Za-z]):\/(.*)$/.exec(normalized);
+        if (drive !== null) return `/${drive[1]!.toLowerCase()}/${drive[2]}`;
+      }
+      return normalized;
+    };
+    const dir = await mkdtemp(join(tmpdir(), 'kiki-ssh-posix-kill-'));
+    tempHomes.push(dir);
+    const posixDir = toPosix(dir);
+    const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 })
+      .privateKey.export({ type: 'pkcs1', format: 'pem' })
+      .toString();
+    const server = new Server({ hostKeys: [privateKey] }, (client) => {
+      client.on('error', () => undefined);
+      client.on('authentication', (ctx) => {
+        if (ctx.method === 'password' && ctx.username === 'tester' && ctx.password === 'pw') ctx.accept();
+        else ctx.reject();
+      });
+      client.on('ready', () => client.on('session', (accept) => {
+        const session = accept();
+        session.on('sftp', (acceptSftp) => {
+          const sftp = acceptSftp();
+          const dirAttrs = { mode: 0o040755, size: 0, uid: 1000, gid: 1000, atime: 0, mtime: 1 };
+          sftp.on('REALPATH', (req) => sftp.name(req, [{ filename: posixDir, longname: posixDir, attrs: dirAttrs }]));
+          sftp.on('STAT', (req) => sftp.attrs(req, dirAttrs));
+          sftp.on('LSTAT', (req) => sftp.attrs(req, dirAttrs));
+        });
+        session.on('exec', (acceptExec, _reject, info) => {
+          const channel = acceptExec();
+          if (info.command.includes('KIKI_SSH_ENV')) {
+            channel.write('KIKI_SSH_ENV\nLinux\nx86_64\n6.8.0\n/bin/sh\n');
+            channel.exit(0);
+            channel.end();
+            return;
+          }
+          const child = spawn('sh', ['-c', info.command], { env: { ...process.env, TMPDIR: posixDir } });
+          channel.pipe(child.stdin);
+          child.stdout.pipe(channel, { end: false });
+          child.stderr.pipe(channel.stderr, { end: false });
+          child.once('close', (code) => { channel.exit(code ?? 1); channel.end(); });
+        });
+      }));
+    });
+    const listener = createServer({ noDelay: true }, (socket) => server.injectSocket(socket));
+    openServers.push(listener);
+    await new Promise<void>((resolve) => listener.listen(0, '127.0.0.1', resolve));
+    const address = listener.address();
+    if (address === null || typeof address === 'string') throw new Error('server did not bind');
+    const manager = new SshConnectionManager(async () => ({
+      hostname: '127.0.0.1',
+      port: address.port,
+      username: 'tester',
+      password: 'pw',
+      agent: 'none',
+      knownHostsFiles: [join(f.home, 'known_hosts_posix')],
+      autoTrustFirstKey: true,
+    }));
+    openManagers.push(manager);
+    const hosts = {
+      status: (id: string, workspaceId?: string) => ({ ...manager.status(id), workspaceId }),
+      connect: (id: string) => manager.get(id),
+      onStatus: (cb: (status: { hostId: string; workspaceId: string; state: 'ready' | 'idle' | 'disconnected' | 'connecting' | 'failed'; generation: number }) => void) =>
+        manager.onStatus((status) => cb({ ...status, workspaceId: 'workspace' })),
+    } as ISshHostService;
+    const remote = new SshRuntime('workspace', { id: 'linux', name: 'linux', source: 'kiki' }, hosts);
+    await remote.connect();
+
+    const pidFile = join(dir, 'posix-child.pid');
+    const nodeExec = toPosix(process.execPath);
+    const nodeCode = [
+      'const fs=require("node:fs");',
+      'process.on("SIGTERM",()=>{});',
+      `fs.writeFileSync(${JSON.stringify(pidFile.replaceAll('\\', '/'))},String(process.pid));`,
+      'setInterval(()=>{},1000);',
+    ].join('');
+    const quotePosix = (s: string) => `'${s.replaceAll("'", "'\"'\"'")}'`;
+    const proc = await remote.process.spawn(
+      'sh',
+      ['-c', `${quotePosix(nodeExec)} -e ${quotePosix(nodeCode)}`],
+      { cwd: posixDir },
+    );
+    proc.stdin.end();
+    const { ProcessTask } = await import('#/agent/tools/os/bash/process-task');
+    const task = new ProcessTask(proc, 'journalctl', 'remote posix', undefined, undefined, {
+      targetPlatform: 'posix',
+      remote: true,
+    });
+    const isAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+      }
+    };
+    let childPid = -1;
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(pidFile)).toBe(true);
+      }, { timeout: 10_000, interval: 25 });
+      childPid = Number(readFileSync(pidFile, 'utf8').trim());
+      expect(isAlive(childPid)).toBe(true);
+
+      await task.forceStop();
+
+      await vi.waitFor(() => {
+        expect(isAlive(childPid)).toBe(false);
+      }, { timeout: 5_000, interval: 25 });
+      expect(() => process.kill(childPid, 0)).toThrow(/ESRCH/);
+    } finally {
+      if (childPid > 0 && isAlive(childPid)) {
+        try { process.kill(childPid, 'SIGKILL'); } catch {}
+      }
+      remote.dispose();
+      f.remote.dispose();
+    }
+  }, 30_000);
+
+  it.skipIf(spawnSync('sh', ['-c', 'true'], { stdio: 'ignore' }).status !== 0)('retains cleanupPending and throws HostProcessError(KillFailed) when remote kill exits non-zero or times out, then succeeds on retry', async () => {
+    const toPosix = (input: string) => {
+      const normalized = input.replaceAll('\\', '/');
+      if (process.platform === 'win32') {
+        const drive = /^([A-Za-z]):\/(.*)$/.exec(normalized);
+        if (drive !== null) return `/${drive[1]!.toLowerCase()}/${drive[2]}`;
+      }
+      return normalized;
+    };
+    const isPosixAlive = (pid: number): boolean =>
+      spawnSync('sh', ['-c', `kill -0 ${String(pid)}`], { stdio: 'ignore' }).status === 0;
+    const dir = await mkdtemp(join(tmpdir(), 'kiki-ssh-f3-'));
+    tempHomes.push(dir);
+    const posixDir = toPosix(dir);
+    let killMode: 'exit17' | 'timeout' | 'normal' = 'exit17';
+    const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 })
+      .privateKey.export({ type: 'pkcs1', format: 'pem' })
+      .toString();
+
+    const server = new Server({ hostKeys: [privateKey] }, (client) => {
+      client.on('error', () => undefined);
+      client.on('authentication', (ctx) => {
+        if (ctx.method === 'password' && ctx.username === 'tester' && ctx.password === 'pw') ctx.accept();
+        else ctx.reject();
+      });
+      client.on('ready', () => client.on('session', (accept) => {
+        const session = accept();
+        session.on('sftp', (acceptSftp) => {
+          const sftp = acceptSftp();
+          const dirAttrs = { mode: 0o040755, size: 0, uid: 1000, gid: 1000, atime: 0, mtime: 1 };
+          sftp.on('REALPATH', (req) => sftp.name(req, [{ filename: posixDir, longname: posixDir, attrs: dirAttrs }]));
+          sftp.on('STAT', (req) => sftp.attrs(req, dirAttrs));
+          sftp.on('LSTAT', (req) => sftp.attrs(req, dirAttrs));
+        });
+        session.on('exec', (acceptExec, _reject, info) => {
+          const channel = acceptExec();
+          if (info.command.includes('KIKI_SSH_ENV')) {
+            channel.write('KIKI_SSH_ENV\nLinux\nx86_64\n6.8.0\n/bin/sh\n');
+            channel.exit(0);
+            channel.end();
+            return;
+          }
+          if (info.command.includes('KIKI_TREE')) {
+            if (killMode === 'exit17') {
+              channel.stderr.write('remote kill refused\n');
+              channel.exit(17);
+              channel.end();
+              return;
+            }
+            if (killMode === 'timeout') {
+              return;
+            }
+          }
+          const child = spawn('sh', ['-c', info.command], { env: { ...process.env, TMPDIR: posixDir } });
+          channel.pipe(child.stdin);
+          child.stdout.pipe(channel, { end: false });
+          child.stderr.pipe(channel.stderr, { end: false });
+          child.once('close', (code) => { channel.exit(code ?? 1); channel.end(); });
+        });
+      }));
+    });
+    const listener = createServer({ noDelay: true }, (socket) => server.injectSocket(socket));
+    openServers.push(listener);
+    await new Promise<void>((resolve) => listener.listen(0, '127.0.0.1', resolve));
+    const address = listener.address();
+    if (address === null || typeof address === 'string') throw new Error('server did not bind');
+
+    const kaos = await SSHKaos.create({
+      host: '127.0.0.1',
+      port: address.port,
+      username: 'tester',
+      password: 'pw',
+      hostVerifier: () => true,
+      operationTimeoutMs: 1_500,
+    });
+    await kaos.probeEnvironment();
+    const procService = new SshHostProcessService(async () => kaos);
+    const ctx = createTestAgent(
+      configServices(() => ({ providers: {}, task: { killGracePeriodMs: 150 } })),
+    );
+    const tasks = ctx.get(IAgentTaskService);
+    const { ProcessTask } = await import('#/agent/tools/os/bash/process-task');
+
+    const pidFile = join(dir, 'f3-target.pid');
+    const pidPosix = toPosix(pidFile);
+    const proc = await procService.spawn(
+      'sh',
+      ['-c', `trap "" TERM; printf "%s\\n" "$$" > '${pidPosix}'; sleep 60 & wait`],
+      { cwd: posixDir },
+    );
+    proc.stdin.end();
+    const taskId = tasks.registerTask(
+      new ProcessTask(proc, 'sleep 60', 'ssh f3 stop', undefined, undefined, {
+        targetPlatform: 'posix',
+        remote: true,
+      }),
+      { detached: true },
+    );
+
+    let targetPid = -1;
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(pidFile)).toBe(true);
+      }, { timeout: 10_000, interval: 25 });
+      targetPid = Number(readFileSync(pidFile, 'utf8').trim());
+      expect(isPosixAlive(targetPid)).toBe(true);
+
+      let firstError: unknown;
+      try {
+        await tasks.stop(taskId, 'stop while exit17');
+      } catch (error) {
+        firstError = error;
+      }
+      expect(firstError).toBeInstanceOf(HostProcessError);
+      expect((firstError as HostProcessError).code).toBe(HostProcessErrorCode.KillFailed);
+      expect((firstError as HostProcessError).details).toMatchObject({ cleanupComplete: false, phase: 'exit', exitCode: 17 });
+      expect(tasks.getTask(taskId)?.cleanupPending).toBe(true);
+      expect(tasks.getTask(taskId)?.status).not.toBe('killed');
+      expect(isPosixAlive(targetPid)).toBe(true);
+      expect(kaos.activeProcesses).toBe(1);
+
+      killMode = 'timeout';
+      let timeoutError: unknown;
+      try {
+        await tasks.stop(taskId, 'stop while timeout');
+      } catch (error) {
+        timeoutError = error;
+      }
+      expect(timeoutError).toBeInstanceOf(HostProcessError);
+      expect((timeoutError as HostProcessError).code).toBe(HostProcessErrorCode.KillFailed);
+      expect((timeoutError as HostProcessError).details).toMatchObject({ cleanupComplete: false, phase: 'timeout' });
+      expect(tasks.getTask(taskId)?.cleanupPending).toBe(true);
+      expect(isPosixAlive(targetPid)).toBe(true);
+      expect(kaos.activeProcesses).toBe(1);
+
+      killMode = 'normal';
+      const settled = await tasks.stop(taskId, 'retry stop');
+      expect(settled?.status).toBe('killed');
+      expect(settled?.cleanupPending).toBeFalsy();
+      await vi.waitFor(() => {
+        expect(isPosixAlive(targetPid)).toBe(false);
+      }, { timeout: 5_000, interval: 25 });
+      expect(kaos.activeProcesses).toBe(0);
+    } finally {
+      if (targetPid > 0 && isPosixAlive(targetPid)) {
+        spawnSync('sh', ['-c', `kill -KILL ${String(targetPid)}`], { stdio: 'ignore' });
+      }
+      await kaos.close().catch(() => undefined);
+    }
+  }, 30_000);
+
+  it.skipIf(process.platform !== 'win32')('kills a >8191-char Windows SSH .ps1 launcher descendant tree on forceStop and cleans up both .ps1 and tracking dir', async () => {
+    const winTemp = await mkdtemp(join(tmpdir(), 'kiki-ssh-win-long-'));
+    tempHomes.push(winTemp);
+    const winTempSlash = winTemp.replaceAll('\\', '/');
+    const seenExecLengths: number[] = [];
+    const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 })
+      .privateKey.export({ type: 'pkcs1', format: 'pem' })
+      .toString();
+
+    const toLocalPath = (remotePath: string): string => {
+      const cleaned = remotePath.startsWith('/') && /^\/[A-Za-z]:\//.test(remotePath)
+        ? remotePath.slice(1)
+        : remotePath;
+      return cleaned.replaceAll('/', '\\');
+    };
+
+    const server = new Server({ hostKeys: [privateKey] }, (client) => {
+      client.on('error', () => undefined);
+      client.on('authentication', (ctx) => {
+        if (ctx.method === 'password' && ctx.username === 'tester' && ctx.password === 'pw') ctx.accept();
+        else ctx.reject();
+      });
+      client.on('ready', () => client.on('session', (accept) => {
+        const session = accept();
+        session.on('sftp', (acceptSftp) => {
+          const sftp = acceptSftp();
+          const handles = new Map<number, { path: string; chunks: Buffer[] }>();
+          let nextId = 1;
+          const dirAttrs = { mode: 0o040755, size: 0, uid: 0, gid: 0, atime: 0, mtime: 1 };
+          const fileAttrs = (size: number) => ({ mode: 0o100644, size, uid: 0, gid: 0, atime: 0, mtime: 1 });
+          sftp.on('REALPATH', (req, path) => {
+            const target = path === '.' ? `/${winTempSlash}` : (path.startsWith('/') ? path : `/${path}`);
+            sftp.name(req, [{ filename: target, longname: target, attrs: dirAttrs }]);
+          });
+          sftp.on('STAT', (req, path) => {
+            const local = toLocalPath(path);
+            if (!existsSync(local)) sftp.status(req, utils.sftp.STATUS_CODE.NO_SUCH_FILE);
+            else sftp.attrs(req, local.toLowerCase() === winTemp.toLowerCase() ? dirAttrs : fileAttrs(readFileSync(local).length));
+          });
+          sftp.on('LSTAT', (req, path) => {
+            const local = toLocalPath(path);
+            if (!existsSync(local)) sftp.status(req, utils.sftp.STATUS_CODE.NO_SUCH_FILE);
+            else sftp.attrs(req, local.toLowerCase() === winTemp.toLowerCase() ? dirAttrs : fileAttrs(readFileSync(local).length));
+          });
+          sftp.on('OPEN', (req, path) => {
+            const id = nextId++;
+            handles.set(id, { path: toLocalPath(path), chunks: [] });
+            const buf = Buffer.alloc(4);
+            buf.writeUInt32BE(id);
+            sftp.handle(req, buf);
+          });
+          sftp.on('WRITE', (req, handleBuf, _offset, data) => {
+            const entry = handles.get(handleBuf.readUInt32BE(0));
+            if (entry) entry.chunks.push(Buffer.from(data));
+            sftp.status(req, utils.sftp.STATUS_CODE.OK);
+          });
+          sftp.on('CLOSE', (req, handleBuf) => {
+            const id = handleBuf.readUInt32BE(0);
+            const entry = handles.get(id);
+            handles.delete(id);
+            if (entry) writeFileSync(entry.path, Buffer.concat(entry.chunks));
+            sftp.status(req, utils.sftp.STATUS_CODE.OK);
+          });
+          sftp.on('REMOVE', (req, path) => {
+            const local = toLocalPath(path);
+            if (!existsSync(local)) {
+              sftp.status(req, utils.sftp.STATUS_CODE.NO_SUCH_FILE);
+              return;
+            }
+            unlinkSync(local);
+            sftp.status(req, utils.sftp.STATUS_CODE.OK);
+          });
+        });
+        session.on('exec', (acceptExec, _reject, info) => {
+          const channel = acceptExec();
+          seenExecLengths.push(info.command.length);
+          expect(info.command.length).toBeLessThanOrEqual(8191);
+          if (info.command.includes('KIKI_SSH_ENV')) {
+            channel.exit(1);
+            channel.end();
+            return;
+          }
+          const encoded = /-EncodedCommand ([A-Za-z0-9+/=]+)$/.exec(info.command);
+          const decoded = encoded ? Buffer.from(encoded[1]!, 'base64').toString('utf16le') : info.command;
+          if (decoded.includes('KIKI_SSH_WINDOWS')) {
+            channel.write(`KIKI_SSH_WINDOWS\nAMD64\n10.0.26100\npowershell.exe\ncmd\n936\n${winTempSlash}/\n`);
+            channel.exit(0);
+            channel.end();
+            return;
+          }
+          if (encoded === null) {
+            channel.exit(1);
+            channel.end();
+            return;
+          }
+          const child = spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded[1]!], {
+            env: { ...process.env, TEMP: winTemp, TMP: winTemp },
+          });
+          child.stdout.pipe(channel, { end: false });
+          child.stderr.pipe(channel.stderr, { end: false });
+          child.once('close', (code) => { channel.exit(code ?? 1); channel.end(); });
+          child.stdin.end();
+        });
+      }));
+    });
+    const listener = createServer({ noDelay: true }, (socket) => server.injectSocket(socket));
+    openServers.push(listener);
+    await new Promise<void>((resolve) => listener.listen(0, '127.0.0.1', resolve));
+    const address = listener.address();
+    if (address === null || typeof address === 'string') throw new Error('server did not bind');
+
+    const kaos = await SSHKaos.create({
+      host: '127.0.0.1',
+      port: address.port,
+      username: 'tester',
+      password: 'pw',
+      hostVerifier: () => true,
+    });
+    await kaos.probeEnvironment();
+    const isAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+      }
+    };
+    let targetPid = -1;
+    try {
+      const procService = new SshHostProcessService(async () => kaos);
+      const pidFile = join(winTemp, 'long-win.pid');
+      const scriptFile = join(winTemp, 'long-win.cjs');
+      await writeFile(
+        scriptFile,
+        [
+          'const fs = require("node:fs");',
+          `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+          'setInterval(() => {}, 1000);',
+        ].join('\n'),
+      );
+      const quotePs = (v: string) => `'${v.replaceAll("'", "''")}'`;
+      const padding = `# ${'x'.repeat(5000)}`;
+      const proc = await procService.spawn(
+        'powershell.exe',
+        ['-Command', `${padding}\n& ${quotePs(process.execPath)} ${quotePs(scriptFile)}`],
+        { cwd: winTempSlash },
+      );
+      proc.stdin.end();
+      const { ProcessTask } = await import('#/agent/tools/os/bash/process-task');
+      const task = new ProcessTask(proc, 'long ps1 hang', 'win long ps1', undefined, undefined, {
+        targetPlatform: 'win32',
+        remote: true,
+      });
+      await vi.waitFor(() => {
+        expect(existsSync(pidFile)).toBe(true);
+      }, { timeout: 15_000, interval: 50 });
+      targetPid = Number(readFileSync(pidFile, 'utf8').trim());
+      expect(isAlive(targetPid)).toBe(true);
+      expect(readdirSync(winTemp).some((name) => /^kiki-ssh-.*\.ps1$/.test(name))).toBe(true);
+
+      await task.forceStop();
+
+      await vi.waitFor(() => {
+        expect(isAlive(targetPid)).toBe(false);
+      }, { timeout: 10_000, interval: 50 });
+      expect(() => process.kill(targetPid, 0)).toThrow(/ESRCH/);
+      expect(readdirSync(winTemp).filter((name) => /^kiki-ssh-.*\.ps1$/.test(name))).toEqual([]);
+      expect(readdirSync(winTemp).filter((name) => name.startsWith('.kiki-ssh-'))).toEqual([]);
+      expect(seenExecLengths.every((len) => len <= 8191)).toBe(true);
+    } finally {
+      if (targetPid > 0 && isAlive(targetPid)) {
+        try { process.kill(targetPid, 'SIGKILL'); } catch {}
+      }
+      await kaos.close().catch(() => undefined);
+    }
+  }, 30_000);
+
+  it.skipIf(spawnSync('sh', ['-c', 'true'], { stdio: 'ignore' }).status !== 0)('fails closed with tracking_missing instead of reporting killed when kill exec sees a different TMPDIR than the live target', async () => {
+    const toPosix = (input: string) => {
+      const normalized = input.replaceAll('\\', '/');
+      if (process.platform === 'win32') {
+        const drive = /^([A-Za-z]):\/(.*)$/.exec(normalized);
+        if (drive !== null) return `/${drive[1]!.toLowerCase()}/${drive[2]}`;
+      }
+      return normalized;
+    };
+    const isPosixAlive = (pid: number): boolean =>
+      spawnSync('sh', ['-c', `kill -0 ${String(pid)}`], { stdio: 'ignore' }).status === 0;
+    const targetTmp = await mkdtemp(join(tmpdir(), 'kiki-ssh-tmp-a-'));
+    const mismatchedTmp = await mkdtemp(join(tmpdir(), 'kiki-ssh-tmp-b-'));
+    tempHomes.push(targetTmp, mismatchedTmp);
+    const targetTmpPosix = toPosix(targetTmp);
+    let killTmpPosix = toPosix(mismatchedTmp);
+    const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 })
+      .privateKey.export({ type: 'pkcs1', format: 'pem' })
+      .toString();
+
+    const server = new Server({ hostKeys: [privateKey] }, (client) => {
+      client.on('error', () => undefined);
+      client.on('authentication', (ctx) => {
+        if (ctx.method === 'password' && ctx.username === 'tester' && ctx.password === 'pw') ctx.accept();
+        else ctx.reject();
+      });
+      client.on('ready', () => client.on('session', (accept) => {
+        const session = accept();
+        session.on('sftp', (acceptSftp) => {
+          const sftp = acceptSftp();
+          const dirAttrs = { mode: 0o040755, size: 0, uid: 1000, gid: 1000, atime: 0, mtime: 1 };
+          sftp.on('REALPATH', (req) => sftp.name(req, [{ filename: targetTmpPosix, longname: targetTmpPosix, attrs: dirAttrs }]));
+          sftp.on('STAT', (req) => sftp.attrs(req, dirAttrs));
+          sftp.on('LSTAT', (req) => sftp.attrs(req, dirAttrs));
+        });
+        session.on('exec', (acceptExec, _reject, info) => {
+          const channel = acceptExec();
+          if (info.command.includes('KIKI_SSH_ENV')) {
+            channel.write('KIKI_SSH_ENV\nLinux\nx86_64\n6.8.0\n/bin/sh\n');
+            channel.exit(0);
+            channel.end();
+            return;
+          }
+          const isKillExec = info.command.includes('KIKI_TREE');
+          const child = spawn('sh', ['-c', info.command], {
+            env: { ...process.env, TMPDIR: isKillExec ? killTmpPosix : targetTmpPosix },
+          });
+          channel.pipe(child.stdin);
+          child.stdout.pipe(channel, { end: false });
+          child.stderr.pipe(channel.stderr, { end: false });
+          child.once('close', (code) => { channel.exit(code ?? 1); channel.end(); });
+        });
+      }));
+    });
+    const listener = createServer({ noDelay: true }, (socket) => server.injectSocket(socket));
+    openServers.push(listener);
+    await new Promise<void>((resolve) => listener.listen(0, '127.0.0.1', resolve));
+    const address = listener.address();
+    if (address === null || typeof address === 'string') throw new Error('server did not bind');
+
+    const kaos = await SSHKaos.create({
+      host: '127.0.0.1',
+      port: address.port,
+      username: 'tester',
+      password: 'pw',
+      hostVerifier: () => true,
+    });
+    await kaos.probeEnvironment();
+    const procService = new SshHostProcessService(async () => kaos);
+    const ctx = createTestAgent(
+      configServices(() => ({ providers: {}, task: { killGracePeriodMs: 150 } })),
+    );
+    const tasks = ctx.get(IAgentTaskService);
+    const { ProcessTask } = await import('#/agent/tools/os/bash/process-task');
+
+    const pidFile = join(targetTmp, 'missing-track.pid');
+    const pidPosix = toPosix(pidFile);
+    const proc = await procService.spawn(
+      'sh',
+      ['-c', `trap "" TERM; printf "%s\\n" "$$" > '${pidPosix}'; sleep 60 & wait`],
+      { cwd: targetTmpPosix },
+    );
+    proc.stdin.end();
+    const taskId = tasks.registerTask(
+      new ProcessTask(proc, 'sleep 60', 'ssh tracking missing', undefined, undefined, {
+        targetPlatform: 'posix',
+        remote: true,
+      }),
+      { detached: true },
+    );
+
+    let targetPid = -1;
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(pidFile)).toBe(true);
+      }, { timeout: 10_000, interval: 25 });
+      targetPid = Number(readFileSync(pidFile, 'utf8').trim());
+      expect(isPosixAlive(targetPid)).toBe(true);
+
+      let stopError: unknown;
+      try {
+        await tasks.stop(taskId, 'stop with mismatched TMPDIR');
+      } catch (error) {
+        stopError = error;
+      }
+      expect(stopError).toBeInstanceOf(HostProcessError);
+      expect((stopError as HostProcessError).code).toBe(HostProcessErrorCode.KillFailed);
+      expect((stopError as HostProcessError).details).toMatchObject({
+        cleanupComplete: false,
+        phase: 'tracking_missing',
+        exitCode: 3,
+      });
+      expect(tasks.getTask(taskId)?.cleanupPending).toBe(true);
+      expect(tasks.getTask(taskId)?.status).not.toBe('killed');
+      expect(isPosixAlive(targetPid)).toBe(true);
+      expect(kaos.activeProcesses).toBe(1);
+
+      killTmpPosix = targetTmpPosix;
+      const settled = await tasks.stop(taskId, 'retry with matching TMPDIR');
+      expect(settled?.status).toBe('killed');
+      expect(settled?.cleanupPending).toBeFalsy();
+      await vi.waitFor(() => {
+        expect(isPosixAlive(targetPid)).toBe(false);
+      }, { timeout: 5_000, interval: 25 });
+      expect(kaos.activeProcesses).toBe(0);
+    } finally {
+      if (targetPid > 0 && isPosixAlive(targetPid)) {
+        spawnSync('sh', ['-c', `kill -KILL ${String(targetPid)}`], { stdio: 'ignore' });
+      }
+      await kaos.close().catch(() => undefined);
+    }
+  }, 30_000);
 });
 
 function filesText(buffer: Buffer | undefined): string {

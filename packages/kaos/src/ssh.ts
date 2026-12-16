@@ -22,6 +22,16 @@ import type { Kaos } from './kaos';
 import type { KaosProcess } from './process';
 import type { StatResult } from './types';
 import { SshWindowsOutput } from './ssh-output';
+import {
+  buildPosixKillCommand,
+  buildWindowsKillScript,
+  createProcessTreeToken,
+  mergePosixRememberedTree,
+  parsePosixRememberedTree,
+  type PosixRememberedTree,
+  wrapPosixTrackedCommand,
+  wrapWindowsTrackedScript,
+} from './ssh-process-tree';
 
 const POWERSHELL_PREAMBLE = "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); [Console]::InputEncoding=[Console]::OutputEncoding; $OutputEncoding=[Console]::OutputEncoding";
 const POWERSHELL_SINGLE_QUOTE_RE = /['\u2018-\u201B]/g;
@@ -225,6 +235,27 @@ export class KaosConnectionError extends KaosSSHError {
   }
 }
 
+export type SshRemoteKillFailurePhase = 'exec' | 'timeout' | 'exit' | 'channel_open' | 'tracking_missing';
+
+export class KaosSSHRemoteKillError extends KaosSSHError {
+  readonly phase: SshRemoteKillFailurePhase;
+  readonly exitCode: number | undefined;
+
+  constructor(
+    message: string,
+    phase: SshRemoteKillFailurePhase,
+    options?: { readonly code?: number; readonly exitCode?: number; readonly cause?: unknown },
+  ) {
+    super(message, options?.code);
+    this.name = 'KaosSSHRemoteKillError';
+    this.phase = phase;
+    this.exitCode = options?.exitCode;
+    if (options?.cause !== undefined) {
+      this.cause = options.cause;
+    }
+  }
+}
+
 // ── stat mode builder ──────────────────────────────────────────────────
 
 /**
@@ -328,6 +359,33 @@ function buildAuthHandler(
 const SSH_KILL_CLOSE_GRACE_MS = 2_000;
 const SSH_KILL_HARD_CLOSE_GRACE_MS = 500;
 const SSH_KILL_DESTROY_GRACE_MS = 1_000;
+const SSH_KILL_HARD_DESTROY_GRACE_MS = 500;
+const SSH_REMOTE_KILL_TIMEOUT_MS = 10_000;
+const SSH_REMOTE_KILL_MAX_OUTPUT_BYTES = 8 * 1024;
+
+function isChannelOpenFailureError(error: unknown): boolean {
+  return error instanceof Error && /channel open failure/i.test(error.message);
+}
+
+function isExpectedChannelCloseError(error: unknown): boolean {
+  if (isPrematureCloseError(error)) {
+    return true;
+  }
+  if (typeof error !== 'object' || error === null) return false;
+  const record = error as { code?: unknown; message?: unknown };
+  if (
+    record.code === 'ECONNRESET' ||
+    record.code === 'EPIPE' ||
+    record.code === 'ERR_STREAM_DESTROYED' ||
+    record.code === 'ERR_STREAM_WRITE_AFTER_END'
+  ) {
+    return true;
+  }
+  return (
+    typeof record.message === 'string' &&
+    /not connected|connection closed|channel closed|socket closed/i.test(record.message)
+  );
+}
 
 /** Exported for unit tests only. Do not use directly. */
 export class SSHProcess implements KaosProcess {
@@ -341,14 +399,26 @@ export class SSHProcess implements KaosProcess {
   private _resolveExit!: (code: number) => void;
   private readonly _channel: ClientChannel;
   private readonly _killGraceMs: number | undefined;
+  private readonly _remoteKill: ((sshSignal: string) => Promise<void>) | undefined;
   private _closed = false;
+  private _exited = false;
+  private _localCloseRequested = false;
   private _disposed = false;
+  private _remoteHardKillDone = false;
   private _killCloseTimer: ReturnType<typeof setTimeout> | undefined;
   private _killDestroyTimer: ReturnType<typeof setTimeout> | undefined;
+  private _hardKillPromise: Promise<void> | undefined;
+  private _disposePromise: Promise<void> | undefined;
 
-  constructor(channel: ClientChannel, windowsCodePage?: number, killGraceMs?: number) {
+  constructor(
+    channel: ClientChannel,
+    windowsCodePage?: number,
+    killGraceMs?: number,
+    remoteKill?: (sshSignal: string) => Promise<void>,
+  ) {
     this._channel = channel;
     this._killGraceMs = killGraceMs;
+    this._remoteKill = remoteKill;
     this.stdin = channel;
     const stdout = new BufferedReadable(channel as unknown as Readable);
     const stderr = new BufferedReadable(channel.stderr);
@@ -368,12 +438,16 @@ export class SSHProcess implements KaosProcess {
       // buffered output is flushed before we resolve.
       channel.on('close', (code: number | null) => {
         this._closed = true;
+        if (!this._localCloseRequested) {
+          this._exited = true;
+        }
         this._clearKillTimers();
         // Some ssh2 backends surface the exit status only on 'close'.
         this._exitCode ??= code ?? 1;
         resolve(this._exitCode);
       });
       channel.on('exit', (code: number | null) => {
+        this._exited = true;
         this._exitCode = code ?? 1;
       });
     });
@@ -387,37 +461,65 @@ export class SSHProcess implements KaosProcess {
     return this._exitPromise;
   }
 
-  kill(signal?: NodeJS.Signals): Promise<void> {
-    if (this._closed) return Promise.resolve();
+  async kill(signal?: NodeJS.Signals): Promise<void> {
     // SSH signals must be stripped of the "SIG" prefix (RFC 4254 §6.9):
     // e.g. 'SIGTERM' → 'TERM', 'SIGKILL' → 'KILL', 'SIGINT' → 'INT'.
     // Honor the caller's requested signal so that remote processes can
     // perform graceful shutdown on SIGTERM/SIGINT.
     const rawSignal = signal ?? 'SIGTERM';
     const sshSignal = rawSignal.startsWith('SIG') ? rawSignal.slice(3) : rawSignal;
+    const isHardKill = sshSignal === 'KILL';
+
+    if (isHardKill) {
+      if (this._closed && (this._remoteKill === undefined || this._remoteHardKillDone)) {
+        return;
+      }
+      if (this._hardKillPromise === undefined) {
+        const run = this._hardKill();
+        this._hardKillPromise = run;
+        void run.catch(() => {
+          if (this._hardKillPromise === run) this._hardKillPromise = undefined;
+        });
+      }
+      return this._hardKillPromise;
+    }
+
+    if (this._closed) return;
     try {
       this._channel.signal(sshSignal);
-    } catch {}
-    const defaultGrace = sshSignal === 'KILL' ? SSH_KILL_HARD_CLOSE_GRACE_MS : SSH_KILL_CLOSE_GRACE_MS;
-    const closeGraceMs = this._killGraceMs ?? defaultGrace;
-    const destroyGraceMs = this._killGraceMs ?? SSH_KILL_DESTROY_GRACE_MS;
-    if (this._killCloseTimer !== undefined && sshSignal === 'KILL') {
-      clearTimeout(this._killCloseTimer);
-      this._killCloseTimer = undefined;
+    } catch (error) {
+      if (!isExpectedChannelCloseError(error)) throw error;
     }
+    if (this._remoteKill !== undefined) {
+      try {
+        await this._remoteKill(sshSignal);
+      } catch (error) {
+        if (!(this._exited && error instanceof KaosSSHRemoteKillError && error.phase === 'tracking_missing')) {
+          throw error;
+        }
+      }
+      return;
+    }
+    if (this._closed || this._hardKillPromise !== undefined) return;
+    const closeGraceMs = this._killGraceMs ?? SSH_KILL_CLOSE_GRACE_MS;
+    const destroyGraceMs = this._killGraceMs ?? SSH_KILL_DESTROY_GRACE_MS;
     if (this._killCloseTimer === undefined && this._killDestroyTimer === undefined) {
       this._killCloseTimer = setTimeout(() => {
         this._killCloseTimer = undefined;
-        if (this._closed) return;
+        if (this._closed || this._hardKillPromise !== undefined) return;
         try {
           this._channel.close();
-        } catch {}
+        } catch (error) {
+          if (!isExpectedChannelCloseError(error)) return;
+        }
         this._killDestroyTimer = setTimeout(() => {
           this._killDestroyTimer = undefined;
-          if (this._closed) return;
+          if (this._closed || this._hardKillPromise !== undefined) return;
           try {
             this._channel.destroy();
-          } catch {}
+          } catch (error) {
+            if (!isExpectedChannelCloseError(error)) return;
+          }
           if (!this._closed) {
             this._closed = true;
             this._exitCode ??= 1;
@@ -428,16 +530,105 @@ export class SSHProcess implements KaosProcess {
       }, closeGraceMs);
       this._killCloseTimer.unref?.();
     }
-    return Promise.resolve();
   }
 
-  dispose(): void {
-    if (this._disposed) return;
+  dispose(): Promise<void> | void {
+    if (this._disposed) return this._disposePromise;
     this._disposed = true;
+    if (this._hardKillPromise !== undefined) {
+      const pending = this._hardKillPromise
+        .catch(() => undefined)
+        .finally(() => {
+          this._destroyStreams();
+        });
+      this._disposePromise = pending;
+      return pending;
+    }
     this._clearKillTimers();
+    if (!this._closed) {
+      this._localCloseRequested = true;
+      try {
+        this._channel.close();
+      } catch (error) {
+        if (!isExpectedChannelCloseError(error)) {
+          // Best-effort close before destroying stream handles.
+        }
+      }
+    }
+    this._destroyStreams();
+  }
+
+  private async _hardKill(): Promise<void> {
+    this._clearKillTimers();
+    if (!this._closed) {
+      try {
+        this._channel.signal('KILL');
+      } catch (error) {
+        if (!isExpectedChannelCloseError(error)) throw error;
+      }
+    }
+    if (this._remoteKill !== undefined && !this._remoteHardKillDone) {
+      try {
+        await this._remoteKill('KILL');
+      } catch (error) {
+        if (!(this._exited && error instanceof KaosSSHRemoteKillError && error.phase === 'tracking_missing')) {
+          throw error;
+        }
+      }
+      this._remoteHardKillDone = true;
+    }
+    if (this._closed) return;
+    const closeGraceMs = this._killGraceMs ?? SSH_KILL_HARD_CLOSE_GRACE_MS;
+    const destroyGraceMs = this._killGraceMs ?? SSH_KILL_HARD_DESTROY_GRACE_MS;
+    if (await this._waitForClose(closeGraceMs)) return;
+    if (!this._closed) {
+      this._localCloseRequested = true;
+      try {
+        this._channel.close();
+      } catch (error) {
+        if (!isExpectedChannelCloseError(error)) throw error;
+      }
+    }
+    if (await this._waitForClose(destroyGraceMs)) return;
+    if (!this._closed) {
+      try {
+        this._channel.destroy();
+      } catch (error) {
+        if (!isExpectedChannelCloseError(error)) throw error;
+      }
+      if (!this._closed) {
+        this._closed = true;
+        this._exitCode ??= 1;
+        this._resolveExit(this._exitCode);
+      }
+    }
+  }
+
+  private _waitForClose(timeoutMs: number): Promise<boolean> {
+    if (this._closed) return Promise.resolve(true);
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (closed: boolean): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(closed);
+      };
+      const timer = setTimeout(() => done(this._closed), timeoutMs);
+      timer.unref?.();
+      void this._exitPromise.then(() => done(true), () => done(true));
+    });
+  }
+
+  private _destroyStreams(): void {
     this.stdin.destroy();
     this.stdout.destroy();
     this.stderr.destroy();
+    if (!this._closed) {
+      this._closed = true;
+      this._exitCode ??= 1;
+      this._resolveExit(this._exitCode);
+    }
   }
 
   private _clearKillTimers(): void {
@@ -709,7 +900,7 @@ export class SSHKaos implements Kaos {
       if (isPrematureCloseError(error)) return undefined;
       throw error;
     } finally {
-      proc?.dispose();
+      void proc?.dispose();
       this._activity.count -= 1;
     }
   }
@@ -1482,17 +1673,35 @@ export class SSHKaos implements Kaos {
     env?: Record<string, string>,
     options?: { signal?: AbortSignal; timeoutMs?: number },
   ): Promise<KaosProcess> {
-    return this.pathClass() === 'win32'
-      ? this._execWindowsScript(SSHKaos._buildWindowsExecCommand(args, this._cwd, env), options)
-      : this._execCommand(SSHKaos._buildExecCommand(args, this._cwd, env), options);
+    if (this.pathClass() === 'win32') {
+      return this._execWindowsScript(SSHKaos._buildWindowsExecCommand(args, this._cwd, env), options);
+    }
+    const innerCommand = SSHKaos._buildExecCommand(args, this._cwd, env);
+    const token = createProcessTreeToken();
+    let rememberedTree: PosixRememberedTree | undefined;
+    return this._execCommand(
+      wrapPosixTrackedCommand(innerCommand, token),
+      options,
+      async (sshSignal) => {
+        const output = await this._runRemoteKillCommand(
+          buildPosixKillCommand(token, sshSignal, rememberedTree),
+        );
+        rememberedTree = mergePosixRememberedTree(rememberedTree, parsePosixRememberedTree(output));
+      },
+    );
   }
 
   private async _execWindowsScript(
     script: string,
     options?: { signal?: AbortSignal; timeoutMs?: number },
   ): Promise<KaosProcess> {
-    const command = powershellCommand(script);
-    if (command.length <= 8191) return this._execCommand(command, options);
+    const token = createProcessTreeToken();
+    const remoteKill = async (): Promise<void> => {
+      await this._runRemoteKillCommand(powershellCommand(buildWindowsKillScript(token)));
+    };
+    const trackedScript = wrapWindowsTrackedScript(script, token);
+    const command = powershellCommand(trackedScript);
+    if (command.length <= 8191) return this._execCommand(command, options, remoteKill);
     const tempDir = this._osEnv.tempDir;
     if (!tempDir || !win32.isAbsolute(tempDir)) throw new KaosSSHError('Windows SSH host did not provide an absolute TEMP directory for script execution');
     const path = win32.join(tempDir, `kiki-ssh-${randomUUID()}.ps1`).replaceAll('\\', '/');
@@ -1503,7 +1712,11 @@ export class SSHKaos implements Kaos {
     });
     try {
       await this.writeBytes(path, Buffer.from(`\uFEFF${POWERSHELL_PREAMBLE}; ${script}`, 'utf8'), options);
-      const process = await this._execCommand(powershellCommand(`try { & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ${quoted}; exit $LASTEXITCODE } finally { Remove-Item -LiteralPath ${quoted} -Force -ErrorAction SilentlyContinue }`), options);
+      const launcher = wrapWindowsTrackedScript(
+        `try { & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ${quoted}; exit $LASTEXITCODE } finally { Remove-Item -LiteralPath ${quoted} -Force -ErrorAction SilentlyContinue }`,
+        token,
+      );
+      const process = await this._execCommand(powershellCommand(launcher), options, remoteKill);
       const completion = process.wait().then(async (code) => { await cleanup(); return code; });
       void completion.catch(() => {});
       return {
@@ -1521,17 +1734,138 @@ export class SSHKaos implements Kaos {
   private async _execCommand(
     command: string,
     options?: { signal?: AbortSignal; timeoutMs?: number },
+    remoteKill?: (sshSignal: string) => Promise<void>,
   ): Promise<KaosProcess> {
     this._activity.count += 1;
     try {
       const channel = await clientExec(this._client, command, this._opOptions(options));
-      const process = new SSHProcess(channel, this.pathClass() === 'win32' ? this._osEnv.codePage ?? 936 : undefined);
+      const process = new SSHProcess(
+        channel,
+        this.pathClass() === 'win32' ? this._osEnv.codePage ?? 936 : undefined,
+        undefined,
+        remoteKill,
+      );
       const release = (): void => { this._activity.count -= 1; };
       void process.wait().then(release, release);
       return process;
     } catch (error) {
       this._activity.count -= 1;
       throw error;
+    }
+  }
+
+  private async _runRemoteKillCommand(command: string): Promise<string> {
+    if (this._activity?.closed || typeof this._client?.exec !== 'function') {
+      throw new KaosSSHRemoteKillError(
+        'SSH connection is closed; remote process tree termination is unconfirmed',
+        'exec',
+      );
+    }
+    const timeoutMs = Math.min(
+      normalizeTimeoutMs(this._operationTimeoutMs, SSH_REMOTE_KILL_TIMEOUT_MS),
+      SSH_REMOTE_KILL_TIMEOUT_MS,
+    );
+    let channel: ClientChannel;
+    try {
+      channel = await clientExec(this._client, command, {
+        client: this._client,
+        timeoutMs,
+        destroyOnTimeout: false,
+      });
+    } catch (error) {
+      if (isChannelOpenFailureError(error)) {
+        throw new KaosSSHRemoteKillError(
+          `Remote kill channel could not be opened: ${getErrorMessage(error)}`,
+          'channel_open',
+          { cause: error },
+        );
+      }
+      if (error instanceof KaosConnectionError && /timed out/i.test(error.message)) {
+        throw new KaosSSHRemoteKillError(error.message, 'timeout', { cause: error });
+      }
+      throw new KaosSSHRemoteKillError(
+        `Failed to start remote kill command: ${getErrorMessage(error)}`,
+        'exec',
+        { cause: error },
+      );
+    }
+
+    const proc = new SSHProcess(channel, undefined, SSH_KILL_HARD_CLOSE_GRACE_MS);
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    proc.stdin.on('error', () => {});
+    proc.stdin.end();
+    proc.stdout.on('error', () => {});
+    proc.stdout.on('data', (chunk: Buffer | string) => {
+      if (stdoutBytes >= SSH_REMOTE_KILL_MAX_OUTPUT_BYTES) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const remaining = SSH_REMOTE_KILL_MAX_OUTPUT_BYTES - stdoutBytes;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      stdoutChunks.push(slice);
+      stdoutBytes += slice.length;
+    });
+    proc.stderr.on('error', () => {});
+    proc.stderr.on('data', (chunk: Buffer | string) => {
+      if (stderrBytes >= SSH_REMOTE_KILL_MAX_OUTPUT_BYTES) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const remaining = SSH_REMOTE_KILL_MAX_OUTPUT_BYTES - stderrBytes;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      stderrChunks.push(slice);
+      stderrBytes += slice.length;
+    });
+
+    try {
+      const outcome = await new Promise<{ readonly timedOut: boolean; readonly exitCode?: number }>((resolve) => {
+        let settled = false;
+        const finish = (result: { readonly timedOut: boolean; readonly exitCode?: number }): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(result);
+        };
+        const timer = setTimeout(() => {
+          try {
+            channel.close();
+          } catch {
+            // Ignore synchronous close errors on an already-closed channel.
+          }
+          try {
+            channel.destroy();
+          } catch {
+            // Ignore synchronous destroy errors on an already-closed channel.
+          }
+          finish({ timedOut: true });
+        }, timeoutMs);
+        timer.unref?.();
+        void proc.wait().then(
+          (code) => finish({ timedOut: false, exitCode: code }),
+          () => finish({ timedOut: false, exitCode: 1 }),
+        );
+      });
+
+      if (outcome.timedOut) {
+        throw new KaosSSHRemoteKillError(
+          `Remote kill command timed out after ${timeoutMs}ms`,
+          'timeout',
+        );
+      }
+      if (outcome.exitCode !== 0) {
+        const stderrText = Buffer.concat(stderrChunks).toString('utf8').trim();
+        const phase: SshRemoteKillFailurePhase =
+          outcome.exitCode === 3 && stderrText.includes('KIKI_TREE_MISSING')
+            ? 'tracking_missing'
+            : 'exit';
+        throw new KaosSSHRemoteKillError(
+          `Remote kill command failed with exit code ${String(outcome.exitCode)}${stderrText.length > 0 ? `: ${stderrText}` : ''}`,
+          phase,
+          { exitCode: outcome.exitCode },
+        );
+      }
+      return Buffer.concat(stdoutChunks).toString('utf8');
+    } finally {
+      void proc.dispose();
     }
   }
 

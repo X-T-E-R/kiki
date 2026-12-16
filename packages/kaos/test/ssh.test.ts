@@ -1,7 +1,11 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { win32 } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, win32 } from 'node:path';
 
+import { quotePosixShellArg as shellQuote } from '@kiki/shell-quoting';
 import { KaosFileExistsError, KaosValueError } from '#/errors';
 import {
   KaosConnectionError,
@@ -11,6 +15,14 @@ import {
   quotePowerShellSingle,
   SSHKaos,
 } from '#/ssh';
+import {
+  buildPosixKillCommand,
+  buildWindowsKillScript,
+  createProcessTreeToken,
+  parsePosixRememberedTree,
+  wrapPosixTrackedCommand,
+  wrapWindowsTrackedScript,
+} from '#/ssh-process-tree';
 import type { StatResult } from '#/types';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, test, vi } from 'vitest';
 
@@ -1382,7 +1394,9 @@ describe('SSHKaos mock success paths', () => {
     expect(instance.activeProcesses).toBe(0);
 
     expect(commands).toHaveLength(1);
-    expect(commands[0]).toBe('cd /home/tester && FOO=bar echo hi');
+    expect(commands[0]).toContain('.kiki-ssh-');
+    expect(commands[0]).toContain('mkdir -m 0700');
+    expect(commands[0]).toContain("'cd /home/tester && FOO=bar echo hi'");
   });
 });
 
@@ -1703,4 +1717,586 @@ describe('SSHKaos.close lifecycle', () => {
       process.off('unhandledRejection', onUnhandled);
     }
   });
+});
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+const HAS_POSIX_SH = spawnSync('sh', ['-c', 'true'], { stdio: 'ignore' }).status === 0;
+
+describe.skipIf(!HAS_POSIX_SH)('POSIX SSH process-tree wrapper & killer (real sh)', () => {
+  let tempDir = '';
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'kaos-ssh-ptree-'));
+  });
+
+  afterEach(async () => {
+    if (tempDir) {
+      await rm(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      tempDir = '';
+    }
+  });
+
+  it('preserves stdin, stdout, stderr, exact exit codes, and cleans up the pid file on normal exit', async () => {
+    const token = createProcessTreeToken();
+    const inner = "sh -c 'read line; printf \"out:%s\\n\" \"$line\"; printf \"err:%s\\n\" \"$line\" >&2; exit 7'";
+    const wrapped = wrapPosixTrackedCommand(inner, token);
+    const child = spawn('sh', ['-c', wrapped], {
+      env: { ...process.env, TMPDIR: tempDir },
+    });
+    child.stdin.write('payload-42\n');
+    child.stdin.end();
+    const [stdout, stderr, code] = await Promise.all([
+      streamToBuffer(child.stdout),
+      streamToBuffer(child.stderr),
+      new Promise<number | null>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('close', resolve);
+      }),
+    ]);
+
+    expect(code).toBe(7);
+    expect(stdout.toString('utf8')).toBe('out:payload-42\n');
+    expect(stderr.toString('utf8')).toBe('err:payload-42\n');
+    expect(existsSync(join(tempDir, `.kiki-ssh-${token}`))).toBe(false);
+  });
+
+  it('kills a multi-level sh -> sh -> node descendant tree ignoring SIGTERM without harming a parallel sibling command', async () => {
+    const targetToken = createProcessTreeToken();
+    const siblingToken = createProcessTreeToken();
+    const targetPidFile = join(tempDir, 'target-child.pid');
+    const siblingPidFile = join(tempDir, 'sibling-child.pid');
+    const nodeExec = process.execPath.replaceAll('\\', '/');
+    const targetPidPosix = targetPidFile.replaceAll('\\', '/');
+    const siblingPidPosix = siblingPidFile.replaceAll('\\', '/');
+
+    const targetNodeScript = [
+      'const fs=require("node:fs");',
+      'process.on("SIGTERM",()=>{});',
+      `fs.writeFileSync(${JSON.stringify(targetPidPosix)},String(process.pid));`,
+      'setInterval(()=>{},1000);',
+    ].join('');
+    const siblingNodeScript = [
+      'const fs=require("node:fs");',
+      `fs.writeFileSync(${JSON.stringify(siblingPidPosix)},String(process.pid));`,
+      'setTimeout(()=>{process.stdout.write("sibling-ok\\n");process.exit(0);},1200);',
+    ].join('');
+
+    const targetWrapped = wrapPosixTrackedCommand(
+      `sh -c ${shellQuote(`${shellQuote(nodeExec)} -e ${shellQuote(targetNodeScript)}`)}`,
+      targetToken,
+    );
+    const siblingWrapped = wrapPosixTrackedCommand(
+      `sh -c ${shellQuote(`${shellQuote(nodeExec)} -e ${shellQuote(siblingNodeScript)}`)}`,
+      siblingToken,
+    );
+
+    const env = { ...process.env, TMPDIR: tempDir };
+    const target = spawn('sh', ['-c', targetWrapped], { env });
+    const sibling = spawn('sh', ['-c', siblingWrapped], { env });
+    target.stdin.end();
+    sibling.stdin.end();
+    const siblingStdoutPromise = streamToBuffer(sibling.stdout);
+    const siblingExitPromise = new Promise<number | null>((resolve) => sibling.once('close', resolve));
+    const targetExitPromise = new Promise<number | null>((resolve) => target.once('close', resolve));
+
+    let targetChildPid = -1;
+    let siblingChildPid = -1;
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(targetPidFile)).toBe(true);
+        expect(existsSync(siblingPidFile)).toBe(true);
+      }, { timeout: 10_000, interval: 25 });
+
+      targetChildPid = Number(readFileSync(targetPidFile, 'utf8').trim());
+      siblingChildPid = Number(readFileSync(siblingPidFile, 'utf8').trim());
+      expect(isPidAlive(targetChildPid)).toBe(true);
+      expect(isPidAlive(siblingChildPid)).toBe(true);
+
+      const killer = spawn('sh', ['-c', buildPosixKillCommand(targetToken, 'KILL')], { env });
+      killer.stdin.end();
+      const killExit = await new Promise<number | null>((resolve) => killer.once('close', resolve));
+      expect(killExit).toBe(0);
+
+      await vi.waitFor(() => {
+        expect(isPidAlive(targetChildPid)).toBe(false);
+      }, { timeout: 5_000, interval: 25 });
+      expect(() => process.kill(targetChildPid, 0)).toThrow(/ESRCH/);
+
+      const targetCode = await targetExitPromise;
+      expect(targetCode).not.toBe(0);
+      expect(existsSync(join(tempDir, `.kiki-ssh-${targetToken}`))).toBe(false);
+
+      expect(await siblingExitPromise).toBe(0);
+      expect((await siblingStdoutPromise).toString('utf8')).toBe('sibling-ok\n');
+    } finally {
+      if (targetChildPid > 0 && isPidAlive(targetChildPid)) {
+        try { process.kill(targetChildPid, 'SIGKILL'); } catch {}
+      }
+      if (siblingChildPid > 0 && isPidAlive(siblingChildPid)) {
+        try { process.kill(siblingChildPid, 'SIGKILL'); } catch {}
+      }
+      if (target.exitCode === null) target.kill('SIGKILL');
+      if (sibling.exitCode === null) sibling.kill('SIGKILL');
+    }
+  }, 20_000);
+
+  it('escalates TERM -> wait -> KILL using KIKI_TREE remembered targets without losing SIGTERM-ignoring descendants', async () => {
+    const token = createProcessTreeToken();
+    const childPidFile = join(tempDir, 'esc-child.pid');
+    const childPidPosix = process.platform === 'win32'
+      ? childPidFile.replaceAll('\\', '/').replace(/^([A-Za-z]):\//, (_m, d: string) => `/${d.toLowerCase()}/`)
+      : childPidFile;
+    const isPosixPidAlive = (pid: number): boolean =>
+      spawnSync('sh', ['-c', `kill -0 ${String(pid)}`], { stdio: 'ignore' }).status === 0;
+    const wrapped = wrapPosixTrackedCommand(
+      `sh -c 'trap "" TERM; printf "%s\\n" "$$" > ${childPidPosix}; sleep 60 & wait'`,
+      token,
+    );
+    const env = { ...process.env, TMPDIR: tempDir };
+    const target = spawn('sh', ['-c', wrapped], { env });
+    target.stdin.end();
+    let childPid = -1;
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(childPidFile)).toBe(true);
+      }, { timeout: 10_000, interval: 25 });
+      childPid = Number(readFileSync(childPidFile, 'utf8').trim());
+      expect(isPosixPidAlive(childPid)).toBe(true);
+
+      const termKiller = spawn('sh', ['-c', buildPosixKillCommand(token, 'TERM')], { env });
+      termKiller.stdin.end();
+      const [termOut, termCode] = await Promise.all([
+        streamToBuffer(termKiller.stdout),
+        new Promise<number | null>((resolve) => termKiller.once('close', resolve)),
+      ]);
+      expect(termCode).toBe(0);
+      const remembered = parsePosixRememberedTree(termOut.toString('utf8'));
+      expect(remembered).toBeDefined();
+
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      expect(isPosixPidAlive(childPid)).toBe(true);
+
+      const hardKiller = spawn('sh', ['-c', buildPosixKillCommand(token, 'KILL', remembered)], { env });
+      hardKiller.stdin.end();
+      const hardCode = await new Promise<number | null>((resolve) => hardKiller.once('close', resolve));
+      expect(hardCode).toBe(0);
+
+      await vi.waitFor(() => {
+        expect(isPosixPidAlive(childPid)).toBe(false);
+      }, { timeout: 5_000, interval: 25 });
+      expect(existsSync(join(tempDir, `.kiki-ssh-${token}`))).toBe(false);
+    } finally {
+      if (childPid > 0 && isPosixPidAlive(childPid)) {
+        spawnSync('sh', ['-c', `kill -KILL ${String(childPid)}`], { stdio: 'ignore' });
+      }
+      if (target.exitCode === null) target.kill('SIGKILL');
+    }
+  }, 20_000);
+
+  it('rejects single-column BusyBox ps -eo output and falls back cleanly without mis-killing an unrelated sibling', async () => {
+    const targetToken = createProcessTreeToken();
+    const siblingToken = createProcessTreeToken();
+    const fakeBin = join(tempDir, 'fake-bin');
+    await mkdir(fakeBin, { recursive: true });
+    const fakePs = join(fakeBin, 'ps');
+    const targetPidFile = join(tempDir, 'bb-target.pid');
+    const siblingPidFile = join(tempDir, 'bb-sibling.pid');
+    const nodeExec = process.execPath.replaceAll('\\', '/');
+    const targetScript = [
+      'const fs=require("node:fs");',
+      'process.on("SIGTERM",()=>{});',
+      `fs.writeFileSync(${JSON.stringify(targetPidFile.replaceAll('\\', '/'))},String(process.pid));`,
+      'setInterval(()=>{},1000);',
+    ].join('');
+    const siblingScript = [
+      'const fs=require("node:fs");',
+      `fs.writeFileSync(${JSON.stringify(siblingPidFile.replaceAll('\\', '/'))},String(process.pid));`,
+      'setTimeout(()=>{process.stdout.write("bb-sibling-safe\\n");process.exit(0);},1200);',
+    ].join('');
+
+    const env = { ...process.env, TMPDIR: tempDir };
+    const target = spawn('sh', ['-c', wrapPosixTrackedCommand(`${shellQuote(nodeExec)} -e ${shellQuote(targetScript)}`, targetToken)], { env });
+    const sibling = spawn('sh', ['-c', wrapPosixTrackedCommand(`${shellQuote(nodeExec)} -e ${shellQuote(siblingScript)}`, siblingToken)], { env });
+    target.stdin.end();
+    sibling.stdin.end();
+    const siblingOut = streamToBuffer(sibling.stdout);
+    const siblingExit = new Promise<number | null>((resolve) => sibling.once('close', resolve));
+
+    let targetPid = -1;
+    let siblingPid = -1;
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(targetPidFile)).toBe(true);
+        expect(existsSync(siblingPidFile)).toBe(true);
+      }, { timeout: 10_000, interval: 25 });
+      targetPid = Number(readFileSync(targetPidFile, 'utf8').trim());
+      siblingPid = Number(readFileSync(siblingPidFile, 'utf8').trim());
+
+      // BusyBox 1.30.1 ps -eo pid=,ppid= prints a single PID column and exits 0;
+      // previously `set -- $pairs` paired adjacent lines and mis-killed siblingPid!
+      const shimScript = [
+        '#!/bin/sh',
+        'case "$*" in',
+        '  *"-eo pid=,ppid="*)',
+        `    printf "%s\\n%s\\n%s\\n" "${siblingPid}" "${targetPid}" "$$"`,
+        '    exit 0',
+        '    ;;',
+        '  *)',
+        '    PATH=${PATH#*:} exec ps "$@"',
+        '    ;;',
+        'esac',
+      ].join('\n');
+      await writeFile(fakePs, `${shimScript}\n`, 'utf8');
+      await chmod(fakePs, 0o755);
+
+      const posixFakeBin = process.platform === 'win32'
+        ? fakeBin.replaceAll('\\', '/').replace(/^([A-Za-z]):\//, (_m, d: string) => `/${d.toLowerCase()}/`)
+        : fakeBin;
+      const killerEnv = {
+        ...env,
+        PATH: `${posixFakeBin}:${process.env['PATH'] ?? ''}`,
+      };
+      const killer = spawn('sh', ['-c', buildPosixKillCommand(targetToken, 'KILL')], { env: killerEnv });
+      killer.stdin.end();
+      const killCode = await new Promise<number | null>((resolve) => killer.once('close', resolve));
+      expect(killCode).toBe(0);
+
+      await vi.waitFor(() => {
+        expect(isPidAlive(targetPid)).toBe(false);
+      }, { timeout: 5_000, interval: 25 });
+      expect(() => process.kill(targetPid, 0)).toThrow(/ESRCH/);
+
+      expect(await siblingExit).toBe(0);
+      expect((await siblingOut).toString('utf8')).toBe('bb-sibling-safe\n');
+    } finally {
+      if (targetPid > 0 && isPidAlive(targetPid)) {
+        try { process.kill(targetPid, 'SIGKILL'); } catch {}
+      }
+      if (siblingPid > 0 && isPidAlive(siblingPid)) {
+        try { process.kill(siblingPid, 'SIGKILL'); } catch {}
+      }
+      if (target.exitCode === null) target.kill('SIGKILL');
+      if (sibling.exitCode === null) sibling.kill('SIGKILL');
+    }
+  }, 20_000);
+
+  it('refuses to overwrite or follow a pre-planted file/symlink at the tracking path', async () => {
+    const token = createProcessTreeToken();
+    const decoyFile = join(tempDir, 'decoy.txt');
+    const siblingPidFile = join(tempDir, 'sym-sibling.pid');
+    const nodeExec = process.execPath.replaceAll('\\', '/');
+    const siblingScript = [
+      'const fs=require("node:fs");',
+      `fs.writeFileSync(${JSON.stringify(siblingPidFile.replaceAll('\\', '/'))},String(process.pid));`,
+      'setTimeout(()=>{process.stdout.write("sym-sibling-safe\\n");process.exit(0);},1200);',
+    ].join('');
+    const sibling = spawn('sh', ['-c', `${shellQuote(nodeExec)} -e ${shellQuote(siblingScript)}`]);
+    sibling.stdin.end();
+    const siblingOut = streamToBuffer(sibling.stdout);
+    const siblingExit = new Promise<number | null>((resolve) => sibling.once('close', resolve));
+
+    let siblingPid = -1;
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(siblingPidFile)).toBe(true);
+      }, { timeout: 10_000, interval: 25 });
+      siblingPid = Number(readFileSync(siblingPidFile, 'utf8').trim());
+
+      const trackingPath = join(tempDir, `.kiki-ssh-${token}`);
+      await writeFile(decoyFile, `w:${siblingPid}\n`, 'utf8');
+      let plantedSymlink = false;
+      try {
+        await symlink(decoyFile, trackingPath);
+        plantedSymlink = true;
+      } catch {
+        await writeFile(trackingPath, `w:${siblingPid}\n`, 'utf8');
+      }
+
+      const env = { ...process.env, TMPDIR: tempDir };
+      const wrapped = wrapPosixTrackedCommand('printf "ran\\n"', token);
+      const run = spawn('sh', ['-c', wrapped], { env });
+      run.stdin.end();
+      const [runOut, runCode] = await Promise.all([
+        streamToBuffer(run.stdout),
+        new Promise<number | null>((resolve) => run.once('close', resolve)),
+      ]);
+      expect(runCode).toBe(0);
+      expect(runOut.toString('utf8')).toBe('ran\n');
+      expect(readFileSync(decoyFile, 'utf8')).toBe(`w:${siblingPid}\n`);
+
+      const killer = spawn('sh', ['-c', buildPosixKillCommand(token, 'KILL')], { env });
+      killer.stdin.end();
+      const [killErr, killCode] = await Promise.all([
+        streamToBuffer(killer.stderr),
+        new Promise<number | null>((resolve) => killer.once('close', resolve)),
+      ]);
+      expect(killCode).toBe(3);
+      expect(killErr.toString('utf8')).toContain('KIKI_TREE_MISSING');
+      expect(readFileSync(decoyFile, 'utf8')).toBe(`w:${siblingPid}\n`);
+      if (plantedSymlink) {
+        expect(existsSync(decoyFile)).toBe(true);
+      }
+
+      expect(await siblingExit).toBe(0);
+      expect((await siblingOut).toString('utf8')).toBe('sym-sibling-safe\n');
+    } finally {
+      if (siblingPid > 0 && isPidAlive(siblingPid)) {
+        try { process.kill(siblingPid, 'SIGKILL'); } catch {}
+      }
+      if (sibling.exitCode === null) sibling.kill('SIGKILL');
+    }
+  }, 20_000);
+});
+
+const HAS_WSL_SHM = process.platform === 'win32'
+  && spawnSync('wsl', ['-e', 'sh', '-c', 'command -v setsid >/dev/null && test -w /dev/shm'], { stdio: 'ignore' }).status === 0;
+
+describe.skipIf(!HAS_WSL_SHM)('Linux WSL2 setsid + BusyBox + permissions verification', () => {
+  it('retains tracking dir across setsid TERM -> orphan -> KILL escalation, enforces 0700/0600 perms, and handles real BusyBox ps', () => {
+    const token = createProcessTreeToken();
+    const wrapped = wrapPosixTrackedCommand(
+      'sh -c \'trap "" TERM; sleep 60 & echo $! > "$TMPDIR/gc.pid"; wait\'',
+      token,
+    );
+    const termCmd = buildPosixKillCommand(token, 'TERM');
+    const killCmd = buildPosixKillCommand(token, 'KILL');
+    const script = [
+      'set -e',
+      'd=$(mktemp -d /dev/shm/kiki-wsl-test-XXXXXX)',
+      'cleanup() { rm -rf "$d"; }',
+      'trap cleanup EXIT',
+      'export TMPDIR="$d"',
+      'umask 0002',
+      `${wrapped} &`,
+      'wpid=$!',
+      'i=0; while [ ! -f "$d/gc.pid" ] && [ "$i" -lt 40 ]; do sleep 0.05; i=$((i+1)); done',
+      'gc=$(cat "$d/gc.pid")',
+      `kdir="$d/.kiki-ssh-${token}"`,
+      'dir_mode=$(stat -c %a "$kdir")',
+      'file_mode=$(stat -c %a "$kdir/pid")',
+      'echo "MODES=$dir_mode:$file_mode"',
+      `term_out=$(${termCmd})`,
+      'echo "$term_out"',
+      'sleep 0.4',
+      'if [ -d "$kdir" ]; then echo "DIR_RETAINED=yes"; else echo "DIR_RETAINED=no"; fi',
+      'if kill -0 "$gc" 2>/dev/null; then echo "GC_AFTER_TERM=alive"; else echo "GC_AFTER_TERM=dead"; fi',
+      // Force BusyBox ps ahead of procps during KILL to prove real BusyBox 1.30.1 compatibility
+      'mkdir -p "$d/bb"',
+      'printf "#!/bin/sh\\nexec /bin/busybox ps \\"\\$@\\"\\n" > "$d/bb/ps"',
+      'chmod 755 "$d/bb/ps"',
+      `PATH="$d/bb:$PATH" ${killCmd}`,
+      'if kill -0 "$gc" 2>/dev/null; then echo "GC_AFTER_KILL=alive"; else echo "GC_AFTER_KILL=dead"; fi',
+      'if [ -d "$kdir" ]; then echo "DIR_AFTER_KILL=present"; else echo "DIR_AFTER_KILL=removed"; fi',
+      'wait "$wpid" 2>/dev/null || true',
+    ].join('\n');
+
+    const res = spawnSync('wsl', ['-e', 'sh', '-c', script], { encoding: 'utf8', timeout: 15_000 });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain('MODES=700:600');
+    expect(res.stdout).toContain('KIKI_TREE ');
+    expect(res.stdout).toContain('DIR_RETAINED=yes');
+    expect(res.stdout).toContain('GC_AFTER_TERM=alive');
+    expect(res.stdout).toContain('GC_AFTER_KILL=dead');
+    expect(res.stdout).toContain('DIR_AFTER_KILL=removed');
+  }, 20_000);
+
+  it('removes the tracking directory after a normal exit 128 command with no surviving descendants', () => {
+    const token = createProcessTreeToken();
+    const wrapped = wrapPosixTrackedCommand('sh -c "exit 128"', token);
+    const script = [
+      'd=$(mktemp -d /dev/shm/kiki-wsl-128-XXXXXX)',
+      'cleanup() { rm -rf "$d"; }',
+      'trap cleanup EXIT',
+      'export TMPDIR="$d"',
+      wrapped,
+      'rc=$?',
+      `kdir="$d/.kiki-ssh-${token}"`,
+      'echo "RC=$rc"',
+      'if [ -d "$kdir" ]; then echo "DIR_AFTER_128=present"; else echo "DIR_AFTER_128=removed"; fi',
+    ].join('\n');
+
+    const res = spawnSync('wsl', ['-e', 'sh', '-c', script], { encoding: 'utf8', timeout: 15_000 });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain('RC=128');
+    expect(res.stdout).toContain('DIR_AFTER_128=removed');
+  }, 20_000);
+});
+
+describe.skipIf(process.platform !== 'win32')('Windows SSH process-tree wrapper & killer (real PowerShell)', () => {
+  let tempDir = '';
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'kaos-ssh-win-ptree-'));
+  });
+
+  afterEach(async () => {
+    if (tempDir) {
+      await rm(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      tempDir = '';
+    }
+  });
+
+  function spawnEncodedPowerShell(script: string, env: NodeJS.ProcessEnv) {
+    const source = `$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); ${script}`;
+    return spawn('powershell.exe', [
+      '-NoLogo',
+      '-NoProfile',
+      '-NonInteractive',
+      '-EncodedCommand',
+      Buffer.from(source, 'utf16le').toString('base64'),
+    ], { env });
+  }
+
+  it('kills powershell -> node -> grandchild tree without affecting a parallel sibling PowerShell command', async () => {
+    const targetToken = createProcessTreeToken();
+    const siblingToken = createProcessTreeToken();
+    const grandchildPidFile = join(tempDir, 'grandchild.pid');
+    const siblingPidFile = join(tempDir, 'sibling.pid');
+    const killtreeFixture = join(import.meta.dirname, 'fixtures', 'killtree.cjs');
+
+    const targetScript = wrapWindowsTrackedScript(
+      `& ${quotePowerShellSingle(process.execPath)} ${quotePowerShellSingle(killtreeFixture)} ${quotePowerShellSingle(grandchildPidFile)}`,
+      targetToken,
+    );
+    const siblingScript = wrapWindowsTrackedScript(
+      `[IO.File]::WriteAllText(${quotePowerShellSingle(siblingPidFile)}, [string]$PID); Start-Sleep -Milliseconds 1200; [Console]::Out.WriteLine('win-sibling-ok')`,
+      siblingToken,
+    );
+
+    const env = { ...process.env, TEMP: tempDir, TMP: tempDir };
+    const target = spawnEncodedPowerShell(targetScript, env);
+    const sibling = spawnEncodedPowerShell(siblingScript, env);
+    target.stdin.end();
+    sibling.stdin.end();
+    const siblingStdoutPromise = streamToBuffer(sibling.stdout);
+    const siblingExitPromise = new Promise<number | null>((resolve) => sibling.once('close', resolve));
+    const targetExitPromise = new Promise<number | null>((resolve) => target.once('close', resolve));
+
+    let grandchildPid = -1;
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(grandchildPidFile)).toBe(true);
+        expect(existsSync(siblingPidFile)).toBe(true);
+      }, { timeout: 15_000, interval: 50 });
+
+      grandchildPid = Number(readFileSync(grandchildPidFile, 'utf8').trim());
+      expect(grandchildPid).toBeGreaterThan(0);
+      expect(isPidAlive(grandchildPid)).toBe(true);
+
+      const killer = spawnEncodedPowerShell(buildWindowsKillScript(targetToken), env);
+      killer.stdin.end();
+      const killExit = await new Promise<number | null>((resolve) => killer.once('close', resolve));
+      expect(killExit).toBe(0);
+
+      await vi.waitFor(() => {
+        expect(isPidAlive(grandchildPid)).toBe(false);
+      }, { timeout: 10_000, interval: 50 });
+      expect(() => process.kill(grandchildPid, 0)).toThrow(/ESRCH/);
+
+      await targetExitPromise;
+      expect(existsSync(join(tempDir, `.kiki-ssh-${targetToken}`))).toBe(false);
+
+      expect(await siblingExitPromise).toBe(0);
+      expect((await siblingStdoutPromise).toString('utf8').trim()).toBe('win-sibling-ok');
+    } finally {
+      if (grandchildPid > 0 && isPidAlive(grandchildPid)) {
+        try { process.kill(grandchildPid, 'SIGKILL'); } catch {}
+      }
+      if (target.exitCode === null) target.kill('SIGKILL');
+      if (sibling.exitCode === null) sibling.kill('SIGKILL');
+    }
+  }, 30_000);
+
+  it('refuses to kill an unrelated process when the recorded StartTimeFileTimeUtc does not match (PID reuse guard)', async () => {
+    const token = createProcessTreeToken();
+    const siblingPidFile = join(tempDir, 'reuse-sibling.pid');
+    const env = { ...process.env, TEMP: tempDir, TMP: tempDir };
+    const sibling = spawnEncodedPowerShell(
+      `[IO.File]::WriteAllText(${quotePowerShellSingle(siblingPidFile)}, [string]$PID); Start-Sleep -Milliseconds 1500; [Console]::Out.WriteLine('reuse-sibling-ok')`,
+      env,
+    );
+    sibling.stdin.end();
+    const siblingStdoutPromise = streamToBuffer(sibling.stdout);
+    const siblingExitPromise = new Promise<number | null>((resolve) => sibling.once('close', resolve));
+
+    let siblingPid = -1;
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(siblingPidFile)).toBe(true);
+      }, { timeout: 15_000, interval: 50 });
+      siblingPid = Number(readFileSync(siblingPidFile, 'utf8').trim());
+      expect(isPidAlive(siblingPid)).toBe(true);
+
+      const trackingDir = join(tempDir, `.kiki-ssh-${token}`);
+      await mkdir(trackingDir, { recursive: true });
+      await writeFile(join(trackingDir, 'pid'), `${siblingPid}|123456789`, 'utf8');
+
+      const killer = spawnEncodedPowerShell(buildWindowsKillScript(token), env);
+      killer.stdin.end();
+      const killExit = await new Promise<number | null>((resolve) => killer.once('close', resolve));
+      expect(killExit).toBe(0);
+
+      expect(isPidAlive(siblingPid)).toBe(true);
+      expect(await siblingExitPromise).toBe(0);
+      expect((await siblingStdoutPromise).toString('utf8').trim()).toBe('reuse-sibling-ok');
+    } finally {
+      if (siblingPid > 0 && isPidAlive(siblingPid)) {
+        try { process.kill(siblingPid, 'SIGKILL'); } catch {}
+      }
+      if (sibling.exitCode === null) sibling.kill('SIGKILL');
+    }
+  }, 30_000);
+
+  it('refuses to kill an unrelated process and fails closed (exit 4) when StartTimeFileTimeUtc is corrupted (PID|invalid)', async () => {
+    const token = createProcessTreeToken();
+    const siblingPidFile = join(tempDir, 'corrupt-sibling.pid');
+    const env = { ...process.env, TEMP: tempDir, TMP: tempDir };
+    const sibling = spawnEncodedPowerShell(
+      `[IO.File]::WriteAllText(${quotePowerShellSingle(siblingPidFile)}, [string]$PID); Start-Sleep -Milliseconds 1500; [Console]::Out.WriteLine('corrupt-sibling-ok')`,
+      env,
+    );
+    sibling.stdin.end();
+    const siblingStdoutPromise = streamToBuffer(sibling.stdout);
+    const siblingExitPromise = new Promise<number | null>((resolve) => sibling.once('close', resolve));
+
+    let siblingPid = -1;
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(siblingPidFile)).toBe(true);
+      }, { timeout: 15_000, interval: 50 });
+      siblingPid = Number(readFileSync(siblingPidFile, 'utf8').trim());
+      expect(isPidAlive(siblingPid)).toBe(true);
+
+      const trackingDir = join(tempDir, `.kiki-ssh-${token}`);
+      await mkdir(trackingDir, { recursive: true });
+      await writeFile(join(trackingDir, 'pid'), `${siblingPid}|invalid`, 'utf8');
+
+      const killer = spawnEncodedPowerShell(buildWindowsKillScript(token), env);
+      killer.stdin.end();
+      const [killStderr, killExit] = await Promise.all([
+        streamToBuffer(killer.stderr),
+        new Promise<number | null>((resolve) => killer.once('close', resolve)),
+      ]);
+      expect(killExit).toBe(4);
+      expect(killStderr.toString('utf8')).toContain('KIKI_IDENTITY_INVALID');
+      expect(existsSync(trackingDir)).toBe(true);
+
+      expect(isPidAlive(siblingPid)).toBe(true);
+      expect(await siblingExitPromise).toBe(0);
+      expect((await siblingStdoutPromise).toString('utf8').trim()).toBe('corrupt-sibling-ok');
+    } finally {
+      if (siblingPid > 0 && isPidAlive(siblingPid)) {
+        try { process.kill(siblingPid, 'SIGKILL'); } catch {}
+      }
+      if (sibling.exitCode === null) sibling.kill('SIGKILL');
+    }
+  }, 30_000);
 });

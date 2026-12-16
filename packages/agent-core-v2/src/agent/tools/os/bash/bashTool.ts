@@ -1,5 +1,6 @@
 import { availableParallelism } from 'node:os';
 import { ref, type LiveRef } from '#/_base/di/instantiation';
+import { ILogService } from '#/_base/log/log';
 import { IAgentGoalService } from '#/agent/goal/goal';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentTaskService } from '#/agent/task/task';
@@ -193,6 +194,7 @@ export class BashTool implements IBashTool {
     @IAgentPermissionModeService private readonly permissionMode: IAgentPermissionModeService,
     @ref(IAgentScopeContext) private readonly scope?: LiveRef<IAgentScopeContext>,
     @ref(IAgentGoalService) private readonly goals?: LiveRef<IAgentGoalService>,
+    @ref(ILogService) private readonly log?: LiveRef<ILogService>,
   ) {}
 
   private allowBackground(): boolean {
@@ -446,6 +448,8 @@ export class BashTool implements IBashTool {
     let proc: IHostProcess;
     let command: string;
     let isReadOnlyBash = false;
+    let isRemote = false;
+    let targetPlatform: 'posix' | 'win32' = process.platform === 'win32' ? 'win32' : 'posix';
     const spawnBudgetMs =
       startsInBackground || canAutoDetachWait
         ? BASH_SPAWN_HANDSHAKE_TIMEOUT_MS
@@ -462,9 +466,14 @@ export class BashTool implements IBashTool {
       );
     }, spawnBudgetMs);
     spawnTimer.unref?.();
+    let lateCleanup: Promise<void> | undefined;
+    let lateCleanupError: unknown;
+    let lateCleanupObserved = false;
     try {
       const view = new RuntimeWorkspaceView(lease.runtime, inspectAgentWorkspaceRoots(this.runtime, this.workspaceCtx));
       const env = lease.runtime.environment;
+      isRemote = lease.runtime.identity.runtimeId !== 'local';
+      targetPlatform = env.pathClass;
       isReadOnlyBash = env.shellName === 'bash' && isConcurrencySafeBash(args.command);
       command = env.osKind === 'Windows' && env.shellName === 'bash' ? rewriteWindowsNullRedirect(args.command) : args.command;
       const effectiveCwd = view.resolve(args.cwd ?? view.workDir, view.workDir, this.permissionMode.mode === 'yolo');
@@ -480,27 +489,42 @@ export class BashTool implements IBashTool {
       void spawnPromise.then(
         (spawned) => {
           if (spawnTimedOut || signal.aborted) {
-            void killSpawnedProcess(spawned);
+            lateCleanup = killSpawnedProcess(spawned).catch((cleanupError: unknown) => {
+              lateCleanupError = cleanupError;
+              if (!lateCleanupObserved) {
+                this.log?.current?.error('failed to clean up late-spawned bash process after abort or timeout', {
+                  command,
+                  error: cleanupError,
+                });
+              }
+            });
           }
         },
         () => undefined,
       );
       proc = lease.track(await abortable(spawnPromise, spawnSignal));
     } catch (error) {
+      if (lateCleanup !== undefined) {
+        lateCleanupObserved = true;
+        await lateCleanup;
+      }
       releaseBashSlot();
       lease.dispose();
+      const cleanupSuffix = lateCleanupError === undefined
+        ? ''
+        : `; cleanup failed: ${formatCleanupError(lateCleanupError)}`;
       if (signal.aborted) {
-        return { isError: true, output: 'Aborted before command started' };
+        return { isError: true, output: `Aborted before command started${cleanupSuffix}` };
       }
       if (spawnTimedOut) {
         return {
           isError: true,
-          output: `Command failed to start process within ${formatTimeoutLabel(spawnBudgetMs)}`,
+          output: `Command failed to start process within ${formatTimeoutLabel(spawnBudgetMs)}${cleanupSuffix}`,
         };
       }
       return {
         isError: true,
-        output: error instanceof Error ? error.message : String(error),
+        output: `${error instanceof Error ? error.message : String(error)}${cleanupSuffix}`,
       };
     } finally {
       clearTimeout(spawnTimer);
@@ -528,12 +552,20 @@ export class BashTool implements IBashTool {
 
     if (!startsInBackground && signal.aborted) {
       collectForegroundOutput = false;
-      releaseBashSlot();
-      await killSpawnedProcess(proc);
-      lease.dispose();
+      let cleanupError: unknown;
+      try {
+        await killSpawnedProcess(proc);
+      } catch (error) {
+        cleanupError = error;
+      } finally {
+        releaseBashSlot();
+        lease.dispose();
+      }
       return {
         isError: true,
-        output: 'Aborted before command started',
+        output: cleanupError === undefined
+          ? 'Aborted before command started'
+          : `Aborted before command started; cleanup failed: ${formatCleanupError(cleanupError)}`,
       };
     }
 
@@ -557,11 +589,18 @@ export class BashTool implements IBashTool {
     let taskId: string;
     try {
       taskId = this.tasks.registerTask(
-        new ProcessTask(proc, command, description, onProcessOutput, () => {
-          releaseBashSlot();
-          if (!isReadOnlyBash) lease.runtime.pathIndex?.notifyExternalChange();
-          lease.dispose();
-        }),
+        new ProcessTask(
+          proc,
+          command,
+          description,
+          onProcessOutput,
+          () => {
+            releaseBashSlot();
+            if (!isReadOnlyBash) lease.runtime.pathIndex?.notifyExternalChange();
+            lease.dispose();
+          },
+          { targetPlatform, remote: isRemote },
+        ),
         {
           detached: startDetached,
           lifetime: startsInBackground ? (args.lifetime ?? 'finite') : undefined,
@@ -575,12 +614,21 @@ export class BashTool implements IBashTool {
       foregroundTaskId = startDetached ? undefined : taskId;
     } catch (error) {
       collectForegroundOutput = false;
-      releaseBashSlot();
-      await killSpawnedProcess(proc);
-      lease.dispose();
+      let cleanupError: unknown;
+      try {
+        await killSpawnedProcess(proc);
+      } catch (killError) {
+        cleanupError = killError;
+      } finally {
+        releaseBashSlot();
+        lease.dispose();
+      }
+      const baseMessage = error instanceof Error ? error.message : String(error);
       return {
         isError: true,
-        output: error instanceof Error ? error.message : String(error),
+        output: cleanupError === undefined
+          ? baseMessage
+          : `${baseMessage} (cleanup failed: ${formatCleanupError(cleanupError)})`,
       };
     }
 
@@ -820,13 +868,46 @@ function closeProcessStdin(proc: IHostProcess): void {
   }
 }
 
+function isAlreadyExitedKillError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const record = error as { code?: unknown; cause?: unknown; details?: { errno?: unknown } };
+  if (record.code === 'ESRCH' || record.details?.errno === 'ESRCH') return true;
+  if (typeof record.cause === 'object' && record.cause !== null) {
+    return (record.cause as { code?: unknown }).code === 'ESRCH';
+  }
+  return false;
+}
+
 async function killSpawnedProcess(proc: IHostProcess): Promise<void> {
+  let termError: unknown;
   try {
-    await proc.kill('SIGTERM');
-  } catch {
+    try {
+      await proc.kill('SIGTERM');
+    } catch (error) {
+      if (!isAlreadyExitedKillError(error)) {
+        termError = error;
+      }
+    }
+    if (proc.exitCode === null || termError !== undefined) {
+      try {
+        await proc.kill('SIGKILL');
+        termError = undefined;
+      } catch (error) {
+        if (!isAlreadyExitedKillError(error)) {
+          throw error;
+        }
+      }
+    }
+    if (termError !== undefined) {
+      throw termError instanceof Error ? termError : new Error(formatCleanupError(termError));
+    }
   } finally {
     await disposeProcess(proc);
   }
+}
+
+function formatCleanupError(error: unknown): string {
+  return error instanceof Error ? error.message : typeof error === 'string' ? error : 'Unknown cleanup error';
 }
 
 function shellQuote(s: string): string {

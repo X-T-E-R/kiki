@@ -21,6 +21,11 @@ export type ProcessTaskOutputCallback = (
   text: string,
 ) => void;
 
+export interface ProcessTaskOptions {
+  readonly targetPlatform?: 'posix' | 'win32';
+  readonly remote?: boolean;
+}
+
 const STREAM_DRAIN_GRACE_MS = 250;
 const STREAM_DRAIN_MAX_MS = 5_000;
 
@@ -58,6 +63,7 @@ export class ProcessTask implements AgentTask {
     readonly description: string,
     private readonly onOutput?: ProcessTaskOutputCallback,
     private release?: () => void,
+    private readonly options?: ProcessTaskOptions,
   ) {}
 
   settledOutcome(): AgentTaskSettlement | undefined {
@@ -108,17 +114,24 @@ export class ProcessTask implements AgentTask {
     } finally {
       this.stopPromise = undefined;
     }
-    if (process.platform !== 'win32') {
+    const targetPlatform = this.options?.targetPlatform ?? (process.platform === 'win32' ? 'win32' : 'posix');
+    const shouldReapAfterExit = this.options?.remote === true
+      ? sink.signal.aborted
+      : targetPlatform !== 'win32';
+    if (shouldReapAfterExit && !this.cleanupConfirmed) {
       try {
         this.stopPromise = this.proc.kill('SIGKILL');
         await this.stopPromise;
+        stopError = undefined;
       } catch (error) {
-        if (!isEsrchError(error)) stopError ??= error;
+        if (!isEsrchError(error)) stopError = error;
       } finally {
         this.stopPromise = undefined;
       }
     }
-    if (stopError !== undefined && !this.cleanupConfirmed) throw stopError;
+    if (stopError !== undefined && !this.cleanupConfirmed) {
+      throw stopError instanceof Error ? stopError : new Error(typeof stopError === 'string' ? stopError : 'Process stop failed');
+    }
     try {
       await this.disposeProcess();
       this.cleanupConfirmed = true;

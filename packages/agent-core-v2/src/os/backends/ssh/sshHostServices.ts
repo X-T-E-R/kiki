@@ -1,14 +1,36 @@
 import type { SSHKaos } from '@kiki/kaos/ssh';
-import { KaosFileNotFoundError, KaosPermissionError } from '@kiki/kaos/ssh';
+import { KaosFileNotFoundError, KaosPermissionError, KaosSSHRemoteKillError } from '@kiki/kaos/ssh';
 
 import { decodeTextWithErrors } from '@kiki/kaos/exec-env';
 import { abortable } from '#/_base/utils/abort';
 import { locateSshTail, readSshLineRange, type SshLineOptions } from './sshFileLines';
 import type { HostFileStat, IHostFileSystem } from '#/os/interface/hostFileSystem';
-import type { HostProcessOptions, IHostProcess, IHostProcessService } from '#/os/interface/hostProcess';
+import {
+  HostProcessError,
+  HostProcessErrorCode,
+  type HostProcessOptions,
+  type IHostProcess,
+  type IHostProcessService,
+} from '#/os/interface/hostProcess';
 import { spawnWindowsSearch } from '#/os/backends/ssh/windowsSearch';
 
 type Connect = () => Promise<SSHKaos>;
+
+function hostProcessKillError(error: unknown, signal?: NodeJS.Signals): unknown {
+  if (error instanceof HostProcessError) return error;
+  const phase = error instanceof KaosSSHRemoteKillError ? error.phase : 'exec';
+  const exitCode = error instanceof KaosSSHRemoteKillError ? error.exitCode : undefined;
+  const message = error instanceof Error ? error.message : String(error);
+  return new HostProcessError(HostProcessErrorCode.KillFailed, message, {
+    details: {
+      cleanupComplete: false,
+      phase,
+      signal: signal ?? 'SIGTERM',
+      exitCode,
+    },
+    cause: error,
+  });
+}
 
 function hostFsError(error: unknown): unknown {
   if (error instanceof KaosFileNotFoundError || error instanceof KaosPermissionError) {
@@ -202,7 +224,13 @@ export class SshHostProcessService implements IHostProcessService {
         stdout: process.stdout,
         stderr: process.stderr,
         wait: () => process.wait(),
-        kill: (signal) => process.kill(signal),
+        kill: async (signal) => {
+          try {
+            await process.kill(signal);
+          } catch (error) {
+            throw hostProcessKillError(error, signal);
+          }
+        },
         dispose: () => process.dispose(),
       };
     });
