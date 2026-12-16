@@ -226,4 +226,43 @@ describe('session history page lifecycle', () => {
       vi.useRealTimers();
     }
   });
+
+  it('sends monotonic attach_seq on grade updates, drops stale view_signal/view_error, and clears per-agent transcriptSince', () => {
+    const sent: Array<{ type: string; id?: string; data?: { attach_seq?: number; input?: { transcriptSince?: Record<string, unknown> } } }> = [];
+    let nextSeq = 1;
+    const views = new HttpSessionViews({
+      nextId: () => `v${nextSeq++}`,
+      connect: () => {},
+      isOpen: () => true,
+      send: (frame) => { sent.push(frame as { type: string; id?: string; data?: { attach_seq?: number; input?: { transcriptSince?: Record<string, unknown> } } }); },
+      restart: () => {},
+      nudge: () => {},
+    });
+    const signals: Array<{ type: string }> = [];
+    const handle = views.subscribe(
+      's1',
+      { sessionCursor: { seq: 0 }, transcriptGrades: { main: 'block' } },
+      (signal) => { signals.push(signal as { type: string }); },
+    );
+    const firstAttach = sent[0]!;
+    expect(firstAttach.type).toBe('view_attach');
+    expect(firstAttach.data?.attach_seq).toBe(1);
+
+    handle.updateTranscriptCursor('main', { seq: 5, epoch: 'ep-1' });
+    handle.updateTranscriptCursor('agent-352', { seq: 9, epoch: 'ep-1' });
+    handle.updateTranscriptCursor('agent-352', undefined);
+    handle.setTranscriptGrades({ main: 'block', 'agent-352': 'delta' });
+    const secondAttach = sent[1]!;
+    expect(secondAttach.type).toBe('view_attach');
+    expect(secondAttach.data?.attach_seq).toBe(2);
+    expect(secondAttach.data?.input?.transcriptSince).toEqual({ main: { seq: 5, epoch: 'ep-1' } });
+
+    views.receive({ type: 'view_signal', id: firstAttach.id!, data: { type: 'ready', attach_seq: 1 } });
+    views.receive({ type: 'view_error', id: firstAttach.id!, code: 50001, msg: 'stale attach error', data: { attach_seq: 1 } });
+    expect(signals.filter((s) => s.type === 'ready' || s.type === 'protocolError')).toHaveLength(0);
+
+    views.receive({ type: 'view_signal', id: secondAttach.id!, data: { type: 'ready', attach_seq: 2 } });
+    expect(signals.filter((s) => s.type === 'ready')).toHaveLength(1);
+    handle.close();
+  });
 });

@@ -653,7 +653,7 @@ export class SessionController {
   private readonly contentReaderSourceCounts = new Map<string, number>();
   private readonly contentReaderRootCounts = new Map<string, number>();
   private contentPumpRunning = false;
-  private readonly contentPumpReads = new Map<string, object>();
+  private readonly contentPumpReads = new Map<string, { readonly agentId: string }>();
   private readonly contentRanges = new Map<string, string>();
   private contentRangeBytes = 0;
   private readonly rangeControllers = new Map<AbortController, string>();
@@ -1879,8 +1879,18 @@ export class SessionController {
         return;
       }
     } catch (error) {
-      if (!this.closed && !this.isSuspended && !signal.aborted && isSessionLockedError(error)) {
-        this.enterSessionLocked(error, 'Could not load session', !this.shell.loaded);
+      if (!this.closed && !this.isSuspended && !signal.aborted) {
+        if (isSessionLockedError(error)) {
+          this.enterSessionLocked(error, 'Could not load session', !this.shell.loaded);
+        } else if (agentId !== MAIN_AGENT_ID && !this.hasTranscriptBaseline(agentId)) {
+          const currentView = this.viewOf(agentId);
+          this.publishView(agentId, {
+            ...currentView,
+            version: currentView.version + 1,
+            loadingOlder: false,
+            olderError: errorMessage(error, 'Could not load timeline'),
+          });
+        }
       }
     } finally {
       if (this.firstScreenSeedControllers.get(agentId) === controller) {
@@ -3593,18 +3603,37 @@ export class SessionController {
   }
 
   private residentRangeText(agentId: string, ref: ContentRef): string | undefined {
-    if (ref.kind !== 'text' || ref.direction === 'backward') return undefined;
+    if (ref.kind !== 'text' || ref.direction === 'backward' || ref.baseRevision !== undefined || ref.baseTotal !== undefined) return undefined;
     const entity = this.contentEntity(agentId, ref.source);
     if (entity === undefined) return undefined;
     const matched = entity.contentRefs?.some((candidate) =>
       candidate.revision === ref.revision &&
       candidate.kind === 'text' &&
+      candidate.baseRevision === undefined &&
+      candidate.baseTotal === undefined &&
       candidate.path.length === ref.path.length &&
       candidate.path.every((part, index) => part === ref.path[index]),
     );
     if (matched !== true) return undefined;
     const value = contentPathValue(entity, ref.path);
     return typeof value === 'string' && value.length > 0 ? value : undefined;
+  }
+
+  private evictContentRanges(agentId: string, source: ContentSource, path: readonly (string | number)[]): void {
+    const prefix = `${JSON.stringify([agentId, source, path]).slice(0, -1)},`;
+    for (const [key, value] of this.contentRanges) {
+      if (!key.startsWith(prefix)) continue;
+      this.contentRanges.delete(key);
+      this.contentRangeBytes -= value.length * 2;
+    }
+  }
+
+  private sliceRangeText(value: string, offset: number, segmentOffset = 0): string {
+    let start = offset - segmentOffset;
+    let end = Math.min(value.length, offset + CONTENT_RANGE_CHARS - segmentOffset);
+    if (start > 0 && /[\uD800-\uDBFF]/u.test(value[start - 1]!)) start += 1;
+    if (end < value.length && /[\uD800-\uDBFF]/u.test(value[end - 1]!)) end += 1;
+    return value.slice(start, end);
   }
 
   /**
@@ -3654,18 +3683,15 @@ export class SessionController {
     signal?.addEventListener('abort', cancel, { once: true });
     this.snapshotControllers.add(controller);
     this.rangeControllers.set(controller, agentId);
-    try {
-      const segment = await this.readPreparedContent(() => read.call(this.view.transcript, { agentId, ref: { ...ref, offset }, range: true }, { signal: controller.signal }), controller.signal);
+    const readSlice = async (targetRef: ContentRef): Promise<string> => {
+      const targetKey = JSON.stringify([agentId, targetRef.source, targetRef.path, targetRef.revision, offset]);
+      const segment = await this.readPreparedContent(() => read.call(this.view.transcript, { agentId, ref: { ...targetRef, offset }, range: true }, { signal: controller.signal }), controller.signal);
       controller.signal.throwIfAborted();
-      if (this.closed || this.generationOf(agentId) !== generation || segment.ref.revision !== ref.revision || typeof segment.value !== 'string') throw new Error('Content range changed');
-      let start = offset - segment.ref.offset;
-      let end = Math.min(segment.value.length, offset + CONTENT_RANGE_CHARS - segment.ref.offset);
-      if (start > 0 && /[\uD800-\uDBFF]/u.test(segment.value[start - 1]!)) start += 1;
-      if (end < segment.value.length && /[\uD800-\uDBFF]/u.test(segment.value[end - 1]!)) end += 1;
-      const text = segment.value.slice(start, end);
-      const previous = this.contentRanges.get(key);
+      if (this.closed || this.generationOf(agentId) !== generation || segment.ref.revision !== targetRef.revision || typeof segment.value !== 'string') throw new Error('Content range changed');
+      const text = this.sliceRangeText(segment.value, offset, segment.ref.offset);
+      const previous = this.contentRanges.get(targetKey);
       if (previous !== undefined) this.contentRangeBytes -= previous.length * 2;
-      this.contentRanges.set(key, text);
+      this.contentRanges.set(targetKey, text);
       this.contentRangeBytes += text.length * 2;
       while (this.contentRangeBytes > CONTENT_RANGE_CACHE_BYTES) {
         const oldest = this.contentRanges.entries().next().value;
@@ -3673,6 +3699,33 @@ export class SessionController {
         this.contentRanges.delete(oldest[0]); this.contentRangeBytes -= oldest[1].length * 2;
       }
       return text;
+    };
+    try {
+      try {
+        return await readSlice(ref);
+      } catch (error) {
+        if (!(error instanceof RPCError) || error.code !== 40922 || this.closed || controller.signal.aborted || this.generationOf(agentId) !== generation) {
+          throw error;
+        }
+        this.evictContentRanges(agentId, ref.source, ref.path);
+        const refreshed = ref.source.kind === 'turn' || ref.source.kind === 'frame'
+          ? await this.refreshTimelineFieldPreview(agentId, ref, controller.signal)
+          : undefined;
+        controller.signal.throwIfAborted();
+        if (this.closed || this.generationOf(agentId) !== generation) throw error;
+        if (refreshed === 'complete') {
+          const entity = this.contentEntity(agentId, ref.source);
+          const value = entity === undefined ? undefined : contentPathValue(entity, ref.path);
+          if (typeof value === 'string') return offset >= value.length ? '' : this.sliceRangeText(value, offset);
+          throw error;
+        }
+        const liveRef = refreshed ?? this.contentEntity(agentId, ref.source)?.contentRefs?.find(
+          (candidate) => candidate.kind === ref.kind && candidate.path.length === ref.path.length && candidate.path.every((part, index) => part === ref.path[index]),
+        );
+        if (liveRef === undefined || sameContentRef(liveRef, ref)) throw error;
+        if (offset >= liveRef.total) return '';
+        return await readSlice(liveRef);
+      }
     } finally {
       signal?.removeEventListener('abort', cancel);
       this.snapshotControllers.delete(controller);
@@ -3949,6 +4002,7 @@ export class SessionController {
     const entity = this.contentEntity(agentId, source);
     if (entity === undefined) return;
     this.setContentBody(key, { agentId, source, base: previous?.base ?? base ?? entity, bytes: this.bytesOf(entity) }, true);
+    let evicted = false;
     for (const candidateKey of this.unpinnedContentBodies) {
       if (this.contentBodyBytes <= CONTENT_BODY_CACHE_BYTES) break;
       const candidate = this.contentBodies.get(candidateKey);
@@ -3973,8 +4027,9 @@ export class SessionController {
       }
       this.deleteContentBody(candidateKey);
       this.pendingTranscriptAgents.add(candidate.agentId);
+      evicted = true;
     }
-    this.flushFrames();
+    if (evicted) this.flushFrames();
   }
 
   beginContentRead(agentId: string, source: ContentSource, roots: readonly string[], includeOlder = true, paths?: readonly (readonly (string | number)[])[]): { release(): void; retry(): void } {
@@ -4069,9 +4124,31 @@ export class SessionController {
     try {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       if (this.closed || this.isSuspended || this.isParked) return;
-      for (const [key, target] of this.contentReaders) {
-        if (this.contentPumpReads.size >= 4) break;
+      const activeByAgent = new Map<string, number>();
+      for (const flight of this.contentPumpReads.values()) {
+        activeByAgent.set(flight.agentId, (activeByAgent.get(flight.agentId) ?? 0) + 1);
+      }
+      const eligibleEntries: Array<readonly [string, typeof this.contentReaders extends Map<string, infer T> ? T : never]> = [];
+      const waitingAgents = new Set<string>();
+      for (const entry of this.contentReaders) {
+        const [key, target] = entry;
         if (target.readers === 0 || target.blocked || target.retryTimer !== undefined || this.contentPumpReads.has(key)) continue;
+        eligibleEntries.push(entry);
+        waitingAgents.add(target.agentId);
+      }
+      // Prioritize main and cap each agent to 2 concurrent slots when multiple
+      // agents compete so a streaming subagent cannot starve main's reads.
+      if (waitingAgents.size > 1) {
+        eligibleEntries.sort(([, left], [, right]) => {
+          const leftMain = left.agentId === MAIN_AGENT_ID ? 0 : 1;
+          const rightMain = right.agentId === MAIN_AGENT_ID ? 0 : 1;
+          return leftMain - rightMain;
+        });
+      }
+      const perAgentLimit = waitingAgents.size > 1 || activeByAgent.size > 1 ? 2 : 4;
+      for (const [key, target] of eligibleEntries) {
+        if (this.contentPumpReads.size >= 4) break;
+        if ((activeByAgent.get(target.agentId) ?? 0) >= perAgentLimit) continue;
         const entity = this.contentEntity(target.agentId, target.source);
         // A stale turn waits while a raised baseline is on its way: the
         // baseline replaces the newest turns anyway, and whatever it leaves
@@ -4098,9 +4175,10 @@ export class SessionController {
         const controller = partial ? new AbortController() : undefined;
         target.controller = controller;
         target.ref = ref;
-        const flight = {};
+        const flight = { agentId: target.agentId };
         const retryVersion = target.retryVersion;
         this.contentPumpReads.set(key, flight);
+        activeByAgent.set(target.agentId, (activeByAgent.get(target.agentId) ?? 0) + 1);
         const read = controller === undefined
           ? this.loadContentSegment(target.agentId, ref!).then((applied) => (applied ? 'applied' as const : 'blocked' as const))
           : this.loadPartialTurnStructure(target.agentId, target.source.id, controller);
@@ -4381,7 +4459,7 @@ export class SessionController {
       : turn.steps.find((step) => step.stepId === source.stepId)?.frames.find((frame) => frame.frameId === source.id);
     const samePath = (candidate: ContentRef) => candidate.path.length === ref.path.length && candidate.path.every((part, partIndex) => part === ref.path[partIndex]);
     const candidate = preview?.contentRefs?.find((current) => samePath(current) && current.kind === ref.kind);
-    if (preview === undefined || candidate?.revision === ref.revision ||
+    if (preview === undefined || (candidate?.revision === ref.revision && ref.baseRevision === undefined) ||
       (candidate === undefined && contentPathValue(preview, ref.path) === undefined)) return undefined;
     if (signal.aborted || !this.adoptTimelinePreviewField(agentId, ref, preview)) return undefined;
     if (candidate === undefined) return 'complete';
@@ -4499,8 +4577,7 @@ export class SessionController {
           applied = patchAgentTranscriptContent(store, segment) || applied;
           if (!applied) return false;
           this.forestDirtyAgents.add(agentId);
-          this.pendingTranscriptAgents.add(agentId);
-          this.flushFrames();
+          this.publishSingleAgentContentUpdate(agentId, store);
           if (ref.source.kind !== 'turn' || ref.path[0] !== 'steps') this.accountContentBody(agentId, ref.source, baseline);
         }
         return true;
@@ -4866,6 +4943,39 @@ export class SessionController {
     return run;
   }
 
+  private publishSingleAgentContentUpdate(agentId: string, store: AgentTranscript): void {
+    const needForest = this.publishedForest === undefined || this.forestDirtyAgents.delete(agentId);
+    const forestChanged = needForest && this.publishForest();
+    this.publishProjectedAgent(agentId, store);
+    if (forestChanged && agentId !== MAIN_AGENT_ID) this.publishShell();
+  }
+
+  private async recoverAgentTranscript(agentId: string): Promise<void> {
+    if (agentId === MAIN_AGENT_ID) {
+      await this.resync();
+      return;
+    }
+    const timeline = this.timelines.get(agentId);
+    if (timeline === undefined) return;
+    this.cancelFirstScreenSeed(agentId);
+    this.pendingTranscriptBatches.delete(agentId);
+    this.pendingTranscriptAgents.delete(agentId);
+    this.catchupReplay.delete(agentId);
+    timeline.cursor = undefined;
+    timeline.appliedGrade = undefined;
+    timeline.windowGrade = undefined;
+    timeline.refreshing = true;
+    this.publishProjectedAgent(agentId, this.ensureAgentTranscript(agentId), { olderError: undefined });
+    if (this.viewHandle !== undefined) {
+      this.viewAttachPending = true;
+      this.viewHandle.updateTranscriptCursor(agentId, undefined);
+      this.viewHandle.setTranscriptGrades(this.transcriptGrades);
+    }
+    if (this.view.bootstrap !== undefined && !this.transcriptPresentable(agentId)) {
+      void this.seedAgentFirstScreen(agentId);
+    }
+  }
+
   private async runCatchUpAgent(agentId: string): Promise<void> {
     if (this.closed || this.resyncInFlight || this.rewriteHold !== undefined || this.shell.resyncError?.retryable === false) return;
     const generation = this.generationOf(agentId);
@@ -4876,7 +4986,7 @@ export class SessionController {
     try {
       if (!this.hasTranscriptBaseline(agentId)) {
         this.catchupReplay.delete(agentId);
-        await this.resync();
+        await this.recoverAgentTranscript(agentId);
         return;
       }
       const last = this.catchupReplay.get(agentId)?.preGapCursor ?? this.timelines.get(agentId)?.cursor ?? { seq: 0 };
@@ -4888,7 +4998,7 @@ export class SessionController {
         if (!isCurrent()) return;
         if (!result.complete || (since.epoch !== undefined && result.epoch !== since.epoch) || result.through_seq <= since.seq) {
           this.catchupReplay.delete(agentId);
-          await this.resync();
+          await this.recoverAgentTranscript(agentId);
           return;
         }
         since = { seq: result.through_seq, epoch: result.epoch };
@@ -4898,7 +5008,7 @@ export class SessionController {
       if (!isCurrent()) return;
       if (!result.complete || (since.epoch !== undefined && result.epoch !== since.epoch)) {
         this.catchupReplay.delete(agentId);
-        await this.resync();
+        await this.recoverAgentTranscript(agentId);
         return;
       }
       const store = this.ensureAgentTranscript(agentId);
@@ -4910,7 +5020,7 @@ export class SessionController {
       const recovered = this.applyAgentTranscriptOps(agentId, store, recoveredOps);
       if (recovered.gap !== undefined) {
         this.catchupReplay.delete(agentId);
-        await this.resync();
+        await this.recoverAgentTranscript(agentId);
         return;
       }
       const accepted = new Set(recovered.accepted);
@@ -4943,7 +5053,7 @@ export class SessionController {
       if (pending !== undefined) {
         for (const chunk of pending.chunks) {
           if (chunk.cursor.epoch !== undefined && chunk.cursor.epoch !== result.epoch) {
-            await this.resync();
+            await this.recoverAgentTranscript(agentId);
             return;
           }
           const chunkResumeCursor: TranscriptCursor =
@@ -4961,7 +5071,7 @@ export class SessionController {
           const previousTodo = store.getTodo('todo');
           const retry = this.applyAgentTranscriptOps(agentId, store, chunk.ops);
           if (retry.gap !== undefined) {
-            await this.resync();
+            await this.recoverAgentTranscript(agentId);
             return;
           }
           retried.push(...retry.accepted);
@@ -4987,7 +5097,7 @@ export class SessionController {
         this.enterSessionLocked(error, 'Could not restore session');
         return;
       }
-      await this.resync();
+      await this.recoverAgentTranscript(agentId);
     } finally {
       if (this.catchupControllers.get(agentId) === controller) this.catchupControllers.delete(agentId);
     }

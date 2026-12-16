@@ -883,6 +883,11 @@ export const Markdown = memo(function Markdown({
   if (explicitStreaming) {
     wasStreamingRef.current = true;
   }
+  const renderedCharsRef = useRef(0);
+  const initialStaticRevealedChars = renderedCharsRef.current;
+  useEffect(() => {
+    renderedCharsRef.current = text.length;
+  }, [text.length]);
   useEffect(() => {
     const root = rootRef.current;
     if (root === null || (documentPath === undefined && effectiveMode !== 'static')) return;
@@ -1068,6 +1073,7 @@ export const Markdown = memo(function Markdown({
     () => (plain || pathological || useStreamingPipeline ? '' : sourceTextVersion(normalizedStaticText)),
     [plain, pathological, useStreamingPipeline, normalizedStaticText],
   );
+  const staticDocumentKey = `${remountNonce}:${plugins.math === undefined ? '0' : 'm'}:${documentDirectory ?? ''}:${documentPath ?? ''}:${nonInteractiveLinks ? 'ni' : ''}:${variant === 'inline' ? 'in' : ''}`;
   const staticRenderKey = `${remountNonce}:${staticTextVersion}:${plugins.math === undefined ? '0' : 'm'}:${documentDirectory ?? ''}:${documentPath ?? ''}:${nonInteractiveLinks ? 'ni' : ''}:${variant === 'inline' ? 'in' : ''}`;
   const streamingRenderKey = `${remountNonce}:${documentDirectory ?? ''}:${documentPath ?? ''}:${nonInteractiveLinks ? 'ni' : ''}:${effectivePreserveLineBreaks ? 'br' : ''}:${enableUserTokens ? 'ut' : ''}`;
   const renderers = useMemo<Components>(() => {
@@ -1154,7 +1160,9 @@ export const Markdown = memo(function Markdown({
     }
     return (
       <div ref={rootRef} className={className} data-source-block-id={sourceBlockId} data-source-version={sourceVersion}>
-        <p className="whitespace-pre-wrap break-words">{text}</p>
+        {text.split(/\n{2,}/).map((part, index) => (
+          <p key={index} className="whitespace-pre-wrap break-words">{part}</p>
+        ))}
       </div>
     );
   }
@@ -1223,7 +1231,8 @@ export const Markdown = memo(function Markdown({
   } else {
     rendered = (
       <StaticDocument
-        key={staticRenderKey}
+        key={staticDocumentKey}
+        initialRevealedChars={initialStaticRevealedChars}
         mode="static"
         parseIncompleteMarkdown={false}
         parseMarkdownIntoBlocksFn={staticDocumentBlock}

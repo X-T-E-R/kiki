@@ -89,6 +89,8 @@ export interface TimelineViewport {
   isProgrammaticScrollActive(): boolean;
   /** True when `scrollTop` matches the latest programmatic resize-adjustment write. */
   isAtProgrammaticResizeOffset(scrollTop: number): boolean;
+  /** Monotonic generation counter incremented only by real user scroll/navigation intent. */
+  getIntentId(): number;
   /** True when the scroll box currently has scrollable content overflowing the viewport. */
   readonly contentScrollsUp: () => boolean;
   /** Broadcast that follow mode just transitioned from `following` to `released`. */
@@ -263,13 +265,21 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
   let lastObservedTop = hasNativeRo ? 0 : scrollNode.scrollTop;
   let lastObservedHeight = hasNativeRo ? 0 : scrollNode.scrollHeight;
   let lastObservedClientHeight = hasNativeRo ? 0 : scrollNode.clientHeight;
+  let lastObservedClientWidth = hasNativeRo ? 0 : scrollNode.clientWidth;
   let hasObservedGeometry = !hasNativeRo && scrollNode.clientHeight > 0;
   let viewportHeight = hasNativeRo ? 0 : scrollNode.clientHeight;
   let viewportWidth = hasNativeRo ? 0 : scrollNode.clientWidth;
+  let intentId = 0;
+  let recentUserInput = false;
 
   let lastTouchY: number | undefined;
   let lastPointerY: number | undefined;
   let scrollbarPointerActive = false;
+
+  const markUserIntent = () => {
+    intentId += 1;
+    recentUserInput = true;
+  };
 
   const emit = (navigation: TimelineNavigation) => {
     if (disposed) return;
@@ -282,15 +292,18 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
     if (clientHeight <= 0) return;
     const actualTop = scrollNode.scrollTop;
     const scrollHeight = scrollNode.scrollHeight;
+    const clientWidth = scrollNode.clientWidth;
     if (markProgrammatic) {
       lastProgrammaticTop = actualTop;
+      recentUserInput = false;
     }
     lastObservedTop = actualTop;
     lastObservedHeight = scrollHeight;
     lastObservedClientHeight = clientHeight;
+    if (clientWidth > 0) lastObservedClientWidth = clientWidth;
     hasObservedGeometry = true;
     if (viewportHeight === 0) viewportHeight = clientHeight;
-    if (viewportWidth === 0 && scrollNode.clientWidth > 0) viewportWidth = scrollNode.clientWidth;
+    if (viewportWidth === 0 && clientWidth > 0) viewportWidth = clientWidth;
   };
 
   const contentScrollsUp = (): boolean => {
@@ -302,6 +315,7 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
     if (event.ctrlKey || event.metaKey || event.shiftKey || event.deltaY === 0) return;
     if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
     if (!isTimelineScrollTarget(event.target, scrollNode, event.deltaY)) return;
+    markUserIntent();
     emit({ source: 'wheel', direction: event.deltaY < 0 ? 'up' : 'down' });
   };
 
@@ -315,6 +329,7 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
       const direction: TimelineScrollDirection = nextY > lastTouchY ? 'up' : 'down';
       const deltaY = direction === 'up' ? -1 : 1;
       if (isTimelineScrollTarget(event.target, scrollNode, deltaY)) {
+        markUserIntent();
         emit({ source: 'touch', direction });
       }
     }
@@ -332,13 +347,16 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
       : event.target === scrollNode;
     scrollbarPointerActive = onScrollbar;
     lastPointerY = onScrollbar ? event.clientY : undefined;
-    if (onScrollbar && contentScrollsUp()) {
-      const distanceFromEnd = Math.max(
-        0,
-        scrollNode.scrollHeight - scrollNode.clientHeight - scrollNode.scrollTop,
-      );
-      if (distanceFromEnd <= TIMELINE_BOTTOM_LANDING_PX) {
-        emit({ source: 'pointer', direction: 'up', onScrollbar: true });
+    if (onScrollbar) {
+      markUserIntent();
+      if (contentScrollsUp()) {
+        const distanceFromEnd = Math.max(
+          0,
+          scrollNode.scrollHeight - scrollNode.clientHeight - scrollNode.scrollTop,
+        );
+        if (distanceFromEnd <= TIMELINE_BOTTOM_LANDING_PX) {
+          emit({ source: 'pointer', direction: 'up', onScrollbar: true });
+        }
       }
     }
   };
@@ -347,6 +365,7 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
     if (lastPointerY === undefined || event.buttons === 0 || event.clientY === lastPointerY) return;
     const direction: TimelineScrollDirection = event.clientY < lastPointerY ? 'up' : 'down';
     lastPointerY = event.clientY;
+    markUserIntent();
     emit({ source: 'pointer', direction, onScrollbar: true });
   };
 
@@ -379,6 +398,7 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
     }
     if (direction === null) return;
     if (!isTimelineScrollTarget(event.target, scrollNode, direction === 'up' ? -1 : 1)) return;
+    markUserIntent();
     emit({ source: 'key', key: event.key, direction });
   };
 
@@ -387,6 +407,7 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
     const clientHeight = scrollNode.clientHeight;
     // Never sample a hidden/collapsed scroll box (content-visibility/display:none reports 0).
     if (clientHeight <= 0) return;
+    const clientWidth = scrollNode.clientWidth;
     const top = scrollNode.scrollTop;
     const scrollHeight = scrollNode.scrollHeight;
     const maxScroll = Math.max(0, scrollHeight - clientHeight);
@@ -395,6 +416,7 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
     const prevTop = hasObservedGeometry ? lastObservedTop : top;
     const prevHeight = hasObservedGeometry ? lastObservedHeight : scrollHeight;
     const prevClientHeight = hasObservedGeometry ? lastObservedClientHeight : clientHeight;
+    const prevClientWidth = hasObservedGeometry && lastObservedClientWidth > 0 ? lastObservedClientWidth : clientWidth;
     const prevMax = Math.max(0, prevHeight - prevClientHeight);
 
     const matchedProgrammaticWrite =
@@ -406,12 +428,23 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
     }
 
     const viewportGrew = hasObservedGeometry && clientHeight > prevClientHeight + 0.5;
-    const clamped =
+    const widthShifted =
+      hasObservedGeometry &&
+      clientWidth > 0 &&
+      prevClientWidth > 0 &&
+      Math.abs(clientWidth - prevClientWidth) > 0.5;
+    const clampedByBounds =
       !scrollbarPointerActive &&
       hasObservedGeometry &&
       maxScroll < prevMax - 0.5 &&
       top < prevTop - 0.5 &&
       top >= maxScroll - (viewportGrew ? TIMELINE_END_BAND_PX : TIMELINE_BOTTOM_LANDING_PX);
+    const clampedByWidthReflow =
+      !scrollbarPointerActive &&
+      !recentUserInput &&
+      widthShifted &&
+      top < prevTop - 0.5;
+    const clamped = clampedByBounds || clampedByWidthReflow;
 
     const contentGrew =
       hasObservedGeometry &&
@@ -420,7 +453,7 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
 
     const viewportResized =
       hasObservedGeometry &&
-      Math.abs(clientHeight - prevClientHeight) > 0.5 &&
+      (Math.abs(clientHeight - prevClientHeight) > 0.5 || widthShifted) &&
       Math.abs(top - prevTop) <= 1;
 
     const direction: TimelineScrollDirection | 'none' =
@@ -430,12 +463,20 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
           ? 'down'
           : 'none';
 
+    if (!programmatic && !clamped && direction !== 'none') {
+      intentId += 1;
+    }
+    if (!scrollbarPointerActive) {
+      recentUserInput = false;
+    }
+
     lastObservedTop = top;
     lastObservedHeight = scrollHeight;
     lastObservedClientHeight = clientHeight;
+    if (clientWidth > 0) lastObservedClientWidth = clientWidth;
     hasObservedGeometry = true;
     if (viewportHeight === 0) viewportHeight = clientHeight;
-    if (viewportWidth === 0 && scrollNode.clientWidth > 0) viewportWidth = scrollNode.clientWidth;
+    if (viewportWidth === 0 && clientWidth > 0) viewportWidth = clientWidth;
 
     emit({
       source: 'scroll',
@@ -535,12 +576,19 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
         currentScrollHeight < lastObservedHeight - 0.5 &&
         currentTop < lastObservedTop - 0.5 &&
         currentTop >= Math.max(0, currentScrollHeight - prevHeight) - TIMELINE_BOTTOM_LANDING_PX;
-      const clamped = clampedByViewportGrow || clampedByContentShrink;
+      const clampedByWidthReflow =
+        !scrollbarPointerActive &&
+        !recentUserInput &&
+        widthChanged &&
+        hasObservedGeometry &&
+        currentTop < lastObservedTop - 0.5;
+      const clamped = clampedByViewportGrow || clampedByContentShrink || clampedByWidthReflow;
       const movedManually =
         !isProg &&
         !clamped &&
         hasObservedGeometry &&
-        currentTop < lastObservedTop - 1;
+        currentTop < lastObservedTop - 1 &&
+        (!widthChanged || scrollbarPointerActive || recentUserInput);
 
       const payload: TimelineViewportResize = {
         prevHeight,
@@ -559,6 +607,7 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
         lastObservedTop = scrollNode.scrollTop;
         lastObservedHeight = scrollNode.scrollHeight;
         lastObservedClientHeight = scrollNode.clientHeight;
+        if (scrollNode.clientWidth > 0) lastObservedClientWidth = scrollNode.clientWidth;
         hasObservedGeometry = true;
       }
     });
@@ -595,6 +644,7 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
       return () => { rectListeners.delete(listener); };
     },
     navigate: ({ releasesFollow }) => {
+      intentId += 1;
       emit({ source: 'command', releasesFollow });
     },
     holdProgrammaticScroll: (cause: ProgrammaticScrollCause = 'navigation') => {
@@ -617,6 +667,7 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
       lastProgrammaticCause === 'resize' &&
       lastProgrammaticTop !== null &&
       Math.abs(scrollTop - lastProgrammaticTop) <= 1,
+    getIntentId: () => intentId,
     contentScrollsUp,
     followReleased: () => {
       if (disposed) return;

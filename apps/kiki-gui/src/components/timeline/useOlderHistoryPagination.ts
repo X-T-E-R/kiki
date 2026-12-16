@@ -266,18 +266,18 @@ export function useOlderHistoryPagination(
       cancelScheduledCapture();
     }
     const stillActiveRequest = olderRequestRef.current === null || olderRequestRef.current.signal === signal;
-    if (olderRequestRef.current?.signal === signal) olderInflightRef.current = false;
-    if (
+    const shouldSettle =
       !signal.aborted &&
       stillActiveRequest &&
       readingIntentRef.current === intent &&
       loadedPage &&
       instance !== null &&
       anchor?.key !== undefined &&
-      !anchor.atEnd
-    ) {
+      !anchor.atEnd;
+    if (shouldSettle) olderSettlingRef.current = true;
+    if (olderRequestRef.current?.signal === signal) olderInflightRef.current = false;
+    if (shouldSettle && anchor?.key !== undefined && instance !== null) {
       const key = anchor.key;
-      olderSettlingRef.current = true;
       const releaseHold = callbacksRef.current.holdProgrammaticScroll();
       try {
         await callbacksRef.current.settleAnchor(

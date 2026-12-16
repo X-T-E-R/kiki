@@ -168,7 +168,7 @@ const USER_FRAME_PRESERVE_WINDOW = 32;
 function jsonStringBytes(text: string): number {
   let bytes = 2;
   for (let index = 0; index < text.length; index += 1) {
-    const unit = text.charCodeAt(index);
+    const unit = text.codePointAt(index);
     if (unit === 0x22 || unit === 0x5c || unit === 0x08 || unit === 0x0c || unit === 0x0a || unit === 0x0d || unit === 0x09) {
       bytes += 2;
     } else if (unit < 0x20) {
@@ -178,7 +178,7 @@ function jsonStringBytes(text: string): number {
     } else if (unit < 0x800) {
       bytes += 2;
     } else if (unit >= 0xd800 && unit <= 0xdbff && index + 1 < text.length) {
-      const next = text.charCodeAt(index + 1);
+      const next = text.codePointAt(index + 1);
       if (next >= 0xdc00 && next <= 0xdfff) {
         bytes += 4;
         index += 1;
@@ -441,16 +441,45 @@ export function readContentSegment(entity: object, ref: ContentRef, range = fals
   const roster = ref.kind === 'array' && isRosterPath(ref.path);
   const effectivePageBytes = roster && pageBytes <= CONTENT_PAGE_BYTES ? ROSTER_PAGE_BYTES : pageBytes;
   if (direction === 'backward' && !structure) throw new ContentChangedError();
-  if (fieldRevision(entity, ref.path, structure ? ref.total : undefined) !== ref.revision) throw new ContentChangedError();
+  const currentRevision = fieldRevision(entity, ref.path, structure ? ref.total : undefined);
+  if (ref.baseRevision !== undefined || ref.baseTotal !== undefined) {
+    if (
+      ref.kind !== 'text' ||
+      typeof selected !== 'string' ||
+      ref.baseRevision === undefined ||
+      ref.baseTotal === undefined ||
+      ref.baseTotal > selected.length ||
+      contentRevision(selected.slice(0, ref.baseTotal)) !== ref.baseRevision
+    ) {
+      throw new ContentChangedError();
+    }
+  }
+  let pureAppend = false;
+  if (currentRevision !== ref.revision) {
+    if (
+      ref.kind === 'text' &&
+      typeof selected === 'string' &&
+      selected.length > ref.total &&
+      ref.offset < ref.total &&
+      contentRevision(selected.slice(0, ref.total)) === ref.revision
+    ) {
+      pureAppend = true;
+    } else {
+      throw new ContentChangedError();
+    }
+  }
   let refs: ContentRef[] = [];
   let value: unknown;
   let offset: number;
   let start: number | undefined;
   if (ref.kind === 'text') {
-    if (typeof selected !== 'string' || selected.length !== ref.total || ref.offset >= selected.length || (ref.offset > 0 && /[\uD800-\uDBFF]/u.test(selected[ref.offset - 1]!))) throw new ContentChangedError();
-    let end = Math.min(selected.length, ref.offset + 4097);
-    if (end < selected.length && /[\uD800-\uDBFF]/u.test(selected[end - 1]!)) end -= 1;
-    value = range ? jsonTextPrefix(selected.slice(ref.offset, end), 0, effectivePageBytes / 2) : jsonTextPrefix(selected, ref.offset, effectivePageBytes / 2);
+    if (typeof selected !== 'string') throw new ContentChangedError();
+    const readLimit = ref.offset < ref.total ? Math.min(selected.length, ref.total) : selected.length;
+    if ((!pureAppend && selected.length !== ref.total) || ref.offset >= readLimit || (ref.offset > 0 && /[\uD800-\uDBFF]/u.test(selected[ref.offset - 1]!))) throw new ContentChangedError();
+    const boundedSelected = readLimit < selected.length ? selected.slice(0, readLimit) : selected;
+    let end = Math.min(boundedSelected.length, ref.offset + 4097);
+    if (end < boundedSelected.length && /[\uD800-\uDBFF]/u.test(boundedSelected[end - 1]!)) end -= 1;
+    value = range ? jsonTextPrefix(boundedSelected.slice(ref.offset, end), 0, effectivePageBytes / 2) : jsonTextPrefix(boundedSelected, ref.offset, effectivePageBytes / 2);
     offset = ref.offset + (value as string).length;
   } else if (ref.kind === 'array') {
     if (!Array.isArray(selected) || (structure ? selected.length < ref.total : selected.length !== ref.total)) throw new ContentChangedError();
@@ -541,9 +570,13 @@ export function readContentSegment(entity: object, ref: ContentRef, range = fals
     }
     value = values;
   }
+  const advanceToLive = !range && pureAppend && ref.kind === 'text' && typeof selected === 'string';
+  const nextRevision = advanceToLive ? currentRevision : ref.revision;
+  const nextTotal = advanceToLive ? selected.length : ref.total;
+  const { baseRevision: _baseRevision, baseTotal: _baseTotal, ...cleanRef } = ref;
   const next = direction === 'backward'
-    ? offset > 0 ? { ...ref, offset } : undefined
-    : offset < ref.total ? { ...ref, offset } : undefined;
+    ? offset > 0 ? { ...cleanRef, offset } : undefined
+    : offset < nextTotal ? { ...cleanRef, revision: nextRevision, total: nextTotal, offset } : undefined;
   const segment = direction === 'backward'
     ? { ref, value, next, contentRefs: refs, start }
     : { ref, value, next, contentRefs: refs };

@@ -76,7 +76,7 @@ function failureIdentity(error: unknown): { readonly name?: string; readonly cod
   const name = typeof record.name === 'string' ? record.name : undefined;
   const code = typeof record.code === 'string' ? record.code : undefined;
   const message = (error instanceof TypeError || error instanceof ReferenceError || error instanceof RangeError) && typeof record.message === 'string'
-    ? record.message.replace(/\s+/g, ' ').trim().slice(0, 256)
+    ? record.message.replaceAll(/\s+/g, ' ').trim().slice(0, 256)
     : undefined;
   return { name, code, message };
 }
@@ -312,7 +312,7 @@ class KlientHttpConnection {
   ) {
     this.terminals = new TerminalHttpConnection(scope, opts.enableTerminals === true && terminalTransportAllowed && (peer === undefined || peer.meshCapabilities?.includes('execute') === true), (frame) => this.send(frame), peer?.signal);
     this.sessionViews = new SessionViewHttpConnection(opts.sessionViewBroadcaster,
-      (frame) => this.send(frame), (id, error) => this.sendError('view_error', id, error),
+      (frame) => this.send(frame), (id, error, attachSeq) => this.sendError('view_error', id, error, undefined, attachSeq),
       { core: scope, service: opts.sessionViewTranscriptService, logger: app.log });
     this.peerBridge = new PeerBridgeConnection(
       peer?.grantId,
@@ -490,12 +490,12 @@ class KlientHttpConnection {
     active.cancel();
   }
 
-  private sendError(type: 'error' | 'stream_error' | 'view_error', id: string, error: unknown, target?: KlientFailureTarget): void {
+  private sendError(type: 'error' | 'stream_error' | 'view_error', id: string, error: unknown, target?: KlientFailureTarget, attachSeq?: number): void {
     if (!(error instanceof RPCError)) {
       this.app.log.error({ request_id: id, event_type: type, ...target, error: failureIdentity(error) }, 'klient websocket operation failed');
     }
     const payload = errorPayload(error);
-    this.send({ type, id, ...payload });
+    this.send(attachSeq !== undefined ? { type, id, ...payload, data: { attach_seq: attachSeq } } : { type, id, ...payload });
   }
 
   private send(frame: KlientFrame): void {

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type ComponentProps } from 'react';
 import type { Streamdown } from 'streamdown';
+import { sourceTextVersion } from '@kiki/session-core/composer';
 
 import { getStreamdownRuntime, useStreamdownRuntime } from './streamdown-runtime';
 import { isPathologicalMarkdown } from './markdownSafety';
@@ -31,11 +32,54 @@ export function splitStaticDocument(text: string): string[] {
   return segments;
 }
 
+function segmentCountForChars(segments: readonly string[], minChars: number): number {
+  if (minChars <= 0 || segments.length <= 1) return 1;
+  let covered = 0;
+  for (let i = 0; i < segments.length; i += 1) {
+    covered += segments[i]!.length;
+    if (covered >= minChars) return i + 1;
+  }
+  return segments.length;
+}
+
+function preservedSegmentCount(
+  prevSegments: readonly string[],
+  prevCount: number,
+  nextSegments: readonly string[],
+): number {
+  if (prevSegments === nextSegments) return prevCount;
+  let prevRevealed = '';
+  const prevLimit = Math.min(prevCount, prevSegments.length);
+  for (let i = 0; i < prevLimit; i += 1) {
+    prevRevealed += prevSegments[i]!;
+  }
+  if (prevRevealed.length === 0) return 1;
+  let covered = 0;
+  let count = 0;
+  for (let i = 0; i < nextSegments.length; i += 1) {
+    const seg = nextSegments[i]!;
+    const remaining = prevRevealed.length - covered;
+    if (seg.length <= remaining) {
+      if (!prevRevealed.startsWith(seg, covered)) break;
+    } else if (!seg.startsWith(prevRevealed.slice(covered))) {
+      break;
+    }
+    covered += seg.length;
+    count = i + 1;
+    if (covered >= prevRevealed.length) break;
+  }
+  return Math.max(1, Math.min(nextSegments.length, count));
+}
+
 /** Append one segment's parse/JSX/DOM commit per task, without reparsing the
  * resident prefix. Schedule only after the preceding commit: queuing every
  * segment at once lets React batch them back into a single long task. Timers
  * also keep loading when a minimized window pauses animation frames. */
-export function StaticDocument({ children = '', ...props }: ComponentProps<typeof Streamdown>) {
+export function StaticDocument({
+  children = '',
+  initialRevealedChars = 0,
+  ...props
+}: ComponentProps<typeof Streamdown> & { readonly initialRevealedChars?: number }) {
   const pathological = useMemo(() => isPathologicalMarkdown(children), [children]);
   const runtime = useStreamdownRuntime(!pathological);
   const segments = useMemo(
@@ -51,8 +95,13 @@ export function StaticDocument({ children = '', ...props }: ComponentProps<typeo
     }
     return offsets;
   }, [segments]);
-  const [progress, setProgress] = useState({ segments, count: 1 });
-  const count = progress.segments === segments ? progress.count : 1;
+  const [progress, setProgress] = useState(() => ({
+    segments,
+    count: segmentCountForChars(segments, initialRevealedChars),
+  }));
+  const count = progress.segments === segments
+    ? progress.count
+    : preservedSegmentCount(progress.segments, progress.count, segments);
   if (progress.segments !== segments) setProgress({ segments, count });
   useEffect(() => {
     if (pathological || count >= segments.length) return;
@@ -70,11 +119,13 @@ export function StaticDocument({ children = '', ...props }: ComponentProps<typeo
     return <p className="whitespace-pre-wrap break-words">{children}</p>;
   }
   const StreamdownView = runtime.Streamdown;
-  if (segments.length === 1) return <StreamdownView {...props}>{children}</StreamdownView>;
+  if (segments.length === 1) {
+    return <StreamdownView key={sourceTextVersion(children)} {...props}>{children}</StreamdownView>;
+  }
   return <div aria-busy={count < segments.length}>{segments.slice(0, count).map((segment, index) => {
     const baseOffset = segmentOffsets[index] ?? 0;
     return (
-      <MarkdownOffsetProvider key={baseOffset} baseOffset={baseOffset}>
+      <MarkdownOffsetProvider key={`${baseOffset}:${sourceTextVersion(segment)}`} baseOffset={baseOffset}>
         <StreamdownView {...props}>{segment}</StreamdownView>
       </MarkdownOffsetProvider>
     );

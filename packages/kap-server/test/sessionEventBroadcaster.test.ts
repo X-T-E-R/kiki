@@ -3679,6 +3679,51 @@ describe('SessionEventBroadcaster', () => {
       expect(blockFinalOps.ops.some((op) => op.op === 'step.upsert')).toBe(true);
     });
 
+    it('delivers coalesced running tool frame updates to block-only and mixed block/delta broadcaster subscribers', async () => {
+      const lc = new FakeLifecycle();
+      const main = lc.addAgent('main');
+      sessions.set('s1', lc);
+      const core = makeCore(sessions, eventBus);
+      const transcriptService = new TranscriptService({ homeDir: dir, core });
+      bc = new SessionEventBroadcaster({
+        eventsDir: dir,
+        core,
+        transcriptService,
+        transcriptPreviewCoalesceMs: 15,
+      });
+
+      const blockView = collectingTarget();
+      const deltaView = collectingTarget();
+      await bc.subscribe('s1', blockView.target, undefined, { main: 'block' });
+
+      main.bus.emit(agentEvent('turn.started', { turnId: 1, origin: { kind: 'user' } }));
+      main.bus.emit(agentEvent('turn.step.started', { turnId: 1, step: 1 }));
+      main.bus.emit(agentEvent('tool.call.started', { turnId: 1, toolCallId: 'call-1', name: 'Bash', args: { cmd: 'x'.repeat(1200) } }));
+      bc.flushPendingTranscriptOps('s1');
+      const beforeBlock = transcriptEnvelopes(blockView.envelopes).filter((e) => e.type === 'transcript.ops').length;
+
+      main.bus.emit(agentEvent('tool.progress', { toolCallId: 'call-1', update: { kind: 'status', text: 'step 1' } }));
+      main.bus.emit(agentEvent('tool.progress', { toolCallId: 'call-1', update: { kind: 'status', text: 'step 2' } }));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      const blockProgressOps = transcriptEnvelopes(blockView.envelopes).filter((e) => e.type === 'transcript.ops').slice(beforeBlock);
+      expect(blockProgressOps).toHaveLength(1);
+      const firstOps = (blockProgressOps[0]!.payload as OpsPayload).ops;
+      expect(firstOps[0]).toMatchObject({
+        op: 'frame.upsert',
+        frame: expect.objectContaining({ kind: 'tool', progress: expect.objectContaining({ text: 'step 2' }) }),
+      });
+
+      await bc.subscribe('s1', deltaView.target, undefined, { main: 'delta' });
+      const beforeBlockMixed = transcriptEnvelopes(blockView.envelopes).filter((e) => e.type === 'transcript.ops').length;
+      const beforeDeltaMixed = transcriptEnvelopes(deltaView.envelopes).filter((e) => e.type === 'transcript.ops').length;
+      main.bus.emit(agentEvent('tool.progress', { toolCallId: 'call-1', update: { kind: 'status', text: 'step 3' } }));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      expect(transcriptEnvelopes(blockView.envelopes).filter((e) => e.type === 'transcript.ops').slice(beforeBlockMixed)).toHaveLength(1);
+      expect(transcriptEnvelopes(deltaView.envelopes).filter((e) => e.type === 'transcript.ops').slice(beforeDeltaMixed)).toHaveLength(1);
+    });
+
     it('tags a coalesced oversized preview with through_seq so an overlapping REST catch-up never skips trailing appends', async () => {
       const lc = new FakeLifecycle();
       const main = lc.addAgent('main');

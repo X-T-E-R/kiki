@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { SessionSnapshotResponse } from '@kiki/protocol';
 import { RPCError, type SessionViewFacade, type SessionViewSignal, type SessionViewTranscriptDetail } from '@kiki/klient/session-view';
+import { HttpSessionViews } from '../../../klient/src/transports/http/session-view';
 import {
   applyOperation,
   EMPTY_AGENT_STATE,
@@ -29,6 +30,7 @@ import {
   makeStep,
   makeTurn,
   shellTaskItem,
+  snapshotResponse,
   taskRefItem,
   textFrame,
   toolFrame,
@@ -3722,5 +3724,298 @@ describe('hidden prefix turn preview', () => {
     expect(controller.contentMemoryReport().bodies).toBe(0);
     expect(controller.contentMemoryReport().bodyBytes).toBe(0);
     controller.close();
+  });
+
+  it('recovers a gapped non-main subagent through real HttpSessionViews without resetting main or leaving transcriptReady false', async () => {
+    const sentFrames: Array<{ type: string; id?: string; data?: { attach_seq?: number; input?: { transcriptSince?: Record<string, unknown> } } }> = [];
+    let viewIdSeq = 1;
+    const views = new HttpSessionViews({
+      nextId: () => `sv-${viewIdSeq++}`,
+      connect: () => {},
+      isOpen: () => true,
+      send: (frame) => {
+        sentFrames.push(frame as { type: string; id?: string; data?: { attach_seq?: number; input?: { transcriptSince?: Record<string, unknown> } } });
+      },
+      restart: () => {},
+      nudge: () => {},
+    });
+    const view: SessionViewFacade = {
+      snapshot: vi.fn(async () => snapshotResponse({ as_of_seq: 1, epoch: 'e', session, in_flight_turn: null })),
+      transcript: {
+        page: vi.fn(),
+        catchUp: vi.fn(async ({ agentId }) => ({
+          session_id: 'session_test',
+          agent_id: agentId,
+          complete: false,
+          epoch: 'epoch-canonical',
+          through_seq: 2,
+          batches: [],
+        })),
+      },
+      subscribe: (input: Parameters<SessionViewFacade['subscribe']>[0], onSignal: (value: SessionViewSignal) => void) =>
+        views.subscribe('session_test', input, onSignal),
+    };
+    const scheduler = { schedule: (callback: () => void) => { callback(); return 0; }, cancel: () => {} };
+    const controller = new SessionController({} as SessionTransport, view, 'session_test', { scheduler });
+
+    const emitTranscript = (event: TranscriptEvent) => {
+      const latestAttach = sentFrames.findLast((frame) => frame.type === 'view_attach')!;
+      views.receive({
+        type: 'view_signal',
+        id: latestAttach.id!,
+        data: {
+          type: 'transcript',
+          event,
+          generation: 0,
+          attach_seq: latestAttach.data?.attach_seq,
+          transcript_coverage_version: 2,
+        },
+      });
+    };
+
+    await controller.open();
+    controller.retainAgentView('sub-pane', 'agent-sub', 'delta');
+    emitTranscript(resetEvent('main', emptySnapshot({ items: [makeTurn('t-main', 1, { prompt: 'MAIN-STAYS-STABLE' })] }), 2, true));
+    emitTranscript(resetEvent('agent-sub', emptySnapshot({
+      items: [makeTurn('t-sub', 1, {
+        prompt: 'SUB-INITIAL',
+        steps: [makeStep('s-sub', 't-sub', 1, [textFrame('f-sub', 'hello')])],
+      })],
+    }), 2, true));
+    expect(controller.getAgentState('agent-sub').transcriptReady).toBe(true);
+    expect(controller.getAgentState('agent-sub').blocks.some((b) => b.kind === 'assistant' && b.text === 'hello')).toBe(true);
+    const mainResetBefore = controller.getState().transcriptResetVersion;
+    const attachCountBeforeGap = sentFrames.filter((frame) => frame.type === 'view_attach').length;
+
+    emitTranscript(opsEvent('agent-sub', [{
+      op: 'append',
+      target: { type: 'frame', turnId: 't-sub', stepId: 's-sub', frameId: 'f-sub' },
+      offset: 10,
+      text: ' gap',
+    }], 99));
+    controller.flushFrames();
+
+    await vi.waitFor(() => { expect(view.transcript.catchUp).toHaveBeenCalledTimes(1); });
+    await vi.waitFor(() => {
+      expect(sentFrames.filter((frame) => frame.type === 'view_attach').length).toBeGreaterThan(attachCountBeforeGap);
+    });
+
+    const recoveryAttach = sentFrames.findLast((frame) => frame.type === 'view_attach')!;
+    expect(recoveryAttach.data?.input?.transcriptSince).toEqual({ main: { seq: 2, epoch: 'epoch-canonical' } });
+
+    emitTranscript(resetEvent('agent-sub', emptySnapshot({
+      items: [makeTurn('t-sub', 1, {
+        prompt: 'SUB-RECOVERED',
+        steps: [makeStep('s-sub', 't-sub', 1, [textFrame('f-sub', 'hello recovered')])],
+      })],
+    }), 100, false));
+    controller.flushFrames();
+
+    expect(controller.getAgentState('agent-sub').transcriptReady).toBe(true);
+    expect(controller.getAgentState('agent-sub').olderError).toBeUndefined();
+    expect(controller.getAgentState('agent-sub').blocks.some((b) => b.kind === 'assistant' && b.text === 'hello recovered')).toBe(true);
+    expect(controller.getState().transcriptResetVersion).toBe(mainResetBefore);
+    expect(controller.getState().resyncError).toBeUndefined();
+    expect(blockText(controller, 'MAIN-STAYS-STABLE')).toBe(true);
+    controller.releaseAgentView('sub-pane');
+    controller.close();
+  });
+
+  it('copies a fixed revision cleanly while a streaming tool argument grows and re-reads on same-prefix growing rewrite', async () => {
+    const baseText = 'x'.repeat(17_000) + 'OLD!';
+    const frameSource = { kind: 'frame' as const, id: 'f-live-tool', turnId: 't1', stepId: 's1' };
+    let liveFrame: Extract<TranscriptFrame, { kind: 'tool' }> = {
+      kind: 'tool',
+      frameId: 'f-live-tool',
+      toolCallId: 'tc-live',
+      name: 'Write',
+      state: 'running',
+      inputText: baseText,
+    };
+    const initialPreview = boundedEntity(liveFrame, frameSource, 1024, 'main');
+    const content = vi.fn<NonNullable<SessionViewFacade['transcript']['content']>>(async ({ ref, range }) => {
+      try {
+        return readContentSegment(liveFrame, ref, range === true, 'main', 4096);
+      } catch (error) {
+        if (error instanceof ContentChangedError) throw new RPCError(40922, 'content changed');
+        throw error;
+      }
+    });
+    const { controller, deliver, publish, view } = harness(undefined, content);
+    vi.mocked(view.transcript.page).mockImplementation(async () => transcriptPage('main', [
+      makeTurn('t1', 1, {
+        steps: [makeStep('s1', 't1', 1, [boundedEntity(liveFrame, frameSource, 1024, 'main')])],
+      }),
+    ]));
+
+    await controller.open();
+    deliver(resetEvent('main', emptySnapshot({
+      items: [makeTurn('t1', 1, { steps: [makeStep('s1', 't1', 1, [initialPreview])] })],
+    }), 2));
+
+    // Grow liveFrame past ref.total before copying initial revision: copyContentField must stay bounded to ref.total.
+    liveFrame = { ...liveFrame, inputText: `${baseText}APPENDED_WHILE_COPYING` };
+    const copied = await controller.copyContentField('main', frameSource, ['inputText']);
+    expect(copied).toBe(baseText);
+
+    // Hydrate full liveFrame, then perform a same-prefix growing rewrite ('OLD!' -> 'NEW!!'): baseRevision must trigger 40922 + fresh re-read.
+    const lease = controller.beginContentRead('main', frameSource, ['inputText']);
+    try {
+      await vi.waitFor(() => {
+        const tool = controller.getState().blocks.find((b) => b.kind === 'tool');
+        expect(tool?.kind === 'tool' && tool.argsText).toBe(`${baseText}APPENDED_WHILE_COPYING`);
+      });
+
+      liveFrame = { ...liveFrame, inputText: `${'x'.repeat(17_000)}NEW!!APPENDED_WHILE_COPYING_EXTENDED` };
+      const rewritePreview = boundedEntity(liveFrame, frameSource, 1024, 'main');
+      publish(opsEvent('main', [{ op: 'frame.upsert', turnId: 't1', stepId: 's1', frame: rewritePreview }], 3));
+
+      await vi.waitFor(() => {
+        const tool = controller.getState().blocks.find((b) => b.kind === 'tool');
+        expect(tool?.kind === 'tool' && tool.argsText).toBe(liveFrame.inputText);
+      });
+    } finally {
+      lease.release();
+      controller.close();
+    }
+  });
+
+  it('drops unattested old prefix on 520k->531k cross-threshold range rewrite and auto-recovers readContentRange on 40922', async () => {
+    const v1Text = `${'x'.repeat(17_000)}OLD!${'y'.repeat(503_000)}`;
+    const v2Text = `${'x'.repeat(17_000)}NEW!${'y'.repeat(514_000)}`;
+    const v3Text = `${'x'.repeat(17_000)}V3!!${'z'.repeat(518_000)}`;
+    expect(v1Text.length).toBe(520_004);
+    expect(v2Text.length).toBe(531_004);
+    expect(v3Text.length).toBe(535_004);
+
+    const frameSource = { kind: 'frame' as const, id: 'f-range-rewrite', turnId: 't1', stepId: 's1' };
+    let liveFrame: Extract<TranscriptFrame, { kind: 'tool' }> = {
+      kind: 'tool',
+      frameId: 'f-range-rewrite',
+      toolCallId: 'tc-range-rewrite',
+      name: 'Write',
+      state: 'running',
+      inputText: v1Text,
+    };
+    const content = vi.fn<NonNullable<SessionViewFacade['transcript']['content']>>(async ({ ref, range }) => {
+      try {
+        return readContentSegment(liveFrame, ref, range === true, 'main', 64 * 1024);
+      } catch (error) {
+        if (error instanceof ContentChangedError) throw new RPCError(40922, 'content changed');
+        throw error;
+      }
+    });
+    const { controller, deliver, publish, view } = harness(undefined, content);
+    vi.mocked(view.transcript.page).mockImplementation(async () => transcriptPage('main', [
+      makeTurn('t1', 1, {
+        steps: [makeStep('s1', 't1', 1, [boundedEntity(liveFrame, frameSource, 1024, 'main')])],
+      }),
+    ]));
+
+    await controller.open();
+    deliver(resetEvent('main', emptySnapshot({
+      items: [makeTurn('t1', 1, {
+        steps: [makeStep('s1', 't1', 1, [boundedEntity(liveFrame, frameSource, 1024, 'main')])],
+      })],
+    }), 2));
+
+    const lease = controller.beginContentRead('main', frameSource, ['inputText']);
+    try {
+      await vi.waitFor(() => {
+        const tool = controller.getState().blocks.find((b) => b.kind === 'tool');
+        expect(tool?.kind === 'tool' && tool.argsText.length).toBe(520_004);
+      });
+      const hydratedTool = controller.getState().blocks.find((b) => b.kind === 'tool');
+      expect(hydratedTool?.kind === 'tool' && hydratedTool.argsText.slice(17_000, 17_004)).toBe('OLD!');
+
+      content.mockClear();
+      liveFrame = { ...liveFrame, inputText: v2Text };
+      const rewritePreview = boundedEntity(liveFrame, frameSource, 1024, 'main');
+      publish(opsEvent('main', [{ op: 'frame.upsert', turnId: 't1', stepId: 's1', frame: rewritePreview }], 3));
+
+      const refV2 = controller.contentRefsFor('main', frameSource).find((ref) => ref.path[0] === 'inputText');
+      expect(refV2).toBeDefined();
+      expect(refV2!.total).toBe(531_004);
+      expect(controller.isContentRange('main', refV2!)).toBe(true);
+      expect(controller.peekContentRange('main', refV2!, 16_384)).toBeUndefined();
+
+      const midV2 = await controller.readContentRange('main', refV2!, 16_384);
+      expect(content).toHaveBeenCalled();
+      expect(midV2).toContain('NEW!');
+      expect(midV2).not.toContain('OLD!');
+
+      const tailV2 = await controller.readContentRange('main', refV2!, 524_288);
+      expect(tailV2).toBe(v2Text.slice(524_288, 524_288 + 4096));
+
+      liveFrame = { ...liveFrame, inputText: v3Text };
+      const staleRefForMid = { ...refV2!, revision: 'stale-rev-triggers-40922' };
+      const recoveredMid = await controller.readContentRange('main', refV2!, 528_384);
+      expect(recoveredMid).toBe(v3Text.slice(528_384, 528_384 + 4096));
+      const refV3 = controller.contentRefsFor('main', frameSource).find((ref) => ref.path[0] === 'inputText');
+      expect(refV3).toBeDefined();
+      expect(refV3!.total).toBe(535_004);
+      expect(refV3!.revision).not.toBe(refV2!.revision);
+
+      const midV3 = await controller.readContentRange('main', refV3!, 16_384);
+      expect(midV3).toContain('V3!!');
+      expect(midV3).not.toContain('NEW!');
+      const tailV3 = await controller.readContentRange('main', refV3!, 524_288);
+      expect(tailV3).toBe(v3Text.slice(524_288, 524_288 + 4096));
+      const recoveredFromStale = await controller.readContentRange('main', staleRefForMid, 16_384);
+      expect(recoveredFromStale).toContain('V3!!');
+    } finally {
+      lease.release();
+      controller.close();
+    }
+  });
+
+  it('prioritizes main over a flooding subagent in pumpContentReads and isolates non-locked child seed failures', async () => {
+    const started: string[] = [];
+    const resolvers: Array<() => void> = [];
+    const content = vi.fn<NonNullable<SessionViewFacade['transcript']['content']>>(async ({ agentId, ref }) => {
+      started.push(`${agentId}:${ref.source.id}`);
+      await new Promise<void>((resolve) => { resolvers.push(resolve); });
+      return { ref, value: 'tail', contentRefs: [] };
+    });
+    const { controller, deliver, view } = harness(undefined, content);
+    vi.mocked(view.transcript.page).mockRejectedValueOnce(new Error('child seed timeout'));
+
+    await controller.open();
+    (view as { bootstrap?: SessionViewFacade['bootstrap'] }).bootstrap = (input, onSignal) =>
+      view.subscribe({ ...input, sessionCursor: { seq: 0 } }, onSignal);
+    controller.retainAgentView('sub-fail', 'agent-bad', 'delta');
+    await vi.waitFor(() => { expect(controller.getAgentState('agent-bad').olderError).toMatch(/child seed timeout/); });
+    expect(controller.getState().olderError).toBeUndefined();
+    expect(controller.getState().resyncError).toBeUndefined();
+
+    controller.retainAgentView('sub-busy', 'agent-busy', 'delta');
+    const subTasks = Array.from({ length: 4 }, (_, index) => ({
+      ...shellTask('abc', false),
+      taskId: `sub-task-${index}`,
+      contentRefs: [{ source: { kind: 'task' as const, id: `sub-task-${index}` }, revision: `sr-${index}`, path: ['outputTail'], kind: 'text' as const, offset: 3, total: 10 }],
+    }));
+    const mainTask = {
+      ...shellTask('abc', false),
+      taskId: 'main-task-0',
+      contentRefs: [{ source: { kind: 'task' as const, id: 'main-task-0' }, revision: 'mr-0', path: ['outputTail'], kind: 'text' as const, offset: 3, total: 10 }],
+    };
+    deliver(resetEvent('agent-busy', emptySnapshot({ tasks: subTasks }), 2));
+    deliver(resetEvent('main', emptySnapshot({ tasks: [mainTask] }), 2));
+
+    const leases = [
+      ...subTasks.map((task) => controller.beginContentRead('agent-busy', { kind: 'task', id: task.taskId }, ['outputTail'])),
+      controller.beginContentRead('main', { kind: 'task', id: mainTask.taskId }, ['outputTail']),
+    ];
+    try {
+      await vi.waitFor(() => { expect(started.length).toBeGreaterThanOrEqual(3); });
+      expect(started[0]).toBe('main:main-task-0');
+      expect(started.filter((entry) => entry.startsWith('agent-busy:')).length).toBeLessThanOrEqual(2);
+    } finally {
+      for (const resolve of resolvers) resolve();
+      for (const lease of leases) lease.release();
+      controller.releaseAgentView('sub-busy');
+      controller.releaseAgentView('sub-fail');
+      controller.close();
+    }
   });
 });

@@ -20,6 +20,8 @@ export const contentRefSchema = z.object({
   offset: z.number().int().nonnegative(),
   total: z.number().int().nonnegative(),
   direction: z.enum(['forward', 'backward']).optional(),
+  baseRevision: z.string().min(1).max(128).optional(),
+  baseTotal: z.number().int().nonnegative().optional(),
 });
 
 export const contentWindowSchema = z.object({
@@ -51,11 +53,11 @@ export function jsonBytes(value: unknown): number {
 function utf8ByteLength(text: string): number {
   let bytes = 0;
   for (let index = 0; index < text.length; index += 1) {
-    const unit = text.charCodeAt(index);
+    const unit = text.codePointAt(index);
     if (unit < 0x80) bytes += 1;
     else if (unit < 0x800) bytes += 2;
     else if (unit >= 0xd800 && unit <= 0xdbff && index + 1 < text.length) {
-      const next = text.charCodeAt(index + 1);
+      const next = text.codePointAt(index + 1);
       if (next >= 0xdc00 && next <= 0xdfff) {
         bytes += 4;
         index += 1;
@@ -71,9 +73,9 @@ export function jsonTextPrefix(text: string, offset: number, maxBytes: number): 
   let bytes = 2;
   let end = offset;
   while (end < limit) {
-    const unit = text.charCodeAt(end);
+    const unit = text.codePointAt(end);
     const pair = unit >= 0xd800 && unit <= 0xdbff && end + 1 < limit &&
-      text.charCodeAt(end + 1) >= 0xdc00 && text.charCodeAt(end + 1) <= 0xdfff;
+      text.codePointAt(end + 1) >= 0xdc00 && text.codePointAt(end + 1) <= 0xdfff;
     const cost = pair ? 4 : jsonUnitBytes(unit);
     if (bytes + cost > maxBytes) break;
     bytes += cost;
@@ -132,7 +134,10 @@ export function applyContentSegment<T extends ContentWindow>(entity: T, segment:
     ],
   };
   const versions = new Map(hydratedVersions.get(entity as object));
-  versions.set(JSON.stringify(segment.ref.path), segment.ref.revision);
+  versions.set(JSON.stringify(segment.ref.path), {
+    revision: segment.next?.revision ?? segment.ref.revision,
+    total: segment.next?.total ?? segment.ref.total,
+  });
   hydratedVersions.set(result, versions);
   return result;
 }
@@ -186,7 +191,12 @@ function mergeCanonicalArray(current: readonly unknown[], incoming: readonly unk
   return identity === 'stepId' ? values.toSorted((a, b) => Number(a['ordinal']) - Number(b['ordinal'])) : values;
 }
 
-const hydratedVersions = new WeakMap<object, ReadonlyMap<string, string>>();
+interface HydratedFieldVersion {
+  readonly revision: string;
+  readonly total: number;
+}
+
+const hydratedVersions = new WeakMap<object, ReadonlyMap<string, HydratedFieldVersion>>();
 const hiddenStructuralInserts = new WeakMap<object, ReadonlySet<string>>();
 
 export function noteHiddenStructuralInsert(source: object, target: object, frameId: string): boolean {
@@ -212,7 +222,7 @@ export function restoreContentPreview<T extends ContentWindow>(current: T, previ
   const retained = new Map(versions);
   let result = current;
   for (const ref of preview.contentRefs ?? []) {
-    if (versions?.get(JSON.stringify(ref.path)) !== ref.revision) continue;
+    if (versions?.get(JSON.stringify(ref.path))?.revision !== ref.revision) continue;
     const value = contentPathValue(preview, ref.path);
     if (value === undefined) continue;
     result = clonePath(result, ref.path, () => value) as T;
@@ -223,6 +233,16 @@ export function restoreContentPreview<T extends ContentWindow>(current: T, previ
   return result;
 }
 
+function isMonotonicStreamingTextRef(ref: ContentRef): boolean {
+  return (
+    ref.kind === 'text' &&
+    ref.direction !== 'backward' &&
+    ref.source.kind === 'frame' &&
+    ref.path.length === 1 &&
+    (ref.path[0] === 'text' || ref.path[0] === 'inputText')
+  );
+}
+
 export function mergeContentPreview<T extends ContentWindow>(current: T, preview: T): T {
   if (hydratedVersions.has(preview as object)) return preview;
   let result = preview;
@@ -230,15 +250,51 @@ export function mergeContentPreview<T extends ContentWindow>(current: T, preview
   const retained = new Map(hydratedVersions.get(preview as object));
   for (const ref of preview.contentRefs ?? []) {
     const key = JSON.stringify(ref.path);
+    const hydrated = versions?.get(key);
     const previous = current.contentRefs?.find((candidate) => JSON.stringify(candidate.path) === key && candidate.revision === ref.revision);
     const behind = previous !== undefined && (ref.direction === 'backward' ? previous.offset > ref.offset : previous.offset < ref.offset);
-    if (versions?.get(key) !== ref.revision || behind) continue;
-    const value = contentPathValue(current, ref.path);
-    if (value === undefined) continue;
-    result = clonePath(result, ref.path, () => value) as T;
-    const under = (candidate: ContentRef) => ref.path.every((part, index) => candidate.path[index] === part);
-    result = { ...result, contentRefs: [...(result.contentRefs ?? []).filter((candidate) => !under(candidate)), ...(current.contentRefs ?? []).filter(under)] };
-    for (const [path, revision] of versions ?? []) if (ref.path.every((part, index) => (JSON.parse(path) as ContentRef['path'])[index] === part)) retained.set(path, revision);
+    if ((hydrated?.revision === ref.revision || (hydrated !== undefined && previous !== undefined)) && !behind) {
+      const value = contentPathValue(current, ref.path);
+      if (value === undefined) continue;
+      result = clonePath(result, ref.path, () => value) as T;
+      const under = (candidate: ContentRef) => ref.path.every((part, index) => candidate.path[index] === part);
+      result = { ...result, contentRefs: [...(result.contentRefs ?? []).filter((candidate) => !under(candidate)), ...(current.contentRefs ?? []).filter(under)] };
+      for (const [path, version] of versions ?? []) if (ref.path.every((part, index) => (JSON.parse(path) as ContentRef['path'])[index] === part)) retained.set(path, version);
+      continue;
+    }
+    if (isMonotonicStreamingTextRef(ref)) {
+      const currentValue = contentPathValue(current, ref.path);
+      const previewValue = contentPathValue(result, ref.path);
+      if (typeof currentValue === 'string' && typeof previewValue === 'string' && currentValue.length > previewValue.length && currentValue.startsWith(previewValue)) {
+        if (hydrated !== undefined && ref.baseRevision !== undefined && ref.baseTotal !== undefined && ref.total <= hydrated.total) {
+          result = clonePath(result, ref.path, () => currentValue) as T;
+          const under = (candidate: ContentRef) => ref.path.every((part, index) => candidate.path[index] === part);
+          result = { ...result, contentRefs: [...(result.contentRefs ?? []).filter((candidate) => !under(candidate)), ...(current.contentRefs ?? []).filter(under)] };
+          retained.set(key, hydrated);
+          continue;
+        }
+        const base = ref.baseRevision !== undefined && ref.baseTotal !== undefined && ref.total > ref.baseTotal
+          ? hydrated !== undefined && hydrated.revision !== ref.revision && ref.total > hydrated.total && currentValue.length <= hydrated.total &&
+            (ref.baseTotal !== hydrated.total || ref.baseRevision === hydrated.revision)
+            ? hydrated
+            : hydrated === undefined && currentValue.length === ref.baseTotal
+              ? { revision: ref.baseRevision, total: ref.baseTotal }
+              : undefined
+          : undefined;
+        if (base !== undefined) {
+          result = clonePath(result, ref.path, () => currentValue) as T;
+          const restRefs = (result.contentRefs ?? []).filter((candidate) => !sameContentRef(candidate, ref));
+          const continuation: ContentRef = {
+            ...ref,
+            offset: currentValue.length,
+            baseRevision: base.revision,
+            baseTotal: base.total,
+          };
+          result = { ...result, contentRefs: [...restRefs, continuation] };
+          retained.set(key, base);
+        }
+      }
+    }
   }
   if (result !== preview) hydratedVersions.set(result as object, retained);
   return result;
@@ -249,8 +305,9 @@ export function adoptContentPreviewField<T extends ContentWindow>(current: T, pr
   const value = contentPathValue(preview, path);
   if (value === undefined) throw new Error('content path unavailable');
   const under = (candidate: ContentRef) => path.every((part, index) => candidate.path[index] === part);
+  const previewRefs = (preview.contentRefs ?? []).filter(under);
   const root = clonePath(current, path, () => value) as T;
-  const result = { ...root, contentRefs: [...(current.contentRefs ?? []).filter((candidate) => !under(candidate)), ...(preview.contentRefs ?? []).filter(under)] };
+  const result = { ...root, contentRefs: [...(current.contentRefs ?? []).filter((candidate) => !under(candidate)), ...previewRefs] };
   const versions = new Map(hydratedVersions.get(current as object));
   for (const key of versions.keys()) if (under({ path: JSON.parse(key) } as ContentRef)) versions.delete(key);
   hydratedVersions.set(result, versions);
@@ -260,6 +317,7 @@ export function adoptContentPreviewField<T extends ContentWindow>(current: T, pr
 export function sameContentRef(left: ContentRef, right: ContentRef): boolean {
   return left.revision === right.revision && left.kind === right.kind && left.offset === right.offset && left.total === right.total &&
     (left.direction ?? 'forward') === (right.direction ?? 'forward') &&
+    left.baseRevision === right.baseRevision && left.baseTotal === right.baseTotal &&
     JSON.stringify(left.source) === JSON.stringify(right.source) && JSON.stringify(left.path) === JSON.stringify(right.path);
 }
 

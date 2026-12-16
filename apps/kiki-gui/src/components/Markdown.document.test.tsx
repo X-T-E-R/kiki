@@ -890,3 +890,72 @@ it('keeps O(suffix) incremental parsing and lexing on a 29 KiB streaming reply c
   expect(container.querySelector('p')).toBe(firstPara);
   expect(container.textContent).toContain('Trailing status updated');
 });
+
+it('keeps already-revealed prefix segments mounted without shrinking when a static document grows past 16 KiB', async () => {
+  const container = document.createElement('div');
+  document.body.append(container);
+  containers.push(container);
+  const root = createRoot(container);
+  roots.push(root);
+
+  const makeBlocks = (count: number) => Array.from(
+    { length: count },
+    (_, i) => `Paragraph ${i + 1}: ${'delta '.repeat(55)}marker-${i + 1}.\n\n`,
+  ).join('');
+  const initialText = makeBlocks(42);
+  const grownText = makeBlocks(58);
+  expect(initialText.length).toBeLessThan(16_000);
+  expect(grownText.length).toBeGreaterThan(16_000);
+
+  const draw = (text: string) => (
+    <MemoryRouter><I18nProvider>
+      <Markdown mode="static" text={text} />
+    </I18nProvider></MemoryRouter>
+  );
+
+  await act(async () => { root.render(draw(initialText)); });
+  expect(container.textContent).toContain('marker-42.');
+  const initialLen = container.textContent?.length ?? 0;
+
+  await act(async () => { root.render(draw(grownText)); });
+  expect(container.textContent).toContain('marker-42.');
+  expect(container.textContent?.length ?? 0).toBeGreaterThanOrEqual(initialLen);
+
+  await vi.waitFor(() => {
+    expect(container.textContent).toContain('marker-58.');
+  });
+});
+
+it('preserves rendered length without collapsing to segment 1 when a plain prose block crosses 16 KiB into StaticDocument', async () => {
+  const container = document.createElement('div');
+  document.body.append(container);
+  containers.push(container);
+  const root = createRoot(container);
+  roots.push(root);
+
+  const plainUnder16k = Array.from(
+    { length: 175 },
+    (_, i) => `Plain prose paragraph ${i + 1} with deterministic neutral text for continuity verification.`,
+  ).join('\n\n');
+  const over16kWithTrailingNewlines = `${plainUnder16k}\n\n${Array.from(
+    { length: 30 },
+    (_, i) => `Trailing paragraph ${i + 1} crossing the sixteen-kilobyte document split threshold.`,
+  ).join('\n\n')}\n\n`;
+  expect(plainUnder16k.length).toBeGreaterThan(15_000);
+  expect(plainUnder16k.length).toBeLessThan(16_000);
+  expect(over16kWithTrailingNewlines.length).toBeGreaterThan(16_000);
+
+  const draw = (text: string) => (
+    <MemoryRouter><I18nProvider>
+      <Markdown text={text} streaming={false} />
+    </I18nProvider></MemoryRouter>
+  );
+
+  await act(async () => { root.render(draw(plainUnder16k)); });
+  const beforeLen = container.textContent?.length ?? 0;
+  expect(beforeLen).toBeGreaterThan(14_000);
+
+  await act(async () => { root.render(draw(over16kWithTrailingNewlines)); });
+  const immediateAfterLen = container.textContent?.length ?? 0;
+  expect(immediateAfterLen).toBeGreaterThanOrEqual(beforeLen);
+});

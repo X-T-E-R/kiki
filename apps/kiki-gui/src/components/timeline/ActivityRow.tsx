@@ -220,7 +220,8 @@ export function ActivityRow({
             onClick={interactive}
             aria-expanded={onToggle === undefined ? undefined : expanded === true}
             aria-label={ariaLabel}
-            data-activity-toggle
+            data-activity-toggle={onToggle === undefined ? undefined : ''}
+            data-activity-open={onToggle === undefined && onOpen !== undefined ? '' : undefined}
             className={shell}
             {...buttonAttrs}
           >

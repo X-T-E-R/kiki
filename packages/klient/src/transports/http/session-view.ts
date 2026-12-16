@@ -24,6 +24,7 @@ interface ActiveView {
   attachTimer?: ReturnType<typeof setTimeout>;
   retryTimer?: ReturnType<typeof setTimeout>;
   attachRetries: number;
+  attachSeq: number;
 }
 
 function isTurnGradeExpansion(
@@ -60,7 +61,7 @@ export class HttpSessionViews {
 
   subscribe(sessionId: string, input: SessionViewSubscribeInput, handler: (signal: SessionViewSignal) => void): SessionViewChannelSubscription {
     const id = this.host.nextId();
-    const view: ActiveView = { id, sessionId, input, handler, attached: false, reconnectPending: false, attachRetries: 0 };
+    const view: ActiveView = { id, sessionId, input, handler, attached: false, reconnectPending: false, attachRetries: 0, attachSeq: 0 };
     this.views.set(id, view);
     try {
       handler({ type: 'status', status: 'connecting', generation: this.generation });
@@ -90,6 +91,12 @@ export class HttpSessionViews {
         }
       },
       updateTranscriptCursor: (agentId, cursor) => {
+        if (cursor === undefined) {
+          if (view.input.transcriptSince === undefined || !Object.hasOwn(view.input.transcriptSince, agentId)) return;
+          const { [agentId]: _removed, ...rest } = view.input.transcriptSince;
+          view.input = { ...view.input, transcriptSince: Object.keys(rest).length === 0 ? undefined : rest };
+          return;
+        }
         view.input = { ...view.input, transcriptSince: { ...view.input.transcriptSince, [agentId]: cursor } };
       },
       restart: () => { if (this.views.has(id)) this.host.restart(); },
@@ -142,6 +149,8 @@ export class HttpSessionViews {
     const view = typeof frame.id === 'string' ? this.views.get(frame.id) : undefined;
     if (view === undefined) return true;
     if (frame.type === 'view_error') {
+      const errorAttachSeq = frame.data !== null && typeof frame.data === 'object' ? (frame.data as { attach_seq?: unknown }).attach_seq : undefined;
+      if (typeof errorAttachSeq === 'number' && errorAttachSeq !== view.attachSeq) return true;
       this.clearAttachTimer(view);
       this.clearRetryTimer(view);
       const isBusy = frame.code === 40901 || String(frame.code) === 'SESSION_BUSY';
@@ -167,6 +176,8 @@ export class HttpSessionViews {
       const data = frame.data;
       const generation = data !== null && typeof data === 'object' ? (data as { generation?: unknown }).generation : undefined;
       if (typeof generation === 'number' && generation !== this.generation) return true;
+      const attachSeq = data !== null && typeof data === 'object' ? (data as { attach_seq?: unknown }).attach_seq : undefined;
+      if (typeof attachSeq === 'number' && attachSeq !== view.attachSeq) return true;
       if ((data as { type?: unknown } | null)?.type === 'ready') {
         view.reconnectPending = false;
         view.attachRetries = 0;
@@ -202,9 +213,10 @@ export class HttpSessionViews {
 
   private attach(view: ActiveView): void {
     this.clearAttachTimer(view);
+    view.attachSeq += 1;
     this.host.send({
       type: 'view_attach', id: view.id, sessionId: view.sessionId,
-      data: { input: view.input, generation: this.generation, reconnected: view.reconnectPending,
+      data: { input: view.input, generation: this.generation, attach_seq: view.attachSeq, reconnected: view.reconnectPending,
         transcript_coverage_version: TRANSCRIPT_COVERAGE_VERSION },
     });
     view.attached = true;

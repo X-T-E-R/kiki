@@ -6,6 +6,9 @@ import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import type { SessionViewFacade, SessionViewSignal } from '@kiki/klient/session-view';
+import type { SessionSnapshotResponse } from '@kiki/protocol';
+import type { SessionTransport } from '@kiki/session-core/transport';
 import {
   transcriptDetailKey,
   SessionController,
@@ -533,7 +536,167 @@ describe('bounded content continuation', () => {
       if (previousOffsetHeight === undefined) Reflect.deleteProperty(HTMLElement.prototype, 'offsetHeight');
       else Object.defineProperty(HTMLElement.prototype, 'offsetHeight', previousOffsetHeight);
     }
-  });});
+  });
+
+  it('re-fetches interior range blocks when a large streaming frame revision rewrites content', async () => {
+    const source = { kind: 'frame' as const, id: 'f-large', turnId: 't1', stepId: 's1' };
+    const refV1: ContentRef = { source, path: ['text'], revision: 'rev-v1', kind: 'text', offset: 0, total: 600_000 };
+    const refV2: ContentRef = { source, path: ['text'], revision: 'rev-v2', kind: 'text', offset: 0, total: 620_000 };
+    let emitSignal: ((signal: SessionViewSignal) => void) | undefined;
+    const readContent = vi.fn<NonNullable<SessionViewFacade['transcript']['content']>>(async ({ ref }) => ({
+      ref,
+      value: ref.revision === 'rev-v1' ? `${'A'.repeat(4092)}OLD!` : `${'A'.repeat(4092)}NEW!`,
+      contentRefs: [],
+    }));
+    const snapshot: SessionSnapshotResponse = {
+      as_of_seq: 1,
+      epoch: 'e',
+      session: {
+        id: 's',
+        workspace_id: 'ws',
+        title: 'Test',
+        created_at: '2026-01-01T00:00:00.000Z',
+        updated_at: '2026-01-01T00:00:00.000Z',
+        busy: false,
+        metadata: { cwd: '/tmp' },
+        agent_config: { model: '' },
+        usage: {
+          input_tokens: 0,
+          output_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          total_cost_usd: 0,
+          context_tokens: 0,
+          context_limit: 0,
+          turn_count: 0,
+        },
+        permission_rules: [],
+        message_count: 0,
+        last_seq: 0,
+      },
+      messages: { items: [], has_more: false },
+      in_flight_turn: null,
+      pending_approvals: [],
+      pending_questions: [],
+    };
+    const view: SessionViewFacade = {
+      snapshot: async () => snapshot,
+      transcript: {
+        page: vi.fn(),
+        catchUp: vi.fn(),
+        content: readContent,
+      },
+      subscribe: (_input, onSignal) => {
+        emitSignal = onSignal;
+        return {
+          updateSessionCursor() {},
+          setTranscriptGrades() {},
+          updateTranscriptCursor() {},
+          restart() {},
+          nudge() {},
+          close() {},
+        };
+      },
+    };
+    const controller = new SessionController(
+      {} as SessionTransport,
+      view,
+      's',
+      { scheduler: { schedule: (callback) => { callback(); return 0; }, cancel() {} } },
+    );
+    await controller.open();
+    const frameOf = (ref: ContentRef) => ({
+      kind: 'thinking' as const,
+      frameId: 'f-large',
+      text: '',
+      contentRefs: [ref],
+    });
+    emitSignal?.({
+      type: 'transcript',
+      generation: 1,
+      event: {
+        type: 'transcript.reset',
+        session_id: 's',
+        agent_id: 'main',
+        grade: 'delta',
+        cursor: { epoch: 'e', seq: 1 },
+        coverage: { kind: 'full', hasMoreOlder: false },
+        snapshot: {
+          items: [{
+            kind: 'turn',
+            turnId: 't1',
+            ordinal: 1,
+            state: 'running',
+            origin: { kind: 'user' },
+            steps: [{ kind: 'step', stepId: 's1', turnId: 't1', ordinal: 1, state: 'running', frames: [frameOf(refV1)] }],
+          }],
+          tasks: [],
+          attachments: [],
+          interactions: [],
+          todos: [],
+          prompts: [],
+          meta: { agent: {}, modes: {} },
+          globalCoverage: {
+            version: 1,
+            tasks: { returned: 0, total: 0, hasMore: false },
+            attachments: { returned: 0, total: 0, hasMore: false },
+            prompts: { returned: 0, total: 0, hasMore: false },
+          },
+        },
+      },
+    });
+    controller.flushFrames();
+    const previousOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { configurable: true, value: 240 });
+    function LargeRangeHarness() {
+      const state = useSyncExternalStore(controller.subscribe, controller.getState);
+      return (
+        <TranscriptDetailProvider
+          controller={controller}
+          load={async () => false}
+          loads={state.detailLoads}
+          contentRefs={state.contentRefs}
+          sessionId="s"
+          agentId="main"
+        >
+          <button
+            type="button"
+            data-bump-rev
+            onClick={() => {
+              emitSignal?.({
+                type: 'transcript',
+                generation: 1,
+                event: {
+                  type: 'transcript.ops',
+                  session_id: 's',
+                  agent_id: 'main',
+                  cursor: { epoch: 'e', seq: 2 },
+                  through_seq: 2,
+                  ops: [{ op: 'frame.upsert', turnId: 't1', stepId: 's1', frame: frameOf(refV2) }],
+                },
+              });
+              controller.flushFrames();
+            }}
+          >
+            bump
+          </button>
+          <ContentContinuation source={source} roots={['text']} label="Text" />
+        </TranscriptDetailProvider>
+      );
+    }
+    try {
+      const container = await render(<LargeRangeHarness />);
+      await act(async () => { await vi.waitFor(() => { expect(container.textContent).toContain('OLD!'); }); });
+      await click(container.querySelector('[data-bump-rev]'));
+      await act(async () => { await vi.waitFor(() => { expect(container.textContent).toContain('NEW!'); }); });
+      expect(container.textContent).not.toContain('OLD!');
+    } finally {
+      controller.close();
+      if (previousOffsetHeight === undefined) Reflect.deleteProperty(HTMLElement.prototype, 'offsetHeight');
+      else Object.defineProperty(HTMLElement.prototype, 'offsetHeight', previousOffsetHeight);
+    }
+  });
+});
 
 /**
  * The session's own remainder: refs that belong to no rendered body. Only the

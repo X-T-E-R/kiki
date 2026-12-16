@@ -651,4 +651,46 @@ describe('attachTimelineViewport single DOM input bus', () => {
     t.scroll.dispatchEvent(new Event('scroll'));
     expect(t.viewport.isAtProgrammaticResizeOffset(980)).toBe(false);
   });
+
+  it('keeps follow pinned across width-only reflow scroll clamps without user input and only advances intentId on user gestures', () => {
+    const observers: ((entries?: readonly { contentRect: { width: number; height: number } }[]) => void)[] = [];
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(cb: (entries?: readonly { contentRect: { width: number; height: number } }[]) => void) {
+        observers.push(cb);
+      }
+      observe() {}
+      disconnect() {}
+    });
+
+    const t = makeScroller({ scrollHeight: 3000, clientHeight: 600, clientWidth: 900, scrollTop: 2400 });
+    let follow: TimelineFollow = FOLLOWING;
+    const resizes: { prevWidth: number; nextWidth: number; movedManually: boolean }[] = [];
+    t.viewport.subscribe((nav) => {
+      follow = applyNavigationToFollow(follow, nav, t.viewport.contentScrollsUp);
+    });
+    t.viewport.subscribeResize((r) => {
+      resizes.push({ prevWidth: r.prevWidth, nextWidth: r.nextWidth, movedManually: r.movedManually });
+    });
+    // Establish initial observed viewport rect at width 900.
+    observers[0]!([{ contentRect: { width: 900, height: 600 } }]);
+    resizes.length = 0;
+
+    const intentBefore = t.viewport.getIntentId();
+    // Simulate sidebar/subagent split narrowing width 900 -> 520 and browser lowering scrollTop with no user input.
+    t.setClientWidth(520);
+    t.setRawScrollTop(2100);
+    t.scroll.dispatchEvent(new Event('scroll'));
+    observers[0]!([{ contentRect: { width: 520, height: 600 } }]);
+
+    expect(t.viewport.getIntentId()).toBe(intentBefore);
+    expect(t.events.at(-1)).toMatchObject({ source: 'scroll', clamped: true });
+    expect(resizes).toEqual([{ prevWidth: 900, nextWidth: 520, movedManually: false }]);
+    expect(follow).toBe(FOLLOWING);
+
+    // Real user wheel input advances intentId and releases follow.
+    t.scroll.dispatchEvent(new WheelEvent('wheel', { deltaY: -80, bubbles: true }));
+    expect(t.viewport.getIntentId()).toBeGreaterThan(intentBefore);
+    expect(follow).toEqual({ mode: 'released', atEnd: true });
+    t.viewport.dispose();
+  });
 });

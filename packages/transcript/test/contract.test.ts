@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { applyContentSegment, contentRefSchema, contentSegmentSchema, jsonBytes, jsonTextPrefix, sameContentRef, type ContentRef } from '#/contract/content';
+import {
+  adoptContentPreviewField,
+  applyContentSegment,
+  contentRefSchema,
+  contentSegmentSchema,
+  jsonBytes,
+  jsonTextPrefix,
+  mergeContentPreview,
+  sameContentRef,
+  type ContentRef,
+} from '#/contract/content';
 import { AgentTranscript } from '#/store/agentTranscript';
 
 import {
@@ -137,7 +147,7 @@ describe('JSON byte budgets', () => {
   const encoded = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
 
   it('counts escaped UTF-8 JSON bytes exactly', () => {
-    for (const value of ['plain', 'quote " slash \\ line\n', '\u0001', 'é中😀', '\ud800x', '\udc00', { a: ['中', 1, null] }, 42]) {
+    for (const value of ['plain', 'quote " slash \\ line\n', '\u0001', 'é中😀', '\uD800x', '\uDC00', { a: ['中', 1, null] }, 42]) {
       expect(jsonBytes(value)).toBe(encoded(value));
     }
   });
@@ -154,5 +164,178 @@ describe('JSON byte budgets', () => {
       const next = text.codePointAt(3 + prefix.length)!;
       expect(encoded(prefix + String.fromCodePoint(next))).toBeGreaterThan(max);
     }
+  });
+});
+
+describe('monotonic streaming text preview merge', () => {
+  it('requires verifiable prefix base across revisions, rejects equal-length rewrites, and resets on adoptContentPreviewField', () => {
+    const source = { kind: 'frame' as const, id: 'f-stream', turnId: 't1', stepId: 's1' };
+    const initial = {
+      kind: 'thinking' as const,
+      frameId: 'f-stream',
+      text: 'ABCD',
+      contentRefs: [{ source, revision: 'rev-1', path: ['text'], kind: 'text' as const, offset: 4, total: 16 }],
+    };
+    const hydrated = applyContentSegment(initial, {
+      ref: initial.contentRefs[0]!,
+      value: 'EFGHIJKLMNOP',
+      contentRefs: [],
+    });
+    expect(hydrated.text).toBe('ABCDEFGHIJKLMNOP');
+
+    const equalLengthRewrite = {
+      kind: 'thinking' as const,
+      frameId: 'f-stream',
+      text: 'ABCD',
+      contentRefs: [{ source, revision: 'rev-eq', path: ['text'], kind: 'text' as const, offset: 4, total: 16 }],
+    };
+    const mergedEq = mergeContentPreview(hydrated, equalLengthRewrite);
+    expect(mergedEq.text).toBe('ABCD');
+    expect(mergedEq.contentRefs).toEqual(equalLengthRewrite.contentRefs);
+
+    const growingPreview = {
+      kind: 'thinking' as const,
+      frameId: 'f-stream',
+      text: 'ABCD',
+      contentRefs: [{ source, revision: 'rev-2', path: ['text'], kind: 'text' as const, offset: 4, total: 28 }],
+    };
+    const mergedUnattested = mergeContentPreview(hydrated, growingPreview);
+    expect(mergedUnattested.text).toBe('ABCD');
+    expect(mergedUnattested.contentRefs).toEqual(growingPreview.contentRefs);
+
+    const mismatchedBasePreview = {
+      kind: 'thinking' as const,
+      frameId: 'f-stream',
+      text: 'ABCD',
+      contentRefs: [{
+        source,
+        revision: 'rev-2',
+        path: ['text'],
+        kind: 'text' as const,
+        offset: 4,
+        total: 28,
+        baseRevision: 'rev-wrong',
+        baseTotal: 16,
+      }],
+    };
+    const mergedMismatched = mergeContentPreview(hydrated, mismatchedBasePreview);
+    expect(mergedMismatched.text).toBe('ABCD');
+    expect(mergedMismatched.contentRefs).toEqual(mismatchedBasePreview.contentRefs);
+
+    const attestedGrowingPreview = {
+      kind: 'thinking' as const,
+      frameId: 'f-stream',
+      text: 'ABCD',
+      contentRefs: [{
+        source,
+        revision: 'rev-2',
+        path: ['text'],
+        kind: 'text' as const,
+        offset: 4,
+        total: 28,
+        baseRevision: 'rev-1',
+        baseTotal: 16,
+      }],
+    };
+    const merged = mergeContentPreview(hydrated, attestedGrowingPreview);
+    expect(merged.text).toBe('ABCDEFGHIJKLMNOP');
+    expect(merged.contentRefs).toEqual([{
+      source,
+      revision: 'rev-2',
+      path: ['text'],
+      kind: 'text',
+      offset: 16,
+      total: 28,
+      baseRevision: 'rev-1',
+      baseTotal: 16,
+    }]);
+
+    const adopted = adoptContentPreviewField(hydrated, growingPreview, ['text']);
+    expect(adopted.text).toBe('ABCD');
+    expect(adopted.contentRefs).toEqual(growingPreview.contentRefs);
+
+    const liveUnattested: { kind: 'thinking'; frameId: string; text: string; contentRefs?: readonly ContentRef[] } = {
+      kind: 'thinking',
+      frameId: 'f-stream',
+      text: 'ABCDEFGHIJKLMNOP',
+    };
+    expect(mergeContentPreview(liveUnattested, growingPreview).text).toBe('ABCD');
+
+    const serverAttestedAppend = {
+      kind: 'thinking' as const,
+      frameId: 'f-stream',
+      text: 'ABCD',
+      contentRefs: [{
+        source,
+        revision: 'rev-2',
+        path: ['text'],
+        kind: 'text' as const,
+        offset: 4,
+        total: 28,
+        baseRevision: 'rev-base-16',
+        baseTotal: 16,
+      }],
+    };
+    const mergedAttested = mergeContentPreview(liveUnattested, serverAttestedAppend);
+    expect(mergedAttested.text).toBe('ABCDEFGHIJKLMNOP');
+    expect(mergedAttested.contentRefs?.[0]).toMatchObject({
+      revision: 'rev-2',
+      offset: 16,
+      total: 28,
+      baseRevision: 'rev-base-16',
+      baseTotal: 16,
+    });
+
+    const staleOutOfOrderAppend = {
+      kind: 'thinking' as const,
+      frameId: 'f-stream',
+      text: 'ABCD',
+      contentRefs: [{
+        source,
+        revision: 'rev-older',
+        path: ['text'],
+        kind: 'text' as const,
+        offset: 4,
+        total: 12,
+        baseRevision: 'rev-base-8',
+        baseTotal: 8,
+      }],
+    };
+    const afterStaleAppend = mergeContentPreview(hydrated, staleOutOfOrderAppend);
+    expect(afterStaleAppend.text).toBe('ABCDEFGHIJKLMNOP');
+    expect(afterStaleAppend.contentRefs).toEqual([]);
+
+    const unattestedShrinkRewrite = {
+      kind: 'thinking' as const,
+      frameId: 'f-stream',
+      text: 'ABCD',
+      contentRefs: [{
+        source,
+        revision: 'rev-rewrite',
+        path: ['text'],
+        kind: 'text' as const,
+        offset: 4,
+        total: 12,
+      }],
+    };
+    expect(mergeContentPreview(hydrated, unattestedShrinkRewrite).text).toBe('ABCD');
+
+    const taskSource = { kind: 'task' as const, id: 'task-1' };
+    const rollingCurrent = applyContentSegment(
+      {
+        outputTail: '0123',
+        contentRefs: [{ source: taskSource, revision: 't-1', path: ['outputTail'], kind: 'text' as const, offset: 4, total: 16 }],
+      },
+      {
+        ref: { source: taskSource, revision: 't-1', path: ['outputTail'], kind: 'text' as const, offset: 4, total: 16 },
+        value: '456789ABCDEF',
+        contentRefs: [],
+      },
+    );
+    const rollingNext = {
+      outputTail: '0123',
+      contentRefs: [{ source: taskSource, revision: 't-2', path: ['outputTail'], kind: 'text' as const, offset: 4, total: 24 }],
+    };
+    expect(mergeContentPreview(rollingCurrent, rollingNext).outputTail).toBe('0123');
   });
 });

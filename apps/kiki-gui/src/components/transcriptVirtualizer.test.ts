@@ -771,4 +771,96 @@ describe('hydrated row measurement', () => {
       vi.restoreAllMocks();
     }
   });
+
+  it('freezes and reconciles the prose reading anchor across width-reflow resizes and cancels immediately on user wheel', () => {
+    const observers: ((entries?: readonly { contentRect: { width: number; height: number } }[]) => void)[] = [];
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(cb: (entries?: readonly { contentRect: { width: number; height: number } }[]) => void) {
+        observers.push(cb);
+      }
+      observe() {}
+      disconnect() {}
+    });
+
+    const scroll = document.createElement('div');
+    document.body.append(scroll);
+    let scrollTop = 1000;
+    let clientWidth = 900;
+    const scrollHeight = 4000;
+    const clientHeight = 600;
+    Object.defineProperty(scroll, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => { scrollTop = value; },
+    });
+    Object.defineProperty(scroll, 'scrollHeight', { configurable: true, get: () => scrollHeight });
+    Object.defineProperty(scroll, 'clientHeight', { configurable: true, get: () => clientHeight });
+    Object.defineProperty(scroll, 'clientWidth', { configurable: true, get: () => clientWidth });
+    const rect = (top: number, height: number): DOMRect =>
+      ({ top, bottom: top + height, height, left: 0, right: clientWidth, width: clientWidth, x: 0, y: top, toJSON: () => ({}) }) as DOMRect;
+    vi.spyOn(scroll, 'getBoundingClientRect').mockImplementation(() => rect(0, clientHeight));
+
+    const row = document.createElement('div');
+    row.dataset['index'] = '0';
+    row.dataset['rowKey'] = 'row-prose';
+    const md = document.createElement('div');
+    md.className = 'kiki-md';
+    const para = document.createElement('p');
+    para.textContent = 'Paragraph read across sidebar toggle width reflow.';
+    md.append(para);
+    row.append(md);
+    scroll.append(row);
+
+    let paraAbsTop = 1060;
+    let rowHeight = 2000;
+    vi.spyOn(row, 'getBoundingClientRect').mockImplementation(() => rect(800 - scrollTop, rowHeight));
+    vi.spyOn(para, 'getBoundingClientRect').mockImplementation(() => rect(paraAbsTop - scrollTop, 80));
+
+    const stick = { isFollowing: () => false, stop: () => {}, landAtEnd: () => {} };
+    const viewport = attachTimelineViewport(scroll);
+    let handle: ReturnType<typeof installTranscriptAnchoring> | null = null;
+    const instance = new Virtualizer<HTMLDivElement, HTMLDivElement>({
+      count: 1,
+      getScrollElement: () => scroll,
+      estimateSize: () => rowHeight,
+      getItemKey: () => 'row-prose',
+      scrollToFn: () => {},
+      observeElementRect: (_inst, cb) => { cb({ width: clientWidth, height: clientHeight }); },
+      observeElementOffset: (_inst, cb) => { cb(scrollTop, false); },
+      onChange: () => { handle?.compensateProseAnchor(); },
+    });
+    const cleanupMount = instance._didMount();
+    instance._willUpdate();
+    instance.getVirtualItems();
+    instance.elementsCache.set('row-prose', row);
+    instance.itemSizeCache.set('row-prose', rowHeight);
+    instance.scrollOffset = scrollTop;
+    handle = installTranscriptAnchoring(instance, stick, { viewport });
+
+    try {
+      handle.captureProseAnchor();
+      const beforeTop = para.getBoundingClientRect().top;
+
+      // Sidebar opens: width narrows 900 -> 620 and preceding wrapped text pushes para down +140px.
+      clientWidth = 620;
+      paraAbsTop = 1200;
+      rowHeight = 2140;
+      for (const cb of observers) cb([{ contentRect: { width: clientWidth, height: clientHeight } }]);
+      expect(scrollTop).toBe(1140);
+      expect(Math.abs(para.getBoundingClientRect().top - beforeTop)).toBeLessThanOrEqual(0.5);
+
+      // User wheels immediately: width-reflow freeze must cancel and stop rewriting scrollTop.
+      scroll.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }));
+      scrollTop = 900;
+      paraAbsTop = 1260;
+      instance.resizeItem(0, 2200);
+      expect(scrollTop).toBe(900);
+    } finally {
+      cleanupMount();
+      handle.dispose();
+      viewport.dispose();
+      scroll.remove();
+      vi.restoreAllMocks();
+    }
+  });
 });

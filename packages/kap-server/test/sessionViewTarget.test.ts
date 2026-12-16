@@ -985,6 +985,60 @@ describe('SessionViewTarget', () => {
       connection.dispose();
     }
   });
+
+  it('echoes attach_seq on view_signal and sendError only when attach_seq is provided', async () => {
+    const broadcaster = {
+      subscribe: vi.fn(async () => true),
+      unsubscribe: vi.fn(),
+      getCursor: vi.fn(async () => ({ seq: 1, epoch: 'epoch-1' })),
+      getBufferedSince: vi.fn(async () => ({ events: [], resyncRequired: false, currentSeq: 1, epoch: 'epoch-1' })),
+      flushTranscriptSeed: vi.fn(async () => {}),
+    };
+    const send = vi.fn();
+    const errors = vi.fn();
+    const connection = new SessionViewHttpConnection(
+      broadcaster as never,
+      send,
+      errors,
+      { core: { accessor: { get: () => ({ get: () => ({}) }) } } as never },
+    );
+    try {
+      connection.receive({
+        type: 'view_attach',
+        id: 'v-seq',
+        sessionId: 's1',
+        data: {
+          generation: 1,
+          attach_seq: 7,
+          transcript_coverage_version: TRANSCRIPT_COVERAGE_VERSION,
+          input: { sessionCursor: { seq: 1, epoch: 'epoch-1' }, transcriptGrades: { main: 'delta' } },
+        },
+      });
+      await vi.waitFor(() =>
+        expect(send).toHaveBeenCalledWith(expect.objectContaining({
+          type: 'view_signal',
+          id: 'v-seq',
+          data: expect.objectContaining({ type: 'ready', attach_seq: 7 }),
+        })),
+      );
+      connection.receive({
+        type: 'view_attach',
+        id: 'v-err-seq',
+        sessionId: '',
+        data: {
+          generation: 1,
+          attach_seq: 9,
+          transcript_coverage_version: TRANSCRIPT_COVERAGE_VERSION,
+          input: { sessionCursor: { seq: 0 }, transcriptGrades: { main: 'delta' } },
+        },
+      });
+      await vi.waitFor(() =>
+        expect(errors).toHaveBeenCalledWith('v-err-seq', expect.objectContaining({ code: 40001 }), 9),
+      );
+    } finally {
+      connection.dispose();
+    }
+  });
 });
 
 it.each(['journal_gap', 'future_reason'])('blocks coverage acknowledgement after %s and recovers on a new generation', (reason) => {

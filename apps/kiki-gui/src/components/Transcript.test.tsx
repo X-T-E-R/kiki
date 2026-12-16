@@ -7040,7 +7040,7 @@ describe('virtualized transcript scrolling', () => {
     }
   });
 
-  it('ignores an upward gesture overtaken by a pending reset anchor restoration', async () => {
+  it('cancels a pending reset anchor restoration when the user scrolls afterward', async () => {
     const onLoadOlder = vi.fn(async () => true);
     const state = { ...transcriptState(virtualBlocks(100, 'anchor-reset')), hasMoreHistory: true };
     const { root, container } = makeRoot();
@@ -7072,9 +7072,10 @@ describe('virtualized transcript scrolling', () => {
           for (const [, callback] of batch) callback(performance.now());
         }
       });
-      expect(scroll.scrollTop).toBeLessThanOrEqual(48);
+      // User's newer scroll intent (5000px) must win over the superseded reset restoration to 0px.
+      expect(scroll.scrollTop).toBeGreaterThanOrEqual(4900);
       expect(onLoadOlder).not.toHaveBeenCalled();
-      await act(async () => { scroll.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true })); });
+      await setTranscriptScroll(scroll, 0);
       expect(onLoadOlder).toHaveBeenCalledTimes(1);
     } finally {
       raf.mockRestore();
@@ -8191,9 +8192,10 @@ describe('subagent timeline dual form (G-4)', () => {
     expect(card?.textContent).toContain('Mapped the whole protocol surface.');
     expect(card?.textContent).toContain('1m 30s');
     expect(card?.textContent).toContain('3 tool');
-    const toggle = card?.querySelector('[data-activity-toggle]');
+    expect(card?.querySelector('[data-activity-toggle]')).toBeNull();
+    const openBtn = card?.querySelector('[data-activity-open]');
     const label = card?.querySelector('[data-activity-label]');
-    expect(toggle?.className).toContain('flex-1');
+    expect(openBtn?.className).toContain('flex-1');
     expect(label?.className).toContain('min-w-0');
     expect(label?.className).toContain('shrink');
     expect(label?.className).toContain('truncate');

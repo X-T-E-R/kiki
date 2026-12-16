@@ -198,6 +198,121 @@ export function shouldCompensateRowResize(resize: RowResize): boolean {
   return resize.itemStart + resize.itemSize <= resize.scrollOffset;
 }
 
+interface TextRangeAnchor {
+  readonly node: Text;
+  readonly offset: number;
+  readonly screenOffsetFromViewportTop: number;
+}
+
+function captureTextRangeAnchor(
+  container: HTMLElement,
+  viewportTop: number,
+  viewportBottom: number,
+  zoom: number,
+): TextRangeAnchor | undefined {
+  const doc = container.ownerDocument;
+  if (typeof doc?.createRange !== 'function' || typeof doc?.createTreeWalker !== 'function') {
+    return undefined;
+  }
+  const targetY = viewportTop + 24 * zoom;
+  const walker = doc.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  const range = doc.createRange();
+  if (typeof range.getBoundingClientRect !== 'function') return undefined;
+  let candidateNode: Text | undefined;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  let current = walker.nextNode();
+  while (current !== null) {
+    const textNode = current as Text;
+    const text = textNode.nodeValue;
+    if (text !== null && text.trim().length > 0) {
+      range.selectNodeContents(textNode);
+      const rect = range.getBoundingClientRect();
+      if (rect.height > 0 && rect.bottom >= viewportTop && rect.top <= viewportBottom) {
+        if (rect.top <= targetY && rect.bottom >= targetY) {
+          candidateNode = textNode;
+          break;
+        }
+        const dist = Math.abs(rect.top - targetY);
+        if (dist < bestDistance) {
+          bestDistance = dist;
+          candidateNode = textNode;
+        }
+      }
+    }
+    current = walker.nextNode();
+  }
+  if (candidateNode === undefined) return undefined;
+  const len = candidateNode.nodeValue?.length ?? 0;
+  if (len === 0) return undefined;
+  let lo = 0;
+  let hi = len - 1;
+  let bestOffset = 0;
+  let bestRectTop: number | undefined;
+  let bestOffsetDist = Number.POSITIVE_INFINITY;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    range.setStart(candidateNode, mid);
+    range.setEnd(candidateNode, Math.min(len, mid + 1));
+    const rect = range.getBoundingClientRect();
+    if (rect.height > 0) {
+      const dist = Math.abs(rect.top - targetY);
+      if (dist < bestOffsetDist) {
+        bestOffsetDist = dist;
+        bestOffset = mid;
+        bestRectTop = rect.top;
+      }
+      if (rect.top < targetY) lo = mid + 1;
+      else hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  if (bestRectTop === undefined) return undefined;
+  let lineLo = 0;
+  let lineHi = bestOffset;
+  while (lineLo < lineHi) {
+    const mid = (lineLo + lineHi) >> 1;
+    range.setStart(candidateNode, mid);
+    range.setEnd(candidateNode, Math.min(len, mid + 1));
+    const rect = range.getBoundingClientRect();
+    if (rect.height > 0 && rect.top >= bestRectTop - 1) {
+      lineHi = mid;
+      bestRectTop = rect.top;
+    } else {
+      lineLo = mid + 1;
+    }
+  }
+  bestOffset = lineLo;
+  return {
+    node: candidateNode,
+    offset: bestOffset,
+    screenOffsetFromViewportTop: (bestRectTop - viewportTop) / zoom,
+  };
+}
+
+function measureTextRangeAnchorDelta(
+  point: TextRangeAnchor,
+  viewportTop: number,
+  zoom: number,
+): number | undefined {
+  if (!point.node.isConnected) return undefined;
+  const len = point.node.nodeValue?.length ?? 0;
+  if (len === 0 || point.offset >= len) return undefined;
+  const doc = point.node.ownerDocument;
+  if (typeof doc?.createRange !== 'function') return undefined;
+  const range = doc.createRange();
+  if (typeof range.getBoundingClientRect !== 'function') return undefined;
+  range.setStart(point.node, point.offset);
+  range.setEnd(point.node, Math.min(len, point.offset + 1));
+  const rect = range.getBoundingClientRect();
+  if (rect.height <= 0 && rect.width <= 0) return undefined;
+  const currentOffset = (rect.top - viewportTop) / zoom;
+  return currentOffset - point.screenOffsetFromViewportTop;
+}
+
+const WIDTH_REFLOW_HOLD_MAX_MS = 350;
+const WIDTH_REFLOW_SETTLE_FRAMES = 2;
+
 /**
  * Install `@tanstack/react-virtual`'s pure `shouldAdjustScrollPositionOnItemSizeChange`
  * predicate and `TA-F01` in-row prose anchoring onto a single `TimelineViewport` bus.
@@ -216,9 +331,18 @@ export function installTranscriptAnchoring(
   let anchor: {
     key: VirtualItem['key'];
     row: HTMLElement;
-    prose: HTMLElement;
+    prose: HTMLElement | undefined;
     inset: number;
+    proseScreenOffset: number | undefined;
+    rowScreenOffset: number;
+    textRange: TextRangeAnchor | undefined;
     scrollTop: number;
+  } | undefined;
+  let widthReflowFreeze: {
+    readonly intentId: number;
+    readonly startedAt: number;
+    settledFrames: number;
+    rafId: number | undefined;
   } | undefined;
   let pendingProseResizeKey: VirtualItem['key'] | undefined;
   let pendingAboveResizeDelta = 0;
@@ -229,6 +353,13 @@ export function installTranscriptAnchoring(
       cancelAnimationFrame(anchorRaf);
       anchorRaf = undefined;
     }
+  };
+
+  const cancelWidthReflowFreeze = () => {
+    if (widthReflowFreeze?.rafId !== undefined && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(widthReflowFreeze.rafId);
+    }
+    widthReflowFreeze = undefined;
   };
 
   const captureProseAnchor = () => {
@@ -245,6 +376,8 @@ export function installTranscriptAnchoring(
     }
     const zoom = cssZoomFactor();
     const viewportRect = scroll.getBoundingClientRect();
+    let bestRow: { key: VirtualItem['key']; row: HTMLElement; box: DOMRect } | undefined;
+    let nearestBelowTop = Number.POSITIVE_INFINITY;
     for (const [key, row] of instance.elementsCache) {
       const index = instance.indexFromElement(row);
       if (
@@ -256,27 +389,131 @@ export function installTranscriptAnchoring(
         continue;
       }
       const box = row.getBoundingClientRect();
-      if (box.top > viewportRect.top || box.bottom <= viewportRect.top) continue;
-      const prose = [...row.querySelectorAll<HTMLElement>(PROSE_ANCHOR_SELECTOR)].find((element) => {
-        const rect = element.getBoundingClientRect();
-        return (
-          element.textContent !== '' &&
-          rect.height > 0 &&
-          rect.bottom > viewportRect.top &&
-          rect.top < viewportRect.bottom
-        );
-      });
-      if (prose !== undefined) {
-        anchor = {
-          key,
-          row,
-          prose,
-          inset: (prose.getBoundingClientRect().top - box.top) / zoom,
-          scrollTop: scroll.scrollTop,
-        };
+      if (box.top <= viewportRect.top && box.bottom > viewportRect.top) {
+        bestRow = { key, row, box };
+        break;
       }
-      break;
+      if (box.top >= viewportRect.top && box.top < nearestBelowTop) {
+        nearestBelowTop = box.top;
+        bestRow = { key, row, box };
+      }
     }
+    if (bestRow === undefined) return;
+    const { key, row, box } = bestRow;
+    const prose = [...row.querySelectorAll<HTMLElement>(PROSE_ANCHOR_SELECTOR)].find((element) => {
+      const rect = element.getBoundingClientRect();
+      return (
+        element.textContent !== '' &&
+        rect.height > 0 &&
+        rect.bottom > viewportRect.top &&
+        rect.top < viewportRect.bottom
+      );
+    });
+    const textRange = captureTextRangeAnchor(prose ?? row, viewportRect.top, viewportRect.bottom, zoom);
+    anchor = {
+      key,
+      row,
+      prose,
+      inset: prose === undefined ? 0 : (prose.getBoundingClientRect().top - box.top) / zoom,
+      proseScreenOffset: prose === undefined ? undefined : (prose.getBoundingClientRect().top - viewportRect.top) / zoom,
+      rowScreenOffset: (box.top - viewportRect.top) / zoom,
+      textRange,
+      scrollTop: scroll.scrollTop,
+    };
+  };
+
+  const reconcileWidthReflowAnchor = (): number => {
+    const freeze = widthReflowFreeze;
+    if (
+      freeze === undefined ||
+      disposed ||
+      anchor === undefined ||
+      stick.isFollowing() ||
+      scroll === null ||
+      instance.scrollElement !== scroll ||
+      !scroll.isConnected ||
+      scroll.clientHeight <= 0 ||
+      (options?.isEnabled !== undefined && !options.isEnabled())
+    ) {
+      cancelWidthReflowFreeze();
+      return 0;
+    }
+    if (viewport !== null && viewport.getIntentId() !== freeze.intentId) {
+      cancelWidthReflowFreeze();
+      return 0;
+    }
+    if (Date.now() - freeze.startedAt > WIDTH_REFLOW_HOLD_MAX_MS) {
+      cancelWidthReflowFreeze();
+      if (anchor === undefined || !anchor.row.isConnected) captureProseAnchor();
+      else anchor.scrollTop = scroll.scrollTop;
+      return 0;
+    }
+    const zoom = cssZoomFactor();
+    const viewportRect = scroll.getBoundingClientRect();
+    let delta: number | undefined;
+    if (anchor.textRange !== undefined) {
+      delta = measureTextRangeAnchorDelta(anchor.textRange, viewportRect.top, zoom);
+    }
+    if (delta === undefined && anchor.prose !== undefined && anchor.prose.isConnected && anchor.proseScreenOffset !== undefined) {
+      delta = (anchor.prose.getBoundingClientRect().top - viewportRect.top) / zoom - anchor.proseScreenOffset;
+    }
+    if (delta === undefined && anchor.row.isConnected) {
+      delta = (anchor.row.getBoundingClientRect().top - viewportRect.top) / zoom - anchor.rowScreenOffset;
+    }
+    if (delta === undefined || !Number.isFinite(delta) || Math.abs(delta) <= 0.5) {
+      return 0;
+    }
+    const maxScroll = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+    const currentTop = scroll.scrollTop;
+    const targetTop = Math.max(0, Math.min(maxScroll, currentTop + delta));
+    if (Math.abs(targetTop - currentTop) <= 0.25) {
+      return 0;
+    }
+    const releaseHold = viewport?.holdProgrammaticScroll('resize');
+    try {
+      scroll.scrollTop = targetTop;
+      viewport?.recordProgrammaticWrite('resize');
+      instance.scrollOffset = scroll.scrollTop;
+      anchor.scrollTop = scroll.scrollTop;
+      if (anchor.prose !== undefined && anchor.prose.isConnected && anchor.row.isConnected) {
+        anchor.inset = (anchor.prose.getBoundingClientRect().top - anchor.row.getBoundingClientRect().top) / zoom;
+      }
+      return scroll.scrollTop - currentTop;
+    } finally {
+      releaseHold?.();
+    }
+  };
+
+  const scheduleWidthReflowFrame = (freeze: NonNullable<typeof widthReflowFreeze>) => {
+    if (typeof requestAnimationFrame !== 'function') {
+      reconcileWidthReflowAnchor();
+      cancelWidthReflowFreeze();
+      return;
+    }
+    freeze.rafId = requestAnimationFrame(() => {
+      if (widthReflowFreeze !== freeze) return;
+      freeze.rafId = undefined;
+      if (Date.now() - freeze.startedAt > WIDTH_REFLOW_HOLD_MAX_MS) {
+        cancelWidthReflowFreeze();
+        if (anchor === undefined || !anchor.row.isConnected) captureProseAnchor();
+        else if (scroll !== null && scroll.isConnected) anchor.scrollTop = scroll.scrollTop;
+        return;
+      }
+      const applied = reconcileWidthReflowAnchor();
+      if (widthReflowFreeze !== freeze) return;
+      if (Math.abs(applied) > 0.5) {
+        freeze.settledFrames = 0;
+      } else {
+        freeze.settledFrames += 1;
+      }
+      if (freeze.settledFrames >= WIDTH_REFLOW_SETTLE_FRAMES) {
+        cancelWidthReflowFreeze();
+        if (anchor === undefined || !anchor.row.isConnected) captureProseAnchor();
+        else if (scroll !== null && scroll.isConnected) anchor.scrollTop = scroll.scrollTop;
+        return;
+      }
+      scheduleWidthReflowFrame(freeze);
+    });
   };
 
   const scheduleFallbackAnchorCapture = () => {
@@ -305,12 +542,37 @@ export function installTranscriptAnchoring(
         captureProseAnchor();
       }
     }
+    if (
+      nav.source === 'wheel' ||
+      nav.source === 'touch' ||
+      nav.source === 'key' ||
+      (nav.source === 'pointer' && nav.onScrollbar) ||
+      nav.source === 'command'
+    ) {
+      cancelWidthReflowFreeze();
+    }
     if (nav.source === 'wheel' || nav.source === 'touch') {
       markTranscriptScrolling(scroll);
     }
     if (nav.source === 'scroll') {
       markTranscriptScrolling(scroll);
       pendingAboveResizeDelta = 0;
+      if (
+        widthReflowFreeze !== undefined &&
+        (nav.programmatic || nav.clamped || nav.viewportResized || viewport?.getIntentId() === widthReflowFreeze.intentId)
+      ) {
+        if (anchor !== undefined && scroll !== null && scroll.isConnected) {
+          anchor.scrollTop = scroll.scrollTop;
+        }
+        return;
+      }
+      if (!nav.programmatic && (nav.viewportResized || nav.clamped || nav.contentGrew)) {
+        if (anchor !== undefined && scroll !== null && scroll.isConnected) {
+          anchor.scrollTop = scroll.scrollTop;
+        }
+        return;
+      }
+      cancelWidthReflowFreeze();
       if (nav.programmatic) {
         // Explicit resize compensations (TanStack adjustment or TA-F01 inset
         // correction) keep the existing prose anchor synced; programmatic
@@ -343,20 +605,37 @@ export function installTranscriptAnchoring(
     captureProseAnchor();
     scheduleFallbackAnchorCapture();
   });
-  const unsubResize = ownsViewport
-    ? viewport?.subscribeResize((resize) => {
-      if (disposed) return;
-      if (resize.movedManually) {
-        stick.stop();
-      } else if (
-        stick.isFollowing() &&
-        (resize.nextHeight < resize.prevHeight || Math.abs(resize.nextWidth - resize.prevWidth) > 0.5) &&
-        resize.scrollHeight - resize.nextHeight - resize.scrollTop > 0.5
-      ) {
-        stick.landAtEnd();
+  const unsubResize = viewport?.subscribeResize((resize) => {
+    if (disposed) return;
+    const widthChanged = Math.abs(resize.nextWidth - resize.prevWidth) > 0.5;
+    if (widthChanged && !stick.isFollowing() && (options?.isEnabled === undefined || options.isEnabled())) {
+      if (anchor === undefined) captureProseAnchor();
+      if (anchor !== undefined) {
+        cancelWidthReflowFreeze();
+        const freeze = {
+          intentId: viewport.getIntentId(),
+          startedAt: Date.now(),
+          settledFrames: 0,
+          rafId: undefined,
+        };
+        widthReflowFreeze = freeze;
+        reconcileWidthReflowAnchor();
+        if (widthReflowFreeze === freeze) {
+          scheduleWidthReflowFrame(freeze);
+        }
       }
-    })
-    : undefined;
+    }
+    if (!ownsViewport) return;
+    if (resize.movedManually) {
+      stick.stop();
+    } else if (
+      stick.isFollowing() &&
+      (resize.nextHeight < resize.prevHeight || widthChanged) &&
+      resize.scrollHeight - resize.nextHeight - resize.scrollTop > 0.5
+    ) {
+      stick.landAtEnd();
+    }
+  });
 
   if (hasLiveResizeObserver(instance, scroll) && typeof requestAnimationFrame === 'function') {
     anchorRaf = requestAnimationFrame(() => {
@@ -375,6 +654,9 @@ export function installTranscriptAnchoring(
     const scrollOffset = (instance.scrollOffset ?? 0) + instance.scrollAdjustments;
     const cachedDist = batchedDistanceFromEnd.get(instance);
     const following = stick.isFollowing();
+    if (widthReflowFreeze !== undefined && !following && anchor !== undefined) {
+      return false;
+    }
     const distanceFromEnd = following && element instanceof HTMLElement
       ? (cachedDist ?? (element.scrollHeight - element.clientHeight - element.scrollTop))
       : Number.POSITIVE_INFINITY;
@@ -399,6 +681,11 @@ export function installTranscriptAnchoring(
   };
 
   const compensateProseAnchor = (): number => {
+    if (widthReflowFreeze !== undefined) {
+      pendingProseResizeKey = undefined;
+      pendingAboveResizeDelta = 0;
+      return reconcileWidthReflowAnchor();
+    }
     const resizedKey = pendingProseResizeKey;
     const aboveResizeDelta = pendingAboveResizeDelta;
     pendingProseResizeKey = undefined;
@@ -406,6 +693,7 @@ export function installTranscriptAnchoring(
     if (
       disposed ||
       anchor === undefined ||
+      anchor.prose === undefined ||
       stick.isFollowing() ||
       scroll === null ||
       instance.scrollElement !== scroll ||
@@ -461,6 +749,7 @@ export function installTranscriptAnchoring(
       if (disposed) return;
       disposed = true;
       cancelAnchorRaf();
+      cancelWidthReflowFreeze();
       unsubNav?.();
       unsubFollowReleased?.();
       unsubResize?.();

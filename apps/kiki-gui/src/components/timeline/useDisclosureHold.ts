@@ -52,7 +52,12 @@ export function findDisclosureTrigger(
   if (!(target instanceof Element) || scrollRoot === null) return null;
   const trigger = target.closest<HTMLElement>(DISCLOSURE_TRIGGER_SELECTOR);
   if (trigger === null || !scrollRoot.contains(trigger)) return null;
-  if (trigger.hasAttribute('aria-haspopup') || trigger.closest('[data-row-actions]') !== null) {
+  if (
+    trigger.hasAttribute('aria-haspopup') ||
+    trigger.hasAttribute('data-agent-open') ||
+    trigger.hasAttribute('data-activity-open') ||
+    trigger.closest('[data-row-actions]') !== null
+  ) {
     return null;
   }
   return trigger;
@@ -298,6 +303,17 @@ export function useDisclosureHold(options: UseDisclosureHoldOptions): Disclosure
       return;
     }
     const rowEl = triggerEl.closest<HTMLElement>('[data-row-key]');
+    // Clear any stale virtualizer clamped-adjustment carry-over from prior
+    // bottom-pinned measurement before the clicked row expands `scrollHeight`.
+    const virtualizer = virtualizerRef.current;
+    if (virtualizer !== null) {
+      const releaseHold = viewportRef.current?.holdProgrammaticScroll('navigation');
+      try {
+        virtualizer.scrollToOffset(scroll.scrollTop, { align: 'start', behavior: 'auto' });
+      } finally {
+        releaseHold?.();
+      }
+    }
     let active!: ActiveDisclosureHold;
     const deadlineTimer = setTimeout(() => {
       if (activeRef.current === active) {

@@ -27,7 +27,7 @@ import type { CallOptions, SessionViewChannel } from '../channel.js';
 export interface SessionViewSubscription {
   updateSessionCursor(cursor: SessionViewSubscribeInput['sessionCursor']): void;
   setTranscriptGrades(grades: TranscriptGradeSpec): void;
-  updateTranscriptCursor(agentId: string, cursor: TranscriptCursor): void;
+  updateTranscriptCursor(agentId: string, cursor: TranscriptCursor | undefined): void;
   restart(): void;
   nudge(): void;
   close(): void;

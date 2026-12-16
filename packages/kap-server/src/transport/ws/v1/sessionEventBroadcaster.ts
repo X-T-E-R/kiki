@@ -55,6 +55,7 @@ import type {
 import { isVolatileEventType } from './events';
 import { remoteConnectionsChangedPayloadSchema, type ResyncRequiredReason, type SessionCursor, type InFlightTurn, type SnapshotSubagent } from '@kiki/protocol';
 import {
+  GRADE_RANK,
   detachGrades,
   filterOpsForGrade,
   gradeFor,
@@ -89,6 +90,7 @@ import {
   boundedTranscriptOps,
   boundedTranscriptSnapshot,
   singleOversizedAppendBatch,
+  singleReplaceableToolUpsertBatch,
   TRANSCRIPT_WINDOW_BYTES,
 } from '../../klient/boundedTranscript';
 import { resolveFreshTailResetBaseline, sessionViewSnapshotHistoryCursor } from '../../klient/sessionViewReads';
@@ -226,7 +228,7 @@ interface PendingTranscriptPreviewCoalesce {
   readonly epoch?: string;
   readonly startSeq: number;
   throughSeq: number;
-  latestOp: Extract<TranscriptOperation, { op: 'append' }>;
+  latestOp: TranscriptOperation;
   timer?: ReturnType<typeof setTimeout>;
 }
 
@@ -356,7 +358,9 @@ function coalesceCatchupBatches(
   for (const batch of batches) {
     const filtered = filterOpsForGrade(grade, batch.ops);
     if (filtered.length === 0) continue;
-    const coalescable = transcript !== undefined ? singleOversizedAppendBatch(filtered, transcript) : undefined;
+    const coalescable = transcript !== undefined
+      ? singleOversizedAppendBatch(filtered, transcript) ?? singleReplaceableToolUpsertBatch(filtered, transcript)
+      : undefined;
     const prev = result.at(-1);
     if (
       coalescable !== undefined &&
@@ -1835,7 +1839,7 @@ export class SessionEventBroadcaster {
       ({ agentId, ops }, cursor) => {
         const transcript = this.opts.transcriptService?.forSessionLive(state.sessionId)?.getAgent(agentId);
         const coalescable = transcript !== undefined && this.transcriptPreviewCoalesceMs > 0
-          ? singleOversizedAppendBatch(ops, transcript)
+          ? singleOversizedAppendBatch(ops, transcript) ?? singleReplaceableToolUpsertBatch(ops, transcript)
           : undefined;
         const pending = stream.pendingPreviewOps.get(agentId);
         if (coalescable !== undefined) {
@@ -1846,13 +1850,16 @@ export class SessionEventBroadcaster {
               cursor.seq === pending.throughSeq + 1
             ) {
               pending.throughSeq = cursor.seq;
-              pending.latestOp = coalescable.latestOp;
+              pending.latestOp = coalescable.latestOp.op === 'append' && pending.latestOp.op === 'append'
+                ? { ...coalescable.latestOp, offset: pending.latestOp.offset }
+                : coalescable.latestOp;
               return;
             }
             if (pending.epoch !== cursor.epoch) clearStreamPendingPreviewOps(stream, agentId);
             else this.flushPendingTranscriptPreviews(state, agentId);
           }
-          let hasDeltaRecipient = false;
+          const requiredRank = GRADE_RANK[coalescable.minGrade];
+          let hasEligibleRecipient = false;
           for (const [target, sub] of state.targets) {
             const grade = gradeFor(sub.transcriptGrades, agentId);
             if (grade === 'off') continue;
@@ -1861,15 +1868,15 @@ export class SessionEventBroadcaster {
             const through = seed?.delivered.get(agentId);
             if (!state.transcriptSeeded.has(target) && (through === undefined ||
                 through.epoch !== cursor.epoch || cursor.seq !== through.seq + 1)) continue;
-            if (grade === 'delta') {
-              hasDeltaRecipient = true;
+            if (GRADE_RANK[grade] >= requiredRank) {
+              hasEligibleRecipient = true;
               break;
             }
           }
-          if (!hasDeltaRecipient) {
+          if (!hasEligibleRecipient) {
             for (const [target, sub] of state.targets) {
               const grade = gradeFor(sub.transcriptGrades, agentId);
-              if (grade === 'off' || grade === 'delta') continue;
+              if (grade === 'off' || GRADE_RANK[grade] >= requiredRank) continue;
               if (!this.hasTranscriptBaseline(state, target, agentId)) continue;
               const seed = state.pendingTranscriptSeeds.get(target);
               const through = seed?.delivered.get(agentId);
@@ -1891,7 +1898,9 @@ export class SessionEventBroadcaster {
             epoch: cursor.epoch,
             startSeq: cursor.seq,
             throughSeq: cursor.seq,
-            latestOp: coalescable.latestOp,
+            latestOp: coalescable.minGrade === 'delta'
+              ? { ...coalescable.latestOp, offset: coalescable.startOffset }
+              : coalescable.latestOp,
           };
           nextPending.timer = setTimeout(() => {
             if (stream.pendingPreviewOps.get(agentId) !== nextPending) return;

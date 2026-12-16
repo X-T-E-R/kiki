@@ -24,7 +24,7 @@ export interface IDisposable {
 export interface SessionViewChannelSubscription {
   updateSessionCursor(cursor: SessionViewSubscribeInput['sessionCursor']): void;
   setTranscriptGrades(grades: SessionViewSubscribeInput['transcriptGrades']): void;
-  updateTranscriptCursor(agentId: string, cursor: NonNullable<SessionViewSubscribeInput['transcriptSince']>[string]): void;
+  updateTranscriptCursor(agentId: string, cursor: NonNullable<SessionViewSubscribeInput['transcriptSince']>[string] | undefined): void;
   restart(): void;
   nudge(): void;
   close(): void;

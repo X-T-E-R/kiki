@@ -2452,6 +2452,7 @@ type TranscriptViewportAnchor = {
 type PendingResetRestore = {
   version: number;
   anchor: TranscriptViewportAnchor;
+  intent: number;
   frame: number | null;
 };
 
@@ -2495,7 +2496,7 @@ async function settleRestoredAnchor(
     if (block === undefined && hit.blockId !== undefined) continue;
     const element = block ?? row;
     // offset = scrollTop - blockStart, so the block belongs at -offset.
-    const delta = element.getBoundingClientRect().top - scroll.getBoundingClientRect().top + offset;
+    const delta = (element.getBoundingClientRect().top - scroll.getBoundingClientRect().top) / cssZoomFactor() + offset;
     if (Math.abs(delta) < 2) {
       stableFrames += 1;
       if (stableFrames >= settledFrames) return;
@@ -2573,7 +2574,7 @@ function captureTranscriptAnchor(
   return {
     atEnd: followingEnd && scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= TRANSCRIPT_END_THRESHOLD,
     key: typeof rowKey === 'string' ? rowKey : undefined,
-    offset: top - (block ?? row).getBoundingClientRect().top,
+    offset: (top - (block ?? row).getBoundingClientRect().top) / cssZoomFactor(),
     ...rowMeta,
   };
 }
@@ -4528,7 +4529,7 @@ const TranscriptBody = memo(function TranscriptBody({
     if (pendingPrepend !== null) {
       pendingPrependAnchorRef.current = null;
       if (
-        !isOlderInflight() &&
+        !isOwningPrepend() &&
         !navRestorePendingRef.current &&
         pendingResetRestoreRef.current === null &&
         !(disclosureHoldRef.current?.isActive() === true) &&
@@ -4907,7 +4908,7 @@ const TranscriptBody = memo(function TranscriptBody({
                       .find((candidate) => candidate.dataset['blockId'] === targetBlockId);
                 const el = block ?? row;
                 const expectedOffset = currentHit.exactKey ? cachedAnchor.offset : 0;
-                const delta = el.getBoundingClientRect().top - liveScroll.getBoundingClientRect().top + expectedOffset;
+                const delta = (el.getBoundingClientRect().top - liveScroll.getBoundingClientRect().top) / cssZoomFactor() + expectedOffset;
                 if (Math.abs(delta) >= 1) {
                   scrollToOffset(Math.max(0, liveScroll.scrollTop + delta), { align: 'start' });
                 }
@@ -4945,7 +4946,7 @@ const TranscriptBody = memo(function TranscriptBody({
           ).catch(() => undefined);
           return;
         }
-        if (cachedAnchor.scrollTop !== undefined) {
+        if (cachedAnchor.scrollTop !== undefined && activeCachedMeasurementsRef.current !== null) {
           syncContentHeight(virtualizer);
           scrollToOffset(Math.max(0, cachedAnchor.scrollTop), { align: 'start' });
           viewportAnchorRef.current = captureTranscriptAnchor(virtualizer, false, virtualNodesRef.current, false);
@@ -4984,6 +4985,7 @@ const TranscriptBody = memo(function TranscriptBody({
       pendingResetRestoreRef.current = {
         version: state.transcriptResetVersion,
         anchor,
+        intent: readingIntentRef.current,
         frame: null,
       };
     }
@@ -4991,6 +4993,10 @@ const TranscriptBody = memo(function TranscriptBody({
     if (pending === null || pending.frame !== null) return;
     pending.frame = requestAnimationFrame(() => {
       if (pendingResetRestoreRef.current !== pending) return;
+      if (readingIntentRef.current !== pending.intent) {
+        pendingResetRestoreRef.current = null;
+        return;
+      }
       clearOlderIntent();
       const { anchor } = pending;
       if (anchor.atEnd) {
@@ -5546,7 +5552,11 @@ const TranscriptBody = memo(function TranscriptBody({
     const measurementsByKey =
       measured.size > 0
         ? measured
-        : existing !== undefined && existing.transcriptResetVersion === committed.resetVersion
+        : existing !== undefined &&
+            existing.transcriptResetVersion === committed.resetVersion &&
+            (viewportWidth <= 0 ||
+              existing.viewportWidth <= 0 ||
+              Math.abs(existing.viewportWidth - viewportWidth) <= TRANSCRIPT_CACHE_WIDTH_TOLERANCE_PX)
           ? existing.measurementsByKey
           : measured;
     const capturedAnchor: TranscriptViewportAnchor =

@@ -7,8 +7,9 @@ import { ISessionIndex, ISessionManager, type Scope } from '@kiki/agent-core-v2'
 import { describe, expect, it, vi } from 'vitest';
 
 import { TranscriptService } from '../src/services/transcript/transcriptService';
-import { ContentChangedError, boundedEntity } from '../src/transport/klient/boundedContent';
-import { boundedTranscriptSnapshot } from '../src/transport/klient/boundedTranscript';
+import { ContentChangedError, boundedEntity, readContentSegment } from '../src/transport/klient/boundedContent';
+import { boundedTranscriptOps, boundedTranscriptSnapshot, singleReplaceableToolUpsertBatch } from '../src/transport/klient/boundedTranscript';
+import { contentRevision } from '../src/transport/klient/contentRevision';
 import {
   readColdSessionViewBaseline,
   readSessionViewTranscriptContent,
@@ -542,5 +543,130 @@ describe('session transcript detail reads', () => {
       service.dispose();
       await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
     }
+  });
+
+  it('continues reading a pure-append streaming text field without 40922 while rejecting mutated prefixes and bounding CJK appends by JSON bytes', () => {
+    const source = { kind: 'frame' as const, id: 'f-cjk', turnId: 't1', stepId: 's1' };
+    const baseText = '中文思考流式正文'.repeat(1200);
+    const baseFrame = { kind: 'thinking' as const, frameId: 'f-cjk', text: baseText };
+    const preview = boundedEntity(baseFrame, source, 1024, 'main');
+    const initialRef = preview.contentRefs?.find((ref) => ref.path[0] === 'text');
+    expect(initialRef).toBeDefined();
+
+    const appendedFrame = { ...baseFrame, text: `${baseText}${'新增尾段'.repeat(600)}` };
+    let cursor = initialRef!.offset;
+    let collected = preview.text;
+    while (cursor < initialRef!.total) {
+      const seg = readContentSegment(appendedFrame, { ...initialRef!, offset: cursor }, false, 'main', 4096);
+      expect(typeof seg.value).toBe('string');
+      collected += seg.value as string;
+      cursor += (seg.value as string).length;
+      if (cursor === initialRef!.total) {
+        expect(seg.next?.total).toBe(appendedFrame.text.length);
+        expect(seg.next?.revision).not.toBe(initialRef!.revision);
+      }
+    }
+    expect(cursor).toBe(initialRef!.total);
+    expect(collected).toBe(baseText);
+
+    const tailRangeOffset = initialRef!.total - 10;
+    const rangeSeg = readContentSegment(appendedFrame, { ...initialRef!, offset: tailRangeOffset }, true, 'main', 4096);
+    expect(rangeSeg.value).toBe(baseText.slice(tailRangeOffset));
+    expect(rangeSeg.next).toBeUndefined();
+
+    const basePrefix = 'a'.repeat(17_000);
+    const oldFrame = { kind: 'thinking' as const, frameId: 'f-rw', text: `${basePrefix}OLD!` };
+    const oldRev = contentRevision(oldFrame.text);
+    const growingRewriteFrame = { kind: 'thinking' as const, frameId: 'f-rw', text: `${basePrefix}NEW!!` };
+    const growingRewriteRev = contentRevision(growingRewriteFrame.text);
+    expect(() => readContentSegment(
+      growingRewriteFrame,
+      {
+        source: { kind: 'frame', id: 'f-rw', turnId: 't1', stepId: 's1' },
+        revision: growingRewriteRev,
+        path: ['text'],
+        kind: 'text',
+        offset: oldFrame.text.length,
+        total: growingRewriteFrame.text.length,
+        baseRevision: oldRev,
+        baseTotal: oldFrame.text.length,
+      },
+      false,
+      'main',
+    )).toThrow(ContentChangedError);
+
+    const trueAppendFrame = { kind: 'thinking' as const, frameId: 'f-rw', text: `${basePrefix}OLD!MORE` };
+    const trueAppendRev = contentRevision(trueAppendFrame.text);
+    const verifiedAppendSeg = readContentSegment(
+      trueAppendFrame,
+      {
+        source: { kind: 'frame', id: 'f-rw', turnId: 't1', stepId: 's1' },
+        revision: trueAppendRev,
+        path: ['text'],
+        kind: 'text',
+        offset: oldFrame.text.length,
+        total: trueAppendFrame.text.length,
+        baseRevision: oldRev,
+        baseTotal: oldFrame.text.length,
+      },
+      false,
+      'main',
+    );
+    expect(verifiedAppendSeg.value).toBe('MORE');
+    expect(verifiedAppendSeg.next).toBeUndefined();
+
+    const mutatedFrame = { ...baseFrame, text: `改写前缀${baseText.slice(4)}${'新增尾段'.repeat(600)}` };
+    expect(() => readContentSegment(mutatedFrame, initialRef!, false, 'main')).toThrow(ContentChangedError);
+
+    const store = new AgentTranscript('main');
+    store.apply([
+      { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't1', ordinal: 1, state: 'running', origin: { kind: 'user' } } },
+      { op: 'step.upsert', turnId: 't1', step: { kind: 'step', stepId: 's1', turnId: 't1', ordinal: 1, state: 'running' } },
+      { op: 'frame.upsert', turnId: 't1', stepId: 's1', frame: { kind: 'text', frameId: 'f-prose', role: 'assistant', text: '汉'.repeat(5500) } },
+    ]);
+    const bounded = boundedTranscriptOps(
+      [{ op: 'append', target: { type: 'frame', turnId: 't1', stepId: 's1', frameId: 'f-prose' }, offset: 5499, text: '汉' }],
+      store,
+    );
+    expect(bounded[0]?.op).toBe('frame.upsert');
+    if (bounded[0]?.op === 'frame.upsert') {
+      expect(bounded[0].frame.contentRefs?.[0]?.baseTotal).toBe(5499);
+      expect(bounded[0].frame.contentRefs?.[0]?.baseRevision).toBe(contentRevision('汉'.repeat(5499)));
+    }
+
+    store.apply([
+      {
+        op: 'frame.upsert',
+        turnId: 't1',
+        stepId: 's1',
+        frame: { kind: 'tool', frameId: 'f-tool', toolCallId: 'call-1', name: 'Read', state: 'running', inputText: 'a'.repeat(1200) },
+      },
+    ]);
+    const runningTool = singleReplaceableToolUpsertBatch(
+      [
+        {
+          op: 'frame.upsert',
+          turnId: 't1',
+          stepId: 's1',
+          frame: { kind: 'tool', frameId: 'f-tool', toolCallId: 'call-1', name: 'Read', state: 'running', inputText: 'a'.repeat(1400) },
+        },
+      ],
+      store,
+    );
+    expect(runningTool?.previewKey).toBe('tool-upsert\0t1\0s1\0f-tool');
+    expect(runningTool?.minGrade).toBe('block');
+
+    const terminalTool = singleReplaceableToolUpsertBatch(
+      [
+        {
+          op: 'frame.upsert',
+          turnId: 't1',
+          stepId: 's1',
+          frame: { kind: 'tool', frameId: 'f-tool', toolCallId: 'call-1', name: 'Read', state: 'done', inputText: 'a'.repeat(1400) },
+        },
+      ],
+      store,
+    );
+    expect(terminalTool).toBeUndefined();
   });
 });

@@ -10,6 +10,7 @@ import {
   type TranscriptResponse,
 } from '@kiki/transcript';
 import { boundedEntity, ENTITY_BYTES } from './boundedContent';
+import { contentRevision } from './contentRevision';
 import { inlineMediaId } from '../../services/inlineMedia';
 
 export function boundedAttachment(attachment: TranscriptAttachment, agentId: string, maxBytes?: number): TranscriptAttachment {
@@ -347,9 +348,16 @@ function isOversizedFrameAppend(
   op: Extract<TranscriptOperation, { op: 'append' }>,
   context: NonNullable<ReturnType<typeof canonicalFrame>>,
 ): boolean {
-  const proseFrame = context.frame.kind === 'text' || context.frame.kind === 'thinking';
-  const offsetLimit = proseFrame ? 16 * 1024 : 1024;
-  return context.omitted || op.offset >= offsetLimit || op.text.length > 8192 || (op.text.length > 1365 && jsonBytes(op.text) > 8192);
+  const frame = context.frame;
+  const proseFrame = frame.kind === 'text' || frame.kind === 'thinking';
+  const byteLimit = proseFrame ? 16 * 1024 : 1024;
+  if (context.omitted || op.offset >= byteLimit || op.text.length > 8192 || (op.text.length > 1365 && jsonBytes(op.text) > 8192)) return true;
+  const currentText = frame.kind === 'text' || frame.kind === 'thinking'
+    ? frame.text
+    : frame.kind === 'tool'
+      ? frame.inputText
+      : undefined;
+  return currentText !== undefined && currentText.length * 6 > byteLimit && jsonBytes(currentText) > byteLimit;
 }
 
 /** Returns a stable target key when an append op would be converted into a bounded preview upsert. */
@@ -370,34 +378,95 @@ export function oversizedAppendPreviewKey(op: TranscriptOperation, transcript: A
 export function singleOversizedAppendBatch(
   ops: readonly TranscriptOperation[],
   transcript: AgentTranscript,
-): { readonly previewKey: string; readonly latestOp: Extract<TranscriptOperation, { op: 'append' }> } | undefined {
+): { readonly previewKey: string; readonly latestOp: Extract<TranscriptOperation, { op: 'append' }>; readonly minGrade: 'delta'; readonly startOffset: number } | undefined {
   if (ops.length === 0) return undefined;
   let previewKey: string | undefined;
   let latestOp: Extract<TranscriptOperation, { op: 'append' }> | undefined;
+  let startOffset: number | undefined;
   for (const op of ops) {
     if (op.op !== 'append') return undefined;
     const key = oversizedAppendPreviewKey(op, transcript);
     if (key === undefined) return undefined;
+    if (previewKey === undefined) {
+      previewKey = key;
+      startOffset = op.offset;
+    } else if (previewKey !== key) return undefined;
+    latestOp = op;
+  }
+  return previewKey === undefined || latestOp === undefined || startOffset === undefined
+    ? undefined
+    : { previewKey, latestOp, minGrade: 'delta', startOffset };
+}
+
+/** Identifies a batch consisting solely of replaceable running tool-frame upserts for one target. */
+export function singleReplaceableToolUpsertBatch(
+  ops: readonly TranscriptOperation[],
+  transcript: AgentTranscript,
+): { readonly previewKey: string; readonly latestOp: Extract<TranscriptOperation, { op: 'frame.upsert' }>; readonly minGrade: 'block' } | undefined {
+  if (ops.length === 0) return undefined;
+  let previewKey: string | undefined;
+  let latestOp: Extract<TranscriptOperation, { op: 'frame.upsert' }> | undefined;
+  for (const op of ops) {
+    if (op.op !== 'frame.upsert' || op.frame.kind !== 'tool' || op.frame.state !== 'running') return undefined;
+    const oversizedInput = op.frame.inputText !== undefined && (
+      op.frame.inputText.length > 1024 ||
+      (op.frame.inputText.length > 170 && jsonBytes(op.frame.inputText) > 1024)
+    );
+    if (!oversizedInput && op.frame.progress === undefined) return undefined;
+    const context = canonicalFrame(transcript, op.turnId, op.stepId, op.frame.frameId);
+    if (context === undefined || context.frame.kind !== 'tool' || context.frame.state !== 'running') return undefined;
+    const key = `tool-upsert\0${op.turnId}\0${op.stepId}\0${op.frame.frameId}`;
     if (previewKey === undefined) previewKey = key;
     else if (previewKey !== key) return undefined;
     latestOp = op;
   }
-  return previewKey === undefined || latestOp === undefined ? undefined : { previewKey, latestOp };
+  return previewKey === undefined || latestOp === undefined ? undefined : { previewKey, latestOp, minGrade: 'block' };
 }
 
 function withFrameIndices(op: Extract<TranscriptOperation, { op: 'append' }>, context: ReturnType<typeof canonicalFrame>): TranscriptOperation {
   return context === undefined ? op : { ...op, stepIndex: context.stepIndex, frameIndex: context.frameIndex };
 }
 
+function attachAppendBaseProof(
+  frame: import('@kiki/transcript').TranscriptFrame,
+  canonical: import('@kiki/transcript').TranscriptFrame,
+  baseOffset: number,
+): import('@kiki/transcript').TranscriptFrame {
+  if (baseOffset <= 0 || frame.contentRefs === undefined || frame.contentRefs.length === 0) return frame;
+  const field = canonical.kind === 'text' || canonical.kind === 'thinking'
+    ? 'text'
+    : canonical.kind === 'tool'
+      ? 'inputText'
+      : undefined;
+  if (field === undefined) return frame;
+  const fullText = canonical.kind === 'text' || canonical.kind === 'thinking'
+    ? canonical.text
+    : canonical.kind === 'tool'
+      ? canonical.inputText
+      : undefined;
+  if (typeof fullText !== 'string' || baseOffset >= fullText.length) return frame;
+  let changed = false;
+  const baseRevision = contentRevision(fullText.slice(0, baseOffset));
+  const contentRefs = frame.contentRefs.map((ref) => {
+    if (ref.kind !== 'text' || ref.direction === 'backward' || ref.path.length !== 1 || ref.path[0] !== field) return ref;
+    changed = true;
+    return { ...ref, baseRevision, baseTotal: baseOffset };
+  });
+  return changed ? { ...frame, contentRefs } : frame;
+}
+
 export function boundedTranscriptOps(ops: readonly TranscriptOperation[], transcript: AgentTranscript, entityBytes?: number): TranscriptOperation[] {
   if (ops.length === 0) return [];
   let skipIndices: Set<number> | undefined;
+  let firstOversizedOffset: Map<number, number> | undefined;
   if (ops.length > 1) {
     const lastOversizedIndex = new Map<string, number>();
+    const firstOversizedOffsetByKey = new Map<string, number>();
     for (let index = 0; index < ops.length; index += 1) {
       const op = ops[index]!;
       if (op.op === 'reset') {
         lastOversizedIndex.clear();
+        firstOversizedOffsetByKey.clear();
       } else if (op.op === 'append') {
         const key = oversizedAppendPreviewKey(op, transcript);
         if (key !== undefined) {
@@ -405,6 +474,8 @@ export function boundedTranscriptOps(ops: readonly TranscriptOperation[], transc
           if (prev !== undefined) {
             skipIndices ??= new Set();
             skipIndices.add(prev);
+          } else {
+            firstOversizedOffsetByKey.set(key, op.offset);
           }
           lastOversizedIndex.set(key, index);
         } else {
@@ -412,13 +483,27 @@ export function boundedTranscriptOps(ops: readonly TranscriptOperation[], transc
             ? `task\0${op.target.taskId}`
             : `frame\0${op.target.turnId}\0${op.target.stepId}\0${op.target.frameId}`;
           lastOversizedIndex.delete(targetKey);
+          firstOversizedOffsetByKey.delete(targetKey);
         }
       } else if (op.op === 'frame.remove') {
-        lastOversizedIndex.delete(`frame\0${op.turnId}\0${op.stepId}\0${op.frameId}`);
+        const key = `frame\0${op.turnId}\0${op.stepId}\0${op.frameId}`;
+        lastOversizedIndex.delete(key);
+        firstOversizedOffsetByKey.delete(key);
       } else if (op.op === 'frame.upsert') {
-        lastOversizedIndex.delete(`frame\0${op.turnId}\0${op.stepId}\0${op.frame.frameId}`);
+        const key = `frame\0${op.turnId}\0${op.stepId}\0${op.frame.frameId}`;
+        lastOversizedIndex.delete(key);
+        firstOversizedOffsetByKey.delete(key);
       } else if (op.op === 'task.upsert') {
-        lastOversizedIndex.delete(`task\0${op.task.taskId}`);
+        const key = `task\0${op.task.taskId}`;
+        lastOversizedIndex.delete(key);
+        firstOversizedOffsetByKey.delete(key);
+      }
+    }
+    for (const [key, index] of lastOversizedIndex) {
+      const offset = firstOversizedOffsetByKey.get(key);
+      if (offset !== undefined) {
+        firstOversizedOffset ??= new Map();
+        firstOversizedOffset.set(index, offset);
       }
     }
   }
@@ -475,13 +560,15 @@ export function boundedTranscriptOps(ops: readonly TranscriptOperation[], transc
           const target = op.target;
           const context = canonicalFrame(transcript, target.turnId, target.stepId, target.frameId);
           if (context !== undefined && isOversizedFrameAppend(op, context)) {
+            const projected = boundedEntity(context.frame, { kind: 'frame', id: context.frame.frameId, turnId: target.turnId, stepId: target.stepId }, undefined, transcript.agentId);
+            const baseOffset = firstOversizedOffset?.get(index) ?? op.offset;
             result.push({
               op: 'frame.upsert',
               turnId: target.turnId,
               stepId: target.stepId,
               stepIndex: context.stepIndex,
               frameIndex: context.frameIndex,
-              frame: boundedEntity(context.frame, { kind: 'frame', id: context.frame.frameId, turnId: target.turnId, stepId: target.stepId }, undefined, transcript.agentId),
+              frame: attachAppendBaseProof(projected, context.frame, baseOffset),
             });
             break;
           }

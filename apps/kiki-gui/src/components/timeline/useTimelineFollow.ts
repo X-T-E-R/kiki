@@ -177,8 +177,13 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
   const rectListenersRef = useRef(new Set<(rect: TimelineViewportRect) => void>());
   const initialScrollDoneRef = useRef(false);
   const lastTotalSizeRef = useRef(0);
-  const observedWindowHeightRef = useRef(0);
-  const observedWindowHasTailRef = useRef(false);
+  const observedWindowRef = useRef<{
+    readonly height: number;
+    readonly firstKey: string | number | bigint | undefined;
+    readonly count: number;
+    readonly width: number;
+    readonly hasTail: boolean;
+  } | null>(null);
   const windowObserverRef = useRef<ResizeObserver | null>(null);
 
   const observeScrollRect = useCallback((
@@ -220,12 +225,19 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
       // Use the ResizeObserver-reported virtual window height (zero forced
       // synchronous layout) to ensure contentRef covers a growing row before
       // itemSizeCache catches up.
-      const observedHeight = observedWindowHeightRef.current;
-      if (observedHeight > 0) {
+      const observed = observedWindowRef.current;
+      if (observed !== null && observed.height > 0) {
         const firstItem = target.getVirtualItems()[0];
-        const windowStart = firstItem === undefined ? 0 : firstItem.start - target.options.scrollMargin;
-        const windowBottom = windowStart + observedHeight + (observedWindowHasTailRef.current ? 28 : 0);
-        if (windowBottom > nextTotalSize) nextTotalSize = windowBottom;
+        const currentWidth = Math.round(target.scrollElement?.clientWidth ?? 0);
+        const matchesSnapshot =
+          firstItem?.key === observed.firstKey &&
+          target.options.count === observed.count &&
+          (observed.width <= 0 || currentWidth <= 0 || Math.abs(currentWidth - observed.width) <= 1);
+        if (matchesSnapshot) {
+          const windowStart = firstItem === undefined ? 0 : firstItem.start - target.options.scrollMargin;
+          const windowBottom = windowStart + observed.height + (observed.hasTail ? 28 : 0);
+          if (windowBottom > nextTotalSize) nextTotalSize = windowBottom;
+        }
       }
       const heightText = `${nextTotalSize}px`;
       if (content.style.height !== heightText) {
@@ -383,21 +395,25 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
   const onContentElementChanged = useCallback((node: HTMLDivElement | null) => {
     windowObserverRef.current?.disconnect();
     windowObserverRef.current = null;
-    observedWindowHeightRef.current = 0;
-    observedWindowHasTailRef.current = false;
+    observedWindowRef.current = null;
     if (node === null || typeof ResizeObserver === 'undefined') return;
     const windowEl = node.firstElementChild;
     if (!(windowEl instanceof HTMLElement) || !windowEl.hasAttribute('data-transcript-virtual-window')) return;
     const observer = new ResizeObserver((entries) => {
       const entry = entries.at(-1);
       if (entry === undefined) return;
-      observedWindowHeightRef.current = Math.ceil(entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height);
-      observedWindowHasTailRef.current =
-        windowEl.lastElementChild?.hasAttribute('data-transcript-tail-slot') === true;
       const currentInstance = virtualizerRef.current;
       if (currentInstance === null) return;
-      syncContentHeight(currentInstance);
       const el = scrollRef.current;
+      const firstItem = currentInstance.getVirtualItems()[0];
+      observedWindowRef.current = {
+        height: Math.ceil(entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height),
+        firstKey: firstItem?.key,
+        count: currentInstance.options.count,
+        width: Math.round(el?.clientWidth ?? 0),
+        hasTail: windowEl.lastElementChild?.hasAttribute('data-transcript-tail-slot') === true,
+      };
+      syncContentHeight(currentInstance);
       if (
         visibleRef.current &&
         !callbacksRef.current.isResetPending() &&
@@ -465,6 +481,7 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
       const widthChanged = Math.abs(resize.nextWidth - resize.prevWidth) > 0.5;
       const heightChanged = Math.abs(resize.nextHeight - resize.prevHeight) > 0.5;
       if (widthChanged) {
+        observedWindowRef.current = null;
         callbacksRef.current.onViewportWidthResize?.(resize);
       }
       if (resize.movedManually) {
@@ -493,6 +510,7 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
       isEnabled: () =>
         visibleRef.current &&
         !callbacksRef.current.isResetPending() &&
+        !callbacksRef.current.isOlderOwningPrepend() &&
         !(callbacksRef.current.isDisclosureHoldActive?.() === true),
     });
     anchoringRef.current = anchoring;

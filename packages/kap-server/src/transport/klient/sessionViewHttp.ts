@@ -6,6 +6,7 @@ import {
   sessionViewTranscriptPageInputSchema,
 } from '@kiki/klient';
 import { RPCError, type KlientFrame } from '@kiki/klient/host';
+import { HTTP_REQUEST_BODY_LIMIT_BYTES } from '@kiki/klient/http';
 import type { FastifyInstance } from 'fastify';
 import {
   acceptsTranscriptCoverage,
@@ -31,7 +32,6 @@ import {
 import { ContentChangedError } from './boundedContent';
 import { CanonicalEntityPreparingError } from '../../services/history/historyCanonicalReader';
 import { SessionViewTarget } from './sessionViewTarget';
-import { KLIENT_CALL_BODY_LIMIT_BYTES } from './registerKlientHttp';
 import { recordSessionViewTiming, timeSessionViewPhase, type SessionViewTimingContext } from './sessionViewTiming';
 
 export const KLIENT_SESSION_VIEW_PATH = '/api/klient/session-view';
@@ -42,7 +42,7 @@ export interface SessionViewHttpOptions {
 }
 
 export function registerSessionViewHttp(app: FastifyInstance, scope: Scope, opts: SessionViewHttpOptions): void {
-  app.post(`${KLIENT_SESSION_VIEW_PATH}/:sessionId/transcript/content`, { bodyLimit: KLIENT_CALL_BODY_LIMIT_BYTES }, async (req, reply) => {
+  app.post(`${KLIENT_SESSION_VIEW_PATH}/:sessionId/transcript/content`, { bodyLimit: HTTP_REQUEST_BODY_LIMIT_BYTES }, async (req, reply) => {
     const service = opts.sessionViewTranscriptService;
     if (service === undefined) throw new RPCError(50001, 'session view unavailable');
     const parsed = sessionViewTranscriptContentInputSchema.safeParse(req.body);
@@ -128,8 +128,15 @@ interface AttachedView {
   readonly sessionId: string;
   readonly target: SessionViewTarget;
   readonly coverage: boolean;
+  readonly attachSeq?: number;
   readonly cold?: AbortController;
   readonly diagnostics: AbortController;
+}
+
+function readAttachSeq(frame: KlientFrame): number | undefined {
+  if (frame.data === null || typeof frame.data !== 'object') return undefined;
+  const seq = (frame.data as { attach_seq?: unknown }).attach_seq;
+  return typeof seq === 'number' && Number.isInteger(seq) && seq > 0 ? seq : undefined;
 }
 
 export class SessionViewHttpConnection {
@@ -145,7 +152,7 @@ export class SessionViewHttpConnection {
   constructor(
     private readonly broadcaster: SessionEventBroadcaster | undefined,
     private readonly send: (frame: KlientFrame) => void,
-    private readonly sendError: (id: string, error: unknown) => void,
+    private readonly sendError: (id: string, error: unknown, attachSeq?: number) => void,
     private readonly browse?: { readonly core: Scope; readonly service?: TranscriptService; readonly logger?: SessionViewTimingContext['logger'] },
   ) {
     const manager = browse?.core.accessor.get(ISessionManager);
@@ -160,7 +167,10 @@ export class SessionViewHttpConnection {
         }
       }).catch((error: unknown) => {
         for (const [id, view] of this.views) {
-          if (!this.closed && view.sessionId === sessionId) this.sendError(id, error);
+          if (!this.closed && view.sessionId === sessionId) {
+            if (view.attachSeq !== undefined) this.sendError(id, error, view.attachSeq);
+            else this.sendError(id, error);
+          }
         }
       });
     });
@@ -190,10 +200,12 @@ export class SessionViewHttpConnection {
     if (this.tasks.has(id)) this.detach(id);
     else this.views.get(id)?.cold?.abort();
     const queuedAt = performance.now();
+    const attachSeq = readAttachSeq(frame);
     const next = Promise.resolve().then(() => this.attach(id, frame, queuedAt, replacedCold)).catch((error: unknown) => {
       if (this.frames.get(id) !== frame || this.closed || this.detached.has(id)) return;
       this.detach(id);
-      this.sendError(id, error);
+      if (attachSeq !== undefined) this.sendError(id, error, attachSeq);
+      else this.sendError(id, error);
     }).finally(() => {
       if (this.tasks.get(id) !== next) return;
       this.tasks.delete(id);
@@ -211,9 +223,10 @@ export class SessionViewHttpConnection {
     if (broadcaster === undefined) throw new RPCError(50001, 'session view unavailable');
     if (typeof frame.sessionId !== 'string' || frame.sessionId.length === 0) throw new RPCError(40001, 'session view requires sessionId');
     if (frame.data === null || typeof frame.data !== 'object') throw new RPCError(40001, 'invalid session view attach');
-    const data = frame.data as { input?: unknown; generation?: unknown; reconnected?: unknown; transcript_coverage_version?: unknown };
+    const data = frame.data as { input?: unknown; generation?: unknown; attach_seq?: unknown; reconnected?: unknown; transcript_coverage_version?: unknown };
     const parsed = sessionViewSubscribeInputSchema.safeParse(data.input);
     if (!parsed.success || typeof data.generation !== 'number' || !Number.isInteger(data.generation) || data.generation < 0) throw new RPCError(40001, 'invalid session view attach');
+    const attachSeq = readAttachSeq(frame);
     const input = parsed.data;
     const fields = { sessionId: frame.sessionId, generation: data.generation, viewId: id };
     recordSessionViewTiming('attach_queue', queuedAt, fields, { logger: this.browse?.logger });
@@ -228,9 +241,12 @@ export class SessionViewHttpConnection {
       if (this.closed || this.detached.has(id)) return;
       const active = this.views.get(id);
       if (active?.target !== target || this.frames.get(id) !== active.frame) return;
-      this.send({ type: 'view_signal', id, data: active.coverage
+      const withCoverage = active.coverage
         ? { ...signal, transcript_coverage_version: TRANSCRIPT_COVERAGE_VERSION }
-        : signal });
+        : signal;
+      this.send({ type: 'view_signal', id, data: active.attachSeq !== undefined
+        ? { ...withCoverage, attach_seq: active.attachSeq }
+        : withCoverage });
     });
     const cold = this.browse !== undefined && this.browse.core.accessor.get(ISessionManager).get(frame.sessionId) === undefined
       ? new AbortController() : undefined;
@@ -240,7 +256,7 @@ export class SessionViewHttpConnection {
     const upgrading = (replacedCold || previous?.cold !== undefined) && cold === undefined;
     const bootstrap = input.bootstrap === true && !upgrading;
     target.begin(data.generation, bootstrap);
-    const view: AttachedView = { frame, sessionId: frame.sessionId, target, coverage, cold, diagnostics };
+    const view: AttachedView = { frame, sessionId: frame.sessionId, target, coverage, attachSeq, cold, diagnostics };
     this.views.set(id, view);
     const readShell = async () => {
       const browse = this.browse;
@@ -288,7 +304,8 @@ export class SessionViewHttpConnection {
             cold.signal.throwIfAborted();
             if (this.views.get(id) !== view || this.frames.get(id) !== frame) return;
             this.send({ type: 'view_signal', id, data: { type: 'transcript', event,
-              generation: data.generation, transcript_coverage_version: TRANSCRIPT_COVERAGE_VERSION } });
+              generation: data.generation, transcript_coverage_version: TRANSCRIPT_COVERAGE_VERSION,
+              ...(attachSeq !== undefined ? { attach_seq: attachSeq } : {}) } });
             if (!firstDetail && priority(agentId)) {
               firstDetail = true;
               recordSessionViewTiming('first_detail_reset', attachedAt, { ...fields, agentId }, timing);
