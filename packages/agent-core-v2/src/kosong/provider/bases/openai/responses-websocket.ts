@@ -90,10 +90,12 @@ type ActiveConnection = {
 };
 
 type PrimedResponse = {
-  record: SDKStreamRecord;
+  records: readonly SDKStreamRecord[];
   delta: boolean;
   retriedStateMiss: boolean;
 };
+
+const MAX_PRELUDE_RECORDS = 16;
 
 const CAPABILITIES_HEADER = 'x-responses-websocket-capabilities';
 const DEFAULT_MAX_FRAME_BYTES = 1024 * 1024;
@@ -620,6 +622,30 @@ function terminalType(value: unknown): 'completed' | 'incomplete' | 'failed' | u
   if (type === 'response.incomplete') return 'incomplete';
   if (type === 'response.failed') return 'failed';
   return undefined;
+}
+
+function isNonSemanticPreludeEvent(event: RawObject | undefined): boolean {
+  const type = readString(event?.['type']);
+  return type === 'codex.response.metadata' || type === 'response.metadata';
+}
+
+function isRecoverableStateMissError(error: ResponsesWebSocketError): boolean {
+  if (error.retryable === false) return false;
+  if (error.code === 'previous_response_not_found') {
+    return error.execution === 'not_executed';
+  }
+  if (error.code === 'unsupported_persisted_item_context') {
+    const paramOk =
+      error.param === undefined ||
+      error.param === null ||
+      error.param === '' ||
+      error.param === 'previous_response_id';
+    const statusOk = error.status === undefined || error.status === 400;
+    const typeOk = error.errorType === undefined || error.errorType === 'invalid_request_error';
+    const executionOk = error.execution === undefined || error.execution === 'not_executed';
+    return paramOk && statusOk && typeOk && executionOk;
+  }
+  return false;
 }
 
 function unsupportedControl(value: unknown, name: string): boolean {
@@ -1217,7 +1243,7 @@ export class ResponsesWebSocketTransport {
         connectionKey,
         baseConnectionKey,
         options.signal,
-        primed.record,
+        primed.records,
         primed.delta,
         primed.retriedStateMiss,
         options.auxiliaryNonCommitting === true,
@@ -1674,6 +1700,7 @@ export class ResponsesWebSocketTransport {
   ): Promise<PrimedResponse> {
     let delta = initialDelta;
     let retriedStateMiss = false;
+    const preludeRecords: SDKStreamRecord[] = [];
     while (true) {
       const next = await connection.stream.next();
       if (next.done) {
@@ -1698,19 +1725,22 @@ export class ResponsesWebSocketTransport {
             'responses_websocket_protocol',
           );
         }
-        return { record, delta, retriedStateMiss };
+        if (isNonSemanticPreludeEvent(event)) {
+          if (preludeRecords.length < MAX_PRELUDE_RECORDS) preludeRecords.push(record);
+          continue;
+        }
+        return { records: [...preludeRecords, record], delta, retriedStateMiss };
       }
       if (record.type === 'error') {
         const error = this._errorFromSDK(record.error, 'before_response');
         if (
           delta &&
           !retriedStateMiss &&
-          error.code === 'previous_response_not_found' &&
-          error.execution === 'not_executed' &&
-          error.retryable !== false
+          isRecoverableStateMissError(error)
         ) {
           retriedStateMiss = true;
           delta = false;
+          preludeRecords.length = 0;
           this._lastFullInputReason = 'state_miss';
           this._erroredSockets.delete(connection.socket);
           this._clearBaseline();
@@ -1748,7 +1778,7 @@ export class ResponsesWebSocketTransport {
     connectionKey: string,
     baseConnectionKey: string,
     signal: AbortSignal | undefined,
-    initialRecord: SDKStreamRecord,
+    initialRecords: readonly SDKStreamRecord[],
     initialDelta: boolean,
     initialRetriedStateMiss: boolean,
     auxiliaryNonCommitting: boolean,
@@ -1757,18 +1787,19 @@ export class ResponsesWebSocketTransport {
   ): AsyncGenerator<unknown> {
     const iterator = connection.stream;
     const capabilities = this._capabilities;
-    let pendingRecord: SDKStreamRecord | undefined = initialRecord;
+    const pendingRecords: SDKStreamRecord[] = [...initialRecords];
     let delta = initialDelta;
     let retriedStateMiss = initialRetriedStateMiss;
-    let sawResponseEvent = initialRecord.type === 'message';
+    let sawResponseEvent = initialRecords.some(
+      (entry) => entry.type === 'message' && !isNonSemanticPreludeEvent(asObject(entry.message)),
+    );
     let keepConnection = false;
     let terminal: 'completed' | 'incomplete' | 'failed' | undefined;
     let completion: { responseId: string; output: readonly unknown[] } | undefined;
 
     try {
       while (true) {
-        const next = pendingRecord === undefined ? await iterator.next() : { done: false, value: pendingRecord };
-        pendingRecord = undefined;
+        const next = pendingRecords.length === 0 ? await iterator.next() : { done: false, value: pendingRecords.shift() };
         if (next.done) {
           if (signal?.aborted) throw createAbortError();
           throw new ResponsesWebSocketError(
@@ -1788,11 +1819,11 @@ export class ResponsesWebSocketTransport {
               'responses_websocket_closed_before_terminal',
             );
           }
-          sawResponseEvent = true;
           const event = asObject(record.message);
           if (event === undefined || readString(event['type']) === undefined) {
             throw new ResponsesWebSocketError('Responses WebSocket emitted an invalid response event.', 'responses_websocket_protocol');
           }
+          if (!isNonSemanticPreludeEvent(event)) sawResponseEvent = true;
           terminal = terminalType(event);
           completion = completedResponse(event);
           if (completion !== undefined) completion.output = this._nativeOutput.get(event) ?? completion.output;
@@ -1885,9 +1916,7 @@ export class ResponsesWebSocketTransport {
             delta &&
             !sawResponseEvent &&
             !retriedStateMiss &&
-            error.code === 'previous_response_not_found' &&
-            error.execution === 'not_executed' &&
-            error.retryable !== false
+            isRecoverableStateMissError(error)
           ) {
             retriedStateMiss = true;
             delta = false;

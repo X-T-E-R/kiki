@@ -1476,6 +1476,119 @@ describe('production Responses lineage commitment', () => {
     } finally { transport.dispose(); }
   });
 
+  it.each([
+    { label: 'after codex.response.metadata prelude without execution', prelude: true, param: 'previous_response_id' as string | null, execution: undefined as string | undefined },
+    { label: 'with omitted param and not_executed', prelude: false, param: null as string | null, execution: 'not_executed' as string | undefined },
+  ])('recovers once with full input on unsupported_persisted_item_context ($label)', async ({ prelude, param, execution }) => {
+    const gateway = await createGateway((body, socket) => {
+      if (gateway.frames.length === 1) {
+        sendCompleted(socket, 'resp_first', 'first');
+      } else if (body['previous_response_id'] !== undefined) {
+        if (prelude) {
+          socket.send(JSON.stringify({ type: 'codex.response.metadata', response_id: 'resp_rejected' }));
+        }
+        socket.send(JSON.stringify({
+          type: 'error',
+          status: 400,
+          ...(execution === undefined ? {} : { execution }),
+          error: {
+            type: 'invalid_request_error',
+            code: 'unsupported_persisted_item_context',
+            message: 'Persisted item context is not supported for this continuation.',
+            param,
+          },
+        }));
+      } else {
+        sendCompleted(socket, 'resp_recovered', 'recovered');
+      }
+    });
+    const transport = new ResponsesWebSocketTransport();
+    try {
+      const provider = productionProvider(gateway.baseUrl);
+      const history = [user('first question')];
+      const first = await generate(provider, '', [], history, undefined, { responsesTransport: transport });
+      history.push(first.message, user('second question'));
+      const second = await generate(provider, '', [], history, undefined, { responsesTransport: transport });
+      expect(second.message.content).toEqual([{ type: 'text', text: 'recovered' }]);
+      expect(gateway.frames).toHaveLength(3);
+      expect(gateway.frames[1]?.body['previous_response_id']).toBe('resp_first');
+      expect(gateway.frames[2]?.body['previous_response_id']).toBeUndefined();
+      expect(gateway.frames[2]?.body['input']).toHaveLength(3);
+      expect(gateway.httpRequests).toHaveLength(0);
+    } finally { transport.dispose(); }
+  });
+
+  it.each([
+    { label: 'unrelated param', param: 'input', execution: undefined as string | undefined, retryable: undefined as boolean | undefined, afterCreated: false },
+    { label: 'confirmed execution', param: 'previous_response_id', execution: 'executed' as string | undefined, retryable: undefined as boolean | undefined, afterCreated: false },
+    { label: 'explicit retry denial', param: 'previous_response_id', execution: 'not_executed' as string | undefined, retryable: false as boolean | undefined, afterCreated: false },
+    { label: 'after response.created', param: 'previous_response_id', execution: undefined as string | undefined, retryable: undefined as boolean | undefined, afterCreated: true },
+  ])('does not replay unsupported_persisted_item_context on $label', async ({ param, execution, retryable, afterCreated }) => {
+    const gateway = await createGateway((_body, socket) => {
+      if (gateway.frames.length === 1) {
+        sendCompleted(socket, 'resp_first', 'first');
+        return;
+      }
+      if (afterCreated) sendCreated(socket, 'resp_started');
+      socket.send(JSON.stringify({
+        type: 'error',
+        status: 400,
+        ...(execution === undefined ? {} : { execution }),
+        error: {
+          type: 'invalid_request_error',
+          code: 'unsupported_persisted_item_context',
+          message: 'Persisted item context is not supported.',
+          param,
+          ...(retryable === undefined ? {} : { retryable }),
+        },
+      }));
+    });
+    const transport = new ResponsesWebSocketTransport();
+    try {
+      const provider = productionProvider(gateway.baseUrl);
+      const history = [user('first question')];
+      const first = await generate(provider, '', [], history, undefined, { responsesTransport: transport });
+      history.push(first.message, user('second question'));
+      const failure = await generate(provider, '', [], history, undefined, { responsesTransport: transport }).catch((error: unknown) => error);
+      expect(toErrorPayload(failure).details).toMatchObject({ upstreamErrorCode: 'unsupported_persisted_item_context' });
+      expect(gateway.frames).toHaveLength(2);
+      expect(gateway.frames[1]?.body['previous_response_id']).toBe('resp_first');
+      expect(gateway.httpRequests).toHaveLength(0);
+    } finally { transport.dispose(); }
+  });
+
+  it('stops after one full rebase when unsupported_persisted_item_context persists', async () => {
+    const gateway = await createGateway((_body, socket) => {
+      if (gateway.frames.length === 1) {
+        sendCompleted(socket, 'resp_first', 'first');
+        return;
+      }
+      socket.send(JSON.stringify({
+        type: 'error',
+        status: 400,
+        error: {
+          type: 'invalid_request_error',
+          code: 'unsupported_persisted_item_context',
+          message: 'Persisted item context is not supported.',
+          param: 'previous_response_id',
+        },
+      }));
+    });
+    const transport = new ResponsesWebSocketTransport();
+    try {
+      const provider = productionProvider(gateway.baseUrl);
+      const history = [user('first question')];
+      const first = await generate(provider, '', [], history, undefined, { responsesTransport: transport });
+      history.push(first.message, user('second question'));
+      const failure = await generate(provider, '', [], history, undefined, { responsesTransport: transport }).catch((error: unknown) => error);
+      expect(toErrorPayload(failure).details).toMatchObject({ upstreamErrorCode: 'unsupported_persisted_item_context' });
+      expect(gateway.frames).toHaveLength(3);
+      expect(gateway.frames[1]?.body['previous_response_id']).toBe('resp_first');
+      expect(gateway.frames[2]?.body['previous_response_id']).toBeUndefined();
+      expect(gateway.httpRequests).toHaveLength(0);
+    } finally { transport.dispose(); }
+  });
+
   it('does not commit when the consumer rejects the assembled response', async () => {
     const output = [{ type: 'function_call', id: 'fc_1', status: 'completed', call_id: 'call_1', name: 'synthetic_echo', arguments: '{}' }];
     const gateway = await createGateway((_body, socket) => sendNativeOutput(socket, 'resp_tool', output));
