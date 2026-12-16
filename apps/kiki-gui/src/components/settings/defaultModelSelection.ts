@@ -38,9 +38,7 @@ export function selectGlobalDefaultModel(
   const completed = owner.tail.then(async () => {
     if (!isCurrent()) return false;
     try {
-      if (model.isAlias !== true) {
-        await client.setDefaultModel(model.id);
-      }
+      await client.setDefaultModel(model.id);
       // Carry the model with its provider when publishing the server's saved defaults.
       const config = await client.patchConfig({
         default_model: model.id,

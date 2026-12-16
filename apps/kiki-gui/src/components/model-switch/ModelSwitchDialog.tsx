@@ -31,8 +31,12 @@ export interface ModelSwitchDialogProps {
   readonly open: boolean;
   /** Canonical id of the model in use right now. */
   readonly fromModel: string;
+  /** Optional display label for the current model (defaults to `fromModel`). */
+  readonly fromModelLabel?: string;
   /** Canonical id of the picked target model. */
   readonly toModel: string;
+  /** Optional display label for the target model (e.g. `ds → DS Beta`; defaults to `toModel`). */
+  readonly toModelLabel?: string;
   /** Preselected mode: the preference resolution, or the edited operation's. */
   readonly initialMode: ModelSwitchMode;
   /**
@@ -65,7 +69,9 @@ export interface ModelSwitchDialogProps {
 export function ModelSwitchDialog({
   open,
   fromModel,
+  fromModelLabel,
   toModel,
+  toModelLabel,
   initialMode,
   editing = false,
   busy = false,
@@ -87,6 +93,8 @@ export function ModelSwitchDialog({
   };
 
   const sameModel = fromModel === toModel;
+  const displayFromModel = fromModelLabel ?? fromModel;
+  const displayToModel = toModelLabel ?? toModel;
   // A direct "switch" onto the bound model changes nothing; only the two
   // context-renewing modes mean something for the same-model entry.
   const modes: readonly ModelSwitchMode[] = sameModel ? MODE_ORDER.filter((entry) => entry !== 'direct') : MODE_ORDER;
@@ -136,8 +144,8 @@ export function ModelSwitchDialog({
     <ConfirmDialog
       open={open}
       overlayId="model-switch-dialog"
-      title={sameModel ? t('modelSwitch.dialog.titleSameModel') : t('modelSwitch.dialog.title', { model: toModel })}
-      body={t('modelSwitch.dialog.current', { model: fromModel })}
+      title={sameModel ? t('modelSwitch.dialog.titleSameModel') : t('modelSwitch.dialog.title', { model: displayToModel })}
+      body={t('modelSwitch.dialog.current', { model: displayFromModel })}
       confirmLabel={
         editing
           ? t('modelSwitch.dialog.saveEdit')
@@ -184,11 +192,11 @@ export function ModelSwitchDialog({
                   {t(`modelSwitch.dialog.mode.${entry}`)}
                 </span>
                 <span className="mt-0.5 block text-[12px] leading-snug text-ink-soft">
-                  {t(`modelSwitch.dialog.mode.${entry}.hint`, { from: fromModel, to: toModel })}
+                  {t(`modelSwitch.dialog.mode.${entry}.hint`, { from: displayFromModel, to: displayToModel })}
                 </span>
                 {entry === 'fresh' && checked ? (
                   <span data-model-switch-fresh-extra className="mt-0.5 block text-[12px] leading-snug text-ink-faint">
-                    {t('modelSwitch.dialog.mode.fresh.hintExtra', { from: fromModel })}
+                    {t('modelSwitch.dialog.mode.fresh.hintExtra', { from: displayFromModel })}
                   </span>
                 ) : null}
               </span>

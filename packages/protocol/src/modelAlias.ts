@@ -250,3 +250,102 @@ export function resolveModelSwitchPolicy(
     matchedRuleIndex: rule === undefined ? undefined : matchedRuleIndex,
   };
 }
+
+const EFFORT_RANK: Readonly<Record<string, number>> = {
+  off: 0,
+  none: 0,
+  minimal: 1,
+  low: 2,
+  medium: 3,
+  high: 4,
+  xhigh: 5,
+  max: 6,
+  ultra: 7,
+  persistent: 8,
+};
+
+function nonEmptyEffort(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed === undefined || trimmed.length === 0 ? undefined : trimmed;
+}
+
+function effortRankOf(effort: string | undefined): number | undefined {
+  const normalized = nonEmptyEffort(effort)?.toLowerCase();
+  return normalized === undefined ? undefined : EFFORT_RANK[normalized];
+}
+
+/** Maps a requested effort to a supported level using the configured mismatch policy without blocking. */
+export function resolveEffortWithMismatchPolicy(
+  requested: string | undefined,
+  supportedEfforts: readonly string[] | undefined,
+  fallbackDefault?: string,
+  policy: EffortMismatchPolicy = 'nearest',
+): string | undefined {
+  const supported = supportedEfforts?.map(nonEmptyEffort).filter((value): value is string => value !== undefined) ?? [];
+  const normalizedFallback = nonEmptyEffort(fallbackDefault)?.toLowerCase();
+  const normalizedRequested = nonEmptyEffort(requested)?.toLowerCase();
+  if (supported.length === 0) {
+    return normalizedRequested ?? normalizedFallback;
+  }
+  const byLower = new Map<string, string>();
+  for (const candidate of supported) {
+    const lower = candidate.toLowerCase();
+    if (!byLower.has(lower)) byLower.set(lower, candidate);
+  }
+  const resolvedDefault = (normalizedFallback !== undefined ? byLower.get(normalizedFallback) : undefined) ?? supported[0];
+  if (normalizedRequested === undefined) {
+    return resolvedDefault;
+  }
+  const exact = byLower.get(normalizedRequested);
+  if (exact !== undefined) return exact;
+  if (policy === 'target_default') {
+    return resolvedDefault;
+  }
+  const requestedRank = effortRankOf(normalizedRequested);
+  if (requestedRank === undefined) {
+    return resolvedDefault;
+  }
+  if (policy === 'clamp_down') {
+    let bestBelow: string | undefined;
+    let bestBelowRank = -1;
+    let lowest: string | undefined;
+    let lowestRank = Number.POSITIVE_INFINITY;
+    for (const candidate of supported) {
+      const rank = effortRankOf(candidate);
+      if (rank === undefined) continue;
+      if (rank < lowestRank) {
+        lowestRank = rank;
+        lowest = candidate;
+      }
+      if (rank <= requestedRank && rank > bestBelowRank) {
+        bestBelowRank = rank;
+        bestBelow = candidate;
+      }
+    }
+    return bestBelow ?? lowest ?? resolvedDefault;
+  }
+  let bestCandidate: string | undefined;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  let bestRank = -1;
+  for (const candidate of supported) {
+    const rank = effortRankOf(candidate);
+    if (rank === undefined) continue;
+    const distance = Math.abs(rank - requestedRank);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      bestCandidate = candidate;
+      bestRank = rank;
+    } else if (distance === bestDistance) {
+      const candidateIsDefault = normalizedFallback !== undefined && candidate.toLowerCase() === normalizedFallback;
+      const bestIsDefault = normalizedFallback !== undefined && bestCandidate?.toLowerCase() === normalizedFallback;
+      if (candidateIsDefault && !bestIsDefault) {
+        bestCandidate = candidate;
+        bestRank = rank;
+      } else if (!bestIsDefault && rank > bestRank) {
+        bestCandidate = candidate;
+        bestRank = rank;
+      }
+    }
+  }
+  return bestCandidate ?? resolvedDefault;
+}

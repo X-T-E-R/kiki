@@ -56,6 +56,8 @@ import { SubmissionRecovery } from './SubmissionRecovery';
 import { AdmissionScope, filterIngressForAgent, useAdmissionScope, withAdmissionUserBlocks, withOptimisticUserBlock } from './timeline/AdmissionLine';
 import { WorkspaceInspector } from './agent-workspace/WorkspaceInspector';
 import { ModelSwitchDialog } from './model-switch/ModelSwitchDialog';
+import { parseAliasRepointConfirmationError } from './model-switch/aliasRepointConfirmation';
+import type { ModelSwitchDialogState } from './agent-workspace/useModelSwitchFlow';
 import { canFaithfullyRetryUserBlock } from './timeline/TurnTailSurface';
 import { ModelSwitchActionsContext } from './model-switch/ModelSwitchNotice';
 import { PromptEffectiveDrawer } from './agent-panel/PromptEffectiveDrawer';
@@ -2634,8 +2636,7 @@ const SessionWorkspace = memo(function SessionWorkspace({
   const [pendingProfile, setPendingProfile] = useState<string | undefined>(undefined);
   const [switchConfirmation, setSwitchConfirmation] = useState<
     | { readonly kind: 'execution'; readonly execution: ExecutionChoice }
-    | { readonly kind: 'model'; readonly fromModel: string; readonly toModel: string; readonly initialMode: ModelSwitchMode;
-        readonly matchedRuleId?: string; readonly editingOperationId?: string; readonly editingRevision?: number }
+    | ({ readonly kind: 'model' } & ModelSwitchDialogState)
     | undefined
   >(undefined);
   const executionSwitchConfirm = switchConfirmation?.kind === 'execution' ? switchConfirmation.execution : undefined;
@@ -3379,8 +3380,12 @@ const SessionWorkspace = memo(function SessionWorkspace({
   }, [composerSelection.modelOverride, composerSelection.effortOverride, composerSelection.modelChoice, composerSelection.effortChoice,
     modelOverride, effortOverride, modelChoice, effortChoice, sessionModel, state.thinkingEffort]);
   const effectiveModel = resolveEffectiveModel(composerSelection.modelOverride, sessionModel, inheritedDefault);
-  const catalogItem = harness === undefined && effectiveModel !== undefined
-    ? resolveCatalogModel(modelsQuery.data?.items ?? [], effectiveModel) : undefined;
+  const effectiveAlias = effectiveModel === undefined
+    ? undefined
+    : (modelsQuery.data?.aliases ?? []).find((alias) => alias.name === effectiveModel);
+  const effectiveConcreteModel = effectiveAlias?.primary_model ?? effectiveAlias?.targets[0]?.model ?? effectiveModel;
+  const catalogItem = harness === undefined && effectiveConcreteModel !== undefined
+    ? resolveCatalogModel(modelsQuery.data?.items ?? [], effectiveConcreteModel) : undefined;
   const supportedEfforts = catalogItem?.support_efforts;
   const selectedModelId = effectiveModel === undefined ? undefined : resolveCatalogModel(modelsQuery.data?.items ?? [], effectiveModel)?.id ?? effectiveModel;
   const liveModel = sessionModel || inheritedDefault;
@@ -4103,73 +4108,105 @@ const SessionWorkspace = memo(function SessionWorkspace({
               updateStoredAnnotations(recoveryKey, (current) => restoreSentAnnotations(current, sentAnnotationsNow));
             }
           };
-          return controller
-            .sendPromptNow({
-              text: echoText,
-              content,
-              profile: profileSwitch.profile,
-              execution: profileSwitch.execution,
-              model: profileSwitch.model,
-              thinking: profileSwitch.thinking,
-              modelSwitchMode: modelControlTouched && !rebindsAgent ? modelSwitchMode : undefined,
-              afterModelSwitch: rebindsAgent ? undefined : modelSwitches.dependency?.input.operationId,
-              permissionMode: profileSwitch.permissionMode,
-              planMode: planOverride,
-              planGate: planGateOverride,
-              skills: options?.skills,
-              onPreservation: (persisted) => {
-                if (persisted) releaseComposition();
-                else pushToast({ tone: 'info', text: t('sv.submissionRecovery.degraded') });
-              },
-              onAcknowledged: releaseComposition,
-            })
-            .then((result) => {
-              if (result.outcome === 'failed' && hasDurableRecord(controller, result.promptId, MAIN_AGENT_ID)) {
-                forgetUnconfirmedSubmission(recoveryKey, result.promptId, MAIN_AGENT_ID);
+          const submitNow = (
+            retryOverrides?: { readonly confirmAliasRepoint?: boolean; readonly afterModelSwitch?: string },
+          ): Promise<void> => {
+            pendingSendRef.current = true;
+            return controller
+              .sendPromptNow({
+                text: echoText,
+                content,
+                profile: profileSwitch.profile,
+                execution: profileSwitch.execution,
+                model: profileSwitch.model,
+                thinking: profileSwitch.thinking,
+                modelSwitchMode: modelControlTouched && !rebindsAgent ? modelSwitchMode : undefined,
+                afterModelSwitch: retryOverrides?.afterModelSwitch ?? (rebindsAgent ? undefined : modelSwitches.dependency?.input.operationId),
+                confirmAliasRepoint: retryOverrides?.confirmAliasRepoint,
+                permissionMode: profileSwitch.permissionMode,
+                planMode: planOverride,
+                planGate: planGateOverride,
+                skills: options?.skills,
+                onPreservation: (persisted) => {
+                  if (persisted) releaseComposition();
+                  else pushToast({ tone: 'info', text: t('sv.submissionRecovery.degraded') });
+                },
+                onAcknowledged: releaseComposition,
+              })
+              .then((result) => {
+                if (result.outcome === 'failed' && hasDurableRecord(controller, result.promptId, MAIN_AGENT_ID)) {
+                  forgetUnconfirmedSubmission(recoveryKey, result.promptId, MAIN_AGENT_ID);
+                  releaseComposition();
+                  return;
+                }
+                if (result.outcome === 'failed' || result.outcome === 'cancelled') {
+                  restoreNowSubmission();
+                  pushToast({
+                    tone: 'info',
+                    text: t(result.outcome === 'cancelled' ? 'sv.submissionRecovery.cancelled' : 'sv.submissionRecovery.failed'),
+                  });
+                  return;
+                }
                 releaseComposition();
-                return;
-              }
-              if (result.outcome === 'failed' || result.outcome === 'cancelled') {
-                restoreNowSubmission();
+                completeControls();
+                // The receipt says why a "Send now" did not join the turn. A
+                // queued acknowledgement already carries its final reason; only
+                // restoring/held receipts are open to a later durable read.
+                const notice = sendNowNotice(result.outcome, result.reason);
+                if (notice !== undefined) {
+                  pushToast({ tone: notice.tone, text: t(notice.key) });
+                }
+                if (result.outcome === 'restoring' || result.outcome === 'held') {
+                  // Restoring/held acknowledgements carry no reason yet: leave
+                  // the receipt open so the durable read can supply the final one.
+                  trackNowReceipt(result.promptId, null);
+                }
+              })
+              .catch((error: unknown) => {
+                const aliasRepoint = parseAliasRepointConfirmationError(error);
+                if (aliasRepoint !== undefined) {
+                  restoreNowSubmission();
+                  const fromId = aliasRepoint.fromModel ?? currentBoundModel ?? '';
+                  const fromLabel = resolveCatalogModel(modelsQuery.data?.items ?? [], fromId)?.display_name ?? fromId;
+                  const toLabel = resolveCatalogModel(modelsQuery.data?.items ?? [], aliasRepoint.toModel)?.display_name ?? aliasRepoint.toModel;
+                  setModelSwitchDialogState({
+                    fromModel: fromId,
+                    fromModelLabel: fromLabel,
+                    toModel: aliasRepoint.alias,
+                    toModelLabel: `${aliasRepoint.alias} → ${toLabel}`,
+                    initialMode: aliasRepoint.mode,
+                    effortMismatch: aliasRepoint.effortMismatch,
+                    matchedRuleId: aliasRepoint.matchedRuleId,
+                    aliasRepoint: {
+                      alias: aliasRepoint.alias,
+                      resolvedToModel: aliasRepoint.toModel,
+                      proposedMode: aliasRepoint.mode,
+                      retryPrompt: async (retryOpts) => {
+                        await submitNow(retryOpts);
+                      },
+                    },
+                  });
+                  return;
+                }
+                const reason = error instanceof SendNowError ? error.reason : 'submit';
+                if (reason !== 'unknown') {
+                  // Nothing reached the turn: the text goes back to its author.
+                  restoreNowSubmission();
+                }
+                const cause = error instanceof SendNowError ? error.cause : error;
+                const detail = cause instanceof Error ? cause.message : String(cause);
                 pushToast({
-                  tone: 'info',
-                  text: t(result.outcome === 'cancelled' ? 'sv.submissionRecovery.cancelled' : 'sv.submissionRecovery.failed'),
+                  tone: 'error',
+                  text: t(reason === 'refused' ? 'sv.steerRefused' : reason === 'unknown' ? 'sv.steerUnknown' : 'sv.steerFailed', { detail }),
+                  code: cause instanceof ApiError ? cause.code : undefined,
+                  requestId: cause instanceof ApiError ? cause.requestId : undefined,
                 });
-                return;
-              }
-              releaseComposition();
-              completeControls();
-              // The receipt says why a "Send now" did not join the turn. A
-              // queued acknowledgement already carries its final reason; only
-              // restoring/held receipts are open to a later durable read.
-              const notice = sendNowNotice(result.outcome, result.reason);
-              if (notice !== undefined) {
-                pushToast({ tone: notice.tone, text: t(notice.key) });
-              }
-              if (result.outcome === 'restoring' || result.outcome === 'held') {
-                // Restoring/held acknowledgements carry no reason yet: leave
-                // the receipt open so the durable read can supply the final one.
-                trackNowReceipt(result.promptId, null);
-              }
-            })
-            .catch((error: unknown) => {
-              const reason = error instanceof SendNowError ? error.reason : 'submit';
-              if (reason !== 'unknown') {
-                // Nothing reached the turn: the text goes back to its author.
-                restoreNowSubmission();
-              }
-              const cause = error instanceof SendNowError ? error.cause : error;
-              const detail = cause instanceof Error ? cause.message : String(cause);
-              pushToast({
-                tone: 'error',
-                text: t(reason === 'refused' ? 'sv.steerRefused' : reason === 'unknown' ? 'sv.steerUnknown' : 'sv.steerFailed', { detail }),
-                code: cause instanceof ApiError ? cause.code : undefined,
-                requestId: cause instanceof ApiError ? cause.requestId : undefined,
+              })
+              .finally(() => {
+                pendingSendRef.current = false;
               });
-            })
-            .finally(() => {
-              pendingSendRef.current = false;
-            });
+          };
+          return submitNow();
         }
         const contentKey = JSON.stringify(content);
         const firstMessage = options?.firstMessage;
@@ -4259,12 +4296,15 @@ const SessionWorkspace = memo(function SessionWorkspace({
           firstRecord = undefined;
         };
         let accepted = false;
-        const submitCaptured = (first = false): Promise<void> | undefined => {
+        const submitCaptured = (
+          first = false,
+          retryOverrides?: { readonly confirmAliasRepoint?: boolean; readonly afterModelSwitch?: string },
+        ): Promise<void> | undefined => {
           const currentPending = pendingSubmissionRef.current;
           const ingress = (controller.getDurableIngress?.() ?? []).find(
             (item) => item.prompt_id === submissionId && (item.agent_id ?? MAIN_AGENT_ID) === MAIN_AGENT_ID,
           );
-          const resume = !first && (ingress?.admission === 'failed' || ingress?.admission === 'held') && controller.resumeDurableIngress !== undefined;
+          const resume = !first && retryOverrides === undefined && (ingress?.admission === 'failed' || ingress?.admission === 'held') && controller.resumeDurableIngress !== undefined;
           const retryingHeld = resume && ingress?.admission === 'held' && currentPending?.id === submissionId;
           if (!composerOwnerActive.current || (!first && pendingSendRef.current)) return;
           if (!first && accepted && !retryingHeld) return;
@@ -4316,6 +4356,8 @@ const SessionWorkspace = memo(function SessionWorkspace({
           });
           const send = (captured: FirstSessionSubmission) => controller.sendPrompt({
             ...captured,
+            ...(retryOverrides?.confirmAliasRepoint === true ? { confirmAliasRepoint: true } : {}),
+            ...(retryOverrides?.afterModelSwitch !== undefined ? { afterModelSwitch: retryOverrides.afterModelSwitch } : {}),
             onPreservation: (persisted: boolean) => {
               setPendingSubmission((current) => current?.id === submissionId ? { ...current, preserved: persisted } : current);
               if (persisted) releaseComposition(first && firstMessage === undefined);
@@ -4388,6 +4430,32 @@ const SessionWorkspace = memo(function SessionWorkspace({
               return;
             }
             restoreCapturedSubmission();
+            const aliasRepoint = parseAliasRepointConfirmationError(error);
+            if (aliasRepoint !== undefined) {
+              setPendingSubmission((current) => current?.id === submissionId ? undefined : current);
+              pendingRecoveryRef.current = undefined;
+              const fromId = aliasRepoint.fromModel ?? currentBoundModel ?? '';
+              const fromLabel = resolveCatalogModel(modelsQuery.data?.items ?? [], fromId)?.display_name ?? fromId;
+              const toLabel = resolveCatalogModel(modelsQuery.data?.items ?? [], aliasRepoint.toModel)?.display_name ?? aliasRepoint.toModel;
+              setModelSwitchDialogState({
+                fromModel: fromId,
+                fromModelLabel: fromLabel,
+                toModel: aliasRepoint.alias,
+                toModelLabel: `${aliasRepoint.alias} → ${toLabel}`,
+                initialMode: aliasRepoint.mode,
+                effortMismatch: aliasRepoint.effortMismatch,
+                matchedRuleId: aliasRepoint.matchedRuleId,
+                aliasRepoint: {
+                  alias: aliasRepoint.alias,
+                  resolvedToModel: aliasRepoint.toModel,
+                  proposedMode: aliasRepoint.mode,
+                  retryPrompt: async (retryOpts) => {
+                    await submitCaptured(false, retryOpts);
+                  },
+                },
+              });
+              return;
+            }
             if (resume) {
               setPendingSubmission((current) => current?.id === submissionId
                 ? { ...current, slow: true, retryable: true, status: 'server' }

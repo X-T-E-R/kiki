@@ -1,4 +1,4 @@
-import type { EffortMismatchPolicy } from '@kiki/protocol';
+import { resolveEffortWithMismatchPolicy, type EffortMismatchPolicy } from '@kiki/protocol';
 import { Error2 } from '#/_base/errors/errors';
 import { CONFIG_INVALID_ERROR_CODE } from '#/kosong/contract/errors';
 import type { ThinkingEffort } from '#/kosong/contract/provider';
@@ -7,6 +7,8 @@ import type { IProtocolAdapterRegistry, Protocol } from '#/kosong/protocol/proto
 import { getProviderDefinitions } from '../provider/providerDefinition';
 
 import type { ModelThinkingMetadata, ThinkingDefaults } from './model.types';
+
+export { resolveEffortWithMismatchPolicy };
 
 export interface ThinkingConfig {
   enabled?: boolean;
@@ -278,82 +280,6 @@ export function isRecognizedThinkingEffort(effort: string | undefined): boolean 
   const normalized = nonEmpty(effort)?.toLowerCase();
   if (normalized === undefined) return false;
   return normalized === 'on' || effortRankOf(normalized) !== undefined;
-}
-
-/** Maps a requested effort to a supported level using the configured mismatch policy without blocking. */
-export function resolveEffortWithMismatchPolicy(
-  requested: string | undefined,
-  supportedEfforts: readonly string[] | undefined,
-  fallbackDefault?: string,
-  policy: EffortMismatchPolicy = 'nearest',
-): string | undefined {
-  const supported = supportedEfforts?.map(nonEmpty).filter((value): value is string => value !== undefined) ?? [];
-  const normalizedFallback = nonEmpty(fallbackDefault)?.toLowerCase();
-  const normalizedRequested = nonEmpty(requested)?.toLowerCase();
-  if (supported.length === 0) {
-    return normalizedRequested ?? normalizedFallback;
-  }
-  const byLower = new Map<string, string>();
-  for (const candidate of supported) {
-    const lower = candidate.toLowerCase();
-    if (!byLower.has(lower)) byLower.set(lower, candidate);
-  }
-  const resolvedDefault = (normalizedFallback !== undefined ? byLower.get(normalizedFallback) : undefined) ?? supported[0];
-  if (normalizedRequested === undefined) {
-    return resolvedDefault;
-  }
-  const exact = byLower.get(normalizedRequested);
-  if (exact !== undefined) return exact;
-  if (policy === 'target_default') {
-    return resolvedDefault;
-  }
-  const requestedRank = effortRankOf(normalizedRequested);
-  if (requestedRank === undefined) {
-    return resolvedDefault;
-  }
-  if (policy === 'clamp_down') {
-    let bestBelow: string | undefined;
-    let bestBelowRank = -1;
-    let lowest: string | undefined;
-    let lowestRank = Number.POSITIVE_INFINITY;
-    for (const candidate of supported) {
-      const rank = effortRankOf(candidate);
-      if (rank === undefined) continue;
-      if (rank < lowestRank) {
-        lowestRank = rank;
-        lowest = candidate;
-      }
-      if (rank <= requestedRank && rank > bestBelowRank) {
-        bestBelowRank = rank;
-        bestBelow = candidate;
-      }
-    }
-    return bestBelow ?? lowest ?? resolvedDefault;
-  }
-  let bestCandidate: string | undefined;
-  let bestDistance = Number.POSITIVE_INFINITY;
-  let bestRank = -1;
-  for (const candidate of supported) {
-    const rank = effortRankOf(candidate);
-    if (rank === undefined) continue;
-    const distance = Math.abs(rank - requestedRank);
-    if (distance < bestDistance) {
-      bestDistance = distance;
-      bestCandidate = candidate;
-      bestRank = rank;
-    } else if (distance === bestDistance) {
-      const candidateIsDefault = normalizedFallback !== undefined && candidate.toLowerCase() === normalizedFallback;
-      const bestIsDefault = normalizedFallback !== undefined && bestCandidate?.toLowerCase() === normalizedFallback;
-      if (candidateIsDefault && !bestIsDefault) {
-        bestCandidate = candidate;
-        bestRank = rank;
-      } else if (!bestIsDefault && rank > bestRank) {
-        bestCandidate = candidate;
-        bestRank = rank;
-      }
-    }
-  }
-  return bestCandidate ?? resolvedDefault;
 }
 
 /** Maps a requested effort to the nearest supported level on the ordered effort scale without blocking. */

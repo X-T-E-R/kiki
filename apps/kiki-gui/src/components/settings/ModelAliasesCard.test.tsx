@@ -381,7 +381,7 @@ describe('ModelSwitchCard unified policy controls', () => {
 });
 
 describe('DefaultModelBar alias support & AddModelToAliasPopover', () => {
-  it('renders alias → primary, selects alias via patchConfig (not setDefaultModel), and links to Model aliases', async () => {
+  it('renders alias → primary, selects alias via setDefaultModel + patchConfig, and links to Model aliases', async () => {
     const { container } = await mount(<DefaultModelBar />);
     expect(container.querySelector('[data-default-model-name]')?.textContent).toContain('ds → DeepSeek V4');
     const shortcut = container.querySelector<HTMLAnchorElement>('[data-default-model-aliases-link]');
@@ -390,8 +390,8 @@ describe('DefaultModelBar alias support & AddModelToAliasPopover', () => {
     // Switch default to a concrete model first, then select alias `ds`
     getConfig.mockResolvedValue({ ...CONFIG, default_model: 'deepseek/v4' });
     await pickValue(container.querySelector('#st-default-model')!, 'data-option-value', 'ds');
+    expect(setDefaultModel).toHaveBeenCalledWith('ds');
     expect(patchConfig).toHaveBeenCalledWith(expect.objectContaining({ default_model: 'ds' }));
-    expect(setDefaultModel).not.toHaveBeenCalled();
   });
 
   it('adds a concrete model to an existing alias from AddModelToAliasPopover', async () => {

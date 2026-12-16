@@ -5572,6 +5572,7 @@ export class SessionController {
      */
     afterModelSwitch?: string;
     modelSwitchMode?: 'direct' | 'compact' | 'fresh';
+    confirmAliasRepoint?: boolean;
     promptId?: string;
     skills?: readonly import('@kiki/protocol').PromptSkillActivation[];
     personaGreetingReply?: boolean;
@@ -5612,6 +5613,7 @@ export class SessionController {
         append_timing: input.appendTiming,
         after_model_switch: input.afterModelSwitch,
         model_switch_mode: input.modelSwitchMode,
+        confirm_alias_repoint: input.confirmAliasRepoint,
         prompt_id: promptId,
         skills: input.skills === undefined ? undefined : [...input.skills],
         persona_greeting_reply: input.personaGreetingReply,
@@ -6270,6 +6272,7 @@ export class SessionController {
     readonly execution?: ExecutionSelection;
     readonly model?: string;
     readonly modelSwitchMode?: 'direct' | 'compact' | 'fresh';
+    readonly confirmAliasRepoint?: boolean;
     readonly thinking?: string | null;
     readonly permissionMode?: PermissionMode;
     readonly planMode?: boolean;
@@ -6309,6 +6312,7 @@ export class SessionController {
         execution: input.execution,
         model: input.model,
         model_switch_mode: input.modelSwitchMode,
+        confirm_alias_repoint: input.confirmAliasRepoint,
         thinking: input.thinking,
         permission_mode: input.permissionMode,
         plan_mode: input.planMode,

@@ -146,29 +146,38 @@ describe('ModelSwitchDialog', () => {
     expect(onOpenSettings).toHaveBeenCalled();
   });
 
-  it('preselects the target default when the carried effort is unsupported, shows the adjustment notice, and submits the chosen target effort', async () => {
+  it('honors configured effort_mismatch policies, shows the adjustment notice, and submits the chosen target effort', async () => {
     expect(resolveSwitchEffort({ targetEfforts: ['low', 'medium', 'high'], carried: undefined, targetDefault: 'medium' }))
       .toEqual({ effort: undefined });
     expect(resolveSwitchEffort({ targetEfforts: [], carried: undefined }))
       .toEqual({ effort: undefined });
     expect(resolveSwitchEffort({ targetEfforts: ['low', 'medium', 'high'], carried: 'high', targetDefault: 'medium' }))
       .toEqual({ effort: 'high' });
+    // Nearest (default) picks the closest supported level; tie breaks toward targetDefault.
+    expect(resolveSwitchEffort({ targetEfforts: ['low', 'high'], carried: 'xhigh', targetDefault: 'low', effortMismatch: 'nearest' }))
+      .toEqual({ effort: 'high', adjustedFrom: 'xhigh' });
     expect(resolveSwitchEffort({ targetEfforts: ['low', 'medium', 'high'], carried: 'xhigh', targetDefault: 'medium' }))
-      .toEqual({ effort: 'medium', adjustedFrom: 'xhigh' });
-    expect(resolveSwitchEffort({ targetEfforts: ['low', 'xhigh'], carried: 'high', targetDefault: 'xhigh' }))
+      .toEqual({ effort: 'high', adjustedFrom: 'xhigh' });
+    expect(resolveSwitchEffort({ targetEfforts: ['low', 'xhigh'], carried: 'high', targetDefault: 'xhigh', effortMismatch: 'nearest' }))
       .toEqual({ effort: 'xhigh', adjustedFrom: 'high' });
-    // Sonnet's medium onto a model with low/high/max lands on that model's own default.
-    expect(resolveSwitchEffort({ targetEfforts: ['low', 'high', 'max'], carried: 'medium', targetDefault: 'high' }))
+    expect(resolveSwitchEffort({ targetEfforts: ['low', 'high', 'max'], carried: 'medium', targetDefault: 'high', effortMismatch: 'nearest' }))
       .toEqual({ effort: 'high', adjustedFrom: 'medium' });
-    // Without a usable default the nearest lower level still stands in.
-    expect(resolveSwitchEffort({ targetEfforts: ['low', 'high'], carried: 'medium' }))
+    // Clamp down picks the highest supported level <= carried (or lowest if all are higher).
+    expect(resolveSwitchEffort({ targetEfforts: ['low', 'high'], carried: 'xhigh', targetDefault: 'low', effortMismatch: 'clamp_down' }))
+      .toEqual({ effort: 'high', adjustedFrom: 'xhigh' });
+    expect(resolveSwitchEffort({ targetEfforts: ['low', 'high'], carried: 'medium', targetDefault: 'high', effortMismatch: 'clamp_down' }))
       .toEqual({ effort: 'low', adjustedFrom: 'medium' });
-    expect(resolveSwitchEffort({ targetEfforts: ['medium', 'high'], carried: 'low', targetDefault: 'medium' }))
+    expect(resolveSwitchEffort({ targetEfforts: ['medium', 'high'], carried: 'low', targetDefault: 'high', effortMismatch: 'clamp_down' }))
       .toEqual({ effort: 'medium', adjustedFrom: 'low' });
+    // Target default lands on targetDefault when unsupported.
+    expect(resolveSwitchEffort({ targetEfforts: ['low', 'high'], carried: 'xhigh', targetDefault: 'low', effortMismatch: 'target_default' }))
+      .toEqual({ effort: 'low', adjustedFrom: 'xhigh' });
+    expect(resolveSwitchEffort({ targetEfforts: ['low', 'medium', 'high'], carried: 'xhigh', targetDefault: 'medium', effortMismatch: 'target_default' }))
+      .toEqual({ effort: 'medium', adjustedFrom: 'xhigh' });
     expect(resolveSwitchEffort({ targetEfforts: [], carried: 'high' }))
       .toEqual({ effort: undefined, adjustedFrom: 'high' });
 
-    const resolved = resolveSwitchEffort({ targetEfforts: ['low', 'medium', 'high'], carried: 'xhigh', targetDefault: 'medium' });
+    const resolved = resolveSwitchEffort({ targetEfforts: ['low', 'medium', 'high'], carried: 'xhigh', targetDefault: 'medium', effortMismatch: 'target_default' });
     const { container, onConfirm } = await renderDialog({
       efforts: ['low', 'medium', 'high'],
       initialEffort: resolved.effort,

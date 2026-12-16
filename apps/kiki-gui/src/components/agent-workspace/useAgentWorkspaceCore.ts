@@ -1012,7 +1012,9 @@ export function useAgentWorkspaceCore(
   const modelSwitchDialogProps = useMemo<ComponentProps<typeof ModelSwitchDialog>>(() => ({
     open: modelSwitchFlow.dialog !== undefined,
     fromModel: modelSwitchFlow.dialog?.fromModel ?? '',
+    fromModelLabel: modelSwitchFlow.dialog?.fromModelLabel,
     toModel: modelSwitchFlow.dialog?.toModel ?? '',
+    toModelLabel: modelSwitchFlow.dialog?.toModelLabel,
     initialMode: modelSwitchFlow.dialog?.initialMode ?? 'fresh',
     editing: modelSwitchFlow.dialog?.editingOperationId !== undefined,
     busy: execution.busy,
@@ -1031,8 +1033,10 @@ export function useAgentWorkspaceCore(
         mode: choice.mode,
         remember: choice.remember,
         effort: choice.effort,
+        matchedRuleId: dialog.matchedRuleId,
         editingOperationId: dialog.editingOperationId,
         editingRevision: dialog.editingRevision,
+        aliasRepoint: dialog.aliasRepoint,
       });
     },
     onCancel: () => { modelSwitchFlow.setDialog(undefined); },

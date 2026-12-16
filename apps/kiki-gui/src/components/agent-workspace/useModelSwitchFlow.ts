@@ -10,7 +10,7 @@ import { randomUuid } from '@kiki/session-core/util';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 
-import type { ModelAliasCatalogItem, ModelBinding } from '@kiki/protocol';
+import type { EffortMismatchPolicy, ModelAliasCatalogItem, ModelBinding } from '@kiki/protocol';
 import {
   catalogModelSupportsEffort,
   modelSwitchPreferencesToWire,
@@ -120,13 +120,27 @@ export interface ModelSwitchFlowClient {
   patchConfig(body: KikiConfigPatch): Promise<KikiConfigResponse>;
 }
 
+export interface AliasRepointPromptContinuation {
+  readonly alias: string;
+  readonly resolvedToModel: string;
+  readonly proposedMode: ModelSwitchMode;
+  readonly retryPrompt: (options: {
+    readonly confirmAliasRepoint: true;
+    readonly afterModelSwitch?: string;
+  }) => Promise<void>;
+}
+
 export interface ModelSwitchDialogState {
   readonly fromModel: string;
+  readonly fromModelLabel?: string;
   readonly toModel: string;
+  readonly toModelLabel?: string;
   readonly initialMode: ModelSwitchMode;
+  readonly effortMismatch?: EffortMismatchPolicy;
   readonly matchedRuleId?: string;
   readonly editingOperationId?: string;
   readonly editingRevision?: number;
+  readonly aliasRepoint?: AliasRepointPromptContinuation;
 }
 
 export interface ModelSwitchSubmitChoice {
@@ -135,8 +149,10 @@ export interface ModelSwitchSubmitChoice {
   readonly mode: ModelSwitchMode;
   readonly remember: boolean;
   readonly effort?: string;
+  readonly matchedRuleId?: string;
   readonly editingOperationId?: string;
   readonly editingRevision?: number;
+  readonly aliasRepoint?: AliasRepointPromptContinuation;
 }
 
 export interface ModelSwitchDialogEffort {
@@ -292,7 +308,11 @@ export function useModelSwitchFlow({
   );
 
   const resolveTargetSwitchEffort = useCallback(
-    (toModel: string, carried: string | undefined): ModelSwitchDialogEffort => {
+    (
+      toModel: string,
+      carried: string | undefined,
+      explicitEffortMismatch?: EffortMismatchPolicy,
+    ): ModelSwitchDialogEffort => {
       if (catalogItems === undefined) {
         return { efforts: undefined, defaultEffort: undefined, effort: carried, adjustedFrom: undefined };
       }
@@ -315,7 +335,13 @@ export function useModelSwitchFlow({
       );
       const declaredDefault = [profileDefault, aliasDefault, targetCatalog.default_effort]
         .find((effort) => effort !== undefined && targetEfforts.includes(effort));
-      const resolved = resolveSwitchEffort({ targetEfforts, carried, targetDefault: declaredDefault });
+      const effortMismatch = explicitEffortMismatch ?? alias?.effort_mismatch ?? modelSwitchPrefs.effortMismatch ?? 'nearest';
+      const resolved = resolveSwitchEffort({
+        targetEfforts,
+        carried,
+        targetDefault: declaredDefault,
+        effortMismatch,
+      });
       return {
         efforts: targetEfforts,
         defaultEffort,
@@ -323,7 +349,7 @@ export function useModelSwitchFlow({
         adjustedFrom: resolved.adjustedFrom,
       };
     },
-    [catalogAliases, catalogItems, profileDefaultEffort],
+    [catalogAliases, catalogItems, modelSwitchPrefs.effortMismatch, profileDefaultEffort],
   );
 
   const dialogEffort = useMemo<ModelSwitchDialogEffort | undefined>(() => {
@@ -336,14 +362,22 @@ export function useModelSwitchFlow({
         typeof entry?.input.thinking === 'string' && entry.input.thinking !== ''
           ? entry.input.thinking
           : undefined;
-      return resolveTargetSwitchEffort(dialog.toModel, editedThinking);
+      return resolveTargetSwitchEffort(dialog.toModel, editedThinking, dialog.effortMismatch);
     }
-    return resolveTargetSwitchEffort(dialog.toModel, carriedThinking);
-  }, [carriedThinking, dialog, modelSwitches.switches, resolveTargetSwitchEffort]);
+    const targetForEffort = dialog.aliasRepoint?.resolvedToModel ?? dialog.toModel;
+    const effectiveCarried =
+      dialog.aliasRepoint !== undefined
+      && currentModelBinding?.kind === 'alias'
+      && currentModelBinding.effort_source !== 'explicit'
+        ? undefined
+        : carriedThinking;
+    return resolveTargetSwitchEffort(targetForEffort, effectiveCarried, dialog.effortMismatch);
+  }, [carriedThinking, currentModelBinding, dialog, modelSwitches.switches, resolveTargetSwitchEffort]);
 
   const submit = useCallback(
     async (choice: ModelSwitchSubmitChoice) => {
-      const effortError = validateCatalogEffort(catalogItems, catalogAliases, choice.toModel, choice.effort, t);
+      const validationTarget = choice.aliasRepoint?.resolvedToModel ?? choice.toModel;
+      const effortError = validateCatalogEffort(catalogItems, catalogAliases, validationTarget, choice.effort, t);
       if (effortError !== undefined) {
         pushToast({
           tone: 'error',
@@ -360,90 +394,121 @@ export function useModelSwitchFlow({
       submittingRef.current = true;
       setSubmitting(true);
       let optimisticSeq: number | undefined;
+      let retryAfterSwitchId: string | undefined;
       try {
-        let receipt: ModelSwitchReceipt;
-        if (choice.editingOperationId !== undefined) {
-          const existing = modelSwitches.switches.find(
-            (entry) => entry.input.operationId === choice.editingOperationId,
-          )?.input.thinking;
-          const nextThinking =
-            choice.effort !== undefined
-              ? choice.effort
-              : existing !== undefined && existing !== null
-                ? null
-                : existing;
-          receipt = await client.updateAgentModelSwitch(
-            sessionId,
-            agentId,
-            {
-              operationId: choice.editingOperationId,
+        const aliasRepoint = choice.aliasRepoint;
+        if (aliasRepoint !== undefined) {
+          const targetAlias = catalogAliases?.find((entry) => entry.name === aliasRepoint.alias);
+          const sameProposedMode = choice.mode === aliasRepoint.proposedMode;
+          const canSwitchAliasDirectly =
+            targetAlias === undefined || targetAlias.primary_model === aliasRepoint.resolvedToModel;
+          const needsExplicitSwitch =
+            canSwitchAliasDirectly && (!sameProposedMode || choice.effort !== undefined);
+          if (needsExplicitSwitch) {
+            const receipt = await client.switchAgentModel(sessionId, agentId, {
+              operationId: randomUuid(),
+              model: aliasRepoint.alias,
+              mode: choice.mode,
+              thinking: choice.effort,
+              selectedFromModel: choice.fromModel,
+              intent: choice.mode === 'direct' ? 'setting' : undefined,
+            });
+            if (receipt.state === 'failed') {
+              throw new Error(receipt.error?.message ?? t('modelSwitch.listFailed'));
+            }
+            if (receipt.state !== 'completed') {
+              retryAfterSwitchId = receipt.operationId;
+              modelSwitches.refresh();
+            } else {
+              void queryClient.invalidateQueries({ queryKey: ['sessions'] });
+            }
+          }
+          setDialog(undefined);
+        } else {
+          let receipt: ModelSwitchReceipt;
+          if (choice.editingOperationId !== undefined) {
+            const existing = modelSwitches.switches.find(
+              (entry) => entry.input.operationId === choice.editingOperationId,
+            )?.input.thinking;
+            const nextThinking =
+              choice.effort !== undefined
+                ? choice.effort
+                : existing !== undefined && existing !== null
+                  ? null
+                  : existing;
+            receipt = await client.updateAgentModelSwitch(
+              sessionId,
+              agentId,
+              {
+                operationId: choice.editingOperationId,
+                model: choice.toModel,
+                mode: choice.mode,
+                thinking: nextThinking,
+                selectedFromModel: choice.fromModel,
+              },
+              choice.editingRevision,
+            );
+            if (receipt.state === 'failed') {
+              throw new Error(receipt.error?.message ?? t('modelSwitch.listFailed'));
+            }
+          } else {
+            const nextThinking =
+              choice.effort !== undefined
+                ? choice.effort
+                : choice.toModel === choice.fromModel && carriedThinking !== undefined
+                  ? null
+                  : undefined;
+            if (choice.mode === 'direct') {
+              const seq = ++pendingSeqRef.current;
+              optimisticSeq = seq;
+              setPendingSettingState({
+                model: choice.toModel,
+                thinking: nextThinking,
+                seq,
+                settled: false,
+                previousThinking: carriedThinking,
+              });
+            }
+            receipt = await client.switchAgentModel(sessionId, agentId, {
+              operationId: randomUuid(),
               model: choice.toModel,
               mode: choice.mode,
               thinking: nextThinking,
               selectedFromModel: choice.fromModel,
-            },
-            choice.editingRevision,
-          );
-          if (receipt.state === 'failed') {
-            throw new Error(receipt.error?.message ?? t('modelSwitch.listFailed'));
-          }
-        } else {
-          const nextThinking =
-            choice.effort !== undefined
-              ? choice.effort
-              : choice.toModel === choice.fromModel && carriedThinking !== undefined
-                ? null
-                : undefined;
-          if (choice.mode === 'direct') {
-            const seq = ++pendingSeqRef.current;
-            optimisticSeq = seq;
-            setPendingSettingState({
-              model: choice.toModel,
-              thinking: nextThinking,
-              seq,
-              settled: false,
-              previousThinking: carriedThinking,
+              intent: choice.mode === 'direct' ? 'setting' : undefined,
             });
+            if (receipt.state === 'failed') {
+              throw new Error(receipt.error?.message ?? t('modelSwitch.listFailed'));
+            }
+            if (
+              choice.fromModel !== choice.toModel &&
+              (catalogItems?.some((item) => item.id === choice.toModel) ||
+                catalogAliases?.some((alias) => alias.name === choice.toModel))
+            ) {
+              const recentId = catalogAliases?.some((alias) => alias.name === choice.toModel)
+                ? choice.toModel
+                : (receipt.binding?.model ?? receipt.toModel);
+              if (receipt.state === 'completed') record(recentId);
+              else if (receipt.state === 'pending' || receipt.state === 'preparing') pendingRecent.current.set(receipt.operationId, record);
+            }
           }
-          receipt = await client.switchAgentModel(sessionId, agentId, {
-            operationId: randomUuid(),
-            model: choice.toModel,
-            mode: choice.mode,
-            thinking: nextThinking,
-            selectedFromModel: choice.fromModel,
-            intent: choice.mode === 'direct' ? 'setting' : undefined,
-          });
-          if (receipt.state === 'failed') {
-            throw new Error(receipt.error?.message ?? t('modelSwitch.listFailed'));
+          const needsListReconcile =
+            receipt.state !== 'completed'
+            || modelSwitches.error !== undefined
+            || modelSwitches.setting !== undefined
+            || modelSwitches.active !== undefined;
+          if (needsListReconcile) {
+            modelSwitches.refresh();
           }
-          if (
-            choice.fromModel !== choice.toModel &&
-            (catalogItems?.some((item) => item.id === choice.toModel) ||
-              catalogAliases?.some((alias) => alias.name === choice.toModel))
-          ) {
-            const recentId = catalogAliases?.some((alias) => alias.name === choice.toModel)
-              ? choice.toModel
-              : (receipt.binding?.model ?? receipt.toModel);
-            if (receipt.state === 'completed') record(recentId);
-            else if (receipt.state === 'pending' || receipt.state === 'preparing') pendingRecent.current.set(receipt.operationId, record);
+          if (receipt.state === 'completed') {
+            void queryClient.invalidateQueries({ queryKey: ['sessions'] });
           }
+          if (optimisticSeq !== undefined) {
+            const seq = optimisticSeq;
+            setPendingSettingState((current) => (current?.seq === seq ? { ...current, settled: true } : current));
+          }
+          setDialog(undefined);
         }
-        const needsListReconcile =
-          receipt.state !== 'completed'
-          || modelSwitches.error !== undefined
-          || modelSwitches.setting !== undefined
-          || modelSwitches.active !== undefined;
-        if (needsListReconcile) {
-          modelSwitches.refresh();
-        }
-        if (receipt.state === 'completed') {
-          void queryClient.invalidateQueries({ queryKey: ['sessions'] });
-        }
-        if (optimisticSeq !== undefined) {
-          const seq = optimisticSeq;
-          setPendingSettingState((current) => (current?.seq === seq ? { ...current, settled: true } : current));
-        }
-        setDialog(undefined);
       } catch (error) {
         if (optimisticSeq !== undefined) {
           const seq = optimisticSeq;
@@ -466,22 +531,44 @@ export function useModelSwitchFlow({
         setSubmitting(false);
       }
 
-      if (!choice.remember) return;
-      // The switch is already accepted: a preference write failure reports the
-      // unsaved preference and never rolls back the switch. Only the rule table
-      // is patched so default mode / ask flags edited elsewhere stay intact.
-      try {
-        const remembered = modelSwitchPreferencesToWire(
-          rememberModelSwitchChoice(modelSwitchPrefs, choice.fromModel, choice.toModel, choice.mode),
-        );
-        const echoed = await client.patchConfig({ model_switch: { rules: remembered.rules } });
-        queryClient.setQueryData(['config'], echoed);
-      } catch (error) {
-        pushToast({
-          tone: 'error',
-          text: t('modelSwitch.prefsSaveFailed', {
-            detail: error instanceof Error ? error.message : String(error),
-          }),
+      if (choice.remember) {
+        // The switch is already accepted: a preference write failure reports the
+        // unsaved preference and never rolls back the switch.
+        try {
+          if (choice.aliasRepoint !== undefined && choice.matchedRuleId === undefined) {
+            const echoed = await client.patchConfig({
+              model_switch: {
+                alias_confirm: false,
+                alias_switch_mode: choice.mode,
+              },
+            });
+            queryClient.setQueryData(['config'], echoed);
+          } else {
+            const remembered = modelSwitchPreferencesToWire(
+              rememberModelSwitchChoice(
+                modelSwitchPrefs,
+                choice.fromModel,
+                choice.aliasRepoint?.resolvedToModel ?? choice.toModel,
+                choice.mode,
+              ),
+            );
+            const echoed = await client.patchConfig({ model_switch: { rules: remembered.rules } });
+            queryClient.setQueryData(['config'], echoed);
+          }
+        } catch (error) {
+          pushToast({
+            tone: 'error',
+            text: t('modelSwitch.prefsSaveFailed', {
+              detail: error instanceof Error ? error.message : String(error),
+            }),
+          });
+        }
+      }
+
+      if (choice.aliasRepoint !== undefined) {
+        await choice.aliasRepoint.retryPrompt({
+          confirmAliasRepoint: true,
+          ...(retryAfterSwitchId !== undefined ? { afterModelSwitch: retryAfterSwitchId } : {}),
         });
       }
     },
@@ -536,11 +623,12 @@ export function useModelSwitchFlow({
           fromModel: fromCanonical,
           toModel: targetAlias !== undefined ? targetAlias.name : toModel,
           initialMode: resolved.mode,
+          effortMismatch: resolved.effortMismatch,
           matchedRuleId: resolved.matchedRuleId,
         });
         return;
       }
-      const { effort } = resolveTargetSwitchEffort(toModel, carriedThinking);
+      const { effort } = resolveTargetSwitchEffort(toModel, carriedThinking, resolved.effortMismatch);
       await submit({
         fromModel: fromCanonical,
         toModel: targetAlias !== undefined ? targetAlias.name : toModel,
