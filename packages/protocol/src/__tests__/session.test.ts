@@ -215,9 +215,10 @@ describe('agent_config read and write shapes', () => {
   const NEVER_APPLIED = ['system_prompt', 'tools', 'mcp_servers'];
 
   it('echoes only the fields the server projects', () => {
-    expect(Object.keys(sessionAgentConfigSchema.shape).sort()).toEqual([
+    expect(Object.keys(sessionAgentConfigSchema.shape).toSorted()).toEqual([
       'execution',
       'model',
+      'model_binding',
       'permission_mode',
       'persona',
       'plan_gate',

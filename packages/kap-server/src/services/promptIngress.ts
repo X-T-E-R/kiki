@@ -31,6 +31,7 @@ const ADMISSION_DETAIL_BOOLEAN_KEYS = ['upstream_retryable', 'retryable'] as con
 const ADMISSION_DETAIL_STRING_KEYS = [
   'upstreamErrorCode', 'upstreamErrorType', 'networkErrorCode', 'errorSource', 'requestId', 'traceId',
   'finishReason', 'rawFinishReason', 'request_delivery', 'request_output', 'error_kind', 'phase', 'reason', 'operationId',
+  'alias', 'fromModel', 'toModel', 'mode', 'overflowMode', 'effortMismatch', 'matchedRuleId',
 ] as const;
 
 function asPlainRecord(value: unknown): Record<string, unknown> | undefined {

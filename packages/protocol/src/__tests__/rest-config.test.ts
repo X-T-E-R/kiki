@@ -82,6 +82,10 @@ describe('config REST protocol', () => {
     expect(modelSwitchConfigSchema.parse({})).toEqual({
       default_mode: 'fresh',
       confirm: true,
+      overflow_mode: 'compact',
+      effort_mismatch: 'nearest',
+      alias_switch_mode: 'direct',
+      alias_confirm: false,
       rules: [],
     });
   });
