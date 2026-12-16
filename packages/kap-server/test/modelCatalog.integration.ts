@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import {
   IConfigService,
   IKosongConfigService,
+  IModelAliasService,
   IModelCatalog,
   IOAuthService,
   IProviderDiscoveryService,
@@ -277,6 +278,7 @@ describe('server-v2 /api model/provider catalog', () => {
           if (token === IConfigService) return config;
           if (token === IKosongConfigService) return kosongConfig;
           if (token === IModelCatalog) return catalog;
+          if (token === IModelAliasService) return { listCatalog: () => [] };
           throw new Error('unexpected service');
         },
       },

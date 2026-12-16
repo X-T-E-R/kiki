@@ -46,6 +46,7 @@ const modelBaseSchema = /* @__PURE__ */ z.object({
   supportEfforts: z.array(z.string()).optional(),
   defaultEffort: z.string().optional(),
   contextStrategy: z.enum(['summarize', 'auto', 'fresh']).optional(),
+  switchMode: z.enum(['direct', 'compact', 'fresh']).optional(),
   requestIdentity: RequestIdentityPolicySchema.optional(),
 });
 

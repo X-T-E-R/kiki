@@ -1,7 +1,7 @@
 /* oxlint-disable typescript-eslint/no-unsafe-declaration-merging, eslint-plugin-import/namespace -- Event2 class+payload-interface declaration merging is the sanctioned event-declaration idiom. */
 import { castDraft, nothing, original } from 'immer';
 import { z } from 'zod';
-import { boundEndpointSchema, executionBindingSchema, executorLaunchSchema, type ExecutionBinding, type ExecutorLaunch } from '@kiki/protocol';
+import { boundEndpointSchema, executionBindingSchema, executorLaunchSchema, type ExecutionBinding, type ExecutorLaunch, type ModelBinding } from '@kiki/protocol';
 
 import type { BindingAdvisory } from '@kiki/agent-profiles/bindingAdvisory';
 import { upgradePersistedSubagentPermissions } from '@kiki/agent-profiles/persistedSubagentPermissions';
@@ -27,6 +27,50 @@ const ExecutorOptionsSchema = z.record(
   z.union([z.string(), z.number(), z.boolean()]),
 );
 
+export type ProfileModelBindingEffortSource = 'explicit' | 'target' | 'default';
+
+export type ProfileModelBinding =
+  | {
+      readonly kind: 'alias';
+      readonly ref: string;
+      readonly revision?: string;
+      readonly requestedEffort?: string | null;
+      readonly effortSource?: ProfileModelBindingEffortSource;
+    }
+  | {
+      readonly kind: 'concrete';
+      readonly ref: string;
+    };
+
+export const profileModelBindingSchema = z.union([
+  z.object({
+    kind: z.literal('alias'),
+    ref: z.string().min(1),
+    revision: z.string().min(1).optional(),
+    requestedEffort: z.string().nullable().optional(),
+    effortSource: z.enum(['explicit', 'target', 'default']).optional(),
+  }).readonly(),
+  z.object({
+    kind: z.literal('concrete'),
+    ref: z.string().min(1),
+  }).readonly(),
+]);
+
+/** Converts internal camelCase model binding state to the REST snake_case wire shape. */
+export function profileModelBindingToWire(binding: ProfileModelBinding | undefined): ModelBinding | undefined {
+  if (binding === undefined) return undefined;
+  if (binding.kind === 'concrete') {
+    return { kind: 'concrete', ref: binding.ref };
+  }
+  return {
+    kind: 'alias',
+    ref: binding.ref,
+    ...(binding.revision !== undefined ? { revision: binding.revision } : {}),
+    ...(binding.requestedEffort !== undefined ? { requested_effort: binding.requestedEffort } : {}),
+    ...(binding.effortSource !== undefined ? { effort_source: binding.effortSource } : {}),
+  };
+}
+
 export interface ProfileModelState {
   readonly endpoint?: import('@kiki/protocol').BoundEndpoint;
   readonly driver?: 'external';
@@ -38,6 +82,7 @@ export interface ProfileModelState {
   readonly persona?: import('@kiki/agent-profiles/personaFile').PersonaSnapshot;
   readonly roomPrompt?: string;
   readonly modelAlias?: string;
+  readonly modelBinding?: ProfileModelBinding;
   readonly profileName?: string;
   readonly profileDefinitionId?: string;
   readonly routeId?: string;
@@ -99,6 +144,7 @@ const profileBindSchema = z.object({
   persona: z.custom<import('@kiki/agent-profiles/personaFile').PersonaSnapshot>().optional(),
   roomPrompt: z.string().optional(),
   modelAlias: z.string().optional(),
+  modelBinding: profileModelBindingSchema.optional(),
   profileName: z.string().optional(),
   profileDefinitionId: z.string().optional(),
   routeId: z.string().optional(),
@@ -164,6 +210,7 @@ const configUpdateSchema = z.object({
   personaOverrides: personaOverridesSchema.optional(),
   promptBase: z.custom<import('./boundProfile').BoundPromptBase>().optional(),
   modelAlias: z.string().optional(),
+  modelBinding: profileModelBindingSchema.nullable().optional(),
   profileName: z.string().optional(),
   thinkingEffort: z.custom<ThinkingEffort>().optional(),
   thinkingLevel: z.custom<ThinkingEffort>().optional(),
@@ -251,6 +298,7 @@ export function foldProfileBind(
     roomPrompt: e.roomPrompt,
     execution: e.execution,
     modelAlias: e.driver === 'external' ? undefined : e.execution === undefined ? e.modelAlias ?? s.modelAlias : e.modelAlias,
+    modelBinding: e.driver === 'external' ? undefined : e.modelBinding ?? (e.execution === undefined ? s.modelBinding : undefined),
     profileName: e.execution === undefined ? e.profileName ?? s.profileName : e.profileName,
     profileDefinitionId: e.profileDefinitionId,
     routeId: e.routeId,
@@ -341,6 +389,9 @@ function applyConfigUpdate(s: import('immer').Draft<ProfileModelState>, e: Confi
       s.modelAlias = e.modelAlias;
       s.endpoint = undefined;
       if (s.boundProfile !== undefined) s.boundProfile.endpoint = undefined;
+    }
+    if (e.modelBinding !== undefined) {
+      s.modelBinding = e.modelBinding === null ? undefined : castDraft(e.modelBinding);
     }
     if (e.endpoint !== undefined) {
       s.endpoint = e.endpoint === null ? undefined : castDraft(e.endpoint);

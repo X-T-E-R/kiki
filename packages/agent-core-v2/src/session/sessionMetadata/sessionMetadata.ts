@@ -22,6 +22,7 @@ export interface AgentMeta {
   readonly userLabel?: string;
   readonly model?: string;
   readonly modelName?: string;
+  readonly modelBinding?: import('#/agent/profile/profileOps').ProfileModelBinding;
   readonly thinkingEffort?: string;
   readonly thinkingEffortExplicit?: boolean;
   readonly parentSteering?: string | null;

@@ -207,14 +207,14 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
     this._register(this.providers.onDidChangeDefaultProvider(() => { this.notifyConfigChanged(); }));
     this._register(this.providers.onDidChangeTransportDefaults(() => this.notifyConfigChanged()));
     const bindPluginDirectory = () => {
-      this.pluginSubscription?.dispose();
+      void this.pluginSubscription?.dispose();
       this.pluginSubscription = this.pluginLlm?.current?.onDidChange(() => this.notifyConfigChanged());
       this.notifyConfigChanged();
     };
     if (this.pluginLlm !== undefined) {
       bindPluginDirectory();
       this._register(this.pluginLlm.onDidChange(bindPluginDirectory));
-      this._register({ dispose: () => { this.pluginSubscription?.dispose(); this.pluginSubscription = undefined; } });
+      this._register({ dispose: () => { void this.pluginSubscription?.dispose(); this.pluginSubscription = undefined; } });
     }
   }
 
@@ -554,18 +554,15 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
       resolveCapability = (name) => this.protocolRegistry.resolveCapability(protocol, name, effectiveProviderType);
     } else {
       const capTraits = identity.traits.filter(({ trait }) => trait.capability !== undefined);
-      const baseCap = base.capability;
       if (capTraits.length === 0) {
-        resolveCapability = baseCap === undefined
-          ? () => UNKNOWN_CAPABILITY
-          : (name) => baseCap(name) ?? UNKNOWN_CAPABILITY;
+        resolveCapability = (name) => base.capability?.(name) ?? UNKNOWN_CAPABILITY;
       } else {
         resolveCapability = (name) => {
           let traitCapability: ModelCapability | undefined;
           for (const { trait, context } of capTraits) {
             traitCapability = trait.capability!(name, context) ?? traitCapability;
           }
-          return traitCapability ?? baseCap?.(name) ?? UNKNOWN_CAPABILITY;
+          return traitCapability ?? base.capability?.(name) ?? UNKNOWN_CAPABILITY;
         };
       }
     }
@@ -846,6 +843,7 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
       max_context_size: effective.maxContextSize,
       auto_compact: effective.autoCompact,
       context_strategy: effective.contextStrategy,
+      switch_mode: effective.switchMode,
       capabilities: effective.capabilities,
       effective_capabilities: effectiveCapabilities,
       support_efforts: effective.supportEfforts === undefined ? undefined : [...effective.supportEfforts],
@@ -1033,6 +1031,7 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
       max_context_size: effective.maxContextSize ?? descriptor.maxContextSize,
       auto_compact: effective.autoCompact,
       context_strategy: effective.contextStrategy,
+      switch_mode: effective.switchMode,
       capabilities: effective.capabilities,
       effective_capabilities: effectiveCapabilities,
       support_efforts: effective.supportEfforts === undefined ? undefined : [...effective.supportEfforts],
@@ -1127,6 +1126,7 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
         contextBudget: model.contextBudget,
         autoCompact: model.autoCompact,
         contextStrategy: model.contextStrategy,
+        switchMode: model.switchMode,
         maxCompletionTokens: generation.values.maxCompletionTokens,
         requestParams: model.requestParams,
         serviceTier: isApiDefault(generation.values.serviceTier) ? undefined : generation.values.serviceTier,
@@ -1325,6 +1325,7 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
         contextBudget: model.contextBudget,
         autoCompact: model.autoCompact,
         contextStrategy: model.contextStrategy,
+        switchMode: model.switchMode,
         maxCompletionTokens: generation.values.maxCompletionTokens,
         requestParams: model.requestParams,
         serviceTier: isApiDefault(generation.values.serviceTier) ? undefined : generation.values.serviceTier,

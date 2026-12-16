@@ -1,5 +1,13 @@
 import { z } from 'zod';
 import { decisionSourceSchema, decisionSourceStatusSchema } from '../decision';
+import {
+  effortMismatchPolicySchema,
+  modelSwitchModeSchema,
+  modelSwitchOverflowModeSchema,
+  type EffortMismatchPolicy,
+  type ModelSwitchMode,
+  type ModelSwitchOverflowMode,
+} from '../modelAlias';
 
 import {
   anthropicMessageThreadsWireSchema,
@@ -54,7 +62,14 @@ export const branchConfigPatchSchema = /* @__PURE__ */ z.object({
 }).strict();
 export type BranchConfigPatch = z.infer<typeof branchConfigPatchSchema>;
 
-export const modelSwitchModeSchema = /* @__PURE__ */ z.enum(['direct', 'compact', 'fresh']);
+export {
+  effortMismatchPolicySchema,
+  modelSwitchModeSchema,
+  modelSwitchOverflowModeSchema,
+  type EffortMismatchPolicy,
+  type ModelSwitchMode,
+  type ModelSwitchOverflowMode,
+};
 
 const modelSwitchPatternSchema = /* @__PURE__ */ z.string().min(1).refine((value) => value.trim().length > 0, {
   message: 'Model pattern must not be blank',
@@ -77,15 +92,22 @@ export const modelSwitchRulesSchema = /* @__PURE__ */ z.array(modelSwitchRuleSch
 export const modelSwitchConfigSchema = /* @__PURE__ */ z.object({
   default_mode: modelSwitchModeSchema.default('fresh'),
   confirm: z.boolean().default(true),
+  overflow_mode: modelSwitchOverflowModeSchema.default('compact'),
+  effort_mismatch: effortMismatchPolicySchema.default('nearest'),
+  alias_switch_mode: modelSwitchModeSchema.default('direct'),
+  alias_confirm: z.boolean().default(false),
   rules: modelSwitchRulesSchema.default([]),
 }).strict();
 export type ModelSwitchConfig = z.infer<typeof modelSwitchConfigSchema>;
 export type ModelSwitchRule = z.infer<typeof modelSwitchRuleSchema>;
-export type ModelSwitchMode = z.infer<typeof modelSwitchModeSchema>;
 
 export const modelSwitchConfigPatchSchema = /* @__PURE__ */ z.object({
   default_mode: modelSwitchModeSchema.optional(),
   confirm: z.boolean().optional(),
+  overflow_mode: modelSwitchOverflowModeSchema.optional(),
+  effort_mismatch: effortMismatchPolicySchema.optional(),
+  alias_switch_mode: modelSwitchModeSchema.optional(),
+  alias_confirm: z.boolean().optional(),
   rules: modelSwitchRulesSchema.optional(),
 }).strict();
 

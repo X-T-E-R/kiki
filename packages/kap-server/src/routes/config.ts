@@ -18,6 +18,12 @@ import { agentExecutorOverridesFromToml, agentExecutorOverridesToToml } from '@k
 import { agentExecutorsToToml } from '@kiki/agent-core-v2/app/agentExecutor/configSection';
 import { AGENT_EXECUTOR_INSTANCES_SECTION } from '@kiki/agent-core-v2/app/agentExecutor/executorInstances';
 import { MODEL_SWITCH_SECTION, modelSwitchPreferencesToToml } from '@kiki/agent-core-v2/app/modelSwitchPreferences/configSection';
+import {
+  MODEL_ALIASES_SECTION,
+  MODEL_ROUTING_SCRIPTS_SECTION,
+  modelAliasesToToml,
+  modelRoutingScriptsToToml,
+} from '@kiki/agent-core-v2/app/modelAliases/configSection';
 import { describeDecisionSource } from '@kiki/agent-core-v2/kosong/model/decision';
 import {
   decisionSourceSchema,
@@ -547,6 +553,10 @@ function toConfigResponse(resolved: Record<string, unknown>, config?: IConfigSer
         .map(([id, instance]) => [id, publicExecutorInstance(instance as ExecutorInstanceConfig)]));
     } else if (domain === MODEL_SWITCH_SECTION) {
       wire['model_switch'] = modelSwitchPreferencesToToml(value, {});
+    } else if (domain === MODEL_ALIASES_SECTION) {
+      wire['model_aliases'] = modelAliasesToToml(value, {});
+    } else if (domain === MODEL_ROUTING_SCRIPTS_SECTION) {
+      wire['model_routing_scripts'] = modelRoutingScriptsToToml(value, {});
     } else if (domain === REQUEST_IDENTITY_SECTION) {
       wire['request_identity'] = requestIdentityToWire(value as RequestIdentityPolicy);
     } else if (domain === REQUEST_COMPRESSION_SECTION) {
@@ -663,7 +673,7 @@ function nonEmpty(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-const MAP_VALUED_CONFIG_KEYS = new Set(['providers', 'models', 'decision', 'experimental', 'raw', 'agent_executor_overrides', 'env', 'tts_options', 'tool_arg_matches', 'toolArgMatches']);
+const MAP_VALUED_CONFIG_KEYS = new Set(['providers', 'models', 'model_aliases', 'model_routing_scripts', 'decision', 'experimental', 'raw', 'agent_executor_overrides', 'env', 'tts_options', 'tool_arg_matches', 'toolArgMatches']);
 
 function convertKeysSnakeToCamel(obj: unknown, preserveKeys = false): unknown {
   if (Array.isArray(obj)) {

@@ -8,6 +8,7 @@ import {
   IAuthSummaryService,
   IBootstrapService,
   IConfigService,
+  IModelAliasService,
   IModelService,
   IPluginLlmDirectoryService,
   IProviderService,
@@ -96,7 +97,15 @@ function isStaticApiKeyModelReadyInMemory(
     const providers = accessor.get(IProviderService);
     const candidate = requestedModel ?? models.getDefaultModel();
     if (candidate === undefined || candidate === '') return undefined;
-    const resolvedModelId = models.resolveId(candidate);
+    let effectiveCandidate = candidate;
+    try {
+      const aliases = accessor.get(IModelAliasService);
+      if (aliases.has(candidate)) {
+        const primary = aliases.resolvePrimary(candidate);
+        if (primary !== undefined) effectiveCandidate = primary.concreteModel;
+      }
+    } catch {}
+    const resolvedModelId = models.resolveId(effectiveCandidate);
     if (resolvedModelId === undefined) return undefined;
     if (expected !== undefined && expected.resolvedModelId !== resolvedModelId) return undefined;
     const configured = models.get(resolvedModelId);

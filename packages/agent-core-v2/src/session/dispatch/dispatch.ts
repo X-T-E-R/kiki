@@ -11,6 +11,7 @@ import type { AgentRunHandle, AgentRunRequest } from '#/session/subagent/subagen
 
 export interface DispatchResolvedBinding {
   readonly model?: string;
+  readonly modelBinding?: import('#/agent/profile/profileOps').ProfileModelBinding;
   readonly thinking?: string;
   readonly selection?: BindingSelectionInput;
 }

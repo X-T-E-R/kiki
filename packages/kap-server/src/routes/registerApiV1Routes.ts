@@ -37,6 +37,7 @@ import type { IGuiStoreService } from '../services/guiStore/guiStore';
 import { registerDebugRoutes } from '../transport/registerDebugRoutes';
 import { registerMetaRoute } from './meta';
 import { registerMemoryRoutes } from './memory';
+import { registerModelAliasRoutes } from './modelAliases';
 import { registerModelCatalogRoutes } from './modelCatalog';
 import { registerNbSearchRoutes } from './nbSearch';
 import { registerRequestIdentityRoutes } from './requestIdentity';
@@ -259,6 +260,7 @@ export async function registerApiV1Routes(
       registerNotificationRoutes(apiV1, opts.notifications);
       if (opts.imSessions !== undefined) registerImSessionRoutes(apiV1, opts.imSessions);
       registerModelCatalogRoutes(apiV1, core);
+      registerModelAliasRoutes(apiV1, core);
       const createReceipts = new SessionCreateReceiptStore(core);
       registerSessionsRoutes(
         apiV1,

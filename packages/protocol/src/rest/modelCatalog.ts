@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import { modelAliasCatalogItemSchema } from '../modelAlias';
 import {
   createModelRequestSchema,
   createProviderRequestSchema,
@@ -18,6 +19,7 @@ import {
 
 export const listModelsResponseSchema = /* @__PURE__ */ z.object({
   items: z.array(modelCatalogItemSchema),
+  aliases: z.array(modelAliasCatalogItemSchema).optional(),
 });
 export type ListModelsResponse = z.infer<typeof listModelsResponseSchema>;
 

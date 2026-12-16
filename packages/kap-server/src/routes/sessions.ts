@@ -32,6 +32,7 @@ import type { NegotiatedExecutorCapabilities } from '@kiki/agent-core-v2/app/age
 import { PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET, readPersistedAgentProfileSnapshot } from '@kiki/agent-core-v2/session/agentProfileSnapshot';
 import { ISessionDeliveryService } from '@kiki/agent-core-v2/session/delivery/delivery';
 import { resolveEffectiveSessionModel, resolveModelDisplayName } from '@kiki/agent-core-v2/app/sessionLegacy/sessionModel';
+import { profileModelBindingToWire } from '@kiki/agent-core-v2/agent/profile/profileOps';
 import { loadAgentsMdDetailed } from '@kiki/agent-core-v2/agent/profile/context';
 import { resolveSpaceInheritance } from '@kiki/agent-core-v2/app/bootstrap/spaceInheritance';
 import { ISessionInstructionsProvider } from '@kiki/agent-core-v2/session/sessionInstructions/instructionsProvider';
@@ -2628,6 +2629,7 @@ async function computeColdSessionBindingBase(
     agentConfig: {
       execution: profile?.execution,
       model: binding.model ?? '',
+      model_binding: profileModelBindingToWire(profile?.modelBinding),
       profile: profile?.profileName,
       persona: wirePersona,
       permission_mode: controls?.permissionConfigured ? controls.permissionMode : undefined,
@@ -2836,6 +2838,7 @@ export function resolveSessionFacts(
       : {
           execution: profile.execution,
           model: profile.modelAlias ?? '',
+          model_binding: profileModelBindingToWire(profile.modelBinding),
           profile: profile.profileName,
           persona: persona === undefined
             ? undefined

@@ -21,7 +21,7 @@ const FETCH_TIMEOUT_MS = 30_000;
 const DIRECT_FALLBACK_TIMEOUT_MS = 8_000;
 const MAX_ETAG_LENGTH = 512;
 
-const BLOCKED_CONFIG_SECTIONS = ['hooks', 'agent_executors', 'agent_executor_instances'] as const;
+const BLOCKED_CONFIG_SECTIONS = ['hooks', 'agent_executors', 'agent_executor_instances', 'model_routing_scripts'] as const;
 const ALLOWED_REMOTE_MCP_SECRET_KEYS = new Set(['headers', 'token', 'bearerToken', 'apiKey']);
 
 /** Config unit IDs whose non-empty user values are preserved across remote URL subscriptions. */

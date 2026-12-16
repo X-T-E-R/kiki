@@ -38,6 +38,7 @@ export interface AgentConfigData {
   readonly endpoint?: import('@kiki/protocol').BoundEndpoint;
   driver?: 'external';
   modelAlias?: string;
+  modelBinding?: import('./profileOps').ProfileModelBinding;
   modelCapabilities: ModelCapability;
   profileName?: string;
   profileDefinitionId?: string;
@@ -150,6 +151,7 @@ export type ProfileUpdateData = Partial<{
   personaOverrides: NonNullable<ProfileData['personaOverrides']>;
   promptBase: import('./boundProfile').BoundPromptBase;
   modelAlias: string;
+  modelBinding: import('./profileOps').ProfileModelBinding | null;
   profileName: string;
   thinkingLevel: string;
   thinkingEffortExplicit: boolean;
@@ -176,6 +178,7 @@ export interface ProfileBindingSnapshot {
   readonly persona?: import('@kiki/agent-profiles/personaFile').PersonaSnapshot;
   readonly roomPrompt?: string;
   readonly modelAlias?: string;
+  readonly modelBinding?: import('./profileOps').ProfileModelBinding;
   readonly profileName?: string;
   readonly profileDefinitionId?: string;
   readonly routeId?: string;
@@ -303,6 +306,7 @@ export interface BindAgentInput {
   readonly resolvedProfile?: AgentProfile;
   readonly resolvedRoute?: ResolvedAgentProfileRoute;
   readonly model?: string;
+  readonly modelBinding?: import('./profileOps').ProfileModelBinding;
   readonly thinking?: string | null;
   readonly bindingSelection?: BindingSelectionInput;
   readonly strictThinking?: boolean;
@@ -330,7 +334,13 @@ export interface IAgentProfileService {
   applyPersonaSettings(restoreDefaults?: boolean): Promise<void>;
   /** Runs the optional guard synchronously before committing a prepared model; throwing prevents the commit. */
   setModel(model: string, assertCurrent?: () => void): Promise<ProfileSetModelResult>;
-  prepareModelSwitchBinding(model: string, thinking?: string | null): Promise<PreparedModelSwitchBinding>;
+  prepareModelSwitchBinding(
+    model: string,
+    thinking?: string | null,
+    options?: {
+      readonly resolvedAlias?: import('#/app/modelAliases/modelAlias').ResolvedModelAlias;
+    },
+  ): Promise<PreparedModelSwitchBinding>;
   /**
    * Validates that the model/thinking target of a model switch can be resolved against the
    * current configuration without preparing a binding: unknown or misconfigured models,

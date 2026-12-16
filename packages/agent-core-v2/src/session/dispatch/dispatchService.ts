@@ -49,6 +49,7 @@ import {
   formatUnboundModelHoldMessage,
   readUnboundModelHolds,
 } from '#/app/agentProfileCatalog/unboundModelHolds';
+import { IModelAliasService } from '#/app/modelAliases/modelAlias';
 import { IModelCatalog } from '#/kosong/model/catalog';
 import { IModelService } from '#/kosong/model/model';
 import { resolveThinkingEffortForModel } from '#/kosong/model/thinking';
@@ -72,6 +73,7 @@ import { IRequestIdentityRegistry } from '#/session/requestIdentity/requestIdent
 import { ISessionMetadata } from '#/session/sessionMetadata/sessionMetadata';
 import { ISessionAgentProfileCatalog } from '#/session/sessionAgentProfileCatalog/sessionAgentProfileCatalog';
 import {
+  assertSubagentModelNotDenied,
   AUTO_MODEL_ALIAS,
   canonicalizeSubagentBinding,
   INHERIT_MODEL_ALIAS,
@@ -154,6 +156,7 @@ export class SessionDispatchService implements ISessionDispatchService {
     @IWorkAdmissionService private readonly workAdmission: IWorkAdmissionService,
     @ref(IPluginExtensionPortRegistryReader) private readonly extensions?: LiveRef<IPluginExtensionPortRegistryReader>,
     @ref(IRequestIdentityRegistry) private readonly requestIdentities?: LiveRef<IRequestIdentityRegistry>,
+    @ref(IModelAliasService) private readonly modelAliases?: LiveRef<IModelAliasService>,
   ) {}
 
   private readonly capacity = new DispatchCapacity();
@@ -376,6 +379,7 @@ export class SessionDispatchService implements ISessionDispatchService {
           resolvedProfile,
           resolvedRoute,
           model: binding.model,
+          modelBinding: binding.modelBinding,
           thinking: binding.thinking,
           executorInstance: input.executorInstance === undefined ? advisedInstance : input.executorInstance,
           executorLaunch: input.executorLaunch,
@@ -1210,6 +1214,81 @@ export class SessionDispatchService implements ISessionDispatchService {
       spawnPolicy: target.spawnPolicy,
       profileName: profile.name,
     });
+    const candidateAliasName =
+      filled.modelAlias?.trim() ||
+      selection.route?.lockedModelAlias?.trim() ||
+      profile.modelAlias?.trim() ||
+      this.config.get<SubagentConfig | undefined>(SUBAGENT_SECTION)?.defaultModel?.trim();
+    const aliasService = native ? this.modelAliases?.current : undefined;
+    if (native && candidateAliasName !== undefined && aliasService?.has(candidateAliasName) === true) {
+      const requestedThinking =
+        filled.thinkingEffort ??
+        selection.route?.lockedThinkingEffort ??
+        resolveRoleThinkingDefault(roleConstraints, candidateAliasName, this.models) ??
+        profile.thinkingEffort;
+      const resolvedAlias = aliasService.resolvePrimary(candidateAliasName, {
+        requestedEffort: requestedThinking,
+        effortSource: requestedThinking !== undefined ? 'explicit' : 'target',
+      });
+      if (resolvedAlias !== undefined) {
+        assertSubagentModelNotDenied(this.config, candidateAliasName, this.models);
+        assertSubagentModelNotDenied(this.config, resolvedAlias.concreteModel, this.models);
+        for (const layer of constraintLayers) {
+          const denied = layer.constraints.denyModels ?? [];
+          for (const entry of denied) {
+            const entryCanonical = this.models.resolveId(entry) ?? entry;
+            if (entry === candidateAliasName || entryCanonical === resolvedAlias.concreteModel) {
+              throw new Error2(
+                ErrorCodes.PROFILE_CONSTRAINT_VIOLATION,
+                `Hard constraint ${layer.ruleSource}.deny_models rejects model "${resolvedAlias.concreteModel}".`,
+                { details: { strength: 'hard', ruleSource: `${layer.ruleSource}.deny_models`, model: resolvedAlias.concreteModel } },
+              );
+            }
+          }
+          const allowed = layer.constraints.allowedModels;
+          if (allowed !== undefined && allowed.length > 0 && !allowed.includes('*')) {
+            const permitsAlias = allowed.some((entry) => {
+              const entryCanonical = this.models.resolveId(entry) ?? entry;
+              return entry === candidateAliasName || entryCanonical === resolvedAlias.concreteModel;
+            });
+            if (!permitsAlias) {
+              throw new Error2(
+                ErrorCodes.PROFILE_CONSTRAINT_VIOLATION,
+                `Hard constraint ${layer.ruleSource}.allowed_models rejects model "${candidateAliasName}" (resolved "${resolvedAlias.concreteModel}").`,
+                { details: { strength: 'hard', ruleSource: `${layer.ruleSource}.allowed_models`, model: resolvedAlias.concreteModel } },
+              );
+            }
+          }
+        }
+        const modelSource = input.modelAlias !== undefined ? 'dispatch-explicit' as const
+          : selection.route?.lockedModelAlias !== undefined ? 'route-default' as const
+            : target.lease?.modelAlias !== undefined ? 'caller-lease-default' as const
+              : profile.modelAlias !== undefined ? 'profile-default' as const : 'config-default' as const;
+        const thinkingSource = input.thinkingEffort !== undefined ? 'dispatch-explicit' as const
+          : selection.route?.lockedThinkingEffort !== undefined ? 'route-default' as const
+            : target.lease?.thinkingEffort !== undefined ? 'caller-lease-default' as const
+              : requestedThinking !== undefined ? 'profile-default' as const : 'model-default' as const;
+        return {
+          model: resolvedAlias.concreteModel,
+          modelBinding: {
+            kind: 'alias',
+            ref: resolvedAlias.aliasName,
+            revision: resolvedAlias.revision,
+            requestedEffort: requestedThinking ?? null,
+            effortSource: requestedThinking !== undefined
+              ? 'explicit'
+              : resolvedAlias.targetThinkingEffort !== undefined
+                ? 'target'
+                : 'default',
+          },
+          thinking: resolvedAlias.thinkingEffort,
+          selection: {
+            model: { source: modelSource, requestedValue: candidateAliasName },
+            thinking: { source: thinkingSource, requestedValue: requestedThinking },
+          },
+        };
+      }
+    }
     const resolved = resolveSubagentBinding(
       this.config,
       { ...filled, thinkingEffort: filled.thinkingEffort ?? selection.route?.lockedThinkingEffort },

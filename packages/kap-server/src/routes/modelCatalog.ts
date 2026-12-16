@@ -1,6 +1,7 @@
 import {
   IConfigService,
   IKosongConfigService,
+  IModelAliasService,
   IModelCatalog,
   IModelCatalogMutationService,
   IOAuthService,
@@ -169,7 +170,8 @@ export function registerModelCatalogRoutes(app: RouteHost, core: Scope): void {
     },
     async (req, reply) => {
       const items = await (await loadCatalog(core)).listModels();
-      reply.send(okEnvelope({ items }, req.id));
+      const aliases = core.accessor.get(IModelAliasService).listCatalog();
+      reply.send(okEnvelope({ items, aliases: [...aliases] }, req.id));
     },
   );
   mountRoute(app, listModelsRoute);

@@ -885,6 +885,16 @@ export interface SessionStateSnapshot {
       readonly userLabel?: string;
       readonly model?: string;
       readonly modelName?: string;
+      readonly modelBinding?: {
+        readonly kind: 'alias';
+        readonly ref: string;
+        readonly revision?: string;
+        readonly requestedEffort?: string | null;
+        readonly effortSource?: 'default' | 'explicit' | 'target';
+      } | {
+        readonly kind: 'concrete';
+        readonly ref: string;
+      };
       readonly thinkingEffort?: string;
       readonly thinkingEffortExplicit?: boolean;
       readonly parentSteering?: string | null;
@@ -4890,6 +4900,16 @@ export interface AgentStateSnapshot {
     };
     readonly roomPrompt?: string;
     readonly modelAlias?: string;
+    readonly modelBinding?: {
+      readonly kind: 'alias';
+      readonly ref: string;
+      readonly revision?: string;
+      readonly requestedEffort?: string | null;
+      readonly effortSource?: 'default' | 'explicit' | 'target';
+    } | {
+      readonly kind: 'concrete';
+      readonly ref: string;
+    };
     readonly profileName?: string;
     readonly profileDefinitionId?: string;
     readonly routeId?: string;
@@ -5833,7 +5853,7 @@ export interface AgentStateSnapshot {
         readonly systemPromptMode?: 'inherit' | 'replace' | 'append' | 'prepend';
         readonly prompt: string;
         readonly path: string;
-        readonly source: /* AgentFileSource — packages/agent-profiles/src/agentFileTypes.ts */ 'project' | 'user' | 'extra' | 'plugin' | 'explicit' | 'inherited';
+        readonly source: /* AgentFileSource — packages/agent-profiles/src/agentFileTypes.ts */ 'project' | 'user' | 'extra' | 'explicit' | 'plugin' | 'inherited';
         readonly delegationNotice?: 'off' | 'auto';
       };
       readonly routeDefinition?: /* AgentProfileRouteDefinition — packages/agent-profiles/src/agentProfile.ts */ {
@@ -6666,7 +6686,7 @@ export interface AgentStateSnapshot {
           readonly systemPromptMode?: 'inherit' | 'replace' | 'append' | 'prepend';
           readonly prompt: string;
           readonly path: string;
-          readonly source: /* AgentFileSource — packages/agent-profiles/src/agentFileTypes.ts */ 'project' | 'user' | 'extra' | 'plugin' | 'explicit' | 'inherited';
+          readonly source: /* AgentFileSource — packages/agent-profiles/src/agentFileTypes.ts */ 'project' | 'user' | 'extra' | 'explicit' | 'plugin' | 'inherited';
           readonly delegationNotice?: 'off' | 'auto';
         };
         readonly callerCeiling?: Pick</* ProfileData — packages/agent-core-v2/src/agent/profile/profile.ts */ {
@@ -7260,6 +7280,16 @@ export interface AgentStateSnapshot {
           };
           driver?: 'external';
           modelAlias?: string;
+          modelBinding?: {
+            readonly kind: 'alias';
+            readonly ref: string;
+            readonly revision?: string;
+            readonly requestedEffort?: string | null;
+            readonly effortSource?: 'default' | 'explicit' | 'target';
+          } | {
+            readonly kind: 'concrete';
+            readonly ref: string;
+          };
           modelCapabilities: /* ModelCapability — packages/agent-core-v2/src/kosong/contract/capability.ts */ {
             readonly image_in: boolean;
             readonly video_in: boolean;
@@ -7667,7 +7697,7 @@ export interface AgentStateSnapshot {
             readonly systemPromptMode?: 'inherit' | 'replace' | 'append' | 'prepend';
             readonly prompt: string;
             readonly path: string;
-            readonly source: /* AgentFileSource — packages/agent-profiles/src/agentFileTypes.ts */ 'project' | 'user' | 'extra' | 'plugin' | 'explicit' | 'inherited';
+            readonly source: /* AgentFileSource — packages/agent-profiles/src/agentFileTypes.ts */ 'project' | 'user' | 'extra' | 'explicit' | 'plugin' | 'inherited';
             readonly delegationNotice?: 'off' | 'auto';
           };
           readonly diagnostic?: /* AgentProfileDiagnostic — packages/agent-profiles/src/scopedAgentProfile.ts */ {
@@ -7994,7 +8024,7 @@ export interface AgentStateSnapshot {
           readonly systemPromptMode?: 'inherit' | 'replace' | 'append' | 'prepend';
           readonly prompt: string;
           readonly path: string;
-          readonly source: /* AgentFileSource — packages/agent-profiles/src/agentFileTypes.ts */ 'project' | 'user' | 'extra' | 'plugin' | 'explicit' | 'inherited';
+          readonly source: /* AgentFileSource — packages/agent-profiles/src/agentFileTypes.ts */ 'project' | 'user' | 'extra' | 'explicit' | 'plugin' | 'inherited';
           readonly delegationNotice?: 'off' | 'auto';
         }>>;
         readonly dependencyIndex: Readonly<Record<string, readonly string[]>>;

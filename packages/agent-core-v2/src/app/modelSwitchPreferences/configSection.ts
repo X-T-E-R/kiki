@@ -18,6 +18,10 @@ export const ModelSwitchPreferenceRuleSchema = z.object({
 export const ModelSwitchPreferencesConfigSchema = z.object({
   defaultMode: modelSwitchConfigSchema.shape.default_mode,
   confirm: modelSwitchConfigSchema.shape.confirm,
+  overflowMode: modelSwitchConfigSchema.shape.overflow_mode,
+  effortMismatch: modelSwitchConfigSchema.shape.effort_mismatch,
+  aliasSwitchMode: modelSwitchConfigSchema.shape.alias_switch_mode,
+  aliasConfirm: modelSwitchConfigSchema.shape.alias_confirm,
   rules: z.array(ModelSwitchPreferenceRuleSchema).refine(
     (rules) => new Set(rules.map((rule) => rule.id)).size === rules.length,
     { message: 'Model switch rule IDs must be unique' },

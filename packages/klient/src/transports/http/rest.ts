@@ -1035,6 +1035,22 @@ export function createHttpRestFacade(transport: HttpRestTransport, validator?: H
       ),
     },
 
+    modelAliases: {
+      list: () => transport.json('/model-aliases'),
+      get: (aliasName: string) => transport.json(`/model-aliases/${encodeURIComponent(aliasName)}`),
+      create: (input) => transport.json('/model-aliases', { method: 'POST', body: input }),
+      update: (aliasName: string, input) => transport.json(`/model-aliases/${encodeURIComponent(aliasName)}`, { method: 'PATCH', body: input }),
+      remove: (aliasName: string) => transport.json(`/model-aliases/${encodeURIComponent(aliasName)}`, { method: 'DELETE' }),
+    },
+
+    modelRoutingScripts: {
+      list: () => transport.json('/model-routing-scripts'),
+      get: (scriptId: string) => transport.json(`/model-routing-scripts/${encodeURIComponent(scriptId)}`),
+      create: (input) => transport.json('/model-routing-scripts', { method: 'POST', body: input }),
+      update: (scriptId: string, input) => transport.json(`/model-routing-scripts/${encodeURIComponent(scriptId)}`, { method: 'PATCH', body: input }),
+      remove: (scriptId: string) => transport.json(`/model-routing-scripts/${encodeURIComponent(scriptId)}`, { method: 'DELETE' }),
+    },
+
     auth: {
       summary: () => transport.json<AuthSummary>('/auth'),
     },

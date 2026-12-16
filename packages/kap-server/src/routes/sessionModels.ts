@@ -22,6 +22,7 @@ import {
   type Scope,
 } from '@kiki/agent-core-v2';
 import { resolveMainThinkingCandidate } from '@kiki/agent-core-v2/agent/profile/mainModelCandidate';
+import { profileModelBindingToWire, type ProfileModelBinding } from '@kiki/agent-core-v2/agent/profile/profileOps';
 import { resolveProfileThinkingDefault } from '@kiki/agent-core-v2/app/agentProfileCatalog/modelProfileOverlay';
 import { THINKING_SECTION } from '@kiki/agent-core-v2/app/kosongConfig/configSection';
 import { IPersonaStore } from '@kiki/agent-core-v2/app/persona/personaStore';
@@ -218,6 +219,7 @@ async function resolveSessionModels(
   let frozenProfile = false;
   let explicitThinkingLevel: string | undefined;
   let personaThinking: string | undefined;
+  let modelBinding: ProfileModelBinding | undefined;
 
   if (live === undefined) {
     if (manager.isEphemeral(sessionId)) {
@@ -239,6 +241,7 @@ async function resolveSessionModels(
       { inlineByteBudget: PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET, skipRequestAndMcp: true },
     );
     externallyDriven = snapshot?.driver === 'external' || (saved !== undefined && isExternalClientMain(saved, MAIN_AGENT_ID));
+    modelBinding = snapshot?.modelBinding;
     const workspaceRoot =
       saved?.worktree?.sourceRoot ??
       summary.worktree?.sourceRoot ??
@@ -312,6 +315,7 @@ async function resolveSessionModels(
     await catalog.ready;
     const liveMeta = await live.accessor.get(ISessionMetadata).read();
     const mainData = main?.accessor.get(IAgentProfileService).data();
+    modelBinding = mainData?.modelBinding;
     externallyDriven = mainData?.driver === 'external' || isExternalClientMain(liveMeta, MAIN_AGENT_ID);
     if (externallyDriven) {
       executorId = mainData?.executorId ?? liveMeta.agents?.[MAIN_AGENT_ID]?.executor ?? 'native';
@@ -446,6 +450,7 @@ async function resolveSessionModels(
     current: {
       model: currentModel,
       model_name: currentModelName,
+      model_binding: profileModelBindingToWire(modelBinding),
       thinking,
       thinking_effort: thinkingEffort,
       permission_mode: permissionMode,

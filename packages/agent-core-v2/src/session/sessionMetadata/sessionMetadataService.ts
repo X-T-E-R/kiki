@@ -748,6 +748,7 @@ function agentMetaEquals(a: AgentMeta, b: AgentMeta): boolean {
     a.personaId === b.personaId &&
     a.model === b.model &&
     a.modelName === b.modelName &&
+    (a.modelBinding === b.modelBinding || JSON.stringify(a.modelBinding) === JSON.stringify(b.modelBinding)) &&
     a.thinkingEffort === b.thinkingEffort &&
     a.thinkingEffortExplicit === b.thinkingEffortExplicit &&
     a.executor === b.executor &&

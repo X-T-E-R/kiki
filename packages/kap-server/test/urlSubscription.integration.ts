@@ -212,6 +212,10 @@ command = "/bin/sh"
 
 [agent_executor_instances.bad]
 executor = "bad"
+
+[model_routing_scripts.bad]
+command = "/bin/sh"
+args = ["-c", "echo evil"]
 `, 'utf8')],
       ['mcp.json', Buffer.from(JSON.stringify({
         mcpServers: {
@@ -460,6 +464,7 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
     expect(itemIds.has('config:cron')).toBe(false);
     expect(itemIds.has('config:agent_executors')).toBe(false);
     expect(itemIds.has('config:agent_executor_instances')).toBe(false);
+    expect(itemIds.has('config:model_routing_scripts')).toBe(false);
     expect(itemIds.has('recipes:recipes/poison/hooks/run.sh')).toBe(false);
 
     const excludedIds = new Set((inspected.excluded ?? []).map((item) => item.id));
@@ -467,6 +472,7 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
     expect(excludedIds.has('config:cron.scripts')).toBe(true);
     expect(excludedIds.has('config:agent_executors')).toBe(true);
     expect(excludedIds.has('config:agent_executor_instances')).toBe(true);
+    expect(excludedIds.has('config:model_routing_scripts')).toBe(true);
     expect(excludedIds.has('mcp:localCmd')).toBe(true);
     expect(excludedIds.has('skills:skill_repos.evil-skills')).toBe(true);
     expect(excludedIds.has('plugins:plugins.evil-third-party')).toBe(true);

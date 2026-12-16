@@ -12,6 +12,9 @@ import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentLoopService } from '#/agent/loop/loop';
 import { IAgentProfileService, type PreparedModelSwitchBinding } from '#/agent/profile/profile';
 import { resolveAgentEffectiveTrustTier } from '#/agent/profile/trustTier';
+import { IConfigService } from '#/app/config/config';
+import { IModelAliasService } from '#/app/modelAliases/modelAlias';
+import { MODEL_SWITCH_SECTION, type ModelSwitchPreferencesConfig } from '#/app/modelSwitchPreferences/configSection';
 import { IModelService } from '#/kosong/model/model';
 import { IProviderService } from '#/kosong/provider/provider';
 import { isUntrustedTrustTier, UNTRUSTED_MODEL_SWITCH_NOTICE } from '#/kosong/provider/trustTier';
@@ -39,7 +42,7 @@ import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import { ISessionMetadata, type AgentMeta } from '#/session/sessionMetadata/sessionMetadata';
 import { directChildAgents } from '#/session/agentCollaboration/directChildren';
 import { ErrorCodes, Error2, isError2 } from '#/errors';
-import { IAgentModelSwitchService, type ModelSwitchInput, type ModelSwitchExecuteOptions, type ModelSwitchReceipt } from './modelSwitch';
+import { IAgentModelSwitchService, type ModelSwitchInput, type ModelSwitchExecuteOptions, type ModelSwitchMode, type ModelSwitchReceipt } from './modelSwitch';
 import { AgentModelSwitch, modelSwitchCompletionsKey, modelSwitchContinuityKey } from './modelSwitchOps';
 import { buildFreshPackage, type FreshPackageInput } from './freshPackage';
 
@@ -83,6 +86,8 @@ export class AgentModelSwitchService extends Disposable implements IAgentModelSw
     @ref(IModelService) private readonly models?: LiveRef<IModelService>,
     @ref(IProviderService) private readonly providers?: LiveRef<IProviderService>,
     @ref(IAgentLifecycleService) private readonly lifecycle?: LiveRef<IAgentLifecycleService>,
+    @ref(IConfigService) private readonly config?: LiveRef<IConfigService>,
+    @ref(IModelAliasService) private readonly modelAliases?: LiveRef<IModelAliasService>,
   ) {
     super();
     this.states.contributeState(modelSwitchCompletionsKey);
@@ -148,18 +153,53 @@ export class AgentModelSwitchService extends Disposable implements IAgentModelSw
       this.changes.fire(active.receipt);
       const maxContextTokens = binding.maxContextTokens;
       const reservedTokens = binding.reservedTokens;
-      if (active.input.mode !== 'direct' && (maxContextTokens === undefined || reservedTokens === undefined)) {
+      let effectiveMode: ModelSwitchMode = active.input.mode;
+      if (effectiveMode !== 'direct' && (maxContextTokens === undefined || reservedTokens === undefined)) {
         throw new Error2(ErrorCodes.REQUEST_INVALID, 'This executor does not support rebuilding a model switch context window.');
       }
       let overhead = 0;
       let budget = 0;
-      if (active.input.mode !== 'direct' && maxContextTokens !== undefined && reservedTokens !== undefined) {
-        overhead = this.tokens.requestSize({ systemPrompt: binding.config.systemPrompt ?? this.profile.getSystemPrompt(),
-          tools: this.toolSelect.shapeTools(this.tools.list()).filter((tool) => tool.deferred !== true).map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters ?? {} })), messages: [] });
-        budget = maxContextTokens - reservedTokens - overhead;
-        if (budget <= 0) throw new Error2(ErrorCodes.CONTEXT_OVERFLOW, 'The target model cannot fit its system prompt, tools and reserved output space.');
+      if (maxContextTokens !== undefined && reservedTokens !== undefined) {
+        const computeOverhead = (): number =>
+          this.tokens.requestSize({
+            systemPrompt: binding.config.systemPrompt ?? this.profile.getSystemPrompt(),
+            tools: this.toolSelect
+              .shapeTools(this.tools.list())
+              .filter((tool) => tool.deferred !== true)
+              .map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters ?? {} })),
+            messages: [],
+          });
+        if (effectiveMode === 'direct' && history.length > 0) {
+          overhead = computeOverhead();
+          const currentTokens = Math.max(this.tokens.get().size, overhead + this.tokens.estimateMessages(history));
+          if (currentTokens + reservedTokens > maxContextTokens) {
+            const aliasBinding = binding.config.modelBinding;
+            const aliasOverflow =
+              aliasBinding?.kind === 'alias'
+                ? this.modelAliases?.current?.get(aliasBinding.ref)?.overflowMode
+                : undefined;
+            const globalOverflow =
+              this.config?.current?.get<ModelSwitchPreferencesConfig>(MODEL_SWITCH_SECTION)?.overflowMode;
+            effectiveMode = options.overflowMode ?? aliasOverflow ?? globalOverflow ?? 'compact';
+            active.receipt = { ...active.receipt, mode: effectiveMode };
+            this.changes.fire(active.receipt);
+            this.log.info('Direct model switch exceeds target context capacity; upgrading switch mode', {
+              fromModel: active.receipt.fromModel,
+              toModel: binding.model,
+              currentTokens,
+              reservedTokens,
+              maxContextTokens,
+              upgradedMode: effectiveMode,
+            });
+          }
+        }
+        if (effectiveMode !== 'direct') {
+          if (overhead === 0) overhead = computeOverhead();
+          budget = maxContextTokens - reservedTokens - overhead;
+          if (budget <= 0) throw new Error2(ErrorCodes.CONTEXT_OVERFLOW, 'The target model cannot fit its system prompt, tools and reserved output space.');
+        }
       }
-      const summary = active.input.mode === 'compact'
+      const summary = effectiveMode === 'compact'
         ? typeof this.compaction.prepareSummary === 'function'
           ? await this.compaction.prepareSummary({
               authorizedHistory: history,
@@ -178,15 +218,15 @@ export class AgentModelSwitchService extends Disposable implements IAgentModelSw
       signal.throwIfAborted();
       let messages: readonly ContextMessage[] | undefined;
       let contextTokens: number | undefined;
-      if (active.input.mode !== 'direct' && maxContextTokens !== undefined && reservedTokens !== undefined) {
+      if (effectiveMode !== 'direct' && maxContextTokens !== undefined && reservedTokens !== undefined) {
         const summaryText = summary === undefined ? '' : buildCompactionSummaryText(summary);
         const state = await this.readPackageState(history, oldEpoch, budget - this.tokens.estimateText(summaryText));
         const empty = history.length === 0 && !state.notes && state.todos.length === 0 && state.goal === undefined
           && !state.taskDescription && !state.children?.length && !state.tasks?.length;
-        const fresh = empty ? [] : buildFreshPackage({ ...state, includeLatestHumanInput: active.input.mode === 'fresh' });
+        const fresh = empty ? [] : buildFreshPackage({ ...state, includeLatestHumanInput: effectiveMode === 'fresh' });
         if (empty) {
           messages = [];
-        } else if (active.input.mode === 'compact') {
+        } else if (effectiveMode === 'compact') {
           const text = [summaryText, this.textOf(fresh)].filter(Boolean).join('\n\n');
           const remaining = Math.max(0, budget - this.tokens.estimateText(text) - 64);
           messages = buildContextCompactionShape(history, { summary: text, contextSummary: text,
@@ -214,11 +254,11 @@ export class AgentModelSwitchService extends Disposable implements IAgentModelSw
         lifecycle: this.lifecycle?.current,
         metadata: this.metadata,
       });
-      const notice = active.input.mode === 'direct' && history.length > 0 && isUntrustedTrustTier(targetTier)
+      const notice = effectiveMode === 'direct' && history.length > 0 && isUntrustedTrustTier(targetTier)
         ? UNTRUSTED_MODEL_SWITCH_NOTICE
         : undefined;
       active.event = new AgentModelSwitch({ operationId: active.input.operationId, input: active.input, agentId: this.scope.agentId,
-        fromModel: active.receipt.fromModel, toModel: binding.model, thinking: binding.thinking, mode: active.input.mode,
+        fromModel: active.receipt.fromModel, toModel: binding.model, thinking: binding.thinking, mode: effectiveMode,
         config: binding.config, contextRevision: revision, oldEpoch, newEpoch: messages === undefined ? oldEpoch : oldEpoch + 1,
         summaryGenerated: summary !== undefined, context: messages, contextTokens, previousMessageCount: history.length, notice });
       if (!AgentModelSwitch.schema.safeParse(active.event.serialize()).success) {

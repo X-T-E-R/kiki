@@ -278,6 +278,7 @@ interface ModelConfigForConfig {
   readonly defaultEffort?: string;
   readonly autoCompact?: ModelsSection[string]['autoCompact'];
   readonly contextStrategy?: ModelsSection[string]['contextStrategy'];
+  readonly switchMode?: ModelsSection[string]['switchMode'];
   readonly parameters?: GenerationParameters;
   readonly usage?: ModelUsagePolicy;
   readonly cognition?: CognitionConfig;

@@ -25,7 +25,10 @@ const modelSwitchSchema = z.object({
   notice: z.string().optional(),
 }).superRefine((event, ctx) => {
   const direct = event.mode === 'direct';
-  if (event.input.operationId !== event.operationId || event.input.mode !== event.mode
+  const modeMatches =
+    event.input.mode === event.mode ||
+    (event.input.mode === 'direct' && (event.mode === 'compact' || event.mode === 'fresh'));
+  if (event.input.operationId !== event.operationId || !modeMatches
     || event.config?.modelAlias !== event.toModel
     || (event.config?.thinkingEffort ?? event.config?.thinkingLevel) !== event.thinking
     || event.newEpoch !== event.oldEpoch + (direct ? 0 : 1)

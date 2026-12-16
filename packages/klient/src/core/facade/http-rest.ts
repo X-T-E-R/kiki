@@ -876,6 +876,22 @@ export interface HttpRestFacade {
     dismissRecommendation(id: string): Promise<{ readonly ok: true }>;
   };
 
+  readonly modelAliases: {
+    list(): Promise<import('@kiki/protocol').ListModelAliasesResponse>;
+    get(aliasName: string): Promise<import('@kiki/protocol').ModelAliasCatalogItem>;
+    create(input: import('@kiki/protocol').CreateModelAliasRequest): Promise<import('@kiki/protocol').ModelAliasEntity>;
+    update(aliasName: string, input: import('@kiki/protocol').PatchModelAliasRequest): Promise<import('@kiki/protocol').ModelAliasEntity>;
+    remove(aliasName: string): Promise<import('@kiki/protocol').DeleteModelAliasResponse>;
+  };
+
+  readonly modelRoutingScripts: {
+    list(): Promise<import('@kiki/protocol').ListModelRoutingScriptsResponse>;
+    get(scriptId: string): Promise<import('@kiki/protocol').ModelRoutingScriptEntity>;
+    create(input: import('@kiki/protocol').CreateModelRoutingScriptRequest): Promise<import('@kiki/protocol').ModelRoutingScriptEntity>;
+    update(scriptId: string, input: import('@kiki/protocol').PatchModelRoutingScriptRequest): Promise<import('@kiki/protocol').ModelRoutingScriptEntity>;
+    remove(scriptId: string): Promise<import('@kiki/protocol').DeleteModelRoutingScriptResponse>;
+  };
+
   readonly auth: {
     summary(): Promise<AuthSummary>;
   };

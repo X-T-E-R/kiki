@@ -59,6 +59,8 @@ import {
   type ServiceTier,
   type ThinkingEffort,
 } from '#/kosong/contract/provider';
+import { IModelAliasService, type ResolvedModelAlias } from '#/app/modelAliases/modelAlias';
+import { MODEL_SWITCH_SECTION, type ModelSwitchPreferencesConfig } from '#/app/modelSwitchPreferences/configSection';
 import { IModelCatalog, type Model } from '#/kosong/model/catalog';
 import { modelWithUsage } from '#/kosong/model/parameters';
 import { IModelService } from '#/kosong/model/model';
@@ -72,6 +74,7 @@ import {
   normalizeRequestedThinkingEffort,
   resolveForcedThinkingEffort,
   resolveThinkingEffortForModel,
+  resolveThinkingEffortNearestForModel,
   resolveThinkingKeep,
   requiresStrictThinkingValidation,
   type ThinkingConfig,
@@ -416,6 +419,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     @ref(IAgentLifecycleService) private readonly lifecycleRef?: LiveRef<IAgentLifecycleService>,
     @ref(IOptionalCapabilityPolicy) private readonly optionalCapabilityRef?: LiveRef<IOptionalCapabilityPolicy>,
     @ref(IAgentContextMemoryService) private readonly contextMemoryRef?: LiveRef<IAgentContextMemoryService>,
+    @ref(IModelAliasService) private readonly modelAliasesRef?: LiveRef<IModelAliasService>,
   ) {
     super();
     this.delegationPosition = resolveDelegationPosition(
@@ -602,6 +606,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       persona,
       roomPrompt: snapshot.roomPrompt,
       modelAlias: snapshot.modelAlias,
+      modelBinding: snapshot.modelBinding,
       profileName: snapshot.profileName,
       profileDefinitionId: snapshot.profileDefinitionId,
       routeId: snapshot.routeId,
@@ -860,7 +865,11 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
         `model and thinking effort are required to bind profile "${selection.baseProfile.name}" (no default model configured). Provide both model and thinking, or configure a model with a resolvable default effort.`,
       );
     }
-    const alias = this.resolveModelId(requestedAlias);
+    const requestedInputThinking = typeof input.thinking === 'string' ? input.thinking : undefined;
+    const resolvedAlias = endpoint === undefined
+      ? this.resolveVirtualAlias(requestedAlias, requestedInputThinking, requestedInputThinking !== undefined ? 'explicit' : 'target')
+      : undefined;
+    const alias = resolvedAlias !== undefined ? resolvedAlias.concreteModel : this.resolveModelId(requestedAlias);
     const recipe = await this.selectedRecipe(alias, (profile.executor ?? 'native') !== 'native', profile);
     let model: Model;
     try {
@@ -873,8 +882,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
         { details: { route: selection.route!.id, modelAlias: routeModelAlias }, cause: error },
       );
     }
-    const requestedInputThinking = typeof input.thinking === 'string' ? input.thinking : undefined;
-    if (requestedInputThinking !== undefined) {
+    if (resolvedAlias === undefined && requestedInputThinking !== undefined) {
       this.assertThinkingEffortSupported(requestedInputThinking, model, alias);
     }
     const requestedThinking = resolveMainThinkingCandidate({
@@ -883,7 +891,20 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       routeLockedThinking: selection.route?.lockedThinkingEffort,
       profileThinking: resolveProfileThinkingDefault(profile, alias, (id) => this.models.resolveId(id)),
     });
-    const thinkingLevel = endpoint === undefined ? this.resolveThinkingEffort(requestedThinking, model, true) : endpointThinking(endpoint, requestedInputThinking, selection.profile.thinkingEffort);
+    const aliasEffortMismatch =
+      resolvedAlias?.effortMismatch ??
+      this.config.get<ModelSwitchPreferencesConfig>(MODEL_SWITCH_SECTION)?.effortMismatch ??
+      'nearest';
+    const thinkingLevel = endpoint !== undefined
+      ? endpointThinking(endpoint, requestedInputThinking, selection.profile.thinkingEffort)
+      : resolvedAlias !== undefined
+        ? resolveThinkingEffortNearestForModel(
+            requestedThinking ?? resolvedAlias.targetThinkingEffort,
+            model,
+            undefined,
+            aliasEffortMismatch,
+          )
+        : this.resolveThinkingEffort(requestedThinking, model, true);
     if (endpoint !== undefined) assertEndpointConstraints(endpoint, thinkingLevel, this.config, [baseProfile, input.lease, input.spawnPolicy]);
     if (delegationPosition !== 'main') {
       assertSubagentModelNotDenied(this.config, alias, this.models);
@@ -1075,7 +1096,11 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
         `model and thinking effort are required to bind profile "${selection.baseProfile.name}" (no default model configured). Provide both model and thinking, or configure a model with a resolvable default effort.`,
       );
     }
-    const alias = this.resolveModelId(requestedAlias);
+    const requestedInputThinking = typeof input.thinking === 'string' ? input.thinking : undefined;
+    const resolvedAlias = endpoint === undefined
+      ? this.resolveVirtualAlias(requestedAlias, requestedInputThinking, requestedInputThinking !== undefined ? 'explicit' : 'target')
+      : undefined;
+    const alias = resolvedAlias !== undefined ? resolvedAlias.concreteModel : this.resolveModelId(requestedAlias);
     this.delegationPosition = input.delegationPosition ?? await this.resolveCurrentDelegationPosition();
     this.delegationPositionResolved = true;
     const recipe = await this.selectedRecipe(alias, (profile.executor ?? 'native') !== 'native', profile);
@@ -1091,8 +1116,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       );
     }
 
-    const requestedInputThinking = typeof input.thinking === 'string' ? input.thinking : undefined;
-    if (requestedInputThinking !== undefined) {
+    if (resolvedAlias === undefined && requestedInputThinking !== undefined) {
       this.assertThinkingEffortSupported(requestedInputThinking, model, alias);
     }
 
@@ -1127,7 +1151,20 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       routeLockedThinking: selection.route?.lockedThinkingEffort,
       profileThinking: resolveProfileThinkingDefault(profile, alias, (id) => this.models.resolveId(id)),
     });
-    const thinkingLevel = endpoint === undefined ? this.resolveThinkingEffort(requestedThinking, model, true) : endpointThinking(endpoint, requestedInputThinking, selection.profile.thinkingEffort);
+    const aliasEffortMismatch =
+      resolvedAlias?.effortMismatch ??
+      this.config.get<ModelSwitchPreferencesConfig>(MODEL_SWITCH_SECTION)?.effortMismatch ??
+      'nearest';
+    const thinkingLevel = endpoint !== undefined
+      ? endpointThinking(endpoint, requestedInputThinking, selection.profile.thinkingEffort)
+      : resolvedAlias !== undefined
+        ? resolveThinkingEffortNearestForModel(
+            requestedThinking ?? resolvedAlias.targetThinkingEffort,
+            model,
+            undefined,
+            aliasEffortMismatch,
+          )
+        : this.resolveThinkingEffort(requestedThinking, model, true);
     if (endpoint !== undefined) assertEndpointConstraints(endpoint, thinkingLevel, this.config, [baseProfile, input.lease, input.spawnPolicy]);
     const normalizedRequestedThinking = requestedThinking === undefined
       ? undefined
@@ -1205,6 +1242,21 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       persona,
       roomPrompt: input.roomPrompt ?? this.profileState.roomPrompt,
       modelAlias: alias,
+      modelBinding: input.modelBinding ?? (
+        resolvedAlias !== undefined
+          ? {
+              kind: 'alias',
+              ref: resolvedAlias.aliasName,
+              revision: resolvedAlias.revision,
+              requestedEffort: requestedThinking ?? null,
+              effortSource: requestedThinking !== undefined
+                ? 'explicit'
+                : resolvedAlias.targetThinkingEffort !== undefined
+                  ? 'target'
+                  : 'default',
+            }
+          : { kind: 'concrete', ref: alias }
+      ),
       profileName: selection.baseProfile.name,
       profileDefinitionId: selection.baseProfile.definitionId,
       routeId: selection.route?.id,
@@ -1715,6 +1767,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       const next: AgentMeta = {
         ...current, endpoint: binding.endpoint, execution: binding.execution, personaId: binding.personaId, model: binding.modelAlias,
         modelName: this.getModelDisplayName(),
+        modelBinding: binding.modelBinding,
         thinkingEffort: binding.thinkingLevel,
         thinkingEffortExplicit: binding.thinkingEffortExplicit, parentSteering,
         executor, executorProtocol: binding.executorProtocol,
@@ -2134,13 +2187,32 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     assertNativeToolOverride(previous.executorId, input.toolOverride);
     const toolOverride = mergeToolBindingOverride(previousState.toolOverride, input.toolOverride);
     const requestedModel = input.endpoint === undefined ? input.modelAlias ?? previous.modelAlias : adhocEndpointModelId(input.endpoint);
-    const canonical = requestedModel === undefined || this.isExternalExecutor ? requestedModel : this.resolveModelId(requestedModel);
+    const resolvedResumeAlias = input.endpoint === undefined && !this.isExternalExecutor && input.modelAlias !== undefined
+      ? this.resolveVirtualAlias(input.modelAlias, input.thinkingEffort, input.thinkingEffort !== undefined ? 'explicit' : 'target')
+      : undefined;
+    const canonical = resolvedResumeAlias !== undefined
+      ? resolvedResumeAlias.concreteModel
+      : requestedModel === undefined || this.isExternalExecutor ? requestedModel : this.resolveModelId(requestedModel);
     if (canonical === undefined) throw new Error2(ErrorCodes.MODEL_NOT_CONFIGURED, 'The resumed agent has no bound model.');
     const recipe = canonical !== undefined && canonical !== previous.modelAlias ? await this.selectedRecipe(canonical, this.isExternalExecutor, currentRoleProfile) : undefined;
     const effectiveModel = input.endpoint !== undefined ? materializeAdhocModel(input.endpoint, this.endpointVault) : canonical === undefined || this.isExternalExecutor ? undefined : this.resolveUsageModel(canonical, canonical === previous.modelAlias ? undefined : recipe ?? null);
+    const resumeEffortMismatch =
+      resolvedResumeAlias?.effortMismatch ??
+      this.config.get<ModelSwitchPreferencesConfig>(MODEL_SWITCH_SECTION)?.effortMismatch ??
+      'nearest';
     const validated = this.requireValidBinding(this.isExternalExecutor ? this.validateBinding({ modelAlias: input.modelAlias, thinkingEffort: input.thinkingEffort }) : {
-      ok: true, binding: { modelAlias: canonical, thinkingEffort: input.thinkingEffort ?? (canonical !== previous.modelAlias
-        ? this.resolveThinkingEffort(resolveProfileThinkingDefault(currentRoleProfile, canonical, (id) => this.models.resolveId(id)), effectiveModel, true) : previous.thinkingLevel) },
+      ok: true, binding: {
+        modelAlias: canonical,
+        thinkingEffort: resolvedResumeAlias !== undefined
+          ? resolveThinkingEffortNearestForModel(
+              input.thinkingEffort ?? resolveProfileThinkingDefault(currentRoleProfile, canonical, (id) => this.models.resolveId(id)) ?? resolvedResumeAlias.targetThinkingEffort,
+              effectiveModel,
+              undefined,
+              resumeEffortMismatch,
+            )
+          : input.thinkingEffort ?? (canonical !== previous.modelAlias
+              ? this.resolveThinkingEffort(resolveProfileThinkingDefault(currentRoleProfile, canonical, (id) => this.models.resolveId(id)), effectiveModel, true) : previous.thinkingLevel),
+      },
     });
     const model = validated.modelAlias;
     if (model === undefined) throw new Error2(ErrorCodes.MODEL_NOT_CONFIGURED, 'The resumed agent has no bound model.');
@@ -2346,9 +2418,26 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       },
       schedule: scheduledExecutor.schedule,
     };
+    const nextResumeModelBinding = resolvedResumeAlias !== undefined
+      ? {
+          kind: 'alias' as const,
+          ref: resolvedResumeAlias.aliasName,
+          revision: resolvedResumeAlias.revision,
+          requestedEffort: input.thinkingEffort ?? null,
+          effortSource: input.thinkingEffort !== undefined
+            ? ('explicit' as const)
+            : resolvedResumeAlias.targetThinkingEffort !== undefined
+              ? ('target' as const)
+              : ('default' as const),
+        }
+      : input.modelAlias !== undefined
+        ? { kind: 'concrete' as const, ref: model }
+        : undefined;
     const config = this.resolveConfigPayload({
       endpoint: input.endpoint,
-      modelAlias: model, thinkingLevel: thinking,
+      modelAlias: model,
+      ...(nextResumeModelBinding !== undefined ? { modelBinding: nextResumeModelBinding } : {}),
+      thinkingLevel: thinking,
       thinkingEffortExplicit: input.thinkingEffort === undefined ? previous.thinkingEffortExplicit : true,
       thinkingEffortAdjusted, bindingAdvisories,
       allowParentNotify, systemPrompt, environmentDisclosure, promptBase: nextPromptBase,
@@ -2398,14 +2487,19 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     await this.catalog.ready;
     await this.ensureDelegationPosition();
     if (this.isExternalExecutor) return;
-    const model = this.resolveModelId(alias);
+    const resolvedAlias = this.resolveVirtualAlias(alias, requestedThinking, typeof requestedThinking === 'string' ? 'explicit' : 'target');
+    const model = resolvedAlias !== undefined ? resolvedAlias.concreteModel : this.resolveModelId(alias);
     const recipe = await this.selectedRecipe(model, false, this.resolveCurrentRoleProfile());
     const record = this.resolveUsageModel(model, recipe ?? null);
     if (this.delegationPosition !== 'main') assertSubagentModelNotDenied(this.config, model, this.models);
-    if (typeof requestedThinking === 'string') this.assertThinkingEffortSupported(requestedThinking, record, model);
+    if (resolvedAlias === undefined && typeof requestedThinking === 'string') this.assertThinkingEffortSupported(requestedThinking, record, model);
   }
 
-  async prepareModelSwitchBinding(alias: string, requestedThinking?: string | null): Promise<import('./profile').PreparedModelSwitchBinding> {
+  async prepareModelSwitchBinding(
+    alias: string,
+    requestedThinking?: string | null,
+    options?: { readonly resolvedAlias?: ResolvedModelAlias },
+  ): Promise<import('./profile').PreparedModelSwitchBinding> {
     await this.catalog.ready;
     await this.ensureDelegationPosition();
     if (this.isExternalExecutor) {
@@ -2413,24 +2507,76 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     }
     const previous = this.profileState;
     const currentRoleProfile = this.resolveCurrentRoleProfile();
-    const model = this.resolveModelId(alias);
+    const resolvedAlias =
+      options?.resolvedAlias ??
+      this.resolveVirtualAlias(alias, requestedThinking, typeof requestedThinking === 'string' ? 'explicit' : 'target');
+    const model = resolvedAlias !== undefined ? resolvedAlias.concreteModel : this.resolveModelId(alias);
     const recipe = await this.selectedRecipe(model, false, currentRoleProfile);
     const record = this.resolveUsageModel(model, recipe ?? null);
     if (this.delegationPosition !== 'main') assertSubagentModelNotDenied(this.config, model, this.models);
-    const resetThinking = requestedThinking === null || requestedThinking === undefined && model !== previous.modelAlias;
-    const defaultThinking = resetThinking ? resolveMainThinkingCandidate({
-      personaThinking: this.currentPersona?.definition.thinkingEffort,
-      routeLockedThinking: previous.lockedThinkingEffort,
-      profileThinking: resolveProfileThinkingDefault(currentRoleProfile, model, (id) => this.models.resolveId(id)),
-    }) : undefined;
-    const bindingThinking = resetThinking
-      ? defaultThinking ?? derivedBindingThinkingEffort(record, this.config.get<ThinkingConfig>(THINKING_SECTION))
-      : undefined;
-    const thinkingLevel = resetThinking
-      ? this.resolveThinkingEffort(bindingThinking, record, true)
-      : requestedThinking ?? undefined;
-    const config = this.resolveConfigPayload({ modelAlias: model, thinkingLevel,
-      thinkingEffortExplicit: requestedThinking === null ? defaultThinking !== undefined : typeof requestedThinking === 'string' ? true : undefined,
+
+    let nextModelBinding: import('./profileOps').ProfileModelBinding;
+    let thinkingLevel: string | undefined;
+    let resetThinking = false;
+    let defaultThinking: string | undefined;
+    let thinkingExplicitOverride: boolean | undefined;
+
+    if (resolvedAlias !== undefined) {
+      const sameAlias = previous.modelBinding?.kind === 'alias' && previous.modelBinding.ref === resolvedAlias.aliasName;
+      const retainedExplicitEffort =
+        typeof requestedThinking === 'string'
+          ? requestedThinking
+          : requestedThinking === null
+            ? undefined
+            : sameAlias && previous.modelBinding?.kind === 'alias' && previous.modelBinding.effortSource === 'explicit'
+              ? previous.modelBinding.requestedEffort ?? undefined
+              : !sameAlias && model === previous.modelAlias && previous.thinkingEffortExplicit
+                ? previous.thinkingLevel
+                : undefined;
+      defaultThinking = resolveMainThinkingCandidate({
+        personaThinking: this.currentPersona?.definition.thinkingEffort,
+        routeLockedThinking: previous.lockedThinkingEffort,
+        profileThinking: resolveProfileThinkingDefault(currentRoleProfile, model, (id) => this.models.resolveId(id)),
+      });
+      const mismatchPolicy =
+        resolvedAlias.effortMismatch ??
+        this.config.get<ModelSwitchPreferencesConfig>(MODEL_SWITCH_SECTION)?.effortMismatch ??
+        'nearest';
+      const candidateEffort = retainedExplicitEffort ?? defaultThinking ?? resolvedAlias.targetThinkingEffort;
+      thinkingLevel = resolveThinkingEffortNearestForModel(candidateEffort, record, undefined, mismatchPolicy);
+      const effortSource: import('./profileOps').ProfileModelBindingEffortSource =
+        retainedExplicitEffort !== undefined
+          ? 'explicit'
+          : resolvedAlias.targetThinkingEffort !== undefined
+            ? 'target'
+            : 'default';
+      nextModelBinding = {
+        kind: 'alias',
+        ref: resolvedAlias.aliasName,
+        revision: resolvedAlias.revision,
+        requestedEffort: retainedExplicitEffort ?? null,
+        effortSource,
+      };
+      thinkingExplicitOverride = retainedExplicitEffort !== undefined ? true : requestedThinking === null ? defaultThinking !== undefined : undefined;
+    } else {
+      nextModelBinding = { kind: 'concrete', ref: model };
+      resetThinking = requestedThinking === null || requestedThinking === undefined && model !== previous.modelAlias;
+      defaultThinking = resetThinking ? resolveMainThinkingCandidate({
+        personaThinking: this.currentPersona?.definition.thinkingEffort,
+        routeLockedThinking: previous.lockedThinkingEffort,
+        profileThinking: resolveProfileThinkingDefault(currentRoleProfile, model, (id) => this.models.resolveId(id)),
+      }) : undefined;
+      const bindingThinking = resetThinking
+        ? defaultThinking ?? derivedBindingThinkingEffort(record, this.config.get<ThinkingConfig>(THINKING_SECTION))
+        : undefined;
+      thinkingLevel = resetThinking
+        ? this.resolveThinkingEffort(bindingThinking, record, true)
+        : requestedThinking ?? undefined;
+      thinkingExplicitOverride = requestedThinking === null ? defaultThinking !== undefined : typeof requestedThinking === 'string' ? true : undefined;
+    }
+
+    const config = this.resolveConfigPayload({ modelAlias: model, modelBinding: nextModelBinding, thinkingLevel,
+      thinkingEffortExplicit: thinkingExplicitOverride,
       thinkingEffortAdjusted: resetThinking ? false : undefined,
       personaOverrides: previous.personaId === undefined ? undefined : {
         ...previous.personaOverrides, model: alias,
@@ -2444,7 +2590,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       };
     }
     const thinking = config.thinkingEffort ?? this.getEffectiveThinkingLevel();
-    if (typeof requestedThinking === 'string') this.assertThinkingEffortSupported(requestedThinking, record, model);
+    if (resolvedAlias === undefined && typeof requestedThinking === 'string') this.assertThinkingEffortSupported(requestedThinking, record, model);
     this.assertCurrentBindingConstraints(model, thinking);
     const base = previous.boundProfile?.promptBase;
     let nextFields: ResolvedPromptFieldOverrides | undefined;
@@ -2556,28 +2702,51 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       await this.syncBindingMetadata();
       return { model: externalAlias };
     }
-    const canonicalAlias = this.resolveModelId(alias);
+    const resolvedAlias = this.resolveVirtualAlias(
+      alias,
+      this.profileState.thinkingEffortExplicit ? this.thinkingLevel : undefined,
+      this.profileState.thinkingEffortExplicit ? 'explicit' : 'target',
+    );
+    const canonicalAlias = resolvedAlias !== undefined ? resolvedAlias.concreteModel : this.resolveModelId(alias);
     if (this.delegationPosition !== 'main') {
       assertSubagentModelNotDenied(this.config, canonicalAlias, this.models);
     }
     const changed = this.modelAlias !== canonicalAlias;
+    const nextModelBinding: import('./profileOps').ProfileModelBinding = resolvedAlias !== undefined
+      ? {
+          kind: 'alias',
+          ref: resolvedAlias.aliasName,
+          revision: resolvedAlias.revision,
+          requestedEffort: this.profileState.thinkingEffortExplicit ? this.thinkingLevel : null,
+          effortSource: this.profileState.thinkingEffortExplicit
+            ? 'explicit'
+            : resolvedAlias.targetThinkingEffort !== undefined
+              ? 'target'
+              : 'default',
+        }
+      : { kind: 'concrete', ref: canonicalAlias };
+    const bindingChanged = !canonicalWireEqual(this.profileState.modelBinding, nextModelBinding);
     const hasConversationHistory = (this.contextMemoryRef?.current?.get().length ?? 0) > 0;
     if (!changed) this.assertCurrentBindingConstraints(canonicalAlias, this.thinkingLevel);
     if (this.profileName === undefined && this.routeId === undefined) {
       await this.bind({
         profile: DEFAULT_AGENT_PROFILE_NAME,
-        model: canonicalAlias,
+        model: alias,
         bindingSelection: { model: { source: 'runtime-explicit', requestedValue: alias } },
       }, assertCurrent);
       this.telemetry.track2('model_switch', { model: canonicalAlias });
     } else if (changed) {
-      const prepared = await this.prepareModelSwitchBinding(canonicalAlias);
+      const prepared = await this.prepareModelSwitchBinding(alias);
       prepared.assertCurrent();
       assertCurrent?.();
       await this.dispatcher.dispatch(new ConfigUpdate(prepared.config));
       this.syncOptionalCapabilityTrustTier(canonicalAlias);
       await prepared.syncMetadata();
       this.telemetry.track2('model_switch', { model: canonicalAlias });
+    } else if (bindingChanged) {
+      assertCurrent?.();
+      await this.dispatcher.dispatch(new ConfigUpdate({ modelAlias: canonicalAlias, modelBinding: nextModelBinding }));
+      await this.syncBindingMetadata();
     }
     this.refreshCurrentBindingAdvisories(
       { source: 'runtime-explicit', requestedValue: alias },
@@ -2618,7 +2787,15 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     this.assertCurrentBindingConstraints(modelAlias ?? '', effort);
     const previousEffort = this.thinkingLevel;
     const requestedEffort = normalizeRequestedThinkingEffort(level) ?? level.trim().toLowerCase();
+    const nextBinding = this.profileState.modelBinding?.kind === 'alias'
+      ? {
+          ...this.profileState.modelBinding,
+          requestedEffort: effort,
+          effortSource: 'explicit' as const,
+        }
+      : undefined;
     this.update({ thinkingLevel: effort, thinkingEffortExplicit: true, thinkingEffortAdjusted: requestedEffort !== effort,
+      ...(nextBinding !== undefined ? { modelBinding: nextBinding } : {}),
       personaOverrides: this.profileState.personaId === undefined ? undefined : { ...this.profileState.personaOverrides, thinking: level },
     });
     this.refreshCurrentBindingAdvisories(
@@ -2683,10 +2860,18 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       ? undefined
       : { ...this.profileState.personaOverrides };
     if (personaOverrides !== undefined) delete personaOverrides.thinking;
+    const clearedBinding = this.profileState.modelBinding?.kind === 'alias'
+      ? {
+          ...this.profileState.modelBinding,
+          requestedEffort: null,
+          effortSource: 'default' as const,
+        }
+      : undefined;
     this.update({
       thinkingLevel: effort,
       thinkingEffortExplicit: explicit,
       thinkingEffortAdjusted: false,
+      ...(clearedBinding !== undefined ? { modelBinding: clearedBinding } : {}),
       personaOverrides,
       ...(nextExecution !== undefined ? { execution: nextExecution } : {}),
     });
@@ -3739,6 +3924,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       toolPolicyBase,
       memoryReadContext: this.profileState.memoryReadContext,
       modelAlias: this.modelAlias,
+      modelBinding: this.profileState.modelBinding,
       modelCapabilities: model?.capabilities ?? UNKNOWN_CAPABILITY,
       personaId: this.profileState.personaId,
       personaRevision: this.profileState.personaRevision,
@@ -4126,6 +4312,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     if (changed.personaOverrides !== undefined) payload.personaOverrides = changed.personaOverrides;
     if (changed.promptBase !== undefined) payload.promptBase = changed.promptBase;
     if (changed.modelAlias !== undefined) payload.modelAlias = changed.modelAlias;
+    if (changed.modelBinding !== undefined) payload.modelBinding = changed.modelBinding;
     if (changed.profileName !== undefined) payload.profileName = changed.profileName;
     if (changed.bindingAdvisories !== undefined) payload.bindingAdvisories = [...changed.bindingAdvisories];
     if (changed.allowParentNotify !== undefined) payload.allowParentNotify = changed.allowParentNotify;
@@ -4402,6 +4589,16 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
   private get alwaysThinkingModel(): boolean {
     if (this.isExternalExecutor) return false;
     return this.tryResolveRawModel()?.alwaysThinking === true;
+  }
+
+  private resolveVirtualAlias(
+    alias: string,
+    requestedEffort?: string | null,
+    effortSource?: import('./profileOps').ProfileModelBindingEffortSource,
+  ): ResolvedModelAlias | undefined {
+    const service = this.modelAliasesRef?.current;
+    if (service === undefined || !service.has(alias)) return undefined;
+    return service.resolvePrimary(alias, { requestedEffort, effortSource });
   }
 
   private resolveModelId(alias: string): string {

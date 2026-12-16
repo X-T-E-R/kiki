@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { pluginLlmProviderReadinessSchema } from '@kiki/plugin-sdk/llm-provider';
 import { contextStrategySchema } from './contextStrategy';
+import { modelSwitchModeSchema } from './modelAlias';
 import { decisionProtocolSchema, decisionProtocolForProviderType } from './decision';
 import { recipeModelBindingSchema, recipeOptionValuesSchema } from './recipe';
 import { modelSteeringCadenceSchema, modelSteeringSourcesSchema } from './modelSteering';
@@ -259,6 +260,7 @@ export const modelCatalogItemSchema = /* @__PURE__ */ z.object({
   max_context_size: z.number().int().min(0),
   auto_compact: z.number().int().positive().safe().optional(),
   context_strategy: contextStrategySchema.optional(),
+  switch_mode: modelSwitchModeSchema.optional(),
   capabilities: z.array(z.string()).optional(),
   effective_capabilities: z.array(z.string()).optional(),
   protocol: modelProtocolSchema.optional(),
@@ -545,6 +547,7 @@ export const modelEntitySchema = /* @__PURE__ */ z.object({
   max_output_size: z.number().int().min(1).optional(),
   auto_compact: z.number().int().positive().safe().optional(),
   context_strategy: contextStrategySchema.optional(),
+  switch_mode: modelSwitchModeSchema.optional(),
   capabilities: z.array(z.string()).optional(),
   support_efforts: z.array(z.string()).optional(),
   default_effort: z.string().optional(),
@@ -605,6 +608,7 @@ export const patchModelRequestSchema = /* @__PURE__ */ z
     max_output_size: z.number().int().min(1).nullable().optional(),
     auto_compact: z.number().int().positive().safe().nullable().optional(),
     context_strategy: contextStrategySchema.nullable().optional(),
+    switch_mode: modelSwitchModeSchema.nullable().optional(),
     capabilities: z.array(z.string().min(1)).nullable().optional(),
     support_efforts: z.array(z.string().min(1)).nullable().optional(),
     default_effort: z.string().min(1).nullable().optional(),
@@ -652,6 +656,7 @@ export const createModelRequestSchema = /* @__PURE__ */ z
     max_output_size: z.number().int().min(1).optional(),
     auto_compact: z.number().int().positive().safe().optional(),
     context_strategy: contextStrategySchema.optional(),
+    switch_mode: modelSwitchModeSchema.optional(),
     capabilities: z.array(z.string().min(1)).optional(),
     support_efforts: z.array(z.string().min(1)).optional(),
     default_effort: z.string().min(1).optional(),
@@ -732,6 +737,7 @@ export const createProviderModelSchema = /* @__PURE__ */ modelDraftSchema.extend
   protocol: modelProtocolSchema.optional(),
   auto_compact: createModelRequestSchema.shape.auto_compact,
   context_strategy: createModelRequestSchema.shape.context_strategy,
+  switch_mode: createModelRequestSchema.shape.switch_mode,
   behavior: modelBehaviorWireSchema.optional(),
   request_identity: requestIdentityPolicySchema.optional(),
 });

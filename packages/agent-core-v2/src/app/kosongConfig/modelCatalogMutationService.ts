@@ -275,6 +275,7 @@ function modelEntity(
     max_output_size: record.maxOutputSize,
     auto_compact: record.autoCompact,
     context_strategy: record.contextStrategy,
+    switch_mode: record.switchMode,
     capabilities: record.capabilities,
     support_efforts: record.supportEfforts,
     default_effort: record.defaultEffort,
@@ -406,6 +407,7 @@ function applyModelPatch(record: ModelRecord, patch: PatchModelRequest): ModelRe
   setOrClear('maxOutputSize', patch.max_output_size);
   setOrClear('autoCompact', patch.auto_compact);
   setOrClear('contextStrategy', patch.context_strategy);
+  setOrClear('switchMode', patch.switch_mode);
   setOrClear('capabilities', patch.capabilities);
   setOrClear('supportEfforts', patch.support_efforts);
   setOrClear('defaultEffort', patch.default_effort);
@@ -770,6 +772,7 @@ export class ModelCatalogMutationService
       if (request.max_output_size !== undefined) record.maxOutputSize = request.max_output_size;
       if (request.auto_compact !== undefined) record.autoCompact = request.auto_compact;
       if (request.context_strategy !== undefined) record.contextStrategy = request.context_strategy;
+      if (request.switch_mode !== undefined) record.switchMode = request.switch_mode;
       if (request.capabilities !== undefined) record.capabilities = [...request.capabilities];
       if (request.support_efforts !== undefined) {
         record.supportEfforts = [...request.support_efforts];
@@ -912,6 +915,7 @@ export class ModelCatalogMutationService
         if (entry.max_context_size !== undefined) record.maxContextSize = entry.max_context_size;
         if (entry.auto_compact !== undefined) record.autoCompact = entry.auto_compact;
         if (entry.context_strategy !== undefined) record.contextStrategy = entry.context_strategy;
+        if (entry.switch_mode !== undefined) record.switchMode = entry.switch_mode;
         if (entry.capabilities !== undefined) record.capabilities = [...entry.capabilities];
         if (entry.max_output_size !== undefined) record.maxOutputSize = entry.max_output_size;
         if (entry.support_efforts !== undefined) {

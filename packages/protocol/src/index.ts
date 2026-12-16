@@ -35,6 +35,7 @@ export * from './task';
 export * from './fs';
 export * from './file';
 export * from './media-preview';
+export * from './modelAlias';
 export * from './modelCatalog';
 export * from './decision';
 export * from './recipe';

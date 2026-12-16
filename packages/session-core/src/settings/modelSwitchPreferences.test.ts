@@ -15,7 +15,13 @@ const rule = (id: string, patch: Partial<ModelSwitchPreferenceRule> = {}): Model
   id, enabled: true, mode: 'fresh', ...patch,
 });
 const preferences = (rules: readonly ModelSwitchPreferenceRule[] = []): ModelSwitchPreferences => ({
-  defaultMode: 'fresh', confirm: true, rules,
+  defaultMode: 'fresh',
+  confirm: true,
+  overflowMode: 'compact',
+  effortMismatch: 'nearest',
+  aliasSwitchMode: 'direct',
+  aliasConfirm: false,
+  rules,
 });
 
 const from = 'example/Source-v2';
@@ -25,7 +31,12 @@ describe('model switch preferences', () => {
   it('starts with fresh, confirmation and no hidden rules; wire conversion preserves nested order and optional fields', () => {
     expect(readModelSwitchPreferences()).toEqual(preferences());
     const wire = {
-      default_mode: 'compact' as const, confirm: false,
+      default_mode: 'compact' as const,
+      confirm: false,
+      overflow_mode: 'fresh' as const,
+      effort_mismatch: 'clamp_down' as const,
+      alias_switch_mode: 'compact' as const,
+      alias_confirm: true,
       rules: [
         { id: 'first', enabled: false, from_models: [from, 'example/*'], mode: 'fresh' as const },
         { id: 'second', enabled: true, to_models: [to], mode: 'direct' as const, confirm: true },
@@ -65,9 +76,23 @@ describe('model switch preferences', () => {
   it('uses first enabled match, inherits confirmation, and honors reorder and explicit choice', () => {
     const rules = [rule('disabled', { enabled: false }), rule('no-match', { toModels: ['different'] }), rule('first'), rule('second', { mode: 'compact', confirm: false })];
     const prefs = preferences(rules);
-    expect(resolveModelSwitchPreferences(prefs, from, to)).toEqual({ mode: 'fresh', confirm: true, matchedRuleId: 'first', matchedRuleIndex: 2 });
+    expect(resolveModelSwitchPreferences(prefs, from, to)).toEqual({
+      mode: 'fresh',
+      confirm: true,
+      overflowMode: 'compact',
+      effortMismatch: 'nearest',
+      matchedRuleId: 'first',
+      matchedRuleIndex: 2,
+    });
     expect(resolveModelSwitchPreferences({ ...prefs, confirm: false }, from, to).confirm).toBe(false);
-    expect(resolveModelSwitchPreferences(preferences([rules[3]!, rules[2]!]), from, to)).toEqual({ mode: 'compact', confirm: false, matchedRuleId: 'second', matchedRuleIndex: 0 });
+    expect(resolveModelSwitchPreferences(preferences([rules[3]!, rules[2]!]), from, to)).toEqual({
+      mode: 'compact',
+      confirm: false,
+      overflowMode: 'compact',
+      effortMismatch: 'nearest',
+      matchedRuleId: 'second',
+      matchedRuleIndex: 0,
+    });
     expect(resolveModelSwitchPreferences(prefs, from, to, 'direct').mode).toBe('direct');
     expect(resolveModelSwitchPreferences(preferences([rules[1]!]), from, to)).toMatchObject({ mode: 'fresh', confirm: true, matchedRuleId: undefined });
   });
@@ -96,5 +121,100 @@ describe('model switch preferences', () => {
   it('rejects invalid drafts on serialization rather than writing invalid side lists or duplicate IDs', () => {
     expect(() => modelSwitchPreferencesToWire(preferences([rule('empty', { fromModels: [] })]))).toThrow();
     expect(() => modelSwitchPreferencesToWire(preferences([rule('same'), rule('same')]))).toThrow();
+  });
+
+  it('unifies explicit > matching rule > source model switch_mode > fallback default', () => {
+    const prefs = preferences([rule('rule-compact', { fromModels: [from], mode: 'compact' })]);
+    const noMatchPrefs = preferences([rule('other', { fromModels: ['other/*'], mode: 'compact' })]);
+
+    expect(resolveModelSwitchPreferences(noMatchPrefs, from, to, undefined, { sourceModelSwitchMode: 'compact' })).toEqual({
+      mode: 'compact',
+      confirm: true,
+      overflowMode: 'compact',
+      effortMismatch: 'nearest',
+      matchedRuleId: undefined,
+      matchedRuleIndex: undefined,
+    });
+    expect(resolveModelSwitchPreferences(prefs, from, to, undefined, { sourceModelSwitchMode: 'fresh' })).toEqual({
+      mode: 'compact',
+      confirm: true,
+      overflowMode: 'compact',
+      effortMismatch: 'nearest',
+      matchedRuleId: 'rule-compact',
+      matchedRuleIndex: 0,
+    });
+    expect(resolveModelSwitchPreferences(prefs, from, to, 'direct', { sourceModelSwitchMode: 'fresh' })).toEqual({
+      mode: 'direct',
+      confirm: true,
+      overflowMode: 'compact',
+      effortMismatch: 'nearest',
+      matchedRuleId: 'rule-compact',
+      matchedRuleIndex: 0,
+    });
+  });
+
+  it('inherits alias switch_mode, overflow_mode, effort_mismatch, and alias_confirm across global, per-alias, per-model, and rules', () => {
+    const prefs: ModelSwitchPreferences = {
+      ...preferences(),
+      overflowMode: 'fresh',
+      effortMismatch: 'target_default',
+      aliasSwitchMode: 'compact',
+      aliasConfirm: true,
+    };
+    expect(resolveModelSwitchPreferences(prefs, from, to, undefined, { isAliasRepoint: true })).toEqual({
+      mode: 'compact',
+      confirm: true,
+      overflowMode: 'fresh',
+      effortMismatch: 'target_default',
+      matchedRuleId: undefined,
+      matchedRuleIndex: undefined,
+    });
+    expect(
+      resolveModelSwitchPreferences(prefs, from, to, undefined, {
+        aliasSwitchMode: 'direct',
+        aliasOverflowMode: 'compact',
+        aliasEffortMismatch: 'clamp_down',
+        isAliasRepoint: true,
+      }),
+    ).toEqual({
+      mode: 'direct',
+      confirm: true,
+      overflowMode: 'compact',
+      effortMismatch: 'clamp_down',
+      matchedRuleId: undefined,
+      matchedRuleIndex: undefined,
+    });
+    expect(
+      resolveModelSwitchPreferences(prefs, from, to, undefined, {
+        sourceModelSwitchMode: 'fresh',
+        aliasSwitchMode: 'direct',
+        isAliasRepoint: true,
+      }),
+    ).toEqual({
+      mode: 'fresh',
+      confirm: true,
+      overflowMode: 'fresh',
+      effortMismatch: 'target_default',
+      matchedRuleId: undefined,
+      matchedRuleIndex: undefined,
+    });
+    const rulePrefs: ModelSwitchPreferences = {
+      ...preferences([rule('force-fresh', { fromModels: [from], mode: 'fresh', confirm: true })]),
+      aliasConfirm: false,
+    };
+    expect(
+      resolveModelSwitchPreferences(rulePrefs, from, to, undefined, {
+        sourceModelSwitchMode: 'compact',
+        aliasSwitchMode: 'direct',
+        isAliasRepoint: true,
+      }),
+    ).toEqual({
+      mode: 'fresh',
+      confirm: true,
+      overflowMode: 'compact',
+      effortMismatch: 'nearest',
+      matchedRuleId: 'force-fresh',
+      matchedRuleIndex: 0,
+    });
   });
 });

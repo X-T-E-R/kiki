@@ -1,6 +1,15 @@
-import { modelSwitchConfigSchema, type ModelSwitchConfig, type ModelSwitchMode } from '@kiki/protocol';
+import {
+  matchesModelSwitchPattern,
+  modelSwitchConfigSchema,
+  resolveModelSwitchPolicy,
+  type EffortMismatchPolicy,
+  type ModelSwitchConfig,
+  type ModelSwitchMode,
+  type ModelSwitchOverflowMode,
+} from '@kiki/protocol';
 
-export type { ModelSwitchMode } from '@kiki/protocol';
+export { matchesModelSwitchPattern };
+export type { EffortMismatchPolicy, ModelSwitchMode, ModelSwitchOverflowMode } from '@kiki/protocol';
 
 export interface ModelSwitchPreferenceRule {
   readonly id: string;
@@ -14,21 +23,31 @@ export interface ModelSwitchPreferenceRule {
 export interface ModelSwitchPreferences {
   readonly defaultMode: ModelSwitchMode;
   readonly confirm: boolean;
+  readonly overflowMode?: ModelSwitchOverflowMode;
+  readonly effortMismatch?: EffortMismatchPolicy;
+  readonly aliasSwitchMode?: ModelSwitchMode;
+  readonly aliasConfirm?: boolean;
   readonly rules: readonly ModelSwitchPreferenceRule[];
 }
 
 export interface ResolvedModelSwitchPreferences {
   readonly mode: ModelSwitchMode;
   readonly confirm: boolean;
+  readonly overflowMode: ModelSwitchOverflowMode;
+  readonly effortMismatch: EffortMismatchPolicy;
   readonly matchedRuleId?: string;
   readonly matchedRuleIndex?: number;
 }
 
-export function readModelSwitchPreferences(wire?: ModelSwitchConfig): ModelSwitchPreferences {
+export function readModelSwitchPreferences(wire?: Partial<ModelSwitchConfig>): ModelSwitchPreferences {
   const config = modelSwitchConfigSchema.parse(wire ?? {});
   return {
     defaultMode: config.default_mode,
     confirm: config.confirm,
+    overflowMode: config.overflow_mode,
+    effortMismatch: config.effort_mismatch,
+    aliasSwitchMode: config.alias_switch_mode,
+    aliasConfirm: config.alias_confirm,
     rules: config.rules.map((rule) => ({
       id: rule.id,
       enabled: rule.enabled,
@@ -44,6 +63,10 @@ export function modelSwitchPreferencesToWire(preferences: ModelSwitchPreferences
   return modelSwitchConfigSchema.parse({
     default_mode: preferences.defaultMode,
     confirm: preferences.confirm,
+    overflow_mode: preferences.overflowMode ?? 'compact',
+    effort_mismatch: preferences.effortMismatch ?? 'nearest',
+    alias_switch_mode: preferences.aliasSwitchMode ?? 'direct',
+    alias_confirm: preferences.aliasConfirm ?? false,
     rules: preferences.rules.map((rule) => ({
       id: rule.id,
       enabled: rule.enabled,
@@ -53,27 +76,6 @@ export function modelSwitchPreferencesToWire(preferences: ModelSwitchPreferences
       confirm: rule.confirm,
     })),
   });
-}
-
-export function matchesModelSwitchPattern(pattern: string, canonicalModelId: string): boolean {
-  const characters = Array.from(canonicalModelId);
-  let previous = Array.from({ length: characters.length + 1 }, () => false);
-  previous[0] = true;
-  for (const token of pattern) {
-    const current = Array.from({ length: characters.length + 1 }, () => false);
-    if (token === '*') {
-      current[0] = previous[0] === true;
-      for (let index = 1; index <= characters.length; index += 1) {
-        current[index] = current[index - 1] === true || previous[index] === true;
-      }
-    } else {
-      for (let index = 1; index <= characters.length; index += 1) {
-        current[index] = previous[index - 1] === true && (token === '?' || token === characters[index - 1]);
-      }
-    }
-    previous = current;
-  }
-  return previous[characters.length] === true;
 }
 
 export function previewModelSwitchRule(
@@ -86,21 +88,23 @@ export function previewModelSwitchRule(
   return { fromMatches, toMatches, matches: rule.enabled && fromMatches && toMatches };
 }
 
+export interface ResolveModelSwitchOptions {
+  readonly sourceModelSwitchMode?: ModelSwitchMode;
+  readonly aliasSwitchMode?: ModelSwitchMode;
+  readonly aliasOverflowMode?: ModelSwitchOverflowMode;
+  readonly aliasEffortMismatch?: EffortMismatchPolicy;
+  readonly isAliasRepoint?: boolean;
+}
+
 /** Returns a value snapshot; use its mode in the accepted operation instead of resolving again after settings change. */
 export function resolveModelSwitchPreferences(
   preferences: ModelSwitchPreferences,
   fromCanonicalId: string,
   toCanonicalId: string,
   explicitMode?: ModelSwitchMode,
+  options?: ResolveModelSwitchOptions,
 ): ResolvedModelSwitchPreferences {
-  const matchedRuleIndex = preferences.rules.findIndex((rule) => previewModelSwitchRule(rule, fromCanonicalId, toCanonicalId).matches);
-  const rule = preferences.rules[matchedRuleIndex];
-  return {
-    mode: explicitMode ?? rule?.mode ?? preferences.defaultMode,
-    confirm: rule?.confirm ?? preferences.confirm,
-    matchedRuleId: rule?.id,
-    matchedRuleIndex: rule === undefined ? undefined : matchedRuleIndex,
-  };
+  return resolveModelSwitchPolicy(preferences, fromCanonicalId, toCanonicalId, explicitMode, options);
 }
 
 export function rememberModelSwitchChoice(

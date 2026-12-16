@@ -93,6 +93,7 @@ export interface Model {
   readonly contextBudget?: number;
   readonly autoCompact?: number;
   readonly contextStrategy?: 'summarize' | 'auto' | 'fresh';
+  readonly switchMode?: 'direct' | 'compact' | 'fresh';
   readonly maxCompletionTokens?: number;
   readonly requestParams?: ModelRecord['requestParams'];
   readonly serviceTier?: ServiceTier;
@@ -136,6 +137,7 @@ export const modelCatalogItemSchema = z.object({
   max_context_size: z.number().int().min(0),
   auto_compact: z.number().int().positive().safe().optional(),
   context_strategy: z.enum(['summarize', 'auto', 'fresh']).optional(),
+  switch_mode: z.enum(['direct', 'compact', 'fresh']).optional(),
   capabilities: z.array(z.string()).optional(),
   effective_capabilities: z.array(z.string()).optional(),
   protocol: ProtocolSchema.optional(),
@@ -236,6 +238,7 @@ export function toProtocolModel(
     | 'maxContextSize'
     | 'autoCompact'
     | 'contextStrategy'
+    | 'switchMode'
     | 'capabilities'
     | 'alwaysThinking'
     | 'supportEfforts'
@@ -270,6 +273,7 @@ export function toProtocolModel(
     max_context_size: model.maxContextSize,
     auto_compact: model.autoCompact,
     context_strategy: model.contextStrategy,
+    switch_mode: model.switchMode,
     capabilities: effective.capabilities,
     effective_capabilities:
       effective.capabilities === undefined && effectiveCapabilities.length === 0
@@ -309,6 +313,7 @@ export function toProtocolModelFallback(
     max_context_size: effective.maxContextSize ?? 0,
     auto_compact: effective.autoCompact,
     context_strategy: effective.contextStrategy,
+    switch_mode: effective.switchMode,
     capabilities: effective.capabilities,
     effective_capabilities: undefined,
     support_efforts: effective.supportEfforts,
@@ -347,7 +352,7 @@ export function modelBindingOriginFields(
   };
 }
 
-function modelCapabilityNames(capabilities: ModelCapability): string[] {
+export function modelCapabilityNames(capabilities: ModelCapability): string[] {
   const out: string[] = [];
   if (capabilities.image_in) out.push('image_in');
   if (capabilities.video_in) out.push('video_in');

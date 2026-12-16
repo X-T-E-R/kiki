@@ -33,7 +33,7 @@ import { McpToolsDiscovered } from '#/agent/mcp/mcpDiscoveryOps';
 
 type PersistedProfileFields = Pick<ProfileModelState,
   'driver' | 'personaId' | 'personaRevision' | 'personaOverrides' | 'persona' | 'roomPrompt' |
-  'endpoint' | 'execution' | 'modelAlias' | 'profileName' | 'profileDefinitionId' | 'routeId' |
+  'endpoint' | 'execution' | 'modelAlias' | 'modelBinding' | 'profileName' | 'profileDefinitionId' | 'routeId' |
   'lockedModelAlias' | 'lockedThinkingEffort' | 'executionRestriction' |
   'allowParentNotify' | 'executorId' | 'executorProtocol' | 'thinkingLevel' | 'thinkingEffortExplicit' | 'thinkingEffortAdjusted' |
   'bindingAdvisories' | 'serviceTier' | 'toolAllowPolicies' | 'disallowedTools' | 'disabledToolGroups' |
@@ -333,6 +333,7 @@ async function scanPersistedAgentProfileSnapshot(
     roomPrompt: state.roomPrompt,
     endpoint: state.endpoint,
     modelAlias: state.modelAlias,
+    modelBinding: state.modelBinding,
     profileName: state.profileName,
     profileDefinitionId: state.profileDefinitionId,
     routeId: state.routeId,
@@ -461,6 +462,7 @@ function persistedMetadataKey(metadata: AgentMeta | undefined): string {
     metadataProfileName(metadata),
     metadata?.execution,
     metadata?.model,
+    metadata?.modelBinding,
     metadata?.endpoint,
     metadata?.thinkingEffort,
     metadata?.thinkingEffortExplicit,
@@ -482,6 +484,7 @@ function metadataSnapshot(metadata: AgentMeta | undefined): PersistedAgentProfil
     execution: metadata.execution,
     profileName: metadataProfileName(metadata),
     modelAlias: metadata.model,
+    modelBinding: metadata.modelBinding,
     thinkingLevel: metadata.thinkingEffort,
     thinkingEffortExplicit: metadata.thinkingEffortExplicit,
     executorId: metadata.executor,

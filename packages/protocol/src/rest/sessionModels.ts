@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { modelBindingSchema } from '../modelAlias';
 
 export const sessionModelEntrySchema = /* @__PURE__ */ z.object({
   id: z.string().min(1),
@@ -29,6 +30,7 @@ export type SessionQuotaSummary = z.infer<typeof sessionQuotaSummarySchema>;
 export const sessionCurrentModelStateSchema = /* @__PURE__ */ z.object({
   model: z.string().nullable(),
   model_name: z.string().nullable(),
+  model_binding: modelBindingSchema.optional(),
   thinking: z.boolean().nullable(),
   thinking_effort: z.string().nullable(),
   permission_mode: z.string().nullable(),

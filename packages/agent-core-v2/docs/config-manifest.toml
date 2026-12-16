@@ -8,7 +8,7 @@
 # commented "# field: type" lines describe the remaining schema fields.
 # Values resolve as: default -> config.toml -> env overlay -> memory.
 
-# Index (65 sections · 2 overlay(s))
+# Index (67 sections · 2 overlay(s))
 #   agentExecutorDisplay            src/app/agentExecutor/executorOverrides.ts
 #   agentExecutorInstances          src/app/agentExecutor/executorInstances.ts
 #   agentExecutorOverrides          src/app/agentExecutor/executorOverrides.ts
@@ -42,6 +42,8 @@
 #   mcp                             src/app/mcpConfig/configSection.ts
 #   memory                          src/app/memory/configSection.ts
 #   mergeAllAvailableSkills         src/app/skillCatalog/configSection.ts
+#   modelAliases                    src/app/modelAliases/configSection.ts
+#   modelRoutingScripts             src/app/modelAliases/configSection.ts
 #   models                          src/app/kosongConfig/configSection.ts
 #   modelSwitch                     src/app/modelSwitchPreferences/configSection.ts
 #   nbSearch                        src/app/nbSearch/configSection.ts
@@ -659,6 +661,41 @@ workspaces = {  }
 merge_all_available_skills = true
 
 # ##########################################################################
+# modelAliases (config.toml: model_aliases)
+#   owner: src/app/modelAliases/configSection.ts
+#   scope: core
+#   hooks: custom fromToml · custom toToml
+# ##########################################################################
+
+[model_aliases]
+
+# one [model_aliases."<name>"] table per entry:
+# [model_aliases."<name>"]
+  # strategy: "off" | "script" (default: "off")
+  # script: string
+  # switch_mode: "direct" | "compact" | "fresh"
+  # overflow_mode: "compact" | "fresh"
+  # effort_mismatch: "nearest" | "target_default" | "clamp_down"
+  # targets: object[]
+
+# ##########################################################################
+# modelRoutingScripts (config.toml: model_routing_scripts)
+#   owner: src/app/modelAliases/configSection.ts
+#   scope: core
+#   hooks: custom fromToml · custom toToml
+# ##########################################################################
+
+[model_routing_scripts]
+
+# one [model_routing_scripts."<name>"] table per entry:
+# [model_routing_scripts."<name>"]
+  # command: string
+  # args: string[]
+  # cwd: string
+  # timeout_ms: integer
+  # env: record<string, string>
+
+# ##########################################################################
 # models
 #   owner: src/app/kosongConfig/configSection.ts
 #   scope: core
@@ -704,6 +741,7 @@ merge_all_available_skills = true
   # context_budget: integer
   # auto_compact: integer
   # context_strategy: "summarize" | "auto" | "fresh"
+  # switch_mode: "direct" | "compact" | "fresh"
   # max_completion_tokens: integer
   # service_tier: "auto" | "default" | "flex" | "priority"
   # request_params: record<string, string | number | boolean | object[]>
@@ -731,6 +769,7 @@ merge_all_available_skills = true
     # context_budget: integer
     # auto_compact: integer
     # context_strategy: "summarize" | "auto" | "fresh"
+    # switch_mode: "direct" | "compact" | "fresh"
     # max_completion_tokens: integer
     # service_tier: "auto" | "default" | "flex" | "priority"
     # request_params: record<string, string | number | boolean | object[]>
@@ -810,6 +849,10 @@ merge_all_available_skills = true
 [model_switch]
 default_mode = "fresh"
 confirm = true
+overflow_mode = "compact"
+effort_mismatch = "nearest"
+alias_switch_mode = "direct"
+alias_confirm = false
 rules = []
 
 # ##########################################################################

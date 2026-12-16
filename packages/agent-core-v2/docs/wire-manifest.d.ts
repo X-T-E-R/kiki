@@ -257,6 +257,7 @@ interface ConfigUpdatePayload {
   };
   promptBase?: import('./boundProfile').BoundPromptBase;
   modelAlias?: string;
+  modelBinding?: { kind: 'alias', ref: string, revision?: string, requestedEffort?: string, effortSource?: 'explicit' | 'target' | 'default' } | { kind: 'concrete', ref: string };
   profileName?: string;
   /** ThinkingEffort */
   thinkingEffort?: 'off' | 'on' | (string & {});
@@ -997,6 +998,7 @@ interface ProfileBindPayload {
   persona?: import('@kiki/agent-profiles/personaFile').PersonaSnapshot;
   roomPrompt?: string;
   modelAlias?: string;
+  modelBinding?: { kind: 'alias', ref: string, revision?: string, requestedEffort?: string, effortSource?: 'explicit' | 'target' | 'default' } | { kind: 'concrete', ref: string };
   profileName?: string;
   profileDefinitionId?: string;
   routeId?: string;

@@ -5,9 +5,15 @@ import { ISessionExecutionControl } from '#/session/executionControl/executionCo
 import { z } from 'zod';
 import { castDraft } from 'immer';
 
-import { IInstantiationService } from '#/_base/di/instantiation';
+import { IInstantiationService, ref, type LiveRef } from '#/_base/di/instantiation';
 import { prepareAgentReferences } from '#/agent/prompt/agentReferences';
-import { findAgentRefs } from '@kiki/protocol';
+import { findAgentRefs, resolveModelSwitchPolicy } from '@kiki/protocol';
+import { IConfigService } from '#/app/config/config';
+import { IModelAliasService } from '#/app/modelAliases/modelAlias';
+import { MODEL_SWITCH_SECTION, type ModelSwitchPreferencesConfig } from '#/app/modelSwitchPreferences/configSection';
+import { IModelService } from '#/kosong/model/model';
+import { ConfigUpdate } from '#/agent/profile/profileOps';
+import { IAgentTokenCountingService } from '#/agent/tokenCounting/tokenCounting';
 import { ISessionAgentProfileCatalog } from '#/session/sessionAgentProfileCatalog/sessionAgentProfileCatalog';
 import { ILogService } from '#/_base/log/log';
 import { timeRestorePhase, withoutRestoreAttempt } from '#/session/agentLifecycle/restoreTiming';
@@ -917,6 +923,10 @@ export class AgentPromptService implements IAgentPromptService {
     @ILogService private readonly log: ILogService,
     @ISessionExecutionControl private readonly executionControl: ISessionExecutionControl,
     @IWorkAdmissionService private readonly workAdmission: IWorkAdmissionService,
+    @ref(IModelAliasService) private readonly modelAliasesRef?: LiveRef<IModelAliasService>,
+    @ref(IConfigService) private readonly configRef?: LiveRef<IConfigService>,
+    @ref(IModelService) private readonly modelsRef?: LiveRef<IModelService>,
+    @ref(IAgentTokenCountingService) private readonly tokensRef?: LiveRef<IAgentTokenCountingService>,
   ) {
     let executionWasHeld = false;
     void executionControl.read().then((initial) => {
@@ -4237,6 +4247,9 @@ export class AgentPromptService implements IAgentPromptService {
       }
       await this.applyExecutionBinding(execution, assertCurrent);
       if (execution?.thinking === null) this.appliedThinkingClears.add(item.id);
+      if (execution?.model === undefined && (this.profile.data().executorId ?? 'native') === 'native') {
+        await this.repointVirtualAliasAtAdmission(item, shared, assertCurrent, signal);
+      }
       return;
     }
     const controller = new AbortController();
@@ -4257,6 +4270,139 @@ export class AgentPromptService implements IAgentPromptService {
     } finally {
       signal?.removeEventListener('abort', abort);
       this.promptSwitchControllers.delete(item.id);
+    }
+  }
+
+  private async repointVirtualAliasAtAdmission(
+    item: Record,
+    shared: RefCountedDisposable,
+    assertCurrent: () => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const aliasService = this.modelAliasesRef?.current;
+    if (aliasService === undefined) return;
+    const currentProfile = this.profile.data();
+    const binding = currentProfile.modelBinding;
+    if (binding?.kind !== 'alias' || (currentProfile.executorId ?? 'native') !== 'native') return;
+
+    const hasMedia =
+      item.message.content.some((part) => part.type !== 'text') ||
+      this.context.get().some((message) => message.content.some((part) => part.type !== 'text'));
+    const tokens = this.tokensRef?.current;
+    const estimatedTokens =
+      tokens === undefined
+        ? undefined
+        : Math.max(tokens.get().size, tokens.estimateMessages(this.context.get()) + tokens.estimateMessage(item.message));
+    const callerKind = this.scopeContext.agentId === MAIN_AGENT_ID ? 'main' : 'subagent';
+    const resolved = await aliasService.resolveForAdmission(
+      binding.ref,
+      {
+        sessionId: this.sessionContext.sessionId,
+        agentId: this.scopeContext.agentId,
+        callerKind,
+        currentModel: currentProfile.modelAlias,
+        estimatedTokens,
+        hasMedia,
+      },
+      {
+        requestedEffort: binding.requestedEffort,
+        effortSource: binding.effortSource,
+        signal,
+      },
+    );
+    signal?.throwIfAborted();
+    if (resolved === undefined) {
+      this.log.warn('Bound model alias no longer exists in configuration; keeping current concrete model', {
+        alias: binding.ref,
+        currentModel: currentProfile.modelAlias,
+      });
+      return;
+    }
+
+    const nextBinding: import('#/agent/profile/profileOps').ProfileModelBinding = {
+      kind: 'alias',
+      ref: resolved.aliasName,
+      revision: resolved.revision,
+      requestedEffort: binding.requestedEffort ?? null,
+      effortSource: resolved.effortSource,
+    };
+    if (resolved.concreteModel === currentProfile.modelAlias) {
+      const revisionChanged = resolved.revision !== binding.revision;
+      const effortChanged = resolved.thinkingEffort !== (currentProfile.effectiveThinkingLevel ?? currentProfile.thinkingLevel);
+      if (revisionChanged || effortChanged) {
+        assertCurrent();
+        await this.dispatcher.dispatch(new ConfigUpdate({
+          modelAlias: resolved.concreteModel,
+          modelBinding: nextBinding,
+          ...(effortChanged ? { thinkingEffort: resolved.thinkingEffort } : {}),
+        }));
+        await this.syncProfileBindingMetadata();
+      }
+      return;
+    }
+
+    const switchConfig = this.configRef?.current?.get<ModelSwitchPreferencesConfig>(MODEL_SWITCH_SECTION);
+    const sourceModelSwitchMode =
+      currentProfile.modelAlias !== undefined
+        ? this.modelsRef?.current?.get(currentProfile.modelAlias)?.switchMode
+        : undefined;
+    const policy = resolveModelSwitchPolicy(
+      {
+        defaultMode: switchConfig?.defaultMode ?? 'fresh',
+        confirm: switchConfig?.confirm ?? true,
+        overflowMode: switchConfig?.overflowMode ?? 'compact',
+        effortMismatch: switchConfig?.effortMismatch ?? 'nearest',
+        aliasSwitchMode: switchConfig?.aliasSwitchMode ?? 'direct',
+        aliasConfirm: switchConfig?.aliasConfirm ?? false,
+        rules: switchConfig?.rules ?? [],
+      },
+      currentProfile.modelAlias ?? '',
+      resolved.concreteModel,
+      undefined,
+      {
+        sourceModelSwitchMode,
+        aliasSwitchMode: resolved.switchMode,
+        aliasOverflowMode: resolved.overflowMode,
+        aliasEffortMismatch: resolved.effortMismatch,
+        isAliasRepoint: true,
+      },
+    );
+
+    const requestedThinking = binding.effortSource === 'explicit' ? (binding.requestedEffort ?? undefined) : undefined;
+    const prepared = await this.profile.prepareModelSwitchBinding(resolved.aliasName, requestedThinking, {
+      resolvedAlias: resolved,
+    });
+    const receipt = await this.switchEngine.execute(
+      {
+        operationId: `alias-repoint:${item.id}`,
+        model: resolved.concreteModel,
+        thinking: prepared.thinking,
+        mode: policy.mode,
+      },
+      {
+        signal,
+        overflowMode: policy.overflowMode,
+        binding: {
+          ...prepared,
+          assertCurrent: () => {
+            prepared.assertCurrent();
+            signal?.throwIfAborted();
+            assertCurrent();
+          },
+        },
+        quiescence: () => {
+          shared.acquire();
+          return toDisposable(async () => {
+            await shared.release();
+          });
+        },
+      },
+    );
+    if (receipt.state !== 'completed') {
+      throw new Error2(
+        ErrorCodes.REQUEST_INVALID,
+        receipt.error?.message ?? `Virtual model alias repoint switch ${receipt.state}.`,
+      );
     }
   }
 

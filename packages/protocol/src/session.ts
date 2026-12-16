@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { executorCapabilitiesSchema } from './rest/executor';
 import { executionBindingSchema, executionSelectionSchema } from './execution';
+import { modelBindingSchema } from './modelAlias';
 
 import {
   promptPermissionModeSchema,
@@ -75,6 +76,7 @@ export type PermissionRule = z.infer<typeof permissionRuleSchema>;
  */
 export const sessionAgentConfigSchema = /* @__PURE__ */ z.object({
   model: z.string(),
+  model_binding: modelBindingSchema.optional(),
   execution: executionBindingSchema.optional(),
   profile: z.string().min(1).optional(),
   persona: personaAvatarDataSchema.optional(),

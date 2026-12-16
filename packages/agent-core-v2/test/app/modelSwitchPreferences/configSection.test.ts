@@ -38,7 +38,15 @@ describe('model switch config section', () => {
   it('registers defaults without writing the file on read', async () => {
     const { config, storage } = createConfig();
     await config.ready;
-    expect(config.get(MODEL_SWITCH_SECTION)).toEqual({ defaultMode: 'fresh', confirm: true, rules: [] });
+    expect(config.get(MODEL_SWITCH_SECTION)).toEqual({
+      defaultMode: 'fresh',
+      confirm: true,
+      overflowMode: 'compact',
+      effortMismatch: 'nearest',
+      aliasSwitchMode: 'direct',
+      aliasConfirm: false,
+      rules: [],
+    });
     expect(await storage.read('', 'config.toml')).toBeUndefined();
   });
 
@@ -52,7 +60,12 @@ describe('model switch config section', () => {
     const { config } = createConfig(storage);
     await config.ready;
     const initial: ModelSwitchPreferencesConfig = {
-      defaultMode: 'compact', confirm: false,
+      defaultMode: 'compact',
+      confirm: false,
+      overflowMode: 'compact',
+      effortMismatch: 'nearest',
+      aliasSwitchMode: 'direct',
+      aliasConfirm: false,
       rules: [
         { id: 'first', enabled: false, fromModels: ['example/Source-*'], mode: 'fresh', confirm: true },
         { id: 'second', enabled: true, toModels: ['example/target?'], mode: 'direct' },
@@ -69,6 +82,8 @@ describe('model switch config section', () => {
     expect(written).not.toContain('defaultMode');
     expect(parse(written)).toEqual({ custom_top: 'preserve', model_switch: {
       default_mode: 'compact', confirm: true,
+      overflow_mode: 'compact', effort_mismatch: 'nearest',
+      alias_switch_mode: 'direct', alias_confirm: false,
       rules: [{ id: 'first', enabled: true, to_models: ['example/new'], mode: 'compact' }],
     } });
     const reloaded = createConfig(storage).config;

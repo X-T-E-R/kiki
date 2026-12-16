@@ -38,6 +38,7 @@ import {
 import { connectOriginalOAuthRequestSchema, originalOAuthRequestSchema, type ConnectOriginalOAuthRequest, type OriginalOAuthProbe, type OriginalOAuthRequest } from '@kiki/protocol';
 import { parse as parseToml } from 'smol-toml';
 import { ref, type LiveRef } from '#/_base/di/instantiation';
+import { IModelAliasService } from '#/app/modelAliases/modelAlias';
 import { IPluginLlmDirectoryService } from '#/app/plugin/pluginLlmDirectory';
 import { createOriginalOAuthKeyring } from '#/persistence/backends/node-fs/originalOAuthKeyring';
 import { createKimiOAuthKeyring } from '#/persistence/backends/node-fs/kimiOAuthKeyring';
@@ -911,6 +912,7 @@ export class AuthSummaryService implements IAuthSummaryService {
     @IOAuthService private readonly oauth: IOAuthService,
     @ILogService private readonly log: ILogService,
     @ref(IPluginLlmDirectoryService) private readonly pluginLlm?: LiveRef<IPluginLlmDirectoryService>,
+    @ref(IModelAliasService) private readonly modelAliases?: LiveRef<IModelAliasService>,
   ) {}
 
   async summarize(): Promise<readonly AuthStatus[]> {
@@ -939,7 +941,12 @@ export class AuthSummaryService implements IAuthSummaryService {
   async ensureReady(modelOverride?: string): Promise<void> {
     await this.config.reload();
     const providers = this.providerService.list();
-    const requestedModelId = modelOverride ?? this.modelService.getDefaultModel();
+    const rawRequestedModelId = modelOverride ?? this.modelService.getDefaultModel();
+    const resolvedVirtualAlias =
+      rawRequestedModelId !== undefined && rawRequestedModelId !== ''
+        ? this.modelAliases?.current?.resolvePrimary(rawRequestedModelId)
+        : undefined;
+    const requestedModelId = resolvedVirtualAlias?.concreteModel ?? rawRequestedModelId;
     const directory = this.pluginLlm?.current;
     let modelId =
       requestedModelId === undefined || requestedModelId === ''
