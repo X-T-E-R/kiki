@@ -119,7 +119,25 @@ export class ModelAliasService extends Disposable implements IModelAliasService 
   }
 
   private userAliases(): ModelAliasesSection {
-    return this.config.inspect<ModelAliasesSection>(MODEL_ALIASES_SECTION).userValue ?? {};
+    const raw = this.config.inspect<Record<string, unknown>>(MODEL_ALIASES_SECTION).userValue;
+    if (raw === undefined || raw === null || typeof raw !== 'object') return {};
+    const effective = this.effectiveAliases();
+    const valid: ModelAliasesSection = {};
+    for (const [key, entry] of Object.entries(raw)) {
+      if (Object.hasOwn(effective, key)) {
+        valid[key] = effective[key]!;
+      } else {
+        const parsed = ModelAliasConfigSchema.safeParse(entry);
+        if (parsed.success) valid[key] = parsed.data;
+      }
+    }
+    const crossCheck = ModelAliasesSectionSchema.safeParse(valid);
+    if (crossCheck.success) return crossCheck.data;
+    const pruned: ModelAliasesSection = {};
+    for (const key of Object.keys(valid)) {
+      if (Object.hasOwn(effective, key)) pruned[key] = effective[key]!;
+    }
+    return pruned;
   }
 
   private effectiveScripts(): ModelRoutingScriptsSection {
@@ -127,7 +145,19 @@ export class ModelAliasService extends Disposable implements IModelAliasService 
   }
 
   private userScripts(): ModelRoutingScriptsSection {
-    return this.config.inspect<ModelRoutingScriptsSection>(MODEL_ROUTING_SCRIPTS_SECTION).userValue ?? {};
+    const raw = this.config.inspect<Record<string, unknown>>(MODEL_ROUTING_SCRIPTS_SECTION).userValue;
+    if (raw === undefined || raw === null || typeof raw !== 'object') return {};
+    const effective = this.effectiveScripts();
+    const valid: ModelRoutingScriptsSection = {};
+    for (const [key, entry] of Object.entries(raw)) {
+      if (Object.hasOwn(effective, key)) {
+        valid[key] = effective[key]!;
+      } else {
+        const parsed = ModelRoutingScriptConfigSchema.safeParse(entry);
+        if (parsed.success) valid[key] = parsed.data;
+      }
+    }
+    return valid;
   }
 
   private enqueueWrite<T>(work: () => Promise<T>): Promise<T> {

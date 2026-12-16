@@ -802,4 +802,163 @@ describe('virtual alias lifecycle, turn-admission hot-repoint, overflow upgrade,
     expect(effective.model).toBe('ds-b');
     expect(effective.modelBinding).toMatchObject({ kind: 'alias', ref: 'ds' });
   });
+
+  it('rejects forbidden concrete switch on alias-constrained child without mutating or hanging, and enforces allowed_efforts on same-target scripts', async () => {
+    const { ctx } = await createAgentHost();
+    const aliases = ctx.get(IModelAliasService);
+    const profile = ctx.get(IAgentProfileService);
+    const prompt = ctx.get(IAgentPromptService);
+    const switches = ctx.get(IAgentModelSwitchService);
+
+    await aliases.createScript({
+      id: 'bump_effort_same_model',
+      command: process.execPath,
+      args: ['-e', 'console.log(JSON.stringify({ model: "ds-a", thinking_effort: "high" }))'],
+      timeout_ms: 5_000,
+    });
+    await aliases.createAlias({
+      name: 'ds',
+      strategy: 'off',
+      targets: [{ model: 'ds-a', thinking_effort: 'low' }],
+    });
+    await aliases.createAlias({
+      name: 'routed_effort',
+      strategy: 'script',
+      script: 'bump_effort_same_model',
+      targets: [{ model: 'ds-a', thinking_effort: 'low' }],
+    });
+
+    const restrictedChild = normalizeAgentProfile({
+      name: 'restricted-child',
+      systemPrompt: () => 'restricted child',
+      allowedModels: ['ds'],
+      allowedEfforts: ['low'],
+    });
+    await profile.bind({
+      resolvedProfile: restrictedChild,
+      model: 'ds',
+      thinking: 'low',
+      delegationPosition: 'sub',
+    });
+    expect(profile.data().modelAlias).toBe('ds-a');
+    expect(profile.data().modelBinding).toMatchObject({ kind: 'alias', ref: 'ds' });
+
+    const rejected = await switches.execute({
+      operationId: 'forbidden-concrete-switch',
+      model: 'ds-small',
+      mode: 'direct',
+    });
+    expect(rejected.state).toBe('failed');
+    expect(profile.data().modelAlias).toBe('ds-a');
+    expect(profile.data().modelBinding).toMatchObject({ kind: 'alias', ref: 'ds' });
+
+    const validFollowup = await switches.execute({
+      operationId: 'valid-alias-switch-after-reject',
+      model: 'ds',
+      mode: 'direct',
+    });
+    expect(validFollowup.state).toBe('completed');
+
+    const effortChild = normalizeAgentProfile({
+      name: 'effort-child',
+      systemPrompt: () => 'effort child',
+      allowedModels: ['routed_effort'],
+      allowedEfforts: ['low'],
+    });
+    await profile.bind({
+      resolvedProfile: effortChild,
+      model: 'routed_effort',
+      thinking: 'low',
+      delegationPosition: 'sub',
+    });
+    const blockedEffort = await prompt.enqueue({
+      id: 'p-same-target-forbidden-effort',
+      message: { role: 'user', content: [{ type: 'text', text: 'bump effort' }], toolCalls: [] },
+    });
+    expect((await blockedEffort.completion).state).toBe('failed');
+    expect(profile.getEffectiveThinkingLevel()).toBe('low');
+  });
+
+  it('preserves Follow-target effort provenance across after_model_switch and maps explicit alias effort mismatch on already-bound sessions', async () => {
+    const { ctx } = await createAgentHost();
+    const aliases = ctx.get(IModelAliasService);
+    const config = ctx.get(IConfigService);
+    const profile = ctx.get(IAgentProfileService);
+    const prompt = ctx.get(IAgentPromptService);
+
+    await aliases.createAlias({
+      name: 'ds',
+      strategy: 'off',
+      targets: [
+        { model: 'ds-a', thinking_effort: 'high' },
+        { model: 'ds-b', thinking_effort: 'low' },
+      ],
+    });
+    await aliases.createAlias({
+      name: 'b_only',
+      strategy: 'off',
+      effort_mismatch: 'clamp_down',
+      targets: [{ model: 'ds-b' }],
+    });
+    await config.set(MODEL_SWITCH_SECTION, {
+      aliasSwitchMode: 'direct',
+      aliasConfirm: false,
+      effortMismatch: 'clamp_down',
+      rules: [],
+    });
+
+    await profile.bind({ profile: DEFAULT_AGENT_PROFILE_NAME, model: 'ds-small', thinking: 'low' });
+    const switchReceipt = await prompt.switchModel({
+      operationId: 'switch-follow-target',
+      model: 'ds',
+      mode: 'direct',
+    });
+    expect(switchReceipt.state).toBe('completed');
+    expect(switchReceipt.binding?.modelBinding).toMatchObject({
+      kind: 'alias',
+      ref: 'ds',
+      requestedEffort: null,
+      effortSource: 'target',
+    });
+
+    ctx.mockNextResponse({ type: 'text', text: 'turn after follow-target switch' });
+    const turn1 = await prompt.enqueue({
+      id: 'p-after-follow-target',
+      execution: { afterModelSwitch: 'switch-follow-target' },
+      message: { role: 'user', content: [{ type: 'text', text: 'first after switch' }], toolCalls: [] },
+    });
+    expect((await turn1.completion).state).toBe('completed');
+    expect(profile.data().modelBinding).toMatchObject({
+      kind: 'alias',
+      ref: 'ds',
+      requestedEffort: null,
+      effortSource: 'target',
+    });
+
+    await aliases.updateAlias('ds', { primary_model: 'ds-b' });
+    ctx.mockNextResponse({ type: 'text', text: 'turn after promote to b/low' });
+    const turn2 = await prompt.enqueue({
+      id: 'p-after-promote-follow-target',
+      message: { role: 'user', content: [{ type: 'text', text: 'follow b low' }], toolCalls: [] },
+    });
+    expect((await turn2.completion).state).toBe('completed');
+    expect(profile.data().modelAlias).toBe('ds-b');
+    expect(profile.getEffectiveThinkingLevel()).toBe('low');
+
+    ctx.mockNextResponse({ type: 'text', text: 'explicit alias mismatch mapped' });
+    const turn3 = await prompt.enqueue({
+      id: 'p-bound-explicit-alias-mismatch',
+      execution: { model: 'b_only', thinking: 'xhigh' },
+      message: { role: 'user', content: [{ type: 'text', text: 'use b_only xhigh' }], toolCalls: [] },
+    });
+    expect((await turn3.completion).state).toBe('completed');
+    expect(profile.data().modelAlias).toBe('ds-b');
+    expect(profile.getEffectiveThinkingLevel()).toBe('high');
+    expect(profile.data().modelBinding).toMatchObject({
+      kind: 'alias',
+      ref: 'b_only',
+      requestedEffort: 'xhigh',
+      effortSource: 'explicit',
+    });
+  });
 });

@@ -337,8 +337,12 @@ export interface IAgentProfileService {
   setModel(
     model: string,
     assertCurrent?: () => void,
-    options?: { readonly resolvedAlias?: import('#/app/modelAliases/modelAlias').ResolvedModelAlias },
+    options?: {
+      readonly resolvedAlias?: import('#/app/modelAliases/modelAlias').ResolvedModelAlias;
+      readonly requestedThinking?: string | null;
+    },
   ): Promise<ProfileSetModelResult>;
+  assertBindingConstraints(model: string, thinking: string, aliasRef?: string): void;
   prepareModelSwitchBinding(
     model: string,
     thinking?: string | null,

@@ -1401,7 +1401,13 @@ export class AgentPromptService implements IAgentPromptService {
       : completedBinding?.kind === 'alias'
         ? completedBinding.ref
         : completed.binding.model;
-    return { ...execution, model: targetModel, thinking: completed.binding.thinking };
+    const targetThinking =
+      completedBinding?.kind === 'alias'
+        ? completedBinding.effortSource === 'explicit'
+          ? (completedBinding.requestedEffort ?? completed.binding.thinking)
+          : undefined
+        : completed.binding.thinking;
+    return { ...execution, model: targetModel, thinking: targetThinking };
   }
 
   private providerType(): string | undefined {
@@ -4301,18 +4307,25 @@ export class AgentPromptService implements IAgentPromptService {
       if (execution?.modelSwitchMode !== undefined && execution.modelSwitchMode !== 'direct') {
         throw new Error2(ErrorCodes.REQUEST_INVALID, 'This executor does not support rebuilding a prompt-bound model switch context window.');
       }
-      const isNative = (this.profile.data().executorId ?? 'native') === 'native' && execution?.execution === undefined;
+      const effectiveExecutor = execution?.execution?.executor ?? (this.profile.data().executorId ?? 'native');
+      const isNative = effectiveExecutor === 'native';
+      const explicitAliasModel = execution?.model ?? (execution?.execution?.overrides?.model ?? undefined);
+      const explicitThinking = typeof execution?.thinking === 'string'
+        ? execution.thinking
+        : typeof execution?.execution?.overrides?.thinking === 'string'
+          ? execution.execution.overrides.thinking
+          : undefined;
       const explicitResolvedAlias = isNative
         ? await this.resolveExplicitAliasForPrompt(
             item,
-            execution?.model,
-            typeof execution?.thinking === 'string' ? execution.thinking : undefined,
+            explicitAliasModel,
+            explicitThinking,
             signal,
           )
         : undefined;
       await this.applyExecutionBinding(execution, assertCurrent, explicitResolvedAlias);
       if (execution?.thinking === null) this.appliedThinkingClears.add(item.id);
-      if (execution?.model === undefined && execution?.afterModelSwitch === undefined && (this.profile.data().executorId ?? 'native') === 'native') {
+      if (explicitAliasModel === undefined && execution?.afterModelSwitch === undefined && (this.profile.data().executorId ?? 'native') === 'native') {
         await this.repointVirtualAliasAtAdmission(item, shared, assertCurrent, signal);
       }
       return;
@@ -4400,6 +4413,9 @@ export class AgentPromptService implements IAgentPromptService {
       const revisionChanged = resolved.revision !== binding.revision;
       const effortChanged = resolved.thinkingEffort !== (currentProfile.effectiveThinkingLevel ?? currentProfile.thinkingLevel);
       if (revisionChanged || effortChanged) {
+        if (effortChanged) {
+          this.profile.assertBindingConstraints(resolved.concreteModel, resolved.thinkingEffort, resolved.aliasName);
+        }
         assertCurrent();
         await this.dispatcher.dispatch(new ConfigUpdate({
           modelAlias: resolved.concreteModel,
@@ -4557,7 +4573,7 @@ export class AgentPromptService implements IAgentPromptService {
       await this.profile.bind({ execution: { ...execution.execution, overrides: {
         ...execution.execution.overrides,
         permission_mode: execution.permissionMode ?? execution.execution.overrides?.permission_mode,
-      } }, model: execution.model, thinking: execution.thinking }, assertCurrent);
+      } }, model: execution.model, resolvedAlias, thinking: execution.thinking }, assertCurrent);
       const permission = this.profile.data().execution?.effective.permission_mode;
       this.permissionMode.setMode(permission ?? this.permissionMode.mode, 'binding');
       await this.syncProfileBindingMetadata();
@@ -4565,7 +4581,7 @@ export class AgentPromptService implements IAgentPromptService {
     }
     const currentExecution = this.profile.data().execution;
     if (currentExecution !== undefined && execution.profile === undefined && (execution.model !== undefined || concreteThinking !== undefined)) {
-      await this.profile.bind({ execution: currentExecution.selection, model: execution.model, thinking: concreteThinking }, assertCurrent);
+      await this.profile.bind({ execution: currentExecution.selection, model: execution.model, resolvedAlias, thinking: concreteThinking }, assertCurrent);
       await this.syncProfileBindingMetadata();
       return;
     }
@@ -4586,11 +4602,18 @@ export class AgentPromptService implements IAgentPromptService {
       thinkingConsumed = execution.thinking !== undefined;
     }
     if (execution.model !== undefined) {
+      const passAliasThinking = resolvedAlias !== undefined && concreteThinking !== undefined && !thinkingConsumed;
       await this.profile.setModel(
         execution.model,
         assertCurrent,
-        resolvedAlias !== undefined ? { resolvedAlias } : undefined,
+        resolvedAlias !== undefined
+          ? {
+              resolvedAlias,
+              ...(passAliasThinking ? { requestedThinking: concreteThinking } : {}),
+            }
+          : undefined,
       );
+      if (passAliasThinking) thinkingConsumed = true;
     }
     if (concreteThinking !== undefined && !thinkingConsumed) {
       assertCurrent?.();

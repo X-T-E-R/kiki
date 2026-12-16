@@ -524,6 +524,254 @@ describe('kap-server model aliases, routing scripts, and switch policy REST API'
       expect(scriptedTurn1.body.code).toBe(0);
       await waitIdle(sid2);
       expect(requestedModels).toEqual(['ds-a-remote', 'ds-b-remote', 'ds-b-remote']);
+
+      const s3 = await requestJson<{ id: string }>('POST', '/api/sessions', {
+        metadata: { cwd: workspaceDir },
+      });
+      expect(s3.body.code).toBe(0);
+      const sid3 = s3.body.data.id;
+      const nativeExecTurn = await requestJson<Record<string, unknown>>('POST', `/api/sessions/${encodeURIComponent(sid3)}/prompts`, {
+        execution: { executor: 'native' },
+        model: 'routed',
+        content: [{ type: 'text', text: 'native execution scripted turn' }],
+      });
+      expect(nativeExecTurn.body.code).toBe(0);
+      await waitIdle(sid3);
+      expect(requestedModels.at(-1)).toBe('ds-b-remote');
+
+      const boundMismatch = await requestJson<Record<string, unknown>>('POST', `/api/sessions/${encodeURIComponent(sid3)}/prompts`, {
+        model: 'ds',
+        thinking: 'xhigh',
+        content: [{ type: 'text', text: 'bound explicit alias effort mismatch' }],
+      });
+      expect(boundMismatch.body.code).toBe(0);
+      await waitIdle(sid3);
+
+      const enableConfirm = await requestJson<Record<string, unknown>>('POST', '/api/config', {
+        model_switch: { alias_confirm: true },
+      });
+      expect(enableConfirm.body.code).toBe(0);
+      const promoteBack = await requestJson<Record<string, unknown>>('PATCH', '/api/model-aliases/ds', {
+        primary_model: 'ds-a',
+      });
+      expect(promoteBack.body.code).toBe(0);
+
+      const countBeforeConfirm = requestedModels.length;
+      const blockedWithPromptId = await requestJson<Record<string, unknown>>('POST', `/api/sessions/${encodeURIComponent(sid1)}/prompts`, {
+        prompt_id: 'pid-confirm-live-1',
+        content: [{ type: 'text', text: 'needs confirmation live' }],
+      });
+      expect(blockedWithPromptId.body.code).toBe(ErrorCode.VALIDATION_FAILED);
+      expect((blockedWithPromptId.body as unknown as { details?: Record<string, unknown> }).details).toMatchObject({
+        reason: 'model_switch_confirmation_required',
+        alias: 'ds',
+        fromModel: 'ds-b',
+        toModel: 'ds-a',
+      });
+      expect(requestedModels.length).toBe(countBeforeConfirm);
+
+      const confirmedSamePromptId = await requestJson<Record<string, unknown>>('POST', `/api/sessions/${encodeURIComponent(sid1)}/prompts`, {
+        prompt_id: 'pid-confirm-live-1',
+        confirm_alias_repoint: true,
+        content: [{ type: 'text', text: 'needs confirmation live' }],
+      });
+      expect(confirmedSamePromptId.body.code).toBe(0);
+      await waitIdle(sid1);
+      expect(requestedModels.length).toBe(countBeforeConfirm + 1);
+      expect(requestedModels.at(-1)).toBe('ds-a-remote');
+
+      const promoteForDurable = await requestJson<Record<string, unknown>>('PATCH', '/api/model-aliases/ds', {
+        primary_model: 'ds-b',
+      });
+      expect(promoteForDurable.body.code).toBe(0);
+
+      const countBeforeDurable = requestedModels.length;
+      const blockedDurable = await requestJson<Record<string, unknown>>('POST', `/api/sessions/${encodeURIComponent(sid1)}/prompts`, {
+        admission: 'durable',
+        prompt_id: 'pid-confirm-durable-1',
+        content: [{ type: 'text', text: 'needs confirmation durable' }],
+      });
+      expect(blockedDurable.body.code).toBe(ErrorCode.VALIDATION_FAILED);
+      expect((blockedDurable.body as unknown as { details?: Record<string, unknown> }).details).toMatchObject({
+        reason: 'model_switch_confirmation_required',
+        alias: 'ds',
+        fromModel: 'ds-a',
+        toModel: 'ds-b',
+      });
+      expect(requestedModels.length).toBe(countBeforeDurable);
+
+      const confirmedDurable = await requestJson<Record<string, unknown>>('POST', `/api/sessions/${encodeURIComponent(sid1)}/prompts`, {
+        admission: 'durable',
+        prompt_id: 'pid-confirm-durable-1',
+        confirm_alias_repoint: true,
+        content: [{ type: 'text', text: 'needs confirmation durable' }],
+      });
+      expect(confirmedDurable.body.code).toBe(0);
+      for (let i = 0; i < 100 && requestedModels.length < countBeforeDurable + 1; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      await waitIdle(sid1);
+      expect(requestedModels.length).toBe(countBeforeDurable + 1);
+      expect(requestedModels.at(-1)).toBe('ds-b-remote');
+    } finally {
+      await new Promise<void>((resolve) => providerServer.close(() => resolve()));
+    }
+  });
+
+  it('bypasses dead provider auth when scripted or promoted alias routes to an authenticated provider, projects alias preview effort, and allows CRUD beside malformed TOML siblings', async () => {
+    const requestedModels: string[] = [];
+    const providerServer: Server = createServer((req, res) => {
+      let raw = '';
+      req.on('data', (chunk) => {
+        raw += String(chunk);
+      });
+      req.on('end', () => {
+        const parsed = JSON.parse(raw) as { model?: string; stream?: boolean };
+        if (typeof parsed.model === 'string') requestedModels.push(parsed.model);
+        if (parsed.stream === true) {
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.write(`data: ${JSON.stringify({ id: 'cmpl-2', object: 'chat.completion.chunk', model: parsed.model ?? 'live-remote', choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' }, finish_reason: null }] })}\n\n`);
+          res.write(`data: ${JSON.stringify({ id: 'cmpl-2', object: 'chat.completion.chunk', model: parsed.model ?? 'live-remote', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } })}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          id: 'cmpl-2',
+          object: 'chat.completion',
+          model: parsed.model ?? 'live-remote',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+        }));
+      });
+    });
+    await new Promise<void>((resolve) => providerServer.listen(0, '127.0.0.1', () => resolve()));
+    const providerPort = (providerServer.address() as { port: number }).port;
+
+    const toml = [
+      'default_model = "preview_low"',
+      '',
+      '[providers.dead_prov]',
+      'type = "openai"',
+      'base_url = "http://127.0.0.1:1/v1"',
+      '',
+      '[providers.live_prov]',
+      'type = "openai"',
+      'api_key = "sk-live"',
+      `base_url = "http://127.0.0.1:${providerPort}/v1"`,
+      '',
+      '[models.m-dead]',
+      'provider = "dead_prov"',
+      'model = "dead-remote"',
+      'max_context_size = 128000',
+      'capabilities = ["thinking"]',
+      'support_efforts = ["low", "high"]',
+      'default_effort = "high"',
+      '',
+      '[models.m-live]',
+      'provider = "live_prov"',
+      'model = "live-remote"',
+      'max_context_size = 128000',
+      'capabilities = ["thinking"]',
+      'support_efforts = ["low", "medium", "high"]',
+      'default_effort = "high"',
+      '',
+      '[model_routing_scripts.pick_live]',
+      `command = ${JSON.stringify(process.execPath)}`,
+      'args = ["-e", "console.log(JSON.stringify({ model: \\"m-live\\" }))"]',
+      'timeout_ms = 5000',
+      '',
+      '[model_aliases.preview_low]',
+      'strategy = "off"',
+      'targets = [{ model = "m-live", thinking_effort = "low" }]',
+      '',
+      '[model_aliases.cross_script]',
+      'strategy = "script"',
+      'script = "pick_live"',
+      'targets = [{ model = "m-dead" }, { model = "m-live" }]',
+      '',
+      '[model_aliases.cross_promote]',
+      'strategy = "off"',
+      'targets = [{ model = "m-dead" }, { model = "m-live" }]',
+      '',
+      '[model_aliases.malformed_empty]',
+      'strategy = "off"',
+      'targets = []',
+      '',
+    ].join('\n');
+
+    const waitIdle = async (sessionId: string): Promise<void> => {
+      for (let i = 0; i < 100; i += 1) {
+        const status = await requestJson<{ busy: boolean }>('GET', `/api/sessions/${encodeURIComponent(sessionId)}/status`);
+        if (status.body.code === 0 && !status.body.data.busy) return;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      throw new Error('Timed out waiting for session idle');
+    };
+
+    try {
+      await boot(toml);
+
+      const createdSibling = await requestJson<Record<string, unknown>>('POST', '/api/model-aliases', {
+        name: 'healthy_sibling',
+        strategy: 'off',
+        targets: [{ model: 'm-live' }],
+      });
+      expect(createdSibling.status).toBe(201);
+      expect(createdSibling.body.code).toBe(0);
+
+      const unbound = await requestJson<{ id: string }>('POST', '/api/sessions', {
+        metadata: { cwd: workspaceDir },
+      });
+      expect(unbound.body.code).toBe(0);
+      const unboundModels = await requestJson<{ current: Record<string, unknown> }>(
+        'GET',
+        `/api/sessions/${encodeURIComponent(unbound.body.data.id)}/models`,
+      );
+      expect(unboundModels.body.code).toBe(0);
+      expect(unboundModels.body.data.current).toMatchObject({
+        model: 'm-live',
+        thinking_effort: 'low',
+        model_binding: { kind: 'alias', ref: 'preview_low' },
+      });
+
+      const scriptedSession = await requestJson<{ id: string }>('POST', '/api/sessions', {
+        metadata: { cwd: workspaceDir },
+      });
+      expect(scriptedSession.body.code).toBe(0);
+      const scriptedPrompt = await requestJson<Record<string, unknown>>(
+        'POST',
+        `/api/sessions/${encodeURIComponent(scriptedSession.body.data.id)}/prompts`,
+        {
+          model: 'cross_script',
+          content: [{ type: 'text', text: 'route past dead provider' }],
+        },
+      );
+      expect(scriptedPrompt.body.code).toBe(0);
+      await waitIdle(scriptedSession.body.data.id);
+      expect(requestedModels).toEqual(['live-remote']);
+
+      const promotedSession = await requestJson<{ id: string }>('POST', '/api/sessions', {
+        metadata: { cwd: workspaceDir },
+        agent_config: { model: 'cross_promote' },
+      });
+      expect(promotedSession.body.code).toBe(0);
+      const promoteRes = await requestJson<Record<string, unknown>>('PATCH', '/api/model-aliases/cross_promote', {
+        primary_model: 'm-live',
+      });
+      expect(promoteRes.body.code).toBe(0);
+
+      const promotedPrompt = await requestJson<Record<string, unknown>>(
+        'POST',
+        `/api/sessions/${encodeURIComponent(promotedSession.body.data.id)}/prompts`,
+        {
+          content: [{ type: 'text', text: 'follow promoted live provider' }],
+        },
+      );
+      expect(promotedPrompt.body.code).toBe(0);
+      await waitIdle(promotedSession.body.data.id);
+      expect(requestedModels).toEqual(['live-remote', 'live-remote']);
     } finally {
       await new Promise<void>((resolve) => providerServer.close(() => resolve()));
     }

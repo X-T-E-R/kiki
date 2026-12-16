@@ -157,6 +157,7 @@ function resolvePreTurnThinkingEffort(
   currentModel: string | null,
   profile: PanelProfileDefinition | undefined,
   personaThinking: string | undefined,
+  modelBinding?: ProfileModelBinding,
 ): string | null {
   if (executorId !== 'native') {
     const requested = resolveMainThinkingCandidate({
@@ -185,18 +186,29 @@ function resolvePreTurnThinkingEffort(
     model.protocol,
     model.providerType,
   );
-  let base;
-  try {
-    base = resolveThinkingEffortForModel(
-      requestedThinking,
-      thinkingConfig,
-      model,
-      strictValidation,
-      true,
-      model.id,
-    );
-  } catch {
-    return null;
+  let base: string;
+  const resolvedAlias =
+    modelBinding?.kind === 'alias'
+      ? core.accessor.get(IModelAliasService).resolvePrimary(modelBinding.ref, {
+          requestedEffort: requestedThinking,
+          effortSource: requestedThinking !== undefined ? 'explicit' : 'target',
+        })
+      : undefined;
+  if (resolvedAlias !== undefined) {
+    base = resolvedAlias.thinkingEffort;
+  } else {
+    try {
+      base = resolveThinkingEffortForModel(
+        requestedThinking,
+        thinkingConfig,
+        model,
+        strictValidation,
+        true,
+        model.id,
+      );
+    } catch {
+      return null;
+    }
   }
   return resolveForcedThinkingEffort(
     thinkingConfig?.forcedEffort,
@@ -390,7 +402,7 @@ async function resolveSessionModels(
     ? (explicitThinkingLevel ?? null)
     : status.thinking_level !== ''
       ? status.thinking_level
-      : (explicitThinkingLevel ?? resolvePreTurnThinkingEffort(core, executorId, currentModel, profile, personaThinking));
+      : (explicitThinkingLevel ?? resolvePreTurnThinkingEffort(core, executorId, currentModel, profile, personaThinking, modelBinding));
   const thinking = thinkingEffort === null ? null : thinkingEffort !== 'off';
   const permissionMode = status.permission !== ''
     ? status.permission

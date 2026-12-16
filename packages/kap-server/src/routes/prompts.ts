@@ -26,16 +26,20 @@ import {
   IAgentPermissionModeService,
   IAgentPlanService,
   IAgentTaskService,
+  IAgentTokenCountingService,
   IAgentProfileService,
   IAgentToolPolicyService,
   IAgentPromptService,
   IAgentSkillService,
   IAgentUsageService,
   IAgentGoalService,
+  IConfigService,
   IEventBus,
   IEventDispatcher,
   IEventService,
   IFileService,
+  IModelAliasService,
+  IModelService,
   ISessionMediaStore,
   ISessionMetadata,
   ISessionIndex,
@@ -101,6 +105,7 @@ import {
   modelSwitchReceiptSchema,
   queuedModelSwitchSchema,
   modelSwitchActionSchema,
+  resolveModelSwitchPolicy,
   validateSupportedOutputSchema,
   type PromptSkillActivation,
 } from '@kiki/protocol';
@@ -116,6 +121,12 @@ import { delegatorRef } from '@kiki/agent-core-v2/session/agentLifecycle/subagen
 import { COLLABORATION_TASK_NAME_LABEL } from '@kiki/agent-core-v2/session/agentCollaboration/registry';
 import { latestAssistantText } from '@kiki/agent-core-v2/session/subagent/runAgentTurn';
 import { IAgentContextMemoryService } from '@kiki/agent-core-v2/agent/contextMemory/contextMemory';
+import type { ProfileModelBinding } from '@kiki/agent-core-v2/agent/profile/profileOps';
+import { MODEL_SWITCH_SECTION, type ModelSwitchPreferencesConfig } from '@kiki/agent-core-v2/app/modelSwitchPreferences/configSection';
+import {
+  PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET,
+  readPersistedAgentProfileSnapshot,
+} from '@kiki/agent-core-v2/session/agentProfileSnapshot';
 import { readColdSessionMeta } from '../services/snapshot/coldSessionMeta';
 import { ensurePromptAuthReady } from '../lib/promptAuth';
 import { projectPromptContentParts } from '../services/messages/messageProjection';
@@ -952,6 +963,9 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
           }
           budgetRelease = budget.release;
         }
+        if (ingressExecution === undefined) {
+          await assertAliasRepointConfirmedBeforeEnqueue(core, session_id, live, req.body, signal);
+        }
         if (req.body.admission === 'durable' && ingressExecution === undefined) {
           const body = { ...req.body, admission: undefined };
           const releasePreempt = preemptLiveDurableSteer(core, live, liveAgent, req.body, effectiveDeliveryMode, steerTarget);
@@ -1005,7 +1019,10 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
             files!);
           return resolveContent(signal);
         });
-        await subphase('auth_ready', () => ensurePromptAuthReady(session, resolved.accessor, req.body));
+        await subphase('auth_ready', () => ensurePromptAuthReady(session, resolved.accessor, {
+          ...req.body,
+          hasMedia: !isPlainTextOnly,
+        }));
 
         if (!isPlainTextOnly) {
           const telemetry = core.accessor.get(ITelemetryService).withContext({ sessionId: session_id });
@@ -1840,6 +1857,128 @@ export function watchPromptSettlements(events: IEventBus): {
       await pending;
     },
   };
+}
+
+async function assertAliasRepointConfirmedBeforeEnqueue(
+  core: Scope,
+  sessionId: string,
+  live: ISessionScopeHandle | undefined,
+  body: z.infer<typeof promptSubmissionSchema>,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (
+    body.confirm_alias_repoint === true ||
+    body.after_model_switch !== undefined ||
+    body.model !== undefined ||
+    body.execution !== undefined ||
+    body.profile !== undefined
+  ) {
+    return;
+  }
+  const aliasService = core.accessor.get(IModelAliasService);
+  const targetAgentId = body.agent_id ?? MAIN_AGENT_ID;
+  let currentModel: string | undefined;
+  let currentBinding: ProfileModelBinding | undefined;
+  let executorId: string | undefined;
+  let estimatedTokens: number | undefined;
+  let contextHasMedia = false;
+
+  if (live !== undefined) {
+    const agent = live.accessor.get(IAgentLifecycleService).get(targetAgentId);
+    if (agent === undefined) return;
+    if (body.prompt_id !== undefined && agent.accessor.get(IAgentPromptService).lookup(body.prompt_id) !== undefined) return;
+    const data = agent.accessor.get(IAgentProfileService).data();
+    currentModel = data.modelAlias;
+    currentBinding = data.modelBinding;
+    executorId = data.executorId;
+    estimatedTokens = agent.accessor.get(IAgentTokenCountingService).get().size;
+    contextHasMedia = agent.accessor.get(IAgentContextMemoryService)
+      .get()
+      .some((msg) => msg.content.some((part) => part.type !== 'text'));
+  } else {
+    const summary = await core.accessor.get(ISessionIndex).get(sessionId);
+    if (summary === undefined) return;
+    const saved = await readColdSessionMeta(core, summary.workspaceId, sessionId);
+    const agentMeta = saved?.agents?.[targetAgentId];
+    const snapshot = await readPersistedAgentProfileSnapshot(
+      core,
+      summary.workspaceId,
+      sessionId,
+      targetAgentId,
+      agentMeta,
+      signal,
+      { inlineByteBudget: PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET, skipRequestAndMcp: true },
+    );
+    currentModel = snapshot?.modelAlias ?? agentMeta?.model;
+    currentBinding = snapshot?.modelBinding ?? agentMeta?.modelBinding;
+    executorId = snapshot?.executorId ?? agentMeta?.executor;
+  }
+
+  if (currentBinding?.kind !== 'alias' || (executorId ?? 'native') !== 'native') return;
+  if (!aliasService.has(currentBinding.ref)) return;
+
+  const hasMedia = contextHasMedia || body.content.some((part) => part.type !== 'text');
+  const resolved = await aliasService.resolveForAdmission(
+    currentBinding.ref,
+    {
+      sessionId,
+      agentId: targetAgentId,
+      callerKind: targetAgentId === MAIN_AGENT_ID ? 'main' : 'subagent',
+      currentModel,
+      estimatedTokens,
+      hasMedia,
+    },
+    {
+      requestedEffort: currentBinding.requestedEffort,
+      effortSource: currentBinding.effortSource,
+      signal,
+    },
+  );
+  signal?.throwIfAborted();
+  if (resolved === undefined || resolved.concreteModel === currentModel) return;
+
+  const config = core.accessor.get(IConfigService);
+  const models = core.accessor.get(IModelService);
+  const switchConfig = config.get<ModelSwitchPreferencesConfig>(MODEL_SWITCH_SECTION);
+  const sourceModelSwitchMode = currentModel !== undefined ? models.get(currentModel)?.switchMode : undefined;
+  const policy = resolveModelSwitchPolicy(
+    {
+      defaultMode: switchConfig?.defaultMode ?? 'fresh',
+      confirm: switchConfig?.confirm ?? true,
+      overflowMode: switchConfig?.overflowMode ?? 'compact',
+      effortMismatch: switchConfig?.effortMismatch ?? 'nearest',
+      aliasSwitchMode: switchConfig?.aliasSwitchMode ?? 'direct',
+      aliasConfirm: switchConfig?.aliasConfirm ?? false,
+      rules: switchConfig?.rules ?? [],
+    },
+    currentModel ?? '',
+    resolved.concreteModel,
+    undefined,
+    {
+      sourceModelSwitchMode,
+      aliasSwitchMode: resolved.switchMode,
+      aliasOverflowMode: resolved.overflowMode,
+      aliasEffortMismatch: resolved.effortMismatch,
+      isAliasRepoint: true,
+    },
+  );
+  if (!policy.confirm) return;
+  throw new Error2(
+    ErrorCodes.REQUEST_INVALID,
+    `Model alias "${resolved.aliasName}" repoint from "${currentModel ?? ''}" to "${resolved.concreteModel}" (${policy.mode}) requires confirmation.`,
+    {
+      details: {
+        reason: 'model_switch_confirmation_required',
+        alias: resolved.aliasName,
+        fromModel: currentModel,
+        toModel: resolved.concreteModel,
+        mode: policy.mode,
+        overflowMode: policy.overflowMode,
+        effortMismatch: policy.effortMismatch,
+        ...(policy.matchedRuleId !== undefined ? { matchedRuleId: policy.matchedRuleId } : {}),
+      },
+    },
+  );
 }
 
 const PROMPT_ERROR_SPEC: MappedErrorSpec = {

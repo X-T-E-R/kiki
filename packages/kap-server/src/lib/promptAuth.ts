@@ -5,6 +5,7 @@ import {
   Error2,
   ErrorCodes,
   IAgentProfileService,
+  IAgentScopeContext,
   IAuthSummaryService,
   IBootstrapService,
   IConfigService,
@@ -13,6 +14,8 @@ import {
   IPluginLlmDirectoryService,
   IProviderService,
   ISessionAgentProfileCatalog,
+  ISessionContext,
+  MAIN_AGENT_ID,
   type IAgentScopeHandle,
   type ISessionScopeHandle,
 } from '@kiki/agent-core-v2';
@@ -180,10 +183,43 @@ async function ensureNativeModelAuthReady(
   await authSummary.ensureReady(model);
 }
 
+async function resolveEffectiveAuthModel(
+  session: ISessionScopeHandle,
+  accessor: IAgentScopeHandle['accessor'],
+  profile: IAgentProfileService,
+  candidate: string | undefined,
+  hasMedia?: boolean,
+): Promise<string | undefined> {
+  const models = accessor.get(IModelService);
+  const rawCandidate = candidate ?? models.getDefaultModel();
+  if (rawCandidate === undefined || rawCandidate === '') return candidate;
+  const aliases = accessor.get(IModelAliasService);
+  if (!aliases.has(rawCandidate)) return candidate;
+  const data = profile.data();
+  const binding = data.modelBinding;
+  const sessionId = session.accessor.get(ISessionContext).sessionId;
+  const agentId = accessor.get(IAgentScopeContext).agentId;
+  const resolved = await aliases.resolveForAdmission(
+    rawCandidate,
+    {
+      sessionId,
+      agentId,
+      callerKind: agentId === MAIN_AGENT_ID ? 'main' : 'subagent',
+      currentModel: data.modelAlias,
+      hasMedia,
+    },
+    {
+      requestedEffort: binding?.kind === 'alias' && binding.ref === rawCandidate ? binding.requestedEffort : undefined,
+      effortSource: binding?.kind === 'alias' && binding.ref === rawCandidate ? binding.effortSource : 'target',
+    },
+  );
+  return resolved?.concreteModel ?? candidate;
+}
+
 export async function ensurePromptAuthReady(
   session: ISessionScopeHandle,
   accessor: IAgentScopeHandle['accessor'],
-  overrides: { readonly execution?: ExecutionSelection; readonly model?: string; readonly profile?: string } = {},
+  overrides: { readonly execution?: ExecutionSelection; readonly model?: string; readonly profile?: string; readonly hasMedia?: boolean } = {},
 ): Promise<void> {
   const profile = accessor.get(IAgentProfileService);
   const execution = overrides.execution;
@@ -220,9 +256,13 @@ export async function ensurePromptAuthReady(
       const selected = selectedName === DEFAULT_AGENT_PROFILE_NAME ? catalog.getDefault() : catalog.get(selectedName);
       if (selected !== undefined && await endpointReady(selected)) return;
     }
-    await ensureNativeModelAuthReady(accessor, await nativeExecutionAuthModel(
+    const rawExecutionModel = await nativeExecutionAuthModel(
       session, accessor, profile, execution, fileProfile, overrides.model,
-    ));
+    );
+    const effectiveExecutionModel = await resolveEffectiveAuthModel(
+      session, accessor, profile, rawExecutionModel, overrides.hasMedia,
+    );
+    await ensureNativeModelAuthReady(accessor, effectiveExecutionModel);
     return;
   }
   const selectedProfile = overrides.profile;
@@ -237,7 +277,8 @@ export async function ensurePromptAuthReady(
       if (await endpointReady(selected)) return;
       model = selected.modelAlias;
     } else {
-      model = profile.getModel() || undefined;
+      const currentBinding = profile.data().modelBinding;
+      model = currentBinding?.kind === 'alias' ? currentBinding.ref : (profile.getModel() || undefined);
       if (model === undefined && profile.data().profileName === undefined) {
         const catalog = session.accessor.get(ISessionAgentProfileCatalog);
         await catalog.ready;
@@ -248,7 +289,8 @@ export async function ensurePromptAuthReady(
       }
     }
   }
-  await ensureNativeModelAuthReady(accessor, model);
+  const effectiveModel = await resolveEffectiveAuthModel(session, accessor, profile, model, overrides.hasMedia);
+  await ensureNativeModelAuthReady(accessor, effectiveModel);
 }
 
 function currentBoundEndpoint(
@@ -294,7 +336,9 @@ async function nativeExecutionAuthModel(
   const requested = execution.profile_file === undefined ? execution : { ...execution, profile_file: fileProfile?.sourcePath };
   const defaults = config.get<AgentExecutorOverridesConfig>(AGENT_EXECUTOR_OVERRIDES_SECTION)?.[requested.executor]?.defaults;
   const configured = config.get<string>('defaultModel')?.trim();
-  const engineModel = configured === undefined || configured.length === 0 ? undefined : models.resolveId(configured);
+  const engineModel = configured === undefined || configured.length === 0
+    ? undefined
+    : (models.resolveId(configured) ?? (accessor.get(IModelAliasService).has(configured) ? configured : undefined));
   const binding = profile.data();
   const liveModel = binding.execution === undefined && (binding.executorId ?? 'native') === requested.executor
     ? profile.getModel() || undefined
