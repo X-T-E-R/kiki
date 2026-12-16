@@ -358,7 +358,7 @@ export function registerRemoteConnectionRoutes(app: FastifyInstance, admission: 
         const defaultRegisterOps: readonly BridgeOperation[] = borrowTools
           ? ['read', 'send', 'wait', 'wake', 'create', 'tools']
           : ['read', 'send', 'wait', 'wake', 'create'];
-        const bridge = input.purpose === 'gui' && input.requestBridge !== false
+        const bridge = input.purpose === 'gui' && input.requestBridge !== false && (input.enableInbound || input.requestBridge === true)
           ? await buildSshPairBridge({ bridgeOperations: input.bridgeOperations ?? defaultRegisterOps, borrowTools })
           : undefined;
         return manager.registerSsh(input, controller.signal, bridge);

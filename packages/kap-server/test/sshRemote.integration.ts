@@ -8,7 +8,8 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PEER_BRIDGE_CAPABILITY_GUI_FORWARD_V1, type ConnectionIdentity, type SshRemoteProfile, type SshRemotePlan, type RemoteConnection } from '@kiki/protocol';
 import { createKlient, createConnectionKlient } from '@kiki/klient/http';
-import { ISessionManager, ISessionContext, ensureMainAgent, IListThreadsTool, IReadThreadTool, ISendMessageToThreadTool, IThreadMailboxStore, IRemoteSpaceToolBridgeService, type ThreadRef } from '@kiki/agent-core-v2';
+import { IConfigService, ISessionManager, ISessionContext, ensureMainAgent, IListThreadsTool, IReadThreadTool, ISendMessageToThreadTool, IThreadMailboxStore, IRemoteSpaceToolBridgeService, type ThreadRef } from '@kiki/agent-core-v2';
+import { THREAD_COMMUNICATION_SECTION } from '@kiki/agent-core-v2/app/threadCommunication/configSection';
 import { startServer, type RunningServer } from '../src/start';
 import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
 import { AdmissionError, ConnectionAdmission } from '../src/services/connections/admission';
@@ -327,6 +328,70 @@ describe('SSH connector consumed by real source KAP/broker/thread bridge', () =>
     const link = bridgeStatus.outbound.find((entry) => entry.connectionId === record.id);
     expect(link?.grant.operations).toEqual(['read', 'send', 'wait', 'wake', 'create', 'tools']);
     expect(link?.borrowTools).toBe(true);
+  }, 60000);
+  it('uses /provision when /ssh/register has enableInbound=false and default requestBridge for older-peer compatibility', async () => {
+    const f = await realKapSshFixture();
+    const approvePeerSpy = vi.spyOn(f.target.admission, 'approvePeer');
+    try {
+      expect(f.target.admission.status().enabled).toBe(false);
+      const disabledPlan = await f.ready();
+      await expect(ownerCall(f.source, '/api/remote-connections/ssh/register', {
+        purpose: 'gui',
+        planId: disabledPlan.id,
+        label: 'Older Peer Disabled',
+        enableInbound: false,
+        backgroundSummary: false,
+      })).rejects.toThrow('inbound_disabled');
+      expect(f.target.admission.status().enabled).toBe(false);
+      expect(approvePeerSpy).not.toHaveBeenCalled();
+
+      await f.target.admission.setEnabled(true);
+      const enabledPlan = await f.ready();
+      const record = await ownerCall<RemoteConnection>(f.source, '/api/remote-connections/ssh/register', {
+        purpose: 'gui',
+        planId: enabledPlan.id,
+        label: 'Older Peer Enabled',
+        enableInbound: false,
+        backgroundSummary: false,
+      });
+      expect(record.purposes).toEqual(['gui']);
+      expect(approvePeerSpy).not.toHaveBeenCalled();
+    } finally {
+      approvePeerSpy.mockRestore();
+    }
+  }, 60000);
+  it('preserves explicit thread_communication=false on both source and target during GUI SSH registration', async () => {
+    const f = await realKapSshFixture();
+    await f.source.core.accessor.get(IConfigService).set(THREAD_COMMUNICATION_SECTION, { enabled: false });
+    await f.target.core.accessor.get(IConfigService).set(THREAD_COMMUNICATION_SECTION, { enabled: false });
+    expect(f.source.core.accessor.get(IConfigService).get<{ enabled?: boolean }>(THREAD_COMMUNICATION_SECTION)?.enabled).toBe(false);
+    expect(f.target.core.accessor.get(IConfigService).get<{ enabled?: boolean }>(THREAD_COMMUNICATION_SECTION)?.enabled).toBe(false);
+
+    const planBothOff = await f.ready();
+    const recordBothOff = await ownerCall<RemoteConnection>(f.source, '/api/remote-connections/ssh/register', {
+      purpose: 'gui',
+      planId: planBothOff.id,
+      label: 'Both Threads Off',
+      enableInbound: true,
+      backgroundSummary: false,
+    });
+    expect(recordBothOff.purposes).toEqual(['gui']);
+    expect(f.source.core.accessor.get(IConfigService).get<{ enabled?: boolean }>(THREAD_COMMUNICATION_SECTION)?.enabled).toBe(false);
+    expect(f.target.core.accessor.get(IConfigService).get<{ enabled?: boolean }>(THREAD_COMMUNICATION_SECTION)?.enabled).toBe(false);
+    expect((await ownerCall<{ outbound: unknown[] }>(f.source, '/api/thread-bridges')).outbound).toEqual([]);
+    expect((await ownerCall<{ inbound: unknown[] }>(f.target, '/api/thread-bridges')).inbound).toEqual([]);
+
+    await f.target.core.accessor.get(IConfigService).set(THREAD_COMMUNICATION_SECTION, { enabled: true });
+    const planSourceOff = await f.ready();
+    const recordSourceOff = await ownerCall<RemoteConnection>(f.source, '/api/remote-connections/ssh/register', {
+      purpose: 'gui',
+      planId: planSourceOff.id,
+      label: 'Source Threads Off',
+      enableInbound: true,
+      backgroundSummary: false,
+    });
+    expect(recordSourceOff.purposes).toEqual(['gui', 'bridge']);
+    expect(f.source.core.accessor.get(IConfigService).get<{ enabled?: boolean }>(THREAD_COMMUNICATION_SECTION)?.enabled).toBe(false);
   }, 60000);
   it('uses the same SSH lease in actual headless ThreadList/ThreadSend, independent bridge auth and target mailbox', async () => {
     const f = await realKapSshFixture();

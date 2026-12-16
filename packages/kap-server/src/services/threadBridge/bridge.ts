@@ -324,6 +324,7 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
   }
   async issuePairingBridges(input: { grantId?: string; source: ConnectionIdentity; sourceLabel: string; sourceWorkspaces: readonly string[]; approvedOperations?: readonly BridgeOperation[]; requestedOperations?: readonly BridgeOperation[] }): Promise<{ grant: BridgeGrant; credential: string }[]> {
     if (!this.admission.status().enabled) return [];
+    if (this.isThreadCommunicationExplicitlyDisabled()) return [];
     const allowed: readonly BridgeOperation[] = input.approvedOperations ?? ['read', 'send', 'wait', 'wake', 'create', 'tools'];
     const operations = input.requestedOperations === undefined
       ? [...allowed]
@@ -476,6 +477,7 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     return false;
   }
   async enableThreads(): Promise<void> {
+    if (this.isThreadCommunicationExplicitlyDisabled()) return;
     const config = this.core.accessor.get(IConfigService);
     if (config.get<{ enabled?: boolean }>(THREAD_COMMUNICATION_SECTION)?.enabled !== true) await config.set(THREAD_COMMUNICATION_SECTION, { enabled: true });
     try {
@@ -730,9 +732,7 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
         this.emitChange();
         void this.retry().catch(() => {});
       } else if (envelope.data.bridge !== undefined && envelope.data.bridge.length > 0) {
-        if (!input.autoBootstrap || !this.isThreadCommunicationExplicitlyDisabled()) {
-          await this.enableThreads();
-        }
+        await this.enableThreads();
         if (!input.autoBootstrap) {
           await this.connections.ensureBridgePurpose(connectionId);
         }
