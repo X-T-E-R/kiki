@@ -406,7 +406,7 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
     }
     await this.requireThread(callerRef, input.caller);
     if (this.needsBridge(input.target)) {
-      this.requireConnector().assertCanWatch?.({ caller: input.caller, target: input.target });
+      await this.requireConnector().assertCanWatch?.({ caller: input.caller, target: input.target });
     } else {
       const localTarget = this.requireLocalHost(input.target);
       await this.requireThread(localTarget, input.caller);
@@ -422,11 +422,12 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
       if (input.prompt === undefined) {
         throw new Error2(ErrorCodes.REQUEST_INVALID, 'notify_on_terminal requires prompt to be provided.');
       }
-      connector.assertCanWatch?.({
+      await connector.assertCanWatch?.({
         caller: input.caller,
         bridgeId: input.bridgeId,
         connectionId: input.connectionId,
         workspaceId: input.workspaceId,
+        signal: input.signal,
       });
     }
     const created = await connector.create(input);
@@ -694,7 +695,7 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
     }
     if (input.notifyOnTerminal === true) {
       if (this.needsBridge(effectiveTarget)) {
-        this.requireConnector().assertCanWatch?.({ caller, target: effectiveTarget });
+        await this.requireConnector().assertCanWatch?.({ caller, target: effectiveTarget, signal: peer.signal });
       } else {
         await waitWithSignal(this.requireThread(effectiveTarget, caller, peer.allowWhenDisabled !== true), input.signal);
       }

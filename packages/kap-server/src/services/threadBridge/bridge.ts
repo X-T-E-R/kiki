@@ -20,7 +20,7 @@ import {
 import {
   bridgePolicySchema, bridgeGrantSchema, bridgeInstallSchema, bridgeListSchema, bridgeReadSchema, bridgeSendSchema, bridgeWaitSchema, bridgeCreateSchema, type BridgeCreate, peerBridgeInstallSchema,
   bridgeOperationsSchema, bridgeToolsListSchema, bridgeToolsListResultSchema, bridgeToolsCallSchema, bridgeToolsCallResultSchema,
-  type BridgeGrant, type BridgePolicy, type BridgeLink, type BridgeSend, type BridgeReceipt, type BridgeOperation, type ConnectionIdentity, type PeerBridgeInstall,
+  type BridgeGrant, type BridgePolicy, type BridgeLink, type BridgeSend, type BridgeReceipt, type BridgeOperation, type ConnectionIdentity, type PeerBridgeInstall, type RemoteConnection,
   type BridgeToolsCall, type BridgeToolsCallResult, type BridgeToolsList, type BridgeToolsListResult,
 } from '@kiki/protocol';
 import { readBoundedJsonBody, SESSION_READ_BODY_BYTES } from '@kiki/klient/transports/http/bounded-body';
@@ -85,6 +85,8 @@ const peerRequestBridgeGrants = new WeakMap<FastifyRequest, string>();
 const SAME_OPERATIONS = (a: readonly BridgeOperation[], b: readonly BridgeOperation[]): boolean => a.length === b.length && a.every((op, index) => op === b[index]);
 const REMOTE_TOOLS_LIST_TIMEOUT_MS = 2_000;
 const REMOTE_TOOLS_LIST_FAILURE_COOLDOWN_MS = 15_000;
+const AUTO_SYNC_DENIED_COOLDOWN_MS = 30_000;
+const AUTO_SYNC_TRANSIENT_COOLDOWN_MS = 5_000;
 const MIN_REMOTE_TOOLS_CALL_WAIT_MS = 120_000;
 const MAX_REMOTE_TOOLS_CALL_WAIT_MS = 600_000;
 export const BRIDGE_CAPABILITIES_HEADER = 'x-kiki-bridge-capabilities';
@@ -142,6 +144,8 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
   private readonly path: string;
   private tail: Promise<unknown> = Promise.resolve();
   private readonly flights = new Map<string, Promise<void>>();
+  private readonly autoSyncInFlight = new Map<string, Promise<void>>();
+  private readonly autoSyncFailedUntil = new Map<string, { readonly until: number; readonly error: AdmissionError }>();
   private readonly toolListInFlight = new Map<string, Promise<RemoteBorrowedSpaceCatalog | undefined>>();
   private readonly toolListFailedUntil = new Map<string, number>();
   private readonly incoming = new Map<string, Set<AbortController>>();
@@ -218,6 +222,7 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     } catch {}
   }
   private emitChange(): void {
+    this.autoSyncFailedUntil.clear();
     const surfaceChanged = this.syncRemoteToolSurface();
     for (const listener of this.changeListeners) listener();
     if (surfaceChanged) this.notifyRemoteTools();
@@ -262,7 +267,9 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     try {
       remoteSpaceToolCapability(this.core.accessor.get(IRemoteSpaceToolBridgeService))[REMOTE_SPACE_TOOL_ROUTER](this);
     } catch {}
-    this.connectionSubscription = this.connections.onDidChange(() => {
+    this.connectionSubscription = this.connections.onDidChange((change) => {
+      if (change.connection_id === undefined) this.autoSyncFailedUntil.clear();
+      else this.autoSyncFailedUntil.delete(change.connection_id);
       if (!this.syncRemoteToolSurface()) return;
       this.notifyRemoteTools();
     });
@@ -275,8 +282,10 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     this.connectionSubscription = undefined;
     this.toolListInFlight.clear();
     this.toolListFailedUntil.clear();
+    this.autoSyncFailedUntil.clear();
     for (const controllers of this.incoming.values()) for (const controller of controllers) controller.abort();
-    await Promise.allSettled([...this.flights.values(), this.retryFlight]); await this.tail;
+    await Promise.allSettled([...this.flights.values(), ...this.autoSyncInFlight.values(), this.retryFlight]); await this.tail;
+    this.autoSyncInFlight.clear();
     spaceThreadCapability(this.threads)[SPACE_THREAD_ROUTER](undefined);
     try {
       remoteSpaceToolCapability(this.core.accessor.get(IRemoteSpaceToolBridgeService))[REMOTE_SPACE_TOOL_ROUTER](undefined);
@@ -651,10 +660,11 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     return { bridge };
   }
   async syncConnection(connectionId: string, input: { operations?: readonly BridgeOperation[]; borrowTools?: boolean } = {}): Promise<ReturnType<SpaceThreadBridge['status']>> {
+    this.autoSyncFailedUntil.delete(connectionId);
     const record = this.connections.get(connectionId);
     if (!record.enabled) throw new AdmissionError(403, 'connection_disabled');
     const existingLink = this.state.outbound.find((entry) => entry.connectionId === connectionId && !entry.grant.revoked && entry.enabled);
-    const lease = this.connections.lease(connectionId, AbortSignal.timeout(15000));
+    const lease = this.connections.lease(connectionId, AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(15000)]));
     try {
       const { transport, credential } = await this.connections.connect(connectionId, lease.signal);
       const response = await peerFetch(
@@ -1101,7 +1111,8 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
   }
   private matchPermittedCandidates(ref: { bridgeId?: string; connectionId?: string; workspaceId?: string }, source?: { workspaceId: string; sessionId: string }, target?: ThreadRef, operation: BridgeOperation = 'read'): BridgeLink[] {
     const now = Date.now();
-    const links = this.state.outbound.filter((entry) => (ref.bridgeId === undefined ? !entry.grant.revoked : entry.grant.id === ref.bridgeId) && (ref.connectionId === undefined || entry.connectionId === ref.connectionId) &&
+    const liveConnectionIds = ref.bridgeId === undefined ? new Set(this.connections.list().map((entry) => entry.id)) : undefined;
+    const links = this.state.outbound.filter((entry) => (ref.bridgeId === undefined ? (!entry.grant.revoked && liveConnectionIds!.has(entry.connectionId)) : entry.grant.id === ref.bridgeId) && (ref.connectionId === undefined || entry.connectionId === ref.connectionId) &&
       source !== undefined && inScope(entry.grant.sourceScope, { ...source, hostId: this.admission.identity.hostId }) &&
       (operation !== 'create' || (entry.grant.targetScope.sessionId === undefined && (entry.grant.targetScope.workspaceId === '*' || ref.workspaceId === undefined || ref.workspaceId === entry.grant.targetScope.workspaceId))) &&
       (target === undefined || ((target.hostId === '' || target.hostId === 'local' || target.hostId === entry.grant.target.hostId) && inOutboundTargetScope(entry.grant.targetScope, target))));
@@ -1118,15 +1129,94 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     }
     return [...byTargetScope.values()];
   }
-  private choose(ref: { bridgeId?: string; connectionId?: string; workspaceId?: string }, source?: { workspaceId: string; sessionId: string }, target?: ThreadRef, operation: BridgeOperation = 'read'): BridgeLink {
-    const deduped = this.matchPermittedCandidates(ref, source, target, operation);
-    if (deduped.length === 1) return this.verifyLinkIdentity(deduped[0]!);
-    const first = deduped[0]!;
-    const sameTargetPeer = deduped.every((entry) => sameIdentity(entry.grant.target, first.grant.target));
-    if (sameTargetPeer && (target !== undefined || ref.connectionId !== undefined || (ref.workspaceId !== undefined && first.grant.targetScope.workspaceId === ref.workspaceId) || deduped.slice(1).every((entry) => entry.grant.targetScope.workspaceId === '*'))) {
+  private selectCandidate(candidates: readonly BridgeLink[], ref: { bridgeId?: string; connectionId?: string; workspaceId?: string }, target?: ThreadRef): BridgeLink {
+    if (candidates.length === 1) return this.verifyLinkIdentity(candidates[0]!);
+    const first = candidates[0]!;
+    const sameTargetPeer = candidates.every((entry) => sameIdentity(entry.grant.target, first.grant.target));
+    if (sameTargetPeer && (target !== undefined || ref.connectionId !== undefined || (ref.workspaceId !== undefined && first.grant.targetScope.workspaceId === ref.workspaceId) || candidates.slice(1).every((entry) => entry.grant.targetScope.workspaceId === '*'))) {
       return this.verifyLinkIdentity(first);
     }
     denied('bridge_ambiguous');
+  }
+  private choose(ref: { bridgeId?: string; connectionId?: string; workspaceId?: string }, source?: { workspaceId: string; sessionId: string }, target?: ThreadRef, operation: BridgeOperation = 'read'): BridgeLink {
+    return this.selectCandidate(this.matchPermittedCandidates(ref, source, target, operation), ref, target);
+  }
+  private resolveAutoBootstrapConnectionId(ref: { bridgeId?: string; connectionId?: string }, target?: ThreadRef): string | undefined {
+    if (ref.bridgeId !== undefined) return undefined;
+    const isBootstrapCandidate = (record: RemoteConnection): boolean => record.purposes.includes('gui');
+    let record: RemoteConnection | undefined;
+    if (ref.connectionId !== undefined) {
+      record = this.connections.list().find((entry) => entry.id === ref.connectionId);
+      if (record === undefined || !isBootstrapCandidate(record)) return undefined;
+    } else if (target !== undefined && target.hostId !== '' && target.hostId !== 'local' && target.hostId !== this.admission.identity.hostId) {
+      const matches = this.connections.list().filter((entry) =>
+        isBootstrapCandidate(entry)
+        && entry.target.hostId === target.hostId
+        && entry.enabled
+        && !['disabled', 'authentication_required', 'identity_changed'].includes(entry.state),
+      );
+      if (matches.length !== 1) return undefined;
+      record = matches[0]!;
+    } else {
+      return undefined;
+    }
+    if (this.state.outbound.some((entry) => entry.connectionId === record.id)) return undefined;
+    if (!record.enabled || record.state === 'disabled') throw new AdmissionError(403, 'connection_disabled');
+    if (record.state === 'authentication_required' || record.state === 'identity_changed') {
+      throw new AdmissionError(409, record.lastError ?? record.state);
+    }
+    return record.id;
+  }
+  private async ensureAutoBridge(connectionId: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    const cached = this.autoSyncFailedUntil.get(connectionId);
+    if (cached !== undefined) {
+      if (cached.until > Date.now()) throw new AdmissionError(cached.error.status, cached.error.reason);
+      this.autoSyncFailedUntil.delete(connectionId);
+    }
+    let flight = this.autoSyncInFlight.get(connectionId);
+    if (flight === undefined) {
+      flight = (async () => {
+        try {
+          await this.syncConnection(connectionId);
+          if (!this.state.outbound.some((entry) => entry.connectionId === connectionId && !entry.grant.revoked && entry.enabled)) {
+            throw new AdmissionError(403, 'bridge_not_authorized');
+          }
+          this.autoSyncFailedUntil.delete(connectionId);
+        } catch (error) {
+          if (!this.lifetime.signal.aborted) {
+            const normalized = error instanceof AdmissionError
+              ? error
+              : new AdmissionError(503, error instanceof Error && error.message !== '' ? error.message : 'bridge_sync_failed');
+            const cooldownMs = normalized.status < 500 ? AUTO_SYNC_DENIED_COOLDOWN_MS : AUTO_SYNC_TRANSIENT_COOLDOWN_MS;
+            this.autoSyncFailedUntil.set(connectionId, { until: Date.now() + cooldownMs, error: normalized });
+          }
+          throw error;
+        } finally {
+          if (this.autoSyncInFlight.get(connectionId) === flight) {
+            this.autoSyncInFlight.delete(connectionId);
+          }
+        }
+      })();
+      void flight.catch(() => {});
+      this.autoSyncInFlight.set(connectionId, flight);
+    }
+    await awaitWithSignal(flight, signal);
+  }
+  private async matchPermittedCandidatesOrBootstrap(ref: { bridgeId?: string; connectionId?: string; workspaceId?: string }, source?: { workspaceId: string; sessionId: string }, target?: ThreadRef, operation: BridgeOperation = 'read', signal?: AbortSignal): Promise<BridgeLink[]> {
+    try {
+      return this.matchPermittedCandidates(ref, source, target, operation);
+    } catch (error) {
+      if (!(error instanceof AdmissionError) || error.reason !== 'bridge_not_authorized' || source === undefined) throw error;
+      const connectionId = this.resolveAutoBootstrapConnectionId(ref, target);
+      if (connectionId === undefined) throw error;
+      await this.ensureAutoBridge(connectionId, signal);
+      return this.matchPermittedCandidates(ref, source, target, operation);
+    }
+  }
+  private async chooseOrBootstrap(ref: { bridgeId?: string; connectionId?: string; workspaceId?: string }, source?: { workspaceId: string; sessionId: string }, target?: ThreadRef, operation: BridgeOperation = 'read', signal?: AbortSignal): Promise<BridgeLink> {
+    const candidates = await this.matchPermittedCandidatesOrBootstrap(ref, source, target, operation, signal);
+    return this.selectCandidate(candidates, ref, target);
   }
   async listBorrowedTools(input: ListRemoteSpaceToolsInput): Promise<readonly RemoteBorrowedSpaceCatalog[]> {
     const now = Date.now();
@@ -1232,26 +1322,35 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
       const link = this.choose(input, input.caller, undefined, 'create');
       return this.effectiveOutboundCeiling(link);
     } catch {
+      if (
+        input.bridgeId === undefined
+        && input.connectionId !== undefined
+        && !this.state.outbound.some((entry) => entry.connectionId === input.connectionId)
+        && this.isTrustedOutboundConnection(input.connectionId)
+      ) {
+        return 'yolo';
+      }
       return undefined;
     }
   }
-  assertCanWatch(input: {
+  async assertCanWatch(input: {
     readonly caller: ThreadCaller;
     readonly bridgeId?: string;
     readonly connectionId?: string;
     readonly workspaceId?: string;
     readonly target?: ThreadRef;
-  }): void {
+    readonly signal?: AbortSignal;
+  }): Promise<void> {
     if (input.target !== undefined) {
-      this.choose(input.target, input.caller, input.target, 'wait');
+      await this.chooseOrBootstrap(input.target, input.caller, input.target, 'wait', input.signal);
       return;
     }
-    const link = this.choose(input, input.caller, undefined, 'create');
+    const link = await this.chooseOrBootstrap(input, input.caller, undefined, 'create', input.signal);
     if (!link.grant.operations.includes('wait')) denied('bridge_operation_denied');
   }
   private source(source: { workspaceId: string; sessionId: string } | undefined): ThreadRef { if (source === undefined) denied('bridge_source_required'); return plainRef({ hostId: this.admission.identity.hostId, ...source }); }
   async create(input: CreateBridgedThreadInput): Promise<CreateBridgedThreadResult> {
-    const link = this.choose(input, input.caller, undefined, 'create');
+    const link = await this.chooseOrBootstrap(input, input.caller, undefined, 'create', input.signal);
     const ceiling = this.effectiveOutboundCeiling(link);
     if (input.permissionMode !== undefined && constrainPermissionMode(input.permissionMode, ceiling) !== input.permissionMode) {
       denied('bridge_permission_ceiling');
@@ -1269,7 +1368,7 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     return { ...result, ref: { ...result.ref, bridgeId: link.grant.id, connectionId: link.connectionId } };
   }
   async list(input: ListThreadsInput): Promise<ListThreadsResult> {
-    const candidates = this.matchPermittedCandidates(input, input.caller, undefined, 'read');
+    const candidates = await this.matchPermittedCandidatesOrBootstrap(input, input.caller, undefined, 'read', input.signal);
     if (candidates.length > 1) {
       const first = candidates[0]!;
       const canMerge = input.bridgeId === undefined && input.cursor === undefined
@@ -1301,7 +1400,7 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     return { ...result, threads: result.threads.map((entry) => ({ ...entry, ref: { ...entry.ref, bridgeId: link.grant.id, connectionId: link.connectionId } })) };
   }
   async read(input: ReadThreadInput): Promise<ReadThreadResult> {
-    const link = this.choose(input.thread, input.caller, input.thread);
+    const link = await this.chooseOrBootstrap(input.thread, input.caller, input.thread, 'read', input.signal);
     const result = await this.remote<ReadThreadResult>(link, 'read', { bridgeId: link.grant.id, revision: link.grant.revision, source: this.source(input.caller), target: outboundTargetRef(input.thread, link.grant.target.hostId), cursor: input.cursor, limit: input.limit, contentRef: input.contentRef }, input.signal);
     const resolvedThread: ThreadRef = {
       ...result.thread,
@@ -1368,7 +1467,7 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     };
   }
   async send(input: SendPeerThreadMessageInput): Promise<SendThreadMessageResult> {
-    const link = this.choose(input.target, input.source, input.target, 'send');
+    const link = await this.chooseOrBootstrap(input.target, input.source, input.target, 'send', input.signal);
     const targetPayload = outboundTargetRef(input.target, link.grant.target.hostId);
     const fingerprint = hash(JSON.stringify({ source: plainRef(input.source), target: targetPayload, content: input.content }));
     const id = hash(JSON.stringify([link.grant.id, plainRef(input.source), targetPayload, input.idempotencyKey]));
@@ -1437,7 +1536,7 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
             throw error;
           }
         }
-        const link = this.choose(item.thread, input.caller, item.thread, 'wait');
+        const link = await this.chooseOrBootstrap(item.thread, input.caller, item.thread, 'wait', itemSignal);
         try {
           const result = await this.remote<WaitThreadsResult>(link, 'wait', {
             bridgeId: link.grant.id,

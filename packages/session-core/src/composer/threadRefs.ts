@@ -195,6 +195,10 @@ export interface ThreadRefExtra {
 /** What the GUI knows about one referenced room at send time. */
 export interface RoomRefInfo {
   readonly id: string;
+  readonly space?: string;
+  readonly hostId?: string;
+  readonly connectionId?: string;
+  readonly localHomeId?: string;
   readonly name?: string;
   readonly workspaceId?: string;
   readonly memberCount?: number;
@@ -285,6 +289,10 @@ export function threadRefTag(info: ThreadRefInfo): string {
 export function roomRefTag(info: RoomRefInfo): string {
   const fields: [string, string | undefined][] = [
     ['id', info.id],
+    ['space', info.space?.trim() === '' ? undefined : info.space?.trim()],
+    ['host_id', info.hostId],
+    ['connection_id', info.connectionId],
+    ['local_home_id', info.localHomeId],
     ['name', info.name?.trim() === '' ? undefined : info.name?.trim()],
     ['workspace_id', info.workspaceId],
     ['member_count', info.memberCount?.toString()],
@@ -298,7 +306,7 @@ export function roomRefTag(info: RoomRefInfo): string {
 /** The note that tells the model how to use referenced threads and rooms. */
 export const THREAD_REF_HINT =
   'The user linked the Kiki threads above. Read one with ThreadRead({ thread: { session_id: "<id>", host_id?, connection_id?, bridge_id?, workspace_id? } }) — pass host_id, connection_id, bridge_id and workspace_id when shown above (workspace_id may be omitted; ThreadRead auto-resolves local or paired remote threads). Only use HistorySearch (scope=session, session_id=<id>) when the thread belongs to this same host and workspace.' +
-  ' A <room_ref> is a Kiki room the user linked; its page and log live at that room id, and speaking there uses ThreadSend({room: "<id>", content, mentions?}).';
+  ' A <room_ref> is a Kiki room the user linked; when it belongs to this space, read it with RoomRead({ room: "<id>" }) and speak there with ThreadSend({ room: "<id>", content, mentions? }). Cross-space rooms (carrying connection_id or local_home_id) are not directly reachable through local RoomRead or ThreadSend({ room }).';
 
 /**
  * Append the context block for every distinct linked thread and resolved room.

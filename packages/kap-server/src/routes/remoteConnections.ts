@@ -4,7 +4,7 @@ import type { FastifyInstance } from 'fastify';
 import type { IncomingMessage } from 'node:http';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import { z } from 'zod';
-import { MEDIA_PREVIEW_MAX_BYTES, bridgeOperationsSchema, pluginPanelDocumentSchema, connectionAddInputSchema, connectionBrokerInputSchema, connectionClaimInputSchema, connectionIdentitySchema, connectionInviteInputSchema, connectionPairInputSchema, connectionPolicyPatchInputSchema, connectionProvisionInputSchema, connectionTrustUpdateInputSchema, isLoopbackHost, meshCapabilitySchema, p2pSignalInputSchema, pairClaimInputSchema, pairCodeCreateInputSchema, peerTrustTierSchema, relayNodeCreateInputSchema, relayNodePatchInputSchema, relayPolicyPatchInputSchema, relayProbeInputSchema, relaySubscriptionCreateInputSchema, sshConnectionConnectInputSchema, sshConnectionRegisterInputSchema, sshRemoteExecuteSchema, sshRemoteProfileSchema, bridgeGrantSchema } from '@kiki/protocol';
+import { MEDIA_PREVIEW_MAX_BYTES, bridgeOperationsSchema, pluginPanelDocumentSchema, connectionAddInputSchema, connectionBrokerInputSchema, connectionClaimInputSchema, connectionIdentitySchema, connectionInviteInputSchema, connectionPairInputSchema, connectionPolicyPatchInputSchema, connectionProvisionInputSchema, connectionTrustUpdateInputSchema, isLoopbackHost, meshCapabilitySchema, p2pSignalInputSchema, pairClaimInputSchema, pairCodeCreateInputSchema, peerTrustTierSchema, relayNodeCreateInputSchema, relayNodePatchInputSchema, relayPolicyPatchInputSchema, relayProbeInputSchema, relaySubscriptionCreateInputSchema, sshConnectionConnectInputSchema, sshConnectionRegisterInputSchema, sshRemoteExecuteSchema, sshRemoteProfileSchema, bridgeGrantSchema, type BridgeOperation } from '@kiki/protocol';
 import type { SshRemoteConnector } from '../services/sshRemote/connector';
 import type { RelayTunnelService } from '../services/relayTunnel/relayTunnelService';
 import type { P2pCoordinator } from '../services/p2p/coordinator';
@@ -15,7 +15,7 @@ import type { MetaResponse } from '@kiki/protocol';
 import { okEnvelope, errEnvelope } from '../envelope';
 import { AdmissionError, ConnectionAdmission, sameIdentity } from '../services/connections/admission';
 import { isPeerFrameAllowed, isPeerProcedureAllowed, peerAudience, TERMINAL_CONNECTION_OPERATIONS } from '../services/connections/audience';
-import { BROKER_BODY_BYTES, BROKER_FS_READ_BODY_BYTES, BROKER_WS_BUFFER_BYTES, BROKER_WS_MESSAGE_BYTES, RemoteConnectionManager } from '../services/connections/manager';
+import { BROKER_BODY_BYTES, BROKER_FS_READ_BODY_BYTES, BROKER_WS_BUFFER_BYTES, BROKER_WS_MESSAGE_BYTES, RemoteConnectionManager, type SshPairBridge } from '../services/connections/manager';
 import { currentSpacePlatform, directEndpoints, machineLabel, pairOutbound, PairingRateLimit, type PairingHooks } from '../services/connections/pairing';
 import { webPrincipal, type WebAccess } from '../services/webAccess';
 import { pooledPinnedAgent, requirePinnedTls } from '../services/connections/peerTls';
@@ -315,6 +315,19 @@ export function registerRemoteConnectionRoutes(app: FastifyInstance, admission: 
     return respond(req.id, reply, () => pairOutbound(manager, connectionPairInputSchema.parse(req.body), hooks.current));
   });
   if (ssh !== undefined) {
+    const buildSshPairBridge = async (options: { bridgeOperations?: readonly BridgeOperation[]; borrowTools?: boolean }): Promise<SshPairBridge | undefined> => {
+      if (hooks.current === undefined) return undefined;
+      const workspaces = await hooks.current.workspaces();
+      return {
+        sourceWorkspaces: workspaces,
+        bridgeOperations: options.bridgeOperations,
+        borrowTools: options.borrowTools,
+        install: async (connectionId, bundle, connectionGrantId, borrowTools) => {
+          await hooks.current?.enableThreads().catch(() => undefined);
+          await hooks.current?.installBridge(connectionId, bridgeGrantSchema.parse(bundle.grant), bundle.credential, connectionGrantId, borrowTools);
+        },
+      };
+    };
     app.get('/api/remote-connections/ssh/status', async (req, reply) => reply.send(okEnvelope(manager.list().filter((record) => record.transport?.kind === 'ssh').map((record) => ssh.status(record.id)), req.id)));
     app.post('/api/remote-connections/ssh/plan', { bodyLimit: 16384 }, async (req, reply) => {
       const controller = new AbortController(); const stop = () => controller.abort(); reply.raw.once('close', stop);
@@ -332,22 +345,20 @@ export function registerRemoteConnectionRoutes(app: FastifyInstance, admission: 
         const input = sshConnectionConnectInputSchema.parse(req.body);
         const plan = await ssh.plan(input.profile, controller.signal);
         const ready = await ssh.execute(plan.id, { ensure: plan.state !== 'attach' }, controller.signal);
-        const workspaces = hooks.current === undefined ? [] : await hooks.current.workspaces();
-        return manager.registerSsh({ purpose: 'gui', planId: ready.id, label: input.label?.trim() || input.profile.label, enableInbound: true, backgroundSummary: input.backgroundSummary }, controller.signal, hooks.current === undefined ? undefined : {
-          sourceWorkspaces: workspaces,
-          bridgeOperations: input.bridgeOperations,
-          borrowTools: input.borrowTools,
-          install: async (connectionId, bundle, connectionGrantId, borrowTools) => {
-            await hooks.current?.enableThreads().catch(() => undefined);
-            await hooks.current?.installBridge(connectionId, bridgeGrantSchema.parse(bundle.grant), bundle.credential, connectionGrantId, borrowTools);
-          },
-        });
+        const bridge = await buildSshPairBridge({ bridgeOperations: input.bridgeOperations, borrowTools: input.borrowTools });
+        return manager.registerSsh({ purpose: 'gui', planId: ready.id, label: input.label?.trim() || input.profile.label, enableInbound: true, backgroundSummary: input.backgroundSummary }, controller.signal, bridge);
       }); }
       finally { reply.raw.off('close', stop); }
     });
     app.post('/api/remote-connections/ssh/register', { bodyLimit: 8192 }, async (req, reply) => {
       const controller = new AbortController(); const stop = () => controller.abort(); reply.raw.once('close', stop);
-      try { return await respond(req.id, reply, () => manager.registerSsh(sshConnectionRegisterInputSchema.parse(req.body), controller.signal)); }
+      try { return await respond(req.id, reply, async () => {
+        const input = sshConnectionRegisterInputSchema.parse(req.body);
+        const bridge = input.purpose === 'gui' && input.requestBridge !== false
+          ? await buildSshPairBridge({ bridgeOperations: input.bridgeOperations, borrowTools: input.borrowTools })
+          : undefined;
+        return manager.registerSsh(input, controller.signal, bridge);
+      }); }
       finally { reply.raw.off('close', stop); }
     });
   }

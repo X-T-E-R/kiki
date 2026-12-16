@@ -155,7 +155,16 @@ export type SshConnectionConnectInput = z.infer<typeof sshConnectionConnectInput
 export const connectionProvisionInputSchema = /* @__PURE__ */ z.object({ source: connectionIdentitySchema, target: connectionIdentitySchema, label: z.string().min(1).max(128), enableInbound: z.boolean() }).strict();
 export const connectionProvisionResultSchema = /* @__PURE__ */ z.object({ ownerToken: z.string().min(1).max(4096), grant: z.string().min(32).max(128), grantId: z.string().uuid(), revision: z.number().int().positive(), target: connectionIdentitySchema }).strict();
 export const sshConnectionRegisterInputSchema = /* @__PURE__ */ z.discriminatedUnion('purpose', [
-  z.object({ purpose: z.literal('gui'), planId: z.string().uuid(), label: z.string().min(1).max(128), enableInbound: z.boolean(), backgroundSummary: z.boolean().default(false) }).strict(),
+  z.object({
+    purpose: z.literal('gui'),
+    planId: z.string().uuid(),
+    label: z.string().min(1).max(128),
+    enableInbound: z.boolean(),
+    backgroundSummary: z.boolean().default(false),
+    requestBridge: z.boolean().optional(),
+    bridgeOperations: bridgeOperationsSchema.optional(),
+    borrowTools: z.boolean().optional(),
+  }).strict(),
   z.object({ purpose: z.literal('bridge'), planId: z.string().uuid(), label: z.string().min(1).max(128) }).strict(),
 ]);
 export type SshConnectionRegisterInput = z.infer<typeof sshConnectionRegisterInputSchema>;

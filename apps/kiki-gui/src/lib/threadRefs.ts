@@ -278,10 +278,14 @@ export function useThreadRefDirectory(
   options?: {
     readonly requireCwd?: boolean;
     readonly refs?: readonly Pick<ConversationRefMatch, 'id' | 'connectionId' | 'localHomeId'>[];
+    readonly sourceWorkspaceId?: string;
+    readonly sourceSessionId?: string;
   },
 ): ThreadRefDirectory {
   const requireCwd = options?.requireCwd !== false;
   const refs = options?.refs;
+  const sourceWorkspaceId = options?.sourceWorkspaceId;
+  const sourceSessionId = options?.sourceSessionId;
   const client = useContext(QueryClientContext);
   const connection = useOptionalConnection();
   const placePool = useOptionalPlaceClientPool();
@@ -363,8 +367,13 @@ export function useThreadRefDirectory(
     const localSpaceNames = readCachedLocalSpaceNames(client);
     const lookup = (sessionId: string, ref?: ThreadRefTargetHint): ThreadRefEntry => {
       if (ref?.connectionId !== undefined && ref.connectionId !== '' && ref.connectionId !== currentConnectionId) {
-        const meta = resolveRemoteSpaceMeta(client, ref.connectionId);
         const cached = readRemoteSessionFromCaches(client, placePool, ref.connectionId, sessionId, cachedSessionsFromQueryData);
+        const meta = resolveRemoteSpaceMeta(client, ref.connectionId, {
+          sourceWorkspaceId,
+          sourceSessionId,
+          targetWorkspaceId: cached.session?.workspace_id,
+          targetSessionId: sessionId,
+        });
         return {
           session: cached.session,
           workspace: cached.workspace,
@@ -394,7 +403,10 @@ export function useThreadRefDirectory(
           isRemote: false,
         };
       }
-      const remoteMatch = findCachedRemoteSessionAcrossConnections(client, placePool, sessionId, cachedSessionsFromQueryData);
+      const remoteMatch = findCachedRemoteSessionAcrossConnections(client, placePool, sessionId, cachedSessionsFromQueryData, {
+        sourceWorkspaceId,
+        sourceSessionId,
+      });
       if (remoteMatch !== undefined) {
         return {
           session: remoteMatch.session,
@@ -428,5 +440,5 @@ export function useThreadRefDirectory(
         });
       },
     };
-  }, [active, client, placePool, snapshot, knownHostId, currentConnectionId, currentSpaceKey, version]);
+  }, [active, client, placePool, snapshot, knownHostId, currentConnectionId, currentSpaceKey, sourceWorkspaceId, sourceSessionId, version]);
 }

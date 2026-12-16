@@ -37,7 +37,7 @@ interface MarkdownUserRefsContextValue {
   readonly agentByProfile: ReadonlyMap<string, AgentReference>;
   readonly messageId?: string;
   readonly lookupThread: (id: string, ref?: ConversationRefMatch) => ThreadRefEntry;
-  readonly lookupRoom: (id: string) => RoomRefDirectoryEntry;
+  readonly lookupRoom: (id: string, ref?: ConversationRefMatch) => RoomRefDirectoryEntry;
   readonly threadGroup: readonly ThreadRefEntry[];
 }
 
@@ -54,10 +54,11 @@ export function MarkdownUserRefsProvider({
 }) {
   const refs = useMemo(() => findConversationRefs(text), [text]);
   const threads = useMemo(() => refs.filter((ref) => ref.kind === 'session'), [refs]);
+  const rooms = useMemo(() => refs.filter((ref) => ref.kind === 'room'), [refs]);
   const threadIds = useMemo(() => threads.map((ref) => ref.id), [threads]);
-  const roomIds = useMemo(() => refs.filter((ref) => ref.kind === 'room').map((ref) => ref.id), [refs]);
+  const roomIds = useMemo(() => rooms.map((ref) => ref.id), [rooms]);
   const threadDirectory = useThreadRefDirectory(threadIds, undefined, undefined, undefined, { refs: threads });
-  const roomDirectory = useRoomRefDirectory(roomIds);
+  const roomDirectory = useRoomRefDirectory(roomIds, undefined, { refs: rooms });
   const agentByProfile = useMemo(() => {
     const map = new Map<string, AgentReference>();
     for (const ref of options.agentReferences ?? []) {
@@ -240,10 +241,12 @@ function ConversationTokenChip({ href, fallback }: { readonly href: string; read
   const match = findConversationRefs(raw)[0];
   if (match === undefined) return <span>{fallback}</span>;
   if (match.kind === 'room') {
-    const entry: RoomRefDirectoryEntry = ctx?.lookupRoom(match.id) ?? {
+    const entry: RoomRefDirectoryEntry = ctx?.lookupRoom(match.id, match) ?? {
       name: undefined,
       exists: false,
       memberCount: undefined,
+      connectionId: match.connectionId,
+      localHomeId: match.localHomeId,
     };
     return <RoomRefChip roomId={match.id} entry={entry} href={match.href} inline />;
   }

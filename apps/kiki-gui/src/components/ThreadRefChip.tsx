@@ -58,8 +58,10 @@ export function RoomRefChip({
   const navigate = useGuardedNavigate();
   const href = suppliedHref ?? conversationRefLink('room', roomId);
   const label = entry.name ?? roomId;
+  const spaceLabel = entry.spaceLabel?.trim() === '' ? undefined : entry.spaceLabel?.trim();
   const members = entry.memberCount;
   const tooltip = [
+    spaceLabel,
     label,
     members === undefined ? undefined : tp('roomRef.members', members),
     roomId,
@@ -69,6 +71,11 @@ export function RoomRefChip({
       <span aria-hidden className="flex h-3 w-3 shrink-0 items-center justify-center">
         <Icon name="room" size={12} className="text-ink-faint" />
       </span>
+      {spaceLabel === undefined ? null : (
+        <span className="shrink-0 rounded bg-ink/[0.06] px-1 py-0.5 text-[10.5px] font-medium text-ink-muted">
+          {spaceLabel}
+        </span>
+      )}
       <span className="min-w-0 truncate font-normal text-ink">{label}</span>
       {members === undefined ? null : <span className="shrink-0 tabular-nums text-ink-faint">{tp('roomRef.members', members)}</span>}
     </>
@@ -294,7 +301,12 @@ export function ThreadRefText({
     undefined,
     { refs: threads },
   );
-  const rooms = useRoomRefDirectory(refs.filter((ref) => ref.kind === 'room').map((ref) => ref.id));
+  const roomRefs = refs.filter((ref) => ref.kind === 'room');
+  const rooms = useRoomRefDirectory(
+    roomRefs.map((ref) => ref.id),
+    undefined,
+    { refs: roomRefs },
+  );
   if (refs.length === 0) return <>{projectSegment(text)}</>;
   const group = threads.map((ref) => directory.lookup(ref.id, ref));
   const parts: ReactNode[] = [];
@@ -302,7 +314,7 @@ export function ThreadRefText({
   for (const ref of refs) {
     if (ref.start > cursor) parts.push(<span key={`t-${cursor}`}>{projectSegment(text.slice(cursor, ref.start))}</span>);
     parts.push(ref.kind === 'room'
-      ? <RoomRefChip key={`r-${ref.start}`} roomId={ref.id} entry={rooms.lookup(ref.id)} href={ref.href} inline />
+      ? <RoomRefChip key={`r-${ref.start}`} roomId={ref.id} entry={rooms.lookup(ref.id, ref)} href={ref.href} inline />
       : <ThreadRefChip key={`r-${ref.start}`} sessionId={ref.id} entry={directory.lookup(ref.id, ref)} group={group} href={ref.href} inline />);
     cursor = ref.end;
   }

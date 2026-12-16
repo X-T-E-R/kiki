@@ -102,4 +102,63 @@ describe('useRoomRefDirectory', () => {
     });
     expect(fetchRoom).toHaveBeenCalledTimes(2);
   });
+
+  it('skips local room fetches for cross-space room refs and exposes space metadata', async () => {
+    const connId = '11111111-2222-4333-8444-555555555555';
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(['remote-connections', 'list', null], [{
+      id: connId,
+      label: 'Dorm 3090',
+      enabled: true,
+      state: 'online',
+      target: { hostId: 'host-3090', homeId: 'home-3090', serverId: 'srv-3090' },
+    }]);
+    queryClient.setQueryData(['spaces', 'list', null], {
+      items: [{ id: 'h-lab', name: 'Lab Space' }],
+    });
+    const fetchRoom = vi.fn(async (id: string) => ({ id, name: 'Should not run', members: [] }));
+
+    let latest!: RoomRefDirectory;
+    function Harness() {
+      latest = useRoomRefDirectory(['remote-room', 'subspace-room'], fetchRoom, {
+        refs: [
+          { id: 'remote-room', connectionId: connId },
+          { id: 'subspace-room', localHomeId: 'h-lab' },
+        ],
+      });
+      return null;
+    }
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    mounts.push({ container, root });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Harness />
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(fetchRoom).not.toHaveBeenCalled();
+    expect(latest.lookup('remote-room', { connectionId: connId })).toEqual({
+      name: undefined,
+      exists: false,
+      memberCount: undefined,
+      spaceLabel: 'Dorm 3090',
+      hostId: 'host-3090',
+      connectionId: connId,
+      isRemote: true,
+    });
+    expect(latest.lookup('subspace-room', { localHomeId: 'h-lab' })).toEqual({
+      name: undefined,
+      exists: false,
+      memberCount: undefined,
+      spaceLabel: 'Lab Space',
+      localHomeId: 'h-lab',
+      isRemote: false,
+    });
+  });
 });

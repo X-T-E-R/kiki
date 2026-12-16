@@ -24,7 +24,8 @@ export interface SpaceThreadConnector {
     readonly connectionId?: string;
     readonly workspaceId?: string;
     readonly target?: ThreadRef;
-  }): void;
+    readonly signal?: AbortSignal;
+  }): void | Promise<void>;
   list(input: ListThreadsInput): Promise<ListThreadsResult>;
   read(input: ReadThreadInput): Promise<ReadThreadResult>;
   discoverAndRead?(input: ReadThreadInput): Promise<ReadThreadResult | undefined>;

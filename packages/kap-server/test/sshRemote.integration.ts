@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PEER_BRIDGE_CAPABILITY_GUI_FORWARD_V1, type ConnectionIdentity, type SshRemoteProfile, type SshRemotePlan, type RemoteConnection } from '@kiki/protocol';
 import { createKlient, createConnectionKlient } from '@kiki/klient/http';
-import { ISessionManager, ISessionContext, ensureMainAgent, IListThreadsTool, ISendMessageToThreadTool, IThreadMailboxStore, type ThreadRef } from '@kiki/agent-core-v2';
+import { ISessionManager, ISessionContext, ensureMainAgent, IListThreadsTool, IReadThreadTool, ISendMessageToThreadTool, IThreadMailboxStore, type ThreadRef } from '@kiki/agent-core-v2';
 import { startServer, type RunningServer } from '../src/start';
 import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
 import { AdmissionError, ConnectionAdmission } from '../src/services/connections/admission';
@@ -216,12 +216,14 @@ describe('SSH connector consumed by real source KAP/broker/thread bridge', () =>
     expect(f.target.admission.status().enabled).toBe(false); expect(f.source.remoteConnections.list()).toEqual([]);
     const confirmed = await f.ready();
     const record = await ownerCall<RemoteConnection>(f.source, '/api/remote-connections/ssh/register', { purpose: 'gui', planId: confirmed.id, label: 'Target', enableInbound: true, backgroundSummary: true });
-    expect(record.transport).toEqual({ kind: 'ssh', profile: profile() }); expect(record.purposes).toEqual(['gui']);
+    expect(record.transport).toEqual({ kind: 'ssh', profile: profile() }); expect(record.purposes).toEqual(['gui', 'bridge']);
+    const bridgeStatus = await ownerCall<{ outbound: Array<{ connectionId?: string; grant: { operations: string[] } }> }>(f.source, '/api/thread-bridges');
+    expect(bridgeStatus.outbound.find((entry) => entry.connectionId === record.id)?.grant.operations).toEqual(['read', 'send', 'wait', 'wake', 'create', 'tools']);
     expect(f.source.admission.status().enabled).toBe(false); expect(f.target.admission.status().enabled).toBe(true);
     const saved = await readFile(join(f.sourceHome, 'server', 'outbound-connections.json'), 'utf8');
     expect(saved).not.toContain(f.target.localOwnerToken); expect(saved).not.toContain(f.target.authTokenService.getToken());
     const credential = await f.source.remoteConnections.secrets.read<{ ownerToken: string; grant: string }>({ connectionId: record.id, purpose: 'gui' });
-    expect(credential.ownerToken).toBe(f.target.authTokenService.getToken()); expect(credential.ownerToken).not.toBe(f.target.localOwnerToken);
+    expect(credential.ownerToken).toBeTruthy(); expect(credential.ownerToken).not.toBe(f.target.localOwnerToken); expect(credential.ownerToken).not.toBe(f.target.authTokenService.getToken());
     await f.source.remoteConnections.pollSummaries();
     const client = createConnectionKlient({ endpoint: endpoint(f.source), token: f.source.localOwnerToken, connectionId: record.id });
     try {
@@ -248,6 +250,46 @@ describe('SSH connector consumed by real source KAP/broker/thread bridge', () =>
       expect(f.target.admission.status().grants).toHaveLength(grants);
       expect((await f.events()).filter((e) => e.kind === 'ensure')).toHaveLength(0);
     } finally { await client.close(); }
+  }, 60000);
+  it('supports requestBridge: false opt-out on /ssh/register and auto-bootstraps thread bridge on first ThreadRead', async () => {
+    const f = await realKapSshFixture();
+    const aClient = createKlient({ endpoint: endpoint(f.source), token: f.source.localOwnerToken });
+    const bClient = createKlient({ endpoint: endpoint(f.target), token: f.target.localOwnerToken });
+    try {
+      const confirmed = await f.ready();
+      const record = await ownerCall<RemoteConnection>(f.source, '/api/remote-connections/ssh/register', {
+        purpose: 'gui',
+        planId: confirmed.id,
+        label: 'Target GUI Only',
+        enableInbound: true,
+        backgroundSummary: false,
+        requestBridge: false,
+      });
+      expect(record.purposes).toEqual(['gui']);
+      expect((await aClient.rest!.threadBridges.status()).outbound).toEqual([]);
+      const credential = await f.source.remoteConnections.secrets.read<{ ownerToken: string; grant: string }>({ connectionId: record.id, purpose: 'gui' });
+      expect(credential.ownerToken).toBe(f.target.authTokenService.getToken());
+
+      const sourceCreated = await aClient.global.sessions.create({ sessionId: 'ssh-auto-src', workDir: f.root });
+      const targetCreated = await bClient.global.sessions.create({ sessionId: 'ssh-auto-dst', workDir: f.root });
+      const sourceSession = f.source.core.accessor.get(ISessionManager).get(sourceCreated.id)!;
+      const sourceMain = await ensureMainAgent(sourceSession);
+      const targetSession = f.target.core.accessor.get(ISessionManager).get(targetCreated.id)!;
+      const targetContext = targetSession.accessor.get(ISessionContext);
+      await f.target.core.accessor.get(ISessionManager).close(targetCreated.id);
+
+      const readExecution = await sourceMain.accessor.get(IReadThreadTool).resolveExecution({
+        thread: { host_id: f.target.admission.identity.hostId, workspace_id: targetContext.workspaceId, session_id: targetCreated.id, connection_id: record.id },
+        limit: 5,
+      });
+      if (!('execute' in readExecution)) throw new Error('ThreadRead rejected');
+      const readOutput = await readExecution.execute({ signal: new AbortController().signal, turnId: 0, toolCallId: 'ssh-auto-read' });
+      expect(JSON.parse(readOutput.output as string).thread.sessionId).toBe(targetCreated.id);
+      expect((await aClient.rest!.threadBridges.status()).outbound.some((entry) => entry.connectionId === record.id && entry.enabled)).toBe(true);
+    } finally {
+      await aClient.close();
+      await bClient.close();
+    }
   }, 60000);
   it('uses the same SSH lease in actual headless ThreadList/ThreadSend, independent bridge auth and target mailbox', async () => {
     const f = await realKapSshFixture();

@@ -28,6 +28,13 @@ export interface RemoteSessionMatch {
   readonly workspace: ThreadRefWorkspaceLabel | undefined;
 }
 
+export interface ReadCachedBridgeOptions {
+  readonly sourceWorkspaceId?: string;
+  readonly sourceSessionId?: string;
+  readonly targetWorkspaceId?: string;
+  readonly targetSessionId?: string;
+}
+
 export function readCachedRemoteConnections(client: QueryClient | undefined): ReadonlyMap<string, RemoteConnection> {
   const map = new Map<string, RemoteConnection>();
   if (client === undefined) return map;
@@ -54,6 +61,24 @@ export function readCachedLocalSpaceNames(client: QueryClient | undefined): Read
   return map;
 }
 
+function isConnectionDisabled(conn: RemoteConnection | undefined): boolean {
+  return conn !== undefined && (conn.enabled === false || conn.state === 'disabled');
+}
+
+function matchesBridgeScope(
+  scope: BridgeLink['grant']['sourceScope'],
+  workspaceId: string | undefined,
+  sessionId: string | undefined,
+): boolean {
+  if (scope.workspaceId !== '*' && workspaceId !== scope.workspaceId) return false;
+  if (scope.sessionId !== undefined && sessionId !== scope.sessionId) return false;
+  return true;
+}
+
+function scopeSpecificity(scope: BridgeLink['grant']['sourceScope']): number {
+  return (scope.workspaceId === '*' ? 0 : 1) + (scope.sessionId === undefined ? 0 : 2);
+}
+
 function isBridgeLinkUsableForRead(link: BridgeLink, now: number): boolean {
   return (
     link.enabled &&
@@ -68,23 +93,33 @@ export function readCachedReadBridgeId(
   client: QueryClient | undefined,
   connectionId: string,
   targetHostId?: string,
+  options?: ReadCachedBridgeOptions,
 ): string | undefined {
   if (client === undefined) return undefined;
+  const connections = readCachedRemoteConnections(client);
+  if (isConnectionDisabled(connections.get(connectionId))) return undefined;
   const now = Date.now();
   const candidates: BridgeLink[] = [];
   for (const [, data] of client.getQueriesData<BridgeStatus>({ queryKey: ['thread-bridges', 'status'] })) {
     for (const link of data?.outbound ?? []) {
       if (!isBridgeLinkUsableForRead(link, now)) continue;
-      if (link.connectionId === connectionId || (targetHostId !== undefined && link.grant.target.hostId === targetHostId)) {
-        candidates.push(link);
+      if (link.connectionId !== connectionId && (targetHostId === undefined || link.grant.target.hostId !== targetHostId)) {
+        continue;
       }
+      if (link.connectionId !== undefined && isConnectionDisabled(connections.get(link.connectionId))) continue;
+      if (!matchesBridgeScope(link.grant.sourceScope, options?.sourceWorkspaceId, options?.sourceSessionId)) continue;
+      if (!matchesBridgeScope(link.grant.targetScope, options?.targetWorkspaceId, options?.targetSessionId)) continue;
+      candidates.push(link);
     }
   }
   if (candidates.length === 0) return undefined;
   candidates.sort((a, b) => {
-    const aWild = a.grant.targetScope.workspaceId === '*' ? 1 : 0;
-    const bWild = b.grant.targetScope.workspaceId === '*' ? 1 : 0;
-    if (bWild !== aWild) return bWild - aWild;
+    const aExactConn = a.connectionId === connectionId ? 1 : 0;
+    const bExactConn = b.connectionId === connectionId ? 1 : 0;
+    if (bExactConn !== aExactConn) return bExactConn - aExactConn;
+    const aSpec = scopeSpecificity(a.grant.targetScope) + scopeSpecificity(a.grant.sourceScope);
+    const bSpec = scopeSpecificity(b.grant.targetScope) + scopeSpecificity(b.grant.sourceScope);
+    if (bSpec !== aSpec) return bSpec - aSpec;
     return b.grant.revision - a.grant.revision || b.grant.createdAt - a.grant.createdAt;
   });
   return candidates[0]?.grant.id;
@@ -93,6 +128,7 @@ export function readCachedReadBridgeId(
 export function resolveRemoteSpaceMeta(
   client: QueryClient | undefined,
   connectionId: string,
+  options?: ReadCachedBridgeOptions,
 ): RemoteSpaceMeta | undefined {
   const conn = readCachedRemoteConnections(client).get(connectionId);
   if (conn === undefined) return undefined;
@@ -101,7 +137,7 @@ export function resolveRemoteSpaceMeta(
     label: conn.label.trim() || conn.target.hostId,
     hostId: conn.target.hostId,
     homeId: conn.target.homeId,
-    bridgeId: readCachedReadBridgeId(client, conn.id, conn.target.hostId),
+    bridgeId: readCachedReadBridgeId(client, conn.id, conn.target.hostId, options),
   };
 }
 
@@ -146,6 +182,7 @@ export function findCachedRemoteSessionAcrossConnections(
   pool: PlaceClientPoolValue | null,
   sessionId: string,
   extractSessions: (data: unknown) => Session[],
+  options?: Pick<ReadCachedBridgeOptions, 'sourceWorkspaceId' | 'sourceSessionId'>,
 ): RemoteSessionMatch | undefined {
   if (client === undefined) return undefined;
   const connections = readCachedRemoteConnections(client);
@@ -160,7 +197,12 @@ export function findCachedRemoteSessionAcrossConnections(
         label: conn.label.trim() || conn.target.hostId,
         hostId: conn.target.hostId,
         homeId: conn.target.homeId,
-        bridgeId: readCachedReadBridgeId(client, conn.id, conn.target.hostId),
+        bridgeId: readCachedReadBridgeId(client, conn.id, conn.target.hostId, {
+          sourceWorkspaceId: options?.sourceWorkspaceId,
+          sourceSessionId: options?.sourceSessionId,
+          targetWorkspaceId: cached.session.workspace_id,
+          targetSessionId: sessionId,
+        }),
       },
       session: cached.session,
       workspace: cached.workspace,

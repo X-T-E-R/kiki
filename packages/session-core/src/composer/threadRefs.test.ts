@@ -151,7 +151,7 @@ describe('thread context block', () => {
         `<thread_ref id="${ID}" host_id="host-example" title="Fix &quot;flaky&quot; &lt;tests&gt;" workspace="kiki" workspace_id="wd_1" ` +
         'cwd="C:/src/kiki" status="running" updated_at="2026-01-01T12:00:00.000Z"/>\n' +
         'The user linked the Kiki threads above. Read one with ThreadRead({ thread: { session_id: "<id>", host_id?, connection_id?, bridge_id?, workspace_id? } }) — pass host_id, connection_id, bridge_id and workspace_id when shown above (workspace_id may be omitted; ThreadRead auto-resolves local or paired remote threads). Only use HistorySearch (scope=session, session_id=<id>) when the thread belongs to this same host and workspace.' +
-        ' A <room_ref> is a Kiki room the user linked; its page and log live at that room id, and speaking there uses ThreadSend({room: "<id>", content, mentions?}).\n</thread_refs>',
+        ' A <room_ref> is a Kiki room the user linked; when it belongs to this space, read it with RoomRead({ room: "<id>" }) and speak there with ThreadSend({ room: "<id>", content, mentions? }). Cross-space rooms (carrying connection_id or local_home_id) are not directly reachable through local RoomRead or ThreadSend({ room }).\n</thread_refs>',
     );
     expect(stripThreadRefContext(sent)).toBe(sent);
     const prepared = prepareThreadRefContext(body, () => info);
@@ -187,6 +187,35 @@ describe('thread context block', () => {
     expect(projectPresentedText(prepared.text, prepared.presentation)).toBe(text);
     expect(roomRefTag({ id: 'r1' })).toBe('<room_ref id="r1"/>');
     expect(roomRefTag({ id: 'r1', name: ' ', workspaceId: '', memberCount: 0 })).toBe('<room_ref id="r1" member_count="0"/>');
+    expect(
+      roomRefTag({
+        id: 'remote-room',
+        space: 'MacBook Air',
+        hostId: 'host-mba',
+        connectionId: 'conn-1',
+        name: 'Release room',
+        memberCount: 3,
+      }),
+    ).toBe('<room_ref id="remote-room" space="MacBook Air" host_id="host-mba" connection_id="conn-1" name="Release room" member_count="3"/>');
+    expect(
+      roomRefTag({
+        id: 'subspace-room',
+        space: 'Lab',
+        localHomeId: 'h-lab',
+      }),
+    ).toBe('<room_ref id="subspace-room" space="Lab" local_home_id="h-lab"/>');
+    const crossSpaceText = '/p/11111111-2222-4333-8444-555555555555/rooms/remote-room and /h/h-lab/rooms/subspace-room';
+    const crossSpace = appendThreadRefContext(
+      crossSpaceText,
+      () => info,
+      (id, ref) => ({
+        id,
+        connectionId: ref?.connectionId,
+        localHomeId: ref?.localHomeId,
+      }),
+    );
+    expect(crossSpace).toContain('<room_ref id="remote-room" connection_id="11111111-2222-4333-8444-555555555555"/>');
+    expect(crossSpace).toContain('<room_ref id="subspace-room" local_home_id="h-lab"/>');
   });
 
   it('skips room context without a room resolver and keeps thread context', () => {

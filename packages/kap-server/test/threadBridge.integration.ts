@@ -20,7 +20,7 @@ import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
 
 const roots: string[] = []; const servers: RunningServer[] = []; const providers: Server[] = [];
 afterEach(async () => {
-  for (const server of servers.splice(0).reverse()) await server.close();
+  for (const server of servers.splice(0).toReversed()) await server.close();
   for (const provider of providers.splice(0)) await new Promise<void>((resolve) => { provider.closeAllConnections(); provider.close(() => resolve()); });
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
 });
@@ -758,3 +758,234 @@ it('supports trusted bidirectional bridge-only yolo ceiling and notify_on_termin
     await bClient.close();
   }
 }, 90000);
+
+describe('on-demand bridge auto-bootstrap for paired GUI connections', () => {
+  it('auto-bootstraps single-flight on first ThreadRead/ThreadList/ThreadCreate/ThreadSend/ThreadWait without bypassing borrowed-tool opt-in', async () => {
+    const f = await fixture();
+    const aClient = owner(f.a);
+    const bClient = owner(f.b);
+    try {
+      const pairCode = await bClient.rest!.connections.createPairCode({
+        trustTier: 'trusted_personal',
+        bridgeOperations: ['read', 'send', 'wait', 'wake', 'create'],
+      });
+      const paired = await aClient.rest!.connections.pair({
+        endpoint: pairCode.loopbackEndpoint!,
+        code: pairCode.code,
+        label: 'gui-only-trusted',
+        includeGui: true,
+        requestBridge: false,
+        backgroundSummary: false,
+      });
+      expect(paired.purposes).toEqual(['gui']);
+      expect((await aClient.rest!.threadBridges.status()).outbound).toEqual([]);
+
+      const syncSpy = vi.spyOn(SpaceThreadBridge.prototype, 'syncConnection');
+      const readTool = f.main.accessor.get(IReadThreadTool);
+      const listTool = f.main.accessor.get(IListThreadsTool);
+      const sendTool = f.main.accessor.get(ISendMessageToThreadTool);
+      const waitTool = f.main.accessor.get(IWaitThreadsTool);
+      const createTool = f.main.accessor.get(IThreadCreateTool);
+
+      const [readRes, listRes] = await Promise.all([
+        execute<ReadThreadResult>(readTool, {
+          thread: { connection_id: paired.id, session_id: f.target.sessionId },
+          limit: 5,
+        }),
+        execute<{ threads: Array<{ ref: { sessionId: string } }> }>(listTool, {
+          connection_id: paired.id,
+        }),
+      ]);
+      expect(readRes.thread.sessionId).toBe(f.target.sessionId);
+      expect(listRes.threads.some((entry) => entry.ref.sessionId === f.target.sessionId)).toBe(true);
+      expect(syncSpy).toHaveBeenCalledTimes(1);
+      const outboundAfter = (await aClient.rest!.threadBridges.status()).outbound.filter((entry) => entry.connectionId === paired.id);
+      expect(outboundAfter).toHaveLength(1);
+      expect(outboundAfter[0]!.grant.operations).not.toContain('tools');
+      syncSpy.mockRestore();
+
+      const sent = await execute<SendThreadMessageResult>(sendTool, {
+        thread: { connection_id: paired.id, host_id: f.target.hostId, workspace_id: f.target.workspaceId, session_id: f.target.sessionId },
+        content: 'Auto-bootstrapped send check.',
+        idempotency_key: 'auto-bootstrap-send-1',
+      });
+      expect(['pending', 'delivered']).toContain(sent.delivery);
+
+      const waited = await execute<WaitThreadsResult>(waitTool, {
+        threads: [{ thread: { connection_id: paired.id, host_id: f.target.hostId, workspace_id: f.target.workspaceId, session_id: f.target.sessionId } }],
+        timeout_ms: 0,
+      });
+      expect(waited.threads).toHaveLength(1);
+
+      await aClient.rest!.connections.remove(paired.id);
+      const hostCode = await bClient.rest!.connections.createPairCode({
+        trustTier: 'trusted_personal',
+        bridgeOperations: ['read', 'send', 'wait', 'wake', 'create'],
+      });
+      const hostPaired = await aClient.rest!.connections.pair({
+        endpoint: hostCode.loopbackEndpoint!,
+        code: hostCode.code,
+        label: 'gui-only-host-lookup',
+        includeGui: true,
+        requestBridge: false,
+        backgroundSummary: false,
+      });
+      expect((await aClient.rest!.threadBridges.status()).outbound.filter((entry) => entry.connectionId === hostPaired.id)).toEqual([]);
+
+      const created = await execute<{ id: string; prompt_started: boolean }>(createTool, {
+        connection_id: hostPaired.id,
+        workspace_id: f.target.workspaceId,
+        prompt: 'Auto-bootstrap create with watch.',
+        notify_on_terminal: true,
+        idempotency_key: 'auto-bootstrap-create-watch',
+      });
+      expect(created.id).toBeTruthy();
+      expect(created.prompt_started).toBe(true);
+
+      await aClient.rest!.connections.remove(hostPaired.id);
+      const hostOnlyCode = await bClient.rest!.connections.createPairCode({
+        trustTier: 'trusted_personal',
+        bridgeOperations: ['read', 'send', 'wait'],
+      });
+      await aClient.rest!.connections.pair({
+        endpoint: hostOnlyCode.loopbackEndpoint!,
+        code: hostOnlyCode.code,
+        label: 'gui-only-by-host-id',
+        includeGui: true,
+        requestBridge: false,
+        backgroundSummary: false,
+      });
+      const readByHostOnly = await execute<ReadThreadResult>(readTool, {
+        thread: { host_id: f.target.hostId, workspace_id: f.target.workspaceId, session_id: f.target.sessionId },
+        limit: 5,
+      });
+      expect(readByHostOnly.thread.sessionId).toBe(f.target.sessionId);
+    } finally {
+      await aClient.close();
+      await bClient.close();
+    }
+  }, 90000);
+
+  it('respects explicit local disable, local revoke, and disabled connection without bypassing them', async () => {
+    const f = await fixture();
+    const aClient = owner(f.a);
+    const bClient = owner(f.b);
+    try {
+      const pairCode = await bClient.rest!.connections.createPairCode({
+        trustTier: 'trusted_personal',
+        bridgeOperations: ['read', 'send', 'wait'],
+      });
+      const paired = await aClient.rest!.connections.pair({
+        endpoint: pairCode.loopbackEndpoint!,
+        code: pairCode.code,
+        label: 'local-policy-check',
+        includeGui: true,
+        requestBridge: false,
+        backgroundSummary: false,
+      });
+      const readTool = f.main.accessor.get(IReadThreadTool);
+      const syncSpy = vi.spyOn(SpaceThreadBridge.prototype, 'syncConnection');
+
+      await f.a.remoteConnections.enable(paired.id, false);
+      await expect(
+        execute(readTool, { thread: { connection_id: paired.id, session_id: f.target.sessionId }, limit: 5 }),
+      ).rejects.toThrow('connection_disabled');
+      expect(syncSpy).not.toHaveBeenCalled();
+
+      await f.a.remoteConnections.enable(paired.id, true);
+      const first = await execute<ReadThreadResult>(readTool, {
+        thread: { connection_id: paired.id, session_id: f.target.sessionId },
+        limit: 5,
+      });
+      expect(first.thread.sessionId).toBe(f.target.sessionId);
+      expect(syncSpy).toHaveBeenCalledTimes(1);
+
+      const bridgeId = (await aClient.rest!.threadBridges.status()).outbound.find((entry) => entry.connectionId === paired.id)!.grant.id;
+      await aClient.rest!.threadBridges.setEnabled('outbound', bridgeId, false);
+      await expect(
+        execute(readTool, { thread: { connection_id: paired.id, session_id: f.target.sessionId }, limit: 5 }),
+      ).rejects.toThrow('bridge_operation_denied');
+      expect(syncSpy).toHaveBeenCalledTimes(1);
+
+      await aClient.rest!.threadBridges.setEnabled('outbound', bridgeId, true);
+      await aClient.rest!.threadBridges.revoke('outbound', bridgeId);
+      await expect(
+        execute(readTool, { thread: { connection_id: paired.id, session_id: f.target.sessionId }, limit: 5 }),
+      ).rejects.toThrow('bridge_not_authorized');
+      expect(syncSpy).toHaveBeenCalledTimes(1);
+      syncSpy.mockRestore();
+    } finally {
+      await aClient.close();
+      await bClient.close();
+    }
+  }, 90000);
+
+  it('respects remote refusal with negative-cache cooldown and clears cooldown on connection change', async () => {
+    const f = await fixture();
+    const aClient = owner(f.a);
+    const bClient = owner(f.b);
+    try {
+      const pairCode = await bClient.rest!.connections.createPairCode({
+        trustTier: 'restricted_peer',
+        allowBridge: false,
+      });
+      const paired = await aClient.rest!.connections.pair({
+        endpoint: pairCode.loopbackEndpoint!,
+        code: pairCode.code,
+        label: 'remote-denied-peer',
+        includeGui: true,
+        requestBridge: false,
+        backgroundSummary: false,
+      });
+      const readTool = f.main.accessor.get(IReadThreadTool);
+      const syncSpy = vi.spyOn(SpaceThreadBridge.prototype, 'syncConnection');
+
+      await expect(
+        execute(readTool, { thread: { connection_id: paired.id, session_id: f.target.sessionId }, limit: 5 }),
+      ).rejects.toThrow('bridge_operation_denied');
+      expect(syncSpy).toHaveBeenCalledTimes(1);
+
+      await expect(
+        execute(readTool, { thread: { connection_id: paired.id, session_id: f.target.sessionId }, limit: 5 }),
+      ).rejects.toThrow('bridge_operation_denied');
+      expect(syncSpy).toHaveBeenCalledTimes(1);
+
+      await f.a.remoteConnections.enable(paired.id, false);
+      await f.a.remoteConnections.enable(paired.id, true);
+      await expect(
+        execute(readTool, { thread: { connection_id: paired.id, session_id: f.target.sessionId }, limit: 5 }),
+      ).rejects.toThrow('bridge_operation_denied');
+      expect(syncSpy).toHaveBeenCalledTimes(2);
+
+      const allowedCode = await bClient.rest!.connections.createPairCode({
+        trustTier: 'trusted_personal',
+        bridgeOperations: ['read', 'send', 'wait'],
+      });
+      const rePaired = await aClient.rest!.connections.pair({
+        endpoint: allowedCode.loopbackEndpoint!,
+        code: allowedCode.code,
+        label: 'remote-allowed-after-re-pair',
+        includeGui: true,
+        requestBridge: false,
+        backgroundSummary: false,
+      });
+      const recovered = await execute<ReadThreadResult>(readTool, {
+        thread: { connection_id: rePaired.id, session_id: f.target.sessionId },
+        limit: 5,
+      });
+      expect(recovered.thread.sessionId).toBe(f.target.sessionId);
+      expect(syncSpy).toHaveBeenCalledTimes(3);
+
+      const inboundBridgeId = (await bClient.rest!.threadBridges.status()).inbound.find((entry) => !entry.revoked)!.id;
+      await bClient.rest!.threadBridges.revoke('inbound', inboundBridgeId);
+      await expect(
+        execute(readTool, { thread: { connection_id: rePaired.id, session_id: f.target.sessionId }, limit: 5 }),
+      ).rejects.toThrow(/bridge_revoked|bridge_operation_denied|bridge_not_authorized/);
+      expect(syncSpy).toHaveBeenCalledTimes(3);
+      syncSpy.mockRestore();
+    } finally {
+      await aClient.close();
+      await bClient.close();
+    }
+  }, 90000);
+});

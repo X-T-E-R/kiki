@@ -11,18 +11,30 @@
 import { useCallback, useContext, useEffect, useMemo, useSyncExternalStore } from 'react';
 import { QueryClientContext, type QueryClient } from '@tanstack/react-query';
 
+import type { ConversationRefMatch } from '@kiki/session-core/composer';
+
+import { useOptionalConnection } from '../state/connection';
+import { useOptionalPlaceClientPool } from '../state/placeClients';
 import { createBotRoomApi, ROOMS_QUERY_KEY, roomQueryKey } from './botRooms';
 import type { KikiClient } from './client';
+import { readCachedLocalSpaceNames, resolveRemoteSpaceMeta } from './threadRefLookup';
+
+export type RoomRefTargetHint = Pick<ConversationRefMatch, 'connectionId' | 'localHomeId'>;
 
 export interface RoomRefDirectoryEntry {
   readonly name: string | undefined;
   /** False once the list loaded and carried no such room (deleted, or not a member). */
   readonly exists: boolean;
   readonly memberCount: number | undefined;
+  readonly spaceLabel?: string;
+  readonly hostId?: string;
+  readonly connectionId?: string;
+  readonly localHomeId?: string;
+  readonly isRemote?: boolean;
 }
 
 export interface RoomRefDirectory {
-  readonly lookup: (roomId: string) => RoomRefDirectoryEntry;
+  readonly lookup: (roomId: string, ref?: RoomRefTargetHint) => RoomRefDirectoryEntry;
 }
 
 const unknownEntry: RoomRefDirectoryEntry = { name: undefined, exists: false, memberCount: undefined };
@@ -60,10 +72,23 @@ function roomsIn(data: unknown): { id: string; name: string; members: number | u
   return single === undefined ? [] : [single];
 }
 
+function remoteRoomRefQueryKey(connectionId: string, roomId: string) {
+  return ['room-ref', 'remote', connectionId, roomId] as const;
+}
+
 function isRoomQueryKey(queryKey: readonly unknown[]): boolean {
   if (queryKey[0] === ROOMS_QUERY_KEY[0]) return queryKey.length <= 2;
   if (queryKey[0] === 'space' && queryKey[2] === ROOMS_QUERY_KEY[0]) return queryKey.length <= 4;
   return false;
+}
+
+function isRoomDirectoryStoreKey(queryKey: readonly unknown[]): boolean {
+  return (
+    isRoomQueryKey(queryKey) ||
+    (queryKey[0] === 'room-ref' && queryKey[1] === 'remote') ||
+    (queryKey[0] === 'remote-connections' && queryKey[1] === 'list') ||
+    (queryKey[0] === 'spaces' && queryKey[1] === 'list')
+  );
 }
 
 function isSingleRoomQueryKey(queryKey: readonly unknown[]): boolean {
@@ -122,13 +147,13 @@ function subscribeSharedRoomStore(client: QueryClient | undefined, listener: () 
   store.listeners.add(listener);
   if (store.unsubscribe === undefined) {
     for (const query of client.getQueryCache().getAll()) {
-      if (isRoomQueryKey(query.queryKey)) {
+      if (isRoomDirectoryStoreKey(query.queryKey)) {
         store.seenCounts.set(query, query.state.dataUpdateCount);
       }
     }
     store.unsubscribe = client.getQueryCache().subscribe((event) => {
       if (event.type !== 'added' && event.type !== 'updated' && event.type !== 'removed') return;
-      if (!isRoomQueryKey(event.query.queryKey)) return;
+      if (!isRoomDirectoryStoreKey(event.query.queryKey)) return;
       if (event.type === 'added') {
         store.seenCounts.set(event.query, event.query.state.dataUpdateCount);
         if (event.query.state.data === undefined) return;
@@ -173,8 +198,16 @@ function readSharedRoomSnapshot(client: QueryClient | undefined): Map<string, { 
 export function useRoomRefDirectory(
   ids: readonly string[] = [],
   fetchRoom?: (roomId: string) => Promise<{ id: string; name: string; members?: readonly unknown[] }>,
+  options?: {
+    readonly refs?: readonly Pick<ConversationRefMatch, 'id' | 'connectionId' | 'localHomeId'>[];
+  },
 ): RoomRefDirectory {
+  const refs = options?.refs;
   const client = useContext(QueryClientContext);
+  const connection = useOptionalConnection();
+  const placePool = useOptionalPlaceClientPool();
+  const currentConnectionId = connection?.connectionId ?? undefined;
+  const currentSpaceKey = connection?.spaceKey ?? 'main';
   const subscribe = useCallback(
     (listener: () => void) => subscribeSharedRoomStore(client, listener),
     [client],
@@ -188,10 +221,34 @@ export function useRoomRefDirectory(
     void version;
     return readSharedRoomSnapshot(client);
   }, [client, version]);
+  const remoteRefTargets = useMemo(() => {
+    if (refs === undefined || refs.length === 0) return [];
+    const seen = new Set<string>();
+    const out: { readonly connectionId: string; readonly roomId: string }[] = [];
+    for (const ref of refs) {
+      if (ref.connectionId === undefined || ref.connectionId === '' || ref.connectionId === currentConnectionId) continue;
+      const key = `${ref.connectionId}:${ref.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ connectionId: ref.connectionId, roomId: ref.id });
+    }
+    return out;
+  }, [refs, currentConnectionId]);
+  const nonLocalRoomIds = useMemo(() => {
+    const out = new Set<string>();
+    if (refs === undefined) return out;
+    for (const ref of refs) {
+      const isRemote = ref.connectionId !== undefined && ref.connectionId !== '' && ref.connectionId !== currentConnectionId;
+      const isOtherLocal = ref.localHomeId !== undefined && ref.localHomeId !== '' && ref.localHomeId !== currentSpaceKey;
+      if (isRemote || isOtherLocal) out.add(ref.id);
+    }
+    return out;
+  }, [refs, currentConnectionId, currentSpaceKey]);
   useEffect(() => {
     if (client === undefined || fetchRoom === undefined || ids.length === 0) return;
     const now = Date.now();
     for (const id of new Set(ids)) {
+      if (nonLocalRoomIds.has(id)) continue;
       if (snapshot.has(id)) continue;
       const state = client.getQueryState(roomQueryKey(id));
       if (state !== undefined) {
@@ -202,16 +259,66 @@ export function useRoomRefDirectory(
       void client.prefetchQuery({ queryKey: roomQueryKey(id), queryFn: () => fetchRoom(id), staleTime: 60_000, retry: false })
         .catch(() => undefined);
     }
-  }, [client, fetchRoom, ids, snapshot]);
-  return useMemo(
-    () => ({
-      lookup: (roomId: string): RoomRefDirectoryEntry => {
+  }, [client, fetchRoom, ids, nonLocalRoomIds, snapshot]);
+  useEffect(() => {
+    if (client === undefined || placePool === null || remoteRefTargets.length === 0) return;
+    const now = Date.now();
+    for (const target of remoteRefTargets) {
+      const key = remoteRoomRefQueryKey(target.connectionId, target.roomId);
+      const pooled = placePool.getOrCreateEntry(target.connectionId);
+      if (pooled !== null && snapshotOf(pooled.queryClient).has(target.roomId)) continue;
+      const state = client.getQueryState(key);
+      if (state !== undefined) {
+        if (state.fetchStatus === 'fetching') continue;
+        if (state.status === 'success' && state.data !== undefined && !state.isInvalidated) continue;
+        if (state.status === 'error' && !state.isInvalidated && now - state.errorUpdatedAt < 60_000) continue;
+      }
+      const remoteClient = placePool.getOrCreateClient(target.connectionId);
+      if (remoteClient === null) continue;
+      void client.prefetchQuery({
+        queryKey: key,
+        queryFn: () => roomRefFetcher(remoteClient)(target.roomId),
+        staleTime: 60_000,
+        retry: false,
+      }).catch(() => undefined);
+    }
+  }, [client, placePool, remoteRefTargets]);
+  return useMemo(() => {
+    void version;
+    const localSpaceNames = readCachedLocalSpaceNames(client);
+    return {
+      lookup: (roomId: string, ref?: RoomRefTargetHint): RoomRefDirectoryEntry => {
+        if (ref?.connectionId !== undefined && ref.connectionId !== '' && ref.connectionId !== currentConnectionId) {
+          const meta = resolveRemoteSpaceMeta(client, ref.connectionId);
+          const prefetched = roomEntryFromRecord(client?.getQueryData(remoteRoomRefQueryKey(ref.connectionId, roomId)));
+          const pooledHit = prefetched === undefined
+            ? snapshotOf(placePool?.getOrCreateEntry(ref.connectionId)?.queryClient).get(roomId)
+            : { name: prefetched.name, members: prefetched.members };
+          return {
+            name: pooledHit?.name,
+            exists: pooledHit !== undefined,
+            memberCount: pooledHit?.members,
+            spaceLabel: meta?.label,
+            hostId: meta?.hostId,
+            connectionId: ref.connectionId,
+            isRemote: true,
+          };
+        }
+        if (ref?.localHomeId !== undefined && ref.localHomeId !== '' && ref.localHomeId !== currentSpaceKey) {
+          return {
+            name: undefined,
+            exists: false,
+            memberCount: undefined,
+            spaceLabel: localSpaceNames.get(ref.localHomeId) ?? ref.localHomeId,
+            localHomeId: ref.localHomeId,
+            isRemote: false,
+          };
+        }
         const hit = snapshot.get(roomId);
         return hit === undefined ? unknownEntry : { name: hit.name, exists: true, memberCount: hit.members };
       },
-    }),
-    [snapshot],
-  );
+    };
+  }, [client, placePool, snapshot, currentConnectionId, currentSpaceKey, version]);
 }
 
 /** `client.getRoom`, shaped for the directory's fetcher. */

@@ -74,6 +74,7 @@ import {
   reserveImageFiles,
   reserveUploadFiles,
   type ComposerAttachment,
+  type ConversationRefMatch,
   type SelectionAnnotation,
 } from '@kiki/session-core/composer';
 import { errorText, issueText, type I18nKey, type I18nParams } from '@kiki/session-core/i18n';
@@ -2240,12 +2241,27 @@ function ComposerFull({
   );
   const fetchThreadSession = useCallback((id: string) => client.getSession(id), [client]);
   const fetchThreadHostId = useCallback(() => client.klient.global.threads.hostId(), [client]);
-  const threadRefDirectory = useThreadRefDirectory(threadRefIds, fetchThreadSession, fetchThreadHostId, undefined, { refs: threadRefs });
-  const roomRefDirectory = useRoomRefDirectory(roomRefIds, roomRefFetcher(client));
+  const threadRefDirectory = useThreadRefDirectory(threadRefIds, fetchThreadSession, fetchThreadHostId, undefined, {
+    refs: threadRefs,
+    sourceWorkspaceId: workspaceId,
+    sourceSessionId: sessionId,
+  });
+  const roomRefDirectory = useRoomRefDirectory(roomRefIds, roomRefFetcher(client), { refs: roomRefs });
   // The model gets the room's identity and what the client knows about it;
   // an unresolved room still carries its id and nothing invented.
   const roomRefInfoOf = useCallback(
-    (roomId: string) => ({ id: roomId, ...roomRefDirectory.lookup(roomId) }),
+    (roomId: string, ref?: ConversationRefMatch) => {
+      const entry = roomRefDirectory.lookup(roomId, ref);
+      return {
+        id: roomId,
+        space: entry.spaceLabel,
+        hostId: entry.hostId,
+        connectionId: entry.connectionId,
+        localHomeId: entry.localHomeId,
+        name: entry.name,
+        memberCount: entry.memberCount,
+      };
+    },
     [roomRefDirectory],
   );
   // Token overlay labels: a referenced agent shows its candidate label (the
@@ -2285,15 +2301,20 @@ function ComposerFull({
           label = spaceLabel !== undefined ? `@${spaceLabel} · ${title}` : title;
         }
       } else if (ref.kind === 'room') {
-        const refId = conversationRefs.find((candidate) => candidate.raw === ref.raw)?.id;
-        const name = refId === undefined ? undefined : roomRefDirectory.lookup(refId).name?.trim();
+        const matchedRef = conversationRefs.find((candidate) => candidate.raw === ref.raw);
+        const refId = matchedRef?.id;
+        const entry = matchedRef === undefined ? undefined : roomRefDirectory.lookup(matchedRef.id, matchedRef);
+        const name = entry?.name?.trim();
+        const spaceLabel = entry?.spaceLabel;
         if (name === undefined || name === '') {
           unresolved = true;
           label = refId === undefined
             ? ref.raw
-            : `@${locale === 'zh' ? '群聊' : 'Room'} · ${shortRefId(refId)}`;
+            : spaceLabel !== undefined
+              ? `@${spaceLabel} · ${shortRefId(refId)}`
+              : `@${locale === 'zh' ? '群聊' : 'Room'} · ${shortRefId(refId)}`;
         } else {
-          label = name;
+          label = spaceLabel !== undefined ? `@${spaceLabel} · ${name}` : name;
         }
       } else {
         label = ref.raw;

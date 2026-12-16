@@ -180,8 +180,8 @@ describe('Composer thread links', () => {
         'The user linked the Kiki threads above. Read one with ThreadRead({ thread: { session_id: "<id>", host_id?, connection_id?, bridge_id?, workspace_id? } }) ' +
         '— pass host_id, connection_id, bridge_id and workspace_id when shown above (workspace_id may be omitted; ThreadRead auto-resolves local or paired remote threads). ' +
         'Only use HistorySearch (scope=session, session_id=<id>) when the thread belongs to this same host and workspace.' +
-        ' A <room_ref> is a Kiki room the user linked; its page and log live at that room id, and speaking there uses ' +
-        'ThreadSend({room: "<id>", content, mentions?}).\n</thread_refs>',
+        ' A <room_ref> is a Kiki room the user linked; when it belongs to this space, read it with RoomRead({ room: "<id>" }) and speak there with ' +
+        'ThreadSend({ room: "<id>", content, mentions? }). Cross-space rooms (carrying connection_id or local_home_id) are not directly reachable through local RoomRead or ThreadSend({ room }).\n</thread_refs>',
     );
     // The record came from the cache: no extra fetch.
     expect(getSession).not.toHaveBeenCalled();
@@ -319,7 +319,30 @@ describe('Composer room links', () => {
     await settle();
     const sent = onSend.mock.calls[0]?.[0] as string;
     expect(sent).toContain(`<room_ref id="${ROOM_ID}" name="Release contract" member_count="2"/>`);
-    expect(sent).toContain('speaking there uses ThreadSend({room: "<id>", content, mentions?}).');
+    expect(sent).toContain('read it with RoomRead({ room: "<id>" }) and speak there with ThreadSend({ room: "<id>", content, mentions? }).');
+  });
+
+  it('preserves cross-space room metadata instead of attributing remote rooms to the local space', async () => {
+    const connId = '11111111-2222-4333-8444-555555555555';
+    const onSend = vi.fn();
+    const container = await render(
+      { sessionId: 'session_current', onSend, initial: `check /p/${connId}/rooms/${ROOM_ID}` },
+      (client) => {
+        withRooms(client, [{ id: ROOM_ID, name: 'Local collision room', members: [{}] }]);
+        client.setQueryData(['remote-connections', 'list', null], [{
+          id: connId,
+          label: 'Remote Mac',
+          enabled: true,
+          state: 'online',
+          target: { hostId: 'host-remote-mac', homeId: 'home-remote-mac', serverId: 'srv-remote' },
+        }]);
+      },
+    );
+    await click(sendButton(container));
+    await settle();
+    const sent = onSend.mock.calls[0]?.[0] as string;
+    expect(sent).toContain(`<room_ref id="${ROOM_ID}" space="Remote Mac" host_id="host-remote-mac" connection_id="${connId}"/>`);
+    expect(sent).not.toContain('Local collision room');
   });
 
   it('links a room and a thread in one draft and keeps them distinct', async () => {

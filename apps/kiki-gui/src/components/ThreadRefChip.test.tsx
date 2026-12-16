@@ -480,4 +480,114 @@ describe('ThreadRefChip room menu', () => {
     expect(container.querySelector('[data-resolved-workspace]')?.getAttribute('data-resolved-workspace')).toBe('kiki');
     expect(fetchSession).not.toHaveBeenCalled();
   });
+
+  it('filters cached bridges by enabled connection and source/target scope before attaching bridge_id', async () => {
+    const connId = '11111111-2222-4333-8444-555555555555';
+    const scopedBridgeId = '33333333-4444-4555-8666-777777777777';
+    const wrongSourceBridgeId = '44444444-5555-4666-8777-888888888888';
+    const remoteSessionId = 'session_aaaaaaaa-1111-4222-8333-444444444444';
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(['remote-connections', 'list', null], [{
+      id: connId,
+      label: 'Mac Mini',
+      enabled: true,
+      state: 'online',
+      target: { hostId: 'host-mac-mini', homeId: 'home-mac-mini', serverId: 'srv-mm' },
+    }]);
+    client.setQueryData(['thread-ref', 'remote', connId, remoteSessionId], record({
+      id: remoteSessionId,
+      title: 'Remote work',
+      workspace_id: 'wd_target_a',
+    }));
+    client.setQueryData(['thread-bridges', 'status', null], {
+      identity: { hostId: 'host-local', homeId: 'home-local', serverId: 'srv-local' },
+      inboundEnabled: true,
+      inbound: [],
+      outbound: [
+        {
+          connectionId: connId,
+          enabled: true,
+          grant: {
+            id: wrongSourceBridgeId,
+            revision: 5,
+            enabled: true,
+            revoked: false,
+            createdAt: Date.now(),
+            expiresAt: Date.now() + 60_000,
+            operations: ['read'],
+            sourceScope: { workspaceId: 'wd_other_source' },
+            targetScope: { workspaceId: 'wd_target_a' },
+            source: { hostId: 'host-local', homeId: 'home-local', serverId: 'srv-local' },
+            target: { hostId: 'host-mac-mini', homeId: 'home-mac-mini', serverId: 'srv-mm' },
+            location: 'network',
+            label: 'Wrong source',
+          },
+        },
+        {
+          connectionId: connId,
+          enabled: true,
+          grant: {
+            id: scopedBridgeId,
+            revision: 1,
+            enabled: true,
+            revoked: false,
+            createdAt: Date.now(),
+            expiresAt: Date.now() + 60_000,
+            operations: ['read'],
+            sourceScope: { workspaceId: 'wd_caller' },
+            targetScope: { workspaceId: 'wd_target_a' },
+            source: { hostId: 'host-local', homeId: 'home-local', serverId: 'srv-local' },
+            target: { hostId: 'host-mac-mini', homeId: 'home-mac-mini', serverId: 'srv-mm' },
+            location: 'network',
+            label: 'Matching scope',
+          },
+        },
+      ],
+    });
+
+    let matchedInfo: ReturnType<ReturnType<typeof useThreadRefDirectory>['info']> | undefined;
+    let unmatchedInfo: ReturnType<ReturnType<typeof useThreadRefDirectory>['info']> | undefined;
+    function Probe({ sourceWorkspaceId }: { readonly sourceWorkspaceId: string }) {
+      const dir = useThreadRefDirectory([remoteSessionId], undefined, undefined, undefined, {
+        refs: [{ id: remoteSessionId, connectionId: connId }],
+        sourceWorkspaceId,
+      });
+      if (sourceWorkspaceId === 'wd_caller') matchedInfo = dir.info(remoteSessionId, { connectionId: connId });
+      else unmatchedInfo = dir.info(remoteSessionId, { connectionId: connId });
+      return null;
+    }
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    containers.push(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Probe sourceWorkspaceId="wd_caller" />
+          <Probe sourceWorkspaceId="wd_unmatched" />
+        </QueryClientProvider>,
+      );
+    });
+    expect(matchedInfo?.bridgeId).toBe(scopedBridgeId);
+    expect(unmatchedInfo?.bridgeId).toBeUndefined();
+
+    client.setQueryData(['remote-connections', 'list', null], [{
+      id: connId,
+      label: 'Mac Mini',
+      enabled: false,
+      state: 'disabled',
+      target: { hostId: 'host-mac-mini', homeId: 'home-mac-mini', serverId: 'srv-mm' },
+    }]);
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Probe sourceWorkspaceId="wd_caller" />
+        </QueryClientProvider>,
+      );
+    });
+    expect(matchedInfo?.bridgeId).toBeUndefined();
+  });
 });
