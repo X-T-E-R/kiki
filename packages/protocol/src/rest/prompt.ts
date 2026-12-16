@@ -98,6 +98,7 @@ const promptSubmissionFields = /* @__PURE__ */ z.object({
   model: z.string().min(1).optional(),
   after_model_switch: z.string().min(1).optional(),
   model_switch_mode: z.enum(['direct', 'compact', 'fresh']).optional(),
+  confirm_alias_repoint: z.boolean().optional(),
   thinking: promptThinkingSchema.optional(),
   permission_mode: promptPermissionModeSchema.optional(),
   plan_gate: promptPlanGateSchema.optional(),

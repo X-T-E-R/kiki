@@ -94,6 +94,7 @@ export function resolveRoleThinkingDefault(
 
 interface BindingConstraintCheck {
   readonly model: string;
+  readonly aliasRef?: string;
   readonly requestedModel?: string;
   readonly thinking?: string;
   readonly requestedThinking?: string;
@@ -118,6 +119,7 @@ export function assertRoleBindingConstraints(input: BindingConstraintCheck): voi
 
 function hardBindingViolations(input: BindingConstraintCheck): BindingAdvisory[] {
   const canonical = resolveModelIdentity(input.model, input.models);
+  const identities = modelIdentities(input.model, input.aliasRef, input.models);
   const violations: BindingAdvisory[] = [];
   const add = (code: BindingAdvisory['code'], ruleSource: string, values: readonly string[], value: string,
     dimension: BindingAdvisoryDimension, message: string) => {
@@ -127,12 +129,12 @@ function hardBindingViolations(input: BindingConstraintCheck): BindingAdvisory[]
       dimension, model: canonical, message });
   };
   const menu = input.constraints?.modelMenuConstraint;
-  if (input.checkModel !== false && !menuModelAllowed(canonical, input.constraints, input.models)) {
+  if (input.checkModel !== false && !menuModelAllowed(identities, input.constraints, input.models)) {
     const ruleSource = menu?.source ?? `${input.ruleSource}.restrict_models_to_menu`;
     add('model_not_allowed', ruleSource, menu?.identities ?? [], canonical, 'model',
       `Hard constraint ${ruleSource} rejects model "${canonical}". Select an effective menu item or edit the profile declaration.`);
   }
-  for (const layer of constraintLayers(input.constraints, input.model, input.models, input.ruleSource)) {
+  for (const layer of constraintLayers(input.constraints, input.model, input.aliasRef, input.models, input.ruleSource)) {
     const reject = (field: string, values: readonly string[], value: string, dimension: BindingAdvisoryDimension) => {
       const ruleSource = `${layer.source}.${field}`;
       add(dimension === 'thinking_effort' ? 'effort_not_allowed' : field === 'deny_models' ? 'model_denied' : 'model_not_allowed',
@@ -143,11 +145,18 @@ function hardBindingViolations(input: BindingConstraintCheck): BindingAdvisory[]
       if (canonical.trim() === '' && (layer.constraints.allowedModels !== undefined || (layer.constraints.denyModels?.length ?? 0) > 0)) {
         reject('model_binding', [...(layer.constraints.allowedModels ?? []), ...(layer.constraints.denyModels ?? [])], 'unbound', 'model');
       }
-      if (layer.constraints.denyModels !== undefined && identitySet(layer.constraints.denyModels, input.models).has(canonical)) {
-        reject('deny_models', layer.constraints.denyModels, canonical, 'model');
+      if (layer.constraints.denyModels !== undefined) {
+        const denied = identitySet(layer.constraints.denyModels, input.models);
+        const deniedMatch = identities.find((id) => denied.has(id));
+        if (deniedMatch !== undefined) {
+          reject('deny_models', layer.constraints.denyModels, deniedMatch, 'model');
+        }
       }
-      if (layer.constraints.allowedModels !== undefined && !identitySet(layer.constraints.allowedModels, input.models).has(canonical)) {
-        reject('allowed_models', layer.constraints.allowedModels, canonical, 'model');
+      if (layer.constraints.allowedModels !== undefined) {
+        const allowed = identitySet(layer.constraints.allowedModels, input.models);
+        if (!identities.some((id) => allowed.has(id))) {
+          reject('allowed_models', layer.constraints.allowedModels, canonical, 'model');
+        }
       }
     }
     if (input.checkThinking !== false && input.thinking !== undefined && layer.constraints.allowedEfforts !== undefined
@@ -168,7 +177,8 @@ export function roleBindingAdvisories(input: BindingConstraintCheck): readonly B
   if (constraints === undefined) return [];
   const advisories: BindingAdvisory[] = [];
   const canonicalModel = resolveModelIdentity(input.model, input.models);
-  const layers = [{ constraints, source: input.ruleSource }, ...matchingEntries(constraints.modelProfiles, input.model, input.models)
+  const identities = modelIdentities(input.model, input.aliasRef, input.models);
+  const layers = [{ constraints, source: input.ruleSource }, ...matchingEntries(constraints.modelProfiles, input.model, input.aliasRef, input.models)
     .map((entry) => ({ constraints: entry, source: `${input.ruleSource}.model_profiles:${entry.alias}` }))];
   for (const layer of layers) {
     const add = (code: BindingAdvisory['code'], field: string, values: readonly string[], dimension: BindingAdvisoryDimension, value: string) => {
@@ -181,10 +191,15 @@ export function roleBindingAdvisories(input: BindingConstraintCheck): readonly B
     };
     if (input.checkModel !== false) {
       const discouraged = layer.constraints.discouragedModels;
-      if (discouraged !== undefined && identitySet(discouraged, input.models).has(canonicalModel)) {
-        add('model_discouraged', 'discouraged_models', discouraged, 'model', canonicalModel);
-      } else if (layer.constraints.preferredModels !== undefined && !identitySet(layer.constraints.preferredModels, input.models).has(canonicalModel)) {
-        add('model_not_preferred', 'preferred_models', layer.constraints.preferredModels, 'model', canonicalModel);
+      const discouragedSet = discouraged === undefined ? undefined : identitySet(discouraged, input.models);
+      const discouragedMatch = discouragedSet === undefined ? undefined : identities.find((id) => discouragedSet.has(id));
+      if (discouraged !== undefined && discouragedMatch !== undefined) {
+        add('model_discouraged', 'discouraged_models', discouraged, 'model', discouragedMatch);
+      } else if (layer.constraints.preferredModels !== undefined) {
+        const preferred = identitySet(layer.constraints.preferredModels, input.models);
+        if (!identities.some((id) => preferred.has(id))) {
+          add('model_not_preferred', 'preferred_models', layer.constraints.preferredModels, 'model', canonicalModel);
+        }
       }
     }
     if (input.checkThinking !== false && input.thinking !== undefined && layer.constraints.preferredEfforts !== undefined
@@ -232,8 +247,8 @@ export function roleHasModelConstraints(constraints: SubagentRoleModelConstraint
 
 export function roleModelAllowed(model: string, constraints: SubagentRoleModelConstraints | undefined, models?: IModelService): boolean {
   const canonical = resolveModelIdentity(model, models);
-  if (!menuModelAllowed(canonical, constraints, models)) return false;
-  return constraintLayers(constraints, model, models, 'profile').every((layer) =>
+  if (!menuModelAllowed([canonical], constraints, models)) return false;
+  return constraintLayers(constraints, model, undefined, models, 'profile').every((layer) =>
     !identitySet(layer.constraints.denyModels, models).has(canonical)
     && (layer.constraints.allowedModels === undefined || identitySet(layer.constraints.allowedModels, models).has(canonical)));
 }
@@ -247,19 +262,43 @@ export function roleModelRecommended(model: string, constraints: SubagentRoleMod
 
 export function roleEffortRecommended(model: string, thinking: string | undefined, constraints: SubagentRoleModelConstraints | undefined, models?: IModelService): boolean {
   if (thinking === undefined) return true;
-  return constraintLayers(constraints, model, models, 'profile').every((layer) =>
+  return constraintLayers(constraints, model, undefined, models, 'profile').every((layer) =>
     (layer.constraints.allowedEfforts === undefined || effortAllowed(thinking, layer.constraints.allowedEfforts)))
     && (constraints?.preferredEfforts === undefined || effortAllowed(thinking, constraints.preferredEfforts));
 }
 
-function constraintLayers(constraints: SubagentRoleModelConstraints | undefined, model: string, models: IModelService | undefined, source: string) {
+function constraintLayers(
+  constraints: SubagentRoleModelConstraints | undefined,
+  model: string,
+  aliasRef: string | undefined,
+  models: IModelService | undefined,
+  source: string,
+) {
   if (constraints === undefined) return [];
-  return [{ constraints, source }, ...matchingEntries([...(constraints.modelProfiles ?? []), ...(constraints.modelConstraintProfiles ?? [])], model, models)
+  return [{ constraints, source }, ...matchingEntries([...(constraints.modelProfiles ?? []), ...(constraints.modelConstraintProfiles ?? [])], model, aliasRef, models)
     .map((entry) => ({ constraints: entry, source: `${source}.model_profiles:${entry.alias}` }))];
 }
 
-function matchingEntries(entries: readonly AgentModelProfile[] | undefined, model: string, models: IModelService | undefined): readonly AgentModelProfile[] {
-  return (entries ?? []).filter((entry) => resolveModelProfileEntry([entry], model, resolveId(models)) === entry);
+function matchingEntries(
+  entries: readonly AgentModelProfile[] | undefined,
+  model: string,
+  aliasRef: string | undefined,
+  models: IModelService | undefined,
+): readonly AgentModelProfile[] {
+  const resolver = resolveId(models);
+  return (entries ?? []).filter((entry) =>
+    resolveModelProfileEntry([entry], model, resolver) === entry ||
+    (aliasRef !== undefined && aliasRef.length > 0 && resolveModelProfileEntry([entry], aliasRef, resolver) === entry),
+  );
+}
+
+function modelIdentities(model: string, aliasRef: string | undefined, models?: IModelService): readonly string[] {
+  const canonical = resolveModelIdentity(model, models);
+  const trimmedAlias = aliasRef?.trim();
+  if (trimmedAlias === undefined || trimmedAlias.length === 0 || trimmedAlias === canonical) {
+    return [canonical];
+  }
+  return [canonical, trimmedAlias];
 }
 
 function bindingSelectionDescription(source: BindingValueSource): string {
@@ -285,8 +324,10 @@ function identitySet(entries: readonly string[] | undefined, models?: IModelServ
   return new Set((entries ?? []).map((model) => resolveModelIdentity(model, models)));
 }
 
-function menuModelAllowed(canonical: string, constraints: SubagentRoleModelConstraints | undefined, models: IModelService | undefined): boolean {
-  return constraints?.restrictModelsToMenu !== true || identitySet(constraints.modelMenuConstraint?.identities ?? [], models).has(canonical);
+function menuModelAllowed(identities: readonly string[], constraints: SubagentRoleModelConstraints | undefined, models: IModelService | undefined): boolean {
+  if (constraints?.restrictModelsToMenu !== true) return true;
+  const menu = identitySet(constraints.modelMenuConstraint?.identities ?? [], models);
+  return identities.some((id) => menu.has(id));
 }
 
 function resolveId(models: IModelService | undefined): (id: string) => string | undefined {

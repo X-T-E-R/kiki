@@ -527,7 +527,7 @@ export class ConfigService extends Disposable implements IConfigService {
     const effective: ResolvedConfig = { ...this.validated };
     this.applySectionEnvBindings(effective, false, getEnv);
     this.applyEnvOverlay(effective, false, getEnv);
-    const envNames = [...accessed].sort();
+    const envNames = [...accessed].toSorted();
     this.freshCache = { envNames, envValues: envNames.map((name) => this.bootstrap.getEnv(name)), value: effective };
     return effective;
   }
@@ -565,7 +565,7 @@ export class ConfigService extends Disposable implements IConfigService {
       } catch {
       }
     }
-    const envNames = [...accessed].sort();
+    const envNames = [...accessed].toSorted();
     this.domainCache.set(domain, {
       envNames,
       envValues: envNames.map((name) => this.bootstrap.getEnv(name)),
@@ -627,7 +627,7 @@ export class ConfigService extends Disposable implements IConfigService {
         const last = parents.pop();
         if (last === undefined) return;
         delete last.parent[last.key];
-        for (const { parent, key } of parents.reverse()) {
+        for (const { parent, key } of parents.toReversed()) {
           if (isPlainObject(parent[key]) && Object.keys(parent[key]).length === 0) delete parent[key];
         }
         if (Object.keys(root).length === 0) delete stagedRawSnake[snake];
@@ -1096,7 +1096,8 @@ export class ConfigService extends Disposable implements IConfigService {
     reportErrors: boolean,
     previous?: unknown,
   ): unknown {
-    const entryKeyed = this.registry.getSection(domain)?.entryKeyed;
+    const section = this.registry.getSection(domain);
+    const entryKeyed = section?.entryKeyed;
     if (entryKeyed === undefined || !isPlainObject(value)) {
       return this.registry.validate(domain, value);
     }
@@ -1117,7 +1118,70 @@ export class ConfigService extends Disposable implements IConfigService {
         }
       }
     }
-    return salvaged;
+    const schema = section?.schema;
+    if (schema === undefined) {
+      return salvaged;
+    }
+    const tryParse = (candidate: Record<string, unknown>): { readonly ok: true; readonly data: unknown } | { readonly ok: false; readonly error: unknown } => {
+      try {
+        return { ok: true, data: schema.parse(candidate) };
+      } catch (error) {
+        return { ok: false, error };
+      }
+    };
+    const sectionCheck = tryParse(salvaged);
+    if (sectionCheck.ok) {
+      return sectionCheck.data;
+    }
+    const rawIssues =
+      typeof sectionCheck.error === 'object' &&
+      sectionCheck.error !== null &&
+      'issues' in sectionCheck.error &&
+      Array.isArray((sectionCheck.error as { issues?: unknown }).issues)
+        ? (sectionCheck.error as { issues: readonly { readonly path?: readonly unknown[]; readonly message?: string }[] }).issues
+        : [];
+    const offendingKeys = new Set<string>();
+    const issueByKey = new Map<string, string>();
+    for (const issue of rawIssues) {
+      const topKey = typeof issue.path?.[0] === 'string' ? issue.path[0] : undefined;
+      if (topKey !== undefined && Object.prototype.hasOwnProperty.call(salvaged, topKey)) {
+        offendingKeys.add(topKey);
+        if (!issueByKey.has(topKey) && typeof issue.message === 'string') {
+          issueByKey.set(topKey, issue.message);
+        }
+      }
+    }
+    if (offendingKeys.size === 0) {
+      throw sectionCheck.error;
+    }
+    const cleaned: Record<string, unknown> = { ...salvaged };
+    for (const badKey of offendingKeys) {
+      const retained = Object.prototype.hasOwnProperty.call(previousEntries, badKey);
+      if (retained) {
+        cleaned[badKey] = previousEntries[badKey];
+      } else {
+        delete cleaned[badKey];
+      }
+      if (reportErrors) {
+        this.pushDiagnostic({
+          domain,
+          severity: 'warning',
+          message: `${retained ? 'Rejected' : 'Ignored'} invalid [${domain}] entry '${badKey}'${retained ? ' and retained its last valid value' : ''}: ${issueByKey.get(badKey) ?? describeUnknownError(sectionCheck.error)}`,
+        });
+      }
+    }
+    const recheck = tryParse(cleaned);
+    if (recheck.ok) {
+      return recheck.data;
+    }
+    for (const badKey of offendingKeys) {
+      delete cleaned[badKey];
+    }
+    const finalCheck = tryParse(cleaned);
+    if (finalCheck.ok) {
+      return finalCheck.data;
+    }
+    throw finalCheck.error;
   }
 
   private applySectionEnvBindings(

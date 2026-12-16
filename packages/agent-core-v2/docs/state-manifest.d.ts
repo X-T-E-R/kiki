@@ -4664,6 +4664,16 @@ export interface AgentStateSnapshot {
       readonly binding?: {
         readonly model: string;
         readonly thinking: string;
+        readonly modelBinding?: {
+          readonly kind: 'alias';
+          readonly ref: string;
+          readonly revision?: string;
+          readonly requestedEffort?: string | null;
+          readonly effortSource?: 'default' | 'explicit' | 'target';
+        } | {
+          readonly kind: 'concrete';
+          readonly ref: string;
+        };
       };
       readonly windowEpoch?: number;
       readonly summaryGenerated?: boolean;
@@ -9053,6 +9063,16 @@ export interface AgentStateSnapshot {
       readonly binding?: {
         readonly model: string;
         readonly thinking: string;
+        readonly modelBinding?: {
+          readonly kind: 'alias';
+          readonly ref: string;
+          readonly revision?: string;
+          readonly requestedEffort?: string | null;
+          readonly effortSource?: 'default' | 'explicit' | 'target';
+        } | {
+          readonly kind: 'concrete';
+          readonly ref: string;
+        };
       };
       readonly windowEpoch?: number;
       readonly summaryGenerated?: boolean;
@@ -10038,6 +10058,7 @@ export interface AgentStateSnapshot {
         };
         readonly afterModelSwitch?: string;
         readonly modelSwitchMode?: 'direct' | 'compact' | 'fresh';
+        readonly confirmAliasRepoint?: boolean;
         readonly personaGreetingReply?: boolean;
         readonly profile?: string;
         readonly model?: string;

@@ -41,6 +41,7 @@ export interface PromptExecutionBinding {
   readonly execution?: import('@kiki/protocol').ExecutionSelection;
   readonly afterModelSwitch?: string;
   readonly modelSwitchMode?: import('#/agent/modelSwitch/modelSwitch').ModelSwitchMode;
+  readonly confirmAliasRepoint?: boolean;
   readonly personaGreetingReply?: boolean;
   readonly profile?: string;
   readonly model?: string;

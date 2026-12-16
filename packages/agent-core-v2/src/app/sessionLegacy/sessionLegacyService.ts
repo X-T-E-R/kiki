@@ -41,6 +41,8 @@ import { IAgentProfileService } from '#/agent/profile/profile';
 import { getLiveSessionById } from '#/app/sessionManager/sessionLookup';
 import { IModelCatalog } from '#/kosong/model/catalog';
 import { IModelService } from '#/kosong/model/model';
+import { IModelAliasService } from '#/app/modelAliases/modelAlias';
+import type { ProfileModelBinding } from '#/agent/profile/profileOps';
 import { ErrorCodes, Error2 } from '#/errors';
 import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
 import { IAgentActivityView } from '#/agent/activityView/activityView';
@@ -91,7 +93,8 @@ export class SessionLegacyService implements ISessionLegacyService {
       await preview?.catalog.ready;
       const models = this.services.get(IModelService);
       await models.ready;
-      const binding = resolveEffectiveSessionModel(models, profile ?? {}, needsDefault ? preview?.catalog.getDefault() : undefined);
+      const modelAliases = this.services.get(IModelAliasService);
+      const binding = resolveEffectiveSessionModel(models, profile ?? {}, needsDefault ? preview?.catalog.getDefault() : undefined, modelAliases);
       const config = this.services.get(IConfigService);
       let thinkingLevel = profile?.modelAlias ? profile.thinkingLevel ?? '' : '';
       let modelName: string | null = null;
@@ -205,7 +208,10 @@ export class SessionLegacyService implements ISessionLegacyService {
 }
 
 /** Resolves the selected agent's effective model and executor without changing its binding. */
-export async function resolveSessionModelBinding(session: ISessionScopeHandle, agentId = 'main'): Promise<{ model: string | undefined; executorId: string }> {
+export async function resolveSessionModelBinding(
+  session: ISessionScopeHandle,
+  agentId = 'main',
+): Promise<{ model: string | undefined; executorId: string; modelBinding?: ProfileModelBinding }> {
   const profile = session.accessor.get(IAgentLifecycleService).get(agentId)?.accessor.get(IAgentProfileService);
   const bound = profile?.getModel();
   const data = profile?.data();
@@ -214,15 +220,20 @@ export async function resolveSessionModelBinding(session: ISessionScopeHandle, a
   const executorId = data?.executorId ?? metadata?.executor;
   const placeholder = profile !== undefined && !modelAlias && data?.profileName === undefined && data?.execution === undefined
     && metadata?.execution === undefined && executorId === 'native' && (metadata?.executor ?? 'native') === 'native';
-  const binding = { modelAlias, executorId: placeholder ? undefined : executorId };
+  const binding = {
+    modelAlias,
+    modelBinding: data?.modelBinding ?? metadata?.modelBinding,
+    executorId: placeholder ? undefined : executorId,
+  };
   const models = session.accessor.get(IModelService);
   await models.ready;
+  const modelAliases = session.accessor.get(IModelAliasService);
   if (binding.modelAlias || data?.profileName !== undefined || binding.executorId !== undefined && binding.executorId !== 'native') {
-    return resolveEffectiveSessionModel(models, binding);
+    return resolveEffectiveSessionModel(models, binding, undefined, modelAliases);
   }
   const catalog = session.accessor.get(ISessionAgentProfileCatalog);
   await catalog.ready;
-  return resolveEffectiveSessionModel(models, binding, catalog.getDefault());
+  return resolveEffectiveSessionModel(models, binding, catalog.getDefault(), modelAliases);
 }
 
 registerScopedService(

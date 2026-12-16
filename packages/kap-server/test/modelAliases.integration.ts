@@ -1,3 +1,4 @@
+import { createServer, type Server } from 'node:http';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -212,11 +213,41 @@ describe('kap-server model aliases, routing scripts, and switch policy REST API'
     expect((promoted.body.data['targets'] as Array<{ model: string }>)[0]?.model).toBe('ds-b');
     expect(promoted.body.data['switch_mode']).toBeUndefined();
 
+    const fetchedAfterPatch = await requestJson<Record<string, unknown>>('GET', '/api/model-aliases/ds');
+    expect(fetchedAfterPatch.body.code).toBe(0);
+    expect(fetchedAfterPatch.body.data['switch_mode']).toBeUndefined();
+
     const stale = await requestJson<Record<string, unknown>>('PATCH', '/api/model-aliases/ds', {
       primary_model: 'ds-a',
       base_revision: rev1,
     });
     expect(stale.body.code).toBe(ErrorCode.CONFIG_REVISION_CONFLICT);
+
+    const setDefault = await requestJson<{ default_model: string; model: { id: string } }>('POST', '/api/models/ds:set_default');
+    expect(setDefault.body.code).toBe(0);
+    expect(setDefault.body.data.default_model).toBe('ds');
+    expect(setDefault.body.data.model.id).toBe('ds-b');
+
+    const fastAndSub = await requestJson<Record<string, unknown>>('POST', '/api/config', {
+      fast_model: 'ds',
+      subagent: { default_model: 'ds' },
+    });
+    expect(fastAndSub.body.code).toBe(0);
+
+    const unbound = await requestJson<{ id: string; agent_config?: Record<string, unknown> }>('POST', '/api/sessions', {
+      metadata: { cwd: workspaceDir },
+    });
+    expect(unbound.body.code).toBe(0);
+    const unboundModels = await requestJson<{ current: Record<string, unknown> }>(
+      'GET',
+      `/api/sessions/${encodeURIComponent(unbound.body.data.id)}/models`,
+    );
+    expect(unboundModels.body.code).toBe(0);
+    expect(unboundModels.body.data.current).toMatchObject({
+      model: 'ds-b',
+      model_name: 'DS Beta',
+      model_binding: { kind: 'alias', ref: 'ds' },
+    });
 
     const patchedModel = await requestJson<Record<string, unknown>>('PATCH', '/api/models/ds-a', {
       switch_mode: 'fresh',
@@ -234,9 +265,34 @@ describe('kap-server model aliases, routing scripts, and switch policy REST API'
     expect(deletedAlias.body.code).toBe(0);
     expect(deletedAlias.body.data).toEqual({ deleted: true, name: 'ds' });
 
+    const aliasAfterDelete = await requestJson<Record<string, unknown>>('GET', '/api/model-aliases/ds');
+    expect(aliasAfterDelete.body.code).toBe(ErrorCode.MODEL_NOT_FOUND);
+
     const deletedScript = await requestJson<Record<string, unknown>>('DELETE', '/api/model-routing-scripts/router_main');
     expect(deletedScript.body.code).toBe(0);
     expect(deletedScript.body.data).toEqual({ deleted: true, id: 'router_main' });
+
+    const scriptAfterDelete = await requestJson<Record<string, unknown>>('GET', '/api/model-routing-scripts/router_main');
+    expect(scriptAfterDelete.body.code).toBe(ErrorCode.MODEL_NOT_FOUND);
+
+    await server!.close();
+    server = undefined;
+    server = await startServer({
+      hostIdentity: TEST_HOST_IDENTITY,
+      host: '127.0.0.1',
+      port: 0,
+      homeDir: home,
+      logLevel: 'silent',
+    });
+    base = `http://127.0.0.1:${server.port}`;
+
+    const aliasesAfterRestart = await requestJson<{ items: unknown[] }>('GET', '/api/model-aliases');
+    expect(aliasesAfterRestart.body.code).toBe(0);
+    expect(aliasesAfterRestart.body.data.items).toEqual([]);
+
+    const scriptsAfterRestart = await requestJson<{ items: unknown[] }>('GET', '/api/model-routing-scripts');
+    expect(scriptsAfterRestart.body.code).toBe(0);
+    expect(scriptsAfterRestart.body.data.items).toEqual([]);
   });
 
   it('exposes model_binding on live and cold session reads for sessions bound to a virtual alias', async () => {
@@ -310,5 +366,166 @@ describe('kap-server model aliases, routing scripts, and switch policy REST API'
         ref: 'ds',
       },
     });
+  });
+
+  it('keeps alias repointing working after cold server restart and runs routing script on explicit turn 1 against a loopback provider', async () => {
+    const requestedModels: string[] = [];
+    const providerServer: Server = createServer((req, res) => {
+      let raw = '';
+      req.on('data', (chunk) => {
+        raw += String(chunk);
+      });
+      req.on('end', () => {
+        try {
+          const parsed = JSON.parse(raw) as { model?: string; stream?: boolean };
+          if (typeof parsed.model === 'string') requestedModels.push(parsed.model);
+          if (parsed.stream === true) {
+            res.writeHead(200, { 'content-type': 'text/event-stream' });
+            res.write(`data: ${JSON.stringify({ id: 'cmpl-1', object: 'chat.completion.chunk', model: parsed.model ?? 'ds-a-remote', choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' }, finish_reason: null }] })}\n\n`);
+            res.write(`data: ${JSON.stringify({ id: 'cmpl-1', object: 'chat.completion.chunk', model: parsed.model ?? 'ds-a-remote', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } })}\n\n`);
+            res.write('data: [DONE]\n\n');
+            res.end();
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            id: 'cmpl-1',
+            object: 'chat.completion',
+            model: parsed.model ?? 'ds-a-remote',
+            choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+          }));
+        } catch {
+          res.writeHead(400);
+          res.end();
+        }
+      });
+    });
+    await new Promise<void>((resolve) => providerServer.listen(0, '127.0.0.1', () => resolve()));
+    const providerPort = (providerServer.address() as { port: number }).port;
+    const loopbackToml = [
+      'default_model = "ds-a"',
+      '',
+      '[providers.mock]',
+      'type = "openai"',
+      'api_key = "sk-test"',
+      `base_url = "http://127.0.0.1:${providerPort}/v1"`,
+      '',
+      '[models.ds-a]',
+      'provider = "mock"',
+      'model = "ds-a-remote"',
+      'max_context_size = 128000',
+      'display_name = "DS Alpha"',
+      'capabilities = ["thinking"]',
+      'support_efforts = ["low", "medium", "high"]',
+      'default_effort = "high"',
+      '',
+      '[models.ds-b]',
+      'provider = "mock"',
+      'model = "ds-b-remote"',
+      'max_context_size = 64000',
+      'display_name = "DS Beta"',
+      'capabilities = ["thinking"]',
+      'support_efforts = ["low", "high"]',
+      'default_effort = "low"',
+      '',
+      '[model_switch]',
+      'default_mode = "fresh"',
+      'confirm = true',
+      'overflow_mode = "fresh"',
+      'effort_mismatch = "clamp_down"',
+      'alias_switch_mode = "direct"',
+      'alias_confirm = false',
+      '',
+      '[model_aliases.ds]',
+      'strategy = "off"',
+      'targets = [{ model = "ds-a", thinking_effort = "high" }, { model = "ds-b", thinking_effort = "low" }]',
+      '',
+      '[model_routing_scripts.pick_b]',
+      `command = ${JSON.stringify(process.execPath)}`,
+      'args = ["-e", "console.log(JSON.stringify({ model: \\"ds-b\\", thinking_effort: \\"low\\" }))"]',
+      'timeout_ms = 5000',
+      '',
+      '[model_aliases.routed]',
+      'strategy = "script"',
+      'script = "pick_b"',
+      'targets = [{ model = "ds-a" }, { model = "ds-b" }]',
+      '',
+    ].join('\n');
+
+    const waitIdle = async (sessionId: string): Promise<void> => {
+      for (let i = 0; i < 100; i += 1) {
+        const status = await requestJson<{ busy: boolean }>('GET', `/api/sessions/${encodeURIComponent(sessionId)}/status`);
+        if (status.body.code === 0 && !status.body.data.busy) return;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      throw new Error('Timed out waiting for session idle');
+    };
+
+    try {
+      await boot(loopbackToml);
+
+      const s1 = await requestJson<{ id: string }>('POST', '/api/sessions', {
+        metadata: { cwd: workspaceDir },
+        agent_config: { model: 'ds' },
+      });
+      expect(s1.body.code).toBe(0);
+      const sid1 = s1.body.data.id;
+
+      const turn1 = await requestJson<Record<string, unknown>>('POST', `/api/sessions/${encodeURIComponent(sid1)}/prompts`, {
+        content: [{ type: 'text', text: 'first turn on ds' }],
+      });
+      expect(turn1.body.code).toBe(0);
+      await waitIdle(sid1);
+      expect(requestedModels).toEqual(['ds-a-remote']);
+
+      await server!.close();
+      server = undefined;
+      server = await startServer({
+        hostIdentity: TEST_HOST_IDENTITY,
+        host: '127.0.0.1',
+        port: 0,
+        homeDir: home,
+        logLevel: 'silent',
+      });
+      base = `http://127.0.0.1:${server.port}`;
+
+      const repoint = await requestJson<Record<string, unknown>>('PATCH', '/api/model-aliases/ds', {
+        primary_model: 'ds-b',
+      });
+      expect(repoint.body.code).toBe(0);
+
+      const turn2 = await requestJson<Record<string, unknown>>('POST', `/api/sessions/${encodeURIComponent(sid1)}/prompts`, {
+        content: [{ type: 'text', text: 'second turn after cold restore' }],
+      });
+      expect(turn2.body.code).toBe(0);
+      await waitIdle(sid1);
+      expect(requestedModels).toEqual(['ds-a-remote', 'ds-b-remote']);
+
+      const afterColdTurn = await requestJson<{ current: Record<string, unknown> }>(
+        'GET',
+        `/api/sessions/${encodeURIComponent(sid1)}/models`,
+      );
+      expect(afterColdTurn.body.code).toBe(0);
+      expect(afterColdTurn.body.data.current).toMatchObject({
+        model: 'ds-b',
+        model_binding: { kind: 'alias', ref: 'ds' },
+      });
+
+      const s2 = await requestJson<{ id: string }>('POST', '/api/sessions', {
+        metadata: { cwd: workspaceDir },
+      });
+      expect(s2.body.code).toBe(0);
+      const sid2 = s2.body.data.id;
+      const scriptedTurn1 = await requestJson<Record<string, unknown>>('POST', `/api/sessions/${encodeURIComponent(sid2)}/prompts`, {
+        model: 'routed',
+        content: [{ type: 'text', text: 'scripted explicit turn 1' }],
+      });
+      expect(scriptedTurn1.body.code).toBe(0);
+      await waitIdle(sid2);
+      expect(requestedModels).toEqual(['ds-a-remote', 'ds-b-remote', 'ds-b-remote']);
+    } finally {
+      await new Promise<void>((resolve) => providerServer.close(() => resolve()));
+    }
   });
 });

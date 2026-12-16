@@ -1054,6 +1054,7 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
           req.body.execution === undefined && req.body.profile === undefined &&
             req.body.model === undefined &&
             req.body.model_switch_mode === undefined &&
+            req.body.confirm_alias_repoint === undefined &&
             req.body.thinking === undefined &&
             req.body.permission_mode === undefined &&
             req.body.plan_gate === undefined &&
@@ -1070,6 +1071,7 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
                 execution: req.body.execution,
                 afterModelSwitch: req.body.after_model_switch,
                 modelSwitchMode: req.body.model_switch_mode,
+                confirmAliasRepoint: req.body.confirm_alias_repoint,
                 profile: req.body.profile,
                 model: req.body.model,
                 thinking: req.body.thinking,

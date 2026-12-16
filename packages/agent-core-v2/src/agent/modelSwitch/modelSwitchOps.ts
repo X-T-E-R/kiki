@@ -19,7 +19,11 @@ export const modelSwitchCompletionsKey = defineState('modelSwitch.completions', 
   .on(AgentModelSwitch, (s, e) => {
     const base: ModelSwitchReceipt = {
       operationId: e.operationId, agentId: e.agentId, state: 'completed', fromModel: e.fromModel,
-      toModel: e.toModel, mode: e.mode, binding: { model: e.toModel, thinking: e.thinking },
+      toModel: e.toModel, mode: e.mode, binding: {
+        model: e.toModel,
+        thinking: e.thinking,
+        ...(e.config?.modelBinding !== undefined && e.config.modelBinding !== null ? { modelBinding: e.config.modelBinding } : {}),
+      },
       windowEpoch: e.newEpoch, summaryGenerated: e.summaryGenerated,
     };
     s.set(e.operationId, { input: e.input, receipt: e.notice === undefined ? base : { ...base, notice: e.notice } });

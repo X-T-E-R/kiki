@@ -7,6 +7,7 @@ import {
   IBrowserControlService,
   IConfigService,
   IEventService,
+  IModelAliasService,
   IModelService,
   IModelCatalog,
   Error2,
@@ -174,8 +175,9 @@ export function registerConfigRoutes(app: RouteHost, core: Scope): void {
         if (requestedModels.some(([, model]) => typeof model === 'string')) {
           const models = core.accessor.get(IModelService);
           await models.ready;
+          const modelAliases = core.accessor.get(IModelAliasService);
           for (const [field, model] of requestedModels) {
-            if (typeof model === 'string' && models.resolveId(model) === undefined) {
+            if (typeof model === 'string' && models.resolveId(model) === undefined && !modelAliases.has(model)) {
               reply.send(errEnvelope(ErrorCode.MODEL_NOT_FOUND, `${field}: unknown model alias "${model}"`, req.id));
               return;
             }

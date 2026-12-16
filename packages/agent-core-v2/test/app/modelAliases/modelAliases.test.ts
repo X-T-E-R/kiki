@@ -22,6 +22,9 @@ import { IModelAliasService } from '#/app/modelAliases/modelAlias';
 import { ModelAliasService } from '#/app/modelAliases/modelAliasService';
 import { runModelRoutingScript } from '#/app/modelAliases/routingScriptRunner';
 import { MODEL_SWITCH_SECTION } from '#/app/modelSwitchPreferences/configSection';
+import { resolveEffectiveSessionModel } from '#/app/sessionLegacy/sessionModel';
+import { IModelCatalog } from '#/kosong/model/catalog';
+import { IModelService } from '#/kosong/model/model';
 import { resolveEffortWithMismatchPolicy, resolveThinkingEffortNearestForModel } from '#/kosong/model/thinking';
 import { HostProcessService } from '#/os/backends/node-local/hostProcessService';
 import { IHostProcessService } from '#/os/interface/hostProcess';
@@ -209,6 +212,40 @@ describe('model aliases and routing scripts config sections', () => {
         inner: { strategy: 'off', targets: [{ model: 'ds-a' }] },
       }),
     ).rejects.toThrow();
+  });
+
+  it('drops nested and cyclic aliases from TOML config loads with warning diagnostics', async () => {
+    const storage = new InMemoryStorageService();
+    await storage.write('', 'config.toml', new TextEncoder().encode([
+      '[model_aliases.valid]',
+      'strategy = "off"',
+      'targets = [{ model = "ds-a" }]',
+      '',
+      '[model_aliases.nested]',
+      'strategy = "off"',
+      'targets = [{ model = "valid" }]',
+      '',
+      '[model_aliases.cyc_a]',
+      'strategy = "off"',
+      'targets = [{ model = "cyc_b" }]',
+      '',
+      '[model_aliases.cyc_b]',
+      'strategy = "off"',
+      'targets = [{ model = "cyc_a" }]',
+      '',
+    ].join('\n')));
+
+    const { config } = createConfigHarness(storage);
+    await config.ready;
+
+    expect(config.get(MODEL_ALIASES_SECTION)).toEqual({
+      valid: {
+        strategy: 'off',
+        targets: [{ model: 'ds-a' }],
+      },
+    });
+    const diagnostics = config.diagnostics().filter((d) => d.domain === MODEL_ALIASES_SECTION);
+    expect(diagnostics.length).toBeGreaterThanOrEqual(3);
   });
 });
 
@@ -553,5 +590,216 @@ describe('virtual alias lifecycle, turn-admission hot-repoint, overflow upgrade,
         ctx.get(IAgentProfileService).data(),
       ),
     ).toThrow(/deny_models/i);
+
+    const profile = ctx.get(IAgentProfileService);
+    const allowedWorker = normalizeAgentProfile({
+      name: 'worker-alias-allowed',
+      systemPrompt: () => 'worker',
+      allowedModels: ['ds'],
+    });
+    await profile.bind({
+      resolvedProfile: allowedWorker,
+      model: 'ds',
+      delegationPosition: 'sub',
+    });
+    expect(profile.data().modelAlias).toBe('ds-a');
+    expect(profile.data().modelBinding).toMatchObject({ kind: 'alias', ref: 'ds' });
+
+    const deniedWorker = normalizeAgentProfile({
+      name: 'worker-alias-denied',
+      systemPrompt: () => 'worker',
+      denyModels: ['ds'],
+    });
+    await expect(
+      profile.bind({
+        resolvedProfile: deniedWorker,
+        model: 'ds',
+        delegationPosition: 'sub',
+      }),
+    ).rejects.toThrow(/deny_models/i);
+  });
+
+  it('persists nullable patches and deletes via config.replace on ModelAliasService', async () => {
+    const { ctx } = await createAgentHost();
+    const aliases = ctx.get(IModelAliasService);
+
+    await aliases.createScript({
+      id: 'temp_script',
+      command: process.execPath,
+      args: ['-e', 'console.log("{}")'],
+      timeout_ms: 2000,
+    });
+    await aliases.createAlias({
+      name: 'ephemeral',
+      strategy: 'script',
+      script: 'temp_script',
+      switch_mode: 'compact',
+      overflow_mode: 'fresh',
+      effort_mismatch: 'clamp_down',
+      targets: [{ model: 'ds-a' }, { model: 'ds-b' }],
+    });
+
+    await aliases.updateAlias('ephemeral', {
+      strategy: 'off',
+      script: null,
+      switch_mode: null,
+      overflow_mode: null,
+      effort_mismatch: null,
+    });
+    const afterPatch = aliases.get('ephemeral');
+    expect(afterPatch).toBeDefined();
+    expect(afterPatch?.script).toBeUndefined();
+    expect(afterPatch?.switchMode).toBeUndefined();
+    expect(afterPatch?.overflowMode).toBeUndefined();
+    expect(afterPatch?.effortMismatch).toBeUndefined();
+
+    await aliases.deleteAlias('ephemeral');
+    expect(aliases.get('ephemeral')).toBeUndefined();
+    expect(aliases.list().some((a) => a.name === 'ephemeral')).toBe(false);
+
+    await aliases.deleteScript('temp_script');
+    expect(aliases.getScript('temp_script')).toBeUndefined();
+    expect(aliases.listScripts().some((s) => s.id === 'temp_script')).toBe(false);
+  });
+
+  it('preserves alias binding across rebuildPromptContext and after_model_switch queued prompts', async () => {
+    const { ctx } = await createAgentHost();
+    const aliases = ctx.get(IModelAliasService);
+    const profile = ctx.get(IAgentProfileService);
+    const prompt = ctx.get(IAgentPromptService);
+
+    await aliases.createAlias({
+      name: 'ds',
+      strategy: 'off',
+      targets: [{ model: 'ds-a', thinking_effort: 'high' }, { model: 'ds-b', thinking_effort: 'low' }],
+    });
+
+    await profile.bind({ profile: DEFAULT_AGENT_PROFILE_NAME, model: 'ds', thinking: 'high' });
+    expect(profile.data().modelBinding).toMatchObject({ kind: 'alias', ref: 'ds' });
+
+    await profile.rebuildPromptContext();
+    expect(profile.data().modelAlias).toBe('ds-a');
+    expect(profile.data().modelBinding).toMatchObject({ kind: 'alias', ref: 'ds' });
+
+    const switchReceipt = await prompt.switchModel({
+      operationId: 'switch-to-alias-ds',
+      model: 'ds',
+      mode: 'direct',
+    });
+    expect(switchReceipt.state).toBe('completed');
+    expect(switchReceipt.binding?.modelBinding).toMatchObject({ kind: 'alias', ref: 'ds' });
+
+    ctx.mockNextResponse({ type: 'text', text: 'after switch reply' });
+    const queuedTurn = await prompt.enqueue({
+      id: 'p-after-switch-alias',
+      execution: { afterModelSwitch: 'switch-to-alias-ds' },
+      message: { role: 'user', content: [{ type: 'text', text: 'hello after switch' }], toolCalls: [] },
+    });
+    expect((await queuedTurn.completion).state).toBe('completed');
+    expect(profile.data().modelAlias).toBe('ds-a');
+    expect(profile.data().modelBinding).toMatchObject({ kind: 'alias', ref: 'ds' });
+  });
+
+  it('runs routing script on turn 1 when explicitly selecting a scripted alias via prompt execution', async () => {
+    const { ctx } = await createAgentHost();
+    const aliases = ctx.get(IModelAliasService);
+    const profile = ctx.get(IAgentProfileService);
+    const prompt = ctx.get(IAgentPromptService);
+
+    await aliases.createScript({
+      id: 'pick_b',
+      command: process.execPath,
+      args: ['-e', 'console.log(JSON.stringify({ model: "ds-b", thinking_effort: "high" }))'],
+      timeout_ms: 5_000,
+    });
+    await aliases.createAlias({
+      name: 'routed_first',
+      strategy: 'script',
+      script: 'pick_b',
+      targets: [{ model: 'ds-a' }, { model: 'ds-b' }],
+    });
+
+    ctx.mockNextResponse({ type: 'text', text: 'turn 1 on ds-b' });
+    const turn = await prompt.enqueue({
+      id: 'p-explicit-scripted-turn1',
+      execution: { model: 'routed_first' },
+      message: { role: 'user', content: [{ type: 'text', text: 'first message' }], toolCalls: [] },
+    });
+    expect((await turn.completion).state).toBe('completed');
+    expect(profile.data().modelAlias).toBe('ds-b');
+    expect(profile.data().modelBinding).toMatchObject({ kind: 'alias', ref: 'routed_first' });
+  });
+
+  it('enforces alias_confirm on repoint, applies effort_mismatch on concrete switches, and exempts same-physical-model adoption from overflow', async () => {
+    const { ctx } = await createAgentHost();
+    const aliases = ctx.get(IModelAliasService);
+    const config = ctx.get(IConfigService);
+    const profile = ctx.get(IAgentProfileService);
+    const prompt = ctx.get(IAgentPromptService);
+    const switches = ctx.get(IAgentModelSwitchService);
+
+    await aliases.createAlias({
+      name: 'ds',
+      strategy: 'off',
+      targets: [{ model: 'ds-a' }, { model: 'ds-b' }],
+    });
+    await profile.bind({ profile: DEFAULT_AGENT_PROFILE_NAME, model: 'ds', thinking: 'medium' });
+    await config.set(MODEL_SWITCH_SECTION, {
+      aliasSwitchMode: 'direct',
+      aliasConfirm: true,
+      effortMismatch: 'clamp_down',
+      overflowMode: 'fresh',
+      rules: [],
+    });
+    await aliases.updateAlias('ds', { primary_model: 'ds-b' });
+
+    const blocked = await prompt.enqueue({
+      id: 'p-confirm-blocked',
+      message: { role: 'user', content: [{ type: 'text', text: 'should need confirmation' }], toolCalls: [] },
+    });
+    expect((await blocked.completion).state).toBe('failed');
+    expect(profile.data().modelAlias).toBe('ds-a');
+
+    ctx.mockNextResponse({ type: 'text', text: 'confirmed repoint reply' });
+    const confirmed = await prompt.enqueue({
+      id: 'p-confirm-ok',
+      execution: { confirmAliasRepoint: true },
+      message: { role: 'user', content: [{ type: 'text', text: 'confirmed repoint' }], toolCalls: [] },
+    });
+    expect((await confirmed.completion).state).toBe('completed');
+    expect(profile.data().modelAlias).toBe('ds-b');
+
+    const concreteEffortReceipt = await switches.execute({
+      operationId: 'concrete-effort-clamp',
+      model: 'ds-b',
+      thinking: 'medium',
+      mode: 'direct',
+    });
+    expect(concreteEffortReceipt.state).toBe('completed');
+    expect(concreteEffortReceipt.binding?.thinking).toBe('low');
+
+    await aliases.createAlias({
+      name: 'small_alias',
+      strategy: 'off',
+      targets: [{ model: 'ds-small' }],
+    });
+    await profile.bind({ profile: DEFAULT_AGENT_PROFILE_NAME, model: 'ds-small', thinking: 'low' });
+    ctx.appendExchange(1, 'heavy '.repeat(120), 'heavy '.repeat(120), 62_000);
+    const adoptReceipt = await switches.execute({
+      operationId: 'same-model-adopt-near-cap',
+      model: 'small_alias',
+      mode: 'direct',
+    });
+    expect(adoptReceipt.state).toBe('completed');
+    expect(adoptReceipt.mode).toBe('direct');
+    expect(profile.data().modelBinding).toMatchObject({ kind: 'alias', ref: 'small_alias' });
+
+    const setDefaultRes = await ctx.get(IModelCatalog).setDefaultModel('ds');
+    expect(setDefaultRes.default_model).toBe('ds');
+    expect(setDefaultRes.model.id).toBe('ds-b');
+
+    const effective = resolveEffectiveSessionModel(ctx.get(IModelService), {}, undefined, aliases);
+    expect(effective.model).toBe('ds-b');
+    expect(effective.modelBinding).toMatchObject({ kind: 'alias', ref: 'ds' });
   });
 });

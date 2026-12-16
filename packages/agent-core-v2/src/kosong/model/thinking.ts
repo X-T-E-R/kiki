@@ -273,6 +273,13 @@ function effortRankOf(effort: string | undefined): number | undefined {
   return EFFORT_RANK[normalized];
 }
 
+/** Returns true when the requested effort string is a recognized effort level eligible for mismatch mapping. */
+export function isRecognizedThinkingEffort(effort: string | undefined): boolean {
+  const normalized = nonEmpty(effort)?.toLowerCase();
+  if (normalized === undefined) return false;
+  return normalized === 'on' || effortRankOf(normalized) !== undefined;
+}
+
 /** Maps a requested effort to a supported level using the configured mismatch policy without blocking. */
 export function resolveEffortWithMismatchPolicy(
   requested: string | undefined,

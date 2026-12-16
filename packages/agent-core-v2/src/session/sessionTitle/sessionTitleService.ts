@@ -1,4 +1,6 @@
 import { Disposable, DisposableStore } from '#/_base/di/lifecycle';
+import { ref, type LiveRef } from '#/_base/di/instantiation';
+import { IModelAliasService } from '#/app/modelAliases/modelAlias';
 import { isPromiseLike } from '#/_base/lifecycle/disposer';
 import { onUnexpectedError } from '#/_base/errors/unexpectedError';
 import { ScopeActivation, registerScopedService, type IAgentScopeHandle } from '#/_base/di/scope';
@@ -58,6 +60,7 @@ export class SessionTitleService extends Disposable implements ISessionTitleServ
     @ILogService private readonly log: ILogService,
     @IConfigService private readonly config: IConfigService,
     @IModelCatalog private readonly modelCatalog: IModelCatalog,
+    @ref(IModelAliasService) private readonly modelAliases?: LiveRef<IModelAliasService>,
   ) {
     super();
     this._register({ dispose: () => this.requestController.abort(new Error('Session title service disposed')) });
@@ -176,7 +179,9 @@ export class SessionTitleService extends Disposable implements ISessionTitleServ
     const collected: string[] = [];
     let finishReason: string | undefined;
     try {
-      const requester = this.modelCatalog.getRequester(alias);
+      const resolvedAlias = this.modelAliases?.current?.resolvePrimary(alias);
+      const concreteModel = resolvedAlias !== undefined ? resolvedAlias.concreteModel : alias;
+      const requester = this.modelCatalog.getRequester(concreteModel);
       for await (const event of requestModelWithRetry(requester, {
         systemPrompt: resolveSessionTitlePrompt(this.config),
         tools: [],

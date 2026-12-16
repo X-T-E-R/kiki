@@ -8,6 +8,7 @@ import {
   IConfigService,
   IInstantiationService,
   IKosongConfigService,
+  IModelAliasService,
   IModelCatalog,
   IModelService,
   IProtocolAdapterRegistry,
@@ -273,8 +274,10 @@ async function resolveSessionModels(
           }
         }
       } else {
-        const binding = resolveEffectiveSessionModel(modelsSvc, snapshot ?? {}, defaultProfile);
+        const modelAliases = core.accessor.get(IModelAliasService);
+        const binding = resolveEffectiveSessionModel(modelsSvc, snapshot ?? {}, defaultProfile, modelAliases);
         executorId = binding.executorId;
+        modelBinding = modelBinding ?? binding.modelBinding;
         const profileName =
           snapshot?.profileName ??
           snapshot?.boundProfile?.name ??
@@ -336,6 +339,7 @@ async function resolveSessionModels(
     } else {
       const binding = await resolveSessionModelBinding(live);
       executorId = binding.executorId;
+      modelBinding = modelBinding ?? binding.modelBinding;
       let livePersonaId: string | undefined;
       if (mainData !== undefined) {
         profile = resolveBoundPanelProfile(catalog, mainData.profileName, mainData.profileDefinitionId, {

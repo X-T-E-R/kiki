@@ -40,7 +40,11 @@ export interface ModelSwitchReceipt {
   readonly fromModel: string;
   readonly toModel: string;
   readonly mode: ModelSwitchMode;
-  readonly binding?: { readonly model: string; readonly thinking: string };
+  readonly binding?: {
+    readonly model: string;
+    readonly thinking: string;
+    readonly modelBinding?: import('#/agent/profile/profileOps').ProfileModelBinding;
+  };
   readonly windowEpoch?: number;
   readonly summaryGenerated?: boolean;
   readonly notice?: string;

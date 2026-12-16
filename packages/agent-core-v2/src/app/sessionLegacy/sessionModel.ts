@@ -1,4 +1,6 @@
 import type { ExecutionBinding } from '@kiki/protocol';
+import type { ProfileModelBinding } from '#/agent/profile/profileOps';
+import type { IModelAliasService } from '#/app/modelAliases/modelAlias';
 import type { IModelService } from '#/kosong/model/model';
 import { effectiveModelConfig } from '#/kosong/model/modelAuth';
 
@@ -6,19 +8,42 @@ export function resolveEffectiveSessionModel(
   models: IModelService,
   binding: {
     readonly modelAlias?: string;
+    readonly modelBinding?: ProfileModelBinding;
     readonly executorId?: string;
     readonly source?: 'wire' | 'metadata';
     readonly profileName?: string;
     readonly execution?: ExecutionBinding;
   },
   selected?: { readonly modelAlias?: string; readonly executor?: string },
-): { model: string | undefined; executorId: string } {
+  modelAliases?: Pick<IModelAliasService, 'resolvePrimary'>,
+): { model: string | undefined; executorId: string; modelBinding?: ProfileModelBinding } {
   const placeholder = binding.source === 'metadata' && !binding.modelAlias && binding.profileName === undefined
     && binding.execution === undefined && binding.executorId === 'native';
   const executorId = (placeholder ? undefined : binding.executorId) ?? selected?.executor ?? 'native';
   const alias = binding.modelAlias || ((selected?.executor ?? 'native') === executorId ? selected?.modelAlias : undefined);
   if (executorId !== 'native') return { model: alias || undefined, executorId };
-  return { model: alias ? models.resolveId(alias) ?? alias : models.getDefaultModel(), executorId };
+  const candidate = alias || models.getDefaultModel();
+  if (candidate !== undefined && modelAliases !== undefined) {
+    const resolved = modelAliases.resolvePrimary(candidate);
+    if (resolved !== undefined) {
+      return {
+        model: resolved.concreteModel,
+        executorId,
+        modelBinding: binding.modelBinding ?? {
+          kind: 'alias',
+          ref: resolved.aliasName,
+          revision: resolved.revision,
+          requestedEffort: null,
+          effortSource: resolved.targetThinkingEffort !== undefined ? 'target' : 'default',
+        },
+      };
+    }
+  }
+  return {
+    model: candidate ? models.resolveId(candidate) ?? candidate : undefined,
+    executorId,
+    ...(binding.modelBinding !== undefined ? { modelBinding: binding.modelBinding } : {}),
+  };
 }
 
 function nonEmptyDisplayName(value: string | undefined): string | undefined {

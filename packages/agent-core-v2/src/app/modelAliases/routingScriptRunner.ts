@@ -2,6 +2,7 @@ import type { Readable } from 'node:stream';
 import { z } from 'zod';
 
 import { abortable, createDeadlineAbortSignal } from '#/_base/utils/abort';
+import type { ILogService } from '#/_base/log/log';
 import type { IHostProcess, IHostProcessService } from '#/os/interface/hostProcess';
 
 import { DEFAULT_MODEL_ROUTING_SCRIPT_TIMEOUT_MS, type ModelRoutingScriptConfig } from './configSection';
@@ -51,6 +52,7 @@ export async function runModelRoutingScript(
   script: ModelRoutingScriptConfig,
   input: ModelRoutingScriptInputPayload,
   signal?: AbortSignal,
+  log?: Pick<ILogService, 'warn'>,
 ): Promise<ModelRoutingScriptRunResult> {
   const timeoutMs = script.timeoutMs ?? DEFAULT_MODEL_ROUTING_SCRIPT_TIMEOUT_MS;
   const deadline = createDeadlineAbortSignal(signal ?? new AbortController().signal, timeoutMs);
@@ -117,11 +119,19 @@ export async function runModelRoutingScript(
     if (proc !== undefined) {
       try {
         await proc.kill('SIGKILL');
-      } catch {
+      } catch (cleanupError) {
+        log?.warn('Model routing script process kill failed during cleanup', {
+          command: script.command,
+          error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+        });
       }
       try {
         await proc.dispose();
-      } catch {
+      } catch (disposeError) {
+        log?.warn('Model routing script process dispose failed during cleanup', {
+          command: script.command,
+          error: disposeError instanceof Error ? disposeError.message : String(disposeError),
+        });
       }
     }
   }

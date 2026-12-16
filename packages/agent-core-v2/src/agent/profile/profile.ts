@@ -307,6 +307,7 @@ export interface BindAgentInput {
   readonly resolvedRoute?: ResolvedAgentProfileRoute;
   readonly model?: string;
   readonly modelBinding?: import('./profileOps').ProfileModelBinding;
+  readonly resolvedAlias?: import('#/app/modelAliases/modelAlias').ResolvedModelAlias;
   readonly thinking?: string | null;
   readonly bindingSelection?: BindingSelectionInput;
   readonly strictThinking?: boolean;
@@ -333,7 +334,11 @@ export interface IAgentProfileService {
   resolveFile(path: string): Promise<ResolvedAgentProfile>;
   applyPersonaSettings(restoreDefaults?: boolean): Promise<void>;
   /** Runs the optional guard synchronously before committing a prepared model; throwing prevents the commit. */
-  setModel(model: string, assertCurrent?: () => void): Promise<ProfileSetModelResult>;
+  setModel(
+    model: string,
+    assertCurrent?: () => void,
+    options?: { readonly resolvedAlias?: import('#/app/modelAliases/modelAlias').ResolvedModelAlias },
+  ): Promise<ProfileSetModelResult>;
   prepareModelSwitchBinding(
     model: string,
     thinking?: string | null,

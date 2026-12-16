@@ -7,6 +7,7 @@ import {
 
 import { IRequestAdmission, type RequestAdmissionPort } from './requestAdmission';
 import { ref, type LiveRef } from '#/_base/di/instantiation';
+import { IModelAliasService } from '#/app/modelAliases/modelAlias';
 import { Disposable, type IDisposable } from '#/_base/di/lifecycle';
 import { IPluginLlmDirectoryService, type PluginLlmProviderEntry, type PluginModelLookup } from './pluginLlmDirectory';
 import { applyModelSettings } from './modelSettings';
@@ -199,6 +200,7 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
     @IHostRequestHeaders private readonly hostRequestHeaders: IHostRequestHeaders,
     @IRequestAdmission private readonly admission: RequestAdmissionPort,
     @ref(IPluginLlmDirectoryService) private readonly pluginLlm?: LiveRef<IPluginLlmDirectoryService>,
+    @ref(IModelAliasService) private readonly modelAliases?: LiveRef<IModelAliasService>,
   ) {
     super();
     this._register(this.models.onDidChangeModels(() => this.notifyConfigChanged()));
@@ -943,7 +945,8 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
   }
 
   async setDefaultModel(modelId: string): Promise<SetDefaultModelResponse> {
-    const canonicalId = this.models.resolveId(modelId);
+    const resolvedAlias = this.modelAliases?.current?.resolvePrimary(modelId);
+    const canonicalId = resolvedAlias !== undefined ? resolvedAlias.concreteModel : this.models.resolveId(modelId);
     if (canonicalId === undefined) {
       throw new Error2(
         ModelCatalogErrors.codes.MODEL_NOT_FOUND,
@@ -958,9 +961,10 @@ export class ModelCatalog extends Disposable implements IModelCatalog {
       );
     }
     const model = this.get(canonicalId);
-    await this.models.setDefaultModel(canonicalId);
+    const persistedDefault = resolvedAlias !== undefined ? resolvedAlias.aliasName : canonicalId;
+    await this.models.setDefaultModel(persistedDefault);
     return {
-      default_model: canonicalId,
+      default_model: persistedDefault,
       model: model.pluginOwner !== undefined
         ? this.projectPluginCatalogModelItem(
             this.pluginLlm!.current!.getModel(canonicalId)!,

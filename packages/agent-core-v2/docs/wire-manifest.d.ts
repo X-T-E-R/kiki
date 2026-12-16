@@ -1185,6 +1185,7 @@ interface PromptEnqueuedPayload {
     execution?: import('@kiki/protocol').ExecutionSelection;
     afterModelSwitch?: string;
     modelSwitchMode?: import('#/agent/modelSwitch/modelSwitch').ModelSwitchMode;
+    confirmAliasRepoint?: boolean;
     personaGreetingReply?: boolean;
     profile?: string;
     model?: string;
@@ -1261,6 +1262,7 @@ interface PromptModelSwitchQueuedPayload {
       binding?: {
         model: string;
         thinking: string;
+        modelBinding?: import('#/agent/profile/profileOps').ProfileModelBinding;
       };
       windowEpoch?: number;
       summaryGenerated?: boolean;
@@ -1298,6 +1300,7 @@ interface PromptModelSwitchStatusPayload {
     binding?: {
       model: string;
       thinking: string;
+      modelBinding?: import('#/agent/profile/profileOps').ProfileModelBinding;
     };
     windowEpoch?: number;
     summaryGenerated?: boolean;
@@ -1386,6 +1389,7 @@ interface PromptReplacedPayload {
     execution?: import('@kiki/protocol').ExecutionSelection;
     afterModelSwitch?: string;
     modelSwitchMode?: import('#/agent/modelSwitch/modelSwitch').ModelSwitchMode;
+    confirmAliasRepoint?: boolean;
     personaGreetingReply?: boolean;
     profile?: string;
     model?: string;

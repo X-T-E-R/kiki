@@ -86,7 +86,12 @@ import {
   type SubagentConfig,
 } from '#/session/subagent/configSection';
 import { mirrorAgentRun, SubagentStarted } from '#/session/subagent/mirrorAgentRun';
-import { buildSubagentBindingConstraintLayers, resolveRoleThinkingDefault, roleConstraintsFromProfile } from '#/session/subagent/modelConstraints';
+import {
+  assertRoleBindingConstraints,
+  buildSubagentBindingConstraintLayers,
+  resolveRoleThinkingDefault,
+  roleConstraintsFromProfile,
+} from '#/session/subagent/modelConstraints';
 import { ISessionSubagentService, type AgentRunRequest } from '#/session/subagent/subagent';
 import { IEventDispatcher } from '#/state/eventDispatcher';
 import { ref, type LiveRef } from '#/_base/di/instantiation';
@@ -959,8 +964,8 @@ export class SessionDispatchService implements ISessionDispatchService {
           agentId: run.child.agentId,
           profileName: run.child.profileName,
           name: run.child.name,
-          model: run.child.modelAlias,
-          thinkingEffort: run.child.thinkingEffort,
+          model: childProfile.modelAlias ?? run.child.modelAlias,
+          thinkingEffort: childProfile.effectiveThinkingLevel ?? childProfile.thinkingLevel ?? run.child.thinkingEffort,
           thinkingEffortExplicit: childProfile.thinkingEffortExplicit,
           parentSteering: childProfileService.getParentSteering?.(),
           completion: mirrored.then((result) => ({ result: result.summary, usage: result.usage, continued: result.continued })),
@@ -1233,33 +1238,6 @@ export class SessionDispatchService implements ISessionDispatchService {
       if (resolvedAlias !== undefined) {
         assertSubagentModelNotDenied(this.config, candidateAliasName, this.models);
         assertSubagentModelNotDenied(this.config, resolvedAlias.concreteModel, this.models);
-        for (const layer of constraintLayers) {
-          const denied = layer.constraints.denyModels ?? [];
-          for (const entry of denied) {
-            const entryCanonical = this.models.resolveId(entry) ?? entry;
-            if (entry === candidateAliasName || entryCanonical === resolvedAlias.concreteModel) {
-              throw new Error2(
-                ErrorCodes.PROFILE_CONSTRAINT_VIOLATION,
-                `Hard constraint ${layer.ruleSource}.deny_models rejects model "${resolvedAlias.concreteModel}".`,
-                { details: { strength: 'hard', ruleSource: `${layer.ruleSource}.deny_models`, model: resolvedAlias.concreteModel } },
-              );
-            }
-          }
-          const allowed = layer.constraints.allowedModels;
-          if (allowed !== undefined && allowed.length > 0 && !allowed.includes('*')) {
-            const permitsAlias = allowed.some((entry) => {
-              const entryCanonical = this.models.resolveId(entry) ?? entry;
-              return entry === candidateAliasName || entryCanonical === resolvedAlias.concreteModel;
-            });
-            if (!permitsAlias) {
-              throw new Error2(
-                ErrorCodes.PROFILE_CONSTRAINT_VIOLATION,
-                `Hard constraint ${layer.ruleSource}.allowed_models rejects model "${candidateAliasName}" (resolved "${resolvedAlias.concreteModel}").`,
-                { details: { strength: 'hard', ruleSource: `${layer.ruleSource}.allowed_models`, model: resolvedAlias.concreteModel } },
-              );
-            }
-          }
-        }
         const modelSource = input.modelAlias !== undefined ? 'dispatch-explicit' as const
           : selection.route?.lockedModelAlias !== undefined ? 'route-default' as const
             : target.lease?.modelAlias !== undefined ? 'caller-lease-default' as const
@@ -1268,6 +1246,20 @@ export class SessionDispatchService implements ISessionDispatchService {
           : selection.route?.lockedThinkingEffort !== undefined ? 'route-default' as const
             : target.lease?.thinkingEffort !== undefined ? 'caller-lease-default' as const
               : requestedThinking !== undefined ? 'profile-default' as const : 'model-default' as const;
+        for (const layer of constraintLayers) {
+          assertRoleBindingConstraints({
+            model: resolvedAlias.concreteModel,
+            aliasRef: candidateAliasName,
+            requestedModel: candidateAliasName,
+            thinking: resolvedAlias.thinkingEffort,
+            requestedThinking,
+            constraints: layer.constraints,
+            models: this.models,
+            ruleSource: layer.ruleSource,
+            modelValueSource: modelSource,
+            thinkingValueSource: thinkingSource,
+          });
+        }
         return {
           model: resolvedAlias.concreteModel,
           modelBinding: {

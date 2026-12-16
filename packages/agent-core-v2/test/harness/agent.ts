@@ -9,7 +9,9 @@ import type { PromptOverrides } from '@kiki/agent-profiles/promptOverrides';
 import { expect, vi } from 'vitest';
 
 import { toDisposable } from '#/_base/di/lifecycle';
-import type { IInstantiationService } from '#/_base/di/instantiation';
+import { ref, type IInstantiationService, type LiveRef } from '#/_base/di/instantiation';
+import { IModelAliasService } from '#/app/modelAliases/modelAlias';
+import { IPluginLlmDirectoryService } from '#/kosong/model/pluginLlmDirectory';
 import type { IAgentScopeHandle } from '#/_base/di/scope';
 import { IFeatureManager } from '#/app/feature/featureManager';
 import { Emitter, Event, type IWaitUntil } from '#/_base/event';
@@ -1037,8 +1039,10 @@ class ConfigBackedModelCatalog extends ModelCatalog {
     @IProtocolAdapterRegistry protocolRegistry: IProtocolAdapterRegistry,
     @IHostRequestHeaders hostRequestHeaders: IHostRequestHeaders,
     @IRequestAdmission admission: RequestAdmissionPort,
+    @ref(IPluginLlmDirectoryService) pluginLlm?: LiveRef<IPluginLlmDirectoryService>,
+    @ref(IModelAliasService) modelAliases?: LiveRef<IModelAliasService>,
   ) {
-    super(providerRegistry, modelRegistry, oauthTokens, protocolRegistry, hostRequestHeaders, admission);
+    super(providerRegistry, modelRegistry, oauthTokens, protocolRegistry, hostRequestHeaders, admission, pluginLlm, modelAliases);
   }
 
   private syncRegistriesFromConfig(): void {
@@ -2609,8 +2613,9 @@ function configService(readConfig: () => KimiConfig): IConfigService {
   };
   const replace = (domain: string, value: unknown): Promise<void> => {
     const previousValue = valueFor(domain);
-    memory.set(domain, value);
-    sectionEmitter.fire({ domain, source: 'set', value, previousValue });
+    const stored = value === null ? undefined : value;
+    memory.set(domain, stored);
+    sectionEmitter.fire({ domain, source: 'set', value: stored, previousValue });
     return Promise.resolve();
   };
   return {
@@ -2620,12 +2625,13 @@ function configService(readConfig: () => KimiConfig): IConfigService {
     onDidSectionChange: sectionEmitter.event,
     get: <T>(domain: string) => valueFor(domain) as T,
     inspect: (domain: string) => {
-      const value = (effectiveConfig() as Record<string, unknown>)[domain];
+      const value = valueFor(domain);
+      const userValue = memory.has(domain) ? memory.get(domain) : undefined;
       return {
         value,
         defaultValue: undefined,
-        userValue: undefined,
-        memoryValue: value,
+        userValue,
+        memoryValue: userValue ?? value,
       };
     },
     getAll: () => effectiveConfig() as never,

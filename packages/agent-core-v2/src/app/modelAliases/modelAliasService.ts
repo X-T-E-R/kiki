@@ -367,6 +367,7 @@ export class ModelAliasService extends Disposable implements IModelAliasService 
         },
       },
       options?.signal,
+      this.log,
     );
 
     if (!runResult.ok) {
@@ -477,8 +478,8 @@ export class ModelAliasService extends Disposable implements IModelAliasService 
       }
 
       const nextUser: ModelAliasesSection = { ...currentUser, [data.name]: candidateEntry };
-      await this.config.set(MODEL_ALIASES_SECTION, nextUser, ConfigTarget.User);
-      return toAliasEntity(data.name, candidateEntry);
+      await this.config.replace(MODEL_ALIASES_SECTION, nextUser, ConfigTarget.User);
+      return toAliasEntity(data.name, this.effectiveAliases()[data.name] ?? candidateEntry);
     });
   }
 
@@ -568,8 +569,8 @@ export class ModelAliasService extends Disposable implements IModelAliasService 
       }
 
       const nextUser: ModelAliasesSection = { ...this.userAliases(), [aliasName]: candidateEntry };
-      await this.config.set(MODEL_ALIASES_SECTION, nextUser, ConfigTarget.User);
-      return toAliasEntity(aliasName, candidateEntry);
+      await this.config.replace(MODEL_ALIASES_SECTION, nextUser, ConfigTarget.User);
+      return toAliasEntity(aliasName, this.effectiveAliases()[aliasName] ?? candidateEntry);
     });
   }
 
@@ -586,7 +587,11 @@ export class ModelAliasService extends Disposable implements IModelAliasService 
       }
       const nextUser: ModelAliasesSection = { ...currentUser };
       delete nextUser[aliasName];
-      await this.config.set(MODEL_ALIASES_SECTION, nextUser, ConfigTarget.User);
+      await this.config.replace(
+        MODEL_ALIASES_SECTION,
+        Object.keys(nextUser).length === 0 ? null : nextUser,
+        ConfigTarget.User,
+      );
       return { deleted: true, name: aliasName };
     });
   }
@@ -636,8 +641,8 @@ export class ModelAliasService extends Disposable implements IModelAliasService 
         ...(data.env !== undefined ? { env: { ...data.env } } : {}),
       });
       const nextUser: ModelRoutingScriptsSection = { ...this.userScripts(), [data.id]: candidate };
-      await this.config.set(MODEL_ROUTING_SCRIPTS_SECTION, nextUser, ConfigTarget.User);
-      return toScriptEntity(data.id, candidate);
+      await this.config.replace(MODEL_ROUTING_SCRIPTS_SECTION, nextUser, ConfigTarget.User);
+      return toScriptEntity(data.id, this.effectiveScripts()[data.id] ?? candidate);
     });
   }
 
@@ -682,8 +687,8 @@ export class ModelAliasService extends Disposable implements IModelAliasService 
         ...(nextEnv !== undefined ? { env: nextEnv } : {}),
       });
       const nextUser: ModelRoutingScriptsSection = { ...this.userScripts(), [scriptId]: candidate };
-      await this.config.set(MODEL_ROUTING_SCRIPTS_SECTION, nextUser, ConfigTarget.User);
-      return toScriptEntity(scriptId, candidate);
+      await this.config.replace(MODEL_ROUTING_SCRIPTS_SECTION, nextUser, ConfigTarget.User);
+      return toScriptEntity(scriptId, this.effectiveScripts()[scriptId] ?? candidate);
     });
   }
 
@@ -700,7 +705,11 @@ export class ModelAliasService extends Disposable implements IModelAliasService 
       }
       const nextUser: ModelRoutingScriptsSection = { ...currentUser };
       delete nextUser[scriptId];
-      await this.config.set(MODEL_ROUTING_SCRIPTS_SECTION, nextUser, ConfigTarget.User);
+      await this.config.replace(
+        MODEL_ROUTING_SCRIPTS_SECTION,
+        Object.keys(nextUser).length === 0 ? null : nextUser,
+        ConfigTarget.User,
+      );
       return { deleted: true, id: scriptId };
     });
   }

@@ -169,7 +169,7 @@ export class AgentModelSwitchService extends Disposable implements IAgentModelSw
               .map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters ?? {} })),
             messages: [],
           });
-        if (effectiveMode === 'direct' && history.length > 0) {
+        if (effectiveMode === 'direct' && history.length > 0 && binding.model !== active.receipt.fromModel) {
           overhead = computeOverhead();
           const currentTokens = Math.max(this.tokens.get().size, overhead + this.tokens.estimateMessages(history));
           if (currentTokens + reservedTokens > maxContextTokens) {

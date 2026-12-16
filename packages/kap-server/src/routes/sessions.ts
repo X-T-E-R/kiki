@@ -32,7 +32,7 @@ import type { NegotiatedExecutorCapabilities } from '@kiki/agent-core-v2/app/age
 import { PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET, readPersistedAgentProfileSnapshot } from '@kiki/agent-core-v2/session/agentProfileSnapshot';
 import { ISessionDeliveryService } from '@kiki/agent-core-v2/session/delivery/delivery';
 import { resolveEffectiveSessionModel, resolveModelDisplayName } from '@kiki/agent-core-v2/app/sessionLegacy/sessionModel';
-import { profileModelBindingToWire } from '@kiki/agent-core-v2/agent/profile/profileOps';
+import { profileModelBindingToWire, type ProfileModelBinding } from '@kiki/agent-core-v2/agent/profile/profileOps';
 import { loadAgentsMdDetailed } from '@kiki/agent-core-v2/agent/profile/context';
 import { resolveSpaceInheritance } from '@kiki/agent-core-v2/app/bootstrap/spaceInheritance';
 import { ISessionInstructionsProvider } from '@kiki/agent-core-v2/session/sessionInstructions/instructionsProvider';
@@ -61,6 +61,7 @@ import {
   ICpuWorkerService,
   IFileSystemStorageService,
   IHostFileSystem,
+  IModelAliasService,
   IModelCatalog,
   IProtocolAdapterRegistry,
   agentScopeOf,
@@ -2450,7 +2451,7 @@ async function readBoundedGiantColdSessionStatus(
     await preview?.catalog.ready;
     const models = core.accessor.get(IModelService);
     await models.ready;
-    const binding = resolveEffectiveSessionModel(models, profile ?? {}, needsDefault ? preview?.catalog.getDefault() : undefined);
+    const binding = resolveEffectiveSessionModel(models, profile ?? {}, needsDefault ? preview?.catalog.getDefault() : undefined, core.accessor.get(IModelAliasService));
     let thinkingLevel = profile?.modelAlias ? profile.thinkingLevel ?? '' : '';
     let modelName: string | null = null;
     let maxTokens = 0;
@@ -2575,7 +2576,7 @@ async function computeColdSessionBindingBase(
   const preview = !externallyDriven && profile?.endpoint === undefined && !profile?.modelAlias && (profile?.executorId ?? 'native') === 'native'
     ? createUnscopedAgentProfileCatalog(core.accessor.get(IInstantiationService),
       (await core.accessor.get(IWorkspaceService).get(workspaceId))?.root, workspaceId, false) : undefined;
-  let binding: { model: string | undefined; executorId: string };
+  let binding: { model: string | undefined; executorId: string; modelBinding?: ProfileModelBinding };
   try {
     await preview?.catalog.ready;
     if (externallyDriven) {
@@ -2585,7 +2586,7 @@ async function computeColdSessionBindingBase(
     } else {
       const models = core.accessor.get(IModelService);
       await models.ready;
-      binding = resolveEffectiveSessionModel(models, profile ?? {}, preview?.catalog.getDefault());
+      binding = resolveEffectiveSessionModel(models, profile ?? {}, preview?.catalog.getDefault(), core.accessor.get(IModelAliasService));
     }
   } finally { await preview?.dispose(); }
   const contextLimit = !externallyDriven && binding.executorId === 'native' ? persistedAgentContextLimit(core, profile, binding.model) : undefined;
@@ -2629,7 +2630,7 @@ async function computeColdSessionBindingBase(
     agentConfig: {
       execution: profile?.execution,
       model: binding.model ?? '',
-      model_binding: profileModelBindingToWire(profile?.modelBinding),
+      model_binding: profileModelBindingToWire(profile?.modelBinding ?? binding.modelBinding),
       profile: profile?.profileName,
       persona: wirePersona,
       permission_mode: controls?.permissionConfigured ? controls.permissionMode : undefined,
@@ -2651,7 +2652,15 @@ export async function resolveSessionBindingFacts(
   let facts = resolveSessionFacts(core, sessionId, persistedUsage);
   if (facts.live && !facts.agentConfig?.model) {
     const binding = await resolveSessionModelBinding(getLiveSessionById(core.accessor, sessionId)!);
-    facts = { ...facts, executorId: binding.executorId, agentConfig: { ...facts.agentConfig, model: binding.model ?? '' } };
+    facts = {
+      ...facts,
+      executorId: binding.executorId,
+      agentConfig: {
+        ...facts.agentConfig,
+        model: binding.model ?? '',
+        model_binding: facts.agentConfig?.model_binding ?? profileModelBindingToWire(binding.modelBinding),
+      },
+    };
   }
   if (facts.live && facts.usage?.accounting?.complete) return facts;
   if (options.includeAccounting !== false) {
