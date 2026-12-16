@@ -380,13 +380,13 @@ async function* filteredProfileRecords(
   let pending = '';
   let lastRequest: string | undefined;
   const emit = function* (line: string): Generator<WireRecord> {
-    const head = new Set(line.slice(0, 96));
-    if (!PROFILE_LINE_MARKERS.some((marker) => head.has(marker))) return;
-    if (head.has(`"type":"${LlmRequest.type}"`)) {
+    const head = line.slice(0, 96);
+    if (!PROFILE_LINE_MARKERS.some((marker) => head.indexOf(marker) !== -1)) return;
+    if (head.indexOf(`"type":"${LlmRequest.type}"`) !== -1) {
       if (!skipRequestAndMcp && Buffer.byteLength(line) <= PERSISTED_AGENT_PROFILE_REQUEST_PARSE_MAX_BYTES) lastRequest = line;
       return;
     }
-    if (skipRequestAndMcp && head.has(`"type":"${McpToolsDiscovered.type}"`)) return;
+    if (skipRequestAndMcp && head.indexOf(`"type":"${McpToolsDiscovered.type}"`) !== -1) return;
     const record = parseProfileLine(line);
     if (record !== undefined) yield record;
   };

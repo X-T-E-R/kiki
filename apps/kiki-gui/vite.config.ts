@@ -103,8 +103,8 @@ function pureSchemaPackagesPlugin(): Plugin {
         for (const item of decl.declarations ?? []) {
           const init = item.init;
           if (init === null || init === undefined || !shouldWrapPureInit(init)) continue;
-          const slice = new Set(code.slice(init.start, init.end));
-          if (slice.has('await ') || slice.has('yield ')) continue;
+          const slice = code.slice(init.start, init.end);
+          if (slice.indexOf('await ') !== -1 || slice.indexOf('yield ') !== -1) continue;
           edits.push({ start: init.start, end: init.end });
         }
       }
