@@ -443,6 +443,23 @@ export class TranscriptWireAdapter {
         const retained = this.#releasedTurnIds.has(operation.turnId) ? { ...operation, frame: releaseFramePayload(operation.frame) } : operation;
         this.#frameRecords.set(key, { ordinal: previous?.ordinal ?? ordinal, operation: retained });
         this.rememberFrameOrder(retained);
+      } else if (operation.op === 'append' && operation.target.type === 'frame') {
+        const key = `${operation.target.turnId}\0${operation.target.stepId}\0${operation.target.frameId}`;
+        const previous = this.#frameRecords.get(key);
+        if (
+          previous !== undefined &&
+          previous.operation.frame.kind === 'thinking' &&
+          !this.#releasedTurnIds.has(operation.target.turnId) &&
+          operation.offset === previous.operation.frame.text.length
+        ) {
+          this.#frameRecords.set(key, {
+            ordinal: previous.ordinal,
+            operation: {
+              ...previous.operation,
+              frame: { ...previous.operation.frame, text: previous.operation.frame.text + operation.text },
+            },
+          });
+        }
       }
     }
   }
@@ -2478,6 +2495,27 @@ export class TranscriptWireAdapter {
     }
     if (type === 'think') {
       if (part['hidden'] === true) return [];
+      const text = stringOf(part['think']) ?? '';
+      const responseInstanceId = stringOf(event['responseInstanceId']);
+      const stepKey = `${turnId}\0${stepId}`;
+      const lastFrameId = this.#frameOrder.get(stepKey)?.at(-1);
+      if (lastFrameId !== undefined && lastFrameId !== partId && !this.#releasedTurnIds.has(turnId)) {
+        const previous = this.#frameRecords.get(`${stepKey}\0${lastFrameId}`)?.operation.frame;
+        if (
+          previous?.kind === 'thinking' &&
+          previous.responseInstanceId === responseInstanceId &&
+          previous.recordedStepId === stepId
+        ) {
+          return [
+            {
+              op: 'append',
+              target: { type: 'frame', turnId, stepId, frameId: previous.frameId },
+              offset: previous.text.length,
+              text,
+            },
+          ];
+        }
+      }
       return [
         {
           op: 'frame.upsert',
@@ -2487,9 +2525,9 @@ export class TranscriptWireAdapter {
             kind: 'thinking',
             frameId: partId,
             part: identity,
-            responseInstanceId: stringOf(event['responseInstanceId']),
+            responseInstanceId,
             recordedStepId: stepId,
-            text: stringOf(part['think']) ?? '',
+            text,
           },
         },
       ];

@@ -132,4 +132,108 @@ describe('safety-boundary frame placement', () => {
     expect(restoredIndex.frameIndex).toBe(boundaryOf(seeded));
     expect(restoredIndex.place).toBe('safety_boundary');
   });
+
+  it('coalesces legacy interleaved visible and hidden think parts into one thinking frame across checkpoint restore', () => {
+    const records: TranscriptWireRecord[] = [
+      { type: 'context.append_loop_event', time: 1, event: { type: 'step.begin', turnId: 1, step: 1, uuid: 's1' } },
+    ];
+    for (let i = 0; i < 40; i += 1) {
+      records.push({
+        type: 'context.append_loop_event',
+        time: 2 + i * 2,
+        event: {
+          type: 'content.part',
+          turnId: 1,
+          stepUuid: 's1',
+          uuid: `v-${i}`,
+          responseInstanceId: 'resp-1',
+          part: { type: 'think', think: `a${i}`, reasoningKey: 'reasoning_content' },
+        },
+      });
+      records.push({
+        type: 'context.append_loop_event',
+        time: 3 + i * 2,
+        event: {
+          type: 'content.part',
+          turnId: 1,
+          stepUuid: 's1',
+          uuid: `h-${i}`,
+          responseInstanceId: 'resp-1',
+          part: { type: 'think', think: `b${i}`, reasoningKey: 'reasoning', hidden: true },
+        },
+      });
+    }
+    const afterMid: TranscriptWireRecord[] = [
+      {
+        type: 'context.append_loop_event',
+        time: 100,
+        event: {
+          type: 'content.part',
+          turnId: 1,
+          stepUuid: 's1',
+          uuid: 'v-post',
+          responseInstanceId: 'resp-1',
+          part: { type: 'think', think: 'tail', reasoningKey: 'reasoning_content' },
+        },
+      },
+      {
+        type: 'context.append_loop_event',
+        time: 101,
+        event: {
+          type: 'content.part',
+          turnId: 1,
+          stepUuid: 's1',
+          uuid: 'txt-1',
+          responseInstanceId: 'resp-1',
+          part: { type: 'text', text: 'answer' },
+        },
+      },
+      {
+        type: 'context.append_loop_event',
+        time: 102,
+        event: {
+          type: 'content.part',
+          turnId: 1,
+          stepUuid: 's1',
+          uuid: 'v-after-text',
+          responseInstanceId: 'resp-1',
+          part: { type: 'think', think: 'second', reasoningKey: 'reasoning_content' },
+        },
+      },
+      {
+        type: 'context.append_loop_event',
+        time: 103,
+        event: {
+          type: 'content.part',
+          turnId: 1,
+          stepUuid: 's1',
+          uuid: 'v-next-resp',
+          responseInstanceId: 'resp-2',
+          part: { type: 'think', think: 'third', reasoningKey: 'reasoning_content' },
+        },
+      },
+    ];
+    const transcript = new AgentTranscript('main');
+    const adapter = new TranscriptWireAdapter('main');
+    const reducer = new TranscriptFactReducer(transcript);
+    for (const record of records) reducer.apply(adapter.add(record));
+    const checkpointed = new TranscriptWireAdapter('main');
+    checkpointed.restore(JSON.parse(JSON.stringify(adapter.checkpoint())));
+    const restoredTranscript = new AgentTranscript('main');
+    restoredTranscript.apply([{ op: 'reset', agentId: 'main', snapshot: transcript.snapshot() }]);
+    const restoredReducer = new TranscriptFactReducer(restoredTranscript);
+    for (const record of afterMid) {
+      reducer.apply(adapter.add(record));
+      restoredReducer.apply(checkpointed.add(record));
+    }
+    const expectedFirstThink = `${Array.from({ length: 40 }, (_, i) => `a${i}`).join('')}tail`;
+    for (const store of [transcript, restoredTranscript]) {
+      const frames = store.getTurn('t1')?.steps[0]?.frames ?? [];
+      expect(frames.map((frame) => frame.kind)).toEqual(['thinking', 'text', 'thinking', 'thinking']);
+      expect(frames[0]).toMatchObject({ kind: 'thinking', text: expectedFirstThink });
+      expect(frames[1]).toMatchObject({ kind: 'text', text: 'answer' });
+      expect(frames[2]).toMatchObject({ kind: 'thinking', text: 'second' });
+      expect(frames[3]).toMatchObject({ kind: 'thinking', text: 'third' });
+    }
+  });
 });

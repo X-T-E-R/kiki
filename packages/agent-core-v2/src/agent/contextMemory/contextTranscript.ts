@@ -14,7 +14,7 @@ import {
   isFullyUndoable,
   readContextCompactedCount,
 } from './contextOps';
-import { createLoopEventFold, findProviderMessageRevision } from './loopEventFold';
+import { appendContentPart, createLoopEventFold, findProviderMessageRevision } from './loopEventFold';
 import type { ContextMessage, ContextMessageSource } from './types';
 
 export interface ContextTranscript {
@@ -82,7 +82,8 @@ export function createContextTranscriptReducer(): ContextTranscriptReducer {
       push(openEntry);
     },
     appendOpenContent: (part: ContentPart) => {
-      openEntry?.message.content.push(part);
+      if (openEntry === undefined) return;
+      appendContentPart(openEntry.message.content, part);
     },
     appendOpenToolCall: (call: ToolCall, source?: ContextMessageSource) => {
       if (openEntry === undefined) return;

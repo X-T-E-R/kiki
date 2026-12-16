@@ -53,7 +53,7 @@ import {
   toolToOpenAI,
 } from './openai-common';
 import { ReasoningKeyDialect } from './reasoning-key';
-import { readReasoningParts, writeReasoningParts } from './reasoning-details';
+import { appendReasoningDetail, readReasoningParts, writeReasoningParts } from './reasoning-details';
 import {
   mergeProviderRequestAuth,
   requestIdentityFetchForAuth,
@@ -463,7 +463,19 @@ export class OpenAILegacyStreamedMessage implements StreamedMessage {
   ): AsyncGenerator<StreamedMessagePart> {
     const bufferedToolCalls = new Map<number | string, BufferedChatCompletionToolCall>();
     const details: Extract<ContentPart, { type: 'think' }>[] = [];
+    const hiddenReasoning = new Map<string, string>();
+    const hiddenDetails: Record<string, unknown>[] = [];
     let visibleReasoningKey: string | undefined;
+
+    const flushHiddenReasoning = function* (): Generator<StreamedMessagePart> {
+      for (const [key, think] of hiddenReasoning) {
+        yield { type: 'think', think, reasoningKey: key || undefined, hidden: true };
+      }
+      hiddenReasoning.clear();
+      if (hiddenDetails.length > 0) {
+        yield { type: 'think', think: '', reasoningDetails: hiddenDetails.splice(0), hidden: true };
+      }
+    };
 
     try {
       for await (const chunk of response) {
@@ -490,23 +502,33 @@ export class OpenAILegacyStreamedMessage implements StreamedMessage {
         for (const part of readReasoningParts(delta, reasoningKeyDialect)) {
           if (part.reasoningDetails !== undefined) {
             details.push(part);
-            yield { ...part, think: '', hidden: true };
-          } else {
-            if (part.think.length > 0) visibleReasoningKey ??= part.reasoningKey;
-            yield { ...part, hidden: part.think.length > 0 && part.reasoningKey !== visibleReasoningKey || undefined };
+            for (const detail of part.reasoningDetails) appendReasoningDetail(hiddenDetails, detail);
+          } else if (part.think.length > 0) {
+            visibleReasoningKey ??= part.reasoningKey;
+            if (part.reasoningKey === visibleReasoningKey) {
+              yield { ...part, hidden: undefined };
+            } else {
+              const key = part.reasoningKey ?? '';
+              hiddenReasoning.set(key, (hiddenReasoning.get(key) ?? '') + part.think);
+            }
           }
         }
 
         if (delta.content) {
+          yield* flushHiddenReasoning();
           yield { type: 'text', text: delta.content } satisfies StreamedMessagePart;
         }
 
-        for (const toolCall of delta.tool_calls ?? []) {
-          for (const part of convertChatCompletionStreamToolCall(toolCall, bufferedToolCalls)) {
-            yield part;
+        if (delta.tool_calls && delta.tool_calls.length > 0) {
+          yield* flushHiddenReasoning();
+          for (const toolCall of delta.tool_calls) {
+            for (const part of convertChatCompletionStreamToolCall(toolCall, bufferedToolCalls)) {
+              yield part;
+            }
           }
         }
       }
+      yield* flushHiddenReasoning();
       if (visibleReasoningKey === undefined) {
         const text = details.map((part) => part.think).join('');
         if (text.length > 0) yield { type: 'think', think: text, reasoningDetails: [] };

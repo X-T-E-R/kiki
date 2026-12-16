@@ -1,7 +1,7 @@
 import { isDraft, original } from 'immer';
 
 import type { FinishReason } from '#/kosong/contract/provider';
-import { createToolMessage, type ContentPart, type ToolCall } from '#/kosong/contract/message';
+import { createToolMessage, type ContentPart, type ThinkPart, type ToolCall } from '#/kosong/contract/message';
 import type { TokenUsage } from '#/kosong/contract/usage';
 
 import type { ContextMessage, ContextMessageSource } from './types';
@@ -315,6 +315,34 @@ function boundSilentOf(state: readonly ContextMessage[]): BoundFold {
   return bound;
 }
 
+function findTrailingMergeableThinkIndex(content: readonly ContentPart[], part: ContentPart): number {
+  if (part.type !== 'think' || part.reasoningDetails !== undefined || part.encrypted !== undefined) return -1;
+  for (let index = content.length - 1; index >= 0; index--) {
+    const candidate = content[index]!;
+    if (candidate.type !== 'think') return -1;
+    if (
+      candidate.reasoningDetails === undefined &&
+      candidate.encrypted === undefined &&
+      candidate.reasoningKey === part.reasoningKey &&
+      candidate.hidden === part.hidden
+    ) {
+      return index;
+    }
+  }
+  return -1;
+}
+
+/** Appends a content part onto a mutable message content array, coalescing trailing plain think parts of the same dialect. */
+export function appendContentPart(content: ContentPart[], part: ContentPart): void {
+  const mergeIndex = findTrailingMergeableThinkIndex(content, part);
+  if (mergeIndex !== -1 && part.type === 'think') {
+    const target = content[mergeIndex] as ThinkPart;
+    content[mergeIndex] = { ...target, think: target.think + part.think };
+    return;
+  }
+  content.push(part);
+}
+
 function createMutableSilentFoldSink(initial: readonly ContextMessage[]): ImmutableFoldSink {
   const current: ContextMessage[] = initial.slice();
   let openIndex = findOpenAssistantIndex(current);
@@ -335,8 +363,7 @@ function createMutableSilentFoldSink(initial: readonly ContextMessage[]): Immuta
     },
     appendOpenContent: (part) => {
       if (openIndex === -1) return;
-      const open = current[openIndex]!;
-      (open.content as ContentPart[]).push(part);
+      appendContentPart(current[openIndex]!.content as ContentPart[], part);
     },
     appendOpenToolCall: (call, source) => {
       if (openIndex === -1) return;
@@ -413,7 +440,16 @@ function createImmutableFoldSink(initial: readonly ContextMessage[]): ImmutableF
       openIndex = current.length - 1;
     },
     appendOpenContent: (part) => {
-      updateOpen((message) => ({ ...message, content: [...message.content, part] }));
+      updateOpen((message) => {
+        const mergeIndex = findTrailingMergeableThinkIndex(message.content, part);
+        if (mergeIndex !== -1 && part.type === 'think') {
+          const nextContent = message.content.slice();
+          const target = nextContent[mergeIndex] as ThinkPart;
+          nextContent[mergeIndex] = { ...target, think: target.think + part.think };
+          return { ...message, content: nextContent };
+        }
+        return { ...message, content: [...message.content, part] };
+      });
     },
     appendOpenToolCall: (call, source) => {
       updateOpen((message) => ({

@@ -125,4 +125,89 @@ describe('reasoning details roundtrip', () => {
     expect(mergeInPlace(target, { type: 'think', think: 'b', reasoningDetails: [summary] })).toBe(false);
     expect(isVacuousContentPart({ type: 'think', think: '', hidden: true, reasoningDetails: [encrypted] })).toBe(false);
   });
+
+  it('buffers interleaved hidden reasoning dialects during streaming and preserves full roundtrip payloads', async () => {
+    const chunks: Record<string, unknown>[] = [];
+    for (let i = 0; i < 60; i += 1) {
+      chunks.push({
+        reasoning_content: `v${i} `,
+        reasoning: `h${i} `,
+        reasoning_details: [{ type: 'reasoning.encrypted', index: 0, data: `c${i}` }],
+      });
+    }
+    chunks.push({ content: 'final answer' });
+    const { provider, create } = fixture(true, [chunks, [{ content: 'done' }]]);
+    const streamedParts: ContentPart[] = [];
+    const result = await generate(provider, '', [], [], {
+      onMessagePart: (part) => {
+        if (part.type === 'think') streamedParts.push(part);
+      },
+    });
+    const thinkParts = result.message.content.filter((part) => part.type === 'think');
+    expect(thinkParts.length).toBe(3);
+    const expectedVisible = Array.from({ length: 60 }, (_, i) => `v${i} `).join('');
+    const expectedHidden = Array.from({ length: 60 }, (_, i) => `h${i} `).join('');
+    const expectedCipher = Array.from({ length: 60 }, (_, i) => `c${i}`).join('');
+    expect(streamedParts.filter((part) => part.type === 'think' && part.hidden !== true)).toHaveLength(60);
+    expect(streamedParts.filter((part) => part.type === 'think' && part.hidden === true)).toHaveLength(2);
+    expect(thinkParts[0]).toMatchObject({ type: 'think', think: expectedVisible, reasoningKey: 'reasoning_content' });
+    await generate(provider, '', [], [JSON.parse(JSON.stringify(result.message))]);
+    expect(sentMessage(create, 1)).toMatchObject({
+      reasoning_content: expectedVisible,
+      reasoning: expectedHidden,
+      reasoning_details: [{ type: 'reasoning.encrypted', index: 0, data: expectedCipher }],
+      content: 'final answer',
+    });
+  });
+
+  it('coalesces historical interleaved visible and hidden think parts during cold wire fold', () => {
+    const records: Array<Record<string, unknown>> = [
+      { type: 'context.append_loop_event', time: 1, event: { type: 'step.begin', turnId: 1, step: 1, uuid: 's1' } },
+    ];
+    for (let i = 0; i < 50; i += 1) {
+      records.push({
+        type: 'context.append_loop_event',
+        time: 2 + i * 2,
+        event: {
+          type: 'content.part',
+          turnId: 1,
+          stepUuid: 's1',
+          uuid: `v-${i}`,
+          part: { type: 'think', think: `v${i},`, reasoningKey: 'reasoning_content' },
+        },
+      });
+      records.push({
+        type: 'context.append_loop_event',
+        time: 3 + i * 2,
+        event: {
+          type: 'content.part',
+          turnId: 1,
+          stepUuid: 's1',
+          uuid: `h-${i}`,
+          part: { type: 'think', think: `h${i},`, reasoningKey: 'reasoning', hidden: true },
+        },
+      });
+    }
+    records.push({
+      type: 'context.append_loop_event',
+      time: 200,
+      event: { type: 'content.part', turnId: 1, stepUuid: 's1', uuid: 't-1', part: { type: 'text', text: 'ok' } },
+    });
+    const cold = reduceContextTranscript(records as never).logicalEntries;
+    expect(cold).toHaveLength(1);
+    const content = cold[0]!.content;
+    expect(content).toHaveLength(3);
+    expect(content[0]).toMatchObject({
+      type: 'think',
+      reasoningKey: 'reasoning_content',
+      think: Array.from({ length: 50 }, (_, i) => `v${i},`).join(''),
+    });
+    expect(content[1]).toMatchObject({
+      type: 'think',
+      reasoningKey: 'reasoning',
+      hidden: true,
+      think: Array.from({ length: 50 }, (_, i) => `h${i},`).join(''),
+    });
+    expect(content[2]).toMatchObject({ type: 'text', text: 'ok' });
+  });
 });

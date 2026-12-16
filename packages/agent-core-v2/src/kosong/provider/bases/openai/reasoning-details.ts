@@ -38,7 +38,7 @@ export function writeReasoningParts(parts: readonly ThinkPart[], fallbackKey: st
   const details: Record<string, unknown>[] = [];
   for (const part of parts) {
     if (part.reasoningDetails !== undefined) {
-      for (const detail of part.reasoningDetails) appendDetail(details, detail);
+      for (const detail of part.reasoningDetails) appendReasoningDetail(details, detail);
     } else {
       const key = part.reasoningKey ?? fallbackKey;
       strings.set(key, (strings.get(key) ?? '') + part.think);
@@ -49,7 +49,8 @@ export function writeReasoningParts(parts: readonly ThinkPart[], fallbackKey: st
   return result;
 }
 
-function appendDetail(details: Record<string, unknown>[], fragment: Record<string, unknown>): void {
+/** Merge a reasoning_details fragment into an accumulated list in place. */
+export function appendReasoningDetail(details: Record<string, unknown>[], fragment: Record<string, unknown>): void {
   const type = fragment['type'];
   const index = fragment['index'];
   const id = fragment['id'];
