@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { useNavigate } from 'react-router-dom';
-import type { AgentReferenceCandidate, ExecutorModelCatalogResponse, FsSearchHit } from '@kiki/protocol';
+import type { AgentReferenceCandidate, ExecutorModelCatalogResponse, FsSearchHit, ModelAliasCatalogItem, ModelBinding, ModelCatalogItem } from '@kiki/protocol';
 import type { SlashActionId, SlashItem } from '@kiki/session-core/commands';
 import type { ExecutionChoice } from '@kiki/session-core/composer';
 import type { I18nKey } from '@kiki/session-core/i18n';
@@ -33,6 +33,7 @@ import {
   type LastResponseAtStore,
 } from './composerWorking';
 import { FileGlyph } from './ContextChips';
+import { ComposerAliasActions } from './ComposerAliasActions';
 import { Icon } from './icons';
 import { ElapsedClock } from './RelativeTime';
 import { useExecutorCapabilityClock } from './harness/useExecutorCapabilityClock';
@@ -715,6 +716,9 @@ export function ExternalModelChoice({ choice, engineLabel, executorResponse, exe
 
 export function ModelChip({
   modelOptions,
+  models = [],
+  activeAlias,
+  modelBinding,
   hasCatalog,
   model,
   resolvedModelKey,
@@ -733,6 +737,9 @@ export function ModelChip({
 }: {
   readonly domainNote?: string;
   readonly modelOptions: readonly SearchableSelectOption[];
+  readonly models?: readonly ModelCatalogItem[];
+  readonly activeAlias?: ModelAliasCatalogItem;
+  readonly modelBinding?: ModelBinding;
   readonly engineLabel?: string;
   readonly executorLabel?: string;
   readonly openSignal?: number;
@@ -751,9 +758,22 @@ export function ModelChip({
   const { t } = useI18n();
   const navigate = useNavigate();
   const memory = useModelPickerMemory(useOptionalConnection());
+  const [closeSignal, setCloseSignal] = useState(0);
   const displayEfforts = modelThinkingEffortsForDisplay(efforts, efforts?.includes('off') === true);
   const showEffort = displayEfforts.length > 0;
-  const showEffortLabel = effort !== undefined && displayEfforts.includes(effort);
+  const isFollowingTargetEffort = activeAlias !== undefined && (
+    modelBinding?.kind === 'alias' && modelBinding.ref === activeAlias.name
+      ? modelBinding.effort_source !== 'explicit'
+      : effort === undefined
+  );
+  const aliasPrimaryTarget = activeAlias === undefined
+    ? undefined
+    : (activeAlias.targets.find((target) => target.model === activeAlias.primary_model) ?? activeAlias.targets[0]);
+  const aliasEffectiveEffort = activeAlias === undefined
+    ? undefined
+    : (aliasPrimaryTarget?.effective_effort ?? activeAlias.effective_effort ?? aliasPrimaryTarget?.thinking_effort);
+  const shownEffortValue = isFollowingTargetEffort ? (aliasEffectiveEffort ?? effort) : effort;
+  const showEffortLabel = shownEffortValue !== undefined && displayEfforts.includes(shownEffortValue);
   const sourceTitle = t('composer.modelTitle', { source: t(`composer.modelProvenance.${modelSource}`) });
   const servingEngine = executorLabel ?? engineLabel;
   const baseTitle = servingEngine !== undefined
@@ -784,8 +804,9 @@ export function ModelChip({
       recentLabel={t('modelPicker.recent')}
       allowCustomValue={false}
       hideFilter={!hasCatalog}
-      value={hasCatalog ? (resolvedModelKey ?? model ?? '') : (effectiveModel ?? '')}
+      value={hasCatalog ? (activeAlias?.name ?? resolvedModelKey ?? model ?? '') : (effectiveModel ?? '')}
       onChange={() => {}}
+      closeSignal={closeSignal}
       onCommit={async (next) => {
         try {
           const result = await onChangeModel(next === '' ? undefined : next);
@@ -815,16 +836,16 @@ export function ModelChip({
       buttonClassName={`${STATUS_SEGMENT_CLASS} max-w-full ${
         modelSource === 'override' ? STATUS_SEGMENT_SET : ''
       } disabled:cursor-not-allowed disabled:opacity-60`}
-      triggerIcon={<EffortGauge efforts={displayEfforts} effort={showEffortLabel ? effort : undefined} />}
+      triggerIcon={<EffortGauge efforts={displayEfforts} effort={showEffortLabel ? shownEffortValue : undefined} />}
       triggerLabel={shortLabel}
       triggerSuffix={
         showEffort || domainNote !== undefined ? (
           <>
-            {showEffortLabel && effort !== undefined ? (
+            {showEffortLabel && shownEffortValue !== undefined ? (
               <>
                 <span aria-hidden className="shrink-0 text-ink-faint/60 @max-[24rem]/toolbar:hidden">·</span>
                 <span data-effort-label className="shrink-0 text-ink-faint @max-[24rem]/toolbar:hidden">
-                  {formatThinkingEffortWord(effort, t)}
+                  {formatThinkingEffortWord(shownEffortValue, t)}
                 </span>
               </>
             ) : null}
@@ -837,21 +858,32 @@ export function ModelChip({
         ) : null
       }
       panelHeader={
-        <div data-model-provenance className="flex items-center gap-2 border-b border-hairline px-3 py-2">
-          <span className="min-w-0 flex-1 truncate text-[12px] font-normal text-ink-faint">
-            {[executorLabel, t(`composer.modelProvenance.${modelSource}`)].filter(Boolean).join(' · ')}
-          </span>
-          {executorLabel === undefined && model !== undefined && hasCatalog && !disabled ? (
-            <button
-              type="button"
-              data-model-reset
-              onClick={() => { void Promise.resolve(onChangeModel(undefined)).catch(() => undefined); }}
-              className="shrink-0 rounded-md px-1.5 py-0.5 text-[12px] font-normal text-ink-soft underline decoration-hairline-strong underline-offset-2 transition-colors hover:text-ink focus-visible:ring-2 focus-visible:ring-selected-ink/40 focus-visible:outline-none"
-            >
-              {t('composer.modelResetDefault')}
-            </button>
+        <>
+          {executorLabel === undefined && activeAlias !== undefined ? (
+            <ComposerAliasActions
+              alias={activeAlias}
+              models={models}
+              disabled={disabled}
+              onPinTarget={(concreteModelId) => onChangeModel(concreteModelId)}
+              onAfterAction={() => { setCloseSignal((n) => n + 1); }}
+            />
           ) : null}
-        </div>
+          <div data-model-provenance className="flex items-center gap-2 border-b border-hairline px-3 py-2">
+            <span className="min-w-0 flex-1 truncate text-[12px] font-normal text-ink-faint">
+              {[executorLabel, t(`composer.modelProvenance.${modelSource}`)].filter(Boolean).join(' · ')}
+            </span>
+            {executorLabel === undefined && model !== undefined && hasCatalog && !disabled ? (
+              <button
+                type="button"
+                data-model-reset
+                onClick={() => { void Promise.resolve(onChangeModel(undefined)).catch(() => undefined); }}
+                className="shrink-0 rounded-md px-1.5 py-0.5 text-[12px] font-normal text-ink-soft underline decoration-hairline-strong underline-offset-2 transition-colors hover:text-ink focus-visible:ring-2 focus-visible:ring-selected-ink/40 focus-visible:outline-none"
+              >
+                {t('composer.modelResetDefault')}
+              </button>
+            ) : null}
+          </div>
+        </>
       }
       columnFooter={showEffort ? (
           <div data-model-effort-controls className="shrink-0 border-t border-hairline px-3 py-2">
@@ -866,36 +898,44 @@ export function ModelChip({
               <button
                 type="button"
                 role="radio"
-                aria-checked={effort === undefined}
+                aria-checked={activeAlias !== undefined ? isFollowingTargetEffort : effort === undefined}
                 data-effort=""
+                data-alias-follow-target={activeAlias !== undefined ? '' : undefined}
                 disabled={disabled}
                 onClick={() => { onChangeEffort(undefined); }}
                 className={`rounded-[5px] px-2 py-0.5 text-[12px] transition-colors focus-visible:ring-2 focus-visible:ring-selected-ink/40 focus-visible:outline-none ${
-                  effort === undefined
+                  (activeAlias !== undefined ? isFollowingTargetEffort : effort === undefined)
                     ? 'bg-panel text-ink shadow-[var(--kiki-sheet-shadow)]'
                     : 'text-ink-soft hover:text-ink'
                 }`}
               >
-                {t('composer.execution.defaultEffort')}
+                {activeAlias !== undefined
+                  ? aliasEffectiveEffort !== undefined
+                    ? t('composer.alias.followTargetWithEffort', { effort: formatThinkingEffortWord(aliasEffectiveEffort, t) })
+                    : t('composer.alias.followTarget')
+                  : t('composer.execution.defaultEffort')}
               </button>
-            {displayEfforts.map((level) => (
+            {displayEfforts.map((level) => {
+                const checked = activeAlias !== undefined ? (!isFollowingTargetEffort && level === effort) : level === effort;
+                return (
                 <button
                   key={level}
                   type="button"
                   role="radio"
-                  aria-checked={level === effort}
+                  aria-checked={checked}
                   data-effort={level}
                   disabled={disabled}
                   onClick={() => { onChangeEffort(level); }}
                   className={`rounded-[5px] px-2 py-0.5 text-[12px] transition-colors focus-visible:ring-2 focus-visible:ring-selected-ink/40 focus-visible:outline-none ${
-                    level === effort
+                    checked
                       ? 'bg-panel text-ink shadow-[var(--kiki-sheet-shadow)]'
                       : 'text-ink-soft hover:text-ink'
                   }`}
                 >
                   {t(`composer.effort.${level}` as I18nKey) === `composer.effort.${level}` ? <span className="capitalize">{level}</span> : t(`composer.effort.${level}` as I18nKey)}
                 </button>
-              ))}
+                );
+              })}
             </div>
           </div>
       ) : undefined}

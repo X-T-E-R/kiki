@@ -28,7 +28,7 @@ import {
 import { useNavigate } from 'react-router-dom';
 import { useQuery, type UseQueryResult } from '@tanstack/react-query';
 
-import type { DeferredAppendTiming, ExecutorCatalogItem, ListModelsResponse, PromptDeliveryReason, PromptItem } from '@kiki/protocol';
+import type { DeferredAppendTiming, ExecutorCatalogItem, ListModelsResponse, ModelBinding, PromptDeliveryReason, PromptItem } from '@kiki/protocol';
 import type { I18nKey } from '@kiki/session-core/i18n';
 import {
   boundExecutionChoice,
@@ -190,6 +190,7 @@ export interface WorkspaceAutoCompactInput {
 
 export interface WorkspaceExecutionResolution {
   readonly currentModel: string | undefined;
+  readonly currentModelBinding?: ModelBinding;
   readonly carriedThinking: string | undefined;
   readonly profileDefaultEffort?: (toModel: string) => string | undefined;
   readonly autoCompact: WorkspaceAutoCompactInput;
@@ -806,7 +807,9 @@ export function useAgentWorkspaceCore(
     sessionId,
     agentId,
     catalogItems: modelsQuery.data?.items,
+    catalogAliases: modelsQuery.data?.aliases,
     currentModel: execution.currentModel,
+    currentModelBinding: execution.currentModelBinding,
     carriedThinking: execution.carriedThinking,
     switches: modelSwitches,
     rawConfigModelSwitch: configQuery.data?.model_switch,

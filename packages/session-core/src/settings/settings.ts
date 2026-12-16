@@ -15,6 +15,7 @@ import type {
   ImagePolicyWire,
   ModelCatalogItem,
   ModelBehaviorWire,
+  ModelSwitchMode,
   PatchConfigRequest,
   PatchModelRequest,
   PatchProviderRequest,
@@ -492,6 +493,8 @@ export interface ProviderModelDraft extends RequestIdentityLayerDraft, ImagePoli
   autoCompact?: number;
   /** Renewal strategy when the model reaches its compaction point; omitted inherits. */
   contextStrategy?: 'summarize' | 'auto' | 'fresh';
+  /** Switch mode when leaving this concrete model; omitted inherits global rules/defaults. */
+  switchMode?: ModelSwitchMode;
   displayName: string;
   /**
    * Canonical billing name for local cost and content-free usage export.
@@ -1702,6 +1705,7 @@ export function providerModelDraftFromCatalog(
     maxOutputSize: 'max_output_size' in model ? model.max_output_size : undefined,
     autoCompact: model.auto_compact,
     contextStrategy: model.context_strategy,
+    switchMode: model.switch_mode,
     displayName: model.display_name ?? '',
     pricingModel: model.pricing_model ?? '',
     capabilities: configured === undefined ? [...DEFAULT_MODEL_CAPABILITIES] : [...configured],
@@ -1909,6 +1913,7 @@ export function providerModelDraftsEqual(
     && model.defaultEffort === other.defaultEffort
     && model.autoCompact === other.autoCompact
     && model.contextStrategy === other.contextStrategy
+    && model.switchMode === other.switchMode
     && model.displayName === other.displayName
     && (model.pricingModel ?? '') === (other.pricingModel ?? '')
     && JSON.stringify(model.behavior) === JSON.stringify(other.behavior)
@@ -1974,6 +1979,7 @@ export function providerCreateBody(draft: ProviderDraft): CreateProviderRequest 
         max_output_size: model.maxOutputSize,
         auto_compact: model.autoCompact,
         context_strategy: model.contextStrategy,
+        switch_mode: model.switchMode,
         display_name: model.displayName || undefined,
         capabilities: model.capabilities.length > 0 ? [...model.capabilities] : undefined,
         support_efforts: model.supportEfforts.length > 0 ? [...model.supportEfforts] : undefined,
@@ -2044,6 +2050,9 @@ export function modelPatchBody(
   if (draft.contextStrategy !== baseline.contextStrategy) {
     patch.context_strategy = draft.contextStrategy ?? null;
   }
+  if (draft.switchMode !== baseline.switchMode) {
+    patch.switch_mode = draft.switchMode ?? null;
+  }
   if (!stringArraysEqual(draft.capabilities, baseline.capabilities)) {
     patch.capabilities = [...draft.capabilities];
   }
@@ -2080,6 +2089,7 @@ export function modelCreateBody(
     max_output_size: row.maxOutputSize,
     auto_compact: row.autoCompact,
     context_strategy: row.contextStrategy,
+    switch_mode: row.switchMode,
     capabilities: row.capabilities.length > 0 ? [...row.capabilities] : undefined,
     support_efforts: row.supportEfforts.length > 0 ? [...row.supportEfforts] : undefined,
     default_effort: keptDefaultEffort(row),

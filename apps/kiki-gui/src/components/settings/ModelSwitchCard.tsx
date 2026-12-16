@@ -21,7 +21,9 @@ import {
   matchesModelSwitchPattern,
   modelSwitchPreferencesToWire,
   readModelSwitchPreferences,
+  type EffortMismatchPolicy,
   type ModelSwitchMode,
+  type ModelSwitchOverflowMode,
   type ModelSwitchPreferenceRule,
 } from '@kiki/session-core/settings';
 import { useI18n } from '../../i18n';
@@ -34,11 +36,23 @@ import { SettingField, SettingsBox } from './fields';
 import { FORM_LABEL, SettingsDraftFooter, SettingsSegmented, SettingsSelect } from './SettingsPrimitives';
 
 const MODE_ORDER = ['fresh', 'direct', 'compact'] as const satisfies readonly ModelSwitchMode[];
+const ALIAS_MODE_ORDER = ['direct', 'compact', 'fresh'] as const satisfies readonly ModelSwitchMode[];
+const OVERFLOW_ORDER = ['compact', 'fresh'] as const satisfies readonly ModelSwitchOverflowMode[];
+const EFFORT_MISMATCH_ORDER = ['nearest', 'target_default', 'clamp_down'] as const satisfies readonly EffortMismatchPolicy[];
 const MODE_LABEL_KEY = {
   direct: 'st.modelSwitch.mode.direct',
   compact: 'st.modelSwitch.mode.compact',
   fresh: 'st.modelSwitch.mode.fresh',
 } as const satisfies Record<ModelSwitchMode, I18nKey>;
+const OVERFLOW_LABEL_KEY = {
+  compact: 'st.modelSwitch.overflow.compact',
+  fresh: 'st.modelSwitch.overflow.fresh',
+} as const satisfies Record<ModelSwitchOverflowMode, I18nKey>;
+const EFFORT_MISMATCH_LABEL_KEY = {
+  nearest: 'st.modelSwitch.effortMismatch.nearest',
+  target_default: 'st.modelSwitch.effortMismatch.target_default',
+  clamp_down: 'st.modelSwitch.effortMismatch.clamp_down',
+} as const satisfies Record<EffortMismatchPolicy, I18nKey>;
 
 type RuleAsk = 'inherit' | 'ask' | 'skip';
 
@@ -141,22 +155,20 @@ export function ModelSwitchCard() {
     queryClient.setQueryData(['config'], echoed);
   }, [client, queryClient]);
 
-  const saveDefaultMode = (mode: ModelSwitchMode) => {
+  const saveField = (patch: NonNullable<PatchConfigRequest['model_switch']>) => {
     setFeedback(null);
-    void patchDomain({ default_mode: mode })
+    void patchDomain(patch)
       .then(() => { setFeedback({ tone: 'info', text: t('st.modelSwitch.saved') }); })
       .catch((error: unknown) => {
         setFeedback({ tone: 'error', text: errorText(locale, error) });
       });
   };
-  const saveConfirm = (confirm: boolean) => {
-    setFeedback(null);
-    void patchDomain({ confirm })
-      .then(() => { setFeedback({ tone: 'info', text: t('st.modelSwitch.saved') }); })
-      .catch((error: unknown) => {
-        setFeedback({ tone: 'error', text: errorText(locale, error) });
-      });
-  };
+  const saveDefaultMode = (mode: ModelSwitchMode) => { saveField({ default_mode: mode }); };
+  const saveConfirm = (confirm: boolean) => { saveField({ confirm }); };
+  const saveOverflowMode = (overflowMode: ModelSwitchOverflowMode) => { saveField({ overflow_mode: overflowMode }); };
+  const saveEffortMismatch = (effortMismatch: EffortMismatchPolicy) => { saveField({ effort_mismatch: effortMismatch }); };
+  const saveAliasSwitchMode = (aliasSwitchMode: ModelSwitchMode) => { saveField({ alias_switch_mode: aliasSwitchMode }); };
+  const saveAliasConfirm = (aliasConfirm: boolean) => { saveField({ alias_confirm: aliasConfirm }); };
 
   const saveRules = async () => {
     setSaving(true);
@@ -243,6 +255,42 @@ export function ModelSwitchCard() {
               label={t('st.modelSwitch.confirm')}
               checked={serverPrefs.confirm}
               onChange={(checked) => { saveConfirm(checked); }}
+            />
+          </SettingField>
+          <SettingField label={t('st.modelSwitch.overflowMode')} help={t('st.modelSwitch.overflowModeHint')}>
+            <SettingsSegmented<ModelSwitchOverflowMode>
+              ariaLabel={t('st.modelSwitch.overflowMode')}
+              value={serverPrefs.overflowMode ?? 'compact'}
+              dataAttr="data-model-switch-overflow-mode"
+              choices={OVERFLOW_ORDER.map((mode) => ({ value: mode, label: t(OVERFLOW_LABEL_KEY[mode]) }))}
+              onChange={(mode) => { saveOverflowMode(mode); }}
+            />
+          </SettingField>
+          <SettingField label={t('st.modelSwitch.effortMismatch')} help={t('st.modelSwitch.effortMismatchHint')}>
+            <SettingsSegmented<EffortMismatchPolicy>
+              ariaLabel={t('st.modelSwitch.effortMismatch')}
+              value={serverPrefs.effortMismatch ?? 'nearest'}
+              dataAttr="data-model-switch-effort-mismatch"
+              choices={EFFORT_MISMATCH_ORDER.map((policy) => ({ value: policy, label: t(EFFORT_MISMATCH_LABEL_KEY[policy]) }))}
+              onChange={(policy) => { saveEffortMismatch(policy); }}
+            />
+          </SettingField>
+          <SettingField label={t('st.modelSwitch.aliasSwitchMode')} help={t('st.modelSwitch.aliasSwitchModeHint')}>
+            <SettingsSegmented<ModelSwitchMode>
+              ariaLabel={t('st.modelSwitch.aliasSwitchMode')}
+              value={serverPrefs.aliasSwitchMode ?? 'direct'}
+              dataAttr="data-model-switch-alias-mode"
+              choices={ALIAS_MODE_ORDER.map((mode) => ({ value: mode, label: t(MODE_LABEL_KEY[mode]) }))}
+              onChange={(mode) => { saveAliasSwitchMode(mode); }}
+            />
+          </SettingField>
+          <SettingField label={t('st.modelSwitch.aliasConfirm')} help={t('st.modelSwitch.aliasConfirmHint')}>
+            <Toggle
+              layout="bare"
+              label={t('st.modelSwitch.aliasConfirm')}
+              dataAttr="data-model-switch-alias-confirm"
+              checked={serverPrefs.aliasConfirm ?? false}
+              onChange={(checked) => { saveAliasConfirm(checked); }}
             />
           </SettingField>
         </SettingsBox>

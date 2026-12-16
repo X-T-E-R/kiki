@@ -6,11 +6,13 @@ import { useLocation } from 'react-router-dom';
 import type {
   GenerationParametersPatch,
   GenerationParametersWire,
+  ModelAliasCatalogItem,
   ModelCatalogItem,
   ModelEntity,
   ModelGenerationMigrationPreviewResponse,
   ModelProtocol,
   ModelSteeringSource,
+  ModelSwitchMode,
   ProviderCatalogItem,
 } from '@kiki/protocol';
 
@@ -67,6 +69,7 @@ import { useInstantSave } from './useInstantSave';
 import { LoopLimitsCard } from './LoopLimitsCard';
 import { RetryPolicyCard } from './RetryPolicyCard';
 import { TokenCountingCard } from './CommunicationSection';
+import { AddModelToAliasPopover, ModelAliasesCard } from './ModelAliasesCard';
 import { ModelSwitchCard } from './ModelSwitchCard';
 import {
   ModelEngineFieldError,
@@ -132,6 +135,7 @@ import { isImeKeyEvent } from '../../lib/shortcuts';
 import { getPickerScaleConfig } from '../../lib/subagentScaleConfig';
 
 const EMPTY_CATALOG_MODELS: readonly ModelCatalogItem[] = [];
+const EMPTY_CATALOG_ALIASES: readonly ModelAliasCatalogItem[] = [];
 
 function requestIdentityDraftsEqual(
   a: RequestIdentityLayerDraft,
@@ -577,6 +581,7 @@ export function GlobalDefaultsCard() {
   const configQuery = useQuery({ queryKey: ['config'], queryFn: () => client.getConfig(), staleTime: 60_000 });
   const modelsQuery = useQuery({ queryKey: ['models'], queryFn: () => client.listModels(), staleTime: 60_000 });
   const models = modelsQuery.data?.items ?? EMPTY_CATALOG_MODELS;
+  const aliases = modelsQuery.data?.aliases ?? EMPTY_CATALOG_ALIASES;
   const titleModel = configQuery.data?.session_title?.model ?? '';
   const subagentModel = configQuery.data?.subagent?.defaultModel ?? '';
   const fastModel = configQuery.data?.fast_model ?? '';
@@ -626,6 +631,7 @@ export function GlobalDefaultsCard() {
         <ModelPicker
           id="st-default-title-model"
           models={models}
+          aliases={aliases}
           value={titleModel}
           unsetLabel={t('st.sessionTitleModel.noneDefault')}
           unsetDescription={t('st.sessionTitleModel.noneDesc')}
@@ -648,6 +654,7 @@ export function GlobalDefaultsCard() {
         <ModelPicker
           id="st-default-fast-model"
           models={models}
+          aliases={aliases}
           value={fastModel}
           unsetLabel={t('st.defaults.row.fastUnset')}
           onChange={(value) => void pickConfigModel('fast', value)}
@@ -669,6 +676,7 @@ export function GlobalDefaultsCard() {
         <ModelPicker
           id="st-default-subagent-model"
           models={models}
+          aliases={aliases}
           value={subagentModel}
           unsetLabel={t('st.defaults.row.subagentUnset')}
           onChange={(value) => void pickConfigModel('subagent', value)}
@@ -1252,6 +1260,7 @@ export function DecisionJudgesCard() {
 export function DefaultsTab() {
   return (
     <div className="space-y-6">
+      <ModelAliasesCard />
       <GlobalDefaultsCard />
       <DecisionJudgesCard />
       <ModelSwitchCard />
@@ -1368,6 +1377,7 @@ function ModelRow({
         <span className="hidden sm:inline-flex"><CapabilityMarks capabilities={item.capabilities} /></span>
         <Icon name="chevron" size={12} className="shrink-0 text-ink-faint" />
       </button>
+      <AddModelToAliasPopover modelId={item.id} modelLabel={item.display_name ?? item.id} />
     </div>
   );
 }
@@ -1685,6 +1695,13 @@ function ModelCatalogRowEditor({
       label: t(`context.strategy.option.${value}`),
       hint: t(`context.strategy.hint.${value}`),
     })),
+  ], [t]);
+
+  const switchModeChoices = useMemo(() => [
+    { value: 'inherit' as const, label: t('st.models.switchModeInherit') },
+    { value: 'direct' as const, label: t('st.modelSwitch.mode.direct') },
+    { value: 'compact' as const, label: t('st.modelSwitch.mode.compact') },
+    { value: 'fresh' as const, label: t('st.modelSwitch.mode.fresh') },
   ], [t]);
 
   const applySharedUsageEdit = useCallback((edit: SharedUsageEdit) => {
@@ -2312,6 +2329,27 @@ function ModelCatalogRowEditor({
                 });
               }}
             />
+          </div>
+          <div className="space-y-1.5" data-model-switch-mode={entity.id}>
+            <label htmlFor={`model-switch-mode-${entity.id}`} className="text-[12px] font-normal text-ink-soft">
+              {t('st.models.switchModeTitle')}
+            </label>
+            <SettingsSelect<'inherit' | ModelSwitchMode>
+              id={`model-switch-mode-${entity.id}`}
+              variant="form"
+              ariaLabel={t('st.models.switchModeAria', { model: entity.id })}
+              dataAttr="data-model-switch-mode-select"
+              value={draft.switchMode ?? 'inherit'}
+              disabled={saving}
+              choices={switchModeChoices}
+              onChange={(next) => {
+                setDraft({
+                  ...draft,
+                  switchMode: next === 'inherit' ? undefined : next,
+                });
+              }}
+            />
+            <p className="text-[11.5px] leading-snug text-ink-faint">{t('st.models.switchModeHint')}</p>
           </div>
         </EditorSection>
         <EditorSection id={sectionId('capabilities')} title={t('st.modelEditor.section.capabilities')}>

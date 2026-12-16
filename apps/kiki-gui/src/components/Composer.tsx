@@ -33,7 +33,7 @@ import { isPeerConnectionSource } from '../lib/peerAccess';
 import { formatThinkingEffortWord } from '../lib/thinkingEffort';
 import { useNavigate } from 'react-router-dom';
 
-import type { AgentReferenceCandidate, AgentReferenceCandidatesQuery, DeferredAppendTiming, FsSearchHit, PermissionMode, PromptPlanGate, PromptSkillActivation, SessionUsageError } from '@kiki/protocol';
+import type { AgentReferenceCandidate, AgentReferenceCandidatesQuery, DeferredAppendTiming, FsSearchHit, ModelBinding, PermissionMode, PromptPlanGate, PromptSkillActivation, SessionUsageError } from '@kiki/protocol';
 
 import {
   buildSlashItems,
@@ -145,7 +145,7 @@ import { useThreadRefDirectory } from '../lib/threadRefs';
 import { lazyComponent } from '../lib/lazyComponent';
 import { engineLabel, useExecutorCatalog } from './settings/profileEditor/engines';
 import type { ExecutionChoice, ExecutionContextGroup } from '@kiki/session-core/composer';
-import { buildCatalogModelOptions, modelFactBadges, modelTooltip, useProviderGroupLabel } from './modelSelectOptions';
+import { buildAliasModelOptions, buildCatalogModelOptions, modelFactBadges, modelTooltip, useProviderGroupLabel } from './modelSelectOptions';
 import { POPOVER_SURFACE_CLASS } from './popoverSurfaceClass';
 import type { SearchableSelectOption } from './SearchableSelect';
 import { SessionRemainder } from './SessionRemainder';
@@ -613,6 +613,7 @@ function ComposerFull({
   readDraftValue,
   onChange,
   model,
+  modelBinding,
   defaultModel,
   serverDefaultModel,
   modelSource,
@@ -727,6 +728,8 @@ function ComposerFull({
   readDraftValue?: () => string;
   onChange: (text: string) => void;
   model: string | undefined;
+  /** Live model binding from session state (distinguishes virtual alias vs concrete pin). */
+  modelBinding?: ModelBinding;
   /** The session's bound model, when set. */
   defaultModel: string | undefined;
   /** The server's configured default model (fresh sessions bind nothing). */
@@ -1569,6 +1572,7 @@ function ComposerFull({
     refetchInterval: catalogRefetchInterval,
   });
   const models = modelsQuery.data?.items ?? [];
+  const aliases = modelsQuery.data?.aliases ?? [];
 
   const frozenMenuQuery = useQuery({
     queryKey: ['agentCapabilities', { session_id: sessionId, agent_id: agentId }],
@@ -1616,10 +1620,14 @@ function ComposerFull({
           badges: inheritResolved !== undefined ? modelFactBadges(inheritResolved, t) : undefined,
           title: inheritResolved !== undefined ? modelTooltip(inheritResolved) : inheritTargetId,
         },
+        ...buildAliasModelOptions(aliases, models, t, {
+          groupLabel: providerGroupLabel,
+          currentId: modelBinding?.kind === 'alias' ? modelBinding.ref : normalizedDefaultModel,
+        }),
         ...buildCatalogModelOptions(models, t, { groupLabel: providerGroupLabel, currentId: normalizedDefaultModel }),
       ];
     },
-    [models, normalizedDefaultModel, normalizedServerDefaultModel, modelSource, providerGroupLabel, t],
+    [aliases, models, modelBinding, normalizedDefaultModel, normalizedServerDefaultModel, modelSource, providerGroupLabel, t],
   );
 
   // The effective catalog validates selections without erasing them on an
@@ -1701,7 +1709,8 @@ function ComposerFull({
       : undefined;
 
     return catalogModelOptions.map((option) => {
-      const target = option.value === '' ? selectionDefaultModel ?? normalizedServerDefaultModel : option.value;
+      const rawTarget = option.value === '' ? selectionDefaultModel ?? normalizedServerDefaultModel : option.value;
+      const target = aliases.find((alias) => alias.name === rawTarget)?.primary_model ?? rawTarget;
       const inheritedFileModel = validateFile && option.value === '' && target !== undefined
         ? resolveCatalogModel(models, target)
         : undefined;
@@ -1736,7 +1745,7 @@ function ComposerFull({
         description: reason, title: [row.title ?? row.label, reason].join('\n'),
       };
     });
-  }, [catalogModelOptions, modelProjection, models, selectionDefaultModel, normalizedServerDefaultModel, selectedProfileName, modelSelectionPosition, validateFile, providerGroupLabel, t]);
+  }, [catalogModelOptions, aliases, modelProjection, models, selectionDefaultModel, normalizedServerDefaultModel, selectedProfileName, modelSelectionPosition, validateFile, providerGroupLabel, t]);
   const selectedExecution = execution ?? boundExecution;
   const externalExecution = selectedExecution !== undefined && !isNativeExecutor(selectedExecution.executor);
   const executorId = externalExecution ? selectedExecution.executor : undefined;
@@ -1746,12 +1755,16 @@ function ComposerFull({
   const validatingModel = externalExecution
     ? (typeof selectedExecution.overrides?.model === 'string' ? selectedExecution.overrides.model : undefined)
     : normalizedModel || selectionDefaultModel || normalizedServerDefaultModel;
-  const modelRuleSource = projectedProfileModelRuleSource(modelProjection, models, validatingModel, selectedProfileName);
+  const validatingAlias = !externalExecution && validatingModel !== undefined
+    ? aliases.find((alias) => alias.name === validatingModel)
+    : undefined;
+  const resolvedValidatingModel = validatingAlias?.primary_model ?? validatingAlias?.targets[0]?.model ?? validatingModel;
+  const modelRuleSource = projectedProfileModelRuleSource(modelProjection, models, resolvedValidatingModel, selectedProfileName);
   const modelUnresolvedPending = validatingModel === undefined
     && (modelsQuery.isPending || frozenMenuQuery.isPending || normalizedServerDefaultModel === undefined);
   const modelDomainState = externalExecution
     ? 'allowed'
-    : projectedProfileModelState(modelProjection, models, validatingModel, modelSelectionPosition, {
+    : projectedProfileModelState(modelProjection, models, resolvedValidatingModel, modelSelectionPosition, {
         unresolvedPending: modelUnresolvedPending,
       });
   const invalidModelDomain = modelDomainState === 'blocked'
@@ -1835,8 +1848,8 @@ function ComposerFull({
     executorModelThinkingLevels,
     executorGlobalEfforts,
   );
-  const selectedModel = !externalExecution && validatingModel !== undefined
-    ? resolveCatalogModel(models, validatingModel)
+  const selectedModel = !externalExecution && resolvedValidatingModel !== undefined
+    ? resolveCatalogModel(models, resolvedValidatingModel)
     : undefined;
   // An override holding a bare alias (e.g. a profile-pinned k3-256k) displays
   // as the resolved catalog row, so the trigger names the serving provider's
@@ -3800,14 +3813,42 @@ function ComposerFull({
   };
 
   const activeBindingSetting = bindingSetting?.state === 'failed' ? undefined : bindingSetting;
+  const activeAlias = useMemo(() => {
+    if (externalExecution || aliases.length === 0) return undefined;
+    const candidate = activeBindingSetting?.model ?? normalizedModel;
+    if (candidate !== undefined) {
+      const hit = aliases.find((alias) => alias.name === candidate);
+      if (hit !== undefined) return hit;
+      if (resolveCatalogModel(models, candidate) !== undefined) return undefined;
+    }
+    if (modelBinding?.kind === 'alias') {
+      return aliases.find((alias) => alias.name === modelBinding.ref);
+    }
+    if (validatingModel !== undefined) {
+      return aliases.find((alias) => alias.name === validatingModel);
+    }
+    return undefined;
+  }, [externalExecution, aliases, activeBindingSetting?.model, normalizedModel, models, modelBinding, validatingModel]);
+  const activeAliasPrimaryTarget = activeAlias === undefined
+    ? undefined
+    : (activeAlias.targets.find((target) => target.model === activeAlias.primary_model) ?? activeAlias.targets[0]);
   const effectiveModel = activeBindingSetting?.model ?? validatingModel;
-  const statusModel = activeBindingSetting === undefined ? selectedModel : resolveCatalogModel(models, activeBindingSetting.model);
+  const statusModel = activeAliasPrimaryTarget !== undefined
+    ? resolveCatalogModel(models, activeAliasPrimaryTarget.model)
+    : activeBindingSetting === undefined
+      ? selectedModel
+      : resolveCatalogModel(models, activeBindingSetting.model);
   const statusEffort = activeBindingSetting?.thinking === null ? statusModel?.default_effort : activeBindingSetting?.thinking ?? effort;
-  // The status line names the model by its catalog display name (the inherit
-  // source and provider live in the picker and the tooltip).
+  // The status line names the model by its catalog display name (or `alias → primary`
+  // when following a virtual model alias).
+  const aliasPrimaryShort = activeAliasPrimaryTarget !== undefined
+    ? (activeAliasPrimaryTarget.display_name ?? statusModel?.display_name ?? stripModelProviderPrefix(activeAliasPrimaryTarget.model))
+    : undefined;
   const modelShortLabel =
-    statusModel?.display_name ??
-    (externalExecution ? effectiveModel : stripModelProviderPrefix(effectiveModel));
+    activeAlias !== undefined
+      ? (aliasPrimaryShort !== undefined && aliasPrimaryShort !== '' ? `${activeAlias.name} → ${aliasPrimaryShort}` : activeAlias.name)
+      : statusModel?.display_name ??
+        (externalExecution ? effectiveModel : stripModelProviderPrefix(effectiveModel));
   // The queued switch names its target the same way the picker does.
   const pendingSwitchChange = pendingModelSwitch === undefined ? undefined : pendingModelSwitchChange({
     ...pendingModelSwitch,
@@ -4005,6 +4046,8 @@ function ComposerFull({
           profiles={agentProfilesQuery.data?.items ?? []}
           nativeLabel={t('composer.agentDefaultName')}
           models={models}
+          aliases={aliases}
+          modelBinding={modelBinding}
           modelOptions={modelOptions}
           currentModel={activeBindingSetting?.model ?? (externalExecution ? validatingModel : normalizedModel)}
           effectiveModel={effectiveModel}
@@ -4016,7 +4059,9 @@ function ComposerFull({
           efforts={externalExecution ? executorEfforts : modelThinkingEffortsForDisplay(statusModel?.support_efforts ?? efforts, statusModel !== undefined && catalogModelSupportsEffort(statusModel, 'off'))}
           onChangeModel={(next) => {
             if (externalExecution) return writeExecutorModel(next);
-            const state = projectedProfileModelState(modelProjection, models, next ?? selectionDefaultModel ?? serverDefaultModel, modelSelectionPosition);
+            const candidate = next ?? selectionDefaultModel ?? serverDefaultModel;
+            const resolvedForProjection = aliases.find((alias) => alias.name === candidate)?.primary_model ?? candidate;
+            const state = projectedProfileModelState(modelProjection, models, resolvedForProjection, modelSelectionPosition);
             if (state === 'blocked') {
               pushToast({ tone: 'error', text: t('selection.modelMenuBlocked', { source: modelRuleSource }) });
               return false;
@@ -4115,7 +4160,10 @@ function ComposerFull({
       ) : (
         <ModelChip
           modelOptions={externalExecution ? executorModelOptions : modelOptions}
-          hasCatalog={externalExecution ? executorModelWritable : engine === undefined && models.length > 0}
+          models={models}
+          activeAlias={activeAlias}
+          modelBinding={modelBinding}
+          hasCatalog={externalExecution ? executorModelWritable : engine === undefined && (models.length > 0 || aliases.length > 0)}
           engineLabel={externalExecution && !executorModelWritable ? engineLabel(executorId!, executorId!, executorCatalog) : engine?.label}
           executorLabel={externalExecution ? engineLabel(executorId!, executorId!, executorCatalog) : undefined}
           openSignal={modelMenuSignal}
@@ -4127,7 +4175,9 @@ function ComposerFull({
           disabled={!isMain && disabled}
           onChangeModel={(next) => {
             if (externalExecution) return writeExecutorModel(next);
-            const state = projectedProfileModelState(modelProjection, models, next ?? selectionDefaultModel ?? serverDefaultModel, modelSelectionPosition);
+            const candidate = next ?? selectionDefaultModel ?? serverDefaultModel;
+            const resolvedForProjection = aliases.find((alias) => alias.name === candidate)?.primary_model ?? candidate;
+            const state = projectedProfileModelState(modelProjection, models, resolvedForProjection, modelSelectionPosition);
             if (state === 'blocked') {
               pushToast({ tone: 'error', text: t('selection.modelMenuBlocked', { source: modelRuleSource }) });
               return false;

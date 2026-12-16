@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Link } from 'react-router-dom';
 
-import type { ProviderCatalogItem } from '@kiki/protocol';
+import type { ModelAliasCatalogItem, ProviderCatalogItem } from '@kiki/protocol';
 import type { OAuthMethodStatus } from '@kiki/klient';
 import { isDecisionConnection, type AiSettingsTab } from '@kiki/session-core/settings';
 import { errorText } from '@kiki/session-core/i18n';
@@ -76,8 +77,10 @@ export function DefaultModelBar({ tab: _tab }: { tab?: AiSettingsTab } = {}) {
   }, [providersLoading]);
 
   const models = modelsQuery.data?.items ?? [];
+  const aliases: readonly ModelAliasCatalogItem[] = modelsQuery.data?.aliases ?? [];
   const config = configQuery.data;
   const defaultModel = config?.default_model ?? '';
+  const currentAlias = aliases.find((alias) => alias.name === defaultModel);
   const current = models.find((item) => item.id === defaultModel);
   const methods = methodsQuery.data ?? [];
 
@@ -92,11 +95,17 @@ export function DefaultModelBar({ tab: _tab }: { tab?: AiSettingsTab } = {}) {
   );
 
   const pick = async (modelId: string) => {
+    const alias = aliases.find((candidate) => candidate.name === modelId);
     const item = models.find((candidate) => candidate.id === modelId);
-    if (item === undefined) return;
+    if (alias === undefined && item === undefined) return;
     setBusy(true);
     setFeedback(null);
-    const selection = selectGlobalDefaultModel(client, queryClient, item);
+    const primaryProvider = alias !== undefined
+      ? (alias.targets.find((target) => target.model === alias.primary_model)?.provider_id ?? alias.targets[0]?.provider_id)
+      : item!.provider_id;
+    const selection = selectGlobalDefaultModel(client, queryClient, alias !== undefined
+      ? { id: alias.name, provider_id: primaryProvider, isAlias: true }
+      : item!);
     try {
       if (await selection.completed) ping();
     } catch (error) {
@@ -108,11 +117,18 @@ export function DefaultModelBar({ tab: _tab }: { tab?: AiSettingsTab } = {}) {
 
   const providersLoaded = providersQuery.isSuccess;
   const emptyConnections = providersLoaded && chatConnections.length === 0 && models.length === 0;
-  const modelLabel = current !== undefined
-    ? (current.display_name ?? current.id)
-    : defaultModel !== ''
-      ? defaultModel
-      : t('common.defaultUnknown');
+  const aliasPrimaryTarget = currentAlias === undefined
+    ? undefined
+    : (currentAlias.targets.find((target) => target.model === currentAlias.primary_model) ?? currentAlias.targets[0]);
+  const modelLabel = currentAlias !== undefined
+    ? (aliasPrimaryTarget !== undefined
+        ? `${currentAlias.name} → ${aliasPrimaryTarget.display_name ?? aliasPrimaryTarget.model}`
+        : currentAlias.name)
+    : current !== undefined
+      ? (current.display_name ?? current.id)
+      : defaultModel !== ''
+        ? defaultModel
+        : t('common.defaultUnknown');
   const defaultSentence = t('st.ai.status.default', { model: modelLabel });
   const comma = locale.startsWith('zh') ? '，' : ', ';
   const countLine = providersLoaded && chatConnections.length > 0
@@ -138,13 +154,21 @@ export function DefaultModelBar({ tab: _tab }: { tab?: AiSettingsTab } = {}) {
             </p>
             <div className="flex shrink-0 items-center gap-2">
               <SavedTick show={tick} />
+              <Link
+                to="/settings/ai?tab=defaults#st-card-model-aliases"
+                data-default-model-aliases-link
+                className={`inline-flex min-h-7 items-center px-1 pointer-coarse:min-h-11 ${TEXT_BUTTON}`}
+              >
+                {t('st.modelAliases.manageLink')}
+              </Link>
               <ModelPicker
                 id="st-default-model"
                 models={models}
+                aliases={aliases}
                 value={defaultModel}
                 allowCustomValue={false}
                 missing={false}
-                disabled={busy || models.length === 0}
+                disabled={busy || (models.length === 0 && aliases.length === 0)}
                 onChange={(value) => { void pick(value); }}
                 ariaLabel={`${t('st.decision.change')} · ${defaultSentence}`}
                 searchPlaceholder={t('st.models.searchPlaceholder')}

@@ -14,7 +14,7 @@ const selections = new WeakMap<QueryClient, SelectionQueue>();
 export function selectGlobalDefaultModel(
   client: DefaultModelClient,
   queryClient: QueryClient,
-  model: { id: string; provider_id: string },
+  model: { id: string; provider_id?: string; isAlias?: boolean },
 ) {
   const identity = Symbol();
   let queue = selections.get(queryClient);
@@ -38,11 +38,13 @@ export function selectGlobalDefaultModel(
   const completed = owner.tail.then(async () => {
     if (!isCurrent()) return false;
     try {
-      await client.setDefaultModel(model.id);
+      if (model.isAlias !== true) {
+        await client.setDefaultModel(model.id);
+      }
       // Carry the model with its provider when publishing the server's saved defaults.
       const config = await client.patchConfig({
         default_model: model.id,
-        default_provider: model.provider_id,
+        ...(model.provider_id !== undefined ? { default_provider: model.provider_id } : {}),
       });
       await publish(config);
       await queryClient.invalidateQueries({ queryKey: ['config'] });

@@ -2867,6 +2867,7 @@ const SessionWorkspace = memo(function SessionWorkspace({
       const runningNow = canAbortActiveTurn(live);
       return {
         currentModel: resolvedBoundModelId,
+        currentModelBinding: live.session?.agent_config?.model_binding,
         carriedThinking,
         profileDefaultEffort: (toModel: string) => {
           if (models === undefined) return undefined;
@@ -3428,6 +3429,7 @@ const SessionWorkspace = memo(function SessionWorkspace({
       value === undefined ? undefined : resolveCatalogModel(modelsQuery.data?.items ?? [], value)?.id ?? value,
     [modelsQuery.data],
   );
+  const sessionModelBinding = state.session?.agent_config?.model_binding;
   const currentBoundModel = boundModelId;
   const openModelSwitchPanel = useCallback((toModel: string, explicitMode?: ModelSwitchMode) => {
     void openModelSwitchFlow(toModel, explicitMode);
@@ -3446,7 +3448,8 @@ const SessionWorkspace = memo(function SessionWorkspace({
       setModelSwitchMode(undefined);
       return;
     }
-    const target = canonicalModel(model);
+    const isTargetAlias = (modelsQuery.data?.aliases ?? []).some((alias) => alias.name === model);
+    const target = isTargetAlias ? model : canonicalModel(model);
     if (target === undefined) {
       setModelOverride(undefined);
       setModelChoice(undefined);
@@ -3457,7 +3460,12 @@ const SessionWorkspace = memo(function SessionWorkspace({
     // The bound model is still the model the user chose. Dropping it here left
     // modelTouched false, so a same-executor switch onto a profile with no pin
     // omitted it from the send while the composer kept showing it.
-    const selectsBoundModel = target === currentBoundModel && pendingProfile === undefined && !executionPending;
+    const currentlyAlias = sessionModelBinding?.kind === 'alias';
+    const selectsBoundModel = pendingProfile === undefined && !executionPending && (
+      currentlyAlias
+        ? (isTargetAlias && target === sessionModelBinding.ref)
+        : (!isTargetAlias && target === currentBoundModel)
+    );
     if (
       selectsBoundModel ||
       harness !== undefined ||
@@ -3474,7 +3482,7 @@ const SessionWorkspace = memo(function SessionWorkspace({
     }
     openModelSwitchPanel(target);
     return 'deferred' as const;
-  }, [canonicalModel, currentBoundModel, executionPending, harness, openModelSwitchPanel, pendingProfile, sessionModel, state.blocks, state.hasMoreHistory, state.loaded, state.thinkingEffort]);
+  }, [canonicalModel, currentBoundModel, executionPending, harness, modelsQuery.data?.aliases, openModelSwitchPanel, pendingProfile, sessionModel, sessionModelBinding, state.blocks, state.hasMoreHistory, state.loaded, state.thinkingEffort]);
   const persistModeChange = useCallback((
     patch: { permission_mode?: PermissionMode; plan_mode?: boolean; plan_gate?: PromptPlanGate },
     onFailure: () => void,
@@ -3546,8 +3554,10 @@ const SessionWorkspace = memo(function SessionWorkspace({
       setEffortTouched(true);
       return;
     }
-    void applyMainEffortSetting(modelSwitches.dependency?.input.model ?? currentBoundModel, effort);
-  }, [applyMainEffortSetting, currentBoundModel, executionPending, harness, hasUncommittedModelOverride, initialBindingPending, modelSwitches.dependency, pendingProfile, sessionModel, state.blocks, state.hasMoreHistory, state.loaded, state.thinkingEffort]);
+    const effortTargetModel = modelSwitches.dependency?.input.model
+      ?? (sessionModelBinding?.kind === 'alias' ? sessionModelBinding.ref : currentBoundModel);
+    void applyMainEffortSetting(effortTargetModel, effort);
+  }, [applyMainEffortSetting, currentBoundModel, executionPending, harness, hasUncommittedModelOverride, initialBindingPending, modelSwitches.dependency, pendingProfile, sessionModel, sessionModelBinding, state.blocks, state.hasMoreHistory, state.loaded, state.thinkingEffort]);
   // Applying an incoming binding's pins is that binding taking ownership, not
   // the user moving a control, so both flags drop together. Kept as one helper
   // because the two flags are only ever cleared as a pair.
@@ -5665,6 +5675,7 @@ boundExecution,
             disabledPlaceholder={queueEdit?.loading ? t('preview.loading') : undefined}
             busyPlaceholder={state.resyncing || state.resyncFailed ? t('sv.sendPaused') : undefined}
             model={composerSelection.modelOverride}
+            modelBinding={sessionModelBinding}
             defaultModel={sessionModel}
             serverDefaultModel={inheritedDefault}
             modelSource={modelSource}

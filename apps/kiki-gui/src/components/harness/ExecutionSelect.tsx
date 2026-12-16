@@ -14,6 +14,8 @@ import { Link } from 'react-router-dom';
 import type {
   ExecutorCatalogItem,
   ExecutorModelCatalogResponse,
+  ModelAliasCatalogItem,
+  ModelBinding,
   ModelCatalogItem,
   NamedAgentProfile,
 } from '@kiki/protocol';
@@ -51,10 +53,11 @@ import {
   STATUS_SEGMENT_SET,
   useComposerPanelAnchor,
 } from '../ComposerControls';
+import { ComposerAliasActions } from '../ComposerAliasActions';
 import { ModelPicker } from '../ModelPicker';
 import { type SearchableSelectOption } from '../SearchableSelect';
 import { SelectRowCheck } from '../select/selectPrimitives';
-import { useProviderGroupLabel } from '../modelSelectOptions';
+import { buildAliasModelOptions, useProviderGroupLabel } from '../modelSelectOptions';
 import { Icon } from '../icons';
 import { formatThinkingEffortWord } from '../../lib/thinkingEffort';
 
@@ -91,6 +94,8 @@ export interface ExecutionSelectProps {
   readonly profiles: readonly NamedAgentProfile[];
   readonly nativeLabel: string;
   readonly models?: readonly ModelCatalogItem[];
+  readonly aliases?: readonly ModelAliasCatalogItem[];
+  readonly modelBinding?: ModelBinding;
   readonly modelOptions?: readonly SearchableSelectOption[];
   readonly currentModel?: string;
   readonly effectiveModel?: string;
@@ -127,6 +132,8 @@ export function ExecutionSelect({
   profiles: _profiles,
   nativeLabel,
   models = [],
+  aliases = [],
+  modelBinding,
   modelOptions = [],
   currentModel,
   effectiveModel,
@@ -257,15 +264,46 @@ export function ExecutionSelect({
     return [engineLabel, statusLine, switchLine].filter(Boolean).join(' · ') || undefined;
   }, [isNative, executorCapabilities, t, statusLine, engineLabel]);
 
+  const activeAlias = useMemo(() => {
+    if (!isNative || aliases.length === 0) return undefined;
+    if (currentModel !== undefined) {
+      const fromCurrent = aliases.find((alias) => alias.name === currentModel);
+      if (fromCurrent !== undefined) return fromCurrent;
+      if (resolveCatalogModel(models, currentModel) !== undefined) return undefined;
+    }
+    if (modelBinding?.kind === 'alias') {
+      return aliases.find((alias) => alias.name === modelBinding.ref);
+    }
+    if (effectiveModel !== undefined) {
+      return aliases.find((alias) => alias.name === effectiveModel);
+    }
+    return undefined;
+  }, [isNative, aliases, currentModel, models, modelBinding, effectiveModel]);
+
+  const activeAliasPrimaryTarget = useMemo(() => {
+    if (activeAlias === undefined) return undefined;
+    return activeAlias.targets.find((target) => target.model === activeAlias.primary_model) ?? activeAlias.targets[0];
+  }, [activeAlias]);
+
   const resolvedCurrentModel = useMemo(() => {
     if (!isNative) return undefined;
+    if (activeAliasPrimaryTarget !== undefined) {
+      return resolveCatalogModel(models ?? [], activeAliasPrimaryTarget.model);
+    }
     const targetId = currentModel ?? effectiveModel ?? boundModel;
     return targetId ? resolveCatalogModel(models ?? [], targetId) : undefined;
-  }, [isNative, currentModel, effectiveModel, boundModel, models]);
+  }, [isNative, activeAliasPrimaryTarget, currentModel, effectiveModel, boundModel, models]);
   const resolvedDefaultModel = defaultModel === undefined ? undefined : resolveCatalogModel(models, defaultModel);
 
   const displayEfforts = useMemo((): readonly string[] => {
     if (isNative) {
+      if (activeAlias !== undefined) {
+        const aliasEfforts = activeAliasPrimaryTarget?.support_efforts ?? resolvedCurrentModel?.support_efforts ?? efforts;
+        return modelThinkingEffortsForDisplay(
+          aliasEfforts,
+          resolvedCurrentModel !== undefined && catalogModelSupportsEffort(resolvedCurrentModel, 'off'),
+        );
+      }
       return resolvedCurrentModel === undefined
         ? sortThinkingEffortsForDisplay(efforts ?? [])
         : modelThinkingEffortsForDisplay(
@@ -274,7 +312,7 @@ export function ExecutionSelect({
         );
     }
     return executorEffortLevels;
-  }, [isNative, resolvedCurrentModel, efforts, executorEffortLevels]);
+  }, [isNative, activeAlias, activeAliasPrimaryTarget, resolvedCurrentModel, efforts, executorEffortLevels]);
 
   const supportsEffort = isNative
     ? displayEfforts.length > 0
@@ -282,6 +320,17 @@ export function ExecutionSelect({
 
   const boundEffort = isNative ? currentEffort : (choice.overrides?.thinking ?? undefined);
   const activeEffort = pickedEffort !== undefined ? (pickedEffort ?? undefined) : (boundEffort || undefined);
+  const isFollowingTargetEffort = isNative && activeAlias !== undefined && (
+    modelBinding?.kind === 'alias' && modelBinding.ref === activeAlias.name
+      ? modelBinding.effort_source !== 'explicit' && pickedEffort === undefined
+      : activeEffort === undefined
+  );
+  const aliasTargetEffectiveEffort = activeAlias === undefined
+    ? undefined
+    : (activeAliasPrimaryTarget?.effective_effort
+        ?? activeAlias.effective_effort
+        ?? activeAliasPrimaryTarget?.thinking_effort
+        ?? resolvedCurrentModel?.default_effort);
 
   const switchControl = executorCapabilities?.controls?.model_switch;
   const supportsModelOverride = isNative || (switchControl && switchControl.kind !== 'unavailable');
@@ -391,8 +440,10 @@ export function ExecutionSelect({
   const pickerValue = isExternalClient
     ? `__ext__:${choice.external_connection_id}`
     : isNative
-      ? (currentModel === undefined && boundModel === undefined && modelSource !== 'override'
-        ? '' : resolvedCurrentModel?.id ?? currentModel ?? effectiveModel ?? boundModel ?? '')
+      ? (activeAlias !== undefined
+        ? activeAlias.name
+        : currentModel === undefined && boundModel === undefined && modelSource !== 'override'
+          ? '' : resolvedCurrentModel?.id ?? currentModel ?? effectiveModel ?? boundModel ?? '')
       : (typeof choice.overrides?.model === 'string' ? choice.overrides.model : '');
 
   const pickerOptions = useMemo<readonly SearchableSelectOption[]>(() => {
@@ -411,6 +462,17 @@ export function ExecutionSelect({
     if (isNative) {
       const optionByValue = new Map<string, SearchableSelectOption>();
       for (const option of modelOptions ?? []) optionByValue.set(option.value, option);
+      const aliasRows = buildAliasModelOptions(aliases, models, t, {
+        groupLabel: providerGroupLabel,
+        currentId: activeAlias?.name ?? boundModel,
+      }).map((opt): SearchableSelectOption => ({
+        ...opt,
+        dataAttrs: {
+          'data-menu-row': '',
+          'data-execution-model': opt.value,
+          ...opt.dataAttrs,
+        },
+      }));
       const nativeRows = (models ?? []).map((m): SearchableSelectOption => {
         const opt = optionByValue.get(m.id);
         const modelLabel = m.display_name ?? m.id;
@@ -433,7 +495,7 @@ export function ExecutionSelect({
           },
         };
       });
-      return [defaultRow, ...nativeRows];
+      return [defaultRow, ...aliasRows, ...nativeRows];
     }
     const externalRows: SearchableSelectOption[] = executorReportedModels.map((val) => ({
       value: val,
@@ -467,6 +529,9 @@ export function ExecutionSelect({
     isNative,
     defaultModel,
     resolvedDefaultModel,
+    aliases,
+    activeAlias?.name,
+    boundModel,
     models,
     modelOptions,
     providerGroupLabel,
@@ -475,13 +540,29 @@ export function ExecutionSelect({
     executorCapabilities?.models.kind,
   ]);
 
-  // Format trigger label: Model · Effort
+  // Format trigger label: Model · Effort (or alias → primary · Effort)
   const triggerLabel = useMemo(() => {
     if (choice.external_connection_id !== undefined) {
       return choice.external_connection_name ?? t('st.section.connectionServices');
     }
-    const localizedEffort = activeEffort ? formatThinkingEffortWord(activeEffort, t) : undefined;
+    const effectiveDisplayEffort = isFollowingTargetEffort
+      ? (aliasTargetEffectiveEffort ?? activeEffort)
+      : activeEffort;
+    const localizedEffort = effectiveDisplayEffort ? formatThinkingEffortWord(effectiveDisplayEffort, t) : undefined;
     if (isNative) {
+      if (activeAlias !== undefined) {
+        const rawPrimary = activeAliasPrimaryTarget?.display_name
+          ?? resolvedCurrentModel?.display_name
+          ?? activeAliasPrimaryTarget?.model
+          ?? activeAlias.primary_model;
+        const primaryShort = rawPrimary !== undefined && rawPrimary.includes('/')
+          ? (rawPrimary.split('/').pop() || rawPrimary)
+          : rawPrimary;
+        const aliasHead = primaryShort !== undefined && primaryShort !== ''
+          ? `${activeAlias.name} → ${primaryShort}`
+          : activeAlias.name;
+        return [aliasHead, localizedEffort].filter(Boolean).join(' · ');
+      }
       const fallbackModel = noModelConnected ? t('new.modelChip.none') : t('composer.execution.defaultModelOption');
       const rawModel = currentModel
         ? (resolveCatalogModel(models ?? [], currentModel)?.display_name ?? modelShortLabel ?? currentModel)
@@ -496,7 +577,7 @@ export function ExecutionSelect({
       return parts.join(' · ');
     }
     return t('composer.engineModelFollow');
-  }, [choice, isNative, currentModel, models, effectiveModel, modelShortLabel, activeEffort, noModelConnected, t]);
+  }, [choice, isNative, activeAlias, activeAliasPrimaryTarget, resolvedCurrentModel, isFollowingTargetEffort, aliasTargetEffectiveEffort, currentModel, models, effectiveModel, modelShortLabel, activeEffort, noModelConnected, t]);
 
   const triggerTitle = [
     pending
@@ -507,7 +588,15 @@ export function ExecutionSelect({
     domainNote,
   ].filter(Boolean).join('\n');
 
-  const panelHeader = (!isNative && (onRefreshExecutorModels !== undefined || statusLine !== undefined)) ? (
+  const panelHeader = (isNative && activeAlias !== undefined) ? (
+    <ComposerAliasActions
+      alias={activeAlias}
+      models={models}
+      disabled={disabled}
+      onPinTarget={(concreteModelId) => commitNativeModel(concreteModelId)}
+      onAfterAction={requestClose}
+    />
+  ) : (!isNative && (onRefreshExecutorModels !== undefined || statusLine !== undefined)) ? (
     <div>
       {onRefreshExecutorModels !== undefined ? (
         <div className="flex shrink-0 items-center justify-between border-b border-hairline px-3 py-1.5">
@@ -613,18 +702,27 @@ export function ExecutionSelect({
             <button
               type="button"
               role="radio"
-              aria-checked={!activeEffort}
+              aria-checked={activeAlias !== undefined ? isFollowingTargetEffort : !activeEffort}
               data-effort=""
               data-execution-effort=""
+              data-alias-follow-target={activeAlias !== undefined ? '' : undefined}
               onClick={() => { handleSelectEffort(undefined); }}
               className={`rounded px-2 py-0.5 text-[11.5px] transition-colors focus-visible:ring-2 focus-visible:ring-selected-ink/40 focus-visible:outline-none ${
-                !activeEffort ? EFFORT_SELECTED_CLASS : EFFORT_IDLE_CLASS
+                (activeAlias !== undefined ? isFollowingTargetEffort : !activeEffort)
+                  ? EFFORT_SELECTED_CLASS
+                  : EFFORT_IDLE_CLASS
               }`}
             >
-              {t('composer.execution.defaultEffort')}
+              {activeAlias !== undefined
+                ? aliasTargetEffectiveEffort !== undefined
+                  ? t('composer.alias.followTargetWithEffort', { effort: formatThinkingEffortWord(aliasTargetEffectiveEffort, t) })
+                  : t('composer.alias.followTarget')
+                : t('composer.execution.defaultEffort')}
             </button>
             {displayEfforts.map((level) => {
-              const isLevelActive = activeEffort === level;
+              const isLevelActive = activeAlias !== undefined
+                ? (!isFollowingTargetEffort && activeEffort === level)
+                : activeEffort === level;
               return (
                 <button
                   key={level}
@@ -653,7 +751,13 @@ export function ExecutionSelect({
         rootClassName="relative flex min-w-0 max-w-full"
         options={pickerOptions}
         groupSidebar={isNative}
-        initialGroup={resolvedCurrentModel?.provider_id ? providerGroupLabel(resolvedCurrentModel.provider_id) : undefined}
+        initialGroup={
+          activeAlias !== undefined
+            ? t('composer.alias.group')
+            : resolvedCurrentModel?.provider_id
+              ? providerGroupLabel(resolvedCurrentModel.provider_id)
+              : undefined
+        }
         recentValues={isNative ? memory.recent.slice(0, memory.limit) : undefined}
         recentLabel={t('modelPicker.recent')}
         value={pickerValue}

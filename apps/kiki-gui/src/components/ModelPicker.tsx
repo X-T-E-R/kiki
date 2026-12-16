@@ -9,22 +9,24 @@
  */
 
 import { useCallback, useMemo, type ReactNode } from 'react';
-import type { ModelCatalogItem } from '@kiki/protocol';
+import type { ModelAliasCatalogItem, ModelCatalogItem } from '@kiki/protocol';
 
 import { useI18n } from '../i18n';
-import { buildCatalogModelOptions, useProviderGroupLabel } from './modelSelectOptions';
+import { buildAliasModelOptions, buildCatalogModelOptions, useProviderGroupLabel } from './modelSelectOptions';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
 import { FORM_SELECT_TRIGGER } from './settings/SettingsPrimitives';
 
 type Translate = ReturnType<typeof useI18n>['t'];
 
 const EMPTY_CATALOG_MODELS: readonly ModelCatalogItem[] = [];
+const EMPTY_CATALOG_ALIASES: readonly ModelAliasCatalogItem[] = [];
 const EMPTY_SELECT_OPTIONS: readonly SearchableSelectOption[] = [];
 
 export function buildModelPickerOptions(
   models: readonly ModelCatalogItem[],
   t: Translate,
   {
+    aliases = EMPTY_CATALOG_ALIASES,
     allowInherit = false,
     unsetLabel,
     unsetDescription,
@@ -34,6 +36,7 @@ export function buildModelPickerOptions(
     currentId,
     preserveValues = [],
   }: {
+    readonly aliases?: readonly ModelAliasCatalogItem[];
     readonly allowInherit?: boolean;
     readonly unsetLabel?: string;
     readonly unsetDescription?: string;
@@ -44,8 +47,12 @@ export function buildModelPickerOptions(
     readonly preserveValues?: readonly string[];
   } = {},
 ): SearchableSelectOption[] {
+  const aliasOptions = buildAliasModelOptions(aliases, models, t, { groupLabel, currentId });
   const catalogOptions = buildCatalogModelOptions(models, t, { groupLabel, currentId });
-  const known = new Set<string>(catalogOptions.map((option) => option.value));
+  const known = new Set<string>([
+    ...aliasOptions.map((option) => option.value),
+    ...catalogOptions.map((option) => option.value),
+  ]);
   if (unsetLabel !== undefined) known.add('');
   if (allowInherit) known.add('inherit');
 
@@ -77,6 +84,7 @@ export function buildModelPickerOptions(
       description: t('st.namedAgents.followCallerModelHint'),
     }] : []),
     ...missingOptions,
+    ...aliasOptions,
     ...catalogOptions,
   ];
 }
@@ -84,6 +92,7 @@ export function buildModelPickerOptions(
 export interface ModelPickerBaseProps {
   readonly id?: string;
   readonly models?: readonly ModelCatalogItem[];
+  readonly aliases?: readonly ModelAliasCatalogItem[];
   /** Explicit option rows when a surface augments or replaces the catalog list (e.g. composer projections, external engines, or hybrid decision sources). */
   readonly options?: readonly SearchableSelectOption[];
   readonly allowInherit?: boolean;
@@ -154,6 +163,7 @@ export function ModelPicker(props: ModelPickerProps) {
   const {
     id,
     models = EMPTY_CATALOG_MODELS,
+    aliases = EMPTY_CATALOG_ALIASES,
     options: explicitOptions,
     allowInherit = false,
     allowCustomValue = true,
@@ -202,6 +212,13 @@ export function ModelPicker(props: ModelPickerProps) {
     [isMultiple, props.value, props.values],
   );
 
+  const aliasOptions = useMemo(
+    () => (explicitOptions !== undefined
+      ? EMPTY_SELECT_OPTIONS
+      : buildAliasModelOptions(aliases, models, t, { groupLabel, currentId })),
+    [explicitOptions, aliases, models, t, groupLabel, currentId],
+  );
+
   const catalogOptions = useMemo(
     () => (explicitOptions !== undefined
       ? EMPTY_SELECT_OPTIONS
@@ -210,8 +227,13 @@ export function ModelPicker(props: ModelPickerProps) {
   );
 
   const catalogKnownIds = useMemo(
-    () => (explicitOptions !== undefined ? undefined : new Set(catalogOptions.map((option) => option.value))),
-    [explicitOptions, catalogOptions],
+    () => (explicitOptions !== undefined
+      ? undefined
+      : new Set([
+          ...aliasOptions.map((option) => option.value),
+          ...catalogOptions.map((option) => option.value),
+        ])),
+    [explicitOptions, aliasOptions, catalogOptions],
   );
 
   const options = useMemo(() => {
@@ -234,7 +256,7 @@ export function ModelPicker(props: ModelPickerProps) {
       });
     }
 
-    if (unsetLabel === undefined && !allowInherit && missingOptions.length === 0) {
+    if (unsetLabel === undefined && !allowInherit && missingOptions.length === 0 && aliasOptions.length === 0) {
       return catalogOptions;
     }
 
@@ -252,15 +274,16 @@ export function ModelPicker(props: ModelPickerProps) {
         description: t('st.namedAgents.followCallerModelHint'),
       }] : []),
       ...missingOptions,
+      ...aliasOptions,
       ...catalogOptions,
     ];
-  }, [explicitOptions, catalogOptions, catalogKnownIds, t, allowInherit, unsetLabel, unsetDescription, unsetGroup, unsetKeywords, preserveValues]);
+  }, [explicitOptions, aliasOptions, catalogOptions, catalogKnownIds, t, allowInherit, unsetLabel, unsetDescription, unsetGroup, unsetKeywords, preserveValues]);
 
   const hasMissingSelection = useMemo(() => {
     if (missing !== undefined) return missing;
-    if (explicitOptions !== undefined || models.length === 0 || catalogKnownIds === undefined) return false;
+    if (explicitOptions !== undefined || (models.length === 0 && aliases.length === 0) || catalogKnownIds === undefined) return false;
     return preserveValues.some((val) => val !== '' && val !== 'inherit' && !catalogKnownIds.has(val));
-  }, [missing, explicitOptions, models.length, catalogKnownIds, preserveValues]);
+  }, [missing, explicitOptions, models.length, aliases.length, catalogKnownIds, preserveValues]);
 
   const resolvedSuffix = triggerSuffix ?? (
     hasMissingSelection

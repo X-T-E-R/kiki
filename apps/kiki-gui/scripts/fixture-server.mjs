@@ -868,6 +868,8 @@ class FixtureServer {
     this.nbSearchCredentials = new Map();
     this.providers = [];
     this.models = [];
+    this.modelAliases = [];
+    this.modelRoutingScripts = [];
     this.modelsDeclared = false;
     this.auth = null;
     this.sessions = new Map();
@@ -951,6 +953,8 @@ class FixtureServer {
     this.forceHookConsentRefusal = false;
     this.providers = structuredClone(data.providers ?? []);
     this.models = structuredClone(data.models ?? []).map(normalizeFixtureModel);
+    this.modelAliases = structuredClone(data.modelAliases ?? []);
+    this.modelRoutingScripts = structuredClone(data.modelRoutingScripts ?? []);
     // A scenario that declares `models: []` means an unconfigured server, not
     // "unset" — without this the /models fallback below makes an empty catalog
     // unrepresentable (first-run guidance can never be exercised).
@@ -4100,6 +4104,131 @@ class FixtureServer {
           { id: 'kimi-code/k3', provider_id: 'kimi-code', remote_id: 'k3', display_name: 'K3', max_context_size: 262144, support_efforts: ['low', 'high'], default_effort: 'high' },
         ],
       });
+    }
+    if (path === '/model-aliases') {
+      if (method === 'GET') {
+        return this.envelope(res, { items: structuredClone(this.modelAliases) });
+      }
+      if (method === 'POST' && body !== undefined) {
+        const targets = (body.targets ?? []).map((entry) => {
+          const catalog = this.models.find((m) => m.id === entry.model);
+          return {
+            model: entry.model,
+            thinking_effort: entry.thinking_effort,
+            provider_id: catalog?.provider_id,
+            display_name: catalog?.display_name ?? entry.model,
+            max_context_size: catalog?.max_context_size,
+            capabilities: catalog?.capabilities,
+            support_efforts: catalog?.support_efforts,
+            default_effort: catalog?.default_effort,
+            effective_effort: entry.thinking_effort ?? catalog?.default_effort,
+            resolved: catalog !== undefined,
+          };
+        });
+        const created = {
+          name: body.name,
+          display_name: body.display_name,
+          targets,
+          primary_model: targets[0]?.model,
+          strategy: body.strategy ?? 'off',
+          script: body.script,
+          switch_mode: body.switch_mode,
+          overflow_mode: body.overflow_mode,
+          effort_mismatch: body.effort_mismatch,
+          revision: `rev-${Date.now()}`,
+        };
+        this.modelAliases = [...this.modelAliases.filter((a) => a.name !== created.name), created];
+        return this.envelope(res, structuredClone(created));
+      }
+    }
+    const aliasMatch = /^\/model-aliases\/([^/]+)$/.exec(path);
+    if (aliasMatch !== null) {
+      const aliasName = decodeURIComponent(aliasMatch[1]);
+      const existing = this.modelAliases.find((a) => a.name === aliasName);
+      if (method === 'GET') {
+        if (existing === undefined) return this.envelope(res, null, 40401, 'model_alias.not_found');
+        return this.envelope(res, structuredClone(existing));
+      }
+      if (method === 'PATCH' && body !== undefined) {
+        if (existing === undefined) return this.envelope(res, null, 40401, 'model_alias.not_found');
+        let targets = existing.targets;
+        if (Array.isArray(body.targets)) {
+          targets = body.targets.map((entry) => {
+            const catalog = this.models.find((m) => m.id === entry.model);
+            return {
+              model: entry.model,
+              thinking_effort: entry.thinking_effort,
+              provider_id: catalog?.provider_id,
+              display_name: catalog?.display_name ?? entry.model,
+              max_context_size: catalog?.max_context_size,
+              capabilities: catalog?.capabilities,
+              support_efforts: catalog?.support_efforts,
+              default_effort: catalog?.default_effort,
+              effective_effort: entry.thinking_effort ?? catalog?.default_effort,
+              resolved: catalog !== undefined,
+            };
+          });
+        } else if (typeof body.primary_model === 'string') {
+          const picked = targets.find((t) => t.model === body.primary_model);
+          if (picked !== undefined) {
+            targets = [picked, ...targets.filter((t) => t.model !== body.primary_model)];
+          }
+        }
+        const updated = {
+          ...existing,
+          targets,
+          primary_model: targets[0]?.model,
+          ...(body.strategy !== undefined ? { strategy: body.strategy } : {}),
+          ...(body.script !== undefined ? { script: body.script ?? undefined } : {}),
+          ...(body.switch_mode !== undefined ? { switch_mode: body.switch_mode ?? undefined } : {}),
+          ...(body.overflow_mode !== undefined ? { overflow_mode: body.overflow_mode ?? undefined } : {}),
+          ...(body.effort_mismatch !== undefined ? { effort_mismatch: body.effort_mismatch ?? undefined } : {}),
+          revision: `rev-${Date.now()}`,
+        };
+        this.modelAliases = this.modelAliases.map((a) => (a.name === aliasName ? updated : a));
+        return this.envelope(res, structuredClone(updated));
+      }
+      if (method === 'DELETE') {
+        this.modelAliases = this.modelAliases.filter((a) => a.name !== aliasName);
+        return this.envelope(res, { name: aliasName, deleted: true });
+      }
+    }
+    if (path === '/model-routing-scripts') {
+      if (method === 'GET') {
+        return this.envelope(res, { items: structuredClone(this.modelRoutingScripts) });
+      }
+      if (method === 'POST' && body !== undefined) {
+        const created = {
+          id: body.id,
+          command: body.command ?? '',
+          args: body.args,
+          cwd: body.cwd,
+          timeout_ms: body.timeout_ms,
+          env: body.env,
+          revision: `srev-${Date.now()}`,
+        };
+        this.modelRoutingScripts = [...this.modelRoutingScripts.filter((s) => s.id !== created.id), created];
+        return this.envelope(res, structuredClone(created));
+      }
+    }
+    const routingScriptMatch = /^\/model-routing-scripts\/([^/]+)$/.exec(path);
+    if (routingScriptMatch !== null) {
+      const scriptId = decodeURIComponent(routingScriptMatch[1]);
+      const existing = this.modelRoutingScripts.find((s) => s.id === scriptId);
+      if (method === 'GET') {
+        if (existing === undefined) return this.envelope(res, null, 40401, 'model_routing_script.not_found');
+        return this.envelope(res, structuredClone(existing));
+      }
+      if (method === 'PATCH' && body !== undefined) {
+        if (existing === undefined) return this.envelope(res, null, 40401, 'model_routing_script.not_found');
+        const updated = { ...existing, ...body, id: scriptId, revision: `srev-${Date.now()}` };
+        this.modelRoutingScripts = this.modelRoutingScripts.map((s) => (s.id === scriptId ? updated : s));
+        return this.envelope(res, structuredClone(updated));
+      }
+      if (method === 'DELETE') {
+        this.modelRoutingScripts = this.modelRoutingScripts.filter((s) => s.id !== scriptId);
+        return this.envelope(res, { id: scriptId, deleted: true });
+      }
     }
     const setDefaultModelMatch = /^\/models\/([^/]+):set_default$/.exec(path);
     if (setDefaultModelMatch !== null && method === 'POST') {

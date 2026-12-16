@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import type { ModelCatalogItem, ProviderCatalogItem } from '@kiki/protocol';
+import type { ModelAliasCatalogItem, ModelCatalogItem, ProviderCatalogItem } from '@kiki/protocol';
 import type { OAuthMethodStatus } from '@kiki/klient';
 import type { I18nKey } from '@kiki/session-core/i18n';
 import { formatTokens } from '@kiki/session-core/util';
@@ -68,6 +68,72 @@ interface CachedCatalogOptionsEntry {
 }
 
 const catalogOptionsCache = new WeakMap<readonly ModelCatalogItem[], CachedCatalogOptionsEntry[]>();
+
+/**
+ * Construct SearchableSelect options for virtual model aliases in a dedicated
+ * top-level Aliases group (never a synthetic provider).
+ */
+export function buildAliasModelOptions(
+  aliases: readonly ModelAliasCatalogItem[],
+  models: readonly ModelCatalogItem[],
+  t: Translate,
+  {
+    groupLabel = identityGroupLabel,
+    currentId,
+  }: {
+    readonly groupLabel?: (providerId: string) => string;
+    readonly currentId?: string;
+  } = {},
+): SearchableSelectOption[] {
+  if (aliases.length === 0) return [];
+  const modelById = new Map<string, ModelCatalogItem>();
+  for (const item of models) modelById.set(item.id, item);
+  const aliasGroup = t('composer.alias.group');
+  return aliases.map((alias) => {
+    const primaryTarget = alias.targets.find((target) => target.model === alias.primary_model) ?? alias.targets[0];
+    const primaryCatalog = primaryTarget !== undefined ? modelById.get(primaryTarget.model) : undefined;
+    const primaryName = primaryTarget?.display_name ?? primaryCatalog?.display_name ?? primaryTarget?.model ?? alias.primary_model;
+    const primaryProvider = primaryTarget?.provider_id ?? primaryCatalog?.provider_id;
+    const primaryLabel = primaryName !== undefined && primaryName !== ''
+      ? `${alias.name} → ${primaryName}`
+      : alias.name;
+    const hintParts: string[] = [];
+    if (primaryProvider !== undefined) hintParts.push(groupLabel(primaryProvider));
+    if (alias.strategy === 'script' && alias.script !== undefined) {
+      hintParts.push(t('st.modelAliases.strategyScriptBadge', { script: alias.script }));
+    }
+    const targetCount = alias.targets.length;
+    const targetCountBadge = t(
+      targetCount === 1 ? 'composer.alias.targetCount.one' : 'composer.alias.targetCount.other',
+      { count: targetCount },
+    );
+    const contextSize = primaryTarget?.max_context_size ?? primaryCatalog?.max_context_size ?? 0;
+    const badges: SearchableSelectOptionBadge[] = [
+      ...(alias.name === currentId ? [{ label: t('composer.modelCurrentBadge'), accent: true }] : []),
+      { label: targetCountBadge },
+      ...(contextSize > 0 ? [{ label: formatContextSize(contextSize) }] : []),
+      ...(primaryTarget !== undefined && !primaryTarget.resolved
+        ? [{ label: t('st.modelAliases.unresolvedTarget'), tone: 'caution' as const }]
+        : []),
+    ];
+    const targetKeywords = alias.targets.map((target) => `${target.model} ${target.display_name ?? ''}`).join(' ');
+    const titleLines = [
+      primaryLabel,
+      ...(hintParts.length > 0 ? [hintParts.join(' · ')] : []),
+      ...alias.targets.map((target) => target.model),
+    ];
+    return {
+      value: alias.name,
+      label: primaryLabel,
+      hint: hintParts.length > 0 ? hintParts.join(' · ') : undefined,
+      group: aliasGroup,
+      badges,
+      keywords: `${alias.name} ${alias.primary_model ?? ''} ${targetKeywords}`,
+      title: titleLines.join('\n'),
+      dataAttrs: { 'data-model-alias-option': alias.name },
+    };
+  });
+}
 
 /**
  * Construct SearchableSelect options for catalog models: provider grouping,

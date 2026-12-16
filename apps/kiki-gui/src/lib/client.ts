@@ -53,13 +53,17 @@ import type {
   CloseTerminalResponse,
   CompactSessionRequest,
   CompactSessionResponse,
+  CreateModelAliasRequest,
   CreateModelRequest,
+  CreateModelRoutingScriptRequest,
   CreateNamedAgentProfileRequest,
   CreateProviderRequest,
   CreateSessionBranchRequest,
   CreateSessionBranchResponse,
   CreateTerminalRequest,
   CronRunResult,
+  DeleteModelAliasResponse,
+  DeleteModelRoutingScriptResponse,
   DiscardSessionBranchRequest,
   DiscardSessionBranchResponse,
   ExecutorCheckResponse,
@@ -75,6 +79,8 @@ import type {
   GetCatalogProviderResponse,
   ListDiscoveredModelsResponse,
   ListMcpServersResponse,
+  ListModelAliasesResponse,
+  ListModelRoutingScriptsResponse,
   ListModelsResponse,
   ListNamedAgentProfilesResponse,
   ListProvidersResponse,
@@ -95,13 +101,18 @@ import type {
   Message,
   MessageContent,
   MetaResponse,
+  ModelAliasCatalogItem,
+  ModelAliasEntity,
   ModelEntity,
+  ModelRoutingScriptEntity,
   NamedAgentModelProfile,
   NamedAgentProfile,
   NamedAgentRoute,
   NamedAgentSpawnConstraints,
   NamedAgentSubagentLease,
+  PatchModelAliasRequest,
   PatchModelRequest,
+  PatchModelRoutingScriptRequest,
   PatchProviderRequest,
   ProviderEntity,
   RecipeDetail,
@@ -1546,7 +1557,24 @@ export class KikiClient {
   }
 
   listModels(): Promise<ListModelsResponse> {
-    return this.run(this.klient.global.kosong.listModels().then((items) => ({ items: [...items] })));
+    return this.run(async () => {
+      const restAliases = this.klient.rest?.modelAliases;
+      const [items, aliases] = await Promise.all([
+        this.klient.global.kosong.listModels(),
+        restAliases === undefined
+          ? Promise.resolve<readonly ModelAliasCatalogItem[]>([])
+          : restAliases.list().then(
+              (response) => response.items,
+              (error: unknown) => {
+                if (error instanceof RPCError && (error.code === 404 || error.code === 403 || error.code === 40401)) {
+                  return [];
+                }
+                throw error;
+              },
+            ),
+      ]);
+      return { items: [...items], aliases: [...aliases] };
+    });
   }
 
   /**
@@ -2357,6 +2385,46 @@ export class KikiClient {
 
   deleteModel(modelId: string, options?: { readonly baseRevision?: string }): Promise<void> {
     return this.run(this.klient.global.kosong.deleteModel(modelId, options));
+  }
+
+  listModelAliases(): Promise<ListModelAliasesResponse> {
+    return this.run(() => this.rest.modelAliases.list());
+  }
+
+  getModelAlias(aliasName: string): Promise<ModelAliasCatalogItem> {
+    return this.run(() => this.rest.modelAliases.get(aliasName));
+  }
+
+  createModelAlias(input: CreateModelAliasRequest): Promise<ModelAliasEntity> {
+    return this.run(() => this.rest.modelAliases.create(input));
+  }
+
+  updateModelAlias(aliasName: string, input: PatchModelAliasRequest): Promise<ModelAliasEntity> {
+    return this.run(() => this.rest.modelAliases.update(aliasName, input));
+  }
+
+  deleteModelAlias(aliasName: string): Promise<DeleteModelAliasResponse> {
+    return this.run(() => this.rest.modelAliases.remove(aliasName));
+  }
+
+  listModelRoutingScripts(): Promise<ListModelRoutingScriptsResponse> {
+    return this.run(() => this.rest.modelRoutingScripts.list());
+  }
+
+  getModelRoutingScript(scriptId: string): Promise<ModelRoutingScriptEntity> {
+    return this.run(() => this.rest.modelRoutingScripts.get(scriptId));
+  }
+
+  createModelRoutingScript(input: CreateModelRoutingScriptRequest): Promise<ModelRoutingScriptEntity> {
+    return this.run(() => this.rest.modelRoutingScripts.create(input));
+  }
+
+  updateModelRoutingScript(scriptId: string, input: PatchModelRoutingScriptRequest): Promise<ModelRoutingScriptEntity> {
+    return this.run(() => this.rest.modelRoutingScripts.update(scriptId, input));
+  }
+
+  deleteModelRoutingScript(scriptId: string): Promise<DeleteModelRoutingScriptResponse> {
+    return this.run(() => this.rest.modelRoutingScripts.remove(scriptId));
   }
 
   listRecipes(): Promise<RecipeSummary[]> {

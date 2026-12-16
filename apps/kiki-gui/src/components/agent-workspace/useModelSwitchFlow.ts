@@ -10,6 +10,7 @@ import { randomUuid } from '@kiki/session-core/util';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 
+import type { ModelAliasCatalogItem, ModelBinding } from '@kiki/protocol';
 import {
   catalogModelSupportsEffort,
   modelSwitchPreferencesToWire,
@@ -46,17 +47,46 @@ export interface ModelSwitchCatalogItem {
   readonly default_effort?: string;
   readonly capabilities?: readonly string[];
   readonly effective_capabilities?: readonly string[];
+  readonly switch_mode?: ModelSwitchMode;
+}
+
+function resolveTargetCatalogItem(
+  catalogItems: readonly ModelSwitchCatalogItem[] | undefined,
+  catalogAliases: readonly ModelAliasCatalogItem[] | undefined,
+  model: string,
+): {
+  readonly alias?: ModelAliasCatalogItem;
+  readonly concreteId: string;
+  readonly concreteItem?: ModelSwitchCatalogItem;
+} {
+  const alias = catalogAliases?.find((entry) => entry.name === model);
+  if (alias !== undefined) {
+    const primaryModel = alias.primary_model ?? alias.targets[0]?.model ?? model;
+    const concreteItem = catalogItems === undefined ? undefined : resolveCatalogModel(catalogItems, primaryModel);
+    return {
+      alias,
+      concreteId: concreteItem?.id ?? primaryModel,
+      concreteItem,
+    };
+  }
+  const concreteItem = catalogItems === undefined ? undefined : resolveCatalogModel(catalogItems, model);
+  return {
+    alias: undefined,
+    concreteId: concreteItem?.id ?? model,
+    concreteItem,
+  };
 }
 
 function validateCatalogEffort(
   catalogItems: readonly ModelSwitchCatalogItem[] | undefined,
+  catalogAliases: readonly ModelAliasCatalogItem[] | undefined,
   model: string,
   effort: string | null | undefined,
   t: (key: I18nKey, params?: I18nParams) => string,
 ): string | undefined {
   if (effort === undefined || effort === null || effort === '') return undefined;
   if (catalogItems === undefined || catalogItems.length === 0) return undefined;
-  const targetCatalog = resolveCatalogModel(catalogItems, model);
+  const { concreteItem: targetCatalog } = resolveTargetCatalogItem(catalogItems, catalogAliases, model);
   if (targetCatalog === undefined || targetCatalog.support_efforts === undefined) return undefined;
   if (catalogModelSupportsEffort(targetCatalog, effort)) return undefined;
   const modelLabel = targetCatalog.display_name ?? targetCatalog.id;
@@ -121,7 +151,9 @@ export interface UseModelSwitchFlowInput {
   readonly sessionId: string;
   readonly agentId: string;
   readonly catalogItems: readonly ModelSwitchCatalogItem[] | undefined;
+  readonly catalogAliases?: readonly ModelAliasCatalogItem[];
   readonly currentModel: string | undefined;
+  readonly currentModelBinding?: ModelBinding;
   readonly carriedThinking: string | undefined;
   readonly switches: ModelSwitchesHandle;
   readonly rawConfigModelSwitch?: Parameters<typeof readModelSwitchPreferences>[0];
@@ -153,7 +185,9 @@ export function useModelSwitchFlow({
   sessionId,
   agentId,
   catalogItems,
+  catalogAliases,
   currentModel,
+  currentModelBinding,
   carriedThinking,
   switches: modelSwitches,
   rawConfigModelSwitch,
@@ -262,14 +296,24 @@ export function useModelSwitchFlow({
       if (catalogItems === undefined) {
         return { efforts: undefined, defaultEffort: undefined, effort: carried, adjustedFrom: undefined };
       }
-      const targetCatalog = resolveCatalogModel(catalogItems, toModel);
+      const { alias, concreteId, concreteItem: targetCatalog } = resolveTargetCatalogItem(
+        catalogItems,
+        catalogAliases,
+        toModel,
+      );
       if (targetCatalog === undefined) {
         return { efforts: undefined, defaultEffort: undefined, effort: carried, adjustedFrom: undefined };
       }
-      const targetEfforts = targetCatalog.support_efforts ?? [];
-      const profileDefault = profileDefaultEffort?.(toModel);
-      const defaultEffort = resolveSelectedEffort(targetEfforts, profileDefault, targetCatalog.default_effort);
-      const declaredDefault = [profileDefault, targetCatalog.default_effort]
+      const primaryTarget = alias?.targets.find((target) => target.model === alias.primary_model) ?? alias?.targets[0];
+      const targetEfforts = primaryTarget?.support_efforts ?? targetCatalog.support_efforts ?? [];
+      const profileDefault = profileDefaultEffort?.(concreteId);
+      const aliasDefault = primaryTarget?.thinking_effort ?? alias?.effective_effort;
+      const defaultEffort = resolveSelectedEffort(
+        targetEfforts,
+        profileDefault ?? aliasDefault,
+        targetCatalog.default_effort,
+      );
+      const declaredDefault = [profileDefault, aliasDefault, targetCatalog.default_effort]
         .find((effort) => effort !== undefined && targetEfforts.includes(effort));
       const resolved = resolveSwitchEffort({ targetEfforts, carried, targetDefault: declaredDefault });
       return {
@@ -279,7 +323,7 @@ export function useModelSwitchFlow({
         adjustedFrom: resolved.adjustedFrom,
       };
     },
-    [catalogItems, profileDefaultEffort],
+    [catalogAliases, catalogItems, profileDefaultEffort],
   );
 
   const dialogEffort = useMemo<ModelSwitchDialogEffort | undefined>(() => {
@@ -299,7 +343,7 @@ export function useModelSwitchFlow({
 
   const submit = useCallback(
     async (choice: ModelSwitchSubmitChoice) => {
-      const effortError = validateCatalogEffort(catalogItems, choice.toModel, choice.effort, t);
+      const effortError = validateCatalogEffort(catalogItems, catalogAliases, choice.toModel, choice.effort, t);
       if (effortError !== undefined) {
         pushToast({
           tone: 'error',
@@ -372,8 +416,15 @@ export function useModelSwitchFlow({
           if (receipt.state === 'failed') {
             throw new Error(receipt.error?.message ?? t('modelSwitch.listFailed'));
           }
-          if (choice.fromModel !== choice.toModel && catalogItems?.some((item) => item.id === choice.toModel)) {
-            if (receipt.state === 'completed') record(receipt.binding?.model ?? receipt.toModel);
+          if (
+            choice.fromModel !== choice.toModel &&
+            (catalogItems?.some((item) => item.id === choice.toModel) ||
+              catalogAliases?.some((alias) => alias.name === choice.toModel))
+          ) {
+            const recentId = catalogAliases?.some((alias) => alias.name === choice.toModel)
+              ? choice.toModel
+              : (receipt.binding?.model ?? receipt.toModel);
+            if (receipt.state === 'completed') record(recentId);
             else if (receipt.state === 'pending' || receipt.state === 'preparing') pendingRecent.current.set(receipt.operationId, record);
           }
         }
@@ -434,33 +485,77 @@ export function useModelSwitchFlow({
         });
       }
     },
-    [agentId, carriedThinking, catalogItems, client, modelSwitchPrefs, modelSwitches, queryClient, record, sessionId, setDialog, t],
+    [agentId, carriedThinking, catalogAliases, catalogItems, client, modelSwitchPrefs, modelSwitches, queryClient, record, sessionId, setDialog, t],
   );
 
   const open = useCallback(
     async (toModel: string, explicitMode?: ModelSwitchMode) => {
       const fromModel = currentModel;
-      if (fromModel === undefined || (toModel === fromModel && explicitMode === undefined)) return;
-      const resolved = resolveModelSwitchPreferences(modelSwitchPrefs, fromModel, toModel, explicitMode);
+      if (fromModel === undefined) return;
+      const fromCatalog = catalogItems === undefined ? undefined : resolveCatalogModel(catalogItems, fromModel);
+      const fromCanonical = fromCatalog?.id ?? fromModel;
+      const { alias: targetAlias, concreteId: toCanonical } = resolveTargetCatalogItem(
+        catalogItems,
+        catalogAliases,
+        toModel,
+      );
+      const currentlyAlias = currentModelBinding?.kind === 'alias';
+      const sameBindingAndModel = currentlyAlias
+        ? (targetAlias !== undefined && targetAlias.name === currentModelBinding.ref)
+        : (targetAlias === undefined && toCanonical === fromCanonical);
+      if (sameBindingAndModel && explicitMode === undefined) return;
+
+      // Zero-cost alias adoption or concrete pinning: when switching between a
+      // concrete model A and an alias whose current primary is already A, keep
+      // the live context intact with no confirmation dialog and no rebuild.
+      if (explicitMode === undefined && toCanonical === fromCanonical && !sameBindingAndModel) {
+        await submit({
+          fromModel: fromCanonical,
+          toModel: targetAlias !== undefined ? targetAlias.name : toCanonical,
+          mode: 'direct',
+          remember: false,
+          effort: targetAlias !== undefined ? undefined : carriedThinking,
+        });
+        return;
+      }
+
+      const resolved = resolveModelSwitchPreferences(
+        modelSwitchPrefs,
+        fromCanonical,
+        toCanonical,
+        explicitMode,
+        {
+          sourceModelSwitchMode: fromCatalog?.switch_mode,
+          aliasSwitchMode: targetAlias?.switch_mode,
+          aliasOverflowMode: targetAlias?.overflow_mode,
+          aliasEffortMismatch: targetAlias?.effort_mismatch,
+        },
+      );
       if (resolved.confirm) {
         setDialog({
-          fromModel,
-          toModel,
+          fromModel: fromCanonical,
+          toModel: targetAlias !== undefined ? targetAlias.name : toModel,
           initialMode: resolved.mode,
           matchedRuleId: resolved.matchedRuleId,
         });
         return;
       }
       const { effort } = resolveTargetSwitchEffort(toModel, carriedThinking);
-      await submit({ fromModel, toModel, mode: resolved.mode, remember: false, effort });
+      await submit({
+        fromModel: fromCanonical,
+        toModel: targetAlias !== undefined ? targetAlias.name : toModel,
+        mode: resolved.mode,
+        remember: false,
+        effort,
+      });
     },
-    [carriedThinking, currentModel, modelSwitchPrefs, resolveTargetSwitchEffort, setDialog, submit],
+    [carriedThinking, catalogAliases, catalogItems, currentModel, currentModelBinding, modelSwitchPrefs, resolveTargetSwitchEffort, setDialog, submit],
   );
 
   const applyEffortSetting = useCallback(
     async (model: string, effort: string | undefined): Promise<boolean> => {
       const nextThinking = effort === '' ? null : effort ?? null;
-      const effortError = validateCatalogEffort(catalogItems, model, nextThinking, t);
+      const effortError = validateCatalogEffort(catalogItems, catalogAliases, model, nextThinking, t);
       if (effortError !== undefined) {
         pushToast({
           tone: 'error',
@@ -518,7 +613,7 @@ export function useModelSwitchFlow({
         }
       }
     },
-    [agentId, carriedThinking, catalogItems, client, modelSwitches, queryClient, sessionId, t],
+    [agentId, carriedThinking, catalogAliases, catalogItems, client, modelSwitches, queryClient, sessionId, t],
   );
 
   const runModelSwitchAction = useCallback(
