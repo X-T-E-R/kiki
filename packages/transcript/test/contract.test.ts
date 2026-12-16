@@ -338,4 +338,10 @@ describe('monotonic streaming text preview merge', () => {
     };
     expect(mergeContentPreview(rollingCurrent, rollingNext).outputTail).toBe('0123');
   });
+
+  it('counts UTF-8 surrogate pairs accurately in jsonBytes and jsonTextPrefix', () => {
+    const sample = 'a😀中🚀b';
+    expect(jsonBytes(sample)).toBe(Buffer.byteLength(JSON.stringify(sample), 'utf8'));
+    expect(jsonTextPrefix(sample, 0, 7)).toBe('a😀');
+  });
 });
