@@ -53,15 +53,12 @@ export function jsonBytes(value: unknown): number {
 function utf8ByteLength(text: string): number {
   let bytes = 0;
   for (let index = 0; index < text.length; index += 1) {
-    const unit = text.codePointAt(index);
+    const unit = text.codePointAt(index) ?? 0;
     if (unit < 0x80) bytes += 1;
     else if (unit < 0x800) bytes += 2;
-    else if (unit >= 0xd800 && unit <= 0xdbff && index + 1 < text.length) {
-      const next = text.codePointAt(index + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        bytes += 4;
-        index += 1;
-      } else bytes += 3;
+    else if (unit > 0xffff) {
+      bytes += 4;
+      index += 1;
     } else bytes += 3;
   }
   return bytes;
@@ -73,9 +70,9 @@ export function jsonTextPrefix(text: string, offset: number, maxBytes: number): 
   let bytes = 2;
   let end = offset;
   while (end < limit) {
-    const unit = text.codePointAt(end);
-    const pair = unit >= 0xd800 && unit <= 0xdbff && end + 1 < limit &&
-      text.codePointAt(end + 1) >= 0xdc00 && text.codePointAt(end + 1) <= 0xdfff;
+    const unit = text.codePointAt(end) ?? 0;
+    const pair = unit > 0xffff;
+    if (pair && end + 1 >= limit) break;
     const cost = pair ? 4 : jsonUnitBytes(unit);
     if (bytes + cost > maxBytes) break;
     bytes += cost;
