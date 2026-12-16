@@ -21,7 +21,7 @@ import {
 } from '@kiki/protocol';
 import type { I18nKey, I18nParams } from '@kiki/session-core/i18n';
 
-import { useQuery } from '@tanstack/react-query';
+import { type QueryClient, useQuery } from '@tanstack/react-query';
 import type { KikiClient } from './client';
 import type { SpaceIdentity } from './spaceAuthority';
 import { MAIN_SPACE_ID, homesApi } from './spaces';
@@ -72,8 +72,8 @@ export type SpacePreviewRow = SpacePreview['rows'][number];
 
 type HomesRest = ReturnType<typeof homesApi>;
 
-/** The five calls the space settings surfaces use. */
-export type SpaceSettingsApi = Pick<HomesRest, 'detail' | 'preview' | 'apply' | 'undo' | 'importPreferences'>;
+/** The calls the space settings surfaces use. */
+export type SpaceSettingsApi = Pick<HomesRest, 'detail' | 'preferences' | 'preview' | 'apply' | 'undo' | 'importPreferences'>;
 
 export function spaceSettingsApi(client: KikiClient): SpaceSettingsApi {
   return homesApi(client);
@@ -85,6 +85,14 @@ export const spaceSettingsKeys = {
   all: ['space-settings'] as const,
   detail: (id: string) => ['space-settings', 'detail', id] as const,
 };
+
+export function publishSpaceDetail(query: QueryClient, key: readonly string[], detail: SpaceDetail): void {
+  void query.cancelQueries({ queryKey: key });
+  query.setQueryData(key, detail);
+  query.setQueryData([...key, 'preferences'], {
+    preferences: detail.preferences, preference_authority: detail.preference_authority,
+  });
+}
 
 /**
  * Reading order of the space settings page (design §5.1): the settings people

@@ -220,6 +220,7 @@ import {
   transcriptSessionCacheKey,
   type TranscriptSessionCacheEntry,
 } from './timeline/transcriptSessionCache';
+import { TIMELINE_BOTTOM_LANDING_PX } from './timeline/timelineViewport';
 import { useTimelineFollow, type TimelineScrollOps } from './timeline/useTimelineFollow';
 import { useOlderHistoryPagination } from './timeline/useOlderHistoryPagination';
 import { useInteractionPlacement } from './interactionPlacementContext';
@@ -3001,13 +3002,13 @@ function JumpToBottom({
   const [away, setAway] = useState<{ tailKey: string; hasNew: boolean } | null>(null);
   const [shownScope, setShownScope] = useState<string | null>(null);
   const scrollEl = virtualizer.scrollElement;
-  const atEnd = following || virtualizer.isAtEnd(TRANSCRIPT_END_THRESHOLD);
+  const atEnd = following || virtualizer.isAtEnd(tailSlotElement ? TIMELINE_BOTTOM_LANDING_PX : TRANSCRIPT_END_THRESHOLD);
   const tailVisibleInViewport = (() => {
     if (tailSlotElement === null || tailSlotElement === undefined || scrollEl === null) return false;
     const scrollRect = scrollEl.getBoundingClientRect();
     const tailRect = tailSlotElement.getBoundingClientRect();
     if (scrollRect.height <= 0 || tailRect.height <= 0) return false;
-    return tailRect.top < scrollRect.bottom - 8 && tailRect.bottom > scrollRect.top;
+    return tailRect.bottom <= scrollRect.bottom && tailRect.bottom > scrollRect.top;
   })();
   // Show has 150ms hysteresis so transient detaches during open/settle never flash;
   // hide is always immediate (0ms) when following or tail becomes visible.
@@ -4572,7 +4573,7 @@ const TranscriptBody = memo(function TranscriptBody({
       }
       viewportAnchorRef.current = captureTranscriptAnchor(virtualizer, false, virtualNodesRef.current, true);
     }
-  }, [loaded, loadError, visible, scrollElement, virtualizer, virtualNodes, rangeKey, state.transcriptResetVersion, wasAtEndBeforeRender, isFollowingBottom, landAtEnd, isOlderInflight, isOwningPrepend, syncContentHeight, scrollToOffset, initialScrollDoneRef]);
+  }, [loaded, loadError, visible, scrollElement, virtualizer, virtualNodes, virtualTotalSize, rangeKey, state.transcriptResetVersion, wasAtEndBeforeRender, isFollowingBottom, landAtEnd, isOlderInflight, isOwningPrepend, syncContentHeight, scrollToOffset, initialScrollDoneRef]);
   // ---- incomplete turns read their own structure while they are in view ----
   // A turn the window cut (its step list does not reach back to its opening)
   // reads its structure as soon as any of its rows is in the virtual window,
@@ -6230,7 +6231,6 @@ const TranscriptBody = memo(function TranscriptBody({
           ref={handleContentRef}
           data-transcript-virtual-content
           className="relative w-full"
-          style={{ height: `${virtualTotalSize}px` }}
         >
           <div
             data-transcript-virtual-window

@@ -226,7 +226,8 @@ import { registerUsageExportRoutes } from './routes/usageExport';
 import { registerProviderQuotaRoutes } from './routes/providerQuota';
 import { createProviderQuotaService } from './usage/quota/runtime';
 import { abortable } from '@kiki/agent-core-v2/_base/utils/abort';
-import { assertMailboxStartupReady } from '@kiki/agent-core-v2/persistence/backends/sqliteMailbox/authority';
+import { prepareRuntimeMailbox } from '@kiki/agent-core-v2/persistence/backends/sqliteMailbox/runtimeIntegrity';
+import { firstViewGate } from './firstView';
 import { createMailboxMigrationService } from '@kiki/agent-core-v2/persistence/backends/sqliteMailbox/migration';
 import { startStorageMaintenance } from './storageMaintenance';
 import { StorageMigrationController, registerStorageMigrationRoutes } from './routes/storageMigration';
@@ -345,6 +346,7 @@ export interface ServerStartOptions {
   readonly buildId?: string;
   readonly buildChannel?: string;
   readonly allowLoopbackSubscriptions?: boolean;
+  readonly onFirstViewReady?: () => void;
 }
 
 export interface ServerExitReceipt {
@@ -542,7 +544,15 @@ async function cleanupStartupSteps(steps: readonly ServerCleanupStep[], complete
   return [];
 }
 
-async function startServerRuntime(opts: ServerStartOptions, continuation?: { readonly registration: InstanceRegistration; readonly startedAt: number; readonly releaseListener: () => Promise<void>; readonly signal: AbortSignal }, startup?: StartupAttempt, managedOwner?: ManagedWriterOwner): Promise<RunningServer> {
+interface StartupContinuation { readonly registration: InstanceRegistration; readonly startedAt: number; readonly releaseListener: () => Promise<void>; readonly signal: AbortSignal }
+
+async function startServerRuntime(opts: ServerStartOptions, continuation?: StartupContinuation, startup?: StartupAttempt, managedOwner?: ManagedWriterOwner): Promise<RunningServer> {
+  const shutdownController = new AbortController();
+  try { return await bootServer(shutdownController, opts, continuation, startup, managedOwner); }
+  catch (error) { shutdownController.abort(); throw error; }
+}
+
+async function bootServer(shutdownController: AbortController, opts: ServerStartOptions, continuation?: StartupContinuation, startup?: StartupAttempt, managedOwner?: ManagedWriterOwner): Promise<RunningServer> {
   const preparing = <T>(promise: Promise<T>): Promise<T> => continuation === undefined ? promise : abortable(promise, continuation.signal);
   continuation?.signal.throwIfAborted();
   const host = opts.host ?? DEFAULT_HOST;
@@ -558,11 +568,11 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
   }
   const startupT0 = performance.now();
   const startupPhases: Record<string, number> = {};
-  const timedPhase = async <T>(name: string, work: Promise<T>): Promise<T> => {
+  const timedPhase = async <T>(name: string, work: () => Promise<T> | T): Promise<T> => {
     const started = performance.now();
-    try { return await work; } finally { startupPhases[name] = Math.round(performance.now() - started); }
+    try { return await work(); } finally { startupPhases[name] = Math.round(performance.now() - started); }
   };
-  const [serverHomeId, localOwnerToken] = await timedPhase('identity_ms', Promise.all([
+  const [serverHomeId, localOwnerToken] = await timedPhase('identity_ms', () => Promise.all([
     loadOrCreateServerHomeId(homeDir, opts.sshManaged === true),
     opts.localOwnerToken !== undefined && opts.localOwnerToken.trim() !== ''
       ? Promise.resolve(opts.localOwnerToken.trim())
@@ -580,7 +590,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     { logger },
   );
   const remoteConnections = new RemoteConnectionManager(homeDir, connectionIdentity, sshRemote, (spaceId, target, signal) => resolveLocalSpaceTransport(core, spaceId, target, signal), logger, ccpTunnel);
-  await timedPhase('connections_ready_ms', Promise.all([admission.ready(), remoteConnections.ready()]));
+  await timedPhase('connections_ready_ms', () => Promise.all([admission.ready(), remoteConnections.ready()]));
   const buildId = opts.buildId ?? process.env['KIKI_BUILD_ID'];
   const buildChannel = opts.buildChannel ?? process.env['KIKI_BUILD_CHANNEL'];
   const startedAt = continuation?.startedAt ?? Date.now();
@@ -641,7 +651,15 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
   }
   startupPhases['auth_ms'] = Math.round(performance.now() - authPhaseStarted);
   const validateCredential = createCredentialValidator(authTokenService, opts.rpcToken);
-  try { await timedPhase('mailbox_ready_ms', assertMailboxStartupReady(homeDir)); }
+  const firstView = firstViewGate(shutdownController.signal);
+  try {
+    await timedPhase('mailbox_ready_ms', () => {
+      const verification = prepareRuntimeMailbox(homeDir, firstView.after, shutdownController.signal);
+      void verification?.catch((error: unknown) => {
+        if (!shutdownController.signal.aborted) logger.error({ error }, 'mailbox integrity check failed; writes blocked');
+      });
+    });
+  }
   catch (error) {
     authFailureLimiter?.dispose();
     if (continuation !== undefined) { await remoteConnections.close(); throw error; }
@@ -711,8 +729,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
 
   startupPhases['bootstrap_ms'] = Math.round(performance.now() - bootstrapStarted);
   if (startup !== undefined) startup.core = core;
-  await timedPhase('plugin_host_ready_ms', preparing(core.accessor.get(IPluginHostService).ready).catch((error: unknown) => {
-    continuation?.signal.throwIfAborted();
+  const pluginReady = timedPhase('plugin_host_ready_ms', () => core.accessor.get(IPluginHostService).ready.catch((error: unknown) => {
     logger.warn({ err: error, event_type: 'plugin_app_activation_failed' }, 'An App plugin could not start; open its settings to recover');
   }));
 
@@ -729,16 +746,16 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     }
   }
   await Promise.all([
-    timedPhase('config_ready_ms', preparing(core.accessor.get(IConfigService).ready)),
-    timedPhase('pricing_ready_ms', preparing(core.accessor.get(IModelPricingService).ready)),
+    timedPhase('config_ready_ms', () => preparing(core.accessor.get(IConfigService).ready)),
+    timedPhase('pricing_ready_ms', () => preparing(core.accessor.get(IModelPricingService).ready)),
   ]);
   const externalClients = new ExternalClientHost(core);
   const externalClientListener = new NativeExternalClientListenerManager(externalClients);
   if (core.accessor.get(IFlagService).enabled(EXTERNAL_CLIENT_FLAG_ID)) {
-    await timedPhase('external_clients_ms', (async () => {
+    await timedPhase('external_clients_ms', async () => {
       await preparing(externalClients.initialize());
       await preparing(externalClientListener.initialize());
-    })());
+    });
   }
 
   const runPostListenWarmup = async (): Promise<void> => {
@@ -931,7 +948,6 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
   registerStorageMigrationRoutes(app, storageController);
   app.addHook('onClose', () => admission.close());
   app.addHook('onClose', () => storageController.close());
-  const shutdownController = new AbortController();
   const unrequestedSockets = new Set<Socket>();
   app.server.on('connection', (socket) => {
     if (shutdownController.signal.aborted) { socket.destroy(); return; }
@@ -1300,7 +1316,9 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
   startupPhases['im_notifications_ms'] = Math.round(performance.now() - imNotificationsStarted);
   const startedImSessions = imSessions;
   notifications.setSceneSuppressor((input) => startedImSessions.suppressChannel(input));
-  imSessionTimer = setInterval(() => { void startedImSessions.syncInteractions().catch(() => undefined); }, 2_000);
+  void firstView.after.then(() => {
+    imSessionTimer = setInterval(() => { void startedImSessions.syncInteractions().catch((error: unknown) => logger.warn({ error }, 'IM interaction sync failed')); }, 2_000);
+  });
   const startedNotifications = notifications;
   core.accessor.get(IPluginHostService).attachOutboundIm({
     capabilities: (signal) => startedNotifications.pluginImCapabilities(signal),
@@ -1406,6 +1424,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     () => { void close().catch(() => logger.error({ event_type: 'server_close_failed' }, 'server close failed')); }, shutdownController.signal);
   const providerQuota = createProviderQuotaService(core);
   const mintPanelDocument = await registerApiV1Routes(app, core, {
+    afterFirstView: firstView.after,
     serverVersion,
     buildId,
     buildChannel,
@@ -1500,6 +1519,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     terminalTransportAllowed,
     sessionViewBroadcaster: broadcaster,
     sessionViewTranscriptService: transcriptService,
+    firstView,
     peerBridgeRegistry,
     env: opts.env,
   });
@@ -2229,6 +2249,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
   }
 
   startupPhases['routes_and_services_ms'] = Math.round(performance.now() - routesStarted);
+  await preparing(pluginReady);
   const listenStarted = performance.now();
   try {
     if (continuation === undefined) {
@@ -2324,15 +2345,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     });
     outboundPeerBridge.start();
   }
-  usageExport.start();
-  try {
-    core.accessor.get(IGlobalSearchService).setLiveTranscriptSource(transcriptService, navigation());
-  } catch (error) {
-    logger.warn(
-      { err: error instanceof Error ? error.message : String(error) },
-      'global search startup failed; server remains available',
-    );
-  }
+  firstView.listen();
   logger.info(
     {
       event_type: 'server_startup_phases',
@@ -2341,7 +2354,18 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     },
     'server startup phases',
   );
-  void runPostListenWarmup().catch((error: unknown) => {
+  void firstView.after.then(async () => {
+    if (shutdownController.signal.aborted) return;
+    usageExport.start();
+    try {
+      core.accessor.get(IGlobalSearchService).setLiveTranscriptSource(transcriptService, navigation());
+    } catch (error) {
+      logger.warn({ error }, 'global search startup failed; server remains available');
+    }
+    try { opts.onFirstViewReady?.(); }
+    catch (error) { logger.warn({ error }, 'host warmup failed'); }
+    await runPostListenWarmup();
+  }).catch((error: unknown) => {
     if (shutdownController.signal.aborted) return;
     logger.warn(
       { err: error instanceof Error ? error.message : String(error) },

@@ -222,7 +222,7 @@ export class PluginHostService extends Service implements IPluginHostService {
         this.logger?.current?.warn('plugin info lookup failed during IM adapter reconciliation', { pluginId: summary.id, error });
         return undefined;
       });
-      if (info === undefined || !info.enabled || info.state !== 'ok') continue;
+      if (!info?.enabled || info.state !== 'ok' || !info.manifest?.kiki?.imAdapters?.length) continue;
       try {
         await this.checkDependencies(info);
       } catch (error) {
@@ -239,7 +239,7 @@ export class PluginHostService extends Service implements IPluginHostService {
         });
         continue;
       }
-      for (const definition of info.manifest?.kiki?.imAdapters ?? []) {
+      for (const definition of info.manifest.kiki.imAdapters) {
         const providerKind = `plugin:${info.id}/${definition.id}` as const;
         registrations.push({ pluginId: info.id, definition, providerKind, instanceId: providerKind,
           revision: JSON.stringify([info.version, info.root, definition, settings]),

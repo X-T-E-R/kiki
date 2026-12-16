@@ -9,6 +9,7 @@ import {
   SPACE_ITEM_IDS,
   spaceItem,
   spaceSettingsApi,
+  publishSpaceDetail,
   spaceSettingsKeys,
   type SpacePreferenceItem,
   type SpaceSettingsTarget,
@@ -116,7 +117,7 @@ function SpacePrefOriginContext({ item, label, target }: SpacePrefOriginProps & 
 
   const remember = (next: SpaceDetail) => {
     if (!active.current) return;
-    queryClient.setQueryData(detailKey, next);
+    publishSpaceDetail(queryClient, detailKey, next);
     void queryClient.invalidateQueries({ queryKey: detailKey });
   };
 

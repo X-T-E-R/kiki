@@ -435,6 +435,7 @@ const STALE_PARENT_DAEMON_ENV_KEYS = [
   'KIKI_BUILD_ID',
   'KIKI_BUILD_CHANNEL',
   'KIKI_DESKTOP_OAUTH_HOME',
+  'KIKI_INJECTED_COMPILE_CACHE',
   'KIKI_RUNTIME_MANAGED',
   'KIKI_SQLITE_INDEXER_SEA',
   'KIKI_SQLITE_QUERY_WORKER_PATH',
@@ -485,6 +486,11 @@ export function buildDaemonSpawnEnv(
 
   cleanEnv['KIKI_HOME'] = descriptor.homeDir;
   cleanEnv['KIKI_DESKTOP_BUNDLED'] = '1';
+  if (cleanEnv['NODE_COMPILE_CACHE'] === undefined && cleanEnv['NODE_COMPILE_CACHE_PORTABLE'] === undefined) {
+    cleanEnv['NODE_COMPILE_CACHE'] = join(dirname(descriptor.serverEntry), 'compile-cache');
+    cleanEnv['NODE_COMPILE_CACHE_PORTABLE'] = '1';
+    cleanEnv['KIKI_INJECTED_COMPILE_CACHE'] = '1';
+  }
   cleanEnv['UV_THREADPOOL_SIZE'] = threadpoolSize;
   if (injectedHeapOption !== '') {
     cleanEnv['KIKI_INJECTED_HEAP_OPTION'] = injectedHeapOption;
@@ -1284,7 +1290,7 @@ export class DaemonSupervisor extends EventEmitter {
                 }
               }
 
-              await this.sleep(this.pollIntervalMs, signal);
+              await this.sleep(Math.min(40, this.pollIntervalMs), signal);
             }
 
             throw new Error(

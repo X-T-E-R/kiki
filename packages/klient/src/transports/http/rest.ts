@@ -647,6 +647,9 @@ export function createHttpRestFacade(transport: HttpRestTransport, validator?: H
       presets: () => transport.json<import('@kiki/protocol').SpacePresetsResponse>('/homes/presets'),
       list: () => transport.json<import('@kiki/protocol').ListSpacesResponse>('/homes'),
       detail: (id) => transport.json<import('@kiki/protocol').SpaceDetail>(`/homes/${encodeURIComponent(id)}/settings`),
+      preferences: (id) => transport.json<Pick<import('@kiki/protocol').SpaceDetail, 'preferences' | 'preference_authority'>>(
+        `/homes/${encodeURIComponent(id)}/settings`, { query: { view: 'preferences' } },
+      ),
       preview: (id, body) => transport.json<import('@kiki/protocol').SpacePreview>(`/homes/${encodeURIComponent(id)}/settings/preview`, { method: 'POST', body }),
       apply: (id, body) => transport.json<import('@kiki/protocol').SpaceMutationResponse>(`/homes/${encodeURIComponent(id)}/settings/apply`, { method: 'POST', body }),
       undo: (id, undo_id) => transport.json<import('@kiki/protocol').SpaceMutationResponse>(`/homes/${encodeURIComponent(id)}/settings/undo`, { method: 'POST', body: { undo_id } }),

@@ -56,9 +56,9 @@ const fileUploadMultipartSchema = {
   required: ['file'],
 } as const;
 
-const errorEnvelopeSchema = openApiDocumentEnvelopeJsonSchema(z.null());
+const errorEnvelopeSchema = () => openApiDocumentEnvelopeJsonSchema(z.null());
 
-const fsActionRequestSchema = {
+const fsActionRequestSchema = () => ({
   oneOf: [
     openApiDocumentJsonSchema(fsListRequestSchema),
     openApiDocumentJsonSchema(fsReadRequestSchema),
@@ -74,9 +74,9 @@ const fsActionRequestSchema = {
     openApiDocumentJsonSchema(fsOpenInRequestSchema),
     openApiDocumentJsonSchema(fsRevealRequestSchema),
   ],
-} as const;
+});
 
-const fsActionResponseSchema = {
+const fsActionResponseSchema = () => ({
   oneOf: [
     openApiDocumentEnvelopeJsonSchema(fsListResponseSchema),
     openApiDocumentEnvelopeJsonSchema(fsReadResponseSchema),
@@ -92,14 +92,14 @@ const fsActionResponseSchema = {
     openApiDocumentEnvelopeJsonSchema(fsOpenInResponseSchema),
     openApiDocumentEnvelopeJsonSchema(fsRevealResponseSchema),
   ],
-} as const;
+});
 
-const questionResponseSchema = {
+const questionResponseSchema = () => ({
   oneOf: [
     openApiDocumentEnvelopeJsonSchema(questionResolveResultSchema),
     openApiDocumentEnvelopeJsonSchema(questionDismissResultSchema),
   ],
-} as const;
+});
 
 export function transformOpenApiDocument(
   document: Record<string, unknown>,
@@ -133,7 +133,7 @@ function patchSessionExport(paths: Record<string, unknown>): void {
       'application/zip': {
         schema: binarySchema,
       },
-      ...jsonContent(errorEnvelopeSchema),
+      ...jsonContent(errorEnvelopeSchema()),
     },
   });
 }
@@ -171,7 +171,7 @@ function patchFileDownload(paths: Record<string, unknown>): void {
   });
   setResponse(operation, '404', {
     description: 'File not found',
-    content: jsonContent(errorEnvelopeSchema),
+    content: jsonContent(errorEnvelopeSchema()),
   });
 }
 
@@ -205,11 +205,11 @@ function patchFsAction(paths: Record<string, unknown>): void {
   );
   operation['requestBody'] = {
     required: true,
-    content: jsonContent(fsActionRequestSchema),
+    content: jsonContent(fsActionRequestSchema()),
   };
   setResponse(operation, '200', {
     description: 'Filesystem action response',
-    content: jsonContent(fsActionResponseSchema),
+    content: jsonContent(fsActionResponseSchema()),
   });
 }
 
@@ -268,7 +268,7 @@ function patchQuestionResolveOrDismiss(paths: Record<string, unknown>): void {
   };
   setResponse(operation, '200', {
     description: 'Question resolved or dismissed',
-    content: jsonContent(questionResponseSchema),
+    content: jsonContent(questionResponseSchema()),
   });
 }
 

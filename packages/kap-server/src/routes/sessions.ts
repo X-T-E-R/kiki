@@ -395,6 +395,7 @@ export function registerSessionsRoutes(
   leaseRegistry: LeaseRegistry,
   externalClients?: import('../externalClients/host').ExternalClientHost,
   sharedCreateReceipts?: SessionCreateReceiptStore,
+  prefetchTranscript?: (sessionId: string) => void,
 ): void {
   registerPersonaSettingsRoutes(app, core);
   registerSessionRecoverRoute(app, core);
@@ -1105,10 +1106,15 @@ export function registerSessionsRoutes(
       const { session_id } = req.params;
       reply.send(await readSessionView(session_id, req.id,
         () => readSessionCursor(core, broadcaster, session_id),
-        (summary) => withReplyCloseSignal(reply, (signal) => Promise.all([
-          resolveSessionBindingFacts(core, session_id, summary.workspaceId, summary.usage, undefined, signal),
-          readSessionCursor(core, broadcaster, session_id, signal, true),
-        ] as const)),
+        (summary) => {
+          if (new URL(req.url, 'http://localhost').searchParams.get('prefetch') === 'transcript' && !core.accessor.get(ISessionManager).get(session_id)) {
+            prefetchTranscript?.(session_id);
+          }
+          return withReplyCloseSignal(reply, (signal) => Promise.all([
+            resolveSessionBindingFacts(core, session_id, summary.workspaceId, summary.usage, undefined, signal),
+            readSessionCursor(core, broadcaster, session_id, signal, true),
+          ] as const));
+        },
       ));
     },
   );
@@ -2714,14 +2720,16 @@ export async function resolveSessionBindingFacts(
   } else if (metadata === undefined && options.sessionMetadata === undefined) {
     const state = getColdSessionCacheState(core);
     signal?.throwIfAborted();
-    const revision = await coldSessionArtifactsRevision(core, workspaceId, sessionId);
+    const stats = await coldSessionArtifactStats(core, workspaceId, sessionId);
     signal?.throwIfAborted();
+    const revision = stats?.revision;
     const cached = revision === undefined ? undefined : state.bindingValues.get(sessionId);
     if (cached !== undefined && cached.revision === revision && Date.now() < cached.expiresAt) {
       base = cached.base;
     } else {
-      base = await computeColdSessionBindingBase(core, sessionId, workspaceId, undefined, signal, undefined);
-      if (revision !== undefined && !signal?.aborted && getLiveSessionById(core.accessor, sessionId) === undefined) {
+      const saved = await readColdSessionMeta(core, workspaceId, sessionId);
+      base = await computeColdSessionBindingBase(core, sessionId, workspaceId, undefined, signal, saved);
+      if (stats !== undefined && !signal?.aborted && getLiveSessionById(core.accessor, sessionId) === undefined) {
         const postRevision = await coldSessionArtifactsRevision(core, workspaceId, sessionId);
         if (postRevision === revision) {
           if (state.bindingValues.size >= MAX_COLD_SESSION_CACHE) {
@@ -2729,7 +2737,8 @@ export async function resolveSessionBindingFacts(
             if (oldest !== undefined) state.bindingValues.delete(oldest);
           }
           state.bindingValues.set(sessionId, {
-            revision,
+            revision: stats.revision,
+            wireKey: saved === undefined ? undefined : coldSessionBindingWireKey(stats.wireRevision, saved),
             expiresAt: Date.now() + COLD_SESSION_CACHE_TTL_MS,
             base,
           });

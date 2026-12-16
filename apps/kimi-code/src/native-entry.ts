@@ -4,6 +4,12 @@ import './native/worker-heap';
 import { initializeMainHeap } from './native/main-heap';
 import { mcpModeError, type McpModeOptions } from './kiki/mcpMode';
 
+if (process.env['KIKI_INJECTED_COMPILE_CACHE'] === '1') {
+  delete process.env['KIKI_INJECTED_COMPILE_CACHE'];
+  delete process.env['NODE_COMPILE_CACHE'];
+  delete process.env['NODE_COMPILE_CACHE_PORTABLE'];
+}
+
 if (process.platform === 'win32') {
   try {
     if (getPriority() < 0) {

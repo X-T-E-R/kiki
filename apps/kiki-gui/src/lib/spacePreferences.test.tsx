@@ -33,7 +33,7 @@ function detail(fields: Partial<SpaceDetail> = {}): SpaceDetail {
   };
 }
 function mockClient(homes: Record<string, unknown>): KikiClient {
-  return { klient: { rest: { homes } } } as unknown as KikiClient;
+  return { klient: { rest: { homes: { preferences: homes['detail'], ...homes } } } } as unknown as KikiClient;
 }
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -284,7 +284,8 @@ it('discards an abandoned A detail request even when the frame visits A again', 
   await act(async () => { late.resolve(detail()); });
   await flush();
   expect(spaceAuthoritySnapshot().confirmed?.theme).toBe('light');
-  expect(query.getQueryData<SpaceDetail>([...spaceSettingsKeys.detail('main'), 'server-a'])?.preferences.theme).toBe('light');
+  expect(query.getQueryData<SpaceDetail>([...spaceSettingsKeys.detail('main'), 'server-a', 'preferences'])?.preferences.theme).toBe('light');
+  expect(query.getQueryData([...spaceSettingsKeys.detail('main'), 'server-a'])).toBeUndefined();
 });
 
 describe('frame and both preference surfaces consuming a server switch', () => {
@@ -307,6 +308,38 @@ describe('frame and both preference surfaces consuming a server switch', () => {
     });
   }
 
+  it('applies a group and its undo to the active theme, both reads and the next boot', async () => {
+    configureSpaceStorage({ homeId: 'h-acme' });
+    const fixed = surfaceDetail(1);
+    const following = { ...fixed, preferences: { ...fixed.preferences, theme: 'light' as const } };
+    const client = mockClient({
+      detail: async () => fixed,
+      preview: async () => ({ token: 'follow', action: 'follow', rows: [{
+        id: 'pref:theme', name: 'Theme', before: 'dark', after: 'light', selected: true, same_value: false,
+      }] }),
+      apply: async () => ({ detail: following, applied: ['pref:theme'] }),
+      undo: async () => ({ detail: fixed, applied: ['pref:theme'] }),
+    });
+    await render(client, 'server-a', true);
+    const stop = startThemeSync(browserHost);
+    const expectTheme = (theme: string) => {
+      const key = [...spaceSettingsKeys.detail('h-acme'), 'server-a'];
+      expect(query.getQueryData(key)).toMatchObject({ preferences: { theme } });
+      expect(query.getQueryData([...key, 'preferences'])).toMatchObject({ preferences: { theme } });
+      expect(spaceAuthoritySnapshot().confirmed?.theme).toBe(theme);
+      expect(document.documentElement.dataset['theme']).toBe(theme);
+      expect(JSON.parse(localStorage.getItem('kiki.spacePreferences.cache')!).lastKnown.values.theme).toBe(theme);
+    };
+    try {
+      expectTheme('dark');
+      await click('[data-space-change="appearance"]');
+      await click('[data-space-change-apply]');
+      expectTheme('light');
+      await click('[data-space-undo]');
+      expectTheme('dark');
+    } finally { stop(); }
+  });
+
   it('ignores old A read, preview and undo after B loads, without opening a B plan or touching B’s draft/error/conflict', async () => {
     configureSpaceStorage({ homeId: 'h-acme' });
     localStorage.setItem('kiki.settings', JSON.stringify({ theme: 'light' }));
@@ -317,7 +350,7 @@ describe('frame and both preference surfaces consuming a server switch', () => {
     const previewA = vi.fn().mockReturnValue(latePreview.promise);
     const undoA = vi.fn().mockReturnValue(lateUndo.promise);
     const applyA = vi.fn();
-    await render(mockClient({ detail: readA, preview: previewA, undo: undoA, apply: applyA }), 'server-a', true);
+    await render(mockClient({ detail: readA, preferences: async () => surfaceDetail(1), preview: previewA, undo: undoA, apply: applyA }), 'server-a', true);
     const stop = startSkinSync();
     try {
       await act(async () => { void query.invalidateQueries({ queryKey: [...spaceSettingsKeys.detail('h-acme'), 'server-a'] }); });
@@ -436,7 +469,9 @@ describe('confirmed endpoint identity consumers', () => {
     const read = vi.fn().mockResolvedValue(remoteDetail('h-remote'));
     const preview = vi.fn().mockResolvedValue({ token: 'remote-plan', rows: [{ id: 'pref:theme' }] });
     const apply = vi.fn().mockResolvedValue({ detail: remoteDetail('h-remote') });
-    await renderEndpoint(mockClient({ detail: read, preview, apply }), 'h-remote');
+    const preferences = vi.fn().mockResolvedValue(remoteDetail('h-remote'));
+    await renderEndpoint(mockClient({ detail: read, preferences, preview, apply }), 'h-remote');
+    expect(preferences).toHaveBeenCalledWith('h-remote');
     expect(read).toHaveBeenCalledOnce();
     expect(read).toHaveBeenCalledWith('h-remote');
     expect(spaceAuthoritySnapshot().identity).toEqual({ serverId: 'remote-server', homeId: 'h-remote' });

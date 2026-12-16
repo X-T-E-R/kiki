@@ -5,11 +5,11 @@ const listeners = new Set<() => void>();
 function shouldDeferInitially(): boolean {
   if (typeof window === 'undefined') return false;
   if (/jsdom/i.test(window.navigator?.userAgent ?? '')) return false;
-  if (window.innerWidth > 767) return false;
   return /^\/(?:p\/[^/]+\/)?s\/[^/]+/.test(window.location.pathname);
 }
 
 let deferred = shouldDeferInitially();
+const mobileBoot = deferred && window.innerWidth <= 767;
 let releaseScheduled = false;
 let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
 let postPaintTimer: ReturnType<typeof setTimeout> | undefined;
@@ -71,5 +71,9 @@ function getServerSnapshot(): boolean {
  * uncontested network and main-thread priority.
  */
 export function useDeferSecondaryBootQueries(): boolean {
+  return useDeferCatalogQueries() && mobileBoot;
+}
+
+export function useDeferCatalogQueries(): boolean {
   return useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
 }

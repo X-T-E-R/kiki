@@ -213,13 +213,13 @@ export async function assembleBrowseSnapshotSource(
   const meta = await timeSessionViewPhase('snapshot_metadata', fields, () => readColdSessionMeta(core, summary.workspaceId, sessionId), timing);
   timing.signal?.throwIfAborted();
   if (meta === undefined) throw new SnapshotNotFoundError(sessionId);
-  const cursor = await timeSessionViewPhase('snapshot_cursor', fields, () => broadcaster.getCursor(sessionId, timing.signal, true), timing);
-  timing.signal?.throwIfAborted();
-  const workspace = await timeSessionViewPhase('snapshot_workspace', fields,
-    () => core.accessor.get(IWorkspaceService).get(summary.workspaceId), timing);
+  const [cursor, workspace, facts] = await Promise.all([
+    timeSessionViewPhase('snapshot_cursor', fields, () => broadcaster.getCursor(sessionId, timing.signal, true), timing),
+    timeSessionViewPhase('snapshot_workspace', fields, () => core.accessor.get(IWorkspaceService).get(summary.workspaceId), timing),
+    resolveSessionBindingFacts(core, sessionId, summary.workspaceId, summary.usage, meta.agents?.['main'], timing.signal, { includeAccounting: false, sessionMetadata: meta }),
+  ]);
   timing.signal?.throwIfAborted();
   const { subagents, counts } = coldBrowseRoster(sessionId, meta);
-  const facts = await resolveSessionBindingFacts(core, sessionId, summary.workspaceId, summary.usage, meta.agents?.['main'], timing.signal, { includeAccounting: false, sessionMetadata: meta });
   return {
     as_of_seq: cursor.seq, epoch: cursor.epoch || `cold:${sessionId}`,
     session: toWireSession({ ...meta, workspaceId: summary.workspaceId }, workspace?.root ?? meta.cwd ?? '',

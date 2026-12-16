@@ -15,6 +15,7 @@ import {
   spaceItemRoute,
   spaceOwnChoices,
   spaceSettingsApi,
+  publishSpaceDetail,
   spaceSettingsKeys,
   spaceValueLabel,
   spaceSettingsClientKey,
@@ -119,7 +120,7 @@ function SpaceSettingsDetailContext({ target, name, onDetailChange }: SpaceSetti
       const api = spaceSettingsApi(client);
       const result = await api.undo(id, data.undo_id);
       if (!active.current) return;
-      queryClient.setQueryData(detailKey, result.detail);
+      publishSpaceDetail(queryClient, detailKey, result.detail);
       setFeedback({ tone: 'success', text: t('st.spaces.undone') });
     } catch (error) {
       if (active.current) setFeedback({ tone: 'error', text: errorText(locale, error) });
@@ -234,7 +235,7 @@ function SpaceSettingsDetailContext({ target, name, onDetailChange }: SpaceSetti
           onClose={() => { setDialog(null); }}
           onApplied={(result) => {
             if (!active.current) return;
-            queryClient.setQueryData(detailKey, result.detail);
+            publishSpaceDetail(queryClient, detailKey, result.detail);
             setFeedback({ tone: 'success', text: t('st.spaces.applied', { count: result.applied.length }) });
           }} />
       )}

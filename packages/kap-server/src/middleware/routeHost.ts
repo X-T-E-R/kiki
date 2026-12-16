@@ -27,7 +27,11 @@ export function mountRoute<
   extraOptions?: MountRouteExtraOptions<TBody, TParams, TQuery>,
 ): void {
   const options =
-    extraOptions === undefined ? route.options : { ...extraOptions, ...route.options };
+    extraOptions === undefined ? route.options : {
+      ...extraOptions,
+      ...route.options,
+      config: { ...extraOptions.config, ...route.options.config },
+    };
   switch (route.method) {
     case 'GET':
       app.get<DefinedRouteGeneric<TBody, TParams, TQuery>>(route.path, options, route.handler);

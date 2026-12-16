@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import pLimit from 'p-limit';
 
 import type { HookDef } from '#/features/externalHooks/internal/types';
 import { discoverFileSkills } from '#/app/skillCatalog/fileSkillDiscovery';
@@ -82,23 +83,7 @@ export class PluginManager {
 
   async load(): Promise<void> {
     await this.dispose();
-    const file = await readInstalled(this.kimiHomeDir);
-    const next = new Map<string, PluginRecord>();
-    const renamed = file.plugins.some((entry) => currentPluginId(entry.id) !== entry.id);
-    let migrationFailed = false;
-    for (const entry of preferredInstalledEntries(file.plugins)) {
-      try {
-        const migrated = await this.migrateRenamedEntry(entry);
-        next.set(migrated.id, await this.materialize(migrated));
-      } catch (error) {
-        migrationFailed = true;
-        const id = currentPluginId(entry.id);
-        next.set(id, fallbackErrorRecord(entry, error, this.records.get(id)));
-      }
-    }
-    await this.mergeInheritedRecords(next);
-    if (renamed && !migrationFailed) await this.persist(next);
-    this.records = next;
+    await this.reload();
   }
 
   private async migrateRenamedEntry(entry: InstalledRecord): Promise<InstalledRecord> {
@@ -516,19 +501,22 @@ export class PluginManager {
     const file = await readInstalled(this.kimiHomeDir);
     const next = new Map<string, PluginRecord>();
     const errors: Array<{ id: string; message: string }> = [];
-    for (const entry of preferredInstalledEntries(file.plugins)) {
+    const renamed = file.plugins.some((entry) => currentPluginId(entry.id) !== entry.id);
+    const records = await pLimit(renamed ? 1 : 8).map(preferredInstalledEntries(file.plugins), async (entry) => {
       try {
-        const migrated = await this.migrateRenamedEntry(entry);
-        next.set(migrated.id, await this.materialize(migrated));
+        return { record: await this.materialize(await this.migrateRenamedEntry(entry)) };
       } catch (error) {
         const id = currentPluginId(entry.id);
         const message = error instanceof Error ? error.message : String(error);
-        errors.push({ id, message });
-        next.set(id, fallbackErrorRecord(entry, error, this.records.get(id)));
+        return { record: fallbackErrorRecord(entry, error, this.records.get(id)), error: { id, message } };
       }
+    });
+    for (const { record, error } of records) {
+      next.set(record.id, record);
+      if (error) errors.push(error);
     }
     await this.mergeInheritedRecords(next);
-    if (errors.length === 0 && file.plugins.some((entry) => currentPluginId(entry.id) !== entry.id)) await this.persist(next);
+    if (errors.length === 0 && renamed) await this.persist(next);
     const added: string[] = [];
     for (const id of next.keys()) if (!prevIds.has(id)) added.push(id);
     const removed: string[] = [];

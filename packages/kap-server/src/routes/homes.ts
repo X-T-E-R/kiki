@@ -176,7 +176,7 @@ async function copySavedSsh(
   return copied;
 }
 
-export function registerHomesRoutes(app: RouteHost, scope: Scope, credentialFactory: SshCredentialFactory = defaultCredentialFactory): void {
+export function registerHomesRoutes(app: RouteHost, scope: Scope, credentialFactory: SshCredentialFactory = defaultCredentialFactory, afterFirstView?: Promise<void>): void {
   let writes: Promise<void> = Promise.resolve();
   function serialized<T>(work: () => Promise<T>): Promise<T> {
     const task = writes.then(work);
@@ -185,7 +185,7 @@ export function registerHomesRoutes(app: RouteHost, scope: Scope, credentialFact
   }
   const bootstrap = scope.accessor.get(IBootstrapService);
   const main = bootstrap.baseHomeDir ?? bootstrap.homeDir;
-  const preferences = registerSpacePreferenceRoutes(app, scope);
+  const preferences = registerSpacePreferenceRoutes(app, scope, afterFirstView);
   const list = defineRoute({
     method: 'GET', path: '/homes', success: { data: spacesResponseSchema },
     errors: { [ErrorCode.VALIDATION_FAILED]: {} },

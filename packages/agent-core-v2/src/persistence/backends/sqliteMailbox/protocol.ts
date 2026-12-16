@@ -26,7 +26,7 @@ export interface LegacyDeliveryPage {
 }
 
 export type MailboxOperation =
-  | { readonly type: 'owner'; readonly owner: MailboxOwner }
+  | { readonly type: 'owner'; readonly owner: MailboxOwner; readonly verifiedRevision?: string }
   | { readonly type: 'get'; readonly keys: readonly string[] }
   | { readonly type: 'find_identity'; readonly partition: string; readonly field: 'messageId' | 'legacyIdentity'; readonly value: string }
   | { readonly type: 'batch'; readonly ops: readonly MailboxWrite<unknown>[]; readonly owner?: MailboxOwner; readonly archive?: { readonly source: string; readonly rows: readonly MailboxRow[] }; readonly importCheckpoint?: { readonly source: string; readonly after: string; readonly items: number; readonly bytes: number } }
@@ -37,6 +37,7 @@ export type MailboxOperation =
   | { readonly type: 'legacy_deliveries'; readonly source: string; readonly after?: LegacyDeliveryCursor; readonly limit: number }
   | { readonly type: 'discard_archive'; readonly completedMigrationId?: string }
   | { readonly type: 'purge_expired'; readonly owner?: MailboxOwner; readonly limit?: number }
+  | { readonly type: 'quick_check' }
   | { readonly type: 'verify' }
   | { readonly type: 'backup'; readonly destination: string }
   | { readonly type: 'metadata'; readonly key: string; readonly value?: unknown }

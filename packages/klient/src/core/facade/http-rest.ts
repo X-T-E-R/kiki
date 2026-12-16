@@ -620,6 +620,7 @@ export interface HttpRestFacade {
     presets(): Promise<import('@kiki/protocol').SpacePresetsResponse>;
     list(): Promise<import('@kiki/protocol').ListSpacesResponse>;
     detail(id: string): Promise<import('@kiki/protocol').SpaceDetail>;
+    preferences(id: string): Promise<Pick<import('@kiki/protocol').SpaceDetail, 'preferences' | 'preference_authority'>>;
     preview(id: string, body: import('@kiki/protocol').SpacePlanRequest): Promise<import('@kiki/protocol').SpacePreview>;
     apply(id: string, body: import('@kiki/protocol').SpaceApplyRequest): Promise<import('@kiki/protocol').SpaceMutationResponse>;
     undo(id: string, undoId: string): Promise<import('@kiki/protocol').SpaceMutationResponse>;

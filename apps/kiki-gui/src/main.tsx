@@ -20,10 +20,10 @@ import { adoptWindowModeFromHost } from './lib/workModeStartup';
 import { applyColdNavigationIntent, beginNavWindow, consumeScopeReload, pendingScopeReloadScope } from './lib/navScope';
 import { resolveNotificationNavigationTarget } from './lib/notificationNavigation';
 import { launchWindowMode } from './lib/spaces';
-import { readDesktopPrefs } from '@kiki/session-core/settings';
+import { readDesktopPrefs, readSettings } from '@kiki/session-core/settings';
 import { writeLayoutPreferences } from '@kiki/session-core/settings/layoutPrefs';
 import { setWebAccessBootstrap, takeAccessCode } from './lib/webAccess';
-import { prefetchDeepLinkMeta } from './lib/bootMetaPrefetch';
+import { prefetchBootMeta } from './lib/bootMetaPrefetch';
 import { shouldUseMobileShell } from './mobile/mobileShellRoute';
 import './index.css';
 import './styles/motion.css';
@@ -72,9 +72,7 @@ async function redeemWebAccessLink(): Promise<void> {
 }
 
 async function start(): Promise<void> {
-  // Start `/api/meta`, `/api/sessions/:id`, and the klient WS session-view
-  // bootstrap immediately in parallel with JS bundle loading on deep links.
-  prefetchDeepLinkMeta();
+  prefetchBootMeta(readSettings().requestTimeoutSeconds * 1_000);
   // On plain browser hosts (no Tauri multi-space WebView switch and no pending
   // `#access=` exchange), kick off the shell, connection, and locale chunks
   // immediately so network download overlaps host/storage setup.
@@ -164,7 +162,7 @@ async function start(): Promise<void> {
   const bootZh = preferredLocale === 'zh'
     || (preferredLocale !== 'en' && typeof navigator !== 'undefined' && /^zh\b/i.test(navigator.language ?? ''));
   const [
-    { ShellEntry },
+    { ShellEntry, preloadActiveShell },
     { AppErrorBoundary },
     { I18nProvider },
     { ConnectionProvider },
@@ -174,10 +172,7 @@ async function start(): Promise<void> {
     { startZoomSync },
     { NavScopeBoundary },
   ] = await Promise.all([
-    import('./ShellEntry').then((mod) => {
-      void mod.preloadActiveShell();
-      return mod;
-    }),
+    import('./ShellEntry'),
     import('./components/AppErrorBoundary'),
     import('./i18n').then(async (mod) => {
       await mod.ensureInitialLocaleLoaded();
@@ -192,6 +187,8 @@ async function start(): Promise<void> {
     (mobileShell ? import('./mobile/MobileAppShell') : import('./App')).catch(() => undefined),
     (bootZh ? import('@kiki/session-core/i18n/zh') : import('@kiki/session-core/i18n/en')).catch(() => undefined),
   ]);
+
+  const shell = await preloadActiveShell();
 
   // Hydrate the active space's cached authoritative preferences before theme
   // and skin sync run, so a space-scoped skin never flashes back to device
@@ -216,7 +213,7 @@ async function start(): Promise<void> {
   let router: ReturnType<typeof createBrowserRouter> | undefined;
   function ConnectedRouter() {
     router ??= createBrowserRouter([
-      { path: '*', element: <AppErrorBoundary><NavScopeBoundary><ShellEntry /></NavScopeBoundary></AppErrorBoundary> },
+      { path: '*', element: <AppErrorBoundary><NavScopeBoundary><ShellEntry {...shell} /></NavScopeBoundary></AppErrorBoundary> },
     ]);
     return <RouterProvider router={router} />;
   }

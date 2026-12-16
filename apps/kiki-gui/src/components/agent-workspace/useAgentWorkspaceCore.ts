@@ -66,7 +66,7 @@ import {
 type LiveSettings = ReturnType<typeof settingsSnapshot>;
 
 import { useI18n } from '../../i18n';
-import { useDeferSecondaryBootQueries } from '../../lib/bootHydrationGate';
+import { useDeferCatalogQueries } from '../../lib/bootHydrationGate';
 import {
   agentProfileCatalogQueryKey,
   agentProfileCatalogRefetchInterval,
@@ -710,7 +710,7 @@ export function useAgentWorkspaceCore(
             : { mode: 'workspace', workspaceId: profileWorkspaceId, effective: true },
     [mainProfileCatalog !== undefined, profileCwd, profileWorkspaceId],
   );
-  const deferSecondaryBoot = useDeferSecondaryBootQueries();
+  const deferSecondaryBoot = useDeferCatalogQueries();
   const agentProfilesQuery = useQuery({
     queryKey: agentProfileCatalogQueryKey(agentProfileCatalogMode),
     queryFn: () => fallbackOnEmbedForbidden(

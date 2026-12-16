@@ -87,6 +87,7 @@ describe('bounded session-view canonical reads', () => {
       assertReadableAgent: () => {},
       verifyTranscriptLiveCoverage: async () => true,
       isTranscriptLiveCoverageVerified: () => true,
+      resolveSessionDiskLocation: async () => undefined,
       detailLocator: () => ({ readCanonicalEntity: locatorRead }),
       forSessionLive: () => ({ getAgent: (id: string) => id === 'agent-1363' ? transcript : undefined, agents: () => [{ agentId: 'agent-1363', type: 'sub' as const }] }),
       ensureAgentHistory: async () => transcript,
@@ -258,12 +259,12 @@ describe('bounded session-view canonical reads', () => {
       expect(secondPage?.items.map(item => item.kind === 'turn' ? item.turnId : item.kind)).toEqual(['t19']);
 
       slow = true;
-      const previewPromise = readSessionViewTranscriptPage(service, 'fixture-session', { agentId: 'main', pageSize: 1 }).catch(err => err);
+      const previewPromise = readSessionViewTranscriptPage(service, 'fixture-session', { agentId: 'main', pageSize: 1 }).catch(error => error);
       await vi.advanceTimersByTimeAsync(5_000);
       expect(await previewPromise).toBeInstanceOf(CanonicalEntityPreparingError);
 
       const clientAbort = new AbortController();
-      const abortPromise = readSessionViewTranscriptPage(service, 'fixture-session', { agentId: 'main', beforeItem: 'turn:t20', signal: clientAbort.signal }).catch(err => err);
+      const abortPromise = readSessionViewTranscriptPage(service, 'fixture-session', { agentId: 'main', beforeItem: 'turn:t20', signal: clientAbort.signal }).catch(error => error);
       clientAbort.abort(new DOMException('Client left view', 'AbortError'));
       expect(await abortPromise).toMatchObject({ name: 'AbortError' });
 
@@ -770,7 +771,7 @@ describe('bounded session-view canonical reads', () => {
       if (beforeItem !== undefined) expect(JSON.parse(Buffer.from(beforeItem, 'base64url').toString()).beforeTurn).toBe(boundary);
     } while (beforeItem !== undefined);
     expect(markerOnly).toBeGreaterThan(1);
-    expect([...seen].sort()).toEqual(snapshot.items.map(item => item.kind === 'turn' ? item.turnId : item.kind === 'marker' ? item.markerId : item.refId).sort());
+    expect([...seen].toSorted()).toEqual(snapshot.items.map(item => item.kind === 'turn' ? item.turnId : item.kind === 'marker' ? item.markerId : item.refId).toSorted());
   });
 
   it('keeps forward windows contiguous through decoded-budget cuts and marker-only pages', async () => {

@@ -7,6 +7,7 @@ import { readLocalOwnerToken } from '@kiki/kap-server/instance-discovery';
 
 import { createKimiCodeHostIdentity, getVersion } from '../cli/version';
 import { getBrowserDriverFile } from '../native/native-assets';
+import { deferDesktopDocs, installDesktopDocs } from '../native/desktop-docs';
 import { findServerWebAssetsDir } from '../native/web-assets';
 import { installServerDiagnostics } from './server-diagnostics';
 import { writeConnection } from './serve';
@@ -35,6 +36,7 @@ export function startServeServerImpl(
     serverVersion: version,
     hostIdentity: createKimiCodeHostIdentity(version, { homeDir: options.homeDir }),
     webAssetsDir,
+    onFirstViewReady: deferDesktopDocs ? () => installDesktopDocs(options.homeDir) : undefined,
     browserDriverPath: getBrowserDriverFile() ?? undefined,
   });
 }

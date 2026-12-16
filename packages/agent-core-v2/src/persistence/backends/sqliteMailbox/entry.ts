@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 
 import { MAILBOX_SQLITE_APPLICATION_ID as APPLICATION_ID, type LegacyDeliveryCursor, type MailboxOperation, type MailboxOwner, type MailboxRequest, type MailboxResponse, type MailboxRow } from '#/persistence/backends/sqliteMailbox/protocol';
 
+import { mailboxRevision } from '#/persistence/backends/sqliteMailbox/revision';
 import { RESOURCE_DEFAULTS } from '#/_base/node/resourceDefaults';
 import { warnIfWorkerHeapLimit } from '#/_base/node/workerHeapPolicy';
 
@@ -32,7 +33,7 @@ function rollbackQuietly(db: DatabaseSync): void {
   try { db.exec('ROLLBACK'); } catch {}
 }
 
-function open(): DatabaseSync {
+function open(verifiedRevision?: string): DatabaseSync {
   if (connection !== undefined) return connection;
   if (!configuration.create && !existsSync(configuration.database)) throw new Error('Canonical mailbox database is missing; restore its consistent backup');
   if (configuration.create) mkdirSync(dirname(configuration.database), { recursive: true, mode: 0o700 });
@@ -56,6 +57,9 @@ function open(): DatabaseSync {
     db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA cache_size=-8192; PRAGMA journal_size_limit=67108864');
     db.exec('BEGIN IMMEDIATE');
     try {
+      if (verifiedRevision !== undefined && mailboxRevision(configuration.database) !== verifiedRevision) {
+        throw Object.assign(new Error('The verified canonical mailbox or WAL changed before acquiring the writer.'), { code: 'mailbox.migration_required' });
+      }
       const application = Number(db.prepare('PRAGMA application_id').get()!['application_id']);
       const version = Number(db.prepare('PRAGMA user_version').get()!['user_version']);
       if ((application !== 0 && application !== APPLICATION_ID) || version > 1 || (!configuration.create && (application !== APPLICATION_ID || version !== 1))) throw new Error('Unsupported canonical mailbox SQLite schema');
@@ -212,7 +216,7 @@ async function execute(operation: MailboxOperation): Promise<unknown> {
     connection = undefined;
     return undefined;
   }
-  const db = open();
+  const db = open(operation.type === 'owner' ? operation.verifiedRevision : undefined);
   switch (operation.type) {
     case 'owner': return transaction((db) => {
       if (metadata(db, 'authority') !== 'sqlite') throw new Error('Mailbox migration has not published SQLite authority');
@@ -345,6 +349,7 @@ async function execute(operation: MailboxOperation): Promise<unknown> {
       if (operation.value === undefined) return metadata(db, operation.key);
       return transaction((db) => { db.prepare('INSERT INTO metadata VALUES(?,?) ON CONFLICT(key) DO UPDATE SET json=excluded.json').run(operation.key, JSON.stringify(operation.value)); });
     }
+    case 'quick_check': return db.prepare('PRAGMA quick_check(1)').get()?.['quick_check'];
     case 'verify': return verify(db);
     case 'backup': {
       if (existsSync(operation.destination)) throw new Error('Mailbox backup destination already exists');

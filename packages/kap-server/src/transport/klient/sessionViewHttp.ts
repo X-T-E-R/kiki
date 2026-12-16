@@ -37,6 +37,7 @@ import { recordSessionViewTiming, timeSessionViewPhase, type SessionViewTimingCo
 export const KLIENT_SESSION_VIEW_PATH = '/api/klient/session-view';
 
 export interface SessionViewHttpOptions {
+  readonly firstView?: { begin(): void; ready(): void };
   readonly sessionViewBroadcaster?: SessionEventBroadcaster;
   readonly sessionViewTranscriptService?: TranscriptService;
 }
@@ -153,7 +154,7 @@ export class SessionViewHttpConnection {
     private readonly broadcaster: SessionEventBroadcaster | undefined,
     private readonly send: (frame: KlientFrame) => void,
     private readonly sendError: (id: string, error: unknown, attachSeq?: number) => void,
-    private readonly browse?: { readonly core: Scope; readonly service?: TranscriptService; readonly logger?: SessionViewTimingContext['logger'] },
+    private readonly browse?: { readonly firstView?: SessionViewHttpOptions['firstView']; readonly core: Scope; readonly service?: TranscriptService; readonly logger?: SessionViewTimingContext['logger'] },
   ) {
     const manager = browse?.core.accessor.get(ISessionManager);
     this.activationListener = manager?.onDidCreateSession?.(({ sessionId }) => {
@@ -235,6 +236,7 @@ export class SessionViewHttpConnection {
     if (coverage && !acceptsTranscriptCoverage(data.transcript_coverage_version)) {
       throw new RPCError(40001, TRANSCRIPT_CLIENT_UPGRADE_MESSAGE);
     }
+    if (coverage) this.browse?.firstView?.begin();
     const previous = this.views.get(id);
     if (previous !== undefined && previous.sessionId !== frame.sessionId) this.detach(id);
     const target = this.views.get(id)?.target ?? new SessionViewTarget(frame.sessionId, (signal) => {
@@ -328,6 +330,7 @@ export class SessionViewHttpConnection {
       }
       target.finish({ seq: cursor.seq, epoch }, data.reconnected === true);
       recordSessionViewTiming(behind ? 'attach_resync' : 'attach_ready', attachedAt, fields, timing);
+      if (coverage && !behind) this.browse?.firstView?.ready();
       return;
     }
     const attached = await timeSessionViewPhase('attach_subscribe', fields, () => broadcaster.subscribe(fields.sessionId, target, undefined, input.transcriptGrades, {
@@ -356,6 +359,7 @@ export class SessionViewHttpConnection {
       if (snapshot === undefined || this.views.get(id) !== view || this.frames.get(id) !== frame) return;
       target.finish({ seq: snapshot.as_of_seq, epoch: snapshot.epoch }, data.reconnected === true);
       recordSessionViewTiming('attach_ready', attachedAt, fields, timing);
+      if (coverage) this.browse?.firstView?.ready();
       return;
     }
     const replay = await timeSessionViewPhase('attach_replay', fields,
@@ -379,6 +383,7 @@ export class SessionViewHttpConnection {
     }
     target.finish({ seq: replay.currentSeq, epoch: replay.epoch }, data.reconnected === true);
     recordSessionViewTiming('attach_ready', attachedAt, fields, timing);
+    if (coverage) this.browse?.firstView?.ready();
   }
 
   private detach(id: string): void {

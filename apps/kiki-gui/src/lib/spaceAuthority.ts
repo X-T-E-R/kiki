@@ -19,6 +19,8 @@ import type { SpaceDetail, SpacePreferenceValues } from '@kiki/protocol';
 import type { KikiClient } from './client';
 import { SPACE_ITEM_IDS, spaceSettingsApi, type SpacePreferenceItem } from './spaceSettings';
 
+type PreferenceFrame = Pick<SpaceDetail, 'preferences' | 'preference_authority'>;
+
 export interface SpaceIdentity {
   readonly serverId: string;
   readonly homeId: string;
@@ -158,7 +160,7 @@ function publish(next: SpaceAuthorityState): void {
 }
 
 /** Remember one space's values for the next launch, without touching the rest. */
-function rememberValues(identity: SpaceIdentity, detail: SpaceDetail, lastKnown = true): void {
+function rememberValues(identity: SpaceIdentity, detail: PreferenceFrame, lastKnown = true): void {
   const cache = readCache();
   const values = detail.preferences;
   writeCache({
@@ -187,7 +189,7 @@ export function loadCachedSpacePreferences(homeId: string, serverId?: string): v
 }
 
 /** Accept a fresh detail without discarding this identity's unsaved edits. */
-export function configureSpaceAuthority(identity: SpaceIdentity, detail: SpaceDetail): void {
+export function configureSpaceAuthority(identity: SpaceIdentity, detail: PreferenceFrame | SpaceDetail): void {
   const same = holdsIdentity(identity);
   if (!same) resetGeneration();
   rememberValues(identity, detail);
@@ -274,7 +276,7 @@ function notifySinks(): void {
 }
 
 /** Preserve fields saved since a request began; revisions on the wire are opaque. */
-function reconcileDetail(identity: SpaceIdentity, detail: SpaceDetail, version: number, stale: readonly SpacePreferenceItem[] = []): SpaceDetail {
+function reconcileDetail<T extends PreferenceFrame>(identity: SpaceIdentity, detail: T, version: number, stale: readonly SpacePreferenceItem[] = []): T {
   if (!holdsIdentity(identity) || state.confirmed === null) return detail;
   const preferences = { ...detail.preferences };
   for (const item of Object.keys(SPACE_ITEM_IDS) as SpacePreferenceItem[]) {
@@ -284,6 +286,12 @@ function reconcileDetail(identity: SpaceIdentity, detail: SpaceDetail, version: 
   }
   const savedWhilePending = Object.values(fieldVersions).some((saved) => saved > version);
   return { ...detail, preferences, preference_authority: savedWhilePending ? state.authoritative : detail.preference_authority };
+}
+
+export async function readSpacePreferenceFrame(client: KikiClient, identity: SpaceIdentity): Promise<PreferenceFrame> {
+  const version = confirmedVersion;
+  const values = await spaceSettingsApi(client).preferences(identity.homeId);
+  return reconcileDetail(identity, values, version);
 }
 
 /** A background detail read must not undo a save completed while it was pending. */

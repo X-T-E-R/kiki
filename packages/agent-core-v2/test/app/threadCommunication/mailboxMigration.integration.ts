@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createTestTempDir } from '../../helpers/temp';
 import { createMailboxMigrationService } from '#/persistence/backends/sqliteMailbox/migration';
+import { prepareRuntimeMailbox } from '#/persistence/backends/sqliteMailbox/runtimeIntegrity';
 import { CanonicalMailboxDatabase } from '#/persistence/backends/sqliteMailbox/database';
 import { assertMailboxStartupReady, assertMailboxStartupReadySync, authorityPath, mailboxDirectory, migrationPath, openRuntimeMailbox, readMailboxAuthority } from '#/persistence/backends/sqliteMailbox/authority';
 
@@ -735,6 +736,45 @@ describe('canonical mailbox SQLite migration', () => {
     expect((await migration.status()).canRollback).toBe(false);
     expect(await readMailboxAuthority(home)).toMatchObject({ migrationId: second.migrationId });
   });
+
+  it('shares deferred verification, refuses a corrupt page and invalidates proof on WAL replacement before claiming the writer', async () => {
+    const first = await openRuntimeMailbox(home, { hostId: 'initial', epoch: 1 });
+    const database = first.database;
+    await first.close();
+    const writer = new DatabaseSync(database);
+    const file = await open(database, 'r+');
+    try {
+      writer.exec(`PRAGMA wal_autocheckpoint=0; CREATE TABLE padding (bytes BLOB); INSERT INTO padding VALUES (zeroblob(17825792));
+        CREATE TABLE probe (n INTEGER); INSERT INTO probe VALUES (1); PRAGMA wal_checkpoint(TRUNCATE)`);
+      const offset = Number(writer.prepare("SELECT (rootpage-1)*page_size AS offset FROM sqlite_master, pragma_page_size WHERE name='probe'").get()!['offset']);
+      const pageType = Buffer.alloc(1);
+      await file.read(pageType, 0, 1, offset);
+      await file.write(Buffer.of(255), 0, 1, offset);
+      const gate = Promise.withResolvers<void>();
+      const cancelled = new AbortController();
+      const running = new AbortController();
+      const a = prepareRuntimeMailbox(home, gate.promise, cancelled.signal)!;
+      const b = prepareRuntimeMailbox(home, gate.promise, running.signal)!;
+      cancelled.abort();
+      expect(a).toBeDefined();
+      expect(b).toBeDefined();
+      const opening = openRuntimeMailbox(home, { hostId: 'next', epoch: 2 });
+      await Promise.all([a, b, opening].map(result => expect(result).rejects.toMatchObject({ code: 'mailbox.migration_required' })));
+      gate.resolve();
+      expect(writer.prepare("SELECT json FROM metadata WHERE key='owner'").get()?.['json']).toBe(JSON.stringify({ hostId: 'initial', epoch: 1 }));
+      running.abort();
+      expect(() => assertMailboxStartupReadySync(home)).toThrow('Cannot verify');
+      await file.write(pageType, 0, 1, offset);
+      const active = new AbortController();
+      await prepareRuntimeMailbox(home, Promise.resolve(), active.signal);
+      writer.exec('UPDATE probe SET n=2');
+      await expect(openRuntimeMailbox(home, { hostId: 'next', epoch: 2 })).rejects.toMatchObject({ code: 'mailbox.migration_required' });
+      active.abort();
+      writer.exec('UPDATE probe SET n=3');
+      const reopened = await openRuntimeMailbox(home, { hostId: 'next', epoch: 2 });
+      await reopened.close();
+    } finally { await file.close(); writer.close(); }
+  }, 20_000);
 
   it.each(['database', 'authority', 'schema'] as const)('preserves the selected mailbox after a %s read failure', async (part) => {
     const opened = await openRuntimeMailbox<Record<string, unknown>>(home, { hostId: 'example-owner', epoch: 1 });

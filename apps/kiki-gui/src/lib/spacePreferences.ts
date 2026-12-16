@@ -32,7 +32,7 @@ import {
   importDevicePreferences,
   loadCachedSpacePreferences,
   markSpaceDeviceConflict,
-  readSpacePreferenceDetail,
+  readSpacePreferenceFrame,
   resolveSpaceDeviceConflict,
   writeSpacePreferenceValues,
   spaceAuthorityServerSnapshot,
@@ -43,7 +43,7 @@ import {
   type SpaceAuthorityState,
   type SpaceIdentity,
 } from './spaceAuthority';
-import { spaceSettingsKeys, type SpacePreferenceItem, type SpaceSettingsTarget } from './spaceSettings';
+import { publishSpaceDetail, spaceSettingsKeys, type SpacePreferenceItem, type SpaceSettingsTarget } from './spaceSettings';
 
 export function useSpaceAuthorityState(): SpaceAuthorityState {
   return useSyncExternalStore(subscribeSpaceAuthority, spaceAuthoritySnapshot, spaceAuthorityServerSnapshot);
@@ -157,10 +157,10 @@ export function useSpacePreferencesFrame(target: SpaceSettingsTarget | null): vo
   const spaceId = identity?.homeId ?? 'unidentified';
   const serverIdentity = identity?.serverId;
   const detail = useQuery({
-    queryKey: [...spaceSettingsKeys.detail(spaceId), serverIdentity ?? 'unidentified'],
+    queryKey: [...spaceSettingsKeys.detail(spaceId), serverIdentity ?? 'unidentified', 'preferences'],
     queryFn: async ({ signal }) => {
       if (identity === null || client === null) throw new Error('Space server is unidentified');
-      const next = await readSpacePreferenceDetail(client, identity);
+      const next = await readSpacePreferenceFrame(client, identity);
       signal.throwIfAborted();
       return next;
     },
@@ -204,7 +204,10 @@ export function useSpacePreferencesFrame(target: SpaceSettingsTarget | null): vo
       client: () => client,
       spaceId: () => spaceId,
       identity: () => identity,
-      onDetail: (next: SpaceDetail) => { queryClient.setQueryData([...spaceSettingsKeys.detail(spaceId), serverIdentity ?? 'unidentified'], next); },
+      onDetail: (next: SpaceDetail) => {
+        const key = [...spaceSettingsKeys.detail(spaceId), serverIdentity ?? 'unidentified'];
+        publishSpaceDetail(queryClient, key, next);
+      },
     });
     return () => { configureSpacePreferencePorts(undefined); };
   }, [queryClient, client, spaceId, serverIdentity]);

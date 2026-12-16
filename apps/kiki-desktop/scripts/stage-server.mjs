@@ -249,9 +249,10 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
   await rm(serverOutDir, { recursive: true, force: true });
   await mkdir(serverOutDir, { recursive: true });
 
-  console.log('[stage-server] Bundling server-entry.mjs, sqlite-indexer.mjs, and 9 worker entries...');
+  console.log('[stage-server] Bundling server-entry.mjs, sqlite-indexer.mjs, and 10 worker entries...');
   const bundleSpecs = [
     { name: 'server-entry', entry: resolve(kimiCodeRoot, 'src/native-entry.ts'), worker: false },
+    { name: 'product-docs-worker', entry: resolve(kimiCodeRoot, 'src/native/product-docs-worker.ts'), worker: true },
     { name: 'sqlite-indexer', entry: resolve(repoRoot, 'packages/kap-server/src/search/sqlite/indexerDev.ts'), worker: false },
     { name: 'sqlite-query-worker', entry: resolve(repoRoot, 'packages/kap-server/src/search/sqlite/queryEntry.ts'), worker: true },
     { name: 'history-navigation-worker', entry: resolve(repoRoot, 'packages/kap-server/src/services/history/worker/entry.ts'), worker: true },
@@ -296,6 +297,7 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
         __KIKI_COMMIT__: JSON.stringify(commit),
         __KIKI_BUILD_TARGET__: JSON.stringify(target),
         __KIKI_NATIVE_BUNDLE__: 'true',
+        __KIKI_DESKTOP_SERVER__: 'true',
       },
       deps: {
         alwaysBundle: spec.worker
@@ -501,6 +503,7 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
   }
 
   const runtimeFilePairs = [
+    ['product-docs-worker', 'product-docs-worker.mjs', 0o644],
     [KAP_SQLITE_QUERY_WORKER_ASSET.key, 'sqlite-query-worker.mjs', 0o644],
     [KAP_HISTORY_NAVIGATION_WORKER_ASSET.key, 'history-navigation-worker.mjs', 0o644],
     [KAP_USAGE_PARSER_WORKER_ASSET.key, 'usage-parser-worker.mjs', 0o644],
@@ -550,6 +553,11 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
   await writeFile(join(serverOutDir, 'native-addons.json'), `${JSON.stringify(manifest, null, 2)}\n`);
 
   if (target === `${process.platform}-${process.arch}` && existsSync(stagedNode.binaryPath)) {
+    const cacheDir = join(serverOutDir, 'compile-cache');
+    runChecked(stagedNode.binaryPath, ['--use-system-ca', join(serverOutDir, 'server-entry.mjs'), '--version'], {
+      cwd: serverOutDir,
+      env: { SystemRoot: env.SystemRoot, NODE_COMPILE_CACHE: cacheDir, NODE_COMPILE_CACHE_PORTABLE: '1' },
+    });
     console.log(
       `[stage-server] Probing staged bundled Node v${stagedNode.nodeVersion} (--use-system-ca, native addons, node-pty spawn, sqlite, worker_threads)...`,
     );

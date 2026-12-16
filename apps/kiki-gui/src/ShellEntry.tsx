@@ -4,37 +4,24 @@ import { useLocation } from 'react-router-dom';
 import { EditableInputContextMenu } from './components/EditableInputContextMenu';
 import { shouldUseMobileShell } from './mobile/mobileShellRoute';
 
-let mobileShellPromise: Promise<{ default: (typeof import('./mobile/MobileAppShell'))['MobileAppShell'] }> | undefined;
-let desktopAppPromise: Promise<{ default: (typeof import('./App'))['App'] }> | undefined;
+const MobileAppShell = lazy(() => import('./mobile/MobileAppShell').then((mod) => ({ default: mod.MobileAppShell })));
+const DesktopApp = lazy(() => import('./App').then((mod) => ({ default: mod.App })));
 
-function loadMobileShell() {
-  mobileShellPromise ??= import('./mobile/MobileAppShell').then((mod) => ({ default: mod.MobileAppShell }));
-  return mobileShellPromise;
+export async function preloadActiveShell(location: Pick<Location, 'pathname' | 'search'> = window.location) {
+  return shouldUseMobileShell(location)
+    ? { Mobile: (await import('./mobile/MobileAppShell')).MobileAppShell, Desktop: DesktopApp }
+    : { Mobile: MobileAppShell, Desktop: (await import('./App')).App };
 }
-
-function loadDesktopApp() {
-  desktopAppPromise ??= import('./App').then((mod) => ({ default: mod.App }));
-  return desktopAppPromise;
-}
-
-export function preloadActiveShell(
-  location: Pick<Location, 'pathname' | 'search'> = window.location,
-): Promise<unknown> {
-  return shouldUseMobileShell(location) ? loadMobileShell() : loadDesktopApp();
-}
-
-const MobileAppShell = lazy(loadMobileShell);
-const DesktopApp = lazy(loadDesktopApp);
 
 /** Mobile chat loads the shared Transcript and Composer without loading the desktop App. */
-export function ShellEntry() {
+export function ShellEntry({ Mobile, Desktop }: Awaited<ReturnType<typeof preloadActiveShell>>) {
   const location = useLocation();
   const useMobile = shouldUseMobileShell(location);
 
   return (
     <>
       <Suspense fallback={<div className="min-h-dvh w-full bg-paper" aria-busy="true" />}>
-        {useMobile ? <MobileAppShell /> : <DesktopApp />}
+        {useMobile ? <Mobile /> : <Desktop />}
       </Suspense>
       <EditableInputContextMenu />
     </>

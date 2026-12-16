@@ -122,7 +122,7 @@ import { isCoarsePointer, usePhoneMode } from '../lib/layoutHooks';
 import { pushToast } from '../lib/toasts';
 import { matchesShortcutAction } from '../lib/shortcuts';
 import { useRemoteConnections } from '../lib/remoteConnections';
-import { useDeferSecondaryBootQueries } from '../lib/bootHydrationGate';
+import { useDeferCatalogQueries, useDeferSecondaryBootQueries } from '../lib/bootHydrationGate';
 import { useConnection } from '../state/connection';
 import { useProfileFilePreview } from '../lib/profileFilePreview';
 import { resolveProfileIcon } from '../lib/profileIcon';
@@ -1632,7 +1632,7 @@ function ComposerFull({
 
   // The effective catalog validates selections without erasing them on an
   // unavailable server or directory; the picker remains a recovery path.
-  const deferSecondaryBoot = useDeferSecondaryBootQueries();
+  const deferSecondaryBoot = useDeferCatalogQueries();
   const agentProfilesQuery = useQuery({
     queryKey: agentProfileCatalogQueryKey(agentProfileCatalogMode),
     queryFn: () => fallbackOnEmbedForbidden(

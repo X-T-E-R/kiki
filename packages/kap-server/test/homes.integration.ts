@@ -195,6 +195,9 @@ describe('space registration REST', () => {
     expect((await settings(child, id)).preferences).toMatchObject({ theme: 'dark', foldSteps: true });
     await edit(child, id, [{ id: 'pref:defaultAppendTiming', value: 'tasks_done' }]);
     const detail = await settings(child, id);
+    const frame = await call(child, `/api/homes/${id}/settings?view=preferences`);
+    expect(frame.code).toBe(0);
+    expect(frame.data).toEqual({ preferences: detail.preferences, preference_authority: detail.preference_authority });
     expect(detail.items.find((item) => item.id === 'pref:defaultAppendTiming')?.selection).toMatchObject({ mode: 'fixed', reason: 'edited' });
     expect(detail.items.find((item) => item.id === 'pref:foldSteps')?.selection.mode).toBe('follow');
     await child.close(); servers.splice(servers.indexOf(child), 1);

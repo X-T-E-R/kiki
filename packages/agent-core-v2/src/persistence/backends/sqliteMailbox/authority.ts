@@ -8,6 +8,7 @@ import { HomeRuntimeError } from '#/app/runtimeHost/errors';
 import type { MailboxMigrationSource, MailboxMigrationStatus } from '#/app/threadCommunication/mailboxMigration';
 import { acquireFileLock } from '../node-fs/fileLock';
 import { CanonicalMailboxDatabase } from './database';
+import { verifyRuntimeMailbox } from './runtimeIntegrity';
 import type { MailboxOwner } from './protocol';
 import {
   assertMailboxStartupReady,
@@ -181,7 +182,7 @@ export async function readMailboxAuthority(homeDir: string): Promise<MailboxAuth
   return authority;
 }
 
-export async function openRuntimeMailbox<V>(homeDir: string, owner: MailboxOwner): Promise<CanonicalMailboxDatabase<V>> {
+export async function openRuntimeMailbox<V>(homeDir: string, owner: MailboxOwner, assertOwner?: () => void): Promise<CanonicalMailboxDatabase<V>> {
   checkLocalHome(homeDir);
   let authority = await readMailboxAuthority(homeDir);
   const initializeFresh = async (): Promise<MailboxAuthority> => {
@@ -217,9 +218,11 @@ export async function openRuntimeMailbox<V>(homeDir: string, owner: MailboxOwner
     authority = await initializeFresh();
   }
   const dbPath = join(mailboxDirectory(homeDir), authority.database);
+  const verifiedRevision = await verifyRuntimeMailbox(homeDir, dbPath);
+  assertOwner?.();
   const db = new CanonicalMailboxDatabase<V>(dbPath);
   try {
-    await db.claimOwner(owner);
+    await db.claimOwner(owner, verifiedRevision);
     return db;
   } catch (error) {
     await db.close();

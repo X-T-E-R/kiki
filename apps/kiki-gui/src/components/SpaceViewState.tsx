@@ -7,6 +7,7 @@ import { useHost } from '../host';
 import { isDesktopHost } from '../host/host';
 import { useI18n } from '../i18n';
 import { createBotRoomApi } from '../lib/botRooms';
+import { takePrefetchedSession } from '../lib/bootMetaPrefetch';
 import { isSessionNotFoundMessage } from '../lib/client';
 import { placeNewPath, stripPlacePrefix } from '../lib/placeRoutes';
 import { markSpaceViewRoute, writeSpaceViewRoute } from '../lib/spaceViewState';
@@ -43,7 +44,7 @@ export function SpaceViewMemory() {
 
 /** Check id-bearing routes before their controllers or task queries mount. */
 export function SpaceViewState({ children }: { readonly children: ReactNode }) {
-  const { client, scopeId } = useConnection();
+  const { client, config, scopeId } = useConnection();
   const host = useHost();
   const { t } = useI18n();
   const location = useLocation();
@@ -87,11 +88,12 @@ export function SpaceViewState({ children }: { readonly children: ReactNode }) {
     enabled: targetId !== undefined,
     staleTime: verifiedHere ? VERIFIED_NAV_STALE_MS : 0,
     retry: false,
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (sessionId !== undefined) {
         for (let attempt = 0; ; attempt += 1) {
           try {
-            const verifiedSession = await client.getSession(sessionId);
+            const admission = await takePrefetchedSession(config, sessionId, signal);
+            const verifiedSession = admission ?? await client.getSession(sessionId);
             if (verifiedSession !== undefined && verifiedSession !== null) {
               // Seed the place query cache with the verified session record so
               // SessionView knows persistence ('saved' vs 'temporary') on frame 0.

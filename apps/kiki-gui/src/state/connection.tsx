@@ -90,7 +90,7 @@ import {
   webEntryProblemFor,
   type WebAccessBootstrap,
 } from '../lib/webAccess';
-import { takePrefetchedMeta } from '../lib/bootMetaPrefetch';
+import { prefetchBootMeta, takePrefetchedMeta } from '../lib/bootMetaPrefetch';
 
 export type { ConnectionConfig } from './connectionConfig';
 
@@ -907,6 +907,7 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
             return;
           }
           if (onPeer || !stillWanted()) return;
+          if (startedFor === null && startedEpoch === 0 && remoteBootRef.current === null) prefetchBootMeta(requestTimeoutMs, local.config);
           if (retained !== null) scopesRef.current.get(retained.scopeId)?.clear();
           verifiedDesktopRef.current = null;
           desktopRecoveryRef.current = null;
@@ -1320,7 +1321,8 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
     setConnectError(null);
     const restored = staged?.client === client ? staged : restoredMetaRef.current?.client === client ? restoredMetaRef.current : null;
     if (restored !== null) restoredMetaRef.current = null;
-    const prefetched = restored === null && endpoint !== null && token !== null ? takePrefetchedMeta(endpoint, token) : null;
+    const prefetch = new AbortController();
+    const prefetched = restored === null && endpoint !== null && token !== null ? takePrefetchedMeta(endpoint, token, prefetch.signal) : null;
     const metaPromise = restored !== null
       ? Promise.resolve(restored.meta)
       : prefetched !== null
@@ -1422,6 +1424,7 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
     );
     return () => {
       cancelled = true;
+      prefetch.abort();
       if (retryTimer !== undefined) clearTimeout(retryTimer);
     };
   }, [client, config, selection?.persist, selection?.source, metaAttempt]);

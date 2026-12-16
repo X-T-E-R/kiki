@@ -313,7 +313,7 @@ class KlientHttpConnection {
     this.terminals = new TerminalHttpConnection(scope, opts.enableTerminals === true && terminalTransportAllowed && (peer === undefined || peer.meshCapabilities?.includes('execute') === true), (frame) => this.send(frame), peer?.signal);
     this.sessionViews = new SessionViewHttpConnection(opts.sessionViewBroadcaster,
       (frame) => this.send(frame), (id, error, attachSeq) => this.sendError('view_error', id, error, undefined, attachSeq),
-      { core: scope, service: opts.sessionViewTranscriptService, logger: app.log });
+      { core: scope, service: opts.sessionViewTranscriptService, logger: app.log, firstView: opts.firstView });
     this.peerBridge = new PeerBridgeConnection(
       peer?.grantId,
       opts.peerBridgeRegistry,

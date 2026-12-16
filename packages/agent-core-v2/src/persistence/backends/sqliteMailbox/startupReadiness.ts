@@ -70,6 +70,16 @@ export function assertMailboxStartupReadySync(homeDir: string): void {
   inspectMailboxStartup(homeDir, (database) => database);
 }
 
+export function inspectRuntimeMailbox(homeDir: string, expected?: string): string | undefined {
+  let deferred: string | undefined;
+  const result = inspectMailboxStartup(homeDir, (database) => {
+    if (expected !== undefined && database !== expected) throw migrationRequired(homeDir);
+    return database;
+  }, (database) => { deferred = database; });
+  if (expected !== undefined && result === undefined) throw migrationRequired(homeDir);
+  return deferred;
+}
+
 export function readMailboxStatusSync(homeDir: string): { hasNewWrites: boolean } | undefined {
   return inspectMailboxStartup(homeDir, (database) => {
     if (lstatSync(database + '-wal', { throwIfNoEntry: false })?.size) {
@@ -84,7 +94,7 @@ export function readMailboxStatusSync(homeDir: string): { hasNewWrites: boolean 
   });
 }
 
-function inspectMailboxStartup(homeDir: string, location: (database: string) => string): { hasNewWrites: boolean } | undefined {
+function inspectMailboxStartup(homeDir: string, location: (database: string) => string, deferLarge?: (database: string) => void): { hasNewWrites: boolean } | undefined {
   checkLocalHome(homeDir);
   const manifest = readOptionalJsonSync<StartupMigrationManifest>(migrationPath(homeDir));
   if (manifest !== undefined && (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest))) {
@@ -114,14 +124,23 @@ function inspectMailboxStartup(homeDir: string, location: (database: string) => 
       if (header?.['application_id'] !== MAILBOX_SQLITE_APPLICATION_ID || header['user_version'] !== 1) {
         throw new Error('Unsupported canonical mailbox SQLite schema');
       }
-      const metadata = db.prepare("SELECT key, json FROM metadata WHERE key IN ('authority', 'hasNewWrites')").all();
+      const metadata = db.prepare("SELECT key, json FROM metadata WHERE key IN ('authority', 'hasNewWrites', 'migrationReady')").all();
       const authRow = metadata.find((row) => row['key'] === 'authority');
       if (authRow?.['json'] !== '"sqlite"') {
         throw new HomeRuntimeError('mailbox.migration_required', `Mailbox database authority is not active. Review kiki storage status --home "${homeDir}" and finish its recovery action before starting Kiki.`);
       }
-      const checkValue = db.prepare('PRAGMA quick_check(1)').get()?.['quick_check'];
-      if (checkValue !== 'ok') {
-        throw new Error(typeof checkValue === 'string' ? checkValue : 'Mailbox integrity check failed');
+      if (metadata.find((row) => row['key'] === 'migrationReady')?.['json'] !== JSON.stringify(authority.migrationId)) {
+        throw new Error('Mailbox migration identity does not match its authority');
+      }
+      const size = db.prepare('SELECT page_count * page_size AS bytes FROM pragma_page_count, pragma_page_size').get();
+      if (deferLarge && Number(size?.['bytes']) >= 16 * 1024 * 1024) {
+        db.prepare('SELECT key, json, kind, expire_at, peer_group, peer_order FROM records LIMIT 1').get();
+        deferLarge(database);
+      } else {
+        const checkValue = db.prepare('PRAGMA quick_check(1)').get()?.['quick_check'];
+        if (checkValue !== 'ok') {
+          throw new Error(typeof checkValue === 'string' ? checkValue : 'Mailbox integrity check failed');
+        }
       }
       return { hasNewWrites: metadata.some((row) => row['key'] === 'hasNewWrites' && row['json'] === 'true') };
     } catch (error) {

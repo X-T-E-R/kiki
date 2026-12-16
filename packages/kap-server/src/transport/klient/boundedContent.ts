@@ -168,7 +168,7 @@ const USER_FRAME_PRESERVE_WINDOW = 32;
 function jsonStringBytes(text: string): number {
   let bytes = 2;
   for (let index = 0; index < text.length; index += 1) {
-    const unit = text.codePointAt(index);
+    const unit = text.codePointAt(index) ?? 0;
     if (unit === 0x22 || unit === 0x5c || unit === 0x08 || unit === 0x0c || unit === 0x0a || unit === 0x0d || unit === 0x09) {
       bytes += 2;
     } else if (unit < 0x20) {
@@ -177,14 +177,9 @@ function jsonStringBytes(text: string): number {
       bytes += 1;
     } else if (unit < 0x800) {
       bytes += 2;
-    } else if (unit >= 0xd800 && unit <= 0xdbff && index + 1 < text.length) {
-      const next = text.codePointAt(index + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        bytes += 4;
-        index += 1;
-      } else {
-        bytes += 6;
-      }
+    } else if (unit > 0xffff) {
+      bytes += 4;
+      index += 1;
     } else if (unit >= 0xd800 && unit <= 0xdfff) {
       bytes += 6;
     } else {

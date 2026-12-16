@@ -2,6 +2,7 @@ import './native/threadpool';
 import './native/worker-heap';
 import { initializeMainHeap } from './native/main-heap';
 import { PROCESS_NAME } from './constant/identity';
+import { deferDesktopDocs } from './native/desktop-docs';
 import type { CLIOptions } from './cli/options';
 
 /** Result of a prompt or interactive shell launch; process disposition belongs to the entrypoint. */
@@ -30,10 +31,14 @@ export async function main(): Promise<void> {
       process.stdout.write(`${getVersion()}\n`);
     } else if (!assetSmoke && args[0] === 'serve') {
       const { tryRunLightServeCommand } = await import('./cli/serve-entry');
-      if (!(await tryRunLightServeCommand(args))) {
-        const runtime = await import('./main-runtime');
-        runtime.main();
+      if (await tryRunLightServeCommand(args)) return;
+      if (deferDesktopDocs) {
+        const { serveDesktop } = await import('./desktop-daemon');
+        await serveDesktop();
+        return;
       }
+      const runtime = await import('./main-runtime');
+      runtime.main();
     } else if (!assetSmoke && (args.length === 0 || args[0]!.startsWith('-'))) {
       const { tryRunInteractiveCommand } = await import('./cli/interactive-entry');
       if (!(await tryRunInteractiveCommand(process.argv))) {

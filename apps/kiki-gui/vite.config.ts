@@ -103,8 +103,8 @@ function pureSchemaPackagesPlugin(): Plugin {
         for (const item of decl.declarations ?? []) {
           const init = item.init;
           if (init === null || init === undefined || !shouldWrapPureInit(init)) continue;
-          const slice = code.slice(init.start, init.end);
-          if (slice.includes('await ') || slice.includes('yield ')) continue;
+          const slice = new Set(code.slice(init.start, init.end));
+          if (slice.has('await ') || slice.has('yield ')) continue;
           edits.push({ start: init.start, end: init.end });
         }
       }
@@ -167,6 +167,6 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     target: 'es2022',
-    rollupOptions: { output: { manualChunks: vendorChunk } },
+    rollupOptions: { output: { manualChunks: vendorChunk, experimentalMinChunkSize: 64 * 1024 } },
   },
 });

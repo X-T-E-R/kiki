@@ -39,7 +39,6 @@ import { translate } from '@kiki/session-core/i18n';
 import type { PromptConfig } from '@kiki/agent-profiles/promptConfig';
 import { contentOriginalFileId, type ContentRef } from '@kiki/transcript';
 import { createSessionTransport } from '@kiki/session-core/session/klientTransport';
-import { takePrefetchedSession } from './bootMetaPrefetch';
 import { documentPreviewAssetPath } from './previewAssets';
 import type {
   ActivateSkillRequest,
@@ -1149,11 +1148,6 @@ export class KikiClient {
   }
 
   async getSession(sessionId: string, options?: { readonly signal?: AbortSignal }): Promise<Session> {
-    const prefetched = takePrefetchedSession(this.baseUrl, sessionId);
-    if (prefetched !== null) {
-      const hit = await prefetched;
-      if (hit !== null) return hit;
-    }
     return this.run(() => this.klient.session(sessionId).commands.read(options));
   }
 

@@ -12894,6 +12894,44 @@ describe('virtualizer scroll row-measurement guards and compact assistant row ac
     expect(scroll.scrollTop).toBe(compensatedTop);
   });
 
+  it.each([false, true])('lands a delayed interruption bar after a window resize unless the reader scrolled up: %s', async (reading) => {
+    const { root, container } = makeRoot();
+    const state = transcriptState(virtualBlocks(30, 'delayed-tail'), { refreshing: true });
+    await renderSettled(root, transcriptEl(state));
+    await settleVirtualizer();
+    const scroll = container.querySelector<HTMLElement>('[data-transcript-scroll]')!;
+    const win = scroll.querySelector<HTMLElement>('[data-transcript-virtual-window]')!;
+    const row = [...win.querySelectorAll<HTMLElement>('[data-transcript-virtual-item]')].at(-1)!;
+    const content = scroll.querySelector<HTMLElement>('[data-transcript-virtual-content]')!;
+    const start = Number.parseFloat(win.style.top);
+    const height = scroll.scrollHeight - start;
+    await act(async () => { resizeElement(win, height); });
+    const landed = scroll.scrollTop;
+    await act(async () => { resizeElement(row, row.offsetHeight + 1); });
+    expect(Number.parseFloat(content.style.height)).toBeGreaterThanOrEqual(landed + scroll.clientHeight);
+    if (reading) {
+      await act(async () => { scroll.dispatchEvent(new WheelEvent('wheel', { deltaY: -120 })); });
+      await setTranscriptScroll(scroll, landed - 120);
+    }
+    const before = scroll.scrollTop;
+    await renderSettled(root, transcriptEl({ ...state, refreshing: false }, {
+      interruptedWork: {
+        interrupted_at: '2026-01-01T00:00:02.000Z', lost_tasks: 1,
+        targets: [{ agent_id: 'w1', kind: 'subagent', reason: 'lost_task', label: 'worker', lost_tasks: 1 }],
+      },
+      onRecoverInterruption: () => {},
+    }));
+    const tail = win.querySelector<HTMLElement>('[data-transcript-tail-slot]')!;
+    expect(tail.querySelector('[data-interruption-recover]')).not.toBeNull();
+    await act(async () => {
+      resizeElement(win, height + 46);
+      resizeElement(tail, 46);
+    });
+    await settleVirtualizer();
+    if (reading) expect(scroll.scrollTop).toBe(before);
+    else expect(transcriptDistanceFromEnd(scroll)).toBeLessThanOrEqual(1);
+  });
+
   it('reserves independent measured tailSlot height so failed TurnTailLine never clips and follows bottom on growth', async () => {
     const blocks = virtualBlocks(30, 'tail-seat');
     const failedTail = turnTailFixture({

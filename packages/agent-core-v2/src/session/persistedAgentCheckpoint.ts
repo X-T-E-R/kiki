@@ -14,7 +14,7 @@ import type { ICpuWorkerService } from '#/app/cpuWorker/cpuWorkerService';
 import { planKey } from '#/features/plan/planOps';
 import type { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import type { IFileSystemStorageService } from '#/persistence/interface/storage';
-import { readLogicalBytes } from '#/persistence/coldSegmentLog';
+import { openPinnedLogicalRead, type PinnedLogicalRead } from '#/persistence/coldSegmentLog';
 import { decodeReplayCheckpointStates, type ReplayCheckpointGraph } from '#/state/replayCheckpointCodec';
 import { REPLAY_ABI_VERSION, verifyReplayCheckpointWire, type ReplayCheckpointWire } from '#/state/eventDispatcherService';
 import { AGENT_WIRE_RECORD_KEY } from '#/wire/record';
@@ -176,11 +176,11 @@ export async function readPersistedAgentCheckpoint(
   if (ckptStat.distinguishable && ckptStat.token === 'none') return undefined;
   const hasLargeState = names.has(contextMemoryKey.name);
   const fetchNames = new Set([...LIGHTWEIGHT_STATE_NAMES, ...names]);
-  const extraNames = [...names].filter((name) => !LIGHTWEIGHT_STATE_NAMES.has(name)).sort().join(',');
+  const extraNames = [...names].filter((name) => !LIGHTWEIGHT_STATE_NAMES.has(name)).toSorted().join(',');
   const baseKey = `${scope}:${size}:${mtimeMs}:ckpt:${ckptStat.token}`;
   const metaCacheKey = `${baseKey}:meta:`;
   const cacheKey = hasLargeState
-    ? `${baseKey}:full:${[...names].sort().join(',')}`
+    ? `${baseKey}:full:${[...names].toSorted().join(',')}`
     : `${baseKey}:meta:${extraNames}`;
 
   let cache = checkpointCaches.get(storage);
@@ -216,12 +216,16 @@ export async function readPersistedAgentCheckpoint(
         }
         return undefined;
       }
+      let pinned: PinnedLogicalRead | undefined;
       const digest = async (start: number, end: number) => {
         const hash = createHash('sha256');
         let read = 0;
-        if (end > start) for await (const bytes of readLogicalBytes(storage, scope, AGENT_WIRE_RECORD_KEY, { start, end: end - 1 }, { chunkBytes: 64 * 1024 })) {
-          hash.update(bytes);
-          read += bytes.byteLength;
+        if (end > start) {
+          pinned ??= await openPinnedLogicalRead(storage, scope, AGENT_WIRE_RECORD_KEY, sharedSignal);
+          for await (const bytes of pinned.read({ start, end: end - 1 }, { chunkBytes: JOURNAL_HEAD_HASH_BYTES, signal: sharedSignal })) {
+            hash.update(bytes);
+            read += bytes.byteLength;
+          }
         }
         return read === end - start ? hash.digest('hex') : undefined;
       };
@@ -234,7 +238,7 @@ export async function readPersistedAgentCheckpoint(
         },
         boundarySha256: (end) => digest(Math.max(0, end - JOURNAL_BOUNDARY_HASH_BYTES), end),
         prefixSha256: (end) => end < JOURNAL_HEAD_HASH_BYTES ? digest(0, end) : Promise.resolve(undefined),
-      });
+      }).finally(() => pinned?.close());
       const decoded = verified === undefined ? undefined : { offset: verified.offset, states: extracted.states };
       if (ckptStat.distinguishable) {
         const afterStat = await readPersistedCheckpointStatToken(storage, scope);

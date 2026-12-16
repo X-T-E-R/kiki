@@ -77,14 +77,14 @@ export class CanonicalMailboxDatabase<V> {
     return worker.request<T>(operation, signal);
   }
 
-  async claimOwner(owner: MailboxOwner): Promise<void> {
+  async claimOwner(owner: MailboxOwner, verifiedRevision?: string): Promise<void> {
     if (this.closed) {
       throw new Error('Canonical mailbox worker closed; reopen and reconcile the request receipt');
     }
     if (this.worker.isStopped) {
       this.worker = new MailboxWorker(this.database, this.create, this.readOnly, this.requestTimeoutMs);
     }
-    await this.worker.request({ type: 'owner', owner });
+    await this.worker.request({ type: 'owner', owner, verifiedRevision });
     this.owner = owner;
   }
 

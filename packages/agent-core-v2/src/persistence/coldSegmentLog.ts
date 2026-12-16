@@ -2249,15 +2249,16 @@ async function statDiskSegmentForCache(
   manifest: ColdManifest,
   segment: ColdSegment,
   expected: number,
+  needsBytes: boolean,
   signal?: AbortSignal,
-): Promise<VerifiedDiskSegmentLookup | undefined> {
+): Promise<VerifiedDiskSegmentLookup | 'checked' | undefined> {
   if (storage.read !== FileStorageService.prototype.read) return undefined;
   const segPath = storage.pathFor(scope, segment.key);
   if (segPath === undefined || segPath.length === 0) return undefined;
   signal?.throwIfAborted();
   let info;
   try {
-    info = await stat(segPath, { bigint: true });
+    info = await stat(segPath, { bigint: needsBytes });
   } catch (error) {
     if (isMissingPathError(error)) throw corrupted(scope, key, 'segment-missing', error);
     throw toStorageIoError(error, { path: segPath, op: 'stat' });
@@ -2268,6 +2269,7 @@ async function statDiskSegmentForCache(
   if (!Number.isSafeInteger(sized) || sized > compressedInputLimit(expected)) {
     throw corrupted(scope, key, 'segment');
   }
+  if (!('mtimeNs' in info)) return 'checked';
   const cacheKey = `${resourceId(storage, scope, key)}\0${manifest.sealId}\0${segment.key}\0${manifest.codec}\0${segment.uncompressedSha256}\0${expected}\0${String(info.dev)}:${String(info.ino)}:${String(info.size)}:${String(info.mtimeNs)}:${String(info.ctimeNs)}`;
   return { cacheKey };
 }
@@ -2368,16 +2370,18 @@ async function* readPinned(
   }
   if (size === 0 || requestedEnd < start) return;
   const end = Math.min(requestedEnd, size - 1);
-  const needed = manifest.segments.filter((segment) => segment.logicalStart <= end && segment.logicalEnd > start);
+  const needed: ColdSegment[] = [];
   const diskLookups = new Map<string, VerifiedDiskSegmentLookup>();
   await Promise.all(
     manifest.segments.map(async (segment) => {
+      const needsBytes = segment.logicalStart <= end && segment.logicalEnd > start;
+      if (needsBytes) needed.push(segment);
       if (segmentCache?.get(segment.key) !== undefined) return;
       const expected = segment.logicalEnd - segment.logicalStart;
       if (expected < 1 || expected > manifest.segmentBytes) throw corrupted(scope, key, 'segment');
-      const diskLookup = await statDiskSegmentForCache(storage, scope, key, manifest, segment, expected, options?.signal);
+      const diskLookup = await statDiskSegmentForCache(storage, scope, key, manifest, segment, expected, needsBytes, options?.signal);
       if (diskLookup !== undefined) {
-        diskLookups.set(segment.key, diskLookup);
+        if (diskLookup !== 'checked') diskLookups.set(segment.key, diskLookup);
         return;
       }
       const sized = await storage.size(scope, segment.key);
@@ -2563,52 +2567,32 @@ export async function openPinnedLogicalRead(
       }
     },
   };
-  let scanPlan: PinnedLogicalScanPlan | undefined;
-  const locatedForPlan = locatedJournal(storage, scope, key);
-  if (
-    locatedForPlan !== undefined &&
-    size !== undefined &&
-    storage.readStream === FileStorageService.prototype.readStream
-  ) {
-    if (manifest !== undefined) {
-      const descriptors: PinnedColdSegmentDescriptor[] = [];
-      let allMapped = true;
+  return {
+    size,
+    sealed: manifest !== undefined,
+    get scanPlan(): PinnedLogicalScanPlan | undefined {
+      if (size === undefined || storage.readStream !== FileStorageService.prototype.readStream) return undefined;
+      const wirePath = locatedJournal(storage, scope, key);
+      if (wirePath === undefined) return undefined;
+      if (manifest === undefined) return { kind: 'dense', wirePath, size };
+      const segments: PinnedColdSegmentDescriptor[] = [];
       for (const segment of manifest.segments) {
-        const segPath = storage.pathFor(scope, segment.key);
-        if (segPath === undefined || segPath.length === 0) {
-          allMapped = false;
-          break;
-        }
-        descriptors.push({
-          path: segPath,
+        const path = storage.pathFor(scope, segment.key);
+        if (path === undefined || path.length === 0) return undefined;
+        segments.push({
+          path,
           logicalStart: segment.logicalStart,
           logicalEnd: segment.logicalEnd,
           uncompressedSha256: segment.uncompressedSha256,
         });
       }
-      if (allMapped) {
-        scanPlan = {
-          kind: 'sealed',
-          wirePath: locatedForPlan,
-          codec: manifest.codec,
-          segmentBytes: manifest.segmentBytes,
-          sealedCut: manifest.sealedCut,
-          size,
-          segments: descriptors,
-        };
-      }
-    } else {
-      scanPlan = {
-        kind: 'dense',
-        wirePath: locatedForPlan,
-        size,
+      return {
+        kind: 'sealed', wirePath, size, segments,
+        codec: manifest.codec,
+        segmentBytes: manifest.segmentBytes,
+        sealedCut: manifest.sealedCut,
       };
-    }
-  }
-  return {
-    size,
-    sealed: manifest !== undefined,
-    scanPlan,
+    },
     read(range, options) {
       if (manifest !== undefined) {
         return readPinned(storage, scope, key, manifest, range, options, segmentCache, hotTailHandle, hotTailPath);

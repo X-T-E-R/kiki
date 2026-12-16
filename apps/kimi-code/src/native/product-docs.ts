@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 
-import { resolveKikiHome } from '@kiki/node-sdk';
+import { resolveKikiHome } from '@kiki/node-sdk/client-helpers';
 
 import { localizeKikiDoc } from '../../scripts/local-docs.mjs';
 
@@ -9,7 +9,7 @@ import {
   KIKI_DOCS_ASSET_KEY_PREFIX,
   KIKI_DOCS_RUNTIME_PATH_PREFIX,
 } from '../../scripts/native/manifest.mjs';
-import { getHostPackageRoot } from '../cli/version';
+import { getHostPackageRoot } from '../cli/package-version';
 import {
   ensureFile,
   getEmbeddedNativeAssetManifest,

@@ -10,6 +10,7 @@ import { readSpacePreferenceDetail } from '../../../lib/spaceAuthority';
 import {
   spaceConfigItemId,
   spaceItem,
+  publishSpaceDetail,
   spaceSettingsKeys,
   spaceSettingsTargetOf,
   spaceSettingsClientKey,
@@ -114,7 +115,7 @@ function OriginBadgeContext({ config, domain, keyPath = [], label }: {
   }
 
   const applied = (result: SpaceMutationResponse) => {
-    queryClient.setQueryData(detailKey, result.detail);
+    publishSpaceDetail(queryClient, detailKey, result.detail);
     void queryClient.invalidateQueries({ queryKey: detailKey });
     // The space's config.toml changed underneath the config page too.
     void queryClient.invalidateQueries({ queryKey: ['config'] });

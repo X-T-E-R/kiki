@@ -174,7 +174,34 @@ async function resolveResourceFiles(sourceHome: string, resource: SpaceResource)
   return resourceFiles(sourceHome, resource.relativePath);
 }
 
+function preferenceProjection(home: string, main: string, current: State, parent: State, source: ReturnType<typeof inherit>, items?: SpaceItem[]) {
+  const primary = home === main;
+  const groups: SpaceDetail['groups'] = GROUPS.map((domain) => ({ domain, mode: current.groups[domain] ?? (primary || source[domain] === false || source[domain] === 'isolated' ? 'fixed' : 'follow'), fixed_count: 0, follow_count: 0 }));
+  const groupMode = (domain: SpaceDomain) => groups.find((group) => group.domain === domain)!.mode;
+  const prefs = { ...DEFAULT_SPACE_PREFERENCES };
+  for (const key of Object.keys(DEFAULT_SPACE_PREFERENCES) as (keyof typeof DEFAULT_SPACE_PREFERENCES)[]) {
+    const id = `pref:${key}`;
+    const stored = current.preferences?.[key];
+    const mainValue = parent.preferences?.[key] ?? DEFAULT_SPACE_PREFERENCES[key];
+    const selection = current.selections[id] ?? { mode: primary || stored !== undefined || current.preferences === undefined ? 'fixed' : groupMode(preferenceDomain(key)), reason: current.preferences === undefined || stored !== undefined ? 'migrated' : undefined };
+    const value = primary || selection.mode === 'fixed' ? stored ?? DEFAULT_SPACE_PREFERENCES[key] : mainValue;
+    Object.assign(prefs, { [key]: value });
+    items?.push({ id, name: prefNames[key]!, domain: preferenceDomain(key), kind: 'preference', selection,
+      stored: stored ?? null, effective: value, main: mainValue, actual: value,
+      origin: selection.mode === 'follow' ? 'main' : stored === undefined ? 'builtin' : 'home', available: true, pending: false,
+      activation: 'immediate', revision: hash([selection, stored, value]), main_revision: hash(mainValue), dependencies: preferenceDependencies(key, value), can_push: !primary });
+  }
+  return { groups, groupMode, preferences: spacePreferenceValuesSchema.parse(prefs), preference_authority: current.preferences !== undefined };
+}
+
 export class SpacePreferencesStore {
+  async preferences(home: string, main: string): Promise<Pick<SpaceDetail, 'preferences' | 'preference_authority'>> {
+    const current = await state(home);
+    const parent = home === main ? current : await state(main);
+    const { preferences, preference_authority } = preferenceProjection(home, main, current, parent, inherit(home));
+    return { preferences, preference_authority };
+  }
+
   private readonly plans = new Map<string, Plan>();
   private readonly runtime = new Map<string, SpaceDetail>();
   private readonly inflightDetails = new Map<string, Promise<SpaceDetail>>();
@@ -198,7 +225,7 @@ export class SpacePreferencesStore {
     return this.runtimeWrites;
   }
   async captureRuntime(home: string, main: string): Promise<void> {
-    const detail = (await this.snapshot(home, main)).detail;
+    const detail = await this.detail(home, main);
     this.runtime.set(home, detail);
     await this.saveRuntime(home, detail);
   }
@@ -274,21 +301,7 @@ export class SpacePreferencesStore {
       }
     }
     const items: SpaceItem[] = [];
-    const groups: SpaceDetail['groups'] = GROUPS.map((domain) => ({ domain, mode: current.groups[domain] ?? (primary || source[domain] === false || source[domain] === 'isolated' ? 'fixed' : 'follow'), fixed_count: 0, follow_count: 0 }));
-    const groupMode = (domain: SpaceDomain) => groups.find((group) => group.domain === domain)!.mode;
-    const prefs = { ...DEFAULT_SPACE_PREFERENCES };
-    for (const key of Object.keys(DEFAULT_SPACE_PREFERENCES) as (keyof typeof DEFAULT_SPACE_PREFERENCES)[]) {
-      const id = `pref:${key}`;
-      const stored = current.preferences?.[key];
-      const mainValue = parent.preferences?.[key] ?? DEFAULT_SPACE_PREFERENCES[key];
-      const selection = current.selections[id] ?? { mode: primary || stored !== undefined || current.preferences === undefined ? 'fixed' : groupMode(preferenceDomain(key)), reason: current.preferences === undefined || stored !== undefined ? 'migrated' : undefined };
-      const value = primary || selection.mode === 'fixed' ? stored ?? DEFAULT_SPACE_PREFERENCES[key] : mainValue;
-      Object.assign(prefs, { [key]: value });
-      items.push({ id, name: prefNames[key]!, domain: preferenceDomain(key), kind: 'preference', selection,
-        stored: stored ?? null, effective: value, main: mainValue, actual: value,
-        origin: selection.mode === 'follow' ? 'main' : stored === undefined ? 'builtin' : 'home', available: true, pending: false,
-        activation: 'immediate', revision: hash([selection, stored, value]), main_revision: hash(mainValue), dependencies: preferenceDependencies(key, value), can_push: !primary });
-    }
+    const { groups, groupMode, preferences, preference_authority } = preferenceProjection(home, main, current, parent, source, items);
     const defaults: Record<string, unknown> = {};
     for (const section of this.registry.listSections()) {
       applySectionToToml(defaults, section.domain, this.registry.defaultValue(section.domain), this.registry);
@@ -350,14 +363,16 @@ export class SpacePreferencesStore {
       await this.runtimeConfig.ready;
       for (const [domain, value] of Object.entries(this.runtimeConfig.getAll())) applySectionToToml(actualConfig, domain, value, this.registry);
     }
+    const publicConfig = splitConfigCredentials(actualConfig).config;
+    const previousItems = new Map(active?.items.map((entry) => [entry.id, entry]));
     for (const item of items) {
-      const previous = active?.items.find((entry) => entry.id === item.id);
+      const previous = previousItems.get(item.id);
       if (item.activation === 'restart' && active !== undefined && !same([item.selection, item.effective], previous === undefined ? undefined : [previous.selection, previous.effective])) {
         item.actual = previous?.effective ?? null; item.pending = true; restartRequired = true;
       }
       if (item.kind === 'config' && home === this.runningHome && this.runtimeConfig !== undefined) {
         const path = item.id.slice(7).split('.');
-        item.actual = at(splitConfigCredentials(actualConfig).config, path) ?? null;
+        item.actual = at(publicConfig, path) ?? null;
         const domain = path[0]!.replaceAll(/_([a-z])/g, (_all, letter: string) => letter.toUpperCase());
         const originKey = path.slice(1).map((part) => part.replaceAll(/_([a-z])/g, (_all, letter: string) => letter.toUpperCase())).join('.');
         const actualOrigin = this.runtimeConfig.origins(domain)[originKey];
@@ -373,7 +388,7 @@ export class SpacePreferencesStore {
     }
     const detail: SpaceDetail = { schema: 2, id: metadata?.id ?? 'main', name: metadata?.name ?? 'Main space', primary,
       revision: hash([current, local, localResources.map((item) => [item.id, resourceRevision(item), item.value]), source]), inherit: source,
-      groups, items, preferences: spacePreferenceValuesSchema.parse(prefs), preference_authority: current.preferences !== undefined,
+      groups, items, preferences, preference_authority,
       undo_id: current.undo_id, restart_required: restartRequired };
     return { detail, state: current, local, base, localResources, baseResources };
   }
@@ -391,7 +406,7 @@ export class SpacePreferencesStore {
 
   async preview(home: string, main: string, request: SpacePlanRequest): Promise<SpacePreview> {
     const snapshot = await this.snapshot(home, main);
-    const mainSnapshot = await this.snapshot(main, main);
+    const mainSnapshot = home === main ? snapshot : await this.snapshot(main, main);
     if (snapshot.detail.primary && request.action !== 'edit' && request.action !== 'fixed') throw new Error('Main space has no parent source');
     const requested = new Set(request.items ?? []);
     for (const change of request.changes ?? []) requested.add(change.id);
@@ -448,7 +463,7 @@ export class SpacePreferencesStore {
     if (selected.length === 0) return { detail: await this.detail(home, main), applied: [] };
     return this.locked(home, main, async () => {
       const current = await this.snapshot(home, main);
-      const parent = await this.snapshot(main, main);
+      const parent = home === main ? current : await this.snapshot(main, main);
       const selectedSet = new Set(selected);
       for (const id of selected) {
         const row = plan.preview.rows.find((entry) => entry.id === id);

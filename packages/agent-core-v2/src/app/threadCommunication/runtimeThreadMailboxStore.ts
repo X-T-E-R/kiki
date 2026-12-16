@@ -715,7 +715,10 @@ export class RuntimeThreadMailboxStore implements IThreadMailboxStore {
     this.assertOwnerContext(ctx);
     const epoch = ctx.epoch;
     if (this.db === undefined) {
-      const openedDb = await openRuntimeMailbox<StoredDoc>(this.homeDir, { epoch, hostId: this.runtime.status().hostId });
+      const openedDb = await openRuntimeMailbox<StoredDoc>(this.homeDir, { epoch, hostId: this.runtime.status().hostId }, () => {
+        throwIfAborted(ctx.signal);
+        this.assertOwnerContext(ctx);
+      });
       try {
         const fresh = await openedDb.partitionGet(SYSTEM_PARTITION, ACTIVE_BACKEND_KEY) === undefined;
         await this.loadPeerCoverage(openedDb, fresh);

@@ -112,6 +112,7 @@ export interface RegisterApiV1RoutesOptions {
   readonly allowExternalHostDocumentPaths?: boolean;
   readonly guiStore: IGuiStoreService;
   readonly notifications: NotificationService;
+  readonly afterFirstView?: Promise<void>;
   readonly imSessions?: ImSessionBridge;
   readonly providerQuota?: ProviderQuotaService;
   /** Directory holding user theme/skin files; `<homeDir>/themes` in production. */
@@ -252,7 +253,7 @@ export async function registerApiV1Routes(
       registerShippedAgentProfilesRoute(apiV1, core);
       registerOAuthRoutes(apiV1, core);
       registerConfigRoutes(apiV1, core);
-      registerHomesRoutes(apiV1, core);
+      registerHomesRoutes(apiV1, core, undefined, opts.afterFirstView);
       registerWorkPresetRoutes(apiV1, core, { marketplaceUrl: opts.pluginMarketplaceUrl });
       registerNbSearchRoutes(apiV1, core);
       registerRequestIdentityRoutes(apiV1, core);
@@ -262,6 +263,8 @@ export async function registerApiV1Routes(
       registerModelCatalogRoutes(apiV1, core);
       registerModelAliasRoutes(apiV1, core);
       const createReceipts = new SessionCreateReceiptStore(core);
+      let prefetchAvailable = true;
+      void opts.afterFirstView?.then(() => { prefetchAvailable = false; });
       registerSessionsRoutes(
         apiV1,
         core,
@@ -270,6 +273,15 @@ export async function registerApiV1Routes(
         opts.leaseRegistry,
         opts.externalClients,
         createReceipts,
+        (sessionId) => {
+          if (!prefetchAvailable) return;
+          prefetchAvailable = false;
+          void opts.transcriptService.readColdPageSnapshot(sessionId, 'main',
+            snapshot => snapshot, opts.shutdownSignal, false, undefined, false, true,
+          ).catch((error: unknown) => {
+            if (!opts.shutdownSignal?.aborted) apiV1.log.warn({ error }, 'initial transcript prefetch failed');
+          });
+        },
       );
       registerSessionModelsRoutes(apiV1, core, opts.providerQuota);
       registerSidebarRoutes(apiV1, core, opts.broadcaster, { serverHomeId: opts.serverHomeId });

@@ -184,7 +184,7 @@ export interface RouteDefinition<
   path: string;
   options: DefinedRouteOptions<TBody, TParams, TQuery> & {
     preHandler: PreHandlerHook[];
-    schema: FastifySchema & Record<string, unknown>;
+    config: { swaggerTransform: import('@fastify/swagger').SwaggerTransform };
   };
   handler: (
     req: DefinedRequest<TBody, TParams, TQuery>,
@@ -197,7 +197,7 @@ export interface RouteDefinition<
  *
  * Returns a `RouteDefinition` carrying:
  *   - `path`      – converted to Fastify `:param` syntax
- *   - `options`   – `preHandler` (runtime validation) + `schema` (Swagger)
+ *   - `options`   – `preHandler` (runtime validation) + `swaggerTransform` (documentation)
  *   - `handler`   – typed request / reply callback
  *
  * Mount the returned definition onto a `RouteHost` with `mountRoute(app, route)`.
@@ -226,6 +226,25 @@ export function defineRoute<
     preHandler.push(validateQuery(options.querystring));
   }
 
+  return {
+    method: options.method,
+    path: toFastifyPath(options.path),
+    options: {
+      preHandler,
+      config: { swaggerTransform: ({ url }) => ({ schema: routeSchema(options), url }) },
+    },
+    handler: async (req, reply) => {
+      const signal = sessionAccessSignal(req);
+      if (signal === undefined) await handler(req, reply);
+      else await withRestoreLifetime({ ownerManaged: false, signal }, async () => handler(req, reply));
+      await reply;
+    },
+  };
+}
+
+type OptionalSchema = z.ZodType | undefined;
+
+function routeSchema(options: DefineRouteOptions<OptionalSchema, OptionalSchema, OptionalSchema, OptionalSchema>): FastifySchema {
   const schema: Record<string, unknown> = {};
 
   if (options.body) {
@@ -278,15 +297,5 @@ export function defineRoute<
     schema['consumes'] = options.consumes;
   }
 
-  return {
-    method: options.method,
-    path: toFastifyPath(options.path),
-    options: { preHandler, schema },
-    handler: async (req, reply) => {
-      const signal = sessionAccessSignal(req);
-      if (signal === undefined) await handler(req, reply);
-      else await withRestoreLifetime({ ownerManaged: false, signal }, async () => handler(req, reply));
-      await reply;
-    },
-  };
+  return schema;
 }

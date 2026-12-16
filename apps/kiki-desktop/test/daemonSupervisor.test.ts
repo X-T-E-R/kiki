@@ -126,6 +126,9 @@ describe('DaemonSupervisor', () => {
     expect(env['KIKI_NO_RELEASE_REDIRECT']).toBeUndefined();
     expect(env['NODE_OPTIONS']).toBe('--trace-warnings --max-old-space-size=8192');
     expect(env['KIKI_INJECTED_HEAP_OPTION']).toBe('--max-old-space-size=8192');
+    expect(env['NODE_COMPILE_CACHE']).toBe(join('/opt/kiki', 'compile-cache'));
+    expect(env['NODE_COMPILE_CACHE_PORTABLE']).toBe('1');
+    expect(env['KIKI_INJECTED_COMPILE_CACHE']).toBe('1');
   });
 
   it('spawns detached bundled Node 24 daemon with --use-system-ca, unrefs on ready, and survives window close (detachDesktop)', async () => {
