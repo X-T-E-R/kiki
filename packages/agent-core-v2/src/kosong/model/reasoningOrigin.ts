@@ -42,15 +42,54 @@ export function normalizeReasoningEndpoint(baseUrl: string | undefined): string 
 
 export function formatReasoningOrigin(
   target: Pick<Model, 'protocol' | 'providerType' | 'providerName' | 'baseUrl' | 'name'> | ReasoningOriginDescriptor,
+  authPrincipal?: string,
 ): string {
   const modelName = 'name' in target ? target.name : target.modelName;
-  return JSON.stringify([
+  const tuple = [
     target.protocol,
     target.providerType ?? '',
     target.providerName,
     normalizeReasoningEndpoint(target.baseUrl),
     modelName,
-  ]);
+  ];
+  if (authPrincipal !== undefined && authPrincipal.length > 0 && authPrincipal !== 'anonymous') {
+    tuple.push(authPrincipal);
+  }
+  return JSON.stringify(tuple);
+}
+
+function parseReasoningOriginTuple(origin: string): readonly string[] | undefined {
+  try {
+    const parsed: unknown = JSON.parse(origin);
+    if (Array.isArray(parsed) && parsed.length >= 5 && parsed.every((item) => typeof item === 'string')) {
+      return parsed;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function parseReasoningOriginProtocol(origin: string): string | undefined {
+  const tuple = parseReasoningOriginTuple(origin);
+  if (tuple !== undefined && tuple[0]!.length > 0) return tuple[0];
+  return origin.split('\u0000')[0] || undefined;
+}
+
+function isReasoningOriginCompatible(
+  partOrigin: string,
+  targetOrigin: string,
+  targetTuple: readonly string[] | undefined,
+  allowAuthScopedPrefix: boolean,
+): boolean {
+  if (partOrigin === targetOrigin) return true;
+  if (!allowAuthScopedPrefix || targetTuple === undefined || targetTuple.length !== 5) return false;
+  const partTuple = parseReasoningOriginTuple(partOrigin);
+  if (partTuple === undefined || partTuple.length !== 6) return false;
+  for (let i = 0; i < 5; i += 1) {
+    if (partTuple[i] !== targetTuple[i]) return false;
+  }
+  return true;
 }
 
 export function hasOpaqueReasoningPayload(part: ThinkPart): boolean {
@@ -111,12 +150,21 @@ export function projectMessagesForModelTarget(
   options?: ProjectReasoningOptions,
 ): Message[] {
   const targetOrigin = typeof target === 'string' ? target : formatReasoningOrigin(target);
+  const allowAuthScopedPrefix = typeof target !== 'string';
+  const targetTuple = allowAuthScopedPrefix ? parseReasoningOriginTuple(targetOrigin) : undefined;
+  const targetProtocol =
+    typeof target === 'string'
+      ? parseReasoningOriginProtocol(target)
+      : target.protocol;
   const unmarkedPolicy = options?.unmarkedOpaquePolicy ?? 'retain';
   let anyChanged = false;
   const projected: Message[] = [];
 
   for (const message of messages) {
-    if (message.role !== 'assistant' || message.content.length === 0) {
+    if (
+      message.role !== 'assistant' ||
+      (message.content.length === 0 && message.responsesNativeOutput === undefined)
+    ) {
       projected.push(message);
       continue;
     }
@@ -132,7 +180,7 @@ export function projectMessagesForModelTarget(
       const compatible =
         part.reasoningOrigin === undefined
           ? unmarkedPolicy === 'retain'
-          : part.reasoningOrigin === targetOrigin;
+          : isReasoningOriginCompatible(part.reasoningOrigin, targetOrigin, targetTuple, allowAuthScopedPrefix);
 
       if (compatible) {
         nextContent.push(part);
@@ -151,13 +199,17 @@ export function projectMessagesForModelTarget(
       }
     }
 
-    if (!messageChanged) {
+    const dropNativeOutput =
+      message.responsesNativeOutput !== undefined &&
+      (messageChanged || (targetProtocol !== undefined && targetProtocol !== 'openai_responses'));
+    if (!messageChanged && !dropNativeOutput) {
       projected.push(message);
       continue;
     }
 
     anyChanged = true;
     if (
+      messageChanged &&
       nextContent.length === 0 &&
       message.toolCalls.length === 0 &&
       !isToolDeclarationOnlyMessage(message)
@@ -166,7 +218,8 @@ export function projectMessagesForModelTarget(
     }
     projected.push({
       ...message,
-      content: nextContent,
+      content: messageChanged ? nextContent : message.content,
+      responsesNativeOutput: dropNativeOutput ? undefined : message.responsesNativeOutput,
     });
   }
 

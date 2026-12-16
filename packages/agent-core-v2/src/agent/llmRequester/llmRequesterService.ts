@@ -131,6 +131,7 @@ import {
   type ResolvedRequestIdentityPolicy,
 } from '#/kosong/requestIdentity/requestIdentityPolicy';
 import {
+  codexRequestKindForPurpose,
   preflightRequestIdentityProjection,
   resolveRequestIdentitySessionScope,
   projectRequestIdentity,
@@ -381,6 +382,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
   private readonly coldCompactionSnapshots = new Map<string, ColdCompactionFrozenSnapshot>();
   private readonly rawBridgeCalls = new Map<string, RawBridgeCallRecord>();
   private readonly turnOrigins = new Map<number, PromptOrigin>();
+  private readonly sealedToolBatchAppendixCounts = new Map<string, number>();
 
   armAnthropicResponseCapture(input: AnthropicResponseCaptureInput): AnthropicResponseCaptureStatus {
     if (input?.sessionId !== this.sessionContext.sessionId || input?.agentId !== this.agentContext.agentId) {
@@ -443,6 +445,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     super();
     this._register(toDisposable(() => {
       this.invalidateTurnCacheEnvelope();
+      this.sealedToolBatchAppendixCounts.clear();
       this.responsesTransport?.dispose();
       this.responsesTransport = undefined;
       for (const transport of this.responsesTransports) transport.dispose();
@@ -862,6 +865,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
             });
       let projectedBatches = 0;
       let projectedMessages = 0;
+      let observedToolBatchCounts: ReadonlyMap<string, number> | undefined;
       const useExactMediaReplacements =
         matchedEnvelope !== undefined &&
         isDegradedMediaPolicy(matchedEnvelope.projectionPolicy?.media) &&
@@ -878,9 +882,13 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
                 ? 'trailing_user_text'
                 : 'host_auto_injections',
               toolResultAppendixHistory: sourceIndexes === undefined ? undefined : { canonical: request.messages, sourceIndexes },
+              sealedToolBatchAppendixCounts: this.sealedToolBatchAppendixCounts,
               onToolResultAppendix: (stats) => {
                 projectedBatches = stats.projectedBatches;
                 projectedMessages = stats.projectedMessages;
+              },
+              onToolResultAppendixBatches: (batchCounts) => {
+                observedToolBatchCounts = batchCounts;
               },
             }
           : projectionBasePolicy;
@@ -1006,6 +1014,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
       };
 
       let responseRedacted = false;
+      const redactedCallIds = new Set<string>();
       let responseComplete = false;
       const observedCapture = this.responseCapture?.observe({ providerId: request.model.providerName, model: request.model.name,
         thinkingEffort: request.thinkingEffort, protocol: request.model.protocol,
@@ -1072,14 +1081,45 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
             isUnchangedModelHistory(this.context.get(), request.messages) &&
             isUnchangedModelHistory(request.messages, input.messages),
           onTraceId: setTraceId,
-          onRequestAttempt,
+          onRequestAttempt: () => {
+            if (source?.type === 'turn') {
+              if (observedToolBatchCounts !== undefined) {
+                for (const [callId, count] of observedToolBatchCounts) {
+                  if (!this.sealedToolBatchAppendixCounts.has(callId)) {
+                    this.sealedToolBatchAppendixCounts.set(callId, count);
+                  }
+                }
+              } else {
+                let trailingAssistantIndex = -1;
+                for (let i = projected.length - 1; i >= 0; i -= 1) {
+                  if (projected[i]?.role === 'assistant') {
+                    trailingAssistantIndex = i;
+                    break;
+                  }
+                }
+                if (trailingAssistantIndex >= 0) {
+                  const trailing = projected[trailingAssistantIndex]!;
+                  if (trailing.toolCalls.length > 0) {
+                    const lastId = trailing.toolCalls.at(-1)?.id;
+                    if (lastId !== undefined && lastId.length > 0 && !this.sealedToolBatchAppendixCounts.has(lastId)) {
+                      this.sealedToolBatchAppendixCounts.set(lastId, 0);
+                    }
+                  }
+                }
+              }
+            }
+            onRequestAttempt?.();
+          },
           preDispatchAbortSignal: isRetryAttempt && !hasRetainedPartialOutput ? retryYieldSignal : undefined,
           rawResponseObserver,
           toolCallIngress: isReadonlyCompaction
             ? undefined
             : (call) => {
                 const sanitized = this.endpointVault.scrub(this.agentContext.agentId, call);
-                responseRedacted ||= sanitized.arguments !== call.arguments;
+                if (sanitized !== call) {
+                  responseRedacted = true;
+                  redactedCallIds.add(call.id);
+                }
                 return sanitized;
               },
           attribution,
@@ -1097,6 +1137,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
           switch (event.type) {
             case 'attempt.discarded':
               responseRedacted = true;
+              redactedCallIds.clear();
               this.endpointVault.discard(this.agentContext.agentId, []);
               attemptObservedOutput = false;
               hasRetainedPartialOutput = false;
@@ -1135,23 +1176,53 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
           );
         }
 
-        const finalizedCalls = toolCallIds.remapFinalizedCalls(message.toolCalls);
-        const routedCalls = finalizedCalls.map((call) => this.toolSelect.resolveBridgeCall(call));
-        for (let i = 0; i < finalizedCalls.length; i += 1) {
-          const original = finalizedCalls[i]!;
-          const routed = routedCalls[i]!;
-          if (routed !== original && original.name === CALL_TOOL_NAME && original.arguments !== null) {
+        const preRemapCalls = message.toolCalls;
+        const finalizedCalls = toolCallIds.remapFinalizedCalls(preRemapCalls);
+        const routedCalls = finalizedCalls.map((call, index) => {
+          const routed = this.toolSelect.resolveBridgeCall(call);
+          const preRemapId = preRemapCalls[index]?.id;
+          const wasRedacted = preRemapId !== undefined && redactedCallIds.has(preRemapId);
+          if (routed !== call && call.name === CALL_TOOL_NAME && call.arguments !== null) {
             this.recordRawBridgeCall(routed.id, {
               name: routed.name,
               canonicalArguments: routed.arguments,
-              rawArguments: original.arguments,
+              rawArguments: call.arguments,
             });
+            return {
+              type: routed.type,
+              id: routed.id,
+              name: routed.name,
+              arguments: routed.arguments,
+              ...(routed.extras !== undefined ? { extras: routed.extras } : {}),
+              wireName: call.name,
+              wireArguments: call.arguments,
+              ...(wasRedacted ? { wireRedacted: true } : {}),
+            };
           }
-        }
-        if (finalizedCalls !== message.toolCalls || routedCalls.some((call, index) => call !== finalizedCalls[index])) {
-          message = { ...message, toolCalls: routedCalls };
+          if (wasRedacted) {
+            return { ...routed, wireRedacted: true };
+          }
+          return routed;
+        });
+        if (
+          finalizedCalls !== preRemapCalls ||
+          routedCalls.some((call, index) => call !== finalizedCalls[index]) ||
+          (responseRedacted && message.responsesNativeOutput !== undefined)
+        ) {
+          message = {
+            ...message,
+            toolCalls: routedCalls,
+            ...(responseRedacted ? { responsesNativeOutput: undefined } : {}),
+          };
         }
         responseComplete = true;
+        if (source?.type === 'turn' && observedToolBatchCounts !== undefined) {
+          for (const [callId, count] of observedToolBatchCounts) {
+            if (!this.sealedToolBatchAppendixCounts.has(callId)) {
+              this.sealedToolBatchAppendixCounts.set(callId, count);
+            }
+          }
+        }
         for (const { raw, assigned } of toolCallIds.remapped) {
           this.log.warn('Rewrote a duplicate provider tool call id into an agent-unique one.', {
             raw,
@@ -1705,11 +1776,18 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
       source?.origin ??
       (source?.turnId === undefined ? undefined : this.turnOrigins.get(source.turnId));
     const threadSource = codexThreadSourceForAttempt(identity, codexRequestKind, source);
-    const explicitTurnTrigger = codexTurnTriggerForAttempt(identity, codexRequestKind, turnOrigin);
+    const explicitTurnTrigger = codexTurnTriggerForAttempt(identity, codexRequestKind, turnOrigin, source);
+    const turnKey = explicitTurnKey ?? requestIdentityTurnKey(source);
+    const isStandaloneOperation = source?.type === 'operation' && !turnKey.startsWith('turn:');
+    const snapshotAgentId =
+      isStandaloneOperation && codexRequestKind !== 'compaction'
+        ? `${this.agentContext.agentId}:operation:${source.requestKind ?? 'unknown'}`
+        : this.agentContext.agentId;
+    const turnStateScope = this.turnStateScopeFor(requester);
     const snapshot = hasRequestIdentityDimensions(dimensions)
       ? await this.requestIdentities.snapshot({
-          agentId: this.agentContext.agentId,
-          turnKey: explicitTurnKey ?? requestIdentityTurnKey(source),
+          agentId: snapshotAgentId,
+          turnKey,
           parentAgentId: identity.parentAgentId,
           parentTurnKey: identity.parentTurnKey,
           rootAgentId: identity.rootAgentId,
@@ -1719,6 +1797,8 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
             identity.policy.lineage.format === 'codex' ? 'uuidv7' : 'uuidv4',
           turnTrigger: explicitTurnTrigger,
           inheritedTurnTrigger: identity.inheritedTurnTrigger,
+          standalone: isStandaloneOperation,
+          turnStateScope,
           dimensions,
         })
       : emptyRequestIdentitySnapshot();
@@ -1744,6 +1824,47 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
       hostRequestHeaders: identity.hostRequestHeaders,
       profile: this.identityCatalog.render(identity.policy, requester.model.name),
     });
+  }
+
+  private turnStateScopeFor(requester: ModelRequester): string {
+    const providerConfig =
+      typeof this.providers.get === 'function'
+        ? this.providers.get(requester.model.providerName)
+        : this.config.get<ProvidersSection | undefined>(PROVIDERS_SECTION)?.[requester.model.providerName];
+    const profileEndpoint = this.profile.data().endpoint;
+    const baseUrl = (requester.model.baseUrl ?? providerConfig?.baseUrl ?? '').replace(/\/+$/u, '');
+    const accountHeaders = Object.entries({
+      ...providerConfig?.customHeaders,
+      ...requester.model.headers,
+    })
+      .filter(([key]) => {
+        const lower = key.toLowerCase();
+        return (
+          lower === 'authorization' ||
+          lower === 'x-api-key' ||
+          lower === 'chatgpt-account-id' ||
+          lower === 'openai-organization' ||
+          lower === 'openai-project' ||
+          lower === 'x-account-id'
+        );
+      })
+      .toSorted(([left], [right]) => left.localeCompare(right));
+    return createHash('sha256')
+      .update(JSON.stringify({
+        providerName: requester.model.providerName,
+        providerType: requester.model.providerType ?? null,
+        baseUrl,
+        oauthKey: providerConfig?.oauth?.key ?? null,
+        oauthStorage: providerConfig?.oauth?.storage ?? null,
+        apiKeyHash:
+          providerConfig?.apiKey === undefined
+            ? null
+            : createHash('sha256').update(providerConfig.apiKey).digest('hex'),
+        endpointBaseUrl: profileEndpoint?.base_url ?? null,
+        endpointModel: profileEndpoint?.model ?? null,
+        accountHeaders,
+      }))
+      .digest('hex');
   }
 
   private observeIdentity(request: ResolvedLLMRequest, params: ModelRequestParams): void {
@@ -2593,15 +2714,7 @@ function requestIdentityTurnKey(source: AgentLLMRequestSource | undefined): stri
 
 function codexRequestKindForSource(source: AgentLLMRequestSource | undefined): CodexRequestKind {
   if (source?.type !== 'operation') return 'turn';
-  if (source.requestKind === 'full_compaction' || source.requestKind === 'compact') return 'compaction';
-  if (
-    source.requestKind === 'memory' ||
-    source.requestKind === 'memory_advice' ||
-    (source.requestKind?.startsWith('memory_') ?? false)
-  ) {
-    return 'memory';
-  }
-  return 'turn';
+  return codexRequestKindForPurpose(source.requestKind);
 }
 
 function codexSubagentKindForMeta(
@@ -2675,11 +2788,15 @@ function codexTurnTriggerForAttempt(
   identity: RequestIdentityAttemptContext,
   requestKind: CodexRequestKind,
   origin: PromptOrigin | undefined,
+  source: AgentLLMRequestSource | undefined,
 ): string | undefined {
   if (requestKind === 'memory') return 'memory_consolidation';
   const fromOrigin = codexTurnTriggerFromOrigin(origin);
   if (identity.subagentKind !== undefined && identity.isBranch !== true) {
     return fromOrigin;
+  }
+  if (source?.type === 'operation' && requestKind !== 'compaction') {
+    return fromOrigin ?? 'system';
   }
   return fromOrigin ?? 'user';
 }

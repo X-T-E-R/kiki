@@ -51,5 +51,6 @@ export interface ResponsesRequestTransport {
     onResponseHeaders?: (headers: Headers) => void;
   }): Promise<AsyncIterable<unknown>>;
   commitResponse(responseId: string, canonicalOutput: readonly unknown[]): void;
+  discardPendingCommit?(): void;
   close(): void;
 }

@@ -96,6 +96,7 @@ export async function generate(
   let deferredThink: ThinkPart | null = null;
 
   const toolCallIndexMap = new Map<number | string, number>();
+  const toolCallOrder = new Map<string, number>();
 
   const flushPending = (): void => {
     if (pendingPart !== null) {
@@ -154,6 +155,7 @@ export async function generate(
   };
   effectiveSignal?.addEventListener('abort', onAbort, { once: true });
   if (effectiveSignal?.aborted) onAbort();
+  let messageCommitted = false;
   try {
     if (stream.traceId !== undefined) {
       options?.onTraceId?.(stream.traceId);
@@ -169,7 +171,7 @@ export async function generate(
     const tapControl = taps !== undefined && taps.length > 0 ? new RecoveryTapControl() : undefined;
     const watchedStream = watchdog === undefined ? stream : watchStreamWithIdleTimeout(stream, watchdog);
 
-    for await (const part of toolCallIngress(watchedStream, options?.toolCallIngress)) {
+    for await (const part of toolCallIngress(watchedStream, options?.toolCallIngress, undefined, toolCallOrder)) {
       const arrivedAt = Date.now();
       if (firstPartAt === undefined) {
         firstPartAt = arrivedAt;
@@ -247,6 +249,7 @@ export async function generate(
     );
 
     flushPending();
+    orderToolCalls(message.toolCalls, toolCallIndexMap, stream.canonicalToolCallOrder, toolCallOrder);
     if (stream.rawFinishReason === 'MALFORMED_FUNCTION_CALL') {
       throw new APIEmptyResponseError('The provider returned a malformed function call.', {
         finishReason: stream.finishReason,
@@ -301,6 +304,7 @@ export async function generate(
 
     await throwIfAborted(options?.signal);
     stream.commitMessage?.(message);
+    messageCommitted = true;
 
     let result: GenerateResult = {
       id: stream.id,
@@ -322,6 +326,7 @@ export async function generate(
         ? watchdog.timeoutError
         : error;
     flushPending();
+    orderToolCalls(message.toolCalls, toolCallIndexMap, stream.canonicalToolCallOrder, toolCallOrder);
     if (stream.hostedToolExecuted) {
       noteConfirmedRequestExecution(resolvedError);
       attachErrorDetails(resolvedError, { server_tool_executed: true });
@@ -338,6 +343,9 @@ export async function generate(
     }
     throw attachStreamDiagnostics(resolvedError, stream.diagnostics, isAbortError(resolvedError));
   } finally {
+    if (!messageCommitted) {
+      stream.discardMessage?.();
+    }
     watchdog?.dispose();
     effectiveSignal?.removeEventListener('abort', onAbort);
     await cancellation;
@@ -484,6 +492,42 @@ function isPendingToolCallAtIndex(
   index: number | string,
 ): pending is ToolCall {
   return pending !== null && isToolCall(pending) && pending._streamIndex === index;
+}
+
+function orderToolCalls(
+  toolCalls: ToolCall[],
+  toolCallIndexMap: ReadonlyMap<number | string, number>,
+  canonicalOrder: readonly (string | number)[] | undefined,
+  toolCallOrder: ReadonlyMap<string, number>,
+): void {
+  if (toolCalls.length < 2) return;
+  if (canonicalOrder !== undefined && canonicalOrder.length > 0) {
+    const rankByCall = new Map<ToolCall, number>();
+    for (let rank = 0; rank < canonicalOrder.length; rank += 1) {
+      const ordinal = toolCallIndexMap.get(canonicalOrder[rank]!);
+      if (ordinal === undefined) continue;
+      const call = toolCalls[ordinal];
+      if (call !== undefined && !rankByCall.has(call)) {
+        rankByCall.set(call, rank);
+      }
+    }
+    if (rankByCall.size > 0) {
+      toolCalls.sort(
+        (a, b) =>
+          (rankByCall.get(a) ?? Number.MAX_SAFE_INTEGER) -
+          (rankByCall.get(b) ?? Number.MAX_SAFE_INTEGER) ||
+          (toolCallOrder.get(a.id) ?? Number.MAX_SAFE_INTEGER) -
+          (toolCallOrder.get(b.id) ?? Number.MAX_SAFE_INTEGER),
+      );
+      return;
+    }
+  }
+  if (toolCallOrder.size === 0) return;
+  toolCalls.sort(
+    (a, b) =>
+      (toolCallOrder.get(a.id) ?? Number.MAX_SAFE_INTEGER) -
+      (toolCallOrder.get(b.id) ?? Number.MAX_SAFE_INTEGER),
+  );
 }
 
 function flushPart(

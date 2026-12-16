@@ -34,6 +34,7 @@ import { defineState } from '#/state/state';
 import { abortable, abortError, isAbortError, isUserCancellation, userCancellationReason } from '#/_base/utils/abort';
 import { toErrorDisplayMessage, toErrorMessage } from '#/_base/errors/errorMessage';
 import { IAgentLLMRequesterService, isLLMRetryYieldedError, type AgentLLMAttemptRetryMode, type AgentLLMRequestFinish } from '#/agent/llmRequester/llmRequester';
+import { isDynamicBridgeToolName } from '#/agent/llmRequester/dynamicToolProjection';
 import type { LLMRequestTrace } from '#/kosong/contract/requestTrace';
 import { IAgentToolExecutorService } from '#/agent/toolExecutor/toolExecutor';
 import {
@@ -2077,7 +2078,9 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
         if (batch.kind === 'withhold') {
           const callUuid = randomUUID();
           this.context.appendLoopEvent({ type: 'tool.call', uuid: callUuid, turnId: String(turnId), step: currentStep, stepUuid,
-            toolCallId: batch.call.id, name: batch.call.name, args: batch.args, extras: batch.call.extras });
+            toolCallId: batch.call.id, name: batch.call.name, args: batch.args,
+            ...wireToolCallRecordFields(batch.call, batch.call.name, batch.args),
+            extras: batch.call.extras });
           this.context.appendLoopEvent({ type: 'tool.result', parentUuid: callUuid, toolCallId: batch.call.id,
             result: { isError: true, output: batch.output } });
           if (batch.call.name === 'SendMessage') {
@@ -2096,8 +2099,11 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
           onToolCall: ({ toolCallId, name, args }) => {
             const callUuid = randomUUID();
             uuids.set(toolCallId, callUuid);
+            const sourceCall = response.message.toolCalls.find(call => call.id === toolCallId);
             this.context.appendLoopEvent({ type: 'tool.call', uuid: callUuid, turnId: String(turnId), step: currentStep,
-              stepUuid, toolCallId, name, args, extras: response.message.toolCalls.find(call => call.id === toolCallId)?.extras });
+              stepUuid, toolCallId, name, args,
+              ...wireToolCallRecordFields(sourceCall, name, args),
+              extras: sourceCall?.extras });
           },
         })) {
           const { result, toolCallId } = toolResult;
@@ -2173,6 +2179,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
       providerFinishReason: event.providerFinishReason,
       rawFinishReason: event.rawFinishReason,
       responsesHostedSearch: event.responsesHostedSearch,
+      responsesNativeOutput: event.responsesNativeOutput,
     });
   }
 
@@ -2234,6 +2241,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
       providerFinishReason: response.providerFinishReason,
       rawFinishReason: response.rawFinishReason,
       responsesHostedSearch: response.message.responsesHostedSearch,
+      responsesNativeOutput: response.message.responsesNativeOutput,
     });
     this.emitStepCompleted(
       turnId,
@@ -2956,6 +2964,38 @@ interface StreamPartCollector {
   resolveContent(content: readonly ContentPart[]): Array<{ id: string; part: ContentPart; responseInstanceId?: string }>;
   hasToolCallOutput(): boolean;
   drainInterruptedContent(): Array<{ id: string; part: ContentPart; responseInstanceId?: string }>;
+}
+
+function wireToolCallRecordFields(
+  call: ToolCall | undefined,
+  canonicalName: string,
+  canonicalArgs: unknown,
+): {
+  readonly wireName?: string;
+  readonly wireArguments?: string | null;
+  readonly wireRedacted?: boolean;
+} {
+  if (call === undefined) return {};
+  const wireName = call.wireName ?? call.name;
+  const wireArguments = call.wireArguments !== undefined ? call.wireArguments : call.arguments;
+  const canonicalArgsJson = canonicalArgs !== undefined ? JSON.stringify(canonicalArgs) : '{}';
+  const needsWireName =
+    wireName !== canonicalName ||
+    call.wireName !== undefined ||
+    isDynamicBridgeToolName(canonicalName);
+  const canonicalArgsIsNonObject =
+    canonicalArgs !== undefined &&
+    (canonicalArgs === null || typeof canonicalArgs !== 'object' || Array.isArray(canonicalArgs));
+  const needsWireArgs =
+    wireArguments !== canonicalArgsJson ||
+    canonicalArgsIsNonObject ||
+    needsWireName ||
+    call.wireRedacted === true;
+  return {
+    ...(needsWireName ? { wireName } : {}),
+    ...(needsWireArgs ? { wireArguments } : {}),
+    ...(call.wireRedacted === true ? { wireRedacted: true } : {}),
+  };
 }
 
 function cancelReasonFor(cancellation: unknown): 'user_cancelled' | 'aborted' {

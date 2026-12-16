@@ -20,7 +20,9 @@ export function guardRequestDelivery(stream: StreamedMessage, enabled: boolean):
     get completionAuthority() { return stream.completionAuthority; },
     get thinkingOnlyRecoveryBlocked() { return stream.thinkingOnlyRecoveryBlocked; },
     get hostedToolExecuted() { return stream.hostedToolExecuted; },
+    get canonicalToolCallOrder() { return stream.canonicalToolCallOrder; },
     commitMessage(message) { stream.commitMessage?.(message); },
+    discardMessage() { stream.discardMessage?.(); },
     cancel() { return stream.cancel?.(); },
     async *[Symbol.asyncIterator]() {
       let yielded = false;

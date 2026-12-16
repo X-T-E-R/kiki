@@ -31,15 +31,29 @@ export function isValidLoopRecordedEvent(value: unknown): value is LoopRecordedE
   if (typeof type !== 'string' || type.length === 0) return false;
   switch (type) {
     case 'step.begin':
-    case 'step.end':
       return typeof value['uuid'] === 'string';
+    case 'step.end': {
+      if (typeof value['uuid'] !== 'string') return false;
+      const nativeOutput = value['responsesNativeOutput'];
+      if (nativeOutput !== undefined) {
+        if (!isPlainObject(nativeOutput) || typeof nativeOutput['origin'] !== 'string') return false;
+        const items = nativeOutput['items'];
+        if (!Array.isArray(items) || !items.every(isPlainObject)) return false;
+      }
+      return true;
+    }
     case 'content.part':
       return typeof value['stepUuid'] === 'string' && isValidContentPart(value['part']);
     case 'tool.call':
       return (
         typeof value['stepUuid'] === 'string' &&
         typeof value['toolCallId'] === 'string' &&
-        typeof value['name'] === 'string'
+        typeof value['name'] === 'string' &&
+        (value['wireName'] === undefined || typeof value['wireName'] === 'string') &&
+        (value['wireArguments'] === undefined ||
+          value['wireArguments'] === null ||
+          typeof value['wireArguments'] === 'string') &&
+        (value['wireRedacted'] === undefined || typeof value['wireRedacted'] === 'boolean')
       );
     case 'tool.result': {
       const result = value['result'];

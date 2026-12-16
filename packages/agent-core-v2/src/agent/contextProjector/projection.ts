@@ -66,10 +66,13 @@ export interface ProjectOptions {
     readonly canonical: readonly ContextMessage[];
     readonly sourceIndexes: readonly number[];
   };
+  readonly currentTurnId?: number;
+  readonly sealedToolBatchAppendixCounts?: ReadonlyMap<string, number>;
   readonly onToolResultAppendix?: (stats: {
     readonly projectedBatches: number;
     readonly projectedMessages: number;
   }) => void;
+  readonly onToolResultAppendixBatches?: (batchCounts: ReadonlyMap<string, number>) => void;
 }
 
 export function project(
@@ -327,7 +330,7 @@ function dedupeDuplicateToolCalls(messages: readonly Message[], onAnomaly?: OnAn
       if (kept.length === message.toolCalls.length) {
         out.push(message);
       } else if (kept.length > 0 || !message.content.every(isVacuousContentPart)) {
-        out.push({ ...message, toolCalls: kept });
+        out.push({ ...message, toolCalls: kept, responsesNativeOutput: undefined });
       } else if (message.content.length > 0) {
         onAnomaly?.({ kind: 'vacuous_message_dropped', role: message.role });
       }
@@ -364,6 +367,7 @@ function mergeConsecutiveAssistantMessages(
         toolCalls: [...previous.toolCalls, ...message.toolCalls],
         responsesHostedSearch: message.responsesHostedSearch === undefined ? previous.responsesHostedSearch
           : [...(previous.responsesHostedSearch ?? []), ...message.responsesHostedSearch],
+        responsesNativeOutput: undefined,
       };
       onAnomaly?.({ kind: 'consecutive_assistants_merged' });
       continue;
@@ -543,6 +547,9 @@ function hasDeclaredTools(message: ContextMessage): boolean {
 }
 
 function toWireMessage(message: ContextMessage, content: ContentPart[]): Message {
+  const contentMutated =
+    content.length !== message.content.length ||
+    content.some((part, index) => part !== message.content[index]);
   return {
     role: message.role,
     name: message.name,
@@ -552,6 +559,7 @@ function toWireMessage(message: ContextMessage, content: ContentPart[]): Message
     partial: message.partial,
     tools: message.tools,
     responsesHostedSearch: message.responsesHostedSearch,
+    responsesNativeOutput: contentMutated ? undefined : message.responsesNativeOutput,
   };
 }
 
@@ -569,49 +577,31 @@ const HOST_AUTO_INJECTION_VARIANTS = new Set<string>([
   'plugin_session_start',
   'plan_mode',
   'goal',
-  'goal_cancelled',
   'goal_budget_stop',
-  'goal_fork_cleared',
   'model_steering',
   'cognition_anchor',
-  'subagent_parent_steering',
-  'background_task_status',
   'permission_mode',
   'todo_list_reminder',
   'date_change',
-  'interruption',
-  'message_delivery',
-  'init',
-  'btw',
-  'room_left',
-  'room_joined',
-  'compaction_elision',
   'ssh_hosts',
   'mesh_context',
   'extension_recovery',
   'extension_prompt_sections',
   'plugin_prompt_sections',
   'shell_command_backgrounded',
-  'image_compression',
 ]);
 
 function isHostAutoInjectionVariant(variant: string | undefined): boolean {
   if (variant === undefined) return false;
   if (HOST_AUTO_INJECTION_VARIANTS.has(variant)) return true;
-  return variant.startsWith('hook_rule/') || variant.startsWith('plugin_extension/') || variant.startsWith('hook/');
+  return variant.startsWith('plugin_extension/');
 }
 
 function isHostAutoInjectionOrigin(origin: PromptOrigin | undefined): boolean {
   if (origin === undefined) return false;
   switch (origin.kind) {
     case 'injection':
-      return (origin.ownerPromptId === undefined || origin.variant === 'image_compression') && isHostAutoInjectionVariant(origin.variant);
-    case 'skill_activation':
-      return origin.trigger === 'model-tool' || origin.trigger === 'nested-skill';
-    case 'task':
-    case 'cron_missed':
-    case 'hook_result':
-      return true;
+      return origin.ownerPromptId === undefined && isHostAutoInjectionVariant(origin.variant);
     case 'merged':
       return origin.origins.length > 0 && origin.origins.every(isHostAutoInjectionOrigin);
     default:
@@ -753,13 +743,48 @@ function applyToolResultAppendix(
 ): readonly Block[] {
   if (options?.toolResultAppendix === undefined) {
     options?.onToolResultAppendix?.({ projectedBatches: 0, projectedMessages: 0 });
+    if (options?.onToolResultAppendixBatches !== undefined) {
+      const canonical = options.appendixHistory?.canonical ?? history;
+      const sourceIndexes = options.appendixHistory?.sourceIndexes;
+      const canonicalIndex = (index: number): number => sourceIndexes === undefined ? index : sourceIndexes[index]!;
+      const uniqueCallIds = collectGloballyUniqueToolCallIds(canonical);
+      const batchCounts = new Map<string, number>();
+      let trailingAssistantIndex = -1;
+      for (let i = blocks.length - 1; i >= 0; i -= 1) {
+        const candidate = blocks[i]!;
+        if (candidate.kind === 'exchange' || (candidate.kind === 'message' && candidate.source.role === 'assistant')) {
+          trailingAssistantIndex = i;
+          break;
+        }
+      }
+      if (trailingAssistantIndex >= 0) {
+        const trailing = blocks[trailingAssistantIndex]!;
+        if (
+          trailing.kind === 'exchange' &&
+          isCompleteCanonicalToolBatch(canonical, trailing.exchange, canonicalIndex(trailing.exchange.ownerIndex), uniqueCallIds)
+        ) {
+          const lastCallId = trailing.exchange.pending.at(-1)?.callId;
+          if (lastCallId !== undefined) batchCounts.set(lastCallId, 0);
+        }
+      }
+      options.onToolResultAppendixBatches(batchCounts);
+    }
     return blocks;
   }
   const canonical = options.appendixHistory?.canonical ?? history;
   const sourceIndexes = options.appendixHistory?.sourceIndexes;
   const canonicalIndex = (index: number): number => sourceIndexes === undefined ? index : sourceIndexes[index]!;
   const uniqueCallIds = collectGloballyUniqueToolCallIds(canonical);
+  let lastAssistantBlockIndex = -1;
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    const candidate = blocks[i]!;
+    if (candidate.kind === 'exchange' || (candidate.kind === 'message' && candidate.source.role === 'assistant')) {
+      lastAssistantBlockIndex = i;
+      break;
+    }
+  }
   const out: Block[] = [];
+  const batchCounts = new Map<string, number>();
   let projectedBatches = 0;
   let projectedMessages = 0;
   let index = 0;
@@ -775,17 +800,36 @@ function applyToolResultAppendix(
       continue;
     }
 
+    const lastCallId = block.exchange.pending.at(-1)?.callId;
+    const explicitSealedLimit = lastCallId === undefined ? undefined : options.sealedToolBatchAppendixCounts?.get(lastCallId);
+    const exchangeTurnId = block.exchange.source.source?.turnId;
+    const hasFollowingAssistant = lastAssistantBlockIndex > index;
+    const pastTurnBoundary =
+      options.currentTurnId !== undefined &&
+      exchangeTurnId !== undefined &&
+      exchangeTurnId !== options.currentTurnId;
+    const sealedLimit =
+      explicitSealedLimit !== undefined
+        ? explicitSealedLimit
+        : !hasFollowingAssistant && pastTurnBoundary
+          ? 0
+          : undefined;
     let cursor = index + 1;
     const tail: AttachedResult[] = [];
     const expectedHistoryStart = canonicalIndex(block.exchange.ownerIndex) + block.exchange.pending.length + 1;
     const hostOnly = options.toolResultAppendix === 'host_auto_injections';
     while (cursor < blocks.length) {
+      if (sealedLimit !== undefined && tail.length >= sealedLimit) {
+        break;
+      }
       const next = blocks[cursor]!;
       const candidateIndex = expectedHistoryStart + tail.length;
       const candidate = canonical[candidateIndex];
+      const nextTurnId = next.kind === 'message' ? next.source.source?.turnId : undefined;
       if (
         next.kind !== 'message' || candidate === undefined ||
         canonicalIndex(next.ownerIndex) !== candidateIndex ||
+        (exchangeTurnId !== undefined && nextTurnId !== undefined && nextTurnId !== exchangeTurnId) ||
         !isPlainTextUserMessage(candidate) ||
         !next.content.every(isPlainTextPart) ||
         (hostOnly && !isHostAutoInjectedMessage(next.source))
@@ -794,6 +838,10 @@ function applyToolResultAppendix(
       }
       tail.push(next);
       cursor += 1;
+    }
+
+    if (lastCallId !== undefined) {
+      batchCounts.set(lastCallId, tail.length);
     }
 
     const appendixParts = formatToolResultTail(tail);
@@ -833,5 +881,6 @@ function applyToolResultAppendix(
   }
 
   options.onToolResultAppendix?.({ projectedBatches, projectedMessages });
+  options.onToolResultAppendixBatches?.(batchCounts);
   return out;
 }

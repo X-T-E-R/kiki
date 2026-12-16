@@ -28,7 +28,7 @@ interface TurnIdentity {
   readonly threadId?: string;
   readonly turnStartedAtUnixMs?: number;
   readonly turnTrigger?: string;
-  turnState?: string;
+  readonly turnStates: Map<string, string>;
 }
 
 export interface RequestIdentitySnapshot {
@@ -47,7 +47,8 @@ export interface RequestIdentitySnapshot {
   readonly turnStartedAtUnixMs?: number;
   readonly turnTrigger?: string;
   readonly turnState?: string;
-  setTurnState(value: string): void;
+  getTurnState?(scopeKey?: string): string | undefined;
+  setTurnState(value: string, scopeKey?: string): void;
 }
 
 export interface IRequestIdentityInstallation {
@@ -97,6 +98,8 @@ export interface IRequestIdentityRegistry {
     readonly logicalIdKind: 'uuidv7' | 'uuidv4';
     readonly turnTrigger?: string;
     readonly inheritedTurnTrigger?: string;
+    readonly standalone?: boolean;
+    readonly turnStateScope?: string;
     readonly dimensions?: RequestIdentityDimensions;
   }): Promise<RequestIdentitySnapshot>;
   turnTrigger?(agentId: string, turnKey: string): string | undefined;
@@ -159,9 +162,13 @@ export class RequestIdentityRegistry implements IRequestIdentityRegistry {
     readonly logicalIdKind: 'uuidv7' | 'uuidv4';
     readonly turnTrigger?: string;
     readonly inheritedTurnTrigger?: string;
+    readonly standalone?: boolean;
+    readonly turnStateScope?: string;
     readonly dimensions?: RequestIdentityDimensions;
   }): Promise<RequestIdentitySnapshot> {
     const dimensions = input.dimensions ?? ALL_IDENTITY_DIMENSIONS;
+    const standalone = input.standalone === true;
+    const turnStateScope = input.turnStateScope ?? 'default';
     const installationId = dimensions.installationIdentity
       ? await this.installation.get()
       : undefined;
@@ -195,7 +202,7 @@ export class RequestIdentityRegistry implements IRequestIdentityRegistry {
       turn = turns.get(input.turnKey);
       if (turn === undefined) {
         const acceptedTurnIndex = dimensions.turnIndex
-          ? await this.acceptedTurnIndex(input.agentId, input.turnKey)
+          ? (standalone ? 1 : await this.acceptedTurnIndex(input.agentId, input.turnKey))
           : undefined;
         const parent =
           input.parentAgentId === undefined
@@ -245,10 +252,16 @@ export class RequestIdentityRegistry implements IRequestIdentityRegistry {
           threadId,
           turnStartedAtUnixMs: Date.now(),
           turnTrigger:
-            input.turnTrigger ?? parent?.turnTrigger ?? input.inheritedTurnTrigger ?? 'user',
+            input.turnTrigger ??
+            parent?.turnTrigger ??
+            input.inheritedTurnTrigger ??
+            (standalone ? 'system' : 'user'),
+          turnStates: new Map(),
         };
         turns.set(input.turnKey, turn);
-        this.latestTurnByAgent.set(input.agentId, turn);
+        if (!standalone && input.turnKey.startsWith('turn:')) {
+          this.latestTurnByAgent.set(input.agentId, turn);
+        }
       }
     }
     return {
@@ -296,11 +309,20 @@ export class RequestIdentityRegistry implements IRequestIdentityRegistry {
             ),
       turnStartedAtUnixMs: turn?.turnStartedAtUnixMs,
       turnTrigger: turn?.turnTrigger,
-      turnState: turn?.turnState,
-      setTurnState: (value) => {
+      turnState: turn?.turnStates.get(turnStateScope),
+      ...(dimensions.turnState
+        ? {
+            getTurnState: (scopeKey?: string) => {
+              const effectiveScope = scopeKey === undefined ? turnStateScope : `${turnStateScope}\0${scopeKey}`;
+              return turn?.turnStates.get(effectiveScope);
+            },
+          }
+        : {}),
+      setTurnState: (value, scopeKey) => {
         if (turn === undefined || !dimensions.turnState) return;
-        if (turn.turnState !== undefined) return;
-        turn.turnState = value;
+        const effectiveScope = scopeKey === undefined ? turnStateScope : `${turnStateScope}\0${scopeKey}`;
+        if (turn.turnStates.has(effectiveScope)) return;
+        turn.turnStates.set(effectiveScope, value);
       },
     };
   }
@@ -366,8 +388,10 @@ export function operationRequestIdentity(input: {
   readonly turnIndex: boolean;
   readonly sessionCreatedAt?: number;
   readonly turnTrigger?: string;
+  readonly operationScope?: string;
 }): RequestIdentitySnapshot {
-  const { installationId, sessionId, agentId, turnKey, logicalIdKind, turnIndex } = input;
+  const { installationId, sessionId, agentId, turnKey, logicalIdKind, turnIndex, operationScope } = input;
+  const scopedAgentId = operationScope === undefined ? agentId : `${agentId}:operation:${operationScope}`;
   const createdAt =
     typeof input.sessionCreatedAt === 'number' && Number.isFinite(input.sessionCreatedAt)
       ? input.sessionCreatedAt
@@ -375,7 +399,7 @@ export function operationRequestIdentity(input: {
   const parts = sessionIdentityParts(
     installationId,
     sessionId,
-    agentId,
+    scopedAgentId,
     ALL_IDENTITY_DIMENSIONS,
     createdAt,
   );
@@ -383,7 +407,7 @@ export function operationRequestIdentity(input: {
     ...parts,
     installationId,
     agentSessionId: turnIndex
-      ? stableUuidV7(createdAt, installationId, sessionId, 'operation-agent-session', agentId, turnKey)
+      ? stableUuidV7(createdAt, installationId, sessionId, 'operation-agent-session', scopedAgentId, turnKey)
       : parts.agentSessionId,
     windowId: `${parts.threadId}:0`,
     windowNumber: 0,
@@ -392,13 +416,14 @@ export function operationRequestIdentity(input: {
       installationId,
       sessionId,
       'context-window',
-      agentId,
+      scopedAgentId,
       '0',
     ),
-    logicalId: logicalTurnId(logicalIdKind, turnKey, createdAt, installationId, sessionId, agentId),
+    logicalId: logicalTurnId(logicalIdKind, turnKey, createdAt, installationId, sessionId, scopedAgentId),
     turnIndex: turnIndex ? 1 : undefined,
     turnStartedAtUnixMs: Date.now(),
     turnTrigger: input.turnTrigger,
+    getTurnState: () => undefined,
     setTurnState: () => undefined,
   };
 }

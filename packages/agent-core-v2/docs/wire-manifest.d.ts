@@ -345,6 +345,9 @@ interface ContextAppendMessagePayload {
       id: string;
       name: string;
       arguments: string | null;
+      wireName?: string;
+      wireArguments?: string | null;
+      wireRedacted?: boolean;
       extras?: Record<string, unknown>;
       _streamIndex?: number | string;
     }[];
@@ -360,9 +363,13 @@ interface ContextAppendMessagePayload {
       origin: string;
       call: Readonly<Record<string, unknown>>;
     }[];
+    responsesNativeOutput?: {
+      origin: string;
+      items: Readonly<Record<string, unknown>>[];
+    };
     id?: string;
     providerMessageId?: string;
-    origin?: import('../src/agent/contextMemory/types').MergedPromptOrigin | import('../src/agent/contextMemory/types').UnknownPromptOrigin | import('../src/agent/contextMemory/types').ExternalThreadOrigin | import('../src/agent/contextMemory/types').UserPromptOrigin | import('../src/agent/contextMemory/types').SkillActivationOrigin | import('../src/agent/contextMemory/types').PluginCommandOrigin | import('../src/agent/contextMemory/types').InjectionOrigin | import('../src/agent/contextMemory/types').ShellCommandOrigin | import('../src/agent/contextMemory/types').CompactionSummaryOrigin | import('../src/agent/contextMemory/types').SystemTriggerOrigin | import('../src/agent/contextMemory/types').ExternalClientOrigin | import('../src/agent/contextMemory/types').ExternalRecordOrigin | import('../src/agent/contextMemory/types').TaskOrigin | import('../src/agent/contextMemory/types').CronJobOrigin | import('../src/agent/contextMemory/types').CronMissedOrigin | import('../src/agent/contextMemory/types').HookResultOrigin | import('../src/agent/contextMemory/types').RetryOrigin | import('../src/agent/contextMemory/types').PeerThreadOrigin | import('../src/agent/contextMemory/types').BridgedPeerOrigin | import('../src/agent/contextMemory/types').AgentMessageOrigin | import('../src/agent/contextMemory/types').BranchFoldOrigin | import('../src/agent/contextMemory/types').PersonaGreetingOrigin | import('../src/agent/contextMemory/types').RoomMessageOrigin | undefined;
+    origin?: import('../src/agent/contextMemory/types').PromptOrigin | undefined;
     inheritedSeed?: boolean;
     isError?: boolean;
     note?: string;
@@ -1153,6 +1160,9 @@ interface PromptEnqueuedPayload {
       id: string;
       name: string;
       arguments: string | null;
+      wireName?: string;
+      wireArguments?: string | null;
+      wireRedacted?: boolean;
       extras?: Record<string, unknown>;
       _streamIndex?: number | string;
     }[];
@@ -1168,9 +1178,13 @@ interface PromptEnqueuedPayload {
       origin: string;
       call: Readonly<Record<string, unknown>>;
     }[];
+    responsesNativeOutput?: {
+      origin: string;
+      items: Readonly<Record<string, unknown>>[];
+    };
     id?: string;
     providerMessageId?: string;
-    origin?: import('../src/agent/contextMemory/types').MergedPromptOrigin | import('../src/agent/contextMemory/types').UnknownPromptOrigin | import('../src/agent/contextMemory/types').ExternalThreadOrigin | import('../src/agent/contextMemory/types').UserPromptOrigin | import('../src/agent/contextMemory/types').SkillActivationOrigin | import('../src/agent/contextMemory/types').PluginCommandOrigin | import('../src/agent/contextMemory/types').InjectionOrigin | import('../src/agent/contextMemory/types').ShellCommandOrigin | import('../src/agent/contextMemory/types').CompactionSummaryOrigin | import('../src/agent/contextMemory/types').SystemTriggerOrigin | import('../src/agent/contextMemory/types').ExternalClientOrigin | import('../src/agent/contextMemory/types').ExternalRecordOrigin | import('../src/agent/contextMemory/types').TaskOrigin | import('../src/agent/contextMemory/types').CronJobOrigin | import('../src/agent/contextMemory/types').CronMissedOrigin | import('../src/agent/contextMemory/types').HookResultOrigin | import('../src/agent/contextMemory/types').RetryOrigin | import('../src/agent/contextMemory/types').PeerThreadOrigin | import('../src/agent/contextMemory/types').BridgedPeerOrigin | import('../src/agent/contextMemory/types').AgentMessageOrigin | import('../src/agent/contextMemory/types').BranchFoldOrigin | import('../src/agent/contextMemory/types').PersonaGreetingOrigin | import('../src/agent/contextMemory/types').RoomMessageOrigin | undefined;
+    origin?: import('../src/agent/contextMemory/types').PromptOrigin | undefined;
     inheritedSeed?: boolean;
     isError?: boolean;
     note?: string;
@@ -1357,6 +1371,9 @@ interface PromptReplacedPayload {
       id: string;
       name: string;
       arguments: string | null;
+      wireName?: string;
+      wireArguments?: string | null;
+      wireRedacted?: boolean;
       extras?: Record<string, unknown>;
       _streamIndex?: number | string;
     }[];
@@ -1372,9 +1389,13 @@ interface PromptReplacedPayload {
       origin: string;
       call: Readonly<Record<string, unknown>>;
     }[];
+    responsesNativeOutput?: {
+      origin: string;
+      items: Readonly<Record<string, unknown>>[];
+    };
     id?: string;
     providerMessageId?: string;
-    origin?: import('../src/agent/contextMemory/types').MergedPromptOrigin | import('../src/agent/contextMemory/types').UnknownPromptOrigin | import('../src/agent/contextMemory/types').ExternalThreadOrigin | import('../src/agent/contextMemory/types').UserPromptOrigin | import('../src/agent/contextMemory/types').SkillActivationOrigin | import('../src/agent/contextMemory/types').PluginCommandOrigin | import('../src/agent/contextMemory/types').InjectionOrigin | import('../src/agent/contextMemory/types').ShellCommandOrigin | import('../src/agent/contextMemory/types').CompactionSummaryOrigin | import('../src/agent/contextMemory/types').SystemTriggerOrigin | import('../src/agent/contextMemory/types').ExternalClientOrigin | import('../src/agent/contextMemory/types').ExternalRecordOrigin | import('../src/agent/contextMemory/types').TaskOrigin | import('../src/agent/contextMemory/types').CronJobOrigin | import('../src/agent/contextMemory/types').CronMissedOrigin | import('../src/agent/contextMemory/types').HookResultOrigin | import('../src/agent/contextMemory/types').RetryOrigin | import('../src/agent/contextMemory/types').PeerThreadOrigin | import('../src/agent/contextMemory/types').BridgedPeerOrigin | import('../src/agent/contextMemory/types').AgentMessageOrigin | import('../src/agent/contextMemory/types').BranchFoldOrigin | import('../src/agent/contextMemory/types').PersonaGreetingOrigin | import('../src/agent/contextMemory/types').RoomMessageOrigin | undefined;
+    origin?: import('../src/agent/contextMemory/types').PromptOrigin | undefined;
     inheritedSeed?: boolean;
     isError?: boolean;
     note?: string;

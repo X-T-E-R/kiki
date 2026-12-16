@@ -2626,6 +2626,9 @@ export interface AgentStateSnapshot {
       id: string;
       name: string;
       arguments: string | null;
+      wireName?: string;
+      wireArguments?: string | null;
+      wireRedacted?: boolean;
       extras?: Record<string, unknown>;
       _streamIndex?: string | number;
     }[];
@@ -2641,6 +2644,10 @@ export interface AgentStateSnapshot {
       readonly origin: string;
       readonly call: Readonly<Record<string, unknown>>;
     }[];
+    responsesNativeOutput?: /* ResponsesNativeOutput — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+      readonly origin: string;
+      readonly items: readonly Readonly<Record<string, unknown>>[];
+    };
   } & {
     readonly id?: string;
     readonly providerMessageId?: string;
@@ -3232,6 +3239,9 @@ export interface AgentStateSnapshot {
         id: string;
         name: string;
         arguments: string | null;
+        wireName?: string;
+        wireArguments?: string | null;
+        wireRedacted?: boolean;
         extras?: Record<string, unknown>;
         _streamIndex?: string | number;
       }) => /* ToolCall — packages/agent-core-v2/src/kosong/contract/message.ts */ {
@@ -3239,6 +3249,9 @@ export interface AgentStateSnapshot {
         id: string;
         name: string;
         arguments: string | null;
+        wireName?: string;
+        wireArguments?: string | null;
+        wireRedacted?: boolean;
         extras?: Record<string, unknown>;
         _streamIndex?: string | number;
       };
@@ -3342,6 +3355,9 @@ export interface AgentStateSnapshot {
         id: string;
         name: string;
         arguments: string | null;
+        wireName?: string;
+        wireArguments?: string | null;
+        wireRedacted?: boolean;
         extras?: Record<string, unknown>;
         _streamIndex?: string | number;
       } | /* ToolCallPart — packages/agent-core-v2/src/kosong/contract/message.ts */ {
@@ -3398,7 +3414,8 @@ export interface AgentStateSnapshot {
         readonly suppressIdentity?: boolean;
         readonly suppressMessagesMetadataUserId?: boolean;
         readonly responsesClientMetadata?: Readonly<Record<string, string>>;
-        readonly onResponseHeaders?: (headers: Headers) => void;
+        readonly getTurnState?: (authScope?: string) => string | undefined;
+        readonly onResponseHeaders?: (headers: Headers, authScope?: string) => void;
       };
       readonly responsesTransport?: /* ResponsesRequestTransport — packages/agent-core-v2/src/kosong/contract/responsesTransport.ts */ {
         diagnostics?: () => /* ResponsesTransportDiagnostics — packages/agent-core-v2/src/kosong/contract/responsesTransport.ts */ {
@@ -3431,6 +3448,7 @@ export interface AgentStateSnapshot {
           onResponseHeaders?: (headers: Headers) => void;
         }) => Promise<AsyncIterable<unknown, any, any>>;
         commitResponse: (responseId: string, canonicalOutput: readonly unknown[]) => void;
+        discardPendingCommit?: () => void;
         close: () => void;
       };
       readonly resolveResponsesTransport?: () => /* ResponsesTransportSelection — packages/agent-core-v2/src/kosong/contract/responsesTransport.ts */ {
@@ -3465,6 +3483,7 @@ export interface AgentStateSnapshot {
             onResponseHeaders?: (headers: Headers) => void;
           }) => Promise<AsyncIterable<unknown, any, any>>;
           commitResponse: (responseId: string, canonicalOutput: readonly unknown[]) => void;
+          discardPendingCommit?: () => void;
           close: () => void;
         };
         readonly config: /* ResponsesWebSocketConfig — packages/agent-core-v2/src/kosong/contract/responsesTransport.ts */ {
@@ -9186,6 +9205,9 @@ export interface AgentStateSnapshot {
           id: string;
           name: string;
           arguments: string | null;
+          wireName?: string;
+          wireArguments?: string | null;
+          wireRedacted?: boolean;
           extras?: Record<string, unknown>;
           _streamIndex?: string | number;
         }[];
@@ -9201,6 +9223,10 @@ export interface AgentStateSnapshot {
           readonly origin: string;
           readonly call: Readonly<Record<string, unknown>>;
         }[];
+        responsesNativeOutput?: /* ResponsesNativeOutput — packages/agent-core-v2/src/kosong/contract/message.ts */ {
+          readonly origin: string;
+          readonly items: readonly Readonly<Record<string, unknown>>[];
+        };
       } & {
         readonly id?: string;
         readonly providerMessageId?: string;

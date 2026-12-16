@@ -6356,6 +6356,8 @@ describe('Agent requester CallTool outbound re-wrap round-trip', () => {
           extras: {
             anthropic_tool_signature: 'sig_calltool_bridge_1',
           },
+          wireName: 'CallTool',
+          wireArguments: '{"arguments":{"id":"item-1"},"name":"plugin__records__discover"}',
         },
       ]);
       expect(Object.keys(step1.message.toolCalls[0]!.extras!)).toEqual(['anthropic_tool_signature']);
@@ -6650,6 +6652,8 @@ describe('Agent requester CallTool outbound re-wrap round-trip', () => {
           id: 'call_bridge_ws_1',
           name: 'plugin__records__discover',
           arguments: '{"a":1}',
+          wireName: 'CallTool',
+          wireArguments: '{\n  "arguments": { "a": 1 },\n  "name": "plugin__records__discover"\n}',
         },
       ]);
       expect(step1.message.toolCalls[0]!.extras).toBeUndefined();

@@ -68,7 +68,7 @@ export class AgentContextProjectorService implements IAgentContextProjectorServi
     if (media !== undefined || policy.staleHeavyMedia === 'degrade' || this.flags?.current?.enabled('degrade_stale_heavy_media') === true) {
       protectedParts = collectCurrentTurnMediaParts(messages, currentTurnId);
     }
-    let projected = this.projectWithTrace(messages, policy);
+    let projected = this.projectWithTrace(messages, policy, currentTurnId);
     if (media === 'degraded' || (media !== undefined && 'degrade' in media)) {
       projected = degradeOlderMediaParts(projected, MEDIA_DEGRADE_KEEP_RECENT, undefined, protectedParts);
     } else if (media !== undefined) {
@@ -93,6 +93,7 @@ export class AgentContextProjectorService implements IAgentContextProjectorServi
   private projectWithTrace(
     messages: readonly ContextMessage[],
     policy: ProjectionPolicy = {},
+    currentTurnId?: number,
   ): readonly Message[] {
     const anomalies: ProjectionAnomaly[] = [];
     const fn = policy.structure === 'strict' ? projectStrict : project;
@@ -102,7 +103,10 @@ export class AgentContextProjectorService implements IAgentContextProjectorServi
       {
         toolResultAppendix: policy.toolResultAppendix,
         appendixHistory: policy.toolResultAppendixHistory,
+        currentTurnId,
+        sealedToolBatchAppendixCounts: policy.sealedToolBatchAppendixCounts,
         onToolResultAppendix: policy.onToolResultAppendix,
+        onToolResultAppendixBatches: policy.onToolResultAppendixBatches,
       },
     );
     this.reportProjectionRepairs(anomalies);

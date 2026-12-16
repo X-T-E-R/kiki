@@ -228,7 +228,10 @@ export function memoryHandoffMessages(messages: readonly ContextMessage[]): read
     return { ...current, content: [{ type: 'text' as const, text: JSON.stringify({ memory_references: references, recovery: 'Historical observations only; read by scope and ID to resolve current governed content before reuse.' }) }] };
   });
   return projected.map((message) => message.toolCalls.some((call) => omitted.has(call.id) && call.name === 'MemoryWrite') ? { ...message,
-    toolCalls: message.toolCalls.map((call) => omitted.has(call.id) && call.name === 'MemoryWrite' ? { ...call, arguments: historicalWriteArguments(call.arguments) } : call) } : message);
+    responsesNativeOutput: undefined,
+    toolCalls: message.toolCalls.map((call) => omitted.has(call.id) && call.name === 'MemoryWrite'
+      ? { ...withoutWireToolFields(call), arguments: historicalWriteArguments(call.arguments) }
+      : call) } : message);
 }
 export function projectCurrentMemory(messages: readonly ContextMessage[], view?: MemoryProjectionView): readonly ContextMessage[] {
   if (view === undefined) return messages;
@@ -249,5 +252,13 @@ export function projectCurrentMemory(messages: readonly ContextMessage[], view?:
     return projectToolResult(current, name, view, delivered);
   });
   return projected.map((message) => message.toolCalls.some((call) => writes.has(call.id)) ? { ...message,
-    toolCalls: message.toolCalls.map((call) => writes.has(call.id) ? { ...call, arguments: writes.get(call.id) ? currentWriteArguments(call.arguments) : historicalWriteArguments(call.arguments) } : call) } : message);
+    responsesNativeOutput: undefined,
+    toolCalls: message.toolCalls.map((call) => writes.has(call.id)
+      ? { ...withoutWireToolFields(call), arguments: writes.get(call.id) ? currentWriteArguments(call.arguments) : historicalWriteArguments(call.arguments) }
+      : call) } : message);
+}
+
+function withoutWireToolFields<T extends { wireName?: string; wireArguments?: string | null; wireRedacted?: boolean }>(call: T): T {
+  const { wireName: _wireName, wireArguments: _wireArguments, wireRedacted: _wireRedacted, ...rest } = call;
+  return rest as T;
 }

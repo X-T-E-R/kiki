@@ -37,6 +37,7 @@ import {
   type ModelRequestTiming,
 } from './modelRequester';
 import { isApiDefault } from './parameters';
+import { authPrincipalFingerprint } from '#/kosong/provider/bases/request-auth';
 import {
   formatReasoningOrigin,
   projectMessagesForModelTarget,
@@ -204,27 +205,13 @@ export class ModelRequesterImpl implements ModelRequester {
   ): Promise<void> {
     signal?.throwIfAborted();
     this.assertAdapterBinding();
-    const reasoningOrigin = formatReasoningOrigin(this.model);
-    const projectedMessages = projectMessagesForModelTarget(input.messages, reasoningOrigin, {
-      unmarkedOpaquePolicy: params?.unmarkedOpaquePolicy,
-    });
-    const historyUnchanged = projectedMessages === input.messages;
+    const baseReasoningOrigin = formatReasoningOrigin(this.model);
+    let activeReasoningOrigin = baseReasoningOrigin;
     const configured = this.model.generationParameters;
     const preferredTokens = this.model.maxCompletionTokens;
     const requestedTokens = params?.maxCompletionTokens;
     const limit = Math.min(preferredTokens ?? Infinity, requestedTokens ?? Infinity, this.model.maxOutputSize ?? Infinity);
     const maxContextTokens = params?.maxContextTokens ?? this.model.maxContextSize;
-    const canClampToWindow =
-      maxContextTokens > 0 &&
-      params?.usedContextTokensTrusted !== false &&
-      historyUnchanged;
-    const usedContextTokens = canClampToWindow ? params?.usedContextTokens : undefined;
-    const available = maxContextTokens > 0 ? maxContextTokens - (usedContextTokens ?? 0) : Infinity;
-    if (available <= 0) {
-      throw new Error2(CONFIG_INVALID_ERROR_CODE, `Model "${this.model.id}" has no remaining context for output`);
-    }
-    const cap = Math.min(limit, available);
-    const hasBudget = Number.isFinite(limit) || (canClampToWindow && (params?.maxContextTokens !== undefined || (usedContextTokens ?? 0) > 0));
     const modelRequestParams = { ...this.model.requestParams };
     if (isApiDefault(configured?.temperature)) delete modelRequestParams['temperature'];
     if (isApiDefault(configured?.topP)) delete modelRequestParams['top_p'];
@@ -240,70 +227,6 @@ export class ModelRequesterImpl implements ModelRequester {
     let streamEndedAt: number | undefined;
     let decodeStats: StreamDecodeStats | undefined;
 
-    const baseOptions: GenerateOptions = {
-      toolCallIngress: params.toolCallIngress,
-      signal,
-      streamIdleTimeoutMs: params?.streamIdleTimeoutMs,
-      streamTaps: params.streamTaps,
-      cacheKey: params?.cacheKey,
-      threadScopeKey:
-        params.attribution.sessionId !== undefined && params.attribution.agentId !== undefined
-          ? `${params.attribution.sessionId}\0${params.attribution.agentId}`
-          : undefined,
-      toolChoice: params.toolChoice,
-      googleContinuationToken: params?.googleContinuationToken,
-      serviceTier: isApiDefault(serviceTier) ? undefined : serviceTier,
-      headers: params?.headers,
-      requestParams: stripKikiReservedRequestParams(rawRequestParams),
-      sampling: {
-        temperature: params?.sampling?.temperature ?? (typeof configured?.temperature === 'number' ? configured.temperature : undefined),
-        topP: params?.sampling?.topP ?? (typeof configured?.topP === 'number' ? configured.topP : undefined),
-      },
-      thinking: params?.thinkingEffort === undefined
-        ? this.model.preferredThinkingEffort === undefined ? undefined : { effort: this.model.preferredThinkingEffort }
-        : { effort: params.thinkingEffort, keep: params.thinkingKeep },
-      maxCompletionTokens: hasBudget ? cap : undefined,
-      usedContextTokens,
-      maxContextTokens,
-      onRequestStart: () => {
-        requestStartedAt = Date.now();
-      },
-      onRequestSent: () => {
-        requestSentAt = Date.now();
-      },
-      onStreamEnd: (stats) => {
-        streamEndedAt = Date.now();
-        decodeStats = stats;
-      },
-      onTraceId: params?.onTraceId,
-      rawResponseObserver: params?.rawResponseObserver,
-      requestIdentity: params?.requestIdentity,
-      responsesTransport: params?.responsesTransport,
-      forceFullResponsesInput: params?.forceFullResponsesInput,
-      responsesAuxiliaryNonCommitting: params?.responsesAuxiliaryNonCommitting,
-      inheritedAnthropicBreakpoints: params?.inheritedAnthropicBreakpoints,
-      anthropicThreadDisposition: params?.anthropicThreadDisposition,
-      anthropicThinkingBudgetOverride: params?.anthropicThinkingBudgetOverride,
-      onProviderCacheEvidence: params?.onProviderCacheEvidence,
-      responseFormat: input.responseFormat,
-    };
-
-    const options = verifyAndApplyPreBaselinePatch({
-      ...input,
-      messages: projectedMessages,
-      logicalRequestId: params.attribution.logicalRequestId,
-      sessionId: params.attribution.sessionId,
-      agentId: params.attribution.agentId,
-      modelId: this.model.id,
-      modelName: this.model.name,
-      protocol: this.model.protocol,
-      providerType: this.model.providerType,
-      thinkingEffort: baseOptions.thinking?.effort,
-      maxCompletionTokens: baseOptions.maxCompletionTokens,
-      sampling: baseOptions.sampling,
-      serviceTier: baseOptions.serviceTier,
-      headers: baseOptions.headers,
-    }, baseOptions, params.preBaselinePatch);
     const attribution = params.attribution;
     let attemptId: string | undefined;
     let result: GenerateResult;
@@ -316,6 +239,91 @@ export class ModelRequesterImpl implements ModelRequester {
     try {
       result = await this.runWithAuthRefresh(
         async (auth, requestSignal) => {
+          const initialAuthScope = authPrincipalFingerprint(auth, {
+            ...this.model.headers,
+            ...params?.headers,
+          });
+          const initialReasoningOrigin = formatReasoningOrigin(this.model, initialAuthScope);
+          const projectedMessages = projectMessagesForModelTarget(input.messages, initialReasoningOrigin, {
+            unmarkedOpaquePolicy: params?.unmarkedOpaquePolicy,
+          });
+          const historyUnchanged = projectedMessages === input.messages;
+          const canClampToWindow =
+            maxContextTokens > 0 &&
+            params?.usedContextTokensTrusted !== false &&
+            historyUnchanged;
+          const usedContextTokens = canClampToWindow ? params?.usedContextTokens : undefined;
+          const available = maxContextTokens > 0 ? maxContextTokens - (usedContextTokens ?? 0) : Infinity;
+          if (available <= 0) {
+            throw new Error2(CONFIG_INVALID_ERROR_CODE, `Model "${this.model.id}" has no remaining context for output`);
+          }
+          const cap = Math.min(limit, available);
+          const hasBudget =
+            Number.isFinite(limit) ||
+            (canClampToWindow && (params?.maxContextTokens !== undefined || (usedContextTokens ?? 0) > 0));
+          const baseOptions: GenerateOptions = {
+            toolCallIngress: params.toolCallIngress,
+            signal,
+            streamIdleTimeoutMs: params?.streamIdleTimeoutMs,
+            streamTaps: params.streamTaps,
+            cacheKey: params?.cacheKey,
+            threadScopeKey:
+              params.attribution.sessionId !== undefined && params.attribution.agentId !== undefined
+                ? `${params.attribution.sessionId}\0${params.attribution.agentId}`
+                : undefined,
+            toolChoice: params.toolChoice,
+            googleContinuationToken: params?.googleContinuationToken,
+            serviceTier: isApiDefault(serviceTier) ? undefined : serviceTier,
+            headers: params?.headers,
+            requestParams: stripKikiReservedRequestParams(rawRequestParams),
+            sampling: {
+              temperature: params?.sampling?.temperature ?? (typeof configured?.temperature === 'number' ? configured.temperature : undefined),
+              topP: params?.sampling?.topP ?? (typeof configured?.topP === 'number' ? configured.topP : undefined),
+            },
+            thinking: params?.thinkingEffort === undefined
+              ? this.model.preferredThinkingEffort === undefined ? undefined : { effort: this.model.preferredThinkingEffort }
+              : { effort: params.thinkingEffort, keep: params.thinkingKeep },
+            maxCompletionTokens: hasBudget ? cap : undefined,
+            usedContextTokens,
+            maxContextTokens,
+            onRequestStart: () => {
+              requestStartedAt = Date.now();
+            },
+            onRequestSent: () => {
+              requestSentAt = Date.now();
+            },
+            onStreamEnd: (stats) => {
+              streamEndedAt = Date.now();
+              decodeStats = stats;
+            },
+            onTraceId: params?.onTraceId,
+            rawResponseObserver: params?.rawResponseObserver,
+            requestIdentity: params?.requestIdentity,
+            responsesTransport: params?.responsesTransport,
+            forceFullResponsesInput: params?.forceFullResponsesInput,
+            responsesAuxiliaryNonCommitting: params?.responsesAuxiliaryNonCommitting,
+            inheritedAnthropicBreakpoints: params?.inheritedAnthropicBreakpoints,
+            anthropicThreadDisposition: params?.anthropicThreadDisposition,
+            anthropicThinkingBudgetOverride: params?.anthropicThinkingBudgetOverride,
+            onProviderCacheEvidence: params?.onProviderCacheEvidence,
+            responseFormat: input.responseFormat,
+          };
+          const options = verifyAndApplyPreBaselinePatch({
+            ...input,
+            messages: projectedMessages,
+            logicalRequestId: params.attribution.logicalRequestId,
+            sessionId: params.attribution.sessionId,
+            agentId: params.attribution.agentId,
+            modelId: this.model.id,
+            modelName: this.model.name,
+            protocol: this.model.protocol,
+            providerType: this.model.providerType,
+            thinkingEffort: baseOptions.thinking?.effort,
+            maxCompletionTokens: baseOptions.maxCompletionTokens,
+            sampling: baseOptions.sampling,
+            serviceTier: baseOptions.serviceTier,
+            headers: baseOptions.headers,
+          }, baseOptions, params.preBaselinePatch);
           const responseInstanceId = randomUUID();
           attemptId = responseInstanceId;
           throwIfPreDispatchYielded(requestSignal, preDispatchAbortSignal);
@@ -348,23 +356,68 @@ export class ModelRequesterImpl implements ModelRequester {
             if (providerEvidenceHandler !== undefined && this.model.protocol !== 'anthropic') {
               providerEvidenceHandler({});
             }
+            let attemptHeaders = options.headers;
+            let attemptRequestIdentity = options.requestIdentity;
+            const authScope =
+              options.headers === params?.headers
+                ? initialAuthScope
+                : authPrincipalFingerprint(auth, {
+                    ...this.model.headers,
+                    ...options.headers,
+                  });
+            const attemptReasoningOrigin =
+              authScope === initialAuthScope
+                ? initialReasoningOrigin
+                : formatReasoningOrigin(this.model, authScope);
+            activeReasoningOrigin = attemptReasoningOrigin;
+            const attemptMessages =
+              attemptReasoningOrigin === initialReasoningOrigin
+                ? projectedMessages
+                : projectMessagesForModelTarget(input.messages, attemptReasoningOrigin, {
+                    unmarkedOpaquePolicy: params?.unmarkedOpaquePolicy,
+                  });
+            if (attemptRequestIdentity?.getTurnState !== undefined) {
+              const scopedTurnState = attemptRequestIdentity.getTurnState(authScope);
+              const baseHeaders: Record<string, string> = {};
+              if (options.headers !== undefined) {
+                for (const [key, value] of Object.entries(options.headers)) {
+                  if (key.toLowerCase() === 'x-codex-turn-state') continue;
+                  baseHeaders[key] = value;
+                }
+              }
+              if (scopedTurnState !== undefined && scopedTurnState.length > 0) {
+                baseHeaders['x-codex-turn-state'] = scopedTurnState;
+              }
+              attemptHeaders = Object.keys(baseHeaders).length > 0 ? baseHeaders : undefined;
+              const baseRequestIdentity = attemptRequestIdentity;
+              attemptRequestIdentity = {
+                ...baseRequestIdentity,
+                getTurnState: () => baseRequestIdentity.getTurnState?.(authScope),
+                onResponseHeaders:
+                  baseRequestIdentity.onResponseHeaders === undefined
+                    ? undefined
+                    : (responseHeaders) => baseRequestIdentity.onResponseHeaders?.(responseHeaders, authScope),
+              };
+            }
             return await generate(
               provider,
               input.systemPrompt,
               [...input.tools],
-              [...projectedMessages],
+              [...attemptMessages],
               {
                 onMessagePart: (part) => {
                   firstChunkAt ??= Date.now();
                   queue.push({
                     type: 'part',
-                    part: stampStreamPartReasoningOrigin(part, reasoningOrigin),
+                    part: stampStreamPartReasoningOrigin(part, attemptReasoningOrigin),
                     responseInstanceId,
                   });
                 },
               },
               {
                 ...options,
+                headers: attemptHeaders,
+                requestIdentity: attemptRequestIdentity,
                 onProviderCacheEvidence: providerEvidenceHandler,
                 signal: requestSignal,
                 auth,
@@ -387,9 +440,16 @@ export class ModelRequesterImpl implements ModelRequester {
     } catch (error) {
       const failureFacts = readGenerateFailureFacts(error);
       if (failureFacts !== undefined) {
-        stampMessageReasoningOriginInPlace(failureFacts.message, reasoningOrigin);
+        stampMessageReasoningOriginInPlace(failureFacts.message, activeReasoningOrigin);
       }
-      if (isModelRequestPreDispatchYieldError(error) || isAbortError(error) || signal?.aborted === true) throw error;
+      if (
+        isModelRequestPreDispatchYieldError(error) ||
+        isAbortError(error) ||
+        signal?.aborted === true ||
+        (error instanceof Error2 && error.code === CONFIG_INVALID_ERROR_CODE)
+      ) {
+        throw error;
+      }
       throw translateProviderError(error);
     }
 
@@ -398,7 +458,7 @@ export class ModelRequesterImpl implements ModelRequester {
     }
     queue.push({
       type: 'finish',
-      message: stampMessageReasoningOrigin(result.message, reasoningOrigin),
+      message: stampMessageReasoningOrigin(result.message, activeReasoningOrigin),
       providerFinishReason: result.finishReason ?? undefined,
       completionAuthority: result.completionAuthority,
       rawFinishReason: result.rawFinishReason ?? undefined,

@@ -67,6 +67,9 @@ export interface ToolCall {
   id: string;
   name: string;
   arguments: string | null;
+  wireName?: string;
+  wireArguments?: string | null;
+  wireRedacted?: boolean;
   extras?: Record<string, unknown>;
   _streamIndex?: number | string;
 }
@@ -84,6 +87,11 @@ export interface ResponsesHostedSearchEntry {
   readonly call: Readonly<Record<string, unknown>>;
 }
 
+export interface ResponsesNativeOutput {
+  readonly origin: string;
+  readonly items: readonly Readonly<Record<string, unknown>>[];
+}
+
 export interface Message {
   readonly role: Role;
   readonly name?: string;
@@ -93,6 +101,7 @@ export interface Message {
   readonly partial?: boolean;
   readonly tools?: readonly Tool[];
   responsesHostedSearch?: readonly ResponsesHostedSearchEntry[];
+  responsesNativeOutput?: ResponsesNativeOutput;
 }
 
 export function isContentPart(part: StreamedMessagePart): part is ContentPart {

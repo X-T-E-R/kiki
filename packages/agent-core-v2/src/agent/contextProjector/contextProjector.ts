@@ -21,10 +21,12 @@ export interface ProjectionPolicy {
     readonly canonical: readonly ContextMessage[];
     readonly sourceIndexes: readonly number[];
   };
+  readonly sealedToolBatchAppendixCounts?: ReadonlyMap<string, number>;
   readonly onToolResultAppendix?: (stats: {
     readonly projectedBatches: number;
     readonly projectedMessages: number;
   }) => void;
+  readonly onToolResultAppendixBatches?: (batchCounts: ReadonlyMap<string, number>) => void;
 }
 
 export interface IAgentContextProjectorService {

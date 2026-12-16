@@ -11,6 +11,39 @@ import { codexTerminalToken, type RenderedRequestIdentityProfile } from './reque
 
 export type CodexRequestKind = 'turn' | 'prewarm' | 'compaction' | 'memory';
 
+export function codexRequestKindForPurpose(purpose: string | undefined): CodexRequestKind {
+  if (purpose === undefined) return 'turn';
+  if (purpose === 'memory' || purpose === 'memory_advice' || purpose.startsWith('memory_')) {
+    return 'memory';
+  }
+  if (purpose === 'full_compaction' || purpose === 'compact') {
+    return 'compaction';
+  }
+  return 'turn';
+}
+
+export function codexSubagentKindForPurpose(
+  purpose: string | undefined,
+  parentAgentId: string | undefined,
+): string | undefined {
+  if (parentAgentId === undefined) return undefined;
+  if (purpose === 'memory' || purpose === 'memory_advice' || (purpose?.startsWith('memory_') ?? false)) {
+    return 'memory_consolidation';
+  }
+  if (purpose === 'full_compaction' || purpose === 'compact') return 'compact';
+  if (purpose === 'review') return 'review';
+  return 'thread_spawn';
+}
+
+export function codexThreadSourceForPurpose(
+  requestKind: CodexRequestKind,
+  parentAgentId: string | undefined,
+): string {
+  if (requestKind === 'memory') return 'memory_consolidation';
+  if (parentAgentId !== undefined) return 'subagent';
+  return 'system';
+}
+
 const MAX_CODEX_TURN_METADATA_BYTES = 8096;
 const MAX_CODEX_METADATA_STRING_CHARS = 128;
 
@@ -206,12 +239,19 @@ export function projectRequestIdentity(input: {
       suppressIdentity: trueNone,
       suppressMessagesMetadataUserId: true,
       responsesClientMetadata,
+      getTurnState:
+        responsesClientMetadata === undefined
+          ? undefined
+          : (authScope?: string) =>
+              input.snapshot.getTurnState !== undefined
+                ? input.snapshot.getTurnState(authScope)
+                : input.snapshot.turnState,
       onResponseHeaders:
         responsesClientMetadata === undefined
           ? undefined
-          : (responseHeaders) => {
+          : (responseHeaders, authScope) => {
               const state = responseHeaders.get('x-codex-turn-state');
-              if (state !== null && state.length > 0) input.snapshot.setTurnState(state);
+              if (state !== null && state.length > 0) input.snapshot.setTurnState(state, authScope);
             },
     },
   };
@@ -332,11 +372,16 @@ function codexTurnMetadata(
   if (policy.lineage.subagentMarker === 'enabled' && input.subagentKind !== undefined) {
     metadata['subagent_kind'] = input.subagentKind;
   }
-  metadata['thread_source'] = input.threadSource ?? defaultCodexThreadSource(input, requestKind);
+  const threadSource = input.threadSource ?? defaultCodexThreadSource(input, requestKind);
+  metadata['thread_source'] = threadSource;
   metadata['turn_trigger'] =
     input.turnTrigger ??
     input.snapshot.turnTrigger ??
-    (requestKind === 'memory' ? 'memory_consolidation' : 'user');
+    (requestKind === 'memory'
+      ? 'memory_consolidation'
+      : threadSource === 'system'
+        ? 'system'
+        : 'user');
   if (
     input.snapshot.turnStartedAtUnixMs !== undefined &&
     Number.isFinite(input.snapshot.turnStartedAtUnixMs)

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import OpenAI, { APIError as OpenAIAPIError, OpenAIError } from 'openai';
 
 import { Error2, attachErrorDetails, markOpaqueCauseBoundary } from '#/_base/errors/errors';
@@ -80,6 +81,7 @@ import {
   type ToolMessageConversion,
 } from './openai-common';
 import {
+  authPrincipalFingerprint,
   finalizeProviderRequestHeaders,
   mergeProviderRequestAuth,
   requestIdentityFetchForAuth,
@@ -143,6 +145,7 @@ type ResponseOutputItemView =
     }
   | {
       type: 'reasoning';
+      itemId?: string;
       encryptedContent?: string;
       summary: RawObject[];
     }
@@ -337,6 +340,7 @@ function readResponseOutputItem(value: unknown, context: string): ResponseOutput
   if (type === 'reasoning') {
     return {
       type,
+      itemId: readStringField(item, 'id'),
       encryptedContent: readStringField(item, 'encrypted_content'),
       summary: readObjectArrayField(item, 'summary') ?? [],
     };
@@ -851,7 +855,7 @@ function convertMessage(
         }
         flushPendingParts();
         const encryptedValue = part.encrypted;
-        const summaries: unknown[] = [{ type: 'summary_text', text: part.think }];
+        const summaries: unknown[] = part.think.length > 0 ? [{ type: 'summary_text', text: part.think }] : [];
         i += 1;
         while (i < n) {
           const nextPart = message.content[i];
@@ -862,7 +866,9 @@ function convertMessage(
             continue;
           }
           if (nextPart.encrypted !== encryptedValue) break;
-          summaries.push({ type: 'summary_text', text: nextPart.think });
+          if (nextPart.think.length > 0) {
+            summaries.push({ type: 'summary_text', text: nextPart.think });
+          }
           i += 1;
         }
         result.push({
@@ -891,10 +897,292 @@ function convertMessage(
   return result;
 }
 
+function projectNativeResponseOutputItem(
+  raw: unknown,
+  overrideCallId?: string,
+): {
+  readonly kind: 'item';
+  readonly item: ResponseInputItem;
+  readonly hosted?: ResponseInputItem;
+  readonly incremental: boolean;
+} | { readonly kind: 'skip'; readonly incremental: boolean } | undefined {
+  const item = asRawObject(raw);
+  if (item === null || (item['status'] !== undefined && item['status'] !== 'completed')) return undefined;
+  const type = item['type'];
+  if (type === 'web_search_call' || type === 'custom_tool_call') {
+    const hosted = projectHostedSearchCall(item);
+    if (hosted === undefined) return undefined;
+    return { kind: 'item', item: hosted, hosted, incremental: true };
+  }
+  const allowed = type === 'message' ? ['type', 'id', 'status', 'role', 'content', 'phase']
+    : type === 'function_call' ? ['type', 'id', 'status', 'call_id', 'name', 'arguments']
+    : type === 'reasoning' ? ['type', 'id', 'status', 'summary', 'encrypted_content'] : [];
+  if (allowed.length === 0) return undefined;
+  const incremental = !Object.keys(item).some((key) => !allowed.includes(key));
+  if (type === 'message') {
+    if (item['role'] !== 'assistant' || !Array.isArray(item['content'])) return undefined;
+    const phase = item['phase'];
+    if (phase !== undefined && phase !== null && phase !== 'commentary' && phase !== 'final_answer') {
+      return undefined;
+    }
+    const contentItems: Array<{ type: 'output_text'; text: string; annotations: unknown[] }> = [];
+    let contentIncremental = incremental;
+    for (const rawContent of item['content']) {
+      const content = asRawObject(rawContent);
+      if (content === null || content['type'] !== 'output_text' || typeof content['text'] !== 'string') {
+        return undefined;
+      }
+      if (
+        Object.keys(content).some((key) => !['type', 'text', 'annotations', 'logprobs'].includes(key)) ||
+        (content['annotations'] !== undefined && (!Array.isArray(content['annotations']) || content['annotations'].length > 0)) ||
+        (content['logprobs'] !== undefined && (!Array.isArray(content['logprobs']) || content['logprobs'].length > 0))
+      ) {
+        contentIncremental = false;
+      }
+      if (content['text'].length > 0) {
+        contentItems.push({ type: 'output_text', text: content['text'], annotations: [] });
+      }
+    }
+    if (contentItems.length === 0) return { kind: 'skip', incremental: contentIncremental };
+    const projectedMessage: Record<string, unknown> = {
+      content: contentItems,
+      role: 'assistant',
+      type: 'message',
+    };
+    if (phase === 'commentary' || phase === 'final_answer') {
+      projectedMessage['phase'] = phase;
+    }
+    return { kind: 'item', item: projectedMessage, incremental: contentIncremental };
+  }
+  if (type === 'function_call') {
+    if (typeof item['call_id'] !== 'string' || typeof item['name'] !== 'string' || typeof item['arguments'] !== 'string') {
+      return undefined;
+    }
+    return {
+      kind: 'item',
+      item: {
+        arguments: item['arguments'],
+        call_id: overrideCallId ?? item['call_id'],
+        name: item['name'],
+        type: 'function_call',
+      },
+      incremental,
+    };
+  }
+  if (!Array.isArray(item['summary'])) return undefined;
+  const encrypted = item['encrypted_content'];
+  if (encrypted !== undefined && encrypted !== null && typeof encrypted !== 'string') return undefined;
+  const summaryItems: Array<{ type: 'summary_text'; text: string }> = [];
+  for (const rawSummary of item['summary']) {
+    const summary = asRawObject(rawSummary);
+    if (
+      summary === null ||
+      summary['type'] !== 'summary_text' ||
+      typeof summary['text'] !== 'string' ||
+      Object.keys(summary).some((key) => !['type', 'text'].includes(key))
+    ) {
+      return undefined;
+    }
+    summaryItems.push({ type: 'summary_text', text: summary['text'] });
+  }
+  const encryptedString = typeof encrypted === 'string' && encrypted.length > 0 ? encrypted : undefined;
+  if (summaryItems.length === 0 && encryptedString === undefined) {
+    return { kind: 'skip', incremental };
+  }
+  return {
+    kind: 'item',
+    item: {
+      summary: summaryItems,
+      type: 'reasoning',
+      encrypted_content: encryptedString,
+    },
+    incremental,
+  };
+}
+
+function collectMessageConsistency(message: Message): {
+  readonly text: string;
+  readonly thinkText: string;
+  readonly encrypted: readonly string[];
+  readonly hasNonTextNonThink: boolean;
+} {
+  let text = '';
+  let thinkText = '';
+  const encrypted: string[] = [];
+  let hasNonTextNonThink = false;
+  for (const part of message.content) {
+    if (part.type === 'text') {
+      text += part.text;
+    } else if (part.type === 'think') {
+      thinkText += part.think;
+      if (part.encrypted !== undefined && part.encrypted.length > 0 && encrypted.at(-1) !== part.encrypted) {
+        encrypted.push(part.encrypted);
+      }
+    } else {
+      hasNonTextNonThink = true;
+    }
+  }
+  return { text, thinkText, encrypted, hasNonTextNonThink };
+}
+
+function projectResponsesNativeOutputForMessage(
+  output: readonly unknown[] | undefined,
+  message: Message,
+): readonly Readonly<Record<string, unknown>>[] | undefined {
+  if (output === undefined || output.length === 0) return undefined;
+  const consistency = collectMessageConsistency(message);
+  if (consistency.hasNonTextNonThink) return undefined;
+  const projected: Readonly<Record<string, unknown>>[] = [];
+  let functionCallIndex = 0;
+  let nativeText = '';
+  let nativeThinkText = '';
+  const nativeEncrypted: string[] = [];
+  for (const raw of output) {
+    const rawObject = asRawObject(raw);
+    const isFnCall = rawObject?.['type'] === 'function_call';
+    let overrideCallId: string | undefined;
+    if (isFnCall) {
+      const committed = message.toolCalls[functionCallIndex];
+      functionCallIndex += 1;
+      if (
+        committed === undefined ||
+        committed.name !== rawObject['name'] ||
+        (committed.arguments ?? '{}') !== rawObject['arguments']
+      ) {
+        return undefined;
+      }
+      overrideCallId = committed.id;
+    }
+    const result = projectNativeResponseOutputItem(raw, overrideCallId);
+    if (result === undefined || !result.incremental) return undefined;
+    if (result.kind === 'item') {
+      const projectedItem = asRawObject(result.item);
+      if (projectedItem?.['type'] === 'message' && Array.isArray(projectedItem['content'])) {
+        for (const contentPart of projectedItem['content']) {
+          const partObj = asRawObject(contentPart);
+          if (typeof partObj?.['text'] === 'string') nativeText += partObj['text'];
+        }
+      } else if (projectedItem?.['type'] === 'reasoning') {
+        if (Array.isArray(projectedItem['summary'])) {
+          for (const summaryPart of projectedItem['summary']) {
+            const summaryObj = asRawObject(summaryPart);
+            if (typeof summaryObj?.['text'] === 'string') nativeThinkText += summaryObj['text'];
+          }
+        }
+        const enc = projectedItem['encrypted_content'];
+        if (typeof enc === 'string' && enc.length > 0) nativeEncrypted.push(enc);
+      }
+      projected.push(result.item);
+    }
+  }
+  if (
+    functionCallIndex !== message.toolCalls.length ||
+    nativeText !== consistency.text ||
+    nativeThinkText !== consistency.thinkText ||
+    nativeEncrypted.length !== consistency.encrypted.length ||
+    nativeEncrypted.some((value, idx) => value !== consistency.encrypted[idx])
+  ) {
+    return undefined;
+  }
+  return projected.length > 0 ? projected : undefined;
+}
+
+function projectPersistedResponsesNativeOutput(
+  message: Message,
+  searchOrigin: string,
+  nativeOutputOrigin: string = searchOrigin,
+): ResponseInputItem[] | undefined {
+  if (message.role !== 'assistant' || message.partial) return undefined;
+  const native = message.responsesNativeOutput;
+  if (native === undefined || native.origin !== nativeOutputOrigin || !Array.isArray(native.items) || native.items.length === 0) {
+    return undefined;
+  }
+  const consistency = collectMessageConsistency(message);
+  if (consistency.hasNonTextNonThink) return undefined;
+  const projected: ResponseInputItem[] = [];
+  let functionCallIndex = 0;
+  let nativeText = '';
+  let nativeThinkText = '';
+  let nativeHostedCount = 0;
+  const nativeEncrypted: string[] = [];
+  for (const raw of native.items) {
+    const item = asRawObject(raw);
+    if (item === null) return undefined;
+    const type = item['type'];
+    if (type === 'function_call') {
+      const committed = message.toolCalls[functionCallIndex];
+      functionCallIndex += 1;
+      if (
+        committed === undefined ||
+        committed.name !== item['name'] ||
+        (committed.arguments ?? '{}') !== item['arguments']
+      ) {
+        return undefined;
+      }
+      projected.push({
+        arguments: item['arguments'],
+        call_id: committed.id,
+        name: committed.name,
+        type: 'function_call',
+      });
+      continue;
+    }
+    const result = projectNativeResponseOutputItem(item);
+    if (result === undefined || !result.incremental) return undefined;
+    if (result.kind === 'item') {
+      if (result.hosted !== undefined) nativeHostedCount += 1;
+      const projectedItem = asRawObject(result.item);
+      if (projectedItem?.['type'] === 'message' && Array.isArray(projectedItem['content'])) {
+        for (const contentPart of projectedItem['content']) {
+          const partObj = asRawObject(contentPart);
+          if (typeof partObj?.['text'] === 'string') nativeText += partObj['text'];
+        }
+      } else if (projectedItem?.['type'] === 'reasoning') {
+        if (Array.isArray(projectedItem['summary'])) {
+          for (const summaryPart of projectedItem['summary']) {
+            const summaryObj = asRawObject(summaryPart);
+            if (typeof summaryObj?.['text'] === 'string') nativeThinkText += summaryObj['text'];
+          }
+        }
+        const enc = projectedItem['encrypted_content'];
+        if (typeof enc === 'string' && enc.length > 0) nativeEncrypted.push(enc);
+      }
+      projected.push(result.item);
+    }
+  }
+  const expectedHostedCount = hostedSearchHistory(message, searchOrigin).length;
+  if (
+    functionCallIndex !== message.toolCalls.length ||
+    nativeText !== consistency.text ||
+    nativeThinkText !== consistency.thinkText ||
+    nativeHostedCount !== expectedHostedCount ||
+    nativeEncrypted.length !== consistency.encrypted.length ||
+    nativeEncrypted.some((value, idx) => value !== consistency.encrypted[idx])
+  ) {
+    return undefined;
+  }
+  return projected;
+}
+
+function convertAssistantMessageForResponses(
+  message: Message,
+  modelName: string,
+  toolMessageConversion: ToolMessageConversion,
+  audioIn: boolean,
+  searchOrigin: string,
+  nativeOutputOrigin: string = searchOrigin,
+): ResponseInputItem[] {
+  const native = projectPersistedResponsesNativeOutput(message, searchOrigin, nativeOutputOrigin);
+  if (native !== undefined) return native;
+  return [...hostedSearchHistory(message, searchOrigin), ...convertMessage(message, modelName, toolMessageConversion, audioIn)];
+}
+
 function projectRepresentableResponseOutput(output: readonly unknown[], model: string, toolConversion: ToolMessageConversion, audioIn: boolean): ResponsesOutputProjection | undefined {
   const expected: Message = { role: 'assistant', content: [], toolCalls: [] };
   let replayOutput: unknown[] | undefined;
   const hostedCalls: ResponseInputItem[] = [];
+  const nativeProjected: ResponseInputItem[] = [];
+  let nativeValid = true;
   let incremental = true;
   const append = (part: ContentPart): void => {
     const last = expected.content.at(-1);
@@ -914,15 +1202,26 @@ function projectRepresentableResponseOutput(output: readonly unknown[], model: s
       replayOutput ??= output.slice();
       replayOutput[index] = hosted;
       hostedCalls.push(hosted);
+      if (nativeValid) nativeProjected.push(hosted);
       continue;
     }
-    const allowed = type === 'message' ? ['type', 'id', 'status', 'role', 'content']
+    const nativeItem = nativeValid ? projectNativeResponseOutputItem(item) : undefined;
+    if (nativeItem === undefined || !nativeItem.incremental) {
+      nativeValid = false;
+    } else if (nativeItem.kind === 'item') {
+      nativeProjected.push(nativeItem.item);
+    }
+    const allowed = type === 'message' ? ['type', 'id', 'status', 'role', 'content', 'phase']
       : type === 'function_call' ? ['type', 'id', 'status', 'call_id', 'name', 'arguments']
       : type === 'reasoning' ? ['type', 'id', 'status', 'summary', 'encrypted_content'] : [];
     if (allowed.length === 0) { incremental = false; continue; }
     if (Object.keys(item).some((key) => !allowed.includes(key))) incremental = false;
     if (type === 'message') {
       if (item['role'] !== 'assistant' || !Array.isArray(item['content'])) return undefined;
+      const phase = item['phase'];
+      if (phase !== undefined && phase !== null && phase !== 'commentary' && phase !== 'final_answer') {
+        incremental = false;
+      }
       for (const rawContent of item['content']) {
         const content = asRawObject(rawContent);
         if (content === null) return undefined;
@@ -937,7 +1236,7 @@ function projectRepresentableResponseOutput(output: readonly unknown[], model: s
       if (typeof item['call_id'] !== 'string' || typeof item['name'] !== 'string' || typeof item['arguments'] !== 'string') return undefined;
       expected.toolCalls.push({ type: 'function', id: item['call_id'], name: item['name'], arguments: item['arguments'] });
     } else {
-      if (!Array.isArray(item['summary']) || (item['encrypted_content'] !== undefined && typeof item['encrypted_content'] !== 'string')) return undefined;
+      if (!Array.isArray(item['summary']) || (item['encrypted_content'] !== undefined && item['encrypted_content'] !== null && typeof item['encrypted_content'] !== 'string')) return undefined;
       let text = '';
       for (const rawSummary of item['summary']) {
         const summary = asRawObject(rawSummary);
@@ -945,10 +1244,14 @@ function projectRepresentableResponseOutput(output: readonly unknown[], model: s
           Object.keys(summary).some((key) => !['type', 'text'].includes(key))) return undefined;
         text += summary['text'];
       }
-      append({ type: 'think', think: text, encrypted: item['encrypted_content'] as string | undefined });
+      append({ type: 'think', think: text, encrypted: typeof item['encrypted_content'] === 'string' ? item['encrypted_content'] : undefined });
     }
   }
-  return { input: [...hostedCalls, ...convertMessage(expected, model, toolConversion, audioIn)], incremental, replayOutput };
+  const projectedInput =
+    nativeValid && nativeProjected.length > 0
+      ? nativeProjected
+      : [...hostedCalls, ...convertMessage(expected, model, toolConversion, audioIn)];
+  return { input: projectedInput, incremental, replayOutput };
 }
 
 function convertTool(tool: Tool): ResponseToolParam {
@@ -967,6 +1270,7 @@ function convertHistoryMessages(
   toolMessageConversion: ToolMessageConversion,
   audioIn: boolean,
   searchOrigin: string,
+  nativeOutputOrigin: string = searchOrigin,
 ): unknown[] {
   const input: unknown[] = [];
   const pendingToolResultMedia: unknown[] = [];
@@ -986,7 +1290,11 @@ function convertHistoryMessages(
     if (msg.role !== 'tool') {
       flushPendingMedia();
     }
-    input.push(...hostedSearchHistory(msg, searchOrigin), ...convertMessage(msg, modelName, toolMessageConversion, audioIn));
+    if (msg.role === 'assistant') {
+      input.push(...convertAssistantMessageForResponses(msg, modelName, toolMessageConversion, audioIn, searchOrigin, nativeOutputOrigin));
+    } else {
+      input.push(...convertMessage(msg, modelName, toolMessageConversion, audioIn));
+    }
     if (msg.role === 'tool' && toolMessageConversion === 'extract_text') {
       pendingToolResultMedia.push(
         ...msg.content.filter(isMediaPart).flatMap((part): Record<string, unknown>[] => {
@@ -1021,9 +1329,16 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
   private _observedOutput = false;
   private _hostedToolExecuted = false;
   private readonly _hostedCalls = new Map<string, ResponseInputItem>();
+  private _completedOutput: readonly RawObject[] | undefined;
+  private _canonicalToolCallOrder: (string | number)[] | undefined;
+  private readonly _doneOutputItems: Array<{ readonly order: number; readonly item: RawObject }> = [];
   private _cancelled = false;
 
   get hostedToolExecuted(): boolean { return this._hostedToolExecuted; }
+
+  get canonicalToolCallOrder(): readonly (string | number)[] | undefined {
+    return this._canonicalToolCallOrder;
+  }
 
   get completionAuthority(): 'normal' | undefined {
     return this._completedNormally && !this._continuationBlocked ? 'normal' : undefined;
@@ -1031,7 +1346,15 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
 
   get thinkingOnlyRecoveryBlocked(): boolean { return this._continuationBlocked; }
 
-  cancel(): void { this._cancelled = true; this._controller?.abort(); }
+  cancel(): void {
+    this._cancelled = true;
+    this._discardMessage?.();
+    this._controller?.abort();
+  }
+
+  discardMessage(): void {
+    this._discardMessage?.();
+  }
 
   constructor(
     response: unknown,
@@ -1042,6 +1365,8 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
     private readonly _commitMessage?: (responseId: string, message: Message) => void,
     private readonly _transportDiagnostics: () => ResponsesTransportDiagnostics = sseTransportDiagnostics,
     private readonly _searchOrigin?: string,
+    private readonly _discardMessage?: () => void,
+    private readonly _nativeOutputOrigin?: string,
   ) {
     if (isStream) {
       this._controller = (response as { controller?: AbortController }).controller;
@@ -1054,8 +1379,20 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
 
   commitMessage(message: Message): void {
     const origin = this._searchOrigin;
+    const nativeOrigin = this._nativeOutputOrigin ?? origin;
     if (origin !== undefined && this._completedNormally && this._hostedCalls.size > 0) {
       message.responsesHostedSearch = Array.from(this._hostedCalls.values(), call => ({ origin, call }));
+    }
+    if (nativeOrigin !== undefined && this._completedNormally && !this._continuationBlocked) {
+      const output =
+        this._completedOutput ??
+        (this._doneOutputItems.length > 0
+          ? [...this._doneOutputItems].toSorted((a, b) => a.order - b.order).map((entry) => entry.item)
+          : undefined);
+      const nativeItems = projectResponsesNativeOutputForMessage(output, message);
+      if (nativeItems !== undefined) {
+        message.responsesNativeOutput = { origin: nativeOrigin, items: nativeItems };
+      }
     }
     if (this._id !== null) this._commitMessage?.(this._id, message);
   }
@@ -1225,6 +1562,7 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
 
     const output = readObjectArrayField(response, 'output');
     if (output === undefined) return;
+    this._completedOutput = output;
 
     for (const item of output) {
       const outputItem = readResponseOutputItem(item, 'response.output item');
@@ -1309,83 +1647,109 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
         );
       }
     };
-    const functionCallArgumentsByIndex = new Map<number | string, string>();
-    let unindexedFunctionCallArguments: string | undefined;
+    interface FunctionCallSlot {
+      readonly slotKey: string | number;
+      readonly itemId?: string;
+      readonly outputIndex?: number;
+      readonly callId?: string;
+      readonly emittedId: string;
+      readonly name: string;
+      emittedArgs: string;
+      matchedInTerminal: boolean;
+    }
+    let nextSyntheticSlot = 0;
+    const functionCallSlots: FunctionCallSlot[] = [];
+    const slotByKey = new Map<string | number, FunctionCallSlot>();
+    let lastUnindexedSlot: FunctionCallSlot | undefined;
+    const streamedReasoningSummaryByIndex = new Map<number | string, boolean>();
+    const streamedReasoningSummaryTextByIndex = new Map<number | string, string>();
+    const emittedReasoningEncryptedByIndex = new Map<number | string, string>();
+    const completedReasoningIndexes = new Set<number | string>();
+    let hasUnindexedReasoningSummary = false;
+    let unindexedReasoningSummaryText = '';
+    let unindexedReasoningEncrypted: string | undefined;
+    let hasCompletedUnindexedReasoning = false;
 
-    const hasFunctionCallArguments = (streamIndex: number | string | undefined): boolean =>
-      streamIndex === undefined
-        ? unindexedFunctionCallArguments !== undefined
-        : functionCallArgumentsByIndex.has(streamIndex);
-
-    const getFunctionCallArguments = (streamIndex: number | string | undefined): string =>
-      streamIndex === undefined
-        ? (unindexedFunctionCallArguments as string)
-        : functionCallArgumentsByIndex.get(streamIndex)!;
-
-    const setFunctionCallArguments = (
-      streamIndex: number | string | undefined,
-      argumentsValue: string,
-    ): void => {
-      if (streamIndex === undefined) {
-        unindexedFunctionCallArguments = argumentsValue;
-      } else {
-        functionCallArgumentsByIndex.set(streamIndex, argumentsValue);
-      }
-    };
-
-    const appendFunctionCallArguments = (
-      streamIndex: number | string | undefined,
-      argumentsPart: string,
-      context: string,
-    ): void => {
-      if (!hasFunctionCallArguments(streamIndex)) {
-        failResponsesDecode(
-          context,
-          `received function-call arguments for unknown stream index ${formatResponseStreamIndex(streamIndex)}.`,
+    const registerFunctionCallSlot = (
+      itemId: string | undefined,
+      outputIndex: number | undefined,
+      callId: string | undefined,
+      name: string,
+      initialArgs: string,
+      matchedInTerminal: boolean,
+    ): FunctionCallSlot => {
+      const explicitKey = responseStreamIndex(itemId, outputIndex);
+      const slotKey = explicitKey ?? `__unindexed_fc_${nextSyntheticSlot++}`;
+      if (slotByKey.has(slotKey)) {
+        throw new ChatProviderError(
+          `OpenAI Responses received duplicate function_call for stream index ${formatResponseStreamIndex(slotKey)}.`,
         );
       }
-      setFunctionCallArguments(streamIndex, getFunctionCallArguments(streamIndex) + argumentsPart);
+      const slot: FunctionCallSlot = {
+        slotKey,
+        itemId,
+        outputIndex,
+        callId,
+        emittedId: functionCallId(callId),
+        name,
+        emittedArgs: initialArgs,
+        matchedInTerminal,
+      };
+      functionCallSlots.push(slot);
+      slotByKey.set(slotKey, slot);
+      if (explicitKey === undefined) {
+        lastUnindexedSlot = slot;
+      }
+      return slot;
     };
 
-    const yieldFinalArgumentsSuffix = function* (
-      streamIndex: number | string | undefined,
+    const resolveFunctionCallSlot = (
+      itemId: string | undefined,
+      outputIndex: number | undefined,
+      context: string,
+    ): FunctionCallSlot => {
+      const explicitKey = responseStreamIndex(itemId, outputIndex);
+      if (explicitKey !== undefined) {
+        const direct = slotByKey.get(explicitKey);
+        if (direct !== undefined) return direct;
+        if (outputIndex !== undefined) {
+          const byOutput = functionCallSlots.find((candidate) => candidate.outputIndex === outputIndex);
+          if (byOutput !== undefined) return byOutput;
+        }
+        failResponsesDecode(
+          context,
+          `received function-call event for unknown stream index ${formatResponseStreamIndex(explicitKey)}.`,
+        );
+      }
+      if (lastUnindexedSlot === undefined) {
+        failResponsesDecode(
+          context,
+          'received function-call event for unknown stream index <unindexed>.',
+        );
+      }
+      return lastUnindexedSlot;
+    };
+
+    const yieldSlotFinalSuffix = function* (
+      slot: FunctionCallSlot,
       finalArguments: string,
-      context: string,
     ): Generator<StreamedMessagePart> {
-      if (!hasFunctionCallArguments(streamIndex)) {
-        failResponsesDecode(
-          context,
-          `received final function-call arguments for unknown stream index ${formatResponseStreamIndex(streamIndex)}.`,
-        );
-      }
-
-      const accumulatedArguments = getFunctionCallArguments(streamIndex);
-      if (finalArguments === accumulatedArguments) {
-        return;
-      }
-
-      if (!finalArguments.startsWith(accumulatedArguments)) {
+      if (finalArguments === slot.emittedArgs) return;
+      if (!finalArguments.startsWith(slot.emittedArgs)) {
         throw new ChatProviderError(
           `OpenAI Responses final function-call arguments for stream index ${formatResponseStreamIndex(
-            streamIndex,
+            slot.slotKey,
           )} do not match the streamed argument deltas.`,
         );
       }
-
-      const suffix = finalArguments.slice(accumulatedArguments.length);
-      setFunctionCallArguments(streamIndex, finalArguments);
-      if (suffix.length === 0) {
-        return;
-      }
-
-      const part: StreamedMessagePart = {
+      const suffix = finalArguments.slice(slot.emittedArgs.length);
+      slot.emittedArgs = finalArguments;
+      if (suffix.length === 0) return;
+      yield {
         type: 'tool_call_part',
+        index: slot.slotKey,
         argumentsPart: suffix,
       };
-      if (streamIndex !== undefined) {
-        (part as { index: number | string }).index = streamIndex;
-      }
-      yield part;
     };
 
     const diagnostics = this._diagnostics!;
@@ -1465,70 +1829,148 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
             const outputIndex = readNumberField(chunk, 'output_index');
             yield* yieldFinalMessageText(item, outputIndex);
             if (item.type === 'function_call') {
-              const streamIndex = responseStreamIndex(item.itemId, outputIndex);
-              setFunctionCallArguments(streamIndex, item.arguments ?? '');
+              const name = requireFunctionCallName(item);
+              const slot = registerFunctionCallSlot(
+                item.itemId,
+                outputIndex,
+                item.callId,
+                name,
+                item.arguments ?? '',
+                false,
+              );
               const tc: ToolCall = {
                 type: 'function',
-                id: functionCallId(item.callId),
-                name: requireFunctionCallName(item),
+                id: slot.emittedId,
+                name: slot.name,
                 arguments: item.arguments ?? null,
+                _streamIndex: slot.slotKey,
               };
-              if (streamIndex !== undefined) {
-                tc._streamIndex = streamIndex;
-              }
               yield tc;
             }
             break;
           }
           case 'response.output_item.done': {
-            this._observeOutputItem(requireObjectField(chunk, 'item', type), true);
-            const item = readResponseOutputItem(chunk['item'], `${type}.item`);
+            const rawDoneItem = requireObjectField(chunk, 'item', type);
+            this._observeOutputItem(rawDoneItem, true);
+            const item = readResponseOutputItem(rawDoneItem, `${type}.item`);
             const outputIndex = readNumberField(chunk, 'output_index');
+            this._doneOutputItems.push({ order: outputIndex ?? this._doneOutputItems.length, item: rawDoneItem });
             yield* yieldFinalMessageText(item, outputIndex);
             if (item.type === 'reasoning') {
-              const thinkPart: StreamedMessagePart = { type: 'think', think: '' };
+              const streamIndex = responseStreamIndex(item.itemId, outputIndex);
+              if (streamIndex === undefined) {
+                hasCompletedUnindexedReasoning = true;
+              } else {
+                completedReasoningIndexes.add(streamIndex);
+              }
+              const streamedSummary =
+                hasUnindexedReasoningSummary ||
+                (streamIndex !== undefined && streamedReasoningSummaryByIndex.get(streamIndex) === true);
+              const summaryTexts: string[] = [];
+              for (const summary of item.summary) {
+                const text = readStringField(summary, 'text');
+                if (text !== undefined) summaryTexts.push(text);
+              }
+              const joinedSummary = summaryTexts.join('');
+              const emittedSummary =
+                streamIndex === undefined
+                  ? unindexedReasoningSummaryText
+                  : (streamedReasoningSummaryTextByIndex.get(streamIndex) ??
+                    (hasUnindexedReasoningSummary ? unindexedReasoningSummaryText : ''));
+              if (emittedSummary.length > 0 && joinedSummary.length > 0 && !joinedSummary.startsWith(emittedSummary)) {
+                throw new ChatProviderError(
+                  'OpenAI Responses final reasoning summary does not match the streamed reasoning deltas.',
+                );
+              }
+              const nextSummary = joinedSummary.length > 0 ? joinedSummary : emittedSummary;
+              if (streamIndex === undefined) {
+                unindexedReasoningSummaryText = nextSummary;
+                if (item.encryptedContent !== undefined) unindexedReasoningEncrypted = item.encryptedContent;
+              } else {
+                streamedReasoningSummaryTextByIndex.set(streamIndex, nextSummary);
+                if (item.encryptedContent !== undefined) {
+                  emittedReasoningEncryptedByIndex.set(streamIndex, item.encryptedContent);
+                }
+              }
+              if (!streamedSummary && summaryTexts.length > 0) {
+                for (let idx = 0; idx < summaryTexts.length; idx += 1) {
+                  const thinkPart: StreamedMessagePart = { type: 'think', think: summaryTexts[idx]! };
+                  if (item.encryptedContent !== undefined) {
+                    (thinkPart as { encrypted: string }).encrypted = item.encryptedContent;
+                  }
+                  yield thinkPart;
+                }
+                break;
+              }
+              const missingSummarySuffix = joinedSummary.length > 0 ? joinedSummary.slice(emittedSummary.length) : '';
+              const thinkPart: StreamedMessagePart = { type: 'think', think: missingSummarySuffix };
               if (item.encryptedContent !== undefined) {
                 (thinkPart as { encrypted: string }).encrypted = item.encryptedContent;
               }
               yield thinkPart;
-            } else if (item.type === 'function_call' && typeof item.arguments === 'string') {
-              const streamIndex = responseStreamIndex(item.itemId, outputIndex);
-              yield* yieldFinalArgumentsSuffix(streamIndex, item.arguments, type);
+            } else if (item.type === 'function_call') {
+              const slot = resolveFunctionCallSlot(item.itemId, outputIndex, type);
+              if (
+                (item.name !== undefined && item.name !== slot.name) ||
+                (item.callId !== undefined && slot.callId !== undefined && item.callId !== slot.callId)
+              ) {
+                throw new ChatProviderError(
+                  'OpenAI Responses output_item.done function_call does not match the streamed tool call metadata.',
+                );
+              }
+              if (typeof item.arguments === 'string') {
+                yield* yieldSlotFinalSuffix(slot, item.arguments);
+              }
             }
             break;
           }
           case 'response.function_call_arguments.delta': {
-            const streamIndex = responseStreamIndex(
+            const slot = resolveFunctionCallSlot(
               readStringField(chunk, 'item_id'),
               readNumberField(chunk, 'output_index'),
+              type,
             );
             const argumentsPart = requireStringField(chunk, 'delta', type);
-            const part: StreamedMessagePart = {
+            slot.emittedArgs += argumentsPart;
+            yield {
               type: 'tool_call_part',
+              index: slot.slotKey,
               argumentsPart,
             };
-            appendFunctionCallArguments(streamIndex, argumentsPart, type);
-            if (streamIndex !== undefined) {
-              (part as { index: number | string }).index = streamIndex;
-            }
-            yield part;
             break;
           }
           case 'response.function_call_arguments.done': {
             const functionArguments = requireStringField(chunk, 'arguments', type);
-            const streamIndex = responseStreamIndex(
+            const slot = resolveFunctionCallSlot(
               readStringField(chunk, 'item_id'),
               readNumberField(chunk, 'output_index'),
+              type,
             );
-            yield* yieldFinalArgumentsSuffix(streamIndex, functionArguments, type);
+            yield* yieldSlotFinalSuffix(slot, functionArguments);
             break;
           }
           case 'response.reasoning_summary_part.added':
             yield { type: 'think', think: '' };
             break;
-          case 'response.reasoning_summary_text.delta':
-            yield { type: 'think', think: requireStringField(chunk, 'delta', type) };
+          case 'response.reasoning_summary_text.delta': {
+            const delta = requireStringField(chunk, 'delta', type);
+            const streamIndex = responseStreamIndex(
+              readStringField(chunk, 'item_id'),
+              readNumberField(chunk, 'output_index'),
+            );
+            if (streamIndex === undefined) {
+              hasUnindexedReasoningSummary = true;
+              unindexedReasoningSummaryText += delta;
+            } else {
+              streamedReasoningSummaryByIndex.set(streamIndex, true);
+              streamedReasoningSummaryTextByIndex.set(
+                streamIndex,
+                (streamedReasoningSummaryTextByIndex.get(streamIndex) ?? '') + delta,
+              );
+            }
+            yield { type: 'think', think: delta };
             break;
+          }
           case 'response.refusal.delta':
           case 'response.refusal.done':
             this._continuationBlocked ||= (readStringField(chunk, type === 'response.refusal.delta' ? 'delta' : 'refusal')?.length ?? 0) > 0;
@@ -1548,8 +1990,164 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
             }
             this._captureFinishReasonFromResponse(responseObject);
             if (type !== 'response.completed') this._completedNormally = false;
-            for (const [outputIndex, item] of (readObjectArrayField(responseObject, 'output') ?? []).entries()) {
-              yield* yieldFinalMessageText(readResponseOutputItem(item, `${type}.output item`), outputIndex);
+            const terminalOutput = readObjectArrayField(responseObject, 'output');
+            if (type === 'response.completed' && terminalOutput !== undefined) {
+              this._completedOutput = terminalOutput;
+              this._canonicalToolCallOrder = [];
+            }
+            for (const [outputIndex, rawItem] of (terminalOutput ?? []).entries()) {
+              const item = readResponseOutputItem(rawItem, `${type}.output item`);
+              yield* yieldFinalMessageText(item, outputIndex);
+              if (type !== 'response.completed') continue;
+              if (item.type === 'function_call') {
+                const status = readStringField(rawItem, 'status');
+                if (status !== undefined && status !== 'completed') {
+                  throw new ChatProviderError(
+                    `OpenAI Responses terminal function_call has non-completed status "${status}".`,
+                  );
+                }
+                const finalArgs = item.arguments;
+                if (typeof finalArgs !== 'string') {
+                  throw new ChatProviderError('OpenAI Responses terminal function_call is missing arguments.');
+                }
+                const finalName = requireFunctionCallName(item);
+                let matched: FunctionCallSlot | undefined;
+                if (item.itemId !== undefined) {
+                  matched = slotByKey.get(item.itemId) ?? functionCallSlots.find((candidate) => candidate.itemId === item.itemId);
+                }
+                if (matched === undefined) {
+                  const byOutputKey = slotByKey.get(outputIndex);
+                  if (byOutputKey !== undefined && byOutputKey.itemId === undefined) {
+                    matched = byOutputKey;
+                  }
+                }
+                if (matched === undefined && item.callId !== undefined) {
+                  matched = functionCallSlots.find(
+                    (candidate) => !candidate.matchedInTerminal && candidate.callId === item.callId,
+                  );
+                }
+                if (matched === undefined && item.itemId === undefined && item.callId === undefined) {
+                  matched = functionCallSlots.find(
+                    (candidate) =>
+                      !candidate.matchedInTerminal &&
+                      candidate.itemId === undefined &&
+                      candidate.outputIndex === undefined &&
+                      candidate.callId === undefined &&
+                      candidate.name === finalName &&
+                      finalArgs.startsWith(candidate.emittedArgs),
+                  );
+                }
+                if (matched !== undefined) {
+                  if (
+                    matched.matchedInTerminal ||
+                    matched.name !== finalName ||
+                    (matched.itemId !== undefined && item.itemId !== undefined && matched.itemId !== item.itemId) ||
+                    (matched.callId !== undefined && item.callId !== undefined && matched.callId !== item.callId)
+                  ) {
+                    throw new ChatProviderError(
+                      'OpenAI Responses terminal function_call does not match the streamed tool call metadata.',
+                    );
+                  }
+                  matched.matchedInTerminal = true;
+                  yield* yieldSlotFinalSuffix(matched, finalArgs);
+                  this._canonicalToolCallOrder?.push(matched.slotKey);
+                } else {
+                  const slot = registerFunctionCallSlot(
+                    item.itemId,
+                    outputIndex,
+                    item.callId,
+                    finalName,
+                    finalArgs,
+                    true,
+                  );
+                  this._canonicalToolCallOrder?.push(slot.slotKey);
+                  yield {
+                    type: 'function',
+                    id: slot.emittedId,
+                    name: slot.name,
+                    arguments: finalArgs,
+                    _streamIndex: slot.slotKey,
+                  };
+                }
+              } else if (item.type === 'reasoning') {
+                const streamIndex = responseStreamIndex(item.itemId, outputIndex);
+                const summaryTexts: string[] = [];
+                for (const summary of item.summary) {
+                  const text = readStringField(summary, 'text');
+                  if (text !== undefined) summaryTexts.push(text);
+                }
+                const joinedSummary = summaryTexts.join('');
+                const emittedSummary =
+                  streamIndex === undefined
+                    ? unindexedReasoningSummaryText
+                    : (streamedReasoningSummaryTextByIndex.get(streamIndex) ??
+                      (hasUnindexedReasoningSummary ? unindexedReasoningSummaryText : ''));
+                const emittedEncrypted =
+                  streamIndex === undefined
+                    ? unindexedReasoningEncrypted
+                    : emittedReasoningEncryptedByIndex.get(streamIndex);
+                if (emittedSummary.length > 0 && joinedSummary.length > 0 && !joinedSummary.startsWith(emittedSummary)) {
+                  throw new ChatProviderError(
+                    'OpenAI Responses final reasoning summary does not match the streamed reasoning deltas.',
+                  );
+                }
+                if (
+                  emittedEncrypted !== undefined &&
+                  item.encryptedContent !== undefined &&
+                  emittedEncrypted !== item.encryptedContent
+                ) {
+                  throw new ChatProviderError(
+                    'OpenAI Responses final reasoning encrypted_content does not match the streamed item.',
+                  );
+                }
+                const alreadyCompleted =
+                  streamIndex === undefined
+                    ? hasCompletedUnindexedReasoning
+                    : completedReasoningIndexes.has(streamIndex);
+                const missingSummary = joinedSummary.length > 0 ? joinedSummary.slice(emittedSummary.length) : '';
+                const missingEncrypted =
+                  item.encryptedContent !== undefined && item.encryptedContent !== emittedEncrypted
+                    ? item.encryptedContent
+                    : undefined;
+                if (missingSummary.length > 0 || missingEncrypted !== undefined) {
+                  const nextSummary = joinedSummary.length > 0 ? joinedSummary : emittedSummary;
+                  if (streamIndex === undefined) {
+                    unindexedReasoningSummaryText = nextSummary;
+                    if (item.encryptedContent !== undefined) unindexedReasoningEncrypted = item.encryptedContent;
+                    hasCompletedUnindexedReasoning = true;
+                  } else {
+                    streamedReasoningSummaryTextByIndex.set(streamIndex, nextSummary);
+                    if (item.encryptedContent !== undefined) {
+                      emittedReasoningEncryptedByIndex.set(streamIndex, item.encryptedContent);
+                    }
+                    completedReasoningIndexes.add(streamIndex);
+                  }
+                  if (!alreadyCompleted && emittedSummary.length === 0 && summaryTexts.length > 0) {
+                    for (const text of summaryTexts) {
+                      const thinkPart: StreamedMessagePart = { type: 'think', think: text };
+                      if (missingEncrypted !== undefined) {
+                        (thinkPart as { encrypted: string }).encrypted = missingEncrypted;
+                      }
+                      yield thinkPart;
+                    }
+                  } else {
+                    const thinkPart: StreamedMessagePart = { type: 'think', think: missingSummary };
+                    if (missingEncrypted !== undefined) {
+                      (thinkPart as { encrypted: string }).encrypted = missingEncrypted;
+                    }
+                    yield thinkPart;
+                  }
+                }
+              }
+            }
+            if (type === 'response.completed' && terminalOutput !== undefined) {
+              for (const slot of functionCallSlots) {
+                if (!slot.matchedInTerminal) {
+                  throw new ChatProviderError(
+                    'OpenAI Responses response.completed omitted a streamed function_call item.',
+                  );
+                }
+              }
             }
             break;
           }
@@ -1758,9 +2356,13 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
       const headers = finalizeProviderRequestHeaders(mergeRequestHeaders(this._defaultHeaders, undefined, auth?.headers), auth);
       const effectiveBaseUrl = client.baseURL ?? this._baseUrl;
       const isChatGptCodex = isChatGptCodexBackend(effectiveBaseUrl);
+      const authPrincipal = authPrincipalFingerprint(auth, headers, this._apiKey);
       const searchOrigin = hostedSearchOrigin(this._model, effectiveBaseUrl,
         headers, options?.threadScopeKey, options?.cacheKey);
-      const input = convertHistoryMessages(normalizedHistory, this._model, this._toolMessageConversion, this._audioIn, searchOrigin);
+      const nativeOutputOrigin = createHash('sha256')
+        .update(JSON.stringify([searchOrigin, authPrincipal]))
+        .digest('hex');
+      const input = convertHistoryMessages(normalizedHistory, this._model, this._toolMessageConversion, this._audioIn, searchOrigin, nativeOutputOrigin);
       const wireTools = [...tools.map(convertTool), ...hostedSearchTools(tools, options?.requestParams?.['tools'])];
       const createParams: Record<string, unknown> = {
         model: this._model,
@@ -1872,8 +2474,10 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
           return guardRequestDelivery(new OpenAIResponsesStreamedMessage(response, true, this._convertErrorHook,
             options?.responsesAuxiliaryNonCommitting === true
               ? undefined
-              : (id, message) => transport.commitResponse(id, [...hostedSearchHistory(message, searchOrigin),
-                ...convertMessage(message, this._model, this._toolMessageConversion, this._audioIn)]), transportDiagnostics, searchOrigin), true);
+              : (id, message) => transport.commitResponse(
+                  id,
+                  convertAssistantMessageForResponses(message, this._model, this._toolMessageConversion, this._audioIn, searchOrigin, nativeOutputOrigin),
+                ), transportDiagnostics, searchOrigin, () => transport.discardPendingCommit?.(), nativeOutputOrigin), true);
         } catch (error) {
           if (isAbortError(error)) throw error;
           if (!(error instanceof ResponsesWebSocketError && error.safeHttpFallback)) {
@@ -1893,6 +2497,21 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
       transportDiagnostics = fallbackTransportDiagnostics === undefined
         ? sseTransportDiagnostics
         : () => fallbackTransportDiagnostics;
+      const fallbackTurnState =
+        fallbackTransportDiagnostics !== undefined &&
+        options?.requestIdentity?.responsesClientMetadata !== undefined &&
+        options.requestIdentity.suppressIdentity !== true
+          ? options.requestIdentity.getTurnState?.()
+          : undefined;
+      const sseRequestOptions =
+        options?.signal !== undefined || (fallbackTurnState !== undefined && fallbackTurnState.length > 0)
+          ? {
+              ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+              ...(fallbackTurnState !== undefined && fallbackTurnState.length > 0
+                ? { headers: { 'x-codex-turn-state': fallbackTurnState } }
+                : {}),
+            }
+          : undefined;
       options?.onRequestSent?.();
       const response = await withRequestCompressionDelivery(options?.signal, async () => {
         const responsePromise = (
@@ -1901,7 +2520,7 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
               withResponse?: () => Promise<{ data: unknown; response: Response }>;
             };
           }
-        ).create(createParams, options?.signal ? { signal: options.signal } : undefined);
+        ).create(createParams, sseRequestOptions);
         return options?.requestIdentity?.onResponseHeaders !== undefined &&
           responsePromise.withResponse !== undefined
           ? responsePromise.withResponse().then(({ data, response: rawResponse }) => {
@@ -1910,7 +2529,7 @@ export class OpenAIResponsesChatProvider implements ChatProvider {
             })
           : responsePromise;
       });
-      return guardRequestDelivery(new OpenAIResponsesStreamedMessage(response, this._stream, this._convertErrorHook, undefined, transportDiagnostics, searchOrigin), this._guardDelivery);
+      return guardRequestDelivery(new OpenAIResponsesStreamedMessage(response, this._stream, this._convertErrorHook, undefined, transportDiagnostics, searchOrigin, undefined, nativeOutputOrigin), this._guardDelivery);
     } catch (error: unknown) {
       const diagnostics: StreamDiagnostics | undefined = this._stream ? {
         ...createStreamDiagnostics(),

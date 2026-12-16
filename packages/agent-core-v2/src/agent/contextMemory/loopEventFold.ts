@@ -34,6 +34,7 @@ export type LoopRecordedEvent =
       readonly providerFinishReason?: FinishReason;
       readonly rawFinishReason?: string;
       readonly responsesHostedSearch?: ContextMessage['responsesHostedSearch'];
+      readonly responsesNativeOutput?: ContextMessage['responsesNativeOutput'];
     }
   | {
       readonly type: 'content.part';
@@ -50,6 +51,9 @@ export type LoopRecordedEvent =
       readonly toolCallId: string;
       readonly name: string;
       readonly args?: unknown;
+      readonly wireName?: string;
+      readonly wireArguments?: string | null;
+      readonly wireRedacted?: boolean;
       readonly extras?: Record<string, unknown>;
       readonly uuid?: string;
       readonly turnId?: string;
@@ -75,7 +79,10 @@ export interface LoopEventFoldSink {
   appendOpenContent(part: ContentPart): void;
   appendOpenToolCall(call: ToolCall, source?: ContextMessageSource): void;
   dropOpenAssistant(): void;
-  sealOpenAssistant(search?: ContextMessage['responsesHostedSearch']): void;
+  sealOpenAssistant(
+    search?: ContextMessage['responsesHostedSearch'],
+    nativeOutput?: ContextMessage['responsesNativeOutput'],
+  ): void;
   pushToolMessage(message: ContextMessage, time: number | undefined, source?: ContextMessageSource): void;
   pushMessage(message: ContextMessage, time: number | undefined): void;
 }
@@ -125,13 +132,17 @@ function createLoopEventFoldWithState(
     pending.clear();
     flushDeferred();
   };
-  const settleOpen = (time: number | undefined, search?: ContextMessage['responsesHostedSearch']): void => {
+  const settleOpen = (
+    time: number | undefined,
+    search?: ContextMessage['responsesHostedSearch'],
+    nativeOutput?: ContextMessage['responsesNativeOutput'],
+  ): void => {
     if (openStepUuid === undefined) return;
     closePending(time);
-    if (!openHasToolCalls && openVacuous && !search?.length) {
+    if (!openHasToolCalls && openVacuous && !search?.length && !nativeOutput?.items.length) {
       sink.dropOpenAssistant();
     } else {
-      sink.sealOpenAssistant(search);
+      sink.sealOpenAssistant(search, nativeOutput);
     }
     openStepUuid = undefined;
   };
@@ -173,7 +184,12 @@ function createLoopEventFoldWithState(
             }
             return;
           }
-          settleOpen(time, acceptsOpenStep(event.uuid) ? event.responsesHostedSearch : undefined);
+          const matchedStep = acceptsOpenStep(event.uuid);
+          settleOpen(
+            time,
+            matchedStep ? event.responsesHostedSearch : undefined,
+            matchedStep ? event.responsesNativeOutput : undefined,
+          );
           flushDeferred();
           return;
         }
@@ -192,6 +208,9 @@ function createLoopEventFoldWithState(
             id: event.toolCallId,
             name: event.name,
             arguments: event.args === undefined ? null : JSON.stringify(event.args),
+            ...(event.wireName !== undefined ? { wireName: event.wireName } : {}),
+            ...(event.wireArguments !== undefined ? { wireArguments: event.wireArguments } : {}),
+            ...(event.wireRedacted === true ? { wireRedacted: true } : {}),
             extras: event.extras,
           };
           sink.appendOpenToolCall(call, source);
@@ -316,17 +335,33 @@ function boundSilentOf(state: readonly ContextMessage[]): BoundFold {
 }
 
 function findTrailingMergeableThinkIndex(content: readonly ContentPart[], part: ContentPart): number {
-  if (part.type !== 'think' || part.reasoningDetails !== undefined || part.encrypted !== undefined) return -1;
-  for (let index = content.length - 1; index >= 0; index--) {
+  if (
+    part.type !== 'think' ||
+    part.reasoningDetails !== undefined ||
+    part.encrypted !== undefined ||
+    part.redacted !== undefined
+  ) {
+    return -1;
+  }
+  for (let index = content.length - 1; index >= 0; index -= 1) {
     const candidate = content[index]!;
-    if (candidate.type !== 'think') return -1;
     if (
-      candidate.reasoningDetails === undefined &&
-      candidate.encrypted === undefined &&
+      candidate.type !== 'think' ||
+      candidate.reasoningDetails !== undefined ||
+      candidate.encrypted !== undefined ||
+      candidate.redacted !== undefined
+    ) {
+      break;
+    }
+    if (
       candidate.reasoningKey === part.reasoningKey &&
-      candidate.hidden === part.hidden
+      candidate.hidden === part.hidden &&
+      candidate.reasoningOrigin === part.reasoningOrigin
     ) {
       return index;
+    }
+    if ((candidate.hidden === true) === (part.hidden === true)) {
+      break;
     }
   }
   return -1;
@@ -382,11 +417,12 @@ function createMutableSilentFoldSink(initial: readonly ContextMessage[]): Immuta
       current.splice(openIndex, 1);
       openIndex = -1;
     },
-    sealOpenAssistant: (search) => {
+    sealOpenAssistant: (search, nativeOutput) => {
       if (openIndex === -1) return;
       const open = current[openIndex]! as { partial?: true };
       delete open.partial;
       if (search !== undefined) current[openIndex]!.responsesHostedSearch = search;
+      if (nativeOutput !== undefined) current[openIndex]!.responsesNativeOutput = nativeOutput;
       openIndex = -1;
     },
     pushToolMessage: (message, _time, source) => {
@@ -465,8 +501,13 @@ function createImmutableFoldSink(initial: readonly ContextMessage[]): ImmutableF
       current = [...current.slice(0, openIndex), ...current.slice(openIndex + 1)];
       openIndex = -1;
     },
-    sealOpenAssistant: (search) => {
-      updateOpen((message) => ({ ...message, partial: undefined, responsesHostedSearch: search }));
+    sealOpenAssistant: (search, nativeOutput) => {
+      updateOpen((message) => ({
+        ...message,
+        partial: undefined,
+        responsesHostedSearch: search,
+        ...(nativeOutput !== undefined ? { responsesNativeOutput: nativeOutput } : {}),
+      }));
       openIndex = -1;
     },
     pushToolMessage: (message, _time, source) => {

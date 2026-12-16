@@ -52,7 +52,9 @@ export interface StreamedMessage {
   readonly continuationToken?: string;
   readonly thinkingOnlyRecoveryBlocked?: boolean;
   readonly hostedToolExecuted?: boolean;
+  readonly canonicalToolCallOrder?: readonly (string | number)[];
   commitMessage?(message: Message): void;
+  discardMessage?(): void;
   cancel?(): void | Promise<void>;
 }
 
@@ -76,7 +78,8 @@ export interface RequestIdentityWireOptions {
   readonly suppressIdentity?: boolean;
   readonly suppressMessagesMetadataUserId?: boolean;
   readonly responsesClientMetadata?: Readonly<Record<string, string>>;
-  readonly onResponseHeaders?: (headers: Headers) => void;
+  readonly getTurnState?: (authScope?: string) => string | undefined;
+  readonly onResponseHeaders?: (headers: Headers, authScope?: string) => void;
 }
 
 export interface ToolCallIdPolicy {

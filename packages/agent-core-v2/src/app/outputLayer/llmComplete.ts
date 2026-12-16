@@ -289,6 +289,8 @@ export async function* streamLlmComplete(
           logicalIdKind,
           turnIndex,
           sessionCreatedAt: usageSession.createdAt,
+          operationScope: 'llm_complete',
+          turnTrigger: 'system',
         }),
         recordUsage: (usage, usageKnown) => {
           try {

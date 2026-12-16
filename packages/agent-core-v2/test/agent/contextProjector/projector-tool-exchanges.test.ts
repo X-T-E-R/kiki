@@ -1427,12 +1427,15 @@ describe('projector tool-exchange normalization', () => {
       });
 
       expect(history).toEqual(snapshotBefore);
-      expect(stats).toEqual({ projectedBatches: 1, projectedMessages: 6 });
+      expect(stats).toEqual({ projectedBatches: 1, projectedMessages: 3 });
       expect(projected.map((m) => (m.role === 'tool' ? `tool:${m.toolCallId}` : m.role))).toEqual([
         'user',
         'assistant',
         'tool:c1',
         'tool:c2',
+        'user',
+        'user',
+        'user',
       ]);
       expect(projected[2]?.content).toEqual([
         { type: 'text', text: 'first tool output' },
@@ -1447,13 +1450,13 @@ describe('projector tool-exchange normalization', () => {
             '<system-reminder>\nAGENTS.md updated\n</system-reminder>',
             '<system-reminder>\nLoaded tool schema delta\n</system-reminder>',
             '<system-reminder>\nbackgrounded shell\n</system-reminder>',
-            '<skill-loaded name="demo">body</skill-loaded>',
-            '<task-notification>done</task-notification>',
-            '<system-reminder>Missed schedule</system-reminder>',
             '</tool-result-appendix>',
           ].join('\n\n').replace('<tool-result-appendix>\n\n', '<tool-result-appendix>\n').replace('\n\n</tool-result-appendix>', '\n</tool-result-appendix>'),
         },
       ]);
+      expect(projected[4]?.content).toEqual([{ type: 'text', text: '<skill-loaded name="demo">body</skill-loaded>' }]);
+      expect(projected[5]?.content).toEqual([{ type: 'text', text: '<task-notification>done</task-notification>' }]);
+      expect(projected[6]?.content).toEqual([{ type: 'text', text: '<system-reminder>Missed schedule</system-reminder>' }]);
 
       const repeated = projector.project(history, {
         toolResultAppendix: 'host_auto_injections',
@@ -1512,6 +1515,23 @@ describe('projector tool-exchange normalization', () => {
               trigger: 'user-slash',
             },
           },
+        },
+        {
+          label: 'hook_result event',
+          msg: {
+            role: 'user',
+            content: [{ type: 'text', text: '<hook-result>blocked</hook-result>' }],
+            toolCalls: [],
+            origin: { kind: 'hook_result', event: 'PreToolUse', blocked: true },
+          },
+        },
+        {
+          label: 'subagent parent steering',
+          msg: hostInjection('steer child', 'subagent_parent_steering'),
+        },
+        {
+          label: 'prompt-owned image compression',
+          msg: hostInjection('image compressed', 'image_compression', 'prompt-456'),
         },
       ];
 

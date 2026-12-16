@@ -7,6 +7,7 @@ import { IPluginModelRequests } from '#/app/plugin/pluginModelRequests';
 import { IModelCatalog } from '#/kosong/model/catalog';
 import { IModelService } from '#/kosong/model/model';
 import { IProviderService } from '#/kosong/provider/provider';
+import { codexRequestKindForPurpose } from '#/kosong/requestIdentity/requestIdentityProjector';
 import { IRequestIdentityRegistry } from '#/session/requestIdentity/requestIdentityRegistry';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
@@ -64,9 +65,27 @@ export class AgentPluginModels implements IAgentPluginModels {
   }
 
   request(requester: ModelRequester, input: ModelRequestInput, signal: AbortSignal, params: ModelRequestParams, purpose: string): AsyncIterable<ModelRequestEvent> {
+    const turnTrigger = codexRequestKindForPurpose(purpose) === 'memory' ? 'memory_consolidation' : 'system';
     return this.requests.request(requester, input, signal, params, purpose, {
       sessionId: this.session.sessionId, agentId: this.agent.agentId, parentAgentId: this.agent.parentAgentId,
-      snapshot: ({ turnKey, logicalIdKind }) => this.identities.snapshot({ agentId: this.agent.agentId, parentAgentId: this.agent.parentAgentId, turnKey, compactionWindow: 0, logicalIdKind }),
+      snapshot: ({ turnKey, logicalIdKind, turnIndex }) => this.identities.snapshot({
+        agentId: `${this.agent.agentId}:operation:${purpose}`,
+        parentAgentId: this.agent.parentAgentId,
+        turnKey,
+        compactionWindow: 0,
+        logicalIdKind,
+        standalone: true,
+        turnTrigger,
+        dimensions: {
+          installationIdentity: true,
+          sharedSessionIdentity: true,
+          agentSessionIdentity: true,
+          threadIdentity: true,
+          logicalRequestIdentity: true,
+          turnIndex,
+          turnState: false,
+        },
+      }),
       recordUsage: (usage, usageKnown) => { this.usage.record(requester.model.name, usage, { type: 'operation', requestKind: purpose }, {
         provider: requester.model.providerName, modelAlias: requester.model.id, executorId: 'native', usageKnown,
       }); },

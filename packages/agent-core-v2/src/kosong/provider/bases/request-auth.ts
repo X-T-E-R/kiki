@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { ChatProviderError } from '#/kosong/contract/errors';
 import type { ProviderRequestAuth } from '#/kosong/contract/provider';
 import {
@@ -6,6 +7,120 @@ import {
 } from '#/kosong/requestIdentity/requestIdentityProjector';
 import { REQUEST_IDENTITY_RESERVED_HEADERS } from '#/kosong/requestIdentity/requestIdentityPolicy';
 import { llmFetch } from './http-transport';
+
+const STABLE_ACCOUNT_HEADERS = [
+  'chatgpt-account-id',
+  'openai-organization',
+  'openai-project',
+  'x-account-id',
+  'x-userid',
+] as const;
+
+const TOKEN_AUTH_HEADERS = [
+  'authorization',
+  'x-api-key',
+  'x-authenticateresponse',
+  'x-xai-token-auth',
+] as const;
+
+function extractStableJwtPrincipal(rawToken: string | undefined): Record<string, string> | undefined {
+  if (rawToken === undefined) return undefined;
+  const trimmed = rawToken.trim();
+  const token = trimmed.toLowerCase().startsWith('bearer ') ? trimmed.slice(7).trim() : trimmed;
+  const segments = token.split('.');
+  if (segments.length !== 3) return undefined;
+  const payloadSegment = segments[1];
+  if (payloadSegment === undefined || payloadSegment.length === 0) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(payloadSegment, 'base64url').toString('utf8'));
+  } catch {
+    return undefined;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const claims = parsed as Record<string, unknown>;
+  const authClaim = claims['https://api.openai.com/auth'];
+  const nestedChatgptAccountId =
+    authClaim !== null && typeof authClaim === 'object' && !Array.isArray(authClaim)
+      ? (authClaim as Record<string, unknown>)['chatgpt_account_id']
+      : undefined;
+  const chatgptAccountId =
+    typeof claims['chatgpt_account_id'] === 'string' && claims['chatgpt_account_id'].length > 0
+      ? claims['chatgpt_account_id']
+      : typeof nestedChatgptAccountId === 'string' && nestedChatgptAccountId.length > 0
+        ? nestedChatgptAccountId
+        : undefined;
+  const accountId =
+    typeof claims['account_id'] === 'string' && claims['account_id'].length > 0
+      ? claims['account_id']
+      : undefined;
+  const sub =
+    typeof claims['sub'] === 'string' && claims['sub'].length > 0
+      ? claims['sub']
+      : undefined;
+  if (chatgptAccountId === undefined && accountId === undefined && sub === undefined) return undefined;
+  const principal: Record<string, string> = {};
+  if (chatgptAccountId !== undefined) principal['chatgpt_account_id'] = chatgptAccountId;
+  if (accountId !== undefined) principal['account_id'] = accountId;
+  if (sub !== undefined) principal['sub'] = sub;
+  if (typeof claims['iss'] === 'string' && claims['iss'].length > 0) principal['iss'] = claims['iss'];
+  if (typeof claims['aud'] === 'string' && claims['aud'].length > 0) principal['aud'] = claims['aud'];
+  return principal;
+}
+
+export function authPrincipalFingerprint(
+  auth: ProviderRequestAuth | undefined,
+  headers?: Headers | Readonly<Record<string, string>>,
+  defaultApiKey?: string,
+): string {
+  const stableHeaders = new Map<string, string>();
+  const tokenHeaders = new Map<string, string>();
+  const collect = (source: Headers | Readonly<Record<string, string>> | undefined): void => {
+    if (source === undefined) return;
+    if (source instanceof Headers) {
+      for (const name of STABLE_ACCOUNT_HEADERS) {
+        const value = source.get(name);
+        if (value !== null && value.length > 0) stableHeaders.set(name, value);
+      }
+      for (const name of TOKEN_AUTH_HEADERS) {
+        const value = source.get(name);
+        if (value !== null && value.length > 0) tokenHeaders.set(name, value);
+      }
+      return;
+    }
+    for (const [key, value] of Object.entries(source)) {
+      if (value.length === 0) continue;
+      const lower = key.toLowerCase();
+      if ((STABLE_ACCOUNT_HEADERS as readonly string[]).includes(lower)) {
+        stableHeaders.set(lower, value);
+      } else if ((TOKEN_AUTH_HEADERS as readonly string[]).includes(lower)) {
+        tokenHeaders.set(lower, value);
+      }
+    }
+  };
+  collect(headers);
+  collect(auth?.headers);
+  if (stableHeaders.size > 0) {
+    const normalizedEntries = [...stableHeaders.entries()].toSorted(([left], [right]) => left.localeCompare(right));
+    return createHash('sha256')
+      .update(JSON.stringify({ kind: 'account_headers', headers: normalizedEntries }))
+      .digest('hex');
+  }
+  const apiKey = auth?.apiKey ?? defaultApiKey;
+  const jwtPrincipal = extractStableJwtPrincipal(apiKey) ?? extractStableJwtPrincipal(tokenHeaders.get('authorization'));
+  if (jwtPrincipal !== undefined) {
+    return createHash('sha256')
+      .update(JSON.stringify({ kind: 'jwt_principal', principal: jwtPrincipal }))
+      .digest('hex');
+  }
+  if (tokenHeaders.size === 0 && (apiKey === undefined || apiKey.length === 0)) {
+    return 'anonymous';
+  }
+  const normalizedTokenEntries = [...tokenHeaders.entries()].toSorted(([left], [right]) => left.localeCompare(right));
+  return createHash('sha256')
+    .update(JSON.stringify({ kind: 'credential', apiKey: apiKey ?? null, headers: normalizedTokenEntries }))
+    .digest('hex');
+}
 
 export function requireProviderApiKey(
   providerName: string,

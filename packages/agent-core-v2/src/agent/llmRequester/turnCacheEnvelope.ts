@@ -483,7 +483,7 @@ export function applyMediaReplacements(
       msgChanged = true;
       return { type: 'text' as const, text: replacementText };
     });
-    return msgChanged ? { ...msg, content } : msg;
+    return msgChanged ? { ...msg, content, responsesNativeOutput: undefined } : msg;
   });
   return changed ? out : messages;
 }

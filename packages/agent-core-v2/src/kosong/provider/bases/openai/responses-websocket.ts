@@ -908,6 +908,11 @@ export class ResponsesWebSocketTransport {
   private _capabilities: ResponsesWebSocketCapabilities | undefined;
   private _baseline: Baseline | null = null;
   private _fullRebase: Baseline | null = null;
+  private _pendingCommit: {
+    readonly baseline: Baseline;
+    readonly storeLive: boolean;
+    readonly storeFullRebase: boolean;
+  } | null = null;
   private _baselineTimer: ReturnType<typeof setTimeout> | undefined;
   private _lifetimeTimer: ReturnType<typeof setTimeout> | undefined;
   private _lifetimeExpired = false;
@@ -978,6 +983,7 @@ export class ResponsesWebSocketTransport {
     this._disposed = true;
     this._retired = true;
     this._fullRebase = null;
+    this._pendingCommit = null;
     this._closeCurrent();
     this._resolveRetire?.();
     this._resolveRetire = undefined;
@@ -1015,16 +1021,40 @@ export class ResponsesWebSocketTransport {
     return this.create(client, fullParams, options);
   }
 
+  discardPendingCommit(): void {
+    this._pendingCommit = null;
+  }
+
   commitResponse(responseId: string, canonicalOutput: readonly unknown[]): void {
-    const baseline = this._baseline ?? this._fullRebase;
-    if (this._disposed || this._inFlight || baseline?.responseId !== responseId ||
-      baseline.projectedOutput === undefined ||
-      (baseline !== this._fullRebase && (this._socket === null || !socketReady(this._socket)))) return;
+    const pending = this._pendingCommit;
+    this._pendingCommit = null;
+    const baseline = pending?.baseline ?? this._baseline ?? this._fullRebase;
+    if (
+      this._disposed ||
+      this._inFlight ||
+      baseline?.responseId !== responseId ||
+      baseline.projectedOutput === undefined
+    ) {
+      return;
+    }
+    const liveAllowed =
+      pending !== null
+        ? pending.storeLive && this._socket !== null && socketReady(this._socket)
+        : baseline !== this._fullRebase && this._socket !== null && socketReady(this._socket);
+    const fullRebaseAllowed =
+      pending !== null ? pending.storeFullRebase : baseline === this._fullRebase;
+    if (!liveAllowed && !fullRebaseAllowed) return;
     const projected = fingerprintInput(baseline.projectedOutput);
     const actual = fingerprintInput(canonicalOutput);
-    if (projected === undefined || actual === undefined || !sameFingerprint(projected, actual)) return;
+    if (projected === undefined || actual === undefined || !sameFingerprint(projected, actual)) {
+      if (this._baseline === baseline) this._clearBaseline();
+      if (this._fullRebase === baseline) this._fullRebase = null;
+      return;
+    }
     baseline.canonicalPrefix = [...baseline.canonicalInput, ...canonicalOutput];
     baseline.canonicalFingerprint = fingerprintInput(baseline.canonicalPrefix);
+    if (fullRebaseAllowed) this._fullRebase = baseline;
+    if (liveAllowed) this._storeBaseline(baseline);
   }
 
   async create(
@@ -1045,6 +1075,7 @@ export class ResponsesWebSocketTransport {
       );
     }
     if (options.signal?.aborted) throw createAbortError();
+    this._pendingCommit = null;
 
     const params = prepareParams(fullParams);
     const prior = this._baseline ?? this._fullRebase;
@@ -1817,12 +1848,23 @@ export class ResponsesWebSocketTransport {
                 handshakeTurnMetadata: this._handshakeTurnMetadata,
                 handshakeTurnMetadataRaw: this._handshakeTurnMetadataRaw,
               };
-              if (capabilities.version === 2) this._fullRebase = baseline;
-              if (!peerClosed) {
-                this._storeBaseline(baseline);
-                keepConnection = true;
-              } else {
+              if (outputProjection !== undefined) {
                 this._clearBaseline();
+                this._fullRebase = null;
+                this._pendingCommit = {
+                  baseline,
+                  storeLive: !peerClosed,
+                  storeFullRebase: capabilities.version === 2,
+                };
+                if (!peerClosed) keepConnection = true;
+              } else {
+                if (capabilities.version === 2) this._fullRebase = baseline;
+                if (!peerClosed) {
+                  this._storeBaseline(baseline);
+                  keepConnection = true;
+                } else {
+                  this._clearBaseline();
+                }
               }
             } else if (!peerClosed && terminal === 'completed' && completion !== undefined) {
               this._clearBaseline();

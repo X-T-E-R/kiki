@@ -12,8 +12,10 @@ import { IProviderService } from '#/kosong/provider/provider';
 import { getProviderDefinition } from '#/kosong/provider/providerDefinition';
 import { defaultOAuthRequestIdentity, type RequestIdentityPolicy } from '#/kosong/requestIdentity/requestIdentityPolicy';
 import {
+  codexRequestKindForPurpose,
+  codexSubagentKindForPurpose,
+  codexThreadSourceForPurpose,
   projectRequestIdentity,
-  type CodexRequestKind,
 } from '#/kosong/requestIdentity/requestIdentityProjector';
 import type { RequestIdentitySnapshot } from '#/session/requestIdentity/requestIdentityRegistry';
 import { requestModelWithRetry } from '#/agent/stepRetry/modelRequestRetry';
@@ -60,13 +62,8 @@ export class PluginModelRequests implements IPluginModelRequests {
     const host = this.identity.current();
     const codexRequestKind = codexRequestKindForPurpose(purpose);
     const subagentKind = codexSubagentKindForPurpose(purpose, context.parentAgentId);
-    const threadSource =
-      codexRequestKind === 'memory'
-        ? 'memory_consolidation'
-        : context.parentAgentId !== undefined
-          ? 'subagent'
-          : 'system';
-    const turnTrigger = codexRequestKind === 'memory' ? 'memory_consolidation' : undefined;
+    const threadSource = codexThreadSourceForPurpose(codexRequestKind, context.parentAgentId);
+    const turnTrigger = codexRequestKind === 'memory' ? 'memory_consolidation' : 'system';
     const projection = projectRequestIdentity({ policy, protocol: model.protocol, model: model.name,
       rawSessionId: context.sessionId, rawAgentId: context.agentId, parentAgentId: context.parentAgentId,
       subagentKind, requestKind: codexRequestKind, threadSource, turnTrigger, isKimiProvider: kimi, snapshot,
@@ -96,25 +93,6 @@ export class PluginModelRequests implements IPluginModelRequests {
       }
     } finally { await recordUsage(); }
   }
-}
-
-function codexRequestKindForPurpose(purpose: string): CodexRequestKind {
-  if (purpose === 'memory' || purpose === 'memory_advice' || purpose.startsWith('memory_')) return 'memory';
-  if (purpose === 'full_compaction' || purpose === 'compact') return 'compaction';
-  return 'turn';
-}
-
-function codexSubagentKindForPurpose(
-  purpose: string,
-  parentAgentId: string | undefined,
-): string | undefined {
-  if (parentAgentId === undefined) return undefined;
-  if (purpose === 'memory' || purpose === 'memory_advice' || purpose.startsWith('memory_')) {
-    return 'memory_consolidation';
-  }
-  if (purpose === 'full_compaction' || purpose === 'compact') return 'compact';
-  if (purpose === 'review') return 'review';
-  return 'thread_spawn';
 }
 
 registerScopedService(LifecycleScope.App, IPluginModelRequests, PluginModelRequests, ScopeActivation.OnDemand, 'pluginModels');

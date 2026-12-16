@@ -31,6 +31,7 @@ export function credentialUnavailable(): Error2 {
 export class AdhocEndpointVault extends Disposable implements IAdhocEndpointVault {
   declare readonly _serviceBrand: undefined;
   readonly #secrets = new Map<string, string>();
+  readonly #pendingCalls = new Map<string, string>();
   readonly #calls = new Map<string, string>();
   readonly #retained = new Set<string>();
   readonly #grants = new Set<string>();
@@ -60,50 +61,80 @@ export class AdhocEndpointVault extends Disposable implements IAdhocEndpointVaul
   scrub(agentId: string, call: ToolCall): ToolCall {
     if (call.name !== 'AgentRun' && call.name !== 'CallTool') return call;
     const raw = call.arguments ?? '{}';
-    let input: Record<string, unknown>;
-    try { input = JSON.parse(raw) as Record<string, unknown>; }
+    let input: unknown;
+    try { input = JSON.parse(raw); }
     catch {
       const decoded = raw.replaceAll(/\\u([\da-f]{4})/gi, (_match, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)));
       return /api_key/i.test(decoded) ? { ...call, arguments: '{"_redacted_truncated_json":' } : call;
     }
-    if (input === null || typeof input !== 'object' || Array.isArray(input)) return call;
-    if (call.name === 'CallTool' && input['name'] !== 'AgentRun') return call;
-    const args = call.name === 'CallTool' ? input['arguments'] : input;
-    if (args === null || typeof args !== 'object' || Array.isArray(args)) return call;
-    const record = args as Record<string, unknown>;
-    const endpoint = record['endpoint'];
-    const records = [record, ...(endpoint !== null && typeof endpoint === 'object' && !Array.isArray(endpoint) ? [endpoint as Record<string, unknown>] : [])];
-    for (const target of records) {
-      const key = target['api_key'];
-      if (typeof key !== 'string' || key === '[REDACTED]') continue;
-      const ref = this.store(key);
-      this.#calls.set(this.callKey(agentId, call.id, call._streamIndex), ref);
-      target['api_key'] = '[REDACTED]';
+    const rawHasUnredacted = hasRawUnredactedApiKey(raw);
+    if (input === null || typeof input !== 'object') {
+      return rawHasUnredacted ? { ...call, arguments: JSON.stringify(input) } : call;
     }
-    return { ...call, arguments: JSON.stringify(input) };
+    if (Array.isArray(input)) {
+      if (call.name !== 'AgentRun') return call;
+      const nestedRedacted = redactNestedApiKeys(input);
+      return nestedRedacted || rawHasUnredacted ? { ...call, arguments: JSON.stringify(input) } : call;
+    }
+    const root = input as Record<string, unknown>;
+    const isAgentRunTarget =
+      call.name === 'AgentRun' || root['name'] === 'AgentRun' || hasRawAgentRunTargetName(raw);
+    if (!isAgentRunTarget) return call;
+    let redacted = false;
+    const args = call.name === 'CallTool' ? root['arguments'] : root;
+    if (args !== null && typeof args === 'object' && !Array.isArray(args)) {
+      const record = args as Record<string, unknown>;
+      const endpoint = record['endpoint'];
+      const records = [record, ...(endpoint !== null && typeof endpoint === 'object' && !Array.isArray(endpoint) ? [endpoint as Record<string, unknown>] : [])];
+      for (const target of records) {
+        const key = target['api_key'];
+        if (typeof key !== 'string' || key === '[REDACTED]') continue;
+        const ref = this.store(key);
+        this.#pendingCalls.set(this.callKey(agentId, call.id, call._streamIndex), ref);
+        target['api_key'] = '[REDACTED]';
+        redacted = true;
+      }
+    }
+    if (rawHasUnredacted) {
+      if (redactNestedApiKeys(root)) {
+        redacted = true;
+      }
+      return { ...call, arguments: JSON.stringify(root) };
+    }
+    return redacted ? { ...call, arguments: JSON.stringify(root) } : call;
   }
 
   remap(agentId: string, rawId: string, index: number | string | undefined, assigned: string): void {
     const key = this.callKey(agentId, rawId, index);
-    const ref = this.#calls.get(key);
-    if (ref === undefined) return;
-    this.#calls.delete(key);
-    this.#calls.set(this.callKey(agentId, assigned), ref);
+    const pendingRef = this.#pendingCalls.get(key);
+    if (pendingRef === undefined) return;
+    this.#pendingCalls.delete(key);
+    this.#calls.set(this.callKey(agentId, assigned), pendingRef);
   }
 
   claim(agentId: string, callId: string): string | undefined {
     const key = this.callKey(agentId, callId);
-    return this.#calls.get(key);
+    return this.#calls.get(key) ?? this.#pendingCalls.get(key);
   }
 
   discard(agentId: string, callIds: readonly string[]): void {
+    const sweep = (map: Map<string, string>, prefix: string): void => {
+      for (const [key, ref] of map) {
+        if (!key.startsWith(prefix)) continue;
+        map.delete(key);
+        if (
+          !this.#retained.has(ref) &&
+          ![...this.#calls.values()].includes(ref) &&
+          ![...this.#pendingCalls.values()].includes(ref)
+        ) {
+          this.#secrets.delete(ref);
+        }
+      }
+    };
     for (const callId of callIds.length === 0 ? [undefined] : callIds) {
       const prefix = callId === undefined ? `${agentId}\0` : `${agentId}\0${callId}\0`;
-      for (const [key, ref] of this.#calls) {
-        if (!key.startsWith(prefix)) continue;
-        this.#calls.delete(key);
-        if (!this.#retained.has(ref) && ![...this.#calls.values()].includes(ref)) this.#secrets.delete(ref);
-      }
+      sweep(this.#pendingCalls, prefix);
+      sweep(this.#calls, prefix);
     }
   }
 
@@ -119,11 +150,149 @@ export class AdhocEndpointVault extends Disposable implements IAdhocEndpointVaul
 
   override async dispose(): Promise<void> {
     this.#secrets.clear();
+    this.#pendingCalls.clear();
     this.#calls.clear();
     this.#retained.clear();
     this.#grants.clear();
     await super.dispose();
   }
+}
+
+function readJsonStringToken(raw: string, start: number): { readonly end: number; readonly value: string } | undefined {
+  let index = start + 1;
+  while (index < raw.length) {
+    const ch = raw[index]!;
+    if (ch === '\\') {
+      index += 2;
+      continue;
+    }
+    if (ch === '"') {
+      const token = raw.slice(start, index + 1);
+      try {
+        const parsed = JSON.parse(token);
+        if (typeof parsed === 'string') return { end: index + 1, value: parsed };
+      } catch {
+        return undefined;
+      }
+      return undefined;
+    }
+    index += 1;
+  }
+  return undefined;
+}
+
+function skipJsonWhitespace(raw: string, start: number): number {
+  let index = start;
+  while (index < raw.length) {
+    const code = raw.codePointAt(index);
+    if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  return index;
+}
+
+function hasRawAgentRunTargetName(raw: string): boolean {
+  let index = 0;
+  let depth = 0;
+  while (index < raw.length) {
+    const ch = raw[index]!;
+    if (ch === '{' || ch === '[') {
+      depth += 1;
+      index += 1;
+      continue;
+    }
+    if (ch === '}' || ch === ']') {
+      depth -= 1;
+      index += 1;
+      continue;
+    }
+    if (ch !== '"') {
+      index += 1;
+      continue;
+    }
+    const keyToken = readJsonStringToken(raw, index);
+    if (keyToken === undefined) {
+      index += 1;
+      continue;
+    }
+    index = keyToken.end;
+    if (depth !== 1) continue;
+    const afterKey = skipJsonWhitespace(raw, index);
+    if (raw[afterKey] !== ':') continue;
+    const valStart = skipJsonWhitespace(raw, afterKey + 1);
+    if (keyToken.value !== 'name') {
+      index = valStart;
+      continue;
+    }
+    if (raw[valStart] === '"') {
+      const valToken = readJsonStringToken(raw, valStart);
+      if (valToken !== undefined) {
+        if (valToken.value === 'AgentRun') return true;
+        index = valToken.end;
+        continue;
+      }
+    }
+    index = valStart;
+  }
+  return false;
+}
+
+function hasRawUnredactedApiKey(raw: string): boolean {
+  let index = 0;
+  while (index < raw.length) {
+    if (raw[index] !== '"') {
+      index += 1;
+      continue;
+    }
+    const keyToken = readJsonStringToken(raw, index);
+    if (keyToken === undefined) {
+      index += 1;
+      continue;
+    }
+    index = keyToken.end;
+    const afterKey = skipJsonWhitespace(raw, index);
+    if (raw[afterKey] !== ':') continue;
+    const valStart = skipJsonWhitespace(raw, afterKey + 1);
+    if (keyToken.value.toLowerCase() !== 'api_key') {
+      index = valStart;
+      continue;
+    }
+    if (raw[valStart] === '"') {
+      const valToken = readJsonStringToken(raw, valStart);
+      if (valToken === undefined) return true;
+      if (valToken.value !== '[REDACTED]') return true;
+      index = valToken.end;
+      continue;
+    }
+    index = valStart;
+  }
+  return false;
+}
+
+function redactNestedApiKeys(value: unknown): boolean {
+  if (Array.isArray(value)) {
+    let changed = false;
+    for (const item of value) {
+      if (redactNestedApiKeys(item)) changed = true;
+    }
+    return changed;
+  }
+  if (value === null || typeof value !== 'object') return false;
+  const record = value as Record<string, unknown>;
+  let changed = false;
+  for (const key of Object.keys(record)) {
+    const entry = record[key];
+    if (key.toLowerCase() === 'api_key' && typeof entry === 'string' && entry !== '[REDACTED]') {
+      record[key] = '[REDACTED]';
+      changed = true;
+      continue;
+    }
+    if (redactNestedApiKeys(entry)) changed = true;
+  }
+  return changed;
 }
 
 registerScopedService(LifecycleScope.Session, IAdhocEndpointVault, AdhocEndpointVault, ScopeActivation.OnDemand, 'adhocEndpoint');
