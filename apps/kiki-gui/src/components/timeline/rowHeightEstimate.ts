@@ -22,6 +22,10 @@ const TRANSCRIPT_HORIZONTAL_PADDING = 48;
 const PROSE_LINE_HEIGHT = 24;
 /** Code block line height (`12px * 1.65 ≈ 20px`). */
 const CODE_LINE_HEIGHT = 20;
+/** Matches `KikiCodeBlock.tsx` default collapse thresholds for settled fences. */
+const CODE_COLLAPSE_AFTER_LINES = 40;
+const CODE_PREVIEW_LINES = 12;
+const CODE_COLLAPSE_FOOTER_HEIGHT = 32;
 /** Average Latin character advance at `14.5px` prose font. */
 const LATIN_CHAR_WIDTH = 7.8;
 /** Approximate CJK/fullwidth character width ratio relative to Latin. */
@@ -93,8 +97,18 @@ function estimateMarkdownHeight(
 
   let height = extraChromePx + mediaHeight;
   let inCodeFence = false;
+  let codeFenceLines = 0;
   let inTable = false;
   let previousBlank = false;
+
+  const flushCodeFence = () => {
+    if (codeFenceLines > CODE_COLLAPSE_AFTER_LINES) {
+      height += CODE_PREVIEW_LINES * CODE_LINE_HEIGHT + CODE_COLLAPSE_FOOTER_HEIGHT;
+    } else {
+      height += codeFenceLines * CODE_LINE_HEIGHT;
+    }
+    codeFenceLines = 0;
+  };
 
   for (let i = 0; i < lines.length; i += 1) {
     if (height >= MAX_PROSE_ROW_HEIGHT) return MAX_PROSE_ROW_HEIGHT;
@@ -104,18 +118,20 @@ function estimateMarkdownHeight(
     if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
       if (!inCodeFence) {
         inCodeFence = true;
+        codeFenceLines = 0;
         inTable = false;
         previousBlank = false;
         // Code block header bar + top/bottom padding + vertical margins.
         height += 48;
       } else {
         inCodeFence = false;
+        flushCodeFence();
       }
       continue;
     }
 
     if (inCodeFence) {
-      height += CODE_LINE_HEIGHT;
+      codeFenceLines += 1;
       continue;
     }
 
@@ -146,6 +162,10 @@ function estimateMarkdownHeight(
     const wrappedLines = Math.max(1, Math.ceil(units / charsPerLine));
     const isHeading = trimmed.startsWith('#');
     height += wrappedLines * PROSE_LINE_HEIGHT + (isHeading ? 12 : 0);
+  }
+
+  if (inCodeFence && codeFenceLines > 0) {
+    flushCodeFence();
   }
 
   // If the text was truncated at MAX_ESTIMATE_SCAN_CHARS, bump proportionally.
