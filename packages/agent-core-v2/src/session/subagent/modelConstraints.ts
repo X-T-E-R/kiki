@@ -187,7 +187,7 @@ export function roleBindingAdvisories(input: BindingConstraintCheck): readonly B
         ruleSource: `${layer.source}.${field}`, ruleValues: [...values],
         requestedValue: dimension === 'model' ? input.requestedModel : input.requestedThinking,
         effectiveValue: value, valueSource: source, model: canonicalModel,
-        message: `Soft recommendation ${layer.source}.${field} prefers [${values.join(', ')}]; continuing with "${value}" from ${bindingSelectionDescription(source)}.` });
+        message: `Soft recommendation ${layer.source}.${field} ${code === 'model_discouraged' ? 'advises avoiding' : 'prefers'} [${values.join(', ')}]; continuing with "${value}" from ${bindingSelectionDescription(source)}.` });
     };
     if (input.checkModel !== false) {
       const discouraged = layer.constraints.discouragedModels;

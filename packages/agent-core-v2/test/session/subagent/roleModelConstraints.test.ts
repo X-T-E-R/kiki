@@ -284,6 +284,8 @@ describe('literal hard constraints and explicit soft recommendations', () => {
       { code: 'effort_not_preferred', ruleSource: 'profile:reviewer.preferred_efforts', effectiveValue: 'high' },
     ]);
     expect(evaluate('heavy-model', { discouragedModels: ['heavy-model'] })).toMatchObject([{ code: 'model_discouraged' }]);
+    expect(evaluate('heavy-model', { discouragedModels: ['heavy-model'] })[0]?.message).toMatch(/discouraged_models advises avoiding \[heavy-model\]/);
+    expect(evaluate('k3-review', constraints, 'high')[0]?.message).toMatch(/preferred_models prefers \[fast-model\]/);
     expect(evaluate('fast-model', { allowedModels: ['fast'], preferredModels: ['fast'] })).toEqual([]);
     expect(() => evaluate('k3-review', { allowedModels: ['fast'], preferredModels: ['k3-review'] })).toThrow(/allowed_models/);
   });
