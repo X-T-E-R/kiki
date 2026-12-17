@@ -271,7 +271,7 @@ describe('HostFileSystem readLineRange', () => {
       expect(run).toHaveBeenCalledOnce();
       expect(run.mock.calls[0]).toEqual([
         { type: 'file.lineRange', path, options: { startLine: 3500, maxLines: 3 } },
-        { signal: controller.signal },
+        { signal: controller.signal, priority: 'normal' },
       ]);
     });
 
