@@ -376,4 +376,23 @@ describe('estimateTranscriptRowHeight', () => {
       estimateTranscriptRowHeight(messageBlock, 900),
     );
   });
+
+  it('caps long (>40 line) code fences at KikiCodeBlock collapsed preview height', () => {
+    const longCodeAssistant: AssistantBlock = {
+      kind: 'assistant',
+      id: 'a-long-code',
+      text: [
+        '```ts',
+        ...Array.from({ length: 48 }, (_, i) => `const line_${i} = ${i};`),
+        '```',
+      ].join('\n'),
+      streaming: false,
+      createdAt: undefined,
+    };
+    const h = estimateTranscriptRowHeight(longCodeAssistant, 900);
+    // 48 lines collapse behind "View more" (12 preview lines + header + footer ≈ 320px),
+    // not 48 * 20 + 48 = 1008px.
+    expect(h).toBeGreaterThanOrEqual(280);
+    expect(h).toBeLessThanOrEqual(380);
+  });
 });
