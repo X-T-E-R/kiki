@@ -3,7 +3,7 @@ import { Worker } from 'node:worker_threads';
 declare const __KIKI_DESKTOP_SERVER__: boolean | undefined;
 
 export const deferDesktopDocs =
-  __KIKI_DESKTOP_SERVER__ !== undefined &&
+  typeof __KIKI_DESKTOP_SERVER__ === 'boolean' &&
   __KIKI_DESKTOP_SERVER__ &&
   process.env['KIKI_DESKTOP_BUNDLED'] === '1';
 
