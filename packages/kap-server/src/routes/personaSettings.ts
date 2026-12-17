@@ -1,4 +1,4 @@
-import { IAgentLifecycleService, IAgentProfileService, IAgentTaskService, IEventService, ISessionIndex, ISessionManager, MAIN_AGENT_ID, getLiveSessionById, type ISessionScopeHandle, type Scope } from '@kiki/agent-core-v2';
+import { IAgentLifecycleService, IAgentProfileService, IEventService, ISessionIndex, ISessionManager, MAIN_AGENT_ID, getLiveSessionById, type ISessionScopeHandle, type Scope } from '@kiki/agent-core-v2';
 import { IPersonaStore } from '@kiki/agent-core-v2/app/persona/personaStore';
 import { SessionMetaUpdated } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetaEvents';
 import { PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET, readPersistedAgentProfileSnapshot } from './agentProfileSnapshot';
@@ -48,7 +48,6 @@ export function registerPersonaSettingsRoutes(app: RouteHost, core: Scope): void
   }, async (req, reply) => {
     const applyToSession = async (session: ISessionScopeHandle, includeReceipt: boolean): Promise<void> => {
       const agent = await ensureMainAgent(session);
-      await Promise.all(session.accessor.get(IAgentLifecycleService).list().map(async (handle) => handle.accessor.get(IAgentTaskService).resumeRestoration?.()));
       await agent.accessor.get(IAgentProfileService).applyPersonaSettings(req.body.restoreDefaults);
       core.accessor.get(IEventService).publish(
         new SessionMetaUpdated({

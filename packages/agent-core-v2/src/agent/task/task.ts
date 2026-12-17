@@ -167,6 +167,8 @@ export interface IAgentTaskService {
    */
   suppressAllTerminalNotifications(): Promise<void>;
   markTasksDeliveredViaWait(tasks: readonly AgentTaskWaitDelivery[], toolCallId?: string, signal?: AbortSignal): void;
+  /** Temporarily defers standalone task wake-up turns while a history rewrite quiesces this agent. */
+  beginHistoryRewrite?(): IDisposable;
   detach(taskId: string): AgentTaskInfo | undefined;
   stop(taskId: string, reason?: string): Promise<AgentTaskInfo | undefined>;
   stopByUser(taskId: string): Promise<AgentTaskInfo | undefined>;

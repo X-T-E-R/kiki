@@ -91,14 +91,6 @@ async function click(element: Element): Promise<void> {
   });
 }
 
-async function keyDown(element: Element, key: string): Promise<KeyboardEvent> {
-  const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
-  await act(async () => {
-    element.dispatchEvent(event);
-  });
-  return event;
-}
-
 async function settle(): Promise<void> {
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -253,19 +245,23 @@ describe('GoalCard', () => {
     expect(onResume).toHaveBeenCalledTimes(1);
   });
 
-  it('requires confirmation before resuming a blocked goal and lets Escape disarm it', async () => {
+  it('resumes a blocked goal in a single click without confirmation', async () => {
     const onResume = vi.fn(() => Promise.resolve());
     const { container } = await renderCard({ goal: goalFixture({ status: 'blocked' }), onResume });
     const resume = container.querySelector('button[title^="Resume this blocked goal"]')!;
     await click(resume);
-    expect(onResume).not.toHaveBeenCalled();
-    const armed = container.querySelector('button[title="Resume goal?"]')!;
-    const escape = await keyDown(armed, 'Escape');
-    expect(escape.defaultPrevented).toBe(true);
-    expect(container.querySelector('button[title="Resume goal?"]')).toBeNull();
-    await click(container.querySelector('button[title^="Resume this blocked goal"]')!);
-    await click(container.querySelector('button[title="Resume goal?"]')!);
     expect(onResume).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('button[title="Resume goal?"]')).toBeNull();
+  });
+
+  it('completes a goal in a single click without confirmation', async () => {
+    const onComplete = vi.fn(() => Promise.resolve());
+    const { container } = await renderCard({ onComplete });
+    const complete = container.querySelector<HTMLButtonElement>('[data-goal-complete]')!;
+    expect(complete).not.toBeNull();
+    expect(complete.textContent).toBe('Complete');
+    await click(complete);
+    expect(onComplete).toHaveBeenCalledTimes(1);
   });
 
   it('hides itself once the goal is complete', async () => {
@@ -273,17 +269,12 @@ describe('GoalCard', () => {
     expect(container.querySelector('[data-goal-card]')).toBeNull();
   });
 
-  it('arms cancel, lets Escape disarm it, and cancels on the confirmed click', async () => {
+  it('cancels a goal in a single click without confirmation', async () => {
     const onCancel = vi.fn(() => Promise.resolve());
     const { container } = await renderCard({ onCancel });
     await click(container.querySelector('button[title^="Cancel the goal"]')!);
-    expect(onCancel).not.toHaveBeenCalled();
-    const escape = await keyDown(container.querySelector('button[title="Cancel goal?"]')!, 'Escape');
-    expect(escape.defaultPrevented).toBe(true);
-    expect(container.querySelector('button[title="Cancel goal?"]')).toBeNull();
-    await click(container.querySelector('button[title^="Cancel the goal"]')!);
-    await click(container.querySelector('button[title="Cancel goal?"]')!);
     expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('button[title="Cancel goal?"]')).toBeNull();
   });
 
   it('edits against the refreshed goalId + revision and saves the form values', async () => {
@@ -481,7 +472,7 @@ describe('GoalHeaderSummary', () => {
     // permitted" warning. Its sheet is painted once, in CSS, so the rule itself
     // is what has to stay off `accent-soft` — the wash that warning and a blocked
     // goal share. The exception states are named in the status word instead.
-    const css = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../index.css'), 'utf8');
+    const css = readFileSync(resolve(import.meta.dirname, '../index.css'), 'utf8');
     const rule = /\.composer-header-goal\s*\{([^}]*)\}/.exec(css);
     expect(rule).not.toBeNull();
     expect(rule![1]).toContain('var(--color-panel)');

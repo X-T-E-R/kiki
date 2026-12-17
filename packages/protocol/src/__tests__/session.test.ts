@@ -246,8 +246,10 @@ describe('agent_config read and write shapes', () => {
   });
 
   it('accepts the goal controls on update but not on create', () => {
-    expect(sessionAgentConfigPartialSchema.safeParse({ goal_control: 'pause' }).success).toBe(true);
-    expect(sessionAgentConfigCreateSchema.safeParse({ goal_control: 'pause' }).success).toBe(false);
+    for (const control of ['pause', 'resume', 'complete', 'cancel'] as const) {
+      expect(sessionAgentConfigPartialSchema.safeParse({ goal_control: control }).success).toBe(true);
+      expect(sessionAgentConfigCreateSchema.safeParse({ goal_control: control }).success).toBe(false);
+    }
   });
 });
 

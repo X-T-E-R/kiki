@@ -188,6 +188,8 @@ export const cronTasksEn = {
   'goal.cancelTitle': 'Cancel the goal — it stops driving follow-up turns',
   'goal.cardAria': 'Session goal',
   'goal.clearBudgets': 'Clear limits',
+  'goal.complete': 'Complete',
+  'goal.completeTitle': 'Mark the goal complete — running subagents continue in the background',
   'goal.conflict': 'The goal changed elsewhere — the latest values are loaded; review and save again.',
   'goal.criterionLabel': 'Completion criterion',
   'goal.doneWhen': 'done when · {criterion}',

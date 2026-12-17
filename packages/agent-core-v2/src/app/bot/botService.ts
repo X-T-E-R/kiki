@@ -6,7 +6,6 @@ import { IFileSystemStorageService } from '#/persistence/interface/storage';
 import { ICronTaskPersistence } from '#/app/cron/cronTaskPersistence';
 import { CRON_SESSION_TAG, type CronTask } from '#/app/cron/cronTask';
 import { IRoomService } from '#/app/room/room';
-import { ISessionActivityView } from '#/session/sessionActivity/sessionActivity';
 import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
 import { IAgentProfileService } from '#/agent/profile/profile';
 import { PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET, readPersistedAgentProfileSnapshot, type AgentProfileSnapshotHost } from '#/session/agentProfileSnapshot';
@@ -183,8 +182,6 @@ export class BotService extends Disposable implements IBotService {
     return this.personas.updateState(personaId, { homeSessionId: sessionId }, async (state) => {
       if (state.archived) throw new Error2(ErrorCodes.REQUEST_INVALID, 'Restore the archived persona before changing its daily chat.');
       await this.validateHomeSession(personaId, sessionId);
-      const current = state.homeSessionId === undefined ? undefined : this.sessions.get(state.homeSessionId);
-      if (current?.accessor.get(ISessionActivityView).state().busy) throw new Error2(ErrorCodes.REQUEST_INVALID, 'Wait for the current daily chat to finish before changing it.');
     });
   }
 
@@ -193,7 +190,6 @@ export class BotService extends Disposable implements IBotService {
     if (session === undefined || this.sessions.isEphemeral(sessionId)) throw new Error2(ErrorCodes.REQUEST_INVALID, 'Daily chat must be an existing persistent session.');
     if (session.archived || session.custom?.['room_member_of'] !== undefined) throw new Error2(ErrorCodes.REQUEST_INVALID, 'Daily chat cannot be an archived or room-member session.');
     if (!(await this.sessionBelongsToPersona(session, personaId))) throw new Error2(ErrorCodes.REQUEST_INVALID, 'Daily chat must belong to this persona.');
-    if (this.sessions.get(sessionId)?.accessor.get(ISessionActivityView).state().busy) throw new Error2(ErrorCodes.REQUEST_INVALID, 'Wait for this conversation to finish before making it the daily chat.');
   }
 
   private async personaTasks(personaId: string): Promise<readonly { workspaceId: string; task: CronTask }[]> {

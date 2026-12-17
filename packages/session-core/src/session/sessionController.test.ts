@@ -365,6 +365,26 @@ describe('SessionController prompt runtime projection', () => {
     controller.close();
   });
 
+  it('switches a temporary session to durable submission after asynchronous save promotes it', async () => {
+    const { controller, client } = await openController({ persistenceHint: 'temporary' });
+    client.submitPrompt.mockResolvedValue(receipt('before-save', 'before save'));
+    await controller.sendPrompt({ text: 'before save' });
+    expect(client.submitPrompt).toHaveBeenLastCalledWith('session_test', expect.objectContaining({ admission: undefined }));
+
+    controller.handleSignal({
+      type: 'sessionCursorAdvanced',
+      cursor: { seq: 12, epoch: 'epoch-1' },
+      generation: 0,
+      ephemeral: false,
+      ephemeralSavePending: false,
+      ephemeralSaveError: null,
+    });
+    client.submitPrompt.mockResolvedValue(receipt('after-save', 'after save'));
+    await controller.sendPrompt({ text: 'after save' });
+    expect(client.submitPrompt).toHaveBeenLastCalledWith('session_test', expect.objectContaining({ admission: 'durable' }));
+    controller.close();
+  });
+
   it.each(['restoring', 'held'] as const)('does not steer a durable send-now receipt retained in %s ingress', async (admission) => {
     const { controller, client } = await openController({ persistenceHint: 'saved' });
     client.submitPrompt.mockResolvedValue(receipt(`retained-${admission}`, admission, { admission }));
@@ -2399,12 +2419,11 @@ describe('SessionController message closure', () => {
     controller.close();
   });
 
-  it('forkFromMessage sends the truncation pair and optional seed mode, returning the new session', async () => {
+  it('forkFromMessage sends the truncation pair and optional seed mode without expected_cursor, returning the new session', async () => {
     const { controller, client } = await openController();
     const fork = await controller.forkFromMessage('m-user');
     expect(client.forkSession).toHaveBeenCalledWith('session_test', {
       through_message_id: 'm-user',
-      expected_cursor: { seq: 10, epoch: 'epoch-1' },
       seed: undefined,
       creation_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
     });
@@ -2413,20 +2432,18 @@ describe('SessionController message closure', () => {
     await controller.forkFromMessage('m-user', 'fresh');
     expect(client.forkSession).toHaveBeenLastCalledWith('session_test', {
       through_message_id: 'm-user',
-      expected_cursor: { seq: 10, epoch: 'epoch-1' },
       seed: 'fresh',
       creation_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
     });
 
     client.forkSession.mockRejectedValueOnce(new ApiError({ code: 50001, msg: 'timeout', data: null, source: 'transport' }));
     await expect(controller.forkFromMessage('m-user', 'compact')).rejects.toThrow('timeout');
-    const retryBody = client.forkSession.mock.calls.at(-1)![1] as { creation_id: string; expected_cursor: { seq: number; epoch: string } };
-    expect(retryBody.expected_cursor).toEqual({ seq: 10, epoch: 'epoch-1' });
+    const retryBody = client.forkSession.mock.calls.at(-1)![1] as { creation_id: string; expected_cursor?: unknown };
+    expect(retryBody.expected_cursor).toBeUndefined();
     (controller as unknown as { lastSeq: number }).lastSeq = 25;
     await controller.forkFromMessage('m-user', 'compact');
     expect(client.forkSession).toHaveBeenLastCalledWith('session_test', {
       through_message_id: 'm-user',
-      expected_cursor: { seq: 10, epoch: 'epoch-1' },
       seed: 'compact',
       creation_id: retryBody.creation_id,
     });
@@ -2537,8 +2554,7 @@ describe('SessionController transcript authority', () => {
       expect(controller.getState().cursor).toEqual(cursor);
       expect(controller.getAgentState(target).blocks).toContainEqual(expect.objectContaining({ text: 'replacement' }));
       expect(controller.getAgentState(target).transcriptReady).toBe(true);
-      expect(controller.getAgentState(target).queuedPromptIds).toEqual([]);
-      expect(controller.getAgentState(target).blocks).not.toContainEqual(expect.objectContaining({ promptId: 'stale' }));
+      expect(controller.getAgentState(target).queuedPromptIds).toEqual(['stale']);
       expect(subscribe).toHaveBeenCalledOnce();
       for (const [index, id] of others.entries()) {
         expect(controller.getAgentState(id).transcriptReady).toBe(true);

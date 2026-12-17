@@ -1204,6 +1204,7 @@ const AssistantMessage = memo(function AssistantMessage({
   block,
   rowActions,
   isLatestFinal = false,
+  canRegenerateReply = false,
   latestRegeneratableTarget,
   canForkReply = false,
   annotations,
@@ -1214,6 +1215,8 @@ const AssistantMessage = memo(function AssistantMessage({
   rowActions?: TranscriptRowActions;
   /** Latest completed turn's final reply — the regenerate/branch anchor. */
   isLatestFinal?: boolean;
+  /** Settled final reply of a completed user turn after compaction — eligible for `:regenerate`. */
+  canRegenerateReply?: boolean;
   /** Active or settled regenerate anchor for the latest turn. */
   latestRegeneratableTarget?: LatestRegeneratableAssistantTarget;
   /** Any completed turn's final tool-less reply — eligible for `:fork`. */
@@ -1247,9 +1250,9 @@ const AssistantMessage = memo(function AssistantMessage({
   const regenerateMessageId =
     latestRegeneratableTarget?.blockId === block.id ? latestRegeneratableTarget.messageId : undefined;
   const canRegenerateHere =
-    rowActions !== undefined && (isLatestFinal || isLiveRegenerateTarget) && rowActions.canRewrite?.(block) !== false;
+    rowActions !== undefined && (canRegenerateReply || isLiveRegenerateTarget) && rowActions.canRewrite?.(block) !== false;
   const showActions =
-    (!block.streaming && (block.text !== '' || (rowActions !== undefined && (isLatestFinal || canForkReply)))) ||
+    (!block.streaming && (block.text !== '' || (rowActions !== undefined && (canRegenerateReply || canForkReply)))) ||
     (block.streaming && canRegenerateHere);
   return (
     <div
@@ -1899,6 +1902,7 @@ const BlockView = memo(function BlockView({
   rowActions,
   latestFinalAssistantId,
   latestRegeneratableTarget,
+  canRegenerateReply = false,
   canForkReply = false,
   annotations,
   stoppedTailTurnId,
@@ -1918,6 +1922,8 @@ const BlockView = memo(function BlockView({
   nested?: boolean;
   /** Render inbound cross-thread peer/agent messages as distinct colleague dialog boxes when on the main timeline. */
   crossThreadBubble?: boolean;
+  /** Settled final reply of a completed user turn after compaction — eligible for `:regenerate`. */
+  canRegenerateReply?: boolean;
   /** Settled final reply of a completed turn — eligible for `:fork`. */
   canForkReply?: boolean;
   readOnly: boolean;
@@ -2022,6 +2028,7 @@ const BlockView = memo(function BlockView({
           block={block}
           rowActions={liveRowActions}
           isLatestFinal={block.id === latestFinalAssistantId}
+          canRegenerateReply={canRegenerateReply}
           latestRegeneratableTarget={latestRegeneratableTarget}
           canForkReply={canForkReply}
           annotations={annotations}
@@ -2189,8 +2196,9 @@ const MessageViewRow = memo(function MessageViewRow({
   onOpenProcess,
   blockOrder,
   rowActions,
-  latestFinalAssistantId,
+  latestFinalAssistantId: _latestFinalAssistantId,
   latestRegeneratableTarget,
+  regeneratableAssistantIds,
   forkableAssistantIds,
   superseded = false,
   quietSettledErrors = false,
@@ -2211,6 +2219,7 @@ const MessageViewRow = memo(function MessageViewRow({
   rowActions?: TranscriptRowActions;
   latestFinalAssistantId?: string;
   latestRegeneratableTarget?: LatestRegeneratableAssistantTarget;
+  regeneratableAssistantIds?: ReadonlySet<string>;
   forkableAssistantIds: ReadonlySet<string>;
   superseded?: boolean;
   quietSettledErrors?: boolean;
@@ -2348,7 +2357,7 @@ const MessageViewRow = memo(function MessageViewRow({
         canEdit canFork={rowActions.onFork !== undefined && rowActions.canFork !== false} disabled={rowActions.disabled} disabledTitle={rowActions.disabledReason} forkBusy={rowActions.forkBusy}
         onEdit={startEditing} onFork={(seed) => rowActions.onFork?.(handoffInput, seed)} /> : null}
       {mutateReply ? <MessageRowActions role="assistant" messageId={reply.id} copyText={reply.streaming ? undefined : reply.text} linkHref={messageLink?.(reply.id)}
-        canRegenerate={(reply.id === latestFinalAssistantId || isLiveRegenerateReply) && rowActions.canRewrite?.(reply) !== false}
+        canRegenerate={(regeneratableAssistantIds?.has(reply.id) === true || isLiveRegenerateReply) && rowActions.canRewrite?.(reply) !== false}
         canFork={!reply.streaming && rowActions.onFork !== undefined && rowActions.canFork !== false && forkableAssistantIds.has(reply.id)}
         disabled={rowActions.disabled} disabledTitle={rowActions.disabledReason} forkBusy={rowActions.forkBusy}
         onRegenerate={() => {
@@ -2377,6 +2386,7 @@ const MessageViewRow = memo(function MessageViewRow({
   prev.rowActions === next.rowActions &&
   rowLatestFinalAssistantEqual(prev.node, prev.latestFinalAssistantId, next.latestFinalAssistantId) &&
   rowLatestRegeneratableTargetEqual(prev.node, prev.latestRegeneratableTarget, next.latestRegeneratableTarget) &&
+  rowForkableAssistantEqual(prev.node, prev.regeneratableAssistantIds, next.regeneratableAssistantIds) &&
   rowForkableAssistantEqual(prev.node, prev.forkableAssistantIds, next.forkableAssistantIds) &&
   prev.superseded === next.superseded &&
   prev.quietSettledErrors === next.quietSettledErrors,
@@ -2634,6 +2644,7 @@ type TranscriptRowProps = {
    * reader was told.
    */
   promotedReplyIds?: ReadonlySet<string>;
+  regeneratableAssistantIds?: ReadonlySet<string>;
   forkableAssistantIds?: ReadonlySet<string>;
   nonUserTurn?: boolean;
   noticePlacement?: TimelinePlacement;
@@ -2790,6 +2801,7 @@ const TranscriptRow = memo(
     onLocateDispatch,
     blockOrder,
     promotedReplyIds,
+    regeneratableAssistantIds,
     forkableAssistantIds,
     nonUserTurn,
     noticePlacement,
@@ -2880,6 +2892,7 @@ const TranscriptRow = memo(
             rowActions={rowActions}
             latestFinalAssistantId={latestFinalAssistantId}
             latestRegeneratableTarget={latestRegeneratableTarget}
+            canRegenerateReply={regeneratableAssistantIds?.has(member.id) === true}
             canForkReply={forkableAssistantIds?.has(member.id) === true}
             annotations={member.id === node.id ? annotations : undefined}
             stoppedTailTurnId={stoppedTailTurnId}
@@ -2960,6 +2973,7 @@ const TranscriptRow = memo(
     prev.onOpenAgent === next.onOpenAgent &&
     prev.onLocateDispatch === next.onLocateDispatch &&
     rowPromotedReplyEqual(prev.node, prev.promotedReplyIds, next.promotedReplyIds) &&
+    rowForkableAssistantEqual(prev.node, prev.regeneratableAssistantIds, next.regeneratableAssistantIds) &&
     rowForkableAssistantEqual(prev.node, prev.forkableAssistantIds, next.forkableAssistantIds) &&
     prev.nonUserTurn === next.nonUserTurn &&
     prev.noticePlacement === next.noticePlacement &&
@@ -3831,6 +3845,7 @@ const TranscriptBody = memo(function TranscriptBody({
     showTurnStatus,
     latestFinalAssistantId,
     latestRegeneratableTarget,
+    regeneratableAssistantIds,
     forkableAssistantIds,
     executionBadges,
     virtualNodes,
@@ -6063,6 +6078,7 @@ const TranscriptBody = memo(function TranscriptBody({
     onOpenBranchAgent,
     blockOrder,
     promotedReplyIds,
+    regeneratableAssistantIds,
     forkableAssistantIds,
   }), [
     agentId,
@@ -6097,6 +6113,7 @@ const TranscriptBody = memo(function TranscriptBody({
     onOpenBranchAgent,
     blockOrder,
     promotedReplyIds,
+    regeneratableAssistantIds,
     forkableAssistantIds,
   ]);
 

@@ -943,7 +943,9 @@ export class SubagentTool implements ISubagentTool {
       }
 
       const controller = new AbortController();
+      const canSteerDetach = !runInBackground && (this.isMainCaller || allowBackground);
       const abortBeforeRegister = (): void => {
+        if (canSteerDetach && context.steerSignal?.aborted === true) return;
         controller.abort(signal.reason);
       };
       if (!runInBackground || args.context_mode === 'compact') {
@@ -998,9 +1000,8 @@ export class SubagentTool implements ISubagentTool {
           : undefined;
         const totalAlreadyExpired = hasTotalTimeout && rawRemainingTotalMs! <= 0;
         const steeredBeforeRegister =
-          !runInBackground &&
-          (this.isMainCaller || allowBackground) &&
-          !signal.aborted &&
+          canSteerDetach &&
+          !controller.signal.aborted &&
           !totalAlreadyExpired &&
           context.executionPauseSignal?.aborted !== true &&
           context.steerSignal?.aborted === true;

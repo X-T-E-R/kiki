@@ -533,12 +533,11 @@ export function MobileChatScreen({
               <button
                 type="button"
                 role="menuitem"
-                disabled={stream.state.busy}
                 onClick={() => {
                   setMoreMenuOpen(false);
                   handleRetryCompaction('summarize');
                 }}
-                className="flex w-full items-center gap-3 text-left text-ink hover:bg-ink/[0.04] disabled:opacity-50"
+                className="flex w-full items-center gap-3 text-left text-ink hover:bg-ink/[0.04]"
               >
                 <Icon name="collapse" size={16} className="text-ink-soft" />
                 <span>{locale === 'zh' ? '压缩上下文' : 'Compact context'}</span>

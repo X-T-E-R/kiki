@@ -110,6 +110,7 @@ import {
   updateColdSessionProfile,
   archiveSessionFamily,
   isError2,
+  isUndoAnchor,
   Error2,
   type ContextMessage,
   type IAgentScopeHandle,
@@ -157,6 +158,7 @@ import {
   undoSessionResponseSchema,
   updateSessionProfileRequestSchema,
   emptySessionUsage,
+  saveEphemeralSessionResponseSchema,
   sessionSchema,
   workspaceIdSchema,
   type Session,
@@ -186,8 +188,13 @@ import { usageRuntime } from '../usage/usageRuntime';
 import type { LeaseRegistry } from '../services/leaseRegistry';
 import { loadMessageHistoryEntries } from '../services/messages/messageHistory';
 import {
-  assertCursor, resolveForkMessageBoundary,
+  recordAgentStructuralMutation,
+  resolveForkMessageBoundary,
 } from '../services/messages/messageActions';
+import {
+  quiesceTargetAgentForHistoryMutation,
+  withTargetAgentRewriteGate,
+} from '../services/messages/stopActiveWork';
 import { ensureMainAgent } from '../transport/mainAgent';
 import type { SessionEventBroadcaster } from '../transport/ws/v1/sessionEventBroadcaster';
 import { toAttentionCursor } from '../transport/ws/v1/sessionEventJournal';
@@ -435,29 +442,85 @@ export function registerSessionsRoutes(
   core.accessor.get(ISessionManager).onDidArchiveSession?.(({ sessionId }) => {
     releaseSessionOverlays(sessionId);
   });
+  const readDetachedEphemeralMeta = async (
+    entry: { readonly sessionId: string; readonly workspaceId: string; readonly movedToTarget: boolean },
+  ): Promise<SessionMeta | undefined> => {
+    if (entry.movedToTarget) {
+      return readColdSessionMeta(core, entry.workspaceId, entry.sessionId);
+    }
+    return core.accessor.get(IAtomicDocumentStore).get<SessionMeta>(
+      `${core.accessor.get(IBootstrapService).scope('ephemeral')}/${entry.workspaceId}/${entry.sessionId}`,
+      'state.json',
+    );
+  };
+
   const ephemeralSessions = async (query: { workspace_id?: string; persona?: string; before_id?: string; page_size?: number; include_private?: boolean; private_only?: boolean }, budget = 62 * 1024) => {
-    const eligible: { readonly handle: ISessionScopeHandle; readonly meta: SessionMeta }[] = [];
-    for (const handle of core.accessor.get(ISessionManager).listEphemeral()) {
-      const meta = await handle.accessor.get(ISessionMetadata).read();
-      const ctx = handle.accessor.get(ISessionContext);
-      const persona = resolveSessionPersonaId(core, { ...meta, workspaceId: ctx.workspaceId });
-      if ((query.workspace_id !== undefined && ctx.workspaceId !== query.workspace_id)
+    const manager = core.accessor.get(ISessionManager);
+    const seenIds = new Set<string>();
+    const entries: {
+      readonly sessionId: string;
+      readonly workspaceId: string;
+      readonly handle?: ISessionScopeHandle;
+      readonly movedToTarget: boolean;
+    }[] = manager.listEphemeral().map((handle) => {
+      seenIds.add(handle.id);
+      return {
+        sessionId: handle.id,
+        workspaceId: handle.accessor.get(ISessionContext).workspaceId,
+        handle,
+        movedToTarget: manager.ephemeralEntry?.(handle.id)?.movedToTarget === true,
+      };
+    });
+    for (const entry of manager.listEphemeralEntries?.() ?? []) {
+      if (entry.handle === undefined && !seenIds.has(entry.sessionId)) {
+        entries.push(entry);
+      }
+    }
+    const eligible: {
+      readonly sessionId: string;
+      readonly workspaceId: string;
+      readonly cwd: string;
+      readonly meta: SessionMeta;
+      readonly movedToTarget: boolean;
+      readonly live: boolean;
+    }[] = [];
+    for (const entry of entries) {
+      const meta = entry.handle !== undefined
+        ? await entry.handle.accessor.get(ISessionMetadata).read()
+        : await readDetachedEphemeralMeta(entry);
+      if (meta === undefined) continue;
+      const cwd = entry.handle !== undefined
+        ? entry.handle.accessor.get(ISessionContext).cwd
+        : meta.cwd ?? (await core.accessor.get(IWorkspaceService).get(entry.workspaceId))?.root ?? '';
+      const persona = resolveSessionPersonaId(core, { ...meta, workspaceId: entry.workspaceId });
+      if ((query.workspace_id !== undefined && entry.workspaceId !== query.workspace_id)
         || (query.persona !== undefined && persona !== query.persona)
         || !sessionMatchesPrivacy(meta.private, query)) continue;
-      eligible.push({ handle, meta });
+      eligible.push({
+        sessionId: entry.sessionId,
+        workspaceId: entry.workspaceId,
+        cwd,
+        meta,
+        movedToTarget: entry.movedToTarget,
+        live: entry.handle !== undefined,
+      });
     }
-    const anchor = query.before_id === undefined ? -1 : eligible.findIndex(({ handle }) => handle.id === query.before_id);
+    const anchor = query.before_id === undefined ? -1 : eligible.findIndex((item) => item.sessionId === query.before_id);
     const sessions = query.before_id !== undefined && anchor < 0 ? [] : eligible.slice(anchor + 1);
     const items: Session[] = [];
     let bytes = 2;
-    for (const { handle, meta } of sessions) {
+    for (const item of sessions) {
       if (items.length >= (query.page_size ?? DEFAULT_SESSION_LIST_PAGE_SIZE)) break;
-      const ctx = handle.accessor.get(ISessionContext);
-      const cursor = await broadcaster?.getCursor(handle.id);
+      const [cursor, facts] = await Promise.all([
+        broadcaster?.getCursor(item.sessionId),
+        item.live || !item.movedToTarget
+          ? Promise.resolve(resolveSessionFacts(core, item.sessionId, item.meta.usage))
+          : resolveSessionBindingFacts(core, item.sessionId, item.workspaceId, item.meta.usage, item.meta.agents?.[MAIN_AGENT_ID], undefined, { includeAccounting: false, sessionMetadata: item.meta }),
+      ]);
       const session = boundedListPreview(toWireSession(
-        { ...meta, workspaceId: ctx.workspaceId },
-        ctx.cwd,
-        resolveSessionFacts(core, handle.id),
+        { ...item.meta, workspaceId: item.workspaceId },
+        item.cwd,
+        facts,
         cursor?.seq,
         true,
         toAttentionCursor(cursor),
@@ -904,6 +967,7 @@ export function registerSessionsRoutes(
           summary.updatedAt > afterCursor.updatedAt ||
           (summary.updatedAt === afterCursor.updatedAt && summary.id > afterCursor.id);
         const matchesSummary = (summary: SessionSummary): Eligible | undefined => {
+          if (core.accessor.get(ISessionManager).isEphemeral(summary.id)) return undefined;
           if (raw.include_seats !== true && isDelegationSeatSession(summary)) return undefined;
           if (!sessionMatchesPrivacy(summary.private, raw)) return undefined;
           const cwd = summary.cwd ?? roots.get(summary.workspaceId) ?? (archivedOnly ? '' : undefined);
@@ -1062,12 +1126,28 @@ export function registerSessionsRoutes(
     const notFound = () => errEnvelope(ErrorCode.SESSION_NOT_FOUND, `session ${sessionId} does not exist`, requestId);
     if (manager.isEphemeral(sessionId)) {
       const handle = manager.get(sessionId);
-      if (handle === undefined) return notFound();
-      const ctx = handle.accessor.get(ISessionContext);
-      const [meta, cursor] = await Promise.all([handle.accessor.get(ISessionMetadata).read(), ephemeralCursor()]);
+      if (handle !== undefined) {
+        const ctx = handle.accessor.get(ISessionContext);
+        const [meta, cursor] = await Promise.all([handle.accessor.get(ISessionMetadata).read(), ephemeralCursor()]);
+        return okEnvelope(toWireSession(
+          { ...meta, workspaceId: ctx.workspaceId }, ctx.cwd,
+          resolveSessionFacts(core, sessionId), cursor?.seq, true, toAttentionCursor(cursor),
+        ), requestId);
+      }
+      const entry = manager.ephemeralEntry?.(sessionId);
+      if (entry === undefined) return notFound();
+      const meta = await readDetachedEphemeralMeta(entry);
+      if (meta === undefined) return notFound();
+      const cwd = meta.cwd ?? (await core.accessor.get(IWorkspaceService).get(entry.workspaceId))?.root ?? '';
+      const [facts, cursor] = await Promise.all([
+        entry.movedToTarget
+          ? resolveSessionBindingFacts(core, sessionId, entry.workspaceId, meta.usage, meta.agents?.[MAIN_AGENT_ID], undefined, { includeAccounting: false, sessionMetadata: meta })
+          : Promise.resolve(resolveSessionFacts(core, sessionId, meta.usage)),
+        ephemeralCursor(),
+      ]);
       return okEnvelope(toWireSession(
-        { ...meta, workspaceId: ctx.workspaceId }, ctx.cwd,
-        resolveSessionFacts(core, sessionId), cursor?.seq, true, toAttentionCursor(cursor),
+        { ...meta, workspaceId: entry.workspaceId }, cwd,
+        facts, cursor?.seq, true, toAttentionCursor(cursor),
       ), requestId);
     }
     const summary = await core.accessor.get(ISessionIndex).get(sessionId);
@@ -1297,7 +1377,7 @@ export function registerSessionsRoutes(
         path: `/sessions/{session_id}/ephemeral/${action}`,
         params: sessionIdParamSchema,
         body: z.object({ worktree: z.enum(['keep', 'remove']).optional() }).optional(),
-        success: { data: action === 'save' ? sessionSchema : z.object({
+        success: { data: action === 'save' ? saveEphemeralSessionResponseSchema : z.object({
           ended: z.literal(true),
           worktree: z.object({ id: z.string(), outcome: z.union([z.literal('kept'), worktreeRemovalOutcomeSchema]) }).optional(),
         }) },
@@ -1326,11 +1406,31 @@ export function registerSessionsRoutes(
             reply.send(okEnvelope({ ended: true, worktree: { id: worktreeId, outcome } }, req.id));
             return;
           }
-          await manager.saveEphemeral(id);
+          const saveStatus = await manager.saveEphemeral(id);
+          const cursor = await broadcaster?.getCursor(id);
+          if (saveStatus === 'queued') {
+            const live = manager.get(id);
+            if (live === undefined) throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `ephemeral session ${id} not found`);
+            const [meta, workspace] = await Promise.all([
+              live.accessor.get(ISessionMetadata).read(),
+              core.accessor.get(IWorkspaceService).get(live.accessor.get(ISessionContext).workspaceId),
+            ]);
+            const ctx = live.accessor.get(ISessionContext);
+            const wire = toWireSession(
+              { ...meta, workspaceId: ctx.workspaceId },
+              workspace?.root ?? meta.cwd ?? '',
+              { ...resolveSessionFacts(core, id), ephemeralSavePending: true },
+              cursor?.seq,
+              true,
+              toAttentionCursor(cursor),
+            );
+            reply.send(okEnvelope({ ...wire, save_status: 'queued' as const }, req.id));
+            return;
+          }
           const summary = await core.accessor.get(ISessionIndex).get(id);
           if (summary === undefined) throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `saved session ${id} not found`);
-          const cursor = await broadcaster?.getCursor(id);
-          reply.send(okEnvelope(toWireSession(summary, summary.cwd ?? '', resolveSessionFacts(core, id, summary.usage), cursor?.seq, false, toAttentionCursor(cursor)), req.id));
+          const wire = toWireSession(summary, summary.cwd ?? '', resolveSessionFacts(core, id, summary.usage), cursor?.seq, false, toAttentionCursor(cursor));
+          reply.send(okEnvelope({ ...wire, save_status: 'saved' as const }, req.id));
         } catch (error) {
           sendMappedError(reply, req, error);
         }
@@ -1480,7 +1580,6 @@ export function registerSessionsRoutes(
                   if (source === undefined) throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `session ${parsed.id} does not exist`);
                   const mutation = await source.accessor.get(ISessionHistoryMutationService).acquire();
                   try {
-                    if (body.expected_cursor !== undefined && broadcaster !== undefined) await assertCursor(broadcaster, parsed.id, body.expected_cursor);
                     const entries = await loadMessageHistoryEntries(core, parsed.id);
                     const boundary = resolveForkMessageBoundary(entries, throughMessageId);
                     return await manager.fork({
@@ -1601,10 +1700,52 @@ export function registerSessionsRoutes(
           const body = undoSessionRequestSchema.parse(req.body);
           await withReplyCloseSignal(
             reply,
-            (signal) => withSessionAgent(core, parsed.id, body.agent_id ?? req.query.agent_id, async (agent) => {
+            (signal) => withSessionOperation(core, parsed.id, async (session) => {
               signal.throwIfAborted();
-              await agent.accessor.get(IAgentConversationUndoService).undo(body.count);
-              const history = agent.accessor.get(IAgentContextMemoryService).get();
+              if (session === undefined) throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `session ${parsed.id} does not exist`);
+              const agent = await ensureSessionAgent(core, session, body.agent_id ?? req.query.agent_id);
+              signal.throwIfAborted();
+              const countUndoable = (): { readonly count: number; readonly targetAnchorId?: string } => {
+                const messages = agent.accessor.get(IAgentContextMemoryService).get();
+                let boundary = 0;
+                for (let index = messages.length - 1; index >= 0; index -= 1) {
+                  const message = messages[index]!;
+                  if (message.origin?.kind === 'compaction_summary' || message.inheritedSeed === true) {
+                    boundary = index + 1;
+                    break;
+                  }
+                }
+                const undoable = messages.slice(boundary).filter(isUndoAnchor);
+                return {
+                  count: undoable.length,
+                  targetAnchorId: undoable.length >= body.count ? undoable[undoable.length - body.count]?.id : undefined,
+                };
+              };
+              const history = await withTargetAgentRewriteGate(session, agent.id, async () => {
+                const before = countUndoable();
+                if (before.count < body.count) {
+                  throw new Error2(ErrorCodes.SESSION_UNDO_UNAVAILABLE, 'Not enough undoable turns');
+                }
+                const quiesced = await quiesceTargetAgentForHistoryMutation(session, agent, {
+                  reason: 'Stopped for conversation undo',
+                });
+                try {
+                  const after = countUndoable();
+                  if (after.count < body.count || (before.targetAnchorId !== undefined && after.targetAnchorId !== before.targetAnchorId)) {
+                    throw new Error2(ErrorCodes.SESSION_UNDO_UNAVAILABLE, 'Undo boundary changed before undo could commit');
+                  }
+                  await agent.accessor.get(IAgentConversationUndoService).undo(body.count, quiesced.lease);
+                  if (broadcaster !== undefined) {
+                    const cursor = await broadcaster.getCursor(parsed.id);
+                    recordAgentStructuralMutation(core, parsed.id, agent.id, cursor);
+                  }
+                  quiesced.release({ evaluateGoalScheduling: true });
+                  return agent.accessor.get(IAgentContextMemoryService).get();
+                } catch (error) {
+                  quiesced.release({ evaluateGoalScheduling: true });
+                  throw error;
+                }
+              });
               requestLog(req)?.info({ session_id: parsed.id, action: 'undo' }, 'session action completed');
               const [summary, status] = await Promise.all([
                 core.accessor.get(ISessionIndex).get(parsed.id),
@@ -2243,6 +2384,8 @@ export function toWireSession(
     archived: fields.archived,
     private: fields.private,
     ephemeral: ephemeral || undefined,
+    ephemeral_save_pending: (ephemeral && facts.ephemeralSavePending === true) || undefined,
+    ephemeral_save_error: (ephemeral && facts.ephemeralSaveError) || undefined,
     last_prompt: fields.lastPrompt,
     metadata: buildWireMetadata(fields.custom, cwd),
     worktree: fields.worktree === undefined ? undefined : {
@@ -2281,6 +2424,8 @@ export interface SessionFacts {
   /** False when no live handle exists (cold session); live warm sessions
    *  always report their own outcome, never the persisted fallback. */
   readonly live?: boolean;
+  readonly ephemeralSavePending?: boolean;
+  readonly ephemeralSaveError?: string;
 }
 
 const COLD_SESSION_CACHE_TTL_MS = 10_000;
@@ -2804,6 +2949,9 @@ export function resolveSessionFacts(
   sessionId: string,
   persistedUsage?: SessionUsageSummary,
 ): SessionFacts {
+  const manager = core.accessor.get(ISessionManager);
+  const ephemeralSavePending = manager.isEphemeralSavePending?.(sessionId) === true || undefined;
+  const ephemeralSaveError = manager.ephemeralSaveError?.(sessionId);
   const handle = getLiveSessionById(core.accessor, sessionId);
   if (handle === undefined) {
     return {
@@ -2820,6 +2968,8 @@ export function resolveSessionFacts(
               sessionId,
             ),
       live: false,
+      ephemeralSavePending,
+      ephemeralSaveError,
     };
   }
   const agents = handle.accessor.get(IAgentLifecycleService).list();
@@ -2871,6 +3021,8 @@ export function resolveSessionFacts(
     },
     usageError: usage.error,
     live: true,
+    ephemeralSavePending,
+    ephemeralSaveError,
   };
 }
 
@@ -3158,7 +3310,6 @@ function mapSessionError(req: { id: string }, err: unknown): SessionErrorEnvelop
         return errEnvelope(ErrorCode.SESSION_NOT_FOUND, err.message, requestId, err.stack);
       case ErrorCodes.SESSION_TITLE_GENERATION_FAILED:
         return errEnvelope(ErrorCode.SESSION_TITLE_UNAVAILABLE, err.message, requestId);
-      case 'session.fork_active_turn':
       case ErrorCodes.SESSION_BUSY:
         return {
           code: ErrorCode.SESSION_BUSY,

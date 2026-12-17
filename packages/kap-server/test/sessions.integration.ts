@@ -37,6 +37,7 @@ import {
   ISessionActivityView,
   ISessionIndex,
   ISessionIndexMirror,
+  ISessionInteractionService,
   ISessionAgentProfileCatalog,
   ISessionManager,
   ISessionMetadata,
@@ -56,6 +57,7 @@ import {
 } from '@kiki/agent-core-v2';
 import { Event, type IWaitUntil } from '@kiki/agent-core-v2/_base/event';
 import { TurnStarted } from '@kiki/agent-core-v2/agent/loop/turnEvents';
+import { SessionMetaUpdated } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetaEvents';
 import { AgentLifecycleService } from '@kiki/agent-core-v2/session/agentLifecycle/agentLifecycleService';
 import { sessionWarningsResponseSchema } from '@kiki/agent-core-v2/app/sessionLegacy/sessionProtocol';
 import { encodeLegacyWorkDirKey, encodeWorkDirKey } from '@kiki/agent-core-v2/_base/utils/workdir-slug';
@@ -418,6 +420,9 @@ describe('server-v2 /api/sessions (shared host partition)', () => {
     expect((await getJson<{ status: string }>(`/api/sessions/${id}/goal`)).body.data.status).toBe('paused');
     await postJson(`/api/sessions/${id}/profile`, { agent_config: { goal_control: 'cancel' } });
     expect((await getJson(`/api/sessions/${id}/goal`)).body.data).toBeNull();
+    expect((await postJson(`/api/sessions/${id}/profile`, { agent_config: { goal_objective: 'complete via profile' } })).body.code).toBe(0);
+    expect((await postJson(`/api/sessions/${id}/profile`, { agent_config: { goal_control: 'complete' } })).body.code).toBe(0);
+    expect((await getJson(`/api/sessions/${id}/goal`)).body.data).toBeNull();
   });
 
   it('resumes blocked and paused goals with single continuations via Web profile', async () => {
@@ -460,11 +465,17 @@ describe('server-v2 /api/sessions (shared host partition)', () => {
     await closeSessionById(server.core.accessor, id);
     const coldUndo = await postJson<{ messages: unknown }>(`/api/sessions/${id}:undo`, { count: 1 });
     expect(coldUndo.body.code).toBe(40911);
-    expect(coldUndo.body.msg).toMatch(/nothing to undo/i);
+    expect(coldUndo.body.msg).toMatch(/not enough undoable turns|nothing to undo/i);
 
     const busyCreated = await postJson<SessionWire>('/api/sessions', { metadata: { cwd } });
     const busySession = getLiveSessionById(server.core.accessor, busyCreated.body.data.id)!;
     const busyAgent = await busySession.accessor.get(IAgentLifecycleService).create({ agentId: MAIN_AGENT_ID });
+    busyAgent.accessor.get(IAgentContextMemoryService).append({
+      role: 'user',
+      origin: { kind: 'user' },
+      content: [{ type: 'text', text: 'undoable busy turn' }],
+      toolCalls: [],
+    });
     const undoSpy = vi.spyOn(busyAgent.accessor.get(IAgentConversationUndoService), 'undo').mockRejectedValue(new Error2(ErrorCodes.SESSION_BUSY, 'session is busy'));
     try {
       expect((await postJson(`/api/sessions/${busyCreated.body.data.id}:undo`, { count: 1 })).body.code).toBe(40901);
@@ -1906,17 +1917,17 @@ describe('server-v2 /api/sessions', () => {
 
     const page1 = await getJson<PageWire>('/api/sessions?page_size=3');
     expect(page1.body.code).toBe(0);
-    expect(page1.body.data.items.map((s) => s.id)).toEqual(ids.slice(4).reverse());
+    expect(page1.body.data.items.map((s) => s.id)).toEqual(ids.slice(4).toReversed());
     expect(page1.body.data.has_more).toBe(true);
 
-    const cursor1 = page1.body.data.items[page1.body.data.items.length - 1]!.id;
+    const cursor1 = page1.body.data.items.at(-1)!.id;
     const page2 = await getJson<PageWire>(
       `/api/sessions?page_size=3&before_id=${encodeURIComponent(cursor1)}`,
     );
-    expect(page2.body.data.items.map((s) => s.id)).toEqual(ids.slice(1, 4).reverse());
+    expect(page2.body.data.items.map((s) => s.id)).toEqual(ids.slice(1, 4).toReversed());
     expect(page2.body.data.has_more).toBe(true);
 
-    const cursor2 = page2.body.data.items[page2.body.data.items.length - 1]!.id;
+    const cursor2 = page2.body.data.items.at(-1)!.id;
     const page3 = await getJson<PageWire>(
       `/api/sessions?page_size=3&before_id=${encodeURIComponent(cursor2)}`,
     );
@@ -2957,6 +2968,378 @@ describe('server-v2 /api/sessions', () => {
       expect(indexed.body.code).toBe(0);
       expect(indexed.body.data.items.map((item) => item.session_id)).toContain(id);
     }, { timeout: 10_000, interval: 250 });
+  });
+
+  it('queues saving a busy temporary session and saves it automatically when idle', async () => {
+    const created = await postJson<SessionWire>('/api/sessions', {
+      metadata: { cwd: home }, ephemeral: true, title: 'busy-ephemeral-save',
+    });
+    expect(created.body.code).toBe(0);
+    const { id, workspace_id: workspaceId } = created.body.data;
+    const manager = server!.core.accessor.get(ISessionManager);
+    const handle = manager.get(id)!;
+    const interactions = handle.accessor.get(ISessionInteractionService);
+    const pending = interactions.enqueue({ kind: 'question', payload: { questions: [] } });
+
+    const queued = await postJson<SessionWire & { save_status?: string; ephemeral_save_pending?: boolean }>(
+      `/api/sessions/${id}/ephemeral/save`,
+      {},
+    );
+    expect(queued.body.code, JSON.stringify(queued.body)).toBe(0);
+    expect(queued.body.data.save_status).toBe('queued');
+    expect(queued.body.data.ephemeral).toBe(true);
+    expect(queued.body.data.ephemeral_save_pending).toBe(true);
+    expect(manager.isEphemeral(id)).toBe(true);
+    expect(manager.isEphemeralSavePending?.(id)).toBe(true);
+
+    interactions.respond(pending.id, { cancelled: true, reason: 'user' });
+    await vi.waitFor(async () => {
+      expect(manager.isEphemeral(id)).toBe(false);
+      expect(manager.isEphemeralSavePending?.(id)).toBe(false);
+      expect((await stat(join(home!, 'sessions', workspaceId, id))).isDirectory()).toBe(true);
+    }, { timeout: 10_000 });
+    expect((await getJson<PageWire>('/api/sessions')).body.data.items.map((item) => item.id)).toContain(id);
+  });
+
+  it('does not delete a promoted temporary session when manager.close races during deferred auto-save', async () => {
+    const created = await postJson<SessionWire>('/api/sessions', {
+      metadata: { cwd: home }, ephemeral: true, title: 'busy-ephemeral-close-race',
+    });
+    expect(created.body.code).toBe(0);
+    const { id, workspace_id: workspaceId } = created.body.data;
+    const manager = server!.core.accessor.get(ISessionManager);
+    const handle = manager.get(id)!;
+    const interactions = handle.accessor.get(ISessionInteractionService);
+    const pending = interactions.enqueue({ kind: 'question', payload: { questions: [] } });
+
+    const queued = await postJson<SessionWire & { save_status?: string }>(`/api/sessions/${id}/ephemeral/save`, {});
+    expect(queued.body.code).toBe(0);
+    expect(queued.body.data.save_status).toBe('queued');
+
+    let racingClose: Promise<void> | undefined;
+    const sub = manager.onWillCloseSession?.((event) => {
+      if (event.sessionId === id && racingClose === undefined) {
+        racingClose = manager.close(id);
+      }
+    });
+    try {
+      interactions.respond(pending.id, { cancelled: true, reason: 'user' });
+      await vi.waitFor(async () => {
+        expect(manager.isEphemeral(id)).toBe(false);
+        expect(racingClose).toBeDefined();
+      }, { timeout: 10_000 });
+      await racingClose;
+      expect((await stat(join(home!, 'sessions', workspaceId, id))).isDirectory()).toBe(true);
+      const fetched = await getJson<SessionWire>(`/api/sessions/${id}`);
+      expect(fetched.status).toBe(200);
+      expect(fetched.body.code).toBe(0);
+      expect(fetched.body.data.id).toBe(id);
+    } finally {
+      sub?.dispose();
+    }
+  });
+
+  it('retains save protection, exposes error, and allows retry when deferred save moveDirectory fails once', async () => {
+    const created = await postJson<SessionWire>('/api/sessions', {
+      metadata: { cwd: home }, ephemeral: true, title: 'ephemeral-save-retry',
+    });
+    expect(created.body.code).toBe(0);
+    const { id, workspace_id: workspaceId } = created.body.data;
+    const manager = server!.core.accessor.get(ISessionManager);
+    const handle = manager.get(id)!;
+    const interactions = handle.accessor.get(ISessionInteractionService);
+    const pending = interactions.enqueue({ kind: 'question', payload: { questions: [] } });
+
+    const queued = await postJson<SessionWire & { save_status?: string }>(`/api/sessions/${id}/ephemeral/save`, {});
+    expect(queued.body.code).toBe(0);
+    expect(queued.body.data.save_status).toBe('queued');
+
+    const storage = server!.core.accessor.get(IFileSystemStorageService);
+    const moveSpy = vi.spyOn(storage, 'moveDirectory').mockRejectedValueOnce(new Error('EPERM: simulated transient lock'));
+    try {
+      interactions.respond(pending.id, { cancelled: true, reason: 'user' });
+      await vi.waitFor(() => {
+        expect(manager.ephemeralSaveError?.(id)).toContain('EPERM: simulated transient lock');
+      }, { timeout: 10_000 });
+      expect(manager.isEphemeral(id)).toBe(true);
+      expect(manager.isEphemeralSavePending?.(id)).toBe(false);
+      const inspected = await getJson<SessionWire & { ephemeral_save_error?: string }>(`/api/sessions/${id}`);
+      expect(inspected.body.code).toBe(0);
+      expect(inspected.body.data.ephemeral).toBe(true);
+      expect(inspected.body.data.ephemeral_save_error).toContain('EPERM: simulated transient lock');
+
+      const retried = await postJson<SessionWire & { save_status?: string }>(`/api/sessions/${id}/ephemeral/save`, {});
+      expect(retried.body.code, JSON.stringify(retried.body)).toBe(0);
+      expect(retried.body.data.save_status).toBe('saved');
+      expect(manager.isEphemeral(id)).toBe(false);
+      expect((await stat(join(home!, 'sessions', workspaceId, id))).isDirectory()).toBe(true);
+    } finally {
+      moveSpy.mockRestore();
+    }
+
+    const createdForClose = await postJson<SessionWire>('/api/sessions', {
+      metadata: { cwd: home }, ephemeral: true, title: 'ephemeral-save-close-protected',
+    });
+    const closeId = createdForClose.body.data.id;
+    const closeWs = createdForClose.body.data.workspace_id;
+    const closeHandle = manager.get(closeId)!;
+    const closeInteraction = closeHandle.accessor.get(ISessionInteractionService).enqueue({ kind: 'question', payload: { questions: [] } });
+    expect((await postJson(`/api/sessions/${closeId}/ephemeral/save`, {})).body.code).toBe(0);
+    const failOnceForClose = vi.spyOn(storage, 'moveDirectory').mockRejectedValueOnce(new Error('EPERM: lock before close'));
+    try {
+      closeHandle.accessor.get(ISessionInteractionService).respond(closeInteraction.id, { cancelled: true, reason: 'user' });
+      await vi.waitFor(() => {
+        expect(manager.ephemeralSaveError?.(closeId)).toContain('EPERM: lock before close');
+      }, { timeout: 10_000 });
+      await manager.close(closeId);
+      expect(manager.isEphemeral(closeId)).toBe(false);
+      expect((await stat(join(home!, 'sessions', closeWs, closeId))).isDirectory()).toBe(true);
+      expect((await getJson<SessionWire>(`/api/sessions/${closeId}`)).body.code).toBe(0);
+    } finally {
+      failOnceForClose.mockRestore();
+    }
+  });
+
+  it('F3a: keeps single moved directory and closes stale ephemeral handle across post-move save failure, resync, retry, and profile edit', async () => {
+    const created = await postJson<SessionWire>('/api/sessions', {
+      metadata: { cwd: home }, ephemeral: true, title: 'f3a-initial-title',
+    });
+    expect(created.body.code).toBe(0);
+    const { id, workspace_id: workspaceId } = created.body.data;
+    const manager = server!.core.accessor.get(ISessionManager);
+    const handle = manager.get(id)!;
+    const agents = handle.accessor.get(IAgentLifecycleService);
+    const main = agents.get(MAIN_AGENT_ID) ?? await agents.create({ agentId: MAIN_AGENT_ID });
+    main.accessor.get(IAgentContextMemoryService).append({
+      role: 'user',
+      origin: { kind: 'user' },
+      content: [{ type: 'text', text: 'f3a real conversation turn' }],
+      toolCalls: [],
+    });
+    await main.accessor.get(IWireService).flush();
+    const appendLog = server!.core.accessor.get(IAppendLogStore);
+
+    const interactions = handle.accessor.get(ISessionInteractionService);
+    const pending = interactions.enqueue({ kind: 'question', payload: { questions: [] } });
+    const queued = await postJson<SessionWire & { save_status?: string; ephemeral_save_pending?: boolean }>(
+      `/api/sessions/${id}/ephemeral/save`,
+      {},
+    );
+    expect(queued.body.code).toBe(0);
+    expect(queued.body.data.save_status).toBe('queued');
+    expect(queued.body.data.ephemeral_save_pending).toBe(true);
+
+    const origFlush = appendLog.flush.bind(appendLog);
+    let failedOnce = false;
+    const flushSpy = vi.spyOn(appendLog, 'flush').mockImplementation(async (scope?: string, key?: string) => {
+      if (!failedOnce && scope === '' && key === 'session_index.jsonl') {
+        failedOnce = true;
+        throw new Error('simulated post-move session_index flush failure');
+      }
+      return origFlush(scope as never, key as never);
+    });
+    try {
+      interactions.respond(pending.id, { cancelled: true, reason: 'user' });
+      await vi.waitFor(() => {
+        expect(manager.ephemeralSaveError?.(id)).toContain('simulated post-move session_index flush failure');
+      }, { timeout: 10_000 });
+      expect(manager.isEphemeral(id)).toBe(true);
+      expect(manager.isEphemeralSavePending?.(id)).toBe(false);
+      await expect(stat(join(home!, 'ephemeral', workspaceId, id))).rejects.toMatchObject({ code: 'ENOENT' });
+      expect((await stat(join(home!, 'sessions', workspaceId, id))).isDirectory()).toBe(true);
+
+      const duringFailure = await getJson<SessionWire & { ephemeral_save_error?: string }>(`/api/sessions/${id}`);
+      expect(duringFailure.status).toBe(200);
+      expect(duringFailure.body.code).toBe(0);
+      expect(duringFailure.body.data.ephemeral).toBe(true);
+      expect(duringFailure.body.data.ephemeral_save_error).toContain('simulated post-move session_index flush failure');
+
+      const resyncedHandle = await manager.resume(id);
+      if (resyncedHandle !== undefined) {
+        expect(resyncedHandle.accessor.get(ISessionContext).metaScope).toBe(`sessions/${workspaceId}/${id}`);
+        expect(resyncedHandle.accessor.get(ISessionContext).ephemeral).toBe(true);
+        await vi.waitFor(() => {
+          expect(resyncedHandle.accessor.get(ISessionActivityView).state().busy).toBe(false);
+        }, { timeout: 5_000 });
+      }
+      await expect(stat(join(home!, 'ephemeral', workspaceId, id))).rejects.toMatchObject({ code: 'ENOENT' });
+
+      const retried = await postJson<SessionWire & { save_status?: string }>(`/api/sessions/${id}/ephemeral/save`, {});
+      expect(retried.body.code, JSON.stringify(retried.body)).toBe(0);
+      expect(retried.body.data.save_status).toBe('saved');
+      expect(manager.isEphemeral(id)).toBe(false);
+      expect(manager.get(id)).toBeUndefined();
+
+      const patched = await postJson<SessionWire>(`/api/sessions/${id}/profile`, {
+        title: 'saved title after retry',
+      });
+      expect(patched.body.code, JSON.stringify(patched.body)).toBe(0);
+      expect(patched.body.data.title).toBe('saved title after retry');
+      expect(patched.body.data.ephemeral).toBeUndefined();
+
+      const durableHandle = await manager.resume(id);
+      expect(durableHandle).toBeDefined();
+      expect(durableHandle!.accessor.get(ISessionContext).ephemeral).toBe(false);
+      expect(durableHandle!.accessor.get(ISessionContext).metaScope).toBe(`sessions/${workspaceId}/${id}`);
+      expect(
+        durableHandle!.accessor.get(IAgentLifecycleService).get(MAIN_AGENT_ID)
+          ?.accessor.get(IAgentContextMemoryService).get()
+          .some((m) => m.content.some((p) => p.type === 'text' && p.text === 'f3a real conversation turn')),
+      ).toBe(true);
+      await durableHandle!.accessor.get(ISessionMetadata).drain();
+      await manager.close(id);
+
+      await expect(stat(join(home!, 'ephemeral', workspaceId, id))).rejects.toMatchObject({ code: 'ENOENT' });
+      const diskState = JSON.parse(await readFile(join(home!, 'sessions', workspaceId, id, 'state.json'), 'utf8')) as { title?: string };
+      expect(diskState.title).toBe('saved title after retry');
+      const coldRead = await getJson<SessionWire>(`/api/sessions/${id}`);
+      expect(coldRead.status).toBe(200);
+      expect(coldRead.body.code).toBe(0);
+      expect(coldRead.body.data.ephemeral).toBeUndefined();
+      expect(coldRead.body.data.title).toBe('saved title after retry');
+    } finally {
+      flushSpy.mockRestore();
+    }
+  });
+
+  it('F3b: keeps GET /sessions/:id, cold snapshots, and ephemeral list consistent after post-move publish failure with no live handle', async () => {
+    const created = await postJson<SessionWire>('/api/sessions', {
+      metadata: { cwd: home }, ephemeral: true, title: 'f3b-cold-ephemeral-consistency',
+    });
+    expect(created.body.code).toBe(0);
+    const { id, workspace_id: workspaceId } = created.body.data;
+    const manager = server!.core.accessor.get(ISessionManager);
+    const handle = manager.get(id)!;
+    const agents = handle.accessor.get(IAgentLifecycleService);
+    if (agents.get(MAIN_AGENT_ID) === undefined) {
+      await agents.create({ agentId: MAIN_AGENT_ID });
+    }
+    await vi.waitFor(() => {
+      expect(handle.accessor.get(ISessionActivityView).state().busy).toBe(false);
+    }, { timeout: 5_000 });
+
+    const storage = server!.core.accessor.get(IFileSystemStorageService);
+    const moveSpy = vi.spyOn(storage, 'moveDirectory');
+    const appendLog = server!.core.accessor.get(IAppendLogStore);
+    const origFlush = appendLog.flush.bind(appendLog);
+    let failedOnce = false;
+    const flushSpy = vi.spyOn(appendLog, 'flush').mockImplementation(async (scope?: string, key?: string) => {
+      if (!failedOnce && scope === '' && key === 'session_index.jsonl') {
+        failedOnce = true;
+        throw new Error('simulated f3b post-move index flush failure');
+      }
+      return origFlush(scope as never, key as never);
+    });
+    try {
+      const failed = await postJson<unknown>(`/api/sessions/${id}/ephemeral/save`, {});
+      expect(failed.body.code).not.toBe(0);
+      expect(moveSpy).toHaveBeenCalledTimes(1);
+      expect(manager.get(id)).toBeUndefined();
+      expect(manager.isEphemeral(id)).toBe(true);
+      expect(manager.isEphemeralSavePending?.(id)).toBe(false);
+      expect(manager.ephemeralSaveError?.(id)).toContain('simulated f3b post-move index flush failure');
+
+      const getRes = await getJson<SessionWire & { ephemeral_save_pending?: boolean; ephemeral_save_error?: string }>(`/api/sessions/${id}`);
+      expect(getRes.status).toBe(200);
+      expect(getRes.body.code).toBe(0);
+      expect(getRes.body.data.ephemeral).toBe(true);
+      expect(getRes.body.data.ephemeral_save_pending).toBeUndefined();
+      expect(getRes.body.data.ephemeral_save_error).toContain('simulated f3b post-move index flush failure');
+
+      const coldSnap = await getJson<{ session: SessionWire & { ephemeral_save_pending?: boolean; ephemeral_save_error?: string } }>(
+        `/api/sessions/${id}/snapshot`,
+      );
+      expect(coldSnap.status).toBe(200);
+      expect(coldSnap.body.code).toBe(0);
+      expect(coldSnap.body.data.session.ephemeral).toBe(true);
+      expect(coldSnap.body.data.session.ephemeral_save_pending).toBeUndefined();
+      expect(coldSnap.body.data.session.ephemeral_save_error).toContain('simulated f3b post-move index flush failure');
+
+      const browseSnap = await getJson<{ session: SessionWire & { ephemeral_save_pending?: boolean; ephemeral_save_error?: string } }>(
+        `/api/klient/session-view/${id}/snapshot`,
+      );
+      expect(browseSnap.status).toBe(200);
+      expect(browseSnap.body.code).toBe(0);
+      expect(browseSnap.body.data.session.ephemeral).toBe(true);
+      expect(browseSnap.body.data.session.ephemeral_save_pending).toBeUndefined();
+      expect(browseSnap.body.data.session.ephemeral_save_error).toContain('simulated f3b post-move index flush failure');
+
+      const ephList = await getJson<{ items: (SessionWire & { ephemeral_save_error?: string })[] }>('/api/sessions/ephemeral');
+      expect(ephList.body.code).toBe(0);
+      const listed = ephList.body.data.items.find((item) => item.id === id);
+      expect(listed).toBeDefined();
+      expect(listed?.ephemeral).toBe(true);
+      expect(listed?.ephemeral_save_error).toContain('simulated f3b post-move index flush failure');
+
+      const durableList = await getJson<PageWire>('/api/sessions');
+      expect(durableList.body.code).toBe(0);
+      expect(durableList.body.data.items.map((item) => item.id)).not.toContain(id);
+
+      const retried = await postJson<SessionWire & { save_status?: string }>(`/api/sessions/${id}/ephemeral/save`, {});
+      expect(retried.body.code, JSON.stringify(retried.body)).toBe(0);
+      expect(retried.body.data.save_status).toBe('saved');
+      expect(moveSpy).toHaveBeenCalledTimes(1);
+      expect(manager.isEphemeral(id)).toBe(false);
+      const afterRetry = await getJson<SessionWire & { ephemeral_save_error?: string }>(`/api/sessions/${id}`);
+      expect(afterRetry.body.code).toBe(0);
+      expect(afterRetry.body.data.ephemeral).toBeUndefined();
+      expect(afterRetry.body.data.ephemeral_save_error).toBeUndefined();
+      expect((await stat(join(home!, 'sessions', workspaceId, id))).isDirectory()).toBe(true);
+    } finally {
+      flushSpy.mockRestore();
+      moveSpy.mockRestore();
+    }
+  });
+
+  it('F3c: exits pending state, publishes error, protects directory, and allows retry when pre-move ISessionMetadata.drain fails', async () => {
+    const created = await postJson<SessionWire>('/api/sessions', {
+      metadata: { cwd: home }, ephemeral: true, title: 'f3c-drain-failure',
+    });
+    expect(created.body.code).toBe(0);
+    const { id, workspace_id: workspaceId } = created.body.data;
+    const manager = server!.core.accessor.get(ISessionManager);
+    const handle = manager.get(id)!;
+    const metadata = handle.accessor.get(ISessionMetadata);
+    const metaUpdates: Array<{ ephemeral?: boolean; ephemeralSavePending?: boolean; ephemeralSaveError?: string | null }> = [];
+    const sub = server!.core.accessor.get(IEventService).subscribe((event) => {
+      if (event instanceof SessionMetaUpdated && event.payload.sessionId === id && event.payload.patch !== undefined) {
+        metaUpdates.push({
+          ephemeral: event.payload.patch.ephemeral,
+          ephemeralSavePending: event.payload.patch.ephemeralSavePending,
+          ephemeralSaveError: event.payload.patch.ephemeralSaveError,
+        });
+      }
+    });
+    const drainSpy = vi.spyOn(metadata, 'drain').mockRejectedValueOnce(new Error('simulated metadata drain failure'));
+    try {
+      const failed = await postJson<unknown>(`/api/sessions/${id}/ephemeral/save`, {});
+      expect(failed.body.code).not.toBe(0);
+      expect(manager.isEphemeral(id)).toBe(true);
+      expect(manager.isEphemeralSavePending?.(id)).toBe(false);
+      expect(manager.ephemeralSaveError?.(id)).toContain('simulated metadata drain failure');
+      expect(metaUpdates).toContainEqual({
+        ephemeral: true,
+        ephemeralSavePending: false,
+        ephemeralSaveError: 'simulated metadata drain failure',
+      });
+      expect((await stat(join(home!, 'ephemeral', workspaceId, id))).isDirectory()).toBe(true);
+
+      const inspected = await getJson<SessionWire & { ephemeral_save_pending?: boolean; ephemeral_save_error?: string }>(`/api/sessions/${id}`);
+      expect(inspected.body.code).toBe(0);
+      expect(inspected.body.data.ephemeral).toBe(true);
+      expect(inspected.body.data.ephemeral_save_pending).toBeUndefined();
+      expect(inspected.body.data.ephemeral_save_error).toContain('simulated metadata drain failure');
+
+      const retried = await postJson<SessionWire & { save_status?: string }>(`/api/sessions/${id}/ephemeral/save`, {});
+      expect(retried.body.code, JSON.stringify(retried.body)).toBe(0);
+      expect(retried.body.data.save_status).toBe('saved');
+      expect(manager.isEphemeral(id)).toBe(false);
+      expect((await stat(join(home!, 'sessions', workspaceId, id))).isDirectory()).toBe(true);
+      await expect(stat(join(home!, 'ephemeral', workspaceId, id))).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      await sub.dispose();
+      drainSpy.mockRestore();
+    }
   });
 
   it('counts ended temporary usage without publishing its title or session id', async () => {

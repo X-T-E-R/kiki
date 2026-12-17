@@ -82,7 +82,7 @@ import { ComposerHeader } from '../ComposerHeader';
 import { useInteractionTray } from './useInteractionTray';
 import { useConversationQueue } from './useConversationQueue';
 import { useQueueEditState } from './useQueueEditor';
-import { isSessionRewriteBusy, useMessageRewrites } from './useMessageRewrites';
+import { useMessageRewrites } from './useMessageRewrites';
 import { useComposerWorking } from '../composerWorking';
 import type { ContextMeterUsage } from '../ContextMeter';
 import { InteractionPlacementContext } from '../Interactions';
@@ -1885,9 +1885,8 @@ function ChildAgentWorkspace({
     () => timelineBlocks === agentBlocks ? agentState : { ...agentState, blocks: timelineBlocks },
     [agentState, agentBlocks, timelineBlocks],
   );
-  const sessionRewriteBusy = isSessionRewriteBusy(sessionState);
   const { rowActions, rewriteConfirmDialog, canRewrite, loadMessageEditAttachments } = useMessageRewrites(
-    controller, sessionId, agentId, agentState, branchConversationEnabled, { sessionBusy: sessionRewriteBusy },
+    controller, sessionId, agentId, agentState, branchConversationEnabled,
   );
   const queue = useConversationQueue(target, controller, core, agentState, queueEditor, loadMessageEditAttachments, {
     enabled: branchConversationEnabled, composerBusy: headerBusy, openAgent: navigation.openAgent,

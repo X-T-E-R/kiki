@@ -599,7 +599,7 @@ export function SidebarPersonaSection({
     if (thread.session === undefined) return;
     setRowMenu(null);
     const session = thread.session;
-    const canSetDaily = thread.kind === 'topic' && !session.archived && !session.busy && session.ephemeral !== true;
+    const canSetDaily = thread.kind === 'topic' && !session.archived && session.ephemeral !== true;
     const extraTopEntries: MiniMenuEntry[] = canSetDaily
       ? [{
           key: 'set-daily',

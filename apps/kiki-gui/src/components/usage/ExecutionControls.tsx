@@ -15,7 +15,7 @@
  * cancellation; `failed` shows the server error and lets the user read again.
  */
 
-import { useId, useState } from 'react';
+import { useId } from 'react';
 import { useNavigate } from 'react-router-dom';
 
 import { shortThreadId } from '@kiki/session-core/composer';
@@ -32,9 +32,8 @@ import {
 } from '../../lib/executionControls';
 import type { LiveAgentSnapshot } from '../../lib/liveAgentGovernance';
 import type { SessionNameEntry } from '../../lib/threadTitles';
-import { ConfirmDialog } from '../ConfirmDialog';
 import { FeedbackLine } from '../controls';
-import { DisclosureChevron, Icon } from '../icons';
+import { Icon } from '../icons';
 
 const ROW_BUTTON = 'inline-flex min-h-8 shrink-0 items-center gap-1 rounded-md px-2 text-[12px] leading-4 font-normal text-ink-soft transition-colors duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.05] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-selected-ink disabled:cursor-not-allowed disabled:opacity-50 pointer-coarse:min-h-11 pointer-coarse:px-2.5';
 const RESUME_BUTTON = 'inline-flex min-h-8 shrink-0 items-center gap-1 rounded-md px-2 text-[12px] leading-4 font-normal text-selected-ink transition-colors duration-[var(--kiki-motion-quick)] hover:bg-selected/50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-selected-ink disabled:cursor-not-allowed disabled:opacity-50 pointer-coarse:min-h-11 pointer-coarse:px-2.5';
@@ -146,7 +145,6 @@ export function SessionExecutionActions({
   const pause = useExecutionPause([sessionId]);
   const cancelPause = useExecutionCancelPauseOne(sessionId, state);
   const resume = useExecutionResumeOne(sessionId, state);
-  const [confirming, setConfirming] = useState(false);
   const phase = state.phase;
   const busy = pause.pending || cancelPause.pending || resume.pending || phase === 'pausing' || phase === 'resuming';
   const settling = settlingCount(state);
@@ -168,7 +166,7 @@ export function SessionExecutionActions({
           </span>
         ) : null}
         {phase === 'running' ? (
-          <button type="button" data-execution-action="pause" className={ROW_BUTTON} disabled={busy} onClick={() => { setConfirming(true); }}>
+          <button type="button" data-execution-action="pause" className={ROW_BUTTON} disabled={busy} onClick={() => { pause.reset(); pause.run(); }}>
             <Icon name="hold" size={12} />
             {t('usage.execution.pauseSession')}
           </button>
@@ -203,16 +201,6 @@ export function SessionExecutionActions({
           <FeedbackLine feedback={{ tone: 'error', text: errorText }} />
         </div>
       ) : null}
-      <ConfirmDialog
-        open={confirming}
-        title={t('usage.execution.pauseConfirmTitle')}
-        body={t('usage.execution.pauseConfirmBody')}
-        confirmLabel={t('usage.execution.pauseConfirmAction')}
-        tone="default"
-        busy={pause.pending}
-        onCancel={() => { setConfirming(false); }}
-        onConfirm={() => { setConfirming(false); pause.reset(); pause.run(); }}
-      />
     </>
   );
 }
@@ -232,24 +220,13 @@ export function PauseAllExecutions({ snapshot, states, labelOf }: {
   const sessionIds = liveInventorySessionIds(snapshot.agents);
   const anyAvailable = sessionIds.some((sessionId) => states[sessionId] !== undefined);
   const pause = useExecutionPause(sessionIds);
-  const [confirming, setConfirming] = useState(false);
   if (sessionIds.length === 0 || !anyAvailable) return null;
   return (
     <span className="inline-flex items-center gap-2" data-execution-pause-all>
-      <button type="button" className={PAUSE_ALL_BUTTON} disabled={pause.pending} onClick={() => { setConfirming(true); }}>
+      <button type="button" className={PAUSE_ALL_BUTTON} disabled={pause.pending} onClick={() => { pause.reset(); pause.run(); }}>
         <Icon name="hold" size={12} />
         {t('usage.execution.pauseAll')}
       </button>
-      <ConfirmDialog
-        open={confirming}
-        title={t('usage.execution.pauseAllConfirmTitle')}
-        body={t('usage.execution.pauseAllConfirmBody')}
-        confirmLabel={t('usage.execution.pauseConfirmAction')}
-        tone="default"
-        busy={pause.pending}
-        onCancel={() => { setConfirming(false); }}
-        onConfirm={() => { setConfirming(false); pause.reset(); pause.run(); }}
-      />
       {pause.error !== undefined ? (
         <FeedbackLine feedback={{ tone: 'error', text: executionFailureText(pause.error, 'pause', t, { sessionTitle: (id) => sessionLabelText(labelOf(id)) }) }} />
       ) : null}
@@ -278,7 +255,7 @@ export function ExecutionSessionList({ liveSessionIds, states, onRetryRead, labe
   const held = Object.entries(states)
     .filter((entry): entry is [string, ExecutionControlState] => entry[1] !== undefined && entry[1].phase !== 'running' && !live.has(entry[0]))
     .map(([sessionId]) => sessionId)
-    .sort((a, b) => a.localeCompare(b));
+    .toSorted((a, b) => a.localeCompare(b));
   const rows = [...liveSessionIds.filter((sessionId) => states[sessionId] !== undefined), ...held];
   if (rows.length === 0) return null;
   const phases = rows.map((sessionId) => states[sessionId]!.phase);
@@ -332,10 +309,9 @@ function ExecutionSessionRow({ sessionId, state, label, collapsed, phaseHintShar
   const pause = useExecutionPause([sessionId]);
   const cancelPause = useExecutionCancelPauseOne(sessionId, state);
   const resume = useExecutionResumeOne(sessionId, state);
-  const [confirming, setConfirming] = useState(false);
   const phase = state.phase;
   const busy = pause.pending || cancelPause.pending || resume.pending || phase === 'pausing' || phase === 'resuming';
-  const needsUser = phase !== 'running' || confirming || pause.pending || cancelPause.pending || resume.pending
+  const needsUser = phase !== 'running' || pause.pending || cancelPause.pending || resume.pending
     || pause.error !== undefined || cancelPause.error !== undefined || resume.error !== undefined;
   const settling = settlingCount(state);
   const name = sessionLabelText(label);
@@ -372,7 +348,7 @@ function ExecutionSessionRow({ sessionId, state, label, collapsed, phaseHintShar
         <span className="flex shrink-0 flex-wrap items-center gap-1.5" data-execution-control={sessionId}>
           <PhaseChip state={state} />
           {phase === 'running' ? (
-            <button type="button" data-execution-action="pause" className={ROW_BUTTON} disabled={busy} onClick={() => { setConfirming(true); }}>
+            <button type="button" data-execution-action="pause" className={ROW_BUTTON} disabled={busy} onClick={() => { pause.reset(); pause.run(); }}>
               <Icon name="hold" size={12} />
               {t('usage.execution.pauseSession')}
             </button>
@@ -418,16 +394,6 @@ function ExecutionSessionRow({ sessionId, state, label, collapsed, phaseHintShar
       {cancelPause.error !== undefined ? (
         <FeedbackLine feedback={{ tone: 'error', text: executionFailureText(cancelPause.error, 'cancelPause', t) }} />
       ) : null}
-      <ConfirmDialog
-        open={confirming}
-        title={t('usage.execution.pauseConfirmTitle')}
-        body={t('usage.execution.pauseConfirmBody')}
-        confirmLabel={t('usage.execution.pauseConfirmAction')}
-        tone="default"
-        busy={pause.pending}
-        onCancel={() => { setConfirming(false); }}
-        onConfirm={() => { setConfirming(false); pause.reset(); pause.run(); }}
-      />
     </li>
   );
 }

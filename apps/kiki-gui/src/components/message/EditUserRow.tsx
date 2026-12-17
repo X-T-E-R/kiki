@@ -416,7 +416,6 @@ function UserMessageEditor({
 
   const hasConflict =
     blockText !== baseline.text ||
-    (baseline.tailSignature !== '' && tailSignature !== '' && tailSignature !== baseline.tailSignature) ||
     (cursorMismatchKey !== null && cursorKey(baseline.cursor) === cursorMismatchKey);
 
   const handleConfirmConflict = useCallback(() => {

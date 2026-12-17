@@ -23,7 +23,7 @@ import {
 import { Emitter, type Event, type IWaitUntil } from '#/_base/event';
 import { ScopeActivation, registerScopedService, type ISessionScopeHandle } from '#/_base/di/scope';
 import { LifecycleScope } from '#/app/scopes';
-import { Error2, ErrorCodes } from '#/errors';
+import { Error2, ErrorCodes, isError2 } from '#/errors';
 import { IConfigService } from '#/app/config/config';
 import { IFlagService } from '#/app/flag/flag';
 import { ISessionIndex } from '#/app/sessionIndex/sessionIndex';
@@ -59,6 +59,8 @@ import {
   ISessionManager,
   type AcquireLiveSessionOptions,
   type CreateManagedSessionOptions,
+  type EphemeralSessionEntry,
+  type SaveEphemeralResult,
   type SessionLease,
   type SessionResidencyReport,
   type UnguardedSessionLifecycle,
@@ -150,6 +152,8 @@ export class SessionManager implements ISessionManager {
   readonly onDidDeleteSession = this.didDeleteEmitter.event;
   private readonly didForkEmitter = new Emitter<SessionForkedEvent>();
   readonly onDidForkSession = this.didForkEmitter.event;
+  private readonly didSaveEphemeralEmitter = new Emitter<{ readonly sessionId: string }>();
+  readonly onDidSaveEphemeral = this.didSaveEphemeralEmitter.event;
 
   constructor(
     @IWorkspaceInstanceManager private readonly workspaces: IWorkspaceInstanceManager,
@@ -474,32 +478,85 @@ export class SessionManager implements ISessionManager {
     });
   }
 
+  ephemeralEntry(sessionId: string): EphemeralSessionEntry | undefined {
+    const entry = this.ephemeral.get(sessionId);
+    if (entry === undefined) return undefined;
+    return {
+      sessionId,
+      workspaceId: entry.workspaceId,
+      handle: this.sessions.get(sessionId),
+      movedToTarget: entry.controller.isEphemeralMovedToTarget(sessionId),
+    };
+  }
+
+  listEphemeralEntries(): readonly EphemeralSessionEntry[] {
+    return [...this.ephemeral.entries()].map(([sessionId, entry]) => ({
+      sessionId,
+      workspaceId: entry.workspaceId,
+      handle: this.sessions.get(sessionId),
+      movedToTarget: entry.controller.isEphemeralMovedToTarget(sessionId),
+    }));
+  }
+
   isEphemeral(sessionId: string): boolean {
     return this.ephemeral.has(sessionId);
   }
 
-  async saveEphemeral(sessionId: string): Promise<void> {
-    await this.serializeLifecycle(sessionId, async () => {
+  isEphemeralSavePending(sessionId: string): boolean {
+    return this.ephemeral.get(sessionId)?.controller.isEphemeralSavePending(sessionId) === true;
+  }
+
+  ephemeralSaveError(sessionId: string): string | undefined {
+    return this.ephemeral.get(sessionId)?.controller.ephemeralSaveError(sessionId);
+  }
+
+  async saveEphemeral(sessionId: string): Promise<SaveEphemeralResult> {
+    return this.serializeLifecycle(sessionId, async () => {
       const target = this.ephemeral.get(sessionId);
       if (target === undefined) {
         throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `temporary session ${sessionId} does not exist`);
       }
-      let saved = false;
+      let result: SaveEphemeralResult = 'queued';
       try {
-        await this.runWorkspaceOperation(target.workspaceId, () => target.controller.saveEphemeral(sessionId));
-        saved = true;
+        result = await this.runWorkspaceOperation(target.workspaceId, () => target.controller.saveEphemeral(sessionId));
+        return result;
       } finally {
-        if (saved || !target.controller.hasEphemeralSession(sessionId)) {
+        if (result === 'saved' || !target.controller.hasEphemeralSession(sessionId)) {
           this.ephemeral.delete(sessionId);
+          this.didSaveEphemeralEmitter.fire({ sessionId });
           this.retireControllerIfIdle(target.workspaceId, target.controller);
         }
       }
     });
   }
 
+  private async savePendingEphemeralOnCloseInner(sessionId: string): Promise<void> {
+    const target = this.ephemeral.get(sessionId);
+    if (target === undefined) return;
+    try {
+      await this.runWorkspaceOperation(target.workspaceId, () =>
+        target.controller.saveEphemeral(sessionId, { forceOnClose: true }),
+      );
+    } finally {
+      if (!target.controller.hasEphemeralSession(sessionId)) {
+        this.ephemeral.delete(sessionId);
+        this.didSaveEphemeralEmitter.fire({ sessionId });
+        this.retireControllerIfIdle(target.workspaceId, target.controller);
+      }
+    }
+  }
+
   async close(sessionId: string): Promise<void> {
-    if (this.isEphemeral(sessionId)) return this.delete(sessionId);
     await this.serializeLifecycle(sessionId, async () => {
+      const temporary = this.ephemeral.get(sessionId);
+      if (temporary !== undefined) {
+        if (temporary.controller.isEphemeralSaveProtected(sessionId)) {
+          await this.savePendingEphemeralOnCloseInner(sessionId);
+          return;
+        }
+        await this.deleteInner(sessionId);
+        return;
+      }
       const controller = this.owners.get(sessionId);
       if (controller === undefined) return;
       const workspaceId = this.controllerWorkspaces.get(controller);
@@ -518,10 +575,18 @@ export class SessionManager implements ISessionManager {
       for (const entry of entries) {
         for (const handle of entry.controller.list()) {
           if (this.isEphemeral(handle.id)) {
-            await entry.controller.delete(handle.id, () => {
-              this.ephemeral.delete(handle.id);
-              this.didDeleteEmitter.fire({ sessionId: handle.id });
-            });
+            if (entry.controller.isEphemeralSaveProtected(handle.id)) {
+              await entry.controller.saveEphemeral(handle.id, { forceOnClose: true });
+              if (!entry.controller.hasEphemeralSession(handle.id)) {
+                this.ephemeral.delete(handle.id);
+                this.didSaveEphemeralEmitter.fire({ sessionId: handle.id });
+              }
+            } else {
+              await entry.controller.delete(handle.id, () => {
+                this.ephemeral.delete(handle.id);
+                this.didDeleteEmitter.fire({ sessionId: handle.id });
+              });
+            }
           } else {
             await entry.controller.close(handle.id);
           }
@@ -797,6 +862,7 @@ export class SessionManager implements ISessionManager {
     this.didArchiveEmitter.dispose();
     this.didDeleteEmitter.dispose();
     this.didForkEmitter.dispose();
+    this.didSaveEphemeralEmitter.dispose();
   }
 
   private async isUnstartedSession(sessionId: string): Promise<boolean> {
@@ -1286,6 +1352,13 @@ export class SessionManager implements ISessionManager {
       this.retireEntryIfIdle(workspaceId, entry);
     }));
     subscriptions.add(controller.onDidForkSession((event) => this.didForkEmitter.fire(event)));
+    subscriptions.add(controller.onDidReadyPendingEphemeralSave((sessionId) => {
+      if (this.disposed || !this.isEphemeral(sessionId) || !controller.isEphemeralSavePending(sessionId)) return;
+      void this.saveEphemeral(sessionId).catch((error) => {
+        if (isError2(error) && error.code === ErrorCodes.SESSION_NOT_FOUND) return;
+        onUnexpectedError(error);
+      });
+    }));
     this.controllerEntries.add(entry);
     this.controllerWorkspaces.set(controller, workspaceId);
     this.controllers.set(workspaceId, entry);

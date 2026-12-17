@@ -47,6 +47,8 @@ export interface ContextRebuildResult {
   /** Absent when a finished stage could not be compared. That is not a report of no change. */
   readonly changes?: ContextRebuildChanges;
   readonly outcome: ContextRebuildOutcome;
+  /** True when the manual rebuild was queued to run automatically at the next idle boundary. */
+  readonly queued?: boolean;
   readonly unsupported: readonly ContextRebuildUnsupported[];
   /** The reported binding is what the next model request reads. A failed refresh does not replace it. */
   readonly appliesOn: 'next_request';

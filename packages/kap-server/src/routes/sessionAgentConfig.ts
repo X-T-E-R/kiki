@@ -4,11 +4,11 @@ import {
   Error2,
   IAgentExecutionService,
   IAgentGoalService,
+  IAgentLoopService,
   IAgentPermissionModeService,
   IAgentPlanService,
   IAgentProfileService,
   IEventService,
-  ISessionActivityView,
   ISessionMetadata,
   MAIN_AGENT_ID,
   ProfileError,
@@ -51,7 +51,6 @@ export async function applySessionAgentConfig(
     if (custom?.['room_member_of'] !== undefined) {
       throw new Error2(ErrorCodes.REQUEST_INVALID, 'Room member personas follow their room membership; update the room instead');
     }
-    const activity = session.accessor.get(ISessionActivityView);
     const state = profile.data();
     const previousPersona = state.personaId;
     if (state.driver === 'external') {
@@ -69,20 +68,26 @@ export async function applySessionAgentConfig(
         throw new Error2(ErrorCodes.REQUEST_INVALID, 'Restore the archived persona before selecting it.');
       }
     }
-    const assertIdle = (): void => {
-      if (activity.state().busy) {
-        throw new Error2(ErrorCodes.REQUEST_INVALID, 'Wait for this conversation to become idle before changing its persona.');
-      }
-    };
-    assertIdle();
-    try {
+    const runBind = async (): Promise<void> => {
       await profile.bind({
         persona: agentConfig.persona,
         profile: agentConfig.profile ?? undefined,
         model: agentConfig.model === undefined || agentConfig.model === '' ? undefined : agentConfig.model,
         thinking: requestedThinking === null ? undefined : requestedThinking,
         strictThinking: typeof requestedThinking === 'string',
-      }, assertIdle);
+      });
+    };
+    try {
+      const loop = agent.accessor.get(IAgentLoopService);
+      if (loop.status().state === 'running') {
+        await loop.atStepBoundary(runBind, { preemptForeground: false });
+      } else {
+        const executionService = agent.accessor.get(IAgentExecutionService);
+        if (executionService.status().state !== 'idle') {
+          await executionService.settled();
+        }
+        await runBind();
+      }
     } catch (error) {
       if (error instanceof ProfileError && (error as { code?: unknown }).code !== 'persona.unknown') {
         throw new Error2(ErrorCodes.REQUEST_INVALID, error.message);
@@ -192,7 +197,10 @@ export async function applySessionAgentConfig(
   }
   await applyAgentRuntimeControls(agent, agentConfig);
   if (agentConfig.goal_objective !== undefined) {
-    await agent.accessor.get(IAgentGoalService).createGoal({ objective: agentConfig.goal_objective });
+    await agent.accessor.get(IAgentGoalService).createGoal({
+      objective: agentConfig.goal_objective,
+      replace: agentConfig.goal_replace === true,
+    });
   }
   if (agentConfig.goal_control !== undefined) {
     const goal = agent.accessor.get(IAgentGoalService);
@@ -202,6 +210,9 @@ export async function applySessionAgentConfig(
         break;
       case 'resume':
         await goal.resumeGoal({ continueIfPaused: true, continueIfBlocked: true });
+        break;
+      case 'complete':
+        await goal.completeGoal({}, 'user');
         break;
       case 'cancel':
         await goal.cancelGoal({});

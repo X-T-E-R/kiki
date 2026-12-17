@@ -114,6 +114,9 @@ export const sessionViewCursorAdvancedSignalSchema = /* @__PURE__ */ z.object({
   generation: sessionViewGenerationSchema,
   rosterAgentId: z.string().min(1).optional(),
   title: z.string().optional(),
+  ephemeral: z.boolean().optional(),
+  ephemeralSavePending: z.boolean().optional(),
+  ephemeralSaveError: z.string().nullable().optional(),
 });
 
 export const sessionViewHistoryRewrittenSignalSchema = /* @__PURE__ */ z.object({
@@ -197,6 +200,9 @@ export type SessionViewSignal =
       readonly cursor: SessionCursor;
       readonly rosterAgentId?: string;
       readonly title?: string;
+      readonly ephemeral?: boolean;
+      readonly ephemeralSavePending?: boolean;
+      readonly ephemeralSaveError?: string | null;
     })
   | (SessionViewSignalBase & {
       readonly type: 'historyRewritten';

@@ -118,7 +118,7 @@ export class AgentConversationUndoService
   private async undoNow(turns: number, replacementPrompt?: import('#/agent/prompt/promptService').PromptEnqueuedPayload): Promise<number> {
     let quiescence: IDisposable | undefined;
     try {
-      quiescence = this.loop.tryAcquireQuiescence();
+      quiescence = this.loop.tryAcquireQuiescence({ pendingSteps: 'preserve' });
       if (quiescence === undefined) {
         throw this.busyError('loop');
       }

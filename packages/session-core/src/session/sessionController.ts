@@ -1996,8 +1996,31 @@ export class SessionController {
         return;
       case 'sessionCursorAdvanced':
         this.advanceSessionCursor(signal.cursor);
-        if (signal.title !== undefined && this.shell.session !== undefined) {
-          this.setSessionView(setSessionRecord(this.sessionView(), { ...this.shell.session, title: signal.title }));
+        if (signal.ephemeral !== undefined) {
+          this.setEphemeralHint(signal.ephemeral);
+        }
+        if (
+          this.shell.session !== undefined &&
+          (signal.title !== undefined ||
+            signal.ephemeral !== undefined ||
+            signal.ephemeralSavePending !== undefined ||
+            signal.ephemeralSaveError !== undefined)
+        ) {
+          const nextSession: Session = {
+            ...this.shell.session,
+            ...(signal.title !== undefined ? { title: signal.title } : {}),
+            ...(signal.ephemeral !== undefined ? { ephemeral: signal.ephemeral || undefined } : {}),
+            ...(signal.ephemeralSavePending !== undefined
+              ? { ephemeral_save_pending: signal.ephemeralSavePending || undefined }
+              : {}),
+            ...(signal.ephemeralSaveError !== undefined
+              ? { ephemeral_save_error: signal.ephemeralSaveError ?? undefined }
+              : {}),
+          };
+          this.setSessionView(setSessionRecord(this.sessionView(), nextSession));
+          if (signal.ephemeral === false) {
+            void this.refreshSession();
+          }
         }
         // A roster row this view already holds is re-read for the waking /
         // disposal flags the server stamps on it. An agent it has no row for
@@ -2270,7 +2293,11 @@ export class SessionController {
    * runtime state (in-flight turn, binding), so it spans both records.
    */
   private applyTranscriptShellSnapshot(snapshot: SessionSnapshotResponse): SessionViewState {
-    if (snapshot.session.ephemeral !== undefined) this.setEphemeralHint(snapshot.session.ephemeral);
+    if (snapshot.session.ephemeral !== undefined) {
+      this.setEphemeralHint(snapshot.session.ephemeral);
+    } else if (this.shell.session?.ephemeral === true) {
+      this.setEphemeralHint(false);
+    }
     return { ...applyTranscriptShell(this.sessionId, snapshot, this.sessionView()), snapshotSubagents: this.mergeRosterRows(snapshot) };
   }
 
@@ -2502,14 +2529,13 @@ export class SessionController {
 
   private refreshRewrittenAgent(agentId: string): void {
     const timeline = this.timeline(agentId);
-    timeline.queue.clear();
     timeline.steers = [];
     for (const [key, target] of this.durableSteerReads) {
       if (target.agentId !== agentId) continue;
       this.durableSteerReads.delete(key);
       this.durablePromptReads.delete(key);
     }
-    this.publishProjectedAgent(agentId, this.ensureAgentTranscript(agentId), { retainPendingPrompts: false });
+    this.publishProjectedAgent(agentId, this.ensureAgentTranscript(agentId), { retainPendingPrompts: true });
     this.rewriteTargets.add(agentId);
     if (this.isSuspended) this.resyncDeferredBySuspend = { rewrite: true };
     else void this.resync({ rewrite: true });
@@ -2736,7 +2762,14 @@ export class SessionController {
     const authoritative = options?.authoritative === true;
     const current = this.shell.session;
     if (authoritative || current === undefined || record.updated_at >= current.updated_at) {
-      if (record.ephemeral !== undefined) this.setEphemeralHint(record.ephemeral);
+      if (record.ephemeral !== undefined) {
+        this.setEphemeralHint(record.ephemeral);
+      } else if (
+        authoritative &&
+        (this.persistenceHint === 'temporary' || this.ephemeralHint === true || current?.ephemeral === true)
+      ) {
+        this.setEphemeralHint(false);
+      }
       if (authoritative) {
         this.authoritativePersonaUpdatedAt = record.updated_at;
       }
@@ -5667,7 +5700,8 @@ export class SessionController {
      */
     planGate?: PromptPlanGate;
     goalObjective?: string;
-    goalControl?: 'pause' | 'resume' | 'cancel';
+    goalReplace?: boolean;
+    goalControl?: 'pause' | 'resume' | 'complete' | 'cancel';
     /**
      * Deferred-append timing for this message when it lands in the queue
      * (consumed only when the prompt actually parks; running prompts ignore
@@ -5691,7 +5725,7 @@ export class SessionController {
   }): Promise<PromptSubmitResult> {
     const agentId = input.agentId ?? MAIN_AGENT_ID;
     if (agentId !== MAIN_AGENT_ID && (input.profile !== undefined || input.execution !== undefined ||
-        input.goalControl !== undefined || input.goalObjective !== undefined || input.personaGreetingReply !== undefined)) {
+        input.goalControl !== undefined || input.goalObjective !== undefined || input.goalReplace !== undefined || input.personaGreetingReply !== undefined)) {
       throw new Error('Branch prompts cannot change session profile, executor, goal or persona.');
     }
     // Prompt submission is the durable enqueue boundary. History resync and
@@ -5719,6 +5753,7 @@ export class SessionController {
           input.goalObjective !== undefined && input.goalObjective.trim() !== ''
             ? input.goalObjective.trim()
             : undefined,
+        goal_replace: input.goalReplace,
         goal_control: input.goalControl,
         append_timing: input.appendTiming,
         after_model_switch: input.afterModelSwitch,
@@ -5929,7 +5964,6 @@ export class SessionController {
 
   private readonly messageForks = new Map<string, {
     readonly creationId: string;
-    readonly expectedCursor?: SessionCursor;
   }>();
 
   /**
@@ -5943,14 +5977,12 @@ export class SessionController {
     if (retained === undefined) {
       retained = {
         creationId: randomUuid().toLowerCase(),
-        expectedCursor: this.expectedCursor(),
       };
       this.messageForks.set(key, retained);
     }
     try {
       const fork = await this.client.forkSession(this.sessionId, {
         through_message_id: messageId,
-        expected_cursor: retained.expectedCursor,
         seed,
         creation_id: retained.creationId,
       });

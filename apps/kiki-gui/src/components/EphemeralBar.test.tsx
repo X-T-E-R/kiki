@@ -94,7 +94,7 @@ function click(selector: string): void {
 
 describe('EphemeralBar', () => {
   it('saves into the history and forwards the saved Session receipt to onSaved (S1)', async () => {
-    const savedSession = { ...temp(), ephemeral: undefined } as Session;
+    const savedSession = { ...temp(), ephemeral: undefined, save_status: 'saved' as const };
     client.saveEphemeralSession.mockResolvedValue(savedSession);
     const onSaved = await mount(temp());
     click('[data-ephemeral-save]');
@@ -104,11 +104,45 @@ describe('EphemeralBar', () => {
     expect(toasts).toEqual([{ tone: 'success', text: 'Saved. It now appears in your conversations.' }]);
   });
 
-  it('waits for the running turn before it can save', async () => {
-    await mount(temp(), true);
+  it('allows clicking save while busy and shows pending state when the server queues the save', async () => {
+    const queuedSession = {
+      ...temp(),
+      ephemeral: true,
+      ephemeral_save_pending: true,
+      save_status: 'queued' as const,
+    };
+    client.saveEphemeralSession.mockResolvedValue(queuedSession);
+    const onSaved = await mount(temp(), true);
     const save = document.querySelector<HTMLButtonElement>('[data-ephemeral-save]');
+    expect(save?.disabled).toBe(false);
+    click('[data-ephemeral-save]');
+    await flush();
+    expect(client.saveEphemeralSession).toHaveBeenCalledWith('s-temp');
+    expect(onSaved).toHaveBeenCalledExactlyOnceWith(queuedSession);
     expect(save?.disabled).toBe(true);
-    expect(save?.title).toBe('Saving is available once the current turn finishes.');
+    expect(save?.getAttribute('data-ephemeral-save-pending')).toBe('true');
+    expect(save?.textContent).toBe('Saving when idle');
+    expect(toasts).toEqual([{ tone: 'info', text: 'Save queued. It will be saved automatically once current work finishes.' }]);
+  });
+
+  it('unlocks save for retry and reports an error toast when deferred save fails', async () => {
+    const failedSession = {
+      ...temp(),
+      ephemeral: true,
+      ephemeral_save_pending: false,
+      ephemeral_save_error: 'EPERM: directory busy',
+    };
+    const savedSession = { ...temp(), ephemeral: undefined, save_status: 'saved' as const };
+    client.saveEphemeralSession.mockResolvedValue(savedSession);
+    const onSaved = await mount(failedSession, false);
+    const save = document.querySelector<HTMLButtonElement>('[data-ephemeral-save]');
+    expect(save?.disabled).toBe(false);
+    expect(save?.textContent).toBe('Save as conversation');
+    expect(toasts).toEqual([{ tone: 'error', text: 'Could not save the conversation: EPERM: directory busy' }]);
+    click('[data-ephemeral-save]');
+    await flush();
+    expect(client.saveEphemeralSession).toHaveBeenCalledWith('s-temp');
+    expect(onSaved).toHaveBeenCalledWith(savedSession);
   });
 
   it('ends after a confirmation and leaves for /new', async () => {

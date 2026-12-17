@@ -68,7 +68,9 @@ export const endEphemeralSessionResponseSchema = /* @__PURE__ */ z.object({
   worktree: z.object({ id: z.string(), outcome: z.union([z.literal('kept'), worktreeRemovalOutcomeSchema]) }).optional(),
 });
 export type EndEphemeralSessionResponse = z.infer<typeof endEphemeralSessionResponseSchema>;
-export const saveEphemeralSessionResponseSchema = sessionSchema;
+export const saveEphemeralSessionResponseSchema = /* @__PURE__ */ sessionSchema.extend({
+  save_status: z.enum(['saved', 'queued']).optional(),
+});
 export type SaveEphemeralSessionResponse = z.infer<typeof saveEphemeralSessionResponseSchema>;
 
 const booleanQueryParam = /* @__PURE__ */ z.preprocess(

@@ -1051,7 +1051,7 @@ export class KikiClient {
     return this.run(() => this.rest.sessions.creationStatus(creationId, { signal }));
   }
 
-  saveEphemeralSession(sessionId: string): Promise<Session> {
+  saveEphemeralSession(sessionId: string): Promise<import('@kiki/protocol').SaveEphemeralSessionResponse> {
     return this.run(() => this.rest.sessions.saveEphemeral(sessionId));
   }
 
@@ -1255,6 +1255,10 @@ export class KikiClient {
 
   resumeAgentGoal(sessionId: string, input: ResumeAgentGoalInput = {}): Promise<GoalSnapshot> {
     return this.run(() => this.klient.session(sessionId).agent(MAIN_AGENT_ID).resumeGoal(input));
+  }
+
+  completeAgentGoal(sessionId: string): Promise<GoalSnapshot> {
+    return this.run(() => this.klient.session(sessionId).agent(MAIN_AGENT_ID).completeGoal());
   }
 
   cancelAgentGoal(sessionId: string): Promise<GoalSnapshot> {

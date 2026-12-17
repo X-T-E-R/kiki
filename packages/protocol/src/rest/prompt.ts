@@ -104,7 +104,8 @@ const promptSubmissionFields = /* @__PURE__ */ z.object({
   plan_gate: promptPlanGateSchema.optional(),
   plan_mode: z.boolean().optional(),
   goal_objective: z.string().optional(),
-  goal_control: z.enum(['pause', 'resume', 'cancel']).optional(),
+  goal_replace: z.boolean().optional(),
+  goal_control: z.enum(['pause', 'resume', 'complete', 'cancel']).optional(),
   goal_follow_up_timing: goalFollowUpTimingSchema.optional(),
   goal_initial_status: goalInitialStatusSchema.optional(),
   // Deferred-append timing for this submission; omitted means `agent_idle`.

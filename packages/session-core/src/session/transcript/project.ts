@@ -5581,6 +5581,80 @@ export function settledFinalAssistantBlockIds(
   return result;
 }
 
+export function regeneratableFinalAssistantBlockIds(
+  blocks: readonly Block[],
+  options: { readonly busy?: boolean; readonly liveTurnId?: string; readonly incompleteTurnIds?: readonly string[] } = {},
+): ReadonlySet<string> {
+  const latestBlock = blocks.findLast((block) => blockTurnId(block) !== undefined);
+  const latestTurn = latestBlock === undefined ? undefined : blockTurnId(latestBlock);
+  const runningTurn = normalizeTurnId(options.liveTurnId ?? (options.busy ? latestTurn : undefined));
+  const excluded = new Set((options.incompleteTurnIds ?? []).map(normalizeTurnId));
+  let boundary = 0;
+  for (let index = blocks.length - 1; index >= 0; index -= 1) {
+    const block = blocks[index]!;
+    if (block.kind === 'notice' && block.compactionPhase === 'completed') {
+      boundary = index + 1;
+      break;
+    }
+  }
+  const userAnchorTurns = new Set<string>();
+  const unscopedUserSlots = new Set<number>();
+  let unscopedUserIndex = 0;
+  for (let index = blocks.length - 1; index >= boundary; index -= 1) {
+    const block = blocks[index]!;
+    if (block.kind !== 'user') continue;
+    const turnId = normalizeTurnId(blockTurnId(block));
+    const validAnchor =
+      block.promptStatus === undefined &&
+      block.steerStatus === undefined &&
+      block.optimisticStatus === undefined &&
+      (block.promptOutcome === undefined || (block.promptOutcome.inHistory ?? block.promptOutcome.delivered)) &&
+      isUndoAnchorOrigin(block.sourceOrigin);
+    if (turnId !== undefined) {
+      if (validAnchor) userAnchorTurns.add(turnId);
+    } else {
+      if (validAnchor) unscopedUserSlots.add(unscopedUserIndex);
+      unscopedUserIndex += 1;
+    }
+  }
+  const toolTurns = new Set<string>();
+  const streamingTurns = new Set<string>();
+  const pickedTurns = new Set<string>();
+  const result = new Set<string>();
+  let unscopedTurn = 0;
+  for (let index = blocks.length - 1; index >= boundary; index -= 1) {
+    const block = blocks[index]!;
+    const turnId = normalizeTurnId(blockTurnId(block));
+    const key = turnId ?? `unscoped-${unscopedTurn}`;
+    if (block.kind === 'tool' || block.kind === 'shell' || block.kind === 'approval' || block.kind === 'question' ||
+        block.kind === 'subagent' || block.kind === 'subagent-event' && block.event === 'sent' ||
+        block.kind === 'message' && block.origin === 'send_message') toolTurns.add(key);
+    if (block.kind === 'assistant') {
+      if (block.streaming) streamingTurns.add(key);
+      const hasUserAnchor = turnId !== undefined
+        ? userAnchorTurns.has(turnId)
+        : unscopedUserSlots.has(unscopedTurn);
+      if (
+        hasUserAnchor &&
+        !block.streaming &&
+        !toolTurns.has(key) &&
+        !streamingTurns.has(key) &&
+        !pickedTurns.has(key) &&
+        !excluded.has(turnId) &&
+        (runningTurn === undefined || turnId !== runningTurn) &&
+        !(options.busy && turnId === undefined && unscopedTurn === 0)
+      ) {
+        pickedTurns.add(key);
+        if (assistantMessageIdFromBlock(block) !== undefined) {
+          result.add(block.id);
+        }
+      }
+    }
+    if (block.kind === 'user' && turnId === undefined) unscopedTurn += 1;
+  }
+  return result;
+}
+
 function toolBlockCallId(block: Block): string | undefined {
   if (block.kind === 'tool') return block.toolCallId;
   if (block.kind === 'shell') return block.commandId;

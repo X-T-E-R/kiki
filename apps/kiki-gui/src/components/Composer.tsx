@@ -906,7 +906,7 @@ function ComposerFull({
      */
     readonly allowInlineClear?: boolean;
   };
-  onRebuildContext?: () => Promise<{ readonly changed: boolean }>;
+  onRebuildContext?: () => Promise<{ readonly changed: boolean; readonly queued?: boolean }>;
   onChangePermissionMode: (mode: PermissionMode) => void;
   onChangePlanMode: (on: boolean) => void;
   /** Session plan-gate pick; required for the Mode menu's gate row to show. */
@@ -931,6 +931,7 @@ function ComposerFull({
     attachments: readonly ComposerAttachment[],
     options?: {
       readonly goalObjective?: string;
+      readonly goalReplace?: boolean;
       readonly appendTiming?: DeferredAppendTiming;
       readonly presentation?: import('@kiki/transcript').TextPresentation;
       readonly skills?: readonly PromptSkillActivation[];
@@ -1499,14 +1500,12 @@ function ComposerFull({
   const sendTimingRef = useRef<DeferredAppendTiming | undefined>(undefined);
   const [turnInFlight, setTurnInFlight] = useState(false);
   const [mentionQuery, setMentionQuery] = useState('');
-  const [contextRebuildConfirm, setContextRebuildConfirm] = useState(false);
   const [contextRebuildBusy, setContextRebuildBusy] = useState(false);
   const rebuildOwner = useMemo(() => ({}), [scopeId, meta?.server_id, meta?.started_at, sessionId]);
   const rebuildOwnerRef = useRef<object | undefined>(rebuildOwner);
   rebuildOwnerRef.current = rebuildOwner;
   useEffect(() => {
     rebuildOwnerRef.current = rebuildOwner;
-    setContextRebuildConfirm(false);
     setContextRebuildBusy(false);
     return () => { rebuildOwnerRef.current = undefined; };
   }, [rebuildOwner]);
@@ -1898,7 +1897,6 @@ function ComposerFull({
     setMenu(null);
     dismissedTriggerRef.current = null;
     setSlashConfirm(null);
-    setContextRebuildConfirm(false);
     // Session-scoped recall/undo state would otherwise leak A's entries into
     // B's draft surface (the composer mount survives route changes).
     historyIndexRef.current = null;
@@ -3164,6 +3162,7 @@ function ComposerFull({
               : [];
             sendPrompt(classified.args, {
               goalObjective: classified.args,
+              goalReplace: true,
               skills: goalSkills.length > 0 ? goalSkills : undefined,
             });
             return;
@@ -3333,7 +3332,11 @@ function ComposerFull({
 
   const sendPrompt = (
     content: string,
-    options?: { readonly goalObjective?: string; readonly skills?: readonly PromptSkillActivation[] },
+    options?: {
+      readonly goalObjective?: string;
+      readonly goalReplace?: boolean;
+      readonly skills?: readonly PromptSkillActivation[];
+    },
   ) => {
     // Keep the two-argument call shape for plain sends: existing callers and
     // test spies assert on exactly (text, attachments).
@@ -3919,12 +3922,16 @@ function ComposerFull({
     }
   }, [disabled, messageEditing]);
 
-  const confirmContextRebuild = () => {
+  const runContextRebuild = () => {
     if (onRebuildContext === undefined || contextRebuildBusy) return;
     setContextRebuildBusy(true);
     void onRebuildContext()
       .then((result) => {
         if (rebuildOwnerRef.current !== rebuildOwner) return;
+        if (result.queued === true) {
+          pushToast({ tone: 'info', text: t('profile.rebuildQueued') });
+          return;
+        }
         pushToast({
           tone: 'success',
           text: t(result.changed ? 'profile.rebuildDoneChanged' : 'profile.rebuildDoneUnchanged'),
@@ -3942,7 +3949,6 @@ function ComposerFull({
       .finally(() => {
         if (rebuildOwnerRef.current !== rebuildOwner) return;
         setContextRebuildBusy(false);
-        setContextRebuildConfirm(false);
       });
   };
 
@@ -4301,20 +4307,6 @@ function ComposerFull({
     <div className={messageEditing ? 'group/composer' : 'group/composer px-3 pb-3 @[560px]/composer-shell:px-6 @[560px]/composer-shell:pb-5'} data-composer-variant={variant}>
       {composerContextMenu}
       {ssh.dialog}
-      {contextRebuildConfirm ? (
-        <ConfirmDialog
-          open={contextRebuildConfirm}
-          overlayId="confirm-context-rebuild"
-          title={t('profile.rebuildTitle')}
-          body={t('profile.rebuildBody')}
-          consequences={[t('profile.rebuildKeepsHistory'), t('profile.rebuildLatestSources')]}
-          confirmLabel={t('profile.rebuildConfirm')}
-          tone="default"
-          busy={contextRebuildBusy}
-          onConfirm={confirmContextRebuild}
-          onCancel={() => { if (!contextRebuildBusy) setContextRebuildConfirm(false); }}
-        />
-      ) : null}
       {/* One width axis with the transcript: the conversation shell declares
           --kiki-chat-content-width; the 760px fallback is defensive. */}
       <div className="@container/composer mx-auto w-full min-w-0 max-w-[var(--kiki-chat-content-width,760px)]">
@@ -5030,8 +5022,8 @@ function ComposerFull({
               keepPlusOnOpen={messageEditing}
               onCaptureCamera={() => { cameraInputRef.current?.click(); }}
               onPickPhotos={() => { photosInputRef.current?.click(); }}
-              onRebuild={onRebuildContext === undefined ? undefined : () => { setContextRebuildConfirm(true); }}
-              rebuildDisabled={busy || contextRebuildBusy}
+              onRebuild={onRebuildContext === undefined ? undefined : runContextRebuild}
+              rebuildDisabled={contextRebuildBusy}
               runMode={!isMain && (disabled || externalExecution) ? undefined : runModeControls}
               ssh={ssh.available ? { count: ssh.joinedCount, renderPanel: ssh.renderPanel, hosts: ssh.hosts, onToggleHost: ssh.toggleHost } : undefined}
               skills={skillCatalogReady && onActivateSkill !== undefined ? {

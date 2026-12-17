@@ -76,6 +76,7 @@ export {
   EARLIER_PROMPT_OUTCOMES_ID,
   latestFinalAssistantBlockId,
   latestRegeneratableAssistantTarget,
+  regeneratableFinalAssistantBlockIds,
   settledFinalAssistantBlockIds,
   mergeResponseThinking,
   overlaySnapshotSubagentFields,

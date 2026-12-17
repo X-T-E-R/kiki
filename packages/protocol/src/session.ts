@@ -103,7 +103,8 @@ export const sessionAgentConfigPartialSchema = /* @__PURE__ */ z.strictObject({
   plan_mode: z.boolean().optional(),
   plan_gate: promptPlanGateSchema.optional(),
   goal_objective: z.string().optional(),
-  goal_control: z.enum(['pause', 'resume', 'cancel']).optional(),
+  goal_replace: z.boolean().optional(),
+  goal_control: z.enum(['pause', 'resume', 'complete', 'cancel']).optional(),
 });
 export type SessionAgentConfigPartial = z.infer<typeof sessionAgentConfigPartialSchema>;
 
@@ -114,6 +115,7 @@ export type SessionAgentConfigPartial = z.infer<typeof sessionAgentConfigPartial
  */
 export const sessionAgentConfigCreateSchema = /* @__PURE__ */ sessionAgentConfigPartialSchema.omit({
   goal_objective: true,
+  goal_replace: true,
   goal_control: true,
 });
 export type SessionAgentConfigCreate = z.infer<typeof sessionAgentConfigCreateSchema>;
@@ -250,6 +252,8 @@ export const sessionSchema = /* @__PURE__ */ z.object({
   execution_phase: z.enum(['running', 'pausing', 'paused', 'resuming', 'failed']).optional(),
   archived: z.boolean().optional(),
   ephemeral: z.boolean().optional(),
+  ephemeral_save_pending: z.boolean().optional(),
+  ephemeral_save_error: z.string().optional(),
   private: z.boolean().optional(),
   /** When the session was archived (ISO 8601); absent for sessions archived
    *  before the field existed — clients fall back to `updated_at`. */

@@ -196,6 +196,7 @@ export const composerEn = {
   'composer.goalArmedChip': 'goal · this message becomes the objective',
   'composer.goalChipAria': 'Goal — {status}',
   'composer.goalControl.cancel': 'cancel',
+  'composer.goalControl.complete': 'complete',
   'composer.goalControl.pause': 'pause',
   'composer.goalControl.resume': 'resume',
   'composer.goalDisarmAria': 'Turn goal mode off',

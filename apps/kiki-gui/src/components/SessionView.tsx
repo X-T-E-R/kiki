@@ -2660,7 +2660,6 @@ const SessionWorkspace = memo(function SessionWorkspace({
   const [pendingExecution, setPendingExecution] = useState<ExecutionChoice | undefined>(
     restoredComposer.execution,
   );
-  const [confirmUndo, setConfirmUndo] = useState(false);
   const [batchConfirm, setBatchConfirm] = useState<
     { decision: 'approved' | 'rejected'; ids: readonly string[] } | undefined
   >(undefined);
@@ -3994,7 +3993,7 @@ const SessionWorkspace = memo(function SessionWorkspace({
   const actions = useMemo(() => {
     if (controller === null) return null;
     return {
-      send: (text: string, composerAttachments: readonly ComposerAttachment[], options?: { readonly goalObjective?: string; readonly now?: boolean; readonly personaGreetingReply?: boolean; readonly appendTiming?: DeferredAppendTiming; readonly presentation?: import('@kiki/transcript').TextPresentation; readonly skills?: readonly PromptSkillActivation[]; readonly firstMessage?: FirstSessionMessageRecord }) => {
+      send: (text: string, composerAttachments: readonly ComposerAttachment[], options?: { readonly goalObjective?: string; readonly goalReplace?: boolean; readonly now?: boolean; readonly personaGreetingReply?: boolean; readonly appendTiming?: DeferredAppendTiming; readonly presentation?: import('@kiki/transcript').TextPresentation; readonly skills?: readonly PromptSkillActivation[]; readonly firstMessage?: FirstSessionMessageRecord }) => {
         // The context block is generated for the model, never restored into the
         // user's editor. Its presentation span is the lossless way back to the draft.
         const submittedDraft = projectPresentedText(text, options?.presentation);
@@ -4223,6 +4222,7 @@ const SessionWorkspace = memo(function SessionWorkspace({
           planMode: firstMessage === undefined ? planMode : frozen?.planMode,
           planGate: firstMessage === undefined ? planGate : undefined,
           goalObjective: firstMessage === undefined ? promptGoalObjective(options) : frozen?.goalObjective,
+          goalReplace: firstMessage === undefined ? options?.goalReplace : undefined,
           appendTiming: frozen?.appendTiming ?? options?.appendTiming ?? liveSettings.defaultAppendTiming,
           personaGreetingReply: options?.personaGreetingReply,
           skills: frozen?.initialSkill !== undefined
@@ -4371,7 +4371,7 @@ const SessionWorkspace = memo(function SessionWorkspace({
               profile: submission.profile, execution: submission.execution, model: submission.model,
               thinking: submission.thinking, permission_mode: submission.permissionMode,
               plan_mode: submission.planMode, plan_gate: submission.planGate,
-              goal_objective: submission.goalObjective, append_timing: submission.appendTiming,
+              goal_objective: submission.goalObjective, goal_replace: submission.goalReplace, append_timing: submission.appendTiming,
               persona_greeting_reply: submission.personaGreetingReply,
               skills: submission.skills === undefined ? undefined : [...submission.skills],
             })
@@ -4801,7 +4801,14 @@ boundExecution,
       const record = state.session;
       if (record === undefined) return;
       if (action === 'undo') {
-        setConfirmUndo(true);
+        void undoLastTurn(actionContext, record)
+          .then(() => { pushToast({ tone: 'success', text: t('action.undoDoneSession') }); })
+          .catch((error: unknown) => {
+            pushToast({
+              tone: 'error', error,
+              text: t('action.undoFailed', { detail: sessionActionErrorText(locale, error) }),
+            });
+          });
         return;
       }
       if (action === 'fresh-context') {
@@ -4850,20 +4857,6 @@ boundExecution,
     },
     [actionContext, actions, harnessNativeCompact, sessionId, state.session, t, locale, currentBoundModel, openModelSwitchPanel, seedCompactionProgress, openForkPopover],
   );
-
-  const confirmUndoRun = useCallback(() => {
-    const record = state.session;
-    setConfirmUndo(false);
-    if (record === undefined) return;
-    void undoLastTurn(actionContext, record)
-      .then(() => { pushToast({ tone: 'success', text: t('action.undoDoneSession') }); })
-      .catch((error: unknown) => {
-        pushToast({
-          tone: 'error', error,
-          text: t('action.undoFailed', { detail: sessionActionErrorText(locale, error) }),
-        });
-      });
-  }, [actionContext, state.session, t, locale]);
 
   const handleBatchResolve = useCallback(
     (decision: 'approved' | 'rejected', ids: readonly string[]) => {
@@ -5403,6 +5396,7 @@ boundExecution,
       composerAttachments: readonly ComposerAttachment[],
       options?: {
         readonly goalObjective?: string;
+        readonly goalReplace?: boolean;
         readonly appendTiming?: DeferredAppendTiming;
         readonly presentation?: import('@kiki/transcript').TextPresentation;
         readonly skills?: readonly PromptSkillActivation[];
@@ -5443,6 +5437,7 @@ boundExecution,
     () => client.resumeAgentGoal(sessionId, { continueIfPaused: true, continueIfBlocked: true }),
     [client, sessionId],
   );
+  const handleGoalComplete = useCallback(() => client.completeAgentGoal(sessionId), [client, sessionId]);
   const handleGoalCancel = useCallback(() => client.cancelAgentGoal(sessionId), [client, sessionId]);
 
   // ---- composer header: goal + queue as the card's top row ----
@@ -5455,10 +5450,10 @@ boundExecution,
       actions: headerGoal.status === 'active' ? <GoalPauseButton onPause={handleGoalPause} /> : undefined,
       panel: (
         <GoalCard goal={headerGoal} onRefresh={handleGoalRefresh} onUpdate={handleGoalUpdate}
-          onPause={handleGoalPause} onResume={handleGoalResume} onCancel={handleGoalCancel} />
+          onPause={handleGoalPause} onResume={handleGoalResume} onComplete={handleGoalComplete} onCancel={handleGoalCancel} />
       ),
     }
-  ), [headerGoal, t, handleGoalRefresh, handleGoalUpdate, handleGoalPause, handleGoalResume, handleGoalCancel]);
+  ), [headerGoal, t, handleGoalRefresh, handleGoalUpdate, handleGoalPause, handleGoalResume, handleGoalComplete, handleGoalCancel]);
   const composerBusy = canAbortActiveTurn(state);
   const recoveryHoldCount = state.promptQueueHold?.count ?? 0;
   const recoveryHold = recoveryHoldCount > 0;
@@ -5908,12 +5903,26 @@ boundExecution,
     });
   }, [client, sessionId, queryClient, controller]);
   const handleRefreshSessionSaved = useCallback((saved: Session) => {
-    setSavedEphemeralSessionId(saved.id);
     queryClient.setQueryData(['session', saved.id], saved);
-    controller?.setEphemeralHint?.(false);
     controller?.handleSessionRecord?.(saved, { authoritative: true });
+    if (saved.ephemeral === true || saved.ephemeral_save_pending === true) {
+      return;
+    }
+    setSavedEphemeralSessionId(saved.id);
+    controller?.setEphemeralHint?.(false);
     void controller?.refreshSession();
   }, [controller, queryClient]);
+  useEffect(() => {
+    const live = state.session;
+    if (live === undefined || live.id !== sessionId) return;
+    if (live.ephemeral === true || live.ephemeral_save_pending === true) return;
+    if (savedEphemeralSessionId === sessionId) return;
+    if (createHandoff.ephemeral !== true && knownSession?.ephemeral !== true) return;
+    setSavedEphemeralSessionId(sessionId);
+    controller?.setEphemeralHint?.(false);
+    queryClient.setQueryData(['session', sessionId], live);
+    void queryClient.invalidateQueries({ queryKey: ['sessions'] });
+  }, [state.session, sessionId, savedEphemeralSessionId, createHandoff.ephemeral, knownSession?.ephemeral, controller, queryClient]);
   const isPrivateBusy = pendingPrivacy.has(sessionId);
   const forkLaunchBusy = forkingSession || branchPending || sideQuestionPending;
   const deliveryPending = deliveryChangedInTurn && state.busy;
@@ -6159,15 +6168,6 @@ boundExecution,
         queuedItemCount={queuedItemCount}
       />
 
-      <ConfirmDialog
-        open={confirmUndo}
-        overlayId="confirm-undo"
-        title={t('undo.title')}
-        body={t('undo.bodySession')}
-        confirmLabel={t('undo.confirm')}
-        onConfirm={confirmUndoRun}
-        onCancel={() => { setConfirmUndo(false); }}
-      />
       <ConfirmDialog
         open={batchConfirm !== undefined}
         overlayId="confirm-batch-approvals"

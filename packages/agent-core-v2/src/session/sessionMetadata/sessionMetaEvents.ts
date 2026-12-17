@@ -10,6 +10,9 @@ export interface SessionMetaUpdatedPayload {
     readonly isCustomTitle?: boolean;
     readonly private?: boolean;
     readonly lastPrompt?: string;
+    readonly ephemeral?: boolean;
+    readonly ephemeralSavePending?: boolean;
+    readonly ephemeralSaveError?: string | null;
   };
 }
 

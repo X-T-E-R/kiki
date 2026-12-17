@@ -194,6 +194,27 @@ export async function assembleBrowseSnapshot(
   }, timing);
 }
 
+async function resolveColdSessionLocator(
+  core: Scope,
+  sessionId: string,
+  signal: AbortSignal | undefined,
+  timing: SessionViewTimingContext,
+  fields: { readonly sessionId: string; readonly requestId?: string },
+): Promise<{ readonly workspaceId: string; readonly usage?: SessionMeta['usage'] } | undefined> {
+  const summary = await timeSessionViewPhase(
+    'snapshot_index',
+    fields,
+    () => core.accessor.get(ISessionIndex).get(sessionId, undefined, signal),
+    timing,
+  );
+  if (summary !== undefined) return { workspaceId: summary.workspaceId, usage: summary.usage };
+  const ephemeral = core.accessor.get(ISessionManager).ephemeralEntry?.(sessionId);
+  if (ephemeral !== undefined && ephemeral.movedToTarget) {
+    return { workspaceId: ephemeral.workspaceId };
+  }
+  return undefined;
+}
+
 export async function assembleBrowseSnapshotSource(
   core: Scope,
   broadcaster: SessionEventBroadcaster,
@@ -203,27 +224,29 @@ export async function assembleBrowseSnapshotSource(
 ): Promise<SessionSnapshotResponse> {
   timing.signal?.throwIfAborted();
   if (mode === 'legacy') return assembleSnapshotSource(core, broadcaster, sessionId, undefined, timing.signal, timing);
-  if (core.accessor.get(ISessionManager).get(sessionId) !== undefined) {
+  const manager = core.accessor.get(ISessionManager);
+  if (manager.get(sessionId) !== undefined) {
     return assembleSnapshotSource(core, broadcaster, sessionId, 'transcript', timing.signal, timing);
   }
   const fields = { sessionId, requestId: timing.requestId };
-  const summary = await timeSessionViewPhase('snapshot_index', fields, () => core.accessor.get(ISessionIndex).get(sessionId, undefined, timing.signal), timing);
+  const locator = await resolveColdSessionLocator(core, sessionId, timing.signal, timing, fields);
   timing.signal?.throwIfAborted();
-  if (summary === undefined) throw new SnapshotNotFoundError(sessionId);
-  const meta = await timeSessionViewPhase('snapshot_metadata', fields, () => readColdSessionMeta(core, summary.workspaceId, sessionId), timing);
+  if (locator === undefined) throw new SnapshotNotFoundError(sessionId);
+  const meta = await timeSessionViewPhase('snapshot_metadata', fields, () => readColdSessionMeta(core, locator.workspaceId, sessionId), timing);
   timing.signal?.throwIfAborted();
   if (meta === undefined) throw new SnapshotNotFoundError(sessionId);
   const [cursor, workspace, facts] = await Promise.all([
     timeSessionViewPhase('snapshot_cursor', fields, () => broadcaster.getCursor(sessionId, timing.signal, true), timing),
-    timeSessionViewPhase('snapshot_workspace', fields, () => core.accessor.get(IWorkspaceService).get(summary.workspaceId), timing),
-    resolveSessionBindingFacts(core, sessionId, summary.workspaceId, summary.usage, meta.agents?.['main'], timing.signal, { includeAccounting: false, sessionMetadata: meta }),
+    timeSessionViewPhase('snapshot_workspace', fields, () => core.accessor.get(IWorkspaceService).get(locator.workspaceId), timing),
+    resolveSessionBindingFacts(core, sessionId, locator.workspaceId, locator.usage ?? meta.usage, meta.agents?.['main'], timing.signal, { includeAccounting: false, sessionMetadata: meta }),
   ]);
   timing.signal?.throwIfAborted();
+  const ephemeral = manager.isEphemeral(sessionId);
   const { subagents, counts } = coldBrowseRoster(sessionId, meta);
   return {
     as_of_seq: cursor.seq, epoch: cursor.epoch || `cold:${sessionId}`,
-    session: toWireSession({ ...meta, workspaceId: summary.workspaceId }, workspace?.root ?? meta.cwd ?? '',
-      facts, cursor.seq, false, toAttentionCursor(cursor)),
+    session: toWireSession({ ...meta, workspaceId: locator.workspaceId }, workspace?.root ?? meta.cwd ?? '',
+      facts, cursor.seq, ephemeral, toAttentionCursor(cursor)),
     context_tokens: facts.usage === undefined || (facts.usage.context_tokens === 0 && facts.usage.turn_count > 0)
       ? undefined
       : facts.usage.context_tokens,
@@ -306,7 +329,7 @@ export async function searchSessionSubagents(
       'snapshot_metadata',
       fields,
       () => readColdSessionMetaBySessionId(core, sessionId, async () =>
-        (await timeSessionViewPhase('snapshot_index', fields, () => core.accessor.get(ISessionIndex).get(sessionId, undefined, timing.signal), timing))?.workspaceId),
+        (await resolveColdSessionLocator(core, sessionId, timing.signal, timing, fields))?.workspaceId),
       timing,
     );
     timing.signal?.throwIfAborted();
@@ -444,21 +467,22 @@ async function assembleColdSnapshot(
   const { signal } = timing;
   const fields = { sessionId, requestId: timing.requestId };
   signal?.throwIfAborted();
-  const summary = await timeSessionViewPhase('snapshot_index', fields, () => core.accessor.get(ISessionIndex).get(sessionId, undefined, signal), timing);
+  const manager = core.accessor.get(ISessionManager);
+  const locator = await resolveColdSessionLocator(core, sessionId, signal, timing, fields);
   signal?.throwIfAborted();
-  if (summary === undefined) throw new SnapshotNotFoundError(sessionId);
-  const meta = await timeSessionViewPhase('snapshot_metadata', fields, () => readColdSessionMeta(core, summary.workspaceId, sessionId), timing);
+  if (locator === undefined) throw new SnapshotNotFoundError(sessionId);
+  const meta = await timeSessionViewPhase('snapshot_metadata', fields, () => readColdSessionMeta(core, locator.workspaceId, sessionId), timing);
   if (meta === undefined) throw new SnapshotNotFoundError(sessionId);
   signal?.throwIfAborted();
   const cursor = await timeSessionViewPhase('snapshot_cursor', fields, () => broadcaster.getCursor(sessionId, signal, true), timing);
   signal?.throwIfAborted();
   const projection = await timeSessionViewPhase('snapshot_history', fields,
-    () => readColdMainWireProjection(core, summary.workspaceId, sessionId, signal), timing);
+    () => readColdMainWireProjection(core, locator.workspaceId, sessionId, signal), timing);
   const aligned = alignFrozenContextHistory(projection.transcript, projection.transcript.logicalEntries);
   const compact = mode === 'transcript';
   const startIndex = Math.max(0, aligned.messages.length - SNAPSHOT_MESSAGE_PAGE_SIZE);
   const sessionScope = sessionScopeOf(
-    workspacePersistenceScope(core.accessor.get(IBootstrapService).scope('sessions'), summary.workspaceId),
+    workspacePersistenceScope(core.accessor.get(IBootstrapService).scope('sessions'), locator.workspaceId),
     sessionId,
   );
   const messageTail = compact
@@ -471,16 +495,17 @@ async function assembleColdSnapshot(
       startIndex,
     );
   const workspace = await timeSessionViewPhase('snapshot_workspace', fields,
-    () => core.accessor.get(IWorkspaceService).get(summary.workspaceId), timing);
+    () => core.accessor.get(IWorkspaceService).get(locator.workspaceId), timing);
   signal?.throwIfAborted();
   const facts = await timeSessionViewPhase('snapshot_binding', fields,
-    () => resolveSessionBindingFacts(core, sessionId, summary.workspaceId, summary.usage, meta.agents?.['main'], signal, { sessionMetadata: meta }), timing);
+    () => resolveSessionBindingFacts(core, sessionId, locator.workspaceId, locator.usage ?? meta.usage, meta.agents?.['main'], signal, { sessionMetadata: meta }), timing);
+  const ephemeral = manager.isEphemeral(sessionId);
   const session = toWireSession(
-    { ...meta, workspaceId: summary.workspaceId },
+    { ...meta, workspaceId: locator.workspaceId },
     workspace?.root ?? meta.cwd ?? '',
     facts,
     cursor.seq,
-    false,
+    ephemeral,
     toAttentionCursor(cursor),
   );
   const coldRoster = coldBrowseRoster(sessionId, meta);
@@ -833,11 +858,11 @@ export async function readBrowseSnapshotContent(
       return readContentSegment({ messages }, ref);
     }
     if (core.accessor.get(ISessionManager).get(sessionId) === undefined) {
-      const summary = await timeSessionViewPhase('snapshot_index', fields, () => core.accessor.get(ISessionIndex).get(sessionId, undefined, timing.signal), timing);
+      const locator = await resolveColdSessionLocator(core, sessionId, timing.signal, timing, fields);
       timing.signal?.throwIfAborted();
-      if (summary === undefined) return undefined;
+      if (locator === undefined) return undefined;
       if (field !== 'subagents' && field !== 'session') return readContentSegment({ in_flight_turn: null, pending_approvals: [], pending_questions: [], pending_user_tools: [] }, ref);
-      const meta = await timeSessionViewPhase('snapshot_metadata', fields, () => readColdSessionMeta(core, summary.workspaceId, sessionId), timing);
+      const meta = await timeSessionViewPhase('snapshot_metadata', fields, () => readColdSessionMeta(core, locator.workspaceId, sessionId), timing);
       if (meta === undefined) return undefined;
       timing.signal?.throwIfAborted();
       if (field === 'subagents') {
@@ -860,7 +885,7 @@ export async function readBrowseSnapshotContent(
           const saved = candidate === undefined ? undefined : meta.agents?.[candidate.id];
           if (candidate !== undefined && saved !== undefined) {
             const outcome = await readAgentOutcome(core.accessor.get(IAtomicDocumentStore),
-              `sessions/${summary.workspaceId}/${sessionId}`, saved);
+              `sessions/${locator.workspaceId}/${sessionId}`, saved);
             timing.signal?.throwIfAborted();
             const patched = [...candidates];
             patched[index] = { ...candidate, output_preview: outcome.resultSummary ?? candidate.output_preview,
@@ -872,13 +897,14 @@ export async function readBrowseSnapshotContent(
       }
       const cursor = await timeSessionViewPhase('snapshot_cursor', fields, () => broadcaster.getCursor(sessionId, timing.signal, true), timing);
       timing.signal?.throwIfAborted();
-      const workspace = await timeSessionViewPhase('snapshot_workspace', fields, () => core.accessor.get(IWorkspaceService).get(summary.workspaceId), timing);
+      const workspace = await timeSessionViewPhase('snapshot_workspace', fields, () => core.accessor.get(IWorkspaceService).get(locator.workspaceId), timing);
       timing.signal?.throwIfAborted();
-      const session = toWireSession({ ...meta, workspaceId: summary.workspaceId }, workspace?.root ?? meta.cwd ?? '',
-        await resolveSessionBindingFacts(core, sessionId, summary.workspaceId, summary.usage, meta.agents?.['main'], timing.signal, { includeAccounting: false, sessionMetadata: meta }), cursor.seq, false, toAttentionCursor(cursor));
+      const ephemeral = core.accessor.get(ISessionManager).isEphemeral(sessionId);
+      const session = toWireSession({ ...meta, workspaceId: locator.workspaceId }, workspace?.root ?? meta.cwd ?? '',
+        await resolveSessionBindingFacts(core, sessionId, locator.workspaceId, locator.usage ?? meta.usage, meta.agents?.['main'], timing.signal, { includeAccounting: false, sessionMetadata: meta }), cursor.seq, ephemeral, toAttentionCursor(cursor));
       if (ref.source.id !== 'legacy') return readContentSegment({ session }, ref);
       const projection = await timeSessionViewPhase('snapshot_content_controls', fields,
-        () => readColdMainWireProjection(core, summary.workspaceId, sessionId, timing.signal), timing);
+        () => readColdMainWireProjection(core, locator.workspaceId, sessionId, timing.signal), timing);
       timing.signal?.throwIfAborted();
       return readContentSegment({ session: { ...session, message_count: projection.transcript.logicalEntries.length,
         agent_config: {

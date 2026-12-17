@@ -51,10 +51,11 @@ export interface PromptExecutionBinding {
   /** Applied at prompt launch, after media intake and submit hooks; never while queued. */
   readonly planMode?: boolean;
   readonly goalObjective?: string;
+  readonly goalReplace?: boolean;
   readonly goalFollowUpTiming?: GoalFollowUpTiming;
   readonly goalInitialStatus?: 'active' | 'paused';
   /** Prompt-bound control; resume does not launch an autonomous continuation. */
-  readonly goalControl?: 'pause' | 'resume' | 'cancel';
+  readonly goalControl?: 'pause' | 'resume' | 'complete' | 'cancel';
   readonly outputSchema?: Record<string, unknown>;
 }
 
@@ -71,6 +72,8 @@ export interface PromptInput {
   readonly retryFingerprint?: string;
   readonly retryContentRanges?: readonly PromptContentRange[];
   readonly message: ContextMessage;
+  /** Places this submission at the front of the pending queue ahead of ordinary queued prompts. */
+  readonly priority?: 'front';
   /** Commits an admitted history rewrite after prompt preparation, before queue publication. */
   readonly commitHistoryRewrite?: (prompt: import('./promptService').PromptEnqueuedPayload) => Promise<void>;
   readonly execution?: PromptExecutionBinding;
@@ -245,6 +248,8 @@ export interface IAgentPromptService {
   lookup(promptId: string, input?: PromptInput): import('./promptReplay').PromptLookup | undefined;
   attachPausedTurn?(turn: Turn): void;
   enqueue(input: PromptInput): Promise<PromptHandle>;
+  /** Temporarily blocks ordinary queued prompts and model switches from launching during a history rewrite. */
+  beginHistoryRewrite?(): IDisposable;
   enqueueCron(input: { readonly origin: import('#/agent/contextMemory/types').CronJobOrigin; readonly prompt: string; readonly scriptOutput?: string; readonly canAdmit?: () => boolean }): Promise<PromptHandle>;
   submit(payload: PromptPayload): Promise<PromptLaunchResult | undefined>;
   /** Abort cancels only the wait; use abort(promptId) to cancel the submitted prompt. */

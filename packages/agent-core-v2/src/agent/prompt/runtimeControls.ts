@@ -15,8 +15,8 @@ export function readPromptRuntimeControlChanges(accessor: ServicesAccessor, bind
     if (plan !== undefined && ((await plan.status()) !== null) !== binding.planMode) return true;
     if (goal === undefined) return false;
     const current = goal.getGoal().goal;
-    if (binding.goalObjective !== undefined && current?.objective !== binding.goalObjective.trim()) return true;
-    if (binding.goalControl === 'cancel') return true;
+    if (binding.goalObjective !== undefined && (binding.goalReplace === true || current?.objective !== binding.goalObjective.trim())) return true;
+    if (binding.goalControl === 'cancel' || binding.goalControl === 'complete') return true;
     if (binding.goalControl === 'pause') return current?.status !== 'paused';
     if (binding.goalControl === 'resume') return current?.status !== 'active';
     return false;
@@ -47,7 +47,7 @@ export function validatePromptRuntimeControls(accessor: ServicesAccessor, bindin
   if (binding.personaGreetingReply === true) preparePersonaGreetingReply(accessor);
   if (
     binding.goalObjective === undefined &&
-    (binding.goalFollowUpTiming !== undefined || binding.goalInitialStatus !== undefined)
+    (binding.goalFollowUpTiming !== undefined || binding.goalInitialStatus !== undefined || binding.goalReplace !== undefined)
   ) {
     throw new Error2(ErrorCodes.REQUEST_INVALID, 'Goal timing and initial status require a goal objective');
   }
@@ -57,7 +57,7 @@ export function validatePromptRuntimeControls(accessor: ServicesAccessor, bindin
     throw new Error2(ErrorCodes.REQUEST_INVALID, 'Goal objective must contain 1 to 4000 characters');
   }
   const current = accessor.get(IAgentGoalService).getGoal().goal;
-  if (objective !== undefined && current !== null && current.objective !== objective) {
+  if (objective !== undefined && current !== null && current.objective !== objective && binding.goalReplace !== true) {
     throw new Error2(ErrorCodes.REQUEST_INVALID, 'A different goal already exists; cancel it before submitting a new objective');
   }
   if (binding.goalControl === undefined) return;
@@ -70,6 +70,9 @@ export function validatePromptRuntimeControls(accessor: ServicesAccessor, bindin
   }
   if (binding.goalControl === 'resume' && status !== 'active' && status !== 'paused' && status !== 'blocked') {
     throw new Error2(ErrorCodes.REQUEST_INVALID, `Cannot resume a goal in status "${status}"`);
+  }
+  if (binding.goalControl === 'complete' && status === 'complete') {
+    throw new Error2(ErrorCodes.REQUEST_INVALID, `Cannot complete a goal in status "${status}"`);
   }
 }
 
@@ -102,17 +105,19 @@ export function preparePromptRuntimeControls(accessor: ServicesAccessor, binding
     }
     if (goal === undefined) return;
     assertPromptGoalIdentity(goal, expectedGoalId);
-    if (binding?.goalObjective !== undefined && goal.getGoal().goal === null) {
+    if (binding?.goalObjective !== undefined && (goal.getGoal().goal === null || binding.goalReplace === true)) {
       const created = await goal.createGoal({
         objective: binding.goalObjective,
         followUpTiming: binding.goalFollowUpTiming,
         initialStatus: binding.goalInitialStatus,
+        replace: binding.goalReplace === true,
       });
       assertPromptGoalIdentity(goal, created.goalId);
     }
     switch (binding?.goalControl) {
       case 'pause': await goal.pauseGoal({}); break;
       case 'resume': await goal.resumeGoal({}); break;
+      case 'complete': await goal.completeGoal({}, 'user'); break;
       case 'cancel': await goal.cancelGoal({}); break;
     }
   };

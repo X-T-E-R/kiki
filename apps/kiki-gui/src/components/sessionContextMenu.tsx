@@ -845,7 +845,6 @@ export function useSessionContextMenu(options: {
 
   const [menu, setMenu] = useState<ActiveSessionMenuState | null>(null);
   const [renaming, setRenaming] = useState<Session | null>(null);
-  const [confirmUndo, setConfirmUndo] = useState<Session | null>(null);
   const [confirmArchiveWorktree, setConfirmArchiveWorktree] = useState<Session | null>(null);
   const [confirmDeleteArchived, setConfirmDeleteArchived] = useState<Session | null>(null);
   const [joiningRoom, setJoiningRoom] = useState<readonly Session[] | null>(null);
@@ -994,12 +993,18 @@ export function useSessionContextMenu(options: {
 
   const handleAction = (session: Session, action: SessionContentAction) => {
     setMenu(null);
-    if (action === 'undo') {
-      setConfirmUndo(session);
-      return;
-    }
     if (actionContext === undefined) return;
     const label = titleOf(session);
+    if (action === 'undo') {
+      void undoLastTurn(actionContext, session)
+        .then(() => {
+          pushToast({ tone: 'success', text: t('action.undoDone', { title: label }) });
+        })
+        .catch((error: unknown) => {
+          pushToast({ tone: 'error', text: t('action.undoFailed', { detail: sessionActionErrorText(locale, error) }) });
+        });
+      return;
+    }
     if (action === 'export') {
       void exportSessionArchive(actionContext, session)
         .then((saved) => {
@@ -1156,28 +1161,6 @@ export function useSessionContextMenu(options: {
             }
             refreshAll();
           }}
-        />
-      ) : null}
-      {confirmUndo !== null ? (
-        <ConfirmDialog
-          open
-          title={t('undo.title')}
-          body={t('undo.bodyNamed', { title: titleOf(confirmUndo) })}
-          confirmLabel={t('undo.confirm')}
-          overlayId="shared-session-confirm-undo"
-          onConfirm={() => {
-            const target = confirmUndo;
-            setConfirmUndo(null);
-            if (actionContext === undefined) return;
-            void undoLastTurn(actionContext, target)
-              .then(() => {
-                pushToast({ tone: 'success', text: t('action.undoDone', { title: titleOf(target) }) });
-              })
-              .catch((error: unknown) => {
-                pushToast({ tone: 'error', text: t('action.undoFailed', { detail: sessionActionErrorText(locale, error) }) });
-              });
-          }}
-          onCancel={() => { setConfirmUndo(null); }}
         />
       ) : null}
       {confirmDeleteArchived !== null ? (

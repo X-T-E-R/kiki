@@ -56,13 +56,15 @@ export const sessionAgentConfigPartialSchema = z.strictObject({
   plan_mode: z.boolean().optional(),
   plan_gate: promptPlanGateSchema.optional(),
   goal_objective: z.string().optional(),
-  goal_control: z.enum(['pause', 'resume', 'cancel']).optional(),
+  goal_replace: z.boolean().optional(),
+  goal_control: z.enum(['pause', 'resume', 'complete', 'cancel']).optional(),
 });
 export type SessionAgentConfigPartial = z.infer<typeof sessionAgentConfigPartialSchema>;
 
 /** Create carries no goal controls: a new session has no goal to act on. */
 export const sessionAgentConfigCreateSchema = sessionAgentConfigPartialSchema.omit({
   goal_objective: true,
+  goal_replace: true,
   goal_control: true,
 });
 export type SessionAgentConfigCreate = z.infer<typeof sessionAgentConfigCreateSchema>;

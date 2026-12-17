@@ -1612,7 +1612,6 @@ export function Sidebar({
     return map;
   }, [sidebarUnitBuckets]);
   const closeRenameEditor = useCallback(() => { setRenaming(null); }, []);
-  const [confirmUndo, setConfirmUndo] = useState<Session | null>(null);
   const [confirmArchiveWorktree, setConfirmArchiveWorktree] = useState<Session | null>(null);
   const [deletingRoom, setDeletingRoom] = useState<Extract<ConversationListItem, { kind: 'room' }> | null>(null);
   const [roomActionBusy, setRoomActionBusy] = useState(false);
@@ -2604,12 +2603,18 @@ export function Sidebar({
 
   const runAction = (session: Session, action: 'undo' | 'compact' | 'export') => {
     setMenu(null);
-    if (action === 'undo') {
-      setConfirmUndo(session);
-      return;
-    }
     setActionError(null);
     setActionNotice(null);
+    if (action === 'undo') {
+      void undoLastTurn(actionContext, session)
+        .then(() => {
+          setActionNotice(t('action.undoDone', { title: resolveTitle(sessionLabel(session, untitled)) }));
+        })
+        .catch((error: unknown) => {
+          setActionError(t('action.undoFailed', { detail: sessionActionErrorText(locale, error) }));
+        });
+      return;
+    }
     if (action === 'export') {
       void exportSessionArchive(actionContext, session)
         .then((saved) => {
@@ -5329,28 +5334,6 @@ export function Sidebar({
           overlayId="sidebar-room-delete-confirm"
           onConfirm={() => { deleteRoom(deletingRoom); }}
           onCancel={() => { setDeletingRoom(null); }}
-        />
-      ) : null}
-      {confirmUndo !== null ? (
-        <ConfirmDialog
-          open
-          title={t('undo.title')}
-          body={t('undo.bodyNamed', { title: resolveTitle(sessionLabel(confirmUndo, untitled)) })}
-          confirmLabel={t('undo.confirm')}
-          overlayId="sidebar-confirm-undo"
-          onConfirm={() => {
-            const session = confirmUndo;
-            setConfirmUndo(null);
-            setActionError(null);
-            void undoLastTurn(actionContext, session)
-              .then(() => {
-                setActionNotice(t('action.undoDone', { title: resolveTitle(sessionLabel(session, untitled)) }));
-              })
-              .catch((error: unknown) => {
-                setActionError(t('action.undoFailed', { detail: sessionActionErrorText(locale, error) }));
-              });
-          }}
-          onCancel={() => { setConfirmUndo(null); }}
         />
       ) : null}
       {confirmArchiveWorktree?.worktree !== undefined ? (

@@ -78,6 +78,7 @@ export const agentGoalContract = {
     }).optional()]),
     output: goalSnapshotSchema,
   }), 'input', 'output'),
+  completeGoal: /* @__PURE__ */ lazyContract(() => ({ input: /* @__PURE__ */ z.tuple([]), output: goalSnapshotSchema }), 'input', 'output'),
   cancelGoal: /* @__PURE__ */ lazyContract(() => ({ input: /* @__PURE__ */ z.tuple([]), output: goalSnapshotSchema }), 'input', 'output'),
 } satisfies ServiceContract;
 

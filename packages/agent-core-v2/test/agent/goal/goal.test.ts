@@ -2358,7 +2358,7 @@ describe('AgentGoalService hard wall-clock deadline', () => {
     }
   });
 
-  it('keeps the goal-cancellation abort authoritative when it precedes the wall-clock deadline', async () => {
+  it('preserves an active user turn when cancelling a goal and clears its wall-clock deadline', async () => {
     const clock = new ManualGoalDeadlineScheduler();
     const llm = blockingGenerate();
     const ctx = createTestAgent(appService(IGoalDeadlineScheduler, clock), {
@@ -2374,15 +2374,90 @@ describe('AgentGoalService hard wall-clock deadline', () => {
       await llm.started;
 
       await ctx.rpc.cancelGoal({});
-      expect(llm.signal()).toMatchObject({
+      expect(llm.signal().aborted).toBe(false);
+      clock.advanceBy(1_000);
+      expect(llm.signal().aborted).toBe(false);
+      expect((await ctx.rpc.getGoal({})).goal).toBeNull();
+    } finally {
+      await ctx.dispose();
+    }
+  });
+
+  it('keeps the goal-cancellation abort authoritative on a goal continuation turn before the wall-clock deadline', async () => {
+    const clock = new ManualGoalDeadlineScheduler();
+    let callIndex = 0;
+    let continuationSignal: AbortSignal | undefined;
+    const continuationStarted = deferred();
+    const ctx = createTestAgent(appService(IGoalDeadlineScheduler, clock), {
+      generate: async (_chat, _systemPrompt, _tools, _history, _callbacks, options) => {
+        callIndex += 1;
+        if (callIndex === 1) {
+          options?.onRequestStart?.();
+          return {
+            id: 'resp-first-step',
+            message: { role: 'assistant', content: [{ type: 'text', text: 'first step' }], toolCalls: [] },
+            usage: { inputOther: 10, output: 5, inputCacheRead: 0, inputCacheCreation: 0 },
+            finishReason: 'completed',
+            rawFinishReason: 'stop',
+          };
+        }
+        const signal = options?.signal;
+        if (signal === undefined) throw new Error('Expected an LLM abort signal');
+        options?.onRequestStart?.();
+        continuationSignal = signal;
+        continuationStarted.resolve();
+        return waitForAbort(signal);
+      },
+    });
+    try {
+      ctx.configure();
+      await ctx.rpc.createGoal({ objective: 'finish bounded work' });
+      await ctx
+        .get(IAgentGoalService)
+        .setBudgetLimits({ budgetLimits: { wallClockBudgetMs: 1_000 } }, 'user');
+      await ctx.rpc.prompt({ input: [{ type: 'text', text: 'start work' }] });
+      await continuationStarted.promise;
+
+      await ctx.rpc.cancelGoal({});
+      expect(continuationSignal).toMatchObject({
         aborted: true,
         reason: expect.objectContaining({ message: 'Goal cancelled' }),
       });
-      expect(isUserCancellation(llm.signal().reason)).toBe(false);
+      expect(isUserCancellation(continuationSignal?.reason)).toBe(false);
       clock.advanceBy(1_000);
 
       await ctx.untilTurnEnd();
       expect((await ctx.rpc.getGoal({})).goal).toBeNull();
+    } finally {
+      await ctx.dispose();
+    }
+  });
+
+  it('replaces an existing goal when createGoal is called with replace: true and lets user completeGoal regardless of running subagents while blocking model markComplete', async () => {
+    const ctx = createTestAgent();
+    try {
+      ctx.configure();
+      const goals = ctx.get(IAgentGoalService);
+      const tasks = ctx.get(IAgentTaskService);
+      const first = await goals.createGoal({ objective: 'first objective' }, 'user');
+      expect(first.objective).toBe('first objective');
+      const replaced = await goals.createGoal({ objective: 'second objective', replace: true }, 'user');
+      expect(replaced.objective).toBe('second objective');
+      expect(replaced.goalId).not.toBe(first.goalId);
+      let finishSubagent!: (value: { result: string }) => void;
+      const completion = new Promise<{ result: string }>((resolve) => { finishSubagent = resolve; });
+      const subagentTaskId = tasks.registerTask(new SubagentTask({
+        agentId: 'child-1',
+        profileName: 'worker',
+        completion,
+      }, 'background child', new AbortController()));
+      expect(tasks.getTask(subagentTaskId)?.goalId).toBe(replaced.goalId);
+      await expect(goals.markComplete({ reason: 'model early' }, 'model')).rejects.toThrow(/subagents are still running/i);
+      const completed = await goals.completeGoal({ reason: 'user done' }, 'user');
+      expect(completed).toMatchObject({ goalId: replaced.goalId, status: 'complete' });
+      expect(goals.getGoal().goal).toBeNull();
+      expect(tasks.getTask(subagentTaskId)?.status).toBe('running');
+      finishSubagent({ result: 'done' });
     } finally {
       await ctx.dispose();
     }

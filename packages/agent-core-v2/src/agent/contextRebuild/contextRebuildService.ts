@@ -42,6 +42,8 @@ import {
 export class AgentContextRebuildService extends Disposable implements IAgentContextRebuildService {
   declare readonly _serviceBrand: undefined;
   private pending: Promise<unknown> = Promise.resolve();
+  private pendingManual = false;
+  private pendingManualRunner: Promise<void> | undefined;
 
   constructor(
     @IAgentScopeContext private readonly scope: IAgentScopeContext,
@@ -127,8 +129,128 @@ export class AgentContextRebuildService extends Disposable implements IAgentCont
     await this.dispatcher.dispatch(new ContextRebuildPreferenceChanged({ enabled }));
   }
 
-  rebuild(signal?: AbortSignal): Promise<ContextRebuildResult> {
-    return this.exclusive(() => this.execute('quiescence', 'manual', signal, true));
+  async rebuild(signal?: AbortSignal): Promise<ContextRebuildResult> {
+    if (this.scope.agentId !== MAIN_AGENT_ID) {
+      throw new Error2(ErrorCodes.REQUEST_INVALID, 'Context rebuild is only available for the main agent.');
+    }
+    await this.executionControl.ready();
+    if (this.executionControl.resumePoint(this.scope.agentId) !== undefined) {
+      throw new Error2(ErrorCodes.REQUEST_INVALID, 'Resume the paused execution before rebuilding context.');
+    }
+    if (this.pendingManual) {
+      this.ensurePendingManualRunner();
+      return this.queuedResult();
+    }
+    const quiescence = this.compaction.isCompacting()
+      ? undefined
+      : this.loop.tryAcquireQuiescence({ pendingSteps: 'preserve' });
+    if (quiescence === undefined) {
+      this.pendingManual = true;
+      this.ensurePendingManualRunner();
+      return this.queuedResult();
+    }
+    try {
+      return await this.exclusive(() => this.stages('manual', signal, true));
+    } finally {
+      await quiescence.dispose();
+    }
+  }
+
+  private queuedResult(): ContextRebuildResult {
+    return {
+      rebuilt: [],
+      changed: false,
+      outcome: 'applied',
+      queued: true,
+      unsupported: this.limits().map((item) => ({ ...item })),
+      appliesOn: 'next_request',
+      readiness: {
+        mcp: [],
+        plugins: { state: 'pending', errors: [] },
+      },
+    };
+  }
+
+  private ensurePendingManualRunner(): void {
+    if (this.pendingManualRunner !== undefined) return;
+    const runner = this.runPendingManualWhenIdle().finally(() => {
+      if (this.pendingManualRunner === runner) {
+        this.pendingManualRunner = undefined;
+      }
+      if (this.pendingManual && !this._store.isDisposed && !this.loopHoldsUndrainableWork()) {
+        this.ensurePendingManualRunner();
+      }
+    });
+    this.pendingManualRunner = runner;
+  }
+
+  private async runPendingManualWhenIdle(): Promise<void> {
+    while (this.pendingManual && !this._store.isDisposed) {
+      let quiescence = this.compaction.isCompacting()
+        ? undefined
+        : this.loop.tryAcquireQuiescence({ pendingSteps: 'preserve' });
+      if (quiescence === undefined) {
+        await this.waitForPendingManualOpportunity();
+        if (!this.pendingManual || this._store.isDisposed) return;
+        if (this.compaction.isCompacting()) continue;
+        quiescence = this.loop.tryAcquireQuiescence({ pendingSteps: 'preserve' });
+        if (quiescence === undefined) {
+          if (this.loopHoldsUndrainableWork()) return;
+          continue;
+        }
+      }
+      this.pendingManual = false;
+      try {
+        await this.exclusive(() => this.stages('manual', undefined, false));
+      } catch (error) {
+        this.log.error('queued manual context rebuild failed', { error });
+      } finally {
+        await quiescence.dispose();
+      }
+    }
+  }
+
+  private async waitForPendingManualOpportunity(): Promise<void> {
+    const activeCompaction = this.compaction.compacting;
+    if (activeCompaction !== null && activeCompaction !== undefined) {
+      await activeCompaction.promise.catch(() => undefined);
+      return;
+    }
+    const settled = typeof this.loop.settled === 'function' ? this.loop.settled() : undefined;
+    const workChanged = this.loop.onDidChangeWork;
+    const compactionFinished = this.compaction.onDidFinishCompaction;
+    if (settled === undefined && workChanged === undefined && compactionFinished === undefined) {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const subscriptions: Array<{ dispose(): void }> = [];
+      const finish = (): void => {
+        if (done) return;
+        done = true;
+        for (const sub of subscriptions) sub.dispose();
+        resolve();
+      };
+      if (workChanged !== undefined) subscriptions.push(workChanged(finish));
+      if (compactionFinished !== undefined) subscriptions.push(compactionFinished(finish));
+      if (settled !== undefined) void settled.then(finish, finish);
+    });
+  }
+
+  private loopHoldsUndrainableWork(): boolean {
+    const status = this.loop.status();
+    return (
+      status.state === 'idle' &&
+      status.finalizing !== true &&
+      status.executionPaused !== true &&
+      status.pendingTurnIds.length === 0 &&
+      status.hasPendingRequests
+    );
+  }
+
+  override dispose(): void | Promise<void> {
+    this.pendingManual = false;
+    return super.dispose();
   }
 
   private canRebuildAfterClear(): boolean {
@@ -141,7 +263,7 @@ export class AgentContextRebuildService extends Disposable implements IAgentCont
     if (this.control().enabled !== true) return Promise.resolve();
     return this.exclusive(async () => {
       if (this.control().enabled !== true) return;
-      await this.execute('boundary', trigger, signal, false);
+      await this.stages(trigger, signal, false);
     });
   }
 
@@ -149,36 +271,6 @@ export class AgentContextRebuildService extends Disposable implements IAgentCont
     const run = this.pending.then(work, work);
     this.pending = run.then(() => undefined, () => undefined);
     return run;
-  }
-
-  private async execute(
-    admission: 'quiescence' | 'boundary',
-    trigger: ContextRebuildTrigger,
-    signal: AbortSignal | undefined,
-    propagate: boolean,
-  ): Promise<ContextRebuildResult> {
-    if (admission === 'quiescence') {
-      if (this.scope.agentId !== MAIN_AGENT_ID) {
-        throw new Error2(ErrorCodes.REQUEST_INVALID, 'Context rebuild is only available for the main agent.');
-      }
-      await this.executionControl.ready();
-      if (this.executionControl.resumePoint(this.scope.agentId) !== undefined) {
-        throw new Error2(ErrorCodes.REQUEST_INVALID, 'Resume the paused execution before rebuilding context.');
-      }
-      const quiescence = this.loop.tryAcquireQuiescence({ pendingSteps: 'preserve' });
-      if (quiescence === undefined) {
-        throw new Error2(
-          ErrorCodes.REQUEST_INVALID,
-          'The session is busy. Wait for the current turn to finish, then rebuild context again.',
-        );
-      }
-      try {
-        return await this.stages(trigger, signal, propagate);
-      } finally {
-        await quiescence.dispose();
-      }
-    }
-    return this.stages(trigger, signal, propagate);
   }
 
   private stages(

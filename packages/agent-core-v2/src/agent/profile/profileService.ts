@@ -118,7 +118,8 @@ import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { IConfigService } from '#/app/config/config';
 import { IAgentMemorySnapshot, type MemoryPersonaContext } from '#/app/memory/memorySnapshot';
 import { IPersonaStore } from '#/app/persona/personaStore';
-import { ISessionActivityView } from '#/session/sessionActivity/sessionActivity';
+import { IAgentExecutionService } from '#/agent/execution/execution';
+import { IAgentLoopService } from '#/agent/loop/loop';
 import type { PersonaSnapshot } from '@kiki/agent-profiles/personaFile';
 import {
   applyPersonaPrompt,
@@ -409,7 +410,6 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     @IAgentScopeContext private readonly agentScope: IAgentScopeContext,
     @IAgentMemorySnapshot private readonly memorySnapshot: IAgentMemorySnapshot,
     @ISessionMetadata private readonly metadata: ISessionMetadata,
-    @ref(ISessionActivityView) private readonly sessionActivity: LiveRef<ISessionActivityView>,
     @ref(ILogService) private readonly log: LiveRef<ILogService>,
     @IPersonaStore private readonly personas?: IPersonaStore,
     @IEventBus eventBus?: IEventBus,
@@ -421,6 +421,8 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     @ref(IOptionalCapabilityPolicy) private readonly optionalCapabilityRef?: LiveRef<IOptionalCapabilityPolicy>,
     @ref(IAgentContextMemoryService) private readonly contextMemoryRef?: LiveRef<IAgentContextMemoryService>,
     @ref(IModelAliasService) private readonly modelAliasesRef?: LiveRef<IModelAliasService>,
+    @ref(IAgentLoopService) private readonly loopRef?: LiveRef<IAgentLoopService>,
+    @ref(IAgentExecutionService) private readonly executionRef?: LiveRef<IAgentExecutionService>,
   ) {
     super();
     this.delegationPosition = resolveDelegationPosition(
@@ -3063,56 +3065,68 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
   }
 
   async applyPersonaSettings(restoreDefaults = false): Promise<void> {
-    await this.systemPromptRefreshTail.catch(() => undefined);
-    const previous = this.profileState;
-    if (previous.personaId === undefined) throw new Error2(ErrorCodes.REQUEST_INVALID, 'This conversation has no persona binding.');
-    const assertCurrent = () => {
-      const activity = this.sessionActivity.current;
-      if (activity === undefined) throw new Error2(ErrorCodes.CONFIG_INVALID, 'Session activity is unavailable; persona settings cannot be applied safely.');
-      if (this.profileState !== previous || activity.state().busy) {
-        throw new Error2(ErrorCodes.REQUEST_INVALID, 'Wait for this conversation to become idle before applying persona settings.');
+    const runApply = async (): Promise<void> => {
+      await this.systemPromptRefreshTail.catch(() => undefined);
+      const previous = this.profileState;
+      if (previous.personaId === undefined) throw new Error2(ErrorCodes.REQUEST_INVALID, 'This conversation has no persona binding.');
+      const assertCurrent = () => {
+        if (this.profileState !== previous) {
+          throw new Error2(ErrorCodes.REQUEST_INVALID, 'Persona settings changed while applying; retry.');
+        }
+      };
+      assertCurrent();
+      const persona = await this.loadPersonaSnapshot(previous.personaId);
+      const overrides = restoreDefaults ? {} : previous.personaOverrides ?? {
+        profile: previous.routeId ?? previous.profileName, model: previous.modelAlias, thinking: previous.thinkingLevel,
+      };
+      const sameProfile = overrides.profile !== undefined && (overrides.profile === previous.profileName || overrides.profile === previous.routeId);
+      const saved = {
+        activeProfile: this.activeProfile, activeProfileDefinitionId: this.activeProfileDefinitionId,
+        cognition: this.cognitionBinding, cognitionRevision: this.cognitionRevision,
+        diagnostics: this.boundPromptDiagnostics, promptFields: this.promptFieldSnapshot,
+        signature: this.promptConfigurationSignature, persona: this.personaSnapshot,
+        skills: this.frozenSkillListing, plugins: this.frozenPluginSections,
+      };
+      try {
+        await this.bind({
+          endpoint: sameProfile && overrides.model === previous.modelAlias ? previous.endpoint : undefined,
+          persona: previous.personaId, personaSnapshot: persona, personaOverrides: overrides,
+          profile: previous.routeId !== undefined && sameProfile ? undefined : overrides.profile,
+          route: previous.routeId !== undefined && sameProfile ? previous.routeId : undefined,
+          resolvedProfile: sameProfile && previous.routeId === undefined ? this.resolveActiveProfile() : undefined,
+          model: overrides.model, thinking: overrides.thinking, roomPrompt: previous.roomPrompt,
+          lease: previous.appliedLease, spawnPolicy: previous.spawnPolicy,
+          dispatchDecision: previous.dispatchDecision, executionRestriction: previous.executionRestriction,
+          allowParentNotify: previous.allowParentNotify, delegationPosition: this.delegationPosition,
+        }, assertCurrent);
+      } catch (error) {
+        if (this.profileState === previous) {
+          this.activeProfile = saved.activeProfile;
+          this.activeProfileDefinitionId = saved.activeProfileDefinitionId;
+          this.cognitionBinding = saved.cognition;
+          this.cognitionRevision = saved.cognitionRevision;
+          this.boundPromptDiagnostics = saved.diagnostics;
+          this.promptFieldSnapshot = saved.promptFields;
+          this.promptConfigurationSignature = saved.signature;
+          this.personaSnapshot = saved.persona;
+          this.frozenSkillListing = saved.skills;
+          this.frozenPluginSections = saved.plugins;
+        }
+        throw error;
       }
     };
-    assertCurrent();
-    const persona = await this.loadPersonaSnapshot(previous.personaId);
-    const overrides = restoreDefaults ? {} : previous.personaOverrides ?? {
-      profile: previous.routeId ?? previous.profileName, model: previous.modelAlias, thinking: previous.thinkingLevel,
-    };
-    const sameProfile = overrides.profile !== undefined && (overrides.profile === previous.profileName || overrides.profile === previous.routeId);
-    const saved = {
-      activeProfile: this.activeProfile, activeProfileDefinitionId: this.activeProfileDefinitionId,
-      cognition: this.cognitionBinding, cognitionRevision: this.cognitionRevision,
-      diagnostics: this.boundPromptDiagnostics, promptFields: this.promptFieldSnapshot,
-      signature: this.promptConfigurationSignature, persona: this.personaSnapshot,
-      skills: this.frozenSkillListing, plugins: this.frozenPluginSections,
-    };
-    try {
-      await this.bind({
-        endpoint: sameProfile && overrides.model === previous.modelAlias ? previous.endpoint : undefined,
-        persona: previous.personaId, personaSnapshot: persona, personaOverrides: overrides,
-        profile: previous.routeId !== undefined && sameProfile ? undefined : overrides.profile,
-        route: previous.routeId !== undefined && sameProfile ? previous.routeId : undefined,
-        resolvedProfile: sameProfile && previous.routeId === undefined ? this.resolveActiveProfile() : undefined,
-        model: overrides.model, thinking: overrides.thinking, roomPrompt: previous.roomPrompt,
-        lease: previous.appliedLease, spawnPolicy: previous.spawnPolicy,
-        dispatchDecision: previous.dispatchDecision, executionRestriction: previous.executionRestriction,
-        allowParentNotify: previous.allowParentNotify, delegationPosition: this.delegationPosition,
-      }, assertCurrent);
-    } catch (error) {
-      if (this.profileState === previous) {
-        this.activeProfile = saved.activeProfile;
-        this.activeProfileDefinitionId = saved.activeProfileDefinitionId;
-        this.cognitionBinding = saved.cognition;
-        this.cognitionRevision = saved.cognitionRevision;
-        this.boundPromptDiagnostics = saved.diagnostics;
-        this.promptFieldSnapshot = saved.promptFields;
-        this.promptConfigurationSignature = saved.signature;
-        this.personaSnapshot = saved.persona;
-        this.frozenSkillListing = saved.skills;
-        this.frozenPluginSections = saved.plugins;
-      }
-      throw error;
+    const loop = this.loopRef?.current;
+    if (loop !== undefined && loop.status().state === 'running') {
+      await loop.atStepBoundary(async () => {
+        await runApply();
+      }, { preemptForeground: false });
+      return;
     }
+    const execution = this.executionRef?.current;
+    if (execution !== undefined && execution.status().state !== 'idle') {
+      await execution.settled();
+    }
+    await runApply();
   }
 
   async rebuildPromptContext(options?: { readonly preserveUnchangedRenderGeneration?: boolean }): Promise<void> {

@@ -1077,6 +1077,7 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
             req.body.plan_gate === undefined &&
             req.body.plan_mode === undefined &&
             req.body.goal_objective === undefined &&
+            req.body.goal_replace === undefined &&
             req.body.goal_follow_up_timing === undefined &&
             req.body.goal_initial_status === undefined &&
             req.body.goal_control === undefined &&
@@ -1096,6 +1097,7 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
                 planGate: req.body.plan_gate,
                 planMode: req.body.plan_mode,
                 goalObjective: req.body.goal_objective,
+                goalReplace: req.body.goal_replace,
                 goalFollowUpTiming: req.body.goal_follow_up_timing,
                 goalInitialStatus: req.body.goal_initial_status,
                 goalControl: req.body.goal_control,
@@ -1614,6 +1616,7 @@ function preemptLiveDurableSteer(
     (body.plan_gate !== undefined && body.plan_gate !== liveAgent.accessor.get(IAgentPlanService).planGate) ||
     (body.plan_mode !== undefined && body.plan_mode !== liveAgent.accessor.get(IAgentPlanService).isActive) ||
     body.goal_objective !== undefined ||
+    body.goal_replace !== undefined ||
     body.goal_control !== undefined ||
     body.persona_greeting_reply === true
   ) {

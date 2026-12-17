@@ -60,7 +60,7 @@ import { IEventBus } from '#/app/event/eventBus';
 import { IEventDispatcher } from '#/state/eventDispatcher';
 import { defineState } from '#/state/state';
 
-import { IAgentGoalService, type GoalReasonInput, type ResumeGoalInput } from './goal';
+import { IAgentGoalService, type GoalHistoryRewriteHandle, type GoalReasonInput, type ResumeGoalInput } from './goal';
 import { TASK_WAIT_FLAG_ID } from '#/agent/tools/task/task-wait/flag';
 import { IGoalDeadlineScheduler } from './goalDeadlineScheduler';
 import { goalSnapshot } from './goalSnapshot';
@@ -258,6 +258,11 @@ export class AgentGoalService extends Disposable implements IAgentGoalService {
   private readonly goalAdmission = this._register(new MutableDisposable<WorkAdmission>());
   private readonly independentScheduledTurns = new Set<number>();
   private readonly notificationTurns = new Set<number>();
+  private readonly continuationTurnIds = new Set<number>();
+  private readonly rewriteCancelledTurnIds = new Set<number>();
+  private readonly rewriteCancelledPromptIds = new Set<string>();
+  private barrierBlockedPrompt = false;
+  private historyRewriteBarrierDepth = 0;
   private pendingContinuation?: PendingContinuation;
   private yieldedGoalId?: string;
 
@@ -415,6 +420,18 @@ export class AgentGoalService extends Disposable implements IAgentGoalService {
       this._register(this.executionControl.onDidChange(() => this.syncGoalAdmission()));
     }
     this._register(this.eventBus.subscribe(PromptCompleted, (event) => {
+      const rewriteCancelled = this.rewriteCancelledPromptIds.delete(event.promptId);
+      if (rewriteCancelled) {
+        this.yieldedGoalId = undefined;
+        return;
+      }
+      if (this.historyRewriteBarrierDepth > 0) {
+        if (event.reason === 'blocked') {
+          this.barrierBlockedPrompt = true;
+        }
+        this.yieldedGoalId = undefined;
+        return;
+      }
       if (event.reason === 'completed' || this.yieldedGoalId === undefined) return;
       const goalId = this.yieldedGoalId;
       this.yieldedGoalId = undefined;
@@ -534,6 +551,59 @@ export class AgentGoalService extends Disposable implements IAgentGoalService {
   isGoalToolTarget(turnId: number, goalId: string): boolean {
     this.assertSupportedAgent();
     return this.goalTurnTargets.get(turnId) === goalId;
+  }
+
+  beginHistoryRewrite(): GoalHistoryRewriteHandle {
+    if (this.historyRewriteBarrierDepth === 0) {
+      this.barrierBlockedPrompt = false;
+    }
+    this.historyRewriteBarrierDepth += 1;
+    if (this.pendingContinuation !== undefined) {
+      if (this.pendingContinuation.turnId !== undefined) {
+        this.rewriteCancelledTurnIds.add(this.pendingContinuation.turnId);
+      }
+      this.cancelPendingContinuation(true, abortError('Goal continuation deferred for history rewrite'));
+    }
+    let completed = false;
+    return {
+      markCancellingTurn: (turnId: number | undefined): void => {
+        if (turnId !== undefined) this.rewriteCancelledTurnIds.add(turnId);
+      },
+      markCancellingPrompt: (promptId: string | undefined): void => {
+        if (promptId !== undefined) this.rewriteCancelledPromptIds.add(promptId);
+      },
+      complete: (options?: {
+        readonly evaluateScheduling?: boolean;
+        readonly replacementOutcome?: 'blocked' | 'failed' | 'cancelled';
+      }): void => {
+        if (completed) return;
+        completed = true;
+        this.historyRewriteBarrierDepth = Math.max(0, this.historyRewriteBarrierDepth - 1);
+        if (this.historyRewriteBarrierDepth === 0) {
+          const blockedDuringBarrier = this.barrierBlockedPrompt;
+          this.barrierBlockedPrompt = false;
+          if (this.isSupportedAgent) {
+            const state = this.goalState;
+            if (state !== null && state.status === 'active') {
+              if (options?.replacementOutcome === 'blocked' || blockedDuringBarrier) {
+                void this.markBlocked({ reason: 'Blocked by UserPromptSubmit hook' }, 'runtime')
+                  .catch((error) => this.settleGoalAfterContinuationFailure(error, state.goalId));
+              } else if (options?.replacementOutcome === 'failed') {
+                void this.pauseActiveGoal({ reason: 'User prompt failed before goal continuation' }, 'runtime')
+                  .catch((error) => this.settleGoalAfterContinuationFailure(error, state.goalId));
+              } else if (options?.evaluateScheduling === true) {
+                if (this.blockIfBudgetReached(state) === null) {
+                  this.launchContinuationTurn(state.goalId);
+                }
+              } else if (this.liveTurnId === undefined && this.pendingContinuation === undefined) {
+                this.yieldedGoalId = state.goalId;
+              }
+            }
+          }
+          this.syncGoalAdmission();
+        }
+      },
+    };
   }
 
   createGoal(input: CreateGoalInput, actor: GoalActor = 'user'): Promise<GoalSnapshot> {
@@ -773,8 +843,13 @@ export class AgentGoalService extends Disposable implements IAgentGoalService {
     this.assertSupportedAgent();
     const state = this.requireState();
     const snapshot = this.toSnapshot(state);
-    if (state.status === 'active' && this.liveTurnId !== undefined) {
-      this.loopService.cancel(this.liveTurnId, abortError('Goal cancelled'));
+    const liveTurnId = this.liveTurnId;
+    const isContinuationTurn = liveTurnId !== undefined && (
+      this.continuationTurnIds.has(liveTurnId) ||
+      this.pendingContinuation?.turnId === liveTurnId
+    );
+    if (state.status === 'active' && isContinuationTurn) {
+      this.loopService.cancel(liveTurnId, abortError('Goal cancelled'));
     }
     this.clearInternal(actor);
     if (actor === 'user') {
@@ -799,6 +874,27 @@ export class AgentGoalService extends Disposable implements IAgentGoalService {
     return snapshot;
   }
 
+  async completeGoal(
+    input: GoalReasonInput = {},
+    actor: GoalActor = 'user',
+  ): Promise<GoalSnapshot> {
+    this.assertSupportedAgent();
+    const state = this.requireState();
+    if (state.status === 'complete') {
+      throw new Error2(ErrorCodes.GOAL_STATUS_INVALID, 'Goal is already complete');
+    }
+    if (actor === 'model' && this.tasks.list(true).some((task) => task.kind === 'agent' && task.goalId === state.goalId)) {
+      throw new Error2(ErrorCodes.GOAL_STATUS_INVALID, 'Cannot complete the goal while its subagents are still running');
+    }
+    this.dispatchCompletion(state, input.reason, actor);
+    const completed = this.requireState();
+    const snapshot = this.toSnapshot(completed);
+    this.emitCompletion(completed, snapshot, input.reason, actor);
+    this.trackStatusChanged(completed, actor);
+    this.clearInternal(actor, { preserveLiveContinuation: true });
+    return snapshot;
+  }
+
   async markComplete(
     input: GoalReasonInput = {},
     actor: GoalActor = 'model',
@@ -806,7 +902,7 @@ export class AgentGoalService extends Disposable implements IAgentGoalService {
     this.assertSupportedAgent();
     const state = this.goalState;
     if (state === null || state.status !== 'active') return null;
-    if (this.tasks.list(true).some((task) => task.kind === 'agent' && task.goalId === state.goalId)) {
+    if (actor === 'model' && this.tasks.list(true).some((task) => task.kind === 'agent' && task.goalId === state.goalId)) {
       throw new Error2(ErrorCodes.GOAL_STATUS_INVALID, 'Cannot complete the goal while its subagents are still running');
     }
     this.dispatchCompletion(state, input.reason, actor);
@@ -881,6 +977,8 @@ export class AgentGoalService extends Disposable implements IAgentGoalService {
     const notificationTurn = origin.kind === 'task';
     if (notificationTurn) this.notificationTurns.add(turnId);
     else this.notificationTurns.delete(turnId);
+    if (isGoalContinuationOrigin(origin)) this.continuationTurnIds.add(turnId);
+    else this.continuationTurnIds.delete(turnId);
     const independentScheduled = isIndependentScheduledOrigin(origin);
     if (independentScheduled || notificationTurn) {
       this.independentScheduledTurns.add(turnId);
@@ -1006,9 +1104,13 @@ export class AgentGoalService extends Disposable implements IAgentGoalService {
   ): Promise<void> {
     try {
       const notificationTurn = this.notificationTurns.has(turnId);
+      const rewriteCancelled = this.rewriteCancelledTurnIds.delete(turnId);
       const { goalId, lifecycleGoalId, starterTurn } = this.clearTurnTracking(turnId);
       const resumeContinuation = this.resumeContinuation;
       if (resumeContinuation?.turnId === turnId) this.resumeContinuation = undefined;
+      if (rewriteCancelled && result.reason === 'cancelled') {
+        return;
+      }
       if (resumeContinuation?.turnId === turnId && result.reason === 'cancelled') {
         const state = this.goalState;
         if (state === null || state.status !== 'active' || state.goalId !== resumeContinuation.goalId) {
@@ -1062,6 +1164,7 @@ export class AgentGoalService extends Disposable implements IAgentGoalService {
     const starterTurn = this.goalStarterTurns.delete(turnId);
     this.independentScheduledTurns.delete(turnId);
     this.notificationTurns.delete(turnId);
+    this.continuationTurnIds.delete(turnId);
     this.goalDrivenTurns.delete(turnId);
     this.countedGoalTurns.delete(turnId);
     this.goalOutcomeToolResultTurns.delete(turnId);
@@ -1119,6 +1222,7 @@ export class AgentGoalService extends Disposable implements IAgentGoalService {
   }
 
   private launchContinuationTurn(goalId: string, stepCapped = false): void {
+    if (this.historyRewriteBarrierDepth > 0) return;
     if (!this.isActiveGoal(goalId)) return;
     if (this.pendingContinuation !== undefined) return;
     const state = this.goalState;
@@ -1216,6 +1320,7 @@ export class AgentGoalService extends Disposable implements IAgentGoalService {
   }
 
   private canLaunchContinuation(): boolean {
+    if (this.historyRewriteBarrierDepth > 0) return false;
     if (this.liveTurnId !== undefined || this.pendingContinuation !== undefined) return false;
     const status = this.loopService.status();
     const pendingKinds = status.pendingRequestKinds;
@@ -1261,7 +1366,14 @@ export class AgentGoalService extends Disposable implements IAgentGoalService {
     reason?: unknown,
   ): void {
     const pending = this.pendingContinuation;
-    if (preserveLiveContinuation && pending?.turnId === this.liveTurnId) return;
+    const activeTurnId = this.loopService.status().activeTurnId;
+    if (
+      preserveLiveContinuation &&
+      pending?.turnId !== undefined &&
+      (pending.turnId === this.liveTurnId || pending.turnId === activeTurnId)
+    ) {
+      return;
+    }
     this.pendingContinuation = undefined;
     const cancellation = reason ?? abortError('Goal continuation cancelled');
     const aborted = pending?.receipt.abort(cancellation);

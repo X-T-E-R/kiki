@@ -56,6 +56,7 @@ export interface FullCompactionTask {
   readonly tokenCount: number;
   readonly beginTime?: number;
   readonly traceId?: string;
+  readonly phase?: 'preparing' | 'committing' | 'finalizing';
   requestedStrategy?: 'summarize' | 'relay';
   /** Strategy recorded on the durable result. Absent until that result is committed. */
   readonly committedStrategy?: 'summarize' | 'relay';
@@ -93,6 +94,10 @@ export interface IAgentFullCompactionService {
   isCompacting(): boolean;
   begin(input: FullCompactionInput): boolean;
   cancel(): void;
+  /** Cancels only an active compaction still in preparing phase, leaving queued manual compaction intact. */
+  cancelPreparing?(): boolean;
+  /** Temporarily holds queued manual compaction from starting until disposed. */
+  suspendQueuedManual?(): import('#/_base/di/lifecycle').IDisposable;
   prepareSummary(input: PrepareSummaryInput, signal: AbortSignal): Promise<string | undefined>;
   prepareModelSwitchSummary(history: readonly import('#/agent/contextMemory/types').ContextMessage[], signal: AbortSignal, onSummarizing?: () => void | Promise<void>): Promise<string | undefined>;
   getAutoCompact(): import('./autoCompact').ResolvedAutoCompact;

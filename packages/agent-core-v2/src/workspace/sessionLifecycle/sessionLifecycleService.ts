@@ -28,6 +28,7 @@ import { LifecycleScope } from '#/app/scopes';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { IConfigService } from '#/app/config/config';
 import { IEventService } from '#/app/event/event';
+import { SessionMetaUpdated } from '#/session/sessionMetadata/sessionMetaEvents';
 import {
   CHILD_SESSION_KIND,
   CHILD_SESSION_KIND_KEY,
@@ -377,12 +378,18 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
   readonly onDidArchiveSession: Event<SessionArchivedEvent> = this._onDidArchiveSession.event;
   private readonly _onDidForkSession = this._register(new Emitter<SessionForkedEvent>());
   readonly onDidForkSession: Event<SessionForkedEvent> = this._onDidForkSession.event;
+  private readonly _onDidReadyPendingEphemeralSave = this._register(new Emitter<string>());
+  readonly onDidReadyPendingEphemeralSave: Event<string> = this._onDidReadyPendingEphemeralSave.event;
   private readonly resuming = new Map<string, Promise<ISessionScopeHandle | undefined>>();
   private readonly sessionLocks = new Map<string, IStorageLock>();
   private readonly lockReleases = new Map<string, Promise<void>>();
   private readonly deferredSessionLockReleases = new Set<string>();
   private readonly resumeFailures = new Map<string, Error>();
   private readonly ephemeralSessions = new Set<string>();
+  private readonly ephemeralMovedToTarget = new Set<string>();
+  private readonly pendingEphemeralSaves = new Map<string, IDisposable>();
+  private readonly ephemeralSaveRequested = new Set<string>();
+  private readonly ephemeralSaveErrors = new Map<string, string>();
   private readonly checkpointTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly checkpointSaves = new Map<string, Promise<boolean>>();
   private readonly checkpointSubscriptions = new Map<string, IDisposable>();
@@ -439,6 +446,18 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
   }
 
   override async dispose(): Promise<void> {
+    const pendingSaves = [...this.ephemeralSaveRequested];
+    for (const sessionId of pendingSaves) {
+      try {
+        await this.saveEphemeral(sessionId, { forceOnClose: true });
+      } catch (error) {
+        this.log.error('failed to flush pending temporary session save during disposal', { sessionId, error });
+      }
+    }
+    for (const subscription of this.pendingEphemeralSaves.values()) await subscription.dispose();
+    this.pendingEphemeralSaves.clear();
+    this.ephemeralSaveRequested.clear();
+    this.ephemeralSaveErrors.clear();
     const sessions = [...this.sessions].toReversed();
     for (const [, handle] of sessions) this.revokePrePersistence(handle);
     this.sessions.clear();
@@ -467,6 +486,54 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     return this.ephemeralSessions.has(sessionId);
   }
 
+  isEphemeralMovedToTarget(sessionId: string): boolean {
+    return this.ephemeralMovedToTarget.has(sessionId);
+  }
+
+  isEphemeralSavePending(sessionId: string): boolean {
+    return this.ephemeralSaveRequested.has(sessionId) && !this.ephemeralSaveErrors.has(sessionId);
+  }
+
+  isEphemeralSaveProtected(sessionId: string): boolean {
+    return this.ephemeralSaveRequested.has(sessionId);
+  }
+
+  ephemeralSaveError(sessionId: string): string | undefined {
+    return this.ephemeralSaveErrors.get(sessionId);
+  }
+
+  private stopEphemeralSaveWatcher(sessionId: string): void {
+    const existing = this.pendingEphemeralSaves.get(sessionId);
+    if (existing === undefined) return;
+    this.pendingEphemeralSaves.delete(sessionId);
+    void Promise.resolve(existing.dispose()).catch(onUnexpectedError);
+  }
+
+  private clearPendingEphemeralSave(sessionId: string): void {
+    this.stopEphemeralSaveWatcher(sessionId);
+    this.ephemeralSaveRequested.delete(sessionId);
+    this.ephemeralSaveErrors.delete(sessionId);
+  }
+
+  private queueEphemeralSave(sessionId: string, handle: ISessionScopeHandle): void {
+    if (this.pendingEphemeralSaves.has(sessionId)) return;
+    const activityView = handle.accessor.get(ISessionActivityView);
+    const subscription = activityView.onDidChange((event) => {
+      if (event.state.busy || event.state.pendingInteraction !== 'none') return;
+      if (!this.pendingEphemeralSaves.has(sessionId)) return;
+      this._onDidReadyPendingEphemeralSave.fire(sessionId);
+    });
+    this.pendingEphemeralSaves.set(sessionId, subscription);
+    const current = activityView.state();
+    if (!current.busy && current.pendingInteraction === 'none') {
+      queueMicrotask(() => {
+        if (this.pendingEphemeralSaves.has(sessionId)) {
+          this._onDidReadyPendingEphemeralSave.fire(sessionId);
+        }
+      });
+    }
+  }
+
   private optionalPluginUsage(): IPluginUsageService | undefined {
     try {
       return this.instantiation.invokeFunction((accessor) => accessor.get(IPluginUsageService));
@@ -475,8 +542,12 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     }
   }
 
+  private ephemeralScopeOf(sessionId: string): string {
+    return sessionScopeOf(`${this.bootstrap.scope('ephemeral')}/${this.workspaceId}`, sessionId);
+  }
+
   private sessionScope(sessionId: string): string {
-    const root = this.ephemeralSessions.has(sessionId)
+    const root = this.ephemeralSessions.has(sessionId) && !this.ephemeralMovedToTarget.has(sessionId)
       ? `${this.bootstrap.scope('ephemeral')}/${this.workspaceId}`
       : this.handlerScope;
     return sessionScopeOf(root, sessionId);
@@ -552,6 +623,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     } catch (error) {
       creating = false;
       this.ephemeralSessions.delete(sessionId);
+      this.ephemeralMovedToTarget.delete(sessionId);
       throw error;
     }
     try {
@@ -1332,45 +1404,59 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     }
   }
 
-  async saveEphemeral(sessionId: string): Promise<void> {
+  async saveEphemeral(
+    sessionId: string,
+    options?: { readonly forceOnClose?: boolean },
+  ): Promise<'saved' | 'queued'> {
     if (!this.ephemeralSessions.has(sessionId)) {
       throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `temporary session ${sessionId} does not exist`);
     }
-    const ephemeralScope = this.sessionScope(sessionId);
+    const ephemeralScope = this.ephemeralScopeOf(sessionId);
     const ephemeralDir = join(this.bootstrap.homeDir, ephemeralScope);
     const targetScope = sessionScopeOf(this.handlerScope, sessionId);
     const targetDir = join(this.bootstrap.homeDir, targetScope);
-    const targetExists = await this.directoryExists(targetDir);
+    const targetExists = this.ephemeralMovedToTarget.has(sessionId) || await this.directoryExists(targetDir);
+    if (targetExists) {
+      this.ephemeralMovedToTarget.add(sessionId);
+    }
     let sessionCwd: string | undefined;
 
+    this.ephemeralSaveRequested.add(sessionId);
+    this.ephemeralSaveErrors.delete(sessionId);
     if (!targetExists) {
       const handle = this.sessions.get(sessionId);
       let hadMain = false;
       if (handle !== undefined) {
         const activity = handle.accessor.get(ISessionActivityView).state();
-        if (activity.busy || activity.pendingInteraction !== 'none') {
-          throw new Error2(ErrorCodes.SESSION_BUSY, 'temporary session must be idle before saving');
+        if (options?.forceOnClose !== true && (activity.busy || activity.pendingInteraction !== 'none')) {
+          this.queueEphemeralSave(sessionId, handle);
+          return 'queued';
         }
         const context = handle.accessor.get(ISessionContext);
         sessionCwd = context.cwd;
         hadMain = handle.accessor.get(IAgentLifecycleService).get(MAIN_AGENT_ID) !== undefined;
-        await this.close(sessionId);
-      } else {
-        if (!(await this.directoryExists(ephemeralDir))) {
-          throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `temporary session ${sessionId} is closed`);
-        }
-        const closedMeta = await this.docs.get<SessionMeta>(ephemeralScope, 'state.json');
-        sessionCwd = closedMeta?.cwd ?? this.workspaceContext.cwd;
-        hadMain = closedMeta?.agents?.[MAIN_AGENT_ID] !== undefined;
       }
 
       try {
+        this.stopEphemeralSaveWatcher(sessionId);
+        if (handle !== undefined) {
+          await this.close(sessionId);
+        } else {
+          if (!(await this.directoryExists(ephemeralDir))) {
+            throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `temporary session ${sessionId} is closed`);
+          }
+          const closedMeta = await this.docs.get<SessionMeta>(ephemeralScope, 'state.json');
+          sessionCwd = closedMeta?.cwd ?? this.workspaceContext.cwd;
+          hadMain = closedMeta?.agents?.[MAIN_AGENT_ID] !== undefined;
+        }
         const meta = await this.docs.get<SessionMeta>(ephemeralScope, 'state.json');
         if (meta === undefined) {
           throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `temporary session ${sessionId} metadata is missing`);
         }
         await this.storage.moveDirectory(ephemeralScope, targetScope);
+        this.ephemeralMovedToTarget.add(sessionId);
       } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
         if (!(await this.directoryExists(targetDir)) && (await this.directoryExists(ephemeralDir))) {
           try {
             await this.recoverEphemeralSession(sessionId, sessionCwd ?? this.workspaceContext.cwd, hadMain);
@@ -1381,39 +1467,102 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
             });
           }
         }
+        this.ephemeralSaveErrors.set(sessionId, detail);
+        this.event.publish(
+          new SessionMetaUpdated({
+            payload: {
+              agentId: MAIN_AGENT_ID,
+              sessionId,
+              patch: {
+                ephemeral: true,
+                ephemeralSavePending: false,
+                ephemeralSaveError: detail,
+              },
+            },
+          }),
+        );
         throw error;
       }
     }
 
-    const movedMeta = await this.docs.get<SessionMeta>(targetScope, 'state.json');
-    if (movedMeta === undefined) {
-      throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `temporary session ${sessionId} metadata is missing`);
+    const staleHandle = this.sessions.get(sessionId);
+    if (staleHandle !== undefined && staleHandle.accessor.get(ISessionContext).ephemeral === true) {
+      const activity = staleHandle.accessor.get(ISessionActivityView).state();
+      if (options?.forceOnClose !== true && (activity.busy || activity.pendingInteraction !== 'none')) {
+        this.queueEphemeralSave(sessionId, staleHandle);
+        return 'queued';
+      }
     }
-    const updatedMeta = rewriteSavedEphemeralAgentHomedirs(movedMeta, ephemeralDir, targetDir);
-    if (updatedMeta !== movedMeta) {
-      await this.docs.set(targetScope, 'state.json', updatedMeta);
+
+    try {
+      if (staleHandle !== undefined && staleHandle.accessor.get(ISessionContext).ephemeral === true) {
+        this.stopEphemeralSaveWatcher(sessionId);
+        sessionCwd ??= staleHandle.accessor.get(ISessionContext).cwd;
+        await this.close(sessionId);
+      }
+      const movedMeta = await this.docs.get<SessionMeta>(targetScope, 'state.json');
+      if (movedMeta === undefined) {
+        throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `temporary session ${sessionId} metadata is missing`);
+      }
+      const updatedMeta = rewriteSavedEphemeralAgentHomedirs(movedMeta, ephemeralDir, targetDir);
+      if (updatedMeta !== movedMeta) {
+        await this.docs.set(targetScope, 'state.json', updatedMeta);
+      }
+      const effectiveCwd = sessionCwd ?? updatedMeta.cwd ?? this.workspaceContext.cwd;
+      await this.optionalPluginUsage()?.promoteEphemeralSession?.(sessionId);
+      await this.appendSessionIndexEntry(sessionId, effectiveCwd, updatedMeta.worktree?.sourceRoot);
+      this.indexMirror.record({
+        id: sessionId,
+        workspaceId: this.workspaceId,
+        cwd: effectiveCwd,
+        title: updatedMeta.title,
+        lastPrompt: updatedMeta.lastPrompt,
+        createdAt: updatedMeta.createdAt,
+        updatedAt: Math.max(updatedMeta.updatedAt, updatedMeta.activityUpdatedAt ?? 0),
+        ownUpdatedAt: updatedMeta.updatedAt,
+        archived: updatedMeta.archived,
+        private: updatedMeta.private,
+        archivedAt: updatedMeta.archivedAt,
+        custom: updatedMeta.custom,
+        lastTurnReason: updatedMeta.lastTurnReason,
+        usage: updatedMeta.usage,
+        worktree: updatedMeta.worktree,
+      });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      this.ephemeralSaveErrors.set(sessionId, detail);
+      this.event.publish(
+        new SessionMetaUpdated({
+          payload: {
+            agentId: MAIN_AGENT_ID,
+            sessionId,
+            patch: {
+              ephemeral: true,
+              ephemeralSavePending: false,
+              ephemeralSaveError: detail,
+            },
+          },
+        }),
+      );
+      throw error;
     }
-    const effectiveCwd = sessionCwd ?? updatedMeta.cwd ?? this.workspaceContext.cwd;
-    await this.optionalPluginUsage()?.promoteEphemeralSession?.(sessionId);
-    await this.appendSessionIndexEntry(sessionId, effectiveCwd, updatedMeta.worktree?.sourceRoot);
-    this.indexMirror.record({
-      id: sessionId,
-      workspaceId: this.workspaceId,
-      cwd: effectiveCwd,
-      title: updatedMeta.title,
-      lastPrompt: updatedMeta.lastPrompt,
-      createdAt: updatedMeta.createdAt,
-      updatedAt: Math.max(updatedMeta.updatedAt, updatedMeta.activityUpdatedAt ?? 0),
-      ownUpdatedAt: updatedMeta.updatedAt,
-      archived: updatedMeta.archived,
-      private: updatedMeta.private,
-      archivedAt: updatedMeta.archivedAt,
-      custom: updatedMeta.custom,
-      lastTurnReason: updatedMeta.lastTurnReason,
-      usage: updatedMeta.usage,
-      worktree: updatedMeta.worktree,
-    });
+    this.clearPendingEphemeralSave(sessionId);
     this.ephemeralSessions.delete(sessionId);
+    this.ephemeralMovedToTarget.delete(sessionId);
+    this.event.publish(
+      new SessionMetaUpdated({
+        payload: {
+          agentId: MAIN_AGENT_ID,
+          sessionId,
+          patch: {
+            ephemeral: false,
+            ephemeralSavePending: false,
+            ephemeralSaveError: null,
+          },
+        },
+      }),
+    );
+    return 'saved';
   }
 
   async delete(sessionId: string, onRemoved?: () => void): Promise<void> {
@@ -1422,6 +1571,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
       await inflight.catch(() => undefined);
     }
     const ephemeral = this.ephemeralSessions.has(sessionId);
+    this.clearPendingEphemeralSave(sessionId);
     const handle = this.sessions.get(sessionId);
     const summary = ephemeral ? undefined : await this.index.get(sessionId);
     const persistedHere = summary !== undefined && summary.workspaceId === this.workspaceId;
@@ -1430,7 +1580,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     }
     if (handle !== undefined) await this.close(sessionId, 'cancel');
     if (ephemeral) {
-      const ephemeralScope = this.sessionScope(sessionId);
+      const ephemeralScope = this.ephemeralScopeOf(sessionId);
       const ephemeralDir = join(this.bootstrap.homeDir, ephemeralScope);
       const targetScope = sessionScopeOf(this.handlerScope, sessionId);
       const targetDir = join(this.bootstrap.homeDir, targetScope);
@@ -1448,6 +1598,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
       await this.hostFs.remove(join(this.bootstrap.homeDir, this.sessionScope(sessionId)));
     }
     this.ephemeralSessions.delete(sessionId);
+    this.ephemeralMovedToTarget.delete(sessionId);
     try {
       if (!ephemeral) {
         await this.index.remove(sessionId);

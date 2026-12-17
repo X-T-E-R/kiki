@@ -1055,7 +1055,7 @@ describe('Composer execution control', () => {
     expect(onChangeExecution).not.toHaveBeenCalled();
   });
 
-  it('shows rebuild context in the ＋ menu and calls it only after confirmation', async () => {
+  it('shows rebuild context in the ＋ menu and calls it immediately without confirmation', async () => {
     const onRebuildContext = vi.fn(async () => ({ changed: true }));
     const { container } = await renderComposer({ sessionId: 'session-1', ...PROFILE_SELECT_PROPS, onRebuildContext });
     await waitForTrigger(container);
@@ -1063,40 +1063,21 @@ describe('Composer execution control', () => {
     const rebuildRow = container.querySelector<HTMLButtonElement>('[data-add-menu-rebuild]');
     expect(rebuildRow?.textContent).toContain('Rebuild context');
     await click(rebuildRow!);
-    expect(onRebuildContext).not.toHaveBeenCalled();
-    expect(container.querySelector('[role="alertdialog"]')?.textContent).toContain(
-      // The same conversation, and the sources reloaded — never described as a
-      // new session or as a prompt-only refresh.
-      'This is the same conversation: its messages and history are kept.',
-    );
-    const confirm = [...container.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find(
-      (button) => button.textContent === 'Rebuild context',
-    );
-    await click(confirm!);
     await settle();
+    expect(container.querySelector('[role="alertdialog"]')).toBeNull();
     expect(onRebuildContext).toHaveBeenCalledOnce();
     expect(getToasts().some((toast) => toast.tone === 'success' && toast.text.includes('current sources'))).toBe(true);
   });
 
-  it('closes a same-session rebuild confirmation on service replacement and ignores the old result', async () => {
+  it('ignores an in-flight rebuild result after service replacement', async () => {
     let finish!: (result: { changed: boolean }) => void;
     const onRebuildContext = vi.fn(() => new Promise<{ changed: boolean }>(resolve => { finish = resolve; }));
     const props = { sessionId: 'session-1', execution: NATIVE_AGENT, onChangeExecution: () => {}, onRebuildContext };
     const rendered = await renderComposer(props);
-    const open = async () => {
-      await openAddMenu(rendered.container);
-      await click(rendered.container.querySelector<HTMLButtonElement>('[data-add-menu-rebuild]')!);
-    };
-    await open();
-    expect(rendered.container.querySelector('[role="alertdialog"]')).not.toBeNull();
+    await openAddMenu(rendered.container);
+    await click(rendered.container.querySelector<HTMLButtonElement>('[data-add-menu-rebuild]')!);
+    expect(onRebuildContext).toHaveBeenCalledOnce();
     connectionScope.startedAt = 'generation-two';
-    await rendered.rerender(props);
-    expect(rendered.container.querySelector('[role="alertdialog"]')).toBeNull();
-    expect(onRebuildContext).not.toHaveBeenCalled();
-    await open();
-    const confirm = [...rendered.container.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find(button => button.textContent === 'Rebuild context')!;
-    await click(confirm);
-    connectionScope.startedAt = 'generation-three';
     await rendered.rerender(props);
     await act(async () => { finish({ changed: true }); });
     await settle();
@@ -1110,10 +1091,6 @@ describe('Composer execution control', () => {
     await waitForTrigger(rendered.container);
     await openAddMenu(rendered.container);
     await click(rendered.container.querySelector<HTMLButtonElement>('[data-add-menu-rebuild]')!);
-    const confirm = [...rendered.container.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find(
-      (button) => button.textContent === 'Rebuild context',
-    );
-    await click(confirm!);
     await settle();
     expect(getToasts().some((toast) => toast.tone === 'error' && toast.text.includes('reload failed'))).toBe(true);
 
@@ -1138,9 +1115,9 @@ describe('Composer execution control', () => {
     expect(onChangeWhileBusy).toHaveBeenCalledWith({
       executor: 'native', profile: 'grok-only', profile_file: undefined, overrides: undefined,
     });
-    // Rebuild stays locked: it really does rewrite the live turn's context.
+    // Rebuild stays openable while busy: clicking it queues a rebuild for idle.
     await openAddMenu(rendered.container);
-    expect(rendered.container.querySelector<HTMLButtonElement>('[data-add-menu-rebuild]')?.disabled).toBe(true);
+    expect(rendered.container.querySelector<HTMLButtonElement>('[data-add-menu-rebuild]')?.disabled).toBe(false);
   });
 
   it('hides without a handler but preserves the choice and offers retry when the catalog fails', async () => {
@@ -1980,7 +1957,7 @@ describe('Composer goal mode', () => {
       textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     });
     await settle();
-    expect(onSend).toHaveBeenCalledWith('ship the batch', [], { goalObjective: 'ship the batch' });
+    expect(onSend).toHaveBeenCalledWith('ship the batch', [], { goalObjective: 'ship the batch', goalReplace: true });
     expect(container.querySelector('[data-run-mode-panel]')).toBeNull();
   });
 

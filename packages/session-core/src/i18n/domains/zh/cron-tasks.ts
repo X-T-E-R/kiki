@@ -188,6 +188,8 @@ export const cronTasksZh = {
   'goal.cancelTitle': '取消目标——不再驱动后续轮次',
   'goal.cardAria': '会话目标',
   'goal.clearBudgets': '清除上限',
+  'goal.complete': '完成',
+  'goal.completeTitle': '将目标标记为已完成——运行中的子代理会继续在后台返回结果',
   'goal.conflict': '目标已在别处更新——表单已载入最新内容，请检查后重新保存。',
   'goal.criterionLabel': '完成条件',
   'goal.doneWhen': '完成条件 · {criterion}',

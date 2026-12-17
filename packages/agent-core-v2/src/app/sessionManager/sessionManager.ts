@@ -52,6 +52,15 @@ export interface SessionResidencyReport {
   readonly pinsByReason?: Readonly<Record<string, number>>;
 }
 
+export type SaveEphemeralResult = 'saved' | 'queued';
+
+export interface EphemeralSessionEntry {
+  readonly sessionId: string;
+  readonly workspaceId: string;
+  readonly handle?: ISessionScopeHandle;
+  readonly movedToTarget: boolean;
+}
+
 export interface ISessionManager {
   readonly _serviceBrand: undefined;
   readonly onWillAccessSession?: Event<string>;
@@ -63,6 +72,7 @@ export interface ISessionManager {
   readonly onDidArchiveSession?: Event<SessionArchivedEvent>;
   readonly onDidDeleteSession?: Event<SessionDeletedEvent>;
   readonly onDidForkSession?: Event<SessionForkedEvent>;
+  readonly onDidSaveEphemeral?: Event<{ readonly sessionId: string }>;
   create(options: CreateManagedSessionOptions): Promise<ISessionScopeHandle>;
   resume(sessionId: string, options?: ResumeSessionOptions): Promise<ISessionScopeHandle | undefined>;
   acquire?(sessionId: string, reason: string, options?: ResumeSessionOptions, signal?: AbortSignal): Promise<SessionLease | undefined>;
@@ -77,8 +87,12 @@ export interface ISessionManager {
   ): Promise<T>;
   list(): readonly ISessionScopeHandle[];
   listEphemeral(): readonly ISessionScopeHandle[];
+  ephemeralEntry?(sessionId: string): EphemeralSessionEntry | undefined;
+  listEphemeralEntries?(): readonly EphemeralSessionEntry[];
   isEphemeral(sessionId: string): boolean;
-  saveEphemeral(sessionId: string): Promise<void>;
+  isEphemeralSavePending?(sessionId: string): boolean;
+  ephemeralSaveError?(sessionId: string): string | undefined;
+  saveEphemeral(sessionId: string): Promise<SaveEphemeralResult>;
   close(sessionId: string): Promise<void>;
   closeWorkspace?(workspaceId: string): Promise<void>;
   archive(sessionId: string): Promise<void>;

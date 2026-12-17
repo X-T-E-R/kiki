@@ -8,7 +8,7 @@ import { ScopeActivation, registerScopedService, type IAgentScopeHandle } from '
 
 import type { ContentPart } from '#/kosong/contract/message';
 
-import { Disposable, toDisposable } from '#/_base/di/lifecycle';
+import { Disposable, toDisposable, type IDisposable } from '#/_base/di/lifecycle';
 import { Emitter } from '#/_base/event';
 import { toErrorDisplayMessage } from '#/_base/errors/errorMessage';
 import type { MediaTaskInfo } from './types';
@@ -17,6 +17,7 @@ import { timeRestorePhase, withoutRestoreAttempt } from '#/session/agentLifecycl
 import { defineState } from '#/state/state';
 import {
   abortable,
+  isAbortError,
   isUserCancellation,
   sessionCloseCancellationReason,
   userCancellationReason,
@@ -403,6 +404,8 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     cleanup: () => void;
   }>();
   private readonly waitConsumingKeys = new Set<string>();
+  private historyRewriteBarrierDepth = 0;
+  private readonly deferredRewriteNotificationTaskIds = new Set<string>();
   private readonly pausedRequiredAgents = new Set<string>();
   private pausedRequiredAgentsSync: Promise<void> | undefined;
   private exitSuppressionArmed = false;
@@ -1667,6 +1670,43 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     return this.detachEntry(entry, false);
   }
 
+  beginHistoryRewrite(): IDisposable {
+    this.historyRewriteBarrierDepth += 1;
+    for (const [key, request] of this.pendingNotificationRequests) {
+      if (request.state === 'pending' && !request.aborted) {
+        this.deferredRewriteNotificationTaskIds.add(taskIdFromNotificationKey(key));
+        request.abort();
+      }
+    }
+    let disposed = false;
+    return toDisposable(() => {
+      if (disposed) return;
+      disposed = true;
+      this.historyRewriteBarrierDepth = Math.max(0, this.historyRewriteBarrierDepth - 1);
+      if (this.historyRewriteBarrierDepth === 0) {
+        this.flushDeferredRewriteNotifications();
+      }
+    });
+  }
+
+  private flushDeferredRewriteNotifications(): void {
+    if (this.restoreDisposed || this.exitSuppressionArmed) {
+      this.deferredRewriteNotificationTaskIds.clear();
+      return;
+    }
+    const taskIds = [...this.deferredRewriteNotificationTaskIds];
+    this.deferredRewriteNotificationTaskIds.clear();
+    for (const taskId of taskIds) {
+      if (this.deliveredNotificationKeys.has(taskId) || this.isTerminalNotificationSuppressed(taskId)) continue;
+      const info = this.getTask(taskId);
+      if (info !== undefined && isAgentTaskTerminal(info.status) && info.detached !== false) {
+        void this.notifyAgentTask(info).catch((error) => {
+          this.log.error('deferred task notification delivery failed', { taskId, error });
+        });
+      }
+    }
+  }
+
   private detachEntry(entry: ManagedTask, viaTimeout: boolean): AgentTaskInfo | undefined {
     if (
       TERMINAL_STATUSES.has(entry.status) ||
@@ -2779,6 +2819,10 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
 
   private async notifyAgentTask(info: AgentTaskInfo): Promise<void> {
     if ((this.sessionMetadata?.isArchived?.() ?? this.sessionMetadata?.snapshot().archived) === true) return;
+    if (this.historyRewriteBarrierDepth > 0) {
+      this.deferredRewriteNotificationTaskIds.add(info.taskId);
+      return;
+    }
     const generation = this.notificationUndoGeneration;
     const wakeToken = this.notificationAdmission(info) === 'activeOrNewTurn'
       ? { taskId: info.taskId, generation }
@@ -2849,7 +2893,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
           })
           .catch((error) => {
             this.clearPendingNotification(key, request);
-            if (!this.restoreDisposed && !this.exitSuppressionArmed) {
+            if (!this.restoreDisposed && !this.exitSuppressionArmed && !(isAbortError(error) && this.deferredRewriteNotificationTaskIds.has(info.taskId))) {
               this.log.error('task notification admission failed', { taskId: info.taskId, error });
             }
           });
@@ -2921,6 +2965,9 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
   }
 
   private notificationAdmission(info: AgentTaskInfo): StepRequestAdmission {
+    if (this.historyRewriteBarrierDepth > 0) {
+      return 'activeOrNextTurn';
+    }
     const goal = this.currentGoal();
     const ownerCancelled = info.ownerTurnId !== undefined && this.states.has(turnKey) &&
       this.states.get(turnKey).heldCancelledTurns[info.ownerTurnId] === true;

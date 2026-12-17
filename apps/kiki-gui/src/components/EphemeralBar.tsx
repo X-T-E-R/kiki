@@ -6,7 +6,7 @@
  * remove it, and removal then confirms the loss they were shown.
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 
 import type { Session, WorktreeInspection } from '@kiki/protocol';
@@ -24,24 +24,51 @@ const STRIP_BUTTON = 'inline-flex h-7 shrink-0 items-center rounded-md px-2 text
 
 export function EphemeralBar({
   session,
-  busy,
   onSaved,
 }: {
   session: Session;
-  /** A turn is running: saving waits for it (the server answers SESSION_BUSY). */
-  busy: boolean;
+  busy?: boolean;
   onSaved: (saved: Session) => void;
 }) {
   const { client } = useConnection();
   const { t, locale } = useI18n();
   const queryClient = useQueryClient();
   const [saving, setSaving] = useState(false);
+  const [saveQueued, setSaveQueued] = useState(session.ephemeral_save_pending === true);
   const [ending, setEnding] = useState(false);
+  const lastSaveErrorRef = useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    setSaveQueued(session.ephemeral_save_pending === true);
+  }, [session.id, session.ephemeral_save_pending]);
+
+  useEffect(() => {
+    const error = session.ephemeral_save_error;
+    if (error === undefined || error === '') {
+      lastSaveErrorRef.current = undefined;
+      return;
+    }
+    setSaveQueued(false);
+    if (lastSaveErrorRef.current === error) return;
+    lastSaveErrorRef.current = error;
+    pushToast({ tone: 'error', text: t('ephemeral.saveFailed', { detail: error }) });
+  }, [session.id, session.ephemeral_save_error, t]);
+
+  const isQueued = saveQueued || session.ephemeral_save_pending === true;
 
   const save = () => {
+    if (saving || isQueued) return;
     setSaving(true);
     void client.saveEphemeralSession(session.id)
       .then((saved) => {
+        if (saved.save_status === 'queued' || saved.ephemeral_save_pending === true) {
+          setSaveQueued(true);
+          pushToast({ tone: 'info', text: t('ephemeral.saveQueued') });
+          queryClient.setQueryData(['session', saved.id], saved);
+          onSaved(saved);
+          return;
+        }
+        setSaveQueued(false);
         pushToast({ tone: 'success', text: t('ephemeral.saved') });
         queryClient.setQueryData(['session', saved.id], saved);
         void queryClient.invalidateQueries({ queryKey: ['sessions'] });
@@ -59,15 +86,13 @@ export function EphemeralBar({
       <button
         type="button"
         data-ephemeral-save
+        data-ephemeral-save-pending={isQueued ? 'true' : undefined}
         className={STRIP_BUTTON}
-        disabled={busy || saving}
-        title={busy ? t('ephemeral.saveBusy') : undefined}
-        aria-describedby={busy ? 'ephemeral-save-busy' : undefined}
+        disabled={saving || isQueued}
         onClick={save}
       >
-        {t('ephemeral.save')}
+        {isQueued ? t('ephemeral.savePending') : t('ephemeral.save')}
       </button>
-      {busy ? <span id="ephemeral-save-busy" className="sr-only">{t('ephemeral.saveBusy')}</span> : null}
       <button type="button" data-ephemeral-end className={STRIP_BUTTON} onClick={() => { setEnding(true); }}>
         {t('ephemeral.end')}
       </button>

@@ -225,6 +225,8 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
   private _compacting: ActiveCompaction | null = null;
   private pendingManual: CompactionBeginData | null = null;
   private pendingManualBeginTime: number | undefined;
+  private queuedManualSuspendDepth = 0;
+  private readonly queuedManualResumeWaiters = new Set<() => void>();
   private pendingProactiveRenewal: PendingProactiveRenewal | null = null;
   private compactedHistoryLength: number | null = null;
   private compactedWindowEpoch: number | null = null;
@@ -393,6 +395,35 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
       });
     }
     active?.abortController.abort();
+  }
+
+  cancelPreparing(): boolean {
+    if (this.pendingProactiveRenewal) this.pendingProactiveRenewal.cancelled = true;
+    const active = this._compacting;
+    if (active === null || active.phase !== 'preparing') return false;
+    this.telemetry.track2('cancel', {
+      from: 'compacting',
+      trace_id: active.traceId,
+    });
+    active.abortController.abort();
+    return true;
+  }
+
+  suspendQueuedManual(): IDisposable {
+    this.queuedManualSuspendDepth += 1;
+    let disposed = false;
+    return {
+      dispose: () => {
+        if (disposed) return;
+        disposed = true;
+        this.queuedManualSuspendDepth = Math.max(0, this.queuedManualSuspendDepth - 1);
+        if (this.queuedManualSuspendDepth === 0) {
+          const waiters = [...this.queuedManualResumeWaiters];
+          this.queuedManualResumeWaiters.clear();
+          for (const wake of waiters) wake();
+        }
+      },
+    };
   }
 
   private configuredMaxContextTokens(): number {
@@ -923,7 +954,9 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     const data: CompactionBeginData = { source: input.source, instruction: input.instruction, strategy: input.strategy };
     if (data.source === 'manual') {
       if (this.pendingManual !== null || this._compacting?.trigger === 'manual') return false;
-      const quiescence = this._compacting === null ? this.loopService.tryAcquireQuiescence() : undefined;
+      const quiescence = this._compacting === null && this.queuedManualSuspendDepth === 0
+        ? this.loopService.tryAcquireQuiescence()
+        : undefined;
       if (quiescence !== undefined) return this.startCompaction(data, quiescence);
       const queuedBegin = new FullCompactionBegin({ ...data, queued: true });
       this.pendingManual = data;
@@ -938,8 +971,15 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
 
   private async runPendingWhenIdle(data: CompactionBeginData): Promise<void> {
     while (this.pendingManual === data) {
+      if (this.queuedManualSuspendDepth > 0) {
+        await new Promise<void>((resolve) => {
+          this.queuedManualResumeWaiters.add(resolve);
+        });
+        continue;
+      }
       await this.waitForPendingManualOpportunity();
       if (this.pendingManual !== data) return;
+      if (this.queuedManualSuspendDepth > 0) continue;
       const quiescence = this.loopService.tryAcquireQuiescence();
       if (quiescence === undefined) {
         if (this.loopHoldsUndrainableWork()) return;
@@ -1123,6 +1163,10 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
   override dispose(): void | Promise<void> {
     this.pendingManual = null;
     this.pendingManualBeginTime = undefined;
+    this.queuedManualSuspendDepth = 0;
+    const waiters = [...this.queuedManualResumeWaiters];
+    this.queuedManualResumeWaiters.clear();
+    for (const wake of waiters) wake();
     this.pendingProactiveRenewal = null;
     if (this._compacting !== null && !this._compacting.abortController.signal.aborted) {
       this._compacting.abortController.abort();

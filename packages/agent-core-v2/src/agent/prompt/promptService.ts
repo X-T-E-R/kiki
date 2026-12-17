@@ -643,6 +643,7 @@ interface Deferred<T> { readonly promise: Promise<T>; resolve(value: T): void; r
 interface Record extends PromptSnapshot {
   readonly submissionSignal?: AbortSignal;
   readonly parentReceiptManaged?: boolean;
+  readonly priority?: 'front';
   state: PromptState;
   deliveryReason?: PromptHandle['deliveryReason'];
   error?: ErrorPayload;
@@ -888,6 +889,7 @@ export class AgentPromptService implements IAgentPromptService {
   private readonly steerHookControllers = new Map<string, AbortController>();
   private readonly recoveryPendingIds = new Set<string>();
   private readonly interruptedCohortPromptIds = new Set<string>();
+  private historyRewriteBarrierDepth = 0;
   private readonly interruptedCohortSwitchIds = new Set<string>();
   private steering = 0;
   private waitingForLoop = false;
@@ -1675,6 +1677,19 @@ export class AgentPromptService implements IAgentPromptService {
     return this.workAdmission.run('prompt', () => this.enqueueAdmitted(input));
   }
 
+  beginHistoryRewrite(): IDisposable {
+    this.historyRewriteBarrierDepth += 1;
+    let disposed = false;
+    return toDisposable(() => {
+      if (disposed) return;
+      disposed = true;
+      this.historyRewriteBarrierDepth = Math.max(0, this.historyRewriteBarrierDepth - 1);
+      if (this.historyRewriteBarrierDepth === 0) {
+        this.scheduleNext();
+      }
+    });
+  }
+
   private async enqueueAdmitted(input: PromptInput): Promise<PromptHandle> {
     if (this.loop.status().persistenceFailure !== undefined) void this.loop.recoverPersistence();
     if (input.execution?.afterModelSwitch !== undefined && this.getModelSwitch(input.execution.afterModelSwitch) === undefined) {
@@ -1734,6 +1749,7 @@ export class AgentPromptService implements IAgentPromptService {
     const completionDeferred = deferred<PromptCompletion>();
     const goalId = this.instantiation.invokeFunction((accessor) => capturePromptGoalId(accessor, input.execution));
     const appendTiming = input.appendTiming ?? 'agent_idle';
+    const frontPriority = input.priority === 'front' || input.commitHistoryRewrite !== undefined;
     const record = {} as Record;
     Object.assign(record, {
       id,
@@ -1750,6 +1766,7 @@ export class AgentPromptService implements IAgentPromptService {
       deferredDisabledTools: input.deferredDisabledTools,
       alreadyMaterialized: input.alreadyMaterialized === true,
       parentReceiptManaged: input.parentReceiptManaged,
+      priority: frontPriority ? 'front' : undefined,
       submissionSignal: signal,
       historyMutationLease: input.historyMutationLease,
       launchedDeferred,
@@ -1775,7 +1792,7 @@ export class AgentPromptService implements IAgentPromptService {
       alreadyMaterialized: record.alreadyMaterialized,
       appendTiming: record.appendTiming,
       revision: record.revision,
-      queueIndex: this.queueOrder.length,
+      queueIndex: frontPriority ? 0 : this.queueOrder.length,
       steerAccepted: input.nativeSteer === undefined ? undefined : true,
       retryFingerprint: input.retryFingerprint,
       retryStatus: queued || input.waitForLaunch === false ? 'queued' : 'running',
@@ -1806,7 +1823,8 @@ export class AgentPromptService implements IAgentPromptService {
       throw submissionCancelled(record.id);
     }
     this.attachRecordWorkAdmission(record, 'prompt');
-    this.pending.push(record);
+    if (frontPriority) this.pending.unshift(record);
+    else this.pending.push(record);
     this.bindSubmissionSignal(record, signal);
     this.publishSubmitted(record, queued ? 'queued' : 'running');
     if (queued) {
@@ -2026,6 +2044,8 @@ export class AgentPromptService implements IAgentPromptService {
 
   private canLaunchImmediately(record: Record): boolean {
     if (this.recoveryFlight !== undefined) return false;
+    const frontPriority = record.priority === 'front';
+    if (this.historyRewriteBarrierDepth > 0 && !frontPriority) return false;
     const pausedChildAllowed = this.executionControl.isPausing() &&
       this.scopeContext.parentAgentId !== undefined &&
       record.parentReceiptManaged === true;
@@ -2034,6 +2054,7 @@ export class AgentPromptService implements IAgentPromptService {
     if (this.loop.status().state !== 'idle') return false;
     if (this.fullCompaction.compacting !== null) return false;
     if (!this.isDependencyReady(record.execution) || !this.isTimingReady(record.appendTiming)) return false;
+    if (frontPriority) return true;
     const cronPriority = record.message.origin?.kind === 'cron_job' &&
       (record.message.origin.deliveryMode === 'idle' || record.message.origin.deliveryMode === 'steer');
     if (!cronPriority && this.isEditHoldBlockingTail()) return false;
@@ -2067,6 +2088,9 @@ export class AgentPromptService implements IAgentPromptService {
   }
 
   private nextReadyQueueId(): string | undefined {
+    const frontPrompt = this.pending.find((item) => item.priority === 'front' && this.isReadyPending(item, this.pending.indexOf(item)));
+    if (frontPrompt !== undefined) return frontPrompt.id;
+    if (this.historyRewriteBarrierDepth > 0) return undefined;
     const setting = [...this.states.get(modelSwitchQueueKey).values()].find(entry =>
       entry.placement === 'setting' && (entry.receipt.state === 'pending' || entry.receipt.state === 'preparing') &&
       (!this.isModelSwitchQuarantined(entry.input.operationId) || this.immediateModelSwitchIds.has(entry.input.operationId)));
@@ -2097,6 +2121,7 @@ export class AgentPromptService implements IAgentPromptService {
 
   private isReadyPending(item: Record, index: number): boolean {
     if (this.steeringPromptIds.has(item.id) || this.isPromptQuarantined(item) || !this.isDependencyReady(item.execution)) return false;
+    if (item.priority === 'front') return this.isTimingReady(item.appendTiming);
     if (this.immediatePromptIds.has(item.id) || this.lookup(item.id)?.steerAccepted) return true;
     const cronPriority = item.message.origin?.kind === 'cron_job' &&
       (item.message.origin.deliveryMode === 'idle' || item.message.origin.deliveryMode === 'steer');

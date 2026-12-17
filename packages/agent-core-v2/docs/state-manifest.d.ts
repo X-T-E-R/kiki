@@ -10093,9 +10093,10 @@ export interface AgentStateSnapshot {
         readonly planGate?: 'free' | 'gated';
         readonly planMode?: boolean;
         readonly goalObjective?: string;
+        readonly goalReplace?: boolean;
         readonly goalFollowUpTiming?: 'subagents_done' | 'tasks_done';
         readonly goalInitialStatus?: 'paused' | 'active';
-        readonly goalControl?: 'resume' | 'pause' | 'cancel';
+        readonly goalControl?: 'resume' | 'complete' | 'pause' | 'cancel';
         readonly outputSchema?: Record<string, unknown>;
       };
       deferredDisabledTools?: string[];

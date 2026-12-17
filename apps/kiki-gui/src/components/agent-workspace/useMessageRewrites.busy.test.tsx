@@ -125,7 +125,7 @@ function BusyRewriteHarness({ controller, state, initialEditing = false, session
   );
 }
 
-describe('useMessageRewrites busy confirmation, draft preservation, and goal_paused notices', () => {
+describe('useMessageRewrites direct busy dispatch, draft preservation, and historical regenerate', () => {
   let container: HTMLDivElement | undefined;
   let root: Root | undefined;
   let queryClient: QueryClient | undefined;
@@ -203,7 +203,7 @@ describe('useMessageRewrites busy confirmation, draft preservation, and goal_pau
     };
   }
 
-  it('keeps edit and regenerate enabled when busy, confirms before dispatching stop_active_work, and preserves draft on cancel', async () => {
+  it('keeps edit and regenerate enabled when busy and dispatches directly without a confirmation dialog', async () => {
     const { controller, editMessage } = makeController();
     const host = await renderHarness({ controller, state: makeState({ busy: true }) });
 
@@ -222,37 +222,16 @@ describe('useMessageRewrites busy confirmation, draft preservation, and goal_pau
     const submit = () => host.querySelector<HTMLButtonElement>('[data-edit-submit]')!;
     await act(async () => { submit().click(); });
 
-    const dialog = document.body.querySelector<HTMLElement>('[role="alertdialog"]');
-    expect(dialog).not.toBeNull();
-    expect(dialog!.textContent).toContain(translate('en', 'transcript.busyRewrite.consequenceTurn'));
-    expect(dialog!.textContent).toContain(translate('en', 'transcript.busyRewrite.consequenceBackground'));
-    expect(editMessage).not.toHaveBeenCalled();
-
-    const cancelBtn = [...dialog!.querySelectorAll<HTMLButtonElement>('button')].find(
-      (btn) => btn.textContent === translate('en', 'common.cancel'),
-    )!;
-    await act(async () => { cancelBtn.click(); });
-
     expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
-    expect(editMessage).not.toHaveBeenCalled();
-    expect(editor()).not.toBeNull();
-    expect(composerInput(editor()!).value).toBe('updated while busy');
-    expect(host.querySelector('[data-edit-error]')).toBeNull();
-
-    await act(async () => { submit().click(); });
-    const confirmBtn = document.body.querySelector<HTMLButtonElement>('[data-busy-rewrite-confirm="edit"]')!;
-    expect(confirmBtn).not.toBeNull();
-    await act(async () => { confirmBtn.click(); });
-
     expect(editMessage).toHaveBeenCalledTimes(1);
     expect(editMessage).toHaveBeenCalledWith(
       'msg-user-1',
       expect.objectContaining({
         agentId: MAIN_AGENT_ID,
         text: 'updated while busy',
-        stopActiveWork: true,
       }),
     );
+    expect(editMessage.mock.calls[0]![1]).not.toHaveProperty('stopActiveWork');
     expect(editor()).toBeNull();
   });
 
@@ -301,9 +280,8 @@ describe('useMessageRewrites busy confirmation, draft preservation, and goal_pau
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-edit-submit]')!.click();
     });
-    const confirmBtn = document.body.querySelector<HTMLButtonElement>('[data-busy-rewrite-confirm="edit"]')!;
-    await act(async () => { confirmBtn.click(); });
 
+    expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
     const editor = host.querySelector<HTMLElement>('[data-edit-editor]');
     expect(editor).not.toBeNull();
     expect(composerInput(editor!).value).toBe('precious draft text');
@@ -312,7 +290,7 @@ describe('useMessageRewrites busy confirmation, draft preservation, and goal_pau
     expect(errorBanner!.textContent).toContain(translate('en', 'error.sessionBusyCleanup'));
   });
 
-  it('confirms busy regenerate with stopActiveWork true and displays a non-destructive notice when goal_paused is true', async () => {
+  it('dispatches busy regenerate directly without confirmation and displays a non-destructive notice when goal_paused is true', async () => {
     const regenerateMessage = vi.fn().mockResolvedValue({
       prompt_id: 'p-regen',
       user_message_id: USER_BLOCK.userMessageId,
@@ -327,21 +305,15 @@ describe('useMessageRewrites busy confirmation, draft preservation, and goal_pau
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-trigger-regenerate]')!.click();
     });
-    const dialog = document.body.querySelector<HTMLElement>('[role="alertdialog"]');
-    expect(dialog).not.toBeNull();
-    expect(regenerateMessage).not.toHaveBeenCalled();
-
-    const confirmBtn = document.body.querySelector<HTMLButtonElement>('[data-busy-rewrite-confirm="regenerate"]')!;
-    await act(async () => { confirmBtn.click(); });
-
-    expect(regenerateMessage).toHaveBeenCalledWith('msg-asst-1', { stopActiveWork: true });
+    expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(regenerateMessage).toHaveBeenCalledWith('msg-asst-1');
     expect(getToasts()).toContainEqual(expect.objectContaining({
       tone: 'info',
       text: translate('en', 'transcript.goalRemainsPausedNotice'),
     }));
   });
 
-  it('triggers busy confirmation and dispatches stopActiveWork true for background-only, pending-interaction, and sessionBusy sessions while keeping idle direct', async () => {
+  it('dispatches directly without confirmation for background-only, pending-interaction, and sessionBusy sessions', async () => {
     const { controller: bgController, editMessage: bgEdit } = makeController();
     const bgState = makeState({
       busy: false,
@@ -382,15 +354,12 @@ describe('useMessageRewrites busy confirmation, draft preservation, and goal_pau
     await act(async () => {
       bgHost.querySelector<HTMLButtonElement>('[data-edit-submit]')!.click();
     });
-    expect(document.body.querySelector('[role="alertdialog"]')).not.toBeNull();
-    expect(bgEdit).not.toHaveBeenCalled();
-    await act(async () => {
-      document.body.querySelector<HTMLButtonElement>('[data-busy-rewrite-confirm="edit"]')!.click();
-    });
+    expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
     expect(bgEdit).toHaveBeenCalledWith(
       'msg-user-1',
-      expect.objectContaining({ text: 'background-only edit', stopActiveWork: true }),
+      expect.objectContaining({ text: 'background-only edit' }),
     );
+    expect(bgEdit.mock.calls[0]![1]).not.toHaveProperty('stopActiveWork');
 
     const { controller: pendingController, regenerateMessage: pendingRegen } = makeController();
     const pendingHost = await renderHarness({
@@ -400,11 +369,8 @@ describe('useMessageRewrites busy confirmation, draft preservation, and goal_pau
     await act(async () => {
       pendingHost.querySelector<HTMLButtonElement>('[data-trigger-regenerate]')!.click();
     });
-    expect(document.body.querySelector('[role="alertdialog"]')).not.toBeNull();
-    await act(async () => {
-      document.body.querySelector<HTMLButtonElement>('[data-busy-rewrite-confirm="regenerate"]')!.click();
-    });
-    expect(pendingRegen).toHaveBeenCalledWith('msg-asst-1', { stopActiveWork: true });
+    expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(pendingRegen).toHaveBeenCalledWith('msg-asst-1');
 
     const { controller: explicitController, regenerateMessage: explicitRegen } = makeController();
     const explicitHost = await renderHarness({
@@ -415,11 +381,8 @@ describe('useMessageRewrites busy confirmation, draft preservation, and goal_pau
     await act(async () => {
       explicitHost.querySelector<HTMLButtonElement>('[data-trigger-regenerate]')!.click();
     });
-    expect(document.body.querySelector('[role="alertdialog"]')).not.toBeNull();
-    await act(async () => {
-      document.body.querySelector<HTMLButtonElement>('[data-busy-rewrite-confirm="regenerate"]')!.click();
-    });
-    expect(explicitRegen).toHaveBeenCalledWith('msg-asst-1', { stopActiveWork: true });
+    expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(explicitRegen).toHaveBeenCalledWith('msg-asst-1');
   });
 
   it('surfaces both cleanup retry error and manual-resume goal notice when edit or regenerate fails with goal_paused true', async () => {
@@ -448,9 +411,6 @@ describe('useMessageRewrites busy confirmation, draft preservation, and goal_pau
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-edit-submit]')!.click();
     });
-    await act(async () => {
-      document.body.querySelector<HTMLButtonElement>('[data-busy-rewrite-confirm="edit"]')!.click();
-    });
 
     const editor = host.querySelector<HTMLElement>('[data-edit-editor]');
     expect(editor).not.toBeNull();
@@ -473,9 +433,6 @@ describe('useMessageRewrites busy confirmation, draft preservation, and goal_pau
     clearToasts();
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-trigger-regenerate]')!.click();
-    });
-    await act(async () => {
-      document.body.querySelector<HTMLButtonElement>('[data-busy-rewrite-confirm="regenerate"]')!.click();
     });
 
     expect(getToasts()).toContainEqual(expect.objectContaining({
@@ -598,11 +555,8 @@ describe('useMessageRewrites busy confirmation, draft preservation, and goal_pau
       expect(liveRow!.querySelector('[data-row-action="fork"]')).toBeNull();
 
       await act(async () => { regenButton!.click(); });
-      const confirmBtn = document.body.querySelector<HTMLButtonElement>('[data-busy-rewrite-confirm="regenerate"]');
-      expect(confirmBtn).not.toBeNull();
-      await act(async () => { confirmBtn!.click(); });
-
-      expect(regenerateMessage).toHaveBeenCalledWith('msg-user-live-1', { stopActiveWork: true });
+      expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
+      expect(regenerateMessage).toHaveBeenCalledWith('msg-user-live-1');
     } finally {
       if (originalOffsetHeight !== undefined) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', originalOffsetHeight);
       else delete (HTMLElement.prototype as { offsetHeight?: unknown }).offsetHeight;

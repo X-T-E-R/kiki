@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo } from 'react';
 import type { DeferredAppendTiming } from '@kiki/protocol';
 import { isTimingReadyForTasks, projectSessionQueue, resolveModelSwitchQueueIndex } from '@kiki/session-core/session/modelSwitchQueue';
 import { queuedPromptPreviews, isOrdinaryQueueItem, type SessionController, type SessionViewState } from '@kiki/session-core/session';
@@ -7,7 +7,6 @@ import { useConnection } from '../../state/connection';
 import { useI18n } from '../../i18n';
 import { pushToast } from '../../lib/toasts';
 import { QueueHeaderSummary, QueueStrip } from '../QueueStrip';
-import { ConfirmDialog } from '../ConfirmDialog';
 import { TranscriptDetailProvider } from '../transcriptDetail';
 import type { ComposerHeaderSection } from '../ComposerHeader';
 import { sendNowQueuedNotice, type AgentWorkspaceCoreResult, type AgentWorkspaceTarget } from './useAgentWorkspaceCore';
@@ -34,7 +33,6 @@ export function useConversationQueue(
   const { cancelQueued } = core.timeline.actions;
   const { queueEdit } = editor;
   const recoveryHold = (state.promptQueueHold?.count ?? 0) > 0;
-  const [confirmClearQueue, setConfirmClearQueue] = useState(false);
   const handleSendNowQueued = useCallback((promptId: string) => {
     if (controller === null) return;
     return controller.steerQueued(promptId, agentId).then((delivery) => {
@@ -47,8 +45,7 @@ export function useConversationQueue(
       });
     });
   }, [controller, agentId, t]);
-  const confirmClearQueueRun = useCallback(() => {
-    setConfirmClearQueue(false);
+  const handleClearQueue = useCallback(() => {
     if (controller === null) return;
     void Promise.all([
       controller.clearQueue(agentId),
@@ -65,7 +62,6 @@ export function useConversationQueue(
       if (queuedSwitches.length > 0) refreshSwitches();
     });
   }, [controller, sessionId, client, queuedSwitches, refreshSwitches, agentId, t]);
-  const handleClearQueue = useCallback(() => { setConfirmClearQueue(true); }, []);
   const queuedItems = useMemo(() => enabled ? queuedPromptPreviews(state) : [], [enabled, state]);
   // The composer header counts what the user is waiting to send. A scheduled
   // prompt held ahead of that order (`idle`/`steer`) is named separately so it
@@ -214,17 +210,7 @@ export function useConversationQueue(
     showQueuePromptContinuation, promptCoverage, promptEntityLoad, handleLoadPromptEntities,
     controller, sessionId, state.detailLoads, state.contentRefs, state.tasks, openAgent,
   ]);
-  const clearDialog = enabled && confirmClearQueue ? (
-      <ConfirmDialog
-        open={confirmClearQueue}
-        overlayId={`confirm-clear-queue:${agentId}`}
-        title={t('sv.queueClearTitle', { count: queueRowCount })}
-        body={t('sv.queueClearBody')}
-        confirmLabel={t('sv.queueClearAll')}
-        onConfirm={confirmClearQueueRun}
-        onCancel={() => { setConfirmClearQueue(false); }}
-      />
-  ) : null;
+  const clearDialog = null;
   return { ...controls, handleClearQueue, headerQueueSection, queueProjection, queueRowCount, queuedItemCount, clearDialog,
     hasPromptContinuation, promptCoverage, promptEntityLoad, handleLoadPromptEntities };
 }

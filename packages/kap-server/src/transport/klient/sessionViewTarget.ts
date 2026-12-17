@@ -73,8 +73,14 @@ export class SessionViewTarget implements BroadcastTarget {
           this.sendControl({ type: 'resync_required', payload: { reason: 'epoch_changed', current_seq: cursor.seq, epoch: cursor.epoch } });
           break;
         }
-        if (signal.type === 'sessionCursorAdvanced' && signal.rosterAgentId === undefined && signal.title === undefined && signal.cursor.seq <= cursor.seq) continue;
-        if (signal.type === 'sessionCursorAdvanced' && signal.title !== undefined && signal.cursor.seq < cursor.seq) continue;
+        const hasMetaHint = signal.type === 'sessionCursorAdvanced' && (
+          signal.title !== undefined ||
+          signal.ephemeral !== undefined ||
+          signal.ephemeralSavePending !== undefined ||
+          signal.ephemeralSaveError !== undefined
+        );
+        if (signal.type === 'sessionCursorAdvanced' && signal.rosterAgentId === undefined && !hasMetaHint && signal.cursor.seq <= cursor.seq) continue;
+        if (signal.type === 'sessionCursorAdvanced' && hasMetaHint && signal.cursor.seq < cursor.seq) continue;
         if (signal.type === 'historyRewritten' && signal.cursor.seq <= cursor.seq) continue;
       }
       this.publishSignal(signal);
@@ -84,7 +90,13 @@ export class SessionViewTarget implements BroadcastTarget {
   private publishSignal(signal: SessionViewSignal): void {
     if (signal.type === 'sessionCursorAdvanced' || signal.type === 'historyRewritten') {
       if (this.recoveryRequired) return;
-      if (this.attaching && (signal.type === 'historyRewritten' || (signal.rosterAgentId === undefined && signal.title === undefined))) {
+      const hasMetaHint = signal.type === 'sessionCursorAdvanced' && (
+        signal.title !== undefined ||
+        signal.ephemeral !== undefined ||
+        signal.ephemeralSavePending !== undefined ||
+        signal.ephemeralSaveError !== undefined
+      );
+      if (this.attaching && (signal.type === 'historyRewritten' || (signal.rosterAgentId === undefined && !hasMetaHint))) {
         const key = `${signal.type}:${signal.cursor.epoch ?? ''}:${signal.cursor.seq}`;
         if (this.durableSeen.has(key)) return;
         this.durableSeen.add(key);
@@ -163,9 +175,8 @@ export class SessionViewTarget implements BroadcastTarget {
     if (this.recoveryRequired) return undefined;
     if (envelope.volatile === true) {
       if (envelope.type === 'session.meta.updated' && envelope.payload !== null && typeof envelope.payload === 'object') {
-        const event = envelope.payload as { title?: unknown; patch?: { title?: unknown } };
-        const title = event.patch?.title ?? event.title;
-        if (typeof title === 'string') return { type: 'sessionCursorAdvanced', cursor: { seq: envelope.seq, epoch: envelope.epoch }, title, generation: this.generation };
+        const metaHint = extractSessionMetaCursorHints(envelope.payload);
+        if (metaHint !== undefined) return { type: 'sessionCursorAdvanced', cursor: { seq: envelope.seq, epoch: envelope.epoch }, ...metaHint, generation: this.generation };
         return undefined;
       }
       if (envelope.type !== 'agent.status.updated' || envelope.payload === null || typeof envelope.payload !== 'object') return undefined;
@@ -194,8 +205,8 @@ export class SessionViewTarget implements BroadcastTarget {
     if (payload !== null && typeof payload === 'object') {
       const event = payload as { type?: unknown; agentId?: unknown; subagentId?: unknown; info?: unknown; title?: unknown; patch?: { title?: unknown } };
       if (event.type === 'session.meta.updated') {
-        const title = event.patch?.title ?? event.title;
-        if (typeof title === 'string') return { type: 'sessionCursorAdvanced', cursor, title, generation: this.generation };
+        const metaHint = extractSessionMetaCursorHints(payload);
+        if (metaHint !== undefined) return { type: 'sessionCursorAdvanced', cursor, ...metaHint, generation: this.generation };
       }
       if ((event.type === 'agent.created' || event.type === 'agent.disposed' || event.type === 'agent.branch_sealed' || event.type === 'agent.tool_lock_changed' ||
           ((event.type === 'turn.started' || event.type === 'turn.ended') && event.agentId !== 'main')) && typeof event.agentId === 'string' && event.agentId !== '') {
@@ -220,4 +231,43 @@ export class SessionViewTarget implements BroadcastTarget {
     }
     return { type: 'sessionCursorAdvanced', cursor, generation: this.generation };
   }
+}
+
+function extractSessionMetaCursorHints(payload: unknown): {
+  readonly title?: string;
+  readonly ephemeral?: boolean;
+  readonly ephemeralSavePending?: boolean;
+  readonly ephemeralSaveError?: string | null;
+} | undefined {
+  if (payload === null || typeof payload !== 'object') return undefined;
+  const event = payload as {
+    readonly title?: unknown;
+    readonly patch?: {
+      readonly title?: unknown;
+      readonly ephemeral?: unknown;
+      readonly ephemeralSavePending?: unknown;
+      readonly ephemeralSaveError?: unknown;
+    };
+  };
+  const title = typeof event.patch?.title === 'string'
+    ? event.patch.title
+    : typeof event.title === 'string'
+      ? event.title
+      : undefined;
+  const ephemeral = typeof event.patch?.ephemeral === 'boolean' ? event.patch.ephemeral : undefined;
+  const ephemeralSavePending = typeof event.patch?.ephemeralSavePending === 'boolean'
+    ? event.patch.ephemeralSavePending
+    : undefined;
+  const ephemeralSaveError = typeof event.patch?.ephemeralSaveError === 'string' || event.patch?.ephemeralSaveError === null
+    ? event.patch.ephemeralSaveError
+    : undefined;
+  if (
+    title === undefined &&
+    ephemeral === undefined &&
+    ephemeralSavePending === undefined &&
+    ephemeralSaveError === undefined
+  ) {
+    return undefined;
+  }
+  return { title, ephemeral, ephemeralSavePending, ephemeralSaveError };
 }

@@ -51,7 +51,7 @@ export const promptExecutionBindingSchema = /* @__PURE__ */ z.object({
   goalObjective: z.string().optional(),
   goalFollowUpTiming: z.enum(['subagents_done', 'tasks_done']).optional(),
   goalInitialStatus: z.enum(['active', 'paused']).optional(),
-  goalControl: z.enum(['pause', 'resume', 'cancel']).optional(),
+  goalControl: z.enum(['pause', 'resume', 'complete', 'cancel']).optional(),
 });
 
 export const promptPayloadSchema = /* @__PURE__ */ z.object({
@@ -185,6 +185,7 @@ export const contextRebuildResultSchema = /* @__PURE__ */ z.object({
   changed: z.boolean(),
   changes: contextRebuildChangesSchema.optional(),
   outcome: z.enum(['applied', 'partial', 'failed']),
+  queued: z.boolean().optional(),
   unsupported: z.array(contextRebuildUnsupportedSchema),
   appliesOn: z.literal('next_request'),
   readiness: z.object({

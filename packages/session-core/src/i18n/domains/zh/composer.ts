@@ -196,6 +196,7 @@ export const composerZh = {
   'composer.goalArmedChip': '目标 · 这条消息将成为目标内容',
   'composer.goalChipAria': '目标 — {status}',
   'composer.goalControl.cancel': '终止',
+  'composer.goalControl.complete': '完成',
   'composer.goalControl.pause': '暂停',
   'composer.goalControl.resume': '继续',
   'composer.goalDisarmAria': '关闭目标模式',

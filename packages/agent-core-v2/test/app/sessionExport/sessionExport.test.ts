@@ -919,7 +919,7 @@ function registerSessionExportServices(
     list: () => (options.lifecycleHandle === undefined ? [] : [options.lifecycleHandle]),
     listEphemeral: () => [],
     isEphemeral: () => false,
-    saveEphemeral: async () => {},
+    saveEphemeral: async () => 'saved' as const,
     close: async () => {},
     archive: async () => {},
     restore: async () => options.lifecycleHandle,

@@ -8,7 +8,9 @@ import {
   applyTranscriptShell,
   createViewState,
   projectAgentTranscriptView,
+  regeneratableFinalAssistantBlockIds,
   sessionAgentForestFromAgentSnapshots,
+  type Block,
 } from './transcript';
 
 const endedTurn: TurnHeader = {
@@ -273,5 +275,25 @@ describe('one busy signal for a turn opened after a terminal phase', () => {
     expect(afterIdleShell.busy).toBe(false);
     expect(afterIdleShell.abortableTurnId).toBeUndefined();
     expect(afterIdleShell.abortablePromptId).toBeUndefined();
+  });
+});
+
+describe('regeneratableFinalAssistantBlockIds', () => {
+  it('includes all settled final assistant replies after the last compaction boundary and excludes preambles and unanchored replies', () => {
+    const blocks: Block[] = [
+      { kind: 'user', id: 'u0', userMessageId: 'm0', turnId: 't0', text: 'pre-compact', createdAt: FIXED_AT },
+      { kind: 'assistant', id: 'a0', messageId: 'ma0', turnId: 't0', text: 'pre-compact reply', streaming: false, createdAt: FIXED_AT },
+      { kind: 'notice', id: 'c1', tone: 'neutral', text: 'Compacted', compactionPhase: 'completed', createdAt: FIXED_AT },
+      { kind: 'user', id: 'u1', userMessageId: 'm1', turnId: 't1', text: 'first question', createdAt: FIXED_AT_1 },
+      { kind: 'assistant', id: 'a1-preamble', messageId: 'ma1-p', turnId: 't1', stepId: 's1', text: 'checking', streaming: false, createdAt: FIXED_AT_1 },
+      { kind: 'tool', id: 'tool1', toolCallId: 'tc1', name: 'Read', turnId: 't1', stepId: 's1', status: 'done', argsText: '{}', args: {}, display: undefined, description: undefined, output: 'ok', isError: false, durationMs: undefined, progressText: undefined },
+      { kind: 'assistant', id: 'a1-final', messageId: 'ma1-f', turnId: 't1', stepId: 's2', text: 'first final answer', streaming: false, createdAt: FIXED_AT_1 },
+      { kind: 'user', id: 'u-sys', userMessageId: 'msys', turnId: 't2', text: 'trigger', sourceOrigin: { kind: 'system_trigger', name: 'subagent' }, createdAt: FIXED_AT_2 },
+      { kind: 'assistant', id: 'a-sys', messageId: 'masys', turnId: 't2', text: 'autonomous reply', streaming: false, createdAt: FIXED_AT_2 },
+      { kind: 'user', id: 'u2', userMessageId: 'm2', turnId: 't3', text: 'second question', createdAt: FIXED_AT_2 },
+      { kind: 'assistant', id: 'a2-final', messageId: 'ma2-f', turnId: 't3', text: 'second final answer', streaming: false, createdAt: FIXED_AT_2 },
+    ];
+    const ids = regeneratableFinalAssistantBlockIds(blocks);
+    expect(ids).toEqual(new Set(['a1-final', 'a2-final']));
   });
 });

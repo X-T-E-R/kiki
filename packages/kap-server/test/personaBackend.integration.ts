@@ -232,7 +232,7 @@ describe('persona backend contracts', () => {
       resumeSpy.mockRestore();
     }
   });
-  it('rejects busy updates and failed preparation without changing the committed binding, then applies after cancellation', async () => {
+  it('rejects failed preparation without changing the committed binding, and applies persona settings even while busy', async () => {
     const original = await persona();
     const session = await create({ metadata: { cwd: home } });
     const handle = server.core.accessor.get(ISessionManager).get(session.id)!;
@@ -242,37 +242,31 @@ describe('persona backend contracts', () => {
     await server.core.accessor.get(IPersonaStore).put({ ...original.definition, modelAlias: 'missing-model' });
     await expect(profile.applyPersonaSettings()).rejects.toThrow();
     expect(profile.data()).toEqual(old);
-    const latest = await server.core.accessor.get(IPersonaStore).put({ ...original.definition, description: 'Apply only when idle.' });
+    const latest = await server.core.accessor.get(IPersonaStore).put({ ...original.definition, description: 'Apply even while busy.' });
     agent.accessor.get(IEventBus).publish(new TurnStarted({ turnId: 1, origin: { kind: 'user' } }));
     expect(handle.accessor.get(ISessionActivityView).state().busy).toBe(true);
-    const busy = await request(`/sessions/${session.id}/persona-settings`, 'POST', {});
-    expect(busy.code).toBe(40001);
-    expect(busy.msg).toMatch(/idle/);
-    expect(profile.data().personaRevision).toBe(original.revision);
+    const appliedWhileBusy = await request(`/sessions/${session.id}/persona-settings`, 'POST', {});
+    expect(appliedWhileBusy.code, appliedWhileBusy.msg).toBe(0);
+    expect(profile.data().personaRevision).toBe(latest.revision);
     agent.accessor.get(IEventBus).publish(new TurnEnded({ turnId: 1, reason: 'cancelled' }));
     expect(handle.accessor.get(ISessionActivityView).state().busy).toBe(false);
-    const applied = await request(`/sessions/${session.id}/persona-settings`, 'POST', {});
-    expect(applied.code, applied.msg).toBe(0);
-    expect(profile.data().personaRevision).toBe(latest.revision);
   });
-  it('rechecks busy admission after asynchronous preparation without committing the new persona', async () => {
+  it('applies persona settings even when a turn starts during asynchronous preparation', async () => {
     const original = await persona();
     const session = await create({ metadata: { cwd: home } });
     const agent = server.core.accessor.get(ISessionManager).get(session.id)!.accessor.get(IAgentLifecycleService).get('main')!;
     const profile = agent.accessor.get(IAgentProfileService);
-    const old = profile.data();
     const store = server.core.accessor.get(IPersonaStore);
-    await store.put({ ...original.definition, description: 'Prepared but not committed.' });
+    const latest = await store.put({ ...original.definition, description: 'Prepared and committed while busy.' });
     const get = store.get.bind(store);
     vi.spyOn(store, 'get').mockImplementation(async (id) => {
       const value = await get(id);
       if (id === 'example') agent.accessor.get(IEventBus).publish(new TurnStarted({ turnId: 7, origin: { kind: 'user' } }));
       return value;
     });
-    const rejected = await request(`/sessions/${session.id}/persona-settings`, 'POST', {});
-    expect(rejected.code).toBe(40001);
-    expect(rejected.msg).toMatch(/idle/);
-    expect(profile.data()).toEqual(old);
+    const applied = await request(`/sessions/${session.id}/persona-settings`, 'POST', {});
+    expect(applied.code, applied.msg).toBe(0);
+    expect(profile.data().personaRevision).toBe(latest.revision);
     agent.accessor.get(IEventBus).publish(new TurnEnded({ turnId: 7, reason: 'cancelled' }));
   });
   it('claims the first daily conversation, preserves the winner and replaces only the pointer', async () => {
@@ -370,7 +364,7 @@ describe('persona backend contracts', () => {
     const sessions = await request<{ items: Session[] }>('/sessions?persona=example&page_size=100');
     expect(sessions.data.items.map((entry) => entry.id)).toEqual([winner?.id]);
   });
-  it('rejects invalid or busy daily targets and retains the old pointer until cancellation', async () => {
+  it('rejects invalid daily targets while allowing busy daily target switches immediately', async () => {
     await persona();
     await persona('other');
     const daily = await create({ metadata: { cwd: home }, persona_home: true });
@@ -382,10 +376,9 @@ describe('persona backend contracts', () => {
     }
     const agent = server.core.accessor.get(ISessionManager).get(daily.id)!.accessor.get(IAgentLifecycleService).get('main')!;
     agent.accessor.get(IEventBus).publish(new TurnStarted({ turnId: 5, origin: { kind: 'user' } }));
-    expect((await request('/personas/example/home', 'PUT', { sessionId: target.id })).code).not.toBe(0);
-    expect((await server.core.accessor.get(IPersonaStore).getState('example')).homeSessionId).toBe(daily.id);
-    agent.accessor.get(IEventBus).publish(new TurnEnded({ turnId: 5, reason: 'cancelled' }));
     expect((await request('/personas/example/home', 'PUT', { sessionId: target.id })).code).toBe(0);
+    expect((await server.core.accessor.get(IPersonaStore).getState('example')).homeSessionId).toBe(target.id);
+    agent.accessor.get(IEventBus).publish(new TurnEnded({ turnId: 5, reason: 'cancelled' }));
   });
   it('admits new persona rooms without the old gate while preserving old paused rooms and their member history', async () => {
     await persona();
@@ -742,7 +735,7 @@ describe('persona backend contracts', () => {
     } finally { await registration.dispose(); }
   });
 
-  it('rejects persona changes while busy, for unknown or archived personas, and on execution or driver bindings', async () => {
+  it('allows persona changes while busy and rejects unknown, archived, or execution/driver bindings', async () => {
     await persona('busy-target');
     await server.core.accessor.get(IPersonaStore).put({ id: 'archived-target', name: 'Archived', description: 'You are archived.' });
     await request('/personas/archived-target:archive', 'POST', { archived: true });
@@ -760,11 +753,9 @@ describe('persona backend contracts', () => {
 
     agent.accessor.get(IEventBus).publish(new TurnStarted({ turnId: 11, origin: { kind: 'user' } }));
     const busy = await request(`/sessions/${session.id}/profile`, 'POST', { agent_config: { persona: 'busy-target' } });
-    expect(busy.code).toBe(40001);
-    expect(busy.msg).toMatch(/idle/);
+    expect(busy.code, busy.msg).toBe(0);
     const busyClear = await request(`/sessions/${session.id}/profile`, 'POST', { agent_config: { persona: null } });
-    expect(busyClear.code).toBe(40001);
-    expect(busyClear.msg).toMatch(/idle/);
+    expect(busyClear.code, busyClear.msg).toBe(0);
     agent.accessor.get(IEventBus).publish(new TurnEnded({ turnId: 11, reason: 'cancelled' }));
     const idle = await request(`/sessions/${session.id}/profile`, 'POST', { agent_config: { persona: 'busy-target' } });
     expect(idle.code, idle.msg).toBe(0);

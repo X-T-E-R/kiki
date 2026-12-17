@@ -5,11 +5,9 @@ import {
   IAgentExecutionService,
   IAgentFullCompactionService,
   IAgentGoalService,
-  IAgentLifecycleService,
   IAgentLoopService,
   IAgentPromptService,
   IAgentTaskService,
-  ISessionActivityView,
   ISessionHistoryMutationService,
   ISessionInteractionService,
   IWireService,
@@ -20,49 +18,49 @@ import {
   type SessionHistoryMutationLease,
 } from '@kiki/agent-core-v2';
 import { abortError, isAbortError } from '@kiki/agent-core-v2/_base/utils/abort';
-import { onUnexpectedError } from '@kiki/agent-core-v2/_base/errors/unexpectedError';
-import { IAgentStateService } from '@kiki/agent-core-v2/agent/state/agentState';
-import { goalKey } from '@kiki/agent-core-v2/agent/goal/goalOps';
-import type { GoalBudgetReport, GoalSnapshot } from '@kiki/agent-core-v2/agent/goal/types';
 
 export const STOP_ACTIVE_WORK_TIMEOUT_MS = 15_000;
 const STOP_ACTIVE_WORK_POLL_MS = 25;
 let stopActiveWorkTimeoutMs = STOP_ACTIVE_WORK_TIMEOUT_MS;
-const sessionStopGates = new WeakMap<ISessionScopeHandle, Promise<void>>();
+const targetAgentRewriteGates = new WeakMap<ISessionScopeHandle, Map<string, Promise<void>>>();
 
-/** Overrides the stop-active-work cleanup timeout in tests and returns the previous value. */
+/** Overrides the target-agent quiescence timeout in tests and returns the previous value. */
 export function setStopActiveWorkTimeoutForTesting(timeoutMs: number | undefined): number {
   const previous = stopActiveWorkTimeoutMs;
   stopActiveWorkTimeoutMs = timeoutMs ?? STOP_ACTIVE_WORK_TIMEOUT_MS;
   return previous;
 }
 
-export interface PausedGoalSnapshot {
-  readonly goalId: string;
-  readonly controlRevision: number;
-  readonly budget: GoalBudgetReport;
-}
-
-export interface StopActiveWorkOptions {
+export interface QuiesceTargetAgentOptions {
   readonly validateCursor?: () => Promise<void>;
+  readonly reason?: string;
 }
 
-export interface StopActiveWorkResult {
+export interface QuiesceTargetAgentResult {
   readonly lease: SessionHistoryMutationLease & { dispose(): void };
-  readonly pausedGoal?: PausedGoalSnapshot;
+  readonly release: (options?: {
+    readonly evaluateGoalScheduling?: boolean;
+    readonly replacementOutcome?: 'blocked' | 'failed' | 'cancelled';
+  }) => void;
 }
 
-export async function withStopActiveWorkGate<T>(
+export async function withTargetAgentRewriteGate<T>(
   session: ISessionScopeHandle,
+  agentId: string,
   run: () => Promise<T>,
 ): Promise<T> {
-  const previous = sessionStopGates.get(session);
+  let perSession = targetAgentRewriteGates.get(session);
+  if (perSession === undefined) {
+    perSession = new Map();
+    targetAgentRewriteGates.set(session, perSession);
+  }
+  const previous = perSession.get(agentId);
   let release!: () => void;
   const current = new Promise<void>((resolve) => {
     release = resolve;
   });
   const tail = previous === undefined ? current : previous.then(() => current, () => current);
-  sessionStopGates.set(session, tail);
+  perSession.set(agentId, tail);
   if (previous !== undefined) {
     await previous;
   }
@@ -70,106 +68,35 @@ export async function withStopActiveWorkGate<T>(
     return await run();
   } finally {
     release();
-    if (sessionStopGates.get(session) === tail) {
-      sessionStopGates.delete(session);
+    if (perSession.get(agentId) === tail) {
+      perSession.delete(agentId);
+    }
+    if (perSession.size === 0 && targetAgentRewriteGates.get(session) === perSession) {
+      targetAgentRewriteGates.delete(session);
     }
   }
 }
 
-export function sessionBusyReason(
+export function targetAgentBusyReason(
   session: ISessionScopeHandle,
+  agent: IAgentScopeHandle,
   options?: { readonly includeLaunching?: boolean },
 ): string | undefined {
   const includeLaunching = options?.includeLaunching === true;
-  const lifecycle = session.accessor.get(IAgentLifecycleService);
-  for (const agent of lifecycle.list()) {
-    const activity = agent.accessor.get(IAgentActivityView).state();
-    if (activity.turn !== undefined) return 'active_turn';
-    const prompts = agent.accessor.get(IAgentPromptService).list();
-    if (
-      prompts.active !== undefined ||
-      prompts.pending.length > 0 ||
-      (includeLaunching && prompts.launching !== undefined)
-    ) {
-      return 'queued_prompt';
-    }
-    if (agent.accessor.get(IAgentFullCompactionService).compacting !== null) return 'compaction';
-    if (activity.background.length > 0) return 'background_work';
+  const activity = agent.accessor.get(IAgentActivityView).state();
+  if (activity.turn !== undefined) return 'active_turn';
+  const prompts = agent.accessor.get(IAgentPromptService).list();
+  if (prompts.active !== undefined || (includeLaunching && prompts.launching !== undefined)) {
+    return 'active_prompt';
   }
-  const activity = session.accessor.get(ISessionActivityView).state();
-  if (
-    activity.pendingInteraction !== 'none' ||
-    session.accessor.get(ISessionInteractionService).listPending().length > 0
-  ) {
+  if (agent.accessor.get(IAgentFullCompactionService).compacting !== null) {
+    return 'compaction';
+  }
+  const interactions = session.accessor.get(ISessionInteractionService).listPending();
+  if (interactions.some((interaction) => (interaction.origin.agentId ?? MAIN_AGENT_ID) === agent.id)) {
     return 'pending_interaction';
   }
-  if (activity.busy) return 'background_work';
   return undefined;
-}
-
-function sameGoalBudget(left: GoalBudgetReport, right: GoalBudgetReport): boolean {
-  return (
-    left.tokenBudget === right.tokenBudget &&
-    left.turnBudget === right.turnBudget &&
-    left.wallClockBudgetMs === right.wallClockBudgetMs &&
-    left.remainingTokens === right.remainingTokens &&
-    left.remainingTurns === right.remainingTurns &&
-    left.remainingWallClockMs === right.remainingWallClockMs &&
-    left.tokenBudgetReached === right.tokenBudgetReached &&
-    left.turnBudgetReached === right.turnBudgetReached &&
-    left.wallClockBudgetReached === right.wallClockBudgetReached &&
-    left.overBudget === right.overBudget
-  );
-}
-
-function capturePausedGoal(paused: GoalSnapshot): PausedGoalSnapshot {
-  return {
-    goalId: paused.goalId,
-    controlRevision: paused.controlRevision ?? 1,
-    budget: { ...paused.budget },
-  };
-}
-
-function isPausedGoalUnchanged(session: ISessionScopeHandle, captured: PausedGoalSnapshot): boolean {
-  const mainAgent = session.accessor.get(IAgentLifecycleService).get(MAIN_AGENT_ID);
-  if (mainAgent === undefined) return false;
-  const state = mainAgent.accessor.get(IAgentStateService).get(goalKey);
-  if (state === null || state === undefined) return false;
-  if (state.goalId !== captured.goalId) return false;
-  if (state.status !== 'paused' || state.statusActor !== 'system') return false;
-  if ((state.controlRevision ?? 1) !== captured.controlRevision) return false;
-  const snapshot = mainAgent.accessor.get(IAgentGoalService).getGoal().goal;
-  if (snapshot === null || snapshot.goalId !== captured.goalId) return false;
-  if ((snapshot.controlRevision ?? 1) !== captured.controlRevision) return false;
-  return sameGoalBudget(snapshot.budget, captured.budget);
-}
-
-export async function resumePausedGoalIfUnchanged(
-  session: ISessionScopeHandle,
-  captured: PausedGoalSnapshot | undefined,
-): Promise<boolean> {
-  if (captured === undefined) return false;
-  if (!isPausedGoalUnchanged(session, captured)) return false;
-  const mainAgent = session.accessor.get(IAgentLifecycleService).get(MAIN_AGENT_ID);
-  if (mainAgent === undefined) return false;
-  try {
-    const resumed = await mainAgent.accessor.get(IAgentGoalService).resumeGoal(
-      { reason: 'Resumed after message rewrite' },
-      'system',
-    );
-    return resumed.status !== 'active';
-  } catch (error) {
-    onUnexpectedError(error);
-    return true;
-  }
-}
-
-export function attachGoalPausedDetail(error: unknown): unknown {
-  if (!isError2(error)) return error;
-  const details = error.details !== undefined
-    ? { ...error.details, goal_paused: true }
-    : { goal_paused: true };
-  return new Error2(error.code, error.message, { cause: error.cause ?? error, details });
 }
 
 function sleep(ms: number): Promise<void> {
@@ -220,264 +147,180 @@ function tryAbortPrompt(prompts: IAgentPromptService, promptId: string, reason: 
   }
 }
 
-function abortQueuedAndWaiting(
-  agent: IAgentScopeHandle,
-  cancelReason: Error,
-  seenModelSwitches: Set<string>,
-  inFlightModelSwitches: Set<Promise<void>>,
-  recordFailure: (error: unknown) => void,
-): void {
-  const prompts = agent.accessor.get(IAgentPromptService);
-  const snap = prompts.list();
-  for (let i = snap.pending.length - 1; i >= 0; i -= 1) {
-    tryAbortPrompt(prompts, snap.pending[i]!.id, cancelReason);
-  }
-  if (snap.launching !== undefined) {
-    tryAbortPrompt(prompts, snap.launching.id, cancelReason);
-  }
-  for (const sw of snap.modelSwitches ?? []) {
-    if (sw.receipt.state === 'pending' || sw.receipt.state === 'preparing') {
-      const switchKey = `${agent.id}\0${sw.input.operationId}`;
-      if (seenModelSwitches.has(switchKey)) continue;
-      seenModelSwitches.add(switchKey);
-      const cancelPromise: Promise<void> = prompts
-        .cancelModelSwitch(sw.input.operationId)
-        .then(
-          () => undefined,
-          (error: unknown) => {
-            if (!isAbortError(error)) recordFailure(error);
-          },
-        )
-        .finally(() => {
-          inFlightModelSwitches.delete(cancelPromise);
-        });
-      inFlightModelSwitches.add(cancelPromise);
-    }
-  }
-  const loop = agent.accessor.get(IAgentLoopService);
-  for (const turnId of loop.status().pendingTurnIds) {
-    loop.cancel(turnId, cancelReason);
-  }
-}
-
-function cancelActiveExecution(agent: IAgentScopeHandle, cancelReason: Error): void {
-  const prompts = agent.accessor.get(IAgentPromptService);
-  const active = prompts.list().active;
-  if (active !== undefined) {
-    tryAbortPrompt(prompts, active.id, cancelReason);
-  }
-  const loop = agent.accessor.get(IAgentLoopService);
-  for (const turnId of loop.status().pendingTurnIds) {
-    loop.cancel(turnId, cancelReason);
-  }
-  loop.cancel(undefined, cancelReason);
-  agent.accessor.get(IAgentExecutionService).cancel(cancelReason);
-  const compaction = agent.accessor.get(IAgentFullCompactionService);
-  if (compaction.compacting !== null || compaction.queuedManualCompaction) {
-    compaction.cancel();
-  }
-}
-
-function cancelPendingInteractions(session: ISessionScopeHandle): void {
-  const interactions = session.accessor.get(ISessionInteractionService);
-  for (const interaction of interactions.listPending()) {
-    interactions.respond(interaction.id, { cancelled: true, reason: 'turn_ended' });
-  }
-}
-
-async function suppressAndStopTasks(
-  agents: readonly IAgentScopeHandle[],
-  stoppedTaskKeys: Set<string>,
-  inFlightStops: Set<Promise<void>>,
-  deadlineAt: number,
-  pausedGoal: PausedGoalSnapshot | undefined,
-  session: ISessionScopeHandle,
-  recordFailure: (error: unknown) => void,
-): Promise<void> {
-  const toStart: Array<{ readonly tasks: IAgentTaskService; readonly taskId: string }> = [];
-  const suppressOps: Promise<unknown>[] = [];
-  for (const agent of agents) {
-    const tasks = agent.accessor.get(IAgentTaskService);
-    for (const task of tasks.list(true)) {
-      const key = `${agent.id}\0${task.taskId}`;
-      if (stoppedTaskKeys.has(key)) continue;
-      stoppedTaskKeys.add(key);
-      suppressOps.push(tasks.suppressTerminalNotification(task.taskId));
-      toStart.push({ tasks, taskId: task.taskId });
-    }
-  }
-  if (suppressOps.length > 0) {
-    const suppressed = await awaitWithinDeadline(Promise.all(suppressOps), deadlineAt);
-    if (!suppressed.settled) {
-      throw cleanupTimeoutError(session, pausedGoal);
-    }
-  }
-  for (const { tasks, taskId } of toStart) {
-    const stopPromise: Promise<void> = tasks
-      .stop(taskId, 'Stopped for message rewrite')
-      .then(
-        () => undefined,
-        (error: unknown) => {
-          recordFailure(error);
-        },
-      )
-      .finally(() => {
-        inFlightStops.delete(stopPromise);
-      });
-    inFlightStops.add(stopPromise);
-  }
-}
-
-async function flushSessionWiresWithinDeadline(
-  session: ISessionScopeHandle,
-  deadlineAt: number,
-  pausedGoal: PausedGoalSnapshot | undefined,
-): Promise<void> {
-  const agents = session.accessor.get(IAgentLifecycleService).list();
-  const flushOps = agents.map((agent) => agent.accessor.get(IWireService).flush());
-  if (flushOps.length === 0) return;
-  const flushed = await awaitWithinDeadline(Promise.all(flushOps), deadlineAt);
-  if (!flushed.settled) {
-    throw cleanupTimeoutError(session, pausedGoal);
-  }
-}
-
-function cleanupTimeoutError(session: ISessionScopeHandle, pausedGoal: PausedGoalSnapshot | undefined): Error2 {
-  const reason = sessionBusyReason(session, { includeLaunching: true }) ?? 'background_work';
-  const goalPaused = pausedGoal !== undefined && isPausedGoalUnchanged(session, pausedGoal);
-  return new Error2(ErrorCodes.SESSION_BUSY, 'Session cleanup did not finish before deadline', {
-    details: goalPaused ? { reason, cleanup: true, goal_paused: true } : { reason, cleanup: true },
+function cleanupTimeoutError(session: ISessionScopeHandle, agent: IAgentScopeHandle): Error2 {
+  const reason = targetAgentBusyReason(session, agent, { includeLaunching: true }) ?? 'active_turn';
+  return new Error2(ErrorCodes.SESSION_BUSY, 'Target agent cleanup did not finish before deadline', {
+    details: { reason, cleanup: true },
   });
 }
 
-export async function stopActiveWorkAndAcquireIdleLease(
+async function flushAgentWireWithinDeadline(
   session: ISessionScopeHandle,
-  options?: StopActiveWorkOptions,
-): Promise<StopActiveWorkResult> {
+  agent: IAgentScopeHandle,
+  deadlineAt: number,
+): Promise<void> {
+  const flushed = await awaitWithinDeadline(agent.accessor.get(IWireService).flush(), deadlineAt);
+  if (!flushed.settled) {
+    throw cleanupTimeoutError(session, agent);
+  }
+}
+
+export async function quiesceTargetAgentForHistoryMutation(
+  session: ISessionScopeHandle,
+  agent: IAgentScopeHandle,
+  options?: QuiesceTargetAgentOptions,
+): Promise<QuiesceTargetAgentResult> {
   const deadlineAt = Date.now() + stopActiveWorkTimeoutMs;
-  const cancelReason = abortError('Stopped for message rewrite');
-  let pausedGoal: PausedGoalSnapshot | undefined;
-  const stoppedTaskKeys = new Set<string>();
-  const inFlightStops = new Set<Promise<void>>();
-  const seenModelSwitches = new Set<string>();
-  const inFlightModelSwitches = new Set<Promise<void>>();
-  let cleanupFailure: Error | undefined = undefined;
-  const recordFailure = (error: unknown): void => {
-    if (cleanupFailure === undefined) {
-      cleanupFailure = error instanceof Error ? error : new Error(String(error));
+  const cancelReason = abortError(options?.reason ?? 'Stopped for message rewrite');
+  const prompts = agent.accessor.get(IAgentPromptService);
+  const tasks = agent.accessor.get(IAgentTaskService);
+  const compaction = agent.accessor.get(IAgentFullCompactionService);
+  const loop = agent.accessor.get(IAgentLoopService);
+  const execution = agent.accessor.get(IAgentExecutionService);
+  const interactions = session.accessor.get(ISessionInteractionService);
+
+  const promptBarrier = prompts.beginHistoryRewrite?.();
+  const taskBarrier = tasks.beginHistoryRewrite?.();
+  const compactionBarrier = compaction.suspendQueuedManual?.();
+  const goalBarrier = agent.id === MAIN_AGENT_ID
+    ? agent.accessor.get(IAgentGoalService).beginHistoryRewrite?.()
+    : undefined;
+
+  let barriersReleased = false;
+  const releaseBarriers = (
+    evaluateGoalScheduling: boolean,
+    replacementOutcome?: 'blocked' | 'failed' | 'cancelled',
+  ): void => {
+    if (barriersReleased) return;
+    barriersReleased = true;
+    try {
+      void promptBarrier?.dispose();
+    } finally {
+      try {
+        void taskBarrier?.dispose();
+      } finally {
+        try {
+          void compactionBarrier?.dispose();
+        } finally {
+          goalBarrier?.complete({ evaluateScheduling: evaluateGoalScheduling, replacementOutcome });
+        }
+      }
     }
   };
-  const throwIfCleanupFailed = (): void => {
-    if (cleanupFailure !== undefined) throw cleanupFailure;
-  };
+
   const validateCursorWithinDeadline = async (): Promise<void> => {
     if (options?.validateCursor === undefined) return;
     const checked = await awaitWithinDeadline(options.validateCursor(), deadlineAt);
     if (!checked.settled) {
-      throw cleanupTimeoutError(session, pausedGoal);
+      throw cleanupTimeoutError(session, agent);
+    }
+  };
+
+  const cancelTargetActiveWork = (): void => {
+    const loopStatus = loop.status();
+    const releasePreempt = loopStatus.activeTurnId !== undefined
+      ? loop.preemptForegroundForInput?.(loopStatus.activeTurnId)
+      : undefined;
+    try {
+      for (const task of tasks.list(true)) {
+        if (!task.detached) {
+          tasks.detach(task.taskId);
+        }
+      }
+      if (loopStatus.activeTurnId !== undefined) {
+        goalBarrier?.markCancellingTurn(loopStatus.activeTurnId);
+      }
+      for (const pendingTurnId of loopStatus.pendingTurnIds) {
+        goalBarrier?.markCancellingTurn(pendingTurnId);
+      }
+      const promptSnap = prompts.list();
+      if (promptSnap.launching !== undefined) {
+        goalBarrier?.markCancellingPrompt(promptSnap.launching.id);
+        tryAbortPrompt(prompts, promptSnap.launching.id, cancelReason);
+      }
+      if (promptSnap.active !== undefined) {
+        goalBarrier?.markCancellingPrompt(promptSnap.active.id);
+        tryAbortPrompt(prompts, promptSnap.active.id, cancelReason);
+      }
+      for (const turnId of loop.status().pendingTurnIds) {
+        loop.cancel(turnId, cancelReason);
+      }
+      loop.cancel(undefined, cancelReason);
+      execution.cancel(cancelReason);
+    } finally {
+      releasePreempt?.();
+    }
+    if (compaction.cancelPreparing !== undefined) {
+      compaction.cancelPreparing();
+    } else if (compaction.compacting !== null) {
+      compaction.cancel();
+    }
+    for (const interaction of interactions.listPending()) {
+      if ((interaction.origin.agentId ?? MAIN_AGENT_ID) === agent.id) {
+        interactions.respond(interaction.id, { cancelled: true, reason: 'turn_ended' });
+      }
     }
   };
 
   try {
     while (true) {
-      throwIfCleanupFailed();
       await validateCursorWithinDeadline();
-      const agents = session.accessor.get(IAgentLifecycleService).list();
-      for (const agent of agents) {
-        abortQueuedAndWaiting(agent, cancelReason, seenModelSwitches, inFlightModelSwitches, recordFailure);
+      if (targetAgentBusyReason(session, agent, { includeLaunching: true }) !== undefined) {
+        cancelTargetActiveWork();
       }
-      if (pausedGoal === undefined) {
-        const mainAgent = session.accessor.get(IAgentLifecycleService).get(MAIN_AGENT_ID);
-        if (mainAgent !== undefined) {
-          const goalService = mainAgent.accessor.get(IAgentGoalService);
-          const current = goalService.getGoal().goal;
-          if (current !== null && current.status === 'active') {
-            const paused = await awaitWithinDeadline(
-              goalService.pauseGoal({ reason: 'Paused while stopping active work for message rewrite' }, 'system'),
-              deadlineAt,
-            );
-            if (!paused.settled) {
-              throw cleanupTimeoutError(session, pausedGoal);
-            }
-            pausedGoal = capturePausedGoal(paused.value);
-          }
-        }
-      }
-      for (const agent of agents) {
-        cancelActiveExecution(agent, cancelReason);
-      }
-      cancelPendingInteractions(session);
-      await suppressAndStopTasks(
-        agents,
-        stoppedTaskKeys,
-        inFlightStops,
-        deadlineAt,
-        pausedGoal,
-        session,
-        recordFailure,
-      );
-      const settleOps: Promise<unknown>[] = [];
-      for (const agent of agents) {
-        const loop = agent.accessor.get(IAgentLoopService);
-        const execution = agent.accessor.get(IAgentExecutionService);
-        const compaction = agent.accessor.get(IAgentFullCompactionService).compacting;
-        settleOps.push(loop.settled());
-        settleOps.push(execution.settled());
-        if (compaction !== null) {
-          settleOps.push(
-            compaction.promise.catch((error: unknown) => {
-              if (!isAbortError(error)) throw error;
-            }),
-          );
-        }
+      const settleOps: Promise<unknown>[] = [loop.settled(), execution.settled()];
+      const activeCompaction = compaction.compacting;
+      if (activeCompaction !== null) {
+        settleOps.push(
+          activeCompaction.promise.catch((error: unknown) => {
+            if (!isAbortError(error)) throw error;
+          }),
+        );
       }
       const waitUntil = Math.min(deadlineAt, Date.now() + STOP_ACTIVE_WORK_POLL_MS);
-      const waitAll = [...settleOps, ...inFlightStops, ...inFlightModelSwitches];
-      const settleResult = waitAll.length > 0
-        ? await awaitWithinDeadline(Promise.all(waitAll), waitUntil)
-        : { settled: true as const, value: [] };
-      throwIfCleanupFailed();
+      const settleResult = await awaitWithinDeadline(Promise.all(settleOps), waitUntil);
       if (
         settleResult.settled &&
-        inFlightStops.size === 0 &&
-        inFlightModelSwitches.size === 0 &&
-        sessionBusyReason(session, { includeLaunching: true }) === undefined
+        targetAgentBusyReason(session, agent, { includeLaunching: true }) === undefined
       ) {
-        await flushSessionWiresWithinDeadline(session, deadlineAt, pausedGoal);
-        throwIfCleanupFailed();
+        await flushAgentWireWithinDeadline(session, agent, deadlineAt);
         await validateCursorWithinDeadline();
-        if (
-          inFlightStops.size === 0 &&
-          inFlightModelSwitches.size === 0 &&
-          sessionBusyReason(session, { includeLaunching: true }) === undefined
-        ) {
+        if (targetAgentBusyReason(session, agent, { includeLaunching: true }) === undefined) {
           const acquirePromise = session.accessor.get(ISessionHistoryMutationService).acquire();
           const leaseWait = await awaitWithinDeadline(acquirePromise, deadlineAt);
           if (!leaseWait.settled) {
             void acquirePromise.then((lateLease) => { lateLease.dispose(); }, () => undefined);
-            throw cleanupTimeoutError(session, pausedGoal);
+            throw cleanupTimeoutError(session, agent);
           }
           const lease = leaseWait.value;
           try {
-            throwIfCleanupFailed();
             await validateCursorWithinDeadline();
-            if (
-              inFlightStops.size === 0 &&
-              inFlightModelSwitches.size === 0 &&
-              sessionBusyReason(session, { includeLaunching: true }) === undefined
-            ) {
-              await flushSessionWiresWithinDeadline(session, deadlineAt, pausedGoal);
-              throwIfCleanupFailed();
+            if (targetAgentBusyReason(session, agent, { includeLaunching: true }) === undefined) {
+              await flushAgentWireWithinDeadline(session, agent, deadlineAt);
               await validateCursorWithinDeadline();
-              if (
-                inFlightStops.size === 0 &&
-                inFlightModelSwitches.size === 0 &&
-                sessionBusyReason(session, { includeLaunching: true }) === undefined
-              ) {
+              if (targetAgentBusyReason(session, agent, { includeLaunching: true }) === undefined) {
                 if (Date.now() >= deadlineAt) {
-                  throw cleanupTimeoutError(session, pausedGoal);
+                  throw cleanupTimeoutError(session, agent);
                 }
-                return { lease, pausedGoal };
+                let leaseDisposed = false;
+                const disposeLease = (): void => {
+                  if (leaseDisposed) return;
+                  leaseDisposed = true;
+                  lease.dispose();
+                };
+                return {
+                  lease,
+                  release: (releaseOptions) => {
+                    try {
+                      disposeLease();
+                    } finally {
+                      releaseBarriers(
+                        releaseOptions?.evaluateGoalScheduling ?? true,
+                        releaseOptions?.replacementOutcome,
+                      );
+                    }
+                  },
+                };
               }
             }
             lease.dispose();
@@ -489,22 +332,12 @@ export async function stopActiveWorkAndAcquireIdleLease(
       }
       const remaining = deadlineAt - Date.now();
       if (remaining <= 0) {
-        throw cleanupTimeoutError(session, pausedGoal);
+        throw cleanupTimeoutError(session, agent);
       }
       await sleep(Math.min(STOP_ACTIVE_WORK_POLL_MS, remaining));
     }
   } catch (error) {
-    if (
-      pausedGoal !== undefined &&
-      !(
-        isError2(error) &&
-        error.code === ErrorCodes.SESSION_BUSY &&
-        error.details?.['cleanup'] === true
-      )
-    ) {
-      const stillPaused = await resumePausedGoalIfUnchanged(session, pausedGoal);
-      if (stillPaused) throw attachGoalPausedDetail(error);
-    }
+    releaseBarriers(true);
     throw error;
   }
 }

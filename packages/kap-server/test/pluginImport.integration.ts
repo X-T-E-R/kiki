@@ -13,7 +13,7 @@ import { isPeerProcedureAllowed, isPeerFrameAllowed } from '../src/services/conn
 const servers: RunningServer[] = [];
 const directories: string[] = [];
 const clients: ReturnType<typeof createKlient>[] = [];
-const here = path.dirname(fileURLToPath(import.meta.url));
+const here = import.meta.dirname;
 const scratch = path.resolve(here, '../../../.tmp');
 async function boot(existingHome?: string) {
   await mkdir(scratch, { recursive: true });
@@ -314,7 +314,7 @@ it('keeps a published native session non-ephemeral when the ancillary session in
   const failure = new Error('fixture index append failure after publication');
   let observed: unknown;
   vi.spyOn(manager, 'saveEphemeral').mockImplementation(async (id) => {
-    try { await save(id); } catch (error) { observed = error; throw error; }
+    try { return await save(id); } catch (error) { observed = error; throw error; }
   });
   vi.spyOn(storage, 'moveDirectory').mockImplementation(async (...args) => { await move(...args); moved = true; });
   vi.spyOn(logs, 'flush').mockImplementation(async (...target: [] | [string, string]) => {

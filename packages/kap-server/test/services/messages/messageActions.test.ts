@@ -5,41 +5,42 @@ import {
   IAgentExecutionService,
   IAgentFullCompactionService,
   IAgentGoalService,
-  IAgentLifecycleService,
   IAgentLoopService,
   IAgentProfileService,
   IAgentPromptService,
   IAgentTaskService,
-  ISessionActivityView,
   ISessionHistoryMutationService,
   ISessionInteractionService,
   IWireService,
+  MAIN_AGENT_ID,
   type IAgentScopeHandle,
   type ISessionScopeHandle,
 } from '@kiki/agent-core-v2';
 import { describe, expect, it, vi } from 'vitest';
 
 import { promptExecutionOverridesSchema } from '@kiki/protocol';
-import { assertCursor, assertSessionIdle, prepareExecutionOverrides } from '../../../src/services/messages/messageActions';
+import { assertCursor, assertTargetAgentIdle, prepareExecutionOverrides } from '../../../src/services/messages/messageActions';
 import {
-  sessionBusyReason,
+  quiesceTargetAgentForHistoryMutation,
   setStopActiveWorkTimeoutForTesting,
-  stopActiveWorkAndAcquireIdleLease,
+  targetAgentBusyReason,
 } from '../../../src/services/messages/stopActiveWork';
 import type { SessionEventBroadcaster } from '../../../src/transport/ws/v1/sessionEventBroadcaster';
 
 interface BusyFixture {
   readonly turn?: boolean;
+  readonly activePrompt?: boolean;
   readonly queued?: boolean;
   readonly launching?: boolean;
   readonly background?: boolean;
   readonly compaction?: boolean;
   readonly pending?: boolean;
+  readonly pendingAgentId?: string;
 }
 
-function fixture(options: BusyFixture): ISessionScopeHandle {
+function fixture(options: BusyFixture): { readonly session: ISessionScopeHandle; readonly agent: IAgentScopeHandle } {
   const agent = {
-    id: 'main',
+    id: MAIN_AGENT_ID,
     accessor: {
       get(id: unknown): unknown {
         if (id === IAgentActivityView) {
@@ -54,7 +55,7 @@ function fixture(options: BusyFixture): ISessionScopeHandle {
         if (id === IAgentPromptService) {
           return {
             list: () => ({
-              active: undefined,
+              active: options.activePrompt ? { id: 'prompt_active' } : undefined,
               pending: options.queued ? [{ id: 'prompt_1' }] : [],
               launching: options.launching ? { id: 'prompt_launching' } : undefined,
             }),
@@ -66,33 +67,29 @@ function fixture(options: BusyFixture): ISessionScopeHandle {
         throw new Error('unexpected agent service');
       },
     },
-  };
-  return {
+  } as unknown as IAgentScopeHandle;
+  const session = {
     id: 'session_test',
     accessor: {
       get(id: unknown): unknown {
-        if (id === IAgentLifecycleService) return { list: () => [agent] };
-        if (id === ISessionActivityView) {
-          return {
-            state: () => ({
-              busy: options.turn || options.background || options.compaction || false,
-              mainTurnActive: options.turn || false,
-              pendingInteraction: options.pending ? 'question' : 'none',
-            }),
-          };
-        }
         if (id === ISessionInteractionService) {
-          return { listPending: () => options.pending ? [{ id: 'question_1' }] : [] };
+          return {
+            listPending: () => options.pending
+              ? [{ id: 'question_1', origin: { agentId: options.pendingAgentId ?? MAIN_AGENT_ID } }]
+              : [],
+          };
         }
         throw new Error('unexpected session service');
       },
     },
   } as unknown as ISessionScopeHandle;
+  return { session, agent };
 }
 
 function reasonOf(options: BusyFixture): string | undefined {
+  const { session, agent } = fixture(options);
   try {
-    assertSessionIdle(fixture(options));
+    assertTargetAgentIdle(session, agent);
     return undefined;
   } catch (error) {
     expect(error).toBeInstanceOf(Error2);
@@ -100,41 +97,39 @@ function reasonOf(options: BusyFixture): string | undefined {
   }
 }
 
-describe('assertSessionIdle', () => {
+describe('assertTargetAgentIdle', () => {
   it.each([
     [{ turn: true }, 'active_turn'],
-    [{ queued: true }, 'queued_prompt'],
-    [{ background: true }, 'background_work'],
+    [{ activePrompt: true }, 'active_prompt'],
     [{ pending: true }, 'pending_interaction'],
     [{ compaction: true }, 'compaction'],
   ] as const)('classifies %o as %s', (options, expected) => {
     expect(reasonOf(options)).toBe(expected);
   });
 
-  it('accepts a completely idle session', () => {
+  it('ignores queued prompts, background tasks, and other agents pending interactions', () => {
     expect(reasonOf({})).toBeUndefined();
+    expect(reasonOf({ queued: true })).toBeUndefined();
+    expect(reasonOf({ background: true })).toBeUndefined();
+    expect(reasonOf({ pending: true, pendingAgentId: 'child-1' })).toBeUndefined();
   });
 
-  it('preserves strict caller precedence over a launching-only prompt while stop_active_work still sees it', () => {
-    const pendingSession = fixture({ launching: true, pending: true });
+  it('distinguishes launching-only prompts only when includeLaunching is true', () => {
+    const { session: pendingSession, agent: pendingAgent } = fixture({ launching: true, pending: true });
     expect(reasonOf({ launching: true, pending: true })).toBe('pending_interaction');
-    expect(sessionBusyReason(pendingSession, { includeLaunching: true })).toBe('queued_prompt');
+    expect(targetAgentBusyReason(pendingSession, pendingAgent, { includeLaunching: true })).toBe('active_prompt');
 
-    const backgroundSession = fixture({ launching: true, background: true });
-    expect(reasonOf({ launching: true, background: true })).toBe('background_work');
-    expect(sessionBusyReason(backgroundSession, { includeLaunching: true })).toBe('queued_prompt');
-
-    const launchingOnly = fixture({ launching: true });
+    const { session: launchingSession, agent: launchingAgent } = fixture({ launching: true });
     expect(reasonOf({ launching: true })).toBeUndefined();
-    expect(sessionBusyReason(launchingOnly, { includeLaunching: true })).toBe('queued_prompt');
+    expect(targetAgentBusyReason(launchingSession, launchingAgent, { includeLaunching: true })).toBe('active_prompt');
   });
 });
 
-describe('assertCursor busy advance', () => {
+describe('assertCursor target-scoped advance', () => {
   function mockBroadcaster(
     currentSeq: number,
-    events: ReadonlyArray<{ readonly type: string }>,
-    resyncRequired = false,
+    events: ReadonlyArray<{ readonly type: string; readonly payload?: Record<string, unknown> }>,
+    resyncRequired: false | 'buffer_overflow' = false,
   ): SessionEventBroadcaster {
     return {
       getCursor: async () => ({ seq: currentSeq, epoch: 'epoch-1' }),
@@ -144,15 +139,19 @@ describe('assertCursor busy advance', () => {
         resyncRequired,
         events: events.map((event, index) => ({
           seq: index + 2,
-          envelope: { type: event.type, payload: {} },
+          envelope: { type: event.type, payload: event.payload ?? {} },
         })),
       }),
     } as unknown as SessionEventBroadcaster;
   }
 
-  it('allows ordinary busy progress events when replay is contiguous', async () => {
-    const broadcaster = mockBroadcaster(3, [{ type: 'turn.started' }, { type: 'assistant.delta' }]);
-    await expect(assertCursor(broadcaster, 's1', { seq: 1, epoch: 'epoch-1' }, undefined, true)).resolves.toBeUndefined();
+  it('allows ordinary busy progress events and other-agent structural events when replay is contiguous', async () => {
+    const broadcaster = mockBroadcaster(4, [
+      { type: 'turn.started', payload: { agentId: 'main' } },
+      { type: 'assistant.delta', payload: { agentId: 'main' } },
+      { type: 'event.session.history_rewritten', payload: { agentId: 'branch-1' } },
+    ]);
+    await expect(assertCursor(broadcaster, 's1', { seq: 1, epoch: 'epoch-1' }, 'main')).resolves.toBeUndefined();
   });
 
   it.each([
@@ -164,45 +163,65 @@ describe('assertCursor busy advance', () => {
     'context.apply_compaction',
     'full_compaction.complete',
     'agent.branch_sealed',
-  ])('rejects intervening %s with session.cursor_mismatch', async (eventType) => {
-    const broadcaster = mockBroadcaster(2, [{ type: eventType }]);
-    await expect(assertCursor(broadcaster, 's1', { seq: 1, epoch: 'epoch-1' }, undefined, true)).rejects.toMatchObject({
+  ])('rejects intervening %s for target agent with session.cursor_mismatch', async (eventType) => {
+    const broadcaster = mockBroadcaster(2, [{ type: eventType, payload: { agentId: 'main' } }]);
+    await expect(assertCursor(broadcaster, 's1', { seq: 1, epoch: 'epoch-1' }, 'main')).rejects.toMatchObject({
       code: 'session.cursor_mismatch',
     });
   });
 
-  it('rejects evicted or incomplete replay ranges with session.cursor_mismatch', async () => {
-    const evicted = mockBroadcaster(3, [{ type: 'turn.started' }, { type: 'assistant.delta' }], true);
-    await expect(assertCursor(evicted, 's1', { seq: 1, epoch: 'epoch-1' }, undefined, true)).rejects.toMatchObject({
+  it('rejects evicted or incomplete replay ranges with session.cursor_mismatch when unverified', async () => {
+    const evicted = mockBroadcaster(3, [{ type: 'turn.started' }, { type: 'assistant.delta' }], 'buffer_overflow');
+    await expect(assertCursor(evicted, 's1', { seq: 1, epoch: 'epoch-1' }, 'main')).rejects.toMatchObject({
       code: 'session.cursor_mismatch',
     });
 
     const gapped = mockBroadcaster(4, [{ type: 'turn.started' }]);
-    await expect(assertCursor(gapped, 's1', { seq: 1, epoch: 'epoch-1' }, undefined, true)).rejects.toMatchObject({
+    await expect(assertCursor(gapped, 's1', { seq: 1, epoch: 'epoch-1' }, 'main')).rejects.toMatchObject({
       code: 'session.cursor_mismatch',
     });
   });
 });
 
-describe('stopActiveWorkAndAcquireIdleLease deadline enforcement', () => {
-  it('releases the acquired lease and throws 40901 cleanup timeout when under-lease validateCursor exceeds the shared deadline', async () => {
+describe('quiesceTargetAgentForHistoryMutation deadline enforcement', () => {
+  it('releases barriers and acquired lease and throws 40901 cleanup timeout when under-lease validateCursor exceeds the shared deadline', async () => {
     const dispose = vi.fn();
     const acquire = vi.fn(async () => ({ dispose }));
+    const promptDispose = vi.fn();
+    const taskDispose = vi.fn();
+    const compactionDispose = vi.fn();
+    const goalComplete = vi.fn();
     const agent = {
-      id: 'main',
+      id: MAIN_AGENT_ID,
       accessor: {
         get(id: unknown): unknown {
           if (id === IAgentActivityView) {
             return { state: () => ({ lifecycle: 'ready', turn: undefined, background: [] }) };
           }
           if (id === IAgentPromptService) {
-            return { list: () => ({ active: undefined, pending: [], launching: undefined, modelSwitches: [] }) };
+            return {
+              list: () => ({ active: undefined, pending: [], launching: undefined, modelSwitches: [] }),
+              beginHistoryRewrite: () => ({ dispose: promptDispose }),
+            };
           }
           if (id === IAgentFullCompactionService) {
-            return { compacting: null, queuedManualCompaction: false, cancel: () => undefined };
+            return {
+              compacting: null,
+              queuedManualCompaction: false,
+              cancel: () => undefined,
+              cancelPreparing: () => false,
+              suspendQueuedManual: () => ({ dispose: compactionDispose }),
+            };
           }
           if (id === IAgentGoalService) {
-            return { getGoal: () => ({ goal: null }) };
+            return {
+              getGoal: () => ({ goal: null }),
+              beginHistoryRewrite: () => ({
+                markCancellingTurn: () => undefined,
+                markCancellingPrompt: () => undefined,
+                complete: goalComplete,
+              }),
+            };
           }
           if (id === IAgentLoopService) {
             return {
@@ -215,7 +234,10 @@ describe('stopActiveWorkAndAcquireIdleLease deadline enforcement', () => {
             return { cancel: () => undefined, settled: async () => undefined };
           }
           if (id === IAgentTaskService) {
-            return { list: () => [] };
+            return {
+              list: () => [],
+              beginHistoryRewrite: () => ({ dispose: taskDispose }),
+            };
           }
           if (id === IWireService) {
             return { flush: async () => undefined };
@@ -223,17 +245,11 @@ describe('stopActiveWorkAndAcquireIdleLease deadline enforcement', () => {
           throw new Error('unexpected agent service');
         },
       },
-    };
+    } as unknown as IAgentScopeHandle;
     const session = {
       id: 'session_slow_cursor',
       accessor: {
         get(id: unknown): unknown {
-          if (id === IAgentLifecycleService) {
-            return { list: () => [agent], get: () => agent };
-          }
-          if (id === ISessionActivityView) {
-            return { state: () => ({ busy: false, mainTurnActive: false, pendingInteraction: 'none' }) };
-          }
           if (id === ISessionInteractionService) {
             return { listPending: () => [], respond: () => undefined };
           }
@@ -257,13 +273,17 @@ describe('stopActiveWorkAndAcquireIdleLease deadline enforcement', () => {
     const previousTimeout = setStopActiveWorkTimeoutForTesting(70);
     try {
       await expect(
-        stopActiveWorkAndAcquireIdleLease(session, { validateCursor }),
+        quiesceTargetAgentForHistoryMutation(session, agent, { validateCursor }),
       ).rejects.toMatchObject({
         code: ErrorCodes.SESSION_BUSY,
-        details: { reason: 'background_work', cleanup: true },
+        details: { reason: 'active_turn', cleanup: true },
       });
       expect(acquire).toHaveBeenCalledTimes(1);
       expect(dispose).toHaveBeenCalledTimes(1);
+      expect(promptDispose).toHaveBeenCalledTimes(1);
+      expect(taskDispose).toHaveBeenCalledTimes(1);
+      expect(compactionDispose).toHaveBeenCalledTimes(1);
+      expect(goalComplete).toHaveBeenCalledWith({ evaluateScheduling: true });
       expect(validateCalls).toBe(3);
     } finally {
       setStopActiveWorkTimeoutForTesting(previousTimeout);

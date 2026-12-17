@@ -402,7 +402,7 @@ describe('AgentContextRebuildService', () => {
     await admission!.dispose();
   });
 
-  it('rejects a manual rebuild while real active and queued turns exist', async () => {
+  it('queues a manual rebuild while real active and queued turns exist and runs it once idle', async () => {
     const ctx = disposables.add(createTestAgent());
     const loop = ctx.get(IAgentLoopService);
     const host = createHost(disposables, { loop });
@@ -425,23 +425,85 @@ describe('AgentContextRebuildService', () => {
     let second: typeof first | undefined;
     try {
       expect(loop.status().state).toBe('running');
-      await expect(host.service.rebuild()).rejects.toThrow('The session is busy.');
+      const queuedFirst = await host.service.rebuild();
+      expect(queuedFirst.queued).toBe(true);
+      expect(queuedFirst.outcome).toBe('applied');
       second = (await prompt().assigned).turn;
       expect(loop.status().pendingTurnIds).toEqual([second.id]);
-      await expect(host.service.rebuild()).rejects.toThrow('The session is busy.');
+      const queuedSecond = await host.service.rebuild();
+      expect(queuedSecond.queued).toBe(true);
       expect(host.reload).not.toHaveBeenCalled();
     } finally {
       release();
       await first.result;
       await second?.result;
     }
+    await vi.waitFor(() => {
+      expect(host.reload).toHaveBeenCalledTimes(1);
+      expect(host.service.control().trigger).toBe('manual');
+      expect(host.service.control().outcome).toBe('applied');
+    });
   });
 
-  it('does not record a busy rejection as a failed rebuild', async () => {
+  it('queues a manual rebuild without recording a failure when busy', async () => {
     const host = createHost(disposables, { busy: true });
-    await expect(host.service.rebuild()).rejects.toThrow('The session is busy. Wait for the current turn to finish, then rebuild context again.');
+    const result = await host.service.rebuild();
+    expect(result.queued).toBe(true);
     expect(host.service.control().outcome).toBeUndefined();
     expect(host.reload).not.toHaveBeenCalled();
+  });
+
+  it('drains a second manual rebuild queued while the first queued rebuild is running and stays usable afterward', async () => {
+    const ctx = disposables.add(createTestAgent());
+    const loop = ctx.get(IAgentLoopService);
+    let releaseFirstReload!: () => void;
+    let firstReloadEntered!: () => void;
+    const enteredFirstReload = new Promise<void>((resolve) => { firstReloadEntered = resolve; });
+    const firstReloadGate = new Promise<void>((resolve) => { releaseFirstReload = resolve; });
+    let reloadCount = 0;
+    const host = createHost(disposables, {
+      loop,
+      sources: async () => {
+        reloadCount += 1;
+        if (reloadCount === 1) {
+          firstReloadEntered();
+          await firstReloadGate;
+        }
+        return { instructionsChanged: false, pluginsChanged: false };
+      },
+    });
+    let enterTurn!: () => void;
+    let releaseTurn!: () => void;
+    const turnEntered = new Promise<void>((resolve) => { enterTurn = resolve; });
+    const turnGate = new Promise<void>((resolve) => { releaseTurn = resolve; });
+    disposables.add(loop.hooks.onWillBeginStep.register('context-rebuild-secondary-queue-test', async (_context, next) => {
+      enterTurn();
+      await turnGate;
+      await next();
+    }));
+    ctx.mockNextResponse({ type: 'text', text: 'First turn done' });
+    const turn = (await loop.enqueue(new MessageStepRequest({
+      role: 'user', content: [{ type: 'text', text: 'Run' }], toolCalls: [],
+    }, { admission: 'newTurn' })).assigned).turn;
+    await turnEntered;
+    try {
+      const firstQueued = await host.service.rebuild();
+      expect(firstQueued.queued).toBe(true);
+    } finally {
+      releaseTurn();
+      await turn.result;
+    }
+    await enteredFirstReload;
+    const secondQueued = await host.service.rebuild();
+    expect(secondQueued.queued).toBe(true);
+    releaseFirstReload();
+    await vi.waitFor(() => {
+      expect(host.reload).toHaveBeenCalledTimes(2);
+    });
+    const thirdImmediate = await host.service.rebuild();
+    expect(thirdImmediate.queued).toBeUndefined();
+    expect(thirdImmediate.outcome).toBe('applied');
+    expect(host.reload).toHaveBeenCalledTimes(3);
   });
 
   it('rebuilds manually while the switch is off and does not call model or history mutation', async () => {

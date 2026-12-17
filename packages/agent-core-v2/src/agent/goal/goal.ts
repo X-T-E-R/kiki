@@ -17,15 +17,26 @@ export interface ResumeGoalInput extends GoalReasonInput {
   readonly continueIfBlocked?: boolean;
 }
 
+export interface GoalHistoryRewriteHandle {
+  markCancellingTurn(turnId: number | undefined): void;
+  markCancellingPrompt(promptId: string | undefined): void;
+  complete(options?: {
+    readonly evaluateScheduling?: boolean;
+    readonly replacementOutcome?: 'blocked' | 'failed' | 'cancelled';
+  }): void;
+}
+
 export interface IAgentGoalService {
   readonly _serviceBrand: undefined;
 
   getGoal(): GoalToolResult;
   isGoalToolTarget(turnId: number, goalId: string): boolean;
+  beginHistoryRewrite?(): GoalHistoryRewriteHandle;
   createGoal(input: CreateGoalInput, actor?: GoalActor): Promise<GoalSnapshot>;
   updateGoal(input: UpdateGoalInput, actor?: GoalActor): Promise<GoalSnapshot>;
   pauseGoal(input?: GoalReasonInput, actor?: GoalActor): Promise<GoalSnapshot>;
   resumeGoal(input?: ResumeGoalInput, actor?: GoalActor): Promise<GoalSnapshot>;
+  completeGoal(input?: GoalReasonInput, actor?: GoalActor): Promise<GoalSnapshot>;
   cancelGoal(input?: GoalReasonInput, actor?: GoalActor): Promise<GoalSnapshot>;
   setBudgetLimits(
     input: { readonly budgetLimits: GoalBudgetLimits },

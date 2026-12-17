@@ -34,9 +34,6 @@ import { DisclosureChevron, Icon, Spinner } from './icons';
 import { InlineEditor } from './InlineEditor';
 import { LifeMark } from './LifeMark';
 
-/** The armed cancel falls back to idle after this long without the second click. */
-const CANCEL_ARM_TIMEOUT_MS = 5_000;
-
 const GOAL_FOLLOW_UP_TIMINGS: readonly GoalFollowUpTiming[] = ['subagents_done', 'tasks_done'];
 
 const GOAL_TIMING_LABEL_KEY = {
@@ -97,8 +94,8 @@ export function GoalPauseButton({ onPause }: { readonly onPause: () => Promise<u
           if (pending) return;
           setPending(true);
           setError(null);
-          void onPause().catch((cause: unknown) => {
-            setError(errorDetail(cause));
+          void onPause().catch((error: unknown) => {
+            setError(errorDetail(error));
           }).finally(() => { setPending(false); });
         }}
       >
@@ -115,6 +112,7 @@ export function GoalCard({
   onUpdate,
   onPause,
   onResume,
+  onComplete,
   onCancel,
 }: {
   /** Projected goal (display truth); ids/revisions come from `onRefresh`. */
@@ -124,6 +122,7 @@ export function GoalCard({
   readonly onUpdate: (input: UpdateAgentGoalInput) => Promise<GoalSnapshot>;
   readonly onPause: () => Promise<unknown>;
   readonly onResume: () => Promise<unknown>;
+  readonly onComplete?: () => Promise<unknown>;
   readonly onCancel: () => Promise<unknown>;
 }) {
   const { t } = useI18n();
@@ -137,22 +136,10 @@ export function GoalCard({
   const [baseline, setBaseline] = useState<{ goalId: string; controlRevision?: number } | null>(null);
   const [conflict, setConflict] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [pending, setPending] = useState<'refresh' | 'save' | 'pause' | 'resume' | 'cancel' | null>(null);
-  const [armedResume, setArmedResume] = useState(false);
-  const [armedCancel, setArmedCancel] = useState(false);
+  const [pending, setPending] = useState<'refresh' | 'save' | 'pause' | 'resume' | 'complete' | 'cancel' | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [criterionExpanded, setCriterionExpanded] = useState(false);
   const errorRef = useRef<HTMLParagraphElement | null>(null);
-  const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const cancelTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(
-    () => () => {
-      if (resumeTimerRef.current !== null) clearTimeout(resumeTimerRef.current);
-      if (cancelTimerRef.current !== null) clearTimeout(cancelTimerRef.current);
-    },
-    [],
-  );
 
   useEffect(() => {
     if (actionError !== null && editing) {
@@ -258,7 +245,7 @@ export function GoalCard({
       });
   };
 
-  const act = (kind: 'pause' | 'resume' | 'cancel', action: () => Promise<unknown>) => {
+  const act = (kind: 'pause' | 'resume' | 'complete' | 'cancel', action: () => Promise<unknown>) => {
     if (pending !== null) return;
     setPending(kind);
     setActionError(null);
@@ -272,30 +259,15 @@ export function GoalCard({
   };
 
   const clickResume = () => {
-    if (goal.status !== 'blocked') {
-      act('resume', onResume);
-      return;
-    }
-    if (!armedResume) {
-      setArmedResume(true);
-      if (resumeTimerRef.current !== null) clearTimeout(resumeTimerRef.current);
-      resumeTimerRef.current = setTimeout(() => { setArmedResume(false); }, CANCEL_ARM_TIMEOUT_MS);
-      return;
-    }
-    if (resumeTimerRef.current !== null) clearTimeout(resumeTimerRef.current);
-    setArmedResume(false);
     act('resume', onResume);
   };
 
+  const clickComplete = () => {
+    if (onComplete === undefined) return;
+    act('complete', onComplete);
+  };
+
   const clickCancel = () => {
-    if (!armedCancel) {
-      setArmedCancel(true);
-      if (cancelTimerRef.current !== null) clearTimeout(cancelTimerRef.current);
-      cancelTimerRef.current = setTimeout(() => { setArmedCancel(false); }, CANCEL_ARM_TIMEOUT_MS);
-      return;
-    }
-    if (cancelTimerRef.current !== null) clearTimeout(cancelTimerRef.current);
-    setArmedCancel(false);
     act('cancel', onCancel);
   };
 
@@ -342,44 +314,32 @@ export function GoalCard({
               type="button"
               disabled={busy}
               onClick={clickResume}
-              onKeyDown={(event) => {
-                if (event.key === 'Escape' && armedResume) {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  setArmedResume(false);
-                }
-              }}
-              title={
-                armedResume
-                  ? t('goal.resumeConfirm')
-                  : goal.status === 'blocked'
-                    ? t('goal.resumeBlockedTitle')
-                    : t('goal.resumeTitle')
-              }
-              className={armedResume ? `${actionClass} bg-ink/[0.05] text-ink` : actionClass}
+              title={goal.status === 'blocked' ? t('goal.resumeBlockedTitle') : t('goal.resumeTitle')}
+              className={actionClass}
             >
-              {armedResume ? t('goal.resumeConfirm') : t('goal.resume')}
+              {t('goal.resume')}
+            </button>
+          ) : null}
+          {onComplete !== undefined ? (
+            <button
+              type="button"
+              data-goal-complete
+              disabled={busy}
+              onClick={clickComplete}
+              title={t('goal.completeTitle')}
+              className={actionClass}
+            >
+              {t('goal.complete')}
             </button>
           ) : null}
           <button
             type="button"
             disabled={busy}
             onClick={clickCancel}
-            onKeyDown={(event) => {
-              if (event.key === 'Escape' && armedCancel) {
-                event.preventDefault();
-                event.stopPropagation();
-                setArmedCancel(false);
-              }
-            }}
-            title={armedCancel ? t('goal.cancelConfirm') : t('goal.cancelTitle')}
-            className={`h-6 rounded-md px-1.5 text-[12px] font-normal transition-colors duration-[var(--kiki-motion-quick)] disabled:opacity-50 focus-visible:ring-2 focus-visible:outline-none ${
-              armedCancel
-                ? 'bg-danger/10 text-danger hover:bg-danger/15 focus-visible:ring-danger/50'
-                : 'text-ink-soft hover:bg-danger/10 hover:text-danger focus-visible:ring-selected-ink/50'
-            }`}
+            title={t('goal.cancelTitle')}
+            className="h-6 rounded-md px-1.5 text-[12px] font-normal transition-colors duration-[var(--kiki-motion-quick)] disabled:opacity-50 focus-visible:ring-2 focus-visible:outline-none text-ink-soft hover:bg-danger/10 hover:text-danger focus-visible:ring-selected-ink/50"
           >
-            {armedCancel ? t('goal.cancelConfirm') : t('goal.cancel')}
+            {t('goal.cancel')}
           </button>
         </span>
       </div>

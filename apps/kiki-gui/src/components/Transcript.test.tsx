@@ -3501,7 +3501,7 @@ describe('explicit unknown timing', () => {
 
 describe('message row actions', () => {
   beforeAll(editFixture.start, 30_000);
-  it('shows edit/fork on settled user rows, fork on settled final replies, and regenerate on the latest final reply only', async () => {
+  it('shows edit/fork on settled user rows and fork/regenerate on all settled final replies', async () => {
     const container = await renderTranscript(
       [
         userBlock({ id: 'user-m1', text: 'first question', userMessageId: 'm1' }),
@@ -3514,7 +3514,7 @@ describe('message row actions', () => {
     const rows = [...container.querySelectorAll('[data-block-id]')];
     expect(rows).toHaveLength(4);
     expect(rowActionButtons(rows[0]!)).toEqual(['copy', 'edit', 'fork', 'link']);
-    expect(rowActionButtons(rows[1]!)).toEqual(['copy', 'fork', 'link']);
+    expect(rowActionButtons(rows[1]!)).toEqual(['copy', 'regenerate', 'fork', 'link']);
     expect(rowActionButtons(rows[2]!)).toEqual(['copy', 'edit', 'fork', 'link']);
     expect(rowActionButtons(rows[3]!)).toEqual(['copy', 'regenerate', 'fork', 'link']);
   });
@@ -4104,7 +4104,7 @@ describe('message row actions', () => {
     }
   });
 
-  it('re-triggers history conflict after confirming B when C arrives and forwards the confirmed baseline cursor (H1)', async () => {
+  it('allows direct submit even when tail messages arrive while editing, and preserves draft on server cursor mismatch', async () => {
     const { clearAllMessageEditDraftsForTests } = await import('./message/editDraftStore');
     const { API_CODES } = await import('@kiki/session-core/transport');
     clearAllMessageEditDraftsForTests();
@@ -4134,47 +4134,27 @@ describe('message row actions', () => {
       expect(container.querySelector('[data-edit-conflict]')).toBeNull();
       expect(submit().disabled).toBe(false);
 
-      // B arrives -> conflict blocks submit.
+      // Tail messages B and C arrive while editing -> client does NOT lock submit.
       await show([blockA, blockB], 8);
-      expect(container.querySelector('[data-edit-conflict]')).not.toBeNull();
-      expect(submit().disabled).toBe(true);
-
-      // Confirm B -> conflict clears and submit unlocks for B's baseline cursor.
-      await act(async () => {
-        flushSync(() => { click(container.querySelector('[data-edit-conflict-confirm]')!); });
-      });
       expect(container.querySelector('[data-edit-conflict]')).toBeNull();
       expect(submit().disabled).toBe(false);
 
-      // C arrives after confirming B -> conflict MUST re-appear and block submit again.
       await show([blockA, blockB, blockC], 11);
-      expect(container.querySelector('[data-edit-conflict]')).not.toBeNull();
-      expect(submit().disabled).toBe(true);
-      await act(async () => {
-        flushSync(() => { click(submit()); });
-      });
-      expect(onEditMessage).not.toHaveBeenCalled();
-
-      // Confirm C -> submit sends C's confirmed baseline cursor ({ seq: 11, epoch: 'epoch-1' }).
-      await act(async () => {
-        flushSync(() => { click(container.querySelector('[data-edit-conflict-confirm]')!); });
-      });
       expect(container.querySelector('[data-edit-conflict]')).toBeNull();
       expect(submit().disabled).toBe(false);
 
-      // Simulate a server-side cursor mismatch race on first submit -> draft stays open & conflict re-arms.
+      // Simulate a server-side cursor mismatch race on first submit -> draft stays open & conflict recovery appears.
       onEditMessage.mockRejectedValueOnce(Object.assign(new Error('cursor mismatch'), { code: API_CODES.SESSION_CURSOR_MISMATCH }));
       await act(async () => {
         flushSync(() => { click(submit()); });
       });
       expect(onEditMessage).toHaveBeenCalledTimes(1);
-      expect(onEditMessage.mock.calls[0]?.[4]).toEqual({ seq: 11, epoch: 'epoch-1' });
       expect(container.querySelector('[data-edit-editor]')).not.toBeNull();
       expect(container.querySelector('[data-edit-conflict]')).not.toBeNull();
       expect(submit().disabled).toBe(true);
       expect(input().value).toBe('edited A');
 
-      // Server state catches up to seq 12, user confirms again and submits with seq 12.
+      // Server state catches up to seq 12, user confirms recovery and submits with seq 12.
       await show([blockA, blockB, blockC], 12);
       await act(async () => {
         flushSync(() => { click(container.querySelector('[data-edit-conflict-confirm]')!); });
@@ -4514,6 +4494,22 @@ describe('message row actions', () => {
     expect(edit?.disabled).toBe(true);
     expect(regenerate?.disabled).toBe(true);
     expect(copy?.disabled).toBe(false);
+  });
+
+  it('does not show a regenerate action on an unanchored final system or notification assistant reply', async () => {
+    const rowActions: TranscriptRowActions = {
+      disabled: false,
+      onEditMessage: () => undefined,
+      onRegenerate: () => undefined,
+      onFork: () => undefined,
+    };
+    const container = await renderTranscript(
+      [
+        assistantBlock('assistant-orphan-0', 'system notification reply without user anchor'),
+      ],
+      rowActions,
+    );
+    expect(container.querySelector('[data-row-action="regenerate"]')).toBeNull();
   });
 
   it('toggles the row actions ⋯ menu on click and closes on escape', async () => {

@@ -137,6 +137,7 @@ export interface AgentFacade {
   updateGoal(input: import('@kiki/agent-core-v2/agent/goal/types').UpdateGoalInput): Promise<import('@kiki/agent-core-v2/agent/goal/types').GoalSnapshot>;
   pauseGoal(): Promise<import('@kiki/agent-core-v2/agent/goal/types').GoalSnapshot>;
   resumeGoal(input?: ResumeGoalInput): Promise<import('@kiki/agent-core-v2/agent/goal/types').GoalSnapshot>;
+  completeGoal(): Promise<import('@kiki/agent-core-v2/agent/goal/types').GoalSnapshot>;
   cancelGoal(): Promise<import('@kiki/agent-core-v2/agent/goal/types').GoalSnapshot>;
   getUsage(): Promise<UsageStatus>;
   getContext(): Promise<AgentContextData>;
@@ -279,6 +280,7 @@ export function createAgentFacade(call: ScopedCaller, scope: ScopeRef): AgentFac
       'resumeGoal',
       input === undefined ? [] : [input],
     ) as ReturnType<AgentFacade['resumeGoal']>,
+    completeGoal: () => call(scope, 'agentGoalService', 'completeGoal', []) as ReturnType<AgentFacade['completeGoal']>,
     cancelGoal: () => call(scope, 'agentGoalService', 'cancelGoal', []) as ReturnType<AgentFacade['cancelGoal']>,
     getUsage: () => call(scope, 'agentUsageService', 'status', []) as Promise<UsageStatus>,
     getContext: async () => {

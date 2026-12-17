@@ -86,6 +86,7 @@ export interface TranscriptProcessRowProps {
   onLocateDispatch?: (agentId: string) => void;
   blockOrder: ReadonlyMap<string, number>;
   promotedReplyIds?: ReadonlySet<string>;
+  regeneratableAssistantIds?: ReadonlySet<string>;
   forkableAssistantIds?: ReadonlySet<string>;
   nonUserTurn?: boolean;
   noticePlacement?: TimelinePlacement;
@@ -109,6 +110,7 @@ export interface TranscriptMessageRowProps {
   rowActions?: unknown;
   latestFinalAssistantId?: string;
   latestRegeneratableTarget?: LatestRegeneratableAssistantTarget;
+  regeneratableAssistantIds?: ReadonlySet<string>;
   forkableAssistantIds: ReadonlySet<string>;
   superseded?: boolean;
   quietSettledErrors?: boolean;
@@ -175,6 +177,7 @@ export interface TranscriptRowDispatcherSharedProps<TRowActions> {
   readonly onOpenBranchAgent: ((agentId: string) => void) | undefined;
   readonly blockOrder: ReadonlyMap<string, number>;
   readonly promotedReplyIds: ReadonlySet<string>;
+  readonly regeneratableAssistantIds?: ReadonlySet<string>;
   readonly forkableAssistantIds: ReadonlySet<string>;
 }
 
@@ -694,6 +697,7 @@ function sameDispatchedSharedForNode<TRowActions>(
     prev.onOpenBranchAgent === next.onOpenBranchAgent &&
     rowBlockOrderEqual(node, prev.blockOrder, next.blockOrder) &&
     rowPromotedReplyEqual(node, prev.promotedReplyIds, next.promotedReplyIds) &&
+    rowForkableAssistantEqual(node, prev.regeneratableAssistantIds, next.regeneratableAssistantIds) &&
     rowForkableAssistantEqual(node, prev.forkableAssistantIds, next.forkableAssistantIds)
   );
 }
@@ -756,6 +760,7 @@ function DispatchedTranscriptRowBodyInner<TRowActions>({
             rowActions={shared.readOnly ? undefined : shared.rowActions}
             latestFinalAssistantId={shared.latestFinalAssistantId}
             latestRegeneratableTarget={shared.latestRegeneratableTarget}
+            regeneratableAssistantIds={shared.regeneratableAssistantIds}
             forkableAssistantIds={shared.forkableAssistantIds}
             superseded={nodeSuperseded}
             quietSettledErrors={shared.quietSettledErrors}
@@ -811,6 +816,7 @@ function DispatchedTranscriptRowBodyInner<TRowActions>({
             onLocateDispatch={shared.onLocateDispatch}
             blockOrder={shared.blockOrder}
             promotedReplyIds={shared.promotedReplyIds}
+            regeneratableAssistantIds={shared.regeneratableAssistantIds}
             forkableAssistantIds={shared.forkableAssistantIds}
             nonUserTurn={nonUserTurn}
             noticePlacement={noticePlacement}

@@ -38,6 +38,7 @@ import {
   MAIN_AGENT_ID,
   projectMessageView,
   readSubagentEndings,
+  regeneratableFinalAssistantBlockIds,
   settledFinalAssistantBlockIds,
   snapshotSubagentAgentId,
   stabilizeAgentForest,
@@ -1570,6 +1571,7 @@ export interface TimelineRowsResult {
   readonly showTurnStatus: boolean;
   readonly latestFinalAssistantId: string | undefined;
   readonly latestRegeneratableTarget: LatestRegeneratableAssistantTarget | undefined;
+  readonly regeneratableAssistantIds: ReadonlySet<string>;
   readonly forkableAssistantIds: ReadonlySet<string>;
   readonly executionBadges: ReadonlyMap<string, TurnExecutionInfo>;
   readonly virtualNodes: readonly TranscriptVirtualNode[];
@@ -2206,6 +2208,11 @@ export function useTimelineRows({
     latestRegeneratableTargetRef.current = next;
     return next;
   }, [blocks, turnBusy, runningTurnId, state.incompleteTurnIds]);
+  const regeneratableAssistantIds = useStableStringSet(() => regeneratableFinalAssistantBlockIds(blocks, {
+    busy: turnBusy,
+    liveTurnId: runningTurnId,
+    incompleteTurnIds: state.incompleteTurnIds,
+  }), [blocks, turnBusy, runningTurnId, state.incompleteTurnIds]);
   const forkableAssistantIds = useStableStringSet(() => settledFinalAssistantBlockIds(blocks, {
     busy: turnBusy,
     liveTurnId: runningTurnId,
@@ -2332,6 +2339,7 @@ export function useTimelineRows({
     showTurnStatus,
     latestFinalAssistantId,
     latestRegeneratableTarget,
+    regeneratableAssistantIds,
     forkableAssistantIds,
     executionBadges,
     virtualNodes,
