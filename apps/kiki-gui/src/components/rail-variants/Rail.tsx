@@ -933,7 +933,7 @@ export const Rail = memo(function Rail({
           aria-label={t('sv.hidePanel')}
           className="-mr-1.5 flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-ink-faint transition-colors hover:bg-ink/[0.05] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink lg:h-7 lg:w-7"
         >
-          <Icon name="close" size={16} />
+          <Icon name="panelRightClose" size={16} />
         </button>
       )}
     </span>

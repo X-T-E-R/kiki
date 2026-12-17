@@ -378,6 +378,7 @@ function clearBackdrop(): void {
   clearInterval(carouselTimer);
   carouselTimer = undefined;
   activeSlot = null;
+  detachSidebarEdge();
   revoke();
   layer?.root.remove();
   layer = null;
@@ -412,6 +413,8 @@ export function applyBackdrop(slot: BackgroundSlot | null, assist = true): void 
     attachSidebarEdge();
     // The sidebar mounts after the first sync on a cold boot.
     requestAnimationFrame(attachSidebarEdge);
+  } else {
+    detachSidebarEdge();
   }
   applySurfaceVars(slot);
   void mountMedia(slot, slideIndex, generation);
@@ -427,28 +430,81 @@ export function applyBackdrop(slot: BackgroundSlot | null, assist = true): void 
 }
 
 /**
- * The sidebar's right edge, for `main` and `sidebar` scopes: the backdrop is
- * clipped to one side of it. Measured with a ResizeObserver, not assumed,
- * because the sidebar is user-resizable. Attached lazily from `applyBackdrop`
- * (no DOM-wide observer: the transcript mutates on every streamed token).
+ * The docked left chrome's right edge, for `main` and `sidebar` scopes: the
+ * backdrop is clipped to one side of it. Tracks both docked `[data-app-rail]`
+ * and `.app-sidebar` (excluding drawer/fixed overlays) with a ResizeObserver
+ * plus a direct-child MutationObserver on `[data-app-shell]` so mount/unmount
+ * and collapse/expand stay synced without observing the streaming transcript.
  */
 let edgeObserver: ResizeObserver | null = null;
-let edgeTarget: Element | null = null;
+let edgeMutationObserver: MutationObserver | null = null;
+let edgeObservedShell: Element | null = null;
+let edgeTargets: Element[] = [];
+
+function isVisibleDocked(el: Element): boolean {
+  if (el.closest('.kiki-drawer-left') !== null) return false;
+  const style = window.getComputedStyle(el);
+  if (style.display === 'none' || style.visibility === 'hidden' || style.position === 'fixed') return false;
+  const rect = el.getBoundingClientRect();
+  return rect.width > 0 || rect.right > 0;
+}
+
+function measureDockedLeftEdge(): number {
+  let right = 0;
+  for (const el of document.querySelectorAll('[data-app-rail], .app-sidebar')) {
+    if (!isVisibleDocked(el)) continue;
+    right = Math.max(right, unzoomedRect(el.getBoundingClientRect()).right);
+  }
+  return right;
+}
 
 function publishSidebarEdge(): void {
-  const width = edgeTarget === null ? 0 : unzoomedRect(edgeTarget.getBoundingClientRect()).right;
+  const width = measureDockedLeftEdge();
   document.documentElement.style.setProperty('--kiki-backdrop-sidebar', `${Math.round(width)}px`);
 }
 
 function attachSidebarEdge(): void {
-  if (typeof ResizeObserver === 'undefined') return;
-  const next = document.querySelector('.app-sidebar');
-  if (next === edgeTarget) return;
-  edgeObserver ??= new ResizeObserver(publishSidebarEdge);
-  if (edgeTarget !== null) edgeObserver.unobserve(edgeTarget);
-  edgeTarget = next;
-  if (edgeTarget !== null) edgeObserver.observe(edgeTarget);
+  if (typeof document === 'undefined') return;
+  if (typeof ResizeObserver !== 'undefined') {
+    edgeObserver ??= new ResizeObserver(publishSidebarEdge);
+    const nextTargets: Element[] = [];
+    for (const el of document.querySelectorAll('[data-app-rail], .app-sidebar, .app-stage')) {
+      if (el.closest('.kiki-drawer-left') !== null) continue;
+      nextTargets.push(el);
+    }
+    const unchanged =
+      nextTargets.length === edgeTargets.length
+      && nextTargets.every((el, idx) => el === edgeTargets[idx]);
+    if (!unchanged) {
+      for (const el of edgeTargets) edgeObserver.unobserve(el);
+      edgeTargets = nextTargets;
+      for (const el of edgeTargets) edgeObserver.observe(el);
+    }
+  }
+  if (typeof MutationObserver !== 'undefined') {
+    const shell = document.querySelector('[data-app-shell]');
+    if (shell !== edgeObservedShell) {
+      edgeMutationObserver?.disconnect();
+      edgeObservedShell = shell;
+      if (shell !== null) {
+        edgeMutationObserver ??= new MutationObserver(() => {
+          attachSidebarEdge();
+        });
+        edgeMutationObserver.observe(shell, { childList: true });
+      }
+    }
+  }
   publishSidebarEdge();
+}
+
+function detachSidebarEdge(): void {
+  edgeObserver?.disconnect();
+  edgeObserver = null;
+  edgeMutationObserver?.disconnect();
+  edgeMutationObserver = null;
+  edgeObservedShell = null;
+  edgeTargets = [];
+  document.documentElement.style.removeProperty('--kiki-backdrop-sidebar');
 }
 
 function trackSidebarEdge(): () => void {
@@ -457,11 +513,14 @@ function trackSidebarEdge(): () => void {
   return () => {
     window.removeEventListener('resize', publishSidebarEdge);
     window.removeEventListener(KIKI_ZOOM_CHANGE_EVENT, publishSidebarEdge);
-    edgeObserver?.disconnect();
-    edgeObserver = null;
-    edgeTarget = null;
-    document.documentElement.style.removeProperty('--kiki-backdrop-sidebar');
+    detachSidebarEdge();
   };
+}
+
+/** Re-measure the docked rail/sidebar split when shell layout toggles. */
+export function refreshBackdropSidebarEdge(): void {
+  if (typeof document === 'undefined' || activeSlot === null || activeSlot.look.scope === 'window') return;
+  attachSidebarEdge();
 }
 
 let watching = false;

@@ -60,7 +60,7 @@ export const DEFAULT_SKIN_PREFS: SkinPrefs = {
 const STORAGE_KEY = 'kiki.skin';
 
 const HEX = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
-const FONT_STACK = /^[\p{L}\p{N}\u4e00-\u9fff '",\-_. ]{1,200}$/u;
+const FONT_STACK = /^[\p{L}\p{N}\u4E00-\u9FFF '",\-_. ]{1,200}$/u;
 
 /** Re-validate stored prefs: localStorage is user-writable and survives downgrades. */
 export function normalizeSkinPrefs(raw: unknown): SkinPrefs {
@@ -253,7 +253,7 @@ export function writeSkinPrefs(patch: Partial<SkinPrefs>): void {
   // A space that carries its own preferences owns them: the edit is a space
   // change, and the device key is left alone so it keeps meaning "this machine".
   if (spacePreferenceEnabled()) {
-    void writeSpacePreferenceItem('skin', next.selection);
+    if (patch.selection !== undefined) void writeSpacePreferenceItem('skin', next.selection);
     if (patch.tweaks !== undefined) void writeSpacePreferenceItem('tweaks', tweaksToSpace(next.tweaks));
     return;
   }

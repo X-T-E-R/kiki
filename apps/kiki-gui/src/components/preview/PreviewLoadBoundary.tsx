@@ -8,7 +8,7 @@
  * which also fetches the current `index.html` after a server upgrade.
  */
 
-import { Component, createElement, lazy, useEffect, useState, type ComponentType, type ReactNode } from 'react';
+import { Component, createElement, lazy, useEffect, useRef, useState, type ComponentType, type ReactNode } from 'react';
 
 import { useI18n } from '#/i18n';
 import { Dialog } from '../Dialog';
@@ -202,26 +202,49 @@ export function LightboxLoadingShell({
   readonly onClose: () => void;
 }) {
   const { t } = useI18n();
+  const stageBackdropDownRef = useRef(false);
   return (
     <Dialog
       onClose={onClose}
       ariaLabel={label}
       overlayId="media-lightbox"
-      overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-shell/85 p-4 pt-[max(1rem,var(--kiki-safe-top-inset))] pb-[max(1rem,var(--kiki-safe-bottom-inset))]"
-      panelClassName="anim-enter flex max-h-full w-full max-w-[94vw] flex-col items-center gap-3 outline-none"
+      overlayClassName="fixed inset-0 z-50 flex flex-col bg-shell/85 [-webkit-app-region:no-drag]"
+      panelClassName="anim-enter flex h-full w-full flex-col outline-none"
     >
-      <div className="flex w-full max-w-full items-center justify-end">
+      <div
+        data-lightbox-topbar
+        className="flex w-full shrink-0 items-center justify-end px-4 pt-[max(0.75rem,calc(var(--kiki-titlebar-height,env(titlebar-area-height,0px))+0.5rem),var(--kiki-safe-top-inset))] pb-2"
+      >
         <button
           type="button"
-          onClick={onClose}
+          data-lightbox-close
+          onClick={(event) => {
+            event.stopPropagation();
+            onClose();
+          }}
           aria-label={t('common.close')}
-          className="rounded-full border border-shell-hairline bg-shell-hover px-3 py-1 text-[11.5px] font-normal text-shell-ink transition-colors hover:bg-shell-hover"
+          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-shell-hairline bg-shell-hover text-shell-ink transition-colors hover:border-shell-ink/30 hover:bg-shell/90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-selected-ink [-webkit-app-region:no-drag]"
         >
-          <Icon name="close" />
+          <Icon name="close" size={16} />
         </button>
       </div>
-      <div aria-busy="true" className="flex min-h-48 items-center justify-center text-sm text-shell-ink">
-        {t('preview.loading')}
+      <div
+        data-lightbox-stage
+        aria-busy="true"
+        onPointerDown={(event) => {
+          stageBackdropDownRef.current = event.target === event.currentTarget && event.button === 0;
+        }}
+        onClick={(event) => {
+          const startedOnStage = stageBackdropDownRef.current;
+          stageBackdropDownRef.current = false;
+          if (!startedOnStage || event.target !== event.currentTarget) return;
+          event.preventDefault();
+          event.stopPropagation();
+          onClose();
+        }}
+        className="flex flex-1 min-h-48 items-center justify-center text-sm text-shell-ink"
+      >
+        <span className="pointer-events-none">{t('preview.loading')}</span>
       </div>
     </Dialog>
   );

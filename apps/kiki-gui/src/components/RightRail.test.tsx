@@ -790,6 +790,7 @@ describe('RightRail shared chapters', () => {
     expect(close?.closest('[data-rail-owner]')).not.toBeNull();
     expect(close?.closest('nav')).toBeNull();
     expect(close?.getAttribute('aria-label')).toBe('Hide panel');
+    expect(close?.querySelector('[data-icon="panelRightClose"]')).not.toBeNull();
     expect(close?.className).toContain('h-11');
     expect(close?.className).toContain('lg:h-7');
     await act(async () => { close?.click(); });

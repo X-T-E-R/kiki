@@ -2,6 +2,7 @@
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { runInThisContext } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { writeSettings } from '@kiki/session-core/settings';
@@ -160,7 +161,7 @@ describe('public/theme-boot.js pre-paint boot', () => {
   );
 
   function runThemeBoot(): void {
-    new Function(bootScriptSource)();
+    runInThisContext(bootScriptSource);
   }
 
   function addThemeColorMeta(content = '#fbfaf6'): HTMLMetaElement {
@@ -258,5 +259,25 @@ describe('public/theme-boot.js pre-paint boot', () => {
     expect(document.documentElement.style.getPropertyValue('--color-canvas')).toBe('');
     expect(document.documentElement.dataset['skin']).toBeUndefined();
     expect(meta.getAttribute('content')).toBe('#F2F7EF');
+  });
+
+  it('applies full chatWidth and preserves 0.5px font-size steps from kiki.skin.boot', () => {
+    stubMatchMedia(false);
+    addThemeColorMeta('#fbfaf6');
+    localStorage.setItem('kiki.skin.boot', JSON.stringify({
+      v: 1,
+      theme: 'light',
+      chatWidth: 'full',
+      proseFontSize: 15.5,
+      codeFontSize: 13.5,
+      light: {},
+      dark: {},
+    }));
+
+    runThemeBoot();
+
+    expect(document.documentElement.dataset['kikiChatWidth']).toBe('full');
+    expect(document.documentElement.style.getPropertyValue('--kiki-prose-font-size')).toBe('15.5px');
+    expect(document.documentElement.style.getPropertyValue('--kiki-code-font-size')).toBe('13.5px');
   });
 });

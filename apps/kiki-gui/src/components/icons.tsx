@@ -70,6 +70,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   PanelRight,
+  PanelRightClose,
   Pencil,
   Pin,
   Plus,
@@ -165,6 +166,7 @@ export type IconName =
   | 'collapse'
   | 'panelLeftClose'
   | 'panelLeftOpen'
+  | 'panelRightClose'
   | 'layoutGrid'
   | 'grip'
   | 'stop'
@@ -309,6 +311,7 @@ const LUCIDE_ICONS: Record<LucideIconName, LucideEntry> = {
   collapse: { component: Minimize2 },
   panelLeftClose: { component: PanelLeftClose },
   panelLeftOpen: { component: PanelLeftOpen },
+  panelRightClose: { component: PanelRightClose },
   layoutGrid: { component: LayoutGrid },
   grip: { component: GripVertical },
   stop: { component: Square, fill: 'currentColor' },

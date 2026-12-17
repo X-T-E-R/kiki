@@ -36,13 +36,13 @@ export function resolveWindowChrome(
   isDark: boolean,
 ): { titleBarStyle?: 'hidden'; titleBarOverlay?: TitleBarOverlay } {
   if (platform !== 'win32' && platform !== 'linux') return {};
-  // Transparent overlay keeps the raised sheet's rounded top-right corner and
-  // custom themes intact behind the native caption buttons while matching the
-  // GUI's h-12 header height and ink tokens.
+  // Compact 32px transparent overlay gives Windows/Linux a dedicated top chrome
+  // strip above the rounded workspace cards while keeping custom skins and
+  // wallpapers intact behind the native caption buttons.
   return {
     titleBarStyle: 'hidden',
     titleBarOverlay: {
-      height: 48,
+      height: 32,
       color: '#00000000',
       symbolColor: isDark ? '#eeeae2' : '#1b1a17',
     },

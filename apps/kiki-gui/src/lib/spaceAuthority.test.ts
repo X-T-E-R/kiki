@@ -324,3 +324,48 @@ it('retry while disconnected keeps the unsaved draft and its error visible', asy
   expect(spaceAuthoritySnapshot()).toBe(held);
   expect(spaceAuthoritySnapshot().writes.theme?.state).toBe('error');
 });
+
+it('records a visible draft and error when writing while ports are active without a confirmed server identity', async () => {
+  configureSpacePreferencePorts({
+    client: () => ({}) as unknown as KikiClient,
+    spaceId: () => 'unidentified',
+    identity: () => null,
+  });
+  await expect(writeSpacePreferenceItem('theme', 'dark')).resolves.toBe(false);
+  expect(spaceAuthoritySnapshot().drafts.theme).toBe('dark');
+  expect(spaceAuthoritySnapshot().writes.theme?.state).toBe('error');
+  loadCachedSpacePreferences(ACME.homeId, ACME.serverId);
+  expect(spaceAuthoritySnapshot().identity).toEqual(ACME);
+  expect(spaceAuthoritySnapshot().drafts.theme).toBe('dark');
+  expect(spaceAuthoritySnapshot().writes.theme?.state).toBe('error');
+});
+
+it('preserves pre-meta drafts and write errors when lastKnown boot cache pre-hydrated the same identity', async () => {
+  configureSpaceAuthority(ACME, detail());
+  clearSpaceAuthority();
+  // Boot hydration sets state.identity to ACME with loaded=false before /meta resolves.
+  loadCachedSpacePreferences(ACME.homeId);
+  expect(spaceAuthoritySnapshot().identity).toEqual(ACME);
+  expect(spaceAuthoritySnapshot().loaded).toBe(false);
+
+  configureSpacePreferencePorts({
+    client: () => ({}) as unknown as KikiClient,
+    spaceId: () => 'unidentified',
+    identity: () => null,
+  });
+  await expect(writeSpacePreferenceItem('theme', 'light')).resolves.toBe(false);
+  expect(spaceAuthoritySnapshot().drafts.theme).toBe('light');
+  expect(spaceAuthoritySnapshot().writes.theme?.state).toBe('error');
+
+  // Once /meta confirms the same identity, loadCachedSpacePreferences keeps the unsaved draft + error.
+  loadCachedSpacePreferences(ACME.homeId, ACME.serverId);
+  expect(spaceAuthoritySnapshot().identity).toEqual(ACME);
+  expect(spaceAuthoritySnapshot().drafts.theme).toBe('light');
+  expect(spaceAuthoritySnapshot().writes.theme?.state).toBe('error');
+
+  // Switching to a different space still resets drafts and writes cleanly.
+  loadCachedSpacePreferences(OTHER.homeId, OTHER.serverId);
+  expect(spaceAuthoritySnapshot().identity).toEqual(OTHER);
+  expect(spaceAuthoritySnapshot().drafts).toEqual({});
+  expect(spaceAuthoritySnapshot().writes).toEqual({});
+});

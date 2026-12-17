@@ -142,7 +142,7 @@ function EmbedRoutes() {
   return (
     <SidebarContext.Provider value={EMBED_SIDEBAR_CONTEXT}>
       <NavHistoryBridge>
-        <div className={embedClassName} data-embed-mode={mode}>
+        <div className={embedClassName} data-app-shell data-embed-mode={mode}>
           <div className="app-stage">
             <div className="app-sheet">
               <Routes>

@@ -522,22 +522,22 @@ describe('WindowService and TrayService', () => {
     ).toBe(false);
   });
 
-  it('uses native caption buttons in the GUI header on Windows and Linux, but leaves macOS unchanged', () => {
+  it('uses a compact 32px native caption strip on Windows and Linux, and leaves macOS unchanged', () => {
     expect(resolveWindowChrome('win32', false)).toEqual({
       titleBarStyle: 'hidden',
-      titleBarOverlay: { height: 48, color: '#00000000', symbolColor: '#1b1a17' },
+      titleBarOverlay: { height: 32, color: '#00000000', symbolColor: '#1b1a17' },
     });
     expect(resolveWindowChrome('win32', true)).toEqual({
       titleBarStyle: 'hidden',
-      titleBarOverlay: { height: 48, color: '#00000000', symbolColor: '#eeeae2' },
+      titleBarOverlay: { height: 32, color: '#00000000', symbolColor: '#eeeae2' },
     });
     expect(resolveWindowChrome('linux', false)).toEqual({
       titleBarStyle: 'hidden',
-      titleBarOverlay: { height: 48, color: '#00000000', symbolColor: '#1b1a17' },
+      titleBarOverlay: { height: 32, color: '#00000000', symbolColor: '#1b1a17' },
     });
     expect(resolveWindowChrome('linux', true)).toEqual({
       titleBarStyle: 'hidden',
-      titleBarOverlay: { height: 48, color: '#00000000', symbolColor: '#eeeae2' },
+      titleBarOverlay: { height: 32, color: '#00000000', symbolColor: '#eeeae2' },
     });
     expect(resolveWindowChrome('darwin', false)).toEqual({});
     expect(resolveWindowChrome('darwin', true)).toEqual({});

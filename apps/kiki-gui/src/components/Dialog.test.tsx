@@ -432,3 +432,102 @@ it('exempts a MiniContextMenu opened inside a Dialog from the focus trap so menu
   expect(onPick).toHaveBeenCalledTimes(1);
 });
 
+it('dismisses on backdrop click rather than pointerdown so underlying elements never receive click-through', async () => {
+  const onBehindClick = vi.fn();
+  const onClose = vi.fn();
+  function Stack() {
+    const [open, setOpen] = useState(true);
+    return (
+      <I18nProvider>
+        <button type="button" data-behind-btn onClick={onBehindClick}>Behind</button>
+        {open ? (
+          <Dialog
+            ariaLabel="Backdrop guard"
+            overlayId="backdrop-guard-test"
+            onClose={() => {
+              onClose();
+              setOpen(false);
+            }}
+          >
+            <button type="button" data-inside-btn>Inside</button>
+          </Dialog>
+        ) : null}
+      </I18nProvider>
+    );
+  }
+
+  await act(async () => root.render(<Stack />));
+  const popup = document.querySelector<HTMLElement>('[role="dialog"][aria-label="Backdrop guard"]')!;
+  const viewport = popup.parentElement as HTMLElement;
+  const inside = document.querySelector<HTMLButtonElement>('[data-inside-btn]')!;
+  expect(viewport.className).toContain('[-webkit-app-region:no-drag]');
+
+  // Dragging from inside the dialog onto the backdrop must not close it.
+  await act(async () => {
+    inside.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 }));
+    viewport.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+  });
+  expect(onClose).not.toHaveBeenCalled();
+
+  // Pointerdown on the backdrop alone must not unmount before mouseup/click.
+  await act(async () => {
+    viewport.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 }));
+  });
+  expect(onClose).not.toHaveBeenCalled();
+  expect(document.querySelector('[role="dialog"][aria-label="Backdrop guard"]')).not.toBeNull();
+
+  // Full backdrop click dismisses cleanly without firing the underlying button.
+  await act(async () => {
+    viewport.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+  });
+  expect(onClose).toHaveBeenCalledTimes(1);
+  expect(onBehindClick).not.toHaveBeenCalled();
+});
+
+it('does not dismiss the owning Dialog on backdrop click while an owned MiniContextMenu is open', async () => {
+  const onClose = vi.fn();
+  function DialogWithMenu() {
+    const [menuOpen, setMenuOpen] = useState(false);
+    return (
+      <I18nProvider>
+        <Dialog ariaLabel="Menu owner" overlayId="menu-owner-dialog" onClose={onClose}>
+          <button type="button" data-open-menu onClick={() => setMenuOpen(true)}>Open menu</button>
+          {menuOpen ? (
+            <MiniContextMenu
+              x={40}
+              y={40}
+              ariaLabel="Actions"
+              overlayId="menu-owner-actions"
+              dataAttribute="data-owned-menu"
+              modalOwnerId="menu-owner-dialog"
+              onClose={() => setMenuOpen(false)}
+              entries={[{ key: 'copy', label: 'Copy', run: () => {} }]}
+            />
+          ) : null}
+        </Dialog>
+      </I18nProvider>
+    );
+  }
+
+  await act(async () => root.render(<DialogWithMenu />));
+  const popup = document.querySelector<HTMLElement>('[role="dialog"][aria-label="Menu owner"]')!;
+  const viewport = popup.parentElement as HTMLElement;
+  await act(async () => { document.querySelector<HTMLButtonElement>('[data-open-menu]')!.click(); });
+  expect(document.querySelector('[data-owned-menu]')).not.toBeNull();
+
+  // First backdrop click closes the owned menu without dismissing the Dialog.
+  await act(async () => {
+    viewport.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 }));
+    viewport.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+  });
+  expect(document.querySelector('[data-owned-menu]')).toBeNull();
+  expect(onClose).not.toHaveBeenCalled();
+
+  // Subsequent backdrop click dismisses the Dialog.
+  await act(async () => {
+    viewport.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 }));
+    viewport.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+  });
+  expect(onClose).toHaveBeenCalledTimes(1);
+});
+

@@ -98,7 +98,7 @@ import {
 } from '@kiki/session-core/settings';
 import { useLayoutPreferences, useMediaQuery, usePhoneMode, useVisualViewportHeightVar } from './lib/layoutHooks';
 import { useHostBackBridge, useLayerHistory } from './lib/layerHistory';
-import { setBackdropDrawerClosed } from './lib/skins/backdrop';
+import { refreshBackdropSidebarEdge, setBackdropDrawerClosed } from './lib/skins/backdrop';
 import { useAppearancePacks } from './lib/skins/useAppearancePacks';
 import { afterPaint } from './lib/afterPaint';
 import { useUserSkins } from './lib/skins/useUserSkins';
@@ -1542,6 +1542,9 @@ function NormalApp() {
   useEffect(() => {
     if (!deferSecondaryBoot) setSidebarMounted(true);
   }, [deferSecondaryBoot]);
+  useLayoutEffect(() => {
+    refreshBackdropSidebarEdge();
+  }, [drawerHostEl, drawerStage, desktopRailActive, desktopSessionPanelOpen, sidebarMounted]);
 
   const personaSessions = useMemo(() => {
     const localMultiSessions = multiSpace.sources.flatMap((src) =>
@@ -2008,7 +2011,7 @@ function NormalApp() {
         isSessionBusy={activeSession?.busy}
         sessionReachable={isSessionReachable}
       >
-      <div ref={setDrawerHostEl} className="flex h-full overflow-hidden bg-canvas">
+      <div ref={setDrawerHostEl} data-app-shell className="flex h-full overflow-hidden bg-canvas">
       {/* Keep `stageNode` in one invariant React tree position across desktop
           sidebar collapse/expand, 1360px/768px breakpoint crossings, and mobile
           drawer transitions so <Routes>/<ConversationShell>/<Transcript> never

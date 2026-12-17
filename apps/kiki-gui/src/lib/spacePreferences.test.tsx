@@ -556,4 +556,32 @@ describe('confirmed endpoint identity consumers', () => {
     await flush();
     expect(read).not.toHaveBeenCalled();
   });
+
+  it('surfaces write errors with a retry button in the main space instead of staying hidden', async () => {
+    const preview = vi.fn()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ token: 'retry-ok', rows: [{ id: 'pref:theme' }] });
+    const apply = vi.fn().mockResolvedValue({
+      detail: detail({ id: 'main', primary: true, preferences: { ...DEFAULT_SPACE_PREFERENCES, theme: 'dark' } }),
+    });
+    const client = mockClient({
+      detail: () => Promise.resolve(detail({ id: 'main', primary: true })),
+      preview,
+      apply,
+    });
+    await renderEndpoint(client, 'main');
+    expect(document.querySelector('[data-pref-origin="theme-main"]')).toBeNull();
+    await act(async () => {
+      expect(await writeSpacePreferenceItem('theme', 'dark')).toBe(false);
+    });
+    const origin = document.querySelector('[data-pref-origin="theme-main"]');
+    expect(origin).not.toBeNull();
+    expect(origin?.querySelector('[role="alert"]')).not.toBeNull();
+    const retry = origin?.querySelector<HTMLButtonElement>('[data-pref-origin-retry="theme"]');
+    expect(retry).not.toBeNull();
+    await act(async () => { retry!.click(); });
+    await flush();
+    expect(apply).toHaveBeenCalledOnce();
+    expect(document.querySelector('[data-pref-origin="theme-main"]')).toBeNull();
+  });
 });

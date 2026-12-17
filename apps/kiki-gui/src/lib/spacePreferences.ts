@@ -153,7 +153,8 @@ export function bootstrapSpacePreferences(homeId: string): void {
 export function useSpacePreferencesFrame(target: SpaceSettingsTarget | null): void {
   const queryClient = useQueryClient();
   const client = target?.client ?? null;
-  const identity = target?.identity ?? null;
+  const rawIdentity = target?.identity ?? null;
+  const identity = rawIdentity !== null && rawIdentity.serverId !== '' ? rawIdentity : null;
   const spaceId = identity?.homeId ?? 'unidentified';
   const serverIdentity = identity?.serverId;
   const detail = useQuery({
