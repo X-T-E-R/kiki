@@ -1507,6 +1507,7 @@ export function AppRail({
     <Tooltip.Provider delay={160} closeDelay={0} timeout={450}>
       <aside
         data-app-rail
+        data-kiki-part="app-rail"
         aria-label={t('sidebar.space.switcherAria')}
         className={`relative hidden h-full w-[52px] shrink-0 select-none flex-col items-center bg-canvas py-2.5 md:flex ${
           sessionPanelOpen

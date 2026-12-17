@@ -15,7 +15,7 @@ export const spacePreferenceValuesSchema = /* @__PURE__ */ z.object({
   foldSteps: z.boolean(),
   worktreeSkipConfirm: z.boolean(),
 }).strict();
-const portableMediaSchema = /* @__PURE__ */ z.object({ id: z.string().regex(/^pack:[a-z0-9-]+\/[A-Za-z0-9][A-Za-z0-9._-]*$/), kind: z.enum(['image', 'video']), mime: z.string(), name: z.string(), bytes: z.number().min(0) }).strict();
+const portableMediaSchema = /* @__PURE__ */ z.object({ id: z.string().regex(/^(?:pack:[a-z0-9-]+\/[A-Za-z0-9][A-Za-z0-9._-]*|plugin-asset:[a-z0-9][a-z0-9._-]{0,63}\/[A-Za-z0-9][A-Za-z0-9./_-]{0,199})$/), kind: z.enum(['image', 'video']), mime: z.string(), name: z.string(), bytes: z.number().min(0) }).strict();
 export const portableBackgroundSlotSchema = /* @__PURE__ */ z.object({
   media: z.array(portableMediaSchema).max(32), poster: portableMediaSchema.optional(),
   interval: z.number().min(0).max(3600), look: backgroundLookSchema,

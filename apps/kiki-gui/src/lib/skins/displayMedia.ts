@@ -73,11 +73,17 @@ function evict(): void {
 }
 
 /**
- * A display-sized blob for a media id, computed once. `load` supplies the
- * original bytes and is only called on a cache miss.
+ * A display-sized blob for a media id, computed once per scopeKey (connection
+ * + revision). `load` supplies the original bytes and is only called on a cache
+ * miss.
  */
-export function displayBlob(id: string, edge: number, load: () => Promise<Blob | null>): Promise<Blob | null> {
-  const key = `${id}|${edge}`;
+export function displayBlob(
+  id: string,
+  edge: number,
+  load: () => Promise<Blob | null>,
+  scopeKey = '',
+): Promise<Blob | null> {
+  const key = `${scopeKey}|${id}|${edge}`;
   const hit = cache.get(key);
   if (hit !== undefined) {
     // Refresh recency.
@@ -93,6 +99,13 @@ export function displayBlob(id: string, edge: number, load: () => Promise<Blob |
     if (cache.get(key) === pending) cache.delete(key);
     return null;
   });
+}
+
+/** Evict cached copies whose media id or scope matches `needle` (pack replaced / server switched). */
+export function invalidateDisplayMedia(needle: string): void {
+  for (const key of cache.keys()) {
+    if (key.includes(needle)) cache.delete(key);
+  }
 }
 
 /** Drop every cached copy (tests). */

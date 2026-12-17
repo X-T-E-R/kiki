@@ -20,7 +20,7 @@ import { type I18nKey } from '@kiki/session-core/i18n';
 import { useI18n } from '../../i18n';
 import type { PluginMarketplaceEntry, PluginSummary } from '../../lib/client';
 import { useImportHistoryEnabled } from '../../lib/importHistory';
-import { localizeEntry, pluginUpdate, shelveCatalog, type CatalogShelfId, type PluginUpdateView } from '../../lib/pluginCatalog';
+import { isAppearancePluginEntry, localizeEntry, pluginUpdate, shelveCatalog, type CatalogShelfId, type PluginUpdateView } from '../../lib/pluginCatalog';
 import { useConnection } from '../../state/connection';
 import { Icon, Spinner } from '../icons';
 import { SECONDARY_BUTTON } from '../ui';
@@ -92,6 +92,7 @@ export function PluginsView({
   const marketQuery = usePluginMarketplace();
   const recommendQuery = usePluginRecommendations(workspaceRoot);
   const [query, setQuery] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState<'all' | 'appearance'>('all');
   const [install, setInstall] = useState<InstallRequest | null>(null);
   const [adding, setAdding] = useState(false);
   const [advanced, setAdvanced] = useState(false);
@@ -152,6 +153,11 @@ export function PluginsView({
     });
   };
   const open = (id: string) => { onRoute({ view: 'detail', id }); };
+  const hasAppearanceEntries = useMemo(() => entries.some(isAppearancePluginEntry), [entries]);
+  const filteredEntries = useMemo(
+    () => (categoryFilter === 'appearance' ? entries.filter(isAppearancePluginEntry) : entries),
+    [entries, categoryFilter],
+  );
 
   const sheets = (
     <>
@@ -202,9 +208,9 @@ export function PluginsView({
   const tab = route.view === 'installed' ? 'installed' : 'market';
   const searchable = entries.length > 0;
   const activeQuery = searchable ? query : '';
-  const filtering = activeQuery.trim() !== '';
+  const filtering = activeQuery.trim() !== '' || categoryFilter !== 'all';
   const relevant = new Set((recommendQuery.data?.entries ?? []).map((entry) => entry.id));
-  const shelves = shelveCatalog(entries, activeQuery, relevant);
+  const shelves = shelveCatalog(filteredEntries, activeQuery, relevant);
   const enabledCount = installed.filter((plugin) => plugin.enabled).length;
   const attention = installed.filter((plugin) => plugin.state === 'error' || plugin.hasErrors || updates.has(plugin.id)).length;
   const marketFailure = marketQuery.isError
@@ -252,6 +258,18 @@ export function PluginsView({
           <span className="ml-auto text-[12px] text-ink-faint tabular-nums" data-plugins-installed-summary>
             {t('st.plugins.summary', { total: installed.length, enabled: enabledCount })}
           </span>
+        ) : null}
+        {tab === 'market' && hasAppearanceEntries ? (
+          <Segmented
+            value={categoryFilter}
+            onChange={(next) => { setCategoryFilter(next === 'appearance' ? 'appearance' : 'all'); }}
+            ariaLabel={t('cap.plugins.categoryFilter')}
+            dataAttribute="data-plugins-category-filter"
+            options={[
+              { value: 'all', label: t('cap.plugins.categoryAll') },
+              { value: 'appearance', label: t('cap.plugins.categoryAppearance') },
+            ]}
+          />
         ) : null}
         {tab === 'market' && searchable ? (
           <div className="min-w-[180px] flex-1">

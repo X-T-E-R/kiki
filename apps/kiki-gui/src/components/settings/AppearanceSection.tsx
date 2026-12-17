@@ -41,9 +41,15 @@ import { MAIN_SPACE_ID, useSpaces } from '../../lib/spaces';
 import { resolveSingleSpaceFallback } from '../../lib/useMultiSpaceSessions';
 import { spaceSettingsTargetIsSpace, spaceSettingsTargetOf } from '../../lib/spaceSettings';
 import {
+  customCssSnapshot,
   defaultAppearanceFor,
+  dynamicBackdropSnapshot,
   isDefaultAppearance,
+  pluginAppearanceSelectionSnapshot,
   readAppearance,
+  subscribeCustomCss,
+  subscribeDynamicBackdrop,
+  subscribePluginAppearanceState,
   writeAppearance,
   writeSkinPrefs,
   type AppearanceSnapshot,
@@ -56,6 +62,8 @@ import { usePluginGuiSlots } from '../plugins/PluginComposerSlots';
 import { SECONDARY_BUTTON } from '../ui';
 import { AppearancePacks } from './AppearancePacks';
 import { BackgroundSettings, useBackgroundPrefs } from './BackgroundSettings';
+import { CustomCssSection } from './CustomCssSection';
+import { PluginAppearancesCatalog } from './PluginAppearanceSettings';
 import { SectionCard } from './SectionCard';
 import { SettingField, SettingsBox, SettingsGroup } from './fields';
 import { FontRoleField } from './FontRoleField';
@@ -63,6 +71,7 @@ import { firstFamily } from '../../lib/fontDetect';
 import { SettingsSegmented } from './SettingsPrimitives';
 import { SkinFiles, SkinPicker, useSkinPrefs } from './SkinSettings';
 import { SpacePrefOrigin } from './spaces/SpacePrefOrigin';
+import { WorkbenchSlotLayoutSection } from './WorkbenchSlotLayoutSection';
 import { useConnection } from '../../state/connection';
 
 const DENSITY_CHOICES = [
@@ -285,6 +294,13 @@ export function AppearanceSection() {
   };
 
   const background = useBackgroundPrefs();
+  const customCss = useSyncExternalStore(subscribeCustomCss, customCssSnapshot, () => []);
+  const dynamicBackdrop = useSyncExternalStore(subscribeDynamicBackdrop, dynamicBackdropSnapshot, () => null);
+  const pluginAppearance = useSyncExternalStore(
+    subscribePluginAppearanceState,
+    pluginAppearanceSelectionSnapshot,
+    () => null,
+  );
   const current: AppearanceSnapshot = {
     theme: settings.theme,
     motion: settings.motion,
@@ -295,6 +311,9 @@ export function AppearanceSection() {
     uiZoom: settings.uiZoom,
     skin: skinPrefs,
     background,
+    customCss,
+    dynamicBackdrop,
+    pluginAppearance,
   };
   const atDefaults = isDefaultAppearance(current);
   const sans = splitStack(tweaks.fontSans, FONT_CHOICES);
@@ -326,7 +345,7 @@ export function AppearanceSection() {
                 <button
                   type="button"
                   className="text-[12px] font-normal text-ink-soft underline-offset-2 hover:text-ink hover:underline"
-                  onClick={() => { writeAppearance(undo); setUndo(null); }}
+                  onClick={() => { writeAppearance(undo, { protectUndoFrom: null }); setUndo(null); }}
                 >
                   {t('st.appearance.undo')}
                 </button>
@@ -339,7 +358,7 @@ export function AppearanceSection() {
                 className={SECONDARY_BUTTON}
                 onClick={() => {
                   const before = readAppearance();
-                  writeAppearance(defaultAppearanceFor(before));
+                  writeAppearance(defaultAppearanceFor(before), { protectUndoFrom: before });
                   setUndo(before);
                 }}
               >
@@ -513,6 +532,7 @@ export function AppearanceSection() {
               </div>
             </div>
           ) : null}
+          <WorkbenchSlotLayoutSection />
           <SettingField
             label={t('st.sidebarNav.autoHideSingleSpaceRail')}
             htmlFor="auto-hide-single-space-rail"
@@ -653,6 +673,7 @@ export function AppearanceSection() {
       {inPairedSpace ? null : (
         <SectionCard id="st-card-skin-files" title={t('st.skin.filesTitle')} scope={appearanceScope}>
           <div className="space-y-6">
+            <PluginAppearancesCatalog />
             <AppearancePacks />
             <div className="pt-5">
               <SkinFiles />
@@ -660,6 +681,10 @@ export function AppearanceSection() {
           </div>
         </SectionCard>
       )}
+
+      <SectionCard id="st-card-custom-css" title={t('st.customCss.title')} scope="app">
+        <CustomCssSection />
+      </SectionCard>
     </div>
   );
 }

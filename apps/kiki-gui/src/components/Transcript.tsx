@@ -57,6 +57,7 @@ import {
   useDisclosureHold,
   type DisclosureHoldHandle,
 } from './timeline/useDisclosureHold';
+import { MessageFooterSlots } from './plugins/WorkbenchPluginSlots';
 import {
   AGENT_LANE,
   EMPTY_STRING_ARRAY,
@@ -494,6 +495,7 @@ const UserMessage = memo(function UserMessage({
   superseded?: boolean;
 }) {
   const { t, time } = useI18n();
+  const { sessionId } = useMessageViewContext();
   const scopedAnnotations = useBlockAnnotationMarks(block.id);
   const effectiveAnnotations = annotations ?? scopedAnnotations;
   const sourceVersion = useMemo(() => sourceTextVersion(block.text), [block.text]);
@@ -762,6 +764,7 @@ const UserMessage = memo(function UserMessage({
   return (
     <div
       ref={tapActions.rowRef}
+      data-kiki-part="message"
       data-actions-open={tapActions.open ? 'true' : undefined}
       data-branch-fold={branchFold?.branchId}
       className="anim-enter group/msg relative flex flex-col items-end"
@@ -1147,6 +1150,7 @@ const UserMessage = memo(function UserMessage({
           superseded={superseded}
         />
       ) : null}
+      <MessageFooterSlots role="user" sessionId={sessionId} />
     </div>
   );
 });
@@ -1250,6 +1254,7 @@ const AssistantMessage = memo(function AssistantMessage({
   return (
     <div
       ref={tapActions.rowRef}
+      data-kiki-part="message"
       data-actions-open={tapActions.open ? 'true' : undefined}
       className="anim-enter group/msg relative"
       title={time.absoluteTime(block.createdAt)}
@@ -1320,6 +1325,7 @@ const AssistantMessage = memo(function AssistantMessage({
           onBranch={!block.streaming && rowActions !== undefined && rowActions.canFork !== false && isLatestFinal ? rowActions.onBranchHead : undefined}
         />
       ) : null}
+      <MessageFooterSlots role="assistant" sessionId={sessionId} />
     </div>
   );
 });

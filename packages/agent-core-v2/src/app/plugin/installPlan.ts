@@ -90,6 +90,7 @@ export function contributionNames(manifest: PluginManifest): readonly string[] {
     ...(manifest.hookRules?.rules ?? []).map((rule) => `hook:${rule.id}:${rule.event}`),
     ...(manifest.commands ?? []).map((command) => `command:${command.name}`),
     ...(manifest.kiki?.themes ?? []).map((theme) => `theme:${theme.id}`),
+    ...(manifest.kiki?.appearances ?? []).map((appearance) => `appearance:${appearance.id}`),
     ...(manifest.kiki?.providerPresets ?? []).map((preset) => `provider:${preset.id}`),
     ...(manifest.kiki?.tools ?? []).map((tool) => `tool:${tool.name}`),
     ...(manifest.kiki?.sessionSources ?? []).map((source) => `session-source:${source.id}`),
@@ -141,6 +142,9 @@ export function buildInstallPlan(
   if (previous !== undefined && JSON.stringify(manifest.kiki?.themes ?? []) !== JSON.stringify(previous.kiki?.themes ?? [])) {
     changes.push('themes changed');
   }
+  if (previous !== undefined && JSON.stringify(manifest.kiki?.appearances ?? []) !== JSON.stringify(previous.kiki?.appearances ?? [])) {
+    changes.push('appearances changed');
+  }
   if (previous !== undefined && JSON.stringify(manifest.kiki?.panels ?? []) !== JSON.stringify(previous.kiki?.panels ?? [])) {
     changes.push('panels changed');
   }
@@ -165,7 +169,7 @@ export function buildInstallPlan(
     fingerprint,
     changes,
     consentRequired: previous === undefined
-      ? manifest.kiki?.entry !== undefined || contributions.some((item) => !item.startsWith('theme:')) || Object.keys(manifest.kiki?.permissions ?? {}).length > 0
+      ? manifest.kiki?.entry !== undefined || contributions.some((item) => !item.startsWith('theme:') && !item.startsWith('appearance:')) || Object.keys(manifest.kiki?.permissions ?? {}).length > 0
       : previous.kiki?.entry === undefined && manifest.kiki?.entry !== undefined,
     permissions: manifest.kiki?.permissions,
     contributions,

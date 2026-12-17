@@ -114,8 +114,34 @@
     return null;
   }
 
+  function isSafeAppearanceBoot() {
+    try {
+      var dismissed = typeof sessionStorage !== 'undefined' && sessionStorage.getItem('kiki.safeAppearance.dismissed') === '1';
+      if (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('kiki.safeAppearance') === '1') return true;
+      var search = window.location && typeof window.location.search === 'string' ? window.location.search : '';
+      if (/(?:^|[?&])(?:safe-appearance|safe-mode)=1(?:&|$)/.test(search)) return true;
+      if (window.__KIKI_SAFE_APPEARANCE__ === true && !dismissed) return true;
+    } catch {
+      // Ignore probe errors.
+    }
+    return false;
+  }
+
+  function writeBootStyleLayer(layerName, declarations, isDark) {
+    if (declarations.length === 0 || !document.head) return;
+    var el = document.head.querySelector('style[data-kiki-style-layer="' + layerName + '"]');
+    if (!el) {
+      el = document.createElement('style');
+      el.setAttribute('data-kiki-style-layer', layerName);
+      document.head.append(el);
+    }
+    var selector = isDark ? ':root[data-theme="dark"]' : ':root';
+    el.textContent = selector + ' {\n' + declarations.join('\n') + '\n}';
+  }
+
+  var safeMode = isSafeAppearanceBoot();
   var space = resolveSpacePrefix();
-  var boot = readJson(space.prefix + 'kiki.skin.boot');
+  var boot = safeMode ? null : readJson(space.prefix + 'kiki.skin.boot');
 
   try {
     var settings = readJson('kiki.settings');
@@ -135,9 +161,14 @@
 
   root.dataset.theme = dark ? 'dark' : 'light';
 
-  if (boot) {
+  if (safeMode) {
+    root.dataset.kikiSafeAppearance = '1';
+  }
+
+  if (boot && !safeMode) {
     var keyPattern = /^--(?:color|font|kiki|spacing)[a-z0-9-]*$/;
     var vars = dark ? boot.dark : boot.light;
+    var themeDecls = [];
     if (vars && typeof vars === 'object' && !Array.isArray(vars)) {
       var keys = Object.keys(vars);
       for (var i = 0; i < keys.length; i += 1) {
@@ -150,11 +181,12 @@
           val.length <= 256 &&
           !/[;{}<>]/.test(val)
         ) {
-          root.style.setProperty(key, val);
+          themeDecls.push('  ' + key + ': ' + val + ';');
           if (key === '--color-paper') paper = val;
         }
       }
     }
+    writeBootStyleLayer('theme', themeDecls, dark);
 
     if (typeof boot.skinId === 'string' && /^[a-z0-9][a-z0-9_:-]{0,127}$/.test(boot.skinId)) {
       root.dataset.skin = boot.skinId;
@@ -168,12 +200,14 @@
     if (boot.chatWidth === 'compact' || boot.chatWidth === 'standard' || boot.chatWidth === 'wide') {
       root.dataset.kikiChatWidth = boot.chatWidth;
     }
+    var tweakDecls = [];
     if (typeof boot.proseFontSize === 'number' && isFinite(boot.proseFontSize) && boot.proseFontSize >= 10 && boot.proseFontSize <= 32) {
-      root.style.setProperty('--kiki-prose-font-size', Math.round(boot.proseFontSize) + 'px');
+      tweakDecls.push('  --kiki-prose-font-size: ' + Math.round(boot.proseFontSize) + 'px;');
     }
     if (typeof boot.codeFontSize === 'number' && isFinite(boot.codeFontSize) && boot.codeFontSize >= 10 && boot.codeFontSize <= 32) {
-      root.style.setProperty('--kiki-code-font-size', Math.round(boot.codeFontSize) + 'px');
+      tweakDecls.push('  --kiki-code-font-size: ' + Math.round(boot.codeFontSize) + 'px;');
     }
+    writeBootStyleLayer('tweaks', tweakDecls, dark);
   }
 
   var themeColor = paper || (dark ? '#1B2226' : '#fbfaf6');

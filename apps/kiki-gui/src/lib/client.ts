@@ -620,6 +620,7 @@ export type PluginMarketplaceEntry = HttpRestPluginMarketplaceEntry & {
   readonly license?: string;
   readonly installable?: boolean;
   readonly group?: string;
+  readonly category?: string;
   readonly localizations?: Readonly<Record<string, {
     readonly displayName?: string;
     readonly description?: string;

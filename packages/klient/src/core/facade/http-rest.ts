@@ -231,6 +231,7 @@ export interface HttpRestPluginMarketplaceEntry {
   readonly description?: string;
   readonly homepage?: string;
   readonly icon?: string;
+  readonly category?: string;
   readonly keywords?: readonly string[];
   readonly relevance?: {
     readonly cwd?: readonly string[];

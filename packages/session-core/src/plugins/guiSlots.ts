@@ -42,6 +42,32 @@ export type PluginRailItemSlotContribution = Extract<
   PluginGuiSlotContribution,
   { slot: 'rail-item' }
 >;
+export type PluginEmptyStateHeroSlotContribution = Extract<
+  PluginGuiSlotContribution,
+  { slot: 'empty-state-hero' }
+>;
+export type PluginHeaderAccessorySlotContribution = Extract<
+  PluginGuiSlotContribution,
+  { slot: 'header-accessory' }
+>;
+export type PluginSidebarWidgetSlotContribution = Extract<
+  PluginGuiSlotContribution,
+  { slot: 'sidebar-widget' }
+>;
+export type PluginConversationDecorationSlotContribution = Extract<
+  PluginGuiSlotContribution,
+  { slot: 'conversation-decoration' }
+>;
+export type PluginMessageFooterSlotContribution = Extract<
+  PluginGuiSlotContribution,
+  { slot: 'message-footer' }
+>;
+export type PluginWorkbenchSlotContribution =
+  | PluginEmptyStateHeroSlotContribution
+  | PluginHeaderAccessorySlotContribution
+  | PluginSidebarWidgetSlotContribution
+  | PluginConversationDecorationSlotContribution
+  | PluginMessageFooterSlotContribution;
 export type PluginRailDotTone = PluginRailItemSlotContribution['dotTone'];
 export type PluginToolCardFieldSpec = PluginToolCardRendererSlotContribution['summaryFields'][number];
 
@@ -50,7 +76,7 @@ const SLOT_ROOTS = new Set(['args', 'result', 'display']);
 
 export function resolvePluginLocalizedText(
   text: PluginLocalizedText,
-  locale: 'en' | 'zh' | string,
+  locale: string,
 ): string {
   const normalizedLocale = locale.toLowerCase().startsWith('zh')
     ? 'zh'
@@ -170,6 +196,107 @@ export function selectRailItemSlots(
     slots,
     (slot): slot is PluginRailItemSlotContribution => slot.slot === 'rail-item',
   );
+}
+
+export function selectEmptyStateHeroSlots(
+  slots: readonly PluginGuiSlotContribution[],
+): PluginEmptyStateHeroSlotContribution[] {
+  return selectOrderedSlots(
+    slots,
+    (slot): slot is PluginEmptyStateHeroSlotContribution => slot.slot === 'empty-state-hero',
+  );
+}
+
+export function selectHeaderAccessorySlots(
+  slots: readonly PluginGuiSlotContribution[],
+): PluginHeaderAccessorySlotContribution[] {
+  return selectOrderedSlots(
+    slots,
+    (slot): slot is PluginHeaderAccessorySlotContribution => slot.slot === 'header-accessory',
+  );
+}
+
+export function selectSidebarWidgetSlots(
+  slots: readonly PluginGuiSlotContribution[],
+): PluginSidebarWidgetSlotContribution[] {
+  return selectOrderedSlots(
+    slots,
+    (slot): slot is PluginSidebarWidgetSlotContribution => slot.slot === 'sidebar-widget',
+  );
+}
+
+export function selectConversationDecorationSlots(
+  slots: readonly PluginGuiSlotContribution[],
+): PluginConversationDecorationSlotContribution[] {
+  return selectOrderedSlots(
+    slots,
+    (slot): slot is PluginConversationDecorationSlotContribution => slot.slot === 'conversation-decoration',
+  );
+}
+
+export function selectMessageFooterSlots(
+  slots: readonly PluginGuiSlotContribution[],
+  role?: 'user' | 'assistant',
+): PluginMessageFooterSlotContribution[] {
+  return selectOrderedSlots(
+    slots,
+    (slot): slot is PluginMessageFooterSlotContribution =>
+      slot.slot === 'message-footer' && (role === undefined || slot.appliesToRoles.includes(role)),
+  );
+}
+
+export function selectWorkbenchSlots(
+  slots: readonly PluginGuiSlotContribution[],
+): PluginWorkbenchSlotContribution[] {
+  return selectOrderedSlots(
+    slots,
+    (slot): slot is PluginWorkbenchSlotContribution =>
+      slot.slot === 'empty-state-hero'
+      || slot.slot === 'header-accessory'
+      || slot.slot === 'sidebar-widget'
+      || slot.slot === 'conversation-decoration'
+      || slot.slot === 'message-footer',
+  );
+}
+
+export function workbenchSlotKey(slot: Pick<PluginGuiSlotContribution, 'slot' | 'pluginId' | 'id'>): string {
+  return `${slot.slot}:${slot.pluginId}:${slot.id}`;
+}
+
+export interface WorkbenchSlotLayoutPref {
+  readonly hidden?: boolean;
+  readonly order?: number;
+  readonly dock?: 'top' | 'bottom' | 'left' | 'right';
+}
+
+export function applyWorkbenchSlotPrefs<
+  T extends PluginGuiSlotContribution & { readonly order: number; readonly defaultDock?: 'top' | 'bottom' | 'left' | 'right' },
+>(
+  slots: readonly T[],
+  prefs: Readonly<Record<string, WorkbenchSlotLayoutPref>> | undefined,
+  dockFilter?: 'top' | 'bottom' | 'left' | 'right',
+): T[] {
+  const entries = slots
+    .filter((slot) => {
+      const pref = prefs?.[workbenchSlotKey(slot)];
+      if (pref?.hidden === true) return false;
+      if (dockFilter !== undefined) {
+        const effectiveDock = pref?.dock ?? slot.defaultDock;
+        if (effectiveDock !== dockFilter) return false;
+      }
+      return true;
+    })
+    .map((slot) => ({
+      slot,
+      effectiveOrder: prefs?.[workbenchSlotKey(slot)]?.order ?? slot.order,
+    }));
+  entries.sort(
+    (left, right) =>
+      left.effectiveOrder - right.effectiveOrder
+      || compareText(left.slot.pluginId, right.slot.pluginId)
+      || compareText(left.slot.id, right.slot.id),
+  );
+  return entries.map((entry) => entry.slot);
 }
 
 export interface ResolvedRailPluginItem {
@@ -350,7 +477,7 @@ export function selectToolCardRendererSlots(
 }
 
 function sanitizeToolMatchPart(value: string): string {
-  return value.toLowerCase().replace(/[^a-z0-9]/g, '_');
+  return value.toLowerCase().replaceAll(/[^a-z0-9]/g, '_');
 }
 
 function normalizedPluginToolName(pluginId: string, declaredName: string): string {
@@ -476,7 +603,7 @@ export function resolvePluginToolFieldValue(
 }
 
 function compactString(value: string): string {
-  return value.replace(/\s+/g, ' ').trim();
+  return value.replaceAll(/\s+/g, ' ').trim();
 }
 
 function stringifyValue(value: unknown, space?: number): string | undefined {
@@ -501,7 +628,7 @@ function keyValueText(value: object): string | undefined {
     else if (entryValue === null || typeof entryValue === 'number' || typeof entryValue === 'boolean') {
       formattedValue = String(entryValue);
     } else {
-      formattedValue = stringifyValue(entryValue) ?? String(entryValue);
+      formattedValue = stringifyValue(entryValue) ?? '';
     }
     return `${key}: ${formattedValue}`;
   });
@@ -574,7 +701,7 @@ export function requestPluginPromptInsert(
   const listeners = promptInsertListeners.get(target);
   if (listeners !== undefined) {
     let handled = false;
-    for (const { listener } of [...listeners]) {
+    for (const { listener } of Array.from(listeners)) {
       if (listener(request)) handled = true;
     }
     if (handled) return true;
@@ -590,7 +717,7 @@ export function interpolatePluginPromptText(template: string, args?: string): st
   const trimmedArgs = (args ?? '').trim();
   if (template.includes('$ARGUMENTS')) {
     const interpolated = template.replaceAll('$ARGUMENTS', trimmedArgs);
-    return trimmedArgs === '' ? interpolated.replace(/[ \t]+$/gm, '') : interpolated;
+    return trimmedArgs === '' ? interpolated.replaceAll(/[ \t]+$/gm, '') : interpolated;
   }
   return trimmedArgs === '' ? template : `${template}\n${trimmedArgs}`;
 }

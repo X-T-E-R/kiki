@@ -9,7 +9,7 @@
 
 import { z } from 'zod';
 
-import { skinFileSchema } from '../skin';
+import { resolvedSkinFileSchema } from '../skin';
 
 /**
  * A skin file's id: its filename stem. Only these ids can name a file in the
@@ -57,13 +57,30 @@ export const listSkinsResponseSchema = /* @__PURE__ */ z.object({
 export type ListSkinsResponse = z.infer<typeof listSkinsResponseSchema>;
 
 export const getSkinResponseSchema = /* @__PURE__ */ z.object({
-  skin: skinFileSchema,
+  skin: resolvedSkinFileSchema,
   /** Tokens dropped while parsing; the rest of the file still applied. */
   warnings: z.array(z.string()),
   /** Present only when an enabled plugin contributed this skin. */
   plugin: skinPluginOriginSchema.optional(),
 });
 export type GetSkinResponse = z.infer<typeof getSkinResponseSchema>;
+
+export const installSkinBodySchema = /* @__PURE__ */ z.object({
+  /** Original filename stem or full filename (e.g. `ocean.json`); optional when the skin defines `id`. */
+  filename: z.string().min(1).max(128).optional(),
+  /** Raw JSON object of the `kiki-skin` file. */
+  skin: z.unknown(),
+  /** Overwrite an existing skin file with the same id. */
+  replace: z.boolean().optional(),
+}).strict();
+export type InstallSkinBody = z.infer<typeof installSkinBodySchema>;
+
+export const installSkinResponseSchema = /* @__PURE__ */ z.object({
+  skin: skinSummarySchema,
+  replaced: z.boolean(),
+  warnings: z.array(z.string()),
+});
+export type InstallSkinResponse = z.infer<typeof installSkinResponseSchema>;
 
 export const skinIdParamSchema = /* @__PURE__ */ z.object({
   skin_id: z.string().regex(

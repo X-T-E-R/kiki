@@ -139,6 +139,11 @@ export const skinVariantSchema = /* @__PURE__ */ z
   })
   .strict();
 
+export const SKIN_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+export const SKIN_RESOURCE_ID_PATTERN =
+  /^[a-z0-9][a-z0-9-]{0,63}$|^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9-]{0,63}$/;
+
 export const skinFileSchema = /* @__PURE__ */ z
   .object({
     /** Optional authoring aid; ignored at runtime. */
@@ -148,11 +153,19 @@ export const skinFileSchema = /* @__PURE__ */ z
     /** Stable identifier. The filename is used when this is omitted. */
     id: z
       .string()
-      .regex(/^[a-z0-9][a-z0-9-]{0,63}$/)
+      .regex(SKIN_SLUG_PATTERN)
       .optional(),
     name: z.string().min(1).max(64),
     description: z.string().max(280).optional(),
     author: z.string().max(120).optional(),
+    /** Optional Shiki syntax-highlighting theme names for light and dark code blocks. */
+    codeTheme: z
+      .object({
+        light: z.string().min(1).max(64).optional(),
+        dark: z.string().min(1).max(64).optional(),
+      })
+      .strict()
+      .optional(),
     /** At least one of `light` / `dark`. A single-variant skin is legitimate. */
     variants: z
       .object({
@@ -165,6 +178,11 @@ export const skinFileSchema = /* @__PURE__ */ z
       }),
   })
   .strict();
+
+/** Resolved skin shape returned by the server or stored in local paint cache, allowing `<pluginId>:<themeId>` ids. */
+export const resolvedSkinFileSchema = /* @__PURE__ */ skinFileSchema.extend({
+  id: z.string().regex(SKIN_RESOURCE_ID_PATTERN).optional(),
+}).strict();
 
 export type SkinColors = z.infer<typeof skinColorsSchema>;
 export type SkinFonts = z.infer<typeof skinFontsSchema>;
@@ -240,12 +258,21 @@ function pruneVariant(raw: unknown, label: string, warnings: string[]): unknown 
   return variant;
 }
 
+export interface ParseSkinFileOptions {
+  /** Allow `<pluginId>:<themeId>` resource identifiers in `id` (for server responses and paint cache). */
+  readonly allowNamespacedId?: boolean;
+}
+
 /**
  * Parse a skin file the way a theme loader should: one bad token never costs
  * the user the rest of the file. Unknown keys and out-of-contract values are
  * dropped with a warning; only a structurally impossible file returns null.
  */
-export function parseSkinFile(raw: unknown, fallbackId?: string): SkinParseResult {
+export function parseSkinFile(
+  raw: unknown,
+  fallbackId?: string,
+  options?: ParseSkinFileOptions,
+): SkinParseResult {
   const warnings: string[] = [];
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     return { skin: null, warnings: ['not a JSON object'] };
@@ -269,7 +296,8 @@ export function parseSkinFile(raw: unknown, fallbackId?: string): SkinParseResul
   if (dark !== undefined) variants['dark'] = dark;
   source['variants'] = variants;
 
-  const parsed = skinFileSchema.safeParse(source);
+  const schema = options?.allowNamespacedId === true ? resolvedSkinFileSchema : skinFileSchema;
+  const parsed = schema.safeParse(source);
   if (!parsed.success) {
     return {
       skin: null,

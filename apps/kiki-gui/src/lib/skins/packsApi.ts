@@ -10,7 +10,9 @@
 import type {
   GetAppearancePackResponse,
   InstallAppearancePackResponse,
+  InstallSkinResponse,
   ListAppearancePacksResponse,
+  ListPluginAppearancesResponse,
 } from '@kiki/protocol';
 
 export interface ServerEndpoint {
@@ -65,6 +67,54 @@ export async function fetchPackFile(endpoint: ServerEndpoint, id: string, file: 
   return response.ok ? response.blob() : null;
 }
 
+export async function listPluginAppearances(
+  endpoint: ServerEndpoint,
+): Promise<ListPluginAppearancesResponse | undefined> {
+  const response = await fetch(urlOf(endpoint, '/appearance/plugins'), { headers: headersOf(endpoint) });
+  if (response.status === 404) return undefined;
+  return envelope<ListPluginAppearancesResponse>(response);
+}
+
+export async function fetchPluginAppearanceAsset(
+  endpoint: ServerEndpoint,
+  pluginId: string,
+  assetPath: string,
+): Promise<Blob | null> {
+  const cleanPath = assetPath
+    .replace(/^\.\//, '')
+    .replace(/^\/+/, '')
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+  const response = await fetch(
+    urlOf(endpoint, `/appearance/plugins/${encodeURIComponent(pluginId)}/assets/${cleanPath}`),
+    { headers: headersOf(endpoint) },
+  );
+  return response.ok ? response.blob() : null;
+}
+
+export async function installSingleSkin(
+  endpoint: ServerEndpoint,
+  skin: unknown,
+  replace = false,
+): Promise<InstallSkinResponse> {
+  const response = await fetch(urlOf(endpoint, '/skins'), {
+    method: 'POST',
+    headers: headersOf(endpoint, { 'content-type': 'application/json' }),
+    body: JSON.stringify({ skin, replace }),
+  });
+  return envelope<InstallSkinResponse>(response);
+}
+
+export async function deleteSingleSkin(endpoint: ServerEndpoint, skinId: string): Promise<void> {
+  await envelope(
+    await fetch(urlOf(endpoint, `/skins/${encodeURIComponent(skinId)}`), {
+      method: 'DELETE',
+      headers: headersOf(endpoint),
+    }),
+  );
+}
+
 export async function installAppearancePack(endpoint: ServerEndpoint, zip: Blob, replace: boolean): Promise<InstallAppearancePackResponse> {
   const response = await fetch(urlOf(endpoint, `/appearance/packs${replace ? '?replace=true' : ''}`), {
     method: 'POST',
@@ -80,7 +130,7 @@ export async function deleteAppearancePack(endpoint: ServerEndpoint, id: string)
 
 export async function exportAppearancePack(endpoint: ServerEndpoint, id: string): Promise<Blob> {
   const response = await fetch(urlOf(endpoint, `/appearance/packs/${encodeURIComponent(id)}/export`), { headers: headersOf(endpoint) });
-  if (!response.ok || response.headers.get('content-type') !== 'application/zip') return Promise.reject(await envelope(response).catch((error: unknown) => error));
+  if (!response.ok || response.headers.get('content-type') !== 'application/zip') throw await envelope(response).catch((error: unknown) => error);
   return response.blob();
 }
 

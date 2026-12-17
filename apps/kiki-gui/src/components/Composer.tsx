@@ -578,6 +578,7 @@ export function Composer(props: Parameters<typeof ComposerFull>[0]) {
         {props.header}
         <div
           data-composer-card
+          data-kiki-part="composer"
           data-run-mode="normal"
           className="composer-card relative rounded-[18px] bg-panel"
         >
@@ -4449,6 +4450,7 @@ function ComposerFull({
         <div
           ref={cardRef}
           data-composer-card
+          data-kiki-part="composer"
           data-run-mode={runMode}
           data-composer-takeover={takenOver ? '' : undefined}
           className={`composer-card relative rounded-[18px] bg-panel transition-[box-shadow] duration-[var(--kiki-motion-quick)] ${

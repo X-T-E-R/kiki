@@ -101,7 +101,7 @@ function usePresentationChanges(onChange: () => void): void {
   useEffect(() => {
     if (typeof MutationObserver === 'undefined') return undefined;
     const observer = new MutationObserver(() => { onChange(); });
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'style'] });
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'style', 'data-skin-rev'] });
     return () => { observer.disconnect(); };
   }, [onChange]);
 }

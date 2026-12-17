@@ -96,7 +96,7 @@ export function sniffBackgroundMediaType(head: Uint8Array): string | null {
   const at = (offset: number, bytes: readonly number[]): boolean =>
     bytes.every((byte, index) => head[offset + index] === byte);
   const ascii = (offset: number, text: string): boolean =>
-    at(offset, Array.from(text, (char) => char.charCodeAt(0)));
+    at(offset, Array.from(text, (char) => char.codePointAt(0)));
   if (at(0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return 'image/png';
   if (at(0, [0xff, 0xd8, 0xff])) return 'image/jpeg';
   if (ascii(0, 'GIF87a') || ascii(0, 'GIF89a')) return 'image/gif';
@@ -206,6 +206,14 @@ export const appearancePackSchema = /* @__PURE__ */ z
     license: z.string().max(200).optional(),
     /** A still image shown in the pack list. */
     preview: packFileSchema.optional(),
+    /** Optional Shiki code highlight themes for light/dark blocks. */
+    codeTheme: z
+      .object({
+        light: z.string().min(1).max(64).optional(),
+        dark: z.string().min(1).max(64).optional(),
+      })
+      .strict()
+      .optional(),
     variants: z
       .object({ light: packVariantSchema.optional(), dark: packVariantSchema.optional() })
       .strict()
@@ -215,6 +223,119 @@ export const appearancePackSchema = /* @__PURE__ */ z
   })
   .strict();
 export type AppearancePack = z.infer<typeof appearancePackSchema>;
+
+/** Built-in dynamic background presets rendered inside the backdrop layer. */
+export const DYNAMIC_BACKGROUND_PRESETS = ['none', 'aurora', 'particles', 'grid-pulse', 'waves'] as const;
+export type DynamicBackgroundPreset = (typeof DYNAMIC_BACKGROUND_PRESETS)[number];
+
+/** Configuration for a dynamic background (built-in preset, CSS class, or plugin HTML/Canvas/WebGL frame). */
+export const dynamicBackgroundConfigSchema = /* @__PURE__ */ z
+  .object({
+    kind: z.enum(['preset', 'css', 'iframe']).default('preset'),
+    preset: z.enum(DYNAMIC_BACKGROUND_PRESETS).optional(),
+    /** Animation speed multiplier (0.2–3.0). */
+    speed: z.number().min(0.2).max(3).optional(),
+    /** Visual intensity / opacity multiplier (0.1–1.0). */
+    intensity: z.number().min(0.1).max(1).optional(),
+    /** Optional custom palette colors (CSS color strings) for built-in presets. */
+    colors: z.array(z.string().min(1).max(64)).max(6).optional(),
+    /** Optional CSS class applied to the dynamic backdrop container. */
+    cssClass: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/).optional(),
+    /** Optional relative `./` HTML entry path for a plugin-contributed canvas/WebGL/CSS backdrop frame. */
+    entry: z.string().startsWith('./').max(200).optional(),
+    /** Owning plugin id when provided by an appearance plugin. */
+    pluginId: z.string().min(1).max(64).optional(),
+    /** Owning appearance id when provided by an appearance plugin. */
+    appearanceId: z.string().min(1).max(64).optional(),
+  })
+  .strict();
+export type DynamicBackgroundConfig = z.infer<typeof dynamicBackgroundConfigSchema>;
+
+/** Font face declared by a plugin appearance bundle. */
+export const pluginAppearanceFontSchema = /* @__PURE__ */ z
+  .object({
+    family: z.string().min(1).max(120),
+    src: z.string().startsWith('./').max(200),
+    weight: z.string().min(1).max(32).optional(),
+    style: z.enum(['normal', 'italic', 'oblique']).optional(),
+  })
+  .strict();
+export type PluginAppearanceFont = z.infer<typeof pluginAppearanceFontSchema>;
+
+/** Code highlighting theme names for light/dark Shiki highlighting. */
+export const pluginAppearanceCodeThemeSchema = /* @__PURE__ */ z
+  .object({
+    light: z.string().min(1).max(64).optional(),
+    dark: z.string().min(1).max(64).optional(),
+  })
+  .strict();
+export type PluginAppearanceCodeTheme = z.infer<typeof pluginAppearanceCodeThemeSchema>;
+
+/** One adjustable style setting declared on a plugin appearance (maps directly to CSS custom properties). */
+export const pluginAppearanceSettingSchema = /* @__PURE__ */ z
+  .object({
+    key: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/),
+    type: z.enum(['string', 'boolean', 'number']),
+    title: z.string().min(1).max(120).optional(),
+    description: z.string().max(280).optional(),
+    default: z.union([z.string(), z.number(), z.boolean()]).optional(),
+    minimum: z.number().finite().optional(),
+    maximum: z.number().finite().optional(),
+    step: z.number().positive().finite().optional(),
+    unit: z.string().max(16).optional(),
+    enum: z.array(z.string().min(1)).max(64).optional(),
+    format: z.enum(['color', 'range']).optional(),
+    /** CSS custom property name updated live when this setting changes (e.g. `--my-card-blur`). */
+    cssVar: z.string().regex(/^--[a-zA-Z0-9_-]{1,80}$/).optional(),
+  })
+  .strict();
+export type PluginAppearanceSetting = z.infer<typeof pluginAppearanceSettingSchema>;
+
+/** Plugin appearance background definition (static media files or dynamic background). */
+export const pluginAppearanceBackgroundVariantSchema = /* @__PURE__ */ backgroundLookSchema
+  .extend({
+    media: z.array(z.string().startsWith('./').max(200)).max(APPEARANCE_LIMITS.slides).optional(),
+    poster: z.string().startsWith('./').max(200).optional(),
+    interval: z.number().int().min(0).max(3600).optional(),
+    dynamic: dynamicBackgroundConfigSchema.optional(),
+  })
+  .strict();
+export type PluginAppearanceBackgroundVariant = z.infer<typeof pluginAppearanceBackgroundVariantSchema>;
+
+/** Manifest contribution under `x-kiki.appearances[]`. */
+export const pluginAppearanceContributionSchema = /* @__PURE__ */ z
+  .object({
+    schemaVersion: z.literal(1),
+    id: z.string().regex(APPEARANCE_PACK_ID_PATTERN),
+    name: z.string().min(1).max(80),
+    description: z.string().max(280).optional(),
+    author: z.string().max(120).optional(),
+    preview: z.string().startsWith('./').max(200).optional(),
+    /** Optional relative `./` path to a `kiki-skin` JSON file. */
+    theme: z.string().startsWith('./').max(200).optional(),
+    /** Optional relative `./` path(s) to custom `.css` files loaded into the plugin style layer. */
+    css: z.union([z.string().startsWith('./').max(200), z.array(z.string().startsWith('./').max(200)).max(16)]).optional(),
+    /** Optional custom `@font-face` files shipped inside the plugin. */
+    fonts: z.array(pluginAppearanceFontSchema).max(16).optional(),
+    /** Optional icon token -> relative `./` asset path map (injected as `--kiki-icon-<name>`). */
+    icons: z.record(z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/), z.string().startsWith('./').max(200)).optional(),
+    /** Optional Shiki code block themes. */
+    codeTheme: pluginAppearanceCodeThemeSchema.optional(),
+    /** Optional static/video or dynamic backgrounds per theme variant. */
+    background: z
+      .object({
+        light: pluginAppearanceBackgroundVariantSchema.optional(),
+        dark: pluginAppearanceBackgroundVariantSchema.optional(),
+      })
+      .strict()
+      .optional(),
+    /** Optional standalone dynamic background (applies to both light and dark unless overridden). */
+    dynamicBackground: dynamicBackgroundConfigSchema.optional(),
+    /** Optional live-adjustable appearance parameters rendered directly in Settings -> Appearance. */
+    settings: z.array(pluginAppearanceSettingSchema).max(64).optional(),
+  })
+  .strict();
+export type PluginAppearanceContribution = z.infer<typeof pluginAppearanceContributionSchema>;
 
 export interface AppearancePackParseResult {
   readonly pack: AppearancePack | null;

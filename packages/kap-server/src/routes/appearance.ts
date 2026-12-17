@@ -1,11 +1,11 @@
 import { lookup } from 'node:dns/promises';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { renameWithRetry } from '@kiki/kaos/atomic-fs';
 import https from 'node:https';
 import net, { type LookupFunction } from 'node:net';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, extname, join } from 'node:path';
 import {
   APPEARANCE_LIMITS,
   APPEARANCE_PACK_ID_PATTERN,
@@ -19,16 +19,19 @@ import {
   installAppearancePackQuerySchema,
   installAppearancePackResponseSchema,
   listAppearancePacksResponseSchema,
+  listPluginAppearancesResponseSchema,
   mediaTypeMatches,
   parseAppearancePack,
+  pluginAppearanceAssetParamSchema,
   sniffBackgroundMediaType,
   ErrorCode,
   errEnvelope,
   okEnvelope,
   type AppearancePack,
   type AppearancePackSummary,
+  type PluginAppearanceWireItem,
 } from '@kiki/protocol';
-import { IBootstrapService, type Scope } from '@kiki/agent-core-v2';
+import { IBootstrapService, IPluginService, type Scope } from '@kiki/agent-core-v2';
 import { resolveSpaceInheritance } from '@kiki/agent-core-v2/app/bootstrap/spaceInheritance';
 import { readSpaceHome } from '@kiki/agent-core-v2/app/bootstrap/spaceHome';
 import { isBlockedIp } from '@kiki/agent-core-v2/app/plugin/networkSafety';
@@ -73,7 +76,7 @@ function variantsOf(pack: AppearancePack): ('light' | 'dark')[] {
   return variants;
 }
 
-function summaryOf(pack: AppearancePack, bytes: number): AppearancePackSummary {
+function summaryOf(pack: AppearancePack, bytes: number, revision?: string): AppearancePackSummary {
   const variants = [pack.variants.light, pack.variants.dark];
   return {
     id: pack.id,
@@ -85,10 +88,11 @@ function summaryOf(pack: AppearancePack, bytes: number): AppearancePackSummary {
     hasSkin: variants.some((v) => v?.colors !== undefined || v?.fonts !== undefined || v?.shape !== undefined),
     hasVideo: variants.some((v) => (v?.background?.media ?? []).some((file) => backgroundMediaTypeOf(file)?.kind === 'video')),
     bytes,
+    ...(revision !== undefined ? { revision } : {}),
   };
 }
 
-async function readPackDir(dir: string): Promise<{ pack: AppearancePack; bytes: number }> {
+async function readPackDir(dir: string): Promise<{ pack: AppearancePack; bytes: number; revision: string }> {
   const raw = await readFile(join(dir, APPEARANCE_PACK_MANIFEST), 'utf-8');
   if (raw.length > APPEARANCE_LIMITS.manifestBytes) throw new PackError(ErrorCode.VALIDATION_FAILED, 'manifest too large');
   let json: unknown;
@@ -100,12 +104,113 @@ async function readPackDir(dir: string): Promise<{ pack: AppearancePack; bytes: 
   const parsed = parseAppearancePack(json);
   if (parsed.pack === null) throw new PackError(ErrorCode.VALIDATION_FAILED, parsed.warnings[0] ?? 'invalid manifest');
   let bytes = raw.length;
+  const hash = createHash('sha256');
+  hash.update(raw);
   for (const file of appearancePackFiles(parsed.pack)) {
     const info = await stat(join(dir, file)).catch(() => undefined);
     if (info === undefined || !info.isFile()) throw new PackError(ErrorCode.VALIDATION_FAILED, `missing file: ${file}`);
     bytes += info.size;
+    hash.update(`\0${file}:${info.size}:${Math.floor(info.mtimeMs)}`);
   }
-  return { pack: parsed.pack, bytes };
+  return { pack: parsed.pack, bytes, revision: hash.digest('hex').slice(0, 16) };
+}
+
+const PLUGIN_ASSET_MIME: Readonly<Record<string, string>> = {
+  '.css': 'text/css; charset=utf-8',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.avif': 'image/avif',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+};
+
+function pluginAssetMimeOf(filePath: string): string | undefined {
+  return PLUGIN_ASSET_MIME[extname(filePath).toLowerCase()];
+}
+
+async function listEnabledPluginAppearances(core: Scope): Promise<PluginAppearanceWireItem[]> {
+  let plugins: IPluginService;
+  try {
+    plugins = core.accessor.get(IPluginService);
+  } catch {
+    return [];
+  }
+  const installed = (await plugins.listPlugins()).filter(
+    (plugin) => plugin.enabled && plugin.state === 'ok',
+  );
+  const items: PluginAppearanceWireItem[] = [];
+  for (const plugin of installed) {
+    const info = await plugins.getPluginInfo({ id: plugin.id });
+    const hasPluginSettings = info.manifest?.kiki?.settings !== undefined
+      && Object.keys(info.manifest.kiki.settings.schema.properties).length > 0;
+    for (const appearance of info.manifest?.kiki?.appearances ?? []) {
+      const resourceId = `${info.id}:${appearance.id}`;
+      items.push({
+        id: resourceId,
+        pluginId: info.id,
+        pluginVersion: info.version,
+        appearanceId: appearance.id,
+        name: appearance.name,
+        description: appearance.description,
+        author: appearance.author,
+        revision: appearance.revision,
+        previewAsset: appearance.previewAsset,
+        skin: appearance.skin === undefined ? undefined : { ...appearance.skin, id: resourceId },
+        cssAssets: [...appearance.cssAssets],
+        fonts: appearance.fonts.map((font) => ({
+          family: font.family,
+          assetPath: font.assetPath,
+          weight: font.weight,
+          style: font.style,
+        })),
+        iconAssets: { ...appearance.iconAssets },
+        codeTheme: appearance.codeTheme,
+        background: appearance.background,
+        dynamicBackground: appearance.dynamicBackground,
+        settings: [...appearance.settings],
+        hasPluginSettings,
+      });
+    }
+  }
+  items.sort((a, b) => a.id.localeCompare(b.id));
+  return items;
+}
+
+async function resolvePluginAppearanceAsset(
+  core: Scope,
+  pluginId: string,
+  rawSubpath: string,
+): Promise<string | undefined> {
+  const normalized = rawSubpath.replace(/^\/+/, '').replaceAll('\\', '/');
+  if (normalized.length === 0 || normalized.includes('..') || normalized.includes('\0')) return undefined;
+  let plugins: IPluginService;
+  try {
+    plugins = core.accessor.get(IPluginService);
+  } catch {
+    return undefined;
+  }
+  const enabled = (await plugins.listPlugins()).some(
+    (plugin) => plugin.id === pluginId && plugin.enabled && plugin.state === 'ok',
+  );
+  if (!enabled) return undefined;
+  const info = await plugins.getPluginInfo({ id: pluginId });
+  for (const appearance of info.manifest?.kiki?.appearances ?? []) {
+    if (!Object.hasOwn(appearance.assetFiles, normalized)) continue;
+    const resolved = appearance.assetFiles[normalized];
+    if (resolved !== undefined) return resolved;
+  }
+  return undefined;
 }
 function checkMedia(name: string, data: Uint8Array): string {
   const declared = backgroundMediaTypeOf(name);
@@ -365,12 +470,12 @@ async function listPacks(
       const packDir = join(dir, entry);
       if ((await stat(join(packDir, APPEARANCE_PACK_MANIFEST)).catch(() => undefined)) === undefined) continue;
       try {
-        const { pack, bytes } = await readPackDir(packDir);
+        const { pack, bytes, revision } = await readPackDir(packDir);
         if (pack.id !== entry) {
           skipped.push({ file: `${entry}/`, reason: `manifest id "${pack.id}" does not match the folder name` });
           continue;
         }
-        items.push(summaryOf(pack, bytes));
+        items.push(summaryOf(pack, bytes, revision));
       } catch (error) {
         skipped.push({ file: `${entry}/`, reason: error instanceof Error ? error.message : 'unreadable' });
       }
@@ -416,8 +521,8 @@ async function installPack(themesDir: string, buffer: Buffer, replace: boolean):
     await rm(staging, { recursive: true, force: true });
     throw error;
   }
-  const bytes = files.reduce((sum, file) => sum + file.data.byteLength, 0);
-  return { pack: summaryOf(pack, bytes), replaced: exists };
+  const installed = await readPackDir(target);
+  return { pack: summaryOf(installed.pack, installed.bytes, installed.revision), replaced: exists };
 }
 
 function sendError(reply: FastifyReply, req: { readonly id: string }, error: unknown): void {
@@ -477,8 +582,8 @@ export function registerAppearanceRoutes(app: RouteHost, _core: Scope, opts: App
       async (req, reply) => {
         const { pack_id: packId } = req.params;
         try {
-          const { pack, bytes } = await readPackDir(await packDirFor(themesDir, inheritedDirs, packId));
-          reply.send(okEnvelope({ pack, bytes }, req.id));
+          const { pack, bytes, revision } = await readPackDir(await packDirFor(themesDir, inheritedDirs, packId));
+          reply.send(okEnvelope({ pack, bytes, revision }, req.id));
         } catch (error) {
           sendError(reply, req, error);
         }
@@ -639,5 +744,78 @@ export function registerAppearanceRoutes(app: RouteHost, _core: Scope, opts: App
       },
     );
     mountRoute(scoped, fetchRoute);
+
+    const listPluginAppearancesRoute = defineRoute(
+      {
+        method: 'GET',
+        path: '/appearance/plugins',
+        success: { data: listPluginAppearancesResponseSchema },
+        description: 'List appearance packs and visual assets contributed by enabled plugins via x-kiki.appearances.',
+        tags: ['skins'],
+      },
+      async (req, reply) => {
+        const items = await listEnabledPluginAppearances(_core);
+        reply.send(okEnvelope({ items }, req.id));
+      },
+    );
+    mountRoute(scoped, listPluginAppearancesRoute);
+
+    const pluginAssetRoute = defineRoute(
+      {
+        method: 'GET',
+        path: '/appearance/plugins/{plugin_id}/assets/*',
+        params: pluginAppearanceAssetParamSchema,
+        rawResponse: { 200: { type: 'string', format: 'binary' }, 206: { type: 'string', format: 'binary' } },
+        description: 'Serve one allowlisted appearance asset file declared by an enabled plugin.',
+        tags: ['skins'],
+      },
+      async (req, reply) => {
+        const { plugin_id: pluginId } = req.params;
+        const subpath = req.params['*'];
+        try {
+          const filePath = await resolvePluginAppearanceAsset(_core, pluginId, subpath);
+          if (filePath === undefined) {
+            throw new PackError(ErrorCode.FS_PATH_NOT_FOUND, 'plugin appearance asset not found');
+          }
+          const mime = pluginAssetMimeOf(filePath);
+          if (mime === undefined) {
+            throw new PackError(ErrorCode.FS_PATH_NOT_FOUND, 'unsupported plugin appearance asset type');
+          }
+          const info = await stat(filePath);
+          const size = info.size;
+          const etag = `"${pluginId}-${subpath}-${size}-${Math.floor(info.mtimeMs)}"`;
+          reply.type(mime)
+            .header('accept-ranges', 'bytes')
+            .header('etag', etag)
+            .header('cache-control', 'private, max-age=3600')
+            .header('x-content-type-options', 'nosniff');
+          if (mime.startsWith('text/html')) {
+            reply.header('content-security-policy', "default-src 'self' 'unsafe-inline' data: blob:; script-src 'self' 'unsafe-inline'; connect-src 'none'; frame-ancestors 'self'");
+          } else {
+            reply.header('content-security-policy', "default-src 'none'; sandbox");
+          }
+          if (pickHeader(req.headers, 'range') === undefined && pickHeader(req.headers, 'if-none-match') === etag) {
+            reply.code(304).send(null);
+            return;
+          }
+          const range = parseRangeHeader(pickHeader(req.headers, 'range'), size);
+          if (range !== null) {
+            const slice = createReadStream(filePath, { start: range.start, end: range.end });
+            slice.on('error', () => { slice.destroy(); });
+            return await reply.header('content-range', `bytes ${range.start}-${range.end}/${size}`)
+              .header('content-length', range.length)
+              .code(206)
+              .send(slice);
+          }
+          const stream = createReadStream(filePath);
+          stream.on('error', () => { stream.destroy(); });
+          return await reply.header('content-length', size).code(200).send(stream);
+        } catch (error) {
+          reply.code(404);
+          sendError(reply, req, error);
+        }
+      },
+    );
+    mountRoute(scoped, pluginAssetRoute);
   });
 }

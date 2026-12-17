@@ -31,6 +31,7 @@
  * mask, and the shared width-axis custom property.
  */
 
+import { ConversationDecorationSlots } from './plugins/WorkbenchPluginSlots';
 import {
   createContext,
   memo,
@@ -200,7 +201,7 @@ export function useRegisterSeat(seat: ConversationSeat): void {
  */
 function HeroGlow({ className }: { className?: string }) {
   // Stable filter id so multiple hero mounts do not collide in the DOM.
-  const glowFilterId = `kiki-hero-glow-${useId().replace(/:/g, '')}`;
+  const glowFilterId = `kiki-hero-glow-${useId().replaceAll(/:/g, '')}`;
   return (
     <svg className={className} viewBox="0 0 1051 468" fill="none" aria-hidden="true">
       <defs>
@@ -429,6 +430,7 @@ export function ConversationShell() {
     <ConversationShellContext.Provider value={contextValue}>
       <div
         className="conversation-shell"
+        data-kiki-part="conversation"
         data-phase={phase}
         // Nothing outside the column takes a file: refuse it there, so a
         // release over the rail or the preview cannot open the file in place
@@ -477,6 +479,7 @@ export function ConversationShell() {
             }}
           >
             <div ref={headerRef} className="conversation-header-slot" />
+            <ConversationDecorationSlots dock="top" sessionId={routeSessionId} />
             <div className="conversation-middle">
               {/* <main>: the route's primary content landmark (the burst
                   proof's mutation observer also binds here). */}
@@ -497,6 +500,7 @@ export function ConversationShell() {
                 {phase === 'hero' || centerCovered ? null : <ToastAnchor className="toast-anchor" />}
               </div>
             </div>
+            <ConversationDecorationSlots dock="bottom" sessionId={routeSessionId} />
             <div ref={footerRef} className="conversation-footer-slot" />
             {/* Hero: the card floats mid-column, so the column's own corner. */}
             {phase === 'hero' && !centerCovered ? <ToastAnchor className="toast-anchor" /> : null}
@@ -511,7 +515,7 @@ export function ConversationShell() {
               />
             ) : null}
           </div>
-          <div ref={railRef} className="conversation-rail-slot" />
+          <div ref={railRef} data-kiki-part="inspector" className="conversation-rail-slot" />
         </div>
       </div>
     </ConversationShellContext.Provider>

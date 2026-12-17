@@ -173,6 +173,7 @@ export const pluginMarketplaceEntrySchema = /* @__PURE__ */ z.object({
   license: z.string().optional(),
   installable: z.boolean().optional(),
   group: z.string().optional(),
+  category: z.string().optional(),
   localizations: z
     .record(
       z.string(),

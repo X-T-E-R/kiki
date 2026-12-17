@@ -5,7 +5,7 @@
  * click and the whole app is its own preview, so there is no draft to save.
  */
 
-import { useMemo, useState, useSyncExternalStore } from 'react';
+import { useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 import type { SkinFile } from '@kiki/protocol';
 
@@ -26,9 +26,11 @@ import {
   subscribeSkinPrefs,
   writeSkinPrefs,
 } from '../../lib/skins';
-import { useAppearancePacks } from '../../lib/skins/useAppearancePacks';
+import { AppearanceApiError, installSingleSkin } from '../../lib/skins/packsApi';
+import { useAppearancePacks, useServerEndpoint } from '../../lib/skins/useAppearancePacks';
 import { useUserSkins } from '../../lib/skins/useUserSkins';
 import type { ResolvedTheme } from '../../lib/theme';
+import { ConfirmDialog } from '../ConfirmDialog';
 import { FeedbackLine, Hint, type Feedback } from '../controls';
 import { INPUT, SECONDARY_BUTTON } from '../ui';
 import { AdvancedDetails } from './fields';
@@ -138,11 +140,53 @@ export function SkinPicker({ theme, labelledBy }: { theme: ResolvedTheme; labell
 export function SkinFiles() {
   const { t, tp } = useI18n();
   const host = useHost();
+  const endpoint = useServerEndpoint();
   const userSkins = useUserSkins({ allDetails: true });
   const stored = useSkinPrefs();
   const [exportName, setExportName] = useState('');
   const [feedback, setFeedback] = useState<Feedback>(null);
+  const [importing, setImporting] = useState(false);
+  const [pendingReplace, setPendingReplace] = useState<{ skin: unknown; id: string } | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const directory = userSkins.data.directory ?? getUserSkinsDirectory();
+
+  const importSkin = async (rawSkin: unknown, replace: boolean) => {
+    setImporting(true);
+    setFeedback(null);
+    try {
+      const result = await installSingleSkin(endpoint, rawSkin, replace);
+      userSkins.refetch();
+      writeSkinPrefs({ selection: { source: 'user', id: result.skin.id } });
+      setFeedback({
+        tone: 'success',
+        text: t(result.replaced ? 'st.skin.replaced' : 'st.skin.imported', { name: result.skin.name }),
+      });
+    } catch (error) {
+      if (error instanceof AppearanceApiError && error.code === 40919) {
+        const id = /"([^"]+)"/.exec(error.message)?.[1] ?? '';
+        setPendingReplace({ skin: rawSkin, id });
+        return;
+      }
+      setFeedback({
+        tone: 'error',
+        text: t('st.skin.importFailed', { reason: error instanceof Error ? error.message : String(error) }),
+      });
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleFileChange = async (file: File) => {
+    try {
+      const parsed: unknown = JSON.parse(await file.text());
+      await importSkin(parsed, false);
+    } catch (error) {
+      setFeedback({
+        tone: 'error',
+        text: t('st.skin.importFailed', { reason: error instanceof Error ? error.message : String(error) }),
+      });
+    }
+  };
 
   const exportSkin = async () => {
     const { filename, json } = buildSkinExport(stored, exportName);
@@ -169,7 +213,32 @@ export function SkinFiles() {
       <div className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-[13px] font-normal text-ink">{t('st.skin.folder')}</span>
-          <button type="button" className={SECONDARY_BUTTON} onClick={userSkins.refetch}>{t('st.skin.reload')}</button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="sr-only"
+              tabIndex={-1}
+              aria-hidden
+              data-skin-json-file=""
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = '';
+                if (file !== undefined) void handleFileChange(file);
+              }}
+            />
+            <button
+              type="button"
+              className={SECONDARY_BUTTON}
+              disabled={importing}
+              data-skin-json-import=""
+              onClick={() => { fileInputRef.current?.click(); }}
+            >
+              {importing ? t('st.pack.importing') : t('st.skin.importJson')}
+            </button>
+            <button type="button" className={SECONDARY_BUTTON} onClick={userSkins.refetch}>{t('st.skin.reload')}</button>
+          </div>
         </div>
         {userSkins.data.unsupported ? <Hint>{t('st.skin.unsupported')}</Hint> : (
           <>
@@ -207,6 +276,19 @@ export function SkinFiles() {
         <Hint>{t('st.skin.exportHint')}</Hint>
         <FeedbackLine feedback={feedback} />
       </div>
+      <ConfirmDialog
+        open={pendingReplace !== null}
+        title={t('st.skin.exists', { id: pendingReplace?.id ?? '' })}
+        confirmLabel={t('st.pack.replaceConfirm')}
+        tone="default"
+        overlayId="skin-json-replace"
+        onConfirm={() => {
+          const skin = pendingReplace?.skin;
+          setPendingReplace(null);
+          if (skin !== undefined) void importSkin(skin, true);
+        }}
+        onCancel={() => { setPendingReplace(null); }}
+      />
     </div>
   );
 }

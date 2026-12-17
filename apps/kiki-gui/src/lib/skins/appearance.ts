@@ -28,14 +28,48 @@ import {
   type ProseFontSizePx,
   type UiZoomPercent,
 } from '@kiki/session-core/settings';
+import type { DynamicBackgroundConfig, SpacePreferenceValues } from '@kiki/protocol';
 
+import { spacePreferenceEnabled, writeSpacePreferenceBatch } from '../spaceAuthority';
 import {
   DEFAULT_BACKGROUND_PREFS,
   backgroundPrefsSnapshot,
+  backgroundToSpaceValue,
+  localMediaIdsOf,
+  setUndoProtectedMediaIds,
   writeBackgroundPrefs,
   type BackgroundPrefs,
 } from './background';
-import { DEFAULT_SKIN_PREFS, skinPrefsSnapshot, writeSkinPrefs, type SkinPrefs } from './store';
+import { customCssSnapshot, writeCustomCssSnippets, type CustomCssSnippet } from './customCss';
+import { dynamicBackdropSnapshot, writeDynamicBackdrop } from './dynamicBackdrop';
+import {
+  pluginAppearanceSelectionSnapshot,
+  writePluginAppearanceSelection,
+  type ActivePluginAppearanceSelection,
+} from './pluginAppearances';
+import {
+  DEFAULT_SKIN_PREFS,
+  skinPrefsSnapshot,
+  skinPrefsToSpaceValues,
+  writeSkinPrefs,
+  type SkinPrefs,
+} from './store';
+
+export function appearanceSizeVariables(prefs: {
+  readonly proseFontSize?: ProseFontSizePx;
+  readonly codeFontSize?: CodeFontSizePx;
+}): Record<string, string> {
+  const vars: Record<string, string> = {};
+  const proseSize = normalizeProseFontSize(prefs.proseFontSize);
+  const codeSize = normalizeCodeFontSize(prefs.codeFontSize);
+  if (proseSize !== DEFAULT_PROSE_FONT_SIZE) {
+    vars['--kiki-prose-font-size'] = `${proseSize}px`;
+  }
+  if (codeSize !== DEFAULT_CODE_FONT_SIZE) {
+    vars['--kiki-code-font-size'] = `${codeSize}px`;
+  }
+  return vars;
+}
 
 export function applyAppearanceAttributes(prefs: {
   readonly motion: MotionPreference;
@@ -46,22 +80,13 @@ export function applyAppearanceAttributes(prefs: {
 }): void {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
-  const proseSize = normalizeProseFontSize(prefs.proseFontSize);
-  const codeSize = normalizeCodeFontSize(prefs.codeFontSize);
   const chatWidth = normalizeChatWidth(prefs.chatWidth);
   root.dataset['kikiMotion'] = prefs.motion;
   root.dataset['kikiProse'] = prefs.proseFont;
   root.dataset['kikiChatWidth'] = chatWidth;
-  if (proseSize === DEFAULT_PROSE_FONT_SIZE) {
-    root.style.removeProperty('--kiki-prose-font-size');
-  } else {
-    root.style.setProperty('--kiki-prose-font-size', `${proseSize}px`);
-  }
-  if (codeSize === DEFAULT_CODE_FONT_SIZE) {
-    root.style.removeProperty('--kiki-code-font-size');
-  } else {
-    root.style.setProperty('--kiki-code-font-size', `${codeSize}px`);
-  }
+  // Never keep font-size overrides inline on <html>; they live in the `tweaks` style layer.
+  root.style.removeProperty('--kiki-prose-font-size');
+  root.style.removeProperty('--kiki-code-font-size');
 }
 
 /** Every appearance choice the Appearance page owns, as one snapshot. */
@@ -75,6 +100,9 @@ export interface AppearanceSnapshot {
   readonly chatWidth: ChatWidthPreference;
   readonly skin: SkinPrefs;
   readonly background: BackgroundPrefs;
+  readonly customCss?: readonly CustomCssSnippet[];
+  readonly dynamicBackdrop?: DynamicBackgroundConfig | null;
+  readonly pluginAppearance?: ActivePluginAppearanceSelection | null;
 }
 
 export const DEFAULT_APPEARANCE: AppearanceSnapshot = {
@@ -87,6 +115,9 @@ export const DEFAULT_APPEARANCE: AppearanceSnapshot = {
   chatWidth: DEFAULT_CHAT_WIDTH,
   skin: DEFAULT_SKIN_PREFS,
   background: DEFAULT_BACKGROUND_PREFS,
+  customCss: [],
+  dynamicBackdrop: null,
+  pluginAppearance: null,
 };
 
 export function readAppearance(): AppearanceSnapshot {
@@ -101,6 +132,9 @@ export function readAppearance(): AppearanceSnapshot {
     chatWidth: settings.chatWidth,
     skin: skinPrefsSnapshot(),
     background: backgroundPrefsSnapshot(),
+    customCss: customCssSnapshot(),
+    dynamicBackdrop: dynamicBackdropSnapshot(),
+    pluginAppearance: pluginAppearanceSelectionSnapshot(),
   };
 }
 
@@ -110,6 +144,7 @@ export function readAppearance(): AppearanceSnapshot {
  * control, so it does not count as a customization here.
  */
 export function isDefaultAppearance(snapshot: AppearanceSnapshot): boolean {
+  const hasEnabledCss = (snapshot.customCss ?? []).some((item) => item.enabled && item.css.trim().length > 0);
   return snapshot.motion === DEFAULT_APPEARANCE.motion
     && snapshot.proseFont === DEFAULT_APPEARANCE.proseFont
     && snapshot.uiZoom === DEFAULT_APPEARANCE.uiZoom
@@ -117,7 +152,10 @@ export function isDefaultAppearance(snapshot: AppearanceSnapshot): boolean {
     && snapshot.codeFontSize === DEFAULT_APPEARANCE.codeFontSize
     && snapshot.chatWidth === DEFAULT_APPEARANCE.chatWidth
     && JSON.stringify(snapshot.skin) === JSON.stringify(DEFAULT_APPEARANCE.skin)
-    && snapshot.background.light === null && snapshot.background.dark === null;
+    && snapshot.background.light === null && snapshot.background.dark === null
+    && !hasEnabledCss
+    && (snapshot.dynamicBackdrop ?? null) === null
+    && (snapshot.pluginAppearance ?? null) === null;
 }
 
 /**
@@ -129,18 +167,54 @@ export function defaultAppearanceFor(current: AppearanceSnapshot): AppearanceSna
 }
 
 /** Write a whole snapshot back — used by "Restore defaults" and its undo. */
-export function writeAppearance(snapshot: AppearanceSnapshot): void {
-  writeSettings({
-    theme: snapshot.theme,
-    motion: snapshot.motion,
-    proseFont: snapshot.proseFont,
-    uiZoom: snapshot.uiZoom,
-    proseFontSize: snapshot.proseFontSize,
-    codeFontSize: snapshot.codeFontSize,
-    chatWidth: snapshot.chatWidth,
-  });
-  writeSkinPrefs(snapshot.skin);
-  // Media bytes are kept until the next background pick prunes them, so
-  // "Undo" after "Restore defaults" brings the same picture back.
-  writeBackgroundPrefs(snapshot.background);
+export function writeAppearance(
+  snapshot: AppearanceSnapshot,
+  options?: { readonly protectUndoFrom?: AppearanceSnapshot | null },
+): void {
+  if (options?.protectUndoFrom !== undefined) {
+    setUndoProtectedMediaIds(
+      options.protectUndoFrom === null ? [] : localMediaIdsOf(options.protectUndoFrom.background),
+    );
+  }
+  if (spacePreferenceEnabled()) {
+    const portableBackground = backgroundToSpaceValue(snapshot.background);
+    const batch: Partial<SpacePreferenceValues> = {
+      theme: snapshot.theme,
+      proseFont: snapshot.proseFont,
+      ...skinPrefsToSpaceValues(snapshot.skin, true),
+      ...(portableBackground !== null ? { background: portableBackground } : {}),
+    };
+    void writeSpacePreferenceBatch(batch);
+    writeSettings({
+      motion: snapshot.motion,
+      uiZoom: snapshot.uiZoom,
+      proseFontSize: snapshot.proseFontSize,
+      codeFontSize: snapshot.codeFontSize,
+      chatWidth: snapshot.chatWidth,
+    });
+    if (portableBackground === null) {
+      writeBackgroundPrefs(snapshot.background);
+    }
+  } else {
+    writeSettings({
+      theme: snapshot.theme,
+      motion: snapshot.motion,
+      proseFont: snapshot.proseFont,
+      uiZoom: snapshot.uiZoom,
+      proseFontSize: snapshot.proseFontSize,
+      codeFontSize: snapshot.codeFontSize,
+      chatWidth: snapshot.chatWidth,
+    });
+    writeSkinPrefs(snapshot.skin);
+    writeBackgroundPrefs(snapshot.background);
+  }
+  if (snapshot.customCss !== undefined) {
+    writeCustomCssSnippets(snapshot.customCss);
+  }
+  if (snapshot.dynamicBackdrop !== undefined) {
+    writeDynamicBackdrop(snapshot.dynamicBackdrop);
+  }
+  if (snapshot.pluginAppearance !== undefined) {
+    writePluginAppearanceSelection(snapshot.pluginAppearance);
+  }
 }

@@ -26,10 +26,11 @@ import {
   spacePreferenceEnabled,
   spacePreferenceValue,
   subscribeSpaceAuthority,
-  writeSpacePreferenceItem,
+  writeSpacePreferenceBatch,
 } from '../spaceAuthority';
 import type { SkinTweaks } from './apply';
 import { DEFAULT_SKIN_ID, RETIRED_BUILTIN_SKIN_IDS, findBuiltinSkin } from './builtin';
+import { isPluginAppearanceCatalogSettled, pluginAppearancesCatalog } from './pluginAppearances';
 import { onDidChangeSpaceStorage, spaceStorage } from '../spaceStorage';
 
 /**
@@ -40,7 +41,7 @@ import { onDidChangeSpaceStorage, spaceStorage } from '../spaceStorage';
 export type SkinSource = 'builtin' | 'user' | 'pack';
 
 /** Ids a selection may carry: a file stem, or a plugin skin's `<plugin>:<theme>`. */
-const SELECTION_ID = /^[a-z0-9][a-z0-9-]{0,63}$|^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9-]{0,63}$/;
+const SELECTION_ID = /^[a-z0-9][a-z0-9_-]{0,63}$|^[a-z0-9][a-z0-9._-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$/;
 
 export interface SkinSelection {
   readonly source: SkinSource;
@@ -60,7 +61,7 @@ export const DEFAULT_SKIN_PREFS: SkinPrefs = {
 const STORAGE_KEY = 'kiki.skin';
 
 const HEX = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
-const FONT_STACK = /^[\p{L}\p{N}\u4e00-\u9fff '",\-_. ]{1,200}$/u;
+const FONT_STACK = /^[\p{L}\p{N}\u4E00-\u9FFF '",\-_. ]{1,200}$/u;
 
 /** Re-validate stored prefs: localStorage is user-writable and survives downgrades. */
 export function normalizeSkinPrefs(raw: unknown): SkinPrefs {
@@ -237,6 +238,16 @@ function publishStored(next: SkinPrefs): void {
   notify();
 }
 
+export function skinPrefsToSpaceValues(
+  prefs: SkinPrefs,
+  includeTweaks = true,
+): Pick<SpacePreferenceValues, 'skin'> & Partial<Pick<SpacePreferenceValues, 'tweaks'>> {
+  return {
+    skin: prefs.selection,
+    ...(includeTweaks ? { tweaks: tweaksToSpace(prefs.tweaks) } : {}),
+  };
+}
+
 export function writeSkinPrefs(patch: Partial<SkinPrefs>): void {
   const raw = { ...skinPrefsSnapshot(), ...patch };
   const next = spacePreferenceEnabled() ? normalizeSpaceSkinPrefs(raw) : normalizeSkinPrefs(raw);
@@ -253,8 +264,7 @@ export function writeSkinPrefs(patch: Partial<SkinPrefs>): void {
   // A space that carries its own preferences owns them: the edit is a space
   // change, and the device key is left alone so it keeps meaning "this machine".
   if (spacePreferenceEnabled()) {
-    void writeSpacePreferenceItem('skin', next.selection);
-    if (patch.tweaks !== undefined) void writeSpacePreferenceItem('tweaks', tweaksToSpace(next.tweaks));
+    void writeSpacePreferenceBatch(skinPrefsToSpaceValues(next, patch.tweaks !== undefined));
     return;
   }
   try {
@@ -316,7 +326,7 @@ function readSelectedCache(): SkinFile | null {
   try {
     const raw = spaceStorage.getItem(SELECTED_CACHE_KEY);
     if (raw === null) return null;
-    const parsed = parseSkinFile(JSON.parse(raw));
+    const parsed = parseSkinFile(JSON.parse(raw), undefined, { allowNamespacedId: true });
     return parsed.skin;
   } catch {
     return null;
@@ -355,9 +365,15 @@ export function isSkinSelectionSettled(selection: SkinSelection): boolean {
     if (listedUserSkinIds !== null && !listedUserSkinIds.has(selection.id)) return true;
     return settledUserSkinIds.has(selection.id);
   }
-  if (!packSkinsSettled) return false;
-  if (allPackSkinsSettled) return true;
-  if (listedPackSkinIds !== null && !listedPackSkinIds.has(selection.id)) return true;
+  if (selection.source === 'pack') {
+    if (selection.id.includes(':')) {
+      return isPluginAppearanceCatalogSettled();
+    }
+    if (!packSkinsSettled) return false;
+    if (allPackSkinsSettled) return true;
+    if (listedPackSkinIds !== null && !listedPackSkinIds.has(selection.id)) return true;
+    return settledPackSkinIds.has(selection.id);
+  }
   return settledPackSkinIds.has(selection.id);
 }
 
@@ -455,7 +471,9 @@ function readPackSkinCache(): readonly SkinFile[] {
     if (raw === null) return [];
     const list = JSON.parse(raw) as unknown;
     return Array.isArray(list)
-      ? list.map((entry) => parseSkinFile(entry).skin).filter((skin): skin is SkinFile => skin !== null)
+      ? list
+        .map((entry) => parseSkinFile(entry, undefined, { allowNamespacedId: true }).skin)
+        .filter((skin): skin is SkinFile => skin !== null)
       : [];
   } catch {
     return [];
@@ -574,10 +592,14 @@ onDidChangeSpaceStorage(() => {
 export function resolveSkin(selection: SkinSelection): SkinFile | null {
   if (selection.source === 'builtin') return findBuiltinSkin(selection.id) ?? null;
   if (selection.source === 'pack') {
+    const fromPlugin = pluginAppearancesCatalog().find((item) => item.id === selection.id)?.skin;
+    if (fromPlugin !== undefined) return fromPlugin;
     return ensurePackSkinsLoaded().find((skin) => skin.id === selection.id) ?? null;
   }
   const live = userSkins.find((skin) => skin.id === selection.id);
   if (live !== undefined) return live;
+  const fromPlugin = pluginAppearancesCatalog().find((item) => item.id === selection.id)?.skin;
+  if (fromPlugin !== undefined) return fromPlugin;
   if (!selectedCacheLoaded) {
     selectedCache = readSelectedCache();
     selectedCacheLoaded = true;

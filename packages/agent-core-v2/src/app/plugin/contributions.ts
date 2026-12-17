@@ -1,9 +1,36 @@
+import { createHash } from 'node:crypto';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 
 import {
-  asrProviderDefinitionSchema, harnessAccountSourceDefinitionSchema, harnessQuotaSourceDefinitionSchema, llmProviderContributionDefinitionSchema, mediaProviderDefinitionSchema, pluginGuiSlotDeclarationSchema, pluginHttpRouteDeclarationSchema, pluginImAdapterDefinitionSchema, providerQuotaSourceDefinitionSchema, sessionSourceDefinitionSchema, skinFileSchema,
-  type AsrProviderDefinition, type HarnessAccountSourceDefinition, type HarnessQuotaSourceDefinition, type LlmProviderContributionDefinition, type MediaProviderDefinition, type PluginGuiSlotContribution, type PluginHttpRouteDescriptor, type PluginImAdapterDefinition, type ProviderQuotaSourceDefinition, type SessionSourceDefinition, type SkinFile,
+  asrProviderDefinitionSchema,
+  harnessAccountSourceDefinitionSchema,
+  harnessQuotaSourceDefinitionSchema,
+  llmProviderContributionDefinitionSchema,
+  mediaProviderDefinitionSchema,
+  pluginAppearanceContributionSchema,
+  pluginGuiSlotDeclarationSchema,
+  pluginHttpRouteDeclarationSchema,
+  pluginImAdapterDefinitionSchema,
+  providerQuotaSourceDefinitionSchema,
+  sessionSourceDefinitionSchema,
+  skinFileSchema,
+  type AsrProviderDefinition,
+  type DynamicBackgroundConfig,
+  type HarnessAccountSourceDefinition,
+  type HarnessQuotaSourceDefinition,
+  type LlmProviderContributionDefinition,
+  type MediaProviderDefinition,
+  type PluginAppearanceBackgroundVariant,
+  type PluginAppearanceCodeTheme,
+  type PluginAppearanceContribution,
+  type PluginAppearanceSetting,
+  type PluginGuiSlotContribution,
+  type PluginHttpRouteDescriptor,
+  type PluginImAdapterDefinition,
+  type ProviderQuotaSourceDefinition,
+  type SessionSourceDefinition,
+  type SkinFile,
 } from '@kiki/protocol';
 import { satisfies, validRange } from 'semver';
 import { z } from 'zod';
@@ -135,6 +162,9 @@ export interface PluginSettingsProperty {
   readonly default?: string | number | boolean;
   readonly minimum?: number;
   readonly maximum?: number;
+  readonly step?: number;
+  readonly unit?: string;
+  readonly cssVar?: string;
   readonly hidden?: boolean;
   readonly group?: string;
   readonly groupTitle?: string;
@@ -147,7 +177,7 @@ export interface PluginSettingsProperty {
   readonly enum?: string[];
   readonly multiline?: boolean;
   readonly advanced?: boolean;
-  readonly format?: 'kiki-model' | 'kiki-connection';
+  readonly format?: 'kiki-model' | 'kiki-connection' | 'color' | 'range';
   readonly requiredUnless?: string;
 }
 
@@ -160,6 +190,9 @@ const settingsPropertySchema = z.object({
   default: z.union([z.string(), z.number(), z.boolean()]).optional(),
   minimum: z.number().finite().optional(),
   maximum: z.number().finite().optional(),
+  step: z.number().positive().finite().optional(),
+  unit: z.string().max(16).optional(),
+  cssVar: z.string().regex(/^--[a-zA-Z0-9_-]{1,80}$/).optional(),
   hidden: z.boolean().optional(),
   group: z.string().min(1).max(80).optional(),
   groupTitle: z.string().min(1).max(80).optional(),
@@ -172,18 +205,21 @@ const settingsPropertySchema = z.object({
   enum: z.array(z.string().min(1)).max(2000).optional(),
   multiline: z.boolean().optional(),
   advanced: z.boolean().optional(),
-  format: z.enum(['kiki-model', 'kiki-connection']).optional(),
+  format: z.enum(['kiki-model', 'kiki-connection', 'color', 'range']).optional(),
   requiredUnless: z.string().min(1).optional(),
 }).strict().superRefine((property, ctx) => {
-  if (property.format !== undefined && property.type !== 'string') {
+  const isNumeric = property.type === 'number' || property.type === 'integer';
+  if (property.format === 'range' && !isNumeric) {
+    ctx.addIssue({ code: 'custom', path: ['format'], message: 'range format requires a number or integer setting' });
+  }
+  if (property.format !== undefined && property.format !== 'range' && property.type !== 'string') {
     ctx.addIssue({ code: 'custom', path: ['format'], message: 'format requires a string setting' });
   }
   if (property.format !== undefined && property.secret === true) {
     ctx.addIssue({ code: 'custom', path: ['format'], message: 'secret settings cannot declare format' });
   }
-  const isNumeric = property.type === 'number' || property.type === 'integer';
-  if ((property.minimum !== undefined || property.maximum !== undefined) && !isNumeric) {
-    ctx.addIssue({ code: 'custom', path: ['minimum'], message: 'minimum and maximum require a number or integer setting' });
+  if ((property.minimum !== undefined || property.maximum !== undefined || property.step !== undefined) && !isNumeric) {
+    ctx.addIssue({ code: 'custom', path: ['minimum'], message: 'minimum, maximum and step require a number or integer setting' });
   }
   if (property.minimum !== undefined && property.maximum !== undefined && property.minimum > property.maximum) {
     ctx.addIssue({ code: 'custom', path: ['minimum'], message: 'minimum cannot exceed maximum' });
@@ -251,6 +287,32 @@ export const settingsContributionSchema = z.object({
 
 export type PluginPermissions = z.infer<typeof permissionSchema>;
 export type PluginTheme = z.infer<typeof themeContributionSchema> & { readonly file: SkinFile };
+export interface PluginAppearanceFontResolved {
+  readonly family: string;
+  readonly assetPath: string;
+  readonly weight?: string;
+  readonly style?: 'normal' | 'italic' | 'oblique';
+}
+export interface PluginAppearance {
+  readonly id: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly author?: string;
+  readonly revision: string;
+  readonly previewAsset?: string;
+  readonly skin?: SkinFile;
+  readonly cssAssets: readonly string[];
+  readonly fonts: readonly PluginAppearanceFontResolved[];
+  readonly iconAssets: Readonly<Record<string, string>>;
+  readonly codeTheme?: PluginAppearanceCodeTheme;
+  readonly background?: {
+    readonly light?: PluginAppearanceBackgroundVariant;
+    readonly dark?: PluginAppearanceBackgroundVariant;
+  };
+  readonly dynamicBackground?: DynamicBackgroundConfig;
+  readonly settings: readonly PluginAppearanceSetting[];
+  readonly assetFiles: Readonly<Record<string, string>>;
+}
 export type PluginProviderPreset = z.infer<typeof providerPresetSchema>;
 export type PluginTool = z.infer<typeof toolContributionSchema>;
 export type PluginPanel = z.infer<typeof panelContributionSchema> & { readonly file: string; readonly assetFiles: Readonly<Record<string, string>> };
@@ -288,6 +350,7 @@ export interface PluginExtension {
   readonly slots?: readonly ExtensionSlotId[];
   readonly permissions?: PluginPermissions;
   readonly themes?: readonly PluginTheme[];
+  readonly appearances?: readonly PluginAppearance[];
   readonly providerPresets?: readonly PluginProviderPreset[];
   readonly tools?: readonly PluginTool[];
   readonly sessionSources?: readonly SessionSourceDefinition[];
@@ -335,6 +398,7 @@ export async function parsePluginExtension(
     slots: z.array(extensionSlotSchema).optional(),
     permissions: permissionSchema.optional(),
     themes: z.array(themeContributionSchema).optional(),
+    appearances: z.array(pluginAppearanceContributionSchema).max(32).optional(),
     providerPresets: z.array(providerPresetSchema).optional(),
     tools: z.array(toolContributionSchema).optional(),
     sessionSources: z.array(sessionSourceDefinitionSchema).max(20).optional(),
@@ -365,7 +429,7 @@ export async function parsePluginExtension(
     return undefined;
   }
   const value = envelope.data;
-  const hasOtherKikiContributions = value.themes !== undefined || value.providerPresets !== undefined ||
+  const hasOtherKikiContributions = value.themes !== undefined || value.appearances !== undefined || value.providerPresets !== undefined ||
     value.tools !== undefined || value.sessionSources !== undefined || value.mediaProviders !== undefined || value.asrProviders !== undefined || value.harnessAccountSources !== undefined || value.harnessQuotaSources !== undefined || value.imAdapters !== undefined || value.llmProviders !== undefined || value.providerQuotaSources !== undefined || value.dependencies !== undefined || value.panels !== undefined || value.guiSlots !== undefined || value.routes !== undefined || value.promptContext !== undefined || value.commands !== undefined ||
     value.slots !== undefined || value.entry !== undefined || value.requestProjection !== undefined || value.mediaSurface !== undefined;
   const hasContributions = hasOtherKikiContributions || value.settings !== undefined;
@@ -454,6 +518,8 @@ export async function parsePluginExtension(
       diagnostics.push({ severity: 'error', message: `Invalid theme ${theme.id}: ${(error as Error).message}` });
     }
   }
+  const appearances = await resolvePluginAppearances(root, value.appearances ?? [], diagnostics, signal);
+  checkAborted(signal);
   const panels: PluginPanel[] = [];
   if (value.panels?.length && value.permissions?.uiPanel !== true) {
     diagnostics.push({ severity: 'error', message: 'x-kiki.permissions.uiPanel is required for panel contributions' });
@@ -522,7 +588,14 @@ export async function parsePluginExtension(
       continue;
     }
     if (
-      rawSlot.slot === 'rail-item'
+      (
+        rawSlot.slot === 'rail-item'
+        || rawSlot.slot === 'empty-state-hero'
+        || rawSlot.slot === 'header-accessory'
+        || rawSlot.slot === 'sidebar-widget'
+        || rawSlot.slot === 'conversation-decoration'
+        || rawSlot.slot === 'message-footer'
+      )
       && rawSlot.panelId !== undefined
       && !panels.some((panel) => panel.id === rawSlot.panelId)
     ) {
@@ -607,6 +680,7 @@ export async function parsePluginExtension(
     slots: normalizedSlots,
     permissions: value.permissions,
     themes,
+    appearances: appearances.length > 0 ? appearances : undefined,
     providerPresets: value.providerPresets,
     tools: value.tools,
     sessionSources: value.sessionSources,
@@ -655,4 +729,177 @@ async function safePluginFile(root: string, relative: string, signal?: AbortSign
   const fileStat = await stat(file);
   checkAborted(signal);
   return fileStat.isFile() ? file : undefined;
+}
+
+const APPEARANCE_CSS_EXT = /\.css$/i;
+const APPEARANCE_FONT_EXT = /\.(?:woff2|woff|ttf|otf)$/i;
+const APPEARANCE_ICON_EXT = /\.(?:svg|png|webp|ico)$/i;
+const APPEARANCE_MEDIA_EXT = /\.(?:png|jpe?g|webp|avif|gif|mp4|webm)$/i;
+const APPEARANCE_HTML_EXT = /\.html?$/i;
+
+function normalizeAppearanceAssetPath(rel: string): string {
+  return rel.replace(/^\.\//, '').replaceAll('\\', '/');
+}
+
+async function resolvePluginAppearances(
+  root: string,
+  declared: readonly PluginAppearanceContribution[],
+  diagnostics: PluginDiagnostic[],
+  signal?: AbortSignal,
+): Promise<readonly PluginAppearance[]> {
+  const out: PluginAppearance[] = [];
+  const seen = new Set<string>();
+  for (const item of declared) {
+    checkAborted(signal);
+    if (seen.has(item.id)) {
+      diagnostics.push({ severity: 'error', message: `Duplicate appearance ${item.id}` });
+      continue;
+    }
+    seen.add(item.id);
+    const assetFiles: Record<string, string> = {};
+    const revHash = createHash('sha256');
+    revHash.update(JSON.stringify(item));
+    let failed = false;
+
+    const registerAsset = async (
+      relPath: string,
+      extPattern: RegExp,
+      maxBytes: number,
+      label: string,
+    ): Promise<string | undefined> => {
+      checkAborted(signal);
+      const resolved = await safePluginFile(root, relPath, signal);
+      checkAborted(signal);
+      if (resolved === undefined || !extPattern.test(resolved)) {
+        diagnostics.push({ severity: 'error', message: `Appearance ${item.id} ${label} is invalid (${relPath})` });
+        failed = true;
+        return undefined;
+      }
+      const info = await stat(resolved);
+      checkAborted(signal);
+      if (info.size > maxBytes) {
+        diagnostics.push({ severity: 'error', message: `Appearance ${item.id} ${label} exceeds size limit (${relPath})` });
+        failed = true;
+        return undefined;
+      }
+      const assetKey = normalizeAppearanceAssetPath(relPath);
+      assetFiles[assetKey] = resolved;
+      revHash.update(`${assetKey}:${info.size}:${Math.floor(info.mtimeMs)}`);
+      return assetKey;
+    };
+
+    let skin: SkinFile | undefined;
+    if (item.theme !== undefined) {
+      const themePath = await safePluginFile(root, item.theme, signal);
+      checkAborted(signal);
+      if (themePath === undefined) {
+        diagnostics.push({ severity: 'error', message: `Appearance ${item.id} theme must reference a file inside the plugin` });
+        failed = true;
+      } else {
+        try {
+          const bytes = await readFile(themePath, { signal });
+          checkAborted(signal);
+          if (bytes.byteLength > 64 * 1024) throw new Error('theme file exceeds 64 KiB');
+          skin = skinFileSchema.parse(JSON.parse(bytes.toString('utf8')));
+          revHash.update(bytes);
+        } catch (error) {
+          checkAborted(signal);
+          diagnostics.push({ severity: 'error', message: `Appearance ${item.id} theme is invalid: ${(error as Error).message}` });
+          failed = true;
+        }
+      }
+    }
+
+    let previewAsset: string | undefined;
+    if (item.preview !== undefined) {
+      previewAsset = await registerAsset(item.preview, APPEARANCE_MEDIA_EXT, 25 * 1024 * 1024, 'preview');
+    }
+
+    const cssList = item.css === undefined ? [] : Array.isArray(item.css) ? item.css : [item.css];
+    const cssAssets: string[] = [];
+    for (const cssPath of cssList) {
+      const key = await registerAsset(cssPath, APPEARANCE_CSS_EXT, 512 * 1024, 'css');
+      if (key !== undefined) cssAssets.push(key);
+    }
+
+    const fonts: PluginAppearanceFontResolved[] = [];
+    for (const font of item.fonts ?? []) {
+      const key = await registerAsset(font.src, APPEARANCE_FONT_EXT, 10 * 1024 * 1024, `font ${font.family}`);
+      if (key !== undefined) {
+        fonts.push({
+          family: font.family,
+          assetPath: key,
+          weight: font.weight,
+          style: font.style,
+        });
+      }
+    }
+
+    const iconAssets: Record<string, string> = {};
+    for (const [iconKey, iconPath] of Object.entries(item.icons ?? {})) {
+      const key = await registerAsset(iconPath, APPEARANCE_ICON_EXT, 512 * 1024, `icon ${iconKey}`);
+      if (key !== undefined) iconAssets[iconKey] = key;
+    }
+
+    const resolveBgVariant = async (
+      variant: PluginAppearanceBackgroundVariant | undefined,
+      label: string,
+    ): Promise<PluginAppearanceBackgroundVariant | undefined> => {
+      if (variant === undefined) return undefined;
+      const media: string[] = [];
+      for (const mediaPath of variant.media ?? []) {
+        const key = await registerAsset(mediaPath, APPEARANCE_MEDIA_EXT, 100 * 1024 * 1024, `${label} media`);
+        if (key !== undefined) media.push(`./${key}`);
+      }
+      let poster: string | undefined;
+      if (variant.poster !== undefined) {
+        const key = await registerAsset(variant.poster, APPEARANCE_MEDIA_EXT, 25 * 1024 * 1024, `${label} poster`);
+        if (key !== undefined) poster = `./${key}`;
+      }
+      let dynamic = variant.dynamic;
+      if (dynamic?.entry !== undefined) {
+        const key = await registerAsset(dynamic.entry, APPEARANCE_HTML_EXT, 512 * 1024, `${label} dynamic entry`);
+        if (key !== undefined) dynamic = { ...dynamic, entry: `./${key}` };
+      }
+      return {
+        ...variant,
+        ...(variant.media !== undefined ? { media } : {}),
+        ...(poster !== undefined ? { poster } : {}),
+        ...(dynamic !== undefined ? { dynamic } : {}),
+      };
+    };
+
+    let background: PluginAppearance['background'];
+    if (item.background !== undefined) {
+      const light = await resolveBgVariant(item.background.light, 'background.light');
+      const dark = await resolveBgVariant(item.background.dark, 'background.dark');
+      background = { ...(light !== undefined ? { light } : {}), ...(dark !== undefined ? { dark } : {}) };
+    }
+
+    let dynamicBackground = item.dynamicBackground;
+    if (dynamicBackground?.entry !== undefined) {
+      const key = await registerAsset(dynamicBackground.entry, APPEARANCE_HTML_EXT, 512 * 1024, 'dynamicBackground.entry');
+      if (key !== undefined) dynamicBackground = { ...dynamicBackground, entry: `./${key}` };
+    }
+
+    if (failed) continue;
+    out.push({
+      id: item.id,
+      name: item.name,
+      description: item.description,
+      author: item.author,
+      revision: revHash.digest('hex').slice(0, 16),
+      previewAsset,
+      skin,
+      cssAssets,
+      fonts,
+      iconAssets,
+      codeTheme: item.codeTheme ?? skin?.codeTheme,
+      background,
+      dynamicBackground,
+      settings: item.settings ?? [],
+      assetFiles,
+    });
+  }
+  return out;
 }

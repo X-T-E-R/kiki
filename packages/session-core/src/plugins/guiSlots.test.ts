@@ -12,6 +12,7 @@ import type {
 } from './guiSlots';
 import {
   DRAFT_COMPOSER_TARGET,
+  applyWorkbenchSlotPrefs,
   findToolCardRendererSlot,
   formatPluginToolFieldValue,
   interpolatePluginPromptText,
@@ -21,15 +22,21 @@ import {
   resolvePluginToolFieldValue,
   resolveRailPluginItems,
   selectComposerToolbarSlots,
+  selectConversationDecorationSlots,
+  selectEmptyStateHeroSlots,
+  selectHeaderAccessorySlots,
   selectInspectorTabSlots,
   selectMessageActionSlots,
+  selectMessageFooterSlots,
   selectRailItemSlots,
   selectSettingsSectionSlots,
   selectSidebarPanelSlots,
+  selectSidebarWidgetSlots,
   selectSlashCommandSlots,
   selectStatusCapsuleSlots,
   selectToolCardRendererSlots,
   subscribePluginPromptInserts,
+  workbenchSlotKey,
 } from './guiSlots';
 import { buildPluginSlashItems, buildSlashItems, extractSlashSkillTokens } from '../commands/slashCommands';
 
@@ -412,5 +419,67 @@ describe('rail plugin item resolution', () => {
       ['example-workbench:workbench', 'workspace', 'active', '3'],
       ['kiki-phone:preview', 'workspace', 'none', undefined],
     ]);
+  });
+
+  it('selects and applies layout preferences to the 5 workbench guiSlots', () => {
+    const slots: PluginGuiSlotContribution[] = [
+      {
+        slot: 'empty-state-hero',
+        pluginId: 'acme-theme',
+        id: 'welcome',
+        title: { default: 'Welcome Banner' },
+        tone: 'neutral',
+        order: 20,
+      },
+      {
+        slot: 'header-accessory',
+        pluginId: 'acme-theme',
+        id: 'clock',
+        label: { default: 'Focus' },
+        badgeText: '25m',
+        tone: 'accent',
+        defaultDock: 'right',
+        order: 10,
+      },
+      {
+        slot: 'sidebar-widget',
+        pluginId: 'acme-theme',
+        id: 'top-note',
+        title: { default: 'Note' },
+        tone: 'neutral',
+        defaultDock: 'top',
+        order: 15,
+      },
+      {
+        slot: 'conversation-decoration',
+        pluginId: 'acme-theme',
+        id: 'banner',
+        title: { default: 'Mode' },
+        tone: 'neutral',
+        defaultDock: 'top',
+        order: 5,
+      },
+      {
+        slot: 'message-footer',
+        pluginId: 'acme-theme',
+        id: 'stats',
+        label: { default: 'Stats' },
+        tone: 'neutral',
+        appliesToRoles: ['assistant'],
+        order: 10,
+      },
+    ];
+
+    expect(selectEmptyStateHeroSlots(slots)).toHaveLength(1);
+    expect(selectHeaderAccessorySlots(slots)).toHaveLength(1);
+    expect(selectSidebarWidgetSlots(slots)).toHaveLength(1);
+    expect(selectConversationDecorationSlots(slots)).toHaveLength(1);
+    expect(selectMessageFooterSlots(slots, 'assistant')).toHaveLength(1);
+    expect(selectMessageFooterSlots(slots, 'user')).toHaveLength(0);
+
+    const widgetKey = workbenchSlotKey(slots[2]!);
+    expect(applyWorkbenchSlotPrefs(selectSidebarWidgetSlots(slots), { [widgetKey]: { dock: 'bottom' } }, 'top')).toHaveLength(0);
+    expect(applyWorkbenchSlotPrefs(selectSidebarWidgetSlots(slots), { [widgetKey]: { dock: 'bottom' } }, 'bottom')).toHaveLength(1);
+    expect(applyWorkbenchSlotPrefs(selectSidebarWidgetSlots(slots), { [widgetKey]: { hidden: true } })).toHaveLength(0);
   });
 });

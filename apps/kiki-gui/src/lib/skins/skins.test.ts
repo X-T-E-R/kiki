@@ -3,6 +3,7 @@
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runInThisContext } from 'node:vm';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SPACE_PREFERENCES, SKIN_COLOR_TOKENS, type SpaceDetail } from '@kiki/protocol';
@@ -18,30 +19,58 @@ import {
   BUILTIN_SKINS,
   DEFAULT_SKIN_ID,
   SKIN_BOOT_STORAGE_KEY,
+  activePluginAppearanceParamVariables,
+  addCustomCssSnippet,
   allSkinVariables,
   applyCurrentSkin,
   applySkinVariables,
   buildSkinExport,
   builtinSkinDescriptionKey,
   builtinSkinNameKey,
+  clearAllCustomStyleLayers,
   clearSelectedSkinCache,
+  customCssSnapshot,
   declaredVariants,
+  effectiveBackgroundPrefs,
+  enterSafeAppearanceMode,
+  exitSafeAppearanceMode,
   findBuiltinSkin,
+  hasPackBackground,
   hexToRgbTriplet,
+  injectSandboxCspIntoHtml,
+  isSafeAppearanceMode,
   normalizeSkinPrefs,
+  pluginAssetMediaId,
   readSkinPrefs,
+  readStyleLayer,
+  resetCustomCssCache,
+  resetDynamicBackdropCache,
+  resetPluginAppearanceCache,
+  resetSafeAppearanceCache,
+  resolvePluginDynamicBackground,
   resolveSkin,
   setPackSkins,
+  setPluginAppearancesCatalog,
   setSkinPreview,
   setUserSkins,
   skinVariablesFor,
   slugify,
   spaceTweaksOf,
   startSkinSync,
+  updateCustomCssSnippet,
   variantToCssVariables,
+  writeAppearanceParams,
+  writeBackgroundPrefs,
+  writePluginAppearanceSelection,
   writeSkinPrefs,
 } from './index';
+import { activeCodeThemeRevision, setActiveCodeThemes } from '../../components/markdown/streamdown-plugins';
+import { displayBlob, invalidateDisplayMedia, resetDisplayMedia } from './displayMedia';
 import { applyTheme } from '../theme';
+
+function effectiveRootVar(name: string): string {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}
 
 /** Relative luminance / WCAG contrast, to re-check the shipped palettes. */
 function luminance(hex: string): number {
@@ -54,7 +83,7 @@ function luminance(hex: string): number {
 }
 
 function contrast(a: string, b: string): number {
-  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  const [hi, lo] = [luminance(a), luminance(b)].toSorted((x, y) => y - x);
   return (hi! + 0.05) / (lo! + 0.05);
 }
 
@@ -75,7 +104,7 @@ describe('built-in skins', () => {
     for (const skin of BUILTIN_SKINS) {
       expect(declaredVariants(skin)).toEqual(['light', 'dark']);
       for (const mode of ['light', 'dark'] as const) {
-        expect(Object.keys(skin.variants[mode]!.colors!).sort()).toEqual([...SKIN_COLOR_TOKENS].sort());
+        expect(Object.keys(skin.variants[mode]!.colors!).toSorted()).toEqual([...SKIN_COLOR_TOKENS].toSorted());
       }
     }
     expect(findBuiltinSkin(DEFAULT_SKIN_ID)?.variants.dark?.colors?.paper).toBe('#1B2226');
@@ -173,7 +202,7 @@ describe('built-in skins', () => {
   });
 
   it('keeps the default Paper palette (index.css) at AA, faint text and focal roles included', () => {
-    const css = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../../index.css'), 'utf8');
+    const css = readFileSync(resolve(import.meta.dirname, '../../index.css'), 'utf8');
     const block = (start: string) => {
       const from = css.indexOf(start);
       return css.slice(from, css.indexOf('\n}', from));
@@ -233,13 +262,14 @@ describe('variantToCssVariables', () => {
 });
 
 describe('applySkinVariables', () => {
-  it('clears the previous skin before writing the next one', () => {
+  it('clears the previous skin before writing the next one into the theme style layer (not inline)', () => {
     applySkinVariables(document.documentElement, { '--color-paper': '#111111' });
-    expect(document.documentElement.style.getPropertyValue('--color-paper')).toBe('#111111');
+    expect(document.documentElement.style.getPropertyValue('--color-paper')).toBe('');
+    expect(effectiveRootVar('--color-paper')).toBe('#111111');
 
     applySkinVariables(document.documentElement, { '--color-ink': '#eeeeee' });
-    expect(document.documentElement.style.getPropertyValue('--color-paper')).toBe('');
-    expect(document.documentElement.style.getPropertyValue('--color-ink')).toBe('#eeeeee');
+    expect(effectiveRootVar('--color-paper')).toBe('');
+    expect(effectiveRootVar('--color-ink')).toBe('#eeeeee');
   });
 
   it('owns every variable it can write, so a revert is exact', () => {
@@ -329,7 +359,7 @@ describe('skin prefs storage', () => {
         applyCurrentSkin();
         expect(readSkinPrefs().selection.id).toBe(DEFAULT_SKIN_ID);
         expect(document.documentElement.dataset['skin']).toBe(DEFAULT_SKIN_ID);
-        expect(document.documentElement.style.getPropertyValue('--color-paper')).toBe(mode === 'light' ? '#FBFAF6' : '#1B2226');
+        expect(effectiveRootVar('--color-paper')).toBe(mode === 'light' ? '#FBFAF6' : '#1B2226');
       }
     }
   });
@@ -413,12 +443,12 @@ describe('startSkinSync', () => {
     writeSkinPrefs({ selection: { source: 'builtin', id: 'porcelain' }, tweaks: {} });
 
     const stop = startSkinSync();
-    expect(document.documentElement.style.getPropertyValue('--color-paper')).toBe('#F8FBFF');
+    expect(effectiveRootVar('--color-paper')).toBe('#F8FBFF');
     expect(document.documentElement.dataset['skin']).toBe('porcelain');
 
     writeSettings({ theme: 'dark' });
     applyTheme('dark');
-    expect(document.documentElement.style.getPropertyValue('--color-paper')).toBe('#152238');
+    expect(effectiveRootVar('--color-paper')).toBe('#152238');
     stop();
   });
 
@@ -430,11 +460,11 @@ describe('startSkinSync', () => {
       selection: { source: 'builtin', id: DEFAULT_SKIN_ID },
       tweaks: { accent: '#ff0000' },
     });
-    expect(document.documentElement.style.getPropertyValue('--color-accent')).toBe('#ff0000');
+    expect(effectiveRootVar('--color-accent')).toBe('#ff0000');
 
     // Dropping the preview restores the stored default palette exactly.
     setSkinPreview(null);
-    expect(document.documentElement.style.getPropertyValue('--color-accent')).toBe('#C8401A');
+    expect(effectiveRootVar('--color-accent')).toBe('#C8401A');
     stop();
   });
 
@@ -514,13 +544,13 @@ describe('startSkinSync', () => {
         name: 'Midnight Ocean',
         variants: { dark: { colors: { paper: '#0B203B' } } },
       }], '/themes');
-      expect(document.documentElement.style.getPropertyValue('--color-paper')).toBe('#0B203B');
+      expect(effectiveRootVar('--color-paper')).toBe('#0B203B');
       expect(JSON.parse(localStorage.getItem(SKIN_BOOT_STORAGE_KEY)!).dark['--color-paper']).toBe('#0B203B');
 
       // When server authoritatively confirms deletion, revert cleanly and clear boot payload.
       setUserSkins([], '/themes');
       expect(document.documentElement.dataset['skin']).toBeUndefined();
-      expect(document.documentElement.style.getPropertyValue('--color-paper')).toBe('');
+      expect(effectiveRootVar('--color-paper')).toBe('');
       expect(localStorage.getItem(SKIN_BOOT_STORAGE_KEY)).toBeNull();
     } finally {
       stop();
@@ -638,7 +668,7 @@ describe('server spacing consumption', () => {
     const stop = startSkinSync();
     try {
       expect(skinPrefsSnapshot().tweaks.spacing).toBe(rem);
-      expect(document.documentElement.style.getPropertyValue('--spacing')).toBe(`${rem}rem`);
+      expect(effectiveRootVar('--spacing')).toBe(`${rem}rem`);
       expect(spaceTweaksOf(skinPrefsSnapshot().tweaks).spacing).toBe(wire);
       const preview = vi.fn().mockResolvedValue({ token: 't', rows: [{ id: 'pref:skin' }, { id: 'pref:tweaks' }] });
       const client = { klient: { rest: { homes: { preview, apply: vi.fn().mockResolvedValue({ detail: detail(wire) }) } } } } as unknown as KikiClient;
@@ -646,11 +676,17 @@ describe('server spacing consumption', () => {
       writeSkinPrefs({ tweaks: { ...skinPrefsSnapshot().tweaks, radius: 6 } });
       await Promise.resolve();
       await Promise.resolve();
-      expect(preview).toHaveBeenCalledWith('main', { action: 'edit', changes: [{ id: 'pref:tweaks', value: { spacing: wire, radius: 6 } }] });
+      expect(preview).toHaveBeenCalledWith('main', {
+        action: 'edit',
+        changes: [
+          { id: 'pref:skin', value: { source: 'builtin', id: 'paper' } },
+          { id: 'pref:tweaks', value: { spacing: wire, radius: 6 } },
+        ],
+      });
       expect(readSkinPrefs().tweaks.spacing).toBe(0.22);
       configureSpaceAuthority(identity, detail());
       expect(skinPrefsSnapshot().tweaks.spacing).toBeUndefined();
-      expect(document.documentElement.style.getPropertyValue('--spacing')).toBe('');
+      expect(effectiveRootVar('--spacing')).toBe('');
     } finally {
       stop();
     }
@@ -696,10 +732,308 @@ describe('server spacing consumption', () => {
         preferences: { ...DEFAULT_SPACE_PREFERENCES, theme: 'dark', skin: { source: 'pack', id: 'sakura-pack' } },
       });
       expect(document.documentElement.dataset['skin']).toBe('sakura-pack');
-      expect(document.documentElement.style.getPropertyValue('--color-paper')).toBe('#1D1522');
+      expect(effectiveRootVar('--color-paper')).toBe('#1D1522');
       expect(localStorage.getItem(SKIN_BOOT_STORAGE_KEY)).not.toBeNull();
     } finally {
       stop();
     }
+  });
+});
+
+describe('5-layer style engine, safe mode, custom CSS, and personalization gaps', () => {
+  afterEach(() => {
+    exitSafeAppearanceMode();
+    resetSafeAppearanceCache();
+    resetCustomCssCache();
+    resetDynamicBackdropCache();
+    resetPluginAppearanceCache();
+    resetDisplayMedia();
+    clearAllCustomStyleLayers(document);
+  });
+
+  it('lets ordinary user CSS override theme tokens without !important and cleanly removes on toggle off', () => {
+    writeSettings({ theme: 'light' });
+    writeSkinPrefs({ selection: { source: 'builtin', id: 'porcelain' }, tweaks: { accent: '#123456' } });
+    const stop = startSkinSync();
+    try {
+      expect(effectiveRootVar('--color-accent')).toBe('#123456');
+      expect(document.documentElement.style.getPropertyValue('--color-accent')).toBe('');
+
+      const snippet = addCustomCssSnippet({
+        name: 'Override Accent',
+        css: ':root { --color-accent: #ff00aa; }',
+      });
+      expect(effectiveRootVar('--color-accent')).toBe('#ff00aa');
+      expect(readStyleLayer('user-css', document)).toContain('#ff00aa');
+
+      const order = [...document.head.querySelectorAll('style[data-kiki-style-layer]')].map((el) =>
+        el.getAttribute('data-kiki-style-layer'),
+      );
+      expect(order.indexOf('theme')).toBeLessThan(order.indexOf('tweaks'));
+      expect(order.indexOf('tweaks')).toBeLessThan(order.indexOf('user-css'));
+
+      updateCustomCssSnippet(snippet.id, { enabled: false });
+      expect(readStyleLayer('user-css', document)).toBe('');
+      expect(effectiveRootVar('--color-accent')).toBe('#123456');
+    } finally {
+      stop();
+    }
+  });
+
+  it('safe appearance mode bypasses custom skins and CSS while preserving saved storage and restores on exit', () => {
+    writeSettings({ theme: 'light' });
+    writeSkinPrefs({ selection: { source: 'builtin', id: 'porcelain' }, tweaks: { accent: '#112233' } });
+    addCustomCssSnippet({ name: 'Broken CSS', css: ':root { --color-paper: #000000; }' });
+    const stop = startSkinSync();
+    try {
+      expect(effectiveRootVar('--color-paper')).toBe('#000000');
+
+      enterSafeAppearanceMode();
+      expect(isSafeAppearanceMode()).toBe(true);
+      expect(document.documentElement.dataset['kikiSafeAppearance']).toBe('1');
+      expect(readStyleLayer('theme', document)).toBe('');
+      expect(readStyleLayer('tweaks', document)).toBe('');
+      expect(readStyleLayer('user-css', document)).toBe('');
+      expect(readSkinPrefs().selection.id).toBe('porcelain');
+      expect(customCssSnapshot()).toHaveLength(1);
+
+      exitSafeAppearanceMode();
+      expect(isSafeAppearanceMode()).toBe(false);
+      expect(document.documentElement.dataset['kikiSafeAppearance']).toBeUndefined();
+      expect(effectiveRootVar('--color-paper')).toBe('#000000');
+    } finally {
+      stop();
+    }
+  });
+
+  it('preserves namespaced plugin skins in cold-boot selected cache (Gap 1)', () => {
+    localStorage.setItem('kiki.skin.cache', JSON.stringify({
+      kind: 'kiki-skin',
+      version: 1,
+      id: 'aurora-plugin:sea-glass',
+      name: 'Sea Glass',
+      variants: { dark: { colors: { paper: '#0c1d24' } } },
+    }));
+    clearSelectedSkinCache();
+    // Re-seed cache after clearSelectedSkinCache clears it
+    localStorage.setItem('kiki.skin.cache', JSON.stringify({
+      kind: 'kiki-skin',
+      version: 1,
+      id: 'aurora-plugin:sea-glass',
+      name: 'Sea Glass',
+      variants: { dark: { colors: { paper: '#0c1d24' } } },
+    }));
+    const resolved = resolveSkin({ source: 'user', id: 'aurora-plugin:sea-glass' });
+    expect(resolved?.id).toBe('aurora-plugin:sea-glass');
+    expect(resolved?.variants.dark?.colors?.paper).toBe('#0c1d24');
+  });
+
+  it('distinguishes color-only packs from packs with backgrounds (Gap 2)', () => {
+    expect(hasPackBackground({
+      kind: 'kiki-appearance-pack',
+      version: 1,
+      id: 'colors-only',
+      name: 'Colors Only',
+      variants: { dark: { colors: { paper: '#101010' } } },
+    })).toBe(false);
+    expect(hasPackBackground({
+      kind: 'kiki-appearance-pack',
+      version: 1,
+      id: 'with-bg',
+      name: 'With BG',
+      variants: { dark: { background: { media: ['bg.webp'] } } },
+    })).toBe(true);
+  });
+
+  it('scopes displayMedia cache by server/revision key and invalidates cleanly (Gap 3)', async () => {
+    let calls = 0;
+    const blobA = new Blob(['a'], { type: 'text/plain' });
+    const blobB = new Blob(['b'], { type: 'text/plain' });
+    const loadA = async () => { calls += 1; return blobA; };
+    const loadB = async () => { calls += 1; return blobB; };
+
+    const first = await displayBlob('pack:dusk/day.webp', 320, loadA, 'conn1|dusk@rev1');
+    const cached = await displayBlob('pack:dusk/day.webp', 320, loadB, 'conn1|dusk@rev1');
+    const revised = await displayBlob('pack:dusk/day.webp', 320, loadB, 'conn1|dusk@rev2');
+
+    expect(first).toBe(blobA);
+    expect(cached).toBe(blobA);
+    expect(revised).toBe(blobB);
+    expect(calls).toBe(2);
+
+    invalidateDisplayMedia('conn1|dusk@rev2|');
+    const reloaded = await displayBlob('pack:dusk/day.webp', 320, loadA, 'conn1|dusk@rev2');
+    expect(reloaded).toBe(blobA);
+    expect(calls).toBe(3);
+  });
+
+  it('computes live CSS variables from plugin appearance settings and clears on plugin disable', () => {
+    setPluginAppearancesCatalog([{
+      id: 'acme-theme:glass',
+      pluginId: 'acme-theme',
+      appearanceId: 'glass',
+      name: 'Glass',
+      revision: 'rev1',
+      cssAssets: [],
+      fonts: [],
+      iconAssets: {},
+      settings: [
+        { key: 'blur', title: 'Blur', type: 'number', format: 'range', minimum: 0, maximum: 32, default: 12, unit: 'px', cssVar: '--kiki-glass-blur' },
+      ],
+      hasPluginSettings: false,
+    }], true);
+    writePluginAppearanceSelection({ id: 'acme-theme:glass', applyCss: true, applyBackground: true, applyCodeTheme: true });
+    expect(activePluginAppearanceParamVariables()).toEqual({ '--kiki-glass-blur': '12px' });
+
+    writeAppearanceParams('acme-theme:glass', { blur: 20 });
+    expect(activePluginAppearanceParamVariables()).toEqual({ '--kiki-glass-blur': '20px' });
+
+    // Plugin disabled -> disappears from catalog -> params immediately cleared
+    setPluginAppearancesCatalog([], true);
+    expect(activePluginAppearanceParamVariables()).toEqual({});
+  });
+
+  it('evicts stale plugin-asset static backgrounds on plugin disable while keeping local wallpaper (F5)', () => {
+    const localSlot = {
+      media: [{ id: 'local-1', kind: 'image' as const, mime: 'image/jpeg', name: 'local.jpg', bytes: 128 }],
+      interval: 0,
+      look: { fit: 'cover' as const, alignment: 'center' as const, blur: 0, opacity: 1, brightness: 1, surfaceOpacity: 0.9, surfaceBlur: 0, scrim: 0.1, scope: 'window' as const },
+    };
+    const pluginSlot = {
+      media: [{ id: pluginAssetMediaId('acme-theme', './assets/bg.jpg'), kind: 'image' as const, mime: 'image/jpeg', name: 'bg.jpg', bytes: 256 }],
+      interval: 0,
+      look: { fit: 'cover' as const, alignment: 'center' as const, blur: 0, opacity: 1, brightness: 1, surfaceOpacity: 0.9, surfaceBlur: 0, scrim: 0.1, scope: 'window' as const },
+      packId: 'plugin:acme-theme',
+    };
+    writeBackgroundPrefs({ light: localSlot, dark: pluginSlot, linked: false });
+    expect(effectiveBackgroundPrefs().dark?.packId).toBe('plugin:acme-theme');
+
+    setPluginAppearancesCatalog([], true);
+    const after = effectiveBackgroundPrefs();
+    expect(after.dark).toBeNull();
+    expect(after.light?.media[0]?.id).toBe('local-1');
+  });
+
+  it('injects sandbox CSP meta tag into plugin dynamic backdrop HTML regardless of <head> presence (F5)', () => {
+    const withHead = injectSandboxCspIntoHtml('<!doctype html><html><head><title>BG</title></head><body></body></html>');
+    expect(withHead).toContain('<head><meta http-equiv="Content-Security-Policy"');
+    expect(withHead).toContain("connect-src 'none'");
+
+    const withoutHead = injectSandboxCspIntoHtml('<html><body><canvas></canvas></body></html>');
+    expect(withoutHead).toContain('<head><meta http-equiv="Content-Security-Policy"');
+    expect(withoutHead).toContain("connect-src 'none'");
+
+    const fragment = injectSandboxCspIntoHtml('<canvas id="fx"></canvas>');
+    expect(fragment.startsWith('<!doctype html><head><meta http-equiv="Content-Security-Policy"')).toBe(true);
+  });
+
+  it('resolves theme-specific plugin dynamicBackground before falling back to top-level dynamicBackground', () => {
+    const item = {
+      id: 'acme:dual',
+      pluginId: 'acme',
+      appearanceId: 'dual',
+      name: 'Dual',
+      revision: 'r1',
+      cssAssets: [],
+      fonts: [],
+      iconAssets: {},
+      settings: [],
+      hasPluginSettings: false,
+      dynamicBackground: { kind: 'preset' as const, preset: 'aurora' as const },
+      background: {
+        dark: {
+          fit: 'cover' as const,
+          alignment: 'center' as const,
+          blur: 0,
+          opacity: 1,
+          brightness: 1,
+          surfaceOpacity: 0.9,
+          surfaceBlur: 0,
+          scrim: 0.1,
+          scope: 'window' as const,
+          dynamic: { kind: 'preset' as const, preset: 'particles' as const },
+        },
+      },
+    };
+    expect(resolvePluginDynamicBackground(item, 'dark')?.preset).toBe('particles');
+    expect(resolvePluginDynamicBackground(item, 'light')?.preset).toBe('aurora');
+  });
+
+  it('pre-paint dark theme-boot beats later [data-theme=dark] stylesheet and runtime layers move to head tail for user-css overrides (F3)', () => {
+    const bootPath = resolve(import.meta.dirname, '../../../public/theme-boot.js');
+    const bootCode = readFileSync(bootPath, 'utf-8');
+    localStorage.setItem(
+      SKIN_BOOT_STORAGE_KEY,
+      JSON.stringify({
+        v: 1,
+        theme: 'dark',
+        light: { '--color-paper': '#ffffff' },
+        dark: { '--color-paper': '#123456' },
+        skinId: 'porcelain',
+      }),
+    );
+
+    // Run theme-boot.js before index.css arrives
+    runInThisContext(bootCode);
+    const indexCss = document.createElement('style');
+    indexCss.textContent = '[data-theme="dark"] { --color-paper: #191918; }';
+    document.head.append(indexCss);
+
+    try {
+      const prePaintCss = readStyleLayer('theme', document);
+      expect(prePaintCss.startsWith(':root[data-theme="dark"] {')).toBe(true);
+      expect(prePaintCss).toContain('--color-paper: #123456;');
+
+      writeSettings({ theme: 'dark' });
+      writeSkinPrefs({ selection: { source: 'builtin', id: 'porcelain' }, tweaks: {} });
+      const stop = startSkinSync();
+      try {
+        expect(readStyleLayer('theme', document).startsWith(':root {')).toBe(true);
+        const headChildren = [...document.head.children];
+        const indexPos = headChildren.indexOf(indexCss);
+        const themeEl = document.head.querySelector('style[data-kiki-style-layer="theme"]')!;
+        expect(headChildren.indexOf(themeEl)).toBeGreaterThan(indexPos);
+        expect(effectiveRootVar('--color-paper')).not.toBe('#191918');
+
+        addCustomCssSnippet({ name: 'Dark override', css: ':root { --color-paper: #010203; }' });
+        expect(effectiveRootVar('--color-paper')).toBe('#010203');
+      } finally {
+        stop();
+      }
+    } finally {
+      indexCss.remove();
+    }
+  });
+
+  it('bumps activeCodeThemeRevision when setActiveCodeThemes switches code themes (F7)', () => {
+    const before = activeCodeThemeRevision();
+    setActiveCodeThemes('github-light', 'tokyo-night');
+    expect(activeCodeThemeRevision()).toBe(before + 1);
+    setActiveCodeThemes('github-light', 'tokyo-night');
+    expect(activeCodeThemeRevision()).toBe(before + 1);
+    setActiveCodeThemes(undefined, undefined);
+    expect(activeCodeThemeRevision()).toBe(before + 2);
+  });
+
+  it('exits safe mode without throwing when Electron contextBridge defines read-only __KIKI_SAFE_APPEARANCE__ (F2)', () => {
+    Object.defineProperty(window, '__KIKI_SAFE_APPEARANCE__', {
+      value: true,
+      writable: false,
+      configurable: false,
+    });
+    sessionStorage.clear();
+    resetSafeAppearanceCache();
+
+    expect(isSafeAppearanceMode()).toBe(true);
+    expect(() => exitSafeAppearanceMode()).not.toThrow();
+    expect(isSafeAppearanceMode()).toBe(false);
+
+    resetSafeAppearanceCache();
+    expect(isSafeAppearanceMode()).toBe(false);
+
+    enterSafeAppearanceMode();
+    expect(isSafeAppearanceMode()).toBe(true);
+    expect(() => exitSafeAppearanceMode()).not.toThrow();
+    expect(isSafeAppearanceMode()).toBe(false);
   });
 });

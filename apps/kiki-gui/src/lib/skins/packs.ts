@@ -53,6 +53,13 @@ function slotOf(packId: string, background: PackBackground | undefined): Backgro
   };
 }
 
+/** True when at least one variant of the pack declares background media. */
+export function hasPackBackground(pack: AppearancePack): boolean {
+  const light = slotOf(pack.id, pack.variants.light?.background);
+  const dark = slotOf(pack.id, pack.variants.dark?.background);
+  return light !== null || dark !== null;
+}
+
 /** The background half of a pack. */
 export function packBackgroundPrefs(pack: AppearancePack): Omit<BackgroundPrefs, 'assist'> {
   const light = slotOf(pack.id, pack.variants.light?.background);
@@ -80,6 +87,7 @@ export function packSkinOf(pack: AppearancePack): SkinFile | null {
     name: pack.name,
     description: pack.description,
     author: pack.author,
+    ...(pack.codeTheme !== undefined ? { codeTheme: pack.codeTheme } : {}),
     variants: { light, dark },
   };
 }

@@ -28,6 +28,7 @@ import { Popover } from '@base-ui/react/popover';
 import { useInfiniteQuery, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { defaultRangeExtractor, useVirtualizer, type Range } from '@tanstack/react-virtual';
 import { useLocation } from 'react-router-dom';
+import { SidebarWidgetSlots } from './plugins/WorkbenchPluginSlots';
 
 import type { RoomListItem, Session, SessionSeedMode, WorkspaceCatalogEntry } from '@kiki/protocol';
 
@@ -3818,6 +3819,7 @@ export function Sidebar({
         className={className ?? 'app-sidebar'}
         style={{ '--kiki-sidebar-width': '56px' } as React.CSSProperties}
         data-session-sidebar
+        data-kiki-part="sidebar"
         data-sidebar-collapsed="true"
         aria-label={t('sidebar.navAria')}
       >
@@ -3842,6 +3844,7 @@ export function Sidebar({
       className={className ?? 'app-sidebar'}
       style={{ '--kiki-sidebar-width': `${sidebarWidthValue}px` } as React.CSSProperties}
       data-session-sidebar
+      data-kiki-part="sidebar"
       aria-label={t('sidebar.navAria')}
     >
       <div
@@ -3944,6 +3947,8 @@ export function Sidebar({
           </button>
         ) : null}
       </div>
+
+      <SidebarWidgetSlots dock="top" />
 
       <div className="space-y-1 px-2.5 pb-1.5">
         <div ref={newSessionPickerAnchorRef} className="flex items-center gap-0.5">
@@ -5050,6 +5055,7 @@ export function Sidebar({
         * not the connection words are there). The row never overlaps the
         * list above it: it is a flex sibling, not an overlay, and the list
         * keeps bottom padding for its last row. */}
+      <SidebarWidgetSlots dock="bottom" />
       <div className="relative flex min-h-12 shrink-0 items-center gap-1 px-2.5 pointer-coarse:border-t pointer-coarse:border-hairline/70 pointer-coarse:py-1.5" data-sidebar-footer>
         <button
           type="button"

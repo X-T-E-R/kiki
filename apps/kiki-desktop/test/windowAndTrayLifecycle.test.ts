@@ -106,6 +106,10 @@ describe('launchArgs and single-instance identity', () => {
     expect(autostart.startAutostart).toBe(true);
     expect(autostart.startWindowless).toBe(true);
 
+    const safeMode = parseLaunchArgs(['kiki-desktop', '--safe-mode']);
+    expect(safeMode.safeMode).toBe(true);
+    expect(trayOnly.safeMode).toBe(false);
+
     const remoteId = '11111111-1111-4111-8111-111111111111';
     const full = parseLaunchArgs([
       'kiki-desktop',

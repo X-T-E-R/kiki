@@ -11,6 +11,8 @@ const PLUGIN_QUERY_ROOTS = [
   ['plugin-recommendations'],
   ['plugins'],
   ['skins'],
+  ['appearance-packs'],
+  ['plugin-appearances'],
   ['agentCapabilities'],
   ['workspace-skills'],
   ['mcp-servers'],

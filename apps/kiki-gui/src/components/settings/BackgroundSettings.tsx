@@ -43,6 +43,7 @@ import { FeedbackLine, Toggle, type Feedback } from '../controls';
 import { Icon } from '../icons';
 import { INPUT, SECONDARY_BUTTON } from '../ui';
 import { SettingField } from './fields';
+import { DynamicBackdropControls } from './DynamicBackdropControls';
 import { SettingsSegmented } from './SettingsPrimitives';
 
 const ACCEPT = 'image/png,image/jpeg,image/webp,image/avif,image/gif,video/mp4,video/webm';
@@ -430,6 +431,7 @@ export function BackgroundSettings({ theme, compact = false }: { theme: Resolved
           </details>
         </>
       ) : null}
+      <DynamicBackdropControls />
     </div>
   );
 }

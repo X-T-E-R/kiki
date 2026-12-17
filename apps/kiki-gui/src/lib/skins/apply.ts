@@ -18,6 +18,7 @@
 import type { SkinColorToken, SkinFile, SkinFontToken, SkinVariant } from '@kiki/protocol';
 
 import type { ResolvedTheme } from '../theme';
+import { setStyleLayerVariables } from './styleLayers';
 
 /**
  * Token → CSS variables. Several tokens drive more than one variable because
@@ -125,6 +126,64 @@ export interface SkinTweaks {
   readonly spacing?: number;
 }
 
+export function splitSkinVariables(
+  variant: SkinVariant | null,
+  tweaks: SkinTweaks = {},
+): { readonly themeVars: Record<string, string>; readonly tweakVars: Record<string, string> } {
+  const themeVars: Record<string, string> = {};
+  const tweakVars: Record<string, string> = {};
+
+  for (const [token, value] of Object.entries(variant?.colors ?? {})) {
+    if (typeof value !== 'string') continue;
+    if (token === 'shadowInk') {
+      const triplet = hexToRgbTriplet(value);
+      if (triplet !== null) themeVars['--kiki-shadow-ink'] = triplet;
+      continue;
+    }
+    for (const variable of COLOR_TOKEN_VARIABLES[token as SkinColorToken] ?? []) {
+      themeVars[variable] = value;
+    }
+  }
+
+  for (const [token, value] of Object.entries(variant?.fonts ?? {})) {
+    if (typeof value !== 'string') continue;
+    for (const variable of FONT_TOKEN_VARIABLES[token as SkinFontToken] ?? []) {
+      themeVars[variable] = value;
+    }
+  }
+
+  if (variant?.colors?.accent !== undefined && variant.colors.accentInk === undefined) {
+    themeVars['--color-accent-ink'] = ACCENT_INK_MIX;
+  }
+
+  if (variant?.colors !== undefined && Object.keys(variant.colors).length > 0) {
+    for (const [token, value] of Object.entries(FOCAL_FALLBACKS)) {
+      if (variant.colors[token as SkinColorToken] === undefined) {
+        for (const variable of COLOR_TOKEN_VARIABLES[token as SkinColorToken]) themeVars[variable] = value;
+      }
+    }
+  }
+
+  const shape = variant?.shape;
+  if (shape?.radius !== undefined) themeVars['--kiki-sheet-radius'] = `${shape.radius}px`;
+  if (shape?.stageGap !== undefined) themeVars['--kiki-stage-gap'] = `${shape.stageGap}px`;
+  if (shape?.spacing !== undefined) themeVars['--spacing'] = `${shape.spacing}rem`;
+
+  if (tweaks.accent !== undefined) {
+    for (const variable of COLOR_TOKEN_VARIABLES.accent) tweakVars[variable] = tweaks.accent;
+    tweakVars['--color-accent-deep'] = `color-mix(in oklab, ${tweaks.accent} 78%, black)`;
+    tweakVars['--color-accent-soft'] = `color-mix(in oklab, ${tweaks.accent} 14%, var(--color-panel))`;
+    tweakVars['--color-accent-ink'] = ACCENT_INK_MIX;
+  }
+  if (tweaks.fontSans !== undefined) tweakVars['--font-sans'] = tweaks.fontSans;
+  if (tweaks.fontMono !== undefined) tweakVars['--font-mono'] = tweaks.fontMono;
+  if (tweaks.fontProse !== undefined) tweakVars['--kiki-prose-user'] = tweaks.fontProse;
+  if (tweaks.radius !== undefined) tweakVars['--kiki-sheet-radius'] = `${tweaks.radius}px`;
+  if (tweaks.spacing !== undefined) tweakVars['--spacing'] = `${tweaks.spacing}rem`;
+
+  return { themeVars, tweakVars };
+}
+
 /**
  * Flatten a variant plus the user's tweaks into the CSS custom properties to
  * write. Returned as a plain record so tests can assert the contract without a
@@ -134,67 +193,8 @@ export function variantToCssVariables(
   variant: SkinVariant | null,
   tweaks: SkinTweaks = {},
 ): Record<string, string> {
-  const out: Record<string, string> = {};
-
-  for (const [token, value] of Object.entries(variant?.colors ?? {})) {
-    if (typeof value !== 'string') continue;
-    if (token === 'shadowInk') {
-      const triplet = hexToRgbTriplet(value);
-      if (triplet !== null) out['--kiki-shadow-ink'] = triplet;
-      continue;
-    }
-    for (const variable of COLOR_TOKEN_VARIABLES[token as SkinColorToken] ?? []) {
-      out[variable] = value;
-    }
-  }
-
-  for (const [token, value] of Object.entries(variant?.fonts ?? {})) {
-    if (typeof value !== 'string') continue;
-    for (const variable of FONT_TOKEN_VARIABLES[token as SkinFontToken] ?? []) {
-      out[variable] = value;
-    }
-  }
-
-  // `--color-accent-ink` (the accent used as text) is an optional slot. A skin
-  // that moves the accent without setting it derives it: the skin's accent
-  // pulled a quarter of the way toward its own ink. That darkens it on a light
-  // ground and lifts it on a dark one, so the words keep the skin's hue and
-  // gain the contrast the bare accent lacks on canvas.
-  if (variant?.colors?.accent !== undefined && variant.colors.accentInk === undefined) {
-    out['--color-accent-ink'] = ACCENT_INK_MIX;
-  }
-
-  // Focal roles a colored skin did not state are derived from its own
-  // palette, so a blue skin never shows the base palette's teal and rust.
-  if (variant?.colors !== undefined && Object.keys(variant.colors).length > 0) {
-    for (const [token, value] of Object.entries(FOCAL_FALLBACKS)) {
-      if (variant.colors[token as SkinColorToken] === undefined) {
-        for (const variable of COLOR_TOKEN_VARIABLES[token as SkinColorToken]) out[variable] = value;
-      }
-    }
-  }
-
-  const shape = variant?.shape;
-  if (shape?.radius !== undefined) out['--kiki-sheet-radius'] = `${shape.radius}px`;
-  if (shape?.stageGap !== undefined) out['--kiki-stage-gap'] = `${shape.stageGap}px`;
-  if (shape?.spacing !== undefined) out['--spacing'] = `${shape.spacing}rem`;
-
-  // Tweaks win over the skin: they are the user's own last word.
-  if (tweaks.accent !== undefined) {
-    for (const variable of COLOR_TOKEN_VARIABLES.accent) out[variable] = tweaks.accent;
-    // A hand-picked accent needs its companions derived, or hover states and
-    // tinted washes keep pointing at the skin's original hue.
-    out['--color-accent-deep'] = `color-mix(in oklab, ${tweaks.accent} 78%, black)`;
-    out['--color-accent-soft'] = `color-mix(in oklab, ${tweaks.accent} 14%, var(--color-panel))`;
-    out['--color-accent-ink'] = ACCENT_INK_MIX;
-  }
-  if (tweaks.fontSans !== undefined) out['--font-sans'] = tweaks.fontSans;
-  if (tweaks.fontMono !== undefined) out['--font-mono'] = tweaks.fontMono;
-  if (tweaks.fontProse !== undefined) out['--kiki-prose-user'] = tweaks.fontProse;
-  if (tweaks.radius !== undefined) out['--kiki-sheet-radius'] = `${tweaks.radius}px`;
-  if (tweaks.spacing !== undefined) out['--spacing'] = `${tweaks.spacing}rem`;
-
-  return out;
+  const { themeVars, tweakVars } = splitSkinVariables(variant, tweaks);
+  return { ...themeVars, ...tweakVars };
 }
 
 /** Every variable this module can write — the exact set to clear on revert. */
@@ -214,17 +214,37 @@ export function allSkinVariables(): readonly string[] {
 }
 
 /**
- * Write a resolved skin onto an element (`<html>` in the app). Clearing every
- * variable this module owns first means switching skins never leaves a token
- * behind from the previous one, which is the whole failure mode of
- * "just set the new values".
+ * Write a resolved skin into the `theme` style layer (never inline on `<html>`)
+ * so user custom CSS can override every token with normal specificity. When a
+ * unit test passes a plain mock element without `ownerDocument`, falls back to
+ * setting properties directly on `element.style`.
  */
 export function applySkinVariables(
-  element: { style: { setProperty(name: string, value: string): void; removeProperty(name: string): void } },
+  element: {
+    readonly ownerDocument?: Document | null;
+    readonly style: { setProperty(name: string, value: string): void; removeProperty(name: string): void };
+  },
   variables: Record<string, string>,
 ): void {
   for (const variable of allSkinVariables()) element.style.removeProperty(variable);
+  const doc = element.ownerDocument;
+  if (doc !== undefined && doc !== null && doc.head !== null) {
+    setStyleLayerVariables('theme', variables, doc);
+    return;
+  }
   for (const [variable, value] of Object.entries(variables)) {
     element.style.setProperty(variable, value);
   }
+}
+
+export function applyLayeredSkinVariables(
+  doc: Document,
+  themeVars: Record<string, string>,
+  tweakVars: Record<string, string>,
+): void {
+  for (const variable of allSkinVariables()) {
+    doc.documentElement.style.removeProperty(variable);
+  }
+  setStyleLayerVariables('theme', themeVars, doc);
+  setStyleLayerVariables('tweaks', tweakVars, doc);
 }

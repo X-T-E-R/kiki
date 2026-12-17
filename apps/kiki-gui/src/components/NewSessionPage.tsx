@@ -50,6 +50,7 @@ import { AUTO_WORKSPACE_ID, WorkspacePickerFields, useNewSessionDraft, isAutoCre
 import { Wordmark } from './Wordmark';
 import { PhoneRemoteSpaceLine } from './PageChrome';
 import { WorkspacePanelsControl } from './PreviewToggleButton';
+import { EmptyStateHeroSlots } from './plugins/WorkbenchPluginSlots';
 import { WorktreeOption } from './WorktreeOption';
 import { PersonaAvatar, personaAvatarOf } from './persona/PersonaAvatar';
 import { usePersonaList } from './persona/usePersonas';
@@ -828,6 +829,12 @@ function NewSessionPageContent({
                       </button>
                     ))}
                   </div>
+                  <EmptyStateHeroSlots
+                    onSelectPrompt={(text) => {
+                      state.updateDraft(text);
+                      focusComposer();
+                    }}
+                  />
                 </div>
               )}
 

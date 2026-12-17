@@ -33,6 +33,7 @@ import { useI18n } from '../../i18n';
 import { streamingMessageText } from '../../lib/partialJson';
 import { useOptionalConnection } from '../../state/connection';
 import { Markdown } from '../Markdown';
+import { MessageFooterSlots } from '../plugins/WorkbenchPluginSlots';
 import { ContentContinuation, frameContentSource, INPUT_ROOTS, INPUT_TEXT_ROOTS, MESSAGE_TEXT_ROOTS } from '../ContentContinuation';
 import { isOnKikiComputer, isRemoteConnection } from '../imageActions';
 import {
@@ -661,6 +662,7 @@ export const MessageRow = memo(function MessageRow({
   return (
     <div
       data-message-row={block.id}
+      data-kiki-part="message"
       data-message-status={block.status}
       data-message-origin={block.origin}
       data-message-reached={block.reached}
@@ -707,6 +709,7 @@ export const MessageRow = memo(function MessageRow({
             </div>
           ) : null}
           {spokenElsewhere || unconfirmed ? null : <DeliveryNotes block={block} onOpenProcess={onOpenProcess} />}
+          {sending ? null : <MessageFooterSlots role="assistant" sessionId={currentSessionId} />}
         </div>
       </div>
     </div>

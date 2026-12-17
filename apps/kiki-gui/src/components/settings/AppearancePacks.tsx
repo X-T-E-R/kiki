@@ -11,6 +11,7 @@ import { useRef, useState } from 'react';
 import { useHost } from '../../host';
 import { useI18n } from '../../i18n';
 import {
+  hasPackBackground,
   packBackgroundPrefs,
   packMediaId,
   packSkinOf,
@@ -60,18 +61,50 @@ export function AppearancePacks() {
   const [pendingReplace, setPendingReplace] = useState<{ file: File; id: string } | null>(null);
   const [pendingDelete, setPendingDelete] = useState<AppearancePackEntry | null>(null);
 
-  const inUse = (id: string) => (skin.selection.source === 'pack' && skin.selection.id === id)
-    || background.light?.packId === id || background.dark?.packId === id;
+  const isSkinActive = (id: string) => skin.selection.source === 'pack' && skin.selection.id === id;
+  const isBgActive = (id: string) => background.light?.packId === id || background.dark?.packId === id;
+  const isFullyActive = (entry: AppearancePackEntry) => {
+    const hasSkin = packSkinOf(entry.pack) !== null;
+    const hasBg = hasPackBackground(entry.pack);
+    if (!hasSkin && !hasBg) return false;
+    return (!hasSkin || isSkinActive(entry.pack.id)) && (!hasBg || isBgActive(entry.pack.id));
+  };
 
   const refresh = () => { void queryClient.invalidateQueries({ queryKey: ['appearance-packs'] }); };
+
+  const syncPackSkinCatalog = () => {
+    setPackSkins(
+      catalog.data.packs
+        .map((item) => packSkinOf(item.pack))
+        .filter((item): item is NonNullable<typeof item> => item !== null),
+    );
+  };
+
+  const applyColorsOnly = (entry: AppearancePackEntry) => {
+    const colors = packSkinOf(entry.pack);
+    if (colors !== null) {
+      syncPackSkinCatalog();
+      writeSkinPrefs({ selection: { source: 'pack', id: entry.pack.id } });
+    }
+    setFeedback(null);
+  };
+
+  const applyBackgroundOnly = (entry: AppearancePackEntry) => {
+    if (hasPackBackground(entry.pack)) {
+      writeBackgroundPrefs(packBackgroundPrefs(entry.pack));
+    }
+    setFeedback(null);
+  };
 
   const use = (entry: AppearancePackEntry) => {
     const colors = packSkinOf(entry.pack);
     if (colors !== null) {
-      setPackSkins(catalog.data.packs.map((item) => packSkinOf(item.pack)).filter((item): item is NonNullable<typeof item> => item !== null));
+      syncPackSkinCatalog();
       writeSkinPrefs({ selection: { source: 'pack', id: entry.pack.id } });
     }
-    writeBackgroundPrefs(packBackgroundPrefs(entry.pack));
+    if (hasPackBackground(entry.pack)) {
+      writeBackgroundPrefs(packBackgroundPrefs(entry.pack));
+    }
     setFeedback(null);
   };
 
@@ -117,9 +150,16 @@ export function AppearancePacks() {
   const remove = async (entry: AppearancePackEntry) => {
     try {
       await deleteAppearancePack(endpoint, entry.pack.id);
-      // Drop both halves if this pack was in use, so nothing points at it.
-      if (background.light?.packId === entry.pack.id || background.dark?.packId === entry.pack.id) {
-        writeBackgroundPrefs({ light: null, dark: null, linked: true });
+      const lightMatches = background.light?.packId === entry.pack.id;
+      const darkMatches = background.dark?.packId === entry.pack.id;
+      if (lightMatches || darkMatches) {
+        const nextLight = lightMatches ? null : background.light;
+        const nextDark = darkMatches ? null : background.dark;
+        writeBackgroundPrefs({
+          light: nextLight,
+          dark: nextDark,
+          linked: nextLight === null && nextDark === null ? true : background.linked,
+        });
       }
       const selection = skinPrefsSnapshot().selection;
       if (selection.source === 'pack' && selection.id === entry.pack.id) writeSkinPrefs({ selection: { source: 'builtin', id: 'paper' } });
@@ -158,9 +198,12 @@ export function AppearancePacks() {
       {catalog.data.packs.length === 0 && !catalog.isLoading ? <p className="text-[13px] text-ink-soft">{t('st.pack.empty')}</p> : null}
       <ul className="grid gap-3 sm:grid-cols-2">
         {catalog.data.packs.map((entry) => {
-          const active = inUse(entry.pack.id);
+          const hasSkin = packSkinOf(entry.pack) !== null;
+          const hasBg = hasPackBackground(entry.pack);
+          const fullyActive = isFullyActive(entry);
+          const partiallyActive = !fullyActive && (isSkinActive(entry.pack.id) || isBgActive(entry.pack.id));
           return (
-            <li key={entry.pack.id} data-pack={entry.pack.id} className={`flex flex-col gap-2 rounded-[10px] p-2 ${active ? 'bg-panel shadow-[var(--kiki-sheet-shadow)]' : ''}`}>
+            <li key={entry.pack.id} data-pack={entry.pack.id} className={`flex flex-col gap-2 rounded-[10px] p-2 ${fullyActive || partiallyActive ? 'bg-panel shadow-[var(--kiki-sheet-shadow)]' : ''}`}>
               <PackPreview entry={entry} />
               <div className="min-w-0 px-1">
                 <p className="flex flex-wrap items-baseline gap-x-1.5">
@@ -178,10 +221,20 @@ export function AppearancePacks() {
                   <p className="mt-0.5 truncate text-[12px] text-ink-faint">{[entry.pack.author, entry.pack.license].filter(Boolean).join(' · ')}</p>
                 ) : null}
               </div>
-              <div className="flex flex-wrap items-center gap-2 px-1 pb-1">
-                <button type="button" className={SECONDARY_BUTTON} aria-pressed={active} disabled={active} data-pack-use={entry.pack.id} onClick={() => { use(entry); }}>
-                  {active ? t('st.pack.inUse') : t('st.pack.use')}
+              <div className="flex flex-wrap items-center gap-1.5 px-1 pb-1">
+                <button type="button" className={SECONDARY_BUTTON} aria-pressed={fullyActive} disabled={fullyActive} data-pack-use={entry.pack.id} onClick={() => { use(entry); }}>
+                  {fullyActive ? t('st.pack.inUse') : t('st.pack.use')}
                 </button>
+                {hasSkin && hasBg ? (
+                  <>
+                    <button type="button" className="rounded-md px-2 py-1 text-[12px] text-ink-soft hover:bg-ink/[0.04] hover:text-ink" data-pack-use-colors={entry.pack.id} onClick={() => { applyColorsOnly(entry); }}>
+                      {t('st.pack.colorsOnly')}
+                    </button>
+                    <button type="button" className="rounded-md px-2 py-1 text-[12px] text-ink-soft hover:bg-ink/[0.04] hover:text-ink" data-pack-use-bg={entry.pack.id} onClick={() => { applyBackgroundOnly(entry); }}>
+                      {t('st.pack.backgroundOnly')}
+                    </button>
+                  </>
+                ) : null}
                 <button type="button" className="rounded-md px-2 py-1.5 text-[12px] text-ink-soft hover:text-ink" onClick={() => void exportPack(entry)}>
                   {t('st.pack.export')}
                 </button>

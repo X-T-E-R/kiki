@@ -362,4 +362,124 @@ describe('server-v2 skin routes', () => {
       expect((await get(id)).code, id).not.toBe(0);
     }
   });
+
+  it('resolves a single-file skin whose declared id differs from its filename (Gap 1)', async () => {
+    await writeFile(
+      join(themesDir, 'my-custom-file.json'),
+      JSON.stringify({ ...VALID_SKIN, id: 'declared-ocean', name: 'Declared Ocean' }),
+      'utf-8',
+    );
+    const listed = await list();
+    expect(listed.items.map((item) => item.id)).toEqual(['declared-ocean']);
+
+    const detail = await get('declared-ocean');
+    expect(detail.code).toBe(0);
+    expect(detail.data?.skin.id).toBe('declared-ocean');
+    expect(detail.data?.skin.name).toBe('Declared Ocean');
+  });
+
+  it('installs, replaces, and deletes single-file JSON skins via POST/DELETE /api/skins', async () => {
+    const app = server!.app as unknown as {
+      inject: (req: { method: string; url: string; payload?: unknown; headers?: Record<string, string> }) => Promise<{ json: () => unknown }>;
+    };
+    const auth = { authorization: `Bearer ${server!.localOwnerToken}` };
+
+    const created = (await app.inject({
+      method: 'POST',
+      url: '/api/skins',
+      headers: { ...auth, 'content-type': 'application/json' },
+      payload: { skin: { ...VALID_SKIN, id: 'imported-moss', name: 'Imported Moss' } },
+    })).json() as { code: number; data?: { skin: { id: string; name: string }; replaced: boolean } };
+    expect(created.code).toBe(0);
+    expect(created.data?.skin.id).toBe('imported-moss');
+    expect(created.data?.replaced).toBe(false);
+
+    const dup = (await app.inject({
+      method: 'POST',
+      url: '/api/skins',
+      headers: { ...auth, 'content-type': 'application/json' },
+      payload: { skin: { ...VALID_SKIN, id: 'imported-moss', name: 'Imported Moss v2' } },
+    })).json() as { code: number };
+    expect(dup.code).toBe(40919);
+
+    const replaced = (await app.inject({
+      method: 'POST',
+      url: '/api/skins',
+      headers: { ...auth, 'content-type': 'application/json' },
+      payload: { skin: { ...VALID_SKIN, id: 'imported-moss', name: 'Imported Moss v2' }, replace: true },
+    })).json() as { code: number; data?: { skin: { name: string }; replaced: boolean } };
+    expect(replaced.code).toBe(0);
+    expect(replaced.data?.replaced).toBe(true);
+    expect(replaced.data?.skin.name).toBe('Imported Moss v2');
+
+    const removed = (await app.inject({
+      method: 'DELETE',
+      url: '/api/skins/imported-moss',
+      headers: auth,
+    })).json() as { code: number; data?: { removed: boolean } };
+    expect(removed.code).toBe(0);
+    expect(removed.data?.removed).toBe(true);
+    expect((await get('imported-moss')).code).toBe(40409);
+  });
+
+  it('detects alias filename conflicts, removes stale alias files on replace, normalizes underscores, and falls back to filename for CJK names (F4)', async () => {
+    const app = server!.app as unknown as {
+      inject: (req: { method: string; url: string; payload?: unknown; headers?: Record<string, string> }) => Promise<{ json: () => unknown }>;
+    };
+    const auth = { authorization: `Bearer ${server!.localOwnerToken}` };
+
+    await writeFile(
+      join(themesDir, 'aaa-alias.json'),
+      JSON.stringify({ ...VALID_SKIN, id: 'my-skin', name: 'Old Alias Skin' }),
+      'utf-8',
+    );
+
+    const conflict = (await app.inject({
+      method: 'POST',
+      url: '/api/skins',
+      headers: { ...auth, 'content-type': 'application/json' },
+      payload: { skin: { ...VALID_SKIN, id: 'my-skin', name: 'New Skin' } },
+    })).json() as { code: number };
+    expect(conflict.code).toBe(40919);
+
+    const replaced = (await app.inject({
+      method: 'POST',
+      url: '/api/skins',
+      headers: { ...auth, 'content-type': 'application/json' },
+      payload: { skin: { ...VALID_SKIN, id: 'my-skin', name: 'New Skin' }, replace: true },
+    })).json() as { code: number; data?: { skin: { id: string; name: string }; replaced: boolean } };
+    expect(replaced.code).toBe(0);
+    expect(replaced.data?.replaced).toBe(true);
+
+    const fetched = await get('my-skin');
+    expect(fetched.code).toBe(0);
+    expect(fetched.data?.skin.name).toBe('New Skin');
+
+    const deleted = (await app.inject({
+      method: 'DELETE',
+      url: '/api/skins/my-skin',
+      headers: auth,
+    })).json() as { code: number };
+    expect(deleted.code).toBe(0);
+    expect((await get('my-skin')).code).toBe(40409);
+
+    const underscoreRes = (await app.inject({
+      method: 'POST',
+      url: '/api/skins',
+      headers: { ...auth, 'content-type': 'application/json' },
+      payload: { skin: { ...VALID_SKIN, name: 'My_Custom_Skin' } },
+    })).json() as { code: number; data?: { skin: { id: string } } };
+    expect(underscoreRes.code).toBe(0);
+    expect(underscoreRes.data?.skin.id).toBe('my-custom-skin');
+
+    const cjkRes = (await app.inject({
+      method: 'POST',
+      url: '/api/skins',
+      headers: { ...auth, 'content-type': 'application/json' },
+      payload: { filename: 'sakura_theme.json', skin: { ...VALID_SKIN, name: '樱花' } },
+    })).json() as { code: number; data?: { skin: { id: string; name: string } } };
+    expect(cjkRes.code).toBe(0);
+    expect(cjkRes.data?.skin.id).toBe('sakura-theme');
+    expect(cjkRes.data?.skin.name).toBe('樱花');
+  });
 });

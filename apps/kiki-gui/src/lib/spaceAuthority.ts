@@ -309,11 +309,18 @@ export async function writeSpacePreferenceItem<K extends SpacePreferenceItem>(
   item: K,
   value: SpacePreferenceValues[K],
 ): Promise<boolean> {
+  return writeSpacePreferenceBatch({ [item]: value });
+}
+
+/** Write multiple space preferences in one atomic preview → apply round-trip. */
+export async function writeSpacePreferenceBatch(
+  values: Partial<SpacePreferenceValues>,
+): Promise<boolean> {
   const active = ports;
   const client = active?.client() ?? null;
   const identity = active?.identity() ?? null;
   if (active === undefined || client === null || identity === null || active.spaceId() !== identity.homeId) return false;
-  return writeSpacePreferenceValues(client, identity, { [item]: value });
+  return writeSpacePreferenceValues(client, identity, values);
 }
 
 /** The explicit device-look choice uses the same guarded write path as one item. */

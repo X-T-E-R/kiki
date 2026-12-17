@@ -79,6 +79,7 @@ export interface PluginMarketplaceEntry {
    * knowing any package by name. Absent means "no sub-group".
    */
   readonly group?: string;
+  readonly category?: string;
   /**
    * Per-language catalog text, keyed by BCP-47 language tag, so a browsing
    * GUI can show a name, a description and match searches in the reader's own
@@ -279,6 +280,7 @@ function parseMarketplaceEntry(
     author: stringField(value, 'author'),
     license: stringField(value, 'license'),
     group: stringField(value, 'group'),
+    category: stringField(value, 'category'),
     localizations: localizationsField(value['localizations'], id),
   };
 }

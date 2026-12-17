@@ -174,6 +174,7 @@ export function registerPluginsRoutes(
           source: entry.source,
           installable: installableSource(entry),
           group: entry.group,
+          category: entry.category,
           sha256: entry.sha256,
           engines: entry.engines,
           author: entry.author,

@@ -61,7 +61,7 @@ import {
   renderUserTokenAnchor,
   type MarkdownUserRefsOptions,
 } from './markdown/userTokens';
-import { useStreamdownPlugins } from './markdown/streamdown-plugins';
+import { useActiveCodeThemeRevision, useStreamdownPlugins } from './markdown/streamdown-plugins';
 import { normalizeMarkdownMath } from './markdown/mathNormalize';
 import { useStreamdownRuntime, type LoadedStreamdownRuntime } from './markdown/streamdown-runtime';
 import { isPathologicalMarkdown } from './markdown/markdownSafety';
@@ -953,6 +953,8 @@ export const Markdown = memo(function Markdown({
     [plain, pathological, useStreamingPipeline, text],
   );
   const plugins = useStreamdownPlugins(plain || pathological ? null : (useStreamingPipeline ? text : normalizedStaticText), rootRef);
+  const codeThemeRev = useActiveCodeThemeRevision();
+  const codeThemeKey = plugins.code === undefined ? '' : `:ct${codeThemeRev}`;
   const variantClass =
     variant === 'user'
       ? ' kiki-md--user'
@@ -1073,9 +1075,9 @@ export const Markdown = memo(function Markdown({
     () => (plain || pathological || useStreamingPipeline ? '' : sourceTextVersion(normalizedStaticText)),
     [plain, pathological, useStreamingPipeline, normalizedStaticText],
   );
-  const staticDocumentKey = `${remountNonce}:${plugins.math === undefined ? '0' : 'm'}:${documentDirectory ?? ''}:${documentPath ?? ''}:${nonInteractiveLinks ? 'ni' : ''}:${variant === 'inline' ? 'in' : ''}`;
-  const staticRenderKey = `${remountNonce}:${staticTextVersion}:${plugins.math === undefined ? '0' : 'm'}:${documentDirectory ?? ''}:${documentPath ?? ''}:${nonInteractiveLinks ? 'ni' : ''}:${variant === 'inline' ? 'in' : ''}`;
-  const streamingRenderKey = `${remountNonce}:${documentDirectory ?? ''}:${documentPath ?? ''}:${nonInteractiveLinks ? 'ni' : ''}:${effectivePreserveLineBreaks ? 'br' : ''}:${enableUserTokens ? 'ut' : ''}`;
+  const staticDocumentKey = `${remountNonce}:${plugins.math === undefined ? '0' : 'm'}${codeThemeKey}:${documentDirectory ?? ''}:${documentPath ?? ''}:${nonInteractiveLinks ? 'ni' : ''}:${variant === 'inline' ? 'in' : ''}`;
+  const staticRenderKey = `${remountNonce}:${staticTextVersion}:${plugins.math === undefined ? '0' : 'm'}${codeThemeKey}:${documentDirectory ?? ''}:${documentPath ?? ''}:${nonInteractiveLinks ? 'ni' : ''}:${variant === 'inline' ? 'in' : ''}`;
+  const streamingRenderKey = `${remountNonce}${codeThemeKey}:${documentDirectory ?? ''}:${documentPath ?? ''}:${nonInteractiveLinks ? 'ni' : ''}:${effectivePreserveLineBreaks ? 'br' : ''}:${enableUserTokens ? 'ut' : ''}`;
   const renderers = useMemo<Components>(() => {
     const next: Components = {
       ...components,

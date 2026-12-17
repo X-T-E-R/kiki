@@ -117,6 +117,14 @@ export function shownPinnedNavItems(
 export type SidebarMode = 'inbox' | 'sessions';
 export type PersonaSortOrder = 'name' | 'activity';
 
+export type WorkbenchSlotDock = 'top' | 'bottom' | 'left' | 'right';
+
+export interface WorkbenchSlotPref {
+  readonly hidden?: boolean;
+  readonly order?: number;
+  readonly dock?: WorkbenchSlotDock;
+}
+
 export interface LayoutPreferences extends SessionListPreferences {
   /**
    * Explicit sidebar surface chosen by the user (`'inbox'` or `'sessions'`).
@@ -172,6 +180,8 @@ export interface LayoutPreferences extends SessionListPreferences {
   sidebarPersonasShowAll?: boolean;
   /** Persona list ordering across sidebar and `/personas`: `'name'` (fixed & draggable, default) or `'activity'`. */
   personaSortBy?: PersonaSortOrder;
+  /** Per-slot visibility, ordering, and dock overrides for workbench plugin slots (`<slot>:<pluginId>:<id>`). */
+  workbenchSlots?: Readonly<Record<string, WorkbenchSlotPref>>;
 }
 
 export const SIDEBAR_DEFAULT_WIDTH = 264;
@@ -256,6 +266,27 @@ export function parseRailPluginRefs(value: unknown): readonly string[] | undefin
   ].slice(0, 64);
 }
 
+export function parseWorkbenchSlots(value: unknown): Readonly<Record<string, WorkbenchSlotPref>> | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const out: Record<string, WorkbenchSlotPref> = {};
+  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (key.length < 3 || key.length > 160 || !key.includes(':')) continue;
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) continue;
+    const entry = raw as Record<string, unknown>;
+    const pref: WorkbenchSlotPref = {
+      ...(typeof entry['hidden'] === 'boolean' ? { hidden: entry['hidden'] } : {}),
+      ...(typeof entry['order'] === 'number' && Number.isFinite(entry['order'])
+        ? { order: Math.max(-1000, Math.min(1000, Math.round(entry['order']))) }
+        : {}),
+      ...(entry['dock'] === 'top' || entry['dock'] === 'bottom' || entry['dock'] === 'left' || entry['dock'] === 'right'
+        ? { dock: entry['dock'] }
+        : {}),
+    };
+    if (Object.keys(pref).length > 0) out[key] = pref;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /** Tolerant filter read: unknown entries drop out instead of voiding the set. */
 export function parseSessionListFilters(value: unknown): SessionListFilters {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return DEFAULT_SESSION_LIST_FILTERS;
@@ -322,6 +353,7 @@ export function readLayoutPreferences(): LayoutPreferences {
     ? stored['sidebarPersonasShowAll']
     : undefined;
   const personaSortBy = parsePersonaSortBy(stored['personaSortBy']);
+  const workbenchSlots = parseWorkbenchSlots(stored['workbenchSlots']);
   const parsedSidebarMode = parseSidebarMode(sidebarMode);
   return {
     groupBy: isGroupBy(groupBy) ? groupBy : DEFAULT_LAYOUT_PREFERENCES.groupBy,
@@ -351,6 +383,7 @@ export function readLayoutPreferences(): LayoutPreferences {
     ...(sidebarAllSpacesPersonaCollapsed !== undefined ? { sidebarAllSpacesPersonaCollapsed } : {}),
     ...(sidebarPersonasShowAll !== undefined ? { sidebarPersonasShowAll } : {}),
     ...(personaSortBy !== undefined ? { personaSortBy } : {}),
+    ...(workbenchSlots !== undefined ? { workbenchSlots } : {}),
   };
 }
 
@@ -437,6 +470,9 @@ export function writeLayoutPreferences(patch: Partial<LayoutPreferences>): Layou
   const nextUnpinnedRailPlugins = 'unpinnedRailPlugins' in patch
     ? (patch.unpinnedRailPlugins !== undefined ? parseRailPluginRefs(patch.unpinnedRailPlugins) : undefined)
     : current.unpinnedRailPlugins;
+  const nextWorkbenchSlots = 'workbenchSlots' in patch
+    ? (patch.workbenchSlots !== undefined ? parseWorkbenchSlots(patch.workbenchSlots) : undefined)
+    : current.workbenchSlots;
   const next: LayoutPreferences = {
     ...current,
     ...patch,
@@ -497,6 +533,11 @@ export function writeLayoutPreferences(patch: Partial<LayoutPreferences>): Layou
   } else {
     delete next.personaSortBy;
   }
+  if (nextWorkbenchSlots !== undefined) {
+    next.workbenchSlots = nextWorkbenchSlots;
+  } else {
+    delete next.workbenchSlots;
+  }
   // Every write stores the whole record, so an unrelated write (a width, the
   // grouping) would otherwise save the default tool list as if it had been
   // chosen. Only a list someone actually set is stored; the default stays
@@ -556,4 +597,25 @@ export function setRailPluginPinned(
     pinnedRailPlugins: pinnedList.length > 0 ? pinnedList : undefined,
     unpinnedRailPlugins: unpinnedList.length > 0 ? unpinnedList : undefined,
   });
+}
+
+export function setWorkbenchSlotPref(
+  slotKey: string,
+  patch: WorkbenchSlotPref | null,
+): LayoutPreferences {
+  const current = layoutPreferencesSnapshot();
+  const next = { ...current.workbenchSlots };
+  if (patch === null) {
+    delete next[slotKey];
+  } else {
+    const merged: WorkbenchSlotPref = { ...next[slotKey], ...patch };
+    next[slotKey] = merged;
+  }
+  return writeLayoutPreferences({
+    workbenchSlots: Object.keys(next).length > 0 ? next : undefined,
+  });
+}
+
+export function resetWorkbenchSlotPrefs(): LayoutPreferences {
+  return writeLayoutPreferences({ workbenchSlots: undefined });
 }

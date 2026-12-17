@@ -19,15 +19,27 @@ import {
   type DesktopSettings,
 } from '@kiki/session-core/settings';
 
-import { applyAppearanceAttributes } from './appearance';
+import { appearanceSizeVariables, applyAppearanceAttributes } from './appearance';
 import { effectiveBackgroundPrefs, slotForTheme, subscribeBackgroundPrefs } from './background';
 import { applyBackdrop, refreshBackdropPlayback, watchBackdropPlayback } from './backdrop';
 import { DEFAULT_SKIN_ID } from './builtin';
+import { applyCustomCssLayer, subscribeCustomCss } from './customCss';
+import { applyDynamicBackdropDom, clearDynamicBackdropDom, subscribeDynamicBackdrop } from './dynamicBackdrop';
+import {
+  activePluginAppearanceParamVariables,
+  activePluginCodeTheme,
+  subscribePluginAppearanceState,
+} from './pluginAppearances';
+import { isSafeAppearanceMode, subscribeSafeAppearanceMode } from './safeMode';
+import { clearAllCustomStyleLayers, readStyleLayer } from './styleLayers';
+import { setActiveCodeThemes } from '../../components/markdown/streamdown-plugins';
 import { onThemeChange, prefersDark, resolveTheme, type ResolvedTheme } from '../theme';
 import { spaceStorage } from '../spaceStorage';
 import {
-  applySkinVariables,
+  allSkinVariables,
+  applyLayeredSkinVariables,
   declaredVariants,
+  splitSkinVariables,
   variantFor,
   variantToCssVariables,
   type SkinTweaks,
@@ -141,6 +153,23 @@ function syncThemeColorMeta(paper: string | undefined): void {
 export function applyCurrentSkin(): void {
   if (typeof document === 'undefined') return;
   const settings = readSettings();
+
+  if (isSafeAppearanceMode()) {
+    document.documentElement.dataset['kikiSafeAppearance'] = '1';
+    delete document.documentElement.dataset['skin'];
+    for (const variable of allSkinVariables()) {
+      document.documentElement.style.removeProperty(variable);
+    }
+    document.documentElement.style.removeProperty('--kiki-prose-font-size');
+    document.documentElement.style.removeProperty('--kiki-code-font-size');
+    clearAllCustomStyleLayers(document);
+    applyBackdrop(null, true);
+    clearDynamicBackdropDom();
+    setActiveCodeThemes(undefined, undefined);
+    return;
+  }
+
+  delete document.documentElement.dataset['kikiSafeAppearance'];
   // Motion and prose face ride the same loop: they are settings-store writes
   // with an attribute on <html>, and this is the one settings subscriber.
   applyAppearanceAttributes(settings);
@@ -155,21 +184,36 @@ export function applyCurrentSkin(): void {
   const preservePrePaint =
     unresolvedRemote
     && (document.documentElement.dataset['skin'] === prefs.selection.id
+      || readStyleLayer('theme', document).includes('--color-paper')
       || document.documentElement.style.getPropertyValue('--color-paper') !== '');
 
   if (!preservePrePaint) {
-    const vars = skinVariablesFor(prefs, theme);
-    applySkinVariables(document.documentElement, vars);
-    // Surfaced for tests, the visual proof, and any CSS that wants to key on a
-    // specific skin (nothing in-app does today — tokens are the contract).
+    const variants = skin === null ? [] : declaredVariants(skin);
+    const variant = skin === null
+      ? null
+      : (variantFor(skin, theme) ?? (variants.length === 1 ? skin.variants[variants[0]!] ?? null : null));
+    const { themeVars, tweakVars } = splitSkinVariables(variant, prefs.tweaks);
+    const combinedTweaks: Record<string, string> = {
+      ...appearanceSizeVariables(settings),
+      ...activePluginAppearanceParamVariables(),
+      ...tweakVars,
+    };
+    applyLayeredSkinVariables(document, themeVars, combinedTweaks);
     if (skin === null) delete document.documentElement.dataset['skin'];
     else document.documentElement.dataset['skin'] = skin.id;
-    syncThemeColorMeta(vars['--color-paper']);
+    syncThemeColorMeta(combinedTweaks['--color-paper'] ?? themeVars['--color-paper']);
   }
+
+  const pluginCode = activePluginCodeTheme();
+  const resolvedCodeTheme = pluginCode ?? skin?.codeTheme;
+  setActiveCodeThemes(resolvedCodeTheme?.light, resolvedCodeTheme?.dark);
+
+  applyCustomCssLayer();
   persistSkinBootPayload(prefs, settings);
   // The backdrop last: its readability floor reads the palette just written.
   const background = effectiveBackgroundPrefs();
   applyBackdrop(slotForTheme(background, theme), background.assist);
+  applyDynamicBackdropDom();
   refreshBackdropPlayback();
 }
 
@@ -181,12 +225,20 @@ export function startSkinSync(): () => void {
   const stopSettings = subscribeSettings(applyCurrentSkin);
   const stopTheme = onThemeChange(applyCurrentSkin);
   const stopPlayback = watchBackdropPlayback();
+  const stopSafe = subscribeSafeAppearanceMode(applyCurrentSkin);
+  const stopCss = subscribeCustomCss(applyCurrentSkin);
+  const stopDynamic = subscribeDynamicBackdrop(applyCurrentSkin);
+  const stopPlugin = subscribePluginAppearanceState(applyCurrentSkin);
   return () => {
     stopPrefs();
     stopBackground();
     stopSettings();
     stopTheme();
     stopPlayback();
+    stopSafe();
+    stopCss();
+    stopDynamic();
+    stopPlugin();
   };
 }
 

@@ -13,7 +13,18 @@ import { useConnection } from '../../state/connection';
 import { setBackdropMediaResolver } from './backdrop';
 import { getMedia } from './mediaStore';
 import { packSkinOf, parsePackMediaId } from './packs';
-import { fetchPackFile, getAppearancePack, listAppearancePacks, type ServerEndpoint } from './packsApi';
+import {
+  fetchPackFile,
+  fetchPluginAppearanceAsset,
+  getAppearancePack,
+  listAppearancePacks,
+  type ServerEndpoint,
+} from './packsApi';
+import {
+  parsePluginAssetMediaId,
+  pluginCatalogRevisionSnapshot,
+  subscribePluginAppearanceState,
+} from './pluginAppearances';
 import { effectiveSkinPrefs, setPackSkins, subscribeSkinPrefs } from './store';
 import { isSkinNotFoundError, mapBounded, skinConnectionKey } from './useUserSkins';
 
@@ -62,8 +73,8 @@ let shared: { key: string; resolve: PackMediaResolver } | null = null;
  * shell, settings page, skin picker) gets the same one, so opening settings
  * neither re-downloads a pack video nor keeps a second copy of it.
  */
-export function mediaResolverFor(endpoint: ServerEndpoint): PackMediaResolver {
-  const key = `${endpoint.url}\n${endpoint.token}`;
+export function mediaResolverFor(endpoint: ServerEndpoint, revisionScope = ''): PackMediaResolver {
+  const key = `${endpoint.url}\n${endpoint.token}\n${revisionScope}`;
   if (shared?.key === key) return shared.resolve;
   const cache = new Map<string, { pending: Promise<Blob | null>; bytes: number }>();
   const trim = () => {
@@ -77,7 +88,8 @@ export function mediaResolverFor(endpoint: ServerEndpoint): PackMediaResolver {
   };
   const resolve: PackMediaResolver = (ref) => {
     const pack = parsePackMediaId(ref.id);
-    if (pack === null) return getMedia(ref.id);
+    const pluginAsset = pack === null ? parsePluginAssetMediaId(ref.id) : null;
+    if (pack === null && pluginAsset === null) return getMedia(ref.id);
     const hit = cache.get(ref.id);
     if (hit !== undefined) {
       // Refresh recency.
@@ -85,7 +97,10 @@ export function mediaResolverFor(endpoint: ServerEndpoint): PackMediaResolver {
       cache.set(ref.id, hit);
       return hit.pending;
     }
-    const entry = { pending: fetchPackFile(endpoint, pack.packId, pack.file).catch(() => null), bytes: 0 };
+    const pending = pack !== null
+      ? fetchPackFile(endpoint, pack.packId, pack.file).catch(() => null)
+      : fetchPluginAppearanceAsset(endpoint, pluginAsset!.pluginId, pluginAsset!.assetPath).catch(() => null);
+    const entry = { pending, bytes: 0 };
     cache.set(ref.id, entry);
     void entry.pending.then((blob) => {
       if (cache.get(ref.id) !== entry) return;
@@ -163,7 +178,13 @@ export function useAppearancePacks(options: UseAppearancePacksOptions = {}): {
     return [] as readonly AppearancePackSummary[];
   }, [allDetails, listQuery.data, selectedId]);
 
-  const targetKey = targetSummaries.map((summary) => summary.id).join('\0');
+  const revisionSignature = useMemo(() => {
+    const listing = listQuery.data;
+    if (listing === undefined || listing === null) return '';
+    return listing.items.map((item) => `${item.id}@${item.revision ?? ''}`).join(',');
+  }, [listQuery.data]);
+
+  const targetKey = targetSummaries.map((summary) => `${summary.id}@${summary.revision ?? ''}`).join('\0');
   const detailsQuery = useQuery({
     queryKey: ['appearance-packs', connectionKey, 'details', targetKey] as const,
     enabled: targetSummaries.length > 0,
@@ -176,7 +197,7 @@ export function useAppearancePacks(options: UseAppearancePacksOptions = {}): {
         async (summary): Promise<AppearancePackEntry | null> => {
           try {
             const pack = await queryClient.fetchQuery({
-              queryKey: ['appearance-packs', connectionKey, 'detail', summary.id] as const,
+              queryKey: ['appearance-packs', connectionKey, 'detail', summary.id, summary.revision ?? ''] as const,
               staleTime: PACK_DETAIL_STALE_MS,
               queryFn: async (): Promise<AppearancePack | null> => {
                 try {
@@ -224,9 +245,16 @@ export function useAppearancePacks(options: UseAppearancePacksOptions = {}): {
   const detailsFailed = targetSummaries.length > 0 && (detailsQuery.isError || detailsQuery.data?.transientSelectedFailure === true);
   const isLoading = listQuery.isLoading || detailsLoading;
 
+  const pluginRevisionSignature = useSyncExternalStore(
+    subscribePluginAppearanceState,
+    pluginCatalogRevisionSnapshot,
+    () => '',
+  );
+  const combinedRevision = `${revisionSignature}|${pluginRevisionSignature}`;
+  const scopeKey = `${connectionKey}|${combinedRevision}`;
   useEffect(() => {
-    setBackdropMediaResolver(mediaResolverFor(endpoint));
-  }, [endpoint]);
+    setBackdropMediaResolver(mediaResolverFor(endpoint, combinedRevision), scopeKey);
+  }, [endpoint, combinedRevision, scopeKey]);
 
   useEffect(() => {
     if (wsStatus !== 'open') return;

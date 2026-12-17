@@ -68,6 +68,34 @@ function makeSafeCode(codePlugin: CodePlugin): CodePlugin {
   };
 }
 
+const DEFAULT_CODE_THEMES: readonly [string, string] = ['github-light', 'github-dark'];
+let configuredCodeThemes: readonly [string, string] = DEFAULT_CODE_THEMES;
+let codeThemeRevision = 0;
+
+export function activeCodeThemes(): readonly [string, string] {
+  return configuredCodeThemes;
+}
+
+export function activeCodeThemeRevision(): number {
+  return codeThemeRevision;
+}
+
+export function useActiveCodeThemeRevision(): number {
+  return useSyncExternalStore(subscribe, activeCodeThemeRevision, activeCodeThemeRevision);
+}
+
+export function setActiveCodeThemes(light?: string, dark?: string): void {
+  const nextLight = light !== undefined && light.trim().length > 0 ? light.trim() : DEFAULT_CODE_THEMES[0];
+  const nextDark = dark !== undefined && dark.trim().length > 0 ? dark.trim() : DEFAULT_CODE_THEMES[1];
+  if (configuredCodeThemes[0] === nextLight && configuredCodeThemes[1] === nextDark) return;
+  configuredCodeThemes = [nextLight, nextDark];
+  codeThemeRevision += 1;
+  loaded.code = undefined;
+  codeFlight = undefined;
+  inflight.delete('code');
+  emit();
+}
+
 function ensure(kind: HeavyKind): void {
   if (loaded[kind] !== undefined || inflight.has(kind)) return;
   inflight.add(kind);
@@ -76,10 +104,13 @@ function ensure(kind: HeavyKind): void {
     if (succeeded && kind !== 'code') emit();
   };
   if (kind === 'code') {
+    const rev = codeThemeRevision;
+    const themes = [...configuredCodeThemes] as [string, string];
     const flight = import('@streamdown/code')
       .then((mod) => {
+        if (rev !== codeThemeRevision) return undefined;
         loaded.code = makeSafeCode(
-          mod.createCodePlugin({ themes: ['github-light', 'github-dark'] }) as CodePlugin,
+          mod.createCodePlugin({ themes: themes as never }) as CodePlugin,
         );
         return loaded.code;
       })
@@ -132,7 +163,7 @@ function createLazyCodePlugin(rootRef?: { readonly current: HTMLElement | null }
   return {
     name: 'shiki',
     type: 'code-highlighter',
-    getThemes: () => ['github-light', 'github-dark'],
+    getThemes: () => [configuredCodeThemes[0], configuredCodeThemes[1]] as [never, never],
     getSupportedLanguages: () => loaded.code?.getSupportedLanguages() ?? [],
     supportsLanguage: (language) => loaded.code?.supportsLanguage(language) ?? true,
     highlight(options, callback) {
@@ -181,9 +212,11 @@ export function useStreamdownPlugins(
   }), [text]);
   const { code, math } = needs;
   const currentVersion = useSyncExternalStore(subscribe, getVersion, getVersion);
+  const codeThemeRev = codeThemeRevision;
   const scopedCodePlugin = useMemo(
-    () => (rootRef === undefined ? LAZY_CODE : createLazyCodePlugin(rootRef)),
-    [rootRef],
+    () => (rootRef === undefined ? { ...LAZY_CODE } : createLazyCodePlugin(rootRef)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [rootRef, codeThemeRev],
   );
   const cjkOnlyPlugins = useMemo<PluginConfig>(
     () => (cjk === undefined ? EMPTY_PLUGINS : { cjk }),
@@ -205,5 +238,5 @@ export function useStreamdownPlugins(
     if (math && loaded.math !== undefined) plugins.math = loaded.math;
     return plugins;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cjk, cjkOnlyPlugins, code, math, currentVersion, scopedCodePlugin, scopedCodePlugins]);
+  }, [cjk, cjkOnlyPlugins, code, math, currentVersion, codeThemeRev, scopedCodePlugin, scopedCodePlugins]);
 }

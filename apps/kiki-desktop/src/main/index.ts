@@ -139,6 +139,9 @@ if (explicitUserDataDir !== undefined && explicitUserDataDir !== '') {
 }
 
 const launchArgs = parseLaunchArgs(process.argv);
+if (launchArgs.safeMode) {
+  process.env['KIKI_SAFE_APPEARANCE'] = '1';
+}
 const defaultHome = process.env['KIKI_HOME']?.trim() || join(homedir(), '.kiki');
 const kimiHome = process.env['KIMI_HOME']?.trim() || join(homedir(), '.kimi');
 const startupHome = launchArgs.home ?? defaultHome;

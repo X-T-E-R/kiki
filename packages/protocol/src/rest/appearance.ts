@@ -17,7 +17,16 @@
 
 import { z } from 'zod';
 
-import { APPEARANCE_PACK_ID_PATTERN, PACK_FILE_PATTERN, appearancePackSchema } from '../appearance';
+import {
+  APPEARANCE_PACK_ID_PATTERN,
+  PACK_FILE_PATTERN,
+  appearancePackSchema,
+  dynamicBackgroundConfigSchema,
+  pluginAppearanceBackgroundVariantSchema,
+  pluginAppearanceCodeThemeSchema,
+  pluginAppearanceSettingSchema,
+} from '../appearance';
+import { resolvedSkinFileSchema } from '../skin';
 
 export const appearancePackSummarySchema = /* @__PURE__ */ z.object({
   id: z.string(),
@@ -32,6 +41,8 @@ export const appearancePackSummarySchema = /* @__PURE__ */ z.object({
   hasVideo: z.boolean(),
   /** Sum of the pack's files on disk, in bytes. */
   bytes: z.number().int().nonnegative(),
+  /** Content revision digest so same-id pack replacements invalidate client media caches. */
+  revision: z.string().optional(),
 });
 export type AppearancePackSummary = z.infer<typeof appearancePackSummarySchema>;
 
@@ -46,8 +57,56 @@ export type ListAppearancePacksResponse = z.infer<typeof listAppearancePacksResp
 export const getAppearancePackResponseSchema = /* @__PURE__ */ z.object({
   pack: appearancePackSchema,
   bytes: z.number().int().nonnegative(),
+  revision: z.string().optional(),
 });
 export type GetAppearancePackResponse = z.infer<typeof getAppearancePackResponseSchema>;
+
+/** Resolved plugin-contributed appearance served by `GET /api/appearance/plugins`. */
+export const pluginAppearanceWireFontSchema = /* @__PURE__ */ z.object({
+  family: z.string(),
+  assetPath: z.string(),
+  weight: z.string().optional(),
+  style: z.enum(['normal', 'italic', 'oblique']).optional(),
+});
+
+export const pluginAppearanceWireItemSchema = /* @__PURE__ */ z.object({
+  /** Canonical resource id `<pluginId>:<appearanceId>`. */
+  id: z.string(),
+  pluginId: z.string(),
+  pluginVersion: z.string().optional(),
+  appearanceId: z.string(),
+  name: z.string(),
+  description: z.string().optional(),
+  author: z.string().optional(),
+  revision: z.string(),
+  previewAsset: z.string().optional(),
+  skin: resolvedSkinFileSchema.optional(),
+  cssAssets: z.array(z.string()),
+  fonts: z.array(pluginAppearanceWireFontSchema),
+  iconAssets: z.record(z.string(), z.string()),
+  codeTheme: pluginAppearanceCodeThemeSchema.optional(),
+  background: z
+    .object({
+      light: pluginAppearanceBackgroundVariantSchema.optional(),
+      dark: pluginAppearanceBackgroundVariantSchema.optional(),
+    })
+    .optional(),
+  dynamicBackground: dynamicBackgroundConfigSchema.optional(),
+  settings: z.array(pluginAppearanceSettingSchema),
+  /** Whether the owning plugin also declares `x-kiki.settings` form fields. */
+  hasPluginSettings: z.boolean(),
+});
+export type PluginAppearanceWireItem = z.infer<typeof pluginAppearanceWireItemSchema>;
+
+export const listPluginAppearancesResponseSchema = /* @__PURE__ */ z.object({
+  items: z.array(pluginAppearanceWireItemSchema),
+});
+export type ListPluginAppearancesResponse = z.infer<typeof listPluginAppearancesResponseSchema>;
+
+export const pluginAppearanceAssetParamSchema = /* @__PURE__ */ z.object({
+  plugin_id: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/),
+  '*': z.string().min(1).max(400),
+});
 
 export const installAppearancePackResponseSchema = /* @__PURE__ */ z.object({
   pack: appearancePackSummarySchema,

@@ -145,6 +145,84 @@ export const pluginRailItemSlotSchema = /* @__PURE__ */ z.object({
   action: pluginSlotActionSchema.optional(),
 }).strict();
 
+/** Slot 10: Empty-state hero card/banner rendered on the new-session screen. */
+export const pluginEmptyStateHeroSlotSchema = /* @__PURE__ */ z.object({
+  slot: z.literal('empty-state-hero'),
+  pluginId: z.string().min(1),
+  id: z.string().regex(/^[a-z0-9][a-z0-9:-]{0,63}$/),
+  icon: z.string().min(1).max(64).optional(),
+  title: pluginLocalizedTextSchema,
+  subtitle: pluginLocalizedTextSchema.optional(),
+  badgeText: z.string().max(32).optional(),
+  tone: z.enum(['neutral', 'accent', 'warning']).default('neutral'),
+  panelId: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/).optional(),
+  order: z.number().int().min(-1000).max(1000).default(0),
+  action: pluginSlotActionSchema.optional(),
+}).strict();
+
+/** Slot 11: Header accessory pill/button rendered in the workspace header bar. */
+export const pluginHeaderAccessorySlotSchema = /* @__PURE__ */ z.object({
+  slot: z.literal('header-accessory'),
+  pluginId: z.string().min(1),
+  id: z.string().regex(/^[a-z0-9][a-z0-9:-]{0,63}$/),
+  icon: z.string().min(1).max(64).optional(),
+  label: pluginLocalizedTextSchema,
+  tooltip: pluginLocalizedTextSchema.optional(),
+  badgeText: z.string().max(24).optional(),
+  tone: z.enum(['neutral', 'accent', 'warning']).default('neutral'),
+  panelId: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/).optional(),
+  defaultDock: z.enum(['left', 'right']).default('right'),
+  order: z.number().int().min(-1000).max(1000).default(0),
+  action: pluginSlotActionSchema.optional(),
+}).strict();
+
+/** Slot 12: Compact widget card rendered in the left sidebar (top or bottom dock). */
+export const pluginSidebarWidgetSlotSchema = /* @__PURE__ */ z.object({
+  slot: z.literal('sidebar-widget'),
+  pluginId: z.string().min(1),
+  id: z.string().regex(/^[a-z0-9][a-z0-9:-]{0,63}$/),
+  icon: z.string().min(1).max(64).optional(),
+  title: pluginLocalizedTextSchema,
+  body: pluginLocalizedTextSchema.optional(),
+  badgeText: z.string().max(24).optional(),
+  tone: z.enum(['neutral', 'accent', 'warning']).default('neutral'),
+  panelId: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/).optional(),
+  defaultDock: z.enum(['top', 'bottom']).default('bottom'),
+  order: z.number().int().min(-1000).max(1000).default(0),
+  action: pluginSlotActionSchema.optional(),
+}).strict();
+
+/** Slot 13: Ambient decoration strip/banner mounted inside the conversation workspace. */
+export const pluginConversationDecorationSlotSchema = /* @__PURE__ */ z.object({
+  slot: z.literal('conversation-decoration'),
+  pluginId: z.string().min(1),
+  id: z.string().regex(/^[a-z0-9][a-z0-9:-]{0,63}$/),
+  icon: z.string().min(1).max(64).optional(),
+  title: pluginLocalizedTextSchema.optional(),
+  text: pluginLocalizedTextSchema.optional(),
+  badgeText: z.string().max(32).optional(),
+  tone: z.enum(['neutral', 'accent', 'warning']).default('neutral'),
+  panelId: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/).optional(),
+  defaultDock: z.enum(['top', 'bottom']).default('top'),
+  order: z.number().int().min(-1000).max(1000).default(0),
+  action: pluginSlotActionSchema.optional(),
+}).strict();
+
+/** Slot 14: Lightweight footer badge/chip rendered beneath individual messages. */
+export const pluginMessageFooterSlotSchema = /* @__PURE__ */ z.object({
+  slot: z.literal('message-footer'),
+  pluginId: z.string().min(1),
+  id: z.string().regex(/^[a-z0-9][a-z0-9:-]{0,63}$/),
+  icon: z.string().min(1).max(64).optional(),
+  label: pluginLocalizedTextSchema,
+  badgeText: z.string().max(24).optional(),
+  tone: z.enum(['neutral', 'accent', 'warning']).default('neutral'),
+  appliesToRoles: z.array(z.enum(['user', 'assistant'])).min(1).default(['assistant']),
+  panelId: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/).optional(),
+  order: z.number().int().min(-1000).max(1000).default(0),
+  action: pluginSlotActionSchema.optional(),
+}).strict();
+
 /** Discriminated union of all declarative GUI extension slots (E12). */
 export const pluginGuiSlotContributionSchema = /* @__PURE__ */ z.discriminatedUnion('slot', [
   pluginComposerToolbarSlotSchema,
@@ -155,6 +233,11 @@ export const pluginGuiSlotContributionSchema = /* @__PURE__ */ z.discriminatedUn
   pluginToolCardRendererSlotSchema,
   pluginSandboxedPanelSlotSchema,
   pluginRailItemSlotSchema,
+  pluginEmptyStateHeroSlotSchema,
+  pluginHeaderAccessorySlotSchema,
+  pluginSidebarWidgetSlotSchema,
+  pluginConversationDecorationSlotSchema,
+  pluginMessageFooterSlotSchema,
 ]);
 export type PluginGuiSlotContribution = z.infer<typeof pluginGuiSlotContributionSchema>;
 
@@ -168,6 +251,11 @@ export const pluginGuiSlotDeclarationSchema = /* @__PURE__ */ z.discriminatedUni
   pluginToolCardRendererSlotSchema.extend({ pluginId: z.string().min(1).optional() }).strict(),
   pluginSandboxedPanelSlotSchema.extend({ pluginId: z.string().min(1).optional() }).strict(),
   pluginRailItemSlotSchema.extend({ pluginId: z.string().min(1).optional() }).strict(),
+  pluginEmptyStateHeroSlotSchema.extend({ pluginId: z.string().min(1).optional() }).strict(),
+  pluginHeaderAccessorySlotSchema.extend({ pluginId: z.string().min(1).optional() }).strict(),
+  pluginSidebarWidgetSlotSchema.extend({ pluginId: z.string().min(1).optional() }).strict(),
+  pluginConversationDecorationSlotSchema.extend({ pluginId: z.string().min(1).optional() }).strict(),
+  pluginMessageFooterSlotSchema.extend({ pluginId: z.string().min(1).optional() }).strict(),
 ]);
 export type PluginGuiSlotDeclaration = z.infer<typeof pluginGuiSlotDeclarationSchema>;
 

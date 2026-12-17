@@ -626,7 +626,7 @@ export function SettingsPage({ onToggleSidebar }: { onToggleSidebar: () => void 
           </button>
         ) : null}
       </header>
-      <main className="flex min-h-0 flex-1 border-t border-hairline">
+      <main data-kiki-part="settings" className="flex min-h-0 flex-1 border-t border-hairline">
         <div className="hidden shrink-0 border-r border-hairline lg:block"><SettingsNav active={active} activeTab={currentTab} searchFocusToken={searchFocusToken} onNavigate={guardedNavigate} onSearchHit={onSearchHit} navTree={navTree} remoteNotice={remoteSpaceNotice} /></div>
         {settingsIndex ? (
           // The narrow list marks no leaf as current (nothing is open yet), and

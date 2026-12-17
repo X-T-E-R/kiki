@@ -115,6 +115,14 @@ export function shelveCatalog(
   return shelves;
 }
 
+export function isAppearancePluginEntry(entry: PluginMarketplaceEntry): boolean {
+  if (entry.category?.toLowerCase() === 'appearance' || entry.group?.toLowerCase() === 'appearance') {
+    return true;
+  }
+  const keywords = (entry.keywords ?? []).map((kw) => kw.toLowerCase());
+  return keywords.some((kw) => kw === 'appearance' || kw === 'theme' || kw === 'skin' || kw === 'css');
+}
+
 export function catalogMatches(entry: PluginMarketplaceEntry, rawQuery: string): boolean {
   const query = rawQuery.trim().toLowerCase();
   if (query === '') return true;

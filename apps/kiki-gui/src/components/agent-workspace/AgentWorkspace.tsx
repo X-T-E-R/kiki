@@ -91,6 +91,7 @@ import { Icon } from '../icons';
 import type { ComponentType } from 'react';
 import type { MediaPreviewProvider as OwnedMediaPreviewProvider } from '../mediaPreview';
 import { PreviewToggleButton } from '../PreviewToggleButton';
+import { HeaderAccessorySlots } from '../plugins/WorkbenchPluginSlots';
 import { ActiveDraftKeyProvider } from '../mediaParts';
 import { MediaPreviewContext, useMediaPreview, type MediaPreviewApi } from '../mediaPreviewContext';
 import { SubmissionRecovery } from '../SubmissionRecovery';
@@ -471,10 +472,13 @@ export function WorkspaceHeader({
   return (
     <header
       ref={headerRef}
+      data-kiki-part="header"
       className="@container/center h-12 w-full min-w-0 shrink-0 border-b border-hairline/70 bg-paper"
     >
       <div className="flex h-full w-full min-w-0 items-center gap-1 pr-2 pl-3 @[480px]/center:gap-1.5 @[480px]/center:pr-2.5 @[480px]/center:pl-4 @[600px]/center:pl-5">
+        <HeaderAccessorySlots dock="left" />
         {children}
+        <HeaderAccessorySlots dock="right" />
       </div>
     </header>
   );

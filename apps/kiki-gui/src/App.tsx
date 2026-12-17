@@ -51,6 +51,7 @@ import { ConversationShell } from './components/ConversationShell';
 import { lazyPage, PageLoadBoundary } from './components/LazyPage';
 import { PageHeader } from './components/PageChrome';
 import { RestartBanner } from './components/RestartBanner';
+import { SafeAppearanceBanner } from './components/SafeAppearanceBanner';
 import { SessionRouteView, type SidebarBadge } from './components/SessionView';
 import { SpaceViewMemory, SpaceViewState } from './components/SpaceViewState';
 import { readSpaceViewRoute } from './lib/spaceViewState';
@@ -99,7 +100,9 @@ import {
 import { useLayoutPreferences, useMediaQuery, usePhoneMode, useVisualViewportHeightVar } from './lib/layoutHooks';
 import { useHostBackBridge, useLayerHistory } from './lib/layerHistory';
 import { setBackdropDrawerClosed } from './lib/skins/backdrop';
+import { installSafeAppearanceShortcut } from './lib/skins/safeMode';
 import { useAppearancePacks } from './lib/skins/useAppearancePacks';
+import { usePluginAppearances } from './lib/skins/usePluginAppearances';
 import { afterPaint } from './lib/afterPaint';
 import { useUserSkins } from './lib/skins/useUserSkins';
 import { useSpacePreferencesFrame } from './lib/spacePreferences';
@@ -357,6 +360,8 @@ function ShellAppearanceSync() {
   useSpacePreferencesFrame(spaceSettingsTargetOf(client, meta));
   useUserSkins();
   useAppearancePacks();
+  usePluginAppearances();
+  useEffect(() => installSafeAppearanceShortcut(), []);
   return null;
 }
 
@@ -1611,9 +1616,10 @@ function NormalApp() {
   );
 
   const stageNode = (
-    <div className={`app-stage ${desktopRailActive && !desktopSessionPanelOpen ? '!pl-[var(--kiki-stage-gap)]' : ''}`}>
+    <div data-kiki-part="stage" className={`app-stage ${desktopRailActive && !desktopSessionPanelOpen ? '!pl-[var(--kiki-stage-gap)]' : ''}`}>
       <ShellAppearanceSync />
       {backgroundReady ? <ShellCatalogSync /> : null}
+      <SafeAppearanceBanner />
       {!isSettingsRoute ? (
         <AppConnectionBanner wsStatus={wsStatus} suppressInitialConnecting={wsBannerSuppressed} recovery={recovery} onReconnect={() => { if (nudge !== undefined) nudge(); else socket.nudge(); }} onOpenConnectionSettings={() => { void navigate(recovery?.failure?.kind === 'identity' ? '/settings/spaces' : '/settings/connection'); }} />
       ) : null}

@@ -116,15 +116,22 @@ export function normalizeLook(raw: unknown): Required<BackgroundLook> {
 function normalizeMediaRef(raw: unknown): BackgroundMediaRef | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const source = raw as Record<string, unknown>;
-  // `local-<stamp>` for media on this device, `pack:<id>/<file>` for pack media.
-  if (typeof source['id'] !== 'string' || !/^(?:local-[\w-]{1,80}|pack:[a-z0-9][a-z0-9-]{0,63}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99})$/.test(source['id'])) return null;
+  // `local-<stamp>` for device media, `pack:<id>/<file>` for packs, `plugin-asset:<plugin>/<path>` for appearance plugins.
+  const id = source['id'];
+  if (
+    typeof id !== 'string'
+    || id.includes('..')
+    || !/^(?:local-[\w-]{1,80}|pack:[a-z0-9][a-z0-9-]{0,63}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}|plugin-asset:[a-z0-9][a-z0-9._-]{0,63}\/[A-Za-z0-9][A-Za-z0-9./_-]{0,199})$/.test(id)
+  ) {
+    return null;
+  }
   if (source['kind'] !== 'image' && source['kind'] !== 'video') return null;
   if (typeof source['mime'] !== 'string' || !/^(image|video)\/[\w.+-]+$/.test(source['mime'])) return null;
   return {
-    id: source['id'],
+    id,
     kind: source['kind'],
     mime: source['mime'],
-    name: typeof source['name'] === 'string' ? source['name'].slice(0, 200) : source['id'],
+    name: typeof source['name'] === 'string' ? source['name'].slice(0, 200) : id,
     bytes: clampNumber(source['bytes'], 0, Number.MAX_SAFE_INTEGER, 0),
   };
 }
@@ -150,7 +157,7 @@ export function normalizeSlot(raw: unknown): BackgroundSlot | null {
     poster,
     interval: clampNumber(source['interval'], 0, 3600, 0),
     look: normalizeLook(source['look']),
-    packId: typeof source['packId'] === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(source['packId']) ? source['packId'] : undefined,
+    packId: typeof source['packId'] === 'string' && /^(?:[a-z0-9][a-z0-9-]{0,63}|plugin:[a-z0-9][a-z0-9._-]{0,63})$/.test(source['packId']) ? source['packId'] : undefined,
     sample: normalizeSample(source['sample']),
   };
 }
@@ -215,7 +222,9 @@ function portableSlot(slot: BackgroundSlot | null): SpacePreferenceValues['backg
 
 function slotIsPortable(slot: BackgroundSlot | null): boolean {
   if (slot === null) return true;
-  return [...slot.media, ...(slot.poster === undefined ? [] : [slot.poster])].every((ref) => ref.id.startsWith('pack:'));
+  return [...slot.media, ...(slot.poster === undefined ? [] : [slot.poster])].every(
+    (ref) => ref.id.startsWith('pack:') || ref.id.startsWith('plugin-asset:'),
+  );
 }
 
 /**
@@ -296,8 +305,31 @@ export function writeBackgroundPrefs(next: Omit<BackgroundPrefs, 'assist'> & { r
   persistBackgroundPrefs(normalized);
 }
 
+let undoProtectedMediaIds = new Set<string>();
+
+/** Keep local media ids referenced by an in-memory Undo snapshot from being pruned. */
+export function setUndoProtectedMediaIds(ids: Iterable<string>): void {
+  undoProtectedMediaIds = new Set(ids);
+}
+
+export function localMediaIdsOf(prefs: BackgroundPrefs | undefined): readonly string[] {
+  return [...localIdsOf(prefs)];
+}
+
+export function backgroundToSpaceValue(
+  prefs: BackgroundPrefs,
+): SpacePreferenceValues['background'] | null {
+  if (!slotIsPortable(prefs.light) || !slotIsPortable(prefs.dark)) return null;
+  return {
+    light: portableSlot(prefs.light),
+    dark: portableSlot(prefs.dark),
+    linked: prefs.linked,
+    assist: prefs.assist,
+  };
+}
+
 function collectLocalMediaIdsAcrossSpaces(currentNormalized: BackgroundPrefs): Set<string> {
-  const keep = new Set<string>();
+  const keep = new Set<string>(undoProtectedMediaIds);
   const addFrom = (prefs: BackgroundPrefs | null | undefined) => {
     if (!prefs) return;
     for (const ref of prefs.light?.media ?? []) {

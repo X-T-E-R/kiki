@@ -22,7 +22,7 @@
  */
 
 import { objectPositionOf, readableSurfaceAlpha, sampleLuminance, type BackgroundMediaRef, type BackgroundSlot, type MediaSample } from './background';
-import { THUMBNAIL_EDGE, backdropEdge, displayBlob } from './displayMedia';
+import { THUMBNAIL_EDGE, backdropEdge, displayBlob, invalidateDisplayMedia } from './displayMedia';
 import { getMedia } from './mediaStore';
 import { isPhoneMode, PHONE_QUERY } from '../layoutHooks';
 import { KIKI_ZOOM_CHANGE_EVENT, unzoomedRect } from '../uiZoom';
@@ -198,7 +198,7 @@ function revoke(): void {
  */
 async function urlFor(ref: BackgroundMediaRef, resolve: MediaResolver, owned: string[], original = false): Promise<string | null> {
   const blob = ref.kind === 'image' && !original
-    ? await displayBlob(ref.id, backdropEdge(), () => resolve(ref))
+    ? await displayBlob(ref.id, backdropEdge(), () => resolve(ref), resolverScope)
     : await resolve(ref);
   if (blob === null) return null;
   const url = URL.createObjectURL(blob);
@@ -213,7 +213,7 @@ async function urlFor(ref: BackgroundMediaRef, resolve: MediaResolver, owned: st
  */
 async function sampleImage(ref: BackgroundMediaRef): Promise<void> {
   if (samples.has(ref.id) || typeof createImageBitmap !== 'function') return;
-  const blob = await displayBlob(ref.id, THUMBNAIL_EDGE, () => resolver(ref));
+  const blob = await displayBlob(ref.id, THUMBNAIL_EDGE, () => resolver(ref), resolverScope);
   if (blob === null) return;
   try {
     const bitmap = await createImageBitmap(blob, { resizeWidth: 48, resizeHeight: 32, resizeQuality: 'low' });
@@ -228,15 +228,21 @@ async function sampleImage(ref: BackgroundMediaRef): Promise<void> {
 export type MediaResolver = (ref: BackgroundMediaRef) => Promise<Blob | null>;
 
 let resolver: MediaResolver = (ref) => getMedia(ref.id);
+let resolverScope = '';
 
-export function setBackdropMediaResolver(next: MediaResolver): void {
-  // Every settings mount re-announces the same resolver; nothing changed.
-  if (next === resolver) return;
+export function setBackdropMediaResolver(next: MediaResolver, scopeKey = ''): void {
+  const scopeChanged = scopeKey !== resolverScope;
+  if (next === resolver && !scopeChanged) return;
+  const previousScope = resolverScope;
   resolver = next;
-  // The resolver arrives with the connection; a pack slot restored from
-  // storage on boot had nothing to fetch its media with until now. A load
-  // still running on the old resolver is abandoned for one on the new.
-  if (activeSlot !== null && current.element === null) {
+  resolverScope = scopeKey;
+  if (scopeChanged) {
+    for (const id of samples.keys()) {
+      if (id.startsWith('pack:') || id.startsWith('plugin-asset:')) samples.delete(id);
+    }
+    if (previousScope !== '') invalidateDisplayMedia(`${previousScope}|`);
+  }
+  if (activeSlot !== null && (current.element === null || scopeChanged)) {
     inflight = null;
     void mountMedia(activeSlot, slideIndex, generation);
   }
@@ -271,7 +277,8 @@ function styleMedia(element: HTMLElement, slot: BackgroundSlot, tile: string | n
 async function mountMedia(slot: BackgroundSlot, index: number, run: number): Promise<void> {
   const { media: host } = ensureLayer();
   const ref = slot.media[index % slot.media.length]!;
-  const key = `${slot.packId ?? ''}|${ref.id}|${slot.look.fit}`;
+  const isRemoteMedia = ref.id.startsWith('pack:') || ref.id.startsWith('plugin-asset:');
+  const key = `${isRemoteMedia ? resolverScope : ''}|${slot.packId ?? ''}|${ref.id}|${slot.look.fit}`;
   if (current.key === key && current.element !== null) {
     styleMedia(current.element, slot, current.element instanceof HTMLDivElement ? current.urls[0] ?? null : null);
     syncPlayback();
@@ -298,8 +305,7 @@ async function mountMedia(slot: BackgroundSlot, index: number, run: number): Pro
   inflight = null;
   const latest = activeSlot ?? slot;
   if (url === null) {
-    revoke();
-    host.replaceChildren();
+    clearBackdrop();
     setStatus({ missing: true });
     return;
   }

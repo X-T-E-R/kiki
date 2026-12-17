@@ -8,6 +8,7 @@
  */
 
 import { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 
 import { errorText } from '@kiki/session-core/i18n';
@@ -79,6 +80,7 @@ export function PluginDetail({
 }) {
   const { client, scopeId } = useConnection();
   const { t, locale } = useI18n();
+  const navigate = useNavigate();
   const invalidate = useInvalidatePlugins();
   const installed = subject.installed;
   // Which importers the host offers for this plugin. Read from the import
@@ -113,6 +115,10 @@ export function PluginDetail({
   const [deleteData, setDeleteData] = useState(false);
 
   const manifest = info?.manifest as Readonly<Record<string, unknown>> | undefined;
+  const kikiExt = (manifest?.['kiki'] ?? manifest?.['x-kiki']) as Readonly<Record<string, unknown>> | undefined;
+  const hasAppearanceContributions =
+    skins.skins.length > 0
+    || (Array.isArray(kikiExt?.['appearances']) && kikiExt['appearances'].length > 0);
   const contributions = pluginContributions(subject.id, manifest, {
     skillCount: installed?.skillCount,
     hookCount: installed?.hookCount,
@@ -133,8 +139,8 @@ export function PluginDetail({
     try {
       await action();
       await invalidate();
-    } catch (failure) {
-      setError(errorText(locale, failure));
+    } catch (error) {
+      setError(errorText(locale, error));
     } finally {
       setBusy(null);
     }
@@ -235,6 +241,19 @@ export function PluginDetail({
               here: this page describes what the plugin contributes and what it
               needs, and the settings page is where its own form lives. One
               place to edit, whichever surface the reader came from. */}
+          {installed !== undefined && installed.enabled && hasAppearanceContributions ? (
+            <section data-plugin-detail-appearance>
+              <button
+                type="button"
+                className={`${QUIET_BUTTON} -ml-3`}
+                data-plugin-open-appearance={subject.id}
+                onClick={() => { void navigate('/settings/appearance'); }}
+              >
+                <Icon name="chevron" size={14} className="text-ink-faint" />
+                {t('cap.detail.openAppearance')}
+              </button>
+            </section>
+          ) : null}
           {installed !== undefined ? (
             <section data-plugin-detail-settings>
               <button

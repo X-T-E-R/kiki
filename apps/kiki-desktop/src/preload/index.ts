@@ -318,4 +318,7 @@ const bridge: ElectronBridge = {
   },
 };
 
+if (process.env['KIKI_SAFE_APPEARANCE'] === '1') {
+  contextBridge.exposeInMainWorld('__KIKI_SAFE_APPEARANCE__', true);
+}
 contextBridge.exposeInMainWorld('__KIKI_ELECTRON__', bridge);

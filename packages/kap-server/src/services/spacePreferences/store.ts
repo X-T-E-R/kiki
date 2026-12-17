@@ -76,13 +76,16 @@ function inherit(home: string) {
 function preferenceDomain(key: string): SpaceDomain { return ['theme', 'skin', 'tweaks', 'background', 'proseFont'].includes(key) ? 'appearance' : 'config'; }
 function preferenceDependencies(key: string, value: unknown): string[] {
   if (key === 'skin' && object(value) && typeof value['id'] === 'string') {
-    if (value['source'] === 'pack') return [`resource:appearance:themes/${value['id']}`];
+    if (value['source'] === 'pack') return value['id'].includes(':') ? [`resource:plugins:${value['id'].split(':')[0]}`] : [`resource:appearance:themes/${value['id']}`];
     if (value['source'] === 'user') return value['id'].includes(':') ? [`resource:plugins:${value['id'].split(':')[0]}`] : [`resource:appearance:themes/${value['id']}.json`];
   }
   if (key === 'background' && object(value)) {
     const result = new Set<string>();
     for (const slot of [value['light'], value['dark']]) if (object(slot)) for (const media of [...(Array.isArray(slot['media']) ? slot['media'] : []), slot['poster']]) {
-      if (object(media) && typeof media['id'] === 'string' && media['id'].startsWith('pack:')) result.add(`resource:appearance:themes/${media['id'].slice(5).split('/')[0]}`);
+      if (object(media) && typeof media['id'] === 'string') {
+        if (media['id'].startsWith('pack:')) result.add(`resource:appearance:themes/${media['id'].slice(5).split('/')[0]}`);
+        else if (media['id'].startsWith('plugin-asset:')) result.add(`resource:plugins:${media['id'].slice('plugin-asset:'.length).split('/')[0]}`);
+      }
     }
     return [...result];
   }

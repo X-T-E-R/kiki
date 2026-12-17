@@ -174,7 +174,7 @@ describe('server-v2 appearance pack routes', () => {
 
   it('installs the shipped example pack from docs/examples unchanged', async () => {
     const dir = join(__dirname, '..', '..', '..', 'docs', 'examples', 'appearance-packs', 'dusk-harbor');
-    const names = (await readdir(dir)).sort();
+    const names = (await readdir(dir)).toSorted();
     const zip = buildStoredZip(await Promise.all(names.map(async (name) => ({ name, data: await readFile(join(dir, name)) }))));
     const result = await install(zip);
     expect(result.code, result.msg).toBe(0);
@@ -294,7 +294,7 @@ describe('remote background import policy', () => {
       const singleResult = await new Promise<{ address: string; family: number | undefined }>((resolve, reject) => {
         observedLookups[0]!('localhost', { family: 4 }, (err, address, family) => {
           if (err !== null) reject(err);
-          else resolve({ address: String(address), family });
+          else resolve({ address: typeof address === 'string' ? address : '', family });
         });
       });
       expect(singleResult).toEqual({ address: '93.184.216.34', family: 4 });
@@ -374,11 +374,115 @@ describe('appearance pack space inheritance', () => {
       const afterwards = (await call({ method: 'GET', url: '/api/appearance/packs' })).json() as { data: ListAppearancePacksResponse };
       expect(afterwards.data.items.map((item) => item.id)).toEqual(['fixture-dusk']);
       expect(afterwards.data.items[0]?.name).toBe('Fixture Dusk');
+      expect(afterwards.data.items[0]?.revision).toMatch(/^[a-f0-9]{16}$/);
       expect(await readdir(spaceThemes)).toEqual([]);
     } finally {
       await space.close();
       await rm(baseHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       await rm(spaceHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+
+  it('lists enabled plugin x-kiki.appearances and serves only allowlisted assets', async () => {
+    const pluginHome = await mkdtemp(join(tmpdir(), 'kiki-plugin-appearance-'));
+    const pluginSrc = join(pluginHome, 'src-glass-pack');
+    await mkdir(join(pluginSrc, 'assets'), { recursive: true });
+    await writeFile(
+      join(pluginSrc, 'assets', 'skin.json'),
+      JSON.stringify({
+        kind: 'kiki-skin',
+        version: 1,
+        name: 'Glass Skin',
+        variants: { dark: { colors: { accent: '#38bdf8' } } },
+      }),
+    );
+    await writeFile(join(pluginSrc, 'assets', 'extra.css'), ':root { --kiki-glass: 1; }');
+    await writeFile(join(pluginSrc, 'assets', 'secret.txt'), 'not-declared');
+    await writeFile(
+      join(pluginSrc, 'kimi.plugin.json'),
+      JSON.stringify({
+        name: 'glass-pack',
+        version: '1.0.0',
+        'x-kiki': {
+          engines: { kiki: '>=0.1.0' },
+          appearances: [
+            {
+              schemaVersion: 1,
+              id: 'aurora-glass',
+              name: 'Aurora Glass',
+              theme: './assets/skin.json',
+              css: ['./assets/extra.css'],
+              codeTheme: { light: 'github-light', dark: 'tokyo-night' },
+              settings: [
+                {
+                  key: 'blur',
+                  title: 'Blur',
+                  type: 'number',
+                  format: 'range',
+                  minimum: 0,
+                  maximum: 24,
+                  default: 12,
+                  unit: 'px',
+                  cssVar: '--kiki-blur',
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+
+    const server = await startServer({ hostIdentity: TEST_HOST_IDENTITY, host: '127.0.0.1', port: 0, homeDir: pluginHome, logLevel: 'silent' });
+    try {
+      const app = server.app as unknown as { inject: (value: unknown) => Promise<InjectResponse> };
+      const call = (req: { method: string; url: string; payload?: unknown; headers?: Record<string, string> }): Promise<InjectResponse> =>
+        app.inject({ ...req, headers: { ...req.headers, authorization: `Bearer ${server.localOwnerToken}` } });
+
+      const preview = (await call({ method: 'POST', url: '/api/plugins:preview', payload: { source: pluginSrc } })).json() as {
+        code: number;
+        data: { fingerprint: string; consentRequired: boolean };
+      };
+      expect(preview.code).toBe(0);
+      expect(preview.data.consentRequired).toBe(false);
+
+      const installed = (await call({
+        method: 'POST',
+        url: '/api/plugins',
+        payload: { source: pluginSrc, fingerprint: preview.data.fingerprint, consent: false, defaultEnabled: true },
+      })).json() as { code: number };
+      expect(installed.code).toBe(0);
+
+      const listed = (await call({ method: 'GET', url: '/api/appearance/plugins' })).json() as {
+        code: number;
+        data: { items: Array<{ id: string; cssAssets: string[]; codeTheme?: { dark?: string }; settings: Array<{ key: string }> }> };
+      };
+      expect(listed.code).toBe(0);
+      expect(listed.data.items).toHaveLength(1);
+      expect(listed.data.items[0]?.id).toBe('glass-pack:aurora-glass');
+      expect(listed.data.items[0]?.cssAssets).toEqual(['assets/extra.css']);
+      expect(listed.data.items[0]?.codeTheme?.dark).toBe('tokyo-night');
+      expect(listed.data.items[0]?.settings[0]?.key).toBe('blur');
+
+      const cssAsset = await call({ method: 'GET', url: '/api/appearance/plugins/glass-pack/assets/assets/extra.css' });
+      expect(cssAsset.statusCode).toBe(200);
+      expect(cssAsset.rawPayload.toString('utf-8')).toContain('--kiki-glass: 1');
+
+      const undeclared = await call({ method: 'GET', url: '/api/appearance/plugins/glass-pack/assets/assets/secret.txt' });
+      expect(undeclared.statusCode).toBe(404);
+
+      const disabled = (await call({ method: 'POST', url: '/api/plugins/glass-pack:disable' })).json() as { code: number };
+      expect(disabled.code).toBe(0);
+
+      const afterDisable = (await call({ method: 'GET', url: '/api/appearance/plugins' })).json() as {
+        code: number;
+        data: { items: unknown[] };
+      };
+      expect(afterDisable.data.items).toEqual([]);
+      const blockedAsset = await call({ method: 'GET', url: '/api/appearance/plugins/glass-pack/assets/assets/extra.css' });
+      expect(blockedAsset.statusCode).toBe(404);
+    } finally {
+      await server.close();
+      await rm(pluginHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });

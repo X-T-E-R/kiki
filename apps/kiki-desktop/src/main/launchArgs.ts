@@ -11,6 +11,7 @@ export interface ParsedLaunchArgs {
   readonly startAutostart: boolean;
   readonly startInBackground: boolean;
   readonly startWindowless: boolean;
+  readonly safeMode: boolean;
   readonly home?: string;
   readonly preset?: string;
   readonly remoteConnection?: string;
@@ -38,6 +39,8 @@ export function parseLaunchArgs(rawArgv: readonly string[]): ParsedLaunchArgs {
       background: { type: 'boolean' },
       tray: { type: 'boolean' },
       minimized: { type: 'boolean' },
+      'safe-mode': { type: 'boolean' },
+      'safe-appearance': { type: 'boolean' },
       home: { type: 'string', multiple: true },
       preset: { type: 'string', multiple: true },
       'remote-connection': { type: 'string', multiple: true },
@@ -85,6 +88,8 @@ export function parseLaunchArgs(rawArgv: readonly string[]): ParsedLaunchArgs {
 
   const startTrayOnly = parsed.values['tray-only'] === true;
   const startAutostart = parsed.values.autostart === true;
+  const safeMode =
+    parsed.values['safe-mode'] === true || parsed.values['safe-appearance'] === true;
   const startInBackground =
     startTrayOnly ||
     startAutostart ||
@@ -97,6 +102,7 @@ export function parseLaunchArgs(rawArgv: readonly string[]): ParsedLaunchArgs {
     startAutostart,
     startInBackground,
     startWindowless: startTrayOnly || startAutostart,
+    safeMode,
     home,
     preset,
     remoteConnection,
