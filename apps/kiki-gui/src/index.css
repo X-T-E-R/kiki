@@ -2345,6 +2345,11 @@ div:has(> [data-mobile-composer-dock]) [data-transcript-scroll] {
   margin: 0;
   padding: 0;
   gap: 0;
+  /* Streamdown inlines content-visibility: auto; contain-intrinsic-size: auto 200px,
+     which collapses off-screen overscan code blocks to 200px after async highlighting
+     and causes height jumps as rows cross the viewport boundary. */
+  content-visibility: visible !important;
+  contain-intrinsic-size: auto !important;
 }
 /* kiki draws the header/actions itself — suppress Streamdown's. */
 .kiki-cb [data-streamdown='code-block-header'],
@@ -2371,6 +2376,16 @@ div:has(> [data-mobile-composer-dock]) [data-transcript-scroll] {
   background: transparent;
   border-radius: 0;
   padding: 10px 14px;
+  /* Outer .kiki-cb-body owns horizontal scrolling; keeping inner body visible
+     and matching font/line-height on line-number pseudos prevents a height jump
+     when async Shiki highlighting replaces the plain <pre> after paint. */
+  overflow-x: visible;
+  font-size: var(--kiki-code-font-size, 12.5px);
+  line-height: 1.55;
+}
+.kiki-cb [data-streamdown='code-block-body'] code > span::before {
+  font-size: inherit;
+  line-height: inherit;
 }
 /* github-light token colors arrive as --shiki-light CSS vars; the dark slot
  * exists only because the plugin requires two themes — never shown. */

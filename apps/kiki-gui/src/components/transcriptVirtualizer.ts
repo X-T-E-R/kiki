@@ -79,7 +79,6 @@ const PROSE_ANCHOR_SELECTOR = '.kiki-md p, .kiki-md pre, .kiki-md li, .kiki-md h
 
 const activeScrollUntil = new WeakMap<HTMLElement, number>();
 const provisionalRowKeys = new WeakMap<TranscriptVirtualizer, Set<VirtualItem['key']>>();
-const batchedDistanceFromEnd = new WeakMap<TranscriptVirtualizer, number>();
 
 function markTranscriptScrolling(scroll: HTMLElement | null): void {
   if (scroll !== null) activeScrollUntil.set(scroll, performance.now() + 160);
@@ -154,16 +153,30 @@ export function measureTranscriptRow(
       const cached = instance.itemSizeCache.get(rawKey);
       if (cached !== undefined && cached > 0) return cached;
       if (hasLiveResizeObserver(instance, element)) {
-        // Defer initial row measurement to TanStack's native ResizeObserver so
-        // React's ref-mount loop avoids N interleaved synchronous layout passes.
+        // Defer initial row measurement to `reconcileMountedRows` (single batched
+        // pre-paint layout read in `useLayoutEffect`) or TanStack's native
+        // ResizeObserver so React's ref-mount loop avoids N interleaved layouts.
         getProvisionalSet(instance).add(rawKey);
         return instance.options.estimateSize(index);
       }
-    } else {
-      provisionalRowKeys.get(instance)?.delete(rawKey);
     }
   }
   const size = readRowHeight(element, entry);
+  if (entry !== undefined && index >= 0 && index < instance.options.count && size > 0) {
+    const rawKey = instance.options.getItemKey(index);
+    const cached = instance.itemSizeCache.get(rawKey);
+    const baseline = cached ?? instance.measurementsCache?.[index]?.size ?? instance.options.estimateSize(index);
+    // Keep `rawKey` marked provisional until `shouldAdjustScrollPositionOnItemSizeChange`
+    // consumes `firstMeasure`; when the measured height already matches the model
+    // estimate (`delta === 0`), TanStack's `resizeItem` skips both the predicate
+    // and `itemSizeCache.set`, so commit the measured height and clear provisional here.
+    if (Math.abs(baseline - size) <= 0.5) {
+      if (cached === undefined) {
+        instance.itemSizeCache.set(rawKey, size);
+      }
+      provisionalRowKeys.get(instance)?.delete(rawKey);
+    }
+  }
   if (size > 0) return size;
   const key = index >= 0 && index < instance.options.count ? instance.options.getItemKey(index) : undefined;
   return (key === undefined ? undefined : instance.itemSizeCache.get(key)) ?? size;
@@ -599,6 +612,47 @@ export function installTranscriptAnchoring(
     }
   };
 
+  const beginWidthReflowFreeze = () => {
+    if (
+      disposed ||
+      stick.isFollowing() ||
+      scroll === null ||
+      !scroll.isConnected ||
+      scroll.clientHeight <= 0 ||
+      (options?.isEnabled !== undefined && !options.isEnabled())
+    ) {
+      return;
+    }
+    if (anchor === undefined) captureProseAnchor();
+    if (anchor === undefined) return;
+    cancelWidthReflowFreeze();
+    const freeze = {
+      intentId: viewport?.getIntentId() ?? 0,
+      startedAt: Date.now(),
+      settledFrames: 0,
+      rafId: undefined,
+    };
+    widthReflowFreeze = freeze;
+    reconcileWidthReflowAnchor();
+    if (widthReflowFreeze === freeze) {
+      scheduleWidthReflowFrame(freeze);
+    }
+  };
+
+  let lastObservedWidth = scroll?.clientWidth ?? 0;
+  const ownerWindow = scroll?.ownerDocument.defaultView ?? null;
+  const handleWindowResize = () => {
+    if (disposed || scroll === null || !scroll.isConnected || scroll.clientHeight <= 0) return;
+    const nextWidth = scroll.clientWidth;
+    if (nextWidth <= 0) return;
+    const widthChanged = lastObservedWidth > 0 && Math.abs(nextWidth - lastObservedWidth) > 0.5;
+    lastObservedWidth = nextWidth;
+    if (widthChanged) {
+      beginWidthReflowFreeze();
+    }
+  };
+  ownerWindow?.addEventListener('resize', handleWindowResize, { passive: true });
+
   const unsubNav = viewport?.subscribe(handleNavigation);
   const unsubFollowReleased = viewport?.onFollowReleased(() => {
     if (disposed) return;
@@ -607,23 +661,10 @@ export function installTranscriptAnchoring(
   });
   const unsubResize = viewport?.subscribeResize((resize) => {
     if (disposed) return;
+    if (resize.nextWidth > 0) lastObservedWidth = resize.nextWidth;
     const widthChanged = Math.abs(resize.nextWidth - resize.prevWidth) > 0.5;
-    if (widthChanged && !stick.isFollowing() && (options?.isEnabled === undefined || options.isEnabled())) {
-      if (anchor === undefined) captureProseAnchor();
-      if (anchor !== undefined) {
-        cancelWidthReflowFreeze();
-        const freeze = {
-          intentId: viewport.getIntentId(),
-          startedAt: Date.now(),
-          settledFrames: 0,
-          rafId: undefined,
-        };
-        widthReflowFreeze = freeze;
-        reconcileWidthReflowAnchor();
-        if (widthReflowFreeze === freeze) {
-          scheduleWidthReflowFrame(freeze);
-        }
-      }
+    if (widthChanged) {
+      beginWidthReflowFreeze();
     }
     if (!ownsViewport) return;
     if (resize.movedManually) {
@@ -648,22 +689,21 @@ export function installTranscriptAnchoring(
 
   const previousShouldAdjust = instance.shouldAdjustScrollPositionOnItemSizeChange;
   instance.shouldAdjustScrollPositionOnItemSizeChange = (item: VirtualItem, delta: number) => {
+    const provisional = provisionalRowKeys.get(instance);
+    const isProvisional = provisional?.has(item.key) ?? false;
+    if (isProvisional) provisional?.delete(item.key);
     if (disposed) return false;
     if (options?.isEnabled !== undefined && !options.isEnabled()) return false;
-    const element = instance.scrollElement;
     const scrollOffset = (instance.scrollOffset ?? 0) + instance.scrollAdjustments;
-    const cachedDist = batchedDistanceFromEnd.get(instance);
     const following = stick.isFollowing();
     if (widthReflowFreeze !== undefined && !following && anchor !== undefined) {
       return false;
     }
-    const distanceFromEnd = following && element instanceof HTMLElement
-      ? (cachedDist ?? (element.scrollHeight - element.clientHeight - element.scrollTop))
-      : Number.POSITIVE_INFINITY;
+    const distanceFromEnd = following ? 0 : Number.POSITIVE_INFINITY;
     if (shouldCompensateRowResize({
       itemStart: item.start,
       itemSize: item.size,
-      firstMeasure: !instance.itemSizeCache.has(item.key) || (provisionalRowKeys.get(instance)?.has(item.key) ?? false),
+      firstMeasure: !instance.itemSizeCache.has(item.key) || isProvisional,
       scrollOffset,
       distanceFromEnd,
       endThreshold: TRANSCRIPT_END_THRESHOLD,
@@ -750,6 +790,7 @@ export function installTranscriptAnchoring(
       disposed = true;
       cancelAnchorRaf();
       cancelWidthReflowFreeze();
+      ownerWindow?.removeEventListener('resize', handleWindowResize);
       unsubNav?.();
       unsubFollowReleased?.();
       unsubResize?.();
@@ -868,13 +909,29 @@ export function reconcileMountedRows(
   if (scroll instanceof HTMLElement && !scroll.isConnected) return false;
   const liveRo = hasLiveResizeObserver(instance, scroll);
   const provisional = provisionalRowKeys.get(instance);
-  // In real browsers TanStack's native ResizeObserver observes every mounted
-  // row from attach and delivers exact borderBoxSize before first paint, so a
-  // synchronous full-cache getBoundingClientRect() sweep inside useLayoutEffect
-  // only forces a blocking Blink layout inside React's commit microtask.
-  if (subset === undefined && liveRo) return false;
   if (scroll instanceof HTMLElement && scroll.clientHeight === 0) return false;
-  const updates: { index: number; size: number }[] = [];
+  const updates: { index: number; key: VirtualItem['key']; size: number }[] = [];
+  const collectRow = (
+    element: HTMLDivElement,
+    index: number,
+    key: VirtualItem['key'],
+    cached: number | undefined,
+  ) => {
+    const size = readRowHeight(element);
+    if (size <= 0) return;
+    const baseline = cached ?? instance.measurementsCache?.[index]?.size ?? instance.options.estimateSize(index);
+    if (Math.abs(baseline - size) > 0.5) {
+      updates.push({ index, key, size });
+      return;
+    }
+    // TanStack's `resizeItem` skips `itemSizeCache.set` when `delta === 0`;
+    // record exact-estimate measurements directly so steady-state commits never
+    // re-read layout or misclassify later expansions as `firstMeasure: true`.
+    if (cached === undefined) {
+      instance.itemSizeCache.set(key, size);
+    }
+    provisional?.delete(key);
+  };
   if (subset !== undefined) {
     for (const element of subset) {
       if (!element.isConnected) continue;
@@ -883,10 +940,7 @@ export function reconcileMountedRows(
       const key = instance.options.getItemKey(index);
       const domKey = element.dataset['rowKey'];
       if (domKey !== undefined && domKey !== String(key)) continue;
-      const size = readRowHeight(element);
-      provisional?.delete(key);
-      const cached = instance.itemSizeCache.get(key);
-      if (size > 0 && (cached === undefined || Math.abs(cached - size) > 0.5)) updates.push({ index, size });
+      collectRow(element, index, key, instance.itemSizeCache.get(key));
     }
   } else {
     for (const [key, element] of instance.elementsCache) {
@@ -897,45 +951,57 @@ export function reconcileMountedRows(
       if (domKey !== undefined && domKey !== String(key)) continue;
       const cached = instance.itemSizeCache.get(key);
       // In real browsers TanStack's native ResizeObserver already watches every
-      // measured row; re-reading already-measured rows on every rangeKey commit
-      // forces redundant full-transcript layouts during scrolling and cold open.
+      // measured row; skip already-measured rows so only newly mounted unmeasured
+      // or provisional rows are measured in a single batched pre-paint read pass.
       if (liveRo && cached !== undefined && !(provisional?.has(key) ?? false)) continue;
-      const size = readRowHeight(element);
-      provisional?.delete(key);
-      if (size > 0 && (cached === undefined || Math.abs(cached - size) > 0.5)) updates.push({ index, size });
+      collectRow(element, index, key, cached);
     }
   }
   if (updates.length > 0) {
-    if (scroll instanceof HTMLElement) {
-      batchedDistanceFromEnd.set(instance, scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop);
+    if (updates.length > 1) {
+      updates.sort((left, right) => left.index - right.index);
     }
-    try {
-      if (updates.length > 1) {
-        // Suppress intermediate `onChange` notifications so `Transcript`'s
-        // `onChange` (which writes `list.style.height` and reads `scrollHeight`)
-        // runs once for the entire reconciled batch instead of N interleaved layouts.
-        const savedOnChange = instance.options.onChange;
-        instance.options.onChange = () => {};
-        try {
-          for (let i = 0; i < updates.length - 1; i += 1) {
-            const update = updates[i]!;
-            instance.resizeItem(update.index, update.size);
+    if (updates.length > 1) {
+      // Suppress intermediate `onChange` notifications so `Transcript`'s
+      // `onChange` (which writes `list.style.height` and reads `scrollHeight`)
+      // runs once for the entire reconciled batch instead of N interleaved layouts.
+      const savedOnChange = instance.options.onChange;
+      instance.options.onChange = () => {};
+      try {
+        for (let i = 0; i < updates.length - 1; i += 1) {
+          const update = updates[i]!;
+          const prevOffset = instance.scrollOffset ?? 0;
+          instance.resizeItem(update.index, update.size);
+          if (!instance.itemSizeCache.has(update.key)) {
+            instance.itemSizeCache.set(update.key, update.size);
           }
-        } finally {
-          if (savedOnChange !== undefined) {
-            instance.options.onChange = savedOnChange;
-          } else {
-            delete (instance.options as { onChange?: unknown }).onChange;
+          provisional?.delete(update.key);
+          if ((instance.scrollOffset ?? 0) !== prevOffset) {
+            // Rebuild cached measurement starts so subsequent rows compare
+            // against the adjusted scrollOffset.
+            instance.getTotalSize();
           }
         }
-        const last = updates.at(-1)!;
-        instance.resizeItem(last.index, last.size);
-      } else {
-        const only = updates[0]!;
-        instance.resizeItem(only.index, only.size);
+      } finally {
+        if (savedOnChange !== undefined) {
+          instance.options.onChange = savedOnChange;
+        } else {
+          delete (instance.options as { onChange?: unknown }).onChange;
+        }
       }
-    } finally {
-      batchedDistanceFromEnd.delete(instance);
+      const last = updates.at(-1)!;
+      instance.resizeItem(last.index, last.size);
+      if (!instance.itemSizeCache.has(last.key)) {
+        instance.itemSizeCache.set(last.key, last.size);
+      }
+      provisional?.delete(last.key);
+    } else {
+      const only = updates[0]!;
+      instance.resizeItem(only.index, only.size);
+      if (!instance.itemSizeCache.has(only.key)) {
+        instance.itemSizeCache.set(only.key, only.size);
+      }
+      provisional?.delete(only.key);
     }
   }
   return updates.length > 0;

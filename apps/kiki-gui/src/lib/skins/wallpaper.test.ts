@@ -74,10 +74,23 @@ describe('wallpaper material', () => {
     return found;
   };
 
-  it('makes the application shell transparent even inside root wrappers', () => {
-    const shell = rule(':root[data-kiki-bg] #root .bg-canvas:has(> .app-stage)');
+  it('makes the application shell, docked AppRail, mobile shell, and overlay #root transparent over wallpapers', () => {
+    const shell = rule(':root[data-kiki-bg] [data-app-shell]');
     expect(shell).toContain('background-color: transparent;');
     expect(css).toContain(':root[data-kiki-bg] #root > .bg-canvas,');
+    expect(css).toContain(':root[data-kiki-bg] #root .bg-canvas:has(.app-stage),');
+    expect(rule("html[data-window-chrome='overlay'][data-kiki-bg] #root")).toContain('background-color: transparent;');
+    const appRail = rule(":root:is([data-kiki-bg='window'], [data-kiki-bg='sidebar']) [data-app-rail]");
+    expect(appRail).toContain('var(--kiki-surface-canvas)');
+    expect(appRail).toContain('isolation: isolate;');
+    expect(appRail).not.toContain('backdrop-filter:');
+    const mobileShell = rule(":root:is([data-kiki-bg='window'], [data-kiki-bg='main']) .kiki-mobile-shell");
+    expect(mobileShell).toContain('var(--kiki-surface-paper)');
+    expect(css).toContain('[data-spaces-overview-page]');
+    expect(css).toContain('[data-archive-page]');
+    expect(css).toContain(".app-sheet > header:is(.bg-panel, .bg-paper)");
+    expect(css).toContain(".conversation-header-slot > :is(div, header):is(.bg-panel, .bg-paper)");
+    expect(css).toContain(":root[data-kiki-bg]:not([data-kiki-bg='sidebar']) .app-stage");
   });
 
   it('frosts the entire scoped backdrop, including the gaps outside sheets', () => {

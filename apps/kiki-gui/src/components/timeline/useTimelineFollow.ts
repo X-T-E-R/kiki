@@ -140,6 +140,7 @@ export interface TimelineFollowHandle extends TimelineScrollOps {
   readonly landAtEnd: () => void;
   readonly releaseFollow: () => void;
   readonly captureProseAnchor: () => void;
+  readonly compensateProseAnchor: () => void;
   readonly initialScrollDoneRef: MutableRefObject<boolean>;
   readonly onScrollElementChanged: (node: HTMLDivElement | null, previous: HTMLDivElement | null) => void;
   readonly onContentElementChanged: (node: HTMLDivElement | null) => void;
@@ -303,6 +304,11 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
 
   const captureProseAnchor = useCallback(() => {
     anchoringRef.current?.captureProseAnchor();
+  }, []);
+
+  const compensateProseAnchor = useCallback(() => {
+    if (callbacksRef.current.isDisclosureHoldActive?.() === true) return;
+    anchoringRef.current?.compensateProseAnchor();
   }, []);
 
   const syncReleasedPositionAfterJump = useCallback((el: HTMLDivElement | null) => {
@@ -653,6 +659,7 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
     landAtEnd,
     releaseFollow,
     captureProseAnchor,
+    compensateProseAnchor,
     initialScrollDoneRef,
     onScrollElementChanged,
     onContentElementChanged,
@@ -671,6 +678,7 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
     landAtEnd,
     releaseFollow,
     captureProseAnchor,
+    compensateProseAnchor,
     onScrollElementChanged,
     onContentElementChanged,
   ]);

@@ -645,4 +645,69 @@ describe('annotated export', () => {
     });
     expect(onSelect).toHaveBeenCalledWith(2505);
   });
+
+  it('pins the close button in a fixed top bar outside the viewport and dismisses on blank stage click without click-through', () => {
+    const onClose = vi.fn();
+    const onBehindClick = vi.fn();
+    const behind = document.createElement('button');
+    behind.addEventListener('click', onBehindClick);
+    document.body.append(behind);
+    try {
+      renderLightbox({ name: 'stage.png', onClose });
+      loadImage(1600, 900);
+      const topbar = document.querySelector<HTMLElement>('[data-lightbox-topbar]')!;
+      const closeBtn = document.querySelector<HTMLButtonElement>('[data-lightbox-close]')!;
+      const viewport = document.querySelector<HTMLElement>('[data-lightbox-viewport]')!;
+      const stage = document.querySelector<HTMLElement>('[data-lightbox-stage]')!;
+      expect(topbar.contains(closeBtn)).toBe(true);
+      expect(viewport.contains(closeBtn)).toBe(false);
+      expect(closeBtn.className).toContain('shrink-0');
+      expect(closeBtn.className).toContain('[-webkit-app-region:no-drag]');
+      expect(stage.className).toContain('w-max');
+      expect(stage.className).toContain('min-w-full');
+      expect(viewport.className).not.toContain('cursor-zoom-in');
+      expect(viewport.querySelector('img')?.className).toContain('cursor-zoom-in');
+
+      // Pointerdown on the dark stage does not unmount early; click dismisses cleanly.
+      act(() => {
+        stage.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 }));
+      });
+      expect(onClose).not.toHaveBeenCalled();
+      act(() => {
+        stage.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(onBehindClick).not.toHaveBeenCalled();
+    } finally {
+      behind.remove();
+    }
+  });
+
+  it('closes only the open context menu on first blank stage click and dismisses the lightbox on the next click', () => {
+    const onClose = vi.fn();
+    renderLightbox({ name: 'menu-stage.png', onClose });
+    loadImage(1200, 800);
+    const viewport = document.querySelector<HTMLElement>('[data-lightbox-viewport]')!;
+    const stage = document.querySelector<HTMLElement>('[data-lightbox-stage]')!;
+
+    act(() => {
+      viewport.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 24, clientY: 24 }));
+    });
+    expect(document.querySelector('[data-lightbox-image-menu]')).not.toBeNull();
+
+    // First blank-stage click dismisses the context menu without closing the lightbox.
+    act(() => {
+      stage.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 }));
+      stage.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    });
+    expect(document.querySelector('[data-lightbox-image-menu]')).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Second blank-stage click dismisses the lightbox itself.
+    act(() => {
+      stage.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 }));
+      stage.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

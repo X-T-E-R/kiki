@@ -110,7 +110,12 @@
   background: var(--color-canvas);
 }
 :root[data-kiki-bg] #root > .bg-canvas,
+:root[data-kiki-bg] [data-app-shell],
+:root[data-kiki-bg] #root .bg-canvas:has(.app-stage),
 :root[data-kiki-bg] #root .bg-canvas:has(> .app-stage) {
+  background-color: transparent;
+}
+html[data-window-chrome='overlay'][data-kiki-bg] #root {
   background-color: transparent;
 }
 
@@ -122,8 +127,12 @@
   --kiki-reading-filter: blur(max(6px, var(--kiki-surface-blur, 0px))) saturate(1.1);
 }
 
-/* Sidebar: translucent in window and sidebar scope. */
+/* Sidebar and docked AppRail: translucent in window and sidebar scope. */
 :root:is([data-kiki-bg='window'], [data-kiki-bg='sidebar']) .app-sidebar {
+  background-color: var(--kiki-surface-canvas);
+  isolation: isolate;
+}
+:root:is([data-kiki-bg='window'], [data-kiki-bg='sidebar']) [data-app-rail] {
   background-color: var(--kiki-surface-canvas);
   isolation: isolate;
 }
@@ -155,6 +164,15 @@
   /* Keep negative-z reading layers inside the sheet without a second blur. */
   isolation: isolate;
 }
+/* Mobile app shell: translucent in window and main scope; full-screen mobile
+ * views inherit the shell wash while swipeable list rows keep their own fill. */
+:root:is([data-kiki-bg='window'], [data-kiki-bg='main']) .kiki-mobile-shell {
+  background-color: var(--kiki-surface-paper);
+  isolation: isolate;
+}
+:root:is([data-kiki-bg='window'], [data-kiki-bg='main']) .kiki-mobile-shell [data-mobile-screen].bg-paper {
+  background-color: transparent;
+}
 /* Routed page roots and their headers share the sheet wash. */
 :root:is([data-kiki-bg='window'], [data-kiki-bg='main']) .app-sheet > :is(
   .bg-paper,
@@ -166,7 +184,9 @@
   [data-activity-page],
   [data-personas-page],
   [data-room-page],
-  [data-task-board-page]
+  [data-task-board-page],
+  [data-spaces-overview-page],
+  [data-archive-page]
 ),
 :root:is([data-kiki-bg='window'], [data-kiki-bg='main']) [data-discovery-page],
 :root:is([data-kiki-bg='window'], [data-kiki-bg='main']) .app-sheet > :is(
@@ -178,10 +198,12 @@
   [data-personas-page],
   [data-room-page],
   [data-task-board-page],
+  [data-spaces-overview-page],
+  [data-archive-page],
   .bg-paper
 ) > :is(header, [data-room-header], header.bg-paper, header.bg-panel),
-:root:is([data-kiki-bg='window'], [data-kiki-bg='main']) .app-sheet > header.bg-panel,
-:root:is([data-kiki-bg='window'], [data-kiki-bg='main']) .conversation-header-slot > div.bg-panel,
+:root:is([data-kiki-bg='window'], [data-kiki-bg='main']) .app-sheet > header:is(.bg-panel, .bg-paper),
+:root:is([data-kiki-bg='window'], [data-kiki-bg='main']) .conversation-header-slot > :is(div, header):is(.bg-panel, .bg-paper),
 :root:is([data-kiki-bg='window'], [data-kiki-bg='main']) [data-task-board-page] [data-task-board-container] {
   background-color: transparent;
 }
@@ -397,6 +419,7 @@
   --kiki-ink-faint-base: var(--color-ink-faint);
 }
 :root[data-kiki-bg-assist]:is([data-kiki-bg='window'], [data-kiki-bg='sidebar']) .app-sidebar,
+:root[data-kiki-bg-assist]:is([data-kiki-bg='window'], [data-kiki-bg='sidebar']) [data-app-rail],
 :root[data-kiki-bg-assist]:is([data-kiki-bg='window'], [data-kiki-bg='main']) :is(.app-rail, [data-preview-workspace]) {
   --color-ink-soft: var(--color-ink);
   /* A bright picture under a dark theme is the tightest case measured: 92% of
@@ -602,6 +625,9 @@
  * it). Sidebar-only backgrounds therefore apply from tablet width up; the
  * settings page says so. */
 @media (max-width: 767px) {
+  :root[data-kiki-bg]:not([data-kiki-bg='sidebar']) .app-stage {
+    background-color: transparent;
+  }
   :root[data-kiki-bg] .app-sidebar {
     background-color: var(--color-canvas);
     -webkit-backdrop-filter: none;

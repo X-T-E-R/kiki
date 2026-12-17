@@ -4282,6 +4282,7 @@ const TranscriptBody = memo(function TranscriptBody({
     landAtEnd,
     releaseFollow,
     captureProseAnchor,
+    compensateProseAnchor,
     scrollOps,
     syncContentHeight,
     scrollToOffset,
@@ -4320,14 +4321,9 @@ const TranscriptBody = memo(function TranscriptBody({
     readonly memberId?: string;
     readonly offset: number;
   } | null>(null);
-  const domAtEndBeforeRender =
-    scrollRef.current !== null && scrollRef.current.isConnected && scrollRef.current.clientHeight > 0
-      ? scrollRef.current.scrollHeight - scrollRef.current.clientHeight - scrollRef.current.scrollTop <= TRANSCRIPT_END_THRESHOLD
-      : true;
   const followingEndNow =
     viewportAnchorRef.current.atEnd &&
-    isFollowingBottom() &&
-    (!initialScrollDoneRef.current || domAtEndBeforeRender);
+    isFollowingBottom();
   const wasAtEndBeforeRender =
     initialScrollDoneRef.current ? followingEndNow : viewportAnchorRef.current.atEnd;
   // Detect prefix shifts BEFORE `useVirtualizer` updates `getItemKey` /
@@ -4532,6 +4528,10 @@ const TranscriptBody = memo(function TranscriptBody({
     const scroll = scrollRef.current;
     reconcileMountedRows(virtualizer);
     syncContentHeight(virtualizer);
+    // Re-sync the frozen width-reflow reading anchor (or pending intra-row prose
+    // inset) right after React commits a new virtualWindowStart / row layout so
+    // the browser never paints one torn frame between winTop and scrollTop.
+    compensateProseAnchor();
     const pendingPrepend = pendingPrependAnchorRef.current;
     if (pendingPrepend !== null) {
       pendingPrependAnchorRef.current = null;
@@ -4579,7 +4579,7 @@ const TranscriptBody = memo(function TranscriptBody({
       }
       viewportAnchorRef.current = captureTranscriptAnchor(virtualizer, false, virtualNodesRef.current, true);
     }
-  }, [loaded, loadError, visible, scrollElement, virtualizer, virtualNodes, virtualTotalSize, rangeKey, state.transcriptResetVersion, wasAtEndBeforeRender, isFollowingBottom, landAtEnd, isOlderInflight, isOwningPrepend, syncContentHeight, scrollToOffset, initialScrollDoneRef]);
+  }, [loaded, loadError, visible, scrollElement, virtualizer, virtualNodes, virtualTotalSize, virtualWindowStart, rangeKey, state.transcriptResetVersion, wasAtEndBeforeRender, isFollowingBottom, landAtEnd, isOlderInflight, isOwningPrepend, syncContentHeight, compensateProseAnchor, scrollToOffset, initialScrollDoneRef]);
   // ---- incomplete turns read their own structure while they are in view ----
   // A turn the window cut (its step list does not reach back to its opening)
   // reads its structure as soon as any of its rows is in the virtual window,

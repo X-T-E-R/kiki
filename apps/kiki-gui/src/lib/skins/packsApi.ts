@@ -97,11 +97,12 @@ export async function installSingleSkin(
   endpoint: ServerEndpoint,
   skin: unknown,
   replace = false,
+  filename?: string,
 ): Promise<InstallSkinResponse> {
   const response = await fetch(urlOf(endpoint, '/skins'), {
     method: 'POST',
     headers: headersOf(endpoint, { 'content-type': 'application/json' }),
-    body: JSON.stringify({ skin, replace }),
+    body: JSON.stringify({ skin, replace, ...(filename ? { filename } : {}) }),
   });
   return envelope<InstallSkinResponse>(response);
 }

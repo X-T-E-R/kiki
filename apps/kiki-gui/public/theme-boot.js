@@ -197,15 +197,15 @@
     if (boot.motion === 'system' || boot.motion === 'full' || boot.motion === 'reduce') {
       root.dataset.kikiMotion = boot.motion;
     }
-    if (boot.chatWidth === 'compact' || boot.chatWidth === 'standard' || boot.chatWidth === 'wide') {
+    if (boot.chatWidth === 'compact' || boot.chatWidth === 'standard' || boot.chatWidth === 'wide' || boot.chatWidth === 'full') {
       root.dataset.kikiChatWidth = boot.chatWidth;
     }
     var tweakDecls = [];
     if (typeof boot.proseFontSize === 'number' && isFinite(boot.proseFontSize) && boot.proseFontSize >= 10 && boot.proseFontSize <= 32) {
-      tweakDecls.push('  --kiki-prose-font-size: ' + Math.round(boot.proseFontSize) + 'px;');
+      tweakDecls.push('  --kiki-prose-font-size: ' + (Math.round(boot.proseFontSize * 2) / 2) + 'px;');
     }
     if (typeof boot.codeFontSize === 'number' && isFinite(boot.codeFontSize) && boot.codeFontSize >= 10 && boot.codeFontSize <= 32) {
-      tweakDecls.push('  --kiki-code-font-size: ' + Math.round(boot.codeFontSize) + 'px;');
+      tweakDecls.push('  --kiki-code-font-size: ' + (Math.round(boot.codeFontSize * 2) / 2) + 'px;');
     }
     writeBootStyleLayer('tweaks', tweakDecls, dark);
   }

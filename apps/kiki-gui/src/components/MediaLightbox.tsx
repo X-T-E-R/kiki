@@ -143,6 +143,7 @@ export function MediaLightbox({ src, name, identity = src ?? 'image', loading = 
     setScrollerEl((current) => (current === node ? current : node));
   }, []);
   const image = useRef<HTMLImageElement>(null);
+  const stageBackdropDownRef = useRef(false);
   const zoomAnchor = useRef<{ fx: number; fy: number; px: number; py: number } | null>(null);
   const dpr = useDevicePixelRatio();
   const detailsId = useId();
@@ -410,8 +411,8 @@ export function MediaLightbox({ src, name, identity = src ?? 'image', loading = 
     onSaveAnnotated: () => save(true),
   });
 
-  const fitWidth = scrollerDims.width > 0 ? scrollerDims.width : viewportDims.width * 0.92;
-  const fitHeight = scrollerDims.height > 0 ? scrollerDims.height : viewportDims.height * 0.75;
+  const fitWidth = scrollerDims.width > 0 ? Math.max(1, scrollerDims.width - 32) : viewportDims.width * 0.92;
+  const fitHeight = scrollerDims.height > 0 ? Math.max(1, scrollerDims.height - 16) : viewportDims.height * 0.75;
   const fitScale = natural === undefined || natural.width <= 0 || natural.height <= 0 ? 1
     : Math.min(1, fitWidth / natural.width, fitHeight / natural.height);
   const fitPercent = zoomPercentOf(fitScale, dpr);
@@ -452,10 +453,12 @@ export function MediaLightbox({ src, name, identity = src ?? 'image', loading = 
     size === undefined ? undefined : formatBytes(size),
   ].filter((part): part is string => part !== undefined && part !== '');
 
+  const closeButtonClass = `${coarsePointer ? 'h-11 w-11' : 'h-9 w-9'} flex shrink-0 items-center justify-center rounded-full border border-shell-hairline bg-shell-hover text-shell-ink transition-colors hover:border-shell-ink/30 hover:bg-shell/90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-selected-ink disabled:opacity-40 [-webkit-app-region:no-drag]`;
+
   return <Dialog onClose={dismiss} ariaLabel={label} overlayId="media-lightbox"
-    overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-shell/85 p-4 pt-[max(1rem,var(--kiki-safe-top-inset))] pb-[max(1rem,var(--kiki-safe-bottom-inset))]"
-    panelClassName="anim-enter flex max-h-full w-full max-w-[94vw] flex-col items-center gap-3 outline-none">
-    <div className="flex w-full min-h-0 flex-col items-center gap-3" onKeyDown={(event) => {
+    overlayClassName="fixed inset-0 z-50 flex flex-col bg-shell/85 [-webkit-app-region:no-drag]"
+    panelClassName="anim-enter flex h-full w-full flex-col outline-none">
+    <div className="flex h-full min-h-0 w-full flex-col" onKeyDown={(event) => {
       if (event.defaultPrevented || menu !== null || event.altKey || event.ctrlKey || event.metaKey || (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable="true"]') !== null)) return;
       if (editing) {
         if ((event.key === 'Delete' || event.key === 'Backspace') && selected !== undefined) { event.preventDefault(); event.stopPropagation(); changeMarks(marks.filter((mark) => mark.id !== selected)); setSelected(undefined); }
@@ -473,38 +476,46 @@ export function MediaLightbox({ src, name, identity = src ?? 'image', loading = 
         if (scroller.current !== null) scroller.current.scrollTop += (event.key === 'PageUp' || event.key === 'ArrowUp' ? -1 : 1) * (event.key.startsWith('Page') ? scroller.current.clientHeight * 0.85 : 60);
       }
     }}>
-      {/* Header: the object's own name, then one row of viewing controls */}
-      <div className="flex w-full max-w-full items-center gap-2">
-        <div className="min-w-0 flex-1 truncate px-2 font-mono text-[11px] text-shell-ink">
-          {name !== undefined && name !== '' ? <span title={name}>{name}</span> : null}
-          {natural !== undefined ? <span className="ml-1.5 text-shell-ink/70">{natural.width} × {natural.height}</span> : null}
-        </div>
-        {coarsePointer && menuEntries.length > 0 ? (
+      {/* Fixed top bar: pinned below any native window chrome, independent of image size or zoom */}
+      <div
+        data-lightbox-topbar
+        className="flex w-full shrink-0 flex-col items-center gap-2 px-4 pt-[max(0.75rem,calc(var(--kiki-titlebar-height,env(titlebar-area-height,0px))+0.5rem),var(--kiki-safe-top-inset))] pb-2"
+      >
+        <div className="flex w-full max-w-full items-center gap-3">
+          <div className="min-w-0 flex-1 truncate px-1 font-mono text-[11px] text-shell-ink">
+            {name !== undefined && name !== '' ? <span title={name}>{name}</span> : null}
+            {natural !== undefined ? <span className="ml-1.5 text-shell-ink/70">{natural.width} × {natural.height}</span> : null}
+          </div>
+          {coarsePointer && menuEntries.length > 0 ? (
+            <button
+              type="button"
+              data-lightbox-more
+              aria-label={t('preview.moreActions')}
+              title={t('preview.moreActions')}
+              onClick={(event) => {
+                const rect = event.currentTarget.getBoundingClientRect();
+                setMenu({ x: rect.right, y: rect.bottom + 4 });
+              }}
+              className={`${controlClass} flex h-11 w-11 shrink-0 items-center justify-center !p-0`}
+            >
+              <Icon name="more" size={16} />
+            </button>
+          ) : null}
           <button
             type="button"
-            data-lightbox-more
-            aria-label={t('preview.moreActions')}
-            title={t('preview.moreActions')}
+            data-lightbox-close
+            disabled={transfer.status === 'saving'}
             onClick={(event) => {
-              const rect = event.currentTarget.getBoundingClientRect();
-              setMenu({ x: rect.right, y: rect.bottom + 4 });
+              event.stopPropagation();
+              onClose();
             }}
-            className={`${controlClass} flex h-11 w-11 items-center justify-center !p-0`}
+            aria-label={t('common.close')}
+            className={closeButtonClass}
           >
-            <Icon name="more" size={16} />
+            <Icon name="close" size={16} />
           </button>
-        ) : null}
-        <button
-          type="button"
-          disabled={transfer.status === 'saving'}
-          onClick={onClose}
-          aria-label={t('common.close')}
-          className={coarsePointer ? `${controlClass} flex h-11 w-11 items-center justify-center !p-0` : controlClass}
-        >
-          <Icon name="close" size={coarsePointer ? 16 : 12} />
-        </button>
-      </div>
-      <div className="relative flex max-w-full flex-wrap items-center justify-center gap-2">
+        </div>
+        <div className="relative flex max-w-full flex-wrap items-center justify-center gap-2">
         {count > 1 ? <>
           <button type="button" disabled={index === 0 || editing} onClick={() => onSelect?.(index - 1)} aria-label={t('media.previousImage')} className={controlClass}>‹</button>
           <span aria-live="polite" className="font-mono text-[11px] text-shell-ink">{t('media.imagePosition', { current: index + 1, total: count })}</span>
@@ -553,20 +564,23 @@ export function MediaLightbox({ src, name, identity = src ?? 'image', loading = 
             </span>
           </span>
         )}
+        </div>
+
+        {transfer.status !== 'idle' ? (
+          <div role={transfer.status === 'failed' ? 'alert' : 'status'} className="flex shrink-0 items-center justify-center gap-3 rounded-full border border-shell-hairline bg-shell/80 px-3 py-1 text-[11px] text-shell-ink shadow-sm backdrop-blur-md">
+            {transfer.status === 'downloading' ? <>
+              <span className="font-mono">{formatBytes(transfer.bytes ?? 0)}{transfer.total === undefined ? '' : ` / ${formatBytes(transfer.total)}`}</span>
+              <button type="button" onClick={() => { downloadController.current?.abort(); setTransfer({ status: 'idle' }); }} className="text-accent">{t('common.cancel')}</button>
+            </> : transfer.status === 'saving' ? t('preview.saving') : transfer.status === 'saved' ? t('preview.saved') : <>
+              <span className="text-danger">{transfer.message}</span>
+              <button type="button" onClick={() => { void save(false); }} className="text-accent underline">{t('transcript.detail.retry')}</button>
+            </>}
+          </div>
+        ) : null}
+        {saveFailed ? <div role="alert" className="text-sm text-shell-ink">{t('media.annotationDownloadFailed')}</div> : null}
       </div>
 
-      {transfer.status !== 'idle' ? (
-        <div role={transfer.status === 'failed' ? 'alert' : 'status'} className="flex shrink-0 items-center justify-center gap-3 rounded-full border border-shell-hairline bg-shell/80 px-3 py-1 text-[11px] text-shell-ink shadow-sm backdrop-blur-md">
-          {transfer.status === 'downloading' ? <>
-            <span className="font-mono">{formatBytes(transfer.bytes ?? 0)}{transfer.total === undefined ? '' : ` / ${formatBytes(transfer.total)}`}</span>
-            <button type="button" onClick={() => { downloadController.current?.abort(); setTransfer({ status: 'idle' }); }} className="text-accent">{t('common.cancel')}</button>
-          </> : transfer.status === 'saving' ? t('preview.saving') : transfer.status === 'saved' ? t('preview.saved') : <>
-            <span className="text-danger">{transfer.message}</span>
-            <button type="button" onClick={() => { void save(false); }} className="text-accent underline">{t('transcript.detail.retry')}</button>
-          </>}
-        </div>
-      ) : null}
-      {saveFailed ? <div role="alert" className="text-sm text-shell-ink">{t('media.annotationDownloadFailed')}</div> : null}
+      {/* Center stage: fills remaining viewport; blank backdrop clicks dismiss on click without click-through */}
       <div ref={handleScrollerRef} tabIndex={0} data-lightbox-viewport={mode} aria-label={label}
         {...pan.handlers}
         onContextMenu={(event) => { if (src === undefined) return; event.preventDefault(); event.stopPropagation(); const rect = event.currentTarget.getBoundingClientRect(); setMenu({ x: event.clientX || rect.left, y: event.clientY || rect.top }); }}
@@ -580,36 +594,59 @@ export function MediaLightbox({ src, name, identity = src ?? 'image', loading = 
             }
           }
         }}
-        className={`relative min-h-0 max-h-[75vh] w-full select-none overflow-auto overscroll-contain focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink ${editing ? '' : zoom !== 'fit' ? pan.dragging ? 'cursor-grabbing' : 'cursor-grab' : 'cursor-zoom-in'}`}>
-        {loading ? <div aria-busy="true" className="flex min-h-48 items-center justify-center text-sm text-shell-ink">{t('preview.loading')}</div>
-          : failed || sourceFailed ? <div role="alert" data-lightbox-failure className="flex min-h-48 flex-col items-center justify-center gap-3 text-sm text-shell-ink"><span>{t('media.unavailable', { name: label })}</span><button type="button" onClick={() => { setFailed(false); setNatural(undefined); setAttempt((value) => value + 1); onRetry?.(); }} className={controlClass}>{t('transcript.detail.retry')}</button></div>
-            : <div className="relative mx-auto" style={{ width: displayWidth, maxWidth: zoom === 'fit' ? '100%' : 'none' }}>
-              <img ref={image} key={`${identity}:${attempt}`} src={src} alt={label} referrerPolicy="no-referrer" tabIndex={0} draggable={false} decoding="async"
-                onError={() => { setFailed(true); }} onLoad={(event) => {
-                  const nextWidth = event.currentTarget.naturalWidth;
-                  const nextHeight = event.currentTarget.naturalHeight;
-                  if (
-                    natural !== undefined &&
-                    natural.width > 0 &&
-                    natural.height > 0 &&
-                    nextWidth > 0 &&
-                    nextHeight > 0 &&
-                    (nextWidth !== natural.width || nextHeight !== natural.height) &&
-                    zoom !== 'fit'
-                  ) {
-                    anchorAt();
-                    const nextFitScale = Math.min(1, fitWidth / nextWidth, fitHeight / nextHeight);
-                    const nextSliderMin = Math.min(MIN_ZOOM, Math.max(1, Math.floor(zoomPercentOf(nextFitScale, dpr))));
-                    setZoom(Math.min(MAX_ZOOM, Math.max(nextSliderMin, Math.round(zoom * (natural.width / nextWidth)))));
-                  }
-                  setNatural({ width: nextWidth, height: nextHeight });
-                  noteMediaReady(outcomeKey ?? (src === undefined ? undefined : `url:${src}`));
-                }}
-                onClick={(event) => { if (!editing && !pan.consumePan()) switchZoom({ x: event.clientX, y: event.clientY }); }} className="block h-auto w-full rounded-lg" />
-              {natural === undefined ? null : <ImageViewportAnnotations key={`${identity}:${editing}`} width={natural.width} height={natural.height} marks={marks} tool={tool} editing={editing} selected={selected} onSelect={setSelected} onChange={changeMarks} />}
-            </div>}
+        className={`relative flex-1 min-h-0 w-full select-none overflow-auto overscroll-contain focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink ${editing ? '' : zoom !== 'fit' ? pan.dragging ? 'cursor-grabbing' : 'cursor-grab' : ''}`}>
+        <div
+          data-lightbox-stage
+          className="flex min-h-full w-max min-w-full px-4 py-2"
+          onPointerDown={(event) => {
+            const hitStage =
+              event.target === event.currentTarget &&
+              event.button === 0 &&
+              menu === null;
+            stageBackdropDownRef.current = hitStage;
+          }}
+          onClick={(event) => {
+            const startedOnStage = stageBackdropDownRef.current;
+            stageBackdropDownRef.current = false;
+            if (!startedOnStage || event.target !== event.currentTarget) return;
+            if (editing || pan.consumePan()) return;
+            event.preventDefault();
+            event.stopPropagation();
+            dismiss();
+          }}
+        >
+          {loading ? <div aria-busy="true" className="m-auto flex min-h-48 items-center justify-center text-sm text-shell-ink">{t('preview.loading')}</div>
+            : failed || sourceFailed ? <div role="alert" data-lightbox-failure className="m-auto flex min-h-48 flex-col items-center justify-center gap-3 text-sm text-shell-ink"><span>{t('media.unavailable', { name: label })}</span><button type="button" onClick={() => { setFailed(false); setNatural(undefined); setAttempt((value) => value + 1); onRetry?.(); }} className={controlClass}>{t('transcript.detail.retry')}</button></div>
+              : <div className="relative m-auto shrink-0" style={{ width: displayWidth, maxWidth: zoom === 'fit' ? '100%' : 'none' }}>
+                <img ref={image} key={`${identity}:${attempt}`} src={src} alt={label} referrerPolicy="no-referrer" tabIndex={0} draggable={false} decoding="async"
+                  onError={() => { setFailed(true); }} onLoad={(event) => {
+                    const nextWidth = event.currentTarget.naturalWidth;
+                    const nextHeight = event.currentTarget.naturalHeight;
+                    if (
+                      natural !== undefined &&
+                      natural.width > 0 &&
+                      natural.height > 0 &&
+                      nextWidth > 0 &&
+                      nextHeight > 0 &&
+                      (nextWidth !== natural.width || nextHeight !== natural.height) &&
+                      zoom !== 'fit'
+                    ) {
+                      anchorAt();
+                      const nextFitScale = Math.min(1, fitWidth / nextWidth, fitHeight / nextHeight);
+                      const nextSliderMin = Math.min(MIN_ZOOM, Math.max(1, Math.floor(zoomPercentOf(nextFitScale, dpr))));
+                      setZoom(Math.min(MAX_ZOOM, Math.max(nextSliderMin, Math.round(zoom * (natural.width / nextWidth)))));
+                    }
+                    setNatural({ width: nextWidth, height: nextHeight });
+                    noteMediaReady(outcomeKey ?? (src === undefined ? undefined : `url:${src}`));
+                  }}
+                  onClick={(event) => { if (!editing && !pan.consumePan()) switchZoom({ x: event.clientX, y: event.clientY }); }} className={`block h-auto w-full rounded-lg ${!editing && zoom === 'fit' ? 'cursor-zoom-in' : ''}`} />
+                {natural === undefined ? null : <ImageViewportAnnotations key={`${identity}:${editing}`} width={natural.width} height={natural.height} marks={marks} tool={tool} editing={editing} selected={selected} onSelect={setSelected} onChange={changeMarks} />}
+              </div>}
+        </div>
       </div>
 
+      {/* Fixed bottom dock: filmstrip + annotation controls */}
+      <div className="flex w-full shrink-0 flex-col items-center gap-2 px-4 pt-2 pb-[max(1rem,var(--kiki-safe-bottom-inset))]">
       {/* Windowed filmstrip for multi-image galleries: mounts only ~33 thumbnails around active index */}
       {!editing && thumbnails !== undefined && thumbWindow !== null ? (
         <div
@@ -759,6 +796,7 @@ export function MediaLightbox({ src, name, identity = src ?? 'image', loading = 
             </button>
           </div>
         )}
+      </div>
       </div>
     </div>
     {menu === null ? null : <MiniContextMenu x={menu.x} y={menu.y} entries={menuEntries} onClose={() => { setMenu(null); }} ariaLabel={label} overlayId="lightbox-image-menu" dataAttribute="data-lightbox-image-menu" modalOwnerId="media-lightbox" />}

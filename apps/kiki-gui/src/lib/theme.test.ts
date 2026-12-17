@@ -2,6 +2,7 @@
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { runInThisContext } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { writeSettings } from '@kiki/session-core/settings';
@@ -38,7 +39,9 @@ afterEach(() => {
   delete document.documentElement.dataset['kikiProse'];
   delete document.documentElement.dataset['kikiMotion'];
   delete document.documentElement.dataset['kikiChatWidth'];
+  delete document.documentElement.dataset['kikiSafeAppearance'];
   document.documentElement.removeAttribute('style');
+  for (const el of document.head.querySelectorAll('style[data-kiki-style-layer]')) el.remove();
   delete (window as unknown as Record<string, unknown>)['__KIKI_ACTIVE_SPACE__'];
   for (const meta of document.querySelectorAll('meta[name="theme-color"]')) meta.remove();
 });
@@ -160,7 +163,7 @@ describe('public/theme-boot.js pre-paint boot', () => {
   );
 
   function runThemeBoot(): void {
-    new Function(bootScriptSource)();
+    runInThisContext(bootScriptSource);
   }
 
   function addThemeColorMeta(content = '#fbfaf6'): HTMLMetaElement {
@@ -169,6 +172,10 @@ describe('public/theme-boot.js pre-paint boot', () => {
     meta.content = content;
     document.head.append(meta);
     return meta;
+  }
+
+  function bootLayerCss(layer: 'theme' | 'tweaks'): string {
+    return document.head.querySelector(`style[data-kiki-style-layer="${layer}"]`)?.textContent ?? '';
   }
 
   it('applies cached skin CSS vars, appearance attrs, and theme-color synchronously before first paint', () => {
@@ -194,11 +201,15 @@ describe('public/theme-boot.js pre-paint boot', () => {
     expect(document.documentElement.dataset['kikiProse']).toBe('serif');
     expect(document.documentElement.dataset['kikiMotion']).toBe('reduce');
     expect(document.documentElement.dataset['kikiChatWidth']).toBe('wide');
-    expect(document.documentElement.style.getPropertyValue('--color-paper')).toBe('#152238');
-    expect(document.documentElement.style.getPropertyValue('--color-canvas')).toBe('#0D1624');
-    expect(document.documentElement.style.getPropertyValue('--color-ink')).toBe('#E4EDF9');
-    expect(document.documentElement.style.getPropertyValue('--kiki-prose-font-size')).toBe('17px');
-    expect(document.documentElement.style.getPropertyValue('--kiki-code-font-size')).toBe('13px');
+    const themeCss = bootLayerCss('theme');
+    const tweaksCss = bootLayerCss('tweaks');
+    expect(themeCss).toContain(':root[data-theme="dark"]');
+    expect(themeCss).toContain('--color-paper: #152238;');
+    expect(themeCss).toContain('--color-canvas: #0D1624;');
+    expect(themeCss).toContain('--color-ink: #E4EDF9;');
+    expect(tweaksCss).toContain(':root[data-theme="dark"]');
+    expect(tweaksCss).toContain('--kiki-prose-font-size: 17px;');
+    expect(tweaksCss).toContain('--kiki-code-font-size: 13px;');
     expect(meta.getAttribute('content')).toBe('#152238');
   });
 
@@ -230,7 +241,7 @@ describe('public/theme-boot.js pre-paint boot', () => {
 
     expect(document.documentElement.dataset['theme']).toBe('dark');
     expect(document.documentElement.dataset['skin']).toBe('celadon');
-    expect(document.documentElement.style.getPropertyValue('--color-paper')).toBe('#1A2925');
+    expect(bootLayerCss('theme')).toContain('--color-paper: #1A2925;');
     expect(meta.getAttribute('content')).toBe('#1A2925');
   });
 
@@ -252,11 +263,33 @@ describe('public/theme-boot.js pre-paint boot', () => {
 
     runThemeBoot();
 
-    expect(document.documentElement.style.getPropertyValue('--color-paper')).toBe('#F2F7EF');
-    expect(document.documentElement.style.getPropertyValue('--evil-var')).toBe('');
-    expect(document.documentElement.style.getPropertyValue('background')).toBe('');
-    expect(document.documentElement.style.getPropertyValue('--color-canvas')).toBe('');
+    const themeCss = bootLayerCss('theme');
+    expect(themeCss).toContain('--color-paper: #F2F7EF;');
+    expect(themeCss).not.toContain('--evil-var');
+    expect(themeCss).not.toContain('background:');
+    expect(themeCss).not.toContain('--color-canvas');
     expect(document.documentElement.dataset['skin']).toBeUndefined();
     expect(meta.getAttribute('content')).toBe('#F2F7EF');
+  });
+
+  it('applies full chatWidth and preserves 0.5px font-size steps from kiki.skin.boot', () => {
+    stubMatchMedia(false);
+    addThemeColorMeta('#fbfaf6');
+    localStorage.setItem('kiki.skin.boot', JSON.stringify({
+      v: 1,
+      theme: 'light',
+      chatWidth: 'full',
+      proseFontSize: 15.5,
+      codeFontSize: 13.5,
+      light: {},
+      dark: {},
+    }));
+
+    runThemeBoot();
+
+    expect(document.documentElement.dataset['kikiChatWidth']).toBe('full');
+    const tweaksCss = bootLayerCss('tweaks');
+    expect(tweaksCss).toContain('--kiki-prose-font-size: 15.5px;');
+    expect(tweaksCss).toContain('--kiki-code-font-size: 13.5px;');
   });
 });

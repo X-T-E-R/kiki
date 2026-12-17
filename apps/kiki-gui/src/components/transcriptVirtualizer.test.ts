@@ -863,4 +863,328 @@ describe('hydrated row measurement', () => {
       vi.restoreAllMocks();
     }
   });
+
+  it('reconciles newly mounted unmeasured/provisional rows before paint even under live ResizeObserver and preserves firstMeasure until predicate runs', () => {
+    vi.stubGlobal('ResizeObserver', class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+    const uaSpy = vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/130.0.0.0');
+
+    const scroll = document.createElement('div');
+    document.body.append(scroll);
+    let scrollTop = 950;
+    let scrollHeight = 3000;
+    Object.defineProperties(scroll, {
+      clientHeight: { value: 500, configurable: true },
+      clientWidth: { value: 760, configurable: true },
+      scrollHeight: { get: () => scrollHeight, configurable: true },
+      scrollTop: {
+        get: () => scrollTop,
+        set: (value: number) => { scrollTop = Math.max(0, value); },
+        configurable: true,
+      },
+    });
+
+    // Row 0 (provisional estimate 900 -> actual 350, delta -550) starts at 0 and
+    // spans past initial scrollTop=950 if judged with firstMeasure=false, OR sits
+    // above scrollTop with firstMeasure=true. Row 1 (unmeasured estimate 800 -> actual 300,
+    // delta -500) starts at 900 before row 0 shrinks, then at 350 after row 0 shrinks!
+    // Row 2 is already measured (400) and must be skipped without reading its DOM height.
+    const row0 = document.createElement('div');
+    row0.dataset['index'] = '0';
+    row0.dataset['rowKey'] = 'k0';
+    const row1 = document.createElement('div');
+    row1.dataset['index'] = '1';
+    row1.dataset['rowKey'] = 'k1';
+    const row2 = document.createElement('div');
+    row2.dataset['index'] = '2';
+    row2.dataset['rowKey'] = 'k2';
+    scroll.append(row0, row1, row2);
+
+    const rect = (height: number): DOMRect =>
+      ({ x: 0, y: 0, top: 0, bottom: height, left: 0, right: 760, width: 760, height, toJSON: () => ({}) }) as DOMRect;
+    vi.spyOn(row0, 'getBoundingClientRect').mockReturnValue(rect(350));
+    vi.spyOn(row1, 'getBoundingClientRect').mockReturnValue(rect(300));
+    const row2RectSpy = vi.spyOn(row2, 'getBoundingClientRect').mockReturnValue(rect(400));
+
+    const stick = { isFollowing: () => false, stop: () => {}, landAtEnd: () => {} };
+    const instance = new Virtualizer<HTMLDivElement, HTMLDivElement>({
+      count: 3,
+      getScrollElement: () => scroll,
+      estimateSize: (index) => (index === 0 ? 900 : index === 1 ? 800 : 400),
+      getItemKey: (index) => `k${index}`,
+      measureElement: measureTranscriptRow,
+      scrollToFn: (offset, options) => {
+        scroll.scrollTop = offset + (options.adjustments ?? 0);
+      },
+      observeElementRect: (_inst, cb) => { cb({ width: 760, height: 500 }); },
+      observeElementOffset: (_inst, cb) => { cb(scrollTop, false); },
+    });
+    const cleanupMount = instance._didMount();
+    instance.scrollElement = scroll;
+    instance.scrollOffset = scrollTop;
+    instance.elementsCache.set('k0', row0);
+    instance.elementsCache.set('k1', row1);
+    instance.elementsCache.set('k2', row2);
+    instance.itemSizeCache.set('k2', 400);
+    // Simulate provisional initial mount of row0 while live ResizeObserver is active.
+    const provisionalHeight = measureTranscriptRow(row0, undefined, instance);
+    expect(provisionalHeight).toBe(900);
+    instance.itemSizeCache.set('k0', provisionalHeight);
+    instance.getTotalSize();
+
+    const anchoring = installTranscriptAnchoring(instance, stick);
+    try {
+      // Simulate scrollTop=950 sitting inside provisional row0's neighbor (row1 at [900..1700]).
+      // Reconciling both row0 (provisional: 900->350) and row1 (unmeasured: 800->300) in one
+      // pre-paint batch must adjust scrollTop by -550 for row0, refresh row1's start to 350
+      // (which is still < adjusted scrollOffset 400!), and adjust scrollTop by -500 -> clamped 0.
+      // Let's start scrollTop at 1200 so neither step clamps:
+      scrollTop = 1200;
+      instance.scrollOffset = 1200;
+      scrollHeight = 4000;
+      // Put row0 estimate 900 -> 350 (-550), row1 estimate 800 -> 600 (-200).
+      vi.spyOn(row1, 'getBoundingClientRect').mockReturnValue(rect(600));
+
+      const changed = reconcileMountedRows(instance);
+      expect(changed).toBe(true);
+      // Already-measured non-provisional row2 was NOT re-read.
+      expect(row2RectSpy).not.toHaveBeenCalled();
+      // Both provisional row0 (-550) and unmeasured row1 (-200) compensated synchronously!
+      expect(instance.itemSizeCache.get('k0')).toBe(350);
+      expect(instance.itemSizeCache.get('k1')).toBe(600);
+      expect(scrollTop).toBe(1200 - 550 - 200);
+
+      // A second reconcileMountedRows call after all rows are measured must be a 0-read no-op.
+      expect(reconcileMountedRows(instance)).toBe(false);
+    } finally {
+      cleanupMount();
+      anchoring.dispose();
+      scroll.remove();
+      uaSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('compensates large streaming row growth (>80px) synchronously while follow FSM is following', () => {
+    const scroll = document.createElement('div');
+    document.body.append(scroll);
+    let scrollTop = 600;
+    const scrollHeight = 2000;
+    Object.defineProperties(scroll, {
+      clientHeight: { value: 500, configurable: true },
+      scrollHeight: { get: () => scrollHeight, configurable: true },
+      scrollTop: {
+        get: () => scrollTop,
+        set: (value: number) => { scrollTop = Math.max(0, Math.min(value, scrollHeight - 500)); },
+        configurable: true,
+      },
+    });
+    const instance = new Virtualizer<HTMLDivElement, HTMLDivElement>({
+      count: 2,
+      getScrollElement: () => scroll,
+      estimateSize: () => 500,
+      getItemKey: (index) => `k${index}`,
+      scrollEndThreshold: 80,
+      scrollToFn: (offset, options) => { scroll.scrollTop = offset + (options.adjustments ?? 0); },
+      observeElementRect: () => {},
+      observeElementOffset: () => {},
+    });
+    instance.scrollElement = scroll;
+    instance.scrollOffset = scrollTop;
+    instance.itemSizeCache.set('k0', 500);
+    instance.itemSizeCache.set('k1', 500);
+    instance.getTotalSize();
+
+    // Distance from end is 900px (> 80px threshold) due to a sudden burst, yet FSM is still following.
+    const stick = { isFollowing: () => true, stop: () => {}, landAtEnd: () => {} };
+    const anchoring = installTranscriptAnchoring(instance, stick);
+    try {
+      instance.resizeItem(1, 920);
+      expect(scrollTop).toBe(1020);
+    } finally {
+      anchoring.dispose();
+      scroll.remove();
+    }
+  });
+
+  it('reconciles width-reflow prose anchor synchronously on window resize before ResizeObserver fires', () => {
+    const scroll = document.createElement('div');
+    document.body.append(scroll);
+    let scrollTop = 1000;
+    let clientWidth = 900;
+    Object.defineProperties(scroll, {
+      scrollTop: {
+        configurable: true,
+        get: () => scrollTop,
+        set: (value: number) => { scrollTop = value; },
+      },
+      scrollHeight: { configurable: true, get: () => 4000 },
+      clientHeight: { configurable: true, get: () => 600 },
+      clientWidth: { configurable: true, get: () => clientWidth },
+    });
+    const rect = (top: number, height: number): DOMRect =>
+      ({ top, bottom: top + height, height, left: 0, right: clientWidth, width: clientWidth, x: 0, y: top, toJSON: () => ({}) }) as DOMRect;
+    vi.spyOn(scroll, 'getBoundingClientRect').mockImplementation(() => rect(0, 600));
+
+    const row = document.createElement('div');
+    row.dataset['index'] = '0';
+    row.dataset['rowKey'] = 'row-prose';
+    const md = document.createElement('div');
+    md.className = 'kiki-md';
+    const para = document.createElement('p');
+    para.textContent = 'Paragraph read across window resize width reflow.';
+    md.append(para);
+    row.append(md);
+    scroll.append(row);
+
+    let paraAbsTop = 1060;
+    vi.spyOn(row, 'getBoundingClientRect').mockImplementation(() => rect(800 - scrollTop, 2000));
+    vi.spyOn(para, 'getBoundingClientRect').mockImplementation(() => rect(paraAbsTop - scrollTop, 80));
+
+    const stick = { isFollowing: () => false, stop: () => {}, landAtEnd: () => {} };
+    const viewport = attachTimelineViewport(scroll);
+    const instance = new Virtualizer<HTMLDivElement, HTMLDivElement>({
+      count: 1,
+      getScrollElement: () => scroll,
+      estimateSize: () => 2000,
+      getItemKey: () => 'row-prose',
+      scrollToFn: () => {},
+      observeElementRect: (_inst, cb) => { cb({ width: clientWidth, height: 600 }); },
+      observeElementOffset: (_inst, cb) => { cb(scrollTop, false); },
+    });
+    const cleanupMount = instance._didMount();
+    instance._willUpdate();
+    instance.getVirtualItems();
+    instance.elementsCache.set('row-prose', row);
+    instance.itemSizeCache.set('row-prose', 2000);
+    instance.scrollOffset = scrollTop;
+    const handle = installTranscriptAnchoring(instance, stick, { viewport });
+
+    try {
+      handle.captureProseAnchor();
+      const beforeTop = para.getBoundingClientRect().top;
+
+      // Narrow viewport and fire window resize without triggering ResizeObserver yet.
+      clientWidth = 520;
+      paraAbsTop = 1280;
+      window.dispatchEvent(new Event('resize'));
+      expect(scrollTop).toBe(1220);
+      expect(Math.abs(para.getBoundingClientRect().top - beforeTop)).toBeLessThanOrEqual(0.5);
+    } finally {
+      cleanupMount();
+      handle.dispose();
+      viewport.dispose();
+      scroll.remove();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('commits exact-estimate measurements to itemSizeCache and clears provisional marks so steady-state commits do zero reflow and avoid false firstMeasure', () => {
+    vi.stubGlobal('ResizeObserver', class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+    const uaSpy = vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Chrome/130.0.0.0');
+
+    const scroll = document.createElement('div');
+    document.body.append(scroll);
+    let scrollTop = 40;
+    Object.defineProperties(scroll, {
+      clientHeight: { value: 500, configurable: true },
+      clientWidth: { value: 760, configurable: true },
+      scrollHeight: { value: 2000, configurable: true },
+      scrollTop: {
+        get: () => scrollTop,
+        set: (value: number) => { scrollTop = Math.max(0, value); },
+        configurable: true,
+      },
+    });
+
+    const rect = (height: number): DOMRect =>
+      ({ x: 0, y: 0, top: 0, bottom: height, left: 0, right: 760, width: 760, height, toJSON: () => ({}) }) as DOMRect;
+
+    // Row 0 (history-fold 28px) and Row 1 (tool 34px) both render at their EXACT estimates.
+    const row0 = document.createElement('div');
+    row0.dataset['index'] = '0';
+    row0.dataset['rowKey'] = 'fold-exact';
+    const row1 = document.createElement('div');
+    row1.dataset['index'] = '1';
+    row1.dataset['rowKey'] = 'tool-exact';
+    scroll.append(row0, row1);
+
+    const row0RectSpy = vi.spyOn(row0, 'getBoundingClientRect').mockReturnValue(rect(28));
+    const row1RectSpy = vi.spyOn(row1, 'getBoundingClientRect').mockReturnValue(rect(34));
+
+    const stick = { isFollowing: () => false, stop: () => {}, landAtEnd: () => {} };
+    const instance = new Virtualizer<HTMLDivElement, HTMLDivElement>({
+      count: 2,
+      getScrollElement: () => scroll,
+      estimateSize: (index) => (index === 0 ? 28 : 34),
+      getItemKey: (index) => (index === 0 ? 'fold-exact' : 'tool-exact'),
+      measureElement: measureTranscriptRow,
+      scrollToFn: (offset, options) => {
+        scroll.scrollTop = offset + (options.adjustments ?? 0);
+      },
+      observeElementRect: (_inst, cb) => { cb({ width: 760, height: 500 }); },
+      observeElementOffset: (_inst, cb) => { cb(scrollTop, false); },
+    });
+    const cleanupMount = instance._didMount();
+    instance.scrollElement = scroll;
+    instance.scrollOffset = scrollTop;
+    instance.elementsCache.set('fold-exact', row0);
+    instance.elementsCache.set('tool-exact', row1);
+    instance.getTotalSize();
+
+    const anchoring = installTranscriptAnchoring(instance, stick);
+    const resizeSpy = vi.spyOn(instance, 'resizeItem');
+
+    try {
+      // Simulate initial live-RO provisional mount for both rows: TanStack resizeItem sees delta===0
+      // and leaves itemSizeCache unset while provisionalRowKeys contains both keys.
+      expect(measureTranscriptRow(row0, undefined, instance)).toBe(28);
+      expect(measureTranscriptRow(row1, undefined, instance)).toBe(34);
+      expect(instance.itemSizeCache.has('fold-exact')).toBe(false);
+      expect(instance.itemSizeCache.has('tool-exact')).toBe(false);
+
+      // 1. reconcileMountedRows settles exact-estimate row0 into itemSizeCache without calling resizeItem.
+      // Remove row1 temporarily so we can verify row1 via measureTranscriptRow(entry !== undefined) next.
+      instance.elementsCache.delete('tool-exact');
+      expect(reconcileMountedRows(instance)).toBe(false);
+      expect(instance.itemSizeCache.get('fold-exact')).toBe(28);
+      expect(resizeSpy).not.toHaveBeenCalled();
+      expect(row0RectSpy).toHaveBeenCalledTimes(1);
+
+      // Second reconcileMountedRows must perform 0 getBoundingClientRect calls on row0 and return false.
+      row0RectSpy.mockClear();
+      expect(reconcileMountedRows(instance)).toBe(false);
+      expect(row0RectSpy).not.toHaveBeenCalled();
+
+      // 2. ResizeObserver delivery (`entry !== undefined`) for exact-estimate row1 also commits
+      // itemSizeCache and clears provisionalRowKeys so later reconcileMountedRows does 0 reads.
+      instance.elementsCache.set('tool-exact', row1);
+      const roEntry = { borderBoxSize: [{ blockSize: 34, inlineSize: 760 }] } as unknown as ResizeObserverEntry;
+      expect(measureTranscriptRow(row1, roEntry, instance)).toBe(34);
+      expect(instance.itemSizeCache.get('tool-exact')).toBe(34);
+      row1RectSpy.mockClear();
+      expect(reconcileMountedRows(instance)).toBe(false);
+      expect(row1RectSpy).not.toHaveBeenCalled();
+
+      // 3. Expanding a spanning row whose initial measurement matched estimate must NOT be misclassified
+      // as `firstMeasure: true` (row1 spans scrollTop=40: start=28, size=34 -> [28..62]).
+      scrollTop = 40;
+      instance.scrollOffset = 40;
+      instance.resizeItem(1, 234);
+      expect(scrollTop).toBe(40);
+    } finally {
+      cleanupMount();
+      anchoring.dispose();
+      scroll.remove();
+      uaSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
+  });
 });

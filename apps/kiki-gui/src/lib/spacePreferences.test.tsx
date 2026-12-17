@@ -370,7 +370,7 @@ describe('frame and both preference surfaces consuming a server switch', () => {
       const held = spaceAuthoritySnapshot();
       const keyB = [...spaceSettingsKeys.detail('h-acme'), 'server-b'];
       const cachedB = query.getQueryData(keyB);
-      const css = document.documentElement.style.getPropertyValue('--spacing');
+      const css = getComputedStyle(document.documentElement).getPropertyValue('--spacing').trim();
       expect(css).toBe('0.29rem');
       expect(held.identity).toEqual({ serverId: 'server-b', homeId: 'h-acme' });
       expect(held.drafts.theme).toBe('system');
@@ -390,7 +390,7 @@ describe('frame and both preference surfaces consuming a server switch', () => {
       await flush();
       expect(spaceAuthoritySnapshot()).toBe(held);
       expect(query.getQueryData(keyB)).toBe(cachedB);
-      expect(document.documentElement.style.getPropertyValue('--spacing')).toBe(css);
+      expect(getComputedStyle(document.documentElement).getPropertyValue('--spacing').trim()).toBe(css);
       expect(effectiveBackgroundPrefs().light).toBeNull();
       expect(readStoredBackgroundPrefs().light?.media[0]?.id).toBe('local-example');
       expect(document.querySelector('[data-space-change-dialog]')).toBeNull();
@@ -555,5 +555,33 @@ describe('confirmed endpoint identity consumers', () => {
     });
     await flush();
     expect(read).not.toHaveBeenCalled();
+  });
+
+  it('surfaces write errors with a retry button in the main space instead of staying hidden', async () => {
+    const preview = vi.fn()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ token: 'retry-ok', rows: [{ id: 'pref:theme' }] });
+    const apply = vi.fn().mockResolvedValue({
+      detail: detail({ id: 'main', primary: true, preferences: { ...DEFAULT_SPACE_PREFERENCES, theme: 'dark' } }),
+    });
+    const client = mockClient({
+      detail: () => Promise.resolve(detail({ id: 'main', primary: true })),
+      preview,
+      apply,
+    });
+    await renderEndpoint(client, 'main');
+    expect(document.querySelector('[data-pref-origin="theme-main"]')).toBeNull();
+    await act(async () => {
+      expect(await writeSpacePreferenceItem('theme', 'dark')).toBe(false);
+    });
+    const origin = document.querySelector('[data-pref-origin="theme-main"]');
+    expect(origin).not.toBeNull();
+    expect(origin?.querySelector('[role="alert"]')).not.toBeNull();
+    const retry = origin?.querySelector<HTMLButtonElement>('[data-pref-origin-retry="theme"]');
+    expect(retry).not.toBeNull();
+    await act(async () => { retry!.click(); });
+    await flush();
+    expect(apply).toHaveBeenCalledOnce();
+    expect(document.querySelector('[data-pref-origin="theme-main"]')).toBeNull();
   });
 });

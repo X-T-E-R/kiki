@@ -146,15 +146,15 @@ export function SkinFiles() {
   const [exportName, setExportName] = useState('');
   const [feedback, setFeedback] = useState<Feedback>(null);
   const [importing, setImporting] = useState(false);
-  const [pendingReplace, setPendingReplace] = useState<{ skin: unknown; id: string } | null>(null);
+  const [pendingReplace, setPendingReplace] = useState<{ skin: unknown; id: string; filename?: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const directory = userSkins.data.directory ?? getUserSkinsDirectory();
 
-  const importSkin = async (rawSkin: unknown, replace: boolean) => {
+  const importSkin = async (rawSkin: unknown, replace: boolean, filename?: string) => {
     setImporting(true);
     setFeedback(null);
     try {
-      const result = await installSingleSkin(endpoint, rawSkin, replace);
+      const result = await installSingleSkin(endpoint, rawSkin, replace, filename);
       userSkins.refetch();
       writeSkinPrefs({ selection: { source: 'user', id: result.skin.id } });
       setFeedback({
@@ -164,7 +164,7 @@ export function SkinFiles() {
     } catch (error) {
       if (error instanceof AppearanceApiError && error.code === 40919) {
         const id = /"([^"]+)"/.exec(error.message)?.[1] ?? '';
-        setPendingReplace({ skin: rawSkin, id });
+        setPendingReplace({ skin: rawSkin, id, filename });
         return;
       }
       setFeedback({
@@ -179,7 +179,7 @@ export function SkinFiles() {
   const handleFileChange = async (file: File) => {
     try {
       const parsed: unknown = JSON.parse(await file.text());
-      await importSkin(parsed, false);
+      await importSkin(parsed, false, file.name);
     } catch (error) {
       setFeedback({
         tone: 'error',
@@ -283,9 +283,9 @@ export function SkinFiles() {
         tone="default"
         overlayId="skin-json-replace"
         onConfirm={() => {
-          const skin = pendingReplace?.skin;
+          const pending = pendingReplace;
           setPendingReplace(null);
-          if (skin !== undefined) void importSkin(skin, true);
+          if (pending !== null) void importSkin(pending.skin, true, pending.filename);
         }}
         onCancel={() => { setPendingReplace(null); }}
       />

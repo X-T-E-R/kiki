@@ -135,6 +135,7 @@ export function Dialog({
     typeof document !== 'undefined' && document.activeElement instanceof HTMLElement ? document.activeElement : null,
   );
   const previousFocusRef = useRef<HTMLElement | null>(previousFocus);
+  const backdropPointerDownRef = useRef(false);
 
   const coarse = useCoarsePointer();
   useLayerHistory(overlayId, coarse && dismissible, onClose);
@@ -300,10 +301,25 @@ export function Dialog({
           <BaseDialog.Backdrop className="sr-only" />
           <BaseDialog.Viewport
             {...overlayData}
-            className={overlayClassName ?? (panelClassName === undefined ? DIALOG_SHEET_OVERLAY_CLASS : CENTERED_OVERLAY_CLASS)}
+            className={`${overlayClassName ?? (panelClassName === undefined ? DIALOG_SHEET_OVERLAY_CLASS : CENTERED_OVERLAY_CLASS)} [-webkit-app-region:no-drag]`}
             style={depth === undefined ? undefined : { zIndex: MODAL_BASE_Z_INDEX + depth }}
             onPointerDown={(event) => {
-              if (dismissibleRef.current && event.target === event.currentTarget && isTopModal()) {
+              const hitBackdrop =
+                event.target === event.currentTarget &&
+                event.button === 0 &&
+                !hasOwnedModalEscapePortal(overlayId) &&
+                !hasOpenOwnedFloatingPortal(overlayId);
+              backdropPointerDownRef.current = hitBackdrop;
+              if (hitBackdrop) {
+                event.stopPropagation();
+              }
+            }}
+            onClick={(event) => {
+              const startedOnBackdrop = backdropPointerDownRef.current;
+              backdropPointerDownRef.current = false;
+              if (startedOnBackdrop && event.target === event.currentTarget && dismissibleRef.current && isTopModal()) {
+                event.preventDefault();
+                event.stopPropagation();
                 closeRef.current();
               }
             }}

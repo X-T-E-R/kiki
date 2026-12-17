@@ -184,8 +184,16 @@ export function loadCachedSpacePreferences(homeId: string, serverId?: string): v
   if (identity === null || (holdsIdentity(identity) && state.loaded)) return;
   const cached = serverId === undefined ? boot?.values ?? null : cache.entries[spaceIdentityKey(identity)] ?? null;
   const confirmed = cache.authorities[spaceIdentityKey(identity)] === true ? cached : null;
+  const preserveDrafts =
+    (state.identity === null || holdsIdentity(identity)) &&
+    (Object.keys(state.drafts).length > 0 || Object.keys(state.writes).length > 0);
   if (!holdsIdentity(identity)) resetGeneration();
-  publish({ ...IDLE, identity, confirmed });
+  publish({
+    ...IDLE,
+    identity,
+    confirmed,
+    ...(preserveDrafts ? { drafts: state.drafts, writes: state.writes } : {}),
+  });
 }
 
 /** Accept a fresh detail without discarding this identity's unsaved edits. */
@@ -317,9 +325,25 @@ export async function writeSpacePreferenceBatch(
   values: Partial<SpacePreferenceValues>,
 ): Promise<boolean> {
   const active = ports;
-  const client = active?.client() ?? null;
-  const identity = active?.identity() ?? null;
-  if (active === undefined || client === null || identity === null || active.spaceId() !== identity.homeId) return false;
+  if (active === undefined) return false;
+  const items = (Object.keys(SPACE_ITEM_IDS) as SpacePreferenceItem[]).filter((item) => values[item] !== undefined);
+  if (items.length === 0) return false;
+  const client = active.client();
+  const identity = active.identity();
+  if (client === null || identity === null || identity.serverId === '' || active.spaceId() !== identity.homeId) {
+    const drafts = { ...state.drafts };
+    const writes = { ...state.writes };
+    const error = new Error('Space server is unidentified');
+    for (const item of items) {
+      drafts[item] = values[item];
+      writes[item] = { state: 'error' as const, error };
+    }
+    publish({ ...state, drafts, writes });
+    return false;
+  }
+  if (!holdsIdentity(identity)) {
+    loadCachedSpacePreferences(identity.homeId, identity.serverId);
+  }
   return writeSpacePreferenceValues(client, identity, values);
 }
 

@@ -1,116 +1,28 @@
 html[data-window-chrome='overlay'] {
   /* The native rectangle describes the usable area, not the buttons. */
   --kiki-caption-right: max(0px, calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, calc(100vw - 140px))));
+  --kiki-titlebar-height: env(titlebar-area-height, 32px);
 }
 
-html[data-window-chrome='overlay'] :where(
-  .conversation-header-slot > *,
-  [data-window-chrome-header],
-  [data-room-header],
-  [data-room-members-header],
-  [data-sidebar-header],
-  [data-rail-pinned],
-  [data-preview-head-mode],
-  [data-connect-screen],
-  .app-stage > :is([data-app-banner], [role='status'])
-) {
-  -webkit-app-region: drag;
-}
-
-html[data-window-chrome='overlay'] :where(
-  .conversation-header-slot > *,
-  [data-window-chrome-header],
-  [data-room-header],
-  [data-room-members-header],
-  [data-sidebar-header],
-  [data-rail-pinned],
-  [data-preview-head-mode],
-  .app-stage > :is([data-app-banner], [role='status'])
-) :where(
-  a[href], button, input, textarea, select, label, summary,
-  [contenteditable]:not([contenteditable='false']), [draggable='true'], [tabindex],
-  [role='button'], [role='tab'], [role='link'], [role='menuitem'],
-  [role='menuitemcheckbox'], [role='menuitemradio'], [role='combobox'],
-  [role='switch'], [role='checkbox'], [role='radio'], [role='option'],
-  [role='slider'], [role='menu'], [role='listbox'], [role='dialog']
-),
-html[data-window-chrome='overlay'] :where(
-  [data-connect-screen] > *,
-  [data-sidebar-resizer], [data-rail-resizer], .preview-workspace__resizer, [role='separator']
-) {
-  -webkit-app-region: no-drag;
-}
-
-@media (max-width: 1023px) {
-  /* The narrow inspector is itself fixed. Its transformed wrapper would
-   * otherwise give it a zero-width containing block. */
-  html[data-window-chrome='overlay'] .conversation-rail-slot > .app-rail-shell {
-    display: contents;
-  }
-}
-
-html[data-window-chrome='overlay']:not([data-window-chrome-leading]) {
-  /* Standalone pages and floating panes can reach the window edge. */
-  & :where([data-window-chrome-header], [data-room-header], .app-stage > :is([data-app-banner], [role='status'])) {
-    padding-right: max(1.5rem, calc(var(--kiki-caption-right) + 0.5rem));
-  }
-
-  /* Only the rightmost docked pane loses room to the native buttons. Keep the
-   * padding on the header child so its full-width border and background stay
-   * intact beneath the 48px overlay. */
-  & .conversation-header-slot > * {
-    padding-right: var(--kiki-caption-right);
-  }
-
-  /* Keep the minimum-width inspector's tabs and close button usable. The
-   * close button bleeds 6px into the normal right gutter. */
-  & .conversation-rail-slot > .app-rail-shell,
-  & .conversation-rail-slot > .app-rail-shell > .app-rail {
-    min-width: max(240px, calc(var(--kiki-caption-right) + 10rem));
-  }
-
-  & :where([data-rail-pinned], [data-room-members-header]) {
-    padding-right: max(1rem, calc(var(--kiki-caption-right) + 0.5rem));
-  }
-
-  & [data-preview-head-mode] {
-    padding-right: max(1rem, calc(var(--kiki-caption-right) + 0.5rem));
-  }
-
-  @media (min-width: 1024px) {
-    & .conversation-row:has(> .conversation-preview-slot > .preview-workspace:not(.preview-workspace--overlay):not([hidden])) .conversation-header-slot > *,
-    & .conversation-row:has(> .conversation-rail-slot > .app-rail-shell):not(:has(> .conversation-rail-slot > [data-rail-backdrop])) .conversation-header-slot > *,
-    & .conversation-row:has(> .conversation-rail-slot > .app-rail-shell):not(:has(> .conversation-rail-slot > [data-rail-backdrop])) .preview-workspace:not([data-preview-fullscreen]) [data-preview-head-mode],
-    & [data-room-page]:has([data-room-members]) [data-room-header] {
-      padding-right: revert-layer;
-    }
-  }
-
-  @media (max-width: 639px) {
-    & [data-sidebar-header] {
-      padding-right: var(--kiki-caption-right);
-    }
-  }
-}
-
-/* Some Linux window managers put buttons on the left (or on both ends).
- * Keep those off the first space-switcher and sidebar controls. */
-html[data-window-chrome='overlay'][data-window-chrome-leading] #root {
-  padding-top: env(titlebar-area-height, 48px);
+/* Unified compact top window-chrome strip for Windows and Linux titleBarOverlay.
+ * Keeping native caption controls above the rounded workspace cards avoids
+ * overlap with card corners, red close-hover bleed, and rail-collapse icons. */
+html[data-window-chrome='overlay'] #root {
+  padding-top: var(--kiki-titlebar-height);
   background-color: var(--color-canvas);
 }
 
-html[data-window-chrome='overlay'][data-window-chrome-leading] #root::before {
+html[data-window-chrome='overlay'] #root::before {
   position: fixed;
   inset: 0 var(--kiki-caption-right) auto env(titlebar-area-x, 0px);
-  height: env(titlebar-area-height, 48px);
+  height: var(--kiki-titlebar-height);
   content: '';
   -webkit-app-region: drag;
 }
 
-html[data-window-chrome='overlay'][data-window-chrome-leading] {
+html[data-window-chrome='overlay'] {
   & .kiki-drawer-viewport-left {
-    top: env(titlebar-area-height, 48px);
+    top: var(--kiki-titlebar-height);
   }
 
   & .kiki-drawer-left {
@@ -118,32 +30,45 @@ html[data-window-chrome='overlay'][data-window-chrome-leading] {
   }
 
   & .preview-workspace--overlay {
-    top: env(titlebar-area-height, 48px);
-    height: calc(var(--kiki-visual-height, 100%) - env(titlebar-area-height, 48px));
+    top: var(--kiki-titlebar-height);
+    height: calc(var(--kiki-visual-height, 100%) - var(--kiki-titlebar-height));
+  }
+
+  @media (min-width: 768px) {
+    /* The 32px chrome strip itself supplies the top canvas gutter above the cards. */
+    & .app-stage {
+      padding-top: 0;
+    }
   }
 
   @media (max-width: 1023px) {
+    /* The narrow inspector is itself fixed. Its transformed wrapper would
+     * otherwise give it a zero-width containing block. */
+    & .conversation-rail-slot > .app-rail-shell {
+      display: contents;
+    }
+
     & :is(.app-rail, .preview-workspace) {
-      top: env(titlebar-area-height, 48px);
-      height: calc(var(--kiki-visual-height, 100%) - env(titlebar-area-height, 48px));
+      top: var(--kiki-titlebar-height);
+      height: calc(var(--kiki-visual-height, 100%) - var(--kiki-titlebar-height));
     }
 
     & [data-room-page] > div:has(> [data-room-members]) {
-      top: env(titlebar-area-height, 48px);
+      top: var(--kiki-titlebar-height);
     }
   }
 
   @media (max-width: 767px) {
     & .app-sidebar {
-      top: env(titlebar-area-height, 48px);
-      height: calc(var(--kiki-visual-height, 100%) - env(titlebar-area-height, 48px));
+      top: var(--kiki-titlebar-height);
+      height: calc(var(--kiki-visual-height, 100%) - var(--kiki-titlebar-height));
     }
   }
 
   @media (min-width: 768px) and (max-width: 1359px) {
     &:has(.conversation-row .preview-workspace:not([hidden]):not([data-preview-fullscreen])) .app-sidebar.open {
-      top: env(titlebar-area-height, 48px);
-      height: calc(var(--kiki-visual-height, 100%) - env(titlebar-area-height, 48px));
+      top: var(--kiki-titlebar-height);
+      height: calc(var(--kiki-visual-height, 100%) - var(--kiki-titlebar-height));
     }
   }
 }

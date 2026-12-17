@@ -74,7 +74,9 @@ function mediaIds(prefs: BackgroundPrefs): Set<string> {
  */
 function writeSlot(prefs: BackgroundPrefs, theme: ResolvedTheme, slot: BackgroundSlot | null): void {
   const key = editKeyForTheme(prefs, theme);
-  const next: BackgroundPrefs = { ...prefs, [key]: slot };
+  const next: BackgroundPrefs = prefs.linked && slot === null
+    ? { ...prefs, light: null, dark: null }
+    : { ...prefs, [key]: slot };
   const before = mediaIds(prefs);
   const after = mediaIds(next);
   writeBackgroundPrefs(next);

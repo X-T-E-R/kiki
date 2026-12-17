@@ -679,7 +679,6 @@ describe('server spacing consumption', () => {
       expect(preview).toHaveBeenCalledWith('main', {
         action: 'edit',
         changes: [
-          { id: 'pref:skin', value: { source: 'builtin', id: 'paper' } },
           { id: 'pref:tweaks', value: { spacing: wire, radius: 6 } },
         ],
       });

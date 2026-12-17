@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { errorText } from '@kiki/session-core/i18n';
@@ -17,9 +17,9 @@ import {
   spaceSettingsTargetOf,
   spaceSettingsClientKey,
 } from '../../../lib/spaceSettings';
-import { readSpacePreferenceDetail } from '../../../lib/spaceAuthority';
+import { readSpacePreferenceDetail, retrySpacePreferenceItem } from '../../../lib/spaceAuthority';
 import { useSpaceAuthorityState } from '../../../lib/spacePreferences';
-import { backgroundIsDeviceOnly } from '../../../lib/skins/background';
+import { backgroundIsDeviceOnly, subscribeBackgroundPrefs } from '../../../lib/skins/background';
 import { useConnection } from '../../../state/connection';
 import { Icon } from '../../icons';
 import { SpaceChangeDialog } from './SpaceChangeDialog';
@@ -63,6 +63,11 @@ function SpacePrefOriginContext({ item, label, target }: SpacePrefOriginProps & 
   const [failure, setFailure] = useState<unknown>(null);
   const [justSaved, setJustSaved] = useState(false);
   const authority = useSpaceAuthorityState();
+  const deviceOnly = useSyncExternalStore(
+    subscribeBackgroundPrefs,
+    () => item === 'background' && backgroundIsDeviceOnly(),
+    () => false,
+  );
   const active = useRef(false);
   useEffect(() => {
     active.current = true;
@@ -90,13 +95,50 @@ function SpacePrefOriginContext({ item, label, target }: SpacePrefOriginProps & 
     retry: false,
   });
 
-  if (!inSpace && identity !== null) return null;
+  const write = authority.writes[item];
+  const writeError = write?.state === 'error' ? errorText(locale, write.error) : undefined;
+  const hasDraft = authority.drafts[item] !== undefined;
+
+  if (!inSpace && identity !== null) {
+    if (writeError === undefined && !deviceOnly) return null;
+    return (
+      <span data-pref-origin={`${item}-main`} className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px]">
+        {writeError === undefined ? null : (
+          <span role="alert" className="flex flex-wrap items-center gap-1.5 text-danger">
+            {t('st.spaces.origin.unsaved')}
+            <span className="text-ink-faint">{writeError}</span>
+            {hasDraft ? (
+              <button
+                type="button"
+                data-pref-origin-retry={item}
+                className="rounded px-1 text-ink-soft underline decoration-hairline-strong underline-offset-2 hover:text-ink focus-visible:outline-2 focus-visible:outline-selected-ink"
+                onClick={() => { retrySpacePreferenceItem(item); }}
+              >
+                {t('st.spaces.settingsRetry')}
+              </button>
+            ) : null}
+          </span>
+        )}
+        {deviceOnly ? (
+          <span className="basis-full text-[11.5px] leading-4 text-ink-faint">
+            {t('st.spaces.origin.deviceOnlyBackground')}
+          </span>
+        ) : null}
+      </span>
+    );
+  }
   if (detail.isError || identity === null) {
     return (
       <span data-pref-origin={`${item}-unknown`} className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-ink-faint">
         {t('st.spaces.origin.unknown')}
-        <button type="button" className="rounded px-1 underline decoration-hairline-strong underline-offset-2 hover:text-ink focus-visible:outline-2 focus-visible:outline-selected-ink"
-          onClick={() => { void detail.refetch(); }}>
+        {writeError === undefined ? null : (
+          <span role="alert" className="text-danger">{t('st.spaces.origin.unsaved')}</span>
+        )}
+        <button type="button" data-pref-origin-retry={item} className="rounded px-1 underline decoration-hairline-strong underline-offset-2 hover:text-ink focus-visible:outline-2 focus-visible:outline-selected-ink"
+          onClick={() => {
+            if (hasDraft && identity !== null) retrySpacePreferenceItem(item);
+            void detail.refetch();
+          }}>
           {t('st.spaces.settingsRetry')}
         </button>
       </span>
@@ -110,10 +152,7 @@ function SpacePrefOriginContext({ item, label, target }: SpacePrefOriginProps & 
   const stateText = fixed
     ? t(row.selection.reason === 'edited' ? 'st.spaces.origin.edited' : 'st.spaces.origin.fixed')
     : t('st.spaces.origin.follow');
-  const write = authority.writes[item];
   const saving = busy || write?.state === 'saving';
-  const writeError = write?.state === 'error' ? errorText(locale, write.error) : undefined;
-  const deviceOnly = item === 'background' && backgroundIsDeviceOnly();
 
   const remember = (next: SpaceDetail) => {
     if (!active.current) return;
@@ -178,6 +217,16 @@ function SpacePrefOriginContext({ item, label, target }: SpacePrefOriginProps & 
         <span role="alert" className="flex items-center gap-1 text-[11.5px] text-danger">
           {t('st.spaces.origin.unsaved')}
           <span className="text-ink-faint">{writeError}</span>
+          {hasDraft ? (
+            <button
+              type="button"
+              data-pref-origin-retry={item}
+              className="rounded px-1 text-ink-soft underline decoration-hairline-strong underline-offset-2 hover:text-ink focus-visible:outline-2 focus-visible:outline-selected-ink"
+              onClick={() => { retrySpacePreferenceItem(item); }}
+            >
+              {t('st.spaces.settingsRetry')}
+            </button>
+          ) : null}
         </span>
       )}
       <button type="button" data-pref-origin-menu={item} aria-haspopup="menu" aria-label={t('st.spaces.origin.menuAria', { name: label })}

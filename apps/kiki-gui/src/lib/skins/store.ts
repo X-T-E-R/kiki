@@ -264,7 +264,10 @@ export function writeSkinPrefs(patch: Partial<SkinPrefs>): void {
   // A space that carries its own preferences owns them: the edit is a space
   // change, and the device key is left alone so it keeps meaning "this machine".
   if (spacePreferenceEnabled()) {
-    void writeSpacePreferenceBatch(skinPrefsToSpaceValues(next, patch.tweaks !== undefined));
+    const batch: Partial<SpacePreferenceValues> = {};
+    if (patch.selection !== undefined) batch.skin = next.selection;
+    if (patch.tweaks !== undefined) batch.tweaks = tweaksToSpace(next.tweaks);
+    if (Object.keys(batch).length > 0) void writeSpacePreferenceBatch(batch);
     return;
   }
   try {
