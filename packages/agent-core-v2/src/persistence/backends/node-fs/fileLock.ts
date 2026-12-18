@@ -60,6 +60,10 @@ export function sessionLockKey(scope: string): string {
   return `${createHash('sha256').update(scope).digest('hex')}.lock`;
 }
 
+export function promptIngressLockKey(scope: string): string {
+  return `ingress-${createHash('sha256').update(scope).digest('hex')}.lock`;
+}
+
 const DEFAULT_LEASE_MS = 120_000;
 const DEFAULT_RENEW_INTERVAL_MS = 45_000;
 const TAKEOVER_SETTLE_BASE_MS = 60;
@@ -1224,7 +1228,7 @@ class FileLock implements IStorageLock {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'EEXIST') return false;
       if (isHardLinkUnsupported(error)) {
-        return this.tryCreateDirect();
+        return await this.tryCreateDirect();
       }
       throw error;
     } finally {

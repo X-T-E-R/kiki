@@ -26,7 +26,7 @@ import { JsonAtomicDocumentStore } from '#/persistence/backends/node-fs/atomicDo
 import { FileStorageService } from '#/persistence/backends/node-fs/fileStorageService';
 import { SqliteQueryStore } from '#/persistence/backends/sqlite/sqliteQueryStore';
 import { drainQueryStoreDisposals } from '#/persistence/queryStoreDisposals';
-import type { IFileSystemStorageService } from '#/persistence/interface/storage';
+import { IFileSystemStorageService } from '#/persistence/interface/storage';
 import type { ILogService } from '#/_base/log/log';
 import { IUsageFactStore } from '#/app/usageFacts/usageFactStore';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
@@ -85,6 +85,7 @@ function coldPathAccessor(options: ColdPathOptions): ServicesAccessor {
       },
     ],
     [ISessionIndex, { get: async () => options.indexSummary ?? summary }],
+    [IFileSystemStorageService, { pathFor: () => undefined }],
     [IBootstrapService, { scope: () => 'sessions' }],
     [
       IAtomicDocumentStore,
@@ -699,7 +700,7 @@ describe('updateColdSessionProfile', () => {
         querySpy.mockRestore();
       }
     } finally {
-      index.dispose();
+      await index.dispose();
       changeEmitter.dispose();
       await queryStore.close();
       await drainQueryStoreDisposals();

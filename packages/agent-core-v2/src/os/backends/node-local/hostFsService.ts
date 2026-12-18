@@ -1,4 +1,6 @@
+import { constants as fsConstants } from 'node:fs';
 import {
+  access,
   appendFile,
   copyFile as nodeCopyFile,
   lstat,
@@ -189,6 +191,7 @@ export class HostFileSystem implements IHostFileSystem {
         isSymbolicLink: s.isSymbolicLink(),
         size: s.size,
         mtimeMs: s.mtimeMs,
+        dev: s.dev,
         ino: s.ino,
         mode: s.mode,
         uid: s.uid,
@@ -207,6 +210,7 @@ export class HostFileSystem implements IHostFileSystem {
         isSymbolicLink: s.isSymbolicLink(),
         size: s.size,
         mtimeMs: s.mtimeMs,
+        dev: s.dev,
         ino: s.ino,
         mode: s.mode,
         uid: s.uid,
@@ -259,6 +263,15 @@ export class HostFileSystem implements IHostFileSystem {
       await nodeCopyFile(src, dest);
     } catch (error) {
       throw toHostFsError(error, { path: dest, op: 'copyFile' });
+    }
+  }
+
+  async isWritable(path: string): Promise<boolean> {
+    try {
+      await access(path, fsConstants.R_OK | fsConstants.W_OK);
+      return true;
+    } catch {
+      return false;
     }
   }
 }

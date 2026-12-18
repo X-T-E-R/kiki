@@ -688,6 +688,8 @@ export * from '#/workspace/sessionLifecycle/sessionLifecycle';
 export * from '#/workspace/sessionLifecycle/sessionLifecycleEvents';
 export * from '#/workspace/sessionLifecycle/sessionLifecycleService';
 export * from '#/workspace/sessionLifecycle/coldSessionArchive';
+export { SESSION_LOCK_SCOPE, sessionLockKey, promptIngressLockKey } from '#/persistence/backends/node-fs/fileLock';
+export * from '#/workspace/sessionLifecycle/coldSessionMove';
 export * from '#/workspace/sessionLifecycle/sessionGroupAuthority';
 export * from '#/workspace/sessionLifecycle/internal/addressing';
 import '#/app/sessionExport/errors';

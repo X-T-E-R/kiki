@@ -125,6 +125,18 @@ Archiving a thread also archives its attached conversations, including deeper de
 
 Archive preserves history and keeps the worktree unless you select **Also remove its worktree** in the confirmation. If archiving is refused, the dialog shows the reason and keeps your choice for retry; the worktree is not removed. Resolve the reported issue before retrying. After a successful archive, worktree removal still keeps checkouts with uncommitted changes or unpushed commits.
 
+### Move a session to another workspace
+
+To move a closed local session into another registered local workspace (for example, after renaming or deleting its original folder), open the session's menu and choose **Move to workspace…**, or call `POST /api/sessions/{session_id}/move` with `target_workspace_id` or `target_cwd`. The dialog runs a non-mutating precheck (`dry_run: true`) before moving and lists any blockers that must be cleared first.
+
+A cold move transfers the saved session directory, keeping its session ID, Wire history, attachments, and metadata while updating the session's recorded working directory and workspace ownership. Moving works even when the old workspace folder no longer exists on disk.
+
+Boundaries enforced by cold session move:
+
+- **Closed local sessions only**: live or loaded sessions, cross-process locked sessions, temporary sessions, Git worktree sessions, SSH or non-local runtime sessions, and sessions with interrupted turns, pending approvals or questions, durable queued prompts, or unsettled background tasks are blocked until resolved.
+- **No silent cascades**: sessions with linked child sessions, subagents pinned to explicit workspace roots, or attached cron tasks (especially script-bound schedules) are blocked rather than moved partially.
+- **Independent workspace boundaries**: workspace trust is never copied or weakened across workspaces, workspace memory stays in its own workspace, and existing message text and user project files on disk are left untouched.
+
 Open **Settings → Sessions → Manage archived conversations** to browse saved archives by title, workspace and time. Search matches titles and workspaces across pages; opening a conversation reads its history without restoring it. Return to the archive manager to continue browsing.
 
 **Delete** permanently removes that conversation and its still-attached archived descendants; explicitly top-level threads remain independent, and unarchived conversations are kept. **Delete all archived conversations** covers every archive in the current connection's home, across all pages and regardless of the search. Both actions ask for confirmation; cancelling leaves the data unchanged. Deletion cannot be undone. The page stays pending until the operation finishes, then refreshes the list. If some items fail, it lists those items rather than reporting complete success; check the refreshed list before retrying.

@@ -189,6 +189,7 @@ import { invalidatePersonaSessionLists } from '../lib/personaFreshness';
 import { PersonaAvatar, personaAvatarOf } from './persona/PersonaAvatar';
 import { JoinRoomDialog, NewThreadRoomDialog } from './room/ThreadRoomDialogs';
 import { isSubagentSession, ROOM_MAX_MEMBERS, useThreadCommsEnabled } from './room/threadRooms';
+import { MoveSessionWorkspaceDialog } from './MoveSessionWorkspaceDialog';
 import { WorktreeArchiveDialog } from './WorktreeArchiveDialog';
 import { WorktreeMark } from './WorktreeMark';
 import { ThreadTitle } from './ThreadTitle';
@@ -1612,6 +1613,7 @@ export function Sidebar({
     return map;
   }, [sidebarUnitBuckets]);
   const closeRenameEditor = useCallback(() => { setRenaming(null); }, []);
+  const [movingWorkspace, setMovingWorkspace] = useState<{ readonly session: Session; readonly spaceKey?: string } | null>(null);
   const [confirmArchiveWorktree, setConfirmArchiveWorktree] = useState<Session | null>(null);
   const [deletingRoom, setDeletingRoom] = useState<Extract<ConversationListItem, { kind: 'room' }> | null>(null);
   const [roomActionBusy, setRoomActionBusy] = useState(false);
@@ -5178,6 +5180,14 @@ export function Sidebar({
           onAction={(action) => { runAction(menuItem.session, action); }}
           onArchive={() => { archive(menuItem.session, menuItem.key, menuItem.spaceKey); }}
           onRestore={() => { restore(menuItem.session, menuItem.spaceKey); }}
+          onMoveWorkspace={
+            !menuItem.isRemote && typeof clientForSpace(menuItem.spaceKey).moveSession === 'function'
+              ? () => {
+                  setMovingWorkspace({ session: menuItem.session, spaceKey: menuItem.spaceKey });
+                  setMenu(null);
+                }
+              : undefined
+          }
           archiving={pendingArchives.has(menuItem.key)}
           privateBusy={pendingPrivacy.has(menuItem.id)}
           threadCommsEnabled={menuItem.isRemote === true ? false : threadCommsEnabled}
@@ -5334,6 +5344,38 @@ export function Sidebar({
           overlayId="sidebar-room-delete-confirm"
           onConfirm={() => { deleteRoom(deletingRoom); }}
           onCancel={() => { setDeletingRoom(null); }}
+        />
+      ) : null}
+      {movingWorkspace !== null ? (
+        <MoveSessionWorkspaceDialog
+          session={movingWorkspace.session}
+          client={clientForSpace(movingWorkspace.spaceKey)}
+          workspaceOptions={movingWorkspace.spaceKey === currentSpaceKey ? workspaceOptions : undefined}
+          onMoved={(response) => {
+            const moved = movingWorkspace;
+            const localChildId = localChildIdOf(moved.spaceKey);
+            const remoteConnId = remoteConnIdOf(moved.spaceKey);
+            if (localChildId !== undefined) {
+              void onRefreshLocalHomeSpace?.(localChildId);
+            } else if (remoteConnId !== undefined) {
+              void onRefreshRemoteSpace?.(remoteConnId);
+            } else {
+              void queryClient.invalidateQueries({ queryKey: ['session', moved.session.id] });
+              void queryClient.invalidateQueries({ queryKey: ['archived-sessions'] });
+              void queryClient.invalidateQueries({ queryKey: ['workspaces'] });
+              refreshSessions();
+            }
+            if (
+              activeSessionId === moved.session.id &&
+              (moved.spaceKey ?? currentSpaceKey) === activeRouteSpaceKey &&
+              filters.workspaces.length > 0 &&
+              response.target_workspace_id !== undefined &&
+              !filters.workspaces.includes(response.target_workspace_id)
+            ) {
+              void navigate(scopedSpaceRoute('/new'));
+            }
+          }}
+          onClose={() => { setMovingWorkspace(null); }}
         />
       ) : null}
       {confirmArchiveWorktree?.worktree !== undefined ? (

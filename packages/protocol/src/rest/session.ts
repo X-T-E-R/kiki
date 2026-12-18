@@ -179,6 +179,69 @@ export const exportSessionRequestSchema = /* @__PURE__ */ z
   .strict();
 export type ExportSessionRequest = z.infer<typeof exportSessionRequestSchema>;
 
+export const coldSessionMoveBlockerCodeSchema = /* @__PURE__ */ z.enum([
+  'session_not_found',
+  'session_live',
+  'session_locked',
+  'session_ephemeral',
+  'session_interrupted',
+  'session_worktree',
+  'session_non_local',
+  'session_subagent_workspace_roots',
+  'session_linked_children',
+  'session_attached_cron',
+  'session_pending_interaction',
+  'session_queued_prompts',
+  'session_unsettled_work',
+  'session_unsupported_wire_version',
+  'target_workspace_not_found',
+  'target_workspace_invalid',
+  'target_path_invalid',
+  'target_same_workspace',
+  'target_collision',
+  'move_in_progress',
+]);
+export type ColdSessionMoveBlockerCode = z.infer<typeof coldSessionMoveBlockerCodeSchema>;
+
+export const coldSessionMoveBlockerSchema = /* @__PURE__ */ z.object({
+  code: coldSessionMoveBlockerCodeSchema,
+  message: z.string(),
+  details: z.record(z.string(), z.unknown()).optional(),
+});
+export type ColdSessionMoveBlocker = z.infer<typeof coldSessionMoveBlockerSchema>;
+
+export const moveSessionRequestSchema = /* @__PURE__ */ z
+  .object({
+    target_workspace_id: z.string().min(1).optional(),
+    target_cwd: z.string().min(1).optional(),
+    dry_run: z.boolean().optional(),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    if (value.target_workspace_id === undefined && value.target_cwd === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Provide target_workspace_id or target_cwd',
+        path: ['target_workspace_id'],
+      });
+    }
+  });
+export type MoveSessionRequest = z.infer<typeof moveSessionRequestSchema>;
+
+export const moveSessionResponseSchema = /* @__PURE__ */ z.object({
+  session_id: z.string().min(1),
+  moved: z.boolean(),
+  dry_run: z.boolean(),
+  eligible: z.boolean(),
+  source_workspace_id: z.string().min(1).optional(),
+  source_cwd: z.string().optional(),
+  target_workspace_id: z.string().min(1).optional(),
+  target_cwd: z.string().optional(),
+  blockers: z.array(coldSessionMoveBlockerSchema),
+  session: sessionSchema.optional(),
+});
+export type MoveSessionResponse = z.infer<typeof moveSessionResponseSchema>;
+
 export const updateSessionProfileRequestSchema = sessionUpdateSchema.extend({
   agent_id: z.literal('main', { error: 'Session profiles apply to main only. Use /sessions/{session_id}/agents/{agent_id}/model-switches to switch another agent’s model.' }).optional(),
 });

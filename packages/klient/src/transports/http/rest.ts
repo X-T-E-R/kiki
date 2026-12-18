@@ -284,6 +284,10 @@ export function createHttpRestFacade(transport: HttpRestTransport, validator?: H
         `/sessions/${encodeURIComponent(sessionId)}/profile`,
         { method: 'POST', body },
       ),
+      move: (sessionId: string, body: import('@kiki/protocol').MoveSessionRequest) => transport.json<import('@kiki/protocol').MoveSessionResponse>(
+        `/sessions/${encodeURIComponent(sessionId)}/move`,
+        { method: 'POST', body },
+      ),
       getPersonaSettings: (sessionId: string) => transport.json<import('@kiki/protocol').SessionPersonaSettings>(
         `/sessions/${encodeURIComponent(sessionId)}/persona-settings`,
       ),

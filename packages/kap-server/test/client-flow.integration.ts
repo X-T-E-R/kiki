@@ -1,5 +1,6 @@
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,11 +8,13 @@ import { Readable } from 'node:stream';
 
 import {
   agentScopeOf, getLiveSessionById, IAgentExecutionService, IAgentLifecycleService, IAgentTaskService,
-  IAppendLogStore, IEventDispatcher, IFileService, IFileSystemStorageService, IHomeRuntimeService,
+  IAppendLogStore, IAtomicDocumentStore, IEventDispatcher, IFileService, IFileSystemStorageService, IHomeRuntimeService,
   IMcpOAuthService, IPluginHostService, IRetainedUsageService, ISessionContext, ISessionIndex,
   ISessionIndexMirror, ISessionManager, ISessionMetadata, ITelemetryService, IThreadCommunicationService,
-  IThreadMailboxStore, IUsageFactStore, IUsageReadModel, IWorktreeService, type ServiceIdentifier,
+  IThreadMailboxStore, IUsageFactStore, IUsageReadModel, IWorkspaceService, IWorktreeService,
+  SESSION_LOCK_SCOPE, sessionLockKey, sessionScopeOf, workspacePersistenceScope, type ServiceIdentifier,
 } from '@kiki/agent-core-v2';
+import { readWorkspaceTrust, writeWorkspaceTrust } from '@kiki/agent-core-v2/workspace/workspaceTrust/trustRecord';
 import { InstantiationService } from '@kiki/agent-core-v2/_base/di/instantiationService';
 import { CompactionCancelled, CompactionCompleted, CompactionStarted } from '@kiki/agent-core-v2/agent/fullCompaction/compactionOps';
 import { GoalCreate, GoalUpdate } from '@kiki/agent-core-v2/agent/goal/goalOps';
@@ -26,6 +29,7 @@ import { ExternalClientHost } from '../src/externalClients/host';
 import { NativeExternalClientListenerManager } from '../src/externalClients/listenerManager';
 import { IGlobalSearchService } from '../src/search/searchService';
 import { SqliteSearchHost } from '../src/search/sqlite/host';
+import { deleteArchivedSessions } from '../src/services/archivedSessionDeletion';
 import { ImSessionBridge } from '../src/services/imSession/bridge';
 import { NotificationService } from '../src/services/notifications/notificationService';
 import { WebAccess } from '../src/services/webAccess';
@@ -86,7 +90,7 @@ class ClosePhaseWatch {
       if (settled instanceof Promise || (settled !== null && typeof settled === 'object' && typeof (settled as { then?: unknown }).then === 'function')) {
         return (settled as Promise<unknown>).then(
           (v: unknown) => { finish('done'); return v; },
-          (e: unknown) => { finish('failed', e); throw e; },
+          (error: unknown) => { finish('failed', error); throw error; },
         ) as T;
       }
       finish('done');
@@ -344,7 +348,7 @@ describe('close phase watch', () => {
       const steps = { web: () => new Promise<void>((r) => setTimeout(r, 1200)), checkpoint: () => new Promise<void>((r) => setTimeout(r, 1200)) };
       watch.watch(steps, 'web', 'webAccess.close');
       watch.watch(steps, 'checkpoint', 'session.checkpoints');
-      const okOutcome = awaitNaturalClose({ close: async () => { await steps.web(); await steps.checkpoint(); }, install: () => watch, restoreSpy: () => {}, detail: () => watch.snapshot() }).then(() => undefined, (e) => e as unknown);
+      const okOutcome = awaitNaturalClose({ close: async () => { await steps.web(); await steps.checkpoint(); }, install: () => watch, restoreSpy: () => {}, detail: () => watch.snapshot() }).then(() => undefined, (error) => error as unknown);
       await vi.advanceTimersByTimeAsync(2400);
       expect(await okOutcome).toBeUndefined();
       watch.restore();
@@ -354,7 +358,7 @@ describe('close phase watch', () => {
         const gate = new Promise<void>((r) => { release = r; }), reason = new Error('late close failure');
         const s = { checkpoint: async () => { await gate; if (settlement === 'reject') throw reason; } }, w = new ClosePhaseWatch(), restored = vi.fn();
         w.watch(s, 'checkpoint', 'session.checkpoints');
-        const out = awaitNaturalClose({ close: async () => { await s.checkpoint(); cleaned = true; }, install: () => w, restoreSpy: restored, detail: () => w.snapshot() }).then(() => undefined, (e) => e as unknown);
+        const out = awaitNaturalClose({ close: async () => { await s.checkpoint(); cleaned = true; }, install: () => w, restoreSpy: restored, detail: () => w.snapshot() }).then(() => undefined, (error) => error as unknown);
         await vi.advanceTimersByTimeAsync(2000);
         const err = await out;
         expect(err).toBeInstanceOf(NaturalCloseTimeout);
@@ -371,7 +375,7 @@ describe('close phase watch', () => {
       const dOut = awaitNaturalClose({
         close: async () => { for (let i = 0; i < 12; i++) await dw.track(`cp-${i}`, () => new Promise<void>((r) => setTimeout(r, 1000))); },
         install: () => dw, restoreSpy: dRestored, detail: () => dw.snapshot(),
-      }).then(() => undefined, (e) => e as unknown);
+      }).then(() => undefined, (error) => error as unknown);
       await vi.advanceTimersByTimeAsync(10_000);
       const dErr = await dOut;
       expect(dErr).toBeInstanceOf(NaturalCloseTimeout);
@@ -702,7 +706,7 @@ describe('GUI shared client against an isolated KAP host (shared server partitio
     const id = (await client.createSession({ metadata: { cwd: await nextWorkspace() } })).id;
     expect(getLiveSessionById(host.core.accessor, id)!.accessor.get(IAgentLifecycleService).get('main')).toBeUndefined();
     await Promise.all([
-      client.getAutoCompact(id, 'main').catch((e: Error) => expect(e.message).toContain('Model not set')),
+      client.getAutoCompact(id, 'main').catch((error: Error) => expect(error.message).toContain('Model not set')),
       client.getContextStrategy(id, 'main'),
       client.klient.session(id).agent('main').listMcpSessionCapabilities(),
       client.klient.session(id).agent('main').listModelSwitches(),
@@ -956,7 +960,7 @@ describe('GUI dedicated lifecycle, privacy, and restart proofs', () => {
         await manager.delete(id);
         expect((await host.core.accessor.get(IRetainedUsageService).listDeletedSessions({ deadlineAt: Date.now() + 5_000, recordLimit: 100 })).items).toEqual([]);
         expect((await usage.query({})).summary.session_count).toBe(0);
-      } finally { sub.dispose(); }
+      } finally { await sub.dispose(); }
     });
   }, 40_000);
 
@@ -1114,6 +1118,139 @@ describe('GUI dedicated lifecycle, privacy, and restart proofs', () => {
       } finally {
         offMain(); offChild(); subSpy.mockRestore(); bootSpy.mockRestore(); controller.close();
       }
+    });
+  }, 40_000);
+
+  it('cold-moves an unloaded local session via POST /api/sessions/{id}/move after old root deletion and server restart without copying trust', async () => {
+    await withIsolatedHost(async (ctx) => {
+      const oldRoot = join(ctx.home, 'workspace');
+      const newRoot = join(ctx.home, 'workspace-target');
+      await mkdir(newRoot, { recursive: true });
+      await writeFile(join(newRoot, 'target-marker.txt'), 'moved-ok', 'utf8');
+
+      const docs = ctx.host.core.accessor.get(IAtomicDocumentStore);
+      const workspaces = ctx.host.core.accessor.get(IWorkspaceService);
+      const targetWs = await workspaces.createOrTouch(newRoot);
+      await writeWorkspaceTrust(docs, oldRoot, Date.now());
+      expect(await readWorkspaceTrust(docs, oldRoot)).toBe(true);
+      expect(await readWorkspaceTrust(docs, newRoot)).toBe(false);
+
+      const created = await ctx.client.createSession({ metadata: { cwd: oldRoot }, agent_config: { permission_mode: 'manual' } });
+      await ctx.client.submitPrompt(created.id, { model: 'first', content: [{ type: 'text', text: 'before move' }] });
+      await vi.waitFor(() => { expect(ctx.prov.requests).toHaveLength(1); }, { timeout: 10_000 });
+      await vi.waitFor(async () => { expect(await ctx.client.klient.session(created.id).status()).toBe('idle'); }, { timeout: 10_000 });
+
+      const liveDryRun = await ctx.client.moveSession(created.id, { target_workspace_id: targetWs.id, dry_run: true });
+      expect(liveDryRun.eligible).toBe(false);
+      expect(liveDryRun.moved).toBe(false);
+      expect(liveDryRun.blockers.map((b) => b.code)).toContain('session_live');
+
+      await ctx.restart();
+      await rm(oldRoot, { recursive: true, force: true });
+      expect(getLiveSessionById(ctx.host.core.accessor, created.id)).toBeUndefined();
+
+      const coldDryRun = await ctx.client.moveSession(created.id, { target_workspace_id: targetWs.id, dry_run: true });
+      expect(coldDryRun.eligible).toBe(true);
+      expect(coldDryRun.moved).toBe(false);
+      expect(coldDryRun.blockers).toEqual([]);
+
+      const moved = await ctx.client.moveSession(created.id, { target_workspace_id: targetWs.id });
+      expect(moved.moved).toBe(true);
+      expect(moved.eligible).toBe(true);
+      expect(moved.blockers).toEqual([]);
+      expect(moved.target_workspace_id).toBe(targetWs.id);
+      expect(moved.session?.workspace_id).toBe(targetWs.id);
+      expect(moved.session?.metadata.cwd).toBe(targetWs.root);
+
+      const fetched = await ctx.client.getSession(created.id);
+      expect(fetched.workspace_id).toBe(targetWs.id);
+      expect(fetched.metadata.cwd).toBe(targetWs.root);
+
+      const docsAfter = ctx.host.core.accessor.get(IAtomicDocumentStore);
+      expect(await readWorkspaceTrust(docsAfter, oldRoot)).toBe(true);
+      expect(await readWorkspaceTrust(docsAfter, newRoot)).toBe(false);
+
+      await ctx.client.submitPrompt(created.id, { model: 'first', content: [{ type: 'text', text: 'after move' }] });
+      await vi.waitFor(() => { expect(ctx.prov.requests).toHaveLength(2); }, { timeout: 10_000 });
+      await vi.waitFor(async () => { expect(await ctx.client.klient.session(created.id).status()).toBe('idle'); }, { timeout: 10_000 });
+      const liveAfter = getLiveSessionById(ctx.host.core.accessor, created.id);
+      expect(liveAfter?.accessor.get(ISessionContext).workspaceId).toBe(targetWs.id);
+      expect(liveAfter?.accessor.get(ISessionContext).cwd).toBe(targetWs.root);
+    });
+  }, 40_000);
+
+  it('blocks cold session move when a held durable prompt exists in prompt-ingress/ after server restart', async () => {
+    await withIsolatedHost(async (ctx) => {
+      const oldRoot = join(ctx.home, 'workspace');
+      const newRoot = join(ctx.home, 'workspace-target-ingress');
+      await mkdir(newRoot, { recursive: true });
+
+      const workspaces = ctx.host.core.accessor.get(IWorkspaceService);
+      const targetWs = await workspaces.createOrTouch(newRoot);
+
+      const created = await ctx.client.createSession({ metadata: { cwd: oldRoot }, agent_config: { permission_mode: 'manual' } });
+      await ctx.restart();
+
+      const docs = ctx.host.core.accessor.get(IAtomicDocumentStore);
+      const ingressRequestsScope = `sessions/${created.workspace_id}/${created.id}/prompt-ingress/requests`;
+      await docs.set(ingressRequestsScope, 'held-req-1.json', {
+        version: 1,
+        key: 'held-req-1',
+        ordinal: 0,
+        agentId: 'main',
+        fingerprint: 'fp-1',
+        body: { prompt_id: 'held-prompt-1', content: [{ type: 'text', text: 'wait for restart' }] },
+        createdAt: new Date().toISOString(),
+        owner: 'previous-server-owner',
+        admission: 'held',
+        stage: 'restoring',
+      });
+
+      const dryRun = await ctx.client.moveSession(created.id, { target_workspace_id: targetWs.id, dry_run: true });
+      expect(dryRun.eligible).toBe(false);
+      expect(dryRun.moved).toBe(false);
+      expect(dryRun.blockers.map((b) => b.code)).toContain('session_queued_prompts');
+
+      await expect(
+        ctx.client.moveSession(created.id, { target_workspace_id: targetWs.id }),
+      ).rejects.toThrow(/queued prompt/i);
+
+      const stillHeld = await docs.get<{ admission?: string }>(ingressRequestsScope, 'held-req-1.json');
+      expect(stillHeld?.admission).toBe('held');
+      const fetched = await ctx.client.getSession(created.id);
+      expect(fetched.workspace_id).toBe(created.workspace_id);
+    });
+  }, 40_000);
+
+  it('refuses deleteArchivedSessions while move lock is held even when workspace controller is materialized (R2)', async () => {
+    await withIsolatedHost(async (ctx) => {
+      const workDir = join(ctx.home, 'workspace');
+      const sibling = await ctx.client.createSession({ metadata: { cwd: workDir }, agent_config: { permission_mode: 'manual' } });
+      const target = await ctx.client.createSession({ metadata: { cwd: workDir }, agent_config: { permission_mode: 'manual' } });
+
+      const manager = ctx.host.core.accessor.get(ISessionManager);
+      await manager.close(target.id);
+      await manager.archive(target.id);
+
+      const storage = ctx.host.core.accessor.get(IFileSystemStorageService);
+      const sourceScope = sessionScopeOf(workspacePersistenceScope('sessions', target.workspace_id), target.id);
+      const moveLock = await storage.acquireLock(SESSION_LOCK_SCOPE, sessionLockKey(sourceScope), {
+        waitForMs: 0,
+        owner: { op: 'cold-move', sessionId: target.id },
+      });
+      try {
+        const outcome = await deleteArchivedSessions(ctx.host.core, target.id);
+        expect(outcome.deleted_ids).toEqual([]);
+        expect(outcome.failed).toHaveLength(1);
+        expect(outcome.failed[0]?.id).toBe(target.id);
+      } finally {
+        await moveLock.release();
+      }
+
+      expect(existsSync(join(ctx.home, sourceScope, 'state.json'))).toBe(true);
+      const indexJsonl = await readFile(join(ctx.home, 'session_index.jsonl'), 'utf8');
+      expect(indexJsonl).not.toContain(`"sessionId":"${target.id}","deleted":true`);
+      await manager.close(sibling.id);
     });
   }, 40_000);
 });

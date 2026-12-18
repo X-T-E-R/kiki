@@ -152,6 +152,11 @@ import type {
   SessionSummary,
 } from '@kiki/agent-core-v2/app/sessionIndex/sessionIndex';
 import type {
+  ColdSessionMoveBlocker,
+  MoveColdSessionRequest,
+  MoveColdSessionResult,
+} from '@kiki/agent-core-v2/workspace/sessionLifecycle/coldSessionMove';
+import type {
   Workspace,
   WorkspaceUpdate,
 } from '@kiki/agent-core-v2/app/workspace/workspace';
@@ -278,10 +283,13 @@ import {
   mcpSessionOverrideSchema,
 } from '../src/contract/agent/services.js';
 import {
+  coldSessionMoveBlockerSchema,
   createChildSessionOptionsSchema,
   createSessionOptionsSchema,
   forkSessionOptionsSchema,
   handleWireSchema,
+  moveColdSessionRequestSchema,
+  moveColdSessionResultSchema,
   resumeSessionOptionsSchema,
 } from '../src/contract/session/lifecycle.js';
 import {
@@ -463,6 +471,9 @@ const _managedQuota: AssertWire<typeof managedUsageResultSchema, EngineManagedUs
 const _sessionSummary: AssertWire<typeof sessionSummarySchema, SessionSummary> = true;
 const _sessionListQuery: AssertWire<typeof sessionListQuerySchema, SessionListQuery> = true;
 const _sessionActivity: AssertWire<typeof sessionActivityStateSchema, SessionActivityState> = true;
+const _coldSessionMoveBlocker: AssertWire<typeof coldSessionMoveBlockerSchema, ColdSessionMoveBlocker> = true;
+const _moveColdSessionRequest: AssertWire<typeof moveColdSessionRequestSchema, MoveColdSessionRequest> = true;
+const _moveColdSessionResult: AssertWire<typeof moveColdSessionResultSchema, MoveColdSessionResult> = true;
 
 // workspaces.ts
 const _workspace: AssertWire<typeof workspaceSchema, Workspace> = true;

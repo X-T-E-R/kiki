@@ -7,6 +7,7 @@ export interface HostFileStat {
   readonly isSymbolicLink?: boolean;
   readonly size: number;
   readonly mtimeMs?: number;
+  readonly dev?: number;
   readonly ino?: number;
   readonly mode?: number;
   readonly uid?: number;
@@ -62,6 +63,7 @@ export interface IHostFileSystem {
   mkdir(path: string, options?: { readonly recursive?: boolean }): Promise<void>;
   remove(path: string): Promise<void>;
   realpath(path: string): Promise<string>;
+  isWritable?(path: string): Promise<boolean>;
 }
 
 export const IHostFileSystem: ServiceIdentifier<IHostFileSystem> =

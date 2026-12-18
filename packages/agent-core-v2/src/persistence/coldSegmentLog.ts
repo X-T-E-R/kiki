@@ -557,8 +557,13 @@ async function readSourceExact(
   return combined;
 }
 
-async function generationOf(storage: IFileSystemStorageService, scope: string, key: string): Promise<string> {
-  const bytes = await storage.read(scope, `${key}.generation`);
+async function generationOf(
+  storage: IFileSystemStorageService,
+  scope: string,
+  key: string,
+  options?: StorageReadOptions,
+): Promise<string> {
+  const bytes = await storage.read(scope, `${key}.generation`, options);
   return bytes === undefined ? 'legacy' : new TextDecoder().decode(bytes);
 }
 
@@ -710,9 +715,10 @@ async function loadManifest(
   scope: string,
   key: string,
   signal?: AbortSignal,
+  options?: StorageReadOptions,
 ): Promise<ColdManifest | undefined> {
   signal?.throwIfAborted();
-  const bytes = await storage.read(scope, coldManifestKey(key), { signal });
+  const bytes = await storage.read(scope, coldManifestKey(key), { ...options, signal });
   if (bytes === undefined) return undefined;
   let parsed: unknown;
   try {
@@ -2103,6 +2109,50 @@ export function sealColdSegments(
   options: ColdSealOptions = {},
 ): Promise<ColdSealResult> {
   return withColdExclusive(storage, scope, key, () => sealUnlocked(storage, scope, key, sealedCut, options), options.signal);
+}
+
+/** Pure read-only logical byte size probe that never acquires lock sidecars or creates directories. */
+export async function readOnlyLogicalByteSize(
+  storage: IFileSystemStorageService,
+  scope: string,
+  key: string,
+  signal?: AbortSignal,
+): Promise<number | undefined> {
+  signal?.throwIfAborted();
+  const [size, manifestSize] = await Promise.all([
+    storage.size(scope, key),
+    storage.size(scope, coldManifestKey(key)),
+  ]);
+  if (manifestSize === undefined) return size;
+  const manifest = await loadManifest(storage, scope, key, signal, { recoverMissing: false });
+  if (manifest === undefined) return size;
+  const actualGeneration = await generationOf(storage, scope, key, { recoverMissing: false });
+  if (actualGeneration !== manifest.generation) throw corrupted(scope, key, 'generation');
+  if (size === undefined || size < manifest.sealedCut) throw corrupted(scope, key, 'original-shrunk');
+  return size;
+}
+
+/** Pure read-only logical byte reader that never creates lock files, reader leases, or directories. */
+export async function* readOnlyLogicalBytes(
+  storage: IFileSystemStorageService,
+  scope: string,
+  key: string,
+  range?: StorageReadRange,
+  options?: StorageReadOptions,
+): AsyncIterable<Uint8Array> {
+  options?.signal?.throwIfAborted();
+  const readOnlyOptions: StorageReadOptions = { ...options, recoverMissing: false };
+  const manifestSize = await storage.size(scope, coldManifestKey(key));
+  if (manifestSize !== undefined) {
+    const manifest = await loadManifest(storage, scope, key, options?.signal, readOnlyOptions);
+    if (manifest !== undefined) {
+      const actualGeneration = await generationOf(storage, scope, key, readOnlyOptions);
+      if (actualGeneration !== manifest.generation) throw corrupted(scope, key, 'generation');
+      yield* readPinned(storage, scope, key, manifest, range, readOnlyOptions);
+      return;
+    }
+  }
+  yield* storage.readStream(scope, key, range, readOnlyOptions);
 }
 
 export async function logicalByteSize(

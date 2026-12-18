@@ -176,6 +176,7 @@ export interface IFileSystemStorageService {
   ): Promise<void>;
   append(scope: string, key: string, data: Uint8Array, options?: StorageAppendOptions): Promise<void>;
   acquireLock(scope: string, key: string, options?: StorageLockOptions): Promise<IStorageLock>;
+  isLockActive?(scope: string, key: string): Promise<boolean>;
   list(scope: string, prefix?: string): Promise<readonly string[]>;
   delete(scope: string, key: string): Promise<void>;
   moveDirectory(sourceScope: string, targetScope: string): Promise<void>;

@@ -104,6 +104,7 @@ import {
   MAIN_AGENT_ID,
   ProfileError,
   getLiveSessionById,
+  moveColdSession,
   programForSession,
   restoreColdSession,
   setSessionArchivedBatch,
@@ -148,6 +149,8 @@ import {
   forkSessionRequestSchema,
   getSessionGoalResponseSchema,
   listSessionChildrenResponseSchema,
+  moveSessionRequestSchema,
+  moveSessionResponseSchema,
   sessionAbortResponseSchema,
   sessionStatusResponseSchema,
   sessionWarningsResponseSchema,
@@ -1321,6 +1324,85 @@ export function registerSessionsRoutes(
     },
   );
   mountRoute(app, updateProfileRoute);
+
+  const moveSessionRoute = defineRoute(
+    {
+      method: 'POST',
+      path: '/sessions/{session_id}/move',
+      params: sessionIdParamSchema,
+      body: moveSessionRequestSchema,
+      success: { data: moveSessionResponseSchema },
+      errors: {
+        [ErrorCode.VALIDATION_FAILED]: { detailsSchema },
+        [ErrorCode.SESSION_NOT_FOUND]: {},
+        [ErrorCode.WORKSPACE_NOT_FOUND]: { detailsSchema },
+        [ErrorCode.FS_PATH_NOT_FOUND]: { detailsSchema },
+        [ErrorCode.SESSION_BUSY]: { detailsSchema },
+        [ErrorCode.SESSION_LOCKED]: { detailsSchema },
+      },
+      description: 'Cold-move an unloaded local session between registered local workspaces, or run a dry-run precheck',
+      tags: ['sessions'],
+    },
+    async (req, reply) => {
+      try {
+        const { session_id } = req.params;
+        const manager = core.accessor.get(ISessionManager);
+        const moveInput = {
+          targetWorkspaceId: req.body.target_workspace_id,
+          targetCwd: req.body.target_cwd,
+          dryRun: req.body.dry_run,
+        };
+        const result = manager.move !== undefined
+          ? await manager.move(session_id, moveInput)
+          : await moveColdSession(core.accessor, session_id, moveInput);
+
+        let wireSession: Session | undefined;
+        if (result.moved && result.targetWorkspaceId !== undefined && result.targetCwd !== undefined) {
+          const saved = await readColdSessionMeta(core, result.targetWorkspaceId, session_id);
+          if (saved !== undefined) {
+            const cursor = await broadcaster?.getCursor(session_id);
+            const facts = await resolveSessionBindingFacts(
+              core,
+              session_id,
+              result.targetWorkspaceId,
+              saved.usage,
+              saved.agents?.[MAIN_AGENT_ID],
+              undefined,
+              { sessionMetadata: saved },
+            );
+            wireSession = toWireSession(
+              { ...saved, workspaceId: result.targetWorkspaceId },
+              result.targetCwd,
+              facts,
+              cursor?.seq,
+              false,
+              toAttentionCursor(cursor),
+            );
+          }
+        }
+
+        reply.send(okEnvelope({
+          session_id: result.sessionId,
+          moved: result.moved,
+          dry_run: result.dryRun,
+          eligible: result.eligible,
+          source_workspace_id: result.sourceWorkspaceId,
+          source_cwd: result.sourceCwd,
+          target_workspace_id: result.targetWorkspaceId,
+          target_cwd: result.targetCwd,
+          blockers: result.blockers.map((blocker) => ({
+            code: blocker.code,
+            message: blocker.message,
+            details: blocker.details === undefined ? undefined : { ...blocker.details },
+          })),
+          session: wireSession,
+        }, req.id));
+      } catch (error) {
+        sendMappedError(reply, req, error);
+      }
+    },
+  );
+  mountRoute(app, moveSessionRoute);
 
   const generateTitleRoute = defineRoute(
     {
@@ -3320,7 +3402,23 @@ function mapSessionError(req: { id: string }, err: unknown): SessionErrorEnvelop
           stack: err.stack,
         };
       case ErrorCodes.STORAGE_LOCKED:
-        return errEnvelope(ErrorCode.SESSION_LOCKED, err.message, requestId, err.stack);
+        return {
+          code: ErrorCode.SESSION_LOCKED,
+          msg: err.message,
+          data: null,
+          request_id: requestId,
+          details: err.details,
+          stack: err.stack,
+        };
+      case ErrorCodes.WORKSPACE_NOT_FOUND:
+        return {
+          code: ErrorCode.WORKSPACE_NOT_FOUND,
+          msg: err.message,
+          data: null,
+          request_id: requestId,
+          details: err.details,
+          stack: err.stack,
+        };
       case ErrorCodes.SESSION_INDEX_BUILDING:
         return errEnvelope(ErrorCode.SESSION_INDEX_BUILDING, err.message, requestId, err.stack);
       case 'compaction.unable':
@@ -3358,7 +3456,14 @@ function mapSessionError(req: { id: string }, err: unknown): SessionErrorEnvelop
       case ErrorCodes.GOAL_OBJECTIVE_TOO_LONG:
         return errEnvelope(ErrorCode.GOAL_OBJECTIVE_TOO_LONG, err.message, requestId, err.stack);
       case ErrorCodes.FS_PATH_NOT_FOUND:
-        return errEnvelope(ErrorCode.FS_PATH_NOT_FOUND, err.message, requestId, err.stack);
+        return {
+          code: ErrorCode.FS_PATH_NOT_FOUND,
+          msg: err.message,
+          data: null,
+          request_id: requestId,
+          details: err.details,
+          stack: err.stack,
+        };
       case 'request.invalid':
       case 'validation.failed':
       case ErrorCodes.CONFIG_INVALID:
@@ -3369,7 +3474,14 @@ function mapSessionError(req: { id: string }, err: unknown): SessionErrorEnvelop
       case ErrorCodes.ROUTE_BINDING_CONFLICT:
       case ErrorCodes.ROUTE_MODEL_ALIAS_MISSING:
       case ErrorCodes.ROUTE_SWITCH_FORBIDDEN:
-        return errEnvelope(ErrorCode.VALIDATION_FAILED, err.message, requestId, err.stack);
+        return {
+          code: ErrorCode.VALIDATION_FAILED,
+          msg: err.message,
+          data: null,
+          request_id: requestId,
+          details: err.details,
+          stack: err.stack,
+        };
       default:
         requestLog(req)?.error({ request_id: requestId, error_type: err.name }, 'session request failed');
         return errEnvelope(ErrorCode.INTERNAL_ERROR, err.message, requestId, err.stack);

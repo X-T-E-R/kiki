@@ -66,7 +66,7 @@ export function dedupeByRoot(byId: ReadonlyMap<string, Workspace>): Workspace[] 
 export async function readSessionIndexEntries(
   storage: IFileSystemStorageService,
 ): Promise<SessionIndexLine[]> {
-  const bytes = await storage.read(SESSION_INDEX_SCOPE, SESSION_INDEX_KEY);
+  const bytes = await storage.read(SESSION_INDEX_SCOPE, SESSION_INDEX_KEY, { recoverMissing: false });
   if (bytes === undefined) return [];
   const entries: SessionIndexLine[] = [];
   for (const line of textDecoder.decode(bytes).split(/\r?\n/)) {

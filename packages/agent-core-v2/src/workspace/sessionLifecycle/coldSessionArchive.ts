@@ -11,15 +11,24 @@ import { preserveReservedSessionGroupKeys } from '#/app/sessionIndex/sessionGrou
 import { buildSessionSummary } from '#/app/sessionIndex/sessionIndexSource';
 import { detachSessionSharedCasAliases } from '#/app/storageGovernance/storageGovernanceService';
 import { IUsageFactStore } from '#/app/usageFacts/usageFactStore';
-import { ErrorCodes, isError2 } from '#/errors';
+import { Error2, ErrorCodes, isError2 } from '#/errors';
 import { IHostFileSystem } from '#/os/interface/hostFileSystem';
+import { SESSION_LOCK_SCOPE, sessionLockKey } from '#/persistence/backends/node-fs/fileLock';
 import { IAppendLogStore } from '#/persistence/interface/appendLogStore';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
-import { IFileSystemStorageService } from '#/persistence/interface/storage';
+import { IFileSystemStorageService, type IStorageLock } from '#/persistence/interface/storage';
 import { FORKED_FROM_KEY, PROMOTED_FROM_KEY, type SessionMeta } from '#/session/sessionMetadata/sessionMetadata';
 import { normalizeSessionMeta, encodeSessionMeta, withoutAgentStatistics } from '#/session/sessionMetadata/sessionMetadataService';
 
-import { sessionScopeOf, legacySessionMetaScopeOf, workspacePersistenceScope } from './internal/addressing';
+import {
+  hasAuthoritativeColdSessionBody,
+  isPendingSessionMoveIntent,
+  legacySessionMetaScopeOf,
+  SESSION_MOVE_INTENT_SCOPE,
+  SessionOwnershipLostError,
+  sessionScopeOf,
+  workspacePersistenceScope,
+} from './internal/addressing';
 import { SessionArchived } from './sessionLifecycleEvents';
 
 export type ColdSessionArchiveOutcome = 'updated' | 'not_found';
@@ -66,8 +75,28 @@ export function restoreColdSession(
   return setColdArchived(archiveServices(accessor), sessionId, false);
 }
 
+async function withColdSessionLock<T>(
+  storage: IFileSystemStorageService | undefined,
+  metaScope: string,
+  op: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  if (storage === undefined || typeof storage.acquireLock !== 'function') {
+    return work();
+  }
+  const lock: IStorageLock = await storage.acquireLock(SESSION_LOCK_SCOPE, sessionLockKey(metaScope), {
+    waitForMs: 0,
+    owner: { op },
+  });
+  try {
+    return await work();
+  } finally {
+    await lock.release();
+  }
+}
+
 async function setColdArchived(
-  { index, docs, bootstrap, mirror, event }: ArchiveServices,
+  { index, docs, storage, bootstrap, mirror, event }: ArchiveServices,
   sessionId: string,
   archived: boolean,
   discovered?: SessionSummary,
@@ -81,32 +110,46 @@ async function setColdArchived(
     ),
     sessionId,
   );
-  let raw = await docs.get<SessionMeta>(metaScope, 'state.json');
-  let legacyMetaScope: string | undefined;
-  if (raw === undefined) {
-    legacyMetaScope = legacySessionMetaScopeOf(metaScope);
-    raw = await docs.get<SessionMeta>(legacyMetaScope, 'state.json');
-  }
-  if (raw === undefined) return { kind: 'not_found' };
-  const persisted = normalizeSessionMeta(raw, sessionId);
-  const archivedAt = archived ? persisted.archived ? persisted.archivedAt : Date.now() : undefined;
-  const nextMeta: SessionMeta = { ...persisted, archived, archivedAt };
-  const cwd = nextMeta.cwd ?? summary.cwd;
-  const encoded = encodeSessionMeta(nextMeta);
-  await docs.set(metaScope, 'state.json', encoded, { cooperative: true });
-  if (legacyMetaScope !== undefined) await docs.delete(legacyMetaScope, 'state.json');
-  mirror.record(
-    buildSessionSummary({
-      ...encoded,
-      id: sessionId,
-      workspaceId: summary.workspaceId,
-      cwd,
-    }),
-  );
-  if (archived && !persisted.archived) {
-    event.publish(new SessionArchived({ payload: { sessionId } }));
-  }
-  return { kind: 'updated', workspaceId: summary.workspaceId, cwd, meta: nextMeta };
+  return withColdSessionLock(storage, metaScope, archived ? 'cold-archive' : 'cold-restore', async () => {
+    const pendingMove = await docs.get<unknown>(SESSION_MOVE_INTENT_SCOPE, `${sessionId}.json`);
+    if (isPendingSessionMoveIntent(pendingMove)) {
+      throw new Error2(
+        ErrorCodes.SESSION_BUSY,
+        `Session "${sessionId}" has an unresolved move intent; retry after recovery settles.`,
+      );
+    }
+    const latestSummary = await index.get(sessionId);
+    if (latestSummary === undefined || latestSummary.workspaceId !== summary.workspaceId) {
+      return { kind: 'not_found' };
+    }
+    let raw = await docs.get<SessionMeta>(metaScope, 'state.json');
+    let legacyMetaScope: string | undefined;
+    if (raw === undefined) {
+      legacyMetaScope = legacySessionMetaScopeOf(metaScope);
+      raw = await docs.get<SessionMeta>(legacyMetaScope, 'state.json');
+    }
+    if (raw === undefined) return { kind: 'not_found' };
+    const persisted = normalizeSessionMeta(raw, sessionId);
+    const archivedAt = archived ? persisted.archived ? persisted.archivedAt : Date.now() : undefined;
+    const nextMeta: SessionMeta = { ...persisted, archived, archivedAt };
+    const cwd = nextMeta.cwd ?? latestSummary.cwd;
+    const encoded = encodeSessionMeta(nextMeta);
+    await docs.set(metaScope, 'state.json', encoded, { cooperative: true });
+    if (legacyMetaScope !== undefined) await docs.delete(legacyMetaScope, 'state.json');
+    mirror.record(
+      buildSessionSummary({
+        ...encoded,
+        id: sessionId,
+        workspaceId: summary.workspaceId,
+        cwd,
+      }),
+    );
+    if (typeof mirror.drain === 'function') await mirror.drain();
+    if (archived && !persisted.archived) {
+      event.publish(new SessionArchived({ payload: { sessionId } }));
+    }
+    return { kind: 'updated', workspaceId: summary.workspaceId, cwd, meta: nextMeta };
+  });
 }
 
 export async function tryDeleteColdSession(
@@ -118,12 +161,16 @@ export async function tryDeleteColdSession(
   let retainedUsage: IRetainedUsageService;
   let appendLogStore: IAppendLogStore;
   let index: ISessionIndex;
+  let docs: IAtomicDocumentStore;
+  let storage: IFileSystemStorageService | undefined;
   try {
     bootstrap = accessor.get(IBootstrapService);
     hostFs = accessor.get(IHostFileSystem);
     retainedUsage = accessor.get(IRetainedUsageService);
     appendLogStore = accessor.get(IAppendLogStore);
     index = accessor.get(ISessionIndex);
+    docs = accessor.get(IAtomicDocumentStore);
+    storage = accessor.get(IFileSystemStorageService);
   } catch {
     return false;
   }
@@ -131,12 +178,30 @@ export async function tryDeleteColdSession(
     workspacePersistenceScope(bootstrap.scope('sessions'), summary.workspaceId),
     summary.id,
   );
-  await retainedUsage.retainDeletedSession(summary);
-  await hostFs.remove(join(bootstrap.homeDir, sessionScope));
-  await index.remove(summary.id);
-  appendLogStore.append('', 'session_index.jsonl', { sessionId: summary.id, deleted: true });
-  await appendLogStore.flush('', 'session_index.jsonl');
-  return true;
+  const sessionDir = join(bootstrap.homeDir, sessionScope);
+  return withColdSessionLock(storage, sessionScope, 'cold-delete', async () => {
+    const pendingMove = await docs.get<unknown>(SESSION_MOVE_INTENT_SCOPE, `${summary.id}.json`);
+    if (isPendingSessionMoveIntent(pendingMove)) {
+      throw new Error2(
+        ErrorCodes.SESSION_BUSY,
+        `Session "${summary.id}" has an unresolved move intent; retry after recovery settles.`,
+      );
+    }
+    const latest = await index.get(summary.id);
+    if (latest === undefined || latest.workspaceId !== summary.workspaceId) {
+      throw new SessionOwnershipLostError(summary.id, summary.workspaceId);
+    }
+    const hasBody = await hasAuthoritativeColdSessionBody(storage, docs, sessionScope);
+    if (!hasBody) {
+      throw new SessionOwnershipLostError(summary.id, summary.workspaceId);
+    }
+    await retainedUsage.retainDeletedSession(latest);
+    await hostFs.remove(sessionDir);
+    await index.remove(summary.id);
+    appendLogStore.append('', 'session_index.jsonl', { sessionId: summary.id, deleted: true });
+    await appendLogStore.flush('', 'session_index.jsonl');
+    return true;
+  });
 }
 
 export interface ColdSessionProfilePatch {
@@ -174,50 +239,64 @@ async function applyColdProfilePatch(
     ),
     sessionId,
   );
-  let raw = await docs.get<SessionMeta>(metaScope, 'state.json');
-  let legacyMetaScope: string | undefined;
-  if (raw === undefined) {
-    legacyMetaScope = legacySessionMetaScopeOf(metaScope);
-    raw = await docs.get<SessionMeta>(legacyMetaScope, 'state.json');
-  }
-  if (raw === undefined) return { kind: 'not_found' };
-  const persisted = normalizeSessionMeta(raw, sessionId);
-  const hasTitle = typeof patch.title === 'string';
-  const hasPrivate = patch.private !== undefined;
-  const hasCustom = patch.metadata !== undefined && Object.keys(patch.metadata).length > 0;
-  if (!hasTitle && !hasPrivate && !hasCustom && legacyMetaScope === undefined) {
-    return { kind: 'updated', workspaceId: summary.workspaceId, cwd: persisted.cwd ?? summary.cwd, meta: persisted };
-  }
-  const isPrivate = patch.private ?? persisted.private;
-  const nextMeta: SessionMeta = {
-    ...persisted,
-    title: hasTitle ? patch.title : persisted.title,
-    titleKind: hasTitle ? 'custom' : persisted.titleKind,
-    private: isPrivate,
-    agents: isPrivate === true && persisted.private !== true ? withoutAgentStatistics(persisted.agents) : persisted.agents,
-    usage: isPrivate === true ? undefined : persisted.usage,
-    custom: hasCustom ? replaceCustomMetadata(persisted.custom, patch.metadata) : persisted.custom,
-    updatedAt: hasPrivate || hasCustom ? Date.now() : persisted.updatedAt,
-  };
-  const cwd = nextMeta.cwd ?? summary.cwd;
-  if (patch.private === true && usageFacts !== undefined) {
-    await usageFacts.setSessionPrivacy(buildSessionSummary({ ...nextMeta, id: sessionId, workspaceId: summary.workspaceId, cwd }));
-  }
-  const encoded = encodeSessionMeta(nextMeta);
-  await docs.set(metaScope, 'state.json', encoded, { cooperative: true });
-  if (patch.private === true) {
-    const statePath = storage.pathFor(metaScope, 'state.json');
-    if (statePath !== undefined) {
-      await detachSessionSharedCasAliases(dirname(statePath));
+  return withColdSessionLock(storage, metaScope, 'cold-profile-patch', async () => {
+    const pendingMove = await docs.get<unknown>(SESSION_MOVE_INTENT_SCOPE, `${sessionId}.json`);
+    if (isPendingSessionMoveIntent(pendingMove)) {
+      throw new Error2(
+        ErrorCodes.SESSION_BUSY,
+        `Session "${sessionId}" has an unresolved move intent; retry after recovery settles.`,
+      );
     }
-  }
-  if (legacyMetaScope !== undefined) await docs.delete(legacyMetaScope, 'state.json');
-  const updatedSummary = buildSessionSummary({ ...encoded, id: sessionId, workspaceId: summary.workspaceId, cwd });
-  if (patch.private === false && usageFacts !== undefined) {
-    await usageFacts.setSessionPrivacy(updatedSummary);
-  }
-  mirror.record(updatedSummary);
-  return { kind: 'updated', workspaceId: summary.workspaceId, cwd, meta: nextMeta };
+    const latestSummary = await index.get(sessionId);
+    if (latestSummary === undefined || latestSummary.workspaceId !== summary.workspaceId) {
+      return { kind: 'not_found' };
+    }
+    let raw = await docs.get<SessionMeta>(metaScope, 'state.json');
+    let legacyMetaScope: string | undefined;
+    if (raw === undefined) {
+      legacyMetaScope = legacySessionMetaScopeOf(metaScope);
+      raw = await docs.get<SessionMeta>(legacyMetaScope, 'state.json');
+    }
+    if (raw === undefined) return { kind: 'not_found' };
+    const persisted = normalizeSessionMeta(raw, sessionId);
+    const hasTitle = typeof patch.title === 'string';
+    const hasPrivate = patch.private !== undefined;
+    const hasCustom = patch.metadata !== undefined && Object.keys(patch.metadata).length > 0;
+    if (!hasTitle && !hasPrivate && !hasCustom && legacyMetaScope === undefined) {
+      return { kind: 'updated', workspaceId: summary.workspaceId, cwd: persisted.cwd ?? latestSummary.cwd, meta: persisted };
+    }
+    const isPrivate = patch.private ?? persisted.private;
+    const nextMeta: SessionMeta = {
+      ...persisted,
+      title: hasTitle ? patch.title : persisted.title,
+      titleKind: hasTitle ? 'custom' : persisted.titleKind,
+      private: isPrivate,
+      agents: isPrivate === true && persisted.private !== true ? withoutAgentStatistics(persisted.agents) : persisted.agents,
+      usage: isPrivate === true ? undefined : persisted.usage,
+      custom: hasCustom ? replaceCustomMetadata(persisted.custom, patch.metadata) : persisted.custom,
+      updatedAt: hasPrivate || hasCustom ? Date.now() : persisted.updatedAt,
+    };
+    const cwd = nextMeta.cwd ?? latestSummary.cwd;
+    if (patch.private === true && usageFacts !== undefined) {
+      await usageFacts.setSessionPrivacy(buildSessionSummary({ ...nextMeta, id: sessionId, workspaceId: summary.workspaceId, cwd }));
+    }
+    const encoded = encodeSessionMeta(nextMeta);
+    await docs.set(metaScope, 'state.json', encoded, { cooperative: true });
+    if (patch.private === true) {
+      const statePath = storage.pathFor(metaScope, 'state.json');
+      if (statePath !== undefined) {
+        await detachSessionSharedCasAliases(dirname(statePath));
+      }
+    }
+    if (legacyMetaScope !== undefined) await docs.delete(legacyMetaScope, 'state.json');
+    const updatedSummary = buildSessionSummary({ ...encoded, id: sessionId, workspaceId: summary.workspaceId, cwd });
+    if (patch.private === false && usageFacts !== undefined) {
+      await usageFacts.setSessionPrivacy(updatedSummary);
+    }
+    mirror.record(updatedSummary);
+    if (typeof mirror.drain === 'function') await mirror.drain();
+    return { kind: 'updated', workspaceId: summary.workspaceId, cwd, meta: nextMeta };
+  });
 }
 
 export type SessionArchiveBatchItemOutcome =

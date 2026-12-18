@@ -65,8 +65,8 @@ class AtomicDocumentStoreBase implements IAtomicDocumentStore {
     return result;
   }
 
-  private async readDocument<T>(scope: string, key: string): Promise<T | undefined> {
-    const bytes = await this.storage.read(scope, key);
+  private async readDocument<T>(scope: string, key: string, options?: StorageReadOptions): Promise<T | undefined> {
+    const bytes = await this.storage.read(scope, key, options);
     if (bytes === undefined) return undefined;
     try {
       return this.codec.decode(bytes) as T;
@@ -82,8 +82,8 @@ class AtomicDocumentStoreBase implements IAtomicDocumentStore {
     }
   }
 
-  async get<T>(scope: string, key: string): Promise<T | undefined> {
-    return this.enqueue(scope, key, () => this.readDocument<T>(scope, key));
+  async get<T>(scope: string, key: string, options?: StorageReadOptions): Promise<T | undefined> {
+    return this.enqueue(scope, key, () => this.readDocument<T>(scope, key, options));
   }
 
   protected withWriteLock<T>(_scope: string, _key: string, operation: () => Promise<T>): Promise<T> {

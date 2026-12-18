@@ -35,6 +35,10 @@ import type {
   SessionMetaPatch,
 } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetadata';
 import type { SkillSummary } from '@kiki/agent-core-v2/app/skillCatalog/types';
+import type {
+  MoveColdSessionRequest,
+  MoveColdSessionResult,
+} from '@kiki/agent-core-v2/workspace/sessionLifecycle/coldSessionMove';
 
 import type { ScopeRef } from '../channel.js';
 import type { McpServerConfig } from '../../contract/mcp.js';
@@ -142,6 +146,8 @@ export interface SessionFacade {
   status(): Promise<SessionStatus>;
   close(): Promise<void>;
   archive(): Promise<void>;
+  /** Cold-move an unloaded local session between registered local workspaces, or run a dry-run precheck. */
+  move(input: MoveColdSessionRequest): Promise<MoveColdSessionResult>;
   /** Re-materialize without changing archive status; false when the session no longer exists. */
   resume(opts?: SessionRestoreOptions): Promise<boolean>;
   /** Re-materialize and unarchive; false when the session no longer exists. */
@@ -215,6 +221,7 @@ export function createSessionFacade(call: ScopedCaller, sessionId: string): Sess
     },
     close: () => call({}, 'sessionManager', 'close', [sessionId]) as Promise<void>,
     archive: () => call({}, 'sessionManager', 'archive', [sessionId]) as Promise<void>,
+    move: (input) => call({}, 'sessionManager', 'move', [sessionId, input]) as Promise<MoveColdSessionResult>,
     resume: async (opts) => {
       const handle = await call({}, 'sessionManager', 'resume', opts === undefined ? [sessionId] : [sessionId, opts], { timeoutMs: 0 }) as HandleWire | undefined;
       return handle !== undefined && handle !== null;

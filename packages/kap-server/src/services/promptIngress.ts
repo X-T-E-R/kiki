@@ -3,7 +3,8 @@ import { Readable } from 'node:stream';
 import {
   Error2, ErrorCodes, IAgentLifecycleService, IAtomicDocumentStore, IBootstrapService, IFileService, IFileSystemStorageService,
   IBlobStore, ILogService, ISessionContext, ISessionIndex, ISessionManager, ISessionMetadata, IWorkAdmissionService, isError2,
-  isStorageError, StorageErrors, sessionScopeOf, workspacePersistenceScope, type Scope,
+  isStorageError, legacySessionMetaScopeOf, promptIngressLockKey, SESSION_LOCK_SCOPE, SESSION_MOVE_INTENT_SCOPE, StorageErrors,
+  sessionScopeOf, workspacePersistenceScope, type IStorageLock, type Scope,
 } from '@kiki/agent-core-v2';
 import { ScopedMediaStore } from '@kiki/agent-core-v2/agent/media/sessionMediaStoreService';
 import { fileNotFoundError } from '@kiki/agent-core-v2/app/file/fileService';
@@ -229,6 +230,7 @@ interface Consumer {
 }
 
 const WORKER_LOCK_RETRY_DELAYS_MS = [100, 250, 500, 1_000, 2_000] as const;
+const SWITCH_OUTBOX_RETRY_DELAYS_MS = [1_000, 2_000, 5_000] as const;
 
 export class PromptIngress {
   private readonly owner = randomUUID();
@@ -244,6 +246,7 @@ export class PromptIngress {
   private readonly stateMetaCache = new Map<string, CachedSessionStateMeta>();
   private readonly stateMetaFlights = new Map<string, Promise<CachedSessionStateMeta | undefined>>();
   private readonly mutexes = new Map<string, Promise<void>>();
+  private readonly sessionIngressLocks = new Map<string, { refs: number; readonly ready: Promise<IStorageLock> }>();
   private readonly publishedPageKeys = new Set<string>();
   private readonly preemptReleases = new Map<string, () => void>();
   private readonly inFlightDurableSteers = new Map<string, { readonly target: Target; readonly key: string; readonly progressKey: string }>();
@@ -253,6 +256,8 @@ export class PromptIngress {
   private closed = false;
   private outboxFlight?: Promise<void>;
   private rerunOutbox = false;
+  private outboxRetryTimer?: ReturnType<typeof setTimeout>;
+  private outboxRetryAttempt = 0;
   private readonly admissionListener: { dispose(): void };
 
   constructor(private readonly core: Scope, private readonly consumer: Consumer, options?: PromptIngressOptions) {
@@ -272,8 +277,36 @@ export class PromptIngress {
     return bootstrap.getEnv('KIKI_RUNTIME_MANAGED') === '1' || bootstrap.getEnv('KIKI_DESKTOP_BUNDLED') === '1';
   }
 
+  private clearOutboxRetry(): void {
+    if (this.outboxRetryTimer === undefined) return;
+    clearTimeout(this.outboxRetryTimer);
+    this.outboxRetryTimer = undefined;
+  }
+
+  private scheduleOutboxRetry(): void {
+    if (this.closed || this.outboxRetryTimer !== undefined) return;
+    const delayMs = SWITCH_OUTBOX_RETRY_DELAYS_MS[this.outboxRetryAttempt];
+    if (delayMs === undefined) return;
+    this.outboxRetryAttempt += 1;
+    const timer = setTimeout(() => {
+      this.outboxRetryTimer = undefined;
+      if (!this.closed && this.core.accessor.get(IWorkAdmissionService).state().operationId === undefined) {
+        this.start();
+      }
+    }, delayMs);
+    timer.unref?.();
+    this.outboxRetryTimer = timer;
+  }
+
+  private kickSwitchOutbox(): void {
+    this.outboxRetryAttempt = 0;
+    this.clearOutboxRetry();
+    this.start();
+  }
+
   start(): void {
     if (this.closed || !this.isSwitchOutboxEnabled()) return;
+    this.clearOutboxRetry();
     if (this.outboxFlight !== undefined) {
       this.rerunOutbox = true;
       return;
@@ -306,24 +339,67 @@ export class PromptIngress {
     } finally { await lock.release(); }
   }
 
+  private async readSwitchOutboxEntryReadOnly(target: Target, key: string): Promise<Entry | undefined> {
+    const scope = `${target.scope}/prompt-ingress/requests`;
+    const file = `${key}.json`;
+    const storage = this.core.accessor.get(IFileSystemStorageService);
+    if (typeof storage.read === 'function') {
+      const bytes = await storage.read(scope, file, { recoverMissing: false });
+      if (bytes === undefined) return undefined;
+      const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+      if (!this.isValidEntry(parsed)) {
+        throw new Error(`Invalid switch-outbox request document for ${target.sessionId}/${key}`);
+      }
+      return parsed;
+    }
+    const parsed = await this.documents().get<unknown>(scope, file, { recoverMissing: false });
+    if (parsed === undefined) return undefined;
+    if (!this.isValidEntry(parsed)) {
+      throw new Error(`Invalid switch-outbox request document for ${target.sessionId}/${key}`);
+    }
+    return parsed;
+  }
+
   private async drainSwitchOutbox(): Promise<void> {
     const scope = 'runtime/switch-outbox';
-    const index = await this.documents().get<Index>(scope, INDEX_KEY);
+    const index = await this.documents().get<Index>(scope, INDEX_KEY, { recoverMissing: false });
+    let hadRetryableFailure = false;
     for (let page = 0; page * PAGE_SIZE < (index?.next ?? 0); page++) {
-      const entries = await this.documents().get<{ entries: { target: Target; key: string }[] }>(scope, `${page}.json`);
+      const entries = await this.documents().get<{ entries: { target: Target; key: string }[] }>(scope, `${page}.json`, {
+        recoverMissing: false,
+      });
       for (const { target, key } of entries?.entries ?? []) {
         if (this.closed || this.core.accessor.get(IWorkAdmissionService).state().operationId !== undefined) return;
-        await this.core.accessor.get(IWorkAdmissionService).run('switch-outbox-prepare', async () => {
-          const entry = await this.lockedKey(target, key, async () => {
-            const current = await this.read(target, key);
-            if (current?.admission !== 'waiting_switch') return undefined;
-            const next: Entry = { ...current, admission: 'restoring', owner: this.owner };
-            await this.publish(target, next);
-            return next;
+        try {
+          const snapshot = await this.readSwitchOutboxEntryReadOnly(target, key);
+          if (snapshot?.admission !== 'waiting_switch') continue;
+          await this.core.accessor.get(IWorkAdmissionService).run('switch-outbox-prepare', async () => {
+            const entry = await this.lockedKey(target, key, async () => {
+              const current = await this.read(target, key);
+              if (current?.admission !== 'waiting_switch') return undefined;
+              const next: Entry = { ...current, admission: 'restoring', owner: this.owner };
+              await this.publish(target, next);
+              return next;
+            });
+            if (entry !== undefined) this.schedule(target, entry);
           });
-          if (entry !== undefined) this.schedule(target, entry);
-        });
+        } catch (error) {
+          if (this.closed || (isError2(error) && error.code === ErrorCodes.WORK_ADMISSION_FENCED)) return;
+          this.core.accessor.get(ILogService).warn('switch outbox skipped unavailable entry', {
+            sessionId: target.sessionId,
+            key,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          if (!(isError2(error) && (error.code === ErrorCodes.SESSION_NOT_FOUND || error.code === ErrorCodes.WORKSPACE_NOT_FOUND))) {
+            hadRetryableFailure = true;
+          }
+        }
       }
+    }
+    if (hadRetryableFailure && !this.closed && this.core.accessor.get(IWorkAdmissionService).state().operationId === undefined) {
+      this.scheduleOutboxRetry();
+    } else if (!hadRetryableFailure) {
+      this.outboxRetryAttempt = 0;
     }
   }
 
@@ -431,17 +507,102 @@ export class PromptIngress {
       if (this.mutexes.get(mutexKey) === tail) this.mutexes.delete(mutexKey);
     }
   }
+  private async verifySessionIngressOwnership(target: Target): Promise<void> {
+    const pendingMove = await this.documents().get<unknown>(SESSION_MOVE_INTENT_SCOPE, `${target.sessionId}.json`, {
+      recoverMissing: false,
+    });
+    if (pendingMove !== undefined) {
+      throw new Error2(ErrorCodes.SESSION_BUSY, `session ${target.sessionId} is being moved to another workspace`);
+    }
+    const sessionsScope = this.core.accessor.get(IBootstrapService).scope('sessions');
+    const live = this.core.accessor.get(ISessionManager).get(target.sessionId);
+    if (live !== undefined) {
+      const ctx = live.accessor.get(ISessionContext);
+      const liveScope = sessionScopeOf(workspacePersistenceScope(sessionsScope, ctx.workspaceId), target.sessionId);
+      if (liveScope !== target.scope) {
+        throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `session ${target.sessionId} moved to another workspace`);
+      }
+      return;
+    }
+    const latestSummary = await this.core.accessor.get(ISessionIndex).get(target.sessionId);
+    if (latestSummary === undefined) {
+      throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `session ${target.sessionId} does not exist`);
+    }
+    const expectedScope = sessionScopeOf(workspacePersistenceScope(sessionsScope, latestSummary.workspaceId), target.sessionId);
+    if (expectedScope !== target.scope) {
+      throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `session ${target.sessionId} moved to another workspace`);
+    }
+    const storage = this.core.accessor.get(IFileSystemStorageService);
+    if (typeof storage.size === 'function') {
+      const hasState =
+        (await storage.size(target.scope, 'state.json')) !== undefined ||
+        (await storage.size(legacySessionMetaScopeOf(target.scope), 'state.json')) !== undefined;
+      if (!hasState) {
+        throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `session ${target.sessionId} has no saved state in workspace`);
+      }
+    }
+  }
+  private async withSessionIngressLock<T>(target: Target, operation: () => Promise<T>): Promise<T> {
+    const storage = this.core.accessor.get(IFileSystemStorageService);
+    const lockKey = promptIngressLockKey(target.scope);
+    let entry = this.sessionIngressLocks.get(target.scope);
+    if (entry === undefined) {
+      let created!: { refs: number; readonly ready: Promise<IStorageLock> };
+      const ready = (async (): Promise<IStorageLock> => {
+        let lock: IStorageLock | undefined;
+        try {
+          lock = await storage.acquireLock(SESSION_LOCK_SCOPE, lockKey, { waitForMs: 5000 });
+          await this.verifySessionIngressOwnership(target);
+          return lock;
+        } catch (error) {
+          if (this.sessionIngressLocks.get(target.scope) === created) {
+            this.sessionIngressLocks.delete(target.scope);
+          }
+          if (lock !== undefined) {
+            await lock.release().catch(() => undefined);
+          }
+          throw error;
+        }
+      })();
+      created = { refs: 1, ready };
+      entry = created;
+      this.sessionIngressLocks.set(target.scope, entry);
+    } else {
+      entry.refs += 1;
+    }
+    let lock: IStorageLock;
+    try {
+      lock = await entry.ready;
+    } catch (error) {
+      entry.refs -= 1;
+      if (entry.refs === 0 && this.sessionIngressLocks.get(target.scope) === entry) {
+        this.sessionIngressLocks.delete(target.scope);
+      }
+      throw error;
+    }
+    try {
+      return await operation();
+    } finally {
+      entry.refs -= 1;
+      if (entry.refs === 0) {
+        if (this.sessionIngressLocks.get(target.scope) === entry) {
+          this.sessionIngressLocks.delete(target.scope);
+        }
+        await lock.release().catch(() => undefined);
+      }
+    }
+  }
   private lockedIndex<T>(target: Target, operation: () => Promise<T>): Promise<T> {
-    return this.withMutex(`${target.scope}\0index`, async () => {
+    return this.withSessionIngressLock(target, () => this.withMutex(`${target.scope}\0index`, async () => {
       const lock = await this.core.accessor.get(IFileSystemStorageService).acquireLock(`${target.scope}/prompt-ingress`, 'mutation.lock', { waitForMs: 5000 });
       try { return await operation(); } finally { await lock.release(); }
-    });
+    }));
   }
   private lockedKey<T>(target: Target, key: string, operation: () => Promise<T>): Promise<T> {
-    return this.withMutex(`${target.scope}\0key:${key}`, async () => {
+    return this.withSessionIngressLock(target, () => this.withMutex(`${target.scope}\0key:${key}`, async () => {
       const lock = await this.core.accessor.get(IFileSystemStorageService).acquireLock(`${target.scope}/prompt-ingress`, `${key}.lock`, { waitForMs: 5000 });
       try { return await operation(); } finally { await lock.release(); }
-    });
+    }));
   }
   private async backUpCorruptDoc(scope: string, key: string): Promise<void> {
     const storage = this.core.accessor.get(IFileSystemStorageService);
@@ -787,19 +948,21 @@ export class PromptIngress {
       if (recovered.admission === 'waiting_switch' && this.core.accessor.get(IWorkAdmissionService).state().operationId === undefined) this.start();
       return await this.item(target, recovered);
     }
-    const content = await this.retainMedia(target, body.content);
-    const savedPayload: PromptSubmission = { ...body, content, admission: undefined };
-    const entry = await this.withMutex(`${target.scope}\0key:${key}`, async () => {
+    let savedPayload: PromptSubmission | undefined;
+    const entry = await this.withSessionIngressLock(target, () => this.withMutex(`${target.scope}\0key:${key}`, async () => {
       const preExisting = await this.read(target, key);
       if (preExisting !== undefined) {
         if (preExisting.fingerprint !== fingerprint) throw new Error2(ErrorCodes.PROMPT_ID_CONFLICT, 'This prompt_id already belongs to another request.');
         if (preExisting.result === undefined && await this.documents().get(`${target.scope}/prompt-ingress/payloads`, `${key}.json`) === undefined) {
+          const content = await this.retainMedia(target, body.content);
+          savedPayload = { ...body, content, admission: undefined };
           await this.documents().set(`${target.scope}/prompt-ingress/payloads`, `${key}.json`, savedPayload);
         }
         await this.publish(target, preExisting);
         return preExisting;
       }
-      await this.documents().set(`${target.scope}/prompt-ingress/payloads`, `${key}.json`, savedPayload);
+      const content = await this.retainMedia(target, body.content);
+      savedPayload = { ...body, content, admission: undefined };
       return this.lockedIndex(target, async () => {
         const [raced, index] = await Promise.all([
           this.read(target, key),
@@ -807,6 +970,9 @@ export class PromptIngress {
         ]);
         if (raced !== undefined) {
           if (raced.fingerprint !== fingerprint) throw new Error2(ErrorCodes.PROMPT_ID_CONFLICT, 'This prompt_id already belongs to another request.');
+          if (raced.result === undefined && await this.documents().get(`${target.scope}/prompt-ingress/payloads`, `${key}.json`) === undefined) {
+            await this.documents().set(`${target.scope}/prompt-ingress/payloads`, `${key}.json`, savedPayload);
+          }
           await this.publish(target, raced, true);
           return raced;
         }
@@ -819,19 +985,20 @@ export class PromptIngress {
           error: duplicate === undefined ? undefined : { code: 40903, message: 'An identical message is already waiting for restoration. This copy is held. Cancel it or explicitly resume it to send it separately.' },
           steerTarget: body.delivery_mode === 'steer' ? steerTarget : undefined };
         const settledWrites = await Promise.allSettled([
+          this.documents().set(`${target.scope}/prompt-ingress/payloads`, `${key}.json`, savedPayload),
           this.documents().set<Index>(`${target.scope}/prompt-ingress`, INDEX_KEY, { next: ordinal + 1 }),
           this.ensurePageKey(target, created),
-          this.save(target, created),
         ]);
         for (const outcome of settledWrites) {
           if (outcome.status === 'rejected') throw outcome.reason;
         }
+        await this.save(target, created);
         this.publishedPageKeys.add(this.pageKeyToken(target, created));
         if (created.admission === 'waiting_switch') await this.registerSwitchEntry(target, key);
         if (duplicate === undefined) this.pendingContent.set(contentIdentity, { key, promptId: body.prompt_id! });
         return created;
       });
-    });
+    }));
     if (entry.owner === this.owner && entry.admission === 'restoring') {
       if (onPreemptSettled !== undefined) {
         this.registerPreemptRelease(progressKey, onPreemptSettled);
@@ -883,6 +1050,10 @@ export class PromptIngress {
     let entry = await this.read(target, key);
     if (entry === undefined) return undefined;
     entry = await this.recover(target, entry);
+    if (entry.admission === 'waiting_switch' && this.core.accessor.get(IWorkAdmissionService).state().operationId === undefined) {
+      this.kickSwitchOutbox();
+      return this.item(target, entry);
+    }
     if ((entry.admission !== 'held' && entry.admission !== 'failed') || this.unsettledSubmits.has(progressKey)) {
       return this.item(target, entry);
     }
@@ -937,18 +1108,20 @@ export class PromptIngress {
 
   private async recover(target: Target, entry: Entry): Promise<Entry> {
     if (entry.owner === this.owner || entry.admission !== 'restoring') return entry;
-    let worker;
-    try { worker = await this.core.accessor.get(IFileSystemStorageService).acquireLock(`${target.scope}/prompt-ingress`, `${entry.key}.worker.lock`, { waitForMs: 0 }); }
-    catch (error) { if (isError2(error) && error.code === 'storage.locked') return entry; throw error; }
-    try {
-      return await this.lockedKey(target, entry.key, async () => {
-        const current = (await this.read(target, entry.key))!;
-        if (current.owner === this.owner || current.admission !== 'restoring') return current;
-        const held: Entry = { ...current, admission: 'held', error: undefined };
-        await this.publish(target, held);
-        return held;
-      });
-    } finally { await worker.release(); }
+    return this.withSessionIngressLock(target, async () => {
+      let worker;
+      try { worker = await this.core.accessor.get(IFileSystemStorageService).acquireLock(`${target.scope}/prompt-ingress`, `${entry.key}.worker.lock`, { waitForMs: 0 }); }
+      catch (error) { if (isError2(error) && error.code === 'storage.locked') return entry; throw error; }
+      try {
+        return await this.lockedKey(target, entry.key, async () => {
+          const current = (await this.read(target, entry.key))!;
+          if (current.owner === this.owner || current.admission !== 'restoring') return current;
+          const held: Entry = { ...current, admission: 'held', error: undefined };
+          await this.publish(target, held);
+          return held;
+        });
+      } finally { await worker.release(); }
+    });
   }
 
   private clearLockRetry(progressKey: string): void {
@@ -1297,6 +1470,7 @@ export class PromptIngress {
         }
       });
     } catch (error) {
+      if (this.closed) return;
       this.core.accessor.get(ILogService).warn('failed to persist late prompt settlement', {
         sessionId: target.sessionId,
         key,
@@ -1581,6 +1755,7 @@ export class PromptIngress {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.clearOutboxRetry();
     for (const timer of this.externalReconcileRetryTimers.values()) clearTimeout(timer);
     this.externalReconcileRetryTimers.clear();
     this.inFlightDurableSteers.clear();

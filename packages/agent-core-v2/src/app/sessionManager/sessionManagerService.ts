@@ -15,6 +15,14 @@ import { IFileSystemStorageService } from '#/persistence/interface/storage';
 import { sessionScopeOf, workspacePersistenceScope } from '#/workspace/sessionLifecycle/internal/addressing';
 import { setColdSessionArchived, tryDeleteColdSession } from '#/workspace/sessionLifecycle/coldSessionArchive';
 import {
+  hasColdMoveRecoveryServices,
+  moveColdSession,
+  recoverColdSessionMoveUnguarded,
+  recoverPendingColdSessionMoves,
+  type MoveColdSessionRequest,
+  type MoveColdSessionResult,
+} from '#/workspace/sessionLifecycle/coldSessionMove';
+import {
   detachSessionGroupUnguarded,
   ensureSessionGroupUnguarded,
   type DetachedSessionGroup,
@@ -167,6 +175,28 @@ export class SessionManager implements ISessionManager {
       if (event.domain === SESSION_RESIDENCY_SECTION) this.wakeRestoreQueue();
     });
     void this.startEvictionScheduler();
+    if (this.instantiation !== undefined) {
+      const recovery = this.instantiation.invokeFunction((accessor) =>
+        hasColdMoveRecoveryServices(accessor, this)
+          ? recoverPendingColdSessionMoves(accessor, this)
+          : undefined,
+      );
+      if (recovery !== undefined) {
+        void recovery.catch((error: unknown) => {
+          if (!this.disposed) onUnexpectedError(error);
+        });
+      }
+    }
+  }
+
+  private async recoverPendingMoveUnguarded(sessionId: string, waitForMs = 0): Promise<void> {
+    if (this.instantiation === undefined) return;
+    const recovery = this.instantiation.invokeFunction((accessor) =>
+      hasColdMoveRecoveryServices(accessor, this)
+        ? recoverColdSessionMoveUnguarded(accessor, sessionId, this, waitForMs)
+        : undefined,
+    );
+    if (recovery !== undefined) await recovery;
   }
 
   registerMaintenanceBarrier(barrier: (sessionId: string) => Promise<void> | void): IDisposable {
@@ -235,13 +265,29 @@ export class SessionManager implements ISessionManager {
       const releaseRestore = await phase('restore_queue', () => this.reserveRestoreSlot(sessionId, pending));
       try {
         await this.awaitSessionMaintenanceRelease(sessionId);
-        const target = await phase('restore_workspace', () => this.controllerForSession(sessionId));
+        await this.recoverPendingMoveUnguarded(sessionId, options?.waitForSessionMs);
+        let target = await phase('restore_workspace', () => this.controllerForSession(sessionId));
         if (target === undefined) return undefined;
-        return await phase('session_resume', () => this.runWorkspaceOperation(
-          target.workspaceId,
-          () => target.controller.resume(sessionId, options),
-          target.release,
+        let resumed = await phase('session_resume', () => this.runWorkspaceOperation(
+          target!.workspaceId,
+          () => target!.controller.resume(sessionId, options),
+          target!.release,
         ));
+        if (resumed === undefined) {
+          await this.recoverPendingMoveUnguarded(sessionId, options?.waitForSessionMs);
+          const nextSummary = await this.index.get(sessionId);
+          if (nextSummary !== undefined && nextSummary.workspaceId !== target.workspaceId) {
+            target = await phase('restore_workspace', () => this.controllerForSession(sessionId));
+            if (target !== undefined) {
+              resumed = await phase('session_resume', () => this.runWorkspaceOperation(
+                target!.workspaceId,
+                () => target!.controller.resume(sessionId, options),
+                target!.release,
+              ));
+            }
+          }
+        }
+        return resumed;
       } finally {
         releaseRestore();
       }
@@ -600,6 +646,7 @@ export class SessionManager implements ISessionManager {
 
   private async archiveInner(sessionId: string): Promise<void> {
     await this.awaitSessionMaintenanceRelease(sessionId);
+    await this.recoverPendingMoveUnguarded(sessionId);
     if (this.isEphemeral(sessionId)) {
       throw new Error2(ErrorCodes.REQUEST_INVALID, 'temporary sessions cannot be archived');
     }
@@ -621,18 +668,41 @@ export class SessionManager implements ISessionManager {
     await this.serializeLifecycle(sessionId, () => this.archiveInner(sessionId));
   }
 
+  move(sessionId: string, request: MoveColdSessionRequest): Promise<MoveColdSessionResult> {
+    if (this.instantiation === undefined) {
+      throw new Error2(ErrorCodes.INTERNAL, 'Session manager cannot move sessions without instantiation service');
+    }
+    return this.instantiation.invokeFunction((accessor) => moveColdSession(accessor, sessionId, request, this));
+  }
+
   private async restoreInner(
     sessionId: string,
     options?: ResumeSessionOptions,
   ): Promise<ISessionScopeHandle | undefined> {
     await this.awaitSessionMaintenanceRelease(sessionId);
-    const target = await this.controllerForSession(sessionId);
+    await this.recoverPendingMoveUnguarded(sessionId, options?.waitForSessionMs);
+    let target = await this.controllerForSession(sessionId);
     if (target === undefined) return undefined;
-    return this.runWorkspaceOperation(
+    let restored = await this.runWorkspaceOperation(
       target.workspaceId,
-      () => target.controller.restore(sessionId, options),
+      () => target!.controller.restore(sessionId, options),
       target.release,
     );
+    if (restored === undefined) {
+      await this.recoverPendingMoveUnguarded(sessionId, options?.waitForSessionMs);
+      const nextSummary = await this.index.get(sessionId);
+      if (nextSummary !== undefined && nextSummary.workspaceId !== target.workspaceId) {
+        target = await this.controllerForSession(sessionId);
+        if (target !== undefined) {
+          restored = await this.runWorkspaceOperation(
+            target.workspaceId,
+            () => target!.controller.restore(sessionId, options),
+            target!.release,
+          );
+        }
+      }
+    }
+    return restored;
   }
 
   async restore(sessionId: string, options?: ResumeSessionOptions): Promise<ISessionScopeHandle | undefined> {
@@ -647,6 +717,7 @@ export class SessionManager implements ISessionManager {
 
   private async deleteInner(sessionId: string): Promise<void> {
     await this.awaitSessionMaintenanceRelease(sessionId);
+    await this.recoverPendingMoveUnguarded(sessionId);
     const temporary = this.ephemeral.get(sessionId);
     if (
       temporary === undefined &&
@@ -816,6 +887,7 @@ export class SessionManager implements ISessionManager {
     this.willAccessEmitter.fire(sessionId);
     return this.serializeLifecycle(sessionId, async () => {
       await this.awaitSessionMaintenanceRelease(sessionId);
+      await this.recoverPendingMoveUnguarded(sessionId);
       return instantiation.invokeFunction((accessor) => ensureSessionGroupUnguarded(accessor, sessionId));
     });
   }
@@ -828,6 +900,7 @@ export class SessionManager implements ISessionManager {
     this.willAccessEmitter.fire(sessionId);
     return this.serializeLifecycle(sessionId, async () => {
       await this.awaitSessionMaintenanceRelease(sessionId);
+      await this.recoverPendingMoveUnguarded(sessionId);
       return instantiation.invokeFunction((accessor) => detachSessionGroupUnguarded(accessor, sessionId));
     });
   }

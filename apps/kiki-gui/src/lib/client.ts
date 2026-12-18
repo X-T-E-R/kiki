@@ -1167,6 +1167,14 @@ export class KikiClient {
     return this.updateSessionProfile(sessionId, body);
   }
 
+  /** Cold-move an unloaded local session between registered local workspaces — `POST /api/sessions/{id}/move`. */
+  moveSession(
+    sessionId: string,
+    body: import('@kiki/protocol').MoveSessionRequest,
+  ): Promise<import('@kiki/protocol').MoveSessionResponse> {
+    return this.run(() => this.rest.sessions.move(sessionId, body));
+  }
+
   /** The persona copy this conversation runs, against the persona's current one. */
   getPersonaSettings(sessionId: string): Promise<SessionPersonaSettings> {
     return this.run(() => this.rest.sessions.getPersonaSettings(sessionId));

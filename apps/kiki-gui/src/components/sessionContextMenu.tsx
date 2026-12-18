@@ -53,6 +53,7 @@ import { JoinRoomDialog, NewThreadRoomDialog } from './room/ThreadRoomDialogs';
 import { isSubagentSession, useThreadCommsEnabled } from './room/threadRooms';
 import { PRIMARY_BUTTON, SECONDARY_BUTTON } from './ui';
 import { WorktreeArchiveDialog } from './WorktreeArchiveDialog';
+import { MoveSessionWorkspaceDialog } from './MoveSessionWorkspaceDialog';
 
 export type SessionContentAction = 'undo' | 'compact' | 'export';
 type SessionSubmenuKey = 'branch' | 'fork' | 'more';
@@ -90,6 +91,8 @@ export interface SessionMenuProps {
   readonly onAction: (action: SessionContentAction) => void;
   readonly onArchive: () => void;
   readonly onRestore: () => void;
+  /** Optional cold move between registered local workspaces. */
+  readonly onMoveWorkspace?: () => void;
   /** Optional destructive delete for archived sessions. */
   readonly onDeleteArchived?: () => void;
   /** Optional surface-specific top entries (e.g. "Set as daily conversation"). */
@@ -216,6 +219,7 @@ function SessionMenuEntries({
   onForkSession,
   onArchive,
   onRestore,
+  onMoveWorkspace,
   onDeleteArchived,
   extraTopEntries,
   threadCommsEnabled,
@@ -248,6 +252,14 @@ function SessionMenuEntries({
   const archived = session.archived === true;
   const canTogglePrivate = session.ephemeral !== true && !isSubagentSession(session);
   const canBranchOrFork = !isRemote && canTogglePrivate;
+  const canMoveWorkspace =
+    !isRemote &&
+    !scopeId.startsWith('ssh:') &&
+    session.ephemeral !== true &&
+    session.worktree === undefined &&
+    !isSubagentSession(session) &&
+    !session.workspace_id.startsWith('ssh:') &&
+    onMoveWorkspace !== undefined;
   const cwd = session.metadata?.cwd ?? '';
   const canReveal = !phone && !isRemote && !scopeId.startsWith('ssh:') && host.revealPath !== undefined && cwd !== '';
   const canAddToConversation = activeSessionId !== undefined && activeSessionId !== session.id;
@@ -304,6 +316,17 @@ function SessionMenuEntries({
               onClick={() => { runAndClose(t('menu.openWorkingDirectory'), () => host.revealPath!(cwd)); }}
             >
               {t('menu.openWorkingDirectory')}
+            </button>
+          ) : null}
+          {canMoveWorkspace ? (
+            <button
+              type="button"
+              role="menuitem"
+              data-menu-item="move-workspace"
+              className={SESSION_ROW_MENU_ITEM}
+              onClick={onMoveWorkspace}
+            >
+              {t('menu.moveToWorkspace')}
             </button>
           ) : null}
           {onDeleteArchived !== undefined ? (
@@ -458,6 +481,18 @@ function SessionMenuEntries({
               onClick={() => { runAndClose(t('menu.openWorkingDirectory'), () => host.revealPath!(cwd)); }}
             >
               {t('menu.openWorkingDirectory')}
+            </button>
+          ) : null}
+          {canMoveWorkspace ? (
+            <button
+              type="button"
+              role="menuitem"
+              data-menu-item="move-workspace"
+              disabled={archiving}
+              className={`${SESSION_ROW_MENU_ITEM} ${SESSION_ROW_MENU_DISABLED}`}
+              onClick={onMoveWorkspace}
+            >
+              {t('menu.moveToWorkspace')}
             </button>
           ) : null}
           <div className="mx-1 my-1 border-t border-hairline" />
@@ -845,6 +880,7 @@ export function useSessionContextMenu(options: {
 
   const [menu, setMenu] = useState<ActiveSessionMenuState | null>(null);
   const [renaming, setRenaming] = useState<Session | null>(null);
+  const [movingWorkspace, setMovingWorkspace] = useState<Session | null>(null);
   const [confirmArchiveWorktree, setConfirmArchiveWorktree] = useState<Session | null>(null);
   const [confirmDeleteArchived, setConfirmDeleteArchived] = useState<Session | null>(null);
   const [joiningRoom, setJoiningRoom] = useState<readonly Session[] | null>(null);
@@ -1120,6 +1156,14 @@ export function useSessionContextMenu(options: {
           onAction={(action) => { handleAction(menu.session, action); }}
           onArchive={() => { handleArchive(menu.session); }}
           onRestore={() => { handleRestore(menu.session); }}
+          onMoveWorkspace={
+            menu.isRemote !== true && client !== undefined && typeof client.moveSession === 'function'
+              ? () => {
+                  setMovingWorkspace(menu.session);
+                  setMenu(null);
+                }
+              : undefined
+          }
           onDeleteArchived={
             menu.onDeleteArchived !== undefined
               ? () => {
@@ -1161,6 +1205,17 @@ export function useSessionContextMenu(options: {
             }
             refreshAll();
           }}
+        />
+      ) : null}
+      {movingWorkspace !== null && client !== undefined ? (
+        <MoveSessionWorkspaceDialog
+          session={movingWorkspace}
+          client={client}
+          onMoved={() => {
+            void queryClient.invalidateQueries({ queryKey: ['session', movingWorkspace.id] });
+            refreshAll();
+          }}
+          onClose={() => { setMovingWorkspace(null); }}
         />
       ) : null}
       {confirmDeleteArchived !== null ? (

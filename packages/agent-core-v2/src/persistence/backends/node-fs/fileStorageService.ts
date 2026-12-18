@@ -23,7 +23,7 @@ import type {
 } from '#/persistence/interface/storage';
 import { toStorageIoError } from '#/persistence/interface/storage';
 
-import { acquireFileLock } from './fileLock';
+import { acquireFileLock, isFileLockActive } from './fileLock';
 import './sparseFile';
 
 const storagePath = process.platform === 'win32' ? portablePath : posix;
@@ -435,6 +435,10 @@ export class FileStorageService implements IFileSystemStorageService {
       dirMode: this.dirMode,
       fileMode: this.fileMode,
     });
+  }
+
+  isLockActive(scope: string, key: string): Promise<boolean> {
+    return isFileLockActive(this.pathFor(scope, key));
   }
 
   async list(scope: string, prefix?: string): Promise<readonly string[]> {

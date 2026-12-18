@@ -3,6 +3,10 @@ import type { ISessionScopeHandle } from '#/_base/di/scope';
 import type { IDisposable } from '#/_base/di/lifecycle';
 import type { Event, IWaitUntil } from '#/_base/event';
 import type {
+  MoveColdSessionRequest,
+  MoveColdSessionResult,
+} from '#/workspace/sessionLifecycle/coldSessionMove';
+import type {
   CreateChildSessionOptions,
   CreateSessionOptions,
   ForkSessionOptions,
@@ -96,6 +100,8 @@ export interface ISessionManager {
   close(sessionId: string): Promise<void>;
   closeWorkspace?(workspaceId: string): Promise<void>;
   archive(sessionId: string): Promise<void>;
+  /** Cold-moves an unloaded local session between registered local workspaces, or prechecks eligibility when `dryRun` is true. */
+  move?(sessionId: string, request: MoveColdSessionRequest): Promise<MoveColdSessionResult>;
   restore(sessionId: string, options?: ResumeSessionOptions): Promise<ISessionScopeHandle | undefined>;
   delete(sessionId: string): Promise<void>;
   fork(options: ForkSessionOptions): Promise<ISessionScopeHandle>;

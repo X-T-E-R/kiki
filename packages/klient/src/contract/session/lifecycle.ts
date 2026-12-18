@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { executionSelectionWireSchema as executionSelectionSchema } from '../execution.js';
 
 import { maybe, noResult } from '../helpers.js';
+import { sessionSummarySchema } from '../global/sessions.js';
 import { mcpServerConfigSchema } from '../mcp.js';
 import type { ServiceContract } from '../types.js';
 import { lazyContract } from '../lazyContract.js';
@@ -83,6 +84,54 @@ export const handleWireSchema = /* @__PURE__ */ z.looseObject({
   kind: z.string(),
 });
 
+export const coldSessionMoveBlockerCodeSchema = /* @__PURE__ */ z.enum([
+  'session_not_found',
+  'session_live',
+  'session_locked',
+  'session_ephemeral',
+  'session_interrupted',
+  'session_worktree',
+  'session_non_local',
+  'session_subagent_workspace_roots',
+  'session_linked_children',
+  'session_attached_cron',
+  'session_pending_interaction',
+  'session_queued_prompts',
+  'session_unsettled_work',
+  'session_unsupported_wire_version',
+  'target_workspace_not_found',
+  'target_workspace_invalid',
+  'target_path_invalid',
+  'target_same_workspace',
+  'target_collision',
+  'move_in_progress',
+]);
+
+export const coldSessionMoveBlockerSchema = /* @__PURE__ */ z.object({
+  code: coldSessionMoveBlockerCodeSchema,
+  message: z.string(),
+  details: z.record(z.string(), z.unknown()).optional(),
+});
+
+export const moveColdSessionRequestSchema = /* @__PURE__ */ z.object({
+  targetWorkspaceId: z.string().optional(),
+  targetCwd: z.string().optional(),
+  dryRun: z.boolean().optional(),
+});
+
+export const moveColdSessionResultSchema = /* @__PURE__ */ z.object({
+  sessionId: z.string(),
+  moved: z.boolean(),
+  dryRun: z.boolean(),
+  eligible: z.boolean(),
+  sourceWorkspaceId: z.string().optional(),
+  sourceCwd: z.string().optional(),
+  targetWorkspaceId: z.string().optional(),
+  targetCwd: z.string().optional(),
+  blockers: z.array(coldSessionMoveBlockerSchema),
+  summary: sessionSummarySchema.optional(),
+});
+
 export const agentLifecycleContract = {
   countPendingBackgroundTasks: /* @__PURE__ */ lazyContract(() => ({ input: /* @__PURE__ */ z.tuple([]), output: /* @__PURE__ */ z.number() }), 'input', 'output'),
   drainBackgroundTasks: /* @__PURE__ */ lazyContract(() => ({ input: /* @__PURE__ */ z.tuple([z.number().positive().finite()]), output: noResult }), 'input', 'output'),
@@ -96,6 +145,10 @@ export const sessionManagerContract = {
   }), 'input', 'output'),
   close: /* @__PURE__ */ lazyContract(() => ({ input: /* @__PURE__ */ z.tuple([z.string()]), output: noResult }), 'input', 'output'),
   archive: /* @__PURE__ */ lazyContract(() => ({ input: /* @__PURE__ */ z.tuple([z.string()]), output: noResult }), 'input', 'output'),
+  move: /* @__PURE__ */ lazyContract(() => ({
+    input: /* @__PURE__ */ z.tuple([z.string(), moveColdSessionRequestSchema]),
+    output: moveColdSessionResultSchema,
+  }), 'input', 'output'),
   restore: /* @__PURE__ */ lazyContract(() => ({
     input: /* @__PURE__ */ z.tuple([z.string(), resumeSessionOptionsSchema.optional()]),
     output: /* @__PURE__ */ maybe(handleWireSchema),

@@ -1,6 +1,6 @@
 import type { ServicesAccessor } from '#/_base/di/instantiation';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
-import { ISessionIndex, ISessionIndexMirror } from '#/app/sessionIndex/sessionIndex';
+import { ISessionIndex, ISessionIndexMirror, type SessionSummary } from '#/app/sessionIndex/sessionIndex';
 import {
   SESSION_GROUP_DETACHED_KEY,
   SESSION_GROUP_GENERATION_KEY,
@@ -15,12 +15,106 @@ import {
 import { buildSessionSummary } from '#/app/sessionIndex/sessionIndexSource';
 import { ISessionManager } from '#/app/sessionManager/sessionManager';
 import { Error2, ErrorCodes } from '#/errors';
+import { SESSION_LOCK_SCOPE, sessionLockKey } from '#/persistence/backends/node-fs/fileLock';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
-import { IFileSystemStorageService } from '#/persistence/interface/storage';
+import { IFileSystemStorageService, type IStorageLock } from '#/persistence/interface/storage';
 import { ISessionMetadata, type SessionMeta } from '#/session/sessionMetadata/sessionMetadata';
 import { encodeSessionMeta, normalizeSessionMeta } from '#/session/sessionMetadata/sessionMetadataService';
 
-import { legacySessionMetaScopeOf, sessionScopeOf, workspacePersistenceScope } from './internal/addressing';
+import {
+  isPendingSessionMoveIntent,
+  legacySessionMetaScopeOf,
+  SESSION_MOVE_INTENT_SCOPE,
+  SessionOwnershipLostError,
+  sessionScopeOf,
+  workspacePersistenceScope,
+} from './internal/addressing';
+
+const coldGroupChainsByStorage = new WeakMap<IFileSystemStorageService, Map<string, Promise<void>>>();
+
+async function serializeColdGroupForStorage<T>(
+  storage: IFileSystemStorageService | undefined,
+  metaScope: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  if (storage === undefined) return work();
+  let chains = coldGroupChainsByStorage.get(storage);
+  if (chains === undefined) {
+    chains = new Map();
+    coldGroupChainsByStorage.set(storage, chains);
+  }
+  const previous = chains.get(metaScope) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => current);
+  chains.set(metaScope, tail);
+  await previous;
+  try {
+    return await work();
+  } finally {
+    release();
+    if (chains.get(metaScope) === tail) chains.delete(metaScope);
+  }
+}
+
+async function withColdGroupLock<T>(
+  storage: IFileSystemStorageService | undefined,
+  metaScope: string,
+  op: string,
+  sessionId: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  return serializeColdGroupForStorage(storage, metaScope, async () => {
+    if (storage === undefined || typeof storage.acquireLock !== 'function') {
+      return work();
+    }
+    const lock: IStorageLock = await storage.acquireLock(SESSION_LOCK_SCOPE, sessionLockKey(metaScope), {
+      waitForMs: 0,
+      owner: { op, sessionId },
+    });
+    try {
+      return await work();
+    } finally {
+      await lock.release();
+    }
+  });
+}
+
+async function requireExistingOwnedColdSession(
+  docs: IAtomicDocumentStore,
+  index: ISessionIndex,
+  sessionId: string,
+  workspaceId: string,
+  metaScope: string,
+): Promise<{
+  readonly summary: SessionSummary;
+  readonly raw: SessionMeta;
+  readonly legacyMetaScope?: string;
+}> {
+  const pendingMove = await docs.get<unknown>(SESSION_MOVE_INTENT_SCOPE, `${sessionId}.json`);
+  if (isPendingSessionMoveIntent(pendingMove)) {
+    throw new Error2(
+      ErrorCodes.SESSION_BUSY,
+      `Session "${sessionId}" has an unresolved move intent; retry after recovery settles.`,
+    );
+  }
+  const latestSummary = await index.get(sessionId);
+  if (latestSummary === undefined || latestSummary.workspaceId !== workspaceId) {
+    throw new SessionOwnershipLostError(sessionId, workspaceId);
+  }
+  let raw = await docs.get<SessionMeta>(metaScope, 'state.json');
+  let legacyMetaScope: string | undefined;
+  if (raw === undefined) {
+    legacyMetaScope = legacySessionMetaScopeOf(metaScope);
+    raw = await docs.get<SessionMeta>(legacyMetaScope, 'state.json');
+  }
+  if (raw === undefined) {
+    throw new SessionOwnershipLostError(sessionId, workspaceId);
+  }
+  return { summary: latestSummary, raw, legacyMetaScope };
+}
 
 export interface EnsuredSessionGroup {
   readonly groupId: string;
@@ -115,30 +209,31 @@ export async function ensureSessionGroupUnguarded(
     workspacePersistenceScope(bootstrap.scope('sessions'), indexedSummary.workspaceId),
     sessionId,
   );
-  let raw = await docs.get<SessionMeta>(metaScope, 'state.json');
-  let legacyMetaScope: string | undefined;
-  if (raw === undefined) {
-    legacyMetaScope = legacySessionMetaScopeOf(metaScope);
-    raw = await docs.get<SessionMeta>(legacyMetaScope, 'state.json');
-  }
-  if (raw === undefined) {
-    throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `session ${sessionId} does not exist`);
-  }
-  const persisted = normalizeSessionMeta(raw, sessionId);
-  const decision = nextEnsuredCustom(persisted.custom ?? {}, sessionId, originKey, indexedSummary.groupId);
-  if (decision.changed || legacyMetaScope !== undefined) {
-    const nextMeta: SessionMeta = { ...persisted, custom: decision.custom };
-    const encoded = encodeSessionMeta(nextMeta);
-    await docs.set(metaScope, 'state.json', encoded, { cooperative: true });
-    if (legacyMetaScope !== undefined) await docs.delete(legacyMetaScope, 'state.json');
-    mirror.record(buildSessionSummary({
-      ...encoded,
-      id: sessionId,
-      workspaceId: indexedSummary.workspaceId,
-      cwd: nextMeta.cwd ?? indexedSummary.cwd,
-    }));
-  }
-  return { groupId: decision.groupId, originKey };
+  return withColdGroupLock(storage, metaScope, 'cold-group-ensure', sessionId, async () => {
+    const { summary, raw, legacyMetaScope } = await requireExistingOwnedColdSession(
+      docs,
+      index,
+      sessionId,
+      indexedSummary.workspaceId,
+      metaScope,
+    );
+    const persisted = normalizeSessionMeta(raw, sessionId);
+    const decision = nextEnsuredCustom(persisted.custom ?? {}, sessionId, originKey, summary.groupId);
+    if (decision.changed || legacyMetaScope !== undefined) {
+      const nextMeta: SessionMeta = { ...persisted, custom: decision.custom };
+      const encoded = encodeSessionMeta(nextMeta);
+      await docs.set(metaScope, 'state.json', encoded, { cooperative: true });
+      if (legacyMetaScope !== undefined) await docs.delete(legacyMetaScope, 'state.json');
+      mirror.record(buildSessionSummary({
+        ...encoded,
+        id: sessionId,
+        workspaceId: summary.workspaceId,
+        cwd: nextMeta.cwd ?? summary.cwd,
+      }));
+    }
+    if (typeof mirror.drain === 'function') await mirror.drain();
+    return { groupId: decision.groupId, originKey };
+  });
 }
 
 export async function detachSessionGroupUnguarded(
@@ -146,6 +241,7 @@ export async function detachSessionGroupUnguarded(
   sessionId: string,
 ): Promise<DetachedSessionGroup> {
   const bootstrap = accessor.get(IBootstrapService);
+  const storage = accessor.get(IFileSystemStorageService);
   const index = accessor.get(ISessionIndex);
   const manager = accessor.get(ISessionManager);
   const docs = accessor.get(IAtomicDocumentStore);
@@ -181,27 +277,28 @@ export async function detachSessionGroupUnguarded(
     workspacePersistenceScope(bootstrap.scope('sessions'), indexedSummary.workspaceId),
     sessionId,
   );
-  let raw = await docs.get<SessionMeta>(metaScope, 'state.json');
-  let legacyMetaScope: string | undefined;
-  if (raw === undefined) {
-    legacyMetaScope = legacySessionMetaScopeOf(metaScope);
-    raw = await docs.get<SessionMeta>(legacyMetaScope, 'state.json');
-  }
-  if (raw === undefined) {
-    throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `session ${sessionId} does not exist`);
-  }
-  const persisted = normalizeSessionMeta(raw, sessionId);
-  const current = persisted.custom ?? {};
-  const previousGroupId = explicitSessionGroupId(current) ?? indexedSummary.groupId;
-  const nextMeta: SessionMeta = { ...persisted, custom: nextDetachedCustom(current) };
-  const encoded = encodeSessionMeta(nextMeta);
-  await docs.set(metaScope, 'state.json', encoded, { cooperative: true });
-  if (legacyMetaScope !== undefined) await docs.delete(legacyMetaScope, 'state.json');
-  mirror.record(buildSessionSummary({
-    ...encoded,
-    id: sessionId,
-    workspaceId: indexedSummary.workspaceId,
-    cwd: nextMeta.cwd ?? indexedSummary.cwd,
-  }));
-  return { detached: true, sessionId, previousGroupId };
+  return withColdGroupLock(storage, metaScope, 'cold-group-detach', sessionId, async () => {
+    const { summary, raw, legacyMetaScope } = await requireExistingOwnedColdSession(
+      docs,
+      index,
+      sessionId,
+      indexedSummary.workspaceId,
+      metaScope,
+    );
+    const persisted = normalizeSessionMeta(raw, sessionId);
+    const current = persisted.custom ?? {};
+    const previousGroupId = explicitSessionGroupId(current) ?? summary.groupId;
+    const nextMeta: SessionMeta = { ...persisted, custom: nextDetachedCustom(current) };
+    const encoded = encodeSessionMeta(nextMeta);
+    await docs.set(metaScope, 'state.json', encoded, { cooperative: true });
+    if (legacyMetaScope !== undefined) await docs.delete(legacyMetaScope, 'state.json');
+    mirror.record(buildSessionSummary({
+      ...encoded,
+      id: sessionId,
+      workspaceId: summary.workspaceId,
+      cwd: nextMeta.cwd ?? summary.cwd,
+    }));
+    if (typeof mirror.drain === 'function') await mirror.drain();
+    return { detached: true, sessionId, previousGroupId };
+  });
 }

@@ -1,12 +1,19 @@
+import { ref, type LiveRef } from '#/_base/di/instantiation';
 import { Disposable, toDisposable } from '#/_base/di/lifecycle';
 import { Emitter } from '#/_base/event';
+import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { LifecycleScope } from '#/app/scopes';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { ILogService } from '#/_base/log/log';
 import { IntervalTimer } from '#/_base/utils/timer';
 import { IFlagService } from '#/app/flag/flag';
-import { StorageError, StorageErrors } from '#/persistence/interface/storage';
+import { IFileSystemStorageService, StorageError, StorageErrors } from '#/persistence/interface/storage';
 import { IQueryStore } from '#/persistence/interface/queryStore';
+import {
+  hasAuthoritativeColdSessionBody,
+  sessionScopeOf,
+  workspacePersistenceScope,
+} from '#/workspace/sessionLifecycle/internal/addressing';
 
 import { ISessionIndexMirror, type SessionIndexMutation, type SessionSummary } from './sessionIndex';
 import {
@@ -67,6 +74,8 @@ export class SessionIndexMirror extends Disposable implements ISessionIndexMirro
     @IQueryStore private readonly queryStore: IQueryStore,
     @IFlagService private readonly flags: IFlagService,
     @ILogService private readonly log: ILogService,
+    @ref(IFileSystemStorageService) private readonly storageRef?: LiveRef<IFileSystemStorageService>,
+    @ref(IBootstrapService) private readonly bootstrapRef?: LiveRef<IBootstrapService>,
   ) {
     super();
     this.lastReadModelEnabled = this.flags.enabled(READ_MODEL_FLAG);
@@ -291,10 +300,33 @@ export class SessionIndexMirror extends Disposable implements ISessionIndexMirro
         readonly old: SessionSummary | undefined;
         readonly next: SessionSummary;
       }> = [];
+      const storage = this.storageRef?.current;
+      const bootstrap = this.bootstrapRef?.current;
+      const sessionsScope = bootstrap?.scope('sessions');
+      const canVerifyCrossWorkspace =
+        storage !== undefined &&
+        typeof storage.size === 'function' &&
+        sessionsScope !== undefined;
       for (const [id, rawSummary] of chunk) {
         const rawOld = olds.get(id);
         const old = rawOld === undefined ? undefined : stripRecencyField(manifest.seq, rawOld);
         const summary = inheritLegacyGroupId(rawSummary, old);
+        if (old !== undefined && old.workspaceId !== summary.workspaceId && canVerifyCrossWorkspace) {
+          const nextScope = sessionScopeOf(workspacePersistenceScope(sessionsScope, summary.workspaceId), id);
+          const nextHasBody = await hasAuthoritativeColdSessionBody(storage, undefined, nextScope);
+          if (!nextHasBody) {
+            const oldScope = sessionScopeOf(workspacePersistenceScope(sessionsScope, old.workspaceId), id);
+            const oldHasBody = await hasAuthoritativeColdSessionBody(storage, undefined, oldScope);
+            if (oldHasBody) {
+              this.log.warn('discarding stale cross-workspace session index mirror update', {
+                sessionId: id,
+                staleWorkspaceId: summary.workspaceId,
+                currentWorkspaceId: old.workspaceId,
+              });
+              continue;
+            }
+          }
+        }
         effectiveChunk.push([id, summary]);
         unitChanges.push({ id, old, next: summary });
         if (old === undefined) {
@@ -306,6 +338,11 @@ export class SessionIndexMirror extends Disposable implements ISessionIndexMirro
           bump(summary.workspaceId, old.archived ? 'archived' : 'active', -1);
           bump(summary.workspaceId, summary.archived ? 'archived' : 'active', 1);
         }
+      }
+      if (effectiveChunk.length === 0) {
+        this.acknowledge(chunk.map(([, summary]) => summary));
+        this.consecutiveFailures = 0;
+        return;
       }
 
       const [current, unitOps] = await Promise.all([

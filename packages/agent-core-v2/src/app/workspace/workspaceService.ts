@@ -66,6 +66,11 @@ export class WorkspaceService implements IWorkspaceService {
       .find((workspace) => workspaceRootKey(workspace.root) === rootKey);
   }
 
+  async listRegistered(): Promise<readonly Workspace[]> {
+    const catalog = await this.loadCatalog();
+    return dedupeByRoot(new Map(catalog.workspaces.map((workspace) => [workspace.id, workspace])));
+  }
+
   async isDeleted(id: string, root?: string): Promise<boolean> {
     const catalog = await this.loadCatalog();
     if (catalog.deletedIds.length === 0) return false;
@@ -240,7 +245,8 @@ export class WorkspaceService implements IWorkspaceService {
     await this.mergeFromSessionIndex(discovered, deletedIds);
     let incomplete = false;
     if (loaded.legacyDiscoveryIncomplete === true || (loaded.workspaces.length === 0 && discovered.size === 0)) {
-      const result = await this.mergeFromSessions(discovered, deletedIds);
+      const registeredIds = new Set([...loaded.workspaces.map((workspace) => workspace.id), ...discovered.keys()]);
+      const result = await this.mergeFromSessions(discovered, deletedIds, registeredIds);
       incomplete = result.incomplete;
     }
     await this.runExclusive(async () => {
@@ -303,6 +309,7 @@ export class WorkspaceService implements IWorkspaceService {
   private async mergeFromSessions(
     byId: Map<string, Workspace>,
     deletedIds: ReadonlySet<string>,
+    registeredIds: ReadonlySet<string>,
   ): Promise<{ readonly changed: boolean; readonly incomplete: boolean }> {
     let changed = false;
     let incomplete = false;
@@ -327,6 +334,7 @@ export class WorkspaceService implements IWorkspaceService {
         throw error;
       }
       for (const session of page.items) {
+        if (registeredIds.has(session.workspaceId)) continue;
         const root = session.worktree?.sourceRoot ?? session.cwd;
         if (root === undefined || !isAbsolute(root)) continue;
         const id = workspaceIdForRoot(root, session.workspaceId);

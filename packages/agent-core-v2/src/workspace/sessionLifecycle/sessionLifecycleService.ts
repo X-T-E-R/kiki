@@ -152,7 +152,16 @@ import { IPluginService } from '#/app/plugin/plugin';
 import { IPersonaStore, type PersonaSnapshot } from '#/app/persona/personaStore';
 import { SESSION_STAGING_MARKER_KEY } from '#/app/sessionIndex/sessionIndexSource';
 
-import { agentScopeOf, sessionDirOf, sessionScopeOf } from './internal/addressing';
+import {
+  agentScopeOf,
+  hasAuthoritativeColdSessionBody,
+  isPendingSessionMoveIntent,
+  legacySessionMetaScopeOf,
+  SESSION_MOVE_INTENT_SCOPE,
+  SessionOwnershipLostError,
+  sessionDirOf,
+  sessionScopeOf,
+} from './internal/addressing';
 
 const REPLAY_CHECKPOINT_CONCURRENCY = 8;
 const EXIT_REPLAY_CHECKPOINT_TIMEOUT_MS = 500;
@@ -268,6 +277,7 @@ type MaterializeSessionOptions = Omit<CreateSessionOptions, 'sessionId'> & {
   readonly sessionId: string;
   readonly rollbackOnMaterializationFailure?: boolean;
   readonly skipIndexLookup?: boolean;
+  readonly requireExistingOwnedSession?: boolean;
   readonly isCreating?: () => boolean;
 };
 
@@ -751,11 +761,36 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     let sessionContainer: IInstantiationService | undefined;
     let handle: ISessionScopeHandle;
     const prePersistence: { revoke(): void; entry: LedgerEntry }[] = [];
+    let resolvedUserTools = opts.userTools;
     try {
       await phase('materialize_lock', () => this.acquireSessionLock(opts.sessionId, opts.waitForSessionMs));
       if (opts.rollbackOnMaterializationFailure === true) {
         await this.assertNewSession(opts.sessionId, opts.skipIndexLookup === true);
         freshLock = this.sessionLocks.get(opts.sessionId);
+      }
+      if (opts.requireExistingOwnedSession === true) {
+        const pendingMove = await this.docs.get<unknown>(SESSION_MOVE_INTENT_SCOPE, `${opts.sessionId}.json`);
+        if (pendingMove !== undefined) {
+          throw new Error2(
+            ErrorCodes.SESSION_BUSY,
+            `Session "${opts.sessionId}" has an unresolved move intent; retry after recovery settles.`,
+          );
+        }
+        const persistedMeta = await this.readOrRecoverSessionMeta(opts.sessionId, opts.workDir);
+        const legacyMeta = persistedMeta !== undefined
+          ? undefined
+          : await this.docs.get<SessionMeta>(legacySessionMetaScopeOf(sessionScope), 'state.json');
+        const effectiveMeta = persistedMeta ?? legacyMeta;
+        if (effectiveMeta === undefined) {
+          throw new SessionOwnershipLostError(opts.sessionId, workspaceId);
+        }
+        const currentSummary = await this.index.get(opts.sessionId);
+        if (currentSummary !== undefined && currentSummary.workspaceId !== workspaceId) {
+          throw new SessionOwnershipLostError(opts.sessionId, workspaceId);
+        }
+        if (resolvedUserTools === undefined && effectiveMeta.declaredUserTools !== undefined) {
+          resolvedUserTools = effectiveMeta.declaredUserTools;
+        }
       }
       workspaceReference = this.acquireWorkspaceReference();
       handle = createScopedChildHandle(
@@ -813,7 +848,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
             [ISessionMcpHandle, this.workspaceMcp.sessionHandle()],
             [ISessionWorkspaceInfo, this.workspaceDirs.sessionInfo()],
             ...sessionEphemeralMcpServersSeed(opts.mcpServers ?? {}, opts.mcpServerInherit),
-            ...sessionDeclaredUserToolsSeed(opts.userTools ?? []),
+            ...sessionDeclaredUserToolsSeed(resolvedUserTools ?? []),
             ...sessionPluginMcpServersSeed({
               allNames: Object.keys(allPluginMcpServers),
               enabled: sessionPluginMcpServers,
@@ -962,16 +997,20 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     const workDir = summary.cwd ?? this.workspaceContext.cwd;
 
     const phase = <T>(name: string, action: () => Promise<T>) => timeRestorePhase(this.log, { sessionId, workspaceId: this.workspaceId }, name, action);
-    const persistedMeta = await this.readOrRecoverSessionMeta(sessionId, workDir);
-    const persistedDeclaredUserTools = persistedMeta?.declaredUserTools;
-    const handle = await phase('session_materialize', () => this.materializeSession({
-      sessionId,
-      workDir,
-      additionalDirs: opts?.additionalDirs,
-      waitForSessionMs: opts?.waitForSessionMs,
-      mcpServers: opts?.mcpServers,
-      userTools: persistedDeclaredUserTools,
-    }));
+    let handle: ISessionScopeHandle;
+    try {
+      handle = await phase('session_materialize', () => this.materializeSession({
+        sessionId,
+        workDir,
+        additionalDirs: opts?.additionalDirs,
+        waitForSessionMs: opts?.waitForSessionMs,
+        mcpServers: opts?.mcpServers,
+        requireExistingOwnedSession: true,
+      }));
+    } catch (error) {
+      if (error instanceof SessionOwnershipLostError) return undefined;
+      throw error;
+    }
     try {
       const agents = handle.accessor.get(IAgentLifecycleService);
       if (agents.get(MAIN_AGENT_ID) === undefined) {
@@ -1365,6 +1404,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     this.sessions.delete(sessionId);
     await handle.dispose();
     await drainLogCloses();
+    if (typeof this.indexMirror.drain === 'function') await this.indexMirror.drain();
     await this.releaseSessionLock(sessionId);
     this._onDidArchiveSession.fire({ sessionId });
     this.emitCleanupReceipt(sessionId, 'archive', 'resolved', 'closed');
@@ -1593,19 +1633,8 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
         await this.hostFs.remove(targetDir);
       }
       this.optionalPluginUsage()?.clearEphemeralSession?.(sessionId);
-    } else {
-      await this.retainedUsage.retainDeletedSession((await this.index.get(sessionId))!);
-      await this.hostFs.remove(join(this.bootstrap.homeDir, this.sessionScope(sessionId)));
-    }
-    this.ephemeralSessions.delete(sessionId);
-    this.ephemeralMovedToTarget.delete(sessionId);
-    try {
-      if (!ephemeral) {
-        await this.index.remove(sessionId);
-        this.appendLogStore.append('', 'session_index.jsonl', { sessionId, deleted: true });
-        await this.appendLogStore.flush('', 'session_index.jsonl');
-      }
-    } finally {
+      this.ephemeralSessions.delete(sessionId);
+      this.ephemeralMovedToTarget.delete(sessionId);
       try {
         onRemoved?.();
       } catch {
@@ -1613,6 +1642,60 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
           sessionId, eventType: 'session.removalCallbackFailed',
         });
       }
+      return;
+    }
+
+    const sessionScope = this.sessionScope(sessionId);
+    const sessionDir = join(this.bootstrap.homeDir, sessionScope);
+    const deletePersisted = async (): Promise<void> => {
+      const pendingMove = await this.docs.get<unknown>(SESSION_MOVE_INTENT_SCOPE, `${sessionId}.json`);
+      if (isPendingSessionMoveIntent(pendingMove)) {
+        throw new Error2(
+          ErrorCodes.SESSION_BUSY,
+          `Session "${sessionId}" has an unresolved move intent; retry after recovery settles.`,
+        );
+      }
+      const latestSummary = await this.index.get(sessionId);
+      if (latestSummary === undefined || latestSummary.workspaceId !== this.workspaceId) {
+        throw new SessionOwnershipLostError(sessionId, this.workspaceId);
+      }
+      if (handle === undefined) {
+        const hasBody = await hasAuthoritativeColdSessionBody(this.storage, this.docs, sessionScope);
+        if (!hasBody) {
+          throw new SessionOwnershipLostError(sessionId, this.workspaceId);
+        }
+      }
+      await this.retainedUsage.retainDeletedSession(latestSummary);
+      await this.hostFs.remove(sessionDir);
+      this.ephemeralSessions.delete(sessionId);
+      this.ephemeralMovedToTarget.delete(sessionId);
+      try {
+        await this.index.remove(sessionId);
+        this.appendLogStore.append('', 'session_index.jsonl', { sessionId, deleted: true });
+        await this.appendLogStore.flush('', 'session_index.jsonl');
+      } finally {
+        try {
+          onRemoved?.();
+        } catch {
+          this.log.error('session removal callback failed after the session directory was deleted', {
+            sessionId, eventType: 'session.removalCallbackFailed',
+          });
+        }
+      }
+    };
+
+    if (typeof this.storage.acquireLock === 'function') {
+      const lock = await this.storage.acquireLock(SESSION_LOCK_SCOPE, sessionLockKey(sessionScope), {
+        waitForMs: 0,
+        owner: { op: 'session-delete', sessionId },
+      });
+      try {
+        await deletePersisted();
+      } finally {
+        await lock.release();
+      }
+    } else {
+      await deletePersisted();
     }
   }
 
