@@ -45,7 +45,7 @@ import {
 } from './configWriteValidation';
 import { getConfigOverlayContributions } from './configOverlayContributions';
 import { collectRemovedSectionDiagnostics } from './deprecations';
-import { CREDENTIALS_KEY, LEGACY_CREDENTIALS_KEY, migrateConfigCredentials, migrateCredentialsDirectory, migrateThinkingEffortMaxToHigh } from './migrations';
+import { CREDENTIALS_KEY, LEGACY_CREDENTIALS_KEY, migrateConfigCredentials, migrateCredentialsDirectory, migrateOAuthCustomHeaders, migrateThinkingEffortMaxToHigh } from './migrations';
 import { applyModelGenerationMigration as applyGeneration, isModelGenerationBackupKey, listModelGenerationBackups, modelGenerationRevision, prepareModelGenerationMigration as prepareGeneration, previewModelGenerationMigration as previewGeneration, restoreModelGenerationMigration as restoreGeneration } from './modelGenerationMigration';
 import {
   applySectionToToml,
@@ -361,6 +361,7 @@ export class ConfigService extends Disposable implements IConfigService {
         await migrateCredentialsDirectory(this.documentStore);
         await migrateConfigCredentials(this.documentStore, configKey, this.log);
         await migrateThinkingEffortMaxToHigh(this.documentStore, configKey, homeDir);
+        await migrateOAuthCustomHeaders(this.documentStore, configKey, homeDir);
       }
       await this.load('load');
     })();

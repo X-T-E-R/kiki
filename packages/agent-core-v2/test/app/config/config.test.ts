@@ -38,7 +38,7 @@ import {
 } from '#/app/config/config';
 import { ConfigRegistry, ConfigService } from '#/app/config/configService';
 import { applyModelGenerationMigration, prepareModelGenerationMigration, previewModelGenerationMigration, restoreModelGenerationMigration } from '#/app/config/modelGenerationMigration';
-import { migrateConfigCredentials, migrateCredentialsDirectory, migrateThinkingEffortMaxToHigh } from '#/app/config/migrations';
+import { migrateConfigCredentials, migrateCredentialsDirectory, migrateOAuthCustomHeaders, migrateThinkingEffortMaxToHigh } from '#/app/config/migrations';
 import { ConfigSectionContribution } from '#/app/config/configSectionContributions';
 import { ConfigWriteValidatorContribution } from '#/app/config/configWriteValidation';
 import { CRON_SECTION, DEFAULT_CRON_CONFIG, type CronConfig } from '#/app/cron/configSection';
@@ -2626,7 +2626,7 @@ describe('config section collection fold (D12)', () => {
     parse(value: unknown): RuntimeFoldDemo {
       const demo = value as RuntimeFoldDemo;
       if (typeof demo?.enabled !== 'boolean') {
-        throw new Error('runtimeFoldDemo.enabled must be a boolean');
+        throw new TypeError('runtimeFoldDemo.enabled must be a boolean');
       }
       return demo;
     },
@@ -2960,6 +2960,99 @@ describe('ConfigService thinking effort max migration', () => {
   });
 });
 
+describe('OAuth custom header migration', () => {
+  let homeDir: string;
+  const CONFIG = [
+    'default_model = "x"',
+    '',
+    '[providers."managed:openai-codex"]',
+    'type = "openai_responses"',
+    'base_url = "https://chatgpt.com/backend-api/codex"',
+    '',
+    '[providers."managed:openai-codex".oauth]',
+    'storage = "file"',
+    'key = "oauth/openai-codex"',
+    '',
+    '[providers."managed:openai-codex".custom_headers]',
+    'originator = "kiki"',
+    'OpenAI-Beta = "responses=experimental"',
+    'chatgpt-account-id = "acct-example"',
+    '',
+    '[providers."managed:grok-build"]',
+    'type = "openai"',
+    '',
+    '[providers."managed:grok-build".oauth]',
+    'key = "oauth/grok-build"',
+    '',
+    '[providers."managed:grok-build".custom_headers]',
+    'x-grok-client-identifier = "kiki"',
+    'x-grok-client-version = "1.0.45"',
+    'X-XAI-Token-Auth = "xai-grok-cli"',
+    '',
+    '[providers.personal]',
+    'type = "openai"',
+    '',
+    '[providers.personal.custom_headers]',
+    'originator = "keep-me"',
+    '',
+  ].join('\n');
+
+  beforeEach(() => {
+    homeDir = mkdtempSync(join(tmpdir(), 'kimi-v2-oauth-headers-migrate-'));
+  });
+
+  afterEach(() => {
+    rmSync(homeDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+  });
+
+  it('removes request identity headers from device OAuth providers only', async () => {
+    const storage = new InMemoryStorageService();
+    await storage.write('', 'config.toml', new TextEncoder().encode(CONFIG));
+    const ix = new TestInstantiationService();
+    ix.stub(IFileSystemStorageService, storage);
+    ix.set(IAtomicTomlDocumentStore, new SyncDescriptor(TomlAtomicDocumentStore));
+    try {
+      const store = ix.get(IAtomicTomlDocumentStore);
+      await migrateOAuthCustomHeaders(store, 'config.toml', homeDir);
+      const text = await store.getText('', 'config.toml');
+      expect(text).toContain('[providers."managed:openai-codex".custom_headers]\nOpenAI-Beta = "responses=experimental"\nchatgpt-account-id = "acct-example"');
+      expect(text).not.toContain('originator = "kiki"');
+      expect(text).toContain('[providers."managed:grok-build".custom_headers]\nX-XAI-Token-Auth = "xai-grok-cli"');
+      expect(text).not.toContain('x-grok-client-identifier');
+      expect(text).not.toContain('x-grok-client-version');
+      expect(text).toContain('[providers.personal.custom_headers]\noriginator = "keep-me"');
+      expect(JSON.parse(readFileSync(join(homeDir, 'migrations-effort.json'), 'utf-8'))['oauth-custom-headers-request-identity']).toBeDefined();
+    } finally { await ix.dispose(); }
+  });
+
+  it('does not rewrite another writer during the OAuth header migration or mark it complete', async () => {
+    const storage = new InMemoryStorageService();
+    const first = new TestInstantiationService();
+    const second = new TestInstantiationService();
+    for (const ix of [first, second]) {
+      ix.stub(IFileSystemStorageService, storage);
+      ix.set(IAtomicTomlDocumentStore, new SyncDescriptor(TomlAtomicDocumentStore));
+    }
+    const store = first.get(IAtomicTomlDocumentStore);
+    const other = second.get(IAtomicTomlDocumentStore);
+    const initial = '[providers."managed:openai-codex"]\noauth = { key = "oauth/openai-codex" }\ncustom_headers = { originator = "kiki" }\n';
+    const changed = `${initial}\n[other]\nvalue = 3\n`;
+    try {
+      await store.setText('', 'fixture.toml', initial);
+      let injected = false;
+      const compare = store.compareAndSetText.bind(store);
+      vi.spyOn(store, 'compareAndSetText').mockImplementation(async (scope, key, before, next) => {
+        if (key === 'fixture.toml' && !injected) { injected = true; await other.setText(scope, key, changed); }
+        return compare(scope, key, before, next);
+      });
+      await migrateOAuthCustomHeaders(store, 'fixture.toml', homeDir);
+      expect(injected).toBe(true);
+      expect(await other.getText('', 'fixture.toml')).toBe(changed);
+      expect(() => readFileSync(join(homeDir, 'migrations-effort.json'), 'utf-8')).toThrow();
+    } finally { await first.dispose(); await second.dispose(); }
+  });
+});
+
 describe('ConfigService replaceSections', () => {
   const SEED_TOML = [
     'default_model = "acme/m1"',
@@ -3289,8 +3382,8 @@ describe('ConfigService replaceSections', () => {
       defaultModel: undefined,
       thinking: {},
     });
-    expect([...domains].sort()).toEqual(
-      [PROVIDERS_SECTION, MODELS_SECTION, DEFAULT_MODEL_SECTION, THINKING_SECTION].sort(),
+    expect([...domains].toSorted()).toEqual(
+      [PROVIDERS_SECTION, MODELS_SECTION, DEFAULT_MODEL_SECTION, THINKING_SECTION].toSorted(),
     );
 
     await disposables.dispose();
@@ -3374,7 +3467,7 @@ describe('ConfigService persistence guards', () => {
   async function expectPersistBlocked(promise: Promise<unknown>): Promise<void> {
     const error = await promise.then(
       () => undefined,
-      (e: unknown) => e,
+      (error: unknown) => error,
     );
     expect(isError2(error)).toBe(true);
     expect((error as Error2).code).toBe(ErrorCodes.CONFIG_PERSIST_BLOCKED);
