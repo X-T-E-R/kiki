@@ -199,12 +199,244 @@ export function messageMediaRef(
   };
 }
 
-const MARKDOWN_LINK_RE = /(!?)\[([^\]]*)\]\((https?:\/\/(?:[^\s()]+|\([^\s()]*\))+)\)/giu;
 const BARE_URL_RE = /(?<![(["'])(https?:\/\/[^\s<>"'`，。；：！？、（）【】「」『』〈〉《》“”‘’]+)/giu;
 const IMAGE_URL_EXT_RE = /\.(?:png|jpe?g|gif|webp|avif|svg)(?:[?#].*)?$/iu;
 
+interface ParsedMarkdownSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly isImage: boolean;
+  readonly labelStart: number;
+  readonly labelEnd: number;
+  readonly urlStart: number;
+  readonly urlEnd: number;
+}
+
+function isAsciiWhitespace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11;
+}
+
+function isAsciiPunctuation(code: number): boolean {
+  return (
+    (code >= 33 && code <= 47)
+    || (code >= 58 && code <= 64)
+    || (code >= 91 && code <= 96)
+    || (code >= 123 && code <= 126)
+  );
+}
+
+function unescapeMarkdownPunctuation(raw: string): string {
+  let backslash = raw.indexOf('\\');
+  if (backslash === -1) return raw;
+  const parts: string[] = [];
+  let segStart = 0;
+  while (backslash !== -1 && backslash + 1 < raw.length) {
+    if (isAsciiPunctuation(raw.codePointAt(backslash + 1))) {
+      if (backslash > segStart) parts.push(raw.slice(segStart, backslash));
+      segStart = backslash + 1;
+      backslash = raw.indexOf('\\', backslash + 2);
+    } else {
+      backslash = raw.indexOf('\\', backslash + 1);
+    }
+  }
+  if (segStart === 0) return raw;
+  if (segStart < raw.length) parts.push(raw.slice(segStart));
+  return parts.join('');
+}
+
+function startsWithHttpProtocol(text: string, index: number): boolean {
+  const head = text.slice(index, index + 8).toLowerCase();
+  return head.startsWith('http://') || head.startsWith('https://');
+}
+
+/**
+ * Strictly O(N) Markdown link/image scanner returning non-overlapping
+ * outermost index spans without eagerly slicing or unescaping labels.
+ */
+function scanMarkdownLinks(text: string): readonly ParsedMarkdownSpan[] {
+  const spans: ParsedMarkdownSpan[] = [];
+  const openStack: { readonly index: number; readonly isImage: boolean }[] = [];
+  const len = text.length;
+  let pos = 0;
+  let disabledLinkBefore = 0;
+  let noDoubleQuoteFrom = len;
+  let noSingleQuoteFrom = len;
+  let noParenCloseFrom = len;
+
+  while (pos < len) {
+    const ch = text.codePointAt(pos);
+
+    if (ch === 92 && pos + 1 < len && isAsciiPunctuation(text.codePointAt(pos + 1))) {
+      pos += 2;
+      continue;
+    }
+
+    if (ch === 33 && pos + 1 < len && text.codePointAt(pos + 1) === 91) {
+      openStack.push({ index: pos + 1, isImage: true });
+      pos += 2;
+      continue;
+    }
+
+    if (ch === 91) {
+      openStack.push({ index: pos, isImage: false });
+      pos += 1;
+      continue;
+    }
+
+    if (ch !== 93 || openStack.length === 0) {
+      pos += 1;
+      continue;
+    }
+
+    const opener = openStack.pop()!;
+    const close = pos;
+    if ((!opener.isImage && opener.index < disabledLinkBefore) || close + 1 >= len || text.codePointAt(close + 1) !== 40) {
+      pos += 1;
+      continue;
+    }
+
+    const start = opener.isImage ? opener.index - 1 : opener.index;
+    let scan = close + 2;
+    while (scan < len && isAsciiWhitespace(text.codePointAt(scan))) {
+      scan += 1;
+    }
+    if (!startsWithHttpProtocol(text, scan)) {
+      pos = scan;
+      continue;
+    }
+
+    const urlStart = scan;
+    let parenDepth = 0;
+    while (scan < len) {
+      const code = text.codePointAt(scan);
+      if (code === 92 && scan + 1 < len && isAsciiPunctuation(text.codePointAt(scan + 1))) {
+        scan += 2;
+        continue;
+      }
+      if (code === 40) {
+        parenDepth += 1;
+        scan += 1;
+      } else if (code === 41) {
+        if (parenDepth === 0) break;
+        parenDepth -= 1;
+        scan += 1;
+      } else if (isAsciiWhitespace(code)) {
+        break;
+      } else {
+        scan += 1;
+      }
+    }
+    const urlEnd = scan;
+
+    if (parenDepth !== 0 || urlEnd <= urlStart) {
+      pos = scan;
+      continue;
+    }
+
+    let matchedEnd = -1;
+    if (scan < len && text.codePointAt(scan) === 41) {
+      matchedEnd = scan + 1;
+    } else {
+      while (scan < len && isAsciiWhitespace(text.codePointAt(scan))) {
+        scan += 1;
+      }
+      if (scan < len && text.codePointAt(scan) === 41) {
+        matchedEnd = scan + 1;
+      } else if (scan < len) {
+        const delim = text.codePointAt(scan);
+        const closeDelim = delim === 34 ? 34 : delim === 39 ? 39 : delim === 40 ? 41 : 0;
+        if (closeDelim !== 0) {
+          const blockedFrom =
+            closeDelim === 34 ? noDoubleQuoteFrom : closeDelim === 39 ? noSingleQuoteFrom : noParenCloseFrom;
+          if (scan < blockedFrom) {
+            const titleScanStart = scan;
+            scan += 1;
+            let closed = false;
+            while (scan < len) {
+              const code = text.codePointAt(scan);
+              if (code === 92 && scan + 1 < len) {
+                scan += 2;
+                continue;
+              }
+              if (code === closeDelim) {
+                scan += 1;
+                closed = true;
+                break;
+              }
+              if (closeDelim === 41 && code === 40) {
+                break;
+              }
+              scan += 1;
+            }
+            if (!closed && scan >= len) {
+              if (closeDelim === 34) noDoubleQuoteFrom = Math.min(noDoubleQuoteFrom, titleScanStart);
+              else if (closeDelim === 39) noSingleQuoteFrom = Math.min(noSingleQuoteFrom, titleScanStart);
+              else noParenCloseFrom = Math.min(noParenCloseFrom, titleScanStart);
+            }
+            if (closed) {
+              while (scan < len && isAsciiWhitespace(text.codePointAt(scan))) {
+                scan += 1;
+              }
+              if (scan < len && text.codePointAt(scan) === 41) {
+                matchedEnd = scan + 1;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (matchedEnd !== -1) {
+      while (spans.length > 0 && spans.at(-1)!.start >= start) {
+        spans.pop();
+      }
+      spans.push({
+        start,
+        end: matchedEnd,
+        isImage: opener.isImage,
+        labelStart: opener.index + 1,
+        labelEnd: close,
+        urlStart,
+        urlEnd,
+      });
+      if (!opener.isImage) {
+        // CommonMark forbids links inside links, while images may wrap links.
+        disabledLinkBefore = matchedEnd;
+      }
+      pos = matchedEnd;
+      continue;
+    }
+
+    pos = urlEnd;
+  }
+
+  return spans;
+}
+
 function cleanCapturedUrl(raw: string): string {
   let end = raw.length;
+  let parenOpen = 0;
+  let parenClose = 0;
+  let bracketOpen = 0;
+  let bracketClose = 0;
+  let braceOpen = 0;
+  let braceClose = 0;
+  let counted = false;
+
+  const ensureCounted = () => {
+    if (counted) return;
+    counted = true;
+    for (let i = 0; i < end; i += 1) {
+      const c = raw[i];
+      if (c === '(') parenOpen += 1;
+      else if (c === ')') parenClose += 1;
+      else if (c === '[') bracketOpen += 1;
+      else if (c === ']') bracketClose += 1;
+      else if (c === '{') braceOpen += 1;
+      else if (c === '}') braceClose += 1;
+    }
+  };
+
   while (end > 0) {
     const ch = raw[end - 1]!;
     if (/[.,;:!?*_~，。；：！？、]/.test(ch)) {
@@ -212,14 +444,19 @@ function cleanCapturedUrl(raw: string): string {
       continue;
     }
     if (ch === ')' || ch === ']' || ch === '}') {
-      const open = ch === ')' ? '(' : ch === ']' ? '[' : '{';
-      let opens = 0;
-      let closes = 0;
-      for (let i = 0; i < end; i += 1) {
-        if (raw[i] === open) opens += 1;
-        else if (raw[i] === ch) closes += 1;
+      ensureCounted();
+      if (ch === ')' && parenClose > parenOpen) {
+        parenClose -= 1;
+        end -= 1;
+        continue;
       }
-      if (closes > opens) {
+      if (ch === ']' && bracketClose > bracketOpen) {
+        bracketClose -= 1;
+        end -= 1;
+        continue;
+      }
+      if (ch === '}' && braceClose > braceOpen) {
+        braceClose -= 1;
         end -= 1;
         continue;
       }
@@ -239,15 +476,16 @@ function safeDecodeUrlPathname(pathname: string): string {
 }
 
 export function extractMessageWebLinks(text: string): readonly MessageWebLink[] {
-  if (!text.includes('http://') && !text.includes('https://')) return [];
+  if (!/https?:\/\//iu.test(text)) return [];
   const stripped = text
     .replaceAll(/```[\s\S]*?```/gu, ' ')
     .replaceAll(/`[^`\n]+`/gu, ' ');
   const seen = new Set<string>();
   const links: MessageWebLink[] = [];
 
-  const pushLink = (rawUrl: string, rawTitle?: string) => {
-    const url = cleanCapturedUrl(rawUrl.trim());
+  const pushLink = (rawUrl: string, rawTitle?: string, trimTrailingPunctuation = false) => {
+    const trimmed = rawUrl.trim();
+    const url = trimTrailingPunctuation ? cleanCapturedUrl(trimmed) : trimmed;
     if (seen.has(url) || IMAGE_URL_EXT_RE.test(url)) return;
     let parsed: URL;
     try {
@@ -268,13 +506,30 @@ export function extractMessageWebLinks(text: string): readonly MessageWebLink[] 
     links.push({ url, hostname, title });
   };
 
-  for (const match of stripped.matchAll(MARKDOWN_LINK_RE)) {
-    const isImage = match[1] === '!';
-    if (isImage) continue;
-    pushLink(match[3] ?? '', match[2]);
+  const markdownSpans = scanMarkdownLinks(stripped);
+  for (const span of markdownSpans) {
+    if (span.isImage || links.length >= 4) continue;
+    const url = unescapeMarkdownPunctuation(stripped.slice(span.urlStart, span.urlEnd));
+    const label = unescapeMarkdownPunctuation(stripped.slice(span.labelStart, span.labelEnd));
+    pushLink(url, label, false);
   }
-  for (const match of stripped.matchAll(BARE_URL_RE)) {
-    pushLink(match[1] ?? '');
+  if (links.length < 4) {
+    let bareSource = stripped;
+    if (markdownSpans.length > 0) {
+      const parts: string[] = [];
+      let cursor = 0;
+      for (const span of markdownSpans) {
+        if (span.start > cursor) parts.push(stripped.slice(cursor, span.start));
+        parts.push(' ');
+        cursor = span.end;
+      }
+      if (cursor < stripped.length) parts.push(stripped.slice(cursor));
+      bareSource = parts.join('');
+    }
+    for (const match of bareSource.matchAll(BARE_URL_RE)) {
+      pushLink(match[1] ?? '', undefined, true);
+      if (links.length >= 4) break;
+    }
   }
   return links.slice(0, 4);
 }

@@ -1390,6 +1390,68 @@ describe('Sidebar temporary conversations', () => {
     await settle();
     expect(container.querySelector('[data-session-group-block="ephemeral"]')).toBeNull();
   });
+
+  it('hides local temporary conversations when switched to a remote space or local subspace and restores them when switching back to local', async () => {
+    const remoteConnId = '22222222-2222-4222-8222-222222222222';
+    const remoteKey = `remote:${remoteConnId}`;
+    const localSaved = { ...session('s-local-saved'), updated_at: fixtureStamp(6) };
+    const remoteSaved = { ...session('s-remote-saved'), updated_at: fixtureStamp(5) };
+    const subspaceSaved = { ...session('s-subspace-saved'), updated_at: fixtureStamp(4) };
+    const localTemp = { ...session('s-local-temp'), ephemeral: true };
+    const localSpaces = [
+      { id: 'main', name: 'Main space', path: 'C:/Users/example/.kiki', primary: true },
+      { id: 'h-subspace01', name: 'Subspace', path: 'C:/Users/example/.kiki-spaces/sub', primary: false },
+    ];
+    const multiSpaceSources = [
+      { spaceKey: 'main', spaceName: 'Main space', isRemote: false, sessions: [localSaved], rooms: [], workspaces: [] },
+      { spaceKey: remoteKey, spaceName: 'Wuhan Mac', isRemote: true, sessions: [remoteSaved], rooms: [], workspaces: [] },
+      { spaceKey: 'h-subspace01', spaceName: 'Subspace', isRemote: false, sessions: [subspaceSaved], rooms: [], workspaces: [] },
+    ];
+    listEphemeralSessions.mockResolvedValue({ items: [localTemp] });
+
+    // Start in local main space: local ephemeral session is visible.
+    writeLayoutPreferences({ spaceScope: 'local:main' });
+    const { container } = await mount({
+      hasMultipleSpaces: true,
+      localSpaces,
+      multiSpaceSources,
+      sessions: [localSaved],
+      nowMs: FIXTURE_NOW_MS,
+      sessionGroups: [{ key: 'today', label: 'Today', items: [localSaved] }],
+    });
+    await settle();
+    expect(container.querySelector('[data-session-group-block="ephemeral"] [data-session-row="s-local-temp"]')).not.toBeNull();
+
+    // Switch to remote space: local ephemeral sessions must not leak above remote sessions.
+    await act(async () => {
+      writeLayoutPreferences({ spaceScope: remoteKey });
+    });
+    await settle();
+    expect(container.querySelector('[data-session-group-block="ephemeral"]')).toBeNull();
+    expect(container.querySelector('[data-session-row="s-local-temp"]')).toBeNull();
+
+    // Switch to local child subspace: main-space ephemeral sessions must not leak either.
+    await act(async () => {
+      writeLayoutPreferences({ spaceScope: 'local:h-subspace01' });
+    });
+    await settle();
+    expect(container.querySelector('[data-session-group-block="ephemeral"]')).toBeNull();
+    expect(container.querySelector('[data-session-row="s-local-temp"]')).toBeNull();
+
+    // Switch back to local main space: local temporary conversation reappears.
+    await act(async () => {
+      writeLayoutPreferences({ spaceScope: 'local:main' });
+    });
+    await settle();
+    expect(container.querySelector('[data-session-group-block="ephemeral"] [data-session-row="s-local-temp"]')).not.toBeNull();
+
+    // All-spaces view also keeps local temporary conversations visible.
+    await act(async () => {
+      writeLayoutPreferences({ spaceScope: 'all' });
+    });
+    await settle();
+    expect(container.querySelector('[data-session-group-block="ephemeral"] [data-session-row="s-local-temp"]')).not.toBeNull();
+  });
 });
 
 describe('Sidebar entry distribution', () => {

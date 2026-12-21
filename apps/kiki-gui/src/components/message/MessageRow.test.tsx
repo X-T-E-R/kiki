@@ -11,6 +11,7 @@
 import { act, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
+import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -75,15 +76,17 @@ function render(node: ReactNode): HTMLDivElement {
   act(() => {
     flushSync(() => {
       root.render(
-        <HostProvider host={{ ...browserHost, openUrl: previewProbe.openUrl }}>
-          <QueryClientProvider client={new QueryClient()}>
-            <ConnectionContext.Provider value={previewProbe.connection as unknown as ConnectionValue | null}>
-              <MediaPreviewContext.Provider value={previewApi}>
-                <I18nProvider>{node}</I18nProvider>
-              </MediaPreviewContext.Provider>
-            </ConnectionContext.Provider>
-          </QueryClientProvider>
-        </HostProvider>,
+        <MemoryRouter>
+          <HostProvider host={{ ...browserHost, openUrl: previewProbe.openUrl }}>
+            <QueryClientProvider client={new QueryClient()}>
+              <ConnectionContext.Provider value={previewProbe.connection as unknown as ConnectionValue | null}>
+                <MediaPreviewContext.Provider value={previewApi}>
+                  <I18nProvider>{node}</I18nProvider>
+                </MediaPreviewContext.Provider>
+              </ConnectionContext.Provider>
+            </QueryClientProvider>
+          </HostProvider>
+        </MemoryRouter>,
       );
     });
   });
@@ -928,5 +931,141 @@ describe('extractMessageWebLinks', () => {
       'https://github.com/X-T-E-R/kiki/blob/main/README.md',
       'https://example.com/path',
     ]);
+  });
+
+  it('extracts titled links, balanced-paren URLs, skips images and code spans without duplicating bare URLs', () => {
+    const links = extractMessageWebLinks([
+      '[Wiki](https://en.wikipedia.org/wiki/Foo_(bar))',
+      '[查看工单](https://example.com/tickets/42 "工单详情")',
+      '[尾随空格](https://example.com/trailing )',
+      '![封面](https://example.com/a.png)',
+      '![头像](https://example.com/avatar?id=9 "avatar")',
+      '`[inline](https://example.com/in-code)`',
+      '```\n[fenced](https://example.com/in-fence)\nhttps://example.com/fenced-bare\n```',
+      '重复链接 https://example.com/tickets/42 与裸链 https://example.com/bare',
+    ].join('\n'));
+    expect(links).toEqual([
+      { url: 'https://en.wikipedia.org/wiki/Foo_(bar)', hostname: 'en.wikipedia.org', title: 'Wiki' },
+      { url: 'https://example.com/tickets/42', hostname: 'example.com', title: '查看工单' },
+      { url: 'https://example.com/trailing', hostname: 'example.com', title: '尾随空格' },
+      { url: 'https://example.com/bare', hostname: 'example.com', title: 'example.com / bare' },
+    ]);
+  });
+
+  it('keeps escaped/nested image labels out of preview cards and preserves escaped parens and literal trailing punctuation in Markdown link destinations', () => {
+    // Assert each case independently so the 4-card cap cannot hide spurious cards.
+    expect(extractMessageWebLinks('![图\\[1](https://example.test/avatar?id=9)')).toEqual([]);
+    expect(extractMessageWebLinks('![图[1]]( https://example.test/avatar?id=8 "标题")')).toEqual([]);
+    expect(extractMessageWebLinks('[章节](https://example.test/a\\)b "标题")')).toEqual([
+      { url: 'https://example.test/a)b', hostname: 'example.test', title: '章节' },
+    ]);
+    expect(extractMessageWebLinks('[文档](https://example.test/part_one_ "标题")')).toEqual([
+      { url: 'https://example.test/part_one_', hostname: 'example.test', title: '文档' },
+    ]);
+    expect(extractMessageWebLinks('[![徽章](https://example.test/badge)](https://example.test/repo)')).toEqual([
+      { url: 'https://example.test/repo', hostname: 'example.test', title: '![徽章](https://example.test/badge)' },
+    ]);
+    expect(extractMessageWebLinks('![read [docs](https://example.test/doc)]( https://example.test/avatar?id=9 "title")')).toEqual([]);
+
+    previewProbe.openUrl.mockClear();
+    previewProbe.openWeb.mockClear();
+    const container = draw(message({
+      text: [
+        '![图\\[1](https://example.test/avatar?id=9)',
+        '![图[1]]( https://example.test/avatar?id=8 "标题")',
+        '[章节](https://example.test/a\\)b "标题")',
+        '[文档](https://example.test/part_one_ "标题")',
+      ].join('\n'),
+    }));
+
+    const cards = [...container.querySelectorAll<HTMLElement>('[data-message-web-preview]')];
+    expect(cards.map((card) => card.dataset['messageWebPreview'])).toEqual([
+      'https://example.test/a)b',
+      'https://example.test/part_one_',
+    ]);
+
+    act(() => {
+      cards[0]?.querySelector<HTMLButtonElement>('[data-message-web-open]')?.click();
+    });
+    expect(previewProbe.openUrl).toHaveBeenLastCalledWith('https://example.test/a)b');
+
+    act(() => {
+      cards[1]?.querySelector<HTMLButtonElement>('[data-message-web-open]')?.click();
+    });
+    expect(previewProbe.openUrl).toHaveBeenLastCalledWith('https://example.test/part_one_');
+  });
+
+  it('stays linear-time (<50ms) on unclosed 64-char links, titled 64-char links, and 10KB adversarial bracket/paren/escape inputs', () => {
+    const unclosed64 = `[label](https://example.com/${'a'.repeat(64)}`;
+    const titled64 = `[label](https://example.com/${'b'.repeat(64)} "title")`;
+    const repeatedOpenBrackets = `${'['.repeat(10_240)} https://example.com/x`;
+    const repeatedOpenBracketsUnclosed = `${'['.repeat(10_240)}https://example.com/x`;
+    const repeatedEscapedBrackets = `${'\\['.repeat(5_120)} https://example.com/escaped`;
+    const repeatedOpenParens = `[label](https://example.com/${'('.repeat(10_240)}`;
+    const unclosed10k = `[查看工单 ↗](https://example.com/${'z'.repeat(10_240)}`;
+    const unclosedQuotes10k = `${'[a](https://example.com/q "'.repeat(400)}`;
+    const trailingCloseParens = `https://example.com/path${')'.repeat(10_240)}`;
+
+    const t0 = performance.now();
+    expect(extractMessageWebLinks(unclosed64)).toEqual([]);
+    expect(performance.now() - t0).toBeLessThan(50);
+
+    const t1 = performance.now();
+    expect(extractMessageWebLinks(titled64)).toEqual([
+      { url: `https://example.com/${'b'.repeat(64)}`, hostname: 'example.com', title: 'label' },
+    ]);
+    expect(performance.now() - t1).toBeLessThan(50);
+
+    const t2 = performance.now();
+    expect(extractMessageWebLinks(repeatedOpenBrackets)).toEqual([
+      { url: 'https://example.com/x', hostname: 'example.com', title: 'example.com / x' },
+    ]);
+    expect(extractMessageWebLinks(repeatedOpenBracketsUnclosed)).toEqual([]);
+    expect(extractMessageWebLinks(repeatedEscapedBrackets)).toEqual([
+      { url: 'https://example.com/escaped', hostname: 'example.com', title: 'example.com / escaped' },
+    ]);
+    expect(performance.now() - t2).toBeLessThan(50);
+
+    const t3 = performance.now();
+    expect(extractMessageWebLinks(repeatedOpenParens)).toEqual([]);
+    expect(performance.now() - t3).toBeLessThan(50);
+
+    const t4 = performance.now();
+    expect(extractMessageWebLinks(unclosed10k)).toEqual([]);
+    expect(extractMessageWebLinks(unclosedQuotes10k)).toEqual([]);
+    expect(performance.now() - t4).toBeLessThan(50);
+
+    const t5 = performance.now();
+    expect(extractMessageWebLinks(trailingCloseParens)).toEqual([
+      { url: 'https://example.com/path', hostname: 'example.com', title: 'example.com / path' },
+    ]);
+    expect(performance.now() - t5).toBeLessThan(50);
+
+    const t6 = performance.now();
+    const nestedImages10k = `${'!['.repeat(602)}x\\[${'](https://a.co)'.repeat(602)}   `;
+    expect(nestedImages10k.length).toBe(10_240);
+    expect(extractMessageWebLinks(nestedImages10k)).toEqual([]);
+    expect(performance.now() - t6).toBeLessThan(25);
+
+    const t7 = performance.now();
+    const rowContainer = draw(message({ text: unclosed64 }));
+    expect(rowContainer.querySelector('[data-message-web-preview]')).toBeNull();
+    expect(performance.now() - t7).toBeLessThan(50);
+  });
+
+  it('skips web link extraction and preview cards on failed and cancelled MessageRow blocks', () => {
+    const failed = draw(message({
+      status: 'failed',
+      text: '[查看工单](https://example.com/failed-link "title")',
+      deliveredTo: [],
+    }));
+    expect(failed.querySelector('[data-message-web-preview]')).toBeNull();
+
+    const cancelled = draw(message({
+      status: 'cancelled',
+      text: '[查看工单](https://example.com/cancelled-link)',
+      deliveredTo: [],
+    }));
+    expect(cancelled.querySelector('[data-message-web-preview]')).toBeNull();
   });
 });

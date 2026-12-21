@@ -3160,6 +3160,10 @@ export function Sidebar({
   // A closed drawer shows none of it, so it does not poll then (the session
   // view keeps its own read of the same key for its record); opening the
   // drawer shows the cached block and refetches it at once.
+  const showLocalEphemeralSessions =
+    selectedRemoteId === undefined
+    && selectedLocalSubspaceId === undefined
+    && matchesOriginFilter(currentSpaceKey);
   const ephemeralQuery = useInfiniteQuery({
     queryKey: ['sessions', 'ephemeral'],
     initialPageParam: undefined as string | undefined,
@@ -3169,13 +3173,13 @@ export function Sidebar({
       wsStatus === 'open'
         ? ((Array.isArray(query.state.data?.pages) && Array.isArray(query.state.data.pages[0]?.items) ? query.state.data.pages[0].items.length : 0) > 0 ? 60_000 : false)
         : 15_000,
-    enabled: inert !== true,
+    enabled: inert !== true && showLocalEphemeralSessions,
   });
   const ephemeralSessions = useMemo(
-    () => (Array.isArray(ephemeralQuery.data?.pages)
+    () => (showLocalEphemeralSessions && Array.isArray(ephemeralQuery.data?.pages)
       ? ephemeralQuery.data.pages.flatMap((page) => (Array.isArray(page?.items) ? page.items : []))
       : EMPTY_SESSIONS),
-    [ephemeralQuery.data],
+    [ephemeralQuery.data, showLocalEphemeralSessions],
   );
   // While a filter narrows the list, a workspace group shows what matched
   // even if it is folded (the fold is kept for later), and its header counts

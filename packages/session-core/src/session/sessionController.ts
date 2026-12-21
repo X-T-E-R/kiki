@@ -3362,6 +3362,7 @@ export class SessionController {
    */
   private async loadOldestTurnStructure(agentId: string, turnId: string, signal: AbortSignal, obsolete: () => boolean): Promise<OlderLoadResult> {
     const source = { kind: 'turn' as const, id: turnId };
+    const key = this.contentReaderKey(agentId, source, ['steps']);
     const view = () => this.viewOf(agentId);
     const priorFailure = view().detailLoads[`structure:${turnId}`];
     const lease = this.beginContentRead(agentId, source, ['steps']);
@@ -3370,6 +3371,10 @@ export class SessionController {
       for (;;) {
         await waitUnlessAborted(10, signal);
         if (obsolete()) return { kind: 'cancelled', changed: false };
+        if (this.contentEntity(agentId, source) === undefined) {
+          this.publishView(agentId, { ...setLoadingOlder(view(), false), olderError: undefined });
+          return { kind: 'cancelled', changed: false };
+        }
         if (!this.turnHasGap(agentId, turnId)) {
           this.publishView(agentId, { ...setLoadingOlder(view(), false), olderError: undefined });
           return { kind: 'advanced', changed: true };
@@ -3377,6 +3382,13 @@ export class SessionController {
         const load = view().detailLoads[`structure:${turnId}`];
         if (load?.status === 'error' && load !== priorFailure) {
           this.publishView(agentId, setOlderError(view(), load.message));
+          return { kind: 'failed', changed: false };
+        }
+        const reader = this.contentReaders.get(key);
+        const inFlight = this.contentPumpReads.has(key);
+        if (reader === undefined || (reader.blocked && !inFlight && reader.retryTimer === undefined)) {
+          const message = load?.status === 'error' ? load.message : 'Could not load turn step structure. Retry to continue.';
+          this.publishView(agentId, setOlderError(view(), message));
           return { kind: 'failed', changed: false };
         }
       }
@@ -4065,8 +4077,12 @@ export class SessionController {
     if (evicted) this.flushFrames();
   }
 
+  private contentReaderKey(agentId: string, source: ContentSource, roots: readonly string[], includeOlder = true, paths?: readonly (readonly (string | number)[])[]): string {
+    return JSON.stringify([agentId, source, roots, includeOlder, paths]);
+  }
+
   beginContentRead(agentId: string, source: ContentSource, roots: readonly string[], includeOlder = true, paths?: readonly (readonly (string | number)[])[]): { release(): void; retry(): void } {
-    const key = JSON.stringify([agentId, source, roots, includeOlder, paths]);
+    const key = this.contentReaderKey(agentId, source, roots, includeOlder, paths);
     const sourceKey = JSON.stringify([agentId, source]);
     const existed = this.contentReaders.get(key);
     const target = existed ?? { agentId, source, sourceKey, roots, paths, includeOlder, readers: 0, blocked: false, retryVersion: 0, ref: undefined, controller: undefined };
@@ -4301,13 +4317,14 @@ export class SessionController {
     this.setDetailLoad(agentId, key, { status: 'loading' });
     const priority: HistoryReadPriority = agentId === this.focusedAgentId ? 'high' : 'normal';
     try {
-      let preview = await this.readTurnContentPreview(agentId, turnId, controller.signal, false, priority);
+      const initialPreview = await this.readTurnContentPreview(agentId, turnId, controller.signal, false, priority);
       if (this.closed || controller.signal.aborted || this.generationOf(agentId) !== generation) return 'blocked';
-      if (preview?.stepsPartial === true) return 'retry';
-      if (preview === undefined) {
+      if (initialPreview?.stepsPartial === true) return 'retry';
+      if (initialPreview === undefined) {
         if (this.resyncInFlight) return 'retry';
         throw new Error('Could not load turn step structure. Retry to continue.');
       }
+      let preview: TranscriptTurn = initialPreview;
       const content = this.view.transcript.content?.bind(this.view.transcript);
       for (;;) {
         controller.signal.throwIfAborted();
@@ -4316,7 +4333,18 @@ export class SessionController {
         if (content === undefined) throw new Error('Step structure content is unavailable. Retry to continue.');
         const segment: ContentSegment = await this.readPreparedContent<ContentSegment>(() => content({ agentId, ref }, { signal: controller.signal }), controller.signal, priority);
         controller.signal.throwIfAborted();
-        preview = applyContentSegment(preview, segment);
+        if (
+          !sameContentRef(segment.ref, ref) ||
+          segment.next !== undefined && (ref.direction === 'backward' ? segment.next.offset >= ref.offset : segment.next.offset <= ref.offset) ||
+          segment.contentRefs.some(candidate => sameContentRef(candidate, ref))
+        ) {
+          throw new Error('Step structure content did not advance. Retry to continue.');
+        }
+        const nextPreview = applyContentSegment(preview, segment);
+        if (nextPreview === preview || nextPreview.contentRefs?.some(candidate => sameContentRef(candidate, ref))) {
+          throw new Error('Step structure content did not advance. Retry to continue.');
+        }
+        preview = nextPreview;
       }
       // An aborted or superseded read leaves the key alone: retiring it already
       // cleared it, and a replacement flight may own it now.
@@ -4345,10 +4373,22 @@ export class SessionController {
       const join = timeline.joins.get(turnId);
       timeline.joins.delete(turnId);
       if (!this.replaceTimelineContentEntity(agentId, source, adopted)) {
-        if (wasStale) timeline.stale.add(turnId);
-        if (join !== undefined) timeline.joins.set(turnId, join);
-        this.setDetailLoad(agentId, key, undefined);
-        return 'blocked';
+        const live = this.contentEntity(agentId, source) as TranscriptTurn | undefined;
+        const reboundAdopted = rebindTurnContentRefs(adopted);
+        const unchangedConfirmed =
+          live !== undefined &&
+          live === current &&
+          reboundAdopted.stepsPartial !== true &&
+          transcriptValueEquals(live, refreshTurn(live, reboundAdopted));
+        if (!unchangedConfirmed) {
+          if (wasStale) timeline.stale.add(turnId);
+          if (join !== undefined) timeline.joins.set(turnId, join);
+          this.setDetailLoad(agentId, key, undefined);
+          return 'blocked';
+        }
+        this.forestDirtyAgents.add(agentId);
+        this.pendingTranscriptAgents.add(agentId);
+        this.flushFrames();
       }
       this.accountContentBody(agentId, source, current);
       this.setDetailLoad(agentId, key, undefined);
@@ -4933,16 +4973,26 @@ export class SessionController {
     }
     const adoptedCount = this.adoptToolCountObservation(agentId);
     if (result.accepted.length > 0 || adoptedCount) {
+      const touchedTurns = new Set<string>();
       for (const op of result.accepted) {
         if (op.op === 'frame.upsert' && op.frame.kind === 'tool') {
           const key = `${agentId}/${op.frame.toolCallId}`;
           const current = store.getToolCall(op.frame.toolCallId);
           if (this.toolDetails.has(key) && current !== undefined) this.setToolDetail(key, { status: 'found', ...current });
         }
+        const itemKey = opItemKey(op);
+        if (itemKey?.startsWith('turn:')) touchedTurns.add(itemKey.slice(5));
         this.observeContentPreview(agentId, op);
       }
       for (const target of this.contentReaders.values()) {
         if (target.agentId !== agentId) continue;
+        if (target.blocked && target.source.kind === 'turn' && target.ref === undefined) {
+          if (touchedTurns.has(target.source.id)) {
+            target.retryAttempt = 0;
+            target.blocked = false;
+          }
+          continue;
+        }
         target.retryAttempt = 0;
         if (target.retryTimer !== undefined) { clearTimeout(target.retryTimer); target.retryTimer = undefined; }
         if (!target.blocked) continue;

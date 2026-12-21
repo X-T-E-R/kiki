@@ -603,7 +603,10 @@ export const MessageRow = memo(function MessageRow({
   const visual = attachments.filter((attachment) => readable
     && (messageMediaKind(attachment) === 'image' || messageMediaKind(attachment) === 'video'));
   const stacked = attachments.filter((attachment) => !visual.includes(attachment));
-  const webLinks = useMemo(() => (sending ? [] : extractMessageWebLinks(text)), [sending, text]);
+  const webLinks = useMemo(
+    () => (sending || block.status === 'failed' || block.status === 'cancelled' ? [] : extractMessageWebLinks(text)),
+    [block.status, sending, text],
+  );
   const spokenElsewhere = block.reached === 'elsewhere';
   const unconfirmed = block.status === 'pending' || block.reached === 'unconfirmed';
 

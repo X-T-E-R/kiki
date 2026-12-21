@@ -87,10 +87,11 @@ import {
   type ManagedWindowLike,
 } from '#/main/windowService';
 import {
+  cleanupOrphanWindowStateTempFiles,
   readWindowState,
   rescueWindowBounds,
   selectPersistedWindowState,
-  writeWindowState,
+  WindowStateLifecycle,
   type PersistedWindowState,
 } from '#/main/windowState';
 import { IPC_CHANNELS, IPC_EVENTS } from '#/shared/ipcChannels';
@@ -106,6 +107,7 @@ const APP_NAME = 'Kiki';
 const WINDOW_WIDTH = 1440;
 const WINDOW_HEIGHT = 920;
 const TRAY_POLL_INTERVAL_MS = 5_000;
+const WINDOW_STATE_QUIT_FLUSH_TIMEOUT_MS = 1_000;
 const MAIN_DIR = import.meta.dirname;
 const PRELOAD_PATH = resolve(MAIN_DIR, '../preload/index.cjs');
 
@@ -213,6 +215,13 @@ if (!singleInstanceLock) {
   let activeBrowserWindow: BrowserWindow | null = null;
 
   const userDataDir = app.getPath('userData');
+  const windowStateLifecycle = new WindowStateLifecycle({
+    userDataDir,
+    quitFlushTimeoutMs: WINDOW_STATE_QUIT_FLUSH_TIMEOUT_MS,
+    onDiagnostic: (event, error) => {
+      console.warn(`[kiki-desktop] window-state ${event}:`, error);
+    },
+  });
   const isolatedSpace =
     !registeredInMain ||
     (startupSpace !== null && (startupSpace.baseHome === undefined || startupSpace.baseHome === null));
@@ -385,10 +394,29 @@ if (!singleInstanceLock) {
     trayActive = false;
   };
 
+  const hideAllBrowserWindows = (): void => {
+    for (const bw of BrowserWindow.getAllWindows()) {
+      if (!bw.isDestroyed() && bw.isVisible()) {
+        try {
+          bw.hide();
+        } catch {
+          // Ignore already-closing window during quit.
+        }
+      }
+    }
+  };
+
   const releaseAppQuit = (): void => {
-    quitReleased = true;
-    cleanupGlobalUiHandles();
-    app.exit(0);
+    windowStateLifecycle.finalizeExit({
+      hideUi: () => {
+        hideAllBrowserWindows();
+        cleanupGlobalUiHandles();
+      },
+      exit: () => {
+        quitReleased = true;
+        app.exit(0);
+      },
+    });
   };
 
   const wrapBrowserWindow = (win: BrowserWindow): ManagedWindowLike => ({
@@ -453,9 +481,9 @@ if (!singleInstanceLock) {
   const preHtmlFullScreenStates = new WeakMap<BrowserWindow, PersistedWindowState>();
   const boundsSaveCancelers = new WeakMap<BrowserWindow, () => void>();
 
-  const persistCurrentWindowBounds = (win: BrowserWindow): void => {
+  const captureCurrentWindowBounds = (win: BrowserWindow): PersistedWindowState | null => {
     boundsSaveCancelers.get(win)?.();
-    if (win.isDestroyed()) return;
+    if (win.isDestroyed()) return null;
     const isHtmlFullScreen = htmlFullScreenWindows.has(win);
     const next = selectPersistedWindowState(
       {
@@ -467,11 +495,18 @@ if (!singleInstanceLock) {
       },
       preHtmlFullScreenStates.get(win) ?? null,
     );
-    if (next === null) return;
-    if (!isHtmlFullScreen) {
+    if (next !== null && !isHtmlFullScreen) {
       preHtmlFullScreenStates.set(win, next);
     }
-    void writeWindowState(userDataDir, next).catch(() => undefined);
+    return next;
+  };
+
+  const persistCurrentWindowBounds = (win: BrowserWindow): void => {
+    if (windowStateLifecycle.isFrozen || windowStateLifecycle.isExitFinalizing) {
+      boundsSaveCancelers.get(win)?.();
+      return;
+    }
+    windowStateLifecycle.persistWindowBounds(captureCurrentWindowBounds(win));
   };
 
   const readDiskCloseToTray = (): boolean => {
@@ -589,11 +624,22 @@ if (!singleInstanceLock) {
       };
       boundsSaveCancelers.set(win, cancelBoundsSave);
       const scheduleBoundsSave = (): void => {
-        if (htmlFullScreenWindows.has(win)) return;
+        if (
+          htmlFullScreenWindows.has(win) ||
+          windowStateLifecycle.isFrozen ||
+          windowStateLifecycle.isExitFinalizing
+        ) {
+          cancelBoundsSave();
+          return;
+        }
         cancelBoundsSave();
         boundsSaveTimer = setTimeout(() => {
           boundsSaveTimer = null;
-          if (!htmlFullScreenWindows.has(win)) {
+          if (
+            !htmlFullScreenWindows.has(win) &&
+            !windowStateLifecycle.isFrozen &&
+            !windowStateLifecycle.isExitFinalizing
+          ) {
             persistCurrentWindowBounds(win);
           }
         }, 250);
@@ -859,22 +905,20 @@ if (!singleInstanceLock) {
     return response.response === 1;
   };
 
-  const beginImmediateQuitUi = (): void => {
-    if (activeBrowserWindow !== null && !activeBrowserWindow.isDestroyed()) {
-      persistCurrentWindowBounds(activeBrowserWindow);
-    }
-    windows.hideAllForQuit();
-    for (const bw of BrowserWindow.getAllWindows()) {
-      if (!bw.isDestroyed() && bw.isVisible()) {
-        try {
-          bw.hide();
-        } catch {
-          // Ignore already-closing window during quit.
-        }
-      }
-    }
-    daemon.markShuttingDown();
-    cleanupGlobalUiHandles();
+  const beginImmediateQuitUi = (flushSyncAfterHide = false): void => {
+    windowStateLifecycle.beginImmediateQuit({
+      captureFinalBounds: () =>
+        activeBrowserWindow !== null && !activeBrowserWindow.isDestroyed()
+          ? captureCurrentWindowBounds(activeBrowserWindow)
+          : null,
+      hideUi: () => {
+        windows.hideAllForQuit();
+        hideAllBrowserWindows();
+        daemon.markShuttingDown();
+        cleanupGlobalUiHandles();
+      },
+      flushSyncAfterHide,
+    });
   };
 
   const requestConfirmedQuit = (): Promise<void> => {
@@ -885,12 +929,19 @@ if (!singleInstanceLock) {
         quitPlan = await daemon.probeManagedQuitPlan();
         return quitPlan.pendingWork;
       },
-      beginImmediateQuitUi,
-      stopManagedDaemon: ({ interruptWork }) =>
-        daemon.shutdownAllManagedDaemons({
-          interruptWork,
-          ...(quitPlan !== undefined ? { preProbed: quitPlan } : {}),
-        }),
+      beginImmediateQuitUi: () => {
+        beginImmediateQuitUi(false);
+      },
+      stopManagedDaemon: async ({ interruptWork }) => {
+        try {
+          return await daemon.shutdownAllManagedDaemons({
+            interruptWork,
+            ...(quitPlan !== undefined ? { preProbed: quitPlan } : {}),
+          });
+        } finally {
+          await windowStateLifecycle.drainBeforeExit();
+        }
+      },
       confirmInterruptPendingWork: (pending) => confirmShutdownDialog('Quitting Kiki', pending),
       detachDesktop: () => {
         daemon.detachDesktop();
@@ -953,11 +1004,14 @@ if (!singleInstanceLock) {
         drainInstallRoot: true,
         knownSpaceHomes: [...knownHomes],
       });
+      await windowStateLifecycle.drainBeforeExit();
     },
     markInstallingUpdate: (flag) => {
       installingUpdate = flag;
       if (flag) {
-        beginImmediateQuitUi();
+        beginImmediateQuitUi(true);
+      } else {
+        windowStateLifecycle.resetAfterAbortedUpdate();
       }
     },
     onPrefsChanged: (nextPrefs, changedHomeDir) => {
@@ -1227,6 +1281,7 @@ if (!singleInstanceLock) {
   app.on('before-quit', (event: ElectronEvent) => {
     if (quitReleased || installingUpdate) return;
     event.preventDefault();
+    if (windowStateLifecycle.isExitFinalizing) return;
     void requestConfirmedQuit();
   });
 
@@ -1244,7 +1299,7 @@ if (!singleInstanceLock) {
     const showWindowPromise =
       !launchArgs.startTrayOnly && !launchArgs.startWindowless
         ? windows.showMainWindow()
-        : Promise.resolve();
+        : cleanupOrphanWindowStateTempFiles(userDataDir).then(() => undefined);
 
     await Promise.all([
       showWindowPromise,

@@ -4018,4 +4018,308 @@ describe('hidden prefix turn preview', () => {
       controller.close();
     }
   });
+
+  it.each([
+    {
+      label: 'repeats the same structure ref in segment.next',
+      makeSegment: (ref: ContentRef) => ({ ref, value: [], next: ref, contentRefs: [] }),
+    },
+    {
+      label: 'returns a mismatched segment.ref that leaves preview unchanged',
+      makeSegment: (ref: ContentRef) => ({ ref: { ...ref, revision: 'rev-mismatch' }, value: [], contentRefs: [] }),
+    },
+  ])('fails fast without looping when loadPartialTurnStructure $label', async ({ makeSegment }) => {
+    const turn0 = makeTurn('t0', 0, {
+      prompt: 'Saved prompt',
+      steps: [makeStep('s0', 't0', 0, [textFrame('f0', 'step body')])],
+    });
+    const ref: ContentRef = contentRef({ kind: 'turn', id: 't0' }, { revision: 'rev-stall', path: ['steps'], kind: 'array', offset: 0, total: 1 });
+    const content = vi.fn<NonNullable<SessionViewFacade['transcript']['content']>>(async () => new Promise((resolve) => {
+      setTimeout(() => { resolve(makeSegment(ref)); }, 0);
+    }));
+    const { controller, deliver, view } = harness(undefined, content);
+    vi.mocked(view.transcript.page).mockResolvedValue(transcriptPage('main', [{ ...turn0, steps: [], contentRefs: [ref] }]));
+    await controller.open();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    deliver(resetEvent('main', emptySnapshot({ items: [{ ...turn0, stepsPartial: true, steps: [] }], hasMoreOlder: false }), 2));
+    const lease = controller.beginContentRead('main', { kind: 'turn', id: 't0' }, ['steps']);
+    try {
+      await vi.advanceTimersByTimeAsync(50);
+      expect(content).toHaveBeenCalledTimes(1);
+      expect(controller.getState().detailLoads['structure:t0']).toEqual({
+        status: 'error',
+        message: expect.stringMatching(/did not advance/i),
+      });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(content).toHaveBeenCalledTimes(1);
+    } finally {
+      lease.release();
+      vi.useRealTimers();
+      controller.close();
+    }
+  });
+
+  it('keeps a failed partial turn structure blocked across unrelated turn ops and recovers on explicit retry or target-turn change', async () => {
+    const t0Full = makeTurn('t0', 0, {
+      prompt: 'Old partial turn',
+      steps: [makeStep('s0', 't0', 0, [textFrame('f0', 'recovered t0 body')])],
+    });
+    const t1 = makeTurn('t1', 1, {
+      state: 'running',
+      prompt: 'Live turn',
+      steps: [makeStep('s1', 't1', 0, [textFrame('f1', 'live 0')])],
+    });
+    const ref: ContentRef = contentRef({ kind: 'turn', id: 't0' }, { revision: 'rev-stall', path: ['steps'], kind: 'array', offset: 0, total: 1 });
+    let stall = true;
+    const content = vi.fn<NonNullable<SessionViewFacade['transcript']['content']>>(async () => new Promise((resolve) => {
+      setTimeout(() => {
+        resolve(stall ? { ref, value: [], next: ref, contentRefs: [] } : { ref, value: t0Full.steps, contentRefs: [] });
+      }, 0);
+    }));
+    const { controller, deliver, view } = harness(undefined, content);
+    vi.mocked(view.transcript.page).mockResolvedValue(transcriptPage('main', [{ ...t0Full, steps: [], contentRefs: [ref] }]));
+    await controller.open();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    deliver(resetEvent('main', emptySnapshot({ items: [{ ...t0Full, stepsPartial: true, steps: [] }, t1], hasMoreOlder: false }), 2));
+    const lease = controller.beginContentRead('main', { kind: 'turn', id: 't0' }, ['steps']);
+    try {
+      await vi.advanceTimersByTimeAsync(50);
+      expect(view.transcript.page).toHaveBeenCalledTimes(1);
+      expect(content).toHaveBeenCalledTimes(1);
+      expect(controller.getState().detailLoads['structure:t0']).toEqual({
+        status: 'error',
+        message: expect.stringMatching(/did not advance/i),
+      });
+
+      // 4 consecutive streaming updates to unrelated turn t1 must NOT re-pump blocked t0.
+      for (let seq = 3; seq <= 6; seq += 1) {
+        deliver(opsEvent('main', [{
+          op: 'frame.upsert',
+          turnId: 't1',
+          stepId: 's1',
+          frame: textFrame('f1', `live ${seq}`),
+        }], seq));
+        controller.flushFrames();
+        await vi.advanceTimersByTimeAsync(45);
+      }
+      expect(controller.getState().blocks.some((b) => b.kind === 'assistant' && b.text === 'live 6')).toBe(true);
+      expect(view.transcript.page).toHaveBeenCalledTimes(1);
+      expect(content).toHaveBeenCalledTimes(1);
+
+      // Explicit retry unblocks and reads t0 to completion once the server advances.
+      stall = false;
+      controller.retryTurnStructureRead('main', 't0');
+      await vi.advanceTimersByTimeAsync(50);
+      expect(view.transcript.page).toHaveBeenCalledTimes(2);
+      expect(content).toHaveBeenCalledTimes(2);
+      expect(controller.getState().incompleteTurnIds).toEqual([]);
+      expect(controller.getState().detailLoads['structure:t0']).toBeUndefined();
+      expect(controller.getState().blocks.some((b) => b.kind === 'assistant' && b.text === 'recovered t0 body')).toBe(true);
+    } finally {
+      lease.release();
+      vi.useRealTimers();
+      controller.close();
+    }
+
+    // Also verify recovery when the blocked target turn itself receives an accepted op.
+    stall = true;
+    const targetContent = vi.fn<NonNullable<SessionViewFacade['transcript']['content']>>(async () => new Promise((resolve) => {
+      setTimeout(() => {
+        resolve(stall ? { ref, value: [], next: ref, contentRefs: [] } : { ref, value: t0Full.steps, contentRefs: [] });
+      }, 0);
+    }));
+    const targetHarness = harness(undefined, targetContent);
+    vi.mocked(targetHarness.view.transcript.page).mockResolvedValue(transcriptPage('main', [{ ...t0Full, steps: [], contentRefs: [ref] }]));
+    await targetHarness.controller.open();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    targetHarness.deliver(resetEvent('main', emptySnapshot({ items: [{ ...t0Full, stepsPartial: true, steps: [] }, t1], hasMoreOlder: false }), 2));
+    const targetLease = targetHarness.controller.beginContentRead('main', { kind: 'turn', id: 't0' }, ['steps']);
+    try {
+      await vi.advanceTimersByTimeAsync(50);
+      expect(targetHarness.view.transcript.page).toHaveBeenCalledTimes(1);
+      expect(targetContent).toHaveBeenCalledTimes(1);
+
+      stall = false;
+      const { steps: _steps, ...t0Header } = t0Full;
+      targetHarness.deliver(opsEvent('main', [{ op: 'turn.upsert', turn: { ...t0Header, stepsPartial: true, durationMs: 250 } }], 3));
+      targetHarness.controller.flushFrames();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(targetHarness.view.transcript.page).toHaveBeenCalledTimes(2);
+      expect(targetContent).toHaveBeenCalledTimes(2);
+      expect(targetHarness.controller.getState().incompleteTurnIds).toEqual([]);
+      expect(targetHarness.controller.getState().detailLoads['structure:t0']).toBeUndefined();
+    } finally {
+      targetLease.release();
+      vi.useRealTimers();
+      targetHarness.controller.close();
+    }
+  });
+
+  it('converges loadOldestTurnStructure on equal stale confirmation, real failure, non-error block, turn removal, and retry backoff', async () => {
+    // 1) Equal authoritative structure on a stale turn clears stale and advances cleanly, then reports exhausted on the next read.
+    const baseTurn = makeTurn('t0', 0, {
+      prompt: 'Saved prompt',
+      durationMs: 100,
+      steps: [makeStep('s0', 't0', 0, [textFrame('f0', 'existing body')])],
+    });
+    const updatedTurn: TranscriptTurn = { ...baseTurn, durationMs: 200 };
+    const equalHarness = harness(undefined, vi.fn());
+    vi.mocked(equalHarness.view.transcript.page).mockResolvedValue(transcriptPage('main', [updatedTurn]));
+    await equalHarness.controller.open();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      equalHarness.deliver(resetEvent('main', emptySnapshot({ items: [baseTurn], hasMoreOlder: false }), 2));
+      equalHarness.deliver({
+        ...resetEvent('main', emptySnapshot({ items: [{ ...updatedTurn, steps: [] }], hasMoreOlder: false }), 3),
+        grade: 'turn',
+      });
+      expect(equalHarness.controller.getState().incompleteTurnIds).toEqual(['t0']);
+      expect(equalHarness.controller.getState().hasMoreHistory).toBe(true);
+
+      let settled: Awaited<ReturnType<SessionController['loadOlderHistory']>> | undefined;
+      const pending = equalHarness.controller.loadOlderHistory('main').then((result) => {
+        settled = result;
+        return result;
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(settled).toEqual({ kind: 'advanced', changed: true });
+      await pending;
+      expect(equalHarness.controller.getState()).toMatchObject({
+        incompleteTurnIds: [],
+        hasMoreHistory: false,
+        loadingOlder: false,
+        olderError: undefined,
+      });
+      expect(equalHarness.controller.getState().detailLoads['structure:t0']).toBeUndefined();
+      expect(await equalHarness.controller.loadOlderHistory('main')).toEqual({ kind: 'exhausted', changed: false });
+      expect(equalHarness.view.transcript.page).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      equalHarness.controller.close();
+    }
+
+    // 2) Real bad-segment failure converges loadOldestTurnStructure as failed without lingering timers.
+    const failTurn = makeTurn('t0', 0, {
+      prompt: 'Saved prompt',
+      steps: [makeStep('s0', 't0', 0, [textFrame('f0', 'body')])],
+    });
+    const failRef: ContentRef = contentRef({ kind: 'turn', id: 't0' }, { revision: 'rev-fail', path: ['steps'], kind: 'array', offset: 0, total: 1 });
+    const failContent = vi.fn<NonNullable<SessionViewFacade['transcript']['content']>>(async () => ({ ref: failRef, value: [], next: failRef, contentRefs: [] }));
+    const failHarness = harness(undefined, failContent);
+    vi.mocked(failHarness.view.transcript.page).mockResolvedValue(transcriptPage('main', [{ ...failTurn, steps: [], contentRefs: [failRef] }]));
+    await failHarness.controller.open();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      failHarness.deliver(resetEvent('main', emptySnapshot({ items: [{ ...failTurn, stepsPartial: true, steps: [] }], hasMoreOlder: false }), 2));
+      let settled: Awaited<ReturnType<SessionController['loadOlderHistory']>> | undefined;
+      const pending = failHarness.controller.loadOlderHistory('main').then((result) => {
+        settled = result;
+        return result;
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(settled).toEqual({ kind: 'failed', changed: false });
+      await pending;
+      expect(failHarness.controller.getState().loadingOlder).toBe(false);
+      expect(failHarness.controller.getState().olderError).toMatch(/did not advance/i);
+      expect(failContent).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      failHarness.controller.close();
+    }
+
+    // 3) Structure read entering blocked without detailLoads error still converges and clears loadingOlder instead of spinning at 10ms.
+    const blockedTurn = makeTurn('t0', 0, { prompt: 'Saved prompt', stepsPartial: true, steps: [] });
+    const blockedHarness = harness(undefined, vi.fn());
+    vi.mocked(blockedHarness.view.transcript.page).mockImplementation((_input, options) => new Promise((_resolve, reject) => {
+      options?.signal?.addEventListener('abort', () => {
+        reject(options.signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+      }, { once: true });
+    }));
+    await blockedHarness.controller.open();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      blockedHarness.deliver(resetEvent('main', emptySnapshot({ items: [blockedTurn], hasMoreOlder: false }), 2));
+      let settled: Awaited<ReturnType<SessionController['loadOlderHistory']>> | undefined;
+      const pending = blockedHarness.controller.loadOlderHistory('main').then((result) => {
+        settled = result;
+        return result;
+      });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(blockedHarness.controller.getState().loadingOlder).toBe(true);
+      const readerEntry = [...blockedHarness.controller['contentReaders'].values()].find((entry) => entry.source.kind === 'turn' && entry.source.id === 't0');
+      expect(readerEntry?.controller).toBeDefined();
+      readerEntry!.controller!.abort();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(settled).toEqual({ kind: 'failed', changed: false });
+      await pending;
+      expect(blockedHarness.controller.getState().loadingOlder).toBe(false);
+      expect(blockedHarness.controller.getState().olderError).toEqual(expect.any(String));
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      blockedHarness.controller.close();
+    }
+
+    // 4) Turn leaves the window while loadOldestTurnStructure is waiting: must exit as cancelled and clear loadingOlder.
+    const partialTurn = makeTurn('t0', 0, { prompt: 'Saved prompt', stepsPartial: true, steps: [] });
+    const laterTurn = makeTurn('t1', 1, { prompt: 'Later prompt' });
+    const removedHarness = harness(undefined, vi.fn());
+    vi.mocked(removedHarness.view.transcript.page).mockImplementation(() => new Promise(() => {}));
+    await removedHarness.controller.open();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      removedHarness.deliver(resetEvent('main', emptySnapshot({ items: [partialTurn, laterTurn], hasMoreOlder: false }), 2));
+      let settled: Awaited<ReturnType<SessionController['loadOlderHistory']>> | undefined;
+      const pending = removedHarness.controller.loadOlderHistory('main').then((result) => {
+        settled = result;
+        return result;
+      });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(removedHarness.controller.getState().loadingOlder).toBe(true);
+      removedHarness.deliver(opsEvent('main', [{ op: 'items.remove', ids: ['t0'] }], 3));
+      removedHarness.controller.flushFrames();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(settled).toEqual({ kind: 'cancelled', changed: false });
+      await pending;
+      expect(removedHarness.controller.getState().loadingOlder).toBe(false);
+      expect(removedHarness.controller.getState().olderError).toBeUndefined();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      removedHarness.controller.close();
+    }
+
+    // 5) Recoverable retry backoff (40922) must NOT be aborted prematurely by the blocked guard.
+    const retryTurn = makeTurn('t0', 0, {
+      prompt: 'Saved prompt',
+      steps: [makeStep('s0', 't0', 0, [textFrame('f0', 'recovered after retry')])],
+    });
+    const retryRef: ContentRef = contentRef({ kind: 'turn', id: 't0' }, { revision: 'rev-retry', path: ['steps'], kind: 'array', offset: 0, total: 1 });
+    const retryContent = vi.fn<NonNullable<SessionViewFacade['transcript']['content']>>()
+      .mockRejectedValueOnce(new RPCError(40922, 'Content changed'))
+      .mockResolvedValueOnce({ ref: retryRef, value: retryTurn.steps, contentRefs: [] });
+    const retryHarness = harness(undefined, retryContent);
+    vi.mocked(retryHarness.view.transcript.page).mockResolvedValue(transcriptPage('main', [{ ...retryTurn, steps: [], contentRefs: [retryRef] }]));
+    await retryHarness.controller.open();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      retryHarness.deliver(resetEvent('main', emptySnapshot({ items: [{ ...retryTurn, stepsPartial: true, steps: [] }], hasMoreOlder: false }), 2));
+      let settled: Awaited<ReturnType<SessionController['loadOlderHistory']>> | undefined;
+      const pending = retryHarness.controller.loadOlderHistory('main').then((result) => {
+        settled = result;
+        return result;
+      });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(settled).toEqual({ kind: 'advanced', changed: true });
+      await pending;
+      expect(retryContent).toHaveBeenCalledTimes(2);
+      expect(retryHarness.controller.getState().loadingOlder).toBe(false);
+      expect(retryHarness.controller.getState().olderError).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+      retryHarness.controller.close();
+    }
+  });
 });
