@@ -1051,6 +1051,26 @@ describe('OAuthService', () => {
       expect(await svc.resolveTokenProvider('managed:github-copilot')?.getAccessToken()).toBe(copilotToken);
     });
 
+    it('keeps request identity headers out of provisioned customHeaders', async () => {
+      deviceMethods.method.mockReturnValueOnce({
+        ...GITHUB_COPILOT_METHOD,
+        baseUrlFor: () => 'https://api.individual.githubcopilot.com',
+        requestHeaders: () => ({
+          originator: 'kiki',
+          'User-Agent': 'GitHubCopilotChat/0.35.0',
+          'x-grok-client-identifier': 'kiki',
+          'Copilot-Integration-Id': 'vscode-chat',
+        }),
+        listModels: async () => [
+          { id: 'gpt-4.1', displayName: 'GPT-4.1', contextLength: 128000, capabilities: ['tool_use'] },
+        ],
+      });
+      const svc = createService();
+      await svc.startLogin('github-copilot');
+      await vi.waitFor(() => expect(svc.getFlow('github-copilot')?.status).toBe('authenticated'));
+      expect(providers['managed:github-copilot']?.customHeaders).toEqual({ 'Copilot-Integration-Id': 'vscode-chat' });
+    });
+
     it('marks the flow denied when the device method rejects', async () => {
       loginImpl = async (options) => {
         options.onDeviceCode?.(deviceAuth);

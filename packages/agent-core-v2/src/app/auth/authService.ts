@@ -82,6 +82,7 @@ import {
   type ProvidersChangedEvent,
 } from '#/kosong/provider/provider';
 import { isOAuthCatalogVendor } from '#/kosong/provider/providerDefinition';
+import { REQUEST_IDENTITY_RESERVED_HEADERS } from '#/kosong/requestIdentity/requestIdentityPolicy';
 import { ITelemetryService } from '#/app/telemetry/telemetry';
 
 import {
@@ -522,7 +523,7 @@ export class OAuthService extends Disposable implements IOAuthService {
     const next = structuredClone(this.readUserConfigShape());
     const applied = applyOAuthMethodConfig(next, method, {
       baseUrl: method.baseUrlFor(accessToken),
-      headers: method.requestHeaders(accessToken),
+      headers: oauthCustomHeaders(method.requestHeaders(accessToken)),
       models,
     });
     if (source !== undefined) {
@@ -1026,6 +1027,14 @@ export class AuthSummaryService implements IAuthSummaryService {
 
 function providerKeyFor(requested: string): string {
   return oauthMethodFor(requested)?.providerName ?? requested;
+}
+
+function oauthCustomHeaders(headers: Readonly<Record<string, string>>): Record<string, string> | undefined {
+  const kept: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (!REQUEST_IDENTITY_RESERVED_HEADERS.has(name.toLowerCase())) kept[name] = value;
+  }
+  return Object.keys(kept).length > 0 ? kept : undefined;
 }
 
 function classifyFailure(err: unknown): OAuthFlowStatus {

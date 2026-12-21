@@ -2,9 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'pathe';
 
+import { isDeviceOAuthMethod, OAUTH_METHODS } from '@kiki/oauth';
 import { type IAtomicTomlDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import { type ILogService } from '#/_base/log/log';
 import { Error2, ErrorCodes } from '#/errors';
+import { REQUEST_IDENTITY_RESERVED_HEADERS } from '#/kosong/requestIdentity/requestIdentityPolicy';
 
 import { readConfigDocumentSnapshot, writeConfigDocument } from './configDocument';
 import { mergeConfigCredentials, splitConfigCredentials } from './credentials';
@@ -14,6 +16,7 @@ import { replaceThinkingEffortMax } from './tomlWriteback';
 
 const MIGRATIONS_FILE = 'migrations-effort.json';
 const THINKING_EFFORT_MAX_TO_HIGH = 'thinking-effort-max-to-high';
+const OAUTH_CUSTOM_HEADERS_RESERVED = 'oauth-custom-headers-request-identity';
 const CONFIG_SCOPE = '';
 export const CREDENTIALS_KEY = 'credentials/credentials.toml';
 export const LEGACY_CREDENTIALS_KEY = 'credentials.toml';
@@ -155,6 +158,68 @@ export async function migrateThinkingEffortMaxToHigh(
       if (!await documentStore.compareAndSetText(CONFIG_SCOPE, configKey, snapshot.text, migrated)) return;
     }
     writeMigrationMarker(homeDir, THINKING_EFFORT_MAX_TO_HIGH);
+  } catch (error) {
+    if (propagateWriteErrors) throw error;
+  }
+}
+
+function deviceOAuthCustomHeaders(provider: unknown): Record<string, unknown> | undefined {
+  if (!isPlainObject(provider)) return undefined;
+  const oauth = provider['oauth'];
+  if (!isPlainObject(oauth) || typeof oauth['key'] !== 'string') return undefined;
+  const isDeviceKey = OAUTH_METHODS.some((method) => isDeviceOAuthMethod(method.id) && method.oauthKey === oauth['key']);
+  if (!isDeviceKey) return undefined;
+  const headers = provider['custom_headers'];
+  if (!isPlainObject(headers)) return undefined;
+  const kept: Record<string, unknown> = {};
+  let changed = false;
+  for (const [name, value] of Object.entries(headers)) {
+    if (REQUEST_IDENTITY_RESERVED_HEADERS.has(name.toLowerCase())) changed = true;
+    else kept[name] = value;
+  }
+  if (!changed) return undefined;
+  return kept;
+}
+
+export async function migrateOAuthCustomHeaders(
+  documentStore: IAtomicTomlDocumentStore,
+  configKey: string,
+  homeDir: string,
+  propagateWriteErrors = false,
+): Promise<void> {
+  try {
+    if (readMigrationMarkers(homeDir)[OAUTH_CUSTOM_HEADERS_RESERVED] !== undefined) return;
+    let snapshot;
+    try {
+      snapshot = await readConfigDocumentSnapshot(documentStore, configKey);
+    } catch {
+      return;
+    }
+    const providers = snapshot.data['providers'];
+    if (isPlainObject(providers)) {
+      const nextProviders: Record<string, unknown> = {};
+      let changed = false;
+      for (const [name, provider] of Object.entries(providers)) {
+        const kept = deviceOAuthCustomHeaders(provider);
+        if (kept === undefined) {
+          nextProviders[name] = provider;
+          continue;
+        }
+        changed = true;
+        const next = { ...(provider as Record<string, unknown>) };
+        if (Object.keys(kept).length > 0) next['custom_headers'] = kept;
+        else delete next['custom_headers'];
+        nextProviders[name] = next;
+      }
+      if (changed) {
+        if (snapshot.text === undefined) return;
+        await writeConfigDocument(documentStore, configKey, snapshot.data, snapshot.text, {
+          ...snapshot.data,
+          providers: nextProviders,
+        });
+      }
+    }
+    writeMigrationMarker(homeDir, OAUTH_CUSTOM_HEADERS_RESERVED);
   } catch (error) {
     if (propagateWriteErrors) throw error;
   }
